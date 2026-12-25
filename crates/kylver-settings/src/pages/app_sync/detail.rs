@@ -355,6 +355,20 @@ fn write_scope_fallback(confirm: &SyncWriteConfirm) -> String {
     }
 }
 
+fn write_scope_body(confirm: &SyncWriteConfirm) -> String {
+    if !confirm.write_paths.is_empty() {
+        return confirm.write_paths.join("\n");
+    }
+    if confirm.has_preview {
+        return if confirm.skipped_paths.is_empty() {
+            "No file changes pending".to_owned()
+        } else {
+            "None \u{2014} all pending changes are skipped conflicts".to_owned()
+        };
+    }
+    write_scope_fallback(confirm)
+}
+
 fn scope_block(look: &KylverLook, heading: &'static str, body: String, color: Color) -> El {
     col()
         .w_full()
@@ -417,11 +431,7 @@ fn write_confirm_banner(look: &KylverLook, confirm: &SyncWriteConfirm) -> El {
     } else {
         "Files to write:"
     };
-    let write_body = if confirm.write_paths.is_empty() {
-        write_scope_fallback(confirm)
-    } else {
-        confirm.write_paths.join("\n")
-    };
+    let write_body = write_scope_body(confirm);
 
     let mut banner = col()
         .key(format!("app-sync-write-confirm-{}", confirm.target_id))

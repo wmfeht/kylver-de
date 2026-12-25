@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_protocol::ipc::{SyncPreviewReport, SyncRunReport, SyncTargetMode, SyncTargetState};
+use kylver_protocol::ipc::{
+    SyncFileDiff, SyncPreviewReport, SyncRunReport, SyncTargetMode, SyncTargetState,
+};
 use kylver_services::SyncPluginDescriptor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +91,7 @@ pub struct SyncWriteConfirm {
     pub target_name: String,
     pub force: bool,
     pub has_conflict: bool,
+    pub has_preview: bool,
     pub pause_scope: Option<SyncPauseScope>,
     pub write_paths: Vec<String>,
     pub skipped_paths: Vec<String>,
@@ -104,12 +107,17 @@ impl SyncWriteConfirm {
         preview: Option<&SyncPreviewReport>,
         force: bool,
     ) -> Self {
-        let (write_paths, skipped_paths) = classify_write_paths(target, preview, force);
+        let matching_preview =
+            preview.and_then(|rep| rep.targets.iter().find(|t| t.target_id == target.id));
+        let has_preview = matching_preview.is_some_and(|t| t.error.is_none());
+        let preview_files = matching_preview.map(|t| t.files.as_slice()).unwrap_or(&[]);
+        let (write_paths, skipped_paths) = classify_write_paths(target, preview_files, force);
         Self {
             target_id: target.id.clone(),
             target_name: target.name.clone(),
             force,
             has_conflict: target_has_conflict(target),
+            has_preview,
             pause_scope: SyncPauseScope::classify(sync_enabled, target),
             write_paths,
             skipped_paths,
@@ -140,14 +148,9 @@ fn push_unique(out: &mut Vec<String>, path: &str) {
 
 fn classify_write_paths(
     target: &SyncPluginDescriptor,
-    preview: Option<&SyncPreviewReport>,
+    preview_files: &[SyncFileDiff],
     force: bool,
 ) -> (Vec<String>, Vec<String>) {
-    let preview_files = preview
-        .and_then(|rep| rep.targets.iter().find(|t| t.target_id == target.id))
-        .map(|t| t.files.as_slice())
-        .unwrap_or(&[]);
-
     if force {
         return (
             force_write_paths(preview_files, &target.conflict_paths),
@@ -160,12 +163,9 @@ fn classify_write_paths(
     (write_paths, skipped_paths)
 }
 
-fn force_write_paths(
-    preview_files: &[kylver_protocol::ipc::SyncFileDiff],
-    conflict_paths: &[String],
-) -> Vec<String> {
+fn force_write_paths(preview_files: &[SyncFileDiff], conflict_paths: &[String]) -> Vec<String> {
     let mut write_paths = Vec::new();
-    for file in preview_files {
+    for file in preview_files.iter().filter(|f| f.changed) {
         push_unique(&mut write_paths, &file.path);
     }
     for path in conflict_paths {
@@ -175,7 +175,7 @@ fn force_write_paths(
 }
 
 fn skipped_conflict_paths(
-    preview_files: &[kylver_protocol::ipc::SyncFileDiff],
+    preview_files: &[SyncFileDiff],
     conflict_paths: &[String],
 ) -> Vec<String> {
     let mut skipped_paths = Vec::new();
@@ -189,11 +189,11 @@ fn skipped_conflict_paths(
 }
 
 fn non_conflicting_preview_paths(
-    preview_files: &[kylver_protocol::ipc::SyncFileDiff],
+    preview_files: &[SyncFileDiff],
     skipped_paths: &[String],
 ) -> Vec<String> {
     let mut write_paths = Vec::new();
-    for file in preview_files.iter().filter(|f| !f.conflict) {
+    for file in preview_files.iter().filter(|f| f.changed && !f.conflict) {
         if !skipped_paths.iter().any(|s| s == &file.path) {
             push_unique(&mut write_paths, &file.path);
         }
@@ -279,7 +279,7 @@ fn format_success_summary(
 mod tests {
     use super::*;
     use kylver_luau::{ManifestSource, SyncCategory, SyncDefaultMode};
-    use kylver_protocol::ipc::{SyncFileDiff, SyncTargetPreview};
+    use kylver_protocol::ipc::SyncTargetPreview;
     use kylver_tokens::ThemeTone;
     use std::path::PathBuf;
 
@@ -326,7 +326,7 @@ mod tests {
         }
     }
 
-    fn sample_preview(files: &[(&str, bool)]) -> SyncPreviewReport {
+    fn sample_preview(files: &[(&str, bool, bool)]) -> SyncPreviewReport {
         SyncPreviewReport {
             global_tone: ThemeTone::Default,
             targets: vec![SyncTargetPreview {
@@ -336,10 +336,10 @@ mod tests {
                 effective_tone: ThemeTone::Default,
                 files: files
                     .iter()
-                    .map(|(path, conflict)| SyncFileDiff {
+                    .map(|(path, changed, conflict)| SyncFileDiff {
                         path: (*path).to_owned(),
                         op_kind: "write".to_owned(),
-                        changed: true,
+                        changed: *changed,
                         conflict: *conflict,
                         unified_diff: String::new(),
                     })
@@ -385,20 +385,49 @@ mod tests {
         let target = sample_target(false, SyncTargetMode::Disabled, vec!["/a/conflict"]);
 
         let without_preview = SyncWriteConfirm::for_target(false, &target, None, false);
+        assert!(!without_preview.has_preview);
         assert!(without_preview.write_paths.is_empty());
         assert_eq!(without_preview.skipped_paths, vec!["/a/conflict"]);
 
         let preview = sample_preview(&[
-            ("/a/ok", false),
-            ("/a/conflict", true),
-            ("/a/other-conflict", true),
+            ("/a/ok", true, false),
+            ("/a/conflict", true, true),
+            ("/a/other-conflict", true, true),
         ]);
         let with_preview = SyncWriteConfirm::for_target(false, &target, Some(&preview), false);
+        assert!(with_preview.has_preview);
         assert_eq!(with_preview.write_paths, vec!["/a/ok"]);
         assert_eq!(
             with_preview.skipped_paths,
             vec!["/a/conflict", "/a/other-conflict"]
         );
+    }
+
+    #[test]
+    fn unchanged_preview_files_are_excluded_from_write_paths() {
+        let target = sample_target(false, SyncTargetMode::Disabled, vec!["/a/conflict"]);
+        let preview = sample_preview(&[("/a/unchanged", false, false), ("/a/ok", true, false)]);
+
+        let non_force = SyncWriteConfirm::for_target(false, &target, Some(&preview), false);
+        assert!(non_force.has_preview);
+        assert_eq!(non_force.write_paths, vec!["/a/ok"]);
+        assert_eq!(non_force.skipped_paths, vec!["/a/conflict"]);
+
+        let force = SyncWriteConfirm::for_target(false, &target, Some(&preview), true);
+        assert!(force.has_preview);
+        assert_eq!(force.write_paths, vec!["/a/ok", "/a/conflict"]);
+        assert!(force.skipped_paths.is_empty());
+    }
+
+    #[test]
+    fn errored_preview_does_not_mark_has_preview() {
+        let target = sample_target(false, SyncTargetMode::Disabled, vec![]);
+        let mut preview = sample_preview(&[]);
+        preview.targets[0].error = Some("reduce failed".to_owned());
+
+        let confirm = SyncWriteConfirm::for_target(false, &target, Some(&preview), false);
+        assert!(!confirm.has_preview);
+        assert!(confirm.write_paths.is_empty());
     }
 
     #[test]
@@ -408,7 +437,7 @@ mod tests {
             SyncTargetMode::Disabled,
             vec!["/a/conflict", "/a/extra"],
         );
-        let preview = sample_preview(&[("/a/ok", false), ("/a/conflict", true)]);
+        let preview = sample_preview(&[("/a/ok", true, false), ("/a/conflict", true, true)]);
 
         let confirm = SyncWriteConfirm::for_target(false, &target, Some(&preview), true);
         assert_eq!(

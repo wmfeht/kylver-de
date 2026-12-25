@@ -321,6 +321,7 @@ fn app_sync_preview_refreshes_open_write_confirm_and_refresh_invalidates_changed
     state.request_sync_write("kylver.ghostty", true);
 
     let initial = state.sync_write_confirm.clone().expect("armed confirm");
+    assert!(!initial.has_preview);
     assert_eq!(
         initial.write_paths,
         vec!["/virtual/config/ghostty/kylver-theme"]
@@ -328,12 +329,19 @@ fn app_sync_preview_refreshes_open_write_confirm_and_refresh_invalidates_changed
 
     state.preview_sync_target(Some("kylver.kitty".to_owned()));
     assert_eq!(
-        state.sync_write_confirm.as_ref().map(|c| &c.write_paths),
-        Some(&vec!["/virtual/config/ghostty/kylver-theme".to_owned()])
+        state
+            .sync_write_confirm
+            .as_ref()
+            .map(|c| (c.has_preview, &c.write_paths)),
+        Some((
+            false,
+            &vec!["/virtual/config/ghostty/kylver-theme".to_owned()]
+        ))
     );
 
     state.preview_sync_target(Some("kylver.ghostty".to_owned()));
     let refreshed = state.sync_write_confirm.clone().expect("refreshed confirm");
+    assert!(refreshed.has_preview);
     assert_eq!(
         refreshed.write_paths,
         vec![
@@ -344,8 +352,14 @@ fn app_sync_preview_refreshes_open_write_confirm_and_refresh_invalidates_changed
 
     state.preview_sync_target(None);
     assert_eq!(
-        state.sync_write_confirm.as_ref().map(|c| &c.write_paths),
-        Some(&vec!["/virtual/config/ghostty/kylver-theme".to_owned()])
+        state
+            .sync_write_confirm
+            .as_ref()
+            .map(|c| (c.has_preview, &c.write_paths)),
+        Some((
+            false,
+            &vec!["/virtual/config/ghostty/kylver-theme".to_owned()]
+        ))
     );
 
     host.mutate_sync_target("kylver.ghostty", |t| {
@@ -378,4 +392,66 @@ fn app_sync_preview_labels_undetected_disabled_target_as_disabled() {
 
     assert!(has_rendered_text(&rt, "Target disabled"));
     assert!(!has_rendered_text(&rt, "Not detected"));
+}
+
+#[test]
+fn app_sync_confirm_banner_with_preview_shows_accurate_empty_write_scope() {
+    use kylver_protocol::ipc::{SyncFileDiff, SyncPreviewReport, SyncTargetPreview};
+    use kylver_tokens::ThemeTone;
+
+    let (host, mut rt) = open_page_at_size(SettingsPage::AppSync, (SETTINGS_WIDTH, 1600.0));
+    let _ = rt.update_state(|state, _| {
+        state.set_sync_enabled(false);
+        state.select_sync_target("kylver.ghostty");
+        state.preview_sync_target(Some("kylver.ghostty".to_owned()));
+        state.close_sync_preview();
+        true
+    });
+    step_expect_frame(&mut rt, "ghostty selected with preview loaded");
+    click_control(&mut rt, "app-sync-run-kylver.ghostty", "arm Sync Once");
+
+    assert!(has_rendered_text(
+        &rt,
+        "None \u{2014} all pending changes are skipped conflicts"
+    ));
+    assert!(has_rendered_text(&rt, "Skipped conflicts:"));
+    assert!(!has_rendered_text(
+        &rt,
+        "2 managed file(s) for kylver.ghostty \u{2014} run Preview Diff to inspect exact paths"
+    ));
+
+    let _ = rt.update_state(|state, _| {
+        state.cancel_sync_write();
+        state.select_sync_target("kylver.kitty");
+        state.sync_preview = Some(SyncPreviewReport {
+            global_tone: ThemeTone::Default,
+            targets: vec![SyncTargetPreview {
+                target_id: "kylver.kitty".to_owned(),
+                detected: true,
+                active: false,
+                effective_tone: ThemeTone::Default,
+                files: vec![SyncFileDiff {
+                    path: "/virtual/config/kitty/kylver-theme.conf".to_owned(),
+                    op_kind: "write".to_owned(),
+                    changed: false,
+                    conflict: false,
+                    unified_diff: String::new(),
+                }],
+                gsettings: Vec::new(),
+                reloads: Vec::new(),
+                error: None,
+            }],
+        });
+        state.request_sync_write("kylver.kitty", false);
+        true
+    });
+    step_expect_frame(&mut rt, "no pending file changes with preview");
+
+    assert!(has_rendered_text(&rt, "No file changes pending"));
+    assert!(!has_rendered_text(&rt, "Skipped conflicts:"));
+    assert!(!has_rendered_text(
+        &rt,
+        "/virtual/config/kitty/kylver-theme.conf"
+    ));
+    assert_no_run_calls(&host, "empty scope confirm checks must not run sync");
 }
