@@ -99,26 +99,37 @@ impl SettingsState {
         false
     }
 
+    fn dismiss_pending_confirm(&mut self) -> bool {
+        if self.network_forget_confirm_uuid.is_some() {
+            self.cancel_network_forget();
+            return true;
+        }
+        if self.bluetooth_remove_confirm_addr.is_some() {
+            self.cancel_bluetooth_remove();
+            return true;
+        }
+        if self.startup.remove_confirm_id.is_some() {
+            self.cancel_startup_remove();
+            return true;
+        }
+        false
+    }
+
     fn dismiss_inline_form_or_close(&mut self, tx: &mut Tx) {
         if self.wifi_passphrase_target_ssid.is_some() {
             self.cancel_wifi_passphrase();
             return;
         }
-        if self.network_forget_confirm_uuid.is_some() {
-            self.cancel_network_forget();
-            return;
-        }
-        if self.bluetooth_remove_confirm_addr.is_some() {
-            self.cancel_bluetooth_remove();
-            return;
-        }
-        if self.startup_add_open {
-            self.cancel_startup_add_form();
+        if self.dismiss_pending_confirm() {
             return;
         }
         if !self.search_query.text.is_empty() {
             self.search_query.clear();
             tx.focus("settings-search", true);
+            return;
+        }
+        if self.page == crate::state::SettingsPage::Startup && self.startup.add_open {
+            self.hide_startup_add_form();
             return;
         }
         if self.return_to_search(tx) {

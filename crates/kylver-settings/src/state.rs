@@ -152,6 +152,16 @@ impl PageScrollState {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartupUiState {
+    pub add_open: bool,
+    pub draft_name: String,
+    pub draft_exec: String,
+    pub draft_comment: String,
+    pub draft_terminal: bool,
+    pub remove_confirm_id: Option<String>,
+}
+
 /// Complete application state owned by `CpuPanelRuntime<SettingsState>`.
 pub struct SettingsState {
     /// Decoupled host bridge (`LiveSettingsHost` in production, `InMemorySettingsHost` in tests).
@@ -296,16 +306,7 @@ pub struct SettingsState {
     pub bluetooth_remove_confirm_addr: Option<String>,
     pub network_forget_confirm_uuid: Option<String>,
     pub(crate) bluetooth_ops: bluetooth::BluetoothOpsState,
-    /// Whether the inline `"+ Add Startup App"` creation form is expanded.
-    pub startup_add_open: bool,
-    /// Draft application display name for the Startup Apps creation form.
-    pub startup_draft_name: String,
-    /// Draft `Exec=` command line for the Startup Apps creation form.
-    pub startup_draft_exec: String,
-    /// Draft optional comment for the Startup Apps creation form.
-    pub startup_draft_comment: String,
-    /// Draft `Terminal=` flag for the Startup Apps creation form.
-    pub startup_draft_terminal: bool,
+    pub startup: StartupUiState,
     pub startup_app_picker: StartupAppPickerState,
 
     /// Searchable Interface (`sans`) font picker state.
@@ -480,11 +481,7 @@ impl SettingsState {
             bluetooth_remove_confirm_addr: None,
             network_forget_confirm_uuid: None,
             bluetooth_ops: Default::default(),
-            startup_add_open: false,
-            startup_draft_name: String::new(),
-            startup_draft_exec: String::new(),
-            startup_draft_comment: String::new(),
-            startup_draft_terminal: false,
+            startup: StartupUiState::default(),
             startup_app_picker: StartupAppPickerState::new(),
             font_picker_sans: FontPickerState::new(FontSlot::Sans),
             font_picker_mono: FontPickerState::new(FontSlot::Mono),
@@ -655,13 +652,14 @@ impl SettingsState {
         self.expanded_sync_diffs.clear();
         self.sync_revert_conflict = None;
         self.cancel_wifi_passphrase();
-        self.cancel_startup_add_form();
         self.bluetooth_remove_confirm_addr = None;
         self.network_forget_confirm_uuid = None;
         self.display_canvas_state.dragging_name = None;
         self.display_canvas_state.drag_preview_logical = None;
         let _ = self.cancel_active_drag();
         if page_changed {
+            self.startup.remove_confirm_id = None;
+            self.startup_app_picker.close();
             self.bar_widget_drag.clear_geometry();
             self.pinned_item_drag.clear_geometry();
             if self
@@ -673,7 +671,6 @@ impl SettingsState {
             }
         }
         self.close_font_pickers();
-        self.startup_app_picker.close();
         self.page_bar.release();
         self.theme_bar.release();
         self.sync_preview_bar.release();
@@ -815,8 +812,11 @@ impl SettingsState {
 
     /// Clears unfocused dynamic text/draft/slider caches after resets or reloads.
     pub fn clear_cached_editors(&mut self) {
+        let keep_startup_draft = self.has_startup_draft();
         self.text_edits.retain(|_, ed| ed.focused);
-        self.draft_edits.clear();
+        self.draft_edits.retain(|key, ed| {
+            ed.focused || (keep_startup_draft && crate::pages::startup::is_draft_key(key))
+        });
         self.slider_fields.retain(|_, sf| sf.slider.dragging());
     }
 

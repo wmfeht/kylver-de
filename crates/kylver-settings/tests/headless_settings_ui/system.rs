@@ -466,7 +466,7 @@ fn startup_page_system_override_reenable_add_custom_and_delete_user_app() {
         state.open_startup_add_form();
         true
     });
-    assert!(rt.inspect_state(|s| s.startup_add_open));
+    assert!(rt.inspect_state(|s| s.startup.add_open));
     let _ = step_expect_frame(&mut rt, "startup add form open");
 
     let mut created = false;
@@ -481,7 +481,7 @@ fn startup_page_system_override_reenable_add_custom_and_delete_user_app() {
         true
     });
     assert!(created);
-    assert!(!rt.inspect_state(|s| s.startup_add_open));
+    assert!(!rt.inspect_state(|s| s.startup.add_open));
     let user_entry = host
         .list_autostart()
         .into_iter()

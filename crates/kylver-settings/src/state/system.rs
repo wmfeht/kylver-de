@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use kylver_services::{EditorTarget, LidCloseAction, NewAutostartSpec, PowerButtonAction};
+use kylver_services::{
+    AutostartSource, EditorTarget, LidCloseAction, NewAutostartSpec, PowerButtonAction,
+};
 use rune::TextEdit;
 
 use super::SettingsState;
@@ -239,6 +241,15 @@ impl SettingsState {
     /// Refreshes [`Self::autostart_entries`] from [`Self::host`].
     pub fn refresh_autostart(&mut self) {
         self.autostart_entries = self.host.list_autostart();
+        if let Some(id) = self.startup.remove_confirm_id.as_deref() {
+            let still_user = self
+                .autostart_entries
+                .iter()
+                .any(|e| e.id == id && e.source == AutostartSource::User);
+            if !still_user {
+                self.startup.remove_confirm_id = None;
+            }
+        }
     }
 
     pub fn refresh_startup_installed_apps(&mut self) {
@@ -248,25 +259,75 @@ impl SettingsState {
 
     // ── Startup Apps & Launcher Command History Mutations ─────────────────────
 
-    /// Expands the inline `"+ Add Startup App"` creation form with clean draft fields.
+    #[must_use]
+    pub fn has_startup_draft(&self) -> bool {
+        let non_empty = |key: &str, fallback: &str| {
+            !self
+                .draft_edits
+                .get(key)
+                .map_or(fallback, |ed| ed.text.as_str())
+                .trim()
+                .is_empty()
+        };
+        non_empty("startup-name", &self.startup.draft_name)
+            || non_empty("startup-exec", &self.startup.draft_exec)
+            || non_empty("startup-comment", &self.startup.draft_comment)
+            || self.startup.draft_terminal
+    }
+
+    /// Expands the inline `"+ Add Startup App"` creation form, preserving any existing draft.
     pub fn open_startup_add_form(&mut self) {
-        self.startup_add_open = true;
-        self.clear_startup_draft();
+        self.startup.add_open = true;
+        if !self.has_startup_draft() {
+            self.clear_startup_draft();
+        }
         self.refresh_startup_installed_apps();
+    }
+
+    pub fn hide_startup_add_form(&mut self) {
+        self.startup.add_open = false;
+        self.startup_app_picker.close();
     }
 
     /// Closes the inline `"+ Add Startup App"` creation form and clears draft inputs.
     pub fn cancel_startup_add_form(&mut self) {
-        self.startup_add_open = false;
+        self.startup.add_open = false;
         self.startup_app_picker.reset();
         self.clear_startup_draft();
     }
 
+    pub fn arm_startup_remove(&mut self, id: &str) {
+        let trimmed = id.trim();
+        let is_user = self
+            .autostart_entries
+            .iter()
+            .any(|e| e.id == trimmed && e.source == AutostartSource::User);
+        self.startup.remove_confirm_id = is_user.then(|| trimmed.to_owned());
+    }
+
+    pub fn cancel_startup_remove(&mut self) {
+        self.startup.remove_confirm_id = None;
+    }
+
+    pub fn confirm_startup_remove(&mut self, id: &str) {
+        let trimmed = id.trim();
+        let confirmed_user = self.startup.remove_confirm_id.as_deref() == Some(trimmed)
+            && self
+                .autostart_entries
+                .iter()
+                .any(|e| e.id == trimmed && e.source == AutostartSource::User);
+        if !confirmed_user {
+            return;
+        }
+        self.startup.remove_confirm_id = None;
+        self.remove_autostart(trimmed);
+    }
+
     fn clear_startup_draft(&mut self) {
-        self.startup_draft_name.clear();
-        self.startup_draft_exec.clear();
-        self.startup_draft_comment.clear();
-        self.startup_draft_terminal = false;
+        self.startup.draft_name.clear();
+        self.startup.draft_exec.clear();
+        self.startup.draft_comment.clear();
+        self.startup.draft_terminal = false;
         self.draft_edits.remove("startup-name");
         self.draft_edits.remove("startup-exec");
         self.draft_edits.remove("startup-comment");
@@ -301,9 +362,17 @@ impl SettingsState {
 
     /// Deletes a user-owned XDG autostart application by `id`.
     pub fn remove_autostart(&mut self, id: &str) {
+        let label = self
+            .autostart_entries
+            .iter()
+            .find(|e| e.id == id)
+            .map_or_else(|| id.to_owned(), |e| e.name.clone());
+        if self.startup.remove_confirm_id.as_deref() == Some(id) {
+            self.startup.remove_confirm_id = None;
+        }
         self.record_host_result(
             self.host.remove_autostart(id),
-            Some("Removed startup application".to_owned()),
+            Some(format!("Removed startup app `{label}`")),
         );
         self.refresh_autostart();
     }
