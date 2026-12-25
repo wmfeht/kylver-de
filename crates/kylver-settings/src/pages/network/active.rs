@@ -30,8 +30,15 @@ const ETHERNET_META: SearchMeta = SearchMeta::new(
     "ethernet wired cable lan interface link speed connect disconnect retry carrier unmanaged unavailable",
 );
 
+fn hero_matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    HERO_META.matches(query)
+        || matches_link_details(state, query)
+        || (state.network.snapshot.active_kind == NetworkKind::Ethernet
+            && ETHERNET_META.matches(query))
+}
+
 pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
-    if HERO_META.matches(query) || matches_link_details(state, query) {
+    if hero_matches_query(state, query) {
         return true;
     }
     state
@@ -63,7 +70,7 @@ pub(super) fn active_connection_section(
     query: &SearchQuery,
 ) -> Option<El> {
     let mut rows: Vec<(String, El)> = Vec::new();
-    let hero_match = HERO_META.matches(query) || matches_link_details(state, query);
+    let hero_match = hero_matches_query(state, query);
 
     append_non_ethernet_hero(state, look, hero_match, &mut rows);
     append_ethernet_rows(state, look, query, &mut rows);
@@ -78,13 +85,22 @@ fn append_non_ethernet_hero(
     rows: &mut Vec<(String, El)>,
 ) {
     let snap = &state.network.snapshot;
-    if snap.active_kind == NetworkKind::Ethernet || !hero_match {
+    if has_primary_ethernet_device(snap) || !hero_match {
         return;
     }
     rows.push(("hero".to_owned(), hero_row(snap, look)));
-    if snap.active_kind == NetworkKind::Wifi {
+    if matches!(snap.active_kind, NetworkKind::Wifi | NetworkKind::Ethernet) {
         rows.push(("details".to_owned(), link_details(state, look)));
     }
+}
+
+fn has_primary_ethernet_device(snap: &NetworkSnapshot) -> bool {
+    let Some(primary) = primary_ethernet_iface(snap) else {
+        return false;
+    };
+    snap.devices
+        .iter()
+        .any(|d| d.kind == NetworkKind::Ethernet && d.iface == primary)
 }
 
 fn matches_ethernet_row(
@@ -567,6 +583,15 @@ fn ethernet_details_match_query(
     if ctx.is_primary {
         if let Some(mac) = state.network.mac_address.as_deref() {
             fields.push(mac);
+        }
+        if let Some(vpn) = state
+            .network
+            .snapshot
+            .active_vpn
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            fields.push(vpn);
         }
         for dns in &state.network.dns_servers {
             fields.push(dns.as_str());

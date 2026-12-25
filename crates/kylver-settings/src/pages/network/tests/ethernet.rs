@@ -49,6 +49,24 @@ fn count_text(rt: &CpuPanelRuntime<SettingsState>, needle: &str) -> usize {
         .count()
 }
 
+fn count_text_in(rt: &CpuPanelRuntime<SettingsState>, container_key: &str, needle: &str) -> usize {
+    let els = rt.runtime().elements();
+    let rect = els
+        .iter()
+        .find(|el| el.key.as_deref() == Some(container_key))
+        .expect("container element")
+        .rect;
+    els.iter()
+        .filter(|el| {
+            el.text.as_deref() == Some(needle)
+                && el.rect[0] >= rect[0] - 0.5
+                && el.rect[0] + el.rect[2] <= rect[0] + rect[2] + 0.5
+                && el.rect[1] >= rect[1] - 0.5
+                && el.rect[1] + el.rect[3] <= rect[1] + rect[3] + 0.5
+        })
+        .count()
+}
+
 fn row_spec(
     dev: &NetworkDeviceInfo,
     is_primary: bool,
@@ -258,12 +276,89 @@ fn multiple_ethernet_adapters_render_independently_with_no_cable_guidance() {
     );
 }
 
+fn wait_for_network_ops(state: &mut SettingsState) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.has_pending_network_ops() {
+        assert!(Instant::now() < deadline, "timed out waiting for connect");
+        if !state.drain_network_device_completions() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn find_eth_device<'a>(state: &'a SettingsState, iface: &str) -> &'a NetworkDeviceInfo {
+    state
+        .network
+        .snapshot
+        .devices
+        .iter()
+        .find(|d| d.iface == iface)
+        .expect("ethernet device in snapshot")
+}
+
+#[test]
+fn active_ethernet_missing_device_falls_back_to_hero_and_link_details() {
+    let (_host, mut state) = make_state();
+    state.network.snapshot.devices.clear();
+    state.search_query.replace_text("enp4s0");
+    let mut rt = make_runtime(state);
+    step_and_done(&mut rt);
+
+    assert!(rt.runtime().find("network-active-hero").is_some());
+    assert!(rt.runtime().find("network-link-details-row").is_some());
+    assert!(rt.runtime().find("network-detail-ipv4").is_some());
+    assert!(rt.runtime().find("network-detail-mac").is_some());
+    assert_eq!(count_text_in(&rt, "network-active-hero", "enp4s0"), 1);
+
+    let (_host, mut state) = make_state();
+    state.network.snapshot.devices = vec![wired_dev(
+        "enp5s0",
+        NM_DEVICE_STATE_DISCONNECTED,
+        false,
+        Some(true),
+    )];
+    state.search_query.replace_text("ethernet");
+    let mut rt = make_runtime(state);
+    step_and_done(&mut rt);
+
+    assert!(rt.runtime().find("network-active-hero").is_some());
+    assert!(rt.runtime().find("network-link-details-row").is_some());
+    assert!(rt.runtime().find("network-eth-row-0-enp5s0").is_some());
+
+    let (_host, mut state) = make_state();
+    state.network.snapshot.active_iface = None;
+    state.network.snapshot.devices.clear();
+    state.search_query.replace_text("active connection");
+    let mut rt = make_runtime(state);
+    step_and_done(&mut rt);
+
+    assert!(rt.runtime().find("network-active-hero").is_some());
+    assert!(rt.runtime().find("network-link-details-row").is_some());
+}
+
+#[test]
+fn searching_active_vpn_expands_primary_ethernet_details_and_shows_vpn_pill() {
+    let (_host, mut state) = make_state();
+    state.network.snapshot.active_vpn = Some("Work WireGuard".to_owned());
+    state.search_query.replace_text("Work WireGuard");
+    let mut rt = make_runtime(state);
+    step_and_done(&mut rt);
+
+    assert!(rt.runtime().find("network-eth-row-0-enp4s0").is_some());
+    assert!(rt.runtime().find("network-eth-details-0-enp4s0").is_some());
+    assert!(rt.runtime().find("network-hero-vpn-pill").is_some());
+}
+
 #[test]
 fn async_wired_connect_shows_pending_prevents_duplicates_and_clears_on_retry() {
     let (host, mut state) = make_state();
+    state.network_disconnect(Some("enp4s0"));
+    let dev = find_eth_device(&state, "enp4s0");
+    assert!(!dev.connected);
+    assert_eq!(dev.state, NM_DEVICE_STATE_DISCONNECTED);
+
     state.set_force_network_async(true);
-    state.network.snapshot.devices[0].connected = false;
-    state.network.snapshot.devices[0].state = NM_DEVICE_STATE_DISCONNECTED;
+    host.set_device_connect_error("enp4s0", Some("DHCP lease timed out".to_owned()));
 
     let (started_tx, started_rx) = mpsc::channel::<()>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -288,14 +383,40 @@ fn async_wired_connect_shows_pending_prevents_duplicates_and_clears_on_retry() {
     assert!(host.recorded_device_connects().is_empty());
 
     release_tx.send(()).expect("release");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while state.has_pending_network_ops() {
-        assert!(Instant::now() < deadline, "timed out waiting for connect");
-        if !state.drain_network_device_completions() {
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
+    wait_for_network_ops(&mut state);
+    assert_eq!(state.network_device_pending_op("enp4s0"), None);
+    assert_eq!(
+        state.network_device_failure("enp4s0"),
+        Some(&NetworkDeviceFailure {
+            op: NetworkDevicePendingOp::Connecting,
+            message: "DHCP lease timed out".to_owned(),
+        })
+    );
+    let failed_dev = find_eth_device(&state, "enp4s0");
+    assert!(!failed_dev.connected);
+    assert_eq!(failed_dev.state, NM_DEVICE_STATE_FAILED);
+    assert_eq!(host.recorded_device_connects(), vec!["enp4s0".to_owned()]);
+
+    host.set_device_connect_error("enp4s0", None);
+    state.network_connect_device("enp4s0");
+    assert_eq!(
+        state.network_device_pending_op("enp4s0"),
+        Some(NetworkDevicePendingOp::Connecting)
+    );
+    assert!(state.network_device_failure("enp4s0").is_none());
+
+    wait_for_network_ops(&mut state);
     assert_eq!(state.network_device_pending_op("enp4s0"), None);
     assert!(state.network_device_failure("enp4s0").is_none());
-    assert_eq!(host.recorded_device_connects(), vec!["enp4s0".to_owned()]);
+    let reconnected_dev = find_eth_device(&state, "enp4s0");
+    assert!(reconnected_dev.connected);
+    assert_eq!(reconnected_dev.state, NM_DEVICE_STATE_ACTIVATED);
+    assert_eq!(
+        host.recorded_device_connects(),
+        vec!["enp4s0".to_owned(), "enp4s0".to_owned()]
+    );
+    assert_eq!(
+        host.recorded_device_disconnects(),
+        vec![Some("enp4s0".to_owned())]
+    );
 }
