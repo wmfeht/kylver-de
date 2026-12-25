@@ -51,7 +51,9 @@ mod rules;
 mod sync;
 mod system;
 
-pub use bluetooth::{BluetoothAdapterPendingOp, BluetoothDevicePendingOp};
+pub use bluetooth::{
+    BluetoothAdapterPendingOp, BluetoothDevicePendingOp, BluetoothDiscoveryFailure,
+};
 pub use network::{NetworkDeviceFailure, NetworkDevicePendingOp};
 pub use rules::TransparencyRuleDraft;
 
