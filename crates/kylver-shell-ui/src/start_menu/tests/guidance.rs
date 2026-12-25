@@ -410,6 +410,10 @@ fn disabled_command_runner_offers_settings_route() {
             .iter()
             .any(|t| t == "Command Runner is disabled")
     );
+    assert_eq!(
+        footer_hint(&cmd).as_deref(),
+        Some("Command Runner is disabled · ↵ Launch Foot Terminal · Esc Clear")
+    );
     cmd.click("startmenu-open-settings-btn", FRAME);
     assert_eq!(
         cmd.actions(),
@@ -478,5 +482,33 @@ fn disabled_calculator_offers_settings_route_and_normal_query_stays_distinct() {
             .runtime()
             .find("startmenu-open-settings-btn")
             .is_none()
+    );
+}
+
+#[test]
+fn disabled_open_windows_browse_shows_notice_and_settings_route() {
+    let config = LauncherConfig {
+        show_open_windows: false,
+        ..default_test_config()
+    };
+    let launcher = fixture_launcher();
+    assert!(!launcher.open_windows.is_empty());
+    let mut menu = menu_with(launcher, config);
+    let _ = menu.command("show", "windows");
+    menu.frame(FRAME);
+
+    assert!(menu.state().browse_rows.is_empty());
+    assert!(
+        all_texts(&menu)
+            .iter()
+            .any(|t| t == "Open windows are disabled")
+    );
+    menu.click("startmenu-open-settings-btn", FRAME);
+    assert_eq!(
+        menu.actions(),
+        vec![
+            ShellAction::OpenSettings(Some("launcher".to_owned())),
+            ShellAction::HideLauncher,
+        ]
     );
 }

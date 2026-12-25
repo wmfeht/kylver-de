@@ -107,12 +107,14 @@ fn disabled_provider_legend(
     provider: crate::start_menu::state::DisabledProvider,
 ) -> String {
     if state.search_rows.is_empty() {
-        format!(
+        return format!(
             "{} · ↵ Open Launcher Settings · Esc Clear",
             provider.heading()
-        )
-    } else {
-        format!("{} · ↵ Open match · Esc Clear", provider.heading())
+        );
+    }
+    match state.selected_footer_verb() {
+        Some(verb) => format!("{} · ↵ {verb} · Esc Clear", provider.heading()),
+        None => format!("{} · ↑↓ Navigate · Esc Clear", provider.heading()),
     }
 }
 
