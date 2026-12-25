@@ -161,7 +161,12 @@ impl StartMenuState {
     fn refresh_command(&mut self) -> Value {
         let saved = self.capture_selections();
         let outcome = self.rebuild_and_restore(saved);
-        if !outcome.active_disappeared && !self.active_selection_invalidated() {
+        let can_clear_hint = !outcome.active_disappeared && !self.active_selection_invalidated();
+        let launch_idle = matches!(
+            self.launch_state,
+            super::launch_recovery::LaunchRecoveryState::Idle
+        );
+        if can_clear_hint && launch_idle {
             self.clear_status_hint();
         }
         json!({

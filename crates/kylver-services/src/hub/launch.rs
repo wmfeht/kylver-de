@@ -29,10 +29,11 @@ impl ServiceHubInner {
             .map(CommandHistoryStore::load_from_path);
         let path_executables = scan_path_executables_from(&self.paths.path_dirs);
         let mut errors = self.collect_app_dir_errors();
-        let pins = self.load_pins_checked(&mut errors);
+        let loaded_pins = self.load_pins_checked(&mut errors);
+        let pins_failed = loaded_pins.is_none();
         let mut next = LauncherSnapshot::load_from_with_loaded_pins(LoadFromParams {
             app_dirs: &self.paths.app_dirs,
-            pins,
+            pins: loaded_pins,
             recent_xbel_path: self.paths.recent_xbel.as_deref(),
             max_recent,
             windows: &[],
@@ -58,6 +59,9 @@ impl ServiceHubInner {
                 .collect();
             if disk_command_history.is_none() {
                 next.command_history = snap.launcher.command_history.clone();
+            }
+            if pins_failed {
+                next.pins = snap.launcher.pins.clone();
             }
             if *snap.launcher == next {
                 false
@@ -88,15 +92,15 @@ impl ServiceHubInner {
             .collect()
     }
 
-    fn load_pins_checked(&self, errors: &mut Vec<String>) -> PinStore {
+    fn load_pins_checked(&self, errors: &mut Vec<String>) -> Option<PinStore> {
         let Some(pins_path) = self.paths.pins.as_deref() else {
-            return PinStore::default();
+            return Some(PinStore::default());
         };
         match PinStore::load(pins_path) {
-            Ok(store) => store,
+            Ok(store) => Some(store),
             Err(err) => {
                 errors.push(format!("could not read pins.toml: {err}"));
-                PinStore::default()
+                None
             }
         }
     }

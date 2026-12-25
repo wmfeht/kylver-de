@@ -415,3 +415,38 @@ fn typing_new_query_while_launch_pending_discards_delayed_failure() {
         ("fire", 1, true)
     );
 }
+
+#[test]
+fn refresh_command_preserves_active_launch_recovery_state() {
+    let mut menu = MenuPanel::default_visible();
+    menu.panel.on_keyboard_enter();
+    menu.type_text("> missing-tool");
+    menu.press(Key::Enter);
+    let _ = menu.actions();
+
+    let fail_reply = send_launch_result(
+        &mut menu,
+        LaunchReply {
+            kind: "command",
+            target: "missing-tool",
+            terminal: false,
+            outcome: Err(("spawn failed", false)),
+        },
+    );
+    menu.frame(0.0);
+    assert_eq!(fail_reply["applied"], true);
+    let expected_hint = menu.state().status_hint.clone().expect("failure hint");
+
+    menu.panel
+        .on_command("refresh", &[], &menu.dispatcher)
+        .expect("refresh ok");
+    menu.frame(0.0);
+    assert!(matches!(
+        menu.state().launch_state,
+        LaunchRecoveryState::Failed { .. }
+    ));
+    assert_eq!(
+        menu.state().status_hint.as_deref(),
+        Some(expected_hint.as_str())
+    );
+}

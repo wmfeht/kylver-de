@@ -121,7 +121,7 @@ pub struct LauncherSnapshot {
 
 pub(crate) struct LoadFromParams<'a, S: AsRef<str>> {
     pub(crate) app_dirs: &'a [PathBuf],
-    pub(crate) pins: PinStore,
+    pub(crate) pins: Option<PinStore>,
     pub(crate) recent_xbel_path: Option<&'a Path>,
     pub(crate) max_recent: usize,
     pub(crate) windows: &'a [WindowSummary],
@@ -190,7 +190,7 @@ impl LauncherSnapshot {
         let pins = pins_path.map(PinStore::load_or_default).unwrap_or_default();
         Self::load_from_with_loaded_pins(LoadFromParams {
             app_dirs,
-            pins,
+            pins: Some(pins),
             recent_xbel_path,
             max_recent,
             windows,
@@ -212,8 +212,13 @@ impl LauncherSnapshot {
             Some(p) => load_recent_files_with_status(p, params.max_recent),
             None => (Vec::new(), RecentFilesStatus::Empty),
         };
-        let mut pins = params.pins;
-        pins.seed_defaults_from_apps(&apps);
+        let pins = match params.pins {
+            Some(mut pins) => {
+                pins.seed_defaults_from_apps(&apps);
+                pins
+            }
+            None => PinStore::default(),
+        };
         let menu_tree = build_kylver_menu_tree(&apps, params.theme_names);
         let mut theme_palettes = BTreeMap::new();
         for name in params.theme_names {

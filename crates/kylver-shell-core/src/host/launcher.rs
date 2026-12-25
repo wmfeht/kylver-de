@@ -2,7 +2,7 @@
 
 //! Launcher commands, app and file actions, clipboard and command history.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use kylver_protocol::ipc::CaptureEventPayload;
 use kylver_services::launcher::actions::{open_recent_file_with_env, spawn_command_line_with_env};
@@ -101,13 +101,13 @@ impl<T: HostTransport> HostRuntime<T> {
 
     pub(super) fn handle_launcher_refresh(&mut self) -> CommandResult {
         let report = self.hub.refresh_launcher_with_report();
-        self.send_launcher_command(LauncherCommand::Refresh, &[]);
         if !report.errors.is_empty() {
             return Err(format!(
                 "Launcher rescan failed: {}",
                 report.errors.join("; ")
             ));
         }
+        self.send_launcher_command(LauncherCommand::Refresh, &[]);
         let visible = self
             .panels
             .get(&self.launcher_panel_id)
@@ -166,40 +166,15 @@ impl<T: HostTransport> HostRuntime<T> {
         let launch_override = self.launch_override.clone();
         let displays = self.displays();
         drop(self.hub.spawn_blocking(move || {
-            let path_buf = PathBuf::from(&path);
-            let (error, missing_file) = if !path_buf.exists() {
-                let msg = format!("recent file does not exist: {path}");
-                tracing::warn!(target: super::LOG_TARGET, path = %path, error = %msg, "failed to open file");
-                (Some(msg), true)
-            } else {
+            let (error, missing_file) = open_file_outcome(
+                &path,
+                &displays,
                 #[cfg(test)]
-                let result = match launch_override {
-                    Some(ref f) => f("file", &path, false),
-                    None => open_recent_file_with_env(
-                        &path_buf,
-                        None,
-                        displays.wayland_display.as_deref(),
-                        displays.xwayland_display.as_deref(),
-                    )
-                    .map_err(|err| err.to_string()),
-                };
-                #[cfg(not(test))]
-                let result = open_recent_file_with_env(
-                    &path_buf,
-                    None,
-                    displays.wayland_display.as_deref(),
-                    displays.xwayland_display.as_deref(),
-                )
-                .map_err(|err| err.to_string());
-                match result {
-                    Ok(()) => (None, false),
-                    Err(msg) => {
-                        tracing::warn!(target: super::LOG_TARGET, path = %path, error = %msg, "failed to open file");
-                        let missing = msg.contains("recent file does not exist:");
-                        (Some(msg), missing)
-                    }
-                }
-            };
+                launch_override.as_ref(),
+            );
+            if let Some(ref msg) = error {
+                tracing::warn!(target: super::LOG_TARGET, path = %path, error = %msg, "failed to open file");
+            }
             if let Some(tx) = reply_tx {
                 let _ = tx.send(LaunchOutcome::Launch(LaunchResult {
                     seq,
@@ -423,6 +398,52 @@ impl<T: HostTransport> HostRuntime<T> {
         })
         .to_string();
         self.send_launcher_command(LauncherCommand::Other("remove-recent-result"), &[payload]);
+    }
+}
+
+pub(super) fn classify_file_metadata_error(path: &str, err: &std::io::Error) -> (String, bool) {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        (format!("recent file does not exist: {path}"), true)
+    } else {
+        (format!("cannot access recent file: {path}: {err}"), false)
+    }
+}
+
+fn classify_open_file_error(path: &str, err: &kylver_services::ServiceError) -> (String, bool) {
+    match err {
+        kylver_services::ServiceError::Io(io_err) => classify_file_metadata_error(path, io_err),
+        other => (other.to_string(), false),
+    }
+}
+
+fn open_file_outcome(
+    path: &str,
+    displays: &super::Displays,
+    #[cfg(test)] launch_override: Option<&super::LaunchOverrideFn>,
+) -> (Option<String>, bool) {
+    let path_buf = Path::new(path);
+    #[cfg(test)]
+    if let Some(override_fn) = launch_override {
+        if let Err(err) = std::fs::metadata(path_buf) {
+            let (msg, missing) = classify_file_metadata_error(path, &err);
+            return (Some(msg), missing);
+        }
+        return match override_fn("file", path, false) {
+            Ok(()) => (None, false),
+            Err(msg) => (Some(msg), false),
+        };
+    }
+    match open_recent_file_with_env(
+        path_buf,
+        None,
+        displays.wayland_display.as_deref(),
+        displays.xwayland_display.as_deref(),
+    ) {
+        Ok(()) => (None, false),
+        Err(err) => {
+            let (msg, missing) = classify_open_file_error(path, &err);
+            (Some(msg), missing)
+        }
     }
 }
 

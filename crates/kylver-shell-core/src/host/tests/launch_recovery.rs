@@ -296,6 +296,36 @@ fn host_reports_existing_file_outcomes_via_injected_spawner() {
 }
 
 #[test]
+fn host_open_file_non_not_found_metadata_error_is_not_missing() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let hub = ServiceHub::with_paths(kylver_services::ServicePaths::in_dir(tmp.path()));
+    let mut host = TestLaunchHost::new(hub, tmp.path().join("stay-awake-enotdir"));
+    let blocker = tmp.path().join("not-a-dir");
+    std::fs::write(&blocker, "file").expect("write blocker file");
+    let child_path = blocker.join("child.md");
+
+    let file_fail = host.dispatch(
+        ShellAction::OpenFile(child_path.to_string_lossy().into_owned()),
+        0,
+    );
+    assert_launch_outcome(&file_fail, "file", false, Some(false));
+
+    let (not_found_msg, not_found_missing) = crate::host::launcher::classify_file_metadata_error(
+        "/tmp/missing.md",
+        &std::io::Error::from(std::io::ErrorKind::NotFound),
+    );
+    assert!(not_found_missing);
+    assert!(not_found_msg.contains("does not exist"));
+
+    let (perm_msg, perm_missing) = crate::host::launcher::classify_file_metadata_error(
+        "/tmp/secret.md",
+        &std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+    );
+    assert!(!perm_missing);
+    assert!(perm_msg.contains("cannot access"));
+}
+
+#[test]
 fn host_remove_recent_file_reports_failure_and_success() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let mut paths = kylver_services::ServicePaths::in_dir(tmp.path());
@@ -382,6 +412,7 @@ fn host_launcher_refresh_distinguishes_empty_success_from_rescan_failure() {
         err.contains("recently-used.xbel"),
         "unexpected error: {err}"
     );
+    assert_eq!(commands.lock().expect("commands lock").len(), 1);
 
     std::fs::remove_dir(&xbel_path).expect("remove dir");
     std::fs::create_dir_all(pins_path.parent().expect("pins parent")).expect("mkdir pins parent");
@@ -393,6 +424,7 @@ fn host_launcher_refresh_distinguishes_empty_success_from_rescan_failure() {
         pins_err.contains("pins.toml"),
         "unexpected error: {pins_err}"
     );
+    assert_eq!(commands.lock().expect("commands lock").len(), 1);
 
     std::fs::remove_file(&pins_path).expect("remove malformed pins");
     let bad_app_dir = tmp.path().join("not-a-dir");
@@ -400,7 +432,7 @@ fn host_launcher_refresh_distinguishes_empty_success_from_rescan_failure() {
     let mut bad_paths = kylver_services::ServicePaths::in_dir(tmp.path());
     bad_paths.app_dirs = vec![bad_app_dir.clone()];
     let bad_hub = ServiceHub::with_paths(bad_paths);
-    let (mut bad_rt, _bad_loop, _bad_cmds) =
+    let (mut bad_rt, _bad_loop, bad_cmds) =
         setup_launch_test_host(bad_hub, tmp.path().join("stay-awake-bad-app-dir"));
     let app_dir_err = bad_rt
         .handle_launcher_refresh()
@@ -409,4 +441,5 @@ fn host_launcher_refresh_distinguishes_empty_success_from_rescan_failure() {
         app_dir_err.contains(&bad_app_dir.display().to_string()),
         "unexpected error: {app_dir_err}"
     );
+    assert!(bad_cmds.lock().expect("commands lock").is_empty());
 }
