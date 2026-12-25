@@ -8,16 +8,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kylver_kit::panel_ui::{PanelStyle, panel_card_frame_with_effects};
-use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, OverlayCtx, PanelCtx};
+use kylver_luau::{ExtensionManager, PanelCtx};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::ServiceSlice;
 use kylver_shell_core::{
-    BarAnchorRegistry, ComponentHost, KeyboardMode, LUAU_HUD_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
-    LogicalRect, PanelBlurRect, PanelRole, PopoutKind, PopupCardSpec, PopupCoordinator,
-    ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement,
-    SurfaceSpec,
+    BarAnchorRegistry, ComponentHost, KeyboardMode, LUAU_PANEL_SURFACE_ID, LogicalRect,
+    PanelBlurRect, PanelRole, PopoutKind, PopupCardSpec, PopupCoordinator, ShellAction,
+    ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
 };
 use rune::{Cx, El, Key, KeyEvent, Tx, el};
+
+mod hud;
+pub use hud::LuauHudSurface;
 
 use crate::bar::overflow::{
     BAR_OVERFLOW_OWNER_ID, BarOverflowRegistry, OverflowPanelCtx, render_overflow_panel,
@@ -152,14 +154,23 @@ struct PanelLayout {
 }
 
 impl PanelLayout {
-    fn viewport(&self, owner_id: &str, body: El) -> El {
-        rune::col()
-            .key(format!("luau-panel-scroll:{owner_id}"))
-            .w(self.inner_content_width)
+    fn viewport(&self, owner_id: &str, body: El, look: &kylver_kit::look::KylverLook) -> El {
+        let scroll_key = format!("luau-panel-scroll:{owner_id}");
+        let clip_gutter = crate::luau_scroll::PANEL_SCROLL_CLIP_GUTTER_PX;
+        let vp = rune::col()
+            .key(scroll_key.clone())
+            .w(self.inner_content_width + clip_gutter)
+            .pr(clip_gutter)
             .min_h(0.0)
             .max_h(self.inner_max_height)
             .scroll(rune::el::ScrollSpec::default())
-            .child(body)
+            .child(body);
+        crate::luau_scroll::wrap_vertical_scroll::<ComponentHost>(
+            vp,
+            &scroll_key,
+            look,
+            crate::luau_scroll::ScrollBarPlacement::INSIDE,
+        )
     }
 
     fn new(
@@ -323,7 +334,8 @@ impl LuauPanelSurface {
             .with_panel_style(panel_style)
             .with_monitor(Some(monitor_name), monitor_gid)
             .with_panel_surface(true, (0.0, 0.0), layout.output_size)
-            .with_tooltip_anchors(Arc::clone(&self.tooltip_anchors));
+            .with_tooltip_anchors(Arc::clone(&self.tooltip_anchors))
+            .with_scroll_gutter(crate::luau_scroll::PANEL_SCROLL_GUTTER_PX);
         Some(render_view_node(&view_node, &render_ctx))
     }
 }
@@ -422,9 +434,12 @@ impl ShellComponent for LuauPanelSurface {
             1.0,
             &look,
             Some(&look.effects),
-            [layout.viewport(&owner_id, body)],
+            [layout.viewport(&owner_id, body, &look)],
         )
-        .padding(CARD_INSET)
+        .pt(CARD_INSET)
+        .pr(CARD_INSET - crate::luau_scroll::PANEL_SCROLL_CLIP_GUTTER_PX)
+        .pb(CARD_INSET)
+        .pl(CARD_INSET)
         .motion(rune::Spring::NONE)
         .max_h(layout.available_outer_height)
         .on_background_press(|_host: &mut ComponentHost| {});
@@ -515,123 +530,8 @@ impl Drop for LuauPanelSurface {
     }
 }
 
-/// Non-interactive HUD / OSD overlay surface (`panel_id = "luau-hud"`) hosting all active
-/// [`ExtensionKind::Hud`] Luau extensions with [`KeyboardMode::None`].
-pub struct LuauHudSurface {
-    extensions: Arc<Mutex<ExtensionManager>>,
-    image_pool: Arc<ScaledImagePool>,
-    dispatcher: ShellDispatcher,
-}
-
-impl std::fmt::Debug for LuauHudSurface {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LuauHudSurface").finish_non_exhaustive()
-    }
-}
-
-impl LuauHudSurface {
-    /// Creates a new [`LuauHudSurface`] wired to `extensions` and `dispatcher`.
-    #[must_use]
-    pub fn new(extensions: Arc<Mutex<ExtensionManager>>, dispatcher: ShellDispatcher) -> Self {
-        Self {
-            extensions,
-            image_pool: default_image_cache(),
-            dispatcher,
-        }
-    }
-}
-
-impl ShellComponent for LuauHudSurface {
-    fn spec(&self) -> SurfaceSpec {
-        SurfaceSpec {
-            panel_id: LUAU_HUD_SURFACE_ID.to_owned(),
-            role: PanelRole::Hud,
-            layer: SurfaceLayer::Overlay,
-            placement: SurfacePlacement::FullScreen,
-            exclusive_zone: None,
-            keyboard_mode: KeyboardMode::None,
-            initially_visible: false,
-            glass_blur_px: 0,
-            glass_opacity_u8: u8::MAX,
-        }
-    }
-
-    fn interested_slices(&self) -> &'static [ServiceSlice] {
-        LUAU_OVERLAY_SLICES
-    }
-
-    // Intentionally inherits the default `PanelGlassSpec { blur_px: 0, opacity_u8: 255 }` from
-    // `spec()`: `LuauHudSurface` is a click-through fullscreen container hosting small floating
-    // OSD pills (which inherit per-element transparency via `resolve_color("popup.bg", &look)`),
-    // so full-surface blur/tint would blur the whole display and block KMS overlay promotion.
-
-    fn font_families(&self, ctx: &SurfaceContext) -> Option<(String, String)> {
-        let look = crate::look_from_snapshot(&ctx.snapshot);
-        Some(crate::shell_font_families_for_look(&look, None))
-    }
-
-    fn on_hide(&mut self) {
-        self.image_pool.clear();
-    }
-
-    fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
-        let look = crate::look_from_snapshot(&ctx.snapshot);
-        let output_size = ctx.output_size();
-        let overlay_ctx = OverlayCtx {
-            monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),
-            width: output_size.0.round().max(1.0) as u32,
-            height: output_size.1.round().max(1.0) as u32,
-            scale: ctx.scale as f64,
-            font_scale: look.font_scale(),
-            reduce_motion: !look.animations,
-        };
-
-        let hud_handles: Vec<_> = match self.extensions.try_lock() {
-            Ok(mgr) => mgr
-                .extension_handles()
-                .into_iter()
-                .filter(|h| h.status() == ExtensionStatus::Active && h.has_kind(ExtensionKind::Hud))
-                .collect(),
-            Err(std::sync::TryLockError::Poisoned(p)) => p
-                .into_inner()
-                .extension_handles()
-                .into_iter()
-                .filter(|h| h.status() == ExtensionStatus::Active && h.has_kind(ExtensionKind::Hud))
-                .collect(),
-            Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
-        };
-
-        let action_sink: Arc<dyn LuauActionSink> = Arc::new(ExtensionActionSink::new(
-            Arc::clone(&self.extensions),
-            self.dispatcher.clone(),
-        ));
-        let mut root = el().key("luau-hud-root").w_full().h_full();
-
-        for handle in hud_handles {
-            let disp = self.dispatcher.clone();
-            if let Some(view_node) = handle.render_hud_with_timeout(
-                &overlay_ctx,
-                kylver_luau::DEFAULT_BAR_RENDER_WAIT,
-                move || {
-                    disp.dispatch(ShellAction::RequestRedraw);
-                },
-            ) {
-                let render_ctx =
-                    RenderViewCtx::panel(&look, handle.id().to_owned(), Arc::clone(&action_sink))
-                        .with_image_pool(Arc::clone(&self.image_pool));
-                root = root.child(render_view_node(&view_node, &render_ctx));
-            }
-        }
-        root
-    }
-}
-
-impl Drop for LuauHudSurface {
-    fn drop(&mut self) {
-        self.image_pool.clear();
-    }
-}
-
+#[cfg(test)]
+use kylver_shell_core::LUAU_HUD_SURFACE_ID;
 #[cfg(test)]
 mod appearance_tests;
 #[cfg(test)]

@@ -14,6 +14,7 @@ pub mod luau_bar;
 pub mod luau_modal;
 pub mod luau_panel;
 pub mod luau_renderer;
+mod luau_scroll;
 pub mod notifications_overlay;
 pub mod start_menu;
 pub mod tooltip;
