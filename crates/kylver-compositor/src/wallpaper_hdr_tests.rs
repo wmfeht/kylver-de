@@ -357,3 +357,130 @@ fn hdr_fit_and_span_modes_cover_all_outputs() {
     assert!(f16_to_f32(left[0]) > 3000.0);
     assert!(f16_to_f32(right[2]) > 3000.0);
 }
+
+fn cicp_chunk_bytes(primaries: u8, transfer: u8) -> Vec<u8> {
+    let mut dummy = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut dummy, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("dummy header");
+        writer
+            .write_chunk(png::chunk::cICP, &[primaries, transfer, 0, 1])
+            .expect("cICP");
+        writer.write_image_data(&[0, 0, 0]).expect("dummy pixel");
+    }
+    let mut pos = 8;
+    while pos + 8 <= dummy.len() {
+        let len = u32::from_be_bytes(dummy[pos..pos + 4].try_into().expect("len")) as usize;
+        let end = pos + 12 + len;
+        if &dummy[pos + 4..pos + 8] == b"cICP" {
+            return dummy[pos..end].to_vec();
+        }
+        pos = end;
+    }
+    panic!("cICP chunk missing");
+}
+
+#[test]
+fn decodes_indexed_and_trns_cicp_pq_pngs_using_expanded_frame_layout() {
+    let pq_1000 = (linear_to_pq(1000.0 / PQ_MAX_NITS) * 255.0).round() as u8;
+    let mut indexed_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut indexed_bytes, 2, 1);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_palette(vec![pq_1000, 0, 0, 0, 0, pq_1000]);
+        encoder.set_trns(vec![255, 128]);
+        let mut writer = encoder.write_header().expect("indexed header");
+        writer.write_image_data(&[0, 1]).expect("indexed pixels");
+    }
+    let cicp = cicp_chunk_bytes(9, 16);
+    indexed_bytes.splice(33..33, cicp);
+    let idx_hdr = try_decode_hdr_png(&indexed_bytes, None)
+        .expect("decode indexed pq png")
+        .expect("must detect HDR");
+    assert_eq!((idx_hdr.width, idx_hdr.height), (2, 1));
+    assert!(f16_to_f32(idx_hdr.pixels[0]) > 900.0);
+    assert!((f16_to_f32(idx_hdr.pixels[3]) - 1.0).abs() < 0.01);
+    assert!(f16_to_f32(idx_hdr.pixels[6]) > 900.0);
+    assert!((f16_to_f32(idx_hdr.pixels[7]) - (128.0 / 255.0)).abs() < 0.01);
+
+    let mut trns_rgb_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut trns_rgb_bytes, 2, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_trns(vec![0, 0, 0, 0, 0, 0]);
+        let mut writer = encoder.write_header().expect("rgb trns header");
+        writer
+            .write_chunk(png::chunk::cICP, &[9, 16, 0, 1])
+            .expect("cICP");
+        writer
+            .write_image_data(&[0, 0, 0, pq_1000, 0, 0])
+            .expect("rgb trns pixels");
+    }
+    let trns_hdr = try_decode_hdr_png(&trns_rgb_bytes, None)
+        .expect("decode rgb tRNS pq png")
+        .expect("must detect HDR");
+    assert_eq!(f16_to_f32(trns_hdr.pixels[3]), 0.0);
+    assert!(f16_to_f32(trns_hdr.pixels[4]) > 900.0);
+    assert!((f16_to_f32(trns_hdr.pixels[7]) - 1.0).abs() < 0.01);
+}
+
+#[test]
+fn hlg_letterbox_fill_uses_diffuse_white_and_respects_source_primaries() {
+    use kylver_core::hdr::f32_to_f16_bits;
+    let src = HdrImage {
+        width: 2,
+        height: 1,
+        pixels: vec![f32_to_f16_bits(0.0); 8],
+        color_desc: crate::color_management::SurfaceColorDescription {
+            transfer: SurfaceTransferFunction::Hlg,
+            primaries: SurfacePrimaries::Rec709,
+            ..crate::color_management::SurfaceColorDescription::default()
+        },
+    };
+    let white_bg = fit_hdr_to_output(
+        &src,
+        HdrFitSpec {
+            fit: WallpaperFit::Contain,
+            out_size: (4, 4),
+            bg_rgba: [255, 255, 255, 255],
+        },
+    );
+    let wr = f16_to_f32(white_bg[0]);
+    assert!(
+        (wr - 0.75).abs() < 0.02,
+        "HLG diffuse white fill must be ~0.75, got {wr}"
+    );
+
+    let red_bg = fit_hdr_to_output(
+        &src,
+        HdrFitSpec {
+            fit: WallpaperFit::Contain,
+            out_size: (4, 4),
+            bg_rgba: [255, 0, 0, 255],
+        },
+    );
+    assert!(f16_to_f32(red_bg[0]) > 0.4);
+    assert!(
+        f16_to_f32(red_bg[1]) < 0.01,
+        "Rec.709 HLG fill must keep pure red without BT.2020 shift, got g={}",
+        f16_to_f32(red_bg[1])
+    );
+}
+
+#[test]
+fn classify_avifdec_status_treats_timeout_127_as_missing_tool() {
+    use std::os::unix::process::ExitStatusExt;
+    let path = std::path::Path::new("sample.avif");
+    let st_127 = std::process::ExitStatus::from_raw(127 << 8);
+    let st_1 = std::process::ExitStatus::from_raw(1 << 8);
+    assert_eq!(
+        crate::wallpaper_hdr::classify_avifdec_status(Ok(st_127), true, path),
+        Ok(false)
+    );
+    assert!(crate::wallpaper_hdr::classify_avifdec_status(Ok(st_127), false, path).is_err());
+    assert!(crate::wallpaper_hdr::classify_avifdec_status(Ok(st_1), true, path).is_err());
+}

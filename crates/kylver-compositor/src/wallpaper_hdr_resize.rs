@@ -3,8 +3,9 @@
 use kylver_core::{
     compute_span_slice_from_crop,
     hdr::{
-        DEFAULT_SDR_WHITE_NITS, decode_sdr_eotf_rgb, f32_to_f16_bits, mul_mat3_vec3,
-        rec709_to_bt2020_matrix,
+        ChromaticityXy, ColorPrimaries, DEFAULT_SDR_WHITE_NITS, DISPLAY_P3_PRIMARIES, Mat3,
+        REC709_PRIMARIES, decode_sdr_eotf_rgb, f32_to_f16_bits, identity_mat3, invert_mat3,
+        mul_mat3, mul_mat3_vec3, primaries_to_xyz_matrix, rec709_to_bt2020_matrix,
     },
     normalized_to_pixel_rect,
 };
@@ -12,13 +13,15 @@ use kylver_gpu::f16_to_f32;
 use kylver_tokens::{NormalizedRect, WallpaperFit, hdr::SdrEotfMode};
 
 use crate::{
-    color_management::SurfaceTransferFunction,
+    color_management::{SurfacePrimaries, SurfaceTransferFunction},
     wallpaper_hdr::{HdrImage, sanitize_f32_non_neg},
 };
 
 const HLG_A: f32 = 0.178_832_77;
 const HLG_B: f32 = 0.284_668_92;
 const HLG_C: f32 = 0.559_910_7;
+const HLG_NOMINAL_PEAK_NITS: f32 = 1000.0;
+const HLG_SYSTEM_GAMMA: f32 = 1.2;
 
 #[derive(Clone, Copy)]
 struct PixelRect {
@@ -111,17 +114,63 @@ fn encode_resampled_pixel(px: [f32; 4], is_hlg: bool, out: &mut [u16]) {
     out[3] = f32_to_f16_bits(px[3].clamp(0.0, 1.0));
 }
 
-fn srgb_bg_to_hdr_fill(bg_rgba: [u8; 4], is_hlg: bool) -> [u16; 4] {
+fn rec709_to_primaries_matrix(primaries: SurfacePrimaries) -> Mat3 {
+    let target = match primaries {
+        SurfacePrimaries::Rec709 => return identity_mat3(),
+        SurfacePrimaries::Bt2020 => return rec709_to_bt2020_matrix(),
+        SurfacePrimaries::DisplayP3 => DISPLAY_P3_PRIMARIES,
+        SurfacePrimaries::Custom([r, g, b, w]) => ColorPrimaries {
+            red: ChromaticityXy { x: r[0], y: r[1] },
+            green: ChromaticityXy { x: g[0], y: g[1] },
+            blue: ChromaticityXy { x: b[0], y: b[1] },
+            white: ChromaticityXy { x: w[0], y: w[1] },
+        },
+    };
+    let rec709_to_xyz = primaries_to_xyz_matrix(REC709_PRIMARIES);
+    let target_to_xyz = primaries_to_xyz_matrix(target);
+    invert_mat3(target_to_xyz).map_or_else(identity_mat3, |xyz_to_target| {
+        mul_mat3(xyz_to_target, rec709_to_xyz)
+    })
+}
+
+fn hlg_luma_coeffs(primaries: SurfacePrimaries) -> [f32; 3] {
+    match primaries {
+        SurfacePrimaries::Rec709 => [0.2126, 0.7152, 0.0722],
+        SurfacePrimaries::DisplayP3 => [0.228_974_6, 0.691_738_5, 0.079_286_9],
+        SurfacePrimaries::Bt2020 => [0.2627, 0.6780, 0.0593],
+        SurfacePrimaries::Custom([r, g, b, w]) => primaries_to_xyz_matrix(ColorPrimaries {
+            red: ChromaticityXy { x: r[0], y: r[1] },
+            green: ChromaticityXy { x: g[0], y: g[1] },
+            blue: ChromaticityXy { x: b[0], y: b[1] },
+            white: ChromaticityXy { x: w[0], y: w[1] },
+        })[1],
+    }
+}
+
+fn hlg_inverse_ootf(rgb_norm: [f32; 3], primaries: SurfacePrimaries) -> [f32; 3] {
+    let scale = DEFAULT_SDR_WHITE_NITS / HLG_NOMINAL_PEAK_NITS;
+    let display = rgb_norm.map(|c| sanitize_f32_non_neg(c * scale));
+    let [lr, lg, lb] = hlg_luma_coeffs(primaries);
+    let y_d = (lr * display[0] + lg * display[1] + lb * display[2]).clamp(0.0, 1.0);
+    if y_d <= 0.0 {
+        return [0.0; 3];
+    }
+    let gain = y_d.powf((1.0 - HLG_SYSTEM_GAMMA) / HLG_SYSTEM_GAMMA);
+    display.map(|c| (c * gain).clamp(0.0, 1.0))
+}
+
+fn srgb_bg_to_hdr_fill(bg_rgba: [u8; 4], is_hlg: bool, primaries: SurfacePrimaries) -> [u16; 4] {
     let srgb = [
         bg_rgba[0] as f32 / 255.0,
         bg_rgba[1] as f32 / 255.0,
         bg_rgba[2] as f32 / 255.0,
     ];
     let lin = decode_sdr_eotf_rgb(srgb, SdrEotfMode::SrgbPiecewise);
-    let bt2020 = mul_mat3_vec3(rec709_to_bt2020_matrix(), lin).map(sanitize_f32_non_neg);
     let rgb = if is_hlg {
-        bt2020.map(hlg_oetf)
+        let in_primaries = mul_mat3_vec3(rec709_to_primaries_matrix(primaries), lin);
+        hlg_inverse_ootf(in_primaries, primaries).map(hlg_oetf)
     } else {
+        let bt2020 = mul_mat3_vec3(rec709_to_bt2020_matrix(), lin).map(sanitize_f32_non_neg);
         bt2020.map(|c| c * DEFAULT_SDR_WHITE_NITS)
     };
     [
@@ -367,7 +416,7 @@ pub fn fit_hdr_to_output(src: &HdrImage, spec: HdrFitSpec) -> Vec<u16> {
         height: spec.out_size.1.max(1),
         is_hlg: src.color_desc.transfer == SurfaceTransferFunction::Hlg,
     };
-    let fill = srgb_bg_to_hdr_fill(spec.bg_rgba, target.is_hlg);
+    let fill = srgb_bg_to_hdr_fill(spec.bg_rgba, target.is_hlg, src.color_desc.primaries);
     let mut dst = fill_hdr_canvas(target, fill);
     if src.width == 0 || src.height == 0 {
         return dst;
@@ -392,7 +441,7 @@ pub fn fit_span_hdr_to_output(src: &HdrImage, spec: HdrSpanFitSpec) -> Vec<u16> 
         height: spec.out_size.1.max(1),
         is_hlg: src.color_desc.transfer == SurfaceTransferFunction::Hlg,
     };
-    let fill = srgb_bg_to_hdr_fill(spec.bg_rgba, target.is_hlg);
+    let fill = srgb_bg_to_hdr_fill(spec.bg_rgba, target.is_hlg, src.color_desc.primaries);
     let Some(slice) = compute_span_slice_from_crop(
         spec.output_crop,
         spec.bbox_size,

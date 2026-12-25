@@ -39,10 +39,16 @@ impl Default for GainMapParams {
     }
 }
 
-struct UltraHdrSegments {
+struct UltraHdrSegments<'a> {
     params: GainMapParams,
-    secondary_jpeg_offset: usize,
-    secondary_jpeg_len: usize,
+    gain_bytes: &'a [u8],
+}
+
+#[derive(Default)]
+struct ParsedGainMapMeta {
+    iso_params: Option<GainMapParams>,
+    xmp_params: Option<GainMapParams>,
+    mpf_entry: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -53,21 +59,12 @@ struct JpegSegment<'a> {
 }
 
 pub(crate) fn try_decode_ultrahdr_jpeg(bytes: &[u8]) -> Result<Option<HdrImage>, String> {
-    let Some(segments) = parse_ultrahdr_segments(bytes) else {
+    let Some(segments) = parse_ultrahdr_segments(bytes)? else {
         return Ok(None);
     };
-    let end = segments
-        .secondary_jpeg_offset
-        .checked_add(segments.secondary_jpeg_len)
-        .filter(|&e| e <= bytes.len())
-        .ok_or_else(|| "Ultra HDR gain map offset out of bounds".to_owned())?;
-    let gain_bytes = &bytes[segments.secondary_jpeg_offset..end];
-    if !gain_bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        return Ok(None);
-    }
 
     let base = decode_jpeg_rgba(bytes, "base")?;
-    let gain = decode_jpeg_rgba(gain_bytes, "gain map")?;
+    let gain = decode_jpeg_rgba(segments.gain_bytes, "gain map")?;
     let pixel_count = validate_hdr_dimensions(base.width(), base.height())?;
     let base_size = (base.width(), base.height());
     let to_2020 = rec709_to_bt2020_matrix();
@@ -197,64 +194,76 @@ fn next_jpeg_segment<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<JpegSegment
     }
 }
 
-fn inspect_app1_segment(seg: JpegSegment<'_>, params: &mut Option<GainMapParams>) {
-    let Some(parsed) = seg
+fn inspect_app1_segment(seg: JpegSegment<'_>, meta: &mut ParsedGainMapMeta) {
+    if meta.xmp_params.is_some() {
+        return;
+    }
+    meta.xmp_params = seg
         .payload
         .strip_prefix(XMP_PREFIX)
         .and_then(|xml| std::str::from_utf8(xml).ok())
-        .and_then(parse_hdrgm_xmp)
-    else {
-        return;
-    };
-    *params = Some(parsed);
+        .and_then(parse_hdrgm_xmp);
 }
 
 fn inspect_app2_segment(
     seg: JpegSegment<'_>,
     file_len: usize,
-    params: &mut Option<GainMapParams>,
-    mpf_entry: &mut Option<(usize, usize)>,
+    meta: &mut ParsedGainMapMeta,
+    scan_mpf: bool,
 ) {
     if let Some(iso_payload) = seg.payload.strip_prefix(ISO_GAIN_MAP_PREFIX) {
-        if let Some(parsed) = parse_iso_21496_payload(iso_payload) {
-            *params = Some(parsed);
+        if meta.iso_params.is_none() {
+            meta.iso_params = parse_iso_21496_payload(iso_payload);
         }
         return;
     }
+    if !scan_mpf || meta.mpf_entry.is_some() {
+        return;
+    }
     if seg.payload.starts_with(MPF_PREFIX) {
-        *mpf_entry = parse_mpf_secondary_image(seg.payload, seg.data_start, file_len);
+        meta.mpf_entry = parse_mpf_secondary_image(seg.payload, seg.data_start, file_len);
     }
 }
 
-fn inspect_segment(
-    seg: JpegSegment<'_>,
-    file_len: usize,
-    params: &mut Option<GainMapParams>,
-    mpf_entry: &mut Option<(usize, usize)>,
-) {
-    match seg.marker {
-        0xe1 => inspect_app1_segment(seg, params),
-        0xe2 => inspect_app2_segment(seg, file_len, params, mpf_entry),
-        _ => {}
-    }
-}
-
-fn parse_ultrahdr_segments(bytes: &[u8]) -> Option<UltraHdrSegments> {
+fn scan_jpeg_segments(bytes: &[u8], scan_mpf: bool) -> ParsedGainMapMeta {
     let mut pos = 2;
-    let mut params: Option<GainMapParams> = None;
-    let mut mpf_entry: Option<(usize, usize)> = None;
+    let mut meta = ParsedGainMapMeta::default();
     for _ in 0..MAX_JPEG_SEGMENTS {
         let Some(seg) = next_jpeg_segment(bytes, &mut pos) else {
             break;
         };
-        inspect_segment(seg, bytes.len(), &mut params, &mut mpf_entry);
+        match seg.marker {
+            0xe1 => inspect_app1_segment(seg, &mut meta),
+            0xe2 => inspect_app2_segment(seg, bytes.len(), &mut meta, scan_mpf),
+            _ => {}
+        }
     }
-    let (secondary_jpeg_offset, secondary_jpeg_len) = mpf_entry?;
-    Some(UltraHdrSegments {
-        params: params?,
-        secondary_jpeg_offset,
-        secondary_jpeg_len,
-    })
+    meta
+}
+
+fn parse_ultrahdr_segments(bytes: &[u8]) -> Result<Option<UltraHdrSegments<'_>>, String> {
+    let primary = scan_jpeg_segments(bytes, true);
+    let Some((secondary_jpeg_offset, secondary_jpeg_len)) = primary.mpf_entry else {
+        return Ok(None);
+    };
+    let end = secondary_jpeg_offset
+        .checked_add(secondary_jpeg_len)
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| "Ultra HDR gain map offset out of bounds".to_owned())?;
+    let gain_bytes = &bytes[secondary_jpeg_offset..end];
+    if !gain_bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Ok(None);
+    }
+    let secondary = scan_jpeg_segments(gain_bytes, false);
+    let Some(params) = secondary
+        .iso_params
+        .or(primary.iso_params)
+        .or(secondary.xmp_params)
+        .or(primary.xmp_params)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(UltraHdrSegments { params, gain_bytes }))
 }
 
 fn parse_hdrgm_xmp(xml: &str) -> Option<GainMapParams> {
@@ -264,22 +273,28 @@ fn parse_hdrgm_xmp(xml: &str) -> Option<GainMapParams> {
         return None;
     }
     let mut p = GainMapParams::default();
+    let mut found_param = false;
     if let Some(v) = extract_xmp_floats(xml, "hdrgm:GainMapMin") {
         p.min_log2 = v;
+        found_param = true;
     }
     if let Some(v) = extract_xmp_floats(xml, "hdrgm:GainMapMax") {
         p.max_log2 = v;
+        found_param = true;
     }
     if let Some(v) = extract_xmp_floats(xml, "hdrgm:Gamma") {
         p.gamma = v;
+        found_param = true;
     }
     if let Some(v) = extract_xmp_floats(xml, "hdrgm:OffsetSDR") {
         p.offset_sdr = v;
+        found_param = true;
     }
     if let Some(v) = extract_xmp_floats(xml, "hdrgm:OffsetHDR") {
         p.offset_hdr = v;
+        found_param = true;
     }
-    Some(p)
+    found_param.then_some(p)
 }
 
 fn parse_xmp_li_values(body: &str) -> Vec<f32> {
@@ -456,4 +471,165 @@ fn parse_mpf_secondary_image(
     let abs_offset = (app2_data_start + MPF_PREFIX.len()).checked_add(rel_offset)?;
     let valid = size > 0 && abs_offset.checked_add(size).is_some_and(|e| e <= file_len);
     valid.then_some((abs_offset, size))
+}
+
+#[cfg(test)]
+mod tests {
+    use image::Rgb;
+    use kylver_gpu::f16_to_f32;
+
+    use super::*;
+
+    fn encode_jpeg(rgb: [u8; 3], size: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(size, size, Rgb(rgb));
+        let mut bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        bytes
+    }
+
+    fn app_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + payload.len());
+        out.push(0xff);
+        out.push(marker);
+        out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn xmp_app1(body: &str) -> Vec<u8> {
+        let mut payload = XMP_PREFIX.to_vec();
+        payload.extend_from_slice(body.as_bytes());
+        app_segment(0xe1, &payload)
+    }
+
+    fn iso_app2_payload(max_log2_num: i32) -> Vec<u8> {
+        let mut p = ISO_GAIN_MAP_PREFIX.to_vec();
+        p.extend_from_slice(&[0u8; 4]);
+        p.push(0x00);
+        p.extend_from_slice(&[0u8; 16]);
+        let mut push_rat = |num: i32, den: u32| {
+            p.extend_from_slice(&num.to_be_bytes());
+            p.extend_from_slice(&den.to_be_bytes());
+        };
+        push_rat(0, 1);
+        push_rat(max_log2_num, 1);
+        push_rat(1, 1);
+        push_rat(0, 1);
+        push_rat(0, 1);
+        app_segment(0xe2, &p)
+    }
+
+    fn iso_version_stub_app2() -> Vec<u8> {
+        let mut p = ISO_GAIN_MAP_PREFIX.to_vec();
+        p.extend_from_slice(&[0u8; 4]);
+        app_segment(0xe2, &p)
+    }
+
+    fn insert_after_soi(jpeg: &[u8], segments: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&jpeg[0..2]);
+        for seg in segments {
+            out.extend_from_slice(seg);
+        }
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    fn assemble_ultrahdr(primary_segs: &[Vec<u8>], gain_jpg: &[u8]) -> Vec<u8> {
+        let base_jpg = encode_jpeg([255, 255, 255], 2);
+        let prefix_len: usize = primary_segs.iter().map(Vec::len).sum();
+        let mut mpf = Vec::new();
+        mpf.extend_from_slice(MPF_PREFIX);
+        mpf.extend_from_slice(b"MM\x00\x2a");
+        mpf.extend_from_slice(&8u32.to_be_bytes());
+        mpf.extend_from_slice(&1u16.to_be_bytes());
+        mpf.extend_from_slice(&0xb002u16.to_be_bytes());
+        mpf.extend_from_slice(&7u16.to_be_bytes());
+        mpf.extend_from_slice(&32u32.to_be_bytes());
+        mpf.extend_from_slice(&26u32.to_be_bytes());
+        mpf.extend_from_slice(&0u32.to_be_bytes());
+        mpf.extend_from_slice(&[0u8; 16]);
+        let off_pos = mpf.len() + 8;
+        mpf.extend_from_slice(&0u32.to_be_bytes());
+        mpf.extend_from_slice(&(gain_jpg.len() as u32).to_be_bytes());
+        mpf.extend_from_slice(&0u32.to_be_bytes());
+        mpf.extend_from_slice(&0u32.to_be_bytes());
+
+        let mpf_seg_len = 4 + mpf.len();
+        let tiff_base = 2 + prefix_len + 4 + MPF_PREFIX.len();
+        let gain_abs = 2 + prefix_len + mpf_seg_len + (base_jpg.len() - 2);
+        let rel = (gain_abs - tiff_base) as u32;
+        mpf[off_pos..off_pos + 4].copy_from_slice(&rel.to_be_bytes());
+
+        let mut segs = primary_segs.to_vec();
+        segs.push(app_segment(0xe2, &mpf));
+        let mut out = insert_after_soi(&base_jpg, &segs);
+        out.extend_from_slice(gain_jpg);
+        out
+    }
+
+    #[test]
+    fn parses_xmp_metadata_from_secondary_gain_map_when_primary_has_version_only() {
+        let primary_xmp = xmp_app1(
+            r#"<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"/>"#,
+        );
+        let secondary_xmp = xmp_app1(
+            r#"<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0" hdrgm:GainMapMin="0.0" hdrgm:GainMapMax="3.0" hdrgm:Gamma="1.0" hdrgm:OffsetSDR="0.0" hdrgm:OffsetHDR="0.0"/>"#,
+        );
+        let gain = insert_after_soi(&encode_jpeg([255, 255, 255], 2), &[secondary_xmp]);
+        let bytes = assemble_ultrahdr(&[primary_xmp], &gain);
+        let hdr = try_decode_ultrahdr_jpeg(&bytes)
+            .expect("decode")
+            .expect("hdr");
+        let r = f16_to_f32(hdr.pixels[0]);
+        let expected = DEFAULT_SDR_WHITE_NITS * 8.0;
+        assert!(
+            (r - expected).abs() < 40.0,
+            "expected ~{expected} nits from secondary XMP 3-stop gain map, got {r}"
+        );
+    }
+
+    #[test]
+    fn parses_iso_21496_from_secondary_and_prioritizes_over_xmp() {
+        let stub_xmp = xmp_app1(
+            r#"<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0" hdrgm:GainMapMax="1.0" hdrgm:OffsetSDR="0.0" hdrgm:OffsetHDR="0.0"/>"#,
+        );
+        let gain = insert_after_soi(&encode_jpeg([255, 255, 255], 2), &[iso_app2_payload(3)]);
+        let bytes = assemble_ultrahdr(&[iso_version_stub_app2(), stub_xmp], &gain);
+        let segs = parse_ultrahdr_segments(&bytes)
+            .expect("parse")
+            .expect("segments");
+        assert!((segs.params.max_log2[0] - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn primary_iso_21496_is_not_overwritten_by_trailing_xmp() {
+        let xmp = xmp_app1(
+            r#"<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:GainMapMax="1.0"/>"#,
+        );
+        let gain = encode_jpeg([255, 255, 255], 2);
+        let bytes = assemble_ultrahdr(&[iso_app2_payload(2), xmp], &gain);
+        let segs = parse_ultrahdr_segments(&bytes)
+            .expect("parse")
+            .expect("segments");
+        assert!((segs.params.max_log2[0] - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn secondary_iso_beats_primary_iso_and_version_only_xmp_returns_none() {
+        let gain_iso = insert_after_soi(&encode_jpeg([255, 255, 255], 2), &[iso_app2_payload(4)]);
+        let bytes = assemble_ultrahdr(&[iso_app2_payload(1)], &gain_iso);
+        let segs = parse_ultrahdr_segments(&bytes)
+            .expect("parse")
+            .expect("segments");
+        assert!((segs.params.max_log2[0] - 4.0).abs() < 1e-4);
+
+        let version_only = xmp_app1(
+            r#"<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"/>"#,
+        );
+        let plain_gain = encode_jpeg([255, 255, 255], 2);
+        let stripped = assemble_ultrahdr(&[version_only], &plain_gain);
+        assert!(parse_ultrahdr_segments(&stripped).expect("parse").is_none());
+    }
 }

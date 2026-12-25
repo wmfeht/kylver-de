@@ -335,17 +335,15 @@ pub fn is_avif_header(bytes: &[u8]) -> bool {
     if end < 12 {
         return false;
     }
-    let brand_matches = matches!(
-        &bytes[8..12],
-        b"avif" | b"avis" | b"mif1" | b"miaf" | b"msf1"
-    );
-    brand_matches
-        || bytes.get(16..end).is_some_and(|rest| {
-            rest.as_chunks::<4>()
-                .0
-                .iter()
-                .any(|b| matches!(b, b"avif" | b"avis"))
-        })
+    if matches!(&bytes[8..12], b"avif" | b"avis") {
+        return true;
+    }
+    bytes.get(16..end).is_some_and(|rest| {
+        rest.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|b| matches!(b, b"avif" | b"avis"))
+    })
 }
 
 #[must_use]
@@ -444,5 +442,27 @@ mod tests {
         assert!(parsed.full_range);
         assert_eq!(parsed.max_cll, Some(1000));
         assert_eq!(parsed.max_fall, Some(400));
+    }
+
+    #[test]
+    fn is_avif_header_requires_avif_brand_for_generic_containers() {
+        fn make_ftyp(major: &[u8; 4], compat: &[u8]) -> Vec<u8> {
+            let len = 16 + compat.len();
+            let mut out = Vec::with_capacity(len);
+            out.extend_from_slice(&(len as u32).to_be_bytes());
+            out.extend_from_slice(b"ftyp");
+            out.extend_from_slice(major);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(compat);
+            out
+        }
+        assert!(is_avif_header(&make_ftyp(b"avif", b"mif1")));
+        assert!(is_avif_header(&make_ftyp(b"avis", b"mif1")));
+        assert!(is_avif_header(&make_ftyp(b"mif1", b"miafavif")));
+        assert!(is_avif_header(&make_ftyp(b"miaf", b"avis")));
+        assert!(is_avif_header(&make_ftyp(b"msf1", b"mif1avif")));
+        assert!(!is_avif_header(&make_ftyp(b"mif1", b"heicheix")));
+        assert!(!is_avif_header(&make_ftyp(b"miaf", b"heic")));
+        assert!(!is_avif_header(&make_ftyp(b"msf1", b"hevc")));
     }
 }

@@ -31,6 +31,7 @@ serde.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
 smithay.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
@@ -44,6 +45,5 @@ kylver-protocol = { workspace = true, features = ["client", "server"] }
 kylver-shell-harness = { version = "0.1.0", path = "../kylver-shell-harness" }
 moxcms.workspace = true
 rustix.workspace = true
-tempfile.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true

@@ -18,7 +18,7 @@ use kylver_tokens::{ThemeSnapshot, WallpaperFit, WallpaperMode};
 use tracing::warn;
 
 use crate::{
-    color_management::SurfaceColorDescription,
+    color_management::{SurfaceColorDescription, SurfaceTransferFunction},
     state::KylverState,
     wallpaper::{
         SharedSpanImage, WallpaperLayerDraw, WallpaperPixels, WallpaperRenderer, WallpaperSpanJob,
@@ -231,18 +231,28 @@ impl OutputWallpaper {
     }
 
     fn peak_luminance_nits(&self) -> Option<f32> {
+        let active = [
+            self.renderer.current_generation(),
+            self.renderer.previous_generation(),
+        ];
         self.bank
-            .colors
-            .into_iter()
-            .flatten()
-            .filter_map(|d| {
-                d.max_cll_nits.map(|c| c as f32).or_else(|| {
-                    (d.target_max_lum_nits.is_finite() && d.target_max_lum_nits > 0.0)
-                        .then_some(d.target_max_lum_nits)
-                })
-            })
+            .slots
+            .iter()
+            .zip(self.bank.colors.iter())
+            .filter(|&(&(_, cached_gen), _)| cached_gen.is_some_and(|g| active.contains(&Some(g))))
+            .filter_map(|(_, desc)| (*desc).and_then(wallpaper_desc_peak_nits))
             .reduce(f32::max)
     }
+}
+
+fn wallpaper_desc_peak_nits(desc: SurfaceColorDescription) -> Option<f32> {
+    desc.max_cll_nits
+        .map(|c| c as f32)
+        .or_else(|| {
+            (desc.target_max_lum_nits.is_finite() && desc.target_max_lum_nits > 0.0)
+                .then_some(desc.target_max_lum_nits)
+        })
+        .or_else(|| (desc.transfer == SurfaceTransferFunction::Hlg).then_some(1000.0))
 }
 
 #[derive(Default)]
@@ -1105,5 +1115,106 @@ mod tests {
         );
         assert_wallpaper_path_b_uniforms(&crossfade, hdr_layer, &sdr_ctx, &hdr_ctx);
         render_wallpaper_pair_and_assert(&ctx, &shm_cache, hdr_layer, (&sdr_ctx, &hdr_ctx));
+    }
+
+    #[test]
+    fn peak_luminance_clears_after_hdr_to_sdr_settles_and_handles_hlg_without_metadata() {
+        let _gpu = crate::backend::scene::tests::scene_gpu_guard();
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless ctx");
+        let mut shm_cache = ShmTextureCache::default();
+        let mut wps = OutputWallpapers::default();
+        let out = OutputId(1);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (sdr_path, hdr_path) = (dir.path().join("sdr.png"), dir.path().join("hdr.png"));
+        write_solid_png(&sdr_path, [128, 128, 128, 255]);
+        write_pq_png(&hdr_path, 1000.0);
+        let (sdr_str, hdr_str) = (
+            sdr_path.to_string_lossy().into_owned(),
+            hdr_path.to_string_lossy().into_owned(),
+        );
+
+        let wp = wps
+            .by_output
+            .entry(out)
+            .or_insert_with(|| OutputWallpaper::new(out));
+        wait_for_decode(wp, &hdr_str, WallpaperFit::Cover, 16);
+        let _ = wps.upload_layers(out, &mut shm_cache, &ctx);
+        assert_eq!(wps.peak_luminance_nits(out), Some(1000.0));
+
+        let wp = wps.by_output.get_mut(&out).expect("wp");
+        wait_for_decode(wp, &sdr_str, WallpaperFit::Cover, 16);
+        wp.renderer
+            .set_crossfade_elapsed_for_test(crate::wallpaper::WALLPAPER_CROSSFADE_DURATION / 2);
+        let _ = wps.upload_layers(out, &mut shm_cache, &ctx);
+        assert_eq!(
+            wps.peak_luminance_nits(out),
+            Some(1000.0),
+            "peak must stay reported while HDR predecessor is still crossfading"
+        );
+
+        let wp = wps.by_output.get_mut(&out).expect("wp");
+        wp.renderer
+            .set_crossfade_elapsed_for_test(crate::wallpaper::WALLPAPER_CROSSFADE_DURATION);
+        let _ = wp
+            .renderer
+            .sync(Some(&sdr_str), WallpaperFit::Cover, 16, 16, [0, 0, 0, 255]);
+        let _ = wps.upload_layers(out, &mut shm_cache, &ctx);
+        assert_eq!(
+            wps.peak_luminance_nits(out),
+            None,
+            "stale cached HDR slot must not keep reporting peak once SDR crossfade settles"
+        );
+
+        let hlg_no_meta = SurfaceColorDescription {
+            transfer: SurfaceTransferFunction::Hlg,
+            max_cll_nits: None,
+            target_max_lum_nits: 0.0,
+            ..SurfaceColorDescription::default()
+        };
+        assert_eq!(wallpaper_desc_peak_nits(hlg_no_meta), Some(1000.0));
+    }
+
+    #[test]
+    fn emit_wallpaper_layer_ignores_output_color_override() {
+        let (_display, mut state) = crate::backend::scene::tests::hdr::make_hdr_test_state(16, 16);
+        let out_id = state.core.focused_output();
+        if let Some(o) = state.outputs.get_mut(out_id) {
+            o.info.hdr_enabled = true;
+        }
+        let spec = crate::backend::scene::tests::hdr::make_output_spec(
+            out_id,
+            kylver_gpu::OutputTargetEncoding::HdrPqScanout,
+        );
+        let mut hdr_ctx =
+            crate::backend::scene::hdr_resolve::OutputHdrFrameState::resolve(&state, spec, false);
+        let layer = WallpaperDrawLayer {
+            buffer_id: ClientBufferId(99),
+            alpha: 1.0,
+            hdr_color_desc: Some(crate::wallpaper_hdr::linear_bt2020_hdr_desc(
+                1000.0, 1000.0, 0.0,
+            )),
+        };
+        for ov in [
+            kylver_tokens::hdr::SurfaceColorOverride::ForceSdr,
+            kylver_tokens::hdr::SurfaceColorOverride::ForceHdrPqBt2020,
+        ] {
+            hdr_ctx.default_hdr.color_override = ov;
+            let mut items = Vec::new();
+            crate::backend::scene::render_overlays::emit_wallpaper_layer(
+                &mut items,
+                &[layer],
+                [16.0, 16.0],
+                &hdr_ctx,
+            );
+            let kylver_gpu::SceneItem::TexturedQuad { quad, .. } = &items[0] else {
+                panic!("expected wallpaper quad");
+            };
+            let u = quad.color_uniforms.expect("HDR Path B uniforms");
+            assert_eq!(
+                u.input_kind,
+                kylver_gpu::INPUT_KIND_EXT_LINEAR,
+                "override {ov:?} must not corrupt compositor-decoded wallpaper"
+            );
+        }
     }
 }

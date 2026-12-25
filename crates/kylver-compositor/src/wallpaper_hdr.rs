@@ -4,7 +4,6 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::{ImageFormat, ImageReader, Limits, RgbaImage};
 use kylver_core::hdr::{
@@ -31,8 +30,6 @@ const JPEG_MAGIC: [u8; 3] = [0xff, 0xd8, 0xff];
 const TRANSFER_PQ: u8 = 16;
 const TRANSFER_HLG: u8 = 18;
 
-static NEXT_TEMP_AVIF_ID: AtomicU64 = AtomicU64::new(1);
-
 #[derive(Debug, Clone)]
 pub struct HdrImage {
     pub width: u32,
@@ -45,14 +42,6 @@ pub struct HdrImage {
 pub enum DecodedSource {
     Sdr(RgbaImage),
     Hdr(HdrImage),
-}
-
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 pub fn decode_source_wallpaper(path: &Path) -> Result<DecodedSource, String> {
@@ -461,13 +450,8 @@ pub fn try_decode_hdr_png(
         return Ok(None);
     };
     let info = reader.info();
-    let layout = PngFrameLayout {
-        width: info.width,
-        height: info.height,
-        color_type: info.color_type,
-        sixteen_bit: info.bit_depth == png::BitDepth::Sixteen,
-        pixel_count: validate_hdr_dimensions(info.width, info.height)?,
-    };
+    let (width, height) = (info.width, info.height);
+    let pixel_count = validate_hdr_dimensions(width, height)?;
     let buf_size = reader
         .output_buffer_size()
         .ok_or_else(|| "PNG output buffer overflow".to_owned())?;
@@ -478,6 +462,13 @@ pub fn try_decode_hdr_png(
     let frame = reader
         .next_frame(&mut raw)
         .map_err(|err| format!("decode PNG frame: {err}"))?;
+    let layout = PngFrameLayout {
+        width,
+        height,
+        color_type: frame.color_type,
+        sixteen_bit: frame.bit_depth == png::BitDepth::Sixteen,
+        pixel_count,
+    };
     let decoded = hdr_meta.convert_pixels(layout, &raw[..frame.buffer_size()]);
     let color_desc = hdr_meta.color_desc(&decoded);
     Ok(Some(HdrImage {
@@ -500,6 +491,31 @@ impl AvifBitDepth {
             Self::Bit8 => "8",
             Self::Bit16 => "16",
         }
+    }
+}
+
+fn create_private_avif_tempdir() -> Result<tempfile::TempDir, String> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    tempfile::Builder::new()
+        .prefix("kylver-avif-")
+        .tempdir_in(base)
+        .map_err(|err| format!("create temp dir for avifdec: {err}"))
+}
+
+fn classify_avifdec_status(
+    status: std::io::Result<std::process::ExitStatus>,
+    used_timeout: bool,
+    path: &Path,
+) -> Result<bool, String> {
+    match status {
+        Ok(st) if st.success() => Ok(true),
+        Ok(st) if used_timeout && st.code() == Some(127) => Ok(false),
+        Ok(st) => Err(format!("avifdec exited with {st} for {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("spawn avifdec for {}: {err}", path.display())),
     }
 }
 
@@ -535,6 +551,7 @@ impl AvifDecodeJob<'_> {
                 .stderr(Stdio::null())
                 .status()
         };
+        let mut used_timeout = true;
         let status = Command::new("timeout")
             .args(["-k", "5", "30", "avifdec"])
             .args(args)
@@ -546,20 +563,13 @@ impl AvifDecodeJob<'_> {
             .status()
             .or_else(|err| {
                 if err.kind() == std::io::ErrorKind::NotFound {
+                    used_timeout = false;
                     run_direct()
                 } else {
                     Err(err)
                 }
             });
-        match status {
-            Ok(st) if st.success() => Ok(true),
-            Ok(st) => Err(format!(
-                "avifdec exited with {st} for {}",
-                self.path.display()
-            )),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(format!("spawn avifdec for {}: {err}", self.path.display())),
-        }
+        classify_avifdec_status(status, used_timeout, self.path)
     }
 
     fn decode_or_fallback(&self) -> Result<DecodedSource, String> {
@@ -570,10 +580,8 @@ impl AvifDecodeJob<'_> {
         } else {
             AvifBitDepth::Bit8
         };
-        let seq = NEXT_TEMP_AVIF_ID.fetch_add(1, Ordering::Relaxed);
-        let tmp_path =
-            std::env::temp_dir().join(format!("kylver-avif-{}-{seq}.png", std::process::id()));
-        let _guard = TempFileGuard(tmp_path.clone());
+        let tmp_dir = create_private_avif_tempdir()?;
+        let tmp_path = tmp_dir.path().join("frame.png");
         if !self.run_avifdec(&tmp_path, depth)? {
             return decode_sdr_from_path(self.path).map(DecodedSource::Sdr);
         }

@@ -7,6 +7,7 @@ use std::{collections::HashMap, time::Instant};
 
 use kylver_core::{OverviewCardGeometry, Rect, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT};
 use kylver_gpu::{DecorationSurfaceId, SceneItem, SceneQuad, SceneTextureKey};
+use kylver_tokens::hdr::{HdrContentConfig, SurfaceColorOverride};
 use smithay::{
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     utils::{IsAlive, Logical, Point},
@@ -64,12 +65,19 @@ pub(super) fn emit_wallpaper_layer(
         alpha_mode: SurfaceAlphaMode::Straight,
         ..SurfaceColorRepresentation::default()
     };
+    let auto_cfg = Some((
+        hdr_ctx.default_sdr,
+        HdrContentConfig {
+            color_override: SurfaceColorOverride::Auto,
+            ..hdr_ctx.default_hdr
+        },
+    ));
     for layer in wallpaper_draws {
         let mut quad = SceneQuad::new(screen_pose(rect, layer.alpha));
         quad.flags.straight_alpha = true;
         if let Some(desc) = layer.hdr_color_desc {
             quad.color_uniforms = hdr_ctx
-                .resolve_color_and_icc_from_meta(None, Some(desc), straight_repr, false)
+                .resolve_color_and_icc_from_meta(auto_cfg, Some(desc), straight_repr, false)
                 .uniforms;
         }
         items.push(SceneItem::TexturedQuad {

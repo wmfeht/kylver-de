@@ -7,7 +7,6 @@ use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar, to_rune_color};
 use kylver_services::EditorTarget;
 use kylver_tokens::{
     SemanticTokens, SurfaceEffectsOverride, WallpaperFit, WallpaperMode, format_wallpaper_label,
-    is_hdr_wallpaper_path,
 };
 use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
 
@@ -356,7 +355,7 @@ fn active_wallpaper_fit(state: &SettingsState, tokens: &SemanticTokens) -> Wallp
     }
 }
 
-fn active_wallpaper_path<'a>(
+pub(crate) fn active_wallpaper_path<'a>(
     state: &'a SettingsState,
     tokens: &'a SemanticTokens,
 ) -> Option<&'a str> {
@@ -403,7 +402,7 @@ fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) 
     let wp_label = wp_path
         .map(|p| format_wallpaper_label(std::path::Path::new(p)))
         .unwrap_or_else(|| "Solid theme backdrop".to_owned());
-    let wp_is_hdr = wp_path.is_some_and(|p| is_hdr_wallpaper_path(std::path::Path::new(p)));
+    let wp_is_hdr = wp_path.is_some_and(|p| state.is_cached_wallpaper_hdr(p));
     let has_wp = tokens.wallpaper.is_some() || wp_cfg.span.is_some() || !wp_cfg.outputs.is_empty();
     let mode_strip = wallpaper_mode_toggle(look, wp_cfg.mode);
     let fit_strip = wallpaper_fit(look, active_wallpaper_fit(state, tokens));
@@ -806,5 +805,30 @@ mod tests {
         state.displays.outputs[0].wallpaper_fit = None;
         assert_eq!(active_wallpaper_fit(&state, tokens), WallpaperFit::Stretch);
         assert_eq!(active_wallpaper_label(&state, tokens), "Shadowed Connector");
+    }
+
+    #[test]
+    fn wallpaper_hdr_cache_updates_only_on_refresh_and_tracks_hdr_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exr_path = dir.path().join("glow.exr");
+        std::fs::write(&exr_path, [0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0]).expect("write exr");
+        let exr_str = exr_path.to_string_lossy().into_owned();
+
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Appearance);
+        assert!(!state.is_cached_wallpaper_hdr(&exr_str));
+
+        state.theme_snapshot.tokens.wallpaper = Some(exr_str.clone());
+        assert!(
+            !state.is_cached_wallpaper_hdr(&exr_str),
+            "render path must read cached state without probing disk"
+        );
+        state.refresh_wallpaper_hdr_cache();
+        assert!(state.is_cached_wallpaper_hdr(&exr_str));
+
+        state.theme_snapshot.tokens.wallpaper = Some("/missing/sdr.png".to_owned());
+        state.refresh_wallpaper_hdr_cache();
+        assert!(!state.is_cached_wallpaper_hdr(&exr_str));
+        assert!(!state.is_cached_wallpaper_hdr("/missing/sdr.png"));
     }
 }
