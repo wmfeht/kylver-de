@@ -14,7 +14,8 @@ use crate::controls::{
 };
 use crate::host::PinnedItemSummary;
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, ParentDependency, SearchResult};
+use crate::state::{SettingsPage, SettingsState};
 
 mod drag;
 
@@ -167,6 +168,113 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     out
 }
 
+fn launcher_hit(meta: SearchMeta, dest: &'static str, value: String, focus: &str) -> SearchResult {
+    SearchResult::from_spec(HitSpec {
+        id: meta.id.to_owned(),
+        page: SettingsPage::Launcher,
+        destination: dest.into(),
+        title: meta.label.to_owned(),
+        current_value: value,
+        scroll_key: format!("settings-row-{}", meta.id),
+        focus_key: focus.to_owned(),
+    })
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let cfg = &state.shell_config.launcher;
+    let mut hits = Vec::new();
+    if OPEN_WINDOWS_META.matches(query) {
+        hits.push(launcher_hit(
+            OPEN_WINDOWS_META,
+            "Launcher \u{00B7} Layout",
+            on_off(cfg.show_open_windows).to_owned(),
+            "settings-switch-launcher-show-open-windows",
+        ));
+    }
+    if RECENT_FILES_META.matches(query) {
+        hits.push(launcher_hit(
+            RECENT_FILES_META,
+            "Launcher \u{00B7} Layout",
+            cfg.max_recent.to_string(),
+            "launcher-max-recent-inc",
+        ));
+    }
+    if AUTO_INSET_META.matches(query) {
+        hits.push(launcher_hit(
+            AUTO_INSET_META,
+            "Launcher \u{00B7} Layout",
+            on_off(cfg.top_inset_auto).to_owned(),
+            "settings-switch-launcher-top-inset-auto",
+        ));
+    }
+    if CUSTOM_INSET_META.matches(query) {
+        let value = if cfg.top_inset_auto {
+            format!("{:.0} px (Auto on)", cfg.top_inset_px)
+        } else {
+            format!("{:.0} px", cfg.top_inset_px)
+        };
+        hits.push(
+            launcher_hit(
+                CUSTOM_INSET_META,
+                "Launcher \u{00B7} Layout",
+                value,
+                "launcher-top-inset-px-inc",
+            )
+            .with_parent(ParentDependency {
+                label: "Automatic top inset from bar",
+                enabled: !cfg.top_inset_auto,
+                reason: "Turn off Automatic top inset from bar to edit the manual inset.".into(),
+                scroll_key: "settings-row-launcher-top-inset-auto".to_owned(),
+                focus_key: "settings-switch-launcher-top-inset-auto".to_owned(),
+            }),
+        );
+    }
+    push_provider_hits(state, query, &mut hits);
+    hits
+}
+
+fn push_provider_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    let cfg = &state.shell_config.launcher;
+    let switches = [
+        (CALCULATOR_META, cfg.enable_calculator),
+        (COMMAND_RUNNER_META, cfg.enable_command_runner),
+        (
+            CONFIRM_POWER_META,
+            state.shell_config.power_confirm_policy().enabled,
+        ),
+    ];
+    for (meta, enabled) in switches {
+        if meta.matches(query) {
+            hits.push(launcher_hit(
+                meta,
+                "Launcher \u{00B7} Providers",
+                on_off(enabled).to_owned(),
+                &format!("settings-switch-{}", meta.id),
+            ));
+        }
+    }
+    if CLEAR_HISTORY_META.matches(query) {
+        hits.push(launcher_hit(
+            CLEAR_HISTORY_META,
+            "Launcher \u{00B7} Providers",
+            "Action".to_owned(),
+            "launcher-clear-command-history-btn",
+        ));
+    }
+    if RELOAD_PROVIDERS_META.matches(query) {
+        hits.push(launcher_hit(
+            RELOAD_PROVIDERS_META,
+            "Launcher \u{00B7} Sources",
+            "Action".to_owned(),
+            "launcher-reload-providers",
+        ));
+    }
+}
+
 fn layout_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let mut rows = Vec::new();
     let cfg = &state.shell_config.launcher;
@@ -177,7 +285,7 @@ fn layout_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery)
     if RECENT_FILES_META.matches(query) {
         rows.push(Some(recent_files_row(look, cfg.max_recent)));
     }
-    if AUTO_INSET_META.matches(query) {
+    if AUTO_INSET_META.matches(query) || CUSTOM_INSET_META.matches(query) {
         rows.push(Some(auto_inset_row(look, cfg.top_inset_auto)));
     }
     if CUSTOM_INSET_META.matches(query) {
@@ -244,11 +352,14 @@ fn custom_inset_row(state: &SettingsState) -> El {
             });
         },
     );
-    option_row(
-        look,
-        CUSTOM_INSET_META.row_spec().indented().disabled(disabled),
-        control,
-    )
+    let description = if disabled {
+        "Requires Automatic top inset from bar to be turned off (0\u{2013}120 px)."
+    } else {
+        CUSTOM_INSET_META.description
+    };
+    let mut spec = CUSTOM_INSET_META.row_spec().indented().disabled(disabled);
+    spec.description = description;
+    option_row(look, spec, control)
 }
 
 fn pinned_items_section(

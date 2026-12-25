@@ -19,7 +19,8 @@ use crate::controls::{
     option_row, row_desc_font, section_heading, segmented_toggles, switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, SearchResult};
+use crate::state::{SettingsPage, SettingsState};
 
 /// Searchable keywords for global settings search across the Audio page.
 pub const SEARCH_KEYWORDS: &str = "audio sound volume mute unmute speaker headphones output sink microphone mic input source gain meter level dbfs pipewire wireplumber mixer stream streams playback recording test chime notification notifications system bell visual both off";
@@ -98,6 +99,63 @@ const SYSTEM_BELL_OPTIONS: &[(&str, SystemBellMode)] = &[
     ("Both", SystemBellMode::Both),
     ("Off", SystemBellMode::Off),
 ];
+
+fn audio_unavailable_hit(query: &SearchQuery) -> Vec<SearchResult> {
+    if !UNAVAILABLE_META.matches(query) {
+        return Vec::new();
+    }
+    vec![
+        SearchResult::from_spec(HitSpec {
+            id: UNAVAILABLE_META.id.to_owned(),
+            page: SettingsPage::Audio,
+            destination: "Audio".into(),
+            title: UNAVAILABLE_META.label.to_owned(),
+            current_value: "Unavailable".to_owned(),
+            scroll_key: "audio-unavailable-row".to_owned(),
+            focus_key: "audio-retry-btn".to_owned(),
+        })
+        .with_unavailable(UNAVAILABLE_META.description),
+    ]
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    if !state.audio.available {
+        return audio_unavailable_hit(query);
+    }
+    let mut hits = Vec::new();
+    if MIC_METER_META.matches(query) {
+        let value = if state.audio.mic_peak.active {
+            "Active"
+        } else {
+            "Idle"
+        };
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: MIC_METER_META.id.to_owned(),
+            page: SettingsPage::Audio,
+            destination: "Audio \u{00B7} Input".into(),
+            title: MIC_METER_META.label.to_owned(),
+            current_value: value.to_owned(),
+            scroll_key: format!("settings-row-{}", MIC_METER_META.id),
+            focus_key: format!("settings-row-{}", MIC_METER_META.id),
+        }));
+    }
+    if TEST_SOUND_META.matches(query) {
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: TEST_SOUND_META.id.to_owned(),
+            page: SettingsPage::Audio,
+            destination: "Audio \u{00B7} Output".into(),
+            title: TEST_SOUND_META.label.to_owned(),
+            current_value: "Action".to_owned(),
+            scroll_key: format!("settings-row-{}", TEST_SOUND_META.id),
+            focus_key: "audio-test-sound-btn".to_owned(),
+        }));
+    }
+    hits
+}
 
 /// Returns `true` if `needle` (already lowercased) matches any setting, audio device, stream, or
 /// active microphone recorder on this page.

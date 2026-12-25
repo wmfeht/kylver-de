@@ -273,7 +273,8 @@ pub(super) fn selected_display_section(
     );
     ctx.push_if(
         &mut rows,
-        ctx.matches_with(super::hdr::HDR_TOGGLE_META, &[descs.hdr]),
+        ctx.matches_with(super::hdr::HDR_TOGGLE_META, &[descs.hdr])
+            || super::hdr::peak_luminance_query(ctx.query),
         || super::hdr::hdr_toggle_row(state, look, selected),
     );
     let has_rows = !rows.is_empty();

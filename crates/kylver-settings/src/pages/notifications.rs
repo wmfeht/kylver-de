@@ -23,7 +23,8 @@ use crate::controls::{
     segmented_toggles, small_medium_font, switch_control, switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+use crate::state::{SettingsPage, SettingsState};
 
 /// Searchable keywords for global settings search across the Notifications page.
 pub const SEARCH_KEYWORDS: &str = "notifications toasts dbus org.freedesktop.notifications test anchor corner top-right top-center top-left bottom-right bottom-center bottom-left stack layout decks per-app flat max visible card width timeout normal low urgency hover pause fullscreen quiet critical dnd do not disturb sound chime audio history persist limit muted apps reset";
@@ -147,6 +148,47 @@ const STATIC_METAS: &[SearchMeta] = &[
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let cfg = &state.shell_config.notifications;
+    let mut hits = Vec::new();
+    if PERSIST_HISTORY_META.matches(query) {
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: PERSIST_HISTORY_META.id.to_owned(),
+            page: SettingsPage::Notifications,
+            destination: "Notifications \u{00B7} History".into(),
+            title: PERSIST_HISTORY_META.label.to_owned(),
+            current_value: on_off(cfg.persist_history).to_owned(),
+            scroll_key: "settings-row-notifications-persist-history".to_owned(),
+            focus_key: "settings-switch-notifications-persist-history".to_owned(),
+        }));
+    }
+    if HISTORY_LIMIT_META.matches(query) {
+        hits.push(
+            SearchResult::from_spec(HitSpec {
+                id: HISTORY_LIMIT_META.id.to_owned(),
+                page: SettingsPage::Notifications,
+                destination: "Notifications \u{00B7} History".into(),
+                title: HISTORY_LIMIT_META.label.to_owned(),
+                current_value: cfg.history_limit.to_string(),
+                scroll_key: "settings-row-notifications-history-limit".to_owned(),
+                focus_key: "notifications-history-limit-inc".to_owned(),
+            })
+            .with_parent(ParentDependency {
+                label: PERSIST_HISTORY_META.label,
+                enabled: cfg.persist_history,
+                reason: "Turn on notification history persistence to edit the limit.".into(),
+                scroll_key: "settings-row-notifications-persist-history".to_owned(),
+                focus_key: "settings-switch-notifications-persist-history".to_owned(),
+            }),
+        );
+    }
+    hits
 }
 
 #[must_use]
@@ -594,7 +636,7 @@ fn behavior_section(state: &SettingsState, look: &KylverLook, query: &SearchQuer
 fn history_rows(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Vec<Option<El>> {
     let cfg = &state.shell_config.notifications;
     let mut rows = Vec::new();
-    if PERSIST_HISTORY_META.matches(query) {
+    if PERSIST_HISTORY_META.matches(query) || HISTORY_LIMIT_META.matches(query) {
         rows.push(Some(behavior_switch(
             look,
             PERSIST_HISTORY_META.row_spec(),

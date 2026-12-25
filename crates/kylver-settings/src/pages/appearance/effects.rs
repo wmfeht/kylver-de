@@ -8,7 +8,8 @@ use crate::controls::{
     RowSpec, SliderFieldState, group_card, option_row, slider_field_el, switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+use crate::state::{SettingsPage, SettingsState};
 
 use super::{
     apply_backdrop_blur, apply_background_transparency, apply_glow_blur, apply_glow_spread,
@@ -149,6 +150,213 @@ const EFFECT_METAS: &[SearchMeta] = &[
     SLIDE_GAP_META,
 ];
 
+const TRANS_PARENT_METAS: &[SearchMeta] = &[
+    TRANSPARENCY_ENABLED_META,
+    BG_TRANSPARENCY_META,
+    RAISED_TRANSPARENCY_META,
+    FROSTED_GLASS_META,
+    BACKDROP_BLUR_META,
+    UNFOCUSED_MULT_META,
+];
+const GLOW_PARENT_METAS: &[SearchMeta] =
+    &[GLOW_META, BAR_GLOW_META, GLOW_BLUR_META, GLOW_SPREAD_META];
+const SHADOW_PARENT_METAS: &[SearchMeta] = &[
+    SHADOW_META,
+    BAR_SHADOW_META,
+    SHADOW_BLUR_META,
+    SHADOW_SPREAD_META,
+    SHADOW_OFFSET_Y_META,
+];
+
+fn any_matches(query: &SearchQuery, metas: &[SearchMeta]) -> bool {
+    metas.iter().any(|meta| meta.matches(query))
+}
+
+fn effect_hit(meta: SearchMeta, dest: &'static str, value: String, focus: &str) -> SearchResult {
+    SearchResult::from_spec(HitSpec {
+        id: meta.id.to_owned(),
+        page: SettingsPage::Appearance,
+        destination: dest.into(),
+        title: meta.label.to_owned(),
+        current_value: value,
+        scroll_key: format!("settings-row-{}", meta.id),
+        focus_key: focus.to_owned(),
+    })
+}
+
+fn dep(label: &'static str, enabled: bool, reason: &'static str, key: &str) -> ParentDependency {
+    ParentDependency {
+        label,
+        enabled,
+        reason: reason.into(),
+        scroll_key: format!("settings-row-{key}"),
+        focus_key: format!("settings-switch-{key}"),
+    }
+}
+
+fn push_dependent_hits(
+    query: &SearchQuery,
+    hits: &mut Vec<SearchResult>,
+    entries: &[(SearchMeta, String, &str)],
+    parent: &ParentDependency,
+) {
+    for (meta, val, focus) in entries {
+        if meta.matches(query) {
+            hits.push(
+                effect_hit(*meta, "Appearance \u{00B7} Effects", val.clone(), focus)
+                    .with_parent(parent.clone()),
+            );
+        }
+    }
+}
+
+pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    let mut hits = Vec::new();
+    push_transparency_hits(state, query, &mut hits);
+    push_glow_and_shadow_hits(state, query, &mut hits);
+    push_motion_hits(state, query, &mut hits);
+    hits
+}
+
+fn push_transparency_hits(
+    state: &SettingsState,
+    query: &SearchQuery,
+    hits: &mut Vec<SearchResult>,
+) {
+    let t = &state.theme_snapshot.tokens.transparency;
+    let trans_on = t.surface_opacity < 0.999 || t.raised_opacity < 0.999 || t.frosted_glass;
+    if TRANSPARENCY_ENABLED_META.matches(query) {
+        hits.push(effect_hit(
+            TRANSPARENCY_ENABLED_META,
+            "Appearance \u{00B7} Transparency",
+            on_off(trans_on).to_owned(),
+            "settings-switch-transparency-enabled",
+        ));
+    }
+    if BACKDROP_BLUR_META.matches(query) {
+        let blur_dep = if !trans_on {
+            dep(
+                "Transparency effects",
+                false,
+                "Turn on Transparency effects and Frosted glass to adjust blur.",
+                "transparency-enabled",
+            )
+        } else {
+            dep(
+                "Frosted glass",
+                t.frosted_glass,
+                "Turn on Frosted glass to adjust backdrop blur.",
+                "frosted-glass",
+            )
+        };
+        let px = if t.frosted_glass {
+            t.backdrop_blur
+        } else {
+            0.0
+        };
+        hits.push(
+            effect_hit(
+                BACKDROP_BLUR_META,
+                "Appearance \u{00B7} Transparency",
+                format!("{px:.0} px"),
+                "appearance-backdrop-blur-slider",
+            )
+            .with_parent(blur_dep),
+        );
+    }
+}
+
+fn push_glow_and_shadow_hits(
+    state: &SettingsState,
+    query: &SearchQuery,
+    hits: &mut Vec<SearchResult>,
+) {
+    let tokens = &state.theme_snapshot.tokens;
+    let fx = &state.look.effects;
+    let glow_entries = [
+        (
+            BAR_GLOW_META,
+            on_off(fx.bar_glow).to_owned(),
+            "settings-switch-bar-glow",
+        ),
+        (
+            GLOW_BLUR_META,
+            format!("{:.0} px", tokens.effects.glow_blur),
+            "appearance-glow-blur-slider",
+        ),
+        (
+            GLOW_SPREAD_META,
+            format!("{:.0} px", tokens.effects.glow_spread),
+            "appearance-glow-spread-slider",
+        ),
+    ];
+    push_dependent_hits(
+        query,
+        hits,
+        &glow_entries,
+        &dep(
+            "Element glow",
+            fx.glow_on,
+            "Turn on Element glow to customize this setting.",
+            "element-glow",
+        ),
+    );
+    let shadow_entries = [
+        (
+            BAR_SHADOW_META,
+            on_off(fx.bar_shadow).to_owned(),
+            "settings-switch-bar-shadow",
+        ),
+        (
+            SHADOW_BLUR_META,
+            format!("{:.0} px", tokens.effects.shadow_blur),
+            "appearance-shadow-blur-slider",
+        ),
+        (
+            SHADOW_SPREAD_META,
+            format!("{:.0} px", tokens.effects.shadow_spread),
+            "appearance-shadow-spread-slider",
+        ),
+        (
+            SHADOW_OFFSET_Y_META,
+            format!("{:.0} px", tokens.effects.shadow_offset_y),
+            "appearance-shadow-offset-y-slider",
+        ),
+    ];
+    push_dependent_hits(
+        query,
+        hits,
+        &shadow_entries,
+        &dep(
+            "Drop shadow",
+            fx.shadow_on,
+            "Turn on Drop shadow to customize this setting.",
+            "drop-shadow",
+        ),
+    );
+}
+
+fn push_motion_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    if !SLIDE_GAP_META.matches(query) {
+        return;
+    }
+    let motion = &state.theme_snapshot.tokens.motion;
+    hits.push(
+        effect_hit(
+            SLIDE_GAP_META,
+            "Appearance \u{00B7} Motion",
+            format!("{:.0} px", motion.workspace_slide_gap),
+            "appearance-workspace-slide-gap-slider",
+        )
+        .with_parent(dep(
+            "Animations",
+            motion.animations_enabled,
+            "Turn on Animations to adjust workspace slide gap.",
+            "animations",
+        )),
+    );
+}
+
 pub(super) fn matches_query(query: &SearchQuery) -> bool {
     EFFECT_METAS.iter().any(|meta| meta.matches(query))
 }
@@ -197,7 +405,7 @@ fn opacity_rows(
     enabled: bool,
 ) {
     let look = &state.look;
-    if TRANSPARENCY_ENABLED_META.matches(query) {
+    if any_matches(query, TRANS_PARENT_METAS) {
         rows.push(Some(switch_row(
             look,
             TRANSPARENCY_ENABLED_META.row_spec(),
@@ -249,7 +457,7 @@ fn glass_rows(
 ) {
     let look = &state.look;
     let t = &state.theme_snapshot.tokens.transparency;
-    if FROSTED_GLASS_META.matches(query) {
+    if FROSTED_GLASS_META.matches(query) || BACKDROP_BLUR_META.matches(query) {
         rows.push(Some(switch_row(
             look,
             FROSTED_GLASS_META.row_spec().indented().disabled(!enabled),
@@ -373,7 +581,7 @@ impl EffectSwitch {
 fn glow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let look = &state.look;
     let fx = &look.effects;
-    if GLOW_META.matches(query) {
+    if any_matches(query, GLOW_PARENT_METAS) {
         rows.push(Some(EffectSwitch::Glow.row(look)));
     }
     if BAR_GLOW_META.matches(query) {
@@ -411,7 +619,7 @@ fn glow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<E
 fn shadow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let look = &state.look;
     let fx = &look.effects;
-    if SHADOW_META.matches(query) {
+    if any_matches(query, SHADOW_PARENT_METAS) {
         rows.push(Some(EffectSwitch::Shadow.row(look)));
     }
     if BAR_SHADOW_META.matches(query) {
@@ -486,7 +694,7 @@ fn menu_dimming(state: &SettingsState) -> El {
 fn motion_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let look = &state.look;
     let motion = &state.theme_snapshot.tokens.motion;
-    if ANIMATIONS_META.matches(query) {
+    if ANIMATIONS_META.matches(query) || SLIDE_GAP_META.matches(query) {
         rows.push(Some(switch_row(
             look,
             ANIMATIONS_META.row_spec(),

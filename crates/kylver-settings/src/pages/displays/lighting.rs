@@ -108,7 +108,7 @@ const DDC_META: SearchMeta = SearchMeta::new(
 const DDC_UNAVAILABLE_META: SearchMeta = SearchMeta::new(
     "displays-ddc-unavailable",
     "Display brightness",
-    "External monitor brightness requires hardware DDC/CI support over DisplayPort or HDMI.",
+    "External monitor brightness requires DDC/CI support. Enable DDC/CI in the monitor OSD menu and verify i2c-dev permissions.",
     "displays display monitor brightness ddc luminance external unavailable",
 );
 const NIGHT_LIGHT_META: SearchMeta = SearchMeta::new(
@@ -149,7 +149,7 @@ fn backlight_description(available: bool, device: Option<&str>) -> std::borrow::
         }
         (true, None) => std::borrow::Cow::Borrowed(BACKLIGHT_META.description),
         (false, _) => std::borrow::Cow::Borrowed(
-            "No kernel sysfs backlight interface detected for this panel.",
+            "No kernel sysfs backlight interface detected. Verify GPU backlight drivers or use display hardware controls.",
         ),
     }
 }
@@ -184,6 +184,155 @@ fn selected_brightness_matches(
         DDC_UNAVAILABLE_META
     };
     meta.matches(query)
+}
+
+fn backlight_hit(
+    state: &SettingsState,
+    sel: &OutputSummary,
+    query: &SearchQuery,
+) -> Option<crate::search_results::SearchResult> {
+    use crate::search_results::{HitSpec, SearchResult};
+    use crate::state::SettingsPage;
+
+    if !backlight_matches(state, query) {
+        return None;
+    }
+    let bl = &state.displays.backlight;
+    let value = if bl.available {
+        format!("{}%", bl.percent)
+    } else {
+        "Unavailable".to_owned()
+    };
+    let mut item = SearchResult::from_spec(HitSpec {
+        id: format!("displays-backlight-{}", sel.name),
+        page: SettingsPage::Displays,
+        destination: format!("Displays \u{00B7} {}", sel.name).into(),
+        title: format!("{} brightness (Built-in)", sel.name),
+        current_value: value,
+        scroll_key: format!("settings-row-displays-backlight-{}", sel.name),
+        focus_key: format!("displays-backlight-{}-slider", sel.name),
+    })
+    .with_connector(sel.name.clone());
+    if !bl.available {
+        item = item.with_unavailable(
+            "No kernel sysfs backlight detected. Check GPU backlight drivers or use monitor controls.",
+        );
+    }
+    Some(item)
+}
+
+fn ddc_hit(
+    state: &SettingsState,
+    sel: &OutputSummary,
+    query: &SearchQuery,
+) -> Option<crate::search_results::SearchResult> {
+    use crate::search_results::{HitSpec, SearchResult};
+    use crate::state::SettingsPage;
+
+    if !selected_brightness_matches(state, sel, query) {
+        return None;
+    }
+    let ddc = state.displays.ddc_brightness.get(&sel.name).copied();
+    let scroll_key = if ddc.is_some() {
+        format!("settings-row-displays-ddc-brightness-{}", sel.name)
+    } else {
+        format!("settings-row-displays-ddc-unavailable-{}", sel.name)
+    };
+    let mut item = SearchResult::from_spec(HitSpec {
+        id: format!("displays-ddc-{}", sel.name),
+        page: SettingsPage::Displays,
+        destination: format!("Displays \u{00B7} {}", sel.name).into(),
+        title: format!("{} brightness (DDC/CI)", sel.name),
+        current_value: ddc.map_or_else(|| "Unavailable".to_owned(), |p| format!("{p}%")),
+        scroll_key,
+        focus_key: format!("displays-ddc-{}-slider", sel.name),
+    })
+    .with_connector(sel.name.clone());
+    if ddc.is_none() {
+        item = item.with_unavailable(
+            "Enable DDC/CI in the monitor OSD menu and verify i2c-dev permissions.",
+        );
+    }
+    Some(item)
+}
+
+fn night_light_hit(
+    meta: SearchMeta,
+    value: String,
+    focus: &str,
+) -> crate::search_results::SearchResult {
+    crate::search_results::SearchResult::from_spec(crate::search_results::HitSpec {
+        id: meta.id.to_owned(),
+        page: crate::state::SettingsPage::Displays,
+        destination: "Displays \u{00B7} Night Light".into(),
+        title: meta.label.to_owned(),
+        current_value: value,
+        scroll_key: format!("settings-row-{}", meta.id),
+        focus_key: focus.to_owned(),
+    })
+}
+
+fn night_light_search_hits(
+    state: &SettingsState,
+    query: &SearchQuery,
+) -> Vec<crate::search_results::SearchResult> {
+    use crate::search_results::{ParentDependency, on_off};
+
+    let nl = &state.displays.night_light;
+    let dep = |reason: &'static str| ParentDependency {
+        label: "Night Light",
+        enabled: nl.enabled,
+        reason: reason.into(),
+        scroll_key: "settings-row-displays-night-light-enabled".to_owned(),
+        focus_key: "settings-switch-displays-night-light-enabled".to_owned(),
+    };
+    let mut hits = Vec::new();
+    if NIGHT_LIGHT_META.matches(query) {
+        hits.push(night_light_hit(
+            NIGHT_LIGHT_META,
+            on_off(nl.enabled).to_owned(),
+            "settings-switch-displays-night-light-enabled",
+        ));
+    }
+    if SCHEDULE_META.matches(query) {
+        hits.push(
+            night_light_hit(
+                SCHEDULE_META,
+                nl.mode.clone(),
+                "settings-row-displays-night-light-schedule",
+            )
+            .with_parent(dep("Turn on Night Light to change the schedule.")),
+        );
+    }
+    if TEMPERATURE_META.matches(query) {
+        hits.push(
+            night_light_hit(
+                TEMPERATURE_META,
+                format!("{} K", nl.target_night_kelvin),
+                "displays-night-light-kelvin-slider",
+            )
+            .with_parent(dep("Turn on Night Light to adjust color temperature.")),
+        );
+    }
+    hits
+}
+
+pub(super) fn search_hits(
+    state: &SettingsState,
+    selected: Option<&OutputSummary>,
+    query: &SearchQuery,
+) -> Vec<crate::search_results::SearchResult> {
+    let mut hits = Vec::new();
+    if let Some(sel) = selected {
+        let hit = if sel.internal {
+            backlight_hit(state, sel, query)
+        } else {
+            ddc_hit(state, sel, query)
+        };
+        hits.extend(hit);
+    }
+    hits.extend(night_light_search_hits(state, query));
+    hits
 }
 
 pub(super) fn brightness_matches_query(
@@ -395,6 +544,12 @@ fn external_ddc_row(state: &SettingsState, connector: &str, percent: u32, indent
     option_row(look, spec, slider)
 }
 
+fn should_show_night_light_parent(query: &SearchQuery) -> bool {
+    [NIGHT_LIGHT_META, SCHEDULE_META, TEMPERATURE_META]
+        .iter()
+        .any(|meta| meta.matches(query))
+}
+
 pub(super) fn night_light_section(
     state: &SettingsState,
     look: &KylverLook,
@@ -407,7 +562,7 @@ pub(super) fn night_light_section(
     let custom = nl.enabled && schedule == NightLightSchedule::Custom;
     let has_hdr_night_light = nl.enabled && nl.active && has_active_hdr_output(state);
 
-    if NIGHT_LIGHT_META.matches(query) {
+    if should_show_night_light_parent(query) {
         append_status(look, nl, has_hdr_night_light, &mut rows);
     }
     if SCHEDULE_META.matches(query) {
@@ -550,11 +705,11 @@ fn schedule_row(look: &KylverLook, nl: &NightLightSettings, schedule: NightLight
         )
     };
 
-    option_row(
-        look,
-        SCHEDULE_META.row_spec().indented().disabled(disabled),
-        control,
-    )
+    let mut spec = SCHEDULE_META.row_spec().indented().disabled(disabled);
+    if disabled {
+        spec.description = "Requires Night Light to be turned on.";
+    }
+    option_row(look, spec, control)
 }
 
 fn start_hour_row(look: &KylverLook, nl: &NightLightSettings) -> El {
@@ -645,9 +800,9 @@ fn temperature_row(state: &SettingsState) -> El {
 
     let control = row().gap(10.0).items_center().child(swatch).child(slider);
 
-    option_row(
-        look,
-        TEMPERATURE_META.row_spec().indented().disabled(disabled),
-        control,
-    )
+    let mut spec = TEMPERATURE_META.row_spec().indented().disabled(disabled);
+    if disabled {
+        spec.description = "Requires Night Light to be turned on.";
+    }
+    option_row(look, spec, control)
 }

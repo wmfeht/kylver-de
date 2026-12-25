@@ -20,7 +20,8 @@ use crate::controls::{
 use crate::font_picker::{self, FontSlot};
 use crate::host::BASE_FONT_SIZE_STOPS;
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, SearchResult};
+use crate::state::{SettingsPage, SettingsState};
 
 mod effects;
 mod theme;
@@ -113,6 +114,39 @@ const APPEARANCE_METAS: &[SearchMeta] = &[
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let t = &state.theme_snapshot.tokens;
+    if INNER_GAP_META.matches(query) {
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: INNER_GAP_META.id.to_owned(),
+            page: SettingsPage::Appearance,
+            destination: "Appearance \u{00B7} Window spacing".into(),
+            title: INNER_GAP_META.label.to_owned(),
+            current_value: format!("{:.0} px", t.space.inner_gap),
+            scroll_key: format!("settings-row-{}", INNER_GAP_META.id),
+            focus_key: "appearance-window-inner-gap-slider".to_owned(),
+        }));
+    }
+    if OUTER_GAP_META.matches(query) {
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: OUTER_GAP_META.id.to_owned(),
+            page: SettingsPage::Appearance,
+            destination: "Appearance \u{00B7} Window spacing".into(),
+            title: OUTER_GAP_META.label.to_owned(),
+            current_value: format!("{:.0} px", t.space.outer_gap),
+            scroll_key: format!("settings-row-{}", OUTER_GAP_META.id),
+            focus_key: "appearance-window-outer-gap-slider".to_owned(),
+        }));
+    }
+    hits.extend(effects::search_hits(state, query));
+    hits
 }
 
 #[must_use]

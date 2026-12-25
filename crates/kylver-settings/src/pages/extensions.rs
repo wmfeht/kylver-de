@@ -24,7 +24,8 @@ use crate::schema_form::{
     SchemaFormTarget, build_schema_rows, field_matches_query, schema_matches_query,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, SearchResult};
+use crate::state::{SettingsPage, SettingsState};
 
 /// Searchable keywords for global settings search across the Extensions & Scripts page.
 pub const SEARCH_KEYWORDS: &str = "extensions scripts luau plugins layouts decorations master dwindle scroll floating reload edit schema settings error traceback bundled user override focus policy hover click workspace layouts.toml manifest.toml";
@@ -51,6 +52,60 @@ const EXTENSIONS_LIST_META: SearchMeta = SearchMeta::new(
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    if layout_matches(state, query) {
+        let active_label = format_layout_label(&state.diagnostics.active_layout);
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: WINDOW_LAYOUTS_META.id.to_owned(),
+            page: SettingsPage::Extensions,
+            destination: "Extensions \u{00B7} Layouts".into(),
+            title: WINDOW_LAYOUTS_META.label.to_owned(),
+            current_value: active_label,
+            scroll_key: "settings-row-extensions-window-layouts".to_owned(),
+            focus_key: "settings-choice-extensions-active-layout".to_owned(),
+        }));
+    }
+    if decoration_matches(state, query) {
+        let active_deco = state.diagnostics.active_decoration.as_str();
+        let deco_label = state
+            .decorations
+            .iter()
+            .find(|d| d.id == active_deco)
+            .map_or_else(|| format_layout_label(active_deco), |d| d.name.clone());
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: WINDOW_DECORATIONS_META.id.to_owned(),
+            page: SettingsPage::Extensions,
+            destination: "Extensions \u{00B7} Decorations".into(),
+            title: WINDOW_DECORATIONS_META.label.to_owned(),
+            current_value: deco_label,
+            scroll_key: "settings-row-extensions-window-decorations".to_owned(),
+            focus_key: "settings-choice-extensions-active-decoration".to_owned(),
+        }));
+    }
+    for ext in &state.extensions {
+        if extension_matches(ext, query) {
+            hits.push(
+                SearchResult::from_spec(HitSpec {
+                    id: format!("extension-{}", ext.id),
+                    page: SettingsPage::Extensions,
+                    destination: "Extensions \u{00B7} Plugins".into(),
+                    title: ext.name.clone(),
+                    current_value: if ext.enabled { "Enabled" } else { "Disabled" }.to_owned(),
+                    scroll_key: format!("extensions-row-{}", ext.id),
+                    focus_key: format!("extensions-toggle-{}", ext.id),
+                })
+                .with_extension(ext.id.clone()),
+            );
+        }
+    }
+    hits
 }
 
 fn any_layout_section_matches(state: &SettingsState, query: &SearchQuery) -> bool {

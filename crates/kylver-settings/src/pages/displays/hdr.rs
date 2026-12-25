@@ -37,7 +37,7 @@ const OPEN_CONFIG_META: SearchMeta = SearchMeta::new(
     "hdr-open-config",
     "Advanced HDR settings",
     "Edit MaxCLL/MaxFALL, min luminance, EOTF/gamma, tone mapping, ITM/AutoHDR, gamut, bpc, and metadata mode in hdr.toml.",
-    "hdr config toml advanced maxcll maxfall min luminance eotf gamma tone mapping bt2390 itm autohdr gamut bpc metadata open editor",
+    "hdr config toml advanced maxcll maxfall min luminance peak luminance eotf gamma tone mapping bt2390 itm autohdr gamut bpc metadata open editor",
 );
 const FORCE_CAPABLE_META: SearchMeta = SearchMeta::new(
     "hdr-force-capable",
@@ -60,26 +60,37 @@ fn wizard_active_on(state: &SettingsState, selected: &OutputSummary) -> bool {
     wizard.is_active() && wizard.active_output() == Some(selected.name.as_str())
 }
 
+pub(super) fn peak_luminance_query(query: &SearchQuery) -> bool {
+    !query.is_empty() && query.matches_fields(&["peak", "luminance"])
+}
+
+fn matches_active_calibration(
+    state: &SettingsState,
+    selected: &OutputSummary,
+    cfg: &OutputHdrConfig,
+    query: &SearchQuery,
+) -> bool {
+    let wizard_entry = !wizard_active_on(state, selected);
+    if wizard_entry && hdr_calibration_view::wizard_matches_query(query) {
+        return true;
+    }
+    let white_desc = sdr_white_description(cfg);
+    SDR_WHITE_META.matches_with(query, &[white_desc.as_str()]) || OPEN_CONFIG_META.matches(query)
+}
+
 pub(super) fn calibration_matches_query(
     state: &SettingsState,
     selected: &OutputSummary,
     query: &SearchQuery,
 ) -> bool {
     let cfg = state.hdr_output_config(&selected.name);
-    let show_active = is_hdr_controls_visible(selected);
-    let show_force = should_show_force_capable(selected, &cfg);
-    let show_wizard_entry = show_active && !wizard_active_on(state, selected);
-    if show_force && FORCE_CAPABLE_META.matches(query) {
+    if should_show_force_capable(selected, &cfg) && FORCE_CAPABLE_META.matches(query) {
         return true;
     }
-    if show_wizard_entry && hdr_calibration_view::wizard_matches_query(query) {
-        return true;
+    if is_hdr_controls_visible(selected) {
+        return matches_active_calibration(state, selected, &cfg, query);
     }
-    if !show_active {
-        return false;
-    }
-    let white_desc = sdr_white_description(&cfg);
-    SDR_WHITE_META.matches_with(query, &[white_desc.as_str()]) || OPEN_CONFIG_META.matches(query)
+    selected.enabled && peak_luminance_query(query)
 }
 
 /// Resolves the effective SDR -> HDR defaults for `output` by overlaying its sparse
@@ -148,10 +159,12 @@ pub(super) fn calibration_section(
     }
     if show_active {
         append_active_rows(ctx, target, &mut rows);
+    } else if selected.enabled && peak_luminance_query(ctx.query) {
+        rows.push(Some(open_config_inactive_row(look, selected, &cfg)));
     }
     ctx.push_if(
         &mut rows,
-        show_force && ctx.matches(FORCE_CAPABLE_META),
+        show_force && (ctx.matches(FORCE_CAPABLE_META) || peak_luminance_query(ctx.query)),
         || force_capable_row(look, target),
     );
     group_card(look, rows)
@@ -275,6 +288,190 @@ fn sdr_content_brightness_row(
             .child(slider)
             .child(reset),
     )
+}
+
+fn open_config_inactive_row(
+    look: &KylverLook,
+    selected: &OutputSummary,
+    cfg: &OutputHdrConfig,
+) -> El {
+    let key = format!("{}-{}", OPEN_CONFIG_META.id, selected.name);
+    let desc = if !selected.hdr_capable && !cfg.force_hdr_capable {
+        "No CTA-861 HDR metadata detected on this display. Enable 'Allow unverified HDR (EDID override)' below if supported, or edit peak luminance in hdr.toml."
+    } else {
+        "Requires High Dynamic Range (HDR) to be turned on for live HDR output. Peak luminance and MaxCLL/MaxFALL can be edited in hdr.toml."
+    };
+    let btn = action_button(
+        look,
+        format!("{key}-btn"),
+        "Open hdr.toml",
+        Some(IconName::FileCode),
+        false,
+        false,
+        |s, _| s.open_hdr_config_in_editor(),
+    );
+    option_row(
+        look,
+        RowSpec {
+            key: &key,
+            description: desc,
+            ..OPEN_CONFIG_META.row_spec()
+        }
+        .indented(),
+        btn,
+    )
+}
+
+fn hdr_toggle_hit(
+    state: &SettingsState,
+    selected: &OutputSummary,
+    query: &SearchQuery,
+) -> Option<crate::search_results::SearchResult> {
+    use crate::search_results::{HitSpec, SearchResult, on_off};
+    use crate::state::SettingsPage;
+
+    let hdr_desc = hdr_toggle_description(state, selected);
+    if !HDR_TOGGLE_META.matches_with(query, &[hdr_desc]) {
+        return None;
+    }
+    let capable = selected.hdr_capable || state.hdr_output_config(&selected.name).force_hdr_capable;
+    let show_active = is_hdr_controls_visible(selected);
+    let value = if !capable {
+        "Unsupported"
+    } else if show_active {
+        "Active"
+    } else {
+        on_off(selected.hdr_enabled)
+    };
+    let mut item = SearchResult::from_spec(HitSpec {
+        id: format!("displays-hdr-{}", selected.name),
+        page: SettingsPage::Displays,
+        destination: format!("Displays \u{00B7} {}", selected.name).into(),
+        title: HDR_TOGGLE_META.label.to_owned(),
+        current_value: value.to_owned(),
+        scroll_key: "settings-row-displays-hdr".to_owned(),
+        focus_key: format!("displays-hdr-toggle-{}", selected.name),
+    })
+    .with_connector(selected.name.clone());
+    if !capable {
+        item = item.with_unavailable(
+            "No CTA-861 HDR metadata detected. Enable 'Allow unverified HDR (EDID override)' if your display supports HDR.",
+        );
+    }
+    Some(item)
+}
+
+fn peak_config_value(show_active: bool, capable: bool) -> &'static str {
+    match (show_active, capable) {
+        (true, _) => "hdr.toml",
+        (false, true) => "HDR off \u{00B7} hdr.toml",
+        (false, false) => "Unsupported \u{00B7} hdr.toml",
+    }
+}
+
+fn peak_config_matches(selected: &OutputSummary, show_active: bool, query: &SearchQuery) -> bool {
+    if show_active {
+        OPEN_CONFIG_META.matches(query)
+    } else {
+        selected.enabled && peak_luminance_query(query)
+    }
+}
+
+fn peak_config_hit(
+    selected: &OutputSummary,
+    capable: bool,
+    show_active: bool,
+    query: &SearchQuery,
+) -> Option<crate::search_results::SearchResult> {
+    use crate::search_results::{HitSpec, SearchResult};
+    use crate::state::SettingsPage;
+
+    if !peak_config_matches(selected, show_active, query) {
+        return None;
+    }
+    let mut item = SearchResult::from_spec(HitSpec {
+        id: format!("hdr-open-config-{}", selected.name),
+        page: SettingsPage::Displays,
+        destination: format!("Displays \u{00B7} {}", selected.name).into(),
+        title: "Peak luminance & HDR config".to_owned(),
+        current_value: peak_config_value(show_active, capable).to_owned(),
+        scroll_key: format!("settings-row-hdr-open-config-{}", selected.name),
+        focus_key: format!("hdr-open-config-{}-btn", selected.name),
+    })
+    .with_connector(selected.name.clone());
+    if !show_active {
+        item = item.with_parent(peak_parent_dep(selected, capable));
+    }
+    Some(item)
+}
+
+fn peak_parent_dep(
+    selected: &OutputSummary,
+    capable: bool,
+) -> crate::search_results::ParentDependency {
+    let (reason, focus_key) = if capable {
+        (
+            "Turn on High Dynamic Range (HDR) to activate peak luminance output.",
+            format!("displays-hdr-toggle-{}", selected.name),
+        )
+    } else {
+        (
+            "Display lacks verified HDR metadata; enable EDID override or edit hdr.toml.",
+            format!("hdr-force-capable-{}", selected.name),
+        )
+    };
+    crate::search_results::ParentDependency {
+        label: "High Dynamic Range (HDR)",
+        enabled: false,
+        reason: reason.into(),
+        scroll_key: "settings-row-displays-hdr".to_owned(),
+        focus_key,
+    }
+}
+
+fn sdr_white_hit(
+    state: &SettingsState,
+    selected: &OutputSummary,
+    cfg: &OutputHdrConfig,
+    query: &SearchQuery,
+) -> Option<crate::search_results::SearchResult> {
+    use crate::search_results::{HitSpec, SearchResult};
+    use crate::state::SettingsPage;
+
+    let white_desc = sdr_white_description(cfg);
+    if !SDR_WHITE_META.matches_with(query, &[white_desc.as_str()]) {
+        return None;
+    }
+    let sdr = effective_output_sdr(state, cfg);
+    Some(
+        SearchResult::from_spec(HitSpec {
+            id: format!("hdr-sdr-white-{}", selected.name),
+            page: SettingsPage::Displays,
+            destination: format!("Displays \u{00B7} {}", selected.name).into(),
+            title: SDR_WHITE_META.label.to_owned(),
+            current_value: format!("{:.0} nit", sdr.sdr_white_nits),
+            scroll_key: format!("settings-row-hdr-sdr-white-{}", selected.name),
+            focus_key: format!("hdr-sdr-white-{}-slider", selected.name),
+        })
+        .with_connector(selected.name.clone()),
+    )
+}
+
+pub(super) fn search_hits(
+    state: &SettingsState,
+    selected: &OutputSummary,
+    query: &SearchQuery,
+) -> Vec<crate::search_results::SearchResult> {
+    let cfg = state.hdr_output_config(&selected.name);
+    let capable = selected.hdr_capable || cfg.force_hdr_capable;
+    let show_active = is_hdr_controls_visible(selected);
+    let mut hits = Vec::new();
+    hits.extend(hdr_toggle_hit(state, selected, query));
+    hits.extend(peak_config_hit(selected, capable, show_active, query));
+    if show_active {
+        hits.extend(sdr_white_hit(state, selected, &cfg, query));
+    }
+    hits
 }
 
 fn open_config_row(look: &KylverLook, selected: &OutputSummary) -> El {

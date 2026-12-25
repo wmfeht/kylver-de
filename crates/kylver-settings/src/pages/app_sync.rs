@@ -21,7 +21,8 @@ use crate::controls::{
 };
 use crate::schema_form::{SchemaFormTarget, schema_matches_query};
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::{SettingsState, is_safe_sync_target_id};
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+use crate::state::{SettingsPage, SettingsState, is_safe_sync_target_id};
 
 mod detail;
 mod preview;
@@ -112,6 +113,46 @@ pub fn summarize_sync_targets(targets: &[SyncPluginDescriptor]) -> (usize, usize
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    if SYNC_ENABLED_META.matches(query) {
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: SYNC_ENABLED_META.id.to_owned(),
+            page: SettingsPage::AppSync,
+            destination: "App Sync".into(),
+            title: SYNC_ENABLED_META.label.to_owned(),
+            current_value: on_off(state.sync_enabled).to_owned(),
+            scroll_key: "settings-row-app-sync-enabled".to_owned(),
+            focus_key: "settings-switch-app-sync-enabled".to_owned(),
+        }));
+    }
+    if SYNC_AUTO_META.matches(query) {
+        hits.push(
+            SearchResult::from_spec(HitSpec {
+                id: SYNC_AUTO_META.id.to_owned(),
+                page: SettingsPage::AppSync,
+                destination: "App Sync".into(),
+                title: SYNC_AUTO_META.label.to_owned(),
+                current_value: on_off(state.sync_auto).to_owned(),
+                scroll_key: "settings-row-app-sync-auto".to_owned(),
+                focus_key: "settings-switch-app-sync-auto".to_owned(),
+            })
+            .with_parent(ParentDependency {
+                label: SYNC_ENABLED_META.label,
+                enabled: state.sync_enabled,
+                reason: "Turn on external app sync to enable automatic syncing.".into(),
+                scroll_key: "settings-row-app-sync-enabled".to_owned(),
+                focus_key: "settings-switch-app-sync-enabled".to_owned(),
+            }),
+        );
+    }
+    hits
 }
 
 #[must_use]
@@ -361,7 +402,7 @@ fn feedback_banner(look: &KylverLook, message: &str) -> El {
 fn top_controls_card(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let mut rows = Vec::new();
 
-    if SYNC_ENABLED_META.matches(query) {
+    if SYNC_ENABLED_META.matches(query) || SYNC_AUTO_META.matches(query) {
         rows.push(Some(switch_row(
             look,
             SYNC_ENABLED_META.row_spec(),

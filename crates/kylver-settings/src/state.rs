@@ -113,6 +113,8 @@ pub(crate) struct NavState {
     pub(crate) rail: RailState,
     pub(crate) page_scroll: PageScrollState,
     pub(crate) status_banner_page: Option<SettingsPage>,
+    pub(crate) pending_focus_target: Option<String>,
+    pub(crate) search_return: Option<crate::search_results::SearchReturnState>,
 }
 
 impl PageScrollState {
@@ -637,6 +639,7 @@ impl SettingsState {
         }
         self.page = page;
         self.pending_scroll_target = None;
+        self.nav.pending_focus_target = None;
         if page_changed {
             self.nav.page_scroll.pending_offset = Some(self.nav.page_scroll.saved_offset(page));
             self.nav.page_scroll.mark_awaiting_sync();

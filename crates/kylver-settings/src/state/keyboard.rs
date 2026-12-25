@@ -17,11 +17,19 @@ impl SettingsState {
         if let Some(active_id) = self.recording_keybind.clone() {
             return self.handle_recorded_key(&active_id, ev, tx);
         }
+        if !tx.key_repeat() && self.is_search_back_shortcut(ev) {
+            return self.return_to_search(tx);
+        }
         if ev.key != Key::Escape || tx.key_repeat() {
             return false;
         }
         self.dismiss_topmost(tx);
         true
+    }
+
+    fn is_search_back_shortcut(&self, ev: &KeyEvent) -> bool {
+        self.search_return().is_some()
+            && (ev.key == Key::BrowserBack || (ev.mods.alt && ev.key == Key::Left))
     }
 
     fn handle_recorded_key(&mut self, active_id: &str, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -106,6 +114,14 @@ impl SettingsState {
         }
         if self.startup_add_open {
             self.cancel_startup_add_form();
+            return;
+        }
+        if !self.search_query.text.is_empty() {
+            self.search_query.clear();
+            tx.focus("settings-search", true);
+            return;
+        }
+        if self.return_to_search(tx) {
             return;
         }
         self.close(tx);

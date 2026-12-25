@@ -16,7 +16,8 @@ use crate::controls::{
     group_card, keyed_number_stepper, option_row, segmented_toggles, slider_field_el, switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+use crate::state::{SettingsPage, SettingsState};
 
 const BAR_POSITION_META: SearchMeta = SearchMeta::new(
     "bar-position",
@@ -141,6 +142,120 @@ const OPTION_METAS: &[SearchMeta] = &[
     DISPLAY_CUTOUTS_META,
 ];
 
+fn bar_hit(meta: SearchMeta, dest: &'static str, value: String, focus: &str) -> SearchResult {
+    SearchResult::from_spec(HitSpec {
+        id: meta.id.to_owned(),
+        page: SettingsPage::Bar,
+        destination: dest.into(),
+        title: meta.label.to_owned(),
+        current_value: value,
+        scroll_key: format!("settings-row-{}", meta.id),
+        focus_key: focus.to_owned(),
+    })
+}
+
+struct MarginHitSpec {
+    meta: SearchMeta,
+    px: f32,
+    floating: bool,
+    focus: &'static str,
+    reason: &'static str,
+}
+
+fn margin_hit(spec: MarginHitSpec) -> SearchResult {
+    let value = if spec.floating {
+        format!("{:.0} px", spec.px)
+    } else {
+        format!("{:.0} px (Docked)", spec.px)
+    };
+    bar_hit(spec.meta, "Bar \u{00B7} Placement", value, spec.focus).with_parent(ParentDependency {
+        label: "Floating bar",
+        enabled: spec.floating,
+        reason: spec.reason.into(),
+        scroll_key: "settings-row-bar-floating".to_owned(),
+        focus_key: "settings-switch-bar-floating".to_owned(),
+    })
+}
+
+pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    let mut hits = Vec::new();
+    let bar = &state.shell_config.bar;
+    if BAR_FLOATING_META.matches(query) {
+        let mode = if bar.floating { "Floating" } else { "Docked" };
+        hits.push(bar_hit(
+            BAR_FLOATING_META,
+            "Bar \u{00B7} Placement",
+            mode.to_owned(),
+            "settings-switch-bar-floating",
+        ));
+    }
+    if BAR_MARGIN_X_META.matches(query) {
+        hits.push(margin_hit(MarginHitSpec {
+            meta: BAR_MARGIN_X_META,
+            px: bar.floating_margin_x,
+            floating: bar.floating,
+            focus: "bar-floating-margin-x-inc",
+            reason: "Turn on Floating bar to edit horizontal margin.",
+        }));
+    }
+    if BAR_MARGIN_Y_META.matches(query) {
+        hits.push(margin_hit(MarginHitSpec {
+            meta: BAR_MARGIN_Y_META,
+            px: bar.floating_margin_y,
+            floating: bar.floating,
+            focus: "bar-floating-margin-y-inc",
+            reason: "Turn on Floating bar to edit vertical margin.",
+        }));
+    }
+    push_other_bar_hits(state, query, &mut hits);
+    hits
+}
+
+fn push_other_bar_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    let bar = &state.shell_config.bar;
+    if BAR_POSITION_META.matches(query) {
+        hits.push(bar_hit(
+            BAR_POSITION_META,
+            "Bar \u{00B7} Placement",
+            format!("{:?}", bar.position),
+            "settings-row-bar-position",
+        ));
+    }
+    if BAR_VISIBLE_META.matches(query) {
+        hits.push(bar_hit(
+            BAR_VISIBLE_META,
+            "Bar \u{00B7} Behavior",
+            on_off(!state.diagnostics.bar_hidden).to_owned(),
+            "settings-switch-bar-visible",
+        ));
+    }
+    if BAR_TARGET_MONITOR_META.matches(query) || output_matches(state, query) {
+        let specific = bar.display_mode == BarDisplayMode::Output;
+        let value = bar
+            .display_output
+            .clone()
+            .unwrap_or_else(|| "Primary".to_owned());
+        hits.push(
+            SearchResult::from_spec(HitSpec {
+                id: BAR_TARGET_MONITOR_META.id.to_owned(),
+                page: SettingsPage::Bar,
+                destination: "Bar \u{00B7} Behavior".into(),
+                title: BAR_TARGET_MONITOR_META.label.to_owned(),
+                current_value: value,
+                scroll_key: "settings-row-bar-display-output".to_owned(),
+                focus_key: "settings-choice-settings-bar-display-output".to_owned(),
+            })
+            .with_parent(ParentDependency {
+                label: "Display on monitors",
+                enabled: specific,
+                reason: "Choose Specific to select a target monitor.".into(),
+                scroll_key: "settings-row-bar-display-mode".to_owned(),
+                focus_key: "settings-row-bar-display-mode".to_owned(),
+            }),
+        );
+    }
+}
+
 pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     OPTION_METAS.iter().any(|meta| meta.matches(query)) || output_matches(state, query)
 }
@@ -222,6 +337,12 @@ pub(super) fn placement_section(
     group_card(look, rows)
 }
 
+fn show_floating_switch(query: &SearchQuery) -> bool {
+    [BAR_FLOATING_META, BAR_MARGIN_X_META, BAR_MARGIN_Y_META]
+        .iter()
+        .any(|meta| meta.matches(query))
+}
+
 fn size_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let look = &state.look;
     let bar = &state.shell_config.bar;
@@ -244,7 +365,7 @@ fn size_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<E
         )));
     }
 
-    if BAR_FLOATING_META.matches(query) {
+    if show_floating_switch(query) {
         rows.push(Some(switch_row(
             look,
             BAR_FLOATING_META.row_spec(),
@@ -256,48 +377,64 @@ fn size_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<E
     }
 }
 
-fn margin_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
+struct MarginSpec {
+    meta: SearchMeta,
+    key: &'static str,
+    value: f32,
+    max: f64,
+    disabled_desc: &'static str,
+    apply: fn(&mut SettingsState, f64, &mut rune::Tx),
+}
+
+fn margin_row(state: &SettingsState, spec: MarginSpec) -> El {
     let look = &state.look;
+    let disabled = !state.shell_config.bar.floating;
+    let desc = if disabled {
+        spec.disabled_desc
+    } else {
+        spec.meta.description
+    };
+    let ctrl = keyed_number_stepper(
+        look,
+        spec.key.to_owned(),
+        spec.meta.label.to_owned(),
+        f64::from(spec.value),
+        Range::new(0.0, spec.max, 2.0),
+        "px",
+        disabled,
+        spec.apply,
+    );
+    let mut row_spec = spec.meta.row_spec().indented().disabled(disabled);
+    row_spec.description = desc;
+    option_row(look, row_spec, ctrl)
+}
+
+fn margin_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let bar = &state.shell_config.bar;
     if BAR_MARGIN_X_META.matches(query) {
-        let disabled = !bar.floating;
-        let ctrl = keyed_number_stepper(
-            look,
-            "bar-floating-margin-x".to_owned(),
-            "Floating horizontal margin".to_owned(),
-            f64::from(bar.floating_margin_x),
-            Range::new(0.0, 48.0, 2.0),
-            "px",
-            disabled,
-            |s, v, _| {
-                s.update_shell_config(|cfg| cfg.bar.floating_margin_x = v as f32);
+        rows.push(Some(margin_row(
+            state,
+            MarginSpec {
+                meta: BAR_MARGIN_X_META,
+                key: "bar-floating-margin-x",
+                value: bar.floating_margin_x,
+                max: 48.0,
+                disabled_desc: "Requires Floating bar to be turned on (0\u{2013}48 px).",
+                apply: |s, v, _| s.update_shell_config(|cfg| cfg.bar.floating_margin_x = v as f32),
             },
-        );
-        rows.push(Some(option_row(
-            look,
-            BAR_MARGIN_X_META.row_spec().indented().disabled(disabled),
-            ctrl,
         )));
     }
-
     if BAR_MARGIN_Y_META.matches(query) {
-        let disabled = !bar.floating;
-        let ctrl = keyed_number_stepper(
-            look,
-            "bar-floating-margin-y".to_owned(),
-            "Floating vertical margin".to_owned(),
-            f64::from(bar.floating_margin_y),
-            Range::new(0.0, 32.0, 2.0),
-            "px",
-            disabled,
-            |s, v, _| {
-                s.update_shell_config(|cfg| cfg.bar.floating_margin_y = v as f32);
+        rows.push(Some(margin_row(
+            state,
+            MarginSpec {
+                meta: BAR_MARGIN_Y_META,
+                key: "bar-floating-margin-y",
+                value: bar.floating_margin_y,
+                max: 32.0,
+                disabled_desc: "Requires Floating bar to be turned on (0\u{2013}32 px).",
+                apply: |s, v, _| s.update_shell_config(|cfg| cfg.bar.floating_margin_y = v as f32),
             },
-        );
-        rows.push(Some(option_row(
-            look,
-            BAR_MARGIN_Y_META.row_spec().indented().disabled(disabled),
-            ctrl,
         )));
     }
 }
@@ -342,6 +479,27 @@ fn format_output_choice_label(connector: &str, is_primary: bool, enabled: bool) 
     }
 }
 
+fn display_mode_row(look: &KylverLook, mode: BarDisplayMode) -> El {
+    let control = segmented_toggles(
+        look,
+        "settings-bar-display-mode",
+        choices(
+            mode,
+            &[
+                ("All monitors", BarDisplayMode::All),
+                ("Primary", BarDisplayMode::Primary),
+                ("Specific", BarDisplayMode::Output),
+            ],
+            SettingsState::set_bar_display_mode,
+        ),
+    );
+    option_row(look, BAR_DISPLAY_MODE_META.row_spec(), control)
+}
+
+fn should_show_target_monitor(state: &SettingsState, query: &SearchQuery) -> bool {
+    (!query.is_empty() && output_matches(state, query)) || BAR_TARGET_MONITOR_META.matches(query)
+}
+
 pub(super) fn behavior_section(
     state: &SettingsState,
     query: &SearchQuery,
@@ -360,30 +518,11 @@ pub(super) fn behavior_section(
         )));
     }
 
-    if BAR_DISPLAY_MODE_META.matches(query) {
-        let mode = bar.display_mode;
-        let control = segmented_toggles(
-            look,
-            "settings-bar-display-mode",
-            choices(
-                mode,
-                &[
-                    ("All monitors", BarDisplayMode::All),
-                    ("Primary", BarDisplayMode::Primary),
-                    ("Specific", BarDisplayMode::Output),
-                ],
-                SettingsState::set_bar_display_mode,
-            ),
-        );
-        rows.push(Some(option_row(
-            look,
-            BAR_DISPLAY_MODE_META.row_spec(),
-            control,
-        )));
+    let show_target_monitor = should_show_target_monitor(state, query);
+    if BAR_DISPLAY_MODE_META.matches(query) || show_target_monitor {
+        rows.push(Some(display_mode_row(look, bar.display_mode)));
     }
-
-    let output_matches_query = !query.is_empty() && output_matches(state, query);
-    if output_matches_query || BAR_TARGET_MONITOR_META.matches(query) {
+    if show_target_monitor {
         rows.push(Some(target_monitor(state, menu_layer)));
     }
     if WORKSPACE_COUNT_META.matches(query) {
@@ -508,7 +647,9 @@ fn target_monitor(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
 
     let current_label = output_label(state, saved_target, primary_name);
     let control = output_control(state, primary_name, current_label, menu_layer);
-    let desc = if !disabled && target_disconnected {
+    let desc = if disabled {
+        "Requires Display on monitors set to Specific."
+    } else if target_disconnected {
         "Selected display is currently unavailable — falling back to the primary monitor until reconnected."
     } else {
         "Monitor connector that hosts the status bar in Specific mode (falls back to primary if disconnected)."

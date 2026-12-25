@@ -15,6 +15,7 @@ use crate::controls::{
 };
 
 use crate::search::{SearchMeta, SearchQuery};
+use crate::search_results::SearchResult;
 use crate::state::SettingsState;
 
 mod actions;
@@ -66,6 +67,14 @@ const LOCK_METAS: &[SearchMeta] = &[
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    idle::search_hits(state, query)
 }
 
 #[must_use]

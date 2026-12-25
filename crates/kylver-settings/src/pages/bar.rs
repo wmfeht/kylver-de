@@ -12,6 +12,7 @@ use crate::controls::{
     section_heading,
 };
 use crate::search::{SearchMeta, SearchQuery};
+use crate::search_results::SearchResult;
 use crate::state::SettingsState;
 
 mod options;
@@ -285,6 +286,14 @@ pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right backg
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    options::search_hits(state, query)
 }
 
 #[must_use]
