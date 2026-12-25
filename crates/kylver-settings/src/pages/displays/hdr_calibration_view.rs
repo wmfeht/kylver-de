@@ -72,7 +72,7 @@ pub(super) fn calibration_wizard_section(
     let wizard = &state.hdr.calibration_wizard;
     let active_here = wizard.is_active() && wizard.active_output() == Some(selected.name.as_str());
     if !active_here {
-        return group_card(look, vec![Some(idle_view(state, selected))]);
+        return group_card(look, vec![Some(calibration_entry_row(state, selected))]);
     }
     let mut rows = vec![Some(step_indicator_row(look, wizard.step_kind()))];
     append_active_phase_rows(state, wizard, menu_layer, &mut rows);
@@ -134,18 +134,43 @@ fn append_active_phase_rows(
     }
 }
 
-fn idle_view(state: &SettingsState, selected: &OutputSummary) -> El {
-    let look = &state.look;
+fn lut_basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn calibration_entry_summary(state: &SettingsState, selected: &OutputSummary) -> String {
     let cfg = state.hdr_output_config(&selected.name);
-    let summary = match (
+    let active_lut = cfg.calibration_enabled.then(|| {
+        state
+            .hdr
+            .calibration_status
+            .get(&selected.name)
+            .and_then(|st| st.active_lut.as_ref())
+            .map(|lut| lut.profile.as_str())
+            .or(cfg.calibration_profile.as_deref())
+            .map(lut_basename)
+    });
+    let de_summary = match (
         cfg.calibration_avg_de2000.as_option(),
         cfg.calibration_max_de2000.as_option(),
     ) {
-        (Some(avg), Some(max)) => format!("Last profile: avg \u{0394}E {avg:.2}, max {max:.2}"),
-        _ => WIZARD_META.description.to_owned(),
+        (Some(avg), Some(max)) => Some(format!("avg \u{0394}E {avg:.2}, max {max:.2}")),
+        _ => None,
     };
+    match (active_lut.flatten(), de_summary) {
+        (Some(name), Some(de)) => format!("Active LUT: {name} \u{00B7} {de}"),
+        (Some(name), None) => format!("Active LUT: {name}"),
+        (None, Some(de)) => format!("Last profile: {de}"),
+        (None, None) => WIZARD_META.description.to_owned(),
+    }
+}
+
+pub(super) fn calibration_entry_row(state: &SettingsState, selected: &OutputSummary) -> El {
+    let look = &state.look;
+    let cfg = state.hdr_output_config(&selected.name);
+    let summary = calibration_entry_summary(state, selected);
     let output = selected.name.clone();
-    let hdr_enabled = selected.hdr_enabled;
+    let hdr_active = selected.hdr_active;
     let start_btn = action_button(
         look,
         format!("hdr-cal-start-{}", selected.name),
@@ -153,7 +178,7 @@ fn idle_view(state: &SettingsState, selected: &OutputSummary) -> El {
         Some(IconName::Sliders),
         true,
         !selected.enabled,
-        move |s, _| s.start_hdr_calibration(&output, hdr_enabled),
+        move |s, _| s.start_hdr_calibration(&output, hdr_active),
     );
     let mut controls = row().gap(8.0).items_center();
     if cfg.calibration_enabled {
@@ -162,7 +187,7 @@ fn idle_view(state: &SettingsState, selected: &OutputSummary) -> El {
     controls = controls.child(start_btn);
     option_row(
         look,
-        RowSpec::new(WIZARD_META.id, WIZARD_META.label, &summary),
+        RowSpec::new(WIZARD_META.id, "HDR Calibration", &summary),
         controls,
     )
 }

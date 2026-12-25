@@ -380,16 +380,10 @@ fn about_and_displays_exact_label_cases()
             "settings-row-title-about-runtime-services",
         ),
         (
-            "Exposure trim",
+            "Allow unverified HDR",
             SettingsPage::Displays,
             SettingsPage::Appearance,
-            "settings-row-title-hdr-exposure-eDP-1",
-        ),
-        (
-            "Gamut expansion",
-            SettingsPage::Displays,
-            SettingsPage::Appearance,
-            "settings-row-title-hdr-gamut-eDP-1",
+            "settings-row-title-hdr-force-capable-eDP-1",
         ),
         (
             "Logical X offset",
@@ -602,29 +596,42 @@ fn issue_351_about_and_displays_dynamic_search_gates() {
     let _ = rt.update_state(|state, _| {
         state.navigate_to(SettingsPage::Appearance);
         state.select_display("eDP-1");
-        state.search_query.replace_text("Sustained luminance");
+        state.search_query.replace_text("SDR content brightness");
         true
     });
     assert!(
         rt.inspect_state(|s| !s.page_matches_search(SettingsPage::Displays)),
-        "Sustained luminance must not match when selected display lacks HDR capability"
+        "SDR content brightness must not match when selected display lacks active HDR"
     );
     let _ = rt.update_state(|state, _| {
         state.select_display("DP-1");
         true
     });
     assert!(
+        rt.inspect_state(|s| !s.page_matches_search(SettingsPage::Displays)),
+        "SDR content brightness must not match while DP-1 HDR is off"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.update_display_draft("DP-1", |o| o.hdr_enabled = true);
+        state.apply_display_draft();
+        state.keep_display_changes();
+        true
+    });
+    assert!(
         rt.inspect_state(|s| s.page_matches_search(SettingsPage::Displays)),
-        "Sustained luminance must match when selected display is HDR-capable"
+        "SDR content brightness must match once DP-1 HDR is confirmed active"
     );
     let _ = rt.update_state(|state, _| {
         state.navigate_to(SettingsPage::Displays);
         true
     });
-    let _ = step_expect_frame(&mut rt, "displays sustained luminance search on DP-1");
+    let _ = step_expect_frame(
+        &mut rt,
+        "displays SDR content brightness search on active DP-1",
+    );
     assert!(
         rt.runtime()
-            .find("settings-row-title-hdr-maxfall-DP-1")
+            .find("settings-row-title-hdr-sdr-white-DP-1")
             .is_some()
     );
 }
