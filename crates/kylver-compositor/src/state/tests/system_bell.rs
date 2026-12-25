@@ -118,13 +118,57 @@ fn system_bell_modes_control_feedback_preserve_urgency_and_reload() {
     }
 
     ctx.reload_mode(&mut state, SystemBellMode::Both);
-    ctx.ring_and_assert(&mut state, w_fg, false);
+    let fg_wl = state
+        .windows
+        .get(&w_fg)
+        .and_then(ManagedWindow::wl_surface)
+        .expect("surface");
+    ctx.now += BELL_MIN_INTERVAL + Duration::from_millis(10);
+    assert!(state.ring_system_bell_at(Some(&fg_wl), ctx.now));
     assert!(state.last_visual_bell().is_some());
+    assert_eq!(state.system_bell_sound_count(), ctx.sound_count + 1);
 
     ctx.reload_mode(&mut state, SystemBellMode::Off);
     assert_eq!(state.last_visual_bell(), None);
     assert_eq!(state.visual_bell_alpha(ctx.now), 0.0);
     assert_eq!(state.take_pending_bell_event(), None);
+}
+
+#[test]
+fn headless_mode_skips_system_bell_player_but_records_audible_state() {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-bell-headless-test", Size::new(1280, 720));
+    let shell = client.shell(6, 6);
+    let win = shell.window();
+    let w_id = client.map(&mut display, &mut state, &win);
+    let wl = state
+        .windows
+        .get(&w_id)
+        .and_then(ManagedWindow::wl_surface)
+        .expect("surface");
+
+    let hook_calls: BellHookCalls = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&hook_calls);
+    state.set_system_bell_player_hook(move |target| {
+        sink.lock().expect("hook").push(target);
+    });
+    state.set_system_bell_mode(SystemBellMode::Both);
+    state.headless_mode = true;
+
+    let t0 = Instant::now();
+    assert!(state.ring_system_bell_at(Some(&wl), t0));
+    assert_eq!(state.last_audible_bell(), Some(t0));
+    assert_eq!(state.system_bell_sound_count(), 1);
+    assert_eq!(state.take_pending_bell_event(), Some(Some(w_id)));
+    assert!(hook_calls.lock().expect("hook").is_empty());
+
+    state.headless_mode = false;
+    let t1 = t0 + BELL_MIN_INTERVAL + Duration::from_millis(10);
+    assert!(state.ring_system_bell_at(Some(&wl), t1));
+    assert_eq!(state.last_audible_bell(), Some(t1));
+    assert_eq!(state.system_bell_sound_count(), 2);
+    assert_eq!(state.take_pending_bell_event(), Some(Some(w_id)));
+    assert_eq!(hook_calls.lock().expect("hook").as_slice(), &[Some(w_id)]);
 }
 
 #[test]

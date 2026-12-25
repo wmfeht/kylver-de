@@ -223,7 +223,9 @@ impl KylverState {
         self.last_audible_bell = Some(now);
         self.system_bell_sound_count = self.system_bell_sound_count.saturating_add(1);
         self.pending_bell_event = Some(target_window);
-        self.system_bell_player.play(target_window);
+        if !self.headless_mode {
+            self.system_bell_player.play(target_window);
+        }
     }
 
     fn resolve_surface_window_id(&self, surface: &WlSurface) -> Option<WindowId> {
