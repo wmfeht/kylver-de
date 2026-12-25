@@ -562,8 +562,9 @@ impl OverviewState {
             .collect();
     }
 
-    /// Hit-tests the most recently computed overview cards (square cell + label) against
-    /// output-space `(px, py)` at live overview scroll offset `(scroll_x, scroll_y)`.
+    /// Hit-tests the most recently computed overview cards (window preview and label, plus the
+    /// visible square frame for ghost launcher cards) against output-space `(px, py)` at live
+    /// overview scroll offset `(scroll_x, scroll_y)`.
     #[must_use]
     pub fn hit_test_item_scrolled(
         &self,
@@ -584,9 +585,10 @@ impl OverviewState {
     }
 }
 
-/// Hit-tests a slice of [`OverviewCardGeometry`] entries (uniform square `cell_rect`, preview
-/// `visual_rect`, and underneath `label_rect`) against output-space point `(px, py)` after
-/// applying live overview scroll offset `(scroll_x, scroll_y)`.
+/// Hit-tests a slice of [`OverviewCardGeometry`] entries (preview `visual_rect` and underneath
+/// `label_rect` for window cards; full visible square `cell_rect` and `label_rect` for ghost
+/// launcher cards) against output-space point `(px, py)` after applying live overview scroll
+/// offset `(scroll_x, scroll_y)`.
 #[must_use]
 pub fn hit_test_card_or_label_scrolled(
     cards: &[OverviewCardGeometry],
@@ -602,9 +604,9 @@ pub fn hit_test_card_or_label_scrolled(
     let cy = py + scroll_y;
 
     let contains = |card: &OverviewCardGeometry| {
-        card.cell_rect.contains(cx, cy)
-            || card.visual_rect.contains(cx, cy)
-            || card.label_rect.contains(cx, cy)
+        let hit_frame =
+            matches!(card.item, OverviewItemId::GhostApp(_)) && card.cell_rect.contains(cx, cy);
+        hit_frame || card.visual_rect.contains(cx, cy) || card.label_rect.contains(cx, cy)
     };
 
     // Check selected card first since it renders with elevated z-index (`50`).

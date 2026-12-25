@@ -4,6 +4,7 @@ use super::*;
 
 mod guarded_keys;
 mod keys;
+mod margins;
 
 fn add_plain_window(state: &mut KylverState) -> WindowId {
     let id = state.core.allocate_window_id();

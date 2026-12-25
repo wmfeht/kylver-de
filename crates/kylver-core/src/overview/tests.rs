@@ -526,3 +526,140 @@ fn global_layout_sanitizes_non_finite_inputs_and_deduplicates_ghost_desktop_ids(
         "duplicate desktop_id must be deduplicated without wasting ghost card slots"
     );
 }
+
+fn rect_center(rect: Rect) -> (f32, f32) {
+    (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5)
+}
+
+fn four_blank_margin_points(card: &OverviewCardGeometry) -> [(&'static str, f32, f32); 4] {
+    let cell = card.cell_rect;
+    let vis = card.visual_rect;
+    let (vis_cx, vis_cy) = rect_center(vis);
+    [
+        ("top", vis_cx, (cell.y + vis.y) * 0.5),
+        (
+            "bottom",
+            vis_cx,
+            (vis.y + vis.height + cell.y + cell.height) * 0.5,
+        ),
+        ("left", (cell.x + vis.x) * 0.5, vis_cy),
+        (
+            "right",
+            (vis.x + vis.width + cell.x + cell.width) * 0.5,
+            vis_cy,
+        ),
+    ]
+}
+
+fn assert_window_card_margins(
+    layout: &GlobalOverviewLayout,
+    card: &OverviewCardGeometry,
+    scroll: (f32, f32),
+) {
+    let (sx, sy) = scroll;
+    let expected = Some(card.item.clone());
+    for (side, cx, cy) in four_blank_margin_points(card) {
+        assert!(card.cell_rect.contains(cx, cy), "{side} inside cell");
+        assert!(!card.visual_rect.contains(cx, cy), "{side} outside visual");
+        assert!(!card.label_rect.contains(cx, cy), "{side} outside label");
+        assert_eq!(
+            layout.hit_test_card_or_label_scrolled(sx, sy, cx - sx, cy - sy),
+            None,
+            "{:?} {side} margin must not hit",
+            card.item
+        );
+    }
+    let (vx, vy) = rect_center(card.visual_rect);
+    let (lx, ly) = rect_center(card.label_rect);
+    assert_eq!(
+        layout.hit_test_card_or_label_scrolled(sx, sy, vx - sx, vy - sy),
+        expected
+    );
+    assert_eq!(
+        layout.hit_test_card_or_label_scrolled(sx, sy, lx - sx, ly - sy),
+        expected
+    );
+}
+
+fn assert_ghost_card_target(
+    layout: &GlobalOverviewLayout,
+    card: &OverviewCardGeometry,
+    scroll: (f32, f32),
+) {
+    let (sx, sy) = scroll;
+    let expected = Some(card.item.clone());
+    for (side, cx, cy) in four_blank_margin_points(card) {
+        assert!(card.cell_rect.contains(cx, cy), "{side} inside cell");
+        assert!(!card.visual_rect.contains(cx, cy), "{side} outside icon");
+        assert_eq!(
+            layout.hit_test_card_or_label_scrolled(sx, sy, cx - sx, cy - sy),
+            expected,
+            "ghost card {side} margin must stay clickable"
+        );
+    }
+    let (vx, vy) = rect_center(card.visual_rect);
+    let (lx, ly) = rect_center(card.label_rect);
+    assert_eq!(
+        layout.hit_test_card_or_label_scrolled(sx, sy, vx - sx, vy - sy),
+        expected
+    );
+    assert_eq!(
+        layout.hit_test_card_or_label_scrolled(sx, sy, lx - sx, ly - sy),
+        expected
+    );
+}
+
+#[test]
+fn blank_margins_exclude_window_cards_and_preserve_ghost_launch_targets() {
+    let sections = vec![
+        GlobalOverviewSectionInput {
+            kind: OverviewSectionKind::Workspace {
+                workspace: 1,
+                output_name: Some("DP-1".to_owned()),
+                is_active: true,
+            },
+            windows: vec![
+                sample_window(1, 1, (1280.0, 720.0), ("Documentation", "docs")),
+                sample_window(2, 1, (600.0, 1080.0), ("Portrait Tool", "tool")),
+            ],
+        },
+        GlobalOverviewSectionInput {
+            kind: OverviewSectionKind::Stash,
+            windows: vec![
+                stashed(sample_window(3, 1, (1280.0, 720.0), ("Music", "music"))),
+                stashed(sample_window(4, 1, (600.0, 1080.0), ("Notes", "notes"))),
+            ],
+        },
+    ];
+    let selected = OverviewItemId::Window(WindowId(1));
+    let layout = compute_global_overview_layout(&GlobalOverviewLayoutInput {
+        selected: Some(&selected),
+        ..layout_input(sections.clone())
+    });
+    for scroll in [
+        (layout.camera_x, layout.camera_y),
+        (layout.camera_x, layout.camera_y + 120.0),
+    ] {
+        for card in &layout.cards {
+            assert_window_card_margins(&layout, card, scroll);
+        }
+    }
+
+    let catalog = vec![sample_app("gimp", "GIMP", "gimp", &["image"])];
+    let filtered = compute_global_overview_layout(&GlobalOverviewLayoutInput {
+        app_catalog: &catalog,
+        filter_query: "gi",
+        ..layout_input(sections)
+    });
+    let ghost = filtered
+        .cards
+        .iter()
+        .find(|c| matches!(c.item, OverviewItemId::GhostApp(_)))
+        .expect("ghost launch card");
+    for scroll in [
+        (filtered.camera_x, filtered.camera_y),
+        (filtered.camera_x + 80.0, filtered.camera_y),
+    ] {
+        assert_ghost_card_target(&filtered, ghost, scroll);
+    }
+}
