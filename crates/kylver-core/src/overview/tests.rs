@@ -3,6 +3,7 @@
 use super::*;
 
 mod matching;
+mod viewport_fit;
 
 fn sample_window(
     id: u64,

@@ -48,9 +48,15 @@ fn solve_square_window_pose(
     (Rect::new(vis_x, vis_y, vis_w, vis_h), pose)
 }
 
+fn usable_vertical_viewport(out_h: f32, top_inset: f32) -> (f32, f32) {
+    let avail_top = top_inset + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
+    let avail_h = (out_h - OVERVIEW_BOTTOM_MARGIN - avail_top).max(1.0);
+    (avail_top, avail_h)
+}
+
 fn compute_grid_cell_metrics(
     input: &GlobalOverviewLayoutInput<'_>,
-    out_w: f32,
+    (out_w, max_cell_h): (f32, f32),
     card_gap: f32,
 ) -> (f32, f32, usize, f32) {
     let raw_avail_w = (out_w - 2.0 * OVERVIEW_SIDE_MARGIN).max(1.0);
@@ -61,16 +67,19 @@ fn compute_grid_cell_metrics(
     };
     let container_x = (out_w - avail_w) * 0.5;
 
+    let max_cell = MAX_OVERVIEW_CELL_SIZE.min(max_cell_h.max(1.0));
     let target_cell_pref = input.cell_size;
     let target_cell = if target_cell_pref.is_finite() {
-        target_cell_pref.clamp(MIN_OVERVIEW_CELL_SIZE, MAX_OVERVIEW_CELL_SIZE)
+        target_cell_pref
+            .clamp(MIN_OVERVIEW_CELL_SIZE, MAX_OVERVIEW_CELL_SIZE)
+            .min(max_cell)
     } else {
-        DEFAULT_OVERVIEW_CELL_SIZE
+        DEFAULT_OVERVIEW_CELL_SIZE.min(max_cell)
     };
     let gap = sanitize_non_neg(card_gap, DEFAULT_OVERVIEW_CARD_GAP);
     let cols = ((avail_w + gap) / (target_cell + gap)).floor().max(1.0) as usize;
-    let cell_size = ((avail_w - (cols.saturating_sub(1) as f32) * gap) / (cols as f32))
-        .clamp(1.0, MAX_OVERVIEW_CELL_SIZE);
+    let cell_size =
+        ((avail_w - (cols.saturating_sub(1) as f32) * gap) / (cols as f32)).clamp(1.0, max_cell);
 
     (avail_w, container_x, cols, cell_size)
 }
@@ -196,8 +205,10 @@ impl<'a> Grid<'a> {
         let label_gap = sanitize_non_neg(input.label_gap, DEFAULT_OVERVIEW_LABEL_GAP);
         let row_block_h = label_gap + label_height;
 
+        let (_, avail_h) = usable_vertical_viewport(out_h, top_inset_f);
+        let max_cell_h = (avail_h - row_block_h).max(1.0);
         let (avail_w, container_x, cols, cell_size) =
-            compute_grid_cell_metrics(input, out_w, card_gap);
+            compute_grid_cell_metrics(input, (out_w, max_cell_h), card_gap);
         let total_row_h = cell_size + row_block_h;
         Self {
             input,
@@ -376,8 +387,7 @@ impl<'a> Grid<'a> {
             return;
         }
         let input = self.input;
-        let avail_top = self.top_inset + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
-        let avail_h = (self.out_h - OVERVIEW_BOTTOM_MARGIN - avail_top).max(1.0);
+        let (avail_top, avail_h) = usable_vertical_viewport(self.out_h, self.top_inset);
         let viewport_mid_y = avail_top + avail_h * 0.5;
         // Compute symmetric vertical centering overscroll bounds `[min_camera_y, max_camera_y]`.
         let first = &spans[0];
@@ -461,8 +471,7 @@ impl<'a> Grid<'a> {
         );
         let win_lookup = window_lookup(target_sections);
 
-        let avail_top = self.top_inset + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
-        let avail_h = (self.out_h - OVERVIEW_BOTTOM_MARGIN - avail_top).max(1.0);
+        let (avail_top, avail_h) = usable_vertical_viewport(self.out_h, self.top_inset);
         let row_top = avail_top + ((avail_h - self.total_row_h) * 0.5).max(0.0);
         self.layout.cards.reserve(ranked.len());
         self.layout.filtered_items.reserve(ranked.len());
