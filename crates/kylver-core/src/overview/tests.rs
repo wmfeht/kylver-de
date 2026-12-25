@@ -14,6 +14,7 @@ fn sample_window(
         id: WindowId(id),
         workspace: ws,
         output_name: Some("DP-1".to_owned()),
+        stash_origin_output_missing: false,
         width: w,
         height: h,
         title: title.to_owned(),
@@ -291,7 +292,57 @@ fn filtered_row_hides_sections_ranks_descending_and_triggers_ghost_apps_on_weak_
     );
     let cards = &strong_layout.cards;
     assert_eq!(cards[0].origin_badge.as_deref(), Some("WS 1"));
-    assert_eq!(cards[1].origin_badge.as_deref(), Some("STASH"));
+    assert_eq!(cards[1].origin_badge.as_deref(), Some("From WS 2"));
+}
+
+#[test]
+fn stashed_origin_badges_preserve_display_and_workspace_across_modes() {
+    let mut win_dp2 = stashed(sample_window(
+        2,
+        2,
+        (1280.0, 720.0),
+        ("Design Doc", "org.example.doc"),
+    ));
+    win_dp2.output_name = Some("DP-2".to_owned());
+
+    let sections = vec![GlobalOverviewSectionInput {
+        kind: OverviewSectionKind::Stash,
+        windows: vec![win_dp2.clone()],
+    }];
+    let multi_grid = compute_global_overview_layout(&GlobalOverviewLayoutInput {
+        output_count: 2,
+        ..layout_input(sections.clone())
+    });
+    assert_eq!(
+        multi_grid.cards[0].origin_badge.as_deref(),
+        Some("From DP-2 · WS 2")
+    );
+    let multi_filt = compute_global_overview_layout(&GlobalOverviewLayoutInput {
+        output_count: 2,
+        filter_query: "design",
+        ..layout_input(sections.clone())
+    });
+    assert_eq!(
+        multi_filt.cards[0].origin_badge.as_deref(),
+        Some("From DP-2 · WS 2")
+    );
+
+    let single_grid = compute_global_overview_layout(&layout_input(sections));
+    assert_eq!(
+        single_grid.cards[0].origin_badge.as_deref(),
+        Some("From WS 2")
+    );
+
+    win_dp2.stash_origin_output_missing = true;
+    let missing_sections = vec![GlobalOverviewSectionInput {
+        kind: OverviewSectionKind::Stash,
+        windows: vec![win_dp2],
+    }];
+    let missing_grid = compute_global_overview_layout(&layout_input(missing_sections));
+    assert_eq!(
+        missing_grid.cards[0].origin_badge.as_deref(),
+        Some("From DP-2 · WS 2")
+    );
 }
 
 #[test]

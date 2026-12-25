@@ -202,6 +202,16 @@ fn restore_overview_origin_context(ctx: &mut ReduceCtx<'_, '_>, origin: Overview
     }
 }
 
+fn stashed_destination_missing(state: &CompositorState, selected: Option<&OverviewItemId>) -> bool {
+    let Some(win_id) = selected.and_then(OverviewItemId::window_id) else {
+        return false;
+    };
+    state.is_window_stashed(win_id)
+        && state
+            .stash_restore_plan(win_id)
+            .is_some_and(|plan| plan.destination_missing())
+}
+
 pub(crate) fn close_overview_internal(ctx: &mut ReduceCtx<'_, '_>, mode: CloseOverviewMode) {
     let origin = OverviewOrigin {
         output: ctx.state.overview.origin_output,
@@ -211,12 +221,21 @@ pub(crate) fn close_overview_internal(ctx: &mut ReduceCtx<'_, '_>, mode: CloseOv
     };
     let selected_item = ctx.state.overview.selected_item.clone();
 
+    if mode != CloseOverviewMode::Cancel
+        && stashed_destination_missing(ctx.state, selected_item.as_ref())
+    {
+        ctx.layout_dirty = true;
+        return;
+    }
+
     reset_overview_state_fields(ctx.state);
     restore_overview_saved_decorations(ctx.state);
 
     match mode {
         CloseOverviewMode::Cancel => close_overview_cancel(ctx, origin),
-        CloseOverviewMode::Confirm | CloseOverviewMode::PullToCurrent => {
+        CloseOverviewMode::Confirm
+        | CloseOverviewMode::PullToCurrent
+        | CloseOverviewMode::RestoreToOrigin => {
             close_overview_commit(ctx, mode, origin, selected_item);
         }
     }
@@ -260,10 +279,18 @@ fn close_overview_commit(
     };
 
     let is_stashed = ctx.state.is_window_stashed(win_id);
-    if is_stashed || mode == CloseOverviewMode::PullToCurrent {
+    if is_stashed && mode == CloseOverviewMode::RestoreToOrigin {
+        close_overview_restore_origin(ctx, win_id);
+    } else if is_stashed || mode == CloseOverviewMode::PullToCurrent {
         close_overview_pull_window(ctx, origin, win_id, is_stashed);
     } else {
         close_overview_focus_in_place(ctx, origin, win_id);
+    }
+}
+
+fn close_overview_restore_origin(ctx: &mut ReduceCtx<'_, '_>, win_id: WindowId) {
+    if stash::unstash_window_to_origin_internal(ctx, win_id, true) && !ctx.state.is_locked() {
+        ctx.force_focus_event = true;
     }
 }
 
@@ -491,11 +518,37 @@ fn build_global_overview_window(
         win.configured_size.height,
         fallback_size.1,
     );
-    let output_name = state.outputs.get(&win.output).map(|o| o.name.clone());
+    let (workspace, output_name, stash_origin_output_missing) = if win.stashed {
+        state.stash_restore_plan(id).map_or_else(
+            || {
+                (
+                    win.stash_origin_workspace.unwrap_or(win.workspace).max(1),
+                    win.stash_origin_output_name
+                        .clone()
+                        .or_else(|| state.outputs.get(&win.output).map(|o| o.name.clone())),
+                    win.stash_origin_output_missing,
+                )
+            },
+            |plan| {
+                (
+                    plan.source_workspace,
+                    plan.source_output_name,
+                    plan.source_output_missing,
+                )
+            },
+        )
+    } else {
+        (
+            win.workspace,
+            state.outputs.get(&win.output).map(|o| o.name.clone()),
+            false,
+        )
+    };
     Some(GlobalOverviewWindow {
         id,
-        workspace: win.workspace,
+        workspace,
         output_name,
+        stash_origin_output_missing,
         width,
         height,
         title: win.title.clone(),

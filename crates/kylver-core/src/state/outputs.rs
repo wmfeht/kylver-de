@@ -10,6 +10,7 @@ use kylver_tokens::{MonitorIdentity, MonitorKey, WorkspaceSwitchingMode};
 use crate::geometry::{Rect, Size, WindowId};
 use crate::monitor_identity::resolve_monitor_keys;
 use crate::output::{OutputCoreState, OutputId, ReturnHomeBookmark, WorkspaceKey};
+use crate::overview::StashRestorePlan;
 
 use super::CompositorState;
 
@@ -303,5 +304,70 @@ impl CompositorState {
             .get(&id)
             .cloned()
             .unwrap_or_else(|| MonitorKey::ConnectorName(name.trim().to_owned()))
+    }
+
+    fn resolve_here_target(&self) -> Option<(WorkspaceKey, Option<String>)> {
+        let (out_id, ws) = if self.overview.active {
+            (
+                self.overview.origin_output,
+                self.overview.origin_workspace.max(1),
+            )
+        } else {
+            (self.focused_output, self.active_workspace.max(1))
+        };
+        let out = self.outputs.get(&out_id).filter(|o| o.is_independent());
+        let resolved = out.or_else(|| self.outputs.values().find(|o| o.is_independent()))?;
+        Some((
+            WorkspaceKey::new(resolved.id, ws),
+            Some(resolved.name.clone()),
+        ))
+    }
+
+    #[must_use]
+    pub fn stash_restore_plan(&self, id: WindowId) -> Option<StashRestorePlan> {
+        let win = self.windows.get(&id).filter(|w| w.stashed)?;
+        let source_workspace = win.stash_origin_workspace.unwrap_or(win.workspace).max(1);
+        let stored_out = win.stash_origin_output.unwrap_or(win.output);
+        let live_origin = self.outputs.get(&stored_out).filter(|o| o.is_independent());
+        let source_output_missing = win.stash_origin_output_missing || live_origin.is_none();
+        let source_output_name = if source_output_missing {
+            win.stash_origin_output_name
+                .clone()
+                .or_else(|| self.outputs.get(&stored_out).map(|o| o.name.clone()))
+        } else {
+            live_origin
+                .map(|o| o.name.clone())
+                .or_else(|| win.stash_origin_output_name.clone())
+        };
+        let here = self.resolve_here_target();
+        let origin_target = if !source_output_missing {
+            live_origin.map(|o| {
+                (
+                    WorkspaceKey::new(o.id, source_workspace),
+                    Some(o.name.clone()),
+                )
+            })
+        } else {
+            live_origin
+                .or_else(|| self.outputs.values().find(|o| o.is_independent()))
+                .map(|o| {
+                    (
+                        WorkspaceKey::new(o.id, source_workspace),
+                        Some(o.name.clone()),
+                    )
+                })
+        };
+        let independent_count = self.outputs.values().filter(|o| o.is_independent()).count();
+        let show_output_names = independent_count > 1 || source_output_missing;
+        Some(StashRestorePlan {
+            source_output_name,
+            source_workspace,
+            source_output_missing,
+            origin_target_key: origin_target.as_ref().map(|(k, _)| *k),
+            origin_target_output_name: origin_target.and_then(|(_, n)| n),
+            here_target_key: here.as_ref().map(|(k, _)| *k),
+            here_target_output_name: here.and_then(|(_, n)| n),
+            show_output_names,
+        })
     }
 }

@@ -39,6 +39,7 @@ mod session_lock;
 mod size_hints;
 mod spatial_navigation;
 mod stash;
+mod stash_restore;
 mod tile_preview;
 mod tiling;
 

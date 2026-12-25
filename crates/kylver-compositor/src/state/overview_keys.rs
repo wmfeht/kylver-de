@@ -84,10 +84,21 @@ fn overview_mod_digit_outcome(key: &str) -> Option<OverviewKeyOutcome> {
     )]))
 }
 
+fn overview_restore_origin_outcome(can_restore_to_origin: bool) -> OverviewKeyOutcome {
+    if can_restore_to_origin {
+        OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
+            mode: CloseOverviewMode::RestoreToOrigin,
+        }])
+    } else {
+        OverviewKeyOutcome::Swallow
+    }
+}
+
 fn overview_mod_chord_outcome(
     key: &str,
     modifiers: KeyModifiers,
     overview: &OverviewState,
+    can_restore_to_origin: bool,
 ) -> Option<OverviewKeyOutcome> {
     if !modifiers.mod_key {
         return None;
@@ -101,6 +112,9 @@ fn overview_mod_chord_outcome(
         return None;
     }
     match key {
+        "return" | "enter" | "kp_enter" if !modifiers.shift => {
+            Some(overview_restore_origin_outcome(can_restore_to_origin))
+        }
         "s" if !modifiers.shift => Some(OverviewKeyOutcome::Actions(vec![
             Action::ToggleStashSelectedInOverview,
         ])),
@@ -430,8 +444,14 @@ impl KylverState {
     ) -> OverviewKeyOutcome {
         let key = raw_key_name.trim().to_ascii_lowercase();
         let overview = self.core.overview();
+        let can_restore_to_origin = overview
+            .selected_item
+            .as_ref()
+            .and_then(OverviewItemId::window_id)
+            .and_then(|id| self.core.stash_restore_plan(id))
+            .is_some_and(|plan| !plan.destination_missing());
 
-        overview_mod_chord_outcome(&key, modifiers, overview)
+        overview_mod_chord_outcome(&key, modifiers, overview, can_restore_to_origin)
             .or_else(|| overview_ctrl_chord_outcome(&key, modifiers))
             .or_else(|| overview_navigation_outcome(&key, modifiers, overview))
             .or_else(|| overview_action_or_edit_outcome(&key, modifiers, typed_char, overview))

@@ -11,7 +11,9 @@ use crate::state::{CompositorState, MAX_MODAL_ANCESTOR_HOPS, StashSuspendState, 
 
 use super::ctx::ReduceCtx;
 use super::floating::FloatingReconcileOpts;
-use super::{floating, focus, grab, layout_apply, overview, overview_nav, window, workspace};
+use super::{
+    floating, focus, grab, layout_apply, monitor, overview, overview_nav, window, workspace,
+};
 
 pub(crate) fn handle_stash_focused(ctx: &mut ReduceCtx<'_, '_>) {
     if let Some(id) = ctx.state.focused {
@@ -51,8 +53,18 @@ pub(crate) fn handle_toggle_stash_selected_in_overview(ctx: &mut ReduceCtx<'_, '
     }
     ctx.state.overview.reveal_action = None;
     if ctx.state.is_window_stashed(id) {
-        let origin_ws = ctx.state.overview.origin_workspace;
-        let _ = unstash_window_internal(ctx, id, origin_ws, false);
+        if ctx
+            .state
+            .stash_restore_plan(id)
+            .is_some_and(|p| p.destination_missing())
+        {
+            return;
+        }
+        let target_key = WorkspaceKey::new(
+            ctx.state.overview.origin_output,
+            ctx.state.overview.origin_workspace.max(1),
+        );
+        let _ = unstash_group_to_key(ctx, id, target_key, false);
     } else {
         let _ = stash_window_internal(ctx, id);
     }
@@ -200,6 +212,10 @@ fn stash_single_window(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
     };
 
     let was_focused = ctx.state.focused == Some(id);
+    let origin_output = ctx.state.outputs.get(&old_key.output);
+    let origin_output_name = origin_output.map(|o| o.name.clone());
+    let origin_output_missing =
+        !origin_output.is_some_and(crate::output::OutputCoreState::is_independent);
     grab::clear_grab_references_for_window(ctx.state, id);
 
     if let Some(win) = ctx.state.windows.get_mut(&id) {
@@ -207,6 +223,8 @@ fn stash_single_window(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
         win.stashed = true;
         win.stash_origin_workspace = Some(old_key.index);
         win.stash_origin_output = Some(old_key.output);
+        win.stash_origin_output_name = origin_output_name;
+        win.stash_origin_output_missing = origin_output_missing;
         win.activated = false;
         win.configured_fullscreen = false;
     }
@@ -282,6 +300,8 @@ fn unstash_single_window(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, target_key: 
         win.stashed = false;
         win.stash_origin_workspace = None;
         win.stash_origin_output = None;
+        win.stash_origin_output_name = None;
+        win.stash_origin_output_missing = false;
         win.output = target_key.output;
         win.workspace = target_key.index;
         win.stash_suspend_state = StashSuspendState::Active;
@@ -319,21 +339,27 @@ fn apply_unstash_focus(
     ctx.state.focused = Some(resolve_unstash_focus_target(ctx.state, id, target_key));
 }
 
-pub(crate) fn unstash_window_internal(
+fn unstash_group_to_key(
     ctx: &mut ReduceCtx<'_, '_>,
     id: WindowId,
-    target_workspace: u32,
+    target_key: WorkspaceKey,
     focus_window: bool,
 ) -> bool {
     let group = collect_modal_stash_group(ctx.state, id, true);
     if group.is_empty() {
         return false;
     }
-    let target_ws = target_workspace.max(1);
-    let target_key = WorkspaceKey::new(ctx.state.focused_output, target_ws);
-
-    if should_switch_workspace_for_unstash(ctx.state, target_ws, focus_window) {
-        workspace::switch_workspace_internal(ctx, target_ws);
+    if focus_window && !ctx.state.overview.active {
+        if ctx.state.focused_output != target_key.output {
+            monitor::focus_output_internal(ctx, target_key.output);
+        }
+        if ctx.state.active_workspace_on(target_key.output) != target_key.index {
+            workspace::switch_workspace_on_output_internal(
+                ctx,
+                target_key.output,
+                target_key.index,
+            );
+        }
     }
     for &wid in &group {
         unstash_single_window(ctx, wid, target_key);
@@ -344,6 +370,34 @@ pub(crate) fn unstash_window_internal(
     }
     ctx.layout_dirty = true;
     true
+}
+
+pub(crate) fn unstash_window_to_origin_internal(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: WindowId,
+    focus_window: bool,
+) -> bool {
+    let Some(plan) = ctx.state.stash_restore_plan(id) else {
+        return false;
+    };
+    let Some(target_key) = plan.origin_target_key else {
+        return false;
+    };
+    unstash_group_to_key(ctx, id, target_key, focus_window)
+}
+
+pub(crate) fn unstash_window_internal(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: WindowId,
+    target_workspace: u32,
+    focus_window: bool,
+) -> bool {
+    let target_ws = target_workspace.max(1);
+    let target_key = WorkspaceKey::new(ctx.state.focused_output, target_ws);
+    if should_switch_workspace_for_unstash(ctx.state, target_ws, focus_window) {
+        workspace::switch_workspace_internal(ctx, target_ws);
+    }
+    unstash_group_to_key(ctx, id, target_key, focus_window)
 }
 
 fn reconcile_unstashed_floating_rects(

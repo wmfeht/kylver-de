@@ -115,6 +115,8 @@ pub struct WindowState {
     pub stash_origin_workspace: Option<u32>,
     /// Output the window occupied immediately before entering the Window Stash.
     pub stash_origin_output: Option<OutputId>,
+    pub stash_origin_output_name: Option<String>,
+    pub stash_origin_output_missing: bool,
     /// Effective suspension state mirrored from host compositor feedback.
     pub stash_suspend_state: StashSuspendState,
     /// Whether the window currently demands attention (e.g. rejected activation or system bell).

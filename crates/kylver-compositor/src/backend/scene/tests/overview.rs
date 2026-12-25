@@ -633,3 +633,37 @@ fn overview_target_strip_shows_closed_window_notice_until_fresh_selection() {
     assert!(host.overview_target_strip.is_none());
     assert_overview_closed_cleanly(&mut host, &panel_host, &mut state);
 }
+
+#[test]
+fn overview_target_strip_syncs_for_onscreen_selected_stash_window_only() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, mut host)) = init_overview_host_pair() else {
+        return;
+    };
+    let (_display, mut state) = strip_test_state("kylver-overview-stash-strip");
+    let term = add_titled_window(&mut state, "foot", "Terminal");
+    let doc = add_titled_window(&mut state, "org.example.doc", "Report");
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSelectWindow(term));
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(host.overview_target_strip.is_none());
+
+    state.dispatch(Action::OverviewSelectWindow(doc));
+    state.dispatch(Action::ToggleStashSelectedInOverview);
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(matches!(
+        host.overview_target_strip,
+        Some((
+            DecorationSurfaceId::OverviewTargetStrip,
+            _,
+            kylver_ssd::OVERVIEW_STASH_TARGET_STRIP_HEIGHT,
+            _,
+            _,
+        ))
+    ));
+
+    state.dispatch(Action::OverviewSelectWindow(term));
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(host.overview_target_strip.is_none());
+    assert_overview_closed_cleanly(&mut host, &panel_host, &mut state);
+}

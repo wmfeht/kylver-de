@@ -84,8 +84,18 @@ fn output_suffix(count: usize, name: Option<&str>) -> Option<&str> {
 
 fn origin_badge_for_window(win: &GlobalOverviewWindow, output_count: usize) -> String {
     if win.stashed {
-        "STASH".to_owned()
-    } else if let Some(name) = output_suffix(output_count, win.output_name.as_deref()) {
+        let show_output = output_count > 1 || win.stash_origin_output_missing;
+        let out = show_output
+            .then_some(win.output_name.as_deref())
+            .flatten()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        return match out {
+            Some(name) => format!("From {name} · WS {}", win.workspace),
+            None => format!("From WS {}", win.workspace),
+        };
+    }
+    if let Some(name) = output_suffix(output_count, win.output_name.as_deref()) {
         format!("WS {} · {name}", win.workspace)
     } else {
         format!("WS {}", win.workspace)
@@ -319,7 +329,7 @@ impl<'a> Grid<'a> {
                 col: col_in_row,
                 index: self.layout.cards.len(),
             };
-            let badge = (self.input.output_count > 1)
+            let badge = (self.input.output_count > 1 || win.stashed)
                 .then(|| origin_badge_for_window(win, self.input.output_count));
             self.add_card(slot, CardSource::Window(win, badge));
         }

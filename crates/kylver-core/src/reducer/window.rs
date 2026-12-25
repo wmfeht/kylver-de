@@ -334,6 +334,8 @@ fn new_window_state(id: WindowId, output: OutputId, workspace: u32) -> WindowSta
         stashed: false,
         stash_origin_workspace: None,
         stash_origin_output: None,
+        stash_origin_output_name: None,
+        stash_origin_output_missing: false,
         stash_suspend_state: StashSuspendState::Active,
         urgent: false,
         app_id: String::new(),

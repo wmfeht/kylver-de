@@ -367,6 +367,7 @@ fn overview_target_strip_compiles_distinct_states_and_quantizes_width() {
         stashed: false,
         revealing: None,
         notice: None,
+        stash_restore: None,
         max_width: 450,
     };
     let idle_c = engine.compile_overview_hud(
@@ -439,6 +440,7 @@ fn overview_target_strip_compiles_selection_notices_with_distinct_keys() {
         stashed: false,
         revealing: None,
         notice: None,
+        stash_restore: None,
         max_width: 450,
     };
     let closed_notice = OverviewTargetStripSpec {

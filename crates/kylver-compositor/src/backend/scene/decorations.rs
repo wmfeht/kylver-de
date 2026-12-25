@@ -123,6 +123,40 @@ fn compute_overview_cards_hash(overview_active: bool, cards: &[OverviewCardGeome
     hash
 }
 
+fn hash_overview_stash_restore(state: &KylverState) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let Some(win_id) = state
+        .core
+        .overview()
+        .selected_item
+        .as_ref()
+        .and_then(kylver_core::OverviewItemId::window_id)
+    else {
+        return hash;
+    };
+    let Some(plan) = state.core.stash_restore_plan(win_id) else {
+        return hash;
+    };
+    fnv1a_mix_str(&mut hash, &plan.source_label());
+    if let Some(here) = plan.here_label() {
+        fnv1a_mix_u64(&mut hash, 1);
+        fnv1a_mix_str(&mut hash, &here);
+    }
+    if let Some(origin) = plan.origin_label() {
+        fnv1a_mix_u64(&mut hash, 2);
+        fnv1a_mix_str(&mut hash, &origin);
+    }
+    if let Some(note) = plan.fallback_note() {
+        fnv1a_mix_u64(&mut hash, 3);
+        fnv1a_mix_str(&mut hash, &note);
+    }
+    fnv1a_mix_u64(
+        &mut hash,
+        u64::from(plan.matches_here()) | (u64::from(plan.destination_missing()) << 1),
+    );
+    hash
+}
+
 fn compute_outputs_hash(state: &KylverState) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for out in state.core.outputs().values() {
@@ -220,6 +254,11 @@ fn build_decoration_sync_key(
         overview_selection_notice_hash: hash_overview_selection_notice(
             overview.selection_notice.as_ref(),
         ),
+        overview_stash_restore_hash: if viewport.active {
+            hash_overview_stash_restore(state)
+        } else {
+            0
+        },
         overview_workspace: overview.workspace,
         overview_origin_workspace: overview.origin_workspace.max(1),
         overview_filter_hash: fnv1a_hash_str(&overview.filter_query),
