@@ -64,8 +64,8 @@ const COMMAND_RUNNER_META: SearchMeta = SearchMeta::new(
 const CONFIRM_POWER_META: SearchMeta = SearchMeta::new(
     "launcher-confirm-power-actions",
     "Confirm Destructive Power Actions",
-    "Require confirmation before executing Logout, Reboot, or Shutdown from the launcher.",
-    "launcher confirm destructive power actions logout reboot shutdown safety",
+    "Require confirmation before executing Suspend, Log Out, Reboot, or Shut Down from the launcher. Lock runs immediately.",
+    "launcher confirm destructive power actions suspend logout reboot shutdown safety",
 );
 const CLEAR_HISTORY_META: SearchMeta = SearchMeta::new(
     "launcher-clear-command-history",
@@ -595,20 +595,41 @@ fn providers_safety_section(
     }
 
     if CONFIRM_POWER_META.matches(query) {
-        rows.push(Some(switch_row(
-            look,
-            CONFIRM_POWER_META.row_spec(),
-            cfg.confirm_power_actions,
-            |s, on, _| {
-                s.update_shell_config(|shell| shell.launcher.confirm_power_actions = on);
-            },
-        )));
+        rows.push(Some(confirm_power_row(state, look)));
     }
 
     if CLEAR_HISTORY_META.matches(query) {
         rows.push(Some(clear_history_row(look)));
     }
     group_card(look, rows)
+}
+
+fn confirm_power_description(state: &SettingsState) -> String {
+    let policy = state.shell_config.power_confirm_policy();
+    if !policy.has_conflict {
+        return CONFIRM_POWER_META.description.to_owned();
+    }
+    let conflicts = policy
+        .conflicting_extensions()
+        .into_iter()
+        .map(|(ext_id, enabled)| format!("{ext_id}={}", if enabled { "on" } else { "off" }))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let effective = if policy.enabled { "On" } else { "Off" };
+    format!(
+        "{} Effective policy: {effective} (conflicts with {conflicts}; toggling clears extension overrides).",
+        CONFIRM_POWER_META.description
+    )
+}
+
+fn confirm_power_row(state: &SettingsState, look: &KylverLook) -> El {
+    let policy = state.shell_config.power_confirm_policy();
+    let description = confirm_power_description(state);
+    let mut spec = CONFIRM_POWER_META.row_spec();
+    spec.description = &description;
+    switch_row(look, spec, policy.enabled, |s, on, _| {
+        s.update_shell_config(|shell| shell.set_confirm_power_actions(on));
+    })
 }
 
 fn clear_history_row(look: &KylverLook) -> El {
@@ -711,6 +732,42 @@ mod tests {
                 "must render for `{word}`"
             );
         }
+    }
+
+    #[test]
+    fn confirm_power_description_shows_conflicts_and_resolves_via_set_helper() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let trait_host: Arc<dyn KylverSettingsHost> =
+            Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
+        let mut state = SettingsState::new(trait_host, SettingsPage::Launcher);
+
+        state.update_shell_config(|cfg| {
+            let _ = cfg.extensions.set_extension_setting(
+                "kylver.menu-dialog",
+                kylver_services::POWER_CONFIRM_SETTING_KEY,
+                serde_json::json!(false),
+            );
+        });
+        let policy = state.shell_config.power_confirm_policy();
+        assert!(policy.enabled);
+        assert!(policy.has_conflict);
+        let desc = confirm_power_description(&state);
+        assert!(desc.contains("Effective policy: On"), "desc={desc}");
+        assert!(desc.contains("kylver.menu-dialog=off"), "desc={desc}");
+
+        state.update_shell_config(|cfg| {
+            cfg.set_confirm_power_actions(false);
+        });
+        let resolved = state.shell_config.power_confirm_policy();
+        assert!(!resolved.enabled);
+        assert!(!resolved.has_conflict);
+        assert!(resolved.extension_overrides.is_empty());
+        assert_eq!(
+            confirm_power_description(&state),
+            CONFIRM_POWER_META.description
+        );
+
+        assert!(matches_search(&state, "suspend"));
     }
 
     #[test]

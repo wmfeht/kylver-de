@@ -22,6 +22,7 @@ mod bar;
 mod capture;
 mod extensions;
 mod power;
+mod power_confirm;
 
 pub(crate) use atomic::{write_file_atomic, write_file_atomic_private};
 pub use bar::{
@@ -36,6 +37,10 @@ pub use power::{
     DEFAULT_SUSPEND_SECS, IdleConfig, LockConfig, LockScreenConfig, MAX_IDLE_DIM_PERCENT,
     MAX_IDLE_TIMEOUT_SECS, MAX_POWER_CHARGE_LIMIT_PCT, MIN_IDLE_DIM_PERCENT,
     MIN_POWER_CHARGE_LIMIT_PCT, PowerPolicyConfig, PowerTriggerAction,
+};
+pub use power_confirm::{
+    POWER_CONFIRM_EXTENSION_IDS, POWER_CONFIRM_SETTING_KEY, PowerConfirmPolicy,
+    power_confirm_extension_overrides,
 };
 
 /// Immutable distribution-level default shell configuration path.

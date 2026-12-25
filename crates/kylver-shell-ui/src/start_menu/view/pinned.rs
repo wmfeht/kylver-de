@@ -268,10 +268,10 @@ fn bind_pin(row_el: El, tile: &PinnedTile, idx: usize, is_container: bool) -> El
             },
         )
         .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
-            let skip_confirm = tx.mods().shift;
+            let shift_held = tx.mods().shift;
             s.home_focus = HomeFocus::Pinned;
             s.pinned_selected = idx;
-            s.activate_pinned_tile_with_confirm(idx, skip_confirm, Some(tx));
+            s.activate_pinned_tile_with_shift(idx, shift_held, Some(tx));
         })
         .on_secondary_press(
             move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {

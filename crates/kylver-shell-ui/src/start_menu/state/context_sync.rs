@@ -4,7 +4,9 @@
 
 use kylver_kit::fonts::{ShellFonts, shell_fonts};
 use kylver_services::launcher::{LauncherSnapshot, OpenWindowEntry};
-use kylver_services::{BarPosition, LauncherConfig, ServiceSlice, ShellSnapshot};
+use kylver_services::{
+    BarPosition, LauncherConfig, ServiceSlice, ShellSnapshot, power_confirm_extension_overrides,
+};
 use kylver_shell_core::SurfaceContext;
 use rune::Tx;
 
@@ -56,6 +58,8 @@ impl StartMenuState {
             snapshot.config.launcher.clone(),
         );
         state.active_theme_name = active_theme_slug_from_snapshot(snapshot);
+        state.power_confirm_overrides =
+            power_confirm_extension_overrides(&snapshot.config.extensions);
         state.bar_top_inset = compute_bar_top_inset(snapshot);
         state.launcher_shortcut = resolve_launcher_shortcut(&snapshot.keybinds);
         state.last_slices = Some(snapshot.slices);
@@ -143,6 +147,11 @@ impl StartMenuState {
         if self.config != next {
             changes.dismiss_menu |= self.layout_changed(&next);
             self.config = next;
+            changes.redraw = true;
+        }
+        let next_overrides = power_confirm_extension_overrides(&snap.config.extensions);
+        if self.power_confirm_overrides != next_overrides {
+            self.power_confirm_overrides = next_overrides;
             changes.redraw = true;
         }
     }

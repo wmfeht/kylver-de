@@ -14,7 +14,8 @@ use kylver_services::launcher::{
     PowerActionKind, ProviderRegistry, RecentFile, ResolvedRoute,
 };
 use kylver_services::{
-    LauncherConfig, ServiceSlice, SessionPowerAction, SliceRevisions, ThemePaletteSummary,
+    LauncherConfig, PowerConfirmPolicy, ServiceSlice, SessionPowerAction, SliceRevisions,
+    ThemePaletteSummary,
 };
 use kylver_shell_core::{
     DEFAULT_LAUNCHER_PANEL_ID, KeyboardMode, PanelBlurRect, ShellAction, SurfaceSpec,
@@ -347,6 +348,7 @@ pub struct StartMenuState {
     pub provider_registry: ProviderRegistry,
     /// Launcher layout and provider preferences (`StartMenu` vs `Omacast`, `max_recent`, etc.).
     pub config: LauncherConfig,
+    power_confirm_overrides: Vec<(String, bool)>,
     /// Automatically computed top inset derived from a top-docked status bar (`0.0` otherwise).
     pub bar_top_inset: f32,
     viewport_size: Option<(f32, f32)>,
@@ -438,6 +440,7 @@ impl StartMenuState {
             launcher,
             provider_registry: ProviderRegistry::default_built_in(),
             config: config.normalized(),
+            power_confirm_overrides: Vec::new(),
             bar_top_inset: 0.0,
             viewport_size: None,
             visible: false,
@@ -476,6 +479,19 @@ impl StartMenuState {
         };
         state.rebuild_all();
         state
+    }
+
+    #[must_use]
+    pub fn power_confirm_policy(&self) -> PowerConfirmPolicy {
+        PowerConfirmPolicy::from_launcher_and_overrides(
+            self.config.confirm_power_actions,
+            &self.power_confirm_overrides,
+        )
+    }
+
+    #[must_use]
+    pub fn confirm_power_actions_enabled(&self) -> bool {
+        self.power_confirm_policy().enabled
     }
 
     pub fn set_viewport(&mut self, logical_size: (f32, f32)) -> bool {

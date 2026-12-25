@@ -158,6 +158,7 @@ fn pump_session_actions(
                     "mode": "confirm",
                     "session_action": "logout",
                     "countdown_secs": 0,
+                    "default_focus": "cancel",
                 })
                 .to_string();
                 let res = modal_driver
@@ -283,12 +284,41 @@ impl LogoutDialog {
         assert!(modal_driver.on_key(KeyEvent::from(Key::Enter), true, false, dispatcher));
         let _ = modal_driver
             .step_frame(1.0 / 60.0, dispatcher)
-            .expect("step modal after Enter");
+            .expect("step modal after Enter on Cancel");
+        let (quit_on_default_enter, default_enter_actions) =
+            pump_session_actions(modal_driver, action_rx, dispatcher);
+        assert!(
+            !quit_on_default_enter,
+            "Enter on default Cancel focus must NOT emit quit_session: {default_enter_actions:?}"
+        );
+        assert!(!active_modal.is_open());
+
+        self.trigger_logout("step StartMenu after third Logout trigger");
+        let Self {
+            modal_driver,
+            dispatcher,
+            active_modal,
+            action_rx,
+            ..
+        } = self;
+        let (quit_on_third, _) = pump_session_actions(modal_driver, action_rx, dispatcher);
+        assert!(!quit_on_third);
+        assert!(active_modal.is_active("kylver.menu-dialog"));
+        let _ = modal_driver
+            .step_frame(1.0 / 60.0, dispatcher)
+            .expect("step third confirm modal");
+
+        modal_driver.on_keyboard_enter();
+        assert!(modal_driver.on_key(KeyEvent::from(Key::Tab), true, false, dispatcher));
+        assert!(modal_driver.on_key(KeyEvent::from(Key::Enter), true, false, dispatcher));
+        let _ = modal_driver
+            .step_frame(1.0 / 60.0, dispatcher)
+            .expect("step modal after explicit Confirm");
         let (quit_on_enter, enter_actions) =
             pump_session_actions(modal_driver, action_rx, dispatcher);
         assert!(
             quit_on_enter,
-            "Enter in confirmation modal must dispatch quit_session to transport: {enter_actions:?}"
+            "Enter on focused Confirm button must dispatch quit_session to transport: {enter_actions:?}"
         );
         assert!(
             !active_modal.is_open(),

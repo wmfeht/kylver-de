@@ -429,10 +429,10 @@ fn bind_tree_row(mut row_el: El, item: &TreeRow, idx: usize, look: &KylverLook) 
             },
         )
         .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
-            let skip_confirm = tx.mods().shift;
+            let shift_held = tx.mods().shift;
             s.home_focus = HomeFocus::Menu;
             s.tree_selected = idx;
-            s.activate_tree_row_with_confirm(idx, skip_confirm, Some(tx));
+            s.activate_tree_row_with_shift(idx, shift_held, Some(tx));
         });
 
     if matches!(item.row_kind, TreeRowKind::Menu) {

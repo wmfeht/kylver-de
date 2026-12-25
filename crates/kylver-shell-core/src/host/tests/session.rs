@@ -232,6 +232,7 @@ fn confirm_reboot(runtime: &mut TestHost, modal_calls: &ModalCalls) {
         assert_eq!(parsed["mode"], serde_json::json!("confirm"));
         assert_eq!(parsed["session_action"], serde_json::json!("reboot"));
         assert_eq!(parsed["countdown_secs"], serde_json::json!(0));
+        assert_eq!(parsed["default_focus"], serde_json::json!("cancel"));
     }
 }
 
@@ -286,15 +287,31 @@ fn check_confirmation_config(runtime: &mut TestHost, modal_calls: &ModalCalls) {
         assert_eq!(parsed["mode"], serde_json::json!("confirm"));
         assert_eq!(parsed["session_action"], serde_json::json!("shutdown"));
         assert_eq!(parsed["countdown_secs"], serde_json::json!(15));
+        assert_eq!(parsed["default_focus"], serde_json::json!("cancel"));
     }
 
-    // 6. Setting `confirm_power_actions = false` executes destructive actions immediately.
-    let mut no_confirm_snap = (*runtime.latest_snapshot).clone();
-    let _ = no_confirm_snap.config.extensions.set_extension_setting(
+    // 6. Conflicting `kylver.menu-dialog.confirm_power_actions = false` with launcher `true`
+    // keeps confirmation enabled until both agree (e.g. via `set_confirm_power_actions(false)`).
+    let mut conflict_snap = (*runtime.latest_snapshot).clone();
+    let _ = conflict_snap.config.extensions.set_extension_setting(
         "kylver.menu-dialog",
         "confirm_power_actions",
         serde_json::json!(false),
     );
+    conflict_snap.slices.config += 1;
+    runtime.apply_service_snapshot(Arc::new(conflict_snap));
+    runtime.handle_action(ShellAction::RequestSessionAction {
+        action: SessionPowerAction::Reboot,
+        skip_confirm: false,
+    });
+    assert_eq!(
+        modal_calls.lock().expect("modal_calls").len(),
+        3,
+        "conflicting extension confirm_power_actions=false must keep confirmation modal enabled"
+    );
+
+    let mut no_confirm_snap = (*runtime.latest_snapshot).clone();
+    no_confirm_snap.config.set_confirm_power_actions(false);
     no_confirm_snap.slices.config += 1;
     runtime.apply_service_snapshot(Arc::new(no_confirm_snap));
     runtime.handle_action(ShellAction::RequestSessionAction {
@@ -303,8 +320,8 @@ fn check_confirmation_config(runtime: &mut TestHost, modal_calls: &ModalCalls) {
     });
     assert_eq!(
         modal_calls.lock().expect("modal_calls").len(),
-        2,
-        "confirm_power_actions=false must bypass confirmation modal"
+        3,
+        "resolved confirm_power_actions=false must bypass confirmation modal"
     );
     // Wait briefly for the spawned Tokio task to record the offline power action.
     let deadline = Instant::now() + Duration::from_secs(2);
