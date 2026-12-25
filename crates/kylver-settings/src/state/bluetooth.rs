@@ -8,7 +8,7 @@ use std::thread;
 
 use kylver_services::BluetoothSnapshot;
 
-use super::SettingsState;
+use super::{SettingsPage, SettingsState};
 use crate::host::KylverSettingsHost;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,7 +328,7 @@ impl SettingsState {
                     if let Some(snap) = snapshot {
                         self.bluetooth = snap;
                     }
-                    self.record_host_result(result, None);
+                    self.record_host_result_for_page(result, None, SettingsPage::Bluetooth);
                 }
             }
         }
@@ -356,9 +356,12 @@ impl SettingsState {
         }
         if is_cancelled_pair_failure(op, entry.cancel_requested, &result) {
             self.save_error = None;
-            self.status_banner = Some(format!("Cancelled pairing with `{address}`"));
+            self.set_status_banner_for_page(
+                format!("Cancelled pairing with `{address}`"),
+                SettingsPage::Bluetooth,
+            );
         } else {
-            self.record_host_result(result, ok_banner);
+            self.record_host_result_for_page(result, ok_banner, SettingsPage::Bluetooth);
         }
     }
 
@@ -377,7 +380,7 @@ impl SettingsState {
         if let Err(err) = result {
             entry.cancel_requested = false;
             entry.op = BluetoothDevicePendingOp::Pairing;
-            self.record_host_result(Err(err), None);
+            self.record_host_result_for_page(Err(err), None, SettingsPage::Bluetooth);
         }
     }
 }
@@ -543,5 +546,71 @@ mod tests {
 
         wait_for_completion(&mut state);
         assert_eq!(state.bluetooth_pending_op(addr), None);
+    }
+
+    #[test]
+    fn async_completion_banner_does_not_leak_onto_other_page() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Bluetooth);
+        state.set_force_bluetooth_async(true);
+
+        let addr = "11:22:33:44:55:03";
+        state.run_bluetooth_device_op(addr, BluetoothDevicePendingOp::Removing, |_h, _a| Ok(()));
+        state.navigate_to(SettingsPage::Appearance);
+        wait_for_completion(&mut state);
+
+        assert_eq!(state.visible_status_banner(), None);
+        state.navigate_to(SettingsPage::Bluetooth);
+        assert_eq!(state.nav.status_banner_page, Some(SettingsPage::Bluetooth));
+        assert_eq!(
+            state.visible_status_banner(),
+            Some("Removed Bluetooth device `11:22:33:44:55:03`")
+        );
+    }
+
+    fn assert_off_page_completion_preserves_banner(
+        start_op: impl FnOnce(&mut SettingsState, mpsc::Receiver<()>),
+    ) -> SettingsState {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Bluetooth);
+        state.set_force_bluetooth_async(true);
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        start_op(&mut state, release_rx);
+
+        state.navigate_to(SettingsPage::Appearance);
+        state.set_status_banner("Appearance updated.".to_owned());
+        release_tx.send(()).expect("release async bluetooth op");
+        wait_for_completion(&mut state);
+
+        assert_eq!(state.nav.status_banner_page, Some(SettingsPage::Appearance));
+        assert_eq!(state.visible_status_banner(), Some("Appearance updated."));
+        state
+    }
+
+    #[test]
+    fn async_adapter_completion_preserves_other_page_status_banner() {
+        let _state = assert_off_page_completion_preserves_banner(|state, release_rx| {
+            state.run_bluetooth_adapter_op(BluetoothAdapterPendingOp::Power, move |_h| {
+                let _ = release_rx.recv();
+                Ok(())
+            });
+        });
+    }
+
+    #[test]
+    fn async_device_completion_preserves_other_page_status_banner() {
+        let mut state = assert_off_page_completion_preserves_banner(|state, release_rx| {
+            state.run_bluetooth_device_op(
+                "11:22:33:44:55:03",
+                BluetoothDevicePendingOp::Removing,
+                move |_h, _a| {
+                    let _ = release_rx.recv();
+                    Ok(())
+                },
+            );
+        });
+        state.navigate_to(SettingsPage::Bluetooth);
+        assert_eq!(state.visible_status_banner(), None);
     }
 }

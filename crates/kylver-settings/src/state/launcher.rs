@@ -78,7 +78,7 @@ impl SettingsState {
             }
             None => format!("Moved {} to slot {pos} of {total}", item.label),
         };
-        self.status_banner = Some(message);
+        self.set_status_banner(message);
     }
 
     fn focus_moved_pin_control(&self, id: &str, delta: isize, tx: &mut Tx) {

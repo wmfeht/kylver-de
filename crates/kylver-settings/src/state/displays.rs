@@ -235,7 +235,7 @@ impl SettingsState {
                 self.brightness_holds.remove(&key);
             }
             self.save_error = Some(err);
-            self.status_banner = None;
+            self.clear_status_banner();
         }
         true
     }
@@ -524,7 +524,7 @@ impl SettingsState {
         staged: &[OutputSummary],
     ) {
         self.save_error = None;
-        self.status_banner = None;
+        self.clear_status_banner();
         self.displays = self.host.load_displays();
         self.display_draft_outputs = self.displays.outputs.clone();
         let (compositor_hdr_outputs, _) = pending_hdr_outputs(&self.displays.outputs);
@@ -573,7 +573,7 @@ impl SettingsState {
         previous_outputs: &[OutputSummary],
         pre_apply_live: &[OutputSummary],
     ) {
-        self.status_banner = None;
+        self.clear_status_banner();
         let _ = self.poll_displays();
         let remaining = remaining_changed_outputs(&self.displays.outputs, pre_apply_live);
         if remaining.is_empty() {
@@ -622,7 +622,7 @@ impl SettingsState {
         match first_err {
             None => {
                 self.save_error = None;
-                self.status_banner = Some("Display changes kept".to_owned());
+                self.set_status_banner("Display changes kept".to_owned());
             }
             Some(err) => {
                 self.record_host_result(Err(err), None);
@@ -731,7 +731,7 @@ impl SettingsState {
             }
             Err(err) => {
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
             }
         }
     }
@@ -766,7 +766,7 @@ impl SettingsState {
                     self.displays.backlight.percent = prev_percent;
                 }
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
             }
         }
     }
@@ -802,7 +802,7 @@ impl SettingsState {
                     }
                 }
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
             }
         }
     }

@@ -41,10 +41,10 @@ impl SettingsState {
                 self.set_keybind(active_id, &chord);
             }
             RecordedKey::NeedsModifier => {
-                self.status_banner = Some(
-                        "Shortcut requires Mod (Super) or Ctrl for printable keys \u{2014} press Escape to cancel"
-                            .to_owned(),
-                    );
+                self.set_status_banner(
+                    "Shortcut requires Mod (Super) or Ctrl for printable keys \u{2014} press Escape to cancel"
+                        .to_owned(),
+                );
             }
             RecordedKey::Ignore => {
                 // Modifier-only / lock keys wait without finishing recording.
@@ -148,7 +148,7 @@ impl SettingsState {
             Ok(parsed) => parsed,
             Err(err) => {
                 self.save_error = Some(err.to_string());
-                self.status_banner = None;
+                self.clear_status_banner();
                 return;
             }
         };
@@ -175,7 +175,7 @@ impl SettingsState {
                         .map_or_else(|| other_id.clone(), |kb| kb.label.clone())
                 })
                 .collect();
-            self.status_banner = Some(format!(
+            self.set_status_banner(format!(
                 "Chord {} for {} conflicts with: {}",
                 entry.current_chord,
                 entry.label,

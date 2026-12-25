@@ -112,6 +112,7 @@ pub(crate) struct PageScrollState {
 pub(crate) struct NavState {
     pub(crate) rail: RailState,
     pub(crate) page_scroll: PageScrollState,
+    pub(crate) status_banner_page: Option<SettingsPage>,
 }
 
 impl PageScrollState {
@@ -658,6 +659,13 @@ impl SettingsState {
         if page_changed {
             self.bar_widget_drag.clear_geometry();
             self.pinned_item_drag.clear_geometry();
+            if self
+                .nav
+                .status_banner_page
+                .is_some_and(|origin| origin != page)
+            {
+                self.clear_status_banner();
+            }
         }
         self.close_font_pickers();
         self.startup_app_picker.close();
@@ -828,16 +836,58 @@ impl SettingsState {
 
     // ── Host Mutation Helpers ─────────────────────────────────────────────────
 
+    pub(crate) fn set_status_banner(&mut self, msg: String) {
+        self.set_status_banner_for_page(msg, self.page);
+    }
+
+    pub(crate) fn set_status_banner_for_page(&mut self, msg: String, page: SettingsPage) {
+        if page != self.page && self.visible_status_banner().is_some() {
+            return;
+        }
+        self.status_banner = Some(msg);
+        self.nav.status_banner_page = Some(page);
+    }
+
+    pub(crate) fn clear_status_banner(&mut self) {
+        self.status_banner = None;
+        self.nav.status_banner_page = None;
+    }
+
+    #[must_use]
+    pub fn visible_status_banner(&self) -> Option<&str> {
+        match self.nav.status_banner_page {
+            Some(origin) if origin != self.page => None,
+            _ => self.status_banner.as_deref(),
+        }
+    }
+
     fn record_host_result(&mut self, result: Result<(), String>, ok_banner: Option<String>) {
+        self.record_host_result_for_page(result, ok_banner, self.page);
+    }
+
+    pub(crate) fn record_host_result_for_page(
+        &mut self,
+        result: Result<(), String>,
+        ok_banner: Option<String>,
+        origin_page: SettingsPage,
+    ) {
         match result {
             Ok(()) => {
                 self.save_error = None;
-                self.status_banner = ok_banner;
+                match ok_banner {
+                    Some(msg) => self.set_status_banner_for_page(msg, origin_page),
+                    None if origin_page == self.page
+                        || self.nav.status_banner_page == Some(origin_page) =>
+                    {
+                        self.clear_status_banner();
+                    }
+                    None => {}
+                }
             }
             Err(err) => {
                 tracing::warn!(error = %err, "kylver-settings host mutation failed");
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
             }
         }
     }
@@ -845,7 +895,7 @@ impl SettingsState {
     pub(crate) fn guard_config_write(&mut self, kind: ConfigFileKind) -> bool {
         if let Some(msg) = self.config_health.write_guard_error(kind) {
             self.save_error = Some(msg);
-            self.status_banner = None;
+            self.clear_status_banner();
             return false;
         }
         true
@@ -864,10 +914,10 @@ impl SettingsState {
         self.refresh_from_host();
         if !self.config_health.status(kind).is_error() {
             self.save_error = None;
-            self.status_banner = Some(format!("Reloaded {}", kind.file_name()));
+            self.set_status_banner(format!("Reloaded {}", kind.file_name()));
         } else {
             self.save_error = None;
-            self.status_banner = None;
+            self.clear_status_banner();
         }
     }
 
@@ -875,13 +925,13 @@ impl SettingsState {
         match self.host.backup_and_reset_config(kind) {
             Ok(msg) => {
                 self.save_error = None;
-                self.status_banner = Some(msg);
+                self.set_status_banner(msg);
                 self.clear_cached_editors();
                 self.refresh_from_host();
             }
             Err(err) => {
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
             }
         }
     }
