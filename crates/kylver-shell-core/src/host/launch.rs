@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use kylver_services::ShellSnapshot;
 use kylver_services::launcher::actions::{detect_terminal_command, parse_exec_argv};
 use kylver_services::launcher::{LauncherActionKind, MenuKind};
+use rustix::fs::{Access, access};
 
 use super::transport::HostTransport;
 use super::{DesktopAppLaunchResult, Displays, HostRuntime, LaunchOutcome};
@@ -324,6 +325,7 @@ pub(super) fn build_scoped_desktop_app_command(
 fn is_executable_file(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        && access(path, Access::EXEC_OK).is_ok()
 }
 
 fn validate_executable(program: &str) -> Result<(), String> {
@@ -337,6 +339,9 @@ fn validate_executable(program: &str) -> Result<(), String> {
             .map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
         if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
             return Err(format!("`{program}` is not executable"));
+        }
+        if let Err(err) = access(candidate, Access::EXEC_OK) {
+            return Err(format!("`{program}` is not executable: {err}"));
         }
         return Ok(());
     }

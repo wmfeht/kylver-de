@@ -159,12 +159,16 @@ fn should_restore_search(state: &CompositorState, original_query: &str) -> bool 
         || state.overview.filter_query == original_query
 }
 
+fn has_visible_launch_failure(state: &CompositorState) -> bool {
+    state.overview.active && state.overview.launch_failure.is_some()
+}
+
 fn apply_launch_failure(
     ctx: &mut ReduceCtx<'_, '_>,
     attempt: OverviewLaunchAttempt,
     error: Option<String>,
 ) {
-    if ctx.state.is_locked() {
+    if ctx.state.is_locked() || has_visible_launch_failure(ctx.state) {
         return;
     }
     let failure = OverviewLaunchFailure {

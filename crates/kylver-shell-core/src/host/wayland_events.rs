@@ -24,6 +24,49 @@ impl<T: HostTransport> HostRuntime<T> {
     fn process_event(&mut self, event: WaylandEvent) {
         use WaylandEvent::*;
         match event {
+            consent @ (PanelConsent { .. } | ObservePanel { .. }) => {
+                self.panel_control_event(consent)
+            }
+            command @ (LauncherCommand { .. }
+            | BarCommand { .. }
+            | ShellCommand { .. }
+            | CaptureCommand { .. }
+            | HdrPopoverCommand { .. }
+            | LaunchDesktopApp { .. }) => self.command_event(command),
+            system @ (OutputChanged(_)
+            | StateSnapshot(_)
+            | ThemeChanged(_)
+            | GpuReset
+            | CaptureEvent(_)
+            | DpmsChanged { .. }
+            | LockStateChanged { .. }
+            | HdrStateSnapshot(_)
+            | KeybindsSnapshot(_)
+            | HdrRevertPending { .. }
+            | IdleChanged { .. }) => self.system_event(system),
+            panel @ (PanelConfigure { .. } | PanelFrameDone { .. } | PanelClosed { .. }) => {
+                self.panel_event(panel)
+            }
+            input @ (PointerMove { .. }
+            | PointerLeave { .. }
+            | PointerButton { .. }
+            | PointerScroll { .. }) => self.pointer_event(input),
+            keyboard @ (KeyboardEnter { .. }
+            | KeyboardLeave { .. }
+            | KeyboardKey { .. }
+            | KeyboardModifiers { .. }
+            | KeyboardRepeatInfo(_)) => self.keyboard_event(keyboard),
+            text_or_touch @ (ImeFocus { .. }
+            | ImePreedit { .. }
+            | ImeCommit { .. }
+            | ImeDeleteSurrounding { .. }
+            | Touch { .. }) => self.text_or_touch_event(text_or_touch),
+        }
+    }
+
+    fn panel_control_event(&mut self, event: WaylandEvent) {
+        use WaylandEvent::*;
+        match event {
             PanelConsent {
                 target,
                 surface_id,
@@ -53,9 +96,13 @@ impl<T: HostTransport> HostRuntime<T> {
                     self.request_observation(SurfaceKey::Wayland(surface_id), fd, deadline);
                 }
             }
-            OutputChanged(change) => self.handle_output_change(change),
-            StateSnapshot(snapshot) => self.compositor_snapshot(*snapshot),
-            ThemeChanged(payload) => self.theme_changed(&payload),
+            _ => unreachable!("only panel control events are routed here"),
+        }
+    }
+
+    fn command_event(&mut self, event: WaylandEvent) {
+        use WaylandEvent::*;
+        match event {
             LauncherCommand { action, route } => {
                 self.handle_launcher_command(&action, route.as_deref())
             }
@@ -73,39 +120,36 @@ impl<T: HostTransport> HostRuntime<T> {
                 },
                 &args_json,
             ),
-            GpuReset => self.gpu_reset(),
             CaptureCommand { action, args_json } => {
                 self.handle_capture_command(&action, &args_json)
             }
-            CaptureEvent(ev) => {
-                let annotate_path = match &ev {
-                    kylver_protocol::ipc::CaptureEventPayload::ScreenshotSaved {
-                        path,
-                        annotate: true,
-                        ..
-                    } => Some(path.clone()),
-                    _ => None,
-                };
-                self.hub.record_capture_event(ev);
-                if let Some(path) = annotate_path {
-                    self.annotate_screenshot(path);
-                }
-            }
-            DpmsChanged {
-                output_name,
-                powered,
-            } => self.dpms_changed(&output_name, powered),
-            LockStateChanged { locked, secure } => self.lock_changed(locked, secure),
-            LaunchDesktopApp {
-                request_id,
-                desktop_id,
-                target_workspace,
-            } => self.handle_launch_desktop_app(request_id, &desktop_id, target_workspace),
             HdrPopoverCommand {
                 action,
                 target_window_id,
                 output_name,
             } => self.handle_hdr_popover_command(&action, target_window_id, &output_name),
+            LaunchDesktopApp {
+                request_id,
+                desktop_id,
+                target_workspace,
+            } => self.handle_launch_desktop_app(request_id, &desktop_id, target_workspace),
+            _ => unreachable!("only command events are routed here"),
+        }
+    }
+
+    fn system_event(&mut self, event: WaylandEvent) {
+        use WaylandEvent::*;
+        match event {
+            OutputChanged(change) => self.handle_output_change(change),
+            StateSnapshot(snapshot) => self.compositor_snapshot(*snapshot),
+            ThemeChanged(payload) => self.theme_changed(&payload),
+            GpuReset => self.gpu_reset(),
+            CaptureEvent(ev) => self.capture_event(ev),
+            DpmsChanged {
+                output_name,
+                powered,
+            } => self.dpms_changed(&output_name, powered),
+            LockStateChanged { locked, secure } => self.lock_changed(locked, secure),
             HdrStateSnapshot(snapshot) => self.handle_hdr_state_snapshot(*snapshot),
             KeybindsSnapshot(keybinds) => self.keybinds_snapshot(keybinds),
             HdrRevertPending {
@@ -118,23 +162,22 @@ impl<T: HostTransport> HostRuntime<T> {
                 error_message.as_deref(),
             ),
             IdleChanged { kind, idled } => self.idle_changed(kind, idled),
-            panel @ (PanelConfigure { .. } | PanelFrameDone { .. } | PanelClosed { .. }) => {
-                self.panel_event(panel)
-            }
-            input @ (PointerMove { .. }
-            | PointerLeave { .. }
-            | PointerButton { .. }
-            | PointerScroll { .. }) => self.pointer_event(input),
-            keyboard @ (KeyboardEnter { .. }
-            | KeyboardLeave { .. }
-            | KeyboardKey { .. }
-            | KeyboardModifiers { .. }
-            | KeyboardRepeatInfo(_)) => self.keyboard_event(keyboard),
-            text_or_touch @ (ImeFocus { .. }
-            | ImePreedit { .. }
-            | ImeCommit { .. }
-            | ImeDeleteSurrounding { .. }
-            | Touch { .. }) => self.text_or_touch_event(text_or_touch),
+            _ => unreachable!("only system events are routed here"),
+        }
+    }
+
+    fn capture_event(&self, ev: kylver_protocol::ipc::CaptureEventPayload) {
+        let annotate_path = match &ev {
+            kylver_protocol::ipc::CaptureEventPayload::ScreenshotSaved {
+                path,
+                annotate: true,
+                ..
+            } => Some(path.clone()),
+            _ => None,
+        };
+        self.hub.record_capture_event(ev);
+        if let Some(path) = annotate_path {
+            self.annotate_screenshot(path);
         }
     }
 
@@ -291,10 +334,18 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
+    fn sync_dpms_monitor_cache(&self, was_dpms_on: bool, next_dpms_on: bool) {
+        if was_dpms_on && !next_dpms_on {
+            self.hub.monitors().invalidate_cache(None);
+        } else if !was_dpms_on && next_dpms_on {
+            let _ = self.hub.monitors().request_refresh_if_stale();
+        }
+    }
+
     fn compositor_snapshot(&mut self, snapshot: kylver_protocol::ipc::CompositorSnapshot) {
         let was_dpms_on = self.idle_daemon.lock_status().dpms_on;
         let next_dpms_on = snapshot.dpms_on;
-        let overview_active = snapshot.overview.is_some();
+        let should_dismiss_hdr = snapshot.locked || snapshot.overview.is_some();
         let locked = snapshot.locked;
         if locked {
             self.revoke_observation();
@@ -308,14 +359,10 @@ impl<T: HostTransport> HostRuntime<T> {
         if !self.snapshot_channel_active {
             self.apply_service_snapshot(self.hub.snapshot_arc());
         }
-        if locked || overview_active {
+        if should_dismiss_hdr {
             self.dismiss_hdr_popover();
         }
-        if was_dpms_on && !next_dpms_on {
-            self.hub.monitors().invalidate_cache(None);
-        } else if !was_dpms_on && next_dpms_on {
-            let _ = self.hub.monitors().request_refresh_if_stale();
-        }
+        self.sync_dpms_monitor_cache(was_dpms_on, next_dpms_on);
     }
 
     fn theme_changed(&self, toml_payload: &str) {

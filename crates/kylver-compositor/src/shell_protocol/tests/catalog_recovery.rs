@@ -319,6 +319,43 @@ fn shell_disconnect_with_inflight_tracked_launch_discards_affinity_and_reopens_o
 }
 
 #[test]
+fn shell_disconnect_with_two_inflight_launches_fails_deterministically_and_discards_both_affinities()
+ {
+    let (mut display, mut state, conn, mut queue, mut client, manager) = setup_tracked_shell();
+    let mut f = Fixture {
+        display: &mut display,
+        state: &mut state,
+        conn: &conn,
+        queue: &mut queue,
+        client: &mut client,
+    };
+
+    confirm_ghost(f.state, 3, "gimp", "org.gimp.GIMP");
+    confirm_ghost(f.state, 4, "firefox", "org.mozilla.firefox");
+    f.pump();
+    assert_eq!(f.client.tracked_launches.len(), 2);
+
+    manager.destroy();
+    f.pump();
+    assert!(!f.state.shell.is_connected());
+    assert!(f.state.core.overview().pending_launches.is_empty());
+    assert_gimp_failure_recovery(f.state);
+    assert_eq!(
+        f.state
+            .core
+            .overview()
+            .launch_failure
+            .as_ref()
+            .expect("failure")
+            .attempt
+            .request_id,
+        1
+    );
+    assert_eq!(open_window_on_workspace(f.state, 2, "gimp"), 2);
+    assert_eq!(open_window_on_workspace(f.state, 2, "firefox"), 2);
+}
+
+#[test]
 fn disconnected_shell_spawn_failure_records_no_affinity_and_offers_recovery() {
     let (mut display, mut state, conn, mut queue, mut client, manager) = setup_tracked_shell();
     let mut f = Fixture {

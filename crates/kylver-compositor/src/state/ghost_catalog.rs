@@ -103,11 +103,12 @@ impl KylverState {
     }
 
     pub(crate) fn on_shell_launch_client_disconnected(&mut self, client_id: &ClientId) {
-        let orphaned: Vec<u64> = self
+        let mut orphaned: Vec<u64> = self
             .pending_ghost_shell_requests
             .iter()
             .filter_map(|(&req_id, owner)| (owner == client_id).then_some(req_id))
             .collect();
+        orphaned.sort_unstable();
         for request_id in orphaned {
             self.on_shell_launch_desktop_app_result(
                 client_id,
