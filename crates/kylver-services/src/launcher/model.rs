@@ -345,6 +345,25 @@ impl OpenWindowEntry {
         }
         parts.join(" · ")
     }
+
+    #[must_use]
+    pub fn identity_key(&self) -> (String, String, u32) {
+        (
+            self.display_label().to_lowercase(),
+            self.app_id.trim().to_lowercase(),
+            self.workspace_id,
+        )
+    }
+
+    #[must_use]
+    pub fn detail_with_disambiguation(&self, disambiguate: bool) -> String {
+        let base = self.detail();
+        if disambiguate {
+            format!("{base} · Window #{}", self.window_id)
+        } else {
+            base
+        }
+    }
 }
 
 impl From<&WindowSummary> for OpenWindowEntry {

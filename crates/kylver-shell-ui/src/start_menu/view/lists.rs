@@ -14,8 +14,8 @@ use super::{
 };
 use crate::readable_accent_ink;
 use crate::start_menu::state::{
-    ContextMenuOrigin, LIST_VIEWPORT_KEY, SearchRow, SearchSection, StartMenuState, ViewMode,
-    row_element_key,
+    ContextMenuOrigin, LIST_VIEWPORT_KEY, RowActionVerb, SearchRow, SearchSection, StartMenuState,
+    ViewMode, row_element_key,
 };
 
 #[derive(Clone, Copy)]
@@ -196,8 +196,10 @@ impl Lists<'_> {
             ListRowTarget::Search => self.state.is_search_row_selected(idx),
             ListRowTarget::Browse => self.state.is_browse_row_selected(idx),
         };
+        let verb = self.state.row_action_verb(item);
         let row = ListRow {
             item,
+            verb: &verb,
             idx,
             active,
             look: self.look,
@@ -625,6 +627,7 @@ fn row_theme_preview<'a>(
 
 struct ListRow<'a> {
     item: &'a DisplayRow,
+    verb: &'a RowActionVerb,
     idx: usize,
     active: bool,
     look: &'a KylverLook,
@@ -634,6 +637,7 @@ impl ListRow<'_> {
     fn visual(&self, (active_theme, theme_preview): ThemePreview<'_>) -> El {
         let Self {
             item,
+            verb,
             idx,
             active,
             look,
@@ -643,17 +647,18 @@ impl ListRow<'_> {
         }
 
         let kit = &look.kit;
-        let has_detail = !item.detail.is_empty();
+        let has_detail = !verb.row_detail.is_empty();
         let base_height = if has_detail { 46.0 } else { 38.0 };
         let height = (base_height * look.font_scale().max(1.0)).round();
         let is_container = matches!(item.kind, MenuKind::Menu | MenuKind::Link);
+        let a11y_label = row_a11y_label(item, verb);
 
         let tile = self.icon(is_container, active_theme);
         let text_col = self.text(has_detail);
         let mut row_el = row()
             .key(row_element_key(idx))
             .role("option")
-            .label(item.label.clone())
+            .label(a11y_label.to_owned())
             .w_full()
             .min_h(height)
             .px(10.0)
@@ -736,7 +741,11 @@ impl ListRow<'_> {
 
     fn text(&self, has_detail: bool) -> El {
         let Self {
-            item, active, look, ..
+            item,
+            verb,
+            active,
+            look,
+            ..
         } = *self;
         let kit = &look.kit;
         let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(
@@ -758,7 +767,7 @@ impl ListRow<'_> {
 
         if has_detail {
             text_col = text_col.child(
-                text(item.detail.clone())
+                text(verb.row_detail.clone())
                     .font(scaled_font(look, kit.ty.small))
                     .color(kit.c.text_weak)
                     .truncate(),
@@ -830,6 +839,14 @@ impl ListRow<'_> {
         }
 
         row_el
+    }
+}
+
+fn row_a11y_label<'a>(item: &'a DisplayRow, verb: &'a RowActionVerb) -> &'a str {
+    if verb.action_label.is_empty() {
+        &item.label
+    } else {
+        &verb.action_label
     }
 }
 
