@@ -11,6 +11,21 @@ use smithay::input::keyboard::xkb;
 
 use super::{KylverState, OverviewKeyOutcome};
 
+fn is_overview_passthrough_action(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::LockSession
+            | Action::OpenCaptureOverlay { .. }
+            | Action::ToggleScreenRecording
+            | Action::CycleKeyboardLayout { .. }
+            | Action::SetKeyboardLayoutIndex(_)
+    ) || kylver_luau::action_allowed_when_locked(action)
+}
+
+fn is_overview_passthrough_action_set(actions: &[Action]) -> bool {
+    !actions.is_empty() && actions.iter().all(is_overview_passthrough_action)
+}
+
 fn overview_command_chord(chord: &KeyChord) -> bool {
     if chord.modifiers.mod_key || chord.modifiers.ctrl {
         return true;
@@ -296,11 +311,25 @@ impl KylverState {
             let actions = self
                 .workflow_registry
                 .dispatch_key(chord, &self.workflow_context());
-            if let Some(close) = actions.and_then(|a| self.overview_close_binding(chord, &a)) {
-                return close;
+            if let Some(outcome) = actions.and_then(|a| self.overview_workflow_outcome(chord, a)) {
+                return outcome;
             }
         }
         self.overview_key_outcome(&chord.key, chord.modifiers, typed_char_from_chord(chord))
+    }
+
+    pub(super) fn overview_workflow_outcome(
+        &self,
+        chord: &KeyChord,
+        actions: Vec<Action>,
+    ) -> Option<OverviewKeyOutcome> {
+        if !overview_command_chord(chord) {
+            return None;
+        }
+        if is_overview_passthrough_action_set(&actions) {
+            return Some(OverviewKeyOutcome::Actions(actions));
+        }
+        self.overview_close_binding(chord, &actions)
     }
 
     // Retarget the active close binding to the selected card, not the focused client.

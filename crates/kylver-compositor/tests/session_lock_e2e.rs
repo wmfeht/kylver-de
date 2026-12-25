@@ -23,6 +23,8 @@ use wgpu::TextureUsages;
 mod events;
 #[path = "session_lock_e2e/lockdown.rs"]
 mod lockdown;
+#[path = "session_lock_e2e/overview_lock.rs"]
+mod overview_lock;
 #[path = "session_lock_e2e/render.rs"]
 mod render;
 #[path = "session_lock_e2e/rune_frames.rs"]

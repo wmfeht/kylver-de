@@ -100,16 +100,6 @@ fn overview_key_name_for_sym(sym: Keysym) -> String {
     }
 }
 
-fn is_capture_only_action_set(actions: &[Action]) -> bool {
-    !actions.is_empty()
-        && actions.iter().all(|act| {
-            matches!(
-                act,
-                Action::OpenCaptureOverlay { .. } | Action::ToggleScreenRecording
-            )
-        })
-}
-
 fn copy_paste_action_from_candidates(
     keysym_handle: &KeysymHandle<'_>,
 ) -> Option<UniversalCopyPasteAction> {
@@ -321,11 +311,11 @@ impl KylverState {
         };
         let binding = self.dispatch_workflow_key_candidates(keysym_handle, &query);
         let workflow_outcome = binding.and_then(|(chord, _, actions)| {
-            if is_capture_only_action_set(&actions) {
+            let resolved = self.overview_workflow_outcome(&chord, actions)?;
+            if matches!(resolved, OverviewKeyOutcome::Actions(_)) {
                 outcome.matched_chord = Some(chord);
-                return Some(OverviewKeyOutcome::Actions(actions));
             }
-            self.overview_close_binding(&chord, &actions)
+            Some(resolved)
         });
         match workflow_outcome.unwrap_or_else(|| {
             self.resolve_overview_key_press_outcome(input.modifiers, keysym_handle)
