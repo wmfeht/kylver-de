@@ -2,7 +2,7 @@
 
 use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
-use kylver_services::launcher::{MenuKind, PowerActionKind};
+use kylver_services::launcher::{LauncherActionKind, MenuKind, PowerActionKind};
 use kylver_shell_core::{ComponentHost, ShellAction};
 use rune::{Color, Cursor, El, Tx, col, el, row, spacer, text};
 use rune_kit::TableStyle;
@@ -57,6 +57,26 @@ fn footer_hint_row(
         .child(retry_copy_button(look, interactive))
 }
 
+fn footer_legend(state: &StartMenuState) -> String {
+    if let Some(hint) = &state.status_hint {
+        return hint.clone();
+    }
+    if state.is_command_mode() {
+        return "↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear".to_owned();
+    }
+    if let Some(entry) = state
+        .selected_search_row()
+        .filter(|entry| entry.row.kind == MenuKind::Calculator)
+    {
+        return if matches!(entry.row.action_kind, LauncherActionKind::CopyText { .. }) {
+            "↵ Copy & Close · Ctrl+C Copy · Esc Clear".to_owned()
+        } else {
+            "Edit expression · Esc Clear".to_owned()
+        };
+    }
+    default_footer_legend(state)
+}
+
 fn footer_left_block(state: &StartMenuState, look: &KylverLook, interactive: bool) -> El {
     let kit = &look.kit;
 
@@ -82,18 +102,7 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook, interactive: boo
         format!("{count} items")
     };
 
-    let legend = state.status_hint.clone().unwrap_or_else(|| {
-        if state.is_command_mode() {
-            "↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear".to_owned()
-        } else if state
-            .selected_search_row()
-            .is_some_and(|entry| entry.row.kind == MenuKind::Calculator)
-        {
-            "↵ Copy & Close · Ctrl+C Copy · Esc Clear".to_owned()
-        } else {
-            default_footer_legend(state)
-        }
-    });
+    let legend = footer_legend(state);
 
     row()
         .gap(10.0)

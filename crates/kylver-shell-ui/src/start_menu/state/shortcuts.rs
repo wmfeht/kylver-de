@@ -101,23 +101,14 @@ impl StartMenuState {
     }
 
     fn try_copy_calculator_row(&mut self, tx: &Tx) -> bool {
-        let Some(entry) = self
+        let Some(LauncherActionKind::CopyText { value, feedback }) = self
             .selected_search_row()
             .filter(|entry| entry.row.kind == MenuKind::Calculator)
-            .cloned()
+            .map(|entry| entry.row.action_kind.clone())
         else {
             return false;
         };
         if !tx.key_repeat() {
-            let (value, feedback) = match &entry.row.action_kind {
-                LauncherActionKind::CopyText { value, feedback } => {
-                    (value.clone(), feedback.clone())
-                }
-                _ => (
-                    entry.row.label.clone(),
-                    format!("Copied {}", entry.row.label),
-                ),
-            };
             self.begin_clipboard_copy(value, feedback);
         }
         true

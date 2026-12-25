@@ -102,6 +102,7 @@ impl StartMenuState {
                     tx,
                 );
             }
+            LauncherActionKind::None => {}
         }
     }
 

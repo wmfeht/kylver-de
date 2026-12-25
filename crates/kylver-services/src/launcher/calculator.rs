@@ -52,11 +52,106 @@ pub const MAX_RECURSION_DEPTH: usize = 64;
 /// Largest magnitude integer representable with exact unit precision in IEEE 754 `f64` (`2^53`).
 const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
 
-/// Minimum `i64` represented as exact `f64` (`-2^63`).
-const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0;
+const MAX_EXACT_F64_INT_U128: u128 = 9_007_199_254_740_992;
 
-/// Exclusive upper bound for `i64` in `f64` (`+2^63`).
-const MAX_I64_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum CalcNumber {
+    Int(i128),
+    Float(f64),
+}
+
+impl CalcNumber {
+    pub(super) fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(v) => v as f64,
+            Self::Float(v) => v,
+        }
+    }
+
+    pub(super) fn is_finite(self) -> bool {
+        match self {
+            Self::Int(_) => true,
+            Self::Float(v) => v.is_finite(),
+        }
+    }
+
+    pub(super) fn is_zero(self) -> bool {
+        match self {
+            Self::Int(v) => v == 0,
+            Self::Float(v) => v == 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalcError {
+    DivisionByZero,
+    DomainError,
+    Overflow,
+    ExactIntegerUnavailable,
+    BaseOutOfRange,
+    NonIntegerBase,
+    IncompatibleUnits,
+    TooDeep,
+    TooLong,
+    IncompleteExpression,
+    InvalidSyntax,
+}
+
+impl CalcError {
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::DivisionByZero => "Cannot divide by zero",
+            Self::DomainError => "Value out of domain",
+            Self::Overflow => "Result is too large",
+            Self::ExactIntegerUnavailable => "Exact integer unavailable for base conversion",
+            Self::BaseOutOfRange => "Value out of 64-bit integer range",
+            Self::NonIntegerBase => "Base conversion requires an integer",
+            Self::IncompatibleUnits => "Incompatible units",
+            Self::TooDeep => "Expression nested too deeply",
+            Self::TooLong => "Expression too long",
+            Self::IncompleteExpression => "Incomplete expression",
+            Self::InvalidSyntax => "Invalid expression",
+        }
+    }
+
+    #[must_use]
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::DivisionByZero => "Use a non-zero divisor",
+            Self::DomainError => "Check the input range for this operation",
+            Self::Overflow => "Use a smaller value",
+            Self::ExactIntegerUnavailable => "Use an integer literal or integer arithmetic",
+            Self::BaseOutOfRange => "Base conversion supports -2^63 through 2^63 - 1",
+            Self::NonIntegerBase => "Use a whole number before converting bases",
+            Self::IncompatibleUnits => "Convert between units of the same dimension",
+            Self::TooDeep => "Reduce nested parentheses or operators",
+            Self::TooLong => "Shorten the expression",
+            Self::IncompleteExpression => "Finish the expression to calculate",
+            Self::InvalidSyntax => "Check operators, parentheses, and names",
+        }
+    }
+
+    const fn show_without_equals(self) -> bool {
+        matches!(
+            self,
+            Self::DivisionByZero
+                | Self::DomainError
+                | Self::Overflow
+                | Self::ExactIntegerUnavailable
+                | Self::BaseOutOfRange
+                | Self::NonIntegerBase
+                | Self::IncompatibleUnits
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalcDiagnostic {
+    pub error: CalcError,
+    pub expression: String,
+}
 
 /// Evaluated result returned by [`evaluate_expression`].
 #[derive(Clone, Debug, PartialEq)]
@@ -99,8 +194,9 @@ impl SearchProvider for CalculatorProvider {
     fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
         ctx.enable_calculator
             && !ctx.trimmed_query.is_empty()
-            && ctx.trimmed_query.len() <= MAX_EXPRESSION_BYTES
-            && evaluate_expression(ctx.trimmed_query).is_some()
+            && (ctx.trimmed_query.len() <= MAX_EXPRESSION_BYTES
+                || ctx.trimmed_query.starts_with('='))
+            && evaluate_query(ctx.trimmed_query).is_some()
     }
 
     fn is_exclusive(&self, _ctx: &SearchContext<'_>) -> bool {
@@ -111,32 +207,62 @@ impl SearchProvider for CalculatorProvider {
         if !ctx.enable_calculator {
             return Vec::new();
         }
-        let Some(result) = evaluate_expression(ctx.trimmed_query) else {
+        let Some(outcome) = evaluate_query(ctx.trimmed_query) else {
             return Vec::new();
         };
-        let feedback = format!("Copied {}", result.formatted);
-        vec![DisplayRow {
-            provider_id: CALCULATOR_PROVIDER_ID.to_owned(),
-            item_id: format!("{CALCULATOR_ITEM_ID_PREFIX}result"),
-            kind: MenuKind::Calculator,
-            badge: AppBadge::None,
-            icon: "calculator".to_owned(),
-            app_icon: String::new(),
-            icon_path: None,
-            app_id: String::new(),
-            label: result.formatted.clone(),
-            target: String::new(),
-            detail: result.expression,
-            path: result.alternate.unwrap_or_default(),
-            child_count: 0,
-            action_kind: LauncherActionKind::CopyText {
-                value: result.formatted,
-                feedback,
-            },
-            pinned: false,
-            score: CALCULATOR_RESULT_SCORE,
-            section: RowSection::Calculator,
-        }]
+        let row = match outcome {
+            Ok(result) => result_row(result),
+            Err(diag) => error_row(diag),
+        };
+        vec![row]
+    }
+}
+
+fn result_row(result: CalcResult) -> DisplayRow {
+    let feedback = format!("Copied {}", result.formatted);
+    DisplayRow {
+        provider_id: CALCULATOR_PROVIDER_ID.to_owned(),
+        item_id: format!("{CALCULATOR_ITEM_ID_PREFIX}result"),
+        kind: MenuKind::Calculator,
+        badge: AppBadge::None,
+        icon: "calculator".to_owned(),
+        app_icon: String::new(),
+        icon_path: None,
+        app_id: String::new(),
+        label: result.formatted.clone(),
+        target: String::new(),
+        detail: result.expression,
+        path: result.alternate.unwrap_or_default(),
+        child_count: 0,
+        action_kind: LauncherActionKind::CopyText {
+            value: result.formatted,
+            feedback,
+        },
+        pinned: false,
+        score: CALCULATOR_RESULT_SCORE,
+        section: RowSection::Calculator,
+    }
+}
+
+fn error_row(diag: CalcDiagnostic) -> DisplayRow {
+    DisplayRow {
+        provider_id: CALCULATOR_PROVIDER_ID.to_owned(),
+        item_id: format!("{CALCULATOR_ITEM_ID_PREFIX}error"),
+        kind: MenuKind::Calculator,
+        badge: AppBadge::None,
+        icon: "error".to_owned(),
+        app_icon: String::new(),
+        icon_path: None,
+        app_id: String::new(),
+        label: diag.error.message().to_owned(),
+        target: String::new(),
+        detail: diag.expression,
+        path: diag.error.hint().to_owned(),
+        child_count: 0,
+        action_kind: LauncherActionKind::None,
+        pinned: false,
+        score: CALCULATOR_RESULT_SCORE,
+        section: RowSection::Calculator,
     }
 }
 
@@ -147,15 +273,43 @@ impl SearchProvider for CalculatorProvider {
 /// [`MAX_RECURSION_DEPTH`], or produces a non-finite (`NaN`/`±Infinity`) or out-of-range result.
 #[must_use]
 pub fn evaluate_expression(query: &str) -> Option<CalcResult> {
-    let (forced_math, body) = expression_body(query)?;
-    let tokens = tokenize(body)?;
-    if tokens.is_empty() {
+    evaluate_query(query)?.ok()
+}
+
+#[must_use]
+pub fn evaluate_query(query: &str) -> Option<Result<CalcResult, CalcDiagnostic>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return None;
+    }
+    if trimmed.len() > MAX_EXPRESSION_BYTES {
+        return trimmed.starts_with('=').then(|| {
+            Err(CalcDiagnostic {
+                error: CalcError::TooLong,
+                expression: String::new(),
+            })
+        });
+    }
+    let (forced_math, body) = expression_body(trimmed)?;
+    match eval_body(forced_math, body) {
+        Ok(result) => Some(Ok(result)),
+        Err(error) if forced_math || error.show_without_equals() => Some(Err(CalcDiagnostic {
+            error,
+            expression: normalize_expression(body),
+        })),
+        Err(_) => None,
+    }
+}
+
+fn eval_body(forced_math: bool, body: &str) -> Result<CalcResult, CalcError> {
+    let tokens = tokenize(body).ok_or(CalcError::InvalidSyntax)?;
+    if tokens.is_empty() {
+        return Err(CalcError::IncompleteExpression);
     }
 
     let (expr_tokens, conversion) = extract_conversion_clause(&tokens)?;
     if expr_tokens.is_empty() {
-        return None;
+        return Err(CalcError::IncompleteExpression);
     }
 
     let raw_value = parser::evaluate(expr_tokens, forced_math || conversion.is_some())?;
@@ -164,12 +318,7 @@ pub fn evaluate_expression(query: &str) -> Option<CalcResult> {
     format_result(raw_value, expression, conversion)
 }
 
-fn expression_body(query: &str) -> Option<(bool, &str)> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_EXPRESSION_BYTES {
-        return None;
-    }
-
+fn expression_body(trimmed: &str) -> Option<(bool, &str)> {
     let (forced_math, mut body) = match trimmed.strip_prefix('=') {
         Some(rest) => (true, rest.trim()),
         None => (false, trimmed),
@@ -192,15 +341,14 @@ fn expression_body(query: &str) -> Option<(bool, &str)> {
 }
 
 fn format_result(
-    raw_value: f64,
+    raw: CalcNumber,
     expression: String,
     conversion: Option<ConversionClause>,
-) -> Option<CalcResult> {
+) -> Result<CalcResult, CalcError> {
     match conversion {
         None => {
-            let (norm_val, formatted) = normalize_and_format_number(raw_value)?;
-            let alternate = format_decimal_alternate(norm_val);
-            Some(CalcResult {
+            let (norm_val, formatted, alternate) = format_plain_number(raw)?;
+            Ok(CalcResult {
                 value: norm_val,
                 formatted,
                 expression,
@@ -208,10 +356,10 @@ fn format_result(
             })
         }
         Some(ConversionClause::Base(target_base)) => {
-            let (norm_val, int_val) = base_conversion_int(raw_value)?;
+            let (norm_val, int_val) = base_conversion_int(raw)?;
             let formatted = format_radix(int_val, target_base);
             let alternate = Some(format_base_conversion_alternate(int_val, target_base));
-            Some(CalcResult {
+            Ok(CalcResult {
                 value: norm_val,
                 formatted,
                 expression,
@@ -219,9 +367,12 @@ fn format_result(
             })
         }
         Some(ConversionClause::Unit { src, dst }) => {
+            let raw_value = raw.as_f64();
             let converted = convert_unit(raw_value, src, dst)?;
-            let (norm_converted, formatted_num) = normalize_and_format_number(converted)?;
-            let (_, formatted_src) = normalize_and_format_number(raw_value)?;
+            let (norm_converted, formatted_num) =
+                normalize_and_format_number(converted).ok_or(CalcError::Overflow)?;
+            let (_, formatted_src) =
+                normalize_and_format_number(raw_value).ok_or(CalcError::Overflow)?;
             let formatted = format!("{formatted_num} {}", dst.display_suffix());
             let alternate = Some(format!(
                 "{} · {formatted_src} {} → {}",
@@ -229,12 +380,24 @@ fn format_result(
                 src.display_suffix(),
                 dst.display_suffix()
             ));
-            Some(CalcResult {
+            Ok(CalcResult {
                 value: norm_converted,
                 formatted,
                 expression,
                 alternate,
             })
+        }
+    }
+}
+
+fn format_plain_number(raw: CalcNumber) -> Result<(f64, String, Option<String>), CalcError> {
+    match raw {
+        CalcNumber::Int(val) => Ok((val as f64, val.to_string(), format_int_alternate(val))),
+        CalcNumber::Float(raw_value) => {
+            let (norm_val, formatted) =
+                normalize_and_format_number(raw_value).ok_or(CalcError::Overflow)?;
+            let alternate = format_decimal_alternate(norm_val);
+            Ok((norm_val, formatted, alternate))
         }
     }
 }
@@ -427,12 +590,15 @@ impl UnitKind {
     }
 }
 
-fn convert_unit(value: f64, src: UnitKind, dst: UnitKind) -> Option<f64> {
+fn convert_unit(value: f64, src: UnitKind, dst: UnitKind) -> Result<f64, CalcError> {
     if src.dimension() != dst.dimension() {
-        return None;
+        return Err(CalcError::IncompatibleUnits);
     }
     if src == dst {
-        return value.is_finite().then_some(value);
+        return value
+            .is_finite()
+            .then_some(value)
+            .ok_or(CalcError::Overflow);
     }
     let out = match src.dimension() {
         UnitDimension::Temperature => {
@@ -440,22 +606,22 @@ fn convert_unit(value: f64, src: UnitKind, dst: UnitKind) -> Option<f64> {
                 UnitKind::Celsius => value,
                 UnitKind::Fahrenheit => (value - 32.0) * (5.0 / 9.0),
                 UnitKind::Kelvin => value - 273.15,
-                _ => return None,
+                _ => return Err(CalcError::IncompatibleUnits),
             };
             match dst {
                 UnitKind::Celsius => celsius,
                 UnitKind::Fahrenheit => celsius * (9.0 / 5.0) + 32.0,
                 UnitKind::Kelvin => celsius + 273.15,
-                _ => return None,
+                _ => return Err(CalcError::IncompatibleUnits),
             }
         }
         UnitDimension::Length | UnitDimension::Mass | UnitDimension::DataSize => {
-            let src_factor = src.linear_factor()?;
-            let dst_factor = dst.linear_factor()?;
+            let src_factor = src.linear_factor().ok_or(CalcError::IncompatibleUnits)?;
+            let dst_factor = dst.linear_factor().ok_or(CalcError::IncompatibleUnits)?;
             (value * src_factor) / dst_factor
         }
     };
-    out.is_finite().then_some(out)
+    out.is_finite().then_some(out).ok_or(CalcError::Overflow)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,29 +630,34 @@ enum ConversionClause {
     Unit { src: UnitKind, dst: UnitKind },
 }
 
-fn extract_conversion_clause(tokens: &[Token]) -> Option<(&[Token], Option<ConversionClause>)> {
+fn extract_conversion_clause(
+    tokens: &[Token],
+) -> Result<(&[Token], Option<ConversionClause>), CalcError> {
     let [body @ .., prep, target] = tokens else {
-        return Some((tokens, None));
+        return Ok((tokens, None));
     };
     if body.is_empty() || !matches!(prep.ident(), Some("in" | "to")) {
-        return Some((tokens, None));
+        return Ok((tokens, None));
     }
     let Some(target) = target.ident() else {
-        return Some((tokens, None));
+        return Ok((tokens, None));
     };
     if let Some(base) = BaseKind::parse(target) {
-        return Some((body, Some(ConversionClause::Base(base))));
+        return Ok((body, Some(ConversionClause::Base(base))));
     }
-    let dst = UnitKind::parse(target)?;
-    let (source, expr) = body.split_last()?;
+    let dst = UnitKind::parse(target).ok_or(CalcError::InvalidSyntax)?;
+    let (source, expr) = body.split_last().ok_or(CalcError::InvalidSyntax)?;
     if expr.is_empty() {
-        return None;
+        return Err(CalcError::InvalidSyntax);
     }
-    let src = UnitKind::parse(source.ident()?)?;
+    let src = source
+        .ident()
+        .and_then(UnitKind::parse)
+        .ok_or(CalcError::InvalidSyntax)?;
     if src.dimension() != dst.dimension() {
-        return None;
+        return Err(CalcError::IncompatibleUnits);
     }
-    Some((expr, Some(ConversionClause::Unit { src, dst })))
+    Ok((expr, Some(ConversionClause::Unit { src, dst })))
 }
 
 /// Formats `raw` cleanly by preserving exact integers within `-2^53..=2^53` and normalizing
@@ -549,32 +720,46 @@ fn format_significand(mut digits: String, exp: i32) -> Option<String> {
     Some(digits)
 }
 
-fn base_conversion_int(raw_value: f64) -> Option<(f64, i64)> {
+fn base_conversion_int(raw: CalcNumber) -> Result<(f64, i64), CalcError> {
+    match raw {
+        CalcNumber::Int(val) => {
+            let int_val = i64::try_from(val).map_err(|_| CalcError::BaseOutOfRange)?;
+            Ok((int_val as f64, int_val))
+        }
+        CalcNumber::Float(raw_value) => float_base_conversion_int(raw_value),
+    }
+}
+
+fn float_base_conversion_int(raw_value: f64) -> Result<(f64, i64), CalcError> {
     if !raw_value.is_finite() {
-        return None;
+        return Err(CalcError::Overflow);
     }
     let cleaned = if raw_value == 0.0 { 0.0 } else { raw_value };
+    if cleaned.abs() >= MAX_EXACT_F64_INT {
+        return Err(CalcError::ExactIntegerUnavailable);
+    }
     let integral = if cleaned.fract() == 0.0 {
         cleaned
-    } else if cleaned.abs() <= MAX_EXACT_F64_INT {
+    } else {
         let rounded = cleaned.round();
         if (cleaned - rounded).abs() <= 1e-9 {
             if rounded == 0.0 { 0.0 } else { rounded }
         } else {
-            return None;
+            return Err(CalcError::NonIntegerBase);
         }
-    } else {
-        return None;
     };
-    let int_val = f64_to_exact_i64(integral)?;
-    Some((integral, int_val))
+    let int_val = f64_to_exact_i64(integral).ok_or(CalcError::BaseOutOfRange)?;
+    Ok((integral, int_val))
 }
 
 fn f64_to_exact_i64(val: f64) -> Option<i64> {
-    if !val.is_finite() || val.fract() != 0.0 {
+    if !val.is_finite() {
         return None;
     }
-    if !(MIN_I64_F64..MAX_I64_EXCLUSIVE_F64).contains(&val) {
+    if val.fract() != 0.0 {
+        return None;
+    }
+    if val.abs() >= MAX_EXACT_F64_INT {
         return None;
     }
     Some(val as i64)
@@ -591,8 +776,20 @@ fn format_radix(val: i64, base: BaseKind) -> String {
     }
 }
 
+fn format_int_alternate(val: i128) -> Option<String> {
+    if val.unsigned_abs() > MAX_EXACT_F64_INT_U128 {
+        return None;
+    }
+    let int_val = i64::try_from(val).ok()?;
+    Some(format!(
+        "HEX {} · BIN {}",
+        format_radix(int_val, BaseKind::Hex),
+        format_radix(int_val, BaseKind::Bin)
+    ))
+}
+
 fn format_decimal_alternate(val: f64) -> Option<String> {
-    if val.abs() > MAX_EXACT_F64_INT || val.fract() != 0.0 {
+    if val.abs() >= MAX_EXACT_F64_INT || val.fract() != 0.0 {
         return None;
     }
     let int_val = f64_to_exact_i64(val)?;
@@ -631,10 +828,15 @@ fn format_base_conversion_alternate(val: i64, primary: BaseKind) -> String {
     }
 }
 
+fn normalize_expression(body: &str) -> String {
+    body.split_whitespace().collect::<Vec<&str>>().join(" ")
+}
+
 fn normalize_expression_echo(body: &str) -> String {
-    let collapsed: String = body.split_whitespace().collect::<Vec<&str>>().join(" ");
-    format!("{collapsed} =")
+    format!("{} =", normalize_expression(body))
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_exact;
