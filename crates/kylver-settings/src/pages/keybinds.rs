@@ -24,8 +24,8 @@ use crate::host::KeybindEntry;
 use crate::search::{SearchMeta, SearchQuery};
 use crate::shortcut_conflicts::{
     ConflictTarget, LAYOUT_SWITCH_CONFLICT_ID, LAYOUT_SWITCH_TITLE, active_layout_switch_chord,
-    format_display_chord, keybind_conflict_targets, keybind_matches_chord, layout_switch_conflicts,
-    layout_switch_matches_chord,
+    canonical_chord, format_display_chord, keybind_conflict_targets, keybind_matches_chord,
+    layout_switch_conflicts, layout_switch_matches_chord,
 };
 use crate::state::{KeybindFilter, PageTarget, SettingsPage, SettingsState};
 
@@ -163,6 +163,15 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
         .any(|kb| keybind_matches(kb, query, any_conflicts))
 }
 
+fn query_as_canonical_chord(query: &SearchQuery) -> Option<String> {
+    let tokens = query.tokens();
+    if tokens.is_empty() {
+        return None;
+    }
+    let joined = tokens.join(" ");
+    joined.contains('+').then(|| canonical_chord(&joined))?
+}
+
 fn keybind_matches(kb: &KeybindEntry, query: &SearchQuery, any_conflicts: bool) -> bool {
     if query.is_empty() {
         return true;
@@ -173,12 +182,21 @@ fn keybind_matches(kb: &KeybindEntry, query: &SearchQuery, any_conflicts: bool) 
     if query.matches_text(PAGE_WIDE_KEYWORDS) {
         return true;
     }
+    if let Some(target_chord) = query_as_canonical_chord(query)
+        && keybind_matches_chord(kb, &target_chord)
+    {
+        return true;
+    }
+    let display_current = format_display_chord(&kb.current_chord);
+    let display_default = format_display_chord(&kb.default_chord);
     let mut fields: Vec<&str> = vec![
         &kb.label,
         &kb.id,
         &kb.description,
         &kb.current_chord,
         &kb.default_chord,
+        &display_current,
+        &display_default,
         kb.category.label(),
     ];
     fields.extend(kb.active_aliases.iter().map(String::as_str));
@@ -358,8 +376,18 @@ fn push_rendered_sections(
     section_count
 }
 
+fn changed_entry_count(state: &SettingsState) -> usize {
+    let keybinds = state.keybinds.iter().filter(|kb| kb.overridden).count();
+    let (is_wf_override, _) = workflow_script(state);
+    let statics = usize::from(state.resize_step_px != DEFAULT_RESIZE_STEP_PX)
+        + usize::from(!state.lockscreen_keybind_policy.is_default())
+        + usize::from(!state.universal_copy_paste_policy.is_default())
+        + usize::from(is_wf_override);
+    keybinds + statics
+}
+
 fn toolbar(state: &SettingsState, look: &KylverLook, ctx: &ToolbarContext) -> El {
-    let changed_count = state.keybinds.iter().filter(|kb| kb.overridden).count();
+    let changed_count = changed_entry_count(state);
     let conflict_count = state
         .keybinds
         .iter()
@@ -577,6 +605,9 @@ fn should_show_layout_switch_card(
     has_conflicts: bool,
 ) -> bool {
     if view_filter.filter == KeybindFilter::Changed {
+        return false;
+    }
+    if view_filter.filter == KeybindFilter::Conflicting && !has_conflicts {
         return false;
     }
     let matches_text = view_filter.query.is_empty()
