@@ -410,3 +410,89 @@ fn isolated_live_host_create_cancel_remove_and_protect_system() {
     state.confirm_startup_remove(&created.id);
     assert!(!created.desktop_path.exists() && sys_file.exists());
 }
+
+#[test]
+fn cleared_installed_app_draft_does_not_resurrect_after_clear_cached_editors() {
+    let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+    let mut state = SettingsState::new(host, SettingsPage::Startup);
+
+    let app = DesktopApp {
+        id: "apps.foot".to_owned(),
+        desktop_id: "foot".to_owned(),
+        name: "Foot Terminal".to_owned(),
+        generic_name: "Wayland terminal emulator".to_owned(),
+        comment: "Fast Wayland terminal".to_owned(),
+        exec: "foot".to_owned(),
+        raw_exec: "foot".to_owned(),
+        icon_name: "foot".to_owned(),
+        icon_path: None,
+        keywords: Vec::new(),
+        categories: Vec::new(),
+        terminal: false,
+        startup_wm_class: None,
+        badge: AppBadge::None,
+        desktop_file: PathBuf::from("/usr/share/applications/foot.desktop"),
+    };
+    state.open_startup_add_form();
+    apply_installed_app_to_draft(&mut state, &app);
+
+    state
+        .draft_edits
+        .insert(DRAFT_KEY_NAME.to_owned(), TextEdit::new(""));
+    state
+        .draft_edits
+        .insert(DRAFT_KEY_EXEC.to_owned(), TextEdit::new(""));
+    state
+        .draft_edits
+        .insert(DRAFT_KEY_COMMENT.to_owned(), TextEdit::new(""));
+    assert!(!state.has_startup_draft());
+
+    state.clear_cached_editors();
+    assert!(!state.has_startup_draft());
+    assert_eq!(
+        (
+            draft_text(&state, DRAFT_KEY_NAME, &state.startup.draft_name),
+            draft_text(&state, DRAFT_KEY_EXEC, &state.startup.draft_exec),
+            draft_text(&state, DRAFT_KEY_COMMENT, &state.startup.draft_comment),
+            state.startup.draft_terminal,
+        ),
+        ("", "", "", false)
+    );
+    state.hide_startup_add_form();
+    assert_eq!(toolbar_toggle_label(&state), "+ Add Startup App");
+}
+
+#[test]
+fn clear_cached_editors_keeps_focused_empty_startup_edit_and_clears_fallbacks() {
+    let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+    let mut state = SettingsState::new(host, SettingsPage::Startup);
+
+    state.startup.draft_name = "Foot Terminal".to_owned();
+    state.startup.draft_exec = "foot".to_owned();
+    state.startup.draft_comment = "Fast terminal".to_owned();
+    let mut focused_name = TextEdit::new("");
+    focused_name.focused = true;
+    state
+        .draft_edits
+        .insert(DRAFT_KEY_NAME.to_owned(), focused_name);
+    state
+        .draft_edits
+        .insert(DRAFT_KEY_EXEC.to_owned(), TextEdit::new(""));
+    state
+        .draft_edits
+        .insert(DRAFT_KEY_COMMENT.to_owned(), TextEdit::new(""));
+
+    state.clear_cached_editors();
+    assert!(state.draft_edits.contains_key(DRAFT_KEY_NAME));
+    assert!(!state.draft_edits.contains_key(DRAFT_KEY_EXEC));
+    assert!(!state.draft_edits.contains_key(DRAFT_KEY_COMMENT));
+    assert!(!state.has_startup_draft());
+    assert_eq!(
+        (
+            draft_text(&state, DRAFT_KEY_NAME, &state.startup.draft_name),
+            draft_text(&state, DRAFT_KEY_EXEC, &state.startup.draft_exec),
+            draft_text(&state, DRAFT_KEY_COMMENT, &state.startup.draft_comment),
+        ),
+        ("", "", "")
+    );
+}

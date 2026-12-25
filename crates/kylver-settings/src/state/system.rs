@@ -323,11 +323,15 @@ impl SettingsState {
         self.remove_autostart(trimmed);
     }
 
-    fn clear_startup_draft(&mut self) {
+    pub(crate) fn clear_startup_draft_fallbacks(&mut self) {
         self.startup.draft_name.clear();
         self.startup.draft_exec.clear();
         self.startup.draft_comment.clear();
         self.startup.draft_terminal = false;
+    }
+
+    fn clear_startup_draft(&mut self) {
+        self.clear_startup_draft_fallbacks();
         self.draft_edits.remove("startup-name");
         self.draft_edits.remove("startup-exec");
         self.draft_edits.remove("startup-comment");

@@ -817,6 +817,9 @@ impl SettingsState {
         self.draft_edits.retain(|key, ed| {
             ed.focused || (keep_startup_draft && crate::pages::startup::is_draft_key(key))
         });
+        if !keep_startup_draft {
+            self.clear_startup_draft_fallbacks();
+        }
         self.slider_fields.retain(|_, sf| sf.slider.dragging());
     }
 
