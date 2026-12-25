@@ -5,8 +5,8 @@
 
 use std::time::Instant;
 
-use kylver_core::{Action, CloseOverviewMode, WindowId};
-use smithay::reexports::wayland_server::Resource;
+use kylver_core::{Action, CloseOverviewMode, WindowId, WorkspaceKey};
+use smithay::{reexports::wayland_server::Resource, utils::SERIAL_COUNTER};
 use tracing::info;
 
 use crate::xwayland::ManagedWindow;
@@ -37,34 +37,56 @@ impl KylverState {
         }
     }
 
-    fn prepare_rescue_target_workspace(&mut self, parent_id: WindowId) -> Option<u32> {
+    fn with_suppressed_focus_effects<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.suppress_focus_effects, true);
+        let out = f(self);
+        self.suppress_focus_effects = prev;
+        out
+    }
+
+    fn restore_suppressed_focus(&mut self, id: WindowId) {
+        self.sync_window_configure_from_core(id);
+        self.sync_keyboard_focus_to_focused_window(SERIAL_COUNTER.next_serial());
+    }
+
+    fn prepare_rescue_target(&mut self, parent_id: WindowId) -> Option<WorkspaceKey> {
         let parent_win = self.core.window(parent_id).cloned()?;
         if parent_win.stashed {
             self.exit_overview_if_active();
-            let dest_ws = self.core.active_workspace();
+            let dest_key = self.core.focused_workspace_key();
             self.dispatch(Action::UnstashWindow {
                 id: parent_id,
-                target_workspace: dest_ws,
+                target_workspace: dest_key.index,
             });
-            return Some(dest_ws);
+            return self.core.window(parent_id).map(|w| w.workspace_key());
         }
-        let parent_ws = parent_win.workspace;
-        let parent_output = self.core.output_for_window(parent_id);
+        let parent_key = parent_win.workspace_key();
         self.exit_overview_if_active();
-        if let Some(out_id) = parent_output
-            && out_id != self.core.focused_output()
-        {
-            self.dispatch(Action::FocusOutput { id: out_id });
+        if parent_key.output != self.core.focused_output() {
+            self.dispatch(Action::FocusOutput {
+                id: parent_key.output,
+            });
         }
-        if self.core.active_workspace() != parent_ws {
-            self.dispatch(Action::SwitchWorkspace(parent_ws));
+        if self.core.active_workspace() != parent_key.index {
+            self.dispatch(Action::SwitchWorkspace(parent_key.index));
         }
-        Some(parent_ws)
+        self.core.window(parent_id).map(|w| w.workspace_key())
     }
 
-    fn focus_rescued_modal_child(&mut self, child_id: WindowId, target_workspace: u32) {
-        self.route_window_to_workspace(child_id, target_workspace);
-        self.dispatch(Action::FocusWindow { id: child_id });
+    fn finalize_rescued_modal_focus(&mut self, parent_id: WindowId, child_id: WindowId) {
+        if !self.core.is_window_visible(child_id) {
+            if self.core.is_window_visible(parent_id)
+                && self.core.focused_window() == Some(parent_id)
+            {
+                self.restore_suppressed_focus(parent_id);
+            }
+            return;
+        }
+        if self.core.focused_window() != Some(child_id) {
+            self.dispatch(Action::FocusWindow { id: child_id });
+        } else {
+            self.restore_suppressed_focus(child_id);
+        }
     }
 
     /// Rescues a close-triggered `"Save changes?"` modal dialog (or activation) so a stashed or
@@ -77,19 +99,27 @@ impl KylverState {
         modal_child_id: Option<WindowId>,
     ) {
         self.recent_overview_close_requests.remove(&parent_id);
-        let Some(target_workspace) = self.prepare_rescue_target_workspace(parent_id) else {
+        let target_key = match modal_child_id {
+            Some(child_id) => self.with_suppressed_focus_effects(|state| {
+                let target_key = state.prepare_rescue_target(parent_id)?;
+                state.route_window_to_workspace_key(child_id, target_key);
+                Some(target_key)
+            }),
+            None => self.prepare_rescue_target(parent_id),
+        };
+        let Some(target_key) = target_key else {
             return;
         };
-        if let Some(child_id) = modal_child_id {
-            self.focus_rescued_modal_child(child_id, target_workspace);
-        } else {
-            self.dispatch(Action::FocusWindow { id: parent_id });
+        match modal_child_id {
+            Some(child_id) => self.finalize_rescued_modal_focus(parent_id, child_id),
+            None => self.dispatch(Action::FocusWindow { id: parent_id }),
         }
 
         info!(
             parent_id = parent_id.0,
             modal_child_id = ?modal_child_id.map(|w| w.0),
-            target_workspace,
+            target_output = target_key.output.0,
+            target_workspace = target_key.index,
             "rescued close-triggered modal dialog out of overview/stash"
         );
     }

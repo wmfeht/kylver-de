@@ -500,6 +500,8 @@ pub struct KylverState {
     )>,
     /// Recent overview `xdg_toplevel::close` requests tracked for `"Save changes?"` modal rescue.
     pub(crate) recent_overview_close_requests: HashMap<WindowId, Instant>,
+    /// Suppresses intermediate focus/activation effects during multi-step rescue transfers.
+    suppress_focus_effects: bool,
     /// Test-only set of windows simulated to have unsignaled `linux-drm-syncobj-v1` acquire points.
     #[cfg(test)]
     pub test_unsignaled_sync_windows: HashSet<WindowId>,

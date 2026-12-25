@@ -71,10 +71,6 @@ pub(super) fn resolve_acyclic_modal_parent(
 }
 
 impl KylverState {
-    pub(super) fn window_is_on_workspace(&self, id: WindowId, ws: u32) -> bool {
-        self.core.window(id).is_some_and(|w| w.workspace == ws)
-    }
-
     pub(super) fn window_is_on_workspace_key(
         &self,
         id: WindowId,

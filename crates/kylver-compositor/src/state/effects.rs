@@ -196,6 +196,14 @@ impl KylverState {
     }
 
     pub(super) fn execute_effects(&mut self, effects: Vec<Effect>) {
+        let effects: Vec<Effect> = if self.suppress_focus_effects {
+            effects
+                .into_iter()
+                .filter_map(super::dispatch::suppress_intermediate_focus_effect)
+                .collect()
+        } else {
+            effects
+        };
         let configured_ids: Vec<WindowId> = effects
             .iter()
             .filter_map(|fx| match fx {
@@ -281,6 +289,30 @@ impl KylverState {
             }
             set_xdg_modes(&mut pending.states, tiled, maximized, fullscreen);
         });
+    }
+
+    pub(super) fn sync_window_configure_from_core(&mut self, id: WindowId) {
+        let Some(win) = self.core.window(id) else {
+            return;
+        };
+        let size = if win.configured_size.width > 0 && win.configured_size.height > 0 {
+            win.configured_size
+        } else {
+            Size::new(
+                (win.desired_pose.rect.width.round() as i32).max(1),
+                (win.desired_pose.rect.height.round() as i32).max(1),
+            )
+        };
+        let spec = WindowConfigureSpec {
+            id,
+            size,
+            activated: win.activated,
+            tiled: win.configured_tiled,
+            fullscreen: win.configured_fullscreen,
+            maximized: win.configured_maximized,
+            suspended: win.configured_suspended,
+        };
+        self.execute_configure_window(&spec);
     }
 
     fn execute_configure_window(&mut self, spec: &WindowConfigureSpec) {

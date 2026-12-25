@@ -269,6 +269,7 @@ state_parts! {
         dmabuf_global, capture_dmabuf_formats, capture_dmabuf_dev_t, drm_syncobj_state,
         pending_syncobj_sources, app_catalog_cache, pending_ghost_launches,
         unrouted_new_windows, wayland_window_pidfds, recent_overview_close_requests,
+        suppress_focus_effects,
         clipboard_owner_client, clipboard_owner_source, primary_selection_owner_client,
         primary_selection_owner_source, pending_selection_owner_client,
         pending_security_contexts, last_output_vblanks, presentation_evidence, pending_dpms_target_output,

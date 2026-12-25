@@ -96,7 +96,14 @@ impl KylverState {
                 target_output = ?affinity.target_output,
                 "routing newly mapped ghost-launched window to launch affinity workspace"
             );
-            self.route_window_to_workspace(id, affinity.target_workspace);
+            let target_output = self
+                .core
+                .output(affinity.target_output)
+                .filter(|o| o.is_independent())
+                .map_or_else(|| self.core.focused_output(), |o| o.id);
+            let target_key =
+                kylver_core::WorkspaceKey::new(target_output, affinity.target_workspace);
+            self.route_window_to_workspace_key(id, target_key);
             self.sync_window_output_membership(id);
         }
     }

@@ -76,6 +76,7 @@ mod pointer_constraints;
 mod pointer_dnd_and_init;
 mod pointer_focus;
 mod stash;
+mod stash_overview_rescue;
 mod tablet_delivery;
 mod tablet_pressure;
 mod touch;
