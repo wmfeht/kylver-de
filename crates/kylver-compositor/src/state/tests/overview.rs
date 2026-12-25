@@ -327,3 +327,102 @@ fn overview_visual_pose_fallback_and_pose_ref_apply_scroll_offsets() {
     assert!((pose_ref.rect.x + ox - w3_vis.rect.x).abs() < 1e-4);
     assert!((pose_ref.rect.y + oy - w3_vis.rect.y).abs() < 1e-4);
 }
+
+fn click_left(state: &mut KylverState, x: f32, y: f32, t: u32) {
+    const BTN_LEFT: u32 = 0x110;
+    state.pointer_location = Point::from((f64::from(x), f64::from(y)));
+    state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, t);
+    state.apply_pointer_button(BTN_LEFT, ButtonState::Released, t + 1);
+}
+
+fn chip_center(chip: Rect) -> (f32, f32) {
+    (chip.x + chip.width * 0.5, chip.y + chip.height * 0.5)
+}
+
+fn assert_escape_unwinds_stash_filter(state: &mut KylverState, browser: WindowId) {
+    state.dispatch(Action::OverviewSetFilter("br".to_owned()));
+    assert_eq!(state.core.overview().items, vec![browser]);
+    state.trigger_key_chord(&kylver_core::KeyChord::new(
+        KeyModifiers::default(),
+        "escape",
+    ));
+    assert!(state.core.overview().filter_query.is_empty());
+    assert!(state.core.overview().stash_only);
+    state.trigger_key_chord(&kylver_core::KeyChord::new(
+        KeyModifiers::default(),
+        "escape",
+    ));
+    assert!(state.core.is_overview_active());
+    assert!(!state.core.overview().stash_only);
+}
+
+fn assert_zero_stash_click(state: &mut KylverState) {
+    state.dispatch(Action::OpenOverview);
+    let zero_chip = state
+        .overview_stash_control_rect()
+        .expect("zero-count stash button rect");
+    let (zx, zy) = chip_center(zero_chip);
+    click_left(state, zx, zy, 5);
+    assert!(state.core.overview().stash_only);
+    assert!(state.core.overview().filtered_items.is_empty());
+    state.dispatch(Action::CloseOverview {
+        mode: CloseOverviewMode::Cancel,
+    });
+}
+
+#[test]
+fn clicking_overview_stash_control_filters_and_restores_named_stashed_window() {
+    let (_display, mut state) = test_state("kylver-ov-stash-control", Size::new(1280, 720));
+    state.dispatch(Action::SetTopInset(32));
+    let browser = add_window(&mut state, "firefox", "Browser");
+    let notes = add_window(&mut state, "org.example.notes", "Notes");
+    let terminal = add_window(&mut state, "foot", "Terminal");
+    let stash_doc = add_window(&mut state, "editor", "Git stash notes");
+    assert_zero_stash_click(&mut state);
+
+    state.dispatch(Action::FocusWindow { id: browser });
+    state.dispatch(Action::StashFocused);
+    state.dispatch(Action::FocusWindow { id: notes });
+    state.dispatch(Action::StashFocused);
+    state.dispatch(Action::FocusWindow { id: terminal });
+    state.dispatch(Action::FocusWindow { id: stash_doc });
+    assert_eq!(state.core.stash_len(), 2);
+
+    state.dispatch(Action::OpenOverview);
+    let chip = state
+        .overview_stash_control_rect()
+        .expect("visible stash button rect");
+    let (cx, cy) = chip_center(chip);
+
+    state.dispatch(Action::OverviewSetFilter("stash".to_owned()));
+    assert_eq!(state.core.overview().items, vec![stash_doc]);
+    state.dispatch(Action::OverviewFilterClear);
+
+    state.handle_overview_pointer_motion(
+        Point::from((f64::from(cx), f64::from(cy))),
+        Point::from((0.0, 0.0)),
+        10,
+    );
+    assert!(state.overview_stash_hovered);
+    click_left(&mut state, chip.x - 40.0, cy, 20);
+    assert!(state.core.is_overview_active());
+    assert!(!state.core.overview().stash_only);
+
+    click_left(&mut state, cx, cy, 30);
+    assert!(state.core.overview().stash_only);
+    assert_eq!(state.core.overview().items, vec![browser, notes]);
+    assert_escape_unwinds_stash_filter(&mut state, browser);
+
+    click_left(&mut state, cx, cy, 40);
+    state.dispatch(Action::OverviewSetFilter("notes".to_owned()));
+    assert_eq!(state.core.overview().items, vec![notes]);
+    state.trigger_key_chord(&kylver_core::KeyChord::new(
+        KeyModifiers::default(),
+        "return",
+    ));
+    assert!(!state.core.is_overview_active());
+    assert!(!state.core.is_window_stashed(notes));
+    assert!(state.core.is_window_stashed(browser));
+    assert_eq!(state.core.focused_window(), Some(notes));
+    assert!(!state.overview_stash_hovered);
+}

@@ -8,6 +8,7 @@
 //! window labels, the live filter bar, and the empty-state prompt share a single CPU-rasterized
 //! [`rune::text::Atlas`] with zero duplicate texture atlases.
 
+use kylver_core::Rect;
 use kylver_kit::KylverLook;
 use kylver_kit::icons::IconName;
 use rune::render::Instance;
@@ -20,7 +21,8 @@ pub const OVERVIEW_FILTER_BAR_HEIGHT: u32 = 40;
 /// Minimum quantized logical width of the overview live-filter pill in pixels.
 pub const OVERVIEW_FILTER_BAR_MIN_WIDTH: u32 = 320;
 /// Maximum quantized logical width of the overview live-filter pill in pixels.
-pub const OVERVIEW_FILTER_BAR_MAX_WIDTH: u32 = 480;
+pub const OVERVIEW_FILTER_BAR_MAX_WIDTH: u32 = 560;
+pub const OVERVIEW_STASH_FILTER_KEY: &str = "overview-stash-filter";
 
 /// Logical height of the centered overview empty-state HUD pill in pixels.
 pub const OVERVIEW_EMPTY_STATE_HEIGHT: u32 = 64;
@@ -44,6 +46,9 @@ pub struct OverviewFilterBarSpec {
     /// Number of ghost launcher app cards currently active when no strong window matches (`0`
     /// when normal windows are shown).
     pub ghost_count: usize,
+    pub stash_count: usize,
+    pub stash_only: bool,
+    pub stash_hovered: bool,
     /// Active 1-based workspace number being filtered.
     pub workspace: u32,
     /// Available logical width in pixels (clamped to
@@ -59,6 +64,9 @@ impl Default for OverviewFilterBarSpec {
             matched_count: 0,
             total_count: 0,
             ghost_count: 0,
+            stash_count: 0,
+            stash_only: false,
+            stash_hovered: false,
             workspace: 1,
             max_width: OVERVIEW_FILTER_BAR_MAX_WIDTH,
         }
@@ -73,6 +81,7 @@ pub struct OverviewEmptyStateSpec {
     /// An empty string renders `"Workspace N — Empty"`; a non-empty string renders
     /// `"No windows or apps matching \"<query>\""` with a `"Press Esc to clear filter"` subtitle.
     pub query: String,
+    pub stash_only: bool,
     /// Active 1-based workspace number shown when the workspace has no windows.
     pub workspace: u32,
     /// Available logical width in pixels (clamped to
@@ -85,6 +94,7 @@ impl Default for OverviewEmptyStateSpec {
     fn default() -> Self {
         Self {
             query: String::new(),
+            stash_only: false,
             workspace: 1,
             max_width: OVERVIEW_EMPTY_STATE_MAX_WIDTH,
         }
@@ -103,6 +113,7 @@ pub struct CompiledOverviewHud {
     /// Direct 128-byte Rune GPU instances referencing the engine's shared glyph
     /// [`rune::text::Atlas`].
     pub instances: Vec<Instance>,
+    pub stash_button_rect: Option<Rect>,
 }
 
 /// Quantizes `max_width` into `[OVERVIEW_FILTER_BAR_MIN_WIDTH, OVERVIEW_FILTER_BAR_MAX_WIDTH]`
@@ -164,6 +175,8 @@ impl OverviewFilterBarSpec {
         hasher.mix_u64(self.matched_count as u64);
         hasher.mix_u64(self.total_count as u64);
         hasher.mix_u64(self.ghost_count as u64);
+        hasher.mix_u64(self.stash_count as u64);
+        hasher.mix_u32(u32::from(self.stash_only) | (u32::from(self.stash_hovered) << 1));
         hasher.mix_u32(self.workspace);
     }
 
@@ -186,6 +199,7 @@ pub fn overview_empty_state_cache_key(spec: &OverviewEmptyStateSpec, theme_revis
     let width = quantize_empty_state_width(spec.max_width);
     let mut hasher = Fnv1a::new(b"kylver:overview-empty-state:v1");
     hasher.mix_str(&spec.query);
+    hasher.mix_u32(u32::from(spec.stash_only));
     hasher.mix_u32(spec.workspace);
     hasher.mix_u32(width);
     hasher.mix_u32(OVERVIEW_EMPTY_STATE_HEIGHT);
@@ -203,8 +217,14 @@ pub(crate) fn build_filter_bar_el(
     let pill_radius = look.round(11.0).min(pill_h * 0.5);
     let bg_fill = look.transparency.panel_fill(look.bg_elevated);
 
-    let query_area = build_query_area(look, &spec.query);
+    let query_area = build_query_area(look, spec);
+    let stash_chip = build_stash_filter_chip(look, spec);
     let count_badge = build_match_count_badge(look, spec.match_count());
+    let border_color = if !spec.query.is_empty() || spec.stash_only {
+        look.border_accent
+    } else {
+        look.border_subtle
+    };
 
     row()
         .w_full()
@@ -214,13 +234,14 @@ pub(crate) fn build_filter_bar_el(
         .items_center()
         .radius(pill_radius)
         .fill(bg_fill)
-        .border(1.5, look.border_accent)
+        .border(1.5, border_color)
         .child(look.icon_el(IconName::Search, 15.0, look.text_accent))
         .child(query_area)
+        .child(stash_chip)
         .child(count_badge)
 }
 
-fn build_query_area(look: &KylverLook, query: &str) -> El {
+fn build_query_area(look: &KylverLook, spec: &OverviewFilterBarSpec) -> El {
     let query_style = TextStyle {
         size: 13.0,
         weight: 500.0,
@@ -229,15 +250,26 @@ fn build_query_area(look: &KylverLook, query: &str) -> El {
     .lh(18.0);
 
     let caret = query_caret(look);
+    let row_el = row().grow(1.0).shrink().min_w(0.0).items_center().gap(2.0);
+    if spec.query.is_empty() {
+        let placeholder = if spec.stash_only {
+            "Filter stashed windows..."
+        } else {
+            "Search windows or apps..."
+        };
+        return row_el.child(caret).child(
+            text(placeholder)
+                .font(query_style)
+                .color(look.text_muted)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
 
-    row()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .items_center()
-        .gap(2.0)
+    row_el
         .child(
-            text(query.to_owned())
+            text(spec.query.clone())
                 .font(query_style)
                 .color(look.text_strong)
                 .shrink()
@@ -245,6 +277,59 @@ fn build_query_area(look: &KylverLook, query: &str) -> El {
                 .truncate(),
         )
         .child(caret)
+}
+
+fn stash_chip_colors(
+    look: &KylverLook,
+    spec: &OverviewFilterBarSpec,
+) -> (rune::Color, rune::Color, rune::Color) {
+    if spec.stash_only {
+        return (
+            look.kit.alpha(look.accent, 0.22),
+            look.border_accent,
+            look.text_accent,
+        );
+    }
+    if spec.stash_hovered {
+        return (
+            panel_translucent(look.bg_raised, 0.96),
+            look.border_subtle,
+            look.text_strong,
+        );
+    }
+    if spec.stash_count > 0 {
+        return (
+            panel_translucent(look.bg_raised, 0.85),
+            look.border_subtle.alpha(0.75),
+            look.text_strong,
+        );
+    }
+    (
+        panel_translucent(look.bg_raised, 0.55),
+        look.border_subtle.alpha(0.55),
+        look.text_muted,
+    )
+}
+
+fn build_stash_filter_chip(look: &KylverLook, spec: &OverviewFilterBarSpec) -> El {
+    let (fill, border, fg) = stash_chip_colors(look, spec);
+    row()
+        .key(OVERVIEW_STASH_FILTER_KEY)
+        .h(24.0)
+        .px(8.0)
+        .center()
+        .radius(look.round(6.0))
+        .fill(fill)
+        .border(1.0, border)
+        .child(
+            text(format!("Stash · {}", spec.stash_count))
+                .font(TextStyle {
+                    size: 11.0,
+                    weight: 600.0,
+                    ..look.kit.ty.small_medium
+                })
+                .color(fg),
+        )
 }
 
 fn query_caret(look: &KylverLook) -> El {
@@ -317,25 +402,31 @@ fn build_match_count_badge(look: &KylverLook, count: MatchCount) -> El {
 /// Builds the Rune [`El`] tree for the centered overview empty-state HUD pill.
 pub(crate) fn build_empty_state_el(
     look: &KylverLook,
-    query: &str,
-    workspace: u32,
+    spec: &OverviewEmptyStateSpec,
     height: u32,
 ) -> El {
     let pill_h = height as f32;
     let pill_radius = look.round(11.0).min(pill_h * 0.5);
     let bg_fill = panel_translucent(look.bg_raised, 0.88);
 
-    let trimmed = query.trim();
-    let (primary, subtitle) = if trimmed.is_empty() {
-        (
-            format!("Workspace {workspace} — Empty"),
+    let trimmed = spec.query.trim();
+    let (primary, subtitle) = match (spec.stash_only, trimmed.is_empty()) {
+        (true, true) => (
+            "No stashed windows".to_owned(),
+            "Press Esc to show all windows".to_owned(),
+        ),
+        (true, false) => (
+            format!("No stashed windows matching \"{trimmed}\""),
+            "Press Esc to clear filter".to_owned(),
+        ),
+        (false, true) => (
+            format!("Workspace {} — Empty", spec.workspace),
             "Use Up / Down to switch workspaces".to_owned(),
-        )
-    } else {
-        (
+        ),
+        (false, false) => (
             format!("No windows or apps matching \"{trimmed}\""),
             "Press Esc to clear filter".to_owned(),
-        )
+        ),
     };
 
     let title_style = empty_title_style(look);

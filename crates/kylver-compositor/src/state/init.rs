@@ -282,7 +282,7 @@ state_parts! {
         active_tablet_tools, tablet_tool_nonzero_pressure, dnd_active, dnd_icon,
         windows, surface_to_window, x11_to_window, override_redirect_windows,
         last_pointer_surface_local, should_quit, inactive_sync_commit, pending_vt_switch,
-        buffer_ids, evicted_client_buffers, overview_pan_drag, active_swipe, tab_badge_cache,
+        buffer_ids, evicted_client_buffers, overview_pan_drag, overview_stash_hovered, active_swipe, tab_badge_cache,
         pending_display_confirmations, hdr_capability_resolver, last_force_hdr_capable,
         pending_hdr_revert_events, pending_hdr_popover_commands,
         hdr_state_dirty_for_popover, active_hdr_popover_target, hdr_popover_close_emitted,

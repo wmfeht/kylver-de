@@ -22,9 +22,8 @@ use super::{
     output_viewport::OutputSceneViewport,
     quads::{clip_rect_with_uv, push_surface_tree_items_with_hdr, screen_pose},
     types::{
-        OVERVIEW_FILTER_BAR_TOP_MARGIN, OVERVIEW_SCRIM_COLOR, OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN,
-        OverviewCardRenderPlan, OverviewSectionRenderPlan, SyncedSurfaceBuffers,
-        VISUAL_BELL_FLASH_MAX_ALPHA,
+        OVERVIEW_SCRIM_COLOR, OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN, OverviewCardRenderPlan,
+        OverviewSectionRenderPlan, SyncedSurfaceBuffers, VISUAL_BELL_FLASH_MAX_ALPHA,
     },
     window_layout::OrderedVisibleWindow,
 };
@@ -302,17 +301,20 @@ fn emit_overview_filter_bar_hud(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewEm
     };
     let bw = bar_w.max(1) as f32;
     let bh = bar_h.max(1) as f32;
-    let bar_rect = Rect::new(
-        (ctx.viewport.src_logical_size[0] - bw) * 0.5,
-        (ctx.top_inset + OVERVIEW_FILTER_BAR_TOP_MARGIN) as f32,
-        bw,
-        bh,
+    let bar_rect = crate::state::overview::overview_filter_bar_rect(
+        crate::state::overview::OverviewBarPlacement {
+            viewport_w: ctx.viewport.src_logical_size[0],
+            top_inset: ctx.top_inset,
+            bar_w: bw,
+            bar_h: bh,
+        },
     );
     push_overview_deco_quad(items, ctx, ctx.filter_bar, (bar_rect, 1.0, None));
 }
 
 fn emit_overview_empty_state_hud(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewEmitCtx<'_>) {
-    if !ctx.state.core.overview().filtered_items.is_empty() {
+    let ov = ctx.state.core.overview();
+    if !ov.is_filtered() || !ov.filtered_items.is_empty() {
         return;
     }
     let Some((_, empty_w, empty_h, _, _)) = ctx.empty_state else {

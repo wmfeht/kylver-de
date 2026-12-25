@@ -430,6 +430,10 @@ fn try_dispatch_overview_filter(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> 
         Action::OverviewFilterPopWord => overview_nav::handle_filter_pop_word(ctx),
         Action::OverviewFilterClear => overview_nav::handle_filter_clear(ctx),
         Action::OverviewSetFilter(query) => overview_nav::handle_set_filter(ctx, query),
+        Action::OverviewToggleStashFilter => overview_nav::handle_toggle_stash_filter(ctx),
+        Action::OverviewSetStashFilter(enabled) => {
+            overview_nav::handle_set_stash_filter(ctx, enabled);
+        }
         other => return Err(other),
     }
     Ok(())

@@ -25,6 +25,7 @@ fn assert_launch_badges(engine: &mut SsdEngine, tokens: &SemanticTokens, look: &
                 ghost_count,
                 workspace: 1,
                 max_width: 400,
+                ..OverviewFilterBarSpec::default()
             }),
             ThemeRef::new(tokens, 1),
         )

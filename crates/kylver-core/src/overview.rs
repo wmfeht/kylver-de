@@ -38,7 +38,7 @@ pub const DEFAULT_OVERVIEW_LABEL_HEIGHT: f32 = 56.0;
 pub const DEFAULT_OVERVIEW_LABEL_GAP: f32 = 12.0;
 /// Maximum Unicode scalar count permitted in [`OverviewState::filter_query`].
 pub const MAX_OVERVIEW_FILTER_CHARS: usize = 128;
-/// Extra top inset reserved for the native overview filter HUD pill when a filter query is active.
+pub const OVERVIEW_FILTER_BAR_TOP_MARGIN: i32 = 16;
 pub const OVERVIEW_FILTER_HUD_INSET: f32 = 56.0;
 
 /// Minimum fuzzy score considered a strong open-window match (below this, matching desktop apps
@@ -384,6 +384,7 @@ pub struct GlobalOverviewLayoutInput<'a> {
     pub app_catalog: &'a [AppCatalogEntry],
     /// Current filter query (empty/whitespace = unfiltered grid; non-empty = centered filter row).
     pub filter_query: &'a str,
+    pub stash_only: bool,
     /// Currently selected overview item (window or ghost app).
     pub selected: Option<&'a OverviewItemId>,
     /// Currently hovered overview item (window or ghost app).
@@ -486,6 +487,7 @@ pub struct OverviewState {
     pub filtered_items: Vec<OverviewItemId>,
     /// Current user-typed fuzzy filter query.
     pub filter_query: String,
+    pub stash_only: bool,
     /// Horizontal camera scroll offset in logical pixels (`0.0` in unfiltered vertical grid).
     pub camera_x: f32,
     /// Vertical camera scroll offset in logical pixels (`0.0` in filtered single centered row).
@@ -533,6 +535,7 @@ impl Default for OverviewState {
             items: Vec::new(),
             filtered_items: Vec::new(),
             filter_query: String::new(),
+            stash_only: false,
             camera_x: 0.0,
             camera_y: 0.0,
             manual_pan: false,
@@ -556,7 +559,7 @@ impl OverviewState {
     /// Returns `true` when a non-empty filter query is active (single centered horizontal row).
     #[must_use]
     pub fn is_filtered(&self) -> bool {
-        !self.filter_query.trim().is_empty()
+        self.stash_only || !self.filter_query.trim().is_empty()
     }
 
     /// Synchronizes legacy window-only fields (`selected`, `hovered`, `items`) from the unified

@@ -68,6 +68,7 @@ fn reset_overview_state_fields(state: &mut CompositorState) {
     state.overview.selected_item = None;
     state.overview.hovered_item = None;
     state.overview.filter_query.clear();
+    state.overview.stash_only = false;
     state.overview.items.clear();
     state.overview.filtered_items.clear();
     state.overview.sections.clear();
@@ -145,6 +146,7 @@ fn open_overview_internal(ctx: &mut ReduceCtx<'_, '_>) {
     ctx.state.overview.camera_x = 0.0;
     ctx.state.overview.camera_y = 0.0;
     ctx.state.overview.filter_query.clear();
+    ctx.state.overview.stash_only = false;
     refresh_overview_items(ctx.state, ctx.layout);
 
     let focused_output = ctx.state.focused_output;
@@ -574,11 +576,22 @@ fn apply_overview_filter_for_sections(
     reset_selection_to_top: bool,
     change: OverviewWindowChange<'_>,
 ) {
+    let stash_sections: Vec<GlobalOverviewSectionInput>;
+    let (target_sections, max_ghost_cards) = if state.overview.stash_only {
+        stash_sections = sections
+            .iter()
+            .filter(|s| s.kind == OverviewSectionKind::Stash)
+            .cloned()
+            .collect();
+        (stash_sections.as_slice(), 0)
+    } else {
+        (sections, state.overview.max_ghost_cards)
+    };
     let ranked = rank_global_overview_items(
-        sections,
+        target_sections,
         &state.app_catalog,
         &state.overview.filter_query,
-        state.overview.max_ghost_cards,
+        max_ghost_cards,
     );
 
     let next_selected = resolve_filtered_selection(state, &ranked, reset_selection_to_top, change);

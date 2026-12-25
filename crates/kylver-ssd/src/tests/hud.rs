@@ -18,6 +18,7 @@ fn overview_filter_bar_compiles_buckets_width_tints_zero_matches_and_shares_atla
         ghost_count: 0,
         workspace: 1,
         max_width: 405, // quantizes to 400
+        ..OverviewFilterBarSpec::default()
     };
 
     let first = engine.compile_overview_hud(
@@ -160,6 +161,7 @@ fn assert_long_query(engine: &mut SsdEngine, tokens: &SemanticTokens) {
             ghost_count: 0,
             workspace: 1,
             max_width: OVERVIEW_FILTER_BAR_MIN_WIDTH,
+            ..OverviewFilterBarSpec::default()
         };
     let long_compiled = engine.compile_overview_hud(
         OverviewHudSpec::FilterBar(&long_spec),
@@ -212,6 +214,7 @@ fn assert_hud_eviction(engine: &mut SsdEngine, tokens: &SemanticTokens) {
                 ghost_count: 0,
                 workspace: 1,
                 max_width: 400,
+                ..OverviewFilterBarSpec::default()
             }),
             ThemeRef::new(tokens, 2),
         );
@@ -248,6 +251,7 @@ fn overview_empty_state_handles_empty_workspace_vs_no_matches_bounds_and_shared_
         query: String::new(),
         workspace: 3,
         max_width: 350, // quantizes to 344 (280 + 4 * 16)
+        ..OverviewEmptyStateSpec::default()
     };
     let empty_ws = engine.compile_overview_hud(OverviewHudSpec::EmptyState(&empty_ws_spec), theme);
     assert!(!empty_ws.instances.is_empty());
@@ -266,6 +270,7 @@ fn overview_empty_state_handles_empty_workspace_vs_no_matches_bounds_and_shared_
         query: "nonexistent-window-query-that-should-ellipsize-cleanly-inside-pill".to_owned(),
         workspace: 3,
         max_width: OVERVIEW_EMPTY_STATE_MIN_WIDTH,
+        ..OverviewEmptyStateSpec::default()
     };
     let no_match = engine.compile_overview_hud(OverviewHudSpec::EmptyState(&no_match_spec), theme);
     assert!(!no_match.instances.is_empty());
@@ -288,6 +293,7 @@ fn overview_empty_state_handles_empty_workspace_vs_no_matches_bounds_and_shared_
             ghost_count: 0,
             workspace: 3,
             max_width: 350,
+            ..OverviewFilterBarSpec::default()
         },
         1,
     );

@@ -34,6 +34,7 @@ fn layout_input(sections: Vec<GlobalOverviewSectionInput>) -> GlobalOverviewLayo
         sections,
         app_catalog: &[],
         filter_query: "",
+        stash_only: false,
         selected: None,
         hovered: None,
         output_size: Size::new(1280, 720),
@@ -172,7 +173,7 @@ fn global_layout_enforces_uniform_square_aspect_fit_vertical_centering_and_zero_
     assert_section_headers(&layout);
     assert_square_previews(&layout);
     // Active section (WORKSPACE 2) must be vertically centered in viewport!
-    let avail_top = 32.0 + OVERVIEW_TOP_MARGIN;
+    let avail_top = 32.0 + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
     let avail_h = 1080.0 - OVERVIEW_BOTTOM_MARGIN - avail_top;
     let viewport_mid = avail_top + avail_h * 0.5;
     let ws2_top = layout.sections[1].rect.y;
@@ -361,7 +362,7 @@ fn tall_section_centers_selected_row_and_manual_scroll_clamps_to_overscroll_boun
     );
 
     // Verify selected row 2 is vertically centered in `[avail_top, out_h - bottom_margin]`.
-    let avail_top = 32.0 + OVERVIEW_TOP_MARGIN;
+    let avail_top = 32.0 + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
     let avail_h = 720.0 - OVERVIEW_BOTTOM_MARGIN - avail_top;
     let viewport_mid = avail_top + avail_h * 0.5;
     let row2_top = lay_r2.cards[9].cell_rect.y;

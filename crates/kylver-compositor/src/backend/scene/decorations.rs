@@ -167,7 +167,7 @@ fn resolve_overview_viewport(state: &KylverState, overview_active: bool) -> Over
     } else {
         (0.0, 0.0)
     };
-    let has_filter_bar = overview_active && !state.core.overview().filter_query.is_empty();
+    let has_filter_bar = overview_active;
     let top_hud_inset = if has_filter_bar {
         OVERVIEW_FILTER_HUD_INSET
     } else {
@@ -226,6 +226,9 @@ fn build_decoration_sync_key(
         overview_matched_count: overview.items.len(),
         overview_ghost_count: ghost_count,
         overview_total_count: overview.all_items.len(),
+        overview_stash_count: state.core.stash_len(),
+        overview_stash_flags: u8::from(overview.stash_only)
+            | (u8::from(state.overview_stash_hovered) << 1),
         overview_sections_hash: compute_overview_sections_hash(viewport.active, &overview.sections),
         overview_cards_hash: compute_overview_cards_hash(viewport.active, &overview.cards),
         overview_scroll_x_bits: viewport.scroll_x.to_bits(),

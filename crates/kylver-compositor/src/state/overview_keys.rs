@@ -202,12 +202,14 @@ fn overview_confirm_outcome(
 }
 
 fn overview_escape_outcome(overview: &OverviewState) -> OverviewKeyOutcome {
-    let action = if overview.filter_query.is_empty() {
+    let action = if !overview.filter_query.is_empty() {
+        Action::OverviewFilterClear
+    } else if overview.stash_only {
+        Action::OverviewSetStashFilter(false)
+    } else {
         Action::CloseOverview {
             mode: CloseOverviewMode::Cancel,
         }
-    } else {
-        Action::OverviewFilterClear
     };
     OverviewKeyOutcome::Actions(vec![action])
 }

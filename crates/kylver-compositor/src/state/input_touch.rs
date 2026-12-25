@@ -254,6 +254,14 @@ impl KylverState {
             );
             return;
         }
+        match self.overview_filter_bar_hit((delivery.pos.x as f32, delivery.pos.y as f32).into()) {
+            super::overview::OverviewFilterBarHit::StashToggle => {
+                self.dispatch(Action::OverviewToggleStashFilter);
+                return;
+            }
+            super::overview::OverviewFilterBarHit::Bar => return,
+            super::overview::OverviewFilterBarHit::None => {}
+        }
         if let Some(item) = self.overview_item_at(delivery.pos.x as f32, delivery.pos.y as f32) {
             self.dispatch(Action::OverviewSelectItem(item));
             self.dispatch(Action::CloseOverview {
