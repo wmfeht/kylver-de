@@ -64,7 +64,7 @@ impl SettingsState {
         } else {
             format!("Moved {label} to slot {slot} of {total}")
         };
-        self.status_banner = Some(message);
+        self.set_status_banner(message);
     }
 
     fn focus_moved_pin_control(&self, id: &str, delta: isize, tx: &mut Tx) {

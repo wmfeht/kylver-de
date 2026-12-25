@@ -45,7 +45,7 @@ impl SettingsState {
 
     fn record_sync_ok(&mut self, feedback: Option<String>) {
         self.save_error = None;
-        self.status_banner = None;
+        self.clear_status_banner();
         if let Some(msg) = feedback {
             self.sync_feedback = Some(msg);
         }
@@ -53,7 +53,7 @@ impl SettingsState {
 
     fn record_sync_err(&mut self, err: String) {
         self.save_error = Some(err);
-        self.status_banner = None;
+        self.clear_status_banner();
         self.sync_feedback = None;
     }
 
@@ -305,7 +305,7 @@ impl SettingsState {
         match self.host.sync_revert(id, mode) {
             Ok(outcome) if outcome.status == SyncTargetState::Conflict => {
                 self.save_error = None;
-                self.status_banner = None;
+                self.clear_status_banner();
                 self.sync_feedback = None;
                 self.sync_revert_conflict = Some(SyncRevertConflict {
                     target_id: outcome.target_id,

@@ -8,7 +8,7 @@ use std::thread;
 
 use kylver_services::BluetoothSnapshot;
 
-use super::SettingsState;
+use super::{SettingsPage, SettingsState};
 use crate::host::KylverSettingsHost;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,9 +356,12 @@ impl SettingsState {
         }
         if is_cancelled_pair_failure(op, entry.cancel_requested, &result) {
             self.save_error = None;
-            self.status_banner = Some(format!("Cancelled pairing with `{address}`"));
+            self.set_status_banner_for_page(
+                format!("Cancelled pairing with `{address}`"),
+                SettingsPage::Bluetooth,
+            );
         } else {
-            self.record_host_result(result, ok_banner);
+            self.record_host_result_for_page(result, ok_banner, SettingsPage::Bluetooth);
         }
     }
 
@@ -543,5 +546,25 @@ mod tests {
 
         wait_for_completion(&mut state);
         assert_eq!(state.bluetooth_pending_op(addr), None);
+    }
+
+    #[test]
+    fn async_completion_banner_does_not_leak_onto_other_page() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Bluetooth);
+        state.set_force_bluetooth_async(true);
+
+        let addr = "11:22:33:44:55:03";
+        state.run_bluetooth_device_op(addr, BluetoothDevicePendingOp::Removing, |_h, _a| Ok(()));
+        state.navigate_to(SettingsPage::Appearance);
+        wait_for_completion(&mut state);
+
+        assert_eq!(state.visible_status_banner(), None);
+        state.navigate_to(SettingsPage::Bluetooth);
+        assert_eq!(state.nav.status_banner_page, Some(SettingsPage::Bluetooth));
+        assert_eq!(
+            state.visible_status_banner(),
+            Some("Removed Bluetooth device `11:22:33:44:55:03`")
+        );
     }
 }

@@ -362,57 +362,76 @@ fn page_content(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     }
 }
 
-fn prepend_banners(state: &SettingsState, look: &KylverLook, content: &mut Vec<El>) {
+struct BannerSpec<'a> {
+    key: &'static str,
+    role: Option<&'static str>,
+    message: &'a str,
+    margin_bottom: f32,
+    fill: Color,
+    border: Color,
+    fg: Color,
+}
+
+fn build_banners(state: &SettingsState, look: &KylverLook) -> Vec<El> {
     let kit = &look.kit;
     let c = &kit.c;
-    if let Some(banner) = &state.status_banner {
-        content.insert(
-            0,
-            row()
-                .key("settings-status-banner")
-                .role("status")
-                .w_full()
-                .mb(12.0)
-                .px(14.0)
-                .py(10.0)
-                .radius(look.round(8.0))
-                .fill(kit.alpha(c.bg_accent, 0.14))
-                .border(1.0, kit.alpha(c.bg_accent, 0.45))
-                .child(
-                    text(banner.clone())
-                        .font(row_desc_font(look))
-                        .color(c.text_accent)
-                        .wrap(),
-                ),
-        );
-    }
-
-    if let Some(err) = &state.save_error {
-        content.insert(
-            0,
-            row()
-                .key("settings-error-banner")
-                .w_full()
-                .mb(16.0)
-                .px(14.0)
-                .py(10.0)
-                .radius(look.round(8.0))
-                .fill(c.danger.bg)
-                .border(1.0, c.danger.border)
-                .child(
-                    text(err.clone())
-                        .font(row_desc_font(look))
-                        .color(c.danger.fg)
-                        .wrap(),
-                ),
-        );
-    }
-
-    for &kind in state.page.config_files().iter().rev() {
+    let mut banners = Vec::new();
+    for &kind in state.page.config_files() {
         if let Some(banner) = config_error_banner(state, look, kind) {
-            content.insert(0, banner);
+            banners.push(banner);
         }
     }
+    if let Some(err) = &state.save_error {
+        banners.push(banner_row(
+            look,
+            BannerSpec {
+                key: "settings-error-banner",
+                role: None,
+                message: err,
+                margin_bottom: 16.0,
+                fill: c.danger.bg,
+                border: c.danger.border,
+                fg: c.danger.fg,
+            },
+        ));
+    }
+    if let Some(banner) = state.visible_status_banner() {
+        banners.push(banner_row(
+            look,
+            BannerSpec {
+                key: "settings-status-banner",
+                role: Some("status"),
+                message: banner,
+                margin_bottom: 12.0,
+                fill: kit.alpha(c.bg_accent, 0.14),
+                border: kit.alpha(c.bg_accent, 0.45),
+                fg: c.text_accent,
+            },
+        ));
+    }
+    banners
+}
+
+fn banner_row(look: &KylverLook, spec: BannerSpec<'_>) -> El {
+    let mut banner = row()
+        .key(spec.key)
+        .w_full()
+        .mb(spec.margin_bottom)
+        .px(14.0)
+        .py(10.0)
+        .radius(look.round(8.0))
+        .fill(spec.fill)
+        .border(1.0, spec.border)
+        .child(
+            text(spec.message.to_owned())
+                .font(row_desc_font(look))
+                .color(spec.fg)
+                .wrap(),
+        );
+    if let Some(role) = spec.role {
+        banner = banner.role(role);
+    }
+    banner
 }
 
 fn config_error_banner(
@@ -507,39 +526,99 @@ fn config_error_actions(
 }
 
 fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>, compact_pad: bool) -> El {
-    let c = &look.kit.c;
+    let banners = build_banners(state, look);
+    let mut body = col()
+        .key(format!("settings-page-body-{}", state.page.key()))
+        .w_full()
+        .min_w(0.0)
+        .px(if compact_pad { 20.0 } else { 32.0 })
+        .pt(24.0)
+        .pb(40.0)
+        .children(banners);
     if content.is_empty() {
-        let other_matches: Vec<SettingsPage> = state
-            .matching_pages()
-            .into_iter()
-            .filter(|&p| p != state.page)
-            .collect();
-        let hint = if other_matches.is_empty() {
-            "No settings match your search.".to_owned()
-        } else {
-            let names: Vec<&str> = other_matches.into_iter().map(SettingsPage::title).collect();
-            format!(
-                "No matches on this page. Matching sections found in: {}",
-                names.join(", ")
-            )
-        };
-        col()
-            .key("settings-empty-search")
-            .w_full()
-            .py(48.0)
-            .px(24.0)
-            .items_center()
-            .child(text(hint).font(body_font(look)).color(c.text_muted).wrap())
+        body = body.child(empty_search_state(state, look));
     } else {
-        col()
-            .key(format!("settings-page-body-{}", state.page.key()))
-            .w_full()
-            .min_w(0.0)
-            .px(if compact_pad { 20.0 } else { 32.0 })
-            .pt(24.0)
-            .pb(40.0)
-            .children(content)
+        body = body.children(content);
     }
+    body
+}
+
+fn empty_search_state(state: &SettingsState, look: &KylverLook) -> El {
+    let c = &look.kit.c;
+    let other_matches: Vec<SettingsPage> = state
+        .matching_pages()
+        .into_iter()
+        .filter(|&p| p != state.page)
+        .collect();
+    let empty = col()
+        .key("settings-empty-search")
+        .w_full()
+        .py(48.0)
+        .px(24.0)
+        .gap(12.0)
+        .items_center();
+    if other_matches.is_empty() {
+        return empty.child(
+            text("No settings match your search.")
+                .font(body_font(look))
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+
+    let mut links = row()
+        .key("settings-empty-search-links")
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .justify_center()
+        .items_center();
+    for target in other_matches {
+        links = links.child(empty_search_page_link(look, target));
+    }
+
+    empty
+        .child(
+            text("No matches on this page. Matching sections found in:")
+                .font(body_font(look))
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(links)
+}
+
+fn empty_search_page_link(look: &KylverLook, target: SettingsPage) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let title = target.title().to_owned();
+    row()
+        .key(format!("settings-empty-search-link-{}", target.key()))
+        .role("link")
+        .label(title.clone())
+        .min_h(28.0)
+        .px(10.0)
+        .py(4.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(kit.alpha(c.bg_accent, 0.12))
+        .border(1.0, kit.alpha(c.bg_accent, 0.40))
+        .hover(kit.alpha(c.bg_accent, 0.22))
+        .press(c.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
+            s.navigate_to(target);
+            s.flush_pending_page_scroll(tx);
+            s.flush_pending_rail_scroll(tx);
+        })
+        .child(
+            text(title)
+                .font(row_desc_font(look))
+                .color(c.text_accent)
+                .a11y_hidden(),
+        )
 }
 
 fn build_main_column(
@@ -549,8 +628,7 @@ fn build_main_column(
     menu_layer: &mut Vec<El>,
 ) -> El {
     let topbar = page_header(state, look, chrome.compact);
-    let mut content = page_content(state, menu_layer);
-    prepend_banners(state, look, &mut content);
+    let content = page_content(state, menu_layer);
     let show_rail = chrome.show_rail;
     let body_inner = page_body(state, look, content, chrome.compact && show_rail).on_layout_tx(
         move |s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {

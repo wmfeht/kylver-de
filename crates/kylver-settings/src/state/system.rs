@@ -99,10 +99,10 @@ impl SettingsState {
         if report.has_failures() {
             tracing::warn!(summary = %summary, "kylver-settings reload_all had failures");
             self.save_error = Some(summary);
-            self.status_banner = None;
+            self.clear_status_banner();
         } else {
             self.save_error = None;
-            self.status_banner = Some(summary);
+            self.set_status_banner(summary);
         }
         self.last_reload_report = Some(report);
         self.clear_cached_editors();
@@ -167,12 +167,12 @@ impl SettingsState {
                     None => format!("Reset {groups} to defaults"),
                 };
                 self.save_error = None;
-                self.status_banner = Some(banner);
+                self.set_status_banner(banner);
             }
             Err(err) => {
                 tracing::warn!(error = %err, "kylver-settings reset_selected_defaults failed");
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
             }
         }
         self.clear_cached_editors();
@@ -199,11 +199,11 @@ impl SettingsState {
         match result {
             Ok(msg) => {
                 self.save_error = None;
-                self.status_banner = Some(msg);
+                self.set_status_banner(msg);
             }
             Err(err) => {
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
             }
         }
     }
@@ -285,7 +285,7 @@ impl SettingsState {
         match self.host.create_autostart(spec) {
             Ok(entry) => {
                 self.save_error = None;
-                self.status_banner = Some(format!("Added startup app `{}`", entry.name));
+                self.set_status_banner(format!("Added startup app `{}`", entry.name));
                 self.cancel_startup_add_form();
                 self.refresh_autostart();
                 true
@@ -293,7 +293,7 @@ impl SettingsState {
             Err(err) => {
                 tracing::warn!(error = %err, "kylver-settings create_autostart failed");
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
                 false
             }
         }

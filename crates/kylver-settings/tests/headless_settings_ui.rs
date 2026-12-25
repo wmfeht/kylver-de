@@ -40,6 +40,8 @@ mod keybinds;
 mod observation;
 #[path = "headless_settings_ui/page_scroll.rs"]
 mod page_scroll;
+#[path = "headless_settings_ui/search_banners.rs"]
+mod search_banners;
 #[path = "headless_settings_ui/shell.rs"]
 mod shell;
 #[path = "headless_settings_ui/system.rs"]

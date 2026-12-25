@@ -78,7 +78,7 @@ impl SettingsState {
                 "HDR settings are locked while calibration measurement or verification is active"
                     .to_owned(),
             );
-            self.status_banner = None;
+            self.clear_status_banner();
             return false;
         }
         true
