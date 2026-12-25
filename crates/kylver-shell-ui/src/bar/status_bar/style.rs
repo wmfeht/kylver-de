@@ -15,22 +15,45 @@ pub(super) enum TitleMode {
 
 impl BarRenderCtx<'_> {
     pub(super) fn title_mode(&self, workspace_count: usize) -> TitleMode {
-        let (ctx, params) = (self.ctx, self.params);
-        if !params.edge.is_horizontal() || !ctx.snapshot.config.bar.show_window_title {
+        if !self.params.edge.is_horizontal() || !self.ctx.snapshot.config.bar.show_window_title {
             return TitleMode::Hidden;
         }
         let bar_width = self.bar_width();
-        let compact = bar_width > 0.0 && bar_width < 1180.0 * params.metrics.font_scale;
+        let font_scale = self.params.metrics.font_scale;
+        let compact = bar_width > 0.0 && bar_width < 1180.0 * font_scale;
+        if self.is_crowded(bar_width, font_scale, workspace_count) {
+            return TitleMode::Hidden;
+        }
         if !compact {
             return TitleMode::Full;
         }
-        let narrow =
-            bar_width < 1120.0 * params.metrics.font_scale && params.right_indicators.is_some();
-        if narrow && self.needs_indicator_space(workspace_count) {
+        if self.is_narrow(bar_width, font_scale, workspace_count) {
             TitleMode::Hidden
         } else {
             TitleMode::Compact
         }
+    }
+
+    fn is_crowded(&self, bar_width: f32, font_scale: f32, workspace_count: usize) -> bool {
+        let many_widgets = self
+            .ctx
+            .snapshot
+            .config
+            .bar
+            .layout
+            .as_ref()
+            .is_none_or(|l| l.right.len() + l.center_end.len() >= 8);
+        self.params.zone_indicators.is_some()
+            && many_widgets
+            && bar_width > 0.0
+            && bar_width < 1400.0 * font_scale
+            && self.needs_indicator_space(workspace_count)
+    }
+
+    fn is_narrow(&self, bar_width: f32, font_scale: f32, workspace_count: usize) -> bool {
+        let has_ext =
+            self.params.right_indicators.is_some() || self.params.zone_indicators.is_some();
+        has_ext && bar_width < 1120.0 * font_scale && self.needs_indicator_space(workspace_count)
     }
 
     fn bar_width(&self) -> f32 {

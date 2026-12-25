@@ -9,6 +9,7 @@
 //!   [`status_bar_driver`] / [`status_bar_factory`] for `kylver_shell_core::ShellHost`.
 
 pub mod chrome;
+pub mod overflow;
 pub mod status_bar;
 
 pub use chrome::{

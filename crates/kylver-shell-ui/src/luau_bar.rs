@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::bar::chrome::BarMetrics;
+use crate::bar::overflow::BarOverflowRegistry;
 use crate::bar::status_bar::{
     BAR_HEIGHT, RightIndicatorsHook, StatusBar, StatusBarState, ZoneIndicatorsHook, bar_panel_id,
 };
@@ -32,11 +33,15 @@ use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{BarLayoutConfig, BarZone, ServiceSlice};
 use kylver_shell_core::{
     BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, LogicalRect, OutputInfo,
-    ShellComponent, ShellDispatcher, SurfaceContext, translate_bar_rect_to_monitor_with_bleed,
+    PopupCoordinator, ShellComponent, ShellDispatcher, SurfaceContext,
+    translate_bar_rect_to_monitor_with_bleed,
 };
 use rune::{El, el};
 
+mod layout_plan;
 mod surface;
+
+use layout_plan::{LayoutPlanState, ZoneBatchParams};
 
 /// Slices subscribed to by [`LuauStatusBar`] so bar extensions refresh on any relevant state update.
 pub const LUAU_BAR_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
@@ -57,6 +62,9 @@ pub struct LuauBarExtensions {
     extensions: Arc<Mutex<ExtensionManager>>,
     bar_meta_cache: Arc<Mutex<Vec<CachedBarExtMeta>>>,
     bar_anchors: Arc<BarAnchorRegistry>,
+    popups: Arc<Mutex<Option<Arc<Mutex<PopupCoordinator>>>>>,
+    overflow: BarOverflowRegistry,
+    layout_state: Arc<Mutex<LayoutPlanState>>,
     tooltip_anchors: Arc<TooltipAnchorCache>,
     image_pool: Arc<ScaledImagePool>,
     last_nodes: Arc<Mutex<HashMap<(String, String), ViewNode>>>,
@@ -87,6 +95,9 @@ impl LuauBarExtensions {
             extensions,
             bar_meta_cache: Arc::new(Mutex::new(Vec::new())),
             bar_anchors,
+            popups: Arc::new(Mutex::new(None)),
+            overflow: BarOverflowRegistry::new(),
+            layout_state: Arc::new(Mutex::new(LayoutPlanState::default())),
             tooltip_anchors: Arc::new(TooltipAnchorCache::for_bar(dispatcher.clone())),
             image_pool: default_image_cache(),
             last_nodes: Arc::new(Mutex::new(HashMap::new())),
@@ -96,6 +107,20 @@ impl LuauBarExtensions {
         };
         let _ = composer.active_bar_meta();
         composer
+    }
+
+    #[must_use]
+    pub fn with_popups(self, popups: Arc<Mutex<PopupCoordinator>>) -> Self {
+        *self
+            .popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(popups);
+        self
+    }
+
+    #[must_use]
+    pub fn overflow_registry(&self) -> BarOverflowRegistry {
+        self.overflow.clone()
     }
 
     /// Overrides the maximum time the UI thread waits for a dirty bar widget render before
@@ -278,15 +303,60 @@ impl LuauBarExtensions {
                   edge: BarEdge,
                   metrics: BarMetrics,
                   section: BarSection| {
-                composer.render_section_for::<StatusBarState>(
-                    ctx,
-                    look,
-                    edge,
-                    metrics,
-                    Some(section),
+                composer.render_zone_batched::<StatusBarState>(
+                    ZoneBatchParams {
+                        ctx,
+                        look,
+                        edge,
+                        metrics,
+                        has_builtin_launcher: true,
+                    },
+                    section,
                 )
             },
         )
+    }
+
+    fn section_render<'a>(
+        &'a self,
+        target: SectionTarget<'a>,
+        filter_section: Option<BarSection>,
+        action_sink: Arc<dyn LuauActionSink>,
+    ) -> SectionRender<'a> {
+        let SectionTarget {
+            ctx,
+            look,
+            edge,
+            metrics,
+        } = target;
+        let monitor_name = ctx.output_name().unwrap_or("primary").to_owned();
+        let output_size = ctx.output_size();
+        let monitor_gid = ctx.output.as_ref().map(|o| o.global_name);
+        let floating = ctx.snapshot.config.bar.floating;
+        let floating_margins = floating.then_some((
+            ctx.snapshot.config.bar.floating_margin_x,
+            ctx.snapshot.config.bar.floating_margin_y,
+        ));
+        let bar_thickness = metrics.bar_thickness(edge);
+        let bleed_px = look.bar_shadow_bleed_px(
+            floating,
+            ctx.snapshot.config.bar.background == crate::BarBackgroundMode::Transparent,
+        );
+        SectionRender {
+            composer: self,
+            ctx,
+            look,
+            edge,
+            metrics,
+            filter_section,
+            action_sink,
+            monitor_name,
+            output_size,
+            monitor_gid,
+            floating_margins,
+            bar_thickness,
+            bleed_px,
+        }
     }
 
     /// Renders active bar extensions (either all sections when `filter_section == None` or a
@@ -313,35 +383,16 @@ impl LuauBarExtensions {
             Arc::clone(&self.extensions),
             self.dispatcher.clone(),
         ));
-        let monitor_name = ctx.output_name().unwrap_or("primary").to_owned();
-        let output_size = ctx.output_size();
-        let monitor_gid = ctx.output.as_ref().map(|o| o.global_name);
-        let floating = ctx.snapshot.config.bar.floating;
-        let floating_margins = floating.then_some((
-            ctx.snapshot.config.bar.floating_margin_x,
-            ctx.snapshot.config.bar.floating_margin_y,
-        ));
-        let bar_thickness = metrics.bar_thickness(edge);
-        let bleed_px = look.bar_shadow_bleed_px(
-            floating,
-            ctx.snapshot.config.bar.background == crate::BarBackgroundMode::Transparent,
-        );
-
-        let section = SectionRender {
-            composer: self,
-            ctx,
-            look,
-            edge,
-            metrics,
+        let section = self.section_render(
+            SectionTarget {
+                ctx,
+                look,
+                edge,
+                metrics,
+            },
             filter_section,
             action_sink,
-            monitor_name,
-            output_size,
-            monitor_gid,
-            floating_margins,
-            bar_thickness,
-            bleed_px,
-        };
+        );
         let mut elements = Vec::with_capacity(ext_ids.len());
         for (order_idx, ext_id) in ext_ids.into_iter().enumerate() {
             if let Some(widget) = section.widget::<S>(order_idx, ext_id) {
@@ -386,6 +437,14 @@ impl LuauBarExtensions {
     }
 }
 
+struct SectionTarget<'a> {
+    ctx: &'a SurfaceContext,
+    look: &'a KylverLook,
+    edge: BarEdge,
+    metrics: BarMetrics,
+}
+
+#[derive(Clone)]
 struct SectionRender<'a> {
     composer: &'a LuauBarExtensions,
     ctx: &'a SurfaceContext,

@@ -234,6 +234,14 @@ impl BarAnchorRegistry {
         }
     }
 
+    /// Removes the anchor for `owner_id` on `monitor_name`.
+    pub fn remove_for_owner(&self, monitor_name: &str, owner_id: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(monitor_name.to_owned(), owner_id.to_owned()));
+    }
+
     /// Removes all anchors associated with connector `monitor_name`.
     pub fn clear_monitor(&self, monitor_name: &str) {
         self.set_bar_zone(monitor_name, None);
