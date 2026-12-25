@@ -336,3 +336,55 @@ fn late_ghost_affinity_ignores_rejected_move_to_non_independent_output() {
     assert_eq!(rig.key(id), kylver_core::WorkspaceKey::new(rig.out_a, 1));
     rig.assert_focus_on_b(1);
 }
+
+#[test]
+fn late_ghost_affinity_respects_overview_pull_and_retains_target() {
+    let mut rig = DualOutputGhostRig::new("kylver-ghost-overview-pull", 1, 1);
+    let out_c = rig.state.add_output(OutputSummary {
+        name: "DP-5".to_owned(),
+        x: 3200,
+        ..rig.state.primary_output_info().expect("summary").clone()
+    });
+    let app = "org.kylver.OverviewPulled";
+    let launch_key = kylver_core::WorkspaceKey::new(rig.out_a, 1);
+    let pull_key = kylver_core::WorkspaceKey::new(out_c, 2);
+    rig.record_affinity(1, app, launch_key);
+
+    let (pulled_win, pulled_id) = rig.map_window();
+    assert_eq!(
+        rig.key(pulled_id),
+        kylver_core::WorkspaceKey::new(rig.out_b, 1)
+    );
+
+    rig.state.dispatch(Action::FocusOutput { id: out_c });
+    rig.state.dispatch(Action::SwitchWorkspaceOnOutput {
+        output: out_c,
+        workspace: pull_key.index,
+    });
+    rig.state.dispatch(Action::OpenOverview);
+    rig.state
+        .dispatch(Action::OverviewSelectItem(OverviewItemId::Window(
+            pulled_id,
+        )));
+    assert_eq!(
+        rig.state.core.overview().selected_item,
+        Some(OverviewItemId::Window(pulled_id))
+    );
+    rig.state.dispatch(Action::CloseOverview {
+        mode: CloseOverviewMode::PullToCurrent,
+    });
+    assert_eq!(rig.key(pulled_id), pull_key);
+    assert!(!rig.state.unrouted_new_windows.contains(&pulled_id));
+    assert!(
+        !rig.state
+            .pending_toplevel_placement
+            .contains_key(&pulled_id)
+    );
+
+    rig.set_app_id_and_commit(&pulled_win, app);
+    assert_eq!(rig.key(pulled_id), pull_key);
+
+    rig.state.dispatch(Action::FocusOutput { id: rig.out_b });
+    let (_final_win, final_id) = rig.map_late(app, false);
+    assert_eq!(rig.key(final_id), launch_key);
+}

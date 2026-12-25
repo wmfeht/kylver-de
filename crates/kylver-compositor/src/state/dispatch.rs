@@ -6,8 +6,8 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use kylver_core::{
-    Action, Effect, GesturePhase, OutputId, OverviewItemId, OverviewTargetAction, Size, WindowId,
-    WindowSizeHints, WorkspaceKey,
+    Action, CloseOverviewMode, Effect, GesturePhase, OutputId, OverviewItemId,
+    OverviewTargetAction, Size, WindowId, WindowSizeHints, WorkspaceKey,
 };
 
 use crate::xwayland::ManagedWindow;
@@ -173,6 +173,22 @@ impl KylverState {
         self.unrouted_new_windows.remove(&id);
     }
 
+    fn clear_pending_pulled_overview_window(&mut self) {
+        if !self.core.is_overview_active() {
+            return;
+        }
+        let pulled = self
+            .core
+            .overview()
+            .selected_item
+            .as_ref()
+            .and_then(OverviewItemId::window_id)
+            .filter(|&id| !self.core.is_window_stashed(id) && self.core.window(id).is_some());
+        if let Some(id) = pulled {
+            self.clear_pending_initial_routing(id);
+        }
+    }
+
     fn update_pending_placement(&mut self, action: &Action) {
         if self.core.is_locked() {
             return;
@@ -211,6 +227,9 @@ impl KylverState {
             Action::StashWindow(id) => {
                 self.unrouted_new_windows.remove(id);
             }
+            Action::CloseOverview {
+                mode: CloseOverviewMode::PullToCurrent,
+            } => self.clear_pending_pulled_overview_window(),
             _ => {}
         }
     }
