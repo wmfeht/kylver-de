@@ -74,7 +74,9 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     if query.is_empty() {
         return Vec::new();
     }
-    idle::search_hits(state, query)
+    let mut hits = battery::search_hits(state, query);
+    hits.extend(idle::search_hits(state, query));
+    hits
 }
 
 #[must_use]

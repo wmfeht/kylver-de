@@ -144,6 +144,7 @@ fn persist_style_patch(store: &ThemeStore) {
                 base_size: Some(14.0),
             }),
             transparency: Some(TransparencyOverride {
+                enabled: Some(true),
                 surface_opacity: Some(0.85),
                 raised_opacity: Some(0.90),
                 frosted_glass: Some(false),
@@ -207,6 +208,7 @@ fn assert_wallpaper(snap: &ThemeSnapshot) {
 }
 
 fn assert_opacity(snap: &ThemeSnapshot) {
+    assert_eq!(snap.tokens.transparency.enabled, Some(true));
     assert!((snap.tokens.transparency.surface_opacity - 0.85).abs() < 1e-6);
     assert!((snap.tokens.transparency.raised_opacity - 0.90).abs() < 1e-6);
     assert!(!snap.tokens.transparency.frosted_glass);

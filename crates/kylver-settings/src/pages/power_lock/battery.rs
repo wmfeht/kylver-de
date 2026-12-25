@@ -11,7 +11,8 @@ use crate::controls::{
 };
 
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+use crate::state::{SettingsPage, SettingsState};
 
 use super::{format_battery_state, format_duration_hm};
 
@@ -49,6 +50,43 @@ fn charge_limit_matches(state: &SettingsState, query: &SearchQuery) -> bool {
         return false;
     }
     CHARGE_LIMIT_META.matches(query) || device_matches(state, query)
+}
+
+pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if !state.power_lock.power.battery.is_present || !charge_limit_matches(state, query) {
+        return Vec::new();
+    }
+    let pl = &state.power_lock;
+    let (min_pct, max_pct) = resolve_charge_limit_bounds(
+        pl.power.charge_limit.min_percent,
+        pl.power.charge_limit.max_percent,
+    );
+    let clamped_pct = pl.charge_limit_pct.clamp(min_pct, max_pct);
+    let enabled = pl.charge_limit_enabled;
+    let current_value = if enabled {
+        format!("{clamped_pct}%")
+    } else {
+        format!("{clamped_pct}% (Charge limit off)")
+    };
+    vec![
+        SearchResult::from_spec(HitSpec {
+            id: "power-charge-limit-pct".to_owned(),
+            page: SettingsPage::PowerLock,
+            destination: "Power & Lock \u{00B7} Battery & Health".into(),
+            title: "Charge limit threshold".to_owned(),
+            current_value,
+            scroll_key: "settings-row-power-charge-limit-pct".to_owned(),
+            focus_key: "power-charge-limit-pct-slider".to_owned(),
+        })
+        .with_parent(ParentDependency {
+            label: "Charge limit",
+            satisfied: enabled,
+            state_label: on_off(enabled).into(),
+            reason: "Turn on Charge limit to edit the threshold.".into(),
+            scroll_key: "settings-row-power-charge-limit-enabled".to_owned(),
+            focus_key: "settings-switch-power-charge-limit-enabled".to_owned(),
+        }),
+    ]
 }
 
 fn device_matches(state: &SettingsState, query: &SearchQuery) -> bool {

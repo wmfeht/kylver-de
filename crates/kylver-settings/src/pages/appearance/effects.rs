@@ -226,7 +226,7 @@ fn push_transparency_hits(
     hits: &mut Vec<SearchResult>,
 ) {
     let t = &state.theme_snapshot.tokens.transparency;
-    let trans_on = t.surface_opacity < 0.999 || t.raised_opacity < 0.999 || t.frosted_glass;
+    let trans_on = t.is_enabled();
     let dest = "Appearance \u{00B7} Transparency";
     if TRANSPARENCY_ENABLED_META.matches(query) {
         hits.push(effect_hit(
@@ -355,6 +355,10 @@ struct BarEffectHitSpec<'a> {
     entries: &'a [(SearchMeta, String, &'static str)],
 }
 
+fn bar_effect_override_active(state: &SettingsState) -> bool {
+    !linked::bar_is_transparent(state) && linked::bar_decoration_override_active(state)
+}
+
 fn push_bar_effect_hits(
     state: &SettingsState,
     query: &SearchQuery,
@@ -370,7 +374,7 @@ fn push_bar_effect_hits(
             effective,
             spec.button_key,
         );
-        if !spec.parent_on && !linked::bar_decoration_override_active(state) {
+        if !spec.parent_on && !bar_effect_override_active(state) {
             hit = hit.with_parent(dep(spec.parent_label, false, spec.reason, spec.parent_key));
         }
         hits.push(hit);
@@ -518,7 +522,7 @@ pub(super) fn transparency_section(
 ) -> Option<El> {
     let mut rows = Vec::new();
     let t = &state.theme_snapshot.tokens.transparency;
-    let enabled = t.surface_opacity < 0.999 || t.raised_opacity < 0.999 || t.frosted_glass;
+    let enabled = t.is_enabled();
 
     opacity_rows(state, query, &mut rows, enabled);
     glass_rows(state, query, &mut rows, enabled);
@@ -612,11 +616,19 @@ fn frosted_glass_switch(look: &KylverLook, checked: bool) -> El {
                 ..TransparencyOverride::default()
             });
             if !on {
-                let _ = focus_parent_if_collapsed(
-                    tx,
-                    "settings-switch-frosted-glass",
-                    &["appearance-backdrop-blur"],
-                );
+                if !s.theme_snapshot.tokens.transparency.is_enabled() {
+                    let _ = focus_parent_if_collapsed(
+                        tx,
+                        "settings-switch-transparency-enabled",
+                        TRANS_CHILD_PREFIXES,
+                    );
+                } else {
+                    let _ = focus_parent_if_collapsed(
+                        tx,
+                        "settings-switch-frosted-glass",
+                        &["appearance-backdrop-blur"],
+                    );
+                }
             }
         },
     )
@@ -862,7 +874,7 @@ fn effect_group_rows(
     if any_matches(query, group.parent_metas) {
         rows.push(Some(group.switch.row(look)));
     }
-    if !group.parent_on && !linked::bar_decoration_override_active(state) {
+    if !group.parent_on && !bar_effect_override_active(state) {
         return;
     }
     if group.bar_link.meta.matches(query) {

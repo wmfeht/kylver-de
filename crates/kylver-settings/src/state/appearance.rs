@@ -2,7 +2,7 @@
 
 use kylver_tokens::{
     MotionOverride, SpaceOverride, SurfaceEffectsOverride, ThemeOverride, ThemeTone,
-    TransparencyOverride, TypeOverride, WallpaperFit, WallpaperMode,
+    TransparencyOverride, TransparencyTokens, TypeOverride, WallpaperFit, WallpaperMode,
 };
 use rune::Tx;
 
@@ -93,30 +93,27 @@ impl SettingsState {
         });
     }
 
-    /// Toggles transparency effects on or off cleanly.
+    /// Toggles transparency effects on or off cleanly while preserving saved values.
     pub fn set_transparency_enabled(&mut self, enabled: bool) {
-        let patch = if enabled {
-            ThemeOverride {
-                transparency: Some(TransparencyOverride {
-                    surface_opacity: Some(0.92),
-                    raised_opacity: Some(0.95),
-                    frosted_glass: Some(true),
-                    ..TransparencyOverride::default()
-                }),
-                ..ThemeOverride::default()
+        let t = &self.theme_snapshot.tokens.transparency;
+        let has_active_value =
+            t.surface_opacity < 0.999 || t.raised_opacity < 0.999 || t.frosted_glass;
+        let transparency = if enabled && !has_active_value {
+            let defaults = TransparencyTokens::dark_default();
+            TransparencyOverride {
+                enabled: Some(true),
+                surface_opacity: Some(defaults.surface_opacity),
+                raised_opacity: Some(defaults.raised_opacity),
+                frosted_glass: Some(defaults.frosted_glass),
+                ..TransparencyOverride::default()
             }
         } else {
-            ThemeOverride {
-                transparency: Some(TransparencyOverride {
-                    surface_opacity: Some(1.0),
-                    raised_opacity: Some(1.0),
-                    frosted_glass: Some(false),
-                    ..TransparencyOverride::default()
-                }),
-                ..ThemeOverride::default()
+            TransparencyOverride {
+                enabled: Some(enabled),
+                ..TransparencyOverride::default()
             }
         };
-        self.patch_theme(patch);
+        self.patch_transparency(transparency);
     }
 
     /// Updates `[effects]` overrides atomically.

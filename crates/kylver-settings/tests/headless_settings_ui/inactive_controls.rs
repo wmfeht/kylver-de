@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use kylver_services::BarDisplayMode;
+use kylver_services::{BarBackgroundMode, BarDisplayMode};
 use kylver_settings::controls::disclosure_trigger_key;
 use kylver_settings::search::SearchQuery;
 use kylver_settings::search_results::collect_search_results;
@@ -48,6 +48,7 @@ fn enable_all_appearance_effects(rt: &mut Panel) {
         });
         s.patch_transparency(TransparencyOverride {
             surface_opacity: Some(0.85),
+            raised_opacity: Some(0.88),
             frosted_glass: Some(true),
             backdrop_blur: Some(28.0),
             unfocused_multiplier: Some(0.75),
@@ -88,6 +89,40 @@ fn assert_appearance_disclosures_collapsed(rt: &Panel) {
     }
 }
 
+fn assert_appearance_values_preserved(rt: &mut Panel, expect_trans_enabled: bool) {
+    rt.inspect_state(|s| {
+        let fx = &s.theme_snapshot.tokens.effects;
+        assert!(
+            (fx.glow_blur - 19.0).abs() < 1e-4 && (fx.glow_spread - 7.0).abs() < 1e-4,
+            "glow tuning values should be preserved"
+        );
+        assert!(
+            (fx.shadow_blur - 23.0).abs() < 1e-4
+                && (fx.shadow_spread - 5.0).abs() < 1e-4
+                && (fx.shadow_offset_y - (-4.0)).abs() < 1e-4,
+            "shadow tuning values should be preserved"
+        );
+        assert!(
+            (s.theme_snapshot.tokens.motion.workspace_slide_gap - 36.0).abs() < 1e-4,
+            "workspace slide gap should be preserved"
+        );
+        let t = &s.theme_snapshot.tokens.transparency;
+        assert_eq!(t.is_enabled(), expect_trans_enabled);
+        assert!(
+            (t.surface_opacity - 0.85).abs() < 1e-4
+                && (t.raised_opacity - 0.88).abs() < 1e-4
+                && t.frosted_glass,
+            "transparency opacities and frosted_glass should be preserved"
+        );
+        assert!(
+            (t.backdrop_blur - 28.0).abs() < 1e-4
+                && (t.unfocused_multiplier - 0.75).abs() < 1e-4
+                && s.shell_config.scrollbars.hover_width == 16,
+            "transparency tuning and scrollbar width should be preserved"
+        );
+    });
+}
+
 fn assert_appearance_inactive_hidden_and_preserved(rt: &mut Panel) {
     for parent in [
         "settings-switch-transparency-enabled",
@@ -117,18 +152,40 @@ fn assert_appearance_inactive_hidden_and_preserved(rt: &mut Panel) {
     ] {
         assert!(!has_live_key(rt, hidden), "expected `{hidden}` hidden");
     }
-    rt.inspect_state(|s| {
-        let fx = &s.theme_snapshot.tokens.effects;
-        assert!((fx.glow_blur - 19.0).abs() < 1e-4);
-        assert!((fx.glow_spread - 7.0).abs() < 1e-4);
-        assert!((fx.shadow_blur - 23.0).abs() < 1e-4);
-        assert!((fx.shadow_spread - 5.0).abs() < 1e-4);
-        assert!((fx.shadow_offset_y - (-4.0)).abs() < 1e-4);
-        assert!((s.theme_snapshot.tokens.motion.workspace_slide_gap - 36.0).abs() < 1e-4);
-        assert!((s.theme_snapshot.tokens.transparency.backdrop_blur - 28.0).abs() < 1e-4);
-        assert!((s.theme_snapshot.tokens.transparency.unfocused_multiplier - 0.75).abs() < 1e-4);
-        assert_eq!(s.shell_config.scrollbars.hover_width, 16);
+    assert_appearance_values_preserved(rt, false);
+}
+
+struct PrerequisiteExpect<'a> {
+    query: &'a str,
+    parent_key: &'a str,
+    hidden_key: &'a str,
+    reason: &'a str,
+}
+
+fn assert_filtered_prerequisite(rt: &mut Panel, expect: PrerequisiteExpect<'_>) {
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text(expect.query);
+        true
     });
+    let _ = step_expect_frame(rt, expect.query);
+    assert!(
+        has_live_key(rt, expect.parent_key),
+        "expected `{}` for `{}`",
+        expect.parent_key,
+        expect.query
+    );
+    assert!(
+        !has_live_key(rt, expect.hidden_key),
+        "expected `{}` hidden for `{}`",
+        expect.hidden_key,
+        expect.query
+    );
+    assert!(
+        has_live_text(rt, expect.reason),
+        "expected `{}` for `{}`",
+        expect.reason,
+        expect.query
+    );
 }
 
 #[test]
@@ -154,26 +211,110 @@ fn appearance_inactive_effects_collapse_preserve_values_and_use_disclosures() {
     let _ = step_expect_frame(&mut rt, "appearance inactive parents off");
     assert_appearance_inactive_hidden_and_preserved(&mut rt);
 
-    let _ = rt.update_state(|s, _| {
-        s.search_query.replace_text("glow blur");
-        true
-    });
-    let _ = step_expect_frame(&mut rt, "filtered glow blur with glow off");
-    assert!(has_live_key(&rt, "settings-switch-element-glow"));
-    assert!(!has_live_key(&rt, "settings-row-glow-blur"));
-    assert!(has_live_text(&rt, "Requires Element glow (Off)"));
+    assert_filtered_prerequisite(
+        &mut rt,
+        PrerequisiteExpect {
+            query: "glow blur",
+            parent_key: "settings-switch-element-glow",
+            hidden_key: "settings-row-glow-blur",
+            reason: "Requires Element glow (Off)",
+        },
+    );
+    assert_filtered_prerequisite(
+        &mut rt,
+        PrerequisiteExpect {
+            query: "expanded scrollbar width",
+            parent_key: "settings-switch-scrollbars-expand",
+            hidden_key: "settings-row-scrollbars-width",
+            reason: "Requires Expand scrollbars on hover (Off)",
+        },
+    );
 
     let _ = rt.update_state(|s, _| {
-        s.search_query.replace_text("expanded scrollbar width");
+        s.search_query.clear();
+        s.set_transparency_enabled(true);
         true
     });
-    let _ = step_expect_frame(&mut rt, "filtered scrollbar width with expand off");
-    assert!(has_live_key(&rt, "settings-switch-scrollbars-expand"));
-    assert!(!has_live_key(&rt, "settings-row-scrollbars-width"));
-    assert!(has_live_text(
-        &rt,
-        "Requires Expand scrollbars on hover (Off)"
-    ));
+    let _ = step_expect_frame(&mut rt, "transparency re-enabled");
+    assert!(rt.inspect_state(|s| s.look.transparency.enabled));
+    assert_appearance_values_preserved(&mut rt, true);
+}
+
+#[test]
+fn frosted_glass_off_when_opacities_opaque_moves_focus_to_transparency_parent() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (760.0, 1200.0));
+    let _ = rt.update_state(|s, _| {
+        s.patch_transparency(TransparencyOverride {
+            enabled: Some(true),
+            surface_opacity: Some(1.0),
+            raised_opacity: Some(1.0),
+            frosted_glass: Some(true),
+            ..TransparencyOverride::default()
+        });
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "frosted glass only transparency on");
+    let _ = rt.update_state(|_, tx| {
+        tx.focus("settings-switch-frosted-glass", true);
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "focus frosted glass switch");
+    assert_eq!(
+        focused_live_key(&rt).as_deref(),
+        Some("settings-switch-frosted-glass")
+    );
+    let _ = rt.key_event(KeyEvent::from(Key::Enter), true, false);
+    let _ = step_expect_frame(&mut rt, "disable frosted glass via keyboard");
+    let unmounted = !has_live_key(&rt, "settings-switch-frosted-glass")
+        && !has_live_key(&rt, "settings-disclosure-appearance-transparency-tuning");
+    assert!(
+        unmounted,
+        "expected frosted glass and tuning disclosure unmounted"
+    );
+    assert_eq!(
+        focused_live_key(&rt).as_deref(),
+        Some("settings-switch-transparency-enabled")
+    );
+    assert!(rt.inspect_state(|s| !s.theme_snapshot.tokens.transparency.is_enabled()));
+
+    let _ = rt.update_state(|s, _| {
+        s.set_transparency_enabled(true);
+        true
+    });
+    assert!(rt.inspect_state(|s| s.theme_snapshot.tokens.transparency.is_enabled()));
+}
+
+#[test]
+fn transparent_bar_with_decoration_override_hides_effect_link_and_reports_parent() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (760.0, 1200.0));
+    let _ = rt.update_state(|s, _| {
+        s.update_shell_config(|cfg| cfg.bar.background = BarBackgroundMode::Transparent);
+        s.patch_effects(SurfaceEffectsOverride {
+            bar_decoration_effects: Some(true),
+            glow_enabled: Some(false),
+            shadow_enabled: Some(false),
+            ..SurfaceEffectsOverride::default()
+        });
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "transparent bar override with effects off");
+    assert!(!has_live_key(&rt, "settings-row-bar-glow"));
+    assert!(!has_live_key(&rt, "settings-row-bar-shadow"));
+
+    for (query, id, expected_parent) in [
+        ("bar glow", "bar-glow", "Element glow"),
+        ("bar shadow", "bar-shadow", "Drop shadow"),
+    ] {
+        let hits = rt.inspect_state(|s| collect_search_results(s, &SearchQuery::parse(query)));
+        let hit = hits
+            .iter()
+            .find(|h| h.id == id)
+            .unwrap_or_else(|| panic!("missing `{id}` hit for `{query}`"));
+        let parent = hit.parent.as_ref().expect("expected parent dependency");
+        assert_eq!(parent.label, expected_parent);
+        assert!(!parent.satisfied);
+        assert_eq!(parent.state_label.as_ref(), "Off");
+    }
 }
 
 #[test]
@@ -290,6 +431,28 @@ fn bar_and_launcher_hide_inactive_children_and_preserve_values() {
     assert!(rt.inspect_state(|s| (s.shell_config.launcher.top_inset_px - 42.0).abs() < 1e-4));
 }
 
+fn assert_charge_limit_search_parent(rt: &mut Panel) {
+    let charge_hits = rt.inspect_state(|s| {
+        collect_search_results(s, &SearchQuery::parse("charge limit threshold"))
+    });
+    let charge_hit = charge_hits
+        .iter()
+        .find(|h| h.id == "power-charge-limit-pct")
+        .expect("missing power-charge-limit-pct hit");
+    let parent = charge_hit
+        .parent
+        .as_ref()
+        .expect("missing charge limit parent dependency");
+    assert_eq!(parent.label, "Charge limit");
+    assert!(!parent.satisfied && parent.state_label.as_ref() == "Off");
+    assert_eq!(parent.scroll_key, "settings-row-power-charge-limit-enabled");
+    assert_eq!(
+        parent.focus_key,
+        "settings-switch-power-charge-limit-enabled"
+    );
+    assert!(parent.reason.contains("Charge limit"));
+}
+
 #[test]
 fn notifications_power_displays_and_input_hide_inactive_children() {
     let (_host, mut rt) = open_page_at_size(SettingsPage::Notifications, (760.0, 520.0));
@@ -347,6 +510,7 @@ fn notifications_power_displays_and_input_hide_inactive_children() {
         assert!(s.shell_config.idle.suspend_on_battery_only);
         assert_eq!(s.power_lock.charge_limit_pct, 80);
     });
+    assert_charge_limit_search_parent(&mut rt);
 
     assert_displays_and_input_hidden(&mut rt);
 }
