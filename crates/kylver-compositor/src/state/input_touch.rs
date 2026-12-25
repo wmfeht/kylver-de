@@ -254,7 +254,8 @@ impl KylverState {
             );
             return;
         }
-        match self.overview_filter_bar_hit((delivery.pos.x as f32, delivery.pos.y as f32).into()) {
+        let pt = (delivery.pos.x as f32, delivery.pos.y as f32).into();
+        match self.overview_filter_bar_hit(pt) {
             super::overview::OverviewFilterBarHit::StashToggle => {
                 self.dispatch(Action::OverviewToggleStashFilter);
                 return;
@@ -262,11 +263,16 @@ impl KylverState {
             super::overview::OverviewFilterBarHit::Bar => return,
             super::overview::OverviewFilterBarHit::None => {}
         }
-        if let Some(item) = self.overview_item_at(delivery.pos.x as f32, delivery.pos.y as f32) {
+        if self.overview_empty_state_contains(pt) {
+            return;
+        }
+        if let Some(item) = self.overview_item_at(pt.x, pt.y) {
             self.dispatch(Action::OverviewSelectItem(item));
             self.dispatch(Action::CloseOverview {
                 mode: CloseOverviewMode::Confirm,
             });
+        } else if self.overview_empty_workspace_hint_contains(pt) {
+            return;
         } else {
             self.dispatch(Action::CloseOverview {
                 mode: CloseOverviewMode::Cancel,

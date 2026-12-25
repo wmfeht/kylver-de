@@ -350,8 +350,7 @@ impl StageBSceneHost {
         );
         emit_ime_popups_layer(
             pending_items,
-            state,
-            &prepared.viewport,
+            (state, &prepared.viewport),
             &prepared.hdr_ctx,
             (&prepared.synced, isolating_window),
         );

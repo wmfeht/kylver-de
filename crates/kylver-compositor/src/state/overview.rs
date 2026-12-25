@@ -5,13 +5,14 @@
 
 use kylver_core::{
     Action, DEFAULT_OVERVIEW_LABEL_GAP, OVERVIEW_FILTER_BAR_TOP_MARGIN, OVERVIEW_FILTER_HUD_INSET,
-    OverviewItemId, OverviewState, ReconciledWindow, Rect, WindowId,
-    hit_test_card_or_label_scrolled,
+    OverviewItemId, OverviewSectionHeaderGeometry, OverviewState, ReconciledWindow, Rect,
+    SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT, WindowId, hit_test_card_or_label_scrolled,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
 use kylver_ssd::{
-    DEFAULT_LABEL_HEIGHT, OverviewFilterBarSpec, OverviewHudSpec, OverviewSelectedAction, ThemeRef,
-    hit_test_tab_segment, quantize_label_width,
+    DEFAULT_LABEL_HEIGHT, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
+    OverviewFilterBarSpec, OverviewHudSpec, OverviewSelectedAction, ThemeRef, hit_test_tab_segment,
+    quantize_empty_state_width, quantize_label_width, quantize_section_header_width,
 };
 use smithay::{
     input::pointer::MotionEvent,
@@ -78,6 +79,54 @@ pub(crate) fn overview_filter_bar_rect(placement: OverviewBarPlacement) -> Rect 
         placement.bar_w,
         placement.bar_h,
     )
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OverviewEmptyStatePlacement {
+    pub(crate) viewport_w: f32,
+    pub(crate) viewport_h: f32,
+    pub(crate) avail_top: f32,
+    pub(crate) empty_w: f32,
+    pub(crate) empty_h: f32,
+}
+
+pub(crate) fn overview_empty_state_rect(placement: OverviewEmptyStatePlacement) -> Rect {
+    let ew = placement.empty_w.max(1.0);
+    let eh = placement.empty_h.max(1.0);
+    let stage_h = (placement.viewport_h - placement.avail_top).max(eh);
+    Rect::new(
+        (placement.viewport_w - ew) * 0.5,
+        placement.avail_top + (stage_h - eh) * 0.5,
+        ew,
+        eh,
+    )
+}
+
+pub(crate) fn overview_empty_workspace_hint_rect(
+    sec: &OverviewSectionHeaderGeometry,
+    scroll: (f32, f32),
+) -> Rect {
+    let width_px = sec.rect.width.round().max(1.0) as u32;
+    let cw = quantize_section_header_width(width_px) as f32;
+    Rect::new(
+        sec.rect.x - scroll.0,
+        sec.rect.y + SECTION_HEADER_HEIGHT + SECTION_HEADER_GAP - scroll.1,
+        cw.min(sec.rect.width),
+        OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT as f32,
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OverviewOutputMetrics {
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+    top_inset: i32,
+}
+
+fn is_finite_point(pt: Point<f32, Logical>) -> bool {
+    pt.x.is_finite() && pt.y.is_finite()
 }
 
 fn bar_hit_for_rect(
@@ -254,26 +303,33 @@ pub(crate) fn build_overview_filter_bar_spec(
 }
 
 impl KylverState {
-    fn overview_output_metrics(&self) -> (f32, f32, f32, i32) {
+    fn overview_output_metrics(&self) -> OverviewOutputMetrics {
         match self.core.output(self.core.focused_output()) {
-            Some(o) => (
-                o.logical_rect.x,
-                o.logical_rect.y,
-                o.logical_rect.width.max(1.0),
-                o.insets.top.max(0),
-            ),
-            None => (
-                0.0,
-                0.0,
-                self.core.output_size().width.max(1) as f32,
-                self.core.top_inset().max(0),
-            ),
+            Some(o) => OverviewOutputMetrics {
+                origin_x: o.logical_rect.x,
+                origin_y: o.logical_rect.y,
+                width: o.logical_rect.width.max(1.0),
+                height: o.logical_rect.height.max(1.0),
+                top_inset: o.insets.top.max(0),
+            },
+            None => {
+                let sz = self.core.output_size();
+                OverviewOutputMetrics {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width: sz.width.max(1) as f32,
+                    height: sz.height.max(1) as f32,
+                    top_inset: self.core.top_inset().max(0),
+                }
+            }
         }
     }
 
     fn compiled_overview_filter_bar(&mut self) -> (Rect, Option<Rect>) {
-        let (origin_x, origin_y, out_w, top_inset) = self.overview_output_metrics();
-        let max_hud_width = (out_w.round().max(1.0) as u32).saturating_sub(48).max(1);
+        let metrics = self.overview_output_metrics();
+        let max_hud_width = (metrics.width.round().max(1.0) as u32)
+            .saturating_sub(48)
+            .max(1);
         let spec = build_overview_filter_bar_spec(self, max_hud_width);
         let snap = self.theme_store.snapshot();
         let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
@@ -282,14 +338,14 @@ impl KylverState {
             ThemeRef::new(&snap.tokens, theme_rev),
         );
         let local_bar = overview_filter_bar_rect(OverviewBarPlacement {
-            viewport_w: out_w,
-            top_inset,
+            viewport_w: metrics.width,
+            top_inset: metrics.top_inset,
             bar_w: compiled.width as f32,
             bar_h: compiled.height as f32,
         });
         let bar_rect = Rect::new(
-            origin_x + local_bar.x,
-            origin_y + local_bar.y,
+            metrics.origin_x + local_bar.x,
+            metrics.origin_y + local_bar.y,
             local_bar.width,
             local_bar.height,
         );
@@ -300,14 +356,85 @@ impl KylverState {
         &mut self,
         pt: Point<f32, Logical>,
     ) -> OverviewFilterBarHit {
-        if !self.core.is_overview_active() {
-            return OverviewFilterBarHit::None;
-        }
-        if !pt.x.is_finite() || !pt.y.is_finite() {
+        if !self.core.is_overview_active() || !is_finite_point(pt) {
             return OverviewFilterBarHit::None;
         }
         let (bar_rect, stash_chip) = self.compiled_overview_filter_bar();
         bar_hit_for_rect(bar_rect, stash_chip, pt)
+    }
+
+    pub(crate) fn overview_empty_state_bounds(&self) -> Option<Rect> {
+        if !self.core.is_overview_active() {
+            return None;
+        }
+        let overview = self.core.overview();
+        let show_empty = overview.is_filtered() && overview.filtered_items.is_empty();
+        if !show_empty {
+            return None;
+        }
+        let metrics = self.overview_output_metrics();
+        let max_hud_width = (metrics.width.round().max(1.0) as u32)
+            .saturating_sub(48)
+            .max(1);
+        let avail_top = metrics.top_inset as f32 + OVERVIEW_FILTER_HUD_INSET;
+        let local = overview_empty_state_rect(OverviewEmptyStatePlacement {
+            viewport_w: metrics.width,
+            viewport_h: metrics.height,
+            avail_top,
+            empty_w: quantize_empty_state_width(max_hud_width) as f32,
+            empty_h: OVERVIEW_EMPTY_STATE_HEIGHT as f32,
+        });
+        Some(Rect::new(
+            metrics.origin_x + local.x,
+            metrics.origin_y + local.y,
+            local.width,
+            local.height,
+        ))
+    }
+
+    pub(crate) fn overview_empty_state_contains(&self, pt: Point<f32, Logical>) -> bool {
+        is_finite_point(pt)
+            && self
+                .overview_empty_state_bounds()
+                .is_some_and(|rect| rect.contains(pt.x, pt.y))
+    }
+
+    pub(crate) fn overview_empty_workspace_hint_contains(&self, pt: Point<f32, Logical>) -> bool {
+        if !self.core.is_overview_active() || !is_finite_point(pt) {
+            return false;
+        }
+        let overview = self.core.overview();
+        if !self.point_in_overview_viewport(overview, pt) {
+            return false;
+        }
+        let scroll = self.reconciler.overview_scroll_offset();
+        overview
+            .sections
+            .iter()
+            .filter(|sec| sec.is_empty_placeholder)
+            .any(|sec| overview_empty_workspace_hint_rect(sec, scroll).contains(pt.x, pt.y))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overview_filter_bar_bounds(&mut self) -> Option<Rect> {
+        self.core
+            .is_overview_active()
+            .then(|| self.compiled_overview_filter_bar().0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overview_empty_workspace_hint_bounds(&self) -> Vec<Rect> {
+        if !self.core.is_overview_active() {
+            return Vec::new();
+        }
+        let scroll = self.reconciler.overview_scroll_offset();
+        self.core
+            .overview()
+            .sections
+            .iter()
+            .filter(|sec| sec.is_empty_placeholder)
+            .map(|sec| overview_empty_workspace_hint_rect(sec, scroll))
+            .collect()
     }
 
     #[cfg(test)]
