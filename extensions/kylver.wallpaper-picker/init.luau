@@ -338,6 +338,13 @@ end
 
 local function reconcile_target_output(state: WallpaperPickerState)
 	if not state.outputs_available then
+		if
+			type(state.target_output) == "string"
+			and state.target_output ~= ""
+			and state.target_output ~= "all"
+		then
+			state.fallback_output = state.target_output
+		end
 		return
 	end
 	state.fallback_output = nil

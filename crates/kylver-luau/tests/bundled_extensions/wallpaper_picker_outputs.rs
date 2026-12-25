@@ -150,24 +150,26 @@ impl PickerHarness {
         );
     }
 
-    fn apply_and_check(&mut self, shift: bool, expected_target: &str, excluded: Option<&str>) {
+    fn apply_and_check(&mut self, shift: bool, expected_target: &str) {
         assert!(
             self.mgr
                 .on_modal_key(MODAL_ID, json!({ "key": "Enter", "shift": shift }))
         );
         let state = self.bridge.lock_state();
-        assert!(
-            state
-                .service_calls
-                .iter()
-                .any(|(ext, dom, method, params)| {
-                    let encoded = params.to_string();
-                    ext == MODAL_ID
-                        && *dom == ServiceDomain::Theme
-                        && method == "set_background"
-                        && encoded.contains(expected_target)
-                        && excluded.is_none_or(|f| !encoded.contains(f))
-                }),
+        let last_apply = state
+            .service_calls
+            .iter()
+            .rev()
+            .find(|(ext, dom, method, _)| {
+                ext == MODAL_ID && *dom == ServiceDomain::Theme && method == "set_background"
+            });
+        let output = last_apply
+            .and_then(|(_, _, _, params)| params.get(1))
+            .and_then(|opts| opts.get("output"))
+            .and_then(Value::as_str);
+        assert_eq!(
+            output,
+            Some(expected_target),
             "expected apply on {expected_target}, got {:?}",
             state.service_calls
         );
@@ -190,11 +192,7 @@ impl PickerHarness {
             .expected_pill
             .strip_prefix("wp-target:")
             .unwrap_or(target.expected_pill);
-        let excluded_name = target
-            .forbidden_pill
-            .strip_prefix("wp-target:")
-            .unwrap_or(target.forbidden_pill);
-        self.apply_and_check(true, expected_name, Some(excluded_name));
+        self.apply_and_check(true, expected_name);
     }
 }
 
@@ -280,7 +278,7 @@ fn per_monitor_shows_single_independent_target_and_resolves_mirrored_monitor() {
         active_wp: WP_B,
         inactive_wp: WP_A,
     });
-    h.apply_and_check(false, "DP-1", Some("HDMI-A-1"));
+    h.apply_and_check(false, "DP-1");
 }
 
 #[test]
@@ -398,4 +396,46 @@ fn reconciles_target_when_outputs_become_available_and_updates_external_mode() {
         active_wp: WP_B,
         inactive_wp: WP_A,
     });
+}
+
+#[test]
+fn preserves_target_and_matches_strip_when_outputs_become_unavailable() {
+    let mut specific =
+        PickerHarness::open(Some(dual_outputs_payload("per-monitor")), false, "eDP-1");
+    specific.check_keys(&["wp-target:DP-1", "wp-target:eDP-1"], &[]);
+    specific.bridge.lock_state().fail_wallpaper_outputs = true;
+    let _ = specific.mgr.deliver_event("background.changed", json!({}));
+    specific.check_keys(
+        &[
+            "wp-output-selector",
+            "wp-target:all",
+            "wp-target:eDP-1",
+            "wp-output-unavailable",
+        ],
+        &["wp-target:DP-1"],
+    );
+    let specific_texts = specific.render_texts();
+    assert!(
+        specific_texts
+            .iter()
+            .any(|t| t == "Output list unavailable"),
+        "{specific_texts:?}"
+    );
+    specific.apply_and_check(true, "eDP-1");
+
+    let mut all = PickerHarness::open(Some(dual_outputs_payload("per-monitor")), false, "eDP-1");
+    all.mgr
+        .on_action(MODAL_ID, "set_target_output", json!({ "output": "all" }))
+        .expect("switch to all");
+    all.bridge.lock_state().fail_wallpaper_outputs = true;
+    let _ = all.mgr.deliver_event("theme.changed", json!({}));
+    all.check_keys(&["wp-output-unavailable"], &["wp-output-selector"]);
+    let all_texts = all.render_texts();
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("Output list unavailable — changes apply to all displays.")),
+        "{all_texts:?}"
+    );
+    all.apply_and_check(true, "all");
 }
