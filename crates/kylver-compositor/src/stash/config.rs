@@ -472,6 +472,51 @@ impl PerfTelemetryConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SystemBellConfig {
+    pub system_bell_mode: kylver_tokens::SystemBellMode,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SystemBellConfigEnvelope {
+    audio: Option<PartialAudioBellConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PartialAudioBellConfig {
+    system_bell_mode: Option<kylver_tokens::SystemBellMode>,
+}
+
+impl SystemBellConfig {
+    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
+        let env: SystemBellConfigEnvelope = toml::from_str(raw)?;
+        let mut cfg = Self::default();
+        if let Some(mode) = env.audio.and_then(|audio| audio.system_bell_mode) {
+            cfg.system_bell_mode = mode;
+        }
+        Ok(cfg)
+    }
+
+    #[must_use]
+    pub fn load_layered(paths: &[PathBuf]) -> Self {
+        let mut cfg = Self::default();
+        apply_layers(paths, "audio", |env: SystemBellConfigEnvelope| {
+            if let Some(mode) = env.audio.and_then(|audio| audio.system_bell_mode) {
+                cfg.system_bell_mode = mode;
+            }
+        });
+        cfg
+    }
+
+    #[must_use]
+    pub fn load_default() -> Self {
+        Self::load_layered(&default_layers())
+    }
+}
+
 fn apply_layers<T: serde::de::DeserializeOwned>(
     paths: &[PathBuf],
     section: &str,

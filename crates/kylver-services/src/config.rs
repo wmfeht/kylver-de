@@ -185,33 +185,7 @@ impl ScrollbarsConfig {
     }
 }
 
-/// Feedback mode for terminal/system bell alerts (`audio.system_bell_mode`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SystemBellMode {
-    /// Play an audible system bell sound.
-    #[default]
-    Sound,
-    /// Flash a visual bell indicator without audio.
-    Visual,
-    /// Trigger both audible and visual bell feedback.
-    Both,
-    /// Disable system bell feedback completely.
-    Off,
-}
-
-impl SystemBellMode {
-    /// Returns the canonical kebab-case config/wire representation.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Sound => "sound",
-            Self::Visual => "visual",
-            Self::Both => "both",
-            Self::Off => "off",
-        }
-    }
-}
+pub use kylver_tokens::SystemBellMode;
 
 /// `[audio]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

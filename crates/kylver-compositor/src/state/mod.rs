@@ -104,6 +104,7 @@ use smithay::wayland::selection::SelectionTarget;
 mod activation;
 mod animations;
 mod bell;
+use bell::SystemBellPlayer;
 mod broker_badge;
 mod capture_actions;
 mod config_input;
@@ -425,14 +426,15 @@ pub struct KylverState {
     /// Retained bottom/right resize anchors for windows whose top/left edge was resized and whose
     /// client has not yet committed a buffer matching the new configure size.
     pending_resize_anchors: HashMap<WindowId, PendingResizeAnchor>,
-    /// Timestamp of the most recent visual bell pulse (for scene flash and shell hooks).
+    system_bell_mode: kylver_tokens::SystemBellMode,
     pub last_visual_bell: Option<Instant>,
+    last_audible_bell: Option<Instant>,
     pub(crate) broker_activity: bool,
     broker_badge: broker_badge::Presentation,
-    /// Cumulative number of accepted `xdg_system_bell_v1::ring` requests.
     system_bell_count: u64,
-    /// Latest pending system bell notification `(Option<WindowId>)` awaiting shell/audio pickup.
+    system_bell_sound_count: u64,
     pending_bell_event: Option<Option<WindowId>>,
+    system_bell_player: SystemBellPlayer,
     /// Bounded per-client timestamps enforcing [`BELL_MIN_INTERVAL`] rate-limiting.
     bell_last_ring_by_client: HashMap<ClientId, Instant>,
     /// Timestamp of the most recent unattributed (`surface: None`) system bell ring.

@@ -6,6 +6,7 @@
 //! shared across compositor chrome, `kylver-kit`, `kylverctl`, and the shell.
 
 pub mod ansi;
+pub mod audio;
 pub mod color;
 pub mod error;
 pub mod hdr;
@@ -21,6 +22,7 @@ pub mod wallpaper;
 pub mod wallpaper_hdr;
 
 pub use ansi::AnsiPalette;
+pub use audio::SystemBellMode;
 pub use color::{LIGHT_LUMINANCE_THRESHOLD, Rgba};
 pub use error::TokenError;
 pub use hdr::*;

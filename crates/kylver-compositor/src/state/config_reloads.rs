@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::{
     frame_scheduling::FrameSchedulingConfig,
-    stash::{OverviewConfig, StashConfig, WorkspaceConfig},
+    stash::{OverviewConfig, StashConfig, SystemBellConfig, WorkspaceConfig},
     theme_watch::ThemeWatcher,
 };
 
@@ -117,6 +117,7 @@ impl KylverState {
         self.set_workspace_count(ws_cfg.workspace_count);
         self.set_workspace_switching(ws_cfg.workspace_switching);
         self.set_frame_scheduling_config(FrameSchedulingConfig::load_default());
+        self.set_system_bell_mode(SystemBellConfig::load_default().system_bell_mode);
         self.perf_telemetry_enabled = crate::stash::PerfTelemetryConfig::load_default().enabled;
     }
 
@@ -129,6 +130,7 @@ impl KylverState {
         self.set_workspace_count(ws_cfg.workspace_count);
         self.set_workspace_switching(ws_cfg.workspace_switching);
         self.set_frame_scheduling_config(FrameSchedulingConfig::load_layered(paths));
+        self.set_system_bell_mode(SystemBellConfig::load_layered(paths).system_bell_mode);
         self.perf_telemetry_enabled =
             crate::stash::PerfTelemetryConfig::load_layered(paths).enabled;
     }
