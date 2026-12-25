@@ -131,7 +131,7 @@ fn private_mounts(info: &str) -> Option<()> {
             "/" | "/dev" | "/tmp" => kind == "tmpfs",
             "/usr" | SOCKET => options.split(',').any(|o| o == "ro"),
             "/proc" => kind == "proc",
-            "/dev/pts" => kind == "devpts",
+            "/dev/pts" | "/dev/console" => kind == "devpts",
             "/dev/null" | "/dev/zero" | "/dev/full" | "/dev/random" | "/dev/urandom"
             | "/dev/tty" => matches!(kind, "devtmpfs" | "tmpfs"),
             _ => false,
@@ -162,18 +162,26 @@ impl Launcher {
         })
     }
 
+    fn verified_imports(&self, child: &Process) -> Option<()> {
+        if !restricted(&child.read("status")?) {
+            return None;
+        }
+        if !same_file(&self.socket, &child.mounted(SOCKET)?) {
+            return None;
+        }
+        let usr = Path::new("/usr").metadata().ok()?;
+        same_file(&usr, &child.mounted("/usr")?).then_some(())
+    }
+
     pub(super) fn identify(self, client: &UnixStream) -> Option<Proof> {
         let child = Process::peer(client)?;
         // The fixed launcher starts a bwrap monitor and a PID-namespace reaper.
         let init = child.bwrap_parent()?;
         let monitor = init.bwrap_parent()?;
-        if parent_pid(&monitor.read("status")?)? != self.owner.pid
-            || !restricted(&child.read("status")?)
-            || !same_file(&self.socket, &child.mounted(SOCKET)?)
-            || !same_file(&Path::new("/usr").metadata().ok()?, &child.mounted("/usr")?)
-        {
+        if parent_pid(&monitor.read("status")?)? != self.owner.pid {
             return None;
         }
+        self.verified_imports(&child)?;
         private_mounts(&child.read("mountinfo")?)?;
         let proof = Proof {
             owner: self.owner,
@@ -232,6 +240,22 @@ mod tests {
             format!("{valid}\n{valid}"),
             valid.lines().skip(1).collect::<Vec<_>>().join("\n"),
         ] {
+            assert!(private_mounts(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sandbox_allows_devpts_console_and_rejects_other_console_types() {
+        let base = "1 0 0:1 / / rw - tmpfs tmpfs rw
+2 1 0:2 /usr /usr ro,nosuid - ext4 /dev/root rw
+3 1 0:3 / /dev rw - tmpfs tmpfs rw
+4 1 0:4 / /proc rw - proc proc rw
+5 1 0:5 / /tmp rw - tmpfs tmpfs rw
+6 1 0:6 /socket /run/kylver/broker.sock ro - tmpfs tmpfs rw";
+        let devpts = format!("{base}\n7 3 0:7 /0 /dev/console rw,nosuid - devpts devpts rw");
+        assert!(private_mounts(&devpts).is_some());
+        for kind in ["tmpfs", "devtmpfs", "ext4"] {
+            let bad = format!("{base}\n7 3 0:7 /0 /dev/console rw,nosuid - {kind} {kind} rw");
             assert!(private_mounts(&bad).is_none(), "{bad}");
         }
     }
