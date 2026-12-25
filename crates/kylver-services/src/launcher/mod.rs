@@ -14,6 +14,7 @@ pub mod provider;
 pub mod recent;
 pub mod routes;
 pub mod search;
+pub mod settings_pages;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -68,6 +69,10 @@ pub use search::{
     RECENT_FILE_PROVIDER_PRIORITY, RecentFileProvider, build_display_rows, built_in_registry,
     fuzzy_subsequence_score, leaf_id_for, matches_query, name_search_text, search_launcher,
     search_score, searchable_token,
+};
+pub use settings_pages::{
+    SETTINGS_DESTINATIONS, SettingsDestination, direct_launcher_settings_destinations,
+    resolve_settings_page_slug,
 };
 
 fn bundled_theme_palettes() -> BTreeMap<String, ThemePaletteSummary> {

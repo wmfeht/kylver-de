@@ -111,30 +111,24 @@ impl SettingsPage {
     /// `kylverctl settings [page]`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "appearance" | "theme" | "style" | "themes" => Some(Self::Appearance),
-            "app-sync" | "appsync" | "sync" | "theme-sync" | "tone" => Some(Self::AppSync),
-            "bar" | "panel" | "zones" => Some(Self::Bar),
-            "launcher" | "startmenu" | "menu" | "pins" => Some(Self::Launcher),
-            "notifications" | "notification" | "notif" | "toasts" | "dnd" => {
-                Some(Self::Notifications)
-            }
-            "keybinds" | "keybind" | "keys" | "shortcuts" | "hotkeys" => Some(Self::Keybinds),
-            "extensions" | "extension" | "widgets" | "plugins" | "scripts" | "luau" => {
-                Some(Self::Extensions)
-            }
-            "displays" | "display" | "monitors" | "monitor" | "night-light" | "nightlight"
-            | "color" => Some(Self::Displays),
-            "input" | "keyboard" | "mouse" | "touchpad" | "cursor" => Some(Self::Input),
-            "audio" | "sound" | "volume" | "mic" | "pipewire" => Some(Self::Audio),
-            "network" | "wifi" | "wi-fi" | "ethernet" | "vpn" => Some(Self::Network),
-            "bluetooth" | "bt" => Some(Self::Bluetooth),
-            "power-lock" | "powerlock" | "power" | "battery" | "idle" | "lock" | "lockscreen" => {
-                Some(Self::PowerLock)
-            }
-            "startup" | "autostart" | "startup-apps" => Some(Self::Startup),
-            "system" | "integrations" | "editor" | "ipc" => Some(Self::System),
-            "about" | "diagnostics" | "info" => Some(Self::About),
+        let slug = kylver_services::launcher::resolve_settings_page_slug(raw)?;
+        match slug {
+            "appearance" => Some(Self::Appearance),
+            "app-sync" => Some(Self::AppSync),
+            "bar" => Some(Self::Bar),
+            "launcher" => Some(Self::Launcher),
+            "notifications" => Some(Self::Notifications),
+            "keybinds" => Some(Self::Keybinds),
+            "extensions" => Some(Self::Extensions),
+            "displays" => Some(Self::Displays),
+            "input" => Some(Self::Input),
+            "audio" => Some(Self::Audio),
+            "network" => Some(Self::Network),
+            "bluetooth" => Some(Self::Bluetooth),
+            "power-lock" => Some(Self::PowerLock),
+            "startup" => Some(Self::Startup),
+            "system" => Some(Self::System),
+            "about" => Some(Self::About),
             _ => None,
         }
     }
@@ -618,5 +612,26 @@ impl SettingsState {
         self.flush_pending_rail_scroll(tx);
         self.flush_pending_focus(tx);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsPage;
+
+    #[test]
+    fn shared_settings_destinations_round_trip_through_page_parse() {
+        assert_eq!(
+            SettingsPage::parse("keyboard-shortcuts"),
+            Some(SettingsPage::Keybinds)
+        );
+        for dest in kylver_services::launcher::SETTINGS_DESTINATIONS {
+            assert_eq!(
+                SettingsPage::parse(dest.slug).map(SettingsPage::key),
+                Some(dest.slug),
+                "shared destination `{}` must round-trip",
+                dest.slug
+            );
+        }
     }
 }

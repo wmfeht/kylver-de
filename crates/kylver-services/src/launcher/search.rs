@@ -266,18 +266,59 @@ fn is_word_boundary(chars: &[char], index: usize) -> bool {
     index == 0 || chars.get(index - 1).is_some_and(|c| !c.is_alphanumeric())
 }
 
+const MIN_DESCRIPTION_PREFIX_LEN: usize = 3;
+
+fn search_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+}
+
 fn term_in_search_words(term: &str, text: &str) -> bool {
-    text.split_whitespace().any(|word| word == term)
+    search_words(text).any(|word| word == term)
+}
+
+fn term_matches_description(term: &str, text: &str) -> bool {
+    term_in_search_words(term, text)
+        || (term.chars().count() >= MIN_DESCRIPTION_PREFIX_LEN
+            && search_words(text).any(|word| word.starts_with(term)))
 }
 
 fn word_prefix_matches(needle: &str, text: &str) -> bool {
-    text.split_whitespace().any(|word| word.starts_with(needle))
+    search_words(text).any(|word| word.starts_with(needle))
 }
 
 fn description_text_matches(query: &str, text: &str) -> bool {
-    query
-        .split_whitespace()
-        .all(|term| term_in_search_words(term, text))
+    let mut saw_term = false;
+    for term in search_words(query) {
+        saw_term = true;
+        if !term_matches_description(term, text) {
+            return false;
+        }
+    }
+    saw_term
+}
+
+fn is_direct_settings_destination(entry: &MenuItem) -> bool {
+    entry.parent == "settings"
+}
+
+fn short_query_matches_words(entry: &MenuItem, term: &str) -> bool {
+    search_words(&entry.label.to_lowercase()).any(|word| word.starts_with(term))
+        || entry
+            .aliases
+            .iter()
+            .flat_map(|alias| alias.split(|c: char| !c.is_alphanumeric()))
+            .filter(|word| !word.is_empty())
+            .any(|word| word.to_lowercase().starts_with(term))
+}
+
+fn all_search_terms_match(query: &str, mut predicate: impl FnMut(&str) -> bool) -> bool {
+    let mut saw_term = false;
+    let all_match = search_words(query).all(|term| {
+        saw_term = true;
+        predicate(term)
+    });
+    saw_term && all_match
 }
 
 /// Checks whether a [`MenuItem`] matches `query` (exact, prefix, word, keyword, description, or
@@ -292,18 +333,20 @@ pub fn matches_query(entry: &MenuItem, query: &str) -> bool {
         return true;
     }
     let needle = trimmed.to_lowercase();
-    let label = entry.label.to_lowercase();
+    if is_direct_settings_destination(entry) && needle.chars().count() < MIN_DESCRIPTION_PREFIX_LEN
+    {
+        return all_search_terms_match(&needle, |term| short_query_matches_words(entry, term));
+    }
+
     let name_text = name_search_text(entry);
     let description_text = entry.description.to_lowercase();
-
-    let all_terms_match = needle
-        .split_whitespace()
-        .all(|term| name_text.contains(term) || term_in_search_words(term, &description_text));
-    if all_terms_match {
+    if all_search_terms_match(&needle, |term| {
+        name_text.contains(term) || term_matches_description(term, &description_text)
+    }) {
         return true;
     }
 
-    fuzzy_subsequence_score(&needle, &label).is_some()
+    fuzzy_subsequence_score(&needle, &entry.label.to_lowercase()).is_some()
 }
 
 const TIER_STRIDE: i64 = 1_000;
@@ -333,18 +376,7 @@ const BIAS_RECENT: i64 = 7;
 /// strictly above item kind and pinning, then using pinning and kind as tie-breakers.
 #[must_use]
 pub fn search_score(tree: &MenuTree, entry: &MenuItem, query: &str, pinned: bool) -> i64 {
-    let tier = match_tier(entry, query);
-    let bias = menu_item_bias(entry, pinned);
-    let depth = i64::try_from(tree.depth_for(&entry.id))
-        .unwrap_or(MAX_DEPTH_KEY)
-        .min(MAX_DEPTH_KEY);
-    let order = i64::try_from(entry.order)
-        .unwrap_or(MAX_ORDER_KEY)
-        .min(MAX_ORDER_KEY);
-    tier.saturating_add(bias)
-        .saturating_mul(TIER_STRIDE)
-        .saturating_add(depth.saturating_mul(10))
-        .saturating_add(order)
+    score_with_tier(tree, entry, match_tier(entry, query), pinned)
 }
 
 fn menu_item_bias(entry: &MenuItem, pinned: bool) -> i64 {
@@ -357,31 +389,130 @@ fn menu_item_bias(entry: &MenuItem, pinned: bool) -> i64 {
     }
 }
 
+fn name_text_matches(name_text: &str, needle: &str) -> bool {
+    if name_text.contains(needle) {
+        return true;
+    }
+    let normalized = normalize_phrase(needle);
+    !normalized.is_empty() && name_text.contains(&normalized)
+}
+
 fn match_tier(entry: &MenuItem, query: &str) -> i64 {
     let needle = query.trim().to_lowercase();
     let label = entry.label.to_lowercase();
     let name_text = name_search_text(entry);
     let description_text = entry.description.to_lowercase();
 
+    label_match_tier(&label, &needle)
+        .or_else(|| name_text_matches(&name_text, &needle).then_some(MATCH_TIER_EXTRA))
+        .or_else(|| {
+            description_text_matches(&needle, &description_text).then_some(MATCH_TIER_ALL_TERMS)
+        })
+        .unwrap_or_else(|| {
+            fuzzy_subsequence_score(&needle, &label)
+                .unwrap_or(90)
+                .max(MATCH_TIER_FUZZY)
+        })
+}
+
+fn label_match_tier(label: &str, needle: &str) -> Option<i64> {
     if label == needle {
-        MATCH_TIER_EXACT
-    } else if term_in_search_words(&needle, &label) {
-        MATCH_TIER_WORD
-    } else if label.starts_with(&needle) {
-        MATCH_TIER_PREFIX
-    } else if word_prefix_matches(&needle, &label) {
-        MATCH_TIER_WORD_PREFIX
-    } else if label.contains(&needle) {
-        MATCH_TIER_SUBSTRING
-    } else if name_text.contains(&needle) {
-        MATCH_TIER_EXTRA
-    } else if description_text_matches(&needle, &description_text) {
-        MATCH_TIER_ALL_TERMS
+        Some(MATCH_TIER_EXACT)
+    } else if term_in_search_words(needle, label) {
+        Some(MATCH_TIER_WORD)
+    } else if label.starts_with(needle) {
+        Some(MATCH_TIER_PREFIX)
+    } else if word_prefix_matches(needle, label) {
+        Some(MATCH_TIER_WORD_PREFIX)
+    } else if label.contains(needle) {
+        Some(MATCH_TIER_SUBSTRING)
     } else {
-        fuzzy_subsequence_score(&needle, &label)
-            .unwrap_or(90)
-            .max(MATCH_TIER_FUZZY)
+        None
     }
+}
+
+fn normalize_phrase(value: &str) -> String {
+    search_words(value)
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn alias_matches_terms(alias_norm: &str, terms: &[&str]) -> bool {
+    !terms.is_empty()
+        && terms
+            .iter()
+            .all(|term| term_matches_description(term, alias_norm))
+}
+
+fn matched_alias_topic(entry: &MenuItem, trimmed_query: &str) -> Option<String> {
+    let query_norm = normalize_phrase(trimmed_query);
+    if query_norm.is_empty() {
+        return None;
+    }
+    let label_norm = normalize_phrase(&entry.label);
+    let terms: Vec<&str> = query_norm.split_whitespace().collect();
+    let candidates: Vec<String> = entry
+        .aliases
+        .iter()
+        .map(|alias| normalize_phrase(alias))
+        .filter(|norm| !norm.is_empty() && norm != &label_norm)
+        .collect();
+
+    candidates
+        .iter()
+        .find(|norm| norm.as_str() == query_norm)
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|norm| alias_matches_terms(norm, &terms))
+        })
+        .or_else(|| candidates.iter().find(|norm| norm.contains(&query_norm)))
+        .cloned()
+}
+
+fn search_row_detail(tree: &MenuTree, entry: &MenuItem, trimmed_query: &str, tier: i64) -> String {
+    let parent_path = tree.parent_path_for(&entry.id);
+    if entry.kind == MenuKind::App {
+        return if !entry.description.is_empty() {
+            entry.description.clone()
+        } else {
+            parent_path
+        };
+    }
+
+    if tier > MATCH_TIER_SUBSTRING
+        && let Some(topic) = matched_alias_topic(entry, trimmed_query)
+    {
+        return format_alias_detail(&parent_path, &entry.description, &topic);
+    }
+
+    if parent_path.is_empty() {
+        return entry.description.clone();
+    }
+    if entry.parent == "settings" && !entry.description.is_empty() {
+        format!("{parent_path} · {}", entry.description)
+    } else {
+        parent_path
+    }
+}
+
+fn format_alias_detail(parent_path: &str, description: &str, topic: &str) -> String {
+    if !parent_path.is_empty() {
+        format!("{parent_path} · Matches \"{topic}\"")
+    } else if !description.is_empty() {
+        format!("Matches \"{topic}\" · {description}")
+    } else {
+        format!("Matches \"{topic}\"")
+    }
+}
+
+fn should_skip_redundant_settings(
+    entry: &MenuItem,
+    tier: i64,
+    has_settings_child_match: bool,
+) -> bool {
+    entry.id == "settings" && has_settings_child_match && tier > MATCH_TIER_EXTRA
 }
 
 fn score_text_candidate(
@@ -580,24 +711,24 @@ fn search_menu_tree_rows(
     if matches!(active, "windows" | "recent") {
         return Vec::new();
     }
-    let mut results = Vec::new();
-    for id in &tree.order {
-        let Some(entry) = tree.get(id) else {
-            continue;
-        };
-        if entry.id == "root" || !tree.is_descendant_of(&entry.id, active) {
-            continue;
-        }
-        if !matches_query(entry, trimmed_query) {
+    let matched: Vec<(&MenuItem, i64)> = tree
+        .order
+        .iter()
+        .filter_map(|id| tree.get(id))
+        .filter(|entry| entry.id != "root" && tree.is_descendant_of(&entry.id, active))
+        .filter(|entry| matches_query(entry, trimmed_query))
+        .map(|entry| (entry, match_tier(entry, trimmed_query)))
+        .collect();
+    let has_settings_child_match = matched.iter().any(|(entry, _)| entry.parent == "settings");
+
+    let mut results = Vec::with_capacity(matched.len());
+    for (entry, tier) in matched {
+        if should_skip_redundant_settings(entry, tier, has_settings_child_match) {
             continue;
         }
         let pinned = pins.is_pinned(&entry.id);
-        let detail = if entry.kind == MenuKind::App && !entry.description.is_empty() {
-            entry.description.clone()
-        } else {
-            tree.parent_path_for(&entry.id)
-        };
-        let score = search_score(tree, entry, trimmed_query, pinned);
+        let detail = search_row_detail(tree, entry, trimmed_query, tier);
+        let score = score_with_tier(tree, entry, tier, pinned);
         let placement = RowPlacement {
             score,
             section: search_section(entry, active),
@@ -606,6 +737,20 @@ fn search_menu_tree_rows(
         results.push(make_display_row(tree, entry, detail, placement));
     }
     results
+}
+
+fn score_with_tier(tree: &MenuTree, entry: &MenuItem, tier: i64, pinned: bool) -> i64 {
+    let bias = menu_item_bias(entry, pinned);
+    let depth = i64::try_from(tree.depth_for(&entry.id))
+        .unwrap_or(MAX_DEPTH_KEY)
+        .min(MAX_DEPTH_KEY);
+    let order = i64::try_from(entry.order)
+        .unwrap_or(MAX_ORDER_KEY)
+        .min(MAX_ORDER_KEY);
+    tier.saturating_add(bias)
+        .saturating_mul(TIER_STRIDE)
+        .saturating_add(depth.saturating_mul(10))
+        .saturating_add(order)
 }
 
 fn search_section(entry: &MenuItem, active: &str) -> RowSection {
@@ -1195,5 +1340,168 @@ mod tests {
             );
             assert_eq!(detail("window.105"), Some("Workspace 2 · spotify"));
         }
+    }
+
+    fn settings_test_tree() -> MenuTree {
+        let apps = vec![
+            sample_app("firefox", "Firefox", &["browser"]),
+            sample_app("files", "Files", &["files"]),
+            sample_app("notes", "Notes", &["notes"]),
+        ];
+        build_kylver_menu_tree::<&str>(&apps, &[])
+    }
+
+    struct SettingsHitCase<'a> {
+        query: &'a str,
+        item_id: &'a str,
+        page: Option<&'a str>,
+        detail: String,
+    }
+
+    #[track_caller]
+    fn assert_single_settings_hit(tree: &MenuTree, case: &SettingsHitCase<'_>) {
+        let rows = build_display_rows(
+            tree,
+            &PinStore::default(),
+            &[],
+            &[],
+            "root",
+            case.query,
+            true,
+        );
+        assert_eq!(
+            rows.len(),
+            1,
+            "expected single row for `{}`, got {rows:?}",
+            case.query
+        );
+        let row = &rows[0];
+        assert_eq!(
+            (&*row.item_id, &row.action_kind, &*row.detail),
+            (
+                case.item_id,
+                &LauncherActionKind::OpenSettings {
+                    page: case.page.map(str::to_owned),
+                },
+                case.detail.as_str(),
+            )
+        );
+    }
+
+    #[test]
+    fn settings_direct_destinations_and_alias_explanations() {
+        let tree = settings_test_tree();
+        let settings_desc =
+            "Configure appearance, bar, launcher, notifications, keybinds, and extensions";
+        let cases = [
+            SettingsHitCase {
+                query: "notification",
+                item_id: "settings.notifications",
+                page: Some("notifications"),
+                detail: "Settings · Anchor, decks, timeouts, rules".to_owned(),
+            },
+            SettingsHitCase {
+                query: "notifications",
+                item_id: "settings.notifications",
+                page: Some("notifications"),
+                detail: "Settings · Anchor, decks, timeouts, rules".to_owned(),
+            },
+            SettingsHitCase {
+                query: "notifications,",
+                item_id: "settings.notifications",
+                page: Some("notifications"),
+                detail: "Settings · Anchor, decks, timeouts, rules".to_owned(),
+            },
+            SettingsHitCase {
+                query: "keybinds",
+                item_id: "settings.keybinds",
+                page: Some("keybinds"),
+                detail: "Settings · Keyboard shortcuts, chords & keybinds.luau".to_owned(),
+            },
+            SettingsHitCase {
+                query: "keyboard shortcuts",
+                item_id: "settings.keybinds",
+                page: Some("keybinds"),
+                detail: "Settings · Matches \"keyboard shortcuts\"".to_owned(),
+            },
+            SettingsHitCase {
+                query: "keyboard, shortcuts",
+                item_id: "settings.keybinds",
+                page: Some("keybinds"),
+                detail: "Settings · Matches \"keyboard shortcuts\"".to_owned(),
+            },
+            SettingsHitCase {
+                query: "dnd",
+                item_id: "settings.notifications",
+                page: Some("notifications"),
+                detail: "Settings · Matches \"dnd\"".to_owned(),
+            },
+            SettingsHitCase {
+                query: "preferences",
+                item_id: "settings",
+                page: None,
+                detail: format!("Matches \"preferences\" · {settings_desc}"),
+            },
+            SettingsHitCase {
+                query: "control-center",
+                item_id: "settings",
+                page: None,
+                detail: format!("Matches \"control center\" · {settings_desc}"),
+            },
+        ];
+
+        for case in &cases {
+            assert_single_settings_hit(&tree, case);
+        }
+    }
+
+    #[test]
+    fn settings_punctuation_and_short_prefixes_preserve_natural_matches() {
+        let tree = settings_test_tree();
+        let search =
+            |q: &str| build_display_rows(&tree, &PinStore::default(), &[], &[], "root", q, true);
+
+        let appearance = search("appearance");
+        let appearance_summary: Vec<(&str, &str)> = appearance
+            .iter()
+            .map(|r| (r.item_id.as_str(), r.detail.as_str()))
+            .collect();
+        assert_eq!(
+            appearance_summary,
+            vec![
+                ("appearance", "Themes and visual styling"),
+                (
+                    "settings.appearance",
+                    "Settings · Theme, font, roundness, glow",
+                ),
+            ]
+        );
+
+        let description_hits = [
+            ("configure", "settings"),
+            ("suspend", "session"),
+            ("history", "utilities"),
+        ];
+        for (query, expected_id) in description_hits {
+            assert!(
+                search(query).iter().any(|r| r.item_id == expected_id),
+                "expected `{expected_id}` for description word `{query}`"
+            );
+        }
+
+        assert!(search(",").is_empty() && search("...").is_empty());
+
+        let no_rows = search("no");
+        assert!(
+            no_rows.first().map(|r| r.item_id.as_str()) == Some("apps.notes")
+                && !no_rows.iter().any(|r| r.item_id == "settings")
+        );
+
+        let fi_rows = search("fi");
+        let fi_top: Vec<&str> = fi_rows[..2].iter().map(|r| r.item_id.as_str()).collect();
+        assert!(
+            fi_top == vec!["apps.firefox", "apps.files"]
+                && !fi_rows.iter().any(|r| r.item_id.starts_with("settings."))
+        );
     }
 }
