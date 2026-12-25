@@ -19,6 +19,9 @@ use kylver_shell_core::{
 };
 use rune::{Cx, El, Key, KeyEvent, Tx, el};
 
+use crate::bar::overflow::{
+    BAR_OVERFLOW_OWNER_ID, BarOverflowRegistry, OverflowPanelCtx, render_overflow_panel,
+};
 use crate::luau_renderer::{
     ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, TooltipAnchorCache,
     default_image_cache, key_event_to_json, render_view_node,
@@ -37,6 +40,7 @@ pub struct LuauPanelSurface {
     extensions: Arc<Mutex<ExtensionManager>>,
     popups: Arc<Mutex<PopupCoordinator>>,
     bar_anchors: Arc<BarAnchorRegistry>,
+    overflow: Option<BarOverflowRegistry>,
     tooltip_anchors: Arc<TooltipAnchorCache>,
     image_pool: Arc<ScaledImagePool>,
     dispatcher: ShellDispatcher,
@@ -62,11 +66,18 @@ impl LuauPanelSurface {
             extensions,
             popups,
             bar_anchors,
+            overflow: None,
             tooltip_anchors: Arc::new(TooltipAnchorCache::default()),
             image_pool: default_image_cache(),
             dispatcher,
             has_rendered_popup: AtomicBool::new(false),
         }
+    }
+
+    #[must_use]
+    pub fn with_overflow(mut self, overflow: BarOverflowRegistry) -> Self {
+        self.overflow = Some(overflow);
+        self
     }
 
     fn active_panel(&self, ctx: &SurfaceContext) -> Option<(String, Option<String>, PanelLayout)> {
@@ -135,6 +146,7 @@ struct PanelLayout {
     card_y: f32,
     available_outer_height: f32,
     bottom_aligned: bool,
+    bar_thickness: f32,
     inner_content_width: f32,
     inner_max_height: f32,
 }
@@ -194,6 +206,7 @@ impl PanelLayout {
             card_y,
             available_outer_height,
             bottom_aligned: bar_edge == kylver_shell_core::BarEdge::Bottom,
+            bar_thickness: bar_clearance,
             inner_content_width,
             inner_max_height,
         }
@@ -259,6 +272,59 @@ impl LuauPanelSurface {
                 disp.dispatch(ShellAction::RequestRedraw);
             },
         )
+    }
+
+    fn render_body(
+        &self,
+        ctx: &SurfaceContext,
+        look: &kylver_kit::look::KylverLook,
+        panel: (&str, Option<String>, &PanelLayout),
+    ) -> Option<El> {
+        let (owner_id, content_panel_id, layout) = panel;
+        let panel_style = PanelStyle::from_look(look);
+        let monitor_name = ctx.output_name().unwrap_or("primary").to_owned();
+        let monitor_gid = ctx.output.as_ref().map(|o| o.global_name);
+        if owner_id == BAR_OVERFLOW_OWNER_ID {
+            let items = self
+                .overflow
+                .as_ref()
+                .map(|reg| reg.items(&monitor_name))
+                .unwrap_or_default();
+            return Some(render_overflow_panel::<ComponentHost>(OverflowPanelCtx {
+                items: &items,
+                monitor_name,
+                monitor_gid,
+                output_size: layout.output_size,
+                bar_edge: ctx.snapshot.config.bar.position,
+                bar_thickness: layout.bar_thickness,
+                width: layout.inner_content_width,
+                look,
+                extensions: Arc::clone(&self.extensions),
+                popups: Arc::clone(&self.popups),
+                anchors: Arc::clone(&self.bar_anchors),
+                dispatcher: self.dispatcher.clone(),
+            }));
+        }
+        let panel_ctx = PanelCtx {
+            monitor_name: monitor_name.clone(),
+            panel_id: Some(content_panel_id.unwrap_or_else(|| owner_id.to_owned())),
+            width: layout.inner_content_width,
+            max_height: layout.inner_max_height,
+            font_scale: panel_style.font_scale,
+            reduce_motion: !look.animations,
+        };
+        let view_node = self.panel_node(owner_id, &panel_ctx)?;
+        let action_sink: Arc<dyn LuauActionSink> = Arc::new(ExtensionActionSink::new(
+            Arc::clone(&self.extensions),
+            self.dispatcher.clone(),
+        ));
+        let render_ctx = RenderViewCtx::panel(look, owner_id.to_owned(), action_sink)
+            .with_image_pool(Arc::clone(&self.image_pool))
+            .with_panel_style(panel_style)
+            .with_monitor(Some(monitor_name), monitor_gid)
+            .with_panel_surface(true, (0.0, 0.0), layout.output_size)
+            .with_tooltip_anchors(Arc::clone(&self.tooltip_anchors));
+        Some(render_view_node(&view_node, &render_ctx))
     }
 }
 
@@ -341,37 +407,13 @@ impl ShellComponent for LuauPanelSurface {
         let Some((owner_id, content_panel_id, layout)) = self.active_panel(ctx) else {
             return self.empty_panel(ctx);
         };
-
         let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
-        let panel_ctx = PanelCtx {
-            monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),
-            panel_id: Some(content_panel_id.unwrap_or_else(|| owner_id.clone())),
-            width: layout.inner_content_width,
-            max_height: layout.inner_max_height,
-            font_scale: panel_style.font_scale,
-            reduce_motion: !look.animations,
-        };
-
-        let Some(view_node) = self.panel_node(&owner_id, &panel_ctx) else {
+        let Some(body) = self.render_body(ctx, &look, (&owner_id, content_panel_id, &layout))
+        else {
             return self.empty_panel(ctx);
         };
         self.has_rendered_popup.store(true, Ordering::Release);
-
-        let action_sink: Arc<dyn LuauActionSink> = Arc::new(ExtensionActionSink::new(
-            Arc::clone(&self.extensions),
-            self.dispatcher.clone(),
-        ));
-        let monitor_name = ctx.output_name().map(str::to_owned);
-        let monitor_gid = ctx.output.as_ref().map(|o| o.global_name);
-        let render_ctx = RenderViewCtx::panel(&look, owner_id.clone(), action_sink)
-            .with_image_pool(Arc::clone(&self.image_pool))
-            .with_panel_style(panel_style)
-            .with_monitor(monitor_name, monitor_gid)
-            .with_panel_surface(true, (0.0, 0.0), layout.output_size)
-            .with_tooltip_anchors(Arc::clone(&self.tooltip_anchors));
-
-        let body = render_view_node(&view_node, &render_ctx);
         let card = panel_card_frame_with_effects(
             &format!("luau-panel-card:{owner_id}"),
             &owner_id,

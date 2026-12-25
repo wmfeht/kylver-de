@@ -239,6 +239,13 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 	local thickness = if type(monitor_ctx.bar_thickness) == "number" and monitor_ctx.bar_thickness > 0
 		then monitor_ctx.bar_thickness
 		else 30
+	local font_scale = if type(monitor_ctx.font_scale) == "number" and monitor_ctx.font_scale > 0
+		then monitor_ctx.font_scale
+		else 1.0
+	local avail_span = (monitor_ctx :: any).available_bar_span
+	local compact_recording = (not is_vertical)
+		and type(avail_span) == "number"
+		and avail_span < 128 * font_scale
 
 	local shot_btn = ui.bar_icon_button({
 		key = "capture_shot_btn",
@@ -369,7 +376,7 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 			key = "capture_rec_pill",
 			a11y_label = stop_label,
 			height = 24,
-			padding = { v = 0, h = 8 },
+			padding = { v = 0, h = if compact_recording then 6 else 8 },
 			align = "center",
 			justify = "center",
 			radius = 999,
@@ -386,7 +393,7 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 				gap = 4,
 			}, {
 				indicator_dot,
-				ui.text("REC " .. elapsed, {
+				ui.text(if compact_recording then elapsed else "REC " .. elapsed, {
 					key = "capture_rec_timer",
 					font_size = 11,
 					font_weight = "semibold",
@@ -395,6 +402,15 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 				}),
 			}),
 		})
+
+		if compact_recording then
+			return ui.row({
+				key = "capture_bar_group",
+				align = "center",
+			}, {
+				rec_pill,
+			})
+		end
 
 		return ui.row({
 			key = "capture_bar_group",
