@@ -215,7 +215,7 @@ impl ShellPanelRecord {
         self.visible = false;
     }
 
-    pub(super) fn clear_awaiting_commit(&mut self) -> bool {
+    pub(crate) fn clear_awaiting_commit(&mut self) -> bool {
         self.panel_key == LUAU_PANEL_KEY && std::mem::take(&mut self.awaiting_commit)
     }
 

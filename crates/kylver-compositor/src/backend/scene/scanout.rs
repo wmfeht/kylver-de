@@ -118,17 +118,28 @@ fn classify_panel_blocker_kind(
     }
 }
 
+fn panel_awaits_idle_commit(panel: &crate::shell_protocol::ShellPanelRecord) -> bool {
+    panel.awaiting_commit && panel.pending_commit.is_none()
+}
+
+fn panel_blocks_scanout(
+    panel: &crate::shell_protocol::ShellPanelRecord,
+    ctx: &ScanoutEvalContext<'_>,
+) -> bool {
+    if panel_awaits_idle_commit(panel)
+        || !panel_belongs_to_output(panel, ctx.state, ctx.output_id, ctx.core_output)
+    {
+        return false;
+    }
+    let hidden_by_fullscreen =
+        ctx.has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
+    let behind_windows = matches!(panel.layer, PanelLayer::Background | PanelLayer::Bottom);
+    !hidden_by_fullscreen && !behind_windows
+}
+
 fn push_panel_blockers(ctx: &ScanoutEvalContext<'_>, blockers: &mut Vec<OverlayBlocker>) {
     for panel in ctx.state.shell.visible_panels_front_to_back() {
-        if panel.awaiting_commit
-            || !panel_belongs_to_output(panel, ctx.state, ctx.output_id, ctx.core_output)
-        {
-            continue;
-        }
-        let hidden_by_fullscreen =
-            ctx.has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
-        let behind_windows = matches!(panel.layer, PanelLayer::Background | PanelLayer::Bottom);
-        if hidden_by_fullscreen || behind_windows {
+        if !panel_blocks_scanout(panel, ctx) {
             continue;
         }
         // Visible Rune shell panels composite at full quad alpha (1.0) so foreground
@@ -635,4 +646,24 @@ pub(super) fn inspect_surface_scanout_info(surface: &WlSurface) -> Option<Surfac
         buffer_transform,
         is_opaque: is_opaque || format_opaque,
     })
+}
+
+#[cfg(test)]
+pub(super) fn collect_panel_blockers_for_focused(
+    state: &KylverState,
+    caps: &OutputScanoutCaps,
+) -> Vec<OverlayBlocker> {
+    let req = ScanoutRequest::focused(state, caps);
+    let ctx = ScanoutEvalContext {
+        state,
+        output_id: req.output_id,
+        core_output: state.core.output(req.output_id),
+        logical_rect: req.logical_rect,
+        caps: req.caps,
+        multi_output: state.core.outputs().len() > 1,
+        has_fullscreen: false,
+    };
+    let mut blockers = Vec::new();
+    push_panel_blockers(&ctx, &mut blockers);
+    blockers
 }

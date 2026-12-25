@@ -457,34 +457,49 @@ fn luau_panel_skips_stale_buffer_and_blur_after_hide_until_fresh_commit() {
         1
     );
 
+    let caps = super::lock_and_ime::unscaled_scanout_caps(output_size);
+    let assert_hidden_state =
+        |state: &KylverState, panel_host: &MemfdPanelHost, expect_blocker: usize| {
+            assert!(state.shell.panel(panel_id).expect("panel").awaiting_commit);
+            assert_eq!(
+                visible_draw_count(state, panel_host, &tokens, output_size),
+                0
+            );
+            assert_eq!(
+                super::scanout::collect_panel_blockers_for_focused(state, &caps).len(),
+                expect_blocker
+            );
+        };
+
     panel.set_visible(0);
     panel.set_visible(1);
     pump(&mut display, &mut state, &mut queue, &mut client);
-    let rec = state.shell.panel(panel_id).expect("panel record");
-    assert!(rec.awaiting_commit);
-    assert_eq!(rec.custom_blur_rect, None);
     assert_eq!(
-        visible_draw_count(&state, &panel_host, &tokens, output_size),
-        0
+        state.shell.panel(panel_id).expect("panel").custom_blur_rect,
+        None
     );
+    assert_hidden_state(&state, &panel_host, 0);
 
-    attach_and_commit_luau_panel(&panel, &ring, 2);
-    pump(&mut display, &mut state, &mut queue, &mut client);
-    assert!(!state.shell.panel(panel_id).expect("panel").awaiting_commit);
-    assert_eq!(
-        visible_draw_count(&state, &panel_host, &tokens, output_size),
-        1
-    );
+    for seq in [2_u32, 3] {
+        if seq == 3 {
+            panel.set_visible(0);
+        }
+        attach_and_commit_luau_panel(&panel, &ring, seq);
+        if seq == 3 {
+            panel.set_visible(1);
+        }
+        pump(&mut display, &mut state, &mut queue, &mut client);
+        assert_hidden_state(&state, &panel_host, 1);
 
-    panel.set_visible(0);
-    attach_and_commit_luau_panel(&panel, &ring, 3);
-    panel.set_visible(1);
-    pump(&mut display, &mut state, &mut queue, &mut client);
-    assert!(!state.shell.panel(panel_id).expect("panel").awaiting_commit);
-    assert_eq!(
-        visible_draw_count(&state, &panel_host, &tokens, output_size),
-        1
-    );
+        let rev_before = state.structural_revision;
+        sync_and_submit_shell_frame(&mut state, &mut panel_host);
+        assert!(state.structural_revision > rev_before);
+        assert!(!state.shell.panel(panel_id).expect("panel").awaiting_commit);
+        assert_eq!(
+            visible_draw_count(&state, &panel_host, &tokens, output_size),
+            1
+        );
+    }
 }
 
 #[test]

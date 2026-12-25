@@ -530,3 +530,68 @@ fn protected_panel_requires_new_safe_frame_and_successful_submit() {
     policy.finish(true);
     assert!(!policy.blocked());
 }
+
+#[test]
+fn luau_panel_headless_commit_requires_ring_layout_to_clear_awaiting_commit() {
+    let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-luau-headless-test".to_owned(),
+        Size::new(1280, 720),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+    let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+    let _server_client = display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+        .expect("insert trusted shell");
+    let conn = Connection::from_socket(client_sock).expect("connect shell");
+    let mut queue = conn.new_event_queue::<PanelCommitClient>();
+    let qh = queue.handle();
+    let mut client = PanelCommitClient::default();
+    let _registry = conn.display().get_registry(&qh, ());
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+
+    let surface = client
+        .compositor
+        .as_ref()
+        .expect("wl_compositor")
+        .create_surface(&qh, ());
+    let panel = client
+        .manager
+        .as_ref()
+        .expect("shell manager")
+        .create_panel(
+            &surface,
+            None,
+            ClientRole::Panel,
+            ClientLayer::Top,
+            crate::shell_protocol::LUAU_PANEL_KEY.to_owned(),
+            &qh,
+            (),
+        );
+    panel.set_geometry(0, 0, 1280, 720);
+    panel.set_visible(0);
+    panel.set_visible(1);
+    panel.commit_frame(0, 1, 0, 0, 0, rune::text::ATLAS_SIZE, 64, 16, 232, 0);
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+
+    let panel_id = state
+        .shell
+        .panels()
+        .find(|p| p.panel_key == crate::shell_protocol::LUAU_PANEL_KEY)
+        .expect("luau-panel record")
+        .id;
+    assert!(state.shell.panel(panel_id).expect("panel").awaiting_commit);
+
+    let layout = RingLayout::new(16, rune::text::ATLAS_SIZE, 64).expect("ring layout");
+    let ring = ShmRingWriter::create("luau-panel-headless-test", layout).expect("shm ring");
+    panel.attach_ring(ring.as_fd(), ring.byte_size_u32());
+    panel.commit_frame(1, 2, 0, 0, 0, rune::text::ATLAS_SIZE, 64, 16, 232, 0);
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+    assert!(!state.shell.panel(panel_id).expect("panel").awaiting_commit);
+}

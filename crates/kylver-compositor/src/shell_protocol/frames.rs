@@ -128,7 +128,8 @@ fn apply_commit_state(
     }
     panel.last_glass = meta.glass;
     panel.wants_next_frame = meta.wants_next_frame;
-    let cleared_stale = panel.clear_awaiting_commit();
+    let cleared_stale =
+        headless_ack && panel.ring_layout.is_some() && panel.clear_awaiting_commit();
     let target = panel
         .visible
         .then(|| DamageTarget::for_panel(panel))
