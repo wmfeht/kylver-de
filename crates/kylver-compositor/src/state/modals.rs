@@ -438,21 +438,11 @@ impl KylverState {
         modal_id: WindowId,
         serial: Serial,
     ) -> bool {
-        let Some(key) = self
-            .core
-            .window(modal_id)
-            .filter(|w| w.stashed)
-            .map(kylver_core::WindowState::workspace_key)
-        else {
+        if !self.core.is_window_stashed(modal_id) {
             return false;
-        };
-        if self.core.focused_output() != key.output {
-            self.dispatch(Action::FocusOutput { id: key.output });
         }
-        self.dispatch(Action::UnstashWindow {
-            id: modal_id,
-            target_workspace: key.index,
-        });
+        let unstash = self.unstash_action_for_modal(modal_id);
+        self.dispatch(unstash);
         self.record_visual_bell_pulse(Instant::now());
         self.sync_keyboard_focus_to_focused_window(serial);
         self.needs_redraw = true;

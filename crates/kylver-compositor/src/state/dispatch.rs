@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use kylver_core::{
-    Action, GesturePhase, OutputId, OverviewItemId, OverviewTargetAction, Size, WindowId,
+    Action, Effect, GesturePhase, OutputId, OverviewItemId, OverviewTargetAction, Size, WindowId,
     WindowSizeHints, WorkspaceKey,
 };
 
@@ -275,13 +275,17 @@ impl KylverState {
         }
     }
 
-    fn should_restore_stashed_modal(&self, parent_id: WindowId, modal_id: WindowId) -> bool {
+    pub(crate) fn should_restore_stashed_modal(
+        &self,
+        parent_id: WindowId,
+        modal_id: WindowId,
+    ) -> bool {
         self.core.is_window_stashed(modal_id)
             && !self.core.is_overview_active()
             && self.core.is_window_visible(parent_id)
     }
 
-    fn unstash_action_for_modal(&mut self, modal_id: WindowId) -> Action {
+    pub(super) fn unstash_action_for_modal(&mut self, modal_id: WindowId) -> Action {
         self.bump_structure();
         let key = self
             .core
@@ -293,7 +297,11 @@ impl KylverState {
                 Action::FocusOutput { id: key.output },
                 Some(&mut self.layout_registry),
             );
-            self.execute_effects(fx);
+            let filtered = fx
+                .into_iter()
+                .filter_map(suppress_intermediate_focus_effect)
+                .collect();
+            self.execute_effects(filtered);
         }
         Action::UnstashWindow {
             id: modal_id,
@@ -530,6 +538,16 @@ impl KylverState {
         Some(modal_id)
     }
 
+    fn needs_modal_focus_redirect(&self) -> bool {
+        !self.core.is_locked()
+            && !self.core.is_overview_active()
+            && self
+                .core
+                .focused_window()
+                .and_then(|focused| self.topmost_modal_descendant(focused))
+                .is_some()
+    }
+
     fn enforce_modal_focus_redirect(&mut self, ctx: &DispatchContext) {
         if self.core.is_locked() || self.core.is_overview_active() {
             return;
@@ -656,6 +674,7 @@ impl KylverState {
         {
             self.persist_workspace_layouts(prev_layouts, ctx.persist_target_output);
         }
+        let effects = self.filter_effects_before_modal_redirect(effects);
         self.execute_effects(effects);
         self.apply_clear_resize_anchor(ctx.clear_anchor);
         if let Some((win_id, anchor)) = ctx.ending_resize_grab {
@@ -677,6 +696,16 @@ impl KylverState {
         self.handle_post_dispatch_window_lifecycle(&ctx);
         self.enforce_modal_focus_redirect(&ctx);
         self.finalize_dispatch_overview_and_sync(&ctx);
+    }
+
+    fn filter_effects_before_modal_redirect(&self, effects: Vec<Effect>) -> Vec<Effect> {
+        if !self.needs_modal_focus_redirect() {
+            return effects;
+        }
+        effects
+            .into_iter()
+            .filter_map(suppress_intermediate_focus_effect)
+            .collect()
     }
 
     fn refresh_tab_badge_cache(&mut self) {
@@ -867,5 +896,29 @@ impl KylverState {
             }
         }
         any_changed
+    }
+}
+
+fn suppress_intermediate_focus_effect(effect: Effect) -> Option<Effect> {
+    match effect {
+        Effect::SetKeyboardFocus { .. } => None,
+        Effect::ConfigureWindow {
+            id,
+            size,
+            activated: true,
+            tiled,
+            fullscreen,
+            maximized,
+            suspended,
+        } => Some(Effect::ConfigureWindow {
+            id,
+            size,
+            activated: false,
+            tiled,
+            fullscreen,
+            maximized,
+            suspended,
+        }),
+        other => Some(other),
     }
 }

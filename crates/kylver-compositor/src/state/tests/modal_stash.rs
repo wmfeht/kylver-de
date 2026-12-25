@@ -8,6 +8,7 @@ use smithay::backend::input::ButtonState;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
     wl_compositor::WlCompositor,
+    wl_keyboard::{self, WlKeyboard},
     wl_pointer::{self, WlPointer},
     wl_registry::{self, WlRegistry},
     wl_seat::{self, WlSeat},
@@ -18,7 +19,11 @@ use wayland_client::protocol::{
 use wayland_client::{Proxy, QueueHandle, WEnum};
 use wayland_protocols::xdg::{
     dialog::v1::client::{xdg_dialog_v1::XdgDialogV1, xdg_wm_dialog_v1::XdgWmDialogV1},
-    shell::client::{xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel, xdg_wm_base::XdgWmBase},
+    shell::client::{
+        xdg_surface::XdgSurface,
+        xdg_toplevel::{self, XdgToplevel},
+        xdg_wm_base::XdgWmBase,
+    },
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -27,9 +32,12 @@ const BTN_LEFT: u32 = 0x110;
 struct ModalStashClient {
     globals: ShmGlobals,
     dialog_mgr: Option<XdgWmDialogV1>,
+    keyboard: Option<WlKeyboard>,
     pointer: Option<WlPointer>,
     current_pointer_surface: Option<wayland_client::backend::ObjectId>,
     button_presses: Vec<wayland_client::backend::ObjectId>,
+    keyboard_enters: Vec<wayland_client::backend::ObjectId>,
+    activated_toplevels: Vec<wayland_client::backend::ObjectId>,
 }
 
 dispatch_event!(ModalStashClient, WlRegistry, |c, reg, ev, qh| {
@@ -52,10 +60,26 @@ dispatch_event!(ModalStashClient, WlSeat, |c, seat, ev, qh| {
     if let wl_seat::Event::Capabilities {
         capabilities: WEnum::Value(caps),
     } = ev
-        && caps.contains(wl_seat::Capability::Pointer)
-        && c.pointer.is_none()
     {
-        c.pointer = Some(seat.get_pointer(qh, ()));
+        if caps.contains(wl_seat::Capability::Keyboard) && c.keyboard.is_none() {
+            c.keyboard = Some(seat.get_keyboard(qh, ()));
+        }
+        if caps.contains(wl_seat::Capability::Pointer) && c.pointer.is_none() {
+            c.pointer = Some(seat.get_pointer(qh, ()));
+        }
+    }
+});
+dispatch_event!(ModalStashClient, WlKeyboard, |c, _, ev, _| {
+    if let wl_keyboard::Event::Enter { surface, .. } = ev {
+        c.keyboard_enters.push(surface.id());
+    }
+});
+dispatch_event!(ModalStashClient, XdgToplevel, |c, top, ev, _| {
+    if let xdg_toplevel::Event::Configure { states, .. } = ev {
+        let activated = (xdg_toplevel::State::Activated as u32).to_ne_bytes();
+        if states.as_chunks::<4>().0.contains(&activated) {
+            c.activated_toplevels.push(top.id());
+        }
     }
 });
 dispatch_event!(ModalStashClient, WlPointer, |c, _, ev, _| match ev {
@@ -80,7 +104,6 @@ wayland_client::delegate_noop!(ModalStashClient: ignore WlSurface);
 wayland_client::delegate_noop!(ModalStashClient: ignore WlShm);
 wayland_client::delegate_noop!(ModalStashClient: ignore WlShmPool);
 wayland_client::delegate_noop!(ModalStashClient: ignore WlBuffer);
-wayland_client::delegate_noop!(ModalStashClient: ignore XdgToplevel);
 wayland_client::delegate_noop!(ModalStashClient: ignore XdgWmDialogV1);
 wayland_client::delegate_noop!(ModalStashClient: ignore XdgDialogV1);
 
@@ -161,7 +184,7 @@ impl ModalHarness {
         &mut self,
         parent: &ModalWindow,
         output: Option<OutputId>,
-    ) -> (WindowId, XdgDialogV1) {
+    ) -> (ModalWindow, WindowId, XdgDialogV1) {
         let (win, id) = self.map_window((360, 240));
         if let Some(out) = output {
             self.state.dispatch(Action::MoveWindowToOutput {
@@ -185,7 +208,77 @@ impl ModalHarness {
         win.top.set_parent(Some(&parent.top));
         role.set_modal();
         self.pump();
-        (id, role)
+        (win, id, role)
+    }
+
+    fn clear_focus_events(&mut self) {
+        self.client.data.keyboard_enters.clear();
+        self.client.data.activated_toplevels.clear();
+    }
+
+    fn assert_modal_restored_on_output(
+        &self,
+        modal_win: &ModalWindow,
+        modal_id: WindowId,
+        output: OutputId,
+    ) {
+        assert!(!self.state.core.is_window_stashed(modal_id));
+        assert_eq!(self.state.core.focused_output(), output);
+        assert_eq!(self.state.core.focused_window(), Some(modal_id));
+        assert!(
+            !self
+                .client
+                .data
+                .keyboard_enters
+                .contains(&self.parent_win.surface.id())
+        );
+        assert!(
+            !self
+                .client
+                .data
+                .activated_toplevels
+                .contains(&self.parent_win.top.id())
+        );
+        assert!(
+            self.client
+                .data
+                .keyboard_enters
+                .contains(&modal_win.surface.id())
+        );
+    }
+
+    fn setup_second_output_modal(&mut self) -> (OutputId, OutputId, Rect, ModalWindow, WindowId) {
+        let out1 = self.state.primary_output().expect("out1").id;
+        let out2 = self.state.add_output(OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            x: 1600,
+            ..self.state.primary_output_info().expect("summary").clone()
+        });
+        self.state.dispatch(Action::SwitchWorkspaceOnOutput {
+            output: out2,
+            workspace: 2,
+        });
+        self.state.dispatch(Action::MoveWindowToOutput {
+            window: self.parent_id,
+            output: out2,
+        });
+        let parent_rect = Rect::new(1720.0, 100.0, 900.0, 620.0);
+        self.state.dispatch(Action::SetFloatingRect {
+            id: self.parent_id,
+            rect: parent_rect,
+        });
+        let parent_win = self.parent_win.clone();
+        let (late_win, late_id, _late_role) = self.make_pre_stashed_modal(&parent_win, Some(out2));
+        self.state.dispatch(Action::FocusWindow {
+            id: self.unrelated_id,
+        });
+        self.pump();
+        settle(&mut self.state);
+        assert_eq!(self.state.core.focused_output(), out1);
+        assert_eq!(self.state.core.active_workspace_on(out1), 1);
+        assert_eq!(self.state.core.active_workspace_on(out2), 2);
+        assert!(self.state.core.is_window_stashed(late_id));
+        (out1, out2, parent_rect, late_win, late_id)
     }
 
     fn click(&mut self, pos: (f64, f64), time: u32) {
@@ -329,7 +422,7 @@ fn native_and_nested_modals_stash_restore_stack_block_clicks_and_cancel() {
 fn pre_stashed_dialog_becoming_modal_restores_on_parent_activation() {
     let mut h = ModalHarness::new("kylver-late-modal-stash-e2e");
     let parent_win = h.parent_win.clone();
-    let (late_id, late_role) = h.make_pre_stashed_modal(&parent_win, None);
+    let (_late_win, late_id, late_role) = h.make_pre_stashed_modal(&parent_win, None);
     assert!(h.state.core.is_window_stashed(late_id));
     assert_eq!(h.state.topmost_modal_descendant(h.parent_id), Some(late_id));
 
@@ -391,35 +484,7 @@ fn pre_stashed_dialog_becoming_modal_restores_on_parent_activation() {
 #[test]
 fn multi_output_ssd_modal_restore_keeps_group_on_parent_output() {
     let mut h = ModalHarness::new("kylver-multi-output-ssd-modal-stash");
-    let out1 = h.state.primary_output().expect("out1").id;
-    let out2 = h.state.add_output(OutputSummary {
-        name: "HDMI-A-1".to_owned(),
-        x: 1600,
-        ..h.state.primary_output_info().expect("summary").clone()
-    });
-    h.state.dispatch(Action::SwitchWorkspaceOnOutput {
-        output: out2,
-        workspace: 2,
-    });
-    h.state.dispatch(Action::MoveWindowToOutput {
-        window: h.parent_id,
-        output: out2,
-    });
-    let parent_rect = Rect::new(1720.0, 100.0, 900.0, 620.0);
-    h.state.dispatch(Action::SetFloatingRect {
-        id: h.parent_id,
-        rect: parent_rect,
-    });
-    let parent_win = h.parent_win.clone();
-    let (late_id, _late_role) = h.make_pre_stashed_modal(&parent_win, Some(out2));
-
-    h.state.dispatch(Action::FocusWindow { id: h.unrelated_id });
-    h.pump();
-    settle(&mut h.state);
-    assert_eq!(h.state.core.focused_output(), out1);
-    assert_eq!(h.state.core.active_workspace_on(out1), 1);
-    assert_eq!(h.state.core.active_workspace_on(out2), 2);
-    assert!(h.state.core.is_window_stashed(late_id));
+    let (out1, out2, parent_rect, late_win, late_id) = h.setup_second_output_modal();
 
     let crate::ssd_input::SsdPointerOutcome::HandledAction {
         window_id,
@@ -438,12 +503,11 @@ fn multi_output_ssd_modal_restore_keeps_group_on_parent_output() {
     assert_eq!(window_id, late_id);
     assert!(!close_window);
 
+    h.clear_focus_events();
     h.state
         .apply_ssd_chrome_action(window_id, close_window, action);
     h.pump();
-    assert!(!h.state.core.is_window_stashed(late_id));
-    assert_eq!(h.state.core.focused_output(), out2);
-    assert_eq!(h.state.core.focused_window(), Some(late_id));
+    h.assert_modal_restored_on_output(&late_win, late_id, out2);
     assert_eq!(
         h.state.core.window(late_id).expect("late").workspace_key(),
         kylver_core::WorkspaceKey::new(out2, 2)
@@ -461,10 +525,38 @@ fn multi_output_ssd_modal_restore_keeps_group_on_parent_output() {
 }
 
 #[test]
+fn multi_output_parent_click_restores_modal_without_focusing_parent() {
+    let mut h = ModalHarness::new("kylver-multi-output-click-modal-stash");
+    let parent_win = h.parent_win.clone();
+    let (_out1, out2, parent_rect, late_win, late_id) = h.setup_second_output_modal();
+
+    h.clear_focus_events();
+    h.client.data.button_presses.clear();
+    h.click(
+        (parent_rect.x as f64 + 60.0, parent_rect.y as f64 + 60.0),
+        80,
+    );
+    h.assert_modal_restored_on_output(&late_win, late_id, out2);
+    assert!(!h.pressed(&parent_win));
+}
+
+#[test]
+fn multi_output_redirect_focus_to_modal_skips_parent_focus() {
+    let mut h = ModalHarness::new("kylver-multi-output-redirect-modal-stash");
+    let (_out1, out2, _parent_rect, late_win, late_id) = h.setup_second_output_modal();
+
+    h.clear_focus_events();
+    h.state
+        .redirect_focus_to_modal(late_id, smithay::utils::SERIAL_COUNTER.next_serial());
+    h.pump();
+    h.assert_modal_restored_on_output(&late_win, late_id, out2);
+}
+
+#[test]
 fn non_focus_window_activation_restores_pre_stashed_modal() {
     let mut h = ModalHarness::new("kylver-non-focus-modal-stash-e2e");
     let parent_win = h.parent_win.clone();
-    let (late_id, late_role) = h.make_pre_stashed_modal(&parent_win, None);
+    let (_late_win, late_id, late_role) = h.make_pre_stashed_modal(&parent_win, None);
 
     h.state.dispatch(Action::FocusWindow { id: h.unrelated_id });
     h.pump();

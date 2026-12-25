@@ -624,8 +624,7 @@ fn modal_redirect_outcome(
     zone: SsdHitZone,
 ) -> Option<SsdPointerOutcome> {
     let modal_id = state.topmost_modal_descendant(window_id)?;
-    let restore = state.core.is_window_stashed(modal_id) && state.core.is_window_visible(window_id);
-    if !restore {
+    if !state.should_restore_stashed_modal(window_id, modal_id) {
         return Some(focus_outcome(modal_id, zone));
     }
     let target_workspace = state
