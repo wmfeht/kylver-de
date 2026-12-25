@@ -194,6 +194,9 @@ pub(super) fn inspect_default_output_detail(raw: &str) -> Option<DefaultOutputIn
 }
 
 fn observed_props(props: &[Value]) -> Option<(bool, f64)> {
+    if !props.iter().all(Value::is_object) {
+        return None;
+    }
     let mute_props = unique(props.iter().filter(|prop| prop.get("mute").is_some()))?;
     let muted = mute_props["mute"].as_bool()?;
     let volume_props = unique(
@@ -489,6 +492,9 @@ fn channel_volume(channels: &[Value]) -> Option<f64> {
     }
     let sum: f64 = vals.iter().sum();
     let avg_cubic = sum / (vals.len() as f64);
+    if !avg_cubic.is_finite() {
+        return None;
+    }
     Some(clamp_volume(avg_cubic.cbrt()))
 }
 

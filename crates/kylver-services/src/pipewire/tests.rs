@@ -614,6 +614,11 @@ fn inspect_default_output_detail_rejects_missing_or_invalid_props() {
         json!([{"mute":false,"channelVolumes":[]}]),
         json!([{"mute":false,"channelVolumes":null,"volume":1.0}]),
         json!([{"mute":false,"volume":-0.1}]),
+        json!([{"mute":false,"volume":1.0},null]),
+        json!([{"mute":false,"volume":1.0},"bad"]),
+        json!([{"mute":false,"volume":1.0},1]),
+        json!([{"mute":false,"volume":1.0},[]]),
+        json!([{"mute":false,"channelVolumes":[1e308,1e308]}]),
     ];
     for props in cases {
         let raw = json!([
