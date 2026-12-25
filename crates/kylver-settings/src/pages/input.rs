@@ -20,7 +20,8 @@ use crate::controls::{
     segmented_toggles, segmented_toggles_owned, switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+use crate::state::{SettingsPage, SettingsState};
 
 mod keyboard;
 use keyboard::keyboard_section;
@@ -315,6 +316,158 @@ fn input_choice<T: Copy + Eq + 'static>(
     )
 }
 
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    push_touchpad_tap_drag_hits(state, query, &mut hits);
+    push_other_input_hits(state, query, &mut hits);
+    hits
+}
+
+fn push_touchpad_tap_drag_hits(
+    state: &SettingsState,
+    query: &SearchQuery,
+    hits: &mut Vec<SearchResult>,
+) {
+    let device_match = touchpad_dynamic_matches(state, query);
+    let tp = &state.input_config.config.touchpad;
+    if device_match || TOUCHPAD_TAP_META.matches(query) {
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: TOUCHPAD_TAP_META.id.to_owned(),
+            page: SettingsPage::Input,
+            destination: "Input \u{00B7} Touchpad".into(),
+            title: TOUCHPAD_TAP_META.label.to_owned(),
+            current_value: on_off(tp.tap).to_owned(),
+            scroll_key: "settings-row-input-touchpad-tap".to_owned(),
+            focus_key: "settings-switch-input-touchpad-tap".to_owned(),
+        }));
+    }
+    if device_match || TOUCHPAD_DRAG_META.matches(query) {
+        let value = if tp.tap {
+            on_off(tp.tap_and_drag)
+        } else {
+            "Off (Blocked)"
+        };
+        hits.push(
+            SearchResult::from_spec(HitSpec {
+                id: "input-touchpad-tap-and-drag".to_owned(),
+                page: SettingsPage::Input,
+                destination: "Input \u{00B7} Touchpad".into(),
+                title: TOUCHPAD_DRAG_META.label.to_owned(),
+                current_value: value.to_owned(),
+                scroll_key: "settings-row-input-touchpad-tap-and-drag".to_owned(),
+                focus_key: "settings-switch-input-touchpad-tap-and-drag".to_owned(),
+            })
+            .with_parent(ParentDependency {
+                label: "Tap-to-Click",
+                satisfied: tp.tap,
+                state_label: on_off(tp.tap).into(),
+                reason: "Turn on Tap-to-Click to enable Tap-and-Drag.".into(),
+                scroll_key: "settings-row-input-touchpad-tap".to_owned(),
+                focus_key: "settings-switch-input-touchpad-tap".to_owned(),
+            }),
+        );
+    }
+}
+
+fn input_hit(meta: SearchMeta, dest: &'static str, value: String, focus: &str) -> SearchResult {
+    SearchResult::from_spec(HitSpec {
+        id: meta.id.to_owned(),
+        page: SettingsPage::Input,
+        destination: dest.into(),
+        title: meta.label.to_owned(),
+        current_value: value,
+        scroll_key: format!("settings-row-{}", meta.id),
+        focus_key: focus.to_owned(),
+    })
+}
+
+fn cursor_size_focus_key(size_px: u32) -> String {
+    let idx = CURSOR_SIZE_STOPS
+        .iter()
+        .position(|&s| s == size_px)
+        .unwrap_or(0);
+    format!("input-cursor-size-{idx}")
+}
+
+fn push_cursor_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    let cur = &state.input_config.config.cursor;
+    if cursor_dynamic_matches(state, query) || CURSOR_THEME_META.matches(query) {
+        let theme = cur
+            .theme
+            .clone()
+            .unwrap_or_else(|| "System Default".to_owned());
+        hits.push(input_hit(
+            CURSOR_THEME_META,
+            "Input \u{00B7} Cursor",
+            theme,
+            "settings-choice-input-cursor-theme-toggle",
+        ));
+    }
+    if CURSOR_SIZE_META.matches(query) {
+        let current_size = cur.size.unwrap_or(DEFAULT_CURSOR_SIZE);
+        hits.push(input_hit(
+            CURSOR_SIZE_META,
+            "Input \u{00B7} Cursor",
+            format!("{current_size} px"),
+            &cursor_size_focus_key(current_size),
+        ));
+    }
+}
+
+fn push_other_input_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    let mouse_dev = mouse_dynamic_matches(state, query);
+    let tp_dev = touchpad_dynamic_matches(state, query);
+    let ptr = &state.input_config.config.pointer;
+    let tp = &state.input_config.config.touchpad;
+    let candidates = [
+        (
+            mouse_dev,
+            MOUSE_SPEED_META,
+            "Input \u{00B7} Mouse",
+            format!("{:.2}", ptr.accel_speed),
+            "input-mouse-accel-speed-slider",
+        ),
+        (
+            mouse_dev,
+            MOUSE_NATURAL_META,
+            "Input \u{00B7} Mouse",
+            on_off(ptr.natural_scroll).to_owned(),
+            "settings-switch-input-mouse-natural-scroll",
+        ),
+        (
+            tp_dev,
+            TOUCHPAD_NATURAL_META,
+            "Input \u{00B7} Touchpad",
+            on_off(tp.natural_scroll).to_owned(),
+            "settings-switch-input-touchpad-natural-scroll",
+        ),
+        (
+            tp_dev,
+            TOUCHPAD_DWT_META,
+            "Input \u{00B7} Touchpad",
+            on_off(tp.dwt).to_owned(),
+            "settings-switch-input-touchpad-dwt",
+        ),
+        (
+            tp_dev,
+            TOUCHPAD_SPEED_META,
+            "Input \u{00B7} Touchpad",
+            format!("{:.2}", tp.accel_speed),
+            "input-touchpad-accel-speed-slider",
+        ),
+    ];
+    for (extra, meta, dest, value, focus) in candidates {
+        if extra || meta.matches(query) {
+            hits.push(input_hit(meta, dest, value, focus));
+        }
+    }
+    push_cursor_hits(state, query, hits);
+}
+
 fn mouse_section(state: &SettingsState, query: &SearchQuery) -> Option<El> {
     let device_match = !query.is_empty() && mouse_dynamic_matches(state, query);
     let look = &state.look;
@@ -403,9 +556,12 @@ const TOUCHPAD_METAS: &[SearchMeta] = &[
 
 fn touchpad_section(state: &SettingsState, query: &SearchQuery) -> Option<El> {
     let device_match = !query.is_empty() && touchpad_dynamic_matches(state, query);
+    let drag_matches = device_match || TOUCHPAD_DRAG_META.matches(query);
     let rows = TOUCHPAD_METAS
         .iter()
-        .filter(|meta| device_match || meta.matches(query))
+        .filter(|meta| {
+            device_match || meta.matches(query) || (meta.id == TOUCHPAD_TAP_META.id && drag_matches)
+        })
         .map(|meta| Some(build_touchpad_row(state, meta.id)))
         .collect();
     group_card(&state.look, rows)
@@ -455,16 +611,17 @@ fn tap_drag(state: &SettingsState) -> El {
     let look = &state.look;
     let tp = &state.input_config.config.touchpad;
     let disabled = !tp.tap;
+    let description = if disabled {
+        "Requires Tap-to-Click to be turned on. Double-tap and hold to drag windows, sliders, or selections."
+    } else {
+        "Double-tap and hold to drag windows, sliders, or selections."
+    };
     switch_row(
         look,
-        RowSpec::new(
-            "input-touchpad-tap-and-drag",
-            "Tap-and-Drag",
-            "Double-tap and hold to drag windows, sliders, or selections.",
-        )
-        .indented()
-        .disabled(disabled)
-        .overridden(tp.tap && !tp.tap_and_drag),
+        RowSpec::new("input-touchpad-tap-and-drag", "Tap-and-Drag", description)
+            .indented()
+            .disabled(disabled)
+            .overridden(tp.tap && !tp.tap_and_drag),
         tp.tap && tp.tap_and_drag,
         |s, enabled, _| {
             s.update_input_config(|cfg| cfg.touchpad.tap_and_drag = enabled);

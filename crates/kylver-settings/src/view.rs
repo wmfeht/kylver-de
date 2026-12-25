@@ -8,11 +8,13 @@ use rune::{Color, Cursor, Cx, DragAutoScroll, El, ScrollSpec, TextStyle, Tx, col
 
 use crate::controls::{
     BadgeTone, SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET, action_button, badge_pill, body_font,
-    danger_action_button, mono_font, page_title_font, panel_border, row_desc_font, row_title_font,
-    scaled_font, search_field, section_heading_font, settings_bar_look,
+    danger_action_button, global_search_field, mono_font, page_title_font, panel_border,
+    row_desc_font, row_title_font, scaled_font, section_heading_font, settings_bar_look,
 };
 use crate::host::ConfigFileKind;
 use crate::pages;
+use crate::search::SearchQuery;
+use crate::search_results;
 use crate::state::{NAV_GROUPS, NavEntry, SettingsPage, SettingsState};
 
 const RAIL_WIDTH: f32 = 250.0;
@@ -161,15 +163,11 @@ fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
     )
     .grow(1.0);
 
-    let search = col().w_full().px(look.space.lg).pb(2.0).child(search_field(
-        state,
-        look,
-        "settings-search",
-        "Search all settings",
-        |s| &s.search_query,
-        |s| &mut s.search_query,
-        None,
-    ));
+    let search = col()
+        .w_full()
+        .px(look.space.lg)
+        .pb(2.0)
+        .child(global_search_field(state, look));
 
     col()
         .key("settings-rail")
@@ -234,6 +232,7 @@ fn nav_button(state: &SettingsState, look: &KylverLook, entry: &NavEntry, search
         .cursor(Cursor::Pointer)
         .press_on_return()
         .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
+            s.clear_search_return();
             s.navigate_to(page);
             s.flush_pending_page_scroll(tx);
             s.flush_pending_rail_scroll(tx);
@@ -271,12 +270,10 @@ fn nav_labels(look: &KylverLook, entry: &NavEntry, title_color: Color, sub_color
         )
 }
 
-fn page_header(state: &SettingsState, look: &KylverLook, is_compact: bool) -> El {
+fn close_button(look: &KylverLook) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-
-    let close_btn = el()
-        .key("settings-close")
+    el().key("settings-close")
         .role("button")
         .label("Close settings")
         .size(28.0, 28.0)
@@ -290,8 +287,50 @@ fn page_header(state: &SettingsState, look: &KylverLook, is_compact: bool) -> El
         .cursor(Cursor::Pointer)
         .press_on_return()
         .on_press(|s: &mut SettingsState, tx: &mut Tx| s.close(tx))
-        .child(look.icon_el(IconName::Close, 18.0, kit.alpha(c.icon_accent, 0.65)));
+        .child(look.icon_el(IconName::Close, 18.0, kit.alpha(c.icon_accent, 0.65)))
+}
 
+fn search_back_button(look: &KylverLook) -> El {
+    action_button(
+        look,
+        "settings-search-back".to_owned(),
+        "Back to search",
+        Some(IconName::ChevronLeft),
+        false,
+        false,
+        |s: &mut SettingsState, tx: &mut Tx| {
+            let _ = s.return_to_search(tx);
+        },
+    )
+}
+
+fn rail_toggle_button(state: &SettingsState, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let (icon, label) = if state.nav.rail.collapsed {
+        (IconName::Menu, "Show sidebar")
+    } else {
+        (IconName::ChevronLeft, "Hide sidebar")
+    };
+    el().key("settings-rail-toggle")
+        .role("button")
+        .label(label)
+        .checked(!state.nav.rail.collapsed)
+        .size(28.0, 28.0)
+        .center()
+        .radius(kit.radius.sm)
+        .fill(Color::TRANSPARENT)
+        .hover(c.hover)
+        .press(c.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press(|s: &mut SettingsState| s.toggle_rail())
+        .child(look.icon_el(icon, 18.0, kit.alpha(c.icon_accent, 0.85)))
+}
+
+fn page_header(state: &SettingsState, look: &KylverLook, is_compact: bool) -> El {
     let mut header = row()
         .w_full()
         .min_w(0.0)
@@ -303,42 +342,23 @@ fn page_header(state: &SettingsState, look: &KylverLook, is_compact: bool) -> El
         .border_sides([0.0, 0.0, 1.0, 0.0], panel_border(look));
 
     if is_compact {
-        let (icon, label) = if state.nav.rail.collapsed {
-            (IconName::Menu, "Show sidebar")
-        } else {
-            (IconName::ChevronLeft, "Hide sidebar")
-        };
-        let toggle_btn = el()
-            .key("settings-rail-toggle")
-            .role("button")
-            .label(label)
-            .checked(!state.nav.rail.collapsed)
-            .size(28.0, 28.0)
-            .center()
-            .radius(kit.radius.sm)
-            .fill(Color::TRANSPARENT)
-            .hover(c.hover)
-            .press(c.pressed)
-            .focusable(true)
-            .focus_ring(2.0, -2.0, c.border_focus)
-            .cursor(Cursor::Pointer)
-            .press_on_return()
-            .on_press(|s: &mut SettingsState| s.toggle_rail())
-            .child(look.icon_el(icon, 18.0, kit.alpha(c.icon_accent, 0.85)));
-        header = header.child(toggle_btn);
+        header = header.child(rail_toggle_button(state, look));
+    }
+    if state.search_return().is_some() {
+        header = header.child(search_back_button(look));
     }
 
     header
         .child(
             text(state.page.title().to_owned())
                 .font(page_title_font(look))
-                .color(c.text_base)
+                .color(look.kit.c.text_base)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(close_btn)
+        .child(close_button(look))
 }
 
 fn page_content(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
@@ -527,6 +547,8 @@ fn config_error_actions(
 
 fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>, compact_pad: bool) -> El {
     let banners = build_banners(state, look);
+    let query = SearchQuery::parse(&state.search_query.text);
+    let results = search_results::results_panel(state, look, &query);
     let mut body = col()
         .key(format!("settings-page-body-{}", state.page.key()))
         .w_full()
@@ -534,7 +556,8 @@ fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>, compact
         .px(if compact_pad { 20.0 } else { 32.0 })
         .pt(24.0)
         .pb(40.0)
-        .children(banners);
+        .children(banners)
+        .children(results);
     if content.is_empty() {
         body = body.child(empty_search_state(state, look));
     } else {
@@ -609,6 +632,7 @@ fn empty_search_page_link(look: &KylverLook, target: SettingsPage) -> El {
         .cursor(Cursor::Pointer)
         .press_on_return()
         .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
+            s.clear_search_return();
             s.navigate_to(target);
             s.flush_pending_page_scroll(tx);
             s.flush_pending_rail_scroll(tx);
@@ -636,6 +660,7 @@ fn build_main_column(
             if show_rail {
                 s.flush_pending_rail_scroll(tx);
             }
+            s.flush_pending_focus(tx);
             tx.live_only();
         },
     );

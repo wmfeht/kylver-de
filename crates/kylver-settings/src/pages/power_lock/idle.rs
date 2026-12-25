@@ -73,6 +73,45 @@ fn suspend_battery_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     state.power_lock.power.battery.is_present && SUSPEND_BATTERY_ONLY_META.matches(query)
 }
 
+pub(super) fn search_hits(
+    state: &SettingsState,
+    query: &SearchQuery,
+) -> Vec<crate::search_results::SearchResult> {
+    use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+    use crate::state::SettingsPage;
+
+    let mut hits = Vec::new();
+    let idle = &state.shell_config.idle;
+    if suspend_battery_matches(state, query) {
+        let enabled = idle.suspend_secs > 0;
+        let value = if enabled {
+            on_off(idle.suspend_on_battery_only)
+        } else {
+            "Off (Auto-suspend off)"
+        };
+        hits.push(
+            SearchResult::from_spec(HitSpec {
+                id: SUSPEND_BATTERY_ONLY_META.id.to_owned(),
+                page: SettingsPage::PowerLock,
+                destination: "Power & Lock \u{00B7} Idle".into(),
+                title: SUSPEND_BATTERY_ONLY_META.label.to_owned(),
+                current_value: value.to_owned(),
+                scroll_key: "settings-row-power-idle-suspend-battery-only".to_owned(),
+                focus_key: "settings-switch-power-idle-suspend-battery-only".to_owned(),
+            })
+            .with_parent(ParentDependency {
+                label: "Auto-suspend",
+                satisfied: enabled,
+                state_label: on_off(enabled).into(),
+                reason: "Set Auto-suspend timeout above 0 to limit suspend to battery.".into(),
+                scroll_key: "settings-row-power-idle-suspend-secs".to_owned(),
+                focus_key: "power-idle-suspend-secs-slider".to_owned(),
+            }),
+        );
+    }
+    hits
+}
+
 pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     IDLE_METAS.iter().any(|meta| meta.matches(query))
         || suspend_battery_matches(state, query)
@@ -368,8 +407,9 @@ fn timeout_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Optio
             .row(state),
         ));
     }
-    let show_suspend = SUSPEND_META.matches(query);
     let show_suspend_battery = suspend_battery_matches(state, query);
+    let show_suspend =
+        SUSPEND_META.matches(query) || (show_suspend_battery && idle.suspend_secs == 0);
     if show_suspend || show_suspend_battery {
         suspend_rows(state, show_suspend, show_suspend_battery, rows);
     }
@@ -397,12 +437,17 @@ fn suspend_rows(
         ));
     }
     if show_suspend_battery {
+        let disabled = idle.suspend_secs == 0;
+        let mut spec = SUSPEND_BATTERY_ONLY_META
+            .row_spec()
+            .indented()
+            .disabled(disabled);
+        if disabled {
+            spec.description = "Requires Auto-suspend timeout above 0.";
+        }
         rows.push(Some(switch_row(
             look,
-            SUSPEND_BATTERY_ONLY_META
-                .row_spec()
-                .indented()
-                .disabled(idle.suspend_secs == 0),
+            spec,
             idle.suspend_on_battery_only,
             |s, on, _| s.set_suspend_on_battery_only(on),
         )));

@@ -15,6 +15,7 @@ pub mod pages;
 mod pointer;
 pub mod schema_form;
 pub mod search;
+pub mod search_results;
 pub mod state;
 pub mod view;
 pub mod watcher;

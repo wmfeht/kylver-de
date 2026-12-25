@@ -27,6 +27,7 @@ pub use choices::{
     ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, SegmentChoice, choice_menu,
     segmented_toggles, segmented_toggles_owned,
 };
+pub use fields::global_search_field;
 pub use fonts::{
     body_font, compact_font, mono_font, page_title_font, row_desc_font, row_title_font,
     scaled_font, section_heading_font, small_medium_font,

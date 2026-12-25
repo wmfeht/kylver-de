@@ -546,4 +546,79 @@ impl SettingsState {
         );
         true
     }
+
+    #[must_use]
+    pub fn search_return(&self) -> Option<&crate::search_results::SearchReturnState> {
+        self.nav.search_return.as_ref()
+    }
+
+    pub fn clear_search_return(&mut self) {
+        self.nav.search_return = None;
+    }
+
+    pub(crate) fn is_row_revealed(&self, key: &str) -> bool {
+        self.nav.revealed_row_key.as_deref() == Some(key)
+    }
+
+    pub(crate) fn flush_pending_focus(&mut self, tx: &mut Tx) -> bool {
+        let Some(focus_key) = self.nav.pending_focus_target.take() else {
+            return false;
+        };
+        tx.focus_when_shown(focus_key, true);
+        true
+    }
+
+    pub fn open_search_result(
+        &mut self,
+        target: crate::search_results::SearchResultTarget,
+        tx: &mut Tx,
+    ) {
+        let query = self.search_query.text.clone();
+        let origin_page = self.page;
+        let return_focus = Some(format!("settings-search-result-{}", target.id));
+        self.nav.search_return =
+            (!query.trim().is_empty()).then_some(crate::search_results::SearchReturnState {
+                page: origin_page,
+                query,
+                focus_key: return_focus,
+            });
+        self.search_query.clear();
+        self.navigate_to(target.page);
+        self.nav.rail.pending_scroll = true;
+        self.nav.page_scroll.pending_offset = None;
+        self.nav.page_scroll.mark_awaiting_sync();
+        if let Some(conn) = target.connector.as_deref()
+            && self.displays.outputs.iter().any(|o| o.name == conn)
+        {
+            self.select_display(conn);
+        }
+        if let Some(ext_id) = target.extension_id.as_deref() {
+            self.select_extension(ext_id);
+        }
+        if let Some(layout_id) = target.layout_id.as_deref() {
+            self.select_layout_plugin(layout_id);
+        }
+        self.nav.revealed_row_key = Some(target.scroll_key.clone());
+        self.pending_scroll_target = Some(target.scroll_key);
+        self.nav.pending_focus_target = (!target.focus_key.is_empty()).then_some(target.focus_key);
+        self.flush_pending_page_scroll(tx);
+        self.flush_pending_rail_scroll(tx);
+        self.flush_pending_focus(tx);
+    }
+
+    pub fn return_to_search(&mut self, tx: &mut Tx) -> bool {
+        let Some(ret) = self.nav.search_return.take() else {
+            return false;
+        };
+        self.search_query.replace_text(ret.query);
+        self.navigate_to(ret.page);
+        self.nav.rail.pending_scroll = true;
+        let focus = ret
+            .focus_key
+            .unwrap_or_else(|| "settings-search".to_owned());
+        self.nav.pending_focus_target = Some(focus);
+        self.flush_pending_rail_scroll(tx);
+        self.flush_pending_focus(tx);
+        true
+    }
 }

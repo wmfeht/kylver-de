@@ -19,7 +19,8 @@ use crate::controls::{
     option_row, row_desc_font, section_heading, segmented_toggles, switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, SearchResult};
+use crate::state::{SettingsPage, SettingsState};
 
 /// Searchable keywords for global settings search across the Audio page.
 pub const SEARCH_KEYWORDS: &str = "audio sound volume mute unmute speaker headphones output sink microphone mic input source gain meter level dbfs pipewire wireplumber mixer stream streams playback recording test chime notification notifications system bell visual both off";
@@ -98,6 +99,77 @@ const SYSTEM_BELL_OPTIONS: &[(&str, SystemBellMode)] = &[
     ("Both", SystemBellMode::Both),
     ("Off", SystemBellMode::Off),
 ];
+
+fn audio_unavailable_hit(query: &SearchQuery) -> Vec<SearchResult> {
+    if !UNAVAILABLE_META.matches(query) {
+        return Vec::new();
+    }
+    vec![
+        SearchResult::from_spec(HitSpec {
+            id: UNAVAILABLE_META.id.to_owned(),
+            page: SettingsPage::Audio,
+            destination: "Audio".into(),
+            title: UNAVAILABLE_META.label.to_owned(),
+            current_value: "Unavailable".to_owned(),
+            scroll_key: "settings-row-audio-pipewire-unavailable".to_owned(),
+            focus_key: "audio-retry-btn".to_owned(),
+        })
+        .with_unavailable(UNAVAILABLE_META.description),
+    ]
+}
+
+fn test_sound_hit(state: &SettingsState) -> SearchResult {
+    let has_sinks = !state.audio.sinks.is_empty();
+    let (value, focus_key) = if has_sinks {
+        ("Action", "audio-test-sound-btn".to_owned())
+    } else {
+        ("No Output", String::new())
+    };
+    let mut item = SearchResult::from_spec(HitSpec {
+        id: TEST_SOUND_META.id.to_owned(),
+        page: SettingsPage::Audio,
+        destination: "Audio \u{00B7} Output".into(),
+        title: TEST_SOUND_META.label.to_owned(),
+        current_value: value.to_owned(),
+        scroll_key: format!("settings-row-{}", TEST_SOUND_META.id),
+        focus_key,
+    });
+    if !has_sinks {
+        item = item.with_unavailable("Connect or enable an output device to play a test sound.");
+    }
+    item
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    if !state.audio.available {
+        return audio_unavailable_hit(query);
+    }
+    let mut hits = Vec::new();
+    if MIC_METER_META.matches(query) {
+        let value = if state.audio.mic_peak.active {
+            "Active"
+        } else {
+            "Idle"
+        };
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: MIC_METER_META.id.to_owned(),
+            page: SettingsPage::Audio,
+            destination: "Audio \u{00B7} Input".into(),
+            title: MIC_METER_META.label.to_owned(),
+            current_value: value.to_owned(),
+            scroll_key: format!("settings-row-{}", MIC_METER_META.id),
+            focus_key: String::new(),
+        }));
+    }
+    if TEST_SOUND_META.matches(query) {
+        hits.push(test_sound_hit(state));
+    }
+    hits
+}
 
 /// Returns `true` if `needle` (already lowercased) matches any setting, audio device, stream, or
 /// active microphone recorder on this page.
@@ -1393,5 +1465,29 @@ mod tests {
             "expected PipeWire-unavailable Audio render with >20 instances, got {}",
             unavailable_meta.instance_count
         );
+    }
+
+    #[test]
+    fn test_sound_hit_clears_focus_when_no_output_sinks() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Audio);
+        state.audio.available = true;
+        assert!(!state.audio.sinks.is_empty());
+
+        let with_sink = search_hits(&state, &SearchQuery::parse("test sound"))
+            .into_iter()
+            .find(|r| r.id == TEST_SOUND_META.id)
+            .expect("missing test sound hit with sink");
+        assert_eq!(with_sink.focus_key, "audio-test-sound-btn");
+        assert!(with_sink.unavailable.is_none());
+
+        state.audio.sinks.clear();
+        let no_sink = search_hits(&state, &SearchQuery::parse("test sound"))
+            .into_iter()
+            .find(|r| r.id == TEST_SOUND_META.id)
+            .expect("missing test sound hit without sink");
+        assert!(no_sink.focus_key.is_empty());
+        assert_eq!(no_sink.current_value, "No Output");
+        assert!(no_sink.unavailable.is_some());
     }
 }

@@ -22,6 +22,7 @@ use crate::controls::{
 };
 use crate::host::NightLightSettings;
 use crate::search::{SearchMeta, SearchQuery};
+use crate::search_results::SearchResult;
 use crate::state::{DisplayRevertPending, SettingsState};
 
 mod arrangement;
@@ -106,6 +107,20 @@ fn matches_any_meta(state: &SettingsState, query: &SearchQuery) -> bool {
         return true;
     }
     selected.is_some_and(|sel| selected_section_matches(state, sel, query))
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let selected = selected_display(state);
+    let mut hits = Vec::new();
+    if let Some(sel) = selected {
+        hits.extend(hdr::search_hits(state, sel, query));
+    }
+    hits.extend(lighting::search_hits(state, selected, query));
+    hits
 }
 
 #[must_use]

@@ -16,7 +16,10 @@ use crate::controls::{
     switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::{BluetoothAdapterPendingOp, BluetoothDevicePendingOp, SettingsState};
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+use crate::state::{
+    BluetoothAdapterPendingOp, BluetoothDevicePendingOp, SettingsPage, SettingsState,
+};
 
 /// Searchable keywords for global settings search across the Bluetooth page.
 pub const SEARCH_KEYWORDS: &str = "bluetooth bt bluez adapter powered discoverable scan discovery paired nearby devices connect disconnect pair trust trusted remove headset headphones audio speaker keyboard mouse battery rssi signal";
@@ -330,6 +333,103 @@ fn unavailable_view(service_available: bool, look: &KylverLook) -> Vec<El> {
     out
 }
 
+fn bt_hit(meta: SearchMeta, value: String, focus: String) -> SearchResult {
+    SearchResult::from_spec(HitSpec {
+        id: meta.id.to_owned(),
+        page: SettingsPage::Bluetooth,
+        destination: "Bluetooth".into(),
+        title: meta.label.to_owned(),
+        current_value: value,
+        scroll_key: format!("settings-row-{}", meta.id),
+        focus_key: focus,
+    })
+}
+
+fn bt_unavailable_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    let meta = if !state.bluetooth.available {
+        UNAVAILABLE_META
+    } else {
+        NO_ADAPTER_META
+    };
+    if !meta.matches(query) {
+        return Vec::new();
+    }
+    vec![
+        SearchResult::from_spec(HitSpec {
+            id: meta.id.to_owned(),
+            page: SettingsPage::Bluetooth,
+            destination: "Bluetooth".into(),
+            title: meta.label.to_owned(),
+            current_value: "Unavailable".to_owned(),
+            scroll_key: "bluetooth-unavailable-row".to_owned(),
+            focus_key: "bluetooth-unavailable-retry".to_owned(),
+        })
+        .with_unavailable(meta.description),
+    ]
+}
+
+fn bt_adapter_hits(adapter: &BluetoothAdapter, query: &SearchQuery) -> Vec<SearchResult> {
+    let mut hits = Vec::new();
+    let power_dep = |reason: &'static str| ParentDependency {
+        label: ADAPTER_POWER_META.label,
+        satisfied: adapter.powered,
+        state_label: on_off(adapter.powered).into(),
+        reason: reason.into(),
+        scroll_key: format!("settings-row-{}", ADAPTER_POWER_META.id),
+        focus_key: format!("settings-switch-{}", ADAPTER_POWER_META.id),
+    };
+    if ADAPTER_POWER_META.matches(query) {
+        hits.push(bt_hit(
+            ADAPTER_POWER_META,
+            on_off(adapter.powered).to_owned(),
+            format!("settings-switch-{}", ADAPTER_POWER_META.id),
+        ));
+    }
+    if DISCOVERABLE_META.matches(query) {
+        let val = on_off(adapter.powered && adapter.discoverable).to_owned();
+        hits.push(
+            bt_hit(
+                DISCOVERABLE_META,
+                val,
+                format!("settings-switch-{}", DISCOVERABLE_META.id),
+            )
+            .with_parent(power_dep(
+                "Turn on Bluetooth to make this device discoverable.",
+            )),
+        );
+    }
+    if DISCOVERY_META.matches(query) {
+        let val = if adapter.powered && adapter.discovering {
+            "Scanning"
+        } else {
+            "Idle"
+        };
+        hits.push(
+            bt_hit(
+                DISCOVERY_META,
+                val.to_owned(),
+                "bluetooth-discovery-toggle".to_owned(),
+            )
+            .with_parent(power_dep("Turn on Bluetooth to scan for nearby devices.")),
+        );
+    }
+    hits
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    if !state.bluetooth.available {
+        return bt_unavailable_hits(state, query);
+    }
+    match state.bluetooth.default_adapter() {
+        Some(adapter) => bt_adapter_hits(adapter, query),
+        None => bt_unavailable_hits(state, query),
+    }
+}
+
 fn adapter_section(
     state: &SettingsState,
     adapter: &BluetoothAdapter,
@@ -337,9 +437,14 @@ fn adapter_section(
 ) -> Option<El> {
     let look = &state.look;
     let matches_adapter = adapter_matches(adapter, query);
+    let need_power = DISCOVERABLE_META.matches(query) || DISCOVERY_META.matches(query);
     let rows = ADAPTER_METAS
         .iter()
-        .filter(|meta| matches_adapter || meta.matches(query))
+        .filter(|meta| {
+            matches_adapter
+                || meta.matches(query)
+                || (need_power && meta.id == ADAPTER_POWER_META.id)
+        })
         .map(|meta| Some(build_adapter_row(state, adapter, look, meta.id)))
         .collect();
     group_card(look, rows)

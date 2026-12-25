@@ -14,7 +14,8 @@ use crate::controls::{
 };
 use crate::host::PinnedItemSummary;
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, stepper_focus_key};
+use crate::state::{SettingsPage, SettingsState};
 
 mod drag;
 
@@ -167,6 +168,124 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     out
 }
 
+fn launcher_hit(meta: SearchMeta, dest: &'static str, value: String, focus: &str) -> SearchResult {
+    SearchResult::from_spec(HitSpec {
+        id: meta.id.to_owned(),
+        page: SettingsPage::Launcher,
+        destination: dest.into(),
+        title: meta.label.to_owned(),
+        current_value: value,
+        scroll_key: format!("settings-row-{}", meta.id),
+        focus_key: focus.to_owned(),
+    })
+}
+
+const CUSTOM_INSET_MAX_PX: f64 = 120.0;
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let cfg = &state.shell_config.launcher;
+    let mut hits = Vec::new();
+    if OPEN_WINDOWS_META.matches(query) {
+        hits.push(launcher_hit(
+            OPEN_WINDOWS_META,
+            "Launcher \u{00B7} Layout",
+            on_off(cfg.show_open_windows).to_owned(),
+            "settings-switch-launcher-show-open-windows",
+        ));
+    }
+    if RECENT_FILES_META.matches(query) {
+        hits.push(launcher_hit(
+            RECENT_FILES_META,
+            "Launcher \u{00B7} Layout",
+            cfg.max_recent.to_string(),
+            &stepper_focus_key(
+                "launcher-max-recent",
+                cfg.max_recent as f64,
+                MAX_RECENT_LIMIT as f64,
+            ),
+        ));
+    }
+    if AUTO_INSET_META.matches(query) {
+        hits.push(launcher_hit(
+            AUTO_INSET_META,
+            "Launcher \u{00B7} Layout",
+            on_off(cfg.top_inset_auto).to_owned(),
+            "settings-switch-launcher-top-inset-auto",
+        ));
+    }
+    if CUSTOM_INSET_META.matches(query) {
+        let value = if cfg.top_inset_auto {
+            format!("{:.0} px (Auto on)", cfg.top_inset_px)
+        } else {
+            format!("{:.0} px", cfg.top_inset_px)
+        };
+        hits.push(
+            launcher_hit(
+                CUSTOM_INSET_META,
+                "Launcher \u{00B7} Layout",
+                value,
+                &stepper_focus_key(
+                    "launcher-top-inset-px",
+                    f64::from(cfg.top_inset_px),
+                    CUSTOM_INSET_MAX_PX,
+                ),
+            )
+            .with_parent(ParentDependency {
+                label: "Automatic top inset from bar",
+                satisfied: !cfg.top_inset_auto,
+                state_label: crate::search_results::on_off(cfg.top_inset_auto).into(),
+                reason: "Turn off Automatic top inset from bar to edit the manual inset.".into(),
+                scroll_key: "settings-row-launcher-top-inset-auto".to_owned(),
+                focus_key: "settings-switch-launcher-top-inset-auto".to_owned(),
+            }),
+        );
+    }
+    push_provider_hits(state, query, &mut hits);
+    hits
+}
+
+fn push_provider_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    let cfg = &state.shell_config.launcher;
+    let switches = [
+        (CALCULATOR_META, cfg.enable_calculator),
+        (COMMAND_RUNNER_META, cfg.enable_command_runner),
+        (
+            CONFIRM_POWER_META,
+            state.shell_config.power_confirm_policy().enabled,
+        ),
+    ];
+    for (meta, enabled) in switches {
+        if meta.matches(query) {
+            hits.push(launcher_hit(
+                meta,
+                "Launcher \u{00B7} Providers",
+                on_off(enabled).to_owned(),
+                &format!("settings-switch-{}", meta.id),
+            ));
+        }
+    }
+    if CLEAR_HISTORY_META.matches(query) {
+        hits.push(launcher_hit(
+            CLEAR_HISTORY_META,
+            "Launcher \u{00B7} Providers",
+            "Action".to_owned(),
+            "launcher-clear-command-history-btn",
+        ));
+    }
+    if RELOAD_PROVIDERS_META.matches(query) {
+        hits.push(launcher_hit(
+            RELOAD_PROVIDERS_META,
+            "Launcher \u{00B7} Sources",
+            "Action".to_owned(),
+            "launcher-reload-providers",
+        ));
+    }
+}
+
 fn layout_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let mut rows = Vec::new();
     let cfg = &state.shell_config.launcher;
@@ -177,7 +296,7 @@ fn layout_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery)
     if RECENT_FILES_META.matches(query) {
         rows.push(Some(recent_files_row(look, cfg.max_recent)));
     }
-    if AUTO_INSET_META.matches(query) {
+    if AUTO_INSET_META.matches(query) || CUSTOM_INSET_META.matches(query) {
         rows.push(Some(auto_inset_row(look, cfg.top_inset_auto)));
     }
     if CUSTOM_INSET_META.matches(query) {
@@ -234,21 +353,24 @@ fn custom_inset_row(state: &SettingsState) -> El {
         "launcher-top-inset-px".to_owned(),
         "Custom top inset".to_owned(),
         f64::from(cfg.top_inset_px),
-        Range::new(0.0, 120.0, 1.0),
+        Range::new(0.0, CUSTOM_INSET_MAX_PX, 1.0),
         "px",
         disabled,
         |s, v, _| {
             s.update_shell_config(|shell| {
                 shell.launcher.top_inset_auto = false;
-                shell.launcher.top_inset_px = v.clamp(0.0, 120.0) as f32;
+                shell.launcher.top_inset_px = v.clamp(0.0, CUSTOM_INSET_MAX_PX) as f32;
             });
         },
     );
-    option_row(
-        look,
-        CUSTOM_INSET_META.row_spec().indented().disabled(disabled),
-        control,
-    )
+    let description = if disabled {
+        "Requires Automatic top inset from bar to be turned off (0\u{2013}120 px)."
+    } else {
+        CUSTOM_INSET_META.description
+    };
+    let mut spec = CUSTOM_INSET_META.row_spec().indented().disabled(disabled);
+    spec.description = description;
+    option_row(look, spec, control)
 }
 
 fn pinned_items_section(
@@ -837,5 +959,38 @@ mod tests {
             .expect("Launcher page frame commit");
         assert!(commit.instance_count > 10);
         rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    }
+
+    #[test]
+    fn stepper_hits_target_dec_button_at_max_value() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Launcher);
+        state.shell_config.launcher.top_inset_auto = false;
+        state.shell_config.launcher.max_recent = MAX_RECENT_LIMIT - 1;
+        state.shell_config.launcher.top_inset_px = CUSTOM_INSET_MAX_PX as f32 - 1.0;
+
+        let recent_below = search_hits(&state, &SearchQuery::parse("recent"))
+            .into_iter()
+            .find(|r| r.id == RECENT_FILES_META.id)
+            .expect("missing recent hit");
+        let inset_below = search_hits(&state, &SearchQuery::parse("custom"))
+            .into_iter()
+            .find(|r| r.id == CUSTOM_INSET_META.id)
+            .expect("missing custom inset hit");
+        assert_eq!(recent_below.focus_key, "launcher-max-recent-inc");
+        assert_eq!(inset_below.focus_key, "launcher-top-inset-px-inc");
+
+        state.shell_config.launcher.max_recent = MAX_RECENT_LIMIT;
+        state.shell_config.launcher.top_inset_px = CUSTOM_INSET_MAX_PX as f32;
+        let recent_max = search_hits(&state, &SearchQuery::parse("recent"))
+            .into_iter()
+            .find(|r| r.id == RECENT_FILES_META.id)
+            .expect("missing max recent hit");
+        let inset_max = search_hits(&state, &SearchQuery::parse("custom"))
+            .into_iter()
+            .find(|r| r.id == CUSTOM_INSET_META.id)
+            .expect("missing max custom inset hit");
+        assert_eq!(recent_max.focus_key, "launcher-max-recent-dec");
+        assert_eq!(inset_max.focus_key, "launcher-top-inset-px-dec");
     }
 }
