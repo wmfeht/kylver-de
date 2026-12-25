@@ -47,11 +47,9 @@ impl AgentConsentService {
         &self,
         #[zbus(connection)] conn: &Connection,
         #[zbus(header)] header: Header<'_>,
-        client_socket: zbus::zvariant::OwnedFd,
-        isolation: String,
-        capabilities: Vec<String>,
-        duration_s: u64,
+        request: (zbus::zvariant::OwnedFd, String, Vec<String>, u64),
     ) -> fdo::Result<(bool, String)> {
+        let (client_socket, isolation, capabilities, duration_s) = request;
         self.request_live_session_impl(
             conn,
             &header,
@@ -78,11 +76,9 @@ impl AgentConsentService {
         &self,
         #[zbus(connection)] conn: &Connection,
         #[zbus(header)] header: Header<'_>,
-        ticket: String,
-        device_id: String,
-        muted: bool,
-        still_default: bool,
+        request: (String, String, bool, bool),
     ) -> fdo::Result<(bool, bool, u32, String)> {
+        let (ticket, device_id, muted, still_default) = request;
         self.set_default_audio_muted_impl(
             conn,
             &header,

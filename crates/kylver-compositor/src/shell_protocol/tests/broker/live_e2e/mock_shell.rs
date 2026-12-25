@@ -39,9 +39,9 @@ async fn handle_consent_call(conn: &Connection, cfg: &MockAgentConsent, msg: &Me
     }
     match header.member().map(|m| m.as_str()) {
         Some("RequestLiveSession") => {
-            let Ok((_fd, isolation, capabilities, duration_s)) =
+            let Ok(((_fd, isolation, capabilities, duration_s),)) =
                 msg.body()
-                    .deserialize::<(OwnedFd, String, Vec<String>, u64)>()
+                    .deserialize::<((OwnedFd, String, Vec<String>, u64),)>()
             else {
                 return;
             };
