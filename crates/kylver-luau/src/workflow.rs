@@ -276,6 +276,7 @@ pub struct WorkflowRegistry {
     keybinds_path: Option<PathBuf>,
     overrides: KeybindOverrides,
     plugins: Vec<LuauWorkflowPlugin>,
+    revision: u64,
 }
 
 impl WorkflowRegistry {

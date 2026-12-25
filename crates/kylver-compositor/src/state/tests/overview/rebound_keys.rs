@@ -73,11 +73,33 @@ fn assert_strip_label(state: &KylverState, win: WindowId, expected: &str) {
     assert_eq!(target_strip_action_label(&spec), expected);
 }
 
+fn assert_rebound_stash_cycle(state: &mut KylverState, win: WindowId) {
+    let mod_i = chord("i");
+    assert_strip_label(state, win, "Mod+I Stash · Ctrl+X Close");
+    assert!(state.trigger_key_chord(&mod_i));
+    assert!(state.core.is_window_stashed(win));
+    assert_strip_label(state, win, "Enter / Mod+I Restore · Ctrl+X Close");
+    // When stashed below the viewport, the first rebound press reveals instead of unstashing.
+    assert!(state.trigger_key_chord(&mod_i));
+    assert_eq!(
+        state.core.overview().reveal_action,
+        Some(kylver_core::OverviewTargetAction::Stash)
+    );
+    snap_overview(state);
+    assert!(state.trigger_key_chord(&mod_i));
+    assert!(!state.core.is_window_stashed(win));
+}
+
 fn assert_toggle_roundtrip(state: &mut KylverState, win: WindowId) {
-    let (mod_u, mod_i) = (chord("u"), chord("i"));
-    assert!(!state.trigger_key_chord(&chord("o")));
-    assert!(!state.trigger_key_chord(&chord("s")));
-    assert!(state.trigger_key_chord(&mod_u));
+    let mod_u = chord("u");
+    assert_eq!(
+        (
+            state.trigger_key_chord(&chord("o")),
+            state.trigger_key_chord(&chord("s")),
+            state.trigger_key_chord(&mod_u),
+        ),
+        (false, false, true)
+    );
     assert_eq!(
         (
             state.core.is_overview_active(),
@@ -94,21 +116,59 @@ fn assert_toggle_roundtrip(state: &mut KylverState, win: WindowId) {
         },
     );
     assert_chord_action(state, "i", Action::ToggleStashSelectedInOverview);
-    assert_strip_label(state, win, "Mod+I Stash · Ctrl+X Close");
-    assert!(state.trigger_key_chord(&mod_i));
-    assert!(state.core.is_window_stashed(win));
-    assert_strip_label(state, win, "Enter / Mod+I Restore · Ctrl+X Close");
-    // When stashed below the viewport, the first rebound press reveals instead of unstashing.
-    assert!(state.trigger_key_chord(&mod_i));
-    assert_eq!(
-        state.core.overview().reveal_action,
-        Some(kylver_core::OverviewTargetAction::Stash)
-    );
-    snap_overview(state);
-    assert!(state.trigger_key_chord(&mod_i));
-    assert!(!state.core.is_window_stashed(win));
+    assert_rebound_stash_cycle(state, win);
     assert!(state.trigger_key_chord(&mod_u));
     assert!(!state.core.is_overview_active());
+}
+
+fn assert_filtered_view_roundtrip(state: &mut KylverState, ws1_win: WindowId) {
+    let (mod_u, mod_i) = (chord("u"), chord("i"));
+    assert!(state.trigger_key_chord(&mod_u));
+    state.dispatch(Action::OverviewSetFilter("firefox".to_owned()));
+    snap_overview(state);
+    assert_chords_swallowed(state, &["o", "s"]);
+    assert_eq!(
+        (
+            state.trigger_key_chord(&mod_i),
+            state.core.is_window_stashed(ws1_win),
+        ),
+        (true, true)
+    );
+    snap_overview(state);
+    assert_eq!(
+        (
+            state.trigger_key_chord(&mod_i),
+            state.core.is_window_stashed(ws1_win),
+            state.trigger_key_chord(&mod_u),
+            state.core.is_overview_active(),
+        ),
+        (true, false, true, false)
+    );
+}
+
+fn assert_launch_card_roundtrip(state: &mut KylverState, ws1_win: WindowId) {
+    let (mod_u, mod_i) = (chord("u"), chord("i"));
+    let gimp = Some(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()));
+    assert!(state.trigger_key_chord(&mod_u));
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert_eq!(state.core.overview().selected_item, gimp);
+    assert_chords_swallowed(state, &["o", "s"]);
+    assert_eq!(
+        (
+            state.trigger_key_chord(&mod_i),
+            state.core.is_window_stashed(ws1_win),
+            state.core.is_overview_active(),
+            state.core.overview().selected_item.clone(),
+        ),
+        (true, false, true, gimp)
+    );
+    assert_eq!(
+        (
+            state.trigger_key_chord(&mod_u),
+            state.core.is_overview_active(),
+        ),
+        (true, false)
+    );
 }
 
 #[test]
@@ -122,29 +182,8 @@ fn rebound_overview_and_stash_honor_workflow_in_grid_filtered_and_launch_views()
         }
     );
     assert_toggle_roundtrip(&mut state, ws1_win);
-
-    // Filtered window query.
-    let (mod_u, mod_i) = (chord("u"), chord("i"));
-    assert!(state.trigger_key_chord(&mod_u));
-    state.dispatch(Action::OverviewSetFilter("firefox".to_owned()));
-    snap_overview(&mut state);
-    assert_chords_swallowed(&state, &["o", "s"]);
-    assert!(state.trigger_key_chord(&mod_i));
-    assert!(state.core.is_window_stashed(ws1_win));
-    assert!(state.trigger_key_chord(&mod_u));
-    assert!(!state.core.is_overview_active());
-
-    // Launch card.
-    assert!(state.trigger_key_chord(&mod_u));
-    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
-    assert_eq!(
-        state.core.overview().selected_item,
-        Some(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))
-    );
-    assert_chords_swallowed(&state, &["o", "s"]);
-    assert!(state.trigger_key_chord(&mod_i));
-    assert!(state.trigger_key_chord(&mod_u));
-    assert!(!state.core.is_overview_active());
+    assert_filtered_view_roundtrip(&mut state, ws1_win);
+    assert_launch_card_roundtrip(&mut state, ws1_win);
 }
 
 fn tap_key(state: &mut KylverState, evdev: u32, t: u32) {
@@ -240,4 +279,63 @@ fn overview_target_shortcuts_omit_printable_overrides_and_resolve_custom_workflo
     );
     assert_chord_action(&state, "y", Action::ToggleStashSelectedInOverview);
     assert_chords_swallowed(&state, &["o", "s"]);
+}
+
+fn assert_shortcut_cache_refresh(
+    state: &mut KylverState,
+    expected: &OverviewTargetShortcuts,
+    expected_count: usize,
+) {
+    assert_eq!(state.cached_overview_target_shortcuts(), None);
+    let refreshed = state.refresh_overview_target_shortcuts().clone();
+    assert_eq!(
+        (&refreshed, state.overview_shortcut_resolve_count),
+        (expected, expected_count)
+    );
+    let cached_again = state.refresh_overview_target_shortcuts().clone();
+    assert_eq!(
+        (
+            state.cached_overview_target_shortcuts(),
+            &cached_again,
+            state.overview_shortcut_resolve_count,
+        ),
+        (Some(expected), expected, expected_count)
+    );
+}
+
+#[test]
+fn overview_target_shortcuts_cache_tracks_workflow_revision_and_overview_state() {
+    let (_d, mut state, _ws1_win) = rebound_overview_scene();
+    let rev0 = state.workflow_registry.revision();
+    let expected_rebound = OverviewTargetShortcuts {
+        stash: Some("Mod+I".to_owned()),
+        close: Some("Ctrl+X".to_owned()),
+    };
+    let expected_default = OverviewTargetShortcuts {
+        stash: Some("Mod+S".to_owned()),
+        close: Some("Mod+W".to_owned()),
+    };
+
+    assert_shortcut_cache_refresh(&mut state, &expected_rebound, 1);
+
+    state.dispatch(Action::OpenOverview);
+    assert_shortcut_cache_refresh(&mut state, &expected_rebound, 2);
+
+    state
+        .workflow_registry
+        .set_overrides(KeybindOverrides::default());
+    let rev1 = state.workflow_registry.revision();
+    assert!(rev1 > rev0);
+    assert_shortcut_cache_refresh(&mut state, &expected_default, 3);
+
+    state.workflow_registry.rescan_and_reload();
+    let rev2 = state.workflow_registry.revision();
+    assert!(rev2 > rev1);
+    assert_shortcut_cache_refresh(&mut state, &expected_default, 4);
+
+    let bundled = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+    state.workflow_registry =
+        WorkflowRegistry::discover_with_overrides(vec![bundled], rebound_overview_overrides());
+    assert!(state.workflow_registry.revision() > rev2);
+    assert_shortcut_cache_refresh(&mut state, &expected_rebound, 5);
 }

@@ -149,7 +149,10 @@ pub(crate) fn window_target_strip_spec(
         revealing: overview.reveal_action,
         notice: None,
         stash_restore,
-        shortcuts: state.overview_target_shortcuts(),
+        shortcuts: state
+            .cached_overview_target_shortcuts()
+            .cloned()
+            .unwrap_or_else(|| state.overview_target_shortcuts()),
         max_width,
     }
 }

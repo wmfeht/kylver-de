@@ -475,6 +475,45 @@ impl KylverState {
         }
     }
 
+    fn overview_shortcuts_cache_key(&self) -> (u64, bool) {
+        (
+            self.workflow_registry.revision(),
+            self.core.is_overview_active(),
+        )
+    }
+
+    pub(crate) fn cached_overview_target_shortcuts(
+        &self,
+    ) -> Option<&kylver_ssd::OverviewTargetShortcuts> {
+        let key = self.overview_shortcuts_cache_key();
+        self.overview_shortcuts_cache
+            .as_ref()
+            .filter(|(cached_key, _)| *cached_key == key)
+            .map(|(_, shortcuts)| shortcuts)
+    }
+
+    pub(crate) fn refresh_overview_target_shortcuts(
+        &mut self,
+    ) -> &kylver_ssd::OverviewTargetShortcuts {
+        let key = self.overview_shortcuts_cache_key();
+        let stale = self
+            .overview_shortcuts_cache
+            .as_ref()
+            .is_none_or(|(cached_key, _)| *cached_key != key);
+        if stale {
+            #[cfg(test)]
+            {
+                self.overview_shortcut_resolve_count += 1;
+            }
+            let shortcuts = self.overview_target_shortcuts();
+            self.overview_shortcuts_cache = Some((key, shortcuts));
+        }
+        match self.overview_shortcuts_cache.as_ref() {
+            Some((_, shortcuts)) => shortcuts,
+            None => unreachable!("overview shortcuts cache populated above"),
+        }
+    }
+
     // Retarget close, overview toggle, and stash bindings to the active overview state/card.
     pub(super) fn overview_local_workflow_binding(
         &self,
