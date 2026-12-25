@@ -262,25 +262,70 @@ fn completion(entry: &SearchRow) -> Option<&str> {
     (!candidate.is_empty()).then_some(candidate)
 }
 
+const BEST_MATCHES_LIMIT: usize = 3;
+
 fn group_results(raw: Vec<DisplayRow>) -> Vec<SearchRow> {
-    let mut ordered = Vec::with_capacity(raw.len());
-    let mut groups = BTreeMap::<SearchSection, Vec<SearchRow>>::new();
+    let mut calculator = Vec::new();
+    let mut command = Vec::new();
+    let mut regular = Vec::new();
+
     for row in raw {
         let section = SearchSection::for_row(&row);
-        groups
-            .entry(section)
-            .or_default()
-            .push(SearchRow { section, row });
+        let entry = SearchRow { section, row };
+        match section {
+            SearchSection::Calculator => calculator.push(entry),
+            SearchSection::Command => command.push(entry),
+            _ => regular.push(entry),
+        }
     }
 
-    // Providers already rank rows within a section. Keep calculator and
-    // command first, then compare the best result of each nonempty group.
-    let mut buckets: Vec<_> = groups.into_iter().collect();
-    buckets.sort_by_key(|(section, rows)| (section.tier(), rows[0].row.score, *section));
-    for (_, rows) in buckets {
-        ordered.extend(rows);
+    let mut ordered = Vec::with_capacity(calculator.len() + command.len() + regular.len());
+    ordered.extend(calculator);
+    ordered.extend(command);
+
+    if should_promote_best_matches(&regular) {
+        let top_len = regular.len().min(BEST_MATCHES_LIMIT);
+        let rest = regular.split_off(top_len);
+        ordered.extend(regular.into_iter().map(|entry| SearchRow {
+            section: SearchSection::BestMatches,
+            row: entry.row,
+        }));
+        append_grouped_sections(&mut ordered, rest);
+    } else {
+        append_grouped_sections(&mut ordered, regular);
     }
     ordered
+}
+
+fn should_promote_best_matches(rows: &[SearchRow]) -> bool {
+    let Some(first) = rows.first() else {
+        return false;
+    };
+    let mut seen_sections = vec![first.section];
+    let mut last_section = first.section;
+
+    for entry in &rows[1..] {
+        if entry.section != last_section {
+            if seen_sections.contains(&entry.section) {
+                return true;
+            }
+            seen_sections.push(entry.section);
+            last_section = entry.section;
+        }
+    }
+    false
+}
+
+fn append_grouped_sections(ordered: &mut Vec<SearchRow>, rows: Vec<SearchRow>) {
+    let mut groups = BTreeMap::<SearchSection, Vec<SearchRow>>::new();
+    for entry in rows {
+        groups.entry(entry.section).or_default().push(entry);
+    }
+    let mut buckets: Vec<_> = groups.into_iter().collect();
+    buckets.sort_by_key(|(section, items)| (items[0].row.score, *section));
+    for (_, items) in buckets {
+        ordered.extend(items);
+    }
 }
 
 impl SearchSection {
@@ -294,14 +339,6 @@ impl SearchSection {
             (_, RowSection::Apps) => Self::Apps,
             (_, RowSection::Recent) => Self::Recent,
             (_, RowSection::Main | RowSection::Drilldown | RowSection::Extension) => Self::System,
-        }
-    }
-
-    const fn tier(self) -> u8 {
-        match self {
-            Self::Calculator => 0,
-            Self::Command => 1,
-            _ => 2,
         }
     }
 }

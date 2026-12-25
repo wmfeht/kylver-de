@@ -202,6 +202,8 @@ pub enum SearchSection {
     Calculator,
     /// Exclusive `>` command runner entry, history item, or `$PATH` completion.
     Command,
+    /// Top globally ranked matches promoted ahead of grouped remainder sections.
+    BestMatches,
     /// Pinned favorite matching the active query.
     Pinned,
     /// Open compositor window matching the active query.
@@ -221,6 +223,7 @@ impl SearchSection {
         match self {
             Self::Calculator => "CALCULATOR",
             Self::Command => "RUN COMMAND",
+            Self::BestMatches => "BEST MATCHES",
             Self::Pinned => "PINNED",
             Self::Windows => "OPEN WINDOWS",
             Self::Apps => "APPLICATIONS",
