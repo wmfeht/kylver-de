@@ -38,6 +38,8 @@ mod displays;
 mod displays_target;
 #[path = "headless_settings_ui/extensions.rs"]
 mod extensions;
+#[path = "headless_settings_ui/inactive_controls.rs"]
+mod inactive_controls;
 #[path = "headless_settings_ui/input_audio.rs"]
 mod input_audio;
 #[path = "headless_settings_ui/keybinds.rs"]
@@ -538,16 +540,23 @@ fn issue_351_exact_labels_and_tiling_layout_match_in_page_and_sidebar() {
             "query `{query}` on {target_page:?} must not render empty search state"
         );
         assert!(
-            rt.runtime().find(expected_key).is_some(),
+            rt.runtime().find(expected_key).is_some()
+                || (query == "vertical clearance 120 px"
+                    && rt
+                        .runtime()
+                        .find("settings-switch-launcher-top-inset-auto")
+                        .is_some()
+                    && rt
+                        .runtime()
+                        .find("settings-search-result-launcher-top-inset-custom")
+                        .is_some()),
             "query `{query}` on {target_page:?} must render `{expected_key}`"
         );
         assert_sidebar_matches_render_for_all_pages(query);
     }
 }
 
-#[test]
-fn issue_351_power_and_startup_dynamic_search_gates() {
-    let (_host, mut rt) = open_page(SettingsPage::PowerLock);
+fn assert_power_battery_suspend_search(rt: &mut Panel) {
     let _ = rt.update_state(|state, _| {
         state.power_lock.power.battery.is_present = false;
         state
@@ -567,12 +576,38 @@ fn issue_351_power_and_startup_dynamic_search_gates() {
         rt.inspect_state(|s| s.page_matches_search(SettingsPage::PowerLock)),
         "battery-only suspend row must match when a battery is present"
     );
-    let _ = step_expect_frame(&mut rt, "power battery-only suspend search");
+    let _ = step_expect_frame(rt, "power battery-only suspend search while off");
+    assert!(
+        rt.runtime()
+            .find("settings-search-result-power-idle-suspend-battery-only")
+            .is_some()
+    );
+    assert!(
+        rt.runtime()
+            .find("power-idle-suspend-secs-slider")
+            .is_some()
+    );
+    assert!(
+        rt.runtime()
+            .find("settings-row-title-power-idle-suspend-battery-only")
+            .is_none()
+    );
+    let _ = rt.update_state(|state, _| {
+        state.set_suspend_timeout_secs(900);
+        true
+    });
+    let _ = step_expect_frame(rt, "power battery-only suspend search while active");
     assert!(
         rt.runtime()
             .find("settings-row-title-power-idle-suspend-battery-only")
             .is_some()
     );
+}
+
+#[test]
+fn issue_351_power_and_startup_dynamic_search_gates() {
+    let (_host, mut rt) = open_page(SettingsPage::PowerLock);
+    assert_power_battery_suspend_search(&mut rt);
 
     let _ = rt.update_state(|state, _| {
         state.navigate_to(SettingsPage::Startup);

@@ -146,6 +146,9 @@ pub struct MotionOverride {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransparencyOverride {
+    /// Override for `transparency.enabled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     /// Override for `transparency.surface_opacity`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface_opacity: Option<f32>,

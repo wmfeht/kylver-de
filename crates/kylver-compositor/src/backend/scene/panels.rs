@@ -807,7 +807,8 @@ fn build_single_blur_region(
         PanelLayer::Background | PanelLayer::Bottom => ctx.tokens.surface.raised,
         _ => ctx.tokens.surface.overlay,
     };
-    let glass_tint_alpha = (1.0 - ctx.tokens.transparency.surface_opacity).clamp(0.08, 0.35);
+    let surface_opacity = ctx.tokens.transparency.effective_surface_opacity();
+    let glass_tint_alpha = (1.0 - surface_opacity).clamp(0.08, 0.35);
     let tint = Rgba {
         r: base_tint.r,
         g: base_tint.g,

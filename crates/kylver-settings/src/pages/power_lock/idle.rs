@@ -5,9 +5,9 @@ use kylver_services::{AppInhibitor, IdleConfig};
 use rune::{El, col, row, text};
 
 use crate::controls::{
-    DISABLED_OPACITY, Range, RowSpec, action_button, card_surface, control_border, group_card,
-    keyed_slider_control, option_row, panel_border, readable_accent_ink, row_desc_font,
-    small_medium_font, switch_row,
+    DISABLED_OPACITY, Range, RowSpec, action_button, card_surface, control_border,
+    focus_parent_if_collapsed, group_card, keyed_slider_control, option_row, panel_border,
+    readable_accent_ink, row_desc_font, small_medium_font, switch_row,
 };
 
 use crate::search::{SearchMeta, SearchQuery};
@@ -348,6 +348,9 @@ impl Timeout {
                 format_idle_stage_duration(self.secs)
             )
         };
+        let parent_key = format!("{}-slider", self.key);
+        let collapse_child = (self.key == "power-idle-suspend-secs")
+            .then_some("settings-switch-power-idle-suspend-battery-only");
         let slider = keyed_slider_control(
             state,
             &state.look,
@@ -356,7 +359,15 @@ impl Timeout {
             self.secs as f64,
             self.range,
             "s",
-            move |s, v, _| (self.apply)(s, v.round().max(0.0) as u64),
+            move |s, v, tx| {
+                let secs = v.round().max(0.0) as u64;
+                (self.apply)(s, secs);
+                if secs == 0
+                    && let Some(child_key) = collapse_child
+                {
+                    let _ = focus_parent_if_collapsed(tx, &parent_key, &[child_key]);
+                }
+            },
         );
         option_row(
             &state.look,
@@ -436,18 +447,10 @@ fn suspend_rows(
             .row(state),
         ));
     }
-    if show_suspend_battery {
-        let disabled = idle.suspend_secs == 0;
-        let mut spec = SUSPEND_BATTERY_ONLY_META
-            .row_spec()
-            .indented()
-            .disabled(disabled);
-        if disabled {
-            spec.description = "Requires Auto-suspend timeout above 0.";
-        }
+    if show_suspend_battery && idle.suspend_secs > 0 {
         rows.push(Some(switch_row(
             look,
-            spec,
+            SUSPEND_BATTERY_ONLY_META.row_spec().indented(),
             idle.suspend_on_battery_only,
             |s, on, _| s.set_suspend_on_battery_only(on),
         )));

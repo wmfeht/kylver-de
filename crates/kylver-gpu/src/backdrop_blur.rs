@@ -184,7 +184,7 @@ impl BackdropBlurRegion {
         tint: Rgba,
         shadow_color: Rgba,
     ) -> Self {
-        let blur_px = if transparency.frosted_glass {
+        let blur_px = if transparency.is_enabled() && transparency.frosted_glass {
             glass.blur_px.min(MAX_BLUR_RADIUS_PX)
         } else {
             0

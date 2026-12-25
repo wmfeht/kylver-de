@@ -19,8 +19,9 @@ use rune::{Cursor, El, Tx, col, row, text};
 
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, Range, RowSpec, action_button, badge_pill,
-    choice_menu, group_card, keyed_number_stepper, option_row, row_desc_font, section_heading,
-    segmented_toggles, small_medium_font, switch_control, switch_row,
+    choice_menu, focus_parent_if_collapsed, group_card, keyed_number_stepper, option_row,
+    row_desc_font, section_heading, segmented_toggles, small_medium_font, switch_control,
+    switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off, stepper_focus_key};
@@ -653,14 +654,25 @@ fn history_rows(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -
     let cfg = &state.shell_config.notifications;
     let mut rows = Vec::new();
     if PERSIST_HISTORY_META.matches(query) || HISTORY_LIMIT_META.matches(query) {
-        rows.push(Some(behavior_switch(
+        rows.push(Some(switch_row(
             look,
             PERSIST_HISTORY_META.row_spec(),
             cfg.persist_history,
-            |next, on| next.persist_history = on,
+            |s, on, tx| {
+                let mut next = s.shell_config.notifications.clone();
+                next.persist_history = on;
+                s.set_notifications_config(next);
+                if !on {
+                    let _ = focus_parent_if_collapsed(
+                        tx,
+                        "settings-switch-notifications-persist-history",
+                        &["notifications-history-limit"],
+                    );
+                }
+            },
         )));
     }
-    if HISTORY_LIMIT_META.matches(query) {
+    if cfg.persist_history && HISTORY_LIMIT_META.matches(query) {
         rows.push(Some(history_limit_row(state, look)));
     }
     rows

@@ -286,47 +286,115 @@ fn night_light_hit(
     })
 }
 
+const NIGHT_LIGHT_CHILD_PREFIXES: &[&str] = &[
+    "displays-night-light-schedule",
+    "displays-night-light-start-hour",
+    "displays-night-light-end-hour",
+    "displays-night-light-kelvin",
+];
+const CUSTOM_HOUR_PREFIXES: &[&str] = &[
+    "displays-night-light-start-hour",
+    "displays-night-light-end-hour",
+];
+
+fn night_light_schedule_focus_key(schedule: NightLightSchedule) -> &'static str {
+    match schedule {
+        NightLightSchedule::Manual => "displays-night-light-schedule-0",
+        NightLightSchedule::AutoSolar => "displays-night-light-schedule-1",
+        NightLightSchedule::Custom => "displays-night-light-schedule-2",
+    }
+}
+
+fn night_light_parent_dep(
+    enabled: bool,
+    reason: &'static str,
+) -> crate::search_results::ParentDependency {
+    crate::search_results::ParentDependency {
+        label: "Night Light",
+        satisfied: enabled,
+        state_label: crate::search_results::on_off(enabled).into(),
+        reason: reason.into(),
+        scroll_key: "settings-row-displays-night-light-enabled".to_owned(),
+        focus_key: "settings-switch-displays-night-light-enabled".to_owned(),
+    }
+}
+
+fn custom_hour_parent_dep(
+    enabled: bool,
+    schedule: NightLightSchedule,
+    reason: &'static str,
+) -> crate::search_results::ParentDependency {
+    if !enabled {
+        return night_light_parent_dep(false, "Turn on Night Light to configure custom hours.");
+    }
+    crate::search_results::ParentDependency {
+        label: "Schedule",
+        satisfied: schedule == NightLightSchedule::Custom,
+        state_label: schedule.label().into(),
+        reason: reason.into(),
+        scroll_key: "settings-row-displays-night-light-schedule".to_owned(),
+        focus_key: night_light_schedule_focus_key(schedule).to_owned(),
+    }
+}
+
+fn push_night_light_hour_hits(
+    nl: &NightLightSettings,
+    schedule: NightLightSchedule,
+    query: &SearchQuery,
+    hits: &mut Vec<crate::search_results::SearchResult>,
+) {
+    let hours = [
+        (
+            START_HOUR_META,
+            nl.start_minute,
+            "displays-night-light-start-hour-inc",
+            "Choose Custom schedule to edit the start hour.",
+        ),
+        (
+            END_HOUR_META,
+            nl.end_minute,
+            "displays-night-light-end-hour-inc",
+            "Choose Custom schedule to edit the end hour.",
+        ),
+    ];
+    for (meta, minute, focus, reason) in hours {
+        if meta.matches(query) {
+            hits.push(
+                night_light_hit(meta, format!("{:02}:00", (minute / 60).min(23)), focus)
+                    .with_parent(custom_hour_parent_dep(nl.enabled, schedule, reason)),
+            );
+        }
+    }
+}
+
 fn night_light_search_hits(
     state: &SettingsState,
     query: &SearchQuery,
 ) -> Vec<crate::search_results::SearchResult> {
-    use crate::search_results::{ParentDependency, on_off};
-
     let nl = &state.displays.night_light;
-    let dep = |reason: &'static str| ParentDependency {
-        label: "Night Light",
-        satisfied: nl.enabled,
-        state_label: on_off(nl.enabled).into(),
-        reason: reason.into(),
-        scroll_key: "settings-row-displays-night-light-enabled".to_owned(),
-        focus_key: "settings-switch-displays-night-light-enabled".to_owned(),
-    };
+    let schedule =
+        NightLightSchedule::from_mode_str(&nl.mode).unwrap_or(NightLightSchedule::Manual);
     let mut hits = Vec::new();
     if NIGHT_LIGHT_META.matches(query) {
         hits.push(night_light_hit(
             NIGHT_LIGHT_META,
-            on_off(nl.enabled).to_owned(),
+            crate::search_results::on_off(nl.enabled).to_owned(),
             "settings-switch-displays-night-light-enabled",
         ));
     }
     if SCHEDULE_META.matches(query) {
-        let schedule_focus = if nl.enabled {
-            let idx = match NightLightSchedule::from_mode_str(&nl.mode)
-                .unwrap_or(NightLightSchedule::Manual)
-            {
-                NightLightSchedule::Manual => 0,
-                NightLightSchedule::AutoSolar => 1,
-                NightLightSchedule::Custom => 2,
-            };
-            format!("displays-night-light-schedule-{idx}")
+        let focus = if nl.enabled {
+            night_light_schedule_focus_key(schedule)
         } else {
-            String::new()
+            ""
         };
         hits.push(
-            night_light_hit(SCHEDULE_META, nl.mode.clone(), &schedule_focus)
-                .with_parent(dep("Turn on Night Light to change the schedule.")),
+            night_light_hit(SCHEDULE_META, nl.mode.clone(), focus).with_parent(
+                night_light_parent_dep(nl.enabled, "Turn on Night Light to change the schedule."),
+            ),
         );
     }
+    push_night_light_hour_hits(nl, schedule, query, &mut hits);
     if TEMPERATURE_META.matches(query) {
         hits.push(
             night_light_hit(
@@ -334,7 +402,10 @@ fn night_light_search_hits(
                 format!("{} K", nl.target_night_kelvin),
                 "displays-night-light-kelvin-slider",
             )
-            .with_parent(dep("Turn on Night Light to adjust color temperature.")),
+            .with_parent(night_light_parent_dep(
+                nl.enabled,
+                "Turn on Night Light to adjust color temperature.",
+            )),
         );
     }
     hits
@@ -393,15 +464,12 @@ fn other_brightness_matches(
     }
 }
 
-pub(super) fn night_light_matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
-    let nl = &state.displays.night_light;
-    let schedule =
-        NightLightSchedule::from_mode_str(&nl.mode).unwrap_or(NightLightSchedule::Manual);
-    let custom = nl.enabled && schedule == NightLightSchedule::Custom;
+pub(super) fn night_light_matches_query(_state: &SettingsState, query: &SearchQuery) -> bool {
     NIGHT_LIGHT_META.matches(query)
         || SCHEDULE_META.matches(query)
         || TEMPERATURE_META.matches(query)
-        || (custom && (START_HOUR_META.matches(query) || END_HOUR_META.matches(query)))
+        || START_HOUR_META.matches(query)
+        || END_HOUR_META.matches(query)
 }
 
 pub(super) fn selected_brightness_matches_any(
@@ -601,9 +669,15 @@ fn external_ddc_row(state: &SettingsState, connector: &str, percent: u32, indent
 }
 
 fn should_show_night_light_parent(query: &SearchQuery) -> bool {
-    [NIGHT_LIGHT_META, SCHEDULE_META, TEMPERATURE_META]
-        .iter()
-        .any(|meta| meta.matches(query))
+    [
+        NIGHT_LIGHT_META,
+        SCHEDULE_META,
+        START_HOUR_META,
+        END_HOUR_META,
+        TEMPERATURE_META,
+    ]
+    .iter()
+    .any(|meta| meta.matches(query))
 }
 
 pub(super) fn night_light_section(
@@ -613,24 +687,38 @@ pub(super) fn night_light_section(
 ) -> Option<El> {
     let mut rows = Vec::new();
     let nl = &state.displays.night_light;
-    let schedule =
-        NightLightSchedule::from_mode_str(&nl.mode).unwrap_or(NightLightSchedule::Manual);
-    let custom = nl.enabled && schedule == NightLightSchedule::Custom;
     let has_hdr_night_light = nl.enabled && nl.active && has_active_hdr_output(state);
 
     if should_show_night_light_parent(query) {
         append_status(look, nl, has_hdr_night_light, &mut rows);
     }
-    if SCHEDULE_META.matches(query) {
+    if nl.enabled {
+        append_enabled_night_light_rows(state, query, &mut rows);
+    }
+    group_card(look, rows)
+}
+
+fn append_enabled_night_light_rows(
+    state: &SettingsState,
+    query: &SearchQuery,
+    rows: &mut Vec<Option<El>>,
+) {
+    let look = &state.look;
+    let nl = &state.displays.night_light;
+    let schedule =
+        NightLightSchedule::from_mode_str(&nl.mode).unwrap_or(NightLightSchedule::Manual);
+    let show_schedule = SCHEDULE_META.matches(query)
+        || START_HOUR_META.matches(query)
+        || END_HOUR_META.matches(query);
+    if show_schedule {
         rows.push(Some(schedule_row(look, nl, schedule)));
     }
-    if custom {
-        push_custom_hours(look, nl, query, &mut rows);
+    if schedule == NightLightSchedule::Custom {
+        push_custom_hours(look, nl, query, rows);
     }
     if TEMPERATURE_META.matches(query) {
         rows.push(Some(temperature_row(state)));
     }
-    group_card(look, rows)
 }
 
 fn has_active_hdr_output(state: &SettingsState) -> bool {
@@ -655,14 +743,13 @@ fn push_custom_hours(
     }
 }
 
-fn append_status(
+fn night_light_status_badges(
     look: &KylverLook,
     nl: &NightLightSettings,
     has_hdr_night_light: bool,
-    rows: &mut Vec<Option<El>>,
-) {
+) -> El {
     let mut status_badges = row().gap(8.0).items_center();
-    if nl.enabled && nl.active {
+    if nl.active {
         status_badges = status_badges.child(badge_pill(
             look,
             format!("Active \u{00B7} {} K", nl.effective_kelvin),
@@ -678,43 +765,59 @@ fn append_status(
                 .key("displays-night-light-linear-hdr-badge"),
         );
     }
+    status_badges
+}
 
+fn append_status(
+    look: &KylverLook,
+    nl: &NightLightSettings,
+    has_hdr_night_light: bool,
+    rows: &mut Vec<Option<El>>,
+) {
     rows.push(Some(switch_row(
         look,
         NIGHT_LIGHT_META.row_spec(),
         nl.enabled,
-        |s, on, _| {
+        |s, on, tx| {
             let next = toggle_night_light(&s.displays.night_light, on);
             s.set_night_light(next);
+            if !on {
+                let _ = crate::controls::focus_parent_if_collapsed(
+                    tx,
+                    "settings-switch-displays-night-light-enabled",
+                    NIGHT_LIGHT_CHILD_PREFIXES,
+                );
+            }
         },
     )));
 
-    if nl.enabled && has_pipeline_status(nl, has_hdr_night_light) {
-        let mut status_row = row()
-            .key("displays-night-light-status")
-            .w_full()
-            .pl(28.0)
-            .pr(18.0)
-            .py(10.0)
-            .gap(8.0)
-            .items_center()
-            .child(look.icon_el(IconName::Moon, 14.0, look.kit.c.icon_accent))
-            .child(
-                text("Color pipeline status")
-                    .font(row_desc_font(look))
-                    .color(look.kit.c.text_muted)
-                    .grow(1.0),
-            )
-            .child(status_badges);
-        if !nl.yielded_outputs.is_empty() {
-            status_row = status_row.child(badge_pill(
-                look,
-                format!("Yielded: {}", nl.yielded_outputs.join(", ")),
-                BadgeTone::Muted,
-            ));
-        }
-        rows.push(Some(status_row));
+    if !nl.enabled || !has_pipeline_status(nl, has_hdr_night_light) {
+        return;
     }
+    let mut status_row = row()
+        .key("displays-night-light-status")
+        .w_full()
+        .pl(28.0)
+        .pr(18.0)
+        .py(10.0)
+        .gap(8.0)
+        .items_center()
+        .child(look.icon_el(IconName::Moon, 14.0, look.kit.c.icon_accent))
+        .child(
+            text("Color pipeline status")
+                .font(row_desc_font(look))
+                .color(look.kit.c.text_muted)
+                .grow(1.0),
+        )
+        .child(night_light_status_badges(look, nl, has_hdr_night_light));
+    if !nl.yielded_outputs.is_empty() {
+        status_row = status_row.child(badge_pill(
+            look,
+            format!("Yielded: {}", nl.yielded_outputs.join(", ")),
+            BadgeTone::Muted,
+        ));
+    }
+    rows.push(Some(status_row));
 }
 
 fn has_pipeline_status(nl: &NightLightSettings, has_hdr_night_light: bool) -> bool {
@@ -749,11 +852,18 @@ fn schedule_row(look: &KylverLook, nl: &NightLightSettings, schedule: NightLight
                 (
                     mode.label(),
                     schedule == mode,
-                    Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                    Rc::new(move |s: &mut SettingsState, tx: &mut Tx| {
                         let mut next = s.displays.night_light.clone();
                         next.enabled = true;
                         next.mode = mode.as_mode_str().to_owned();
                         s.set_night_light(next);
+                        if mode != NightLightSchedule::Custom {
+                            let _ = crate::controls::focus_parent_if_collapsed(
+                                tx,
+                                night_light_schedule_focus_key(mode),
+                                CUSTOM_HOUR_PREFIXES,
+                            );
+                        }
                     }) as PickHandler,
                 )
             })

@@ -573,6 +573,38 @@ impl SettingsState {
         self.nav.search_return = None;
     }
 
+    pub fn is_disclosure_open(&self, id: &str, query_matches_child: bool) -> bool {
+        if self.nav.expanded_disclosures.contains(id) {
+            return true;
+        }
+        let searching = !self.search_query.text.trim().is_empty();
+        searching
+            && query_matches_child
+            && self.nav.collapsed_search_disclosures.get(id)
+                != Some(&self.search_query.content_revision())
+    }
+
+    pub fn toggle_disclosure(&mut self, id: &str, currently_open: bool) {
+        if currently_open {
+            self.nav.expanded_disclosures.remove(id);
+            if !self.search_query.text.trim().is_empty() {
+                self.nav
+                    .collapsed_search_disclosures
+                    .insert(id.to_owned(), self.search_query.content_revision());
+            }
+        } else {
+            self.nav.expanded_disclosures.insert(id.to_owned());
+            self.nav.collapsed_search_disclosures.remove(id);
+        }
+    }
+
+    fn expand_disclosure_for_focus(&mut self, focus_key: &str) {
+        if let Some(disc_id) = disclosure_for_focus_key(focus_key) {
+            self.nav.expanded_disclosures.insert(disc_id.to_owned());
+            self.nav.collapsed_search_disclosures.remove(disc_id);
+        }
+    }
+
     pub(crate) fn is_row_revealed(&self, key: &str) -> bool {
         self.nav.revealed_row_key.as_deref() == Some(key)
     }
@@ -613,6 +645,7 @@ impl SettingsState {
         if let Some(layout_id) = target.layout_id.as_deref() {
             self.select_layout_plugin(layout_id);
         }
+        self.expand_disclosure_for_focus(&target.focus_key);
         self.focus_revealed_row(target.scroll_key, target.focus_key, tx);
     }
 
@@ -669,6 +702,20 @@ impl SettingsState {
         self.flush_pending_rail_scroll(tx);
         self.flush_pending_focus(tx);
         true
+    }
+}
+
+fn disclosure_for_focus_key(focus_key: &str) -> Option<&'static str> {
+    match focus_key {
+        "appearance-backdrop-blur" | "appearance-unfocused-mult" => {
+            Some("appearance-transparency-tuning")
+        }
+        "appearance-glow-blur" | "appearance-glow-spread" => Some("appearance-glow-tuning"),
+        "appearance-shadow-blur" | "appearance-shadow-spread" | "appearance-shadow-offset-y" => {
+            Some("appearance-shadow-tuning")
+        }
+        "appearance-trans-rule-add-toggle" => Some("appearance-per-app-transparency"),
+        _ => None,
     }
 }
 

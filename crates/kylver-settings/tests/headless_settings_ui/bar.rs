@@ -407,6 +407,9 @@ fn bar_widget_drag_survives_same_page_nav_click_and_bar_reset() {
         });
         true
     });
+    step_expect_frame(&mut rt, "post-floating frame");
+    settle_drawer(&mut rt);
+    drain_layout(&mut rt, "post-floating drain layout frame");
     drag_to_left(&mut rt, "kylver.media", "post-nav");
     drain_layout(&mut rt, "post-nav drain layout frame");
     assert_eq!(

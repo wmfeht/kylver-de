@@ -9,8 +9,9 @@ use kylver_services::{MAX_RECENT_LIMIT, assign_pin_shortcut_slots};
 use rune::{Color, Cursor, Drag, El, Phase, Tx, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, Range, action_button, badge_pill, body_font, group_card, icon_button,
-    keyed_number_stepper, option_row, row_desc_font, section_heading, slider_field_el, switch_row,
+    BadgeTone, Range, action_button, badge_pill, body_font, focus_parent_if_collapsed, group_card,
+    icon_button, keyed_number_stepper, option_row, row_desc_font, section_heading, slider_field_el,
+    switch_row,
 };
 use crate::host::PinnedItemSummary;
 use crate::search::{SearchMeta, SearchQuery};
@@ -318,7 +319,7 @@ fn layout_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery)
     if AUTO_INSET_META.matches(query) || CUSTOM_INSET_META.matches(query) {
         rows.push(Some(auto_inset_row(look, cfg.top_inset_auto)));
     }
-    if CUSTOM_INSET_META.matches(query) {
+    if !cfg.top_inset_auto && CUSTOM_INSET_META.matches(query) {
         rows.push(Some(custom_inset_row(state)));
     }
     if MENU_DIM_META.matches(query) {
@@ -381,8 +382,15 @@ fn auto_inset_row(look: &KylverLook, top_inset_auto: bool) -> El {
         look,
         AUTO_INSET_META.row_spec(),
         top_inset_auto,
-        |s, auto, _| {
+        |s, auto, tx| {
             s.update_shell_config(|shell| shell.launcher.top_inset_auto = auto);
+            if auto {
+                let _ = focus_parent_if_collapsed(
+                    tx,
+                    "settings-switch-launcher-top-inset-auto",
+                    &["launcher-top-inset-px"],
+                );
+            }
         },
     )
 }

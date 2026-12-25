@@ -274,17 +274,13 @@ impl KylverState {
         };
         let theme = self.theme_store.snapshot();
         let trans = &theme.tokens.transparency;
-        let blur_px = if trans.backdrop_blur.is_finite() && trans.backdrop_blur > 0.0 {
-            trans.backdrop_blur.round().clamp(1.0, 64.0) as u32
-        } else {
-            0
-        };
+        let blur_px = effective_blur_px(trans);
         let ctx = TransparencyContext {
             is_focused,
             is_fullscreen,
             is_rune_surface: self.is_window_rune_surface(id),
             active_sync_plugins: self.sync_opacity_cache.plugins(),
-            theme_surface_opacity: trans.surface_opacity,
+            theme_surface_opacity: trans.effective_surface_opacity(),
             theme_unfocused_multiplier: trans.unfocused_multiplier,
             theme_backdrop_blur_px: blur_px,
         };
@@ -301,5 +297,16 @@ impl KylverState {
         };
         let is_focused = self.core.focused_window() == Some(id);
         self.resolve_window_transparency(id, is_focused, win.fullscreen)
+    }
+}
+
+fn effective_blur_px(trans: &kylver_tokens::TransparencyTokens) -> u32 {
+    if !trans.is_enabled() {
+        return 0;
+    }
+    if trans.backdrop_blur.is_finite() && trans.backdrop_blur > 0.0 {
+        trans.backdrop_blur.round().clamp(1.0, 64.0) as u32
+    } else {
+        0
     }
 }
