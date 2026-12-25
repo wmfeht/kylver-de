@@ -97,6 +97,9 @@ fn assert_narrow_layout(h: &mut HeadlessHarness, share: &str) {
     ] {
         assert_inside(element(&elements, name), frame);
     }
+    if share != "Share" {
+        assert_inside(element(&elements, "selection-summary"), frame);
+    }
     check_actions(&elements, share);
 }
 
@@ -310,4 +313,163 @@ fn card_labels_are_readable_with_and_without_focus_and_selection() {
         assert_card_labels(&h);
         h.press_key(Key::Tab);
     }
+}
+
+fn assert_summary_above_share(elements: &[ElementInfo]) {
+    let summary = element(elements, "selection-summary");
+    let share = element(elements, "share-btn");
+    assert!(
+        summary.rect[1] + summary.rect[3] <= share.rect[1],
+        "selection summary {:?} must sit above Share {:?}",
+        summary.rect,
+        share.rect
+    );
+}
+
+fn assert_summary_contrast(h: &HeadlessHarness, ids: &[&str]) {
+    let elements = h.elements();
+    let image = render(h);
+    assert_contrast(&image, element(&elements, "selection-summary-title"));
+    let clear = elements
+        .iter()
+        .find(|el| el.text.as_deref() == Some("Clear") && el.visible[3] > 0.0)
+        .expect("Clear button label");
+    assert_contrast(&image, clear);
+    for id in ids {
+        assert_contrast(&image, element(&elements, &format!("selection-name:{id}")));
+        let remove_btn = element(&elements, &format!("selection-remove:{id}"));
+        let remove_label = elements
+            .iter()
+            .find(|el| {
+                el.text.as_deref() == Some("×")
+                    && el.rect[0] >= remove_btn.rect[0]
+                    && el.rect[1] >= remove_btn.rect[1]
+                    && el.rect[0] + el.rect[2] <= remove_btn.rect[0] + remove_btn.rect[2]
+                    && el.rect[1] + el.rect[3] <= remove_btn.rect[1] + remove_btn.rect[3]
+            })
+            .expect("remove button glyph");
+        assert_contrast(&image, remove_label);
+    }
+}
+
+fn assert_visible_text(elements: &[ElementInfo], expected: &str) {
+    assert!(
+        elements
+            .iter()
+            .any(|el| el.text.as_deref() == Some(expected) && el.visible[3] > 0.0),
+        "missing visible text {expected:?}"
+    );
+}
+
+fn assert_card_offscreen(elements: &[ElementInfo], name: &str) {
+    let id = key(name);
+    let visible = elements
+        .iter()
+        .find(|el| el.key.as_ref() == Some(&id) && !el.exiting)
+        .is_some_and(|el| el.visible[3] > 0.0);
+    assert!(!visible, "{name} should be offscreen");
+}
+
+#[test]
+fn mixed_selection_summary_stays_visible_and_removes_offscreen_display() {
+    let mut h = picker();
+    let mut reply = h.hub().portal_picker().enqueue_test_request(request(true));
+    h.trigger_event("portal.changed", json!({}));
+    h.press_key(Key::Text(" ".into()));
+    h.press_key(Key::Tab);
+    h.advance(SETTLE);
+    let [x, y, _, _] = element(&h.elements(), "candidate-scroll").rect;
+    h.scroll_point(x + 40.0, y + 40.0, 0.0, -1000.0);
+    assert_card_visible(&mut h, 8);
+    assert!(h.click_key(&key("card:win8")));
+    for index in [6, 4, 2] {
+        h.press_key(Key::Up);
+        assert_card_visible(&mut h, index);
+    }
+
+    for theme in ["kylver", "kylver-light"] {
+        h.hub()
+            .preview_theme_preset(Some(theme))
+            .expect("built-in theme");
+        h.advance(SETTLE);
+        assert_summary_contrast(&h, &["desktop", "win8"]);
+    }
+    h.hub()
+        .preview_theme_preset(Some("kylver"))
+        .expect("restore default theme");
+    h.advance(SETTLE);
+
+    let elements = h.elements();
+    assert_card_offscreen(&elements, "card:desktop");
+    assert_card_offscreen(&elements, "card:win8");
+    assert_summary_above_share(&elements);
+    let summary = element(&elements, "selection-summary");
+    assert_inside(element(&elements, "selection-name:desktop"), summary);
+    assert_inside(element(&elements, "selection-name:win8"), summary);
+    assert_visible_text(&elements, "Selected: 1 display, 1 window");
+    check_actions(&elements, "Share (2)");
+
+    assert!(h.click_key(&key("selection-remove:desktop")));
+    h.advance(SETTLE);
+    let updated = h.elements();
+    let updated_summary = element(&updated, "selection-summary");
+    assert!(
+        !updated
+            .iter()
+            .any(|el| { el.key.as_deref() == Some(&key("selection-item:desktop")) && !el.exiting })
+    );
+    assert_inside(element(&updated, "selection-name:win8"), updated_summary);
+    assert_visible_text(&updated, "Selected window: Terminal 8");
+    check_actions(&updated, "Share");
+
+    assert!(h.click_key(&key("share-btn")));
+    let result = reply.try_recv().expect("reply").expect("confirmed");
+    assert_eq!(result, (true, r#"["win8"]"#.into(), false));
+}
+
+#[test]
+fn summary_names_every_display_and_scrolls_removable_windows() {
+    let mut h = picker();
+    let mut reply = h.hub().portal_picker().enqueue_test_request(request(true));
+    h.trigger_event("portal.changed", json!({}));
+    h.advance(SETTLE);
+    assert!(h.click_key(&key("card:desktop")));
+    assert!(h.click_key(&key("card:second")));
+    assert!(h.click_key(&key("source-tabs-window")));
+    h.advance(SETTLE);
+    for win in ["win1", "win2", "win3", "win4"] {
+        assert!(h.click_key(&key(&format!("card:{win}"))));
+    }
+    h.advance(SETTLE);
+
+    let elements = h.elements();
+    let summary = element(&elements, "selection-summary");
+    assert_summary_above_share(&elements);
+    assert_inside(element(&elements, "selection-name:desktop"), summary);
+    assert_inside(element(&elements, "selection-name:second"), summary);
+    let win_scroll = element(&elements, "selection-windows-scroll");
+    assert_inside(win_scroll, summary);
+
+    let [sx, sy, _, _] = win_scroll.rect;
+    h.scroll_point(sx + 20.0, sy + 20.0, 0.0, -400.0);
+    h.advance(SETTLE);
+    assert_inside(element(&h.elements(), "selection-name:win4"), win_scroll);
+
+    assert!(h.click_key(&key("selection-remove:win4")));
+    h.advance(SETTLE);
+    assert!(
+        !h.elements()
+            .iter()
+            .any(|el| { el.key.as_deref() == Some(&key("selection-item:win4")) && !el.exiting })
+    );
+    assert!(h.click_key(&key("share-btn")));
+    let result = reply.try_recv().expect("reply").expect("confirmed");
+    assert_eq!(
+        result,
+        (
+            true,
+            r#"["desktop","second","win1","win2","win3"]"#.into(),
+            false
+        )
+    );
 }
