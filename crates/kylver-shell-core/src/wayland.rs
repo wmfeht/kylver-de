@@ -41,6 +41,7 @@ mod events;
 mod idle;
 mod keyboard;
 mod manager;
+mod observation;
 mod panel;
 mod pointer;
 mod registry;
@@ -49,7 +50,7 @@ mod text_input;
 
 pub use axis::{PointerAxisState, WHEEL_DETENT_POINTS};
 pub use client::{WaylandClientError, WaylandShellClient};
-pub use events::{TrackedTouchEvent, WaylandEvent};
+pub use events::{InspectionTarget, TrackedTouchEvent, WaylandEvent};
 use keyboard::XkbState;
 pub use keyboard::{KeyRepeatInfo, translate_xkb_key};
 pub use pointer::translate_linux_button;
@@ -173,6 +174,7 @@ pub struct WaylandPanelHandle {
     panel: KylverShellPanelV1,
     compositor: wl_compositor::WlCompositor,
     qh: QueueHandle<WaylandShellState>,
+    supports_protection: bool,
     destroyed: bool,
 }
 
@@ -254,6 +256,7 @@ pub struct WaylandShellState {
     compositor: Option<wl_compositor::WlCompositor>,
     manager: Option<KylverShellManagerV1>,
     manager_version: u32,
+    pub(crate) offline_observations: bool,
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -326,6 +329,7 @@ impl WaylandShellState {
             panel,
             compositor: compositor.clone(),
             qh: self.qh.clone(),
+            supports_protection: manager.version() >= 10,
             destroyed: false,
         })
     }
@@ -615,15 +619,84 @@ impl Dispatch<wl_output::WlOutput, u32> for WaylandShellState {
 impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
     fn event(
         state: &mut Self,
-        _manager: &KylverShellManagerV1,
+        manager: &KylverShellManagerV1,
         event: kylver_shell_manager_v1::Event,
         _data: &(),
-        _conn: &Connection,
+        conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let Some(event) = manager::translate_event(event) {
-            state.events.push_back(event);
-        }
+        use kylver_shell_manager_v1::Event;
+        let (target, surface, client, decision) = match event {
+            Event::ObservePanel {
+                wl_surface_id,
+                reply,
+            } => {
+                state.observe_panel(manager, conn, wl_surface_id, reply);
+                return;
+            }
+            Event::RequestPanelUpdatesConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => (InspectionTarget::StatusBar, wl_surface_id, client, decision),
+            #[cfg(debug_assertions)]
+            Event::RequestWindowConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => (
+                InspectionTarget::FocusedWindow,
+                wl_surface_id,
+                client,
+                decision,
+            ),
+            #[cfg(debug_assertions)]
+            Event::RequestWindowUpdatesConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => (
+                InspectionTarget::FocusedWindowUpdates,
+                wl_surface_id,
+                client,
+                decision,
+            ),
+            #[cfg(debug_assertions)]
+            Event::RequestXwaylandWindowConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => (
+                InspectionTarget::XWaylandWindow,
+                wl_surface_id,
+                client,
+                decision,
+            ),
+            #[cfg(debug_assertions)]
+            Event::RequestXwaylandWindowUpdatesConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => (
+                InspectionTarget::XWaylandWindowUpdates,
+                wl_surface_id,
+                client,
+                decision,
+            ),
+            #[cfg(debug_assertions)]
+            Event::RequestLauncherConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => (InspectionTarget::Launcher, wl_surface_id, client, decision),
+            event => {
+                if let Some(event) = manager::manager_event(manager, event) {
+                    state.events.push_back(event);
+                }
+                return;
+            }
+        };
+        state.panel_consent(manager, conn, surface, target, client, decision);
     }
 }
 

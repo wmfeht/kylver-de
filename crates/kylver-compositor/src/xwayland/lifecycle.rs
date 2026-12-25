@@ -22,6 +22,7 @@ impl KylverState {
             .any(|w| w.window_id() == x11_id)
         {
             self.override_redirect_windows.push(window);
+            self.bump_structure();
         }
         self.sync_pointer_focus_if_changed(self.elapsed_ms());
         self.needs_redraw = true;
@@ -107,6 +108,7 @@ impl KylverState {
         self.override_redirect_windows
             .retain(|w| w.window_id() != x11_id);
         if self.override_redirect_windows.len() != prev_or_len {
+            self.bump_structure();
             self.sync_pointer_focus_if_changed(self.elapsed_ms());
             self.needs_redraw = true;
             return;
@@ -136,7 +138,10 @@ impl KylverState {
     }
 
     pub(super) fn disconnect_x11_windows(&mut self) {
-        self.override_redirect_windows.clear();
+        if !self.override_redirect_windows.is_empty() {
+            self.override_redirect_windows.clear();
+            self.bump_structure();
+        }
         let x11_ids: Vec<WindowId> = self.x11_to_window.values().copied().collect();
         self.x11_to_window.clear();
         for id in x11_ids {

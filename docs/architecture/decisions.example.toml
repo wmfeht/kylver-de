@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+enabled = false
+provider = "gemini"
+model = "gemini-decision-2"
+api_key_env = "GEMINI_API_KEY"
+timeout_ms = 5000
+max_requests = 16
+send_crop = false

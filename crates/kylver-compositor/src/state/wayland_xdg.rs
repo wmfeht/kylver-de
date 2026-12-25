@@ -271,6 +271,7 @@ impl XdgShellHandler for KylverState {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        self.bump_structure();
         let popup_kind = PopupKind::Xdg(surface.clone());
         let parent_win = find_popup_root_surface(&popup_kind)
             .ok()
@@ -297,6 +298,7 @@ impl XdgShellHandler for KylverState {
     }
 
     fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        self.bump_structure();
         self.popups.cleanup();
         self.sync_pointer_focus_if_changed(self.elapsed_ms());
         self.recompute_idle_inhibition(Instant::now());
@@ -401,10 +403,14 @@ impl XdgShellHandler for KylverState {
     }
 
     fn parent_changed(&mut self, surface: ToplevelSurface) {
+        self.bump_structure();
         let win_id = self
             .surface_to_window
             .get(&surface.wl_surface().id())
             .copied();
+        if let Some(id) = win_id {
+            self.headless_modal_parents.remove(&id);
+        }
         if self.has_elevated_dialogs() || win_id.is_some_and(|id| self.is_elevated_dialog(id)) {
             self.sync_core_modal_parents();
         }
@@ -426,6 +432,7 @@ impl XdgDialogHandler for KylverState {
         let Some(&id) = self.surface_to_window.get(&toplevel.wl_surface().id()) else {
             return;
         };
+        self.bump_structure();
         if is_modal {
             let was_focused = self.core.focused_window() == Some(id);
             self.modal_windows.insert(id);
@@ -438,6 +445,7 @@ impl XdgDialogHandler for KylverState {
         } else {
             let was_focused = self.core.focused_window() == Some(id);
             let parent_id = self.modal_parent_window(id);
+            self.headless_modal_parents.remove(&id);
             if self.modal_windows.remove(&id) {
                 self.sync_core_modal_parents();
                 self.restore_focus_after_modal(parent_id, was_focused);

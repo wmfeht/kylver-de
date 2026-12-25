@@ -69,12 +69,8 @@ impl KylverState {
         // 5. Abort pending `zwlr_screencopy` and `ext-image-copy-capture-v1` frames, drop queued
         //    screenshots, and stop any active screen recording immediately so locked credentials
         //    can never be captured.
-        if let Some(stop_event) = self.capture.abort_all_for_session_lock() {
-            self.shell.send_capture_event(&stop_event);
-        }
-        self.image_capture.abort_all_for_session_lock();
+        self.abort_protected_captures();
         let _ = self.hdr_store.force_clear_all_calibration_patches();
-        self.sync_x11_hidden_states();
 
         self.needs_redraw = true;
     }

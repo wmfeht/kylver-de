@@ -369,7 +369,17 @@ fn init_wayland_and_state(
         config.keybinds_path.clone(),
         config.settings_socket_path.clone(),
     )?;
+    #[cfg(debug_assertions)]
+    if crate::ipc::stop_drill_requested()
+        || crate::ipc::audio_demo_requested()
+        || crate::ipc::panel_inspection_requested()
+        || crate::ipc::window_inspection_requested()
+        || crate::ipc::launcher_inspection_requested()
+    {
+        state.suppress_activation_env = true;
+    }
     state.set_presentation_clock_id(hw.dev.presentation_clk_id);
+    state.max_outcome_strength = Some(kylver_protocol::automation::OutcomeStrength::Presented);
     Ok((
         StartupDisplayContext {
             display,
@@ -695,7 +705,10 @@ fn init_ipc_dmabuf_and_xwayland(
 ) -> StartupServices {
     let control_socket_path =
         resolve_control_socket_path(config.control_socket.as_deref(), &display_ctx.socket_name);
-    let ipc_server = match IpcServer::bind(control_socket_path) {
+    let ipc_server = match IpcServer::bind_with_broker(
+        control_socket_path,
+        config.broker_binary.as_deref(),
+    ) {
         Ok(srv) => Some(srv),
         Err(err) => {
             warn!(error = %err, "failed to bind DRM control IPC socket; continuing without kylverctl IPC");
@@ -763,7 +776,7 @@ fn publish_startup_session_env(
     );
     let session_env_pairs = session_env.as_pairs();
     let session_env_sync = SessionEnvSync::new();
-    let session_env_published = if !display_ctx.state.headless_mode {
+    let session_env_published = if display_ctx.state.should_publish_activation_env() {
         let report = session_env_sync.publish_startup(&session_env);
         debug!(
             systemd_updated = report.systemd_updated,

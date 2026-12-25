@@ -38,7 +38,7 @@ use smithay::{
             output_management::v1::server::zwlr_output_manager_v1::ZwlrOutputManagerV1,
             screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
         },
-        wayland_server::{DisplayHandle, backend::ClientId, protocol::wl_shm},
+        wayland_server::{DisplayHandle, Resource, backend::ClientId, protocol::wl_shm},
     },
     utils::{Logical, Point, Serial},
     wayland::{
@@ -217,6 +217,7 @@ state_parts! {
         decorations_dirty: bool,
         preferred_scale_sync_pending: bool,
         state_revision: u64,
+        structural_revision: u64,
         last_output_refresh_mhz: i32,
         needs_redraw: bool,
         next_client_buffer_id: u64,
@@ -254,23 +255,23 @@ state_parts! {
         cursor_status: CursorImageStatus,
     }
     defaults {
-        metadata_revision, input_store_explicit, device_summaries, pending_device_reconfig,
+        max_outcome_strength, metadata_revision, input_store_explicit, device_summaries, pending_device_reconfig,
         cursor_generation, device_scroll_factors, device_mapped_outputs,
         shell_restart_count, xwayland_restart_count, pending_shell_restart, shell_restart_phase,
         last_night_light_snapshot_push, headless_mode, suppress_activation_env, default_top_inset,
         modifiers, nested_alt_mod, keyboard_locks, pending_led_state, active_key_repeat,
         suppressed_keys, suppressed_pointer_buttons, suppressed_tablet_buttons,
         suppressed_tablet_tip,
-        modal_windows, xdg_dialog_surfaces, pending_toplevel_placement, unmapped_wayland_toplevels,
+        modal_windows, headless_modal_parents, xdg_dialog_surfaces, pending_toplevel_placement, unmapped_wayland_toplevels,
         pending_compositor_resize_serial, suppress_compositor_resize_serial_for,
-        pending_resize_anchors, last_visual_bell, system_bell_count, pending_bell_event,
+        pending_resize_anchors, broker_activity, broker_badge, last_visual_bell, system_bell_count, pending_bell_event,
         bell_last_ring_by_client, bell_last_unattributed_ring,
         dmabuf_global, capture_dmabuf_formats, capture_dmabuf_dev_t, drm_syncobj_state,
         pending_syncobj_sources, app_catalog_cache, pending_ghost_launches,
         unrouted_new_windows, wayland_window_pidfds, recent_overview_close_requests,
         clipboard_owner_client, clipboard_owner_source, primary_selection_owner_client,
         primary_selection_owner_source, pending_selection_owner_client,
-        pending_security_contexts, last_output_vblanks, pending_dpms_target_output,
+        pending_security_contexts, last_output_vblanks, presentation_evidence, pending_dpms_target_output,
         pending_dpms_apply, last_broadcast_lock_state, last_broadcast_dpms,
         xwm, xwayland_display, xwayland_client, xwayland_loop_handle,
         xwayland_needs_restart, last_xwayland_xft_dpi, popups,
@@ -397,7 +398,10 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
     );
     crate::idle::register_idle_notify_global(display_handle);
     crate::session_lock::register_session_lock_global(display_handle);
-    let _ = display_handle.create_global::<KylverState, KylverShellManagerV1, ()>(9, ());
+    let _ = display_handle.create_global::<KylverState, KylverShellManagerV1, ()>(
+        KylverShellManagerV1::interface().version,
+        (),
+    );
     let _ = display_handle.create_global::<KylverState, KylverRuneSurfaceManagerV1, ()>(2, ());
     let _ = display_handle.create_global::<KylverState, ZwlrScreencopyManagerV1, ()>(3, ());
     crate::image_capture::register_image_capture_globals(display_handle);
@@ -713,6 +717,7 @@ fn init_runtime(
         decorations_dirty: true,
         preferred_scale_sync_pending: false,
         state_revision: 1,
+        structural_revision: 1,
         last_output_refresh_mhz: 60_000,
         needs_redraw: true,
         next_client_buffer_id: 1,

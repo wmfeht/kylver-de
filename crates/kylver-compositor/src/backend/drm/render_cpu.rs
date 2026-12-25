@@ -185,6 +185,7 @@ fn render_scene_into_cpu_target(
             target_source_key: None,
         },
         StageBScanoutSubmission {
+            contents: Some(&mut slot.rendered),
             acquire_slot: None,
             release_slot: None,
             explicit_sync: Some(StageBExplicitSyncBatch {
@@ -426,12 +427,17 @@ fn record_cpu_fallback_submitted(
     slot.primary_plane_has_damage_clips = false;
     slot.damage_tracker.invalidate_full();
     slot.active_overlay_planes.clear();
-    slot.pending_frame = Some(PresentedFrame::new(
+    let receipts = slot.take_receipts(rt);
+    slot.pending_frame = Some(PresentedFrame::composited(
         PresentedBuffer::CompositedDumb {
             slot_index,
             _slot: dumb_slot,
         },
         feedbacks,
+        std::mem::take(&mut slot.rendered),
+        receipts,
+        None,
+        ctx.broker_badge,
     ));
     slot.vblank_pending = true;
     slot.clear_async_flip_state();

@@ -148,6 +148,7 @@ pub struct CompositorConfig {
     /// ([`ShellOwnershipMode::CompositorOwned`]) and `SO_PEERCRED` canonical path verification
     /// ([`ShellOwnershipMode::ExternalSystemd`]).
     pub shell_binary: Option<PathBuf>,
+    pub broker_binary: Option<PathBuf>,
     /// Whether `kylver` was launched as a full login session entrypoint (`--session`).
     pub session_mode: bool,
     /// Whether `systemd --user` supervision (`kylver-session.target`) may be used when
@@ -190,6 +191,7 @@ impl Default for CompositorConfig {
             settings_socket_path: None,
             shell_ownership: ShellOwnershipMode::Disabled,
             shell_binary: None,
+            broker_binary: None,
             session_mode: false,
             allow_systemd_session: false,
             enable_autostart: false,

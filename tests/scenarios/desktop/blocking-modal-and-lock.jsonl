@@ -1,0 +1,35 @@
+{"version":1,"scenario":"blocking-modal-and-lock","host":"isolated","backend":"headless"}
+{"remember":{"output":0},"as":"screen"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"parent"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture2"}},"as":"dialog"}
+{"window":{"ref":"parent","action":"focus"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"parent","focused":true}},"message":"Parent window starts focused"}
+{"expect":{"blocking_modal":{"active":false}},"message":"No blocking modal is active initially"}
+{"fault":{"set_modal":"dialog","parent":"parent"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"dialog","modal_parent":"parent"}},"message":"Dialog records its modal parent"}
+{"expect":{"blocking_modal":{"active":true,"ref":"dialog"}},"message":"Dialog is the active blocking modal"}
+{"window":{"ref":"parent","action":"focus"},"expect_error":"blocked"}
+{"window":{"ref":"parent","action":"stash"},"expect_error":"blocked"}
+{"desktop":{"action":"switch_workspace","output":"screen","workspace":2},"expect_error":"blocked"}
+{"desktop":{"action":"overview.open"},"expect_error":"blocked"}
+{"window":{"ref":"dialog","action":"focus"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"dialog","focused":true}},"message":"Blocking dialog itself can take focus"}
+{"window":{"ref":"dialog","action":"close"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"dialog","absent":true}},"message":"Closing the dialog removes it"}
+{"expect":{"blocking_modal":{"active":false}},"message":"Blocking modal clears after closing the dialog"}
+{"window":{"ref":"parent","action":"focus"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"parent","focused":true}},"message":"Parent regains focus after dialog dismissal"}
+{"fault":{"set_locked":true}}
+{"window":{"ref":"parent","action":"focus"},"expect_error":"session_locked"}
+{"desktop":{"action":"overview.open"},"expect_error":"session_locked"}
+{"fault":{"set_locked":false}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"parent","focused":true}},"message":"Unlocked desktop restores normal state"}
+{"desktop":{"action":"switch_workspace","output":"screen","workspace":2}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"screen","workspace":2}},"message":"Workspace switch succeeds after unlock"}

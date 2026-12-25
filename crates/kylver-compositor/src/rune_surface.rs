@@ -164,7 +164,7 @@ pub struct RuneSurfaceState {
     surfaces: HashMap<ObjectId, RuneSurfaceRecord>,
     panel_to_surface: BTreeMap<PanelId, ObjectId>,
     removed_panel_ids: Vec<PanelId>,
-    pending_frame_dones: Vec<(PanelId, u32, u32)>,
+    pub(crate) pending_frame_dones: Vec<(PanelId, u32, u32)>,
     atlas_resync_needed: bool,
 }
 

@@ -22,7 +22,10 @@ use rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::protocol::{
     wl_compositor::WlCompositor, wl_registry::WlRegistry, wl_surface::WlSurface,
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::{
+    dialog::v1::client::{xdg_dialog_v1::XdgDialogV1, xdg_wm_dialog_v1::XdgWmDialogV1},
+    shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+};
 
 use crate::shell_protocol::{HDR_POPOVER_PANEL_KEY, PanelBlurRect};
 
@@ -39,6 +42,13 @@ pub(super) struct HdrShellClient {
     pub(super) hdr_revert_events: Vec<(String, u32, String)>,
     pub(super) keybinds_snapshots: Vec<String>,
     pub(super) panel_events: Vec<String>,
+    pub(super) observations: Vec<(u32, OwnedFd)>,
+    pub(super) launcher_consents: Vec<(u32, OwnedFd, OwnedFd)>,
+    pub(super) window_updates_consents: Vec<(u32, OwnedFd, OwnedFd)>,
+    pub(super) xwayland_window_updates_consents: Vec<(u32, OwnedFd, OwnedFd)>,
+    pub(super) window_consents: Vec<(u32, OwnedFd, OwnedFd)>,
+    pub(super) xwayland_window_consents: Vec<(u32, OwnedFd, OwnedFd)>,
+    pub(super) consents: Vec<(u32, OwnedFd, OwnedFd)>,
 }
 
 impl HdrShellClient {
@@ -102,6 +112,58 @@ impl HandleEvent<ClientManager> for HdrShellClient {
         _: (&ClientManager, &QueueHandle<Self>),
     ) {
         match event {
+            ClientManagerEvent::RequestLauncherConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => {
+                self.launcher_consents
+                    .push((wl_surface_id, client, decision));
+            }
+            ClientManagerEvent::RequestXwaylandWindowUpdatesConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => {
+                self.xwayland_window_updates_consents
+                    .push((wl_surface_id, client, decision));
+            }
+            ClientManagerEvent::RequestWindowUpdatesConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => {
+                self.window_updates_consents
+                    .push((wl_surface_id, client, decision));
+            }
+            ClientManagerEvent::RequestXwaylandWindowConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => {
+                self.xwayland_window_consents
+                    .push((wl_surface_id, client, decision));
+            }
+            ClientManagerEvent::RequestWindowConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => {
+                self.window_consents.push((wl_surface_id, client, decision));
+            }
+            ClientManagerEvent::RequestPanelUpdatesConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => {
+                self.consents.push((wl_surface_id, client, decision));
+            }
+            ClientManagerEvent::ObservePanel {
+                wl_surface_id,
+                reply,
+            } => {
+                self.observations.push((wl_surface_id, reply));
+            }
             ClientManagerEvent::StateSnapshot { json_payload } => {
                 self.inline_snapshot_bytes.push(json_payload.len());
                 self.record_snapshot(json_payload);
@@ -165,11 +227,14 @@ impl HandleEvent<ClientPanel> for HdrShellClient {
 struct AppClient {
     comp: Option<WlCompositor>,
     wm: Option<xdg_wm_base::XdgWmBase>,
+    dialogs: Option<XdgWmDialogV1>,
 }
 delegate_dispatch!(AppClient: [WlRegistry: ()] => TestDispatch);
 delegate_dispatch!(AppClient: [xdg_wm_base::XdgWmBase: ()] => TestDispatch);
 delegate_dispatch!(AppClient: [xdg_surface::XdgSurface: ()] => TestDispatch);
 impl crate::shell_protocol::test_client::XdgTestClient for AppClient {}
+wayland_client::delegate_noop!(AppClient: ignore XdgWmDialogV1);
+wayland_client::delegate_noop!(AppClient: ignore XdgDialogV1);
 wayland_client::delegate_noop!(AppClient: ignore WlCompositor);
 wayland_client::delegate_noop!(AppClient: ignore WlSurface);
 wayland_client::delegate_noop!(AppClient: ignore xdg_toplevel::XdgToplevel);
@@ -189,6 +254,7 @@ impl HandleEvent<WlRegistry> for AppClient {
         {
             match interface.as_str() {
                 "wl_compositor" => self.comp = Some(reg.bind(name, version.min(6), qh, ())),
+                "xdg_wm_dialog_v1" => self.dialogs = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => self.wm = Some(reg.bind(name, version.min(5), qh, ())),
                 _ => {}
             }
@@ -196,14 +262,67 @@ impl HandleEvent<WlRegistry> for AppClient {
     }
 }
 
+struct AppWindow {
+    surface: WlSurface,
+    xdg: xdg_surface::XdgSurface,
+    toplevel: xdg_toplevel::XdgToplevel,
+}
+
+impl AppClient {
+    fn window(&self, qh: &QueueHandle<Self>) -> AppWindow {
+        let surface = self.comp.as_ref().expect("comp").create_surface(qh, ());
+        let xdg = self
+            .wm
+            .as_ref()
+            .expect("wm")
+            .get_xdg_surface(&surface, qh, ());
+        let toplevel = xdg.get_toplevel(qh, ());
+        AppWindow {
+            surface,
+            xdg,
+            toplevel,
+        }
+    }
+}
+
 pub(super) struct MappedApp {
-    _conn: Connection,
-    _queue: wayland_client::EventQueue<AppClient>,
-    _app: AppClient,
-    _surface: WlSurface,
-    _xdg: xdg_surface::XdgSurface,
-    _toplevel: xdg_toplevel::XdgToplevel,
+    conn: Connection,
+    queue: wayland_client::EventQueue<AppClient>,
+    app: AppClient,
+    parent: AppWindow,
     pub(super) window_id: WindowId,
+}
+
+pub(super) struct Modal {
+    window: AppWindow,
+    role: XdgDialogV1,
+}
+
+impl MappedApp {
+    pub(super) fn open_modal(&mut self, server: Server<'_>) -> Modal {
+        let qh = self.queue.handle();
+        let window = self.app.window(&qh);
+        window.toplevel.set_parent(Some(&self.parent.toplevel));
+        window.toplevel.set_title("Private dialog".into());
+        let role = self
+            .app
+            .dialogs
+            .as_ref()
+            .expect("xdg_wm_dialog_v1")
+            .get_xdg_dialog(&window.toplevel, &qh, ());
+        role.set_modal();
+        window.surface.commit();
+        pump(server, (&self.conn, &mut self.queue, &mut self.app), 6);
+        Modal { window, role }
+    }
+
+    pub(super) fn close_modal(&mut self, server: Server<'_>, modal: Modal) {
+        modal.role.destroy();
+        modal.window.toplevel.destroy();
+        modal.window.xdg.destroy();
+        modal.window.surface.destroy();
+        pump(server, (&self.conn, &mut self.queue, &mut self.app), 6);
+    }
 }
 
 pub(super) fn map_wayland_toplevel(
@@ -223,25 +342,17 @@ pub(super) fn map_wayland_toplevel(
     let mut app = AppClient::default();
     let _reg = conn.display().get_registry(&qh, ());
     pump((display, state), (&conn, &mut queue, &mut app), 4);
-    let surface = app.comp.as_ref().expect("comp").create_surface(&qh, ());
-    let xdg = app
-        .wm
-        .as_ref()
-        .expect("wm")
-        .get_xdg_surface(&surface, &qh, ());
-    let toplevel = xdg.get_toplevel(&qh, ());
-    toplevel.set_app_id(app_id.to_owned());
-    toplevel.set_title(title.to_owned());
-    surface.commit();
+    let parent = app.window(&qh);
+    parent.toplevel.set_app_id(app_id.to_owned());
+    parent.toplevel.set_title(title.to_owned());
+    parent.surface.commit();
     pump((display, state), (&conn, &mut queue, &mut app), 6);
     let window_id = *state.core.window_order().last().expect("mapped window");
     MappedApp {
-        _conn: conn,
-        _queue: queue,
-        _app: app,
-        _surface: surface,
-        _xdg: xdg,
-        _toplevel: toplevel,
+        conn,
+        queue,
+        app,
+        parent,
         window_id,
     }
 }
@@ -344,8 +455,8 @@ fn v7_hdr_events_are_gated_by_manager_version_and_truncate_or_use_fd() {
     let (_tmp, mut display, mut state, _dp1, _dp2) = make_hdr_state("kylver-hdr-v7-gate");
     let (v6_conn, mut v6_q, mut v6) = connect_client(&mut display, &mut state, 6);
     let (v7_conn, mut v7_q, mut v7) = connect_client(&mut display, &mut state, 7);
-    assert_eq!(v6.advertised_version, Some(9));
-    assert_eq!(v7.advertised_version, Some(9));
+    assert_eq!(v6.advertised_version, Some(18));
+    assert_eq!(v7.advertised_version, Some(18));
 
     state
         .shell
@@ -665,7 +776,7 @@ fn v8_keybinds_snapshot_is_version_gated_and_sent_out_of_band() {
     let (_tmp, mut display, mut state, _dp1, _dp2) = make_hdr_state("kylver-keybinds-v8-gate");
     let (v7_conn, mut v7_q, mut v7) = connect_client(&mut display, &mut state, 7);
     let (v8_conn, mut v8_q, mut v8) = connect_client(&mut display, &mut state, 8);
-    assert_eq!(v8.advertised_version, Some(9));
+    assert_eq!(v8.advertised_version, Some(18));
 
     pump(
         (&mut display, &mut state),

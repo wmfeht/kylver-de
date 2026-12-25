@@ -131,6 +131,7 @@ impl KylverState {
     ) -> OutputId {
         let had_independent = self.outputs.iter().any(ManagedOutput::is_independent);
         let id = self.outputs.register_output(&self.display_handle, info);
+        self.invalidate_broker_badge();
         if let Some(managed) = self.outputs.get(id) {
             let core_spec = managed.to_core_state(1, 1, OutputInsets::default());
             if let Some(ident) = identity {
@@ -165,6 +166,7 @@ impl KylverState {
         }
 
         let (removed, unmirrored) = self.outputs.remove_output(&self.display_handle, id)?;
+        self.invalidate_broker_badge();
         let _ = self.gamma_control.handle_output_removed(id);
         self.color_management.mark_output_inert(id);
         self.color_management.clear_output_primaries(id);
@@ -390,6 +392,7 @@ impl KylverState {
         }
 
         let reconf = self.apply_output_registry_update(id, info, old_name.as_deref())?;
+        self.invalidate_broker_badge();
         self.cleanup_reconfigured_output_state(id, &reconf, old_name.as_deref());
         self.sync_reconfigured_output_panels(id, &reconf);
         self.recompute_idle_inhibition(Instant::now());

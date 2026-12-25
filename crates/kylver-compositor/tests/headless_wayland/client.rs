@@ -21,11 +21,26 @@ fn on_wl_registry(
             "wl_compositor" => {
                 state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
             }
+            "wl_subcompositor" => {
+                state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
+            }
             "wl_shm" => {
                 state.shm = Some(registry.bind(name, version.min(1), qh, ()));
             }
+            "wp_viewporter" => {
+                state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+            }
             "xdg_wm_base" => {
                 state.wm_base = Some(registry.bind(name, version.min(5), qh, ()));
+            }
+            "zxdg_exporter_v2" => {
+                state.exporter = Some(registry.bind(name, version.min(1), qh, ()));
+            }
+            "zxdg_importer_v2" => {
+                state.importer = Some(registry.bind(name, version.min(1), qh, ()));
+            }
+            "xdg_wm_dialog_v1" => {
+                state.dialog_manager = Some(registry.bind(name, version.min(1), qh, ()));
             }
             "zxdg_decoration_manager_v1" => {
                 state.decoration_manager = Some(registry.bind(name, version.min(1), qh, ()));
@@ -109,7 +124,24 @@ fn on_zxdg_toplevel_decoration_v1(
     }
 }
 
+dispatch!(TestClient, ZxdgExportedV2, () => on_exported);
+
+fn on_exported(state: &mut TestClient, event: zxdg_exported_v2::Event) {
+    if let zxdg_exported_v2::Event::Handle { handle } = event {
+        state.exported_handle = Some(handle);
+    }
+}
+
+wayland_client::delegate_noop!(TestClient: ignore ZxdgExporterV2);
+wayland_client::delegate_noop!(TestClient: ignore ZxdgImporterV2);
+wayland_client::delegate_noop!(TestClient: ignore ZxdgImportedV2);
+wayland_client::delegate_noop!(TestClient: ignore XdgWmDialogV1);
+wayland_client::delegate_noop!(TestClient: ignore XdgDialogV1);
 wayland_client::delegate_noop!(TestClient: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(TestClient: ignore wl_subcompositor::WlSubcompositor);
+wayland_client::delegate_noop!(TestClient: ignore wl_subsurface::WlSubsurface);
+wayland_client::delegate_noop!(TestClient: ignore WpViewporter);
+wayland_client::delegate_noop!(TestClient: ignore WpViewport);
 wayland_client::delegate_noop!(TestClient: ignore wl_region::WlRegion);
 wayland_client::delegate_noop!(TestClient: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(TestClient: ignore wl_shm::WlShm);
@@ -170,6 +202,7 @@ fn on_wl_pointer(state: &mut TestClient, event: wl_pointer::Event) {
             state.pointer_buttons.push((button, btn_state));
             if btn_state == wl_pointer::ButtonState::Pressed {
                 state.last_button_press_serial = Some(serial);
+                state.pointer_press_local = state.last_pointer_local;
             }
         }
         wl_pointer::Event::Motion {
@@ -180,6 +213,10 @@ fn on_wl_pointer(state: &mut TestClient, event: wl_pointer::Event) {
             state.pointer_motion_count += 1;
             state.last_pointer_local = Some((surface_x, surface_y));
         }
+        wl_pointer::Event::AxisDiscrete {
+            axis: WEnum::Value(axis),
+            discrete,
+        } => state.pointer_steps.push((axis, discrete)),
         wl_pointer::Event::Axis {
             axis: WEnum::Value(axis),
             value,

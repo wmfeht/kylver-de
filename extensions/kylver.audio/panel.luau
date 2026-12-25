@@ -323,6 +323,7 @@ local function build_device_row(
 
 	return ui.row({
 		key = key_prefix .. ":" .. tostring(dev.id),
+		a11y_label = Panel.device_label(dev),
 		width = row_w,
 		align = "center",
 		gap = 8,
@@ -360,6 +361,7 @@ local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 	local header_children: { ViewNode } = {
 		ui.button({
 			key = "stream_mute:" .. tostring(st.id),
+			a11y_label = (if st.muted then "Unmute " else "Mute ") .. Panel.stream_label(st),
 			label = "",
 			icon = icon,
 			variant = if st.muted then "danger" else "ghost",
@@ -506,6 +508,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 			border_width = if out_muted then 1 else nil,
 			hover_bg = "hover",
 			opacity = if sink == nil then 0.5 else 1.0,
+			a11y_label = if out_muted then "Unmute default output" else "Mute default output",
 			tooltip = if out_muted then "Unmute default output" else "Mute default output",
 			on_press = if sink ~= nil then "toggle_output_mute" else nil,
 		}, {
@@ -601,6 +604,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 				padding = 0,
 				justify = "center",
 				disabled = sink == nil,
+				a11y_label = if out_muted then "Unmute output" else "Mute output",
 				tooltip = if out_muted then "Unmute output" else "Mute output",
 				on_press = "toggle_output_mute",
 			}),
@@ -678,6 +682,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 				padding = 0,
 				justify = "center",
 				disabled = src == nil,
+				a11y_label = if in_muted then "Unmute microphone" else "Mute microphone",
 				tooltip = if in_muted then "Unmute microphone" else "Mute microphone",
 				on_press = "toggle_input_mute",
 			}),

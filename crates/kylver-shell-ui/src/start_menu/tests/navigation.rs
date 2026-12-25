@@ -125,6 +125,45 @@ fn escape_clears_query_first_then_dismisses_and_scrim_click_dismisses() {
     assert_eq!(menu.actions(), vec![ShellAction::HideLauncher]);
 }
 
+#[track_caller]
+fn assert_selected(menu: &mut MenuPanel, key: &str, role: &str) {
+    use kylver_protocol::automation::ControlState;
+    menu.panel.observe_next_frame(1);
+    menu.frame(FRAME);
+    let runtime = menu.panel.cpu_runtime();
+    let tree = menu
+        .panel
+        .panel_tree(1, runtime.frame_seq())
+        .expect("launcher observation");
+    let mut selected = tree
+        .nodes
+        .iter()
+        .filter(|node| node.states.contains(&ControlState::Selected));
+    let row = selected.next().expect("selected launcher item");
+    assert!(selected.next().is_none(), "ambiguous selection");
+    assert_eq!(row.role, role);
+    let (bounds, _) = runtime.runtime().presented(key).expect("visible item");
+    assert_eq!(row.bounds_logical, bounds.map(f64::from));
+}
+
+#[test]
+fn launcher_selection_tracks_the_active_pane_and_calculator() {
+    let state = fixture_state();
+    let mut menu = MenuPanel::visible(state);
+    menu.panel.on_keyboard_enter();
+    let first = tree_row_key(&menu.state().tree_rows[0].item_id);
+    assert_selected(&mut menu, &first, "option");
+    menu.press(Key::Tab);
+    let pin = pinned_tile_key(&menu.state().pinned_tiles[0].item_id);
+    assert_selected(&mut menu, &pin, "option");
+    menu.type_text("6 * 7");
+    assert_eq!(
+        menu.state().search_rows[0].section,
+        SearchSection::Calculator
+    );
+    assert_selected(&mut menu, &row_element_key(0), "option");
+}
+
 #[test]
 fn keyboard_navigation_ctrl_shortcuts_and_collapsible_recent_folder() {
     let mut menu = MenuPanel::default_visible();
@@ -255,4 +294,18 @@ fn ctrl_comma_and_settings_menu_item_emit_open_settings_and_hide_launcher() {
         state.take_actions(),
         vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
     );
+}
+
+#[test]
+fn keyboard_search_ignores_jitter_until_pointer_motion_accumulates() {
+    let mut state = fixture_state();
+    state.set_query("r");
+    assert!(state.search_rows.len() > 1);
+    let origin = PointerPress { x: 40.0, y: 60.0 };
+    state.hover_search_row(0, origin);
+    state.step_selection(1, None);
+    assert!(!state.hover_search_row(0, PointerPress { x: 41., ..origin }));
+    assert_eq!(state.search_selected, 1);
+    assert!(state.hover_search_row(0, PointerPress { x: 42., ..origin }));
+    assert_eq!(state.search_selected, 0);
 }

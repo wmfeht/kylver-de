@@ -13,6 +13,7 @@ use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
 pub use dispatch::{ShellAction, ShellDispatcher};
+use kylver_protocol::ipc::broker::panel::PanelTree;
 use kylver_protocol::shm_ring::{FrameCommitMeta, PanelGlassSpec};
 use kylver_services::{ServiceSlice, ShellSnapshot};
 use rune::{Cx, El, KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, Tx, WheelEvent};
@@ -237,6 +238,38 @@ pub struct PanelBlurRect {
 /// Implemented automatically by [`crate::RunePanelComponent`] (for stateful concrete Rune
 /// state types `S`) and [`crate::ComponentPanelDriver`] (for [`ShellComponent`] trait objects).
 pub trait PanelDriver: 'static {
+    fn observe_next_frame(&mut self, _wl_surface_id: u32) {}
+
+    fn panel_tree(&self, _wl_surface_id: u32, _frame_seq: u32) -> Option<&PanelTree> {
+        None
+    }
+
+    fn dispatch_verified_control(
+        &mut self,
+        _target: crate::panel_runtime::ControlTarget,
+        _decide: &mut crate::panel_runtime::ControlActionDecider<'_>,
+    ) -> Result<bool, kylver_protocol::automation::ErrorCode> {
+        Err(kylver_protocol::automation::ErrorCode::Unsupported)
+    }
+
+    fn revoke_observation(&mut self) {}
+
+    fn is_protected(&self) -> bool {
+        false
+    }
+
+    fn sanitized_a11y_tree(&self) -> Option<crate::a11y::SanitizedTree> {
+        None
+    }
+
+    fn apply_a11y_action(
+        &mut self,
+        _request: rune::rune_a11y::ActionRequest,
+        _keys: &std::collections::HashMap<rune::rune_a11y::NodeId, String>,
+    ) -> bool {
+        false
+    }
+
     /// Returns this panel's declarative [`SurfaceSpec`].
     fn spec(&self) -> &SurfaceSpec;
 
@@ -437,6 +470,12 @@ impl ComponentHost {
 /// For components that benefit from owning a dedicated concrete Rune state type `S` (such as a
 /// text-input-heavy launcher or rich status bar), see [`crate::RunePanelComponent`].
 pub trait ShellComponent: 'static {
+    fn protected_primary_button(&mut self, _key: Option<&str>, _pressed: bool) {}
+
+    fn is_protected(&self) -> bool {
+        false
+    }
+
     /// Declares this component's panel role, layer, placement, and glass defaults.
     fn spec(&self) -> SurfaceSpec;
 

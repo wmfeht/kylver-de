@@ -4,6 +4,7 @@
 
 mod cli;
 mod doctor;
+mod drive;
 mod format;
 #[cfg(test)]
 mod tests;
@@ -25,7 +26,7 @@ use crate::format::{
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let mut stdout = io::stdout().lock();
+    let mut stdout = io::stdout();
     let mut stderr = io::stderr().lock();
     execute(&cli, &mut stdout, &mut stderr)
 }
@@ -33,10 +34,14 @@ fn main() -> ExitCode {
 /// Executes a parsed [`Cli`] invocation (locally for `doctor`, or over the resolved compositor
 /// Unix socket for IPC subcommands) and writes formatted output to `out` or error details to `err`.
 fn execute(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
-    if let Command::Doctor { strict } = &cli.command {
+    if let Command::Drive(options) = &cli.command {
+        return drive::execute(options, cli.socket.clone(), out, err);
+    }
+    if let Command::Doctor { strict, automation } = &cli.command {
         let ctx = DoctorContext::from_env(cli.socket.clone());
         let options = DoctorOptions {
             strict: *strict,
+            automation: *automation,
             json: cli.json,
         };
         return execute_doctor(&ctx, options, out, err);
@@ -129,6 +134,7 @@ fn emit_ipc_response<O: Write, E: Write>(
 }
 
 struct DoctorOptions {
+    automation: bool,
     strict: bool,
     json: bool,
 }
@@ -141,7 +147,11 @@ fn execute_doctor(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> ExitCode {
-    let report = run_doctor(ctx);
+    let report = if options.automation {
+        doctor::automation::report(ctx)
+    } else {
+        run_doctor(ctx)
+    };
     let rendered = match format_doctor_report(&report, options.json) {
         Ok(rendered) => rendered,
         Err(format_err) => {

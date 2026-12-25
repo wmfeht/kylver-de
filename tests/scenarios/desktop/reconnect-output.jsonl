@@ -1,0 +1,23 @@
+{"version":1,"scenario":"reconnect-output","host":"isolated","backend":"headless"}
+{"remember":{"output":0},"as":"primary"}
+{"fault":{"hotplug_output":true}}
+{"settle":{"timeout_ms":5000}}
+{"remember":{"output":1},"as":"original"}
+{"expect":{"output":{"ref":"original","workspace":1,"scale_120":180,"transform":1,"bounds_logical":[1440,0,720,1280]}},"message":"The rotated 1.5× display starts beside the primary on workspace one"}
+{"desktop":{"action":"switch_workspace","output":"original","workspace":2}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"original","workspace":2}},"message":"The secondary switched to workspace two"}
+{"expect":{"output":{"ref":"primary","workspace":1}},"message":"The primary stayed on workspace one"}
+{"fault":{"hotplug_output":false}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"original","absent":true}},"message":"Disconnect retired the secondary reference"}
+{"expect":{"output":{"ref":"primary","workspace":1}},"message":"The primary stayed available through disconnect"}
+{"fault":{"hotplug_output":true}}
+{"settle":{"timeout_ms":5000}}
+{"remember":{"output":1},"as":"replacement"}
+{"expect":{"output":{"ref":"original","absent":true}},"message":"Reconnecting the same display kept the old reference retired"}
+{"expect":{"output":{"ref":"replacement","layout":"master","scale_120":180,"transform":1,"bounds_logical":[1440,0,720,1280]}},"message":"The new reference identifies the rotated display"}
+{"desktop":{"action":"set_layout","output":"replacement","layout":"dwindle"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"replacement","layout":"dwindle"}},"message":"Only the fresh secondary reference applied the new layout"}
+{"expect":{"output":{"ref":"primary","workspace":1,"layout":"master"}},"message":"The original primary reference retained its workspace and layout"}

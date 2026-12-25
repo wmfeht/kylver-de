@@ -15,9 +15,14 @@ use std::{
 use anyhow::Context;
 
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, bind_listener};
+use smithay::backend::input::{
+    ButtonState, Device, DeviceCapability, Event, InputBackend, InputEvent, KeyState,
+    KeyboardKeyEvent, Keycode, PointerButtonEvent,
+};
 use tracing::{debug, info, warn};
 
 use super::{
+    broker::BrokerProbe,
     dispatch::{DispatchOutcome, handle_request},
     shell::format_shell_reply,
 };
@@ -86,6 +91,7 @@ pub(super) fn accept_peer_if_authorized(
 /// Non-blocking Unix domain socket server implementing the `kylverctl` JSON-line control plane.
 pub struct IpcServer {
     listener: UnixListener,
+    broker: Option<BrokerProbe>,
     socket_path: PathBuf,
     readers: Vec<PendingReader>,
     pending_replies: HashMap<u32, PendingShellReply>,
@@ -100,6 +106,13 @@ impl IpcServer {
     /// # Errors
     /// Returns an error if binding the Unix socket or switching it to non-blocking mode fails.
     pub fn bind(socket_path: PathBuf) -> anyhow::Result<Self> {
+        Self::bind_with_broker(socket_path, None)
+    }
+
+    pub(crate) fn bind_with_broker(
+        socket_path: PathBuf,
+        binary: Option<&Path>,
+    ) -> anyhow::Result<Self> {
         let listener = bind_listener(&socket_path)
             .with_context(|| format!("failed to bind control socket {}", socket_path.display()))?;
         listener
@@ -108,12 +121,148 @@ impl IpcServer {
         info!(path = %socket_path.display(), "kylver control IPC socket listening");
         Ok(Self {
             listener,
+            broker: BrokerProbe::bind(&socket_path, binary),
             socket_path,
             readers: Vec::new(),
             pending_replies: HashMap::new(),
             pending_restarts: Vec::new(),
             writers: Vec::new(),
         })
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn enable_nested_stop_escape(&mut self) {
+        if let Some(broker) = &mut self.broker {
+            broker.nested_stop_escape = true;
+        }
+    }
+
+    pub(crate) fn intercept_broker_stop<B: InputBackend>(
+        &mut self,
+        state: &KylverState,
+        input: &InputEvent<B>,
+    ) -> bool {
+        const BTN_LEFT: u32 = 0x110;
+        match input {
+            InputEvent::Keyboard { event } => {
+                self.intercept_broker_key(state, event.key_code(), event.state(), || {
+                    event.device().id()
+                })
+            }
+            InputEvent::PointerButton { event } if event.button_code() == BTN_LEFT => {
+                self.intercept_broker_primary(state, event.state(), || event.device().id())
+            }
+            InputEvent::DeviceRemoved { device }
+                if device.has_capability(DeviceCapability::Keyboard)
+                    || device.has_capability(DeviceCapability::Pointer) =>
+            {
+                if let Some(broker) = &mut self.broker {
+                    broker.remove_device(state, &device.id());
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn intercept_broker_primary(
+        &mut self,
+        state: &KylverState,
+        transition: ButtonState,
+        device: impl FnOnce() -> String,
+    ) -> bool {
+        self.broker
+            .as_mut()
+            .is_some_and(|broker| broker.primary_button(state, transition, device))
+    }
+
+    pub(crate) fn intercept_broker_key(
+        &mut self,
+        state: &KylverState,
+        key: Keycode,
+        transition: KeyState,
+        keyboard: impl FnOnce() -> String,
+    ) -> bool {
+        self.broker
+            .as_mut()
+            .is_some_and(|broker| broker.physical_key(state, (key, transition), keyboard))
+    }
+
+    pub(crate) fn suspend_broker(&mut self, state: &KylverState) {
+        if let Some(broker) = &mut self.broker {
+            broker.suspend(state);
+        }
+    }
+
+    pub(crate) fn flush_broker_releases(&mut self, state: &mut KylverState) {
+        if let Some(broker) = &mut self.broker {
+            broker.flush_pending_release(state);
+        }
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn enable_audio_demo_for_test(&mut self) {
+        self.broker.as_mut().expect("broker").enable_audio_demo();
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn enable_panel_consent_for_test(&mut self) {
+        self.broker.as_mut().expect("broker").enable_panel_consent();
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn enable_window_consent_for_test(&mut self) {
+        self.broker
+            .as_mut()
+            .expect("broker")
+            .enable_window_consent(super::WindowKind::Native);
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn enable_xwayland_window_consent_for_test(&mut self) {
+        self.broker
+            .as_mut()
+            .expect("broker")
+            .enable_window_consent(super::WindowKind::Xwayland);
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn enable_launcher_consent_for_test(&mut self) {
+        self.broker
+            .as_mut()
+            .expect("broker")
+            .enable_launcher_consent();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grant_panel_for_test(
+        &mut self,
+        state: &KylverState,
+        scope: kylver_protocol::ipc::broker::scene::InspectPanel,
+        deadline: Instant,
+    ) {
+        self.broker
+            .as_mut()
+            .expect("broker")
+            .grant(state, scope, deadline);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grant_window_for_test(
+        &mut self,
+        state: &KylverState,
+        scope: kylver_protocol::ipc::broker::scene::InspectWindow,
+        deadline: Instant,
+    ) {
+        self.broker
+            .as_mut()
+            .expect("broker")
+            .grant_window(state, scope, deadline);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn broker_for_test(&mut self) -> &mut BrokerProbe {
+        self.broker.as_mut().expect("broker")
     }
 
     /// Returns the filesystem path of the bound control socket.
@@ -133,6 +282,14 @@ impl IpcServer {
             .context("failed to clone IPC listener poll fd")
     }
 
+    pub(crate) fn poll_fds(&self) -> anyhow::Result<Vec<OwnedFd>> {
+        let mut fds = vec![self.poll_fd()?];
+        if let Some(broker) = &self.broker {
+            broker.poll_fds(&mut fds)?;
+        }
+        Ok(fds)
+    }
+
     /// Returns `true` when one or more relayed `shell_command` clients are awaiting `shell_reply`.
     #[must_use]
     pub fn has_pending_replies(&self) -> bool {
@@ -148,10 +305,18 @@ impl IpcServer {
     /// waiting for a relayed `shell_reply` or shell restart, or draining a response).
     #[must_use]
     pub fn has_active_io(&self) -> bool {
-        !self.readers.is_empty()
+        self.broker.as_ref().is_some_and(BrokerProbe::has_active_io)
+            || !self.readers.is_empty()
             || !self.pending_replies.is_empty()
             || !self.pending_restarts.is_empty()
             || !self.writers.is_empty()
+    }
+
+    pub(crate) fn needs_poll(&self, state: &KylverState) -> bool {
+        // Stop can revoke the last watch between polls, leaving only the badge to clear.
+        state.broker_activity
+            || self.has_active_io()
+            || self.broker.as_ref().is_some_and(BrokerProbe::needs_poll)
     }
 
     fn inflight_count(&self) -> usize {
@@ -174,8 +339,15 @@ impl IpcServer {
     pub(crate) fn poll_with_accept_limit(&mut self, state: &mut KylverState, limit: usize) -> bool {
         let now = Instant::now();
         let _ = state.poll_session_lock();
-
-        let mut handled_any = self.complete_replies(state, now);
+        let was_active = state.broker_activity;
+        let mut broker_changed = false;
+        let active = self.broker.as_mut().is_some_and(|broker| {
+            broker_changed = broker.poll(state);
+            broker.shows_badge()
+        });
+        let mut handled_any = broker_changed || active != was_active;
+        state.set_broker_activity(active);
+        handled_any |= self.complete_replies(state, now);
         handled_any |= self.expire_replies(state, now);
         handled_any |= self.complete_restarts_at(state, now);
         handled_any |= self.accept_connections(now, limit);

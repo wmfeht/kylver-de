@@ -429,6 +429,80 @@ fn stage_b_scene_host_renders_ssd_frosted_panel_capture_exclusion_and_wgpu_captu
     );
 }
 
+#[test]
+fn frozen_selector_receipt_is_held_until_its_output_flip() {
+    use crate::backend::drm::receipts::FrameReceipts;
+    let _gpu = scene_gpu_guard();
+    let mut display = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "frozen-selector".into(),
+        Size::new(320, 200),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+    let (conn, mut queue, mut client) = connect_mock_shell(&mut display, &mut state);
+    let mut panels =
+        MemfdPanelHost::new_internal_texture(VulkanHostContext::new().expect("context"));
+    let mut scene = StageBSceneHost::new(panels.context()).expect("scene");
+    state.capture.request_frozen_overlay();
+    scene
+        .capture_frozen_frames_for_state(&mut state, &mut panels)
+        .expect("freeze");
+    state.capture.mark_frozen(true, Instant::now());
+    let (card, selector) = mount_capture_test_panels(
+        (&mut display, &mut state),
+        (&conn, &queue.handle(), &client),
+    );
+    let (tex, view) = create_offscreen_target(
+        panels.context(),
+        320,
+        200,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (320, 200));
+    let mut contents = crate::presentation::FrameContents::default();
+    scene
+        .render_output_frame_into_view_with_scanout(
+            &mut state,
+            &mut panels,
+            &view,
+            Some(&tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            spec,
+            StageBRenderOptions::display(),
+            StageBScanoutSubmission {
+                contents: Some(&mut contents),
+                ..Default::default()
+            },
+        )
+        .expect("scanout");
+    let id = state
+        .shell
+        .visible_panels_front_to_back()
+        .into_iter()
+        .find(|p| p.panel_key == CAPTURE_OVERLAY_PANEL_KEY)
+        .expect("selector")
+        .id;
+    assert_eq!(contents.panels, [(id, 1)]);
+    let mut receipts = FrameReceipts::collect(&mut state, &contents, None, |_| unreachable!());
+    state.shell.flush_frame_dones();
+    let mut receive = |client: &mut MockShellClient| {
+        display.flush_clients().expect("flush");
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        queue.dispatch_pending(client).expect("dispatch");
+        std::mem::take(&mut client.frame_dones)
+    };
+    assert_eq!(receive(&mut client), [(card._panel, 0, 1)]);
+    receipts.release();
+    assert_eq!(receive(&mut client), [(selector._panel, 0, 1)]);
+}
+
 #[derive(Default)]
 struct ScFrameLog {
     buffer_dims: Option<(u32, u32, u32)>,
@@ -1258,19 +1332,23 @@ fn cursor_overlay_reuse_checks_texture_binding_for_srgb_and_handles_cropped_hidp
         &rgba8_bg,
         out_w * 4,
     );
-    assert!(can_reuse_rendered_output_with_cursor_overlay(
-        &CaptureReuseQuery {
-            state: &state,
-            rendered_output: Some((
-                &srgb_with_bind,
-                wgpu::TextureFormat::Bgra8UnormSrgb,
-                (out_w, out_h),
-            )),
-            output_size: (out_w, out_h),
-            options: opts,
-            rendered_has_cursor: false,
-        }
-    ));
+    for active in [false, true, false] {
+        state.broker_activity = active;
+        assert_eq!(
+            can_reuse_rendered_output_with_cursor_overlay(&CaptureReuseQuery {
+                state: &state,
+                rendered_output: Some((
+                    &srgb_with_bind,
+                    wgpu::TextureFormat::Bgra8UnormSrgb,
+                    (out_w, out_h),
+                )),
+                output_size: (out_w, out_h),
+                options: opts,
+                rendered_has_cursor: false,
+            }),
+            !active
+        );
+    }
 
     let hidpi_bg: Vec<u8> = [200_u8, 40, 20, 255].repeat((out_w * out_h) as usize);
     let bgra_tex = create_solid_texture(

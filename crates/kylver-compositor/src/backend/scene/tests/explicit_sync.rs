@@ -50,6 +50,7 @@ fn render_with_release_sync(
         spec,
         opts,
         StageBScanoutSubmission {
+            contents: None,
             acquire_slot: None,
             release_slot: None,
             explicit_sync: Some(StageBExplicitSyncBatch {

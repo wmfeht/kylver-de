@@ -134,10 +134,11 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn unmount_bar_panel(&mut self, panel_id: &str) {
-        let Some(panel) = self.panels.remove(panel_id) else {
+        let Some(mut panel) = self.panels.remove(panel_id) else {
             return;
         };
 
+        self.revoke_observation_if_targeting(&mut panel);
         self.notify_bar_unmounted(&panel);
         let dismissed_popup = self.clear_bar_targets(&panel);
         let surface_key = panel.wayland.surface_key();

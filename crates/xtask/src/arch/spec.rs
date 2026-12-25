@@ -35,6 +35,7 @@ pub const ARCH_OPTIONS: &[&str] = &["!lto"];
 /// Virtual packages and binaries provided by `kylver-de`.
 pub const ARCH_PROVIDES: &[&str] = &[
     "kylver",
+    "kylver-broker",
     "kylver-portal",
     "kylver-shell",
     "kylver-settings",
@@ -81,6 +82,7 @@ pub const ARCH_MAKEDEPENDS: &[&str] = &[
 
 /// Optional runtime integrations (`optdepends`) for `kylver-de`.
 pub const ARCH_OPTDEPENDS: &[&str] = &[
+    "bubblewrap: isolated client launcher for kylverctl drive --sandbox",
     "xdg-desktop-portal-gtk: FileChooser, OpenURI, Access, Background, and Notification portal fallback",
     "networkmanager: Wi-Fi, Ethernet, and VPN management in shell and settings",
     "bluez: Bluetooth adapter and device management",
@@ -327,6 +329,7 @@ build() {
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
   cargo build --release --locked --offline \
     -p kylver \
+    -p kylver-broker \
     -p kylver-portal \
     -p kylver-shell \
     -p kylver-settings \

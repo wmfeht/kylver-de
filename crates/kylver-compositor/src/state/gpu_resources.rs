@@ -5,11 +5,12 @@
 
 use std::time::Duration;
 
-use kylver_core::OutputId;
+use kylver_core::{OutputId, WindowId};
 use kylver_gpu::{
     CaptureDmabufFormat, ClientBufferId, DrmFormatModifier, ScanoutFormatModifier,
     capture_dmabuf_formats_from_modifiers,
 };
+use kylver_protocol::automation::OutcomeStrength;
 use smithay::{
     backend::{allocator::Format, drm::DrmDeviceFd},
     reexports::{
@@ -26,7 +27,11 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    presentation::{LastVBlankSample, surface_content_type},
+    presentation::{
+        DrmVBlankSample, FrameContents, LastVBlankSample, OutcomeStrengthRejection,
+        OutputPresentationEvidence, PixelEvidenceOrigin, PresentationEvidenceTracker,
+        surface_content_type, validate_outcome_strength, validate_pixel_evidence,
+    },
     security_context::{
         GuardedSecurityContextSource, MAX_SECURITY_CONTEXT_LISTENERS,
         MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT,
@@ -65,24 +70,104 @@ impl KylverState {
         timestamp: Duration,
         sequence: u64,
     ) {
-        self.last_output_vblanks.insert(
+        self.record_output_frame(
             output_id,
             LastVBlankSample {
                 timestamp,
                 sequence,
             },
+            FrameContents::default(),
         );
+    }
+
+    pub(crate) fn record_output_frame(
+        &mut self,
+        output_id: OutputId,
+        sample: LastVBlankSample,
+        contents: FrameContents,
+    ) -> FrameContents {
+        let previous = self
+            .last_output_vblanks
+            .insert(output_id, (sample, contents));
+        previous.map(|(_, contents)| contents).unwrap_or_default()
+    }
+
+    pub fn last_output_frame(
+        &self,
+        output_id: OutputId,
+    ) -> Option<&(LastVBlankSample, FrameContents)> {
+        self.last_output_vblanks.get(&output_id)
     }
 
     /// Returns the latest recorded VBlank timing sample for `output_id`, if any.
     #[must_use]
     pub fn last_output_vblank(&self, output_id: OutputId) -> Option<LastVBlankSample> {
-        self.last_output_vblanks.get(&output_id).copied()
+        self.last_output_frame(output_id).map(|(sample, _)| *sample)
     }
 
     /// Removes any retained VBlank timing sample for a disconnected or removed output.
     pub fn clear_output_vblank(&mut self, output_id: OutputId) {
         self.last_output_vblanks.remove(&output_id);
+        self.presentation_evidence.clear_output(output_id);
+    }
+
+    pub fn record_presentation_evidence(&mut self, evidence: OutputPresentationEvidence) -> bool {
+        self.presentation_evidence.record(evidence)
+    }
+
+    pub fn record_drm_presentation(
+        &mut self,
+        output_id: OutputId,
+        sample: DrmVBlankSample,
+        contents: FrameContents,
+    ) -> Option<OutputPresentationEvidence> {
+        self.presentation_evidence
+            .record_drm_vblank(output_id, sample, contents)
+    }
+
+    pub fn record_nested_presentation(
+        &mut self,
+        output_id: OutputId,
+        contents: FrameContents,
+    ) -> OutputPresentationEvidence {
+        self.presentation_evidence
+            .record_nested_composited(output_id, contents)
+    }
+
+    #[must_use]
+    pub const fn presentation_evidence(&self) -> &PresentationEvidenceTracker {
+        &self.presentation_evidence
+    }
+
+    pub fn validate_outcome_strength(
+        &self,
+        requested: OutcomeStrength,
+    ) -> Result<(), OutcomeStrengthRejection> {
+        validate_outcome_strength(self.max_outcome_strength, requested)
+    }
+
+    pub fn validate_pixel_evidence(
+        &self,
+        requested: OutcomeStrength,
+    ) -> Result<(), OutcomeStrengthRejection> {
+        if self.headless_mode {
+            return crate::capture::reject_headless_placeholder_evidence(
+                self.max_outcome_strength,
+                requested,
+            );
+        }
+        let origin = if self.max_outcome_strength == Some(OutcomeStrength::Presented) {
+            PixelEvidenceOrigin::PresentedFrame
+        } else {
+            PixelEvidenceOrigin::CompositedFrame
+        };
+        validate_pixel_evidence(origin, self.max_outcome_strength, requested)
+    }
+
+    #[must_use]
+    pub fn window_surface_commit_seq(&self, window_id: WindowId) -> Option<u64> {
+        let surface = self.windows.get(&window_id)?.wl_surface()?;
+        Some(super::surface_content_commit_seq(&surface))
     }
 
     /// Returns the committed `wp_content_type_v1::Type` of the active fullscreen surface on

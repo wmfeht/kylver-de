@@ -392,6 +392,7 @@ pub struct StartMenuState {
 
     pending_actions: Vec<ShellAction>,
     last_pointer_pos: Option<(f32, f32)>,
+    keyboard_selection: bool,
     last_slices: Option<SliceRevisions>,
     shell_fonts: Option<ShellFonts>,
     has_rendered_since_show: AtomicBool,
@@ -450,6 +451,7 @@ impl StartMenuState {
             list_bar: ScrollBar::always(),
             pending_actions: Vec::new(),
             last_pointer_pos: None,
+            keyboard_selection: false,
             last_slices: None,
             shell_fonts: None,
             has_rendered_since_show: AtomicBool::new(false),

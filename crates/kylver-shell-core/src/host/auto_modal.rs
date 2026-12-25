@@ -15,6 +15,33 @@ use super::transport::HostTransport;
 use super::{HostRuntime, POLKIT_MODAL_EXTENSION_ID, PORTAL_PICKER_MODAL_EXTENSION_ID, ShellHost};
 
 impl ShellHost {
+    pub fn attach_agent_consent_auto_modal(&self) {
+        let active = self.active_modal();
+        let dispatcher = self.dispatcher();
+        let dismiss = active.clone();
+        let hide = dispatcher.clone();
+        self.hub.start_agent_consent(
+            move |prompt| {
+                if !active.open_agent_consent(prompt) {
+                    return false;
+                }
+                dispatcher.dispatch(ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+                dispatcher.dispatch(ShellAction::RequestRedraw);
+                true
+            },
+            move |id| {
+                let dismissed = match id {
+                    Some(id) => dismiss.answer_agent_consent(id, false),
+                    None => dismiss.deny_agent_consent(),
+                };
+                if dismissed {
+                    hide.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+                    hide.dispatch(ShellAction::RequestRedraw);
+                }
+            },
+        );
+    }
+
     /// Subscribes to [`ServiceSlice::Polkit`] on [`ServiceHub`] so incoming PolicyKit1 and LUKS
     /// encrypted drive-unlock prompts automatically open the `kylver.polkit` modal and close it
     /// with reason `"polkit-cleared"` once the prompt queue empties.

@@ -13,6 +13,7 @@ backup=('etc/pam.d/kylver-lock')
 options=('!lto')
 provides=(
   'kylver'
+  'kylver-broker'
   'kylver-portal'
   'kylver-shell'
   'kylver-settings'
@@ -51,6 +52,7 @@ makedepends=(
   'systemd'
 )
 optdepends=(
+  'bubblewrap: isolated client launcher for kylverctl drive --sandbox'
   'xdg-desktop-portal-gtk: FileChooser, OpenURI, Access, Background, and Notification portal fallback'
   'networkmanager: Wi-Fi, Ethernet, and VPN management in shell and settings'
   'bluez: Bluetooth adapter and device management'
@@ -130,6 +132,7 @@ build() {
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
   cargo build --release --locked --offline \
     -p kylver \
+    -p kylver-broker \
     -p kylver-portal \
     -p kylver-shell \
     -p kylver-settings \

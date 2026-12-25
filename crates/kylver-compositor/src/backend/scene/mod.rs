@@ -12,6 +12,7 @@
 //! `wgpu::Queue::submit` batch.
 
 mod backdrop;
+mod broker_badge;
 mod capture;
 mod crossfade;
 mod cursor;
@@ -25,6 +26,10 @@ mod frozen_render;
 mod ghost_icons;
 mod hdr_helpers;
 mod hdr_resolve;
+mod headless_tree;
+pub(crate) use headless_tree::{HeadlessFrame, headless_frame, headless_surface_tree};
+mod headless_viewport;
+pub(super) use headless_viewport::HeadlessViewport;
 mod lock_render;
 mod output_viewport;
 mod output_wallpapers;
@@ -38,6 +43,8 @@ mod render_overlays;
 mod render_windows;
 mod scanout;
 mod surface_extract;
+mod surface_pixels;
+pub(crate) use surface_pixels::headless_surface_pixels;
 mod surface_sync;
 mod targets;
 mod types;

@@ -2,8 +2,8 @@
 
 //! Two-pass PipeWire dump decoding: index clients and routes before resolving nodes.
 use super::{
-    AudioDevice, AudioStream, AudioStreamDirection, ParsedPwDump, PipeWireNode, ServiceError,
-    clamp_volume, is_screen_recorder_app, volume_to_percent,
+    AudioDevice, AudioStream, AudioStreamDirection, ParsedPwDump, PipeWireChange, PipeWireNode,
+    ServiceError, clamp_volume, is_screen_recorder_app, volume_to_percent,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -151,6 +151,122 @@ pub fn parse_pw_dump_audio(raw: &str) -> Result<ParsedPwDump, ServiceError> {
     Ok(parse_pw_dump_audio_entries(&entries))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DefaultOutputInfo {
+    pub(crate) node_id: u32,
+    pub(crate) device_id: String,
+    pub(crate) muted: bool,
+    pub(crate) volume_pct: u32,
+}
+
+pub(super) fn inspect_default_output_detail(raw: &str) -> Option<DefaultOutputInfo> {
+    let entries: Vec<Value> = serde_json::from_str(raw).ok()?;
+    let defaults = entries
+        .iter()
+        .filter(|entry| {
+            entry["type"] == "PipeWire:Interface:Metadata"
+                && entry["props"]["metadata.name"] == "default"
+        })
+        .flat_map(|entry| entry["metadata"].as_array().into_iter().flatten())
+        .filter(|item| item["subject"] == 0 && item["key"] == "default.audio.sink");
+    let default = observed_sink_name(&unique(defaults)?["value"])?;
+    let sinks = entries.iter().filter(|entry| {
+        let props = &entry["info"]["props"];
+        entry["type"] == "PipeWire:Interface:Node"
+            && props["node.name"] == default
+            && props["media.class"].as_str().is_some_and(is_sink_class)
+    });
+    let sink = unique(sinks)?;
+    let node_id = entry_id(sink)?;
+    unique(
+        entries
+            .iter()
+            .filter(|entry| entry_id(entry) == Some(node_id)),
+    )?;
+    let props = sink["info"]["params"]["Props"].as_array()?;
+    let (muted, volume) = observed_props(props)?;
+    Some(DefaultOutputInfo {
+        node_id,
+        device_id: format!("{node_id}:{default}"),
+        muted,
+        volume_pct: u32::from(volume_to_percent(volume)),
+    })
+}
+
+fn observed_props(props: &[Value]) -> Option<(bool, f64)> {
+    if !props.iter().all(Value::is_object) {
+        return None;
+    }
+    let mute_props = unique(props.iter().filter(|prop| prop.get("mute").is_some()))?;
+    let muted = mute_props["mute"].as_bool()?;
+    let volume_props = unique(
+        props
+            .iter()
+            .filter(|prop| prop.get("channelVolumes").is_some() || prop.get("volume").is_some()),
+    )?;
+    let volume = observed_volume(volume_props)?;
+    Some((muted, volume))
+}
+
+#[cfg(all(test, debug_assertions))]
+pub(super) fn inspect_default_output(raw: &str) -> Option<(bool, u32)> {
+    let detail = inspect_default_output_detail(raw)?;
+    Some((detail.muted, detail.volume_pct))
+}
+
+fn observed_sink_name(value: &Value) -> Option<String> {
+    let name = match value.as_str() {
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(decoded) => decoded["name"].as_str()?.to_owned(),
+            Err(_) => raw.to_owned(),
+        },
+        None => value["name"].as_str()?.to_owned(),
+    };
+    (!name.trim().is_empty()).then_some(name)
+}
+
+fn unique<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
+}
+
+fn observed_volume(props: &Value) -> Option<f64> {
+    let Some(channels) = props.get("channelVolumes") else {
+        return scalar_volume(props);
+    };
+    let channels = channels.as_array()?;
+    if channels
+        .iter()
+        .any(|value| !value.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0))
+    {
+        return None;
+    }
+    channel_volume(channels)
+}
+
+pub(super) fn parse_setting(
+    raw: &str,
+    node_id: u32,
+    change: PipeWireChange,
+) -> Result<(ParsedPwDump, bool), ServiceError> {
+    let entries: Vec<Value> = serde_json::from_str(raw)?;
+    let parsed = parse_pw_dump_audio_entries(&entries);
+    let info = entries
+        .iter()
+        .find(|entry| {
+            entry_id(entry) == Some(node_id) && entry["type"] == "PipeWire:Interface:Node"
+        })
+        .and_then(|node| node.get("info"));
+    let (volume, muted) = extract_node_volume_and_mute(info);
+    let observed = match change {
+        PipeWireChange::Volume(_) => volume.is_some(),
+        PipeWireChange::Muted(_) => muted.is_some(),
+        PipeWireChange::Default { sink: true } => parsed.default_sink_id.is_some(),
+        PipeWireChange::Default { sink: false } => parsed.default_source_id.is_some(),
+    };
+    Ok((parsed, observed))
+}
+
 pub(super) fn parse_pw_dump_audio_values<'a>(
     entries: impl Iterator<Item = &'a Value> + Clone,
 ) -> ParsedPwDump {
@@ -284,6 +400,8 @@ impl DumpIndex {
             ..
         } = node;
         let (volume, muted) = extract_node_volume_and_mute(info);
+        let volume = volume.unwrap_or(1.0);
+        let muted = muted.unwrap_or(false);
         let volume_pct = volume_to_percent(volume);
         let dev_meta = props.id("device.id").and_then(|did| self.devices.get(&did));
         let profile = props
@@ -374,6 +492,9 @@ fn channel_volume(channels: &[Value]) -> Option<f64> {
     }
     let sum: f64 = vals.iter().sum();
     let avg_cubic = sum / (vals.len() as f64);
+    if !avg_cubic.is_finite() {
+        return None;
+    }
     Some(clamp_volume(avg_cubic.cbrt()))
 }
 
@@ -384,21 +505,21 @@ fn scalar_volume(prop: &Value) -> Option<f64> {
         .map(|v| clamp_volume(v.cbrt()))
 }
 
-fn extract_node_volume_and_mute(info: Option<&Value>) -> (f64, bool) {
+fn extract_node_volume_and_mute(info: Option<&Value>) -> (Option<f64>, Option<bool>) {
     let Some(props_arr) = info
         .and_then(|i| i.get("params"))
         .and_then(|p| p.get("Props"))
         .and_then(Value::as_array)
     else {
-        return (1.0, false);
+        return (None, None);
     };
 
     let mut volume: Option<f64> = None;
-    let mut muted = false;
+    let mut muted = None;
 
     for prop_obj in props_arr {
         if let Some(m) = prop_obj.get("mute").and_then(Value::as_bool) {
-            muted = m;
+            muted = Some(m);
         }
         if let Some(channels) = prop_obj.get("channelVolumes").and_then(Value::as_array) {
             volume = channel_volume(channels).or(volume);
@@ -407,5 +528,5 @@ fn extract_node_volume_and_mute(info: Option<&Value>) -> (f64, bool) {
         }
     }
 
-    (volume.unwrap_or(1.0), muted)
+    (volume, muted)
 }

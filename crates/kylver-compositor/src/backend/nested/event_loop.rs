@@ -10,8 +10,8 @@ use super::{
     map_ssd_cursor_icon, render::FrameResult,
 };
 use crate::{
-    LockerPollOutcome, ipc::IpcServer, poll_shell_supervisor,
-    shell_protocol::classify_accepted_client, state::INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL,
+    LockerPollOutcome, poll_shell_supervisor, shell_protocol::classify_accepted_client,
+    ssd_input::SsdCursorIcon, state::INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL,
 };
 use anyhow::Context;
 use schedule::{FramePace, FrameTarget, Scheduler};
@@ -59,6 +59,12 @@ impl ApplicationHandler for FrameEventCollector<'_> {
 
 impl NestedBackend {
     pub(super) fn run_loop(&mut self) -> anyhow::Result<()> {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("KYLVER_TEST_NESTED_STOP_ESCAPE").is_some_and(|v| v == "1")
+            && let Some(ipc) = &mut self.session.ipc_server
+        {
+            ipc.enable_nested_stop_escape();
+        }
         if std::env::var_os("KYLVER_NESTED_SIMULATE_HDR").is_some_and(|v| v == "1") {
             self.state.simulated_nested_hdr = true;
             info!(
@@ -117,6 +123,22 @@ impl NestedBackend {
         let policy = self.graphics.scene.ssd_negotiation();
         let mut events = std::mem::take(&mut self.pending_events);
         for event in events.drain(..) {
+            if let Some(ipc) = &mut self.session.ipc_server {
+                match &event {
+                    NestedEvent::FocusChanged(false) | NestedEvent::Occluded(true) => {
+                        ipc.suspend_broker(&self.state);
+                        ipc.flush_broker_releases(&mut self.state);
+                    }
+                    NestedEvent::Input(input) => {
+                        let stopped = ipc.intercept_broker_stop(&self.state, input);
+                        ipc.flush_broker_releases(&mut self.state);
+                        if stopped {
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let is_expose = matches!(event, NestedEvent::RedrawRequested);
             let outcome = apply_nested_event_with_dpms(
                 event,
@@ -150,8 +172,17 @@ impl NestedBackend {
             self.power.exposed(&self.state);
         }
         if let Some(icon) = outcome.ssd_cursor_icon {
-            self.window.set_cursor(map_ssd_cursor_icon(icon));
+            self.set_host_cursor(icon);
         }
+    }
+
+    fn set_host_cursor(&self, icon: SsdCursorIcon) {
+        let icon = if self.state.broker_activity {
+            SsdCursorIcon::Default
+        } else {
+            icon
+        };
+        self.window.set_cursor(map_ssd_cursor_icon(icon));
     }
 
     pub(super) fn sync_dimensions(&mut self) -> (u32, u32) {
@@ -232,9 +263,22 @@ impl NestedBackend {
     }
 
     fn poll_services(&mut self) {
+        let was_active = self.state.broker_activity;
+        if self.state.broker_badge_presented()
+            && (!self.window.has_focus() || self.window.is_minimized() == Some(true))
+        {
+            self.state.invalidate_broker_badge();
+            if let Some(ipc) = &mut self.session.ipc_server {
+                ipc.suspend_broker(&self.state);
+                ipc.flush_broker_releases(&mut self.state);
+            }
+        }
         if let Some(ref mut srv) = self.session.ipc_server
             && srv.poll_with_accept_limit(&mut self.state, ACCEPTS_PER_LISTENER)
         {
+            if was_active != self.state.broker_activity {
+                self.set_host_cursor(self.graphics.scene.ssd_hover.cursor_icon());
+            }
             self.needs_redraw = true;
         }
 
@@ -306,9 +350,7 @@ impl NestedBackend {
         }
 
         if self.graphics.scene.sync_cursor_generation(&self.state) {
-            self.window.set_cursor(map_ssd_cursor_icon(
-                self.graphics.scene.ssd_hover.cursor_icon(),
-            ));
+            self.set_host_cursor(self.graphics.scene.ssd_hover.cursor_icon());
             self.needs_redraw = true;
         }
 
@@ -364,7 +406,7 @@ impl NestedBackend {
             .session
             .ipc_server
             .as_ref()
-            .is_some_and(IpcServer::has_active_io)
+            .is_some_and(|srv| srv.needs_poll(&self.state))
             .then_some(Duration::from_millis(4));
         pace.timeout(
             now,

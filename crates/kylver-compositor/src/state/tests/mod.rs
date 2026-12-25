@@ -60,6 +60,7 @@ macro_rules! desktop_event {
 }
 
 mod activation;
+mod broker_badge;
 mod commits_and_frames;
 mod dialog_floating;
 mod gestures;
@@ -79,6 +80,8 @@ mod tablet_pressure;
 mod touch;
 mod universal_copy_paste;
 mod wayland_toplevel;
+#[cfg(debug_assertions)]
+mod window_binding;
 
 fn test_state(name: &str, size: Size) -> (Display<KylverState>, KylverState) {
     let display = Display::new().expect("display");

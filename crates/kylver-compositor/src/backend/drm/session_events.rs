@@ -29,10 +29,7 @@ use super::{
         poll_drm_logind, promote_locked_frame_on_vblank, should_lock_on_vt_return,
         sync_drm_locked_frame_submitted,
     },
-    frame_callbacks::{
-        flush_overlay_frame_dones, flush_panel_frame_dones_for_output,
-        send_visible_frame_callbacks_for_output,
-    },
+    frame_callbacks::{flush_overlay_frame_dones, send_visible_frame_callbacks_for_output},
     gamma::sync_drm_gamma_and_night_light,
     input::{
         drain_pending_libinput_events, handle_drm_input, reapply_drm_keyboard_leds_on_resume,
@@ -210,11 +207,16 @@ fn pause_output_slot(
 }
 
 fn handle_session_pause(rt: &mut DrmRuntime) {
+    rt.state.invalidate_broker_badge();
     info!(
         outputs = rt.outputs.len(),
         "libseat session paused; releasing cursors, resetting input/CTM/gamma, and suspending libinput + DRM"
     );
     rt.vt_switch_hdr_recovery_deadline = None;
+    if let Some(ipc) = &mut rt.ipc_server {
+        ipc.suspend_broker(&rt.state);
+        ipc.flush_broker_releases(&mut rt.state);
+    }
     let _ = rt.state.hdr_store.force_clear_all_calibration_patches();
     rt.state.reset_input_state_for_session_pause();
     rt.locked_frame_submitted = false;
@@ -226,6 +228,7 @@ fn handle_session_pause(rt: &mut DrmRuntime) {
     }
     for (output_id, capable) in paused_vrr_ids {
         let _ = rt.state.set_output_vrr_state(output_id, capable, false);
+        rt.state.clear_output_vblank(output_id);
     }
     rt.late_latch_timer.disarm(&rt.loop_handle);
     flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
@@ -539,11 +542,48 @@ struct VBlankPromotionResult {
     mirror_source: Option<OutputId>,
     session_lock_presented: bool,
     pending_feedbacks: Option<PendingPresentationFeedbacks>,
+    contents: Option<crate::presentation::FrameContents>,
+    evidence: Option<crate::presentation::OutputPresentationEvidence>,
     overlay_dones: Vec<(kylver_gpu::PanelId, u32, u32)>,
     vblank_ts: std::time::Duration,
     vblank_seq: u64,
     has_hw_metadata: bool,
     refresh: smithay::wayland::presentation::Refresh,
+}
+
+pub(super) struct TakenVBlankFrame {
+    pub(super) feedbacks: Option<PendingPresentationFeedbacks>,
+    pub(super) contents: Option<crate::presentation::FrameContents>,
+    pub(super) evidence: Option<crate::presentation::OutputPresentationEvidence>,
+}
+
+pub(super) fn take_pending_vblank_frame(
+    pending_frame: &mut Option<super::runtime::PresentedFrame>,
+    current_frame: &mut Option<super::runtime::PresentedFrame>,
+    output_id: OutputId,
+    sample: crate::presentation::DrmVBlankSample,
+) -> TakenVBlankFrame {
+    let Some(mut promoted) = pending_frame.take() else {
+        return TakenVBlankFrame {
+            feedbacks: None,
+            contents: None,
+            evidence: None,
+        };
+    };
+    promoted.receipts.release();
+    let contents = std::mem::take(&mut promoted.contents);
+    let feedbacks = std::mem::take(&mut promoted.feedbacks);
+    *current_frame = Some(promoted);
+    let evidence = Some(crate::presentation::OutputPresentationEvidence::drm_vblank(
+        output_id,
+        sample,
+        contents.clone(),
+    ));
+    TakenVBlankFrame {
+        feedbacks: Some(feedbacks),
+        contents: Some(contents),
+        evidence,
+    }
 }
 
 fn promote_vblank_slot_frame(
@@ -555,13 +595,18 @@ fn promote_vblank_slot_frame(
     // Promote ONLY this output's queued framebuffer to active scanout, releasing its previous
     // on-screen buffer back to its `Swapchain` (or releasing its direct-scanout client
     // `wl_buffer`) strictly after VBlank swap.
-    let pending_feedbacks = if let Some(mut promoted) = slot.pending_frame.take() {
-        let feedbacks = std::mem::take(&mut promoted.feedbacks);
-        slot.current_frame = Some(promoted);
-        Some(feedbacks)
-    } else {
-        None
+    let (vblank_ts, vblank_seq, has_hw_metadata) = drm_event_metadata_to_timestamp(meta, clk_id);
+    let sample = crate::presentation::DrmVBlankSample {
+        vblank_seq,
+        vblank_ts,
+        has_hw_metadata,
     };
+    let taken = take_pending_vblank_frame(
+        &mut slot.pending_frame,
+        &mut slot.current_frame,
+        slot.output_id,
+        sample,
+    );
     slot.vblank_pending = false;
     slot.busy_retry_at = None;
     slot.kms_error_escalation.reset();
@@ -576,7 +621,6 @@ fn promote_vblank_slot_frame(
     slot.async_flip_idle_cb
         .on_vblank(slot.last_frame_direct_scanout, slot.last_frame_async_flip);
 
-    let (vblank_ts, vblank_seq, has_hw_metadata) = drm_event_metadata_to_timestamp(meta, clk_id);
     slot.last_vblank = Some(LastVBlankSample {
         timestamp: vblank_ts,
         sequence: vblank_seq,
@@ -604,7 +648,9 @@ fn promote_vblank_slot_frame(
         output_id: slot.output_id,
         mirror_source: slot.mirror_of,
         session_lock_presented,
-        pending_feedbacks,
+        pending_feedbacks: taken.feedbacks,
+        contents: taken.contents,
+        evidence: taken.evidence,
         overlay_dones: std::mem::take(&mut slot.pending_overlay_frame_dones),
         vblank_ts,
         vblank_seq,
@@ -660,15 +706,37 @@ fn handle_drm_vblank(rt: &mut DrmRuntime, crtc: crtc::Handle, meta: Option<DrmEv
         .and_then(|output_id| rt.outputs.get_mut(&output_id))
         .map(|slot| promote_vblank_slot_frame(slot, meta, clk_id, sched_cfg));
 
-    if let Some(result) = promotion {
+    if let Some(mut result) = promotion {
         let output_id = result.output_id;
         let mirror_source = result.mirror_source;
         if result.session_lock_presented {
             session_lock_presented_output = Some(output_id);
         }
-        rt.state.record_presented_frame();
-        rt.state
-            .record_output_vblank(output_id, result.vblank_ts, result.vblank_seq);
+        if let Some(contents) = result.contents.take() {
+            #[cfg(debug_assertions)]
+            rt.state.record_drm_badge_clear(|id| {
+                rt.outputs
+                    .get(&id)?
+                    .active_frame(rt.session_active)?
+                    .receipts
+                    .cleared_badge
+            });
+            rt.state.record_presented_frame();
+            if result
+                .evidence
+                .take()
+                .is_some_and(|ev| rt.state.record_presentation_evidence(ev))
+            {
+                let sample = LastVBlankSample {
+                    timestamp: result.vblank_ts,
+                    sequence: result.vblank_seq,
+                };
+                let previous = rt.state.record_output_frame(output_id, sample, contents);
+                if let Some(slot) = rt.outputs.get_mut(&output_id) {
+                    slot.rendered = previous;
+                }
+            }
+        }
         let overlay_dones = result.overlay_dones;
         deliver_vblank_presentation_feedback(
             &rt.state,
@@ -679,7 +747,6 @@ fn handle_drm_vblank(rt: &mut DrmRuntime, crtc: crtc::Handle, meta: Option<DrmEv
         );
         send_visible_frame_callbacks_for_output(&rt.state, output_id, mirror_source);
         flush_overlay_frame_dones(&rt.state, overlay_dones);
-        flush_panel_frame_dones_for_output(&mut rt.state, output_id);
         rt.wgpu_maintenance.mark_dirty();
     }
 
@@ -750,9 +817,11 @@ fn register_poll_sources(
     }
 
     if let Some(srv) = sources.ipc_server {
-        insert_read_fd_source(handle, srv.poll_fd()?, "IPC poll fd", |rt| {
-            rt.loop_readiness.mark_ipc_ready();
-        })?;
+        for fd in srv.poll_fds()? {
+            insert_read_fd_source(handle, fd, "IPC poll fd", |rt| {
+                rt.loop_readiness.mark_ipc_ready();
+            })?;
+        }
     }
 
     let signal_poll_fd = sources.signal_watcher.poll_fd()?;

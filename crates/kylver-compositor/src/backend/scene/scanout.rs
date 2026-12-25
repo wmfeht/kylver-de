@@ -371,6 +371,12 @@ impl StageBSceneHost {
     }
 
     fn collect_scanout_blockers_and_candidates(&mut self, ctx: &ScanoutEvalContext<'_>) {
+        if ctx.state.broker_activity {
+            self.scanout_blockers_scratch.push(opaque_blocker(
+                OverlayBlockerKind::HudOrOsd,
+                ctx.caps.output_rect(),
+            ));
+        }
         if has_active_capture_blocker(self, ctx.state) {
             self.scanout_blockers_scratch.push(opaque_blocker(
                 OverlayBlockerKind::CaptureInProgress,

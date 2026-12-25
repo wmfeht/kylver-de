@@ -4,7 +4,7 @@
 //! surfaces, popups/subsurfaces, unmap/remap lifecycle, committed size reconciliation, and
 //! floating Wayland frame auto-sizing on [`KylverState`].
 
-use std::time::Instant;
+use std::{cell::Cell, time::Instant};
 
 use kylver_core::{Action, Rect, Size, WindowId, WindowSizeHints};
 use smithay::{
@@ -15,10 +15,10 @@ use smithay::{
         Resource,
         protocol::{wl_buffer, wl_output, wl_surface::WlSurface},
     },
-    utils::{Logical, Point, Serial},
+    utils::{Logical, Point, Rectangle, Serial},
     wayland::{
         compositor::{BufferAssignment, SurfaceAttributes, SurfaceData, get_parent, with_states},
-        shell::xdg::XdgToplevelSurfaceData,
+        shell::xdg::{SurfaceCachedState, XdgPopupSurfaceData, XdgToplevelSurfaceData},
         single_pixel_buffer::get_single_pixel_buffer,
     },
 };
@@ -36,7 +36,62 @@ use super::{
     resolve_committed_surface_size,
 };
 
+#[derive(Clone, Copy, Default, PartialEq)]
+struct PopupGeometry {
+    placement: Rectangle<i32, Logical>,
+    window: Option<Rectangle<i32, Logical>>,
+}
+
+fn popup_geometry_changed(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        let Some(data) = states.data_map.get::<XdgPopupSurfaceData>() else {
+            return false;
+        };
+        let placement = data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current
+            .geometry;
+        let window = states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry;
+        let geometry = PopupGeometry { placement, window };
+        let previous = states
+            .data_map
+            .get_or_insert(Cell::<PopupGeometry>::default);
+        previous.replace(geometry) != geometry
+    })
+}
+
+#[derive(Default)]
+struct XdgBufferAttached(Cell<bool>);
+
+pub(crate) fn awaiting_first_buffer(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        states.data_map.get::<XdgToplevelSurfaceData>().is_some()
+            && states.data_map.get::<XdgBufferAttached>().is_none()
+    })
+}
+
+fn xdg_mapping_changed(states: &SurfaceData, kind: PendingBufferCommitKind) -> bool {
+    let attached = match kind {
+        PendingBufferCommitKind::NewBuffer => true,
+        PendingBufferCommitKind::Removed => false,
+        PendingBufferCommitKind::None => return false,
+    };
+    if states.data_map.get::<XdgToplevelSurfaceData>().is_none()
+        && states.data_map.get::<XdgPopupSurfaceData>().is_none()
+    {
+        return false;
+    }
+    let previous = states.data_map.get_or_insert(XdgBufferAttached::default);
+    previous.0.replace(attached) != attached
+}
+
 struct SurfaceCommitSnapshot {
+    xdg_mapping_changed: bool,
     fallback_size: Option<Size>,
     committed_buffer: Option<wl_buffer::WlBuffer>,
     commit_info: PendingCommitInfo,
@@ -151,6 +206,7 @@ fn extract_surface_commit_snapshot(surface: &WlSurface) -> SurfaceCommitSnapshot
         bump_content_commit_seq(states, commit_info);
         update_cached_surface_buffer_size(states, commit_info.kind, fallback_size);
         SurfaceCommitSnapshot {
+            xdg_mapping_changed: xdg_mapping_changed(states, commit_info.kind),
             fallback_size,
             committed_buffer,
             commit_info,
@@ -177,6 +233,9 @@ fn toplevel_configure_serial_is_pending(surface: &WlSurface, req_serial: Serial)
 impl KylverState {
     pub(super) fn handle_surface_commit(&mut self, surface: &WlSurface) {
         let snap = extract_surface_commit_snapshot(surface);
+        if snap.xdg_mapping_changed {
+            self.bump_structure();
+        }
         self.handle_commit_damage_and_sync(surface, &snap);
 
         if self.session_lock.contains_surface(&surface.id()) {
@@ -351,6 +410,9 @@ impl KylverState {
         self.popups.commit(surface);
         let _ = crate::ime::on_ime_popup_commit(self, surface, snap.fallback_size);
         let is_popup = self.popups.find_popup(surface).is_some();
+        if is_popup && popup_geometry_changed(surface) {
+            self.bump_structure();
+        }
         self.sync_popup_initial_configure(surface);
 
         let needs_focus_sync = is_popup

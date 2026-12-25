@@ -96,7 +96,10 @@ impl Session {
     ) -> anyhow::Result<Self> {
         let control_socket_path =
             resolve_control_socket_path(config.control_socket.as_deref(), socket_name);
-        let ipc_server = match IpcServer::bind(control_socket_path) {
+        let ipc_server = match IpcServer::bind_with_broker(
+            control_socket_path,
+            config.broker_binary.as_deref(),
+        ) {
             Ok(srv) => Some(srv),
             Err(err) => {
                 warn!(target: super::LOG_TARGET, error = %err, "failed to bind control IPC socket; continuing without kylverctl IPC");
@@ -127,10 +130,8 @@ impl Session {
         );
         let session_env_pairs = session_env.as_pairs();
         let mut activation_env = NestedActivationEnv::new(SessionEnvSync::new());
-        let published = activation_env.sync_startup(
-            &session_env,
-            config.publish_activation_env && !state.headless_mode,
-        );
+        let published =
+            activation_env.sync_startup(&session_env, state.should_publish_activation_env());
         state.suppress_activation_env = !published;
 
         let shell_supervisor =

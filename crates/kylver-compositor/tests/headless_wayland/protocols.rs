@@ -52,7 +52,7 @@ fn chromium_protocols_xdg_popup_unconstraining_reposition_and_fullscreen() {
     w1.ack_and_attach(&mut session.state);
     session.sync("commit w1");
 
-    exercise_popup(&mut session, &w1);
+    exercise_popup(&mut session, &w1, &harness.handle);
     // Fullscreen request must configure full output dimensions (1280x720) with Fullscreen state.
     w1.toplevel.set_fullscreen(None);
     session.wait(|s| {
@@ -91,7 +91,7 @@ fn check_chromium_globals(client_state: &TestClient) {
     }
 }
 
-fn exercise_popup(session: &mut Session, w1: &ManagedTestWindow) {
+fn exercise_popup(session: &mut Session, w1: &ManagedTestWindow, handle: &HeadlessHandle) {
     // Create an xdg_popup positioned near the far right/bottom edge so unconstraining must slide
     // or flip it inside the 1280x720 output.
     let compositor = session
@@ -133,6 +133,10 @@ fn exercise_popup(session: &mut Session, w1: &ManagedTestWindow) {
         "popup y={py} h={ph} overflowed output height"
     );
 
+    popup_xdg.ack_configure(session.state.pending_serials[&100]);
+    popup_wl.commit();
+    session.sync("commit initial popup placement");
+
     // Reposition request must send `repositioned(token)` + updated `configure`.
     let pos2 = wm_base.create_positioner(&session.qh, ());
     pos2.set_size(200, 140);
@@ -145,6 +149,17 @@ fn exercise_popup(session: &mut Session, w1: &ManagedTestWindow) {
             p.repositioned_tokens.contains(&42) && p.last_geometry == Some((40, 50, 200, 140))
         })
     });
+
+    let before = handle
+        .compositor_snapshot()
+        .expect("before reposition commit");
+    popup_xdg.ack_configure(session.state.pending_serials[&100]);
+    popup_wl.commit();
+    session.sync("commit repositioned popup");
+    let moved = handle
+        .compositor_snapshot()
+        .expect("after reposition commit");
+    assert!(moved.structural_revision > before.structural_revision);
 
     popup.destroy();
     popup_xdg.destroy();
@@ -229,6 +244,52 @@ fn negative_and_zero_size_wl_region_does_not_panic_compositor() {
     let poses = harness.handle.window_poses().expect("compositor alive");
     assert_eq!(poses.len(), 1, "mapped window must remain tracked");
 
+    win.destroy();
+    session.try_roundtrip();
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn oversized_input_region_only_blocks_targeted_clicks() {
+    let harness = TestHarness::start_virtual(Size::new(1000, 600));
+    let handle = &harness.handle;
+    let mut session = harness.connect();
+    let win = session.map(1);
+    session.sync("map");
+    handle.advance_animations(1500).expect("settle");
+    let id = handle.window_poses().expect("poses")[0].id;
+    let compositor = session.state.compositor.as_ref().expect("wl_compositor");
+    let region = compositor.create_region(&session.qh, ());
+    for x in 0..256 {
+        region.add(x, 0, 1, 600);
+    }
+    for allowed in [true, false] {
+        if !allowed {
+            region.add(256, 0, 1, 600);
+        }
+        win.surface.set_input_region(Some(&region));
+        win.surface.commit();
+        session.sync("commit input region");
+        let revision = handle
+            .compositor_snapshot()
+            .expect("scene")
+            .structural_revision;
+        let frame = handle.sample_window(id).expect("sample").expect("frame");
+        let (captured, pixels) = handle
+            .capture_window(id, revision)
+            .expect("capture")
+            .expect("image");
+        assert_eq!(frame, captured);
+        assert_eq!(pixels.dimensions(), (4, 4));
+        assert_eq!(handle.sample_window(id).expect("sample again"), Some(frame));
+        assert_eq!(
+            handle
+                .click_window_pixel(id, revision, true, frame, [2, 2])
+                .expect("rehearse click"),
+            Some(allowed)
+        );
+    }
+    region.destroy();
     win.destroy();
     session.try_roundtrip();
     harness.handle.stop().expect("clean shutdown");

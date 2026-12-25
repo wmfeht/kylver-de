@@ -478,7 +478,7 @@ local function build_connected_row(state: BluetoothState, dev: BluetoothDevice, 
 			min_width = 0,
 			align = "center",
 			gap = 8,
-			a11y_label = disconnect_label,
+			a11y_label = name .. ", disconnect",
 			tooltip = disconnect_label,
 			on_press = ui.action("disconnect_device", { address = dev.address }),
 		}, {
@@ -556,7 +556,7 @@ local function build_paired_row(state: BluetoothState, dev: BluetoothDevice, row
 			min_width = 0,
 			align = "center",
 			gap = 8,
-			a11y_label = connect_label,
+			a11y_label = name .. ", connect",
 			tooltip = connect_label,
 			on_press = ui.action("connect_device", { address = dev.address }),
 		}, {
@@ -650,7 +650,7 @@ local function build_available_row(dev: BluetoothDevice, row_w: number): ViewNod
 			min_width = 0,
 			align = "center",
 			gap = 8,
-			a11y_label = pair_label,
+			a11y_label = name .. ", pair and connect",
 			tooltip = pair_label,
 			on_press = ui.action("pair_device", { address = dev.address }),
 		}, {

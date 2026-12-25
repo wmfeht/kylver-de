@@ -20,7 +20,7 @@ pub(super) fn pinned_column(state: &StartMenuState, look: &KylverLook, mode: Ren
     let body_area = if state.pinned_tiles.is_empty() {
         empty_pins(look)
     } else if mode == RenderMode::Component {
-        content_viewport(PINNED_VIEWPORT_KEY, pinned_list(state, look, false))
+        content_viewport(PINNED_VIEWPORT_KEY, pinned_list(state, look, false)).role("listbox")
     } else {
         pinned_viewport(state, look, pinned_list(state, look, true))
     };

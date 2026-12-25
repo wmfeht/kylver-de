@@ -3,9 +3,11 @@
 use super::*;
 
 pub(crate) fn binaries(pkgdir: &Path) {
-    // 1. All 5 binaries in <pkgdir>/usr/bin (0755)
-    assert_eq!(BINARIES.len(), 5);
+    // 1. All binaries in <pkgdir>/usr/bin (0755)
+    assert_eq!(BINARIES.len(), 6);
     assert!(BINARIES.contains(&"kylver-portal"));
+    assert!(BINARIES.contains(&"kylver-broker"));
+    assert!(!BINARIES.contains(&"kylver-dev-driver"));
     for bin in BINARIES {
         let path = pkgdir.join("usr/bin").join(bin);
         assert!(path.is_file(), "missing FHS binary {}", path.display());
@@ -108,11 +110,12 @@ pub(crate) fn desktop(pkgdir: &Path) {
 }
 
 pub(crate) fn units(pkgdir: &Path) {
-    // 4. All 4 systemd units in <pkgdir>/usr/lib/systemd/user/ (0644)
+    // 4. All systemd units in <pkgdir>/usr/lib/systemd/user/ (0644)
     for unit in [
         "kylver-session.target",
         "kylver.service",
         "kylver-shell.service",
+        "kylver-broker.service",
         "xdg-desktop-portal-kylver.service",
     ] {
         let path = pkgdir.join("usr/lib/systemd/user").join(unit);
@@ -200,6 +203,10 @@ pub(crate) fn custom_prefix(pkgdir_local: &Path) {
             .expect("read /usr/local wayland desktop");
     assert!(local_wayland.contains("Exec=/usr/local/bin/kylver --session"));
     assert!(local_wayland.contains("TryExec=/usr/local/bin/kylver"));
+    let broker_unit =
+        fs::read_to_string(pkgdir_local.join("usr/local/lib/systemd/user/kylver-broker.service"))
+            .expect("read broker unit");
+    assert!(broker_unit.contains("ExecStart=/usr/local/bin/kylver-broker"));
     let local_portal_unit = fs::read_to_string(
         pkgdir_local.join("usr/local/lib/systemd/user/xdg-desktop-portal-kylver.service"),
     )

@@ -40,9 +40,17 @@ use wayland_protocols::{
             zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
             zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
         },
+        viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
     },
     xdg::{
         decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
+        dialog::v1::client::{xdg_dialog_v1::XdgDialogV1, xdg_wm_dialog_v1::XdgWmDialogV1},
+        foreign::zv2::client::{
+            zxdg_exported_v2::{self, ZxdgExportedV2},
+            zxdg_exporter_v2::ZxdgExporterV2,
+            zxdg_imported_v2::ZxdgImportedV2,
+            zxdg_importer_v2::ZxdgImporterV2,
+        },
         shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
     },
 };
@@ -100,12 +108,18 @@ mod pointer_constraints;
 mod pointer_focus;
 #[path = "headless_wayland/protocols.rs"]
 mod protocols;
+#[path = "headless_wayland/relocate.rs"]
+mod relocate;
+#[path = "headless_wayland/scene.rs"]
+mod scene;
 #[path = "headless_wayland/scroll_layout.rs"]
 mod scroll_layout;
 #[path = "headless_wayland/security_context.rs"]
 mod security_context;
 #[path = "headless_wayland/selection.rs"]
 mod selection;
+#[path = "headless_wayland/targeted_pointer.rs"]
+mod targeted_pointer;
 #[path = "headless_wayland/tiling.rs"]
 mod tiling;
 
@@ -133,14 +147,22 @@ struct PopupEvents {
 struct TestClient {
     globals: HashSet<String>,
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
+    viewporter: Option<WpViewporter>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    dialog_manager: Option<XdgWmDialogV1>,
+    exporter: Option<ZxdgExporterV2>,
+    importer: Option<ZxdgImporterV2>,
+    exported_handle: Option<String>,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     seat: Option<wl_seat::WlSeat>,
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_buttons: Vec<(u32, wl_pointer::ButtonState)>,
+    pointer_press_local: Option<(f64, f64)>,
+    pointer_steps: Vec<(wl_pointer::Axis, i32)>,
     pointer_axis_events: Vec<(wl_pointer::Axis, f64)>,
     last_pointer_enter_serial: Option<u32>,
     lock: ConstraintEvents,

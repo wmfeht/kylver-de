@@ -24,6 +24,35 @@ impl<T: HostTransport> HostRuntime<T> {
     fn process_event(&mut self, event: WaylandEvent) {
         use WaylandEvent::*;
         match event {
+            PanelConsent {
+                target,
+                surface_id,
+                client,
+                decision,
+                deadline,
+            } => {
+                if let (Ok(client), Ok(decision)) = (
+                    std::sync::Arc::try_unwrap(client),
+                    std::sync::Arc::try_unwrap(decision),
+                ) {
+                    self.request_panel_consent(
+                        target,
+                        SurfaceKey::Wayland(surface_id),
+                        client,
+                        decision,
+                        deadline,
+                    );
+                }
+            }
+            ObservePanel {
+                surface_id,
+                reply,
+                deadline,
+            } => {
+                if let Ok(fd) = std::sync::Arc::try_unwrap(reply) {
+                    self.request_observation(SurfaceKey::Wayland(surface_id), fd, deadline);
+                }
+            }
             OutputChanged(change) => self.handle_output_change(change),
             StateSnapshot(snapshot) => self.compositor_snapshot(*snapshot),
             ThemeChanged(payload) => self.theme_changed(&payload),
@@ -266,6 +295,10 @@ impl<T: HostTransport> HostRuntime<T> {
         let next_dpms_on = snapshot.dpms_on;
         let overview_active = snapshot.overview.is_some();
         let locked = snapshot.locked;
+        if locked {
+            self.revoke_observation();
+            self.cancel_panel_consent();
+        }
         let _ = self
             .idle_daemon
             .sync_from_compositor_snapshot(locked, next_dpms_on);
@@ -291,6 +324,8 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn gpu_reset(&mut self) {
+        self.revoke_observation();
+        self.cancel_panel_consent();
         tracing::info!(target: super::LOG_TARGET, "received compositor gpu_reset; resyncing all panel atlases");
         for panel in self.panels.values_mut() {
             panel.in_flight_seq = None;
@@ -307,6 +342,7 @@ impl<T: HostTransport> HostRuntime<T> {
         let trimmed = output_name.trim();
         let target = (!trimmed.is_empty()).then_some(trimmed);
         if !powered {
+            self.cancel_panel_consent();
             self.hub.monitors().invalidate_cache(target);
         } else if let Some(connector) = target {
             let _ = self
@@ -322,6 +358,8 @@ impl<T: HostTransport> HostRuntime<T> {
         let _ = self.idle_daemon.on_lock_state_changed(locked, secure);
         self.idle_daemon.sync_to_service(self.hub.idle());
         if locked {
+            self.revoke_observation();
+            self.cancel_panel_consent();
             self.dismiss_hdr_popover();
         }
     }
@@ -333,13 +371,26 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn frame_done(&mut self, panel_id: &str, slot_idx: u32, frame_seq: u32) {
-        if let Some(panel) = self.panels.get_mut(panel_id) {
-            if panel.in_flight_seq == Some(frame_seq) {
+        let allowed = self.observation_allowed();
+        if !allowed {
+            self.revoke_observation();
+        }
+        let Some((current, acknowledged)) = self.panels.get_mut(panel_id).map(|panel| {
+            let current = panel.in_flight_seq == Some(frame_seq);
+            if current {
                 panel.in_flight_seq = None;
             }
-            let _ = guard_panel_call(panel_id, "on_frame_done", || {
+            let acknowledged = guard_panel_call(panel_id, "on_frame_done", || {
                 panel.driver.on_frame_done(slot_idx, frame_seq);
-            });
+            })
+            .is_some();
+            (current, acknowledged)
+        }) else {
+            return;
+        };
+        if current && allowed {
+            let frame = acknowledged.then_some((slot_idx, frame_seq));
+            self.complete_observation_frame(panel_id, frame);
         }
     }
 
@@ -353,11 +404,15 @@ impl<T: HostTransport> HostRuntime<T> {
             self.dismiss_hdr_popover();
             return;
         }
+        if panel_id == crate::luau_host::LUAU_MODAL_SURFACE_ID {
+            self.cancel_panel_consent();
+        }
         self.clear_panel_focus(&panel_id);
         let cleared_hover = self.clear_hover(&panel_id);
         let matched_tooltip_source =
             self.tooltip_source_panel_id.as_deref() == Some(panel_id.as_str());
-        if let Some(panel) = self.panels.remove(&panel_id) {
+        if let Some(mut panel) = self.panels.remove(&panel_id) {
+            self.revoke_observation_if_targeting(&mut panel);
             let surface_key = panel.wayland.surface_key();
             self.clear_held_repeat_for_surface(&surface_key);
             self.wayland.unregister_surface(&surface_key);

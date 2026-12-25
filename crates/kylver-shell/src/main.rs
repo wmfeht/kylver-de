@@ -67,6 +67,15 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_watchers: bool,
 
+    #[cfg(debug_assertions)]
+    #[arg(
+        long,
+        requires = "no_watchers",
+        conflicts_with_all = ["locker", "floating"],
+        help = "Mount the offline test bar only on the primary output"
+    )]
+    offline_primary_bar: bool,
+
     /// Explicit JSON file describing per-connector display cutouts / notches.
     #[arg(long, value_name = "PATH")]
     cutouts: Option<PathBuf>,
@@ -141,7 +150,14 @@ fn build_service_hub(cli: &Cli) -> Result<(ServiceHub, Option<NamedTempFile>)> {
     }
 
     if cli.no_watchers {
-        Ok((ServiceHub::offline(), None))
+        let hub = ServiceHub::offline();
+        #[cfg(debug_assertions)]
+        if cli.offline_primary_bar {
+            let mut config = hub.snapshot().config;
+            config.bar.display_mode = kylver_services::BarDisplayMode::Primary;
+            hub.set_config(config);
+        }
+        Ok((hub, None))
     } else {
         let hub = ServiceHub::new();
         hub.start_background_watchers();
@@ -387,6 +403,7 @@ impl ExtensionRuntime {
         mounts.host.set_extensions(Arc::clone(&ext_mgr));
         mounts.host.attach_polkit_auto_modal();
         mounts.host.attach_portal_picker_auto_modal();
+        mounts.host.attach_agent_consent_auto_modal();
 
         self.event_guard = Some(wire_service_events_to_extensions(
             hub,
@@ -584,8 +601,12 @@ fn main() -> Result<()> {
         ..
     } = bundle;
 
-    host.run()
-        .context("kylver-shell event loop exited with error")
+    if cli.no_watchers {
+        host.run_offline()
+    } else {
+        host.run()
+    }
+    .context("kylver-shell event loop exited with error")
 }
 
 #[cfg(test)]
@@ -600,6 +621,8 @@ mod tests {
             pam_service: None,
             floating: false,
             no_watchers: true,
+            #[cfg(debug_assertions)]
+            offline_primary_bar: false,
             cutouts: None,
             no_extensions: extensions_dir.is_none(),
             extensions_dir,
@@ -624,6 +647,8 @@ mod tests {
                 pam_service: None,
                 floating: false,
                 no_watchers: false,
+                #[cfg(debug_assertions)]
+                offline_primary_bar: false,
                 cutouts: None,
                 extensions_dir: None,
                 no_extensions: false,
@@ -721,6 +746,28 @@ mod tests {
         .expect("change variant");
         assert!(hub.reload_config().bar.floating);
         assert_ne!(hub.snapshot().theme.tokens.surface, base.tokens.surface);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn build_service_hub_limits_primary_bar_to_offline_sessions() {
+        use kylver_services::BarDisplayMode;
+
+        let args = ["kylver-shell", "--offline-primary-bar"];
+        assert!(Cli::try_parse_from(args).is_err());
+        let cli = Cli::try_parse_from(["kylver-shell", "--no-watchers", "--offline-primary-bar"])
+            .expect("offline primary bar");
+        let (hub, guard) = build_service_hub(&cli).expect("offline hub");
+        assert!(guard.is_none());
+        assert_eq!(
+            hub.reload_config().bar.display_mode,
+            BarDisplayMode::Primary
+        );
+        let (default, _) = build_service_hub(&offline_cli(None)).expect("default offline hub");
+        assert_eq!(
+            default.snapshot().config.bar.display_mode,
+            BarDisplayMode::All
+        );
     }
 
     #[test]

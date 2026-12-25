@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::Context;
 use kylver_core::{KeyChord, OutputId, WindowId};
+use kylver_protocol::automation::command::Modifier;
 use kylver_protocol::ipc::{CompositorSnapshot, OutputSummary};
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState, Keycode},
@@ -27,9 +28,76 @@ use crate::{
     state::ClientState,
 };
 
+mod click;
+mod relocate;
+mod sequence;
+mod target;
+
+pub use relocate::Relocation;
+pub use sequence::{
+    InputRoute, KeyStepAction, SequenceHook, SequenceOutcome, SequenceRequest, SequenceStatus,
+    SequenceStep,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WindowSample {
+    Pending,
+    Frame(u64),
+}
+
+pub enum RecordingFrame {
+    Unbound,
+    Blocked,
+    Pixels(image::RgbaImage),
+}
+
 pub(super) enum HeadlessControl {
     KeyChord(KeyChord),
     KeyEvent(u32, KeyState),
+    WindowPointer {
+        window: WindowId,
+        revision: u64,
+        dry_run: bool,
+        frame_id: u64,
+        gesture: click::Gesture,
+        reply: mpsc::Sender<Option<bool>>,
+    },
+    TargetKeys {
+        window: WindowId,
+        revision: u64,
+        dry_run: bool,
+        keys: Vec<(u32, Option<Modifier>)>,
+        reply: mpsc::Sender<bool>,
+    },
+    Relocate {
+        window: WindowId,
+        revision: u64,
+        destination: Relocation,
+        dry_run: bool,
+        reply: mpsc::Sender<bool>,
+    },
+    Advance {
+        ms: u64,
+        reply: mpsc::Sender<Option<u64>>,
+    },
+    ApplicationSlot {
+        window: WindowId,
+        parent: Option<WindowId>,
+        reply: mpsc::Sender<Option<u8>>,
+    },
+    Sample {
+        window: WindowId,
+        reply: mpsc::Sender<Option<WindowSample>>,
+    },
+    CaptureWindow {
+        window: WindowId,
+        revision: u64,
+        reply: mpsc::Sender<Option<(u64, image::RgbaImage)>>,
+    },
+    Record {
+        roots: Vec<u64>,
+        reply: mpsc::Sender<RecordingFrame>,
+    },
     PointerMotion(f64, f64),
     PointerButton(u32, ButtonState),
     PointerAxis(f64, f64),
@@ -74,6 +142,19 @@ pub(super) enum HeadlessControl {
         info: OutputSummary,
         reply: mpsc::Sender<anyhow::Result<OutputSummary>>,
     },
+    Sequence {
+        request: SequenceRequest,
+        reply: mpsc::Sender<SequenceOutcome>,
+    },
+    SetWindowModal {
+        dialog: WindowId,
+        parent: WindowId,
+        reply: mpsc::Sender<bool>,
+    },
+    SetSessionLocked {
+        locked: bool,
+        reply: mpsc::Sender<bool>,
+    },
     Stop,
 }
 
@@ -92,6 +173,27 @@ impl HeadlessHandle {
         let (reply, rx) = mpsc::channel();
         self.send_control(message(reply))?;
         rx.recv().context(context)
+    }
+
+    pub fn advance_animations(&self, ms: u64) -> anyhow::Result<Option<u64>> {
+        self.request(
+            |reply| HeadlessControl::Advance { ms, reply },
+            "headless compositor exited during animation step",
+        )
+    }
+
+    pub fn sample_window(&self, window: WindowId) -> anyhow::Result<Option<u64>> {
+        Ok(match self.poll_window_frame(window)? {
+            Some(WindowSample::Frame(id)) => Some(id),
+            _ => None,
+        })
+    }
+
+    pub fn poll_window_frame(&self, window: WindowId) -> anyhow::Result<Option<WindowSample>> {
+        self.request(
+            |reply| HeadlessControl::Sample { window, reply },
+            "headless compositor exited during surface sample",
+        )
     }
 
     /// Returns the Wayland socket name (`WAYLAND_DISPLAY`) bound by this headless compositor.
@@ -341,15 +443,6 @@ impl LoopData {
             HeadlessControl::KeyEvent(evdev_code, key_state) => {
                 self.key_event(evdev_code, key_state);
             }
-            HeadlessControl::QuerySnapshot { reply } => {
-                let _ = reply.send(self.state.compositor_snapshot());
-            }
-            HeadlessControl::QueryWindowPoses { reply } => {
-                let _ = reply.send(self.window_poses());
-            }
-            HeadlessControl::QueryPointerTargetWindow { reply } => {
-                let _ = reply.send(self.pointer_target());
-            }
             HeadlessControl::PointerMotion(x, y) => {
                 let time_ms = self.input_time_ms();
                 self.state.apply_pointer_motion((x, y).into(), time_ms);
@@ -360,6 +453,98 @@ impl LoopData {
             }
             HeadlessControl::PointerAxis(horizontal, vertical) => {
                 self.pointer_axis(horizontal, vertical);
+            }
+            HeadlessControl::Sequence { request, reply } => {
+                let _ = reply.send(self.run_sequence(request));
+            }
+            HeadlessControl::SetWindowModal {
+                dialog,
+                parent,
+                reply,
+            } => {
+                let _ = reply.send(self.set_window_modal(dialog, parent));
+            }
+            HeadlessControl::SetSessionLocked { locked, reply } => {
+                let _ = reply.send(self.set_session_locked(locked));
+            }
+            HeadlessControl::Stop => {
+                self.state.should_quit = true;
+            }
+            other => self.handle_query_or_target_control(other),
+        }
+    }
+
+    fn handle_query_or_target_control(&mut self, message: HeadlessControl) {
+        match message {
+            HeadlessControl::WindowPointer {
+                window,
+                revision,
+                dry_run,
+                frame_id,
+                gesture,
+                reply,
+            } => {
+                let _ =
+                    reply.send(self.window_pointer(window, revision, dry_run, frame_id, gesture));
+            }
+            HeadlessControl::TargetKeys {
+                window,
+                revision,
+                dry_run,
+                keys,
+                reply,
+            } => {
+                let _ = reply.send(self.target_keys(window, revision, dry_run, &keys));
+            }
+            HeadlessControl::Relocate {
+                window,
+                revision,
+                destination,
+                dry_run,
+                reply,
+            } => {
+                let _ = reply.send(self.relocate_window(window, revision, destination, dry_run));
+            }
+            HeadlessControl::Advance { ms, reply } => {
+                let _ = reply.send(self.advance_animations(ms));
+            }
+            HeadlessControl::ApplicationSlot {
+                window,
+                parent,
+                reply,
+            } => {
+                let _ = reply.send(self.application_slot(window, parent));
+            }
+            HeadlessControl::Sample { window, reply } => {
+                let _ = reply.send(self.sample_window(window));
+            }
+            HeadlessControl::CaptureWindow {
+                window,
+                revision,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.capture_window(window, revision)
+                        .map(|(frame, pixels)| (frame.id, pixels)),
+                );
+            }
+            HeadlessControl::Record { roots, reply } => {
+                let _ = reply.send(self.recording_frame(&roots));
+            }
+            other => self.handle_output_or_shell_control(other),
+        }
+    }
+
+    fn handle_output_or_shell_control(&mut self, message: HeadlessControl) {
+        match message {
+            HeadlessControl::QuerySnapshot { reply } => {
+                let _ = reply.send(self.state.compositor_snapshot());
+            }
+            HeadlessControl::QueryWindowPoses { reply } => {
+                let _ = reply.send(self.window_poses());
+            }
+            HeadlessControl::QueryPointerTargetWindow { reply } => {
+                let _ = reply.send(self.pointer_target());
             }
             HeadlessControl::InsertTrustedShell { stream, reply } => {
                 let _ = reply.send(self.insert_shell(stream));
@@ -396,10 +581,27 @@ impl LoopData {
                     .map_err(|err| anyhow::anyhow!(err));
                 let _ = reply.send(res);
             }
-            HeadlessControl::Stop => {
-                self.state.should_quit = true;
-            }
+            _ => unreachable!("handled by handle_control"),
         }
+    }
+
+    fn advance_animations(&mut self, mut ms: u64) -> Option<u64> {
+        use std::time::Duration;
+        if ms > kylver_protocol::automation::Limits::default().max_wait_ms {
+            return None;
+        }
+        let total = self.virtual_ms?.checked_add(ms)?;
+        self.state
+            .last_tick
+            .checked_add(Duration::from_millis(ms))?;
+        while ms > 0 {
+            let dt = ms.min(16);
+            self.state
+                .tick_animations_at(self.state.last_tick + Duration::from_millis(dt));
+            ms -= dt;
+        }
+        self.virtual_ms = Some(total);
+        self.virtual_ms
     }
 
     fn input_time_ms(&self) -> u32 {

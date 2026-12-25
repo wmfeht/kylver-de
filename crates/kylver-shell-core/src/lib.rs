@@ -4,6 +4,7 @@
 //! incremental `R8` glyph atlas writer, `kylver_shell_v1` Wayland client loop, multi-monitor
 //! panel coordinator, display cutout handling, tooltip/popup orchestration, and [`ShellHost`].
 
+pub mod a11y;
 pub mod cutout;
 pub mod hardware_dispatch;
 pub mod host;
@@ -32,7 +33,7 @@ pub use idle_daemon::{
 pub use luau_host::{
     ActiveModal, ActiveModalState, EXTENSION_EVENT_SLICES, ExtensionEventGuard,
     ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
-    NOTIFICATION_TOAST_SURFACE_ID, RealHostBridge, WORKSPACES_EXTENSION_ID,
+    NOTIFICATION_TOAST_SURFACE_ID, OfflineExtensionEvents, RealHostBridge, WORKSPACES_EXTENSION_ID,
     discover_bundled_extensions_dir, discover_bundled_extensions_dir_with,
     discover_user_extensions_dir, discover_user_extensions_dir_with,
     dispatch_notification_invocation, extension_effective_config_json, service_event_topic,
@@ -57,7 +58,7 @@ pub use overlay_host::{
     translate_bar_rect_to_monitor_with_bleed,
 };
 pub use panel_runtime::{
-    ComponentPanelDriver, CpuPanelRuntime, PanelRuntimeError, RunePanelComponent,
+    ComponentPanelDriver, CpuPanelRuntime, PanelObservation, PanelRuntimeError, RunePanelComponent,
 };
 pub use session_lock::{
     DEFAULT_RUNE_FRAME_ACK_TIMEOUT, LockAuthOutcome, LockFontSetupFn, LockMediaCommand,

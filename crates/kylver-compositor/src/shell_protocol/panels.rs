@@ -62,6 +62,63 @@ impl PanelGeometry {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Protection {
+    Public,
+    Protected,
+    AwaitingCommit,
+    Replacing,
+    Encoded,
+}
+
+impl Protection {
+    pub(super) fn initial(legacy_modal: bool) -> Self {
+        if legacy_modal {
+            Self::Protected
+        } else {
+            Self::Public
+        }
+    }
+
+    pub(crate) fn blocked(&self) -> bool {
+        *self != Self::Public
+    }
+
+    pub(super) fn request(&mut self, protected: bool) {
+        if protected {
+            *self = Self::Protected;
+        } else if self.blocked() {
+            *self = Self::AwaitingCommit;
+        }
+    }
+
+    pub(super) fn commit(&mut self, headless: bool) {
+        if *self == Self::AwaitingCommit {
+            *self = if headless {
+                Self::Public
+            } else {
+                Self::Replacing
+            };
+        }
+    }
+
+    pub(crate) fn encoded(&mut self) {
+        if *self == Self::Replacing {
+            *self = Self::Encoded;
+        }
+    }
+
+    pub(crate) fn finish(&mut self, submitted: bool) {
+        if *self == Self::Encoded {
+            *self = if submitted {
+                Self::Public
+            } else {
+                Self::Replacing
+            };
+        }
+    }
+}
+
 /// Server-side state tracked for a single `kylver_shell_panel_v1` surface.
 pub struct ShellPanelRecord {
     /// Compositor-assigned numeric panel identifier (also used as `MemfdPanelHost` key).
@@ -105,6 +162,9 @@ pub struct ShellPanelRecord {
     pub keyboard_interactivity: KeyboardInteractivity,
     /// Whether the panel is currently visible and eligible for compositing & input.
     pub visible: bool,
+    #[cfg(debug_assertions)]
+    pub(crate) inspection_epoch: u64,
+    pub(crate) protection: Protection,
     /// Validated ring layout of the currently attached `memfd` ring, if any.
     pub ring_layout: Option<RingLayout>,
     /// Duplicated `memfd` handle + byte length retained so `MemfdPanelHost` can cleanly fall back
@@ -140,6 +200,12 @@ pub(crate) fn physical_panel_size(logical: (u32, u32), scale_120: u32) -> (u32, 
 }
 
 impl ShellPanelRecord {
+    #[cfg(debug_assertions)]
+    pub(super) fn invalidate_inspection(&mut self) {
+        // A panel can hide and reopen in a single Wayland dispatch.
+        self.inspection_epoch = self.inspection_epoch.wrapping_add(1);
+    }
+
     /// Returns the panel's render-target size in physical pixels: its logical geometry at the
     /// scale last configured, rounded up so no rendered row or column is cut off.
     #[must_use]

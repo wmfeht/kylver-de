@@ -1,0 +1,25 @@
+{"version":1,"scenario":"move-window","host":"isolated","backend":"headless","variants":[{"id":"virtual","clients":3}]}
+{"remember":{"output":0},"as":"primary"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture2"}},"as":"peer"}
+{"window":{"ref":"peer","action":"focus"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"peer","focused":true,"output":"primary","workspace":1}},"message":"The peer has focus before the move"}
+{"window":{"ref":"one","action":"move_workspace","workspace":2}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"one","workspace":2,"output":"primary"}},"message":"The chosen window moved to the second workspace"}
+{"expect":{"window":{"ref":"peer","workspace":1,"output":"primary"}},"message":"The peer stayed on workspace one"}
+{"expect":{"tiled_nonoverlap":true},"message":"The two remaining tiles are separate"}
+{"fault":{"hotplug_output":true}}
+{"settle":{"timeout_ms":5000}}
+{"remember":{"output":1},"as":"aux"}
+{"expect":{"output":{"ref":"aux","workspace":1,"scale_120":180,"transform":1}},"message":"The rotated display starts on workspace one"}
+{"window":{"ref":"one","action":"move_output","output":"aux"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"one","workspace":1,"output":"aux","bounds_match":true}},"message":"The chosen window reached the rotated display's active workspace"}
+{"expect":{"window":{"ref":"peer","workspace":1,"output":"primary"}},"message":"The peer stayed on the primary display"}
+{"expect":{"tiled_nonoverlap":true},"message":"The primary tiles are separate while both displays use workspace one"}
+{"window":{"ref":"one","action":"move_output","output":"primary"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"one","workspace":1,"output":"primary","bounds_match":true}},"message":"The chosen window returned to the primary display"}
+{"expect":{"tiled_nonoverlap":true},"message":"All three tiles fit together after the return"}

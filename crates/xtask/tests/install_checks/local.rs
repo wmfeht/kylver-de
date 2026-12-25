@@ -3,9 +3,11 @@
 use super::*;
 
 pub(crate) fn binaries(sb: &Sandbox) {
-    // All 5 binaries installed with 0755
-    assert_eq!(BINARIES.len(), 5);
+    // All binaries installed with 0755
+    assert_eq!(BINARIES.len(), 6);
     assert!(BINARIES.contains(&"kylver-portal"));
+    assert!(BINARIES.contains(&"kylver-broker"));
+    assert!(!BINARIES.contains(&"kylver-dev-driver"));
     for bin in BINARIES {
         let installed = sb.bin_dir.join(bin);
         assert!(installed.is_file(), "missing binary {bin}");
@@ -80,13 +82,14 @@ pub(crate) fn desktop(sb: &Sandbox) {
 }
 
 pub(crate) fn units(sb: &Sandbox) {
-    // All 4 systemd units installed (0644) with `# managed-by: kylver`, malloc tuning, Conflicts,
+    // All systemd units installed (0644) with `# managed-by: kylver`, malloc tuning, Conflicts,
     // and updated ExecStart
     let unit_dir = sb.config_home.join("systemd/user");
     for unit in [
         "kylver-session.target",
         "kylver.service",
         "kylver-shell.service",
+        "kylver-broker.service",
         "xdg-desktop-portal-kylver.service",
     ] {
         let path = unit_dir.join(unit);
@@ -257,6 +260,7 @@ pub(crate) fn removed(sb: &Sandbox) {
             "systemd/user/kylver-session.target",
             "systemd/user/kylver.service",
             "systemd/user/kylver-shell.service",
+            "systemd/user/kylver-broker.service",
             "systemd/user/xdg-desktop-portal-kylver.service",
         ],
     );
@@ -397,6 +401,7 @@ pub(crate) fn cli_paths(sb: &Sandbox, check: fn(&Path, &[&str])) {
         &sb.config_home,
         &[
             "systemd/user/kylver-shell.service",
+            "systemd/user/kylver-broker.service",
             "systemd/user/xdg-desktop-portal-kylver.service",
         ],
     );

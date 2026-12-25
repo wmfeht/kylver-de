@@ -12,9 +12,36 @@ use wayland_client::backend::ObjectId;
 use super::{KeyRepeatInfo, TextInputEvent};
 use crate::surface::OutputChangeEvent;
 
+#[derive(Clone, Copy, Debug)]
+pub enum InspectionTarget {
+    StatusBar,
+    #[cfg(debug_assertions)]
+    FocusedWindow,
+    #[cfg(debug_assertions)]
+    FocusedWindowUpdates,
+    #[cfg(debug_assertions)]
+    XWaylandWindow,
+    #[cfg(debug_assertions)]
+    XWaylandWindowUpdates,
+    #[cfg(debug_assertions)]
+    Launcher,
+}
+
 /// Structured event emitted by the Wayland client dispatch callbacks for [`crate::ShellHost`].
 #[derive(Clone, Debug)]
 pub enum WaylandEvent {
+    PanelConsent {
+        target: InspectionTarget,
+        surface_id: ObjectId,
+        client: std::sync::Arc<std::os::fd::OwnedFd>,
+        decision: std::sync::Arc<std::os::fd::OwnedFd>,
+        deadline: std::time::Instant,
+    },
+    ObservePanel {
+        surface_id: ObjectId,
+        reply: std::sync::Arc<std::os::fd::OwnedFd>,
+        deadline: std::time::Instant,
+    },
     /// Connected `wl_output` topology changed.
     OutputChanged(OutputChangeEvent),
     /// Compositor pushed an updated [`CompositorSnapshot`].

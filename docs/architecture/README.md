@@ -32,11 +32,12 @@ flowchart LR
 
 Read in order from workspace boundaries down through the runtime stack:
 
-1. **[Workspace & Crate Layering](./workspace.md)** — 18-crate virtual workspace, dependency DAG, `deny.toml` isolation rules, `unsafe_code` quarantine map, and repository layout.
+1. **[Workspace & Crate Layering](./workspace.md)** — 20-crate virtual workspace, dependency DAG, `deny.toml` isolation rules, `unsafe_code` quarantine map, and repository layout.
 2. **[Compositor, Elm Core & GPU Pipeline](./compositor-and-rendering.md)** — Pure Elm reducer, three-geometry window model, spring reconciler & workspace slide strip, single-pass Vulkan/`wgpu`/Rune pipeline, in-compositor SSD, HDR & color management, Global Overview & Window Stash, and backends.
-3. **[Out-of-Process Shell, Settings App & Protocols](./shell-and-protocols.md)** — Zero-GPU `memfd` streaming bridge, `kylver_shell_v1` (v7) & `kylver_rune_surface_v1` (v2) trust model, `kylver-services` bus, `kylver-shell-ui`, headless harness, and the 15-page `kylver-settings` Control Center.
+3. **[Out-of-Process Shell, Settings App & Protocols](./shell-and-protocols.md)** — Zero-GPU `memfd` streaming bridge, `kylver_shell_v1` (manager v10) & `kylver_rune_surface_v1` (v2) trust model, `kylver-services` bus, `kylver-shell-ui`, headless harness, and the 15-page `kylver-settings` Control Center.
 4. **[Semantic Tokens, External Sync & Luau Platform](./theming-and-plugins.md)** — `kylver-tokens`, concentric roundness, sandboxed `mlua` Luau runtime, all five `--!strict` plugin families, and `kylver-sync` (16 bundled targets + SHA-256 ledger).
 5. **[Session Lifecycle, Security, Portals & Packaging](./session-and-portals.md)** — Shell ownership modes, `kylver --session` bootstrap, `ext-session-lock-v1` + `LockerSupervisor`, native PAM & PolicyKit1, PipeWire-quarantined `kylver-portal`, `kylverctl`, `xtask`, and Arch/QEMU packaging.
+6. **[Computer use](./computer-use.md)** — Broker and driver boundaries, JSONL sessions, headless checks, and release gates.
 
 ## Decisions & Historical Reference
 
@@ -47,7 +48,7 @@ Read in order from workspace boundaries down through the runtime stack:
 
 Design drafts and finalized proposals for review or implementation:
 
-- **[Computer Use for UI Testing and Desktop Automation](../proposals/computer-use-and-desktop-automation.md)** (draft) — Reproducible shell and Settings walkthroughs, compositor target identity, action verification, and consent for live desktop agents.
+- **[Computer Use for UI Testing and Desktop Automation](../proposals/computer-use-and-desktop-automation.md)** — Versioned JSONL automation protocol (`kylver-protocol::automation`), first-class `kylver-broker` daemon + `kylverctl drive` / `doctor --automation`, dev-only `kylver-dev-driver` offline/isolated scenario runner, compositor protected-surface & presentation guarantees, and staged live consent.
 - **[HDR Color Accuracy, 3D LUT Calibration & Profiling Utility](../proposals/hdr-color-accuracy-and-calibration.md)** (draft) — Output `.cube` 3D LUT + PQ shaper pass, compositor raw calibration patch protocol, ArgyllCMS orchestration, `moxcms` input ICC ingestion, Oklab gamut mapping, and guided `kylver-settings` calibration wizard ([technical spec](../proposals/hdr-color-calibration-spec.md)).
 - **[Multi-Monitor Identity, Contiguous Topology & Hotplug](../proposals/multi-monitor-identity-and-topology.md)** — Layer-0 KWin Plasma 6 identity cascade, contiguous `[[setups]]`, Model A hotplug migration, and contracts for per-monitor workspaces (`#292`) and wallpapers (`#294`).
 - **[Unified Window Rules (`rules/*.toml`), Dialog Floating & Window Transparency](../proposals/window-rules-and-transparency.md)** — One-file-per-rule `rules/*.toml` engine, explicit opt-in transparency + safe `wgpu`/WGSL blur (`#301`), protocol-first dialog auto-floating (`#279`), and Satty screenshot annotation (`#280`).

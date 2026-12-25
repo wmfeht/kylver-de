@@ -2,6 +2,8 @@
 
 use std::sync::{Condvar, Mutex, PoisonError};
 
+use kylver_compositor::CompositorConfig;
+
 use super::*;
 
 // Each headless compositor spawns multiple notify watchers, epoll fds, eventfds, and
@@ -54,18 +56,44 @@ impl TestHarness {
         active_layout: Option<&str>,
         bindings: Option<&str>,
     ) -> Self {
+        Self::start_inner(size, active_layout, bindings, false, spawn_headless)
+    }
+
+    pub(super) fn start_with_control(size: Size) -> Self {
+        Self::start_inner(size, Some("kylver.master"), None, true, spawn_headless)
+    }
+
+    pub(super) fn start_virtual(size: Size) -> Self {
+        Self::start_inner(
+            size,
+            None,
+            None,
+            false,
+            kylver_compositor::backend::headless::spawn_headless_virtual,
+        )
+    }
+
+    fn start_inner(
+        size: Size,
+        active_layout: Option<&str>,
+        bindings: Option<&str>,
+        control: bool,
+        spawn: fn(CompositorConfig) -> anyhow::Result<HeadlessHandle>,
+    ) -> Self {
         let slot = HarnessSlot::acquire();
         let tmp = TempDir::new().expect("create temp dir for headless Wayland socket");
         let sock = tmp.path().join("kylver-test.sock");
         let mut cfg = common::TestConfig::in_dir(tmp.path()).with_socket_path(&sock);
+        if control {
+            cfg = cfg.with_control_socket(tmp.path().join("control.sock"));
+        }
         if let Some(layout) = active_layout {
             cfg = cfg.with_layout(layout);
         }
         if let Some(toml) = bindings {
             cfg = cfg.with_keybinds_toml(toml);
         }
-        let handle =
-            spawn_headless(cfg.compositor_config(size)).expect("spawn headless compositor");
+        let handle = spawn(cfg.compositor_config(size)).expect("spawn headless compositor");
         Self {
             tmp,
             handle,
@@ -74,8 +102,13 @@ impl TestHarness {
     }
 
     pub(super) fn connect(&self) -> Session {
-        let stream =
-            UnixStream::connect(self.handle.socket_path()).expect("connect to headless socket");
+        Session::connect(self.handle.socket_path())
+    }
+}
+
+impl Session {
+    pub(super) fn connect(path: &Path) -> Self {
+        let stream = UnixStream::connect(path).expect("connect to headless socket");
         let conn = Connection::from_socket(stream).expect("create Wayland connection");
         let mut queue = conn.new_event_queue::<TestClient>();
         let qh = queue.handle();
@@ -101,7 +134,7 @@ pub(super) struct ManagedTestWindow {
     pub(super) toplevel: xdg_toplevel::XdgToplevel,
     decoration: zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
     _pool: wl_shm_pool::WlShmPool,
-    buffer: wl_buffer::WlBuffer,
+    pub(super) buffer: wl_buffer::WlBuffer,
     _memfd: File,
 }
 

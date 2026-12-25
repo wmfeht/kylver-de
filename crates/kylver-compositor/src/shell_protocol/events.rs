@@ -2,11 +2,25 @@
 
 //! Manager broadcasts and version-gated events.
 
-use kylver_protocol::ipc::CaptureEventPayload;
+use std::os::fd::{AsFd, BorrowedFd};
+
+use kylver_protocol::{
+    ipc::CaptureEventPayload,
+    wayland::{
+        command::seal_args,
+        server::kylver_shell_manager_v1::{
+            EVT_OBSERVE_PANEL_SINCE, EVT_REQUEST_PANEL_UPDATES_CONSENT_SINCE,
+            EVT_SHELL_COMMAND_FD_SINCE, Event, KylverShellManagerV1, PanelRole,
+        },
+    },
+};
 use smithay::reexports::wayland_server::Resource;
 
+#[cfg(debug_assertions)]
+use crate::state::window_scene::WindowKind;
+
 use super::{
-    ShellProtocolState,
+    ShellPanelRecord, ShellProtocolState,
     payloads::{
         send_hdr_state_snapshot, send_keybinds_snapshot, send_state_snapshot, send_theme_changed,
     },
@@ -22,7 +36,180 @@ pub(super) struct ShellCommand<'a> {
     pub args_json: &'a str,
 }
 
+impl ShellCommand<'_> {
+    fn needs_fd(&self) -> Result<bool, &'static str> {
+        // Reserve the header, sequence and three length-prefixed, padded strings.
+        const WIRE_STRING_BUDGET: usize = 4096 - 36;
+        let route_bytes = self.target.len() + self.action.len();
+        if route_bytes > WIRE_STRING_BUDGET
+            || self.target.contains('\0')
+            || self.action.contains('\0')
+        {
+            return Err("invalid shell command target or action");
+        }
+        Ok(self.args_json.len() > 3072 || self.args_json.len() > WIRE_STRING_BUDGET - route_bytes)
+    }
+}
+
 impl ShellProtocolState {
+    fn panel_manager(&self, panel: &ShellPanelRecord, since: u32) -> Option<&KylverShellManagerV1> {
+        let (client, manager) = self.sole_live_manager()?;
+        if manager.version() < since
+            || *client != panel.client_id
+            || !panel.visible
+            || panel.protection.blocked()
+            || !panel.resource.is_alive()
+            || !panel.surface.is_alive()
+            || !manager.id().same_client_as(&panel.resource.id())
+            || !manager.id().same_client_as(&panel.surface.id())
+        {
+            return None;
+        }
+        Some(manager)
+    }
+
+    pub(crate) fn panel_consent_manager(
+        &self,
+        panel: &ShellPanelRecord,
+    ) -> Option<&KylverShellManagerV1> {
+        self.panel_manager(panel, EVT_REQUEST_PANEL_UPDATES_CONSENT_SINCE)
+            .filter(|_| panel.role == PanelRole::Bar)
+    }
+
+    pub fn request_panel_consent(
+        &self,
+        panel: &ShellPanelRecord,
+        client: BorrowedFd<'_>,
+        decision: BorrowedFd<'_>,
+    ) -> bool {
+        let Some(manager) = self.panel_consent_manager(panel) else {
+            return false;
+        };
+        manager
+            .send_event(Event::RequestPanelUpdatesConsent {
+                wl_surface_id: panel.surface.id().protocol_id(),
+                client,
+                decision,
+            })
+            .is_ok()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn window_consent_manager(
+        &self,
+        panel: &ShellPanelRecord,
+        kind: WindowKind,
+    ) -> Option<&KylverShellManagerV1> {
+        use kylver_protocol::wayland::server::kylver_shell_manager_v1::{
+            EVT_REQUEST_WINDOW_CONSENT_SINCE, EVT_REQUEST_XWAYLAND_WINDOW_CONSENT_SINCE,
+        };
+
+        let since = match kind {
+            WindowKind::Native => EVT_REQUEST_WINDOW_CONSENT_SINCE,
+            WindowKind::Xwayland => EVT_REQUEST_XWAYLAND_WINDOW_CONSENT_SINCE,
+        };
+        self.panel_manager(panel, since)
+            .filter(|_| panel.role == PanelRole::Bar)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn request_window_consent(
+        &self,
+        panel: &ShellPanelRecord,
+        client: BorrowedFd<'_>,
+        decision: BorrowedFd<'_>,
+        kind: WindowKind,
+        updates: bool,
+    ) -> bool {
+        use kylver_protocol::wayland::server::kylver_shell_manager_v1::{
+            EVT_REQUEST_WINDOW_UPDATES_CONSENT_SINCE,
+            EVT_REQUEST_XWAYLAND_WINDOW_UPDATES_CONSENT_SINCE,
+        };
+
+        let Some(manager) = self.window_consent_manager(panel, kind) else {
+            return false;
+        };
+        let wl_surface_id = panel.surface.id().protocol_id();
+        let event = match (kind, updates) {
+            (WindowKind::Native, false) => Event::RequestWindowConsent {
+                wl_surface_id,
+                client,
+                decision,
+            },
+            (WindowKind::Native, true)
+                if manager.version() >= EVT_REQUEST_WINDOW_UPDATES_CONSENT_SINCE =>
+            {
+                Event::RequestWindowUpdatesConsent {
+                    wl_surface_id,
+                    client,
+                    decision,
+                }
+            }
+            (WindowKind::Xwayland, false) => Event::RequestXwaylandWindowConsent {
+                wl_surface_id,
+                client,
+                decision,
+            },
+            (WindowKind::Xwayland, true)
+                if manager.version() >= EVT_REQUEST_XWAYLAND_WINDOW_UPDATES_CONSENT_SINCE =>
+            {
+                Event::RequestXwaylandWindowUpdatesConsent {
+                    wl_surface_id,
+                    client,
+                    decision,
+                }
+            }
+            _ => return false,
+        };
+        manager.send_event(event).is_ok()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn launcher_consent_manager(
+        &self,
+        bar: &ShellPanelRecord,
+    ) -> Option<&KylverShellManagerV1> {
+        use kylver_protocol::wayland::server::kylver_shell_manager_v1::EVT_REQUEST_LAUNCHER_CONSENT_SINCE;
+
+        self.panel_manager(bar, EVT_REQUEST_LAUNCHER_CONSENT_SINCE)
+            .filter(|_| bar.role == PanelRole::Bar)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn request_launcher_consent(
+        &self,
+        bar: &ShellPanelRecord,
+        client: BorrowedFd<'_>,
+        decision: BorrowedFd<'_>,
+    ) -> bool {
+        let Some(manager) = self.launcher_consent_manager(bar) else {
+            return false;
+        };
+        manager
+            .send_event(Event::RequestLauncherConsent {
+                wl_surface_id: bar.surface.id().protocol_id(),
+                client,
+                decision,
+            })
+            .is_ok()
+    }
+
+    pub fn request_panel_observation(
+        &self,
+        panel: &ShellPanelRecord,
+        reply: BorrowedFd<'_>,
+    ) -> bool {
+        let Some(manager) = self.panel_manager(panel, EVT_OBSERVE_PANEL_SINCE) else {
+            return false;
+        };
+        manager
+            .send_event(Event::ObservePanel {
+                wl_surface_id: panel.surface.id().protocol_id(),
+                reply,
+            })
+            .is_ok()
+    }
+
     /// Broadcasts `state_snapshot(json)` to all live shell managers if `json` differs from the
     /// previously pushed snapshot.
     pub fn broadcast_state_snapshot(&mut self, json: String) {
@@ -84,22 +271,54 @@ impl ShellProtocolState {
         }
     }
 
-    pub(super) fn broadcast_command(&mut self, command: ShellCommand<'_>) {
+    pub(super) fn broadcast_command(
+        &mut self,
+        command: ShellCommand<'_>,
+    ) -> Result<(), &'static str> {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        if self.managers.is_empty() {
+            return Err("kylver-shell is not connected");
+        }
+        let payload = if command.needs_fd()? {
+            if self
+                .managers
+                .iter()
+                .any(|(_, manager)| manager.version() < EVT_SHELL_COMMAND_FD_SINCE)
+            {
+                return Err("large shell commands require kylver-shell manager v11");
+            }
+            Some(
+                seal_args(command.args_json)
+                    .map_err(|_| "cannot seal large shell command payload")?,
+            )
+        } else {
+            None
+        };
         let ShellCommand {
             seq,
             target,
             action,
             args_json,
         } = command;
-        self.managers.retain(|(_, mgr)| mgr.is_alive());
         for (_, manager) in &self.managers {
-            manager.shell_command(
-                seq,
-                target.to_owned(),
-                action.to_owned(),
-                args_json.to_owned(),
-            );
+            if let Some((file, size)) = &payload {
+                manager.shell_command_fd(
+                    seq,
+                    target.to_owned(),
+                    action.to_owned(),
+                    file.as_fd(),
+                    *size,
+                );
+            } else {
+                manager.shell_command(
+                    seq,
+                    target.to_owned(),
+                    action.to_owned(),
+                    args_json.to_owned(),
+                );
+            }
         }
+        Ok(())
     }
 
     pub fn mark_atlas_resync_needed(&mut self) {

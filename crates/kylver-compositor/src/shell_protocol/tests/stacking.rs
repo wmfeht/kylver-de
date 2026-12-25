@@ -99,6 +99,7 @@ fn capture_overlay_stacks_above_launcher_and_modal_regardless_of_creation_order(
     show_all(&panels);
     pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
 
+    assert!(state.capture_blocked(), "legacy modal is unclassified");
     let launcher_server_surf = check_capture_focus(&mut state);
     let Panels {
         cap_overlay,
@@ -107,12 +108,18 @@ fn capture_overlay_stacks_above_launcher_and_modal_regardless_of_creation_order(
         ..
     } = panels;
     // Closing capture-overlay (and modal) restores keyboard & pointer focus cleanly to launcher.
-    cap_overlay.set_keyboard_interactivity(ClientKb::None);
-    cap_overlay.set_visible(0);
     modal.set_keyboard_interactivity(ClientKb::None);
     modal.set_visible(0);
     pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+    assert!(
+        !state.capture_blocked(),
+        "legacy capture overlay remains usable"
+    );
+    cap_overlay.set_keyboard_interactivity(ClientKb::None);
+    cap_overlay.set_visible(0);
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
 
+    assert!(!state.capture_blocked());
     assert_eq!(
         state.shell.exclusive_keyboard_surface(),
         Some(launcher_server_surf.clone()),

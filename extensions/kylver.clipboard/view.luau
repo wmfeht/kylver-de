@@ -538,6 +538,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 				row_nodes,
 				ui.row({
 					key = View.row_key(idx, entry.id),
+					a11y_label = "Select clipboard entry " .. tostring(idx),
 					width = list_width - 16,
 					align = "center",
 					gap = 8,

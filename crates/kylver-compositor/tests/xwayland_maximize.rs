@@ -14,7 +14,8 @@ use smithay::{
             self, COPY_FROM_PARENT,
             connection::Connection,
             protocol::xproto::{
-                ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, WindowClass,
+                ClientMessageEvent, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask,
+                WindowClass,
             },
         },
     },
@@ -188,6 +189,61 @@ fn x11_client_maximize_after_overview_cancel_accepts_another_add() -> anyhow::Re
         s.core.window(id).expect("new ADD").maximized
     });
     assert!(surface.is_maximized());
+    host.shutdown(&mut state);
+    Ok(())
+}
+
+#[test]
+fn x11_override_redirect_popup_invalidates_scene() -> anyhow::Result<()> {
+    if !std::path::Path::new("/usr/bin/Xwayland").exists() {
+        return Ok(());
+    }
+    let (mut display, mut host, mut state, _tmp) = private_xwayland()?;
+    let name = state.xwayland_display.as_deref().expect("private display");
+    let (conn, screen) = x11rb::connect(Some(name))?;
+    let window = conn.generate_id()?;
+    conn.create_window(
+        0,
+        window,
+        conn.setup().roots[screen].root,
+        0,
+        0,
+        240,
+        180,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        COPY_FROM_PARENT,
+        &CreateWindowAux::default().override_redirect(1),
+    )?;
+    let initial = state.public_compositor_snapshot().structural_revision;
+    conn.map_window(window)?;
+    conn.flush()?;
+    pump_until(&mut display, &mut host, &mut state, |s| {
+        s.override_redirect_windows
+            .iter()
+            .any(|w| w.window_id() == window && w.wl_surface().is_some())
+    });
+    let mapped = state.public_compositor_snapshot().structural_revision;
+    assert!(mapped > initial);
+
+    conn.configure_window(window, &ConfigureWindowAux::default().x(100))?;
+    conn.flush()?;
+    pump_until(&mut display, &mut host, &mut state, |s| {
+        s.override_redirect_windows
+            .iter()
+            .any(|w| w.window_id() == window && w.geometry().loc.x == 100)
+    });
+    let moved = state.public_compositor_snapshot().structural_revision;
+    assert!(moved > mapped);
+
+    conn.unmap_window(window)?;
+    conn.flush()?;
+    pump_until(&mut display, &mut host, &mut state, |s| {
+        s.override_redirect_windows
+            .iter()
+            .all(|w| w.window_id() != window)
+    });
+    assert!(state.public_compositor_snapshot().structural_revision > moved);
     host.shutdown(&mut state);
     Ok(())
 }

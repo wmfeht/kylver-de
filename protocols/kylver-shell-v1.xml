@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="9">
+  <interface name="kylver_shell_manager_v1" version="18">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -520,9 +520,125 @@
       <arg name="memfd" type="fd" summary="memfd containing UTF-8 JSON KeybindSummary array bytes at offset 0"/>
       <arg name="byte_size" type="uint" summary="exact byte length of the UTF-8 JSON payload"/>
     </event>
+
+    <event name="shell_command_fd" since="11">
+      <description summary="dispatch a large shell command via a sealed memfd">
+        Same routing and reply semantics as shell_command. The file contains exactly
+        byte_size bytes of UTF-8 JSON starting at offset zero, up to 4 MiB. It must
+        have the write, shrink, grow and seal seals. Reject invalid payloads without
+        executing the command and return a failure for a nonzero sequence.
+      </description>
+      <arg name="seq" type="uint" summary="command correlation sequence"/>
+      <arg name="target" type="string" summary="target component or panel identifier"/>
+      <arg name="action" type="string" summary="action to execute on the target"/>
+      <arg name="memfd" type="fd" summary="sealed JSON argument array or object"/>
+      <arg name="byte_size" type="uint" summary="exact argument length in bytes"/>
+    </event>
+
+    <event name="observe_panel" since="12">
+      <description summary="request one redacted panel tree on a private reply socket">
+        Observe the next frame committed by the named surface. Send one
+        newline-terminated PanelTree JSON object of at most 128 KiB as a
+        single datagram, then close the descriptor. If the surface is missing,
+        hidden or protected, or the observation fails, close without sending.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the shell's wl_surface"/>
+      <arg name="reply" type="fd" summary="one endpoint of an anonymous Unix datagram socket pair"/>
+    </event>
+
+    <event name="request_panel_consent" since="13">
+      <description summary="request protected consent to inspect one offline status bar">
+        Identify the caller from the accepted client socket without reading or
+        writing it. Ask only for the visible status bar on this surface. On
+        the private decision stream, send one byte (1 for allow, 0 for deny)
+        and close. Cancellation, expiry after 15 seconds, loss of the surface
+        or an invalid request must never produce an allow byte. Closing the
+        stream without a reply denies the request.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the shell's wl_surface"/>
+      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
+      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+    </event>
+
+    <event name="request_panel_updates_consent" since="14">
+      <description summary="request protected consent to inspect changes to one offline status bar">
+        Use the caller identification, decision stream and expiry rules of
+        request_panel_consent. Explicitly ask to include updates to this bar
+        in at most eight reads over ten seconds. A decision for the older
+        single-frame request cannot authorize updates.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the shell's wl_surface"/>
+      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
+      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+    </event>
+
+    <event name="request_window_consent" since="15">
+      <description summary="request protected consent for one focused native window">
+        Use the caller identification, decision stream and expiry rules of
+        request_panel_consent. The bar identifies the output only. Ask for
+        up to eight reads of one fixed snapshot of window geometry, focus
+        and input routing over ten seconds. A bar decision cannot authorize
+        a window and a window decision cannot authorize the bar.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
+      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
+      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+    </event>
+
+    <event name="request_window_updates_consent" since="16">
+      <description summary="request protected consent for updates to one focused native window">
+        Use the caller identification, decision stream and expiry rules of
+        request_panel_consent. The bar identifies the output only. Explicitly
+        ask to include changes to bounds, focus and input routing for the
+        same focused native window in at most eight reads over ten seconds.
+        A decision for a fixed snapshot cannot authorize updates.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
+      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
+      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+    </event>
+
+    <event name="request_launcher_consent" since="17">
+      <description summary="request protected consent for launcher selection updates">
+        Use the caller identification, decision stream and expiry rules of
+        request_panel_consent. The bar identifies the output only. Ask for
+        selection, visible option geometry and input routing for the same
+        visible launcher in at most eight reads over ten seconds. Exclude
+        names, search text, images and actions.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
+      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
+      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+    </event>
+
+    <event name="request_xwayland_window_consent" since="18">
+      <description summary="request protected consent for one focused XWayland window">
+        Use the caller identification, decision stream and expiry rules of
+        request_panel_consent. The bar identifies the output only. Ask for
+        up to eight reads of one fixed snapshot of window geometry, focus
+        and input routing over ten seconds. A native window decision cannot
+        authorize an XWayland window.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
+      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
+      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+    </event>
+
+    <event name="request_xwayland_window_updates_consent" since="18">
+      <description summary="request protected consent for updates to one focused XWayland window">
+        Use the caller identification, decision stream and expiry rules of
+        request_panel_consent. The bar identifies the output only. Explicitly
+        ask to include changes to bounds, focus and input routing for the
+        same focused XWayland window in at most eight reads over ten seconds.
+        A decision for a fixed snapshot cannot authorize updates.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
+      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
+      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+    </event>
   </interface>
 
-  <interface name="kylver_shell_panel_v1" version="7">
+  <interface name="kylver_shell_panel_v1" version="8">
     <description summary="out-of-process Rune shell panel surface">
       Represents a single shell surface backed by a double-buffered `memfd` ring
       carrying Rune draw instances and incremental R8 glyph atlas rows.
@@ -607,6 +723,16 @@
       <arg name="width" type="uint" summary="logical width in pixels (0 clears custom rect)"/>
       <arg name="height" type="uint" summary="logical height in pixels (0 clears custom rect)"/>
       <arg name="corner_radius_px" type="uint" summary="card corner radius in logical pixels"/>
+    </request>
+
+    <request name="set_protected" since="8">
+      <description summary="exclude sensitive panels from capture and external inspection">
+        Requires manager version 10. Set a nonzero value before showing a sensitive
+        panel or committing a sensitive frame. Protection persists across hide and
+        show. Zero declares the next committed frame safe and takes effect only
+        once it replaces the previous frame.
+      </description>
+      <arg name="protected" type="uint" summary="nonzero for sensitive content"/>
     </request>
 
     <event name="configure">

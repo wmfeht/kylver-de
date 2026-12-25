@@ -30,10 +30,6 @@ pub(super) const SYNC_SHELL_COMMAND_TARGET: &str = "__kylver_sync__";
 /// Action string paired with [`SYNC_SHELL_COMMAND_TARGET`] on `kylver_shell_v1.shell_command`.
 pub(super) const SYNC_SHELL_COMMAND_ACTION: &str = "sync";
 
-/// Conservative byte cap for inline `shell_command` JSON payloads so Wayland's 4096-byte outgoing
-/// message buffer is never exceeded.
-const MAX_INLINE_SHELL_COMMAND_ARGS_BYTES: usize = 3072;
-
 fn is_control_response_envelope(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
     let Some(status) = obj.get("status").and_then(serde_json::Value::as_str) else {
         return false;
@@ -96,6 +92,11 @@ pub(super) fn relay(
     action: &str,
     args: &[String],
 ) -> DispatchOutcome {
+    if state.shell.panels().any(|panel| {
+        panel.visible && panel.panel_key == target.trim() && panel.protection.blocked()
+    }) {
+        return DispatchOutcome::Immediate(ControlResponse::err("protected shell panel"));
+    }
     if target.trim() == SYNC_SHELL_COMMAND_TARGET {
         return DispatchOutcome::Immediate(ControlResponse::err("reserved internal shell target"));
     }
@@ -103,16 +104,29 @@ pub(super) fn relay(
         return DispatchOutcome::Immediate(ControlResponse::err("kylver-shell is not connected"));
     }
     let args_json = serde_json::to_string(args).unwrap_or_else(|_| "[]".to_owned());
-    let seq = state.shell.next_command_seq();
-    state
-        .shell
-        .send_shell_command(seq, target, action, &args_json);
     let timeout = if is_long_running_bluetooth_dispatch(target, action) {
         BLUETOOTH_SHELL_REPLY_TIMEOUT
     } else {
         SHELL_REPLY_TIMEOUT
     };
-    DispatchOutcome::Relayed { seq, timeout }
+    send_command(state, target, action, &args_json, timeout)
+}
+
+fn send_command(
+    state: &mut KylverState,
+    target: &str,
+    action: &str,
+    args_json: &str,
+    timeout: Duration,
+) -> DispatchOutcome {
+    let seq = state.shell.next_command_seq();
+    match state
+        .shell
+        .send_shell_command(seq, target, action, args_json)
+    {
+        Ok(()) => DispatchOutcome::Relayed { seq, timeout },
+        Err(error) => DispatchOutcome::Immediate(ControlResponse::err(error)),
+    }
 }
 
 pub(super) fn sync(state: &mut KylverState, command: SyncCommand) -> DispatchOutcome {
@@ -132,22 +146,13 @@ pub(super) fn sync(state: &mut KylverState, command: SyncCommand) -> DispatchOut
             )));
         }
     };
-    if args_json.len() > MAX_INLINE_SHELL_COMMAND_ARGS_BYTES {
-        return DispatchOutcome::Immediate(ControlResponse::err(
-            "sync command payload exceeds maximum inline Wayland command size",
-        ));
-    }
-    let seq = state.shell.next_command_seq();
-    state.shell.send_shell_command(
-        seq,
+    send_command(
+        state,
         SYNC_SHELL_COMMAND_TARGET,
         SYNC_SHELL_COMMAND_ACTION,
         &args_json,
-    );
-    DispatchOutcome::Relayed {
-        seq,
-        timeout: SYNC_SHELL_REPLY_TIMEOUT,
-    }
+        SYNC_SHELL_REPLY_TIMEOUT,
+    )
 }
 
 pub(super) fn dispatch_panel(

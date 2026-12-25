@@ -1,0 +1,13 @@
+{"version":1,"scenario":"stage-and-reset-hdr","host":"offline","fixture":"rich","view":{"kind":"settings","target":"displays#hdr:DP-1"},"variants":[{"id":"default","size":[1440,900]}]}
+{"expect":{"settings":{"display":"DP-1","hdr":false,"pending":false,"hardware_writes":0}},"message":"DP-1 starts with clean HDR draft and zero hardware writes"}
+{"expect":{"focus":{"window_focused":true}},"message":"settings holds keyboard focus"}
+{"reveal":{"key":"displays-hdr-toggle-DP-1","within":{"surface":"settings"}}}
+{"remember":{"control":{"key":"displays-hdr-toggle-DP-1","within":{"surface":"settings"}}},"as":"hdr_toggle"}
+{"click":{"ref":"hdr_toggle"}}
+{"expect":{"settings":{"display":"DP-1","hdr":true,"pending":true,"hardware_writes":0}},"message":"staging HDR updates draft without writing hardware"}
+{"expect":{"focus":{"key":"displays-hdr-toggle-DP-1","window_focused":true}},"message":"HDR toggle retains focus after staging"}
+{"reveal":{"key":"displays-reset-draft","within":{"surface":"settings"}}}
+{"remember":{"control":{"key":"displays-reset-draft","within":{"surface":"settings"}}},"as":"reset_btn"}
+{"click":{"ref":"reset_btn"}}
+{"expect":{"settings":{"display":"DP-1","hdr":false,"pending":false,"hardware_writes":0}},"message":"resetting HDR clears draft with zero hardware writes"}
+{"expect":{"focus":{"window_focused":true}},"message":"settings retains keyboard focus after reset"}

@@ -593,8 +593,8 @@ impl KylverState {
         let seq = self.shell.next_command_seq();
         let args_json = r#"["kylver.wallpaper-picker"]"#;
         self.shell
-            .send_shell_command(seq, "luau-modal", "toggle", args_json);
-        true
+            .send_shell_command(seq, "luau-modal", "toggle", args_json)
+            .is_ok()
     }
 
     /// Updates the `0-200%` parametric roundness multiplier, persists it to user `theme.toml`,

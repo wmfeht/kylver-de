@@ -3,6 +3,9 @@
 //! `kylver_shell_v1` and `kylver_rune_surface_v1` Wayland protocol bindings (`client` and `server`
 //! features) and 64-bit ID packing helpers for Wayland's 32-bit `uint` wire arguments.
 
+#[cfg(any(feature = "server", feature = "client"))]
+pub mod command;
+
 // Track protocol XML files so Cargo automatically regenerates `wayland-scanner` bindings on edits.
 const _: &[u8] = include_bytes!("../../../protocols/kylver-shell-v1.xml");
 const _: &[u8] = include_bytes!("../../../protocols/kylver-rune-surface-v1.xml");
@@ -134,7 +137,7 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_manager_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 9);
+        assert_eq!(iface.version, 18);
         for (opcode, name, since) in [
             (12, "quit_session", 2),
             (13, "set_night_light", 3),
@@ -169,6 +172,15 @@ mod tests {
             (16, "hdr_revert_pending", 7),
             (17, "keybinds_snapshot", 8),
             (18, "keybinds_snapshot_fd", 8),
+            (19, "shell_command_fd", 11),
+            (20, "observe_panel", 12),
+            (21, "request_panel_consent", 13),
+            (22, "request_panel_updates_consent", 14),
+            (23, "request_window_consent", 15),
+            (24, "request_window_updates_consent", 16),
+            (25, "request_launcher_consent", 17),
+            (26, "request_xwayland_window_consent", 18),
+            (27, "request_xwayland_window_updates_consent", 18),
         ] {
             assert_eq!(iface.events[opcode].name, name);
             assert_eq!(iface.events[opcode].since, since);
@@ -177,9 +189,11 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_panel_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 7);
+        assert_eq!(iface.version, 8);
         assert_eq!(iface.requests[7].name, "set_blur_rect");
         assert_eq!(iface.requests[7].since, 7);
+        assert_eq!(iface.requests[8].name, "set_protected");
+        assert_eq!(iface.requests[8].since, 8);
     }
 
     #[cfg(feature = "client")]
@@ -301,6 +315,58 @@ mod tests {
                 args_json,
             } => {
                 let _ = (seq, target, action, args_json);
+            }
+            ManagerEvent::ShellCommandFd {
+                seq,
+                target,
+                action,
+                memfd,
+                byte_size,
+            } => {
+                let _ = (seq, target, action, memfd, byte_size);
+            }
+            ManagerEvent::ObservePanel {
+                wl_surface_id,
+                reply,
+            } => {
+                let _ = (wl_surface_id, reply);
+            }
+            ManagerEvent::RequestPanelConsent {
+                wl_surface_id,
+                client,
+                decision,
+            }
+            | ManagerEvent::RequestLauncherConsent {
+                wl_surface_id,
+                client,
+                decision,
+            }
+            | ManagerEvent::RequestWindowUpdatesConsent {
+                wl_surface_id,
+                client,
+                decision,
+            }
+            | ManagerEvent::RequestWindowConsent {
+                wl_surface_id,
+                client,
+                decision,
+            }
+            | ManagerEvent::RequestXwaylandWindowUpdatesConsent {
+                wl_surface_id,
+                client,
+                decision,
+            }
+            | ManagerEvent::RequestXwaylandWindowConsent {
+                wl_surface_id,
+                client,
+                decision,
+            }
+            | ManagerEvent::RequestPanelUpdatesConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => {
+                let _ = (wl_surface_id, client, decision);
             }
             ManagerEvent::GpuReset => {}
             ManagerEvent::CaptureCommand { action, args_json } => {
@@ -623,7 +689,7 @@ mod tests {
                     wants_next_frame,
                 );
             }
-            PanelRequest::Destroy => {}
+            PanelRequest::SetProtected { .. } | PanelRequest::Destroy => {}
             PanelRequest::SetBlurRect {
                 x,
                 y,

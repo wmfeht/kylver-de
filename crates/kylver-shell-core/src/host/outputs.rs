@@ -210,7 +210,8 @@ impl<T: HostTransport> HostRuntime<T> {
     fn remove_output_panel(&mut self, id: &str) {
         self.clear_hover(id);
         self.clear_panel_focus(id);
-        if let Some(panel) = self.panels.remove(id) {
+        if let Some(mut panel) = self.panels.remove(id) {
+            self.revoke_observation_if_targeting(&mut panel);
             if panel.driver.spec().role == PanelRole::Bar {
                 self.notify_bar_unmounted(&panel);
             }

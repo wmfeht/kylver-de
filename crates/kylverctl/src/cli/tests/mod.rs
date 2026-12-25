@@ -101,7 +101,13 @@ fn doctor_is_local_by_default() {
     let bare = parse(&["doctor"]).expect("doctor");
     assert!(!bare.json);
     assert_eq!(bare.socket, None);
-    assert_eq!(bare.command, Command::Doctor { strict: false });
+    assert_eq!(
+        bare.command,
+        Command::Doctor {
+            automation: false,
+            strict: false
+        }
+    );
     assert_eq!(bare.to_request(), None);
 }
 
@@ -111,7 +117,13 @@ fn strict_doctor_with_global_flags_is_local() {
         .expect("doctor --strict --json");
     assert!(strict_json.json);
     assert_eq!(strict_json.socket, Some(PathBuf::from("/tmp/k.sock")));
-    assert_eq!(strict_json.command, Command::Doctor { strict: true });
+    assert_eq!(
+        strict_json.command,
+        Command::Doctor {
+            automation: false,
+            strict: true
+        }
+    );
     assert_eq!(strict_json.to_request(), None);
 }
 

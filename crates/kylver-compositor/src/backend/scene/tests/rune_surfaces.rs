@@ -308,17 +308,30 @@ fn stage_b_rune_surface_memfd_renders_into_scene_and_cleans_up() {
 
     let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
     let (target_tex, target_view) = create_offscreen_target(panel_host.context(), 320, 200, usage);
+    let mut contents = crate::presentation::FrameContents::default();
+    let spec = OutputRenderTargetSpec::unscaled(h.state.core.focused_output(), (320, 200));
     let report = scene
-        .render_frame_into_view(
+        .render_output_frame_into_view_with_scanout(
             &mut h.state,
             &mut panel_host,
             &target_view,
             Some(&target_tex),
             wgpu::TextureFormat::Rgba8Unorm,
-            (320, 200),
+            spec,
             StageBRenderOptions::display(),
+            StageBScanoutSubmission {
+                contents: Some(&mut contents),
+                ..Default::default()
+            },
         )
         .expect("render Stage B frame with kylver_rune_surface_v1");
+    assert_eq!(contents.panels, [(panel_id, 1)]);
+    let (&id, window) = h.state.windows.iter().next().expect("managed window");
+    let surface = window.wl_surface().expect("mapped surface");
+    assert_eq!(
+        contents.windows,
+        [(id, crate::state::surface_content_commit_seq(&surface))]
+    );
     assert_eq!(
         (
             report.dirty_panels_encoded,
@@ -328,6 +341,26 @@ fn stage_b_rune_surface_memfd_renders_into_scene_and_cleans_up() {
         ),
         (1, false, true, true)
     );
+
+    use crate::backend::drm::receipts::FrameReceipts;
+    let source = h.state.core.focused_output();
+    let submit_mirror = |state: &mut KylverState, source_dpms_off: bool| {
+        FrameReceipts::collect(state, &contents, Some(source), |id| {
+            assert_eq!(id, source);
+            !source_dpms_off
+        })
+    };
+    drop(submit_mirror(&mut h.state, false));
+    assert!(h.state.rune_surfaces.has_pending_frame_dones());
+    let mut receipts = submit_mirror(&mut h.state, true);
+    assert!(!h.state.rune_surfaces.has_pending_frame_dones());
+    h.state.rune_surfaces.flush_frame_dones();
+    h.pump();
+    assert!(h.client.frame_dones.is_empty());
+    receipts.release();
+    drop(receipts);
+    h.pump();
+    assert_eq!(h.client.frame_dones, [(0, 1)]);
 
     let rgba =
         readback_texture_rgba(panel_host.context(), &target_tex, 320, 200).expect("readback");

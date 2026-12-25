@@ -1,70 +1,204 @@
 # Architecture: Computer Use for UI Testing and Desktop Automation
 
-- **Status:** Proposed (Design Draft)
-- **Scope:** `kylver-shell-harness`, `kylver-shell-core`, `kylver-shell-ui`, `kylver-settings`, `kylver-kit`, `kylver-luau`, `kylver-services`, `kylver-protocol`, `kylver-compositor`, `kylver-portal`, `kylverctl`
-- **Related:** [Shell & Protocols](../architecture/shell-and-protocols.md), [Compositor & Rendering](../architecture/compositor-and-rendering.md), [Session Lifecycle & Portals](../architecture/session-and-portals.md), [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md), [Service Restart & Session Recovery](./service-restart-and-session-recovery.md), [#436](https://github.com/wmfeht/kylver-de/issues/436)
+- **Status:** Proposed (Design Finalized)
+- **Scope:** `kylver-protocol`, `kylver-kit`, `kylver-luau`, `kylver-services`, `kylver-shell-core`, `kylver-shell-ui`, `kylver-settings`, `kylver-compositor`, `kylver-portal`, `kylver-broker`, `kylverctl`, `kylver-shell-harness`, `kylver-dev-driver`, `protocols/`, `systemd/`, `xtask`
+- **Related:** [Workspace Architecture](../architecture/workspace.md), [Shell & Protocols](../architecture/shell-and-protocols.md), [Compositor & Rendering](../architecture/compositor-and-rendering.md), [Session Lifecycle & Portals](../architecture/session-and-portals.md), [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md), [Service Restart & Session Recovery](./service-restart-and-session-recovery.md), [#376](https://github.com/wmfeht/kylver-de/issues/376), [#420](https://github.com/wmfeht/kylver-de/issues/420), [#421](https://github.com/wmfeht/kylver-de/issues/421), [#432](https://github.com/wmfeht/kylver-de/issues/432), [#436](https://github.com/wmfeht/kylver-de/issues/436)
 
 ---
 
 ## 1. Summary and motivation
 
-A developer asks an agent to **test the Mute button**. A desktop user asks it to **mute the speakers**. Both need to know which output is selected, whether it is muted and what changed. They need different ways to perform the action.
+A developer asks an agent to **test the Mute button**. A desktop user asks it to **mute the speakers**. Both need to know which output is selected, whether it is muted, and what changed. They need different ways to perform the action.
 
 - **UI test:** Open Audio, locate the button, deliver a pointer click through the production view, and verify both the resulting device state and the visible feedback. Calling the audio service directly would miss a broken button.
 - **Desktop task:** Resolve the intended device and request `muted = true`. If it is already muted, return success without changing it. Clicking a toggle twice can leave the speakers on.
 
-**Proposal:** Give development tools and authorized agents a common way to observe the desktop, address a specific target, perform an operation and verify its outcome. Make the execution environment and the interaction method explicit. Start with the offline driver. For the active desktop, expose a permission-controlled JSON Lines session through [`kylverctl drive --stdio`](#drive-the-active-desktop-over-stdio).
+**Finalized Architecture:** Give both end-user desktop agents and automated UI test suites one versioned, capability-gated JSON Lines automation protocol (`kylver-protocol::automation`) spanning three explicit execution environments (`offline`, `isolated`, `live`):
+
+1. **First-class user desktop feature:** Ship **`kylver-broker`** (an out-of-process user daemon under `kylver-session.target`) and **`kylverctl drive`** (`--stdio`, shell verbs, `--dry-run`, `--journal`, plus `kylverctl doctor --automation --json`) alongside `kylver`, `kylver-shell`, `kylver-portal`, and `kylver-settings`, with an optional `kylver-mcp` adapter speaking the same broker protocol.
+2. **Production-faithful offline & isolated test host:** Ship a dev-only binary crate (**`kylver-dev-driver`**, excluded from `xtask` install and distribution packages) composing `kylver-shell-ui` and `kylver-settings` (`InMemorySettingsHost`) production views, virtual clock, intercepted effects, and `.jsonl` regression scenario runner over the same wire protocol, while keeping `kylver-shell-harness` focused on Rune visual snapshot/strip/video tooling.
+3. **Defense-in-depth enforcement:** `kylver-broker` owns grant lifetimes, redaction, opaque reference tables, file exports, rehearsal, journal, AT-SPI, and opt-in Decisions API ranking; `kylver-shell` renders the compositor-marked protected consent modal; `kylver` compositor remains the final enforcement point for protected surfaces, structural revisions, activity indicator, hit-testing, and explicit STOP revocation.
 
 ### Evidence from the walkthrough
 
-The following observations come from offline fixtures at [980df28f](https://github.com/wmfeht/kylver-de/tree/980df28f). They describe the exported UI and recorded requests. Live desktop behavior and screen-reader announcements still need integration testing.
+The following observations come from offline fixtures at [980df28f](https://github.com/wmfeht/kylver-de/tree/980df28f) and direct codebase inspection. Live desktop behavior and screen-reader announcements remain gated on integration tests.
 
-| Observation | Design consequence |
-| --- | --- |
-| The same two keyed taps opened Audio and muted the output at 1440 × 900, 800 × 600 and 1024 × 768 with a left bar. Repeating the second tap unmuted it. | Keep stable selectors for tests. Give task-oriented clients explicit desired-state operations and safe retry rules. |
-| The muted Audio dump contained 230 layout elements and 173 accessibility nodes in 309,351 bytes of JSON. | Return a compact, scoped view first. Allow expansion, changes since a revision and a matching image crop. |
-| Across 26 scenes, 19 of 222 distinct clickable button keys had no accessible name (6) or only private-use glyphs (13), excluding backdrops and scrims. The nine Audio, Monitor and Media sliders exposed values but advertised only `scroll-into-view`. | Test names and supported actions independently. A readable value alone cannot tell a client how to change it. |
-| The [harness launcher layer](../../crates/kylver-shell-harness/src/layers.rs) uses the component view, whose [pin renderer](../../crates/kylver-shell-ui/src/start_menu/view/pinned.rs) selects a grid even for List. Testing the production launcher and Settings required separate drivers. | Record which view ran. Use the production interactive path for behavioral assertions. |
-| Removing a window above the selected result redirected Enter. One pixel of pointer movement also changed the keyboard target ([#420](https://github.com/wmfeht/kylver-de/issues/420), [#421](https://github.com/wmfeht/kylver-de/issues/421)). | Expose the intended recipient and compare it with the actual action. Row numbers and cursor positions are poor identities. |
+| Observation | Root cause in codebase | Design consequence |
+| --- | --- | --- |
+| The same two keyed taps opened Audio and muted the output at 1440 × 900, 800 × 600, and 1024 × 768 with a left bar. Repeating the second tap unmuted it. | Audio UI button toggles; `HostRuntime::handle_settings_audio_command` (`crates/kylver-shell-core/src/host/audio.rs`) already accepts desired-state `muted: bool` but silently no-ops on missing IDs in offline mode and does not report `unchanged`. | Keep stable selectors for UI tests. Give task-oriented clients explicit desired-state operations with existence/precondition validation and `applied` vs. `unchanged` outcomes. |
+| The muted Audio dump contained 230 layout elements and 173 accessibility nodes in 309,351 bytes of JSON. | Unscoped full-tree serialization includes layout/decorative nodes. | Return a compact, scoped view first. Allow subtree expansion, changes since a revision cursor, and matching image crops. |
+| Across 26 scenes, 19 of 222 distinct clickable button keys had no accessible name (6) or only private-use glyphs (13). All nine Audio, Monitor, and Media sliders advertised only `scroll-into-view`. | `CompactButton` (`crates/kylver-shell-ui/src/luau_renderer/buttons.rs`) and `panel_action_button_frame` (`crates/kylver-kit/src/panel_ui.rs`) do not fall back to `tooltip` when `label` is empty/PUA; `render_panel_glyph`/`render_inline_glyph` omit `.a11y_hidden()`; `extensions/kylver.audio/panel.luau` omits `a11y_label`; `panel_slider_styled_with_phase` (`crates/kylver-kit/src/panel_ui.rs`) attaches only `.on_drag(...)` without `.focusable(true)`/`.on_step(...)` (unlike `crates/kylver-settings/src/controls/numeric/slider.rs`). | Fix accessibility names, PUA hiding, and slider semantic actions (`Increment`, `Decrement`, `SetValue`) at the shared kit/renderer layer and audit every scene in CI. |
+| The [harness launcher layer](../../crates/kylver-shell-harness/src/layers.rs) uses `RenderMode::Component`, whose [pin renderer](../../crates/kylver-shell-ui/src/start_menu/view/pinned.rs) selects `pinned_grid` before checking `PinnedLayout::List`. Testing production launcher and Settings required separate drivers. | `layers.rs` calls `StartMenu::view` instead of `StartMenu::into_rune_panel()`; `pinned.rs` checks `mode == RenderMode::Component` ahead of `PinnedLayout::List`; `kylver-shell-harness` does not link `kylver-settings`. | Mount production `PanelDriver`s (`StartMenu::into_rune_panel`, `CpuPanelRuntime<SettingsState>`) in `kylver-dev-driver`, fix `pinned.rs` List handling, and record the active view/renderer in every trace. |
+| Removing a window above the selected result redirected Enter. One pixel of pointer movement also changed the keyboard target ([#420](https://github.com/wmfeht/kylver-de/issues/420), [#421](https://github.com/wmfeht/kylver-de/issues/421)). | Focus, selection, and Enter target were not separated cleanly; row indices shifted on refresh. | Expose `focused_window`, `keyboard_owner`, `pointer_target`, `selected_item`, and `blocking_modal` independently. Bind references to stable item identity, never row index or pointer position. |
+| Compositor cannot distinguish security modals (`kylver.polkit`, `kylver.portal-picker`) from non-security modals (e.g. wallpaper picker), and `CaptureManager` only blocks on full session lock. | All Luau modals share the single `luau-modal` panel with `PanelRole::Modal` and no `protected` protocol bit. | Add `kylver_shell_panel_v1.set_protected(uint)` so the compositor enforces capture exclusion, inspection denial, and input isolation on Polkit, PortalPicker, and agent consent modals identically to `ext-session-lock-v1`. |
 
-### Boundaries
+### Boundaries and non-goals
 
-This proposal covers Kylver surfaces, compositor-owned objects and explicitly authorized integration with other applications. It does not give the model privileged shell access, make every internal IPC command public, or implement an agent planner inside the compositor. No live access is enabled by this document.
+This architecture covers Kylver first-party surfaces, compositor-owned objects, and explicitly authorized integration with third-party applications. It does **not**:
 
-## 2. Execution environments
+- Grant arbitrary shell execution or expose raw `ControlRequest` verbs over agent stdio/MCP.
+- Embed an LLM planner, HTTP client, PipeWire, or test fixtures inside `kylver` compositor or `kylverctl`.
+- Enable live control by default: `kylver-broker` starts with zero active grants and denies every live request until trusted human consent is obtained.
+- Break existing one-shot `kylverctl` commands, `--json` output, or `kylver-shell-harness` CLI flags.
 
-Choose the environment when opening a session. Return its kind and a fresh session ID in the initial handshake. Bind every request, reference, subscription and capture to that session. Changing environment requires opening a new session.
+---
+
+## 2. Finalized architectural decisions
+
+This section resolves all four open design questions from the initial draft and establishes the exact process, crate, and protocol boundaries.
+
+### 2.1 First-class user feature vs. dev-only test driver packaging
+
+Separate the **user-facing automation stack** (shipped in standard installations and Arch packages) from the **dev-only offline fixture & scenario driver** (uninstalled workspace dev crate), while unifying both behind the exact same `kylver-protocol::automation` JSONL contract:
+
+```mermaid
+flowchart LR
+    Agent["User / Agent / Script / MCP"] --> Ctl["kylverctl drive (--stdio | <verb>)\n(Layer 4, tiny sync CLI)"]
+    Mcp["kylver-mcp (optional adapter)"] --> BrokerSock
+
+    subgraph Shipped["Shipped User Session (xtask / PKGBUILD)"]
+        Ctl -->|"Unix JSONL"| BrokerSock["Broker Session Socket\n(0600, sandbox-mountable)"]
+        BrokerSock --> Broker["kylver-broker\n(systemd/kylver-broker.service)"]
+        Broker <-->|"Privileged broker IPC"| Comp["kylver Compositor"]
+        Broker <-->|"Consent modal & semantic bridge"| Shell["kylver-shell"]
+        Broker <-->|"AT-SPI / Portal"| Apps["kylver-settings & 3rd-party apps"]
+    end
+
+    subgraph DevOnly["Dev-Only Testing (not installed by xtask)"]
+        Ctl -.->|"--socket (offline/isolated)"| DevDriver["kylver-dev-driver\n(Shell + Settings offline fixtures,\nvirtual clock, .jsonl scenarios)"]
+        Harness["kylver-shell-harness\n(--snap, --tree, --strip, --video)"]
+    end
+```
+
+| Binary / Crate | Shipped to users? | Role | Dependency & layering rule |
+| --- | --- | --- | --- |
+| `kylver-protocol` (`automation` module) | Library (Layer 0) | Canonical versioned JSONL wire types (`Hello`, `Request`, `Reply`, `ErrorCode`, `TargetRef`, `Observation`, `ControlMap`, `DoctorAutomationReport`, `OutcomeStrength`). | Pure Rust, `unsafe_code = "deny"`, zero Rune / Wayland / Smithay / `tokio` / `zbus`. |
+| `kylverctl` | **Yes** | First-class user CLI: `kylverctl drive --stdio`, `kylverctl drive <verb>`, `kylverctl doctor --automation --json`. | Tiny synchronous CLI (`clap`, `serde_json`, `kylver-protocol` `default-features = false`, `kylver-tokens`). Never adds `tokio`, `zbus`, Rune, or Wayland client crates. |
+| `kylver-broker` | **Yes** | First-class user session daemon (`systemd/kylver-broker.service`) mediating live grants, opaque references, redaction, file exports, `--dry-run` rehearsal, `--journal`, AT-SPI, and optional Decisions API. | Layer 4 binary: `tokio`, `zbus`, `kylver-protocol`, `kylver-tokens`, `image`/`png`, optional HTTP client for Decisions API. Never links `kylver-gpu`, `kylver-ssd`, `kylver-compositor`, `pipewire`, `libspa`, `kylver-shell-ui`, or test fixtures. |
+| `kylver-mcp` *(optional)* | Opt-in user binary | Thin stdio MCP adapter mapping MCP tool calls 1:1 onto `kylver-broker` JSONL operations (`desktop.snapshot`, `ui.inspect`, `ui.act`, `ui.screenshot` via `delivery: "handle"` + `image.read`, etc.). | Stateless protocol translator; holds zero authority beyond its broker session socket. |
+| `kylver-dev-driver` | **No** (dev-only) | Persistent offline & isolated scenario driver composing `kylver-shell-ui` production `PanelDriver`s (`StartMenu::into_rune_panel`, `LuauPanelSurface`, `StatusBar`) and `kylver-settings` (`SettingsState` + `InMemorySettingsHost`), virtual clock, intercepted effects, and `.jsonl` scenario runner. | Added to workspace `Cargo.toml` and `deny.toml` wrapper lists; excluded from `xtask` and `PKGBUILD`. `kylver-settings` gates its `wayland_app` module behind a default `wayland` feature so offline consumers stay lean. |
+| `kylver-shell-harness` | **No** (dev-only) | Existing Rune headless visual tooling (`--snap`, `--tree`, `--script`, `--crop`, `--strip`, `--video`, `--trace`, `--scene`). | Unchanged CLI and zero `kylver-settings` dependency. Shares fixture builders cleanly with `kylver-dev-driver`. |
+
+### 2.2 Live trust boundary, broker ownership, and client isolation
+
+Same-UID checks (`SO_PEERCRED` on `$KYLVER_SOCKET`, `GetConnectionUnixUser` on session D-Bus) cannot confine an untrusted agent running with ambient access to the user's runtime directory. Live authority is therefore split across four explicit boundaries:
+
+1. **Trusted Broker (`kylver-broker`):**
+   - Runs as a dedicated `systemd --user` service (`systemd/kylver-broker.service`, `PartOf=kylver-session.target`, `After=kylver.service kylver-shell.service`).
+   - Exposes two distinct endpoints:
+     - **User-local control socket** (`$XDG_RUNTIME_DIR/kylver-broker.sock`, `0o600`, same-UID `SO_PEERCRED`): used by `kylverctl drive` and `kylverctl doctor --automation` for user-initiated sessions and to **mint confined per-session sockets** (`$XDG_RUNTIME_DIR/kylver-agent/<session-id>/broker.sock`, `0o600` inside a `0o700` session dir) for sandboxed agents.
+     - **Confined per-session socket**: mounted alone into a sandboxed agent's mount namespace (alongside an optional per-session `exports/` dir for `delivery: "file"`). Bound at creation to a single `session_id`, caller metadata, and initial grant ceiling; closing or revoking unlinks the socket and export dir immediately.
+   - Connects to `kylver` compositor over a dedicated authenticated **broker channel** (verified by compositor via `SO_PEERCRED` same-UID + canonical `/proc/<pid>/exe` match against `--broker-bin`, mirroring `ExternalSystemd` shell authentication in `crates/kylver-compositor/src/shell_protocol/peer.rs`). Regular `$KYLVER_SOCKET` clients cannot forge broker commands.
+   - Connects to `kylver-shell` (via session D-Bus `org.kylver.Shell.AgentConsent` / compositor-relayed channel) to present consent prompts and query first-party Rune semantic trees & authoritative `ServiceHub` state.
+   - Owns the opaque session-bound reference table, capability enforcement, response redaction, `delivery: "file"` export cleanup, rehearsal engine, allowlisted NDJSON `--journal`, AT-SPI client, and optional Decisions API client.
+
+2. **Trusted Consent UI (`kylver-shell`):**
+   - Adds `AgentConsentService` in `kylver-services` (mirroring `PortalPickerService` in `crates/kylver-services/src/portal_picker.rs` with caller UID + broker peer verification) and auto-modal `kylver.agent-consent` in `kylver-shell-core` (`auto_modal.rs`).
+   - Before showing any security modal (`kylver.polkit`, `kylver.portal-picker`, `kylver.agent-consent`), `kylver-shell-core` invokes `kylver_shell_panel_v1.set_protected(1)` and clears it (`set_protected(0)`) only after the modal closes and a non-sensitive frame commits.
+   - Consent dialog displays: caller identity, client isolation class (`sandboxed` vs. `local-unconfined`), requested capabilities grouped by risk (`inspect`, `capture`, `semantic_act`, `window_manage`, `foreground_input`), target scope (surface/window/device), duration/TTL, and explicit **Allow** / **Deny** buttons with keyboard-safe focus (defaulting to Deny, never auto-approvable by synthetic input). Wire comprehensive grants end-to-end while keeping the initial approval UX coarse until revisited.
+
+3. **Final Enforcement Point (`kylver` compositor):**
+   - Enforces **protected surface exclusion** across all capture paths (`CaptureManager`, `wgpu_readback`, `zwlr_screencopy`, `ext-image-copy-capture-v1`), inspection snapshots, and synthetic input whenever `core.is_locked()` or any `protected == true` shell panel (or protected client dialog) is mapped/occluding.
+   - Tracks a monotonic **`structural_revision: u64`** incremented on every window map/unmap/move/resize/z-order/modal/workspace/output-topology/lock transition.
+   - Displays a **compositor-owned activity indicator** (reserved status badge + subtle border/pill rendered in the compositor's trusted overlay pass or protected bar indicator) whenever `kylver-broker` reports an active live grant, wired to an unconditional **physical stop trigger** (clicking the indicator or pressing the compositor-handled emergency stop chord, e.g. `Super+Escape` while a grant is active) that immediately revokes all active grants and drops synthetic grabs.
+   - Distinguishes **physical input** (DRM `libinput` / nested `winit` events) from **broker-injected synthetic input** so STOP badge clicks and `Super+Escape` are strictly human-triggered and synthetic input never fires live global shortcuts. Do not abort sequences on physical pointer jitter or unrelated user input so the model stays compatible with future hidden agent workspaces where the user works concurrently. Explicit STOP revocation, session lock, focus/modal/topology violation, disconnect, or expiry immediately cancels active `input.perform` or `sequence` execution, releases all synthetically held keys/buttons (reusing `prepare_seat_for_exclusive_overlay` cleanup in `crates/kylver-compositor/src/state/shell_panels.rs`), and notifies `kylver-broker`.
+
+4. **Client Isolation Model (`sandboxed` vs. `local-unconfined`):**
+   - **Confined live agent (`isolation: "sandboxed"`):** Launched via a helper (`kylverctl drive --sandbox -- <cmd>` or external sandbox such as `bwrap` / Flatpak / `systemd-run` private mount+IPC namespace) receiving **only** the broker-minted session socket (`KYLVER_BROKER_SOCKET`) and optional per-session `exports/` mount, with `$WAYLAND_DISPLAY`, `$KYLVER_SOCKET`, `$DBUS_SESSION_BUS_ADDRESS`, and user `$HOME` absent from the sandbox namespace.
+   - **Local developer/user CLI (`isolation: "local-unconfined"`):** Direct `kylverctl drive --stdio` in the user's ambient session. Still requires user consent, enforces protected surfaces, displays the activity indicator, supports revocation, `--dry-run`, and `--journal`, and refuses `foreground_input` grants unless explicitly enabled for local debugging via an opt-in consent warning or confined sandbox.
+
+### 2.3 Backend presentation evidence matrix
+
+Every mutation and observation reports an explicit **`OutcomeStrength`** drawn from a strict ordering, and the initial `hello` handshake advertises `max_outcome_strength` for the active environment and backend. Requesting `require_strength` stronger than the backend supports fails preflight with `{"code": "unsupported", "max_strength": "..."}`—never silently downgrading.
+
+| Environment / Backend | Max `OutcomeStrength` | Exact evidence in `kylver-de` | Pixel screenshot support | Requesting stronger guarantee |
+| --- | --- | --- | --- | --- |
+| **Live / Isolated DRM** (`backend/drm`) | **`presented`** | Hardware `DrmEvent::VBlank` in `promote_vblank_slot_frame` (`backend/drm/session_events.rs`) with `(vblank_seq, vblank_ts)`, `wp_presentation_feedback` (`HwClock \| HwCompletion \| Vsync`), and per-output `PresentedFrame` correlation of included `(PanelId, frame_seq)` and `(WindowId, surface_commit)`. | Real GPU `wgpu_readback` / `ext-image-copy-capture-v1` correlated to `vblank_seq`. | N/A (strongest level). |
+| **Live / Isolated Nested** (`backend/nested`) | **`composited`** | Single-pass `wgpu` scene render (`backend/nested/render.rs`) + `wgpu_readback` + `wgpu::Surface::present()` + `flush_frame_dones()`. Host compositor scanout is opaque (`wp_presentation_feedback` has `Kind::empty()`, `seq = 0`). | Real GPU `wgpu_readback` correlated to `composited_frame_id`. | `require: "presented"` → `unsupported` (`max_strength: "composited"`). |
+| **Isolated Headless** (`backend/headless`) | **`committed`** | Wayland protocol commit + `KylverState` routing/focus/modal/hit-test state + `ack_headless_shell_frames()`. No GPU pass runs; `capture/headless.rs` returns a solid slate placeholder. | `unsupported` (solid placeholder is never returned as real UI pixels). | `require: "composited"` or `"presented"` → `unsupported` (`max_strength: "committed"`). |
+| **Offline Driver** (`kylver-dev-driver`) | **`rendered_offline`** | Deterministic CPU Rune runtime (`FontSmoothing::Off`), real offscreen RGBA buffer, and intercepted `ShellAction` / `InMemorySettingsHost` / offline `ServiceHub` state. Tagged `environment: "offline"`. | Real CPU Rune RGBA PNG correlated to `(semantic_revision, offline_frame_id)`. | Live `presented` / `composited` → `unsupported`. |
+
+**Required DRM backend fix:** `flush_panel_frame_dones_for_output` currently flushes `state.shell.flush_frame_dones()` and `state.rune_surfaces.flush_frame_dones()` globally across all outputs. Extend `PresentedFrame` (`crates/kylver-compositor/src/backend/drm/runtime.rs`) to carry the output-scoped list of `(PanelId, frame_seq)` and `(WindowId, surface_commit)` included in that CRTC flip, and flush/report presentation records per `OutputId`.
+
+### 2.4 Staged live rollout and foreground-input promotion criteria
+
+Live capabilities unlock strictly in order, each gated by automated verification:
+
+1. **Read-only single-surface inspection:** `hello`, `desktop.snapshot`, `ui.inspect`, `ui.find`, `ui.wait`, `doctor --automation`, consent modal, protected-surface exclusion, and instant revocation. Zero mutations, zero screenshots.
+2. **Narrow semantic mutations:** `window.manage` (explicit target window + destination only) and `ui.act` for `audio.set_muted` (desired-state on one bound device ref with `unchanged` detection), plus `observe_after`, `--dry-run` rehearsal, and allowlisted `--journal`.
+3. **Scoped pixel capture & annotation:** `ui.screenshot` (`file` / `inline` / `handle`), `image.read`, `ui.zoom`, `interactive` and `accessibility` annotations with `raw`/`deterministic` strategies and core opt-in `adaptive` Decisions API ranking (when configured, behind separate consent).
+4. **Foreground synthetic input (`input.perform`, `sequence`) & third-party integration:** Unlocked **only** after all four promotion gates pass in automated tests:
+   - Confined sandbox isolation verified (client cannot open `$KYLVER_SOCKET`, `$WAYLAND_DISPLAY`, or `$DBUS_SESSION_BUS_ADDRESS`).
+   - Compositor activity indicator, emergency stop chord/badge revocation, and atomic key/button release proven on nested and DRM backends.
+   - Zero wrong-target deliveries and zero protected-content disclosures across all isolated compositor, modal, hotplug, fractional-scale, rotation, and stale-frame suites.
+   - Third-party AT-SPI window binding verified (`kylver-broker` remains the sole live path for both semantic and non-semantic clients; external `RemoteDesktop` + `libei` portal support is deferred separately).
+
+---
+
+## 3. Execution environments & scenario format
+
+Choose the environment when opening a session. Return its `environment`, `session`, `version`, `max_outcome_strength`, negotiated `limits`, and `granted` capabilities in the `hello` reply. Bind every request, reference, capture, subscription cursor, and export file to that session. Changing environment requires opening a new session.
 
 | Environment | What runs | What it proves |
 | --- | --- | --- |
-| **Offline** | Production Rune views, fixture-backed services, in-memory Settings, virtual clock and intercepted outgoing effects. | Layout, input handling, navigation, emitted actions and simulated state transitions. |
-| **Isolated compositor** | A headless or nested Kylver instance with its own Wayland display, control socket, disposable clients and test configuration. | Real routing, focus, stacking, grabs, workspace changes, surface lifetimes and presentation where supported. |
-| **Live desktop** | A trusted broker mediates a narrow, expiring grant to the active session. | Only the outcomes the granted services, surfaces and compositor can confirm. |
+| **`offline`** | `kylver-dev-driver` hosting production Rune `PanelDriver`s (`StatusBar`, `LuauPanelSurface`, `LuauModalSurface`, `StartMenu::into_rune_panel`, `CpuPanelRuntime<SettingsState>`), fixture-backed `ServiceHub`, `InMemorySettingsHost`, virtual clock, and intercepted outgoing effects. | Layout, input handling, keyboard/pointer routing, accessibility names & actions, emitted actions, and simulated state transitions. |
+| **`isolated`** | Headless or nested `kylver` instance in a private `TempDir` with its own Wayland display, control socket, broker socket, `kylver-shell`, disposable clients (e.g. `kylver-settings`), and test config. | Real multi-process routing, focus, stacking, `xdg_dialog_v1` modals, grabs, workspace/output transitions, `kylver_shell_v1` / `kylver_rune_surface_v1` lifetimes, and GPU readback/presentation (on nested). |
+| **`live`** | `kylver-broker` mediating an expiring, revocable grant to the active user session. | Only outcomes confirmed by the granted services, surfaces, and compositor. |
 
-Offline and isolated runs use private runtime, configuration, data, cache and state directories. Remove inherited desktop endpoints and use test services. A nested host window may need a parent display connection; keep it in the embedding process. A missing test socket, child crash or unsupported operation ends the attempt. Never fall back to the user's desktop. The harness's existing `--live` service option is outside this isolation guarantee.
+**Strict isolation invariant:** Offline and isolated runs create private `0o700` runtime, config, data, cache, and state directories and strip `DISPLAY`, `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `KYLVER_SOCKET`, `KYLVER_BROKER_SOCKET`, and `DBUS_SESSION_BUS_ADDRESS` (keeping a nested host window's parent display connection strictly inside the embedding process). A missing test socket, child crash, or unsupported operation fails immediately—never falling back to the user's live desktop. `kylver-shell-harness --live` remains outside this isolation guarantee.
 
-### A persistent development driver
+### 3.1 Production view parity in `kylver-dev-driver`
 
-Extend the [existing harness](../../crates/kylver-shell-harness/src/main.rs) with a local request loop that preserves state between calls. Keep its one-shot `--script`, `--tree`, `--snap` and trace workflows. A developer should be able to stop halfway through a scenario, inspect a control, take one more action and save a replay without recompiling a custom runner.
+`kylver-dev-driver` must eliminate the view divergence observed in the walkthrough:
 
-Use the same panel factory, input path, focus handling and action drain as the running shell. Mount the Settings view with `InMemorySettingsHost` through a development-only adapter. Keep component-only rendering available for visual tests; report the renderer in every trace. Use Omacast with List pins for all launcher scenarios ([#376](https://github.com/wmfeht/kylver-de/issues/376)).
+- **Launcher:** Mount `StartMenu::into_rune_panel()` (`crates/kylver-shell-ui/src/start_menu/mod.rs`) using `RenderMode::Interactive` with Omacast / List pins ([#376](https://github.com/wmfeht/kylver-de/issues/376)), native `text_input`, `context_menu`, `ScrollBar`, and `StartMenuState::handle_fallback_key`. Also fix `crates/kylver-shell-ui/src/start_menu/view/pinned.rs` so `PinnedLayout::List` is honored even if a visual snapshot uses `RenderMode::Component`.
+- **Settings:** Mount `(SettingsState, kylver_settings::view)` inside `CpuPanelRuntime<SettingsState>` backed by `InMemorySettingsHost`, exposing the host's recorded calls (`monitor_commands`, `hdr_commands`, etc.) as intercepted effects in traces.
+- **Renderer telemetry:** Every snapshot and trace records `renderer: "production-panel-driver" | "component-visual"` and `view_mode` so component-only snapshots cannot be mistaken for behavioral tests.
+- **Trace & replay:** Record fixture name, viewport, scale, bar edge, theme preset, virtual timestamps, input events, target resolutions, semantic revisions, observed deltas, and intercepted effects. `harness.replay` resets to a clean fixture, replays deterministically (with an optional timing-preserving mode for animations/hover/races), and reports the first divergence.
 
-For example, this existing Rune script opened Audio and pressed Mute in the rich fixture:
+### 3.2 Scenario file format (`.jsonl`)
+
+Adopt [Strata's JSON Lines scenario pattern](https://github.com/wmfeht/strata/blob/f1e0c73792835b311f3468b7ff7bf390735b0822/.agents/skills/qa-scenarios/reference.md) for regression tests stored under `tests/scenarios/<domain>/<name>.jsonl`. One behavior per file.
+
+#### Header line (line 1, required)
 
 ```json
-[
-  {"t": 0.1, "type": "tap", "key": "luau-bar:kylver.audio:audio_bar_btn", "wait_s": 1},
-  {"t": 0.5, "type": "tap", "key": "luau:kylver.audio:audio_hero_mute_btn", "wait_s": 1}
-]
+{
+  "version": 1,
+  "scenario": "mute-preserves-volume",
+  "host": "offline",
+  "fixture": "rich",
+  "variants": [
+    {"id": "wide", "size": [1440, 900], "scale": 1.0, "edge": "top"},
+    {"id": "compact", "size": [800, 600], "scale": 1.0, "edge": "top"},
+    {"id": "left", "size": [1024, 768], "scale": 1.0, "edge": "left"}
+  ]
+}
 ```
 
-The proposed driver adds assertions around those events: the active popup belongs to Audio, the intended output is unmuted before the click, the same output becomes muted, its volume stays at 68%, and the button offers Unmute. Save the fixture, viewport, scale, theme, input sequence, virtual time, target resolutions, observed changes and intercepted effects. Replay from a clean fixture and report the first divergence. Keep a timing-preserving option for animation, hover and race regressions.
+- **`host`:** Only `"offline"` and `"isolated"` (with `"backend": "headless" | "nested"`) are valid. Preflight **rejects `"live"`** before opening any socket.
+- **`variants`:** Optional array of variant overrides (`id`, `size`, `scale`, `edge`, `theme`, `outputs`, `launcher_pins`). Each variant expands into an independently selectable `<scenario>/<id>` run on a clean fixture. Duplicate variant IDs fail preflight.
 
-### Scenario files and interactive driving
+#### Command vocabulary (lines 2..N, frozen minimal core)
 
-Adopt [Strata's JSON Lines format](https://github.com/wmfeht/strata/blob/f1e0c73792835b311f3468b7ff7bf390735b0822/.agents/skills/qa-scenarios/reference.md) for authoring regression tests. Its [suite](https://github.com/wmfeht/strata/tree/f1e0c73792835b311f3468b7ff7bf390735b0822/tests/qa/scenarios) has 368 scenario files at that revision. Of those, 361 use a top-level `wait` step and 105 declare variants. The useful pattern is a short sequence an agent can try interactively, save, and rerun by name with different fixtures.
+Keep the initial scenario vocabulary small and Kylver-specific:
 
-Store one behavior per `.jsonl` file. The first line names the scenario, host, fixture and optional variants. Each subsequent line is one command. Here is the proposed `mute-preserves-volume.jsonl` equivalent of the timed script above. It illustrates a Kylver extension to the format; neither runner accepts it today.
+| Command | Semantics |
+| --- | --- |
+| `remember` | Bind a run-local alias (`as`) to a resolved entity (`device`, `window`, `output`, `control`) before mutations; resolved afresh on replay. |
+| `click` | Deliver pointer click through the production input path (`input.perform`). Requires a unique target; never falls back to semantic `activate`. |
+| `activate` | Invoke a semantic action (`ui.act`: `click`, `set_muted`, `set_value`, `set_checked`, `select`, `reveal`). Never synthesizes pointer input. |
+| `type` / `key` / `pointer` / `drag` / `scroll` | Bounded low-level input through `input.perform`, including modifier chords (`{"key": "s", "mods": ["ctrl"]}`) and pointer jitter tests ([#421](https://github.com/wmfeht/kylver-de/issues/421)). |
+| `window` | Explicit `window.manage` action (`focus`, `close`, `move_workspace`, `move_output`, `toggle_float`, `stash`, `unstash`) naming a remembered window alias. |
+| `desktop` | Explicit `desktop.manage` action (`switch_workspace`, `set_layout`, `cycle_layout`, `overview`, `launcher`) for deterministic layout and navigation tests. |
+| `wait` | Bounded poll until predicate holds (including `settled: true` for spring reconciler completion, with `timeout_ms` and diagnostic `message`). Fails and stops dependent steps on timeout. |
+| `expect` | Single-shot assertion recording failure without aborting independent subsequent assertions (including `desired_bounds_logical` / `visual_bounds_logical` layout geometry checks). |
+| `settle` | Advance virtual clock / wait for animations only when hit targets are moving (never used as a blind sleep). |
+| `tick` | Advance offline virtual clock by explicit `ms` (offline-only; rejected in isolated). |
+| `fault` | Inject deterministic test fault (`suppress_service_update`, `remove_window`, `hotplug_output`, `change_default_device`, `open_modal`, `delay_reply`) — offline/isolated only. |
+| `snap` | Capture annotated or plain screenshot/crop for visual/control-map assertions. |
+
+#### Example: `tests/scenarios/audio/mute-preserves-volume.jsonl`
 
 ```jsonl
 {"version":1,"scenario":"mute-preserves-volume","host":"offline","fixture":"rich","variants":[{"id":"wide","size":[1440,900]},{"id":"compact","size":[800,600]},{"id":"left","size":[1024,768],"edge":"left"}]}
@@ -78,75 +212,119 @@ Store one behavior per `.jsonl` file. The first line names the scenario, host, f
 {"expect":{"device":{"ref":"speakers","volume_pct":68}},"message":"muting preserves the volume"}
 ```
 
-`remember` binds a run-local alias to the fixture device before any input. On replay the runner resolves the alias afresh. The bar's accessible label changes with the volume, so this example uses a development key there. The panel button uses its accessible name. If the button changes but the service does not, the failure identifies `mute-preserves-volume/left:7` for the left-bar run, with the message, expected state, actual state and last input recipient.
+#### Preflight validation & failure evidence
 
-| Reuse from Strata | Kylver behavior |
+- Validate the entire `.jsonl` file before starting any host: reject unknown keys (`#[serde(deny_unknown_fields)]`), duplicate scenario/variant IDs, unresolved alias references, `host: "live"`, and empty selections.
+- On failure, emit `<scenario>/<variant>:<line>` plus a self-contained failure bundle under `target/scenario-failures/<scenario>/<variant>/` containing: failing command & diagnostic `message`, expected vs. actual predicate state, resolved target & last input recipient, intercepted effects log, and relevant PNG crop (when rendered).
+- Negative-control verification: every critical scenario is verified by fault-injecting a suppressed backend update (e.g. `fault: suppress_service_update`) to prove line 7 fails even if the button label updates optimistically.
+
+---
+
+## 4. Observation, target identity & coordinate geometry
+
+Combine compositor state (`KylverState` / `CompositorSnapshot`), first-party shell/Settings semantic trees (Rune `Runtime::accessibility_tree()` + `SemanticRevision`), `ServiceHub` state, and (for third-party windows) AT-SPI strictly within the granted scope.
+
+### 4.1 Observation schemas
+
+| Record | Required fields |
 | --- | --- |
-| [Preflight and named runs](https://github.com/wmfeht/strata/blob/f1e0c73792835b311f3468b7ff7bf390735b0822/tests/qa/scenario.rs) | Validate the entire file before starting a host. Reject unknown keys, duplicate names, invalid references and empty selections. Expand each variant into an independently selectable `scenario/id` with a clean fixture. |
-| Scoped targets and distinct `click` / `activate` | Translate `click` to pointer input and `activate` to a semantic action. Require a unique target. Never silently substitute one for the other or repeat a click while waiting. |
-| `wait`, `expect` and diagnostic messages | A bounded `wait` observes state and stops on timeout. `expect` checks once and records a failure so independent assertions can continue. Require a successful wait before dependent input. Use `settle` only for moving hit targets. |
-| [Interactive driver and runner](https://github.com/wmfeht/strata/blob/f1e0c73792835b311f3468b7ff7bf390735b0822/docs/testing.md) | Share a parser and execution path for replayable steps. Return one compact reply per line with status, observed state, changes, result and errors. Keep screenshots, clock controls and exploratory queries available separately. |
-| Failure evidence | Save the failing line, resolved target, observed state, input trace and relevant crop. Prove the check works by suppressing the fixture's mute update and confirming line 7 fails even when the label changes. |
+| **Desktop** | `session`, `environment`, `max_outcome_strength`, `structural_revision`, `active_output`, `active_workspace`, `active_layout` (per output/workspace), `settling` (spring reconciler active), `focused_window` (nullable ref), `keyboard_owner` (`{kind, ref, surface}`), `pointer_target` (`{ref, surface}`), `blocking_modal` (nullable `{ref, protected}`), `locked`, `granted` capabilities. |
+| **Surface** | Opaque `ref`, `owner` (`shell` \| `settings` \| `client` \| `compositor`), `panel_id` or `app_id`, `instance_gen`, `output` (ref + `output_epoch`), `workspace`, `bounds_logical` (`[x,y,w,h]`), `desired_bounds_logical` & `visual_bounds_logical` (for managed windows), `clipped_bounds_logical`, `floating`, `fullscreen`, `stashed`, `tab_group` (optional), `stacking_layer`, `modal_parent` (nullable ref), `input_eligible`, `protected` (never exposed with content; redacted as blocker), `semantic_revision`, `frame_id`, `renderer`. |
+| **Control** | Opaque `ref`, `revision`, `role`, `name` (nullable), `name_status` (`ok` \| `missing` \| `icon-only` \| `redacted`), `value` / `range` (`{min, max, step, unit}`), `states` (`disabled`, `checked`, `selected`, `expanded`, `focused`, `offscreen`), `actions` (advertised & permitted subset), `scroll_parent` (nullable ref), `bounds_logical` / `bounds_px`, optional `test_key` (offline/isolated dev sessions only). |
+| **Image** | `capture` ID, optional `parent` capture ID, `frame_id`, `source_semantic_revision`, `origin_logical` (`[x,y]`), `scale_120` (and float `scale`), `transform` (`normal` \| `90` \| `180` \| `270` \| `flipped` \| `flipped-90` \| `flipped-180` \| `flipped-270`), `preview_scale` (when downscaled via `max_width_px`), `size_px` (`[w,h]`), `image` delivery descriptor. |
 
-Keep the vocabulary small. Strata froze its [35 scenario commands](https://github.com/wmfeht/strata/blob/f1e0c73792835b311f3468b7ff7bf390735b0822/crates/strata-qa/src/command.rs); its file operations, pane selectors and view modes belong to the file manager. Kylver needs predicates for surfaces, focus, output identity and service effects. Start with Audio, launcher and Settings scenarios before considering a shared library. Keep precise gesture and animation tests in Rune.
+Keep **focused window**, **keyboard owner**, **list selection**, and **blocking modal** strictly separate. For example, with the launcher open over a focused editor, `focused_window` remains the editor (or null if exclusive), `keyboard_owner` is the launcher search input, `selected_item` identifies the highlighted launcher result by item ID, and an open confirmation sets `blocking_modal`. Exposing both `desired_bounds_logical` and `visual_bounds_logical` alongside `settling` lets layout integration tests assert final layout placement after `ui.wait { settled: true }` without timing sleeps.
 
-The runner owns setup, teardown and fault injection. It compiles the UI steps into the operations below and records the resulting trace separately from the authored scenario. Only `offline` and `isolated` hosts are valid. Reject `live` before opening any connection. A saved scenario can never grant access, execute arbitrary shell commands or replay automatically on a user's desktop.
+### 4.2 Opaque references & "resolve once, validate at delivery"
 
-## 3. Observation and target identity
+`kylver-broker` (and `kylver-dev-driver` in offline mode) maintains a **session-local opaque reference table**:
 
-The [compositor snapshot](../../crates/kylver-protocol/src/ipc.rs) already describes windows, outputs, panels, lock state and overview selection. [Launcher status](../../crates/kylver-shell-ui/src/start_menu/state/commands.rs) knows its route, query and result count. Rune provides the control tree. Combine these sources only for the requested scope.
+```rust
+struct RefBinding {
+    session_id: SessionId,
+    owner_kind: OwnerKind,        // CompositorWindow | Output | ShellPanel | RuneControl | ServiceDevice | AtSpiNode
+    owner_generation: u64,        // Bumped on surface recreate, panel remount, shell restart, device re-enum
+    internal_key: InternalKey,    // WindowId | OutputId | (PanelId, AkNodeId/ItemId) | PipeWireNodeId | AtSpiPath
+    bound_revision: u64,          // Semantic or object revision at resolution time
+    created_at_structural: u64,   // Compositor structural_revision at bind time
+}
+```
 
-| Record | Minimum useful fields |
+Short opaque IDs (`w4`, `o1`, `s3`, `b7`, `d7`, `c8`) are allocated sequentially per session and carry **zero authority** outside their session.
+
+1. **Find (`ui.find`):** Match within a granted scope by `{role, name}`, container/device/window predicate, or `{key}` (development sessions only). Require a unique match (`count == 1`); on `count > 1` return `ambiguous` with bounded permitted candidates; on `count == 0` return `not_found`.
+2. **Bind:** Mint an opaque `ref` bound to `(session_id, owner_generation, internal_key)`. For virtualized lists (launcher results, Settings lists), bind to the underlying stable item ID, never row index. A reused row, PipeWire ID, connector name, or window title never revives an expired reference.
+3. **Validate at delivery:**
+   - Re-check session liveness, grant scope, and protected-surface exclusion.
+   - Re-check `owner_generation` and `expected_revision` (returning `stale_target` on mismatch).
+   - For first-party Rune semantic actions, enforce Rune's `SemanticActionFence::Generation(SemanticRevision)` (`crates/rune/src/a11y/semantic.rs`) so unmounted/replaced/disabled controls reject cleanly before mutating state.
+   - For foreground pointer/key input, validate expected keyboard owner or compositor hit-test target (`surface_under_point_with_window` in `crates/kylver-compositor/src/state/input_hit_test.rs`), clipping, occlusion, and modal state (`state/modals.rs`). Refuse delivery if the compositor cannot guarantee the recipient.
+4. **Report:** Return the actual recipient ref, outcome status, and updated revision. Semantic actions may follow a moved control whose identity and generation match; coordinate actions bound to an old capture/frame must revalidate geometry and hit target or return `stale_frame`. Reveal offscreen targets explicitly (`ui.act` `reveal`) and re-observe before clicking.
+
+### 4.3 Coordinate mapping & native zoom geometry
+
+All coordinate conversions share one pure Layer-0 math module (`kylver-protocol::automation::geometry`) tested across integer scales, fractional `scale_120` (125%, 150%, 175%, 200%), all eight `wl_output::Transform` orientations, multi-monitor negative/offset logical origins, and `xdg_surface::set_window_geometry` insets:
+
+- **Capture pixel → logical desktop point:**
+  1. Undo preview downscaling (`preview_scale` from `max_width_px`) to recover native crop pixel coordinates.
+  2. Apply inverse `wl_output::Transform` relative to the crop/output orientation.
+  3. Divide by `scale_120 / 120.0` and add `origin_logical`.
+- **AT-SPI window-relative point → logical desktop point** (for third-party windows using `crates/kylver-compositor/src/state/surface_geometry.rs` `window_geometry_offset`):
+  ```text
+  desktop_logical = compositor_window_origin + atspi_window_relative - wayland_window_geometry_offset
+  ```
+- **Invalidation:** Any change to output `output_epoch`, `scale_120`, `transform`, window position/size, or `window_geometry_offset` invalidates prior captures (`stale_frame` / `stale_capture`).
+
+### 4.4 Consistency, revisions & size caps
+
+- **Per-surface semantic revision** (`SemanticRevision` from Rune, or per-domain service revision for audio/network/etc.) isolates unrelated ticks: a status-bar clock tick increments only the clock/bar revision and never invalidates an Audio device edit (`d7`).
+- **Compositor `structural_revision: u64`** tracks scene topology (window map/unmap/move/resize/z-order/modal/workspace/output/lock). Even if a modal opens and closes between two checks, `structural_revision` advances.
+- **Stream cursor:** Incremental `changes_since` queries use a per-session monotonic cursor with bounded retention; overflow or gap returns `cursor_expired`, requiring a fresh scoped snapshot.
+- **Frame correlation:** Associate each shell/Settings `commit_frame(frame_seq)` with the Rune `SemanticRevision` rendered into that slot; on DRM/nested, record which `(PanelId, frame_seq)` / `(WindowId, surface_commit)` tuples entered each `frame_id`. Report both revisions if a snapshot samples them at different ticks.
+
+---
+
+## 5. Wire protocol (`kylver-protocol::automation`) & operations
+
+All environments share one versioned JSON Lines protocol (`version: 1`). Every client sees only operations allowed for its environment, isolation class, and active grant.
+
+### 5.1 Transport & framing (`kylverctl drive --stdio`)
+
+- **Framing:** Strict UTF-8, one JSON object per `\n`. Requests execute sequentially in arrival order; one compact JSON reply flushes immediately per request. Diagnostics go exclusively to `stderr`. Unsolicited events never interleave with `stdout` replies (use `ui.wait` or `changes_since` cursor).
+- **Negotiated limits** (advertised in `hello` reply):
+  - `max_request_bytes`: default `65,536` (64 KiB).
+  - `max_reply_bytes`: default `262,144` (256 KiB).
+  - `max_inline_png_bytes`: **`49,152`** (48 KiB → at most `65,536` base64 chars; total reply including map and `\n` must also fit `max_reply_bytes`).
+  - `max_sequence_steps`: default `16`; `max_sequence_ms`: default `5,000`.
+  - `max_wait_ms`: default `15,000`.
+- **Error envelope:** `{"id": <id|null>, "ok": false, "error": {"code": "<ErrorCode>", "message": "...", "details": {...}}}`.
+  - Stable enumerated `ErrorCode` values: `malformed_frame`, `frame_too_large`, `unsupported_version`, `invalid_argument`, `unsupported`, `denied`, `revoked`, `session_locked`, `protected_surface`, `not_found`, `ambiguous`, `stale_target`, `stale_capture`, `stale_frame`, `cursor_expired`, `disabled`, `blocked`, `interrupted`, `timeout`, `image_too_large`, `request_conflict`, `unavailable`, `internal`.
+- **Fatal termination:** Framing overflow, incompatible `hello` version, or loss of broker authority closes the session cleanly and exits nonzero. Normal EOF closes the session; a trailing partial line without `\n` is discarded unexecuted. Broken pipe, stalled reader, signal, or revocation cancels pending waits/input and releases all held devices on the broker/compositor side even if `kylverctl` dies (`SIGKILL`). Never reconnect or replay automatically.
+- **Scenario boundary:** Live `kylver-broker` rejects scenario headers, fixture selection, virtual clock `tick`, `fault` injection, and `harness.replay` with `unsupported`.
+
+### 5.2 Operation contract
+
+| Operation | Contract & key parameters |
 | --- | --- |
-| Desktop | Session and environment, available operations, active output and workspace, focused window, keyboard owner, pointer target and blocking modal. |
-| Surface | Opaque reference, owner, instance, output, visible and clipped bounds, stacking or modal relationship, input eligibility, semantic revision and frame identifier. |
-| Control | Reference, role, accessible name, value or range, enabled/selected/expanded state, available actions, scroll parent and visible bounds. |
-| Image | Granted surface or crop, source frame, logical origin, pixel dimensions, scale and output transform. |
+| `hello` | Handshake (`version`, optional `request: [...]` capabilities, optional `client_name`). Returns `session`, `environment`, `isolation`, `version`, `max_outcome_strength`, `limits`, `granted`, `expires_in_s`, `delivery_modes`. |
+| `desktop.snapshot` | Scoped desktop overview (`scope`, optional `changes_since` cursor, optional `max_items`). |
+| `ui.inspect` | Inspect a granted surface, device scope (`audio.default_output`), control `ref`, or `(capture, mark)`. Supports `depth`, `cursor`, `include_non_actionable: false` (default). |
+| `ui.find` | Resolve a unique control/window/device within a granted scope (`within`, `role`, `name`, `key` in dev). Returns `ref` + `revision`, or `ambiguous` / `not_found`. |
+| `ui.act` | Invoke an advertised semantic action (`activate`/`click`, `reveal`, `set_checked`, `set_value`, `increment`, `decrement`, `select`, `set_muted`). Validates `expected_revision`, optional `preconditions` (e.g. `still_default: true`), and `request_id`. Returns `accepted` / `applied` / `unchanged` plus numeric constraints/units on invalid range. Never synthesizes pointer fallback. |
+| `desktop.manage` | Explicit grantable compositor navigation & layout control (`switch_workspace`, `set_layout`, `cycle_layout`, `overview` `open\|close\|toggle\|set_filter\|move_selection\|confirm_pull`, `launcher` `open\|close\|toggle`) with explicit target `output` / `workspace` where applicable. Replaces blind global `Super+...` hotkey injection without granting session power or arbitrary shell execution. |
+| `window.manage` | Explicit window operation (`focus`, `close`, `move_workspace`, `move_output`, `toggle_float`, `stash`, `unstash`) requiring explicit `window` ref and explicit destination. No implicit "currently focused" fallback. |
+| `input.perform` | Deliver a bounded sequence of pointer (`click`, `click_px`, `move`, `down`, `up`, `wheel`, `drag`), `text`, or `key` events—including explicit **modifier chords** (`{"key": "s", "mods": ["ctrl"], "action": "press" \| "down" \| "up"}`)—directly through the compositor's seat to any granted Wayland/XWayland window or control (`ref` or `capture`). In `live` sessions, synthetic key/chord events route strictly to the target window and never invoke compositor-intercepted global shortcuts (`Super+...` workflows, lock, power); in `isolated` tests only, `"route": "compositor"` may explicitly test keybind/workflow dispatch (rejected in `live` with `unsupported`). Revalidates before every event; stops and releases all held keys/modifiers/buttons on interruption. |
+| `sequence` | Flat, bounded list of `ui.act` and `input.perform` steps against existing refs with preflight validation, inter-step `structural_revision` + focus guards, single `observe_after`, and exact zero-based completion prefix on interruption. No loops, nesting, setup, or retries. |
+| `ui.wait` | Wait up to `timeout_ms` for a typed predicate (`until`, including `settled: true` for layout spring completion) or completion of an earlier `request_id`. |
+| `ui.screenshot` | Capture a granted surface/window/region with optional `max_width_px`, `annotate` (`mode`, `strategy`, `labels`, `intent`, `max_marks`), and explicit `delivery` (`handle` default, `file`, `inline`). |
+| `ui.zoom` | Request native source pixels for `region_px: [x,y,w,h]` relative to an earlier `capture` ID, returning a new `capture` ID, `parent`, transform metadata, and chosen `delivery`. |
+| `image.read` | Bounded chunk read (`handle`, `offset`, optional `max_bytes`) for `delivery: "handle"` PNGs. Rechecks grant on every chunk; returns `next_offset: null` at EOF. |
+| `doctor.automation` | Structured readiness report (broker version, protocol, AT-SPI bus/registry, granted capabilities, image delivery, input restrictions, per-window coverage). |
+| `harness.replay` | Offline/isolated only: reset fixture and replay recorded trace. Rejected in live sessions. |
 
-Keep text focus, list selection and the destination of Enter separate. With a launcher over a focused app, the app can remain the focused window while the query owns text input and a result is selected. If a confirmation opens, the modal becomes the input owner. Report unavailable or redacted fields explicitly without revealing protected content.
+### 5.3 Example live stdio exchange
 
-### Resolve once, validate at delivery
-
-1. **Find** within a granted surface by role and accessible name, or a stable test key in a development session. Require a unique match. On ambiguity, return permitted candidates. A client can narrow by container, device or window.
-2. **Bind** an opaque reference to the session, owner generation and object lifetime. For a virtualized list use the underlying item identity. A reused row, device ID, connector name or window title cannot revive an expired reference.
-3. **Validate** authorization, lifetime and operation-specific preconditions at the owner when executing. For foreground input, also verify the expected keyboard owner or hit target, clipping, occlusion and modal state. If the compositor cannot guarantee the destination, refuse delivery.
-4. **Report** the actual recipient and outcome. If the object moved, semantic actions can follow its identity. A coordinate action tied to an old frame must revalidate its transform and hit target or return `stale_frame`. Reveal an offscreen target explicitly and observe it again before clicking.
-
-The [current key helper](../../crates/kylver-shell-harness/src/lib.rs) finds a rectangle and clicks its center. Reuse Rune's [scoped role queries](https://github.com/anomalyco/rune/blob/77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e/crates/rune/src/runtime/elements/role_query.rs) and [checked clicks](https://github.com/anomalyco/rune/blob/77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e/crates/rune/src/runtime/api/elements.rs) for settled fixtures. Compositor hit testing remains necessary across surfaces. In a routing test, preserve the real input path and report a wrong recipient as a failed assertion; do not repair the selection before recording the failure.
-
-### Consistency and size
-
-Use a revision per object or surface for semantic changes and a separate cursor for the stream of permitted updates. A clock tick must not invalidate a volume edit. Start with actionable items, focused or selected items and blockers. Page long lists, cap response size and signal truncation. On a lost event or expired cursor, require a fresh snapshot.
-
-Associate the shell's semantic state with its submitted frame and the compositor's presentation record. Report the source revisions if the samples differ. A screenshot from another frame cannot prove what was selected at activation. The walkthrough's 1440 × 900 viewport produced a 2880 × 1800 image; map through the crop origin, scale and output transform before hit testing. Invalidate mappings on topology changes.
-
-## 4. Operations and completion
-
-The following names illustrate a **proposed** versioned interface. Negotiate supported operations, limits and schema version per session. A client sees only operations allowed for its environment, grant and target.
-
-| Operation | Contract |
-| --- | --- |
-| `desktop.snapshot`, `ui.inspect`, `ui.find` | Read the requested scope, expand a subtree or resolve a unique target. |
-| `ui.act` | Invoke an advertised semantic action such as activate, reveal, set checked or set value. Return constraints and units for numeric actions. |
-| `window.manage` | Address an explicit window and destination for focus, workspace or layout operations. No implicit “currently focused” fallback. |
-| `input.perform` | Deliver a bounded sequence of pointer, wheel, drag, text or key events through the requested input path. Revalidate before each event and stop on interruption. |
-| `sequence` | Preflight a [short list of steps](#guard-short-sequences) and stop on structural change. |
-| `ui.zoom` | [Request a native crop](#zoom-from-a-previous-capture) using an earlier capture ID and image pixels. |
-| `ui.wait` | Wait for a typed condition with a deadline. |
-| `ui.screenshot`, `image.read` | Request a permitted frame with an optional [numbered control map](#annotated-screenshots-and-control-maps) and choose [file, inline or adapter delivery](#choose-how-the-screenshot-arrives). |
-| `harness.replay` | Reset and replay an isolated fixture. Unavailable in live sessions. |
-
-### Drive the active desktop over stdio
-
-Add **`kylverctl drive --stdio`** as a first-class client for the active desktop. A script or model can spawn it once, keep both pipes open and choose its next action from each reply. No MCP server, interactive terminal or temporary files are required. Keep [existing one-shot commands](../../crates/kylverctl/src/main.rs) and their `--json` formatting unchanged.
-
-The [current IPC client](../../crates/kylver-protocol/src/ipc.rs) already writes JSON lines over a Unix socket. A persistent stdio process can reuse the typed handlers without requiring the compositor to hold a raw control connection open. The trusted broker owns the live session, grants and request history. The CLI forwards only negotiated operations over a restricted channel. Never forward arbitrary `ControlRequest` values or shell command strings from stdin.
-
-Start with `hello`. The broker binds the connection to the caller and active graphical session, obtains trusted consent and returns the granted capabilities. Fail closed if the desktop is ambiguous, unavailable or changes. The session ID identifies the connection for diagnostics; knowing it grants no authority.
-
-**Example conversation.** Each stdin line below is sent after reading the corresponding previous reply. The client takes `d7` and revision `18` from inspection. `id` identifies one exchange; `request_id` connects an action to later checks.
-
-Stdin:
+Stdin (sent line-by-line after reading each reply):
 
 ```jsonl
 {"id":1,"op":"hello","version":1,"request":["audio.inspect","audio.set_muted"]}
@@ -158,314 +336,161 @@ Stdin:
 Stdout:
 
 ```jsonl
-{"id":1,"ok":true,"session":"s2","environment":"live","version":1,"granted":["audio.inspect","audio.set_muted"],"expires_in_s":120}
+{"id":1,"ok":true,"session":"s2","environment":"live","isolation":"sandboxed","version":1,"max_outcome_strength":"presented","granted":["audio.inspect","audio.set_muted"],"expires_in_s":120,"limits":{"max_request_bytes":65536,"max_reply_bytes":262144,"max_inline_png_bytes":49152}}
 {"id":2,"ok":true,"ref":"d7","revision":18,"muted":false,"volume_pct":68,"actions":["set_muted"]}
 {"id":3,"ok":true,"request_id":"m1","status":"accepted"}
 {"id":4,"ok":true,"request_id":"m1","status":"applied","ref":"d7","revision":19,"muted":true,"volume_pct":68}
 ```
 
-`ok` reports whether the exchange succeeded. Only the final reply confirms the effect. A client can also [request the resulting view in the same exchange](#observe-the-result-in-the-same-reply). A grant for inspection alone would omit `set_muted` from the available actions and reject line 3 with `{"id":3,"ok":false,"error":{"code":"denied"}}`. The same loop can inspect windows, focus an explicit reference and wait for the keyboard owner when granted those operations.
+A read-only grant omits `set_muted` from `actions` and rejects line 3 with `{"id":3,"ok":false,"error":{"code":"denied"}}`. Repeating a fresh `set_muted(true)` on an already-muted `d7` returns `status: "unchanged"` with zero side effects.
 
-- **Framing:** One UTF-8 JSON object per newline. Process requests in order, bound line sizes and deadlines, and flush one compact reply per request immediately. Send diagnostics only to stderr. Use bounded waits or a changes cursor so unsolicited events never interleave with replies.
-- **Errors:** Return structured errors for malformed lines (`id: null` if unreadable), invalid arguments or unsupported operations without invoking a handler. End the session on framing overflow, incompatible handshake or loss of authority. Report a nonzero exit for fatal errors.
-- **Lifetime:** Normal EOF closes the session. Discard a partial final line without executing it. A broken pipe, stalled reader, interruption or revocation must cancel pending input and release held devices even during a wait. The broker enforces cleanup if the CLI dies. Never reconnect or replay automatically.
-- **Scenario boundary:** Reuse the selectors, predicates and action semantics from the development driver. Live stdio accepts individual authorized operations and [guarded sequences](#guard-short-sequences). Reject scenario headers, fixture setup, clock changes, fault injection and `harness.replay`.
+### 5.4 Outcomes, idempotency & `observe_after`
 
-Resolve the default device once. If the task requires it to remain the default, include that binding as a precondition. A newly connected device must never receive the old operation. Route `set_muted` through the [existing audio handler](../../crates/kylver-shell-core/src/host/audio.rs). For a UI slider, preserve the widget's validation, preview and commit behavior.
+- **Statuses:**
+  - `accepted`: owner received request (never proves state changed).
+  - `applied`: authoritative owner confirmed state change (e.g. PipeWire/ServiceHub/compositor state updated).
+  - `unchanged`: desired-state request already satisfied; zero mutation performed.
+  - `committed` / `composited` / `presented` / `rendered_offline`: visual/frame confirmation per Section 2.3.
+  - `rehearsed`: `--dry-run` / `dry_run: true` completed validation with `delivered: false`.
+  - `rejected`: no operation started (returns specific `ErrorCode`).
+  - `interrupted`: partial prefix completed (`completed: [...]`, `stopped_before`, optional partial event count); held input released; no rollback or auto-resume.
+  - `unknown`: deadline or disconnect left effect uncertain; caller must query by `request_id` and re-observe.
+- **Deduplication (`request_id`):** Bounded per-session history (e.g. 256 entries, TTL = session lifetime). Re-submitting an identical `(request_id, canonical_args)` rechecks authorization before returning the cached result. Reusing a `request_id` with different arguments returns `request_conflict`. Never automatically repeat a click, toggle, launch, or deletion.
+- **Combined mutation + observation (`observe_after`):** Every mutation (`ui.act`, `input.perform`, `window.manage`, `desktop.manage`, `sequence`) accepts `observe_after: "none" | "desktop" | "ui" | "screenshot"`, optional `until` + `timeout_ms`, and optional `observation` settings:
+  1. Preflight both mutation and observation grants before mutating.
+  2. Bind observation scope to the original target before delivery so a focus jump cannot redirect a screenshot.
+  3. After delivery, wait within `timeout_ms` for optional `until` and sample resulting state (requiring matching presented/composited frame for pixels).
+  4. Recheck grants before returning observation data. If observation fails or is revoked after mutation succeeded, preserve `"status": "applied"` and return `"observation_error": {"code": "..."}`—never triggering a retry.
 
-### Outcome and retry rules
-
-- **Accepted** means the owner received the request. [Panel dispatch](../../crates/kylver-compositor/src/ipc/shell.rs) can currently acknowledge sending a command. **Applied** requires an authoritative result from the responsible owner. **Presented** additionally requires evidence of the matching frame when requested. An offline renderer reports simulated effects and rendered frames explicitly.
-- **Rejected** means no operation started. Return a reason such as `ambiguous`, `stale_target`, `blocked`, `disabled`, `unsupported` or `denied`. For a partially delivered input sequence, return the completed prefix and release any held input.
-- **Unknown** means a deadline or disconnect left the effect uncertain. Query the result by request ID and re-observe state before deciding what to do. An unrelated state change may satisfy a condition without proving which request caused it.
-- Deduplicate identical requests within a bounded session history, checking authorization before returning a stored result. Reject reuse of an ID with different arguments. Expired history or restart leaves the prior outcome unknown. Never automatically repeat a click, toggle, launch or deletion. A fresh `set_muted(true)` on an already muted device can report `unchanged`.
-
-Keep requests asynchronous and bounded. Never block the compositor's input or render loop waiting for a client, service, screenshot or model.
-
-### Observe the result in the same reply
-
-Adapt the short interaction loops in [hypruse](https://github.com/IlyasKhallouki/hypruse/blob/78ba47a400ba5abf16f57f7f3f62edd7f643ec6d/README.md) and [hyprmasq](https://github.com/nyrda/hyprmasq/blob/d190df2844948ede06b0e50317d1975da763dbff/docs/mcp.md) to the same typed operations over stdio, shell commands and MCP. An agent can request a fresh view with each action, saving a separate observation call.
-
-Every mutation (`ui.act`, `input.perform`, `window.manage` and `sequence`) accepts `observe_after`: `none` (default), `desktop` for a scoped workspace and focus snapshot, `ui` for the target's control state, or `screenshot` for a fresh capture. An optional `observation` object supplies scope, annotation and delivery settings. For example, replace the separate mute and wait requests above with one request and one reply:
-
-```jsonl
-{"id":40,"op":"ui.act","ref":"d7","expected_revision":18,"action":"set_muted","value":true,"request_id":"m3","observe_after":"ui","until":{"ref":"d7","muted":true},"timeout_ms":1500}
-{"id":40,"ok":true,"request_id":"m3","status":"applied","observation":{"kind":"ui","ref":"d7","revision":19,"muted":true,"volume_pct":68}}
-```
-
-Preflight both the mutation and observation grants. Bind the observation to the original scope so a focus change cannot redirect a screenshot. After delivery, wait within the deadline for the optional `until` condition and sample the resulting state. For pixels, require a matching presented frame. Return the action receipt and observation outcome separately. If capture fails after the change, preserve `"status":"applied"` and return `observation_error`. If the condition times out, report what is known and the unsatisfied condition. A missing image never justifies repeating an action. Recheck permissions before returning data.
-
-### Guard short sequences
-
-Use `sequence` to click, type and press Enter when the field is already known. Reserve saved scenarios and replay for isolated hosts. A live sequence is a flat, bounded list of `ui.act` and `input.perform` steps against existing references. Apply `observe_after` once to the entire sequence. Negotiate limits on step count, input size and total duration. Forbid loops, nested sequences, setup commands and automatic retries.
+### 5.5 Guarded short sequences (`sequence`)
 
 ```jsonl
 {"id":41,"op":"sequence","request_id":"q1","window":"w4","timeout_ms":1500,"steps":[{"op":"input.perform","ref":"field7","events":[{"click":true}],"expect_focus":"field7"},{"op":"input.perform","ref":"field7","events":[{"text":"Cedar Ridge"}]},{"op":"input.perform","ref":"field7","events":[{"key":"Enter"}]}],"observe_after":"ui"}
 {"id":41,"ok":false,"request_id":"q1","status":"interrupted","completed":[0,1],"stopped_before":2,"reason":"modal_opened","observation":{"kind":"ui","blocked":true}}
 ```
 
-1. **Before any delivery**, validate every step, reference, grant, deadline and expected transition. Reject the whole request with an empty prefix if any step is invalid. Bind the target window, relevant window layout, modal chain, input owner and output mapping.
-2. **Between steps and before each event**, revalidate at the input owner. Require the click to focus `field7` before typing. Watch a compositor revision that records structural changes even if a window opens and closes between checks. A window opening, closing, moving or resizing in the relevant scene, a new modal, unexpected focus or physical input stops the sequence immediately. Ordinary text edits and the declared focus transition may proceed. End the sequence at an intentional structural change and inspect again.
-3. **On interruption**, release held input and return the exact zero-based prefix of completed steps. For a partially dispatched step include its index and delivered event prefix; flag uncertain effects explicitly. No rollback or automatic resume. In the example a modal appeared after typing. Enter was never sent. Include one final observation only while authorized. Deduplicate the entire sequence by request ID.
+1. **Preflight:** Validate every step, ref, grant, deadline, step cap, and declared transition before sending any input. Any invalid step rejects the entire request with empty prefix and zero input delivered.
+2. **Inter-step & pre-event fence:** Bind target window, `structural_revision`, modal chain, input owner, and output mapping. Between steps and before each event, verify `structural_revision` is unchanged, declared `expect_focus` holds, and the grant has not been revoked or locked. Ordinary text edits and declared focus transitions proceed; any unexpected window open/close/move/resize, modal, focus change, lock, or STOP activation interrupts immediately.
+3. **Interruption:** Release held input immediately, return exact zero-based `completed` indices, `stopped_before`, partial event count if mid-step, and one final observation only if still authorized. Deduplicate the entire sequence by `request_id`.
 
-### Annotated screenshots and control maps
+### 5.6 Annotated screenshots, control maps, delivery & zoom
 
-An agent can ask **“Which speaker button is this?”** and use the answer in the next JSONL command. Request `ui.screenshot` with `annotate` when spatial context helps. Return a numbered image and a control map from the same observation. Keep plain semantic queries and unmarked captures available. The existing [`--annotate` flag](../../crates/kylverctl/src/cli.rs) opens a screenshot editor; this operation draws labels on a private copy without touching the desktop, clipboard or screenshot folder.
+#### Annotation modes & candidate selection
 
-In the offline Audio panel, 7 of 12 buttons and sliders had missing or icon-only names. The image shows the device text next to those controls. The map distinguishes what the provider actually exposes: eight buttons advertised `click`, while all four sliders offered only `scroll-into-view`. A visible slider does not imply support for `set_value`.
+- `ui.screenshot` with `annotate` draws numbered outlines and leader lines onto a **private copy** (distinct from `kylverctl capture screenshot --annotate`, which launches the interactive editor) without touching desktop, clipboard, or user screenshot folders.
+- [Follow-on task for numbered tags](../plans/computer-use-automation.md#scoped-capture). Place each number and its background clear of every visible control zone and other tags. If no placement fits, report the omitted tag in the control map and preserve its target binding.
+- **Modes:** `interactive` (visible controls with permitted actions, optional role/action filter), `accessibility` (also flags missing/icon-only names, disabled controls, action gaps), `focus` (keyboard owner, focused control, selected item, modal blocker), `layout` (bounds, clipping, hit regions), `windows` (granted window refs, output, workspace), `diff` (changes since a prior `capture` ID in the same scope, matched by identity). Start with `interactive` and `accessibility`.
+- **Strategies (`annotate.strategy`):**
+  - `raw`: all permitted candidates in scope (paginated); provider auditing.
+  - `deterministic` *(default)*: visibility, clipping, role, and action filtering; deduplicates redundant labels with controls; deterministic reading order; works 100% offline.
+  - `adaptive` *(opt-in)*: invokes an out-of-compositor provider-independent **Decisions API** from `kylver-broker` with a redacted crop, frame/scope revisions, `max_marks` budget, optional `intent`, and compact candidate list (`id`, `role`, `name`, `state`, `bounds`, `actions`, `parent`). Broker validates returned rankings strictly against the exact input candidate IDs (rejecting forged/duplicate IDs, excess marks, or model-supplied actions/geometry), keeps `suggested_label` separate from accessible `name` and tagged `source: "model"`, reports keyboard focus/selection/blockers independent of `max_marks`, and falls back seamlessly to `deterministic` on timeout, error, or invalid output. Remote inference requires separate explicit consent; local inference is preferred. Cache only within a grant, keyed by `(scope, visual_hash, semantic_revision, intent, max_marks, provider, model, prompt_version)` with identity revalidation on reuse.
 
-| Annotation mode | What the client sees |
+#### Image delivery modes (`delivery`)
+
+| `delivery` | Intended caller | `image` field in reply | Rules |
+| --- | --- | --- | --- |
+| `handle` *(default)* | Client libraries, `kylver-mcp`, harnesses | `{"type":"image/png","delivery":"handle","handle":"p8","bytes":23615}` | Caller reads chunks via `image.read` (`offset` → `next_offset` until `null`). Grant rechecked per chunk; cached bytes purged on expiry/revocation. |
+| `file` | Local driver / sandbox with private broker export dir | `{"type":"image/png","delivery":"file","path":"...","bytes":23615,"expires_in_s":30}` | Offered only when broker confines export to a broker-managed `0o700` session dir; exclusive `O_CREAT \| O_EXCL` `0o600` random filename, symlink refusal, no caller-supplied path. Published only after complete write, size check, and grant recheck. Unlinked on expiry, revocation, disconnect, and startup crash sweep (reusing `kylver-portal`'s `ThumbnailDirGuard` / `restore_tokens` atomic file patterns). |
+| `inline` | Clients decoding small crops in one exchange | `{"type":"image/png","delivery":"inline","encoding":"base64","bytes":23615,"data":"..."}` | Hard cap **`49,152` PNG bytes** (`<= 65,536` base64 chars) AND total UTF-8 reply `<= max_reply_bytes`. Exceeding either returns `image_too_large` with `{bytes, limit}` and zero partial data. Never silently switches modes. |
+
+All three modes encode identical PNG bytes away from the compositor render loop. Omitting `delivery` defaults to `handle`. Unsupported modes return `unsupported`.
+
+#### Mark targeting & native zoom
+
+- Each `(capture, mark)` binds to `(session_id, surface_instance, owner_generation, internal_key, revision)`. A bare integer mark without `capture` is invalid. Resolves strictly via the broker's stored map—never OCR or app-drawn numbers. Either `(capture, mark)` or the returned `ref` targets the same control with identical preconditions; `stale_capture`, `stale_target`, and `stale_frame` reject before delivery.
+- `ui.zoom` accepts `capture` + `region_px: [x,y,w,h]` in pixels of that returned image, maps through stored `(preview_scale, transform, scale_120, origin_logical)`, and reads **native source pixels** (from retained source frame or verified unchanged fresh capture), issuing a new `capture` ID and transform. Rejects out-of-bounds crops, expired parent captures, moved windows, changed content/transforms (`stale_capture` / `stale_frame`). Capture never authorizes input; `input.perform` with `click_px` rechecks foreground input grant, protected regions, and live hit target.
+
+---
+
+## 6. Consent, security, rehearsal, journal & readiness
+
+### 6.1 Security invariants
+
+| Rule | Enforcement mechanism |
 | --- | --- |
-| `interactive` | Numbered visible controls with permitted actions. Optionally filter by role or action. |
-| `accessibility` | Also show missing or icon-only names, disabled controls and gaps in action support. |
-| `focus` | Keyboard owner, focused control, selected item and modal blocker. |
-| `layout` | Bounds, clipping and hit regions for diagnosing pointer routing. |
-| `windows` | Window references, output and workspace within the grant. |
-| `diff` | Changes since a specified capture in the same scope. Match by identity and give the new image its own map. |
+| **Independent grants** | `inspect`, `capture`, `semantic_act`, `window_manage`, `desktop_manage`, `foreground_input`, and `remote_decisions_api` are granted independently with explicit scope (surface/window/device) and TTL. No implicit escalation or fallback after denial. |
+| **Visibility & revocation** | Compositor displays a non-spoofable activity indicator whenever any live grant exists. Clicking STOP, pressing the emergency stop chord, or locking immediately cancels queued/active work, releases held keys/buttons, and reports in-flight status (without physical pointer-jitter interrupts, preserving compatibility with future hidden agent workspaces). |
+| **Fail-closed revocation** | Expiry, user stop, client disconnect, session lock (`ext-session-lock-v1`), or broker/compositor restart immediately stops delivery, purges cached images/export files, invalidates all refs and cursors, and requires a fresh grant. Never replays pending input across unlock or restart. |
+| **Protected UI** | Lock screen (`ext-session-lock-v1`), `kylver.polkit`, `kylver.portal-picker`, `kylver.agent-consent` (all marked via `kylver_shell_panel_v1.set_protected(1)`), and any surface whose protection cannot be guaranteed are excluded from inspection, capture, and input. An agent can never approve its own consent modal. |
+| **Consequential actions** | Session power (`QuitSession`, suspend, poweroff), destructive file/config edits, overwrites, and grant expansion are excluded from the live operation set. |
+| **Privacy & redaction** | Filter before serialization across snapshots, errors, diffs, control maps, and pixels. Withhold clipboard contents, private window titles outside granted scope, notification bodies, password/secret fields (`Rune` `secure` text inputs), and raw typed content. Treat all observed UI text and pixels as untrusted data. |
 
-Start with `interactive` and `accessibility`. Place legible numbers beside targets, with outlines and leader lines that leave text visible. Preserve numbers when filtering one map. Use the JSON map for names, values, roles, actions and bounds. Report missing and icon-only names explicitly, even if color is also used to flag them. A diagnostic outline without a unique actionable object cannot receive input.
+### 6.2 Rehearsal (`--dry-run`) and private NDJSON journal (`--journal`)
 
-#### Select controls for the task
+- **Rehearsal:** `kylverctl drive --stdio --dry-run` (session-wide, cannot be weakened by a request) or per-request `dry_run: true` runs the full validation, targeting, policy, focus, and hit-test pipeline, enforces `dry_run` again at the effect delivery boundary, and returns `status: "rehearsed"`, `delivered: false`, `would_act`, refusals, and `pending_dependent_checks` (for multi-step sequences). Returns only the authorized current observation (`phase: "current"`). Grants no approval; live execution requires a new `request_id` and full re-validation.
+- **Private journal (`--journal`):** Opt-in, local, append-only NDJSON file (`0o600` in private `0o700` state dir, bounded retention + explicit delete), strictly separated from `stdout` and scenario replay. Records `observe`, `act`, and `refuse` as distinct entries correlated by a broker-generated integer `call` ID.
+  - **Strict field allowlist:** `at_ms`, `call`, `kind` (`observe` \| `act` \| `refuse`), `op`, `outcome`, `dry_run`, `completed_steps`, `reason` (enumerated `ErrorCode`).
+  - **Forbidden fields:** Pixels, observed/typed text, keystrokes, prompts, clipboard, window titles, file paths, raw arguments, caller-supplied `request_id`, and free-form error strings.
+  - Journal write failures are reported out-of-band (`journal_error`) and never convert a completed action into a failure or retry.
 
-The [browser walkthrough](#browser-walkthrough) found 28 Chromium page nodes advertising actions for six distinct controls. A useful map should emphasize **Save trail** when logging a walk and **Bookmark this tab** when saving the page. The accessible tree can be identical for both requests.
+### 6.3 First-party & third-party accessibility integration
 
-Keep `annotate.mode` for what to draw and use `annotate.strategy` for which candidates to show. The strategy affects the agent's view only. Leave application accessibility trees, screen readers and the full permitted `ui.inspect` result unchanged.
+- **First-party Rune surfaces (`kylver-shell`, `kylver-settings`):**
+  1. Enable Rune's `accessibility` Cargo feature (`rune-a11y/linux`) in `kylver-shell` and `kylver-settings` (`CpuPanelRuntime`), verifying AT-SPI registration and action delivery so screen readers work natively independent of agent grants.
+  2. Wire direct internal semantic inspection & `SemanticActionFence::Generation(SemanticRevision)` action dispatch inside `kylver-shell` (over `kylver_shell_v1` / broker channel) so first-party shell panels provide exact `(surface_id, frame_seq, semantic_revision)` correlation even when AT-SPI is disabled.
+  3. Fix shared control semantics in `kylver-kit`, `kylver-shell-ui`, and bundled Luau extensions:
+     - `PanelSliderSpec` / `panel_slider_styled_with_phase` (`crates/kylver-kit/src/panel_ui.rs`): add `.focusable(true)`, `.on_step(...)`, `.on_step_limit(...)` (matching `crates/kylver-settings/src/controls/numeric/slider.rs`) so Rune automatically advertises `Increment`, `Decrement`, and `SetValue` whenever `range_step` is set, preserving `on_change` preview and `on_commit` semantics.
+     - `CompactButton::ghost` / `pill` (`crates/kylver-shell-ui/src/luau_renderer/buttons.rs`) & `panel_action_button_frame` (`crates/kylver-kit/src/panel_ui.rs`): fall back to `tooltip` when `label` is empty or PUA-only; mark `render_panel_glyph` and `render_inline_glyph` PUA nodes `.a11y_hidden()`.
+     - `extensions/kylver.audio/panel.luau` (and any other scene-audited extensions): supply explicit `a11y_label`s on icon-only buttons, stream mute toggles, and device rows.
+     - `HostRuntime::handle_settings_audio_command` (`crates/kylver-shell-core/src/host/audio.rs`): verify device/stream ID existence, honor optional `require_default` precondition, and distinguish `applied` vs. `unchanged`.
+- **Third-party applications (AT-SPI, compositor seat input & future `RemoteDesktop` + `libei`):**
+  - `kylver-broker` binds AT-SPI applications to granted Wayland windows using PID/process metadata (`SO_PEERPIDFD` / compositor `WindowSummary.pid`), `app_id`, and `surface_geometry.rs` `window_geometry_offset` verification. Unmatched or ambiguous bindings are reported explicitly (`coverage: "ambiguous"`) and omitted from actionable marks.
+  - Browser walkthrough findings (Chromium 159 / Firefox 162): frame-only coverage in Chromium without `--force-renderer-accessibility=complete` is reported honestly to the caller; Kylver never relaunches user apps or edits launchers automatically.
+  - Because `kylver` owns the Wayland seat, `kylver-broker` is the sole live path for Kylver automation (with `kylver-dev-driver` for development/QA) and delivers granted `input.perform` events (pointer, text, and window-scoped modifier chords) directly to any granted Wayland/XWayland client (including non-semantic clients such as terminals, games, and WebGL paired with scaled preview + `ui.zoom`) without depending on `kylver-portal`. A default consented `org.freedesktop.impl.portal.RemoteDesktop` + `libei` implementation in `kylver-portal` is deferred independently for external XDG portal consumers and does not gate foreground input.
 
-| Strategy | Selection |
+### 6.4 Readiness diagnostics (`kylverctl doctor --automation`) & agent ergonomics
+
+- Extend `crates/kylverctl/src/doctor.rs` (`DoctorOptions`) with `--automation` (combinable with `--json` and `--strict`, preserving existing `pass` / `warn` / `fail` semantics).
+- To keep `kylverctl` tiny (zero `tokio`/`zbus`), `doctor --automation` queries `kylver-broker` over its Unix socket via the injectable `DoctorContext` (reporting `warn` if the broker is stopped/uninstalled and `fail` on protocol mismatch or broken runtime permissions). Diagnostics never request elevated grants to complete a check.
+- Checks emitted:
+  - `automation.broker`: broker reachability, protocol version, isolation mode.
+  - `automation.grants`: active grant summary (opaque scopes & expiry, never secrets).
+  - `automation.atspi`: AT-SPI bus & registry reachability (reported by broker).
+  - `automation.delivery`: supported `delivery` modes, `max_inline_png_bytes`, and private export directory health.
+  - `automation.input`: foreground input gate status and STOP/release readiness.
+  - `automation.windows`: per granted window, opaque ref, permitted `app_id`, provider, `coverage` (`complete` \| `frame-only` \| `unreachable` \| `ambiguous`), `bounds_usable`, supported paths (`semantic`, `annotated_capture`, `pointer`), and conditional remedies (e.g. `ACCESSIBILITY_ENABLED=1` or `--force-renderer-accessibility` for Chromium/Electron apps without dumping argv, env, titles, or page text).
+- **Consistent CLI / JSONL / MCP verbs:** `kylverctl drive snapshot`, `kylverctl drive inspect`, `kylverctl drive act`, `kylverctl drive window`, `kylverctl drive desktop`, `kylverctl drive screenshot`, `kylverctl drive zoom`, and `kylverctl drive --stdio` share the exact `kylver-protocol::automation` operations (with one-shot shell verbs scoped to an explicit `--session` or ephemeral session so references never cross sessions). Ship a concise bundled agent skill covering `doctor --automation`, grants, semantic lookup, `--dry-run`, `observe_after`, `ui.zoom`, and interruption recovery.
+
+---
+
+## 7. Protocol & crate ownership details
+
+Follow [Workspace Architecture](../architecture/workspace.md) and `deny.toml` layering strictly:
+
+| Crate / Component | Concrete additions & responsibilities |
 | --- | --- |
-| `raw` | Show all permitted candidates in scope, including duplicate and diagnostic nodes. Paginate results when necessary. Useful for auditing the provider. |
-| `deterministic` (default) | Apply visibility, clipping, role and action checks. Group redundant labels with their controls and order results predictably. Works offline. |
-| `adaptive` (opt-in) | Ask a multimodal Decisions API to rank permitted candidates using the image, control metadata and optional task intent. Start with `interactive` mode. |
+| `protocols/kylver-shell-v1.xml` | Bump `kylver_shell_manager_v1` (v10) and `kylver_shell_panel_v1` (v8): add `kylver_shell_panel_v1.set_protected(uint)`, `shell_command_fd` (for >3072 B automation payloads), and presentation `frame_id` event/ack correlation. |
+| `kylver-protocol` | New Layer-0 `automation` module: versioned wire structs/enums (`desktop.manage`, `window.manage`, `input.perform` modifier chords, layout `desired`/`visual` poses), `ErrorCode`, `OutcomeStrength`, `CoordinateMapper` (`scale_120`, `wl_output::Transform`, `window_geometry_offset`), `DoctorAutomationReport`, and `ScenarioFile` schema. Keep `default-features = false` zero-Wayland/zero-tokio for `kylverctl`. |
+| `kylver-kit`, `kylver-luau`, `kylver-shell-ui`, `kylver-settings` | Accessible names & PUA `.a11y_hidden()`, slider `.focusable(true)`/`.on_step`/`.on_step_limit`, `pinned.rs` List fix, Rune `accessibility` feature (`rune-a11y/linux`) in `kylver-shell` and `kylver-settings`, and optional `wayland` default feature on `kylver-settings`. |
+| `kylver-shell-core`, `kylver-services` | `AgentConsentService` (`org.kylver.Shell.AgentConsent`) + `kylver.agent-consent` auto-modal; `set_protected(1)` lifecycle on `kylver.polkit`, `kylver.portal-picker`, `kylver.agent-consent`; first-party Rune semantic inspect/act dispatcher using `SemanticRevision` + `SemanticActionFence`; audio host existence/precondition/`unchanged` hardening. |
+| `kylver-compositor` | `structural_revision: u64`, separated `focused_window`/`keyboard_owner`/`pointer_target`/`blocking_modal` + `desired_bounds_logical`/`visual_bounds_logical`/`settling` snapshot fields, per-panel `protected` capture/input exclusion, per-output `PresentedFrame` `(PanelId, frame_seq)` / `(WindowId, surface_commit)` tracking on DRM, compositor-owned activity indicator + emergency stop chord, STOP revocation & synthetic grab/modifier release, authenticated broker IPC channel, explicit-target `window.manage` & `desktop.manage`, and window-scoped modifier-chord injection bypassing live global shortcuts. |
+| `kylver-broker` *(new Layer 4 binary)* | Standalone out-of-process daemon (`systemd/kylver-broker.service`, installed by `xtask` & `PKGBUILD`): session & grant manager, confined per-session socket minting, opaque `RefBinding` table, `request_id` dedup history, `observe_after` orchestrator, `sequence` guard, private `delivery: "file" \| "inline" \| "handle"` & `ui.zoom`, `raw`/`deterministic` annotation renderer, core opt-in `adaptive` Decisions API client, `--dry-run` rehearsal, allowlisted NDJSON `--journal`, AT-SPI bridge, and `doctor.automation` diagnostics. |
+| `kylverctl` & optional `kylver-mcp` | `kylverctl drive` (`--stdio`, shell verbs, `--dry-run`, `--journal`, `--sandbox`) and `kylverctl doctor --automation --json` over sync Unix sockets; optional stateless `kylver-mcp` stdio adapter. |
+| `kylver-dev-driver` *(new dev-only crate)* | Uninstalled workspace dev binary composing `kylver-shell-ui` (`StartMenu::into_rune_panel`, `LuauPanelSurface`, `StatusBar`) + `kylver-settings` (`InMemorySettingsHost`) + offline `ServiceHub` fixtures + virtual clock + `.jsonl` scenario runner + isolated compositor launcher + failure bundle writer. |
+| `kylver-portal` | Retains strict `pipewire`/`libspa` quarantine; default consented `RemoteDesktop` + `libei` for external portal consumers deferred independently. |
 
-For example, a local client with an existing window grant can request up to eight marks:
+---
 
-```jsonl
-{"id":30,"op":"ui.screenshot","scope":{"window":"w4"},"delivery":"file","annotate":{"mode":"interactive","strategy":"adaptive","intent":"Save the current trail","max_marks":8}}
-```
+## 8. Verification strategy & release gates
 
-**Decisions API.** Run a provider-independent service outside the compositor. The broker supplies a redacted crop, frame and scope revisions, the mark budget, optional intent and a compact list of eligible candidates. Include temporary IDs, roles, accessible names, state, bounds, supported actions and parent relationships. Keep ambiguous and unnamed candidates available for ranking. The model can use visual context to rank one representative of a group, deprioritize apparently obscured items and suggest labels for ambiguous icons. The compositor still decides whether input can reach a target.
+Pure unit tests and Tear model-based tests (`mise run test`, `mise run test-tear-all`) remain the **primary verification layer** for `kylver-core` reducer logic and Luau layout invariants. The automation driver adds end-to-end integration verification (real Wayland surfaces, SSD insets, `xdg_toplevel` configure/ack cycles, spring settling, and input/focus routing) runnable headlessly via `mise run test-compositor` and `mise run test-scenarios` (plus nested/DRM verification where GPU presentation applies):
 
-An illustrative ranking response for a save button and an unnamed favorite toggle:
-
-```json
-{
-  "frame": 1842,
-  "controls": [
-    {"id": "c7", "priority": "primary", "confidence": 0.98},
-    {"id": "c4", "priority": "secondary", "confidence": 0.73, "suggested_label": "Favorite"}
-  ]
-}
-```
-
-The broker validates the response against the exact input set and current grant. Reject unknown or duplicate IDs, excess marks, invalid fields and model-supplied actions or geometry. Keep `suggested_label` separate from the accessible name and identify it as model-generated. Confidence is advisory. Only Kylver assigns marks and binds references; subsequent JSONL commands use the [same validation and delivery rules](#binding-and-failure-rules). Visual inference cannot make a target actionable.
-
-- **Preserve context.** Report keyboard focus, selection and modal blockers independently of the mark budget. Return the requested and effective strategies, omitted count and any fallback reason. Let the caller expand a region or request `raw` without inference.
-- **Protect the session.** Prefer local inference. Sending pixels, metadata or intent to a remote provider requires separate, explicit consent. Treat page text, pixels and model output as untrusted. Give the ranker no desktop tools. Never switch providers silently.
-- **Bound latency.** Use a deadline. On timeout, unavailable inference or invalid output, use deterministic selection for the same authorized observation. Discard stale results and require fresh observation if the scene changed. Stop on revocation. Cache only within a grant, keyed by scope, relevant visual and semantic state, intent, budget, provider, model and prompt version. Revalidate identities on reuse.
-
-#### Choose how the screenshot arrives
-
-Set `delivery` on `ui.screenshot`. The `hello` reply advertises supported modes and byte limits when capture is granted. A local agent with an image viewer can open a PNG directly; a client that decodes images can request a small crop in one reply. Both receive the same control map. Keep base64 out of the model's text context.
-
-| `delivery` | Intended caller | `image` in the screenshot reply |
-| --- | --- | --- |
-| `file` | Local driver with an isolated directory shared with the broker | A private PNG `path`, `bytes` and `expires_in_s`. Open the path with the caller's image tool. No `image.read` calls. |
-| `inline` | Client that can decode a small crop immediately | `type: "image/png"`, `encoding: "base64"`, `bytes` and the entire `data` string on the same JSON line. |
-| `handle` | Client libraries, MCP adapters and test harnesses | A session-bound `handle` and `bytes`. The adapter retrieves the PNG and supplies it to the model as an image. |
-
-`bytes` counts the final PNG bytes before base64. Omitting `delivery` returns a handle so the caller never receives an unexpected file or a large text payload. Reject unavailable modes with `unsupported`. Never switch modes silently.
-
-**Local files.** Offer `file` only when the broker can confine the export to this caller and session. Create an exclusive, randomly named `0600` file in a broker-managed `0700` runtime directory inside that isolation boundary. File permissions alone cannot separate processes running as the same user. Accept no caller-supplied destination. Publish the path only after a complete write and grant check. Limit retained bytes and lifetime; unlink on expiry, revocation or disconnect, and clean up abandoned exports after a crash. Revocation cannot recall bytes already read or close the caller's open file descriptor. Defer `memfd` delivery to a transport that can pass file descriptors. A descriptor number in JSON is local to the sending process.
-
-**Small crops.** For example, `{"id":20,"op":"ui.screenshot","scope":"audio","region":[1034,33,406,140],"delivery":"inline"}` needs one exchange. Cap the PNG at **49,152 bytes** (48 KiB), which yields at most **65,536 base64 characters**. The whole UTF-8 reply including metadata, control map and newline must also fit the negotiated line limit. If either budget is exceeded, return `image_too_large` with the PNG size and limits. Send no partial image or file. The caller can request a smaller region or explicitly choose another mode.
-
-**Adapter reads.** With `"delivery":"handle"`, the adapter sends `{"id":21,"op":"image.read","handle":"p8","offset":0}` and follows `next_offset` in raw PNG bytes until `null`. Decode each bounded chunk separately. Keep this loop inside the adapter. Check the grant on each read, expire cached images and encode away from the compositor loop.
-
-#### Zoom from a previous capture
-
-For terminals, games and WebGL canvases with little usable accessibility data, start with a scaled preview of the granted window using `ui.screenshot` with an optional `max_width_px` limit. Use the returned `capture` ID as the shot ID. `ui.zoom` takes `[x,y,width,height]` in **pixels of that returned image**, measured from its top left. For example, after receiving preview `c20`, request a detail crop; only after inspecting the resulting `c21` may the client choose a point in it:
-
-```jsonl
-{"id":42,"op":"ui.zoom","capture":"c20","region_px":[240,120,160,90],"delivery":"file"}
-{"id":42,"ok":true,"capture":"c21","parent":"c20","frame":2004,"origin_logical":[240,120],"scale":2,"transform":"normal","size_px":[320,180],"image":{"type":"image/png","delivery":"file","path":"/run/kylver-agent/session-x6/v3p9.png","bytes":18432,"expires_in_s":30}}
-{"id":43,"op":"input.perform","request_id":"p1","capture":"c21","events":[{"click_px":[96,48]}],"observe_after":"screenshot","observation":{"delivery":"file"}}
-```
-
-Here `c20` starts at logical `(0,0)` and represents one logical pixel per preview pixel on a 2× output. Map the region through the stored preview scale, crop origin and output transform. Read the native source pixels for that region; enlarging the preview cannot recover detail. Use the retained source frame or a verified fresh capture of the same unchanged region. Return a new capture ID and its own transform for every zoom. In this example `(96,48)` in `c21` maps to logical `(288,144)`.
-
-Reject out-of-bounds regions, expired IDs, changed content in the target region, moved windows, changed transforms or unverifiable freshness. Return `stale_capture` or `stale_frame` for stale observations and require a new preview. Check the current hit target, protected regions and foreground input grant again at delivery. Capture alone never authorizes a click. Stop if the target cannot be confined.
-
-#### From a mark to a verified action
-
-This example uses the top of the recorded Audio panel. The session has grants for inspection, capture and the listed semantic actions on this panel. The client has resolved the original output as `d7` with permission to read its mute state. The IDs and revisions below illustrate the proposed protocol.
-
-Request a crop in logical output coordinates and a private file for the local image viewer:
-
-```jsonl
-{"id":10,"op":"ui.screenshot","scope":"audio","delivery":"file","region":[1034,33,406,140],"annotate":{"mode":"accessibility","labels":"numbered"}}
-```
-
-The reply maps the three marks to controls. The example lists the relevant actions for this grant. `bounds_px` is `[x,y,width,height]` relative to the returned image. An icon-only label has no usable name.
-
-```jsonl
-{"id":10,"ok":true,"capture":"c8","frame":1842,"origin_logical":[1034,33],"scale":2,"transform":"normal","size_px":[812,280],"image":{"type":"image/png","delivery":"file","path":"/run/kylver-agent/session-x6/g7m2.png","bytes":23615,"expires_in_s":30},"controls":[{"mark":1,"ref":"b7","revision":18,"role":"button","name":"Mute default output","bounds_px":[605,48,131,60],"actions":["click"]},{"mark":2,"ref":"b8","revision":4,"role":"button","name":null,"name_status":"icon-only","bounds_px":[76,212,56,56],"actions":["click"]},{"mark":3,"ref":"v9","revision":6,"role":"slider","name":"Output volume (%)","value":68,"bounds_px":[148,206,588,40],"actions":["scroll-into-view"]}]}
-```
-
-Open `image.path` directly. The recorded annotated crop took 23,615 PNG bytes, or 31,488 characters as base64. The full annotated panel took 95,956 bytes and exceeds the proposed inline cap. File delivery keeps both images out of the JSON stream. Bound map size, flag any omitted controls and offer smaller crops for dense scenes. Check the final reply size before publishing a file.
-
-The client can inspect **mark 1**, invoke it once and wait for the original output to confirm the change. Send each line after checking the preceding reply. Stop if the action, device binding or revision has changed.
-
-Stdin:
-
-```jsonl
-{"id":12,"op":"ui.inspect","capture":"c8","mark":1}
-{"id":13,"op":"ui.act","capture":"c8","mark":1,"expected_revision":18,"action":"click","request_id":"m2"}
-{"id":14,"op":"ui.wait","request_id":"m2","until":{"ref":"d7","muted":true},"timeout_ms":1500}
-```
-
-Stdout:
-
-```jsonl
-{"id":12,"ok":true,"ref":"b7","revision":18,"name":"Mute default output","device":"d7","actions":["click"]}
-{"id":13,"ok":true,"request_id":"m2","status":"accepted","recipient":"b7"}
-{"id":14,"ok":true,"request_id":"m2","status":"applied","ref":"d7","muted":true}
-```
-
-Use either `capture` plus `mark` or the returned `ref` as the target. For example, replacing `"capture":"c8","mark":1` with `"ref":"b7"` in request 13 addresses the same button. Never send both invocations. The same targeting works for advertised actions such as `set_value`, `set_checked` and `select`. Mark 3 must reject `set_value` with `unsupported`. When testing the pointer path, `input.perform` can resolve a marked target under a separate foreground input grant. A semantic `click` must never synthesize pointer input as a fallback.
-
-#### Binding and failure rules
-
-- Bind each `(capture, mark)` to the session, surface instance, object and observed revision. A bare number is invalid. Resolve through the stored map, never through text or numbers drawn by an application. A second capture cannot retarget the first. A direct `ref` from the map carries the same identity and preconditions.
-- Recheck grants, object identity, action semantics and any device binding at delivery. Reject expired maps with `stale_capture`, replaced controls or changed bindings with `stale_target`, and outdated pointer geometry with `stale_frame`. For example, an expired map returns `{"id":13,"ok":false,"error":{"code":"stale_capture"}}` without delivering input. Reinspect before a new decision. Never replay an uncertain click.
-- Require both capture and inspection permission. Redact before drawing labels or returning metadata, check grants at export and on each broker-mediated read, and discard cached images, files and maps on revocation. Keep action permission independent. For third-party windows, omit unverified marks if the AT-SPI tree cannot be matched to the granted surface and frame. Report incomplete coverage explicitly.
-
-## 5. Live consent and isolation
-
-Live control starts disabled. A trusted broker owns grants and checks each operation, including observation and result delivery. The model and its Model Context Protocol (MCP) adapter are clients. A prompt, tool description or same-UID socket check cannot enforce scope if the caller can reach unrestricted session resources independently. Restricted clients require process isolation and access only to their granted channels. Until that boundary is demonstrated, keep the interface confined to development sessions.
-
-| Rule | Required behavior |
+| Area | Required acceptance evidence |
 | --- | --- |
-| Grant | A trusted user interaction identifies the caller, expiry, target surfaces or devices and allowed operations. Grant metadata inspection, pixel capture, semantic changes and foreground input independently. No automatic escalation or fallback after denial. |
-| Visibility and takeover | Show a compositor-controlled activity indicator and stop action. Pause on physical input or unexpected focus transfer. Cancel queued work, release held keys and buttons, and report any operation already in flight. |
-| Revocation | On expiry, revocation, disconnect, lock or loss of the trusted broker, stop delivery and invalidate references and subscriptions. Require a fresh grant after unlock or restart. Never replay pending input into a replacement session. |
-| Protected UI | Exclude lock, credential, authentication, Polkit and consent surfaces from inspection, capture and control. Refuse a crop or action when protection cannot be guaranteed. The agent cannot approve its own access. |
-| Consequential actions | Keep session power, destructive edits, overwrites and permission expansion outside the initial live operation set. Any future support requires a trusted human decision bound to the exact action and target. |
-| Privacy | Filter before serialization, including errors, diffs and images. Withhold clipboard contents, private titles, notification bodies, secret fields and raw keys containing content. Treat visible text as untrusted data. Log only minimal local metadata, outcome and time by default. |
+| **Accessibility & controls** | Automated audit across all 26+ shell harness scenes asserting zero clickable buttons with missing or PUA-only names and all 9 Audio/Monitor/Media sliders advertising `Increment`, `Decrement`, and `SetValue`. |
+| **Audio** | Replay `mute-preserves-volume.jsonl` across `wide`, `compact`, and `left` variants; assert mute state, preserved 68% volume, Unmute label, negative-control failure when service update is suppressed, and `unchanged` on repeated `set_muted(true)`. |
+| **Launcher** | In `kylver-dev-driver` (`StartMenu::into_rune_panel` with List pins), search windows, select target, fault-inject removal of an above window and pointer jitter ([#420](https://github.com/wmfeht/kylver-de/issues/420), [#421](https://github.com/wmfeht/kylver-de/issues/421)); assert `keyboard_owner`, `selected_item`, and emitted `FocusWindow` all match original window ID. |
+| **Settings** | Open named display in `kylver-dev-driver` (`InMemorySettingsHost`), stage HDR, reset it; assert target ref, pending state, focus, and zero hardware writes recorded on the host. |
+| **Layout integration** | In an isolated compositor (`headless` & `nested`) with 2–4 disposable Wayland clients and 1–2 outputs: drive `desktop.manage` (`set_layout` across `dwindle`, `master`, `scroll`, `floating`; `switch_workspace`; `overview`) and `window.manage` (`toggle_float`, `move_workspace`, `move_output`, `stash`/`unstash`), wait for `settled: true`, and verify `desired_bounds_logical` matches `visual_bounds_logical`, SSD insets and exclusive bar zones are respected, tiled windows do not overlap, and pointer hit-testing/focus lands on the intended window after layout transitions. |
+| **Compositor & presentation** | Two disposable windows + two outputs in headless & nested compositor: workspace switch, explicit `window.manage` focus (and rejection of omitted ID), Overview selection, `xdg_dialog_v1` modal blocking, fractional scale, hotplug, replaced surface, and `structural_revision` increment on open+close. Verify backend `OutcomeStrength` ceilings (headless rejects `composited`/`presented`; nested rejects `presented`; DRM correlates `vblank_seq` per output). |
+| **Hotkeys & text input** | Deliver `text` and window-scoped modifier chords (`Ctrl+...`, `Ctrl+Shift+...`) via `input.perform` to a granted Wayland client and verify the client receives exact keysyms/text while `live` synthetic `Super+...` chords never trigger compositor global shortcuts; verify isolated `"route": "compositor"` dispatch works in isolated tests and is rejected with `unsupported` in `live`. |
+| **Protected surfaces & consent** | Open `kylver.polkit`, `kylver.portal-picker`, `kylver.agent-consent`, and session lock; verify compositor excludes them from screenshots, `ext-image-copy-capture-v1`, snapshots, and synthetic input. Revoke mid-drag or mid-chord via STOP, lock session: verify instant modifier/button release, stopped cursors, zero leaked bytes. |
+| **Annotated capture, marks & zoom** | At 2×, verify Audio crop and 3 marks against Rune tree; activate mark 1 once, verify `d7` + Unmute, reject `set_value` on unsupported control; repeat under fractional `scale_120` and 90°/180°/270° transforms. Verify `ui.zoom` native pixels; reject stale parent, out-of-bounds crop, and post-move click. |
+| **Image delivery** | Identical PNG bytes across `file`, `inline`, `handle`. Boundary tests at `49,152` and `49,153` bytes, oversized map, unavailable private dir, no silent fallback, and guaranteed file unlink on expiry, disconnect, revocation, and crash sweep. |
+| **Stale refs & post-action observation** | Reuse mark 1 after second capture (`stale_capture`), replace panel (`stale_target`), change default output, revoke between `image.read` chunks (zero further bytes). Revoke capture right after successful mutation: preserve `status: "applied"` + `observation_error`, zero duplicate effects. |
+| **Guarded sequence** | Invalid final step after valid click → zero input delivered. Modal opened after typing, window moved mid-drag, STOP interrupt → exact `completed` prefix, released buttons/modifiers, zero stray Enter. |
+| **Rehearsal & journal** | Live vs. `--dry-run` refusals match; zero effects during rehearsal; distinct `observe`/`act`/`refuse` entries; seeded canary secrets absent from all journal/error/doctor outputs. |
+| **Live stdio, readiness & recovery** | Pipe-driven `kylverctl drive --stdio` against test `kylver-broker`: flush-per-reply, denied writes, malformed/truncated/oversized frames, duplicate & conflicting `request_id`, `SIGKILL` client mid-drag (broker cleans up held input), delayed reply past deadline, and shell restart recovery. Injected `doctor --automation --json` fixtures covering `complete`, `frame-only`, `unreachable`, and `ambiguous` trees with zero config mutation. |
+| **Adaptive Decisions API evaluation** | Replay recorded permitted observations (Audio, launcher, Settings, Chromium, Firefox) across `raw`, `deterministic`, and `adaptive` with labeled ground-truth targets, duplicate rows, icon-only controls, blockers, prompt-injection text, and dual intents on the same browser frame. Measure target recall at fixed `max_marks`, redundant marks, bad suggested labels, turns, latency, bytes, and timeout/forged-ID/revocation handling. Deterministic remains default until adaptive shows measurable gain with zero unauthorized disclosures or wrong-target deliveries. |
 
-### Rehearsal and private journal
-
-Start `kylverctl drive --stdio --dry-run` to rehearse a whole session, or set `dry_run:true` on a mutation. The session setting cannot be weakened by a request. Run the same validation, targeting, policy, focus and hit checks as live execution. Enforce rehearsal again where effects would be delivered. Preflight every step of a sequence. Return the proposed operations, permitted targets, refusals and any checks that depend on earlier effects as pending. Never send input, activate controls, launch apps, change settings or grant access. A rehearsal cannot predict the window that a real click would open.
-
-```jsonl
-{"id":44,"op":"ui.act","ref":"b7","action":"click","request_id":"r1","dry_run":true,"observe_after":"ui"}
-{"id":44,"ok":true,"request_id":"r1","status":"rehearsed","would_act":{"ref":"b7","action":"click"},"delivered":false,"observation":{"kind":"ui","phase":"current","ref":"b7","name":"Mute default output"}}
-```
-
-A rehearsal may return the authorized current view only. Its result grants no approval. Live execution requires a fresh request ID and all checks again.
-
-Offer `--journal` for an opt-in, local, append-only NDJSON journal, separate from protocol stdout and fixture replay. Record `act`, `observe` and `refuse` independently. Correlate a combined call with a broker-generated opaque ID. For example, an initial inspection and a subsequent action with a denied follow-up capture produce:
-
-```jsonl
-{"at_ms":710,"call":6,"kind":"observe","op":"ui.inspect","outcome":"ok"}
-{"at_ms":810,"call":7,"kind":"act","op":"ui.act","outcome":"applied","dry_run":false}
-{"at_ms":842,"call":7,"kind":"refuse","op":"ui.screenshot","reason":"revoked"}
-```
-
-Allowlist fields: time, local correlation ID, operation kind, outcome, rehearsal flag, completed step count and enumerated reason. Never log pixels, observed or typed text, key sequences, prompts, clipboard contents, titles, paths, raw arguments, caller-supplied IDs or free-form errors. Use a private session file with bounded retention and explicit deletion. Report journal failures separately; a logging error cannot convert a completed action into a retry.
-
-### Third-party apps
-
-Kylver owns top-level geometry and routing. Application controls require an application API or a supported accessibility provider. Evaluate Linux AT-SPI for semantic access, including how to bind an accessible application to the granted window. The pinned Rune revision has a [Linux adapter](https://github.com/anomalyco/rune/blob/77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e/crates/rune/src/a11y/unix.rs). Verify registration and action delivery in the custom CPU panel and Settings hosts before relying on it. Keep assistive technology available independently of agent grants.
-
-For clients without usable semantics, evaluate a consented RemoteDesktop portal with libei alongside [existing capture support](../../crates/kylver-portal/src/lib.rs). Screen sharing alone grants no input. Defer foreground control wherever target confinement or protected-content handling cannot be guaranteed.
-
-#### Browser walkthrough
-
-An isolated experiment used fresh Chromium 159 and Firefox 162 profiles, a private AT-SPI bus and one native Wayland window per headless Sway session at 1×. A local page contained six controls: Help, Mark favorite, Trail name, Region, Reset and Save trail. The initial filter required `visible` and `showing` states, positive window-relative dimensions and at least one advertised action.
-
-| Browser | Tree nodes | Candidates including browser UI | Page candidates | Distinct page controls |
-| --- | ---: | ---: | ---: | ---: |
-| Chromium 159 with full accessibility | 252 | 58 | 28 | 6 |
-| Firefox 162 | 86 | 34 | 8 | 6 |
-
-Chromium advertised `doDefault` on static text and containers. Firefox exposed clickable labels alongside their fields. In this setup Chromium initially exposed a window frame without page controls; `--force-renderer-accessibility=complete` enabled the measured tree. Report missing coverage to the caller. Never relaunch a user's browser to change its accessibility configuration automatically.
-
-The experiment marked four browser controls and all six page controls in each browser. Invoking the **Save trail** button's AT-SPI `press` action changed its accessible name to **Saved** and the visible status to **Trail saved**. No extension, DOM query or pointer input was needed.
-
-Raw screen coordinates missed the window position. For these two clients, the following mapping worked:
-
-```text
-desktop point = compositor window origin + AT-SPI window-relative point
-                − Wayland window geometry offset
-```
-
-The offsets were `(16, 10)` in Chromium and `(26, 23)` in Firefox. After a move of 113 pixels right and 59 down, the window-relative bounds stayed constant. Across the initial, moved and post-action frames, the maximum difference between reported page control edges after correction and the screenshot's colored control edges was one pixel in Chromium and zero in Firefox. Toolbar marks were checked visually.
-
-These are fixture measurements. Kylver can use its [window geometry helpers](../../crates/kylver-compositor/src/state/surface_geometry.rs) to test the mapping with multiple same-app windows, fractional scale, mixed outputs and embedded frames. The ten marks were selected for the experiment. The accuracy of automatic ranking and live Kylver integration remain unverified.
-
-### Check readiness before driving
-
-Extend [`kylverctl doctor`](../../crates/kylverctl/src/doctor.rs) with `doctor --automation --json`. Preserve the existing `pass` / `warn` / `fail` report and `--strict` exit policy. Check the broker and protocol version, AT-SPI bus and registry, granted capabilities, image delivery and input restrictions. Distinguish unavailable services from missing consent. Diagnostics must never request extra privileges just to complete a check.
-
-For each open window in the inspection grant, report an opaque window reference, permitted app identity, provider, tree coverage, usable geometry and supported interaction paths. Distinguish a complete tree, frame-only coverage, an unreachable provider and an ambiguous window binding. Where launch settings can be verified, identify missing flags. Otherwise report the symptom and a conditional remedy:
-
-- **Chrome, Chromium or Electron apps such as Obsidian:** If only the frame is visible, check the session accessibility switch and whether the app supports `--force-renderer-accessibility`. Where supported, `ACCESSIBILITY_ENABLED=1` can opt a newly launched process into accessibility. Recheck coverage after a user-controlled restart.
-- **Controls without usable bounds:** Report semantic actions separately from annotation and pointer readiness. Offer a permitted screenshot or zoom when appropriate.
-
-Never dump command lines, environment contents, window titles or page text. Do not edit launchers, toggle accessibility or restart apps automatically.
-
-Expose the same typed operations through `kylverctl drive` shell verbs, JSONL and MCP. For example, `kylverctl drive snapshot` and the MCP `desktop.snapshot` tool request the same scoped view as `{"id":45,"op":"desktop.snapshot"}`. Provide a short agent skill covering doctor, grants, semantic lookup, rehearsal, action with observation, zoom and recovery after interruption. Shell verbs must preserve the issuing session's reference scope. Teach clients to stop on denial and inspect a completed prefix before deciding what to do next.
-
-## 6. Ownership and delivery order
-
-Follow the [workspace dependency boundaries](../architecture/workspace.md). Keep process-specific objects inside their owners.
-
-| Owner | Responsibility |
-| --- | --- |
-| `kylver-protocol` | Versioned data types, target references, operations, result and error schemas. Keep Rune objects and OS handles out of the public schema. |
-| `kylver-kit`, `kylver-luau`, `kylver-shell-ui`, `kylver-settings` | Names, roles, state, supported actions and stable item identity. Share control behavior across keyboard, pointer and semantic paths. |
-| `kylver-shell-core`, `kylver-services` | Resolve first-party surfaces, route input, correlate effects and report authoritative service state. |
-| `kylver-compositor` | Window and output identity, focus, hit testing, frame mapping, protected surfaces, interruption and final delivery checks. |
-| Development driver and `kylver-shell-harness` | Fixture lifetime, virtual clock, production view adapters, intercepted effects and traces. Keep test-only dependencies out of deployed binaries. |
-| Trusted broker and `kylver-portal` | Grant lifetime, user consent, redaction and optional cross-app integration. Keep PipeWire in the portal. |
-| Optional Decisions API | Rank permitted control candidates for [adaptive annotations](#select-controls-for-the-task). The broker validates decisions and owns all target bindings. |
-| `kylverctl` and optional MCP adapter | Share operations across [doctor, shell verbs, stdio and MCP](#check-readiness-before-driving). Keep both outside the compositor. |
-
-Build the offline driver and semantic controls first. Reuse their scenarios in an isolated compositor to establish input and presentation guarantees. Introduce live inspection of one granted surface only after the isolation tests pass. Then evaluate explicit window focus and muting one chosen device. Broader application control and the MCP adapter can evolve independently of the UI test runner.
-
-## 7. Verification and review decisions
-
-| Scenario | Acceptance evidence |
-| --- | --- |
-| Audio | Replay the two taps at all three layouts. Assert mute state, preserved volume and changed button. Repeat a desired-state request and verify no duplicate effect. |
-| Launcher | With List pins, search for a window and select it. Remove a different result and introduce pointer jitter. Compare the highlighted ID, accessible selection and actual focus request. |
-| Settings | Open a named display, stage HDR and reset it. Check target, pending state, focus and absence of a hardware write. A [new Settings frame](../../crates/kylver-compositor/tests/settings_app_e2e.rs) alone is insufficient. |
-| Compositor | Use two disposable windows and two outputs. Change workspace, focus a named window and inspect Overview selection. Repeat with a modal, fractional scale, hotplug and a replaced surface. Deliver to the intended object or reject before delivery. |
-| Annotated capture | At 2×, verify the Audio crop and all three marks against the tree. Activate mark 1 once, verify the original device and the Unmute label, and reject setting mark 3. Repeat under fractional scale and rotation. |
-| Image delivery | Verify identical PNG bytes across all three modes. Test 49,152 and 49,153 bytes, an oversized map and an unavailable private directory. Require one reply for inline and file delivery, no implicit fallback, and cleanup on expiry, disconnect and revocation. |
-| Stale or denied marks | Reuse mark 1 in a new capture, replace the panel, change the default device and revoke access between image reads. Confirm zero wrong deliveries and no further image bytes after revocation. |
-| Post-action observation | Confirm one exchange for each observation mode. Revoke capture after a successful change. Preserve the action outcome and return no pixels or duplicate effects. |
-| Sequence | Put an invalid final step after a valid click and verify zero input. Open a modal after typing, move a window mid-drag and interrupt with physical input. Check exact prefixes, released buttons and no stray Enter. |
-| Native zoom | Verify the 2× example against source pixels, then test fractional scaling and rotation. Reject a stale parent, an out-of-bounds crop and a click after the window moves. |
-| Rehearsal and journal | Compare live and dry-run refusals in a fixture. Assert zero rehearsal effects, distinct act/observe/refuse records and absence of seeded secrets from all logs. |
-| Readiness | Exercise complete, frame-only, missing and ambiguous trees using injected doctor fixtures. Compare shell, JSONL and MCP results and verify no launch settings change. |
-| Live stdio | Drive a test broker through pipes. Require a flushed reply before sending the next line. Check denied writes, malformed and truncated lines, stale references, duplicate request IDs and a dropped client during a drag. Verify no stray stdout, unauthorized changes or held input. |
-| Recovery | Delay a reply past the deadline, disconnect the driver and restart the shell. Verify no duplicate effects, stale references or accidental connection to the host desktop. |
-| Consent | Revoke during a drag, type on the physical keyboard, lock the session and open a protected prompt. Verify input release, stopped subscriptions and no protected content in snapshots, crops, errors or logs. |
-
-Track task completion, wrong-target actions, duplicate effects, screenshot fallbacks, response bytes and model turns per scenario. Require zero wrong-target deliveries and zero protected-content disclosures in the release tests. Keep physical input tests even when semantic operations pass.
-
-### Evaluate adaptive selection
-
-Replay the same permitted observations from Audio, launcher, Settings and both browsers with all three strategies. Label required targets and acceptable alternatives per task before scoring. Include duplicate rows, icon-only controls, blockers, misleading page instructions and two intents on the same browser frame: save the trail and bookmark the page.
-
-Compare required-target recall at the same mark budget, redundant marks, incorrect suggested labels, task completion, model turns, elapsed time, bytes and inference cost. Record full candidate counts before applying the budget. Test timeouts, forged IDs, stale results and revoked grants. Require zero unauthorized disclosures and wrong-target deliveries for every strategy.
-
-For isolated fixtures, retain the redacted input, model and prompt versions and ranking output. Replay the recorded decision without network access for regression tests. Evaluate fresh model runs separately to measure variability. Keep deterministic selection as the default until adaptive selection demonstrates a measurable benefit.
-
-### Open for review
-
-1. **Driver packaging:** Should the request loop live in `kylver-shell-harness`, or should a separate development binary compose the shell and Settings adapters? A separate binary avoids adding a Settings dependency to the shell harness.
-2. **Live boundary:** Which process owns the trusted grant UI and broker, and how will restricted clients be isolated from existing session sockets, D-Bus and other ambient authority?
-3. **Presentation evidence:** Which backends can correlate a semantic revision with an actually presented frame? For the others, define the strongest observable outcome and return `unsupported` for stronger guarantees.
-4. **First live scope:** Is read-only access to one surface followed by explicit focus and mute sufficient to validate the model? What evidence would justify granting foreground input?
+**Release gate metrics:** Track task completion, wrong-target actions, duplicate effects, screenshot fallbacks, response bytes, and model turns across the suite. Require **zero wrong-target deliveries** and **zero protected-content disclosures**. Keep physical-input UI tests permanently alongside semantic tests.

@@ -129,9 +129,10 @@ impl KylverState {
         let raw = self.capture.drain_raw_completions();
         let mut events = Vec::with_capacity(raw.len());
         for mut msg in raw {
-            let copied = msg.publish_png(|bytes| {
-                self.publish_compositor_clipboard(vec![("image/png".to_owned(), bytes)])
-            });
+            let copied = !self.capture_blocked()
+                && msg.publish_png(|bytes| {
+                    self.publish_compositor_clipboard(vec![("image/png".to_owned(), bytes)])
+                });
             let event = self.capture.finish_capture(msg, copied);
             if let Some(event) = event {
                 events.push(event);

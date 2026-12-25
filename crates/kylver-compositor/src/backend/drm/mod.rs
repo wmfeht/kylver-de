@@ -38,6 +38,7 @@ mod modes;
 mod output_changes;
 mod outputs_reconcile;
 mod planes;
+pub(super) mod receipts;
 mod render;
 mod render_composited;
 mod render_cpu;

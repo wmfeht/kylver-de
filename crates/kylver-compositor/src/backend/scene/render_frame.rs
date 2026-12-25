@@ -189,6 +189,7 @@ fn compute_partial_damage_plan(
         software_cursor_metrics: prepared.software_cursor_metrics,
         ssd_hover_cursor: host.ssd_hover.cursor_icon(),
         overview_active: prepared.overview_active,
+        broker_badge: prepared.broker_badge,
         isolating_window,
         is_workspace_sliding: state.reconciler.is_workspace_sliding(),
         hdr_ctx: &prepared.hdr_ctx,
@@ -363,6 +364,7 @@ impl StageBSceneHost {
                 software_cursor_metrics: prepared.software_cursor_metrics,
                 ssd_hover_cursor: self.ssd_hover.cursor_icon(),
                 overview_active: prepared.overview_active,
+                broker_badge: prepared.broker_badge,
                 isolating_window,
             },
         );
@@ -396,6 +398,7 @@ impl StageBSceneHost {
 
     fn collect_stage1_items<'a>(
         &self,
+        mut contents: Option<&mut crate::presentation::FrameContents>,
         state: &'a KylverState,
         panel_host_ref: &'a MemfdPanelHost,
         prepared_and_fmt: (
@@ -452,6 +455,7 @@ impl StageBSceneHost {
             wallpaper_blur_layers,
         );
         let drop_emitted = emit_managed_windows_layer(
+            contents.as_deref_mut(),
             &mut pending_items,
             &win_ctx,
             &prepared.ordered_windows,
@@ -474,6 +478,9 @@ impl StageBSceneHost {
             (prepared, state, isolating_window),
             (&mut pending_items, &mut planned_backdrops),
         );
+        if let Some(contents) = contents {
+            contents.record_draws(state, &pending_items);
+        }
         (pending_items, planned_backdrops)
     }
 
@@ -728,7 +735,12 @@ impl StageBSceneHost {
                 .evict_texture(kylver_gpu::SceneTextureKey::ExternalView(*view_id));
         }
         let wallpaper_blur_stats = wallpaper_blur_res.stats;
+        let contents = match &mut req.hooks {
+            StageBSubmitHooks::Scanout(scanout) => scanout.contents.as_deref_mut(),
+            StageBSubmitHooks::CommandBuffers { .. } => None,
+        };
         let (pending_items, planned_backdrops) = self.collect_stage1_items(
+            contents,
             state,
             panel_host_ref,
             (
@@ -881,6 +893,11 @@ impl StageBSceneHost {
             });
         }
 
+        if let StageBSubmitHooks::Scanout(scanout) = &mut req.hooks
+            && let Some(contents) = scanout.contents.as_deref_mut()
+        {
+            contents.clear();
+        }
         let _ = state.poll_session_lock();
         if state.core.is_locked() {
             self.clear_frozen_frames();
@@ -932,7 +949,7 @@ impl StageBSceneHost {
             kylver_gpu::transition_texture_to_color_target(&mut encoder, target_tex);
         }
 
-        self.finish_stage2_and_submit(
+        let report = self.finish_stage2_and_submit(
             (panel_host_ref.context(), encoder),
             &drawn_dmabuf_ids,
             (
@@ -942,7 +959,17 @@ impl StageBSceneHost {
                 blur_stats,
                 use_intermediate,
             ),
-        )
+        )?;
+        if dirty_panels > 0 {
+            let blocked = state.shell.protected_visible();
+            for panel in state.shell.panels_mut() {
+                panel.protection.finish(true);
+            }
+            if blocked && !state.shell.protected_visible() {
+                state.bump_structure();
+            }
+        }
+        Ok(report)
     }
 }
 

@@ -10,15 +10,34 @@ use super::panels::{guard_panel_call, sync_panel_blur_rect, sync_panel_input_reg
 use super::transport::HostTransport;
 use super::{HostRuntime, MountedPanel};
 
+struct FrameCtx<'a> {
+    observation: Option<&'a mut super::observation::Observation>,
+    session_locked: bool,
+    a11y_wake: Option<&'a calloop::channel::Sender<()>>,
+}
+
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn commit_pending_frames(&mut self) {
+        self.flush_a11y();
         let now = Instant::now();
+        self.prune_observation(now);
+        let session_locked = self.idle_daemon.lock_status().locked;
+        let a11y_wake = self.a11y_wake.clone();
+        let mut ctx = FrameCtx {
+            observation: self.observation.as_mut(),
+            session_locked,
+            a11y_wake: a11y_wake.as_ref(),
+        };
         let mut panicked_panels = Vec::new();
         for panel in self.panels.values_mut() {
-            if let Some(id) = step_panel(panel, now, &self.dispatcher) {
+            if let Some(id) = step_panel(panel, now, &self.dispatcher, &mut ctx) {
                 panicked_panels.push(id);
             }
         }
+        if self.observation.as_ref().is_some_and(|r| r.needs_commit()) {
+            self.revoke_observation();
+        }
+        self.prune_observation(now);
         for panel_id in panicked_panels {
             self.recover_from_panel_panic(&panel_id);
         }
@@ -30,6 +49,7 @@ fn step_panel(
     panel: &mut MountedPanel,
     now: Instant,
     dispatcher: &ShellDispatcher,
+    ctx: &mut FrameCtx<'_>,
 ) -> Option<String> {
     let panel_id = panel.panel_id.clone();
     let visible =
@@ -53,6 +73,13 @@ fn step_panel(
     });
     match step_result {
         Some(Ok(Some(meta))) => {
+            if !panel.sync_protection(true) {
+                panel.wayland.set_visible(false);
+                panel.last_visible = Some(false);
+                panel.driver.on_frame_done(meta.slot_idx, meta.frame_seq);
+                tracing::warn!("protected modal requires shell manager v10");
+                return None;
+            }
             if panel.driver.take_ring_reattach() {
                 panel
                     .wayland
@@ -62,6 +89,11 @@ fn step_panel(
             sync_panel_blur_rect(panel);
             panel.wayland.commit_frame(&meta);
             panel.in_flight_seq = Some(meta.frame_seq);
+            panel.last_frame_slot = meta.slot_idx;
+            if let Some(request) = ctx.observation.as_deref_mut() {
+                request.committed(panel, meta.slot_idx, meta.frame_seq);
+            }
+            super::a11y::sync_panel_a11y(panel, ctx.session_locked, ctx.a11y_wake);
         }
         Some(Ok(None)) => {}
         Some(Err(err)) => {

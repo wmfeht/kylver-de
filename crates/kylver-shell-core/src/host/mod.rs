@@ -32,6 +32,7 @@ use crate::wayland::WaylandClientError;
 #[cfg(test)]
 use std::path::PathBuf;
 
+mod a11y;
 mod actions;
 mod activity;
 mod audio;
@@ -50,11 +51,15 @@ mod launch;
 mod launcher;
 mod modal_commands;
 mod network;
+mod observation;
 mod outputs;
 mod overlays;
+mod panel_consent;
 mod panel_layout;
 mod panels;
 mod power;
+mod semantic_actions;
+mod service_observation;
 mod service_sync;
 mod session;
 mod settings;
@@ -71,6 +76,16 @@ mod tests;
 
 pub use activity::build_activity_snapshot;
 pub use catalog::build_app_catalog;
+pub use semantic_actions::{
+    ActionAuthority, AudioMuteOutcome, AudioMuteRequest, ControlAction, ControlActionOutcome,
+    PanelControlRequest, SemanticActionError, audio_status, authorize_action,
+    decide_control_action, deliver_audio_mute, is_session_power_action, map_observation_blocker,
+    reject_session_power_action,
+};
+pub use service_observation::{
+    AudioSinkObservation, ObservationBlocker, ObservationGate, ServiceObservation,
+    project_service_observation, project_service_observation_status,
+};
 
 // Keep existing tracing filters stable across host submodules.
 const LOG_TARGET: &str = module_path!();
@@ -146,10 +161,13 @@ struct MountedPanel {
     last_exclusive_zone: Option<(BarEdge, u32)>,
     last_keyboard_mode: Option<KeyboardMode>,
     last_visible: Option<bool>,
+    protected: bool,
+    a11y: Option<crate::a11y::NativeA11yBridge>,
     last_input_region: Option<Vec<(i32, i32, i32, i32)>>,
     last_blur_rect: Option<PanelBlurRect>,
     last_frame_time: Instant,
     in_flight_seq: Option<u32>,
+    last_frame_slot: u32,
     wayland: Box<dyn PanelTransport>,
     driver: Box<dyn PanelDriver>,
 }
@@ -315,6 +333,9 @@ pub(super) struct ClipboardCopyResult {
 }
 
 struct HostRuntime<T: HostTransport> {
+    observation: Option<observation::Observation>,
+    panel_consent: Option<panel_consent::PanelConsent>,
+    a11y_wake: Option<Sender<()>>,
     hub: ServiceHub,
     wayland: T,
     dispatcher: ShellDispatcher,

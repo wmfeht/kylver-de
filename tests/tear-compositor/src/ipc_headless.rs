@@ -194,6 +194,9 @@ impl IpcHost {
             enabled: None,
             vrr: None,
             tearing: None,
+            hdr: None,
+            confirm: false,
+            suppress_confirm_popover: false,
         }
     }
 
@@ -211,6 +214,9 @@ impl IpcHost {
             enabled: None,
             vrr: None,
             tearing: None,
+            hdr: None,
+            confirm: false,
+            suppress_confirm_popover: false,
         }
     }
 
@@ -266,18 +272,21 @@ impl IpcHost {
         Ok(match kind {
             Ping => ControlRequest::Ping,
             Status => ControlRequest::Status,
-            SwitchWorkspace(id) => ControlRequest::SwitchWorkspace { id },
+            SwitchWorkspace(id) => ControlRequest::SwitchWorkspace { id, output: None },
             LayoutList => ControlRequest::LayoutList,
-            LayoutGet => ControlRequest::LayoutGet,
-            LayoutCycle => ControlRequest::LayoutCycle,
+            LayoutGet => ControlRequest::LayoutGet { output: None },
+            LayoutCycle => ControlRequest::LayoutCycle { output: None },
             LayoutSetInvalid => ControlRequest::LayoutSet {
+                output: None,
                 id: "no.such.layout".to_owned(),
             },
             LayoutCmdEmpty => ControlRequest::LayoutCommand {
+                output: None,
                 command: "   ".to_owned(),
                 args: Default::default(),
             },
             LayoutCmdValid => ControlRequest::LayoutCommand {
+                output: None,
                 command: "noop".to_owned(),
                 args: Default::default(),
             },

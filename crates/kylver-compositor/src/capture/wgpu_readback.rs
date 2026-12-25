@@ -38,7 +38,7 @@ impl WgpuCaptureCtx<'_> {
         if self.process_primary_work {
             self.drain_async_wgpu_recording_frames(manager);
         }
-        if self.state.core.is_locked() {
+        if self.state.capture_blocked() {
             self.abort_for_lock(manager);
             return false;
         }
@@ -52,6 +52,7 @@ impl WgpuCaptureCtx<'_> {
 
         if self.process_primary_work {
             self.screenshots(manager, output_dims);
+            self.live_captures(manager);
             self.release_overlay(manager);
         }
         let primary = self.process_primary_work;
@@ -245,7 +246,7 @@ impl WgpuCaptureCtx<'_> {
         scene.capture_region_f16_sync_for_output(request)
     }
 
-    fn capture_request(
+    pub(super) fn capture_request(
         &mut self,
         target: SceneCaptureTarget,
     ) -> (&mut StageBSceneHost, CaptureRequest<'_>) {

@@ -3,25 +3,54 @@
 //! Deterministic CPU-only capture pass.
 
 use super::{CaptureManager, KylverState, ScreencopyFrameSpec};
-use crate::output_registry::OutputRegistry;
+use crate::{
+    output_registry::OutputRegistry,
+    presentation::{OutcomeStrengthRejection, PixelEvidenceOrigin, validate_pixel_evidence},
+};
 use kylver_gpu::{CaptureReadbackResult, OutputTransform};
+use kylver_protocol::automation::OutcomeStrength;
 use smithay::{
     reexports::wayland_server::protocol::wl_buffer::WlBuffer, wayland::dmabuf::get_dmabuf,
 };
 use std::time::Instant;
 use tracing::{debug, warn};
 
+// Dark slate background matching `kylver-tokens` `surface.base` defaults.
+pub(crate) const HEADLESS_BG_RGB: [u8; 3] = [15, 18, 26];
+
+pub(crate) const fn synthetic_capture_origin() -> PixelEvidenceOrigin {
+    PixelEvidenceOrigin::HeadlessPlaceholder
+}
+
+pub(crate) const fn reject_headless_placeholder_evidence(
+    max_outcome_strength: Option<OutcomeStrength>,
+    requested: OutcomeStrength,
+) -> Result<(), OutcomeStrengthRejection> {
+    validate_pixel_evidence(synthetic_capture_origin(), max_outcome_strength, requested)
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) fn is_headless_placeholder_rgba(rgba: &[u8]) -> bool {
+    !rgba.is_empty()
+        && rgba.len().is_multiple_of(4)
+        && rgba.as_chunks::<4>().0.iter().all(|px| {
+            *px == [
+                HEADLESS_BG_RGB[0],
+                HEADLESS_BG_RGB[1],
+                HEADLESS_BG_RGB[2],
+                255,
+            ]
+        })
+}
+
 impl KylverState {
     /// Executes pending headless screenshots, `zwlr_screencopy` frames (validating active
     /// `wl_output` liveness), `ext-image-copy-capture-v1` frames, and recording ticks in
     /// `--backend headless`.
     pub fn process_headless_captures(&mut self) {
-        if self.core.is_locked() {
-            if let Some(ev) = self.capture.abort_all_for_session_lock() {
-                self.shell.send_capture_event(&ev);
-            }
-            self.image_capture.abort_all_for_session_lock();
-            self.sync_x11_hidden_states();
+        if self.capture_blocked() {
+            self.abort_protected_captures();
             return;
         }
         let prev_rec = self.capture.active_recording_window();
@@ -52,6 +81,10 @@ impl CaptureManager {
             let frame = synthetic_capture(req.region);
             req.encode(frame, self.async_tx.clone());
         }
+        self.fail_pending_live_captures(
+            kylver_protocol::automation::ErrorCode::Blocked,
+            "headless backend has no real pixel readback",
+        );
         self.for_each_ready_frame(
             |_| true,
             |spec, buffer| spec.fulfill_headless(buffer, outputs),
@@ -112,8 +145,6 @@ fn synthetic_capture(region: [i32; 4]) -> CaptureReadbackResult {
 }
 
 pub(crate) fn synthetic_rgba_frame(width: u32, height: u32) -> Vec<u8> {
-    // Dark slate background matching `kylver-tokens` `surface.base` defaults.
-    const HEADLESS_BG_RGB: [u8; 3] = [15, 18, 26];
     let mut rgba = vec![0_u8; (width as usize) * (height as usize) * 4];
     for px in rgba.as_chunks_mut::<4>().0 {
         px[0] = HEADLESS_BG_RGB[0];

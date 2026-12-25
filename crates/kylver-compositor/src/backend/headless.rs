@@ -41,6 +41,10 @@ use crate::{
 
 mod control;
 use control::HeadlessControl;
+pub use control::{
+    InputRoute, KeyStepAction, RecordingFrame, Relocation, SequenceHook, SequenceOutcome,
+    SequenceRequest, SequenceStatus, SequenceStep, WindowSample,
+};
 
 /// Diagnostic snapshot of a mounted out-of-process `kylver-shell` panel in the headless
 /// compositor (used by two-process E2E integration tests).
@@ -121,12 +125,20 @@ impl Drop for HeadlessHandle {
 /// # Errors
 /// Returns an error if the compositor fails to bind its socket or initialize its state.
 pub fn spawn_headless(config: CompositorConfig) -> anyhow::Result<HeadlessHandle> {
+    spawn(config, None)
+}
+
+pub fn spawn_headless_virtual(config: CompositorConfig) -> anyhow::Result<HeadlessHandle> {
+    spawn(config, Some(0))
+}
+
+fn spawn(config: CompositorConfig, virtual_ms: Option<u64>) -> anyhow::Result<HeadlessHandle> {
     let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<HeadlessReadyInfo>>();
     let (control_tx, control_rx) = channel::channel::<HeadlessControl>();
 
     let join = thread::Builder::new()
         .name("kylver-headless".to_owned())
-        .spawn(move || run_loop(config, Some(ready_tx), Some(control_rx)))
+        .spawn(move || run_loop(config, Some(ready_tx), Some(control_rx), virtual_ms))
         .context("failed to spawn headless compositor thread")?;
 
     let ready = ready_rx
@@ -147,13 +159,14 @@ pub fn spawn_headless(config: CompositorConfig) -> anyhow::Result<HeadlessHandle
 /// # Errors
 /// Returns an error if socket binding, state initialization, or the `calloop` loop fails.
 pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
-    run_loop(config, None, None)
+    run_loop(config, None, None, None)
 }
 
 struct LoopData {
     display: Display<KylverState>,
     state: KylverState,
     ipc: Option<IpcServer>,
+    virtual_ms: Option<u64>,
 }
 
 pub(crate) fn bind_socket(
@@ -209,8 +222,9 @@ fn run_loop(
     config: CompositorConfig,
     ready_tx: Option<mpsc::Sender<anyhow::Result<HeadlessReadyInfo>>>,
     control_rx: Option<channel::Channel<HeadlessControl>>,
+    virtual_ms: Option<u64>,
 ) -> anyhow::Result<()> {
-    let setup = setup_headless(&config, ready_tx.is_none(), control_rx);
+    let setup = setup_headless(&config, ready_tx.is_none(), control_rx, virtual_ms);
     if let Some(tx) = ready_tx {
         let result = setup
             .as_ref()
@@ -228,6 +242,7 @@ fn setup_headless(
     config: &CompositorConfig,
     is_foreground_cli: bool,
     control_rx: Option<channel::Channel<HeadlessControl>>,
+    virtual_ms: Option<u64>,
 ) -> anyhow::Result<HeadlessSetup> {
     let event_loop: EventLoop<'static, LoopData> =
         EventLoop::try_new().context("failed to create calloop event loop")?;
@@ -284,6 +299,7 @@ fn setup_headless(
             display,
             state,
             ipc,
+            virtual_ms,
         },
         ready_info,
         signal_watcher,
@@ -342,6 +358,7 @@ fn headless_state(
     };
     let mut state = KylverState::from_backend(backend, config)?;
     state.headless_mode = true;
+    state.max_outcome_strength = Some(kylver_protocol::automation::OutcomeStrength::Committed);
 
     Ok(state)
 }
@@ -359,7 +376,9 @@ fn bind_ipc(
         None
     };
 
-    control_socket_target.map(IpcServer::bind).transpose()
+    control_socket_target
+        .map(|path| IpcServer::bind_with_broker(path, config.broker_binary.as_deref()))
+        .transpose()
 }
 
 fn register_shutdown(
@@ -446,14 +465,15 @@ fn register_wakeups(
         .map_err(|err| anyhow::anyhow!("failed to register Wayland poll fd: {err}"))?;
 
     if let Some(srv) = ipc {
-        let poll_fd = srv.poll_fd()?;
-        event_loop
-            .handle()
-            .insert_source(
-                Generic::new(poll_fd, Interest::READ, Mode::Level),
-                |_, _, _data: &mut LoopData| Ok(PostAction::Continue),
-            )
-            .map_err(|err| anyhow::anyhow!("failed to register IPC poll fd: {err}"))?;
+        for poll_fd in srv.poll_fds()? {
+            event_loop
+                .handle()
+                .insert_source(
+                    Generic::new(poll_fd, Interest::READ, Mode::Level),
+                    |_, _, _data: &mut LoopData| Ok(PostAction::Continue),
+                )
+                .map_err(|err| anyhow::anyhow!("failed to register IPC poll fd: {err}"))?;
+        }
     }
     Ok(())
 }
@@ -465,7 +485,9 @@ fn register_frame_timer(event_loop: &EventLoop<'static, LoopData>) -> anyhow::Re
             Timer::from_duration(Duration::from_millis(8)),
             |_, _, data: &mut LoopData| {
                 data.state.poll_plugin_reloads();
-                let _ = data.state.tick_animations();
+                if data.virtual_ms.is_none() {
+                    let _ = data.state.tick_animations();
+                }
                 data.state.send_frame_callbacks();
                 if data.state.core.is_locked() {
                     let _ = data.state.mark_all_outputs_locked_frame_presented();
@@ -1324,5 +1346,48 @@ mod tests {
 
         verify_migration(&handle, &client, &shell_client);
         handle.stop().expect("stop headless");
+    }
+
+    #[test]
+    fn headless_caps_outcome_strength_and_refuses_placeholder_pixel_evidence() {
+        use crate::presentation::OutcomeStrengthRejection;
+        use kylver_protocol::automation::{ErrorCode, OutcomeStrength};
+
+        let display = smithay::reexports::wayland_server::Display::<KylverState>::new()
+            .expect("create display");
+        let config = CompositorConfig::default();
+        let state =
+            headless_state(&config, display.handle(), "headless-evidence-test").expect("state");
+
+        assert!(state.headless_mode);
+        assert_eq!(state.max_outcome_strength, Some(OutcomeStrength::Committed));
+        assert_eq!(
+            state.validate_outcome_strength(OutcomeStrength::Committed),
+            Ok(())
+        );
+        for requested in [OutcomeStrength::Composited, OutcomeStrength::Presented] {
+            assert_eq!(
+                state.validate_outcome_strength(requested),
+                Err(OutcomeStrengthRejection {
+                    code: ErrorCode::Unsupported,
+                    requested,
+                    max_outcome_strength: OutcomeStrength::Committed,
+                })
+            );
+        }
+        for requested in [
+            OutcomeStrength::Committed,
+            OutcomeStrength::Composited,
+            OutcomeStrength::Presented,
+        ] {
+            assert_eq!(
+                state.validate_pixel_evidence(requested),
+                Err(OutcomeStrengthRejection {
+                    code: ErrorCode::Unsupported,
+                    requested,
+                    max_outcome_strength: OutcomeStrength::Committed,
+                })
+            );
+        }
     }
 }

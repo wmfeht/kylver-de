@@ -1,0 +1,27 @@
+{"version":1,"scenario":"geometry-insets-and-hit-targets","host":"isolated","backend":"headless","variants":[{"id":"three-windows","clients":3}]}
+{"remember":{"output":0},"as":"screen"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture2"}},"as":"two"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture3"}},"as":"three"}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"screen","usable_insets_consistent":true}},"message":"Primary output usable bounds match exclusive zones"}
+{"expect":{"window":{"ref":"one","bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"First window content bounds and hit target match master geometry"}
+{"expect":{"window":{"ref":"two","bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"Second window content bounds and hit target match master geometry"}
+{"expect":{"window":{"ref":"three","bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"Third window content bounds and hit target match master geometry"}
+{"desktop":{"action":"set_layout","output":"screen","layout":"scroll"}}
+{"window":{"ref":"one","action":"focus"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"screen","layout":"scroll","usable_insets_consistent":true}},"message":"Scroll layout retains consistent exclusive zones"}
+{"expect":{"window":{"ref":"one","bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"First scroll window content bounds and hit target are consistent"}
+{"expect":{"window":{"ref":"two","bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"Second scroll window content bounds and hit target are consistent"}
+{"desktop":{"action":"set_layout","output":"screen","layout":"dwindle"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"screen","layout":"dwindle","usable_insets_consistent":true}},"message":"Dwindle layout retains consistent exclusive zones"}
+{"expect":{"window":{"ref":"one","bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"First dwindle window content bounds and hit target are consistent"}
+{"expect":{"window":{"ref":"two","bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"Second dwindle window content bounds and hit target are consistent"}
+{"expect":{"window":{"ref":"three","bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"Third dwindle window content bounds and hit target are consistent"}
+{"expect":{"tiled_nonoverlap":true},"message":"Dwindle tiles remain separate"}
+{"desktop":{"action":"set_layout","output":"screen","layout":"floating"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"screen","layout":"floating","usable_insets_consistent":true}},"message":"Floating layout retains consistent exclusive zones"}
+{"expect":{"window":{"ref":"one","bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"Floating window content bounds and hit target are consistent"}

@@ -28,6 +28,9 @@ use crate::fixtures::{FixtureProfile, apply_fixture, build_compositor_snapshot};
 #[cfg(test)]
 mod notifications;
 
+mod panels;
+pub use panels::OfflinePanels;
+
 pub(super) fn service_hub(mode: HarnessMode) -> ServiceHub {
     if matches!(mode, HarnessMode::Live) {
         let live_hub = ServiceHub::new();
@@ -68,6 +71,19 @@ pub(super) fn build_host_with_hub(
     config: HarnessConfig,
     hub: ServiceHub,
 ) -> Result<(ComponentHost, LiveTreeState)> {
+    let (setup, mut extensions, mut action_loop) = prepare(config, hub)?;
+    extensions.event_guard = extensions.manager.as_ref().map(|manager| {
+        wire_service_events_to_extensions(&setup.hub, Arc::clone(manager), setup.dispatcher.clone())
+    });
+    let (output, status_bar) = setup.status_bar(extensions.right_indicators.take());
+    setup.apply_startup_actions(&mut action_loop, &extensions);
+    Ok(setup.mount(extensions, action_loop, (output, status_bar)))
+}
+
+fn prepare(
+    config: HarnessConfig,
+    hub: ServiceHub,
+) -> Result<(HostSetup, Extensions, HarnessActionLoop)> {
     let initial_compositor = match config.mode {
         HarnessMode::Offline(profile) => {
             apply_fixture(&hub, profile, config.viewport_size, config.scale);
@@ -108,11 +124,12 @@ pub(super) fn build_host_with_hub(
         active_modal,
         wallpaper_pixels,
     };
-    let mut extensions = setup.load_extensions();
-    let (output, status_bar) = setup.status_bar(extensions.right_indicators.take());
-    let mut action_loop = HarnessActionLoop::new(action_rx, initial_compositor);
-    setup.apply_startup_actions(&mut action_loop, &extensions);
-    Ok(setup.mount(extensions, action_loop, (output, status_bar)))
+    let extensions = setup.load_extensions();
+    Ok((
+        setup,
+        extensions,
+        HarnessActionLoop::new(action_rx, initial_compositor),
+    ))
 }
 
 impl HostSetup {
@@ -164,8 +181,6 @@ impl HostSetup {
         real_bridge.attach_extensions(&ext_mgr);
 
         let (loaded, errors) = self.discover_extensions(&ext_mgr, &real_bridge);
-        let event_guard =
-            wire_service_events_to_extensions(hub, Arc::clone(&ext_mgr), dispatcher.clone());
         let composer = LuauBarExtensions::new(
             Arc::clone(&ext_mgr),
             Arc::clone(bar_anchors),
@@ -192,7 +207,7 @@ impl HostSetup {
         Extensions {
             manager: Some(ext_mgr),
             bridge: Some(real_bridge),
-            event_guard: Some(event_guard),
+            event_guard: None,
             loaded,
             errors,
             right_indicators,

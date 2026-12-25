@@ -167,8 +167,10 @@ fn check_capture(
     {
         return Err(FailureReason::Stopped);
     }
-    if state.core.is_locked() {
-        debug!("rejecting ext_image_copy_capture_frame_v1::capture while session is locked");
+    if state.capture_blocked() {
+        debug!(
+            "rejecting ext_image_copy_capture_frame_v1::capture while desktop content is protected"
+        );
         return Err(FailureReason::Unknown);
     }
     // Sync live target liveness & resize constraints before parking the frame so a

@@ -181,3 +181,46 @@ fn assert_unfocused_delete_ignored(rt: &mut CpuPanelRuntime<ImeTestState>) {
     assert_eq!(rt.inspect_state(|s| s.query.text.clone()), "日本ご");
     assert_eq!(rt.inspect_state(|s| s.password.text.clone()), "s3cr3t");
 }
+
+#[test]
+fn panel_observation_redacts_rune_inputs_and_author_keys() {
+    use crate::{BarEdge, PanelDriver, RunePanelComponent, ShellDispatcher, SurfaceSpec};
+    use kylver_protocol::automation::NameStatus;
+
+    let state = ImeTestState {
+        query: TextEdit::new("sensitive query"),
+        password: TextEdit::new("sensitive secret").secure(),
+    };
+    let mut panel = RunePanelComponent::new(
+        SurfaceSpec::bar("ime-test", BarEdge::Top, 120.),
+        state,
+        ime_view,
+    )
+    .expect("create ime panel");
+    panel.set_viewport((320., 120.), 1.);
+    panel.observe_next_frame(5);
+    let frame = panel
+        .step_frame(0., &ShellDispatcher::noop())
+        .expect("step")
+        .expect("commit");
+    let tree = panel
+        .panel_tree(5, frame.frame_seq)
+        .expect("observed frame");
+    let inputs = tree
+        .nodes
+        .iter()
+        .filter(|node| node.role.ends_with("input"))
+        .collect::<Vec<_>>();
+    assert_eq!(inputs.len(), 2);
+    assert!(
+        inputs
+            .iter()
+            .all(|node| node.name_status == NameStatus::Redacted
+                && node.name.is_none()
+                && node.actions.is_empty())
+    );
+    let exposed = format!("{tree:?}");
+    for needle in ["sensitive", "search-query", "wifi-password"] {
+        assert!(!exposed.contains(needle));
+    }
+}

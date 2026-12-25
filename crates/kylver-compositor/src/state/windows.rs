@@ -563,6 +563,8 @@ impl KylverState {
         let was_focused = self.core.focused_window() == Some(id);
         let was_modal = self.modal_windows.remove(&id);
         let modal_parent = was_modal.then(|| self.modal_parent_window(id)).flatten();
+        self.headless_modal_parents.remove(&id);
+        self.headless_modal_parents.retain(|_, p| *p != id);
         // Snapshot direct transient children BEFORE removing `id` so surviving dialogs refresh.
         let transient_children = self.transient_children_of(id);
         self.pending_toplevel_placement.remove(&id);

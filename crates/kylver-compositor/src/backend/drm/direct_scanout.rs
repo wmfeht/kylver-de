@@ -517,7 +517,8 @@ fn ingest_overlay_panel_commit(
         .unwrap_or_default();
     let synced_superseded = queue_superseded_overlay_commits(rt, panel_id, superseded_commits);
 
-    if let Err(err) = rt.panel_host.ingest_commit(panel_id, &commit) {
+    let ingest = rt.panel_host.ingest_commit(panel_id, &commit);
+    if let Err(err) = ingest {
         debug!(
             ?panel_id,
             error = %err,
@@ -532,6 +533,14 @@ fn ingest_overlay_panel_commit(
     if let Some(rec) = rt.state.shell.panel_mut(panel_id) {
         rec.pending_commit = None;
         rec.last_frame_seq = Some(commit.frame_seq);
+        if matches!(ingest, Ok(true)) {
+            let blocked = rec.protection.blocked();
+            rec.protection.encoded();
+            rec.protection.finish(true);
+            if rec.visible && blocked && !rec.protection.blocked() {
+                rt.state.bump_structure();
+            }
+        }
     }
     for superseded in synced_superseded {
         queued_overlay_dones.push((panel_id, superseded.slot_idx, superseded.frame_seq));
@@ -778,7 +787,7 @@ struct FinalizedDirectScanout {
 }
 
 fn finalize_direct_scanout_slot(
-    rt: &DrmRuntime,
+    rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     req: &DirectScanoutRequest<'_>,
     done: FinalizedDirectScanout,
@@ -806,6 +815,16 @@ fn finalize_direct_scanout_slot(
     // Direct Scanout bypasses our composited swapchain, so reset composited damage history and
     // swapchain buffer ages for a clean full redraw whenever returning to compositing.
     slot.damage_tracker.invalidate_full();
+    slot.rendered.clear();
+    slot.rendered.record_window_commit(
+        req.window_id,
+        crate::state::surface_content_commit_seq(&done.wl_surface),
+    );
+    for overlay in req.overlays {
+        slot.rendered
+            .record_panel(&rt.state, PanelId(overlay.panel_id));
+    }
+    let receipts = slot.take_receipts(rt);
     slot.pending_frame = Some(PresentedFrame::new(
         PresentedBuffer::DirectScanout {
             _fb: done.fb,
@@ -813,6 +832,8 @@ fn finalize_direct_scanout_slot(
             _held_buffer: done.held_buffer,
         },
         feedbacks,
+        std::mem::take(&mut slot.rendered),
+        receipts,
     ));
     slot.vblank_pending = true;
     slot.last_frame_async_flip = done.was_async_flip;

@@ -204,3 +204,16 @@ fn overflowing_pins_scroll_above_the_preview_and_footer() {
     assert_eq!(menu.state().pinned_selected, pins.len() - 1);
     check_visible_pin(rt, &pinned_tile_key(&pin.item_id));
 }
+
+#[test]
+fn component_home_honors_list_pins() {
+    let snap = home_snapshot();
+    let state = StartMenuState::from_snapshot(&snap);
+    let rt = render_component(
+        StartMenu::from_state(state),
+        context(snap, true),
+        ShellDispatcher::noop(),
+    );
+    assert!(rt.runtime().find("startmenu-pinned-list").is_some());
+    assert!(rt.runtime().find("startmenu-pinned-rows").is_none());
+}

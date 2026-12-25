@@ -47,6 +47,7 @@ pub(super) fn request(
         ),
         SetExclusiveZone { edge, size } => set_zone(state, panel_id, edge, size),
         SetKeyboardInteractivity { mode } => keyboard(state, panel_id, mode),
+        SetProtected { protected } => set_protected(state, panel_id, protected != 0),
         SetVisible { visible } => set_visible(state, panel_id, visible != 0),
         CommitFrame {
             slot_idx,
@@ -167,6 +168,8 @@ fn set_geometry(state: &mut KylverState, id: PanelId, next: PanelGeometry) {
     if panel.geometry == next {
         return;
     }
+    #[cfg(debug_assertions)]
+    panel.invalidate_inspection();
     panel.geometry = next;
     let blur_damage = if let Some(prev_blur) = panel.custom_blur_rect {
         let clamped = clamp_panel_blur_rect(next, prev_blur);
@@ -179,6 +182,7 @@ fn set_geometry(state: &mut KylverState, id: PanelId, next: PanelGeometry) {
     } else {
         None
     };
+    state.bump_structure();
     state.sync_shell_exclusive_zone();
     state.sync_pointer_focus_if_changed(state.elapsed_ms());
     state.push_shell_state_snapshot();
@@ -205,11 +209,15 @@ fn keyboard(state: &mut KylverState, id: PanelId, mode: WEnum<KeyboardInteractiv
     };
     let was_exclusive_visible =
         panel.visible && panel.keyboard_interactivity == KeyboardInteractivity::Exclusive;
+    let owner_changed = panel.visible && panel.keyboard_interactivity != mode;
     panel.keyboard_interactivity = mode;
     let became_exclusive_visible =
         panel.visible && mode == KeyboardInteractivity::Exclusive && !was_exclusive_visible;
     let hdr_lost_exclusive =
         panel.panel_key == HDR_POPOVER_PANEL_KEY && mode != KeyboardInteractivity::Exclusive;
+    if owner_changed {
+        state.bump_structure();
+    }
     if became_exclusive_visible {
         state.prepare_seat_for_exclusive_overlay(state.elapsed_ms());
     }
@@ -217,6 +225,21 @@ fn keyboard(state: &mut KylverState, id: PanelId, mode: WEnum<KeyboardInteractiv
         state.clear_hdr_ab_compare_and_notify();
     }
     state.sync_shell_keyboard_focus();
+}
+
+fn set_protected(state: &mut KylverState, id: PanelId, protected: bool) {
+    let Some(panel) = state.shell.panel_mut(id) else {
+        return;
+    };
+    let was_protected = panel.protection.blocked();
+    panel.protection.request(protected);
+    if protected && !was_protected && panel.visible {
+        #[cfg(debug_assertions)]
+        panel.invalidate_inspection();
+        state.bump_structure();
+        state.abort_protected_captures();
+        state.needs_redraw = true;
+    }
 }
 
 fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
@@ -240,10 +263,15 @@ fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
         // hidden (Polkit/Portal rejection ACK bypasses client last_visible deduplication).
         panel.pinned_output_override = None;
         panel.pinned_open_deadline = None;
+        #[cfg(debug_assertions)]
+        panel.invalidate_inspection();
         panel.visible = false;
     }
 
     let target = DamageTarget::for_panel(panel);
+    if visible && panel.protection.blocked() {
+        state.abort_protected_captures();
+    }
     if !visible {
         if is_hdr_popover {
             state.clear_hdr_ab_compare_and_notify();
@@ -257,6 +285,7 @@ fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
         }
     }
 
+    state.bump_structure();
     let time_ms = u32::try_from(state.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
     if visible && is_exclusive {
         state.prepare_seat_for_exclusive_overlay(time_ms);

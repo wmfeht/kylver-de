@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use calloop::channel::Sender;
 use kylver_services::ServiceHub;
-use kylver_services::pipewire::volume_to_percent;
+
+mod change;
+pub(super) use change::{Edit, NOT_DEFAULT_ERROR, UNKNOWN_DEVICE_ERROR};
 
 use super::commands::encode_shell_command_reply;
 use super::settings::{SettingsRequest, parse_bool_arg, parse_u32_arg, parse_volume_arg};
@@ -72,11 +74,6 @@ impl<T: HostTransport> HostRuntime<T> {
             "audio-status" => serde_json::to_value(self.hub.pipewire().snapshot())
                 .map_err(|err| format!("failed to serialize audio snapshot: {err}")),
 
-            "audio-set-default-sink" | "audio-set-default-source" => {
-                self.set_default_device(request, live)
-            }
-            "audio-set-volume" | "audio-set-stream-volume" => self.set_volume(request, live),
-            "audio-set-muted" | "audio-set-stream-muted" => self.set_muted(request, live),
             "audio-test-sound" => {
                 let outcome = if live {
                     play_audio_test_sound_detached(&self.hub)
@@ -85,114 +82,26 @@ impl<T: HostTransport> HostRuntime<T> {
                 };
                 Ok(outcome.to_json())
             }
-            other => Err(format!("unknown settings command `{other}`")),
+            _ => self.edit_audio(request, live),
         }
     }
 
-    fn set_default_device(&self, request: SettingsRequest<'_>, live: bool) -> CommandResult {
-        let SettingsRequest { action, args } = request;
-        let id = parse_u32_arg(args.first(), &format!("{action} requires [id]"))?;
-        let sink = action == "audio-set-default-sink";
-        if !live {
-            self.set_offline_default(id, sink);
-        } else if sink {
-            self.block_on_settings_future(action, self.hub.pipewire().set_default_sink(id))?
-                .map_err(|err| err.to_string())?;
-        } else {
-            self.block_on_settings_future(action, self.hub.pipewire().set_default_source(id))?
-                .map_err(|err| err.to_string())?;
-        }
-        self.hub.sync_service_snapshots();
-        Ok(serde_json::json!({ "ok": true, "id": id }))
-    }
-
-    fn set_offline_default(&self, id: u32, sink: bool) {
-        let mut snap = self.hub.pipewire().snapshot();
-        if sink {
-            snap.default_sink_id = Some(id);
-            for sink in &mut snap.sinks {
-                sink.is_default = sink.id == id;
-            }
-        } else {
-            snap.default_source_id = Some(id);
-            for src in &mut snap.sources {
-                src.is_default = src.id == id;
-            }
-        }
-        self.hub.pipewire().set_snapshot(snap);
-    }
-
-    fn set_volume(&self, request: SettingsRequest<'_>, live: bool) -> CommandResult {
-        let SettingsRequest { action, args } = request;
-        let id = parse_u32_arg(args.first(), &format!("{action} requires [id, volume]"))?;
-        let volume = parse_volume_arg(args.get(1), action)?;
-        if live {
-            let service = self.hub.pipewire();
-            if action == "audio-set-volume" {
-                self.block_on_settings_future(action, service.set_volume(id, volume))?
-            } else {
-                self.block_on_settings_future(action, service.set_stream_volume(id, volume))?
-            }
-            .map_err(|err| err.to_string())?;
-        } else {
-            apply_offline_pipewire_volume(&self.hub, id, volume);
-        }
-        self.hub.sync_service_snapshots();
-        Ok(serde_json::json!({ "ok": true, "id": id, "volume": volume }))
-    }
-
-    fn set_muted(&self, request: SettingsRequest<'_>, live: bool) -> CommandResult {
-        let SettingsRequest { action, args } = request;
-        let id = parse_u32_arg(args.first(), &format!("{action} requires [id, bool]"))?;
-        let muted = parse_bool_arg(args.get(1).map(String::as_str))
-            .ok_or_else(|| format!("{action} requires [id, \"true\"|\"false\"]"))?;
+    fn edit_audio(&self, request: SettingsRequest<'_>, live: bool) -> CommandResult {
+        let edit = Edit::parse(request)?;
         let service = self.hub.pipewire();
-        match (live, action) {
-            (false, _) => apply_offline_pipewire_mute(&self.hub, id, muted),
-            (true, "audio-set-muted") => {
-                self.block_on_settings_future(action, service.set_muted(id, muted))?
-                    .map_err(|err| err.to_string())?;
+        let status = if live {
+            self.block_on_settings_future(request.action, edit.deliver(service))??
+        } else {
+            let mut snapshot = service.snapshot();
+            if !edit.apply(&mut snapshot)? {
+                return Ok(edit.reply("unchanged"));
             }
-            (true, _) => {
-                self.block_on_settings_future(action, service.set_stream_muted(id, muted))?
-                    .map_err(|err| err.to_string())?;
-            }
-        }
+            service.set_snapshot(snapshot);
+            "applied"
+        };
         self.hub.sync_service_snapshots();
-        Ok(serde_json::json!({ "ok": true, "id": id, "muted": muted }))
+        Ok(edit.reply(status))
     }
-}
-
-fn apply_offline_pipewire_volume(hub: &ServiceHub, id: u32, volume: f64) {
-    let pct = volume_to_percent(volume);
-    let mut snap = hub.pipewire().snapshot();
-    for sink in snap.sinks.iter_mut().filter(|item| item.id == id) {
-        sink.volume = volume;
-        sink.volume_pct = pct;
-    }
-    for src in snap.sources.iter_mut().filter(|item| item.id == id) {
-        src.volume = volume;
-        src.volume_pct = pct;
-    }
-    for stream in snap.streams.iter_mut().filter(|item| item.id == id) {
-        stream.volume = volume;
-        stream.volume_pct = pct;
-    }
-    hub.pipewire().set_snapshot(snap);
-}
-
-fn apply_offline_pipewire_mute(hub: &ServiceHub, id: u32, muted: bool) {
-    let mut snap = hub.pipewire().snapshot();
-    for sink in snap.sinks.iter_mut().filter(|item| item.id == id) {
-        sink.muted = muted;
-    }
-    for src in snap.sources.iter_mut().filter(|item| item.id == id) {
-        src.muted = muted;
-    }
-    for stream in snap.streams.iter_mut().filter(|item| item.id == id) {
-        stream.muted = muted;
-    }
-    hub.pipewire().set_snapshot(snap);
 }
 
 const CANDIDATE_SOUNDS: &[&str] = &[

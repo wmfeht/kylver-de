@@ -342,13 +342,19 @@ pub(super) fn sync_shell_panel_records(
 ) -> Result<usize, GpuError> {
     let mut dirty = 0_usize;
     for panel in state.shell.panels_mut() {
+        // A discarded encoder must never release the previous protected texture.
+        panel.protection.finish(false);
         if !panel.visible && panel.pending_commit.is_none() {
             if panel.pending_ring.is_some() && panel_host.panel(panel.id).is_some() {
                 attach_pending_ring(panel, panel_host);
             }
             continue;
         }
-        dirty += sync_single_memfd_target(panel, panel_host, encoder, deferred)?;
+        let encoded = sync_single_memfd_target(panel, panel_host, encoder, deferred)?;
+        if encoded != 0 {
+            panel.protection.encoded();
+        }
+        dirty += encoded;
     }
     Ok(dirty)
 }
@@ -492,7 +498,8 @@ fn should_skip_panel(
     }
     let hidden_by_fullscreen =
         filter.has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
-    hidden_by_fullscreen || (filter.exclude_capture_ui && is_capture_ui_panel(panel))
+    hidden_by_fullscreen
+        || (filter.exclude_capture_ui && (panel.protection.blocked() || is_capture_ui_panel(panel)))
 }
 
 pub(super) fn collect_visible_panel_draws_for_output(

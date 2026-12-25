@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::SurfaceContext;
 use kylver_services::portal_picker::PortalPickerRequest;
 
 #[test]
@@ -242,6 +243,22 @@ fn handle_shell_command_routes_polkit_unlock_drive_and_portal_picker() {
     assert!(runtime.active_modal.is_active(POLKIT_MODAL_EXTENSION_ID));
     assert!(runtime.hub.polkit().snapshot().active.is_some());
 
+    runtime.handle_shell_command(
+        CommandRoute {
+            seq: 5,
+            target: "polkit",
+            action: "snapshot",
+        },
+        "[]",
+    );
+    {
+        let rec = records.lock().expect("records");
+        let (_, ok, payload) = rec.shell_replies.last().expect("polkit snapshot");
+        assert!(*ok);
+        assert!(!payload.contains("nvme0"));
+        assert!(!payload.contains("Backup"));
+    }
+
     // 2. polkit cancel clears active drive unlock
     runtime.handle_shell_command(
         CommandRoute {
@@ -257,7 +274,7 @@ fn handle_shell_command_routes_polkit_unlock_drive_and_portal_picker() {
         assert_eq!(*seq, 2);
         assert!(*ok);
         let parsed: serde_json::Value = serde_json::from_str(payload).expect("json");
-        assert_eq!(parsed["cancelled"], serde_json::json!(true));
+        assert_eq!(parsed, serde_json::json!({"cancelled": true}));
     }
     assert!(runtime.hub.polkit().snapshot().active.is_none());
 
@@ -293,7 +310,7 @@ fn check_picker(runtime: &mut TestHost, records: &Records) {
         assert_eq!(*seq, 3);
         assert!(*ok);
         let parsed: serde_json::Value = serde_json::from_str(payload).expect("json");
-        assert_eq!(parsed["queue_len"], serde_json::json!(1));
+        assert_eq!(parsed, serde_json::json!({"queue_len": 1}));
     }
     runtime.handle_shell_command(
         CommandRoute {
@@ -309,7 +326,103 @@ fn check_picker(runtime: &mut TestHost, records: &Records) {
         assert_eq!(*seq, 4);
         assert!(*ok);
         let parsed: serde_json::Value = serde_json::from_str(payload).expect("json");
-        assert_eq!(parsed["cancelled"], serde_json::json!(true));
+        assert_eq!(parsed, serde_json::json!({"cancelled": true}));
     }
     assert!(runtime.hub.portal_picker().snapshot().active.is_none());
+}
+
+struct ProtectedModal(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl crate::ShellComponent for ProtectedModal {
+    fn is_protected(&self) -> bool {
+        self.0.get()
+    }
+
+    fn spec(&self) -> SurfaceSpec {
+        let mut spec = SurfaceSpec::launcher(LUAU_MODAL_SURFACE_ID);
+        spec.role = PanelRole::Modal;
+        spec
+    }
+
+    fn view(&self, _: &SurfaceContext, _: &mut Cx<crate::ComponentHost>) -> El {
+        el().w_full().h_full().fill(Color::WHITE)
+    }
+}
+
+pub(super) fn mount_protected_modal(host: &mut TestHost) -> std::rc::Rc<std::cell::Cell<bool>> {
+    let ctx = SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        Arc::clone(&host.latest_snapshot),
+        None,
+        (800., 600.),
+        1.,
+        false,
+    );
+    let sensitive = std::rc::Rc::new(std::cell::Cell::new(true));
+    let driver = crate::ComponentPanelDriver::new(
+        Box::new(ProtectedModal(sensitive.clone())),
+        ctx,
+        ShellDispatcher::noop(),
+    )
+    .expect("driver");
+    host.mount_panel(Box::new(driver), None).expect("mount");
+    sensitive
+}
+
+#[test]
+fn agent_consent_queued_hide_preserves_replacement_prompt() {
+    let (mut host, _) = new_test_host(DisplayCutouts::empty());
+    mount_protected_modal(&mut host);
+    let (prompt, _) = kylver_services::ConsentPrompt::channel("test client".into());
+    assert!(host.active_modal.open_agent_consent(prompt));
+    host.set_panel_visibility(LUAU_MODAL_SURFACE_ID, true);
+    assert!(host.active_modal.deny_agent_consent());
+    let queued = ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned());
+    host.active_modal.set(crate::ActiveModal {
+        ext_id: POLKIT_MODAL_EXTENSION_ID.to_owned(),
+        args: serde_json::Value::Null,
+        monitor: None,
+        spec: kylver_luau::ModalSpec::default(),
+    });
+    host.handle_action(queued);
+    assert!(host.active_modal.is_active(POLKIT_MODAL_EXTENSION_ID));
+    assert!(host.panels[LUAU_MODAL_SURFACE_ID].driver.is_visible());
+
+    host.active_modal.clear();
+    host.handle_action(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+    assert!(!host.panels[LUAU_MODAL_SURFACE_ID].driver.is_visible());
+}
+
+#[test]
+fn protected_modal_requires_support_before_show_and_commit() {
+    for legacy in [false, true] {
+        let (mut host, records) = new_test_host(DisplayCutouts::empty());
+        records.lock().expect("records").legacy_manager = legacy;
+        let sensitive = mount_protected_modal(&mut host);
+        host.set_panel_visibility(LUAU_MODAL_SURFACE_ID, true);
+        {
+            let rec = records.lock().expect("records");
+            assert_eq!(rec.visibilities.last().expect("visibility").1, !legacy);
+            assert_eq!(
+                rec.protections.last().map(|(_, protection)| *protection),
+                (!legacy).then_some(true)
+            );
+        }
+        host.commit_pending_frames();
+        host.set_panel_visibility(LUAU_MODAL_SURFACE_ID, false);
+        sensitive.set(false);
+        host.set_panel_visibility(LUAU_MODAL_SURFACE_ID, true);
+        {
+            let rec = records.lock().expect("records");
+            assert_eq!(rec.commits.len(), usize::from(!legacy));
+            assert_eq!(rec.protections.len(), usize::from(!legacy));
+        }
+        host.commit_pending_frames();
+        let rec = records.lock().expect("records");
+        assert_eq!(rec.commits.len(), 1 + usize::from(!legacy));
+        assert_eq!(
+            rec.protections.last().map(|(_, protection)| *protection),
+            (!legacy).then_some(false)
+        );
+    }
 }

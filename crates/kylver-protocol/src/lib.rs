@@ -4,6 +4,7 @@
 //! Wayland protocol bindings (`server`/`client` features), zero-`unsafe` double-buffered `memfd`
 //! ring-buffer layout, JSON-line control IPC schemas, and `sd_notify` readiness helpers.
 
+pub mod automation;
 pub mod ipc;
 pub mod shm_ring;
 pub mod wayland;

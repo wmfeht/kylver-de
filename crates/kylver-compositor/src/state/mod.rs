@@ -104,6 +104,7 @@ use smithay::wayland::selection::SelectionTarget;
 mod activation;
 mod animations;
 mod bell;
+mod broker_badge;
 mod capture_actions;
 mod config_input;
 mod config_reloads;
@@ -137,6 +138,8 @@ mod overview;
 mod overview_keys;
 mod overview_rescue;
 mod placement;
+mod scene;
+pub(crate) use scene::logical_bounds;
 mod shell_panels;
 mod snapshots;
 mod stash;
@@ -146,9 +149,11 @@ mod theme;
 mod transparency;
 mod types;
 mod wayland_commit;
+pub(crate) use wayland_commit::awaiting_first_buffer;
 mod wayland_compositor;
 mod wayland_seat;
 mod wayland_xdg;
+pub(crate) mod window_scene;
 mod windows;
 mod xdg_output;
 
@@ -337,6 +342,8 @@ pub struct KylverState {
     pub(crate) suppress_activation_env: bool,
     /// Monotonic revision bumped whenever compositor snapshot state changes (used by D-Bus sync).
     pub state_revision: u64,
+    pub(crate) structural_revision: u64,
+    pub(crate) max_outcome_strength: Option<kylver_protocol::automation::OutcomeStrength>,
     /// Default top strut inset used when no out-of-process `kylver-shell` panels are mounted.
     pub default_top_inset: i32,
     /// Most recent primary output refresh rate in millihertz (for `OutputSummary`).
@@ -390,6 +397,7 @@ pub struct KylverState {
     pub foreign_toplevels: ForeignToplevelRegistry,
     /// Set of currently modal `xdg_dialog_v1` managed windows.
     pub modal_windows: HashSet<WindowId>,
+    pub(crate) headless_modal_parents: HashMap<WindowId, WindowId>,
     /// Surfaces with a live `xdg_dialog_v1` role object (modal or non-modal).
     pub(crate) xdg_dialog_surfaces: HashSet<ObjectId>,
     /// Layered `rules/*.toml` store for placement, transparency, and HDR rules.
@@ -415,6 +423,8 @@ pub struct KylverState {
     pending_resize_anchors: HashMap<WindowId, PendingResizeAnchor>,
     /// Timestamp of the most recent visual bell pulse (for scene flash and shell hooks).
     pub last_visual_bell: Option<Instant>,
+    pub(crate) broker_activity: bool,
+    broker_badge: broker_badge::Presentation,
     /// Cumulative number of accepted `xdg_system_bell_v1::ring` requests.
     system_bell_count: u64,
     /// Latest pending system bell notification `(Option<WindowId>)` awaiting shell/audio pickup.
@@ -530,7 +540,8 @@ pub struct KylverState {
     pub content_type_state: ContentTypeState,
     /// Most recent hardware/nested VBlank `(timestamp, sequence)` recorded per output (consumed by
     /// screen-capture protocols such as `ext_image_copy_capture_frame_v1::presentation_time`).
-    last_output_vblanks: HashMap<OutputId, LastVBlankSample>,
+    last_output_vblanks: HashMap<OutputId, (LastVBlankSample, crate::presentation::FrameContents)>,
+    presentation_evidence: crate::presentation::PresentationEvidenceTracker,
     /// Runtime `ext-idle-notify-v1` (v2) notification timers and reference-counted inhibiting
     /// surfaces.
     pub idle_tracker: IdleTracker,

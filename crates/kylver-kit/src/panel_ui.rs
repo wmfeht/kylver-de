@@ -222,7 +222,9 @@ fn render_panel_glyph(glyph: PanelGlyph<'_>, canvas: f32, icon_size: f32, color:
             )
             .color(color),
     };
-    el().size(canvas, canvas).center().child(inner)
+    el().size(canvas, canvas)
+        .center()
+        .child(inner.a11y_hidden())
 }
 
 /// Panel-level corner rounding and typography scale overrides propagated into panel UI primitives.
@@ -853,8 +855,17 @@ impl PanelSliderSpec<'_> {
         crate::clamp_unit(fraction as f32, 0.0) * self.track_width
     }
 
-    fn accessible_track(&self) -> El {
-        let mut track = el()
+    fn accessible_track<S: 'static>(
+        &self,
+        on_change: impl Fn(&mut S, f32, Phase, &mut Tx) + 'static,
+    ) -> El {
+        let (min, max, value) = (self.min, self.max, self.value);
+        let span = max - min;
+        let step = self
+            .step
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(span / 100.0);
+        let track = el()
             .key(format!("{}-track", self.key))
             .role("slider")
             .label(self.a11y_label)
@@ -863,10 +874,34 @@ impl PanelSliderSpec<'_> {
                     .map_or_else(|| self.value.to_string(), str::to_owned),
             )
             .range_value(self.value, self.min, self.max);
-        if let Some(step) = self.step {
-            track = track.range_step(step);
+        if !(span > 0.0 && span.is_finite() && step > 0.0) {
+            return track.disabled(true);
         }
+        let change = std::rc::Rc::new(on_change);
+        let commit = {
+            let change = change.clone();
+            move |state: &mut S, target: f64, tx: &mut Tx| {
+                let fraction = ((target - min) / span).clamp(0.0, 1.0);
+                change(state, fraction as f32, Phase::Up, tx);
+            }
+        };
+        let by_step = commit.clone();
+        let limit = commit.clone();
         track
+            .focusable(true)
+            .range_step(step)
+            .on_step(move |state: &mut S, steps: i32, tx: &mut Tx| {
+                by_step(state, value + f64::from(steps) * step, tx);
+            })
+            .on_step_limit(move |state: &mut S, upper: bool, tx: &mut Tx| {
+                limit(state, if upper { max } else { min }, tx);
+            })
+            .on_set_value(commit)
+            .drag_threshold(0.0)
+            .on_drag(move |state: &mut S, drag: &mut Drag, tx: &mut Tx| {
+                let next = normalize_slider_position(drag.x, drag.w);
+                change(state, next, drag.phase, tx);
+            })
     }
 
     fn with_ticks(&self, mut track: El, look: &KylverLook, style: PanelStyle) -> El {
@@ -956,15 +991,11 @@ pub fn panel_slider_styled_with_phase<S: 'static>(
     let track_fill = kit.alpha(look.fill.muted, look.fill.muted.a * 0.72);
     let track_border = kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.68);
     let track = spec
-        .accessible_track()
+        .accessible_track(on_change)
         .w(track_w)
         .h(hit_h)
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
         .cursor(Cursor::Pointer)
-        .drag_threshold(0.0)
-        .on_drag(move |state: &mut S, drag: &mut Drag, tx: &mut Tx| {
-            let next = normalize_slider_position(drag.x, drag.w);
-            on_change(state, next, drag.phase, tx);
-        })
         .child(
             el().absolute(0.0, (hit_h - track_h) * 0.5)
                 .size(track_w, track_h)
@@ -998,6 +1029,27 @@ pub fn panel_slider_styled_with_phase<S: 'static>(
         slider = slider.child(captions);
     }
     slider
+}
+
+#[must_use]
+pub fn has_accessible_text(label: &str) -> bool {
+    label.chars().any(|ch| {
+        !ch.is_whitespace()
+            && !matches!(ch,
+                '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}' |
+                '\u{fe0e}' | '\u{fe0f}' | '\u{200d}'
+            )
+    })
+}
+
+#[must_use]
+pub fn panel_button_text(label: &str) -> El {
+    let child = text(label);
+    if has_accessible_text(label) {
+        child
+    } else {
+        child.a11y_hidden()
+    }
 }
 
 /// Panel action button supporting [`ActionTone`], optional leading glyph, and hover/press feedback.
@@ -1123,7 +1175,7 @@ pub fn panel_action_button_frame(
 
     if !icon_only {
         btn = btn.child(
-            text(label)
+            panel_button_text(label)
                 .font(scale_text_style(kit.ty.ui_compact, style.font_scale))
                 .color(ink)
                 .truncate(),

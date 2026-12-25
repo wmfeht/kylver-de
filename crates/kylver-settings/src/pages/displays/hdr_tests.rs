@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kylver_protocol::ipc::{
     HdrCommand, HdrPresetTarget, HdrSaveScope, MonitorCommand, OutputSummary, TearingPolicy,
@@ -430,9 +430,10 @@ fn keep_and_three_phase_revert_handle_errors_and_preserve_order() {
     assert!(find_output(&host.load_displays().outputs, "eDP-1").enabled);
 }
 
+#[cfg(feature = "wayland")]
 #[test]
 fn hdr_poll_throttle_ticks_strictly_at_one_hz() {
-    let t0 = Instant::now();
+    let t0 = std::time::Instant::now();
     assert!(!crate::wayland_app::should_poll_hdr_revert(false, None, t0));
     assert!(crate::wayland_app::should_poll_hdr_revert(true, None, t0));
     assert!(!crate::wayland_app::should_poll_hdr_revert(

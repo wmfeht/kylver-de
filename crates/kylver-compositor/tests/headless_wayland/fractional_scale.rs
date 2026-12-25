@@ -563,3 +563,64 @@ fn unplug_dp2(
     );
     pump_fractional_until(queue, client, both_back_on_primary);
 }
+
+#[test]
+fn headless_clock_samples_child_damage_position_and_removal() {
+    let harness = TestHarness::start_virtual(Size::new(1000, 600));
+    let (_conn, mut queue, mut client) = FractionalScaleTestClient::connect(&harness.handle);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let subcompositor = client.subcompositor.clone().expect("wl_subcompositor");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let parent = compositor.create_surface(&qh, ());
+    let xdg = wm_base.get_xdg_surface(&parent, &qh, ());
+    let _toplevel = xdg.get_toplevel(&qh, ());
+    parent.commit();
+    pump_fractional_until(&mut queue, &mut client, |c| {
+        c.pending_configure_serial.is_some()
+    });
+    xdg.ack_configure(
+        client
+            .pending_configure_serial
+            .take()
+            .expect("configure serial"),
+    );
+    let (_fd, _pool, buffer) =
+        create_buffer(client.shm.as_ref().expect("shm"), &qh, "clock", "shm");
+    parent.attach(Some(&buffer), 0, 0);
+    parent.commit();
+    queue.roundtrip(&mut client).expect("sync");
+    let id = harness.handle.window_poses().expect("window poses")[0].id;
+    let sample = || {
+        harness
+            .handle
+            .sample_window(id)
+            .expect("sample")
+            .expect("mapped")
+    };
+    let before = sample();
+    let child = compositor.create_surface(&qh, 1u32);
+    let sub = subcompositor.get_subsurface(&child, &parent, &qh, ());
+    sub.set_desync();
+    child.attach(Some(&buffer), 0, 0);
+    child.commit();
+    parent.commit();
+    queue.roundtrip(&mut client).expect("sync");
+    let mapped = sample();
+    assert!(mapped > before);
+    child.damage(0, 0, 1, 1);
+    child.commit();
+    queue.roundtrip(&mut client).expect("sync");
+    let damaged = sample();
+    assert!(damaged > mapped);
+    sub.set_position(2, 1);
+    child.commit();
+    parent.commit();
+    queue.roundtrip(&mut client).expect("sync");
+    let moved = sample();
+    assert!(moved > damaged);
+    child.attach(None, 0, 0);
+    child.commit();
+    queue.roundtrip(&mut client).expect("sync");
+    assert!(sample() > moved);
+}

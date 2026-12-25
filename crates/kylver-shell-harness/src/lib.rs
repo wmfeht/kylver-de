@@ -12,6 +12,7 @@
 pub mod action_loop;
 pub mod fixtures;
 mod host;
+pub use host::OfflinePanels;
 mod layers;
 mod scene_transitions;
 pub mod scenes;
@@ -866,42 +867,51 @@ impl HeadlessHarness {
     }
 
     fn render_software_rgba(&self) -> Result<(RgbaImage, rune::render::cpu_boot::Report)> {
-        let width = (self.viewport_size.0 * self.scale).round().max(1.0) as u32;
-        let height = (self.viewport_size.1 * self.scale).round().max(1.0) as u32;
-        let clear = {
-            let c = self.runtime.clear_color();
-            if c[3] > 0.0 { c } else { [0.0, 0.0, 0.0, 1.0] }
-        };
-
-        let scene = rune::render::cpu_boot::Scene::new(
-            &self.runtime.instances,
-            &self.runtime.text.atlas,
-            &self.runtime.images,
-            (width, height),
-            clear,
-        )
-        .fade_stops(self.runtime.fade_stops())
-        .srgb_blend(self.runtime.srgb_blend())
-        .font_smoothing(self.runtime.font_smoothing())
-        .degraded(true);
-
-        let mut bgra = vec![0u8; width as usize * height as usize * 4];
-        let mut target = rune::render::cpu_boot::Target::new(&mut bgra, width, height);
-        let report = rune::render::cpu_boot::paint(&scene, &mut target, 1)
-            .map_err(|why| anyhow!("Rune cpu_boot software rasterization failed: {why:?}"))?;
-
-        // `cpu_boot::paint` writes BGRA8; swap B and R channels for PNG RGBA8 encoding.
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
-        let canvas = RgbaImage::from_raw(width, height, bgra)
-            .context("construct RGBA image from Rune cpu_boot buffer")?;
-        Ok((canvas, report))
+        render_runtime(&self.runtime, self.viewport_size, self.scale)
     }
+}
+
+pub fn render_runtime<S: 'static>(
+    runtime: &Runtime<S>,
+    viewport_size: (f32, f32),
+    scale: f32,
+) -> Result<(RgbaImage, rune::render::cpu_boot::Report)> {
+    let width = (viewport_size.0 * scale).round().max(1.0) as u32;
+    let height = (viewport_size.1 * scale).round().max(1.0) as u32;
+    let clear = {
+        let c = runtime.clear_color();
+        if c[3] > 0.0 { c } else { [0.0, 0.0, 0.0, 1.0] }
+    };
+
+    let scene = rune::render::cpu_boot::Scene::new(
+        &runtime.instances,
+        &runtime.text.atlas,
+        &runtime.images,
+        (width, height),
+        clear,
+    )
+    .fade_stops(runtime.fade_stops())
+    .srgb_blend(runtime.srgb_blend())
+    .font_smoothing(runtime.font_smoothing())
+    .degraded(true);
+
+    let mut bgra = vec![0u8; width as usize * height as usize * 4];
+    let mut target = rune::render::cpu_boot::Target::new(&mut bgra, width, height);
+    let report = rune::render::cpu_boot::paint(&scene, &mut target, 1)
+        .map_err(|why| anyhow!("Rune cpu_boot software rasterization failed: {why:?}"))?;
+
+    // `cpu_boot::paint` writes BGRA8; swap B and R channels for PNG RGBA8 encoding.
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let canvas = RgbaImage::from_raw(width, height, bgra)
+        .context("construct RGBA image from Rune cpu_boot buffer")?;
+    Ok((canvas, report))
 }
 
 #[cfg(test)]
 mod tests {
+    mod accessibility;
     mod bar_layout;
     mod portal_picker;
     mod tray;

@@ -8,6 +8,7 @@
 
 use std::os::fd::BorrowedFd;
 
+use kylver_protocol::ipc::broker::panel::PanelTree;
 use kylver_protocol::shm_ring::{
     FrameCommitMeta, INSTANCE_BYTE_SIZE, PanelGlassSpec, RingLayout, ShmRingError, ShmRingWriter,
 };
@@ -28,11 +29,13 @@ use crate::surface::{
 mod frame;
 mod images;
 mod ime;
+mod observation;
 mod surface_state;
 
 pub(crate) use frame::trim_process_heap;
 pub use frame::{COMPACT_ATLAS_HEIGHT, COMPACT_MAX_INSTANCES};
 use images::SentImagePageState;
+pub use observation::{ControlActionDecider, ControlTarget, PanelObservation, VerifiedControl};
 use surface_state::{PanelSurface, Viewport};
 
 const _: () = assert!(std::mem::size_of::<Instance>() == INSTANCE_BYTE_SIZE);
@@ -571,6 +574,58 @@ impl<S: 'static> RunePanelComponent<S> {
 }
 
 impl<S: 'static> PanelDriver for RunePanelComponent<S> {
+    fn observe_next_frame(&mut self, wl_surface_id: u32) {
+        let allowed = self.is_visible() && !self.is_protected();
+        self.surface
+            .observation
+            .request(&mut self.runtime, wl_surface_id, allowed);
+    }
+
+    fn sanitized_a11y_tree(&self) -> Option<crate::a11y::SanitizedTree> {
+        let allowed = self.is_visible() && !self.is_protected();
+        allowed.then(|| crate::a11y::sanitize_runtime_tree(self.runtime.runtime()))
+    }
+
+    fn apply_a11y_action(
+        &mut self,
+        request: rune::rune_a11y::ActionRequest,
+        keys: &std::collections::HashMap<rune::rune_a11y::NodeId, String>,
+    ) -> bool {
+        self.is_visible()
+            && !self.is_protected()
+            && crate::a11y::dispatch_action(&mut self.runtime, request, keys)
+    }
+
+    fn panel_tree(&self, wl_surface_id: u32, frame_seq: u32) -> Option<&PanelTree> {
+        if !self.is_visible() || self.is_protected() {
+            self.surface.observation.revoke_read();
+            return None;
+        }
+        self.surface
+            .observation
+            .get(&self.runtime, wl_surface_id, frame_seq)
+    }
+
+    fn dispatch_verified_control(
+        &mut self,
+        target: ControlTarget,
+        decide: &mut ControlActionDecider<'_>,
+    ) -> Result<bool, kylver_protocol::automation::ErrorCode> {
+        if !self.is_visible() {
+            return Err(kylver_protocol::automation::ErrorCode::StaleTarget);
+        }
+        if self.is_protected() {
+            return Err(kylver_protocol::automation::ErrorCode::ProtectedSurface);
+        }
+        self.surface
+            .observation
+            .verify_and_dispatch(&mut self.runtime, target, decide)
+    }
+
+    fn revoke_observation(&mut self) {
+        self.surface.observation.revoke();
+    }
+
     fn spec(&self) -> &SurfaceSpec {
         &self.surface.spec
     }
@@ -738,7 +793,10 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
         dispatcher: &ShellDispatcher,
     ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
         let glass = self.glass_spec();
-        let meta = self.runtime.step_frame(dt, glass)?;
+        let meta = self
+            .surface
+            .observation
+            .step(&mut self.runtime, dt, glass)?;
         self.drain_actions(dispatcher);
         Ok(meta)
     }
@@ -859,6 +917,62 @@ impl ComponentPanelDriver {
 }
 
 impl PanelDriver for ComponentPanelDriver {
+    fn is_protected(&self) -> bool {
+        self.runtime.runtime().state.component.is_protected()
+    }
+
+    fn sanitized_a11y_tree(&self) -> Option<crate::a11y::SanitizedTree> {
+        let allowed = self.is_visible() && !self.is_protected();
+        allowed.then(|| crate::a11y::sanitize_runtime_tree(self.runtime.runtime()))
+    }
+
+    fn apply_a11y_action(
+        &mut self,
+        request: rune::rune_a11y::ActionRequest,
+        keys: &std::collections::HashMap<rune::rune_a11y::NodeId, String>,
+    ) -> bool {
+        self.is_visible()
+            && !self.is_protected()
+            && crate::a11y::dispatch_action(&mut self.runtime, request, keys)
+    }
+
+    fn observe_next_frame(&mut self, wl_surface_id: u32) {
+        let allowed = self.is_visible() && !self.is_protected();
+        self.surface
+            .observation
+            .request(&mut self.runtime, wl_surface_id, allowed);
+    }
+
+    fn panel_tree(&self, wl_surface_id: u32, frame_seq: u32) -> Option<&PanelTree> {
+        if !self.is_visible() || self.is_protected() {
+            self.surface.observation.revoke_read();
+            return None;
+        }
+        self.surface
+            .observation
+            .get(&self.runtime, wl_surface_id, frame_seq)
+    }
+
+    fn dispatch_verified_control(
+        &mut self,
+        target: ControlTarget,
+        decide: &mut ControlActionDecider<'_>,
+    ) -> Result<bool, kylver_protocol::automation::ErrorCode> {
+        if !self.is_visible() {
+            return Err(kylver_protocol::automation::ErrorCode::StaleTarget);
+        }
+        if self.is_protected() {
+            return Err(kylver_protocol::automation::ErrorCode::ProtectedSurface);
+        }
+        self.surface
+            .observation
+            .verify_and_dispatch(&mut self.runtime, target, decide)
+    }
+
+    fn revoke_observation(&mut self) {
+        self.surface.observation.revoke();
+    }
+
     fn spec(&self) -> &SurfaceSpec {
         &self.surface.spec
     }
@@ -930,6 +1044,17 @@ impl PanelDriver for ComponentPanelDriver {
     }
 
     fn on_pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) {
+        if button == PointerButton::Primary && self.is_visible() && self.is_protected() {
+            let picked =
+                self.runtime
+                    .runtime()
+                    .element_at_with(x, y, Pick::new().interactive(true));
+            self.runtime
+                .runtime_mut()
+                .state
+                .component
+                .protected_primary_button(picked.as_ref().and_then(|target| target.key()), pressed);
+        }
         self.runtime.pointer_button(x, y, button, pressed);
     }
 
@@ -942,6 +1067,11 @@ impl PanelDriver for ComponentPanelDriver {
     }
 
     fn on_pointer_leave(&mut self) {
+        self.runtime
+            .runtime_mut()
+            .state
+            .component
+            .protected_primary_button(None, false);
         self.runtime.pointer_leave();
     }
 
@@ -1021,7 +1151,14 @@ impl PanelDriver for ComponentPanelDriver {
         _dispatcher: &ShellDispatcher,
     ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
         let glass = self.glass_spec();
-        self.runtime.step_frame(dt, glass)
+        if self.is_protected() {
+            self.surface.observation.revoke();
+        }
+        let frame = self.surface.observation.step(&mut self.runtime, dt, glass);
+        if self.is_protected() {
+            self.surface.observation.revoke();
+        }
+        frame
     }
 
     fn glass_spec(&self) -> PanelGlassSpec {

@@ -183,6 +183,7 @@ fn stage(state: &StartMenuState, backdrop: El, panel: El) -> El {
 fn scrim(state: &StartMenuState, look: &KylverLook) -> El {
     let backdrop_color = launcher_scrim_color(look, state.config.backdrop_dim);
     el().key("startmenu-scrim")
+        .label("Dismiss launcher")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(backdrop_color)
 }
@@ -498,7 +499,7 @@ fn apply_row_selection(mut row_el: El, selected: bool, look: &KylverLook) -> El 
             .fill(selected_fill)
             .outline(1.0, -1.0, kit.c.border_focus);
     }
-    row_el
+    row_el.a11y_selected(selected)
 }
 
 const fn short_badge_label(badge: AppBadge) -> Option<&'static str> {

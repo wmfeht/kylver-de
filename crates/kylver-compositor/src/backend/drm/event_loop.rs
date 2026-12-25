@@ -47,7 +47,6 @@ use crate::{
         FrameSchedulingConfig, MultiOutputSchedulePlan, RenderScheduleDecision,
         aggregate_output_schedule,
     },
-    ipc::IpcServer,
     poll_shell_supervisor,
     shell_protocol::classify_accepted_client,
     state::INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL,
@@ -209,7 +208,10 @@ fn sync_late_latch_deadline(
 fn has_client_wait(rt: &DrmRuntime) -> bool {
     rt.state.shell.any_wants_next_frame()
         || rt.state.rune_surfaces.any_wants_next_frame()
-        || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
+        || rt
+            .ipc_server
+            .as_ref()
+            .is_some_and(|srv| srv.needs_poll(&rt.state))
 }
 
 fn has_async_background_wait(rt: &DrmRuntime, any_vblank_pending: bool) -> bool {
@@ -454,7 +456,25 @@ fn poll_ready_ipc(rt: &mut DrmRuntime, readiness: super::runtime::DrmLoopReadine
     let Some(ref mut srv) = rt.ipc_server else {
         return;
     };
-    if readiness.should_poll_ipc(srv.has_active_io()) && srv.poll(&mut rt.state) {
+    if !readiness.should_poll_ipc(srv.needs_poll(&rt.state)) {
+        return;
+    }
+    if rt.state.broker_activity {
+        #[cfg(debug_assertions)]
+        let already_presented = rt.state.broker_badge_presented();
+        // Only VBlank promotes a submitted frame to current_frame.
+        rt.state.record_broker_badge_frames(|id| {
+            rt.outputs
+                .get(&id)?
+                .active_frame(rt.session_active)?
+                .broker_badge
+        });
+        #[cfg(debug_assertions)]
+        if !already_presented && rt.state.broker_badge_presented() {
+            rt.state.record_drm_badge_presentation();
+        }
+    }
+    if srv.poll(&mut rt.state) {
         rt.mark_all_enabled_outputs_dirty();
     }
 }
@@ -633,6 +653,12 @@ fn prepare_scene_for_render(rt: &mut DrmRuntime, animating: &mut bool) -> Render
     let rune_pending = rt.state.rune_surfaces.has_pending_commits();
     let shell_pending = rt.state.shell.has_pending_commits();
     let has_crossfades = rt.scene.has_active_crossfades();
+    // One render ingests all panel commits, including those for CRTCs still waiting for a flip.
+    if rune_pending || shell_pending {
+        for slot in rt.outputs.values_mut().filter(|slot| slot.is_active()) {
+            slot.needs_redraw |= rune_pending || slot_has_panel_commit_work(slot, shell_pending);
+        }
+    }
     let scene_changed = assets_changed || rune_pending || has_crossfades;
     RenderPassFlags {
         shell_pending,
@@ -761,11 +787,9 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
     // Pace empty-damage visible (and actively captured off-workspace) Wayland client
     // `wl_surface.frame` callbacks per output at each output's native refresh rate so
     // mixed-refresh monitors and off-workspace toplevel screencasts never stall.
-    let any_vblank_still_pending = rt
-        .outputs
-        .values()
-        .any(|s| s.is_active() && s.vblank_pending);
-    if !any_vblank_still_pending {
+    // Submitted ring slots belong to PresentedFrame. Only hidden or unused commits remain here.
+    let unsubmitted_work = rt.outputs.values().any(|s| s.is_active() && s.needs_redraw);
+    if !unsubmitted_work {
         rt.state.shell.flush_frame_dones();
         rt.state.rune_surfaces.flush_frame_dones();
     }

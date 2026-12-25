@@ -74,3 +74,15 @@ fn converts_json_values_to_layout_values() {
         LayoutValue::Null
     );
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn broker_scene_window_mode_selects_exactly_one_backend() {
+    use super::{WindowKind, window_kind};
+
+    assert_eq!(window_kind("1"), Some(WindowKind::Native));
+    assert_eq!(window_kind("xwayland"), Some(WindowKind::Xwayland));
+    for value in ["", "0", "all", "1,xwayland", "XWayland", "xwayland "] {
+        assert_eq!(window_kind(value), None);
+    }
+}

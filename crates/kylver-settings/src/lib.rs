@@ -10,12 +10,15 @@ pub mod controls;
 pub mod font_picker;
 pub mod host;
 pub mod instance;
+pub mod observation;
 pub mod pages;
+mod pointer;
 pub mod schema_form;
 pub mod search;
 pub mod state;
 pub mod view;
 pub mod watcher;
+#[cfg(feature = "wayland")]
 pub mod wayland_app;
 
 /// Wayland `xdg_toplevel` `app_id` and desktop `StartupWMClass`.
@@ -48,9 +51,11 @@ pub use instance::{
     FocusRequest, SOCKET_NAME, SingleInstanceServer, default_socket_path, try_focus_existing,
     try_focus_existing_at,
 };
+pub use observation::SettingsObservation;
 pub use pages::bar::{
     ActiveBarWidgetDrag, BAR_DRAG_ACTIVATE_THRESHOLD_PX, BarDropTarget, BarWidgetDragState,
 };
+pub use pointer::{dispatch_pointer_button, reconcile_post_frame_recording};
 pub use schema_form::SchemaFormTarget;
 pub use state::{
     DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup,
@@ -59,10 +64,8 @@ pub use state::{
 };
 pub use view::view;
 pub use watcher::{ConfigChange, ConfigWatcher, classify_path};
-pub use wayland_app::{
-    MISSING_COMPOSITOR_ERROR, dispatch_pointer_button, reconcile_post_frame_recording,
-    run_wayland_settings,
-};
+#[cfg(feature = "wayland")]
+pub use wayland_app::{MISSING_COMPOSITOR_ERROR, run_wayland_settings};
 
 /// Launches the standalone GPU-free Kylver Settings window, optionally targeting a page or
 /// deep-link (`page#section[:connector]`).
@@ -70,6 +73,7 @@ pub use wayland_app::{
 /// # Errors
 /// Returns an error if connecting to the Kylver Wayland compositor fails or the event loop exits
 /// with an error.
+#[cfg(feature = "wayland")]
 pub fn run_settings(initial_target: Option<&str>) -> anyhow::Result<()> {
     let target = initial_target
         .and_then(parse_page_target)

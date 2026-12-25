@@ -165,6 +165,7 @@ impl TestConfig {
             settings_socket_path: Some(self.settings_socket_path.clone()),
             shell_ownership: ShellOwnershipMode::Disabled,
             shell_binary: None,
+            broker_binary: None,
             session_mode: false,
             allow_systemd_session: false,
             enable_autostart: false,

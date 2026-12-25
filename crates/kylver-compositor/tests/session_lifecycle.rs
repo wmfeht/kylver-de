@@ -38,7 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_compositor::{shell_protocol::resolve_shell_binary, signals::ShutdownSignalWatcher};
+use kylver_compositor::signals::ShutdownSignalWatcher;
 use kylver_protocol::{
     ipc::{CompositorSnapshot, ControlRequest, ControlResponse, send_request},
     wayland::client::kylver_shell_manager_v1::{Event as ClientManagerEvent, KylverShellManagerV1},
@@ -74,7 +74,7 @@ fn find_workspace_binary(bin_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn build_workspace_package(pkg: &str) {
+fn build_workspace_package(pkg: &str) -> PathBuf {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
@@ -92,44 +92,7 @@ fn build_workspace_package(pkg: &str) {
         status.success(),
         "cargo build -p {pkg} exited with {status}"
     );
-}
-
-fn resolve_or_build_kylver_binary() -> PathBuf {
-    KYLVER_BIN_PATH
-        .get_or_init(|| {
-            if let Some(found) = find_workspace_binary("kylver") {
-                return found;
-            }
-            build_workspace_package("kylver");
-            let built = find_workspace_binary("kylver").expect("expected built kylver binary");
-            assert!(
-                built.is_file(),
-                "expected built kylver binary at {}",
-                built.display()
-            );
-            built
-        })
-        .clone()
-}
-
-fn resolve_or_build_shell_binary() -> PathBuf {
-    SHELL_BIN_PATH
-        .get_or_init(|| {
-            let candidate = resolve_shell_binary(None);
-            if candidate.is_file() {
-                return candidate;
-            }
-            if let Some(found) = find_workspace_binary("kylver-shell") {
-                return found;
-            }
-            build_workspace_package("kylver-shell");
-            let built = resolve_shell_binary(None);
-            if built.is_file() {
-                return built;
-            }
-            find_workspace_binary("kylver-shell").expect("expected built kylver-shell binary")
-        })
-        .clone()
+    find_workspace_binary(pkg).unwrap_or_else(|| panic!("expected built {pkg} binary"))
 }
 
 /// Isolated `TempDir` environment for headless session tests (never touches host desktop state).
@@ -416,6 +379,13 @@ impl ShellV2Client {
         }
     }
 
+    fn assert_manager_version(&self) {
+        assert_eq!(
+            self.advertised_manager_version,
+            Some(KylverShellManagerV1::interface().version)
+        );
+    }
+
     fn connect(wayland_socket: &Path, bind_manager: bool) -> (Connection, EventQueue<Self>, Self) {
         let stream = UnixStream::connect(wayland_socket).expect("connect Wayland client socket");
         let conn = Connection::from_socket(stream).expect("create Wayland Connection");
@@ -508,8 +478,8 @@ fn spawn_kylver_headless(
     sockets: SessionSockets<'_>,
     extra_args: &[&str],
 ) -> ChildGuard {
-    let kylver_bin = resolve_or_build_kylver_binary();
-    let mut cmd = Command::new(&kylver_bin);
+    let kylver_bin = KYLVER_BIN_PATH.get_or_init(|| build_workspace_package("kylver"));
+    let mut cmd = Command::new(kylver_bin);
     env.apply_to(&mut cmd);
     cmd.env("NOTIFY_SOCKET", sockets.notify)
         .args(["--backend", "headless"])
@@ -565,11 +535,7 @@ fn real_logout_quit_session_exits_cleanly_removes_sockets_and_notifies_stopping(
 
     // Connect as the authenticated v2 shell client and issue `quit_session`.
     let (conn, mut queue, mut client) = ShellV2Client::connect(&wayland_sock, true);
-    assert_eq!(
-        client.advertised_manager_version,
-        Some(9),
-        "trusted shell must see kylver_shell_manager_v1 version 9"
-    );
+    client.assert_manager_version();
     let manager = client
         .manager
         .clone()
@@ -634,11 +600,7 @@ fn crash_loop_wayland_shell_helper() {
     queue
         .roundtrip(&mut state)
         .expect("helper initial Wayland registry roundtrip");
-    assert_eq!(
-        state.advertised_manager_version,
-        Some(9),
-        "CompositorOwned WAYLAND_SOCKET must advertise kylver_shell_manager_v1 v9"
-    );
+    state.assert_manager_version();
     assert!(
         state.manager.is_some(),
         "helper must bind kylver_shell_manager_v1"
@@ -1024,7 +986,7 @@ fn check_external_shell_trust(shell_bin: &Path, shell_bin_str: &str) {
 // Connection 1: binds manager and receives initial `state_snapshot` + `theme_changed`.
 fn check_first_connection(wayland_sock: &Path, control_sock: &Path) {
     let (_conn1, mut queue1, mut client1) = ShellV2Client::connect(wayland_sock, true);
-    assert_eq!(client1.advertised_manager_version, Some(9));
+    client1.assert_manager_version();
     assert!(client1.manager.is_some());
 
     poll_until(
@@ -1048,7 +1010,7 @@ fn check_first_connection(wayland_sock: &Path, control_sock: &Path) {
 // Connection 2: reconnects and receives fresh `state_snapshot` + `theme_changed`.
 fn check_reconnected_client(wayland_sock: &Path, control_sock: &Path) {
     let (_conn2, mut queue2, mut client2) = ShellV2Client::connect(wayland_sock, true);
-    assert_eq!(client2.advertised_manager_version, Some(9));
+    client2.assert_manager_version();
     assert!(client2.manager.is_some());
 
     poll_until(
@@ -1106,10 +1068,10 @@ fn check_external_protocol_reconnect() {
 
 #[test]
 fn external_systemd_so_peercred_trust_isolation_and_reconnect() {
-    let shell_bin = resolve_or_build_shell_binary();
+    let shell_bin = SHELL_BIN_PATH.get_or_init(|| build_workspace_package("kylver-shell"));
     let shell_bin_str = shell_bin.to_string_lossy().into_owned();
 
-    check_external_shell_trust(&shell_bin, &shell_bin_str);
+    check_external_shell_trust(shell_bin, &shell_bin_str);
     check_external_protocol_reconnect();
 }
 
@@ -1168,7 +1130,7 @@ fn compositor_sigterm_teardown_notifies_stopping_exits_zero_and_cleans_sockets()
 
 #[test]
 fn kylver_shell_sigterm_teardown_notifies_stopping_and_exits_zero() {
-    let shell_bin = resolve_or_build_shell_binary();
+    let shell_bin = SHELL_BIN_PATH.get_or_init(|| build_workspace_package("kylver-shell"));
     let shell_bin_str = shell_bin.to_string_lossy().into_owned();
 
     let env = IsolatedEnv::new();
@@ -1188,7 +1150,7 @@ fn kylver_shell_sigterm_teardown_notifies_stopping_and_exits_zero() {
     );
     comp_notify.wait_for_containing("READY=1", POLL_TIMEOUT);
 
-    let mut shell_cmd = Command::new(&shell_bin);
+    let mut shell_cmd = Command::new(shell_bin);
     env.apply_to(&mut shell_cmd);
     shell_cmd
         .env("WAYLAND_DISPLAY", wayland_name)

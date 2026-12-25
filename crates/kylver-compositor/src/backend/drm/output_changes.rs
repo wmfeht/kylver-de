@@ -308,6 +308,7 @@ fn apply_slot_disable(
         crtc = ?slot.crtc,
         "disabled DRM output slot"
     );
+    rt.state.clear_output_vblank(update.target_id);
     outcome
 }
 

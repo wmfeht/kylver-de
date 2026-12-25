@@ -110,6 +110,9 @@ pub(super) enum PresentedBuffer {
 /// `FB_DAMAGE_CLIPS` property blob ownership (destroyed automatically on [`Drop`]), and drained
 /// `wp_presentation_feedback` callbacks.
 pub(super) struct PresentedFrame {
+    pub(super) broker_badge: Option<std::num::NonZeroU64>,
+    pub(super) contents: crate::presentation::FrameContents,
+    pub(super) receipts: super::receipts::FrameReceipts,
     pub(super) buffer: PresentedBuffer,
     pub(super) feedbacks: PendingPresentationFeedbacks,
     _damage_clips: Option<PlaneDamageClips>,
@@ -119,23 +122,31 @@ impl PresentedFrame {
     pub(super) const fn new(
         buffer: PresentedBuffer,
         feedbacks: PendingPresentationFeedbacks,
+        contents: crate::presentation::FrameContents,
+        receipts: super::receipts::FrameReceipts,
     ) -> Self {
         Self {
             buffer,
             feedbacks,
+            contents,
+            receipts,
             _damage_clips: None,
+            broker_badge: None,
         }
     }
 
-    pub(super) const fn new_with_damage_clips(
+    pub(super) fn composited(
         buffer: PresentedBuffer,
         feedbacks: PendingPresentationFeedbacks,
+        contents: crate::presentation::FrameContents,
+        receipts: super::receipts::FrameReceipts,
         damage_clips: Option<PlaneDamageClips>,
+        broker_badge: Option<std::num::NonZeroU64>,
     ) -> Self {
         Self {
-            buffer,
-            feedbacks,
             _damage_clips: damage_clips,
+            broker_badge,
+            ..Self::new(buffer, feedbacks, contents, receipts)
         }
     }
 
@@ -321,6 +332,7 @@ pub(super) struct DrmOutputSlot {
     pub(super) cpu_fallback: ScanoutCpuFallback,
     pub(super) backdrop_blur: BackdropBlurPipeline,
     pub(super) damage_tracker: OutputDamageTracker,
+    pub(super) rendered: crate::presentation::FrameContents,
     pub(super) current_frame: Option<PresentedFrame>,
     pub(super) pending_frame: Option<PresentedFrame>,
     pub(super) last_vblank: Option<LastVBlankSample>,
@@ -377,6 +389,26 @@ pub(super) fn has_calibration_shader_override(
 }
 
 impl DrmOutputSlot {
+    pub(super) fn active_frame(&self, session_active: bool) -> Option<&PresentedFrame> {
+        if !session_active || !self.is_active() || !self.surface_is_active() {
+            return None;
+        }
+        self.current_frame.as_ref()
+    }
+
+    pub(super) fn take_receipts(&self, rt: &mut DrmRuntime) -> super::receipts::FrameReceipts {
+        super::receipts::FrameReceipts::collect(
+            &mut rt.state,
+            &self.rendered,
+            self.mirror_of,
+            |source| {
+                rt.outputs
+                    .get(&source)
+                    .is_some_and(DrmOutputSlot::is_active)
+            },
+        )
+    }
+
     /// Returns `true` when this output slot is both logically enabled and powered on (not sleeping
     /// in DPMS off).
     pub(super) const fn is_active(&self) -> bool {

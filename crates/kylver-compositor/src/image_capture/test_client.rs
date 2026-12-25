@@ -212,7 +212,7 @@ impl HandleEvent<wl_registry::WlRegistry> for CaptureTestClient {
                     self.copy_mgr = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "kylver_shell_manager_v1" => {
-                    self.shell_mgr = Some(registry.bind(name, version.min(4), qh, ()));
+                    self.shell_mgr = Some(registry.bind(name, version.min(10), qh, ()));
                 }
                 "ext_session_lock_manager_v1" => {
                     self.session_lock_mgr = Some(registry.bind(name, version.min(1), qh, ()));

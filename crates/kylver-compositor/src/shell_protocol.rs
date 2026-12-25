@@ -68,7 +68,7 @@ pub struct ShellProtocolState {
     manager_connect_seq: u64,
     panels: BTreeMap<PanelId, ShellPanelRecord>,
     removed_panel_ids: Vec<PanelId>,
-    pending_frame_dones: Vec<(PanelId, u32, u32)>,
+    pub(crate) pending_frame_dones: Vec<(PanelId, u32, u32)>,
     completed_replies: Vec<ShellCommandReply>,
     last_snapshot_json: Option<String>,
     last_keybinds_json: Option<String>,
@@ -119,6 +119,20 @@ impl ShellProtocolState {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.managers.iter().any(|(_, mgr)| mgr.is_alive())
+    }
+
+    fn sole_live_manager(&self) -> Option<&(ClientId, KylverShellManagerV1)> {
+        let mut live = self
+            .managers
+            .iter()
+            .filter(|(_, manager)| manager.is_alive());
+        let manager = live.next()?;
+        live.next().is_none().then_some(manager)
+    }
+
+    pub(crate) fn supports_protection(&self) -> bool {
+        self.sole_live_manager()
+            .is_some_and(|(_, manager)| manager.version() >= 10)
     }
 
     #[must_use]
@@ -176,11 +190,18 @@ impl ShellProtocolState {
         self.panels.get_mut(&id)
     }
 
-    /// Returns summaries of all registered panels in deterministic ID order.
+    pub(crate) fn protected_visible(&self) -> bool {
+        self.panels
+            .values()
+            .any(|panel| panel.visible && panel.protection.blocked())
+    }
+
+    /// Returns summaries of public panels in deterministic ID order.
     #[must_use]
     pub fn panel_summaries(&self) -> Vec<PanelSummary> {
         self.panels
             .values()
+            .filter(|panel| !panel.protection.blocked())
             .map(ShellPanelRecord::to_summary)
             .collect()
     }
@@ -261,13 +282,19 @@ impl ShellProtocolState {
 // pass the command, output configuration or identity as a single value.
 impl ShellProtocolState {
     /// Sends `shell_command(seq, target, action, args_json)` to all live shell managers.
-    pub fn send_shell_command(&mut self, seq: u32, target: &str, action: &str, args_json: &str) {
+    pub fn send_shell_command(
+        &mut self,
+        seq: u32,
+        target: &str,
+        action: &str,
+        args_json: &str,
+    ) -> Result<(), &'static str> {
         self.broadcast_command(events::ShellCommand {
             seq,
             target,
             action,
             args_json,
-        });
+        })
     }
 
     /// Sends a fire-and-forget hardware or shell-modal command (`seq = 0`) to all live shell
@@ -276,7 +303,9 @@ impl ShellProtocolState {
     /// Using `seq = 0` instructs `kylver-shell` to execute the action natively without emitting a
     /// `shell_reply` round-trip.
     pub fn send_hardware_command(&mut self, target: &str, action: &str, args_json: &str) {
-        self.send_shell_command(0, target, action, args_json);
+        if let Err(error) = self.send_shell_command(0, target, action, args_json) {
+            tracing::debug!(error, "shell hardware command not sent");
+        }
     }
 
     /// Sends updated `configure(width, height, scale_120, output_name)` events to all panels
@@ -436,7 +465,7 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
     ) {
         match request {
             kylver_shell_manager_v1::Request::Destroy => manager::disconnect(state, resource),
-            command => manager::request(state, client, command, data_init),
+            command => manager::request(state, client, resource, command, data_init),
         }
     }
 

@@ -387,11 +387,14 @@ impl ShellComponent for LuauPanelSurface {
         .max_h(layout.available_outer_height)
         .on_background_press(|_host: &mut ComponentHost| {});
 
-        let backdrop = el().key("luau-panel-backdrop").w_full().h_full().on_press(
-            |host: &mut ComponentHost| {
+        let backdrop = el()
+            .key("luau-panel-backdrop")
+            .label("Dismiss panel")
+            .w_full()
+            .h_full()
+            .on_press(|host: &mut ComponentHost| {
                 host.dispatch(ShellAction::DismissPopout);
-            },
-        );
+            });
 
         let position = rune::col()
             .key(format!("luau-panel-pos:{owner_id}"))

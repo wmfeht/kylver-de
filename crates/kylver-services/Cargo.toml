@@ -22,7 +22,7 @@ kylver-protocol = { workspace = true, features = ["client"] }
 kylver-tokens.workspace = true
 libc.workspace = true
 notify.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["event"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

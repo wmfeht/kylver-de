@@ -10,28 +10,49 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["wayland"]
+private-qa = ["wayland", "rune/cpu-boot", "dep:rustix"]
+wayland = [
+    "dep:anyhow",
+    "dep:calloop-wayland-source",
+    "dep:clap",
+    "dep:tracing-subscriber",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:xkbcommon",
+    "kylver-protocol/client",
+    "rune/accessibility",
+]
+
+[[bin]]
+name = "kylver-settings"
+path = "src/main.rs"
+required-features = ["wayland"]
+
 [dependencies]
-anyhow.workspace = true
+anyhow = { workspace = true, optional = true }
 calloop.workspace = true
-calloop-wayland-source.workspace = true
-clap.workspace = true
+calloop-wayland-source = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
 kylver-kit.workspace = true
 kylver-luau.workspace = true
-kylver-protocol = { workspace = true, features = ["client"] }
+kylver-protocol.workspace = true
 kylver-services.workspace = true
 kylver-shell-core.workspace = true
 kylver-tokens.workspace = true
 notify.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
+rustix = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
-wayland-client.workspace = true
-wayland-protocols.workspace = true
-xkbcommon.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+wayland-client = { workspace = true, optional = true }
+wayland-protocols = { workspace = true, optional = true }
+xkbcommon = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

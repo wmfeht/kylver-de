@@ -223,9 +223,18 @@ impl KylverState {
         self.sync_all_window_output_memberships();
     }
 
+    fn move_pointer_across_outputs(&mut self, next: Point<f64, Logical>) {
+        self.pointer_location = next;
+        // Hovering across outputs to reach STOP would revoke the inspected frame before the click.
+        #[cfg(debug_assertions)]
+        if self.broker_badge.inspection {
+            return;
+        }
+        self.sync_pointer_output_focus(next);
+    }
+
     fn deliver_unconstrained_pointer_motion(&mut self, spec: UnconstrainedMotionSpec<'_>) {
-        self.pointer_location = spec.next;
-        self.sync_pointer_output_focus(spec.next);
+        self.move_pointer_across_outputs(spec.next);
         self.sync_image_copy_cursors();
         let serial = SERIAL_COUNTER.next_serial();
         let under_hit = self.surface_under_pointer_with_window();

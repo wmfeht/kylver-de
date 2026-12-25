@@ -19,6 +19,7 @@ pub use kylver_tokens::{WallpaperFit, WallpaperMode, WorkspaceSwitchingMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod broker;
 mod hdr;
 mod listener;
 mod rules;
@@ -1776,6 +1777,18 @@ pub struct WindowSummary {
     /// Current logical on-screen bounds `[x, y, width, height]` in output coordinates.
     #[serde(default)]
     pub geometry: [i32; 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_bounds_logical: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_bounds_logical: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoration_insets: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_bounds_logical: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal_parent: Option<u64>,
+    #[serde(default)]
+    pub settling: bool,
     /// Whether this window currently resides in the hidden Window Stash.
     #[serde(default)]
     pub stashed: bool,
@@ -1935,6 +1948,10 @@ pub struct OutputSummary {
     /// Remaining seconds on a pending compositor-authoritative HDR revert timer, if active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr_revert_remaining_secs: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_zones: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usable_bounds_logical: Option<[i32; 4]>,
 }
 
 impl Default for OutputSummary {
@@ -1979,6 +1996,8 @@ impl Default for OutputSummary {
             effective_peak_nits: 0,
             output_bpc: 0,
             hdr_revert_remaining_secs: None,
+            exclusive_zones: None,
+            usable_bounds_logical: None,
         }
     }
 }
@@ -2208,10 +2227,31 @@ pub struct KeybindSummary {
     pub layout: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SceneTarget {
+    Window { window_id: u64 },
+    Panel { panel_id: String },
+    Overview,
+    Protected,
+}
+
 /// Live compositor state snapshot shared over `kylver_shell_v1.state_snapshot` and
 /// `kylverctl status`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompositorSnapshot {
+    #[serde(default)]
+    pub structural_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard_owner: Option<SceneTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_target: Option<SceneTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_modal: Option<SceneTarget>,
+    #[serde(default)]
+    pub settling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_outcome_strength: Option<crate::automation::OutcomeStrength>,
     /// Active Wayland display socket name (e.g. `"wayland-1"`).
     #[serde(default)]
     pub wayland_display: String,
@@ -2373,6 +2413,12 @@ impl ActivitySnapshot {
 impl Default for CompositorSnapshot {
     fn default() -> Self {
         Self {
+            structural_revision: 0,
+            keyboard_owner: None,
+            pointer_target: None,
+            blocking_modal: None,
+            settling: false,
+            max_outcome_strength: None,
             wayland_display: String::new(),
             xwayland_display: None,
             available_layouts: Vec::new(),

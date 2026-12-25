@@ -24,6 +24,7 @@ use super::{PanelGeometry, ShellPanelRecord, panel_layer_name, panel_role_name};
 use crate::state::KylverState;
 
 pub(super) struct NewPanel {
+    pub legacy_modal: bool,
     pub numeric_id: PanelId,
     pub panel_resource: KylverShellPanelV1,
     pub surface: WlSurface,
@@ -90,6 +91,7 @@ fn place(state: &KylverState, surface: &WlSurface, output: Option<&WlOutput>) ->
 
 pub(super) fn create_panel(state: &mut KylverState, client: &Client, panel: NewPanel) {
     let NewPanel {
+        legacy_modal,
         numeric_id,
         panel_resource,
         surface,
@@ -128,6 +130,9 @@ pub(super) fn create_panel(state: &mut KylverState, client: &Client, panel: NewP
         exclusive_size: 0,
         keyboard_interactivity: KeyboardInteractivity::None,
         visible: false,
+        #[cfg(debug_assertions)]
+        inspection_epoch: 0,
+        protection: super::panels::Protection::initial(legacy_modal),
         ring_layout: None,
         ring_fd: None,
         pending_ring: None,
@@ -138,6 +143,7 @@ pub(super) fn create_panel(state: &mut KylverState, client: &Client, panel: NewP
         last_frame_seq: None,
     };
     state.shell.insert_panel(record);
+    state.bump_structure();
 
     info!(
         panel = %numeric_id,

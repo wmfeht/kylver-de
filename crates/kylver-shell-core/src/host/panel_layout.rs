@@ -120,7 +120,7 @@ impl<T: HostTransport> HostRuntime<T> {
             }
         }
 
-        let visible = panel.driver.is_visible();
+        let visible = panel.driver.is_visible() && panel.sync_protection(false);
         let kb_mode = if visible {
             guard_panel_call(&panel.panel_id, "keyboard_mode", || {
                 panel.driver.keyboard_mode()

@@ -162,3 +162,182 @@ fn nested_scene_cursor_generation_sync_reloads_on_input_config_change() {
     );
     assert!(!scene.sync_cursor_generation(&state));
 }
+
+#[test]
+fn broker_badge_requires_a_visible_nested_surface_matching_the_output() {
+    let (_display, mut state) = create_test_state(Size::new(800, 600));
+    let spec = build_nested_output_render_spec(&state, (800, 600));
+    let resized = build_nested_output_render_spec(&state, (800, 700));
+    state.set_broker_activity(true);
+    let badge = state.broker_badge_epoch();
+    for (target, visible, expected) in [
+        (&spec, true, true),
+        (&spec, false, false),
+        (&resized, true, false),
+        (&spec, true, true),
+    ] {
+        render::record_badge_on_present(&mut state, target, badge, visible);
+        assert_eq!(state.broker_badge_presented(), expected);
+    }
+    render::record_badge_on_present(&mut state, &spec, None, true);
+    assert!(!state.broker_badge_presented());
+}
+
+#[test]
+fn broker_badge_loses_its_receipt_without_redrawing_when_occluded() {
+    let (_display, mut state) = create_test_state(Size::new(800, 600));
+    let mut input = TestInput::default();
+    let mut adapter = NestedInputAdapter::new(800, 600, false);
+    let mut occlusion = |hidden| {
+        adapter
+            .translate_window_event(&winit::event::WindowEvent::Occluded(hidden), 0)
+            .expect("visibility event")
+    };
+    let spec = build_nested_output_render_spec(&state, (800, 600));
+    state.set_broker_activity(true);
+    let badge = state.broker_badge_epoch();
+    render::record_badge_on_present(&mut state, &spec, badge, true);
+    assert!(state.broker_badge_presented());
+
+    input.apply(&mut state, occlusion(true));
+    assert!(!state.broker_badge_presented());
+    assert!(state.broker_badge_epoch().is_none());
+    render::record_badge_on_present(&mut state, &spec, badge, true);
+    assert!(!state.broker_badge_presented());
+
+    input.apply(&mut state, occlusion(false));
+    render::record_badge_on_present(&mut state, &spec, badge, true);
+    assert!(!state.broker_badge_presented());
+    let fresh = state.broker_badge_epoch();
+    render::record_badge_on_present(&mut state, &spec, fresh, true);
+    assert!(state.broker_badge_presented());
+}
+
+#[test]
+fn broker_badge_rejects_a_matching_tiny_nested_surface() {
+    let (_display, mut state) = create_test_state(Size::new(800, 600));
+    let mut input = TestInput::default();
+    input.apply(
+        &mut state,
+        NestedEvent::Resized {
+            width: 0,
+            height: 0,
+        },
+    );
+    let spec = build_nested_output_render_spec(&state, (1, 1));
+    state.set_broker_activity(true);
+    let badge = state.broker_badge_epoch();
+    assert!(badge.is_some());
+    render::record_badge_on_present(&mut state, &spec, badge, true);
+    assert!(!state.broker_badge_presented());
+}
+
+#[test]
+fn nested_presentation_evidence_correlates_frame_id_and_rejects_presented() {
+    use crate::presentation::{
+        CorrelationError, EvidenceTarget, FrameContents, OutcomeStrengthRejection,
+    };
+    use kylver_gpu::PanelId;
+    use kylver_protocol::automation::{ErrorCode, OutcomeStrength};
+
+    let (_display, mut state) = create_test_state(Size::new(800, 600));
+    state.max_outcome_strength = Some(OutcomeStrength::Composited);
+    let output_id = state.core.focused_output();
+
+    let mut contents = FrameContents::default();
+    contents.record_panel_seq(PanelId(4), 2);
+    contents.record_window_commit(WindowId(77), 12);
+
+    let ev = state.record_nested_presentation(output_id, contents);
+    let presented_rejection = OutcomeStrengthRejection {
+        code: ErrorCode::Unsupported,
+        requested: OutcomeStrength::Presented,
+        max_outcome_strength: OutcomeStrength::Composited,
+    };
+    assert_eq!(
+        (
+            ev.composited_frame_id(),
+            ev.strength,
+            state.validate_outcome_strength(OutcomeStrength::Composited),
+            state.validate_outcome_strength(OutcomeStrength::Presented),
+        ),
+        (
+            Some(1),
+            OutcomeStrength::Composited,
+            Ok(()),
+            Err(presented_rejection),
+        )
+    );
+    assert_eq!(
+        (
+            state.validate_pixel_evidence(OutcomeStrength::Composited),
+            state.validate_pixel_evidence(OutcomeStrength::Presented),
+        ),
+        (Ok(()), Err(presented_rejection))
+    );
+
+    let tracker = state.presentation_evidence();
+    let panel_target = EvidenceTarget::panel(output_id, PanelId(4), 2);
+    assert!(
+        tracker
+            .correlate_nested_frame(state.max_outcome_strength, 1, panel_target)
+            .is_ok()
+    );
+    assert!(
+        tracker
+            .correlate_nested_frame(
+                state.max_outcome_strength,
+                1,
+                EvidenceTarget::window(output_id, WindowId(77), 12),
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        tracker.correlate_latest(
+            state.max_outcome_strength,
+            OutcomeStrength::Presented,
+            panel_target,
+        ),
+        Err(CorrelationError::StrengthUnsupported(presented_rejection))
+    );
+}
+
+#[test]
+fn failed_or_gpu_lost_nested_render_records_no_presentation_evidence() {
+    use crate::presentation::FrameContents;
+    use kylver_gpu::PanelId;
+
+    let (_display, mut state) = create_test_state(Size::new(800, 600));
+    let output_id = state.core.focused_output();
+    let mut contents = FrameContents::default();
+    contents.record_panel_seq(PanelId(4), 1);
+
+    let err_cases = [
+        (GpuError::DeviceLost, false, render::FrameResult::GpuLost),
+        (
+            GpuError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            },
+            true,
+            render::FrameResult::GpuLost,
+        ),
+        (
+            GpuError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            },
+            false,
+            render::FrameResult::Offscreen,
+        ),
+    ];
+    for (err, gpu_lost, expected) in err_cases {
+        let outcome = render::finalize_nested_render_result(Err::<(), _>(err), gpu_lost, |()| {
+            let _ = state.record_nested_presentation(output_id, contents.clone());
+            render::FrameResult::PresentedScene(Duration::ZERO)
+        });
+        assert_eq!(outcome, expected);
+    }
+    assert!(state.presentation_evidence().latest(output_id).is_none());
+    assert!(state.last_output_frame(output_id).is_none());
+}

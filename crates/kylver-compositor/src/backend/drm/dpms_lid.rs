@@ -546,6 +546,7 @@ fn finalize_powered_off_slots(
         if let Some(capable) = rt.outputs.get(&output_id).map(|s| s.vrr.is_capable()) {
             let _ = rt.state.set_output_vrr_state(output_id, capable, false);
         }
+        rt.state.clear_output_vblank(output_id);
         if rt.state.set_output_powered_for_lock(output_id, false) {
             confirmed_lock = true;
         }
@@ -555,9 +556,9 @@ fn finalize_powered_off_slots(
     }
     flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
     rt.overlay_fb_cache.clear();
-    rt.state.shell.flush_frame_dones();
-    rt.state.rune_surfaces.flush_frame_dones();
     if !rt.outputs.values().any(DrmOutputSlot::is_active) {
+        rt.state.shell.flush_frame_dones();
+        rt.state.rune_surfaces.flush_frame_dones();
         signal_all_surface_explicit_sync_points(&rt.state);
         rt.state.ack_headless_shell_frames();
     }

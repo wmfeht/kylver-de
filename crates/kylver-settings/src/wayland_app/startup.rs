@@ -70,6 +70,7 @@ pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
     let loop_handle = event_loop.handle();
     let loop_signal = event_loop.get_signal();
 
+    let a11y = create_a11y_channel(&loop_handle)?;
     register_sources(
         &loop_handle,
         WaylandSource::new(conn.clone(), event_queue),
@@ -83,6 +84,7 @@ pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
         xdg_surface,
         rune_surface,
         runtime,
+        a11y,
         logical_width: initial_w,
         logical_height: initial_h,
         scale: 1.0,
@@ -101,26 +103,40 @@ pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
     // Process any events captured during initial roundtrip, render the opening frame, and arm
     // the adaptive hardware-polling timer only if the opening page requires it.
     data.dispatch_and_render();
+    #[cfg(all(feature = "private-qa", debug_assertions))]
+    if let Some(frames) = &data.wayland.pixels {
+        frames.check()?;
+    }
     event_loop
         .run(None, &mut data, LoopData::dispatch_and_render)
         .context("kylver-settings calloop event loop failed")?;
 
-    shutdown_window(data, xdg_toplevel);
+    shutdown_window(data, xdg_toplevel)?;
     Ok(())
 }
 
-fn shutdown_window(data: LoopData, xdg_toplevel: xdg_toplevel::XdgToplevel) {
+fn shutdown_window(mut data: LoopData, xdg_toplevel: xdg_toplevel::XdgToplevel) -> Result<()> {
     let mut runtime = data.runtime;
     let _ = runtime.update_state(|state, _| {
         state.notify_calibration_window_closed();
         false
     });
+    data.runtime = runtime;
     // Cleanly tear down protocol proxies in reverse dependency order.
+    teardown_window(data, xdg_toplevel)
+}
+
+fn teardown_window(data: LoopData, xdg_toplevel: xdg_toplevel::XdgToplevel) -> Result<()> {
     data.rune_surface.destroy();
     xdg_toplevel.destroy();
     data.xdg_surface.destroy();
     data.wl_surface.destroy();
     let _ = data.conn.flush();
+    #[cfg(all(feature = "private-qa", debug_assertions))]
+    if let Some(frames) = &data.wayland.pixels {
+        frames.check()?;
+    }
+    Ok(())
 }
 
 fn discover_globals(
@@ -265,6 +281,22 @@ fn register_channel<T: 'static>(
         })
         .map_err(|err| anyhow::anyhow!("failed to insert {name} channel: {err}"))?;
     Ok(())
+}
+
+fn create_a11y_channel(
+    loop_handle: &LoopHandle<'static, LoopData>,
+) -> Result<super::accessibility::NativeAccessibility> {
+    if !super::accessibility::native_a11y_enabled() {
+        return Ok(super::accessibility::NativeAccessibility::disabled());
+    }
+    let (a11y_tx, a11y_rx) = channel::channel::<()>();
+    let wake = Arc::new(move || {
+        let _ = a11y_tx.send(());
+    });
+    register_channel(loop_handle, a11y_rx, "accessibility", |data, ()| {
+        data.poll_and_render();
+    })?;
+    Ok(super::accessibility::NativeAccessibility::new(wake))
 }
 
 fn register_sources(

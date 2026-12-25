@@ -169,10 +169,10 @@ ssh -p 2222 kylver@127.0.0.1 /tmp/smoke-test-guest.sh --require-session
 
 `smoke-test-guest.sh` validates:
 - `pacman -Q kylver-de` and `pacman -Qk kylver-de` (zero missing files).
-- All 5 binaries (`kylver`, `kylver-portal`, `kylver-shell`, `kylver-settings`,
+- All 6 binaries (`kylver`, `kylver-broker`, `kylver-portal`, `kylver-shell`, `kylver-settings`,
   `kylverctl`) in `/usr/bin`, on `$PATH`, and clean under `ldd`.
 - `/etc/pam.d/kylver-lock`, Wayland session `.desktop`, portal descriptors,
-  all 3 D-Bus service files (`[D-BUS Service]`), all 4 systemd user units
+  all 3 D-Bus service files (`[D-BUS Service]`), all 5 systemd user units
   (`systemd-analyze verify`), `emojis.json`, `input.toml`, and `>= 22` bundled
   Luau extensions.
 - `kylver --version`, `kylverctl --help`, and (when active or `--require-session`)

@@ -349,6 +349,13 @@ pub(super) fn reapply_drm_keyboard_leds_on_resume(rt: &mut DrmRuntime) {
 }
 
 pub(super) fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>) {
+    if let Some(ipc) = &mut rt.ipc_server {
+        let stopped = ipc.intercept_broker_stop(&rt.state, &event);
+        ipc.flush_broker_releases(&mut rt.state);
+        if stopped {
+            return;
+        }
+    }
     let Some(event) = intercept_device_hotplug_event(rt, event) else {
         return;
     };
@@ -506,10 +513,14 @@ fn execute_drm_power_key_action(
         DrmPowerKeyAction::ShowPowerMenu => {
             if !rt.state.core.is_locked() && rt.state.shell.is_connected() {
                 let seq = rt.state.shell.next_command_seq();
-                rt.state
+                if rt
+                    .state
                     .shell
-                    .send_shell_command(seq, "kylver.power", "toggle", "[]");
-                rt.mark_all_enabled_outputs_dirty();
+                    .send_shell_command(seq, "kylver.power", "toggle", "[]")
+                    .is_ok()
+                {
+                    rt.mark_all_enabled_outputs_dirty();
+                }
             }
         }
     }

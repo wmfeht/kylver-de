@@ -503,3 +503,30 @@ fn dead_shell_panel_with_pending_commit_does_not_mark_atlas_resync_needed() {
     );
     assert_eq!(alive_client.gpu_resets, 0);
 }
+
+#[test]
+fn protected_panel_requires_new_safe_frame_and_successful_submit() {
+    use crate::shell_protocol::panels::Protection;
+    let mut policy = Protection::initial(true);
+    assert!(policy.blocked());
+    policy.request(false);
+    policy.encoded();
+    policy.finish(true);
+    assert!(policy.blocked());
+    policy.commit(false);
+    policy.encoded();
+    policy.finish(false);
+    assert!(policy.blocked());
+    policy.finish(true);
+    assert!(policy.blocked());
+    policy.commit(false);
+    policy.request(true);
+    policy.encoded();
+    policy.finish(true);
+    assert!(policy.blocked());
+    policy.request(false);
+    policy.commit(false);
+    policy.encoded();
+    policy.finish(true);
+    assert!(!policy.blocked());
+}

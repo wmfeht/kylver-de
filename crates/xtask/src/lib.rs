@@ -52,6 +52,7 @@ use crate::runner::{BuildRunner, CargoBuildRunner, ProcessSystemctlRunner, Syste
 /// Workspace binaries installed by `xtask`.
 pub const BINARIES: &[&str] = &[
     "kylver",
+    "kylver-broker",
     "kylver-portal",
     "kylver-shell",
     "kylver-settings",
@@ -88,6 +89,11 @@ pub const SYSTEMD_UNITS: &[(&str, &str, bool)] = &[
     ),
     ("systemd/kylver.service", "kylver.service", true),
     ("systemd/kylver-shell.service", "kylver-shell.service", true),
+    (
+        "systemd/kylver-broker.service",
+        "kylver-broker.service",
+        false,
+    ),
     (
         "systemd/xdg-desktop-portal-kylver.service",
         "xdg-desktop-portal-kylver.service",

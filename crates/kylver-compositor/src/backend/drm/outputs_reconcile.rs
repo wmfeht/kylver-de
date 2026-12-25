@@ -454,6 +454,7 @@ fn assemble_drm_output_slot(
         cpu_fallback: ScanoutCpuFallback::new(),
         backdrop_blur: BackdropBlurPipeline::new(),
         damage_tracker: OutputDamageTracker::new(),
+        rendered: Default::default(),
         current_frame: None,
         pending_frame: None,
         last_vblank: None,

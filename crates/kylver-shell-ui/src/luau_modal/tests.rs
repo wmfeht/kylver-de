@@ -1114,3 +1114,559 @@ fn luau_modal_escape_retries_briefly_contended_extension_manager() {
         "expected Lua on_key to invoke compositor_call once"
     );
 }
+
+#[test]
+fn protected_modal_covers_security_prompts_and_leaves_picker_public() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mgr = theme_picker(&tmp, "Select a preset");
+    let spec = mgr.modal_spec("test.picker").expect("modal spec");
+    let active = ActiveModalState::new();
+    let surface = LuauModalSurface::new(
+        Arc::new(Mutex::new(mgr)),
+        active.clone(),
+        ShellDispatcher::noop(),
+    );
+    for id in [
+        "kylver.polkit",
+        "kylver.portal-picker",
+        "kylver.agent-consent",
+        "test.picker",
+    ] {
+        active.set(ActiveModal {
+            ext_id: id.to_owned(),
+            args: json!({}),
+            monitor: None,
+            spec: spec.clone(),
+        });
+        assert_eq!(surface.is_protected(), id != "test.picker");
+    }
+}
+
+fn consent_driver(active: &ActiveModalState) -> ComponentPanelDriver {
+    let tmp = TempDir::new().expect("tempdir");
+    let dispatcher = ShellDispatcher::noop();
+    let surface = LuauModalSurface::new(
+        Arc::new(Mutex::new(load_modals(&tmp))),
+        active.clone(),
+        dispatcher.clone(),
+    );
+    let ctx = SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        ServiceHub::offline().snapshot_arc(),
+        None,
+        (800.0, 600.0),
+        1.0,
+        true,
+    );
+    let mut driver =
+        ComponentPanelDriver::new(Box::new(surface), ctx, dispatcher.clone()).expect("driver");
+    driver.set_visible(true);
+    driver
+        .step_frame(0.0, &dispatcher)
+        .expect("frame")
+        .expect("commit");
+    assert!(driver.is_protected());
+    driver
+}
+
+#[test]
+fn agent_consent_defaults_to_deny_and_retires_stale_callbacks() {
+    let active = ActiveModalState::new();
+    for key in [Key::Enter, Key::Escape] {
+        let (prompt, mut decision) =
+            kylver_services::ConsentPrompt::channel("/usr/bin/test (PID 100)".into());
+        let id = prompt.id();
+        assert!(active.open_agent_consent(prompt));
+        let mut driver = consent_driver(&active);
+        driver.on_keyboard_enter();
+        assert!(driver.on_key(KeyEvent::from(key), true, false, &ShellDispatcher::noop()));
+        driver
+            .step_frame(1. / 60., &ShellDispatcher::noop())
+            .expect("key frame");
+        assert_eq!(decision.try_recv(), Ok(false));
+        assert!(!active.is_open());
+        assert!(!active.answer_agent_consent(id, true));
+    }
+}
+
+#[test]
+fn agent_consent_allows_only_a_direct_pointer_click_on_the_current_button() {
+    let active = ActiveModalState::new();
+    let (prompt, mut decision) =
+        kylver_services::ConsentPrompt::channel("/usr/bin/test (PID 100)".into());
+    assert!(active.open_agent_consent(prompt));
+    let mut driver = consent_driver(&active);
+    assert!(
+        driver
+            .on_command("allow", &[], &ShellDispatcher::noop())
+            .is_err()
+    );
+    let button = driver
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|e| e.accessible_name.as_deref() == Some("Allow once") && e.role == "button")
+        .expect("Allow once");
+    let key = button.key.expect("key");
+    let _ = driver.cpu_runtime_mut().runtime_mut().accessibility_action(
+        &key,
+        rune::rune_a11y::Action::Click,
+        None,
+    );
+    driver
+        .step_frame(1. / 60., &ShellDispatcher::noop())
+        .expect("accessibility frame");
+    assert!(decision.try_recv().is_err());
+    assert!(active.is_open());
+    let [x, y, w, h] = button.visible;
+    assert!(w > 0.0 && h > 0.0);
+    let (x, y) = (x + w * 0.5, y + h * 0.5);
+    driver.on_pointer_move(x, y);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, true);
+    driver.on_pointer_button(1.0, 1.0, rune::PointerButton::Primary, false);
+    assert!(active.is_open());
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, true);
+    driver.on_pointer_leave();
+    driver.on_pointer_move(x, y);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+    assert!(active.is_open());
+    assert!(decision.try_recv().is_err());
+    for pressed in [true, false] {
+        driver.on_pointer_button(x, y, rune::PointerButton::Primary, pressed);
+    }
+    driver
+        .step_frame(1. / 60., &ShellDispatcher::noop())
+        .expect("click frame");
+    assert_eq!(decision.try_recv(), Ok(true));
+    assert!(!active.is_open());
+}
+
+#[test]
+fn agent_consent_denies_hidden_and_replaced_prompts() {
+    let active = ActiveModalState::new();
+    let (first, mut dropped) = kylver_services::ConsentPrompt::channel("first".into());
+    let id = first.id();
+    assert!(active.open_agent_consent(first));
+    let (second, _) = kylver_services::ConsentPrompt::channel("second".into());
+    assert!(!active.open_agent_consent(second));
+    let mut driver = consent_driver(&active);
+    driver.set_visible(false);
+    assert_eq!(dropped.try_recv(), Ok(false));
+    let (third, replaced) = kylver_services::ConsentPrompt::channel("third".into());
+    assert!(active.open_agent_consent(third));
+    assert!(!active.answer_agent_consent(id, true));
+    active.set(ActiveModal {
+        ext_id: "kylver.portal-picker".into(),
+        args: json!({}),
+        monitor: None,
+        spec: ModalSpec::default(),
+    });
+    assert!(replaced.blocking_recv().is_err());
+    let (fourth, _) = kylver_services::ConsentPrompt::channel("fourth".into());
+    assert!(!active.open_agent_consent(fourth));
+}
+
+#[test]
+fn agent_consent_hide_retires_only_the_rendered_prompt() {
+    let active = ActiveModalState::new();
+    let (first, _) = kylver_services::ConsentPrompt::channel("first".into());
+    assert!(active.open_agent_consent(first));
+    let mut driver = consent_driver(&active);
+    assert!(active.deny_agent_consent());
+
+    let (replacement, mut answer) = kylver_services::ConsentPrompt::channel("second".into());
+    let id = replacement.id();
+    assert!(active.open_agent_consent(replacement));
+    driver.set_visible(false);
+    assert!(active.answer_agent_consent(id, false));
+    assert_eq!(answer.try_recv(), Ok(false));
+}
+
+#[test]
+#[ignore = "private peer for the status bar modal tests"]
+fn status_bar_modal_peer() {
+    use std::io::Read;
+    let Some(path) = std::env::var_os("KYLVER_TEST_PANEL_SOCKET") else {
+        return;
+    };
+    let _client = std::os::unix::net::UnixStream::connect(path).expect("connect");
+    assert_eq!(std::io::stdin().read(&mut [0]).expect("wait for parent"), 0);
+}
+
+fn with_panel_client(check: impl FnOnce(&std::os::unix::net::UnixStream, String)) {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // The visible caller path is limited to 64 bytes.
+    let dir = TempDir::new_in("/tmp").expect("tempdir");
+    let binary = dir.path().join("client");
+    std::fs::copy(std::env::current_exe().expect("binary"), &binary).expect("copy");
+    let path = dir.path().join("broker");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let mut client = Command::new(&binary)
+        .args([
+            "--ignored",
+            "--exact",
+            "luau_modal::tests::status_bar_modal_peer",
+        ])
+        .env("KYLVER_TEST_PANEL_SOCKET", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("client");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(client.try_wait().expect("status").is_none());
+                assert!(Instant::now() < deadline, "client timeout");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    };
+    check(
+        &socket,
+        format!("{} (PID {})", binary.display(), client.id()),
+    );
+    assert!(client.wait().expect("exit").success());
+}
+
+fn consent_text(driver: &ComponentPanelDriver) -> String {
+    driver
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn agent_consent_window_distinguishes_updates_and_denies_on_enter_or_escape() {
+    use kylver_services::ConsentPrompt;
+
+    with_panel_client(|socket, caller| {
+        let active = ActiveModalState::new();
+        for (request, title, detail) in [
+            (
+                ConsentPrompt::window_for_client as fn(&_, &_) -> _,
+                "Share details of the focused window on DP-1?",
+                "one fixed snapshot of native window bounds",
+            ),
+            (
+                ConsentPrompt::window_updates_for_client,
+                "Share updates for the focused window on DP-1?",
+                "changes to the same native window’s bounds",
+            ),
+            (
+                ConsentPrompt::xwayland_window_for_client,
+                "Share details of the focused XWayland window on DP-1?",
+                "one fixed snapshot of window bounds",
+            ),
+            (
+                ConsentPrompt::xwayland_window_updates_for_client,
+                "Share updates for the focused XWayland window on DP-1?",
+                "changes to the same window’s bounds",
+            ),
+        ] {
+            for key in [Key::Enter, Key::Escape] {
+                let (prompt, mut decision) = request(socket, "DP-1").expect("window");
+                assert!(active.open_agent_consent(prompt));
+                let mut driver = consent_driver(&active);
+                check_window_prompt(&consent_text(&driver), &caller, title, detail);
+                driver.on_keyboard_enter();
+                assert!(driver.on_key(KeyEvent::from(key), true, false, &ShellDispatcher::noop()));
+                driver
+                    .step_frame(1. / 60., &ShellDispatcher::noop())
+                    .expect("key frame");
+                assert_eq!(decision.try_recv(), Ok(false));
+            }
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn agent_consent_launcher_names_the_caller_and_scope_and_denies_on_enter_or_escape() {
+    with_panel_client(|socket, caller| {
+        let active = ActiveModalState::new();
+        for key in [Key::Enter, Key::Escape] {
+            let (prompt, mut decision) =
+                kylver_services::ConsentPrompt::launcher_for_client(socket, "DP-1")
+                    .expect("launcher");
+            assert!(active.open_agent_consent(prompt));
+            let mut driver = consent_driver(&active);
+            let copy = consent_text(&driver);
+            for phrase in [
+                &caller,
+                "Share launcher selection updates on DP-1?",
+                "visible option positions, sizes, selection and input routing",
+                "8 reads in 10 seconds",
+                "No names, search text, images or actions",
+                "15 seconds",
+                "Deny",
+                "Allow for 10 seconds",
+            ] {
+                assert!(copy.contains(phrase), "{copy}");
+            }
+            driver.on_keyboard_enter();
+            assert!(driver.on_key(KeyEvent::from(key), true, false, &ShellDispatcher::noop()));
+            driver
+                .step_frame(1. / 60., &ShellDispatcher::noop())
+                .expect("key frame");
+            assert_eq!(decision.try_recv(), Ok(false));
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
+fn check_window_prompt(copy: &str, caller: &str, title: &str, detail: &str) {
+    for phrase in [
+        caller,
+        title,
+        detail,
+        "8 reads in 10 seconds",
+        "bounds, focus and input routing",
+        "No titles,",
+        "screenshots or input control",
+        "15 seconds",
+        "Deny",
+        "Allow for 10 seconds",
+    ] {
+        assert!(copy.contains(phrase), "{copy}");
+    }
+    assert!(!copy.contains("status bar"));
+    assert_eq!(copy.contains("updates"), title.contains("updates"));
+    assert_eq!(
+        copy.contains("one fixed snapshot"),
+        !title.contains("updates")
+    );
+    assert_eq!(
+        copy.contains("No titles, labels,"),
+        title.contains("XWayland")
+    );
+}
+
+#[test]
+fn agent_consent_panel_names_the_caller_and_scope_and_denies_on_enter_or_escape() {
+    with_panel_client(|socket, caller| {
+        for output in ["", "../bad", "DP-1\nAllow", "DP‐1", &"x".repeat(33)] {
+            assert!(kylver_services::ConsentPrompt::panel_for_client(socket, output).is_none());
+            #[cfg(debug_assertions)]
+            for request in [
+                kylver_services::ConsentPrompt::launcher_for_client,
+                kylver_services::ConsentPrompt::window_for_client,
+                kylver_services::ConsentPrompt::window_updates_for_client,
+                kylver_services::ConsentPrompt::xwayland_window_for_client,
+                kylver_services::ConsentPrompt::xwayland_window_updates_for_client,
+            ] {
+                assert!(request(socket, output).is_none());
+            }
+        }
+        let active = ActiveModalState::new();
+        for key in [Key::Enter, Key::Escape] {
+            let (prompt, mut decision) =
+                kylver_services::ConsentPrompt::panel_for_client(socket, "DP-1").expect("panel");
+            let id = prompt.id();
+            assert!(active.open_agent_consent(prompt));
+            assert!(active.agent_consent_current(id));
+            let mut driver = consent_driver(&active);
+            let copy = consent_text(&driver);
+            for phrase in [
+                &caller,
+                "status bar on DP-1",
+                "Local, unconfined",
+                "8 reads in 10 seconds",
+                "including updates",
+                "private labels",
+                "No actions or screenshots",
+                "15 seconds",
+                "Deny",
+            ] {
+                assert!(copy.contains(phrase), "{copy}");
+            }
+            assert!(!copy.contains("audio"));
+            driver.on_keyboard_enter();
+            assert!(driver.on_key(KeyEvent::from(key), true, false, &ShellDispatcher::noop()));
+            driver
+                .step_frame(1. / 60., &ShellDispatcher::noop())
+                .expect("key frame");
+            assert_eq!(decision.try_recv(), Ok(false));
+            assert!(!active.agent_consent_current(id));
+        }
+    });
+}
+
+#[test]
+fn agent_consent_rejects_stale_audio_and_unmatched_pointer_approvals() {
+    with_panel_client(|socket, _| {
+        use kylver_services::ConsentPrompt;
+        for request in [
+            ConsentPrompt::panel_for_client,
+            #[cfg(debug_assertions)]
+            ConsentPrompt::window_for_client,
+            #[cfg(debug_assertions)]
+            ConsentPrompt::window_updates_for_client,
+            #[cfg(debug_assertions)]
+            ConsentPrompt::xwayland_window_for_client,
+            #[cfg(debug_assertions)]
+            ConsentPrompt::xwayland_window_updates_for_client,
+            #[cfg(debug_assertions)]
+            ConsentPrompt::launcher_for_client,
+        ] {
+            let active = ActiveModalState::new();
+            let (audio, mut denied) =
+                kylver_services::ConsentPrompt::channel("audio client".into());
+            let stale = audio.id();
+            assert!(active.open_agent_consent(audio));
+            assert!(active.deny_agent_consent());
+            assert_eq!(denied.try_recv(), Ok(false));
+            let (prompt, mut reply) = request(socket, "DP-1").expect("inspection");
+            assert!(active.open_agent_consent(prompt));
+            assert!(!active.answer_agent_consent(stale, true));
+            let mut driver = consent_driver(&active);
+            let button = driver
+                .cpu_runtime()
+                .runtime()
+                .elements()
+                .into_iter()
+                .find(|e| {
+                    e.accessible_name.as_deref() == Some("Allow for 10 seconds")
+                        && e.role == "button"
+                })
+                .expect("Allow");
+            let [x, y, w, h] = button.visible;
+            assert!(w > 0.0 && h > 0.0);
+            let (x, y) = (x + w * 0.5, y + h * 0.5);
+            driver.on_pointer_move(x, y);
+            driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+            assert!(reply.try_recv().is_err());
+            for pressed in [true, false] {
+                driver.on_pointer_button(x, y, rune::PointerButton::Primary, pressed);
+            }
+            assert_eq!(reply.try_recv(), Ok(true));
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn audio_demo_prompt_shows_stop_interval_and_checks_direct_denial() {
+    if !kylver_protocol::ipc::broker::scene::audio_demo_requested() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "luau_modal::tests::audio_demo_prompt_shows_stop_interval_and_checks_direct_denial",
+            ])
+            .env("KYLVER_TEST_AUDIO_INSPECTION", "1")
+            .output()
+            .expect("run test with demo opt-in");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let active = ActiveModalState::new();
+    let (prompt, mut decision) =
+        kylver_services::ConsentPrompt::channel("/usr/bin/test (PID 100)".into());
+    assert!(active.open_agent_consent(prompt));
+    let mut driver = consent_driver(&active);
+    assert!(consent_text(&driver).contains("5 seconds to stop"));
+    let button = driver
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|e| e.accessible_name.as_deref() == Some("Deny") && e.role == "button")
+        .expect("Deny");
+    let [x, y, w, h] = button.visible;
+    let (x, y) = (x + w * 0.5, y + h * 0.5);
+    driver.on_pointer_move(x, y);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+    assert!(active.is_open());
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, true);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+    assert_eq!(decision.try_recv(), Ok(false));
+    assert!(!active.is_open());
+}
+
+#[test]
+fn agent_consent_live_session_renders_details_denies_by_key_and_requires_explicit_click() {
+    use kylver_services::{ConsentPrompt, ConsentPurpose};
+
+    for (isolation, badge) in [
+        ("sandboxed", "Sandboxed"),
+        ("local-unconfined", "Local (unconfined)"),
+    ] {
+        for key in [Key::Enter, Key::Escape] {
+            let active = ActiveModalState::new();
+            let (prompt, mut decision) = ConsentPrompt::with_purpose(
+                "/usr/bin/agent (PID 4242)".into(),
+                ConsentPurpose::LiveSession {
+                    isolation: isolation.to_owned(),
+                    capabilities: vec!["inspect".into(), "audio.set_muted".into()],
+                    duration_s: 120,
+                },
+            );
+            assert!(active.open_agent_consent(prompt));
+            let mut driver = consent_driver(&active);
+            let copy = consent_text(&driver);
+            for phrase in [
+                "Allow live agent control?",
+                "/usr/bin/agent (PID 4242)",
+                badge,
+                "Inspect windows and desktop state",
+                "Mute or unmute the default audio output",
+                "120s",
+                "Press Super+Escape or click STOP anytime to revoke.",
+                "Deny",
+                "Allow for 120s",
+                "15 seconds",
+            ] {
+                assert!(copy.contains(phrase), "{copy}");
+            }
+            driver.on_keyboard_enter();
+            assert!(driver.on_key(KeyEvent::from(key), true, false, &ShellDispatcher::noop()));
+            driver
+                .step_frame(1. / 60., &ShellDispatcher::noop())
+                .expect("key frame");
+            assert_eq!(decision.try_recv(), Ok(false));
+        }
+    }
+
+    let active = ActiveModalState::new();
+    let (prompt, mut decision) = ConsentPrompt::with_purpose(
+        "/usr/bin/agent (PID 4242)".into(),
+        ConsentPurpose::LiveSession {
+            isolation: "sandboxed".into(),
+            capabilities: vec!["capture".into()],
+            duration_s: 60,
+        },
+    );
+    assert!(active.open_agent_consent(prompt));
+    let mut driver = consent_driver(&active);
+    let button = driver
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|e| e.accessible_name.as_deref() == Some("Allow for 60s") && e.role == "button")
+        .expect("Allow");
+    let [x, y, w, h] = button.visible;
+    let (x, y) = (x + w * 0.5, y + h * 0.5);
+    driver.on_pointer_move(x, y);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+    assert!(decision.try_recv().is_err());
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, true);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+    assert_eq!(decision.try_recv(), Ok(true));
+}

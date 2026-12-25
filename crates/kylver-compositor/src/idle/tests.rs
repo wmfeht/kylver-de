@@ -7,12 +7,13 @@ mod input;
 mod surface;
 
 use kylver_core::{Action, Size};
+use kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1;
 use smithay::backend::input::{ButtonState, KeyState, Keycode, SwitchState};
 use std::{
     os::unix::net::UnixStream,
     time::{Duration, Instant},
 };
-use wayland_client::{Connection, EventQueue};
+use wayland_client::{Connection, EventQueue, Proxy};
 
 use super::{IdleClockCore, IdleTransition};
 use crate::{BackendKind, CompositorConfig, spawn_headless};
@@ -467,7 +468,10 @@ fn connect_shell(
     let mut shell = HeadlessShellClient::default();
     let _registry = conn.display().get_registry(&queue.handle(), ());
     queue.roundtrip(&mut shell).expect("shell registry");
-    assert_eq!(shell.version, Some(9));
+    assert_eq!(
+        shell.version,
+        Some(KylverShellManagerV1::interface().version)
+    );
     queue.roundtrip(&mut shell).expect("initial snapshot");
     (shell, queue)
 }
