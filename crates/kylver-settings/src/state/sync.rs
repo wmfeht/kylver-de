@@ -303,9 +303,31 @@ impl SettingsState {
                 self.sync_preview_modal_open = true;
                 self.expanded_sync_diffs.clear();
                 self.sync_preview_bar.release();
+                self.refresh_sync_write_confirm(target.as_deref());
             }
             Err(err) => self.record_sync_err(err),
         }
+    }
+
+    fn refresh_sync_write_confirm(&mut self, previewed_target: Option<&str>) {
+        let Some(confirm) = &self.sync_write_confirm else {
+            return;
+        };
+        if previewed_target.is_some_and(|id| id != confirm.target_id) {
+            return;
+        }
+        self.sync_write_confirm = self
+            .sync_targets
+            .iter()
+            .find(|t| t.id == confirm.target_id)
+            .map(|target| {
+                SyncWriteConfirm::for_target(
+                    self.sync_enabled,
+                    target,
+                    self.sync_preview.as_ref(),
+                    confirm.force,
+                )
+            });
     }
 
     /// Closes the dry-run diff preview panel.

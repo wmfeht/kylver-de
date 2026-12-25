@@ -13,7 +13,7 @@ use kylver_kit::{IconName, KylverLook};
 use kylver_luau::SettingFieldSchema;
 use kylver_protocol::ipc::{SyncTargetMode, SyncToneOverride};
 use kylver_services::SyncPluginDescriptor;
-use rune::{El, Tx, col, row, text};
+use rune::{Color, El, Tx, col, row, text};
 use std::rc::Rc;
 
 pub(super) fn card(
@@ -341,10 +341,7 @@ fn write_confirm_copy(confirm: &SyncWriteConfirm) -> (String, String, &'static s
     (title, parts.join(" "), button_label)
 }
 
-fn write_scope_text(confirm: &SyncWriteConfirm) -> String {
-    if !confirm.affected_paths.is_empty() {
-        return confirm.affected_paths.join("\n");
-    }
+fn write_scope_fallback(confirm: &SyncWriteConfirm) -> String {
     if confirm.owned_file_count > 0 {
         format!(
             "{} managed file(s) for {} — run Preview Diff to inspect exact paths",
@@ -358,14 +355,22 @@ fn write_scope_text(confirm: &SyncWriteConfirm) -> String {
     }
 }
 
-fn write_confirm_banner(look: &KylverLook, confirm: &SyncWriteConfirm) -> El {
-    let c = &look.kit.c;
-    let colors = if confirm.force { &c.danger } else { &c.warning };
-    let (title, body, confirm_label) = write_confirm_copy(confirm);
-    let scope = write_scope_text(confirm);
+fn scope_block(look: &KylverLook, heading: &'static str, body: String, color: Color) -> El {
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(heading).font(row_desc_font(look)).color(color).wrap())
+        .child(text(body).font(mono_font(look)).color(color).wrap())
+}
+
+fn write_confirm_actions(
+    look: &KylverLook,
+    confirm: &SyncWriteConfirm,
+    confirm_label: &'static str,
+) -> El {
     let confirm_key = format!("app-sync-write-confirm-btn-{}", confirm.target_id);
     let cancel_key = format!("app-sync-write-cancel-{}", confirm.target_id);
-
     let confirm_btn = if confirm.force {
         danger_action_button(
             look,
@@ -386,8 +391,39 @@ fn write_confirm_banner(look: &KylverLook, confirm: &SyncWriteConfirm) -> El {
             |s, _| s.confirm_sync_write(),
         )
     };
+    row()
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .items_center()
+        .child(confirm_btn)
+        .child(action_button(
+            look,
+            cancel_key,
+            "Cancel",
+            Some(IconName::Close),
+            false,
+            false,
+            |s, _| s.cancel_sync_write(),
+        ))
+}
 
-    col()
+fn write_confirm_banner(look: &KylverLook, confirm: &SyncWriteConfirm) -> El {
+    let c = &look.kit.c;
+    let colors = if confirm.force { &c.danger } else { &c.warning };
+    let (title, body, confirm_label) = write_confirm_copy(confirm);
+    let write_heading = if confirm.force {
+        "Files to overwrite:"
+    } else {
+        "Files to write:"
+    };
+    let write_body = if confirm.write_paths.is_empty() {
+        write_scope_fallback(confirm)
+    } else {
+        confirm.write_paths.join("\n")
+    };
+
+    let mut banner = col()
         .key(format!("app-sync-write-confirm-{}", confirm.target_id))
         .w_full()
         .min_w(0.0)
@@ -410,24 +446,18 @@ fn write_confirm_banner(look: &KylverLook, confirm: &SyncWriteConfirm) -> El {
                 ),
         )
         .child(text(body).font(row_desc_font(look)).color(colors.fg).wrap())
-        .child(text(scope).font(mono_font(look)).color(colors.fg).wrap())
-        .child(
-            row()
-                .w_full()
-                .flex_wrap()
-                .gap(8.0)
-                .items_center()
-                .child(confirm_btn)
-                .child(action_button(
-                    look,
-                    cancel_key,
-                    "Cancel",
-                    Some(IconName::Close),
-                    false,
-                    false,
-                    |s, _| s.cancel_sync_write(),
-                )),
-        )
+        .child(scope_block(look, write_heading, write_body, colors.fg));
+
+    if !confirm.skipped_paths.is_empty() {
+        banner = banner.child(scope_block(
+            look,
+            "Skipped conflicts:",
+            confirm.skipped_paths.join("\n"),
+            colors.fg,
+        ));
+    }
+
+    banner.child(write_confirm_actions(look, confirm, confirm_label))
 }
 
 fn sync_actions(

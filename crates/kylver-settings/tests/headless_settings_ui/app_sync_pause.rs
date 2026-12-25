@@ -40,12 +40,19 @@ fn preview_and_close(rt: &mut Panel, host: &InMemorySettingsHost, target: &str) 
         state.close_sync_preview();
         true
     });
+    settle_drawer(rt);
 }
 
 fn arm_and_cancel_escape(rt: &mut Panel, host: &InMemorySettingsHost) {
     click_control(rt, "app-sync-run-kylver.ghostty", "arm Sync Once");
     assert_no_run_calls(host, "arming Sync Once must not write");
     assert!(has_rendered_text(rt, "Sync Ghostty Terminal once?"));
+    assert!(has_rendered_text(rt, "Files to write:"));
+    assert!(has_rendered_text(
+        rt,
+        "2 managed file(s) for kylver.ghostty — run Preview Diff to inspect exact paths"
+    ));
+    assert!(has_rendered_text(rt, "Skipped conflicts:"));
     assert!(has_rendered_text(
         rt,
         "/virtual/config/ghostty/kylver-theme"
@@ -173,6 +180,7 @@ fn app_sync_target_disabled_requires_confirmation_and_stays_disabled() {
     preview_and_close(&mut rt, &host, "kylver.ghostty");
 
     click_control(&mut rt, "app-sync-run-kylver.ghostty", "arm Sync Once");
+    settle_drawer(&mut rt);
     assert_no_run_calls(&host, "arming disabled target must not write");
     assert!(has_rendered_text(&rt, "Sync Ghostty Terminal once?"));
     click_control(
@@ -304,4 +312,70 @@ fn app_sync_pause_scope_handles_combined_and_undetected_states_and_invalidates_s
     );
     state.select_sync_target("kylver.kitty");
     assert!(state.sync_write_confirm.is_none());
+}
+
+#[test]
+fn app_sync_preview_refreshes_open_write_confirm_and_refresh_invalidates_changed_scope() {
+    let (host, mut state) = page_state(SettingsPage::AppSync);
+    state.set_sync_enabled(false);
+    state.request_sync_write("kylver.ghostty", true);
+
+    let initial = state.sync_write_confirm.clone().expect("armed confirm");
+    assert_eq!(
+        initial.write_paths,
+        vec!["/virtual/config/ghostty/kylver-theme"]
+    );
+
+    state.preview_sync_target(Some("kylver.kitty".to_owned()));
+    assert_eq!(
+        state.sync_write_confirm.as_ref().map(|c| &c.write_paths),
+        Some(&vec!["/virtual/config/ghostty/kylver-theme".to_owned()])
+    );
+
+    state.preview_sync_target(Some("kylver.ghostty".to_owned()));
+    let refreshed = state.sync_write_confirm.clone().expect("refreshed confirm");
+    assert_eq!(
+        refreshed.write_paths,
+        vec![
+            "/virtual/config/ghostty/kylver-theme.conf",
+            "/virtual/config/ghostty/kylver-theme"
+        ]
+    );
+
+    state.preview_sync_target(None);
+    assert_eq!(
+        state.sync_write_confirm.as_ref().map(|c| &c.write_paths),
+        Some(&vec!["/virtual/config/ghostty/kylver-theme".to_owned()])
+    );
+
+    host.mutate_sync_target("kylver.ghostty", |t| {
+        t.conflict_paths
+            .push("/virtual/config/ghostty/second".to_owned());
+    });
+    state.refresh_sync();
+    assert!(state.sync_write_confirm.is_none());
+
+    state.request_sync_write("kylver.ghostty", true);
+    assert!(state.sync_write_confirm.is_some());
+    host.mutate_sync_target("kylver.ghostty", |t| {
+        t.owned_file_count += 1;
+    });
+    state.refresh_sync();
+    assert!(state.sync_write_confirm.is_none());
+    assert_no_run_calls(&host, "preview and refresh checks must not run sync");
+}
+
+#[test]
+fn app_sync_preview_labels_undetected_disabled_target_as_disabled() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::AppSync, (SETTINGS_WIDTH, 1600.0));
+    let _ = rt.update_state(|state, _| {
+        state.set_sync_target_mode("kylver.zed", SyncTargetMode::Disabled);
+        state.select_sync_target("kylver.zed");
+        state.preview_sync_target(Some("kylver.zed".to_owned()));
+        true
+    });
+    step_expect_frame(&mut rt, "preview undetected disabled zed");
+
+    assert!(has_rendered_text(&rt, "Target disabled"));
+    assert!(!has_rendered_text(&rt, "Not detected"));
 }

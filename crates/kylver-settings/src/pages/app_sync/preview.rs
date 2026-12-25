@@ -7,7 +7,7 @@ use crate::controls::{
 };
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar};
-use kylver_protocol::ipc::{SyncFileDiff, SyncPreviewReport, SyncTargetPreview};
+use kylver_protocol::ipc::{SyncFileDiff, SyncPreviewReport, SyncTargetMode, SyncTargetPreview};
 use rune::{Color, El, ScrollSpec, col, row, text};
 
 const DIFF_PREVIEW_LINE_LIMIT: usize = 120;
@@ -97,17 +97,32 @@ pub(super) fn panel(state: &SettingsState, look: &KylverLook, report: &SyncPrevi
         .child(scroller)
 }
 
-fn target_header(look: &KylverLook, preview: &SyncTargetPreview, sync_enabled: bool) -> El {
-    let c = &look.kit.c;
-    let (status_label, status_tone) = if !preview.active && !preview.detected {
-        ("Not detected", BadgeTone::Muted)
-    } else if !preview.active {
-        ("Target disabled", BadgeTone::Warning)
+fn preview_target_status(
+    preview: &SyncTargetPreview,
+    target_mode: Option<SyncTargetMode>,
+    sync_enabled: bool,
+) -> (&'static str, BadgeTone) {
+    if !preview.active {
+        if target_mode == Some(SyncTargetMode::Disabled) || preview.detected {
+            ("Target disabled", BadgeTone::Warning)
+        } else {
+            ("Not detected", BadgeTone::Muted)
+        }
     } else if sync_enabled {
         ("Active", BadgeTone::Success)
     } else {
         ("Target active", BadgeTone::Muted)
-    };
+    }
+}
+
+fn target_header(
+    look: &KylverLook,
+    preview: &SyncTargetPreview,
+    target_mode: Option<SyncTargetMode>,
+    sync_enabled: bool,
+) -> El {
+    let c = &look.kit.c;
+    let (status_label, status_tone) = preview_target_status(preview, target_mode, sync_enabled);
     row()
         .w_full()
         .gap(8.0)
@@ -138,34 +153,47 @@ impl DiffSlot<'_> {
     }
 }
 
+fn preview_error_banner(look: &KylverLook, err: &str) -> El {
+    let c = &look.kit.c;
+    col()
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .radius(look.round(6.0))
+        .fill(c.danger.bg)
+        .border(1.0, c.danger.border)
+        .child(
+            text(err.to_owned())
+                .font(mono_font(look))
+                .color(c.danger.fg)
+                .wrap(),
+        )
+}
+
 fn preview_target_block(
     state: &SettingsState,
     look: &KylverLook,
     preview: &SyncTargetPreview,
 ) -> El {
     let c = &look.kit.c;
+    let target_mode = state
+        .sync_targets
+        .iter()
+        .find(|t| t.id == preview.target_id)
+        .map(|t| t.mode);
     let mut block = col()
         .key(format!("app-sync-preview-target-{}", preview.target_id))
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .child(target_header(look, preview, state.sync_enabled));
+        .child(target_header(
+            look,
+            preview,
+            target_mode,
+            state.sync_enabled,
+        ));
     if let Some(err) = &preview.error {
-        block = block.child(
-            col()
-                .w_full()
-                .px(10.0)
-                .py(8.0)
-                .radius(look.round(6.0))
-                .fill(c.danger.bg)
-                .border(1.0, c.danger.border)
-                .child(
-                    text(err.clone())
-                        .font(mono_font(look))
-                        .color(c.danger.fg)
-                        .wrap(),
-                ),
-        );
+        block = block.child(preview_error_banner(look, err));
     }
 
     for (idx, file) in preview.files.iter().enumerate() {
@@ -444,5 +472,27 @@ mod tests {
         assert_eq!(omitted_lines_label(1), "1 more line omitted");
         assert_eq!(omitted_lines_label(2), "2 more lines omitted");
         assert_eq!(omitted_lines_label(25), "25 more lines omitted");
+    }
+
+    #[test]
+    fn preview_target_status_treats_disabled_undetected_target_as_disabled() {
+        let preview = SyncTargetPreview {
+            target_id: "kylver.zed".to_owned(),
+            detected: false,
+            active: false,
+            effective_tone: kylver_tokens::ThemeTone::Default,
+            files: Vec::new(),
+            gsettings: Vec::new(),
+            reloads: Vec::new(),
+            error: None,
+        };
+        assert_eq!(
+            preview_target_status(&preview, Some(SyncTargetMode::Disabled), true),
+            ("Target disabled", BadgeTone::Warning)
+        );
+        assert_eq!(
+            preview_target_status(&preview, Some(SyncTargetMode::Auto), true),
+            ("Not detected", BadgeTone::Muted)
+        );
     }
 }

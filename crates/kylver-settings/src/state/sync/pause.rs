@@ -12,23 +12,28 @@ pub enum SyncPauseScope {
     GlobalAndTargetNotDetected,
 }
 
+enum TargetPause {
+    Disabled,
+    NotDetected,
+}
+
 impl SyncPauseScope {
     #[must_use]
     pub fn classify(sync_enabled: bool, target: &SyncPluginDescriptor) -> Option<Self> {
         let target_pause = if target.active {
             None
         } else if target.mode == SyncTargetMode::Disabled {
-            Some(Self::TargetDisabled)
+            Some(TargetPause::Disabled)
         } else {
-            Some(Self::TargetNotDetected)
+            Some(TargetPause::NotDetected)
         };
         match (sync_enabled, target_pause) {
             (true, None) => None,
             (false, None) => Some(Self::Global),
-            (true, Some(pause)) => Some(pause),
-            (false, Some(Self::TargetDisabled)) => Some(Self::GlobalAndTargetDisabled),
-            (false, Some(Self::TargetNotDetected)) => Some(Self::GlobalAndTargetNotDetected),
-            (false, Some(other)) => Some(other),
+            (true, Some(TargetPause::Disabled)) => Some(Self::TargetDisabled),
+            (true, Some(TargetPause::NotDetected)) => Some(Self::TargetNotDetected),
+            (false, Some(TargetPause::Disabled)) => Some(Self::GlobalAndTargetDisabled),
+            (false, Some(TargetPause::NotDetected)) => Some(Self::GlobalAndTargetNotDetected),
         }
     }
 
@@ -85,7 +90,9 @@ pub struct SyncWriteConfirm {
     pub force: bool,
     pub has_conflict: bool,
     pub pause_scope: Option<SyncPauseScope>,
-    pub affected_paths: Vec<String>,
+    pub write_paths: Vec<String>,
+    pub skipped_paths: Vec<String>,
+    pub conflict_paths: Vec<String>,
     pub owned_file_count: usize,
 }
 
@@ -97,13 +104,16 @@ impl SyncWriteConfirm {
         preview: Option<&SyncPreviewReport>,
         force: bool,
     ) -> Self {
+        let (write_paths, skipped_paths) = classify_write_paths(target, preview, force);
         Self {
             target_id: target.id.clone(),
             target_name: target.name.clone(),
             force,
             has_conflict: target_has_conflict(target),
             pause_scope: SyncPauseScope::classify(sync_enabled, target),
-            affected_paths: affected_paths_for_write(target, preview, force),
+            write_paths,
+            skipped_paths,
+            conflict_paths: target.conflict_paths.clone(),
             owned_file_count: target.owned_file_count,
         }
     }
@@ -112,6 +122,8 @@ impl SyncWriteConfirm {
     pub fn matches(&self, sync_enabled: bool, target: &SyncPluginDescriptor) -> bool {
         SyncPauseScope::classify(sync_enabled, target) == self.pause_scope
             && target_has_conflict(target) == self.has_conflict
+            && target.conflict_paths == self.conflict_paths
+            && target.owned_file_count == self.owned_file_count
     }
 }
 
@@ -120,22 +132,73 @@ pub fn target_has_conflict(target: &SyncPluginDescriptor) -> bool {
     target.status == SyncTargetState::Conflict || !target.conflict_paths.is_empty()
 }
 
-fn affected_paths_for_write(
+fn push_unique(out: &mut Vec<String>, path: &str) {
+    if !out.iter().any(|existing| existing == path) {
+        out.push(path.to_owned());
+    }
+}
+
+fn classify_write_paths(
     target: &SyncPluginDescriptor,
     preview: Option<&SyncPreviewReport>,
     force: bool,
-) -> Vec<String> {
-    if force && !target.conflict_paths.is_empty() {
-        return target.conflict_paths.clone();
-    }
-    if let Some(files) = preview
+) -> (Vec<String>, Vec<String>) {
+    let preview_files = preview
         .and_then(|rep| rep.targets.iter().find(|t| t.target_id == target.id))
-        .map(|t| &t.files)
-        .filter(|files| !files.is_empty())
-    {
-        return files.iter().map(|f| f.path.clone()).collect();
+        .map(|t| t.files.as_slice())
+        .unwrap_or(&[]);
+
+    if force {
+        return (
+            force_write_paths(preview_files, &target.conflict_paths),
+            Vec::new(),
+        );
     }
-    target.conflict_paths.clone()
+
+    let skipped_paths = skipped_conflict_paths(preview_files, &target.conflict_paths);
+    let write_paths = non_conflicting_preview_paths(preview_files, &skipped_paths);
+    (write_paths, skipped_paths)
+}
+
+fn force_write_paths(
+    preview_files: &[kylver_protocol::ipc::SyncFileDiff],
+    conflict_paths: &[String],
+) -> Vec<String> {
+    let mut write_paths = Vec::new();
+    for file in preview_files {
+        push_unique(&mut write_paths, &file.path);
+    }
+    for path in conflict_paths {
+        push_unique(&mut write_paths, path);
+    }
+    write_paths
+}
+
+fn skipped_conflict_paths(
+    preview_files: &[kylver_protocol::ipc::SyncFileDiff],
+    conflict_paths: &[String],
+) -> Vec<String> {
+    let mut skipped_paths = Vec::new();
+    for path in conflict_paths {
+        push_unique(&mut skipped_paths, path);
+    }
+    for file in preview_files.iter().filter(|f| f.conflict) {
+        push_unique(&mut skipped_paths, &file.path);
+    }
+    skipped_paths
+}
+
+fn non_conflicting_preview_paths(
+    preview_files: &[kylver_protocol::ipc::SyncFileDiff],
+    skipped_paths: &[String],
+) -> Vec<String> {
+    let mut write_paths = Vec::new();
+    for file in preview_files.iter().filter(|f| !f.conflict) {
+        if !skipped_paths.iter().any(|s| s == &file.path) {
+            push_unique(&mut write_paths, &file.path);
+        }
+    }
+    write_paths
 }
 
 struct SyncCounts {
@@ -210,4 +273,163 @@ fn format_success_summary(
         "{verb} {} target(s) ({} file(s) written, {} reload(s))",
         counts.total, counts.written, counts.reloads
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_luau::{ManifestSource, SyncCategory, SyncDefaultMode};
+    use kylver_protocol::ipc::{SyncFileDiff, SyncTargetPreview};
+    use kylver_tokens::ThemeTone;
+    use std::path::PathBuf;
+
+    fn sample_target(
+        active: bool,
+        mode: SyncTargetMode,
+        conflict_paths: Vec<&str>,
+    ) -> SyncPluginDescriptor {
+        let status = if !conflict_paths.is_empty() {
+            SyncTargetState::Conflict
+        } else if !active && mode == SyncTargetMode::Disabled {
+            SyncTargetState::Disabled
+        } else if !active {
+            SyncTargetState::NotDetected
+        } else {
+            SyncTargetState::Ok
+        };
+        SyncPluginDescriptor {
+            id: "kylver.ghostty".to_owned(),
+            name: "Ghostty Terminal".to_owned(),
+            version: "1.0.0".to_owned(),
+            category: SyncCategory::Terminal,
+            description: "Ghostty theme sync".to_owned(),
+            default_mode: SyncDefaultMode::Auto,
+            source: ManifestSource::Bundled,
+            plugin_dir: PathBuf::from("/bundled/ghostty"),
+            entry_path: PathBuf::from("/bundled/ghostty/sync.luau"),
+            mode,
+            tone_override: None,
+            effective_tone: ThemeTone::Default,
+            detected: active || mode == SyncTargetMode::Disabled,
+            active,
+            status,
+            last_run_unix: None,
+            last_error: None,
+            conflict_paths: conflict_paths.into_iter().map(str::to_owned).collect(),
+            owned_file_count: 2,
+            defaults: serde_json::Map::new(),
+            settings_schema: Vec::new(),
+            user_settings: serde_json::Map::new(),
+            resolved_settings: serde_json::Map::new(),
+            uses_commands: false,
+            trusted_for_commands: false,
+        }
+    }
+
+    fn sample_preview(files: &[(&str, bool)]) -> SyncPreviewReport {
+        SyncPreviewReport {
+            global_tone: ThemeTone::Default,
+            targets: vec![SyncTargetPreview {
+                target_id: "kylver.ghostty".to_owned(),
+                detected: true,
+                active: false,
+                effective_tone: ThemeTone::Default,
+                files: files
+                    .iter()
+                    .map(|(path, conflict)| SyncFileDiff {
+                        path: (*path).to_owned(),
+                        op_kind: "write".to_owned(),
+                        changed: true,
+                        conflict: *conflict,
+                        unified_diff: String::new(),
+                    })
+                    .collect(),
+                gsettings: Vec::new(),
+                reloads: Vec::new(),
+                error: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn classify_covers_all_global_and_target_combinations() {
+        let active = sample_target(true, SyncTargetMode::Auto, vec![]);
+        let disabled = sample_target(false, SyncTargetMode::Disabled, vec![]);
+        let undetected = sample_target(false, SyncTargetMode::Auto, vec![]);
+
+        assert_eq!(SyncPauseScope::classify(true, &active), None);
+        assert_eq!(
+            SyncPauseScope::classify(false, &active),
+            Some(SyncPauseScope::Global)
+        );
+        assert_eq!(
+            SyncPauseScope::classify(true, &disabled),
+            Some(SyncPauseScope::TargetDisabled)
+        );
+        assert_eq!(
+            SyncPauseScope::classify(true, &undetected),
+            Some(SyncPauseScope::TargetNotDetected)
+        );
+        assert_eq!(
+            SyncPauseScope::classify(false, &disabled),
+            Some(SyncPauseScope::GlobalAndTargetDisabled)
+        );
+        assert_eq!(
+            SyncPauseScope::classify(false, &undetected),
+            Some(SyncPauseScope::GlobalAndTargetNotDetected)
+        );
+    }
+
+    #[test]
+    fn non_force_separates_write_paths_from_skipped_conflicts() {
+        let target = sample_target(false, SyncTargetMode::Disabled, vec!["/a/conflict"]);
+
+        let without_preview = SyncWriteConfirm::for_target(false, &target, None, false);
+        assert!(without_preview.write_paths.is_empty());
+        assert_eq!(without_preview.skipped_paths, vec!["/a/conflict"]);
+
+        let preview = sample_preview(&[
+            ("/a/ok", false),
+            ("/a/conflict", true),
+            ("/a/other-conflict", true),
+        ]);
+        let with_preview = SyncWriteConfirm::for_target(false, &target, Some(&preview), false);
+        assert_eq!(with_preview.write_paths, vec!["/a/ok"]);
+        assert_eq!(
+            with_preview.skipped_paths,
+            vec!["/a/conflict", "/a/other-conflict"]
+        );
+    }
+
+    #[test]
+    fn force_unions_preview_and_conflict_paths_without_duplicates() {
+        let target = sample_target(
+            false,
+            SyncTargetMode::Disabled,
+            vec!["/a/conflict", "/a/extra"],
+        );
+        let preview = sample_preview(&[("/a/ok", false), ("/a/conflict", true)]);
+
+        let confirm = SyncWriteConfirm::for_target(false, &target, Some(&preview), true);
+        assert_eq!(
+            confirm.write_paths,
+            vec!["/a/ok", "/a/conflict", "/a/extra"]
+        );
+        assert!(confirm.skipped_paths.is_empty());
+    }
+
+    #[test]
+    fn matches_invalidates_when_conflict_paths_or_owned_count_change() {
+        let initial = sample_target(false, SyncTargetMode::Disabled, vec!["/a/c1"]);
+        let confirm = SyncWriteConfirm::for_target(false, &initial, None, true);
+        assert!(confirm.matches(false, &initial));
+
+        let extra_conflict = sample_target(false, SyncTargetMode::Disabled, vec!["/a/c1", "/a/c2"]);
+        assert!(target_has_conflict(&extra_conflict));
+        assert!(!confirm.matches(false, &extra_conflict));
+
+        let mut count_changed = initial.clone();
+        count_changed.owned_file_count += 1;
+        assert!(!confirm.matches(false, &count_changed));
+    }
 }

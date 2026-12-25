@@ -312,6 +312,13 @@ impl InMemorySettingsHost {
         mutate(&mut self.lock().displays);
     }
 
+    pub fn mutate_sync_target(&self, id: &str, mutate: impl FnOnce(&mut SyncPluginDescriptor)) {
+        let mut g = self.lock();
+        if let Some(target) = g.sync_targets.iter_mut().find(|t| t.id == id) {
+            mutate(target);
+        }
+    }
+
     /// Replaces open windows exposed via [`HdrSettingsSnapshot::open_windows`].
     pub fn set_hdr_open_windows(&self, windows: Vec<WindowSummary>) {
         self.lock().hdr.open_windows = windows;
