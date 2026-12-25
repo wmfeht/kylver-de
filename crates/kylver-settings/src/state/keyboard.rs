@@ -6,8 +6,29 @@ use kylver_luau::{
 };
 use rune::{Key, KeyEvent, Tx};
 
-use super::SettingsState;
+use super::{SettingRowLink, SettingsPage, SettingsState};
 use crate::host::ConfigFileKind;
+use crate::pages::input::replace_xkb_option_group;
+use crate::shortcut_conflicts::{
+    LAYOUT_SWITCH_CHOICE_FOCUS_KEY, LAYOUT_SWITCH_CLEAR_FOCUS_KEY, LAYOUT_SWITCH_ROW_KEY,
+    LAYOUT_SWITCH_TOKENS, LAYOUT_SWITCH_WRAP_KEY, apply_shortcut_conflicts, conflict_display_label,
+    format_display_chord, layout_switch_conflicts, xkb_layout_count,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeybindFilter {
+    #[default]
+    All,
+    Changed,
+    Conflicting,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeybindSearchState {
+    pub recording: bool,
+    pub chord: Option<String>,
+    pub filter: KeybindFilter,
+}
 
 impl SettingsState {
     /// Window-level fallback keyboard handler (`Esc` cancels recording, dismisses popovers, disarms
@@ -15,7 +36,10 @@ impl SettingsState {
     /// active, captures the next non-modifier key chord cleanly).
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if let Some(active_id) = self.recording_keybind.clone() {
-            return self.handle_recorded_key(&active_id, ev, tx);
+            return self.handle_recorded_key(Some(&active_id), ev, tx);
+        }
+        if self.nav.keybind_search.recording {
+            return self.handle_recorded_key(None, ev, tx);
         }
         if !tx.key_repeat() && self.is_search_back_shortcut(ev) {
             return self.return_to_search(tx);
@@ -32,21 +56,25 @@ impl SettingsState {
             && (ev.key == Key::BrowserBack || (ev.mods.alt && ev.key == Key::Left))
     }
 
-    fn handle_recorded_key(&mut self, active_id: &str, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    fn handle_recorded_key(&mut self, active_id: Option<&str>, ev: &KeyEvent, tx: &Tx) -> bool {
         if self.has_focused_text_input() {
-            self.recording_keybind = None;
+            self.cancel_recording_keybind();
             return false;
         }
         if tx.key_repeat() {
             return true;
         }
         if ev.key == Key::Escape {
-            self.recording_keybind = None;
+            self.cancel_recording_keybind();
             return true;
         }
         match classify_key_event(ev) {
             RecordedKey::Chord(chord) => {
-                self.set_keybind(active_id, &chord);
+                if let Some(id) = active_id {
+                    self.set_keybind(id, &chord);
+                } else {
+                    self.set_keybind_search_chord(Some(chord));
+                }
             }
             RecordedKey::NeedsModifier => {
                 self.set_status_banner(
@@ -152,6 +180,16 @@ impl SettingsState {
             || self.startup_app_picker.close_open_popover(true, tx)
     }
 
+    #[must_use]
+    pub fn is_recording_shortcut(&self) -> bool {
+        self.recording_keybind.is_some() || self.nav.keybind_search.recording
+    }
+
+    #[must_use]
+    pub fn keybind_search_state(&self) -> &KeybindSearchState {
+        &self.nav.keybind_search
+    }
+
     /// Begins or toggles interactive key chord capture for action `id`.
     pub fn start_recording_keybind(&mut self, id: &str) {
         self.open_choice = None;
@@ -160,6 +198,7 @@ impl SettingsState {
         self.save_error = None;
         self.recording_generation = self.recording_generation.wrapping_add(1);
         self.pending_recording_cancel = None;
+        self.nav.keybind_search.recording = false;
         if self.recording_keybind.as_deref() == Some(id) {
             self.recording_keybind = None;
         } else {
@@ -167,9 +206,93 @@ impl SettingsState {
         }
     }
 
+    pub fn start_recording_keybind_search(&mut self) {
+        self.open_choice = None;
+        self.close_font_pickers();
+        self.startup_app_picker.close();
+        self.save_error = None;
+        self.recording_generation = self.recording_generation.wrapping_add(1);
+        self.pending_recording_cancel = None;
+        self.recording_keybind = None;
+        self.nav.keybind_search.recording = !self.nav.keybind_search.recording;
+    }
+
+    pub fn set_keybind_search_chord(&mut self, chord: Option<String>) {
+        self.nav.keybind_search.recording = false;
+        self.nav.keybind_search.chord = chord.and_then(|raw| {
+            validate_chord(&raw)
+                .ok()
+                .map(|parsed| format_key_chord(&parsed))
+        });
+    }
+
+    pub fn set_keybind_filter(&mut self, filter: KeybindFilter) {
+        self.cancel_recording_keybind();
+        self.nav.keybind_search.filter = filter;
+    }
+
+    pub fn clear_keybind_filters(&mut self) {
+        self.cancel_recording_keybind();
+        self.nav.keybind_search.filter = KeybindFilter::All;
+        self.nav.keybind_search.chord = None;
+    }
+
+    pub fn sync_shortcut_conflicts(&mut self) {
+        apply_shortcut_conflicts(&mut self.keybinds, &self.input_config.config.keyboard);
+    }
+
+    pub fn clear_layout_switch_shortcut(&mut self) {
+        self.update_input_config(|cfg| {
+            cfg.keyboard.options =
+                replace_xkb_option_group(&cfg.keyboard.options, LAYOUT_SWITCH_TOKENS, None);
+        });
+    }
+
+    pub fn open_input_layout_switch(&mut self, tx: &mut Tx) {
+        self.cancel_recording_keybind();
+        self.search_query.clear();
+        let kb = &self.input_config.config.keyboard;
+        let has_conflicts = !layout_switch_conflicts(&self.keybinds, kb).is_empty();
+        let (scroll_key, focus_key) = if xkb_layout_count(&kb.layout) > 1 {
+            let scroll = if has_conflicts {
+                LAYOUT_SWITCH_WRAP_KEY
+            } else {
+                LAYOUT_SWITCH_ROW_KEY
+            };
+            (scroll, LAYOUT_SWITCH_CHOICE_FOCUS_KEY)
+        } else {
+            (LAYOUT_SWITCH_ROW_KEY, LAYOUT_SWITCH_CLEAR_FOCUS_KEY)
+        };
+        self.open_setting_row(
+            SettingRowLink {
+                page: SettingsPage::Input,
+                scroll_key,
+                focus_key,
+            },
+            tx,
+        );
+    }
+
+    pub fn open_keybind_action(&mut self, id: &str, tx: &mut Tx) {
+        self.clear_keybind_filters();
+        self.search_query.clear();
+        self.navigate_to(SettingsPage::Keybinds);
+        self.nav.rail.pending_scroll = true;
+        self.nav.page_scroll.pending_offset = None;
+        self.nav.page_scroll.mark_awaiting_sync();
+        let scroll_key = format!("settings-row-{id}");
+        self.nav.revealed_row_key = Some(scroll_key.clone());
+        self.pending_scroll_target = Some(scroll_key);
+        self.nav.pending_focus_target = Some(format!("keybind-capture-{id}"));
+        self.flush_pending_page_scroll(tx);
+        self.flush_pending_rail_scroll(tx);
+        self.flush_pending_focus(tx);
+    }
+
     /// Cancels any active keybind chord capture without mutating `keybinds.toml`.
     pub fn cancel_recording_keybind(&mut self) {
         self.recording_keybind = None;
+        self.nav.keybind_search.recording = false;
         self.pending_recording_cancel = None;
     }
 
@@ -203,16 +326,11 @@ impl SettingsState {
             let others: Vec<String> = entry
                 .conflict_with
                 .iter()
-                .map(|other_id| {
-                    self.keybinds
-                        .iter()
-                        .find(|kb| kb.id == *other_id)
-                        .map_or_else(|| other_id.clone(), |kb| kb.label.clone())
-                })
+                .map(|other_id| conflict_display_label(other_id, &self.keybinds))
                 .collect();
             self.set_status_banner(format!(
                 "Chord {} for {} conflicts with: {}",
-                entry.current_chord,
+                format_display_chord(&entry.current_chord),
                 entry.label,
                 others.join(", ")
             ));

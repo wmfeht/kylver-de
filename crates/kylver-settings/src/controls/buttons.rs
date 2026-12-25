@@ -156,7 +156,24 @@ pub(super) struct Keycap<'a> {
     pub action_label: &'a str,
     pub chord: &'a str,
     pub recording: bool,
+    pub conflicted: bool,
     pub conflict_label: Option<&'a str>,
+}
+
+fn capture_palette(look: &KylverLook, recording: bool, conflicted: bool) -> (Color, Color, Color) {
+    let kit = &look.kit;
+    let c = &kit.c;
+    if recording {
+        (
+            kit.alpha(c.bg_accent, 0.22),
+            look.border_accent,
+            c.text_accent,
+        )
+    } else if conflicted {
+        (c.danger.bg, c.danger.border, c.danger.fg)
+    } else {
+        (look.fill.muted, control_border(look), c.text_base)
+    }
 }
 
 pub(super) fn capture(
@@ -169,22 +186,18 @@ pub(super) fn capture(
         action_label,
         chord,
         recording,
+        conflicted,
         conflict_label,
     } = spec;
     let kit = &look.kit;
     let c = &kit.c;
     let display = chord_label(chord, recording);
-
-    let (fill, border, ink) = if recording {
-        (
-            kit.alpha(c.bg_accent, 0.22),
-            look.border_accent,
-            c.text_accent,
-        )
-    } else if conflict_label.is_some() {
-        (c.danger.bg, c.danger.border, c.danger.fg)
+    let has_conflict = conflicted || conflict_label.is_some();
+    let (fill, border, ink) = capture_palette(look, recording, has_conflict);
+    let hover = if recording {
+        kit.alpha(c.bg_accent, 0.28)
     } else {
-        (look.fill.muted, control_border(look), c.text_base)
+        c.hover
     };
 
     let mut keycap = row()
@@ -203,22 +216,18 @@ pub(super) fn capture(
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
         .cursor(Cursor::Pointer)
-        .hover(if recording {
-            kit.alpha(c.bg_accent, 0.28)
-        } else {
-            c.hover
-        })
+        .hover(hover)
         .press(c.pressed)
         .on_press(on_press)
         .child(text(display).font(mono_font(look)).color(ink).a11y_hidden());
 
-    if recording {
-        keycap = keycap
+    keycap = if recording {
+        keycap
             .outline(2.0, -2.0, look.border_accent)
-            .on_key(|s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx));
+            .on_key(|s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx))
     } else {
-        keycap = keycap.press_on_return();
-    }
+        keycap.press_on_return()
+    };
 
     if let Some(conflict) = conflict_label {
         row()
@@ -229,4 +238,69 @@ pub(super) fn capture(
     } else {
         keycap
     }
+}
+
+pub fn keybind_capture_keycap(
+    look: &KylverLook,
+    spec: KeycapSpec<'_>,
+    on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
+) -> El {
+    capture(
+        look,
+        Keycap {
+            key: spec.key,
+            action_label: spec.action_label,
+            chord: spec.chord,
+            recording: spec.recording,
+            conflicted: spec.conflicted,
+            conflict_label: None,
+        },
+        on_press,
+    )
+}
+
+pub struct KeycapSpec<'a> {
+    pub key: String,
+    pub action_label: &'a str,
+    pub chord: &'a str,
+    pub recording: bool,
+    pub conflicted: bool,
+}
+
+#[must_use]
+pub fn conflict_link_pill(
+    look: &KylverLook,
+    key: String,
+    label: impl Into<String>,
+    on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let label_str = label.into();
+    row()
+        .key(key)
+        .role("link")
+        .label(label_str.clone())
+        .min_h(24.0)
+        .px(8.0)
+        .py(2.0)
+        .gap(4.0)
+        .items_center()
+        .radius(look.round(999.0).min(10.0))
+        .fill(c.danger.bg)
+        .border(1.0, c.danger.border)
+        .hover(kit.alpha(c.danger.border, 0.35))
+        .press(c.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press(on_press)
+        .child(
+            text(label_str)
+                .font(small_medium_font(look))
+                .color(c.danger.fg)
+                .a11y_hidden(),
+        )
+        .child(look.icon_el(IconName::ArrowRight, 11.0, c.danger.fg))
 }

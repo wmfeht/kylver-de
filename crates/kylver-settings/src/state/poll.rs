@@ -93,8 +93,8 @@ impl SettingsState {
             changed = true;
         }
 
-        if self.recording_keybind.is_some() && self.has_focused_text_input() {
-            self.recording_keybind = None;
+        if self.is_recording_shortcut() && self.has_focused_text_input() {
+            self.cancel_recording_keybind();
             changed = true;
         }
 

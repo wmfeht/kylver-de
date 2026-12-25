@@ -17,6 +17,7 @@ mod pointer;
 pub mod schema_form;
 pub mod search;
 pub mod search_results;
+pub mod shortcut_conflicts;
 pub mod state;
 pub mod view;
 pub mod watcher;
@@ -60,9 +61,9 @@ pub use pages::bar::{
 pub use pointer::{dispatch_pointer_button, reconcile_post_frame_recording};
 pub use schema_form::SchemaFormTarget;
 pub use state::{
-    DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup,
-    NavSection, PageTarget, SettingsPage, SettingsState, ThemeFilter, key_event_to_chord,
-    parse_page_target,
+    DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, KeybindFilter, NAV_ENTRIES, NAV_GROUPS,
+    NavEntry, NavGroup, NavSection, PageTarget, SettingsPage, SettingsState, ThemeFilter,
+    key_event_to_chord, parse_page_target,
 };
 pub use view::view;
 pub use watcher::{ConfigChange, ConfigWatcher, classify_path};

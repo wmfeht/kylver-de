@@ -647,6 +647,16 @@ fn empty_search_page_link(look: &KylverLook, target: SettingsPage) -> El {
         )
 }
 
+fn page_top_strip(state: &SettingsState) -> Option<El> {
+    if state.page == SettingsPage::Displays {
+        return pages::displays::target_bar(state);
+    }
+    if state.page == SettingsPage::Keybinds {
+        return pages::keybinds::toolbar_bar(state);
+    }
+    None
+}
+
 fn build_main_column(
     state: &SettingsState,
     look: &KylverLook,
@@ -709,10 +719,8 @@ fn build_main_column(
         .h_full()
         .min_h(0.0)
         .child(topbar);
-    if state.page == SettingsPage::Displays
-        && let Some(target_bar) = pages::displays::target_bar(state)
-    {
-        main = main.child(target_bar);
+    if let Some(strip) = page_top_strip(state) {
+        main = main.child(strip);
     }
     main.child(scroller)
 }

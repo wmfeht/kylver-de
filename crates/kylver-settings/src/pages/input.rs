@@ -25,6 +25,7 @@ use crate::state::{SettingsPage, SettingsState};
 
 mod keyboard;
 use keyboard::keyboard_section;
+pub(crate) use keyboard::replace_xkb_option_group;
 /// Searchable keywords for global settings search across the Input page.
 pub const SEARCH_KEYWORDS: &str = "input keyboard layouts xkb variant caps lock escape ctrl swap layout switch shortcut compose repeat delay rate ms hz mouse pointer acceleration speed flat adaptive natural scroll natural scrolling left handed middle click emulation touchpad tap drag clickfinger button areas scroll two-finger edge dwt disable while typing cursor theme size px reset input.toml";
 

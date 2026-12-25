@@ -22,7 +22,7 @@ mod rows;
 mod snapping;
 
 use buttons::{Action, ActionTone};
-pub use buttons::{BadgeTone, badge_pill};
+pub use buttons::{BadgeTone, KeycapSpec, badge_pill, conflict_link_pill, keybind_capture_keycap};
 pub use canvas::MonitorCanvasState;
 pub use choices::{
     ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, SegmentChoice, choice_menu,
@@ -437,6 +437,7 @@ pub fn keybind_capture_button(
             action_label,
             chord,
             recording,
+            conflicted: conflict_label.is_some(),
             conflict_label,
         },
         on_press,
