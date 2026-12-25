@@ -48,6 +48,8 @@ mod search_actions;
 mod search_banners;
 #[path = "headless_settings_ui/shell.rs"]
 mod shell;
+#[path = "headless_settings_ui/startup.rs"]
+mod startup;
 #[path = "headless_settings_ui/system.rs"]
 mod system;
 

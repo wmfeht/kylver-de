@@ -363,7 +363,7 @@ fn switching_wifi_ssid_and_navigating_away_clears_all_plaintext_drafts_and_drag_
         rune::TextEdit::new("super-secret-b"),
     );
     state.open_startup_add_form();
-    state.startup_draft_name = "MyApp".to_owned();
+    state.startup.draft_name = "MyApp".to_owned();
     state
         .draft_edits
         .insert("startup-name".to_owned(), rune::TextEdit::new("MyApp"));
@@ -377,7 +377,7 @@ fn switching_wifi_ssid_and_navigating_away_clears_all_plaintext_drafts_and_drag_
     state.display_canvas_state.dragging_name = Some("DP-1".to_owned());
     state.display_canvas_state.drag_preview_logical = Some((1920, 0));
 
-    // Navigating away must leave zero wifi-passphrase-* or startup-* entries and clear drag.
+    // Navigating away clears wifi plaintext drafts and drag state while preserving startup drafts.
     state.navigate_to(SettingsPage::Appearance);
     assert_forms_closed(&state);
     assert!(state.display_canvas_state.dragging_name.is_none());
@@ -386,9 +386,10 @@ fn switching_wifi_ssid_and_navigating_away_clears_all_plaintext_drafts_and_drag_
         !state
             .draft_edits
             .keys()
-            .any(|k| k.starts_with("wifi-passphrase-") || k.starts_with("startup-")),
-        "navigate_to must purge all wifi-passphrase-* and startup-* entries from draft_edits"
+            .any(|k| k.starts_with("wifi-passphrase-")),
+        "navigate_to must purge all wifi-passphrase-* entries from draft_edits"
     );
+    assert!(state.startup.add_open && state.startup.draft_name == "MyApp");
 }
 
 fn assert_idle_display(state: &SettingsState) {
@@ -483,8 +484,6 @@ fn assert_section_order() {
 fn assert_forms_closed(state: &SettingsState) {
     assert!(state.wifi_passphrase_target_ssid.is_none());
     assert!(state.wifi_passphrase_draft.is_empty());
-    assert!(!state.startup_add_open);
-    assert!(state.startup_draft_name.is_empty());
 }
 
 const PAGE_ALIASES: &[(&str, SettingsPage)] = &[

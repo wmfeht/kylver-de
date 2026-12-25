@@ -624,8 +624,8 @@ mod tests {
 
         let target = state.startup_app_picker.apps[75].clone();
         apply_installed_app_to_draft(&mut state, &target);
-        assert_eq!(state.startup_draft_name, "App 075");
-        assert_eq!(state.startup_draft_exec, "/usr/bin/sample-tool-075 --flag");
+        assert_eq!(state.startup.draft_name, "App 075");
+        assert_eq!(state.startup.draft_exec, "/usr/bin/sample-tool-075 --flag");
         assert!(submit_startup_add_form(&mut state));
         assert!(
             state
@@ -765,11 +765,11 @@ mod tests {
         });
         assert!(!rt.inspect_state(|s| s.startup_app_picker.is_open()));
         assert_eq!(
-            rt.inspect_state(|s| s.startup_draft_name.clone()),
+            rt.inspect_state(|s| s.startup.draft_name.clone()),
             "App 075"
         );
         assert_eq!(
-            rt.inspect_state(|s| s.startup_draft_exec.clone()),
+            rt.inspect_state(|s| s.startup.draft_exec.clone()),
             "/usr/bin/sample-tool-075 --flag"
         );
 
@@ -782,7 +782,7 @@ mod tests {
             s.handle_key(&esc, tx)
         });
         assert!(!rt.inspect_state(|s| s.startup_app_picker.is_open()));
-        assert!(rt.inspect_state(|s| s.startup_add_open));
+        assert!(rt.inspect_state(|s| s.startup.add_open));
 
         let _ = rt.update_state(|s, tx| {
             let esc = KeyEvent {
@@ -791,7 +791,7 @@ mod tests {
             };
             s.handle_key(&esc, tx)
         });
-        assert!(!rt.inspect_state(|s| s.startup_add_open));
+        assert!(!rt.inspect_state(|s| s.startup.add_open));
     }
 
     #[test]
@@ -816,7 +816,7 @@ mod tests {
         });
         assert!(rt.inspect_state(|s| s.startup_app_picker.apps.is_empty()));
         assert!(!rt.inspect_state(|s| s.startup_app_picker.is_open()));
-        assert!(rt.inspect_state(|s| s.startup_add_open));
+        assert!(rt.inspect_state(|s| s.startup.add_open));
 
         let _ = rt.update_state(|s, tx| {
             let esc = KeyEvent {
@@ -825,6 +825,6 @@ mod tests {
             };
             s.handle_key(&esc, tx)
         });
-        assert!(!rt.inspect_state(|s| s.startup_add_open));
+        assert!(!rt.inspect_state(|s| s.startup.add_open));
     }
 }
