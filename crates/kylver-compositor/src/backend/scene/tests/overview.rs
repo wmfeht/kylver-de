@@ -667,3 +667,84 @@ fn overview_target_strip_syncs_for_onscreen_selected_stash_window_only() {
     assert!(host.overview_target_strip.is_none());
     assert_overview_closed_cleanly(&mut host, &panel_host, &mut state);
 }
+
+#[test]
+fn empty_preview_hint_kind_and_section_hash_track_confirmability() {
+    use super::super::decorations::compute_overview_sections_hash;
+    use super::super::decorations_overview::overview_empty_hint_kind;
+    use kylver_ssd::OverviewEmptyHintKind;
+
+    assert_eq!(
+        (
+            overview_empty_hint_kind(true, true),
+            overview_empty_hint_kind(true, false),
+            overview_empty_hint_kind(false, true),
+            overview_empty_hint_kind(false, false),
+        ),
+        (
+            OverviewEmptyHintKind::Preview,
+            OverviewEmptyHintKind::Workspace,
+            OverviewEmptyHintKind::Workspace,
+            OverviewEmptyHintKind::Workspace,
+        )
+    );
+
+    let (_display, mut state) = strip_test_state("kylver-overview-preview-hash");
+    let _w1 = add_titled_window(&mut state, "foot", "Origin");
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::SwitchWorkspace(2));
+    let sections = &state.core.overview().sections;
+    assert_ne!(
+        compute_overview_sections_hash(true, sections, true),
+        compute_overview_sections_hash(true, sections, false),
+    );
+}
+
+#[test]
+fn empty_preview_hint_redraws_when_selection_blocks_confirm() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, mut host)) = init_overview_host_pair() else {
+        return;
+    };
+    let (_display, mut state) = strip_test_state("kylver-overview-preview-hint");
+    let w1 = add_titled_window(&mut state, "foot", "Origin");
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::SwitchWorkspace(2));
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+
+    let snap = state.theme_store.snapshot();
+    let theme_rev = snap.revision ^ state.decoration_registry.revision().rotate_left(32);
+    let hint_key = |host: &StageBSceneHost| {
+        let Some((DecorationSurfaceId::OverviewSectionHeader(key), width, ..)) =
+            host.overview_section_plans[1].empty_hint
+        else {
+            panic!("expected empty preview hint surface on previewed section");
+        };
+        (key, width)
+    };
+    let (preview_key, width) = hint_key(&host);
+    assert_eq!(
+        preview_key,
+        kylver_ssd::overview_empty_hint_cache_key(
+            width,
+            kylver_ssd::OverviewEmptyHintKind::Preview,
+            theme_rev,
+        )
+    );
+
+    let runs_before = host.deco_sync_full_runs;
+    state.dispatch(Action::OverviewSelectWindow(w1));
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(host.deco_sync_full_runs > runs_before);
+    let (blocked_key, blocked_width) = hint_key(&host);
+    assert_eq!(
+        blocked_key,
+        kylver_ssd::overview_empty_hint_cache_key(
+            blocked_width,
+            kylver_ssd::OverviewEmptyHintKind::Workspace,
+            theme_rev,
+        )
+    );
+    assert_ne!(blocked_key, preview_key);
+    assert_overview_closed_cleanly(&mut host, &panel_host, &mut state);
+}

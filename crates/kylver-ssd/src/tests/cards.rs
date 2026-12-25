@@ -18,7 +18,10 @@ fn overview_section_header_and_empty_hint_compile_cache_quantize_and_invalidate(
         is_empty_placeholder: false,
     };
 
-    let first = engine.compile_overview_section_header(&base_spec, ThemeRef::new(&tokens, 1));
+    let first = engine.compile_overview_section(
+        OverviewSectionSpec::Header(&base_spec),
+        ThemeRef::new(&tokens, 1),
+    );
     assert!(!first.instances.is_empty());
     assert_header_dimensions(&first);
     assert_eq!(
@@ -33,7 +36,10 @@ fn overview_section_header_and_empty_hint_compile_cache_quantize_and_invalidate(
     // Width jitter within the same 16px bucket hits the compiled cache with 0 extra entries.
     let mut jittered = base_spec.clone();
     jittered.width = 815; // still quantizes to 800
-    let second = engine.compile_overview_section_header(&jittered, ThemeRef::new(&tokens, 1));
+    let second = engine.compile_overview_section(
+        OverviewSectionSpec::Header(&jittered),
+        ThemeRef::new(&tokens, 1),
+    );
     assert_eq!(second.cache_key, first.cache_key);
     assert_eq!(second.width, first.width);
     assert_eq!(engine.label_compiler.section_cache_len(), 1);
@@ -42,7 +48,10 @@ fn overview_section_header_and_empty_hint_compile_cache_quantize_and_invalidate(
     let mut muted_spec = base_spec.clone();
     muted_spec.accent = false;
     muted_spec.badge = None;
-    let muted = engine.compile_overview_section_header(&muted_spec, ThemeRef::new(&tokens, 1));
+    let muted = engine.compile_overview_section(
+        OverviewSectionSpec::Header(&muted_spec),
+        ThemeRef::new(&tokens, 1),
+    );
     assert_ne!(muted.cache_key, first.cache_key);
     let accent_rgba = look.text_accent.premul_srgb(1.0);
     let has_accent = |instances: &[rune::render::Instance]| {
@@ -56,20 +65,47 @@ fn overview_section_header_and_empty_hint_compile_cache_quantize_and_invalidate(
     assert!(!has_accent(&muted.instances));
 
     // Theme revision bump invalidates cache key and clears stale cache entries.
-    let rev2 = engine.compile_overview_section_header(&base_spec, ThemeRef::new(&tokens, 2));
+    let rev2 = engine.compile_overview_section(
+        OverviewSectionSpec::Header(&base_spec),
+        ThemeRef::new(&tokens, 2),
+    );
     assert_ne!(rev2.cache_key, first.cache_key);
 
-    // Inline empty-workspace hint compiles cleanly on the shared atlas with distinct domain key.
-    let hint = engine.compile_overview_empty_workspace_hint(811, ThemeRef::new(&tokens, 2));
+    assert_empty_hints(&mut engine, &tokens, rev2.cache_key);
+    assert_section_bounds();
+}
+
+fn assert_empty_hints(engine: &mut SsdEngine, tokens: &SemanticTokens, header_key: u64) {
+    let hint = engine.compile_overview_section(
+        OverviewSectionSpec::EmptyHint {
+            width: 811,
+            kind: OverviewEmptyHintKind::Workspace,
+        },
+        ThemeRef::new(tokens, 2),
+    );
     assert!(!hint.instances.is_empty());
     assert_hint_dimensions(&hint);
     assert_eq!(
         hint.cache_key,
         overview_empty_workspace_hint_cache_key(811, 2)
     );
-    assert_ne!(hint.cache_key, rev2.cache_key);
+    assert_ne!(hint.cache_key, header_key);
 
-    assert_section_bounds();
+    let preview_hint = engine.compile_overview_section(
+        OverviewSectionSpec::EmptyHint {
+            width: 811,
+            kind: OverviewEmptyHintKind::Preview,
+        },
+        ThemeRef::new(tokens, 2),
+    );
+    assert!(!preview_hint.instances.is_empty());
+    assert_hint_dimensions(&preview_hint);
+    assert_eq!(
+        preview_hint.cache_key,
+        overview_empty_hint_cache_key(811, OverviewEmptyHintKind::Preview, 2)
+    );
+    assert_ne!(preview_hint.cache_key, hint.cache_key);
+    assert_ne!(preview_hint.cache_key, header_key);
 }
 
 fn assert_header_dimensions(first: &CompiledOverviewSectionHeader) {

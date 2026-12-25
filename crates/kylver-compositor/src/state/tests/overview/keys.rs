@@ -980,3 +980,118 @@ fn stashed_tutorial_multimonitor_destination_and_missing_output_label() {
     let spec = crate::state::overview::build_overview_filter_bar_spec(&state, 480);
     assert_eq!(kylver_ssd::filter_bar_action_label(&spec), None);
 }
+
+const MOD_CTRL: KeyModifiers = KeyModifiers {
+    ctrl: true,
+    mod_key: true,
+    shift: false,
+};
+
+fn empty_preview_fixture() -> (Display<KylverState>, KylverState, WindowId) {
+    let (display, mut state) = test_state("kylver-overview-empty-preview", Size::new(1280, 720));
+    state.dispatch(Action::SwitchWorkspace(3));
+    let _w3 = add_window(&mut state, "firefox", "Browser");
+    state.dispatch(Action::SwitchWorkspace(1));
+    let w1 = add_window(&mut state, "foot", "Terminal");
+    state.dispatch(Action::OpenOverview);
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(MOD, "2")));
+    (display, state, w1)
+}
+
+fn assert_ws_snapshot(state: &KylverState, active: u32, prev: u32, focused: Option<WindowId>) {
+    assert_eq!(
+        (
+            state.core.is_overview_active(),
+            state.core.active_workspace(),
+            state.core.prev_workspace(),
+            state.core.focused_window(),
+        ),
+        (false, active, prev, focused)
+    );
+}
+
+#[test]
+fn empty_preview_cancels_preserving_previous_workspace() {
+    let (_display, mut state, w1) = empty_preview_fixture();
+    let sections = &state.core.overview().sections;
+    assert_eq!(
+        (
+            state.core.overview().selected_item.is_none(),
+            state.core.prev_workspace(),
+            sections[0].badge.as_deref(),
+            sections[0].is_preview,
+            sections[1].badge.as_deref(),
+            sections[1].is_preview,
+            sections[1].is_empty_placeholder,
+        ),
+        (true, 3, Some("ORIGIN"), false, Some("PREVIEW"), true, true)
+    );
+    assert_swallowed(&state, &[("Return", SHIFT)]);
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Escape")));
+    assert_ws_snapshot(&state, 1, 3, Some(w1));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(MOD_CTRL, "Tab")));
+    assert_eq!(state.core.active_workspace(), 3);
+}
+
+#[test]
+fn empty_preview_confirms_with_enter_and_empty_origin_swallows() {
+    let (_display, mut state, _) = empty_preview_fixture();
+    let confirm = Action::CloseOverview {
+        mode: CloseOverviewMode::Confirm,
+    };
+    assert_actions(
+        &state,
+        &[
+            ("Return", PLAIN, confirm.clone()),
+            ("KP_Enter", PLAIN, confirm),
+        ],
+    );
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Return")));
+    assert_ws_snapshot(&state, 2, 1, None);
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(MOD_CTRL, "Tab")));
+    assert_eq!(state.core.active_workspace(), 1);
+
+    state.dispatch(Action::SwitchWorkspace(2));
+    state.dispatch(Action::OpenOverview);
+    assert_swallowed(&state, &[("Return", PLAIN), ("KP_Enter", PLAIN)]);
+}
+
+#[test]
+fn empty_preview_confirmability_rejects_selection_filter_and_notice() {
+    use crate::state::overview_can_confirm_empty_preview;
+
+    let (_display, mut state, w1) = empty_preview_fixture();
+    assert!(overview_can_confirm_empty_preview(state.core.overview()));
+
+    state.dispatch(Action::OverviewSelectWindow(w1));
+    assert!(!overview_can_confirm_empty_preview(state.core.overview()));
+    assert_actions(
+        &state,
+        &[(
+            "Return",
+            PLAIN,
+            Action::CloseOverview {
+                mode: CloseOverviewMode::Confirm,
+            },
+        )],
+    );
+
+    let (_display, mut state, _) = empty_preview_fixture();
+    state.dispatch(Action::OverviewSetFilter("foot".to_owned()));
+    assert!(!overview_can_confirm_empty_preview(state.core.overview()));
+
+    let (_display, mut state, w1) = empty_preview_fixture();
+    state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
+        desktop_id: "org.example.foot".to_owned(),
+        name: "Foot".to_owned(),
+        app_id: "foot".to_owned(),
+        exec_basename: "foot".to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }]));
+    state.dispatch(Action::OverviewSetFilter("foot".to_owned()));
+    state.dispatch(Action::WindowRemoved { id: w1 });
+    assert_eq!(state.core.overview().selected_item, None);
+    assert!(state.core.overview().selection_notice.is_some());
+    assert!(!overview_can_confirm_empty_preview(state.core.overview()));
+    assert_swallowed(&state, &[("Return", PLAIN)]);
+}

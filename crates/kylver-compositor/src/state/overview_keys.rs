@@ -200,11 +200,23 @@ fn overview_close_selected_if_unfiltered(overview: &OverviewState) -> OverviewKe
     }
 }
 
+pub(crate) fn overview_can_confirm_empty_preview(overview: &OverviewState) -> bool {
+    !overview.is_filtered()
+        && overview.selected_item.is_none()
+        && overview.selection_notice.is_none()
+        && overview.workspace != overview.origin_workspace
+}
+
 fn overview_confirm_outcome(
     modifiers: KeyModifiers,
     overview: &OverviewState,
 ) -> OverviewKeyOutcome {
     if overview.selected_item.is_none() {
+        if !modifiers.shift && overview_can_confirm_empty_preview(overview) {
+            return OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
+                mode: CloseOverviewMode::Confirm,
+            }]);
+        }
         return OverviewKeyOutcome::Swallow;
     }
     let mode = if modifiers.shift {

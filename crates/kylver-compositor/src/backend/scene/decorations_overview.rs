@@ -13,9 +13,9 @@ use kylver_gpu::{
     DecorationDrawOutput, DecorationSurfaceId, GpuError, SceneTextureKey, VulkanHostContext,
 };
 use kylver_ssd::{
-    DEFAULT_LABEL_HEIGHT, OverviewEmptyStateSpec, OverviewFilterBarSpec, OverviewGhostCardSpec,
-    OverviewSectionHeaderSpec, OverviewStashRestoreInfo, OverviewTargetStripSpec, SsdEngine,
-    ThemeRef, WindowLabelSpec,
+    DEFAULT_LABEL_HEIGHT, OverviewEmptyHintKind, OverviewEmptyStateSpec, OverviewFilterBarSpec,
+    OverviewGhostCardSpec, OverviewSectionHeaderSpec, OverviewSectionSpec,
+    OverviewStashRestoreInfo, OverviewTargetStripSpec, SsdEngine, ThemeRef, WindowLabelSpec,
 };
 use kylver_tokens::SemanticTokens;
 use tracing::warn;
@@ -45,6 +45,7 @@ pub(super) struct OverviewSyncContext<'a> {
     pub(super) tokens: &'a SemanticTokens,
     pub(super) theme_rev: u64,
     pub(super) viewport: OverviewViewport,
+    pub(super) can_confirm_empty_preview: bool,
 }
 
 #[derive(Default)]
@@ -61,6 +62,17 @@ fn is_y_span_visible(y: f32, height: f32, viewport: OverviewViewport) -> bool {
 
 fn plan_tuple(meta: DecorationDrawOutput, w: u32, h: u32) -> SurfacePlanTuple {
     (meta.surface_id, w, h, meta.target_width, meta.target_height)
+}
+
+pub(super) const fn overview_empty_hint_kind(
+    is_preview: bool,
+    can_confirm_empty_preview: bool,
+) -> OverviewEmptyHintKind {
+    if is_preview && can_confirm_empty_preview {
+        OverviewEmptyHintKind::Preview
+    } else {
+        OverviewEmptyHintKind::Workspace
+    }
 }
 
 fn notice_target_strip_spec(
@@ -157,72 +169,106 @@ impl StageBSceneHost {
         Some(meta)
     }
 
-    fn sync_single_overview_section(
+    fn render_overview_section_header(
+        &mut self,
+        sec_and_preview: (&OverviewSectionHeaderGeometry, bool),
+        ssd_and_ov: (&mut SsdEngine, &OverviewSyncContext<'_>),
+        keep_and_updated: (&mut HashSet<u64>, &mut bool),
+    ) -> Option<SurfacePlanTuple> {
+        let (sec, has_preview) = sec_and_preview;
+        let (ssd_engine, ov) = ssd_and_ov;
+        let (keep_section_keys, updated) = keep_and_updated;
+        let hy = sec.rect.y - ov.viewport.origin_y - ov.viewport.scroll_y;
+        if !is_y_span_visible(hy, sec.rect.height, ov.viewport) {
+            return None;
+        }
+        let accent = sec.is_preview
+            || (!has_preview
+                && matches!(
+                    sec.kind,
+                    OverviewSectionKind::Workspace {
+                        is_active: true,
+                        ..
+                    }
+                ));
+        let spec = OverviewSectionHeaderSpec {
+            label: sec.label.clone(),
+            badge: sec.badge.clone(),
+            width: sec.rect.width.round().max(1.0) as u32,
+            accent,
+            is_empty_placeholder: sec.is_empty_placeholder,
+        };
+        let compiled = ssd_engine.compile_overview_section(
+            OverviewSectionSpec::Header(&spec),
+            ThemeRef::new(ov.tokens, ov.theme_rev),
+        );
+        keep_section_keys.insert(compiled.cache_key);
+        let res = self.decoration_host.render_overview_section_header(
+            ov.ctx,
+            compiled.cache_key,
+            compiled.width,
+            compiled.height,
+            &compiled.instances,
+            ssd_engine.glyph_atlas(),
+        );
+        self.finish_overview_deco_pass(res, "overview section header", updated)
+            .map(|m| plan_tuple(m, compiled.width, compiled.height))
+    }
+
+    fn render_overview_empty_hint(
         &mut self,
         sec: &OverviewSectionHeaderGeometry,
         ssd_and_ov: (&mut SsdEngine, &OverviewSyncContext<'_>),
         keep_and_updated: (&mut HashSet<u64>, &mut bool),
-    ) -> OverviewSectionRenderPlan {
+    ) -> Option<SurfacePlanTuple> {
         let (ssd_engine, ov) = ssd_and_ov;
         let (keep_section_keys, updated) = keep_and_updated;
-        let hy = sec.rect.y - ov.viewport.origin_y - ov.viewport.scroll_y;
+        let hint_y = sec.rect.y - ov.viewport.origin_y - ov.viewport.scroll_y
+            + SECTION_HEADER_HEIGHT
+            + SECTION_HEADER_GAP;
+        if !sec.is_empty_placeholder
+            || !is_y_span_visible(hint_y, EMPTY_SECTION_PLACEHOLDER_HEIGHT, ov.viewport)
+        {
+            return None;
+        }
         let width_px = sec.rect.width.round().max(1.0) as u32;
-
-        let header = if is_y_span_visible(hy, sec.rect.height, ov.viewport) {
-            let accent = matches!(
-                sec.kind,
-                OverviewSectionKind::Workspace {
-                    is_active: true,
-                    ..
-                }
-            );
-            let spec = OverviewSectionHeaderSpec {
-                label: sec.label.clone(),
-                badge: sec.badge.clone(),
+        let hint_kind = overview_empty_hint_kind(sec.is_preview, ov.can_confirm_empty_preview);
+        let compiled = ssd_engine.compile_overview_section(
+            OverviewSectionSpec::EmptyHint {
                 width: width_px,
-                accent,
-                is_empty_placeholder: sec.is_empty_placeholder,
-            };
-            let compiled = ssd_engine
-                .compile_overview_section_header(&spec, ThemeRef::new(ov.tokens, ov.theme_rev));
-            keep_section_keys.insert(compiled.cache_key);
-            let res = self.decoration_host.render_overview_section_header(
-                ov.ctx,
-                compiled.cache_key,
-                compiled.width,
-                compiled.height,
-                &compiled.instances,
-                ssd_engine.glyph_atlas(),
-            );
-            self.finish_overview_deco_pass(res, "overview section header", updated)
-                .map(|m| plan_tuple(m, compiled.width, compiled.height))
-        } else {
-            None
-        };
+                kind: hint_kind,
+            },
+            ThemeRef::new(ov.tokens, ov.theme_rev),
+        );
+        keep_section_keys.insert(compiled.cache_key);
+        let res = self.decoration_host.render_overview_section_header(
+            ov.ctx,
+            compiled.cache_key,
+            compiled.width,
+            compiled.height,
+            &compiled.instances,
+            ssd_engine.glyph_atlas(),
+        );
+        self.finish_overview_deco_pass(res, "overview empty workspace hint", updated)
+            .map(|m| plan_tuple(m, compiled.width, compiled.height))
+    }
 
-        let hint_y = hy + SECTION_HEADER_HEIGHT + SECTION_HEADER_GAP;
-        let show_hint = sec.is_empty_placeholder
-            && is_y_span_visible(hint_y, EMPTY_SECTION_PLACEHOLDER_HEIGHT, ov.viewport);
-        let empty_hint = if show_hint {
-            let compiled = ssd_engine.compile_overview_empty_workspace_hint(
-                width_px,
-                ThemeRef::new(ov.tokens, ov.theme_rev),
-            );
-            keep_section_keys.insert(compiled.cache_key);
-            let res = self.decoration_host.render_overview_section_header(
-                ov.ctx,
-                compiled.cache_key,
-                compiled.width,
-                compiled.height,
-                &compiled.instances,
-                ssd_engine.glyph_atlas(),
-            );
-            self.finish_overview_deco_pass(res, "overview empty workspace hint", updated)
-                .map(|m| plan_tuple(m, compiled.width, compiled.height))
-        } else {
-            None
-        };
-
+    fn sync_single_overview_section(
+        &mut self,
+        sec_and_preview: (&OverviewSectionHeaderGeometry, bool),
+        ssd_and_ov: (&mut SsdEngine, &OverviewSyncContext<'_>),
+        keep_and_updated: (&mut HashSet<u64>, &mut bool),
+    ) -> OverviewSectionRenderPlan {
+        let (sec, _) = sec_and_preview;
+        let (ssd_engine, ov) = ssd_and_ov;
+        let (keep_section_keys, updated) = keep_and_updated;
+        let header = self.render_overview_section_header(
+            sec_and_preview,
+            (ssd_engine, ov),
+            (keep_section_keys, updated),
+        );
+        let empty_hint =
+            self.render_overview_empty_hint(sec, (ssd_engine, ov), (keep_section_keys, updated));
         OverviewSectionRenderPlan { header, empty_hint }
     }
 
@@ -523,11 +569,12 @@ impl StageBSceneHost {
         }
 
         let sections_snapshot = state.core.overview().sections.clone();
+        let has_preview = sections_snapshot.iter().any(|sec| sec.is_preview);
         self.overview_section_plans = sections_snapshot
             .iter()
             .map(|sec| {
                 self.sync_single_overview_section(
-                    sec,
+                    (sec, has_preview),
                     (&mut state.ssd_engine, ov),
                     (&mut keep.sections, updated),
                 )

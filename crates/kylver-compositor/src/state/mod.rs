@@ -136,6 +136,7 @@ mod output_color;
 mod outputs;
 pub(crate) mod overview;
 mod overview_keys;
+pub(crate) use overview_keys::overview_can_confirm_empty_preview;
 mod overview_rescue;
 mod placement;
 mod scene;

@@ -84,11 +84,12 @@ pub use overview_ghost::{
     overview_ghost_card_cache_key,
 };
 pub use overview_section::{
-    CompiledOverviewSectionHeader, OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
-    OVERVIEW_EMPTY_WORKSPACE_HINT_TEXT, OVERVIEW_SECTION_HEADER_HEIGHT, OVERVIEW_SECTION_MAX_WIDTH,
-    OVERVIEW_SECTION_MIN_WIDTH, OVERVIEW_SECTION_WIDTH_BUCKET_PX, OverviewSectionHeaderSpec,
-    overview_empty_workspace_hint_cache_key, overview_section_header_cache_key,
-    quantize_section_header_width,
+    CompiledOverviewSectionHeader, OVERVIEW_EMPTY_PREVIEW_HINT_TEXT,
+    OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT, OVERVIEW_EMPTY_WORKSPACE_HINT_TEXT,
+    OVERVIEW_SECTION_HEADER_HEIGHT, OVERVIEW_SECTION_MAX_WIDTH, OVERVIEW_SECTION_MIN_WIDTH,
+    OVERVIEW_SECTION_WIDTH_BUCKET_PX, OverviewEmptyHintKind, OverviewSectionHeaderSpec,
+    overview_empty_hint_cache_key, overview_empty_workspace_hint_cache_key,
+    overview_section_header_cache_key, quantize_section_header_width,
 };
 pub use overview_target::{
     OVERVIEW_STASH_TARGET_STRIP_HEIGHT, OVERVIEW_STASH_TARGET_STRIP_MAX_WIDTH,
@@ -123,6 +124,14 @@ pub enum OverviewHudSpec<'a> {
     FilterBar(&'a OverviewFilterBarSpec),
     EmptyState(&'a OverviewEmptyStateSpec),
     TargetStrip(&'a OverviewTargetStripSpec),
+}
+
+pub enum OverviewSectionSpec<'a> {
+    Header(&'a OverviewSectionHeaderSpec),
+    EmptyHint {
+        width: u32,
+        kind: OverviewEmptyHintKind,
+    },
 }
 
 /// Stateful compositor-side SSD engine coordinating token look caching, per-window decoration
@@ -312,34 +321,20 @@ impl SsdEngine {
         })
     }
 
-    /// Compiles an overview section divider header (`WORKSPACE 1`, `WORKSPACE 2 · DP-2`, `STASH`)
-    /// into Rune GPU instances backed by this engine's shared CPU-rasterized glyph [`Atlas`].
     #[must_use]
-    pub fn compile_overview_section_header(
+    pub fn compile_overview_section(
         &mut self,
-        spec: &OverviewSectionHeaderSpec,
+        spec: OverviewSectionSpec<'_>,
         theme: ThemeRef<'_>,
     ) -> CompiledOverviewSectionHeader {
-        self.compile_themed(
-            spec,
-            theme,
-            label::LabelCompiler::compile_overview_section_header,
-        )
-    }
-
-    /// Compiles the compact inline empty-workspace hint strip rendered beneath an empty active
-    /// workspace section into Rune GPU instances backed by this engine's shared glyph [`Atlas`].
-    #[must_use]
-    pub fn compile_overview_empty_workspace_hint(
-        &mut self,
-        width: u32,
-        theme: ThemeRef<'_>,
-    ) -> CompiledOverviewSectionHeader {
-        self.compile_themed(
-            width,
-            theme,
-            label::LabelCompiler::compile_overview_empty_workspace_hint,
-        )
+        self.compile_themed(spec, theme, |compiler, section, look, rev| match section {
+            OverviewSectionSpec::Header(s) => {
+                compiler.compile_overview_section_header(s, look, rev)
+            }
+            OverviewSectionSpec::EmptyHint { width, kind } => {
+                compiler.compile_overview_empty_hint((width, kind), look, rev)
+            }
+        })
     }
 
     /// Compiles a uniform square overview card frame variant into Rune GPU instances backed by
