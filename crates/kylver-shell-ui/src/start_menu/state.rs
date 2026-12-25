@@ -34,6 +34,7 @@ mod routes;
 mod selection;
 mod shortcuts;
 
+pub(crate) use actions::RowActionVerb;
 use home::augment_menu_tree;
 pub(crate) use shortcuts::{
     PIN_SHORTCUT_MODIFIER, PinShortcutRange, default_launcher_shortcut, format_pin_shortcut,

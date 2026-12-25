@@ -5,11 +5,194 @@
 use std::path::Path;
 
 use kylver_services::launcher::actions::parse_exec_argv;
-use kylver_services::launcher::{LauncherActionKind, PowerActionKind};
+use kylver_services::launcher::{DisplayRow, LauncherActionKind, OpenWindowEntry, PowerActionKind};
 use kylver_shell_core::{ShellAction, ShellDispatcher};
 use rune::Tx;
 
-use super::{StartMenuState, session_power_action_for};
+use super::selection::Pane;
+use super::{RELOAD_THEME_ITEM_ID, StartMenuState, session_power_action_for};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RowActionVerb {
+    pub(crate) row_detail: String,
+    pub(crate) action_label: String,
+}
+
+impl StartMenuState {
+    pub(crate) fn row_action_verb(&self, row: &DisplayRow) -> RowActionVerb {
+        if row.item_id == RELOAD_THEME_ITEM_ID {
+            return RowActionVerb {
+                row_detail: row.detail.clone(),
+                action_label: "Reload Theme".to_owned(),
+            };
+        }
+        match &row.action_kind {
+            LauncherActionKind::LaunchApp { .. } => {
+                let action_label = format!("Launch {}", row.label);
+                let row_detail = if row.detail.is_empty() || row.detail.eq_ignore_ascii_case("Apps")
+                {
+                    action_label.clone()
+                } else {
+                    format!("Launch · {}", row.detail)
+                };
+                RowActionVerb {
+                    row_detail,
+                    action_label,
+                }
+            }
+            LauncherActionKind::FocusWindow { window_id } => {
+                self.focus_window_verb(row, *window_id)
+            }
+            _ => RowActionVerb {
+                row_detail: row.detail.clone(),
+                action_label: self.action_verb_for(&row.action_kind, &row.label),
+            },
+        }
+    }
+
+    pub(crate) fn selected_footer_verb(&self) -> Option<String> {
+        let label = match self.active_pane() {
+            Pane::Search => {
+                let entry = self.selected_search_row()?;
+                self.row_action_verb(&entry.row).action_label
+            }
+            Pane::Browse => {
+                let idx = self.pane_selection(Pane::Browse)?;
+                let row = self.browse_rows.get(idx)?;
+                self.row_action_verb(row).action_label
+            }
+            Pane::Menu => {
+                let idx = self.pane_selection(Pane::Menu)?;
+                let row = self.tree_rows.get(idx)?;
+                if row.is_folder {
+                    "Open".to_owned()
+                } else if row.item_id == RELOAD_THEME_ITEM_ID {
+                    "Reload Theme".to_owned()
+                } else {
+                    self.action_verb_for(&row.action_kind, &row.label)
+                }
+            }
+            Pane::Pinned => {
+                let idx = self.pane_selection(Pane::Pinned)?;
+                let tile = self.pinned_tiles.get(idx)?;
+                if tile.item_id == RELOAD_THEME_ITEM_ID {
+                    "Reload Theme".to_owned()
+                } else {
+                    self.action_verb_for(&tile.action_kind, &tile.label)
+                }
+            }
+        };
+        (!label.is_empty()).then_some(label)
+    }
+
+    fn action_verb_for(&self, action: &LauncherActionKind, label: &str) -> String {
+        match action {
+            LauncherActionKind::LaunchApp { .. } => format!("Launch {label}"),
+            LauncherActionKind::FocusWindow { window_id } => {
+                self.focus_window_action_label(*window_id, label, "")
+            }
+            LauncherActionKind::OpenFile { .. }
+            | LauncherActionKind::OpenModal { .. }
+            | LauncherActionKind::OpenSettings { .. }
+            | LauncherActionKind::Submenu { .. }
+            | LauncherActionKind::BuiltInRoute { .. } => format!("Open {label}"),
+            LauncherActionKind::SwitchTheme { .. } => format!("Apply {label}"),
+            LauncherActionKind::PowerAction { .. } => label.to_owned(),
+            LauncherActionKind::CopyText { .. } => "Copy & Close".to_owned(),
+            LauncherActionKind::RunCommand { .. } => format!("Run {label}"),
+            LauncherActionKind::None => String::new(),
+        }
+    }
+
+    fn focus_window_verb(&self, row: &DisplayRow, window_id: u64) -> RowActionVerb {
+        self.focus_window_verb_parts(window_id, &row.label, &row.detail)
+    }
+
+    fn focus_window_action_label(&self, window_id: u64, label: &str, detail: &str) -> String {
+        self.focus_window_verb_parts(window_id, label, detail)
+            .action_label
+    }
+
+    fn focus_window_verb_parts(
+        &self,
+        window_id: u64,
+        fallback_label: &str,
+        fallback_detail: &str,
+    ) -> RowActionVerb {
+        let Some(win) = self
+            .launcher
+            .open_windows
+            .iter()
+            .find(|entry| entry.window_id == window_id)
+        else {
+            let action_label = fallback_window_label(fallback_label, fallback_detail);
+            return RowActionVerb {
+                row_detail: action_label.clone(),
+                action_label,
+            };
+        };
+        let app_name = self.resolve_window_app_name(&win.app_id);
+        let title = win.display_label();
+        let qualifiers = self.window_qualifiers(win);
+        let title_matches_app = app_name.is_empty() || title.eq_ignore_ascii_case(app_name);
+        let row_target = if title_matches_app {
+            title.as_str()
+        } else {
+            app_name
+        };
+        let row_detail = format!("Switch to {row_target} · {qualifiers}");
+        let action_label = if title_matches_app {
+            format!("Switch to {title} · {qualifiers}")
+        } else {
+            format!("Switch to {title} · {app_name} · {qualifiers}")
+        };
+        RowActionVerb {
+            row_detail,
+            action_label,
+        }
+    }
+
+    fn window_qualifiers(&self, win: &OpenWindowEntry) -> String {
+        let mut parts = vec![format!("Workspace {}", win.workspace_id)];
+        if win.focused {
+            parts.push("Focused".to_owned());
+        } else if win.floating {
+            parts.push("Floating".to_owned());
+        }
+        if self.is_duplicate_open_window(win) {
+            parts.push(format!("Window #{}", win.window_id));
+        }
+        parts.join(" · ")
+    }
+
+    fn is_duplicate_open_window(&self, win: &OpenWindowEntry) -> bool {
+        let key = win.identity_key();
+        self.launcher
+            .open_windows
+            .iter()
+            .filter(|other| other.identity_key() == key)
+            .nth(1)
+            .is_some()
+    }
+
+    fn resolve_window_app_name<'a>(&'a self, app_id: &'a str) -> &'a str {
+        let trimmed = app_id.trim();
+        if trimmed.is_empty() {
+            return "";
+        }
+        self.launcher
+            .apps
+            .iter()
+            .find(|app| {
+                app.desktop_id.eq_ignore_ascii_case(trimmed)
+                    || app
+                        .startup_wm_class
+                        .as_deref()
+                        .is_some_and(|wm_class| wm_class.eq_ignore_ascii_case(trimmed))
+            })
+            .map_or(trimmed, |app| app.name.as_str())
+    }
+}
 
 impl StartMenuState {
     /// Queues a [`ShellAction`] to be drained into [`ShellDispatcher`] after the current event.
@@ -131,5 +314,13 @@ impl StartMenuState {
         self.set_status_hint(format!("Applied theme {preset}"));
         self.rebuild_tree_rows();
         self.queue_action(ShellAction::ApplyThemePreset(preset));
+    }
+}
+
+fn fallback_window_label(label: &str, detail: &str) -> String {
+    if detail.is_empty() {
+        format!("Switch to {label}")
+    } else {
+        format!("Switch to {label} · {detail}")
     }
 }

@@ -17,12 +17,17 @@ const OMACAST_FOOTER_HEIGHT: f32 = 46.0;
 const OMACAST_FOOTER_ACTION_SIZE: f32 = 28.0;
 
 fn default_footer_legend(state: &StartMenuState) -> String {
+    let verb = state.selected_footer_verb();
+    let verb = verb.as_deref().unwrap_or("Open");
     match state.pinned_shortcut_range() {
         Some(range) => {
             let noun = if range.count == 1 { "Pin" } else { "Pins" };
-            format!("↑↓ Navigate · ↵ Open · {} {noun} · Esc Close", range.label)
+            format!(
+                "↑↓ Navigate · ↵ {verb} · {} {noun} · Esc Close",
+                range.label
+            )
         }
-        None => "↑↓ Navigate · ↵ Open · Esc Close".to_owned(),
+        None => format!("↑↓ Navigate · ↵ {verb} · Esc Close"),
     }
 }
 
@@ -57,11 +62,23 @@ fn footer_hint_row(
         .child(retry_copy_button(look, interactive))
 }
 
-fn scoped_search_legend(scope: &str, empty: bool) -> String {
+fn scoped_search_legend(scope: &str, empty: bool, verb: Option<&str>) -> String {
     if empty {
-        format!("No matches in {scope} · ↵ Search everywhere · Esc Clear")
-    } else {
-        format!("Searching {scope} · Ctrl+↵ Search everywhere · Esc Clear")
+        return format!("No matches in {scope} · ↵ Search everywhere · Esc Clear");
+    }
+    match verb {
+        Some(action) => format!("↵ {action} · Ctrl+↵ Search everywhere · Esc Clear"),
+        None => format!("Searching {scope} · Ctrl+↵ Search everywhere · Esc Clear"),
+    }
+}
+
+fn search_legend(state: &StartMenuState) -> String {
+    if state.search_rows.is_empty() {
+        return "Esc Clear".to_owned();
+    }
+    match state.selected_footer_verb() {
+        Some(verb) => format!("↵ {verb} · Esc Clear"),
+        None => default_footer_legend(state),
     }
 }
 
@@ -81,13 +98,17 @@ fn footer_legend(state: &StartMenuState) -> String {
         return "↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear".to_owned();
     }
     if let Some(scope) = state.search_scope_label().filter(|_| state.is_searching()) {
-        return scoped_search_legend(&scope, state.search_rows.is_empty());
+        let verb = state.selected_footer_verb();
+        return scoped_search_legend(&scope, state.search_rows.is_empty(), verb.as_deref());
     }
     if let Some(entry) = state
         .selected_search_row()
         .filter(|entry| entry.row.kind == MenuKind::Calculator)
     {
         return calculator_legend(&entry.row.action_kind);
+    }
+    if state.is_searching() {
+        return search_legend(state);
     }
     default_footer_legend(state)
 }

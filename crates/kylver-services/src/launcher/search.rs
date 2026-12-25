@@ -5,6 +5,7 @@
 //! helpers and pluggable [`SearchProvider`] implementations registered in [`ProviderRegistry`].
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::launcher::LauncherSnapshot;
@@ -461,10 +462,14 @@ pub fn build_display_rows(
     }
 
     if active == "windows" {
+        let duplicates = window_duplicate_counts(open_windows);
         return open_windows
             .iter()
             .enumerate()
-            .map(|(idx, win)| window_to_row(win, i64::try_from(idx).unwrap_or(0)))
+            .map(|(idx, win)| {
+                let disambiguate = is_duplicate_window(win, &duplicates);
+                window_to_row(win, i64::try_from(idx).unwrap_or(0), disambiguate)
+            })
             .collect();
     }
 
@@ -623,6 +628,7 @@ fn search_open_window_rows(
         return Vec::new();
     }
     let needle = trimmed_query.to_lowercase();
+    let duplicates = window_duplicate_counts(open_windows);
     let mut results = Vec::new();
     for (idx, win) in open_windows.iter().enumerate() {
         let label = win.display_label();
@@ -642,10 +648,28 @@ fn search_open_window_rows(
                 .unwrap_or(MAX_INDEX_KEY)
                 .min(MAX_INDEX_KEY);
             let score = base_score.saturating_add(idx_key);
-            results.push(window_to_row(win, score));
+            let disambiguate = is_duplicate_window(win, &duplicates);
+            results.push(window_to_row(win, score, disambiguate));
         }
     }
     results
+}
+
+fn window_duplicate_counts(
+    open_windows: &[OpenWindowEntry],
+) -> HashMap<(String, String, u32), usize> {
+    let mut counts = HashMap::new();
+    for win in open_windows {
+        *counts.entry(win.identity_key()).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn is_duplicate_window(
+    win: &OpenWindowEntry,
+    counts: &HashMap<(String, String, u32), usize>,
+) -> bool {
+    counts.get(&win.identity_key()).copied().unwrap_or(0) > 1
 }
 
 fn search_recent_file_rows(
@@ -710,7 +734,7 @@ fn make_display_row(
     }
 }
 
-fn window_to_row(win: &OpenWindowEntry, score: i64) -> DisplayRow {
+fn window_to_row(win: &OpenWindowEntry, score: i64, disambiguate: bool) -> DisplayRow {
     let label = win.display_label();
     DisplayRow {
         provider_id: OPEN_WINDOW_PROVIDER_ID.to_owned(),
@@ -723,7 +747,7 @@ fn window_to_row(win: &OpenWindowEntry, score: i64) -> DisplayRow {
         app_id: win.app_id.clone(),
         label: label.clone(),
         target: String::new(),
-        detail: win.detail(),
+        detail: win.detail_with_disambiguation(disambiguate),
         path: format!("Open Windows › {label}"),
         child_count: 0,
         action_kind: LauncherActionKind::FocusWindow {
@@ -1117,5 +1141,59 @@ mod tests {
                 == LauncherActionKind::OpenModal {
                     modal_id: "kylver.clipboard".to_owned(),
                 }));
+    }
+
+    #[test]
+    fn duplicate_windows_include_window_id_only_when_needed() {
+        let windows = vec![
+            OpenWindowEntry {
+                window_id: 103,
+                app_id: "spotify".to_owned(),
+                title: "Spotify".to_owned(),
+                workspace_id: 1,
+                focused: false,
+                floating: false,
+                fullscreen: false,
+            },
+            OpenWindowEntry {
+                window_id: 104,
+                app_id: "spotify".to_owned(),
+                title: "Spotify".to_owned(),
+                workspace_id: 1,
+                focused: true,
+                floating: false,
+                fullscreen: false,
+            },
+            OpenWindowEntry {
+                window_id: 105,
+                app_id: "spotify".to_owned(),
+                title: "Spotify".to_owned(),
+                workspace_id: 2,
+                focused: false,
+                floating: false,
+                fullscreen: false,
+            },
+        ];
+        let tree = build_kylver_menu_tree::<&str>(&[], &[]);
+        let pins = PinStore::default();
+
+        let searched = build_display_rows(&tree, &pins, &windows, &[], "root", "spotify", true);
+        let browse = build_display_rows(&tree, &pins, &windows, &[], "windows", "", true);
+        for rows in [searched, browse] {
+            let detail = |id: &str| {
+                rows.iter()
+                    .find(|r| r.item_id == id)
+                    .map(|r| r.detail.as_str())
+            };
+            assert_eq!(
+                detail("window.103"),
+                Some("Workspace 1 · spotify · Window #103")
+            );
+            assert_eq!(
+                detail("window.104"),
+                Some("Workspace 1 · spotify · Focused · Window #104")
+            );
+            assert_eq!(detail("window.105"), Some("Workspace 2 · spotify"));
+        }
     }
 }
