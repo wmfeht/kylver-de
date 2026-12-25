@@ -15,7 +15,8 @@ use super::hdr_view::native_hdr_controls;
 use super::output_view::output_tab;
 use super::sdr_view::sdr_to_hdr_controls;
 use super::state::{
-    HDR_POPOVER_MARGIN_PX, HDR_POPOVER_TOP_OFFSET_PX, HdrPopoverState, HdrPopoverTab,
+    HDR_BODY_SCROLL_KEY, HDR_POPOVER_MARGIN_PX, HDR_POPOVER_TOP_OFFSET_PX, HdrPopoverState,
+    HdrPopoverTab,
 };
 
 pub(super) fn lerp(norm: f32, min: f32, max: f32) -> f32 {
@@ -24,7 +25,7 @@ pub(super) fn lerp(norm: f32, min: f32, max: f32) -> f32 {
 
 fn scroll_body(content: El, body_max_h: f32) -> El {
     col()
-        .key("hdr-popover-body-scroll")
+        .key(HDR_BODY_SCROLL_KEY)
         .w_full()
         .max_h(body_max_h)
         .shrink()
