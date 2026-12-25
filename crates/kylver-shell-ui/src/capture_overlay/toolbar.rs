@@ -228,7 +228,7 @@ impl Toolbar<'_> {
             IconName::Camera
         };
         let cta_fg = look.text_strong;
-        row()
+        let btn = row()
             .key("cap-cta-go")
             .role("button")
             .label(cta_label)
@@ -238,16 +238,20 @@ impl Toolbar<'_> {
             .items_center()
             .radius(self.btn_r)
             .fill(self.accent)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut CaptureOverlayState| {
-                s.commit_capture();
-            })
             .child(icon_el(cta_icon, 14.0, cta_fg))
             .child(
                 text(cta_label)
                     .font(TextStyle::new(12.5, 600.0))
                     .color(cta_fg),
-            )
+            );
+        if self.state.can_commit() {
+            btn.cursor(Cursor::Pointer)
+                .on_press(|s: &mut CaptureOverlayState| {
+                    s.commit_capture();
+                })
+        } else {
+            btn.disabled(true).opacity(0.4).cursor(Cursor::Default)
+        }
     }
 
     fn cancel_button(&self) -> El {

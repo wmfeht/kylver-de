@@ -77,6 +77,7 @@ pub struct CaptureOverlayState {
     pub fps: u32,
     /// Active dragged region `[x, y, width, height]` in logical pixels.
     pub selection: Option<[f32; 4]>,
+    region_too_small: bool,
     /// Pointer start coordinate while actively dragging a new selection box.
     drag_start: Option<(f32, f32)>,
     /// Pointer offset from selection top-left while dragging an existing selection box.
@@ -111,6 +112,7 @@ impl Default for CaptureOverlayState {
             audio: CaptureAudioMode::None,
             fps: 60,
             selection: None,
+            region_too_small: false,
             drag_start: None,
             move_offset: None,
             pointer_pos: (0.0, 0.0),
@@ -187,6 +189,7 @@ impl CaptureOverlayState {
             self.target_kind = CaptureTargetKind::Region;
         }
         self.selection = None;
+        self.region_too_small = false;
         self.drag_start = None;
         self.move_offset = None;
         self.refresh_hovered_window();
@@ -217,6 +220,7 @@ impl CaptureOverlayState {
         self.move_offset = None;
         if kind != CaptureTargetKind::Region {
             self.selection = None;
+            self.region_too_small = false;
         }
         self.refresh_hovered_window();
     }
@@ -405,8 +409,12 @@ impl CaptureOverlayState {
     fn finish_region_drag(&mut self) -> bool {
         let was_dragging = self.drag_start.take().is_some();
         let was_moving = self.move_offset.take().is_some();
-        if was_dragging && self.selection_is_too_small() {
-            self.selection = None;
+        if was_dragging {
+            let too_small = self.selection_is_too_small();
+            if too_small {
+                self.selection = None;
+            }
+            self.region_too_small = too_small;
         }
         was_dragging || was_moving
     }
@@ -502,7 +510,9 @@ impl CaptureOverlayState {
     /// Resolves the active [`CaptureTarget`], closes the overlay, and queues the compositor
     /// [`ShellAction::CaptureRequest`].
     pub fn commit_capture(&mut self) {
-        let target = self.resolved_target();
+        let Some(target) = self.resolved_target() else {
+            return;
+        };
         let (action_tag, capture_action) = match self.mode {
             CaptureOverlayMode::Screenshot => (
                 "screenshot",
@@ -534,33 +544,45 @@ impl CaptureOverlayState {
         }
     }
 
-    /// Resolves the concrete [`CaptureTarget`] for the current selection or hover state.
     #[must_use]
-    pub fn resolved_target(&self) -> CaptureTarget {
+    pub const fn region_too_small(&self) -> bool {
+        self.region_too_small
+    }
+
+    #[must_use]
+    pub fn can_commit(&self) -> bool {
+        self.resolved_target().is_some()
+    }
+
+    #[must_use]
+    pub fn resolved_target(&self) -> Option<CaptureTarget> {
         match self.target_kind {
-            CaptureTargetKind::Region => {
-                if let Some([x, y, w, h]) = self.capture_region() {
-                    CaptureTarget::Region {
-                        x: x.round() as i32,
-                        y: y.round() as i32,
-                        width: (w.round() as u32).max(1),
-                        height: (h.round() as u32).max(1),
-                    }
-                } else {
-                    CaptureTarget::FullScreen
-                }
-            }
-            CaptureTargetKind::Window => {
-                if let Some(id) = self.hovered_window_id {
-                    CaptureTarget::Window { id }
-                } else if let Some(focused) = self.active_windows.iter().find(|w| w.focused) {
-                    CaptureTarget::Window { id: focused.id }
-                } else {
-                    CaptureTarget::FullScreen
-                }
-            }
-            CaptureTargetKind::FullScreen => CaptureTarget::FullScreen,
+            CaptureTargetKind::Region => self.resolved_region_target(),
+            CaptureTargetKind::Window => Some(self.resolved_window_target()),
+            CaptureTargetKind::FullScreen => Some(CaptureTarget::FullScreen),
         }
+    }
+
+    fn resolved_region_target(&self) -> Option<CaptureTarget> {
+        if let Some([x, y, w, h]) = self.capture_region() {
+            return Some(CaptureTarget::Region {
+                x: x.round() as i32,
+                y: y.round() as i32,
+                width: (w.round() as u32).max(1),
+                height: (h.round() as u32).max(1),
+            });
+        }
+        if self.selection.is_some() || self.region_too_small {
+            None
+        } else {
+            Some(CaptureTarget::FullScreen)
+        }
+    }
+
+    fn resolved_window_target(&self) -> CaptureTarget {
+        self.hovered_window_id
+            .or_else(|| self.active_windows.iter().find(|w| w.focused).map(|w| w.id))
+            .map_or(CaptureTarget::FullScreen, |id| CaptureTarget::Window { id })
     }
 
     fn refresh_hovered_window(&mut self) -> bool {
@@ -847,12 +869,12 @@ mod tests {
 
         assert_eq!(
             st.resolved_target(),
-            CaptureTarget::Region {
+            Some(CaptureTarget::Region {
                 x: 100,
                 y: 120,
                 width: 320,
                 height: 240,
-            }
+            })
         );
 
         // Shift+ArrowRight nudges selection by +10px horizontally.
@@ -866,12 +888,12 @@ mod tests {
         assert!(st.handle_key(&ev));
         assert_eq!(
             st.resolved_target(),
-            CaptureTarget::Region {
+            Some(CaptureTarget::Region {
                 x: 110,
                 y: 120,
                 width: 320,
                 height: 240,
-            }
+            })
         );
     }
 
@@ -911,10 +933,10 @@ mod tests {
         };
         st.set_target_kind(CaptureTargetKind::Window);
         st.on_canvas_pointer_move(200.0, 200.0);
-        assert_eq!(st.resolved_target(), CaptureTarget::Window { id: 10 });
+        assert_eq!(st.resolved_target(), Some(CaptureTarget::Window { id: 10 }));
 
         st.on_canvas_pointer_move(1100.0, 200.0);
-        assert_eq!(st.resolved_target(), CaptureTarget::Window { id: 20 });
+        assert_eq!(st.resolved_target(), Some(CaptureTarget::Window { id: 20 }));
     }
 
     #[test]
@@ -1070,5 +1092,274 @@ mod tests {
         assert!(overlay.compact_when_hidden());
         assert!(overlay.take_ring_reattach());
         assert!(overlay.ring_byte_size() < before);
+    }
+
+    fn drag_region(overlay: &mut CaptureOverlay, (x0, y0): (f32, f32), (x1, y1): (f32, f32)) {
+        overlay.on_pointer_button(x0, y0, PointerButton::Primary, true);
+        overlay.on_pointer_move(x1, y1);
+        overlay.on_pointer_button(x1, y1, PointerButton::Primary, false);
+        step_overlay(overlay);
+    }
+
+    fn step_overlay(overlay: &mut CaptureOverlay) {
+        let disp = overlay.dispatcher.clone();
+        if let Some(meta) = overlay.step_frame(0.016, &disp).expect("step overlay") {
+            overlay.on_frame_done(meta.slot_idx, meta.frame_seq);
+        }
+    }
+
+    fn overlay_texts(overlay: &CaptureOverlay) -> Vec<String> {
+        overlay
+            .inner
+            .cpu_runtime()
+            .runtime()
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect()
+    }
+
+    fn cta_disabled(overlay: &CaptureOverlay) -> bool {
+        overlay
+            .inner
+            .cpu_runtime()
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cap-cta-go"))
+            .expect("cap-cta-go present")
+            .disabled
+    }
+
+    fn click_overlay_key(overlay: &mut CaptureOverlay, key: &str) {
+        let rect = overlay
+            .inner
+            .cpu_runtime()
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("element `{key}` not found"))
+            .rect;
+        let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        overlay.on_pointer_move(x, y);
+        overlay.on_pointer_button(x, y, PointerButton::Primary, true);
+        overlay.on_pointer_button(x, y, PointerButton::Primary, false);
+        step_overlay(overlay);
+    }
+
+    fn press_overlay_key(overlay: &mut CaptureOverlay, key: Key) {
+        let disp = overlay.dispatcher.clone();
+        let ev = KeyEvent {
+            key,
+            mods: Mods::default(),
+        };
+        let _ = overlay.on_key(ev.clone(), true, false, &disp);
+        let _ = overlay.on_key(ev, false, false, &disp);
+        step_overlay(overlay);
+    }
+
+    fn region_snapshot(
+        overlay: &mut CaptureOverlay,
+    ) -> (CaptureTargetKind, bool, bool, Option<CaptureTarget>, bool) {
+        let mut snap = (CaptureTargetKind::Region, false, false, None, false);
+        overlay.inner.cpu_runtime_mut().inspect_state(|st| {
+            snap = (
+                st.target_kind,
+                st.selection.is_none(),
+                st.region_too_small(),
+                st.resolved_target(),
+                st.can_commit(),
+            );
+        });
+        snap
+    }
+
+    fn assert_undersized_region_blocked(
+        overlay: &mut CaptureOverlay,
+        rx: &std::sync::mpsc::Receiver<ShellAction>,
+    ) {
+        assert_eq!(
+            region_snapshot(overlay),
+            (CaptureTargetKind::Region, true, true, None, false)
+        );
+        let texts = overlay_texts(overlay);
+        let has_min_hint = texts.iter().any(|t| t.contains("Select at least 8 × 8"));
+        let has_fs_hint = texts.iter().any(|t| t.contains("Enter for full screen"));
+        assert_eq!(
+            (has_min_hint, has_fs_hint, cta_disabled(overlay)),
+            (true, false, true)
+        );
+
+        click_overlay_key(overlay, "cap-cta-go");
+        press_overlay_key(overlay, Key::Enter);
+        press_overlay_key(overlay, Key::Text(" ".to_owned()));
+        assert!(rx.try_iter().next().is_none());
+    }
+
+    fn decode_record_target(rx: &std::sync::mpsc::Receiver<ShellAction>) -> CaptureTarget {
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        assert_eq!(actions.len(), 2);
+        let ShellAction::CaptureRequest { action, args_json } = &actions[1] else {
+            panic!("expected CaptureRequest, got {:?}", actions[1]);
+        };
+        assert_eq!(action, "record-start");
+        let parsed: CaptureAction = serde_json::from_str(args_json).expect("decode CaptureAction");
+        let CaptureAction::RecordStart { target, .. } = parsed else {
+            panic!("expected RecordStart, got {parsed:?}");
+        };
+        target
+    }
+
+    fn new_video_overlay() -> (CaptureOverlay, std::sync::mpsc::Receiver<ShellAction>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let disp = ShellDispatcher::from_mpsc(tx);
+        let mut overlay = CaptureOverlay::new(disp).expect("create CaptureOverlay");
+        overlay.set_visible(true);
+        overlay.set_viewport((1920.0, 1080.0), 1.0);
+        let _ = overlay.inner.cpu_runtime_mut().update_state(|st, _tx| {
+            st.open_with_mode(CaptureOverlayMode::Video);
+            true
+        });
+        step_overlay(&mut overlay);
+        let disp2 = overlay.dispatcher.clone();
+        overlay
+            .inner
+            .cpu_runtime_mut()
+            .inspect_state(|st| st.drain_actions(&disp2));
+        let _ = rx.try_iter().count();
+        (overlay, rx)
+    }
+
+    #[test]
+    fn initial_region_mode_preserves_full_screen_shortcut() {
+        let (mut overlay, rx) = new_video_overlay();
+        assert_eq!(
+            region_snapshot(&mut overlay),
+            (
+                CaptureTargetKind::Region,
+                true,
+                false,
+                Some(CaptureTarget::FullScreen),
+                true,
+            )
+        );
+        assert!(
+            overlay_texts(&overlay)
+                .iter()
+                .any(|t| t.contains("Enter for full screen"))
+        );
+        press_overlay_key(&mut overlay, Key::Enter);
+        assert_eq!(decode_record_target(&rx), CaptureTarget::FullScreen);
+    }
+
+    #[test]
+    fn undersized_region_drag_blocks_video_and_screenshot_commit() {
+        let (mut overlay, rx) = new_video_overlay();
+        drag_region(&mut overlay, (100.0, 100.0), (107.0, 200.0));
+        assert_undersized_region_blocked(&mut overlay, &rx);
+
+        press_overlay_key(&mut overlay, Key::Text("1".to_owned()));
+        assert_undersized_region_blocked(&mut overlay, &rx);
+
+        let _ = overlay.inner.cpu_runtime_mut().update_state(|st, _tx| {
+            st.set_mode(CaptureOverlayMode::Screenshot);
+            assert_eq!((st.resolved_target(), st.can_commit()), (None, false));
+            st.set_mode(CaptureOverlayMode::Video);
+            true
+        });
+        step_overlay(&mut overlay);
+        let _ = rx.try_iter().count();
+
+        drag_region(&mut overlay, (200.0, 200.0), (300.0, 207.0));
+        assert_undersized_region_blocked(&mut overlay, &rx);
+    }
+
+    #[test]
+    fn valid_8x8_region_and_screen_choice_recover_after_undersized_drag() {
+        let (mut overlay, rx) = new_video_overlay();
+        drag_region(&mut overlay, (100.0, 100.0), (107.0, 200.0));
+        assert_undersized_region_blocked(&mut overlay, &rx);
+
+        drag_region(&mut overlay, (300.0, 300.0), (308.0, 308.0));
+        let expected_8x8 = CaptureTarget::Region {
+            x: 300,
+            y: 300,
+            width: 8,
+            height: 8,
+        };
+        assert_eq!(
+            region_snapshot(&mut overlay),
+            (
+                CaptureTargetKind::Region,
+                false,
+                false,
+                Some(expected_8x8),
+                true,
+            )
+        );
+        press_overlay_key(&mut overlay, Key::Enter);
+        assert_eq!(decode_record_target(&rx), expected_8x8);
+    }
+
+    #[test]
+    fn undersized_drag_after_valid_region_disables_record_until_screen_selected() {
+        let (mut overlay, rx) = new_video_overlay();
+        drag_region(&mut overlay, (400.0, 400.0), (408.0, 408.0));
+        drag_region(&mut overlay, (500.0, 500.0), (507.0, 600.0));
+        assert_undersized_region_blocked(&mut overlay, &rx);
+
+        drag_region(&mut overlay, (400.0, 400.0), (408.0, 408.0));
+        click_overlay_key(&mut overlay, "cap-cta-go");
+        assert_eq!(
+            decode_record_target(&rx),
+            CaptureTarget::Region {
+                x: 400,
+                y: 400,
+                width: 8,
+                height: 8,
+            }
+        );
+
+        drag_region(&mut overlay, (100.0, 100.0), (107.0, 200.0));
+        assert_undersized_region_blocked(&mut overlay, &rx);
+        click_overlay_key(&mut overlay, "cap-target-screen");
+        assert_eq!(
+            region_snapshot(&mut overlay),
+            (
+                CaptureTargetKind::FullScreen,
+                true,
+                false,
+                Some(CaptureTarget::FullScreen),
+                true,
+            )
+        );
+    }
+
+    #[test]
+    fn active_undersized_drag_and_reopen_state_transitions() {
+        let mut st = CaptureOverlayState {
+            viewport: (1920.0, 1080.0),
+            ..CaptureOverlayState::default()
+        };
+        st.on_canvas_pointer_button(100.0, 100.0, PointerButton::Primary, true);
+        st.on_canvas_pointer_move(107.0, 200.0);
+        let handled = st.handle_key(&KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        assert_eq!(
+            (handled, st.resolved_target(), st.can_commit()),
+            (true, None, false)
+        );
+        assert!(st.pending_actions.lock().expect("actions").is_empty());
+
+        st.on_canvas_pointer_button(107.0, 200.0, PointerButton::Primary, false);
+        assert_eq!((st.region_too_small(), st.resolved_target()), (true, None));
+        st.open_with_mode(CaptureOverlayMode::Screenshot);
+        assert_eq!(
+            (st.region_too_small(), st.resolved_target(), st.can_commit()),
+            (false, Some(CaptureTarget::FullScreen), true)
+        );
     }
 }

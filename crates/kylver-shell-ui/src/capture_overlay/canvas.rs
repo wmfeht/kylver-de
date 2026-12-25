@@ -51,11 +51,12 @@ impl Canvas<'_> {
             .selection
             .filter(|&[_, _, w, h]| w >= 2.0 && h >= 2.0)
         else {
-            return self.empty(
-                root,
-                "capture-scrim-full",
-                "Drag to select region  •  Enter for full screen  •  Esc to cancel",
-            );
+            let hint = if self.state.region_too_small {
+                "Select at least 8 × 8  •  Esc to cancel"
+            } else {
+                "Drag to select region  •  Enter for full screen  •  Esc to cancel"
+            };
+            return self.empty(root, "capture-scrim-full", hint);
         };
         let root = push_cutout_scrim(root, self.state.viewport, rect, self.scrim);
         self.selection_frame(
