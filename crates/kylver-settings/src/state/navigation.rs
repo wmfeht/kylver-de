@@ -506,7 +506,13 @@ impl SettingsState {
     }
 
     pub(super) fn save_current_page_scroll(&mut self) {
-        if self.pending_scroll_target.is_some() || self.nav.page_scroll.pending_offset.is_some() {
+        if self.pending_scroll_target.is_some() {
+            return;
+        }
+        if self.nav.page_scroll.pending_offset.is_some() {
+            return;
+        }
+        if self.nav.page_scroll.is_awaiting_sync() {
             return;
         }
         self.nav
@@ -517,10 +523,12 @@ impl SettingsState {
     pub(crate) fn flush_pending_page_scroll(&mut self, tx: &mut Tx) -> bool {
         if let Some(target_key) = self.pending_scroll_target.take() {
             self.nav.page_scroll.pending_offset = None;
+            self.nav.page_scroll.mark_awaiting_sync();
             tx.scroll_into_view_in("settings-page-scroll", &target_key);
             return true;
         }
         if let Some(offset) = self.nav.page_scroll.pending_offset.take() {
+            self.nav.page_scroll.mark_awaiting_sync();
             tx.scroll_to_y("settings-page-scroll", offset);
             return true;
         }

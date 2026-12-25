@@ -3,7 +3,9 @@
 //! Core state model (`SettingsState`), navigation (`SettingsPage`), live [`KylverLook`]
 //! synchronization, and mutation helpers for Kylver Desktop Settings.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -103,6 +105,7 @@ pub(crate) struct RailState {
 pub(crate) struct PageScrollState {
     offsets: HashMap<SettingsPage, f32>,
     pub(crate) pending_offset: Option<f32>,
+    awaiting_sync: Rc<Cell<bool>>,
 }
 
 #[derive(Debug, Default)]
@@ -126,6 +129,22 @@ impl PageScrollState {
 
     pub(crate) fn saved_offset(&self, page: SettingsPage) -> f32 {
         self.offsets.get(&page).copied().unwrap_or(0.0)
+    }
+
+    pub(crate) fn mark_awaiting_sync(&self) {
+        self.awaiting_sync.set(true);
+    }
+
+    pub(crate) fn clear_awaiting_sync(&self) {
+        self.awaiting_sync.set(false);
+    }
+
+    pub(crate) fn is_awaiting_sync(&self) -> bool {
+        self.awaiting_sync.get()
+    }
+
+    pub(crate) fn sync_handle(&self) -> Rc<Cell<bool>> {
+        Rc::clone(&self.awaiting_sync)
     }
 }
 
@@ -502,6 +521,7 @@ impl SettingsState {
         let _ = self.sync_compositor_hdr_revert_state(&[]);
         self.apply_page_target(target);
         self.nav.page_scroll.pending_offset = None;
+        self.nav.page_scroll.clear_awaiting_sync();
     }
 
     /// Applies a cold- or hot-launch [`PageTarget`], clearing global search whenever `section` is
@@ -618,6 +638,7 @@ impl SettingsState {
         self.pending_scroll_target = None;
         if page_changed {
             self.nav.page_scroll.pending_offset = Some(self.nav.page_scroll.saved_offset(page));
+            self.nav.page_scroll.mark_awaiting_sync();
             self.nav.rail.pending_scroll = true;
         }
         self.open_choice = None;
@@ -651,6 +672,7 @@ impl SettingsState {
         self.select_extension(ext_id);
         self.navigate_to(SettingsPage::Extensions);
         self.nav.page_scroll.pending_offset = None;
+        self.nav.page_scroll.mark_awaiting_sync();
     }
 
     /// Updates compositor window activation state so the unfocused transparency multiplier applies

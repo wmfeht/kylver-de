@@ -80,5 +80,71 @@ fn section_target_and_open_extension_settings_override_pending_restore() {
     state.open_extension_settings("example.ext");
     assert_eq!(state.page, SettingsPage::Extensions);
     assert_eq!(state.nav.page_scroll.pending_offset, None);
+    assert!(state.nav.page_scroll.is_awaiting_sync());
     assert!(state.nav.rail.pending_scroll);
+}
+
+#[test]
+fn flushed_but_unsynced_navigation_does_not_leak_stale_offset() {
+    let mut state = new_state(SettingsPage::Appearance);
+    state.nav.page_scroll.pending_offset = None;
+    state.page_bar.follow(scroll_pos(420.0));
+
+    state.navigate_to(SettingsPage::Input);
+    let mut tx = rune::Tx::default();
+    assert!(state.flush_pending_page_scroll(&mut tx));
+    assert_eq!(state.nav.page_scroll.pending_offset, None);
+    assert!(state.nav.page_scroll.is_awaiting_sync());
+
+    state.navigate_to(SettingsPage::About);
+    assert_eq!(
+        state.nav.page_scroll.saved_offset(SettingsPage::Appearance),
+        420.0
+    );
+    assert_eq!(state.nav.page_scroll.saved_offset(SettingsPage::Input), 0.0);
+
+    // Once About's pending scroll flushes and the viewport reports a new offset, saving resumes.
+    assert!(state.flush_pending_page_scroll(&mut tx));
+    let sync = state.nav.page_scroll.sync_handle();
+    state.page_bar.follow(scroll_pos(180.0));
+    sync.set(false);
+    state.navigate_to(SettingsPage::Audio);
+    assert_eq!(
+        state.nav.page_scroll.saved_offset(SettingsPage::About),
+        180.0
+    );
+}
+
+#[test]
+fn open_extension_settings_and_flushed_section_link_block_stale_save() {
+    let mut state = new_state(SettingsPage::Appearance);
+    state.nav.page_scroll.pending_offset = None;
+    state.page_bar.follow(scroll_pos(420.0));
+
+    state.open_extension_settings("example.ext");
+    assert_eq!(state.nav.page_scroll.pending_offset, None);
+    assert!(state.nav.page_scroll.is_awaiting_sync());
+
+    state.navigate_to(SettingsPage::About);
+    assert_eq!(
+        state.nav.page_scroll.saved_offset(SettingsPage::Appearance),
+        420.0
+    );
+    assert_eq!(
+        state.nav.page_scroll.saved_offset(SettingsPage::Extensions),
+        0.0
+    );
+
+    let target = parse_page_target("power-lock#lock-keys").expect("parse target");
+    state.apply_page_target(&target);
+    let mut tx = rune::Tx::default();
+    assert!(state.flush_pending_page_scroll(&mut tx));
+    assert_eq!(state.pending_scroll_target, None);
+    assert!(state.nav.page_scroll.is_awaiting_sync());
+
+    state.navigate_to(SettingsPage::About);
+    assert_eq!(
+        state.nav.page_scroll.saved_offset(SettingsPage::PowerLock),
+        0.0
+    );
 }

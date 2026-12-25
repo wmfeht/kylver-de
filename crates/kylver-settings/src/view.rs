@@ -561,6 +561,8 @@ fn build_main_column(
             tx.live_only();
         },
     );
+    let page_bar_watch = state.page_bar.watch();
+    let awaiting_scroll_sync = state.nav.page_scroll.sync_handle();
     let mut viewport = col()
         .key("settings-page-scroll")
         .w_full()
@@ -570,7 +572,10 @@ fn build_main_column(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .on_scroll_offset(state.page_bar.watch())
+        .on_scroll_offset(move |pos| {
+            page_bar_watch(pos);
+            awaiting_scroll_sync.set(false);
+        })
         .child(body_inner);
 
     if state.is_drag_auto_scrolling() {
