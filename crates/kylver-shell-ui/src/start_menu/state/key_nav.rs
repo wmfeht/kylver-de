@@ -7,7 +7,7 @@ use kylver_services::launcher::MenuKind;
 use rune::{Key, KeyEvent, Tx};
 
 use super::selection::Pane;
-use super::{HomeFocus, PAGE_STEP, QUERY_FIELD_KEY, StartMenuState, TreeRowKind};
+use super::{HomeFocus, QUERY_FIELD_KEY, StartMenuState, TreeRowKind};
 
 #[derive(PartialEq, Eq)]
 enum Chord {
@@ -76,8 +76,8 @@ impl StartMenuState {
             Key::Tab => self.handle_tab(ev.mods.shift, tx),
             Key::Down => self.step_selection(1, Some(tx)),
             Key::Up => self.step_selection(-1, Some(tx)),
-            Key::PageDown => self.step_selection(PAGE_STEP, Some(tx)),
-            Key::PageUp => self.step_selection(-PAGE_STEP, Some(tx)),
+            Key::PageDown => self.page_selection(true, Some(tx)),
+            Key::PageUp => self.page_selection(false, Some(tx)),
             Key::Enter => {
                 if !tx.key_repeat() {
                     self.confirm_enter(ev.mods.shift, tx);
@@ -148,7 +148,7 @@ impl StartMenuState {
                 self.append_query_text(ch);
                 true
             }
-            (Chord::PlainOrShift, Key::Backspace) => self.pop_query_char(),
+            (Chord::PlainOrShift, Key::Backspace) => self.pop_query_char_with_tx(Some(tx)),
             _ => false,
         }
     }

@@ -31,6 +31,7 @@ mod filtering;
 mod history;
 mod home;
 mod key_nav;
+mod paging;
 mod routes;
 mod selection;
 mod shortcuts;
@@ -38,6 +39,9 @@ mod shortcuts;
 pub(crate) use actions::RowActionVerb;
 pub(crate) use context_menu::is_pinnable_kind;
 use home::augment_menu_tree;
+pub(crate) use paging::PINNED_LIST_GAP;
+#[cfg(test)]
+pub(crate) use paging::{ListMetrics, PageDirection, PageQuery, PageRequest, visible_page_step};
 pub(crate) use shortcuts::{
     PIN_SHORTCUT_MODIFIER, PinShortcutRange, default_launcher_shortcut, format_pin_shortcut,
     pin_shortcut_range, resolve_launcher_shortcut,
@@ -387,8 +391,10 @@ pub struct StartMenuState {
     pub pinned_bar: ScrollBar,
     /// Scrollbar handle for the Browse and Search full-width lists.
     pub list_bar: ScrollBar,
+    pub(crate) pinned_metrics: paging::ListMetrics,
 
     pending_actions: Vec<ShellAction>,
+    pending_reveal_pin: Option<String>,
     selection_missing: selection::PaneInvalidation,
     return_stack: Vec<history::NavOrigin>,
     menu_scroll_stack: Vec<f32>,
@@ -455,7 +461,9 @@ impl StartMenuState {
             menu_bar: ScrollBar::always(),
             pinned_bar: ScrollBar::always(),
             list_bar: ScrollBar::always(),
+            pinned_metrics: paging::ListMetrics::default(),
             pending_actions: Vec::new(),
+            pending_reveal_pin: None,
             selection_missing: selection::PaneInvalidation::default(),
             return_stack: Vec::new(),
             menu_scroll_stack: Vec::new(),
@@ -565,6 +573,7 @@ impl StartMenuState {
         self.query.focused = true;
         self.clear_context_menu_raw();
         self.clear_status_hint();
+        self.pending_reveal_pin = None;
         self.selection_missing.clear_all();
         self.last_pointer_pos = None;
         self.rebuild_all();
@@ -583,6 +592,7 @@ impl StartMenuState {
         self.last_pointer_pos = None;
         self.query.clear();
         self.clear_status_hint();
+        self.pending_reveal_pin = None;
         self.selection_missing.clear_all();
         self.release_scrollbars();
         self.rebuild_all();

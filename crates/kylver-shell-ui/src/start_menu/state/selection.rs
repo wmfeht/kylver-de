@@ -5,8 +5,9 @@
 use kylver_services::launcher::{DisplayRow, MENU_TREE_PROVIDER_ID, RECENT_FILE_PROVIDER_ID};
 use rune::{PointerPress, Tx};
 
+use super::paging::{PageDirection, PageRequest};
 use super::{
-    HomeFocus, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY, PINNED_VIEWPORT_KEY, PinnedTile,
+    HomeFocus, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY, PAGE_STEP, PINNED_VIEWPORT_KEY, PinnedTile,
     QUERY_FIELD_KEY, StartMenuState, TreeRow, TreeRowKind, ViewMode, pinned_tile_key,
     row_element_key, tree_row_key,
 };
@@ -473,8 +474,62 @@ impl StartMenuState {
 
     /// Moves selection by `delta` (`-1` up, `+1` down, or `±PAGE_STEP`) in the active view.
     pub fn step_selection(&mut self, delta: isize, tx: Option<&mut Tx>) {
-        let is_page = delta.abs() > 1;
         let pane = self.active_pane();
+        self.apply_selection_step(
+            pane,
+            SelectionStep {
+                is_page: delta.abs() > 1,
+                delta,
+            },
+            tx,
+        );
+    }
+
+    pub fn page_selection(&mut self, forward: bool, tx: Option<&mut Tx>) {
+        let pane = self.active_pane();
+        let len = self.pane_len(pane);
+        if len == 0 {
+            return;
+        }
+        let delta = if pane == Pane::Pinned {
+            self.pinned_page_step(self.selection_ref(pane), forward)
+        } else if forward {
+            PAGE_STEP
+        } else {
+            -PAGE_STEP
+        };
+        self.apply_selection_step(
+            pane,
+            SelectionStep {
+                is_page: true,
+                delta,
+            },
+            tx,
+        );
+    }
+
+    fn pinned_page_step(&self, current: usize, forward: bool) -> isize {
+        let fallback_row_h = (40.0 * self.look.font_scale().max(1.0)).round();
+        let ids: Vec<&str> = self
+            .pinned_tiles
+            .iter()
+            .map(|tile| tile.item_id.as_str())
+            .collect();
+        let direction = PageDirection::from_forward(forward);
+        let step = self
+            .pinned_metrics
+            .page_step(PageRequest {
+                ids: &ids,
+                fallback_h: fallback_row_h,
+                current,
+                direction,
+            })
+            .unwrap_or_else(|| PAGE_STEP.unsigned_abs());
+        let signed = isize::try_from(step).unwrap_or(isize::MAX).max(1);
+        if forward { signed } else { -signed }
+    }
+
+    fn apply_selection_step(&mut self, pane: Pane, step: SelectionStep, tx: Option<&mut Tx>) {
         let len = self.pane_len(pane);
         if len == 0 {
             return;
@@ -482,17 +537,51 @@ impl StartMenuState {
         let was_missing = self.clear_selection_missing(pane);
         let current = self.selection_ref(pane);
         let next = if was_missing {
-            if delta < 0 { len - 1 } else { 0 }
-        } else if is_page {
-            clamp_step(current, len, delta)
+            if step.delta < 0 { len - 1 } else { 0 }
+        } else if step.is_page {
+            clamp_step(current, len, step.delta)
         } else {
-            wrap_step(current, len, delta)
+            wrap_step(current, len, step.delta)
         };
         *self.selection(pane) = next;
         self.keyboard_selection = true;
         if let Some(tx) = tx {
             self.scroll_pane_selection(pane, tx);
         }
+    }
+
+    pub(super) fn reveal_pending_pin(&mut self, tx: Option<&mut Tx>) -> bool {
+        if !matches!(self.mode, ViewMode::Home) || self.is_searching() {
+            return false;
+        }
+        let Some(tx) = tx else {
+            return false;
+        };
+        let Some(item_id) = self.pending_reveal_pin.take() else {
+            return false;
+        };
+        let Some(idx) = self
+            .pinned_tiles
+            .iter()
+            .position(|tile| tile.item_id == item_id)
+        else {
+            return false;
+        };
+        self.reveal_pin_at(item_id, idx, tx)
+    }
+
+    fn reveal_pin_at(&mut self, item_id: String, idx: usize, tx: &mut Tx) -> bool {
+        if self.home_focus == HomeFocus::Pinned {
+            self.pinned_selected = idx;
+            self.scroll_pin_selection(tx);
+            return true;
+        }
+        if self.is_compact() {
+            self.pending_reveal_pin = Some(item_id);
+            return false;
+        }
+        tx.scroll_into_view_in(PINNED_VIEWPORT_KEY, pinned_tile_key(&item_id));
+        true
     }
 
     pub(crate) fn switch_home_focus(&mut self, focus: HomeFocus, tx: Option<&mut Tx>) {
@@ -509,7 +598,8 @@ impl StartMenuState {
         };
         self.sync_announcement_for_pane_switch(prev_pane, next_pane);
         if let Some(tx) = tx {
-            if self.selection_missing.get(next_pane).is_none() {
+            let revealed = next_pane == Pane::Pinned && self.reveal_pending_pin(Some(tx));
+            if !revealed && self.selection_missing.get(next_pane).is_none() {
                 self.scroll_pane_selection(next_pane, tx);
             }
             tx.focus(QUERY_FIELD_KEY, true);
@@ -598,6 +688,12 @@ impl StartMenuState {
             tx.scroll_into_view_in(PINNED_VIEWPORT_KEY, pinned_tile_key(&tile.item_id));
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct SelectionStep {
+    is_page: bool,
+    delta: isize,
 }
 
 pub(super) const fn viewport_key_for_pane(pane: Pane) -> &'static str {

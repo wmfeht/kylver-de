@@ -222,7 +222,7 @@ fn query_input(
         .shrink()
         .min_w(0.0)
         .on_edit(|s: &mut StartMenuState| &mut s.query)
-        .on_input_change(|s: &mut StartMenuState, _tx: &mut Tx| s.on_query_changed())
+        .on_input_change(|s: &mut StartMenuState, tx: &mut Tx| s.on_query_changed_with_tx(Some(tx)))
         .on_input_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx))
 }
 

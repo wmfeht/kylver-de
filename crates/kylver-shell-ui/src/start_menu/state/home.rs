@@ -178,6 +178,8 @@ impl StartMenuState {
         }
 
         self.pinned_tiles = tiles;
+        self.pinned_metrics
+            .retain_ids(self.pinned_tiles.iter().map(|tile| tile.item_id.as_str()));
     }
 }
 

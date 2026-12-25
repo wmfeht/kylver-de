@@ -122,12 +122,13 @@ impl StartMenuState {
         self.rebuild_all();
         self.sync_announcement_for_pane_switch(Pane::Search, self.active_pane());
         if let Some(tx) = tx {
+            self.reveal_pending_pin(Some(tx));
             tx.focus(QUERY_FIELD_KEY, true);
         }
     }
 
     /// Deletes the trailing word from the search query (`Ctrl+W`).
-    pub fn delete_query_word(&mut self, tx: Option<&mut Tx>) {
+    pub fn delete_query_word(&mut self, mut tx: Option<&mut Tx>) {
         if self.query.text.is_empty() {
             return;
         }
@@ -138,7 +139,8 @@ impl StartMenuState {
         while s.chars().last().is_some_and(|c| !c.is_whitespace()) {
             s.pop();
         }
-        self.set_query(&s);
+        self.query = TextEdit::new(&s);
+        self.on_query_changed_with_tx(tx.as_deref_mut());
         if let Some(tx) = tx {
             tx.focus(QUERY_FIELD_KEY, true);
         }
@@ -156,17 +158,26 @@ impl StartMenuState {
 
     /// Removes the last Unicode scalar value from [`Self::query`].
     pub fn pop_query_char(&mut self) -> bool {
+        self.pop_query_char_with_tx(None)
+    }
+
+    pub(crate) fn pop_query_char_with_tx(&mut self, tx: Option<&mut Tx>) -> bool {
         if self.query.text.is_empty() {
             return false;
         }
         let mut next = self.query.text.clone();
         next.pop();
-        self.set_query(&next);
+        self.query = TextEdit::new(&next);
+        self.on_query_changed_with_tx(tx);
         true
     }
 
     /// Called whenever [`Self::query`] changes to update ranked search results and reset selection.
     pub fn on_query_changed(&mut self) {
+        self.on_query_changed_with_tx(None);
+    }
+
+    pub(crate) fn on_query_changed_with_tx(&mut self, tx: Option<&mut Tx>) {
         self.clear_status_hint();
         self.clear_selection_missing(Pane::Search);
         self.clear_context_menu_raw();
@@ -175,6 +186,7 @@ impl StartMenuState {
         self.clamp_selections();
         if !self.is_searching() {
             self.sync_announcement_for_pane_switch(Pane::Search, self.active_pane());
+            self.reveal_pending_pin(tx);
         }
     }
 

@@ -12,8 +12,8 @@ use super::{
     resolve_menu_item_icon, scaled_font, startmenu_bar_look,
 };
 use crate::start_menu::state::{
-    BROWSE_APPS_EMPTY_KEY, ContextMenuOrigin, PINNED_VIEWPORT_KEY, PinnedTile, StartMenuState,
-    format_pin_shortcut, pinned_tile_key,
+    BROWSE_APPS_EMPTY_KEY, ContextMenuOrigin, PINNED_LIST_GAP, PINNED_VIEWPORT_KEY, PinnedTile,
+    StartMenuState, format_pin_shortcut, pinned_tile_key,
 };
 
 pub(super) fn pinned_column(
@@ -40,10 +40,7 @@ pub(super) fn pinned_column(
     if compact {
         return column.child(body_area);
     }
-    column
-        .child(pinned_header(state, look))
-        .child(body_area)
-        .child(pinned_preview_strip(state, look))
+    column.child(pinned_header(state, look)).child(body_area)
 }
 
 pub(super) fn pinned_meta_label(state: &StartMenuState, look: &KylverLook) -> El {
@@ -141,20 +138,36 @@ fn pinned_list(state: &StartMenuState, look: &KylverLook, interactive: bool) -> 
         .w_full()
         .px(12.0)
         .pb(8.0)
-        .gap(3.0);
+        .gap(PINNED_LIST_GAP);
 
     for (idx, tile) in state.pinned_tiles.iter().enumerate() {
         let selected = state.is_pinned_tile_selected(idx);
-        list_col = list_col.child(pinned_list_row(tile, (idx, selected), look, interactive));
+        let row_el = pinned_list_row(tile, (idx, selected), look, interactive);
+        let row_el = if interactive {
+            let metrics = state.pinned_metrics.clone();
+            let id = tile.item_id.clone();
+            row_el.on_layout_any(move |[_, _, _, h], tx: &mut Tx| {
+                metrics.set_row_height(&id, h);
+                tx.live_only();
+            })
+        } else {
+            row_el
+        };
+        list_col = list_col.child(row_el);
     }
     list_col
 }
 
 fn pinned_viewport(state: &StartMenuState, look: &KylverLook, content: El) -> El {
+    let metrics = state.pinned_metrics.clone();
     let viewport = content_viewport(PINNED_VIEWPORT_KEY, content)
         .role("listbox")
         .label("Pinned applications and shortcuts")
         .on_scroll_offset(state.pinned_bar.watch())
+        .on_layout_any(move |[_, _, _, h], tx: &mut Tx| {
+            metrics.set_viewport_height(h);
+            tx.live_only();
+        })
         .preserve_focus_on_press(true);
 
     bounded_scroll_with_bar::<StartMenuState>(
@@ -327,53 +340,4 @@ fn bind_pin(row_el: El, tile: &PinnedTile, idx: usize, is_container: bool) -> El
                 );
             },
         )
-}
-
-fn pinned_preview_strip(state: &StartMenuState, look: &KylverLook) -> El {
-    let kit = &look.kit;
-
-    let mut strip = row()
-        .key("startmenu-pinned-preview")
-        .w_full()
-        .h(32.0)
-        .px(16.0)
-        .pb(6.0)
-        .gap(6.0)
-        .items_center();
-
-    if let Some(tile) = state.previewed_pin() {
-        strip = strip.child(
-            text(tile.label.clone())
-                .font(scaled_font(look, kit.ty.small_medium))
-                .color(kit.c.text_base)
-                .truncate(),
-        );
-        if !tile.detail.is_empty() {
-            strip = strip.child(
-                text(format!("· {}", tile.detail))
-                    .font(scaled_font(look, kit.ty.small))
-                    .color(kit.c.text_weak)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            );
-        } else {
-            strip = strip.child(spacer());
-        }
-        if let Some(digit) = tile.shortcut {
-            strip = strip.child(
-                text(format_pin_shortcut(digit))
-                    .font(scaled_font(look, kit.ty.small_medium))
-                    .color(kit.c.text_accent),
-            );
-        }
-    } else if !state.pinned_tiles.is_empty() {
-        strip = strip.child(
-            text("Menu / Shift+F10 or Unpin to remove · Tab switches columns")
-                .font(scaled_font(look, kit.ty.small))
-                .color(kit.c.text_weak),
-        );
-    }
-
-    strip
 }

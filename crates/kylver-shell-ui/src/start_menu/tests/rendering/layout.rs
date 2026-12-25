@@ -73,10 +73,13 @@ fn check_columns<S>(rt: &CpuPanelRuntime<S>, state: &StartMenuState) {
     assert!(item(1)[1] > item(0)[1]);
     assert_eq!(item(0)[0], item(1)[0]);
 
-    let [_, preview, _, preview_h] = presented(rt, "startmenu-pinned-preview");
+    assert!(
+        rt.runtime().presented("startmenu-pinned-preview").is_none(),
+        "duplicate pinned preview strip must be reclaimed"
+    );
     let [_, list, _, list_h] = presented(rt, PINNED_VIEWPORT_KEY);
-    assert!(list <= item(0)[1] && list + list_h <= preview);
-    assert!(preview_h >= 32.0 && preview + preview_h <= presented(rt, "startmenu-footer")[1]);
+    let [_, footer, _, _] = presented(rt, "startmenu-footer");
+    assert!(list <= item(0)[1] && list + list_h <= footer);
 }
 
 #[test]
@@ -155,12 +158,12 @@ fn check_visible_pin<S>(rt: &CpuPanelRuntime<S>, key: &str) {
         y + h,
         top + height
     );
-    assert!(top + height <= presented(rt, "startmenu-pinned-preview")[1]);
+    assert!(top + height <= presented(rt, "startmenu-footer")[1]);
     check_frame(rt, 720.0, 1.0);
 }
 
 #[test]
-fn component_wheel_scroll_reveals_last_pin_above_the_preview() {
+fn component_wheel_scroll_reveals_last_pin_above_the_footer() {
     let snap = overflow_snapshot();
     let component = StartMenu::from_snapshot(&snap);
     let pin = component
@@ -188,7 +191,7 @@ fn component_wheel_scroll_reveals_last_pin_above_the_preview() {
 }
 
 #[test]
-fn overflowing_pins_scroll_above_the_preview_and_footer() {
+fn overflowing_pins_scroll_above_the_footer() {
     let mut menu = MenuPanel::new(StartMenuState::from_snapshot(&overflow_snapshot()));
     menu.panel.set_viewport((1280.0, 720.0), 1.0);
     menu.show();

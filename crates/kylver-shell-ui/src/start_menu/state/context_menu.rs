@@ -142,6 +142,9 @@ impl StartMenuState {
     pub fn pin_item(&mut self, item_id: &str) -> bool {
         let changed = self.launcher.pins.pin(item_id);
         if changed {
+            if self.is_searching() || !matches!(self.mode, ViewMode::Home) {
+                self.pending_reveal_pin = Some(item_id.to_owned());
+            }
             self.clear_context_menu_raw();
             let saved = self.capture_selections();
             self.rebuild_and_restore(saved);
@@ -178,6 +181,9 @@ impl StartMenuState {
         let Some(removed) = self.launcher.pins.take_item(item_id) else {
             return false;
         };
+        if self.pending_reveal_pin.as_deref() == Some(item_id) {
+            self.pending_reveal_pin = None;
+        }
         self.clear_context_menu_raw();
         let saved = self.capture_selections();
         if selected_removed {
