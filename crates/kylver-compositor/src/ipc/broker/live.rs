@@ -196,9 +196,6 @@ fn validate_session_state(
     if state.core.is_locked() {
         return Err((ErrorCode::SessionLocked, "session is locked"));
     }
-    if state.capture_blocked() {
-        return Err((ErrorCode::ProtectedSurface, "protected surface is visible"));
-    }
     if badge_in_use || state.broker_activity {
         return Err((
             ErrorCode::Blocked,
@@ -206,6 +203,27 @@ fn validate_session_state(
         ));
     }
     Ok(())
+}
+
+fn begin_badge_wait(
+    state: &mut KylverState,
+    other_badge_active: bool,
+) -> Result<NonZeroU64, (ErrorCode, &'static str)> {
+    if other_badge_active || state.broker_activity {
+        return Err((
+            ErrorCode::Blocked,
+            "a live session or STOP badge is already active",
+        ));
+    }
+    state.set_broker_activity(true);
+    let Some(badge_epoch) = state.broker_badge_epoch() else {
+        state.set_broker_activity(false);
+        return Err((
+            ErrorCode::Blocked,
+            "STOP badge cannot be presented on this backend or output configuration",
+        ));
+    };
+    Ok(badge_epoch)
 }
 
 struct ReadyCapture {
@@ -223,8 +241,31 @@ struct PendingConn {
 }
 
 enum SessionPhase {
-    AwaitingBadge { deadline: Instant },
-    Active,
+    AwaitingClear {
+        deadline: Instant,
+    },
+    AwaitingBadge {
+        badge_epoch: NonZeroU64,
+        deadline: Instant,
+    },
+    Active {
+        badge_epoch: NonZeroU64,
+    },
+}
+
+impl SessionPhase {
+    fn shows_badge(&self) -> bool {
+        !matches!(self, Self::AwaitingClear { .. })
+    }
+
+    fn badge_epoch(&self) -> Option<NonZeroU64> {
+        match self {
+            Self::AwaitingClear { .. } => None,
+            Self::AwaitingBadge { badge_epoch, .. } | Self::Active { badge_epoch } => {
+                Some(*badge_epoch)
+            }
+        }
+    }
 }
 
 pub(super) struct LivePollCtx<'a> {
@@ -247,7 +288,6 @@ struct LiveSession {
     client_fd: OwnedFd,
     grant: NonZeroU64,
     capabilities: Vec<String>,
-    badge_epoch: NonZeroU64,
     deadline: Instant,
     phase: SessionPhase,
     pending_capture: Option<PendingCapture>,
@@ -262,7 +302,8 @@ impl LiveSession {
         if state.capture_blocked() {
             return Some("protected_surface");
         }
-        if state.broker_badge_epoch() != Some(self.badge_epoch) {
+        let expected = self.phase.badge_epoch()?;
+        if state.broker_badge_epoch() != Some(expected) {
             return Some("badge_lost");
         }
         None
@@ -270,7 +311,7 @@ impl LiveSession {
 
     fn deadline_revoke_reason(&self) -> Option<&'static str> {
         let now = Instant::now();
-        if matches!(self.phase, SessionPhase::AwaitingBadge { deadline } if now >= deadline) {
+        if matches!(self.phase, SessionPhase::AwaitingBadge { deadline, .. } if now >= deadline) {
             return Some("badge_presentation_timeout");
         }
         (now >= self.deadline).then_some("duration_expired")
@@ -292,17 +333,15 @@ impl LiveSession {
     }
 
     fn is_presented(&self, state: &KylverState) -> bool {
-        matches!(self.phase, SessionPhase::Active)
-            && state.broker_badge_epoch() == Some(self.badge_epoch)
-            && state.broker_badge_presented()
+        matches!(self.phase, SessionPhase::Active { badge_epoch }
+            if state.broker_badge_epoch() == Some(badge_epoch) && state.broker_badge_presented())
     }
 
     fn promote_if_presented(&mut self, state: &KylverState) -> Result<bool, ()> {
-        let awaiting = matches!(self.phase, SessionPhase::AwaitingBadge { .. });
-        if !awaiting || !state.broker_badge_presented() {
+        let SessionPhase::AwaitingBadge { badge_epoch, .. } = self.phase else {
             return Ok(false);
-        }
-        if state.broker_badge_epoch() != Some(self.badge_epoch) {
+        };
+        if !state.broker_badge_presented() || state.broker_badge_epoch() != Some(badge_epoch) {
             return Ok(false);
         }
         let output_count =
@@ -314,7 +353,7 @@ impl LiveSession {
         if !send_event(&mut self.peer, &event) {
             return Err(());
         }
-        self.phase = SessionPhase::Active;
+        self.phase = SessionPhase::Active { badge_epoch };
         Ok(true)
     }
 
@@ -596,6 +635,14 @@ fn dispatch_session_request(
     if matches!(request, LiveRequest::RevokeSession { .. }) {
         return Some("revoked_by_broker");
     }
+    if matches!(session.phase, SessionPhase::AwaitingClear { .. }) {
+        let err = error_event(
+            ErrorCode::ProtectedSurface,
+            "protected surface is still visible",
+        );
+        let _ = send_event(&mut session.peer, &err);
+        return None;
+    }
     if !session.is_presented(env.state) {
         let err = error_event(ErrorCode::Blocked, "STOP badge is not yet presented");
         let _ = send_event(&mut session.peer, &err);
@@ -615,7 +662,9 @@ pub(super) struct LiveChannel {
 
 impl LiveChannel {
     pub(super) fn shows_badge(&self) -> bool {
-        self.session.is_some()
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.phase.shows_badge())
     }
 
     pub(super) fn needs_poll(&self) -> bool {
@@ -640,9 +689,14 @@ impl LiveChannel {
     }
 
     pub(super) fn poll(&mut self, ctx: LivePollCtx<'_>) -> bool {
-        let mut changed = self.poll_active_session(ctx.executable, ctx.actions, ctx.state);
-        self.accept(ctx.listener, ctx.executable);
-        changed |= self.poll_pending(ctx.executable, ctx.state, ctx.other_badge_active);
+        let mut env = RequestEnv {
+            executable: ctx.executable,
+            actions: ctx.actions,
+            state: ctx.state,
+        };
+        let mut changed = self.poll_active_session(&mut env, ctx.other_badge_active);
+        self.accept(ctx.listener, env.executable);
+        changed |= self.poll_pending(env.executable, env.state, ctx.other_badge_active);
         changed
     }
 
@@ -760,87 +814,161 @@ impl LiveChannel {
                 return false;
             }
         };
-        state.set_broker_activity(true);
-        let Some(badge_epoch) = state.broker_badge_epoch() else {
-            if !other_badge_active {
-                state.set_broker_activity(false);
-            }
-            let msg = "STOP badge cannot be presented on this backend or output configuration";
-            let _ = send_event(&mut conn.peer, &error_event(ErrorCode::Blocked, msg));
-            return false;
-        };
         let now = Instant::now();
+        let deadline = now + duration;
+        // Wait briefly for the consent modal hide over Wayland to follow the D-Bus reply.
+        let phase = if state.capture_blocked() {
+            SessionPhase::AwaitingClear {
+                deadline: (now + HANDSHAKE).min(deadline),
+            }
+        } else {
+            let badge_epoch = match begin_badge_wait(state, other_badge_active) {
+                Ok(epoch) => epoch,
+                Err((code, msg)) => {
+                    let _ = send_event(&mut conn.peer, &error_event(code, msg));
+                    return false;
+                }
+            };
+            state.needs_redraw = true;
+            SessionPhase::AwaitingBadge {
+                badge_epoch,
+                deadline: now + HANDSHAKE,
+            }
+        };
         self.session = Some(LiveSession {
             peer: conn.peer,
             reader: conn.reader,
             client_fd,
             grant: spec.grant,
             capabilities: spec.capabilities,
-            badge_epoch,
-            deadline: now + duration,
-            phase: SessionPhase::AwaitingBadge {
-                deadline: now + HANDSHAKE,
-            },
+            deadline,
+            phase,
             pending_capture: None,
             pending_wait: None,
         });
+        true
+    }
+
+    fn fail_pending_session(&mut self, code: ErrorCode, message: &str) {
+        if let Some(mut session) = self.session.take() {
+            let _ = send_event(&mut session.peer, &error_event(code, message));
+        }
+    }
+
+    fn awaiting_clear_failure(
+        &self,
+        executable: &TrustedExecutable,
+        state: &KylverState,
+        deadline: Instant,
+    ) -> Option<(ErrorCode, &'static str)> {
+        let session = self.session.as_ref()?;
+        if !peer_authenticated(&session.peer, executable) {
+            return Some((ErrorCode::Denied, "broker disconnected"));
+        }
+        if !client_socket_alive(&session.client_fd) {
+            return Some((ErrorCode::Denied, "client socket disconnected"));
+        }
+        if state.core.is_locked() {
+            return Some((ErrorCode::SessionLocked, "session is locked"));
+        }
+        let now = Instant::now();
+        if now >= session.deadline {
+            return Some((ErrorCode::Denied, "session duration expired"));
+        }
+        if now >= deadline && state.capture_blocked() {
+            return Some((ErrorCode::ProtectedSurface, "protected surface is visible"));
+        }
+        None
+    }
+
+    fn promote_awaiting_clear(
+        &mut self,
+        state: &mut KylverState,
+        other_badge_active: bool,
+    ) -> bool {
+        let badge_epoch = match begin_badge_wait(state, other_badge_active) {
+            Ok(epoch) => epoch,
+            Err((code, msg)) => {
+                self.fail_pending_session(code, msg);
+                return true;
+            }
+        };
+        if let Some(session) = self.session.as_mut() {
+            session.phase = SessionPhase::AwaitingBadge {
+                badge_epoch,
+                deadline: Instant::now() + HANDSHAKE,
+            };
+        }
         state.needs_redraw = true;
         true
     }
 
-    fn poll_active_session(
+    fn poll_awaiting_clear(
         &mut self,
-        executable: &TrustedExecutable,
-        actions: &mut ActionChannel,
-        state: &mut KylverState,
-    ) -> bool {
+        env: &mut RequestEnv<'_>,
+        other_badge_active: bool,
+    ) -> Option<bool> {
+        let SessionPhase::AwaitingClear { deadline } = self.session.as_ref()?.phase else {
+            return None;
+        };
+        if let Some((code, msg)) = self.awaiting_clear_failure(env.executable, env.state, deadline)
+        {
+            self.fail_pending_session(code, msg);
+            return Some(true);
+        }
+        let drained = self.session.as_mut()?.drain_requests(env);
+        match drained {
+            Ok(changed) if env.state.capture_blocked() => Some(changed),
+            Ok(_) => Some(self.promote_awaiting_clear(env.state, other_badge_active)),
+            Err(reason) => {
+                env.actions.revoke_and_release(env.state);
+                self.revoke(reason);
+                Some(true)
+            }
+        }
+    }
+
+    fn poll_active_session(&mut self, env: &mut RequestEnv<'_>, other_badge_active: bool) -> bool {
+        if let Some(changed) = self.poll_awaiting_clear(env, other_badge_active) {
+            return changed;
+        }
         let reason = self
             .session
             .as_ref()
-            .and_then(|session| session.revoke_reason(state, executable));
+            .and_then(|session| session.revoke_reason(env.state, env.executable));
         if let Some(reason) = reason {
-            actions.revoke_and_release(state);
+            env.actions.revoke_and_release(env.state);
             self.revoke(reason);
-            state.needs_redraw = true;
+            env.state.needs_redraw = true;
             return true;
         }
-        self.advance_active_session(executable, actions, state)
+        self.advance_active_session(env)
     }
 
-    fn advance_active_session(
-        &mut self,
-        executable: &TrustedExecutable,
-        actions: &mut ActionChannel,
-        state: &mut KylverState,
-    ) -> bool {
+    fn advance_active_session(&mut self, env: &mut RequestEnv<'_>) -> bool {
         let Some(session) = self.session.as_mut() else {
             return false;
         };
-        let mut changed = match session.promote_if_presented(state) {
+        let mut changed = match session.promote_if_presented(env.state) {
             Ok(promoted) => promoted,
             Err(()) => {
-                actions.revoke_and_release(state);
+                env.actions.revoke_and_release(env.state);
                 self.session = None;
-                state.needs_redraw = true;
+                env.state.needs_redraw = true;
                 return true;
             }
         };
-        match session.poll_capture(state) {
+        match session.poll_capture(env.state) {
             Ok(cap_changed) => changed |= cap_changed,
             Err(reason) => {
-                actions.revoke_and_release(state);
+                env.actions.revoke_and_release(env.state);
                 self.revoke(reason);
-                state.needs_redraw = true;
+                env.state.needs_redraw = true;
                 return true;
             }
         }
-        changed |= session.poll_wait(state);
-        let mut env = RequestEnv {
-            executable,
-            actions,
-            state,
-        };
-        match session.drain_requests(&mut env) {
+        changed |= session.poll_wait(env.state);
+        match session.drain_requests(env) {
             Ok(drained) => changed || drained,
             Err(reason) => {
                 env.actions.revoke_and_release(env.state);
