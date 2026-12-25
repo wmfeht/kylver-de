@@ -11,6 +11,7 @@ impl SettingsState {
     pub fn refresh_input(&mut self) {
         self.input_config = self.host.load_input_config();
         self.config_health = self.host.config_health();
+        self.sync_shortcut_conflicts();
     }
 
     /// Refreshes [`Self::network`] from [`Self::host`].

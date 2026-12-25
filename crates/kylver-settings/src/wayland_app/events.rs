@@ -222,7 +222,7 @@ impl LoopData {
     fn handle_key(&mut self, key: KeyboardKey) {
         let is_recording = self
             .runtime
-            .inspect_state(|s| s.recording_keybind.is_some() && !s.has_focused_text_input());
+            .inspect_state(|s| s.is_recording_shortcut() && !s.has_focused_text_input());
         if is_recording {
             if key.pressed {
                 let _ = self

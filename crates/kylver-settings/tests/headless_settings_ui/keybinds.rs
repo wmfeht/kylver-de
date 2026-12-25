@@ -146,7 +146,10 @@ fn reset_launcher_chord(rt: &mut Panel) {
         let launcher = keybind(s, "launcher_toggle");
         assert_eq!(launcher.current_chord, "Mod+Space");
         assert!(!launcher.overridden);
-        assert!(launcher.conflict_with.is_empty());
+        assert_eq!(
+            launcher.conflict_with,
+            vec![kylver_settings::shortcut_conflicts::LAYOUT_SWITCH_CONFLICT_ID]
+        );
     });
 }
 
@@ -809,6 +812,9 @@ fn lockscreen_key_permissions_preserve_mixed_policy_via_power_lock_link() {
         true
     });
     step_expect_frame(&mut rt, "keybinds lockscreen filtered");
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(&mut rt, "keybinds lockscreen filtered settled");
     click_control(
         &mut rt,
         "keybinds-open-power-lock",
@@ -968,6 +974,16 @@ fn verify_reset_restores_all_three(
         true
     });
     step_expect_frame(rt, "keybinds reset filtered");
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(rt, "keybinds reset filtered settled");
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", "keybinds-reset-all");
+        true
+    });
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(rt, "keybinds reset scrolled");
     assert_reset_explanation_visible(rt);
     click_control(rt, "keybinds-reset-all", "reset all keybinds");
     assert_eq!(

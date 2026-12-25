@@ -53,7 +53,7 @@ mod system;
 pub use bluetooth::{BluetoothAdapterPendingOp, BluetoothDevicePendingOp};
 pub use rules::TransparencyRuleDraft;
 
-pub use keyboard::key_event_to_chord;
+pub use keyboard::{KeybindFilter, KeybindSearchState, key_event_to_chord};
 pub use navigation::{
     NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup, NavSection, PageTarget, SettingRowLink,
     SettingsPage, parse_page_target,
@@ -121,6 +121,7 @@ pub(crate) struct NavState {
     pub(crate) revealed_row_key: Option<String>,
     pub(crate) expanded_disclosures: BTreeSet<String>,
     pub(crate) collapsed_search_disclosures: BTreeMap<String, u64>,
+    pub(crate) keybind_search: KeybindSearchState,
 }
 
 impl PageScrollState {
@@ -517,6 +518,7 @@ impl SettingsState {
         self.resize_step_px = self.host.resize_step_px();
         self.lockscreen_keybind_policy = self.host.lockscreen_keybind_policy();
         self.universal_copy_paste_policy = self.host.universal_copy_paste_policy();
+        self.sync_shortcut_conflicts();
     }
 
     fn finalize_init(&mut self, target: &PageTarget) {
@@ -652,6 +654,7 @@ impl SettingsState {
         }
         self.open_choice = None;
         self.recording_keybind = None;
+        self.nav.keybind_search.recording = false;
         self.confirm_reset_all = false;
         self.confirm_reset_bar = false;
         self.sync_preview_modal_open = false;
@@ -841,6 +844,7 @@ impl SettingsState {
     pub fn close(&mut self, tx: &mut Tx) {
         self.open_choice = None;
         self.recording_keybind = None;
+        self.nav.keybind_search.recording = false;
         let _ = self.cancel_active_drag();
         self.close_font_pickers();
         self.startup_app_picker.close();
