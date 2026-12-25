@@ -6,7 +6,7 @@ use std::sync::Arc;
 use kylver_kit::look::KylverLook;
 use kylver_luau::{MonitorCtx, ViewNode};
 use kylver_services::BarZone;
-use kylver_shell_core::{BarEdge, BarSection, SurfaceContext};
+use kylver_shell_core::{BarEdge, ShellAction, SurfaceContext};
 use rune::El;
 
 use crate::bar::chrome::{
@@ -17,11 +17,18 @@ use crate::bar::overflow::{
     BAR_OVERFLOW_OWNER_ID, OverflowButtonCtx, OverflowItem, overflow_item_from_node,
     render_overflow_button,
 };
+use crate::bar::status_bar::ZoneIndicatorsBatch;
 use crate::luau_renderer::{
     ExtensionActionSink, LuauActionSink, LuauHostTarget, RenderViewCtx, render_view_node_for,
 };
 
 use super::{LuauBarExtensions, SectionRender, bar_zone_to_section};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PlanKey {
+    bar_key: String,
+    monitor: String,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct CachedNaturalWidth {
@@ -46,24 +53,25 @@ impl CachedNaturalWidth {
     }
 }
 
-struct StagedFrame {
-    items: Vec<(BarZone, usize, String, ViewNode)>,
-    overflow_count: usize,
-}
-
 #[derive(Default)]
 pub(super) struct LayoutPlanState {
-    widths: HashMap<(String, String), CachedNaturalWidth>,
-    modified: HashMap<String, HashSet<String>>,
-    staged: HashMap<String, StagedFrame>,
+    widths: HashMap<(PlanKey, String), CachedNaturalWidth>,
+    modified: HashMap<PlanKey, HashSet<String>>,
+    absent: HashMap<PlanKey, HashSet<String>>,
 }
 
 impl LayoutPlanState {
-    fn natural_width(&mut self, bar_key: &str, ext_id: &str, query: WidthQuery) -> f32 {
-        let key = (bar_key.to_owned(), ext_id.to_owned());
+    fn is_absent(&self, scope: &PlanKey, ext_id: &str) -> bool {
+        self.absent
+            .get(scope)
+            .is_some_and(|set| set.contains(ext_id))
+    }
+
+    fn natural_width(&mut self, scope: &PlanKey, ext_id: &str, query: WidthQuery) -> f32 {
+        let key = (scope.clone(), ext_id.to_owned());
         let was_modified = self
             .modified
-            .get(bar_key)
+            .get(scope)
             .is_some_and(|set| set.contains(ext_id));
         if !was_modified && let Some(width) = self.measure_and_store(&key, query) {
             return width;
@@ -76,10 +84,13 @@ impl LayoutPlanState {
         estimate_widget_width(ext_id, query.recording, query.font_scale)
     }
 
-    fn measure_and_store(&mut self, key: &(String, String), query: WidthQuery) -> Option<f32> {
+    fn measure_and_store(&mut self, key: &(PlanKey, String), query: WidthQuery) -> Option<f32> {
         let anchor_key = format!("luau-bar-anchor:{}", key.1);
         let [width, _] = rune::memo::layout_size(&anchor_key)?;
         if !width.is_finite() || width <= 0.0 {
+            return None;
+        }
+        if is_crushed_capture(&key.1, width, query) {
             return None;
         }
         self.widths.insert(
@@ -94,25 +105,44 @@ impl LayoutPlanState {
         Some(width)
     }
 
-    fn set_modified(&mut self, bar_key: &str, modified: HashSet<String>) {
-        self.modified.insert(bar_key.to_owned(), modified);
+    fn update_frame(
+        &mut self,
+        scope: &PlanKey,
+        modified: HashSet<String>,
+        absent: HashSet<String>,
+    ) {
+        for id in &absent {
+            self.widths.remove(&(scope.clone(), id.clone()));
+        }
+        self.modified.insert(scope.clone(), modified);
+        self.absent.insert(scope.clone(), absent);
     }
 
-    fn store_staged(&mut self, bar_key: &str, frame: StagedFrame) {
-        self.staged.insert(bar_key.to_owned(), frame);
+    #[cfg(test)]
+    pub(super) fn tracked_scopes(&self) -> usize {
+        self.modified.len()
     }
 
-    fn staged_zone(&self, bar_key: &str, zone: BarZone) -> (Vec<(usize, String, ViewNode)>, usize) {
-        let Some(frame) = self.staged.get(bar_key) else {
-            return (Vec::new(), 0);
+    #[cfg(test)]
+    pub(super) fn cached_width(&self, bar_key: &str, monitor: &str, ext_id: &str) -> Option<f32> {
+        let scope = PlanKey {
+            bar_key: bar_key.to_owned(),
+            monitor: monitor.to_owned(),
         };
-        let items = frame
-            .items
-            .iter()
-            .filter(|(z, _, _, _)| *z == zone)
-            .map(|(_, idx, id, node)| (*idx, id.clone(), node.clone()))
-            .collect();
-        (items, frame.overflow_count)
+        self.widths
+            .get(&(scope, ext_id.to_owned()))
+            .map(|entry| entry.width)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_marked_modified(&self, bar_key: &str, monitor: &str, ext_id: &str) -> bool {
+        let scope = PlanKey {
+            bar_key: bar_key.to_owned(),
+            monitor: monitor.to_owned(),
+        };
+        self.modified
+            .get(&scope)
+            .is_some_and(|set| set.contains(ext_id))
     }
 }
 
@@ -122,14 +152,21 @@ pub(super) struct ZoneBatchParams<'a> {
     pub(super) edge: BarEdge,
     pub(super) metrics: BarMetrics,
     pub(super) has_builtin_launcher: bool,
+    pub(super) active_window_width: f32,
 }
 
-struct RenderedCandidate {
+struct PlannedCandidate {
     ext_id: String,
     zone: BarZone,
     order_idx: usize,
-    node: ViewNode,
     width: f32,
+    assumed_absent: bool,
+}
+
+struct PlannedFrame {
+    items: Vec<(BarZone, usize, String, ViewNode)>,
+    overflow_count: usize,
+    hide_active_window: bool,
 }
 
 struct WidgetPlacement {
@@ -138,72 +175,157 @@ struct WidgetPlacement {
     ext_id: String,
 }
 
+struct ResolutionState {
+    items: Vec<(BarZone, usize, String, ViewNode)>,
+    overflow: Vec<OverflowItem>,
+    modified: HashSet<String>,
+    absent: HashSet<String>,
+    presence_changed: bool,
+}
+
+impl ResolutionState {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(cap),
+            overflow: Vec::new(),
+            modified: HashSet::new(),
+            absent: HashSet::new(),
+            presence_changed: false,
+        }
+    }
+
+    fn record_absence(&mut self, candidate: &PlannedCandidate) {
+        if !candidate.assumed_absent {
+            self.presence_changed = true;
+        }
+        self.absent.insert(candidate.ext_id.clone());
+    }
+
+    fn record_presence(&mut self, candidate: &PlannedCandidate) {
+        if candidate.assumed_absent {
+            self.presence_changed = true;
+        }
+    }
+}
+
+struct FrameResolver<'a> {
+    composer: &'a LuauBarExtensions,
+    base: &'a SectionRender<'a>,
+    plan: &'a PressurePlan,
+    font_scale: f32,
+    state: ResolutionState,
+}
+
+impl FrameResolver<'_> {
+    fn resolve(mut self, scope: &PlanKey, candidates: Vec<PlannedCandidate>) -> PlannedFrame {
+        for candidate in candidates {
+            if self.plan.is_hidden(&candidate.ext_id) {
+                self.resolve_hidden(&candidate);
+            } else {
+                self.resolve_visible(candidate);
+            }
+        }
+        self.composer
+            .layout_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update_frame(scope, self.state.modified, self.state.absent);
+        if self.state.presence_changed {
+            self.composer
+                .dispatcher
+                .dispatch(ShellAction::RequestRedraw);
+        }
+        let overflow_count = self
+            .composer
+            .publish_overflow(&self.base.monitor_name, self.state.overflow);
+        PlannedFrame {
+            items: self.state.items,
+            overflow_count,
+            hide_active_window: self.plan.hide_active_window,
+        }
+    }
+
+    fn resolve_hidden(&mut self, candidate: &PlannedCandidate) {
+        self.composer
+            .bar_anchors
+            .remove_for_owner(&self.base.monitor_name, &candidate.ext_id);
+        let mctx = self.base.monitor_context(&candidate.ext_id);
+        let Some(node) = self.composer.render_node(&candidate.ext_id, &mctx) else {
+            self.state.record_absence(candidate);
+            return;
+        };
+        self.state.record_presence(candidate);
+        self.state.overflow.push(overflow_item_from_node(
+            &candidate.ext_id,
+            &node,
+            &self.base.ctx.snapshot,
+        ));
+        self.state.modified.insert(candidate.ext_id.clone());
+    }
+
+    fn resolve_visible(&mut self, candidate: PlannedCandidate) {
+        let override_span = span_override(&candidate, self.plan, self.font_scale);
+        let mut mctx: MonitorCtx = self.base.monitor_context(&candidate.ext_id);
+        if let Some(span) = override_span {
+            mctx.available_bar_span = Some(span);
+        }
+        let Some(node) = self.composer.render_node(&candidate.ext_id, &mctx) else {
+            self.state.record_absence(&candidate);
+            return;
+        };
+        self.state.record_presence(&candidate);
+        if override_span.is_some() {
+            self.state.modified.insert(candidate.ext_id.clone());
+        }
+        self.state
+            .items
+            .push((candidate.zone, candidate.order_idx, candidate.ext_id, node));
+    }
+}
+
 impl LuauBarExtensions {
     pub(super) fn render_all_zones_for<S: LuauHostTarget>(
         &self,
         params: ZoneBatchParams<'_>,
-    ) -> FiveZoneSlots {
-        let [left, center_begin, center, center_end, right] =
-            self.plan_and_render_zones::<S>(&params);
-        FiveZoneSlots {
-            left,
-            center_begin,
-            center,
-            center_end,
-            right,
-        }
-    }
-
-    pub(super) fn render_zone_batched<S: LuauHostTarget>(
-        &self,
-        params: ZoneBatchParams<'_>,
-        section: BarSection,
-    ) -> Vec<El> {
+    ) -> ZoneIndicatorsBatch {
+        let base = self.batch_section(&params);
         if params.edge.is_vertical() {
-            return self.render_section_for::<S>(
-                params.ctx,
-                params.look,
-                params.edge,
-                params.metrics,
-                Some(section),
-            );
+            let [left, center_begin, center, center_end, right] =
+                self.render_vertical_zones::<S>(params.ctx, &base);
+            return ZoneIndicatorsBatch {
+                slots: FiveZoneSlots {
+                    left,
+                    center_begin,
+                    center,
+                    center_end,
+                    right,
+                },
+                hide_active_window: false,
+            };
         }
-        let base = self.batch_section(&params, Some(section));
-        if section == BarSection::Left {
-            let frame = self.compute_frame(&params, &base);
-            self.layout_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .store_staged(self.bar_key.as_ref(), frame);
+        let frame = self.compute_frame(&params, &base);
+        let [left, center_begin, center, center_end, right] =
+            self.build_horizontal_zones::<S>(&base, frame.items, frame.overflow_count);
+        ZoneIndicatorsBatch {
+            slots: FiveZoneSlots {
+                left,
+                center_begin,
+                center,
+                center_end,
+                right,
+            },
+            hide_active_window: frame.hide_active_window,
         }
-        let zone = super::section_to_bar_zone(section);
-        let (items, overflow_count) = self
-            .layout_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .staged_zone(self.bar_key.as_ref(), zone);
-        let mut out: Vec<El> = items
-            .into_iter()
-            .map(|(order_idx, ext_id, node)| {
-                let placement = WidgetPlacement {
-                    zone,
-                    order_idx,
-                    ext_id,
-                };
-                self.build_widget_el::<S>(&base, placement, &node)
-            })
-            .collect();
-        if zone == BarZone::Right && overflow_count > 0 {
-            out.push(self.build_overflow_button::<S>(&base, overflow_count));
-        }
-        out
     }
 
-    fn batch_section<'a>(
-        &'a self,
-        params: &'a ZoneBatchParams<'a>,
-        filter_section: Option<BarSection>,
-    ) -> SectionRender<'a> {
+    fn plan_key(&self, monitor: &str) -> PlanKey {
+        PlanKey {
+            bar_key: self.bar_key.as_ref().to_owned(),
+            monitor: monitor.to_owned(),
+        }
+    }
+
+    fn batch_section<'a>(&'a self, params: &'a ZoneBatchParams<'a>) -> SectionRender<'a> {
         let sink: Arc<dyn LuauActionSink> = Arc::new(ExtensionActionSink::new(
             Arc::clone(&self.extensions),
             self.dispatcher.clone(),
@@ -215,32 +337,31 @@ impl LuauBarExtensions {
                 edge: params.edge,
                 metrics: params.metrics,
             },
-            filter_section,
+            None,
             sink,
         )
     }
 
-    fn plan_and_render_zones<S: LuauHostTarget>(
+    fn build_horizontal_zones<S: LuauHostTarget>(
         &self,
-        params: &ZoneBatchParams<'_>,
+        base: &SectionRender<'_>,
+        items: Vec<(BarZone, usize, String, ViewNode)>,
+        overflow_count: usize,
     ) -> [Vec<El>; 5] {
-        let base = self.batch_section(params, None);
-        if params.edge.is_vertical() {
-            return self.render_vertical_zones::<S>(params.ctx, &base);
-        }
-        let frame = self.compute_frame(params, &base);
         let mut zones: [Vec<El>; 5] = Default::default();
-        for (zone, order_idx, ext_id, node) in frame.items {
+        // Place overflow at the leading edge of the right zone so stationary status icons
+        // (such as the tray chevron under the pointer) do not shift when overflow toggles.
+        if overflow_count > 0 {
+            zones[zone_idx(BarZone::Right)]
+                .push(self.build_overflow_button::<S>(base, overflow_count));
+        }
+        for (zone, order_idx, ext_id, node) in items {
             let placement = WidgetPlacement {
                 zone,
                 order_idx,
                 ext_id,
             };
-            zones[zone_idx(zone)].push(self.build_widget_el::<S>(&base, placement, &node));
-        }
-        if frame.overflow_count > 0 {
-            zones[zone_idx(BarZone::Right)]
-                .push(self.build_overflow_button::<S>(&base, frame.overflow_count));
+            zones[zone_idx(zone)].push(self.build_widget_el::<S>(base, placement, &node));
         }
         zones
     }
@@ -271,24 +392,36 @@ impl LuauBarExtensions {
         out
     }
 
-    fn compute_frame(&self, params: &ZoneBatchParams<'_>, base: &SectionRender<'_>) -> StagedFrame {
+    fn compute_frame(
+        &self,
+        params: &ZoneBatchParams<'_>,
+        base: &SectionRender<'_>,
+    ) -> PlannedFrame {
+        let scope = self.plan_key(&base.monitor_name);
         let query = WidthQuery {
             font_scale: params.look.font_scale(),
             bar_thickness: params.metrics.bar_thickness(params.edge),
             recording: params.ctx.snapshot.capture.status.recording,
         };
-        let candidates = self.collect_candidates(base, query);
+        let candidates = self.collect_candidates(base, &scope, query);
         let plan = self.build_pressure_plan(params, query, &candidates);
-        self.resolve_frame(base, candidates, &plan)
+        let resolver = FrameResolver {
+            composer: self,
+            base,
+            plan: &plan,
+            font_scale: query.font_scale,
+            state: ResolutionState::with_capacity(candidates.len()),
+        };
+        resolver.resolve(&scope, candidates)
     }
 
     fn collect_candidates(
         &self,
         base: &SectionRender<'_>,
+        scope: &PlanKey,
         query: WidthQuery,
-    ) -> Vec<RenderedCandidate> {
+    ) -> Vec<PlannedCandidate> {
         let layout = base.ctx.snapshot.config.bar.layout.as_ref();
-        let bar_key = self.bar_key.as_ref();
         let mut out = Vec::new();
         for zone in BarZone::ALL {
             let sec = bar_zone_to_section(zone);
@@ -297,21 +430,23 @@ impl LuauBarExtensions {
                 .into_iter()
                 .enumerate()
             {
-                let monitor_ctx = base.monitor_context(&ext_id);
-                let Some(node) = self.render_node(&ext_id, &monitor_ctx) else {
-                    continue;
-                };
-                let width = self
+                let mut state = self
                     .layout_state
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .natural_width(bar_key, &ext_id, query);
-                out.push(RenderedCandidate {
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let assumed_absent = state.is_absent(scope, &ext_id);
+                let width = if assumed_absent {
+                    0.0
+                } else {
+                    state.natural_width(scope, &ext_id, query)
+                };
+                drop(state);
+                out.push(PlannedCandidate {
                     ext_id,
                     zone,
                     order_idx,
-                    node,
                     width,
+                    assumed_absent,
                 });
             }
         }
@@ -322,7 +457,7 @@ impl LuauBarExtensions {
         &self,
         params: &ZoneBatchParams<'_>,
         query: WidthQuery,
-        candidates: &[RenderedCandidate],
+        candidates: &[PlannedCandidate],
     ) -> PressurePlan {
         let raw_w = if params.ctx.logical_size.0.is_finite() && params.ctx.logical_size.0 > 0.0 {
             params.ctx.logical_size.0
@@ -337,12 +472,19 @@ impl LuauBarExtensions {
         };
         let items: Vec<PressureItem> = candidates
             .iter()
+            .filter(|c| !c.assumed_absent)
             .map(|c| PressureItem {
                 id: c.ext_id.clone(),
                 zone: c.zone,
                 width: c.width,
             })
             .collect();
+        let has_center_begin = items.iter().any(|item| item.zone == BarZone::CenterBegin);
+        let active_window_width = if params.active_window_width > 0.0 {
+            params.active_window_width + if has_center_begin { gap } else { 0.0 }
+        } else {
+            0.0
+        };
         compute_pressure_plan(
             &PressureBudget {
                 available: (raw_w - 2.0 * params.metrics.edge_margin).max(0.0),
@@ -351,65 +493,10 @@ impl LuauBarExtensions {
                 font_scale: query.font_scale,
                 recording_active: query.recording,
                 reserved,
-                active_window_width: 0.0,
+                active_window_width,
             },
             &items,
         )
-    }
-
-    fn resolve_frame(
-        &self,
-        base: &SectionRender<'_>,
-        candidates: Vec<RenderedCandidate>,
-        plan: &PressurePlan,
-    ) -> StagedFrame {
-        let mut items = Vec::with_capacity(candidates.len());
-        let mut overflow_items: Vec<OverflowItem> = Vec::new();
-        let mut modified = HashSet::new();
-
-        for candidate in candidates {
-            if plan.is_hidden(&candidate.ext_id) {
-                self.bar_anchors
-                    .remove_for_owner(&base.monitor_name, &candidate.ext_id);
-                overflow_items.push(overflow_item_from_node(
-                    &candidate.ext_id,
-                    &candidate.node,
-                    &base.ctx.snapshot,
-                ));
-                modified.insert(candidate.ext_id);
-                continue;
-            }
-            let node = self.resolve_candidate_node(base, &candidate, plan);
-            if span_override(&candidate, plan, base.look.font_scale()).is_some() {
-                modified.insert(candidate.ext_id.clone());
-            }
-            items.push((candidate.zone, candidate.order_idx, candidate.ext_id, node));
-        }
-
-        self.layout_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_modified(self.bar_key.as_ref(), modified);
-        let overflow_count = self.publish_overflow(&base.monitor_name, overflow_items);
-        StagedFrame {
-            items,
-            overflow_count,
-        }
-    }
-
-    fn resolve_candidate_node(
-        &self,
-        base: &SectionRender<'_>,
-        candidate: &RenderedCandidate,
-        plan: &PressurePlan,
-    ) -> ViewNode {
-        let Some(span) = span_override(candidate, plan, base.look.font_scale()) else {
-            return candidate.node.clone();
-        };
-        let mut mctx: MonitorCtx = base.monitor_context(&candidate.ext_id);
-        mctx.available_bar_span = Some(span);
-        self.render_node(&candidate.ext_id, &mctx)
-            .unwrap_or_else(|| candidate.node.clone())
     }
 
     fn publish_overflow(&self, monitor: &str, mut overflow_items: Vec<OverflowItem>) -> usize {
@@ -487,8 +574,14 @@ impl LuauBarExtensions {
     }
 }
 
+fn is_crushed_capture(ext_id: &str, width: f32, query: WidthQuery) -> bool {
+    ext_id == "kylver.capture"
+        && query.recording
+        && width < COMPACT_CAPTURE_WIDTH * query.font_scale - 0.5
+}
+
 fn span_override(
-    candidate: &RenderedCandidate,
+    candidate: &PlannedCandidate,
     plan: &PressurePlan,
     font_scale: f32,
 ) -> Option<f32> {

@@ -199,14 +199,35 @@ fn mount_production_bar(
     Arc<BarAnchorRegistry>,
     BarOverflowRegistry,
 ) {
+    mount_production_bar_with_title(width, None)
+}
+
+fn mount_production_bar_with_title(
+    width: f32,
+    focused_title: Option<&str>,
+) -> (
+    RunePanelComponent<StatusBarState>,
+    Arc<BarAnchorRegistry>,
+    BarOverflowRegistry,
+) {
     let ext_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
     let hub = ServiceHub::offline();
     apply_fixture(&hub, FixtureProfile::Stress, (width, 720.0), 1.0);
+    let mut snapshot = hub.snapshot();
+    if let Some(title) = focused_title {
+        let mut raw = snapshot.compositor.raw().clone();
+        if let Some(focused_id) = raw.focused_window_id
+            && let Some(win) = raw.windows.iter_mut().find(|w| w.id == focused_id)
+        {
+            win.title = title.to_owned();
+        }
+        snapshot.compositor = kylver_services::KylverCompositorSnapshot::from(raw);
+    }
     let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
     let anchors = Arc::new(BarAnchorRegistry::new());
     let dispatcher = ShellDispatcher::noop();
     let bridge = Arc::new(
-        RealHostBridge::new(hub.clone(), dispatcher.clone(), Arc::clone(&popups))
+        RealHostBridge::new(hub, dispatcher.clone(), Arc::clone(&popups))
             .with_bar_anchors(Arc::clone(&anchors))
             .with_offline_io_sandbox(true)
             .with_virtual_timers(true),
@@ -226,7 +247,7 @@ fn mount_production_bar(
     let output = OutputInfo::new(1, "DP-1", width, 720.0, 1.0, 60_000);
     let ctx = SurfaceContext::new(
         bar_panel_id(&output.connector_name),
-        Arc::new(hub.snapshot()),
+        Arc::new(snapshot),
         Some(output.clone()),
         (width, 30.0),
         1.0,
@@ -241,6 +262,44 @@ fn mount_production_bar(
     let _ = bar.step_frame(0.0, &dispatcher).expect("frame 0");
     let _ = bar.step_frame(1.0 / 60.0, &dispatcher).expect("frame 1");
     (bar, anchors, overflow)
+}
+
+#[test]
+fn production_status_bar_stress_1440_hides_long_title_to_preserve_recording() {
+    let width = 1440.0_f32;
+    let long_title = "Very long focused application window title that would otherwise claim the full 240px chip and crowd active recording controls";
+    let (bar, anchors, overflow) = mount_production_bar_with_title(width, Some(long_title));
+    let rt = bar.cpu_runtime().runtime();
+    let elements = rt.elements();
+
+    assert!(
+        elements
+            .iter()
+            .all(|el| el.key.as_deref() != Some("bar-active-window")),
+        "1440px stress bar must hide bar-active-window when it would crowd active recording"
+    );
+    assert!(
+        elements
+            .iter()
+            .all(|el| el.key.as_deref() != Some(OVERFLOW_BTN)),
+        "1440px stress bar should fit all widgets once bar-active-window is hidden"
+    );
+    assert!(overflow.items("DP-1").is_empty());
+
+    assert_unclipped_inside_bar(&elements, "bar-launcher-btn", width);
+    assert_unclipped_inside_bar(&elements, "luau-bar-anchor:kylver.clock", width);
+    assert_unclipped_inside_bar(&elements, "luau-bar-anchor:kylver.capture", width);
+    assert_unclipped_inside_bar(&elements, PILL, width);
+    assert_unclipped_inside_bar(&elements, TIMER, width);
+    assert_unclipped_inside_bar(&elements, "luau-bar-anchor:kylver.perf", width);
+    assert_unclipped_inside_bar(&elements, "luau-bar-anchor:kylver.media", width);
+
+    let anchor = anchors
+        .get(Some("DP-1"), Some(1), "kylver.capture")
+        .expect("production capture anchor");
+    assert_pill_within_anchor(&elements, anchor.rect);
+    assert_pill_hit(rt, &elements, width);
+    assert_timer_text(&elements);
 }
 
 #[test]

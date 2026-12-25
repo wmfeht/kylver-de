@@ -46,15 +46,17 @@ impl ShellComponent for LuauStatusBar {
         let bar_cfg = &ctx.snapshot.config.bar;
         let edge = bar_cfg.position;
         let metrics = BarMetrics::from_look(&look).with_height_scale(bar_cfg.bar_height_scale);
-        let zones = self.composer.render_all_zones_for::<ComponentHost>(
-            super::layout_plan::ZoneBatchParams {
+        let zones = self
+            .composer
+            .render_all_zones_for::<ComponentHost>(super::layout_plan::ZoneBatchParams {
                 ctx,
                 look: &look,
                 edge,
                 metrics,
                 has_builtin_launcher: false,
-            },
-        );
+                active_window_width: 0.0,
+            })
+            .slots;
 
         let bar_fx = look.effects.for_bar();
         let shadow_bleed = look.bar_shadow_bleed_px(

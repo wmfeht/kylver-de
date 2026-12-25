@@ -708,7 +708,7 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 		return ui.bar_icon_button(props)
 	end
 
-	local chrome_width = 24 * font_scale
+	local chrome_width = 30 * font_scale
 	local effective_max_width = if type(avail_span) == "number"
 		then math.min(state.max_label_width, math.max(0, avail_span - chrome_width))
 		else state.max_label_width

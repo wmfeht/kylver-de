@@ -302,17 +302,15 @@ impl LuauBarExtensions {
                   look: &KylverLook,
                   edge: BarEdge,
                   metrics: BarMetrics,
-                  section: BarSection| {
-                composer.render_zone_batched::<StatusBarState>(
-                    ZoneBatchParams {
-                        ctx,
-                        look,
-                        edge,
-                        metrics,
-                        has_builtin_launcher: true,
-                    },
-                    section,
-                )
+                  active_window_width: f32| {
+                composer.render_all_zones_for::<StatusBarState>(ZoneBatchParams {
+                    ctx,
+                    look,
+                    edge,
+                    metrics,
+                    has_builtin_launcher: true,
+                    active_window_width,
+                })
             },
         )
     }
