@@ -334,6 +334,14 @@ impl KylverState {
         }
     }
 
+    fn set_overview_stash_hovered(&mut self, hovered: bool) {
+        if self.overview_stash_hovered != hovered {
+            self.overview_stash_hovered = hovered;
+            self.decorations_dirty = true;
+            self.needs_redraw = true;
+        }
+    }
+
     fn forward_overview_motion_to_panel(
         &mut self,
         panel_hit: (crate::focus::FocusTarget, Point<f64, Logical>),
@@ -357,6 +365,7 @@ impl KylverState {
         if self.core.overview().hovered_item.is_some() {
             self.dispatch(Action::OverviewHoverItem(None));
         }
+        self.set_overview_stash_hovered(false);
     }
 
     fn update_overview_hover(&mut self, over_badge: bool, next: Point<f64, Logical>) {
@@ -365,12 +374,7 @@ impl KylverState {
         } else {
             self.overview_filter_bar_hit((next.x as f32, next.y as f32).into())
         };
-        let stash_hovered = bar_hit == OverviewFilterBarHit::StashToggle;
-        if self.overview_stash_hovered != stash_hovered {
-            self.overview_stash_hovered = stash_hovered;
-            self.decorations_dirty = true;
-            self.needs_redraw = true;
-        }
+        self.set_overview_stash_hovered(bar_hit == OverviewFilterBarHit::StashToggle);
         let hovered = if over_badge || bar_hit != OverviewFilterBarHit::None {
             None
         } else {
