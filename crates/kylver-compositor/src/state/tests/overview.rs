@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod chrome_clicks;
 mod guarded_keys;
 mod keys;
 mod margins;

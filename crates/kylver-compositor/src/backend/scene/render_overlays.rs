@@ -320,15 +320,15 @@ fn emit_overview_empty_state_hud(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewE
     let Some((_, empty_w, empty_h, _, _)) = ctx.empty_state else {
         return;
     };
-    let ew = empty_w.max(1) as f32;
-    let eh = empty_h.max(1) as f32;
     let [src_logical_w, src_logical_h] = ctx.viewport.src_logical_size;
-    let stage_h = (src_logical_h - ctx.avail_top).max(eh);
-    let empty_rect = Rect::new(
-        (src_logical_w - ew) * 0.5,
-        ctx.avail_top + (stage_h - eh) * 0.5,
-        ew,
-        eh,
+    let empty_rect = crate::state::overview::overview_empty_state_rect(
+        crate::state::overview::OverviewEmptyStatePlacement {
+            viewport_w: src_logical_w,
+            viewport_h: src_logical_h,
+            avail_top: ctx.avail_top,
+            empty_w: empty_w.max(1) as f32,
+            empty_h: empty_h.max(1) as f32,
+        },
     );
     push_overview_deco_quad(items, ctx, ctx.empty_state, (empty_rect, 1.0, None));
 }
@@ -389,11 +389,11 @@ pub(super) fn emit_bell_and_overview_huds(
 /// Emits Layer 8.5 IME candidate popups above Overlay panels.
 pub(super) fn emit_ime_popups_layer(
     items: &mut Vec<SceneItem<'_>>,
-    state: &KylverState,
-    viewport: &OutputSceneViewport,
+    state_and_vp: (&KylverState, &OutputSceneViewport),
     hdr_ctx: &OutputHdrFrameState,
     synced_and_isolated: (&SyncedSurfaceBuffers, bool),
 ) {
+    let (state, viewport) = state_and_vp;
     let (synced, isolating_window) = synced_and_isolated;
     if state.core.is_locked() || isolating_window {
         return;
@@ -498,6 +498,25 @@ fn is_cursor_hidden_on_frame(ctx: &CursorAndDndEmitCtx<'_>, force_default: bool)
     ctx.state.is_pointer_locked() || matches!(ctx.state.cursor_status, CursorImageStatus::Hidden)
 }
 
+fn emit_pointer_cursor(
+    items: &mut Vec<SceneItem<'_>>,
+    ctx: &CursorAndDndEmitCtx<'_>,
+    local_pointer: Point<f64, Logical>,
+) {
+    let Some((cw, ch, hx, hy)) = ctx.software_cursor_metrics else {
+        return;
+    };
+    let force_default = ctx.broker_badge
+        || ctx.state.shell.has_visible_overlay_or_launcher()
+        || ctx.overview_active;
+    if is_cursor_hidden_on_frame(ctx, force_default) {
+        return;
+    }
+    if !try_emit_client_cursor(items, ctx, local_pointer, force_default) {
+        push_software_cursor_item(items, local_pointer, (cw, ch), (hx, hy));
+    }
+}
+
 /// Emits Layer 9 DnD preview icon and Layer 10 pointer cursor.
 pub(super) fn emit_dnd_and_cursor_layers(
     items: &mut Vec<SceneItem<'_>>,
@@ -516,20 +535,7 @@ pub(super) fn emit_dnd_and_cursor_layers(
             ctx.viewport.src_logical_size,
         );
     }
-    if !on_output {
-        return;
-    }
-
-    let Some((cw, ch, hx, hy)) = ctx.software_cursor_metrics else {
-        return;
-    };
-    let force_default = ctx.broker_badge
-        || ctx.state.shell.has_visible_overlay_or_launcher()
-        || ctx.overview_active;
-    if is_cursor_hidden_on_frame(ctx, force_default) {
-        return;
-    }
-    if !try_emit_client_cursor(items, ctx, local_pointer, force_default) {
-        push_software_cursor_item(items, local_pointer, (cw, ch), (hx, hy));
+    if on_output {
+        emit_pointer_cursor(items, ctx, local_pointer);
     }
 }

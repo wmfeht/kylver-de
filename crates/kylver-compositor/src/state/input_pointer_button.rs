@@ -96,13 +96,17 @@ impl KylverState {
     }
 
     fn handle_overview_left_click(&mut self, px: f32, py: f32, time_msec: u32) {
-        match self.overview_filter_bar_hit((px, py).into()) {
+        let pt = (px, py).into();
+        match self.overview_filter_bar_hit(pt) {
             super::overview::OverviewFilterBarHit::StashToggle => {
                 self.dispatch(Action::OverviewToggleStashFilter);
                 return;
             }
             super::overview::OverviewFilterBarHit::Bar => return,
             super::overview::OverviewFilterBarHit::None => {}
+        }
+        if self.overview_empty_state_contains(pt) {
+            return;
         }
         if let Some(item) = self.overview_item_at(px, py) {
             let mode = if self.modifiers.shift {
@@ -112,6 +116,8 @@ impl KylverState {
             };
             self.dispatch(Action::OverviewSelectItem(item));
             self.dispatch(Action::CloseOverview { mode });
+        } else if self.overview_empty_workspace_hint_contains(pt) {
+            return;
         } else {
             self.dispatch(Action::CloseOverview {
                 mode: CloseOverviewMode::Cancel,
@@ -270,11 +276,23 @@ impl KylverState {
         pointer.frame(self);
     }
 
-    fn prepare_ungrabbed_button_press(&mut self, input: PointerButtonInput) -> bool {
-        if input.state != ButtonState::Pressed {
+    fn handle_button_press_focus_or_grab(&mut self, input: PointerButtonInput) -> bool {
+        if let Some((FocusTarget::ShellPanel(panel_surface), _)) = self.surface_under_pointer() {
+            self.focus_on_demand_panel_if_applicable(panel_surface, input.serial);
             return false;
         }
-        if self.pointer.is_grabbed() || self.has_active_pointer_constraint() {
+        self.try_begin_mod_window_grab(input.button, input.serial)
+            || self.try_focus_clicked_window(input.serial)
+    }
+
+    fn is_ungrabbed_button_press(&self, state: ButtonState) -> bool {
+        state == ButtonState::Pressed
+            && !self.pointer.is_grabbed()
+            && !self.has_active_pointer_constraint()
+    }
+
+    fn prepare_ungrabbed_button_press(&mut self, input: PointerButtonInput) -> bool {
+        if !self.is_ungrabbed_button_press(input.state) {
             return false;
         }
         let under_surface = self
@@ -285,13 +303,8 @@ impl KylverState {
             return true;
         }
         self.sync_pointer_output_focus(self.pointer_location);
-        if self.try_handle_tab_indicator_click(input.button, input.serial) {
-            return true;
-        }
-        if let Some((FocusTarget::ShellPanel(panel_surface), _)) = self.surface_under_pointer() {
-            self.focus_on_demand_panel_if_applicable(panel_surface, input.serial);
-        } else if self.try_begin_mod_window_grab(input.button, input.serial)
-            || self.try_focus_clicked_window(input.serial)
+        if self.try_handle_tab_indicator_click(input.button, input.serial)
+            || self.handle_button_press_focus_or_grab(input)
         {
             return true;
         }
@@ -318,6 +331,15 @@ impl KylverState {
         }
     }
 
+    fn try_end_active_grab(&mut self, state: ButtonState) -> bool {
+        if state != ButtonState::Released || self.core.active_grab().is_none() {
+            return false;
+        }
+        self.dispatch(Action::EndGrab);
+        self.sync_all_window_output_memberships();
+        true
+    }
+
     /// Handles a pointer button press/release (shared between live backends and headless tests).
     pub fn apply_pointer_button(&mut self, button: u32, state: ButtonState, time_msec: u32) {
         if state == ButtonState::Released && self.suppressed_pointer_buttons.remove(&button) {
@@ -340,12 +362,7 @@ impl KylverState {
             self.apply_overview_pointer_button(input);
             return;
         }
-        if state == ButtonState::Released && self.core.active_grab().is_some() {
-            self.dispatch(Action::EndGrab);
-            self.sync_all_window_output_memberships();
-            return;
-        }
-        if self.prepare_ungrabbed_button_press(input) {
+        if self.try_end_active_grab(state) || self.prepare_ungrabbed_button_press(input) {
             return;
         }
         self.deliver_pointer_button_to_seat(input);
