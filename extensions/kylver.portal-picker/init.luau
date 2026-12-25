@@ -9,6 +9,20 @@ local FRAME_INSET = 15 -- 14px card padding plus a pixel for the border.
 local GRID_COLUMNS = 2
 local GRID_GAP = 12
 local SECTION_GAP = 12
+local SUMMARY_PAD_V = 6
+local SUMMARY_PAD_H = 8
+local SUMMARY_BORDER = 1
+local SUMMARY_ROW_GAP = 4
+local SUMMARY_ROW_PAD_V = 2
+local SUMMARY_ROW_PAD_H = 6
+local SUMMARY_ROW_BORDER = 1
+local SUMMARY_ITEM_GAP = 6
+local SUMMARY_ICON_SIZE = 13
+local SUMMARY_REMOVE_SIZE = 20
+local SUMMARY_CHROME_V = 2 * SUMMARY_PAD_V + 2 * SUMMARY_BORDER
+local SUMMARY_CHROME_H = 2 * SUMMARY_PAD_H + 2 * SUMMARY_BORDER
+local SUMMARY_ROW_CHROME_V = 2 * SUMMARY_ROW_PAD_V + 2 * SUMMARY_ROW_BORDER
+local SUMMARY_ROW_CHROME_H = 2 * SUMMARY_ROW_PAD_H + 2 * SUMMARY_ROW_BORDER
 
 export type PortalCandidateItem = {
 	id: string,
@@ -615,20 +629,54 @@ local function selection_subtitle(state: PortalPickerState): string
 	return if state.multiple then "Choose one or more sources to share" else "Choose a screen or window to share"
 end
 
+local function estimate_monitor_row_height(
+	cand: PortalCandidateItem,
+	inner_width: number,
+	row_h: number,
+	scale: number
+): number
+	local dims_w = 0
+	if cand.width > 0 and cand.height > 0 then
+		local dims_chars = #tostring(cand.width) + #tostring(cand.height) + 1
+		dims_w = math.ceil(dims_chars * 6.5 * scale) + SUMMARY_ITEM_GAP
+	end
+	local fixed_w = SUMMARY_ROW_CHROME_H
+		+ (SUMMARY_ICON_SIZE + SUMMARY_ITEM_GAP)
+		+ (SUMMARY_REMOVE_SIZE + SUMMARY_ITEM_GAP)
+		+ dims_w
+	local title_w = math.max(24, inner_width - fixed_w)
+	local chars_per_line = math.max(1, math.floor(title_w / (7 * scale)))
+	local title_len = utf8.len(cand.title) or #cand.title
+	local lines = math.max(1, math.ceil(title_len / chars_per_line))
+	local line_h = math.ceil(16 * scale)
+	return math.max(row_h, lines * line_h + SUMMARY_ROW_CHROME_V)
+end
+
 local function selection_summary_metrics(
 	monitors: { PortalCandidateItem },
 	windows: { PortalCandidateItem },
+	inner_width: number,
 	scale: number
 ): (number, number, number, number)
 	local header_h = math.max(20, math.ceil(16 * scale) + 4)
-	local row_h = math.max(22, math.ceil(16 * scale) + 6)
-	local row_gap = 4
+	local row_h = math.max(
+		SUMMARY_REMOVE_SIZE + SUMMARY_ROW_CHROME_V,
+		math.ceil(16 * scale) + SUMMARY_ROW_CHROME_V
+	)
 	local visible_windows = math.min(#windows, 2)
-	local monitors_h = if #monitors > 0 then #monitors * row_h + (#monitors - 1) * row_gap else 0
-	local windows_h = if visible_windows > 0 then visible_windows * row_h + (visible_windows - 1) * row_gap else 0
-	local total_h = 14 + header_h
-		+ (if monitors_h > 0 then row_gap + monitors_h else 0)
-		+ (if windows_h > 0 then row_gap + windows_h else 0)
+	local monitors_h = 0
+	for i, cand in ipairs(monitors) do
+		if i > 1 then
+			monitors_h = monitors_h + SUMMARY_ROW_GAP
+		end
+		monitors_h = monitors_h + estimate_monitor_row_height(cand, inner_width, row_h, scale)
+	end
+	local windows_h = if visible_windows > 0
+		then visible_windows * row_h + (visible_windows - 1) * SUMMARY_ROW_GAP
+		else 0
+	local total_h = SUMMARY_CHROME_V + header_h
+		+ (if monitors_h > 0 then SUMMARY_ROW_GAP + monitors_h else 0)
+		+ (if windows_h > 0 then SUMMARY_ROW_GAP + windows_h else 0)
 	return header_h, row_h, windows_h, total_h
 end
 
@@ -654,7 +702,7 @@ local function render_selection_row(
 		ui.icon({
 			key = "portal-selection-icon:" .. cand.id,
 			glyph = if is_monitor then "󰍹" else "󰖯",
-			size = 13,
+			size = SUMMARY_ICON_SIZE,
 			color = if is_monitor then "accent" else "text.muted",
 		}),
 		ui.text(cand.title, name_props),
@@ -675,8 +723,8 @@ local function render_selection_row(
 			key = "portal-selection-remove:" .. cand.id,
 			label = "×",
 			variant = "ghost",
-			width = 20,
-			height = 20,
+			width = SUMMARY_REMOVE_SIZE,
+			height = SUMMARY_REMOVE_SIZE,
 			padding = 0,
 			font_size = 12,
 			tooltip = "Remove " .. cand.title,
@@ -692,12 +740,12 @@ local function render_selection_row(
 		width = row_width,
 		height = if is_monitor then nil else row_h,
 		min_height = if is_monitor then row_h else nil,
-		padding = { v = 2, h = 6 },
-		gap = 6,
+		padding = { v = SUMMARY_ROW_PAD_V, h = SUMMARY_ROW_PAD_H },
+		gap = SUMMARY_ITEM_GAP,
 		radius = math.max(0, card_radius - 2),
 		bg = if is_monitor then "accent.bg" else "surface.opaque",
 		border_color = if is_monitor then "accent" else "border.subtle",
-		border_width = 1,
+		border_width = SUMMARY_ROW_BORDER,
 		align = "center",
 	}
 	return ui.row(container_props, row_children)
@@ -711,9 +759,8 @@ local function render_selection_summary(
 	scale: number,
 	card_radius: number
 ): (ViewNode, number)
-	local row_gap = 4
-	local inner_width = math.max(80, width - 18)
-	local header_h, row_h, windows_h, total_h = selection_summary_metrics(monitors, windows, scale)
+	local inner_width = math.max(80, width - SUMMARY_CHROME_H)
+	local header_h, row_h, windows_h, total_h = selection_summary_metrics(monitors, windows, inner_width, scale)
 	local total = #monitors + #windows
 	local children: { ViewNode } = {
 		ui.row({
@@ -758,7 +805,7 @@ local function render_selection_summary(
 			ui.col({
 				key = "portal-selection-monitors",
 				width = inner_width,
-				gap = row_gap,
+				gap = SUMMARY_ROW_GAP,
 			}, mon_rows)
 		)
 	end
@@ -778,7 +825,7 @@ local function render_selection_summary(
 				ui.col({
 					key = "portal-selection-windows",
 					width = inner_width,
-					gap = row_gap,
+					gap = SUMMARY_ROW_GAP,
 				}, win_rows),
 			})
 		)
@@ -786,12 +833,12 @@ local function render_selection_summary(
 	return ui.col({
 		key = "portal-selection-summary",
 		width = width,
-		padding = { v = 6, h = 8 },
-		gap = row_gap,
+		padding = { v = SUMMARY_PAD_V, h = SUMMARY_PAD_H },
+		gap = SUMMARY_ROW_GAP,
 		radius = card_radius,
 		bg = "surface.raised",
 		border_color = "border",
-		border_width = 1,
+		border_width = SUMMARY_BORDER,
 	}, children), total_h
 end
 

@@ -336,8 +336,17 @@ fn assert_summary_contrast(h: &HeadlessHarness, ids: &[&str]) {
         .expect("Clear button label");
     assert_contrast(&image, clear);
     for id in ids {
+        let item = element(&elements, &format!("selection-item:{id}"));
         assert_contrast(&image, element(&elements, &format!("selection-name:{id}")));
         let remove_btn = element(&elements, &format!("selection-remove:{id}"));
+        assert_inside(remove_btn, item);
+        assert!(
+            remove_btn.rect[1] >= item.rect[1] + 2.5
+                && remove_btn.rect[1] + remove_btn.rect[3] <= item.rect[1] + item.rect[3] - 2.5,
+            "{id}: remove {:?} lacks padding/border clearance inside item {:?}",
+            remove_btn.rect,
+            item.rect
+        );
         let remove_label = elements
             .iter()
             .find(|el| {
@@ -404,8 +413,14 @@ fn mixed_selection_summary_stays_visible_and_removes_offscreen_display() {
     assert_card_offscreen(&elements, "card:win8");
     assert_summary_above_share(&elements);
     let summary = element(&elements, "selection-summary");
+    let desktop_item = element(&elements, "selection-item:desktop");
+    let win8_item = element(&elements, "selection-item:win8");
+    assert_inside(desktop_item, summary);
     assert_inside(element(&elements, "selection-name:desktop"), summary);
+    assert_inside(element(&elements, "selection-remove:desktop"), desktop_item);
+    assert_inside(win8_item, summary);
     assert_inside(element(&elements, "selection-name:win8"), summary);
+    assert_inside(element(&elements, "selection-remove:win8"), win8_item);
     assert_visible_text(&elements, "Selected: 1 display, 1 window");
     check_actions(&elements, "Share (2)");
 
@@ -445,15 +460,26 @@ fn summary_names_every_display_and_scrolls_removable_windows() {
     let elements = h.elements();
     let summary = element(&elements, "selection-summary");
     assert_summary_above_share(&elements);
-    assert_inside(element(&elements, "selection-name:desktop"), summary);
-    assert_inside(element(&elements, "selection-name:second"), summary);
+    for id in ["desktop", "second"] {
+        let item = element(&elements, &format!("selection-item:{id}"));
+        assert_inside(item, summary);
+        assert_inside(element(&elements, &format!("selection-name:{id}")), summary);
+        assert_inside(element(&elements, &format!("selection-remove:{id}")), item);
+    }
     let win_scroll = element(&elements, "selection-windows-scroll");
     assert_inside(win_scroll, summary);
 
     let [sx, sy, _, _] = win_scroll.rect;
     h.scroll_point(sx + 20.0, sy + 20.0, 0.0, -400.0);
     h.advance(SETTLE);
-    assert_inside(element(&h.elements(), "selection-name:win4"), win_scroll);
+    let scrolled = h.elements();
+    let scrolled_scroll = element(&scrolled, "selection-windows-scroll");
+    let win4_item = element(&scrolled, "selection-item:win4");
+    let win4_remove = element(&scrolled, "selection-remove:win4");
+    assert_inside(win4_item, scrolled_scroll);
+    assert_inside(element(&scrolled, "selection-name:win4"), scrolled_scroll);
+    assert_inside(win4_remove, win4_item);
+    assert_inside(win4_remove, scrolled_scroll);
 
     assert!(h.click_key(&key("selection-remove:win4")));
     h.advance(SETTLE);
@@ -472,4 +498,47 @@ fn summary_names_every_display_and_scrolls_removable_windows() {
             false
         )
     );
+}
+
+#[test]
+fn narrow_summary_budgets_wrapped_display_names_above_footer() {
+    let mut h = picker_at((480.0, 720.0), 1.0);
+    h.hub().set_text_size(15.0).expect("larger text");
+    let long_a = "Primary Studio Reference Ultrawide Display Left";
+    let long_b = "Secondary Vertical Coding Reference Display Right";
+    let req: PortalPickerRequest = serde_json::from_value(json!({
+        "request_id": "wrapped",
+        "app_id": "offline.test",
+        "multiple": true,
+        "allow_monitors": true,
+        "allow_windows": true,
+        "allow_persist": true,
+        "cursor_mode": 1,
+        "candidates": [
+            {"id": "mon_a", "kind": "monitor", "title": long_a, "width": 5120, "height": 2160},
+            {"id": "mon_b", "kind": "monitor", "title": long_b, "width": 2560, "height": 1440},
+            {"id": "win1", "kind": "window", "title": "Terminal 1"},
+            {"id": "win2", "kind": "window", "title": "Terminal 2"}
+        ]
+    }))
+    .expect("wrapped request");
+    h.trigger_event("portal.changed", json!(req));
+    h.advance(SETTLE);
+    assert!(h.click_key(&key("card:mon_a")));
+    assert!(h.click_key(&key("card:mon_b")));
+    assert!(h.click_key(&key("source-tabs-window")));
+    assert!(h.click_key(&key("card:win1")));
+    assert!(h.click_key(&key("card:win2")));
+    assert_narrow_layout(&mut h, "Share (4)");
+
+    let elements = h.elements();
+    let summary = element(&elements, "selection-summary");
+    assert_summary_above_share(&elements);
+    for (id, title) in [("mon_a", long_a), ("mon_b", long_b)] {
+        let item = element(&elements, &format!("selection-item:{id}"));
+        assert_inside(item, summary);
+        assert_inside(element(&elements, &format!("selection-name:{id}")), item);
+        assert_inside(element(&elements, &format!("selection-remove:{id}")), item);
+        assert_visible_text(&elements, title);
+    }
 }
