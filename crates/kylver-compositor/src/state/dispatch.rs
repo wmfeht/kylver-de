@@ -189,6 +189,25 @@ impl KylverState {
         }
     }
 
+    fn clear_pending_overview_stash_window(&mut self) {
+        if !self.core.is_overview_active() {
+            return;
+        }
+        let ov = self.core.overview();
+        let scroll = (ov.camera_x, ov.camera_y);
+        let Some(id) = ov
+            .selected_item
+            .as_ref()
+            .and_then(OverviewItemId::window_id)
+            .filter(|&id| !self.core.is_window_stashed(id))
+        else {
+            return;
+        };
+        if self.core.is_overview_selected_window_in_viewport(scroll) {
+            self.unrouted_new_windows.remove(&id);
+        }
+    }
+
     fn update_pending_placement(&mut self, action: &Action) {
         if self.core.is_locked() {
             return;
@@ -227,6 +246,7 @@ impl KylverState {
             Action::StashWindow(id) => {
                 self.unrouted_new_windows.remove(id);
             }
+            Action::ToggleStashSelectedInOverview => self.clear_pending_overview_stash_window(),
             Action::CloseOverview {
                 mode: CloseOverviewMode::PullToCurrent,
             } => self.clear_pending_pulled_overview_window(),

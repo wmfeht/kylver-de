@@ -388,3 +388,81 @@ fn late_ghost_affinity_respects_overview_pull_and_retains_target() {
     let (_final_win, final_id) = rig.map_late(app, false);
     assert_eq!(rig.key(final_id), launch_key);
 }
+
+#[test]
+fn late_ghost_affinity_ignores_overview_stash_and_retains_target() {
+    let mut rig = DualOutputGhostRig::new("kylver-ghost-overview-stash", 1, 1);
+    let app = "org.kylver.OverviewStashed";
+    let launch_key = kylver_core::WorkspaceKey::new(rig.out_a, 1);
+    let unstash_key = kylver_core::WorkspaceKey::new(rig.out_b, 3);
+    rig.record_affinity(1, app, launch_key);
+
+    let (win, id) = rig.map_window();
+    rig.state.dispatch(Action::OpenOverview);
+    rig.state
+        .dispatch(Action::OverviewSelectItem(OverviewItemId::Window(id)));
+    assert_eq!(
+        rig.state.core.overview().selected_item,
+        Some(OverviewItemId::Window(id))
+    );
+
+    rig.state.dispatch(Action::ToggleStashSelectedInOverview);
+    assert!(rig.state.core.is_window_stashed(id));
+    assert!(!rig.state.unrouted_new_windows.contains(&id));
+
+    rig.state.dispatch(Action::CloseOverview {
+        mode: CloseOverviewMode::Cancel,
+    });
+    rig.state.dispatch(Action::UnstashWindow {
+        id,
+        target_workspace: unstash_key.index,
+    });
+    assert!(!rig.state.core.is_window_stashed(id));
+    assert_eq!(rig.key(id), unstash_key);
+
+    rig.set_app_id_and_commit(&win, app);
+    assert_eq!(rig.key(id), unstash_key);
+
+    rig.state.dispatch(Action::SwitchWorkspaceOnOutput {
+        output: rig.out_b,
+        workspace: 1,
+    });
+    let (_final_win, final_id) = rig.map_late(app, false);
+    assert_eq!(rig.key(final_id), launch_key);
+}
+
+#[test]
+fn late_ghost_affinity_keeps_routing_on_overview_stash_reveal() {
+    let mut rig = DualOutputGhostRig::new("kylver-ghost-overview-reveal", 1, 1);
+    let app = "org.kylver.OverviewReveal";
+    let launch_key = kylver_core::WorkspaceKey::new(rig.out_a, 1);
+    rig.record_affinity(1, app, launch_key);
+
+    let (win, id) = rig.map_window();
+    let mut _other_wins = Vec::new();
+    for ws in 2..=6 {
+        rig.state.dispatch(Action::SwitchWorkspaceOnOutput {
+            output: rig.out_b,
+            workspace: ws,
+        });
+        _other_wins.push(rig.map_window().0);
+    }
+
+    rig.state.dispatch(Action::OpenOverview);
+    rig.state
+        .dispatch(Action::OverviewSelectItem(OverviewItemId::Window(id)));
+    rig.state.dispatch(Action::OverviewScrollY(5000.0));
+    let ov = rig.state.core.overview();
+    assert!(
+        !rig.state
+            .core
+            .is_overview_selected_window_in_viewport((ov.camera_x, ov.camera_y))
+    );
+
+    rig.state.dispatch(Action::ToggleStashSelectedInOverview);
+    assert!(!rig.state.core.is_window_stashed(id));
+    assert!(rig.state.unrouted_new_windows.contains(&id));
+
+    rig.set_app_id_and_commit(&win, app);
+    assert_eq!(rig.key(id), launch_key);
+}
