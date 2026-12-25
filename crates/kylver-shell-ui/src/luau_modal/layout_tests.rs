@@ -594,58 +594,118 @@ fn card_modals_with_intrinsic_and_explicit_sizes_are_centered_vertically_and_hor
     hub.stop();
 }
 
-fn install_placement_cases(tmp: &TempDir) {
-    for (dir_name, id, placement, extra) in [
-        (
-            "center-fixed",
-            "test.center-fixed",
-            "center",
-            "width = 480\nheight = 360",
-        ),
-        (
-            "top-dock",
-            "test.top-dock",
-            "top-dock",
-            "width = 500\nheight = 240",
-        ),
-        (
-            "bottom-dock",
-            "test.bottom-dock",
-            "bottom-dock",
-            "width = 520\nheight = 200",
-        ),
-        ("fullscreen", "test.fullscreen", "fullscreen", ""),
-    ] {
-        let ext_dir = tmp.path().join(dir_name);
-        std::fs::create_dir_all(&ext_dir).expect("mkdir");
-        std::fs::write(
-            ext_dir.join("manifest.toml"),
-            format!(
-                r#"
-id = "{id}"
-name = "{id}"
+fn assert_modal_blur_matches_card(
+    harness: &ModalLayoutHarness,
+    label: &str,
+    card_rect: [f32; 4],
+    tolerance: f32,
+) {
+    let elements = harness.runtime.runtime().elements();
+    let host = &harness.runtime.runtime().state;
+    let blur = host
+        .component
+        .blur_rect(&host.ctx, &elements)
+        .unwrap_or_else(|| panic!("{label}: expected blur_rect for card modal"));
+    let blur_rect = [
+        f64::from(blur.x),
+        f64::from(blur.y),
+        f64::from(blur.width),
+        f64::from(blur.height),
+    ];
+    for (idx, axis) in ["x", "y", "w", "h"].into_iter().enumerate() {
+        let actual = blur_rect[idx];
+        let expected = f64::from(card_rect[idx]);
+        assert!(
+            (actual - expected).abs() <= f64::from(tolerance),
+            "{label}: blur_rect.{axis}={actual} != card_rect.{axis}={expected} (blur={blur_rect:?}, card={card_rect:?})"
+        );
+    }
+}
+
+struct ModalCaseSpec<'a> {
+    dir_name: &'a str,
+    id: &'a str,
+    placement: &'a str,
+    chrome: &'a str,
+    extra: &'a str,
+}
+
+fn install_modal_case(tmp: &TempDir, spec: &ModalCaseSpec<'_>) {
+    let ext_dir = tmp.path().join(spec.dir_name);
+    std::fs::create_dir_all(&ext_dir).expect("mkdir");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        format!(
+            r#"
+id = "{}"
+name = "{}"
 version = "0.1.0"
 kinds = ["modal"]
 
 [modal]
-placement = "{placement}"
-chrome = "card"
-{extra}
-"#
-            ),
-        )
-        .expect("manifest");
-        std::fs::write(
-            ext_dir.join("init.luau"),
-            r#"
+placement = "{}"
+chrome = "{}"
+{}
+"#,
+            spec.id, spec.id, spec.placement, spec.chrome, spec.extra
+        ),
+    )
+    .expect("manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        r#"
 local M = {}
 function M.render_modal(_state, _ctx)
     return ui.col({ ui.text("Modal Body") })
 end
 return M
 "#,
-        )
-        .expect("script");
+    )
+    .expect("script");
+}
+
+fn install_placement_cases(tmp: &TempDir) {
+    for (dir_name, id, placement, chrome, extra) in [
+        (
+            "center-fixed",
+            "test.center-fixed",
+            "center",
+            "card",
+            "width = 480\nheight = 360",
+        ),
+        (
+            "frameless-clamped",
+            "test.frameless-clamped",
+            "center",
+            "frameless",
+            "width = 1280\nheight = 800",
+        ),
+        (
+            "top-dock",
+            "test.top-dock",
+            "top-dock",
+            "card",
+            "width = 500\nheight = 240",
+        ),
+        (
+            "bottom-dock",
+            "test.bottom-dock",
+            "bottom-dock",
+            "card",
+            "width = 520\nheight = 200",
+        ),
+        ("fullscreen", "test.fullscreen", "fullscreen", "card", ""),
+    ] {
+        install_modal_case(
+            tmp,
+            &ModalCaseSpec {
+                dir_name,
+                id,
+                placement,
+                chrome,
+                extra,
+            },
+        );
     }
 }
 
@@ -746,6 +806,64 @@ fn explicit_sized_and_docked_modal_placements_and_resolve_modal_rect() {
     hub.stop();
 }
 
+struct ReopenCheck<'a> {
+    modal_id: &'a str,
+    frame_key: &'a str,
+    expected_sizes: [(f32, f32); 3],
+    check_blur: bool,
+}
+
+fn check_modal_reopen_across_outputs(
+    harness: &mut ModalLayoutHarness,
+    active_modal: &ActiveModalState,
+    snap: &Arc<kylver_services::ShellSnapshot>,
+    check: &ReopenCheck<'_>,
+) {
+    for (idx, (out_id, out_name, size, scale)) in [
+        (1, "DP-1", (1920.0, 1080.0), 1.0),
+        (2, "DP-2", (2560.0, 1440.0), 1.0),
+        (3, "eDP-1", (1280.0, 720.0), 1.5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out =
+            kylver_shell_core::OutputInfo::new(out_id, out_name, size.0, size.1, scale, 60_000);
+        let ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::clone(snap),
+            Some(out),
+            size,
+            scale,
+            true,
+        );
+        harness.set_viewport_and_context(ctx);
+        harness.open_modal(&[check.modal_id.to_owned()]);
+        harness.step(1.0 / 60.0);
+
+        let label = format!("{} reopen on {out_name} {size:?}@{scale}", check.modal_id);
+        let pos_rect = harness.element_rect(&format!("luau-modal-pos:{}", check.modal_id));
+        assert_centered_in_viewport(&format!("{label} pos"), pos_rect, size, 1.0);
+        let frame_rect = harness.element_rect(check.frame_key);
+        assert_centered_in_viewport(&format!("{label} frame"), frame_rect, size, 1.0);
+        let expected_size = check.expected_sizes[idx];
+        assert!(
+            (frame_rect[2] - expected_size.0).abs() <= 1.0
+                && (frame_rect[3] - expected_size.1).abs() <= 1.0,
+            "{label}: expected frame size {expected_size:?} on frame 0, got {frame_rect:?}"
+        );
+        if check.check_blur {
+            assert_modal_blur_matches_card(harness, &label, frame_rect, 1.0);
+        }
+
+        let _ = harness.runtime.update_state(|host, _tx| {
+            host.component.on_hide();
+            true
+        });
+        active_modal.clear();
+    }
+}
+
 #[test]
 fn reopening_same_modal_on_another_monitor_snaps_centered_on_first_frame() {
     let tmp = TempDir::new().expect("tempdir");
@@ -777,38 +895,32 @@ fn reopening_same_modal_on_another_monitor_snaps_centered_on_first_frame() {
     );
     let mut harness = ModalLayoutHarness::new(surface, initial_ctx, dispatcher);
 
-    for (out_name, size, scale) in [
-        ("DP-1", (1920.0, 1080.0), 1.0),
-        ("DP-2", (2560.0, 1440.0), 1.0),
-        ("eDP-1", (1280.0, 720.0), 1.5),
-    ] {
-        let out = kylver_shell_core::OutputInfo::new(1, out_name, size.0, size.1, scale, 60_000);
-        let ctx = SurfaceContext::new(
-            LUAU_MODAL_SURFACE_ID,
-            Arc::clone(&snap),
-            Some(out),
-            size,
-            scale,
-            true,
-        );
-        harness.set_viewport_and_context(ctx);
-        harness.open_modal(&["test.center-fixed".to_owned()]);
-        harness.step(1.0 / 60.0);
-
-        let pos_rect = harness.element_rect("luau-modal-pos:test.center-fixed");
-        assert_centered_in_viewport(
-            &format!("reopen on {out_name} {size:?}@{scale}"),
-            pos_rect,
-            size,
-            1.0,
-        );
-
-        let _ = harness.runtime.update_state(|host, _tx| {
-            host.component.on_hide();
-            true
-        });
-        active_modal.clear();
-    }
+    check_modal_reopen_across_outputs(
+        &mut harness,
+        &active_modal,
+        &snap,
+        &ReopenCheck {
+            modal_id: "test.center-fixed",
+            frame_key: "luau-modal-card:test.center-fixed",
+            expected_sizes: [(480.0, 360.0), (480.0, 360.0), (480.0, 360.0)],
+            check_blur: true,
+        },
+    );
+    check_modal_reopen_across_outputs(
+        &mut harness,
+        &active_modal,
+        &snap,
+        &ReopenCheck {
+            modal_id: "test.frameless-clamped",
+            frame_key: "luau-modal-frameless:test.frameless-clamped",
+            expected_sizes: [
+                (1280.0, 800.0),
+                (1280.0, 800.0),
+                (1280.0 * 0.92, 720.0 * 0.85),
+            ],
+            check_blur: false,
+        },
+    );
 
     hub.stop();
 }

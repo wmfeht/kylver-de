@@ -213,7 +213,7 @@ pub(super) fn position_modal(
     let mut pos = el()
         .key(format!("luau-modal-pos:{}", modal.ext_id))
         .motion(rune::Spring::NONE)
-        .child(framed);
+        .child(framed.motion(rune::Spring::NONE));
 
     let root = match modal.spec.placement {
         ModalPlacement::Fullscreen => {
