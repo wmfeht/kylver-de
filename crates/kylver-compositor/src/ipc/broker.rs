@@ -241,6 +241,16 @@ impl BrokerProbe {
         false
     }
 
+    #[cfg(test)]
+    pub(crate) fn held_counts_for_test(&self) -> (usize, usize) {
+        self.actions.held_counts()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shows_badge_for_test(&self) -> bool {
+        self.shows_badge()
+    }
+
     pub(super) fn shows_badge(&self) -> bool {
         self.channel.shows_badge() || self.live.shows_badge() || self.actions.shows_badge()
     }
