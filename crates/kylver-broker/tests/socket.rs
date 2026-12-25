@@ -111,16 +111,18 @@ fn sessions_never_accept_self_grants_or_scenario_commands() {
     let hello =
         json!({"id":1, "op":"hello", "version":1, "request":["inspect","foreground_input"]});
     let session = client.request(hello.clone());
-    assert_eq!(session["environment"], "live");
-    assert_eq!(session["isolation"], "local-unconfined");
-    assert_eq!(session["granted"], json!([]));
     assert_eq!(
-        fs::metadata(broker.directory.path().join("kylver-broker.sock"))
-            .expect("bound")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
+        (
+            session["environment"].as_str(),
+            session["isolation"].as_str(),
+            &session["granted"],
+            fs::metadata(broker.directory.path().join("kylver-broker.sock"))
+                .expect("bound")
+                .permissions()
+                .mode()
+                & 0o777,
+        ),
+        (Some("live"), Some("local-unconfined"), &json!([]), 0o600,)
     );
     for op in [
         "desktop.snapshot",
@@ -155,6 +157,28 @@ fn sessions_never_accept_self_grants_or_scenario_commands() {
     assert!(!broker.journal().exists());
 }
 
+fn check_journal_clear_and_symlink_safety(broker: &Broker, client: &mut Client) {
+    let path = broker.journal();
+    let status = Command::new(BIN)
+        .arg("--clear-journal")
+        .env("XDG_STATE_HOME", broker.directory.path())
+        .status()
+        .expect("clear");
+    assert!(status.success() && !path.exists());
+    let sentinel = broker.directory.path().join("sentinel");
+    fs::write(&sentinel, "intact").expect("sentinel");
+    symlink(&sentinel, &path).expect("journal symlink");
+    let report = client.request(json!({"id":7,"op":"doctor.automation"}));
+    assert_eq!(
+        (
+            report["ok"].as_bool(),
+            report["journal_error"].as_bool(),
+            fs::read_to_string(sentinel).expect("read").as_str()
+        ),
+        (Some(true), Some(true), "intact")
+    );
+}
+
 #[test]
 fn journal_only_records_allowed_metadata_and_rehearsal_cannot_be_weakened() {
     let broker = Broker::start();
@@ -162,16 +186,32 @@ fn journal_only_records_allowed_metadata_and_rehearsal_cannot_be_weakened() {
     let hello = json!({"id":1,"op":"hello","version":1,"journal":true,"dry_run":true,"client_name":"CANARY"});
     assert_eq!(client.request(hello)["ok"], true);
     let readiness = client.request(json!({"id":2,"op":"doctor.automation"}));
-    assert_eq!(readiness["windows"], json!([]));
-    assert_eq!(readiness["atspi_bus"], false);
-    assert_eq!(readiness["compositor_ready"], false);
-    assert_eq!(readiness["foreground_input"], false);
-    assert_eq!(readiness["physical_abort"], false);
+    assert_eq!(
+        (
+            &readiness["windows"],
+            readiness["atspi_bus"].as_bool(),
+            readiness["compositor_ready"].as_bool(),
+            readiness["foreground_input"].as_bool(),
+            readiness["physical_abort"].as_bool(),
+        ),
+        (
+            &json!([]),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false)
+        )
+    );
     let action = json!({"id":3,"op":"ui.act","request_id":"CANARY","ref":"CANARY","dry_run":false,"action":"set_muted","value":true});
     let refused = client.request(action.clone());
-    assert_eq!(refused["delivered"], false);
-    assert_eq!(refused["error"]["code"], "denied");
-    assert!(!refused.to_string().contains("CANARY"));
+    assert_eq!(
+        (
+            refused["delivered"].as_bool(),
+            refused["error"]["code"].as_str(),
+            refused.to_string().contains("CANARY"),
+        ),
+        (Some(false), Some("denied"), false)
+    );
     assert_eq!(client.request(action), refused);
     let conflict = client.request(json!({"id":5,"op":"input.perform","request_id":"CANARY","ref":"CANARY","events":[{"text":"CANARY"}]}));
     assert_eq!(conflict["error"]["code"], "request_conflict");
@@ -186,25 +226,23 @@ fn journal_only_records_allowed_metadata_and_rehearsal_cannot_be_weakened() {
         .lines()
         .map(|line| serde_json::from_str(line).expect("entry"))
         .collect();
-    assert_eq!(entries.len(), 4);
-    assert_eq!(entries[0]["kind"], "observe");
-    assert_eq!(entries[1]["kind"], "refuse");
-    assert_eq!(entries[1]["dry_run"], true);
-    assert_eq!(entries[3]["reason"], "request_conflict");
-    let status = Command::new(BIN)
-        .arg("--clear-journal")
-        .env("XDG_STATE_HOME", broker.directory.path())
-        .status()
-        .expect("clear");
-    assert!(status.success());
-    assert!(!path.exists());
-    let sentinel = broker.directory.path().join("sentinel");
-    fs::write(&sentinel, "intact").expect("sentinel");
-    symlink(&sentinel, &path).expect("journal symlink");
-    let report = client.request(json!({"id":7,"op":"doctor.automation"}));
-    assert_eq!(report["ok"], true);
-    assert_eq!(report["journal_error"], true);
-    assert_eq!(fs::read_to_string(sentinel).expect("read"), "intact");
+    assert_eq!(
+        (
+            entries.len(),
+            entries[0]["kind"].as_str(),
+            entries[1]["kind"].as_str(),
+            entries[1]["dry_run"].as_bool(),
+            entries[3]["reason"].as_str(),
+        ),
+        (
+            4,
+            Some("observe"),
+            Some("refuse"),
+            Some(true),
+            Some("request_conflict")
+        )
+    );
+    check_journal_clear_and_symlink_safety(&broker, &mut client);
 }
 
 #[test]
@@ -263,13 +301,24 @@ fn journal_records_early_refusals_for_recognized_operations_only() {
         .collect();
     assert_eq!(entries.len(), 3);
     assert!(entries.iter().all(|entry| entry["kind"] == "refuse"));
-    assert_eq!(entries[0]["op"], "ui.inspect");
-    assert_eq!(entries[0]["reason"], "unsupported");
-    assert_eq!(entries[0]["dry_run"], true);
-    assert_eq!(entries[1]["op"], "ui.act");
-    assert_eq!(entries[1]["reason"], "invalid_argument");
-    assert_eq!(entries[2]["op"], "hello");
-    assert_eq!(entries[2]["reason"], "denied");
+    let summary: Vec<_> = entries
+        .iter()
+        .map(|e| {
+            (
+                e["op"].as_str(),
+                e["reason"].as_str(),
+                e["dry_run"].as_bool(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (Some("ui.inspect"), Some("unsupported"), Some(true)),
+            (Some("ui.act"), Some("invalid_argument"), Some(false)),
+            (Some("hello"), Some("denied"), Some(false)),
+        ]
+    );
 }
 
 fn reserve(broker: &Broker) -> (Client, PathBuf, Value) {
@@ -319,12 +368,14 @@ fn sandbox_endpoint_is_single_use_and_bound_to_launcher() {
         "denied"
     );
     let hello = child.request(json!({"id":3,"op":"hello","version":1,"request":["inspect"]}));
-    assert_eq!(hello["session"], id);
-    assert_eq!(hello["granted"], json!([]));
-    assert_eq!(hello["isolation"], "local-unconfined");
     assert_eq!(
-        child.request(json!({"id":4,"op":"ui.inspect"}))["error"]["code"],
-        "denied"
+        (
+            &hello["session"],
+            &hello["granted"],
+            hello["isolation"].as_str(),
+            child.request(json!({"id":4,"op":"ui.inspect"}))["error"]["code"].as_str(),
+        ),
+        (&id, &json!([]), Some("local-unconfined"), Some("denied"))
     );
     assert!(UnixStream::connect(socket).is_err());
     assert!(!path.exists());
@@ -332,13 +383,16 @@ fn sandbox_endpoint_is_single_use_and_bound_to_launcher() {
     child.closed();
 }
 
+fn sandbox_tools_available(cli: &std::path::Path) -> bool {
+    cli.is_file()
+        && std::path::Path::new("/usr/bin/bwrap").is_file()
+        && std::path::Path::new("/usr/bin/python3").is_file()
+}
+
 #[test]
 fn sandbox_verifies_kylverctl_child_without_granting_access() {
     let cli = std::path::Path::new(BIN).with_file_name("kylverctl");
-    if !cli.is_file()
-        || !std::path::Path::new("/usr/bin/bwrap").is_file()
-        || !std::path::Path::new("/usr/bin/python3").is_file()
-    {
+    if !sandbox_tools_available(&cli) {
         return;
     }
     let broker = Broker::start();
@@ -366,6 +420,72 @@ with socket.socket(socket.AF_UNIX) as client:
         .args(["drive", "--sandbox", "--", "/usr/bin/python3", "-c", check])
         .output()
         .expect("private launch");
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn sandbox_denies_home_and_ambient_sockets() {
+    let cli = std::path::Path::new(BIN).with_file_name("kylverctl");
+    if !sandbox_tools_available(&cli) {
+        return;
+    }
+    let broker = Broker::start();
+    drop(broker.connect());
+    let home = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("home");
+    let canary = home.path().join("secret");
+    fs::write(&canary, "private").expect("canary");
+    let wayland_path = broker.directory.path().join("wayland-0");
+    let bus_path = broker.directory.path().join("bus");
+    let control_path = broker.directory.path().join("control.sock");
+    let _wayland = std::os::unix::net::UnixListener::bind(&wayland_path).expect("wayland");
+    let _bus = std::os::unix::net::UnixListener::bind(&bus_path).expect("bus");
+    let _control = std::os::unix::net::UnixListener::bind(&control_path).expect("control");
+    let check = r#"
+import json, os, socket, sys
+for key in ('HOME', 'XDG_RUNTIME_DIR', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'KYLVER_SOCKET', 'DISPLAY'):
+    assert key not in os.environ, key
+try:
+    open(sys.argv[1], 'rb')
+except (FileNotFoundError, PermissionError):
+    pass
+else:
+    raise AssertionError('home canary accessible')
+for target in sys.argv[2:]:
+    with socket.socket(socket.AF_UNIX) as sock:
+        try:
+            sock.connect(target)
+        except (FileNotFoundError, PermissionError):
+            pass
+        else:
+            raise AssertionError('ambient socket accessible: ' + target)
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(5)
+    client.connect(os.environ['KYLVER_BROKER_SOCKET'])
+    client.sendall((json.dumps({'id': 1, 'op': 'hello', 'version': 1}) + '\n').encode())
+    hello = json.loads(client.makefile('rb').readline())
+    assert hello['ok'] and hello['isolation'] == 'sandboxed' and hello['granted'] == [], hello
+"#;
+    let result = Command::new(cli)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("XDG_RUNTIME_DIR", broker.directory.path())
+        .env("WAYLAND_DISPLAY", &wayland_path)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", bus_path.display()),
+        )
+        .env("KYLVER_SOCKET", &control_path)
+        .env("DISPLAY", ":99")
+        .args(["drive", "--sandbox", "--", "/usr/bin/python3", "-c", check])
+        .arg(&canary)
+        .arg(&wayland_path)
+        .arg(&bus_path)
+        .arg(&control_path)
+        .output()
+        .expect("isolated launch");
     assert!(result.status.success(), "{result:?}");
 }
 
