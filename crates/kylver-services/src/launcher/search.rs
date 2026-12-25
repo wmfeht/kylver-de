@@ -402,8 +402,14 @@ fn match_tier(entry: &MenuItem, query: &str) -> i64 {
     let label = entry.label.to_lowercase();
     let name_text = name_search_text(entry);
     let description_text = entry.description.to_lowercase();
+    let normalized = normalize_phrase(&needle);
+    let label_tier = if normalized.is_empty() {
+        label_match_tier(&label, &needle)
+    } else {
+        label_match_tier(&normalize_phrase(&label), &normalized)
+    };
 
-    label_match_tier(&label, &needle)
+    label_tier
         .or_else(|| name_text_matches(&name_text, &needle).then_some(MATCH_TIER_EXTRA))
         .or_else(|| {
             description_text_matches(&needle, &description_text).then_some(MATCH_TIER_ALL_TERMS)
@@ -1453,6 +1459,47 @@ mod tests {
         for case in &cases {
             assert_single_settings_hit(&tree, case);
         }
+    }
+
+    #[test]
+    fn punctuated_queries_preserve_label_match_tiers() {
+        let tree = settings_test_tree();
+        let notifications = tree
+            .get("settings.notifications")
+            .expect("settings.notifications should exist");
+        let keybinds = tree
+            .get("settings.keybinds")
+            .expect("settings.keybinds should exist");
+        assert_eq!(
+            match_tier(notifications, "notifications,"),
+            MATCH_TIER_EXACT
+        );
+        assert_eq!(match_tier(keybinds, "keybind,"), MATCH_TIER_PREFIX);
+
+        assert_single_settings_hit(
+            &tree,
+            &SettingsHitCase {
+                query: "keybind,",
+                item_id: "settings.keybinds",
+                page: Some("keybinds"),
+                detail: "Settings · Keyboard shortcuts, chords & keybinds.luau".to_owned(),
+            },
+        );
+
+        let apps_with_alias = vec![sample_app("notif-alias", "Alerts Hub", &["notifications"])];
+        let alias_tree = build_kylver_menu_tree::<&str>(&apps_with_alias, &[]);
+        let ranked = build_display_rows(
+            &alias_tree,
+            &PinStore::default(),
+            &[],
+            &[],
+            "root",
+            "notifications,",
+            true,
+        );
+        let ids: Vec<&str> = ranked.iter().map(|r| r.item_id.as_str()).collect();
+        assert_eq!(ids, vec!["settings.notifications", "apps.notif-alias"]);
+        assert!(ranked[0].score < ranked[1].score);
     }
 
     #[test]
