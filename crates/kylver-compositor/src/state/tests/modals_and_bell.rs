@@ -123,6 +123,13 @@ fn assert_titlebar_redirects_focus(
 fn xdg_dialog_modal_floats_above_parent_intercepts_focus_and_restores_parent_focus() {
     let (mut display, mut state, mut client) =
         desktop("kylver-xdg-dialog-test", Size::new(1600, 900));
+    state.dispatch(Action::SetAvailableLayouts {
+        layouts: vec![
+            kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+            kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+        ],
+        default_layout: kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+    });
     let shell = client.shell(6, 6);
     state.dispatch(Action::SetTopInset(36));
 
@@ -405,6 +412,13 @@ fn assert_modal_close_button(state: &mut KylverState, b_id: WindowId) {
 fn xdg_dialog_cyclic_parent_pair_breaks_into_strict_dag_and_stays_closeable() {
     let (mut display, mut state, mut client) =
         desktop("kylver-xdg-dialog-cycle-test", Size::new(1600, 900));
+    state.dispatch(Action::SetAvailableLayouts {
+        layouts: vec![
+            kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+            kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+        ],
+        default_layout: kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+    });
     let shell = client.shell(6, 6);
     let a = dialog(&client, &shell, None);
     let a_id = client.map(&mut display, &mut state, &a.window);

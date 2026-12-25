@@ -351,6 +351,13 @@ fn stage_b_unified_client_buffer_id_eviction_has_zero_mismatch() {
 #[test]
 fn stage_b_wgpu_capture_excludes_capture_overlay_and_hud_preserving_scene_and_ssd() {
     let mut server = Server::new("kylver-stage-b-capture-exclusion-e2e", (320, 200));
+    server.state.dispatch(Action::SetAvailableLayouts {
+        layouts: vec![
+            kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+            kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+        ],
+        default_layout: kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+    });
     let mut app = server.app();
     let win = app.window(&mut server, "Emerald Window");
     server.float(

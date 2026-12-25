@@ -208,6 +208,13 @@ fn mount_background(
 #[test]
 fn ssd_non_grabbing_press_release_and_non_left_click_never_leak_to_clients() {
     let (mut display, mut state) = create_test_state(Size::new(1280, 720));
+    state.dispatch(Action::SetAvailableLayouts {
+        layouts: vec![
+            kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+            kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+        ],
+        default_layout: kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+    });
     let mut shell = connect_mock_shell_and_pointer(&mut display, &mut state);
     let _background = mount_background(&shell);
     shell.pump(&mut display, &mut state);
