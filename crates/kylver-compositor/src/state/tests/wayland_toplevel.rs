@@ -60,6 +60,45 @@ fn check_ghost_maximize(source: &str, destination: &str, declare_geometry: bool)
 }
 
 #[test]
+fn late_ghost_affinity_routes_across_outputs_with_same_workspace_number() {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-ghost-late-cross-output", Size::new(1600, 900));
+    let out_a = state.primary_output().expect("out_a").id;
+    let out_b = state.add_output(OutputSummary {
+        name: "HDMI-A-1".to_owned(),
+        x: 1600,
+        ..state.primary_output_info().expect("summary").clone()
+    });
+    state.dispatch(Action::SwitchWorkspaceOnOutput {
+        output: out_a,
+        workspace: 1,
+    });
+    state.dispatch(Action::SwitchWorkspaceOnOutput {
+        output: out_b,
+        workspace: 1,
+    });
+    state.dispatch(Action::FocusOutput { id: out_b });
+
+    let window = client.shell(5, 6).window();
+    let id = client.map(&mut display, &mut state, &window);
+    assert_eq!(
+        state.core.window(id).expect("mapped").workspace_key(),
+        kylver_core::WorkspaceKey::new(out_b, 1)
+    );
+
+    let app = "org.kylver.LateGhost";
+    state.record_ghost_launch_affinity(app, (1, out_a), Instant::now());
+    window.top.set_app_id(app.into());
+    window.surface.commit();
+    client.pump(&mut display, &mut state);
+
+    assert_eq!(
+        state.core.window(id).expect("routed").workspace_key(),
+        kylver_core::WorkspaceKey::new(out_a, 1)
+    );
+}
+
+#[test]
 fn floating_ssd_configure_subtracts_chrome_and_expands_fixed_size_windows() {
     let (mut display, mut state, mut client) =
         desktop("kylver-floating-ssd-size-test", Size::new(1920, 1080));

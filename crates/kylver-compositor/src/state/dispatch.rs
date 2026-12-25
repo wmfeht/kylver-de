@@ -554,6 +554,9 @@ impl KylverState {
     }
 
     fn enforce_modal_focus_redirect(&mut self, ctx: &DispatchContext) {
+        if self.suppress_focus_effects {
+            return;
+        }
         if self.core.is_locked() || self.core.is_overview_active() {
             return;
         }
@@ -904,7 +907,7 @@ impl KylverState {
     }
 }
 
-fn suppress_intermediate_focus_effect(effect: Effect) -> Option<Effect> {
+pub(super) fn suppress_intermediate_focus_effect(effect: Effect) -> Option<Effect> {
     match effect {
         Effect::SetKeyboardFocus { .. } => None,
         Effect::ConfigureWindow {
