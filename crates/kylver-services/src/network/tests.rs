@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod devices;
 mod reconciliation;
 mod wifi;
 

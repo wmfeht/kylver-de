@@ -29,6 +29,7 @@ pub(super) fn build_network_snapshot(profile: FixtureProfile) -> NetworkSnapshot
                 ipv4_address: None,
                 gateway: None,
                 speed_mbps: None,
+                carrier: None,
             }],
             access_points: Vec::new(),
             stats: None,
@@ -73,6 +74,7 @@ fn network_devices() -> Vec<NetworkDeviceInfo> {
             ipv4_address: Some("192.168.1.42".to_owned()),
             gateway: Some("192.168.1.1".to_owned()),
             speed_mbps: None,
+            carrier: None,
         },
         NetworkDeviceInfo {
             object_path: "/org/freedesktop/NetworkManager/Devices/1".to_owned(),
@@ -83,6 +85,7 @@ fn network_devices() -> Vec<NetworkDeviceInfo> {
             ipv4_address: None,
             gateway: None,
             speed_mbps: Some(2500),
+            carrier: Some(false),
         },
     ]
 }

@@ -12,12 +12,14 @@ use tokio::sync::Mutex as AsyncMutex;
 use zbus::zvariant::Value;
 use zbus::{Connection, Proxy};
 
+mod device_actions;
 mod refresh;
 mod stats;
 mod vpn;
 mod vpn_actions;
 mod watcher;
 mod wifi_actions;
+pub use device_actions::{classify_wired_connect_error, validate_iface_name};
 pub use stats::{compute_net_rates, read_iface_bytes};
 pub use vpn::reconcile_vpn_connections;
 pub use vpn_actions::resolve_vpn_connection;
@@ -64,6 +66,20 @@ pub const NM_ACTIVE_CONNECTION_STATE_ACTIVATED: u32 = 2;
 pub const NM_ACTIVE_CONNECTION_STATE_DEACTIVATING: u32 = 3;
 /// `NMActiveConnectionState`: connection has been deactivated.
 pub const NM_ACTIVE_CONNECTION_STATE_DEACTIVATED: u32 = 4;
+
+pub const NM_DEVICE_STATE_UNKNOWN: u32 = 0;
+pub const NM_DEVICE_STATE_UNMANAGED: u32 = 10;
+pub const NM_DEVICE_STATE_UNAVAILABLE: u32 = 20;
+pub const NM_DEVICE_STATE_DISCONNECTED: u32 = 30;
+pub const NM_DEVICE_STATE_PREPARE: u32 = 40;
+pub const NM_DEVICE_STATE_CONFIG: u32 = 50;
+pub const NM_DEVICE_STATE_NEED_AUTH: u32 = 60;
+pub const NM_DEVICE_STATE_IP_CONFIG: u32 = 70;
+pub const NM_DEVICE_STATE_IP_CHECK: u32 = 80;
+pub const NM_DEVICE_STATE_SECONDARIES: u32 = 90;
+pub const NM_DEVICE_STATE_ACTIVATED: u32 = 100;
+pub const NM_DEVICE_STATE_DEACTIVATING: u32 = 110;
+pub const NM_DEVICE_STATE_FAILED: u32 = 120;
 
 /// NetworkManager connectivity status (`NMConnectivityState`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +166,8 @@ pub struct NetworkDeviceInfo {
     /// Negotiated wired link speed in Mbps (Ethernet devices only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<bool>,
 }
 
 /// Saved or active NetworkManager VPN connection (`vpn` or `wireguard`).
@@ -524,6 +542,7 @@ impl NetworkService {
             .call_method("Disconnect", &())
             .await
             .map_err(|e| ServiceError::Dbus(e.to_string()))?;
+        self.refresh_from_dbus(&conn).await;
         Ok(())
     }
 

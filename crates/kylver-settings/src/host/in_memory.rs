@@ -43,6 +43,18 @@ pub(super) mod shell;
 pub(super) mod sync;
 pub(super) mod themes;
 
+#[derive(Clone, Debug, Default)]
+struct NetworkMockState {
+    scans: u32,
+    connect_calls: Vec<(String, Option<String>, bool)>,
+    device_connect_calls: Vec<String>,
+    device_disconnect_calls: Vec<Option<String>>,
+    forget_calls: Vec<String>,
+    fail_wifi_connect_for: BTreeMap<String, String>,
+    fail_device_connect_for: BTreeMap<String, String>,
+    fail_device_disconnect_for: BTreeMap<String, String>,
+}
+
 #[derive(Clone, Debug)]
 struct InMemoryInner {
     theme_snapshot: ThemeSnapshot,
@@ -80,10 +92,7 @@ struct InMemoryInner {
     layout_reloads: u32,
     reload_all_calls: u32,
     reload_all_report_override: Option<ReloadAllReport>,
-    network_scans: u32,
-    network_connect_calls: Vec<(String, Option<String>, bool)>,
-    network_forget_calls: Vec<String>,
-    fail_wifi_connect_for: BTreeMap<String, String>,
+    network_mock: NetworkMockState,
     audio_test_sounds: u32,
     command_history_clears: u32,
     sync_reload_calls: u32,
@@ -194,17 +203,27 @@ impl InMemorySettingsHost {
     /// Returns how many times `network_scan` was called in tests.
     #[must_use]
     pub fn network_scans(&self) -> u32 {
-        self.lock().network_scans
+        self.lock().network_mock.scans
     }
 
     #[must_use]
     pub fn recorded_network_connects(&self) -> Vec<(String, Option<String>, bool)> {
-        self.lock().network_connect_calls.clone()
+        self.lock().network_mock.connect_calls.clone()
+    }
+
+    #[must_use]
+    pub fn recorded_device_connects(&self) -> Vec<String> {
+        self.lock().network_mock.device_connect_calls.clone()
+    }
+
+    #[must_use]
+    pub fn recorded_device_disconnects(&self) -> Vec<Option<String>> {
+        self.lock().network_mock.device_disconnect_calls.clone()
     }
 
     #[must_use]
     pub fn recorded_network_forgets(&self) -> Vec<String> {
-        self.lock().network_forget_calls.clone()
+        self.lock().network_mock.forget_calls.clone()
     }
 
     pub fn set_saved_network_profiles(&self, profiles: Vec<super::SavedNetworkProfile>) {
@@ -214,9 +233,33 @@ impl InMemorySettingsHost {
     pub fn set_wifi_connect_error(&self, uuid: &str, message: Option<String>) {
         let mut g = self.lock();
         if let Some(msg) = message {
-            g.fail_wifi_connect_for.insert(uuid.to_owned(), msg);
+            g.network_mock
+                .fail_wifi_connect_for
+                .insert(uuid.to_owned(), msg);
         } else {
-            g.fail_wifi_connect_for.remove(uuid);
+            g.network_mock.fail_wifi_connect_for.remove(uuid);
+        }
+    }
+
+    pub fn set_device_connect_error(&self, iface: &str, message: Option<String>) {
+        let mut g = self.lock();
+        if let Some(msg) = message {
+            g.network_mock
+                .fail_device_connect_for
+                .insert(iface.to_owned(), msg);
+        } else {
+            g.network_mock.fail_device_connect_for.remove(iface);
+        }
+    }
+
+    pub fn set_device_disconnect_error(&self, iface: &str, message: Option<String>) {
+        let mut g = self.lock();
+        if let Some(msg) = message {
+            g.network_mock
+                .fail_device_disconnect_for
+                .insert(iface.to_owned(), msg);
+        } else {
+            g.network_mock.fail_device_disconnect_for.remove(iface);
         }
     }
 

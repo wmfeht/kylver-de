@@ -147,7 +147,8 @@ impl SettingsState {
     #[must_use]
     pub fn bluetooth_pending_op(&self, address: &str) -> Option<BluetoothDevicePendingOp> {
         let key = normalize_key(address);
-        self.bluetooth_ops
+        self.hardware_ops
+            .bluetooth
             .pending_devices
             .get(&key)
             .map(|entry| entry.op)
@@ -155,18 +156,18 @@ impl SettingsState {
 
     #[must_use]
     pub fn bluetooth_adapter_pending(&self, op: BluetoothAdapterPendingOp) -> bool {
-        self.bluetooth_ops.pending_adapters.contains(&op)
+        self.hardware_ops.bluetooth.pending_adapters.contains(&op)
     }
 
     #[must_use]
     pub fn has_pending_bluetooth_ops(&self) -> bool {
-        !self.bluetooth_ops.pending_devices.is_empty()
-            || !self.bluetooth_ops.pending_adapters.is_empty()
+        !self.hardware_ops.bluetooth.pending_devices.is_empty()
+            || !self.hardware_ops.bluetooth.pending_adapters.is_empty()
     }
 
     fn dispatch_bluetooth_async(&self) -> bool {
         #[cfg(test)]
-        if self.bluetooth_ops.force_async {
+        if self.hardware_ops.bluetooth.force_async {
             return true;
         }
         self.host.bluetooth_mutations_async()
@@ -174,7 +175,7 @@ impl SettingsState {
 
     #[cfg(test)]
     pub(crate) fn set_force_bluetooth_async(&mut self, enabled: bool) {
-        self.bluetooth_ops.force_async = enabled;
+        self.hardware_ops.bluetooth.force_async = enabled;
     }
 
     pub(crate) fn run_bluetooth_device_op(
@@ -191,11 +192,16 @@ impl SettingsState {
             return;
         }
         let key = normalize_key(address);
-        if self.bluetooth_ops.pending_devices.contains_key(&key) {
+        if self
+            .hardware_ops
+            .bluetooth
+            .pending_devices
+            .contains_key(&key)
+        {
             return;
         }
-        let generation = self.bluetooth_ops.next_gen();
-        self.bluetooth_ops.pending_devices.insert(
+        let generation = self.hardware_ops.bluetooth.next_gen();
+        self.hardware_ops.bluetooth.pending_devices.insert(
             key.clone(),
             PendingDeviceEntry {
                 op,
@@ -204,7 +210,7 @@ impl SettingsState {
             },
         );
         let host = Arc::clone(&self.host);
-        let tx = self.bluetooth_ops.tx.clone();
+        let tx = self.hardware_ops.bluetooth.tx.clone();
         let addr_owned = key.clone();
         let spawned = thread::Builder::new()
             .name("kylver-settings-bt".to_owned())
@@ -221,7 +227,7 @@ impl SettingsState {
                 }));
             });
         if let Err(err) = spawned {
-            self.bluetooth_ops.pending_devices.remove(&key);
+            self.hardware_ops.bluetooth.pending_devices.remove(&key);
             self.record_host_result(
                 Err(format!("failed to start Bluetooth operation: {err}")),
                 None,
@@ -240,11 +246,11 @@ impl SettingsState {
             self.refresh_bluetooth();
             return;
         }
-        if !self.bluetooth_ops.pending_adapters.insert(op) {
+        if !self.hardware_ops.bluetooth.pending_adapters.insert(op) {
             return;
         }
         let host = Arc::clone(&self.host);
-        let tx = self.bluetooth_ops.tx.clone();
+        let tx = self.hardware_ops.bluetooth.tx.clone();
         let spawned = thread::Builder::new()
             .name("kylver-settings-bt".to_owned())
             .spawn(move || {
@@ -257,7 +263,7 @@ impl SettingsState {
                 });
             });
         if let Err(err) = spawned {
-            self.bluetooth_ops.pending_adapters.remove(&op);
+            self.hardware_ops.bluetooth.pending_adapters.remove(&op);
             self.record_host_result(
                 Err(format!("failed to start Bluetooth operation: {err}")),
                 None,
@@ -273,7 +279,7 @@ impl SettingsState {
             return;
         }
         let key = normalize_key(address);
-        let Some(entry) = self.bluetooth_ops.pending_devices.get_mut(&key) else {
+        let Some(entry) = self.hardware_ops.bluetooth.pending_devices.get_mut(&key) else {
             return;
         };
         if entry.op != BluetoothDevicePendingOp::Pairing || entry.cancel_requested {
@@ -283,7 +289,7 @@ impl SettingsState {
         entry.op = BluetoothDevicePendingOp::CancellingPairing;
         let generation = entry.generation;
         let host = Arc::clone(&self.host);
-        let tx = self.bluetooth_ops.tx.clone();
+        let tx = self.hardware_ops.bluetooth.tx.clone();
         let addr_owned = key.clone();
         let spawned = thread::Builder::new()
             .name("kylver-settings-bt-cancel".to_owned())
@@ -298,7 +304,7 @@ impl SettingsState {
                 });
             });
         if let Err(err) = spawned {
-            if let Some(entry) = self.bluetooth_ops.pending_devices.get_mut(&key)
+            if let Some(entry) = self.hardware_ops.bluetooth.pending_devices.get_mut(&key)
                 && entry.generation == generation
             {
                 entry.cancel_requested = false;
@@ -310,7 +316,7 @@ impl SettingsState {
 
     pub(crate) fn drain_bluetooth_completions(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(event) = self.bluetooth_ops.rx.try_recv() {
+        while let Ok(event) = self.hardware_ops.bluetooth.rx.try_recv() {
             changed = true;
             match event {
                 BluetoothOpEvent::Device(completion) => self.apply_device_completion(completion),
@@ -324,7 +330,7 @@ impl SettingsState {
                     result,
                     snapshot,
                 } => {
-                    self.bluetooth_ops.pending_adapters.remove(&op);
+                    self.hardware_ops.bluetooth.pending_adapters.remove(&op);
                     if let Some(snap) = snapshot {
                         self.bluetooth = snap;
                     }
@@ -344,13 +350,19 @@ impl SettingsState {
             ok_banner,
             snapshot,
         } = completion;
-        let Some(entry) = self.bluetooth_ops.pending_devices.get(&address).copied() else {
+        let Some(entry) = self
+            .hardware_ops
+            .bluetooth
+            .pending_devices
+            .get(&address)
+            .copied()
+        else {
             return;
         };
         if entry.generation != generation {
             return;
         }
-        self.bluetooth_ops.pending_devices.remove(&address);
+        self.hardware_ops.bluetooth.pending_devices.remove(&address);
         if let Some(snap) = snapshot {
             self.bluetooth = snap;
         }
@@ -371,7 +383,7 @@ impl SettingsState {
         generation: u64,
         result: Result<(), String>,
     ) {
-        let Some(entry) = self.bluetooth_ops.pending_devices.get_mut(address) else {
+        let Some(entry) = self.hardware_ops.bluetooth.pending_devices.get_mut(address) else {
             return;
         };
         if entry.generation != generation {
@@ -528,12 +540,13 @@ mod tests {
         let addr = "11:22:33:44:55:03";
         state.run_bluetooth_device_op(addr, BluetoothDevicePendingOp::Pairing, |_h, _a| Ok(()));
         let generation = state
-            .bluetooth_ops
+            .hardware_ops
+            .bluetooth
             .pending_devices
             .get(addr)
             .expect("pending entry")
             .generation;
-        if let Some(entry) = state.bluetooth_ops.pending_devices.get_mut(addr) {
+        if let Some(entry) = state.hardware_ops.bluetooth.pending_devices.get_mut(addr) {
             entry.cancel_requested = true;
             entry.op = BluetoothDevicePendingOp::CancellingPairing;
         }

@@ -621,6 +621,10 @@ settings_host! {
         /// Returns a human-readable error string if IPC or NetworkManager fails.
         fn network_disconnect(&self, iface: Option<&str>) -> Result<(), String>;
 
+        fn network_connect_device(&self, iface: &str) -> Result<(), String>;
+
+        fn network_mutations_async(&self) -> bool;
+
         /// Forgets a saved network connection profile matching `uuid`.
         ///
         /// # Errors

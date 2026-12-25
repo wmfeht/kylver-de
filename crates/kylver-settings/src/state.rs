@@ -45,12 +45,14 @@ mod hdr;
 mod keyboard;
 mod launcher;
 mod navigation;
+mod network;
 mod poll;
 mod rules;
 mod sync;
 mod system;
 
 pub use bluetooth::{BluetoothAdapterPendingOp, BluetoothDevicePendingOp};
+pub use network::{NetworkDeviceFailure, NetworkDevicePendingOp};
 pub use rules::TransparencyRuleDraft;
 
 pub use keyboard::{KeybindFilter, KeybindSearchState, key_event_to_chord};
@@ -166,6 +168,12 @@ pub struct StartupUiState {
     pub draft_comment: String,
     pub draft_terminal: bool,
     pub remove_confirm_id: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct HardwareOps {
+    pub(crate) bluetooth: bluetooth::BluetoothOpsState,
+    pub(crate) network: network::NetworkDeviceOpsState,
 }
 
 /// Complete application state owned by `CpuPanelRuntime<SettingsState>`.
@@ -312,7 +320,7 @@ pub struct SettingsState {
     /// Paired Bluetooth device MAC address awaiting two-step removal confirmation.
     pub bluetooth_remove_confirm_addr: Option<String>,
     pub network_forget_confirm_uuid: Option<String>,
-    pub(crate) bluetooth_ops: bluetooth::BluetoothOpsState,
+    pub(crate) hardware_ops: HardwareOps,
     pub startup: StartupUiState,
     pub startup_app_picker: StartupAppPickerState,
 
@@ -487,7 +495,7 @@ impl SettingsState {
             wifi_passphrase_draft: String::new(),
             bluetooth_remove_confirm_addr: None,
             network_forget_confirm_uuid: None,
-            bluetooth_ops: Default::default(),
+            hardware_ops: HardwareOps::default(),
             startup: StartupUiState::default(),
             startup_app_picker: StartupAppPickerState::new(),
             font_picker_sans: FontPickerState::new(FontSlot::Sans),

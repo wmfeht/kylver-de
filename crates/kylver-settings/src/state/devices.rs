@@ -17,6 +17,9 @@ impl SettingsState {
     /// Refreshes [`Self::network`] from [`Self::host`].
     pub fn refresh_network(&mut self) {
         self.network = self.host.load_network();
+        self.hardware_ops
+            .network
+            .clear_resolved_failures(&self.network);
     }
 
     /// Refreshes [`Self::bluetooth`] from [`Self::host`].
@@ -44,7 +47,15 @@ impl SettingsState {
             SettingsPage::Bluetooth => {
                 replace_changed(&mut self.bluetooth, self.host.load_bluetooth())
             }
-            SettingsPage::Network => replace_changed(&mut self.network, self.host.load_network()),
+            SettingsPage::Network => {
+                let changed = replace_changed(&mut self.network, self.host.load_network());
+                if changed {
+                    self.hardware_ops
+                        .network
+                        .clear_resolved_failures(&self.network);
+                }
+                changed
+            }
             SettingsPage::PowerLock => self.poll_power_lock(),
             SettingsPage::Displays => self.poll_displays(),
             SettingsPage::Appearance
@@ -168,7 +179,11 @@ impl SettingsState {
 
     /// Disconnects `iface` (or the active primary network interface when `None`).
     pub fn network_disconnect(&mut self, iface: Option<&str>) {
-        self.record_host_result(self.host.network_disconnect(iface), None);
+        if let Some(target) = iface.map(str::trim).filter(|s| !s.is_empty()) {
+            self.network_disconnect_device(target);
+            return;
+        }
+        self.record_host_result(self.host.network_disconnect(None), None);
         self.refresh_network();
     }
 
