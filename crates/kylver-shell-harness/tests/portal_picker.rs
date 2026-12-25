@@ -97,6 +97,9 @@ fn assert_narrow_layout(h: &mut HeadlessHarness, share: &str) {
     ] {
         assert_inside(element(&elements, name), frame);
     }
+    if share != "Share" {
+        assert_inside(element(&elements, "selection-summary"), frame);
+    }
     check_actions(&elements, share);
 }
 
@@ -309,5 +312,254 @@ fn card_labels_are_readable_with_and_without_focus_and_selection() {
         h.advance(SETTLE);
         assert_card_labels(&h);
         h.press_key(Key::Tab);
+    }
+}
+
+fn assert_summary_above_share(elements: &[ElementInfo]) {
+    let summary = element(elements, "selection-summary");
+    let share = element(elements, "share-btn");
+    assert!(
+        summary.rect[1] + summary.rect[3] <= share.rect[1],
+        "selection summary {:?} must sit above Share {:?}",
+        summary.rect,
+        share.rect
+    );
+}
+
+fn rect_contains(outer: &[f32; 4], inner: &[f32; 4]) -> bool {
+    inner[0] >= outer[0]
+        && inner[1] >= outer[1]
+        && inner[0] + inner[2] <= outer[0] + outer[2]
+        && inner[1] + inner[3] <= outer[1] + outer[3]
+}
+
+fn assert_summary_item_contrast(image: &image::RgbImage, elements: &[ElementInfo], id: &str) {
+    let item = element(elements, &format!("selection-item:{id}"));
+    assert_contrast(image, element(elements, &format!("selection-name:{id}")));
+    let dims_key = key(&format!("selection-dims:{id}"));
+    if let Some(dims) = elements
+        .iter()
+        .find(|el| el.key.as_ref() == Some(&dims_key) && !el.exiting)
+    {
+        assert_contrast(image, dims);
+    }
+    let remove_btn = element(elements, &format!("selection-remove:{id}"));
+    assert_inside(remove_btn, item);
+    assert!(
+        remove_btn.rect[1] >= item.rect[1] + 2.5
+            && remove_btn.rect[1] + remove_btn.rect[3] <= item.rect[1] + item.rect[3] - 2.5,
+        "{id}: remove {:?} lacks padding/border clearance inside item {:?}",
+        remove_btn.rect,
+        item.rect
+    );
+    let remove_label = elements
+        .iter()
+        .find(|el| el.text.as_deref() == Some("×") && rect_contains(&remove_btn.rect, &el.rect))
+        .expect("remove button glyph");
+    assert_contrast(image, remove_label);
+}
+
+fn assert_summary_contrast(h: &HeadlessHarness, ids: &[&str]) {
+    let elements = h.elements();
+    let image = render(h);
+    assert_contrast(&image, element(&elements, "selection-summary-title"));
+    let clear = elements
+        .iter()
+        .find(|el| el.text.as_deref() == Some("Clear") && el.visible[3] > 0.0)
+        .expect("Clear button label");
+    assert_contrast(&image, clear);
+    for id in ids {
+        assert_summary_item_contrast(&image, &elements, id);
+    }
+}
+
+fn assert_visible_text(elements: &[ElementInfo], expected: &str) {
+    assert!(
+        elements
+            .iter()
+            .any(|el| el.text.as_deref() == Some(expected) && el.visible[3] > 0.0),
+        "missing visible text {expected:?}"
+    );
+}
+
+fn assert_card_offscreen(elements: &[ElementInfo], name: &str) {
+    let id = key(name);
+    let visible = elements
+        .iter()
+        .find(|el| el.key.as_ref() == Some(&id) && !el.exiting)
+        .is_some_and(|el| el.visible[3] > 0.0);
+    assert!(!visible, "{name} should be offscreen");
+}
+
+#[test]
+fn mixed_selection_summary_stays_visible_and_removes_offscreen_display() {
+    let mut h = picker();
+    let mut reply = h.hub().portal_picker().enqueue_test_request(request(true));
+    h.trigger_event("portal.changed", json!({}));
+    h.press_key(Key::Text(" ".into()));
+    h.press_key(Key::Tab);
+    h.advance(SETTLE);
+    let [x, y, _, _] = element(&h.elements(), "candidate-scroll").rect;
+    h.scroll_point(x + 40.0, y + 40.0, 0.0, -1000.0);
+    assert_card_visible(&mut h, 8);
+    assert!(h.click_key(&key("card:win8")));
+    for index in [6, 4, 2] {
+        h.press_key(Key::Up);
+        assert_card_visible(&mut h, index);
+    }
+
+    for theme in ["kylver", "kylver-light"] {
+        h.hub()
+            .preview_theme_preset(Some(theme))
+            .expect("built-in theme");
+        h.advance(SETTLE);
+        assert_summary_contrast(&h, &["desktop", "win8"]);
+    }
+    h.hub()
+        .preview_theme_preset(Some("kylver"))
+        .expect("restore default theme");
+    h.advance(SETTLE);
+
+    let elements = h.elements();
+    assert_card_offscreen(&elements, "card:desktop");
+    assert_card_offscreen(&elements, "card:win8");
+    assert_summary_above_share(&elements);
+    let summary = element(&elements, "selection-summary");
+    let desktop_item = element(&elements, "selection-item:desktop");
+    let win8_item = element(&elements, "selection-item:win8");
+    assert_inside(desktop_item, summary);
+    assert_inside(element(&elements, "selection-name:desktop"), summary);
+    assert_inside(element(&elements, "selection-remove:desktop"), desktop_item);
+    assert_inside(win8_item, summary);
+    assert_inside(element(&elements, "selection-name:win8"), summary);
+    assert_inside(element(&elements, "selection-remove:win8"), win8_item);
+    assert_visible_text(&elements, "Selected: 1 display, 1 window");
+    check_actions(&elements, "Share (2)");
+
+    assert!(h.click_key(&key("selection-remove:desktop")));
+    h.advance(SETTLE);
+    let updated = h.elements();
+    let updated_summary = element(&updated, "selection-summary");
+    assert!(
+        !updated
+            .iter()
+            .any(|el| { el.key.as_deref() == Some(&key("selection-item:desktop")) && !el.exiting })
+    );
+    assert_inside(element(&updated, "selection-name:win8"), updated_summary);
+    assert_visible_text(&updated, "Selected window: Terminal 8");
+    check_actions(&updated, "Share");
+
+    assert!(h.click_key(&key("share-btn")));
+    let result = reply.try_recv().expect("reply").expect("confirmed");
+    assert_eq!(result, (true, r#"["win8"]"#.into(), false));
+}
+
+#[test]
+fn summary_names_every_display_and_scrolls_removable_windows() {
+    let mut h = picker();
+    let mut reply = h.hub().portal_picker().enqueue_test_request(request(true));
+    h.trigger_event("portal.changed", json!({}));
+    h.advance(SETTLE);
+    assert!(h.click_key(&key("card:desktop")));
+    assert!(h.click_key(&key("card:second")));
+    assert!(h.click_key(&key("source-tabs-window")));
+    h.advance(SETTLE);
+    for win in ["win1", "win2", "win3", "win4"] {
+        assert!(h.click_key(&key(&format!("card:{win}"))));
+    }
+    h.advance(SETTLE);
+
+    let elements = h.elements();
+    let summary = element(&elements, "selection-summary");
+    assert_summary_above_share(&elements);
+    for id in ["desktop", "second"] {
+        let item = element(&elements, &format!("selection-item:{id}"));
+        assert_inside(item, summary);
+        assert_inside(element(&elements, &format!("selection-name:{id}")), summary);
+        assert_inside(element(&elements, &format!("selection-remove:{id}")), item);
+    }
+    let win_scroll = element(&elements, "selection-windows-scroll");
+    assert_inside(win_scroll, summary);
+
+    let [sx, sy, _, _] = win_scroll.rect;
+    h.scroll_point(sx + 20.0, sy + 20.0, 0.0, -400.0);
+    h.advance(SETTLE);
+    let scrolled = h.elements();
+    let scrolled_scroll = element(&scrolled, "selection-windows-scroll");
+    let win4_item = element(&scrolled, "selection-item:win4");
+    let win4_remove = element(&scrolled, "selection-remove:win4");
+    assert_inside(win4_item, scrolled_scroll);
+    assert_inside(element(&scrolled, "selection-name:win4"), scrolled_scroll);
+    assert_inside(win4_remove, win4_item);
+    assert_inside(win4_remove, scrolled_scroll);
+
+    assert!(h.click_key(&key("selection-remove:win4")));
+    h.advance(SETTLE);
+    assert!(
+        !h.elements()
+            .iter()
+            .any(|el| { el.key.as_deref() == Some(&key("selection-item:win4")) && !el.exiting })
+    );
+    assert!(h.click_key(&key("share-btn")));
+    let result = reply.try_recv().expect("reply").expect("confirmed");
+    assert_eq!(
+        result,
+        (
+            true,
+            r#"["desktop","second","win1","win2","win3"]"#.into(),
+            false
+        )
+    );
+}
+
+#[test]
+fn narrow_summary_budgets_wrapped_display_names_above_footer() {
+    let mut h = picker_at((480.0, 720.0), 1.0);
+    h.hub().set_text_size(15.0).expect("larger text");
+    let long_a = "Primary Studio Reference Ultrawide Display Left";
+    let long_b = "Secondary Vertical Coding Reference Display Right";
+    let req: PortalPickerRequest = serde_json::from_value(json!({
+        "request_id": "wrapped",
+        "app_id": "offline.test",
+        "multiple": true,
+        "allow_monitors": true,
+        "allow_windows": true,
+        "allow_persist": true,
+        "cursor_mode": 1,
+        "candidates": [
+            {"id": "mon_a", "kind": "monitor", "title": long_a, "width": 5120, "height": 2160},
+            {"id": "mon_b", "kind": "monitor", "title": long_b, "width": 2560, "height": 1440},
+            {"id": "win1", "kind": "window", "title": "Terminal 1"},
+            {"id": "win2", "kind": "window", "title": "Terminal 2"}
+        ]
+    }))
+    .expect("wrapped request");
+    h.trigger_event("portal.changed", json!(req));
+    h.advance(SETTLE);
+    assert!(h.click_key(&key("card:mon_a")));
+    assert!(h.click_key(&key("card:mon_b")));
+    assert!(h.click_key(&key("source-tabs-window")));
+    assert!(h.click_key(&key("card:win1")));
+    assert!(h.click_key(&key("card:win2")));
+    assert_narrow_layout(&mut h, "Share (4)");
+
+    let elements = h.elements();
+    let summary = element(&elements, "selection-summary");
+    assert_summary_above_share(&elements);
+    for (id, title) in [("mon_a", long_a), ("mon_b", long_b)] {
+        let item = element(&elements, &format!("selection-item:{id}"));
+        assert_inside(item, summary);
+        assert_inside(element(&elements, &format!("selection-name:{id}")), item);
+        assert_inside(element(&elements, &format!("selection-dims:{id}")), item);
+        assert_inside(element(&elements, &format!("selection-remove:{id}")), item);
+        assert_visible_text(&elements, title);
+    }
+
+    for theme in ["kylver", "kylver-light"] {
+        h.hub()
+            .preview_theme_preset(Some(theme))
+            .expect("built-in theme");
+        h.advance(SETTLE);
+        assert_summary_contrast(&h, &["mon_a", "mon_b"]);
     }
 }

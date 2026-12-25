@@ -516,3 +516,118 @@ fn portal_picker_outside_click_cancels_request_and_closed_modal_ignores_events()
         bridge.lock_state().calls
     );
 }
+
+fn card_style<'a>(tree: &'a ViewNode, key: &str) -> &'a kylver_luau::NodeStyle {
+    let Some(ViewNode::Col { props, .. }) = find_node_by_key(tree, key) else {
+        panic!("missing card {key}");
+    };
+    &props.style
+}
+
+fn text_value<'a>(tree: &'a ViewNode, key: &str) -> &'a str {
+    let Some(ViewNode::Text { text, .. }) = find_node_by_key(tree, key) else {
+        panic!("missing text {key}");
+    };
+    text.as_str()
+}
+
+fn assert_card_style(tree: &ViewNode, key: &str, expected: (&str, &str, f32)) {
+    let style = card_style(tree, key);
+    assert_eq!(style.bg.as_deref(), Some(expected.0));
+    assert_eq!(style.border_color.as_deref(), Some(expected.1));
+    assert_eq!(style.border_width, Some(expected.2));
+}
+
+#[test]
+fn portal_picker_distinguishes_focus_and_selection_card_styles() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    bridge.push_request(sample_request("req-style", Sources::Both, true, false));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let id = "kylver.portal-picker";
+
+    let _ = mgr.on_modal_open(id, json!({}), &ctx).expect("open");
+    press_key(&mut mgr, "Space");
+    let selected_tree = mgr.render_modal(id, &ctx).expect("render selected");
+    assert_card_style(
+        &selected_tree,
+        "portal-card:mon:DP-1",
+        ("accent.bg", "border.strong", 2.0),
+    );
+
+    press_key(&mut mgr, "ArrowRight");
+    let moved_tree = mgr.render_modal(id, &ctx).expect("render moved focus");
+    assert_card_style(
+        &moved_tree,
+        "portal-card:mon:DP-1",
+        ("accent.bg", "accent", 2.0),
+    );
+    assert_card_style(
+        &moved_tree,
+        "portal-card:mon:HDMI-A-1",
+        ("surface.raised", "border.strong", 2.0),
+    );
+}
+
+#[test]
+fn portal_picker_summary_remove_and_clear_honor_request_id() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    bridge.push_request(sample_request("req-1", Sources::Both, true, false));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let id = "kylver.portal-picker";
+
+    let _ = mgr.on_modal_open(id, json!({}), &ctx).expect("open req-1");
+    press_key(&mut mgr, "Space");
+    press_key(&mut mgr, "Tab");
+    press_key(&mut mgr, "Space");
+    let mixed = mgr.render_modal(id, &ctx).expect("render mixed");
+    assert!(find_node_by_key(&mixed, "portal-selection-summary").is_some());
+    assert_eq!(text_value(&mixed, "portal-selection-name:mon:DP-1"), "DP-1");
+    assert_eq!(
+        text_value(&mixed, "portal-selection-dims:mon:DP-1"),
+        "2560×1440"
+    );
+    assert_eq!(
+        text_value(&mixed, "portal-selection-name:win:101"),
+        "Kylver Architecture Docs"
+    );
+    assert_eq!(
+        text_value(&mixed, "portal-subtitle"),
+        "Selected: 1 display, 1 window"
+    );
+
+    mgr.on_action(
+        id,
+        "remove_selection",
+        json!({ "request_id": "stale", "id": "mon:DP-1" }),
+    )
+    .expect("stale remove");
+    mgr.on_action(id, "clear_selection", json!({ "request_id": "stale" }))
+        .expect("stale clear");
+    let after_stale = mgr.render_modal(id, &ctx).expect("render after stale");
+    assert!(find_node_by_key(&after_stale, "portal-selection-item:mon:DP-1").is_some());
+
+    mgr.on_action(
+        id,
+        "remove_selection",
+        json!({ "request_id": "req-1", "id": "mon:DP-1" }),
+    )
+    .expect("remove monitor");
+    let after_remove = mgr.render_modal(id, &ctx).expect("render after remove");
+    assert!(find_node_by_key(&after_remove, "portal-selection-item:mon:DP-1").is_none());
+    assert!(find_node_by_key(&after_remove, "portal-selection-item:win:101").is_some());
+    assert_eq!(
+        text_value(&after_remove, "portal-subtitle"),
+        "Selected window: Kylver Architecture Docs"
+    );
+
+    mgr.on_action(id, "clear_selection", json!({ "request_id": "req-1" }))
+        .expect("clear selection");
+    let cleared = mgr.render_modal(id, &ctx).expect("render cleared");
+    assert!(find_node_by_key(&cleared, "portal-selection-summary").is_none());
+    assert!(matches!(
+        find_node_by_key(&cleared, "portal-share-btn"),
+        Some(ViewNode::Button { disabled: true, .. })
+    ));
+}
