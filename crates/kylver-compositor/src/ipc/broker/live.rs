@@ -110,24 +110,35 @@ impl FrameReader {
     }
 
     fn read_chunk(&mut self, peer: &UnixStream, allow_fd: bool) -> Result<bool, ()> {
+        if self.buf.contains(&b'\n') {
+            return Ok(true);
+        }
         if self.needs_initial_fd_read(allow_fd) && !self.read_initial_byte(peer)? {
             return Ok(false);
         }
         let mut temp = [0_u8; 4096];
-        while let Some(n) = self.read_more(peer, &mut temp)? {
-            self.buf.extend_from_slice(&temp[..n]);
-            if self.buf.contains(&b'\n') {
-                return Ok(true);
+        loop {
+            match self.read_more(peer, &mut temp) {
+                Ok(Some(n)) => {
+                    self.buf.extend_from_slice(&temp[..n]);
+                    if self.buf.contains(&b'\n') {
+                        return Ok(true);
+                    }
+                }
+                Ok(None) => return Ok(self.buf.contains(&b'\n')),
+                Err(()) if self.buf.contains(&b'\n') => return Ok(true),
+                Err(()) => return Err(()),
             }
         }
-        Ok(self.buf.contains(&b'\n'))
     }
 
     fn next_request(&mut self) -> Result<Option<(LiveRequest, Option<OwnedFd>)>, ErrorCode> {
         let Some(nl) = self.buf.iter().position(|&b| b == b'\n') else {
             return Ok(None);
         };
-        let mut frame = &self.buf[..=nl];
+        let drained = self.buf.drain(..=nl).collect::<Vec<u8>>();
+        let fd = self.client_fd.take();
+        let mut frame = drained.as_slice();
         let request = read_frame::<LiveRequest>(&mut frame, LIVE_FRAME_BYTES)
             .map_err(|err| match err {
                 kylver_protocol::automation::FrameError::TooLarge => ErrorCode::FrameTooLarge,
@@ -137,8 +148,7 @@ impl FrameReader {
         if !frame.is_empty() {
             return Err(ErrorCode::MalformedFrame);
         }
-        self.buf.drain(..=nl);
-        Ok(Some((request, self.client_fd.take())))
+        Ok(Some((request, fd)))
     }
 }
 
@@ -181,7 +191,7 @@ fn validate_client_fd(client_fd: Option<OwnedFd>) -> Result<OwnedFd, (ErrorCode,
 
 fn validate_session_state(
     state: &KylverState,
-    has_active: bool,
+    badge_in_use: bool,
 ) -> Result<(), (ErrorCode, &'static str)> {
     if state.core.is_locked() {
         return Err((ErrorCode::SessionLocked, "session is locked"));
@@ -189,8 +199,11 @@ fn validate_session_state(
     if state.capture_blocked() {
         return Err((ErrorCode::ProtectedSurface, "protected surface is visible"));
     }
-    if has_active {
-        return Err((ErrorCode::Blocked, "a live session is already active"));
+    if badge_in_use || state.broker_activity {
+        return Err((
+            ErrorCode::Blocked,
+            "a live session or STOP badge is already active",
+        ));
     }
     Ok(())
 }
@@ -219,6 +232,7 @@ pub(super) struct LivePollCtx<'a> {
     pub(super) executable: &'a TrustedExecutable,
     pub(super) actions: &'a mut ActionChannel,
     pub(super) state: &'a mut KylverState,
+    pub(super) other_badge_active: bool,
 }
 
 struct RequestEnv<'a> {
@@ -328,9 +342,9 @@ impl LiveSession {
         send_live_event_with_fd(&self.peer, &event, fd.as_fd()).is_ok()
     }
 
-    fn poll_capture(&mut self, state: &KylverState) -> bool {
+    fn poll_capture(&mut self, state: &KylverState) -> Result<bool, &'static str> {
         let Some(pending) = self.pending_capture.take() else {
-            return false;
+            return Ok(false);
         };
         match pending.rx.try_recv() {
             Ok(LiveCaptureOutcome::Ready {
@@ -346,29 +360,31 @@ impl LiveSession {
                         &mut self.peer,
                         &error_event(ErrorCode::ProtectedSurface, msg),
                     );
-                    return true;
+                    return Ok(true);
                 }
-                let _ = self.send_capture_ready(ReadyCapture {
+                if !self.send_capture_ready(ReadyCapture {
                     width,
                     height,
                     png_bytes,
                     frame_seq,
                     structural_revision,
-                });
-                true
+                }) {
+                    return Err("broker_disconnected");
+                }
+                Ok(true)
             }
             Ok(LiveCaptureOutcome::Failed { code, message }) => {
                 let _ = send_event(&mut self.peer, &error_event(code, message));
-                true
+                Ok(true)
             }
             Err(TryRecvError::Empty) => {
                 self.pending_capture = Some(pending);
-                false
+                Ok(false)
             }
             Err(TryRecvError::Disconnected) => {
                 let msg = "capture worker disconnected";
                 let _ = send_event(&mut self.peer, &error_event(ErrorCode::Internal, msg));
-                true
+                Ok(true)
             }
         }
     }
@@ -402,7 +418,7 @@ impl LiveSession {
                 Err(code) => {
                     let _ =
                         send_event(&mut self.peer, &error_event(code, "malformed live request"));
-                    continue;
+                    return Err("malformed_frame");
                 }
             };
             changed = true;
@@ -458,9 +474,19 @@ fn start_capture(
 
 fn start_wait(
     pending_wait: &mut Option<PendingWait>,
+    ctx: &ActiveContext<'_>,
     state: &KylverState,
     params: (Option<u64>, u64, u64),
 ) -> Option<LiveEvent> {
+    if let Err(err) = ctx.require_cap("inspect") {
+        return Some(action_error_event(err));
+    }
+    if pending_wait.is_some() {
+        return Some(error_event(
+            ErrorCode::RequestConflict,
+            "a wait_settled request is already in flight",
+        ));
+    }
     match PendingWait::new(params.0, params.1, params.2) {
         Ok(mut wait) => match wait.poll(state) {
             Some(ready) => Some(ready),
@@ -527,9 +553,12 @@ fn dispatch_active_op(
         peer_alive: &alive,
     };
     match request {
-        LiveRequest::DesktopSnapshot { .. } => {
-            Some(LiveEvent::Snapshot(build_desktop_snapshot(env.state)))
-        }
+        LiveRequest::DesktopSnapshot { .. } => Some(
+            ctx.require_cap("inspect")
+                .map_or_else(action_error_event, |()| {
+                    LiveEvent::Snapshot(build_desktop_snapshot(env.state))
+                }),
+        ),
         LiveRequest::CaptureWindow {
             window_id,
             region_px,
@@ -547,6 +576,7 @@ fn dispatch_active_op(
             ..
         } => start_wait(
             &mut session.pending_wait,
+            &ctx,
             env.state,
             (window_id, stable_ms, timeout_ms),
         ),
@@ -612,7 +642,7 @@ impl LiveChannel {
     pub(super) fn poll(&mut self, ctx: LivePollCtx<'_>) -> bool {
         let mut changed = self.poll_active_session(ctx.executable, ctx.actions, ctx.state);
         self.accept(ctx.listener, ctx.executable);
-        changed |= self.poll_pending(ctx.executable, ctx.state);
+        changed |= self.poll_pending(ctx.executable, ctx.state, ctx.other_badge_active);
         changed
     }
 
@@ -634,14 +664,19 @@ impl LiveChannel {
         }
     }
 
-    fn poll_pending(&mut self, executable: &TrustedExecutable, state: &mut KylverState) -> bool {
+    fn poll_pending(
+        &mut self,
+        executable: &TrustedExecutable,
+        state: &mut KylverState,
+        other_badge_active: bool,
+    ) -> bool {
         let mut changed = false;
         for idx in (0..self.pending.len()).rev() {
             if !self.pending_ready_to_read(idx, executable) {
                 continue;
             }
             let conn = self.pending.swap_remove(idx);
-            changed |= self.handle_pending_conn(conn, state);
+            changed |= self.handle_pending_conn(conn, state, other_badge_active);
         }
         changed
     }
@@ -666,7 +701,12 @@ impl LiveChannel {
         }
     }
 
-    fn handle_pending_conn(&mut self, mut conn: PendingConn, state: &mut KylverState) -> bool {
+    fn handle_pending_conn(
+        &mut self,
+        mut conn: PendingConn,
+        state: &mut KylverState,
+        other_badge_active: bool,
+    ) -> bool {
         let (request, client_fd) = match conn.reader.next_request() {
             Ok(Some(pair)) => pair,
             Ok(None) => return false,
@@ -696,20 +736,21 @@ impl LiveChannel {
             capabilities,
             duration_s,
         };
-        self.activate_session(state, conn, (spec, client_fd))
+        self.activate_session(state, conn, (spec, client_fd, other_badge_active))
     }
 
     fn activate_session(
         &mut self,
         state: &mut KylverState,
         mut conn: PendingConn,
-        (spec, client_fd): (ActivationSpec, Option<OwnedFd>),
+        (spec, client_fd, other_badge_active): (ActivationSpec, Option<OwnedFd>, bool),
     ) -> bool {
+        let badge_in_use = self.session.is_some() || other_badge_active;
         let checked = spec
             .validate()
             .and_then(|duration| Ok((duration, validate_client_fd(client_fd)?)))
             .and_then(|pair| {
-                validate_session_state(state, self.session.is_some())?;
+                validate_session_state(state, badge_in_use)?;
                 Ok(pair)
             });
         let (duration, client_fd) = match checked {
@@ -721,7 +762,9 @@ impl LiveChannel {
         };
         state.set_broker_activity(true);
         let Some(badge_epoch) = state.broker_badge_epoch() else {
-            state.set_broker_activity(false);
+            if !other_badge_active {
+                state.set_broker_activity(false);
+            }
             let msg = "STOP badge cannot be presented on this backend or output configuration";
             let _ = send_event(&mut conn.peer, &error_event(ErrorCode::Blocked, msg));
             return false;
@@ -778,10 +821,19 @@ impl LiveChannel {
             Err(()) => {
                 actions.revoke_and_release(state);
                 self.session = None;
+                state.needs_redraw = true;
                 return true;
             }
         };
-        changed |= session.poll_capture(state);
+        match session.poll_capture(state) {
+            Ok(cap_changed) => changed |= cap_changed,
+            Err(reason) => {
+                actions.revoke_and_release(state);
+                self.revoke(reason);
+                state.needs_redraw = true;
+                return true;
+            }
+        }
         changed |= session.poll_wait(state);
         let mut env = RequestEnv {
             executable,
@@ -792,6 +844,7 @@ impl LiveChannel {
             Ok(drained) => changed || drained,
             Err(reason) => {
                 env.actions.revoke_and_release(env.state);
+                env.state.needs_redraw = true;
                 self.revoke(reason);
                 true
             }

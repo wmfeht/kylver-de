@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use kylver_core::WindowId;
@@ -35,10 +36,15 @@ pub(crate) struct PendingLiveCapture {
     pub(crate) expected_revision: u64,
     pub(crate) frame_seq: u64,
     pub(crate) max_bytes: usize,
+    pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) tx: mpsc::Sender<LiveCaptureOutcome>,
 }
 
 impl PendingLiveCapture {
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
     pub(super) fn fail(self, code: ErrorCode, message: impl Into<String>) {
         let _ = self.tx.send(LiveCaptureOutcome::Failed {
             code,
@@ -51,9 +57,13 @@ impl PendingLiveCapture {
             frame_seq,
             expected_revision,
             max_bytes,
+            cancelled,
             tx,
             ..
         } = self;
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
         let CaptureReadbackResult {
             rgba,
             width,
@@ -189,6 +199,9 @@ fn validate_live_target(
 impl WgpuCaptureCtx<'_> {
     pub(super) fn live_captures(&mut self, manager: &mut super::CaptureManager) {
         for req in std::mem::take(&mut manager.pending_live_captures) {
+            if req.is_cancelled() {
+                continue;
+            }
             let target = match validate_live_target(self.state, &req) {
                 Ok(target) => target,
                 Err((code, message)) => {

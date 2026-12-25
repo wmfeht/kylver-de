@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use kylver_core::{OutputId, WindowId};
@@ -253,6 +254,46 @@ pub(super) fn handle_desktop_manage(
     result.map_or_else(action_error_event, action_reply_to_event)
 }
 
+fn build_input_grant(
+    ctx: &ActiveContext<'_>,
+    state: &KylverState,
+    window: WindowId,
+) -> Result<InputPerformGrant, ActionError> {
+    let output_id = state
+        .core
+        .output_for_window(window)
+        .ok_or_else(|| ActionError::new(ErrorCode::NotFound, "window not found"))?;
+    validate_live_output(state, output_id)?;
+    let (kind, surface) = window_kind_and_surface(state, window)?;
+    Ok(InputPerformGrant {
+        grant: ctx.grant,
+        window,
+        surface_id: surface.id(),
+        kind,
+        structural_revision: state.structural_revision,
+        output_id,
+        output_epoch: u64::from(state.output_management.serial()),
+        expected_content_seq: None,
+        deadline: ctx.deadline,
+    })
+}
+
+fn prepare_input_grant(
+    ctx: &ActiveContext<'_>,
+    actions: &mut ActionChannel,
+    state: &mut KylverState,
+    window: WindowId,
+) -> Result<InputPerformGrant, ActionError> {
+    let grant = build_input_grant(ctx, state, window)?;
+    if actions.has_held_for_other(&grant.surface_id) {
+        return Err(ActionError::new(
+            ErrorCode::RequestConflict,
+            "cannot switch input target while keys or buttons are held",
+        ));
+    }
+    Ok(grant)
+}
+
 pub(super) fn handle_input_perform(
     ctx: &ActiveContext<'_>,
     actions: &mut ActionChannel,
@@ -267,9 +308,7 @@ pub(super) fn handle_input_perform(
     if let Err(err) = ctx.require_cap("foreground_input") {
         return action_error_event(err);
     }
-    if let Some(expected) = expected_revision
-        && state.structural_revision != expected
-    {
+    if expected_revision.is_some_and(|expected| state.structural_revision != expected) {
         actions.release_held_inputs(state);
         return error_event(ErrorCode::StaleTarget, "structural revision changed");
     }
@@ -282,27 +321,7 @@ pub(super) fn handle_input_perform(
             ..ActionReply::default()
         });
     }
-    let window = WindowId(window_id);
-    let grant = (|| -> Result<InputPerformGrant, ActionError> {
-        let output_id = state
-            .core
-            .output_for_window(window)
-            .ok_or_else(|| ActionError::new(ErrorCode::NotFound, "window not found"))?;
-        validate_live_output(state, output_id)?;
-        let (kind, surface) = window_kind_and_surface(state, window)?;
-        Ok(InputPerformGrant {
-            grant: ctx.grant,
-            window,
-            surface_id: surface.id(),
-            kind,
-            structural_revision: state.structural_revision,
-            output_id,
-            output_epoch: u64::from(state.output_management.serial()),
-            expected_content_seq: None,
-            deadline: ctx.deadline,
-        })
-    })();
-    let grant = match grant {
+    let grant = match prepare_input_grant(ctx, actions, state, WindowId(window_id)) {
         Ok(grant) => grant,
         Err(err) => {
             actions.release_held_inputs(state);
@@ -319,6 +338,13 @@ pub(super) fn handle_input_perform(
 
 pub(super) struct PendingCapture {
     pub(super) rx: mpsc::Receiver<LiveCaptureOutcome>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for PendingCapture {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 pub(super) fn queue_capture_window(
@@ -358,6 +384,7 @@ pub(super) fn queue_capture_window(
         .map_err(|(code, msg)| ActionError::new(code, msg))?;
 
     let (tx, rx) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
     state.capture.queue_live_capture(PendingLiveCapture {
         window_id: window,
         region_px,
@@ -365,10 +392,11 @@ pub(super) fn queue_capture_window(
         expected_revision: state.structural_revision,
         frame_seq: surface_content_commit_seq(&surface),
         max_bytes: LIVE_MAX_CAPTURE_BYTES,
+        cancelled: Arc::clone(&cancelled),
         tx,
     });
     state.needs_redraw = true;
-    Ok(PendingCapture { rx })
+    Ok(PendingCapture { rx, cancelled })
 }
 
 #[derive(Clone, Eq, PartialEq)]

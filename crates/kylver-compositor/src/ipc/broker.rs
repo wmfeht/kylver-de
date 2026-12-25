@@ -359,11 +359,13 @@ impl BrokerProbe {
         let Some(live_endpoint) = &self.live_endpoint else {
             return false;
         };
+        let other_badge = self.channel.shows_badge() || self.actions.shows_badge();
         self.live.poll(live::LivePollCtx {
             listener: &live_endpoint.listener,
             executable: &self.executable,
             actions: &mut self.actions,
             state,
+            other_badge_active: other_badge,
         })
     }
 }

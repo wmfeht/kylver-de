@@ -374,3 +374,142 @@ fn ordinary_control_socket_rejects_live_broker_requests() {
     assert!(!resp.is_ok());
     assert!(!h.state.broker_activity);
 }
+
+fn recv_from(reader: &mut BufReader<&UnixStream>) -> LiveEvent {
+    kylver_protocol::automation::read_frame::<LiveEvent>(reader, LIVE_FRAME_BYTES)
+        .expect("read frame")
+        .expect("event present")
+}
+
+#[test]
+fn malformed_and_oversized_frames_drain_and_revoke_without_looping() {
+    let mut h = LiveHarness::new("live-malformed-active");
+    let (peer, _client) = h.activate(40, &["inspect"], 60);
+    let mut writer = &peer;
+    writer.write_all(b"{not-json}\n").expect("write malformed");
+    h.server.poll(&mut h.state);
+    let mut reader = BufReader::new(&peer);
+    assert!(matches!(
+        recv_from(&mut reader),
+        LiveEvent::Error {
+            code: ErrorCode::MalformedFrame,
+            ..
+        }
+    ));
+    assert!(matches!(recv_from(&mut reader), LiveEvent::Revoked { .. }));
+    assert!(!h.state.broker_activity);
+
+    let (peer2, _client2) = h.activate(41, &["inspect"], 60);
+    let oversized = format!("{{\"op\":\"{}\"}}\n", "a".repeat(LIVE_FRAME_BYTES + 128));
+    let mut writer2 = &peer2;
+    let _ = writer2.write_all(oversized.as_bytes());
+    h.server.poll(&mut h.state);
+    assert!(matches!(recv_event(&peer2), LiveEvent::Revoked { .. }));
+    assert!(!h.state.broker_activity);
+}
+
+#[test]
+fn snapshot_and_wait_settled_require_inspect_capability() {
+    let mut h = LiveHarness::new("live-inspect-cap");
+    let win = h.map_window("org.kylver.caponly", 640, 480);
+    let (peer, _client) = h.activate(42, &["capture"], 60);
+    for req in [
+        LiveRequest::DesktopSnapshot {
+            version: LIVE_PROTOCOL_VERSION,
+            grant: grant_id(42),
+        },
+        LiveRequest::WaitSettled {
+            version: LIVE_PROTOCOL_VERSION,
+            grant: grant_id(42),
+            window_id: Some(win.id.0),
+            stable_ms: 0,
+            timeout_ms: 100,
+        },
+    ] {
+        send_req(&peer, &req);
+        h.server.poll(&mut h.state);
+        assert!(matches!(
+            recv_event(&peer),
+            LiveEvent::Error {
+                code: ErrorCode::Denied,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn revoke_and_reactivate_in_same_poll_rejects_stale_badge_epoch() {
+    let mut h = LiveHarness::new("live-same-poll-reactivate");
+    let (peer_a, _client_a) = h.activate(43, &["inspect"], 60);
+    let peer_b = h.connect_live();
+    send_req(
+        &peer_a,
+        &LiveRequest::RevokeSession {
+            version: LIVE_PROTOCOL_VERSION,
+            grant: grant_id(43),
+        },
+    );
+    let _client_b = send_activate(
+        &peer_b,
+        ActivateMsg {
+            grant: 44,
+            session_id: "sess-b",
+            caps: &["inspect"],
+            duration_s: 30,
+        },
+    );
+    h.server.poll(&mut h.state);
+    assert!(matches!(recv_event(&peer_a), LiveEvent::Revoked { .. }));
+    assert!(matches!(
+        recv_event(&peer_b),
+        LiveEvent::Error {
+            code: ErrorCode::Blocked,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn wait_settled_rejects_concurrent_wait_with_request_conflict() {
+    let mut h = LiveHarness::new("live-wait-conflict");
+    let win = h.map_window("org.kylver.wait2", 640, 480);
+    let (peer, _client) = h.activate(45, &["inspect"], 60);
+    let wait_req = LiveRequest::WaitSettled {
+        version: LIVE_PROTOCOL_VERSION,
+        grant: grant_id(45),
+        window_id: Some(win.id.0),
+        stable_ms: 5000,
+        timeout_ms: 10000,
+    };
+    send_req(&peer, &wait_req);
+    h.server.poll(&mut h.state);
+    send_req(&peer, &wait_req);
+    h.server.poll(&mut h.state);
+    assert!(matches!(
+        recv_event(&peer),
+        LiveEvent::Error {
+            code: ErrorCode::RequestConflict,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn queued_frame_executes_even_if_broker_closes_immediately() {
+    let mut h = LiveHarness::new("live-queued-eof");
+    let (peer, _client) = h.activate(46, &["inspect"], 60);
+    send_req(
+        &peer,
+        &LiveRequest::DesktopSnapshot {
+            version: LIVE_PROTOCOL_VERSION,
+            grant: grant_id(46),
+        },
+    );
+    peer.shutdown(std::net::Shutdown::Write).expect("shutdown");
+    h.server.poll(&mut h.state);
+    h.server.poll(&mut h.state);
+    let mut reader = BufReader::new(&peer);
+    assert!(matches!(recv_from(&mut reader), LiveEvent::Snapshot(_)));
+    assert!(matches!(recv_from(&mut reader), LiveEvent::Revoked { .. }));
+}

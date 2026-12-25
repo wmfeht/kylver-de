@@ -97,6 +97,10 @@ impl InputTracker {
         !self.held_keys.is_empty() || !self.held_buttons.is_empty()
     }
 
+    pub(super) fn held_target(&self) -> Option<&ObjectId> {
+        self.has_held().then_some(self.target_surface.as_ref())?
+    }
+
     #[cfg(test)]
     pub(super) fn held_counts(&self) -> (usize, usize) {
         (self.held_keys.len(), self.held_buttons.len())

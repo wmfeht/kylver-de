@@ -254,6 +254,12 @@ impl ActionChannel {
         self.tracker.release_all(state);
     }
 
+    pub(super) fn has_held_for_other(&self, surface_id: &ObjectId) -> bool {
+        self.tracker
+            .held_target()
+            .is_some_and(|held| held != surface_id)
+    }
+
     #[cfg(test)]
     pub(super) fn held_counts(&self) -> (usize, usize) {
         self.tracker.held_counts()

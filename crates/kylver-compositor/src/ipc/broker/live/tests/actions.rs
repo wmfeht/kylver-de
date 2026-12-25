@@ -357,3 +357,57 @@ fn stop_revokes_and_releases_mid_chord_and_mid_drag() {
         assert_revoked_and_closed(&mut h, &mut peer, trigger);
     }
 }
+
+#[test]
+fn cross_window_input_releases_held_keys_and_rejects_switch() {
+    let mut h = LiveHarness::new("live-cross-win-input");
+    let win_a = h.map_window("org.kylver.wina", 640, 480);
+    let win_b = h.map_window("org.kylver.winb", 640, 480);
+    assert!(h.state.focus_window(win_a.id));
+    h.pump(3);
+    h.settle();
+    let (peer, _client) = h.activate(50, &["foreground_input"], 60);
+    h.app.keys.clear();
+
+    send_req(
+        &peer,
+        &LiveRequest::InputPerform {
+            version: LIVE_PROTOCOL_VERSION,
+            grant: grant_id(50),
+            window_id: win_a.id.0,
+            expected_revision: None,
+            events: vec![LiveInputEvent::KeyDown {
+                key: "a".to_owned(),
+                mods: vec!["ctrl".to_owned()],
+            }],
+        },
+    );
+    h.server.poll(&mut h.state);
+    assert!(matches!(recv_event(&peer), LiveEvent::ActionResult(_)));
+    assert_eq!(h.server.broker_for_test().actions.held_counts(), (2, 0));
+
+    send_req(
+        &peer,
+        &LiveRequest::InputPerform {
+            version: LIVE_PROTOCOL_VERSION,
+            grant: grant_id(50),
+            window_id: win_b.id.0,
+            expected_revision: None,
+            events: vec![LiveInputEvent::KeyDown {
+                key: "b".to_owned(),
+                mods: vec![],
+            }],
+        },
+    );
+    h.server.poll(&mut h.state);
+    assert!(matches!(
+        recv_event(&peer),
+        LiveEvent::Error {
+            code: ErrorCode::RequestConflict,
+            ..
+        }
+    ));
+    assert_eq!(h.server.broker_for_test().actions.held_counts(), (0, 0));
+    h.pump(4);
+    assert!(h.app.keys.iter().any(|&(_, s)| s == 0));
+}

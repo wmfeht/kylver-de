@@ -526,7 +526,7 @@ pub(in crate::ipc::broker) fn execute_desktop_manage(
             dm_set_layout(state, grant, output, layout)
         }
         DesktopManageRequest::CycleLayout { output } => dm_cycle_layout(state, grant, output),
-        DesktopManageRequest::LauncherOpen => execute_launcher(state, "open"),
+        DesktopManageRequest::LauncherOpen => execute_launcher(state, "show"),
         DesktopManageRequest::LauncherClose => execute_launcher(state, "close"),
         DesktopManageRequest::LauncherToggle => execute_launcher(state, "toggle"),
         #[cfg(test)]
