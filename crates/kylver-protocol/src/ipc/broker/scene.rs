@@ -8,6 +8,16 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(debug_assertions)]
 mod consent;
+pub use super::live::{
+    LIVE_ALLOWED_CAPABILITIES, LIVE_DEFAULT_DURATION_S, LIVE_FRAME_BYTES, LIVE_MAX_CAPABILITIES,
+    LIVE_MAX_CAPTURE_BYTES, LIVE_MAX_DURATION_S, LIVE_PROTOCOL_VERSION, LiveActionResult,
+    LiveDesktopAction, LiveDesktopSnapshot, LiveEvent, LiveInputEvent, LiveOutputInfo,
+    LiveOverviewInfo, LivePointerButton, LiveRequest, LiveWindowAction, LiveWindowInfo,
+    create_sealed_memfd, is_connected_stream_socket, is_named_stream_socket,
+    is_sealed_memfd_within, is_valid_session_id, live_channel_socket_path, normalize_isolation,
+    receive_live_frame, send_frame_with_fd, send_live_event_with_fd, send_live_request_with_fd,
+    validate_capabilities, validate_duration_s,
+};
 #[cfg(debug_assertions)]
 pub use consent::{
     ConsentBar, ConsentLauncher, ConsentWindow, ConsentWindowUpdates, receive_request,

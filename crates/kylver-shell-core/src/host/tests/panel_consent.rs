@@ -334,3 +334,36 @@ fn launcher_consent_requires_the_same_visible_default_launcher_and_output() {
         check_output_replacement(host, client, target);
     });
 }
+
+#[test]
+fn active_modal_preserves_live_session_consent_purpose_and_timeout() {
+    use kylver_services::{ConsentPrompt, ConsentPurpose};
+
+    let active = crate::ActiveModalState::new();
+    let (prompt, mut decision) = ConsentPrompt::with_purpose(
+        "/usr/bin/agent (PID 77)".into(),
+        ConsentPurpose::LiveSession {
+            isolation: "sandboxed".into(),
+            capabilities: vec!["inspect".into(), "window_manage".into()],
+            duration_s: 180,
+        },
+    );
+    let id = prompt.id();
+    assert!(active.open_agent_consent(prompt));
+    assert!(active.is_protected());
+    let (got_id, caller, purpose) = active.agent_consent().expect("live consent");
+    assert_eq!(got_id, id);
+    assert_eq!(caller, "/usr/bin/agent (PID 77)");
+    assert_eq!(purpose.prompt_timeout(), std::time::Duration::from_secs(15));
+    assert!(matches!(
+        purpose,
+        ConsentPurpose::LiveSession {
+            isolation,
+            capabilities,
+            duration_s: 180,
+        } if isolation == "sandboxed" && capabilities == ["inspect", "window_manage"]
+    ));
+    assert!(active.deny_agent_consent());
+    assert_eq!(decision.try_recv(), Ok(false));
+    assert!(!active.is_open());
+}

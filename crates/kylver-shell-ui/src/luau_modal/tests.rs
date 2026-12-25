@@ -1598,3 +1598,75 @@ fn audio_demo_prompt_shows_stop_interval_and_checks_direct_denial() {
     assert_eq!(decision.try_recv(), Ok(false));
     assert!(!active.is_open());
 }
+
+#[test]
+fn agent_consent_live_session_renders_details_denies_by_key_and_requires_explicit_click() {
+    use kylver_services::{ConsentPrompt, ConsentPurpose};
+
+    for (isolation, badge) in [
+        ("sandboxed", "Sandboxed"),
+        ("local-unconfined", "Local (unconfined)"),
+    ] {
+        for key in [Key::Enter, Key::Escape] {
+            let active = ActiveModalState::new();
+            let (prompt, mut decision) = ConsentPrompt::with_purpose(
+                "/usr/bin/agent (PID 4242)".into(),
+                ConsentPurpose::LiveSession {
+                    isolation: isolation.to_owned(),
+                    capabilities: vec!["inspect".into(), "audio.set_muted".into()],
+                    duration_s: 120,
+                },
+            );
+            assert!(active.open_agent_consent(prompt));
+            let mut driver = consent_driver(&active);
+            let copy = consent_text(&driver);
+            for phrase in [
+                "Allow live agent control?",
+                "/usr/bin/agent (PID 4242)",
+                badge,
+                "Inspect windows and desktop state",
+                "Mute or unmute the default audio output",
+                "120s",
+                "Press Super+Escape or click STOP anytime to revoke.",
+                "Deny",
+                "Allow for 120s",
+                "15 seconds",
+            ] {
+                assert!(copy.contains(phrase), "{copy}");
+            }
+            driver.on_keyboard_enter();
+            assert!(driver.on_key(KeyEvent::from(key), true, false, &ShellDispatcher::noop()));
+            driver
+                .step_frame(1. / 60., &ShellDispatcher::noop())
+                .expect("key frame");
+            assert_eq!(decision.try_recv(), Ok(false));
+        }
+    }
+
+    let active = ActiveModalState::new();
+    let (prompt, mut decision) = ConsentPrompt::with_purpose(
+        "/usr/bin/agent (PID 4242)".into(),
+        ConsentPurpose::LiveSession {
+            isolation: "sandboxed".into(),
+            capabilities: vec!["capture".into()],
+            duration_s: 60,
+        },
+    );
+    assert!(active.open_agent_consent(prompt));
+    let mut driver = consent_driver(&active);
+    let button = driver
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|e| e.accessible_name.as_deref() == Some("Allow for 60s") && e.role == "button")
+        .expect("Allow");
+    let [x, y, w, h] = button.visible;
+    let (x, y) = (x + w * 0.5, y + h * 0.5);
+    driver.on_pointer_move(x, y);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+    assert!(decision.try_recv().is_err());
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, true);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+    assert_eq!(decision.try_recv(), Ok(true));
+}
