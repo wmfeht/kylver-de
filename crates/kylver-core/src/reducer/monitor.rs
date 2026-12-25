@@ -85,7 +85,32 @@ pub(crate) fn handle_set_output_monitor_identity(
     {
         restore_bookmarked_windows_to_output(ctx, output);
         sync_linked_workspace_after_reconnect(ctx.state, output);
+        ctx.state.sync_focused_output_cache();
+        reconcile_focus_after_topology_change(ctx);
         ctx.layout_dirty = true;
+    }
+}
+
+fn is_focus_valid_on_key(state: &CompositorState, id: WindowId, key: WorkspaceKey) -> bool {
+    state.is_workspace_key_visible(key)
+        && state
+            .windows
+            .get(&id)
+            .is_some_and(|w| !w.stashed && w.workspace_key() == key)
+}
+
+fn reconcile_focus_after_topology_change(ctx: &mut ReduceCtx<'_, '_>) {
+    if ctx.state.is_locked() || ctx.state.zero_output_limbo {
+        ctx.state.focused = None;
+        return;
+    }
+    let key = ctx.state.focused_workspace_key();
+    let focus_valid = ctx
+        .state
+        .focused
+        .is_some_and(|fid| is_focus_valid_on_key(ctx.state, fid, key));
+    if !focus_valid {
+        ctx.state.focused = focus::resolve_focus_after_loss(ctx.state, key, None);
     }
 }
 
@@ -143,6 +168,7 @@ pub(crate) fn handle_output_added(
     }
 
     ensure_valid_focused_output(ctx, added_id, is_indep);
+    reconcile_focus_after_topology_change(ctx);
 
     if is_indep {
         floating::reconcile_output_floating_rects(ctx.state, added_id, None);
@@ -190,6 +216,7 @@ pub(crate) fn handle_output_updated(ctx: &mut ReduceCtx<'_, '_>, mut spec: Outpu
         sync_linked_workspace_after_reconnect(ctx.state, id);
     }
     ensure_valid_focused_output(ctx, id, now_independent);
+    reconcile_focus_after_topology_change(ctx);
 
     if now_independent {
         reconcile_updated_output_rects(ctx.state, &prev, (new_logical, new_insets));
@@ -232,6 +259,7 @@ pub(crate) fn handle_output_removed(ctx: &mut ReduceCtx<'_, '_>, id: OutputId) {
 
     ctx.state.refresh_monitor_keys();
     ctx.state.sync_focused_output_cache();
+    reconcile_focus_after_topology_change(ctx);
     ctx.layout_dirty = true;
 }
 

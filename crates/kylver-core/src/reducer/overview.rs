@@ -303,6 +303,7 @@ fn close_overview_pull_window(
     if src_key != dest_key {
         workspace_move::move_windows_to_key_internal(ctx, &[win_id], dest_key, None);
     }
+    ctx.state.return_home_bookmarks.remove(&win_id);
     window::promote_window_to_primary_slot(ctx.state, win_id);
     ctx.state.focused = Some(win_id);
     ctx.force_focus_event = true;
