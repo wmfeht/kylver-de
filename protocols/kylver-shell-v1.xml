@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="18">
+  <interface name="kylver_shell_manager_v1" version="19">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -351,6 +351,16 @@
       </description>
       <arg name="output_name" type="string" summary="Wayland output connector name"/>
       <arg name="layout_id" type="string" summary="registered layout plugin identifier"/>
+    </request>
+
+    <request name="retry_resume_window" since="19">
+      <description summary="retry thawing a window whose stash resume failed">
+        Asks the compositor to retry thawing the frozen systemd unit retained
+        for `(window_id_lo, window_id_hi)` and finish its pending resume or
+        close-from-Stash operation.
+      </description>
+      <arg name="window_id_lo" type="uint" summary="low 32 bits of the 64-bit window id"/>
+      <arg name="window_id_hi" type="uint" summary="high 32 bits of the 64-bit window id"/>
     </request>
 
     <event name="state_snapshot">

@@ -351,9 +351,17 @@ impl XdgActivationHandler for KylverState {
             return;
         };
 
-        // Always thaw a frozen stashed window immediately when targeted by `xdg_activation_v1`.
-        if self.stash.thaw_window(id) {
-            self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
+        match self.stash.thaw_window(id) {
+            crate::stash::ThawOutcome::Thawed => {
+                self.clear_stash_resume_failure(id);
+                self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
+            }
+            crate::stash::ThawOutcome::NotFrozen => {}
+            crate::stash::ThawOutcome::Failed { error, .. } => {
+                self.record_stash_resume_failure(id, &error, false);
+                self.mirror_window_suspend_state(id, StashSuspendState::ProcessFrozen);
+                self.push_shell_state_snapshot();
+            }
         }
 
         // Close-triggered `"Save changes?"` rescue: if an overview close request was recently sent

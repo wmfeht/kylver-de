@@ -223,22 +223,13 @@ impl HarnessActionLoop {
 
     fn apply_action(&mut self, action: ShellAction, hub: &ServiceHub, modal: &ModalServices<'_>) {
         use ShellAction::*;
-        match action {
-            SwitchWorkspace(_)
-            | SwitchWorkspaceOnOutput { .. }
-            | CycleLayout
-            | CycleLayoutOnOutput(_)
-            | SetLayout(_)
-            | SetLayoutOnOutput { .. }
-            | FocusWindow(_)
-            | CloseWindow(_)
-            | ToggleFloat(_)
-            | SwitchKeyboardLayout(_)
-            | SetKeyboardLayoutIndex(_) => {
-                if let Some(comp) = &mut self.compositor_state {
-                    compositor::apply(comp, action, hub);
-                }
+        if is_compositor_action(&action) {
+            if let Some(comp) = &mut self.compositor_state {
+                compositor::apply(comp, action, hub);
             }
+            return;
+        }
+        match action {
             ReloadTheme => {
                 let _ = hub.reload_theme();
             }
@@ -296,6 +287,7 @@ impl HarnessActionLoop {
             | SetOutputHdrEnabled { .. }
             | ConfirmOutputHdr { .. }
             | SetHdrAbCompare { .. } => {}
+            _ => unreachable!("compositor actions are handled above"),
         }
     }
 
@@ -345,25 +337,16 @@ impl HarnessActionLoop {
 fn action_to_json(action: &ShellAction) -> Value {
     use ShellAction::*;
     match action {
-        SwitchWorkspace(id) => json!({ "kind": "SwitchWorkspace", "id": id }),
-        SwitchWorkspaceOnOutput {
-            output_name,
-            workspace_id,
-        } => {
-            json!({ "kind": "SwitchWorkspaceOnOutput", "output": output_name, "id": workspace_id })
-        }
-        CycleLayout => json!({ "kind": "CycleLayout" }),
-        CycleLayoutOnOutput(output_name) => {
-            json!({ "kind": "CycleLayoutOnOutput", "output": output_name })
-        }
-        SetLayout(id) => json!({ "kind": "SetLayout", "id": id }),
-        SetLayoutOnOutput {
-            output_name,
-            layout_id,
-        } => json!({ "kind": "SetLayoutOnOutput", "output": output_name, "id": layout_id }),
-        FocusWindow(id) => json!({ "kind": "FocusWindow", "id": id }),
-        CloseWindow(id) => json!({ "kind": "CloseWindow", "id": id }),
-        ToggleFloat(id) => json!({ "kind": "ToggleFloat", "id": id }),
+        SwitchWorkspace(_)
+        | SwitchWorkspaceOnOutput { .. }
+        | CycleLayout
+        | CycleLayoutOnOutput(_)
+        | SetLayout(_)
+        | SetLayoutOnOutput { .. }
+        | FocusWindow(_)
+        | RetryResumeWindow(_)
+        | CloseWindow(_)
+        | ToggleFloat(_) => compositor_action_json(action),
         ReloadTheme => json!({ "kind": "ReloadTheme" }),
         LaunchApp {
             program,
@@ -422,6 +405,52 @@ fn action_to_json(action: &ShellAction) -> Value {
         | SetOutputHdrEnabled { .. }
         | ConfirmOutputHdr { .. }
         | SetHdrAbCompare { .. } => hdr_action_json(action),
+    }
+}
+
+fn is_compositor_action(action: &ShellAction) -> bool {
+    use ShellAction::*;
+    matches!(
+        action,
+        SwitchWorkspace(_)
+            | SwitchWorkspaceOnOutput { .. }
+            | CycleLayout
+            | CycleLayoutOnOutput(_)
+            | SetLayout(_)
+            | SetLayoutOnOutput { .. }
+            | FocusWindow(_)
+            | RetryResumeWindow(_)
+            | CloseWindow(_)
+            | ToggleFloat(_)
+            | SwitchKeyboardLayout(_)
+            | SetKeyboardLayoutIndex(_)
+    )
+}
+
+fn compositor_action_json(action: &ShellAction) -> Value {
+    use ShellAction::*;
+    match action {
+        SwitchWorkspace(id) => json!({ "kind": "SwitchWorkspace", "id": id }),
+        SwitchWorkspaceOnOutput {
+            output_name,
+            workspace_id,
+        } => {
+            json!({ "kind": "SwitchWorkspaceOnOutput", "output": output_name, "id": workspace_id })
+        }
+        CycleLayout => json!({ "kind": "CycleLayout" }),
+        CycleLayoutOnOutput(output_name) => {
+            json!({ "kind": "CycleLayoutOnOutput", "output": output_name })
+        }
+        SetLayout(id) => json!({ "kind": "SetLayout", "id": id }),
+        SetLayoutOnOutput {
+            output_name,
+            layout_id,
+        } => json!({ "kind": "SetLayoutOnOutput", "output": output_name, "id": layout_id }),
+        FocusWindow(id) => json!({ "kind": "FocusWindow", "id": id }),
+        RetryResumeWindow(id) => json!({ "kind": "RetryResumeWindow", "id": id }),
+        CloseWindow(id) => json!({ "kind": "CloseWindow", "id": id }),
+        ToggleFloat(id) => json!({ "kind": "ToggleFloat", "id": id }),
+        _ => unreachable!("only compositor actions are routed here"),
     }
 }
 

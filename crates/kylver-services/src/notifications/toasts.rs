@@ -100,6 +100,12 @@ impl NotificationService {
         })
     }
 
+    pub fn dismiss_by_sync_tag(&self, tag: &str) -> Vec<u32> {
+        self.close_many(NotificationCloseReason::ClosedByCall, |store| {
+            store.dismiss_by_sync_tag(tag)
+        })
+    }
+
     /// Dismisses all active toasts and returns their IDs.
     pub fn dismiss_all(&self) -> Vec<u32> {
         self.close_many(

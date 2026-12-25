@@ -264,6 +264,9 @@ impl HostTransport for MockHostTransport {
     fn cycle_layout(&self) {}
     fn set_layout(&self, _layout_id: &str) {}
     fn focus_window(&self, _window_id: u64) {}
+    fn retry_resume_window(&self, _window_id: u64) -> bool {
+        true
+    }
     fn close_window(&self, _window_id: u64) {}
     fn toggle_float(&self, _window_id: u64) {}
     fn reload_theme(&self) {}

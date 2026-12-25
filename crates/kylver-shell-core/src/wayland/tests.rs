@@ -196,7 +196,8 @@ fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
         (16, 16, true, true, true, true, true, true),
         (17, 17, true, true, true, true, true, true),
         (18, 18, true, true, true, true, true, true),
-        (19, 18, true, true, true, true, true, true),
+        (19, 19, true, true, true, true, true, true),
+        (20, 19, true, true, true, true, true, true),
     ] {
         let mut h = DispatchHarness::new();
         h.global(1, "kylver_shell_manager_v1", advertised_version);
@@ -237,6 +238,12 @@ fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
 }
 
 fn assert_hdr_support(state: &WaylandShellState, advertised_version: u32, expected_v7: bool) {
+    assert_eq!(
+        state.retry_resume_window(42),
+        advertised_version >= 19,
+        "advertised version {advertised_version} should return retry_resume_window={}",
+        advertised_version >= 19
+    );
     assert_eq!(
         state.set_window_hdr(42, "{}"),
         expected_v7,

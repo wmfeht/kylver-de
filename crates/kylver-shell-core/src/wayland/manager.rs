@@ -142,6 +142,18 @@ impl WaylandShellState {
         }
     }
 
+    #[must_use]
+    pub fn retry_resume_window(&self, window_id: u64) -> bool {
+        let (lo, hi) = pack_u64(window_id);
+        self.send_versioned(
+            RequestVersion::Required(19),
+            "retry_resume_window",
+            |manager| {
+                manager.retry_resume_window(lo, hi);
+            },
+        )
+    }
+
     /// Requests the compositor to close window `window_id`.
     pub fn close_window(&self, window_id: u64) {
         if let Some(manager) = &self.manager {

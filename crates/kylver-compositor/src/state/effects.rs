@@ -289,18 +289,25 @@ impl KylverState {
             let _ = x11.set_activated(spec.activated);
             return;
         }
+        let suspended = spec.suspended || self.stash.is_window_frozen(spec.id);
         let insets = crate::ssd_input::configured_window_content_insets(self, spec.id);
         self.send_xdg_configure(spec.id, true, |pending| {
             pending.size = Some(xdg_content_size(spec.size, insets));
             let states = &mut pending.states;
             set_xdg_state_flag(states, xdg_toplevel::State::Activated, spec.activated);
-            set_xdg_state_flag(states, xdg_toplevel::State::Suspended, spec.suspended);
+            set_xdg_state_flag(states, xdg_toplevel::State::Suspended, suspended);
             set_xdg_modes(states, spec.tiled, spec.maximized, spec.fullscreen);
         });
     }
 
     fn execute_resume_stashed_window(&mut self, id: WindowId, defer_resume_configure: bool) {
-        let _ = self.stash.resume_window(id);
+        if let crate::stash::ThawOutcome::Failed { error, .. } = self.stash.resume_window(id) {
+            self.record_stash_resume_failure(id, &error, false);
+            self.mirror_window_suspend_state(id, StashSuspendState::ProcessFrozen);
+            self.push_shell_state_snapshot();
+            return;
+        }
+        let _ = self.clear_stash_resume_failure(id);
         if let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) {
             let was_suspended = toplevel.with_pending_state(|pending| {
                 let had = pending.states.contains(xdg_toplevel::State::Suspended);
@@ -311,14 +318,7 @@ impl KylverState {
                 toplevel.send_configure();
             }
         }
-        let _ = kylver_core::reduce_with_layout(
-            &mut self.core,
-            Action::WindowSuspendStateChanged {
-                id,
-                state: StashSuspendState::Active,
-            },
-            None,
-        );
+        self.mirror_window_suspend_state(id, StashSuspendState::Active);
     }
 
     fn execute_launch_desktop_app_fallback(
@@ -448,16 +448,10 @@ impl KylverState {
 
     fn execute_close_window_effect(&mut self, id: WindowId) {
         self.record_overview_close_request(id, Instant::now());
-        self.wake_stashed_toplevel_before_close(id);
-        let Some(window) = self.windows.get(&id) else {
+        if !self.wake_stashed_toplevel_before_close(id) {
             return;
-        };
-        match window {
-            ManagedWindow::Wayland(toplevel) => toplevel.send_close(),
-            ManagedWindow::X11(x11) => {
-                let _ = x11.close();
-            }
         }
+        self.send_window_close_now(id);
     }
 
     fn execute_apply_dpms(&mut self, powered: bool) {

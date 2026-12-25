@@ -146,7 +146,8 @@ pub use notifications::{
     ActiveToast, IncomingNotification, InvokeTarget, NotificationAction, NotificationAnchor,
     NotificationCloseReason, NotificationPaths, NotificationRecord, NotificationRule,
     NotificationService, NotificationSnapshot, NotificationUrgency, NotificationsConfig,
-    NotifyOutcome,
+    NotifyOutcome, STASH_RESUME_RETRY_ACTION_PREFIX, STASH_RESUME_SYNC_TAG_PREFIX,
+    parse_stash_resume_retry_action_key, stash_resume_retry_action_key, stash_resume_sync_tag,
 };
 pub use pam::{
     ACCOUNTS_SERVICE_ICONS_DIR, DEFAULT_PAM_DIR, DEFAULT_PAM_SERVICE, FALLBACK_PAM_SERVICE,

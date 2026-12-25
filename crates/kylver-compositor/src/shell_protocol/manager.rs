@@ -135,9 +135,134 @@ fn toggle_float(state: &mut KylverState, id: WindowId) {
     }
 }
 
+fn handle_hdr_command(state: &mut KylverState, request: kylver_shell_manager_v1::Request) {
+    use kylver_shell_manager_v1::Request::*;
+    match request {
+        SetWindowHdr {
+            window_id_lo,
+            window_id_hi,
+            patch_json,
+        } => hdr::set_window_hdr(state, (window_id_lo, window_id_hi), &patch_json),
+        SaveWindowHdr {
+            window_id_lo,
+            window_id_hi,
+            scope,
+            label,
+            output_scoped,
+        } => hdr::save_window_hdr(
+            state,
+            (window_id_lo, window_id_hi),
+            &scope,
+            &label,
+            output_scoped != 0,
+        ),
+        ResetWindowHdr {
+            window_id_lo,
+            window_id_hi,
+            delete_saved,
+        } => hdr::reset_window_hdr(state, (window_id_lo, window_id_hi), delete_saved != 0),
+        SetOutputHdr {
+            output_name,
+            patch_json,
+        } => hdr::set_output_hdr(state, &output_name, &patch_json),
+        SetOutputHdrFd {
+            output_name,
+            memfd,
+            byte_size,
+        } => hdr::set_output_hdr_fd(state, &output_name, memfd, byte_size),
+        SetOutputHdrEnabled {
+            output_name,
+            enabled,
+        } => hdr::set_output_hdr_enabled(state, &output_name, enabled != 0),
+        ConfirmOutputHdr { output_name, keep } => {
+            hdr::confirm_output_hdr(state, &output_name, keep != 0)
+        }
+        SetHdrAbCompare {
+            window_id_lo,
+            window_id_hi,
+            bypass,
+        } => hdr::set_hdr_ab_compare(state, (window_id_lo, window_id_hi), bypass != 0),
+        _ => {}
+    }
+}
+
 fn handle_command(
     state: &mut KylverState,
     client: &Client,
+    request: kylver_shell_manager_v1::Request,
+) {
+    use kylver_shell_manager_v1::Request::*;
+    match request {
+        SwitchWorkspace { .. }
+        | SwitchWorkspaceOnOutput { .. }
+        | CycleLayout
+        | CycleLayoutOnOutput { .. }
+        | SetLayout { .. }
+        | SetLayoutOnOutput { .. } => handle_workspace_layout_command(state, request),
+        FocusWindow {
+            window_id_lo,
+            window_id_hi,
+        } => {
+            let _ = state.focus_window(WindowId(unpack_u64(window_id_lo, window_id_hi)));
+        }
+        RetryResumeWindow {
+            window_id_lo,
+            window_id_hi,
+        } => {
+            let _ = state.retry_stash_resume(WindowId(unpack_u64(window_id_lo, window_id_hi)));
+        }
+        CloseWindow {
+            window_id_lo,
+            window_id_hi,
+        } => {
+            let _ = state.close_window(WindowId(unpack_u64(window_id_lo, window_id_hi)));
+        }
+        ToggleFloat {
+            window_id_lo,
+            window_id_hi,
+        } => toggle_float(state, WindowId(unpack_u64(window_id_lo, window_id_hi))),
+        ReloadTheme => {
+            let _ = state.reload_theme();
+        }
+        ShellReply {
+            seq,
+            ok,
+            json_payload,
+        } => state.shell.record_shell_reply(seq, ok != 0, json_payload),
+        ShellReplyFd {
+            seq,
+            ok,
+            memfd,
+            byte_size,
+        } => {
+            let payload = payloads::read_reply(seq, memfd, byte_size);
+            payloads::shell_reply(&mut state.shell, seq, ok, payload);
+        }
+        CaptureRequest { action, args_json } => {
+            state.execute_capture_wire_request(&action, &args_json);
+        }
+        QuitSession => session::quit(state, client),
+        SetNightLight {
+            enabled,
+            temperature_k,
+            mode,
+        } => session::night_light(state, client, (enabled, temperature_k), &mode),
+        SetDpms { mode, output_name } => session::dpms(state, client, mode, &output_name),
+        RequestLock => session::lock(state, client),
+        SwitchKeyboardLayout { delta } => session::cycle_layout(state, client, delta),
+        SetKeyboardLayoutIndex { index } => session::set_layout_index(state, client, index),
+        SyncAppCatalogFd { memfd, byte_size } => {
+            payloads::sync_catalog(state, client, memfd, byte_size)
+        }
+        SyncActivitySnapshot { json_payload } => {
+            payloads::sync_activity(state, client, &json_payload)
+        }
+        other => handle_hdr_command(state, other),
+    }
+}
+
+fn handle_workspace_layout_command(
+    state: &mut KylverState,
     request: kylver_shell_manager_v1::Request,
 ) {
     use kylver_shell_manager_v1::Request::*;
@@ -188,102 +313,6 @@ fn handle_command(
                 }
             }
         }
-        FocusWindow {
-            window_id_lo,
-            window_id_hi,
-        } => {
-            let _ = state.focus_window(WindowId(unpack_u64(window_id_lo, window_id_hi)));
-        }
-        CloseWindow {
-            window_id_lo,
-            window_id_hi,
-        } => {
-            let _ = state.close_window(WindowId(unpack_u64(window_id_lo, window_id_hi)));
-        }
-        ToggleFloat {
-            window_id_lo,
-            window_id_hi,
-        } => toggle_float(state, WindowId(unpack_u64(window_id_lo, window_id_hi))),
-        ReloadTheme => {
-            let _ = state.reload_theme();
-        }
-        ShellReply {
-            seq,
-            ok,
-            json_payload,
-        } => state.shell.record_shell_reply(seq, ok != 0, json_payload),
-        ShellReplyFd {
-            seq,
-            ok,
-            memfd,
-            byte_size,
-        } => {
-            let payload = payloads::read_reply(seq, memfd, byte_size);
-            payloads::shell_reply(&mut state.shell, seq, ok, payload);
-        }
-        CaptureRequest { action, args_json } => {
-            state.execute_capture_wire_request(&action, &args_json);
-        }
-        QuitSession => session::quit(state, client),
-        SetNightLight {
-            enabled,
-            temperature_k,
-            mode,
-        } => session::night_light(state, client, (enabled, temperature_k), &mode),
-        SetDpms { mode, output_name } => session::dpms(state, client, mode, &output_name),
-        RequestLock => session::lock(state, client),
-        SwitchKeyboardLayout { delta } => session::cycle_layout(state, client, delta),
-        SetKeyboardLayoutIndex { index } => session::set_layout_index(state, client, index),
-        SyncAppCatalogFd { memfd, byte_size } => {
-            payloads::sync_catalog(state, client, memfd, byte_size)
-        }
-        SyncActivitySnapshot { json_payload } => {
-            payloads::sync_activity(state, client, &json_payload)
-        }
-        SetWindowHdr {
-            window_id_lo,
-            window_id_hi,
-            patch_json,
-        } => hdr::set_window_hdr(state, (window_id_lo, window_id_hi), &patch_json),
-        SaveWindowHdr {
-            window_id_lo,
-            window_id_hi,
-            scope,
-            label,
-            output_scoped,
-        } => hdr::save_window_hdr(
-            state,
-            (window_id_lo, window_id_hi),
-            &scope,
-            &label,
-            output_scoped != 0,
-        ),
-        ResetWindowHdr {
-            window_id_lo,
-            window_id_hi,
-            delete_saved,
-        } => hdr::reset_window_hdr(state, (window_id_lo, window_id_hi), delete_saved != 0),
-        SetOutputHdr {
-            output_name,
-            patch_json,
-        } => hdr::set_output_hdr(state, &output_name, &patch_json),
-        SetOutputHdrFd {
-            output_name,
-            memfd,
-            byte_size,
-        } => hdr::set_output_hdr_fd(state, &output_name, memfd, byte_size),
-        SetOutputHdrEnabled {
-            output_name,
-            enabled,
-        } => hdr::set_output_hdr_enabled(state, &output_name, enabled != 0),
-        ConfirmOutputHdr { output_name, keep } => {
-            hdr::confirm_output_hdr(state, &output_name, keep != 0)
-        }
-        SetHdrAbCompare {
-            window_id_lo,
-            window_id_hi,
-            bypass,
-        } => hdr::set_hdr_ab_compare(state, (window_id_lo, window_id_hi), bypass != 0),
         _ => {}
     }
 }

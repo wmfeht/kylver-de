@@ -110,10 +110,12 @@ type ConfigureEvent = ((i32, i32), Vec<u32>);
 struct DesktopProtoClient {
     globals: HashMap<String, (u32, u32)>,
     configure_count: usize,
+    close_count: usize,
     last_size: (i32, i32),
     last_states: Vec<u32>,
     configure_history: Vec<ConfigureEvent>,
     toplevel_configure_history: HashMap<u32, Vec<ConfigureEvent>>,
+    shell_commands: Vec<(u32, String, String, String)>,
     tokens: Vec<String>,
     frames: commits_and_frames::FrameEvents,
 }
@@ -159,27 +161,32 @@ impl DesktopProtoClient {
         event: client_toplevel::Event,
         (): &(),
     ) {
-        if let client_toplevel::Event::Configure {
-            width,
-            height,
-            states,
-        } = event
-        {
-            self.last_size = (width, height);
-            let parsed_states: Vec<u32> = states
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(u32::from_ne_bytes)
-                .collect();
-            self.configure_history
-                .push(((width, height), parsed_states.clone()));
-            self.toplevel_configure_history
-                .entry(toplevel.id().protocol_id())
-                .or_default()
-                .push(((width, height), parsed_states.clone()));
-            self.last_states = parsed_states;
+        match event {
+            client_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                self.last_size = (width, height);
+                let parsed_states: Vec<u32> = states
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
+                    .collect();
+                self.configure_history
+                    .push(((width, height), parsed_states.clone()));
+                self.toplevel_configure_history
+                    .entry(toplevel.id().protocol_id())
+                    .or_default()
+                    .push(((width, height), parsed_states.clone()));
+                self.last_states = parsed_states;
+            }
+            client_toplevel::Event::Close => {
+                self.close_count += 1;
+            }
+            _ => {}
         }
     }
 

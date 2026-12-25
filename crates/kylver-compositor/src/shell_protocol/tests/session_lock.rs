@@ -270,8 +270,8 @@ fn manager_v4_set_dpms_request_lock_and_version_gated_broadcasts() {
     };
     session.pump(None);
 
-    assert_eq!(session.v3.client.advertised_version, Some(18));
-    assert_eq!(session.v4.client.advertised_version, Some(18));
+    assert_eq!(session.v3.client.advertised_version, Some(19));
+    assert_eq!(session.v4.client.advertised_version, Some(19));
     let v4_mgr = session.v4.client.manager.clone().expect("v4 manager bound");
 
     check_dpms_and_request_lock(&mut session, &v4_mgr);

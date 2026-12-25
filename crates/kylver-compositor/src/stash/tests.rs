@@ -10,6 +10,8 @@ use super::*;
 struct MockFreezerLog {
     frozen: Vec<String>,
     thawed: Vec<String>,
+    thaw_attempts: Vec<String>,
+    fail_next_thaws: usize,
     active_frozen: HashSet<String>,
     unit_by_pid: HashMap<u32, String>,
     resolve_calls: usize,
@@ -56,6 +58,11 @@ impl UnitFreezer for MockUnitFreezer {
 
     fn thaw_unit(&mut self, unit: &str) -> Result<(), String> {
         let mut guard = self.log.lock().expect("log lock");
+        guard.thaw_attempts.push(unit.to_owned());
+        if guard.fail_next_thaws > 0 {
+            guard.fail_next_thaws -= 1;
+            return Err("systemd manager busy".to_owned());
+        }
         guard.thawed.push(unit.to_owned());
         guard.active_frozen.remove(unit);
         Ok(())
@@ -162,7 +169,8 @@ fn full_lifecycle_stash_grace_freeze_and_immediate_thaw_on_resume_and_drop() {
     assert_firefox_frozen(&mgr, t0, transitions, &log);
 
     // 4. Resume immediately calls ThawUnit.
-    assert!(mgr.resume_window(WindowId(1)));
+    assert_eq!(mgr.resume_window(WindowId(1)), ThawOutcome::Thawed);
+    assert_eq!(mgr.resume_window(WindowId(1)), ThawOutcome::NotFrozen);
     assert!(!mgr.is_window_frozen(WindowId(1)));
     assert_eq!(
         log.lock().expect("lock").thawed,
@@ -291,8 +299,9 @@ fn multi_window_scope_holds_at_wayland_suspended_and_second_window_thaws_frozen_
         vec![(WindowId(2), StashSuspendState::ProcessFrozen)]
     );
 
-    let downgraded = mgr.thaw_unit_if_frozen("app-code-1002.scope");
-    assert_eq!(downgraded, vec![WindowId(2)]);
+    let unit_res = mgr.thaw_unit_if_frozen("app-code-1002.scope");
+    assert_eq!(unit_res.outcome, ThawOutcome::Thawed);
+    assert_eq!(unit_res.downgraded, vec![WindowId(2)]);
     assert_eq!(
         mgr.window_state(WindowId(2)),
         Some(StashSuspendState::WaylandSuspended)
@@ -558,4 +567,145 @@ fn keep_active_exemptions_and_dynamic_activity_transitions_toggle_cleanly() {
         vec![(WindowId(4), StashSuspendState::ProcessFrozen)]
     );
     assert_eq!(log.lock().expect("lock").frozen.len(), 2);
+}
+
+#[test]
+fn failed_thaw_retains_unit_for_retry_and_drop_cleanup() {
+    let (freezer, log) = MockUnitFreezer::new();
+    let mut mgr = StashSuspendManager::new(StashConfig::default(), Box::new(freezer));
+    mgr.on_activity_snapshot(ActivitySnapshot::default());
+    let t0 = Instant::now();
+    let ctx = base_wayland_ctx(1, "firefox", 1001, "app-firefox-1001.scope");
+
+    assert_eq!(mgr.resume_window(WindowId(99)), ThawOutcome::NotFrozen);
+    assert_eq!(mgr.thaw_window(WindowId(99)), ThawOutcome::NotFrozen);
+    assert_eq!(
+        mgr.thaw_unit_if_frozen("app-firefox-1001.scope"),
+        UnitThawResult {
+            downgraded: Vec::new(),
+            outcome: ThawOutcome::NotFrozen,
+        }
+    );
+
+    let _ = mgr.evaluate_window(&ctx, t0);
+    let _ = mgr.tick(t0 + Duration::from_millis(250), std::slice::from_ref(&ctx));
+    assert!(mgr.is_window_frozen(WindowId(1)));
+
+    // Fail once on resume: unit & tracked entry stay retained, then retry succeeds.
+    log.lock().expect("lock").fail_next_thaws = 1;
+    let first = mgr.resume_window(WindowId(1));
+    assert_eq!(
+        first,
+        ThawOutcome::Failed {
+            unit: "app-firefox-1001.scope".to_owned(),
+            error: "systemd manager busy".to_owned(),
+        }
+    );
+    assert_eq!(mgr.frozen_units().len(), 1);
+    assert!(mgr.frozen_units().contains("app-firefox-1001.scope"));
+    let retained_state = (
+        mgr.window_state(WindowId(1)),
+        mgr.is_window_frozen(WindowId(1)),
+    );
+    assert_eq!(
+        retained_state,
+        (Some(StashSuspendState::ProcessFrozen), true)
+    );
+
+    assert_eq!(mgr.resume_window(WindowId(1)), ThawOutcome::Thawed);
+    assert!(mgr.frozen_units().is_empty());
+    let attempts = log.lock().expect("lock").thaw_attempts.clone();
+    assert_eq!(
+        (mgr.window_state(WindowId(1)), attempts),
+        (
+            None,
+            vec![
+                "app-firefox-1001.scope".to_owned(),
+                "app-firefox-1001.scope".to_owned(),
+            ]
+        )
+    );
+}
+
+#[test]
+fn drop_and_exempt_eval_retry_outstanding_failed_thaw() {
+    let (freezer, log) = MockUnitFreezer::new();
+    let mut mgr = StashSuspendManager::new(StashConfig::default(), Box::new(freezer));
+    mgr.on_activity_snapshot(ActivitySnapshot::default());
+    let t0 = Instant::now();
+    let ctx2 = base_wayland_ctx(2, "gimp", 2002, "app-gimp-2002.scope");
+    let _ = mgr.evaluate_window(&ctx2, t0);
+    let _ = mgr.tick(t0 + Duration::from_millis(300), std::slice::from_ref(&ctx2));
+    log.lock().expect("lock").fail_next_thaws = 1;
+    assert!(mgr.thaw_window(WindowId(2)).is_failed());
+    let retained_gimp = (
+        mgr.window_state(WindowId(2)),
+        mgr.frozen_units().len(),
+        mgr.frozen_units().contains("app-gimp-2002.scope"),
+    );
+    assert_eq!(
+        retained_gimp,
+        (Some(StashSuspendState::ProcessFrozen), 1, true)
+    );
+
+    // Evaluation attempting exemption must also retain ProcessFrozen while thaw fails.
+    log.lock().expect("lock").fail_next_thaws = 1;
+    let mut exempt_ctx = ctx2;
+    exempt_ctx.has_idle_inhibitor = true;
+    let decision = mgr.evaluate_window(&exempt_ctx, t0 + Duration::from_millis(400));
+    let exempt_result = (
+        decision.state,
+        decision.set_wayland_suspended,
+        mgr.frozen_units().contains("app-gimp-2002.scope"),
+    );
+    assert_eq!(
+        exempt_result,
+        (StashSuspendState::ProcessFrozen, true, true)
+    );
+
+    // Drop makes another thaw attempt for the outstanding retained unit and succeeds.
+    drop(mgr);
+    let guard = log.lock().expect("lock");
+    let gimp_attempts = guard
+        .thaw_attempts
+        .iter()
+        .filter(|u| u.as_str() == "app-gimp-2002.scope")
+        .count();
+    assert_eq!(gimp_attempts, 3);
+    assert!(guard.active_frozen.is_empty());
+}
+
+#[test]
+fn thaw_unit_if_frozen_and_set_freezer_retain_failed_units() {
+    let (freezer, log) = MockUnitFreezer::new();
+    let mut mgr = StashSuspendManager::new(StashConfig::default(), Box::new(freezer));
+    mgr.on_activity_snapshot(ActivitySnapshot::default());
+    let t0 = Instant::now();
+    let ctx = base_wayland_ctx(1, "code", 1002, "app-code-1002.scope");
+    let _ = mgr.evaluate_window(&ctx, t0);
+    let _ = mgr.tick(t0 + Duration::from_millis(300), &[ctx]);
+
+    log.lock().expect("lock").fail_next_thaws = 1;
+    let res = mgr.thaw_unit_if_frozen("app-code-1002.scope");
+    let failed_snapshot = (
+        res.outcome.is_failed(),
+        res.downgraded.is_empty(),
+        mgr.window_state(WindowId(1)),
+        mgr.frozen_units().len(),
+    );
+    assert_eq!(
+        failed_snapshot,
+        (true, true, Some(StashSuspendState::ProcessFrozen), 1)
+    );
+
+    // Swapping freezer backend while thaw fails retains the unit on the new backend.
+    let (replacement, replacement_log) = MockUnitFreezer::new();
+    log.lock().expect("lock").fail_next_thaws = 1;
+    mgr.set_freezer(Box::new(replacement));
+    assert!(mgr.frozen_units().contains("app-code-1002.scope"));
+    drop(mgr);
+    assert_eq!(
+        replacement_log.lock().expect("lock").thawed,
+        vec!["app-code-1002.scope".to_owned()]
+    );
 }

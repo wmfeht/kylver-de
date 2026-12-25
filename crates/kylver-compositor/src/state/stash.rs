@@ -15,7 +15,7 @@ use smithay::reexports::{
 };
 
 use crate::{
-    stash::{StashEvalDecision, StashWindowContext, open_pidfd},
+    stash::{StashEvalDecision, StashWindowContext, ThawOutcome, open_pidfd},
     syncobj::surface_has_unsignaled_acquire_point,
     xwayland::ManagedWindow,
 };
@@ -148,8 +148,16 @@ impl KylverState {
             })
             .collect();
         for win_id in matching_ids {
-            if self.stash.thaw_window(win_id) {
-                self.mirror_window_suspend_state(win_id, StashSuspendState::WaylandSuspended);
+            match self.stash.thaw_window(win_id) {
+                ThawOutcome::Thawed => {
+                    self.clear_stash_resume_failure(win_id);
+                    self.mirror_window_suspend_state(win_id, StashSuspendState::WaylandSuspended);
+                }
+                ThawOutcome::NotFrozen => {}
+                ThawOutcome::Failed { error, .. } => {
+                    self.record_stash_resume_failure(win_id, &error, false);
+                    self.mirror_window_suspend_state(win_id, StashSuspendState::ProcessFrozen);
+                }
             }
         }
     }
@@ -436,16 +444,38 @@ impl KylverState {
         true
     }
 
-    /// Synchronously thaws any frozen systemd unit and clears `xdg_toplevel::State::Suspended`
-    /// before closing a stashed Wayland toplevel so the client wakes promptly to process
-    /// `xdg_toplevel::close` (e.g. `"Save changes?"` dialogs).
-    pub(super) fn wake_stashed_toplevel_before_close(&mut self, id: WindowId) {
-        if !self.core.is_window_stashed(id) {
-            return;
+    pub(super) fn wake_stashed_toplevel_before_close(&mut self, id: WindowId) -> bool {
+        let is_stashed = self.core.is_window_stashed(id);
+        if !is_stashed && !self.stash.is_window_frozen(id) {
+            return true;
         }
-        if self.stash.thaw_window(id) {
-            self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
+        match self.stash.thaw_window(id) {
+            ThawOutcome::Thawed => {
+                let _ = self.clear_stash_resume_failure(id);
+                let next = if is_stashed {
+                    StashSuspendState::WaylandSuspended
+                } else {
+                    StashSuspendState::Active
+                };
+                self.mirror_window_suspend_state(id, next);
+                self.wake_toplevel_for_close(id);
+                true
+            }
+            ThawOutcome::NotFrozen => {
+                let _ = self.clear_stash_resume_failure(id);
+                self.wake_toplevel_for_close(id);
+                true
+            }
+            ThawOutcome::Failed { error, .. } => {
+                self.record_stash_resume_failure(id, &error, true);
+                self.mirror_window_suspend_state(id, StashSuspendState::ProcessFrozen);
+                self.push_shell_state_snapshot();
+                false
+            }
         }
+    }
+
+    fn wake_toplevel_for_close(&self, id: WindowId) {
         match self.windows.get(&id) {
             Some(ManagedWindow::Wayland(_)) => {
                 unset_wayland_suspended_if_set(self.windows.get(&id));
@@ -455,5 +485,101 @@ impl KylverState {
             }
             Some(ManagedWindow::X11(_)) | None => {}
         }
+    }
+
+    pub(super) fn send_window_close_now(&self, id: WindowId) {
+        match self.windows.get(&id) {
+            Some(ManagedWindow::Wayland(toplevel)) => toplevel.send_close(),
+            Some(ManagedWindow::X11(x11)) => {
+                let _ = x11.close();
+            }
+            None => {}
+        }
+    }
+
+    fn window_resume_label(&self, id: WindowId) -> String {
+        let Some(win) = self.core.window(id) else {
+            return "window".to_owned();
+        };
+        let app_id = win.app_id.trim();
+        if !app_id.is_empty() {
+            return app_id.to_owned();
+        }
+        let title = win.title.trim();
+        if !title.is_empty() {
+            return title.to_owned();
+        }
+        "window".to_owned()
+    }
+
+    pub(super) fn record_stash_resume_failure(
+        &mut self,
+        id: WindowId,
+        error: &str,
+        close_after_thaw: bool,
+    ) {
+        self.pending_stash_resumes.insert(id, close_after_thaw);
+        if self.shell.is_connected() {
+            let label = self.window_resume_label(id);
+            let args_json = serde_json::json!([id.0.to_string(), label, error]).to_string();
+            self.shell
+                .send_hardware_command("notifications", "stash-resume-failed", &args_json);
+        }
+    }
+
+    pub(crate) fn clear_stash_resume_failure(&mut self, id: WindowId) -> bool {
+        let Some(close_after_thaw) = self.pending_stash_resumes.remove(&id) else {
+            return false;
+        };
+        if self.shell.is_connected() {
+            let args_json = serde_json::json!([id.0.to_string()]).to_string();
+            self.shell
+                .send_hardware_command("notifications", "stash-resume-cleared", &args_json);
+        }
+        close_after_thaw
+    }
+
+    pub fn retry_stash_resume(&mut self, id: WindowId) -> ThawOutcome {
+        if self.core.window(id).is_none() {
+            let _ = self.clear_stash_resume_failure(id);
+            return self.stash.resume_window(id);
+        }
+        let is_stashed = self.core.is_window_stashed(id);
+        let outcome = if is_stashed {
+            self.stash.thaw_window(id)
+        } else {
+            self.stash.resume_window(id)
+        };
+        match &outcome {
+            ThawOutcome::Thawed | ThawOutcome::NotFrozen => {
+                let close_after_thaw = self.clear_stash_resume_failure(id);
+                if is_stashed {
+                    if outcome.was_thawed() {
+                        self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
+                    }
+                    if close_after_thaw {
+                        self.wake_toplevel_for_close(id);
+                        self.send_window_close_now(id);
+                    }
+                } else {
+                    unset_wayland_suspended_if_set(self.windows.get(&id));
+                    self.mirror_window_suspend_state(id, StashSuspendState::Active);
+                    if close_after_thaw {
+                        self.send_window_close_now(id);
+                    }
+                }
+            }
+            ThawOutcome::Failed { error, .. } => {
+                let close_after_thaw = self
+                    .pending_stash_resumes
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(false);
+                self.record_stash_resume_failure(id, error, close_after_thaw);
+                self.mirror_window_suspend_state(id, StashSuspendState::ProcessFrozen);
+            }
+        }
+        self.push_shell_state_snapshot();
+        outcome
     }
 }
