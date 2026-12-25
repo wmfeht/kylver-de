@@ -109,19 +109,17 @@ exit 1"#,
     )
 }
 
-fn check(token: &str, broker_owner: &str, capability: &str) -> TicketCheck<'static> {
+fn check<'a>(token: &'a str, broker_owner: &'a str, capability: &'a str) -> TicketCheck<'a> {
     TicketCheck {
-        token: Box::leak(token.to_owned().into_boxed_str()),
-        broker_owner: Box::leak(broker_owner.to_owned().into_boxed_str()),
-        capability: Box::leak(capability.to_owned().into_boxed_str()),
+        token,
+        broker_owner,
+        capability,
     }
 }
 
 fn ticket_with_deadline(service: &AgentConsentService, deadline: Instant) -> (String, UnixStream) {
     let (pending, peer) = pending_session("test");
-    let epoch = service
-        .revocations
-        .load(std::sync::atomic::Ordering::Acquire);
+    let epoch = service.revocations.load(Ordering::Acquire);
     let ticket = LiveTicket {
         prompt_id: 1,
         broker_owner: pending.broker_owner,
@@ -132,7 +130,12 @@ fn ticket_with_deadline(service: &AgentConsentService, deadline: Instant) -> (St
         revocation_epoch: epoch,
         caller: pending.caller,
     };
-    (service.live_tickets.issue(ticket).expect("issue"), peer)
+    let token = service
+        .live_tickets
+        .issue(ticket, &service.revocations)
+        .expect("issue")
+        .expect("current");
+    (token, peer)
 }
 
 async fn issue_token(service: &AgentConsentService, caps: &[&str]) -> (String, UnixStream) {
@@ -199,10 +202,23 @@ fn issues_high_entropy_tickets_and_enforces_owner_capability_and_revoke() {
 #[test]
 fn enforces_ticket_expiry_and_lock_revocation() {
     let (hub, service) = fixture(approve);
-    let (expired, _p1) = ticket_with_deadline(&service, Instant::now() - Duration::from_secs(1));
+    let (expired_pending, _p0) = pending_session("expired");
+    let expired_ticket = LiveTicket {
+        prompt_id: 1,
+        broker_owner: expired_pending.broker_owner,
+        caller_pid: expired_pending.caller.client.raw_pid(),
+        capabilities: [CAP_AUDIO_INSPECT.to_owned()].into_iter().collect(),
+        deadline: Instant::now() - Duration::from_secs(1),
+        revoked: false,
+        revocation_epoch: service.revocations.load(Ordering::Acquire),
+        caller: expired_pending.caller,
+    };
     assert_eq!(
-        service.check_live_ticket(&check(&expired, OWNER, CAP_AUDIO_INSPECT)),
-        Err(ERR_REVOKED)
+        service
+            .live_tickets
+            .issue(expired_ticket, &service.revocations)
+            .expect("issue"),
+        None
     );
 
     let (active, _p2) = ticket_with_deadline(&service, Instant::now() + Duration::from_secs(60));
@@ -213,13 +229,36 @@ fn enforces_ticket_expiry_and_lock_revocation() {
     let mut snap = hub.snapshot().compositor.raw().clone();
     snap.locked = true;
     hub.update_compositor_snapshot(snap);
-    service
-        .revocations
-        .fetch_add(1, std::sync::atomic::Ordering::Release);
+    service.revocations.fetch_add(1, Ordering::Release);
     service.live_tickets.revoke_all();
     assert_eq!(
         service.check_live_ticket(&check(&active, OWNER, CAP_AUDIO_INSPECT)),
         Err(ERR_REVOKED)
+    );
+}
+
+#[test]
+fn rejects_ticket_issued_after_revocation_epoch_advances() {
+    let (_hub, service) = fixture(approve);
+    let (pending, _peer) = pending_session("race");
+    let stale_epoch = service.revocations.load(Ordering::Acquire);
+    service.revocations.fetch_add(1, Ordering::Release);
+    let ticket = LiveTicket {
+        prompt_id: 9,
+        broker_owner: pending.broker_owner,
+        caller_pid: pending.caller.client.raw_pid(),
+        capabilities: [CAP_AUDIO_INSPECT.to_owned()].into_iter().collect(),
+        deadline: Instant::now() + Duration::from_secs(60),
+        revoked: false,
+        revocation_epoch: stale_epoch,
+        caller: pending.caller,
+    };
+    assert_eq!(
+        service
+            .live_tickets
+            .issue(ticket, &service.revocations)
+            .expect("issue"),
+        None
     );
 }
 
@@ -264,6 +303,19 @@ fn audio_set_muted_preserves_volume_is_idempotent_and_rejects_stale_device() {
                 .set_default_audio_muted_inner(OWNER, &args, &pw)
                 .await,
             (true, false, 50, String::new())
+        );
+
+        let not_default = MuteAudioArgs {
+            ticket: token.clone(),
+            device_id: "7:alsa_speaker".into(),
+            muted: false,
+            still_default: false,
+        };
+        assert_eq!(
+            service
+                .set_default_audio_muted_inner(OWNER, &not_default, &pw)
+                .await,
+            (false, false, 0, ERR_STALE.into())
         );
 
         write_fake_sink(

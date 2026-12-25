@@ -107,6 +107,9 @@ fn validates_capabilities_duration_isolation_and_session_id() {
 
     assert!(is_valid_session_id("live-session_01.ok"));
     assert!(!is_valid_session_id(""));
+    assert!(!is_valid_session_id("."));
+    assert!(!is_valid_session_id(".."));
+    assert!(!is_valid_session_id(".hidden"));
     assert!(!is_valid_session_id("bad/id"));
     assert!(!is_valid_session_id(&"a".repeat(129)));
 }
@@ -400,28 +403,36 @@ fn memfd_checks_reject_oversized_and_unsealed_descriptors() {
 
 #[test]
 fn receive_live_frame_rejects_duplicate_and_unexpected_ancillary_data() {
-    let (tx, rx) = UnixStream::pair().expect("pair");
-    let (_caller, accepted) = named_client_pair();
-    let fds = [accepted.as_fd(), accepted.as_fd()];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
-    sendmsg(
-        &tx,
-        &[IoSlice::new(b"x")],
-        &mut control,
-        SendFlags::DONTWAIT,
-    )
-    .expect("send");
-    let mut buf = [0; 64];
-    assert_eq!(
-        receive_live_frame(&rx, &mut buf).expect_err("dup").kind(),
-        ErrorKind::InvalidData
-    );
+    for count in [2, 4] {
+        let (tx, rx) = UnixStream::pair().expect("pair");
+        let (mut caller, accepted) = named_client_pair();
+        let fds = vec![accepted.as_fd(); count];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+        sendmsg(
+            &tx,
+            &[IoSlice::new(b"x")],
+            &mut control,
+            SendFlags::DONTWAIT,
+        )
+        .expect("send");
+        drop(accepted);
+        let mut buf = [0; 64];
+        assert_eq!(
+            receive_live_frame(&rx, &mut buf)
+                .expect_err("extra fds")
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        caller.set_nonblocking(true).expect("nonblocking");
+        assert_eq!(caller.read(&mut [0]).expect("all copies closed"), 0);
+    }
 
+    let (mut tx, rx) = UnixStream::pair().expect("pair");
     sockopt::set_socket_passcred(&rx, true).expect("passcred");
-    let mut tx = tx;
     tx.write_all(b"x").expect("write");
+    let mut buf = [0; 64];
     assert_eq!(
         receive_live_frame(&rx, &mut buf).expect_err("creds").kind(),
         ErrorKind::InvalidData

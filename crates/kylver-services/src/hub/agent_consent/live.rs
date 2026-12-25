@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kylver_protocol::ipc::broker::live::{
@@ -93,13 +94,16 @@ pub(super) struct LiveTicket {
 }
 
 impl LiveTicket {
-    fn is_live(&self, now: Instant, epoch: u64, broker_owner: &str) -> bool {
+    fn can_issue(&self, now: Instant, current_epoch: u64) -> bool {
         !self.revoked
             && self.caller_pid > 0
-            && self.revocation_epoch == epoch
+            && self.revocation_epoch == current_epoch
             && now < self.deadline
-            && self.broker_owner == broker_owner
             && self.caller.current()
+    }
+
+    fn is_live(&self, now: Instant, epoch: u64, broker_owner: &str) -> bool {
+        self.can_issue(now, epoch) && self.broker_owner == broker_owner
     }
 }
 
@@ -109,23 +113,30 @@ pub(super) struct LiveTickets {
 }
 
 impl LiveTickets {
-    pub(super) fn issue(&self, ticket: LiveTicket) -> fdo::Result<String> {
+    pub(super) fn issue(
+        &self,
+        ticket: LiveTicket,
+        revocations: &AtomicU64,
+    ) -> fdo::Result<Option<String>> {
         let now = Instant::now();
-        let epoch = ticket.revocation_epoch;
         let token = generate_ticket_token()
             .map_err(|_| fdo::Error::Failed("unable to generate live session ticket".into()))?;
         let mut map = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        prune_entries(&mut map, now, epoch);
+        let current_epoch = revocations.load(Ordering::Acquire);
+        if !ticket.can_issue(now, current_epoch) {
+            return Ok(None);
+        }
+        prune_entries(&mut map, now, current_epoch);
         if map.len() >= LIVE_MAX_ACTIVE_TICKETS {
             return Err(fdo::Error::LimitsExceeded(
                 "too many active live sessions".into(),
             ));
         }
         map.insert(token.clone(), ticket);
-        Ok(token)
+        Ok(Some(token))
     }
 
     fn authorize(&self, check: &TicketCheck<'_>, epoch: u64) -> Result<(), &'static str> {
@@ -173,13 +184,7 @@ impl LiveTickets {
 }
 
 fn prune_entries(map: &mut HashMap<String, LiveTicket>, now: Instant, epoch: u64) {
-    map.retain(|_, ticket| {
-        !ticket.revoked
-            && ticket.caller_pid > 0
-            && ticket.revocation_epoch == epoch
-            && now < ticket.deadline
-            && ticket.caller.current()
-    });
+    map.retain(|_, ticket| ticket.can_issue(now, epoch));
 }
 
 fn generate_ticket_token() -> io::Result<String> {
@@ -233,6 +238,10 @@ impl AgentConsentService {
             .await
     }
 
+    fn approval_is_current(&self, epoch: u64, caller: &Caller) -> bool {
+        self.ready() && self.revocations.load(Ordering::Acquire) == epoch && caller.current()
+    }
+
     async fn request_live_session_with_caller(
         &self,
         pending: PendingSession,
@@ -241,17 +250,20 @@ impl AgentConsentService {
         let capabilities: HashSet<String> = request.capabilities.iter().cloned().collect();
         let duration = Duration::from_secs(request.duration_s);
         let purpose = request.into_purpose();
-        let request = super::PromptRequest {
+        let prompt_request = super::PromptRequest {
             caller: pending.label,
             purpose,
             ttl: TTL,
         };
         let Some(approval) = self
-            .prompt_with_purpose(request, || pending.caller.current())
+            .prompt_with_purpose(prompt_request, || pending.caller.current())
             .await
         else {
             return Ok((false, String::new()));
         };
+        if !self.approval_is_current(approval.epoch, &pending.caller) {
+            return Ok((false, String::new()));
+        }
         let ticket = LiveTicket {
             prompt_id: approval.id,
             broker_owner: pending.broker_owner,
@@ -262,7 +274,9 @@ impl AgentConsentService {
             revocation_epoch: approval.epoch,
             caller: pending.caller,
         };
-        let token = self.live_tickets.issue(ticket)?;
+        let Some(token) = self.live_tickets.issue(ticket, &self.revocations)? else {
+            return Ok((false, String::new()));
+        };
         Ok((true, token))
     }
 
@@ -270,7 +284,7 @@ impl AgentConsentService {
         if !self.ready() {
             return Err(ERR_REVOKED);
         }
-        let epoch = self.revocations.load(std::sync::atomic::Ordering::Acquire);
+        let epoch = self.revocations.load(Ordering::Acquire);
         self.live_tickets.authorize(check, epoch)
     }
 
@@ -341,7 +355,6 @@ impl AgentConsentService {
         args: &MuteAudioArgs,
         pipewire: &PipeWireService,
     ) -> (bool, bool, u32, String) {
-        let _ = args.still_default;
         let check = TicketCheck {
             token: &args.ticket,
             broker_owner,
@@ -352,6 +365,9 @@ impl AgentConsentService {
         }
         if args.device_id.is_empty() {
             return (false, false, 0, ERR_INVALID.to_owned());
+        }
+        if !args.still_default {
+            return (false, false, 0, ERR_STALE.to_owned());
         }
         let Some(current) = pipewire.inspect_default_output_detail().await else {
             return (false, false, 0, ERR_UNAVAILABLE.to_owned());

@@ -92,6 +92,7 @@ pub fn normalize_isolation(raw: &str) -> Result<&'static str, &'static str> {
 #[must_use]
 pub fn is_valid_session_id(session_id: &str) -> bool {
     !session_id.is_empty()
+        && !session_id.starts_with('.')
         && session_id.len() <= 128
         && session_id
             .bytes()
@@ -395,8 +396,7 @@ pub fn is_sealed_memfd_within(fd: BorrowedFd<'_>, max_bytes: u64) -> io::Result<
         return Err(ErrorKind::InvalidData.into());
     }
     let stat = fstat(fd)?;
-    let mode = stat.st_mode & rustix::fs::FileType::RegularFile.as_raw_mode();
-    if mode != rustix::fs::FileType::RegularFile.as_raw_mode() {
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
         return Err(ErrorKind::InvalidData.into());
     }
     let size = u64::try_from(stat.st_size).map_err(|_| ErrorKind::InvalidData)?;
@@ -466,13 +466,16 @@ pub fn receive_live_frame(
         &mut control,
         RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
     )?;
+    let mut messages = control.drain();
     if msg
         .flags
         .intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC)
     {
+        for message in messages {
+            drop(message);
+        }
         return Err(ErrorKind::InvalidData.into());
     }
-    let mut messages = control.drain();
     let Some(message) = messages.next() else {
         return Ok((msg.bytes, None));
     };
