@@ -186,7 +186,7 @@ impl LiveShell {
             self.revoked = true;
             return Err(LiveConsentError::Revoked);
         }
-        let args = (self.ticket.as_str(), device_id, muted, still_default);
+        let args = ((self.ticket.as_str(), device_id, muted, still_default),);
         let reply = self
             .call_with_timeout("SetDefaultAudioMuted", &args, CALL_TIMEOUT)
             .ok_or(LiveConsentError::Unavailable)?;
@@ -292,12 +292,12 @@ async fn invoke_request_live_session(
     if owner(bus).await.as_ref() != Some(&shell.owner) || !target_alive(target, shell) {
         return None;
     }
-    let args = (
+    let args = ((
         Fd::from(target.socket.as_fd()),
         target.isolation,
         target.capabilities,
         target.duration_s,
-    );
+    ),);
     let reply = shell.call(connection, "RequestLiveSession", &args).await?;
     if owner(bus).await.as_ref() != Some(&shell.owner) || !target_alive(target, shell) {
         return None;

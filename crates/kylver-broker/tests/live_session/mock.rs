@@ -37,11 +37,9 @@ struct MockShell(Arc<Mutex<AudioState>>);
 impl MockShell {
     async fn request_live_session(
         &self,
-        _client_socket: zbus::zvariant::OwnedFd,
-        _isolation: String,
-        _capabilities: Vec<String>,
-        _duration_s: u64,
+        request: (zbus::zvariant::OwnedFd, String, Vec<String>, u64),
     ) -> (bool, String) {
+        let _ = request;
         let state = self.0.lock().expect("state");
         if state.allow {
             (true, state.ticket.clone())
@@ -63,11 +61,9 @@ impl MockShell {
 
     async fn set_default_audio_muted(
         &self,
-        _ticket: String,
-        device_id: String,
-        muted: bool,
-        still_default: bool,
+        request: (String, String, bool, bool),
     ) -> (bool, bool, u32, String) {
+        let (_ticket, device_id, muted, still_default) = request;
         let mut state = self.0.lock().expect("state");
         if !still_default || state.device_id != device_id {
             return (false, false, state.volume_pct, "stale_target".into());
