@@ -7,14 +7,15 @@ use rune::{El, Tx};
 use crate::controls::{
     RowSpec, SliderFieldState, group_card, option_row, slider_field_el, switch_row,
 };
+use crate::pages::linked::{self, LinkTarget, SummaryBadge};
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
-use crate::state::{SettingsPage, SettingsState};
+use crate::state::{SettingRowLink, SettingsPage, SettingsState};
 
 use super::{
     apply_backdrop_blur, apply_background_transparency, apply_glow_blur, apply_glow_spread,
-    apply_menu_backdrop_dim, apply_raised_transparency, apply_shadow_blur, apply_shadow_offset_y,
-    apply_shadow_spread, apply_unfocused_multiplier, apply_workspace_slide_gap,
+    apply_raised_transparency, apply_shadow_blur, apply_shadow_offset_y, apply_shadow_spread,
+    apply_unfocused_multiplier, apply_workspace_slide_gap,
 };
 
 const UNFOCUSED_SNAPS: &[f64] = &[1.0];
@@ -65,7 +66,7 @@ const GLOW_META: SearchMeta = SearchMeta::new(
 const BAR_GLOW_META: SearchMeta = SearchMeta::new(
     "bar-glow",
     "Apply glow to bar",
-    "Extend accent glow to the docked or floating status bar.",
+    "Managed in Bar. Extend accent glow to the docked or floating status bar.",
     "effects glow apply bar",
 );
 const GLOW_BLUR_META: SearchMeta = SearchMeta::new(
@@ -89,7 +90,7 @@ const SHADOW_META: SearchMeta = SearchMeta::new(
 const BAR_SHADOW_META: SearchMeta = SearchMeta::new(
     "bar-shadow",
     "Apply shadow to bar",
-    "Cast a soft drop shadow beneath the status bar.",
+    "Managed in Bar. Cast a soft drop shadow beneath the status bar.",
     "effects drop shadow apply bar",
 );
 const SHADOW_BLUR_META: SearchMeta = SearchMeta::new(
@@ -109,12 +110,6 @@ const SHADOW_OFFSET_Y_META: SearchMeta = SearchMeta::new(
     "Shadow offset Y",
     "Vertical displacement of elevation shadows (-24 to 24 px).",
     "effects drop shadow offset y vertical pixels",
-);
-const MENU_DIM_META: SearchMeta = SearchMeta::new(
-    "menu-backdrop-dim",
-    "Menu backdrop dimming",
-    "Dimming scrim intensity behind the launcher overlay (0\u{2013}100%).",
-    "effects menu backdrop dimming scrim darken launcher",
 );
 const ANIMATIONS_META: SearchMeta = SearchMeta::new(
     "animations",
@@ -145,7 +140,6 @@ const EFFECT_METAS: &[SearchMeta] = &[
     SHADOW_BLUR_META,
     SHADOW_SPREAD_META,
     SHADOW_OFFSET_Y_META,
-    MENU_DIM_META,
     ANIMATIONS_META,
     SLIDE_GAP_META,
 ];
@@ -325,12 +319,17 @@ fn push_backdrop_blur_hit(
 fn push_glow_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
     let tokens = &state.theme_snapshot.tokens;
     let fx = &state.look.effects;
-    let entries = [
-        (
+    if BAR_GLOW_META.matches(query) {
+        let (effective, _) =
+            linked::bar_effect_effective(state, fx.glow_on, "Element glow", fx.bar_glow);
+        hits.push(effect_hit(
             BAR_GLOW_META,
-            on_off(fx.bar_glow).to_owned(),
-            "settings-switch-bar-glow",
-        ),
+            "Appearance \u{00B7} Effects",
+            effective,
+            "appearance-open-bar-glow",
+        ));
+    }
+    let entries = [
         (
             GLOW_BLUR_META,
             format!("{:.0} px", tokens.effects.glow_blur),
@@ -361,12 +360,17 @@ fn push_glow_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<Sea
 fn push_shadow_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
     let tokens = &state.theme_snapshot.tokens;
     let fx = &state.look.effects;
-    let entries = [
-        (
+    if BAR_SHADOW_META.matches(query) {
+        let (effective, _) =
+            linked::bar_effect_effective(state, fx.shadow_on, "Drop shadow", fx.bar_shadow);
+        hits.push(effect_hit(
             BAR_SHADOW_META,
-            on_off(fx.bar_shadow).to_owned(),
-            "settings-switch-bar-shadow",
-        ),
+            "Appearance \u{00B7} Effects",
+            effective,
+            "appearance-open-bar-shadow",
+        ));
+    }
+    let entries = [
         (
             SHADOW_BLUR_META,
             format!("{:.0} px", tokens.effects.shadow_blur),
@@ -575,9 +579,6 @@ pub(super) fn effects_motion_section(
     let mut rows = Vec::new();
     glow_rows(state, query, &mut rows);
     shadow_rows(state, query, &mut rows);
-    if MENU_DIM_META.matches(query) {
-        rows.push(Some(menu_dimming(state)));
-    }
     motion_rows(state, query, &mut rows);
     group_card(look, rows)
 }
@@ -596,8 +597,6 @@ fn effect_switch(
 enum EffectSwitch {
     Glow,
     Shadow,
-    BarGlow,
-    BarShadow,
 }
 
 impl EffectSwitch {
@@ -616,29 +615,42 @@ impl EffectSwitch {
                     ..SurfaceEffectsOverride::default()
                 }
             }),
-            Self::BarGlow => effect_switch(
-                look,
-                BAR_GLOW_META.row_spec().indented().disabled(!fx.glow_on),
-                fx.bar_glow,
-                |on| SurfaceEffectsOverride {
-                    bar_glow: Some(on),
-                    ..SurfaceEffectsOverride::default()
-                },
-            ),
-            Self::BarShadow => effect_switch(
-                look,
-                BAR_SHADOW_META
-                    .row_spec()
-                    .indented()
-                    .disabled(!fx.shadow_on),
-                fx.bar_shadow,
-                |on| SurfaceEffectsOverride {
-                    bar_shadow: Some(on),
-                    ..SurfaceEffectsOverride::default()
-                },
-            ),
         }
     }
+}
+
+struct BarEffectLink {
+    meta: SearchMeta,
+    parent_on: bool,
+    parent_name: &'static str,
+    bar_on: bool,
+    scroll_key: &'static str,
+    focus_key: &'static str,
+    button_key: &'static str,
+}
+
+fn bar_effect_link_row(state: &SettingsState, spec: BarEffectLink) -> El {
+    let (label, tone) =
+        linked::bar_effect_effective(state, spec.parent_on, spec.parent_name, spec.bar_on);
+    let (scroll_key, focus_key) = if linked::bar_is_transparent(state) {
+        ("settings-row-bar-background", "settings-bar-background-0")
+    } else {
+        (spec.scroll_key, spec.focus_key)
+    };
+    linked::summary_row(
+        &state.look,
+        spec.meta.row_spec().indented(),
+        SummaryBadge::new(label, tone),
+        LinkTarget {
+            row: SettingRowLink {
+                page: SettingsPage::Bar,
+                scroll_key,
+                focus_key,
+            },
+            button_key: spec.button_key,
+            button_label: "Open in Bar",
+        },
+    )
 }
 
 fn glow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
@@ -648,7 +660,18 @@ fn glow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<E
         rows.push(Some(EffectSwitch::Glow.row(look)));
     }
     if BAR_GLOW_META.matches(query) {
-        rows.push(Some(EffectSwitch::BarGlow.row(look)));
+        rows.push(Some(bar_effect_link_row(
+            state,
+            BarEffectLink {
+                meta: BAR_GLOW_META,
+                parent_on: fx.glow_on,
+                parent_name: "Element glow",
+                bar_on: fx.bar_glow,
+                scroll_key: "settings-row-bar-glow",
+                focus_key: "settings-switch-bar-glow",
+                button_key: "appearance-open-bar-glow",
+            },
+        )));
     }
     if GLOW_BLUR_META.matches(query) {
         rows.push(Some(slider_row(
@@ -686,7 +709,18 @@ fn shadow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option
         rows.push(Some(EffectSwitch::Shadow.row(look)));
     }
     if BAR_SHADOW_META.matches(query) {
-        rows.push(Some(EffectSwitch::BarShadow.row(look)));
+        rows.push(Some(bar_effect_link_row(
+            state,
+            BarEffectLink {
+                meta: BAR_SHADOW_META,
+                parent_on: fx.shadow_on,
+                parent_name: "Drop shadow",
+                bar_on: fx.bar_shadow,
+                scroll_key: "settings-row-bar-shadow",
+                focus_key: "settings-switch-bar-shadow",
+                button_key: "appearance-open-bar-shadow",
+            },
+        )));
     }
     if SHADOW_BLUR_META.matches(query) {
         rows.push(Some(slider_row(
@@ -738,20 +772,6 @@ fn shadow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option
             },
         )));
     }
-}
-
-fn menu_dimming(state: &SettingsState) -> El {
-    slider_row(
-        state,
-        MENU_DIM_META.row_spec(),
-        EffectSlider {
-            key: "appearance-menu-backdrop-dim",
-            get: |s| &s.menu_backdrop_dim,
-            get_mut: |s| &mut s.menu_backdrop_dim,
-            snaps: &[],
-            apply: apply_menu_backdrop_dim,
-        },
-    )
 }
 
 fn motion_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {

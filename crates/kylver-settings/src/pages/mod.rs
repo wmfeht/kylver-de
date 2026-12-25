@@ -13,6 +13,7 @@ pub mod extensions;
 pub mod input;
 pub mod keybinds;
 pub mod launcher;
+mod linked;
 pub mod network;
 pub mod notifications;
 mod plugin_drawer;

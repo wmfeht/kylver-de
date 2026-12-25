@@ -157,6 +157,17 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     }
     let cfg = &state.shell_config.notifications;
     let mut hits = Vec::new();
+    if SOUND_ENABLED_META.matches(query) {
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: SOUND_ENABLED_META.id.to_owned(),
+            page: SettingsPage::Notifications,
+            destination: "Notifications \u{00B7} Behavior".into(),
+            title: SOUND_ENABLED_META.label.to_owned(),
+            current_value: on_off(cfg.sound_enabled).to_owned(),
+            scroll_key: "settings-row-notifications-sound-enabled".to_owned(),
+            focus_key: "settings-switch-notifications-sound-enabled".to_owned(),
+        }));
+    }
     if PERSIST_HISTORY_META.matches(query) {
         hits.push(SearchResult::from_spec(HitSpec {
             id: PERSIST_HISTORY_META.id.to_owned(),

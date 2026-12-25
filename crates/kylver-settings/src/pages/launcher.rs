@@ -10,7 +10,7 @@ use rune::{Color, Cursor, Drag, El, Phase, Tx, col, el, row, text};
 
 use crate::controls::{
     BadgeTone, Range, action_button, badge_pill, body_font, group_card, icon_button,
-    keyed_number_stepper, option_row, row_desc_font, section_heading, switch_row,
+    keyed_number_stepper, option_row, row_desc_font, section_heading, slider_field_el, switch_row,
 };
 use crate::host::PinnedItemSummary;
 use crate::search::{SearchMeta, SearchQuery};
@@ -24,7 +24,7 @@ pub use drag::{
 };
 
 /// Searchable keywords for global settings search across the Launcher page.
-pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels calculator math command runner prefix confirm power safety history clear pins.toml pin unpin reorder move drag reload providers apps desktop";
+pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels backdrop dim dimming scrim darken calculator math command runner prefix confirm power safety history clear pins.toml pin unpin reorder move drag reload providers apps desktop";
 
 const OPEN_WINDOWS_META: SearchMeta = SearchMeta::new(
     "launcher-show-open-windows",
@@ -49,6 +49,12 @@ const CUSTOM_INSET_META: SearchMeta = SearchMeta::new(
     "Custom top inset",
     "Manual vertical clearance below the top monitor edge when Auto inset is off (0\u{2013}120 px).",
     "launcher custom top inset pixels offset margin",
+);
+const MENU_DIM_META: SearchMeta = SearchMeta::new(
+    "menu-backdrop-dim",
+    "Menu backdrop dimming",
+    "Dimming scrim intensity behind the launcher overlay (0\u{2013}100%).",
+    "launcher menu backdrop dimming scrim darken overlay",
 );
 const CALCULATOR_META: SearchMeta = SearchMeta::new(
     "launcher-enable-calculator",
@@ -92,6 +98,7 @@ const STATIC_METAS: &[SearchMeta] = &[
     RECENT_FILES_META,
     AUTO_INSET_META,
     CUSTOM_INSET_META,
+    MENU_DIM_META,
     CALCULATOR_META,
     COMMAND_RUNNER_META,
     CONFIRM_POWER_META,
@@ -187,8 +194,14 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     if query.is_empty() {
         return Vec::new();
     }
-    let cfg = &state.shell_config.launcher;
     let mut hits = Vec::new();
+    push_layout_hits(state, query, &mut hits);
+    push_provider_hits(state, query, &mut hits);
+    hits
+}
+
+fn push_layout_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    let cfg = &state.shell_config.launcher;
     if OPEN_WINDOWS_META.matches(query) {
         hits.push(launcher_hit(
             OPEN_WINDOWS_META,
@@ -244,8 +257,14 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             }),
         );
     }
-    push_provider_hits(state, query, &mut hits);
-    hits
+    if MENU_DIM_META.matches(query) {
+        hits.push(launcher_hit(
+            MENU_DIM_META,
+            "Launcher \u{00B7} Layout",
+            format!("{}%", cfg.backdrop_dim),
+            "launcher-menu-backdrop-dim",
+        ));
+    }
 }
 
 fn push_provider_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
@@ -302,7 +321,31 @@ fn layout_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery)
     if CUSTOM_INSET_META.matches(query) {
         rows.push(Some(custom_inset_row(state)));
     }
+    if MENU_DIM_META.matches(query) {
+        rows.push(Some(menu_dimming_row(state)));
+    }
     group_card(look, rows)
+}
+
+pub fn apply_menu_backdrop_dim(state: &mut SettingsState, percent: f64, _tx: &mut Tx) {
+    let dim = (percent.round().clamp(0.0, 100.0)) as u8;
+    state.update_shell_config(|cfg| cfg.launcher.backdrop_dim = dim);
+}
+
+fn menu_dimming_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let slider = slider_field_el(
+        state,
+        look,
+        "launcher-menu-backdrop-dim",
+        MENU_DIM_META.label,
+        |s| &s.menu_backdrop_dim,
+        |s| &mut s.menu_backdrop_dim,
+        &[],
+        false,
+        apply_menu_backdrop_dim,
+    );
+    option_row(look, MENU_DIM_META.row_spec(), slider)
 }
 
 fn open_windows_row(look: &KylverLook, show_open_windows: bool) -> El {

@@ -88,7 +88,7 @@ fn check_extensions(rt: &mut Panel, compact: bool, ctx: &str) {
 
     let (title_key, control_key, min_w) = (
         "settings-row-title-extensions-window-decorations",
-        "settings-choice-extensions-active-decoration-toggle",
+        "extensions-open-appearance-decoration",
         120.0,
     );
     let title = find_el(&els, title_key).rect;

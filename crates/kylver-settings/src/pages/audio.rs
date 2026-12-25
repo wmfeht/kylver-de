@@ -16,11 +16,12 @@ use rune::{El, row, text};
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, Range, RowSpec, SegmentChoice, action_button,
     badge_pill, choice_menu, group_card, icon_button, keyed_slider_control, level_meter_bar,
-    option_row, row_desc_font, section_heading, segmented_toggles, switch_row,
+    option_row, row_desc_font, section_heading, segmented_toggles,
 };
+use crate::pages::linked::{self, LinkTarget, SummaryBadge};
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, SearchResult};
-use crate::state::{SettingsPage, SettingsState};
+use crate::state::{SettingRowLink, SettingsPage, SettingsState};
 
 /// Searchable keywords for global settings search across the Audio page.
 pub const SEARCH_KEYWORDS: &str = "audio sound volume mute unmute speaker headphones output sink microphone mic input source gain meter level dbfs pipewire wireplumber mixer stream streams playback recording test chime notification notifications system bell visual both off";
@@ -77,7 +78,7 @@ const MIXER_META: SearchMeta = SearchMeta::new(
 const NOTIFICATION_SOUND_META: SearchMeta = SearchMeta::new(
     "audio-notification-sound",
     "Notification Chime Sound",
-    "Play a subtle system alert chime when audible notifications arrive.",
+    "Managed in Notifications. Play a subtle system alert chime when audible notifications arrive.",
     "audio sound chime notification notifications alert playback system",
 );
 const SYSTEM_BELL_META: SearchMeta = SearchMeta::new(
@@ -145,10 +146,23 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     if query.is_empty() {
         return Vec::new();
     }
-    if !state.audio.available {
-        return audio_unavailable_hit(query);
-    }
     let mut hits = Vec::new();
+    if NOTIFICATION_SOUND_META.matches(query) {
+        let (label, _) = linked::notification_chime_effective(state);
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: NOTIFICATION_SOUND_META.id.to_owned(),
+            page: SettingsPage::Audio,
+            destination: "Audio \u{00B7} System Sounds".into(),
+            title: NOTIFICATION_SOUND_META.label.to_owned(),
+            current_value: label.to_owned(),
+            scroll_key: format!("settings-row-{}", NOTIFICATION_SOUND_META.id),
+            focus_key: "audio-open-notification-sound".to_owned(),
+        }));
+    }
+    if !state.audio.available {
+        hits.extend(audio_unavailable_hit(query));
+        return hits;
+    }
     if MIC_METER_META.matches(query) {
         let value = if state.audio.mic_peak.active {
             "Active"
@@ -698,15 +712,25 @@ fn system_sounds_section(
     let mut rows: Vec<Option<El>> = Vec::new();
 
     if NOTIFICATION_SOUND_META.matches(query) {
-        let sound_enabled = state.shell_config.notifications.sound_enabled;
-        rows.push(Some(switch_row(
+        let (label, tone) = linked::notification_chime_effective(state);
+        let mut spec = NOTIFICATION_SOUND_META.row_spec();
+        if state.shell_config.notifications.sound_enabled
+            && state.diagnostics.notifications_status.dnd
+        {
+            spec.description = "Managed in Notifications. Do Not Disturb is active.";
+        }
+        rows.push(Some(linked::summary_row(
             look,
-            NOTIFICATION_SOUND_META.row_spec().overridden(sound_enabled),
-            sound_enabled,
-            |s, on, _| {
-                let mut next = s.shell_config.notifications.clone();
-                next.sound_enabled = on;
-                s.set_notifications_config(next);
+            spec,
+            SummaryBadge::new(label, tone),
+            LinkTarget {
+                row: SettingRowLink {
+                    page: SettingsPage::Notifications,
+                    scroll_key: "settings-row-notifications-sound-enabled",
+                    focus_key: "settings-switch-notifications-sound-enabled",
+                },
+                button_key: "audio-open-notification-sound",
+                button_label: "Open in Notifications",
             },
         )));
     }
