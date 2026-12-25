@@ -283,6 +283,12 @@ impl ServiceHub {
         self.inner.theme.snapshot().wallpaper_config.mode
     }
 
+    #[must_use]
+    pub fn wallpaper_outputs(&self) -> crate::WallpaperOutputsInfo {
+        let snap = self.snapshot();
+        crate::resolve_wallpaper_outputs(snap.compositor.outputs(), &snap.theme)
+    }
+
     pub fn set_wallpaper_mode(
         &self,
         mode: kylver_tokens::WallpaperMode,

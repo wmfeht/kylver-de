@@ -853,6 +853,21 @@ export type WallpaperDirsInfo = {
 	can_open_folder: boolean,
 }
 
+export type WallpaperOutputTarget = {
+	name: string,
+	wallpaper: string?,
+	source: string?,
+}
+
+export type WallpaperOutputsInfo = {
+	available: boolean,
+	mode: string,
+	default_wallpaper: string?,
+	span_wallpaper: string?,
+	outputs: { WallpaperOutputTarget },
+	mirrored: { [string]: string },
+}
+
 export type ShellThemeModule = {
 	tokens: () -> JsonObject,
 	on_change: (cb: TopicCallback?) -> (),
@@ -865,6 +880,7 @@ export type ShellThemeModule = {
 	choose_wallpaper_image: () -> JsonValue,
 	open_wallpaper_folder: () -> JsonValue,
 	wallpaper_mode: () -> string,
+	wallpaper_outputs: () -> WallpaperOutputsInfo,
 	set_wallpaper_mode: (mode: string) -> JsonValue,
 	apply: (slug: string) -> JsonValue,
 	preview_colors: (slug: string?) -> JsonValue,

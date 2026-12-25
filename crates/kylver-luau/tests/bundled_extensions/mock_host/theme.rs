@@ -18,6 +18,27 @@ impl MockHostState {
                 .wallpaper_dirs_info
                 .clone()
                 .unwrap_or_else(default_wallpaper_dirs_info)),
+            "wallpaper_mode" => Ok(Value::String(
+                self.wallpaper_mode
+                    .clone()
+                    .unwrap_or_else(|| "same".to_owned()),
+            )),
+            "set_wallpaper_mode" => {
+                if let Some(mode) = extract_id_param(params, &["mode", "value"]) {
+                    self.wallpaper_mode = Some(mode);
+                }
+                Ok(json!({ "ok": true, "mode": self.wallpaper_mode }))
+            }
+            "wallpaper_outputs" => {
+                if self.fail_wallpaper_outputs {
+                    return Err(HostError::OperationFailed(
+                        "output list unavailable".to_owned(),
+                    ));
+                }
+                Ok(self.wallpaper_outputs_info.clone().unwrap_or_else(
+                    || json!({ "available": false, "outputs": [], "mirrored": {} }),
+                ))
+            }
             "choose_wallpaper_image" => Ok(json!({ "ok": true, "started": true })),
             "open_wallpaper_folder" => Ok(json!({ "ok": true })),
             "list" => Ok(self.theme_list()),

@@ -50,6 +50,7 @@ pub(super) fn build_theme_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Tab
         "choose_wallpaper_image",
         "open_wallpaper_folder",
         "wallpaper_mode",
+        "wallpaper_outputs",
         "set_wallpaper_mode",
         "apply",
         "set_background",
