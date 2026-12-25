@@ -9,8 +9,8 @@
 //!    `PointerButton`, and 100ms stale-hover watchdog expiry.
 //! 2. Session confirmation flow (`StartMenu` + real bundled `extensions/kylver.menu-dialog` +
 //!    `LuauModalSurface` + `RealHostBridge`): `PowerActionKind::Logout` opens `kylver.menu-dialog`
-//!    in `confirm` mode, `Escape` cancels without emitting `QuitSession`, and `Enter` confirms
-//!    and emits `QuitSession`.
+//!    in `confirm` mode, `Escape` cancels without emitting `QuitSession`, default `Enter` cancels
+//!    because Cancel starts focused, and explicit `Tab` + `Enter` confirms and emits `QuitSession`.
 //! 3. Multi-domain OSD startup suppression & reactive pills (`ServiceHub::offline()` +
 //!    `RealHostBridge` + real bundled `extensions/kylver.osd` + `LuauHudSurface`): stays hidden
 //!    through all initial async hydrations across PipeWire, Monitor, Compositor, and Power, then

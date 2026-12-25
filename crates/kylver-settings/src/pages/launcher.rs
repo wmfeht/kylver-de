@@ -604,20 +604,25 @@ fn providers_safety_section(
     group_card(look, rows)
 }
 
+fn on_off(enabled: bool) -> &'static str {
+    if enabled { "on" } else { "off" }
+}
+
 fn confirm_power_description(state: &SettingsState) -> String {
     let policy = state.shell_config.power_confirm_policy();
     if !policy.has_conflict {
         return CONFIRM_POWER_META.description.to_owned();
     }
-    let conflicts = policy
-        .conflicting_extensions()
-        .into_iter()
-        .map(|(ext_id, enabled)| format!("{ext_id}={}", if enabled { "on" } else { "off" }))
+    let overrides = policy
+        .extension_overrides
+        .iter()
+        .map(|(ext_id, enabled)| format!("{ext_id}={}", on_off(*enabled)))
         .collect::<Vec<_>>()
         .join(", ");
     let effective = if policy.enabled { "On" } else { "Off" };
+    let launcher_state = on_off(policy.launcher_enabled);
     format!(
-        "{} Effective policy: {effective} (conflicts with {conflicts}; toggling clears extension overrides).",
+        "{} Effective policy: {effective} (launcher={launcher_state}; extension overrides: {overrides}; toggling clears extension overrides).",
         CONFIRM_POWER_META.description
     )
 }
@@ -750,10 +755,35 @@ mod tests {
         });
         let policy = state.shell_config.power_confirm_policy();
         assert!(policy.enabled);
+        assert!(policy.launcher_enabled);
         assert!(policy.has_conflict);
         let desc = confirm_power_description(&state);
-        assert!(desc.contains("Effective policy: On"), "desc={desc}");
-        assert!(desc.contains("kylver.menu-dialog=off"), "desc={desc}");
+        assert!(
+            desc.contains(
+                "Effective policy: On (launcher=on; extension overrides: kylver.menu-dialog=off; toggling clears extension overrides)."
+            ),
+            "desc={desc}"
+        );
+
+        state.update_shell_config(|cfg| {
+            cfg.set_confirm_power_actions(false);
+            let _ = cfg.extensions.set_extension_setting(
+                "kylver.power",
+                kylver_services::POWER_CONFIRM_SETTING_KEY,
+                serde_json::json!(true),
+            );
+        });
+        let ext_on_policy = state.shell_config.power_confirm_policy();
+        assert!(ext_on_policy.enabled);
+        assert!(!ext_on_policy.launcher_enabled);
+        assert!(ext_on_policy.has_conflict);
+        let ext_on_desc = confirm_power_description(&state);
+        assert!(
+            ext_on_desc.contains(
+                "Effective policy: On (launcher=off; extension overrides: kylver.power=on; toggling clears extension overrides)."
+            ),
+            "desc={ext_on_desc}"
+        );
 
         state.update_shell_config(|cfg| {
             cfg.set_confirm_power_actions(false);
