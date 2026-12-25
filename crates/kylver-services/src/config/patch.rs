@@ -4,7 +4,9 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use toml_edit::{Array, Decor, DocumentMut, InlineTable, Item, Table, Value as EditValue};
+use toml_edit::{
+    Array, Decor, DocumentMut, InlineTable, Item, RawString, Table, Value as EditValue,
+};
 
 use super::{
     ShellConfig, canonicalize_shell_toml_aliases, check_user_config_path, write_file_atomic,
@@ -189,24 +191,7 @@ impl TableTarget<'_> {
     fn child_is_empty_and_uncommented(&self, key: &str) -> bool {
         match self {
             Self::Root(table) | Self::Standard(table) => match table.get(key) {
-                Some(Item::Table(child)) => {
-                    child.is_empty()
-                        && !table
-                            .key(key)
-                            .and_then(|k| k.leaf_decor().prefix())
-                            .and_then(|raw| raw.as_str())
-                            .is_some_and(|s| s.contains('#'))
-                        && !child
-                            .decor()
-                            .prefix()
-                            .and_then(|raw| raw.as_str())
-                            .is_some_and(|s| s.contains('#'))
-                        && !child
-                            .decor()
-                            .suffix()
-                            .and_then(|raw| raw.as_str())
-                            .is_some_and(|s| s.contains('#'))
-                }
+                Some(Item::Table(child)) => table_item_is_removable(table, key, child),
                 Some(Item::Value(EditValue::InlineTable(child))) => child.is_empty(),
                 _ => false,
             },
@@ -224,7 +209,11 @@ impl TableTarget<'_> {
                     *value.decor_mut() = existing.decor().clone();
                     *existing = value;
                 } else {
+                    let header_comment = array_of_tables_header_comment(table.get(key));
                     table.insert(key, Item::Value(value));
+                    if let Some(prefix) = header_comment {
+                        apply_header_comment_to_key(table, key, &prefix);
+                    }
                 }
             }
             Self::Inline(table) => {
@@ -600,6 +589,47 @@ fn prepend_decor_prefix(decor: &mut Decor, prefix: &str) {
         .unwrap_or("")
         .to_owned();
     decor.set_prefix(format!("{prefix}{existing}"));
+}
+
+fn table_item_is_removable(table: &Table, key: &str, child: &Table) -> bool {
+    if !child.is_empty() {
+        return false;
+    }
+    if child.is_dotted() || child.is_implicit() {
+        return true;
+    }
+    let key_commented = table
+        .key(key)
+        .is_some_and(|k| raw_has_comment(k.leaf_decor().prefix()));
+    !key_commented && !decor_has_comment(child.decor())
+}
+
+fn decor_has_comment(decor: &Decor) -> bool {
+    raw_has_comment(decor.prefix()) || raw_has_comment(decor.suffix())
+}
+
+fn raw_has_comment(raw: Option<&RawString>) -> bool {
+    raw.and_then(RawString::as_str)
+        .is_some_and(|text| text.contains('#'))
+}
+
+fn array_of_tables_header_comment(item: Option<&Item>) -> Option<String> {
+    let Item::ArrayOfTables(arr) = item? else {
+        return None;
+    };
+    let prefix = arr.get(0)?.decor().prefix()?.as_str()?;
+    prefix.contains('#').then(|| prefix.to_owned())
+}
+
+fn apply_header_comment_to_key(table: &mut Table, key: &str, prefix: &str) {
+    let Some(mut key_mut) = table.key_mut(key) else {
+        return;
+    };
+    if raw_has_comment(key_mut.leaf_decor().prefix()) {
+        prepend_decor_prefix(key_mut.leaf_decor_mut(), prefix);
+    } else {
+        key_mut.leaf_decor_mut().set_prefix(prefix.to_owned());
+    }
 }
 
 fn join_path(prefix: &str, key: &str) -> String {

@@ -500,3 +500,102 @@ fn save_diff_atomic_inserts_minimal_missing_section_and_serializes_concurrent_wr
         &["enable_freeze = false", "max_ghost_cards = 0"],
     );
 }
+
+#[test]
+fn remove_commented_dotted_table_preserves_comment() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shell.toml");
+
+    fs::write(
+        &path,
+        r#"[bar]
+# layout note
+layout.left = ["kylver.workspaces"]
+"#,
+    )
+    .expect("write solo dotted shell.toml");
+    let mut cfg = ShellConfig::load_from_path(&path).expect("load solo dotted");
+    assert!(cfg.bar.layout.is_some());
+    cfg.bar.layout = None;
+    cfg.save_atomic(&path).expect("save solo dotted");
+    let written = fs::read_to_string(&path).expect("read solo dotted");
+    assert_contains_all(&written, &["[bar]", "# layout note"]);
+    assert_omits_all(&written, &["layout.left", "kylver.workspaces"]);
+    let reloaded = ShellConfig::load_from_path(&path).expect("reload solo dotted");
+    assert!(reloaded.bar.layout.is_none());
+
+    fs::write(
+        &path,
+        r#"[bar]
+# layout note
+layout.left = ["kylver.workspaces"]
+floating = true
+"#,
+    )
+    .expect("write dotted with neighbor shell.toml");
+    let mut cfg = ShellConfig::load_from_path(&path).expect("load dotted with neighbor");
+    cfg.bar.layout = None;
+    cfg.save_atomic(&path).expect("save dotted with neighbor");
+    let written = fs::read_to_string(&path).expect("read dotted with neighbor");
+    assert_contains_all(&written, &["[bar]", "# layout note", "floating = true"]);
+    assert_omits_all(&written, &["layout.left", "kylver.workspaces"]);
+    assert!(
+        written.find("# layout note").expect("layout note")
+            < written.find("floating = true").expect("floating")
+    );
+}
+
+#[test]
+fn replace_array_of_tables_preserves_header_comment() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shell.toml");
+
+    fs::write(
+        &path,
+        r#"[notifications]
+max_visible = 5
+
+# custom rules note
+[[notifications.rules]]
+app_name = "foo"
+mute = true
+"#,
+    )
+    .expect("write explicit rules shell.toml");
+
+    let mut cfg = ShellConfig::load_from_path(&path).expect("load explicit rules");
+    assert_eq!(cfg.notifications.rules.len(), 1);
+    cfg.notifications.rules.clear();
+    cfg.save_atomic(&path).expect("save cleared rules");
+
+    let written = fs::read_to_string(&path).expect("read cleared rules");
+    assert_contains_all(&written, &["max_visible = 5", "# custom rules note"]);
+    assert_omits_all(&written, &["[[notifications.rules]]", "app_name = \"foo\""]);
+    let reloaded = ShellConfig::load_from_path(&path).expect("reload cleared rules");
+    assert!(reloaded.notifications.rules.is_empty());
+    assert_eq!(reloaded.notifications.max_visible, 5);
+
+    fs::write(
+        &path,
+        r#"# implicit rules note
+[[notifications.rules]]
+app_name = "foo"
+mute = true
+"#,
+    )
+    .expect("write implicit rules shell.toml");
+
+    let mut cfg = ShellConfig::load_from_path(&path).expect("load implicit rules");
+    cfg.notifications.rules.push(crate::NotificationRule {
+        app_name: Some("bar".to_owned()),
+        mute: true,
+        ..crate::NotificationRule::default()
+    });
+    cfg.save_atomic(&path).expect("save updated implicit rules");
+
+    let written = fs::read_to_string(&path).expect("read updated implicit rules");
+    assert_contains_all(&written, &["# implicit rules note", "bar"]);
+    assert_omits_all(&written, &["[[notifications.rules]]"]);
+    let reloaded = ShellConfig::load_from_path(&path).expect("reload updated implicit rules");
+    assert_eq!(reloaded.notifications.rules.len(), 2);
+}
