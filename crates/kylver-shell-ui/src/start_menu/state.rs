@@ -75,7 +75,7 @@ pub const SETTINGS_BUTTON_KEY: &str = "startmenu-settings-btn";
 /// Synthetic collapsible folder identifier for Recent Files in the Home left column.
 pub const RECENT_FOLDER_ID: &str = "__recent__";
 /// Synthetic menu item identifier for the `Reload Theme` action under `appearance`.
-pub const RELOAD_THEME_ITEM_ID: &str = "appearance.reload-theme";
+pub use kylver_services::launcher::RELOAD_THEME_ITEM_ID;
 
 /// Number of rows stepped by `PageUp` / `PageDown`.
 pub const PAGE_STEP: isize = 6;

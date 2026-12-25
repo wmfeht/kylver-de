@@ -4,14 +4,13 @@
 
 use kylver_services::ThemePaletteSummary;
 use kylver_services::launcher::{
-    AppBadge, BuiltInMenuRoute, LauncherActionKind, MenuItem, MenuKind, MenuTree, PinEntry,
-    RecentFile,
+    AppBadge, BuiltInMenuRoute, LauncherActionKind, MenuItem, MenuKind, MenuTree, RecentFile,
+    ensure_reload_theme_item,
 };
 
 use super::selection::Pane;
 use super::{
-    HomeFocus, PinnedTile, RECENT_FOLDER_ID, RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow,
-    TreeRowKind, ViewMode,
+    HomeFocus, PinnedTile, RECENT_FOLDER_ID, StartMenuState, TreeRow, TreeRowKind, ViewMode,
 };
 
 const PIN_SLOT_LABELS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
@@ -151,18 +150,20 @@ impl StartMenuState {
 
     pub(super) fn rebuild_pinned_tiles(&mut self) {
         let mut tiles = Vec::new();
-        let mut push_tile = |id: &str, custom_label: Option<&str>| {
-            let Some(entry) = self.launcher.menu_tree.get(id) else {
-                return;
+        for resolved in self.launcher.pins.resolve_entries(&self.launcher.menu_tree) {
+            if !resolved.available {
+                continue;
+            }
+            let Some(entry) = self.launcher.menu_tree.get(&resolved.id) else {
+                continue;
             };
-            let label = custom_label
-                .map(str::to_owned)
-                .unwrap_or_else(|| entry.label.clone());
-            let detail = tile_detail(&self.launcher.menu_tree, id, entry);
-            let shortcut = PIN_SLOT_LABELS.get(tiles.len()).copied();
+            let detail = tile_detail(&self.launcher.menu_tree, &resolved.id, entry);
+            let shortcut = resolved
+                .shortcut_slot
+                .and_then(|slot| PIN_SLOT_LABELS.get(usize::from(slot - 1)).copied());
             tiles.push(PinnedTile {
                 item_id: entry.id.clone(),
-                label,
+                label: resolved.label,
                 kind: entry.kind,
                 badge: entry.badge,
                 app_id: entry.app_id.clone(),
@@ -171,17 +172,6 @@ impl StartMenuState {
                 action_kind: entry.action_kind.clone(),
                 shortcut,
             });
-        };
-
-        for entry in self.launcher.pins.entries() {
-            match entry {
-                PinEntry::Item { id, label } => push_tile(id, label.as_deref()),
-                PinEntry::Folder { items, .. } => {
-                    for child in items {
-                        push_tile(&child.id, child.label.as_deref());
-                    }
-                }
-            }
         }
 
         self.pinned_tiles = tiles;
@@ -221,29 +211,6 @@ fn tile_detail(tree: &MenuTree, id: &str, entry: &MenuItem) -> String {
     path
 }
 
-/// Ensures the built-in `"appearance.reload-theme"` action is present under `"appearance"`.
 pub(super) fn augment_menu_tree(tree: &mut MenuTree) {
-    if tree.get("appearance").is_none() || tree.get(RELOAD_THEME_ITEM_ID).is_some() {
-        return;
-    }
-    let next_order = tree.order.len();
-    tree.insert(MenuItem {
-        id: RELOAD_THEME_ITEM_ID.to_owned(),
-        parent: "appearance".to_owned(),
-        kind: MenuKind::Action,
-        icon: "refresh".to_owned(),
-        label: "Reload Theme".to_owned(),
-        title: "Reload Theme".to_owned(),
-        description: "Reload Kylver theme TOML files from disk".to_owned(),
-        action_kind: LauncherActionKind::BuiltInRoute {
-            route: BuiltInMenuRoute::Root,
-        },
-        aliases: vec![
-            "reload".to_owned(),
-            "refresh-theme".to_owned(),
-            "theme-reload".to_owned(),
-        ],
-        order: next_order,
-        ..MenuItem::default()
-    });
+    ensure_reload_theme_item(tree);
 }

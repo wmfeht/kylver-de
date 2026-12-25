@@ -75,6 +75,10 @@ pub fn format_theme_display_name(slug: &str) -> String {
         .join(" ")
 }
 
+fn default_pin_available() -> bool {
+    true
+}
+
 /// Summary of a single pinned launcher item from `pins.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedItemSummary {
@@ -88,6 +92,8 @@ pub struct PinnedItemSummary {
     /// Enclosing folder display name when this item belongs to a pinned folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_name: Option<String>,
+    #[serde(default = "default_pin_available")]
+    pub available: bool,
 }
 
 /// Summary of a discovered `.luau` window decoration pack.
