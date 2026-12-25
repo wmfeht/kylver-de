@@ -56,8 +56,8 @@ pub use pins::{
 };
 pub use provider::{DEFAULT_PROVIDER_PRIORITY, ProviderRegistry, SearchContext, SearchProvider};
 pub use recent::{
-    default_recent_xbel_path, format_relative_time, load_recent_files, parse_iso8601_unix,
-    parse_recent_xbel,
+    RecentFilesStatus, default_recent_xbel_path, format_relative_time, load_recent_files,
+    load_recent_files_with_status, parse_iso8601_unix, parse_recent_xbel,
 };
 pub use routes::{
     RELOAD_THEME_ITEM_ID, ResolvedRoute, build_kylver_menu_tree, ensure_reload_theme_item,
@@ -94,6 +94,7 @@ pub struct LauncherSnapshot {
     pub open_windows: Vec<OpenWindowEntry>,
     /// Recently opened local files loaded from XDG `recently-used.xbel`.
     pub recent_files: Vec<RecentFile>,
+    pub recent_files_status: RecentFilesStatus,
     /// Persistent user pins (seeded with sensible defaults when `pins.toml` does not exist).
     pub pins: PinStore,
     /// Built-in Kylver menu tree populated with apps and bundled theme presets.
@@ -122,6 +123,7 @@ impl LauncherSnapshot {
             apps: Vec::new(),
             open_windows: Vec::new(),
             recent_files: Vec::new(),
+            recent_files_status: RecentFilesStatus::Empty,
             pins: PinStore::default(),
             menu_tree,
             theme_palettes: bundled_theme_palettes(),
@@ -170,9 +172,11 @@ impl LauncherSnapshot {
             .filter(|w| !w.stashed)
             .map(OpenWindowEntry::from)
             .collect();
-        let recent_files = recent_xbel_path
-            .map(|p| load_recent_files(p, max_recent))
-            .unwrap_or_default();
+        let (recent_files, recent_files_status) = match recent_xbel_path {
+            _ if max_recent == 0 => (Vec::new(), RecentFilesStatus::Disabled),
+            Some(p) => load_recent_files_with_status(p, max_recent),
+            None => (Vec::new(), RecentFilesStatus::Empty),
+        };
         let pins = PinStore::load_effective(pins_path, &apps);
         let menu_tree = build_kylver_menu_tree(&apps, theme_names);
         let mut theme_palettes = BTreeMap::new();
@@ -186,6 +190,7 @@ impl LauncherSnapshot {
             apps,
             open_windows,
             recent_files,
+            recent_files_status,
             pins,
             menu_tree,
             theme_palettes,

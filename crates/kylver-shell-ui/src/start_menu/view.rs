@@ -21,6 +21,7 @@ use crate::start_menu::state::{
 
 mod compact;
 mod context;
+mod empty;
 mod footer;
 mod header;
 mod lists;

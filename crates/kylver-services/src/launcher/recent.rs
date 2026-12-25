@@ -12,6 +12,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use crate::launcher::model::RecentFile;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecentFilesStatus {
+    #[default]
+    Empty,
+    Loaded,
+    Disabled,
+    Unavailable,
+}
+
 /// Discovers the standard XDG `recently-used.xbel` location.
 #[must_use]
 pub fn default_recent_xbel_path() -> PathBuf {
@@ -27,17 +36,35 @@ pub fn default_recent_xbel_path() -> PathBuf {
 /// Loads up to `limit` newest existing local recent files from `xbel_path`.
 #[must_use]
 pub fn load_recent_files(xbel_path: &Path, limit: usize) -> Vec<RecentFile> {
+    load_recent_files_with_status(xbel_path, limit).0
+}
+
+#[must_use]
+pub fn load_recent_files_with_status(
+    xbel_path: &Path,
+    limit: usize,
+) -> (Vec<RecentFile>, RecentFilesStatus) {
     if limit == 0 {
-        return Vec::new();
+        return (Vec::new(), RecentFilesStatus::Disabled);
     }
-    let Ok(raw) = fs::read_to_string(xbel_path) else {
-        return Vec::new();
+    let raw = match fs::read_to_string(xbel_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), RecentFilesStatus::Empty);
+        }
+        Err(_) => return (Vec::new(), RecentFilesStatus::Unavailable),
     };
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let now = now_unix_seconds();
-    parse_recent_xbel(&raw, home.as_deref(), now, true, limit)
+    let files = parse_recent_xbel(&raw, home.as_deref(), now, true, limit);
+    let status = if files.is_empty() {
+        RecentFilesStatus::Empty
+    } else {
+        RecentFilesStatus::Loaded
+    };
+    (files, status)
 }
 
 /// Parses raw XBEL XML content into up to `limit` newest [`RecentFile`] entries.
@@ -521,6 +548,56 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, existing);
         assert_eq!(files[0].name, "notes & plan.md");
+    }
+
+    #[test]
+    fn load_recent_files_with_status_distinguishes_disabled_empty_unavailable_and_loaded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.xbel");
+        assert_eq!(
+            load_recent_files_with_status(&missing, 0),
+            (Vec::new(), RecentFilesStatus::Disabled)
+        );
+        assert_eq!(
+            load_recent_files_with_status(&missing, 5),
+            (Vec::new(), RecentFilesStatus::Empty)
+        );
+
+        let empty = dir.path().join("empty.xbel");
+        fs::write(&empty, "").expect("write empty");
+        assert_eq!(
+            load_recent_files_with_status(&empty, 5),
+            (Vec::new(), RecentFilesStatus::Empty)
+        );
+
+        let as_dir = dir.path().join("directory.xbel");
+        fs::create_dir(&as_dir).expect("create dir");
+        assert_eq!(
+            load_recent_files_with_status(&as_dir, 5),
+            (Vec::new(), RecentFilesStatus::Unavailable)
+        );
+
+        let invalid_utf8 = dir.path().join("invalid.xbel");
+        fs::write(&invalid_utf8, [0xff, 0xfe]).expect("write invalid utf8");
+        assert_eq!(
+            load_recent_files_with_status(&invalid_utf8, 5),
+            (Vec::new(), RecentFilesStatus::Unavailable)
+        );
+
+        let existing = dir.path().join("doc.txt");
+        fs::write(&existing, b"hi").expect("write doc");
+        let loaded_path = dir.path().join("loaded.xbel");
+        fs::write(
+            &loaded_path,
+            format!(
+                r#"<xbel><bookmark href="file://{}" modified="2026-12-02T17:55:00Z"/></xbel>"#,
+                existing.display()
+            ),
+        )
+        .expect("write loaded");
+        let (files, status) = load_recent_files_with_status(&loaded_path, 5);
+        assert_eq!(status, RecentFilesStatus::Loaded);
+        assert_eq!(files.len(), 1);
     }
 
     #[test]

@@ -127,7 +127,8 @@ impl StartMenuState {
         self.recent_expanded
             && matches!(self.mode, ViewMode::Home)
             && !self.is_in_subfolder()
-            && self.launcher.recent_files != next.recent_files
+            && (self.launcher.recent_files != next.recent_files
+                || self.launcher.recent_files_status != next.recent_files_status)
     }
 
     pub(super) fn reconcile_context_menu(&mut self) {

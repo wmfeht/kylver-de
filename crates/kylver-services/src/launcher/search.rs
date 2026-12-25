@@ -602,6 +602,9 @@ pub fn build_display_rows(
     }
 
     if active == "windows" {
+        if !show_open_windows {
+            return Vec::new();
+        }
         let duplicates = window_duplicate_counts(open_windows);
         return open_windows
             .iter()
@@ -1333,6 +1336,10 @@ mod tests {
 
         let searched = build_display_rows(&tree, &pins, &windows, &[], "root", "spotify", true);
         let browse = build_display_rows(&tree, &pins, &windows, &[], "windows", "", true);
+        assert!(
+            build_display_rows(&tree, &pins, &windows, &[], "windows", "", false).is_empty(),
+            "disabled open windows must return no browse rows"
+        );
         for rows in [searched, browse] {
             let detail = |id: &str| {
                 rows.iter()

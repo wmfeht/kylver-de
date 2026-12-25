@@ -5,11 +5,11 @@ use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::bounded_scroll_with_bar;
 use kylver_services::ThemePaletteSummary;
 use kylver_services::launcher::{DisplayRow, LauncherActionKind, MenuKind};
-use rune::{
-    Cursor, El, Family, LiveRegion, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer,
-    text,
-};
+use rune::{Cursor, El, Family, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer, text};
 
+use super::empty::{
+    browse_empty_state, disabled_provider_banner, disabled_provider_empty_state, search_empty_state,
+};
 use super::{
     ItemIconQuery, PinActionButton, RenderMode, app_icon_tile, apply_row_selection,
     attach_pin_a11y_action, badge_pill, content_viewport, control_surface_fill, inline_pin_button,
@@ -76,15 +76,15 @@ impl Lists<'_> {
         let route_header = self.browse_header(breadcrumbs, count_el);
 
         if self.mode == RenderMode::Interactive && state.browse_rows.is_empty() {
-            return col().w_full().grow(1.0).child(route_header).child(
-                col().w_full().grow(1.0).center().child(
-                    text("No items in this view")
-                        .role("status")
-                        .live_region(LiveRegion::Polite)
-                        .font(scaled_font(look, kit.ty.ui))
-                        .color(kit.c.text_weak),
-                ),
-            );
+            let route = match &state.mode {
+                ViewMode::Browse { route, .. } => route.as_str(),
+                ViewMode::Home => "",
+            };
+            return col()
+                .w_full()
+                .grow(1.0)
+                .child(route_header)
+                .child(browse_empty_state(state, route, look, self.mode));
         }
 
         let total = state.browse_rows.len();
@@ -155,17 +155,33 @@ impl Lists<'_> {
     pub(super) fn search(&self) -> El {
         let state = self.state;
         let scoped = self.scoped_search();
+        let disabled_provider = state.disabled_provider_notice();
         let body = if state.search_rows.is_empty() {
             let scope_empty = scoped
                 .as_ref()
                 .map(|(route, _, title)| (*route, title.as_str()));
-            search_empty_state(state.is_command_mode(), scope_empty, self.look, self.mode)
+            if let Some(provider) = disabled_provider {
+                disabled_provider_empty_state(provider, self.look, self.mode)
+            } else {
+                search_empty_state(state, scope_empty, self.look, self.mode)
+            }
         } else {
             let list_label = scoped.as_ref().map_or_else(
                 || "Search results".to_owned(),
                 |(_, _, t)| format!("Search results in {t}"),
             );
-            self.viewport(list_label, self.search_rows_list())
+            let viewport = self.viewport(list_label, self.search_rows_list());
+            if let Some(provider) = disabled_provider {
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .child(disabled_provider_banner(provider, self.look, self.mode))
+                    .child(viewport)
+            } else {
+                viewport
+            }
         };
 
         let Some((_, breadcrumbs, _)) = scoped else {
@@ -288,7 +304,7 @@ fn breadcrumbs_trail(breadcrumbs: &[String], look: &KylverLook, mode: RenderMode
     trail
 }
 
-fn search_everywhere_button(
+pub(super) fn search_everywhere_button(
     look: &KylverLook,
     mode: RenderMode,
     shortcut: &'static str,
@@ -340,66 +356,6 @@ fn search_everywhere_button(
             });
     }
     btn
-}
-
-fn scoped_empty_detail(route: &str, scope: &str) -> String {
-    match route {
-        "windows" => "Only open windows were searched.".to_owned(),
-        "apps" => "Only installed apps were searched.".to_owned(),
-        "recent" => "Only recent files were searched.".to_owned(),
-        _ => format!("Only items in {scope} were searched."),
-    }
-}
-
-fn search_empty_state(
-    command_mode: bool,
-    scope: Option<(&str, &str)>,
-    look: &KylverLook,
-    mode: RenderMode,
-) -> El {
-    let kit = &look.kit;
-    let (icon, message) = if command_mode {
-        (
-            IconName::Terminal,
-            "Type a command to run · Tab completes $PATH · Shift+Enter runs in terminal".to_owned(),
-        )
-    } else if let Some((_, scope_label)) = scope {
-        (IconName::Search, format!("No matches in {scope_label}"))
-    } else {
-        (
-            IconName::Search,
-            "No matching apps, open windows, files, or actions".to_owned(),
-        )
-    };
-    let mut empty = col()
-        .key("startmenu-search-empty")
-        .w_full()
-        .grow(1.0)
-        .px(24.0)
-        .center()
-        .gap(6.0)
-        .child(look.icon_el(icon, 22.0, kit.c.icon_muted))
-        .child(
-            text(message)
-                .role("status")
-                .live_region(LiveRegion::Polite)
-                .font(scaled_font(look, kit.ty.ui))
-                .color(kit.c.text_weak),
-        );
-    if let Some((route, scope_label)) = scope {
-        empty = empty
-            .child(
-                text(scoped_empty_detail(route, scope_label))
-                    .font(scaled_font(look, kit.ty.small))
-                    .color(kit.c.text_weak),
-            )
-            .child(
-                row()
-                    .pt(6.0)
-                    .child(search_everywhere_button(look, mode, "↵", true)),
-            );
-    }
-    empty
 }
 
 fn section_label(label: &str, look: &KylverLook) -> El {

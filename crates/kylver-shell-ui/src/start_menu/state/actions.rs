@@ -65,14 +65,7 @@ impl StartMenuState {
             }
             Pane::Menu => {
                 let idx = self.pane_selection(Pane::Menu)?;
-                let row = self.tree_rows.get(idx)?;
-                if row.is_folder {
-                    "Open".to_owned()
-                } else if row.item_id == RELOAD_THEME_ITEM_ID {
-                    "Reload Theme".to_owned()
-                } else {
-                    self.action_verb_for(&row.action_kind, &row.label)
-                }
+                self.menu_row_footer_verb(self.tree_rows.get(idx)?)
             }
             Pane::Pinned => {
                 let idx = self.pane_selection(Pane::Pinned)?;
@@ -85,6 +78,22 @@ impl StartMenuState {
             }
         };
         (!label.is_empty()).then_some(label)
+    }
+
+    fn menu_row_footer_verb(&self, row: &super::TreeRow) -> String {
+        if row.is_folder {
+            return "Open".to_owned();
+        }
+        if row.item_id == RELOAD_THEME_ITEM_ID {
+            return "Reload Theme".to_owned();
+        }
+        if matches!(row.row_kind, super::TreeRowKind::RecentNotice(_)) {
+            return match row.action_kind {
+                LauncherActionKind::OpenSettings { .. } => "Open Launcher Settings".to_owned(),
+                _ => String::new(),
+            };
+        }
+        self.action_verb_for(&row.action_kind, &row.label)
     }
 
     pub(crate) fn selected_footer_description(&self) -> Option<String> {
@@ -261,6 +270,10 @@ impl StartMenuState {
     pub fn trigger_open_settings(&mut self, tx: Option<&mut Tx>) {
         self.queue_action(ShellAction::OpenSettings(None));
         self.dismiss(tx);
+    }
+
+    pub fn open_launcher_settings(&mut self, tx: Option<&mut Tx>) {
+        self.dispatch_and_dismiss(ShellAction::OpenSettings(Some("launcher".to_owned())), tx);
     }
 
     pub(super) fn open_file_path(&mut self, path: &Path, tx: Option<&mut Tx>) {

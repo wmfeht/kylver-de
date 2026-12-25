@@ -21,21 +21,19 @@ const OMACAST_FOOTER_HEIGHT: f32 = 46.0;
 const OMACAST_FOOTER_ACTION_SIZE: f32 = 28.0;
 
 fn default_footer_legend(state: &StartMenuState) -> String {
-    let verb = state.selected_footer_verb();
-    let verb = verb.as_deref().unwrap_or("Open");
+    let mut parts = vec!["↑↓ Navigate".to_owned()];
+    if let Some(verb) = state.selected_footer_verb() {
+        parts.push(format!("↵ {verb}"));
+    }
     if state.is_nested_view() {
-        return format!("↑↓ Navigate · ↵ {verb} · Bksp Back · Alt+Home Home · Esc Close");
+        parts.push("Bksp Back".to_owned());
+        parts.push("Alt+Home Home".to_owned());
+    } else if let Some(range) = state.pinned_shortcut_range() {
+        let noun = if range.count == 1 { "Pin" } else { "Pins" };
+        parts.push(format!("{} {noun}", range.label));
     }
-    match state.pinned_shortcut_range() {
-        Some(range) => {
-            let noun = if range.count == 1 { "Pin" } else { "Pins" };
-            format!(
-                "↑↓ Navigate · ↵ {verb} · {} {noun} · Esc Close",
-                range.label
-            )
-        }
-        None => format!("↑↓ Navigate · ↵ {verb} · Esc Close"),
-    }
+    parts.push("Esc Close".to_owned());
+    parts.join(" · ")
 }
 
 fn footer_hint_row(
@@ -104,6 +102,47 @@ fn calculator_legend(action_kind: &LauncherActionKind) -> String {
     }
 }
 
+fn disabled_provider_legend(
+    state: &StartMenuState,
+    provider: crate::start_menu::state::DisabledProvider,
+) -> String {
+    if state.search_rows.is_empty() {
+        return format!(
+            "{} · ↵ Open Launcher Settings · Esc Clear",
+            provider.heading()
+        );
+    }
+    match state.selected_footer_verb() {
+        Some(verb) => format!("{} · ↵ {verb} · Esc Clear", provider.heading()),
+        None => format!("{} · ↑↓ Navigate · Esc Clear", provider.heading()),
+    }
+}
+
+fn scoped_legend(state: &StartMenuState, scope: &str) -> String {
+    let empty = state.search_rows.is_empty();
+    if empty && let Some(notice) = state.scoped_source_notice() {
+        return format!("{} · ↵ Search everywhere · Esc Clear", notice.heading);
+    }
+    let verb = state.selected_footer_verb();
+    scoped_search_legend(scope, empty, verb.as_deref())
+}
+
+fn active_search_legend(state: &StartMenuState) -> String {
+    if let Some(provider) = state.disabled_provider_notice() {
+        return disabled_provider_legend(state, provider);
+    }
+    if let Some(scope) = state.search_scope_label() {
+        return scoped_legend(state, &scope);
+    }
+    if let Some(entry) = state
+        .selected_search_row()
+        .filter(|entry| entry.row.kind == MenuKind::Calculator)
+    {
+        return calculator_legend(&entry.row.action_kind);
+    }
+    search_legend(state)
+}
+
 fn footer_legend(state: &StartMenuState) -> String {
     if state.has_valid_context_menu() {
         return "↑↓ Navigate · ↵ Select · Esc Close menu".to_owned();
@@ -114,18 +153,8 @@ fn footer_legend(state: &StartMenuState) -> String {
     if state.is_command_mode() {
         return "↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear".to_owned();
     }
-    if let Some(scope) = state.search_scope_label().filter(|_| state.is_searching()) {
-        let verb = state.selected_footer_verb();
-        return scoped_search_legend(&scope, state.search_rows.is_empty(), verb.as_deref());
-    }
-    if let Some(entry) = state
-        .selected_search_row()
-        .filter(|entry| entry.row.kind == MenuKind::Calculator)
-    {
-        return calculator_legend(&entry.row.action_kind);
-    }
     if state.is_searching() {
-        return search_legend(state);
+        return active_search_legend(state);
     }
     if !state.query.text.is_empty() {
         return "Esc Clear".to_owned();

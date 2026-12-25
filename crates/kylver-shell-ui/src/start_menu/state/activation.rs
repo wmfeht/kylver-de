@@ -6,7 +6,7 @@ use kylver_services::launcher::{BuiltInMenuRoute, DisplayRow, LauncherActionKind
 use rune::Tx;
 
 use super::selection::{Pane, missing_selection_announcement};
-use super::{RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind};
+use super::{RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind, recent_notice_copy};
 
 struct ListTarget {
     pane: Pane,
@@ -82,6 +82,11 @@ impl StartMenuState {
             }
             TreeRowKind::RecentFile(file) => {
                 self.open_file_path(&file.path, tx);
+            }
+            TreeRowKind::RecentNotice(status) => {
+                if recent_notice_copy(status).opens_settings {
+                    self.open_launcher_settings(tx);
+                }
             }
             TreeRowKind::Menu if row.item_id == RELOAD_THEME_ITEM_ID => self.trigger_reload_theme(),
             TreeRowKind::Menu if row.is_folder => self.open_tree_folder(&row, tx),

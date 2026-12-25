@@ -6,6 +6,7 @@ mod back_and_hints;
 mod calculator;
 mod clipboard_copy;
 mod context_menu;
+mod guidance;
 mod navigation;
 mod panel;
 mod pin_discoverability;

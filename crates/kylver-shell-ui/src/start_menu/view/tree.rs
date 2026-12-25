@@ -3,8 +3,10 @@
 use kylver_kit::icons::{self, IconName};
 use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::bounded_scroll_with_bar;
-use kylver_services::launcher::{LauncherActionKind, RecentFile};
-use rune::{Cursor, El, PointerEvent, PointerPress, TextStyle, Tx, col, el, row, spacer, text};
+use kylver_services::launcher::{LauncherActionKind, RecentFile, RecentFilesStatus};
+use rune::{
+    Cursor, El, LiveRegion, PointerEvent, PointerPress, TextStyle, Tx, col, el, row, spacer, text,
+};
 
 use super::{
     ItemIconQuery, PinActionButton, RenderMode, app_icon_tile, apply_row_selection,
@@ -14,7 +16,7 @@ use super::{
 };
 use crate::start_menu::state::{
     ContextMenuOrigin, MENU_VIEWPORT_KEY, RECENT_FOLDER_ID, StartMenuState, TreeRow, TreeRowKind,
-    tree_row_key,
+    recent_notice_copy, tree_row_key,
 };
 
 const OMACAST_MENU_COL_WIDTH: f32 = 391.0;
@@ -216,30 +218,44 @@ struct TreeRowMeta {
     total: usize,
 }
 
-fn tree_row_visual(item: &TreeRow, meta: TreeRowMeta, look: &KylverLook, mode: RenderMode) -> El {
-    let TreeRowMeta {
-        selected,
-        recent_expanded,
-        position,
-        total,
-    } = meta;
+fn tree_row_shell(item: &TreeRow, meta: TreeRowMeta, look: &KylverLook) -> El {
     let base_row_height = match &item.row_kind {
         TreeRowKind::RecentFile(_) => 42.0,
+        TreeRowKind::RecentNotice(_) => 54.0,
         TreeRowKind::Menu | TreeRowKind::RecentFolder => 38.0,
     };
     let row_height = (base_row_height * look.font_scale().max(1.0)).round();
-
+    let is_notice = matches!(item.row_kind, TreeRowKind::RecentNotice(_));
+    let row_label = if is_notice {
+        format!("{}. {}", item.label, item.description)
+    } else {
+        item.label.clone()
+    };
     let row_el = row()
         .key(tree_row_key(&item.item_id))
         .role("option")
-        .label(item.label.clone())
-        .position_in_set(position, total)
+        .label(row_label)
+        .position_in_set(meta.position, meta.total)
         .w_full()
         .min_h(row_height)
         .px(10.0)
         .gap(10.0)
         .items_center()
         .radius(radius_px(look, 4.0));
+    if is_notice {
+        row_el.live_region(LiveRegion::Polite)
+    } else {
+        row_el
+    }
+}
+
+fn tree_row_visual(item: &TreeRow, meta: TreeRowMeta, look: &KylverLook, mode: RenderMode) -> El {
+    let TreeRowMeta {
+        selected,
+        recent_expanded,
+        ..
+    } = meta;
+    let row_el = tree_row_shell(item, meta, look);
 
     let mut row_el = match &item.row_kind {
         TreeRowKind::RecentFolder => {
@@ -262,6 +278,7 @@ fn tree_row_visual(item: &TreeRow, meta: TreeRowMeta, look: &KylverLook, mode: R
             ))
         }
         TreeRowKind::RecentFile(file) => recent_file(row_el, file, selected, look),
+        TreeRowKind::RecentNotice(_) => recent_notice(row_el, item, selected, look),
         TreeRowKind::Menu => menu_item(row_el, item, selected, look),
     };
     if mode == RenderMode::Interactive && matches!(item.row_kind, TreeRowKind::Menu) {
@@ -352,6 +369,59 @@ fn recent_file(row_el: El, file: &RecentFile, selected: bool, look: &KylverLook)
         );
 
     row_el.pl(24.0).child(file_tile).child(meta_col)
+}
+
+fn recent_notice(row_el: El, item: &TreeRow, selected: bool, look: &KylverLook) -> El {
+    let status = match item.row_kind {
+        TreeRowKind::RecentNotice(status) => status,
+        _ => RecentFilesStatus::Empty,
+    };
+    let kit = &look.kit;
+    let opens_settings = recent_notice_copy(status).opens_settings;
+    let (icon_name, icon_color) = if status == RecentFilesStatus::Unavailable {
+        (IconName::Warning, kit.c.danger.icon)
+    } else {
+        (IconName::Clock, kit.c.icon_muted)
+    };
+    let tile = row()
+        .w(24.0)
+        .h(24.0)
+        .center()
+        .radius(radius_px(look, 4.0))
+        .fill(look.fill.tile)
+        .a11y_hidden()
+        .child(look.icon_el(icon_name, 14.0, icon_color));
+    let meta_col = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(item.label.clone())
+                .font(scaled_font(
+                    look,
+                    TextStyle {
+                        weight: if selected {
+                            kit.ty.ui_medium.weight
+                        } else {
+                            kit.ty.ui.weight
+                        },
+                        ..kit.ty.ui_compact
+                    },
+                ))
+                .color(kit.c.text_base)
+                .truncate(),
+        )
+        .child(
+            text(item.description.clone())
+                .font(scaled_font(look, kit.ty.small))
+                .color(kit.c.text_weak),
+        );
+    let mut out = row_el.pl(24.0).py(6.0).child(tile).child(meta_col);
+    if opens_settings {
+        out = out.child(badge_pill("Settings", look, selected));
+    }
+    out
 }
 
 fn menu_item(row_el: El, item: &TreeRow, selected: bool, look: &KylverLook) -> El {
@@ -462,9 +532,11 @@ fn app_row(row_el: El, item: &TreeRow, selected: bool, look: &KylverLook) -> El 
 
 fn bind_tree_row(mut row_el: El, item: &TreeRow, idx: usize, look: &KylverLook) -> El {
     let kit = &look.kit;
+    let interactive_cursor = !matches!(item.action_kind, LauncherActionKind::None);
+    if interactive_cursor {
+        row_el = row_el.cursor(Cursor::Pointer).press_fill(kit.c.pressed);
+    }
     row_el = row_el
-        .cursor(Cursor::Pointer)
-        .press_fill(kit.c.pressed)
         .on_pointer_move_local(
             move |s: &mut StartMenuState, ev: PointerEvent, tx: &mut Tx| {
                 if !s.hover_tree_row(idx, ev.window()) {
