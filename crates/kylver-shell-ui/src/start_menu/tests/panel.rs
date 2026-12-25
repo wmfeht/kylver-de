@@ -140,13 +140,13 @@ fn panel_background_click_absorbs_without_dismissing_and_preserves_child_clicks(
     menu.panel.on_keyboard_enter();
 
     // Focus the query input by typing a character first, then click a non-interactive area
-    // inside `startmenu-panel` (the passive pinned preview strip).
+    // inside `startmenu-panel` (the passive pinned column heading).
     menu.type_text("a");
     menu.press(Key::Escape);
     assert!(menu.state().query.text.is_empty());
     assert!(menu.actions().is_empty());
 
-    menu.click("startmenu-pinned-preview", FRAME);
+    menu.click("startmenu-pinned-heading", FRAME);
 
     assert!(
         menu.state().visible,

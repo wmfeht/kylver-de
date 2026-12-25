@@ -4,6 +4,7 @@ mod appearance;
 mod compact;
 mod footer;
 mod layout;
+mod paging;
 mod shortcuts;
 mod swatches;
 mod transparency;

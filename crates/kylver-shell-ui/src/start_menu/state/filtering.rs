@@ -122,6 +122,7 @@ impl StartMenuState {
         self.rebuild_all();
         self.sync_announcement_for_pane_switch(Pane::Search, self.active_pane());
         if let Some(tx) = tx {
+            self.reveal_pending_pin(Some(tx));
             tx.focus(QUERY_FIELD_KEY, true);
         }
     }
@@ -167,6 +168,10 @@ impl StartMenuState {
 
     /// Called whenever [`Self::query`] changes to update ranked search results and reset selection.
     pub fn on_query_changed(&mut self) {
+        self.on_query_changed_with_tx(None);
+    }
+
+    pub(crate) fn on_query_changed_with_tx(&mut self, tx: Option<&mut Tx>) {
         self.clear_status_hint();
         self.clear_selection_missing(Pane::Search);
         self.clear_context_menu_raw();
@@ -175,6 +180,7 @@ impl StartMenuState {
         self.clamp_selections();
         if !self.is_searching() {
             self.sync_announcement_for_pane_switch(Pane::Search, self.active_pane());
+            self.reveal_pending_pin(tx);
         }
     }
 

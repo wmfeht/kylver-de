@@ -150,14 +150,17 @@ impl StartMenuState {
         );
         self.sync_announcement_for_pane_switch(prev_pane, self.active_pane());
         if let Some(tx) = tx {
-            self.restore_pane_scroll(
-                PaneScrollRestore {
-                    pane: origin.pane,
-                    scroll_y: origin.scroll_y,
-                    item_moved,
-                },
-                tx,
-            );
+            let revealed = self.reveal_pending_pin(Some(tx));
+            if !(revealed && origin.pane == Pane::Pinned) {
+                self.restore_pane_scroll(
+                    PaneScrollRestore {
+                        pane: origin.pane,
+                        scroll_y: origin.scroll_y,
+                        item_moved,
+                    },
+                    tx,
+                );
+            }
             tx.focus(super::QUERY_FIELD_KEY, true);
         }
     }

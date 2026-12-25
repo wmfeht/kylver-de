@@ -304,6 +304,7 @@ impl StartMenuState {
         self.rebuild_all();
         if let Some(tx) = tx {
             tx.scroll_to_y(MENU_VIEWPORT_KEY, 0.0);
+            self.reveal_pending_pin(Some(tx));
             tx.focus(QUERY_FIELD_KEY, true);
         }
     }
