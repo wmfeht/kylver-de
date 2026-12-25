@@ -26,7 +26,9 @@ pub use extensions::{
     ExtensionHealth, ExtensionSettingsDescriptor, parse_shell_extensions_payload,
 };
 pub use input::{discover_cursor_themes, discover_cursor_themes_in, resolve_keybind_entries};
-pub use reload::{ReloadAllReport, ReloadStatus, ReloadSubsystem, SubsystemReloadOutcome};
+pub use reload::{
+    LauncherReloadStatus, ReloadAllReport, ReloadStatus, ReloadSubsystem, SubsystemReloadOutcome,
+};
 pub use snapshots::*;
 pub use theme_ops::copy_theme_file_on_edit;
 pub use trait_def::KylverSettingsHost;

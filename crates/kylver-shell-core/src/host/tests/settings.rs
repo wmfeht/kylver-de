@@ -144,6 +144,8 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         sync_reply_tx: None,
         clipboard_reply_tx: None,
         clipboard_copy_seq: 0,
+        launch_reply_tx: None,
+        launch_seq: 0,
         bar_factory: None,
         cutouts: DisplayCutouts::empty(),
         bar_anchors: Arc::new(BarAnchorRegistry::new()),
@@ -179,6 +181,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         settings_bin_override: None,
         launched_desktop_apps: None,
         clipboard_override: None,
+        launch_override: None,
         audio_test_sound_override: None,
     };
 

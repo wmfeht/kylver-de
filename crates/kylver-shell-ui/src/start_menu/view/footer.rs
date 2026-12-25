@@ -13,8 +13,9 @@ use super::{
     scaled_font,
 };
 use crate::start_menu::state::{
-    COPY_RETRY_BUTTON_KEY, ClipboardCopyState, LOCK_BUTTON_KEY, StartMenuState,
-    UNPIN_UNDO_BUTTON_KEY,
+    COPY_RETRY_BUTTON_KEY, ClipboardCopyState, LAUNCH_EDIT_BUTTON_KEY,
+    LAUNCH_REMOVE_RECENT_BUTTON_KEY, LAUNCH_RETRY_BUTTON_KEY, LOCK_BUTTON_KEY, LaunchRecoveryState,
+    StartMenuState, UNPIN_UNDO_BUTTON_KEY,
 };
 
 const OMACAST_FOOTER_HEIGHT: f32 = 46.0;
@@ -44,7 +45,8 @@ fn footer_hint_row(
 ) -> El {
     let kit = &look.kit;
     let copy_failed = matches!(state.copy_state, ClipboardCopyState::Failed { .. });
-    let hint_color = if copy_failed {
+    let launch_failed = matches!(state.launch_state, LaunchRecoveryState::Failed { .. });
+    let hint_color = if copy_failed || launch_failed {
         kit.c.danger.fg
     } else {
         kit.c.text_weak
@@ -66,6 +68,8 @@ fn footer_hint_row(
         .child(hint_el);
     if copy_failed {
         hint_row = hint_row.child(retry_copy_button(look, interactive));
+    } else if launch_failed {
+        hint_row = attach_launch_recovery_buttons(hint_row, state, look, interactive);
     } else if state.can_undo_unpin()
         && let Some(undo) = state.last_removed_pin.as_ref()
     {
@@ -263,34 +267,133 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook, interactive: boo
         )
 }
 
-fn retry_copy_button(look: &KylverLook, interactive: bool) -> El {
+struct InlineButtonSpec {
+    key: &'static str,
+    label: &'static str,
+    danger: bool,
+    interactive: bool,
+}
+
+fn inline_footer_button(look: &KylverLook, spec: InlineButtonSpec) -> El {
     let kit = &look.kit;
+    let (fill, border, fg, hover_fill, press_fill) = if spec.danger {
+        (
+            kit.alpha(kit.c.danger.fg, if kit.dark { 0.18 } else { 0.14 }),
+            look.border_danger,
+            kit.c.danger.fg,
+            kit.alpha(kit.c.danger.fg, if kit.dark { 0.28 } else { 0.22 }),
+            kit.alpha(kit.c.danger.fg, if kit.dark { 0.36 } else { 0.30 }),
+        )
+    } else {
+        (
+            control_surface_fill(look),
+            kit.c.border_base,
+            kit.c.text_base,
+            TableStyle::from_kit(kit).selected,
+            kit.c.pressed,
+        )
+    };
     let btn = row()
-        .key(COPY_RETRY_BUTTON_KEY)
+        .key(spec.key)
         .px(6.0)
         .py(1.0)
         .items_center()
         .radius(radius_px(look, 4.0))
-        .fill(kit.alpha(kit.c.danger.fg, if kit.dark { 0.18 } else { 0.14 }))
-        .border(1.0, look.border_danger)
+        .fill(fill)
+        .border(1.0, border)
         .child(
-            text("Retry")
+            text(spec.label)
                 .font(scaled_font(look, kit.ty.small_medium))
-                .color(kit.c.danger.fg),
+                .color(fg),
         );
-    if !interactive {
+    if !spec.interactive {
         return btn;
     }
     btn.role("button")
-        .label("Retry")
-        .help("Retry copying to clipboard (Ctrl+C)")
+        .label(spec.label)
         .cursor(Cursor::Pointer)
-        .hover_fill(kit.alpha(kit.c.danger.fg, if kit.dark { 0.28 } else { 0.22 }))
-        .press_fill(kit.alpha(kit.c.danger.fg, if kit.dark { 0.36 } else { 0.30 }))
+        .hover_fill(hover_fill)
+        .press_fill(press_fill)
         .focus_ring(2.0, -2.0, kit.c.border_focus)
-        .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+}
+
+fn retry_copy_button(look: &KylverLook, interactive: bool) -> El {
+    let btn = inline_footer_button(
+        look,
+        InlineButtonSpec {
+            key: COPY_RETRY_BUTTON_KEY,
+            label: "Retry",
+            danger: true,
+            interactive,
+        },
+    );
+    if !interactive {
+        return btn;
+    }
+    btn.help("Retry copying to clipboard (Ctrl+C)").on_press(
+        |s: &mut StartMenuState, tx: &mut Tx| {
             s.retry_clipboard_copy(Some(tx));
-        })
+        },
+    )
+}
+
+fn attach_launch_recovery_buttons(
+    mut hint_row: El,
+    state: &StartMenuState,
+    look: &KylverLook,
+    interactive: bool,
+) -> El {
+    let mut edit = inline_footer_button(
+        look,
+        InlineButtonSpec {
+            key: LAUNCH_EDIT_BUTTON_KEY,
+            label: "Edit",
+            danger: false,
+            interactive,
+        },
+    );
+    let mut retry = inline_footer_button(
+        look,
+        InlineButtonSpec {
+            key: LAUNCH_RETRY_BUTTON_KEY,
+            label: "Retry",
+            danger: true,
+            interactive,
+        },
+    );
+    if interactive {
+        edit = edit
+            .help("Restore query and selection for editing")
+            .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+                s.edit_failed_launch(Some(tx));
+            });
+        retry = retry.help("Retry the failed launch").on_press(
+            |s: &mut StartMenuState, tx: &mut Tx| {
+                s.retry_failed_launch(Some(tx));
+            },
+        );
+    }
+    hint_row = hint_row.child(edit).child(retry);
+    if state.can_remove_missing_recent() {
+        let mut remove = inline_footer_button(
+            look,
+            InlineButtonSpec {
+                key: LAUNCH_REMOVE_RECENT_BUTTON_KEY,
+                label: "Remove",
+                danger: true,
+                interactive,
+            },
+        );
+        if interactive {
+            remove = remove
+                .help("Remove missing entry from recent files")
+                .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+                    s.remove_missing_recent_entry(Some(tx));
+                });
+        }
+        hint_row = hint_row.child(remove);
+    }
+    hint_row
 }
 
 fn undo_unpin_button(look: &KylverLook, label: &str, interactive: bool) -> El {

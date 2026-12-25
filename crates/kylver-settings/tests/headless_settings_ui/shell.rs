@@ -243,3 +243,67 @@ fn assert_providers_disabled(cfg: &kylver_services::LauncherConfig) {
     assert!(!cfg.enable_command_runner);
     assert!(!cfg.confirm_power_actions);
 }
+
+#[test]
+fn launcher_reload_distinguishes_requested_empty_completed_and_failed() {
+    use kylver_settings::host::LauncherReloadStatus;
+
+    let (host, mut state) = page_state(SettingsPage::Launcher);
+
+    state.reload_launcher();
+    assert_eq!(state.status_banner.as_deref(), Some("Reload requested"));
+    assert!(state.save_error.is_none());
+
+    host.set_launcher_reload_result(Ok(LauncherReloadStatus::Completed {
+        apps: 0,
+        windows: 0,
+        recent: 0,
+        recent_empty: true,
+        recent_disabled: false,
+    }));
+    state.reload_launcher();
+    assert_eq!(
+        state.status_banner.as_deref(),
+        Some("Reloaded launcher providers (empty)")
+    );
+    assert!(state.save_error.is_none());
+
+    host.set_launcher_reload_result(Ok(LauncherReloadStatus::Completed {
+        apps: 5,
+        windows: 1,
+        recent: 0,
+        recent_empty: false,
+        recent_disabled: true,
+    }));
+    state.reload_launcher();
+    assert_eq!(
+        state.status_banner.as_deref(),
+        Some("Reloaded launcher providers (5 apps, 1 windows, recent files disabled)")
+    );
+    assert!(state.save_error.is_none());
+
+    host.set_launcher_reload_result(Ok(LauncherReloadStatus::Completed {
+        apps: 12,
+        windows: 2,
+        recent: 4,
+        recent_empty: false,
+        recent_disabled: false,
+    }));
+    state.reload_launcher();
+    assert_eq!(
+        state.status_banner.as_deref(),
+        Some("Reloaded launcher providers (12 apps, 2 windows, 4 recent)")
+    );
+    assert!(state.save_error.is_none());
+
+    host.set_launcher_reload_result(Err(
+        "Launcher rescan failed: could not read recently-used.xbel".to_owned(),
+    ));
+    state.reload_launcher();
+    assert!(state.status_banner.is_none());
+    assert_eq!(
+        state.save_error.as_deref(),
+        Some("Launcher rescan failed: could not read recently-used.xbel")
+    );
+    assert_eq!(host.launcher_reloads(), 5);
+}

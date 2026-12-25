@@ -217,12 +217,7 @@ pub fn open_recent_file_with_env(
     wayland_display: Option<&str>,
     xwayland_display: Option<&str>,
 ) -> Result<(), ServiceError> {
-    if !path.exists() {
-        return Err(ServiceError::Launcher(format!(
-            "recent file does not exist: {}",
-            path.display()
-        )));
-    }
+    std::fs::metadata(path)?;
     let mut cmd = build_open_file_command(path, activation_token)?;
     if let Some(wd) = wayland_display.filter(|s| !s.is_empty()) {
         cmd.env("WAYLAND_DISPLAY", wd);

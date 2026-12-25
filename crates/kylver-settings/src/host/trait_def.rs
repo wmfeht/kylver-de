@@ -180,8 +180,8 @@ settings_host! {
         /// Requests `kylver-shell` to refresh launcher `.desktop` apps, pins, and recent files.
         ///
         /// # Errors
-        /// Returns a human-readable error string if IPC fails.
-        fn reload_launcher(&self) -> Result<(), String>;
+        /// Returns a human-readable error string if IPC or provider rescan fails.
+        fn reload_launcher(&self) -> Result<super::LauncherReloadStatus, String>;
 
         /// Shows or hides the status bar via compositor IPC.
         ///

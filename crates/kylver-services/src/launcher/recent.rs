@@ -10,15 +10,32 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
+use crate::ServiceError;
+use crate::config::write_file_atomic;
 pub use crate::launcher::model::RecentFile;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum RecentFilesStatus {
     #[default]
     Empty,
     Loaded,
     Disabled,
     Unavailable,
+}
+
+impl RecentFilesStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Loaded => "loaded",
+            Self::Disabled => "disabled",
+            Self::Unavailable => "unavailable",
+        }
+    }
 }
 
 /// Discovers the standard XDG `recently-used.xbel` location.
@@ -65,6 +82,72 @@ pub fn load_recent_files_with_status(
         RecentFilesStatus::Loaded
     };
     (files, status)
+}
+
+pub fn remove_recent_file(xbel_path: &Path, target_path: &Path) -> Result<bool, ServiceError> {
+    let raw = match fs::read_to_string(xbel_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(ServiceError::Io(source)),
+    };
+    let (updated, removed) = remove_recent_xbel_entry(&raw, target_path);
+    if removed {
+        write_file_atomic(xbel_path, updated.as_bytes())?;
+    }
+    Ok(removed)
+}
+
+#[must_use]
+pub fn remove_recent_xbel_entry(raw: &str, target_path: &Path) -> (String, bool) {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    let mut removed = false;
+    while let Some(start) = rest.find("<bookmark ") {
+        let Some((attrs, tag_end, end_offset)) = bookmark_span(&rest[start..]) else {
+            break;
+        };
+        let matches = Bookmark(attrs)
+            .path()
+            .is_some_and(|path| path == target_path);
+        if matches {
+            out.push_str(strip_trailing_indent(&rest[..start]));
+            rest = strip_leading_newline(&rest[start + end_offset..]);
+            removed = true;
+        } else {
+            out.push_str(&rest[..start + tag_end]);
+            rest = &rest[start + tag_end..];
+        }
+    }
+    out.push_str(rest);
+    (out, removed)
+}
+
+fn bookmark_span(slice: &str) -> Option<(&str, usize, usize)> {
+    let open_end = slice.find('>')?;
+    let attrs = &slice["<bookmark ".len()..open_end];
+    let after_open = open_end + 1;
+    if attrs.trim_end().ends_with('/') {
+        return Some((attrs, after_open, after_open));
+    }
+    let close_rel = slice[after_open..].find("</bookmark>")?;
+    let end_offset = after_open + close_rel + "</bookmark>".len();
+    Some((attrs, end_offset, end_offset))
+}
+
+fn strip_trailing_indent(prefix: &str) -> &str {
+    let trimmed = prefix.trim_end_matches([' ', '\t']);
+    if trimmed.is_empty() || trimmed.ends_with('\n') {
+        trimmed
+    } else {
+        prefix
+    }
+}
+
+fn strip_leading_newline(suffix: &str) -> &str {
+    suffix
+        .strip_prefix("\r\n")
+        .or_else(|| suffix.strip_prefix('\n'))
+        .unwrap_or(suffix)
 }
 
 /// Parses raw XBEL XML content into up to `limit` newest [`RecentFile`] entries.
@@ -778,5 +861,64 @@ mod tests {
                 "expected invalid timestamp to return None: {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn remove_recent_xbel_entry_drops_matching_self_closing_and_block_bookmarks() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbel version="1.0">
+  <bookmark href="file:///home/alice/missing%20file.txt" modified="2026-12-02T17:48:00Z"/>
+  <bookmark href="file:///home/alice/keep.txt" modified="2026-12-02T17:49:00Z">
+    <info>
+      <metadata owner="http://freedesktop.org"/>
+    </info>
+  </bookmark>
+  <bookmark href="file:///home/alice/missing%20file.txt" modified="2026-12-02T17:50:00Z">
+    <info/>
+  </bookmark>
+</xbel>
+"#;
+        let (updated, removed) =
+            remove_recent_xbel_entry(xml, Path::new("/home/alice/missing file.txt"));
+        assert!(removed);
+        assert!(!updated.contains("missing%20file.txt"));
+        assert!(updated.contains("keep.txt"));
+        assert!(updated.contains("<metadata owner=\"http://freedesktop.org\"/>"));
+
+        let (unchanged, removed_again) =
+            remove_recent_xbel_entry(&updated, Path::new("/home/alice/missing file.txt"));
+        assert!(!removed_again);
+        assert_eq!(unchanged, updated);
+    }
+
+    #[test]
+    fn remove_recent_file_handles_missing_and_unreadable_xbel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_xbel = dir.path().join("missing.xbel");
+        assert!(
+            !remove_recent_file(&missing_xbel, Path::new("/tmp/deleted.txt")).expect("missing ok")
+        );
+
+        let dir_xbel = dir.path().join("dir.xbel");
+        fs::create_dir(&dir_xbel).expect("create dir");
+        assert!(remove_recent_file(&dir_xbel, Path::new("/tmp/deleted.txt")).is_err());
+
+        let xbel = dir.path().join("recently-used.xbel");
+        let target = dir.path().join("gone.md");
+        let keep = dir.path().join("stay.md");
+        fs::write(&keep, b"ok").expect("write keep");
+        fs::write(
+            &xbel,
+            format!(
+                "<xbel>\n  <bookmark href=\"file://{}\" modified=\"2026-12-02T17:50:00Z\"/>\n  <bookmark href=\"file://{}\" modified=\"2026-12-02T17:49:00Z\"/>\n</xbel>\n",
+                target.display(),
+                keep.display()
+            ),
+        )
+        .expect("write xbel");
+        assert!(remove_recent_file(&xbel, &target).expect("remove ok"));
+        let after = fs::read_to_string(&xbel).expect("read after");
+        assert!(!after.contains("gone.md"));
+        assert!(after.contains("stay.md"));
     }
 }

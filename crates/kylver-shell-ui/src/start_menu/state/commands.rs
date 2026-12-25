@@ -6,6 +6,7 @@ use kylver_services::launcher::ResolvedRoute;
 use kylver_shell_core::{ShellAction, ShellDispatcher};
 use serde_json::{Value, json};
 
+use super::launch_recovery::{LaunchResultPayload, RemoveRecentPayload};
 use super::routes::{canonical_key_for_resolved, canonical_key_for_route};
 use super::{START_MENU_ID, StartMenuState, ViewMode};
 
@@ -41,6 +42,10 @@ impl ClipboardCopyResultPayload {
     }
 }
 
+fn require_json_arg<'a>(action: &str, arg: Option<&'a str>) -> Result<&'a str, String> {
+    arg.ok_or_else(|| format!("launcher `{action}` requires a JSON payload"))
+}
+
 impl StartMenuState {
     /// Handles a relayed `launcher_command` (`toggle`, `show`, `summon`, `close`, `hide`,
     /// `refresh`, `pin`, `unpin`, `clipboard-result`, `status`).
@@ -68,6 +73,8 @@ impl StartMenuState {
             // Invalid pin arguments return before draining already queued actions.
             "pin" | "unpin" => Ok(self.pin_command(&normalized, route_arg)?),
             "clipboard-result" => self.clipboard_result_command(route_arg),
+            "launch-result" => self.async_result_command("launch-result", route_arg),
+            "remove-recent-result" => self.async_result_command("remove-recent-result", route_arg),
             "status" => Ok(self.status_json()),
             other => Err(format!("unknown launcher command `{other}`")),
         };
@@ -154,7 +161,12 @@ impl StartMenuState {
     fn refresh_command(&mut self) -> Value {
         let saved = self.capture_selections();
         let outcome = self.rebuild_and_restore(saved);
-        if !outcome.active_disappeared && !self.active_selection_invalidated() {
+        let can_clear_hint = !outcome.active_disappeared && !self.active_selection_invalidated();
+        let launch_idle = matches!(
+            self.launch_state,
+            super::launch_recovery::LaunchRecoveryState::Idle
+        );
+        if can_clear_hint && launch_idle {
             self.clear_status_hint();
         }
         json!({
@@ -182,6 +194,33 @@ impl StartMenuState {
             "applied": applied,
             "ok": payload.ok,
         }))
+    }
+
+    fn async_result_command(&mut self, action: &str, arg: Option<&str>) -> Result<Value, String> {
+        let raw = require_json_arg(action, arg)?;
+        match action {
+            "launch-result" => {
+                let payload = LaunchResultPayload::parse(raw)?;
+                let applied = self.apply_launch_result(&payload);
+                Ok(json!({
+                    "panel_id": START_MENU_ID,
+                    "applied": applied,
+                    "ok": payload.ok,
+                    "visible": self.visible,
+                }))
+            }
+            "remove-recent-result" => {
+                let payload = RemoveRecentPayload::parse(raw)?;
+                let applied = self.apply_remove_recent_result(&payload);
+                Ok(json!({
+                    "panel_id": START_MENU_ID,
+                    "applied": applied,
+                    "ok": payload.ok,
+                    "removed": payload.removed,
+                }))
+            }
+            other => Err(format!("unknown launcher command `{other}`")),
+        }
     }
 
     fn pin_command(&mut self, action: &str, arg: Option<&str>) -> Result<Value, String> {
