@@ -2,6 +2,7 @@
 
 mod bar;
 mod layers;
+mod patch;
 mod power;
 
 use crate::idle::{DEFAULT_LOCK_SECS, DEFAULT_SCREENSAVER_SECS};

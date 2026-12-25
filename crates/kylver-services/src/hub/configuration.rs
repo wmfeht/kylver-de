@@ -84,11 +84,12 @@ impl ServiceHub {
     where
         F: FnOnce(&mut ShellConfig),
     {
-        let mut next = self.snapshot().config;
+        let base = self.snapshot().config;
+        let mut next = base.clone();
         mutate(&mut next);
         let next = next.normalized();
         if let Some(path) = self.inner.paths.shell_config.as_deref() {
-            next.save_atomic(path)?;
+            ShellConfig::save_diff_atomic(path, &base, &next)?;
         }
         self.inner.apply_config(&next);
         Ok(next)

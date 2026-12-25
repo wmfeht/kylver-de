@@ -21,6 +21,7 @@ mod atomic;
 mod bar;
 mod capture;
 mod extensions;
+mod patch;
 mod power;
 
 pub(crate) use atomic::{write_file_atomic, write_file_atomic_private};
@@ -326,23 +327,22 @@ impl ShellConfig {
         slug: &str,
         tone: ThemeTone,
     ) -> Result<(), ServiceError> {
-        check_user_config_path(path)?;
-        let mut doc = match fs::read_to_string(path) {
-            Ok(raw) => raw
-                .parse::<toml_edit::DocumentMut>()
-                .map_err(|err| ServiceError::Config(err.to_string()))?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => toml_edit::DocumentMut::new(),
-            Err(err) => return Err(err.into()),
-        };
-        let variants = doc
-            .entry("theme_variants")
-            .or_insert(toml_edit::table())
-            .as_table_like_mut()
-            .ok_or_else(|| ServiceError::Config("theme_variants must be a table".to_owned()))?;
-        variants.insert(slug, toml_edit::value(tone.as_str()));
-        let text = doc.to_string();
-        Self::from_toml_str(&text)?;
-        write_file_atomic(path, text.as_bytes())
+        let tone_str = tone.as_str();
+        patch::update_shell_toml_atomic(path, |doc, existing| {
+            if let Some(raw) = existing {
+                let _ = patch::parse_canonical_shell_config(raw)?;
+            }
+            let variants = doc
+                .entry("theme_variants")
+                .or_insert(toml_edit::table())
+                .as_table_like_mut()
+                .ok_or_else(|| ServiceError::Config("theme_variants must be a table".to_owned()))?;
+            if variants.get(slug).and_then(|item| item.as_str()) == Some(tone_str) {
+                return Ok(false);
+            }
+            variants.insert(slug, toml_edit::value(tone_str));
+            Ok(true)
+        })
     }
 
     /// Derives a presentation snapshot from the unmodified theme (including live previews).
@@ -501,20 +501,24 @@ impl ShellConfig {
         }
     }
 
-    /// Persists `self` atomically to `path` via a sibling temporary file + POSIX rename so
-    /// concurrent watchers never observe a partially written file.
-    ///
-    /// Refuses to write into immutable system/data layers (such as `/usr/share/kylver/shell.toml`
-    /// or `~/.local/share/kylver/shell.toml`); callers must persist only to the per-user config
-    /// path (`~/.config/kylver/shell.toml`).
+    /// Updates only keys changed relative to the existing user file, preserving unrelated tables,
+    /// comments, future keys, and formatting atomically.
     ///
     /// # Errors
-    /// Returns [`ServiceError::Config`] if `path` targets an immutable system/data layer, or
-    /// [`ServiceError`] if serialization, temp-file creation, sync, or rename fails.
+    /// Returns [`ServiceError::Config`] if `path` targets an immutable system/data layer or the
+    /// existing file is malformed, or [`ServiceError`] if serialization or file I/O fails.
     pub fn save_atomic(&self, path: &Path) -> Result<(), ServiceError> {
-        check_user_config_path(path)?;
-        let toml_text = self.clone().normalized().to_toml_string_pretty()?;
-        write_file_atomic(path, toml_text.as_bytes())
+        patch::save_shell_atomic(self, path)
+    }
+
+    /// Updates only keys that differ between `base` and `next` in `path`, keeping inherited
+    /// lower-layer defaults, unrelated tables, comments, and future keys intact atomically.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::Config`] if `path` targets an immutable system/data layer or the
+    /// existing file is malformed, or [`ServiceError`] if serialization or file I/O fails.
+    pub fn save_diff_atomic(path: &Path, base: &Self, next: &Self) -> Result<(), ServiceError> {
+        patch::save_shell_diff_atomic(path, base, next)
     }
 
     /// Returns a normalized copy with all numeric bounds clamped and collections cleaned.
