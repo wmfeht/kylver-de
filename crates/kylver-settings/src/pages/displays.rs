@@ -33,17 +33,21 @@ mod hdr_capture;
 mod hdr_window_drawers;
 mod hdr_windows;
 mod lighting;
+mod search;
 mod selected;
+mod target_bar;
 
 use arrangement::arrangement_section;
-pub use arrangement::{QuickAlign, compute_quick_align};
+pub use arrangement::{QuickAlign, compute_quick_align, reference_output};
 pub use lighting::{NightLightSchedule, kelvin_to_rune_color, toggle_night_light};
 use lighting::{brightness_section, night_light_section};
 use selected::selected_display_section;
 pub use selected::{
-    SCALE_PRESETS, collect_refresh_rates_for_resolution, collect_sorted_modes, factor_to_scale_120,
-    format_mode_label, format_refresh_label, scale_120_to_factor,
+    SCALE_PRESETS, collect_refresh_rates_for_resolution, collect_sorted_modes,
+    collect_unique_resolutions, factor_to_scale_120, format_mode_label, format_refresh_label,
+    format_resolution_label, pick_refresh_rate_for_resolution, scale_120_to_factor,
 };
+pub(crate) use target_bar::target_bar;
 
 /// Searchable keywords for global settings search across the Displays & Color page.
 pub const SEARCH_KEYWORDS: &str = "displays display monitors monitor arrangement position align snap left right top center resolution refresh rate hz high refresh 120hz 144hz 240hz vrr variable refresh rate adaptive sync freesync gsync scale scaling rotation transform orientation mirror duplicate tearing screen tearing async page flip vsync low latency gaming brightness backlight ddc internal external night light color temperature kelvin warm amber schedule sunset sunrise custom manual ctm hdr high dynamic range pq st2084 bt2020 10-bit sdr white nits gamma 2.2 2.4 eotf tone mapping bt2390 inverse tone map autohdr peak luminance calibration per-window screenshot streaming recording discord";
@@ -69,44 +73,16 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
 }
 
 fn selected_display(state: &SettingsState) -> Option<&OutputSummary> {
-    state
-        .selected_display_draft()
-        .or_else(|| state.display_draft_outputs.first())
-}
-
-fn always_visible_matches(
-    state: &SettingsState,
-    selected: Option<&OutputSummary>,
-    query: &SearchQuery,
-) -> bool {
-    arrangement::matches_query(state, selected, query)
-        || lighting::brightness_matches_query(state, selected, query)
-        || lighting::night_light_matches_query(state, query)
-        || hdr::capture_matches_query(query)
-        || hdr_windows::matches_query(state, query)
+    if state.selected_display_connector.is_some() {
+        state.selected_display_draft()
+    } else {
+        state.display_draft_outputs.first()
+    }
 }
 
 fn wizard_active_on(state: &SettingsState, sel: &OutputSummary) -> bool {
     let wizard = &state.hdr.calibration_wizard;
     wizard.is_active() && wizard.active_output() == Some(sel.name.as_str())
-}
-
-fn selected_section_matches(
-    state: &SettingsState,
-    sel: &OutputSummary,
-    query: &SearchQuery,
-) -> bool {
-    wizard_active_on(state, sel)
-        || selected::matches_query(state, sel, query)
-        || hdr::calibration_matches_query(state, sel, query)
-}
-
-fn matches_any_meta(state: &SettingsState, query: &SearchQuery) -> bool {
-    let selected = selected_display(state);
-    if always_visible_matches(state, selected, query) {
-        return true;
-    }
-    selected.is_some_and(|sel| selected_section_matches(state, sel, query))
 }
 
 #[must_use]
@@ -115,7 +91,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
         return Vec::new();
     }
     let selected = selected_display(state);
-    let mut hits = Vec::new();
+    let mut hits = search::output_search_hits(state, query);
     if let Some(sel) = selected {
         hits.extend(hdr::search_hits(state, sel, query));
     }
@@ -128,18 +104,7 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     if query.is_empty() {
         return true;
     }
-    matches_any_meta(state, query) || matches_output(state, query)
-}
-
-fn matches_output(state: &SettingsState, query: &SearchQuery) -> bool {
-    outputs_match_query(&state.displays.outputs, query)
-        || outputs_match_query(&state.display_draft_outputs, query)
-}
-
-fn outputs_match_query(outputs: &[OutputSummary], query: &SearchQuery) -> bool {
-    outputs
-        .iter()
-        .any(|out| query.matches_fields(&[&out.name, &out.make, &out.model, &out.description]))
+    search::matches_any_meta(state, query) || search::matches_output(state, query)
 }
 
 #[must_use]
@@ -189,11 +154,12 @@ fn append_sections(
     query: &SearchQuery,
     out: &mut Vec<El>,
 ) {
+    let selected = selected_display(state);
     let ctx = SectionContext {
         state,
-        selected: selected_display(state),
+        selected,
         query,
-        output_hit: !query.is_empty() && matches_output(state, query),
+        output_hit: search::selected_matches_output(state, selected, query),
     };
     let mut sections = DisplaySections {
         out,
@@ -209,9 +175,14 @@ fn append_core_sections(
     menu_layer: &mut Vec<El>,
     sections: &mut DisplaySections<'_>,
 ) {
-    sections.append("ARRANGEMENT", arrangement_section(ctx));
     append_selected_section(ctx, menu_layer, sections);
-    sections.append("BRIGHTNESS", brightness_section(ctx));
+    sections.append("ARRANGE", arrangement_section(ctx));
+    let brightness_heading = if ctx.selected.is_some() {
+        "OTHER DISPLAY BRIGHTNESS"
+    } else {
+        "BRIGHTNESS"
+    };
+    sections.append(brightness_heading, brightness_section(ctx));
     sections.append(
         "NIGHT LIGHT & COLOR TEMPERATURE",
         night_light_section(ctx.state, &ctx.state.look, ctx.query),
@@ -226,7 +197,11 @@ fn append_selected_section(
     if let Some(sel) = ctx.selected
         && let Some(card) = selected_display_section(ctx, sel, menu_layer)
     {
-        sections.append(&format!("SELECTED DISPLAY ({})", sel.name), Some(card));
+        let label = crate::display_identity::format_display_label(
+            &ctx.state.display_draft_outputs,
+            &sel.name,
+        );
+        sections.append(&format!("DISPLAY \u{00B7} {label}"), Some(card));
     } else if ctx.state.display_draft_has_changes() {
         sections.draft_actions();
     }

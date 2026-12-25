@@ -587,9 +587,7 @@ impl SettingsState {
         self.nav.rail.pending_scroll = true;
         self.nav.page_scroll.pending_offset = None;
         self.nav.page_scroll.mark_awaiting_sync();
-        if let Some(conn) = target.connector.as_deref()
-            && self.displays.outputs.iter().any(|o| o.name == conn)
-        {
+        if let Some(conn) = target.connector.as_deref() {
             self.select_display(conn);
         }
         if let Some(ext_id) = target.extension_id.as_deref() {

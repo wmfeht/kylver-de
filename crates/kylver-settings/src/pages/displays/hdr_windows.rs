@@ -572,6 +572,9 @@ fn connector_hdr_badge(state: &SettingsState, look: &KylverLook, connector: &str
     if connector.trim().is_empty() {
         return badge_pill(look, "All outputs", BadgeTone::Muted);
     }
+    let short_label =
+        crate::display_identity::display_identity_for(&state.displays.outputs, connector)
+            .map_or_else(|| connector.to_owned(), |id| id.short_label);
     let hdr_on = state
         .displays
         .outputs
@@ -581,11 +584,15 @@ fn connector_hdr_badge(state: &SettingsState, look: &KylverLook, connector: &str
     if hdr_on {
         badge_pill(
             look,
-            format!("{connector} \u{00B7} HDR ON"),
+            format!("{short_label} \u{00B7} HDR ON"),
             BadgeTone::Accent,
         )
     } else {
-        badge_pill(look, format!("{connector} \u{00B7} SDR"), BadgeTone::Muted)
+        badge_pill(
+            look,
+            format!("{short_label} \u{00B7} SDR"),
+            BadgeTone::Muted,
+        )
     }
 }
 

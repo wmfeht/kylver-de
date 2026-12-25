@@ -10,8 +10,8 @@ use kylver_protocol::ipc::OutputSummary;
 use rune::{Cursor, Drag, El, Key, KeyEvent, Phase, Tx, col, el, row, text};
 use std::rc::Rc;
 
-const MONITOR_CANVAS_HEIGHT: f32 = 210.0;
-const MONITOR_CANVAS_PADDING: f32 = 24.0;
+const MONITOR_CANVAS_HEIGHT: f32 = 156.0;
+const MONITOR_CANVAS_PADDING: f32 = 18.0;
 
 /// Transient layout and drag state owned by [`SettingsState`] for [`super::monitor_arrangement_canvas`].
 #[derive(Clone, Debug, Default)]
@@ -20,6 +20,8 @@ pub struct MonitorCanvasState {
     pub canvas_width: f32,
     /// Connector name of the monitor tile currently being dragged, if any.
     pub dragging_name: Option<String>,
+    /// Connector name currently highlighted by the in-window Identify control.
+    pub identify_target: Option<String>,
     /// Starting logical `(x, y)` of the dragged monitor when the pointer pressed down.
     pub drag_origin_logical: (i32, i32),
     /// Starting pointer `(x, y)` in canvas-local pixels when the pointer pressed down.
@@ -128,7 +130,38 @@ pub(super) struct Arrangement<'a> {
     pub state: &'a MonitorCanvasState,
     pub look: &'a KylverLook,
     pub outputs: &'a [OutputSummary],
+    pub all_outputs: &'a [OutputSummary],
     pub selected_name: Option<&'a str>,
+    pub identify_target: Option<&'a str>,
+}
+
+fn empty_canvas(look: &KylverLook) -> El {
+    let c = &look.kit.c;
+    row()
+        .key("displays-arrangement-canvas-empty")
+        .w_full()
+        .h(MONITOR_CANVAS_HEIGHT)
+        .center()
+        .radius(look.round(10.0))
+        .fill(c.bg_base)
+        .border(1.0, panel_border(look))
+        .child(
+            text("No displays detected")
+                .font(body_font(look))
+                .color(c.text_muted),
+        )
+}
+
+fn identity_list(
+    all_outputs: &[OutputSummary],
+    outputs: &[OutputSummary],
+) -> Vec<crate::display_identity::DisplayIdentity> {
+    let source = if all_outputs.is_empty() {
+        outputs
+    } else {
+        all_outputs
+    };
+    crate::display_identity::display_identities(source)
 }
 
 pub(super) fn render(
@@ -140,27 +173,16 @@ pub(super) fn render(
         state: canvas_state,
         look,
         outputs,
+        all_outputs,
         selected_name,
+        identify_target,
     } = spec;
-    let kit = &look.kit;
-    let c = &kit.c;
 
     if outputs.is_empty() {
-        return row()
-            .key("displays-arrangement-canvas-empty")
-            .w_full()
-            .h(MONITOR_CANVAS_HEIGHT)
-            .center()
-            .radius(look.round(10.0))
-            .fill(c.bg_base)
-            .border(1.0, panel_border(look))
-            .child(
-                text("No displays detected")
-                    .font(body_font(look))
-                    .color(c.text_muted),
-            );
+        return empty_canvas(look);
     }
 
+    let identities = identity_list(all_outputs, outputs);
     let base_rects: Vec<LogicalMonitorRect> = outputs
         .iter()
         .map(LogicalMonitorRect::from_output)
@@ -177,15 +199,14 @@ pub(super) fn render(
     let mut canvas = canvas_frame(look);
     for (idx, output) in outputs.iter().enumerate() {
         let rect = canvas_state.preview(&layout.base_rects[idx]);
-        let is_selected = selected_name == Some(output.name.as_str());
-        let is_primary = output.focused || (!any_focused && idx == 0);
-        let is_dragging = canvas_state.dragging_name.as_deref() == Some(output.name.as_str());
         let tile = Tile {
             output,
+            identity: identities.iter().find(|id| id.connector == output.name),
             rect,
-            is_selected,
-            is_primary,
-            is_dragging,
+            is_selected: selected_name == Some(output.name.as_str()),
+            is_primary: output.focused || (!any_focused && idx == 0),
+            is_dragging: canvas_state.dragging_name.as_deref() == Some(output.name.as_str()),
+            is_identified: identify_target == Some(output.name.as_str()),
         };
         canvas = canvas.child(layout.tile(idx, tile));
     }
@@ -194,10 +215,12 @@ pub(super) fn render(
 
 struct Tile<'a> {
     output: &'a OutputSummary,
+    identity: Option<&'a crate::display_identity::DisplayIdentity>,
     rect: LogicalMonitorRect,
     is_selected: bool,
     is_primary: bool,
     is_dragging: bool,
+    is_identified: bool,
 }
 
 impl Tile<'_> {
@@ -206,6 +229,9 @@ impl Tile<'_> {
         let output = self.output;
         let is_selected = self.is_selected;
         let is_primary = self.is_primary;
+        let heading = self
+            .identity
+            .map_or_else(|| output.name.clone(), |id| id.short_label.clone());
         let res_label = if output.refresh_mhz > 0 {
             format!(
                 "{}×{} · {}",
@@ -222,9 +248,9 @@ impl Tile<'_> {
             .px(6.0)
             .py(4.0)
             .child(
-                text(output.name.clone())
+                text(heading)
                     .font(small_medium_font(look))
-                    .color(if is_selected {
+                    .color(if is_selected || self.is_identified {
                         c.text_accent
                     } else {
                         c.text_base
@@ -240,7 +266,9 @@ impl Tile<'_> {
                     .a11y_hidden(),
             );
 
-        if is_primary && tile_h >= 62.0 {
+        if self.is_identified {
+            tile_body = tile_body.child(badge_pill(look, "Identified", BadgeTone::Accent));
+        } else if is_primary && tile_h >= 62.0 {
             tile_body = tile_body.child(badge_pill(
                 look,
                 if output.focused { "Focused" } else { "Primary" },
@@ -259,9 +287,11 @@ impl Canvas<'_> {
         let c = &kit.c;
         let Tile {
             output,
+            identity,
             ref rect,
             is_selected,
             is_dragging,
+            is_identified,
             ..
         } = tile;
         let Transform {
@@ -273,19 +303,22 @@ impl Canvas<'_> {
         let tile_x = origin_x + rect.x as f32 * scale;
         let tile_y = origin_y + rect.y as f32 * scale;
 
-        let (fill, border_w, border_color) = if is_selected || is_dragging {
+        let (fill, border_w, border_color) = if is_identified {
+            (kit.alpha(c.bg_accent, 0.32), 2.5, c.border_focus)
+        } else if is_selected || is_dragging {
             (kit.alpha(c.bg_accent, 0.22), 2.0, look.border_accent)
         } else {
             (card_surface(look), 1.0, control_border(look))
         };
 
+        let tile_name = identity.map_or(output.name.as_str(), |id| id.full_label.as_str());
         let tile_body = tile.body(look, tile_h);
         let tile = el()
             .key(format!("display-tile-{}", output.name))
             .role("button")
             .label(format!(
-                "Display {} ({}x{} at {}, {})",
-                output.name, output.width, output.height, rect.x, rect.y
+                "Display {tile_name} ({}x{} at {}, {})",
+                output.width, output.height, rect.x, rect.y
             ))
             .checked(is_selected)
             .absolute(tile_x, tile_y)

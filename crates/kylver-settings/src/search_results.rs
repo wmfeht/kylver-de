@@ -224,13 +224,22 @@ pub fn first_result_target(
 
 #[must_use]
 pub fn results_panel(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
+    results_panel_with_page_match(state, look, query).0
+}
+
+pub(crate) fn results_panel_with_page_match(
+    state: &SettingsState,
+    look: &KylverLook,
+    query: &SearchQuery,
+) -> (Option<El>, bool) {
     if query.is_empty() {
-        return None;
+        return (None, false);
     }
     let results = collect_search_results(state, query);
     if results.is_empty() {
-        return None;
+        return (None, false);
     }
+    let matched_current_page = results.iter().any(|r| r.page == state.page);
     let mut inner = col()
         .key(format!(
             "settings-search-query-{}",
@@ -261,14 +270,13 @@ pub fn results_panel(state: &SettingsState, look: &KylverLook, query: &SearchQue
             inner = inner.child(card);
         }
     }
-    Some(
-        col()
-            .key("settings-search-results")
-            .w_full()
-            .min_w(0.0)
-            .pb(20.0)
-            .child(inner),
-    )
+    let panel = col()
+        .key("settings-search-results")
+        .w_full()
+        .min_w(0.0)
+        .pb(20.0)
+        .child(inner);
+    (Some(panel), matched_current_page)
 }
 
 fn task_group_heading(section: NavSection, count: usize) -> String {

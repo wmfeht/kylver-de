@@ -30,6 +30,8 @@ mod compact_layout;
 mod connectivity;
 #[path = "headless_settings_ui/displays.rs"]
 mod displays;
+#[path = "headless_settings_ui/displays_target.rs"]
+mod displays_target;
 #[path = "headless_settings_ui/extensions.rs"]
 mod extensions;
 #[path = "headless_settings_ui/input_audio.rs"]
