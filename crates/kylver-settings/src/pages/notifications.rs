@@ -181,7 +181,8 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             })
             .with_parent(ParentDependency {
                 label: PERSIST_HISTORY_META.label,
-                enabled: cfg.persist_history,
+                satisfied: cfg.persist_history,
+                state_label: on_off(cfg.persist_history).into(),
                 reason: "Turn on notification history persistence to edit the limit.".into(),
                 scroll_key: "settings-row-notifications-persist-history".to_owned(),
                 focus_key: "settings-switch-notifications-persist-history".to_owned(),

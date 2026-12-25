@@ -88,21 +88,21 @@ fn dependent_queries_expose_parent_and_focus_parent_without_enabling() {
             query: "drag",
             result_key: "settings-search-result-input-touchpad-tap-and-drag",
             parent_switch: "settings-switch-input-touchpad-tap",
-            reason_needle: "Requires Tap-to-Click",
+            reason_needle: "Requires Tap-to-Click (Off)",
         },
         ParentFlow {
             page: SettingsPage::Launcher,
             query: "custom",
             result_key: "settings-search-result-launcher-top-inset-custom",
             parent_switch: "settings-switch-launcher-top-inset-auto",
-            reason_needle: "Automatic top inset from bar",
+            reason_needle: "Requires Automatic top inset from bar (On)",
         },
         ParentFlow {
             page: SettingsPage::Bar,
             query: "margin",
             result_key: "settings-search-result-bar-floating-mx",
             parent_switch: "settings-switch-bar-floating",
-            reason_needle: "Requires Floating bar",
+            reason_needle: "Requires Floating bar (Off)",
         },
     ];
     for flow in cases {
@@ -113,6 +113,70 @@ fn dependent_queries_expose_parent_and_focus_parent_without_enabling() {
         !host.load_input_config().config.touchpad.tap
             && host.shell_config().launcher.top_inset_auto
             && !host.shell_config().bar.floating
+    );
+}
+
+#[test]
+fn bar_target_monitor_parent_displays_active_mode_label() {
+    let (_host, mut rt) = open_page(SettingsPage::Bar);
+    let cases = [
+        (
+            kylver_services::BarDisplayMode::All,
+            "Requires Display on monitors (All monitors)",
+        ),
+        (
+            kylver_services::BarDisplayMode::Primary,
+            "Requires Display on monitors (Primary)",
+        ),
+    ];
+    for (mode, expected) in cases {
+        let _ = rt.update_state(|s, _| {
+            s.set_bar_display_mode(mode);
+            s.search_query.replace_text("target monitor");
+            true
+        });
+        let _ = step_expect_frame(&mut rt, expected);
+        assert!(
+            has_text_containing(&rt, expected),
+            "expected `{expected}` in bar search results"
+        );
+    }
+}
+
+#[test]
+fn transparency_children_expose_parent_when_transparency_is_off() {
+    let (_host, mut rt) = open_page(SettingsPage::Appearance);
+    let _ = rt.update_state(|s, _| {
+        s.set_transparency_enabled(false);
+        true
+    });
+    let queries = [
+        ("frosted glass", "frosted-glass"),
+        ("background transparency", "bg-transparency"),
+        ("raised transparency", "raised-transparency"),
+        ("unfocused multiplier", "unfocused-multiplier"),
+    ];
+    for (query, id) in queries {
+        let _ = rt.update_state(|s, _| {
+            s.search_query.replace_text(query);
+            true
+        });
+        let _ = step_expect_frame(&mut rt, query);
+        let hits = rt.inspect_state(|s| collect_search_results(s, &SearchQuery::parse(query)));
+        let hit = hits
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap_or_else(|| panic!("missing `{id}` hit for `{query}`"));
+        let parent = hit.parent.as_ref().expect("missing parent dependency");
+        assert_eq!(parent.label, "Transparency effects");
+        assert!(!parent.satisfied);
+        assert_eq!(parent.state_label.as_ref(), "Off");
+        assert_eq!(hit.focus_key, "settings-switch-transparency-enabled");
+    }
+    click_key(&mut rt, "settings-search-result-unfocused-multiplier");
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("settings-switch-transparency-enabled")
     );
 }
 
@@ -154,6 +218,14 @@ fn peak_query_with_hdr_off_stays_discoverable_with_prerequisite_and_toml_guidanc
     assert!(has_text_containing(&rt, "hdr.toml"));
     assert!(rt.inspect_state(|s| !pages::displays::matches_search(s, "autohdr")));
 
+    for companion in ["peak hdr", "hdr peak luminance"] {
+        let hits = rt.inspect_state(|s| collect_search_results(s, &SearchQuery::parse(companion)));
+        assert!(
+            hits.iter().any(|r| r.id == "hdr-open-config-DP-1"),
+            "missing DP-1 peak hit for `{companion}`"
+        );
+    }
+
     let _ = rt.update_state(|s, _| {
         s.select_display("eDP-1");
         true
@@ -174,6 +246,83 @@ fn peak_query_with_hdr_off_stays_discoverable_with_prerequisite_and_toml_guidanc
     assert_eq!(parent.label, "Allow unverified HDR (EDID override)");
     assert_eq!(parent.scroll_key, "settings-row-hdr-force-capable-eDP-1");
     assert_eq!(parent.focus_key, "hdr-force-capable-eDP-1");
+}
+
+#[test]
+fn peak_query_reflects_staged_and_pending_hdr_states() {
+    let (_host, mut rt) = open_page(SettingsPage::Displays);
+    let _ = rt.update_state(|s, _| {
+        s.select_display("DP-1");
+        s.update_display_draft("DP-1", |out| out.hdr_enabled = true);
+        true
+    });
+    let staged = rt.inspect_state(|s| collect_search_results(s, &SearchQuery::parse("peak")));
+    let staged_hit = staged
+        .iter()
+        .find(|r| r.id == "hdr-open-config-DP-1")
+        .expect("missing staged DP-1 peak hit");
+    assert_eq!(staged_hit.current_value, "Staged on \u{00B7} hdr.toml");
+    let staged_parent = staged_hit.parent.as_ref().expect("missing staged parent");
+    assert_eq!(staged_parent.state_label.as_ref(), "Staged on");
+    assert!(staged_parent.reason.contains("Apply display changes"));
+
+    let _ = rt.update_state(|s, _| {
+        for out in s
+            .displays
+            .outputs
+            .iter_mut()
+            .chain(s.display_draft_outputs.iter_mut())
+            .filter(|o| o.name == "DP-1")
+        {
+            out.hdr_enabled = true;
+            out.hdr_revert_remaining_secs = Some(10);
+        }
+        true
+    });
+    let pending = rt.inspect_state(|s| collect_search_results(s, &SearchQuery::parse("peak")));
+    let pending_hit = pending
+        .iter()
+        .find(|r| r.id == "hdr-open-config-DP-1")
+        .expect("missing pending DP-1 peak hit");
+    assert_eq!(pending_hit.current_value, "Pending \u{00B7} hdr.toml");
+    let pending_parent = pending_hit.parent.as_ref().expect("missing pending parent");
+    assert_eq!(pending_parent.state_label.as_ref(), "Pending");
+    assert!(pending_parent.reason.contains("15-second safety timer"));
+}
+
+#[test]
+fn non_hdr_display_hdr_toggle_hit_focuses_override_switch() {
+    let (_host, mut rt) = open_page(SettingsPage::Displays);
+    let _ = rt.update_state(|s, _| {
+        s.select_display("eDP-1");
+        s.search_query.replace_text("hdr");
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "hdr query on non-HDR eDP-1");
+    let hits = rt.inspect_state(|s| collect_search_results(s, &SearchQuery::parse("hdr")));
+    let hdr_hit = hits
+        .iter()
+        .find(|r| r.id == "displays-hdr-eDP-1")
+        .expect("missing displays-hdr-eDP-1 hit");
+    let parent = hdr_hit.parent.as_ref().expect("missing EDID parent dep");
+    assert_eq!(parent.label, "Allow unverified HDR (EDID override)");
+    assert_eq!(hdr_hit.focus_key, "hdr-force-capable-eDP-1");
+
+    click_key(&mut rt, "settings-search-result-displays-hdr-eDP-1");
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Displays);
+    assert_eq!(focused_key(&rt).as_deref(), Some("hdr-force-capable-eDP-1"));
+
+    let _ = rt.update_state(|s, _| {
+        s.update_display_draft("eDP-1", |out| out.enabled = false);
+        true
+    });
+    let disabled_hits = rt.inspect_state(|s| collect_search_results(s, &SearchQuery::parse("hdr")));
+    let disabled_hit = disabled_hits
+        .iter()
+        .find(|r| r.id == "displays-hdr-eDP-1")
+        .expect("missing disabled displays-hdr-eDP-1 hit");
+    assert!(disabled_hit.focus_key.is_empty());
+    assert!(disabled_hit.parent.is_none());
 }
 
 #[test]
@@ -219,6 +368,73 @@ fn enter_escape_and_back_preserve_predictable_focus() {
     let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
     let _ = step_expect_frame(&mut rt, "after second Escape closes window");
     assert!(rt.inspect_state(|s| s.should_close));
+}
+
+#[test]
+fn search_focused_escape_and_back_shortcuts_preserve_focus() {
+    let (_host, mut rt) = open_page(SettingsPage::Appearance);
+    rt.runtime_mut().on_key = Some(SettingsState::handle_key);
+
+    let _ = step_expect_frame(&mut rt, "initial frame");
+    click_key(&mut rt, "settings-search");
+    assert_eq!(focused_key(&rt).as_deref(), Some("settings-search"));
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("tiling");
+        s.search_query.focused = true;
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "focused search with tiling query");
+    let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
+    let _ = step_expect_frame(&mut rt, "Escape clears focused non-empty search");
+    assert!(rt.inspect_state(|s| s.search_query.text.is_empty() && !s.should_close));
+    assert_eq!(focused_key(&rt).as_deref(), Some("settings-search"));
+
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("tiling");
+        s.search_query.focused = true;
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "re-entered tiling query");
+    let _ = rt.key_event(KeyEvent::from(Key::Enter), true, false);
+    let _ = step_expect_frame(&mut rt, "Enter opens first result");
+    assert!(rt.inspect_state(|s| s.search_return().is_some()));
+
+    let alt_left = KeyEvent {
+        key: Key::Left,
+        mods: Mods {
+            alt: true,
+            ..Mods::default()
+        },
+    };
+    let _ = rt.key_event(alt_left, true, false);
+    let _ = step_expect_frame(&mut rt, "Alt+Left returns to search");
+    assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "tiling");
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("settings-search-result-window-inner-gap")
+    );
+
+    click_key(&mut rt, "settings-search-result-window-inner-gap");
+    let _ = rt.key_event(KeyEvent::from(Key::BrowserBack), true, false);
+    let _ = step_expect_frame(&mut rt, "BrowserBack returns to search");
+    assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "tiling");
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("settings-search-result-window-inner-gap")
+    );
+
+    click_key(&mut rt, "settings-search-result-window-inner-gap");
+    click_key(&mut rt, "settings-search");
+    assert_eq!(focused_key(&rt).as_deref(), Some("settings-search"));
+    assert!(rt.inspect_state(|s| s.search_query.text.is_empty() && s.search_return().is_some()));
+    let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
+    let _ = step_expect_frame(&mut rt, "Escape on empty focused search returns");
+    assert!(!rt.inspect_state(|s| s.should_close));
+    assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "tiling");
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("settings-search-result-window-inner-gap")
+    );
 }
 
 #[test]

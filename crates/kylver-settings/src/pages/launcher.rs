@@ -226,7 +226,8 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             )
             .with_parent(ParentDependency {
                 label: "Automatic top inset from bar",
-                enabled: !cfg.top_inset_auto,
+                satisfied: !cfg.top_inset_auto,
+                state_label: crate::search_results::on_off(cfg.top_inset_auto).into(),
                 reason: "Turn off Automatic top inset from bar to edit the manual inset.".into(),
                 scroll_key: "settings-row-launcher-top-inset-auto".to_owned(),
                 focus_key: "settings-switch-launcher-top-inset-auto".to_owned(),

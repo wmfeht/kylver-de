@@ -363,7 +363,8 @@ fn push_touchpad_tap_drag_hits(
             })
             .with_parent(ParentDependency {
                 label: "Tap-to-Click",
-                enabled: tp.tap,
+                satisfied: tp.tap,
+                state_label: on_off(tp.tap).into(),
                 reason: "Turn on Tap-to-Click to enable Tap-and-Drag.".into(),
                 scroll_key: "settings-row-input-touchpad-tap".to_owned(),
                 focus_key: "settings-switch-input-touchpad-tap".to_owned(),

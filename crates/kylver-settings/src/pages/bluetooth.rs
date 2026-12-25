@@ -372,7 +372,8 @@ fn bt_adapter_hits(adapter: &BluetoothAdapter, query: &SearchQuery) -> Vec<Searc
     let mut hits = Vec::new();
     let power_dep = |reason: &'static str| ParentDependency {
         label: ADAPTER_POWER_META.label,
-        enabled: adapter.powered,
+        satisfied: adapter.powered,
+        state_label: on_off(adapter.powered).into(),
         reason: reason.into(),
         scroll_key: format!("settings-row-{}", ADAPTER_POWER_META.id),
         focus_key: format!("settings-switch-{}", ADAPTER_POWER_META.id),

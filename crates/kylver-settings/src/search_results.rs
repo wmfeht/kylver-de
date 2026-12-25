@@ -15,7 +15,8 @@ use crate::state::{NAV_GROUPS, NavSection, SettingsPage, SettingsState};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParentDependency {
     pub label: &'static str,
-    pub enabled: bool,
+    pub satisfied: bool,
+    pub state_label: Cow<'static, str>,
     pub reason: Cow<'static, str>,
     pub scroll_key: String,
     pub focus_key: String,
@@ -68,7 +69,7 @@ impl SearchResult {
 
     #[must_use]
     pub fn with_parent(mut self, parent: ParentDependency) -> Self {
-        if !parent.enabled {
+        if !parent.satisfied {
             self.focus_key.clone_from(&parent.focus_key);
         }
         self.parent = Some(parent);
@@ -123,7 +124,7 @@ impl SearchResult {
     }
 
     fn blocked_parent(&self) -> Option<&ParentDependency> {
-        self.parent.as_ref().filter(|p| !p.enabled)
+        self.parent.as_ref().filter(|p| !p.satisfied)
     }
 }
 
@@ -322,9 +323,7 @@ fn result_body(look: &KylverLook, item: &SearchResult, on_current_page: bool) ->
         body = body.child(
             text(format!(
                 "Requires {} ({}) \u{2014} {}",
-                parent.label,
-                on_off(parent.enabled),
-                parent.reason
+                parent.label, parent.state_label, parent.reason
             ))
             .font(row_desc_font(look))
             .color(c.text_muted)

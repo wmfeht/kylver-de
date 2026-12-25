@@ -170,7 +170,8 @@ fn margin_hit(spec: MarginHitSpec) -> SearchResult {
     };
     bar_hit(spec.meta, "Bar \u{00B7} Placement", value, spec.focus).with_parent(ParentDependency {
         label: "Floating bar",
-        enabled: spec.floating,
+        satisfied: spec.floating,
+        state_label: on_off(spec.floating).into(),
         reason: spec.reason.into(),
         scroll_key: "settings-row-bar-floating".to_owned(),
         focus_key: "settings-switch-bar-floating".to_owned(),
@@ -228,6 +229,14 @@ const fn bar_display_mode_focus_key(mode: BarDisplayMode) -> &'static str {
     }
 }
 
+const fn bar_display_mode_label(mode: BarDisplayMode) -> &'static str {
+    match mode {
+        BarDisplayMode::All => "All monitors",
+        BarDisplayMode::Primary => "Primary",
+        BarDisplayMode::Output => "Specific",
+    }
+}
+
 fn push_other_bar_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
     let bar = &state.shell_config.bar;
     if BAR_POSITION_META.matches(query) {
@@ -264,7 +273,8 @@ fn push_other_bar_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Ve
             })
             .with_parent(ParentDependency {
                 label: "Display on monitors",
-                enabled: specific,
+                satisfied: specific,
+                state_label: bar_display_mode_label(bar.display_mode).into(),
                 reason: "Choose Specific to select a target monitor.".into(),
                 scroll_key: "settings-row-bar-display-mode".to_owned(),
                 focus_key: bar_display_mode_focus_key(bar.display_mode).to_owned(),

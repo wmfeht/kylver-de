@@ -60,8 +60,17 @@ fn wizard_active_on(state: &SettingsState, selected: &OutputSummary) -> bool {
     wizard.is_active() && wizard.active_output() == Some(selected.name.as_str())
 }
 
+const PEAK_DISCOVERY_FIELDS: &[&str] = &["peak", "luminance", "hdr", "nits", "toml"];
+
 pub(super) fn peak_luminance_query(query: &SearchQuery) -> bool {
-    !query.is_empty() && query.matches_fields(&["peak", "luminance"])
+    if query.is_empty() {
+        return false;
+    }
+    let has_peak_term = query.tokens().iter().any(|tok| {
+        crate::search::contains_icase("peak", tok)
+            || crate::search::contains_icase("luminance", tok)
+    });
+    has_peak_term && query.matches_fields(PEAK_DISCOVERY_FIELDS)
 }
 
 fn matches_active_calibration(
@@ -322,12 +331,51 @@ fn open_config_inactive_row(
     )
 }
 
+fn output_hdr_status(
+    state: &SettingsState,
+    selected: &OutputSummary,
+    capable: bool,
+) -> HdrRowStatus {
+    let live = state
+        .displays
+        .outputs
+        .iter()
+        .find(|o| o.name == selected.name);
+    hdr_row_status(selected, live, capable)
+}
+
+fn hdr_status_label(status: HdrRowStatus) -> &'static str {
+    match status {
+        HdrRowStatus::Unsupported => "Unsupported",
+        HdrRowStatus::Disabled => "Display off",
+        HdrRowStatus::StagedOn => "Staged on",
+        HdrRowStatus::StagedOff { live_active: true } => "Active \u{00B7} Staged off",
+        HdrRowStatus::StagedOff { live_active: false } => "Staged off",
+        HdrRowStatus::PendingConfirm(_) => "Pending",
+        HdrRowStatus::Active => "Active",
+        HdrRowStatus::EnabledNotActive => "Enabled",
+        HdrRowStatus::Off => "Off",
+    }
+}
+
+fn edid_override_parent_dep(selected: &OutputSummary) -> crate::search_results::ParentDependency {
+    crate::search_results::ParentDependency {
+        label: "Allow unverified HDR (EDID override)",
+        satisfied: false,
+        state_label: "Off".into(),
+        reason: "Display lacks verified HDR metadata; enable EDID override or edit hdr.toml."
+            .into(),
+        scroll_key: format!("settings-row-hdr-force-capable-{}", selected.name),
+        focus_key: format!("hdr-force-capable-{}", selected.name),
+    }
+}
+
 fn hdr_toggle_hit(
     state: &SettingsState,
     selected: &OutputSummary,
     query: &SearchQuery,
 ) -> Option<crate::search_results::SearchResult> {
-    use crate::search_results::{HitSpec, SearchResult, on_off};
+    use crate::search_results::{HitSpec, SearchResult};
     use crate::state::SettingsPage;
 
     let hdr_desc = hdr_toggle_description(state, selected);
@@ -335,37 +383,48 @@ fn hdr_toggle_hit(
         return None;
     }
     let capable = selected.hdr_capable || state.hdr_output_config(&selected.name).force_hdr_capable;
-    let show_active = is_hdr_controls_visible(selected);
-    let value = if !capable {
-        "Unsupported"
-    } else if show_active {
-        "Active"
+    let locked = state.is_calibration_mutation_locked(Some(&selected.name));
+    let status = output_hdr_status(state, selected, capable);
+    let focus_key = if !selected.enabled || locked {
+        String::new()
     } else {
-        on_off(selected.hdr_enabled)
+        format!("displays-hdr-toggle-{}", selected.name)
     };
     let mut item = SearchResult::from_spec(HitSpec {
         id: format!("displays-hdr-{}", selected.name),
         page: SettingsPage::Displays,
         destination: format!("Displays \u{00B7} {}", selected.name).into(),
         title: HDR_TOGGLE_META.label.to_owned(),
-        current_value: value.to_owned(),
+        current_value: hdr_status_label(status).to_owned(),
         scroll_key: "settings-row-displays-hdr".to_owned(),
-        focus_key: format!("displays-hdr-toggle-{}", selected.name),
+        focus_key,
     })
     .with_connector(selected.name.clone());
     if !capable {
         item = item.with_unavailable(
             "No CTA-861 HDR metadata detected. Enable 'Allow unverified HDR (EDID override)' if your display supports HDR.",
         );
+        if selected.enabled && !locked {
+            item = item.with_parent(edid_override_parent_dep(selected));
+        }
     }
     Some(item)
 }
 
-fn peak_config_value(show_active: bool, capable: bool) -> &'static str {
-    match (show_active, capable) {
-        (true, _) => "hdr.toml",
-        (false, true) => "HDR off \u{00B7} hdr.toml",
-        (false, false) => "Unsupported \u{00B7} hdr.toml",
+fn peak_config_value(status: HdrRowStatus) -> &'static str {
+    match status {
+        HdrRowStatus::Active => "hdr.toml",
+        HdrRowStatus::Unsupported => "Unsupported \u{00B7} hdr.toml",
+        HdrRowStatus::StagedOn => "Staged on \u{00B7} hdr.toml",
+        HdrRowStatus::PendingConfirm(_) => "Pending \u{00B7} hdr.toml",
+        HdrRowStatus::EnabledNotActive => "Enabled \u{00B7} hdr.toml",
+        HdrRowStatus::StagedOff { live_active: true } => {
+            "Active \u{00B7} Staged off \u{00B7} hdr.toml"
+        }
+        HdrRowStatus::StagedOff { live_active: false } | HdrRowStatus::Off => {
+            "HDR off \u{00B7} hdr.toml"
+        }
+        HdrRowStatus::Disabled => "Display off \u{00B7} hdr.toml",
     }
 }
 
@@ -379,7 +438,7 @@ fn peak_config_matches(selected: &OutputSummary, show_active: bool, query: &Sear
 
 fn peak_config_hit(
     selected: &OutputSummary,
-    capable: bool,
+    status: HdrRowStatus,
     show_active: bool,
     query: &SearchQuery,
 ) -> Option<crate::search_results::SearchResult> {
@@ -394,38 +453,43 @@ fn peak_config_hit(
         page: SettingsPage::Displays,
         destination: format!("Displays \u{00B7} {}", selected.name).into(),
         title: "Peak luminance & HDR config".to_owned(),
-        current_value: peak_config_value(show_active, capable).to_owned(),
+        current_value: peak_config_value(status).to_owned(),
         scroll_key: format!("settings-row-hdr-open-config-{}", selected.name),
         focus_key: format!("hdr-open-config-{}-btn", selected.name),
     })
     .with_connector(selected.name.clone());
     if !show_active {
-        item = item.with_parent(peak_parent_dep(selected, capable));
+        item = item.with_parent(peak_parent_dep(selected, status));
     }
     Some(item)
 }
 
 fn peak_parent_dep(
     selected: &OutputSummary,
-    capable: bool,
+    status: HdrRowStatus,
 ) -> crate::search_results::ParentDependency {
-    if capable {
-        crate::search_results::ParentDependency {
-            label: "High Dynamic Range (HDR)",
-            enabled: false,
-            reason: "Turn on High Dynamic Range (HDR) to activate peak luminance output.".into(),
-            scroll_key: "settings-row-displays-hdr".to_owned(),
-            focus_key: format!("displays-hdr-toggle-{}", selected.name),
+    if matches!(status, HdrRowStatus::Unsupported) {
+        return edid_override_parent_dep(selected);
+    }
+    let reason = match status {
+        HdrRowStatus::StagedOn => {
+            "Apply display changes and confirm HDR to activate peak luminance output."
         }
-    } else {
-        crate::search_results::ParentDependency {
-            label: "Allow unverified HDR (EDID override)",
-            enabled: false,
-            reason: "Display lacks verified HDR metadata; enable EDID override or edit hdr.toml."
-                .into(),
-            scroll_key: format!("settings-row-hdr-force-capable-{}", selected.name),
-            focus_key: format!("hdr-force-capable-{}", selected.name),
+        HdrRowStatus::PendingConfirm(_) => {
+            "Confirm HDR within the 15-second safety timer to activate peak luminance output."
         }
+        HdrRowStatus::EnabledNotActive => {
+            "HDR is enabled; waiting for active HDR output before peak luminance applies."
+        }
+        _ => "Turn on High Dynamic Range (HDR) to activate peak luminance output.",
+    };
+    crate::search_results::ParentDependency {
+        label: "High Dynamic Range (HDR)",
+        satisfied: false,
+        state_label: hdr_status_label(status).into(),
+        reason: reason.into(),
+        scroll_key: "settings-row-displays-hdr".to_owned(),
+        focus_key: format!("displays-hdr-toggle-{}", selected.name),
     }
 }
 
@@ -464,10 +528,11 @@ pub(super) fn search_hits(
 ) -> Vec<crate::search_results::SearchResult> {
     let cfg = state.hdr_output_config(&selected.name);
     let capable = selected.hdr_capable || cfg.force_hdr_capable;
+    let status = output_hdr_status(state, selected, capable);
     let show_active = is_hdr_controls_visible(selected);
     let mut hits = Vec::new();
     hits.extend(hdr_toggle_hit(state, selected, query));
-    hits.extend(peak_config_hit(selected, capable, show_active, query));
+    hits.extend(peak_config_hit(selected, status, show_active, query));
     if show_active {
         hits.extend(sdr_white_hit(state, selected, &cfg, query));
     }
@@ -576,12 +641,7 @@ pub(super) fn hdr_toggle_description(
     selected: &OutputSummary,
 ) -> &'static str {
     let forced = state.hdr_output_config(&selected.name).force_hdr_capable;
-    let live = state
-        .displays
-        .outputs
-        .iter()
-        .find(|o| o.name == selected.name);
-    let status = hdr_row_status(selected, live, selected.hdr_capable || forced);
+    let status = output_hdr_status(state, selected, selected.hdr_capable || forced);
     match status {
         HdrRowStatus::Unsupported if selected.enabled => {
             "No CTA-861 HDR metadata detected. Enable 'Allow unverified HDR' below to override."
@@ -659,12 +719,7 @@ pub(super) fn hdr_toggle_row(
 ) -> El {
     let forced = state.hdr_output_config(&selected.name).force_hdr_capable;
     let capable = selected.hdr_capable || forced;
-    let live = state
-        .displays
-        .outputs
-        .iter()
-        .find(|o| o.name == selected.name);
-    let status = hdr_row_status(selected, live, capable);
+    let status = output_hdr_status(state, selected, capable);
     let locked = state.is_calibration_mutation_locked(Some(&selected.name));
     let disabled = !selected.enabled || !capable || locked;
     let desc = if locked {
@@ -694,4 +749,37 @@ pub(super) fn hdr_toggle_row(
         .disabled(disabled),
         row().gap(10.0).items_center().child(pills).child(toggle),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::InMemorySettingsHost;
+    use crate::pages::displays::hdr_calibration::{
+        CalibrationPhase, CalibrationSelection, SweepProgress,
+    };
+    use crate::state::SettingsPage;
+    use std::sync::Arc;
+
+    #[test]
+    fn hdr_toggle_hit_clears_focus_when_calibration_locked() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Displays);
+        state.select_display("eDP-1");
+        state.hdr.calibration_wizard.output = Some("eDP-1".to_owned());
+        state.hdr.calibration_wizard.phase = CalibrationPhase::Measuring {
+            selection: CalibrationSelection::default(),
+            progress: SweepProgress::default(),
+        };
+        let selected = state
+            .display_draft_outputs
+            .iter()
+            .find(|o| o.name == "eDP-1")
+            .cloned()
+            .expect("missing eDP-1");
+        let hit = hdr_toggle_hit(&state, &selected, &SearchQuery::parse("hdr"))
+            .expect("missing hdr toggle hit");
+        assert!(hit.focus_key.is_empty());
+        assert!(hit.parent.is_none());
+    }
 }

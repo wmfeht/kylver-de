@@ -184,27 +184,32 @@ fn effect_hit(meta: SearchMeta, dest: &'static str, value: String, focus: &str) 
     })
 }
 
-fn dep(label: &'static str, enabled: bool, reason: &'static str, key: &str) -> ParentDependency {
+fn dep(label: &'static str, satisfied: bool, reason: &'static str, key: &str) -> ParentDependency {
     ParentDependency {
         label,
-        enabled,
+        satisfied,
+        state_label: on_off(satisfied).into(),
         reason: reason.into(),
         scroll_key: format!("settings-row-{key}"),
         focus_key: format!("settings-switch-{key}"),
     }
 }
 
+struct DependentHitGroup<'a> {
+    dest: &'static str,
+    entries: &'a [(SearchMeta, String, &'static str)],
+    parent: ParentDependency,
+}
+
 fn push_dependent_hits(
     query: &SearchQuery,
     hits: &mut Vec<SearchResult>,
-    entries: &[(SearchMeta, String, &str)],
-    parent: &ParentDependency,
+    group: DependentHitGroup<'_>,
 ) {
-    for (meta, val, focus) in entries {
+    for (meta, val, focus) in group.entries {
         if meta.matches(query) {
             hits.push(
-                effect_hit(*meta, "Appearance \u{00B7} Effects", val.clone(), focus)
-                    .with_parent(parent.clone()),
+                effect_hit(*meta, group.dest, val.clone(), focus).with_parent(group.parent.clone()),
             );
         }
     }
@@ -213,7 +218,8 @@ fn push_dependent_hits(
 pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
     let mut hits = Vec::new();
     push_transparency_hits(state, query, &mut hits);
-    push_glow_and_shadow_hits(state, query, &mut hits);
+    push_glow_hits(state, query, &mut hits);
+    push_shadow_hits(state, query, &mut hits);
     push_motion_hits(state, query, &mut hits);
     hits
 }
@@ -225,55 +231,101 @@ fn push_transparency_hits(
 ) {
     let t = &state.theme_snapshot.tokens.transparency;
     let trans_on = t.surface_opacity < 0.999 || t.raised_opacity < 0.999 || t.frosted_glass;
+    let dest = "Appearance \u{00B7} Transparency";
     if TRANSPARENCY_ENABLED_META.matches(query) {
         hits.push(effect_hit(
             TRANSPARENCY_ENABLED_META,
-            "Appearance \u{00B7} Transparency",
+            dest,
             on_off(trans_on).to_owned(),
             "settings-switch-transparency-enabled",
         ));
     }
-    if BACKDROP_BLUR_META.matches(query) {
-        let blur_dep = if !trans_on {
-            dep(
+    let bg_pct = ((1.0 - t.surface_opacity) * 100.0).clamp(0.0, 100.0);
+    let raised_pct = ((1.0 - t.raised_opacity) * 100.0).clamp(0.0, 100.0);
+    let entries = [
+        (
+            BG_TRANSPARENCY_META,
+            format!("{bg_pct:.0}%"),
+            "appearance-bg-transparency",
+        ),
+        (
+            RAISED_TRANSPARENCY_META,
+            format!("{raised_pct:.0}%"),
+            "appearance-raised-transparency",
+        ),
+        (
+            FROSTED_GLASS_META,
+            on_off(t.frosted_glass).to_owned(),
+            "settings-switch-frosted-glass",
+        ),
+        (
+            UNFOCUSED_MULT_META,
+            format!("{:.2}\u{00D7}", t.unfocused_multiplier),
+            "appearance-unfocused-mult",
+        ),
+    ];
+    push_dependent_hits(
+        query,
+        hits,
+        DependentHitGroup {
+            dest,
+            entries: &entries,
+            parent: dep(
                 "Transparency effects",
-                false,
-                "Turn on Transparency effects and Frosted glass to adjust blur.",
+                trans_on,
+                "Turn on Transparency effects to customize this setting.",
                 "transparency-enabled",
-            )
-        } else {
-            dep(
-                "Frosted glass",
-                t.frosted_glass,
-                "Turn on Frosted glass to adjust backdrop blur.",
-                "frosted-glass",
-            )
-        };
-        let px = if t.frosted_glass {
-            t.backdrop_blur
-        } else {
-            0.0
-        };
-        hits.push(
-            effect_hit(
-                BACKDROP_BLUR_META,
-                "Appearance \u{00B7} Transparency",
-                format!("{px:.0} px"),
-                "appearance-backdrop-blur",
-            )
-            .with_parent(blur_dep),
-        );
-    }
+            ),
+        },
+    );
+    push_backdrop_blur_hit(state, query, trans_on, hits);
 }
 
-fn push_glow_and_shadow_hits(
+fn push_backdrop_blur_hit(
     state: &SettingsState,
     query: &SearchQuery,
+    trans_on: bool,
     hits: &mut Vec<SearchResult>,
 ) {
+    if !BACKDROP_BLUR_META.matches(query) {
+        return;
+    }
+    let t = &state.theme_snapshot.tokens.transparency;
+    let blur_dep = if !trans_on {
+        dep(
+            "Transparency effects",
+            false,
+            "Turn on Transparency effects and Frosted glass to adjust blur.",
+            "transparency-enabled",
+        )
+    } else {
+        dep(
+            "Frosted glass",
+            t.frosted_glass,
+            "Turn on Frosted glass to adjust backdrop blur.",
+            "frosted-glass",
+        )
+    };
+    let px = if t.frosted_glass {
+        t.backdrop_blur
+    } else {
+        0.0
+    };
+    hits.push(
+        effect_hit(
+            BACKDROP_BLUR_META,
+            "Appearance \u{00B7} Transparency",
+            format!("{px:.0} px"),
+            "appearance-backdrop-blur",
+        )
+        .with_parent(blur_dep),
+    );
+}
+
+fn push_glow_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
     let tokens = &state.theme_snapshot.tokens;
     let fx = &state.look.effects;
-    let glow_entries = [
+    let entries = [
         (
             BAR_GLOW_META,
             on_off(fx.bar_glow).to_owned(),
@@ -293,15 +345,23 @@ fn push_glow_and_shadow_hits(
     push_dependent_hits(
         query,
         hits,
-        &glow_entries,
-        &dep(
-            "Element glow",
-            fx.glow_on,
-            "Turn on Element glow to customize this setting.",
-            "element-glow",
-        ),
+        DependentHitGroup {
+            dest: "Appearance \u{00B7} Effects",
+            entries: &entries,
+            parent: dep(
+                "Element glow",
+                fx.glow_on,
+                "Turn on Element glow to customize this setting.",
+                "element-glow",
+            ),
+        },
     );
-    let shadow_entries = [
+}
+
+fn push_shadow_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    let tokens = &state.theme_snapshot.tokens;
+    let fx = &state.look.effects;
+    let entries = [
         (
             BAR_SHADOW_META,
             on_off(fx.bar_shadow).to_owned(),
@@ -326,13 +386,16 @@ fn push_glow_and_shadow_hits(
     push_dependent_hits(
         query,
         hits,
-        &shadow_entries,
-        &dep(
-            "Drop shadow",
-            fx.shadow_on,
-            "Turn on Drop shadow to customize this setting.",
-            "drop-shadow",
-        ),
+        DependentHitGroup {
+            dest: "Appearance \u{00B7} Effects",
+            entries: &entries,
+            parent: dep(
+                "Drop shadow",
+                fx.shadow_on,
+                "Turn on Drop shadow to customize this setting.",
+                "drop-shadow",
+            ),
+        },
     );
 }
 

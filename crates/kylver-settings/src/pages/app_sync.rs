@@ -145,7 +145,8 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             })
             .with_parent(ParentDependency {
                 label: SYNC_ENABLED_META.label,
-                enabled: state.sync_enabled,
+                satisfied: state.sync_enabled,
+                state_label: on_off(state.sync_enabled).into(),
                 reason: "Turn on external app sync to enable automatic syncing.".into(),
                 scroll_key: "settings-row-app-sync-enabled".to_owned(),
                 focus_key: "settings-switch-app-sync-enabled".to_owned(),

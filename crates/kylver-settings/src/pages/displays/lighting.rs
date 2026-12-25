@@ -291,7 +291,8 @@ fn night_light_search_hits(
     let nl = &state.displays.night_light;
     let dep = |reason: &'static str| ParentDependency {
         label: "Night Light",
-        enabled: nl.enabled,
+        satisfied: nl.enabled,
+        state_label: on_off(nl.enabled).into(),
         reason: reason.into(),
         scroll_key: "settings-row-displays-night-light-enabled".to_owned(),
         focus_key: "settings-switch-displays-night-light-enabled".to_owned(),
