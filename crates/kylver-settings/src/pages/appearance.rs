@@ -131,7 +131,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             title: INNER_GAP_META.label.to_owned(),
             current_value: format!("{:.0} px", t.space.inner_gap),
             scroll_key: format!("settings-row-{}", INNER_GAP_META.id),
-            focus_key: "appearance-window-inner-gap-slider".to_owned(),
+            focus_key: "appearance-window-inner-gap".to_owned(),
         }));
     }
     if OUTER_GAP_META.matches(query) {
@@ -142,7 +142,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             title: OUTER_GAP_META.label.to_owned(),
             current_value: format!("{:.0} px", t.space.outer_gap),
             scroll_key: format!("settings-row-{}", OUTER_GAP_META.id),
-            focus_key: "appearance-window-outer-gap-slider".to_owned(),
+            focus_key: "appearance-window-outer-gap".to_owned(),
         }));
     }
     hits.extend(effects::search_hits(state, query));

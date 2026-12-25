@@ -69,7 +69,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             title: WINDOW_LAYOUTS_META.label.to_owned(),
             current_value: active_label,
             scroll_key: "settings-row-extensions-window-layouts".to_owned(),
-            focus_key: "settings-choice-extensions-active-layout".to_owned(),
+            focus_key: "settings-choice-extensions-active-layout-toggle".to_owned(),
         }));
     }
     if decoration_matches(state, query) {
@@ -86,7 +86,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             title: WINDOW_DECORATIONS_META.label.to_owned(),
             current_value: deco_label,
             scroll_key: "settings-row-extensions-window-decorations".to_owned(),
-            focus_key: "settings-choice-extensions-active-decoration".to_owned(),
+            focus_key: "settings-choice-extensions-active-decoration-toggle".to_owned(),
         }));
     }
     for ext in &state.extensions {

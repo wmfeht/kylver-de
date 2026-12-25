@@ -409,23 +409,23 @@ fn peak_parent_dep(
     selected: &OutputSummary,
     capable: bool,
 ) -> crate::search_results::ParentDependency {
-    let (reason, focus_key) = if capable {
-        (
-            "Turn on High Dynamic Range (HDR) to activate peak luminance output.",
-            format!("displays-hdr-toggle-{}", selected.name),
-        )
+    if capable {
+        crate::search_results::ParentDependency {
+            label: "High Dynamic Range (HDR)",
+            enabled: false,
+            reason: "Turn on High Dynamic Range (HDR) to activate peak luminance output.".into(),
+            scroll_key: "settings-row-displays-hdr".to_owned(),
+            focus_key: format!("displays-hdr-toggle-{}", selected.name),
+        }
     } else {
-        (
-            "Display lacks verified HDR metadata; enable EDID override or edit hdr.toml.",
-            format!("hdr-force-capable-{}", selected.name),
-        )
-    };
-    crate::search_results::ParentDependency {
-        label: "High Dynamic Range (HDR)",
-        enabled: false,
-        reason: reason.into(),
-        scroll_key: "settings-row-displays-hdr".to_owned(),
-        focus_key,
+        crate::search_results::ParentDependency {
+            label: "Allow unverified HDR (EDID override)",
+            enabled: false,
+            reason: "Display lacks verified HDR metadata; enable EDID override or edit hdr.toml."
+                .into(),
+            scroll_key: format!("settings-row-hdr-force-capable-{}", selected.name),
+            focus_key: format!("hdr-force-capable-{}", selected.name),
+        }
     }
 }
 

@@ -595,7 +595,7 @@ impl SettingsState {
             self.select_layout_plugin(layout_id);
         }
         self.pending_scroll_target = Some(target.scroll_key);
-        self.nav.pending_focus_target = Some(target.focus_key);
+        self.nav.pending_focus_target = (!target.focus_key.is_empty()).then_some(target.focus_key);
         self.flush_pending_page_scroll(tx);
         self.flush_pending_rail_scroll(tx);
         self.flush_pending_focus(tx);

@@ -104,7 +104,7 @@ pub(super) fn search_hits(
                 enabled,
                 reason: "Set Auto-suspend timeout above 0 to limit suspend to battery.".into(),
                 scroll_key: "settings-row-power-idle-suspend-secs".to_owned(),
-                focus_key: "power-idle-suspend-secs-inc".to_owned(),
+                focus_key: "power-idle-suspend-secs-slider".to_owned(),
             }),
         );
     }

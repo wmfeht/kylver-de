@@ -384,17 +384,44 @@ fn input_hit(meta: SearchMeta, dest: &'static str, value: String, focus: &str) -
     })
 }
 
+fn cursor_size_focus_key(size_px: u32) -> String {
+    let idx = CURSOR_SIZE_STOPS
+        .iter()
+        .position(|&s| s == size_px)
+        .unwrap_or(0);
+    format!("input-cursor-size-{idx}")
+}
+
+fn push_cursor_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    let cur = &state.input_config.config.cursor;
+    if cursor_dynamic_matches(state, query) || CURSOR_THEME_META.matches(query) {
+        let theme = cur
+            .theme
+            .clone()
+            .unwrap_or_else(|| "System Default".to_owned());
+        hits.push(input_hit(
+            CURSOR_THEME_META,
+            "Input \u{00B7} Cursor",
+            theme,
+            "settings-choice-input-cursor-theme-toggle",
+        ));
+    }
+    if CURSOR_SIZE_META.matches(query) {
+        let current_size = cur.size.unwrap_or(DEFAULT_CURSOR_SIZE);
+        hits.push(input_hit(
+            CURSOR_SIZE_META,
+            "Input \u{00B7} Cursor",
+            format!("{current_size} px"),
+            &cursor_size_focus_key(current_size),
+        ));
+    }
+}
+
 fn push_other_input_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
     let mouse_dev = mouse_dynamic_matches(state, query);
     let tp_dev = touchpad_dynamic_matches(state, query);
     let ptr = &state.input_config.config.pointer;
     let tp = &state.input_config.config.touchpad;
-    let cur = &state.input_config.config.cursor;
-    let theme = cur
-        .theme
-        .clone()
-        .unwrap_or_else(|| "System Default".to_owned());
-    let size = format!("{} px", cur.size.unwrap_or(DEFAULT_CURSOR_SIZE));
     let candidates = [
         (
             mouse_dev,
@@ -431,26 +458,13 @@ fn push_other_input_hits(state: &SettingsState, query: &SearchQuery, hits: &mut 
             format!("{:.2}", tp.accel_speed),
             "input-touchpad-accel-speed-slider",
         ),
-        (
-            cursor_dynamic_matches(state, query),
-            CURSOR_THEME_META,
-            "Input \u{00B7} Cursor",
-            theme,
-            "settings-choice-input-cursor-theme",
-        ),
-        (
-            false,
-            CURSOR_SIZE_META,
-            "Input \u{00B7} Cursor",
-            size,
-            "settings-row-input-cursor-size",
-        ),
     ];
     for (extra, meta, dest, value, focus) in candidates {
         if extra || meta.matches(query) {
             hits.push(input_hit(meta, dest, value, focus));
         }
     }
+    push_cursor_hits(state, query, hits);
 }
 
 fn mouse_section(state: &SettingsState, query: &SearchQuery) -> Option<El> {

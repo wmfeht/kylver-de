@@ -125,11 +125,8 @@ fn handle_global_search_key(
                 tx.focus(key, true);
                 return true;
             }
-            if s.return_to_search(tx) {
-                return true;
-            }
-            s.close(tx);
-            true
+            // Rune's TextEdit consumes Escape to blur before App::on_key runs.
+            s.handle_key(ev, tx)
         }
         _ => false,
     }

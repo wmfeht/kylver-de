@@ -211,6 +211,23 @@ pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<Sea
     hits
 }
 
+const fn bar_position_focus_key(pos: BarPosition) -> &'static str {
+    match pos {
+        BarPosition::Top => "settings-bar-position-0",
+        BarPosition::Bottom => "settings-bar-position-1",
+        BarPosition::Left => "settings-bar-position-2",
+        BarPosition::Right => "settings-bar-position-3",
+    }
+}
+
+const fn bar_display_mode_focus_key(mode: BarDisplayMode) -> &'static str {
+    match mode {
+        BarDisplayMode::All => "settings-bar-display-mode-0",
+        BarDisplayMode::Primary => "settings-bar-display-mode-1",
+        BarDisplayMode::Output => "settings-bar-display-mode-2",
+    }
+}
+
 fn push_other_bar_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
     let bar = &state.shell_config.bar;
     if BAR_POSITION_META.matches(query) {
@@ -218,7 +235,7 @@ fn push_other_bar_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Ve
             BAR_POSITION_META,
             "Bar \u{00B7} Placement",
             format!("{:?}", bar.position),
-            "settings-row-bar-position",
+            bar_position_focus_key(bar.position),
         ));
     }
     if BAR_VISIBLE_META.matches(query) {
@@ -243,14 +260,14 @@ fn push_other_bar_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Ve
                 title: BAR_TARGET_MONITOR_META.label.to_owned(),
                 current_value: value,
                 scroll_key: "settings-row-bar-display-output".to_owned(),
-                focus_key: "settings-choice-settings-bar-display-output".to_owned(),
+                focus_key: "settings-choice-settings-bar-display-output-toggle".to_owned(),
             })
             .with_parent(ParentDependency {
                 label: "Display on monitors",
                 enabled: specific,
                 reason: "Choose Specific to select a target monitor.".into(),
                 scroll_key: "settings-row-bar-display-mode".to_owned(),
-                focus_key: "settings-row-bar-display-mode".to_owned(),
+                focus_key: bar_display_mode_focus_key(bar.display_mode).to_owned(),
             }),
         );
     }

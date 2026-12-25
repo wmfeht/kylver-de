@@ -129,6 +129,12 @@ fn tiling_query_surfaces_extensions_layout_picker_with_current_value() {
             && has_text_containing(&rt, "Extensions \u{00B7} Layouts")
             && has_key(&rt, "settings-row-extensions-window-layouts")
     );
+    click_key(&mut rt, "settings-search-result-extensions-window-layouts");
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Extensions);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("settings-choice-extensions-active-layout-toggle")
+    );
 }
 
 #[test]
@@ -158,6 +164,16 @@ fn peak_query_with_hdr_off_stays_discoverable_with_prerequisite_and_toml_guidanc
             && has_key(&rt, "settings-row-hdr-force-capable-eDP-1")
             && has_text_containing(&rt, "EDID override")
     );
+    let non_hdr_results =
+        rt.inspect_state(|s| collect_search_results(s, &SearchQuery::parse("peak")));
+    let peak = non_hdr_results
+        .iter()
+        .find(|r| r.id == "hdr-open-config-eDP-1")
+        .expect("missing eDP-1 peak result");
+    let parent = peak.parent.as_ref().expect("missing parent dependency");
+    assert_eq!(parent.label, "Allow unverified HDR (EDID override)");
+    assert_eq!(parent.scroll_key, "settings-row-hdr-force-capable-eDP-1");
+    assert_eq!(parent.focus_key, "hdr-force-capable-eDP-1");
 }
 
 #[test]
@@ -175,6 +191,10 @@ fn enter_escape_and_back_preserve_predictable_focus() {
     let _ = step_expect_frame(&mut rt, "after Enter in search");
     assert!(has_key(&rt, "settings-search-back"));
     assert!(rt.inspect_state(|s| s.search_query.text.is_empty()));
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("appearance-window-inner-gap")
+    );
 
     click_key(&mut rt, "settings-search-back");
     assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "tiling");
@@ -188,6 +208,14 @@ fn enter_escape_and_back_preserve_predictable_focus() {
     assert!(!rt.inspect_state(|s| s.should_close));
     assert_eq!(focused_key(&rt).as_deref(), Some("settings-search"));
 
+    let _ = rt.update_state(|s, _| {
+        s.open_choice = Some("test-choice".to_owned());
+        true
+    });
+    let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
+    let _ = step_expect_frame(&mut rt, "after Escape dismisses open choice menu");
+    assert!(rt.inspect_state(|s| s.open_choice.is_none() && !s.should_close));
+
     let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
     let _ = step_expect_frame(&mut rt, "after second Escape closes window");
     assert!(rt.inspect_state(|s| s.should_close));
@@ -195,25 +223,48 @@ fn enter_escape_and_back_preserve_predictable_focus() {
 
 #[test]
 fn unavailable_hardware_exposes_recovery_guidance_in_search_results() {
-    let (_host, mut state) = page_state(SettingsPage::Displays);
-    state.displays.backlight.available = false;
-    state.bluetooth.available = false;
-    state.audio.available = false;
+    let (_host, mut rt) = open_page(SettingsPage::Displays);
+    let _ = rt.update_state(|s, _| {
+        s.displays.backlight.available = false;
+        s.displays.ddc_brightness.clear();
+        s.bluetooth.available = false;
+        s.audio.available = false;
+        true
+    });
 
-    let bl = collect_search_results(&state, &SearchQuery::parse("backlight"));
-    assert!(
-        bl.iter()
-            .any(|r| r.page == SettingsPage::Displays && r.unavailable.is_some())
-    );
-    let bt = collect_search_results(&state, &SearchQuery::parse("bluetooth unavailable"));
-    assert!(
-        bt.iter()
-            .any(|r| r.page == SettingsPage::Bluetooth && r.unavailable.is_some())
-    );
-    let audio = collect_search_results(&state, &SearchQuery::parse("pipewire unavailable"));
-    assert!(
-        audio
-            .iter()
-            .any(|r| r.page == SettingsPage::Audio && r.unavailable.is_some())
-    );
+    let cases = [
+        (SettingsPage::Displays, "eDP-1", "backlight"),
+        (SettingsPage::Displays, "DP-1", "ddc"),
+        (SettingsPage::Bluetooth, "eDP-1", "bluetooth unavailable"),
+        (SettingsPage::Audio, "eDP-1", "pipewire unavailable"),
+    ];
+    for (page, connector, query) in cases {
+        let _ = rt.update_state(|s, _| {
+            s.navigate_to(SettingsPage::Appearance);
+            s.select_display(connector);
+            s.search_query.replace_text(query);
+            true
+        });
+        let _ = step_expect_frame(&mut rt, query);
+        let hit = rt
+            .inspect_state(|s| collect_search_results(s, &SearchQuery::parse(query)))
+            .into_iter()
+            .find(|r| r.page == page && r.unavailable.is_some())
+            .unwrap_or_else(|| panic!("missing unavailable hit for `{query}`"));
+        click_key(&mut rt, &format!("settings-search-result-{}", hit.id));
+        assert_eq!(rt.inspect_state(|s| s.page), page);
+        assert!(
+            has_key(&rt, &hit.scroll_key),
+            "missing scroll_key `{}` for `{query}`",
+            hit.scroll_key
+        );
+        if !hit.focus_key.is_empty() {
+            assert!(
+                has_key(&rt, &hit.focus_key),
+                "missing focus_key `{}` for `{query}`",
+                hit.focus_key
+            );
+            assert_eq!(focused_key(&rt).as_deref(), Some(hit.focus_key.as_str()));
+        }
+    }
 }

@@ -111,7 +111,7 @@ fn audio_unavailable_hit(query: &SearchQuery) -> Vec<SearchResult> {
             destination: "Audio".into(),
             title: UNAVAILABLE_META.label.to_owned(),
             current_value: "Unavailable".to_owned(),
-            scroll_key: "audio-unavailable-row".to_owned(),
+            scroll_key: "settings-row-audio-pipewire-unavailable".to_owned(),
             focus_key: "audio-retry-btn".to_owned(),
         })
         .with_unavailable(UNAVAILABLE_META.description),
@@ -140,7 +140,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             title: MIC_METER_META.label.to_owned(),
             current_value: value.to_owned(),
             scroll_key: format!("settings-row-{}", MIC_METER_META.id),
-            focus_key: format!("settings-row-{}", MIC_METER_META.id),
+            focus_key: String::new(),
         }));
     }
     if TEST_SOUND_META.matches(query) {

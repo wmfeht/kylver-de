@@ -259,7 +259,7 @@ fn push_transparency_hits(
                 BACKDROP_BLUR_META,
                 "Appearance \u{00B7} Transparency",
                 format!("{px:.0} px"),
-                "appearance-backdrop-blur-slider",
+                "appearance-backdrop-blur",
             )
             .with_parent(blur_dep),
         );
@@ -282,12 +282,12 @@ fn push_glow_and_shadow_hits(
         (
             GLOW_BLUR_META,
             format!("{:.0} px", tokens.effects.glow_blur),
-            "appearance-glow-blur-slider",
+            "appearance-glow-blur",
         ),
         (
             GLOW_SPREAD_META,
             format!("{:.0} px", tokens.effects.glow_spread),
-            "appearance-glow-spread-slider",
+            "appearance-glow-spread",
         ),
     ];
     push_dependent_hits(
@@ -310,17 +310,17 @@ fn push_glow_and_shadow_hits(
         (
             SHADOW_BLUR_META,
             format!("{:.0} px", tokens.effects.shadow_blur),
-            "appearance-shadow-blur-slider",
+            "appearance-shadow-blur",
         ),
         (
             SHADOW_SPREAD_META,
             format!("{:.0} px", tokens.effects.shadow_spread),
-            "appearance-shadow-spread-slider",
+            "appearance-shadow-spread",
         ),
         (
             SHADOW_OFFSET_Y_META,
             format!("{:.0} px", tokens.effects.shadow_offset_y),
-            "appearance-shadow-offset-y-slider",
+            "appearance-shadow-offset-y",
         ),
     ];
     push_dependent_hits(
@@ -346,7 +346,7 @@ fn push_motion_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<S
             SLIDE_GAP_META,
             "Appearance \u{00B7} Motion",
             format!("{:.0} px", motion.workspace_slide_gap),
-            "appearance-workspace-slide-gap-slider",
+            "appearance-workspace-slide-gap",
         )
         .with_parent(dep(
             "Animations",

@@ -362,7 +362,7 @@ fn bt_unavailable_hits(state: &SettingsState, query: &SearchQuery) -> Vec<Search
             title: meta.label.to_owned(),
             current_value: "Unavailable".to_owned(),
             scroll_key: "bluetooth-unavailable-row".to_owned(),
-            focus_key: "bluetooth-retry-btn".to_owned(),
+            focus_key: "bluetooth-unavailable-retry".to_owned(),
         })
         .with_unavailable(meta.description),
     ]

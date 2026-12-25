@@ -203,6 +203,11 @@ fn backlight_hit(
     } else {
         "Unavailable".to_owned()
     };
+    let focus_key = if bl.available {
+        format!("displays-backlight-{}-slider", sel.name)
+    } else {
+        String::new()
+    };
     let mut item = SearchResult::from_spec(HitSpec {
         id: format!("displays-backlight-{}", sel.name),
         page: SettingsPage::Displays,
@@ -210,7 +215,7 @@ fn backlight_hit(
         title: format!("{} brightness (Built-in)", sel.name),
         current_value: value,
         scroll_key: format!("settings-row-displays-backlight-{}", sel.name),
-        focus_key: format!("displays-backlight-{}-slider", sel.name),
+        focus_key,
     })
     .with_connector(sel.name.clone());
     if !bl.available {
@@ -238,6 +243,11 @@ fn ddc_hit(
     } else {
         format!("settings-row-displays-ddc-unavailable-{}", sel.name)
     };
+    let focus_key = if ddc.is_some() {
+        format!("displays-ddc-{}-slider", sel.name)
+    } else {
+        String::new()
+    };
     let mut item = SearchResult::from_spec(HitSpec {
         id: format!("displays-ddc-{}", sel.name),
         page: SettingsPage::Displays,
@@ -245,7 +255,7 @@ fn ddc_hit(
         title: format!("{} brightness (DDC/CI)", sel.name),
         current_value: ddc.map_or_else(|| "Unavailable".to_owned(), |p| format!("{p}%")),
         scroll_key,
-        focus_key: format!("displays-ddc-{}-slider", sel.name),
+        focus_key,
     })
     .with_connector(sel.name.clone());
     if ddc.is_none() {
@@ -295,13 +305,21 @@ fn night_light_search_hits(
         ));
     }
     if SCHEDULE_META.matches(query) {
+        let schedule_focus = if nl.enabled {
+            let idx = match NightLightSchedule::from_mode_str(&nl.mode)
+                .unwrap_or(NightLightSchedule::Manual)
+            {
+                NightLightSchedule::Manual => 0,
+                NightLightSchedule::AutoSolar => 1,
+                NightLightSchedule::Custom => 2,
+            };
+            format!("displays-night-light-schedule-{idx}")
+        } else {
+            String::new()
+        };
         hits.push(
-            night_light_hit(
-                SCHEDULE_META,
-                nl.mode.clone(),
-                "settings-row-displays-night-light-schedule",
-            )
-            .with_parent(dep("Turn on Night Light to change the schedule.")),
+            night_light_hit(SCHEDULE_META, nl.mode.clone(), &schedule_focus)
+                .with_parent(dep("Turn on Night Light to change the schedule.")),
         );
     }
     if TEMPERATURE_META.matches(query) {
