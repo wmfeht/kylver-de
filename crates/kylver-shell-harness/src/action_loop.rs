@@ -264,12 +264,7 @@ impl HarnessActionLoop {
             ShowTooltip { owner, text, .. } => self.active_tooltip = Some((owner, text)),
             SyncBarTooltip { owner, text, .. } => self.sync_bar_tooltip(&owner, text),
             HideTooltip { owner } => self.hide_tooltip(owner.as_deref()),
-            PinItem(item_id) => {
-                let _ = hub.pin_item(&item_id);
-            }
-            UnpinItem(item_id) => {
-                let _ = hub.unpin_item(&item_id);
-            }
+            pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_)) => apply_pin_action(hub, pin),
             SetKeyboardMode { .. }
             | LaunchApp { .. }
             | OpenFile(_)
@@ -374,8 +369,7 @@ fn action_to_json(action: &ShellAction) -> Value {
         }
         OpenFile(path) => json!({ "kind": "OpenFile", "path": path }),
         AnnotateScreenshot(path) => json!({ "kind": "AnnotateScreenshot", "path": path }),
-        PinItem(id) => json!({ "kind": "PinItem", "id": id }),
-        UnpinItem(id) => json!({ "kind": "UnpinItem", "id": id }),
+        pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_)) => pin_action_json(pin),
         ApplyThemePreset(name) => {
             json!({ "kind": "ApplyThemePreset", "name": name })
         }
@@ -573,5 +567,35 @@ fn system_action_json(action: &ShellAction) -> Value {
             json!({ "kind": "ExecuteSessionAction", "action": action })
         }
         _ => unreachable!("only system actions are routed here"),
+    }
+}
+
+fn apply_pin_action(hub: &ServiceHub, action: ShellAction) {
+    match action {
+        ShellAction::PinItem(item_id) => {
+            let _ = hub.pin_item(&item_id);
+        }
+        ShellAction::UnpinItem(item_id) => {
+            let _ = hub.unpin_item(&item_id);
+        }
+        ShellAction::RestorePin(removed) => {
+            let _ = hub.restore_pin(&removed);
+        }
+        _ => unreachable!("only pin actions are routed here"),
+    }
+}
+
+fn pin_action_json(action: &ShellAction) -> Value {
+    match action {
+        ShellAction::PinItem(id) => json!({ "kind": "PinItem", "id": id }),
+        ShellAction::UnpinItem(id) => json!({ "kind": "UnpinItem", "id": id }),
+        ShellAction::RestorePin(removed) => json!({
+            "kind": "RestorePin",
+            "id": removed.id,
+            "label": removed.label,
+            "folder_id": removed.folder_id,
+            "index": removed.index,
+        }),
+        _ => unreachable!("only pin actions are routed here"),
     }
 }

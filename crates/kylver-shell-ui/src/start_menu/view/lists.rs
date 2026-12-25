@@ -8,14 +8,15 @@ use kylver_services::launcher::{DisplayRow, LauncherActionKind, MenuKind};
 use rune::{Cursor, El, Family, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer, text};
 
 use super::{
-    ItemIconQuery, RenderMode, app_icon_tile, apply_row_selection, badge_pill, content_viewport,
-    control_surface_fill, muted_pill_fill, radius_px, recent_file_icon, resolve_menu_item_icon,
-    scaled_font, short_badge_label, startmenu_bar_look, theme_palette_swatch_el,
+    ItemIconQuery, PinActionButton, RenderMode, app_icon_tile, apply_row_selection,
+    attach_pin_a11y_action, badge_pill, content_viewport, control_surface_fill, inline_pin_button,
+    muted_pill_fill, radius_px, recent_file_icon, resolve_menu_item_icon, scaled_font,
+    short_badge_label, startmenu_bar_look, theme_palette_swatch_el,
 };
 use crate::readable_accent_ink;
 use crate::start_menu::state::{
     ContextMenuOrigin, LIST_VIEWPORT_KEY, RowActionVerb, SearchRow, SearchSection, StartMenuState,
-    ViewMode, row_element_key,
+    ViewMode, is_pinnable_kind, row_element_key,
 };
 
 #[derive(Clone, Copy)]
@@ -207,7 +208,7 @@ impl Lists<'_> {
         let theme = row_theme_preview(self.state, &item.action_kind);
         match self.mode {
             RenderMode::Interactive => row.interactive(theme, target),
-            RenderMode::Component => row.visual(theme),
+            RenderMode::Component => row.visual(theme, false),
         }
     }
 }
@@ -625,6 +626,13 @@ fn row_theme_preview<'a>(
     }
 }
 
+struct RowTrailing<'a> {
+    theme_preview: Option<(&'a str, &'a ThemePaletteSummary)>,
+    active_theme: bool,
+    show_pin_button: bool,
+    is_container: bool,
+}
+
 struct ListRow<'a> {
     item: &'a DisplayRow,
     verb: &'a RowActionVerb,
@@ -634,7 +642,7 @@ struct ListRow<'a> {
 }
 
 impl ListRow<'_> {
-    fn visual(&self, (active_theme, theme_preview): ThemePreview<'_>) -> El {
+    fn visual(&self, (active_theme, theme_preview): ThemePreview<'_>, show_pin_button: bool) -> El {
         let Self {
             item,
             verb,
@@ -646,7 +654,6 @@ impl ListRow<'_> {
             return calculator_result_card_visual(item, idx, active, look);
         }
 
-        let kit = &look.kit;
         let has_detail = !verb.row_detail.is_empty();
         let base_height = if has_detail { 46.0 } else { 38.0 };
         let height = (base_height * look.font_scale().max(1.0)).round();
@@ -655,7 +662,7 @@ impl ListRow<'_> {
 
         let tile = self.icon(is_container, active_theme);
         let text_col = self.text(has_detail);
-        let mut row_el = row()
+        let row_el = row()
             .key(row_element_key(idx))
             .role("option")
             .label(a11y_label.to_owned())
@@ -668,32 +675,60 @@ impl ListRow<'_> {
             .child(tile)
             .child(text_col);
 
-        if let Some((preset, palette)) = theme_preview {
-            row_el = row_el.child(theme_palette_swatch_el(preset, palette, active_theme, look));
-        }
+        let row_el = self.append_row_trailing(
+            row_el,
+            RowTrailing {
+                theme_preview,
+                active_theme,
+                show_pin_button,
+                is_container,
+            },
+        );
+        apply_row_selection(row_el, active, look)
+    }
 
-        if active_theme {
+    fn append_row_trailing(&self, mut row_el: El, trailing: RowTrailing<'_>) -> El {
+        let Self {
+            item, active, look, ..
+        } = *self;
+        let kit = &look.kit;
+
+        if let Some((preset, palette)) = trailing.theme_preview {
+            row_el = row_el.child(theme_palette_swatch_el(
+                preset,
+                palette,
+                trailing.active_theme,
+                look,
+            ));
+        }
+        if trailing.active_theme {
             row_el = row_el.child(look.icon_el(IconName::Check, 13.0, kit.c.icon_accent));
         }
-
         if item.pinned {
             row_el = row_el.child(badge_pill("PIN", look, true));
         }
-
         row_el = with_badge(row_el, item, look);
-        if is_container {
-            row_el = row_el.child(look.icon_el(
-                IconName::ChevronRight,
-                13.0,
-                if active {
-                    kit.c.icon_accent
-                } else {
-                    kit.c.icon_muted
+        if trailing.show_pin_button {
+            row_el = row_el.child(inline_pin_button(
+                look,
+                PinActionButton {
+                    key: format!("startmenu-row-pin-action-{}", item.item_id),
+                    item_id: &item.item_id,
+                    label: &item.label,
+                    pinned: item.pinned,
+                    selected: active,
                 },
             ));
         }
-
-        apply_row_selection(row_el, active, look)
+        if trailing.is_container {
+            let chevron_color = if active {
+                kit.c.icon_accent
+            } else {
+                kit.c.icon_muted
+            };
+            row_el = row_el.child(look.icon_el(IconName::ChevronRight, 13.0, chevron_color));
+        }
+        row_el
     }
 
     fn icon(&self, is_container: bool, active_theme: bool) -> El {
@@ -784,12 +819,9 @@ impl ListRow<'_> {
         } = *self;
         let kit = &look.kit;
         let is_container = matches!(item.kind, MenuKind::Menu | MenuKind::Link);
-        let pinnable = !matches!(
-            item.kind,
-            MenuKind::Window | MenuKind::RecentFile | MenuKind::Calculator | MenuKind::Command
-        );
+        let pinnable = is_pinnable_kind(item.kind);
 
-        let mut row_el = self.visual(theme);
+        let mut row_el = self.visual(theme, pinnable);
         if !matches!(item.action_kind, LauncherActionKind::None) {
             row_el = row_el.cursor(Cursor::Pointer).press_fill(kit.c.pressed);
         }
@@ -822,7 +854,13 @@ impl ListRow<'_> {
         if pinnable {
             let ctx_id = item.item_id.clone();
             let ctx_label = item.label.clone();
-            row_el = row_el.on_secondary_press(
+            row_el = attach_pin_a11y_action(
+                row_el.hover_group(),
+                &item.item_id,
+                &item.label,
+                item.pinned,
+            )
+            .on_secondary_press(
                 move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
                     match target {
                         ListRowTarget::Search => s.select_search_row(idx),

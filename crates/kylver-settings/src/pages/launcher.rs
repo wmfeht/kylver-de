@@ -411,7 +411,7 @@ fn pinned_items_section(
 
 fn empty_pins_row(look: &KylverLook) -> El {
     row().w_full().px(18.0).py(14.0).child(
-        text("No pinned items yet. Right-click any app in Start Menu to pin it.")
+        text("No pinned items yet. Use Pin, right-click, or Menu / Shift+F10 in Start Menu to pin an app.")
             .font(row_desc_font(look))
             .color(look.kit.c.text_muted),
     )

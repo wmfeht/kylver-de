@@ -14,6 +14,7 @@ use super::{
 };
 use crate::start_menu::state::{
     COPY_RETRY_BUTTON_KEY, ClipboardCopyState, LOCK_BUTTON_KEY, StartMenuState,
+    UNPIN_UNDO_BUTTON_KEY,
 };
 
 const OMACAST_FOOTER_HEIGHT: f32 = 46.0;
@@ -55,17 +56,26 @@ fn footer_hint_row(
         .role("status")
         .font(scaled_font(look, kit.ty.small))
         .color(hint_color)
-        .truncate();
-    if !copy_failed {
-        return hint_el;
-    }
-    row()
+        .truncate()
+        .shrink()
+        .min_w(0.0);
+    let mut hint_row = row()
+        .key("startmenu-footer-hint-row")
         .gap(6.0)
         .items_center()
         .shrink()
         .min_w(0.0)
-        .child(hint_el.shrink().min_w(0.0))
-        .child(retry_copy_button(look, interactive))
+        .child(hint_el);
+    if copy_failed {
+        hint_row = hint_row.child(retry_copy_button(look, interactive));
+    } else if let Some(undo) = state
+        .last_removed_pin
+        .as_ref()
+        .filter(|_| !state.has_valid_context_menu() && state.status_hint.is_some())
+    {
+        hint_row = hint_row.child(undo_unpin_button(look, &undo.label, interactive));
+    }
+    hint_row
 }
 
 fn scoped_search_legend(scope: &str, empty: bool, verb: Option<&str>) -> String {
@@ -233,6 +243,34 @@ fn retry_copy_button(look: &KylverLook, interactive: bool) -> El {
         .press_fill(kit.alpha(kit.c.danger.fg, if kit.dark { 0.36 } else { 0.30 }))
         .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
             s.retry_clipboard_copy(Some(tx));
+        })
+}
+
+fn undo_unpin_button(look: &KylverLook, label: &str, interactive: bool) -> El {
+    let kit = &look.kit;
+    let btn = row()
+        .key(UNPIN_UNDO_BUTTON_KEY)
+        .px(6.0)
+        .py(1.0)
+        .items_center()
+        .radius(radius_px(look, 4.0))
+        .fill(kit.alpha(look.accent, 0.16))
+        .border(1.0, kit.alpha(look.border_accent, 0.45))
+        .child(
+            text("Undo")
+                .font(scaled_font(look, kit.ty.small_medium))
+                .color(kit.c.text_accent),
+        );
+    if !interactive {
+        return btn;
+    }
+    btn.role("button")
+        .label(format!("Undo unpin {label}"))
+        .cursor(Cursor::Pointer)
+        .hover_fill(kit.alpha(look.accent, 0.26))
+        .press_fill(kit.alpha(look.accent, 0.34))
+        .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+            s.undo_last_unpin(Some(tx));
         })
 }
 

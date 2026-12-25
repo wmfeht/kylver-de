@@ -64,6 +64,14 @@ pub enum PinEntry {
 }
 
 /// Address of a specific row inside [`PinStore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedPin {
+    pub id: String,
+    pub label: Option<String>,
+    pub folder_id: Option<String>,
+    pub index: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PinTarget {
     /// Top-level entry at `entries[idx]`.
@@ -388,10 +396,87 @@ impl PinStore {
 
     /// Unpins `id` from top-level or any folder. Returns `true` if it was present.
     pub fn unpin(&mut self, id: &str) -> bool {
-        let Some(target) = self.find_item(id) else {
+        self.take_item(id).is_some()
+    }
+
+    pub fn take_item(&mut self, id: &str) -> Option<RemovedPin> {
+        let target = self.find_item(id)?;
+        match target {
+            PinTarget::TopLevel(idx) => {
+                let PinEntry::Item { id, label } = self.entries.remove(idx) else {
+                    return None;
+                };
+                Some(RemovedPin {
+                    id,
+                    label,
+                    folder_id: None,
+                    index: idx,
+                })
+            }
+            PinTarget::FolderChild {
+                folder_idx,
+                child_idx,
+            } => {
+                let Some(PinEntry::Folder { id: fid, items, .. }) =
+                    self.entries.get_mut(folder_idx)
+                else {
+                    return None;
+                };
+                let child = items.remove(child_idx);
+                Some(RemovedPin {
+                    id: child.id,
+                    label: child.label,
+                    folder_id: Some(fid.clone()),
+                    index: child_idx,
+                })
+            }
+        }
+    }
+
+    pub fn restore_item(&mut self, removed: &RemovedPin) -> bool {
+        let trimmed = removed.id.trim();
+        if !valid_item_id(trimmed) || self.is_pinned(trimmed) {
+            return false;
+        }
+        let label = normalize_optional_label(removed.label.clone());
+        if self.restore_into_folder(removed, trimmed, label.clone()) {
+            return true;
+        }
+        let pos = removed.index.min(self.entries.len());
+        self.entries.insert(
+            pos,
+            PinEntry::Item {
+                id: trimmed.to_owned(),
+                label,
+            },
+        );
+        true
+    }
+
+    fn restore_into_folder(
+        &mut self,
+        removed: &RemovedPin,
+        id: &str,
+        label: Option<String>,
+    ) -> bool {
+        let Some(folder_id) = removed.folder_id.as_deref() else {
             return false;
         };
-        self.remove_target(target)
+        let Some(folder_idx) = self.find_folder(folder_id) else {
+            return false;
+        };
+        let Some(PinEntry::Folder { items, .. }) = self.entries.get_mut(folder_idx) else {
+            return false;
+        };
+        let pos = removed.index.min(items.len());
+        items.insert(
+            pos,
+            PinnedChild {
+                id: id.to_owned(),
+                label,
+            },
+        );
+        true
     }
 
     /// Toggles pin state for `id`. Returns `true` when `id` is now pinned, `false` when unpinned.
@@ -1197,5 +1282,90 @@ mod tests {
         let unavailable = PinStore::load_effective(Some(&unavailable_path), &apps);
         assert!(unavailable.was_loaded_from_disk());
         assert_eq!(unavailable.ids(), vec!["apps.removed"]);
+    }
+
+    fn sample_undo_store() -> PinStore {
+        PinStore::from_entries(vec![
+            PinEntry::Item {
+                id: "apps.foot".to_owned(),
+                label: None,
+            },
+            PinEntry::Item {
+                id: "apps.firefox".to_owned(),
+                label: Some("Browser".to_owned()),
+            },
+            PinEntry::Folder {
+                id: "folder.work".to_owned(),
+                name: "Work".to_owned(),
+                expanded: true,
+                items: vec![
+                    PinnedChild {
+                        id: "apps.neovim".to_owned(),
+                        label: Some("Editor".to_owned()),
+                    },
+                    PinnedChild {
+                        id: "apps.btop".to_owned(),
+                        label: None,
+                    },
+                ],
+            },
+        ])
+    }
+
+    #[test]
+    fn take_and_restore_top_level_preserves_label_and_order() {
+        let mut store = sample_undo_store();
+        let removed_top = store.take_item("apps.firefox").expect("take firefox");
+        assert_eq!(
+            (
+                removed_top.index,
+                removed_top.label.as_deref(),
+                removed_top.folder_id.as_deref(),
+            ),
+            (1, Some("Browser"), None)
+        );
+        assert_eq!(
+            (
+                store.restore_item(&removed_top),
+                store.restore_item(&removed_top),
+            ),
+            (true, false)
+        );
+        assert_eq!(store.entries()[1], sample_undo_store().entries()[1]);
+    }
+
+    #[test]
+    fn restore_item_with_missing_folder_falls_back_to_top_level_with_label() {
+        let mut store = sample_undo_store();
+        let orphan = RemovedPin {
+            id: "apps.lazygit".to_owned(),
+            label: Some("Git".to_owned()),
+            folder_id: Some("folder.gone".to_owned()),
+            index: 99,
+        };
+        assert!(store.restore_item(&orphan));
+        assert_eq!(
+            store.entries().last(),
+            Some(&PinEntry::Item {
+                id: "apps.lazygit".to_owned(),
+                label: Some("Git".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn take_and_restore_folder_child_preserves_folder_and_label() {
+        let mut store = sample_undo_store();
+        let removed_child = store.take_item("apps.neovim").expect("take neovim");
+        assert_eq!(
+            (
+                removed_child.folder_id.as_deref(),
+                removed_child.index,
+                removed_child.label.as_deref()
+            ),
+            (Some("folder.work"), 0, Some("Editor"))
+        );
+        assert!(store.restore_item(&removed_child));
+        assert_eq!(store.entries()[2], sample_undo_store().entries()[2]);
     }
 }

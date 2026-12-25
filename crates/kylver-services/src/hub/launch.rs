@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::{ServiceHub, ServiceHubInner, ServiceSlice};
 use crate::{
-    CommandHistoryStore, LauncherSnapshot, OpenWindowEntry, PinStore, ServiceError,
+    CommandHistoryStore, LauncherSnapshot, OpenWindowEntry, PinStore, RemovedPin, ServiceError,
     ThemePaletteSummary, scan_path_executables_from,
 };
 
@@ -93,6 +93,10 @@ impl ServiceHub {
     /// Returns [`ServiceError`] if saving `pins.toml` fails.
     pub fn unpin_item(&self, item_id: &str) -> Result<bool, ServiceError> {
         self.update_pins(|pins| pins.unpin(item_id))
+    }
+
+    pub fn restore_pin(&self, removed: &RemovedPin) -> Result<bool, ServiceError> {
+        self.update_pins(|pins| pins.restore_item(removed))
     }
 
     fn update_pins(
