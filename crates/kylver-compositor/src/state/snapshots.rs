@@ -74,6 +74,7 @@ impl KylverState {
                     let resolved = self.resolved_output_wallpaper(managed.id);
                     out.wallpaper = resolved.path;
                     out.wallpaper_fit = Some(resolved.fit);
+                    out.wallpaper_source = Some(resolved.source.as_str().to_owned());
                 }
                 out.exclusive_zones = None;
                 out.usable_bounds_logical = None;
@@ -356,6 +357,15 @@ impl KylverState {
             .collect()
     }
 
+    pub(crate) fn shell_compositor_snapshot(&self) -> CompositorSnapshot {
+        let mut snapshot = self.compositor_snapshot();
+        // Keep the shell state_snapshot event within MAX_INLINE_SHELL_REPLY_BYTES.
+        for out in &mut snapshot.outputs {
+            out.wallpaper_source = None;
+        }
+        snapshot
+    }
+
     /// Pushes an updated JSON [`CompositorSnapshot`] over `kylver_shell_v1` if any trusted shell
     /// client is connected and the snapshot changed.
     pub fn push_shell_state_snapshot(&mut self) {
@@ -363,7 +373,7 @@ impl KylverState {
         if !self.shell.is_connected() {
             return;
         }
-        let snapshot = self.compositor_snapshot();
+        let snapshot = self.shell_compositor_snapshot();
         if let Ok(json) = serde_json::to_string(&snapshot) {
             self.shell.broadcast_state_snapshot(json);
         }

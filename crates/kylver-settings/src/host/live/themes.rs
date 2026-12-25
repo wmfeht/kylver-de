@@ -55,9 +55,18 @@ pub(in crate::host) fn set_wallpaper_fit(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
     match (mode, target) {
         (WallpaperMode::Span, _) => set_span_or_default_fit(host, fit),
-        (WallpaperMode::PerMonitor, Some(output)) => set_output_or_default_fit(host, output, fit),
+        (WallpaperMode::PerMonitor, Some(output)) => set_output_fit(host, output, fit),
         _ => set_default_wallpaper_fit(host, fit),
     }
+}
+
+fn shared_wallpaper_path(snap: &ThemeSnapshot) -> Option<String> {
+    snap.wallpaper_config
+        .default_image()
+        .map(|(p, _)| p.to_owned())
+        .or_else(|| snap.tokens.wallpaper.clone())
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
 }
 
 fn set_span_or_default_fit(host: &LiveSettingsHost, fit: WallpaperFit) -> HostResult {
@@ -90,52 +99,84 @@ fn set_span_or_default_fit(host: &LiveSettingsHost, fit: WallpaperFit) -> HostRe
     set_default_wallpaper_fit(host, fit)
 }
 
-fn set_output_or_default_fit(
-    host: &LiveSettingsHost,
-    output: &str,
-    fit: WallpaperFit,
-) -> HostResult {
+fn set_output_fit(host: &LiveSettingsHost, output: &str, fit: WallpaperFit) -> HostResult {
     if let Ok(ControlResponse::Ok {
         data: Some(data), ..
     }) = host.send_ipc(&ControlRequest::Wallpaper {
         command: WallpaperCommand::Get,
     }) {
-        if let Some((path, true)) = lookup_output_wallpaper_from_ipc(&data, output) {
-            return match host.send_ipc(&ControlRequest::Wallpaper {
-                command: WallpaperCommand::Set {
-                    path,
-                    fit: Some(fit.as_str().to_owned()),
-                    output: Some(output.to_owned()),
-                    mode: None,
-                },
-            })? {
-                ControlResponse::Ok { .. } => {
-                    let _ = host.theme_store.reload();
-                    Ok(())
-                }
-                ControlResponse::Err { message } => Err(message),
-            };
-        }
-        return set_default_wallpaper_fit(host, fit);
+        return set_output_fit_ipc(host, &data, output, fit);
     }
+    set_output_fit_offline(host, output, fit)
+}
 
+fn set_output_fit_ipc(
+    host: &LiveSettingsHost,
+    data: &serde_json::Value,
+    output: &str,
+    fit: WallpaperFit,
+) -> HostResult {
+    let Some(entry) = lookup_output_wallpaper_from_ipc(data, output) else {
+        return Err(format!("Display {output} is not currently available"));
+    };
+    if entry.mirror_of.is_some() || entry.source == "mirror" {
+        return Err(format!(
+            "Cannot customize wallpaper fit for mirrored display {output}"
+        ));
+    }
+    if entry.source == "span" {
+        return Err(format!(
+            "Cannot set per-monitor wallpaper fit for {output} in span mode"
+        ));
+    }
+    let Some(path) = entry.path else {
+        return Err(format!(
+            "No wallpaper image is set to customize for {output}"
+        ));
+    };
+    match host.send_ipc(&ControlRequest::Wallpaper {
+        command: WallpaperCommand::Set {
+            path,
+            fit: Some(fit.as_str().to_owned()),
+            output: Some(output.to_owned()),
+            mode: None,
+        },
+    })? {
+        ControlResponse::Ok { .. } => {
+            let _ = host.theme_store.reload();
+            Ok(())
+        }
+        ControlResponse::Err { message } => Err(message),
+    }
+}
+
+fn set_output_fit_offline(host: &LiveSettingsHost, output: &str, fit: WallpaperFit) -> HostResult {
     let snap = host.theme_snapshot();
     let sel = kylver_tokens::MonitorSelector::by_connector(output);
+    let fallback_path = shared_wallpaper_path(&snap);
     let mut updated_output = false;
     host.theme_store
         .persist_user_wallpaper_entry(&snap.active_preset, |entry| {
-            if let Some(out) = entry
-                .outputs
-                .iter_mut()
-                .find(|e| e.monitor == sel || e.monitor.id.as_deref() == Some(output))
-            {
+            if let Some(out) = entry.outputs.iter_mut().find(|e| {
+                !e.path.trim().is_empty()
+                    && (e.monitor == sel || e.monitor.id.as_deref() == Some(output))
+            }) {
                 out.fit = fit;
+                updated_output = true;
+            } else if let Some(path) = entry
+                .default_image()
+                .map(|(p, _)| p.to_owned())
+                .or(fallback_path)
+            {
+                entry.set_output(sel.clone(), path, fit);
                 updated_output = true;
             }
         })
         .map_err(|err| format!("Failed to save wallpaper fit for {output}: {err}"))?;
     if !updated_output {
-        return set_default_wallpaper_fit(host, fit);
+        return Err(format!(
+            "No wallpaper image is set to customize for {output}"
+        ));
     }
     let _ = host.theme_store.reload();
     Ok(())
@@ -158,10 +199,16 @@ fn set_default_wallpaper_fit(host: &LiveSettingsHost, fit: WallpaperFit) -> Host
     })
 }
 
+struct IpcOutputWallpaper {
+    path: Option<String>,
+    source: String,
+    mirror_of: Option<String>,
+}
+
 fn lookup_output_wallpaper_from_ipc(
     data: &serde_json::Value,
     output: &str,
-) -> Option<(String, bool)> {
+) -> Option<IpcOutputWallpaper> {
     let entry = data
         .get("outputs")
         .and_then(serde_json::Value::as_array)?
@@ -175,13 +222,24 @@ fn lookup_output_wallpaper_from_ipc(
         .get("path")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|p| !p.is_empty())?
-        .to_owned();
-    let is_override = entry
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned);
+    let source = entry
         .get("source")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|s| s == "override");
-    Some((path, is_override))
+        .unwrap_or_default()
+        .to_owned();
+    let mirror_of = entry
+        .get("mirror_of")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
+    Some(IpcOutputWallpaper {
+        path,
+        source,
+        mirror_of,
+    })
 }
 
 pub(in crate::host) fn set_wallpaper_mode(

@@ -280,6 +280,60 @@ fn wallpaper_mode_toggle(look: &KylverLook, mode: WallpaperMode) -> El {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WallpaperEditTarget {
+    SharedDefault,
+    Span,
+    MonitorDefault,
+    MonitorOverride,
+    MonitorInheriting,
+}
+
+fn wallpaper_fit_label(fit: WallpaperFit) -> &'static str {
+    match fit {
+        WallpaperFit::Cover => "Cover",
+        WallpaperFit::Contain => "Contain",
+        WallpaperFit::Stretch => "Stretch",
+        WallpaperFit::Center => "Center",
+    }
+}
+
+fn output_has_wallpaper_override(state: &SettingsState, target: &str) -> bool {
+    if let Some(source) = state
+        .displays
+        .outputs
+        .iter()
+        .find(|o| o.name == target)
+        .and_then(|o| o.wallpaper_source.as_deref())
+    {
+        return source == "override";
+    }
+    let sel = kylver_tokens::MonitorSelector::by_connector(target);
+    state
+        .theme_snapshot
+        .wallpaper_config
+        .outputs
+        .iter()
+        .any(|e| {
+            !e.path.trim().is_empty()
+                && (e.monitor == sel || e.monitor.id.as_deref() == Some(target))
+        })
+}
+
+fn wallpaper_edit_target(state: &SettingsState) -> WallpaperEditTarget {
+    match state.theme_snapshot.wallpaper_config.mode {
+        WallpaperMode::Same => WallpaperEditTarget::SharedDefault,
+        WallpaperMode::Span => WallpaperEditTarget::Span,
+        WallpaperMode::PerMonitor => match state.wallpaper_target_output.as_deref() {
+            None => WallpaperEditTarget::MonitorDefault,
+            Some(target) if output_has_wallpaper_override(state, target) => {
+                WallpaperEditTarget::MonitorOverride
+            }
+            Some(_) => WallpaperEditTarget::MonitorInheriting,
+        },
+    }
+}
+
 fn wallpaper_target_selector(state: &SettingsState, look: &KylverLook) -> Option<El> {
     if state.theme_snapshot.wallpaper_config.mode != WallpaperMode::PerMonitor {
         return None;
@@ -297,7 +351,7 @@ fn wallpaper_target_selector(state: &SettingsState, look: &KylverLook) -> Option
     let active_target = state.wallpaper_target_output.as_deref();
     let mut buttons: Vec<(String, bool, PickHandler)> = Vec::with_capacity(1 + outputs.len());
     buttons.push((
-        "All".to_owned(),
+        "Default".to_owned(),
         active_target.is_none(),
         Rc::new(|s: &mut SettingsState, _: &mut Tx| {
             s.set_wallpaper_target_output(None);
@@ -321,7 +375,7 @@ fn wallpaper_target_selector(state: &SettingsState, look: &KylverLook) -> Option
     ))
 }
 
-fn active_wallpaper_fit(state: &SettingsState, tokens: &SemanticTokens) -> WallpaperFit {
+pub(crate) fn active_wallpaper_fit(state: &SettingsState, tokens: &SemanticTokens) -> WallpaperFit {
     let wp_cfg = &state.theme_snapshot.wallpaper_config;
     match wp_cfg.mode {
         WallpaperMode::Span => wp_cfg.span_image().map_or(tokens.wallpaper_fit, |(_, f)| f),
@@ -396,6 +450,77 @@ fn active_wallpaper_label(state: &SettingsState, tokens: &SemanticTokens) -> Str
         .unwrap_or_else(|| "Solid theme backdrop".to_owned())
 }
 
+fn wallpaper_status_badge(look: &KylverLook, target: WallpaperEditTarget) -> Option<El> {
+    match target {
+        WallpaperEditTarget::MonitorDefault => {
+            Some(badge_pill(look, "Shared default", BadgeTone::Muted))
+        }
+        WallpaperEditTarget::MonitorOverride => {
+            Some(badge_pill(look, "Custom override", BadgeTone::Accent))
+        }
+        WallpaperEditTarget::MonitorInheriting => {
+            Some(badge_pill(look, "Uses default", BadgeTone::Muted))
+        }
+        WallpaperEditTarget::SharedDefault | WallpaperEditTarget::Span => None,
+    }
+}
+
+fn wallpaper_clear_spec(
+    state: &SettingsState,
+    tokens: &SemanticTokens,
+    target: WallpaperEditTarget,
+) -> (&'static str, bool) {
+    let wp_cfg = &state.theme_snapshot.wallpaper_config;
+    match target {
+        WallpaperEditTarget::MonitorInheriting => ("Use default", true),
+        WallpaperEditTarget::MonitorOverride => ("Use default", false),
+        WallpaperEditTarget::MonitorDefault => (
+            "Clear",
+            tokens.wallpaper.is_none() && wp_cfg.default_image().is_none(),
+        ),
+        WallpaperEditTarget::SharedDefault | WallpaperEditTarget::Span => (
+            "Clear",
+            tokens.wallpaper.is_none() && wp_cfg.span.is_none() && wp_cfg.outputs.is_empty(),
+        ),
+    }
+}
+
+fn wallpaper_fit_controls(
+    look: &KylverLook,
+    target: WallpaperEditTarget,
+    fit: WallpaperFit,
+    has_image: bool,
+) -> El {
+    if target != WallpaperEditTarget::MonitorInheriting {
+        return wallpaper_fit(look, fit);
+    }
+    let summary = if has_image {
+        format!("{} fit from default", wallpaper_fit_label(fit))
+    } else {
+        "Set a wallpaper to customize this display".to_owned()
+    };
+    row()
+        .gap(8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
+        .items_center()
+        .child(
+            text(summary)
+                .font(row_desc_font(look))
+                .color(look.kit.c.text_muted),
+        )
+        .child(action_button(
+            look,
+            "appearance-wallpaper-customize".to_owned(),
+            "Customize this display",
+            None,
+            false,
+            !has_image,
+            |s, _| s.customize_wallpaper_output(),
+        ))
+}
+
 fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) -> El {
     let wp_cfg = &state.theme_snapshot.wallpaper_config;
     let wp_path = active_wallpaper_path(state, tokens);
@@ -403,9 +528,11 @@ fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) 
         .map(|p| format_wallpaper_label(std::path::Path::new(p)))
         .unwrap_or_else(|| "Solid theme backdrop".to_owned());
     let wp_is_hdr = wp_path.is_some_and(|p| state.is_cached_wallpaper_hdr(p));
-    let has_wp = tokens.wallpaper.is_some() || wp_cfg.span.is_some() || !wp_cfg.outputs.is_empty();
+    let target = wallpaper_edit_target(state);
+    let active_fit = active_wallpaper_fit(state, tokens);
+    let (clear_label, clear_disabled) = wallpaper_clear_spec(state, tokens, target);
     let mode_strip = wallpaper_mode_toggle(look, wp_cfg.mode);
-    let fit_strip = wallpaper_fit(look, active_wallpaper_fit(state, tokens));
+    let fit_controls = wallpaper_fit_controls(look, target, active_fit, wp_path.is_some());
     let mut header_row = row()
         .gap(8.0)
         .flex_wrap()
@@ -415,6 +542,9 @@ fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) 
         .child(badge_pill(look, wp_label, BadgeTone::Muted));
     if wp_is_hdr {
         header_row = header_row.child(badge_pill(look, "HDR", BadgeTone::Accent));
+    }
+    if let Some(status_badge) = wallpaper_status_badge(look, target) {
+        header_row = header_row.child(status_badge);
     }
     header_row = header_row
         .child(action_button(
@@ -429,10 +559,10 @@ fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) 
         .child(action_button(
             look,
             "appearance-wallpaper-clear".to_owned(),
-            "Clear",
+            clear_label,
             Some(IconName::Trash),
             false,
-            !has_wp,
+            clear_disabled,
             |s, _| s.clear_wallpaper(),
         ));
     let mut controls = col()
@@ -445,7 +575,7 @@ fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) 
     if let Some(target_strip) = wallpaper_target_selector(state, look) {
         controls = controls.child(target_strip);
     }
-    controls = controls.child(fit_strip);
+    controls = controls.child(fit_controls);
 
     option_row(look, WALLPAPER_META.row_spec(), controls)
 }
@@ -805,6 +935,72 @@ mod tests {
         state.displays.outputs[0].wallpaper_fit = None;
         assert_eq!(active_wallpaper_fit(&state, tokens), WallpaperFit::Stretch);
         assert_eq!(active_wallpaper_label(&state, tokens), "Shadowed Connector");
+    }
+
+    #[test]
+    fn wallpaper_edit_target_tracks_source_and_fallback_entries() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Appearance);
+
+        state.theme_snapshot.wallpaper_config.mode = WallpaperMode::Same;
+        assert_eq!(
+            wallpaper_edit_target(&state),
+            WallpaperEditTarget::SharedDefault
+        );
+
+        state.theme_snapshot.wallpaper_config.mode = WallpaperMode::Span;
+        assert_eq!(wallpaper_edit_target(&state), WallpaperEditTarget::Span);
+
+        state.theme_snapshot.wallpaper_config.mode = WallpaperMode::PerMonitor;
+        state.wallpaper_target_output = None;
+        assert_eq!(
+            wallpaper_edit_target(&state),
+            WallpaperEditTarget::MonitorDefault
+        );
+
+        state.theme_snapshot.wallpaper_config.outputs = vec![OutputWallpaperEntry {
+            monitor: MonitorSelector::by_connector("DP-1"),
+            path: "/wp/dp1.png".to_owned(),
+            fit: WallpaperFit::Stretch,
+        }];
+        state.displays.outputs = vec![
+            OutputSummary {
+                name: "DP-1".to_owned(),
+                enabled: true,
+                wallpaper_source: Some("fallback".to_owned()),
+                ..OutputSummary::default()
+            },
+            OutputSummary {
+                name: "DP-2".to_owned(),
+                enabled: true,
+                wallpaper_source: None,
+                ..OutputSummary::default()
+            },
+        ];
+
+        state.wallpaper_target_output = Some("DP-1".to_owned());
+        assert_eq!(
+            wallpaper_edit_target(&state),
+            WallpaperEditTarget::MonitorInheriting
+        );
+
+        state.displays.outputs[0].wallpaper_source = Some("override".to_owned());
+        assert_eq!(
+            wallpaper_edit_target(&state),
+            WallpaperEditTarget::MonitorOverride
+        );
+
+        state.displays.outputs[0].wallpaper_source = None;
+        assert_eq!(
+            wallpaper_edit_target(&state),
+            WallpaperEditTarget::MonitorOverride
+        );
+
+        state.wallpaper_target_output = Some("DP-2".to_owned());
+        assert_eq!(
+            wallpaper_edit_target(&state),
+            WallpaperEditTarget::MonitorInheriting
+        );
     }
 
     #[test]
