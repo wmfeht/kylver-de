@@ -28,7 +28,7 @@ impl NavSection {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Personalization => "PERSONALIZATION",
-            Self::Workspace => "WORKSPACE",
+            Self::Workspace => "DESKTOP",
             Self::Devices => "DEVICES & CONNECTIVITY",
             Self::System => "SYSTEM",
         }
@@ -39,7 +39,7 @@ impl NavSection {
     pub const fn key(self) -> &'static str {
         match self {
             Self::Personalization => "personalization",
-            Self::Workspace => "workspace",
+            Self::Workspace => "desktop",
             Self::Devices => "devices",
             Self::System => "system",
         }
@@ -62,6 +62,7 @@ pub enum SettingsPage {
     Launcher,
     /// Live D-Bus notification daemon status, DND, test toast, anchor, decks, timeouts, muted apps.
     Notifications,
+    Windows,
     /// Declarative keybind chord rebinding (`keybinds.toml`) + `keybinds.luau` editor handoff.
     Keybinds,
     /// Programmatic Luau scripts (layouts, decorations) + installed shell extensions & settings.
@@ -87,13 +88,14 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    /// All sixteen settings pages in left-rail declaration order.
-    pub const ALL: [Self; 16] = [
+    /// All seventeen settings pages in left-rail declaration order.
+    pub const ALL: [Self; 17] = [
         Self::Appearance,
         Self::AppSync,
         Self::Bar,
         Self::Launcher,
         Self::Notifications,
+        Self::Windows,
         Self::Keybinds,
         Self::Extensions,
         Self::Displays,
@@ -118,6 +120,7 @@ impl SettingsPage {
             "bar" => Some(Self::Bar),
             "launcher" => Some(Self::Launcher),
             "notifications" => Some(Self::Notifications),
+            "windows" => Some(Self::Windows),
             "keybinds" => Some(Self::Keybinds),
             "extensions" => Some(Self::Extensions),
             "displays" => Some(Self::Displays),
@@ -213,6 +216,9 @@ pub(crate) fn scroll_key_for_section(section: &str) -> Option<String> {
     match section.trim().to_ascii_lowercase().as_str() {
         "hdr" => Some("displays-hdr-section".to_owned()),
         "lock-keys" | "lockscreen-keys" => Some("power-lock-keys-section".to_owned()),
+        "workspaces" | "workspace" => Some("windows-workspaces-section".to_owned()),
+        "spacing" | "gaps" => Some("windows-spacing-section".to_owned()),
+        "layout" | "tiling" => Some("windows-layout-section".to_owned()),
         _ => None,
     }
 }
@@ -225,7 +231,7 @@ impl SettingsPage {
             Self::Appearance | Self::AppSync | Self::Bar | Self::Launcher | Self::Notifications => {
                 NavSection::Personalization
             }
-            Self::Keybinds | Self::Extensions => NavSection::Workspace,
+            Self::Windows | Self::Keybinds | Self::Extensions => NavSection::Workspace,
             Self::Displays | Self::Input | Self::Audio | Self::Network | Self::Bluetooth => {
                 NavSection::Devices
             }
@@ -246,6 +252,7 @@ impl SettingsPage {
             | Self::Bar
             | Self::Launcher
             | Self::Notifications
+            | Self::Windows
             | Self::Extensions
             | Self::Audio => &[ConfigFileKind::Shell],
             Self::PowerLock | Self::System | Self::About => {
@@ -271,6 +278,7 @@ impl SettingsPage {
             Self::Bar => ("Bar", "bar"),
             Self::Launcher => ("Launcher", "launcher"),
             Self::Notifications => ("Notifications", "notifications"),
+            Self::Windows => ("Windows & Workspaces", "windows"),
             Self::Keybinds => ("Keybinds", "keybinds"),
             Self::Extensions => ("Extensions & Scripts", "extensions"),
             Self::Displays => ("Displays & Color", "displays"),
@@ -343,7 +351,13 @@ const PERSONALIZATION_ENTRIES: [NavEntry; 5] = [
     },
 ];
 
-const WORKSPACE_ENTRIES: [NavEntry; 2] = [
+const WORKSPACE_ENTRIES: [NavEntry; 3] = [
+    NavEntry {
+        page: SettingsPage::Windows,
+        label: "Windows & Workspaces",
+        subtitle: "Layout, gaps, workspace behavior",
+        icon: IconName::LayoutMaster,
+    },
     NavEntry {
         page: SettingsPage::Keybinds,
         label: "Keybinds",
@@ -442,8 +456,8 @@ pub const NAV_GROUPS: &[NavGroup] = &[
     },
 ];
 
-/// Flat canonical left-rail navigation entries for all 16 pages.
-pub const NAV_ENTRIES: [NavEntry; 16] = [
+/// Flat canonical left-rail navigation entries for all 17 pages.
+pub const NAV_ENTRIES: [NavEntry; 17] = [
     PERSONALIZATION_ENTRIES[0],
     PERSONALIZATION_ENTRIES[1],
     PERSONALIZATION_ENTRIES[2],
@@ -451,6 +465,7 @@ pub const NAV_ENTRIES: [NavEntry; 16] = [
     PERSONALIZATION_ENTRIES[4],
     WORKSPACE_ENTRIES[0],
     WORKSPACE_ENTRIES[1],
+    WORKSPACE_ENTRIES[2],
     DEVICES_ENTRIES[0],
     DEVICES_ENTRIES[1],
     DEVICES_ENTRIES[2],
@@ -476,6 +491,7 @@ impl SettingsState {
             SettingsPage::Bar => pages::bar::matches_query(self, &query),
             SettingsPage::Launcher => pages::launcher::matches_query(self, &query),
             SettingsPage::Notifications => pages::notifications::matches_query(self, &query),
+            SettingsPage::Windows => pages::windows::matches_query(self, &query),
             SettingsPage::Keybinds => pages::keybinds::matches_query(self, &query),
             SettingsPage::Extensions => pages::extensions::matches_query(self, &query),
             SettingsPage::Displays => pages::displays::matches_query(self, &query),
@@ -593,6 +609,28 @@ impl SettingsState {
         self.nav.revealed_row_key = Some(target.scroll_key.clone());
         self.pending_scroll_target = Some(target.scroll_key);
         self.nav.pending_focus_target = (!target.focus_key.is_empty()).then_some(target.focus_key);
+        self.flush_pending_page_scroll(tx);
+        self.flush_pending_rail_scroll(tx);
+        self.flush_pending_focus(tx);
+    }
+
+    pub fn open_workspace_behavior(&mut self, tx: &mut Tx) {
+        let count = kylver_services::clamp_workspace_count(self.shell_config.workspace_count);
+        let focus = crate::search_results::stepper_focus_key(
+            "windows-workspace-count",
+            f64::from(count),
+            f64::from(kylver_services::MAX_WORKSPACE_COUNT),
+        );
+        let target = PageTarget {
+            page: SettingsPage::Windows,
+            section: Some("workspaces".to_owned()),
+            connector: None,
+        };
+        self.apply_page_target(&target);
+        self.nav.page_scroll.pending_offset = None;
+        self.nav.page_scroll.mark_awaiting_sync();
+        self.nav.revealed_row_key = Some("settings-row-windows-workspace-count".to_owned());
+        self.nav.pending_focus_target = Some(focus);
         self.flush_pending_page_scroll(tx);
         self.flush_pending_rail_scroll(tx);
         self.flush_pending_focus(tx);

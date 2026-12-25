@@ -384,6 +384,7 @@ fn adaptive_poll_interval_respects_page_focus_discovery_and_display_revert() {
         SettingsPage::Bar,
         SettingsPage::Launcher,
         SettingsPage::Notifications,
+        SettingsPage::Windows,
         SettingsPage::Keybinds,
         SettingsPage::Extensions,
         SettingsPage::Input,

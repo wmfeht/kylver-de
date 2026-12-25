@@ -281,7 +281,7 @@ pub(crate) fn zone_visible_for_query(
 }
 
 /// Searchable keywords for global settings search across the Bar page.
-pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border decoration shadow glow inherit show status bar monitors monitor display displays single primary specific output target screen multi-monitor workspaces workspace count slots number clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset defaults restore confirm cancel";
+pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border decoration shadow glow inherit show status bar monitors monitor display displays single primary specific output target screen multi-monitor clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset defaults restore confirm cancel";
 
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {

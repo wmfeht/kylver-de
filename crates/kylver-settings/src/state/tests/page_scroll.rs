@@ -82,6 +82,14 @@ fn section_target_and_open_extension_settings_override_pending_restore() {
     assert_eq!(state.nav.page_scroll.pending_offset, None);
     assert!(state.nav.page_scroll.is_awaiting_sync());
     assert!(state.nav.rail.pending_scroll);
+
+    state.open_workspace_behavior(&mut rune::Tx::default());
+    assert_eq!(state.page, SettingsPage::Windows);
+    assert_eq!(state.nav.page_scroll.pending_offset, None);
+    assert!(state.nav.page_scroll.is_awaiting_sync());
+    assert_eq!(state.pending_scroll_target, None);
+    assert_eq!(state.nav.pending_focus_target, None);
+    assert!(!state.nav.rail.pending_scroll);
 }
 
 #[test]

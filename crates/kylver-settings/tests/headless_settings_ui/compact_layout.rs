@@ -86,16 +86,46 @@ fn check_extensions(rt: &mut Panel, compact: bool, ctx: &str) {
     let els = rt.runtime().elements();
     let card = find_el(&els, "scripts-card").rect;
 
+    let (title_key, control_key, min_w) = (
+        "settings-row-title-extensions-window-decorations",
+        "settings-choice-extensions-active-decoration-toggle",
+        120.0,
+    );
+    let title = find_el(&els, title_key).rect;
+    let control = find_el(&els, control_key).rect;
+    assert!(
+        title[2] >= min_w,
+        "{ctx}: `{title_key}` too narrow ({}px < {min_w}px)",
+        title[2]
+    );
+    assert_no_overlap(title, control, &format!("{ctx} {title_key}"));
+    assert_within_x(control, card, &format!("{ctx} {control_key}"));
+    if compact {
+        assert_below(control, title, &format!("{ctx} {title_key}"));
+    } else {
+        assert!(
+            control[0] >= title[0] + title[2] - 0.5,
+            "{ctx}: expected `{control_key}` inline to the right of `{title_key}`"
+        );
+    }
+}
+
+fn check_windows(rt: &mut Panel, _compact: bool, ctx: &str) {
+    navigate(rt, SettingsPage::Windows);
+    step_expect_frame(rt, ctx);
+    let els = rt.runtime().elements();
+    let card = find_el(&els, "windows-layout-section").rect;
+
     for (title_key, control_key, min_w) in [
         (
-            "settings-row-title-extensions-window-layouts",
-            "settings-choice-extensions-active-layout-toggle",
-            95.0,
+            "settings-row-title-windows-window-layout",
+            "settings-choice-windows-active-layout-toggle",
+            90.0,
         ),
         (
-            "settings-row-title-extensions-window-decorations",
-            "settings-choice-extensions-active-decoration-toggle",
-            120.0,
+            "settings-row-title-windows-layout-example",
+            "windows-layout-preview",
+            90.0,
         ),
     ] {
         let title = find_el(&els, title_key).rect;
@@ -107,14 +137,10 @@ fn check_extensions(rt: &mut Panel, compact: bool, ctx: &str) {
         );
         assert_no_overlap(title, control, &format!("{ctx} {title_key}"));
         assert_within_x(control, card, &format!("{ctx} {control_key}"));
-        if compact {
-            assert_below(control, title, &format!("{ctx} {title_key}"));
-        } else {
-            assert!(
-                control[0] >= title[0] + title[2] - 0.5,
-                "{ctx}: expected `{control_key}` inline to the right of `{title_key}`"
-            );
-        }
+        assert!(
+            control[0] >= title[0] + title[2] - 0.5,
+            "{ctx}: expected `{control_key}` inline to the right of `{title_key}`"
+        );
     }
 }
 
@@ -294,6 +320,7 @@ fn issue_352_compact_and_standard_layouts_avoid_truncation_and_overlap() {
             let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, size);
             set_theme(&mut rt, preset);
             let ctx = format!("{preset}/{vp_label}");
+            check_windows(&mut rt, compact, &ctx);
             check_extensions(&mut rt, compact, &ctx);
             check_network(&mut rt, compact, &ctx);
             check_startup(&mut rt, compact, &ctx);
@@ -341,9 +368,10 @@ fn issue_352_compact_sidebar_collapses_and_restores_with_active_nav_visible() {
     assert!(rt.runtime().find("settings-rail").is_some());
     assert!(rt.runtime().find("settings-rail-toggle").is_some());
 
-    // Collapse at compact width: rail unmounts and Extensions selectors fit inline again.
+    // Collapse at compact width: rail unmounts and Extensions/Windows selectors fit inline again.
     click_control(&mut rt, "settings-rail-toggle", "collapse sidebar");
     assert!(rt.runtime().find("settings-rail").is_none());
+    check_windows(&mut rt, false, "760x520-collapsed-rail");
     check_extensions(&mut rt, false, "760x520-collapsed-rail");
 
     // Restore on a bottom-of-rail page (About) and confirm it scrolls into view.

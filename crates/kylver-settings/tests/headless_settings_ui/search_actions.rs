@@ -200,23 +200,24 @@ fn transparency_children_expose_parent_when_transparency_is_off() {
 }
 
 #[test]
-fn tiling_query_surfaces_extensions_layout_picker_with_current_value() {
-    let (_host, mut rt) = open_page(SettingsPage::Extensions);
+fn tiling_query_surfaces_windows_layout_picker_with_current_value() {
+    let (_host, mut rt) = open_page(SettingsPage::Windows);
     let _ = rt.update_state(|s, _| {
         s.search_query.replace_text("tiling");
         true
     });
-    let _ = step_expect_frame(&mut rt, "tiling query on Extensions");
+    let _ = step_expect_frame(&mut rt, "tiling query on Windows");
     assert!(
-        has_key(&rt, "settings-search-result-extensions-window-layouts")
-            && has_text_containing(&rt, "Extensions \u{00B7} Layouts")
-            && has_key(&rt, "settings-row-extensions-window-layouts")
+        has_key(&rt, "settings-search-result-windows-window-layout")
+            && has_text_containing(&rt, "Windows & Workspaces \u{00B7} Layout")
+            && has_key(&rt, "settings-row-windows-window-layout")
+            && has_key(&rt, "windows-layout-preview")
     );
-    click_key(&mut rt, "settings-search-result-extensions-window-layouts");
-    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Extensions);
+    click_key(&mut rt, "settings-search-result-windows-window-layout");
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Windows);
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some("settings-choice-extensions-active-layout-toggle")
+        Some("settings-choice-windows-active-layout-toggle")
     );
 }
 
@@ -402,14 +403,14 @@ fn enter_escape_and_back_preserve_predictable_focus() {
     assert!(rt.inspect_state(|s| s.search_query.text.is_empty()));
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some("appearance-window-inner-gap")
+        Some("settings-choice-windows-active-layout-toggle")
     );
 
     click_key(&mut rt, "settings-search-back");
     assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "tiling");
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some("settings-search-result-window-inner-gap")
+        Some("settings-search-result-windows-window-layout")
     );
 
     let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
@@ -471,19 +472,19 @@ fn search_focused_escape_and_back_shortcuts_preserve_focus() {
     assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "tiling");
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some("settings-search-result-window-inner-gap")
+        Some("settings-search-result-windows-window-layout")
     );
 
-    click_key(&mut rt, "settings-search-result-window-inner-gap");
+    click_key(&mut rt, "settings-search-result-windows-window-layout");
     let _ = rt.key_event(KeyEvent::from(Key::BrowserBack), true, false);
     let _ = step_expect_frame(&mut rt, "BrowserBack returns to search");
     assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "tiling");
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some("settings-search-result-window-inner-gap")
+        Some("settings-search-result-windows-window-layout")
     );
 
-    click_key(&mut rt, "settings-search-result-window-inner-gap");
+    click_key(&mut rt, "settings-search-result-windows-window-layout");
     click_key(&mut rt, "settings-search");
     assert_eq!(focused_key(&rt).as_deref(), Some("settings-search"));
     assert!(rt.inspect_state(|s| s.search_query.text.is_empty() && s.search_return().is_some()));
@@ -493,7 +494,7 @@ fn search_focused_escape_and_back_shortcuts_preserve_focus() {
     assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "tiling");
     assert_eq!(
         focused_key(&rt).as_deref(),
-        Some("settings-search-result-window-inner-gap")
+        Some("settings-search-result-windows-window-layout")
     );
 }
 

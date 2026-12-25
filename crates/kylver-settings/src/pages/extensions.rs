@@ -30,12 +30,6 @@ use crate::state::{SettingsPage, SettingsState};
 /// Searchable keywords for global settings search across the Extensions & Scripts page.
 pub const SEARCH_KEYWORDS: &str = "extensions scripts luau plugins layouts decorations master dwindle scroll floating reload edit schema settings error traceback bundled user override focus policy hover click workspace layouts.toml manifest.toml";
 
-const WINDOW_LAYOUTS_META: SearchMeta = SearchMeta::new(
-    "extensions-window-layouts",
-    "Window Layouts",
-    "Select the active workspace tiling algorithm or edit its layout.luau script.",
-    "programmatic luau scripts window layout layouts tiling master dwindle scroll floating folder edit active layout open layouts folder extensions scripts",
-);
 const WINDOW_DECORATIONS_META: SearchMeta = SearchMeta::new(
     "extensions-window-decorations",
     "Window Decorations",
@@ -60,18 +54,6 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
         return Vec::new();
     }
     let mut hits = Vec::new();
-    if layout_matches(state, query) {
-        let active_label = format_layout_label(&state.diagnostics.active_layout);
-        hits.push(SearchResult::from_spec(HitSpec {
-            id: WINDOW_LAYOUTS_META.id.to_owned(),
-            page: SettingsPage::Extensions,
-            destination: "Extensions \u{00B7} Layouts".into(),
-            title: WINDOW_LAYOUTS_META.label.to_owned(),
-            current_value: active_label,
-            scroll_key: "settings-row-extensions-window-layouts".to_owned(),
-            focus_key: "settings-choice-extensions-active-layout-toggle".to_owned(),
-        }));
-    }
     if decoration_matches(state, query) {
         let active_deco = state.diagnostics.active_decoration.as_str();
         let deco_label = state
@@ -109,9 +91,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
 }
 
 fn any_layout_section_matches(state: &SettingsState, query: &SearchQuery) -> bool {
-    layout_matches(state, query)
-        || layouts::any_layout_matches(state, query)
-        || layouts::WORKSPACE_LAYOUTS_META.matches(query)
+    layouts::any_layout_matches(state, query) || layouts::WORKSPACE_LAYOUTS_META.matches(query)
 }
 
 #[must_use]
@@ -127,18 +107,6 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
             .extensions
             .iter()
             .any(|ext| extension_matches(ext, query))
-}
-
-fn layout_matches(state: &SettingsState, query: &SearchQuery) -> bool {
-    let active_id = state.diagnostics.active_layout.as_str();
-    let active_label = format_layout_label(active_id);
-    if WINDOW_LAYOUTS_META.matches_with(query, &[active_id, &active_label]) {
-        return true;
-    }
-    state.diagnostics.available_layouts.iter().any(|id| {
-        let label = format_layout_label(id);
-        WINDOW_LAYOUTS_META.matches_with(query, &[id.as_str(), &label])
-    })
 }
 
 fn decoration_matches(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -238,49 +206,13 @@ fn scripts_section(
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows = Vec::new();
-
-    if layout_matches(state, query) {
-        rows.push(Some(layout_row(state, menu_layer)));
-    }
     if decoration_matches(state, query) {
         rows.push(Some(decoration_row(state, menu_layer)));
     }
     group_card(&state.look, rows)
 }
 
-fn layout_picker(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
-    let look = &state.look;
-    let active_layout = state.diagnostics.active_layout.clone();
-    let active_display = format_layout_label(&active_layout);
-
-    let options: Vec<ChoiceOption> = state
-        .diagnostics
-        .available_layouts
-        .iter()
-        .map(|id| {
-            let layout_id = id.clone();
-            let selected = *id == active_layout;
-            ChoiceOption::new(format_layout_label(id), selected, move |s, _| {
-                s.set_layout(&layout_id);
-            })
-        })
-        .collect();
-
-    choice_menu(
-        state,
-        look,
-        ChoiceSpec {
-            id: Cow::Borrowed("extensions-active-layout"),
-            title: Cow::Borrowed("Window layout"),
-            current: active_display,
-            disabled: options.is_empty(),
-            options,
-        },
-        menu_layer,
-    )
-}
-
-fn layout_target(state: &SettingsState) -> EditorTarget {
+pub(crate) fn layout_target(state: &SettingsState) -> EditorTarget {
     let active_layout = &state.diagnostics.active_layout;
     let layout_slug = active_layout
         .strip_prefix("kylver.")
@@ -304,43 +236,6 @@ fn layout_target(state: &SettingsState) -> EditorTarget {
             },
             |cfg| cfg.target.clone(),
         )
-}
-
-fn layout_row(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
-    let look = &state.look;
-    let picker = layout_picker(state, menu_layer);
-    let edit_target = layout_target(state);
-    let edit_btn = action_button(
-        look,
-        "extensions-edit-active-layout".to_owned(),
-        "Edit Active Layout",
-        Some(IconName::Code),
-        false,
-        false,
-        move |s, _| s.open_in_editor(&edit_target),
-    );
-
-    let folder_target = EditorTarget::Directory(state.diagnostics.layouts_dir.clone());
-    let folder_btn = icon_button(
-        look,
-        "extensions-open-layouts-folder".to_owned(),
-        "Open Layouts Folder",
-        IconName::FolderOpen,
-        false,
-        move |s, _| s.open_in_editor(&folder_target),
-    );
-
-    let controls = row()
-        .gaps(6.0, 8.0)
-        .flex_wrap()
-        .min_w(0.0)
-        .max_w_full()
-        .items_center()
-        .child(picker)
-        .child(edit_btn)
-        .child(folder_btn);
-
-    option_row(look, WINDOW_LAYOUTS_META.row_spec(), controls)
 }
 
 fn decoration_picker(state: &SettingsState, menu_layer: &mut Vec<El>) -> (El, EditorTarget) {
@@ -690,7 +585,7 @@ fn settings_card(
     group_card(look, rows)
 }
 
-fn format_layout_label(id: &str) -> String {
+pub(crate) fn format_layout_label(id: &str) -> String {
     let short = id.strip_prefix("kylver.").unwrap_or(id);
     format_theme_display_name(short)
 }

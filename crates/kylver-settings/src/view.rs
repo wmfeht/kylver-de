@@ -368,6 +368,7 @@ fn page_content(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         SettingsPage::Bar => pages::bar::build(state, menu_layer),
         SettingsPage::Launcher => pages::launcher::build(state, menu_layer),
         SettingsPage::Notifications => pages::notifications::build(state, menu_layer),
+        SettingsPage::Windows => pages::windows::build(state, menu_layer),
         SettingsPage::Keybinds => pages::keybinds::build(state),
         SettingsPage::Extensions => pages::extensions::build(state, menu_layer),
         SettingsPage::Displays => pages::displays::build(state, menu_layer),

@@ -245,9 +245,9 @@ fn decoration_inheritance_toggles_persist_and_sync_across_appearance_and_bar_pag
 }
 
 #[test]
-fn appearance_window_spacing_controls_update_persist_search_and_render_cleanly() {
-    let (host, mut rt) = open_page(SettingsPage::Appearance);
-    let _ = step_expect_frame(&mut rt, "appearance initial window spacing");
+fn windows_spacing_controls_update_persist_search_and_render_cleanly() {
+    let (host, mut rt) = open_page(SettingsPage::Windows);
+    let _ = step_expect_frame(&mut rt, "windows initial window spacing");
 
     // 1. Default values match core defaults (inner=10 px, outer=12 px).
     rt.inspect_state(|s| {
@@ -314,8 +314,8 @@ fn assert_gap_control(control: &kylver_settings::controls::SliderFieldState, exp
 }
 
 fn apply_gaps(state: &mut SettingsState, inner: f64, outer: f64, tx: &mut rune::Tx) {
-    pages::appearance::apply_window_inner_gap(state, inner, tx);
-    pages::appearance::apply_window_outer_gap(state, outer, tx);
+    pages::windows::apply_window_inner_gap(state, inner, tx);
+    pages::windows::apply_window_outer_gap(state, outer, tx);
 }
 
 fn assert_gap_sliders(rt: &mut Panel, inner: i32, outer: i32) {
@@ -336,17 +336,17 @@ fn search_window_gaps(rt: &mut Panel) {
             true
         });
         assert!(
-            rt.inspect_state(|s| s.page_matches_search(SettingsPage::Appearance)),
-            "Appearance page must match search query `{query}`"
+            rt.inspect_state(|s| s.page_matches_search(SettingsPage::Windows)),
+            "Windows & Workspaces page must match search query `{query}`"
         );
         step_expect_frame(rt, &format!("search `{query}`"));
         assert!(
-            rt.runtime().find("appearance-window-inner-gap").is_some(),
-            "search `{query}` must render appearance-window-inner-gap"
+            rt.runtime().find("windows-window-inner-gap").is_some(),
+            "search `{query}` must render windows-window-inner-gap"
         );
         assert!(
-            rt.runtime().find("appearance-window-outer-gap").is_some(),
-            "search `{query}` must render appearance-window-outer-gap"
+            rt.runtime().find("windows-window-outer-gap").is_some(),
+            "search `{query}` must render windows-window-outer-gap"
         );
     }
 }

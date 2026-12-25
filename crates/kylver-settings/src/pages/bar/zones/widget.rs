@@ -169,15 +169,24 @@ impl WidgetRow<'_> {
             },
         );
         let id_settings = widget_id.to_owned();
+        let is_workspaces = widget_id == "kylver.workspaces";
         let settings_btn = icon_button(
             look,
             format!("bar-zone-{zone_key}-{idx}-settings"),
-            format!("Configure {ext_label}"),
+            if is_workspaces {
+                "Configure Workspaces behavior".to_owned()
+            } else {
+                format!("Configure {ext_label}")
+            },
             IconName::Settings,
-            !has_ext,
+            !is_workspaces && !has_ext,
             move |s, tx| {
-                s.open_extension_settings(&id_settings);
-                crate::pages::plugin_drawer::reveal_extension(&id_settings, tx);
+                if is_workspaces {
+                    s.open_workspace_behavior(tx);
+                } else {
+                    s.open_extension_settings(&id_settings);
+                    crate::pages::plugin_drawer::reveal_extension(&id_settings, tx);
+                }
             },
         );
         let id_remove = widget_id.to_owned();

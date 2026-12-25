@@ -7,10 +7,7 @@
 use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_tokens::{
-    MAX_WINDOW_GAP, MotionOverride, SpaceOverride, SurfaceEffectsOverride, ThemeOverride,
-    TransparencyOverride,
-};
+use kylver_tokens::{MotionOverride, SurfaceEffectsOverride, ThemeOverride, TransparencyOverride};
 use rune::{El, Tx, row};
 
 use crate::controls::{
@@ -20,15 +17,15 @@ use crate::controls::{
 use crate::font_picker::{self, FontSlot};
 use crate::host::BASE_FONT_SIZE_STOPS;
 use crate::search::{SearchMeta, SearchQuery};
-use crate::search_results::{HitSpec, SearchResult};
-use crate::state::{SettingsPage, SettingsState};
+use crate::search_results::SearchResult;
+use crate::state::SettingsState;
 
 mod effects;
 mod theme;
 mod transparency_rules;
 
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale window spacing gaps inner gap outer gap gapless tiling margin padding shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset backdrop dim darken scrim animations motion workspace slide gap reset theme overrides";
+pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset backdrop dim darken scrim animations motion workspace slide gap reset theme overrides";
 
 const INTERFACE_FONT_META: SearchMeta = SearchMeta::new(
     "interface-font",
@@ -47,18 +44,6 @@ const BASE_FONT_SIZE_META: SearchMeta = SearchMeta::new(
     "Base text size",
     "Global UI typography base size in pixels (scales all headings, rows, and controls).",
     "text base size scale font typography pixels",
-);
-const INNER_GAP_META: SearchMeta = SearchMeta::new(
-    "window-inner-gap",
-    "Inner gap",
-    "Spacing between adjacent tiled windows in pixels (0\u{2013}64 px; 0 px for gapless tiling).",
-    "window spacing gaps inner gap gapless tiling padding pixels layout",
-);
-const OUTER_GAP_META: SearchMeta = SearchMeta::new(
-    "window-outer-gap",
-    "Outer gap",
-    "Spacing between tiled windows and screen edges in pixels (0\u{2013}64 px; 0 px for edge-to-edge tiling).",
-    "window spacing gaps outer gap gapless tiling margin edges pixels layout",
 );
 const ROUNDNESS_META: SearchMeta = SearchMeta::new(
     "corner-roundness",
@@ -101,8 +86,6 @@ const APPEARANCE_METAS: &[SearchMeta] = &[
     INTERFACE_FONT_META,
     MONO_FONT_META,
     BASE_FONT_SIZE_META,
-    INNER_GAP_META,
-    OUTER_GAP_META,
     ROUNDNESS_META,
     BASE_RADIUS_META,
     PANEL_BORDER_META,
@@ -121,32 +104,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     if query.is_empty() {
         return Vec::new();
     }
-    let mut hits = Vec::new();
-    let t = &state.theme_snapshot.tokens;
-    if INNER_GAP_META.matches(query) {
-        hits.push(SearchResult::from_spec(HitSpec {
-            id: INNER_GAP_META.id.to_owned(),
-            page: SettingsPage::Appearance,
-            destination: "Appearance \u{00B7} Window spacing".into(),
-            title: INNER_GAP_META.label.to_owned(),
-            current_value: format!("{:.0} px", t.space.inner_gap),
-            scroll_key: format!("settings-row-{}", INNER_GAP_META.id),
-            focus_key: "appearance-window-inner-gap".to_owned(),
-        }));
-    }
-    if OUTER_GAP_META.matches(query) {
-        hits.push(SearchResult::from_spec(HitSpec {
-            id: OUTER_GAP_META.id.to_owned(),
-            page: SettingsPage::Appearance,
-            destination: "Appearance \u{00B7} Window spacing".into(),
-            title: OUTER_GAP_META.label.to_owned(),
-            current_value: format!("{:.0} px", t.space.outer_gap),
-            scroll_key: format!("settings-row-{}", OUTER_GAP_META.id),
-            focus_key: "appearance-window-outer-gap".to_owned(),
-        }));
-    }
-    hits.extend(effects::search_hits(state, query));
-    hits
+    effects::search_hits(state, query)
 }
 
 #[must_use]
@@ -156,24 +114,6 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
         || APPEARANCE_METAS.iter().any(|meta| meta.matches(query))
         || effects::matches_query(query)
         || transparency_rules::matches_query(query)
-}
-
-/// Applies inner spacing between adjacent tiled windows (`0..=64 px`) to `theme.toml`.
-pub fn apply_window_inner_gap(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
-    let clamped = px.clamp(0.0, f64::from(MAX_WINDOW_GAP)).round() as f32;
-    state.patch_space(SpaceOverride {
-        inner_gap: Some(clamped),
-        ..SpaceOverride::default()
-    });
-}
-
-/// Applies outer spacing between tiled windows and screen edges (`0..=64 px`) to `theme.toml`.
-pub fn apply_window_outer_gap(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
-    let clamped = px.clamp(0.0, f64::from(MAX_WINDOW_GAP)).round() as f32;
-    state.patch_space(SpaceOverride {
-        outer_gap: Some(clamped),
-        ..SpaceOverride::default()
-    });
 }
 
 /// Applies corner roundness (`0..=200%`) to `theme.toml`.
@@ -309,10 +249,6 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         }
     };
     section("TEXT", text_section(state, look, &query, menu_layer));
-    section(
-        "WINDOW SPACING",
-        window_spacing_section(state, look, &query),
-    );
     section("SHAPE", shape_section(state, look, &query));
     section("SCROLLBARS", scrollbars_section(state, look, &query));
     section(
@@ -396,46 +332,6 @@ fn text_section(
             BASE_FONT_SIZE_META.row_spec(),
             strip,
         )));
-    }
-
-    group_card(look, rows)
-}
-
-fn window_spacing_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    query: &SearchQuery,
-) -> Option<El> {
-    let mut rows = Vec::new();
-
-    if INNER_GAP_META.matches(query) {
-        let slider = slider_field_el(
-            state,
-            look,
-            "appearance-window-inner-gap",
-            "Inner gap",
-            |s| &s.window_inner_gap,
-            |s| &mut s.window_inner_gap,
-            &[],
-            false,
-            apply_window_inner_gap,
-        );
-        rows.push(Some(option_row(look, INNER_GAP_META.row_spec(), slider)));
-    }
-
-    if OUTER_GAP_META.matches(query) {
-        let slider = slider_field_el(
-            state,
-            look,
-            "appearance-window-outer-gap",
-            "Outer gap",
-            |s| &s.window_outer_gap,
-            |s| &mut s.window_outer_gap,
-            &[],
-            false,
-            apply_window_outer_gap,
-        );
-        rows.push(Some(option_row(look, OUTER_GAP_META.row_spec(), slider)));
     }
 
     group_card(look, rows)

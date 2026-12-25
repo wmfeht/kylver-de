@@ -52,6 +52,23 @@ pub const SETTINGS_DESTINATIONS: &[SettingsDestination] = &[
         direct_in_launcher: true,
     },
     SettingsDestination {
+        slug: "windows",
+        title: "Windows & Workspaces",
+        description: "Layout, gaps, workspace behavior",
+        icon: "layout-master",
+        aliases: &[
+            "windows-workspaces",
+            "windows-and-workspaces",
+            "workspaces",
+            "workspace",
+            "tiling",
+            "layouts",
+            "layout",
+            "gaps",
+        ],
+        direct_in_launcher: false,
+    },
+    SettingsDestination {
         slug: "keybinds",
         title: "Keybinds",
         description: "Keyboard shortcuts, chords & keybinds.luau",
