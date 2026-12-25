@@ -84,11 +84,12 @@ pub use overview_ghost::{
     overview_ghost_card_cache_key,
 };
 pub use overview_section::{
-    CompiledOverviewSectionHeader, OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
-    OVERVIEW_EMPTY_WORKSPACE_HINT_TEXT, OVERVIEW_SECTION_HEADER_HEIGHT, OVERVIEW_SECTION_MAX_WIDTH,
-    OVERVIEW_SECTION_MIN_WIDTH, OVERVIEW_SECTION_WIDTH_BUCKET_PX, OverviewSectionHeaderSpec,
-    overview_empty_workspace_hint_cache_key, overview_section_header_cache_key,
-    quantize_section_header_width,
+    CompiledOverviewSectionHeader, OVERVIEW_EMPTY_PREVIEW_HINT_TEXT,
+    OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT, OVERVIEW_EMPTY_WORKSPACE_HINT_TEXT,
+    OVERVIEW_SECTION_HEADER_HEIGHT, OVERVIEW_SECTION_MAX_WIDTH, OVERVIEW_SECTION_MIN_WIDTH,
+    OVERVIEW_SECTION_WIDTH_BUCKET_PX, OverviewEmptyHintKind, OverviewSectionHeaderSpec,
+    overview_empty_hint_cache_key, overview_empty_workspace_hint_cache_key,
+    overview_section_header_cache_key, quantize_section_header_width,
 };
 pub use overview_target::{
     OVERVIEW_STASH_TARGET_STRIP_HEIGHT, OVERVIEW_STASH_TARGET_STRIP_MAX_WIDTH,
@@ -335,10 +336,20 @@ impl SsdEngine {
         width: u32,
         theme: ThemeRef<'_>,
     ) -> CompiledOverviewSectionHeader {
+        self.compile_overview_empty_hint(width, OverviewEmptyHintKind::Workspace, theme)
+    }
+
+    #[must_use]
+    pub fn compile_overview_empty_hint(
+        &mut self,
+        width: u32,
+        kind: OverviewEmptyHintKind,
+        theme: ThemeRef<'_>,
+    ) -> CompiledOverviewSectionHeader {
         self.compile_themed(
-            width,
+            (width, kind),
             theme,
-            label::LabelCompiler::compile_overview_empty_workspace_hint,
+            label::LabelCompiler::compile_overview_empty_hint,
         )
     }
 

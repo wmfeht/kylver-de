@@ -199,9 +199,7 @@ fn restore_overview_origin_context(ctx: &mut ReduceCtx<'_, '_>, origin: Overview
     {
         monitor::focus_output_internal(ctx, target_output);
     }
-    if ctx.state.active_workspace != origin.workspace {
-        workspace::switch_workspace_internal(ctx, origin.workspace);
-    }
+    workspace::switch_workspace_without_history(ctx, ctx.state.focused_output, origin.workspace);
 }
 
 fn selected_stash_plan(
@@ -243,7 +241,7 @@ pub(crate) fn close_overview_internal(ctx: &mut ReduceCtx<'_, '_>, mode: CloseOv
         return;
     }
     if let Some((win_id, plan)) = stash_plan {
-        close_overview_stashed_window(ctx, mode, win_id, &plan);
+        close_overview_stashed_window(ctx, origin, mode, (win_id, &plan));
         return;
     }
     close_overview_commit(ctx, mode, origin, selected_item);
@@ -295,10 +293,11 @@ fn close_overview_commit(
 
 fn close_overview_stashed_window(
     ctx: &mut ReduceCtx<'_, '_>,
+    origin: OverviewOrigin,
     mode: CloseOverviewMode,
-    win_id: WindowId,
-    plan: &StashRestorePlan,
+    target: (WindowId, &StashRestorePlan),
 ) {
+    let (win_id, plan) = target;
     let target_key = if mode == CloseOverviewMode::RestoreToOrigin {
         plan.origin_target_key
     } else {
@@ -307,6 +306,7 @@ fn close_overview_stashed_window(
     let Some(target_key) = target_key else {
         return;
     };
+    restore_overview_origin_context(ctx, origin);
     if stash::unstash_group_to_key(ctx, win_id, target_key, true) && !ctx.state.is_locked() {
         ctx.force_focus_event = true;
     }
@@ -319,8 +319,21 @@ fn close_overview_empty_selection(
 ) {
     if mode == CloseOverviewMode::PullToCurrent {
         restore_overview_origin_context(ctx, origin);
-    } else if ctx.state.active_workspace != origin.preview_workspace {
-        workspace::switch_workspace_internal(ctx, origin.preview_workspace);
+    } else {
+        let target_output = ctx
+            .state
+            .resolve_live_independent_output(origin.output)
+            .unwrap_or(ctx.state.focused_output);
+        workspace::switch_workspace_without_history(ctx, target_output, origin.preview_workspace);
+        workspace::record_overview_workspace_history(
+            ctx,
+            workspace::OverviewWorkspaceCommit {
+                origin_output: origin.output,
+                origin_workspace: origin.workspace,
+                target_output,
+                target_workspace: origin.preview_workspace,
+            },
+        );
     }
     ctx.layout_dirty = true;
 }
@@ -360,10 +373,29 @@ fn close_overview_focus_in_place(
         .map_or((origin.output, origin.preview_workspace), |w| {
             (w.output, w.workspace)
         });
-    if ctx.state.focused_output != target_output {
-        monitor::focus_output_internal(ctx, target_output);
+    let linked = ctx.state.workspace_switching == kylver_tokens::WorkspaceSwitchingMode::Linked;
+    if linked || target_output == origin.output {
+        if ctx.state.focused_output != target_output {
+            monitor::focus_output_internal(ctx, target_output);
+        }
+        workspace::switch_workspace_without_history(ctx, target_output, target_ws);
+        workspace::record_overview_workspace_history(
+            ctx,
+            workspace::OverviewWorkspaceCommit {
+                origin_output: origin.output,
+                origin_workspace: origin.workspace,
+                target_output,
+                target_workspace: target_ws,
+            },
+        );
+    } else {
+        // Restore the previewed origin output without mutating its history before switching outputs.
+        workspace::switch_workspace_without_history(ctx, origin.output, origin.workspace);
+        if ctx.state.focused_output != target_output {
+            monitor::focus_output_internal(ctx, target_output);
+        }
+        workspace::switch_workspace_on_output_internal(ctx, target_output, target_ws);
     }
-    workspace::switch_workspace_on_output_internal(ctx, target_output, target_ws);
     let raise_floating = ctx.state.windows.get(&win_id).is_some_and(|w| {
         w.floating
             || ctx
@@ -390,6 +422,7 @@ pub(crate) fn collect_global_overview_sections(
         workspaces.insert(win.workspace);
     }
     workspaces.insert(state.overview.origin_workspace);
+    workspaces.insert(state.overview.workspace);
 
     let fallback_size = (
         (state.output_size.width.max(1) as f32 * 0.5).max(1.0),

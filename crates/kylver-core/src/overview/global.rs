@@ -111,6 +111,18 @@ fn origin_badge_for_window(win: &GlobalOverviewWindow, output_count: usize) -> S
     }
 }
 
+fn workspace_section_badge(is_origin: bool, is_preview: bool, has_preview: bool) -> Option<String> {
+    if is_preview {
+        Some("PREVIEW".to_owned())
+    } else if is_origin && has_preview {
+        Some("ORIGIN".to_owned())
+    } else if is_origin {
+        Some("ACTIVE".to_owned())
+    } else {
+        None
+    }
+}
+
 struct VerticalViewport {
     height: f32,
     mid_y: f32,
@@ -149,6 +161,7 @@ struct SectionSpan {
     first_row_mid_y: f32,
     last_row_mid_y: f32,
     is_origin_workspace: bool,
+    is_preview_workspace: bool,
 }
 
 struct Grid<'a> {
@@ -273,9 +286,12 @@ impl<'a> Grid<'a> {
         self.layout.filtered_items.push(item);
     }
 
-    fn header(&mut self, sec: &GlobalOverviewSectionInput, cursor_y: f32) -> bool {
+    fn header(&mut self, sec: &GlobalOverviewSectionInput, cursor_y: f32) -> (bool, bool) {
         let input = self.input;
-        let (label, badge, is_origin_workspace) = match &sec.kind {
+        let active_preview = input
+            .preview_workspace
+            .filter(|&pw| pw != input.origin_workspace);
+        let (label, badge, is_origin_workspace, is_preview_workspace) = match &sec.kind {
             OverviewSectionKind::Workspace {
                 workspace,
                 output_name,
@@ -287,14 +303,12 @@ impl<'a> Grid<'a> {
                     } else {
                         format!("WORKSPACE {workspace}")
                     };
-                let bdg = if *is_active {
-                    Some("ACTIVE".to_owned())
-                } else {
-                    None
-                };
-                (lbl, bdg, *is_active || *workspace == input.origin_workspace)
+                let is_origin = *is_active || *workspace == input.origin_workspace;
+                let is_preview = active_preview == Some(*workspace);
+                let bdg = workspace_section_badge(is_origin, is_preview, active_preview.is_some());
+                (lbl, bdg, is_origin, is_preview)
             }
-            OverviewSectionKind::Stash => ("STASH".to_owned(), None, false),
+            OverviewSectionKind::Stash => ("STASH".to_owned(), None, false, false),
         };
 
         let is_empty = sec.windows.is_empty();
@@ -309,8 +323,9 @@ impl<'a> Grid<'a> {
                 SECTION_HEADER_HEIGHT,
             ),
             is_empty_placeholder: is_empty,
+            is_preview: is_preview_workspace,
         });
-        is_origin_workspace
+        (is_origin_workspace, is_preview_workspace)
     }
 
     fn rows(
@@ -362,7 +377,7 @@ impl<'a> Grid<'a> {
         let mut cursor_y = 0.0_f32;
         for (section_idx, sec) in input.sections.iter().enumerate() {
             let section_top = cursor_y;
-            let is_origin_workspace = self.header(sec, cursor_y);
+            let (is_origin_workspace, is_preview_workspace) = self.header(sec, cursor_y);
             cursor_y += SECTION_HEADER_HEIGHT + SECTION_HEADER_GAP;
             let (first_row_mid_y, last_row_mid_y, bottom) = self.rows(section_idx, sec, cursor_y);
             cursor_y = bottom;
@@ -372,6 +387,7 @@ impl<'a> Grid<'a> {
                 first_row_mid_y,
                 last_row_mid_y,
                 is_origin_workspace,
+                is_preview_workspace,
             });
 
             if section_idx + 1 < input.sections.len() {
@@ -429,6 +445,7 @@ impl<'a> Grid<'a> {
         let selected_card_idx = cards.iter().rposition(|card| card.selected);
         let focus_sec_idx = selected_card_idx
             .map(|idx| cards[idx].section_idx)
+            .or_else(|| spans.iter().position(|s| s.is_preview_workspace))
             .or_else(|| spans.iter().position(|s| s.is_origin_workspace))
             .unwrap_or(0);
         let span = &spans[focus_sec_idx];

@@ -219,6 +219,7 @@ pub struct OverviewSectionHeaderGeometry {
     pub rect: Rect,
     /// `true` when this section currently has no windows (e.g. empty active workspace).
     pub is_empty_placeholder: bool,
+    pub is_preview: bool,
 }
 
 /// Read-only snapshot of a single *already-filtered* window passed to
@@ -519,6 +520,7 @@ pub struct GlobalOverviewLayoutInput<'a> {
     pub output_count: usize,
     /// 1-based origin workspace (used for initial vertical centering & ghost launch context).
     pub origin_workspace: u32,
+    pub preview_workspace: Option<u32>,
     /// Current horizontal camera offset (used when `manual_pan == true` in filtered mode).
     pub camera_x: f32,
     /// Current vertical camera offset (used when `manual_scroll == true` in unfiltered mode).

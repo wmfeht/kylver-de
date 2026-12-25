@@ -36,8 +36,8 @@ use crate::overview_ghost::{
 };
 use crate::overview_section::{
     CompiledOverviewSectionHeader, OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
-    OVERVIEW_SECTION_HEADER_HEIGHT, OverviewSectionHeaderSpec, build_empty_workspace_hint_el,
-    build_section_header_el, overview_empty_workspace_hint_cache_key,
+    OVERVIEW_SECTION_HEADER_HEIGHT, OverviewEmptyHintKind, OverviewSectionHeaderSpec,
+    build_empty_workspace_hint_el, build_section_header_el, overview_empty_hint_cache_key,
     overview_section_header_cache_key, quantize_section_header_width,
 };
 use crate::overview_target::{
@@ -255,6 +255,7 @@ enum LabelViewKind {
     },
     OverviewEmptyWorkspaceHint {
         height: u32,
+        kind: OverviewEmptyHintKind,
     },
     OverviewCardFrame {
         spec: OverviewCardFrameSpec,
@@ -297,7 +298,10 @@ enum OverviewView<'a> {
     EmptyState(&'a OverviewEmptyStateSpec),
     TargetStrip(&'a OverviewTargetStripSpec),
     SectionHeader(&'a OverviewSectionHeaderSpec),
-    EmptyWorkspaceHint(u32),
+    EmptyWorkspaceHint {
+        width: u32,
+        kind: OverviewEmptyHintKind,
+    },
     CardFrame(&'a OverviewCardFrameSpec),
     GhostCard(&'a OverviewGhostCardSpec),
 }
@@ -325,10 +329,10 @@ impl OverviewView<'_> {
                 height: OVERVIEW_SECTION_HEADER_HEIGHT,
                 cache_key: overview_section_header_cache_key(spec, theme_revision),
             },
-            Self::EmptyWorkspaceHint(width) => ViewKey {
+            Self::EmptyWorkspaceHint { width, kind } => ViewKey {
                 width: quantize_section_header_width(width),
                 height: OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
-                cache_key: overview_empty_workspace_hint_cache_key(width, theme_revision),
+                cache_key: overview_empty_hint_cache_key(width, kind, theme_revision),
             },
             Self::CardFrame(spec) => ViewKey::square(
                 normalize_card_frame_size(spec.cell_size),
@@ -359,7 +363,9 @@ impl OverviewView<'_> {
                 spec: spec.clone(),
                 height,
             },
-            Self::EmptyWorkspaceHint(_) => LabelViewKind::OverviewEmptyWorkspaceHint { height },
+            Self::EmptyWorkspaceHint { kind, .. } => {
+                LabelViewKind::OverviewEmptyWorkspaceHint { height, kind }
+            }
             Self::CardFrame(spec) => LabelViewKind::OverviewCardFrame {
                 spec: *spec,
                 size: height,
@@ -768,14 +774,14 @@ impl LabelCompiler {
 
     /// Compiles the compact inline empty-workspace hint strip on the shared Rune runtime and
     /// glyph atlas.
-    pub(crate) fn compile_overview_empty_workspace_hint(
+    pub(crate) fn compile_overview_empty_hint(
         &mut self,
-        width: u32,
+        (width, kind): (u32, OverviewEmptyHintKind),
         look: &KylverLook,
         theme_revision: u64,
     ) -> CompiledOverviewSectionHeader {
         self.compile_overview(
-            OverviewView::EmptyWorkspaceHint(width),
+            OverviewView::EmptyWorkspaceHint { width, kind },
             look,
             theme_revision,
         )
@@ -819,8 +825,8 @@ fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El
         LabelViewKind::OverviewSectionHeader { spec, height } => {
             build_section_header_el(&state.look, spec, *height)
         }
-        LabelViewKind::OverviewEmptyWorkspaceHint { height } => {
-            build_empty_workspace_hint_el(&state.look, *height)
+        LabelViewKind::OverviewEmptyWorkspaceHint { height, kind } => {
+            build_empty_workspace_hint_el(&state.look, *height, *kind)
         }
         LabelViewKind::OverviewCardFrame { spec, size } => {
             build_card_frame_el(&state.look, spec, *size)

@@ -43,6 +43,7 @@ fn layout_input(sections: Vec<GlobalOverviewSectionInput>) -> GlobalOverviewLayo
         top_inset: 32,
         output_count: 1,
         origin_workspace: 1,
+        preview_workspace: None,
         camera_x: 0.0,
         camera_y: 0.0,
         manual_pan: false,
@@ -715,4 +716,65 @@ fn blank_margins_exclude_window_cards_and_preserve_ghost_launch_targets() {
     ] {
         assert_ghost_card_target(&filtered, ghost, scroll);
     }
+}
+
+#[test]
+fn previewing_empty_workspace_distinguishes_origin_and_centers_preview() {
+    let sections = vec![
+        GlobalOverviewSectionInput {
+            kind: OverviewSectionKind::Workspace {
+                workspace: 1,
+                output_name: Some("DP-1".to_owned()),
+                is_active: true,
+            },
+            windows: vec![sample_window(1, 1, (1280.0, 720.0), ("Origin", "foot"))],
+        },
+        GlobalOverviewSectionInput {
+            kind: OverviewSectionKind::Workspace {
+                workspace: 2,
+                output_name: Some("DP-1".to_owned()),
+                is_active: false,
+            },
+            windows: Vec::new(),
+        },
+        GlobalOverviewSectionInput {
+            kind: OverviewSectionKind::Workspace {
+                workspace: 3,
+                output_name: Some("DP-1".to_owned()),
+                is_active: false,
+            },
+            windows: vec![sample_window(3, 3, (1280.0, 720.0), ("Other", "firefox"))],
+        },
+    ];
+    let preview = compute_global_overview_layout(&GlobalOverviewLayoutInput {
+        output_size: Size::new(1920, 1080),
+        origin_workspace: 1,
+        preview_workspace: Some(2),
+        ..layout_input(sections.clone())
+    });
+    assert_eq!(preview.sections[0].badge.as_deref(), Some("ORIGIN"));
+    assert!(!preview.sections[0].is_preview);
+    assert_eq!(preview.sections[1].badge.as_deref(), Some("PREVIEW"));
+    assert!(preview.sections[1].is_preview);
+    assert!(preview.sections[1].is_empty_placeholder);
+    assert_eq!(preview.sections[2].badge, None);
+    assert!(!preview.sections[2].is_preview);
+
+    let avail_top = 32.0 + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
+    let avail_h = 1080.0 - OVERVIEW_BOTTOM_MARGIN - avail_top;
+    let viewport_mid = avail_top + avail_h * 0.5;
+    let ws2_top = preview.sections[1].rect.y;
+    let ws2_bottom =
+        ws2_top + SECTION_HEADER_HEIGHT + SECTION_HEADER_GAP + EMPTY_SECTION_PLACEHOLDER_HEIGHT;
+    let ws2_mid_screen = (ws2_top + ws2_bottom) * 0.5 - preview.camera_y;
+    assert!((ws2_mid_screen - viewport_mid).abs() < 0.5);
+
+    let same_origin = compute_global_overview_layout(&GlobalOverviewLayoutInput {
+        output_size: Size::new(1920, 1080),
+        origin_workspace: 1,
+        preview_workspace: Some(1),
+        ..layout_input(sections)
+    });
+    assert_eq!(same_origin.sections[0].badge.as_deref(), Some("ACTIVE"));
+    assert!(!same_origin.sections[0].is_preview);
 }

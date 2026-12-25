@@ -84,7 +84,9 @@ fn compute_overview_sections_hash(
         );
         fnv1a_mix_u64(
             &mut hash,
-            u64::from(is_active) | (u64::from(sec.is_empty_placeholder) << 1),
+            u64::from(is_active)
+                | (u64::from(sec.is_empty_placeholder) << 1)
+                | (u64::from(sec.is_preview) << 2),
         );
         fnv1a_mix_u64(&mut hash, u64::from(sec.rect.width.to_bits()));
         fnv1a_mix_u64(&mut hash, u64::from(sec.rect.y.to_bits()));

@@ -304,6 +304,8 @@ fn apply_overview_layout(state: &mut CompositorState, layout: &mut Option<&mut d
         .filter(|out| out.is_independent())
         .count()
         .max(1);
+    let preview_workspace = (state.overview.workspace != state.overview.origin_workspace)
+        .then_some(state.overview.workspace);
     let ov = compute_global_overview_layout(&GlobalOverviewLayoutInput {
         sections,
         app_catalog: &state.app_catalog,
@@ -315,6 +317,7 @@ fn apply_overview_layout(state: &mut CompositorState, layout: &mut Option<&mut d
         top_inset: state.top_inset,
         output_count,
         origin_workspace: state.overview.origin_workspace,
+        preview_workspace,
         camera_x: state.overview.camera_x,
         camera_y: state.overview.camera_y,
         manual_pan: state.overview.manual_pan,

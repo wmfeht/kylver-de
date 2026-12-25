@@ -69,6 +69,20 @@ fn overview_section_header_and_empty_hint_compile_cache_quantize_and_invalidate(
     );
     assert_ne!(hint.cache_key, rev2.cache_key);
 
+    let preview_hint = engine.compile_overview_empty_hint(
+        811,
+        OverviewEmptyHintKind::Preview,
+        ThemeRef::new(&tokens, 2),
+    );
+    assert!(!preview_hint.instances.is_empty());
+    assert_hint_dimensions(&preview_hint);
+    assert_eq!(
+        preview_hint.cache_key,
+        overview_empty_hint_cache_key(811, OverviewEmptyHintKind::Preview, 2)
+    );
+    assert_ne!(preview_hint.cache_key, hint.cache_key);
+    assert_ne!(preview_hint.cache_key, rev2.cache_key);
+
     assert_section_bounds();
 }
 
