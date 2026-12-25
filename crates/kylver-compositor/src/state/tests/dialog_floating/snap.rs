@@ -185,3 +185,82 @@ fn post_buffer_xdg_foreign_set_parent_keeps_mapped_portal_centered_without_jump(
 
     state.set_rules_store(WindowRuleStore::in_memory(Vec::new()));
 }
+
+#[test]
+fn post_buffer_set_modal_keeps_rule_floated_dialog_centered_without_jump() {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-dialog-late-modal-mapped", Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+    load_repo_portal_rules(&mut state);
+
+    let shell = client.shell(6, 6);
+    let parent = shell.window();
+    let parent_id = client.map(&mut display, &mut state, &parent);
+    let parent_rect = Rect::new(40.0, 90.0, 560.0, 420.0);
+    state.dispatch(Action::SetFloatingRect {
+        id: parent_id,
+        rect: parent_rect,
+    });
+
+    let dialog = shell.window();
+    dialog.top.set_app_id("GtkFileChooserDialog".to_owned());
+    let dialog_id = client.map(&mut display, &mut state, &dialog);
+    let buf = commits_and_frames::square_buffer(&client, 480);
+    dialog.surface.attach(Some(&buf), 0, 0);
+    dialog.surface.commit();
+    client.pump(&mut display, &mut state);
+
+    assert!(!state.is_pending_toplevel_placement(dialog_id));
+    let mapped_win = state.core.window(dialog_id).expect("mapped dialog");
+    assert!(mapped_win.floating);
+    let usable = Rect::new(0.0, 36.0, 1600.0, 864.0);
+    let mapped_rect = mapped_win.desired_pose.rect;
+    assert_centered_over(mapped_rect, usable, "screen-centered rule-floated dialog");
+
+    let wm_dialog: XdgWmDialogV1 = client.bind(1);
+    let role: XdgDialogV1 = wm_dialog.get_xdg_dialog(&dialog.top, &shell.qh, ());
+    dialog.top.set_parent(Some(&parent.top));
+    role.set_modal();
+    client.pump(&mut display, &mut state);
+
+    assert!(state.modal_windows.contains(&dialog_id));
+    assert_eq!(state.modal_parent_window(dialog_id), Some(parent_id));
+    assert_eq!(
+        state
+            .core
+            .window(dialog_id)
+            .expect("dialog after late set_modal")
+            .desired_pose
+            .rect,
+        mapped_rect
+    );
+    assert_rect_stable_over_ticks(&mut state, dialog_id, mapped_rect);
+
+    state.set_rules_store(WindowRuleStore::in_memory(Vec::new()));
+}
+
+#[test]
+fn pending_unbuffered_toplevel_is_hidden_in_overview_all_items() {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-dialog-pending-overview", Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+    load_repo_portal_rules(&mut state);
+
+    let shell = client.shell(6, 6);
+    let dialog = shell.window();
+    dialog.top.set_app_id("GtkFileChooserDialog".to_owned());
+    let dialog_id = client.map(&mut display, &mut state, &dialog);
+    assert!(state.is_pending_toplevel_placement(dialog_id));
+
+    state.dispatch(Action::OpenOverview);
+    assert!(state.core.is_overview_active());
+    assert!(
+        state.core.overview().all_items.contains(&dialog_id),
+        "pending toplevel should be present in overview all_items to exercise collect_overview_all_items"
+    );
+    assert!(!visible_window_ids_on_primary(&state).contains(&dialog_id));
+
+    state.set_rules_store(WindowRuleStore::in_memory(Vec::new()));
+}

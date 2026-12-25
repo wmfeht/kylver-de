@@ -300,7 +300,7 @@ fn collect_overview_all_items(
     seen: &mut HashSet<WindowId>,
 ) {
     for &id in &state.core.overview().all_items {
-        if seen.contains(&id) {
+        if seen.contains(&id) || state.is_pending_toplevel_placement(id) {
             continue;
         }
         let Some(win) = state.core.window(id) else {
