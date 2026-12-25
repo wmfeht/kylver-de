@@ -118,7 +118,11 @@ Every run must refuse repeated reads, an unissued device reference, a snapshot, 
 
 ## Live broker
 
-Run `kylverctl doctor --automation --json` to check live broker readiness, window coverage and limits. The current live broker grants no desktop access. A passing readiness check grants no permissions.
+Run `kylverctl doctor --automation --json` to check live broker readiness, window coverage and limits. A passing readiness check grants no permissions.
+
+An empty `request` array in `hello` opens a zero-grant diagnostic session without prompting. Requesting one or more live capabilities (`inspect`, `capture`, `window_manage`, `desktop_manage`, `foreground_input`, `semantic_act`, `audio.inspect`, `audio.set_muted`) triggers the coarse protected consent prompt on the live desktop (default Deny, 15-second expiry, Enter/Escape deny). Approval requires STOP badge presentation on every enabled output before the broker returns grants. `kylverctl drive` waits up to 25 seconds for `hello` so the operator can respond.
+
+Press `Super+Escape` or click the red **STOP** badge anytime to revoke an active live session immediately and atomically release all held keys and pointer buttons.
 
 For a single observation, use `kylverctl drive --request inspect snapshot`. Each one-shot verb opens a new session. Keep a single `kylverctl drive --stdio --dry-run` process open for related operations. Use `--journal` only when the user wants a private metadata log. Send one line at a time and wait for the matching reply.
 
@@ -127,7 +131,7 @@ For a single observation, use `kylverctl drive --request inspect snapshot`. Each
 {"id":2,"op":"ui.inspect","scope":"audio.default_output"}
 ```
 
-Check the environment, session, grants, expiry and advertised actions before proceeding. A live broker may grant nothing. Stop on denial. Never use the compositor socket, grant yourself permissions or automate a consent prompt.
+Check the environment, session, grants, expiry and advertised actions before proceeding. If consent is denied, expires, or badge presentation fails, `hello` returns `granted: []`. Stop on denial. Never use the compositor socket, grant yourself permissions or automate a consent prompt.
 
 Prefer `ui.find` with a role, accessible name and surface. Require exactly one match and use its returned reference and revision. For a desired mute state, only after checking permission and substituting real values, send a request like this.
 
