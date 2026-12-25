@@ -114,10 +114,10 @@ impl KylverState {
         self.overview_viewport_rect(overview).contains(pt.x, pt.y)
     }
 
-    /// Hit-tests currently matched global overview items (uniform square card frames and aligned
-    /// underneath label pills, for both window and ghost cards) against global logical `(px, py)`
-    /// using the live spring-reconciled overview scroll offset `(scroll_x, scroll_y)` and
-    /// respecting the overview viewport top clip boundary.
+    /// Hit-tests currently matched global overview items (preview and label for window cards;
+    /// visible square card frame and label for ghost launcher cards) against global logical
+    /// `(px, py)` using the live spring-reconciled overview scroll offset `(scroll_x, scroll_y)`
+    /// and respecting the overview viewport top clip boundary.
     #[must_use]
     pub fn overview_item_at(&self, px: f32, py: f32) -> Option<OverviewItemId> {
         if !self.core.is_overview_active() {
