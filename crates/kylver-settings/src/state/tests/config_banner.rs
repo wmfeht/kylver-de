@@ -52,14 +52,14 @@ fn assert_banner_changes_frame(page: SettingsPage, kind: ConfigFileKind, file_na
 }
 
 #[test]
-fn audio_power_lock_and_about_pages_surface_config_recovery_banners() {
+fn audio_power_lock_and_system_pages_surface_config_recovery_banners() {
     assert_eq!(SettingsPage::Audio.config_files(), &[ConfigFileKind::Shell]);
     assert_eq!(
         SettingsPage::PowerLock.config_files(),
         &[ConfigFileKind::Shell, ConfigFileKind::Keybinds]
     );
     assert_eq!(
-        SettingsPage::About.config_files(),
+        SettingsPage::System.config_files(),
         &[ConfigFileKind::Shell, ConfigFileKind::Keybinds]
     );
     assert_banner_changes_frame(SettingsPage::Audio, ConfigFileKind::Shell, "shell.toml");
@@ -68,9 +68,9 @@ fn audio_power_lock_and_about_pages_surface_config_recovery_banners() {
         ConfigFileKind::Keybinds,
         "keybinds.toml",
     );
-    assert_banner_changes_frame(SettingsPage::About, ConfigFileKind::Shell, "shell.toml");
+    assert_banner_changes_frame(SettingsPage::System, ConfigFileKind::Shell, "shell.toml");
     assert_banner_changes_frame(
-        SettingsPage::About,
+        SettingsPage::System,
         ConfigFileKind::Keybinds,
         "keybinds.toml",
     );

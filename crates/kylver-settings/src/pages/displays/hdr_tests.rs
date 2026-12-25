@@ -25,7 +25,7 @@ use crate::host::{
     InMemorySettingsHost, KylverSettingsHost, build_monitor_set_command,
     order_display_layout_commands,
 };
-use crate::pages::about;
+use crate::pages::system;
 use crate::state::{DISPLAY_REVERT_TIMEOUT_SECS, SettingsPage, parse_page_target};
 use crate::watcher::ConfigChange;
 use crate::{APP_ID, SETTINGS_HEIGHT, SETTINGS_WIDTH, view};
@@ -879,7 +879,7 @@ fn deep_link_cold_and_hot_clear_search_and_select_connector_and_reload_all_and_s
     ] {
         assert!(matches_search(&state, kw), "Displays must match `{kw}`");
     }
-    assert!(about::matches_search(&state, "hdr.toml"));
+    assert!(system::matches_search(&state, "hdr.toml"));
     assert!(state.diagnostics.hdr_config_path.ends_with("hdr.toml"));
     let _ = (BTreeSet::<String>::new(), TearingPolicy::Off, VrrMode::Off);
 }

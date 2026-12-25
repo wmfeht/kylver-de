@@ -18,7 +18,7 @@ fn observe_step(obs: &mut SettingsObservation, rt: &mut Panel, surface_id: u32) 
 
 #[test]
 fn settings_observation_tracks_revisions_and_clears_on_revoke_or_protection() {
-    let (_host, mut rt) = open_page(SettingsPage::About);
+    let (_host, mut rt) = open_page(SettingsPage::System);
     let mut obs = SettingsObservation::new();
     let seq1 = observe_step(&mut obs, &mut rt, 11);
     let tree1 = obs.panel_tree(&rt, 11, seq1).expect("first tree");

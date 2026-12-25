@@ -99,7 +99,7 @@ fn check_editor_fallback(state: &mut SettingsState) {
 
 #[test]
 fn about_page_diagnostics_paths_reload_all_and_two_step_reset_confirmation() {
-    let (host, mut rt) = open_page(SettingsPage::About);
+    let (host, mut rt) = open_page(SettingsPage::System);
 
     // 1. Extension health counts & path editor handoff.
     let (active, disabled, errors) = rt.inspect_state(|s| {
@@ -137,7 +137,7 @@ fn about_page_diagnostics_paths_reload_all_and_two_step_reset_confirmation() {
 
 #[test]
 fn about_page_offline_extensions_and_partial_reload_retry() {
-    let (host, mut rt) = open_page(SettingsPage::About);
+    let (host, mut rt) = open_page(SettingsPage::System);
 
     verify_offline_configured_badges(&mut rt);
     verify_partial_reload_report_and_retry(&host, &mut rt);

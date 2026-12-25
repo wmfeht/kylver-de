@@ -390,7 +390,6 @@ fn adaptive_poll_interval_respects_page_focus_discovery_and_display_revert() {
         SettingsPage::Input,
         SettingsPage::Startup,
         SettingsPage::System,
-        SettingsPage::About,
     ] {
         assert_eq!(
             adaptive_poll_interval(page, true, true, false),

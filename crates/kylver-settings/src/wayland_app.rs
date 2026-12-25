@@ -111,8 +111,7 @@ pub(crate) const fn adaptive_poll_interval(
         | SettingsPage::Extensions
         | SettingsPage::Input
         | SettingsPage::Startup
-        | SettingsPage::System
-        | SettingsPage::About => None,
+        | SettingsPage::System => None,
     }
 }
 

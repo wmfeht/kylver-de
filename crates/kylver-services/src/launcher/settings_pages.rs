@@ -162,18 +162,17 @@ pub const SETTINGS_DESTINATIONS: &[SettingsDestination] = &[
     },
     SettingsDestination {
         slug: "system",
-        title: "System & Integrations",
-        description: "Editor, IPC socket, portal",
+        title: "System & Diagnostics",
+        description: "Health, editor, reload, paths",
         icon: "sliders",
-        aliases: &["integrations", "editor", "ipc"],
-        direct_in_launcher: false,
-    },
-    SettingsDestination {
-        slug: "about",
-        title: "About & Diagnostics",
-        description: "Versions, paths, diagnostics",
-        icon: "info",
-        aliases: &["diagnostics", "info"],
+        aliases: &[
+            "integrations",
+            "editor",
+            "ipc",
+            "about",
+            "diagnostics",
+            "info",
+        ],
         direct_in_launcher: false,
     },
 ];

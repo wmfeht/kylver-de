@@ -707,6 +707,19 @@ impl SettingsState {
         self.nav.page_scroll.mark_awaiting_sync();
     }
 
+    pub fn open_extension_errors(&mut self) -> Option<String> {
+        let first_id = self
+            .extensions
+            .iter()
+            .find(|ext| matches!(ext.health, crate::host::ExtensionHealth::Error(_)))
+            .map(|ext| ext.id.clone())?;
+        self.clear_search_return();
+        self.open_extension_settings(&first_id);
+        self.search_query.replace_text("error");
+        self.expanded_tracebacks.insert(first_id.clone());
+        Some(first_id)
+    }
+
     /// Updates compositor window activation state so the unfocused transparency multiplier applies
     /// live.
     pub fn set_window_active(&mut self, active: bool) {

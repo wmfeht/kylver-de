@@ -11,7 +11,7 @@ use super::SettingsState;
 use crate::host::{ConfigFileKind, ResetGroup, ResetSelection};
 
 impl SettingsState {
-    // ── Page 7: System & Integrations ─────────────────────────────────────────
+    // ── System & Diagnostics ─────────────────────────────────────────────────
 
     /// Toggles stay-awake idle inhibition.
     pub fn set_stay_awake(&mut self, enabled: bool) {
@@ -91,8 +91,6 @@ impl SettingsState {
             TextEdit::new(edit_text),
         );
     }
-
-    // ── Page 8: About & Diagnostics ───────────────────────────────────────────
 
     /// Reloads compositor, shell, workflows, input, and theme across the desktop.
     pub fn reload_all(&mut self) {

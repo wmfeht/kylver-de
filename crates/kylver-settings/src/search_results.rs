@@ -195,8 +195,7 @@ fn page_search_hits(
         SettingsPage::Keybinds
         | SettingsPage::Network
         | SettingsPage::Startup
-        | SettingsPage::System
-        | SettingsPage::About => Vec::new(),
+        | SettingsPage::System => Vec::new(),
     }
 }
 

@@ -18,7 +18,7 @@ pub enum NavSection {
     Workspace,
     /// Displays, input hardware, audio, network, and Bluetooth.
     Devices,
-    /// Power/lock, startup apps, system integrations, and about/diagnostics.
+    /// Power/lock, startup apps, and system diagnostics/maintenance.
     System,
 }
 
@@ -81,15 +81,13 @@ pub enum SettingsPage {
     PowerLock,
     /// XDG autostart `.desktop` applications launched at session login.
     Startup,
-    /// Preferred editor, compositor IPC socket, XDG Desktop Portal & session integrations.
+    /// Health summary, preferred editor, reload, configuration paths, environment details, and reset.
     System,
-    /// Identity card, extension health summary, configuration paths, reload & reset maintenance.
-    About,
 }
 
 impl SettingsPage {
-    /// All seventeen settings pages in left-rail declaration order.
-    pub const ALL: [Self; 17] = [
+    /// All sixteen settings pages in left-rail declaration order.
+    pub const ALL: [Self; 16] = [
         Self::Appearance,
         Self::AppSync,
         Self::Bar,
@@ -106,7 +104,6 @@ impl SettingsPage {
         Self::PowerLock,
         Self::Startup,
         Self::System,
-        Self::About,
     ];
 
     /// Parses a case-insensitive page slug or alias (used by CLI, single-instance socket, and
@@ -131,7 +128,6 @@ impl SettingsPage {
             "power-lock" => Some(Self::PowerLock),
             "startup" => Some(Self::Startup),
             "system" => Some(Self::System),
-            "about" => Some(Self::About),
             _ => None,
         }
     }
@@ -242,7 +238,7 @@ impl SettingsPage {
             Self::Displays | Self::Input | Self::Audio | Self::Network | Self::Bluetooth => {
                 NavSection::Devices
             }
-            Self::PowerLock | Self::Startup | Self::System | Self::About => NavSection::System,
+            Self::PowerLock | Self::Startup | Self::System => NavSection::System,
         }
     }
 
@@ -262,9 +258,7 @@ impl SettingsPage {
             | Self::Windows
             | Self::Extensions
             | Self::Audio => &[ConfigFileKind::Shell],
-            Self::PowerLock | Self::System | Self::About => {
-                &[ConfigFileKind::Shell, ConfigFileKind::Keybinds]
-            }
+            Self::PowerLock | Self::System => &[ConfigFileKind::Shell, ConfigFileKind::Keybinds],
             Self::Keybinds => &[ConfigFileKind::Keybinds],
             Self::Input => &[ConfigFileKind::Input],
             Self::AppSync => &[ConfigFileKind::Sync],
@@ -295,8 +289,7 @@ impl SettingsPage {
             Self::Bluetooth => ("Bluetooth", "bluetooth"),
             Self::PowerLock => ("Power & Lock", "power-lock"),
             Self::Startup => ("Startup Apps", "startup"),
-            Self::System => ("System & Integrations", "system"),
-            Self::About => ("About & Diagnostics", "about"),
+            Self::System => ("System & Diagnostics", "system"),
         }
     }
 }
@@ -412,7 +405,7 @@ const DEVICES_ENTRIES: [NavEntry; 5] = [
     },
 ];
 
-const SYSTEM_ENTRIES: [NavEntry; 4] = [
+const SYSTEM_ENTRIES: [NavEntry; 3] = [
     NavEntry {
         page: SettingsPage::PowerLock,
         label: "Power & Lock",
@@ -427,15 +420,9 @@ const SYSTEM_ENTRIES: [NavEntry; 4] = [
     },
     NavEntry {
         page: SettingsPage::System,
-        label: "System",
-        subtitle: "Editor, IPC socket, portal",
+        label: "System & Diagnostics",
+        subtitle: "Health, editor, reload, paths",
         icon: IconName::Sliders,
-    },
-    NavEntry {
-        page: SettingsPage::About,
-        label: "About",
-        subtitle: "Versions, paths, diagnostics",
-        icon: IconName::Info,
     },
 ];
 
@@ -463,8 +450,8 @@ pub const NAV_GROUPS: &[NavGroup] = &[
     },
 ];
 
-/// Flat canonical left-rail navigation entries for all 17 pages.
-pub const NAV_ENTRIES: [NavEntry; 17] = [
+/// Flat canonical left-rail navigation entries for all 16 pages.
+pub const NAV_ENTRIES: [NavEntry; 16] = [
     PERSONALIZATION_ENTRIES[0],
     PERSONALIZATION_ENTRIES[1],
     PERSONALIZATION_ENTRIES[2],
@@ -481,7 +468,6 @@ pub const NAV_ENTRIES: [NavEntry; 17] = [
     SYSTEM_ENTRIES[0],
     SYSTEM_ENTRIES[1],
     SYSTEM_ENTRIES[2],
-    SYSTEM_ENTRIES[3],
 ];
 
 impl SettingsState {
@@ -509,7 +495,6 @@ impl SettingsState {
             SettingsPage::PowerLock => pages::power_lock::matches_query(self, &query),
             SettingsPage::Startup => pages::startup::matches_query(self, &query),
             SettingsPage::System => pages::system::matches_query(self, &query),
-            SettingsPage::About => pages::about::matches_query(self, &query),
         }
     }
 
