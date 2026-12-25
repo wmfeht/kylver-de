@@ -59,6 +59,7 @@ struct MockRecords {
     protections: Vec<(String, bool)>,
     legacy_manager: bool,
     visibilities: Vec<(String, bool)>,
+    panel_events: Vec<(String, String)>,
     input_regions: Vec<RecordedInputRegion>,
     shell_replies: Vec<(u32, bool, String)>,
     capture_requests: Vec<(String, String)>,
@@ -119,11 +120,11 @@ impl PanelTransport for MockPanelHandle {
     }
 
     fn set_keyboard_interactivity(&self, mode: KeyboardMode) {
-        self.records
-            .lock()
-            .expect("records lock")
-            .keyboard_modes
-            .push((self.panel_id.clone(), mode));
+        let mut records = self.records.lock().expect("records lock");
+        records.keyboard_modes.push((self.panel_id.clone(), mode));
+        records
+            .panel_events
+            .push((self.panel_id.clone(), format!("kb:{mode:?}")));
     }
 
     fn set_protected(&self, protected: bool) -> bool {
@@ -136,11 +137,11 @@ impl PanelTransport for MockPanelHandle {
     }
 
     fn set_visible(&self, visible: bool) {
-        self.records
-            .lock()
-            .expect("records lock")
-            .visibilities
-            .push((self.panel_id.clone(), visible));
+        let mut records = self.records.lock().expect("records lock");
+        records.visibilities.push((self.panel_id.clone(), visible));
+        records
+            .panel_events
+            .push((self.panel_id.clone(), format!("visible:{visible}")));
     }
 
     fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>) {
@@ -155,19 +156,19 @@ impl PanelTransport for MockPanelHandle {
     }
 
     fn set_blur_rect(&self, rect: PanelBlurRect) {
-        self.records
-            .lock()
-            .expect("records lock")
-            .blur_rects
-            .push((self.panel_id.clone(), rect));
+        let mut records = self.records.lock().expect("records lock");
+        records.blur_rects.push((self.panel_id.clone(), rect));
+        records
+            .panel_events
+            .push((self.panel_id.clone(), format!("blur:{}", rect.width)));
     }
 
     fn commit_frame(&self, meta: &FrameCommitMeta) {
-        self.records
-            .lock()
-            .expect("records lock")
-            .commits
-            .push((self.panel_id.clone(), *meta));
+        let mut records = self.records.lock().expect("records lock");
+        records.commits.push((self.panel_id.clone(), *meta));
+        records
+            .panel_events
+            .push((self.panel_id.clone(), format!("commit:{}", meta.frame_seq)));
     }
 }
 

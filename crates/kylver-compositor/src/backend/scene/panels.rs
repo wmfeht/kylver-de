@@ -334,6 +334,37 @@ pub(super) fn should_skip_rune_surface(
     record.pending_commit.is_none() && zero_size && unregistered
 }
 
+fn discard_pending_fresh_if_empty(panel: &mut ShellPanelRecord, res: &Result<usize, GpuError>) {
+    if panel.pending_commit.is_none() && !matches!(res, Ok(n) if *n > 0) {
+        panel.freshness.discard_pending();
+    }
+}
+
+fn sync_shell_panel_record(
+    panel: &mut ShellPanelRecord,
+    panel_host: &mut MemfdPanelHost,
+    encoder: &mut wgpu::CommandEncoder,
+    deferred: &mut Vec<(PanelId, u32, u32)>,
+) -> Result<(usize, bool), GpuError> {
+    // A discarded encoder must never release the previous protected texture.
+    panel.protection.finish(false);
+    if !panel.visible && panel.pending_commit.is_none() {
+        if panel.pending_ring.is_some() && panel_host.panel(panel.id).is_some() {
+            attach_pending_ring(panel, panel_host);
+        }
+        return Ok((0, false));
+    }
+    let res = sync_single_memfd_target(panel, panel_host, encoder, deferred);
+    discard_pending_fresh_if_empty(panel, &res);
+    let encoded = res?;
+    if encoded == 0 {
+        return Ok((0, false));
+    }
+    panel.protection.encoded();
+    let revealed = panel.freshness.mark_encoded() && panel.visible;
+    Ok((encoded, revealed))
+}
+
 pub(super) fn sync_shell_panel_records(
     state: &mut KylverState,
     panel_host: &mut MemfdPanelHost,
@@ -341,20 +372,15 @@ pub(super) fn sync_shell_panel_records(
     deferred: &mut Vec<(PanelId, u32, u32)>,
 ) -> Result<usize, GpuError> {
     let mut dirty = 0_usize;
+    let mut revealed = false;
     for panel in state.shell.panels_mut() {
-        // A discarded encoder must never release the previous protected texture.
-        panel.protection.finish(false);
-        if !panel.visible && panel.pending_commit.is_none() {
-            if panel.pending_ring.is_some() && panel_host.panel(panel.id).is_some() {
-                attach_pending_ring(panel, panel_host);
-            }
-            continue;
-        }
-        let encoded = sync_single_memfd_target(panel, panel_host, encoder, deferred)?;
-        if encoded != 0 {
-            panel.protection.encoded();
-        }
+        let (encoded, panel_revealed) =
+            sync_shell_panel_record(panel, panel_host, encoder, deferred)?;
         dirty += encoded;
+        revealed |= panel_revealed;
+    }
+    if revealed {
+        state.bump_structure();
     }
     Ok(dirty)
 }
@@ -498,7 +524,8 @@ fn should_skip_panel(
     }
     let hidden_by_fullscreen =
         filter.has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
-    hidden_by_fullscreen
+    panel.freshness.is_awaiting()
+        || hidden_by_fullscreen
         || (filter.exclude_capture_ui && (panel.protection.blocked() || is_capture_ui_panel(panel)))
 }
 

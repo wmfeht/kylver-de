@@ -161,6 +161,7 @@ struct MountedPanel {
     last_exclusive_zone: Option<(BarEdge, u32)>,
     last_keyboard_mode: Option<KeyboardMode>,
     last_visible: Option<bool>,
+    awaiting_first_commit: bool,
     protected: bool,
     a11y: Option<crate::a11y::NativeA11yBridge>,
     last_input_region: Option<Vec<(i32, i32, i32, i32)>>,

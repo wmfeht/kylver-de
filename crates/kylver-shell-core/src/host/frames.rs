@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use crate::surface::ShellDispatcher;
 
-use super::panels::{guard_panel_call, sync_panel_blur_rect, sync_panel_input_region};
+use super::panels::{
+    guard_panel_call, sync_panel_blur_rect, sync_panel_input_region, sync_panel_keyboard_mode,
+};
 use super::transport::HostTransport;
 use super::{HostRuntime, MountedPanel};
 
@@ -90,6 +92,7 @@ fn step_panel(
             panel.wayland.commit_frame(&meta);
             panel.in_flight_seq = Some(meta.frame_seq);
             panel.last_frame_slot = meta.slot_idx;
+            reveal_committed_panel_if_ready(panel);
             if let Some(request) = ctx.observation.as_deref_mut() {
                 request.committed(panel, meta.slot_idx, meta.frame_seq);
             }
@@ -108,4 +111,16 @@ fn step_panel(
         None => return Some(panel_id),
     }
     None
+}
+
+fn reveal_committed_panel_if_ready(panel: &mut MountedPanel) {
+    if !panel.awaiting_first_commit || panel.last_input_region.as_deref() == Some(&[]) {
+        return;
+    }
+    panel.awaiting_first_commit = false;
+    sync_panel_keyboard_mode(panel, true);
+    if panel.last_visible != Some(true) {
+        panel.wayland.set_visible(true);
+        panel.last_visible = Some(true);
+    }
 }
