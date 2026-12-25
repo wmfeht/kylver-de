@@ -18,6 +18,7 @@ pub mod rules;
 pub mod tokens;
 pub mod tone;
 pub mod wallpaper;
+pub mod wallpaper_hdr;
 
 pub use ansi::AnsiPalette;
 pub use color::{LIGHT_LUMINANCE_THRESHOLD, Rgba};
@@ -79,6 +80,10 @@ pub use wallpaper::{
     discover_wallpapers_in_dirs, format_wallpaper_label, is_supported_wallpaper_path,
     normalized_to_pixel_rect, pictures_wallpapers_dir, user_wallpaper_state_path,
     user_wallpapers_dir,
+};
+pub use wallpaper_hdr::{
+    AvifColorMetadata, is_avif_header, is_hdr_image_bytes, is_hdr_wallpaper_path,
+    parse_avif_color_metadata,
 };
 
 #[cfg(test)]

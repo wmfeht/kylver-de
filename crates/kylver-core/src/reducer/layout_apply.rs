@@ -614,10 +614,10 @@ fn apply_computed_poses(
             continue;
         }
         if win.floating {
-            apply_floating_window_pose(win, pose, usable_rect, false);
+            apply_floating_window_pose(win, pose, usable_rect, (is_floating_ws, false));
             handled_floating.insert(id);
         } else if is_floating_ws {
-            apply_floating_window_pose(win, pose, usable_rect, true);
+            apply_floating_window_pose(win, pose, usable_rect, (true, true));
         } else {
             if !preserve_tiled_rect {
                 win.tiled_rect = pose.rect;
@@ -630,12 +630,24 @@ fn apply_computed_poses(
     handled_floating
 }
 
+const fn resolve_floating_pose_decorations(
+    current: DecorationStyle,
+    is_floating_ws: bool,
+) -> DecorationStyle {
+    if !is_floating_ws && matches!(current, DecorationStyle::FloatingTitlebar) {
+        DecorationStyle::TilingBorder
+    } else {
+        current
+    }
+}
+
 fn apply_floating_window_pose(
     win: &mut WindowState,
     mut pose: WindowPose,
     usable_rect: Rect,
-    is_floating_ws_member: bool,
+    (is_floating_ws, is_floating_ws_member): (bool, bool),
 ) {
+    pose.decorations = resolve_floating_pose_decorations(pose.decorations, is_floating_ws);
     if win.maximized && !win.fullscreen {
         apply_maximized_floating_pose(win, &mut pose, usable_rect, is_floating_ws_member);
         win.desired_pose = pose;
@@ -727,7 +739,10 @@ fn apply_fallback_floating_poses(
         win.desired_pose = WindowPose {
             rect,
             z_index: z,
-            decorations: DecorationStyle::FloatingTitlebar,
+            decorations: resolve_floating_pose_decorations(
+                DecorationStyle::FloatingTitlebar,
+                is_floating_ws,
+            ),
             hover_focusable: !is_floating_ws,
             ..WindowPose::default()
         };

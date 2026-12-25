@@ -224,21 +224,6 @@ impl HarnessActionLoop {
     fn apply_action(&mut self, action: ShellAction, hub: &ServiceHub, modal: &ModalServices<'_>) {
         use ShellAction::*;
         match action {
-            SwitchWorkspace(_)
-            | SwitchWorkspaceOnOutput { .. }
-            | CycleLayout
-            | CycleLayoutOnOutput(_)
-            | SetLayout(_)
-            | SetLayoutOnOutput { .. }
-            | FocusWindow(_)
-            | CloseWindow(_)
-            | ToggleFloat(_)
-            | SwitchKeyboardLayout(_)
-            | SetKeyboardLayoutIndex(_) => {
-                if let Some(comp) = &mut self.compositor_state {
-                    compositor::apply(comp, action, hub);
-                }
-            }
             ReloadTheme => {
                 let _ = hub.reload_theme();
             }
@@ -265,9 +250,32 @@ impl HarnessActionLoop {
             SyncBarTooltip { owner, text, .. } => self.sync_bar_tooltip(&owner, text),
             HideTooltip { owner } => self.hide_tooltip(owner.as_deref()),
             pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_)) => apply_pin_action(hub, pin),
+            other => self.apply_compositor_or_noop(other, hub),
+        }
+    }
+
+    fn apply_compositor_or_noop(&mut self, action: ShellAction, hub: &ServiceHub) {
+        use ShellAction::*;
+        match action {
+            SwitchWorkspace(_)
+            | SwitchWorkspaceOnOutput { .. }
+            | CycleLayout
+            | CycleLayoutOnOutput(_)
+            | SetLayout(_)
+            | SetLayoutOnOutput { .. }
+            | FocusWindow(_)
+            | CloseWindow(_)
+            | ToggleFloat(_)
+            | SwitchKeyboardLayout(_)
+            | SetKeyboardLayoutIndex(_) => {
+                if let Some(comp) = &mut self.compositor_state {
+                    compositor::apply(comp, action, hub);
+                }
+            }
             SetKeyboardMode { .. }
             | LaunchApp { .. }
             | OpenFile(_)
+            | RemoveRecentFile(_)
             | AnnotateScreenshot(_)
             | OpenCaptureOverlay(_)
             | CloseCaptureOverlay
@@ -291,6 +299,7 @@ impl HarnessActionLoop {
             | SetOutputHdrEnabled { .. }
             | ConfirmOutputHdr { .. }
             | SetHdrAbCompare { .. } => {}
+            _ => unreachable!("handled actions are routed in apply_action"),
         }
     }
 
@@ -340,35 +349,19 @@ impl HarnessActionLoop {
 fn action_to_json(action: &ShellAction) -> Value {
     use ShellAction::*;
     match action {
-        SwitchWorkspace(id) => json!({ "kind": "SwitchWorkspace", "id": id }),
-        SwitchWorkspaceOnOutput {
-            output_name,
-            workspace_id,
-        } => {
-            json!({ "kind": "SwitchWorkspaceOnOutput", "output": output_name, "id": workspace_id })
-        }
-        CycleLayout => json!({ "kind": "CycleLayout" }),
-        CycleLayoutOnOutput(output_name) => {
-            json!({ "kind": "CycleLayoutOnOutput", "output": output_name })
-        }
-        SetLayout(id) => json!({ "kind": "SetLayout", "id": id }),
-        SetLayoutOnOutput {
-            output_name,
-            layout_id,
-        } => json!({ "kind": "SetLayoutOnOutput", "output": output_name, "id": layout_id }),
-        FocusWindow(id) => json!({ "kind": "FocusWindow", "id": id }),
-        CloseWindow(id) => json!({ "kind": "CloseWindow", "id": id }),
-        ToggleFloat(id) => json!({ "kind": "ToggleFloat", "id": id }),
+        SwitchWorkspace(_)
+        | SwitchWorkspaceOnOutput { .. }
+        | CycleLayout
+        | CycleLayoutOnOutput(_)
+        | SetLayout(_)
+        | SetLayoutOnOutput { .. }
+        | FocusWindow(_)
+        | CloseWindow(_)
+        | ToggleFloat(_) => workspace_action_json(action),
         ReloadTheme => json!({ "kind": "ReloadTheme" }),
-        LaunchApp {
-            program,
-            args,
-            terminal,
-        } => {
-            json!({ "kind": "LaunchApp", "program": program, "args": args, "terminal": terminal })
+        launch @ (LaunchApp { .. } | OpenFile(_) | RemoveRecentFile(_) | AnnotateScreenshot(_)) => {
+            file_action_json(launch)
         }
-        OpenFile(path) => json!({ "kind": "OpenFile", "path": path }),
-        AnnotateScreenshot(path) => json!({ "kind": "AnnotateScreenshot", "path": path }),
         pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_)) => pin_action_json(pin),
         ApplyThemePreset(name) => {
             json!({ "kind": "ApplyThemePreset", "name": name })
@@ -416,6 +409,32 @@ fn action_to_json(action: &ShellAction) -> Value {
         | SetOutputHdrEnabled { .. }
         | ConfirmOutputHdr { .. }
         | SetHdrAbCompare { .. } => hdr_action_json(action),
+    }
+}
+
+fn workspace_action_json(action: &ShellAction) -> Value {
+    use ShellAction::*;
+    match action {
+        SwitchWorkspace(id) => json!({ "kind": "SwitchWorkspace", "id": id }),
+        SwitchWorkspaceOnOutput {
+            output_name,
+            workspace_id,
+        } => {
+            json!({ "kind": "SwitchWorkspaceOnOutput", "output": output_name, "id": workspace_id })
+        }
+        CycleLayout => json!({ "kind": "CycleLayout" }),
+        CycleLayoutOnOutput(output_name) => {
+            json!({ "kind": "CycleLayoutOnOutput", "output": output_name })
+        }
+        SetLayout(id) => json!({ "kind": "SetLayout", "id": id }),
+        SetLayoutOnOutput {
+            output_name,
+            layout_id,
+        } => json!({ "kind": "SetLayoutOnOutput", "output": output_name, "id": layout_id }),
+        FocusWindow(id) => json!({ "kind": "FocusWindow", "id": id }),
+        CloseWindow(id) => json!({ "kind": "CloseWindow", "id": id }),
+        ToggleFloat(id) => json!({ "kind": "ToggleFloat", "id": id }),
+        _ => unreachable!("only workspace actions are routed here"),
     }
 }
 
@@ -597,5 +616,21 @@ fn pin_action_json(action: &ShellAction) -> Value {
             "index": removed.index,
         }),
         _ => unreachable!("only pin actions are routed here"),
+    }
+}
+
+fn file_action_json(action: &ShellAction) -> Value {
+    match action {
+        ShellAction::LaunchApp {
+            program,
+            args,
+            terminal,
+        } => json!({ "kind": "LaunchApp", "program": program, "args": args, "terminal": terminal }),
+        ShellAction::OpenFile(path) => json!({ "kind": "OpenFile", "path": path }),
+        ShellAction::RemoveRecentFile(path) => json!({ "kind": "RemoveRecentFile", "path": path }),
+        ShellAction::AnnotateScreenshot(path) => {
+            json!({ "kind": "AnnotateScreenshot", "path": path })
+        }
+        _ => unreachable!("only file actions are routed here"),
     }
 }

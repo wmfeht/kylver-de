@@ -99,7 +99,9 @@ impl StartMenuState {
     }
 
     fn confirm_enter(&mut self, shift: bool, tx: &mut Tx) {
-        if self.is_empty_scoped_search() {
+        if self.is_empty_disabled_provider_search() {
+            self.open_launcher_settings(Some(tx));
+        } else if self.is_empty_scoped_search() {
             self.search_everywhere(Some(tx));
         } else {
             self.activate_selected_with_shift(shift, Some(tx));
@@ -180,7 +182,7 @@ impl StartMenuState {
             .is_some_and(|row| match row.row_kind {
                 TreeRowKind::RecentFolder => !self.recent_expanded,
                 TreeRowKind::Menu => row.is_folder,
-                TreeRowKind::RecentFile(_) => false,
+                TreeRowKind::RecentFile(_) | TreeRowKind::RecentNotice(_) => false,
             });
         if can_enter {
             self.activate_tree_row(selected, Some(tx));

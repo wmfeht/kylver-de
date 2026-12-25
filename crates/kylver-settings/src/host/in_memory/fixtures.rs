@@ -85,7 +85,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         test_notifications_sent: 0,
         test_notification_override: None,
         wallpaper_picker_opened: 0,
-        launcher_reloads: 0,
+        launcher_mock: super::LauncherMockState::default(),
         workflow_reloads: 0,
         decoration_reloads: 0,
         layout_reloads: 0,

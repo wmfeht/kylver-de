@@ -21,6 +21,7 @@ use crate::start_menu::state::{
 
 mod compact;
 mod context;
+mod empty;
 mod footer;
 mod header;
 mod lists;
@@ -179,6 +180,7 @@ fn stage(state: &StartMenuState, backdrop: El, panel: El) -> El {
     let top_inset = state.effective_top_inset().max(0.0);
     col()
         .key("startmenu-stage")
+        .motion(rune::Spring::NONE)
         .w_full()
         .h_full()
         .pt(top_inset)
@@ -190,6 +192,7 @@ fn stage(state: &StartMenuState, backdrop: El, panel: El) -> El {
 fn scrim(state: &StartMenuState, look: &KylverLook) -> El {
     let backdrop_color = launcher_scrim_color(look, state.config.backdrop_dim);
     el().key("startmenu-scrim")
+        .motion(rune::Spring::NONE)
         .label("Dismiss launcher")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(backdrop_color)
@@ -229,6 +232,7 @@ impl PanelFrame {
     fn panel(&self) -> El {
         col()
             .key("startmenu-panel")
+            .motion(rune::Spring::NONE)
             .role("dialog")
             .label("Kylver Start Menu")
             .w(self.size.0)

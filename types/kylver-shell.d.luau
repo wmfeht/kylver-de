@@ -838,6 +838,7 @@ export type BackgroundEntry = {
 	theme_slug: string,
 	is_user: boolean,
 	is_video: boolean,
+	is_hdr: boolean?,
 	is_active: boolean,
 	thumbnail_path: string?,
 	width: number?,

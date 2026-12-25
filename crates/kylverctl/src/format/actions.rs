@@ -138,7 +138,7 @@ fn launcher_confirmation(
             None => "Shown launcher".to_owned(),
         },
         LauncherAction::Close => "Closed launcher".to_owned(),
-        LauncherAction::Refresh => "Refreshed launcher".to_owned(),
+        LauncherAction::Refresh => "Reload requested".to_owned(),
         LauncherAction::Pin => format!("Pinned {}", item_id.unwrap_or("item")),
         LauncherAction::Unpin => format!("Unpinned {}", item_id.unwrap_or("item")),
     }

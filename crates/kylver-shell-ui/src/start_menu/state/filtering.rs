@@ -10,6 +10,10 @@ use kylver_services::launcher::{
 };
 use rune::{TextEdit, Tx};
 
+use super::guidance::{
+    DisabledProvider, NoticeCopy, disabled_provider_for_query, no_match_message,
+    scoped_source_notice, search_placeholder,
+};
 use super::selection::Pane;
 use super::{HomeFocus, QUERY_FIELD_KEY, SearchRow, SearchSection, StartMenuState, ViewMode};
 
@@ -57,6 +61,33 @@ impl StartMenuState {
     #[must_use]
     pub fn search_scope_label(&self) -> Option<String> {
         self.search_scope_route().map(|_| self.header_title())
+    }
+
+    pub(crate) fn disabled_provider_notice(&self) -> Option<DisabledProvider> {
+        disabled_provider_for_query(&self.query.text, &self.config)
+    }
+
+    pub(crate) fn scoped_source_notice(&self) -> Option<NoticeCopy> {
+        let route = self.search_scope_route()?;
+        scoped_source_notice(route, &self.config, self.effective_recent_status())
+    }
+
+    pub(crate) fn search_placeholder(&self) -> String {
+        search_placeholder(
+            &self.config,
+            self.search_scope_route(),
+            self.effective_recent_status(),
+        )
+    }
+
+    pub(crate) fn no_match_message(&self) -> String {
+        no_match_message(&self.config)
+    }
+
+    pub(super) fn is_empty_disabled_provider_search(&self) -> bool {
+        self.is_searching()
+            && self.search_rows.is_empty()
+            && self.disabled_provider_notice().is_some()
     }
 
     pub(super) fn is_empty_scoped_search(&self) -> bool {
@@ -216,12 +247,15 @@ impl StartMenuState {
             ViewMode::Browse { route, .. } => route.as_str(),
         };
 
-        let raw = self.launcher.search_with_registry(
+        let mut raw = self.launcher.search_with_registry(
             &self.provider_registry,
             scope,
             trimmed,
             &self.config,
         );
+        if self.config.max_recent == 0 {
+            raw.retain(|row| row.section != RowSection::Recent);
+        }
 
         self.search_rows = group_results(raw);
     }
@@ -230,22 +264,24 @@ impl StartMenuState {
     /// when the primary `cmd.run` row is highlighted) into [`Self::query`] as `"> <command> "`
     /// while in `>` command runner mode. Returns `true` when the query was updated.
     pub fn complete_command_runner(&mut self, tx: Option<&mut Tx>) -> bool {
-        if !self.is_command_mode() {
-            return false;
-        }
-        let Some(command) = self.command_runner_completion_candidate() else {
+        let Some(command) = self.command_completion_target() else {
             return false;
         };
         let next_query = format!("> {command} ");
-        if self.query.text == next_query {
-            return false;
-        }
         self.query.replace_text(next_query);
         self.on_query_changed();
         if let Some(tx) = tx {
             tx.focus(QUERY_FIELD_KEY, true);
         }
         true
+    }
+
+    pub(crate) fn command_completion_target(&self) -> Option<&str> {
+        if !self.is_command_mode() {
+            return None;
+        }
+        let candidate = self.command_runner_completion_candidate()?;
+        (format!("> {candidate} ") != self.query.text).then_some(candidate)
     }
 
     fn command_runner_completion_candidate(&self) -> Option<&str> {

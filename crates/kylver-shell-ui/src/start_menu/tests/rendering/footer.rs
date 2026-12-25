@@ -234,7 +234,7 @@ fn home_browse_groups_distinct_icons_and_footer_descriptions_work_in_both_themes
             &[
                 "Installed desktop applications",
                 "Switch to a running compositor window",
-                "Recently opened files and folders",
+                "Recently used local files and folders",
                 "Themes and visual styling",
                 "Clipboard history, emoji picker, and desktop tools",
                 "Configure appearance, bar, launcher, notifications, keybinds, and extensions",

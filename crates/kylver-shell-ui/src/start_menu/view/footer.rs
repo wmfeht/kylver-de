@@ -13,29 +13,28 @@ use super::{
     scaled_font,
 };
 use crate::start_menu::state::{
-    COPY_RETRY_BUTTON_KEY, ClipboardCopyState, LOCK_BUTTON_KEY, StartMenuState,
-    UNPIN_UNDO_BUTTON_KEY,
+    COPY_RETRY_BUTTON_KEY, ClipboardCopyState, LAUNCH_EDIT_BUTTON_KEY,
+    LAUNCH_REMOVE_RECENT_BUTTON_KEY, LAUNCH_RETRY_BUTTON_KEY, LOCK_BUTTON_KEY, LaunchRecoveryState,
+    StartMenuState, UNPIN_UNDO_BUTTON_KEY,
 };
 
 const OMACAST_FOOTER_HEIGHT: f32 = 46.0;
 const OMACAST_FOOTER_ACTION_SIZE: f32 = 28.0;
 
 fn default_footer_legend(state: &StartMenuState) -> String {
-    let verb = state.selected_footer_verb();
-    let verb = verb.as_deref().unwrap_or("Open");
+    let mut parts = vec!["↑↓ Navigate".to_owned()];
+    if let Some(verb) = state.selected_footer_verb() {
+        parts.push(format!("↵ {verb}"));
+    }
     if state.is_nested_view() {
-        return format!("↑↓ Navigate · ↵ {verb} · Bksp Back · Alt+Home Home · Esc Close");
+        parts.push("Bksp Back".to_owned());
+        parts.push("Alt+Home Home".to_owned());
+    } else if let Some(range) = state.pinned_shortcut_range() {
+        let noun = if range.count == 1 { "Pin" } else { "Pins" };
+        parts.push(format!("{} {noun}", range.label));
     }
-    match state.pinned_shortcut_range() {
-        Some(range) => {
-            let noun = if range.count == 1 { "Pin" } else { "Pins" };
-            format!(
-                "↑↓ Navigate · ↵ {verb} · {} {noun} · Esc Close",
-                range.label
-            )
-        }
-        None => format!("↑↓ Navigate · ↵ {verb} · Esc Close"),
-    }
+    parts.push("Esc Close".to_owned());
+    parts.join(" · ")
 }
 
 fn footer_hint_row(
@@ -46,7 +45,8 @@ fn footer_hint_row(
 ) -> El {
     let kit = &look.kit;
     let copy_failed = matches!(state.copy_state, ClipboardCopyState::Failed { .. });
-    let hint_color = if copy_failed {
+    let launch_failed = matches!(state.launch_state, LaunchRecoveryState::Failed { .. });
+    let hint_color = if copy_failed || launch_failed {
         kit.c.danger.fg
     } else {
         kit.c.text_weak
@@ -68,6 +68,8 @@ fn footer_hint_row(
         .child(hint_el);
     if copy_failed {
         hint_row = hint_row.child(retry_copy_button(look, interactive));
+    } else if launch_failed {
+        hint_row = attach_launch_recovery_buttons(hint_row, state, look, interactive);
     } else if state.can_undo_unpin()
         && let Some(undo) = state.last_removed_pin.as_ref()
     {
@@ -104,6 +106,68 @@ fn calculator_legend(action_kind: &LauncherActionKind) -> String {
     }
 }
 
+fn disabled_provider_legend(
+    state: &StartMenuState,
+    provider: crate::start_menu::state::DisabledProvider,
+) -> String {
+    if state.search_rows.is_empty() {
+        return format!(
+            "{} · ↵ Open Launcher Settings · Esc Clear",
+            provider.heading()
+        );
+    }
+    match state.selected_footer_verb() {
+        Some(verb) => format!("{} · ↵ {verb} · Esc Clear", provider.heading()),
+        None => format!("{} · ↑↓ Navigate · Esc Clear", provider.heading()),
+    }
+}
+
+fn scoped_legend(state: &StartMenuState, scope: &str) -> String {
+    let empty = state.search_rows.is_empty();
+    if empty && let Some(notice) = state.scoped_source_notice() {
+        return format!("{} · ↵ Search everywhere · Esc Clear", notice.heading);
+    }
+    let verb = state.selected_footer_verb();
+    scoped_search_legend(scope, empty, verb.as_deref())
+}
+
+fn active_search_legend(state: &StartMenuState) -> String {
+    if let Some(provider) = state.disabled_provider_notice() {
+        return disabled_provider_legend(state, provider);
+    }
+    if let Some(scope) = state.search_scope_label() {
+        return scoped_legend(state, &scope);
+    }
+    if let Some(entry) = state
+        .selected_search_row()
+        .filter(|entry| entry.row.kind == MenuKind::Calculator)
+    {
+        return calculator_legend(&entry.row.action_kind);
+    }
+    search_legend(state)
+}
+
+fn command_mode_legend(state: &StartMenuState) -> String {
+    let Some(entry) = state.selected_search_row() else {
+        return "Esc Clear".to_owned();
+    };
+    let mut parts = Vec::new();
+    if let Some(verb) = state.selected_footer_verb() {
+        parts.push(format!("↵ {verb}"));
+    }
+    if !matches!(
+        entry.row.action_kind,
+        LauncherActionKind::RunCommand { terminal: true, .. }
+    ) {
+        parts.push("Shift+↵ Terminal".to_owned());
+    }
+    if let Some(candidate) = state.command_completion_target() {
+        parts.push(format!("Tab Complete `{candidate}`"));
+    }
+    parts.push("Esc Clear".to_owned());
+    parts.join(" · ")
+}
+
 fn footer_legend(state: &StartMenuState) -> String {
     if state.has_valid_context_menu() {
         return "↑↓ Navigate · ↵ Select · Esc Close menu".to_owned();
@@ -112,20 +176,10 @@ fn footer_legend(state: &StartMenuState) -> String {
         return hint.clone();
     }
     if state.is_command_mode() {
-        return "↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear".to_owned();
-    }
-    if let Some(scope) = state.search_scope_label().filter(|_| state.is_searching()) {
-        let verb = state.selected_footer_verb();
-        return scoped_search_legend(&scope, state.search_rows.is_empty(), verb.as_deref());
-    }
-    if let Some(entry) = state
-        .selected_search_row()
-        .filter(|entry| entry.row.kind == MenuKind::Calculator)
-    {
-        return calculator_legend(&entry.row.action_kind);
+        return command_mode_legend(state);
     }
     if state.is_searching() {
-        return search_legend(state);
+        return active_search_legend(state);
     }
     if !state.query.text.is_empty() {
         return "Esc Clear".to_owned();
@@ -135,9 +189,6 @@ fn footer_legend(state: &StartMenuState) -> String {
 
 fn footer_description(state: &StartMenuState) -> Option<String> {
     if state.has_valid_context_menu() || state.status_hint.is_some() {
-        return None;
-    }
-    if state.is_command_mode() {
         return None;
     }
     if state.is_searching() && state.search_rows.is_empty() {
@@ -216,34 +267,133 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook, interactive: boo
         )
 }
 
-fn retry_copy_button(look: &KylverLook, interactive: bool) -> El {
+struct InlineButtonSpec {
+    key: &'static str,
+    label: &'static str,
+    danger: bool,
+    interactive: bool,
+}
+
+fn inline_footer_button(look: &KylverLook, spec: InlineButtonSpec) -> El {
     let kit = &look.kit;
+    let (fill, border, fg, hover_fill, press_fill) = if spec.danger {
+        (
+            kit.alpha(kit.c.danger.fg, if kit.dark { 0.18 } else { 0.14 }),
+            look.border_danger,
+            kit.c.danger.fg,
+            kit.alpha(kit.c.danger.fg, if kit.dark { 0.28 } else { 0.22 }),
+            kit.alpha(kit.c.danger.fg, if kit.dark { 0.36 } else { 0.30 }),
+        )
+    } else {
+        (
+            control_surface_fill(look),
+            kit.c.border_base,
+            kit.c.text_base,
+            TableStyle::from_kit(kit).selected,
+            kit.c.pressed,
+        )
+    };
     let btn = row()
-        .key(COPY_RETRY_BUTTON_KEY)
+        .key(spec.key)
         .px(6.0)
         .py(1.0)
         .items_center()
         .radius(radius_px(look, 4.0))
-        .fill(kit.alpha(kit.c.danger.fg, if kit.dark { 0.18 } else { 0.14 }))
-        .border(1.0, look.border_danger)
+        .fill(fill)
+        .border(1.0, border)
         .child(
-            text("Retry")
+            text(spec.label)
                 .font(scaled_font(look, kit.ty.small_medium))
-                .color(kit.c.danger.fg),
+                .color(fg),
         );
-    if !interactive {
+    if !spec.interactive {
         return btn;
     }
     btn.role("button")
-        .label("Retry")
-        .help("Retry copying to clipboard (Ctrl+C)")
+        .label(spec.label)
         .cursor(Cursor::Pointer)
-        .hover_fill(kit.alpha(kit.c.danger.fg, if kit.dark { 0.28 } else { 0.22 }))
-        .press_fill(kit.alpha(kit.c.danger.fg, if kit.dark { 0.36 } else { 0.30 }))
+        .hover_fill(hover_fill)
+        .press_fill(press_fill)
         .focus_ring(2.0, -2.0, kit.c.border_focus)
-        .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+}
+
+fn retry_copy_button(look: &KylverLook, interactive: bool) -> El {
+    let btn = inline_footer_button(
+        look,
+        InlineButtonSpec {
+            key: COPY_RETRY_BUTTON_KEY,
+            label: "Retry",
+            danger: true,
+            interactive,
+        },
+    );
+    if !interactive {
+        return btn;
+    }
+    btn.help("Retry copying to clipboard (Ctrl+C)").on_press(
+        |s: &mut StartMenuState, tx: &mut Tx| {
             s.retry_clipboard_copy(Some(tx));
-        })
+        },
+    )
+}
+
+fn attach_launch_recovery_buttons(
+    mut hint_row: El,
+    state: &StartMenuState,
+    look: &KylverLook,
+    interactive: bool,
+) -> El {
+    let mut edit = inline_footer_button(
+        look,
+        InlineButtonSpec {
+            key: LAUNCH_EDIT_BUTTON_KEY,
+            label: "Edit",
+            danger: false,
+            interactive,
+        },
+    );
+    let mut retry = inline_footer_button(
+        look,
+        InlineButtonSpec {
+            key: LAUNCH_RETRY_BUTTON_KEY,
+            label: "Retry",
+            danger: true,
+            interactive,
+        },
+    );
+    if interactive {
+        edit = edit
+            .help("Restore query and selection for editing")
+            .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+                s.edit_failed_launch(Some(tx));
+            });
+        retry = retry.help("Retry the failed launch").on_press(
+            |s: &mut StartMenuState, tx: &mut Tx| {
+                s.retry_failed_launch(Some(tx));
+            },
+        );
+    }
+    hint_row = hint_row.child(edit).child(retry);
+    if state.can_remove_missing_recent() {
+        let mut remove = inline_footer_button(
+            look,
+            InlineButtonSpec {
+                key: LAUNCH_REMOVE_RECENT_BUTTON_KEY,
+                label: "Remove",
+                danger: true,
+                interactive,
+            },
+        );
+        if interactive {
+            remove = remove
+                .help("Remove missing entry from recent files")
+                .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+                    s.remove_missing_recent_entry(Some(tx));
+                });
+        }
+        hint_row = hint_row.child(remove);
+    }
+    hint_row
 }
 
 fn undo_unpin_button(look: &KylverLook, label: &str, interactive: bool) -> El {

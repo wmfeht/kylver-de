@@ -3,6 +3,7 @@
 use super::{COMMAND_RUNNER_PROVIDER_ID, CommandHistoryEntry, CommandHistoryStore};
 use crate::launcher::model::{AppBadge, DisplayRow, LauncherActionKind, MenuKind, RowSection};
 use crate::launcher::search::fuzzy_subsequence_score;
+use kylver_core::parse_exec_argv;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -19,9 +20,9 @@ const PATH_FUZZY_BASE_SCORE: i64 = 50_000;
 fn format_history_detail(entry: &CommandHistoryEntry) -> String {
     let runs = entry.run_count.max(1);
     if entry.terminal {
-        format!("Recent command · Run {runs}× · Terminal")
+        format!("History completion · Run {runs}× · Terminal · Tab inserts · Enter runs")
     } else {
-        format!("Recent command · Run {runs}×")
+        format!("History completion · Run {runs}× · Tab inserts · Enter runs")
     }
 }
 
@@ -68,9 +69,25 @@ impl CommandSource<'_> {
 
     fn detail(&self) -> String {
         match self {
-            Self::Direct(_) => "Enter to run · Shift+Enter to run in terminal".to_owned(),
+            Self::Direct(command) => {
+                let argv = parse_exec_argv(command);
+                match argv.split_first() {
+                    Some((program, args)) if !program.trim().is_empty() && args.is_empty() => {
+                        format!("Direct launch: {program} · No shell")
+                    }
+                    Some((program, args)) if !program.trim().is_empty() => {
+                        let rendered_args = args
+                            .iter()
+                            .map(|arg| format!("{arg:?}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("Direct launch: {program} · args: [{rendered_args}] · No shell")
+                    }
+                    _ => "Direct launch · program name is empty · No shell".to_owned(),
+                }
+            }
             Self::History(_, entry) => format_history_detail(entry),
-            Self::Executable(_) => "Executable in $PATH · Tab to complete".to_owned(),
+            Self::Executable(_) => "$PATH completion · Tab inserts · Enter runs".to_owned(),
         }
     }
 
@@ -95,7 +112,7 @@ impl CommandSource<'_> {
             label,
             target: String::new(),
             detail: self.detail(),
-            path: "Run Command".to_owned(),
+            path: "Run a program".to_owned(),
             child_count: 0,
             action_kind: LauncherActionKind::RunCommand {
                 command: command.to_owned(),

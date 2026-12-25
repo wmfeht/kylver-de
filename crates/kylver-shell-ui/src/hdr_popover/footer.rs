@@ -216,6 +216,7 @@ pub(super) fn section_divider(look: &KylverLook) -> El {
 
 pub(super) fn transparent_backdrop() -> El {
     el().key("hdr-popover-backdrop")
+        .motion(rune::Spring::NONE)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::TRANSPARENT)
         .on_press(HdrPopoverState::request_close)

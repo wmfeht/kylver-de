@@ -48,6 +48,10 @@ pub mod syncobj;
 pub mod theme_watch;
 pub mod virtual_keyboard;
 pub mod wallpaper;
+pub mod wallpaper_exr;
+pub mod wallpaper_hdr;
+pub mod wallpaper_hdr_resize;
+mod wallpaper_ultrahdr;
 pub mod xkb_state;
 pub mod xwayland;
 

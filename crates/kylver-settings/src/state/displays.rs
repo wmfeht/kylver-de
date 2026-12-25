@@ -166,6 +166,7 @@ impl SettingsState {
         self.apply_brightness_holds(&mut next, Instant::now());
         self.displays = next;
         self.reconcile_display_draft(had_unsaved_draft);
+        self.refresh_wallpaper_hdr_cache();
         let _ = self.sync_compositor_hdr_revert_state(&prev_live);
         let _ = self.reconcile_calibration_with_live_outputs();
     }
@@ -183,6 +184,7 @@ impl SettingsState {
         let had_unsaved_draft = self.display_draft_has_changes();
         self.displays = next;
         self.reconcile_display_draft(had_unsaved_draft);
+        self.refresh_wallpaper_hdr_cache();
         let _ = self.sync_compositor_hdr_revert_state(&prev_live);
         let _ = self.reconcile_calibration_with_live_outputs();
         true

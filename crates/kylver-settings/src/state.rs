@@ -278,6 +278,7 @@ pub struct SettingsState {
     /// Theme Library light/dark filter.
     pub theme_filter: ThemeFilter,
     pub wallpaper_target_output: Option<String>,
+    pub(crate) wallpaper_hdr_cache: (Option<String>, bool),
     /// Identifier of any currently open `choice_menu` popover.
     pub open_choice: Option<String>,
     /// Action ID currently recording a new keybind chord (used by Page 5).
@@ -400,8 +401,7 @@ impl SettingsState {
     /// Creates a new [`SettingsState`] populated from `host` and opened on `initial_target`.
     #[must_use]
     pub fn new(host: Arc<dyn KylverSettingsHost>, initial_target: impl Into<PageTarget>) -> Self {
-        let theme_snapshot = host.theme_snapshot();
-        let shell_config = host.shell_config();
+        let (theme_snapshot, shell_config) = (host.theme_snapshot(), host.shell_config());
         let t = &theme_snapshot.tokens;
 
         let mut state = Self {
@@ -474,6 +474,7 @@ impl SettingsState {
             theme_query: TextEdit::new(""),
             theme_filter: ThemeFilter::All,
             wallpaper_target_output: None,
+            wallpaper_hdr_cache: (None, false),
             open_choice: None,
             recording_keybind: None,
             recording_generation: 0,
@@ -534,6 +535,7 @@ impl SettingsState {
     fn finalize_init(&mut self, target: &PageTarget) {
         self.refresh_keybinds();
         self.refresh_sync();
+        self.refresh_wallpaper_hdr_cache();
         self.selected_display_connector = default_selected_display(&self.displays.outputs);
         self.display_draft_outputs
             .clone_from(&self.displays.outputs);
@@ -762,6 +764,7 @@ impl SettingsState {
 
         self.reconcile_extension_selection();
         self.reconcile_layout_selection();
+        self.refresh_wallpaper_hdr_cache();
         self.rebuild_look();
         if self.look.families != prev_families {
             self.pending_font_sync = true;
@@ -990,10 +993,16 @@ impl SettingsState {
 
     /// Reloads launcher providers (`.desktop` apps, `pins.toml`, recents).
     pub fn reload_launcher(&mut self) {
-        self.record_host_result(
-            self.host.reload_launcher(),
-            Some("Reloaded launcher providers".to_owned()),
-        );
+        match self.host.reload_launcher() {
+            Ok(status) => {
+                self.save_error = None;
+                self.set_status_banner(status.banner_message());
+            }
+            Err(err) => {
+                self.save_error = Some(err);
+                self.clear_status_banner();
+            }
+        }
         self.refresh_from_host();
     }
 

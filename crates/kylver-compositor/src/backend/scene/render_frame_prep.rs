@@ -32,6 +32,7 @@ use super::{
     cursor::scale_to_scale_120,
     hdr_resolve::{OutputHdrFrameState, compute_scene_hdr_peak_nits},
     output_viewport::OutputSceneViewport,
+    output_wallpapers::WallpaperDrawLayer,
     panels::{PanelDrawSpec, PanelOutputFilter, collect_visible_panel_draws_for_output},
     types::{
         ActiveCrossfadeDraw, DROP_PREVIEW_ALPHA, OutputRenderTargetSpec, PendingSsdDraw,
@@ -59,7 +60,7 @@ struct SyncedFrameStyle {
 struct SyncedFrameAssets {
     broker_badge: bool,
     software_cursor_metrics: Option<(u32, u32, i32, i32)>,
-    wallpaper_draws: Vec<(ClientBufferId, f32)>,
+    wallpaper_draws: Vec<WallpaperDrawLayer>,
     synced: SyncedSurfaceBuffers,
 }
 
@@ -71,7 +72,7 @@ pub(super) struct PreparedFrameScene {
     pub(super) scene_hdr_peak_nits: f32,
     pub(super) dirty_panels_encoded: usize,
     pub(super) software_cursor_metrics: Option<(u32, u32, i32, i32)>,
-    pub(super) wallpaper_draws: Vec<(ClientBufferId, f32)>,
+    pub(super) wallpaper_draws: Vec<WallpaperDrawLayer>,
     pub(super) synced: SyncedSurfaceBuffers,
     pub(super) target_workspace: u32,
     pub(super) has_fullscreen: bool,
@@ -501,6 +502,24 @@ impl StageBSceneHost {
         )
     }
 
+    fn resolve_scene_hdr_peak_nits(
+        &self,
+        state: &KylverState,
+        hdr_ctx: &OutputHdrFrameState,
+        (output_id, only_window): (kylver_core::OutputId, Option<WindowId>),
+    ) -> f32 {
+        if !hdr_ctx.uses_hdr_scene {
+            return hdr_ctx.capture_sdr_white_nits;
+        }
+        let mut peak = compute_scene_hdr_peak_nits(state, hdr_ctx, only_window);
+        if only_window.is_none()
+            && let Some(wp_peak) = self.wallpapers.peak_luminance_nits(output_id)
+        {
+            peak = peak.max(wp_peak.min(hdr_ctx.effective_peak_nits));
+        }
+        peak
+    }
+
     pub(super) fn prepare_frame_scene(
         &mut self,
         state: &mut KylverState,
@@ -556,11 +575,11 @@ impl StageBSceneHost {
             panel_host_ref,
             (spec, &viewport, theme_revision, options, now),
         );
-        let scene_hdr_peak_nits = if hdr_ctx.uses_hdr_scene {
-            compute_scene_hdr_peak_nits(state, &hdr_ctx, options.only_window)
-        } else {
-            hdr_ctx.capture_sdr_white_nits
-        };
+        let scene_hdr_peak_nits = self.resolve_scene_hdr_peak_nits(
+            state,
+            &hdr_ctx,
+            (viewport.scene_output_id, options.only_window),
+        );
 
         Ok(PreparedFrameScene {
             now,

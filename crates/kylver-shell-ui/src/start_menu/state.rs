@@ -11,7 +11,7 @@ use kylver_kit::scrollbar::ScrollBar;
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::launcher::{
     AppBadge, BuiltInMenuRoute, DisplayRow, LauncherActionKind, LauncherSnapshot, MenuKind,
-    PowerActionKind, ProviderRegistry, RecentFile, RemovedPin, ResolvedRoute,
+    PowerActionKind, ProviderRegistry, RecentFile, RecentFilesStatus, RemovedPin, ResolvedRoute,
 };
 use kylver_services::{
     LauncherConfig, PowerConfirmPolicy, ServiceSlice, SessionPowerAction, SliceRevisions,
@@ -28,9 +28,11 @@ mod commands;
 mod context_menu;
 mod context_sync;
 mod filtering;
+mod guidance;
 mod history;
 mod home;
 mod key_nav;
+mod launch_recovery;
 mod paging;
 mod routes;
 mod selection;
@@ -38,7 +40,12 @@ mod shortcuts;
 
 pub(crate) use actions::RowActionVerb;
 pub(crate) use context_menu::is_pinnable_kind;
+pub(crate) use guidance::{
+    DisabledProvider, NoticeCopy, recent_notice_copy, recent_scoped_empty_copy,
+    windows_disabled_copy,
+};
 use home::augment_menu_tree;
+pub use launch_recovery::{LaunchAttempt, LaunchRecoveryState, LaunchTarget};
 pub(crate) use paging::PINNED_LIST_GAP;
 #[cfg(test)]
 pub(crate) use paging::{ListMetrics, PageDirection, PageQuery, PageRequest, visible_page_step};
@@ -81,6 +88,8 @@ pub const LOCK_BUTTON_KEY: &str = "startmenu-lock-btn";
 
 /// Synthetic collapsible folder identifier for Recent Files in the Home left column.
 pub const RECENT_FOLDER_ID: &str = "__recent__";
+/// Synthetic guidance row identifier shown when expanded Recent Files has no entries.
+pub const RECENT_NOTICE_ID: &str = "__recent_notice__";
 /// Synthetic menu item identifier for the `Reload Theme` action under `appearance`.
 pub use kylver_services::launcher::RELOAD_THEME_ITEM_ID;
 
@@ -142,6 +151,8 @@ pub enum TreeRowKind {
     RecentFolder,
     /// Expanded recent file leaf rendered inside the collapsible `Recent` folder.
     RecentFile(RecentFile),
+    /// Guidance row shown inside the expanded `Recent` folder when no entries are available.
+    RecentNotice(RecentFilesStatus),
 }
 
 /// View-ready row displayed in the Home left-column menu tree.
@@ -233,7 +244,7 @@ impl SearchSection {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Calculator => "CALCULATOR",
-            Self::Command => "RUN COMMAND",
+            Self::Command => "RUN A PROGRAM",
             Self::BestMatches => "BEST MATCHES",
             Self::Pinned => "PINNED",
             Self::Windows => "OPEN WINDOWS",
@@ -293,6 +304,9 @@ pub const fn session_power_action_for(action: PowerActionKind) -> SessionPowerAc
 }
 
 pub const COPY_RETRY_BUTTON_KEY: &str = "startmenu-copy-retry";
+pub const LAUNCH_EDIT_BUTTON_KEY: &str = "startmenu-launch-edit";
+pub const LAUNCH_RETRY_BUTTON_KEY: &str = "startmenu-launch-retry";
+pub const LAUNCH_REMOVE_RECENT_BUTTON_KEY: &str = "startmenu-launch-remove-recent";
 pub const UNPIN_UNDO_BUTTON_KEY: &str = "startmenu-unpin-undo";
 pub const BROWSE_APPS_EMPTY_KEY: &str = "startmenu-browse-apps-btn";
 
@@ -381,6 +395,7 @@ pub struct StartMenuState {
     /// Transient footer feedback message (e.g. `"Pinned Foot"`, `"Applied theme tokyo-night"`).
     pub status_hint: Option<String>,
     pub copy_state: ClipboardCopyState,
+    pub launch_state: LaunchRecoveryState,
     pub last_removed_pin: Option<UndoablePin>,
     /// Canonical route key of the active route (used by `toggle` to decide close vs switch).
     pub active_route_key: Option<String>,
@@ -454,6 +469,7 @@ impl StartMenuState {
             context_menu: None,
             status_hint: None,
             copy_state: ClipboardCopyState::Idle,
+            launch_state: LaunchRecoveryState::Idle,
             last_removed_pin: None,
             active_route_key: Some(
                 ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root).canonical_route_key(),
@@ -572,7 +588,9 @@ impl StartMenuState {
         self.has_rendered_since_show.store(false, Ordering::Release);
         self.query.focused = true;
         self.clear_context_menu_raw();
-        self.clear_status_hint();
+        if !matches!(self.launch_state, LaunchRecoveryState::Failed { .. }) {
+            self.clear_status_hint_preserving_pending_launch();
+        }
         self.pending_reveal_pin = None;
         self.selection_missing.clear_all();
         self.last_pointer_pos = None;
@@ -591,22 +609,33 @@ impl StartMenuState {
         self.clear_context_menu_raw();
         self.last_pointer_pos = None;
         self.query.clear();
-        self.clear_status_hint();
+        self.clear_status_hint_preserving_pending_launch();
         self.pending_reveal_pin = None;
         self.selection_missing.clear_all();
         self.release_scrollbars();
         self.rebuild_all();
     }
 
+    fn clear_status_hint_preserving_pending_launch(&mut self) {
+        self.status_hint = None;
+        self.copy_state = ClipboardCopyState::Idle;
+        if !matches!(self.launch_state, LaunchRecoveryState::Pending(_)) {
+            self.launch_state = LaunchRecoveryState::Idle;
+        }
+        self.last_removed_pin = None;
+    }
+
     pub(crate) fn clear_status_hint(&mut self) {
         self.status_hint = None;
         self.copy_state = ClipboardCopyState::Idle;
+        self.launch_state = LaunchRecoveryState::Idle;
         self.last_removed_pin = None;
     }
 
     pub(crate) fn set_status_hint(&mut self, hint: impl Into<String>) {
         self.status_hint = Some(hint.into());
         self.copy_state = ClipboardCopyState::Idle;
+        self.launch_state = LaunchRecoveryState::Idle;
         self.last_removed_pin = None;
     }
 

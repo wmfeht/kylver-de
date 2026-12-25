@@ -17,9 +17,9 @@ use std::sync::Mutex;
 
 use crate::host::{
     ConfigFileKind, ConfigFileStatus, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
-    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, LayoutPluginSummary,
-    NetworkSettingsSnapshot, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
-    ReloadAllReport, ResetSelection, TestNotificationOutcome, ThemeCatalogEntry,
+    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, LauncherReloadStatus,
+    LayoutPluginSummary, NetworkSettingsSnapshot, NotificationsRuntimeStatus, PinnedItemSummary,
+    PowerLockSnapshot, ReloadAllReport, ResetSelection, TestNotificationOutcome, ThemeCatalogEntry,
 };
 
 pub(super) mod audio;
@@ -56,6 +56,21 @@ struct NetworkMockState {
 }
 
 #[derive(Clone, Debug)]
+struct LauncherMockState {
+    reloads: u32,
+    reload_result: Result<LauncherReloadStatus, String>,
+}
+
+impl Default for LauncherMockState {
+    fn default() -> Self {
+        Self {
+            reloads: 0,
+            reload_result: Ok(LauncherReloadStatus::Requested),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct InMemoryInner {
     theme_snapshot: ThemeSnapshot,
     catalog: Vec<ThemeCatalogEntry>,
@@ -87,7 +102,7 @@ struct InMemoryInner {
     test_notifications_sent: u32,
     test_notification_override: Option<Result<TestNotificationOutcome, String>>,
     wallpaper_picker_opened: u32,
-    launcher_reloads: u32,
+    launcher_mock: LauncherMockState,
     workflow_reloads: u32,
     decoration_reloads: u32,
     layout_reloads: u32,
@@ -179,7 +194,11 @@ impl InMemorySettingsHost {
     /// Returns how many times `reload_launcher` was called in tests.
     #[must_use]
     pub fn launcher_reloads(&self) -> u32 {
-        self.lock().launcher_reloads
+        self.lock().launcher_mock.reloads
+    }
+
+    pub fn set_launcher_reload_result(&self, result: Result<LauncherReloadStatus, String>) {
+        self.lock().launcher_mock.reload_result = result;
     }
 
     /// Returns how many times `reload_workflows` was called in tests.

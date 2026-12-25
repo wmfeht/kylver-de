@@ -6,20 +6,26 @@
 use std::{collections::HashMap, time::Instant};
 
 use kylver_core::{OverviewCardGeometry, Rect, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT};
-use kylver_gpu::{ClientBufferId, DecorationSurfaceId, SceneItem, SceneQuad, SceneTextureKey};
+use kylver_gpu::{DecorationSurfaceId, SceneItem, SceneQuad, SceneTextureKey};
+use kylver_tokens::hdr::{HdrContentConfig, SurfaceColorOverride};
 use smithay::{
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     utils::{IsAlive, Logical, Point},
     wayland::compositor::with_states,
 };
 
-use crate::{ssd_input::SsdCursorIcon, state::KylverState};
+use crate::{
+    color_management::{SurfaceAlphaMode, SurfaceColorRepresentation},
+    ssd_input::SsdCursorIcon,
+    state::KylverState,
+};
 
 use super::{
     cursor::push_software_cursor_item,
     decorations_quads::{DecorationSubquadSpec, push_decoration_subquad_item},
     hdr_resolve::{OutputHdrFrameState, resolve_ime_parent_window_id},
     output_viewport::OutputSceneViewport,
+    output_wallpapers::WallpaperDrawLayer,
     quads::{clip_rect_with_uv, push_surface_tree_items_with_hdr, screen_pose},
     types::{
         OVERVIEW_SCRIM_COLOR, OverviewCardRenderPlan, OverviewSectionRenderPlan,
@@ -50,15 +56,32 @@ pub(super) struct OverviewEmitCtx<'a> {
 /// Emits Layer 0 compositor-native desktop wallpaper crossfade quads.
 pub(super) fn emit_wallpaper_layer(
     items: &mut Vec<SceneItem<'_>>,
-    wallpaper_draws: &[(ClientBufferId, f32)],
+    wallpaper_draws: &[WallpaperDrawLayer],
     src_logical_size: [f32; 2],
+    hdr_ctx: &OutputHdrFrameState,
 ) {
     let rect = Rect::new(0.0, 0.0, src_logical_size[0], src_logical_size[1]);
-    for &(buf_id, alpha) in wallpaper_draws {
-        let mut quad = SceneQuad::new(screen_pose(rect, alpha));
+    let straight_repr = SurfaceColorRepresentation {
+        alpha_mode: SurfaceAlphaMode::Straight,
+        ..SurfaceColorRepresentation::default()
+    };
+    let auto_cfg = Some((
+        hdr_ctx.default_sdr,
+        HdrContentConfig {
+            color_override: SurfaceColorOverride::Auto,
+            ..hdr_ctx.default_hdr
+        },
+    ));
+    for layer in wallpaper_draws {
+        let mut quad = SceneQuad::new(screen_pose(rect, layer.alpha));
         quad.flags.straight_alpha = true;
+        if let Some(desc) = layer.hdr_color_desc {
+            quad.color_uniforms = hdr_ctx
+                .resolve_color_and_icc_from_meta(auto_cfg, Some(desc), straight_repr, false)
+                .uniforms;
+        }
         items.push(SceneItem::TexturedQuad {
-            texture: SceneTextureKey::ShmBuffer(buf_id),
+            texture: SceneTextureKey::ShmBuffer(layer.buffer_id),
             quad,
         });
     }

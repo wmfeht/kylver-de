@@ -79,7 +79,7 @@ pub(super) struct WindowEmitCtx<'a, 's> {
     pub(super) drop_preview_rect: Option<Rect>,
     pub(super) drop_preview_color: [f32; 4],
     pub(super) grabbed_id: Option<WindowId>,
-    pub(super) wallpaper_blur_layers: &'s [(u64, f32)],
+    pub(super) wallpaper_blur_layers: &'s [super::wallpaper_blur::BlurredWallpaperLayer],
     pub(super) clear_color: [f32; 4],
 }
 
@@ -531,6 +531,32 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         }
     }
 
+    fn emit_blurred_wallpaper_quads(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        prep: &WindowGeometryPrep<'_>,
+        (clipped, clip_rect): (Rect, Option<RoundedClipRect>),
+    ) {
+        let use_screen_uv = !prep.pose.is_identity_transform();
+        let uv_rect = tiled_blur_uv_rect(clipped, self.viewport.src_logical_size, use_screen_uv);
+        for layer in self.wallpaper_blur_layers {
+            let mut pose = child_pose_sharing_pivot(&prep.pose, clipped);
+            pose.opacity = (pose.opacity * layer.alpha).clamp(0.0, 1.0);
+            let mut quad = SceneQuad::new(pose);
+            quad.uv_rect = uv_rect;
+            quad.clip_rect = clip_rect;
+            quad.flags.straight_alpha = true;
+            quad.flags.screen_space_uv = use_screen_uv;
+            quad.color_uniforms = layer
+                .is_linear_bt2020
+                .then(kylver_gpu::QuadColorUniforms::linear_bt2020_passthrough);
+            items.push(SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ExternalView(layer.view_id),
+                quad,
+            });
+        }
+    }
+
     fn push_tiled_wallpaper_blur_quad(
         &self,
         items: &mut Vec<SceneItem<'_>>,
@@ -542,7 +568,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         let needs_clear_base = self
             .wallpaper_blur_layers
             .first()
-            .is_none_or(|&(_, alpha)| alpha < 0.999);
+            .is_none_or(|layer| layer.alpha < 0.999);
         if needs_clear_base {
             items.push(SceneItem::SolidRect {
                 pose: child_pose_sharing_pivot(&prep.pose, clipped),
@@ -552,34 +578,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 color_uniforms: None,
             });
         }
-        if self.wallpaper_blur_layers.is_empty() {
-            return;
-        }
-        let use_screen_uv = !prep.pose.is_identity_transform();
-        let uv_rect = if use_screen_uv {
-            Rect::new(0.0, 0.0, 1.0, 1.0)
-        } else {
-            let [out_w, out_h] = self.viewport.src_logical_size;
-            let inv_w = 1.0 / out_w.max(1.0);
-            let inv_h = 1.0 / out_h.max(1.0);
-            let uv_x = (clipped.x * inv_w).clamp(0.0, 1.0);
-            let uv_y = (clipped.y * inv_h).clamp(0.0, 1.0);
-            let uv_w = (clipped.width * inv_w).clamp(0.0, (1.0 - uv_x).max(0.0));
-            let uv_h = (clipped.height * inv_h).clamp(0.0, (1.0 - uv_y).max(0.0));
-            Rect::new(uv_x, uv_y, uv_w, uv_h)
-        };
-        for &(view_id, alpha) in self.wallpaper_blur_layers {
-            let mut pose = child_pose_sharing_pivot(&prep.pose, clipped);
-            pose.opacity = (pose.opacity * alpha).clamp(0.0, 1.0);
-            let mut quad = SceneQuad::new(pose);
-            quad.uv_rect = uv_rect;
-            quad.clip_rect = clip_rect;
-            quad.flags.straight_alpha = true;
-            quad.flags.screen_space_uv = use_screen_uv;
-            items.push(SceneItem::TexturedQuad {
-                texture: SceneTextureKey::ExternalView(view_id),
-                quad,
-            });
+        if !self.wallpaper_blur_layers.is_empty() {
+            self.emit_blurred_wallpaper_quads(items, prep, (clipped, clip_rect));
         }
     }
 
@@ -924,6 +924,19 @@ fn clip_rect_optional(rect: Rect, clip: Option<Rect>) -> Option<Rect> {
         Some(vp) => clip_rect_with_uv(rect, Rect::new(0.0, 0.0, 1.0, 1.0), vp).map(|(r, _)| r),
         None => Some(rect),
     }
+}
+
+fn tiled_blur_uv_rect(clipped: Rect, output_logical: [f32; 2], use_screen_uv: bool) -> Rect {
+    if use_screen_uv {
+        return Rect::new(0.0, 0.0, 1.0, 1.0);
+    }
+    let inv_w = 1.0 / output_logical[0].max(1.0);
+    let inv_h = 1.0 / output_logical[1].max(1.0);
+    let uv_x = (clipped.x * inv_w).clamp(0.0, 1.0);
+    let uv_y = (clipped.y * inv_h).clamp(0.0, 1.0);
+    let uv_w = (clipped.width * inv_w).clamp(0.0, (1.0 - uv_x).max(0.0));
+    let uv_h = (clipped.height * inv_h).clamp(0.0, (1.0 - uv_y).max(0.0));
+    Rect::new(uv_x, uv_y, uv_w, uv_h)
 }
 
 fn or_rect_outside_output(rect: Rect, logical_size: [f32; 2]) -> bool {

@@ -212,7 +212,10 @@ fn empty_command_runner_query_lists_up_to_15_mru_history_rows() {
     assert_eq!(rows.len(), 15);
     assert_newest_command(&rows[0]);
     assert_eq!(rows[1].label, "tool-18");
-    assert_eq!(rows[1].detail, "Recent command · Run 1×");
+    assert_eq!(
+        rows[1].detail,
+        "History completion · Run 1× · Tab inserts · Enter runs"
+    );
     assert_run_action(&rows[1], "tool-18", false);
     assert_eq!(rows[14].label, "tool-05");
 }
@@ -246,7 +249,10 @@ fn non_empty_query_ranks_direct_run_history_and_deduplicated_path_completions() 
     assert_direct_run(&rows[0]);
     // Matching history rows follow, with more recent/frequent `htop` ahead of `htop -d 10`.
     assert_eq!(rows[1].label, "htop");
-    assert_eq!(rows[1].detail, "Recent command · Run 2× · Terminal");
+    assert_eq!(
+        rows[1].detail,
+        "History completion · Run 2× · Terminal · Tab inserts · Enter runs"
+    );
     assert_eq!(rows[2].label, "htop -d 10");
 
     assert_path_completions(&rows);
@@ -293,7 +299,10 @@ fn assert_promoted_history(store: &CommandHistoryStore) {
 
 fn assert_newest_command(row: &DisplayRow) {
     assert_eq!(row.label, "tool-19");
-    assert_eq!(row.detail, "Recent command · Run 2× · Terminal");
+    assert_eq!(
+        row.detail,
+        "History completion · Run 2× · Terminal · Tab inserts · Enter runs"
+    );
     assert_command_style(row);
     assert_run_action(row, "tool-19", true);
 }
@@ -313,7 +322,8 @@ fn assert_direct_run(row: &DisplayRow) {
 
 fn assert_direct_run_content(row: &DisplayRow) {
     assert_eq!(row.label, "Run `ht`");
-    assert_eq!(row.detail, "Enter to run · Shift+Enter to run in terminal");
+    assert_eq!(row.detail, "Direct launch: ht · No shell");
+    assert_eq!(row.path, "Run a program");
     assert_run_action(row, "ht", false);
 }
 
@@ -341,7 +351,48 @@ fn assert_path_completions(rows: &[DisplayRow]) {
     assert!(
         path_rows
             .iter()
-            .all(|r| r.detail == "Executable in $PATH · Tab to complete")
+            .all(|r| r.detail == "$PATH completion · Tab inserts · Enter runs")
+    );
+}
+
+#[test]
+fn direct_run_preview_shows_parsed_arguments_without_implicit_shell() {
+    let history = CommandHistoryStore::default();
+    let provider =
+        CommandRunnerProvider::from_executables(history, vec!["edit".into(), "editor".into()]);
+    let snapshot = LauncherSnapshot::offline();
+
+    let quoted_ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        "> notify-send 'hi world' --urgency=low",
+        true,
+        true,
+        true,
+    );
+    let quoted_rows = provider.query(&quoted_ctx);
+    assert_eq!(quoted_rows.len(), 1);
+    assert_eq!(
+        quoted_rows[0].label,
+        "Run `notify-send 'hi world' --urgency=low`"
+    );
+    assert_eq!(
+        quoted_rows[0].detail,
+        r#"Direct launch: notify-send · args: ["hi world", "--urgency=low"] · No shell"#
+    );
+
+    let pipe_ctx = SearchContext::new(&snapshot, "root", "> echo a | cat $HOME", true, true, true);
+    let pipe_rows = provider.query(&pipe_ctx);
+    assert_eq!(
+        pipe_rows[0].detail,
+        r#"Direct launch: echo · args: ["a", "|", "cat", "$HOME"] · No shell"#
+    );
+
+    let blank_ctx = SearchContext::new(&snapshot, "root", r#"> "" --flag"#, true, true, true);
+    let blank_rows = provider.query(&blank_ctx);
+    assert_eq!(
+        blank_rows[0].detail,
+        "Direct launch · program name is empty · No shell"
     );
 }
 
