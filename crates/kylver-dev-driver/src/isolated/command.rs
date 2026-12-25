@@ -129,16 +129,36 @@ fn is_relocation(cmd: &WindowAction) -> bool {
     )
 }
 
-fn is_parentless_modal(s: &CompositorSnapshot, modal: &kylver_protocol::ipc::SceneTarget) -> bool {
+fn check_non_window_modal(s: &CompositorSnapshot) -> Result<(), Code> {
+    if matches!(
+        s.blocking_modal,
+        Some(ref modal) if !matches!(modal, kylver_protocol::ipc::SceneTarget::Window { .. })
+    ) {
+        return Err(Code::Blocked);
+    }
+    Ok(())
+}
+
+fn is_bound_root_modal(
+    s: &CompositorSnapshot,
+    modal: &kylver_protocol::ipc::SceneTarget,
+    app_roots: &[u64],
+) -> bool {
     let kylver_protocol::ipc::SceneTarget::Window { window_id } = modal else {
         return false;
     };
-    s.windows
-        .iter()
-        .any(|w| w.id == *window_id && w.modal_parent.is_none())
+    app_roots.contains(window_id)
+        && s.windows
+            .iter()
+            .any(|w| w.id == *window_id && w.modal_parent.is_none())
 }
 
-fn check_blocking_modal(s: &CompositorSnapshot, id: u64, cmd: &WindowAction) -> Result<(), Code> {
+fn check_blocking_modal(
+    s: &CompositorSnapshot,
+    id: u64,
+    cmd: &WindowAction,
+    app_roots: &[u64],
+) -> Result<(), Code> {
     let Some(modal) = &s.blocking_modal else {
         return Ok(());
     };
@@ -150,7 +170,7 @@ fn check_blocking_modal(s: &CompositorSnapshot, id: u64, cmd: &WindowAction) -> 
             Err(Code::Blocked)
         };
     }
-    if is_parentless_modal(s, modal) {
+    if is_bound_root_modal(s, modal, app_roots) {
         return Ok(());
     }
     Err(Code::Blocked)
@@ -239,6 +259,7 @@ impl Isolated {
         if s.locked {
             return Err(Code::SessionLocked);
         }
+        check_non_window_modal(s)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         let dialog = self.check_group(s, deadline)?;
         let id = self.refs.resolve_window(&self.id, target_window_ref(cmd))?;
@@ -249,7 +270,8 @@ impl Isolated {
             deadline,
         };
         self.validate_app_window(s, &access)?;
-        check_blocking_modal(s, id, cmd)?;
+        let app_roots: Vec<u64> = self.apps.iter().map(|a| a.window_id()).collect();
+        check_blocking_modal(s, id, cmd, &app_roots)?;
         let window = s
             .windows
             .iter()
@@ -417,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn parentless_modal_does_not_block_focusing_another_window() {
+    fn bound_root_parentless_modal_allows_focusing_another_window() {
         let snapshot = CompositorSnapshot {
             blocking_modal: Some(SceneTarget::Window { window_id: 1 }),
             windows: vec![
@@ -434,9 +456,73 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(check_blocking_modal(&snapshot, 2, &focus("w2")), Ok(()));
+        let app_roots = [1, 2];
         assert_eq!(
-            check_blocking_modal(&snapshot, 1, &stash("w1")),
+            check_blocking_modal(&snapshot, 2, &focus("w2"), &app_roots),
+            Ok(())
+        );
+        assert_eq!(
+            check_blocking_modal(&snapshot, 1, &stash("w1"), &app_roots),
+            Err(Code::Blocked)
+        );
+    }
+
+    #[test]
+    fn unowned_missing_and_non_window_modals_fail_closed() {
+        let windows = vec![
+            WindowSummary {
+                id: 1,
+                modal_parent: None,
+                ..Default::default()
+            },
+            WindowSummary {
+                id: 2,
+                modal_parent: None,
+                ..Default::default()
+            },
+        ];
+        for modal in [
+            SceneTarget::Panel {
+                panel_id: "modal".into(),
+            },
+            SceneTarget::Protected,
+            SceneTarget::Overview,
+        ] {
+            let snapshot = CompositorSnapshot {
+                blocking_modal: Some(modal),
+                windows: windows.clone(),
+                ..Default::default()
+            };
+            assert_eq!(check_non_window_modal(&snapshot), Err(Code::Blocked));
+            assert_eq!(
+                check_blocking_modal(&snapshot, 2, &focus("w2"), &[1, 2]),
+                Err(Code::Blocked)
+            );
+        }
+
+        let missing = CompositorSnapshot {
+            blocking_modal: Some(SceneTarget::Window { window_id: 99 }),
+            windows: windows.clone(),
+            ..Default::default()
+        };
+        assert_eq!(check_non_window_modal(&missing), Ok(()));
+        assert_eq!(
+            check_blocking_modal(&missing, 2, &focus("w2"), &[1, 2, 99]),
+            Err(Code::Blocked)
+        );
+
+        let unowned = CompositorSnapshot {
+            blocking_modal: Some(SceneTarget::Window { window_id: 1 }),
+            windows,
+            ..Default::default()
+        };
+        assert_eq!(check_non_window_modal(&unowned), Ok(()));
+        assert_eq!(
+            check_blocking_modal(&unowned, 2, &focus("w2"), &[]),
+            Err(Code::Blocked)
+        );
+        assert_eq!(
+            check_blocking_modal(&unowned, 2, &focus("w2"), &[2]),
             Err(Code::Blocked)
         );
     }
@@ -459,13 +545,17 @@ mod tests {
             ],
             ..Default::default()
         };
+        let app_roots = [1];
         assert_eq!(
-            check_blocking_modal(&snapshot, 1, &focus("w1")),
+            check_blocking_modal(&snapshot, 1, &focus("w1"), &app_roots),
             Err(Code::Blocked)
         );
-        assert_eq!(check_blocking_modal(&snapshot, 2, &focus("w2")), Ok(()));
         assert_eq!(
-            check_blocking_modal(&snapshot, 2, &stash("w2")),
+            check_blocking_modal(&snapshot, 2, &focus("w2"), &app_roots),
+            Ok(())
+        );
+        assert_eq!(
+            check_blocking_modal(&snapshot, 2, &stash("w2"), &app_roots),
             Err(Code::Blocked)
         );
     }
