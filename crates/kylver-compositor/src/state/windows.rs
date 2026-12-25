@@ -243,7 +243,7 @@ impl KylverState {
                 .filter(|&win_id| self.stash.window_unit(win_id) == Some(unit.as_str()))
                 .collect();
             for win_id in affected {
-                self.record_stash_resume_failure(win_id, &error, false);
+                self.record_stash_resume_failure(win_id, &error, None);
                 self.mirror_window_suspend_state(win_id, StashSuspendState::ProcessFrozen);
             }
             self.push_shell_state_snapshot();

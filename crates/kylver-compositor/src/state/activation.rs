@@ -357,7 +357,7 @@ impl XdgActivationHandler for KylverState {
             }
             crate::stash::ThawOutcome::NotFrozen => {}
             crate::stash::ThawOutcome::Failed { error, .. } => {
-                self.record_stash_resume_failure(id, &error, false);
+                self.record_stash_resume_failure(id, &error, None);
                 self.mirror_window_suspend_state(id, StashSuspendState::ProcessFrozen);
                 self.push_shell_state_snapshot();
             }

@@ -101,8 +101,10 @@ fn unstashed_failed_resume_thaws_to_active_and_clears_tracking_across_client_and
     fx.pump();
     fx.assert_failed_notification();
     fx.shell.client.events.shell_commands.clear();
+    let rev_before = fx.state.state_revision;
     fx.state.thaw_frozen_windows_for_client(&client_id);
     fx.pump();
+    assert!(fx.state.state_revision > rev_before);
     fx.assert_active_and_untracked();
 
     let mut fx = UnstashedFrozenFixture::new("kylver-unstashed-unit-thaw", "app-u2.scope");
@@ -132,4 +134,108 @@ fn unstashed_failed_resume_thaws_to_active_on_backpressure_and_close_wake() {
     assert!(fx.state.wake_stashed_toplevel_before_close(fx.w1));
     fx.pump();
     fx.assert_active_and_untracked();
+}
+
+#[test]
+fn failed_background_thaw_preserves_deferred_close_for_retry() {
+    let (mut display, mut state) =
+        test_state("kylver-stash-bg-preserve-close", Size::new(1600, 900));
+    let freezer = RecordingFreezer::install(&mut state, "app-notes-bg.scope");
+    let mut shell = ShellSession::connect(&mut display, &mut state);
+    let mut app = DesktopClient::connect(&mut display, &mut state, ClientState::default());
+    let windows = app.shell(6, 6);
+    let activation = app.bind::<XdgActivationV1>(1);
+    let win = windows.window();
+    win.top.set_app_id("notes".to_owned());
+    let w1 = app.map(&mut display, &mut state, &win);
+    let suspended_code = u32::from(xdg_toplevel::State::Suspended);
+
+    shell.sync(&mut display, &mut state, ActivitySnapshot::default());
+    state.dispatch(Action::StashFocused);
+    assert!(state.tick_stash_suspend(after_grace()));
+
+    freezer.log.lock().expect("log").fail_next_thaws = 1;
+    assert!(state.close_window(w1));
+    app.pump(&mut display, &mut state);
+    shell.client.pump(&mut display, &mut state);
+    assert_eq!(state.pending_stash_resumes.get(&w1), Some(&true));
+    assert_eq!(app.events.close_count, 0);
+
+    let client_id = app.server.id();
+    freezer.log.lock().expect("log").fail_next_thaws = 1;
+    state.thaw_frozen_windows_for_client(&client_id);
+    assert_eq!(state.pending_stash_resumes.get(&w1), Some(&true));
+
+    freezer.log.lock().expect("log").fail_next_thaws = 1;
+    let _w2 = app.map(&mut display, &mut state, &windows.window());
+    assert_eq!(state.pending_stash_resumes.get(&w1), Some(&true));
+
+    let tok_obj = activation.get_activation_token(&windows.qh, ());
+    tok_obj.commit();
+    app.pump(&mut display, &mut state);
+    let token_str = app.events.tokens.pop().expect("activation token");
+    freezer.log.lock().expect("log").fail_next_thaws = 1;
+    activation.activate(token_str, &win.surface);
+    app.pump(&mut display, &mut state);
+    shell.client.pump(&mut display, &mut state);
+    assert_eq!(state.pending_stash_resumes.get(&w1), Some(&true));
+    assert_eq!(app.events.close_count, 0);
+
+    shell.client.events.shell_commands.clear();
+    let (lo, hi) = kylver_protocol::wayland::pack_u64(w1.0);
+    shell.manager.retry_resume_window(lo, hi);
+    shell.client.pump(&mut display, &mut state);
+    app.pump(&mut display, &mut state);
+
+    assert_eq!(app.events.close_count, 1);
+    assert!(!app.events.last_states.contains(&suspended_code));
+    assert_suspend(&state, w1, StashSuspendState::WaylandSuspended);
+    assert!(state.stash.frozen_units().is_empty());
+    assert_eq!(
+        shell.client.events.shell_commands,
+        vec![(
+            0,
+            "notifications".to_owned(),
+            "stash-resume-cleared".to_owned(),
+            serde_json::json!([w1.0.to_string()]).to_string()
+        )]
+    );
+}
+
+#[test]
+fn explicit_unstash_failure_clears_deferred_close_for_retry() {
+    let (mut display, mut state) =
+        test_state("kylver-stash-unstash-clears-close", Size::new(1600, 900));
+    let freezer = RecordingFreezer::install(&mut state, "app-notes-unstash.scope");
+    let mut shell = ShellSession::connect(&mut display, &mut state);
+    let mut app = DesktopClient::connect(&mut display, &mut state, ClientState::default());
+    let win = app.shell(6, 6).window();
+    win.top.set_app_id("notes".to_owned());
+    let w1 = app.map(&mut display, &mut state, &win);
+
+    shell.sync(&mut display, &mut state, ActivitySnapshot::default());
+    state.dispatch(Action::StashFocused);
+    assert!(state.tick_stash_suspend(after_grace()));
+
+    freezer.log.lock().expect("log").fail_next_thaws = 1;
+    assert!(state.close_window(w1));
+    assert_eq!(state.pending_stash_resumes.get(&w1), Some(&true));
+
+    freezer.log.lock().expect("log").fail_next_thaws = 1;
+    state.dispatch(Action::UnstashWindow {
+        id: w1,
+        target_workspace: 1,
+    });
+    assert_eq!(state.pending_stash_resumes.get(&w1), Some(&false));
+
+    shell.client.pump(&mut display, &mut state);
+    shell.client.events.shell_commands.clear();
+    let (lo, hi) = kylver_protocol::wayland::pack_u64(w1.0);
+    shell.manager.retry_resume_window(lo, hi);
+    shell.client.pump(&mut display, &mut state);
+    app.pump(&mut display, &mut state);
+
+    assert_eq!(app.events.close_count, 0);
+    assert_suspend(&state, w1, StashSuspendState::Active);
+    assert_retry_cleared(&shell, w1, &state, &app);
 }

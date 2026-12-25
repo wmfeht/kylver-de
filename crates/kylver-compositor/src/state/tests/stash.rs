@@ -256,7 +256,7 @@ pub(super) fn assert_suspend(state: &KylverState, id: WindowId, expected: StashS
 
 pub(super) struct ShellSession {
     pub(super) client: DesktopClient,
-    manager: KylverShellManagerV1,
+    pub(super) manager: KylverShellManagerV1,
 }
 
 impl ShellSession {

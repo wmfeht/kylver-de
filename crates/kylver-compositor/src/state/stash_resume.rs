@@ -71,7 +71,7 @@ impl KylverState {
                 true
             }
             ThawOutcome::Failed { error, .. } => {
-                self.record_stash_resume_failure(id, &error, true);
+                self.record_stash_resume_failure(id, &error, Some(true));
                 self.mirror_window_suspend_state(id, StashSuspendState::ProcessFrozen);
                 self.push_shell_state_snapshot();
                 false
@@ -120,9 +120,15 @@ impl KylverState {
         &mut self,
         id: WindowId,
         error: &str,
-        close_after_thaw: bool,
+        close_after_thaw: Option<bool>,
     ) {
-        self.pending_stash_resumes.insert(id, close_after_thaw);
+        let existing = self
+            .pending_stash_resumes
+            .get(&id)
+            .copied()
+            .unwrap_or(false);
+        self.pending_stash_resumes
+            .insert(id, close_after_thaw.unwrap_or(existing));
         if self.shell.is_connected() {
             let label = self.window_resume_label(id);
             let args_json = serde_json::json!([id.0.to_string(), label, error]).to_string();
@@ -170,12 +176,7 @@ impl KylverState {
                 }
             }
             ThawOutcome::Failed { error, .. } => {
-                let close_after_thaw = self
-                    .pending_stash_resumes
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(false);
-                self.record_stash_resume_failure(id, error, close_after_thaw);
+                self.record_stash_resume_failure(id, error, None);
                 self.mirror_window_suspend_state(id, StashSuspendState::ProcessFrozen);
             }
         }

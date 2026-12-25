@@ -302,7 +302,7 @@ impl KylverState {
 
     fn execute_resume_stashed_window(&mut self, id: WindowId, defer_resume_configure: bool) {
         if let crate::stash::ThawOutcome::Failed { error, .. } = self.stash.resume_window(id) {
-            self.record_stash_resume_failure(id, &error, false);
+            self.record_stash_resume_failure(id, &error, Some(false));
             self.mirror_window_suspend_state(id, StashSuspendState::ProcessFrozen);
             self.push_shell_state_snapshot();
             return;

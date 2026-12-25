@@ -139,21 +139,23 @@ impl KylverState {
                     && self.wayland_window_client_id(win_id).as_ref() == Some(client_id)
             })
             .collect();
+        let mut any_changed = false;
         let mut any_failed = false;
         for win_id in matching_ids {
             match self.thaw_window_respecting_stash(win_id) {
                 ThawOutcome::Thawed => {
                     let _ = self.finish_thawed_window(win_id);
+                    any_changed = true;
                 }
                 ThawOutcome::NotFrozen => {}
                 ThawOutcome::Failed { error, .. } => {
-                    self.record_stash_resume_failure(win_id, &error, false);
+                    self.record_stash_resume_failure(win_id, &error, None);
                     self.mirror_window_suspend_state(win_id, StashSuspendState::ProcessFrozen);
                     any_failed = true;
                 }
             }
         }
-        if any_failed {
+        if any_changed || any_failed {
             self.push_shell_state_snapshot();
         }
     }
