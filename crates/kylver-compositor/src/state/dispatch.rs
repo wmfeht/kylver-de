@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use kylver_core::{
-    Action, GesturePhase, OutputId, OverviewItemId, OverviewTargetAction, Size, WindowId,
+    Action, Effect, GesturePhase, OutputId, OverviewItemId, OverviewTargetAction, Size, WindowId,
     WindowSizeHints, WorkspaceKey,
 };
 
@@ -275,16 +275,88 @@ impl KylverState {
         }
     }
 
+    pub(crate) fn should_restore_stashed_modal(
+        &self,
+        parent_id: WindowId,
+        modal_id: WindowId,
+    ) -> bool {
+        self.core.is_window_stashed(modal_id)
+            && !self.core.is_overview_active()
+            && self.core.is_window_visible(parent_id)
+    }
+
+    pub(super) fn unstash_action_for_modal(&mut self, modal_id: WindowId) -> Action {
+        self.bump_structure();
+        let key = self
+            .core
+            .window(modal_id)
+            .map_or_else(|| self.core.focused_workspace_key(), |w| w.workspace_key());
+        if self.core.focused_output() != key.output {
+            let fx = kylver_core::reduce_with_layout(
+                &mut self.core,
+                Action::FocusOutput { id: key.output },
+                Some(&mut self.layout_registry),
+            );
+            let filtered = fx
+                .into_iter()
+                .filter_map(suppress_intermediate_focus_effect)
+                .collect();
+            self.execute_effects(filtered);
+        }
+        Action::UnstashWindow {
+            id: modal_id,
+            target_workspace: key.index,
+        }
+    }
+
+    pub(super) fn modal_redirect_action(
+        &mut self,
+        parent_id: WindowId,
+        modal_id: WindowId,
+    ) -> Action {
+        if self.should_restore_stashed_modal(parent_id, modal_id) {
+            self.unstash_action_for_modal(modal_id)
+        } else {
+            Action::FocusWindow { id: modal_id }
+        }
+    }
+
+    pub(crate) fn apply_ssd_chrome_action(
+        &mut self,
+        window_id: WindowId,
+        close_window: bool,
+        action: Option<Action>,
+    ) {
+        if close_window {
+            let _ = self.close_window(window_id);
+            return;
+        }
+        let Some(act) = action else {
+            return;
+        };
+        let resolved = match act {
+            Action::UnstashWindow { id, .. }
+                if self.core.is_window_stashed(id) && self.modal_windows.contains(&id) =>
+            {
+                self.unstash_action_for_modal(id)
+            }
+            other => other,
+        };
+        self.dispatch(resolved);
+    }
+
     fn redirect_focus_action_to_modal(&mut self, action: &mut Action) {
         if self.core.is_locked() {
             return;
         }
-        if let Action::FocusWindow { id } = *action
-            && let Some(modal_id) = self.topmost_modal_descendant(id)
-        {
-            *action = Action::FocusWindow { id: modal_id };
-            self.record_visual_bell_pulse(Instant::now());
-        }
+        let Action::FocusWindow { id } = *action else {
+            return;
+        };
+        let Some(modal_id) = self.topmost_modal_descendant(id) else {
+            return;
+        };
+        *action = self.modal_redirect_action(id, modal_id);
+        self.record_visual_bell_pulse(Instant::now());
     }
 
     fn ending_resize_grab_for_action(
@@ -460,6 +532,7 @@ impl KylverState {
                 cycle_action.clone(),
                 Some(&mut self.layout_registry),
             );
+            let step_effects = self.filter_effects_before_modal_redirect(step_effects);
             self.execute_effects(step_effects);
             let cur = self.core.focused_window()?;
             let next_modal = self.topmost_modal_descendant(cur)?;
@@ -468,6 +541,16 @@ impl KylverState {
             }
         }
         Some(modal_id)
+    }
+
+    fn needs_modal_focus_redirect(&self) -> bool {
+        !self.core.is_locked()
+            && !self.core.is_overview_active()
+            && self
+                .core
+                .focused_window()
+                .and_then(|focused| self.topmost_modal_descendant(focused))
+                .is_some()
     }
 
     fn enforce_modal_focus_redirect(&mut self, ctx: &DispatchContext) {
@@ -485,9 +568,11 @@ impl KylverState {
             _ => Some(modal_id),
         };
         if let Some(target_modal) = resolved {
+            let parent_id = self.core.focused_window().unwrap_or(focused);
+            let redirect_action = self.modal_redirect_action(parent_id, target_modal);
             let modal_effects = kylver_core::reduce_with_layout(
                 &mut self.core,
-                Action::FocusWindow { id: target_modal },
+                redirect_action,
                 Some(&mut self.layout_registry),
             );
             self.execute_effects(modal_effects);
@@ -594,6 +679,7 @@ impl KylverState {
         {
             self.persist_workspace_layouts(prev_layouts, ctx.persist_target_output);
         }
+        let effects = self.filter_effects_before_modal_redirect(effects);
         self.execute_effects(effects);
         self.apply_clear_resize_anchor(ctx.clear_anchor);
         if let Some((win_id, anchor)) = ctx.ending_resize_grab {
@@ -615,6 +701,16 @@ impl KylverState {
         self.handle_post_dispatch_window_lifecycle(&ctx);
         self.enforce_modal_focus_redirect(&ctx);
         self.finalize_dispatch_overview_and_sync(&ctx);
+    }
+
+    fn filter_effects_before_modal_redirect(&self, effects: Vec<Effect>) -> Vec<Effect> {
+        if !self.needs_modal_focus_redirect() {
+            return effects;
+        }
+        effects
+            .into_iter()
+            .filter_map(suppress_intermediate_focus_effect)
+            .collect()
     }
 
     fn refresh_tab_badge_cache(&mut self) {
@@ -805,5 +901,29 @@ impl KylverState {
             }
         }
         any_changed
+    }
+}
+
+fn suppress_intermediate_focus_effect(effect: Effect) -> Option<Effect> {
+    match effect {
+        Effect::SetKeyboardFocus { .. } => None,
+        Effect::ConfigureWindow {
+            id,
+            size,
+            activated: true,
+            tiled,
+            fullscreen,
+            maximized,
+            suspended,
+        } => Some(Effect::ConfigureWindow {
+            id,
+            size,
+            activated: false,
+            tiled,
+            fullscreen,
+            maximized,
+            suspended,
+        }),
+        other => Some(other),
     }
 }

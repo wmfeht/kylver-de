@@ -7,7 +7,7 @@ use crate::geometry::WindowId;
 use crate::layout_contract::LayoutEvent;
 use crate::output::WorkspaceKey;
 use crate::overview::{OverviewItemId, OverviewTargetAction};
-use crate::state::{CompositorState, StashSuspendState, WindowState};
+use crate::state::{CompositorState, MAX_MODAL_ANCESTOR_HOPS, StashSuspendState, WindowState};
 
 use super::ctx::ReduceCtx;
 use super::floating::FloatingReconcileOpts;
@@ -75,7 +75,120 @@ pub(crate) fn handle_window_suspend_state_changed(
     }
 }
 
-pub(crate) fn stash_window_internal(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) -> bool {
+fn modal_group_neighbors(state: &CompositorState, cur: WindowId) -> Vec<WindowId> {
+    let mut neighbors = Vec::new();
+    if let Some(&parent) = state.modal_parents.get(&cur) {
+        neighbors.push(parent);
+    }
+    for (&child, &parent) in &state.modal_parents {
+        if parent == cur {
+            neighbors.push(child);
+        }
+    }
+    neighbors
+}
+
+fn collect_modal_stash_group(
+    state: &CompositorState,
+    root: WindowId,
+    want_stashed: bool,
+) -> Vec<WindowId> {
+    let Some(root_key) = state
+        .windows
+        .get(&root)
+        .filter(|w| w.stashed == want_stashed)
+        .map(WindowState::workspace_key)
+    else {
+        return Vec::new();
+    };
+    if state.modal_parents.is_empty() {
+        return vec![root];
+    }
+    let mut group = vec![root];
+    let mut cursor = 0;
+    while cursor < group.len() {
+        let cur = group[cursor];
+        cursor += 1;
+        for next in modal_group_neighbors(state, cur) {
+            let eligible = !group.contains(&next)
+                && state
+                    .windows
+                    .get(&next)
+                    .is_some_and(|w| w.stashed == want_stashed && w.workspace_key() == root_key);
+            if eligible {
+                group.push(next);
+            }
+        }
+    }
+    sort_modal_group_topologically(state, &mut group);
+    group
+}
+
+fn modal_depth_in_group(state: &CompositorState, id: WindowId, group: &[WindowId]) -> usize {
+    let mut depth = 0;
+    let mut cur = id;
+    for _ in 0..group.len() {
+        let Some(&parent) = state.modal_parents.get(&cur) else {
+            break;
+        };
+        if parent == id || !group.contains(&parent) {
+            break;
+        }
+        depth += 1;
+        cur = parent;
+    }
+    depth
+}
+
+fn sort_modal_group_topologically(state: &CompositorState, group: &mut [WindowId]) {
+    if group.len() <= 1 {
+        return;
+    }
+    let snapshot = group.to_vec();
+    group.sort_by_key(|&id| (modal_depth_in_group(state, id, &snapshot), id));
+}
+
+fn order_rank(state: &CompositorState, id: WindowId) -> usize {
+    state.order.iter().position(|&w| w == id).unwrap_or(0)
+}
+
+fn highest_active_modal_child(
+    state: &CompositorState,
+    parent: WindowId,
+    target_key: WorkspaceKey,
+    visited: &[WindowId],
+) -> Option<WindowId> {
+    state
+        .modal_parents
+        .iter()
+        .filter_map(|(&child, &p)| (p == parent && !visited.contains(&child)).then_some(child))
+        .filter(|&child| {
+            state
+                .windows
+                .get(&child)
+                .is_some_and(|w| !w.stashed && w.workspace_key() == target_key)
+        })
+        .max_by_key(|&child| (order_rank(state, child), child))
+}
+
+fn resolve_unstash_focus_target(
+    state: &CompositorState,
+    id: WindowId,
+    target_key: WorkspaceKey,
+) -> WindowId {
+    let mut visited = vec![id];
+    let mut current = id;
+    for _ in 0..MAX_MODAL_ANCESTOR_HOPS {
+        let Some(child) = highest_active_modal_child(state, current, target_key, &visited) else {
+            break;
+        };
+        visited.push(child);
+        current = child;
+    }
+    current
+}
+
+fn stash_single_window(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
     let Some(old_key) = ctx
         .state
         .windows
@@ -83,7 +196,7 @@ pub(crate) fn stash_window_internal(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) -
         .filter(|w| !w.stashed)
         .map(WindowState::workspace_key)
     else {
-        return false;
+        return;
     };
 
     let was_focused = ctx.state.focused == Some(id);
@@ -99,12 +212,23 @@ pub(crate) fn stash_window_internal(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) -
     }
 
     detach_stashed_window_records(ctx.state, id, was_focused);
-
     let _ = layout_apply::dispatch_layout_event_for_key(
         ctx,
         old_key,
         &LayoutEvent::WindowRemoved { id },
     );
+    ctx.effects.push(Effect::EvaluateWindowStashSuspend { id });
+}
+
+pub(crate) fn stash_window_internal(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) -> bool {
+    let group = collect_modal_stash_group(ctx.state, id, false);
+    if group.is_empty() {
+        return false;
+    }
+    let was_focused = ctx.state.focused.is_some_and(|fid| group.contains(&fid));
+    for &wid in &group {
+        stash_single_window(ctx, wid);
+    }
 
     if was_focused && !ctx.state.is_locked() {
         ctx.state.focused = focus::resolve_focus_after_loss(
@@ -114,7 +238,6 @@ pub(crate) fn stash_window_internal(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) -
         );
     }
 
-    ctx.effects.push(Effect::EvaluateWindowStashSuspend { id });
     if ctx.state.overview.active {
         overview::refresh_overview_items(ctx.state, ctx.layout);
     }
@@ -137,15 +260,7 @@ fn detach_stashed_window_records(state: &mut CompositorState, id: WindowId, was_
     }
 }
 
-pub(crate) fn unstash_window_internal(
-    ctx: &mut ReduceCtx<'_, '_>,
-    id: WindowId,
-    target_workspace: u32,
-    focus_window: bool,
-) -> bool {
-    let target_ws = target_workspace.max(1);
-    let target_output = ctx.state.focused_output;
-    let target_key = WorkspaceKey::new(target_output, target_ws);
+fn unstash_single_window(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, target_key: WorkspaceKey) {
     let Some((src_key, app_id, title)) =
         ctx.state.windows.get(&id).filter(|w| w.stashed).map(|w| {
             (
@@ -158,12 +273,8 @@ pub(crate) fn unstash_window_internal(
             )
         })
     else {
-        return false;
+        return;
     };
-
-    if focus_window && !ctx.state.overview.active && ctx.state.active_workspace != target_ws {
-        workspace::switch_workspace_internal(ctx, target_ws);
-    }
 
     ctx.state.stash_order.retain(|w| *w != id);
     ctx.state.return_home_bookmarks.remove(&id);
@@ -171,8 +282,8 @@ pub(crate) fn unstash_window_internal(
         win.stashed = false;
         win.stash_origin_workspace = None;
         win.stash_origin_output = None;
-        win.output = target_output;
-        win.workspace = target_ws;
+        win.output = target_key.output;
+        win.workspace = target_key.index;
         win.stash_suspend_state = StashSuspendState::Active;
     }
 
@@ -186,10 +297,48 @@ pub(crate) fn unstash_window_internal(
     );
 
     ctx.effects.push(Effect::ResumeStashedWindow { id });
+}
 
-    if focus_window && !ctx.state.is_locked() {
-        ctx.state.focused = Some(id);
+fn should_switch_workspace_for_unstash(
+    state: &CompositorState,
+    target_ws: u32,
+    focus_window: bool,
+) -> bool {
+    focus_window && !state.overview.active && state.active_workspace != target_ws
+}
+
+fn apply_unstash_focus(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: WindowId,
+    target_key: WorkspaceKey,
+    focus_window: bool,
+) {
+    if !focus_window || ctx.state.is_locked() {
+        return;
     }
+    ctx.state.focused = Some(resolve_unstash_focus_target(ctx.state, id, target_key));
+}
+
+pub(crate) fn unstash_window_internal(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: WindowId,
+    target_workspace: u32,
+    focus_window: bool,
+) -> bool {
+    let group = collect_modal_stash_group(ctx.state, id, true);
+    if group.is_empty() {
+        return false;
+    }
+    let target_ws = target_workspace.max(1);
+    let target_key = WorkspaceKey::new(ctx.state.focused_output, target_ws);
+
+    if should_switch_workspace_for_unstash(ctx.state, target_ws, focus_window) {
+        workspace::switch_workspace_internal(ctx, target_ws);
+    }
+    for &wid in &group {
+        unstash_single_window(ctx, wid, target_key);
+    }
+    apply_unstash_focus(ctx, id, target_key, focus_window);
     if ctx.state.overview.active {
         overview::refresh_overview_items(ctx.state, ctx.layout);
     }

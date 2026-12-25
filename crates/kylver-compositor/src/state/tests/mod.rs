@@ -67,6 +67,7 @@ mod gestures;
 mod hdr_input;
 mod keyboard;
 mod layout_and_config;
+mod modal_stash;
 mod modals_and_bell;
 mod outputs;
 mod overview;

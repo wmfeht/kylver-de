@@ -618,34 +618,48 @@ pub fn route_ssd_button_press(
     )
 }
 
-/// Routes a pointer button press at logical `(point_x, point_y)` against SSD chrome using an
-/// explicit [`SsdNegotiationPolicy`].
-#[must_use]
-pub fn route_ssd_button_press_with_policy(
+fn modal_redirect_outcome(
     state: &KylverState,
-    point_x: f32,
-    point_y: f32,
-    is_left_button: bool,
+    window_id: WindowId,
+    zone: SsdHitZone,
+) -> Option<SsdPointerOutcome> {
+    let modal_id = state.topmost_modal_descendant(window_id)?;
+    if !state.should_restore_stashed_modal(window_id, modal_id) {
+        return Some(focus_outcome(modal_id, zone));
+    }
+    let target_workspace = state
+        .core
+        .window(modal_id)
+        .map_or_else(|| state.core.active_workspace(), |w| w.workspace);
+    Some(SsdPointerOutcome::HandledAction {
+        window_id: modal_id,
+        zone,
+        action: Some(Action::UnstashWindow {
+            id: modal_id,
+            target_workspace,
+        }),
+        start_move: false,
+        start_resize: None,
+        close_window: false,
+    })
+}
+
+struct SsdButtonHit {
+    window_id: WindowId,
+    zone: SsdHitZone,
+    pointer: (f32, f32),
+}
+
+fn left_button_ssd_outcome(
+    state: &KylverState,
+    hit: SsdButtonHit,
     policy: SsdNegotiationPolicy,
 ) -> SsdPointerOutcome {
-    let Some((window_id, zone)) = hit_test_windows_ssd_with_policy(state, point_x, point_y, policy)
-    else {
-        return SsdPointerOutcome::Miss;
-    };
-
-    if zone == SsdHitZone::ClientArea {
-        return SsdPointerOutcome::ClientArea { window_id };
-    }
-
-    if let Some(modal_id) = state.topmost_modal_descendant(window_id) {
-        return focus_outcome(modal_id, zone);
-    }
-
-    if !is_left_button {
-        return focus_outcome(window_id, zone);
-    }
-
-    let pointer = (point_x, point_y);
+    let SsdButtonHit {
+        window_id,
+        zone,
+        pointer,
+    } = hit;
     let action = match zone {
         SsdHitZone::ClientArea => return SsdPointerOutcome::ClientArea { window_id },
         SsdHitZone::ButtonClose => return button_outcome(window_id, zone, None),
@@ -689,6 +703,37 @@ pub fn route_ssd_button_press_with_policy(
         },
         close_window: false,
     }
+}
+
+/// Routes a pointer button press at logical `(point_x, point_y)` against SSD chrome using an
+/// explicit [`SsdNegotiationPolicy`].
+#[must_use]
+pub fn route_ssd_button_press_with_policy(
+    state: &KylverState,
+    point_x: f32,
+    point_y: f32,
+    is_left_button: bool,
+    policy: SsdNegotiationPolicy,
+) -> SsdPointerOutcome {
+    let Some((window_id, zone)) = hit_test_windows_ssd_with_policy(state, point_x, point_y, policy)
+    else {
+        return SsdPointerOutcome::Miss;
+    };
+    if zone == SsdHitZone::ClientArea {
+        return SsdPointerOutcome::ClientArea { window_id };
+    }
+    if let Some(outcome) = modal_redirect_outcome(state, window_id, zone) {
+        return outcome;
+    }
+    if !is_left_button {
+        return focus_outcome(window_id, zone);
+    }
+    let hit = SsdButtonHit {
+        window_id,
+        zone,
+        pointer: (point_x, point_y),
+    };
+    left_button_ssd_outcome(state, hit, policy)
 }
 
 fn focus_outcome(window_id: WindowId, zone: SsdHitZone) -> SsdPointerOutcome {

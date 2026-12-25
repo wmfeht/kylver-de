@@ -426,29 +426,42 @@ impl KylverState {
             return;
         }
         if let Some(pid) = parent_id
-            && self
-                .core
-                .window(pid)
-                .is_some_and(|w| self.core.is_workspace_key_visible(w.workspace_key()))
+            && self.core.is_window_visible(pid)
         {
-            let target = self.topmost_modal_descendant(pid).unwrap_or(pid);
-            self.dispatch(Action::FocusWindow { id: target });
+            let action = match self.topmost_modal_descendant(pid) {
+                Some(modal_id) => self.modal_redirect_action(pid, modal_id),
+                None => Action::FocusWindow { id: pid },
+            };
+            self.dispatch(action);
         }
+    }
+
+    fn restore_stashed_modal_on_parent_activation(
+        &mut self,
+        modal_id: WindowId,
+        serial: Serial,
+    ) -> bool {
+        if !self.core.is_window_stashed(modal_id) {
+            return false;
+        }
+        let unstash = self.unstash_action_for_modal(modal_id);
+        self.dispatch(unstash);
+        self.record_visual_bell_pulse(Instant::now());
+        self.sync_keyboard_focus_to_focused_window(serial);
+        self.needs_redraw = true;
+        true
     }
 
     pub(super) fn redirect_focus_to_modal(&mut self, modal_id: WindowId, serial: Serial) {
         if self.core.is_locked() {
             return;
         }
+        if self.restore_stashed_modal_on_parent_activation(modal_id, serial) {
+            return;
+        }
         self.dispatch(Action::FocusWindow { id: modal_id });
         self.record_visual_bell_pulse(Instant::now());
-        let expected = self.focused_window_target();
-        if self.shell.exclusive_keyboard_surface().is_none()
-            && self.keyboard.current_focus() != expected
-        {
-            let keyboard = self.keyboard.clone();
-            keyboard.set_focus(self, expected, serial);
-        }
+        self.sync_keyboard_focus_to_focused_window(serial);
         self.needs_redraw = true;
     }
 }
