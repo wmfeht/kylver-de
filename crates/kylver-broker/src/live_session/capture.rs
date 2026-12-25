@@ -101,9 +101,11 @@ pub struct AnnotateInput<'a> {
     pub size: [u32; 2],
     pub origin_logical: [f64; 2],
     pub scale_120: u32,
+    pub transform: u8,
     pub crop_offset_px: [u32; 2],
     pub annotation: Option<&'a Annotation>,
     pub controls: &'a [BoundControl],
+    pub control_refs: &'a [String],
 }
 
 pub fn maybe_annotate(input: AnnotateInput<'_>) -> Result<AnnotateOutcome, ErrorCode> {
@@ -125,12 +127,7 @@ pub fn maybe_annotate(input: AnnotateInput<'_>) -> Result<AnnotateOutcome, Error
     let marks = annotated
         .marks
         .into_iter()
-        .map(|mark| StoredMark {
-            mark: mark.mark,
-            bounds_px: mark.bounds_px,
-            role: mark.role,
-            name: mark.name,
-        })
+        .map(|mark| to_stored_mark(mark, input.controls, input.control_refs))
         .collect();
     Ok(AnnotateOutcome {
         png: annotated.png,
@@ -140,15 +137,51 @@ pub fn maybe_annotate(input: AnnotateInput<'_>) -> Result<AnnotateOutcome, Error
     })
 }
 
+fn to_stored_mark(
+    mark: crate::capture::annotate::EmittedMark,
+    controls: &[BoundControl],
+    control_refs: &[String],
+) -> StoredMark {
+    let idx = mark.candidate_id.saturating_sub(1) as usize;
+    let bounds_logical = controls.get(idx).map_or([0.0; 4], |c| c.bounds_logical);
+    let control_ref = control_refs
+        .get(idx)
+        .cloned()
+        .or_else(|| controls.get(idx).map(|c| c.object_path.clone()))
+        .unwrap_or_default();
+    StoredMark {
+        mark: mark.mark,
+        control_ref,
+        bounds_px: mark.bounds_px,
+        tag_bounds_px: mark.tag_bounds_px,
+        bounds_logical,
+        role: mark.role,
+        name: mark.name,
+        name_status: mark.name_status,
+    }
+}
+
+fn unrotated_logical_size(displayed: [u32; 2], scale_120: u32, transform: u8) -> [u32; 2] {
+    let (unrot_w, unrot_h) = match transform {
+        1 | 3 => (displayed[1], displayed[0]),
+        _ => (displayed[0], displayed[1]),
+    };
+    let scale = u64::from(scale_120);
+    let to_logical = |px: u32| ((u64::from(px) * 120 + scale / 2) / scale).max(1) as u32;
+    [to_logical(unrot_w), to_logical(unrot_h)]
+}
+
 fn build_captured_frame(input: &AnnotateInput<'_>) -> Result<CapturedFrame, ErrorCode> {
     let frame = decode_png(&input.png_bytes)?;
     let scale_120 = input.scale_120.max(1);
+    let transform = if input.transform <= 3 {
+        input.transform
+    } else {
+        0
+    };
     let full_w = frame.width().saturating_add(input.crop_offset_px[0]);
     let full_h = frame.height().saturating_add(input.crop_offset_px[1]);
-    let logical_w =
-        ((u64::from(full_w) * 120 + u64::from(scale_120) / 2) / u64::from(scale_120)).max(1) as u32;
-    let logical_h =
-        ((u64::from(full_h) * 120 + u64::from(scale_120) / 2) / u64::from(scale_120)).max(1) as u32;
+    let size_logical = unrotated_logical_size([full_w, full_h], scale_120, transform);
     Ok(CapturedFrame {
         capture_id: input.capture_id.to_owned(),
         surface: String::new(),
@@ -162,9 +195,9 @@ fn build_captured_frame(input: &AnnotateInput<'_>) -> Result<CapturedFrame, Erro
         },
         geometry: SurfaceGeometry {
             origin_logical: [0.0, 0.0],
-            size_logical: [logical_w, logical_h],
+            size_logical,
             scale_120,
-            transform: 0,
+            transform,
         },
         surface_origin_px: [0, 0],
         crop_offset_px: input.crop_offset_px,

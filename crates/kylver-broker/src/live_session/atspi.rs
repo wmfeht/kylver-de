@@ -75,17 +75,17 @@ async fn probe_async(session_address: Address) -> Option<AtSpiSnapshot> {
     let atspi = connect_atspi_bus(session_address).await?;
     let dbus = zbus::fdo::DBusProxy::new(&atspi).await.ok()?;
     let registry_name = REGISTRY_NAME.try_into().ok()?;
-    let registry_reachable = dbus.name_has_owner(registry_name).await.unwrap_or(false);
-    if !registry_reachable {
+    let Ok(registry_owner) = dbus.get_name_owner(registry_name).await else {
         return Some(AtSpiSnapshot {
             bus_reachable: true,
             registry_reachable: false,
             windows: Vec::new(),
         });
-    }
+    };
     let walker = Walker {
         atspi: &atspi,
         dbus: &dbus,
+        registry_owner: registry_owner.as_str(),
         deadline,
     };
     Some(AtSpiSnapshot {
@@ -97,7 +97,15 @@ async fn probe_async(session_address: Address) -> Option<AtSpiSnapshot> {
 
 async fn connect_atspi_bus(session_address: Address) -> Option<Connection> {
     let session = connect(session_address).await?;
-    let bus = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
+    let bus = zbus::proxy::Builder::<Proxy>::new(&session)
+        .destination("org.a11y.Bus")
+        .ok()?
+        .path("/org/a11y/bus")
+        .ok()?
+        .interface("org.a11y.Bus")
+        .ok()?
+        .cache_properties(CacheProperties::No)
+        .build()
         .await
         .ok()?;
     let address: String = bus
@@ -137,6 +145,10 @@ struct Traversal {
     has_cycle: bool,
 }
 
+fn is_unique_bus_name(name: &str) -> bool {
+    name.starts_with(':') && !is_blank(name)
+}
+
 impl Traversal {
     fn new(root: &NodeTarget<'_>) -> Self {
         let mut visited = HashSet::new();
@@ -151,7 +163,7 @@ impl Traversal {
     fn enqueue(&mut self, children: Vec<NodeRef>, next_depth: usize) {
         for (child_bus, child_path) in children {
             let path_str = child_path.as_str().to_owned();
-            if is_blank(&child_bus) || is_blank(&path_str) {
+            if !is_unique_bus_name(&child_bus) || is_blank(&path_str) {
                 continue;
             }
             let key = (child_bus, path_str);
@@ -171,13 +183,14 @@ impl Traversal {
 struct Walker<'a> {
     atspi: &'a Connection,
     dbus: &'a zbus::fdo::DBusProxy<'a>,
+    registry_owner: &'a str,
     deadline: Instant,
 }
 
 impl<'a> Walker<'a> {
     async fn walk_desktop(&self) -> Vec<AtSpiWindow> {
         let root = NodeTarget {
-            bus_name: REGISTRY_NAME,
+            bus_name: self.registry_owner,
             object_path: ROOT_PATH,
         };
         let Some(apps) = self.get_children(&root).await else {
@@ -187,6 +200,9 @@ impl<'a> Walker<'a> {
         for (bus_name, root_path) in apps.into_iter().take(MAX_APPS) {
             if step_budget(self.deadline).is_none() {
                 break;
+            }
+            if !is_unique_bus_name(&bus_name) {
+                continue;
             }
             let target = NodeTarget {
                 bus_name: &bus_name,
@@ -215,6 +231,9 @@ impl<'a> Walker<'a> {
         for (win_bus, win_path) in children.into_iter().take(MAX_WINDOWS_PER_APP) {
             if step_budget(self.deadline).is_none() {
                 break;
+            }
+            if !is_unique_bus_name(&win_bus) {
+                continue;
             }
             let identity = WindowIdentity {
                 target: NodeTarget {
@@ -387,10 +406,13 @@ impl<'a> Walker<'a> {
     {
         let budget = step_budget(self.deadline)?;
         let proxy = build_proxy(self.atspi, target, call.interface).await?;
-        timeout(budget, proxy.call(call.method, body))
-            .await
-            .ok()?
-            .ok()
+        timeout(
+            budget,
+            proxy.call_with_flags(call.method, MethodFlags::NoAutoStart.into(), body),
+        )
+        .await
+        .ok()?
+        .ok()?
     }
 }
 

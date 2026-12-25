@@ -6,14 +6,17 @@ use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use kylver_broker::capture::RgbaFrame;
+use kylver_broker::live_session::atspi::is_password_role;
 use kylver_protocol::ipc::broker::live::{
-    LIVE_FRAME_BYTES, LIVE_MAX_CAPTURE_BYTES, LiveDesktopSnapshot, LiveEvent, LiveOutputInfo,
-    LiveRequest, LiveWindowInfo, create_sealed_memfd, receive_live_frame, send_live_event_with_fd,
+    LIVE_FRAME_BYTES, LIVE_MAX_CAPTURE_BYTES, LiveActionResult, LiveDesktopSnapshot, LiveEvent,
+    LiveOutputInfo, LiveRequest, LiveWindowInfo, create_sealed_memfd, receive_live_frame,
+    send_live_event_with_fd,
 };
 use zbus::{Address, Connection, connection::Builder, zvariant::OwnedObjectPath};
 
@@ -33,13 +36,25 @@ const VIS_SHOW: u32 = STATE_VISIBLE | STATE_SHOWING;
 
 type Extents = (i32, i32, i32, i32);
 
+const CYCLE_NODE_PATH: &str = "/org/example/node/cycle";
+
+#[derive(Default)]
+pub struct AtSpiMetrics {
+    pub password_name_reads: AtomicUsize,
+    pub get_address_calls: AtomicUsize,
+}
+
 struct MockA11yBus {
     address: String,
+    metrics: Arc<AtSpiMetrics>,
 }
 
 #[zbus::interface(name = "org.a11y.Bus")]
 impl MockA11yBus {
     fn get_address(&self) -> String {
+        self.metrics
+            .get_address_calls
+            .fetch_add(1, Ordering::SeqCst);
         self.address.clone()
     }
 }
@@ -97,6 +112,7 @@ impl MockNodeSpec {
 struct MockAccessible {
     bus_name: String,
     spec: MockNodeSpec,
+    metrics: Arc<AtSpiMetrics>,
 }
 
 #[zbus::interface(name = "org.a11y.atspi.Accessible")]
@@ -124,6 +140,11 @@ impl MockAccessible {
 
     #[zbus(property)]
     fn name(&self) -> &str {
+        if is_password_role(self.spec.role) {
+            self.metrics
+                .password_name_reads
+                .fetch_add(1, Ordering::SeqCst);
+        }
         self.spec.name
     }
 }
@@ -145,6 +166,7 @@ impl MockComponent {
 
 pub struct AtSpiHarness {
     pub session_bus: PrivateBus,
+    pub metrics: Arc<AtSpiMetrics>,
     a11y_daemon: Child,
     _dir: tempfile::TempDir,
     _session_a11y: Connection,
@@ -162,12 +184,21 @@ impl Drop for AtSpiHarness {
 
 impl AtSpiHarness {
     pub fn start() -> Self {
+        Self::start_with_nodes(demo_nodes())
+    }
+
+    pub fn start_cyclic() -> Self {
+        Self::start_with_nodes(cyclic_nodes())
+    }
+
+    fn start_with_nodes(nodes: Vec<(&'static str, MockNodeSpec)>) -> Self {
         let state = Arc::new(Mutex::new(AudioState {
             allow: true,
             ticket: "tok-atspi-1".into(),
             device_id: "alsa_output.atspi".into(),
             ..Default::default()
         }));
+        let metrics = Arc::new(AtSpiMetrics::default());
         let session_bus = PrivateBus::start(state);
         let dir = tempfile::tempdir().expect("a11y dir");
         let (a11y_daemon, a11y_addr) = spawn_dbus_daemon(&dir, "a11y-bus");
@@ -176,10 +207,15 @@ impl AtSpiHarness {
             .enable_all()
             .build()
             .expect("rt");
-        let (session_a11y, app, registry) =
-            rt.block_on(start_servers(&session_bus.address, &a11y_addr));
+        let (session_a11y, app, registry) = rt.block_on(start_servers(
+            &session_bus.address,
+            &a11y_addr,
+            nodes,
+            metrics.clone(),
+        ));
         Self {
             session_bus,
+            metrics,
             a11y_daemon,
             _dir: dir,
             _session_a11y: session_a11y,
@@ -193,6 +229,8 @@ impl AtSpiHarness {
 async fn start_servers(
     session_addr: &Address,
     a11y_addr: &Address,
+    nodes: Vec<(&'static str, MockNodeSpec)>,
+    metrics: Arc<AtSpiMetrics>,
 ) -> (Connection, Connection, Connection) {
     let session_a11y = Builder::address(session_addr.clone())
         .expect("session builder")
@@ -200,6 +238,7 @@ async fn start_servers(
             "/org/a11y/bus",
             MockA11yBus {
                 address: a11y_addr.to_string(),
+                metrics: metrics.clone(),
             },
         )
         .expect("serve bus")
@@ -208,7 +247,7 @@ async fn start_servers(
         .build()
         .await
         .expect("session a11y conn");
-    let app = serve_mock_app(a11y_addr).await;
+    let app = serve_mock_app(a11y_addr, nodes, metrics).await;
     let app_bus_name = app.unique_name().expect("app unique").to_string();
     let registry = Builder::address(a11y_addr.clone())
         .expect("registry builder")
@@ -307,7 +346,39 @@ fn demo_nodes() -> Vec<(&'static str, MockNodeSpec)> {
     ]
 }
 
-async fn serve_mock_app(a11y_addr: &Address) -> Connection {
+fn cyclic_nodes() -> Vec<(&'static str, MockNodeSpec)> {
+    vec![
+        (
+            ROOT_PATH,
+            MockNodeSpec::leaf(
+                "application",
+                "org.example.AtSpiCycle",
+                ((0, 0, 0, 0), (0, 0, 0, 0)),
+            )
+            .with_children(vec![FRAME_PATH]),
+        ),
+        (
+            FRAME_PATH,
+            MockNodeSpec::leaf(
+                "frame",
+                "Cycle Window",
+                ((0, 0, 400, 300), (100, 100, 400, 300)),
+            )
+            .with_children(vec![CYCLE_NODE_PATH]),
+        ),
+        (
+            CYCLE_NODE_PATH,
+            MockNodeSpec::leaf("panel", "Loop", ((0, 0, 100, 100), (100, 100, 100, 100)))
+                .with_children(vec![FRAME_PATH]),
+        ),
+    ]
+}
+
+async fn serve_mock_app(
+    a11y_addr: &Address,
+    nodes: Vec<(&'static str, MockNodeSpec)>,
+    metrics: Arc<AtSpiMetrics>,
+) -> Connection {
     let conn = Builder::address(a11y_addr.clone())
         .expect("app builder")
         .build()
@@ -315,13 +386,14 @@ async fn serve_mock_app(a11y_addr: &Address) -> Connection {
         .expect("app conn");
     let bus_name = conn.unique_name().expect("unique name").to_string();
     let server = conn.object_server();
-    for (path, spec) in demo_nodes() {
+    for (path, spec) in nodes {
         let comp = MockComponent {
             extents: spec.extents,
         };
         let acc = MockAccessible {
             bus_name: bus_name.clone(),
             spec,
+            metrics: metrics.clone(),
         };
         server.at(path, acc).await.expect("serve accessible");
         server.at(path, comp).await.expect("serve component");
@@ -329,9 +401,22 @@ async fn serve_mock_app(a11y_addr: &Address) -> Connection {
     conn
 }
 
-pub fn spawn_matching_compositor(path: PathBuf, pid: u32) -> thread::JoinHandle<()> {
+pub struct CompositorHandle {
+    pub last_events: Arc<Mutex<Vec<kylver_protocol::ipc::broker::live::LiveInputEvent>>>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl CompositorHandle {
+    pub fn join(self) {
+        let _ = self.thread.join();
+    }
+}
+
+pub fn spawn_matching_compositor(path: PathBuf, pid: u32) -> CompositorHandle {
     let listener = UnixListener::bind(&path).expect("bind compositor");
-    thread::spawn(move || {
+    let last_events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = last_events.clone();
+    let thread = thread::spawn(move || {
         let Ok((mut stream, _)) = listener.accept() else {
             return;
         };
@@ -346,32 +431,69 @@ pub fn spawn_matching_compositor(path: PathBuf, pid: u32) -> thread::JoinHandle<
                 output_count: 1,
             },
         );
-        let png = RgbaFrame::from_pixel(400, 300, [40, 80, 120, 255])
-            .expect("frame")
-            .encode_png()
-            .expect("png");
-        serve_requests(&mut stream, pid, &png);
-    })
+        serve_requests(&mut stream, pid, &recorded);
+    });
+    CompositorHandle {
+        last_events,
+        thread,
+    }
 }
 
-fn serve_requests(stream: &mut UnixStream, pid: u32, png: &[u8]) {
+fn serve_requests(
+    stream: &mut UnixStream,
+    pid: u32,
+    recorded: &Mutex<Vec<kylver_protocol::ipc::broker::live::LiveInputEvent>>,
+) {
     while let Some(req) = read_live_request(stream) {
         match req {
             LiveRequest::DesktopSnapshot { .. } => {
                 write_event(stream, &LiveEvent::Snapshot(matching_snapshot(pid)));
             }
-            LiveRequest::CaptureWindow { .. } => send_png_capture(stream, png),
+            LiveRequest::CaptureWindow { region_px, .. } => send_png_capture(stream, region_px),
+            LiveRequest::InputPerform {
+                window_id, events, ..
+            } => {
+                let count = events.len();
+                *recorded.lock().expect("events") = events;
+                write_event(
+                    stream,
+                    &LiveEvent::ActionResult(sample_input_result(window_id, count)),
+                );
+            }
             LiveRequest::RevokeSession { .. } | LiveRequest::ActivateSession { .. } => return,
             _ => {}
         }
     }
 }
 
-fn send_png_capture(stream: &mut UnixStream, png: &[u8]) {
-    let fd = create_sealed_memfd("kylver-atspi-cap", png, LIVE_MAX_CAPTURE_BYTES).expect("memfd");
+fn sample_input_result(window_id: u64, delivered_events: usize) -> LiveActionResult {
+    LiveActionResult {
+        ok: true,
+        structural_revision: 5,
+        window_id: Some(window_id),
+        workspace: Some(1),
+        output_id: Some(1),
+        floating: Some(false),
+        stashed: Some(false),
+        close_requested: false,
+        layout: Some("dwindle".into()),
+        overview_active: None,
+        overview_filter: None,
+        overview_selected: None,
+        delivered_events,
+    }
+}
+
+fn send_png_capture(stream: &mut UnixStream, region_px: Option<[u32; 4]>) {
+    let (width, height) = region_px.map_or((400, 300), |[_, _, w, h]| (w, h));
+    let png = RgbaFrame::from_pixel(width, height, [40, 80, 120, 255])
+        .expect("frame")
+        .encode_png()
+        .expect("png");
+    let fd = create_sealed_memfd("kylver-atspi-cap", &png, LIVE_MAX_CAPTURE_BYTES).expect("memfd");
     let event = LiveEvent::CaptureReady {
-        width: 400,
-        height: 300,
+        width,
+        height,
         byte_len: png.len() as u64,
         frame_seq: 11,
         structural_revision: 5,

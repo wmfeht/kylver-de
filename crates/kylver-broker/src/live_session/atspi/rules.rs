@@ -52,6 +52,7 @@ impl<'a> NodeRole<'a> {
                 | "tab"
                 | "entry"
                 | "text"
+                | "password"
                 | "password text"
                 | "password-text"
                 | "link"

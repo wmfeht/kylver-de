@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 const MAX_CAPTURES: usize = 16;
 const MAX_CAPTURE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
+use kylver_protocol::automation::NameStatus;
 use kylver_protocol::ipc::broker::live::{LiveDesktopSnapshot, LiveOutputInfo, LiveWindowInfo};
 
 use crate::binding::{AtSpiSnapshot, BoundControl};
@@ -30,9 +31,13 @@ pub struct BoundControlEntry {
 #[derive(Clone, Debug)]
 pub struct StoredMark {
     pub mark: NonZeroU32,
+    pub control_ref: String,
     pub bounds_px: Rect,
+    pub tag_bounds_px: Option<Rect>,
+    pub bounds_logical: [f64; 4],
     pub role: String,
     pub name: Option<String>,
+    pub name_status: NameStatus,
 }
 
 #[derive(Clone, Debug)]

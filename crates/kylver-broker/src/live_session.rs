@@ -2,6 +2,7 @@
 
 pub mod atspi;
 pub mod capture;
+mod format;
 pub mod refs;
 pub mod translate;
 pub mod types;
@@ -9,12 +10,8 @@ pub mod types;
 pub use types::{LiveEndpoints, LiveError, LiveMuteResult, LiveOpenRequest};
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::Read;
 use std::num::NonZeroU32;
-use std::num::NonZeroU64;
 use std::os::fd::AsFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -37,6 +34,11 @@ use crate::live_client::{
 };
 
 use self::capture::{AnnotateInput, crop_png, maybe_annotate};
+use self::format::{
+    CaptureDelivery, attach_image_descriptor, authorize_capture, build_capture_meta,
+    control_matches_selector, create_private_export_dir, empty_binding_json, format_bound_controls,
+    generate_grant_token, mark_center_logical, unavailable_window_json,
+};
 use self::refs::{LiveRefs, StoredCapture};
 use self::translate::{
     action_result_to_json, snapshot_to_json, translate_desktop_action, translate_input_events,
@@ -191,10 +193,10 @@ impl LiveSession {
     }
 
     pub fn doctor_windows(&mut self) -> (Vec<GrantedWindow>, AtSpiSnapshot) {
-        let atspi = atspi::probe_atspi_snapshot_at(&self.dbus_address);
         if !self.has_capability("inspect") || self.check_alive().is_err() {
-            return (Vec::new(), atspi);
+            return (Vec::new(), AtSpiSnapshot::unavailable());
         }
+        let atspi = atspi::probe_atspi_snapshot_at(&self.dbus_address);
         let Ok(snapshot) = self.fetch_snapshot() else {
             return (Vec::new(), atspi);
         };
@@ -289,36 +291,46 @@ impl LiveSession {
             .as_deref()
             .or(req.surface.as_deref())
             .map(str::to_owned);
+        if req.annotate.is_some() {
+            self.fetch_snapshot()?;
+        }
         let window_id = self.resolve_window_id_or_focused(target_token.as_deref())?;
         let payload = self
             .compositor
             .capture_window(window_id, req.region_px, self.deadline)
             .map_err(|err| self.map_client_err(err))?;
         let capture_id = self.refs.alloc_capture_id();
-        let (origin_logical, scale_120) = self.capture_geometry(window_id);
-        let controls = if req.annotate.is_some() {
+        let (win_origin_logical, scale_120, transform) = self.capture_geometry(window_id);
+        let (controls, control_refs) = if req.annotate.is_some() {
             self.refresh_bound_controls_for(window_id)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let crop_offset_px = req.region_px.map_or([0, 0], |[x, y, _, _]| [x, y]);
+        let factor = 120.0 / f64::from(scale_120.max(1));
+        let capture_origin_logical = [
+            win_origin_logical[0] + f64::from(crop_offset_px[0]) * factor,
+            win_origin_logical[1] + f64::from(crop_offset_px[1]) * factor,
+        ];
         let annotated = maybe_annotate(AnnotateInput {
             capture_id: &capture_id,
             frame_seq: payload.frame_seq,
             structural_revision: payload.structural_revision,
             png_bytes: payload.png,
             size: [payload.width, payload.height],
-            origin_logical,
+            origin_logical: win_origin_logical,
             scale_120,
+            transform,
             crop_offset_px,
             annotation: req.annotate.as_ref(),
             controls: &controls,
+            control_refs: &control_refs,
         })?;
         self.store_and_deliver(
             CaptureDelivery {
                 capture_id,
                 window_id,
-                origin_logical,
+                origin_logical: capture_origin_logical,
                 scale_120,
                 width: annotated.width,
                 height: annotated.height,
@@ -355,9 +367,11 @@ impl LiveSession {
             size: [width, height],
             origin_logical: [0.0, 0.0],
             scale_120: 120,
+            transform: 0,
             crop_offset_px: [0, 0],
             annotation: req.annotate.as_ref(),
             controls: &[],
+            control_refs: &[],
         })?;
         self.store_and_deliver(
             CaptureDelivery {
@@ -634,6 +648,7 @@ impl LiveSession {
         max_items: Option<usize>,
     ) -> Result<Value, LiveError> {
         self.require_cap("inspect")?;
+        self.fetch_snapshot()?;
         let window = self
             .refs
             .resolve_window(token)
@@ -642,6 +657,7 @@ impl LiveSession {
         let atspi = atspi::probe_atspi_snapshot_at(&self.dbus_address);
         self.refs.store_atspi(atspi.clone());
         let Some(pid) = NonZeroU32::new(window.info.pid) else {
+            self.refs.bind_controls(window.info.id, &[]);
             return Ok(unavailable_window_json(
                 token,
                 &window.info.app_id,
@@ -661,6 +677,7 @@ impl LiveSession {
             .into_iter()
             .next()
         else {
+            self.refs.bind_controls(window.info.id, &[]);
             return Ok(unavailable_window_json(
                 token,
                 &window.info.app_id,
@@ -668,10 +685,12 @@ impl LiveSession {
             ));
         };
         if binding.controls.is_empty() {
-            return Ok(unavailable_window_json(
+            self.refs.bind_controls(window.info.id, &[]);
+            return Ok(empty_binding_json(
                 token,
                 &window.info.app_id,
                 &window.info.title,
+                &binding,
             ));
         }
         let limit = max_items.unwrap_or(128).min(128);
@@ -851,10 +870,15 @@ impl LiveSession {
             .ok_or(LiveError::Code(ErrorCode::NotFound))
     }
 
-    fn refresh_bound_controls_for(&mut self, window_id: u64) -> Vec<binding::BoundControl> {
+    fn refresh_bound_controls_for(
+        &mut self,
+        window_id: u64,
+    ) -> (Vec<binding::BoundControl>, Vec<String>) {
         let atspi = atspi::probe_atspi_snapshot_at(&self.dbus_address);
         self.refs.store_atspi(atspi);
-        self.bound_controls_for(window_id)
+        let controls = self.bound_controls_for(window_id);
+        let control_refs = self.refs.bind_controls(window_id, &controls);
+        (controls, control_refs)
     }
 
     fn bound_controls_for(&self, window_id: u64) -> Vec<binding::BoundControl> {
@@ -926,24 +950,25 @@ impl LiveSession {
         Ok(delivered)
     }
 
-    fn capture_geometry(&self, window_id: u64) -> ([f64; 2], u32) {
+    fn capture_geometry(&self, window_id: u64) -> ([f64; 2], u32, u8) {
         let Some(snapshot) = self.refs.last_snapshot() else {
-            return ([0.0, 0.0], 120);
+            return ([0.0, 0.0], 120, 0);
         };
         let Some(window) = snapshot.windows.iter().find(|w| w.id == window_id) else {
-            return ([0.0, 0.0], 120);
+            return ([0.0, 0.0], 120, 0);
         };
-        let scale_120 = snapshot
+        let (scale_120, transform) = snapshot
             .outputs
             .iter()
             .find(|o| o.id == window.output_id)
-            .map_or(120, |o| o.scale_120.max(1));
+            .map_or((120, 0), |o| (o.scale_120.max(1), o.transform));
         (
             [
                 f64::from(window.bounds_logical[0]),
                 f64::from(window.bounds_logical[1]),
             ],
             scale_120,
+            transform,
         )
     }
 
@@ -961,140 +986,4 @@ impl LiveSession {
         }
         LiveError::from_client(err)
     }
-}
-
-struct CaptureDelivery {
-    capture_id: String,
-    window_id: u64,
-    origin_logical: [f64; 2],
-    scale_120: u32,
-    width: u32,
-    height: u32,
-    frame_seq: u64,
-    structural_revision: u64,
-    png: Vec<u8>,
-    marks: Vec<refs::StoredMark>,
-    mode: Delivery,
-    extra: Value,
-}
-
-fn generate_grant_token() -> Option<NonZeroU64> {
-    let mut bytes = [0u8; 8];
-    File::open("/dev/urandom")
-        .and_then(|mut urandom| urandom.read_exact(&mut bytes))
-        .ok()?;
-    let raw = u64::from_ne_bytes(bytes);
-    NonZeroU64::new(raw.max(1))
-}
-
-fn mark_center_logical(capture: &StoredCapture, bounds_px: [u32; 4]) -> [f64; 2] {
-    let [x, y, w, h] = bounds_px;
-    let cx_px = f64::from(x) + f64::from(w) / 2.0;
-    let cy_px = f64::from(y) + f64::from(h) / 2.0;
-    let factor = 120.0 / f64::from(capture.scale_120.max(1));
-    [
-        capture.origin_logical[0] + cx_px * factor,
-        capture.origin_logical[1] + cy_px * factor,
-    ]
-}
-
-fn unavailable_window_json(token: &str, app_id: &str, title: &str) -> Value {
-    json!({
-        "ref": token,
-        "app_id": app_id,
-        "title": title,
-        "status": "unavailable",
-        "coverage": "unreachable",
-        "controls": [],
-    })
-}
-
-fn format_bound_controls(refs: &LiveRefs, control_refs: Vec<String>, limit: usize) -> Vec<Value> {
-    control_refs
-        .into_iter()
-        .take(limit)
-        .filter_map(|cref| {
-            let entry = refs.resolve_control(&cref)?;
-            let mut value = json!({
-                "ref": cref,
-                "role": entry.role,
-                "bounds_logical": entry.bounds_logical,
-            });
-            if let Some(name) = &entry.name {
-                value["name"] = json!(name);
-            }
-            Some(value)
-        })
-        .collect()
-}
-
-fn control_matches_selector(item: &Value, wanted_role: &str, wanted_name: &str) -> bool {
-    let role_ok = item["role"]
-        .as_str()
-        .is_some_and(|r| r.to_ascii_lowercase() == wanted_role);
-    let name_ok = item["name"]
-        .as_str()
-        .is_some_and(|n| n.to_ascii_lowercase().contains(wanted_name));
-    role_ok && name_ok
-}
-
-fn authorize_capture(revoked: bool, deadline: Instant, has_capture: bool) -> Result<(), ErrorCode> {
-    if revoked || Instant::now() >= deadline {
-        return Err(ErrorCode::Revoked);
-    }
-    if has_capture {
-        Ok(())
-    } else {
-        Err(ErrorCode::Denied)
-    }
-}
-
-fn build_capture_meta(delivery: &CaptureDelivery) -> Value {
-    let mut value = json!({
-        "capture": delivery.capture_id,
-        "width": delivery.width,
-        "height": delivery.height,
-        "frame_seq": delivery.frame_seq,
-        "structural_revision": delivery.structural_revision,
-    });
-    if !delivery.marks.is_empty() {
-        let marks: Vec<Value> = delivery
-            .marks
-            .iter()
-            .map(|m| {
-                json!({
-                    "mark": m.mark.get(),
-                    "role": m.role,
-                    "name": m.name,
-                    "bounds_px": m.bounds_px,
-                })
-            })
-            .collect();
-        value["control_map"] = json!({
-            "capture": delivery.capture_id,
-            "marks": marks,
-        });
-    }
-    if let (Some(dst), Some(src)) = (value.as_object_mut(), delivery.extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
-    value
-}
-
-fn attach_image_descriptor(
-    mut value: Value,
-    image: kylver_protocol::automation::ImageDescriptor,
-) -> Value {
-    value["image"] = json!(image);
-    value
-}
-
-fn create_private_export_dir() -> Option<tempfile::TempDir> {
-    tempfile::Builder::new()
-        .prefix("kylver-exports-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .ok()
 }
