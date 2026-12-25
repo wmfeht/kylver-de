@@ -36,6 +36,7 @@ struct DispatchContext {
     prev_focus: Option<WindowId>,
     focus_cycle_action: Option<Action>,
     was_overview: bool,
+    is_explicit_overview_hover: bool,
     skip_tab_badge_refresh: bool,
     should_broadcast: bool,
     post_sync_size_hints: bool,
@@ -419,6 +420,10 @@ impl KylverState {
             prev_focus: snap.prev_focus,
             focus_cycle_action: snap.focus_cycle_action,
             was_overview: snap.was_overview,
+            is_explicit_overview_hover: matches!(
+                action,
+                Action::OverviewHoverItem(_) | Action::OverviewHoverWindow(_)
+            ),
             skip_tab_badge_refresh: action_skips_tab_badge_refresh(action),
             should_broadcast: action_should_broadcast(action),
             post_sync_size_hints: action_needs_post_size_hints_sync(action),
@@ -617,6 +622,12 @@ impl KylverState {
         }
     }
 
+    fn refresh_overview_hover_after_dispatch(&mut self, ctx: &DispatchContext) {
+        if !ctx.is_explicit_overview_hover {
+            self.refresh_overview_hover_from_pointer();
+        }
+    }
+
     fn finalize_dispatch_overview_and_sync(&mut self, ctx: &DispatchContext) {
         let now_overview = self.core.is_overview_active();
         if ctx.was_overview != now_overview {
@@ -640,6 +651,7 @@ impl KylverState {
         let _ = self
             .reconciler
             .reconcile_with_animations(&self.core, 0.0, animations_enabled);
+        self.refresh_overview_hover_after_dispatch(ctx);
         self.sync_x11_geometries();
         self.sync_pointer_focus_if_changed(self.elapsed_ms());
         if ctx.should_broadcast {

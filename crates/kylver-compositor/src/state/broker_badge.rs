@@ -88,6 +88,7 @@ impl KylverState {
         if self.broker_activity != active {
             self.broker_activity = active;
             self.invalidate_broker_badge();
+            self.refresh_overview_hover_from_pointer();
         }
     }
 
@@ -95,6 +96,7 @@ impl KylverState {
         if self.broker_badge.occluded != hidden {
             self.broker_badge.occluded = hidden;
             self.invalidate_broker_badge();
+            self.refresh_overview_hover_from_pointer();
         }
     }
 

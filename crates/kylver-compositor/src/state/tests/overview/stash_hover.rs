@@ -10,12 +10,12 @@ use kylver_protocol::wayland::client::{
 };
 use wayland_client::{
     Connection, EventQueue,
-    protocol::{wl_compositor, wl_registry, wl_surface},
+    protocol::{wl_compositor, wl_region, wl_registry, wl_surface},
 };
 
 #[derive(Default)]
-struct BarPanelClient {
-    compositor: Option<wl_compositor::WlCompositor>,
+pub(super) struct BarPanelClient {
+    pub(super) compositor: Option<wl_compositor::WlCompositor>,
     shell_mgr: Option<ClientShellMgr>,
 }
 
@@ -36,19 +36,20 @@ dispatch_event!(BarPanelClient, wl_registry::WlRegistry, |c, reg, ev, qh| {
     }
 });
 wayland_client::delegate_noop!(BarPanelClient: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(BarPanelClient: ignore wl_region::WlRegion);
 wayland_client::delegate_noop!(BarPanelClient: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(BarPanelClient: ignore ClientShellMgr);
 wayland_client::delegate_noop!(BarPanelClient: ignore ClientPanel);
 
-struct MountedBar {
-    conn: Connection,
-    queue: EventQueue<BarPanelClient>,
-    data: BarPanelClient,
-    _panel: Option<(wl_surface::WlSurface, ClientPanel)>,
+pub(super) struct MountedBar {
+    pub(super) conn: Connection,
+    pub(super) queue: EventQueue<BarPanelClient>,
+    pub(super) data: BarPanelClient,
+    pub(super) _panel: Option<(wl_surface::WlSurface, ClientPanel)>,
 }
 
 impl MountedBar {
-    fn pump(&mut self, display: &mut Display<KylverState>, state: &mut KylverState) {
+    pub(super) fn pump(&mut self, display: &mut Display<KylverState>, state: &mut KylverState) {
         for _ in 0..6 {
             let _ = self.conn.flush();
             display.dispatch_clients(state).expect("dispatch");
@@ -61,7 +62,18 @@ impl MountedBar {
     }
 }
 
-fn mount_top_bar(display: &mut Display<KylverState>, state: &mut KylverState) -> MountedBar {
+pub(super) struct PanelSpec<'a> {
+    pub(super) layer: ClientLayer,
+    pub(super) key: &'a str,
+    pub(super) geometry: (i32, i32, u32, u32),
+    pub(super) visible: bool,
+}
+
+pub(super) fn mount_panel(
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+    spec: PanelSpec<'_>,
+) -> MountedBar {
     let (srv, cli) = UnixStream::pair().expect("pair");
     let _sc = display
         .handle()
@@ -93,17 +105,35 @@ fn mount_top_bar(display: &mut Display<KylverState>, state: &mut KylverState) ->
             &surface,
             None,
             ClientRole::Bar,
-            ClientLayer::Bar,
-            "top-bar".to_owned(),
+            spec.layer,
+            spec.key.to_owned(),
             &qh,
             (),
         );
-    panel.set_geometry(0, 0, 1280, 32);
-    panel.set_visible(1);
+    panel.set_geometry(
+        spec.geometry.0,
+        spec.geometry.1,
+        spec.geometry.2,
+        spec.geometry.3,
+    );
+    panel.set_visible(u32::from(spec.visible));
     surface.commit();
     bar._panel = Some((surface, panel));
     bar.pump(display, state);
     bar
+}
+
+fn mount_top_bar(display: &mut Display<KylverState>, state: &mut KylverState) -> MountedBar {
+    mount_panel(
+        display,
+        state,
+        PanelSpec {
+            layer: ClientLayer::Bar,
+            key: "top-bar",
+            geometry: (0, 0, 1280, 32),
+            visible: true,
+        },
+    )
 }
 
 #[test]

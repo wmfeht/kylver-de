@@ -575,10 +575,13 @@ impl KylverState {
         if !self.core.overview().is_filtered() {
             if delta.y != 0.0 {
                 self.dispatch(Action::OverviewScrollY(-delta.y as f32));
+                return;
             }
         } else if delta.x != 0.0 {
             self.dispatch(Action::OverviewPanCamera(-delta.x as f32));
+            return;
         }
+        self.refresh_overview_hover_from_pointer();
     }
 
     fn set_overview_stash_hovered(&mut self, hovered: bool) {
@@ -587,6 +590,44 @@ impl KylverState {
             self.decorations_dirty = true;
             self.needs_redraw = true;
         }
+    }
+
+    fn apply_overview_hover_item(&mut self, hovered: Option<OverviewItemId>) {
+        if hovered == self.core.overview().hovered_item {
+            return;
+        }
+        let _ = kylver_core::reduce_with_layout(
+            &mut self.core,
+            Action::OverviewHoverItem(hovered),
+            Some(&mut self.layout_registry),
+        );
+        self.decorations_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    fn clear_overview_hover(&mut self) {
+        self.apply_overview_hover_item(None);
+        self.set_overview_stash_hovered(false);
+    }
+
+    pub(crate) fn refresh_overview_hover_from_pointer(&mut self) {
+        if self.core.is_locked() || !self.core.is_overview_active() {
+            return;
+        }
+        let pos = self.pointer_location;
+        let over_badge = self.broker_badge_contains(pos);
+        if !over_badge
+            && self
+                .shell_panel_under_pointer_in_layers(
+                    panel_layer_rank(PanelLayer::Bar),
+                    panel_layer_rank(PanelLayer::Overlay),
+                )
+                .is_some()
+        {
+            self.clear_overview_hover();
+            return;
+        }
+        self.update_overview_hover(over_badge, pos);
     }
 
     fn forward_overview_motion_to_panel(
@@ -609,10 +650,7 @@ impl KylverState {
         );
         pointer.frame(self);
         self.sync_cursor_output_membership();
-        if self.core.overview().hovered_item.is_some() {
-            self.dispatch(Action::OverviewHoverItem(None));
-        }
-        self.set_overview_stash_hovered(false);
+        self.clear_overview_hover();
     }
 
     fn update_overview_hover(&mut self, over_badge: bool, next: Point<f64, Logical>) {
@@ -627,9 +665,7 @@ impl KylverState {
         } else {
             self.overview_item_at(next.x as f32, next.y as f32)
         };
-        if hovered != self.core.overview().hovered_item {
-            self.dispatch(Action::OverviewHoverItem(hovered));
-        }
+        self.apply_overview_hover_item(hovered);
     }
 
     pub(super) fn handle_overview_pointer_motion(

@@ -7,6 +7,7 @@ mod guarded_keys;
 mod keys;
 mod margins;
 mod stash_hover;
+mod stationary_hover;
 mod viewport_fit;
 
 fn add_plain_window(state: &mut KylverState) -> WindowId {
