@@ -35,7 +35,7 @@ use crate::host::{
     InputConfigSnapshot, KeybindEntry, LayoutPluginSummary, LuauConfigEntry,
     NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus,
     OutputCalibrationStatusSnapshot, PinnedItemSummary, PowerLockSnapshot, ReloadAllReport,
-    ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
+    ResetSelection, SettingsDiagnostics, TestNotificationOutcome, ThemeCatalogEntry,
 };
 
 // Rust requires a single impl per trait and type. Declare the contract once, grouped by
@@ -317,7 +317,7 @@ settings_host! {
         ///
         /// # Errors
         /// Returns a human-readable error string if IPC fails.
-        fn send_test_notification(&self) -> Result<(), String>;
+        fn send_test_notification(&self) -> Result<TestNotificationOutcome, String>;
 
         /// Toggles stay-awake idle inhibition.
         ///

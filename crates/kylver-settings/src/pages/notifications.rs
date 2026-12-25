@@ -27,8 +27,10 @@ use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off, stepper_focus_key};
 use crate::state::{SettingsPage, SettingsState};
 
+mod preview;
+
 /// Searchable keywords for global settings search across the Notifications page.
-pub const SEARCH_KEYWORDS: &str = "notifications toasts dbus org.freedesktop.notifications test anchor corner top-right top-center top-left bottom-right bottom-center bottom-left stack layout decks per-app flat max visible card width timeout normal low urgency hover pause fullscreen quiet critical dnd do not disturb sound chime audio history persist limit muted apps reset";
+pub const SEARCH_KEYWORDS: &str = "notifications toasts dbus org.freedesktop.notifications test preview inline anchor corner top-right top-center top-left bottom-right bottom-center bottom-left stack layout decks per-app flat max visible card width timeout normal low urgency hover pause fullscreen quiet critical dnd do not disturb sound chime audio history persist limit muted apps reset";
 
 const SERVICE_STATUS_META: SearchMeta = SearchMeta::new(
     "notifications-service-status",
@@ -38,9 +40,15 @@ const SERVICE_STATUS_META: SearchMeta = SearchMeta::new(
 );
 const SEND_TEST_META: SearchMeta = SearchMeta::new(
     "notifications-send-test",
-    "Test notification toast",
-    "Emit a sample Kylver notification toast to preview position, width, and theme.",
-    "send test notification preview toast card",
+    "Test notification delivery",
+    "Submit a normal-urgency test request through the notification service and report whether a toast was queued or silenced.",
+    "send test notification delivery request toast",
+);
+const PREVIEW_META: SearchMeta = SearchMeta::new(
+    "notifications-toast-preview",
+    "Toast preview",
+    "Inline appearance preview reflecting position, width, and active theme even when delivery is silenced.",
+    "preview inline sample toast appearance position size width theme anchor",
 );
 const ANCHOR_META: SearchMeta = SearchMeta::new(
     "notifications-anchor",
@@ -130,6 +138,7 @@ const RESET_META: SearchMeta = SearchMeta::new(
 const STATIC_METAS: &[SearchMeta] = &[
     SERVICE_STATUS_META,
     SEND_TEST_META,
+    PREVIEW_META,
     ANCHOR_META,
     STACK_LAYOUT_META,
     MAX_VISIBLE_META,
@@ -383,6 +392,10 @@ fn service_status_row(state: &SettingsState, look: &KylverLook) -> El {
     )
 }
 
+fn matches_preview(query: &SearchQuery) -> bool {
+    PREVIEW_META.matches(query) || ANCHOR_META.matches(query) || CARD_WIDTH_META.matches(query)
+}
+
 fn layout_section(
     state: &SettingsState,
     look: &KylverLook,
@@ -391,6 +404,9 @@ fn layout_section(
 ) -> Option<El> {
     let mut rows = Vec::new();
 
+    if matches_preview(query) {
+        rows.push(Some(preview::toast_preview_row(state, look)));
+    }
     if ANCHOR_META.matches(query) {
         rows.push(Some(anchor_row(state, look, menu_layer)));
     }

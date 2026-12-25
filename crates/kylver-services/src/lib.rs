@@ -151,7 +151,7 @@ pub use notifications::{
     ActiveToast, IncomingNotification, InvokeTarget, NotificationAction, NotificationAnchor,
     NotificationCloseReason, NotificationPaths, NotificationRecord, NotificationRule,
     NotificationService, NotificationSnapshot, NotificationUrgency, NotificationsConfig,
-    NotifyOutcome,
+    NotifyOutcome, SuppressionReason,
 };
 pub use pam::{
     ACCOUNTS_SERVICE_ICONS_DIR, DEFAULT_PAM_DIR, DEFAULT_PAM_SERVICE, FALLBACK_PAM_SERVICE,

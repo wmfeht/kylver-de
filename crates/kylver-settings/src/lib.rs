@@ -46,9 +46,10 @@ pub use host::{
     KeybindEntry, KylverSettingsHost, LayoutPluginSummary, LiveSettingsHost, LuauConfigEntry,
     NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus, PinnedItemSummary,
     PowerLockSnapshot, ReloadAllReport, ReloadStatus, ReloadSubsystem, ResetGroup, ResetSelection,
-    SavedNetworkProfile, SettingsDiagnostics, SubsystemReloadOutcome, ThemeCatalogEntry,
-    copy_theme_file_on_edit, default_bar_layout, discover_cursor_themes, discover_cursor_themes_in,
-    format_theme_display_name, parse_shell_extensions_payload, resolve_keybind_entries,
+    SavedNetworkProfile, SettingsDiagnostics, SubsystemReloadOutcome, TestNotificationOutcome,
+    ThemeCatalogEntry, copy_theme_file_on_edit, default_bar_layout, discover_cursor_themes,
+    discover_cursor_themes_in, format_theme_display_name, parse_shell_extensions_payload,
+    resolve_keybind_entries,
 };
 pub use instance::{
     FocusRequest, SOCKET_NAME, SingleInstanceServer, default_socket_path, try_focus_existing,

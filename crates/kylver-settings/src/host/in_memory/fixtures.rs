@@ -40,8 +40,16 @@ fn default_notifications_status() -> NotificationsRuntimeStatus {
         dbus_owned: true,
         owner_name: None,
         dnd: false,
+        fullscreen_quiet_active: false,
         active_count: 0,
         history_count: 3,
+    }
+}
+
+fn default_hdr_snapshot() -> HdrSettingsSnapshot {
+    HdrSettingsSnapshot {
+        loaded: true,
+        ..HdrSettingsSnapshot::default()
     }
 }
 
@@ -62,10 +70,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         notifications_status: default_notifications_status(),
         input_config: hardware::input_config(),
         displays: hardware::displays(),
-        hdr: HdrSettingsSnapshot {
-            loaded: true,
-            ..HdrSettingsSnapshot::default()
-        },
+        hdr: default_hdr_snapshot(),
         hdr_session_overrides: BTreeMap::new(),
         network: network::network(),
         bluetooth: network::bluetooth(),
@@ -78,6 +83,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         sync_global_tone: ThemeTone::Default,
         sync_targets: sync::targets(),
         test_notifications_sent: 0,
+        test_notification_override: None,
         wallpaper_picker_opened: 0,
         launcher_mock: super::LauncherMockState::default(),
         workflow_reloads: 0,

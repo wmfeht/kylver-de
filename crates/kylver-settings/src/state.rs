@@ -1018,12 +1018,11 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Sends a test notification toast via `kylver-shell`.
     pub fn send_test_notification(&mut self) {
-        self.record_host_result(
-            self.host.send_test_notification(),
-            Some("Sent test notification toast".to_owned()),
-        );
+        match self.host.send_test_notification() {
+            Ok(outcome) => self.record_host_result(Ok(()), Some(outcome.status_message())),
+            Err(err) => self.record_host_result(Err(err), None),
+        }
     }
 
     /// Removes `app_name` (case-insensitively) from `[notifications] muted_apps`.
