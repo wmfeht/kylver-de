@@ -15,8 +15,6 @@ use rune::{Cursor, El, Tx, col, el, row, spacer, text};
 use super::footer::small_action_btn;
 use super::state::{HdrControlRow, HdrDockSide, HdrPopoverState, HdrPopoverTab};
 
-pub(super) const INNER_SLIDER_WIDTH: f32 = 328.0;
-
 pub(super) struct SliderRowSpec<'a> {
     pub(super) key: &'a str,
     pub(super) label: &'a str,
@@ -487,7 +485,7 @@ pub(super) fn slider_row(
             max: spec.max,
             step: spec.step,
             ticks: &[],
-            track_width: INNER_SLIDER_WIDTH,
+            track_width: state.slider_track_width(),
         },
         look,
         style,

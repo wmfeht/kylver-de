@@ -22,6 +22,9 @@ pub const HDR_POPOVER_MARGIN_PX: f32 = 16.0;
 pub const HDR_POPOVER_TOP_OFFSET_PX: f32 = 44.0;
 /// Base outer card corner radius in logical pixels at 100% roundness.
 pub const HDR_POPOVER_BASE_RADIUS_PX: f32 = 14.0;
+pub(super) const HDR_BODY_SCROLL_KEY: &str = "hdr-popover-body-scroll";
+const SLIDER_TRACK_HORIZONTAL_INSET_PX: f32 = 2.0 * (14.0 + 1.0 + 4.0 + 1.0);
+const MIN_SLIDER_TRACK_WIDTH: f32 = 60.0;
 
 /// Active tab inside [`super::HdrPopoverSurface`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -420,46 +423,83 @@ impl HdrPopoverState {
         changed
     }
 
-    pub(super) fn handle_key(&mut self, event: &KeyEvent) -> bool {
+    pub(super) fn handle_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.handle_navigation_key(&event.key, event.mods, tx) {
+            return true;
+        }
         match &event.key {
             Key::Escape => {
                 self.request_close();
                 true
             }
-            Key::Tab => {
-                self.toggle_tab();
-                true
-            }
-            Key::Up => {
-                self.move_focus(-1);
-                true
-            }
-            Key::Down => {
-                self.move_focus(1);
-                true
-            }
-            Key::Left => self.adjust_focused(-1.0, event.mods),
-            Key::Right => self.adjust_focused(1.0, event.mods),
             Key::Backspace | Key::Delete => self.clear_focused_row(),
-            Key::Enter => self.activate_focused_row(),
-            Key::Command(ch) if ch.eq_ignore_ascii_case(&'s') => self.save_for_app_shortcut(),
-            Key::Command(ch) if ch.eq_ignore_ascii_case(&'r') => self.reset_window(false),
-            Key::Text(s) if event.mods.ctrl && !event.mods.alt && s.eq_ignore_ascii_case("s") => {
-                self.save_for_app_shortcut()
-            }
-            Key::Text(s) if event.mods.ctrl && !event.mods.alt && s.eq_ignore_ascii_case("r") => {
-                self.reset_window(false)
-            }
-            Key::Text(s) if !event.mods.ctrl && !event.mods.alt && s == "[" => {
-                self.set_dock_side(HdrDockSide::Left);
-                true
-            }
-            Key::Text(s) if !event.mods.ctrl && !event.mods.alt && s == "]" => {
-                self.set_dock_side(HdrDockSide::Right);
-                true
-            }
+            Key::Enter => self.activate_focused_and_reveal(tx),
+            Key::Command(ch) => self.handle_command_shortcut(*ch),
+            Key::Text(s) => self.handle_text_shortcut(s, event.mods),
             _ => false,
         }
+    }
+
+    fn handle_navigation_key(&mut self, key: &Key, mods: rune::Mods, tx: &mut Tx) -> bool {
+        match key {
+            Key::Tab => self.toggle_tab_and_reveal(tx),
+            Key::Up => self.move_focus_and_reveal(-1, tx),
+            Key::Down => self.move_focus_and_reveal(1, tx),
+            Key::Left => self.adjust_focused_and_reveal(-1.0, mods, tx),
+            Key::Right => self.adjust_focused_and_reveal(1.0, mods, tx),
+            _ => false,
+        }
+    }
+
+    fn handle_command_shortcut(&mut self, ch: char) -> bool {
+        if ch.eq_ignore_ascii_case(&'s') {
+            self.save_for_app_shortcut()
+        } else if ch.eq_ignore_ascii_case(&'r') {
+            self.reset_window(false)
+        } else {
+            false
+        }
+    }
+
+    fn handle_text_shortcut(&mut self, text: &str, mods: rune::Mods) -> bool {
+        if mods.alt {
+            return false;
+        }
+        if mods.ctrl {
+            if text.eq_ignore_ascii_case("s") {
+                return self.save_for_app_shortcut();
+            }
+            if text.eq_ignore_ascii_case("r") {
+                return self.reset_window(false);
+            }
+            return false;
+        }
+        match text {
+            "[" => self.set_dock_side(HdrDockSide::Left),
+            "]" => self.set_dock_side(HdrDockSide::Right),
+            _ => return false,
+        }
+        true
+    }
+
+    fn toggle_tab_and_reveal(&mut self, tx: &mut Tx) -> bool {
+        self.toggle_tab();
+        self.scroll_focused_into_view(tx);
+        true
+    }
+
+    fn move_focus_and_reveal(&mut self, delta: isize, tx: &mut Tx) -> bool {
+        self.move_focus(delta);
+        self.scroll_focused_into_view(tx);
+        true
+    }
+
+    fn activate_focused_and_reveal(&mut self, tx: &mut Tx) -> bool {
+        let handled = self.activate_focused_row();
+        if handled {
+            self.scroll_focused_into_view(tx);
+        }
+        handled
     }
 
     fn sync_focused_row(&mut self) {
@@ -469,6 +509,25 @@ impl HdrPopoverState {
         } else if self.focused_row.is_none_or(|r| !rows.contains(&r)) {
             self.focused_row = rows.first().copied();
         }
+    }
+
+    fn adjust_focused_and_reveal(&mut self, dir: f32, mods: rune::Mods, tx: &mut Tx) -> bool {
+        let handled = self.adjust_focused(dir, mods);
+        if handled {
+            self.scroll_focused_into_view(tx);
+        }
+        handled
+    }
+
+    fn scroll_focused_into_view(&self, tx: &mut Tx) {
+        if let Some(row) = self.focused_row {
+            tx.scroll_into_view_in(HDR_BODY_SCROLL_KEY, row.element_key());
+        }
+    }
+
+    pub(super) fn slider_track_width(&self) -> f32 {
+        let card_w = self.card_rect().width;
+        (card_w - SLIDER_TRACK_HORIZONTAL_INSET_PX).max(MIN_SLIDER_TRACK_WIDTH)
     }
 
     fn move_focus(&mut self, delta: isize) {
