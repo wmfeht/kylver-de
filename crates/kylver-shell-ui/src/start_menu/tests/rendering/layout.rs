@@ -222,3 +222,78 @@ fn component_home_honors_list_pins() {
     assert!(rt.runtime().find("startmenu-pinned-list").is_some());
     assert!(rt.runtime().find("startmenu-pinned-rows").is_none());
 }
+
+fn assert_snapped_launcher_frame<S>(
+    rt: &CpuPanelRuntime<S>,
+    size: (f32, f32),
+    scale: f32,
+    expected: [f32; 4],
+) {
+    let [expected_x, expected_y, _, expected_h] = expected;
+    let panel_rect = presented(rt, "startmenu-panel");
+    assert!(
+        same_rect(panel_rect, expected),
+        "viewport {size:?}@{scale}: panel {panel_rect:?} must open centered at {expected:?} on frame 0"
+    );
+    let scrim_rect = presented(rt, "startmenu-scrim");
+    assert!(
+        same_rect(scrim_rect, [0.0, 0.0, size.0, size.1]),
+        "viewport {size:?}@{scale}: scrim {scrim_rect:?} must cover full output on frame 0"
+    );
+    let header_rect = presented(rt, "startmenu-header");
+    assert!(
+        (header_rect[0] - expected_x).abs() <= 1.0 && (header_rect[1] - expected_y).abs() <= 1.0,
+        "viewport {size:?}@{scale}: header {header_rect:?} must align with panel origin ({expected_x}, {expected_y}) on frame 0"
+    );
+    let footer_rect = presented(rt, "startmenu-footer");
+    assert!(
+        (footer_rect[0] - expected_x).abs() <= 1.0
+            && (footer_rect[1] + footer_rect[3] - (expected_y + expected_h)).abs() <= 1.0,
+        "viewport {size:?}@{scale}: footer {footer_rect:?} must align with panel bottom on frame 0"
+    );
+}
+
+#[test]
+fn reopening_launcher_on_another_monitor_snaps_centered_on_first_frame() {
+    let snap = home_snapshot();
+    let mut panel = StartMenu::from_snapshot(&snap)
+        .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
+        .into_rune_panel()
+        .expect("interactive launcher");
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+    let cases = [
+        ((1920.0, 1080.0), 1.0),
+        ((2560.0, 1440.0), 1.0),
+        ((1280.0, 720.0), 1.5),
+        ((800.0, 600.0), 1.0),
+        ((2560.0, 1440.0), 1.0),
+    ];
+
+    for (size, scale) in cases {
+        panel.set_viewport(size, scale);
+        let _ = panel
+            .on_command("show", &[], &dispatcher)
+            .expect("show launcher");
+        panel.set_visible(true);
+        let _ = panel
+            .step_frame(FRAME, &dispatcher)
+            .expect("first frame after reopen");
+
+        let rt = panel.cpu_runtime();
+        let top_inset = rt.runtime().state.effective_top_inset().max(0.0);
+        let expected_w = effective_panel_width(size.0);
+        let expected_h = OMACAST_HEIGHT.min(size.1 - top_inset);
+        let expected_x = (size.0 - expected_w) * 0.5;
+        let expected_y = top_inset + (size.1 - top_inset - expected_h) * 0.5;
+        assert_snapped_launcher_frame(
+            rt,
+            size,
+            scale,
+            [expected_x, expected_y, expected_w, expected_h],
+        );
+
+        panel.set_visible(false);
+    }
+}
