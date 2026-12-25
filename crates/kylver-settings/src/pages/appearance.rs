@@ -25,6 +25,8 @@ mod effects;
 mod theme;
 mod transparency_rules;
 
+pub(crate) use theme::active_wallpaper_path;
+
 /// Searchable keywords for global settings search across the Appearance page.
 pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset animations motion workspace slide gap reset theme overrides";
 

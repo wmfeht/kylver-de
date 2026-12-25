@@ -180,6 +180,24 @@ impl SettingsState {
 
     pub fn set_wallpaper_target_output(&mut self, output: Option<String>) {
         self.wallpaper_target_output = output;
+        self.refresh_wallpaper_hdr_cache();
+    }
+
+    pub(crate) fn refresh_wallpaper_hdr_cache(&mut self) {
+        let next_path =
+            crate::pages::appearance::active_wallpaper_path(self, &self.theme_snapshot.tokens)
+                .map(str::to_owned);
+        if self.wallpaper_hdr_cache.0 == next_path {
+            return;
+        }
+        let is_hdr = next_path
+            .as_deref()
+            .is_some_and(|p| kylver_tokens::is_hdr_wallpaper_path(std::path::Path::new(p)));
+        self.wallpaper_hdr_cache = (next_path, is_hdr);
+    }
+
+    pub(crate) fn is_cached_wallpaper_hdr(&self, path: &str) -> bool {
+        self.wallpaper_hdr_cache.0.as_deref() == Some(path) && self.wallpaper_hdr_cache.1
     }
 
     /// Clears the active theme's wallpaper (or the selected output's override in per-monitor mode).

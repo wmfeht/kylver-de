@@ -382,12 +382,12 @@ impl StageBSceneHost {
         self.deco_view_ids.contains_key(&id) && self.decoration_host.sampleable_view(id).is_some()
     }
 
-    pub(super) fn upload_active_wallpaper_layers(
+    fn upload_active_wallpaper_layers(
         &mut self,
         ctx: &VulkanHostContext,
         state: &KylverState,
         output: OutputId,
-    ) -> Vec<(ClientBufferId, f32)> {
+    ) -> Vec<output_wallpapers::WallpaperDrawLayer> {
         let _ = self.sync_wallpaper(state);
         self.wallpapers
             .upload_layers(output, &mut self.shm_cache, ctx)

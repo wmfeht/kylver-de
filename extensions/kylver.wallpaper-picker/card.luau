@@ -11,6 +11,7 @@ export type WallpaperEntry = {
 	theme_slug: string,
 	is_user: boolean,
 	is_video: boolean,
+	is_hdr: boolean?,
 	is_active: boolean,
 	thumbnail_path: string?,
 	width: number?,
@@ -120,7 +121,8 @@ function Card.description(
 		else string.match(entry.path, "[^/]+$") or entry.path
 	local selection = if selected then "selected" else "not selected"
 	local applied_label = if applied then ", applied" else ""
-	return string.format("%s, %d of %d, %s%s", name, index, count, selection, applied_label)
+	local hdr_label = if entry.is_hdr == true then ", HDR" else ""
+	return string.format("%s, %d of %d, %s%s%s", name, index, count, selection, applied_label, hdr_label)
 end
 
 function Card.render(
@@ -182,6 +184,30 @@ function Card.render(
 				height = hero_h,
 				radius = card_radius,
 				bg = "surface.raised",
+			})
+		)
+	end
+
+	if entry.is_hdr == true then
+		table.insert(
+			children,
+			ui.box({
+				key = "wp-hdr-badge:" .. entry.path,
+				x = 12,
+				y = 12,
+				padding = { v = 4, h = 8 },
+				radius = badge_radius,
+				bg = "surface.base",
+				border = { width = 1, color = "border.subtle" },
+				align = "center",
+				justify = "center",
+			}, {
+				ui.text("HDR", {
+					font_size = 10,
+					font_weight = "bold",
+					color = "text.strong",
+					align = "center",
+				}),
 			})
 		)
 	end

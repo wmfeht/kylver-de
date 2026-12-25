@@ -19,7 +19,8 @@ use crate::paths::{XdgEnv, kylver_data_dirs};
 pub const SYSTEM_WALLPAPERS_DIR: &str = "/usr/share/kylver/wallpapers";
 
 /// Supported still-image wallpaper file extensions (lowercase, without leading dot).
-pub const SUPPORTED_WALLPAPER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
+pub const SUPPORTED_WALLPAPER_EXTENSIONS: &[&str] =
+    &["png", "jpg", "jpeg", "webp", "bmp", "gif", "exr", "avif"];
 
 /// Scaling & alignment mode applied when fitting a wallpaper to an output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -175,6 +176,8 @@ pub struct WallpaperEntry {
     pub theme_slug: String,
     /// `true` when discovered in a user-owned wallpaper directory rather than `/usr/share/kylver`.
     pub is_user: bool,
+    #[serde(default)]
+    pub is_hdr: bool,
 }
 
 /// Discovers still-image wallpapers across `roots` (Kylver-only).
@@ -242,11 +245,12 @@ impl WallpaperCollection {
                 .to_owned();
             let label = format_wallpaper_label(&path);
             self.entries.push(WallpaperEntry {
-                path: canonical,
+                path: canonical.clone(),
                 filename,
                 label,
                 theme_slug: theme_slug.to_owned(),
                 is_user,
+                is_hdr: crate::wallpaper_hdr::is_hdr_wallpaper_path(&canonical),
             });
         }
     }

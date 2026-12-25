@@ -80,6 +80,7 @@ local function normalize_wallpapers(raw: { BackgroundEntry }): { WallpaperEntry 
 				theme_slug = if type(item.theme_slug) == "string" then item.theme_slug else "",
 				is_user = item.is_user == true,
 				is_video = item.is_video == true,
+				is_hdr = item.is_hdr == true,
 				is_active = item.is_active == true,
 				thumbnail_path = if type(item.thumbnail_path) == "string" and item.thumbnail_path ~= ""
 					then item.thumbnail_path
