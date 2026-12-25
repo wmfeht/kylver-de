@@ -183,17 +183,26 @@ pub(super) fn inspect_default_output_detail(raw: &str) -> Option<DefaultOutputIn
             .iter()
             .filter(|entry| entry_id(entry) == Some(node_id)),
     )?;
-    let [props] = sink["info"]["params"]["Props"].as_array()?.as_slice() else {
-        return None;
-    };
-    let muted = props["mute"].as_bool()?;
-    let volume = observed_volume(props)?;
+    let props = sink["info"]["params"]["Props"].as_array()?;
+    let (muted, volume) = observed_props(props)?;
     Some(DefaultOutputInfo {
         node_id,
         device_id: format!("{node_id}:{default}"),
         muted,
         volume_pct: u32::from(volume_to_percent(volume)),
     })
+}
+
+fn observed_props(props: &[Value]) -> Option<(bool, f64)> {
+    let mute_props = unique(props.iter().filter(|prop| prop.get("mute").is_some()))?;
+    let muted = mute_props["mute"].as_bool()?;
+    let volume_props = unique(
+        props
+            .iter()
+            .filter(|prop| prop.get("channelVolumes").is_some() || prop.get("volume").is_some()),
+    )?;
+    let volume = observed_volume(volume_props)?;
+    Some((muted, volume))
 }
 
 #[cfg(all(test, debug_assertions))]
