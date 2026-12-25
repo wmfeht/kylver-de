@@ -127,6 +127,23 @@ fn compute_overview_cards_hash(overview_active: bool, cards: &[OverviewCardGeome
     hash
 }
 
+fn hash_opt_str(hash: &mut u64, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            fnv1a_mix_u64(hash, 1);
+            fnv1a_mix_str(hash, s);
+        }
+        None => fnv1a_mix_u64(hash, 0),
+    }
+}
+
+fn hash_overview_shortcuts(shortcuts: &kylver_ssd::OverviewTargetShortcuts) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_opt_str(&mut hash, shortcuts.stash.as_deref());
+    hash_opt_str(&mut hash, shortcuts.close.as_deref());
+    hash
+}
+
 fn hash_overview_stash_restore(state: &KylverState) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let Some(win_id) = state
@@ -227,9 +244,10 @@ fn build_decoration_sync_key(
     state: &KylverState,
     ctx_gen: u64,
     theme_rev_and_anim: (u64, bool),
-    viewport: &OverviewViewport,
+    viewport_and_shortcuts: (&OverviewViewport, u64),
 ) -> DecorationSyncKey {
     let (theme_rev, animations_enabled) = theme_rev_and_anim;
+    let (viewport, overview_shortcuts_hash) = viewport_and_shortcuts;
     let overview = state.core.overview();
     let ghost_count = overview
         .filtered_items
@@ -263,6 +281,7 @@ fn build_decoration_sync_key(
         } else {
             0
         },
+        overview_shortcuts_hash,
         overview_workspace: overview.workspace,
         overview_origin_workspace: overview.origin_workspace.max(1),
         overview_filter_hash: fnv1a_hash_str(&overview.filter_query),
@@ -823,8 +842,17 @@ impl StageBSceneHost {
         let theme_rev = snap.revision ^ state.decoration_registry.revision().rotate_left(32);
         let animations_enabled = snap.tokens.motion.animations_enabled;
         let viewport = resolve_overview_viewport(state, state.core.is_overview_active());
-        let mut sync_key =
-            build_decoration_sync_key(state, ctx_gen, (theme_rev, animations_enabled), &viewport);
+        let overview_shortcuts_hash = if viewport.active {
+            hash_overview_shortcuts(state.refresh_overview_target_shortcuts())
+        } else {
+            0
+        };
+        let mut sync_key = build_decoration_sync_key(
+            state,
+            ctx_gen,
+            (theme_rev, animations_enabled),
+            (&viewport, overview_shortcuts_hash),
+        );
 
         if !state.decorations_dirty && self.last_deco_sync_key == Some(sync_key) {
             return false;

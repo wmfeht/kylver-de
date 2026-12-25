@@ -6,7 +6,7 @@ use kylver_core::{
     Action, CloseOverviewMode, KeyChord, KeyModifiers, OverviewDirection, OverviewItemId,
     OverviewState, OverviewTargetAction,
 };
-use kylver_luau::WorkflowContext;
+use kylver_luau::{WorkflowContext, builtin_keybind_by_id, format_key_chord};
 use smithay::input::keyboard::xkb;
 
 use super::{KylverState, OverviewKeyOutcome};
@@ -100,24 +100,13 @@ fn overview_mod_chord_outcome(
     overview: &OverviewState,
     can_restore_to_origin: bool,
 ) -> Option<OverviewKeyOutcome> {
-    if !modifiers.mod_key {
-        return None;
-    }
-    if key == "o" {
-        return Some(OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
-            mode: CloseOverviewMode::Cancel,
-        }]));
-    }
-    if modifiers.ctrl {
+    if !modifiers.mod_key || modifiers.ctrl {
         return None;
     }
     match key {
         "return" | "enter" | "kp_enter" if !modifiers.shift => {
             Some(overview_restore_origin_outcome(can_restore_to_origin))
         }
-        "s" if !modifiers.shift => Some(OverviewKeyOutcome::Actions(vec![
-            Action::ToggleStashSelectedInOverview,
-        ])),
         "page_up" | "prior" | "u" => Some(overview_jump_or_swallow(overview, -1)),
         "page_down" | "next" | "i" => Some(overview_jump_or_swallow(overview, 1)),
         _ => overview_mod_digit_outcome(key),
@@ -435,17 +424,117 @@ impl KylverState {
         if is_overview_passthrough_action_set(&actions) {
             return Some(OverviewKeyOutcome::Actions(actions));
         }
-        self.overview_close_binding(chord, &actions)
+        self.overview_local_workflow_binding(chord, &actions)
     }
 
-    // Retarget the active close binding to the selected card, not the focused client.
-    pub(super) fn overview_close_binding(
+    fn chord_dispatches_overview_action(
+        &self,
+        chord: &KeyChord,
+        ctx: &WorkflowContext,
+        matches_action: &impl Fn(&[Action]) -> bool,
+    ) -> bool {
+        overview_command_chord(chord)
+            && self
+                .workflow_registry
+                .dispatch_key(chord, ctx)
+                .is_some_and(|actions| matches_action(&actions))
+    }
+
+    fn resolve_overview_action_chord(
+        &self,
+        action_id: &str,
+        matches_action: impl Fn(&[Action]) -> bool,
+    ) -> Option<String> {
+        let ctx = self.workflow_context();
+        if let Some(spec) = builtin_keybind_by_id(action_id) {
+            let override_chord = self.workflow_registry.overrides().valid_override(action_id);
+            let preferred = override_chord.into_iter().chain([spec.default_chord]);
+            for raw in preferred {
+                if let Ok(chord) = KeyChord::parse(raw)
+                    && self.chord_dispatches_overview_action(&chord, &ctx, &matches_action)
+                {
+                    return Some(format_key_chord(&chord));
+                }
+            }
+        }
+        self.workflow_registry
+            .bound_chords()
+            .into_iter()
+            .find(|chord| self.chord_dispatches_overview_action(chord, &ctx, &matches_action))
+            .map(|chord| format_key_chord(&chord))
+    }
+
+    pub(crate) fn overview_target_shortcuts(&self) -> kylver_ssd::OverviewTargetShortcuts {
+        kylver_ssd::OverviewTargetShortcuts {
+            stash: self.resolve_overview_action_chord("window_stash_toggle", |actions| {
+                matches!(actions, [Action::StashFocused])
+            }),
+            close: self.resolve_overview_action_chord("window_close", |actions| {
+                matches!(actions, [Action::CloseFocused])
+            }),
+        }
+    }
+
+    fn overview_shortcuts_cache_key(&self) -> (u64, bool) {
+        (
+            self.workflow_registry.revision(),
+            self.core.is_overview_active(),
+        )
+    }
+
+    pub(crate) fn cached_overview_target_shortcuts(
+        &self,
+    ) -> Option<&kylver_ssd::OverviewTargetShortcuts> {
+        let key = self.overview_shortcuts_cache_key();
+        self.overview_shortcuts_cache
+            .as_ref()
+            .filter(|(cached_key, _)| *cached_key == key)
+            .map(|(_, shortcuts)| shortcuts)
+    }
+
+    pub(crate) fn refresh_overview_target_shortcuts(
+        &mut self,
+    ) -> &kylver_ssd::OverviewTargetShortcuts {
+        let key = self.overview_shortcuts_cache_key();
+        let stale = self
+            .overview_shortcuts_cache
+            .as_ref()
+            .is_none_or(|(cached_key, _)| *cached_key != key);
+        if stale {
+            #[cfg(test)]
+            {
+                self.overview_shortcut_resolve_count += 1;
+            }
+            let shortcuts = self.overview_target_shortcuts();
+            self.overview_shortcuts_cache = Some((key, shortcuts));
+        }
+        match self.overview_shortcuts_cache.as_ref() {
+            Some((_, shortcuts)) => shortcuts,
+            None => unreachable!("overview shortcuts cache populated above"),
+        }
+    }
+
+    // Retarget close, overview toggle, and stash bindings to the active overview state/card.
+    pub(super) fn overview_local_workflow_binding(
         &self,
         chord: &KeyChord,
         actions: &[Action],
     ) -> Option<OverviewKeyOutcome> {
-        (matches!(actions, [Action::CloseFocused]) && overview_command_chord(chord))
-            .then(|| overview_close_selected_window(self.core.overview()))
+        if !overview_command_chord(chord) {
+            return None;
+        }
+        match actions {
+            [Action::CloseFocused] => Some(overview_close_selected_window(self.core.overview())),
+            [Action::ToggleOverview] => {
+                Some(OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
+                    mode: CloseOverviewMode::Cancel,
+                }]))
+            }
+            [Action::StashFocused] => Some(OverviewKeyOutcome::Actions(vec![
+                Action::ToggleStashSelectedInOverview,
+            ])),
+            _ => None,
+        }
     }
 
     pub(super) fn overview_key_outcome(

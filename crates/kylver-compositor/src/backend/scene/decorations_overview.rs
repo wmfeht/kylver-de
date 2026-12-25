@@ -15,7 +15,8 @@ use kylver_gpu::{
 use kylver_ssd::{
     DEFAULT_LABEL_HEIGHT, OverviewEmptyHintKind, OverviewEmptyStateSpec, OverviewFilterBarSpec,
     OverviewGhostCardSpec, OverviewSectionHeaderSpec, OverviewSectionSpec,
-    OverviewStashRestoreInfo, OverviewTargetStripSpec, SsdEngine, ThemeRef, WindowLabelSpec,
+    OverviewStashRestoreInfo, OverviewTargetShortcuts, OverviewTargetStripSpec, SsdEngine,
+    ThemeRef, WindowLabelSpec,
 };
 use kylver_tokens::SemanticTokens;
 use tracing::warn;
@@ -91,6 +92,7 @@ fn notice_target_strip_spec(
         revealing: None,
         notice: Some(notice.kind),
         stash_restore: None,
+        shortcuts: OverviewTargetShortcuts::default(),
         max_width,
     }
 }
@@ -147,6 +149,10 @@ pub(crate) fn window_target_strip_spec(
         revealing: overview.reveal_action,
         notice: None,
         stash_restore,
+        shortcuts: state
+            .cached_overview_target_shortcuts()
+            .cloned()
+            .unwrap_or_else(|| state.overview_target_shortcuts()),
         max_width,
     }
 }

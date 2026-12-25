@@ -223,6 +223,9 @@ pub struct KylverState {
     /// Monotonic revision bumped whenever managed window membership, metadata (`app_id`/`title`),
     /// or floating state changes (used by the O(1) `sync_window_decorations` fast-path skip key).
     metadata_revision: u64,
+    overview_shortcuts_cache: Option<((u64, bool), kylver_ssd::OverviewTargetShortcuts)>,
+    #[cfg(test)]
+    overview_shortcut_resolve_count: usize,
     /// Counts `sync_window_decorations_state` invocations in unit tests.
     #[cfg(test)]
     decoration_sync_count: usize,

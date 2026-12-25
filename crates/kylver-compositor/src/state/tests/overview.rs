@@ -6,6 +6,7 @@ mod chrome_clicks;
 mod guarded_keys;
 mod keys;
 mod margins;
+mod rebound_keys;
 mod stash_hover;
 mod stationary_hover;
 mod viewport_fit;

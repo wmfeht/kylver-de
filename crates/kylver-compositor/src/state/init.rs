@@ -255,7 +255,7 @@ state_parts! {
         cursor_status: CursorImageStatus,
     }
     defaults {
-        max_outcome_strength, metadata_revision, input_store_explicit, device_summaries, pending_device_reconfig,
+        max_outcome_strength, metadata_revision, overview_shortcuts_cache, input_store_explicit, device_summaries, pending_device_reconfig,
         cursor_generation, device_scroll_factors, device_mapped_outputs,
         shell_restart_count, xwayland_restart_count, pending_shell_restart, shell_restart_phase,
         last_night_light_snapshot_push, headless_mode, suppress_activation_env, default_top_inset,
@@ -289,7 +289,7 @@ state_parts! {
         simulated_nested_hdr,
     }
     test_defaults {
-        decoration_sync_count, tab_badge_refresh_count, test_unsignaled_sync_windows,
+        decoration_sync_count, tab_badge_refresh_count, overview_shortcut_resolve_count, test_unsignaled_sync_windows,
         test_record_xwm_readvertisements, test_xwm_selection_readvertisements,
         settings_bin_override, spawned_commands,
     }
