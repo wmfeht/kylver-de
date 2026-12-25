@@ -263,9 +263,11 @@ pub(super) fn search_empty_state(
     let copy = if state.is_command_mode() {
         EmptyStateCopy {
             icon: IconName::Terminal,
-            heading: "Type a command to run · Tab completes $PATH · Shift+Enter runs in terminal"
+            heading: "Type a program and arguments · No shell (no automatic pipes or redirection)"
                 .to_owned(),
-            detail: None,
+            detail: Some(
+                "Enter runs directly · Shift+Enter runs in terminal · Tab inserts a $PATH or history completion".to_owned(),
+            ),
             opens_settings: false,
         }
     } else if let Some((route, scope_label)) = scope {

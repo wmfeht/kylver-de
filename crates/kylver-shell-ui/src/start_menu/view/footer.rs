@@ -143,6 +143,27 @@ fn active_search_legend(state: &StartMenuState) -> String {
     search_legend(state)
 }
 
+fn command_mode_legend(state: &StartMenuState) -> String {
+    let Some(entry) = state.selected_search_row() else {
+        return "Esc Clear".to_owned();
+    };
+    let mut parts = Vec::new();
+    if let Some(verb) = state.selected_footer_verb() {
+        parts.push(format!("↵ {verb}"));
+    }
+    if !matches!(
+        entry.row.action_kind,
+        LauncherActionKind::RunCommand { terminal: true, .. }
+    ) {
+        parts.push("Shift+↵ Terminal".to_owned());
+    }
+    if let Some(candidate) = state.command_completion_target() {
+        parts.push(format!("Tab Complete `{candidate}`"));
+    }
+    parts.push("Esc Clear".to_owned());
+    parts.join(" · ")
+}
+
 fn footer_legend(state: &StartMenuState) -> String {
     if state.has_valid_context_menu() {
         return "↑↓ Navigate · ↵ Select · Esc Close menu".to_owned();
@@ -151,7 +172,7 @@ fn footer_legend(state: &StartMenuState) -> String {
         return hint.clone();
     }
     if state.is_command_mode() {
-        return "↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear".to_owned();
+        return command_mode_legend(state);
     }
     if state.is_searching() {
         return active_search_legend(state);
@@ -164,9 +185,6 @@ fn footer_legend(state: &StartMenuState) -> String {
 
 fn footer_description(state: &StartMenuState) -> Option<String> {
     if state.has_valid_context_menu() || state.status_hint.is_some() {
-        return None;
-    }
-    if state.is_command_mode() {
         return None;
     }
     if state.is_searching() && state.search_rows.is_empty() {

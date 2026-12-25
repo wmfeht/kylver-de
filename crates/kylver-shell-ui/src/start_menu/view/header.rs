@@ -20,7 +20,7 @@ fn command_mode_pill(look: &KylverLook) -> El {
         .border(1.0, kit.alpha(look.border_accent, 0.45))
         .child(look.icon_el(IconName::Terminal, 11.0, kit.c.icon_accent))
         .child(
-            text("Run Command")
+            text("Run a program")
                 .font(scaled_font(look, kit.ty.small_medium))
                 .color(kit.c.text_accent),
         )

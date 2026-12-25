@@ -264,22 +264,24 @@ impl StartMenuState {
     /// when the primary `cmd.run` row is highlighted) into [`Self::query`] as `"> <command> "`
     /// while in `>` command runner mode. Returns `true` when the query was updated.
     pub fn complete_command_runner(&mut self, tx: Option<&mut Tx>) -> bool {
-        if !self.is_command_mode() {
-            return false;
-        }
-        let Some(command) = self.command_runner_completion_candidate() else {
+        let Some(command) = self.command_completion_target() else {
             return false;
         };
         let next_query = format!("> {command} ");
-        if self.query.text == next_query {
-            return false;
-        }
         self.query.replace_text(next_query);
         self.on_query_changed();
         if let Some(tx) = tx {
             tx.focus(QUERY_FIELD_KEY, true);
         }
         true
+    }
+
+    pub(crate) fn command_completion_target(&self) -> Option<&str> {
+        if !self.is_command_mode() {
+            return None;
+        }
+        let candidate = self.command_runner_completion_candidate()?;
+        (format!("> {candidate} ") != self.query.text).then_some(candidate)
     }
 
     fn command_runner_completion_candidate(&self) -> Option<&str> {

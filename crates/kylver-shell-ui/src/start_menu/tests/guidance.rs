@@ -45,7 +45,7 @@ fn placeholder_and_no_match_reflect_every_source_toggle() {
     let cases = [
         (
             base.clone(),
-            "Search apps, windows, recent files, math, or > command...",
+            "Search apps, windows, recent files, math, or > program...",
             "No matching apps, open windows, recent files, or actions",
         ),
         (
@@ -53,7 +53,7 @@ fn placeholder_and_no_match_reflect_every_source_toggle() {
                 show_open_windows: false,
                 ..base.clone()
             },
-            "Search apps, recent files, math, or > command...",
+            "Search apps, recent files, math, or > program...",
             "No matching apps, recent files, or actions",
         ),
         (
@@ -61,7 +61,7 @@ fn placeholder_and_no_match_reflect_every_source_toggle() {
                 max_recent: 0,
                 ..base.clone()
             },
-            "Search apps, windows, math, or > command...",
+            "Search apps, windows, math, or > program...",
             "No matching apps, open windows, or actions",
         ),
         (
@@ -69,7 +69,7 @@ fn placeholder_and_no_match_reflect_every_source_toggle() {
                 enable_calculator: false,
                 ..base.clone()
             },
-            "Search apps, windows, recent files, or > command...",
+            "Search apps, windows, recent files, or > program...",
             "No matching apps, open windows, recent files, or actions",
         ),
         (
@@ -408,11 +408,16 @@ fn disabled_command_runner_offers_settings_route() {
     assert!(
         all_texts(&cmd)
             .iter()
-            .any(|t| t == "Command Runner is disabled")
+            .any(|t| t == "Run a program is disabled")
+    );
+    assert!(
+        all_texts(&cmd)
+            .iter()
+            .any(|t| t.contains("directly launch a program with arguments"))
     );
     assert_eq!(
         footer_hint(&cmd).as_deref(),
-        Some("Command Runner is disabled · ↵ Launch Foot Terminal · Esc Clear")
+        Some("Run a program is disabled · ↵ Launch Foot Terminal · Esc Clear")
     );
     cmd.click("startmenu-open-settings-btn", FRAME);
     assert_eq!(
@@ -428,7 +433,7 @@ fn disabled_command_runner_offers_settings_route() {
     assert!(
         all_texts(&bare_cmd)
             .iter()
-            .any(|t| t == "Command Runner is disabled")
+            .any(|t| t == "Run a program is disabled")
     );
     bare_cmd.press(Key::Enter);
     assert_eq!(
