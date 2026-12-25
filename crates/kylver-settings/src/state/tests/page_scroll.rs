@@ -51,7 +51,7 @@ fn double_navigate_before_flush_does_not_leak_stale_offset() {
     assert!(state.nav.rail.pending_scroll);
 
     // Second navigation before the pending reset flushed must not store 420.0 under Input.
-    state.navigate_to(SettingsPage::About);
+    state.navigate_to(SettingsPage::System);
     assert_eq!(state.nav.page_scroll.saved_offset(SettingsPage::Input), 0.0);
     assert_eq!(state.nav.page_scroll.pending_offset, Some(0.0));
 
@@ -104,21 +104,21 @@ fn flushed_but_unsynced_navigation_does_not_leak_stale_offset() {
     assert_eq!(state.nav.page_scroll.pending_offset, None);
     assert!(state.nav.page_scroll.is_awaiting_sync());
 
-    state.navigate_to(SettingsPage::About);
+    state.navigate_to(SettingsPage::System);
     assert_eq!(
         state.nav.page_scroll.saved_offset(SettingsPage::Appearance),
         420.0
     );
     assert_eq!(state.nav.page_scroll.saved_offset(SettingsPage::Input), 0.0);
 
-    // Once About's pending scroll flushes and the viewport reports a new offset, saving resumes.
+    // Once System's pending scroll flushes and the viewport reports a new offset, saving resumes.
     assert!(state.flush_pending_page_scroll(&mut tx));
     let sync = state.nav.page_scroll.sync_handle();
     state.page_bar.follow(scroll_pos(180.0));
     sync.set(false);
     state.navigate_to(SettingsPage::Audio);
     assert_eq!(
-        state.nav.page_scroll.saved_offset(SettingsPage::About),
+        state.nav.page_scroll.saved_offset(SettingsPage::System),
         180.0
     );
 }
@@ -133,7 +133,7 @@ fn open_extension_settings_and_flushed_section_link_block_stale_save() {
     assert_eq!(state.nav.page_scroll.pending_offset, None);
     assert!(state.nav.page_scroll.is_awaiting_sync());
 
-    state.navigate_to(SettingsPage::About);
+    state.navigate_to(SettingsPage::System);
     assert_eq!(
         state.nav.page_scroll.saved_offset(SettingsPage::Appearance),
         420.0
@@ -150,7 +150,7 @@ fn open_extension_settings_and_flushed_section_link_block_stale_save() {
     assert_eq!(state.pending_scroll_target, None);
     assert!(state.nav.page_scroll.is_awaiting_sync());
 
-    state.navigate_to(SettingsPage::About);
+    state.navigate_to(SettingsPage::System);
     assert_eq!(
         state.nav.page_scroll.saved_offset(SettingsPage::PowerLock),
         0.0

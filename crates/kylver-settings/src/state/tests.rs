@@ -53,21 +53,18 @@ fn system_idle_and_lock_setters_clamp_persist_and_round_trip_shell_toml() {
 
     assert_shell_round_trip(&state);
 
-    // System page builds cleanly both unfiltered and for targeted search queries.
+    // System & Diagnostics builds cleanly both unfiltered and for targeted search queries.
     let full_sections = pages::system::build(&state);
-    assert!(
-        full_sections.len() >= 4,
-        "expected idle/lock/power and editor/integrations sections"
-    );
+    assert_eq!(full_sections.len(), 9);
     for needle in [
-        "dpms",
-        "suspend",
-        "battery",
-        "brightness",
-        "vt",
-        "media keys",
-        "lid",
-        "power button",
+        "extensions",
+        "editor",
+        "reload",
+        "ipc",
+        "portal",
+        "wayland",
+        "hdr.toml",
+        "reset",
     ] {
         assert!(
             pages::system::matches_search(&state, needle),
@@ -78,6 +75,19 @@ fn system_idle_and_lock_setters_clamp_persist_and_round_trip_shell_toml() {
         assert!(
             !filtered.is_empty(),
             "System page filtered build for `{needle}` must produce visible controls"
+        );
+    }
+    for power_needle in [
+        "dpms",
+        "suspend",
+        "battery",
+        "brightness",
+        "lid",
+        "power button",
+    ] {
+        assert!(
+            pages::power_lock::matches_search(&state, power_needle),
+            "Power & Lock page search must match `{power_needle}`"
         );
     }
 }
@@ -468,9 +478,9 @@ fn assert_keybind_search(state: &mut SettingsState) {
 }
 
 fn assert_nav_counts() {
-    // NAV_GROUPS, NAV_ENTRIES, and SettingsPage::ALL stay 1:1 synchronized across all 17 pages.
-    assert_eq!(SettingsPage::ALL.len(), 17);
-    assert_eq!(NAV_ENTRIES.len(), 17);
+    // NAV_GROUPS, NAV_ENTRIES, and SettingsPage::ALL stay 1:1 synchronized across all 16 pages.
+    assert_eq!(SettingsPage::ALL.len(), 16);
+    assert_eq!(NAV_ENTRIES.len(), 16);
     assert_eq!(NAV_GROUPS.len(), 4);
 }
 
@@ -553,9 +563,9 @@ const PAGE_ALIASES: &[(&str, SettingsPage)] = &[
     ("integrations", SettingsPage::System),
     ("editor", SettingsPage::System),
     ("ipc", SettingsPage::System),
-    ("about", SettingsPage::About),
-    ("diagnostics", SettingsPage::About),
-    ("info", SettingsPage::About),
+    ("about", SettingsPage::System),
+    ("diagnostics", SettingsPage::System),
+    ("info", SettingsPage::System),
 ];
 
 fn display_scale(state: &SettingsState, connector: &str, context: &str) -> u32 {

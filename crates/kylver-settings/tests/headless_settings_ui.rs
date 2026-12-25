@@ -64,6 +64,8 @@ mod shell;
 mod startup;
 #[path = "headless_settings_ui/system.rs"]
 mod system;
+#[path = "headless_settings_ui/system_diagnostics.rs"]
+mod system_diagnostics;
 #[path = "headless_settings_ui/windows.rs"]
 mod windows;
 
@@ -137,7 +139,7 @@ fn click_control(rt: &mut Panel, key: &str, context: &str) {
 
 #[test]
 fn renders_all_fifteen_pages_cpu_only_with_instances_and_r8_atlas() {
-    assert_eq!(SettingsPage::ALL.len(), 17);
+    assert_eq!(SettingsPage::ALL.len(), 16);
     assert_eq!(NAV_GROUPS.len(), 4);
 
     let viewports = [
@@ -244,8 +246,8 @@ fn cross_page_search_filtering_and_match_detection() {
         ),
         ("keybinds.luau", &[SettingsPage::Keybinds]),
         ("world clocks", &[SettingsPage::Extensions]),
-        ("screensaver", &[SettingsPage::System]),
-        ("smithay", &[SettingsPage::About]),
+        ("screensaver", &[SettingsPage::PowerLock]),
+        ("smithay", &[SettingsPage::System]),
     ];
     for &(query, pages) in cases {
         let _ = rt.update_state(|state, _| {
@@ -271,7 +273,6 @@ fn pages_five_through_eight_search_keywords_always_render_matching_sections() {
         (SettingsPage::Keybinds, pages::keybinds::SEARCH_KEYWORDS),
         (SettingsPage::Extensions, pages::extensions::SEARCH_KEYWORDS),
         (SettingsPage::System, pages::system::SEARCH_KEYWORDS),
-        (SettingsPage::About, pages::about::SEARCH_KEYWORDS),
     ];
 
     for &(page, keywords) in cases {
@@ -288,7 +289,6 @@ fn pages_five_through_eight_search_keywords_always_render_matching_sections() {
                 SettingsPage::Keybinds => pages::keybinds::build(&state),
                 SettingsPage::Extensions => pages::extensions::build(&state, &mut menu_layer),
                 SettingsPage::System => pages::system::build(&state),
-                SettingsPage::About => pages::about::build(&state),
                 _ => unreachable!(),
             };
             assert!(
@@ -395,13 +395,13 @@ fn about_and_displays_exact_label_cases()
     vec![
         (
             "Reset settings to defaults",
-            SettingsPage::About,
+            SettingsPage::System,
             SettingsPage::Appearance,
             "settings-row-title-about-reset-defaults",
         ),
         (
             "Desktop services",
-            SettingsPage::About,
+            SettingsPage::System,
             SettingsPage::Appearance,
             "settings-row-title-about-runtime-services",
         ),
@@ -494,7 +494,6 @@ fn build_page_elements(probe: &SettingsState, page: SettingsPage) -> Vec<rune::E
         SettingsPage::PowerLock => pages::power_lock::build(probe, &mut menu_layer),
         SettingsPage::Startup => pages::startup::build(probe, &mut menu_layer),
         SettingsPage::System => pages::system::build(probe),
-        SettingsPage::About => pages::about::build(probe),
     }
 }
 
@@ -643,13 +642,13 @@ fn issue_351_power_and_startup_dynamic_search_gates() {
 
 #[test]
 fn issue_351_about_and_displays_dynamic_search_gates() {
-    let (_host, mut rt) = open_page(SettingsPage::About);
+    let (_host, mut rt) = open_page(SettingsPage::System);
     let _ = rt.update_state(|state, _| {
         state.search_query.replace_text("Live health summary");
         true
     });
     assert!(
-        rt.inspect_state(|s| s.page_matches_search(SettingsPage::About)),
+        rt.inspect_state(|s| s.page_matches_search(SettingsPage::System)),
         "default extension health description must match when shell is active"
     );
     let _ = step_expect_frame(&mut rt, "about extension health default description");

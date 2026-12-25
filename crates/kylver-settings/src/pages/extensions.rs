@@ -37,7 +37,7 @@ const EXTENSIONS_LIST_META: SearchMeta = SearchMeta::new(
     "extensions-list",
     "Installed Shell Extensions",
     "No shell extensions found. Place Luau extensions in ~/.config/kylver/extensions/ to extend the desktop.",
-    "installed shell extensions plugins luau enable disable reload error traceback schema settings",
+    "installed shell extensions plugins luau enable disable reload schema settings",
 );
 
 #[must_use]
@@ -76,7 +76,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
                     page: SettingsPage::Extensions,
                     destination: "Extensions \u{00B7} Plugins".into(),
                     title: ext.name.clone(),
-                    current_value: if ext.enabled { "Enabled" } else { "Disabled" }.to_owned(),
+                    current_value: extension_health_label(&ext.health).to_owned(),
                     scroll_key: format!("extensions-row-{}", ext.id),
                     focus_key: format!("extensions-toggle-{}", ext.id),
                 })
@@ -116,9 +116,67 @@ fn decoration_matches(state: &SettingsState, query: &SearchQuery) -> bool {
         .any(|d| WINDOW_DECORATIONS_META.matches_with(query, &[&d.id, &d.name]))
 }
 
+fn extension_health_label(health: &ExtensionHealth) -> &'static str {
+    match health {
+        ExtensionHealth::Active => "Active",
+        ExtensionHealth::Configured => "Configured",
+        ExtensionHealth::Disabled => "Disabled",
+        ExtensionHealth::Error(_) => "Error",
+    }
+}
+
+fn extension_summary_matches(ext: &ExtensionSettingsDescriptor, query: &SearchQuery) -> bool {
+    let fields: [&str; 9] = match &ext.health {
+        ExtensionHealth::Error(msg) => [
+            &ext.id,
+            &ext.name,
+            &ext.description,
+            "error",
+            "errors",
+            "failed",
+            "failing",
+            "traceback",
+            msg,
+        ],
+        ExtensionHealth::Configured => [
+            &ext.id,
+            &ext.name,
+            &ext.description,
+            "configured",
+            "offline",
+            "unavailable",
+            "",
+            "",
+            "",
+        ],
+        ExtensionHealth::Disabled => [
+            &ext.id,
+            &ext.name,
+            &ext.description,
+            "disabled",
+            "",
+            "",
+            "",
+            "",
+            "",
+        ],
+        ExtensionHealth::Active => [
+            &ext.id,
+            &ext.name,
+            &ext.description,
+            "active",
+            "",
+            "",
+            "",
+            "",
+            "",
+        ],
+    };
+    query.matches_fields(&fields)
+}
+
 fn extension_matches(ext: &ExtensionSettingsDescriptor, query: &SearchQuery) -> bool {
-    query.matches_fields(&[&ext.id, &ext.name, &ext.description])
-        || schema_matches_query(&ext.settings_schema, query)
+    extension_summary_matches(ext, query) || schema_matches_query(&ext.settings_schema, query)
 }
 
 /// Resolves the safe copy-on-edit [`EditorTarget`] for a shell extension's entry `.luau` script.
@@ -554,8 +612,7 @@ fn settings_card(
         );
     }
 
-    let ext_matches =
-        query.is_empty() || query.matches_fields(&[&ext.name, &ext.id, &ext.description]);
+    let ext_matches = query.is_empty() || extension_summary_matches(ext, query);
     let visible_fields: Vec<&SettingFieldSchema> = ext
         .settings_schema
         .iter()

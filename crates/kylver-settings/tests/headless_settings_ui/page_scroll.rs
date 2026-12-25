@@ -174,13 +174,13 @@ fn issue_393_page_scroll_resets_first_visit_restores_revisit_and_reveals_nav() {
 }
 
 #[test]
-fn issue_393_direct_launch_about_reveals_rail_row_and_first_content() {
+fn issue_393_direct_launch_system_reveals_rail_row_and_first_content() {
     for case in SIZE_CASES {
-        let (_host, mut rt) = open_page_at_size(SettingsPage::About, case.size);
+        let (_host, mut rt) = open_page_at_size(SettingsPage::System, case.size);
         step_expect_frame(&mut rt, case.label);
         settle_frame(&mut rt, case, 1);
         assert_offset_near(&mut rt, 0.0, case);
-        assert_nav_visible(&rt, SettingsPage::About, case);
+        assert_nav_visible(&rt, SettingsPage::System, case);
         assert_within_viewport(&rt, Viewport::Page, "about-identity-card", case);
         assert_no_live_only_warnings(&rt, case);
     }

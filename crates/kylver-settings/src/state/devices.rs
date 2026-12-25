@@ -71,8 +71,7 @@ impl SettingsState {
             | SettingsPage::Extensions
             | SettingsPage::Input
             | SettingsPage::Startup
-            | SettingsPage::System
-            | SettingsPage::About => false,
+            | SettingsPage::System => false,
         }
     }
 

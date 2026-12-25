@@ -82,7 +82,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     if let Some(pending) = &state.display_revert_pending {
         shell = shell.child(pages::displays::revert_confirmation_modal(look, pending));
     } else if state.confirm_reset_all {
-        shell = shell.child(pages::about::reset_confirmation_modal(state, look));
+        shell = shell.child(pages::system::reset_confirmation_modal(state, look));
     }
 
     shell
@@ -379,7 +379,6 @@ fn page_content(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         SettingsPage::PowerLock => pages::power_lock::build(state, menu_layer),
         SettingsPage::Startup => pages::startup::build(state, menu_layer),
         SettingsPage::System => pages::system::build(state),
-        SettingsPage::About => pages::about::build(state),
     }
 }
 
