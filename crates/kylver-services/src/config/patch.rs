@@ -4,7 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value as EditValue};
+use toml_edit::{Array, Decor, DocumentMut, InlineTable, Item, Table, Value as EditValue};
 
 use super::{
     ShellConfig, canonicalize_shell_toml_aliases, check_user_config_path, write_file_atomic,
@@ -389,19 +389,30 @@ fn remove_key_preserving_header(table: &mut Table, key: &str) {
 
     table.remove(key);
 
-    if let (Some(prefix), Some(successor)) = (saved_prefix, next_key)
-        && let Some(mut succ_key) = table.key_mut(&successor)
-    {
-        let existing_prefix = succ_key
-            .leaf_decor()
-            .prefix()
-            .and_then(|raw| raw.as_str())
-            .unwrap_or("")
-            .to_owned();
-        succ_key
-            .leaf_decor_mut()
-            .set_prefix(format!("{prefix}{existing_prefix}"));
+    let (Some(prefix), Some(successor)) = (saved_prefix, next_key) else {
+        return;
+    };
+
+    let is_standard_table = matches!(
+        table.get(&successor),
+        Some(Item::Table(child)) if !child.is_dotted() && !child.is_implicit()
+    );
+    if is_standard_table {
+        if let Some(Item::Table(child)) = table.get_mut(&successor) {
+            prepend_decor_prefix(child.decor_mut(), &prefix);
+        }
+    } else if let Some(mut succ_key) = table.key_mut(&successor) {
+        prepend_decor_prefix(succ_key.leaf_decor_mut(), &prefix);
     }
+}
+
+fn prepend_decor_prefix(decor: &mut Decor, prefix: &str) {
+    let existing = decor
+        .prefix()
+        .and_then(|raw| raw.as_str())
+        .unwrap_or("")
+        .to_owned();
+    decor.set_prefix(format!("{prefix}{existing}"));
 }
 
 fn join_path(prefix: &str, key: &str) -> String {

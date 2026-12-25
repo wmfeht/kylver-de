@@ -245,6 +245,51 @@ nord = "contrast"
 }
 
 #[test]
+fn remove_commented_key_before_standard_subtable_preserves_comments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shell.toml");
+    fs::write(
+        &path,
+        r#"[bar]
+# output note
+display_output = "DP-1"
+
+# layout note
+[bar.layout]
+left = ["kylver.workspaces"]
+"#,
+    )
+    .expect("write shell.toml");
+
+    let mut cfg = ShellConfig::load_from_path(&path).expect("load");
+    assert_eq!(cfg.bar.display_output.as_deref(), Some("DP-1"));
+    cfg.bar.display_output = None;
+    cfg.save_atomic(&path).expect("save_atomic");
+
+    let written = fs::read_to_string(&path).expect("read");
+    assert_contains_all(
+        &written,
+        &[
+            "# output note",
+            "# layout note",
+            "[bar.layout]",
+            "left = [\"kylver.workspaces\"]",
+        ],
+    );
+    assert_omits_all(&written, &["display_output ="]);
+    let output_note = written.find("# output note").expect("# output note");
+    let layout_note = written.find("# layout note").expect("# layout note");
+    let layout_header = written.find("[bar.layout]").expect("[bar.layout]");
+    assert!(
+        output_note < layout_note && layout_note < layout_header,
+        "unexpected comment order in:\n{written}"
+    );
+    let reloaded = ShellConfig::load_from_path(&path).expect("reload");
+    assert_eq!(reloaded.bar.display_output, None);
+    assert!(reloaded.bar.layout.is_some());
+}
+
+#[test]
 fn writers_refuse_malformed_or_schema_invalid_files_without_overwriting() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("shell.toml");
