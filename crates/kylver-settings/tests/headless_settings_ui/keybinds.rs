@@ -792,10 +792,10 @@ fn lockscreen_key_permissions_preserve_mixed_policy_via_power_lock_link() {
         kylver_settings::APP_ID,
         state,
         view,
-        (SETTINGS_WIDTH, 2200.0),
+        (SETTINGS_WIDTH, SETTINGS_HEIGHT),
         1.0,
     )
-    .expect("create tall headless panel");
+    .expect("create default-size headless panel");
 
     step_expect_frame(&mut rt, "keybinds lockscreen summary initial");
     assert_eq!(
@@ -816,7 +816,7 @@ fn lockscreen_key_permissions_preserve_mixed_policy_via_power_lock_link() {
     );
     assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::PowerLock);
     assert!(rt.inspect_state(|s| s.search_query.text.is_empty()));
-    step_expect_frame(&mut rt, "power lock after deep link");
+    assert_lock_keys_scrolled_into_view(&mut rt, "deep link");
 
     click_control(
         &mut rt,
@@ -842,12 +842,77 @@ fn lockscreen_key_permissions_preserve_mixed_policy_via_power_lock_link() {
     verify_reset_restores_all_three(&mut rt, &host, audio_only);
 }
 
+#[test]
+fn cold_launch_power_lock_keys_deep_link_scrolls_and_clears_target() {
+    let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+    let target = kylver_settings::parse_page_target("power-lock#lock-keys")
+        .expect("parse power-lock#lock-keys target");
+    let state = SettingsState::new(host, target);
+    assert_eq!(
+        state.pending_scroll_target.as_deref(),
+        Some("power-lock-keys-section")
+    );
+    let mut rt = CpuPanelRuntime::new(
+        kylver_settings::APP_ID,
+        state,
+        view,
+        (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+        1.0,
+    )
+    .expect("create default-size headless panel");
+
+    step_expect_frame(&mut rt, "cold launch initial frame");
+    assert_lock_keys_scrolled_into_view(&mut rt, "cold launch");
+}
+
+fn assert_lock_keys_scrolled_into_view(rt: &mut Panel, ctx: &str) {
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(rt, &format!("{ctx} settled frame"));
+    assert_eq!(rt.inspect_state(|s| s.pending_scroll_target.clone()), None);
+    assert_visible_in_page_scroll(rt, "power-lock-keys-heading", &format!("{ctx} heading"));
+    assert_visible_in_page_scroll(rt, "power-lock-keys-card", &format!("{ctx} card"));
+    assert!(
+        rt.runtime().live_only_warnings().is_empty(),
+        "{ctx}: unexpected live_only warnings: {:?}",
+        rt.runtime().live_only_warnings()
+    );
+}
+
+fn assert_visible_in_page_scroll(rt: &Panel, key: &str, ctx: &str) {
+    let elements = rt.runtime().elements();
+    let find_rect = |target: &str| {
+        elements
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some(target))
+            .map(|el| el.rect)
+            .unwrap_or_else(|| panic!("{ctx}: missing element `{target}`"))
+    };
+    let viewport = find_rect("settings-page-scroll");
+    let item = find_rect(key);
+    let eps = 2.0;
+    assert!(
+        item[1] >= viewport[1] - eps && item[1] + item[3] <= viewport[1] + viewport[3] + eps,
+        "{ctx}: `{key}` rect {item:?} must be fully visible inside viewport {viewport:?}"
+    );
+}
+
 fn verify_media_widget_independence(
     rt: &mut Panel,
     host: &InMemorySettingsHost,
     audio_only: kylver_luau::LockscreenKeybindPolicy,
 ) {
     assert!(host.shell_config().lock.show_media_widget);
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in(
+            "settings-page-scroll",
+            "settings-switch-power-lock-show-media",
+        );
+        true
+    });
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(rt, "scroll to media widget toggle");
     click_control(
         rt,
         "settings-switch-power-lock-show-media",
@@ -855,6 +920,14 @@ fn verify_media_widget_independence(
     );
     assert!(!host.shell_config().lock.show_media_widget);
     assert_eq!(host.lockscreen_keybind_policy(), audio_only);
+
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", "power-lock-keys-section");
+        true
+    });
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(rt, "scroll back to lock-screen keys");
 
     click_control(
         rt,

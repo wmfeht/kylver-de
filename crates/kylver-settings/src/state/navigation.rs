@@ -216,7 +216,7 @@ pub fn parse_page_target(raw: &str) -> Option<PageTarget> {
 pub(crate) fn scroll_key_for_section(section: &str) -> Option<String> {
     match section.trim().to_ascii_lowercase().as_str() {
         "hdr" => Some("displays-hdr-section".to_owned()),
-        "lock-keys" | "lockscreen-keys" => Some("power-lock-keys-card".to_owned()),
+        "lock-keys" | "lockscreen-keys" => Some("power-lock-keys-section".to_owned()),
         _ => None,
     }
 }

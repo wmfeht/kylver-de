@@ -273,13 +273,16 @@ fn lockscreen_keys_row(state: &SettingsState) -> El {
             Some(IconName::ArrowRight),
             false,
             false,
-            |s, _| {
+            |s, tx| {
                 s.cancel_recording_keybind();
                 s.apply_page_target(&PageTarget {
                     page: SettingsPage::PowerLock,
                     section: Some("lock-keys".to_owned()),
                     connector: None,
                 });
+                if let Some(scroll_key) = s.pending_scroll_target.take() {
+                    tx.scroll_into_view_in("settings-page-scroll", &scroll_key);
+                }
             },
         ));
     option_row(

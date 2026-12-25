@@ -99,3 +99,27 @@ fn lockscreen_keybind_policy_preserves_all_eight_combinations_and_resets() {
         assert!(after_reset.lockscreen_keybind_policy.is_default());
     }
 }
+
+#[test]
+fn navigate_to_clears_pending_scroll_target_for_lock_keys() {
+    let tmp = TempDir::new().expect("tempdir");
+    let kb_path = tmp.path().join("config/keybinds.toml");
+    let mut state = SettingsState::new(make_live_host(&tmp, &kb_path), SettingsPage::Keybinds);
+    let target = crate::state::parse_page_target("power-lock#lock-keys").expect("parse target");
+    state.apply_page_target(&target);
+    assert_eq!(
+        state.pending_scroll_target.as_deref(),
+        Some("power-lock-keys-section")
+    );
+
+    let alias_target =
+        crate::state::parse_page_target("power-lock#lockscreen-keys").expect("parse alias target");
+    state.apply_page_target(&alias_target);
+    assert_eq!(
+        state.pending_scroll_target.as_deref(),
+        Some("power-lock-keys-section")
+    );
+
+    state.navigate_to(SettingsPage::Audio);
+    assert_eq!(state.pending_scroll_target, None);
+}

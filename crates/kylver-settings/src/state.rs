@@ -577,6 +577,7 @@ impl SettingsState {
     pub fn navigate_to(&mut self, page: SettingsPage) {
         let page_changed = self.page != page;
         self.page = page;
+        self.pending_scroll_target = None;
         self.open_choice = None;
         self.recording_keybind = None;
         self.confirm_reset_all = false;
