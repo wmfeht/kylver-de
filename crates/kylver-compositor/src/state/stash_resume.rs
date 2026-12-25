@@ -40,7 +40,7 @@ impl KylverState {
         }
     }
 
-    pub(super) fn finish_thawed_window(&mut self, id: WindowId) -> bool {
+    fn finish_thawed_window(&mut self, id: WindowId) -> bool {
         let is_stashed = self.core.is_window_stashed(id);
         let close_after_thaw = self.clear_stash_resume_failure(id);
         if is_stashed {
@@ -52,6 +52,13 @@ impl KylverState {
             self.mirror_window_suspend_state(id, StashSuspendState::Active);
         }
         close_after_thaw
+    }
+
+    pub(super) fn finish_background_thawed_window(&mut self, id: WindowId) {
+        if self.finish_thawed_window(id) {
+            self.wake_toplevel_for_close(id);
+            self.send_window_close_now(id);
+        }
     }
 
     pub(super) fn wake_stashed_toplevel_before_close(&mut self, id: WindowId) -> bool {

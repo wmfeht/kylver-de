@@ -7,41 +7,33 @@ use super::stash::{
 };
 use super::*;
 
-struct UnstashedFrozenFixture {
+struct FrozenResumeFixture {
     display: Display<KylverState>,
     state: KylverState,
     shell: ShellSession,
     app: DesktopClient,
     windows: DesktopShell,
+    win: ClientWindow,
     w1: WindowId,
+    activation: XdgActivationV1,
     freezer: RecordingFreezer,
 }
 
-impl UnstashedFrozenFixture {
-    fn new(socket: &str, unit: &'static str) -> Self {
+impl FrozenResumeFixture {
+    fn new(socket: &str, unit: &'static str, app_id: &str) -> Self {
         let (mut display, mut state) = test_state(socket, Size::new(1600, 900));
         let freezer = RecordingFreezer::install(&mut state, unit);
         let mut shell = ShellSession::connect(&mut display, &mut state);
         let mut app = DesktopClient::connect(&mut display, &mut state, ClientState::default());
         let windows = app.shell(6, 6);
+        let activation = app.bind::<XdgActivationV1>(1);
         let win = windows.window();
-        win.top.set_app_id("org.example.unstashed".to_owned());
+        win.top.set_app_id(app_id.to_owned());
         let w1 = app.map(&mut display, &mut state, &win);
 
         shell.sync(&mut display, &mut state, ActivitySnapshot::default());
         state.dispatch(Action::StashFocused);
         assert!(state.tick_stash_suspend(after_grace()));
-
-        freezer.log.lock().expect("log").fail_next_thaws = 1;
-        state.dispatch(Action::UnstashWindow {
-            id: w1,
-            target_workspace: 1,
-        });
-        app.pump(&mut display, &mut state);
-        shell.client.pump(&mut display, &mut state);
-        assert!(!state.core.is_window_stashed(w1));
-        assert_suspend(&state, w1, StashSuspendState::ProcessFrozen);
-        shell.client.events.shell_commands.clear();
 
         Self {
             display,
@@ -49,9 +41,37 @@ impl UnstashedFrozenFixture {
             shell,
             app,
             windows,
+            win,
             w1,
+            activation,
             freezer,
         }
+    }
+
+    fn unstashed(socket: &str, unit: &'static str) -> Self {
+        let mut fx = Self::new(socket, unit, "org.example.unstashed");
+        fx.freezer.log.lock().expect("log").fail_next_thaws = 1;
+        let w1 = fx.w1;
+        fx.state.dispatch(Action::UnstashWindow {
+            id: w1,
+            target_workspace: 1,
+        });
+        fx.pump();
+        assert!(!fx.state.core.is_window_stashed(w1));
+        assert_suspend(&fx.state, w1, StashSuspendState::ProcessFrozen);
+        fx.shell.client.events.shell_commands.clear();
+        fx
+    }
+
+    fn deferred_close(socket: &str, unit: &'static str) -> Self {
+        let mut fx = Self::new(socket, unit, "notes");
+        fx.freezer.log.lock().expect("log").fail_next_thaws = 1;
+        assert!(fx.state.close_window(fx.w1));
+        fx.pump();
+        assert_eq!(fx.state.pending_stash_resumes.get(&fx.w1), Some(&true));
+        assert_eq!(fx.app.events.close_count, 0);
+        fx.shell.client.events.shell_commands.clear();
+        fx
     }
 
     fn pump(&mut self) {
@@ -90,11 +110,38 @@ impl UnstashedFrozenFixture {
         assert_eq!(self.state.stash.window_state(self.w1), None);
         assert_retry_cleared(&self.shell, self.w1, &self.state, &self.app);
     }
+
+    fn assert_deferred_close_sent(&self) {
+        let suspended_code = u32::from(xdg_toplevel::State::Suspended);
+        let w1_last_states = &self
+            .app
+            .events
+            .toplevel_configure_history
+            .get(&self.win.top.id().protocol_id())
+            .expect("w1 configure history")
+            .last()
+            .expect("w1 configure")
+            .1;
+        assert_eq!(self.app.events.close_count, 1);
+        assert!(!self.state.pending_stash_resumes.contains_key(&self.w1));
+        assert!(!w1_last_states.contains(&suspended_code));
+        assert_suspend(&self.state, self.w1, StashSuspendState::WaylandSuspended);
+        assert!(self.state.stash.frozen_units().is_empty());
+        assert_eq!(
+            self.shell.client.events.shell_commands,
+            vec![(
+                0,
+                "notifications".to_owned(),
+                "stash-resume-cleared".to_owned(),
+                serde_json::json!([self.w1.0.to_string()]).to_string()
+            )]
+        );
+    }
 }
 
 #[test]
 fn unstashed_failed_resume_thaws_to_active_and_clears_tracking_across_client_and_unit_paths() {
-    let mut fx = UnstashedFrozenFixture::new("kylver-unstashed-client-thaw", "app-u1.scope");
+    let mut fx = FrozenResumeFixture::unstashed("kylver-unstashed-client-thaw", "app-u1.scope");
     let client_id = fx.app.server.id();
     fx.freezer.log.lock().expect("log").fail_next_thaws = 1;
     fx.state.thaw_frozen_windows_for_client(&client_id);
@@ -107,7 +154,7 @@ fn unstashed_failed_resume_thaws_to_active_and_clears_tracking_across_client_and
     assert!(fx.state.state_revision > rev_before);
     fx.assert_active_and_untracked();
 
-    let mut fx = UnstashedFrozenFixture::new("kylver-unstashed-unit-thaw", "app-u2.scope");
+    let mut fx = FrozenResumeFixture::unstashed("kylver-unstashed-unit-thaw", "app-u2.scope");
     fx.freezer.log.lock().expect("log").fail_next_thaws = 1;
     fx.app
         .map(&mut fx.display, &mut fx.state, &fx.windows.window());
@@ -122,7 +169,7 @@ fn unstashed_failed_resume_thaws_to_active_and_clears_tracking_across_client_and
 
 #[test]
 fn unstashed_failed_resume_thaws_to_active_on_backpressure_and_close_wake() {
-    let mut fx = UnstashedFrozenFixture::new("kylver-unstashed-bp-thaw", "app-u3.scope");
+    let mut fx = FrozenResumeFixture::unstashed("kylver-unstashed-bp-thaw", "app-u3.scope");
     let client_id = fx.app.server.id();
     for _ in 0..3 {
         fx.state.on_frozen_client_flush_would_block(&client_id);
@@ -130,7 +177,7 @@ fn unstashed_failed_resume_thaws_to_active_on_backpressure_and_close_wake() {
     fx.pump();
     fx.assert_active_and_untracked();
 
-    let mut fx = UnstashedFrozenFixture::new("kylver-unstashed-close-thaw", "app-u4.scope");
+    let mut fx = FrozenResumeFixture::unstashed("kylver-unstashed-close-thaw", "app-u4.scope");
     assert!(fx.state.wake_stashed_toplevel_before_close(fx.w1));
     fx.pump();
     fx.assert_active_and_untracked();
@@ -238,4 +285,49 @@ fn explicit_unstash_failure_clears_deferred_close_for_retry() {
     assert_eq!(app.events.close_count, 0);
     assert_suspend(&state, w1, StashSuspendState::Active);
     assert_retry_cleared(&shell, w1, &state, &app);
+}
+
+#[test]
+fn background_thaw_executes_deferred_close_across_all_paths() {
+    let mut fx = FrozenResumeFixture::deferred_close("kylver-bg-close-client", "app-bc1.scope");
+    let client_id = fx.app.server.id();
+    let rev = fx.state.state_revision;
+    fx.state.thaw_frozen_windows_for_client(&client_id);
+    fx.pump();
+    assert!(fx.state.state_revision > rev);
+    fx.assert_deferred_close_sent();
+
+    let mut fx = FrozenResumeFixture::deferred_close("kylver-bg-close-unit", "app-bc2.scope");
+    let rev = fx.state.state_revision;
+    let _w2 = fx
+        .app
+        .map(&mut fx.display, &mut fx.state, &fx.windows.window());
+    fx.pump();
+    assert!(fx.state.state_revision >= rev + 2);
+    fx.assert_deferred_close_sent();
+
+    let mut fx = FrozenResumeFixture::deferred_close("kylver-bg-close-bp", "app-bc3.scope");
+    let client_id = fx.app.server.id();
+    let rev = fx.state.state_revision;
+    for _ in 0..3 {
+        fx.state.on_frozen_client_flush_would_block(&client_id);
+    }
+    fx.pump();
+    assert!(fx.state.state_revision > rev);
+    fx.assert_deferred_close_sent();
+
+    let mut fx = FrozenResumeFixture::deferred_close("kylver-bg-close-activation", "app-bc4.scope");
+    fx.state.dispatch(Action::SetUrgent {
+        id: fx.w1,
+        urgent: true,
+    });
+    let tok_obj = fx.activation.get_activation_token(&fx.windows.qh, ());
+    tok_obj.commit();
+    fx.pump();
+    let token_str = fx.app.events.tokens.pop().expect("activation token");
+    let rev = fx.state.state_revision;
+    fx.activation.activate(token_str, &fx.win.surface);
+    fx.pump();
+    assert!(fx.state.state_revision > rev);
+    fx.assert_deferred_close_sent();
 }

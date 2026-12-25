@@ -249,8 +249,11 @@ impl KylverState {
             self.push_shell_state_snapshot();
             return;
         }
-        for win_id in result.downgraded {
-            let _ = self.finish_thawed_window(win_id);
+        if !result.downgraded.is_empty() {
+            for win_id in result.downgraded {
+                self.finish_background_thawed_window(win_id);
+            }
+            self.push_shell_state_snapshot();
         }
     }
 

@@ -120,7 +120,7 @@ impl KylverState {
         let mut any_cleared = false;
         for (win_id, _state) in transitions {
             any_cleared |= self.pending_stash_resumes.contains_key(&win_id);
-            let _ = self.finish_thawed_window(win_id);
+            self.finish_background_thawed_window(win_id);
         }
         if any_cleared {
             self.push_shell_state_snapshot();
@@ -144,7 +144,7 @@ impl KylverState {
         for win_id in matching_ids {
             match self.thaw_window_respecting_stash(win_id) {
                 ThawOutcome::Thawed => {
-                    let _ = self.finish_thawed_window(win_id);
+                    self.finish_background_thawed_window(win_id);
                     any_changed = true;
                 }
                 ThawOutcome::NotFrozen => {}

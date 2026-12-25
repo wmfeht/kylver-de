@@ -353,7 +353,8 @@ impl XdgActivationHandler for KylverState {
 
         match self.thaw_window_respecting_stash(id) {
             crate::stash::ThawOutcome::Thawed => {
-                let _ = self.finish_thawed_window(id);
+                self.finish_background_thawed_window(id);
+                self.push_shell_state_snapshot();
             }
             crate::stash::ThawOutcome::NotFrozen => {}
             crate::stash::ThawOutcome::Failed { error, .. } => {
