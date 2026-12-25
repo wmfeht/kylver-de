@@ -349,3 +349,157 @@ fn removing_unrelated_window_retains_selection_and_typing_stays_fast() {
         target_output: OutputId::DEFAULT,
     }));
 }
+
+fn select_weak_browser_under_gimp_query() -> (CompositorState, WindowId) {
+    let (mut state, w_browser) = search_overview();
+    let _ = reduce(&mut state, Action::OverviewSetFilter("gimp".to_owned()));
+    assert_eq!(
+        state.overview().filtered_items,
+        vec![
+            OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()),
+            OverviewItemId::Window(w_browser),
+        ]
+    );
+    let _ = reduce(
+        &mut state,
+        Action::OverviewMoveSelection(OverviewDirection::Right),
+    );
+    assert_eq!(
+        state.overview().selected_item,
+        Some(OverviewItemId::Window(w_browser))
+    );
+    let _ = reduce(&mut state, Action::OverviewPanCamera(120.0));
+    assert!(state.overview().manual_pan);
+    (state, w_browser)
+}
+
+fn assert_confirms_window_without_launch(mut state: CompositorState, window: WindowId) {
+    let fx = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, Effect::LaunchDesktopApp { .. })),
+        "confirming selected browser must not emit LaunchDesktopApp"
+    );
+    assert_eq!(state.focused, Some(window));
+}
+
+fn assert_browser_selection_and_scroll(
+    state: &CompositorState,
+    w_browser: WindowId,
+    expected_query: &str,
+    scroll: (f32, Option<usize>),
+) {
+    let (expected_camera_x, expected_col) = scroll;
+    let ov = state.overview();
+    assert_eq!(
+        (
+            ov.filter_query.as_str(),
+            ov.selected_item.as_ref(),
+            ov.manual_pan,
+            ov.preferred_col,
+        ),
+        (
+            expected_query,
+            Some(&OverviewItemId::Window(w_browser)),
+            true,
+            expected_col,
+        )
+    );
+    assert!((ov.camera_x - expected_camera_x).abs() < 1e-4);
+}
+
+#[test]
+fn trailing_space_and_removal_preserve_mixed_selection_and_scroll() {
+    let (mut state, w_browser) = select_weak_browser_under_gimp_query();
+    let saved_scroll = (state.overview().camera_x, state.overview().preferred_col);
+
+    // Appending a trailing space keeps normalized query and ranked list unchanged.
+    let fx = reduce(&mut state, Action::OverviewFilterAppend(" ".to_owned()));
+    assert_no_configure(&fx);
+    assert_browser_selection_and_scroll(&state, w_browser, "gimp ", saved_scroll);
+    assert_confirms_window_without_launch(state.clone(), w_browser);
+
+    // Removing the trailing space keeps selection and scroll position unchanged.
+    let fx = reduce(&mut state, Action::OverviewFilterPop);
+    assert_no_configure(&fx);
+    assert_browser_selection_and_scroll(&state, w_browser, "gimp", saved_scroll);
+    assert_confirms_window_without_launch(state.clone(), w_browser);
+
+    // OverviewSetFilter with trailing spaces also preserves selection and scroll.
+    let fx = reduce(&mut state, Action::OverviewSetFilter("gimp  ".to_owned()));
+    assert_no_configure(&fx);
+    assert_browser_selection_and_scroll(&state, w_browser, "gimp  ", saved_scroll);
+    assert_confirms_window_without_launch(state, w_browser);
+}
+
+#[test]
+fn substantive_query_edit_reranks_and_resets_mixed_selection() {
+    let (mut state, _) = select_weak_browser_under_gimp_query();
+    let _ = reduce(&mut state, Action::OverviewFilterAppend(" ".to_owned()));
+    let fx = reduce(&mut state, Action::OverviewSetFilter("firefox".to_owned()));
+    assert_no_configure(&fx);
+    assert_eq!(
+        (
+            state.overview().manual_pan,
+            state.overview().preferred_col,
+            state.overview().filtered_items.len(),
+        ),
+        (false, Some(0), 1)
+    );
+    assert!(matches!(
+        state.overview().selected_item,
+        Some(OverviewItemId::Window(_))
+    ));
+
+    // A non-whitespace edit back toward GIMP resets selection to the top ghost item.
+    let (mut state, w_browser) = select_weak_browser_under_gimp_query();
+    let fx = reduce(&mut state, Action::OverviewFilterPop);
+    assert_no_configure(&fx);
+    assert_eq!(
+        (
+            state.overview().filter_query.as_str(),
+            state.overview().manual_pan,
+            state.overview().preferred_col,
+        ),
+        ("gim", false, Some(0))
+    );
+    assert_eq!(
+        state.overview().filtered_items,
+        vec![
+            OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()),
+            OverviewItemId::Window(w_browser),
+        ]
+    );
+    assert_ghost_selected(&state);
+}
+
+#[test]
+fn trailing_space_does_not_clear_selection_notice_or_arm_launch() {
+    let (mut state, w_gimp, _) = gimp_and_browser_overview();
+    let _ = reduce(&mut state, Action::WindowRemoved { id: w_gimp });
+    assert_eq!(state.overview().selected_item, None);
+    assert!(state.overview().selection_notice.is_some());
+
+    let fx = reduce(&mut state, Action::OverviewFilterAppend(" ".to_owned()));
+    assert_no_configure(&fx);
+    assert_eq!(state.overview().filter_query, "gimp ");
+    assert_eq!(state.overview().selected_item, None);
+    assert!(state.overview().selection_notice.is_some());
+
+    let confirm_fx = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    assert!(
+        !confirm_fx
+            .iter()
+            .any(|e| matches!(e, Effect::LaunchDesktopApp { .. }))
+    );
+}

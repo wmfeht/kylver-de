@@ -637,30 +637,74 @@ pub(crate) fn apply_overview_filter_for_window_change(
     apply_overview_filter_for_sections(state, &sections, false, change);
 }
 
-fn apply_overview_filter_for_sections(
+pub(crate) fn apply_overview_filter_for_query_edit(
     state: &mut CompositorState,
-    sections: &[GlobalOverviewSectionInput],
-    reset_selection_to_top: bool,
-    change: OverviewWindowChange<'_>,
-) {
-    let stash_sections: Vec<GlobalOverviewSectionInput>;
-    let (target_sections, max_ghost_cards) = if state.overview.stash_only {
-        stash_sections = sections
-            .iter()
-            .filter(|s| s.kind == OverviewSectionKind::Stash)
-            .cloned()
-            .collect();
-        (stash_sections.as_slice(), 0)
-    } else {
-        (sections, state.overview.max_ghost_cards)
-    };
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    query_unchanged: bool,
+) -> bool {
+    let sections = collect_global_overview_sections(state, layout);
+    let mut stash_buf = Vec::new();
+    let (target_sections, max_ghost_cards) =
+        target_sections_and_ghost_cap(state, &sections, &mut stash_buf);
     let ranked = rank_global_overview_items(
         target_sections,
         &state.app_catalog,
         &state.overview.filter_query,
         max_ghost_cards,
     );
+    if query_unchanged && ranked == state.overview.filtered_items {
+        return false;
+    }
+    state.overview.manual_pan = false;
+    state.overview.manual_scroll = false;
+    state.overview.reveal_action = None;
+    state.overview.selection_notice = None;
+    apply_ranked_overview_items(state, ranked, true, OverviewWindowChange::None);
+    true
+}
 
+fn target_sections_and_ghost_cap<'a>(
+    state: &CompositorState,
+    sections: &'a [GlobalOverviewSectionInput],
+    stash_buf: &'a mut Vec<GlobalOverviewSectionInput>,
+) -> (&'a [GlobalOverviewSectionInput], usize) {
+    if state.overview.stash_only {
+        stash_buf.extend(
+            sections
+                .iter()
+                .filter(|s| s.kind == OverviewSectionKind::Stash)
+                .cloned(),
+        );
+        (stash_buf.as_slice(), 0)
+    } else {
+        (sections, state.overview.max_ghost_cards)
+    }
+}
+
+fn apply_overview_filter_for_sections(
+    state: &mut CompositorState,
+    sections: &[GlobalOverviewSectionInput],
+    reset_selection_to_top: bool,
+    change: OverviewWindowChange<'_>,
+) {
+    let mut stash_buf = Vec::new();
+    let (target_sections, max_ghost_cards) =
+        target_sections_and_ghost_cap(state, sections, &mut stash_buf);
+    let ranked = rank_global_overview_items(
+        target_sections,
+        &state.app_catalog,
+        &state.overview.filter_query,
+        max_ghost_cards,
+    );
+    apply_ranked_overview_items(state, ranked, reset_selection_to_top, change);
+}
+
+fn apply_ranked_overview_items(
+    state: &mut CompositorState,
+    ranked: Vec<OverviewItemId>,
+    reset_selection_to_top: bool,
+    change: OverviewWindowChange<'_>,
+) {
     let next_selected = resolve_filtered_selection(state, &ranked, reset_selection_to_top, change);
     let next_hovered = state
         .overview

@@ -13,33 +13,122 @@ fn overview_filter_bar_ghost_launch_badge_and_label_origin_badge_compile_cleanly
     assert_label_badges(&mut engine, &tokens);
 }
 
-fn assert_launch_badges(engine: &mut SsdEngine, tokens: &SemanticTokens, look: &KylverLook) {
-    // Filter bar with > 0 ghost apps uses accent styling ("Launch · N") both when 0 windows
-    // matched AND when weak window matches coexist (matched_count > 0 && ghost_count > 0).
-    let mut filter = |matched_count, ghost_count| {
-        engine.compile_overview_hud(
-            OverviewHudSpec::FilterBar(&OverviewFilterBarSpec {
-                query: "gimp".to_owned(),
-                matched_count,
-                total_count: 5,
-                ghost_count,
-                workspace: 1,
-                max_width: 400,
-                ..OverviewFilterBarSpec::default()
-            }),
-            ThemeRef::new(tokens, 1),
-        )
-    };
-    let ghost_only_bar = filter(0, 2);
-    let ghost_with_weak_matches_bar = filter(2, 2);
-    let normal_match_bar = filter(2, 0);
-    let zero_bar = filter(0, 0);
-    assert_ne!(ghost_only_bar.cache_key, zero_bar.cache_key);
-    assert_ne!(
-        ghost_with_weak_matches_bar.cache_key,
-        normal_match_bar.cache_key
-    );
+fn badge_filter_spec(
+    matched_count: usize,
+    ghost_count: usize,
+    selected_action: Option<OverviewSelectedAction>,
+) -> OverviewFilterBarSpec {
+    OverviewFilterBarSpec {
+        query: "gimp".to_owned(),
+        matched_count,
+        total_count: 5,
+        ghost_count,
+        selected_action,
+        workspace: 1,
+        max_width: 400,
+        ..OverviewFilterBarSpec::default()
+    }
+}
 
+fn assert_badge_labels() {
+    let cases = [
+        (0, 2, "Launch · 2"),
+        (1, 1, "1 app · 1 window"),
+        (2, 2, "2 apps · 2 windows"),
+        (2, 1, "1 app · 2 windows"),
+        (1, 2, "2 apps · 1 window"),
+        (2, 0, "2 / 5"),
+        (0, 0, "0 / 5"),
+    ];
+    for (matched, ghosts, expected) in cases {
+        let spec = badge_filter_spec(matched, ghosts, None);
+        assert_eq!(filter_bar_match_count_label(&spec), expected);
+    }
+
+    let action_cases = [
+        (
+            Some(OverviewSelectedAction::Launch("GIMP".to_owned())),
+            Some("Launch GIMP"),
+        ),
+        (
+            Some(OverviewSelectedAction::Switch("Firefox".to_owned())),
+            Some("Switch to Firefox"),
+        ),
+        (
+            Some(OverviewSelectedAction::Restore("Notes".to_owned())),
+            Some("Restore Notes"),
+        ),
+        (None, None),
+    ];
+    for (action, expected) in action_cases {
+        let spec = badge_filter_spec(1, 1, action);
+        assert_eq!(filter_bar_action_label(&spec).as_deref(), expected);
+    }
+}
+
+fn assert_launch_badges(engine: &mut SsdEngine, tokens: &SemanticTokens, look: &KylverLook) {
+    assert_badge_labels();
+    let mut compile = |spec: OverviewFilterBarSpec| {
+        engine.compile_overview_hud(OverviewHudSpec::FilterBar(&spec), ThemeRef::new(tokens, 1))
+    };
+
+    let ghost_only_bar = compile(badge_filter_spec(
+        0,
+        2,
+        Some(OverviewSelectedAction::Launch("GIMP".to_owned())),
+    ));
+    let mixed_launch_bar = compile(badge_filter_spec(
+        1,
+        1,
+        Some(OverviewSelectedAction::Launch("GIMP".to_owned())),
+    ));
+    let mixed_switch_bar = compile(badge_filter_spec(
+        1,
+        1,
+        Some(OverviewSelectedAction::Switch("Firefox".to_owned())),
+    ));
+    let normal_match_bar = compile(badge_filter_spec(2, 0, None));
+    let zero_bar = compile(badge_filter_spec(0, 0, None));
+
+    let keys = std::collections::BTreeSet::from([
+        ghost_only_bar.cache_key,
+        mixed_launch_bar.cache_key,
+        mixed_switch_bar.cache_key,
+        normal_match_bar.cache_key,
+        zero_bar.cache_key,
+    ]);
+    assert_eq!(keys.len(), 5);
+    assert_eq!(
+        (
+            ghost_only_bar.height,
+            mixed_switch_bar.height,
+            normal_match_bar.height,
+        ),
+        (
+            OVERVIEW_FILTER_BAR_ACTION_HEIGHT,
+            OVERVIEW_FILTER_BAR_ACTION_HEIGHT,
+            OVERVIEW_FILTER_BAR_HEIGHT,
+        )
+    );
+    assert_launch_badge_colors(
+        look,
+        (&ghost_only_bar, &mixed_launch_bar, &mixed_switch_bar),
+        (&normal_match_bar, &zero_bar),
+    );
+    assert_long_mixed_action_clipped(engine, tokens);
+}
+
+fn assert_launch_badge_colors(
+    look: &KylverLook,
+    launch_and_mixed: (
+        &CompiledOverviewHud,
+        &CompiledOverviewHud,
+        &CompiledOverviewHud,
+    ),
+    normal_and_zero: (&CompiledOverviewHud, &CompiledOverviewHud),
+) {
+    let (ghost_only_bar, mixed_launch_bar, mixed_switch_bar) = launch_and_mixed;
+    let (normal_match_bar, zero_bar) = normal_and_zero;
     let danger_rgba = look.text_danger.premul_srgb(1.0);
     let accent_fill_rgba = look.kit.alpha(look.accent, 0.18).premul_srgb(1.0);
     assert!(has_color(&zero_bar.instances, danger_rgba));
@@ -49,11 +138,38 @@ fn assert_launch_badges(engine: &mut SsdEngine, tokens: &SemanticTokens, look: &
         "ghost-only filter bar must render accent Launch badge"
     );
     assert!(
-        !has_color(&ghost_with_weak_matches_bar.instances, danger_rgba)
-            && has_color(&ghost_with_weak_matches_bar.instances, accent_fill_rgba),
-        "ghost + weak window matches (matched_count > 0 && ghost_count > 0) must still render accent Launch badge"
+        !has_color(&mixed_launch_bar.instances, danger_rgba)
+            && has_color(&mixed_launch_bar.instances, accent_fill_rgba),
+        "mixed filter bar with Launch selected must render accent Launch styling"
     );
-    assert_normal_badge(&normal_match_bar, accent_fill_rgba);
+    assert!(
+        !has_color(&mixed_switch_bar.instances, danger_rgba)
+            && !has_color(&mixed_switch_bar.instances, accent_fill_rgba),
+        "mixed filter bar with Switch selected must not render Launch accent fill"
+    );
+    assert_normal_badge(normal_match_bar, accent_fill_rgba);
+}
+
+fn assert_long_mixed_action_clipped(engine: &mut SsdEngine, tokens: &SemanticTokens) {
+    let long_action = engine.compile_overview_hud(
+        OverviewHudSpec::FilterBar(&OverviewFilterBarSpec {
+            query: "gimp".to_owned(),
+            matched_count: 1,
+            total_count: 5,
+            ghost_count: 1,
+            selected_action: Some(OverviewSelectedAction::Switch(
+                "Extremely Long Browser Window Title That Must Truncate Cleanly".to_owned(),
+            )),
+            max_width: OVERVIEW_FILTER_BAR_MIN_WIDTH,
+            ..OverviewFilterBarSpec::default()
+        }),
+        ThemeRef::new(tokens, 1),
+    );
+    assert_clipped(
+        &long_action.instances,
+        (long_action.width, long_action.height),
+        "narrow 320px mixed filter bar with long action label",
+    );
 }
 
 fn assert_normal_badge(normal_match_bar: &CompiledOverviewHud, accent_fill_rgba: [f32; 4]) {

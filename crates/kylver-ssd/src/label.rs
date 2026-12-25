@@ -25,9 +25,9 @@ use crate::overview_card::{
     normalize_card_frame_size, overview_card_frame_cache_key,
 };
 use crate::overview_filter::{
-    CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_FILTER_BAR_HEIGHT,
-    OVERVIEW_STASH_FILTER_KEY, OverviewEmptyStateSpec, OverviewFilterBarSpec, build_empty_state_el,
-    build_filter_bar_el, overview_empty_state_cache_key, overview_filter_bar_cache_key,
+    CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_STASH_FILTER_KEY,
+    OverviewEmptyStateSpec, OverviewFilterBarSpec, build_empty_state_el, build_filter_bar_el,
+    filter_bar_height, overview_empty_state_cache_key, overview_filter_bar_cache_key,
     quantize_empty_state_width, quantize_filter_bar_width,
 };
 use crate::overview_ghost::{
@@ -307,7 +307,7 @@ impl OverviewView<'_> {
         match self {
             Self::FilterBar(spec) => ViewKey {
                 width: quantize_filter_bar_width(spec.max_width),
-                height: OVERVIEW_FILTER_BAR_HEIGHT,
+                height: filter_bar_height(spec),
                 cache_key: overview_filter_bar_cache_key(spec, theme_revision),
             },
             Self::EmptyState(spec) => ViewKey {

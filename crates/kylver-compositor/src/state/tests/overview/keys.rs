@@ -748,3 +748,98 @@ fn overview_mod_return_restores_stashed_window_to_origin_and_swallows_otherwise(
     assert_swallowed(&state, &[("Return", MOD), ("KP_Enter", MOD)]);
     let _ = w1;
 }
+
+fn mixed_gimp_browser_state() -> (Display<KylverState>, KylverState, WindowId) {
+    let (display, mut state) = test_state("kylver-overview-mixed-448", Size::new(1280, 720));
+    let w_browser = add_window(&mut state, "org.mozilla.firefox", "GitHub - issue merge pr");
+    state.dispatch(Action::SyncAppCatalog(vec![
+        kylver_core::AppCatalogEntry {
+            desktop_id: "org.gimp.GIMP".to_owned(),
+            name: "GIMP".to_owned(),
+            app_id: "gimp".to_owned(),
+            exec_basename: "gimp".to_owned(),
+            ..kylver_core::AppCatalogEntry::default()
+        },
+        kylver_core::AppCatalogEntry {
+            desktop_id: "firefox".to_owned(),
+            name: "Firefox".to_owned(),
+            app_id: "org.mozilla.firefox".to_owned(),
+            exec_basename: "firefox".to_owned(),
+            ..kylver_core::AppCatalogEntry::default()
+        },
+    ]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    (display, state, w_browser)
+}
+
+fn assert_filter_bar_labels(state: &KylverState, count: &str, action: &str) {
+    let spec = crate::state::overview::build_overview_filter_bar_spec(state, 480);
+    assert_eq!(
+        (
+            kylver_ssd::filter_bar_match_count_label(&spec),
+            kylver_ssd::filter_bar_action_label(&spec),
+        ),
+        (count.to_owned(), Some(action.to_owned()))
+    );
+}
+
+fn assert_enter_switches_to(state: &mut KylverState, window: WindowId) {
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Return")));
+    assert_eq!(
+        (state.core.is_overview_active(), state.core.focused_window()),
+        (false, Some(window))
+    );
+}
+
+#[test]
+fn mixed_results_filter_bar_counts_both_types_and_preserves_browser_on_space() {
+    let (_display, mut state, w_browser) = mixed_gimp_browser_state();
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Launch GIMP");
+
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Right")));
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Switch to Firefox");
+
+    // Space keeps the browser selected and Enter switches to it.
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "space")));
+    assert_eq!(
+        (
+            state.core.overview().filter_query.as_str(),
+            state.core.overview().selected_item.as_ref(),
+        ),
+        ("gimp ", Some(&OverviewItemId::Window(w_browser)))
+    );
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Switch to Firefox");
+    assert_enter_switches_to(&mut state, w_browser);
+
+    // Removing the trailing space keeps the browser selected and Enter switches to it.
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Right")));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "space")));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "BackSpace")));
+    assert_eq!(
+        (
+            state.core.overview().filter_query.as_str(),
+            state.core.overview().selected_item.as_ref(),
+        ),
+        ("gimp", Some(&OverviewItemId::Window(w_browser)))
+    );
+    assert_enter_switches_to(&mut state, w_browser);
+
+    // Substantive edit re-ranks normally and selects the top ghost item.
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Right")));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "BackSpace")));
+    assert_eq!(
+        (
+            state.core.overview().filter_query.as_str(),
+            state.core.overview().selected_item.as_ref(),
+        ),
+        (
+            "gim",
+            Some(&OverviewItemId::GhostApp("org.gimp.GIMP".to_owned())),
+        )
+    );
+}
