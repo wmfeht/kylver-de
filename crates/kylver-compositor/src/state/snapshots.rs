@@ -39,6 +39,7 @@ impl KylverState {
             scroll_x: ov.camera_x,
             scroll_y: ov.camera_y,
             stashed_window_count: self.core.stash_len(),
+            stash_only: ov.stash_only,
         })
     }
 

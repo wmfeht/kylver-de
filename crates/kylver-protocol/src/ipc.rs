@@ -286,6 +286,10 @@ pub enum OverviewAction {
         #[serde(default)]
         query: String,
     },
+    SetStashFilter {
+        #[serde(default)]
+        enabled: bool,
+    },
 }
 
 /// Live global window overview state embedded in [`CompositorSnapshot`].
@@ -324,6 +328,8 @@ pub struct OverviewSnapshot {
     /// Number of stashed windows currently residing in the hidden Window Stash.
     #[serde(default)]
     pub stashed_window_count: usize,
+    #[serde(default)]
+    pub stash_only: bool,
 }
 
 /// Screen and video capture control actions dispatched via IPC or `kylver_shell_v1`.

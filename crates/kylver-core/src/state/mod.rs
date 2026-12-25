@@ -362,11 +362,7 @@ impl CompositorState {
 
     #[must_use]
     pub fn overview_target_viewport(&self) -> ((f32, f32), Rect) {
-        let top_hud_inset = if self.overview.is_filtered() {
-            OVERVIEW_FILTER_HUD_INSET
-        } else {
-            0.0
-        };
+        let top_hud_inset = OVERVIEW_FILTER_HUD_INSET;
         let (origin, out_w, out_h, top_inset) = self.focused_output_state().map_or_else(
             || {
                 (

@@ -365,6 +365,7 @@ impl StageBSceneHost {
         }
         let empty_spec = OverviewEmptyStateSpec {
             query: filter_spec.query,
+            stash_only: filter_spec.stash_only,
             workspace: filter_spec.workspace,
             max_width: filter_spec.max_width,
         };
@@ -398,21 +399,10 @@ impl StageBSceneHost {
         }
         let max_hud_width = ov.viewport.out_w.saturating_sub(48).max(1);
         let overview = state.core.overview();
-        let filtered_total = overview.filtered_items.len();
-        let ghost_count = overview
-            .filtered_items
-            .iter()
-            .filter(|item| item.ghost_app_id().is_some())
-            .count();
-        let filter_spec = OverviewFilterBarSpec {
-            query: overview.filter_query.clone(),
-            matched_count: overview.items.len(),
-            total_count: overview.all_items.len(),
-            ghost_count,
-            workspace: overview.workspace,
-            max_width: max_hud_width,
-        };
-        self.finish_overview_hud_bar(state, ov, (filter_spec, filtered_total == 0, updated));
+        let show_empty = overview.is_filtered() && overview.filtered_items.is_empty();
+        let filter_spec =
+            crate::state::overview::build_overview_filter_bar_spec(state, max_hud_width);
+        self.finish_overview_hud_bar(state, ov, (filter_spec, show_empty, updated));
     }
 
     fn sync_overview_target_strip(

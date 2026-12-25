@@ -32,6 +32,7 @@ mod overview_guards;
 mod overview_layout;
 mod overview_navigation;
 mod overview_selection;
+mod overview_stash;
 mod per_monitor_workspaces;
 mod resize_edges;
 mod session_lock;

@@ -114,6 +114,12 @@ fn overview_confirmation(action: &OverviewAction) -> String {
                 format!("Overview filter set to {query:?}")
             }
         }
+        OverviewAction::SetStashFilter { enabled: true } => {
+            "Filtered overview to stashed windows".to_owned()
+        }
+        OverviewAction::SetStashFilter { enabled: false } => {
+            "Cleared overview stash filter".to_owned()
+        }
     }
 }
 

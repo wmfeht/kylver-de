@@ -566,6 +566,8 @@ pub enum Action {
     OverviewFilterClear,
     /// Replace the active overview filter query directly (used by IPC / `kylverctl`).
     OverviewSetFilter(String),
+    OverviewToggleStashFilter,
+    OverviewSetStashFilter(bool),
     /// Register a newly connected or virtual display output.
     OutputAdded(OutputCoreState),
     OutputAddedWithIdentity {

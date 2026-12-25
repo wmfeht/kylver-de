@@ -233,6 +233,20 @@ pub(crate) fn handle_set_filter(ctx: &mut ReduceCtx<'_, '_>, query: String) {
     }
 }
 
+pub(crate) fn handle_toggle_stash_filter(ctx: &mut ReduceCtx<'_, '_>) {
+    if ctx.state.overview.active {
+        ctx.state.overview.stash_only = !ctx.state.overview.stash_only;
+        finish_filter_mutation(ctx);
+    }
+}
+
+pub(crate) fn handle_set_stash_filter(ctx: &mut ReduceCtx<'_, '_>, enabled: bool) {
+    if ctx.state.overview.active && ctx.state.overview.stash_only != enabled {
+        ctx.state.overview.stash_only = enabled;
+        finish_filter_mutation(ctx);
+    }
+}
+
 fn find_origin_section_index(state: &CompositorState) -> usize {
     state
         .overview

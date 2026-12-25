@@ -291,6 +291,7 @@ fn sync_overview_after_workspace_preview(
 ) {
     ctx.state.overview.workspace = target_ws;
     ctx.state.overview.filter_query.clear();
+    ctx.state.overview.stash_only = false;
     overview::refresh_overview_items(ctx.state, ctx.layout);
     let from_focused = prefer_focused
         .then_some(ctx.state.focused)

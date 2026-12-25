@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use kylver_core::{StashSuspendState, WindowId};
+use kylver_core::{Rect, StashSuspendState, WindowId};
 use kylver_kit::KylverLook;
 use kylver_kit::fonts::register_shell_fonts_on_runtime;
 use kylver_kit::icons::{self, IconName};
@@ -26,9 +26,9 @@ use crate::overview_card::{
 };
 use crate::overview_filter::{
     CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_FILTER_BAR_HEIGHT,
-    OverviewEmptyStateSpec, OverviewFilterBarSpec, build_empty_state_el, build_filter_bar_el,
-    overview_empty_state_cache_key, overview_filter_bar_cache_key, quantize_empty_state_width,
-    quantize_filter_bar_width,
+    OVERVIEW_STASH_FILTER_KEY, OverviewEmptyStateSpec, OverviewFilterBarSpec, build_empty_state_el,
+    build_filter_bar_el, overview_empty_state_cache_key, overview_filter_bar_cache_key,
+    quantize_empty_state_width, quantize_filter_bar_width,
 };
 use crate::overview_ghost::{
     CompiledOverviewGhostCard, OverviewGhostCardSpec, build_ghost_card_el,
@@ -242,8 +242,7 @@ enum LabelViewKind {
         height: u32,
     },
     OverviewEmptyState {
-        query: String,
-        workspace: u32,
+        spec: OverviewEmptyStateSpec,
         height: u32,
     },
     OverviewTargetStrip {
@@ -349,8 +348,7 @@ impl OverviewView<'_> {
                 height,
             },
             Self::EmptyState(spec) => LabelViewKind::OverviewEmptyState {
-                query: spec.query.clone(),
-                workspace: spec.workspace,
+                spec: spec.clone(),
                 height,
             },
             Self::TargetStrip(spec) => LabelViewKind::OverviewTargetStrip {
@@ -427,6 +425,7 @@ impl CompiledView for CompiledOverviewHud {
             height: key.height,
             cache_key: key.cache_key,
             instances,
+            stash_button_rect: None,
         }
     }
 }
@@ -710,7 +709,32 @@ impl LabelCompiler {
         look: &KylverLook,
         theme_revision: u64,
     ) -> CompiledOverviewHud {
-        self.compile_overview(OverviewView::FilterBar(spec), look, theme_revision)
+        self.prepare_runtime(look, theme_revision);
+        let key = OverviewView::FilterBar(spec).key(theme_revision);
+        let cache_key = key.cache_key;
+        if let Some(cached) = self.hud_cache.get(&cache_key) {
+            return cached.clone();
+        }
+        let kind = OverviewView::FilterBar(spec).into_kind(key.height);
+        let instances = self.render_view((key.width, key.height), kind, look);
+        let stash_button_rect = self
+            .runtime
+            .elements()
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some(OVERVIEW_STASH_FILTER_KEY))
+            .map(|el| Rect::new(el.rect[0], el.rect[1], el.rect[2], el.rect[3]));
+        let compiled = CompiledOverviewHud {
+            width: key.width,
+            height: key.height,
+            cache_key,
+            instances,
+            stash_button_rect,
+        };
+        if self.hud_cache.len() >= MAX_COMPILED_HUD_CACHE {
+            self.hud_cache.clear();
+        }
+        self.hud_cache.insert(cache_key, compiled.clone());
+        compiled
     }
 
     /// Compiles an overview empty-state HUD pill on the shared Rune runtime and glyph atlas.
@@ -786,11 +810,9 @@ fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El
         LabelViewKind::OverviewFilterBar { spec, height } => {
             build_filter_bar_el(&state.look, spec, *height)
         }
-        LabelViewKind::OverviewEmptyState {
-            query,
-            workspace,
-            height,
-        } => build_empty_state_el(&state.look, query, *workspace, *height),
+        LabelViewKind::OverviewEmptyState { spec, height } => {
+            build_empty_state_el(&state.look, spec, *height)
+        }
         LabelViewKind::OverviewTargetStrip { spec, height } => {
             build_target_strip_el(&state.look, spec, *height)
         }

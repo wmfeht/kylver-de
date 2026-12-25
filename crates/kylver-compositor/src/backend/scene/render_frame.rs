@@ -234,7 +234,7 @@ fn build_overview_emit_ctx<'a>(
         .as_ref()
         .map_or_else(|| state.core.top_inset(), |o| o.insets.top)
         .max(0);
-    let has_filter_bar = prepared.overview_active && !state.core.overview().filter_query.is_empty();
+    let has_filter_bar = prepared.overview_active;
     let avail_top = top_inset as f32
         + if has_filter_bar {
             OVERVIEW_FILTER_HUD_INSET

@@ -134,7 +134,7 @@ mod monitor_config;
 mod monitor_layout;
 mod output_color;
 mod outputs;
-mod overview;
+pub(crate) mod overview;
 mod overview_keys;
 mod overview_rescue;
 mod placement;
@@ -695,6 +695,7 @@ pub struct KylverState {
     pub terminal_cmd: String,
     /// Whether a right-button drag pan is currently active inside overview mode.
     overview_pan_drag: bool,
+    pub(crate) overview_stash_hovered: bool,
     /// Active libinput multi-finger touchpad swipe gesture state.
     active_swipe: Option<ActiveSwipeGesture>,
     /// Cached `(1-based tab index, total tabs)` per `(workspace, window_id)` snapshotted before

@@ -167,7 +167,7 @@ pub fn compute_global_overview_layout(
 ) -> GlobalOverviewLayout {
     let grid = Grid::new(input);
     let query = input.filter_query.trim();
-    if query.is_empty() {
+    if query.is_empty() && !input.stash_only {
         grid.sections()
     } else {
         grid.filtered(query)
@@ -366,7 +366,7 @@ impl<'a> Grid<'a> {
             return;
         }
         let input = self.input;
-        let avail_top = self.top_inset + OVERVIEW_TOP_MARGIN;
+        let avail_top = self.top_inset + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
         let avail_h = (self.out_h - OVERVIEW_BOTTOM_MARGIN - avail_top).max(1.0);
         let viewport_mid_y = avail_top + avail_h * 0.5;
         // Compute symmetric vertical centering overscroll bounds `[min_camera_y, max_camera_y]`.
@@ -429,13 +429,27 @@ impl<'a> Grid<'a> {
         let input = self.input;
         let cell_size = self.layout.cell_size;
         let card_gap = self.card_gap;
+        let (stash_sections, rank_sections, max_ghosts) = if input.stash_only {
+            let only_stash: Vec<GlobalOverviewSectionInput> = input
+                .sections
+                .iter()
+                .filter(|s| s.kind == OverviewSectionKind::Stash)
+                .cloned()
+                .collect();
+            (Some(only_stash), None, 0)
+        } else {
+            (None, Some(input.sections.as_slice()), input.max_ghost_cards)
+        };
+        let target_sections = stash_sections
+            .as_deref()
+            .unwrap_or_else(|| rank_sections.unwrap_or(&[]));
         let ranked = rank_global_overview_items(
-            &input.sections,
+            target_sections,
             input.app_catalog,
             trimmed_query,
-            input.max_ghost_cards,
+            max_ghosts,
         );
-        let win_lookup = window_lookup(&input.sections);
+        let win_lookup = window_lookup(target_sections);
 
         let avail_top = self.top_inset + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
         let avail_h = (self.out_h - OVERVIEW_BOTTOM_MARGIN - avail_top).max(1.0);

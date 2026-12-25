@@ -434,3 +434,66 @@ fn assert_no_ghosts(snapshot: &OverviewSnapshot) {
     assert!(snapshot.ghost_app_ids.is_empty());
     assert_eq!(snapshot.selected_ghost_app_id, None);
 }
+
+#[test]
+fn focus_command_points_to_unstash_for_stashed_window_and_stash_filter_ipc_works() {
+    use kylver_core::Size;
+    use smithay::reexports::wayland_server::Display;
+
+    let display: Display<KylverState> = Display::new().expect("create display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-ipc-focus-stash-hint".to_owned(),
+        Size::new(1280, 720),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("create state");
+
+    let w1 = state.core.allocate_window_id();
+    let w2 = state.core.allocate_window_id();
+    state.dispatch(Action::WindowAdded { id: w1 });
+    state.dispatch(Action::WindowAdded { id: w2 });
+    state.dispatch(Action::StashWindow(w1));
+
+    let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+        handle_request(&mut state, ControlRequest::WindowFocus { id: w1.0 })
+    else {
+        panic!("expected Err when focusing stashed window");
+    };
+    assert!(message.contains("stashed"), "{message}");
+    assert!(
+        message.contains(&format!("kylverctl window unstash {}", w1.0)),
+        "{message}"
+    );
+    assert_eq!(state.core.focused_window(), Some(w2));
+
+    let DispatchOutcome::Immediate(ControlResponse::Err { message: missing }) =
+        handle_request(&mut state, ControlRequest::WindowFocus { id: 9999 })
+    else {
+        panic!("expected Err for missing window");
+    };
+    assert_eq!(missing, "window 9999 not found");
+
+    let _ = handle_request(
+        &mut state,
+        ControlRequest::Overview {
+            action: OverviewAction::Open,
+        },
+    );
+    let DispatchOutcome::Immediate(ControlResponse::Ok { data, .. }) = handle_request(
+        &mut state,
+        ControlRequest::Overview {
+            action: OverviewAction::SetStashFilter { enabled: true },
+        },
+    ) else {
+        panic!("expected Ok for SetStashFilter");
+    };
+    let snap: OverviewSnapshot =
+        serde_json::from_value(data.expect("stash filter data")).expect("decode OverviewSnapshot");
+    assert!(snap.stash_only);
+    assert_eq!(snap.stashed_window_count, 1);
+    assert_eq!(snap.window_ids, vec![w1.0]);
+}

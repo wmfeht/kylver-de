@@ -4,11 +4,15 @@
 //! indicator hit testing on [`KylverState`].
 
 use kylver_core::{
-    Action, DEFAULT_OVERVIEW_LABEL_GAP, OVERVIEW_FILTER_HUD_INSET, OverviewItemId, OverviewState,
-    ReconciledWindow, Rect, WindowId, hit_test_card_or_label_scrolled,
+    Action, DEFAULT_OVERVIEW_LABEL_GAP, OVERVIEW_FILTER_BAR_TOP_MARGIN, OVERVIEW_FILTER_HUD_INSET,
+    OverviewItemId, OverviewState, ReconciledWindow, Rect, WindowId,
+    hit_test_card_or_label_scrolled,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
-use kylver_ssd::{DEFAULT_LABEL_HEIGHT, hit_test_tab_segment, quantize_label_width};
+use kylver_ssd::{
+    DEFAULT_LABEL_HEIGHT, OverviewFilterBarSpec, OverviewHudSpec, ThemeRef, hit_test_tab_segment,
+    quantize_label_width,
+};
 use smithay::{
     input::pointer::MotionEvent,
     utils::{Logical, Point, SERIAL_COUNTER},
@@ -52,13 +56,158 @@ struct TabHitContext<'a> {
     theme_rev: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverviewFilterBarHit {
+    None,
+    Bar,
+    StashToggle,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OverviewBarPlacement {
+    pub(crate) viewport_w: f32,
+    pub(crate) top_inset: i32,
+    pub(crate) bar_w: f32,
+    pub(crate) bar_h: f32,
+}
+
+pub(crate) fn overview_filter_bar_rect(placement: OverviewBarPlacement) -> Rect {
+    Rect::new(
+        (placement.viewport_w - placement.bar_w) * 0.5,
+        (placement.top_inset + OVERVIEW_FILTER_BAR_TOP_MARGIN) as f32,
+        placement.bar_w,
+        placement.bar_h,
+    )
+}
+
+fn bar_hit_for_rect(
+    bar_rect: Rect,
+    stash_chip: Option<Rect>,
+    pt: Point<f32, Logical>,
+) -> OverviewFilterBarHit {
+    if !bar_rect.contains(pt.x, pt.y) {
+        return OverviewFilterBarHit::None;
+    }
+    let hit_chip = stash_chip.is_some_and(|chip| {
+        Rect::new(
+            bar_rect.x + chip.x,
+            bar_rect.y + chip.y,
+            chip.width,
+            chip.height,
+        )
+        .contains(pt.x, pt.y)
+    });
+    if hit_chip {
+        OverviewFilterBarHit::StashToggle
+    } else {
+        OverviewFilterBarHit::Bar
+    }
+}
+
+pub(crate) fn build_overview_filter_bar_spec(
+    state: &KylverState,
+    max_width: u32,
+) -> OverviewFilterBarSpec {
+    let overview = state.core.overview();
+    let stash_count = state.core.stash_len();
+    let ghost_count = overview
+        .filtered_items
+        .iter()
+        .filter(|item| item.ghost_app_id().is_some())
+        .count();
+    let total_count = if overview.stash_only {
+        stash_count
+    } else {
+        overview.all_items.len()
+    };
+    OverviewFilterBarSpec {
+        query: overview.filter_query.clone(),
+        matched_count: overview.items.len(),
+        total_count,
+        ghost_count,
+        stash_count,
+        stash_only: overview.stash_only,
+        stash_hovered: state.overview_stash_hovered,
+        workspace: overview.workspace,
+        max_width,
+    }
+}
+
 impl KylverState {
-    fn overview_viewport_rect(&self, overview: &OverviewState) -> Rect {
-        let top_hud_inset = if overview.filter_query.is_empty() {
-            0.0
-        } else {
-            OVERVIEW_FILTER_HUD_INSET
-        };
+    fn overview_output_metrics(&self) -> (f32, f32, f32, i32) {
+        match self.core.output(self.core.focused_output()) {
+            Some(o) => (
+                o.logical_rect.x,
+                o.logical_rect.y,
+                o.logical_rect.width.max(1.0),
+                o.insets.top.max(0),
+            ),
+            None => (
+                0.0,
+                0.0,
+                self.core.output_size().width.max(1) as f32,
+                self.core.top_inset().max(0),
+            ),
+        }
+    }
+
+    fn compiled_overview_filter_bar(&mut self) -> (Rect, Option<Rect>) {
+        let (origin_x, origin_y, out_w, top_inset) = self.overview_output_metrics();
+        let max_hud_width = (out_w.round().max(1.0) as u32).saturating_sub(48).max(1);
+        let spec = build_overview_filter_bar_spec(self, max_hud_width);
+        let snap = self.theme_store.snapshot();
+        let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
+        let compiled = self.ssd_engine.compile_overview_hud(
+            OverviewHudSpec::FilterBar(&spec),
+            ThemeRef::new(&snap.tokens, theme_rev),
+        );
+        let local_bar = overview_filter_bar_rect(OverviewBarPlacement {
+            viewport_w: out_w,
+            top_inset,
+            bar_w: compiled.width as f32,
+            bar_h: compiled.height as f32,
+        });
+        let bar_rect = Rect::new(
+            origin_x + local_bar.x,
+            origin_y + local_bar.y,
+            local_bar.width,
+            local_bar.height,
+        );
+        (bar_rect, compiled.stash_button_rect)
+    }
+
+    pub(crate) fn overview_filter_bar_hit(
+        &mut self,
+        pt: Point<f32, Logical>,
+    ) -> OverviewFilterBarHit {
+        if !self.core.is_overview_active() {
+            return OverviewFilterBarHit::None;
+        }
+        if !pt.x.is_finite() || !pt.y.is_finite() {
+            return OverviewFilterBarHit::None;
+        }
+        let (bar_rect, stash_chip) = self.compiled_overview_filter_bar();
+        bar_hit_for_rect(bar_rect, stash_chip, pt)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overview_stash_control_rect(&mut self) -> Option<Rect> {
+        if !self.core.is_overview_active() {
+            return None;
+        }
+        let (bar_rect, stash_chip) = self.compiled_overview_filter_bar();
+        stash_chip.map(|chip| {
+            Rect::new(
+                bar_rect.x + chip.x,
+                bar_rect.y + chip.y,
+                chip.width,
+                chip.height,
+            )
+        })
+    }
+
+    fn overview_viewport_rect(&self, _overview: &OverviewState) -> Rect {
+        let top_hud_inset = OVERVIEW_FILTER_HUD_INSET;
         match self.core.output(self.core.focused_output()) {
             Some(o) => {
                 let top_clip = o.insets.top.max(0) as f32 + top_hud_inset;
@@ -185,6 +334,14 @@ impl KylverState {
         }
     }
 
+    fn set_overview_stash_hovered(&mut self, hovered: bool) {
+        if self.overview_stash_hovered != hovered {
+            self.overview_stash_hovered = hovered;
+            self.decorations_dirty = true;
+            self.needs_redraw = true;
+        }
+    }
+
     fn forward_overview_motion_to_panel(
         &mut self,
         panel_hit: (crate::focus::FocusTarget, Point<f64, Logical>),
@@ -207,6 +364,24 @@ impl KylverState {
         self.sync_cursor_output_membership();
         if self.core.overview().hovered_item.is_some() {
             self.dispatch(Action::OverviewHoverItem(None));
+        }
+        self.set_overview_stash_hovered(false);
+    }
+
+    fn update_overview_hover(&mut self, over_badge: bool, next: Point<f64, Logical>) {
+        let bar_hit = if over_badge {
+            OverviewFilterBarHit::None
+        } else {
+            self.overview_filter_bar_hit((next.x as f32, next.y as f32).into())
+        };
+        self.set_overview_stash_hovered(bar_hit == OverviewFilterBarHit::StashToggle);
+        let hovered = if over_badge || bar_hit != OverviewFilterBarHit::None {
+            None
+        } else {
+            self.overview_item_at(next.x as f32, next.y as f32)
+        };
+        if hovered != self.core.overview().hovered_item {
+            self.dispatch(Action::OverviewHoverItem(hovered));
         }
     }
 
@@ -255,15 +430,7 @@ impl KylverState {
             pointer.frame(self);
         }
         self.sync_cursor_output_membership();
-
-        let hovered = if over_badge {
-            None
-        } else {
-            self.overview_item_at(next.x as f32, next.y as f32)
-        };
-        if hovered != self.core.overview().hovered_item {
-            self.dispatch(Action::OverviewHoverItem(hovered));
-        }
+        self.update_overview_hover(over_badge, next);
     }
 
     fn hit_test_tab_strip_entry(

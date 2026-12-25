@@ -308,6 +308,7 @@ fn apply_overview_layout(state: &mut CompositorState, layout: &mut Option<&mut d
         sections,
         app_catalog: &state.app_catalog,
         filter_query: &state.overview.filter_query,
+        stash_only: state.overview.stash_only,
         selected: state.overview.selected_item.as_ref(),
         hovered: state.overview.hovered_item.as_ref(),
         output_size: state.output_size,

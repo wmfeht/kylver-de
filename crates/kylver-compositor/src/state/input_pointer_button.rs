@@ -96,6 +96,14 @@ impl KylverState {
     }
 
     fn handle_overview_left_click(&mut self, px: f32, py: f32, time_msec: u32) {
+        match self.overview_filter_bar_hit((px, py).into()) {
+            super::overview::OverviewFilterBarHit::StashToggle => {
+                self.dispatch(Action::OverviewToggleStashFilter);
+                return;
+            }
+            super::overview::OverviewFilterBarHit::Bar => return,
+            super::overview::OverviewFilterBarHit::None => {}
+        }
         if let Some(item) = self.overview_item_at(px, py) {
             let mode = if self.modifiers.shift {
                 CloseOverviewMode::PullToCurrent

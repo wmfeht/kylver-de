@@ -90,6 +90,8 @@ fn action_skips_tab_badge_refresh(action: &Action) -> bool {
             | Action::OverviewFilterPopWord
             | Action::OverviewFilterClear
             | Action::OverviewSetFilter(_)
+            | Action::OverviewToggleStashFilter
+            | Action::OverviewSetStashFilter(_)
             | Action::LayoutGesture {
                 phase: GesturePhase::Update,
                 ..
@@ -629,6 +631,7 @@ impl KylverState {
             self.deactivate_pointer_constraint();
         } else {
             self.overview_pan_drag = false;
+            self.overview_stash_hovered = false;
             if !ctx.skip_tab_badge_refresh {
                 self.refresh_tab_badge_cache();
             }

@@ -106,6 +106,7 @@ fn filtered_overview() -> OverviewSnapshot {
         scroll_x: -48.0,
         scroll_y: 120.0,
         stashed_window_count: 2,
+        stash_only: false,
     }
 }
 
@@ -320,6 +321,7 @@ fn legacy_overview_defaults_new_fields_and_omits_empty_filter() {
             scroll_x: 0.0,
             scroll_y: 0.0,
             stashed_window_count: 0,
+            stash_only: false,
         }
     );
 

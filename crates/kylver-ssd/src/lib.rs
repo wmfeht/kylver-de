@@ -73,9 +73,9 @@ pub use overview_card::{
 pub use overview_filter::{
     CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_EMPTY_STATE_MAX_WIDTH,
     OVERVIEW_EMPTY_STATE_MIN_WIDTH, OVERVIEW_FILTER_BAR_HEIGHT, OVERVIEW_FILTER_BAR_MAX_WIDTH,
-    OVERVIEW_FILTER_BAR_MIN_WIDTH, OVERVIEW_HUD_WIDTH_BUCKET_PX, OverviewEmptyStateSpec,
-    OverviewFilterBarSpec, overview_empty_state_cache_key, overview_filter_bar_cache_key,
-    quantize_empty_state_width, quantize_filter_bar_width,
+    OVERVIEW_FILTER_BAR_MIN_WIDTH, OVERVIEW_HUD_WIDTH_BUCKET_PX, OVERVIEW_STASH_FILTER_KEY,
+    OverviewEmptyStateSpec, OverviewFilterBarSpec, overview_empty_state_cache_key,
+    overview_filter_bar_cache_key, quantize_empty_state_width, quantize_filter_bar_width,
 };
 pub use overview_ghost::{
     CompiledOverviewGhostCard, OVERVIEW_GHOST_ICON_SIZE, OverviewGhostCardSpec,
@@ -415,6 +415,7 @@ mod tests {
     mod decoration;
     mod hud;
     mod labels;
+    mod stash_hud;
     mod tabs;
 
     fn has_color(instances: &[rune::render::Instance], rgba: [f32; 4]) -> bool {
