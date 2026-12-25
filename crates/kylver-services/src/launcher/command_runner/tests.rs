@@ -22,6 +22,7 @@ impl SearchProvider for DummyNormalProvider {
 
     fn query(&self, _ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
         vec![DisplayRow {
+            provider_id: String::new(),
             item_id: "apps.firefox".to_owned(),
             kind: MenuKind::App,
             badge: AppBadge::None,

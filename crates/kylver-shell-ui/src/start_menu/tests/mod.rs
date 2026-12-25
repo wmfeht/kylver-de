@@ -8,6 +8,7 @@ mod power;
 mod rendering;
 mod routes;
 mod search;
+mod selection_refresh;
 
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};

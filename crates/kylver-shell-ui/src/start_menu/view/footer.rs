@@ -41,6 +41,7 @@ fn footer_hint_row(
     };
     let hint_el = text(legend)
         .key("startmenu-footer-hint")
+        .role("status")
         .font(scaled_font(look, kit.ty.small))
         .color(hint_color)
         .truncate();

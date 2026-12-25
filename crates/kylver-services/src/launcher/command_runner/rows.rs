@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use super::{CommandHistoryEntry, CommandHistoryStore};
+use super::{COMMAND_RUNNER_PROVIDER_ID, CommandHistoryEntry, CommandHistoryStore};
 use crate::launcher::model::{AppBadge, DisplayRow, LauncherActionKind, MenuKind, RowSection};
 use crate::launcher::search::fuzzy_subsequence_score;
 use std::cmp::Ordering;
@@ -84,6 +84,7 @@ impl CommandSource<'_> {
             _ => command.to_owned(),
         };
         DisplayRow {
+            provider_id: COMMAND_RUNNER_PROVIDER_ID.to_owned(),
             item_id: self.item_id(),
             kind: MenuKind::Command,
             badge: AppBadge::None,

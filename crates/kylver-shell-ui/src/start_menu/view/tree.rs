@@ -12,8 +12,7 @@ use super::{
     startmenu_bar_look, theme_palette_swatch_el,
 };
 use crate::start_menu::state::{
-    ContextMenuOrigin, HomeFocus, MENU_VIEWPORT_KEY, StartMenuState, TreeRow, TreeRowKind,
-    tree_row_key,
+    ContextMenuOrigin, MENU_VIEWPORT_KEY, StartMenuState, TreeRow, TreeRowKind, tree_row_key,
 };
 
 const OMACAST_MENU_COL_WIDTH: f32 = 391.0;
@@ -167,7 +166,7 @@ fn menu_rows(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El 
         );
     } else {
         for (idx, item) in state.tree_rows.iter().enumerate() {
-            let selected = state.home_focus == HomeFocus::Menu && idx == state.tree_selected;
+            let selected = state.is_tree_row_selected(idx);
 
             let visual = tree_row_visual(item, selected, state.recent_expanded, look);
             list_col = list_col.child(match mode {
@@ -430,8 +429,7 @@ fn bind_tree_row(mut row_el: El, item: &TreeRow, idx: usize, look: &KylverLook) 
         )
         .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
             let shift_held = tx.mods().shift;
-            s.home_focus = HomeFocus::Menu;
-            s.tree_selected = idx;
+            s.select_tree_row(idx);
             s.activate_tree_row_with_shift(idx, shift_held, Some(tx));
         });
 
@@ -441,8 +439,7 @@ fn bind_tree_row(mut row_el: El, item: &TreeRow, idx: usize, look: &KylverLook) 
         let is_container = item.is_folder;
         row_el = row_el.on_secondary_press(
             move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
-                s.home_focus = HomeFocus::Menu;
-                s.tree_selected = idx;
+                s.select_tree_row(idx);
                 s.open_context_menu(
                     ctx_id.clone(),
                     ctx_label.clone(),

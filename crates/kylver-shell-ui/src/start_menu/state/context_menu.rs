@@ -104,21 +104,21 @@ impl StartMenuState {
     /// Pins `item_id` locally and emits [`ShellAction::PinItem`]. Returns `true` if newly pinned.
     pub fn pin_item(&mut self, item_id: &str) -> bool {
         let changed = self.launcher.pins.pin(item_id);
-        if changed {
-            self.context_menu = None;
-            self.rebuild_all();
-            self.queue_action(ShellAction::PinItem(item_id.to_owned()));
-        }
-        changed
+        self.finish_pin_change(changed, ShellAction::PinItem(item_id.to_owned()))
     }
 
     /// Unpins `item_id` locally and emits [`ShellAction::UnpinItem`]. Returns `true` if removed.
     pub fn unpin_item(&mut self, item_id: &str) -> bool {
         let changed = self.launcher.pins.unpin(item_id);
+        self.finish_pin_change(changed, ShellAction::UnpinItem(item_id.to_owned()))
+    }
+
+    fn finish_pin_change(&mut self, changed: bool, action: ShellAction) -> bool {
         if changed {
             self.context_menu = None;
-            self.rebuild_all();
-            self.queue_action(ShellAction::UnpinItem(item_id.to_owned()));
+            let saved = self.capture_selections();
+            self.rebuild_and_restore(saved);
+            self.queue_action(action);
         }
         changed
     }

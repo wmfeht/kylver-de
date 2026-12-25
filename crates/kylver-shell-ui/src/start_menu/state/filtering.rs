@@ -10,6 +10,7 @@ use kylver_services::launcher::{
 };
 use rune::{TextEdit, Tx};
 
+use super::selection::Pane;
 use super::{QUERY_FIELD_KEY, SearchRow, SearchSection, StartMenuState, ViewMode};
 
 impl StartMenuState {
@@ -22,9 +23,12 @@ impl StartMenuState {
 
     /// Replaces the active search [`ProviderRegistry`] in place and rebuilds ranked search rows.
     pub fn set_provider_registry(&mut self, registry: ProviderRegistry) {
+        let saved = self.capture_pane_selection(Pane::Search);
+        let active_search = self.active_pane() == Pane::Search;
         self.provider_registry = registry;
         self.rebuild_search_rows();
         self.clamp_selections();
+        self.restore_pane_selection(Pane::Search, saved.as_ref(), active_search);
     }
 
     /// Returns `true` when the live search query is non-empty (activating full-width ranked search).
@@ -43,7 +47,8 @@ impl StartMenuState {
     #[must_use]
     pub fn selected_search_row(&self) -> Option<&SearchRow> {
         if self.is_searching() {
-            self.search_rows.get(self.search_selected)
+            let idx = self.pane_selection(Pane::Search)?;
+            self.search_rows.get(idx)
         } else {
             None
         }
@@ -62,9 +67,11 @@ impl StartMenuState {
         }
         self.query.clear();
         self.search_selected = 0;
+        self.clear_selection_missing(Pane::Search);
         self.clear_status_hint();
         self.context_menu = None;
         self.rebuild_all();
+        self.sync_announcement_for_pane_switch(Pane::Search, self.active_pane());
         if let Some(tx) = tx {
             tx.focus(QUERY_FIELD_KEY, true);
         }
@@ -112,10 +119,14 @@ impl StartMenuState {
     /// Called whenever [`Self::query`] changes to update ranked search results and reset selection.
     pub fn on_query_changed(&mut self) {
         self.clear_status_hint();
+        self.clear_selection_missing(Pane::Search);
         self.context_menu = None;
         self.search_selected = 0;
         self.rebuild_search_rows();
         self.clamp_selections();
+        if !self.is_searching() {
+            self.sync_announcement_for_pane_switch(Pane::Search, self.active_pane());
+        }
     }
 
     pub(super) fn rebuild_browse_rows(&mut self) {
@@ -177,11 +188,7 @@ impl StartMenuState {
     }
 
     fn command_runner_completion_candidate(&self) -> Option<&str> {
-        if let Some(cmd) = self
-            .search_rows
-            .get(self.search_selected)
-            .and_then(completion)
-        {
+        if let Some(cmd) = self.selected_search_row().and_then(completion) {
             return Some(cmd);
         }
         let mut candidates = self.search_rows.iter().filter_map(completion);

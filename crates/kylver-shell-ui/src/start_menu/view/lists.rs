@@ -130,14 +130,14 @@ impl Lists<'_> {
     }
 
     fn display_row(&self, item: &DisplayRow, idx: usize, target: ListRowTarget) -> El {
-        let selected = match target {
-            ListRowTarget::Search => self.state.search_selected,
-            ListRowTarget::Browse => self.state.browse_selected,
+        let active = match target {
+            ListRowTarget::Search => self.state.is_search_row_selected(idx),
+            ListRowTarget::Browse => self.state.is_browse_row_selected(idx),
         };
         let row = ListRow {
             item,
             idx,
-            active: idx == selected,
+            active,
             look: self.look,
         };
         let theme = row_theme_preview(self.state, &item.action_kind);
@@ -569,11 +569,11 @@ impl ListRow<'_> {
                 let shift_held = tx.mods().shift;
                 match target {
                     ListRowTarget::Search => {
-                        s.search_selected = idx;
+                        s.select_search_row(idx);
                         s.activate_search_index_with_shift(idx, shift_held, Some(tx));
                     }
                     ListRowTarget::Browse => {
-                        s.browse_selected = idx;
+                        s.select_browse_row(idx);
                         s.activate_browse_index_with_shift(idx, shift_held, Some(tx));
                     }
                 }
@@ -585,8 +585,8 @@ impl ListRow<'_> {
             row_el = row_el.on_secondary_press(
                 move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
                     match target {
-                        ListRowTarget::Search => s.search_selected = idx,
-                        ListRowTarget::Browse => s.browse_selected = idx,
+                        ListRowTarget::Search => s.select_search_row(idx),
+                        ListRowTarget::Browse => s.select_browse_row(idx),
                     }
                     s.open_context_menu(
                         ctx_id.clone(),

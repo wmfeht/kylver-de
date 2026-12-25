@@ -186,11 +186,15 @@ impl ProviderRegistry {
             });
 
         if let Some(provider) = exclusive {
+            let id = provider.id();
             let priority = provider.priority();
             let mut rows: Vec<(u16, DisplayRow)> = provider
                 .query(ctx)
                 .into_iter()
-                .map(|row| (priority, row))
+                .map(|mut row| {
+                    row.provider_id = id.to_owned();
+                    (priority, row)
+                })
                 .collect();
             sort_ranked_rows(&mut rows);
             return rows.into_iter().map(|(_, row)| row).collect();
@@ -198,8 +202,10 @@ impl ProviderRegistry {
 
         let mut merged: Vec<(u16, DisplayRow)> = Vec::new();
         for provider in matching {
+            let id = provider.id();
             let priority = provider.priority();
-            for row in provider.query(ctx) {
+            for mut row in provider.query(ctx) {
+                row.provider_id = id.to_owned();
                 merged.push((priority, row));
             }
         }
@@ -220,6 +226,7 @@ fn sort_ranked_rows(rows: &mut [(u16, DisplayRow)]) {
                 label_a.cmp(&label_b)
             })
             .then_with(|| row_a.item_id.cmp(&row_b.item_id))
+            .then_with(|| row_a.provider_id.cmp(&row_b.provider_id))
     });
 }
 
@@ -304,6 +311,7 @@ mod tests {
             _ => panic!("unexpected mock section: {section:?}"),
         };
         DisplayRow {
+            provider_id: String::new(),
             item_id: item_id.to_owned(),
             kind,
             badge: AppBadge::None,
@@ -445,6 +453,7 @@ mod tests {
         let excl_ctx = SearchContext::new(&snapshot, "root", "> ls", true, true, true);
         let excl_rows = registry.search(&excl_ctx);
         assert_eq!(excl_rows.len(), 1);
+        assert_eq!(excl_rows[0].provider_id, "kylver.exclusive-a");
         assert_eq!(excl_rows[0].item_id, "cmd.a");
         assert_eq!(exclusive_tie_a_calls.load(AtomicOrdering::Relaxed), 1);
         assert_eq!(exclusive_tie_b_calls.load(AtomicOrdering::Relaxed), 0);
@@ -455,6 +464,7 @@ mod tests {
         let normal_ctx = SearchContext::new(&snapshot, "root", "foot", true, true, true);
         let normal_rows = registry.search(&normal_ctx);
         assert_eq!(normal_rows.len(), 1);
+        assert_eq!(normal_rows[0].provider_id, "kylver.normal");
         assert_eq!(normal_rows[0].item_id, "normal.1");
         assert_eq!(normal_calls.load(AtomicOrdering::Relaxed), 1);
     }
