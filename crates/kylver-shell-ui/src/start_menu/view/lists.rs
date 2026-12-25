@@ -245,6 +245,11 @@ fn calculator_result_card_visual(
     active: bool,
     look: &KylverLook,
 ) -> El {
+    let copyable = matches!(item.action_kind, LauncherActionKind::CopyText { .. });
+    if !copyable {
+        return calculator_error_card_visual(item, idx, active, look);
+    }
+
     let kit = &look.kit;
     let c = &kit.c;
 
@@ -294,6 +299,86 @@ fn calculator_result_card_visual(
         .child(icon_tile)
         .child(center_col)
         .child(copy_pill)
+}
+
+fn calculator_error_card_visual(
+    item: &DisplayRow,
+    idx: usize,
+    active: bool,
+    look: &KylverLook,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+
+    let fill_alpha = match (active, kit.dark) {
+        (true, true) => 0.14,
+        (true, false) => 0.10,
+        (false, _) => 0.06,
+    };
+    let card_border = if active {
+        look.border_danger
+    } else {
+        c.border_muted
+    };
+    let icon_tile = row()
+        .w(40.0)
+        .h(40.0)
+        .center()
+        .radius(radius_px(look, 8.0))
+        .fill(kit.alpha(c.danger.fg, if kit.dark { 0.22 } else { 0.16 }))
+        .a11y_hidden()
+        .child(look.icon_el(IconName::Error, 20.0, c.danger.icon));
+
+    let a11y_label = if item.detail.is_empty() {
+        item.label.clone()
+    } else {
+        format!("{} {}", item.label, item.detail)
+    };
+
+    row()
+        .key(row_element_key(idx))
+        .role("option")
+        .a11y_selected(active)
+        .label(a11y_label)
+        .w_full()
+        .min_h(72.0)
+        .px(16.0)
+        .py(12.0)
+        .gap(14.0)
+        .items_center()
+        .radius(radius_px(look, 8.0))
+        .fill(kit.alpha(c.danger.fg, fill_alpha))
+        .border(1.0, card_border)
+        .child(icon_tile)
+        .child(calculator_error_text(item, look))
+}
+
+fn calculator_error_text(item: &DisplayRow, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let mut center_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(item.label.clone())
+            .font(scaled_font(look, kit.ty.ui_medium))
+            .color(c.danger.fg)
+            .truncate(),
+    );
+    if !item.detail.is_empty() {
+        center_col = center_col.child(
+            text(item.detail.clone())
+                .font(scaled_font(look, kit.ty.small))
+                .color(c.text_muted)
+                .truncate(),
+        );
+    }
+    if !item.path.is_empty() {
+        center_col = center_col.child(
+            text(item.path.clone())
+                .font(scaled_font(look, kit.ty.small))
+                .color(c.text_weak)
+                .truncate(),
+        );
+    }
+    center_col
 }
 
 fn calculator_text(item: &DisplayRow, look: &KylverLook) -> El {
@@ -551,9 +636,10 @@ impl ListRow<'_> {
         );
 
         let mut row_el = self.visual(theme);
+        if !matches!(item.action_kind, LauncherActionKind::None) {
+            row_el = row_el.cursor(Cursor::Pointer).press_fill(kit.c.pressed);
+        }
         row_el = row_el
-            .cursor(Cursor::Pointer)
-            .press_fill(kit.c.pressed)
             .on_pointer_move_local(
                 move |s: &mut StartMenuState, ev: PointerEvent, tx: &mut Tx| {
                     let changed = match target {

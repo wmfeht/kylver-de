@@ -34,8 +34,9 @@ pub use apps::{
     strip_desktop_field_codes, xdg_application_dirs,
 };
 pub use calculator::{
-    CALCULATOR_PROVIDER_ID, CALCULATOR_PROVIDER_PRIORITY, CALCULATOR_RESULT_SCORE, CalcResult,
-    CalculatorProvider, MAX_EXPRESSION_BYTES, MAX_RECURSION_DEPTH, evaluate_expression,
+    CALCULATOR_PROVIDER_ID, CALCULATOR_PROVIDER_PRIORITY, CALCULATOR_RESULT_SCORE, CalcDiagnostic,
+    CalcError, CalcResult, CalculatorProvider, MAX_EXPRESSION_BYTES, MAX_RECURSION_DEPTH,
+    evaluate_expression, evaluate_query,
 };
 pub use command_runner::{
     COMMAND_RUNNER_PROVIDER_ID, COMMAND_RUNNER_PROVIDER_PRIORITY, CommandHistoryEntry,

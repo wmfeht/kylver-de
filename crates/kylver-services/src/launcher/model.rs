@@ -190,6 +190,8 @@ pub enum LauncherActionKind {
         /// When `true`, wrap inside the detected terminal emulator.
         terminal: bool,
     },
+    /// Non-interactive row (e.g. inline calculator error); activation performs no action.
+    None,
 }
 
 impl Default for LauncherActionKind {
