@@ -67,7 +67,7 @@ impl StartMenuState {
         }
         self.query.clear();
         self.search_selected = 0;
-        self.keyboard_selection = self.last_pointer_pos.is_some();
+        self.guard_resting_pointer();
         self.clear_selection_missing(Pane::Search);
         self.clear_status_hint();
         self.context_menu = None;
@@ -123,7 +123,7 @@ impl StartMenuState {
         self.clear_selection_missing(Pane::Search);
         self.context_menu = None;
         self.search_selected = 0;
-        self.keyboard_selection = self.last_pointer_pos.is_some();
+        self.guard_resting_pointer();
         self.rebuild_search_rows();
         self.clamp_selections();
         if !self.is_searching() {

@@ -77,6 +77,7 @@ impl StartMenuState {
                 self.recent_expanded = !self.recent_expanded;
                 self.rebuild_tree_rows();
                 self.clamp_selections();
+                self.guard_resting_pointer();
             }
             TreeRowKind::RecentFile(file) => {
                 self.open_file_path(&file.path, tx);
@@ -214,7 +215,7 @@ impl StartMenuState {
             self.clear_selection_missing(Pane::Browse);
             self.enter_browse_route(&target, stack);
             self.browse_selected = 0;
-            self.keyboard_selection = self.last_pointer_pos.is_some();
+            self.guard_resting_pointer();
             self.active_route_key = Some(self.current_route_key());
             self.rebuild_all();
             if let Some(tx) = tx {

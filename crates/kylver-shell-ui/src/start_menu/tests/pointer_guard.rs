@@ -459,8 +459,7 @@ fn home_submenu_enter_and_leave_guard_resting_pointer() {
     assert_eq!(menu.state().tree_selected, 0);
 }
 
-#[test]
-fn clicking_browse_subfolder_guards_first_item_from_jitter() {
+fn nested_appearance_menu() -> MenuPanel {
     let mut launcher = scrollable_launcher();
     launcher.menu_tree.insert(MenuItem {
         id: "appearance.nested".to_owned(),
@@ -498,6 +497,12 @@ fn clicking_browse_subfolder_guards_first_item_from_jitter() {
     menu.show();
     menu.panel.on_keyboard_enter();
     menu.frame(FRAME);
+    menu
+}
+
+#[test]
+fn clicking_browse_subfolder_guards_first_item_from_jitter() {
+    let mut menu = nested_appearance_menu();
 
     let _ = menu.command("show", "appearance");
     menu.frame(FRAME);
@@ -574,4 +579,164 @@ fn opening_builtin_browse_route_from_home_guards_resting_pointer() {
         menu.state().browse_selected > 0,
         "resting coordinate must overlap a non-zero Browse row"
     );
+}
+
+fn assert_unanchored_guard(menu: &mut MenuPanel, pane: PaneCase, target_key: &str) {
+    let expected_idx = pane.selected_index(menu.state());
+    let target = menu.center(target_key);
+    for x in [target.0, target.0 + 1.0] {
+        menu.panel.on_pointer_move(x, target.1);
+        menu.frame(FRAME);
+        pane.assert_single_selected(menu.state(), expected_idx);
+    }
+    menu.panel.on_pointer_move(target.0 + 12.0, target.1);
+    menu.frame(FRAME);
+    assert_ne!(
+        pane.selected_index(menu.state()),
+        expected_idx,
+        "{pane:?}: deliberate move after anchoring must hit a different row"
+    );
+}
+
+#[test]
+fn unanchored_route_and_recent_nav_preserve_first_move_guard() {
+    let mut menu = menu_at_scale(1.5);
+    menu.press(Key::Down);
+    menu.update(|state| state.open_route("apps", None));
+    menu.frame(FRAME);
+    assert_eq!(menu.state().browse_selected, 0);
+    assert_unanchored_guard(&mut menu, PaneCase::Browse, &row_element_key(2));
+
+    let mut menu = menu_at_scale(1.5);
+    menu.press(Key::Down);
+    menu.update(|state| state.enter_menu_folder("appearance", "appearance", None));
+    menu.frame(FRAME);
+    assert_eq!(menu.state().tree_selected, 0);
+    let target_key = tree_row_key(&menu.state().tree_rows[1].item_id);
+    assert_unanchored_guard(&mut menu, PaneCase::HomeMenu, &target_key);
+
+    let mut menu = menu_at_scale(1.5);
+    menu.press(Key::Down);
+    menu.update(|state| state.return_home(None));
+    menu.frame(FRAME);
+    assert_eq!(menu.state().tree_selected, 0);
+    let target_key = tree_row_key(&menu.state().tree_rows[2].item_id);
+    assert_unanchored_guard(&mut menu, PaneCase::HomeMenu, &target_key);
+
+    let mut menu = menu_at_scale(1.5);
+    let recent_idx = menu
+        .state()
+        .tree_rows
+        .iter()
+        .position(|r| matches!(r.row_kind, TreeRowKind::RecentFolder))
+        .expect("recent folder row");
+    for _ in 0..recent_idx {
+        menu.press(Key::Down);
+    }
+    menu.press(Key::Left);
+    menu.frame(FRAME);
+    assert!(!menu.state().recent_expanded);
+    assert_eq!(menu.state().tree_selected, recent_idx);
+    let target_key = tree_row_key(&menu.state().tree_rows[0].item_id);
+    assert_unanchored_guard(&mut menu, PaneCase::HomeMenu, &target_key);
+}
+
+#[test]
+fn unanchored_query_edits_preserve_first_move_guard() {
+    let mut menu = menu_at_scale(1.5);
+    menu.press(Key::Down);
+    menu.type_text("app");
+    menu.frame(FRAME);
+    assert_eq!(menu.state().search_selected, 0);
+    assert_unanchored_guard(&mut menu, PaneCase::Search, &row_element_key(2));
+
+    let mut menu = menu_at_scale(1.5);
+    menu.type_text("app");
+    menu.press(Key::Down);
+    menu.press(Key::Escape);
+    menu.frame(FRAME);
+    assert!(!menu.state().is_searching());
+    assert_eq!(menu.state().tree_selected, 0);
+    let target_key = tree_row_key(&menu.state().tree_rows[2].item_id);
+    assert_unanchored_guard(&mut menu, PaneCase::HomeMenu, &target_key);
+}
+
+#[test]
+fn unanchored_browse_subfolder_enter_and_leave_preserve_first_move_guard() {
+    let mut menu = nested_appearance_menu();
+    menu.update(|state| state.open_route("appearance", None));
+    menu.frame(FRAME);
+    let subfolder_idx = menu
+        .state()
+        .browse_rows
+        .iter()
+        .position(|r| r.item_id == "appearance.nested")
+        .expect("nested appearance submenu");
+    assert!(subfolder_idx > 0);
+    for _ in 0..subfolder_idx {
+        menu.press(Key::Down);
+    }
+    menu.press(Key::Right);
+    menu.frame(FRAME);
+    assert_eq!(menu.state().browse_selected, 0);
+    assert_unanchored_guard(&mut menu, PaneCase::Browse, &row_element_key(2));
+
+    let mut menu = nested_appearance_menu();
+    menu.update(|state| state.open_route("appearance", None));
+    menu.frame(FRAME);
+    let subfolder_idx = menu
+        .state()
+        .browse_rows
+        .iter()
+        .position(|r| r.item_id == "appearance.nested")
+        .expect("nested appearance submenu");
+    for _ in 0..subfolder_idx {
+        menu.press(Key::Down);
+    }
+    menu.press(Key::Right);
+    menu.press(Key::Left);
+    menu.frame(FRAME);
+    assert_eq!(menu.state().browse_selected, subfolder_idx);
+    assert_unanchored_guard(&mut menu, PaneCase::Browse, &row_element_key(0));
+}
+
+#[test]
+fn toggling_recent_folder_guards_resting_pointer() {
+    let mut menu = menu_at_scale(1.5);
+    let recent_idx = menu
+        .state()
+        .tree_rows
+        .iter()
+        .position(|r| matches!(r.row_kind, TreeRowKind::RecentFolder))
+        .expect("recent folder row");
+    let other_idx = usize::from(recent_idx == 0);
+    let origin = PointerPress { x: 40.0, y: 60.0 };
+    menu.update(|state| {
+        // Hover Recent directly (keyboard_selection == false), then toggle it.
+        state.hover_tree_row(recent_idx, origin);
+        assert_eq!(state.tree_selected, recent_idx);
+        let was_expanded = state.recent_expanded;
+        state.activate_tree_row(recent_idx, None);
+        assert_ne!(state.recent_expanded, was_expanded);
+
+        // 1px jitter after reflow must not steal selection from Recent.
+        assert!(!state.hover_tree_row(
+            other_idx,
+            PointerPress {
+                x: origin.x + 1.0,
+                y: origin.y,
+            }
+        ));
+        PaneCase::HomeMenu.assert_single_selected(state, recent_idx);
+
+        // Deliberate movement resumes pointer hover selection.
+        assert!(state.hover_tree_row(
+            other_idx,
+            PointerPress {
+                x: origin.x + 12.0,
+                y: origin.y,
+            }
+        ));
+        PaneCase::HomeMenu.assert_single_selected(state, other_idx);
+    });
 }

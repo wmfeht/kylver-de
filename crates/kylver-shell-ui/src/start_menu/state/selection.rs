@@ -404,6 +404,10 @@ impl StartMenuState {
         self.keyboard_selection = false;
     }
 
+    pub(super) fn guard_resting_pointer(&mut self) {
+        self.keyboard_selection |= self.last_pointer_pos.is_some();
+    }
+
     fn pointer_moved(&mut self, pos: PointerPress) -> bool {
         if !pos.x.is_finite() || !pos.y.is_finite() {
             return false;
