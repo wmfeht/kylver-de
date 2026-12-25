@@ -410,6 +410,7 @@ pub struct StartMenuState {
     pub list_bar: ScrollBar,
 
     pending_actions: Vec<ShellAction>,
+    selection_missing: selection::PaneInvalidation,
     last_pointer_pos: Option<(f32, f32)>,
     keyboard_selection: bool,
     last_slices: Option<SliceRevisions>,
@@ -471,6 +472,7 @@ impl StartMenuState {
             pinned_bar: ScrollBar::always(),
             list_bar: ScrollBar::always(),
             pending_actions: Vec::new(),
+            selection_missing: selection::PaneInvalidation::default(),
             last_pointer_pos: None,
             keyboard_selection: false,
             last_slices: None,
@@ -575,6 +577,7 @@ impl StartMenuState {
         self.query.focused = true;
         self.context_menu = None;
         self.clear_status_hint();
+        self.selection_missing.clear_all();
         self.last_pointer_pos = None;
         self.rebuild_all();
     }
@@ -592,6 +595,7 @@ impl StartMenuState {
         self.last_pointer_pos = None;
         self.query.clear();
         self.clear_status_hint();
+        self.selection_missing.clear_all();
         self.release_scrollbars();
         self.rebuild_all();
     }

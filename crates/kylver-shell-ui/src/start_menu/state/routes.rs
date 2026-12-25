@@ -6,6 +6,7 @@ use kylver_services::launcher::{BuiltInMenuRoute, MenuTree, ResolvedRoute};
 use kylver_shell_core::ShellAction;
 use rune::Tx;
 
+use super::selection::Pane;
 use super::{HomeFocus, QUERY_FIELD_KEY, StartMenuState, TreeRowKind, ViewMode};
 
 impl StartMenuState {
@@ -108,6 +109,7 @@ impl StartMenuState {
         self.menu_stack.clear();
         self.query.clear();
         self.clear_status_hint();
+        self.clear_all_selection_missing();
         self.context_menu = None;
         self.last_pointer_pos = None;
         self.release_scrollbars();
@@ -174,6 +176,8 @@ impl StartMenuState {
     /// Returns to [`ViewMode::Home`] at root and clears the search query.
     pub fn return_home(&mut self, tx: Option<&mut Tx>) {
         self.query.clear();
+        self.clear_selection_missing(Pane::Search);
+        self.clear_selection_missing(Pane::Menu);
         self.nav_stack.clear();
         self.menu_folder = "root".to_owned();
         self.menu_stack.clear();
@@ -224,6 +228,7 @@ impl StartMenuState {
         let exited = self.active_menu.clone();
         let breadcrumbs = breadcrumbs_for_route(&self.launcher.menu_tree, &prev);
         self.context_menu = None;
+        self.clear_selection_missing(Pane::Browse);
         self.active_menu = prev.clone();
         self.mode = ViewMode::Browse {
             route: prev,
@@ -246,6 +251,7 @@ impl StartMenuState {
     fn collapse_recent(&mut self) {
         self.recent_expanded = false;
         self.context_menu = None;
+        self.clear_selection_missing(Pane::Menu);
         self.rebuild_tree_rows();
         if let Some(idx) = self
             .tree_rows
@@ -293,6 +299,7 @@ impl StartMenuState {
     fn show_menu_folder(&mut self, parent: String) {
         self.menu_folder = parent;
         self.home_focus = HomeFocus::Menu;
+        self.clear_selection_missing(Pane::Menu);
         self.context_menu = None;
         self.last_pointer_pos = None;
         self.active_route_key = Some(self.current_route_key());

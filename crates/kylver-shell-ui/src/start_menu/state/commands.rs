@@ -152,8 +152,11 @@ impl StartMenuState {
     }
 
     fn refresh_command(&mut self) -> Value {
-        self.clear_status_hint();
-        self.rebuild_all();
+        let saved = self.capture_selections();
+        let outcome = self.rebuild_and_restore(saved);
+        if !outcome.active_disappeared && !self.active_selection_invalidated() {
+            self.clear_status_hint();
+        }
         json!({
             "panel_id": START_MENU_ID,
             "refreshed": true,

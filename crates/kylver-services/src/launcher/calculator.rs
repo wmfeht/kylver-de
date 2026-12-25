@@ -116,6 +116,7 @@ impl SearchProvider for CalculatorProvider {
         };
         let feedback = format!("Copied {}", result.formatted);
         vec![DisplayRow {
+            provider_id: CALCULATOR_PROVIDER_ID.to_owned(),
             item_id: format!("{CALCULATOR_ITEM_ID_PREFIX}result"),
             kind: MenuKind::Calculator,
             badge: AppBadge::None,

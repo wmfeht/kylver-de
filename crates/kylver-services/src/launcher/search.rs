@@ -647,6 +647,7 @@ fn make_display_row(
         0
     };
     DisplayRow {
+        provider_id: MENU_TREE_PROVIDER_ID.to_owned(),
         item_id: entry.id.clone(),
         kind: entry.kind,
         badge: entry.badge,
@@ -669,6 +670,7 @@ fn make_display_row(
 fn window_to_row(win: &OpenWindowEntry, score: i64) -> DisplayRow {
     let label = win.display_label();
     DisplayRow {
+        provider_id: OPEN_WINDOW_PROVIDER_ID.to_owned(),
         item_id: win.item_id(),
         kind: MenuKind::Window,
         badge: AppBadge::None,
@@ -692,6 +694,7 @@ fn window_to_row(win: &OpenWindowEntry, score: i64) -> DisplayRow {
 
 fn recent_to_row(file: &RecentFile, score: i64) -> DisplayRow {
     DisplayRow {
+        provider_id: RECENT_FILE_PROVIDER_ID.to_owned(),
         item_id: file.item_id(),
         kind: MenuKind::RecentFile,
         badge: AppBadge::None,
@@ -840,6 +843,7 @@ mod tests {
 
         fn query(&self, _ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
             vec![DisplayRow {
+                provider_id: String::new(),
                 item_id: "ext.notes.firefox-bookmarks".to_owned(),
                 kind: MenuKind::Action,
                 badge: AppBadge::None,

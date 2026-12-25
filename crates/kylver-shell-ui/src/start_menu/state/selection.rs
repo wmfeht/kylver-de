@@ -2,19 +2,124 @@
 
 //! Pointer and keyboard selection across the four selectable panes.
 
+use kylver_services::launcher::{DisplayRow, MENU_TREE_PROVIDER_ID, RECENT_FILE_PROVIDER_ID};
 use rune::{PointerPress, Tx};
 
 use super::{
-    HomeFocus, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY, PINNED_VIEWPORT_KEY, QUERY_FIELD_KEY,
-    StartMenuState, ViewMode, pinned_tile_key, row_element_key, tree_row_key,
+    HomeFocus, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY, PINNED_VIEWPORT_KEY, PinnedTile,
+    QUERY_FIELD_KEY, StartMenuState, TreeRow, TreeRowKind, ViewMode, pinned_tile_key,
+    row_element_key, tree_row_key,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pane {
     Menu,
     Pinned,
     Browse,
     Search,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelectionKey {
+    provider_id: String,
+    item_id: String,
+}
+
+impl SelectionKey {
+    fn from_display_row(row: &DisplayRow) -> Self {
+        Self {
+            provider_id: row.provider_id.clone(),
+            item_id: row.item_id.clone(),
+        }
+    }
+
+    fn from_tree_row(row: &TreeRow) -> Self {
+        let provider_id = match row.row_kind {
+            TreeRowKind::Menu => MENU_TREE_PROVIDER_ID,
+            TreeRowKind::RecentFolder | TreeRowKind::RecentFile(_) => RECENT_FILE_PROVIDER_ID,
+        };
+        Self {
+            provider_id: provider_id.to_owned(),
+            item_id: row.item_id.clone(),
+        }
+    }
+
+    fn from_pinned_tile(tile: &PinnedTile) -> Self {
+        Self {
+            provider_id: MENU_TREE_PROVIDER_ID.to_owned(),
+            item_id: tile.item_id.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SavedSelection {
+    key: SelectionKey,
+    label: String,
+    index: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct SavedSelections {
+    menu: Option<SavedSelection>,
+    pinned: Option<SavedSelection>,
+    browse: Option<SavedSelection>,
+    search: Option<SavedSelection>,
+    active_pane: Option<Pane>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReconcileOutcome {
+    pub(super) active_survived: bool,
+    pub(super) active_moved: bool,
+    pub(super) active_disappeared: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PaneInvalidation {
+    menu: Option<String>,
+    pinned: Option<String>,
+    browse: Option<String>,
+    search: Option<String>,
+}
+
+impl PaneInvalidation {
+    pub(super) fn get(&self, pane: Pane) -> Option<&str> {
+        match pane {
+            Pane::Menu => self.menu.as_deref(),
+            Pane::Pinned => self.pinned.as_deref(),
+            Pane::Browse => self.browse.as_deref(),
+            Pane::Search => self.search.as_deref(),
+        }
+    }
+
+    fn slot_mut(&mut self, pane: Pane) -> &mut Option<String> {
+        match pane {
+            Pane::Menu => &mut self.menu,
+            Pane::Pinned => &mut self.pinned,
+            Pane::Browse => &mut self.browse,
+            Pane::Search => &mut self.search,
+        }
+    }
+
+    pub(super) fn set(&mut self, pane: Pane, label: String) {
+        *self.slot_mut(pane) = Some(label);
+    }
+
+    pub(super) fn take(&mut self, pane: Pane) -> Option<String> {
+        self.slot_mut(pane).take()
+    }
+
+    pub(super) fn clear_all(&mut self) {
+        self.menu = None;
+        self.pinned = None;
+        self.browse = None;
+        self.search = None;
+    }
+}
+
+pub(super) fn missing_selection_announcement(label: &str) -> String {
+    format!("{label} is no longer available · select another item")
 }
 
 impl StartMenuState {
@@ -38,6 +143,15 @@ impl StartMenuState {
         }
     }
 
+    fn selection_ref(&self, pane: Pane) -> usize {
+        match pane {
+            Pane::Menu => self.tree_selected,
+            Pane::Pinned => self.pinned_selected,
+            Pane::Browse => self.browse_selected,
+            Pane::Search => self.search_selected,
+        }
+    }
+
     fn selection(&mut self, pane: Pane) -> &mut usize {
         match pane {
             Pane::Menu => &mut self.tree_selected,
@@ -45,6 +159,202 @@ impl StartMenuState {
             Pane::Browse => &mut self.browse_selected,
             Pane::Search => &mut self.search_selected,
         }
+    }
+
+    pub(super) fn pane_selection(&self, pane: Pane) -> Option<usize> {
+        if self.selection_missing.get(pane).is_some() {
+            return None;
+        }
+        let idx = self.selection_ref(pane);
+        (idx < self.pane_len(pane)).then_some(idx)
+    }
+
+    #[must_use]
+    pub fn is_tree_row_selected(&self, idx: usize) -> bool {
+        self.home_focus == HomeFocus::Menu && self.pane_selection(Pane::Menu) == Some(idx)
+    }
+
+    #[must_use]
+    pub fn is_pinned_tile_selected(&self, idx: usize) -> bool {
+        self.home_focus == HomeFocus::Pinned && self.pane_selection(Pane::Pinned) == Some(idx)
+    }
+
+    #[must_use]
+    pub fn is_browse_row_selected(&self, idx: usize) -> bool {
+        self.pane_selection(Pane::Browse) == Some(idx)
+    }
+
+    #[must_use]
+    pub fn is_search_row_selected(&self, idx: usize) -> bool {
+        self.pane_selection(Pane::Search) == Some(idx)
+    }
+
+    #[must_use]
+    pub fn active_selection_invalidated(&self) -> bool {
+        self.selection_missing.get(self.active_pane()).is_some()
+    }
+
+    pub(super) fn missing_selection_label(&self, pane: Pane) -> Option<&str> {
+        self.selection_missing.get(pane)
+    }
+
+    pub(super) fn clear_selection_missing(&mut self, pane: Pane) -> bool {
+        let Some(label) = self.selection_missing.take(pane) else {
+            return false;
+        };
+        let announcement = missing_selection_announcement(&label);
+        if self.status_hint.as_deref() == Some(announcement.as_str()) {
+            self.clear_status_hint();
+        }
+        true
+    }
+
+    pub(super) fn clear_all_selection_missing(&mut self) {
+        self.selection_missing.clear_all();
+    }
+
+    pub fn select_tree_row(&mut self, idx: usize) {
+        self.clear_selection_missing(Pane::Menu);
+        self.home_focus = HomeFocus::Menu;
+        self.tree_selected = idx;
+    }
+
+    pub fn select_pinned_tile(&mut self, idx: usize) {
+        self.clear_selection_missing(Pane::Pinned);
+        self.home_focus = HomeFocus::Pinned;
+        self.pinned_selected = idx;
+    }
+
+    pub fn select_browse_row(&mut self, idx: usize) {
+        self.clear_selection_missing(Pane::Browse);
+        self.browse_selected = idx;
+    }
+
+    pub fn select_search_row(&mut self, idx: usize) {
+        self.clear_selection_missing(Pane::Search);
+        self.search_selected = idx;
+    }
+
+    fn pane_entry_identity(&self, pane: Pane, idx: usize) -> Option<(SelectionKey, String)> {
+        match pane {
+            Pane::Menu => self
+                .tree_rows
+                .get(idx)
+                .map(|row| (SelectionKey::from_tree_row(row), row.label.clone())),
+            Pane::Pinned => self
+                .pinned_tiles
+                .get(idx)
+                .map(|tile| (SelectionKey::from_pinned_tile(tile), tile.label.clone())),
+            Pane::Browse => self
+                .browse_rows
+                .get(idx)
+                .map(|row| (SelectionKey::from_display_row(row), row.label.clone())),
+            Pane::Search => self.search_rows.get(idx).map(|entry| {
+                (
+                    SelectionKey::from_display_row(&entry.row),
+                    entry.row.label.clone(),
+                )
+            }),
+        }
+    }
+
+    fn find_pane_key(&self, pane: Pane, key: &SelectionKey) -> Option<usize> {
+        match pane {
+            Pane::Menu => self
+                .tree_rows
+                .iter()
+                .position(|row| SelectionKey::from_tree_row(row) == *key),
+            Pane::Pinned => self
+                .pinned_tiles
+                .iter()
+                .position(|tile| SelectionKey::from_pinned_tile(tile) == *key),
+            Pane::Browse => self
+                .browse_rows
+                .iter()
+                .position(|row| SelectionKey::from_display_row(row) == *key),
+            Pane::Search => self
+                .search_rows
+                .iter()
+                .position(|entry| SelectionKey::from_display_row(&entry.row) == *key),
+        }
+    }
+
+    pub(super) fn capture_pane_selection(&self, pane: Pane) -> Option<SavedSelection> {
+        if pane == Pane::Search && !self.is_searching() {
+            return None;
+        }
+        let idx = self.pane_selection(pane)?;
+        let (key, label) = self.pane_entry_identity(pane, idx)?;
+        Some(SavedSelection {
+            key,
+            label,
+            index: idx,
+        })
+    }
+
+    pub(super) fn capture_selections(&self) -> SavedSelections {
+        SavedSelections {
+            menu: self.capture_pane_selection(Pane::Menu),
+            pinned: self.capture_pane_selection(Pane::Pinned),
+            browse: self.capture_pane_selection(Pane::Browse),
+            search: self.capture_pane_selection(Pane::Search),
+            active_pane: Some(self.active_pane()),
+        }
+    }
+
+    pub(super) fn rebuild_and_restore(&mut self, saved: SavedSelections) -> ReconcileOutcome {
+        self.rebuild_all();
+        self.restore_selections(&saved)
+    }
+
+    pub(super) fn restore_pane_selection(
+        &mut self,
+        pane: Pane,
+        saved: Option<&SavedSelection>,
+        announce_if_missing: bool,
+    ) -> ReconcileOutcome {
+        let Some(prev) = saved else {
+            return ReconcileOutcome::default();
+        };
+        if let Some(new_idx) = self.find_pane_key(pane, &prev.key) {
+            *self.selection(pane) = new_idx;
+            return ReconcileOutcome {
+                active_survived: announce_if_missing,
+                active_moved: announce_if_missing && new_idx != prev.index,
+                active_disappeared: false,
+            };
+        }
+        self.selection_missing.set(pane, prev.label.clone());
+        if announce_if_missing {
+            self.set_status_hint(missing_selection_announcement(&prev.label));
+            // When the last pin disappears, clamp_selections moves focus back to Menu.
+            // Keep Menu unconfirmed too so Enter cannot fire an unintended item.
+            if pane == Pane::Pinned && self.home_focus == HomeFocus::Menu {
+                self.selection_missing.set(Pane::Menu, prev.label.clone());
+            }
+        }
+        ReconcileOutcome {
+            active_survived: false,
+            active_moved: false,
+            active_disappeared: announce_if_missing,
+        }
+    }
+
+    fn restore_selections(&mut self, saved: &SavedSelections) -> ReconcileOutcome {
+        let active = saved.active_pane;
+        let mut outcome = ReconcileOutcome::default();
+        for (pane, entry) in [
+            (Pane::Menu, saved.menu.as_ref()),
+            (Pane::Pinned, saved.pinned.as_ref()),
+            (Pane::Browse, saved.browse.as_ref()),
+            (Pane::Search, saved.search.as_ref()),
+        ] {
+            let res = self.restore_pane_selection(pane, entry, active == Some(pane));
+            if active == Some(pane) {
+                outcome = res;
+            }
+        }
+        outcome
     }
 
     /// Returns the number of visible selectable items in the currently active view.
@@ -82,6 +392,7 @@ impl StartMenuState {
         if !self.pointer_moved(pos) || idx >= self.pane_len(pane) {
             return false;
         }
+        let was_missing = self.clear_selection_missing(pane);
         let previous_focus = self.home_focus;
         match pane {
             Pane::Menu => self.home_focus = HomeFocus::Menu,
@@ -89,7 +400,7 @@ impl StartMenuState {
             Pane::Browse | Pane::Search => {}
         }
         let previous = std::mem::replace(self.selection(pane), idx);
-        previous != idx || previous_focus != self.home_focus
+        was_missing || previous != idx || previous_focus != self.home_focus
     }
 
     /// Updates Home tree selection on genuine pointer motion.
@@ -120,8 +431,11 @@ impl StartMenuState {
         if len == 0 {
             return;
         }
-        let current = *self.selection(pane);
-        let next = if is_page {
+        let was_missing = self.clear_selection_missing(pane);
+        let current = self.selection_ref(pane);
+        let next = if was_missing {
+            if delta < 0 { len - 1 } else { 0 }
+        } else if is_page {
             clamp_step(current, len, delta)
         } else {
             wrap_step(current, len, delta)
@@ -129,29 +443,61 @@ impl StartMenuState {
         *self.selection(pane) = next;
         self.keyboard_selection = true;
         if let Some(tx) = tx {
-            match pane {
-                Pane::Menu => self.scroll_menu_selection(tx),
-                Pane::Pinned => self.scroll_pin_selection(tx),
-                Pane::Browse | Pane::Search => {
-                    tx.scroll_into_view_in(LIST_VIEWPORT_KEY, row_element_key(next))
-                }
-            }
+            self.scroll_pane_selection(pane, tx);
         }
     }
 
     pub(crate) fn switch_home_focus(&mut self, focus: HomeFocus, tx: Option<&mut Tx>) {
+        let prev_pane = self.active_pane();
         let next = if focus == HomeFocus::Pinned && self.pinned_tiles.is_empty() {
             HomeFocus::Menu
         } else {
             focus
         };
         self.home_focus = next;
+        let next_pane = match next {
+            HomeFocus::Menu => Pane::Menu,
+            HomeFocus::Pinned => Pane::Pinned,
+        };
+        self.sync_announcement_for_pane_switch(prev_pane, next_pane);
         if let Some(tx) = tx {
-            match next {
-                HomeFocus::Menu => self.scroll_menu_selection(tx),
-                HomeFocus::Pinned => self.scroll_pin_selection(tx),
+            if self.selection_missing.get(next_pane).is_none() {
+                self.scroll_pane_selection(next_pane, tx);
             }
             tx.focus(QUERY_FIELD_KEY, true);
+        }
+    }
+
+    fn sync_announcement_for_pane_switch(&mut self, prev: Pane, next: Pane) {
+        if let Some(label) = self.selection_missing.get(next).map(str::to_owned) {
+            self.set_status_hint(missing_selection_announcement(&label));
+            return;
+        }
+        if let Some(prev_label) = self.selection_missing.get(prev) {
+            let announcement = missing_selection_announcement(prev_label);
+            if self.status_hint.as_deref() == Some(announcement.as_str()) {
+                self.clear_status_hint();
+            }
+        }
+    }
+
+    pub(super) fn scroll_active_selection(&self, tx: &mut Tx) {
+        let pane = self.active_pane();
+        if self.pane_selection(pane).is_some() {
+            self.scroll_pane_selection(pane, tx);
+        }
+    }
+
+    fn scroll_pane_selection(&self, pane: Pane, tx: &mut Tx) {
+        match pane {
+            Pane::Menu => self.scroll_menu_selection(tx),
+            Pane::Pinned => self.scroll_pin_selection(tx),
+            Pane::Browse => {
+                tx.scroll_into_view_in(LIST_VIEWPORT_KEY, row_element_key(self.browse_selected))
+            }
+            Pane::Search => {
+                tx.scroll_into_view_in(LIST_VIEWPORT_KEY, row_element_key(self.search_selected))
+            }
         }
     }
 

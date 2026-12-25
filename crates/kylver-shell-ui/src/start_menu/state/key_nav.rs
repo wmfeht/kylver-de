@@ -129,10 +129,10 @@ impl StartMenuState {
         match self.active_pane() {
             Pane::Menu => self.enter_tree_or_pins(tx),
             Pane::Pinned => {
-                if !self.pinned_tiles.is_empty()
-                    && self.pinned_selected + 1 < self.pinned_tiles.len()
+                if let Some(selected) = self.pane_selection(Pane::Pinned)
+                    && selected + 1 < self.pinned_tiles.len()
                 {
-                    self.pinned_selected += 1;
+                    self.pinned_selected = selected + 1;
                     self.scroll_pin_selection(tx);
                 }
                 true
@@ -143,16 +143,19 @@ impl StartMenuState {
     }
 
     fn enter_tree_or_pins(&mut self, tx: &mut Tx) -> bool {
-        let can_enter =
-            self.tree_rows
-                .get(self.tree_selected)
-                .is_some_and(|row| match row.row_kind {
-                    TreeRowKind::RecentFolder => !self.recent_expanded,
-                    TreeRowKind::Menu => row.is_folder,
-                    TreeRowKind::RecentFile(_) => false,
-                });
+        let Some(selected) = self.pane_selection(Pane::Menu) else {
+            return false;
+        };
+        let can_enter = self
+            .tree_rows
+            .get(selected)
+            .is_some_and(|row| match row.row_kind {
+                TreeRowKind::RecentFolder => !self.recent_expanded,
+                TreeRowKind::Menu => row.is_folder,
+                TreeRowKind::RecentFile(_) => false,
+            });
         if can_enter {
-            self.activate_tree_row(self.tree_selected, Some(tx));
+            self.activate_tree_row(selected, Some(tx));
         } else if !self.pinned_tiles.is_empty() {
             self.switch_home_focus(HomeFocus::Pinned, Some(tx));
         } else {
@@ -162,14 +165,14 @@ impl StartMenuState {
     }
 
     fn enter_browse_folder(&mut self, tx: &mut Tx) -> bool {
-        let kind = self
-            .browse_rows
-            .get(self.browse_selected)
-            .map(|row| row.kind);
+        let Some(selected) = self.pane_selection(Pane::Browse) else {
+            return false;
+        };
+        let kind = self.browse_rows.get(selected).map(|row| row.kind);
         if !matches!(kind, Some(MenuKind::Menu | MenuKind::Link)) {
             return false;
         }
-        self.activate_browse_index(self.browse_selected, Some(tx));
+        self.activate_browse_index(selected, Some(tx));
         true
     }
 

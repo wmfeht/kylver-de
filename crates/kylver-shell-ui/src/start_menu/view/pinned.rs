@@ -11,8 +11,8 @@ use super::{
     scaled_font, startmenu_bar_look,
 };
 use crate::start_menu::state::{
-    ContextMenuOrigin, HomeFocus, PIN_SHORTCUT_MODIFIER, PINNED_VIEWPORT_KEY, PinnedTile,
-    StartMenuState, format_pin_shortcut, pinned_tile_key,
+    ContextMenuOrigin, PIN_SHORTCUT_MODIFIER, PINNED_VIEWPORT_KEY, PinnedTile, StartMenuState,
+    format_pin_shortcut, pinned_tile_key,
 };
 
 pub(super) fn pinned_column(
@@ -118,7 +118,7 @@ fn pinned_list(state: &StartMenuState, look: &KylverLook, interactive: bool) -> 
         .gap(3.0);
 
     for (idx, tile) in state.pinned_tiles.iter().enumerate() {
-        let selected = state.home_focus == HomeFocus::Pinned && idx == state.pinned_selected;
+        let selected = state.is_pinned_tile_selected(idx);
         list_col = list_col.child(pinned_list_row(tile, (idx, selected), look, interactive));
     }
     list_col
@@ -269,14 +269,12 @@ fn bind_pin(row_el: El, tile: &PinnedTile, idx: usize, is_container: bool) -> El
         )
         .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
             let shift_held = tx.mods().shift;
-            s.home_focus = HomeFocus::Pinned;
-            s.pinned_selected = idx;
+            s.select_pinned_tile(idx);
             s.activate_pinned_tile_with_shift(idx, shift_held, Some(tx));
         })
         .on_secondary_press(
             move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
-                s.home_focus = HomeFocus::Pinned;
-                s.pinned_selected = idx;
+                s.select_pinned_tile(idx);
                 s.open_context_menu(
                     ctx_id.clone(),
                     ctx_label.clone(),

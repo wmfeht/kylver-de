@@ -5,8 +5,32 @@
 use kylver_services::launcher::{BuiltInMenuRoute, DisplayRow, LauncherActionKind, MenuKind};
 use rune::Tx;
 
-use super::selection::Pane;
+use super::selection::{Pane, missing_selection_announcement};
 use super::{QUERY_FIELD_KEY, RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind};
+
+struct ListTarget {
+    pane: Pane,
+    idx: usize,
+    shift_held: bool,
+}
+
+impl ListTarget {
+    const fn browse(idx: usize, shift_held: bool) -> Self {
+        Self {
+            pane: Pane::Browse,
+            idx,
+            shift_held,
+        }
+    }
+
+    const fn search(idx: usize, shift_held: bool) -> Self {
+        Self {
+            pane: Pane::Search,
+            idx,
+            shift_held,
+        }
+    }
+}
 
 impl StartMenuState {
     pub fn activate_selected(&mut self, tx: Option<&mut Tx>) {
@@ -14,7 +38,12 @@ impl StartMenuState {
     }
 
     pub fn activate_selected_with_shift(&mut self, shift_held: bool, tx: Option<&mut Tx>) {
-        match self.active_pane() {
+        let pane = self.active_pane();
+        if let Some(label) = self.missing_selection_label(pane).map(str::to_owned) {
+            self.set_status_hint(missing_selection_announcement(&label));
+            return;
+        }
+        match pane {
             Pane::Search => {
                 self.activate_search_index_with_shift(self.search_selected, shift_held, tx)
             }
@@ -41,6 +70,7 @@ impl StartMenuState {
         let Some(row) = self.tree_rows.get(idx).cloned() else {
             return;
         };
+        self.clear_selection_missing(Pane::Menu);
         self.context_menu = None;
         match row.row_kind {
             TreeRowKind::RecentFolder => {
@@ -79,8 +109,8 @@ impl StartMenuState {
         shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
-        if let Some(tile) = self.pinned_tiles.get(idx) {
-            let item_id = tile.item_id.clone();
+        if let Some(item_id) = self.pinned_tiles.get(idx).map(|tile| tile.item_id.clone()) {
+            self.clear_selection_missing(Pane::Pinned);
             self.activate_item_by_id_with_shift(&item_id, shift_held, tx);
         }
     }
@@ -125,8 +155,7 @@ impl StartMenuState {
         shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
-        let row = self.browse_rows.get(idx).cloned();
-        self.activate_display_row(row, shift_held, tx);
+        self.activate_list_row(ListTarget::browse(idx, shift_held), tx);
     }
 
     pub fn activate_search_index(&mut self, idx: usize, tx: Option<&mut Tx>) {
@@ -139,8 +168,20 @@ impl StartMenuState {
         shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
-        let row = self.search_rows.get(idx).map(|entry| entry.row.clone());
-        self.activate_display_row(row, shift_held, tx);
+        self.activate_list_row(ListTarget::search(idx, shift_held), tx);
+    }
+
+    fn activate_list_row(&mut self, target: ListTarget, tx: Option<&mut Tx>) {
+        let row = match target.pane {
+            Pane::Browse => self.browse_rows.get(target.idx).cloned(),
+            Pane::Search => self.search_rows.get(target.idx).map(|e| e.row.clone()),
+            Pane::Menu | Pane::Pinned => None,
+        };
+        let Some(row) = row else {
+            return;
+        };
+        self.clear_selection_missing(target.pane);
+        self.activate_display_row(Some(row), target.shift_held, tx);
     }
 
     fn activate_display_row(
@@ -169,6 +210,8 @@ impl StartMenuState {
                 stack.push(prev);
             }
             self.query.clear();
+            self.clear_selection_missing(Pane::Search);
+            self.clear_selection_missing(Pane::Browse);
             self.enter_browse_route(&target, stack);
             self.browse_selected = 0;
             self.active_route_key = Some(self.current_route_key());

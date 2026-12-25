@@ -8,6 +8,7 @@ use kylver_services::launcher::{
     RecentFile,
 };
 
+use super::selection::Pane;
 use super::{
     HomeFocus, PinnedTile, RECENT_FOLDER_ID, RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow,
     TreeRowKind, ViewMode,
@@ -56,7 +57,8 @@ impl StartMenuState {
     #[must_use]
     pub fn previewed_pin(&self) -> Option<&PinnedTile> {
         if matches!(self.mode, ViewMode::Home) && self.home_focus == HomeFocus::Pinned {
-            self.pinned_tiles.get(self.pinned_selected)
+            let idx = self.pane_selection(Pane::Pinned)?;
+            self.pinned_tiles.get(idx)
         } else {
             None
         }

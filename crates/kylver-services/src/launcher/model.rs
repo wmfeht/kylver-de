@@ -500,6 +500,8 @@ pub enum RowSection {
 /// - `path`: optional alternate representations (e.g. `"HEX 0x2A · BIN 0b101010"`)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayRow {
+    /// Stable identifier of the [`SearchProvider`](crate::launcher::SearchProvider) that produced this row.
+    pub provider_id: String,
     /// Unique identifier for selection, pinning, and activation.
     pub item_id: String,
     /// Item kind.
