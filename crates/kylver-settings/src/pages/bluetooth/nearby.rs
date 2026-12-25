@@ -59,9 +59,7 @@ fn nearby_empty_scan_button(look: &KylverLook, disabled: bool) -> El {
         false,
         disabled,
         |s, _| {
-            if toggle_adapter_discovery(s) && !s.has_focused_text_input() {
-                s.set_bluetooth_pending_focus("bluetooth-discovery-toggle");
-            }
+            s.bluetooth_set_discovery_and_focus(true);
         },
     )
 }
