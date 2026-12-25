@@ -119,6 +119,55 @@ impl Protection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitFreshness {
+    Fresh,
+    AwaitingNew,
+    PendingFresh,
+}
+
+impl CommitFreshness {
+    pub(crate) fn is_awaiting(self) -> bool {
+        self != Self::Fresh
+    }
+
+    pub(crate) fn is_awaiting_new(self) -> bool {
+        self == Self::AwaitingNew
+    }
+
+    pub(super) fn mark_hidden(&mut self) {
+        *self = Self::AwaitingNew;
+    }
+
+    pub(super) fn mark_commit(&mut self, headless: bool) -> bool {
+        if *self != Self::AwaitingNew {
+            return false;
+        }
+        if headless {
+            *self = Self::Fresh;
+            true
+        } else {
+            *self = Self::PendingFresh;
+            false
+        }
+    }
+
+    pub(crate) fn discard_pending(&mut self) {
+        if *self == Self::PendingFresh {
+            *self = Self::AwaitingNew;
+        }
+    }
+
+    pub(crate) fn mark_encoded(&mut self) -> bool {
+        if *self == Self::PendingFresh {
+            *self = Self::Fresh;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Server-side state tracked for a single `kylver_shell_panel_v1` surface.
 pub struct ShellPanelRecord {
     /// Compositor-assigned numeric panel identifier (also used as `MemfdPanelHost` key).
@@ -162,7 +211,7 @@ pub struct ShellPanelRecord {
     pub keyboard_interactivity: KeyboardInteractivity,
     /// Whether the panel is currently visible and eligible for compositing & input.
     pub visible: bool,
-    pub(crate) awaiting_commit: bool,
+    pub(crate) freshness: CommitFreshness,
     #[cfg(debug_assertions)]
     pub(crate) inspection_epoch: u64,
     pub(crate) protection: Protection,
@@ -208,15 +257,11 @@ impl ShellPanelRecord {
         self.pinned_open_deadline = None;
         if self.panel_key == LUAU_PANEL_KEY {
             self.custom_blur_rect = None;
-            self.awaiting_commit = true;
+            self.freshness.mark_hidden();
         }
         #[cfg(debug_assertions)]
         self.invalidate_inspection();
         self.visible = false;
-    }
-
-    pub(crate) fn clear_awaiting_commit(&mut self) -> bool {
-        self.panel_key == LUAU_PANEL_KEY && std::mem::take(&mut self.awaiting_commit)
     }
 
     #[cfg(debug_assertions)]

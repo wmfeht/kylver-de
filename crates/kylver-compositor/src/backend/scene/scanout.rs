@@ -119,7 +119,7 @@ fn classify_panel_blocker_kind(
 }
 
 fn panel_awaits_idle_commit(panel: &crate::shell_protocol::ShellPanelRecord) -> bool {
-    panel.awaiting_commit && panel.pending_commit.is_none()
+    panel.freshness.is_awaiting_new()
 }
 
 fn panel_blocks_scanout(

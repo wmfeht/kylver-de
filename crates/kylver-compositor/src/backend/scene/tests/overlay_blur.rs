@@ -428,78 +428,175 @@ fn setup_luau_panel_fixture(
     (display, state, conn, queue, client, panel, ring)
 }
 
-#[test]
-fn luau_panel_skips_stale_buffer_and_blur_after_hide_until_fresh_commit() {
-    let output_size = (1280, 720);
-    let (mut display, mut state, conn, mut queue, mut client, panel, ring) =
-        setup_luau_panel_fixture(output_size);
-    let ctx = VulkanHostContext::new_headless_fallback().expect("headless VulkanHostContext");
-    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
-    let tokens = SemanticTokens::dark_default();
-    let pump = |d: &mut Display<KylverState>,
-                s: &mut KylverState,
-                q: &mut EventQueue<MockShellClient>,
-                c: &mut MockShellClient| {
-        pump_wayland_client((d, s), (&conn, q, c), 3);
-    };
+struct RenderedLuauPanel {
+    display: Display<KylverState>,
+    state: KylverState,
+    conn: Connection,
+    queue: EventQueue<MockShellClient>,
+    client: MockShellClient,
+    panel: KylverShellPanelV1,
+    ring: kylver_protocol::shm_ring::ShmRingWriter,
+    panel_host: MemfdPanelHost,
+    tokens: SemanticTokens,
+    panel_id: PanelId,
+    output_size: (u32, u32),
+}
 
-    attach_and_commit_luau_panel(&panel, &ring, 1);
-    pump(&mut display, &mut state, &mut queue, &mut client);
-    let panel_id = state
-        .shell
-        .panels()
-        .find(|p| p.panel_key == crate::shell_protocol::LUAU_PANEL_KEY)
-        .expect("luau-panel record")
-        .id;
-    sync_and_submit_shell_frame(&mut state, &mut panel_host);
-    assert_eq!(
-        visible_draw_count(&state, &panel_host, &tokens, output_size),
-        1
-    );
-
-    let caps = super::lock_and_ime::unscaled_scanout_caps(output_size);
-    let assert_hidden_state =
-        |state: &KylverState, panel_host: &MemfdPanelHost, expect_blocker: usize| {
-            assert!(state.shell.panel(panel_id).expect("panel").awaiting_commit);
-            assert_eq!(
-                visible_draw_count(state, panel_host, &tokens, output_size),
-                0
-            );
-            assert_eq!(
-                super::scanout::collect_panel_blockers_for_focused(state, &caps).len(),
-                expect_blocker
-            );
-        };
-
-    panel.set_visible(0);
-    panel.set_visible(1);
-    pump(&mut display, &mut state, &mut queue, &mut client);
-    assert_eq!(
-        state.shell.panel(panel_id).expect("panel").custom_blur_rect,
-        None
-    );
-    assert_hidden_state(&state, &panel_host, 0);
-
-    for seq in [2_u32, 3] {
-        if seq == 3 {
-            panel.set_visible(0);
-        }
-        attach_and_commit_luau_panel(&panel, &ring, seq);
-        if seq == 3 {
-            panel.set_visible(1);
-        }
-        pump(&mut display, &mut state, &mut queue, &mut client);
-        assert_hidden_state(&state, &panel_host, 1);
-
-        let rev_before = state.structural_revision;
+impl RenderedLuauPanel {
+    fn mount(output_size: (u32, u32)) -> Self {
+        let (mut display, mut state, conn, mut queue, mut client, panel, ring) =
+            setup_luau_panel_fixture(output_size);
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let tokens = SemanticTokens::dark_default();
+        attach_and_commit_luau_panel(&panel, &ring, 1);
+        pump_wayland_client(
+            (&mut display, &mut state),
+            (&conn, &mut queue, &mut client),
+            3,
+        );
+        let panel_id = state
+            .shell
+            .panels()
+            .find(|p| p.panel_key == crate::shell_protocol::LUAU_PANEL_KEY)
+            .expect("luau-panel record")
+            .id;
         sync_and_submit_shell_frame(&mut state, &mut panel_host);
-        assert!(state.structural_revision > rev_before);
-        assert!(!state.shell.panel(panel_id).expect("panel").awaiting_commit);
         assert_eq!(
             visible_draw_count(&state, &panel_host, &tokens, output_size),
             1
         );
+        Self {
+            display,
+            state,
+            conn,
+            queue,
+            client,
+            panel,
+            ring,
+            panel_host,
+            tokens,
+            panel_id,
+            output_size,
+        }
     }
+
+    fn pump(&mut self) {
+        pump_wayland_client(
+            (&mut self.display, &mut self.state),
+            (&self.conn, &mut self.queue, &mut self.client),
+            3,
+        );
+    }
+
+    fn record(&self) -> &crate::shell_protocol::ShellPanelRecord {
+        self.state.shell.panel(self.panel_id).expect("panel")
+    }
+
+    fn draws(&self) -> usize {
+        visible_draw_count(
+            &self.state,
+            &self.panel_host,
+            &self.tokens,
+            self.output_size,
+        )
+    }
+
+    fn blockers(&self, caps: &OutputScanoutCaps) -> usize {
+        super::scanout::collect_panel_blockers_for_focused(&self.state, caps).len()
+    }
+
+    fn assert_hidden(&self, caps: &OutputScanoutCaps, expect_blocker: usize) {
+        assert!(self.record().freshness.is_awaiting());
+        assert_eq!(self.draws(), 0);
+        assert_eq!(self.blockers(caps), expect_blocker);
+    }
+}
+
+#[test]
+fn luau_panel_skips_stale_buffer_and_blur_after_hide_until_fresh_commit() {
+    let output_size = (1280, 720);
+    let mut fx = RenderedLuauPanel::mount(output_size);
+    let caps = super::lock_and_ime::unscaled_scanout_caps(output_size);
+
+    fx.panel.set_visible(0);
+    fx.panel.set_visible(1);
+    fx.pump();
+    assert_eq!(fx.record().custom_blur_rect, None);
+    fx.assert_hidden(&caps, 0);
+
+    for seq in [2_u32, 3] {
+        if seq == 3 {
+            fx.panel.set_visible(0);
+        }
+        attach_and_commit_luau_panel(&fx.panel, &fx.ring, seq);
+        if seq == 3 {
+            fx.panel.set_visible(1);
+        }
+        fx.pump();
+        fx.assert_hidden(&caps, 1);
+
+        let rev_before = fx.state.structural_revision;
+        sync_and_submit_shell_frame(&mut fx.state, &mut fx.panel_host);
+        assert!(fx.state.structural_revision > rev_before);
+        assert!(!fx.record().freshness.is_awaiting());
+        assert_eq!(fx.draws(), 1);
+    }
+}
+
+#[test]
+fn luau_panel_pre_hide_pending_commit_does_not_clear_awaiting_commit() {
+    let output_size = (1280, 720);
+    let mut fx = RenderedLuauPanel::mount(output_size);
+    let caps = super::lock_and_ime::unscaled_scanout_caps(output_size);
+
+    attach_and_commit_luau_panel(&fx.panel, &fx.ring, 2);
+    fx.panel.set_visible(0);
+    fx.pump();
+    assert!(fx.record().pending_commit.is_some());
+    assert!(fx.record().freshness.is_awaiting_new());
+
+    sync_and_submit_shell_frame(&mut fx.state, &mut fx.panel_host);
+    assert!(fx.record().freshness.is_awaiting_new());
+
+    fx.panel.set_visible(1);
+    fx.pump();
+    assert!(fx.record().freshness.is_awaiting_new());
+    fx.assert_hidden(&caps, 0);
+
+    attach_and_commit_luau_panel(&fx.panel, &fx.ring, 3);
+    fx.pump();
+    assert!(!fx.record().freshness.is_awaiting_new());
+    fx.assert_hidden(&caps, 1);
+
+    sync_and_submit_shell_frame(&mut fx.state, &mut fx.panel_host);
+    assert!(!fx.record().freshness.is_awaiting());
+    assert_eq!(fx.draws(), 1);
+}
+
+#[test]
+fn luau_panel_pending_fresh_reverts_on_rehide_and_ring_replace() {
+    let mut fx = RenderedLuauPanel::mount((1280, 720));
+
+    fx.panel.set_visible(0);
+    attach_and_commit_luau_panel(&fx.panel, &fx.ring, 2);
+    fx.pump();
+    assert!(fx.record().freshness.is_awaiting() && !fx.record().freshness.is_awaiting_new());
+
+    fx.panel
+        .attach_ring(fx.ring.as_fd(), fx.ring.byte_size_u32());
+    fx.pump();
+    assert!(fx.record().freshness.is_awaiting_new());
+
+    attach_and_commit_luau_panel(&fx.panel, &fx.ring, 3);
+    fx.pump();
+    assert!(!fx.record().freshness.is_awaiting_new());
+
+    fx.panel.set_visible(0);
+    fx.pump();
+    assert!(fx.record().freshness.is_awaiting_new());
+    sync_and_submit_shell_frame(&mut fx.state, &mut fx.panel_host);
+    assert!(fx.record().freshness.is_awaiting_new());
 }
 
 #[test]

@@ -334,6 +334,12 @@ pub(super) fn should_skip_rune_surface(
     record.pending_commit.is_none() && zero_size && unregistered
 }
 
+fn discard_pending_fresh_if_empty(panel: &mut ShellPanelRecord, res: &Result<usize, GpuError>) {
+    if panel.pending_commit.is_none() && !matches!(res, Ok(n) if *n > 0) {
+        panel.freshness.discard_pending();
+    }
+}
+
 fn sync_shell_panel_record(
     panel: &mut ShellPanelRecord,
     panel_host: &mut MemfdPanelHost,
@@ -348,12 +354,14 @@ fn sync_shell_panel_record(
         }
         return Ok((0, false));
     }
-    let encoded = sync_single_memfd_target(panel, panel_host, encoder, deferred)?;
+    let res = sync_single_memfd_target(panel, panel_host, encoder, deferred);
+    discard_pending_fresh_if_empty(panel, &res);
+    let encoded = res?;
     if encoded == 0 {
         return Ok((0, false));
     }
     panel.protection.encoded();
-    let revealed = panel.clear_awaiting_commit() && panel.visible;
+    let revealed = panel.freshness.mark_encoded() && panel.visible;
     Ok((encoded, revealed))
 }
 
@@ -516,7 +524,7 @@ fn should_skip_panel(
     }
     let hidden_by_fullscreen =
         filter.has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
-    panel.awaiting_commit
+    panel.freshness.is_awaiting()
         || hidden_by_fullscreen
         || (filter.exclude_capture_ui && (panel.protection.blocked() || is_capture_ui_panel(panel)))
 }

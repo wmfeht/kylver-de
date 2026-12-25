@@ -181,7 +181,7 @@ fn build_panel_record(init: PanelRecordInit, placement: Placement) -> ShellPanel
         exclusive_size: 0,
         keyboard_interactivity: KeyboardInteractivity::None,
         visible: false,
-        awaiting_commit: false,
+        freshness: super::panels::CommitFreshness::Fresh,
         #[cfg(debug_assertions)]
         inspection_epoch: 0,
         protection: super::panels::Protection::initial(init.legacy_modal),

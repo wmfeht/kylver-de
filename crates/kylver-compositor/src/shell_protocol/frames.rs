@@ -93,6 +93,7 @@ pub(super) fn attach(
     panel.pending_ring = Some(reader);
 
     ack_superseded_and_pending(panel, resource);
+    panel.freshness.discard_pending();
     state.needs_redraw = true;
     debug!(
         panel = %panel_id,
@@ -123,13 +124,13 @@ fn apply_commit_state(
     headless_ack: bool,
 ) -> (bool, Option<DamageTarget>) {
     let blocked = panel.protection.blocked();
+    let mut cleared_stale = false;
     if panel.ring_layout.is_some() {
         panel.protection.commit(headless_ack);
+        cleared_stale = panel.freshness.mark_commit(headless_ack);
     }
     panel.last_glass = meta.glass;
     panel.wants_next_frame = meta.wants_next_frame;
-    let cleared_stale =
-        headless_ack && panel.ring_layout.is_some() && panel.clear_awaiting_commit();
     let target = panel
         .visible
         .then(|| DamageTarget::for_panel(panel))

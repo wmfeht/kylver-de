@@ -261,6 +261,9 @@ impl KylverState {
                     })
                 },
             );
+            if drained {
+                panel.freshness.discard_pending();
+            }
             shell_acked |= drained && alive;
         }
         if shell_acked {
