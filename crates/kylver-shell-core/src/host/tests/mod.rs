@@ -603,4 +603,5 @@ type Records = Arc<Mutex<MockRecords>>;
 mod hardware;
 mod hdr;
 mod history;
+mod stash_resume;
 mod tooltip_outputs;

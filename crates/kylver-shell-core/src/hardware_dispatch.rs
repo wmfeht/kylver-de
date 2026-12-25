@@ -60,7 +60,7 @@ pub fn resolve_max_volume(hub: &ServiceHub) -> f64 {
 /// - `"audio"`: `"volume-step"`, `"toggle-mute"`, `"toggle-mic-mute"`
 /// - `"media"`: `"play-pause"`, `"play"`, `"pause"`, `"stop"`, `"next"`, `"previous"` (alias `"prev"`)
 /// - `"brightness"`: `"display-step"`, `"kbd-step"`
-/// - `"notifications"`: `"toggle-dnd"`, `"dismiss-latest"`, `"dismiss-all"`, `"notify"`
+/// - `"notifications"`: `"toggle-dnd"`, `"dismiss-latest"`, `"dismiss-all"`, `"notify"`, `"stash-resume-failed"`, `"stash-resume-cleared"`
 /// - `"session"`: `"lock"`, `"logout"`, `"suspend"`, `"reboot"`, `"shutdown"` (alias `"poweroff"`)
 ///
 /// # Errors

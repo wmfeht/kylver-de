@@ -184,21 +184,21 @@ fn overview_close_save_changes_modal_rescue_unstashes_parent_and_focuses_dialog_
 }
 
 #[derive(Default)]
-struct FreezerLog {
+pub(super) struct FreezerLog {
     frozen: Vec<String>,
     thawed: Vec<String>,
     thaw_attempts: Vec<String>,
-    fail_next_thaws: usize,
+    pub(super) fail_next_thaws: usize,
 }
 
 #[derive(Clone)]
-struct RecordingFreezer {
+pub(super) struct RecordingFreezer {
     unit: &'static str,
-    log: Arc<Mutex<FreezerLog>>,
+    pub(super) log: Arc<Mutex<FreezerLog>>,
 }
 
 impl RecordingFreezer {
-    fn install(state: &mut KylverState, unit: &'static str) -> Self {
+    pub(super) fn install(state: &mut KylverState, unit: &'static str) -> Self {
         let freezer = Self {
             unit,
             log: Arc::default(),
@@ -239,11 +239,11 @@ impl crate::stash::UnitFreezer for RecordingFreezer {
     }
 }
 
-fn after_grace() -> Instant {
+pub(super) fn after_grace() -> Instant {
     Instant::now() + Duration::from_secs(2)
 }
 
-fn assert_suspend(state: &KylverState, id: WindowId, expected: StashSuspendState) {
+pub(super) fn assert_suspend(state: &KylverState, id: WindowId, expected: StashSuspendState) {
     assert_eq!(
         state
             .core
@@ -254,13 +254,13 @@ fn assert_suspend(state: &KylverState, id: WindowId, expected: StashSuspendState
     );
 }
 
-struct ShellSession {
-    client: DesktopClient,
+pub(super) struct ShellSession {
+    pub(super) client: DesktopClient,
     manager: KylverShellManagerV1,
 }
 
 impl ShellSession {
-    fn connect(display: &mut Display<KylverState>, state: &mut KylverState) -> Self {
+    pub(super) fn connect(display: &mut Display<KylverState>, state: &mut KylverState) -> Self {
         let mut client = DesktopClient::connect(display, state, ClientState::trusted_shell());
         assert_eq!(client.events.globals["kylver_shell_manager_v1"].1, 19);
         let manager = client.bind(19);
@@ -268,7 +268,7 @@ impl ShellSession {
         Self { client, manager }
     }
 
-    fn sync(
+    pub(super) fn sync(
         &mut self,
         display: &mut Display<KylverState>,
         state: &mut KylverState,
@@ -433,7 +433,7 @@ fn stash_per_client_flush_backpressure_and_exact_selection_owner_tracking_and_ta
     freezer.assert_thaws(1);
 }
 
-fn assert_retry_cleared(
+pub(super) fn assert_retry_cleared(
     shell: &ShellSession,
     id: WindowId,
     state: &KylverState,

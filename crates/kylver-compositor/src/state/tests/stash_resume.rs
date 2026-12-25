@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT
+
+use kylver_protocol::ipc::ActivitySnapshot;
+
+use super::stash::{
+    RecordingFreezer, ShellSession, after_grace, assert_retry_cleared, assert_suspend,
+};
+use super::*;
+
+struct UnstashedFrozenFixture {
+    display: Display<KylverState>,
+    state: KylverState,
+    shell: ShellSession,
+    app: DesktopClient,
+    windows: DesktopShell,
+    w1: WindowId,
+    freezer: RecordingFreezer,
+}
+
+impl UnstashedFrozenFixture {
+    fn new(socket: &str, unit: &'static str) -> Self {
+        let (mut display, mut state) = test_state(socket, Size::new(1600, 900));
+        let freezer = RecordingFreezer::install(&mut state, unit);
+        let mut shell = ShellSession::connect(&mut display, &mut state);
+        let mut app = DesktopClient::connect(&mut display, &mut state, ClientState::default());
+        let windows = app.shell(6, 6);
+        let win = windows.window();
+        win.top.set_app_id("org.example.unstashed".to_owned());
+        let w1 = app.map(&mut display, &mut state, &win);
+
+        shell.sync(&mut display, &mut state, ActivitySnapshot::default());
+        state.dispatch(Action::StashFocused);
+        assert!(state.tick_stash_suspend(after_grace()));
+
+        freezer.log.lock().expect("log").fail_next_thaws = 1;
+        state.dispatch(Action::UnstashWindow {
+            id: w1,
+            target_workspace: 1,
+        });
+        app.pump(&mut display, &mut state);
+        shell.client.pump(&mut display, &mut state);
+        assert!(!state.core.is_window_stashed(w1));
+        assert_suspend(&state, w1, StashSuspendState::ProcessFrozen);
+        shell.client.events.shell_commands.clear();
+
+        Self {
+            display,
+            state,
+            shell,
+            app,
+            windows,
+            w1,
+            freezer,
+        }
+    }
+
+    fn pump(&mut self) {
+        self.app.pump(&mut self.display, &mut self.state);
+        self.shell.client.pump(&mut self.display, &mut self.state);
+    }
+
+    fn assert_failed_notification(&self) {
+        assert_suspend(&self.state, self.w1, StashSuspendState::ProcessFrozen);
+        assert_eq!(
+            self.shell.client.events.shell_commands,
+            vec![(
+                0,
+                "notifications".to_owned(),
+                "stash-resume-failed".to_owned(),
+                serde_json::json!([
+                    self.w1.0.to_string(),
+                    "org.example.unstashed",
+                    "D-Bus ThawUnit failed"
+                ])
+                .to_string()
+            )]
+        );
+    }
+
+    fn assert_active_and_untracked(&self) {
+        assert_suspend(&self.state, self.w1, StashSuspendState::Active);
+        assert!(
+            !self
+                .state
+                .core
+                .window(self.w1)
+                .expect("w1")
+                .configured_suspended
+        );
+        assert_eq!(self.state.stash.window_state(self.w1), None);
+        assert_retry_cleared(&self.shell, self.w1, &self.state, &self.app);
+    }
+}
+
+#[test]
+fn unstashed_failed_resume_thaws_to_active_and_clears_tracking_across_client_and_unit_paths() {
+    let mut fx = UnstashedFrozenFixture::new("kylver-unstashed-client-thaw", "app-u1.scope");
+    let client_id = fx.app.server.id();
+    fx.freezer.log.lock().expect("log").fail_next_thaws = 1;
+    fx.state.thaw_frozen_windows_for_client(&client_id);
+    fx.pump();
+    fx.assert_failed_notification();
+    fx.shell.client.events.shell_commands.clear();
+    fx.state.thaw_frozen_windows_for_client(&client_id);
+    fx.pump();
+    fx.assert_active_and_untracked();
+
+    let mut fx = UnstashedFrozenFixture::new("kylver-unstashed-unit-thaw", "app-u2.scope");
+    fx.freezer.log.lock().expect("log").fail_next_thaws = 1;
+    fx.app
+        .map(&mut fx.display, &mut fx.state, &fx.windows.window());
+    fx.pump();
+    fx.assert_failed_notification();
+    fx.shell.client.events.shell_commands.clear();
+    fx.app
+        .map(&mut fx.display, &mut fx.state, &fx.windows.window());
+    fx.pump();
+    fx.assert_active_and_untracked();
+}
+
+#[test]
+fn unstashed_failed_resume_thaws_to_active_on_backpressure_and_close_wake() {
+    let mut fx = UnstashedFrozenFixture::new("kylver-unstashed-bp-thaw", "app-u3.scope");
+    let client_id = fx.app.server.id();
+    for _ in 0..3 {
+        fx.state.on_frozen_client_flush_would_block(&client_id);
+    }
+    fx.pump();
+    fx.assert_active_and_untracked();
+
+    let mut fx = UnstashedFrozenFixture::new("kylver-unstashed-close-thaw", "app-u4.scope");
+    assert!(fx.state.wake_stashed_toplevel_before_close(fx.w1));
+    fx.pump();
+    fx.assert_active_and_untracked();
+}

@@ -237,13 +237,10 @@ impl KylverState {
         let result = self.stash.thaw_unit_if_frozen(&unit);
         if let crate::stash::ThawOutcome::Failed { error, .. } = result.outcome {
             let affected: Vec<WindowId> = self
-                .core
-                .stashed_window_order()
+                .stash
+                .frozen_window_ids()
                 .into_iter()
-                .filter(|&win_id| {
-                    self.stash.is_window_frozen(win_id)
-                        && self.stash.window_unit(win_id) == Some(unit.as_str())
-                })
+                .filter(|&win_id| self.stash.window_unit(win_id) == Some(unit.as_str()))
                 .collect();
             for win_id in affected {
                 self.record_stash_resume_failure(win_id, &error, false);
@@ -253,8 +250,7 @@ impl KylverState {
             return;
         }
         for win_id in result.downgraded {
-            let _ = self.clear_stash_resume_failure(win_id);
-            self.mirror_window_suspend_state(win_id, StashSuspendState::WaylandSuspended);
+            let _ = self.finish_thawed_window(win_id);
         }
     }
 

@@ -143,6 +143,7 @@ pub(crate) use scene::logical_bounds;
 mod shell_panels;
 mod snapshots;
 mod stash;
+mod stash_resume;
 mod surface_geometry;
 mod surface_outputs;
 mod theme;
