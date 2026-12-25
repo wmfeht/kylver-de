@@ -636,9 +636,10 @@ impl ListRow<'_> {
         );
 
         let mut row_el = self.visual(theme);
+        if !matches!(item.action_kind, LauncherActionKind::None) {
+            row_el = row_el.cursor(Cursor::Pointer).press_fill(kit.c.pressed);
+        }
         row_el = row_el
-            .cursor(Cursor::Pointer)
-            .press_fill(kit.c.pressed)
             .on_pointer_move_local(
                 move |s: &mut StartMenuState, ev: PointerEvent, tx: &mut Tx| {
                     let changed = match target {

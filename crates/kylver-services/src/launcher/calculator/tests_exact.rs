@@ -142,12 +142,24 @@ fn explicit_invalid_math_returns_actionable_diagnostics_without_breaking_search(
             "sqrt(-1)",
             "ln(0)",
             "ln(-5)",
+            "log10(0)",
+            "log2(0)",
             "asin(2)",
             "(-2)^0.5",
         ],
         CalcError::DomainError,
     );
-    assert_error_code(&["=exp(1000)", "10^400", "=2^1024"], CalcError::Overflow);
+    assert_error_code(
+        &[
+            "=exp(1000)",
+            "10^400",
+            "=2^1024",
+            "(-10)^401",
+            "-1e308 * 2",
+            "-1e308 - 1e308",
+        ],
+        CalcError::Overflow,
+    );
     assert_error_code(
         &["=100 km to kg", "100 km to kg"],
         CalcError::IncompatibleUnits,
@@ -163,7 +175,10 @@ fn explicit_invalid_math_returns_actionable_diagnostics_without_breaking_search(
 
     let too_long = format!("=1{}", "+1".repeat(130));
     assert_error_code(&[&too_long], CalcError::TooLong);
+}
 
+#[test]
+fn non_math_queries_bypass_calculator_and_error_row_disables_action() {
     for query in [
         "",
         "=",
@@ -172,6 +187,9 @@ fn explicit_invalid_math_returns_actionable_diagnostics_without_breaking_search(
         "1.2.3",
         "1password",
         "log in",
+        "log in to c",
+        "sign in to g",
+        "plug in to f",
         "2 +",
         "(2 + 3",
         "2 + 3)",

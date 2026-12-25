@@ -47,7 +47,7 @@ impl EvalTerm {
 }
 
 fn finite_err(value: f64) -> CalcError {
-    if value.is_nan() || value == f64::NEG_INFINITY {
+    if value.is_nan() {
         CalcError::DomainError
     } else {
         CalcError::Overflow
@@ -502,9 +502,9 @@ fn eval_function(name: &str, args: &[CalcNumber]) -> Result<CalcNumber, CalcErro
         "sqrt" => single_f64(args)?.sqrt(),
         "cbrt" => single_f64(args)?.cbrt(),
         "abs" => single_f64(args)?.abs(),
-        "ln" => single_f64(args)?.ln(),
-        "log10" => single_f64(args)?.log10(),
-        "log2" => single_f64(args)?.log2(),
+        "ln" => eval_log(args, f64::ln)?,
+        "log10" => eval_log(args, f64::log10)?,
+        "log2" => eval_log(args, f64::log2)?,
         "exp" => single_f64(args)?.exp(),
         "floor" => single_f64(args)?.floor(),
         "ceil" => single_f64(args)?.ceil(),
@@ -564,6 +564,14 @@ fn extremum_f64(args: &[CalcNumber], better: impl Fn(f64, f64) -> bool) -> Resul
         }
     }
     Ok(best)
+}
+
+fn eval_log(args: &[CalcNumber], log: impl FnOnce(f64) -> f64) -> Result<f64, CalcError> {
+    let x = single_f64(args)?;
+    if x <= 0.0 {
+        return Err(CalcError::DomainError);
+    }
+    Ok(log(x))
 }
 
 fn single_f64(args: &[CalcNumber]) -> Result<f64, CalcError> {

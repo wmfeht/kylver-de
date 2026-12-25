@@ -654,9 +654,6 @@ fn extract_conversion_clause(
         .ident()
         .and_then(UnitKind::parse)
         .ok_or(CalcError::InvalidSyntax)?;
-    if src.dimension() != dst.dimension() {
-        return Err(CalcError::IncompatibleUnits);
-    }
     Ok((expr, Some(ConversionClause::Unit { src, dst })))
 }
 
