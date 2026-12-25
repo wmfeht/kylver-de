@@ -342,7 +342,10 @@ fn toggle_overflow_popup(
     let mut guard = popups
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.active_popout_owner() == Some(BAR_OVERFLOW_OWNER_ID) {
+    if guard.active().is_some_and(|a| {
+        a.kind.owner_id() == BAR_OVERFLOW_OWNER_ID
+            && a.kind.monitor_global_id() == target.monitor_gid
+    }) {
         let _ = guard.dismiss();
         return;
     }
@@ -582,5 +585,94 @@ fn activate_overflow_item(
 fn dispatch_ext_action(extensions: &Arc<Mutex<ExtensionManager>>, ext_id: &str, action: &str) {
     if let Ok(Some(handle)) = crate::luau_renderer::try_extension_handle(extensions, ext_id) {
         let _ = handle.try_dispatch_action(action, serde_json::json!({}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target_with_anchor(
+        anchors: &BarAnchorRegistry,
+        name: &str,
+        gid: Option<u32>,
+        x: f32,
+    ) -> OverflowTarget {
+        let target = OverflowTarget {
+            monitor_name: name.to_owned(),
+            monitor_gid: gid,
+            output_size: (1024.0, 720.0),
+            bar_edge: BarEdge::Top,
+            bar_thickness: 30.0,
+        };
+        anchors.record(BarWidgetAnchor {
+            owner_id: BAR_OVERFLOW_OWNER_ID.to_owned(),
+            monitor_name: name.to_owned(),
+            monitor_global_id: gid,
+            section: BarSection::Right,
+            order: usize::MAX,
+            rect: LogicalRect {
+                x,
+                y: 0.0,
+                width: 24.0,
+                height: 24.0,
+            },
+            has_panel: true,
+        });
+        target
+    }
+
+    fn active_overflow(popups: &Arc<Mutex<PopupCoordinator>>) -> Option<(String, Option<u32>)> {
+        popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active()
+            .map(|a| (a.kind.owner_id().to_owned(), a.kind.monitor_global_id()))
+    }
+
+    #[test]
+    fn toggle_overflow_popup_toggles_same_monitor_and_replaces_other_monitor() {
+        let anchors = BarAnchorRegistry::new();
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let mon_a = target_with_anchor(&anchors, "DP-1", Some(1), 980.0);
+        let mon_b = target_with_anchor(&anchors, "HDMI-A-1", Some(2), 960.0);
+
+        toggle_overflow_popup(&mon_a, None, &anchors, &popups);
+        assert_eq!(
+            active_overflow(&popups),
+            Some((BAR_OVERFLOW_OWNER_ID.to_owned(), Some(1)))
+        );
+
+        toggle_overflow_popup(&mon_b, None, &anchors, &popups);
+        assert_eq!(
+            active_overflow(&popups),
+            Some((BAR_OVERFLOW_OWNER_ID.to_owned(), Some(2)))
+        );
+
+        toggle_overflow_popup(&mon_b, None, &anchors, &popups);
+        assert_eq!(active_overflow(&popups), None);
+    }
+
+    #[test]
+    fn toggle_overflow_popup_distinguishes_bound_and_unbound_monitor_ids() {
+        let anchors = BarAnchorRegistry::new();
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bound = target_with_anchor(&anchors, "DP-1", Some(1), 980.0);
+        let unbound = target_with_anchor(&anchors, "DP-2", None, 950.0);
+
+        toggle_overflow_popup(&bound, None, &anchors, &popups);
+        assert_eq!(
+            active_overflow(&popups),
+            Some((BAR_OVERFLOW_OWNER_ID.to_owned(), Some(1)))
+        );
+
+        toggle_overflow_popup(&unbound, None, &anchors, &popups);
+        assert_eq!(
+            active_overflow(&popups),
+            Some((BAR_OVERFLOW_OWNER_ID.to_owned(), None))
+        );
+
+        toggle_overflow_popup(&unbound, None, &anchors, &popups);
+        assert_eq!(active_overflow(&popups), None);
     }
 }
