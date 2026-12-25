@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod config_banner;
+mod lockscreen_keys;
 
 use std::sync::Arc;
 
@@ -97,8 +98,10 @@ fn keybinds_page_renders_hardware_overlays_and_persists_lockscreen_policy() {
         );
     }
 
-    // Toggle off lock-screen hardware keys -> updates all 3 flags and resets back to default.
-    state.set_lockscreen_hardware_keys_allowed(false);
+    // Toggle off each lock-screen hardware key group independently.
+    state.set_lockscreen_audio_keys_allowed(false);
+    state.set_lockscreen_media_keys_allowed(false);
+    state.set_lockscreen_brightness_keys_allowed(false);
     assert_eq!(
         state.lockscreen_keybind_policy,
         LockscreenKeybindPolicy {

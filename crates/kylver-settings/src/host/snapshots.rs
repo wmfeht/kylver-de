@@ -345,7 +345,9 @@ impl ResetGroup {
                 "Clear sparse visual overrides in theme.toml while keeping the active preset."
             }
             Self::Shell => "Restore bar, launcher, notifications, idle, lock, and editor defaults.",
-            Self::Keybinds => "Restore default keybind chords, resize step, and lockscreen policy.",
+            Self::Keybinds => {
+                "Restore default keybind chords, resize step, and lock-screen Volume & mute, Playback, and Brightness key permissions (all allowed)."
+            }
             Self::Layouts => "Clear saved per-workspace and per-output layout assignments.",
         }
     }

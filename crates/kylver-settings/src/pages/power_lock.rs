@@ -20,9 +20,10 @@ use crate::state::SettingsState;
 mod actions;
 mod battery;
 mod idle;
+mod lock_keys;
 
 /// Searchable keywords for global settings search across the Power & Lock page.
-pub const SEARCH_KEYWORDS: &str = "power lock lock screen profile balanced performance saver battery health charge limit threshold lid close clamshell ac power button idle pipeline dim screensaver dpms display off suspend sleep stay awake inhibitor lockscreen clock media blur";
+pub const SEARCH_KEYWORDS: &str = "power lock lock screen profile balanced performance saver battery health charge limit threshold lid close clamshell ac power button idle pipeline dim screensaver dpms display off suspend sleep stay awake inhibitor lockscreen clock media blur volume mute playback brightness keybinds";
 
 const POWER_PROFILE_META: SearchMeta = SearchMeta::new(
     "power-profile",
@@ -76,6 +77,7 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
         || actions::matches_query(query)
         || idle::matches_query(state, query)
         || LOCK_METAS.iter().any(|meta| meta.matches(query))
+        || lock_keys::matches_query(query)
 }
 
 fn profile_matches(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -135,6 +137,12 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         "power-lock-heading",
         "power-lock-card",
         lock_appearance_section(state, look, &query),
+    );
+    section(
+        "LOCK SCREEN KEY PERMISSIONS",
+        "power-lock-keys-heading",
+        "power-lock-keys-card",
+        lock_keys::section(state, look, &query),
     );
     out
 }
@@ -426,23 +434,23 @@ mod tests {
             Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
         let mut state = SettingsState::new(trait_host, SettingsPage::PowerLock);
 
-        // Laptop fixture has battery + charge limit -> renders all 5 sections (10 elements).
+        // Laptop fixture has battery + charge limit -> renders all 6 sections (12 elements).
         assert!(state.power_lock.power.battery.is_present);
         assert!(state.power_lock.charge_limit_supported);
         let mut menu_layer = Vec::new();
         let laptop_els = build(&state, &mut menu_layer);
         assert_eq!(
             laptop_els.len(),
-            10,
-            "laptop Power & Lock page must render 5 heading+card sections"
+            12,
+            "laptop Power & Lock page must render 6 heading+card sections"
         );
 
-        // Desktop without battery omits BATTERY & HEALTH cleanly -> 4 sections (8 elements).
+        // Desktop without battery omits BATTERY & HEALTH cleanly -> 5 sections (10 elements).
         state.power_lock.power.battery.is_present = false;
         let desktop_els = build(&state, &mut menu_layer);
         assert_eq!(
             desktop_els.len(),
-            8,
+            10,
             "desktop without battery must omit BATTERY & HEALTH cleanly"
         );
 
