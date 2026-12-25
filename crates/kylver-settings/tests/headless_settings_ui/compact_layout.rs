@@ -75,6 +75,7 @@ fn seed_wired_ethernet(rt: &mut Panel) {
             ipv4_address: Some("192.168.1.42".to_owned()),
             gateway: Some("192.168.1.1".to_owned()),
             speed_mbps: Some(1000),
+            carrier: Some(true),
         }];
         true
     });
@@ -159,6 +160,13 @@ fn check_network(rt: &mut Panel, compact: bool, ctx: &str) {
         iface[2] >= 40.0,
         "{ctx}: wired interface name too narrow ({}px)",
         iface[2]
+    );
+    assert_eq!(
+        els.iter()
+            .filter(|el| el.text.as_deref() == Some("enp3s0"))
+            .count(),
+        1,
+        "{ctx}: wired interface name `enp3s0` must appear only once"
     );
     assert_no_overlap(iface, controls, &format!("{ctx} eth iface vs controls"));
     assert_no_overlap(iface, disconnect, &format!("{ctx} eth iface vs disconnect"));

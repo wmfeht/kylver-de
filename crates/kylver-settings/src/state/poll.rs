@@ -88,6 +88,7 @@ impl SettingsState {
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let mut changed = font_picker::drain_loaded(self, tx);
         changed |= self.drain_bluetooth_completions();
+        changed |= self.drain_network_device_completions();
 
         if self.tick_display_revert_countdown(Instant::now()) {
             changed = true;

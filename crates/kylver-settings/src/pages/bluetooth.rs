@@ -1686,13 +1686,16 @@ mod tests {
     ) {
         let _ = rt.update_state(|s, _| {
             s.set_force_bluetooth_async(true);
-            s.bluetooth_ops
+            s.hardware_ops
+                .bluetooth
                 .mark_pending_for_test("11:22:33:44:55:03", BluetoothDevicePendingOp::Pairing);
             true
         });
         step_and_assert(rt, "pending pairing state");
         let _ = rt.update_state(|s, _| {
-            s.bluetooth_ops.clear_pending_for_test("11:22:33:44:55:03");
+            s.hardware_ops
+                .bluetooth
+                .clear_pending_for_test("11:22:33:44:55:03");
             s.set_force_bluetooth_async(false);
             true
         });
