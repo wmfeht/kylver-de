@@ -864,3 +864,78 @@ fn removing_last_pin_does_not_leave_stale_invalidation_when_pins_reappear() {
     menu.press(Key::Tab);
     assert_pinned_ready(&mut menu, 0, "apps.firefox");
 }
+
+fn invalidated_pinned_pane() -> MenuPanel {
+    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
+    menu.press(Key::Tab);
+    menu.press(Key::Down);
+    assert_eq!(
+        menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
+        "apps.firefox"
+    );
+
+    let mut without_firefox = app_launcher_with(Vec::new());
+    without_firefox.pins = PinStore::from_ids(["apps.foot".to_owned(), "apps.btop".to_owned()]);
+    push_snapshot(&mut menu, without_firefox);
+    assert_invalidated_hint(&menu, "Firefox");
+    menu
+}
+
+fn invalidated_menu_pane() -> (MenuPanel, String) {
+    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
+    let selected = menu.state().tree_rows[0].clone();
+    let mut without_row = app_launcher_with(Vec::new());
+    without_row.menu_tree.items.remove(&selected.item_id);
+    without_row
+        .menu_tree
+        .order
+        .retain(|id| id != &selected.item_id);
+    push_snapshot(&mut menu, without_row);
+    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
+    assert_invalidated_hint(&menu, &selected.label);
+    (menu, selected.label)
+}
+
+#[test]
+fn hovering_opposite_home_pane_clears_stale_hint_and_preserves_invalidation() {
+    let mut menu = invalidated_pinned_pane();
+    let mut hovered = false;
+    menu.update(|state| {
+        hovered = state.hover_tree_row(0, PointerPress { x: 40.0, y: 80.0 });
+    });
+    assert!(hovered);
+    assert_home_menu_clean(&menu);
+    menu.press(Key::Tab);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    assert_invalidated_hint(&menu, "Firefox");
+
+    let (mut menu, label) = invalidated_menu_pane();
+    let mut hovered = false;
+    menu.update(|state| {
+        hovered = state.hover_pinned_tile(0, PointerPress { x: 400.0, y: 80.0 });
+    });
+    assert!(hovered);
+    assert_pinned_ready(&mut menu, 0, "apps.foot");
+    menu.press(Key::Tab);
+    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
+    assert_invalidated_hint(&menu, &label);
+}
+
+#[test]
+fn selecting_opposite_home_pane_clears_stale_hint_and_preserves_invalidation() {
+    let mut menu = invalidated_pinned_pane();
+    menu.update(|state| state.select_tree_row(0));
+    menu.frame(FRAME);
+    assert_home_menu_clean(&menu);
+    menu.press(Key::Tab);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    assert_invalidated_hint(&menu, "Firefox");
+
+    let (mut menu, label) = invalidated_menu_pane();
+    menu.update(|state| state.select_pinned_tile(0));
+    menu.frame(FRAME);
+    assert_pinned_ready(&mut menu, 0, "apps.foot");
+    menu.press(Key::Tab);
+    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
+    assert_invalidated_hint(&menu, &label);
+}

@@ -219,14 +219,16 @@ impl StartMenuState {
     }
 
     pub fn select_tree_row(&mut self, idx: usize) {
+        let prev_pane = self.active_pane();
         self.clear_selection_missing(Pane::Menu);
-        self.home_focus = HomeFocus::Menu;
+        self.focus_home_pane(prev_pane, Pane::Menu);
         self.tree_selected = idx;
     }
 
     pub fn select_pinned_tile(&mut self, idx: usize) {
+        let prev_pane = self.active_pane();
         self.clear_selection_missing(Pane::Pinned);
-        self.home_focus = HomeFocus::Pinned;
+        self.focus_home_pane(prev_pane, Pane::Pinned);
         self.pinned_selected = idx;
     }
 
@@ -404,17 +406,25 @@ impl StartMenuState {
         true
     }
 
+    fn focus_home_pane(&mut self, prev_pane: Pane, pane: Pane) {
+        match pane {
+            Pane::Menu => self.home_focus = HomeFocus::Menu,
+            Pane::Pinned => self.home_focus = HomeFocus::Pinned,
+            Pane::Browse | Pane::Search => return,
+        }
+        if prev_pane != pane && matches!(prev_pane, Pane::Menu | Pane::Pinned) {
+            self.sync_announcement_for_pane_switch(prev_pane, pane);
+        }
+    }
+
     fn hover(&mut self, pane: Pane, idx: usize, pos: PointerPress) -> bool {
         if !self.pointer_moved(pos) || idx >= self.pane_len(pane) {
             return false;
         }
+        let prev_pane = self.active_pane();
         let was_missing = self.clear_selection_missing(pane);
         let previous_focus = self.home_focus;
-        match pane {
-            Pane::Menu => self.home_focus = HomeFocus::Menu,
-            Pane::Pinned => self.home_focus = HomeFocus::Pinned,
-            Pane::Browse | Pane::Search => {}
-        }
+        self.focus_home_pane(prev_pane, pane);
         let previous = std::mem::replace(self.selection(pane), idx);
         was_missing || previous != idx || previous_focus != self.home_focus
     }
