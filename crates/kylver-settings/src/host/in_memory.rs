@@ -402,6 +402,15 @@ impl InMemorySettingsHost {
         self.lock().hdr.open_windows = windows;
     }
 
+    /// Replaces the in-memory wallpaper selection and syncs default token fields.
+    pub fn set_wallpaper_config(&self, config: kylver_tokens::ThemeWallpaperSelection) {
+        let mut g = self.lock();
+        g.theme_snapshot.tokens.wallpaper = config.default_image().map(|(p, _)| p.to_owned());
+        g.theme_snapshot.tokens.wallpaper_fit = config.fit;
+        g.theme_snapshot.wallpaper_config = config;
+        g.advance_theme_revision();
+    }
+
     /// Replaces an output entry in the in-memory displays fixture (or appends it if absent).
     pub fn upsert_display_output(&self, output: OutputSummary) {
         let mut g = self.lock();

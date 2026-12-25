@@ -30,7 +30,7 @@ pub(super) fn bound(state: &mut KylverState, client: &Client, manager: KylverShe
     );
     state.shell.register_manager(client_id, manager.clone());
 
-    let snapshot = state.compositor_snapshot();
+    let snapshot = state.shell_compositor_snapshot();
     if let Ok(json) = serde_json::to_string(&snapshot) {
         state.shell.broadcast_state_snapshot(json);
     }

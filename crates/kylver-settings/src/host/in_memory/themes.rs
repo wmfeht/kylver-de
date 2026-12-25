@@ -72,26 +72,54 @@ pub(in crate::host) fn set_wallpaper_fit(
             }
         }
         (WallpaperMode::PerMonitor, Some(output)) => {
-            let sel = MonitorSelector::by_connector(output);
-            if let Some(out) = g
-                .theme_snapshot
-                .wallpaper_config
-                .outputs
-                .iter_mut()
-                .find(|e| e.monitor == sel || e.monitor.id.as_deref() == Some(output))
-            {
-                out.fit = fit;
-            } else {
-                g.theme_snapshot.tokens.wallpaper_fit = fit;
-                g.theme_snapshot.wallpaper_config.fit = fit;
-            }
+            set_in_memory_output_fit(&mut g, output, fit)?;
         }
         _ => {
             g.theme_snapshot.tokens.wallpaper_fit = fit;
             g.theme_snapshot.wallpaper_config.fit = fit;
+            g.sync_fallback_output_summaries();
         }
     }
     g.advance_theme_revision();
+    Ok(())
+}
+
+fn set_in_memory_output_fit(
+    g: &mut super::InMemoryInner,
+    output: &str,
+    fit: WallpaperFit,
+) -> HostResult {
+    let sel = MonitorSelector::by_connector(output);
+    let path = if let Some(out) = g
+        .theme_snapshot
+        .wallpaper_config
+        .outputs
+        .iter_mut()
+        .find(|e| {
+            !e.path.trim().is_empty()
+                && (e.monitor == sel || e.monitor.id.as_deref() == Some(output))
+        }) {
+        out.fit = fit;
+        out.path.clone()
+    } else if let Some(shared) = g
+        .theme_snapshot
+        .wallpaper_config
+        .default_image()
+        .map(|(p, _)| p.to_owned())
+        .or_else(|| g.theme_snapshot.tokens.wallpaper.clone())
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+    {
+        g.theme_snapshot
+            .wallpaper_config
+            .set_output(sel, shared.clone(), fit);
+        shared
+    } else {
+        return Err(format!(
+            "No wallpaper image is set to customize for {output}"
+        ));
+    };
+    g.set_output_summary_wallpaper(output, Some(path), fit, "override");
     Ok(())
 }
 
@@ -113,6 +141,7 @@ pub(in crate::host) fn clear_wallpaper(host: &InMemorySettingsHost) -> HostResul
         g.theme_snapshot.tokens.wallpaper = None;
         g.theme_snapshot.wallpaper_config.path.clear();
         g.theme_snapshot.wallpaper_config.fit = WallpaperFit::default();
+        g.sync_fallback_output_summaries();
     }
     g.advance_theme_revision();
     Ok(())
@@ -127,6 +156,8 @@ pub(in crate::host) fn clear_output_wallpaper(
     g.theme_snapshot
         .wallpaper_config
         .remove_output(|existing| existing == &sel || existing.id.as_deref() == Some(output));
+    let (default_path, default_fit) = g.default_wallpaper_pair();
+    g.set_output_summary_wallpaper(output, default_path, default_fit, "fallback");
     g.advance_theme_revision();
     Ok(())
 }
@@ -140,5 +171,45 @@ pub(in crate::host) fn open_wallpaper_picker(host: &InMemorySettingsHost) -> Hos
 impl super::InMemoryInner {
     pub(super) fn advance_theme_revision(&mut self) {
         self.theme_snapshot.revision = self.theme_snapshot.revision.saturating_add(1);
+    }
+
+    fn default_wallpaper_pair(&self) -> (Option<String>, WallpaperFit) {
+        let wp_cfg = &self.theme_snapshot.wallpaper_config;
+        if let Some((path, fit)) = wp_cfg.default_image() {
+            return (Some(path.to_owned()), fit);
+        }
+        (
+            self.theme_snapshot.tokens.wallpaper.clone(),
+            self.theme_snapshot.tokens.wallpaper_fit,
+        )
+    }
+
+    fn set_output_summary_wallpaper(
+        &mut self,
+        output: &str,
+        path: Option<String>,
+        fit: WallpaperFit,
+        source: &str,
+    ) {
+        if let Some(summary) = self
+            .displays
+            .outputs
+            .iter_mut()
+            .find(|o| o.name == output && o.wallpaper_source.is_some())
+        {
+            summary.wallpaper = path;
+            summary.wallpaper_fit = Some(fit);
+            summary.wallpaper_source = Some(source.to_owned());
+        }
+    }
+
+    fn sync_fallback_output_summaries(&mut self) {
+        let (path, fit) = self.default_wallpaper_pair();
+        for summary in &mut self.displays.outputs {
+            if summary.wallpaper_source.as_deref() == Some("fallback") {
+                summary.wallpaper.clone_from(&path);
+                summary.wallpaper_fit = Some(fit);
+            }
+        }
     }
 }

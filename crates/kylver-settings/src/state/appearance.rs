@@ -173,6 +173,22 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
+    pub fn customize_wallpaper_output(&mut self) {
+        if self.theme_snapshot.wallpaper_config.mode != WallpaperMode::PerMonitor {
+            return;
+        }
+        let Some(output) = self.wallpaper_target_output.clone() else {
+            return;
+        };
+        let fit = crate::pages::appearance::active_wallpaper_fit(self, &self.theme_snapshot.tokens);
+        self.record_host_result(
+            self.host
+                .set_wallpaper_fit(WallpaperMode::PerMonitor, Some(&output), fit),
+            Some(format!("Customized wallpaper fit for {output}")),
+        );
+        self.refresh_from_host();
+    }
+
     pub fn set_wallpaper_mode(&mut self, mode: WallpaperMode) {
         self.record_host_result(self.host.set_wallpaper_mode(mode), None);
         self.refresh_from_host();
@@ -208,7 +224,7 @@ impl SettingsState {
         {
             self.record_host_result(
                 self.host.clear_output_wallpaper(&output),
-                Some(format!("Reverted {output} to fallback wallpaper")),
+                Some(format!("Reverted {output} to default wallpaper")),
             );
         } else {
             self.record_host_result(
