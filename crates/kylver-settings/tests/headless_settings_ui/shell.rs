@@ -32,6 +32,7 @@ fn launcher_pinned_move_and_drag_reorder_update_badges_focus_and_status() {
             label: format!("App {n}"),
             folder_id: None,
             folder_name: None,
+            available: true,
         })
         .collect();
     host.set_pinned_items(items);

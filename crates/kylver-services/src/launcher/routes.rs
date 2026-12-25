@@ -71,6 +71,35 @@ impl ResolvedRoute {
     }
 }
 
+pub const RELOAD_THEME_ITEM_ID: &str = "appearance.reload-theme";
+
+/// Ensures the built-in `"appearance.reload-theme"` action is present under `"appearance"`.
+pub fn ensure_reload_theme_item(tree: &mut MenuTree) {
+    if tree.get("appearance").is_none() || tree.get(RELOAD_THEME_ITEM_ID).is_some() {
+        return;
+    }
+    let next_order = tree.order.len();
+    tree.insert(MenuItem {
+        id: RELOAD_THEME_ITEM_ID.to_owned(),
+        parent: "appearance".to_owned(),
+        kind: MenuKind::Action,
+        icon: "refresh".to_owned(),
+        label: "Reload Theme".to_owned(),
+        title: "Reload Theme".to_owned(),
+        description: "Reload Kylver theme TOML files from disk".to_owned(),
+        action_kind: LauncherActionKind::BuiltInRoute {
+            route: BuiltInMenuRoute::Root,
+        },
+        aliases: vec![
+            "reload".to_owned(),
+            "refresh-theme".to_owned(),
+            "theme-reload".to_owned(),
+        ],
+        order: next_order,
+        ..MenuItem::default()
+    });
+}
+
 /// Builds the canonical Kylver launcher [`MenuTree`] populated with installed `apps` and available
 /// theme `preset_names` (built-in presets plus user custom themes).
 #[must_use]

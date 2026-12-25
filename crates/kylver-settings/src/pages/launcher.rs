@@ -5,7 +5,7 @@
 //! provider reload.
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_services::MAX_RECENT_LIMIT;
+use kylver_services::{MAX_RECENT_LIMIT, assign_pin_shortcut_slots};
 use rune::{Color, Cursor, Drag, El, Phase, Tx, col, el, row, text};
 
 use crate::controls::{
@@ -116,7 +116,17 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
 }
 
 fn pinned_item_matches(item: &PinnedItemSummary, query: &SearchQuery) -> bool {
-    query.matches_fields(&[&item.id, &item.label])
+    let status = if item.available {
+        ""
+    } else {
+        "unavailable unresolved"
+    };
+    query.matches_fields(&[&item.id, &item.label, status])
+}
+
+#[must_use]
+pub fn pin_shortcut_slots(items: &[PinnedItemSummary]) -> Vec<Option<u8>> {
+    assign_pin_shortcut_slots(items.iter().map(|item| item.available))
 }
 
 #[must_use]
@@ -248,11 +258,14 @@ fn pinned_items_section(
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let generic_match = PINNED_ITEMS_META.matches(query);
-    let matching: Vec<(usize, &PinnedItemSummary)> = state
+    let slots = pin_shortcut_slots(&state.pinned_items);
+    let matching: Vec<(usize, &PinnedItemSummary, Option<u8>)> = state
         .pinned_items
         .iter()
+        .zip(slots)
         .enumerate()
-        .filter(|(_, item)| generic_match || pinned_item_matches(item, query))
+        .filter(|(_, (item, _))| generic_match || pinned_item_matches(item, query))
+        .map(|(idx, (item, slot))| (idx, item, slot))
         .collect();
 
     if !generic_match && matching.is_empty() {
@@ -285,7 +298,7 @@ fn empty_pins_row(look: &KylverLook) -> El {
 fn pinned_item_rows(
     state: &SettingsState,
     look: &KylverLook,
-    matching: &[(usize, &PinnedItemSummary)],
+    matching: &[(usize, &PinnedItemSummary, Option<u8>)],
     drag_enabled: bool,
 ) -> Vec<Option<El>> {
     let active_drag = state.pinned_item_drag.active.as_ref();
@@ -295,7 +308,7 @@ fn pinned_item_rows(
 
     matching
         .iter()
-        .map(|&(idx, item)| {
+        .map(|&(idx, item, shortcut_slot)| {
             let (can_up, can_down) = pinned_move_bounds(&state.pinned_items, idx);
             let is_this_dragging =
                 is_any_dragging && active_drag.is_some_and(|a| a.item_id == item.id);
@@ -304,8 +317,8 @@ fn pinned_item_rows(
             Some(pinned_item_row(
                 look,
                 PinRowSpec {
-                    idx,
                     item,
+                    shortcut_slot,
                     can_up,
                     can_down,
                     drag_enabled,
@@ -343,8 +356,8 @@ pub fn pin_move_down_key(id: &str) -> String {
 }
 
 struct PinRowSpec<'a> {
-    idx: usize,
     item: &'a PinnedItemSummary,
+    shortcut_slot: Option<u8>,
     can_up: bool,
     can_down: bool,
     drag_enabled: bool,
@@ -398,12 +411,10 @@ fn append_pin_badges(mut item_row: El, look: &KylverLook, spec: &PinRowSpec<'_>)
     if let Some(folder_name) = &spec.item.folder_name {
         item_row = item_row.child(badge_pill(look, folder_name.clone(), BadgeTone::Muted));
     }
-    if spec.idx < 9 {
-        item_row = item_row.child(badge_pill(
-            look,
-            format!("Ctrl+{}", spec.idx + 1),
-            BadgeTone::Muted,
-        ));
+    if !spec.item.available {
+        item_row = item_row.child(badge_pill(look, "Unavailable", BadgeTone::Warning));
+    } else if let Some(slot) = spec.shortcut_slot {
+        item_row = item_row.child(badge_pill(look, format!("Ctrl+{slot}"), BadgeTone::Muted));
     }
     item_row
 }
@@ -546,6 +557,16 @@ fn pin_drag_handle(look: &KylverLook, spec: &PinRowSpec<'_>) -> El {
 
 fn pin_handle_caption(look: &KylverLook, item: &PinnedItemSummary) -> El {
     let c = &look.kit.c;
+    let label_color = if item.available {
+        c.text_base
+    } else {
+        c.text_muted
+    };
+    let subtitle = if item.available {
+        item.id.clone()
+    } else {
+        format!("{} · Unavailable", item.id)
+    };
     col()
         .grow(1.0)
         .min_w(0.0)
@@ -553,11 +574,11 @@ fn pin_handle_caption(look: &KylverLook, item: &PinnedItemSummary) -> El {
         .child(
             text(item.label.clone())
                 .font(body_font(look))
-                .color(c.text_base)
+                .color(label_color)
                 .truncate(),
         )
         .child(
-            text(item.id.clone())
+            text(subtitle)
                 .font(row_desc_font(look))
                 .color(c.text_muted)
                 .truncate(),

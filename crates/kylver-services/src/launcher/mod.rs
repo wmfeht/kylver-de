@@ -49,13 +49,19 @@ pub use model::{
     LauncherActionKind, MenuItem, MenuKind, MenuTree, OpenWindowEntry, PowerActionKind, RecentFile,
     RowSection,
 };
-pub use pins::{PinEntry, PinStore, PinTarget, PinnedChild, default_pins_path};
+pub use pins::{
+    MAX_PIN_SHORTCUT_SLOTS, PinEntry, PinStore, PinTarget, PinnedChild, ResolvedPin,
+    assign_pin_shortcut_slots, default_pins_path,
+};
 pub use provider::{DEFAULT_PROVIDER_PRIORITY, ProviderRegistry, SearchContext, SearchProvider};
 pub use recent::{
     default_recent_xbel_path, format_relative_time, load_recent_files, parse_iso8601_unix,
     parse_recent_xbel,
 };
-pub use routes::{ResolvedRoute, build_kylver_menu_tree, parse_route_input, resolve_route};
+pub use routes::{
+    RELOAD_THEME_ITEM_ID, ResolvedRoute, build_kylver_menu_tree, ensure_reload_theme_item,
+    parse_route_input, resolve_route,
+};
 pub use search::{
     MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuTreeProvider, OPEN_WINDOW_PROVIDER_ID,
     OPEN_WINDOW_PROVIDER_PRIORITY, OpenWindowProvider, RECENT_FILE_PROVIDER_ID,
@@ -162,8 +168,7 @@ impl LauncherSnapshot {
         let recent_files = recent_xbel_path
             .map(|p| load_recent_files(p, max_recent))
             .unwrap_or_default();
-        let mut pins = pins_path.map(PinStore::load_or_default).unwrap_or_default();
-        pins.seed_defaults_from_apps(&apps);
+        let pins = PinStore::load_effective(pins_path, &apps);
         let menu_tree = build_kylver_menu_tree(&apps, theme_names);
         let mut theme_palettes = BTreeMap::new();
         for name in theme_names {

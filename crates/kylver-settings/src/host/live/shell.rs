@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 
 use crate::host::config_health::ConfigFileKind;
-use crate::host::{HostResult, LiveSettingsHost, PinnedItemSummary, format_theme_display_name};
+use crate::host::{HostResult, LiveSettingsHost, PinnedItemSummary};
 use kylver_protocol::ipc::{BarAction, ControlRequest, ControlResponse, LauncherAction};
-use kylver_services::{CommandHistoryStore, PinEntry, PinStore, ShellConfig};
+use kylver_services::{
+    CommandHistoryStore, PinStore, ShellConfig, build_kylver_menu_tree, bundled_preset_names,
+    ensure_reload_theme_item,
+};
 use kylver_tokens::ThemeTone;
 
 pub(in crate::host) fn shell_config(host: &LiveSettingsHost) -> ShellConfig {
@@ -44,50 +47,21 @@ pub(in crate::host) fn save_theme_variant(
 }
 
 pub(in crate::host) fn pinned_items(host: &LiveSettingsHost) -> Vec<PinnedItemSummary> {
-    let store = host
-        .service_paths
-        .pins
-        .as_deref()
-        .map(PinStore::load_or_default)
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    for entry in store.entries() {
-        match entry {
-            PinEntry::Item { id, label } => {
-                let display = label
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| format_pin_label(id));
-                out.push(PinnedItemSummary {
-                    id: id.clone(),
-                    label: display,
-                    folder_id: None,
-                    folder_name: None,
-                });
-            }
-            PinEntry::Folder {
-                id: folder_id,
-                name,
-                items,
-                ..
-            } => {
-                for child in items {
-                    let display = child
-                        .label
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| format_pin_label(&child.id));
-                    out.push(PinnedItemSummary {
-                        id: child.id.clone(),
-                        label: display,
-                        folder_id: Some(folder_id.clone()),
-                        folder_name: Some(name.clone()),
-                    });
-                }
-            }
-        }
-    }
-    out
+    let apps = super::autostart::list_installed_apps(host);
+    let mut tree = build_kylver_menu_tree(&apps, bundled_preset_names());
+    ensure_reload_theme_item(&mut tree);
+    let store = PinStore::load_effective(host.service_paths.pins.as_deref(), &apps);
+    store
+        .resolve_entries(&tree)
+        .into_iter()
+        .map(|pin| PinnedItemSummary {
+            id: pin.id,
+            label: pin.label,
+            folder_id: pin.folder_id,
+            folder_name: pin.folder_name,
+            available: pin.available,
+        })
+        .collect()
 }
 
 pub(in crate::host) fn unpin_item(host: &LiveSettingsHost, id: &str) -> HostResult {
@@ -113,7 +87,8 @@ fn update_pins(host: &LiveSettingsHost, mutate: impl FnOnce(&mut PinStore) -> bo
     let Some(path) = host.service_paths.pins.as_deref() else {
         return Err("Could not determine pins.toml path".to_owned());
     };
-    let mut store = PinStore::load_or_default(path);
+    let apps = super::autostart::list_installed_apps(host);
+    let mut store = PinStore::load_effective(Some(path), &apps);
     if mutate(&mut store) {
         store
             .save(path)
@@ -170,9 +145,4 @@ pub(in crate::host) fn clear_command_history(host: &LiveSettingsHost) -> HostRes
             }
         }
     }
-}
-
-fn format_pin_label(id: &str) -> String {
-    let tail = id.rsplit('.').next().unwrap_or(id);
-    format_theme_display_name(tail)
 }
