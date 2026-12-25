@@ -168,7 +168,14 @@ fn quoted_arguments_no_completions_and_history_preview_match_dispatched_actions(
     menu.type_text(">");
     menu.frame(0.0);
     let texts = rendered_texts(&menu);
-    assert!(texts.iter().any(|t| t == "HISTORY COMPLETIONS"));
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| t.as_str() == "HISTORY COMPLETIONS")
+            .count(),
+        1
+    );
+    assert!(!texts.iter().any(|t| t == "COMPLETIONS"));
     assert_eq!(
         footer_text(&menu, "startmenu-footer-hint").as_deref(),
         Some("↵ Run `htop` in terminal · Tab Complete `htop` · Esc Clear")

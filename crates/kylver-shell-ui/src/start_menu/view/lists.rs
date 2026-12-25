@@ -127,7 +127,7 @@ impl Lists<'_> {
             .enumerate()
         {
             if *section == SearchSection::Command {
-                let group = command_group_label(row, last_section == Some(SearchSection::Command));
+                let group = command_group_label(row, last_command_group);
                 if last_section != Some(*section) || last_command_group != Some(group) {
                     list_col = list_col.child(section_label(group, self.look));
                     last_command_group = Some(group);
@@ -882,13 +882,13 @@ fn row_a11y_label<'a>(item: &'a DisplayRow, verb: &'a RowActionVerb) -> &'a str 
     }
 }
 
-fn command_group_label(row: &DisplayRow, saw_command_row: bool) -> &'static str {
+fn command_group_label(row: &DisplayRow, last_group: Option<&'static str>) -> &'static str {
     if row.item_id == "cmd.run" {
         SearchSection::Command.title()
-    } else if saw_command_row {
-        "COMPLETIONS"
-    } else {
+    } else if matches!(last_group, None | Some("HISTORY COMPLETIONS")) {
         "HISTORY COMPLETIONS"
+    } else {
+        "COMPLETIONS"
     }
 }
 
