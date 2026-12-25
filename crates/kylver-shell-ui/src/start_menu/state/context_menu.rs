@@ -13,6 +13,8 @@ use super::{
     tree_row_key,
 };
 
+const CONTEXT_MENU_SURFACE_KEY: &str = "startmenu-ctx-menu";
+
 pub(crate) const fn is_pinnable_kind(kind: MenuKind) -> bool {
     !matches!(
         kind,
@@ -51,6 +53,13 @@ impl StartMenuState {
         self.context_menu
             .as_ref()
             .is_some_and(|ctx| self.is_context_menu_valid(ctx))
+    }
+
+    #[must_use]
+    pub fn can_undo_unpin(&self) -> bool {
+        self.last_removed_pin.is_some()
+            && !self.has_valid_context_menu()
+            && self.status_hint.is_some()
     }
 
     /// Returns `true` when `ctx` still refers to a valid, matching item in the current state.
@@ -265,7 +274,7 @@ impl StartMenuState {
             return false;
         };
         let row_key = target.row_key.clone();
-        tx.read_layout(row_key, move |s: &mut StartMenuState, rect, _tx| {
+        tx.read_layout(row_key, move |s: &mut StartMenuState, rect, tx| {
             let point = match rect {
                 Some([x, y, w, h]) => PointerPress {
                     x: (x + w - 28.0).max(x + 24.0),
@@ -281,6 +290,9 @@ impl StartMenuState {
                 point,
             );
             s.reconcile_context_menu();
+            if s.has_valid_context_menu() {
+                tx.focus_when_shown(CONTEXT_MENU_SURFACE_KEY, true);
+            }
         });
         true
     }

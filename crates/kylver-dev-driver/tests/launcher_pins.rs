@@ -16,7 +16,7 @@ use kylver_shell_core::{
     CpuPanelRuntime, PanelDriver, ShellAction, ShellDispatcher, SurfaceContext,
 };
 use kylver_shell_ui::start_menu::{
-    START_MENU_ID, StartMenu, StartMenuState, UNPIN_UNDO_BUTTON_KEY,
+    QUERY_FIELD_KEY, START_MENU_ID, StartMenu, StartMenuState, UNPIN_UNDO_BUTTON_KEY,
 };
 use rune::{Key, KeyEvent, Mods, PointerButton};
 
@@ -573,6 +573,28 @@ fn open_persistent_launcher(paths: &ServicePaths) -> PersistentLauncher {
     }
 }
 
+fn assert_launcher_focus(
+    panel: &kylver_shell_core::RunePanelComponent<StartMenuState>,
+    expected: &str,
+) {
+    assert_eq!(
+        panel.cpu_runtime().runtime().presented_focus_key(),
+        Some(expected)
+    );
+}
+
+fn unpin_selected_via_keyboard(
+    panel: &mut kylver_shell_core::RunePanelComponent<StartMenuState>,
+    dispatcher: &ShellDispatcher,
+) {
+    send_launcher_key(panel, Key::ContextMenu, Mods::default(), dispatcher);
+    assert_launcher_focus(panel, "ctx-launch");
+    send_launcher_key(panel, Key::Down, Mods::default(), dispatcher);
+    assert_launcher_focus(panel, "ctx-unpin");
+    send_launcher_key(panel, Key::Enter, Mods::default(), dispatcher);
+    assert_launcher_focus(panel, QUERY_FIELD_KEY);
+}
+
 fn assert_unpin_undo_roundtrip(
     launcher: &mut PersistentLauncher,
     pins_path: &Path,
@@ -613,13 +635,7 @@ fn assert_unpin_undo_roundtrip(
             .label,
         "Code Editor"
     );
-    send_launcher_key(
-        &mut launcher.panel,
-        Key::ContextMenu,
-        Mods::default(),
-        &launcher.dispatcher,
-    );
-    click_launcher_key(&mut launcher.panel, "ctx-unpin", &launcher.dispatcher);
+    unpin_selected_via_keyboard(&mut launcher.panel, &launcher.dispatcher);
     apply_pin_actions(&launcher.hub, launcher.rx.try_iter().collect());
 
     let after_unpin = PinStore::load(pins_path).expect("reload after unpin");
@@ -668,7 +684,14 @@ fn launcher_pin_unpin_and_undo_persist_order_labels_and_folders_across_restart()
         },
         &launcher.dispatcher,
     );
-    click_launcher_key(&mut launcher.panel, "ctx-pin", &launcher.dispatcher);
+    assert_launcher_focus(&launcher.panel, "ctx-pin");
+    send_launcher_key(
+        &mut launcher.panel,
+        Key::Enter,
+        Mods::default(),
+        &launcher.dispatcher,
+    );
+    assert_launcher_focus(&launcher.panel, QUERY_FIELD_KEY);
     apply_pin_actions(&launcher.hub, launcher.rx.try_iter().collect());
 
     let state = &launcher.panel.cpu_runtime().runtime().state;

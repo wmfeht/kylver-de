@@ -99,6 +99,8 @@ fn empty_pins(look: &KylverLook, interactive: bool) -> El {
         browse_btn = browse_btn
             .hover(kit.c.hover)
             .press_fill(kit.c.pressed)
+            .focus_fill(kit.c.hover)
+            .focus_border(kit.c.border_focus)
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.open_all_apps(Some(tx)));
     }

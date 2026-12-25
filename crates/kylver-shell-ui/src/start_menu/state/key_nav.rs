@@ -41,9 +41,7 @@ impl StartMenuState {
         }
         match chord(ev) {
             Chord::PlainOrShift => self.handle_navigation_key(ev, tx),
-            Chord::Ctrl => {
-                self.handle_pin_shortcut(&ev.key, tx) || self.handle_ctrl_key(&ev.key, tx)
-            }
+            Chord::Ctrl => self.handle_pin_shortcut(&ev.key, tx) || self.handle_ctrl_key(ev, tx),
             Chord::Alt => self.handle_alt_key(&ev.key, tx),
             Chord::Other => false,
         }

@@ -63,18 +63,26 @@ fn element_texts(menu: &MenuPanel) -> String {
         .join("\n")
 }
 
-fn assert_query_focused(menu: &MenuPanel) {
+#[track_caller]
+fn assert_focus_key(menu: &MenuPanel, expected: &str) {
     assert_eq!(
         menu.panel.cpu_runtime().runtime().presented_focus_key(),
-        Some(QUERY_FIELD_KEY)
+        Some(expected)
     );
 }
 
+#[track_caller]
+fn assert_query_focused(menu: &MenuPanel) {
+    assert_focus_key(menu, QUERY_FIELD_KEY);
+}
+
+#[track_caller]
 fn assert_context_item_visible(menu: &MenuPanel, key: &str) {
     assert!(menu.state().has_valid_context_menu());
     assert!(menu.panel.cpu_runtime().runtime().find(key).is_some());
 }
 
+#[track_caller]
 fn assert_pinned_selection(menu: &MenuPanel, expected_id: &str) {
     assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
     assert!(!menu.state().active_selection_invalidated());
@@ -100,8 +108,17 @@ fn pin_from_search_via_shift_f10_keeps_query_and_reports_assigned_slot() {
     menu.key(Key::Function(10), shift_mods());
     menu.frame(FRAME);
     assert_context_item_visible(&menu, "ctx-pin");
+    assert_focus_key(&menu, "ctx-pin");
 
-    menu.click("ctx-pin", FRAME);
+    menu.press(Key::Down);
+    menu.frame(FRAME);
+    assert_focus_key(&menu, "ctx-launch");
+    menu.press(Key::Up);
+    menu.frame(FRAME);
+    assert_focus_key(&menu, "ctx-pin");
+
+    menu.press(Key::Enter);
+    menu.frame(FRAME);
     assert_eq!(menu.state().query.text, "btop");
     assert_eq!(
         menu.state().status_hint.as_deref(),
@@ -153,7 +170,14 @@ fn menu_key_unpins_selected_row_keeps_predictable_focus_and_offers_undo() {
     menu.press(Key::Tab);
     menu.press(Key::ContextMenu);
     menu.frame(FRAME);
-    menu.click("ctx-unpin", FRAME);
+    assert_context_item_visible(&menu, "ctx-unpin");
+    assert_focus_key(&menu, "ctx-launch");
+    menu.press(Key::Down);
+    menu.frame(FRAME);
+    assert_focus_key(&menu, "ctx-unpin");
+    menu.press(Key::Enter);
+    menu.frame(FRAME);
+    assert_query_focused(&menu);
     assert_eq!(
         menu.actions(),
         vec![ShellAction::UnpinItem("apps.foot".to_owned())]
@@ -171,7 +195,18 @@ fn menu_key_unpins_selected_row_keeps_predictable_focus_and_offers_undo() {
             .is_some()
     );
 
-    menu.click(UNPIN_UNDO_BUTTON_KEY, FRAME);
+    menu.key(Key::Text("z".to_owned()), {
+        let mut mods = ctrl_mods();
+        mods.shift = true;
+        mods
+    });
+    menu.frame(FRAME);
+    assert!(menu.actions().is_empty());
+    assert!(menu.state().can_undo_unpin());
+
+    menu.key(Key::Text("z".to_owned()), ctrl_mods());
+    menu.frame(FRAME);
+    assert_query_focused(&menu);
     assert_eq!(
         menu.actions(),
         vec![ShellAction::RestorePin(RemovedPin {
@@ -273,7 +308,12 @@ fn long_pin_list_reports_slots_past_nine_without_shortcut_and_preserves_folder_u
     menu.press(Key::Escape);
     menu.press(Key::Tab);
     assert_eq!(menu.state().pinned_tiles[0].label, "Primary Tool");
-    menu.press(Key::ContextMenu);
+    let (rx, ry) = menu.center(&pinned_tile_key("apps.tool-1"));
+    menu.panel.on_pointer_move(rx, ry);
+    menu.panel
+        .on_pointer_button(rx, ry, PointerButton::Secondary, true);
+    menu.panel
+        .on_pointer_button(rx, ry, PointerButton::Secondary, false);
     menu.frame(FRAME);
     menu.click("ctx-unpin", FRAME);
     assert_eq!(
@@ -335,6 +375,15 @@ fn context_menu_exposes_accessible_pin_and_unpin_labels_and_refuses_non_pinnable
     menu.key(Key::Function(10), shift_mods());
     menu.frame(FRAME);
     assert!(menu.state().context_menu.is_none());
+
+    menu.press(Key::Escape);
+    menu.type_text("btop");
+    menu.frame(FRAME);
+    let search_a11y_json = menu.panel.cpu_runtime().runtime().a11y_json();
+    assert!(
+        search_a11y_json.contains("Pin Btop Monitor to Start"),
+        "expected accessible pin label in a11y tree"
+    );
 
     menu.press(Key::Escape);
     menu.press(Key::Tab);

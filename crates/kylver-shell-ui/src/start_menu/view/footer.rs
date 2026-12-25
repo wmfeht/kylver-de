@@ -68,10 +68,8 @@ fn footer_hint_row(
         .child(hint_el);
     if copy_failed {
         hint_row = hint_row.child(retry_copy_button(look, interactive));
-    } else if let Some(undo) = state
-        .last_removed_pin
-        .as_ref()
-        .filter(|_| !state.has_valid_context_menu() && state.status_hint.is_some())
+    } else if state.can_undo_unpin()
+        && let Some(undo) = state.last_removed_pin.as_ref()
     {
         hint_row = hint_row.child(undo_unpin_button(look, &undo.label, interactive));
     }
@@ -266,9 +264,12 @@ fn undo_unpin_button(look: &KylverLook, label: &str, interactive: bool) -> El {
     }
     btn.role("button")
         .label(format!("Undo unpin {label}"))
+        .help(format!("Undo unpin {label} (Ctrl+Z)"))
         .cursor(Cursor::Pointer)
         .hover_fill(kit.alpha(look.accent, 0.26))
         .press_fill(kit.alpha(look.accent, 0.34))
+        .focus_fill(kit.alpha(look.accent, 0.26))
+        .focus_border(kit.c.border_focus)
         .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
             s.undo_last_unpin(Some(tx));
         })
