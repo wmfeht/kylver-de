@@ -53,10 +53,31 @@ impl DualOutputGhostRig {
         self.state.core.window(id).expect("window").workspace_key()
     }
 
+    fn assert_focus_state(&self, output: OutputId, workspace: u32, focused: WindowId) {
+        assert_eq!(self.state.core.focused_output(), output);
+        assert_eq!(self.state.core.active_workspace_on(output), workspace);
+        assert_eq!(self.state.core.focused_window(), Some(focused));
+    }
+
     fn assert_focus_on_b(&self, out_b_ws: u32) {
-        assert_eq!(self.state.core.focused_output(), self.out_b);
-        assert_eq!(self.state.core.active_workspace_on(self.out_b), out_b_ws);
-        assert_eq!(self.state.core.focused_window(), Some(self.anchor_b));
+        self.assert_focus_state(self.out_b, out_b_ws, self.anchor_b);
+    }
+
+    fn assert_stashed_and_pruned(&self, parent_id: WindowId, child_id: WindowId) {
+        assert_eq!(
+            (
+                self.state.core.is_window_stashed(parent_id),
+                self.state.core.is_window_stashed(child_id),
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            (
+                self.state.unrouted_new_windows.contains(&parent_id),
+                self.state.unrouted_new_windows.contains(&child_id),
+            ),
+            (false, false)
+        );
     }
 
     fn record_affinity(
@@ -107,6 +128,28 @@ impl DualOutputGhostRig {
         (win, id)
     }
 
+    fn assert_rejected_move_keeps_pending_placement(&mut self, window: WindowId, output: OutputId) {
+        self.state
+            .dispatch(Action::MoveWindowToOutput { window, output });
+        assert!(self.state.is_pending_toplevel_placement(window));
+    }
+
+    fn map_modal_child(
+        &mut self,
+        wm_dialog: &wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1,
+        parent: &ClientWindow,
+    ) -> (ClientWindow, WindowId) {
+        let shell = self.client.shell(5, 6);
+        let child = shell.window();
+        child.top.set_parent(Some(&parent.top));
+        let child_id = self.client.map(&mut self.display, &mut self.state, &child);
+        let role = wm_dialog.get_xdg_dialog(&child.top, &shell.qh, ());
+        role.set_modal();
+        self.client.pump(&mut self.display, &mut self.state);
+        assert_eq!(self.state.core.focused_window(), Some(child_id));
+        (child, child_id)
+    }
+
     fn check_early_and_late(&mut self, out_a_ws: u32, out_b_ws: u32, commit_buffer_first: bool) {
         let expected = kylver_core::WorkspaceKey::new(self.out_a, out_a_ws);
 
@@ -151,15 +194,11 @@ fn ghost_affinity_falls_back_when_launch_output_disconnects() {
 
     let (late_win, late_id) = rig.map_window();
     assert!(rig.state.remove_output(rig.out_a).is_some());
-    assert_eq!(rig.state.core.focused_output(), rig.out_b);
-    assert_eq!(rig.state.core.active_workspace_on(rig.out_b), 3);
-    assert_eq!(rig.state.core.focused_window(), Some(late_id));
+    rig.assert_focus_state(rig.out_b, 3, late_id);
 
     let (_early_win, early_id) = rig.map_early("org.kylver.EarlyGone");
     assert_eq!(rig.key(early_id), expected);
-    assert_eq!(rig.state.core.focused_output(), rig.out_b);
-    assert_eq!(rig.state.core.active_workspace_on(rig.out_b), 3);
-    assert_eq!(rig.state.core.focused_window(), Some(late_id));
+    rig.assert_focus_state(rig.out_b, 3, late_id);
 
     rig.set_app_id_and_commit(&late_win, "org.kylver.LateGone");
     assert_eq!(rig.key(late_id), expected);
@@ -302,9 +341,7 @@ fn late_ghost_affinity_respects_move_to_output_and_intentional_switch() {
         rig.key(switched_id),
         kylver_core::WorkspaceKey::new(rig.out_a, 1)
     );
-    assert_eq!(rig.state.core.focused_output(), rig.out_b);
-    assert_eq!(rig.state.core.active_workspace_on(rig.out_b), 2);
-    assert_eq!(rig.state.core.focused_window(), Some(ws2_anchor_id));
+    rig.assert_focus_state(rig.out_b, 2, ws2_anchor_id);
 }
 
 #[test]
@@ -465,4 +502,77 @@ fn late_ghost_affinity_keeps_routing_on_overview_stash_reveal() {
 
     rig.set_app_id_and_commit(&win, app);
     assert_eq!(rig.key(id), launch_key);
+}
+
+#[test]
+fn late_ghost_affinity_ignores_parent_stashed_with_modal_child() {
+    use wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
+
+    let mut rig = DualOutputGhostRig::new("kylver-ghost-modal-stash-group", 1, 1);
+    let wm_dialog = rig.client.bind::<XdgWmDialogV1>(1);
+    let app = "org.kylver.ModalStashGroup";
+    let launch_key = kylver_core::WorkspaceKey::new(rig.out_a, 1);
+    let unstash_key = kylver_core::WorkspaceKey::new(rig.out_b, 3);
+    rig.record_affinity(1, app, launch_key);
+
+    for stash_mode in ["focused", "window", "overview"] {
+        rig.state.dispatch(Action::SwitchWorkspaceOnOutput {
+            output: rig.out_b,
+            workspace: 1,
+        });
+        let (parent_win, parent_id) = rig.map_window();
+        let (_child_win, child_id) = rig.map_modal_child(&wm_dialog, &parent_win);
+        assert!(rig.state.unrouted_new_windows.contains(&parent_id));
+
+        match stash_mode {
+            "focused" => rig.state.dispatch(Action::StashFocused),
+            "window" => rig.state.dispatch(Action::StashWindow(child_id)),
+            _ => {
+                rig.state.dispatch(Action::OpenOverview);
+                rig.state
+                    .dispatch(Action::OverviewSelectItem(OverviewItemId::Window(child_id)));
+                rig.state.dispatch(Action::ToggleStashSelectedInOverview);
+                rig.state.dispatch(Action::CloseOverview {
+                    mode: CloseOverviewMode::Cancel,
+                });
+            }
+        }
+        rig.assert_stashed_and_pruned(parent_id, child_id);
+
+        rig.state.dispatch(Action::UnstashWindow {
+            id: child_id,
+            target_workspace: unstash_key.index,
+        });
+        assert!(!rig.state.core.is_window_stashed(parent_id));
+        assert_eq!(rig.key(parent_id), unstash_key);
+        assert_eq!(rig.key(child_id), unstash_key);
+
+        rig.set_app_id_and_commit(&parent_win, app);
+        assert_eq!(rig.key(parent_id), unstash_key);
+    }
+
+    rig.state.dispatch(Action::SwitchWorkspaceOnOutput {
+        output: rig.out_b,
+        workspace: 1,
+    });
+    let (_final_win, final_id) = rig.map_late(app, false);
+    assert_eq!(rig.key(final_id), launch_key);
+}
+
+#[test]
+fn move_window_to_output_on_stashed_window_keeps_pending_placement() {
+    let mut rig = DualOutputGhostRig::new("kylver-ghost-move-stashed", 1, 1);
+    let out_c = rig.state.add_output(OutputSummary {
+        name: "DP-6".to_owned(),
+        x: 3200,
+        ..rig.state.primary_output_info().expect("summary").clone()
+    });
+    let (_win, id) = rig.map_window();
+    assert!(rig.state.is_pending_toplevel_placement(id));
+
+    rig.state.dispatch(Action::StashWindow(id));
+    assert!(rig.state.core.is_window_stashed(id));
+    assert!(rig.state.is_pending_toplevel_placement(id));
+
+    rig.assert_rejected_move_keeps_pending_placement(id, out_c);
 }
