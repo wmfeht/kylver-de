@@ -11,7 +11,7 @@ use kylver_kit::scrollbar::ScrollBar;
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::launcher::{
     AppBadge, BuiltInMenuRoute, DisplayRow, LauncherActionKind, LauncherSnapshot, MenuKind,
-    PowerActionKind, ProviderRegistry, RecentFile, RemovedPin, ResolvedRoute,
+    PowerActionKind, ProviderRegistry, RecentFile, RecentFilesStatus, RemovedPin, ResolvedRoute,
 };
 use kylver_services::{
     LauncherConfig, PowerConfirmPolicy, ServiceSlice, SessionPowerAction, SliceRevisions,
@@ -28,6 +28,7 @@ mod commands;
 mod context_menu;
 mod context_sync;
 mod filtering;
+mod guidance;
 mod history;
 mod home;
 mod key_nav;
@@ -38,6 +39,10 @@ mod shortcuts;
 
 pub(crate) use actions::RowActionVerb;
 pub(crate) use context_menu::is_pinnable_kind;
+pub(crate) use guidance::{
+    DisabledProvider, NoticeCopy, recent_notice_copy, recent_scoped_empty_copy,
+    windows_disabled_copy,
+};
 use home::augment_menu_tree;
 pub(crate) use paging::PINNED_LIST_GAP;
 #[cfg(test)]
@@ -81,6 +86,8 @@ pub const LOCK_BUTTON_KEY: &str = "startmenu-lock-btn";
 
 /// Synthetic collapsible folder identifier for Recent Files in the Home left column.
 pub const RECENT_FOLDER_ID: &str = "__recent__";
+/// Synthetic guidance row identifier shown when expanded Recent Files has no entries.
+pub const RECENT_NOTICE_ID: &str = "__recent_notice__";
 /// Synthetic menu item identifier for the `Reload Theme` action under `appearance`.
 pub use kylver_services::launcher::RELOAD_THEME_ITEM_ID;
 
@@ -142,6 +149,8 @@ pub enum TreeRowKind {
     RecentFolder,
     /// Expanded recent file leaf rendered inside the collapsible `Recent` folder.
     RecentFile(RecentFile),
+    /// Guidance row shown inside the expanded `Recent` folder when no entries are available.
+    RecentNotice(RecentFilesStatus),
 }
 
 /// View-ready row displayed in the Home left-column menu tree.

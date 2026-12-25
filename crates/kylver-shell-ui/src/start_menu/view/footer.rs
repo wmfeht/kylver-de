@@ -104,6 +104,37 @@ fn calculator_legend(action_kind: &LauncherActionKind) -> String {
     }
 }
 
+fn disabled_provider_legend(
+    state: &StartMenuState,
+    provider: crate::start_menu::state::DisabledProvider,
+) -> String {
+    if state.search_rows.is_empty() {
+        format!(
+            "{} · ↵ Open Launcher Settings · Esc Clear",
+            provider.heading()
+        )
+    } else {
+        format!("{} · ↵ Open match · Esc Clear", provider.heading())
+    }
+}
+
+fn active_search_legend(state: &StartMenuState) -> String {
+    if let Some(provider) = state.disabled_provider_notice() {
+        return disabled_provider_legend(state, provider);
+    }
+    if let Some(scope) = state.search_scope_label() {
+        let verb = state.selected_footer_verb();
+        return scoped_search_legend(&scope, state.search_rows.is_empty(), verb.as_deref());
+    }
+    if let Some(entry) = state
+        .selected_search_row()
+        .filter(|entry| entry.row.kind == MenuKind::Calculator)
+    {
+        return calculator_legend(&entry.row.action_kind);
+    }
+    search_legend(state)
+}
+
 fn footer_legend(state: &StartMenuState) -> String {
     if state.has_valid_context_menu() {
         return "↑↓ Navigate · ↵ Select · Esc Close menu".to_owned();
@@ -114,18 +145,8 @@ fn footer_legend(state: &StartMenuState) -> String {
     if state.is_command_mode() {
         return "↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear".to_owned();
     }
-    if let Some(scope) = state.search_scope_label().filter(|_| state.is_searching()) {
-        let verb = state.selected_footer_verb();
-        return scoped_search_legend(&scope, state.search_rows.is_empty(), verb.as_deref());
-    }
-    if let Some(entry) = state
-        .selected_search_row()
-        .filter(|entry| entry.row.kind == MenuKind::Calculator)
-    {
-        return calculator_legend(&entry.row.action_kind);
-    }
     if state.is_searching() {
-        return search_legend(state);
+        return active_search_legend(state);
     }
     if !state.query.text.is_empty() {
         return "Esc Clear".to_owned();

@@ -10,6 +10,9 @@ use kylver_services::launcher::{
 };
 use rune::{TextEdit, Tx};
 
+use super::guidance::{
+    DisabledProvider, disabled_provider_for_query, no_match_message, search_placeholder,
+};
 use super::selection::Pane;
 use super::{HomeFocus, QUERY_FIELD_KEY, SearchRow, SearchSection, StartMenuState, ViewMode};
 
@@ -57,6 +60,24 @@ impl StartMenuState {
     #[must_use]
     pub fn search_scope_label(&self) -> Option<String> {
         self.search_scope_route().map(|_| self.header_title())
+    }
+
+    pub(crate) fn disabled_provider_notice(&self) -> Option<DisabledProvider> {
+        disabled_provider_for_query(&self.query.text, &self.config)
+    }
+
+    pub(crate) fn search_placeholder(&self) -> String {
+        search_placeholder(&self.config, self.search_scope_route())
+    }
+
+    pub(crate) fn no_match_message(&self) -> String {
+        no_match_message(&self.config)
+    }
+
+    pub(super) fn is_empty_disabled_provider_search(&self) -> bool {
+        self.is_searching()
+            && self.search_rows.is_empty()
+            && self.disabled_provider_notice().is_some()
     }
 
     pub(super) fn is_empty_scoped_search(&self) -> bool {
@@ -216,12 +237,15 @@ impl StartMenuState {
             ViewMode::Browse { route, .. } => route.as_str(),
         };
 
-        let raw = self.launcher.search_with_registry(
+        let mut raw = self.launcher.search_with_registry(
             &self.provider_registry,
             scope,
             trimmed,
             &self.config,
         );
+        if self.config.max_recent == 0 {
+            raw.retain(|row| row.section != RowSection::Recent);
+        }
 
         self.search_rows = group_results(raw);
     }

@@ -144,16 +144,14 @@ struct QueryLabels {
 }
 
 impl QueryLabels {
-    fn for_scope(scope: Option<&str>) -> Self {
-        match scope {
-            None => Self {
-                placeholder: "Search apps, windows, files, math, or > command...".to_owned(),
-                a11y_label: "Search launcher".to_owned(),
-            },
-            Some(label) => Self {
-                placeholder: "Search...".to_owned(),
-                a11y_label: format!("Search {label}"),
-            },
+    fn for_state(state: &StartMenuState, scope: Option<&str>) -> Self {
+        let a11y_label = match scope {
+            None => "Search launcher".to_owned(),
+            Some(label) => format!("Search {label}"),
+        };
+        Self {
+            placeholder: state.search_placeholder(),
+            a11y_label,
         }
     }
 }
@@ -167,7 +165,7 @@ pub(super) fn header_bar(
     let kit = &look.kit;
     let command_mode = state.is_command_mode();
     let scope = state.search_scope_label();
-    let labels = QueryLabels::for_scope(scope.as_deref());
+    let labels = QueryLabels::for_state(state, scope.as_deref());
 
     let search_icon = look.icon_el(
         if command_mode {

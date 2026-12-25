@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: MIT
+
+use kylver_services::launcher::RecentFilesStatus;
+
+use super::*;
+
+fn all_texts(menu: &MenuPanel) -> Vec<String> {
+    menu.panel
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .filter(|el| !el.exiting)
+        .filter_map(|el| el.text)
+        .collect()
+}
+
+fn empty_launcher(status: RecentFilesStatus) -> LauncherSnapshot {
+    let mut launcher = fixture_launcher();
+    launcher.recent_files.clear();
+    launcher.recent_files_status = status;
+    launcher
+}
+
+fn menu_with(launcher: LauncherSnapshot, config: LauncherConfig) -> MenuPanel {
+    let state = StartMenuState::new(KylverLook::default(), launcher, config);
+    let mut menu = MenuPanel::visible(state);
+    menu.panel.on_keyboard_enter();
+    menu
+}
+
+#[test]
+fn placeholder_and_no_match_reflect_every_source_toggle() {
+    let base = default_test_config();
+    let cases = [
+        (
+            base.clone(),
+            "Search apps, windows, recent files, math, or > command...",
+            "No matching apps, open windows, recent files, or actions",
+        ),
+        (
+            LauncherConfig {
+                show_open_windows: false,
+                ..base.clone()
+            },
+            "Search apps, recent files, math, or > command...",
+            "No matching apps, recent files, or actions",
+        ),
+        (
+            LauncherConfig {
+                max_recent: 0,
+                ..base.clone()
+            },
+            "Search apps, windows, math, or > command...",
+            "No matching apps, open windows, or actions",
+        ),
+        (
+            LauncherConfig {
+                enable_calculator: false,
+                ..base.clone()
+            },
+            "Search apps, windows, recent files, or > command...",
+            "No matching apps, open windows, recent files, or actions",
+        ),
+        (
+            LauncherConfig {
+                enable_command_runner: false,
+                ..base.clone()
+            },
+            "Search apps, windows, recent files, or math...",
+            "No matching apps, open windows, recent files, or actions",
+        ),
+        (
+            LauncherConfig {
+                show_open_windows: false,
+                enable_calculator: false,
+                enable_command_runner: false,
+                ..base.clone()
+            },
+            "Search apps or recent files...",
+            "No matching apps, recent files, or actions",
+        ),
+        (
+            LauncherConfig {
+                show_open_windows: false,
+                max_recent: 0,
+                enable_calculator: false,
+                enable_command_runner: false,
+                ..base
+            },
+            "Search apps or actions...",
+            "No matching apps or actions",
+        ),
+    ];
+
+    for (config, expected_placeholder, expected_no_match) in cases {
+        let state = StartMenuState::new(KylverLook::default(), fixture_launcher(), config);
+        assert_eq!(state.search_placeholder(), expected_placeholder);
+        assert_eq!(state.no_match_message(), expected_no_match);
+    }
+}
+
+#[test]
+fn scoped_placeholder_reflects_scope_and_disabled_sources() {
+    let mut state = StartMenuState::new(
+        KylverLook::default(),
+        fixture_launcher(),
+        LauncherConfig {
+            show_open_windows: false,
+            max_recent: 0,
+            ..default_test_config()
+        },
+    );
+    state.open_route("recent", None);
+    assert_eq!(state.search_placeholder(), "Recent Files indexing is off");
+    state.open_route("windows", None);
+    assert_eq!(state.search_placeholder(), "Open windows are disabled");
+    state.open_route("apps", None);
+    assert_eq!(state.search_placeholder(), "Search apps...");
+
+    state.config.show_open_windows = true;
+    state.config.max_recent = 8;
+    state.open_route("recent", None);
+    assert_eq!(state.search_placeholder(), "Search recent files...");
+    state.open_route("windows", None);
+    assert_eq!(state.search_placeholder(), "Search open windows...");
+}
+
+#[test]
+fn expanded_recent_explains_empty_disabled_and_unavailable_states() {
+    for (status, max_recent, expected_heading, opens_settings) in [
+        (RecentFilesStatus::Empty, 8, "No recent files yet", false),
+        (
+            RecentFilesStatus::Empty,
+            0,
+            "Recent Files indexing is off",
+            true,
+        ),
+        (
+            RecentFilesStatus::Unavailable,
+            8,
+            "Recent Files history is unavailable",
+            true,
+        ),
+    ] {
+        let config = LauncherConfig {
+            max_recent,
+            ..default_test_config()
+        };
+        let launcher = if max_recent == 0 {
+            fixture_launcher()
+        } else {
+            empty_launcher(status)
+        };
+        let mut menu = menu_with(launcher, config);
+        let recent_idx = menu
+            .state()
+            .tree_rows
+            .iter()
+            .position(|row| row.item_id == RECENT_FOLDER_ID)
+            .expect("Recent Files row");
+        menu.update(|s| s.select_tree_row(recent_idx));
+        menu.press(Key::Enter);
+
+        let notice_idx = menu
+            .state()
+            .tree_rows
+            .iter()
+            .position(|row| matches!(row.row_kind, TreeRowKind::RecentNotice(_)))
+            .expect("notice row when expanded recent is empty");
+        assert_eq!(menu.state().tree_rows[notice_idx].label, expected_heading);
+        assert!(all_texts(&menu).iter().any(|t| t == expected_heading));
+
+        menu.update(|s| s.select_tree_row(notice_idx));
+        menu.press(Key::Enter);
+        if opens_settings {
+            assert_eq!(
+                menu.actions(),
+                vec![
+                    ShellAction::OpenSettings(Some("launcher".to_owned())),
+                    ShellAction::HideLauncher,
+                ]
+            );
+        } else {
+            assert!(menu.actions().is_empty());
+        }
+    }
+}
+
+#[test]
+fn zero_max_recent_hides_stale_recent_files_in_home_browse_and_search() {
+    let config = LauncherConfig {
+        max_recent: 0,
+        ..default_test_config()
+    };
+    let mut menu = menu_with(fixture_launcher(), config);
+
+    let recent_folder = menu
+        .state()
+        .tree_rows
+        .iter()
+        .find(|row| row.item_id == RECENT_FOLDER_ID)
+        .expect("Recent Files folder row");
+    assert_eq!(recent_folder.child_count, 0);
+    assert!(recent_folder.description.contains("indexing is off"));
+
+    menu.type_text("design-plan");
+    assert!(
+        menu.state()
+            .search_rows
+            .iter()
+            .all(|entry| entry.section != SearchSection::Recent)
+    );
+    assert!(
+        all_texts(&menu)
+            .iter()
+            .any(|t| t == "No matching apps, open windows, or actions")
+    );
+
+    menu.press(Key::Escape);
+    let _ = menu.command("show", "recent");
+    menu.frame(FRAME);
+    assert!(menu.state().browse_rows.is_empty());
+    assert!(
+        all_texts(&menu)
+            .iter()
+            .any(|t| t == "Recent Files indexing is off")
+    );
+    menu.click("startmenu-open-settings-btn", FRAME);
+    assert_eq!(
+        menu.actions(),
+        vec![
+            ShellAction::OpenSettings(Some("launcher".to_owned())),
+            ShellAction::HideLauncher,
+        ]
+    );
+}
+
+#[test]
+fn scoped_recent_distinguishes_empty_and_unavailable_history() {
+    let mut empty = menu_with(
+        empty_launcher(RecentFilesStatus::Empty),
+        default_test_config(),
+    );
+    let _ = empty.command("show", "recent");
+    empty.frame(FRAME);
+    assert!(all_texts(&empty).iter().any(|t| t == "No recent files yet"));
+    assert!(all_texts(&empty).iter().any(|t| t.contains("Files app")));
+    empty.type_text("report");
+    assert!(
+        all_texts(&empty)
+            .iter()
+            .any(|t| t == "No matches in Recent Files")
+    );
+    assert!(
+        all_texts(&empty)
+            .iter()
+            .any(|t| t.contains("not all files on disk"))
+    );
+
+    let mut unavailable = menu_with(
+        empty_launcher(RecentFilesStatus::Unavailable),
+        default_test_config(),
+    );
+    let _ = unavailable.command("show", "recent");
+    unavailable.frame(FRAME);
+    unavailable.type_text("report");
+    assert!(
+        all_texts(&unavailable)
+            .iter()
+            .any(|t| t == "Recent Files history is unavailable")
+    );
+    assert!(
+        unavailable
+            .panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-open-settings-btn")
+            .is_some()
+    );
+}
+
+fn disabled_providers_config() -> LauncherConfig {
+    LauncherConfig {
+        enable_calculator: false,
+        enable_command_runner: false,
+        ..default_test_config()
+    }
+}
+
+#[test]
+fn disabled_command_runner_offers_settings_route() {
+    let config = disabled_providers_config();
+    let mut cmd = menu_with(fixture_launcher(), config.clone());
+    cmd.type_text("> foot");
+    assert!(
+        cmd.panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-disabled-provider-banner")
+            .is_some()
+    );
+    assert!(
+        all_texts(&cmd)
+            .iter()
+            .any(|t| t == "Command Runner is disabled")
+    );
+    cmd.click("startmenu-open-settings-btn", FRAME);
+    assert_eq!(
+        cmd.actions(),
+        vec![
+            ShellAction::OpenSettings(Some("launcher".to_owned())),
+            ShellAction::HideLauncher,
+        ]
+    );
+
+    let mut bare_cmd = menu_with(fixture_launcher(), config);
+    bare_cmd.type_text(">");
+    assert!(
+        all_texts(&bare_cmd)
+            .iter()
+            .any(|t| t == "Command Runner is disabled")
+    );
+    bare_cmd.press(Key::Enter);
+    assert_eq!(
+        bare_cmd.actions(),
+        vec![
+            ShellAction::OpenSettings(Some("launcher".to_owned())),
+            ShellAction::HideLauncher,
+        ]
+    );
+}
+
+#[test]
+fn disabled_calculator_offers_settings_route_and_normal_query_stays_distinct() {
+    let config = disabled_providers_config();
+    let mut calc = menu_with(fixture_launcher(), config.clone());
+    calc.type_text("=2+2");
+    assert!(
+        all_texts(&calc)
+            .iter()
+            .any(|t| t == "Inline Calculator is disabled")
+    );
+    calc.click("startmenu-open-settings-btn", FRAME);
+    assert_eq!(
+        calc.actions(),
+        vec![
+            ShellAction::OpenSettings(Some("launcher".to_owned())),
+            ShellAction::HideLauncher,
+        ]
+    );
+
+    let mut expr = menu_with(fixture_launcher(), config.clone());
+    expr.type_text("2^10 + 24");
+    assert!(
+        all_texts(&expr)
+            .iter()
+            .any(|t| t == "Inline Calculator is disabled")
+    );
+
+    let mut normal = menu_with(fixture_launcher(), config);
+    normal.type_text("zzznomatch");
+    let texts = all_texts(&normal);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "No matching apps, open windows, recent files, or actions")
+    );
+    assert!(
+        normal
+            .panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-open-settings-btn")
+            .is_none()
+    );
+}

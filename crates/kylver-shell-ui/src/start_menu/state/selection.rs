@@ -51,7 +51,9 @@ impl SelectionKey {
     fn from_tree_row(row: &TreeRow) -> Self {
         let provider_id = match row.row_kind {
             TreeRowKind::Menu => MENU_TREE_PROVIDER_ID,
-            TreeRowKind::RecentFolder | TreeRowKind::RecentFile(_) => RECENT_FILE_PROVIDER_ID,
+            TreeRowKind::RecentFolder
+            | TreeRowKind::RecentFile(_)
+            | TreeRowKind::RecentNotice(_) => RECENT_FILE_PROVIDER_ID,
         };
         Self {
             provider_id: provider_id.to_owned(),

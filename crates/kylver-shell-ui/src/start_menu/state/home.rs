@@ -5,12 +5,14 @@
 use kylver_services::ThemePaletteSummary;
 use kylver_services::launcher::{
     AppBadge, BuiltInMenuRoute, LauncherActionKind, MenuItem, MenuKind, MenuTree, RecentFile,
-    ensure_reload_theme_item,
+    RecentFilesStatus, ensure_reload_theme_item,
 };
 
+use super::guidance::{recent_folder_description, recent_notice_copy};
 use super::selection::Pane;
 use super::{
-    HomeFocus, PinnedTile, RECENT_FOLDER_ID, StartMenuState, TreeRow, TreeRowKind, ViewMode,
+    HomeFocus, PinnedTile, RECENT_FOLDER_ID, RECENT_NOTICE_ID, StartMenuState, TreeRow,
+    TreeRowKind, ViewMode,
 };
 
 const PIN_SLOT_LABELS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
@@ -81,8 +83,23 @@ impl StartMenuState {
         self.tree_rows = rows;
     }
 
+    #[must_use]
+    pub fn effective_recent_status(&self) -> RecentFilesStatus {
+        if self.config.max_recent == 0 {
+            return RecentFilesStatus::Disabled;
+        }
+        if !self.visible_recent_files().is_empty() {
+            return RecentFilesStatus::Loaded;
+        }
+        match self.launcher.recent_files_status {
+            RecentFilesStatus::Disabled | RecentFilesStatus::Loaded => RecentFilesStatus::Empty,
+            status => status,
+        }
+    }
+
     fn append_recent_rows(&self, rows: &mut Vec<TreeRow>) {
         let visible_recent = self.visible_recent_files();
+        let status = self.effective_recent_status();
         rows.push(TreeRow {
             item_id: RECENT_FOLDER_ID.to_owned(),
             parent_id: "root".to_owned(),
@@ -93,7 +110,7 @@ impl StartMenuState {
             icon: "clock".to_owned(),
             app_id: String::new(),
             label: "Recent Files".to_owned(),
-            description: "Recently opened files and folders".to_owned(),
+            description: recent_folder_description(status).to_owned(),
             action_kind: LauncherActionKind::BuiltInRoute {
                 route: BuiltInMenuRoute::Recent,
             },
@@ -104,7 +121,11 @@ impl StartMenuState {
             theme_palette: None,
         });
         if self.recent_expanded {
-            rows.extend(visible_recent.iter().map(recent_file_row));
+            if visible_recent.is_empty() {
+                rows.push(recent_notice_row(status));
+            } else {
+                rows.extend(visible_recent.iter().map(recent_file_row));
+            }
         }
     }
 
@@ -180,6 +201,40 @@ impl StartMenuState {
         self.pinned_tiles = tiles;
         self.pinned_metrics
             .retain_ids(self.pinned_tiles.iter().map(|tile| tile.item_id.as_str()));
+    }
+}
+
+fn recent_notice_row(status: RecentFilesStatus) -> TreeRow {
+    let copy = recent_notice_copy(status);
+    let action_kind = if copy.opens_settings {
+        LauncherActionKind::OpenSettings {
+            page: Some("launcher".to_owned()),
+        }
+    } else {
+        LauncherActionKind::None
+    };
+    TreeRow {
+        item_id: RECENT_NOTICE_ID.to_owned(),
+        parent_id: RECENT_FOLDER_ID.to_owned(),
+        target: String::new(),
+        row_kind: TreeRowKind::RecentNotice(status),
+        kind: MenuKind::RecentFile,
+        badge: AppBadge::None,
+        icon: if status == RecentFilesStatus::Unavailable {
+            "warning"
+        } else {
+            "clock"
+        }
+        .to_owned(),
+        app_id: String::new(),
+        label: copy.heading.to_owned(),
+        description: copy.detail.to_owned(),
+        action_kind,
+        is_folder: false,
+        child_count: 0,
+        pinned: false,
+        active_theme: false,
+        theme_palette: None,
     }
 }
 

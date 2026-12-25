@@ -122,7 +122,7 @@ fn assert_scoped_empty_messages(menu: &MenuPanel, expect: ScopedEmpty) {
     assert!(
         !texts
             .iter()
-            .any(|t| t == "No matching apps, open windows, files, or actions")
+            .any(|t| t == "No matching apps, open windows, recent files, or actions")
     );
 }
 
