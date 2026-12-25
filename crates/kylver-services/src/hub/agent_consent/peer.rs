@@ -58,13 +58,13 @@ impl Peer {
         Self::resolve(credentials.pid, credentials.uid.as_raw())
     }
 
+    pub(super) fn raw_pid(&self) -> i32 {
+        self.pid.as_raw_nonzero().get()
+    }
+
     pub(super) fn label(&self) -> Option<String> {
         let name = self.executable.to_str()?;
-        if name.len() > 64
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"/._+-".contains(&b))
-        {
+        if name.len() > 64 || !name.bytes().all(is_safe_label_byte) {
             return None;
         }
         Some(format!("{} (PID {})", name, self.pid.as_raw_nonzero()))
@@ -79,6 +79,10 @@ impl Peer {
             Ok(0)
         ) && executable(self.pid).as_deref() == Some(&self.executable)
     }
+}
+
+fn is_safe_label_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"/._+-".contains(&byte)
 }
 
 pub(super) fn connected(socket: &UnixStream) -> bool {

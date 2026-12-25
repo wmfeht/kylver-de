@@ -151,8 +151,15 @@ pub fn parse_pw_dump_audio(raw: &str) -> Result<ParsedPwDump, ServiceError> {
     Ok(parse_pw_dump_audio_entries(&entries))
 }
 
-#[cfg(debug_assertions)]
-pub(super) fn inspect_default_output(raw: &str) -> Option<(bool, u32)> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DefaultOutputInfo {
+    pub(crate) node_id: u32,
+    pub(crate) device_id: String,
+    pub(crate) muted: bool,
+    pub(crate) volume_pct: u32,
+}
+
+pub(super) fn inspect_default_output_detail(raw: &str) -> Option<DefaultOutputInfo> {
     let entries: Vec<Value> = serde_json::from_str(raw).ok()?;
     let defaults = entries
         .iter()
@@ -170,17 +177,31 @@ pub(super) fn inspect_default_output(raw: &str) -> Option<(bool, u32)> {
             && props["media.class"].as_str().is_some_and(is_sink_class)
     });
     let sink = unique(sinks)?;
-    let id = entry_id(sink)?;
-    unique(entries.iter().filter(|entry| entry_id(entry) == Some(id)))?;
+    let node_id = entry_id(sink)?;
+    unique(
+        entries
+            .iter()
+            .filter(|entry| entry_id(entry) == Some(node_id)),
+    )?;
     let [props] = sink["info"]["params"]["Props"].as_array()?.as_slice() else {
         return None;
     };
     let muted = props["mute"].as_bool()?;
     let volume = observed_volume(props)?;
-    Some((muted, u32::from(volume_to_percent(volume))))
+    Some(DefaultOutputInfo {
+        node_id,
+        device_id: format!("{node_id}:{default}"),
+        muted,
+        volume_pct: u32::from(volume_to_percent(volume)),
+    })
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(test, debug_assertions))]
+pub(super) fn inspect_default_output(raw: &str) -> Option<(bool, u32)> {
+    let detail = inspect_default_output_detail(raw)?;
+    Some((detail.muted, detail.volume_pct))
+}
+
 fn observed_sink_name(value: &Value) -> Option<String> {
     let name = match value.as_str() {
         Some(raw) => match serde_json::from_str::<Value>(raw) {
@@ -192,13 +213,11 @@ fn observed_sink_name(value: &Value) -> Option<String> {
     (!name.trim().is_empty()).then_some(name)
 }
 
-#[cfg(debug_assertions)]
 fn unique<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
     let first = items.next()?;
     items.next().is_none().then_some(first)
 }
 
-#[cfg(debug_assertions)]
 fn observed_volume(props: &Value) -> Option<f64> {
     let Some(channels) = props.get("channelVolumes") else {
         return scalar_volume(props);

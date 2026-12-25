@@ -24,6 +24,7 @@ const PW_DUMP_TIMEOUT_MS: u64 = 5_000;
 const WPCTL_TIMEOUT_MS: u64 = 5_000;
 
 mod dump;
+pub(crate) use dump::DefaultOutputInfo;
 mod monitor;
 mod pactl;
 mod snapshot;
@@ -194,11 +195,16 @@ impl PipeWireService {
         Ok(self.publish_snapshot(next))
     }
 
-    #[cfg(debug_assertions)]
-    pub(crate) async fn inspect_default_output(&self) -> Option<(bool, u32)> {
+    pub(crate) async fn inspect_default_output_detail(&self) -> Option<DefaultOutputInfo> {
         // UI snapshots may hold optimistic slider values.
         let raw = query_pw_dump(&self.inner.pw_dump_program).await.ok()?;
-        dump::inspect_default_output(&raw)
+        dump::inspect_default_output_detail(&raw)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) async fn inspect_default_output(&self) -> Option<(bool, u32)> {
+        let detail = self.inspect_default_output_detail().await?;
+        Some((detail.muted, detail.volume_pct))
     }
 
     pub async fn refresh_setting(

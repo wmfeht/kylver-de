@@ -42,6 +42,68 @@ impl AgentConsentService {
         self.read_audio(sender.as_str(), ticket, &hub.pipewire)
             .await
     }
+
+    async fn request_live_session(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        client_socket: zbus::zvariant::OwnedFd,
+        isolation: String,
+        capabilities: Vec<String>,
+        duration_s: u64,
+    ) -> fdo::Result<(bool, String)> {
+        self.request_live_session_impl(
+            conn,
+            &header,
+            live::LiveSessionArgs {
+                client_socket,
+                isolation,
+                capabilities,
+                duration_s,
+            },
+        )
+        .await
+    }
+
+    async fn inspect_default_audio(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        ticket: String,
+    ) -> fdo::Result<(bool, bool, u32, String, String)> {
+        self.inspect_default_audio_impl(conn, &header, ticket).await
+    }
+
+    async fn set_default_audio_muted(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        ticket: String,
+        device_id: String,
+        muted: bool,
+        still_default: bool,
+    ) -> fdo::Result<(bool, bool, u32, String)> {
+        self.set_default_audio_muted_impl(
+            conn,
+            &header,
+            live::MuteAudioArgs {
+                ticket,
+                device_id,
+                muted,
+                still_default,
+            },
+        )
+        .await
+    }
+
+    async fn revoke_live_session(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        ticket: String,
+    ) -> fdo::Result<()> {
+        self.revoke_live_session_impl(conn, &header, ticket).await
+    }
 }
 
 fn ticket_lifetime(rehearsal: bool) -> Duration {
