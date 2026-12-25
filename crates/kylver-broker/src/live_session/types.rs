@@ -76,6 +76,7 @@ impl LiveError {
     pub fn from_client(err: LiveClientError) -> Self {
         match err {
             LiveClientError::Revoked(_) => Self::Revoked,
+            LiveClientError::Timeout => Self::Code(ErrorCode::Timeout),
             LiveClientError::Protocol(code, _) => Self::Code(code),
             LiveClientError::Transport => Self::Code(ErrorCode::Unavailable),
         }

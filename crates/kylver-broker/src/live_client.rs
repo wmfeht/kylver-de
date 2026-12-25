@@ -56,6 +56,7 @@ pub struct CapturePayload {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveClientError {
     Revoked(String),
+    Timeout,
     Protocol(ErrorCode, String),
     Transport,
 }
@@ -67,6 +68,7 @@ pub struct LiveCompositorClient {
     buffer: Vec<u8>,
     pending_fd: Option<OwnedFd>,
     revoked_reason: Option<String>,
+    late_settled: usize,
 }
 
 impl Drop for LiveCompositorClient {
@@ -110,6 +112,7 @@ impl LiveCompositorClient {
             buffer: Vec::new(),
             pending_fd: None,
             revoked_reason: None,
+            late_settled: 0,
         };
         let wait_until = init.deadline.min(now + PRESENT_TIMEOUT);
         let (event, fd) = client.recv_event(wait_until)?;
@@ -267,7 +270,18 @@ impl LiveCompositorClient {
             timeout_ms: params.timeout_ms,
         };
         let wait_limit = Duration::from_millis(params.timeout_ms.saturating_add(1000));
-        let (event, fd) = self.exchange(&req, deadline.min(Instant::now() + wait_limit))?;
+        let request_deadline = deadline.min(Instant::now() + wait_limit);
+        let (event, fd) = match self.exchange(&req, request_deadline) {
+            Ok(pair) => pair,
+            Err(LiveClientError::Timeout) => {
+                if Instant::now() < deadline {
+                    self.late_settled = self.late_settled.saturating_add(1);
+                    return Err(LiveClientError::Timeout);
+                }
+                return Err(self.mark_revoked("deadline_expired".into()));
+            }
+            Err(err) => return Err(err),
+        };
         drop(fd);
         match event {
             LiveEvent::Settled {
@@ -316,7 +330,25 @@ impl LiveCompositorClient {
             return Err(LiveClientError::Revoked(reason));
         }
         self.send_request(req, deadline)?;
-        self.recv_event(deadline)
+        let expect_settled = matches!(req, LiveRequest::WaitSettled { .. });
+        loop {
+            let (event, fd) = self.recv_event(deadline)?;
+            if self.discard_if_stale_settled(expect_settled, &event) {
+                continue;
+            }
+            return Ok((event, fd));
+        }
+    }
+
+    fn discard_if_stale_settled(&mut self, expect_settled: bool, event: &LiveEvent) -> bool {
+        if expect_settled || self.late_settled == 0 {
+            return false;
+        }
+        if matches!(event, LiveEvent::Settled { .. }) {
+            self.late_settled -= 1;
+            return true;
+        }
+        false
     }
 
     fn send_request(
@@ -412,6 +444,10 @@ impl LiveCompositorClient {
                 self.revoked_reason = Some(reason);
                 self.revoked_reason.clone()
             }
+            Ok(Some((LiveEvent::Settled { .. }, _))) if self.late_settled > 0 => {
+                self.late_settled -= 1;
+                None
+            }
             Ok(Some((_, _))) => {
                 self.revoked_reason = Some("unexpected_event".into());
                 self.revoked_reason.clone()
@@ -438,7 +474,7 @@ fn wait_poll(
 ) -> Result<(), LiveClientError> {
     let remaining = deadline
         .checked_duration_since(Instant::now())
-        .ok_or_else(|| LiveClientError::Revoked("timeout".into()))?;
+        .ok_or(LiveClientError::Timeout)?;
     let timeout = Timespec {
         tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
         tv_nsec: i64::from(remaining.subsec_nanos()),
@@ -446,7 +482,7 @@ fn wait_poll(
     let mut fds = [PollFd::new(stream, flags)];
     let ready = poll(&mut fds, Some(&timeout)).map_err(|_| LiveClientError::Transport)?;
     if ready == 0 {
-        return Err(LiveClientError::Revoked("timeout".into()));
+        return Err(LiveClientError::Timeout);
     }
     Ok(())
 }

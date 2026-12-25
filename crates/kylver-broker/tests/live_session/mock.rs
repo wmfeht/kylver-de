@@ -152,6 +152,11 @@ pub enum CompositorMode {
     Normal,
     FailPresent,
     RevokeAfterCapture,
+    RevokeAfterInput,
+    IgnoreWaitSettled,
+    UnsealedCapture,
+    OversizedCapture,
+    EmptySecondSnapshot,
 }
 
 pub fn spawn_mock_compositor(path: PathBuf, mode: CompositorMode) -> thread::JoinHandle<()> {
@@ -286,18 +291,57 @@ fn sample_action_result(window_id: Option<u64>, delivered_events: usize) -> Live
     }
 }
 
-fn send_capture(stream: &mut UnixStream, png: &[u8]) {
-    let memfd = create_sealed_memfd("kylver-test-cap", png, LIVE_MAX_CAPTURE_BYTES).expect("memfd");
+fn send_capture(stream: &mut UnixStream, png: &[u8], mode: CompositorMode) {
+    let (fd, byte_len) = match mode {
+        CompositorMode::UnsealedCapture => {
+            let name = std::ffi::CString::new("kylver-unsealed").expect("name");
+            let fd = rustix::fs::memfd_create(
+                &name,
+                rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+            )
+            .expect("memfd");
+            let file = std::fs::File::from(fd);
+            use std::os::unix::fs::FileExt;
+            file.write_all_at(png, 0).expect("write");
+            (std::os::fd::OwnedFd::from(file), png.len() as u64)
+        }
+        CompositorMode::OversizedCapture => (
+            create_sealed_memfd("kylver-test-cap", png, LIVE_MAX_CAPTURE_BYTES).expect("memfd"),
+            LIVE_MAX_CAPTURE_BYTES as u64 + 1,
+        ),
+        _ => (
+            create_sealed_memfd("kylver-test-cap", png, LIVE_MAX_CAPTURE_BYTES).expect("memfd"),
+            png.len() as u64,
+        ),
+    };
     let event = LiveEvent::CaptureReady {
         width: 4,
         height: 4,
-        byte_len: png.len() as u64,
+        byte_len,
         frame_seq: 99,
         structural_revision: 7,
     };
     let _ = stream.set_nonblocking(true);
-    send_live_event_with_fd(&*stream, &event, memfd.as_fd()).expect("send capture");
+    send_live_event_with_fd(&*stream, &event, fd.as_fd()).expect("send capture");
     let _ = stream.set_nonblocking(false);
+}
+
+fn empty_snapshot() -> LiveDesktopSnapshot {
+    let mut snap = sample_snapshot();
+    snap.structural_revision = 8;
+    snap.windows.clear();
+    snap.focused_window = None;
+    snap.keyboard_owner = None;
+    snap.pointer_target = None;
+    snap.overview_state = None;
+    snap
+}
+
+struct CompositorState<'a> {
+    stream: &'a mut UnixStream,
+    png: &'a [u8],
+    mode: CompositorMode,
+    snapshots: u32,
 }
 
 fn serve_compositor_requests(stream: &mut UnixStream, mode: CompositorMode) {
@@ -305,33 +349,51 @@ fn serve_compositor_requests(stream: &mut UnixStream, mode: CompositorMode) {
         .expect("frame")
         .encode_png()
         .expect("png");
-    while let Some(req) = read_live_request(stream) {
-        let should_stop = handle_compositor_request(stream, req, &png, mode);
-        if should_stop {
+    let mut state = CompositorState {
+        stream,
+        png: &png,
+        mode,
+        snapshots: 0,
+    };
+    while let Some(req) = read_live_request(state.stream) {
+        if handle_compositor_request(&mut state, req) {
             return;
         }
     }
 }
 
-fn handle_compositor_request(
-    stream: &mut UnixStream,
-    req: LiveRequest,
-    png: &[u8],
-    mode: CompositorMode,
-) -> bool {
+fn revoke_and_stop(stream: &mut UnixStream) -> bool {
+    write_event(
+        stream,
+        &LiveEvent::Revoked {
+            reason: "stop_badge".into(),
+        },
+    );
+    true
+}
+
+fn handle_compositor_request(state: &mut CompositorState<'_>, req: LiveRequest) -> bool {
     match req {
         LiveRequest::DesktopSnapshot { .. } => {
-            write_event(stream, &LiveEvent::Snapshot(sample_snapshot()));
+            state.snapshots += 1;
+            let use_empty =
+                matches!(state.mode, CompositorMode::EmptySecondSnapshot) && state.snapshots >= 2;
+            let snap = if use_empty {
+                empty_snapshot()
+            } else {
+                sample_snapshot()
+            };
+            write_event(state.stream, &LiveEvent::Snapshot(snap));
         }
         LiveRequest::WindowManage { window_id, .. } => {
             write_event(
-                stream,
+                state.stream,
                 &LiveEvent::ActionResult(sample_action_result(Some(window_id), 1)),
             );
         }
         LiveRequest::DesktopManage { .. } => {
             write_event(
-                stream,
+                state.stream,
                 &LiveEvent::ActionResult(sample_action_result(None, 1)),
             );
         }
@@ -339,30 +401,29 @@ fn handle_compositor_request(
             window_id, events, ..
         } => {
             write_event(
-                stream,
+                state.stream,
                 &LiveEvent::ActionResult(sample_action_result(Some(window_id), events.len())),
             );
+            if matches!(state.mode, CompositorMode::RevokeAfterInput) {
+                return revoke_and_stop(state.stream);
+            }
         }
         LiveRequest::CaptureWindow { .. } => {
-            send_capture(stream, png);
-            if matches!(mode, CompositorMode::RevokeAfterCapture) {
-                write_event(
-                    stream,
-                    &LiveEvent::Revoked {
-                        reason: "stop_badge".into(),
-                    },
-                );
-                return true;
+            send_capture(state.stream, state.png, state.mode);
+            if matches!(state.mode, CompositorMode::RevokeAfterCapture) {
+                return revoke_and_stop(state.stream);
             }
         }
         LiveRequest::WaitSettled { .. } => {
-            write_event(
-                stream,
-                &LiveEvent::Settled {
-                    structural_revision: 7,
-                    frame_seq: Some(99),
-                },
-            );
+            if !matches!(state.mode, CompositorMode::IgnoreWaitSettled) {
+                write_event(
+                    state.stream,
+                    &LiveEvent::Settled {
+                        structural_revision: 7,
+                        frame_seq: Some(99),
+                    },
+                );
+            }
         }
         LiveRequest::RevokeSession { .. } | LiveRequest::ActivateSession { .. } => return true,
     }

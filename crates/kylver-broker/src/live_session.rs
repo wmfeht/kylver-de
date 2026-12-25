@@ -9,7 +9,8 @@ pub mod types;
 pub use types::{LiveEndpoints, LiveError, LiveMuteResult, LiveOpenRequest};
 
 use std::collections::HashSet;
-use std::hash::{BuildHasher, RandomState};
+use std::fs::File;
+use std::io::Read;
 use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 use std::os::fd::AsFd;
@@ -85,7 +86,7 @@ impl LiveSession {
             },
         )?;
         let deadline = shell.deadline();
-        let grant = NonZeroU64::new(RandomState::new().hash_one(req.session_id).max(1))?;
+        let grant = generate_grant_token()?;
         let init = ActivateInit {
             session_id: req.session_id.to_owned(),
             grant,
@@ -302,10 +303,13 @@ impl LiveSession {
             annotation: req.annotate.as_ref(),
             controls: &controls,
         })?;
+        let (origin_logical, scale_120) = self.capture_geometry(window_id);
         self.store_and_deliver(
             CaptureDelivery {
                 capture_id,
                 window_id,
+                origin_logical,
+                scale_120,
                 width: annotated.width,
                 height: annotated.height,
                 frame_seq: payload.frame_seq,
@@ -327,6 +331,11 @@ impl LiveSession {
             .cloned()
             .ok_or(LiveError::Code(ErrorCode::StaleCapture))?;
         let (cropped, width, height) = crop_png(&source.png, req.region_px)?;
+        let factor = 120.0 / f64::from(source.scale_120.max(1));
+        let zoom_origin = [
+            source.origin_logical[0] + f64::from(req.region_px[0]) * factor,
+            source.origin_logical[1] + f64::from(req.region_px[1]) * factor,
+        ];
         let capture_id = self.refs.alloc_capture_id();
         let annotated = maybe_annotate(AnnotateInput {
             capture_id: &capture_id,
@@ -341,6 +350,8 @@ impl LiveSession {
             CaptureDelivery {
                 capture_id,
                 window_id: source.window_id,
+                origin_logical: zoom_origin,
+                scale_120: source.scale_120,
                 width: annotated.width,
                 height: annotated.height,
                 frame_seq: source.frame_seq,
@@ -512,11 +523,16 @@ impl LiveSession {
         }
     }
 
-    pub fn run_sequence(&mut self, sequence: &Sequence) -> Result<Value, (LiveError, usize)> {
+    pub fn preflight_sequence(&mut self, sequence: &Sequence) -> Result<(), LiveError> {
         for step in &sequence.steps {
-            if let Err(err) = self.preflight_step(step) {
-                return Err((err, 0));
-            }
+            self.preflight_step(step)?;
+        }
+        Ok(())
+    }
+
+    pub fn run_sequence(&mut self, sequence: &Sequence) -> Result<Value, (LiveError, usize)> {
+        if let Err(err) = self.preflight_sequence(sequence) {
+            return Err((err, 0));
         }
         let mut results = Vec::with_capacity(sequence.steps.len());
         for (completed, step) in sequence.steps.iter().enumerate() {
@@ -546,7 +562,12 @@ impl LiveSession {
         }
     }
 
-    pub fn observe(&mut self, after: After, images: &mut ImageStore) -> Result<Value, LiveError> {
+    pub fn observe(
+        &mut self,
+        after: After,
+        observe_audio: bool,
+        images: &mut ImageStore,
+    ) -> Result<Value, LiveError> {
         match after {
             After::None => Ok(Value::Null),
             After::Desktop => self.desktop_snapshot(&Snapshot {
@@ -554,19 +575,14 @@ impl LiveSession {
                 changes_since: None,
                 max_items: None,
             }),
-            After::Ui => {
-                if self.has_capability("audio.inspect") {
-                    self.inspect_audio()
-                } else {
-                    self.ui_inspect(&Inspect {
-                        subject: Subject::Current {},
-                        max_items: None,
-                        depth: None,
-                        cursor: None,
-                        include_non_actionable: false,
-                    })
-                }
-            }
+            After::Ui if observe_audio => self.inspect_audio(),
+            After::Ui => self.ui_inspect(&Inspect {
+                subject: Subject::Current {},
+                max_items: None,
+                depth: None,
+                cursor: None,
+                include_non_actionable: false,
+            }),
             After::Screenshot => self.ui_screenshot(
                 &Screenshot {
                     surface: None,
@@ -647,7 +663,7 @@ impl LiveSession {
         }
         let limit = max_items.unwrap_or(128).min(128);
         let control_refs = self.refs.bind_controls(window.info.id, &binding.controls);
-        let controls = format_bound_controls(&binding.controls, control_refs, limit);
+        let controls = format_bound_controls(&self.refs, control_refs, limit);
         Ok(json!({
             "ref": token,
             "app_id": window.info.app_id,
@@ -704,11 +720,7 @@ impl LiveSession {
                 if snapshot.structural_revision != stored.structural_revision {
                     return Err(LiveError::Code(ErrorCode::StaleCapture));
                 }
-                let [x, y, w, h] = entry.bounds_px;
-                let center = [
-                    f64::from(x) + f64::from(w) / 2.0,
-                    f64::from(y) + f64::from(h) / 2.0,
-                ];
+                let center = mark_center_logical(&stored, entry.bounds_px);
                 let events = translate_input_events(&input.events, Some(center))?;
                 Ok((stored.window_id, events))
             }
@@ -883,6 +895,8 @@ impl LiveSession {
         self.refs.store_capture(StoredCapture {
             id: delivery.capture_id,
             window_id: delivery.window_id,
+            origin_logical: delivery.origin_logical,
+            scale_120: delivery.scale_120,
             width: delivery.width,
             height: delivery.height,
             frame_seq: delivery.frame_seq,
@@ -893,6 +907,27 @@ impl LiveSession {
         Ok(delivered)
     }
 
+    fn capture_geometry(&self, window_id: u64) -> ([f64; 2], u32) {
+        let Some(snapshot) = self.refs.last_snapshot() else {
+            return ([0.0, 0.0], 120);
+        };
+        let Some(window) = snapshot.windows.iter().find(|w| w.id == window_id) else {
+            return ([0.0, 0.0], 120);
+        };
+        let scale_120 = snapshot
+            .outputs
+            .iter()
+            .find(|o| o.id == window.output_id)
+            .map_or(120, |o| o.scale_120.max(1));
+        (
+            [
+                f64::from(window.bounds_logical[0]),
+                f64::from(window.bounds_logical[1]),
+            ],
+            scale_120,
+        )
+    }
+
     fn map_consent_err(&mut self, err: LiveConsentError) -> LiveError {
         if err == LiveConsentError::Revoked {
             self.revoke();
@@ -901,8 +936,9 @@ impl LiveSession {
     }
 
     fn map_client_err(&mut self, err: LiveClientError) -> LiveError {
-        if matches!(err, LiveClientError::Revoked(_)) {
+        if matches!(err, LiveClientError::Revoked(_)) || Instant::now() >= self.deadline {
             self.revoke();
+            return LiveError::Revoked;
         }
         LiveError::from_client(err)
     }
@@ -911,6 +947,8 @@ impl LiveSession {
 struct CaptureDelivery {
     capture_id: String,
     window_id: u64,
+    origin_logical: [f64; 2],
+    scale_120: u32,
     width: u32,
     height: u32,
     frame_seq: u64,
@@ -919,6 +957,26 @@ struct CaptureDelivery {
     marks: Vec<refs::StoredMark>,
     mode: Delivery,
     extra: Value,
+}
+
+fn generate_grant_token() -> Option<NonZeroU64> {
+    let mut bytes = [0u8; 8];
+    File::open("/dev/urandom")
+        .and_then(|mut urandom| urandom.read_exact(&mut bytes))
+        .ok()?;
+    let raw = u64::from_ne_bytes(bytes);
+    NonZeroU64::new(raw.max(1))
+}
+
+fn mark_center_logical(capture: &StoredCapture, bounds_px: [u32; 4]) -> [f64; 2] {
+    let [x, y, w, h] = bounds_px;
+    let cx_px = f64::from(x) + f64::from(w) / 2.0;
+    let cy_px = f64::from(y) + f64::from(h) / 2.0;
+    let factor = 120.0 / f64::from(capture.scale_120.max(1));
+    [
+        capture.origin_logical[0] + cx_px * factor,
+        capture.origin_logical[1] + cy_px * factor,
+    ]
 }
 
 fn unavailable_window_json(token: &str, app_id: &str, title: &str) -> Value {
@@ -932,21 +990,21 @@ fn unavailable_window_json(token: &str, app_id: &str, title: &str) -> Value {
     })
 }
 
-fn format_bound_controls(
-    controls: &[binding::BoundControl],
-    control_refs: Vec<String>,
-    limit: usize,
-) -> Vec<Value> {
-    controls
-        .iter()
-        .zip(control_refs)
+fn format_bound_controls(refs: &LiveRefs, control_refs: Vec<String>, limit: usize) -> Vec<Value> {
+    control_refs
+        .into_iter()
         .take(limit)
-        .map(|(control, cref)| {
-            json!({
+        .filter_map(|cref| {
+            let entry = refs.resolve_control(&cref)?;
+            let mut value = json!({
                 "ref": cref,
-                "role": control.role,
-                "bounds_logical": control.bounds_logical,
-            })
+                "role": entry.role,
+                "bounds_logical": entry.bounds_logical,
+            });
+            if let Some(name) = &entry.name {
+                value["name"] = json!(name);
+            }
+            Some(value)
         })
         .collect()
 }

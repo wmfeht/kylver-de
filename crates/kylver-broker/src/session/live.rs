@@ -259,38 +259,63 @@ impl Session {
     }
 
     fn execute_new_mutation(&mut self, ctx: MutationCtx<'_>) -> Reply {
+        if let Some(reply) = self.preflight_mutation_authority(&ctx) {
+            return reply;
+        }
+        if let Err(code) = self.history.reserve(&ctx.key) {
+            return Reply::failure(ctx.id, code, "mutation reservation failed");
+        }
+        let observe = (
+            mutation_observe_after(ctx.command),
+            mutation_observes_audio(ctx.command),
+        );
+        let request_id = ctx.key.request_id.to_owned();
+        let reply = if ctx.dry_run {
+            self.rehearse_mutation(&ctx, observe)
+        } else {
+            self.run_live_command(&ctx, observe)
+        };
+        if is_revoked_reply(&reply) || self.live.is_none() {
+            return revoked(reply.id);
+        }
+        let _ = self.history.finish(&request_id, reply.clone());
+        reply
+    }
+
+    fn preflight_mutation_authority(&mut self, ctx: &MutationCtx<'_>) -> Option<Reply> {
         if let Some(cap) = required_mutation_cap(ctx.command)
             && !self
                 .live
                 .as_ref()
                 .is_some_and(|live| live.has_capability(cap))
         {
-            let reply = denied(ctx.id, true);
+            let reply = denied(ctx.id.clone(), true);
             let _ = self.history.record_refusal(&ctx.key, reply.clone());
-            return reply;
+            return Some(reply);
         }
-        if let Err(code) = self.history.reserve(&ctx.key) {
-            return Reply::failure(ctx.id, code, "mutation reservation failed");
+        if let Command::Sequence(cmd) = ctx.command
+            && let Err(err) = self.live_mut().preflight_sequence(&cmd.operation)
+        {
+            let reply = self.handle_live_mutation_error(ctx.id.clone(), ctx.key.request_id, err);
+            if !is_revoked_reply(&reply) {
+                let _ = self.history.record_refusal(&ctx.key, reply.clone());
+            }
+            return Some(reply);
         }
-        let observe_after = mutation_observe_after(ctx.command);
-        let request_id = ctx.key.request_id.to_owned();
-        let reply = if ctx.dry_run {
-            let mut fields = base_mutation_fields(ctx.key.request_id, Status::Rehearsed, false);
-            fields.insert("would_act".into(), json!(ctx.key.op));
-            let mut reply = Reply::success(ctx.id, fields);
-            self.attach_live_observation(&mut reply, observe_after, ObservationPhase::Current);
-            reply
-        } else {
-            self.run_live_command(&ctx, observe_after)
-        };
-        if is_revoked_reply(&reply) {
-            return reply;
+        None
+    }
+
+    fn rehearse_mutation(&mut self, ctx: &MutationCtx<'_>, observe: (After, bool)) -> Reply {
+        let mut fields = base_mutation_fields(ctx.key.request_id, Status::Rehearsed, false);
+        fields.insert("would_act".into(), json!(ctx.key.op));
+        let mut reply = Reply::success(ctx.id.clone(), fields);
+        if !self.attach_live_observation(&mut reply, observe, ObservationPhase::Current) {
+            return revoked(reply.id);
         }
-        let _ = self.history.finish(&request_id, reply.clone());
         reply
     }
 
-    fn run_live_command(&mut self, ctx: &MutationCtx<'_>, observe_after: After) -> Reply {
+    fn run_live_command(&mut self, ctx: &MutationCtx<'_>, observe: (After, bool)) -> Reply {
         let id = ctx.id.clone();
         let req_id = ctx.key.request_id;
         let mut reply = match ctx.command {
@@ -314,8 +339,8 @@ impl Session {
             self.revoke_live(ErrorCode::Revoked);
             return reply;
         }
-        if reply.ok {
-            self.attach_live_observation(&mut reply, observe_after, ObservationPhase::After);
+        if reply.ok && !self.attach_live_observation(&mut reply, observe, ObservationPhase::After) {
+            return revoked(reply.id);
         }
         reply
     }
@@ -380,25 +405,27 @@ impl Session {
     fn attach_live_observation(
         &mut self,
         reply: &mut Reply,
-        after: After,
+        (after, observe_audio): (After, bool),
         phase: ObservationPhase,
-    ) {
+    ) -> bool {
         if after == After::None {
-            return;
+            return true;
         }
         let obs = self
             .live
             .as_mut()
             .expect("live")
-            .observe(after, &mut self.images)
+            .observe(after, observe_audio, &mut self.images)
             .map_err(|err| match err {
                 LiveError::Revoked => ErrorCode::Revoked,
                 LiveError::Code(c) | LiveError::Image(c, _) => c,
             });
         if obs == Err(ErrorCode::Revoked) {
             self.revoke_live(ErrorCode::Revoked);
+            return false;
         }
         mutations::attach_observation(reply, phase, obs);
+        true
     }
 
     fn finish_read(&mut self, id: Value, result: Result<Value, LiveError>) -> Reply {
@@ -450,6 +477,18 @@ fn mutation_observe_after(command: &Command) -> After {
         Command::UiAct(cmd) => cmd.observe_after,
         Command::Sequence(cmd) => cmd.observe_after,
         _ => After::None,
+    }
+}
+
+fn mutation_observes_audio(command: &Command) -> bool {
+    use kylver_protocol::automation::command::{Action, Step};
+    match command {
+        Command::UiAct(cmd) => cmd.operation.action == Action::SetMuted,
+        Command::Sequence(cmd) => matches!(
+            cmd.operation.steps.last(),
+            Some(Step::UiAct(act)) if act.action == Action::SetMuted
+        ),
+        _ => false,
     }
 }
 

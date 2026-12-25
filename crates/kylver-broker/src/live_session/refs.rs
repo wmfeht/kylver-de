@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
+
+const MAX_CAPTURES: usize = 16;
+const MAX_CAPTURE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 use kylver_protocol::ipc::broker::live::{LiveDesktopSnapshot, LiveOutputInfo, LiveWindowInfo};
 
@@ -36,6 +39,8 @@ pub struct StoredMark {
 pub struct StoredCapture {
     pub id: String,
     pub window_id: u64,
+    pub origin_logical: [f64; 2],
+    pub scale_120: u32,
     pub width: u32,
     pub height: u32,
     pub frame_seq: u64,
@@ -60,6 +65,8 @@ pub struct LiveRefs {
     current_default_device_id: Option<String>,
     controls: HashMap<String, BoundControlEntry>,
     captures: HashMap<String, StoredCapture>,
+    capture_order: VecDeque<String>,
+    capture_bytes: usize,
     last_snapshot: Option<LiveDesktopSnapshot>,
     last_atspi: Option<AtSpiSnapshot>,
 }
@@ -199,12 +206,29 @@ impl LiveRefs {
     }
 
     pub fn store_capture(&mut self, capture: StoredCapture) {
-        if self.captures.len() >= 16
-            && let Some(oldest) = self.captures.keys().next().cloned()
-        {
-            self.captures.remove(&oldest);
+        let incoming_bytes = capture.png.len();
+        if let Some(prev) = self.captures.remove(&capture.id) {
+            self.capture_bytes = self.capture_bytes.saturating_sub(prev.png.len());
+            self.capture_order.retain(|id| id != &capture.id);
         }
+        while self.needs_capture_eviction(incoming_bytes) {
+            if let Some(oldest) = self.capture_order.pop_front()
+                && let Some(removed) = self.captures.remove(&oldest)
+            {
+                self.capture_bytes = self.capture_bytes.saturating_sub(removed.png.len());
+            }
+        }
+        self.capture_bytes = self.capture_bytes.saturating_add(incoming_bytes);
+        self.capture_order.push_back(capture.id.clone());
         self.captures.insert(capture.id.clone(), capture);
+    }
+
+    fn needs_capture_eviction(&self, incoming_bytes: usize) -> bool {
+        if self.capture_order.is_empty() {
+            return false;
+        }
+        self.captures.len() >= MAX_CAPTURES
+            || self.capture_bytes.saturating_add(incoming_bytes) > MAX_CAPTURE_CACHE_BYTES
     }
 
     pub fn get_capture(&self, id: &str) -> Option<&StoredCapture> {

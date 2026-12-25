@@ -17,12 +17,42 @@ pub struct AnnotateOutcome {
     pub marks: Vec<StoredMark>,
 }
 
+const MAX_PNG_DIM: u32 = 8192;
+const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
+
+fn valid_png_dimensions(width: u32, height: u32) -> bool {
+    let within_width = width > 0 && width <= MAX_PNG_DIM;
+    let within_height = height > 0 && height <= MAX_PNG_DIM;
+    within_width && within_height
+}
+
 pub fn decode_png(bytes: &[u8]) -> Result<RgbaFrame, ErrorCode> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let mut reader = decoder.read_info().map_err(|_| ErrorCode::Internal)?;
+    let limits = png::Limits {
+        bytes: MAX_DECODED_BYTES,
+    };
+    let decoder = png::Decoder::new_with_limits(std::io::Cursor::new(bytes), limits);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|_| ErrorCode::InvalidArgument)?;
     let info = reader.info();
     let (width, height) = (info.width, info.height);
-    let mut buf = vec![0u8; reader.output_buffer_size().ok_or(ErrorCode::Internal)?];
+    if !valid_png_dimensions(width, height) {
+        return Err(ErrorCode::ImageTooLarge);
+    }
+    let rgba_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(ErrorCode::ImageTooLarge)?;
+    if rgba_bytes > MAX_DECODED_BYTES {
+        return Err(ErrorCode::ImageTooLarge);
+    }
+    let out_size = reader
+        .output_buffer_size()
+        .ok_or(ErrorCode::ImageTooLarge)?;
+    if out_size > MAX_DECODED_BYTES {
+        return Err(ErrorCode::ImageTooLarge);
+    }
+    let mut buf = vec![0u8; out_size];
     let frame_info = reader
         .next_frame(&mut buf)
         .map_err(|_| ErrorCode::Internal)?;
