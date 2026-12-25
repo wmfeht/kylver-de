@@ -18,6 +18,8 @@ use serde_json::json;
 
 #[path = "headless_settings_ui/app_sync.rs"]
 mod app_sync;
+#[path = "headless_settings_ui/app_sync_pause.rs"]
+mod app_sync_pause;
 #[path = "headless_settings_ui/appearance.rs"]
 mod appearance;
 #[path = "headless_settings_ui/bar.rs"]

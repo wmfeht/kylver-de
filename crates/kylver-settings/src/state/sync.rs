@@ -2,6 +2,11 @@
 
 use std::path::Path;
 
+mod pause;
+
+use pause::format_sync_summary;
+pub use pause::{SyncPauseScope, SyncWriteConfirm, target_has_conflict};
+
 use kylver_luau::ManifestSource;
 use kylver_protocol::ipc::{SyncRevertMode, SyncTargetMode, SyncTargetState, SyncToneOverride};
 use kylver_services::EditorTarget;
@@ -35,11 +40,27 @@ impl SettingsState {
         {
             self.selected_sync_target = None;
         }
+        self.prune_stale_sync_write_confirm();
+    }
+
+    fn prune_stale_sync_write_confirm(&mut self) {
+        let still_valid = self.sync_write_confirm.as_ref().is_some_and(|confirm| {
+            self.sync_targets
+                .iter()
+                .find(|t| t.id == confirm.target_id)
+                .is_some_and(|target| confirm.matches(self.sync_enabled, target))
+        });
+        if !still_valid {
+            self.sync_write_confirm = None;
+        }
     }
 
     /// Selects sync target `id` to inspect its mode, tone override, actions, and schema settings.
     pub fn select_sync_target(&mut self, id: &str) {
         self.collapsed_sync_search = None;
+        if self.selected_sync_target.as_deref() != Some(id) {
+            self.sync_write_confirm = None;
+        }
         self.selected_sync_target = Some(id.to_owned());
     }
 
@@ -74,6 +95,7 @@ impl SettingsState {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
         }
+        self.sync_write_confirm = None;
         self.finish_sync_change(self.host.sync_set_enabled(enabled), || {
             Some(if enabled {
                 "External app sync enabled".to_owned()
@@ -144,6 +166,13 @@ impl SettingsState {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
         }
+        if self
+            .sync_write_confirm
+            .as_ref()
+            .is_some_and(|c| c.target_id == id)
+        {
+            self.sync_write_confirm = None;
+        }
         let suffix = self.sync_pending_suffix(self.sync_target_will_be_active(id, mode));
         self.finish_sync_change(self.host.sync_set_target_mode(id, mode), || {
             Some(format!("Set `{id}` mode to {}{suffix}", mode.as_str()))
@@ -206,43 +235,57 @@ impl SettingsState {
         self.refresh_sync();
     }
 
+    pub fn request_sync_write(&mut self, id: &str, force: bool) {
+        let Some(target) = self.sync_targets.iter().find(|t| t.id == id) else {
+            self.record_sync_err(format!("Unknown sync target `{id}`"));
+            return;
+        };
+        self.sync_write_confirm = Some(SyncWriteConfirm::for_target(
+            self.sync_enabled,
+            target,
+            self.sync_preview.as_ref(),
+            force,
+        ));
+    }
+
+    pub fn cancel_sync_write(&mut self) {
+        self.sync_write_confirm = None;
+    }
+
+    pub fn confirm_sync_write(&mut self) {
+        let Some(confirm) = self.sync_write_confirm.take() else {
+            return;
+        };
+        self.execute_sync_run(Some(confirm.target_id), confirm.force, confirm.pause_scope);
+    }
+
     /// Executes external app sync immediately for all active targets (`target = None`) or a single
     /// target (`target = Some(id)`), optionally force-overwriting conflicting files.
     pub fn run_sync_now(&mut self, target: Option<String>, force: bool) {
+        let pause_scope = target.as_deref().and_then(|id| {
+            self.sync_targets
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| SyncPauseScope::classify(self.sync_enabled, t))
+        });
+        self.execute_sync_run(target, force, pause_scope);
+    }
+
+    fn execute_sync_run(
+        &mut self,
+        target: Option<String>,
+        force: bool,
+        pause_scope: Option<SyncPauseScope>,
+    ) {
+        self.sync_write_confirm = None;
+        let target_name = target
+            .as_deref()
+            .and_then(|id| self.sync_targets.iter().find(|t| t.id == id))
+            .map(|t| t.name.clone());
         match self.host.sync_run(target.as_deref(), force) {
             Ok(report) => {
-                let total = report.targets.len();
-                let written: usize = report.targets.iter().map(|t| t.files_written).sum();
-                let reloads: usize = report.targets.iter().map(|t| t.reloads_fired).sum();
-                let conflicts = report
-                    .targets
-                    .iter()
-                    .filter(|t| t.status == SyncTargetState::Conflict)
-                    .count();
-                let errors = report
-                    .targets
-                    .iter()
-                    .filter(|t| t.status == SyncTargetState::Error)
-                    .count();
-                let summary = if errors > 0 {
-                    format!(
-                        "Sync completed with {errors} error(s) across {total} target(s) ({written} file(s) written)"
-                    )
-                } else if conflicts > 0 {
-                    format!(
-                        "Sync paused on {conflicts} conflict(s) — review Preview Diff or use Force Overwrite"
-                    )
-                } else if total == 0 {
-                    "No active sync targets to update".to_owned()
-                } else if force {
-                    format!(
-                        "Force-synced {total} target(s) ({written} file(s) written, {reloads} reload(s))"
-                    )
-                } else {
-                    format!(
-                        "Synced {total} target(s) ({written} file(s) written, {reloads} reload(s))"
-                    )
-                };
+                let summary =
+                    format_sync_summary(&report, force, pause_scope, target_name.as_deref());
                 self.record_sync_ok(Some(summary));
             }
             Err(err) => self.record_sync_err(err),

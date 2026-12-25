@@ -73,18 +73,26 @@ impl SettingsState {
             self.open_choice = None;
             return;
         }
-        if self.sync_preview_modal_open {
-            self.close_sync_preview();
-            return;
-        }
-        if self.sync_revert_conflict.is_some() {
-            self.cancel_revert_conflict();
-            return;
-        }
-        if self.dismiss_reset_confirmation() {
+        if self.dismiss_sync_prompt() || self.dismiss_reset_confirmation() {
             return;
         }
         self.dismiss_inline_form_or_close(tx);
+    }
+
+    fn dismiss_sync_prompt(&mut self) -> bool {
+        if self.sync_preview_modal_open {
+            self.close_sync_preview();
+            return true;
+        }
+        if self.sync_revert_conflict.is_some() {
+            self.cancel_revert_conflict();
+            return true;
+        }
+        if self.sync_write_confirm.is_some() {
+            self.cancel_sync_write();
+            return true;
+        }
+        false
     }
 
     fn dismiss_reset_confirmation(&mut self) -> bool {

@@ -2,15 +2,16 @@
 
 use super::{category_matches, sync_editor_target, tone_label};
 use crate::controls::{
-    OwnedSegmentChoice, PickHandler, RowSpec, action_button, group_card, mono_font, option_row,
-    row_desc_font, row_title_font, segmented_toggles_owned,
+    BadgeTone, OwnedSegmentChoice, PickHandler, RowSpec, action_button, badge_pill,
+    danger_action_button, group_card, mono_font, option_row, row_desc_font, row_title_font,
+    segmented_toggles_owned,
 };
 use crate::schema_form::{SchemaFormTarget, build_schema_rows, field_matches_query};
 use crate::search::SearchQuery;
-use crate::state::SettingsState;
+use crate::state::{SettingsState, SyncPauseScope, SyncWriteConfirm, target_has_conflict};
 use kylver_kit::{IconName, KylverLook};
 use kylver_luau::SettingFieldSchema;
-use kylver_protocol::ipc::{SyncTargetMode, SyncTargetState, SyncToneOverride};
+use kylver_protocol::ipc::{SyncTargetMode, SyncToneOverride};
 use kylver_services::SyncPluginDescriptor;
 use rune::{El, Tx, col, row, text};
 use std::rc::Rc;
@@ -23,8 +24,12 @@ pub(super) fn card(
 ) -> Option<El> {
     let look = &state.look;
     let mut rows: Vec<Option<El>> = Vec::new();
-    let has_conflict =
-        target.status == SyncTargetState::Conflict || !target.conflict_paths.is_empty();
+    let has_conflict = target_has_conflict(target);
+    let pause_scope = SyncPauseScope::classify(state.sync_enabled, target);
+    let pending_write = state
+        .sync_write_confirm
+        .as_ref()
+        .filter(|c| c.target_id == target.id);
 
     if !target.conflict_paths.is_empty() {
         rows.push(Some(issue_banner(look, target, Issue::Conflict)));
@@ -41,7 +46,13 @@ pub(super) fn card(
     }
     rows.push(Some(mode_row(look, target)));
     rows.push(Some(tone_row(look, target)));
-    rows.push(Some(target_actions(look, target, has_conflict)));
+    let actions_ctx = TargetActionsContext {
+        target,
+        has_conflict,
+        pause_scope,
+        pending_write,
+    };
+    rows.push(Some(target_actions(look, actions_ctx)));
     rows.extend(schema_rows(state, target, query, menu_layer));
     group_card(look, rows)
 }
@@ -272,10 +283,169 @@ fn tone_row(look: &KylverLook, target: &SyncPluginDescriptor) -> El {
     )
 }
 
-fn sync_actions(look: &KylverLook, target: &SyncPluginDescriptor, has_conflict: bool) -> El {
+fn pause_notice(look: &KylverLook, target_id: &str, scope: SyncPauseScope) -> El {
+    let c = &look.kit.c;
+    let mut badges = row().gap(6.0).flex_wrap().items_center();
+    for label in scope.badges() {
+        let tone = if *label == "Not detected" {
+            BadgeTone::Muted
+        } else {
+            BadgeTone::Warning
+        };
+        badges = badges.child(badge_pill(look, *label, tone));
+    }
+    col()
+        .key(format!("app-sync-pause-notice-{target_id}"))
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(6.0)
+        .radius(look.round(8.0))
+        .fill(c.warning.bg)
+        .border(1.0, c.warning.border)
+        .child(badges)
+        .child(
+            text(scope.notice())
+                .font(row_desc_font(look))
+                .color(c.warning.fg)
+                .wrap(),
+        )
+}
+
+fn write_confirm_copy(confirm: &SyncWriteConfirm) -> (String, String, &'static str) {
+    let name = &confirm.target_name;
+    let title = match (confirm.force, confirm.pause_scope) {
+        (true, Some(_)) => format!("Overwrite manual edits for {name} once?"),
+        (true, None) => format!("Overwrite manual edits for {name}?"),
+        (false, Some(_)) => format!("Sync {name} once?"),
+        (false, None) => format!("Sync {name}?"),
+    };
+    let mut parts = Vec::new();
+    if let Some(scope) = confirm.pause_scope {
+        parts.push(format!(
+            "After this one-time write, {}.",
+            scope.remains_note()
+        ));
+    }
+    if confirm.force {
+        parts.push("Manual edits in the file(s) below will be overwritten.".to_owned());
+    } else if confirm.has_conflict {
+        parts.push("Conflicting files with manual edits will be skipped.".to_owned());
+    }
+    let button_label = match (confirm.force, confirm.pause_scope) {
+        (true, Some(_)) => "Overwrite Once",
+        (true, None) => "Overwrite",
+        (false, _) => "Sync Once",
+    };
+    (title, parts.join(" "), button_label)
+}
+
+fn write_scope_text(confirm: &SyncWriteConfirm) -> String {
+    if !confirm.affected_paths.is_empty() {
+        return confirm.affected_paths.join("\n");
+    }
+    if confirm.owned_file_count > 0 {
+        format!(
+            "{} managed file(s) for {} — run Preview Diff to inspect exact paths",
+            confirm.owned_file_count, confirm.target_id
+        )
+    } else {
+        format!(
+            "Planned files for {} (no tracked files yet — run Preview Diff to inspect exact paths)",
+            confirm.target_id
+        )
+    }
+}
+
+fn write_confirm_banner(look: &KylverLook, confirm: &SyncWriteConfirm) -> El {
+    let c = &look.kit.c;
+    let colors = if confirm.force { &c.danger } else { &c.warning };
+    let (title, body, confirm_label) = write_confirm_copy(confirm);
+    let scope = write_scope_text(confirm);
+    let confirm_key = format!("app-sync-write-confirm-btn-{}", confirm.target_id);
+    let cancel_key = format!("app-sync-write-cancel-{}", confirm.target_id);
+
+    let confirm_btn = if confirm.force {
+        danger_action_button(
+            look,
+            confirm_key,
+            confirm_label,
+            Some(IconName::Warning),
+            false,
+            |s, _| s.confirm_sync_write(),
+        )
+    } else {
+        action_button(
+            look,
+            confirm_key,
+            confirm_label,
+            Some(IconName::Refresh),
+            true,
+            false,
+            |s, _| s.confirm_sync_write(),
+        )
+    };
+
+    col()
+        .key(format!("app-sync-write-confirm-{}", confirm.target_id))
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(look.round(8.0))
+        .fill(colors.bg)
+        .border(1.0, colors.border)
+        .child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(look.icon_el(IconName::Warning, 14.0, colors.fg))
+                .child(
+                    text(title)
+                        .font(row_title_font(look))
+                        .color(colors.fg)
+                        .wrap(),
+                ),
+        )
+        .child(text(body).font(row_desc_font(look)).color(colors.fg).wrap())
+        .child(text(scope).font(mono_font(look)).color(colors.fg).wrap())
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(8.0)
+                .items_center()
+                .child(confirm_btn)
+                .child(action_button(
+                    look,
+                    cancel_key,
+                    "Cancel",
+                    Some(IconName::Close),
+                    false,
+                    false,
+                    |s, _| s.cancel_sync_write(),
+                )),
+        )
+}
+
+fn sync_actions(
+    look: &KylverLook,
+    target: &SyncPluginDescriptor,
+    has_conflict: bool,
+    pause_scope: Option<SyncPauseScope>,
+) -> El {
     let preview_id = target.id.clone();
     let sync_id = target.id.clone();
     let force_id = target.id.clone();
+    let is_paused = pause_scope.is_some();
+    let run_label = if is_paused { "Sync Once" } else { "Sync Now" };
+    let force_label = if is_paused {
+        "Overwrite Once"
+    } else {
+        "Force Overwrite"
+    };
 
     let mut action_strip = row()
         .w_full()
@@ -294,34 +464,67 @@ fn sync_actions(look: &KylverLook, target: &SyncPluginDescriptor, has_conflict: 
         .child(action_button(
             look,
             format!("app-sync-run-{}", target.id),
-            "Sync Now",
+            run_label,
             Some(IconName::Refresh),
-            true,
+            !is_paused,
             false,
-            move |s, _| s.run_sync_now(Some(sync_id.clone()), false),
+            move |s, _| {
+                if is_paused {
+                    s.request_sync_write(&sync_id, false);
+                } else {
+                    s.run_sync_now(Some(sync_id.clone()), false);
+                }
+            },
         ));
 
     if has_conflict {
         action_strip = action_strip.child(action_button(
             look,
             format!("app-sync-force-{}", target.id),
-            "Force Overwrite",
+            force_label,
             Some(IconName::Warning),
             false,
             false,
-            move |s, _| s.run_sync_now(Some(force_id.clone()), true),
+            move |s, _| s.request_sync_write(&force_id, true),
         ));
     }
 
     action_strip
 }
 
-fn target_actions(look: &KylverLook, target: &SyncPluginDescriptor, has_conflict: bool) -> El {
+struct TargetActionsContext<'a> {
+    target: &'a SyncPluginDescriptor,
+    has_conflict: bool,
+    pause_scope: Option<SyncPauseScope>,
+    pending_write: Option<&'a SyncWriteConfirm>,
+}
+
+fn target_actions_header(look: &KylverLook, target: &SyncPluginDescriptor) -> El {
     let c = &look.kit.c;
+    let files_meta = format!(
+        "{} managed file(s) \u{00B7} v{} \u{00B7} {}",
+        target.owned_file_count, target.version, target.id
+    );
+    col()
+        .gap(2.0)
+        .child(
+            text("Target actions")
+                .font(row_title_font(look))
+                .color(c.text_base),
+        )
+        .child(
+            text(files_meta)
+                .font(row_desc_font(look))
+                .color(c.text_muted),
+        )
+}
+
+fn target_actions(look: &KylverLook, ctx: TargetActionsContext<'_>) -> El {
+    let target = ctx.target;
     let revert_id = target.id.clone();
     let reset_id = target.id.clone();
     let customize_id = target.id.clone();
-    let action_strip = sync_actions(look, target, has_conflict)
+    let action_strip = sync_actions(look, target, ctx.has_conflict, ctx.pause_scope)
         .child(action_button(
             look,
             format!("app-sync-revert-{}", target.id),
@@ -350,32 +553,22 @@ fn target_actions(look: &KylverLook, target: &SyncPluginDescriptor, has_conflict
             move |s, _| s.customize_sync_reducer(&customize_id),
         ));
 
-    let files_meta = format!(
-        "{} managed file(s) \u{00B7} v{} \u{00B7} {}",
-        target.owned_file_count, target.version, target.id
-    );
-    col()
+    let mut section = col()
         .key(format!("app-sync-actions-{}", target.id))
         .w_full()
         .min_w(0.0)
         .px(18.0)
         .py(15.0)
         .gap(10.0)
-        .child(
-            col()
-                .gap(2.0)
-                .child(
-                    text("Target actions")
-                        .font(row_title_font(look))
-                        .color(c.text_base),
-                )
-                .child(
-                    text(files_meta)
-                        .font(row_desc_font(look))
-                        .color(c.text_muted),
-                ),
-        )
-        .child(action_strip)
+        .child(target_actions_header(look, target));
+    if let Some(scope) = ctx.pause_scope {
+        section = section.child(pause_notice(look, &target.id, scope));
+    }
+    section = section.child(action_strip);
+    if let Some(confirm) = ctx.pending_write {
+        section = section.child(write_confirm_banner(look, confirm));
+    }
+    section
 }
 
 fn schema_rows(

@@ -243,3 +243,81 @@ fn revert_deletes_created_files_strips_managed_blocks_restores_backups_and_clear
     let ledger = SyncLedger::load_from_path(&fx.ledger_path).expect("load ledger");
     assert!(ledger.targets.is_empty());
 }
+
+#[test]
+fn explicit_one_time_run_and_preview_preserve_global_pause_and_target_disable() {
+    let fx = TestFixture::new();
+    fx.write_plugin(&KITTY);
+    let kitty_dir = fx.xdg.config_home().expect("cfg").join("kitty");
+    fs::create_dir_all(&kitty_dir).expect("mkdir kitty");
+    let theme_file = kitty_dir.join("kylver-theme.conf");
+
+    let reloader = Arc::new(MockReloadRunner::new());
+    let svc = fx.build_service(
+        MockDetectEnv::default().with_binary("kitty"),
+        Arc::clone(&reloader),
+    );
+    let inputs = SyncRuntimeInputs::default();
+
+    svc.run(None, false, &inputs).expect("initial sync");
+    let manual = "# manual edit\n";
+    fs::write(&theme_file, manual).expect("manual edit");
+
+    svc.set_enabled(false).expect("pause global sync");
+    assert!(
+        svc.run(None, false, &inputs)
+            .expect("global run paused")
+            .targets
+            .is_empty()
+    );
+    let preview = svc
+        .preview(Some("kylver.kitty"), &inputs)
+        .expect("preview while paused");
+    assert_eq!(preview.targets.len(), 1);
+    assert_eq!(fs::read_to_string(&theme_file).expect("read"), manual);
+
+    let conflict = svc
+        .run(Some("kylver.kitty"), false, &inputs)
+        .expect("non-force paused run");
+    assert_eq!(conflict.targets[0].status, SyncTargetState::Conflict);
+    assert_eq!(fs::read_to_string(&theme_file).expect("read"), manual);
+    assert!(!svc.status_snapshot().enabled);
+
+    let forced = svc
+        .run(Some("kylver.kitty"), true, &inputs)
+        .expect("force paused run");
+    assert_eq!(forced.targets[0].status, SyncTargetState::Ok);
+    assert!(!svc.status_snapshot().enabled);
+
+    svc.set_enabled(true).expect("resume global sync");
+    svc.set_target_mode("kylver.kitty", SyncTargetMode::Disabled)
+        .expect("disable target");
+    fs::write(&theme_file, manual).expect("manual edit again");
+
+    assert!(
+        svc.run(None, false, &inputs)
+            .expect("global run skips disabled")
+            .targets
+            .is_empty()
+    );
+    let preview_disabled = svc
+        .preview(Some("kylver.kitty"), &inputs)
+        .expect("preview disabled target");
+    assert_eq!(preview_disabled.targets.len(), 1);
+    assert!(!preview_disabled.targets[0].active);
+    assert_eq!(fs::read_to_string(&theme_file).expect("read"), manual);
+
+    let forced_disabled = svc
+        .run(Some("kylver.kitty"), true, &inputs)
+        .expect("force disabled target");
+    assert_eq!(forced_disabled.targets[0].status, SyncTargetState::Ok);
+    let snap = svc.status_snapshot();
+    let kitty = snap
+        .targets
+        .iter()
+        .find(|t| t.id == "kylver.kitty")
+        .expect("kitty status");
+    assert_eq!(kitty.mode, SyncTargetMode::Disabled);
+    assert!(!kitty.active);
+    assert_eq!(kitty.status, SyncTargetState::Disabled);
+}

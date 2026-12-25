@@ -12,10 +12,10 @@ use rune::{Color, El, ScrollSpec, col, row, text};
 
 const DIFF_PREVIEW_LINE_LIMIT: usize = 120;
 
-fn panel_header(look: &KylverLook, report: &SyncPreviewReport) -> El {
+fn panel_header(look: &KylverLook, report: &SyncPreviewReport, sync_enabled: bool) -> El {
     let c = &look.kit.c;
 
-    row()
+    let mut header = row()
         .w_full()
         .px(18.0)
         .py(12.0)
@@ -28,7 +28,11 @@ fn panel_header(look: &KylverLook, report: &SyncPreviewReport) -> El {
                 .font(row_title_font(look))
                 .color(c.text_base)
                 .grow(1.0),
-        )
+        );
+    if !sync_enabled {
+        header = header.child(badge_pill(look, "Global sync paused", BadgeTone::Warning));
+    }
+    header
         .child(badge_pill(
             look,
             format!("Global tone: {}", tone_label(report.global_tone)),
@@ -47,14 +51,15 @@ fn panel_header(look: &KylverLook, report: &SyncPreviewReport) -> El {
 
 pub(super) fn panel(state: &SettingsState, look: &KylverLook, report: &SyncPreviewReport) -> El {
     let c = &look.kit.c;
-    let header = panel_header(look, report);
+    let header = panel_header(look, report, state.sync_enabled);
     let mut body = col().w_full().min_w(0.0).px(18.0).py(14.0).gap(14.0);
     if report.targets.is_empty() {
-        body = body.child(
-            text("No active targets produced changes for this preview.")
-                .font(row_desc_font(look))
-                .color(c.text_muted),
-        );
+        let empty = if state.sync_enabled {
+            "No active targets produced changes for this preview."
+        } else {
+            "External app sync is paused — preview a specific target to inspect its diffs without writing."
+        };
+        body = body.child(text(empty).font(row_desc_font(look)).color(c.text_muted));
     } else {
         for target_preview in &report.targets {
             body = body.child(preview_target_block(state, look, target_preview));
@@ -92,8 +97,17 @@ pub(super) fn panel(state: &SettingsState, look: &KylverLook, report: &SyncPrevi
         .child(scroller)
 }
 
-fn target_header(look: &KylverLook, preview: &SyncTargetPreview) -> El {
+fn target_header(look: &KylverLook, preview: &SyncTargetPreview, sync_enabled: bool) -> El {
     let c = &look.kit.c;
+    let (status_label, status_tone) = if !preview.active && !preview.detected {
+        ("Not detected", BadgeTone::Muted)
+    } else if !preview.active {
+        ("Target disabled", BadgeTone::Warning)
+    } else if sync_enabled {
+        ("Active", BadgeTone::Success)
+    } else {
+        ("Target active", BadgeTone::Muted)
+    };
     row()
         .w_full()
         .gap(8.0)
@@ -108,15 +122,7 @@ fn target_header(look: &KylverLook, preview: &SyncTargetPreview) -> El {
             format!("Tone: {}", tone_label(preview.effective_tone)),
             BadgeTone::Muted,
         ))
-        .child(badge_pill(
-            look,
-            if preview.active { "Active" } else { "Inactive" },
-            if preview.active {
-                BadgeTone::Success
-            } else {
-                BadgeTone::Muted
-            },
-        ))
+        .child(badge_pill(look, status_label, status_tone))
 }
 
 #[derive(Clone, Copy)]
@@ -143,7 +149,7 @@ fn preview_target_block(
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .child(target_header(look, preview));
+        .child(target_header(look, preview, state.sync_enabled));
     if let Some(err) = &preview.error {
         block = block.child(
             col()

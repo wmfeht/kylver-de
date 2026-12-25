@@ -321,8 +321,11 @@ impl Sections<'_> {
                 .copied()
                 .filter(|target| target.category == category)
                 .map(|target| {
-                    let open = expanded == Some(target.id.as_str());
-                    Some(sync_target_row(self.look, target, open, || {
+                    let flags = TargetRowFlags {
+                        sync_enabled: state.sync_enabled,
+                        open: expanded == Some(target.id.as_str()),
+                    };
+                    Some(sync_target_row(self.look, target, flags, || {
                         settings(target)
                     }))
                 })
@@ -460,16 +463,30 @@ fn sync_summary_row(state: &SettingsState, look: &KylverLook) -> El {
     let (active_count, not_detected_count, conflict_count) =
         summarize_sync_targets(&state.sync_targets);
 
-    let summary = format!(
-        "{active_count} active \u{00B7} {not_detected_count} not detected \u{00B7} {conflict_count} conflicts"
-    );
+    let summary = if state.sync_enabled {
+        format!(
+            "{active_count} active \u{00B7} {not_detected_count} not detected \u{00B7} {conflict_count} conflicts"
+        )
+    } else {
+        format!(
+            "Global sync paused \u{00B7} {active_count} active \u{00B7} {not_detected_count} not detected \u{00B7} {conflict_count} conflicts"
+        )
+    };
 
-    let controls = row()
+    let mut controls = row()
         .gaps(6.0, 8.0)
         .flex_wrap()
         .min_w(0.0)
         .max_w_full()
-        .items_center()
+        .items_center();
+
+    if !state.sync_enabled {
+        controls = controls.child(
+            badge_pill(look, "Paused", BadgeTone::Warning).key("app-sync-global-paused-badge"),
+        );
+    }
+
+    let controls = controls
         .child(action_button(
             look,
             "app-sync-run-all".to_owned(),
@@ -551,7 +568,13 @@ fn tone_swatch_strip(look: &KylverLook, tokens: &SemanticTokens, tone: ThemeTone
     strip
 }
 
-fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, is_selected: bool) -> El {
+#[derive(Clone, Copy)]
+struct TargetRowFlags {
+    sync_enabled: bool,
+    open: bool,
+}
+
+fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, flags: TargetRowFlags) -> El {
     let c = &look.kit.c;
     let (source_label, source_tone) = match target.source {
         ManifestSource::Bundled => ("Bundled", BadgeTone::Muted),
@@ -567,7 +590,7 @@ fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, is_selected: 
             text(target.name.clone())
                 .truncate()
                 .font(row_title_font(look))
-                .color(if is_selected {
+                .color(if flags.open {
                     c.text_accent
                 } else {
                     c.text_base
@@ -576,6 +599,9 @@ fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, is_selected: 
         .child(badge_pill(look, source_label, source_tone))
         .child(badge_pill(look, status_label, status_tone));
 
+    if !flags.sync_enabled {
+        header = header.child(badge_pill(look, "Sync paused", BadgeTone::Warning));
+    }
     if target.detected {
         header = header.child(badge_pill(look, "Detected", BadgeTone::Accent));
     }
@@ -593,17 +619,17 @@ fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, is_selected: 
 fn sync_target_row(
     look: &KylverLook,
     target: &SyncPluginDescriptor,
-    open: bool,
+    flags: TargetRowFlags,
     settings: impl FnOnce() -> Option<El>,
 ) -> El {
     let (trigger, drawer) = PluginRow {
         target: SchemaFormTarget::SyncTarget(target.id.clone()),
         name: &target.name,
         description: &target.description,
-        expanded: open,
+        expanded: flags.open,
     }
-    .parts(look, target_header(look, target, open), settings);
-    PluginRow::container(look, open)
+    .parts(look, target_header(look, target, flags), settings);
+    PluginRow::container(look, flags.open)
         .key(format!("app-sync-target-{}", target.id))
         .child(trigger.w_full())
         .children(drawer)
