@@ -80,13 +80,13 @@ end
 
 local function audio_label(mode: string): string
 	if mode == "system" then
-		return "System"
+		return "System audio"
 	elseif mode == "mic" then
-		return "Mic"
+		return "Microphone"
 	elseif mode == "both" then
-		return "Sys + Mic"
+		return "System + Microphone"
 	end
-	return "No Audio"
+	return "No audio"
 end
 
 local function next_audio_mode(mode: string): string
@@ -498,10 +498,9 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 			then string.format("%d×%d", state.region[3], state.region[4])
 			else "Full Screen"
 		local meta = string.format(
-			"%s · %d FPS · %s · %s",
+			"%s · %d FPS · %s",
 			dim_str,
 			state.fps,
-			audio_label(state.audio),
 			if state.encoder ~= "" then state.encoder else "H.264"
 		)
 		local hero_inner_w = row_w - 24
@@ -524,6 +523,13 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 							font_size = 13,
 							font_weight = "semibold",
 							font_family = "mono",
+							color = "text.strong",
+						}),
+						ui.spacer(),
+						ui.text(audio_label(state.audio), {
+							key = "capture_active_audio",
+							font_size = 11,
+							font_weight = "medium",
 							color = "text.strong",
 						}),
 					}),
@@ -611,42 +617,56 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 			}),
 			ui.button({
 				key = "capture_btn_record_screen",
-				label = if state.recording then "Stop Rec" else "Record Screen",
-				variant = if state.recording then "danger" else "default",
+				label = "Record Screen",
+				variant = "default",
 				width = half_w_right,
 				height = 30,
 				justify = "center",
-				tooltip = "Start or stop full-screen recording (Mod+Shift+R)",
-				on_press = "toggle_record_screen",
+				disabled = state.recording,
+				tooltip = if state.recording
+					then "Stop recording to start a new screen recording"
+					else "Start full-screen recording (Mod+Shift+R)",
+				on_press = if state.recording then nil else "toggle_record_screen",
 			}),
 		})
 	)
 
-	-- Recording options row (Audio & FPS)
+	table.insert(children, ui.separator({ width = row_w }))
 	table.insert(
 		children,
-		ui.row({
-			key = "capture_opts_row",
+		ui.col({
+			key = "capture_next_recording_group",
 			width = row_w,
 			gap = 8,
 		}, {
-			ui.button({
-				key = "capture_opt_audio",
-				label = "Audio: " .. audio_label(state.quick_audio),
-				variant = "pill",
-				width = half_w,
-				height = 26,
-				tooltip = "Cycle recording audio source (Off / System / Mic / Sys+Mic)",
-				on_press = "cycle_quick_audio",
+			ui.section_header({
+				key = "capture_next_recording_header",
+				width = row_w,
+				title = "Next recording",
 			}),
-			ui.button({
-				key = "capture_opt_fps",
-				label = string.format("%d FPS", state.quick_fps),
-				variant = "pill",
-				width = half_w_right,
-				height = 26,
-				tooltip = "Toggle quick-recording frame rate between 60 FPS and 30 FPS",
-				on_press = "toggle_quick_fps",
+			ui.row({
+				key = "capture_opts_row",
+				width = row_w,
+				gap = 8,
+			}, {
+				ui.button({
+					key = "capture_opt_audio",
+					label = "Audio: " .. audio_label(state.quick_audio),
+					variant = "pill",
+					flex = 1,
+					min_width = 0,
+					height = 26,
+					tooltip = "Cycle audio source for the next recording (No audio / System audio / Microphone / System + Microphone)",
+					on_press = "cycle_quick_audio",
+				}),
+				ui.button({
+					key = "capture_opt_fps",
+					label = string.format("%d FPS", state.quick_fps),
+					variant = "pill",
+					height = 26,
+					tooltip = "Toggle frame rate for the next recording between 60 FPS and 30 FPS",
+					on_press = "toggle_quick_fps",
+				}),
 			}),
 		})
 	)
