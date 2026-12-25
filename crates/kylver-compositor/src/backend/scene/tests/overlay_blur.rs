@@ -332,6 +332,161 @@ fn full_output_overlays_with_custom_blur_rect_blur_only_card_with_radius_and_sha
     }
 }
 
+fn sync_and_submit_shell_frame(state: &mut KylverState, panel_host: &mut MemfdPanelHost) {
+    let mut encoder = panel_host
+        .context()
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let mut deferred = Vec::new();
+    super::panels::sync_shell_panel_records(state, panel_host, &mut encoder, &mut deferred)
+        .expect("sync initial frame");
+    panel_host.context().queue().submit([encoder.finish()]);
+    state.shell.flush_frame_dones();
+}
+
+fn default_panel_filter(
+    state: &KylverState,
+    output_size: (u32, u32),
+) -> super::panels::PanelOutputFilter<'_> {
+    let output_id = state.core.focused_output();
+    super::panels::PanelOutputFilter {
+        output_id,
+        core_output: state.core.output(output_id),
+        multi_output: false,
+        has_fullscreen: false,
+        exclude_capture_ui: false,
+        isolating_window: false,
+        logical_output_size: output_size,
+    }
+}
+
+fn attach_and_commit_luau_panel(
+    panel: &KylverShellPanelV1,
+    ring: &kylver_protocol::shm_ring::ShmRingWriter,
+    seq: u32,
+) {
+    if seq == 1 {
+        panel.attach_ring(ring.as_fd(), ring.byte_size_u32());
+        panel.set_blur_rect(900, 38, 360, 280, 12);
+    }
+    panel.commit_frame(
+        seq % 2,
+        seq,
+        0,
+        0,
+        0,
+        rune::text::ATLAS_SIZE,
+        64,
+        16,
+        232,
+        0,
+    );
+}
+
+fn visible_draw_count(
+    state: &KylverState,
+    panel_host: &MemfdPanelHost,
+    tokens: &SemanticTokens,
+    output_size: (u32, u32),
+) -> usize {
+    super::panels::collect_visible_panel_draws_for_output(
+        state,
+        panel_host,
+        tokens,
+        &default_panel_filter(state, output_size),
+    )
+    .len()
+}
+
+fn setup_luau_panel_fixture(
+    output_size: (u32, u32),
+) -> (
+    Display<KylverState>,
+    KylverState,
+    Connection,
+    EventQueue<MockShellClient>,
+    MockShellClient,
+    KylverShellPanelV1,
+    kylver_protocol::shm_ring::ShmRingWriter,
+) {
+    use crate::shell_protocol::LUAU_PANEL_KEY;
+    use kylver_protocol::shm_ring::{RingLayout, ShmRingWriter};
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_overlay_test_state(output_size);
+    let (_surface, panel) = create_overlay_panel(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        OverlaySpec {
+            key: LUAU_PANEL_KEY,
+            role: PanelRole::Panel,
+            layer: PanelLayer::Top,
+            geom: (0, 0, output_size.0, output_size.1),
+        },
+    );
+    let layout = RingLayout::new(16, rune::text::ATLAS_SIZE, 64).expect("ring layout");
+    let ring = ShmRingWriter::create("luau-panel-stale-test", layout).expect("shm ring");
+    (display, state, conn, queue, client, panel, ring)
+}
+
+#[test]
+fn luau_panel_skips_stale_buffer_and_blur_after_hide_until_fresh_commit() {
+    let output_size = (1280, 720);
+    let (mut display, mut state, conn, mut queue, mut client, panel, ring) =
+        setup_luau_panel_fixture(output_size);
+    let ctx = VulkanHostContext::new_headless_fallback().expect("headless VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let tokens = SemanticTokens::dark_default();
+    let pump = |d: &mut Display<KylverState>,
+                s: &mut KylverState,
+                q: &mut EventQueue<MockShellClient>,
+                c: &mut MockShellClient| {
+        pump_wayland_client((d, s), (&conn, q, c), 3);
+    };
+
+    attach_and_commit_luau_panel(&panel, &ring, 1);
+    pump(&mut display, &mut state, &mut queue, &mut client);
+    let panel_id = state
+        .shell
+        .panels()
+        .find(|p| p.panel_key == crate::shell_protocol::LUAU_PANEL_KEY)
+        .expect("luau-panel record")
+        .id;
+    sync_and_submit_shell_frame(&mut state, &mut panel_host);
+    assert_eq!(
+        visible_draw_count(&state, &panel_host, &tokens, output_size),
+        1
+    );
+
+    panel.set_visible(0);
+    panel.set_visible(1);
+    pump(&mut display, &mut state, &mut queue, &mut client);
+    let rec = state.shell.panel(panel_id).expect("panel record");
+    assert!(rec.awaiting_commit);
+    assert_eq!(rec.custom_blur_rect, None);
+    assert_eq!(
+        visible_draw_count(&state, &panel_host, &tokens, output_size),
+        0
+    );
+
+    attach_and_commit_luau_panel(&panel, &ring, 2);
+    pump(&mut display, &mut state, &mut queue, &mut client);
+    assert!(!state.shell.panel(panel_id).expect("panel").awaiting_commit);
+    assert_eq!(
+        visible_draw_count(&state, &panel_host, &tokens, output_size),
+        1
+    );
+
+    panel.set_visible(0);
+    attach_and_commit_luau_panel(&panel, &ring, 3);
+    panel.set_visible(1);
+    pump(&mut display, &mut state, &mut queue, &mut client);
+    assert!(!state.shell.panel(panel_id).expect("panel").awaiting_commit);
+    assert_eq!(
+        visible_draw_count(&state, &panel_host, &tokens, output_size),
+        1
+    );
+}
+
 #[test]
 fn sub_output_tooltip_and_bar_preserve_bounded_blur_regions() {
     let output_size = (3840, 2160);

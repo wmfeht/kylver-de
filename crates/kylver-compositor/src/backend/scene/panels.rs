@@ -498,7 +498,8 @@ fn should_skip_panel(
     }
     let hidden_by_fullscreen =
         filter.has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
-    hidden_by_fullscreen
+    panel.awaiting_commit
+        || hidden_by_fullscreen
         || (filter.exclude_capture_ui && (panel.protection.blocked() || is_capture_ui_panel(panel)))
 }
 

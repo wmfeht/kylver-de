@@ -259,13 +259,7 @@ fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
         }
         panel.visible = true;
     } else {
-        // Always clear transient pins and A/B state on set_visible(false), even when already
-        // hidden (Polkit/Portal rejection ACK bypasses client last_visible deduplication).
-        panel.pinned_output_override = None;
-        panel.pinned_open_deadline = None;
-        #[cfg(debug_assertions)]
-        panel.invalidate_inspection();
-        panel.visible = false;
+        panel.mark_hidden();
     }
 
     let target = DamageTarget::for_panel(panel);

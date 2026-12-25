@@ -40,8 +40,8 @@ use outputs::PanelOutput;
 
 pub(crate) use panels::physical_panel_size;
 pub use panels::{
-    HDR_POPOVER_PANEL_KEY, PanelBlurRect, PanelGeometry, ShellPanelRecord, panel_layer_name,
-    panel_layer_rank, panel_role_name,
+    HDR_POPOVER_PANEL_KEY, LUAU_PANEL_KEY, PanelBlurRect, PanelGeometry, ShellPanelRecord,
+    panel_layer_name, panel_layer_rank, panel_role_name,
 };
 pub use peer::{
     ExternalShellTrustConfig, TrustDecision, TrustRejectionReason, classify_accepted_client,

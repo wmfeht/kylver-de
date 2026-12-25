@@ -117,6 +117,27 @@ fn ack_superseded_and_pending(panel: &mut ShellPanelRecord, resource: &KylverShe
     }
 }
 
+fn apply_commit_state(
+    panel: &mut ShellPanelRecord,
+    meta: &FrameCommitMeta,
+    headless_ack: bool,
+) -> (bool, Option<DamageTarget>) {
+    let blocked = panel.protection.blocked();
+    if panel.ring_layout.is_some() {
+        panel.protection.commit(headless_ack);
+    }
+    panel.last_glass = meta.glass;
+    panel.wants_next_frame = meta.wants_next_frame;
+    let cleared_stale = panel.clear_awaiting_commit();
+    let target = panel
+        .visible
+        .then(|| DamageTarget::for_panel(panel))
+        .flatten();
+    let structure_changed =
+        panel.visible && (cleared_stale || (blocked && !panel.protection.blocked()));
+    (structure_changed, target)
+}
+
 pub(super) fn commit(
     state: &mut KylverState,
     panel_id: PanelId,
@@ -126,38 +147,31 @@ pub(super) fn commit(
     let frame_seq = meta.frame_seq;
     let headless_ack = !state.track_renderer_buffers;
 
-    let mut target = None;
-    if let Some(panel) = state.shell.panel_mut(panel_id) {
-        if let Some(ref layout) = panel.ring_layout
-            && let Err(err) = layout.validate_commit(&meta)
-        {
-            warn!(
-                panel = %panel_id,
-                frame_seq,
-                error = %err,
-                "rejected out-of-bounds commit_frame metadata"
-            );
-            return;
-        }
-        let blocked = panel.protection.blocked();
-        if panel.ring_layout.is_some() {
-            panel.protection.commit(headless_ack);
-        }
-        panel.last_glass = meta.glass;
-        panel.wants_next_frame = meta.wants_next_frame;
-
-        if panel.visible {
-            target = DamageTarget::for_panel(panel);
-        }
-        if headless_ack {
-            ack_headless(panel, resource, meta);
-        } else {
-            queue_commit(panel, resource, meta);
-            state.needs_redraw = true;
-        }
-        if panel.visible && blocked && !panel.protection.blocked() {
-            state.bump_structure();
-        }
+    let Some(panel) = state.shell.panel_mut(panel_id) else {
+        return;
+    };
+    if let Some(ref layout) = panel.ring_layout
+        && let Err(err) = layout.validate_commit(&meta)
+    {
+        warn!(
+            panel = %panel_id,
+            frame_seq,
+            error = %err,
+            "rejected out-of-bounds commit_frame metadata"
+        );
+        return;
+    }
+    let (structure_changed, target) = apply_commit_state(panel, &meta, headless_ack);
+    if headless_ack {
+        ack_headless(panel, resource, meta);
+    } else {
+        queue_commit(panel, resource, meta);
+    }
+    if !headless_ack || structure_changed {
+        state.needs_redraw = true;
+    }
+    if structure_changed {
+        state.bump_structure();
     }
     mark_dirty(state, target);
 }

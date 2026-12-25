@@ -162,6 +162,7 @@ pub struct ShellPanelRecord {
     pub keyboard_interactivity: KeyboardInteractivity,
     /// Whether the panel is currently visible and eligible for compositing & input.
     pub visible: bool,
+    pub(crate) awaiting_commit: bool,
     #[cfg(debug_assertions)]
     pub(crate) inspection_epoch: u64,
     pub(crate) protection: Protection,
@@ -200,6 +201,24 @@ pub(crate) fn physical_panel_size(logical: (u32, u32), scale_120: u32) -> (u32, 
 }
 
 impl ShellPanelRecord {
+    pub(super) fn mark_hidden(&mut self) {
+        // Always clear transient pins and A/B state on set_visible(false), even when already
+        // hidden (Polkit/Portal rejection ACK bypasses client last_visible deduplication).
+        self.pinned_output_override = None;
+        self.pinned_open_deadline = None;
+        if self.panel_key == LUAU_PANEL_KEY {
+            self.custom_blur_rect = None;
+            self.awaiting_commit = true;
+        }
+        #[cfg(debug_assertions)]
+        self.invalidate_inspection();
+        self.visible = false;
+    }
+
+    pub(super) fn clear_awaiting_commit(&mut self) -> bool {
+        self.panel_key == LUAU_PANEL_KEY && std::mem::take(&mut self.awaiting_commit)
+    }
+
     #[cfg(debug_assertions)]
     pub(super) fn invalidate_inspection(&mut self) {
         // A panel can hide and reopen in a single Wayland dispatch.
@@ -260,6 +279,8 @@ impl ShellPanelRecord {
 
 /// Stable panel identifier for the live HDR controls overlay (`HdrPopoverSurface`).
 pub const HDR_POPOVER_PANEL_KEY: &str = "hdr-popover";
+
+pub const LUAU_PANEL_KEY: &str = "luau-panel";
 
 impl ShellProtocolState {
     /// Returns `true` if any visible panel has role [`PanelRole::Launcher`] or holds exclusive

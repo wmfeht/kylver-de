@@ -111,37 +111,25 @@ pub(super) fn create_panel(state: &mut KylverState, client: &Client, panel: NewP
         panel_resource.closed();
         return;
     };
-    let record = ShellPanelRecord {
-        id: numeric_id,
-        panel_key: panel_id.clone(),
-        surface,
-        resource: panel_resource.clone(),
-        client_id: client.id(),
-        role,
-        layer,
-        output_id: pinned_output_id,
-        pinned_output_override: None,
-        pinned_open_deadline: None,
-        custom_blur_rect: None,
-        output_name: Some(output_name.clone()),
-        geometry: PanelGeometry::default(),
-        scale_120,
-        exclusive_edge: Edge::None,
-        exclusive_size: 0,
-        keyboard_interactivity: KeyboardInteractivity::None,
-        visible: false,
-        #[cfg(debug_assertions)]
-        inspection_epoch: 0,
-        protection: super::panels::Protection::initial(legacy_modal),
-        ring_layout: None,
-        ring_fd: None,
-        pending_ring: None,
-        pending_commit: None,
-        superseded_atlas_commits: Vec::new(),
-        last_glass: PanelGlassSpec::default(),
-        wants_next_frame: false,
-        last_frame_seq: None,
-    };
+    let record = build_panel_record(
+        PanelRecordInit {
+            id: numeric_id,
+            panel_key: panel_id.clone(),
+            surface,
+            resource: panel_resource.clone(),
+            client_id: client.id(),
+            role,
+            layer,
+            legacy_modal,
+        },
+        Placement {
+            pinned_output_id,
+            out_w,
+            out_h,
+            scale_120,
+            output_name: output_name.clone(),
+        },
+    );
     state.shell.insert_panel(record);
     state.bump_structure();
 
@@ -160,4 +148,50 @@ pub(super) fn create_panel(state: &mut KylverState, client: &Client, panel: NewP
     state.sync_shell_exclusive_zone();
     state.push_shell_state_snapshot();
     state.needs_redraw = true;
+}
+
+struct PanelRecordInit {
+    id: PanelId,
+    panel_key: String,
+    surface: WlSurface,
+    resource: KylverShellPanelV1,
+    client_id: smithay::reexports::wayland_server::backend::ClientId,
+    role: PanelRole,
+    layer: PanelLayer,
+    legacy_modal: bool,
+}
+
+fn build_panel_record(init: PanelRecordInit, placement: Placement) -> ShellPanelRecord {
+    ShellPanelRecord {
+        id: init.id,
+        panel_key: init.panel_key,
+        surface: init.surface,
+        resource: init.resource,
+        client_id: init.client_id,
+        role: init.role,
+        layer: init.layer,
+        output_id: placement.pinned_output_id,
+        pinned_output_override: None,
+        pinned_open_deadline: None,
+        custom_blur_rect: None,
+        output_name: Some(placement.output_name),
+        geometry: PanelGeometry::default(),
+        scale_120: placement.scale_120,
+        exclusive_edge: Edge::None,
+        exclusive_size: 0,
+        keyboard_interactivity: KeyboardInteractivity::None,
+        visible: false,
+        awaiting_commit: false,
+        #[cfg(debug_assertions)]
+        inspection_epoch: 0,
+        protection: super::panels::Protection::initial(init.legacy_modal),
+        ring_layout: None,
+        ring_fd: None,
+        pending_ring: None,
+        pending_commit: None,
+        superseded_atlas_commits: Vec::new(),
+        last_glass: PanelGlassSpec::default(),
+        wants_next_frame: false,
+        last_frame_seq: None,
+    }
 }

@@ -6,10 +6,12 @@ use std::sync::Arc;
 
 use crate::overlay_host::LogicalRect;
 use crate::surface::{
-    BarEdge, KeyboardMode, OutputInfo, PanelDriver, PanelRole, SurfaceContext, TOOLTIP_SURFACE_ID,
+    BarEdge, OutputInfo, PanelDriver, PanelRole, SurfaceContext, TOOLTIP_SURFACE_ID,
 };
 
-use super::panels::{guard_panel_call, sync_panel_blur_rect, sync_panel_input_region};
+use super::panels::{
+    guard_panel_call, sync_panel_blur_rect, sync_panel_input_region, sync_panel_keyboard_mode,
+};
 use super::transport::HostTransport;
 use super::{HostRuntime, MountedPanel, PanelLayout};
 
@@ -120,19 +122,10 @@ impl<T: HostTransport> HostRuntime<T> {
             }
         }
 
-        let visible = panel.driver.is_visible() && panel.sync_protection(false);
-        let kb_mode = if visible {
-            guard_panel_call(&panel.panel_id, "keyboard_mode", || {
-                panel.driver.keyboard_mode()
-            })
-            .unwrap_or(KeyboardMode::None)
-        } else {
-            KeyboardMode::None
-        };
-        if panel.last_keyboard_mode != Some(kb_mode) {
-            panel.wayland.set_keyboard_interactivity(kb_mode);
-            panel.last_keyboard_mode = Some(kb_mode);
-        }
+        let visible = panel.driver.is_visible()
+            && panel.sync_protection(false)
+            && !panel.awaiting_first_commit;
+        sync_panel_keyboard_mode(panel, visible);
 
         sync_panel_input_region(panel);
         sync_panel_blur_rect(panel);

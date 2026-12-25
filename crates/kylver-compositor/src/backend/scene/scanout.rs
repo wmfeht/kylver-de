@@ -120,7 +120,9 @@ fn classify_panel_blocker_kind(
 
 fn push_panel_blockers(ctx: &ScanoutEvalContext<'_>, blockers: &mut Vec<OverlayBlocker>) {
     for panel in ctx.state.shell.visible_panels_front_to_back() {
-        if !panel_belongs_to_output(panel, ctx.state, ctx.output_id, ctx.core_output) {
+        if panel.awaiting_commit
+            || !panel_belongs_to_output(panel, ctx.state, ctx.output_id, ctx.core_output)
+        {
             continue;
         }
         let hidden_by_fullscreen =
