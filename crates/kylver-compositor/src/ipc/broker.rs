@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod actions;
+mod live;
 mod scene;
 
 use std::collections::{HashMap, HashSet};
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use kylver_protocol::ipc::{
     bind_listener,
-    broker::{READY, TrustedExecutable, readiness_path, scene::path},
+    broker::{READY, TrustedExecutable, live::path as live_path, readiness_path, scene::path},
 };
 use smithay::backend::input::{ButtonState, KeyState, Keycode};
 
@@ -73,8 +74,10 @@ struct Keyboard {
 pub(crate) struct BrokerProbe {
     ready: Endpoint,
     scene: Option<Endpoint>,
+    live_endpoint: Option<Endpoint>,
     executable: TrustedExecutable,
     channel: scene::Channel,
+    live: live::LiveChannel,
     actions: actions::ActionChannel,
     #[cfg(debug_assertions)]
     pub(super) nested_stop_escape: bool,
@@ -83,19 +86,23 @@ pub(crate) struct BrokerProbe {
 }
 
 impl BrokerProbe {
-    pub(super) fn bind(control: &Path, binary: Option<&Path>) -> Option<Self> {
-        #[cfg(debug_assertions)]
-        if !cfg!(test)
+    #[cfg(debug_assertions)]
+    fn requires_broker_binary() -> bool {
+        !cfg!(test)
             && (crate::ipc::audio_demo_requested()
                 || crate::ipc::window_inspection_requested()
                 || crate::ipc::launcher_inspection_requested())
-            && binary.is_none()
-        {
+    }
+
+    pub(super) fn bind(control: &Path, binary: Option<&Path>) -> Option<Self> {
+        #[cfg(debug_assertions)]
+        if Self::requires_broker_binary() && binary.is_none() {
             return None;
         }
         let executable = TrustedExecutable::sibling("kylver-broker", binary)?;
         let ready = Endpoint::bind(readiness_path(control))?;
         let scene = Endpoint::bind(path(control));
+        let live_endpoint = Endpoint::bind(live_path(control));
         Some(Self {
             executable,
             ready,
@@ -105,10 +112,12 @@ impl BrokerProbe {
             ),
             #[cfg(not(debug_assertions))]
             channel: scene::Channel::default(),
+            live: live::LiveChannel::default(),
             actions: actions::ActionChannel::default(),
             #[cfg(debug_assertions)]
             nested_stop_escape: false,
             scene,
+            live_endpoint,
             keyboards: HashMap::new(),
             stopped_pointers: HashSet::new(),
         })
@@ -118,6 +127,9 @@ impl BrokerProbe {
         fds.push(self.ready.listener.as_fd().try_clone_to_owned()?);
         if let Some(scene) = &self.scene {
             fds.push(scene.listener.as_fd().try_clone_to_owned()?);
+        }
+        if let Some(live_endpoint) = &self.live_endpoint {
+            fds.push(live_endpoint.listener.as_fd().try_clone_to_owned()?);
         }
         Ok(())
     }
@@ -131,6 +143,7 @@ impl BrokerProbe {
             }
         }
         self.actions.revoke();
+        self.live.revoke("suspended");
         self.channel.cancel(state);
     }
 
@@ -138,6 +151,7 @@ impl BrokerProbe {
         self.keyboards.remove(id);
         self.stopped_pointers.remove(id);
         self.actions.revoke();
+        self.live.revoke("device_removed");
         self.channel.cancel(state);
     }
 
@@ -161,6 +175,7 @@ impl BrokerProbe {
         }
         // The badge can stay visible until the next poll after revocation.
         self.actions.revoke();
+        self.live.revoke("click");
         self.channel.stop(state, &self.executable, "click");
         self.stopped_pointers.insert(id);
         true
@@ -169,8 +184,7 @@ impl BrokerProbe {
     pub(super) fn physical_key(
         &mut self,
         state: &KylverState,
-        key: Keycode,
-        transition: KeyState,
+        (key, transition): (Keycode, KeyState),
         keyboard: impl FnOnce() -> String,
     ) -> bool {
         // Use physical evdev keys, independent of the client keymap and virtual modifiers.
@@ -189,26 +203,37 @@ impl BrokerProbe {
         }
     }
 
-    fn escape(&mut self, state: &KylverState, id: String, transition: KeyState) -> bool {
-        let super_held = self
+    fn escape_trigger(&self, state: &KylverState) -> Option<&'static str> {
+        if self
             .keyboards
             .values()
-            .any(|k| k.super_keys.contains(&true));
-        let escape = &mut self.keyboards.entry(id).or_default().escape;
+            .any(|k| k.super_keys.contains(&true))
+        {
+            return Some("Super+Escape");
+        }
+        #[cfg(debug_assertions)]
+        if self.nested_stop_escape && self.channel.demo_active(state) {
+            return Some("Escape");
+        }
+        let _ = state;
+        None
+    }
+
+    fn fire_stop_trigger(&mut self, state: &KylverState, key: &'static str) -> bool {
+        let stopped_actions = self.actions.revoke();
+        let stopped_live = self.live.revoke(key);
+        self.channel.stop(state, &self.executable, key) || stopped_actions || stopped_live
+    }
+
+    fn escape(&mut self, state: &KylverState, id: String, transition: KeyState) -> bool {
         if transition == KeyState::Released {
+            let escape = &mut self.keyboards.entry(id).or_default().escape;
             return !matches!(std::mem::take(escape), Escape::Up);
         }
-        let trigger = match super_held {
-            true => Some("Super+Escape"),
-            #[cfg(debug_assertions)]
-            false if self.nested_stop_escape && self.channel.demo_active(state) => Some("Escape"),
-            false => None,
-        };
-        if trigger.is_some_and(|key| {
-            let stopped_actions = self.actions.revoke();
-            self.channel.stop(state, &self.executable, key) || stopped_actions
-        }) || matches!(escape, Escape::Consumed)
-        {
+        let trigger = self.escape_trigger(state);
+        let stopped = trigger.is_some_and(|key| self.fire_stop_trigger(state, key));
+        let escape = &mut self.keyboards.entry(id).or_default().escape;
+        if stopped || matches!(escape, Escape::Consumed) {
             *escape = Escape::Consumed;
             return true;
         }
@@ -217,15 +242,17 @@ impl BrokerProbe {
     }
 
     pub(super) fn shows_badge(&self) -> bool {
-        self.channel.shows_badge() || self.actions.shows_badge()
+        self.channel.shows_badge() || self.live.shows_badge() || self.actions.shows_badge()
     }
 
     pub(super) fn needs_poll(&self) -> bool {
-        (self.scene.is_some() && self.channel.needs_poll()) || self.actions.needs_poll()
+        (self.scene.is_some() && self.channel.needs_poll())
+            || (self.live_endpoint.is_some() && self.live.needs_poll())
+            || self.actions.needs_poll()
     }
 
     pub(super) fn has_active_io(&self) -> bool {
-        self.channel.active() || self.actions.active()
+        self.channel.active() || self.live.active() || self.actions.active()
     }
 
     pub(super) fn flush_pending_release(&mut self, state: &mut KylverState) {
@@ -297,21 +324,46 @@ impl BrokerProbe {
         state.shell.supports_protection() && !state.capture_blocked()
     }
 
-    pub(super) fn poll(&mut self, state: &mut KylverState) {
+    pub(super) fn poll(&mut self, state: &mut KylverState) -> bool {
+        self.accept_ready(state);
+        self.actions.poll(state);
+        let changed = self.poll_live(state);
+        if let Some(scene) = &self.scene {
+            self.channel.poll(&scene.listener, &self.executable, state);
+        }
+        changed
+    }
+
+    fn accept_ready(&self, state: &KylverState) {
         for _ in 0..4 {
             let Ok((mut peer, _)) = self.ready.listener.accept() else {
                 break;
             };
-            if peer.set_nonblocking(true).is_ok()
-                && self.executable.authenticates(&peer)
-                && self.ready(state)
-            {
+            if self.ready_peer_allowed(&peer, state) {
                 let _ = peer.write_all(READY);
             }
         }
-        self.actions.poll(state);
-        if let Some(scene) = &self.scene {
-            self.channel.poll(&scene.listener, &self.executable, state);
-        }
+    }
+
+    fn ready_peer_allowed(
+        &self,
+        peer: &std::os::unix::net::UnixStream,
+        state: &KylverState,
+    ) -> bool {
+        peer.set_nonblocking(true).is_ok()
+            && self.executable.authenticates(peer)
+            && self.ready(state)
+    }
+
+    fn poll_live(&mut self, state: &mut KylverState) -> bool {
+        let Some(live_endpoint) = &self.live_endpoint else {
+            return false;
+        };
+        self.live.poll(live::LivePollCtx {
+            listener: &live_endpoint.listener,
+            executable: &self.executable,
+            actions: &mut self.actions,
+            state,
+        })
     }
 }

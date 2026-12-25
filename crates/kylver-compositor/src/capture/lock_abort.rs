@@ -13,6 +13,10 @@ impl CaptureManager {
     pub fn abort_all_for_session_lock(&mut self) -> Option<CaptureEventPayload> {
         self.clear_freeze_immediately();
         self.pending_screenshots.clear();
+        self.fail_pending_live_captures(
+            kylver_protocol::automation::ErrorCode::SessionLocked,
+            "session is locked",
+        );
         self.pending_async_recording_sessions.clear();
         let frames: Vec<ScreencopyFrameSpec> = self
             .screencopy_frames

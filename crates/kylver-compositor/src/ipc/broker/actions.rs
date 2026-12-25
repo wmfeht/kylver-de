@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "closed live broker action gate until consent issuer lands"
-    )
-)]
 mod input;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "closed live broker action gate until consent issuer lands"
-    )
-)]
+mod input_live;
 mod manage;
 #[cfg(test)]
 mod tests;
@@ -29,7 +16,9 @@ use smithay::reexports::wayland_server::{
     Resource, backend::ObjectId, protocol::wl_surface::WlSurface,
 };
 
-pub(super) use input::{InputPerformRequest, InputTracker};
+#[cfg(test)]
+pub(super) use input::InputPerformRequest;
+pub(super) use input::InputTracker;
 pub(super) use manage::{DesktopManageRequest, WindowManageRequest};
 #[cfg(test)]
 pub(super) use manage::{SessionPowerAction, is_session_power_action};
@@ -98,13 +87,6 @@ impl ActionError {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "closed live broker action gate until consent issuer lands"
-    )
-)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ActionReply {
     pub(super) structural_revision: u64,
@@ -122,13 +104,6 @@ pub(super) struct ActionReply {
     pub(super) delivered_events: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "closed live broker action gate until consent issuer lands"
-    )
-)]
 impl ActionReply {
     pub(super) fn from_state(state: &KylverState) -> Self {
         Self {
@@ -138,13 +113,6 @@ impl ActionReply {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "closed live broker action gate until consent issuer lands"
-    )
-)]
 pub(super) type ActionResult = Result<ActionReply, ActionError>;
 
 pub(super) struct ActionChannel {
@@ -169,13 +137,6 @@ impl Default for ActionChannel {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "closed live broker action gate until consent issuer lands"
-    )
-)]
 impl ActionChannel {
     pub(super) fn revoke(&mut self) -> bool {
         let had_state = self.window_manage.is_some()
@@ -191,7 +152,6 @@ impl ActionChannel {
         had_state
     }
 
-    #[cfg(test)]
     pub(super) fn revoke_and_release(&mut self, state: &mut KylverState) -> bool {
         let had = self.revoke();
         self.flush_pending_release(state);
@@ -262,19 +222,36 @@ impl ActionChannel {
             && verify_window_identity(state, grant.window, &grant.surface_id, grant.kind).is_ok()
     }
 
-    #[cfg(test)]
     pub(super) fn grant_window_manage(&mut self, grant: WindowManageGrant) {
         self.window_manage = Some(grant);
     }
 
-    #[cfg(test)]
+    pub(super) fn clear_window_manage(&mut self) {
+        self.window_manage = None;
+    }
+
     pub(super) fn grant_desktop_manage(&mut self, grant: DesktopManageGrant) {
         self.desktop_manage = Some(grant);
     }
 
-    #[cfg(test)]
+    pub(super) fn clear_desktop_manage(&mut self) {
+        self.desktop_manage = None;
+    }
+
     pub(super) fn grant_input_perform(&mut self, grant: InputPerformGrant) {
         self.input_perform = Some(grant);
+    }
+
+    pub(super) fn clear_input_grant_if_idle(&mut self) {
+        if !self.tracker.has_held() {
+            self.input_perform = None;
+        }
+    }
+
+    pub(super) fn release_held_inputs(&mut self, state: &mut KylverState) {
+        self.pending_release = false;
+        self.input_perform = None;
+        self.tracker.release_all(state);
     }
 
     #[cfg(test)]
@@ -306,6 +283,7 @@ impl ActionChannel {
         state: &mut KylverState,
         request: DesktopManageRequest,
     ) -> ActionResult {
+        #[cfg(test)]
         if let DesktopManageRequest::SessionPower(action) = request {
             return Err(ActionError::new(
                 ErrorCode::Denied,
@@ -326,6 +304,7 @@ impl ActionChannel {
         manage::execute_desktop_manage(state, &grant, request)
     }
 
+    #[cfg(test)]
     pub(super) fn handle_input_perform(
         &mut self,
         state: &mut KylverState,
@@ -364,15 +343,48 @@ impl ActionChannel {
         }
         result
     }
+
+    pub(super) fn handle_live_input_perform(
+        &mut self,
+        state: &mut KylverState,
+        events: Vec<kylver_protocol::ipc::broker::live::LiveInputEvent>,
+        peer_alive: impl Fn() -> bool,
+    ) -> ActionResult {
+        if !self.live_mode {
+            return Err(ActionError::new(
+                ErrorCode::Denied,
+                "live input mode is disabled",
+            ));
+        }
+        let grant = self
+            .input_perform
+            .clone()
+            .ok_or_else(|| ActionError::new(ErrorCode::Denied, "input.perform not granted"))?;
+        if Instant::now() >= grant.deadline {
+            self.input_perform = None;
+            self.tracker.release_all(state);
+            return Err(ActionError::new(
+                ErrorCode::Revoked,
+                "input.perform grant expired",
+            ));
+        }
+        let mut ctx = input::InputCtx {
+            state,
+            grant: &grant,
+            tracker: &mut self.tracker,
+            peer_alive: &peer_alive,
+        };
+        let result = input_live::execute_live_input_perform(&mut ctx, events);
+        if result.is_err() {
+            self.input_perform = None;
+            self.tracker.release_all(state);
+        } else {
+            self.clear_input_grant_if_idle();
+        }
+        result
+    }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "closed live broker action gate until consent issuer lands"
-    )
-)]
 pub(super) fn check_session_accessible(state: &KylverState) -> Result<(), ActionError> {
     if state.core.is_locked() {
         return Err(ActionError::new(
@@ -389,13 +401,6 @@ pub(super) fn check_session_accessible(state: &KylverState) -> Result<(), Action
     Ok(())
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "closed live broker action gate until consent issuer lands"
-    )
-)]
 pub(super) fn has_visible_shell_modal(state: &KylverState) -> bool {
     state
         .shell
@@ -404,13 +409,6 @@ pub(super) fn has_visible_shell_modal(state: &KylverState) -> bool {
         .any(|p| p.role == PanelRole::Modal)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "closed live broker action gate until consent issuer lands"
-    )
-)]
 pub(super) fn check_revision_and_epoch(
     state: &KylverState,
     expected_revision: u64,
@@ -562,13 +560,6 @@ pub(super) fn verify_window_identity(
     Ok(surface)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "closed live broker action gate until consent issuer lands"
-    )
-)]
 pub(super) fn verify_content_frame(
     surface: &WlSurface,
     expected_content_seq: Option<u64>,
@@ -584,13 +575,6 @@ pub(super) fn verify_content_frame(
     Ok(())
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "closed live broker action gate until consent issuer lands"
-    )
-)]
 pub(super) fn check_modal_unblocked(
     state: &KylverState,
     window: WindowId,

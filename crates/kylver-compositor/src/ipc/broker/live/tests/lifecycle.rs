@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: MIT
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use kylver_core::{Action, Size};
+use kylver_protocol::automation::{ErrorCode, write_frame};
+use kylver_protocol::ipc::ControlResponse;
+use kylver_protocol::ipc::broker::live::{
+    LIVE_FRAME_BYTES, LIVE_PROTOCOL_VERSION, LiveEvent, LiveRequest, path as live_path,
+    send_frame_with_fd, send_live_request_with_fd,
+};
+use smithay::reexports::wayland_server::Display;
+
+use super::{LiveHarness, grant_id, recv_event, send_req};
+use crate::ipc::IpcServer;
+use crate::ipc::broker::live::dispatch;
+use crate::state::KylverState;
+
+struct ActivateMsg<'a> {
+    grant: u64,
+    session_id: &'a str,
+    caps: &'a [&'a str],
+    duration_s: u64,
+}
+
+fn send_activate(peer: &UnixStream, msg: ActivateMsg<'_>) -> UnixStream {
+    let (client_keepalive, client_end) = UnixStream::pair().expect("pair");
+    let req = LiveRequest::ActivateSession {
+        version: LIVE_PROTOCOL_VERSION,
+        session_id: msg.session_id.to_owned(),
+        grant: grant_id(msg.grant),
+        capabilities: msg.caps.iter().map(|s| (*s).to_owned()).collect(),
+        duration_s: msg.duration_s,
+    };
+    send_live_request_with_fd(peer, &req, client_end.as_fd()).expect("activate");
+    client_keepalive
+}
+
+fn send_raw_activate(peer: &UnixStream, req: &LiveRequest) -> UnixStream {
+    let (client_keepalive, client_end) = UnixStream::pair().expect("pair");
+    let mut frame = Vec::new();
+    write_frame(&mut frame, req, LIVE_FRAME_BYTES).expect("encode");
+    send_frame_with_fd(peer, &frame, client_end.as_fd()).expect("send raw");
+    client_keepalive
+}
+
+fn present_and_assert(h: &mut LiveHarness, peer: &UnixStream, grant: u64) {
+    let epoch = h.state.broker_badge_epoch().expect("epoch");
+    h.state.record_broker_badge_frames(|_| Some(epoch));
+    h.server.poll(&mut h.state);
+    assert_eq!(
+        recv_event(peer),
+        LiveEvent::Presented {
+            activity: grant_id(grant),
+            output_count: 1,
+        }
+    );
+}
+
+#[test]
+fn activation_waits_for_badge_presentation_and_blocks_concurrent_session() {
+    let mut h = LiveHarness::new("live-activate");
+    let peer = h.connect_live();
+    let client_a = send_activate(
+        &peer,
+        ActivateMsg {
+            grant: 1,
+            session_id: "sess-wait",
+            caps: &["inspect"],
+            duration_s: 30,
+        },
+    );
+    h.server.poll(&mut h.state);
+    assert!(h.state.broker_activity && !h.state.broker_badge_presented());
+
+    let snap_req = LiveRequest::DesktopSnapshot {
+        version: LIVE_PROTOCOL_VERSION,
+        grant: grant_id(1),
+    };
+    send_req(&peer, &snap_req);
+    h.server.poll(&mut h.state);
+    assert!(matches!(
+        recv_event(&peer),
+        LiveEvent::Error {
+            code: ErrorCode::Blocked,
+            ..
+        }
+    ));
+
+    present_and_assert(&mut h, &peer, 1);
+
+    let second = h.connect_live();
+    let _c2 = send_activate(
+        &second,
+        ActivateMsg {
+            grant: 2,
+            session_id: "sess-two",
+            caps: &["inspect"],
+            duration_s: 30,
+        },
+    );
+    h.server.poll(&mut h.state);
+    assert!(matches!(
+        recv_event(&second),
+        LiveEvent::Error {
+            code: ErrorCode::Blocked,
+            ..
+        }
+    ));
+
+    send_req(&peer, &snap_req);
+    h.server.poll(&mut h.state);
+    assert!(matches!(recv_event(&peer), LiveEvent::Snapshot(_)));
+    drop(client_a);
+    h.server.poll(&mut h.state);
+    assert!(matches!(recv_event(&peer), LiveEvent::Revoked { .. }));
+    assert!(!h.state.broker_activity);
+}
+
+fn invalid_activation_cases() -> [(u32, &'static str, &'static [&'static str], u64, ErrorCode); 6] {
+    [
+        (
+            LIVE_PROTOCOL_VERSION + 1,
+            "ok-id",
+            &["inspect"],
+            30,
+            ErrorCode::UnsupportedVersion,
+        ),
+        (
+            LIVE_PROTOCOL_VERSION,
+            ".hidden",
+            &["inspect"],
+            30,
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            LIVE_PROTOCOL_VERSION,
+            "ok-id",
+            &["unknown"],
+            30,
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            LIVE_PROTOCOL_VERSION,
+            "ok-id",
+            &["inspect", "inspect"],
+            30,
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            LIVE_PROTOCOL_VERSION,
+            "ok-id",
+            &["inspect"],
+            0,
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            LIVE_PROTOCOL_VERSION,
+            "ok-id",
+            &["inspect"],
+            3601,
+            ErrorCode::InvalidArgument,
+        ),
+    ]
+}
+
+#[test]
+fn activation_rejects_invalid_fields_and_missing_fd() {
+    let mut h = LiveHarness::new("live-invalid");
+    for (version, sid, caps, duration_s, expected_code) in invalid_activation_cases() {
+        let p = h.connect_live();
+        let req = LiveRequest::ActivateSession {
+            version,
+            session_id: sid.to_owned(),
+            grant: grant_id(9),
+            capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),
+            duration_s,
+        };
+        let _keep = send_raw_activate(&p, &req);
+        h.server.poll(&mut h.state);
+        assert!(matches!(recv_event(&p), LiveEvent::Error { code, .. } if code == expected_code));
+    }
+
+    let p = h.connect_live();
+    send_req(
+        &p,
+        &LiveRequest::ActivateSession {
+            version: LIVE_PROTOCOL_VERSION,
+            session_id: "no-fd".to_owned(),
+            grant: grant_id(10),
+            capabilities: vec!["inspect".to_owned()],
+            duration_s: 30,
+        },
+    );
+    h.server.poll(&mut h.state);
+    assert!(matches!(
+        recv_event(&p),
+        LiveEvent::Error {
+            code: ErrorCode::Denied,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn live_channel_rejects_unauthenticated_peer() {
+    let dir = tempfile::tempdir().expect("dir");
+    let display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "live-unauth".to_owned(),
+        Size::new(800, 600),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+    let mut server =
+        IpcServer::bind_with_broker(dir.path().join("control"), Some(Path::new("/bin/true")))
+            .expect("bind");
+    let mut peer = UnixStream::connect(live_path(server.socket_path())).expect("connect");
+    peer.set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("timeout");
+    let _keep = send_activate(
+        &peer,
+        ActivateMsg {
+            grant: 1,
+            session_id: "unauth",
+            caps: &["inspect"],
+            duration_s: 30,
+        },
+    );
+    server.poll(&mut state);
+    assert!(!state.broker_activity);
+    let res = peer.read(&mut [0]);
+    assert!(
+        matches!(res, Ok(0))
+            || matches!(res, Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+        "unexpected unauthenticated read result: {res:?}"
+    );
+}
+
+#[test]
+fn capture_fails_closed_on_headless_protected_and_lock() {
+    let mut h_headless = LiveHarness::new("live-headless");
+    h_headless.state.headless_mode = true;
+    let p = h_headless.connect_live();
+    let _keep = send_activate(
+        &p,
+        ActivateMsg {
+            grant: 20,
+            session_id: "headless",
+            caps: &["capture"],
+            duration_s: 30,
+        },
+    );
+    h_headless.server.poll(&mut h_headless.state);
+    assert!(matches!(
+        recv_event(&p),
+        LiveEvent::Error {
+            code: ErrorCode::Blocked,
+            ..
+        }
+    ));
+    assert!(!h_headless.state.broker_activity);
+
+    let mut h = LiveHarness::new("live-capture-prot");
+    let win = h.map_window("org.kylver.cap", 640, 480);
+    let (peer, _client) = h.activate(21, &["capture"], 60);
+    let _panel = h.mount_protected_panel();
+    send_req(
+        &peer,
+        &LiveRequest::CaptureWindow {
+            version: LIVE_PROTOCOL_VERSION,
+            grant: grant_id(21),
+            window_id: win.id.0,
+            region_px: None,
+        },
+    );
+    h.server.poll(&mut h.state);
+    assert!(matches!(recv_event(&peer), LiveEvent::Revoked { .. }));
+}
+
+#[test]
+fn queue_capture_validates_region_headless_and_lock() {
+    let mut h = LiveHarness::new("live-capture-direct");
+    let win = h.map_window("org.kylver.cap2", 640, 480);
+    let alive = || true;
+    let ctx = dispatch::ActiveContext {
+        grant: grant_id(22),
+        capabilities: &["capture".to_owned()],
+        deadline: Instant::now() + Duration::from_secs(30),
+        peer_alive: &alive,
+    };
+    assert_eq!(
+        dispatch::queue_capture_window(&ctx, &mut h.state, win.id.0, Some([0, 0, 0, 10]))
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::InvalidArgument)
+    );
+    h.state.headless_mode = true;
+    assert_eq!(
+        dispatch::queue_capture_window(&ctx, &mut h.state, win.id.0, None)
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::Blocked)
+    );
+    h.state.headless_mode = false;
+    h.state.dispatch(Action::LockSession);
+    assert_eq!(
+        dispatch::queue_capture_window(&ctx, &mut h.state, win.id.0, None)
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::SessionLocked)
+    );
+}
+
+#[test]
+fn wait_settled_returns_settled_or_revoked_on_stop() {
+    let mut h = LiveHarness::new("live-wait");
+    let win = h.map_window("org.kylver.wait", 640, 480);
+    let (peer, _client) = h.activate(30, &["inspect"], 60);
+    send_req(
+        &peer,
+        &LiveRequest::WaitSettled {
+            version: LIVE_PROTOCOL_VERSION,
+            grant: grant_id(30),
+            window_id: Some(win.id.0),
+            stable_ms: 0,
+            timeout_ms: 500,
+        },
+    );
+    h.server.poll(&mut h.state);
+    assert!(matches!(recv_event(&peer), LiveEvent::Settled { .. }));
+
+    send_req(
+        &peer,
+        &LiveRequest::WaitSettled {
+            version: LIVE_PROTOCOL_VERSION,
+            grant: grant_id(30),
+            window_id: Some(win.id.0),
+            stable_ms: 5000,
+            timeout_ms: 10000,
+        },
+    );
+    h.server.poll(&mut h.state);
+    assert!(h.server.broker_for_test().live.revoke("click"));
+    h.server.poll(&mut h.state);
+    assert!(matches!(recv_event(&peer), LiveEvent::Revoked { .. }));
+    assert!(!h.state.broker_activity);
+}
+
+#[test]
+fn ordinary_control_socket_rejects_live_broker_requests() {
+    let mut h = LiveHarness::new("live-ordinary-control");
+    let mut stream = UnixStream::connect(h.server.socket_path()).expect("connect control");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    writeln!(
+        stream,
+        r#"{{"op":"activate_session","version":1,"session_id":"bad","grant":1,"capabilities":["inspect"],"duration_s":30}}"#
+    )
+    .expect("write");
+    h.server.poll(&mut h.state);
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).expect("read");
+    let resp: ControlResponse = serde_json::from_str(line.trim()).expect("parse");
+    assert!(!resp.is_ok());
+    assert!(!h.state.broker_activity);
+}

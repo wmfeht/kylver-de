@@ -2,29 +2,39 @@
 
 use kylver_core::{Rect, WindowId};
 use kylver_protocol::automation::ErrorCode;
-use kylver_protocol::automation::command::{Event, KeyAction, Modifier, Route, ScrollPx};
+#[cfg(test)]
+use kylver_protocol::automation::command::{Event, Route, ScrollPx};
+use kylver_protocol::automation::command::{KeyAction, Modifier};
 use kylver_protocol::ipc::SceneTarget;
-use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState, Keycode};
+#[cfg(test)]
+use smithay::backend::input::{Axis, AxisSource};
+use smithay::backend::input::{ButtonState, KeyState, Keycode};
 use smithay::input::keyboard::{FilterResult, Keysym, Layout, xkb};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
+#[cfg(test)]
+use smithay::input::pointer::AxisFrame;
+use smithay::input::pointer::{ButtonEvent, MotionEvent};
 use smithay::reexports::wayland_server::{Resource, backend::ObjectId};
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::seat::WaylandFocus;
 
 use super::{
-    ActionError, ActionReply, ActionResult, InputPerformGrant, check_modal_unblocked,
-    check_revision_and_epoch, check_session_accessible, validate_live_output, verify_content_frame,
-    verify_window_identity,
+    ActionError, InputPerformGrant, check_modal_unblocked, check_revision_and_epoch,
+    check_session_accessible, validate_live_output, verify_content_frame, verify_window_identity,
 };
+#[cfg(test)]
+use super::{ActionReply, ActionResult};
 use crate::focus::FocusTarget;
 use crate::state::KylverState;
 
-const BTN_LEFT: u32 = 0x110;
+pub(super) const BTN_LEFT: u32 = 0x110;
+pub(super) const BTN_RIGHT: u32 = 0x111;
+pub(super) const BTN_MIDDLE: u32 = 0x112;
 const KEY_LEFTSHIFT: u32 = 42 + 8;
 const KEY_LEFTCTRL: u32 = 29 + 8;
 const KEY_LEFTALT: u32 = 56 + 8;
 const KEY_LEFTMETA: u32 = 125 + 8;
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ipc::broker) struct InputPerformRequest {
     pub(in crate::ipc::broker) route: Option<Route>,
@@ -38,9 +48,10 @@ pub(in crate::ipc::broker) struct InputCtx<'a> {
     pub(in crate::ipc::broker) peer_alive: &'a dyn Fn() -> bool,
 }
 
-struct WindowGeometry {
-    win_rect: Rect,
+pub(super) struct WindowGeometry {
+    pub(super) win_rect: Rect,
     out_rect: Rect,
+    #[cfg(test)]
     scale: f64,
 }
 
@@ -51,7 +62,7 @@ struct RawHit {
     location: Point<f64, Logical>,
 }
 
-struct HitPoint {
+pub(super) struct HitPoint {
     target: FocusTarget,
     origin: Point<f64, Logical>,
     location: Point<f64, Logical>,
@@ -86,6 +97,7 @@ impl InputTracker {
         !self.held_keys.is_empty() || !self.held_buttons.is_empty()
     }
 
+    #[cfg(test)]
     pub(super) fn held_counts(&self) -> (usize, usize) {
         (self.held_keys.len(), self.held_buttons.len())
     }
@@ -200,7 +212,7 @@ fn send_synthetic_key(ctx: &mut InputCtx<'_>, code: Keycode, transition: KeyStat
     );
 }
 
-fn dispatch_pointer_event(
+pub(super) fn dispatch_pointer_event(
     state: &mut KylverState,
     time_ms: u32,
     emit: impl FnOnce(
@@ -216,7 +228,7 @@ fn dispatch_pointer_event(
     pointer.frame(state);
 }
 
-fn send_pointer_motion(ctx: &mut InputCtx<'_>, hit: HitPoint) {
+pub(super) fn send_pointer_motion(ctx: &mut InputCtx<'_>, hit: HitPoint) {
     let time_ms = ctx.state.elapsed_ms();
     let location = hit.location;
     let focus = Some((hit.target, hit.origin));
@@ -234,7 +246,7 @@ fn send_pointer_motion(ctx: &mut InputCtx<'_>, hit: HitPoint) {
     ctx.tracker.last_pointer_pt = Some(location);
 }
 
-fn send_pointer_button(ctx: &mut InputCtx<'_>, button: u32, transition: ButtonState) {
+pub(super) fn send_pointer_button(ctx: &mut InputCtx<'_>, button: u32, transition: ButtonState) {
     let time_ms = ctx.state.elapsed_ms();
     dispatch_pointer_event(ctx.state, time_ms, |pointer, state, serial, time| {
         pointer.button(
@@ -257,6 +269,7 @@ fn send_pointer_button(ctx: &mut InputCtx<'_>, button: u32, transition: ButtonSt
     );
 }
 
+#[cfg(test)]
 fn send_pointer_wheel(state: &mut KylverState, steps: [i32; 2]) {
     let time_ms = state.elapsed_ms();
     let mut frame = AxisFrame::new(time_ms).source(AxisSource::Wheel);
@@ -272,7 +285,7 @@ fn send_pointer_wheel(state: &mut KylverState, steps: [i32; 2]) {
     });
 }
 
-fn verify_common_precondition(ctx: &InputCtx<'_>) -> Result<(), ActionError> {
+pub(super) fn verify_common_precondition(ctx: &InputCtx<'_>) -> Result<(), ActionError> {
     if !(ctx.peer_alive)() {
         return Err(ActionError::new(
             ErrorCode::Interrupted,
@@ -343,7 +356,10 @@ fn verify_keyboard_owner(ctx: &InputCtx<'_>) -> Result<(), ActionError> {
     Ok(())
 }
 
-fn window_geometry(state: &KylverState, window: WindowId) -> Result<WindowGeometry, ActionError> {
+pub(super) fn window_geometry(
+    state: &KylverState,
+    window: WindowId,
+) -> Result<WindowGeometry, ActionError> {
     let pose = state
         .visual_pose(window)
         .ok_or_else(|| ActionError::new(ErrorCode::Blocked, "window has no visual pose"))?;
@@ -378,10 +394,12 @@ fn window_geometry(state: &KylverState, window: WindowId) -> Result<WindowGeomet
     Ok(WindowGeometry {
         win_rect: Rect::new(x, y, width, height),
         out_rect: output.logical_rect,
+        #[cfg(test)]
         scale: f64::from(output.info.scale_120) / 120.0,
     })
 }
 
+#[cfg(test)]
 fn map_and_hit_test_px(ctx: &InputCtx<'_>, px: [u32; 2]) -> Result<HitPoint, ActionError> {
     let geom = window_geometry(ctx.state, ctx.grant.window)?;
     let pt = Point::from((
@@ -391,7 +409,7 @@ fn map_and_hit_test_px(ctx: &InputCtx<'_>, px: [u32; 2]) -> Result<HitPoint, Act
     hit_test_logical_point(ctx.state, ctx.grant.window, &geom, pt)
 }
 
-fn hit_test_logical_point(
+pub(super) fn hit_test_logical_point(
     state: &KylverState,
     window: WindowId,
     geom: &WindowGeometry,
@@ -583,7 +601,7 @@ fn release_held_modifiers(ctx: &mut InputCtx<'_>, mod_codes: &[Keycode]) {
     }
 }
 
-fn deliver_key_event(
+pub(super) fn deliver_key_event(
     ctx: &mut InputCtx<'_>,
     key: &str,
     mods: &[Modifier],
@@ -614,7 +632,7 @@ fn deliver_key_event(
     Ok(())
 }
 
-fn deliver_text_event(ctx: &mut InputCtx<'_>, text: &str) -> Result<(), ActionError> {
+pub(super) fn deliver_text_event(ctx: &mut InputCtx<'_>, text: &str) -> Result<(), ActionError> {
     if text.is_empty() || text.contains('\0') {
         return Err(ActionError::new(
             ErrorCode::InvalidArgument,
@@ -638,6 +656,7 @@ fn deliver_text_event(ctx: &mut InputCtx<'_>, text: &str) -> Result<(), ActionEr
     Ok(())
 }
 
+#[cfg(test)]
 fn deliver_click_px(ctx: &mut InputCtx<'_>, px: [u32; 2]) -> Result<(), ActionError> {
     let hit = map_and_hit_test_px(ctx, px)?;
     send_pointer_motion(ctx, hit);
@@ -646,6 +665,7 @@ fn deliver_click_px(ctx: &mut InputCtx<'_>, px: [u32; 2]) -> Result<(), ActionEr
     Ok(())
 }
 
+#[cfg(test)]
 fn deliver_wheel(ctx: &mut InputCtx<'_>, steps: [i32; 2]) -> Result<(), ActionError> {
     if !ScrollPx::valid_steps(steps) {
         return Err(ActionError::new(
@@ -670,6 +690,7 @@ fn deliver_wheel(ctx: &mut InputCtx<'_>, steps: [i32; 2]) -> Result<(), ActionEr
     Ok(())
 }
 
+#[cfg(test)]
 fn deliver_drag_px(
     ctx: &mut InputCtx<'_>,
     start: [u32; 2],
@@ -696,6 +717,7 @@ fn deliver_drag_px(
     Ok(())
 }
 
+#[cfg(test)]
 fn dispatch_single_event(ctx: &mut InputCtx<'_>, event: Event) -> Result<(), ActionError> {
     verify_common_precondition(ctx)?;
     match event {
@@ -713,6 +735,7 @@ fn dispatch_single_event(ctx: &mut InputCtx<'_>, event: Event) -> Result<(), Act
     }
 }
 
+#[cfg(test)]
 pub(in crate::ipc::broker) fn execute_input_perform(
     ctx: &mut InputCtx<'_>,
     request: InputPerformRequest,
