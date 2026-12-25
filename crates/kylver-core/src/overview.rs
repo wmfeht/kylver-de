@@ -42,6 +42,8 @@ pub const MAX_OVERVIEW_FILTER_CHARS: usize = 128;
 pub const OVERVIEW_FILTER_BAR_TOP_MARGIN: i32 = 16;
 pub const OVERVIEW_FILTER_HUD_INSET: f32 = 56.0;
 
+/// Score returned for an exact match against a primary searchable field.
+pub const EXACT_MATCH_SCORE: i32 = 1000;
 /// Minimum fuzzy score considered a strong open-window match (below this, matching desktop apps
 /// appear as ghost launcher cards at the front of the centered filter row).
 pub const GOOD_WINDOW_MATCH_THRESHOLD: i32 = 300;
@@ -286,53 +288,72 @@ fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn format_workspace_target(
+struct WorkspaceTarget<'a> {
     show_output: bool,
-    output_name: Option<&str>,
+    output_name: Option<&'a str>,
     workspace: u32,
-    prefix: &str,
-) -> String {
-    let ws = workspace.max(1);
-    match show_output
-        .then_some(non_empty_trimmed(output_name))
-        .flatten()
-    {
-        Some(name) => format!("{prefix} {name} · WS {ws}"),
-        None => format!("{prefix} WS {ws}"),
+}
+
+impl WorkspaceTarget<'_> {
+    fn format_dest(self) -> String {
+        let ws = self.workspace.max(1);
+        match self
+            .show_output
+            .then_some(non_empty_trimmed(self.output_name))
+            .flatten()
+        {
+            Some(name) => format!("{name} · WS {ws}"),
+            None => format!("WS {ws}"),
+        }
+    }
+
+    fn format_prefixed(self, prefix: &str) -> String {
+        format!("{prefix} {}", self.format_dest())
     }
 }
 
 impl StashRestorePlan {
+    fn here_target(&self) -> Option<WorkspaceTarget<'_>> {
+        let key = self.here_target_key?;
+        Some(WorkspaceTarget {
+            show_output: self.show_output_names,
+            output_name: self.here_target_output_name.as_deref(),
+            workspace: key.index,
+        })
+    }
+
     #[must_use]
     pub fn source_label(&self) -> String {
-        format_workspace_target(
-            self.show_output_names,
-            self.source_output_name.as_deref(),
-            self.source_workspace,
-            "From",
-        )
+        WorkspaceTarget {
+            show_output: self.show_output_names,
+            output_name: self.source_output_name.as_deref(),
+            workspace: self.source_workspace,
+        }
+        .format_prefixed("From")
+    }
+
+    #[must_use]
+    pub fn here_destination_label(&self) -> Option<String> {
+        self.here_target().map(WorkspaceTarget::format_dest)
     }
 
     #[must_use]
     pub fn here_label(&self) -> Option<String> {
-        let key = self.here_target_key?;
-        Some(format_workspace_target(
-            self.show_output_names,
-            self.here_target_output_name.as_deref(),
-            key.index,
-            "Restore here ·",
-        ))
+        self.here_target()
+            .map(|target| target.format_prefixed("Restore here ·"))
     }
 
     #[must_use]
     pub fn origin_label(&self) -> Option<String> {
         let key = self.origin_target_key?;
-        Some(format_workspace_target(
-            self.show_output_names,
-            self.origin_target_output_name.as_deref(),
-            key.index,
-            "Original ·",
-        ))
+        Some(
+            WorkspaceTarget {
+                show_output: self.show_output_names,
+                output_name: self.origin_target_output_name.as_deref(),
+                workspace: key.index,
+            }
+            .format_prefixed("Original ·"),
+        )
     }
 
     #[must_use]
@@ -357,10 +378,12 @@ impl StashRestorePlan {
         }
         let missing =
             non_empty_trimmed(self.source_output_name.as_deref()).unwrap_or("Original output");
-        let fallback_dest = match non_empty_trimmed(self.origin_target_output_name.as_deref()) {
-            Some(name) => format!("{name} · WS {}", origin_key.index),
-            None => format!("WS {}", origin_key.index),
-        };
+        let fallback_dest = WorkspaceTarget {
+            show_output: true,
+            output_name: self.origin_target_output_name.as_deref(),
+            workspace: origin_key.index,
+        }
+        .format_dest();
         Some(format!("{missing} missing · restores to {fallback_dest}"))
     }
 }

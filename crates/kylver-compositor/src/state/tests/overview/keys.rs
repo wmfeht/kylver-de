@@ -896,3 +896,87 @@ fn catalog_name_ignores_empty_leaf_and_blank_name_entries() {
     state.dispatch(Action::OverviewSelectWindow(w_dot));
     assert_filter_bar_labels(&state, "1 app · 3 windows", "Switch to Dot Desktop App");
 }
+
+#[test]
+fn stashed_tutorial_labels_restore_destination_and_keeps_secondary_gimp_launch() {
+    let (_display, mut state) = test_state("kylver-overview-449-labels", Size::new(1280, 720));
+    let w_browser = add_window(&mut state, "org.mozilla.firefox", "GIMP Tutorial");
+    let _w_term = add_window(&mut state, "foot", "Terminal");
+    state.dispatch(Action::StashWindow(w_browser));
+    state.dispatch(Action::SyncAppCatalog(vec![
+        catalog_entry("org.gimp.GIMP", "GIMP", "gimp", "gimp"),
+        catalog_entry("firefox", "Firefox", "org.mozilla.firefox", "firefox"),
+    ]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+
+    assert_eq!(
+        state.core.overview().filtered_items,
+        vec![
+            OverviewItemId::Window(w_browser),
+            OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()),
+        ]
+    );
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Restore Firefox to WS 1");
+
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Right")));
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Launch GIMP");
+
+    // Back to browser, Enter restores it to WS 1.
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Left")));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Return")));
+    assert!(!state.core.is_overview_active());
+    assert!(!state.core.is_window_stashed(w_browser));
+    assert_eq!(state.core.focused_window(), Some(w_browser));
+
+    // Zero-launch-card preference suppresses secondary exact ghost card.
+    state.dispatch(Action::StashWindow(w_browser));
+    state.core.set_overview_config(260.0, 0);
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert_eq!(
+        state.core.overview().filtered_items,
+        vec![OverviewItemId::Window(w_browser)]
+    );
+    let spec = crate::state::overview::build_overview_filter_bar_spec(&state, 480);
+    assert_eq!(kylver_ssd::filter_bar_action_label(&spec), None);
+}
+
+#[test]
+fn stashed_tutorial_multimonitor_destination_and_missing_output_label() {
+    let (_display, mut state) = test_state("kylver-overview-449-multi", Size::new(1280, 720));
+    state.dispatch(Action::OutputAdded(kylver_core::OutputCoreState {
+        id: kylver_core::OutputId(2),
+        name: "DP-2".to_owned(),
+        logical_rect: kylver_core::Rect::new(1280.0, 0.0, 1280.0, 720.0),
+        scale_120: 120,
+        transform: 0,
+        insets: kylver_core::OutputInsets::default(),
+        active_workspace: 2,
+        prev_workspace: 2,
+        mirror_of: None,
+        enabled: true,
+    }));
+    let w_browser = add_window(&mut state, "org.mozilla.firefox", "GIMP Tutorial");
+    state.dispatch(Action::StashWindow(w_browser));
+    state.dispatch(Action::SyncAppCatalog(vec![
+        catalog_entry("org.gimp.GIMP", "GIMP", "gimp", "gimp"),
+        catalog_entry("firefox", "Firefox", "org.mozilla.firefox", "firefox"),
+    ]));
+    state.dispatch(Action::FocusOutput {
+        id: kylver_core::OutputId(2),
+    });
+    state.dispatch(Action::SwitchWorkspace(2));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Restore Firefox to DP-2 · WS 2");
+
+    state.dispatch(Action::OutputRemoved {
+        id: kylver_core::OutputId::DEFAULT,
+    });
+    state.dispatch(Action::OutputRemoved {
+        id: kylver_core::OutputId(2),
+    });
+    let spec = crate::state::overview::build_overview_filter_bar_spec(&state, 480);
+    assert_eq!(kylver_ssd::filter_bar_action_label(&spec), None);
+}

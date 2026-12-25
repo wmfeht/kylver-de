@@ -31,6 +31,7 @@ mod overview_global;
 mod overview_guards;
 mod overview_layout;
 mod overview_navigation;
+mod overview_secondary_launch;
 mod overview_selection;
 mod overview_stash;
 mod per_monitor_workspaces;

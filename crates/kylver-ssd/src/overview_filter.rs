@@ -39,7 +39,10 @@ pub const OVERVIEW_HUD_WIDTH_BUCKET_PX: u32 = 16;
 pub enum OverviewSelectedAction {
     Launch(String),
     Switch(String),
-    Restore(String),
+    Restore {
+        target: String,
+        destination: Option<String>,
+    },
 }
 
 /// Declarative specification of the in-compositor overview live-filter HUD pill.
@@ -180,17 +183,34 @@ pub fn filter_bar_match_count_label(spec: &OverviewFilterBarSpec) -> String {
     spec.match_count().label()
 }
 
-#[must_use]
-pub fn filter_bar_action_label(spec: &OverviewFilterBarSpec) -> Option<String> {
-    let action = spec.selected_action.as_ref()?;
-    let (verb, fallback, raw_name) = match action {
-        OverviewSelectedAction::Launch(name) => ("Launch", "app", name.as_str()),
-        OverviewSelectedAction::Switch(name) => ("Switch to", "window", name.as_str()),
-        OverviewSelectedAction::Restore(name) => ("Restore", "window", name.as_str()),
-    };
+fn format_action_label(verb: &str, fallback: &str, raw_name: &str) -> String {
     let name = raw_name.trim();
     let target = if name.is_empty() { fallback } else { name };
-    Some(format!("{verb} {target}"))
+    format!("{verb} {target}")
+}
+
+#[must_use]
+pub fn filter_bar_action_label(spec: &OverviewFilterBarSpec) -> Option<String> {
+    match spec.selected_action.as_ref()? {
+        OverviewSelectedAction::Launch(name) => Some(format_action_label("Launch", "app", name)),
+        OverviewSelectedAction::Switch(name) => {
+            Some(format_action_label("Switch to", "window", name))
+        }
+        OverviewSelectedAction::Restore {
+            target,
+            destination,
+        } => {
+            let base = format_action_label("Restore", "window", target);
+            match destination
+                .as_deref()
+                .map(str::trim)
+                .filter(|dest| !dest.is_empty())
+            {
+                Some(dest) => Some(format!("{base} to {dest}")),
+                None => Some(base),
+            }
+        }
+    }
 }
 
 /// Computes the deterministic 64-bit FNV-1a cache key for an [`OverviewFilterBarSpec`] at
@@ -225,9 +245,19 @@ impl OverviewFilterBarSpec {
                 hasher.mix_u64(2);
                 hasher.mix_str(name);
             }
-            Some(OverviewSelectedAction::Restore(name)) => {
+            Some(OverviewSelectedAction::Restore {
+                target,
+                destination,
+            }) => {
                 hasher.mix_u64(3);
-                hasher.mix_str(name);
+                hasher.mix_str(target);
+                match destination {
+                    Some(dest) => {
+                        hasher.mix_u64(1);
+                        hasher.mix_str(dest);
+                    }
+                    None => hasher.mix_u64(0),
+                }
             }
         }
         hasher.mix_u32(self.workspace);
