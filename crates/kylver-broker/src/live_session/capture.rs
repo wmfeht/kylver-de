@@ -8,6 +8,7 @@ use crate::capture::annotate::{AnnotationRequest, MarkCandidate, annotate_captur
 use crate::capture::auth::CapturedFrame;
 use crate::capture::{FrameIdentity, Rect, RgbaFrame, SurfaceGeometry};
 
+use super::atspi::is_password_role;
 use super::refs::StoredMark;
 
 pub struct AnnotateOutcome {
@@ -98,8 +99,13 @@ pub struct AnnotateInput<'a> {
     pub structural_revision: u64,
     pub png_bytes: Vec<u8>,
     pub size: [u32; 2],
+    pub origin_logical: [f64; 2],
+    pub scale_120: u32,
+    pub transform: u8,
+    pub crop_offset_px: [u32; 2],
     pub annotation: Option<&'a Annotation>,
     pub controls: &'a [BoundControl],
+    pub control_refs: &'a [String],
 }
 
 pub fn maybe_annotate(input: AnnotateInput<'_>) -> Result<AnnotateOutcome, ErrorCode> {
@@ -115,18 +121,13 @@ pub fn maybe_annotate(input: AnnotateInput<'_>) -> Result<AnnotateOutcome, Error
         return Err(ErrorCode::Unsupported);
     }
     let captured = build_captured_frame(&input)?;
-    let candidates = build_mark_candidates(input.controls);
+    let candidates = build_mark_candidates(input.controls, input.origin_logical);
     let req = annotation_request(annotation);
     let annotated = annotate_capture(&captured, &candidates, &req)?;
     let marks = annotated
         .marks
         .into_iter()
-        .map(|mark| StoredMark {
-            mark: mark.mark,
-            bounds_px: mark.bounds_px,
-            role: mark.role,
-            name: mark.name,
-        })
+        .map(|mark| to_stored_mark(mark, input.controls, input.control_refs))
         .collect();
     Ok(AnnotateOutcome {
         png: annotated.png,
@@ -136,8 +137,51 @@ pub fn maybe_annotate(input: AnnotateInput<'_>) -> Result<AnnotateOutcome, Error
     })
 }
 
+fn to_stored_mark(
+    mark: crate::capture::annotate::EmittedMark,
+    controls: &[BoundControl],
+    control_refs: &[String],
+) -> StoredMark {
+    let idx = mark.candidate_id.saturating_sub(1) as usize;
+    let bounds_logical = controls.get(idx).map_or([0.0; 4], |c| c.bounds_logical);
+    let control_ref = control_refs
+        .get(idx)
+        .cloned()
+        .or_else(|| controls.get(idx).map(|c| c.object_path.clone()))
+        .unwrap_or_default();
+    StoredMark {
+        mark: mark.mark,
+        control_ref,
+        bounds_px: mark.bounds_px,
+        tag_bounds_px: mark.tag_bounds_px,
+        bounds_logical,
+        role: mark.role,
+        name: mark.name,
+        name_status: mark.name_status,
+    }
+}
+
+fn unrotated_logical_size(displayed: [u32; 2], scale_120: u32, transform: u8) -> [u32; 2] {
+    let (unrot_w, unrot_h) = match transform {
+        1 | 3 => (displayed[1], displayed[0]),
+        _ => (displayed[0], displayed[1]),
+    };
+    let scale = u64::from(scale_120);
+    let to_logical = |px: u32| ((u64::from(px) * 120 + scale / 2) / scale).max(1) as u32;
+    [to_logical(unrot_w), to_logical(unrot_h)]
+}
+
 fn build_captured_frame(input: &AnnotateInput<'_>) -> Result<CapturedFrame, ErrorCode> {
     let frame = decode_png(&input.png_bytes)?;
+    let scale_120 = input.scale_120.max(1);
+    let transform = if input.transform <= 3 {
+        input.transform
+    } else {
+        0
+    };
+    let full_w = frame.width().saturating_add(input.crop_offset_px[0]);
+    let full_h = frame.height().saturating_add(input.crop_offset_px[1]);
+    let size_logical = unrotated_logical_size([full_w, full_h], scale_120, transform);
     Ok(CapturedFrame {
         capture_id: input.capture_id.to_owned(),
         surface: String::new(),
@@ -151,34 +195,47 @@ fn build_captured_frame(input: &AnnotateInput<'_>) -> Result<CapturedFrame, Erro
         },
         geometry: SurfaceGeometry {
             origin_logical: [0.0, 0.0],
-            size_logical: [frame.width(), frame.height()],
-            scale_120: 120,
-            transform: 0,
+            size_logical,
+            scale_120,
+            transform,
         },
         surface_origin_px: [0, 0],
-        crop_offset_px: [0, 0],
+        crop_offset_px: input.crop_offset_px,
         native_frame: frame,
         png: input.png_bytes.clone(),
     })
 }
 
-fn build_mark_candidates(controls: &[BoundControl]) -> Vec<MarkCandidate> {
+fn build_mark_candidates(
+    controls: &[BoundControl],
+    origin_logical: [f64; 2],
+) -> Vec<MarkCandidate> {
     controls
         .iter()
         .enumerate()
-        .map(|(idx, control)| MarkCandidate {
-            id: (idx + 1) as u32,
-            role: control.role.clone(),
-            name: None,
-            name_status: NameStatus::Missing,
-            states: Vec::new(),
-            actions: Vec::new(),
-            bounds_logical: control.bounds_logical,
-            visible: true,
-            enabled: true,
-            interactive: true,
-            key: Some(control.object_path.clone()),
-            parent: None,
+        .map(|(idx, control)| {
+            let name_status = if control.name.is_some() {
+                NameStatus::Ok
+            } else if is_password_role(&control.role) {
+                NameStatus::Redacted
+            } else {
+                NameStatus::Missing
+            };
+            let [x, y, w, h] = control.bounds_logical;
+            MarkCandidate {
+                id: (idx + 1) as u32,
+                role: control.role.clone(),
+                name: control.name.clone(),
+                name_status,
+                states: Vec::new(),
+                actions: Vec::new(),
+                bounds_logical: [x - origin_logical[0], y - origin_logical[1], w, h],
+                visible: true,
+                enabled: true,
+                interactive: true,
+                key: Some(control.object_path.clone()),
+                parent: None,
+            }
         })
         .collect()
 }
