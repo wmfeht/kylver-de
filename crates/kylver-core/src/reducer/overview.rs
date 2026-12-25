@@ -555,6 +555,9 @@ fn apply_overview_filter_for_sections(
         .filter(|item| ranked.contains(item))
         .cloned();
 
+    if state.overview.selected_item != next_selected {
+        state.overview.reveal_action = None;
+    }
     state.overview.filtered_items = ranked;
     state.overview.selected_item = next_selected;
     state.overview.hovered_item = next_hovered;

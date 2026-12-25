@@ -26,8 +26,7 @@ fn assert_launch_badges(engine: &mut SsdEngine, tokens: &SemanticTokens, look: &
                 workspace: 1,
                 max_width: 400,
             }),
-            tokens,
-            1,
+            ThemeRef::new(tokens, 1),
         )
     };
     let ghost_only_bar = filter(0, 2);

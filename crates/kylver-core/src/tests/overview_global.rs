@@ -277,6 +277,59 @@ fn offscreen_filtered_stash_reveals_first_and_keeps_hover_independent() {
 }
 
 #[test]
+fn removing_revealed_window_clears_reveal_action_on_fallback_selection() {
+    let mut state = CompositorState::new(Size::new(1280, 720));
+    let _first = add_named_window(&mut state, 1, "firefox", "First");
+    let second = add_named_window(&mut state, 1, "foot", "Second");
+    let notes = add_named_window(&mut state, 2, "org.example.doc", "Notes");
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(second));
+    let _ = reduce(&mut state, Action::OverviewScrollY(1200.0));
+
+    let guard_fx = reduce(&mut state, Action::ToggleStashSelectedInOverview);
+    assert!(guard_fx.is_empty(), "{guard_fx:?}");
+    assert_eq!(
+        state.overview().reveal_action,
+        Some(OverviewTargetAction::Stash)
+    );
+
+    let _ = reduce(&mut state, Action::WindowRemoved { id: second });
+    assert_eq!(state.overview().selected, Some(notes));
+    assert_eq!(state.overview().reveal_action, None);
+}
+
+#[test]
+fn filter_reflow_clearing_revealed_selection_clears_reveal_action() {
+    let mut state = CompositorState::new(Size::new(1280, 720));
+    let terms: Vec<WindowId> = (1..=12)
+        .map(|i| add_named_window(&mut state, 1, "foot", &format!("Project {i}")))
+        .collect();
+    let (proj1, proj2) = (terms[0], terms[1]);
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::OverviewSetFilter("foot".to_owned()));
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(proj1));
+    let _ = reduce(&mut state, Action::OverviewPanCamera(4000.0));
+
+    let guard_fx = reduce(&mut state, Action::ToggleStashSelectedInOverview);
+    assert!(guard_fx.is_empty(), "{guard_fx:?}");
+    assert_eq!(
+        state.overview().reveal_action,
+        Some(OverviewTargetAction::Stash)
+    );
+
+    let _ = reduce(
+        &mut state,
+        Action::WindowMetadataChanged {
+            id: proj1,
+            app_id: "org.example.other".to_owned(),
+            title: "Renamed".to_owned(),
+        },
+    );
+    assert_eq!(state.overview().selected, Some(proj2));
+    assert_eq!(state.overview().reveal_action, None);
+}
+
+#[test]
 fn viewport_check_falls_back_to_midpoint_when_card_exceeds_small_viewport() {
     let card = OverviewCardGeometry {
         item: OverviewItemId::Window(WindowId(1)),

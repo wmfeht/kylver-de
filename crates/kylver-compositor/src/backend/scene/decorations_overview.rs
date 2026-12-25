@@ -14,7 +14,7 @@ use kylver_gpu::{
 };
 use kylver_ssd::{
     DEFAULT_LABEL_HEIGHT, OverviewEmptyStateSpec, OverviewFilterBarSpec, OverviewGhostCardSpec,
-    OverviewSectionHeaderSpec, OverviewTargetStripSpec, SsdEngine, WindowLabelSpec,
+    OverviewSectionHeaderSpec, OverviewTargetStripSpec, SsdEngine, ThemeRef, WindowLabelSpec,
 };
 use kylver_tokens::SemanticTokens;
 use tracing::warn;
@@ -106,8 +106,8 @@ impl StageBSceneHost {
                 accent,
                 is_empty_placeholder: sec.is_empty_placeholder,
             };
-            let compiled =
-                ssd_engine.compile_overview_section_header(&spec, ov.tokens, ov.theme_rev);
+            let compiled = ssd_engine
+                .compile_overview_section_header(&spec, ThemeRef::new(ov.tokens, ov.theme_rev));
             keep_section_keys.insert(compiled.cache_key);
             let res = self.decoration_host.render_overview_section_header(
                 ov.ctx,
@@ -127,8 +127,10 @@ impl StageBSceneHost {
         let show_hint = sec.is_empty_placeholder
             && is_y_span_visible(hint_y, EMPTY_SECTION_PLACEHOLDER_HEIGHT, ov.viewport);
         let empty_hint = if show_hint {
-            let compiled =
-                ssd_engine.compile_overview_empty_workspace_hint(width_px, ov.tokens, ov.theme_rev);
+            let compiled = ssd_engine.compile_overview_empty_workspace_hint(
+                width_px,
+                ThemeRef::new(ov.tokens, ov.theme_rev),
+            );
             keep_section_keys.insert(compiled.cache_key);
             let res = self.decoration_host.render_overview_section_header(
                 ov.ctx,
@@ -244,10 +246,9 @@ impl StageBSceneHost {
             hovered: card.hovered,
             has_external_icon_texture: ghost_icon_view.is_some(),
         };
-        let compiled =
-            state
-                .ssd_engine
-                .compile_overview_ghost_card(&ghost_spec, ov.tokens, ov.theme_rev);
+        let compiled = state
+            .ssd_engine
+            .compile_overview_ghost_card(&ghost_spec, ThemeRef::new(ov.tokens, ov.theme_rev));
         keep_ghost_keys.insert(compiled.cache_key);
         let res = self.decoration_host.render_overview_ghost_card(
             ov.ctx,
@@ -284,8 +285,7 @@ impl StageBSceneHost {
         let (filter_spec, show_empty, updated) = hud_args;
         let compiled = state.ssd_engine.compile_overview_hud(
             kylver_ssd::OverviewHudSpec::FilterBar(&filter_spec),
-            ov.tokens,
-            ov.theme_rev,
+            ThemeRef::new(ov.tokens, ov.theme_rev),
         );
         let res = self.decoration_host.render_overview_filter_bar(
             ov.ctx,
@@ -310,8 +310,7 @@ impl StageBSceneHost {
         };
         let compiled_empty = state.ssd_engine.compile_overview_hud(
             kylver_ssd::OverviewHudSpec::EmptyState(&empty_spec),
-            ov.tokens,
-            ov.theme_rev,
+            ThemeRef::new(ov.tokens, ov.theme_rev),
         );
         let res_empty = self.decoration_host.render_overview_empty_state(
             ov.ctx,
@@ -402,8 +401,7 @@ impl StageBSceneHost {
         };
         let compiled = state.ssd_engine.compile_overview_hud(
             kylver_ssd::OverviewHudSpec::TargetStrip(&spec),
-            ov.tokens,
-            ov.theme_rev,
+            ThemeRef::new(ov.tokens, ov.theme_rev),
         );
         let res = self.decoration_host.render_overview_target_strip(
             ov.ctx,
