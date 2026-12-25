@@ -14,7 +14,8 @@ use super::{
 };
 use crate::readable_accent_ink;
 use crate::start_menu::state::{
-    ContextMenuOrigin, LIST_VIEWPORT_KEY, SearchRow, SearchSection, StartMenuState, row_element_key,
+    ContextMenuOrigin, LIST_VIEWPORT_KEY, SearchRow, SearchSection, StartMenuState, ViewMode,
+    row_element_key,
 };
 
 #[derive(Clone, Copy)]
@@ -41,25 +42,29 @@ impl Lists<'_> {
         col().key(key).w_full().px(12.0).gap(2.0)
     }
 
-    pub(super) fn browse(&self, breadcrumbs: &[String]) -> El {
-        let state = self.state;
-        let look = self.look;
-        let kit = &look.kit;
-        let trail = breadcrumbs_trail(breadcrumbs, look, self.mode);
-        let route_header = row()
+    fn browse_header(&self, breadcrumbs: &[String], trailing: El) -> El {
+        let trail = breadcrumbs_trail(breadcrumbs, self.look, self.mode);
+        row()
             .key("startmenu-browse-header")
             .w_full()
             .px(12.0)
             .pt(10.0)
             .pb(6.0)
+            .gap(8.0)
             .items_center()
             .child(trail)
             .child(spacer())
-            .child(
-                text(format!("{} items", state.browse_rows.len()))
-                    .font(scaled_font(look, kit.ty.small))
-                    .color(kit.c.text_weak),
-            );
+            .child(trailing)
+    }
+
+    pub(super) fn browse(&self, breadcrumbs: &[String]) -> El {
+        let state = self.state;
+        let look = self.look;
+        let kit = &look.kit;
+        let count_el = text(format!("{} items", state.browse_rows.len()))
+            .font(scaled_font(look, kit.ty.small))
+            .color(kit.c.text_weak);
+        let route_header = self.browse_header(breadcrumbs, count_el);
 
         if self.mode == RenderMode::Interactive && state.browse_rows.is_empty() {
             return col().w_full().grow(1.0).child(route_header).child(
@@ -82,32 +87,89 @@ impl Lists<'_> {
             .shrink()
             .min_h(0.0)
             .child(route_header)
-            .child(self.viewport("Browse items", list_col))
+            .child(self.viewport("Browse items".to_owned(), list_col))
+    }
+
+    fn scoped_search(&self) -> Option<(&str, &[String], String)> {
+        if self.state.is_command_mode() {
+            return None;
+        }
+        match &self.state.mode {
+            ViewMode::Browse { route, breadcrumbs } => Some((
+                route.as_str(),
+                breadcrumbs.as_slice(),
+                self.state.header_title(),
+            )),
+            ViewMode::Home => None,
+        }
+    }
+
+    fn search_rows_list(&self) -> El {
+        let mut list_col = Self::rows("startmenu-search-rows").py(8.0);
+        let mut last_section: Option<SearchSection> = None;
+        for (idx, SearchRow { section, row }) in self
+            .visible_rows(&self.state.search_rows)
+            .iter()
+            .enumerate()
+        {
+            if last_section != Some(*section) {
+                list_col = list_col.child(section_label(section.title(), self.look));
+                last_section = Some(*section);
+            }
+            list_col = list_col.child(self.display_row(row, idx, ListRowTarget::Search));
+        }
+        list_col
+    }
+
+    fn search_header_trailing(&self, count: usize) -> El {
+        let count_text = match count {
+            1 => "1 match".to_owned(),
+            n => format!("{n} matches"),
+        };
+        let mut trailing = row().gap(8.0).items_center().shrink().child(
+            text(count_text)
+                .font(scaled_font(self.look, self.look.kit.ty.small))
+                .color(self.look.kit.c.text_weak),
+        );
+        if count > 0 {
+            trailing = trailing.child(search_everywhere_button(
+                self.look, self.mode, "Ctrl+↵", false,
+            ));
+        }
+        trailing
     }
 
     pub(super) fn search(&self) -> El {
         let state = self.state;
-        let look = self.look;
-        if state.search_rows.is_empty() {
-            return search_empty_state(state.is_command_mode(), look);
-        }
+        let scoped = self.scoped_search();
+        let body = if state.search_rows.is_empty() {
+            let scope_empty = scoped
+                .as_ref()
+                .map(|(route, _, title)| (*route, title.as_str()));
+            search_empty_state(state.is_command_mode(), scope_empty, self.look, self.mode)
+        } else {
+            let list_label = scoped.as_ref().map_or_else(
+                || "Search results".to_owned(),
+                |(_, _, t)| format!("Search results in {t}"),
+            );
+            self.viewport(list_label, self.search_rows_list())
+        };
 
-        let mut list_col = Self::rows("startmenu-search-rows").py(8.0);
-        let mut last_section: Option<SearchSection> = None;
-        for (idx, SearchRow { section, row }) in
-            self.visible_rows(&state.search_rows).iter().enumerate()
-        {
-            if last_section != Some(*section) {
-                list_col = list_col.child(section_label(section.title(), look));
-                last_section = Some(*section);
-            }
-
-            list_col = list_col.child(self.display_row(row, idx, ListRowTarget::Search));
-        }
-        self.viewport("Search results", list_col)
+        let Some((_, breadcrumbs, _)) = scoped else {
+            return body;
+        };
+        let trailing = self.search_header_trailing(state.search_rows.len());
+        col()
+            .key("startmenu-search-body")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(self.browse_header(breadcrumbs, trailing))
+            .child(body)
     }
 
-    fn viewport(&self, label: &'static str, content: El) -> El {
+    fn viewport(&self, label: String, content: El) -> El {
         let key = LIST_VIEWPORT_KEY;
         let viewport = content_viewport(key, content).role("listbox").label(label);
         if self.mode == RenderMode::Component {
@@ -203,20 +265,88 @@ fn breadcrumbs_trail(breadcrumbs: &[String], look: &KylverLook, mode: RenderMode
     trail
 }
 
-fn search_empty_state(command_mode: bool, look: &KylverLook) -> El {
+fn search_everywhere_button(
+    look: &KylverLook,
+    mode: RenderMode,
+    shortcut: &'static str,
+    primary: bool,
+) -> El {
+    let kit = &look.kit;
+    let (fill, border, fg) = if primary {
+        (
+            kit.alpha(look.accent, 0.16),
+            kit.alpha(look.border_accent, 0.45),
+            kit.c.text_accent,
+        )
+    } else {
+        (muted_pill_fill(look), kit.c.border_muted, kit.c.text_base)
+    };
+    let mut btn = row()
+        .key("startmenu-search-everywhere-btn")
+        .role("button")
+        .label("Search everywhere")
+        .px(if primary { 12.0 } else { 8.0 })
+        .py(if primary { 6.0 } else { 3.0 })
+        .gap(6.0)
+        .items_center()
+        .radius(radius_px(look, 4.0))
+        .fill(fill)
+        .border(1.0, border)
+        .child(look.icon_el(
+            IconName::Search,
+            if primary { 13.0 } else { 11.0 },
+            if primary {
+                kit.c.icon_accent
+            } else {
+                kit.c.icon_muted
+            },
+        ))
+        .child(
+            text("Search everywhere")
+                .font(scaled_font(look, kit.ty.small_medium))
+                .color(fg),
+        )
+        .child(badge_pill(shortcut, look, primary));
+    if mode == RenderMode::Interactive {
+        btn = btn.hover(kit.c.hover).cursor(Cursor::Pointer).on_press(
+            |s: &mut StartMenuState, tx: &mut Tx| {
+                s.search_everywhere(Some(tx));
+            },
+        );
+    }
+    btn
+}
+
+fn scoped_empty_detail(route: &str, scope: &str) -> String {
+    match route {
+        "windows" => "Only open windows were searched.".to_owned(),
+        "apps" => "Only installed apps were searched.".to_owned(),
+        "recent" => "Only recent files were searched.".to_owned(),
+        _ => format!("Only items in {scope} were searched."),
+    }
+}
+
+fn search_empty_state(
+    command_mode: bool,
+    scope: Option<(&str, &str)>,
+    look: &KylverLook,
+    mode: RenderMode,
+) -> El {
     let kit = &look.kit;
     let (icon, message) = if command_mode {
         (
             IconName::Terminal,
-            "Type a command to run · Tab completes $PATH · Shift+Enter runs in terminal",
+            "Type a command to run · Tab completes $PATH · Shift+Enter runs in terminal".to_owned(),
         )
+    } else if let Some((_, scope_label)) = scope {
+        (IconName::Search, format!("No matches in {scope_label}"))
     } else {
         (
             IconName::Search,
-            "No matching apps, open windows, files, or actions",
+            "No matching apps, open windows, files, or actions".to_owned(),
         )
     };
-    col()
+    let mut empty = col()
         .key("startmenu-search-empty")
         .w_full()
         .grow(1.0)
@@ -228,7 +358,21 @@ fn search_empty_state(command_mode: bool, look: &KylverLook) -> El {
             text(message)
                 .font(scaled_font(look, kit.ty.ui))
                 .color(kit.c.text_weak),
-        )
+        );
+    if let Some((route, scope_label)) = scope {
+        empty = empty
+            .child(
+                text(scoped_empty_detail(route, scope_label))
+                    .font(scaled_font(look, kit.ty.small))
+                    .color(kit.c.text_weak),
+            )
+            .child(
+                row()
+                    .pt(6.0)
+                    .child(search_everywhere_button(look, mode, "↵", true)),
+            );
+    }
+    empty
 }
 
 fn section_label(label: &str, look: &KylverLook) -> El {

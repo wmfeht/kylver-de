@@ -84,6 +84,9 @@ impl StartMenuState {
     }
 
     pub(super) fn handle_ctrl_key(&mut self, key: &Key, tx: &mut Tx) -> bool {
+        if *key == Key::Enter {
+            return self.handle_ctrl_enter(tx);
+        }
         match ctrl_shortcut(key, tx) {
             Some('c') => {
                 return self.query.anchor == self.query.focus && self.try_copy_calculator_row(tx);
@@ -96,6 +99,16 @@ impl StartMenuState {
             Some('r') => self.trigger_reload_theme(),
             Some(',') => self.trigger_open_settings(Some(tx)),
             _ => return false,
+        }
+        true
+    }
+
+    fn handle_ctrl_enter(&mut self, tx: &mut Tx) -> bool {
+        if !self.is_searching() || self.search_scope_route().is_none() {
+            return false;
+        }
+        if !tx.key_repeat() {
+            self.search_everywhere(Some(tx));
         }
         true
     }

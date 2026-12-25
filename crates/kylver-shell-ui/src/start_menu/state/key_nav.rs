@@ -69,13 +69,21 @@ impl StartMenuState {
             Key::PageUp => self.step_selection(-PAGE_STEP, Some(tx)),
             Key::Enter => {
                 if !tx.key_repeat() {
-                    self.activate_selected_with_shift(ev.mods.shift, Some(tx));
+                    self.confirm_enter(ev.mods.shift, tx);
                 }
             }
             _ if self.query.text.is_empty() => return self.handle_empty_query_key(&ev.key, tx),
             _ => return false,
         }
         true
+    }
+
+    fn confirm_enter(&mut self, shift: bool, tx: &mut Tx) {
+        if self.is_empty_scoped_search() {
+            self.search_everywhere(Some(tx));
+        } else {
+            self.activate_selected_with_shift(shift, Some(tx));
+        }
     }
 
     fn handle_tab(&mut self, shift: bool, tx: &mut Tx) {

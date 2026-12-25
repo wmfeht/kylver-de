@@ -9,6 +9,7 @@ mod power;
 mod rendering;
 mod routes;
 mod search;
+mod search_scope;
 mod selection_refresh;
 
 use std::path::PathBuf;
