@@ -102,6 +102,13 @@ fn late_ghost_affinity_routes_across_outputs_with_same_workspace_number() {
 fn floating_ssd_configure_subtracts_chrome_and_expands_fixed_size_windows() {
     let (mut display, mut state, mut client) =
         desktop("kylver-floating-ssd-size-test", Size::new(1920, 1080));
+    state.dispatch(Action::SetAvailableLayouts {
+        layouts: vec![
+            kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+            kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+        ],
+        default_layout: kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+    });
     let window = client.shell(6, 5).window();
     let win_id = client.map(&mut display, &mut state, &window);
     state.dispatch(Action::SetFloatingRect {
@@ -175,6 +182,13 @@ fn assert_maximized_content(state: &KylverState, win_id: WindowId, client: &Desk
 fn wayland_toplevel_maximize_and_unmaximize_configure_state_and_restore_rect() {
     let (mut display, mut state, mut client) =
         desktop("kylver-wayland-maximize-test", Size::new(1600, 900));
+    state.dispatch(Action::SetAvailableLayouts {
+        layouts: vec![
+            kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+            kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+        ],
+        default_layout: kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+    });
     state.dispatch(Action::SetTopInset(36));
     let window = client.shell(6, 6).window();
     let win_id = client.map(&mut display, &mut state, &window);

@@ -6,8 +6,8 @@
 use std::time::Instant;
 
 use kylver_core::{
-    Action, DecorationStyle, InitialWindowPlacement, Rect, StashSuspendState, WindowId,
-    WindowSizeHints, WorkspaceKey, rules::InitialPlacement,
+    Action, InitialWindowPlacement, Rect, StashSuspendState, WindowId, WindowSizeHints,
+    WorkspaceKey, rules::InitialPlacement,
 };
 use smithay::{
     desktop::{PopupManager, find_popup_root_surface},
@@ -362,18 +362,13 @@ impl KylverState {
         &self,
         managed: &ManagedWindow,
         raw_hints: WindowSizeHints,
-        floating_initial: bool,
         key: WorkspaceKey,
         is_focused: bool,
     ) -> WindowSizeHints {
         if raw_hints == WindowSizeHints::UNCONSTRAINED {
             return WindowSizeHints::UNCONSTRAINED;
         }
-        let style = if floating_initial || self.core.is_workspace_key_floating_layout(key) {
-            DecorationStyle::FloatingTitlebar
-        } else {
-            DecorationStyle::TilingBorder
-        };
+        let style = self.core.floating_decoration_style_for_key(key);
         let insets = crate::ssd_input::ssd_insets_for_managed(
             self,
             managed,
@@ -434,13 +429,8 @@ impl KylverState {
             raw_hints,
             should_focus,
         );
-        let size_hints = self.initial_wayland_size_hints(
-            &managed,
-            raw_hints,
-            floating_rect.is_some(),
-            target_key,
-            should_focus,
-        );
+        let size_hints =
+            self.initial_wayland_size_hints(&managed, raw_hints, target_key, should_focus);
 
         self.enter_surface_on_focused_output(&wl_surface);
         self.windows.insert(id, managed);

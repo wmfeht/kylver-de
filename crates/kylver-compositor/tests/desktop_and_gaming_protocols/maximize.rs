@@ -64,7 +64,7 @@ fn check_fullscreen_parent(floating: bool) {
 
 #[test]
 fn client_maximize_hidden_unset_configures_restored_content_before_commit() {
-    let mut desktop = Desktop::with_layout("kylver.master");
+    let mut desktop = Desktop::with_layout("kylver.floating");
     let (win, id, rect) = maximized_float(&mut desktop);
     desktop.state.dispatch(Action::SwitchWorkspace(2));
     desktop.pump();

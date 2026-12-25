@@ -288,7 +288,7 @@ impl KylverState {
         let insets = crate::ssd_input::ssd_insets_for_managed(
             self,
             managed,
-            kylver_core::DecorationStyle::FloatingTitlebar,
+            self.core.floating_decoration_style_for_key(key),
             is_focused,
             kylver_ssd::SsdNegotiationPolicy::default(),
         );

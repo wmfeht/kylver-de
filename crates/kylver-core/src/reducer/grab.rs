@@ -618,7 +618,6 @@ pub(crate) fn apply_active_move_pose(state: &mut CompositorState) {
         start_pointer,
         start_rect,
         current_pointer,
-        was_floating,
         ..
     }) = state.active_grab.as_ref()
     else {
@@ -649,8 +648,7 @@ pub(crate) fn apply_active_move_pose(state: &mut CompositorState) {
     win.desired_pose.hidden = false;
     win.desired_pose.tab_strip = None;
     if win.desired_pose.decorations == DecorationStyle::None {
-        let floating_chrome = was_floating || win.floating || is_floating_ws;
-        win.desired_pose.decorations = if floating_chrome {
+        win.desired_pose.decorations = if is_floating_ws {
             DecorationStyle::FloatingTitlebar
         } else {
             DecorationStyle::TilingBorder

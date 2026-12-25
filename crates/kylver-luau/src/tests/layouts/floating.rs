@@ -140,7 +140,7 @@ fn assert_pinned_properties(p2: &kylver_core::WindowPose, pinned_rect: Rect, lay
         p2.rect, pinned_rect,
         "{layout_id} must preserve pinned floating_rect"
     );
-    assert_eq!(p2.decorations, DecorationStyle::FloatingTitlebar);
+    assert_eq!(p2.decorations, DecorationStyle::TilingBorder);
     assert!(
         p2.hover_focusable,
         "{layout_id} pinned floating should be hover_focusable"

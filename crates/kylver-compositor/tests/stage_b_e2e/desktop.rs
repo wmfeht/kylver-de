@@ -109,16 +109,11 @@ fn assert_floating_window(rgba: &[u8], width: u32) {
         float_content_px[0] < 55 && float_content_px[1] > 190 && float_content_px[2] > 205,
         "floating Window 2 content must be bright cyan, got {float_content_px:?}"
     );
-    // The dark SSD titlebar occupies the top 32px of the floating rect (y=20..52).
-    let titlebar_px = pixel_at(rgba, width, 260, 28);
+    // On tiling layouts floating windows omit the SSD titlebar so client content extends to the top border.
+    let top_interior_px = pixel_at(rgba, width, 260, 28);
     assert!(
-        titlebar_px[1] < 140 && titlebar_px[2] < 150,
-        "SSD titlebar band must render dark chrome rather than cyan client buffer, got {titlebar_px:?}"
-    );
-    let titlebar_bright_pixels = count_pixels(rgba, width, (190..334, 24..48), bright_ssd);
-    assert!(
-        titlebar_bright_pixels > 20,
-        "FloatingTitlebar Rune SSD chrome must render visible title text / control icons, got {titlebar_bright_pixels} bright pixels"
+        top_interior_px[0] < 55 && top_interior_px[1] > 190 && top_interior_px[2] > 205,
+        "floating window on tiling layout must render cyan content without a titlebar band, got {top_interior_px:?}"
     );
 }
 

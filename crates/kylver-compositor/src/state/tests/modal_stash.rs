@@ -435,6 +435,13 @@ fn native_and_nested_modals_stash_restore_stack_block_clicks_and_cancel() {
 #[test]
 fn pre_stashed_dialog_becoming_modal_restores_on_parent_activation() {
     let mut h = ModalHarness::new("kylver-late-modal-stash-e2e");
+    h.state.dispatch(Action::SetAvailableLayouts {
+        layouts: vec![
+            kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+            kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+        ],
+        default_layout: kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+    });
     let parent_win = h.parent_win.clone();
     let (_late_win, late_id, late_role) = h.make_pre_stashed_modal(&parent_win, None);
     assert!(h.state.core.is_window_stashed(late_id));
@@ -498,6 +505,13 @@ fn pre_stashed_dialog_becoming_modal_restores_on_parent_activation() {
 #[test]
 fn multi_output_ssd_modal_restore_keeps_group_on_parent_output() {
     let mut h = ModalHarness::new("kylver-multi-output-ssd-modal-stash");
+    h.state.dispatch(Action::SetAvailableLayouts {
+        layouts: vec![
+            kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+            kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+        ],
+        default_layout: kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+    });
     let (out1, out2, parent_rect, late_win, late_id) = h.setup_second_output_modal();
 
     let crate::ssd_input::SsdPointerOutcome::HandledAction {

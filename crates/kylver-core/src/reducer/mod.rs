@@ -745,7 +745,7 @@ impl CompositorState {
             return DecorationStyle::None;
         }
         if !next.tiled {
-            return DecorationStyle::FloatingTitlebar;
+            return self.floating_decoration_style_for_key(win.workspace_key());
         }
         if next.maximized {
             return DecorationStyle::TilingBorder;

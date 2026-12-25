@@ -5,6 +5,13 @@ use super::*;
 #[test]
 fn ssd_hover_and_titlebar_drag_routing_respects_mod_drag() {
     let (_display, mut state) = create_test_state(Size::new(1280, 720));
+    state.dispatch(Action::SetAvailableLayouts {
+        layouts: vec![
+            kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+            kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+        ],
+        default_layout: kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+    });
     let rect = Rect::new(120.0, 90.0, 480.0, 320.0);
     let win_id = add_floating_window(&mut state, rect);
 
