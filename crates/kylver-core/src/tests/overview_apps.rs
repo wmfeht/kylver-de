@@ -161,3 +161,191 @@ fn sync_app_catalog_deduplicates_by_desktop_id_and_skips_empty_ids() {
     assert_eq!(ids, ["gimp", "firefox"]);
     assert_eq!(catalog[0].name, "GIMP Primary");
 }
+
+fn gimp_and_browser_overview() -> (CompositorState, WindowId, WindowId) {
+    let (mut state, w_browser) = search_overview();
+    let [w_gimp] = add_windows(&mut state);
+    let _ = reduce(
+        &mut state,
+        metadata(w_gimp, "gimp", "GNU Image Manipulation"),
+    );
+    let _ = reduce(&mut state, Action::OverviewSetFilter("gimp".to_owned()));
+    assert_eq!(
+        state.overview().selected_item,
+        Some(OverviewItemId::Window(w_gimp))
+    );
+    assert_eq!(state.overview().selection_notice, None);
+    (state, w_gimp, w_browser)
+}
+
+#[test]
+fn removing_selected_window_clears_launch_activation_and_requires_fresh_choice() {
+    let (mut state, w_gimp, w_weak) = gimp_and_browser_overview();
+
+    let fx = reduce(&mut state, Action::WindowRemoved { id: w_gimp });
+    assert_no_configure(&fx);
+    assert_eq!(state.overview().selected_item, None);
+    assert_eq!(
+        state.overview().selection_notice,
+        Some(OverviewSelectionNotice {
+            kind: OverviewSelectionNoticeKind::WindowClosed,
+            title: "GNU Image Manipulation".to_owned(),
+            app_id: "gimp".to_owned(),
+        })
+    );
+    assert_eq!(
+        state.overview().filtered_items,
+        vec![
+            OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()),
+            OverviewItemId::Window(w_weak),
+        ]
+    );
+
+    // Subsequent unrelated external update must not re-arm Launch behind the user's back.
+    let [w_extra] = add_windows(&mut state);
+    let _ = reduce(&mut state, metadata(w_extra, "foot", "Shell"));
+    assert_eq!(state.overview().selected_item, None);
+    assert!(state.overview().selection_notice.is_some());
+
+    // Confirming with no intervening navigation emits zero launches.
+    let empty_confirm = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    assert!(
+        !empty_confirm
+            .iter()
+            .any(|e| matches!(e, Effect::LaunchDesktopApp { .. }))
+    );
+
+    // Repro again, then explicitly select Launch -> emits exactly one LaunchDesktopApp.
+    let (mut state, w_gimp, _) = gimp_and_browser_overview();
+    let _ = reduce(&mut state, Action::WindowRemoved { id: w_gimp });
+    assert_eq!(state.overview().selected_item, None);
+    let _ = reduce(
+        &mut state,
+        Action::OverviewMoveSelection(OverviewDirection::Down),
+    );
+    assert_ghost_selected(&state);
+    assert_eq!(state.overview().selection_notice, None);
+    let launch_fx = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    let launches: Vec<_> = launch_fx
+        .iter()
+        .filter(|e| matches!(e, Effect::LaunchDesktopApp { .. }))
+        .collect();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(
+        launches[0],
+        &Effect::LaunchDesktopApp {
+            desktop_id: "org.gimp.GIMP".to_owned(),
+            target_workspace: 1,
+            target_output: OutputId::DEFAULT,
+        }
+    );
+}
+
+#[test]
+fn removing_selected_weak_or_stashed_window_clears_launch_fallback() {
+    // Weak window match selected while ghost card is at index 0.
+    let (mut state, w_weak) = search_overview();
+    let _ = reduce(&mut state, Action::OverviewSetFilter("gimp".to_owned()));
+    let _ = reduce(
+        &mut state,
+        Action::OverviewMoveSelection(OverviewDirection::Down),
+    );
+    assert_eq!(
+        state.overview().selected_item,
+        Some(OverviewItemId::Window(w_weak))
+    );
+    let _ = reduce(&mut state, Action::WindowRemoved { id: w_weak });
+    assert_eq!(state.overview().selected_item, None);
+    assert!(matches!(
+        state.overview().selection_notice,
+        Some(OverviewSelectionNotice {
+            kind: OverviewSelectionNoticeKind::WindowClosed,
+            ..
+        })
+    ));
+
+    // Stashed window (restore action) selected when removed.
+    let (mut state, w_gimp, _) = gimp_and_browser_overview();
+    let _ = reduce(&mut state, Action::StashWindow(w_gimp));
+    assert_eq!(
+        state.overview().selected_item,
+        Some(OverviewItemId::Window(w_gimp))
+    );
+    let _ = reduce(&mut state, Action::WindowRemoved { id: w_gimp });
+    assert_eq!(state.overview().selected_item, None);
+    assert_eq!(
+        state.overview().selection_notice.as_ref().map(|n| n.kind),
+        Some(OverviewSelectionNoticeKind::WindowClosed)
+    );
+}
+
+#[test]
+fn metadata_change_dropping_selected_window_clears_launch_fallback() {
+    let (mut state, w_gimp, _) = gimp_and_browser_overview();
+    let _ = reduce(&mut state, metadata(w_gimp, "other", "Other Window"));
+    assert_eq!(state.overview().selected_item, None);
+    assert_eq!(
+        state.overview().selection_notice,
+        Some(OverviewSelectionNotice {
+            kind: OverviewSelectionNoticeKind::SelectionChanged,
+            title: "GNU Image Manipulation".to_owned(),
+            app_id: "gimp".to_owned(),
+        })
+    );
+    let confirm_fx = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    assert!(
+        !confirm_fx
+            .iter()
+            .any(|e| matches!(e, Effect::LaunchDesktopApp { .. }))
+    );
+}
+
+#[test]
+fn removing_unrelated_window_retains_selection_and_typing_stays_fast() {
+    let (mut state, w_browser) = search_overview();
+    let [w_other] = add_windows(&mut state);
+    let _ = reduce(&mut state, metadata(w_other, "foot", "Terminal"));
+    let _ = reduce(&mut state, Action::OverviewSetFilter("firefox".to_owned()));
+    assert_eq!(
+        state.overview().selected_item,
+        Some(OverviewItemId::Window(w_browser))
+    );
+
+    let _ = reduce(&mut state, Action::WindowRemoved { id: w_other });
+    assert_eq!(
+        state.overview().selected_item,
+        Some(OverviewItemId::Window(w_browser))
+    );
+    assert_eq!(state.overview().selection_notice, None);
+
+    // Intentional typing still selects the ghost card immediately for fast launch.
+    let _ = reduce(&mut state, Action::OverviewSetFilter("gimp".to_owned()));
+    assert_ghost_selected(&state);
+    assert_eq!(state.overview().selection_notice, None);
+    let fx = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    assert!(fx.contains(&Effect::LaunchDesktopApp {
+        desktop_id: "org.gimp.GIMP".to_owned(),
+        target_workspace: 1,
+        target_output: OutputId::DEFAULT,
+    }));
+}

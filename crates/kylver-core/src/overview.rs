@@ -142,6 +142,19 @@ pub enum OverviewTargetAction {
     Stash,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverviewSelectionNoticeKind {
+    WindowClosed,
+    SelectionChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OverviewSelectionNotice {
+    pub kind: OverviewSelectionNoticeKind,
+    pub title: String,
+    pub app_id: String,
+}
+
 /// 2D spatial navigation direction inside overview mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OverviewDirection {
@@ -483,6 +496,7 @@ pub struct OverviewState {
     pub manual_scroll: bool,
     /// Guarded command currently revealing an off-screen selected window before a fresh press.
     pub reveal_action: Option<OverviewTargetAction>,
+    pub selection_notice: Option<OverviewSelectionNotice>,
     /// Sticky column index preserved across vertical `Up`/`Down` and section-jump navigation.
     pub preferred_col: Option<usize>,
     /// Preferred uniform square cell side length (clamped to `160..=400`).
@@ -524,6 +538,7 @@ impl Default for OverviewState {
             manual_pan: false,
             manual_scroll: false,
             reveal_action: None,
+            selection_notice: None,
             preferred_col: None,
             cell_size: DEFAULT_OVERVIEW_CELL_SIZE,
             max_ghost_cards: DEFAULT_MAX_GHOST_CARDS,

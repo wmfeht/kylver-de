@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_core::OverviewTargetAction;
+use kylver_core::{OverviewSelectionNoticeKind, OverviewTargetAction};
 use kylver_kit::KylverLook;
 use rune::{El, TextStyle, row, text};
 
@@ -18,6 +18,7 @@ pub struct OverviewTargetStripSpec {
     pub origin_badge: Option<String>,
     pub stashed: bool,
     pub revealing: Option<OverviewTargetAction>,
+    pub notice: Option<OverviewSelectionNoticeKind>,
     pub max_width: u32,
 }
 
@@ -29,6 +30,7 @@ impl Default for OverviewTargetStripSpec {
             origin_badge: None,
             stashed: false,
             revealing: None,
+            notice: None,
             max_width: OVERVIEW_TARGET_STRIP_MAX_WIDTH,
         }
     }
@@ -57,12 +59,24 @@ pub fn target_strip_display_title(spec: &OverviewTargetStripSpec) -> &str {
 
 #[must_use]
 pub const fn target_strip_action_label(spec: &OverviewTargetStripSpec) -> &'static str {
-    match (spec.revealing, spec.stashed) {
-        (Some(OverviewTargetAction::Close), _) => "Revealing · Press again to close",
-        (Some(OverviewTargetAction::Stash), true) => "Revealing · Press again to unstash",
-        (Some(OverviewTargetAction::Stash), false) => "Revealing · Press again to stash",
-        (None, true) => "Mod+S Unstash · Mod+W Close",
-        (None, false) => "Mod+S Stash · Mod+W Close",
+    match (spec.notice, spec.revealing, spec.stashed) {
+        (Some(OverviewSelectionNoticeKind::WindowClosed), _, _) => "Window closed · Choose again",
+        (Some(OverviewSelectionNoticeKind::SelectionChanged), _, _) => {
+            "Match changed · Choose again"
+        }
+        (None, Some(OverviewTargetAction::Close), _) => "Revealing · Press again to close",
+        (None, Some(OverviewTargetAction::Stash), true) => "Revealing · Press again to unstash",
+        (None, Some(OverviewTargetAction::Stash), false) => "Revealing · Press again to stash",
+        (None, None, true) => "Mod+S Unstash · Mod+W Close",
+        (None, None, false) => "Mod+S Stash · Mod+W Close",
+    }
+}
+
+const fn notice_tag(notice: Option<OverviewSelectionNoticeKind>) -> u64 {
+    match notice {
+        None => 0,
+        Some(OverviewSelectionNoticeKind::WindowClosed) => 1,
+        Some(OverviewSelectionNoticeKind::SelectionChanged) => 2,
     }
 }
 
@@ -88,6 +102,7 @@ pub fn overview_target_strip_cache_key(spec: &OverviewTargetStripSpec, theme_rev
     }
     hasher.mix_u64(u64::from(spec.stashed));
     hasher.mix_u64(revealing_tag(spec.revealing));
+    hasher.mix_u64(notice_tag(spec.notice));
     hasher.mix_u32(width);
     hasher.mix_u32(OVERVIEW_TARGET_STRIP_HEIGHT);
     hasher.mix_u64(theme_revision);
@@ -102,8 +117,8 @@ pub(crate) fn build_target_strip_el(
     let pill_h = height as f32;
     let pill_radius = look.round(10.0).min(pill_h * 0.5);
     let bg_fill = look.transparency.panel_fill(look.bg_elevated);
-    let is_revealing = spec.revealing.is_some();
-    let border_color = if is_revealing {
+    let is_highlighted = spec.revealing.is_some() || spec.notice.is_some();
+    let border_color = if is_highlighted {
         look.border_accent
     } else {
         look.border_subtle
@@ -117,7 +132,7 @@ pub(crate) fn build_target_strip_el(
         .items_center()
         .radius(pill_radius)
         .fill(bg_fill)
-        .border(if is_revealing { 1.5 } else { 1.0 }, border_color);
+        .border(if is_highlighted { 1.5 } else { 1.0 }, border_color);
 
     if let Some(ref badge) = spec.origin_badge
         && !badge.trim().is_empty()
@@ -130,7 +145,7 @@ pub(crate) fn build_target_strip_el(
         .child(action_pill(
             look,
             target_strip_action_label(spec),
-            is_revealing,
+            is_highlighted,
         ))
 }
 

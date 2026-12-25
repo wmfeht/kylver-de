@@ -11,7 +11,8 @@ use crate::layout_engine::LayoutEngine;
 use crate::output::OutputId;
 use crate::overview::{
     AppCatalogEntry, GlobalOverviewSectionInput, GlobalOverviewWindow, OverviewItemId,
-    OverviewSectionKind, rank_global_overview_items,
+    OverviewSectionKind, OverviewSelectionNotice, OverviewSelectionNoticeKind,
+    rank_global_overview_items,
 };
 use crate::state::{ActiveGrab, CloseOverviewMode, CompositorState};
 
@@ -74,6 +75,7 @@ fn reset_overview_state_fields(state: &mut CompositorState) {
     state.overview.manual_pan = false;
     state.overview.manual_scroll = false;
     state.overview.reveal_action = None;
+    state.overview.selection_notice = None;
     state.overview.preferred_col = None;
     state.overview.camera_x = 0.0;
     state.overview.camera_y = 0.0;
@@ -138,6 +140,7 @@ fn open_overview_internal(ctx: &mut ReduceCtx<'_, '_>) {
     ctx.state.overview.manual_pan = false;
     ctx.state.overview.manual_scroll = false;
     ctx.state.overview.reveal_action = None;
+    ctx.state.overview.selection_notice = None;
     ctx.state.overview.preferred_col = None;
     ctx.state.overview.camera_x = 0.0;
     ctx.state.overview.camera_y = 0.0;
@@ -523,7 +526,22 @@ pub(crate) fn refresh_overview_items(
         }
     }
     state.overview.all_items = all_items;
-    apply_overview_filter_for_sections(state, &sections, false);
+    apply_overview_filter_for_sections(state, &sections, false, OverviewWindowChange::None);
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OverviewWindowChange<'a> {
+    None,
+    Removed {
+        id: WindowId,
+        title: &'a str,
+        app_id: &'a str,
+    },
+    MetadataChanged {
+        id: WindowId,
+        title: &'a str,
+        app_id: &'a str,
+    },
 }
 
 pub(crate) fn apply_overview_filter(
@@ -532,13 +550,28 @@ pub(crate) fn apply_overview_filter(
     reset_selection_to_top: bool,
 ) {
     let sections = collect_global_overview_sections(state, layout);
-    apply_overview_filter_for_sections(state, &sections, reset_selection_to_top);
+    apply_overview_filter_for_sections(
+        state,
+        &sections,
+        reset_selection_to_top,
+        OverviewWindowChange::None,
+    );
+}
+
+pub(crate) fn apply_overview_filter_for_window_change(
+    state: &mut CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    change: OverviewWindowChange<'_>,
+) {
+    let sections = collect_global_overview_sections(state, layout);
+    apply_overview_filter_for_sections(state, &sections, false, change);
 }
 
 fn apply_overview_filter_for_sections(
     state: &mut CompositorState,
     sections: &[GlobalOverviewSectionInput],
     reset_selection_to_top: bool,
+    change: OverviewWindowChange<'_>,
 ) {
     let ranked = rank_global_overview_items(
         sections,
@@ -547,7 +580,7 @@ fn apply_overview_filter_for_sections(
         state.overview.max_ghost_cards,
     );
 
-    let next_selected = resolve_filtered_selection(state, &ranked, reset_selection_to_top);
+    let next_selected = resolve_filtered_selection(state, &ranked, reset_selection_to_top, change);
     let next_hovered = state
         .overview
         .hovered_item
@@ -568,25 +601,80 @@ fn resolve_filtered_selection(
     state: &mut CompositorState,
     ranked: &[OverviewItemId],
     reset_selection_to_top: bool,
+    change: OverviewWindowChange<'_>,
 ) -> Option<OverviewItemId> {
     if ranked.is_empty() {
         return None;
     }
     if !reset_selection_to_top {
-        return state
-            .overview
-            .selected_item
-            .as_ref()
-            .filter(|item| ranked.contains(item))
-            .cloned()
-            .or_else(|| ranked.first().cloned());
+        return resolve_external_selection(state, ranked, change);
     }
+    state.overview.selection_notice = None;
     if state.overview.is_filtered() {
         state.overview.preferred_col = Some(0);
         return ranked.first().cloned();
     }
     state.overview.preferred_col = None;
     restore_origin_workspace_selection(state, ranked)
+}
+
+fn resolve_external_selection(
+    state: &mut CompositorState,
+    ranked: &[OverviewItemId],
+    change: OverviewWindowChange<'_>,
+) -> Option<OverviewItemId> {
+    if let Some(sel) = state.overview.selected_item.as_ref()
+        && ranked.contains(sel)
+    {
+        return Some(sel.clone());
+    }
+    // Keep activation cleared across subsequent external updates until the user chooses again.
+    if state.overview.selected_item.is_none() && state.overview.selection_notice.is_some() {
+        return None;
+    }
+    let fallback = ranked.first().cloned();
+    if let (Some(OverviewItemId::Window(prev_id)), Some(OverviewItemId::GhostApp(_))) =
+        (state.overview.selected_item.as_ref(), fallback.as_ref())
+    {
+        state.overview.selection_notice = Some(build_selection_notice(state, *prev_id, change));
+        state.overview.reveal_action = None;
+        return None;
+    }
+    fallback
+}
+
+fn build_selection_notice(
+    state: &CompositorState,
+    prev_id: WindowId,
+    change: OverviewWindowChange<'_>,
+) -> OverviewSelectionNotice {
+    match change {
+        OverviewWindowChange::Removed { id, title, app_id } if id == prev_id => {
+            OverviewSelectionNotice {
+                kind: OverviewSelectionNoticeKind::WindowClosed,
+                title: title.to_owned(),
+                app_id: app_id.to_owned(),
+            }
+        }
+        OverviewWindowChange::MetadataChanged { id, title, app_id } if id == prev_id => {
+            OverviewSelectionNotice {
+                kind: OverviewSelectionNoticeKind::SelectionChanged,
+                title: title.to_owned(),
+                app_id: app_id.to_owned(),
+            }
+        }
+        _ => {
+            let (title, app_id) = state
+                .windows
+                .get(&prev_id)
+                .map_or_else(Default::default, |w| (w.title.clone(), w.app_id.clone()));
+            OverviewSelectionNotice {
+                kind: OverviewSelectionNoticeKind::SelectionChanged,
+                title,
+                app_id,
+            }
+        }
+    }
 }
 
 fn restore_origin_workspace_selection(

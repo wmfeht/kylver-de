@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use kylver_core::{
     EMPTY_SECTION_PLACEHOLDER_HEIGHT, OverviewCardGeometry, OverviewItemId,
-    OverviewSectionHeaderGeometry, OverviewSectionKind, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT,
-    WindowId,
+    OverviewSectionHeaderGeometry, OverviewSectionKind, OverviewSelectionNotice,
+    OverviewSelectionNoticeKind, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT, WindowId,
 };
 use kylver_gpu::{
     DecorationDrawOutput, DecorationSurfaceId, GpuError, SceneTextureKey, VulkanHostContext,
@@ -60,6 +60,66 @@ fn is_y_span_visible(y: f32, height: f32, viewport: OverviewViewport) -> bool {
 
 fn plan_tuple(meta: DecorationDrawOutput, w: u32, h: u32) -> SurfacePlanTuple {
     (meta.surface_id, w, h, meta.target_width, meta.target_height)
+}
+
+fn notice_target_strip_spec(
+    notice: &OverviewSelectionNotice,
+    max_width: u32,
+) -> OverviewTargetStripSpec {
+    let badge = match notice.kind {
+        OverviewSelectionNoticeKind::WindowClosed => "CLOSED",
+        OverviewSelectionNoticeKind::SelectionChanged => "CHANGED",
+    };
+    OverviewTargetStripSpec {
+        title: notice.title.clone(),
+        app_id: notice.app_id.clone(),
+        origin_badge: Some(badge.to_owned()),
+        stashed: false,
+        revealing: None,
+        notice: Some(notice.kind),
+        max_width,
+    }
+}
+
+fn offscreen_target_strip_spec(
+    state: &KylverState,
+    win_id: WindowId,
+    max_width: u32,
+) -> OverviewTargetStripSpec {
+    let (app_id, title) = state.windows.get(&win_id).map_or_else(
+        || {
+            state.core.window(win_id).map_or_else(
+                || (String::new(), String::new()),
+                |w| (w.app_id.clone(), w.title.clone()),
+            )
+        },
+        crate::state::managed_window_metadata,
+    );
+    let overview = state.core.overview();
+    let card = overview
+        .cards
+        .iter()
+        .find(|c| c.item == OverviewItemId::Window(win_id));
+    let stashed = card.map_or_else(|| state.core.is_window_stashed(win_id), |c| c.stashed);
+    let origin_badge = card.and_then(|c| c.origin_badge.clone()).or_else(|| {
+        if stashed {
+            Some("STASH".to_owned())
+        } else {
+            state
+                .core
+                .window(win_id)
+                .map(|w| format!("WS {}", w.workspace))
+        }
+    });
+    OverviewTargetStripSpec {
+        title,
+        app_id,
+        origin_badge,
+        stashed,
+        revealing: overview.reveal_action,
+        notice: None,
+        max_width,
+    }
 }
 
 impl StageBSceneHost {
@@ -361,43 +421,15 @@ impl StageBSceneHost {
         ov: &OverviewSyncContext<'_>,
         updated: &mut bool,
     ) {
+        let max_width = ov.viewport.out_w.saturating_sub(48).max(1);
         let scroll = (ov.viewport.scroll_x, ov.viewport.scroll_y);
-        let Some(win_id) = state.core.overview_offscreen_selected_window(scroll) else {
+        let spec = if let Some(ref notice) = state.core.overview().selection_notice {
+            notice_target_strip_spec(notice, max_width)
+        } else if let Some(win_id) = state.core.overview_offscreen_selected_window(scroll) {
+            offscreen_target_strip_spec(state, win_id, max_width)
+        } else {
             self.overview_target_strip = None;
             return;
-        };
-        let (app_id, title) = state.windows.get(&win_id).map_or_else(
-            || {
-                state.core.window(win_id).map_or_else(
-                    || (String::new(), String::new()),
-                    |w| (w.app_id.clone(), w.title.clone()),
-                )
-            },
-            crate::state::managed_window_metadata,
-        );
-        let overview = state.core.overview();
-        let card = overview
-            .cards
-            .iter()
-            .find(|c| c.item == OverviewItemId::Window(win_id));
-        let stashed = card.map_or_else(|| state.core.is_window_stashed(win_id), |c| c.stashed);
-        let origin_badge = card.and_then(|c| c.origin_badge.clone()).or_else(|| {
-            if stashed {
-                Some("STASH".to_owned())
-            } else {
-                state
-                    .core
-                    .window(win_id)
-                    .map(|w| format!("WS {}", w.workspace))
-            }
-        });
-        let spec = OverviewTargetStripSpec {
-            title,
-            app_id,
-            origin_badge,
-            stashed,
-            revealing: overview.reveal_action,
-            max_width: ov.viewport.out_w.saturating_sub(48).max(1),
         };
         let compiled = state.ssd_engine.compile_overview_hud(
             kylver_ssd::OverviewHudSpec::TargetStrip(&spec),
