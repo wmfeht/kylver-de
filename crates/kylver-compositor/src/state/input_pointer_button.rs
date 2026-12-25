@@ -166,6 +166,7 @@ impl KylverState {
         let releasing_pan_drag = input.state == ButtonState::Released && input.button == BTN_RIGHT;
         if releasing_pan_drag && self.overview_pan_drag {
             self.overview_pan_drag = false;
+            self.refresh_overview_hover_from_pointer();
             return;
         }
         if let Some((FocusTarget::ShellPanel(panel_surface), _)) =

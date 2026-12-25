@@ -422,6 +422,7 @@ impl KylverState {
             self.sync_pointer_focus_if_changed(self.elapsed_ms());
         }
         if snap.commit_info.input_region_changed && self.is_visible_shell_panel_surface(surface) {
+            self.refresh_overview_hover_from_pointer();
             self.needs_redraw = true;
         }
         self.sync_subsurface_and_idle_on_commit(surface, snap.commit_info.kind);

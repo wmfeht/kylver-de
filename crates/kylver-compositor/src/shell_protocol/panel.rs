@@ -185,6 +185,7 @@ fn set_geometry(state: &mut KylverState, id: PanelId, next: PanelGeometry) {
     state.bump_structure();
     state.sync_shell_exclusive_zone();
     state.sync_pointer_focus_if_changed(state.elapsed_ms());
+    state.refresh_overview_hover_from_pointer();
     state.push_shell_state_snapshot();
     if let Some(target) = blur_damage {
         mark_dirty(state, target);
@@ -298,6 +299,7 @@ fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
     state.sync_shell_exclusive_zone();
     state.sync_shell_keyboard_focus();
     state.refresh_pointer_focus(time_ms);
+    state.refresh_overview_hover_from_pointer();
     state.recompute_idle_inhibition(Instant::now());
 
     mark_dirty(state, target);

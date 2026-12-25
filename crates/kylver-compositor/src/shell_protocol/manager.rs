@@ -112,6 +112,7 @@ pub(super) fn destroyed(
     state.sync_shell_exclusive_zone();
     state.sync_shell_keyboard_focus();
     state.refresh_pointer_focus(state.elapsed_ms());
+    state.refresh_overview_hover_from_pointer();
     state.recompute_idle_inhibition(Instant::now());
     state.needs_redraw = true;
 }
