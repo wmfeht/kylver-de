@@ -631,8 +631,21 @@ local function delete_entry_by_id(state: ClipboardState, id: string): boolean
 	return true
 end
 
+local function count_pinned(entries: { ClipboardItem }): number
+	local n = 0
+	for _, entry in ipairs(entries) do
+		if entry.pinned then
+			n += 1
+		end
+	end
+	return n
+end
+
 local function confirm_clear(state: ClipboardState, include_pinned: boolean): boolean
 	disarm_clear(state)
+	if not include_pinned and count_pinned(state.entries) >= #state.entries then
+		return true
+	end
 	local ok, res = pcall(shell.clipboard.clear, include_pinned)
 	if not host_call_succeeded(ok, res) then
 		return false
@@ -675,16 +688,6 @@ local function release_state(state: ClipboardState)
 	state.selected = 0
 	state.entries = {}
 	state.filtered = {}
-end
-
-local function count_pinned(entries: { ClipboardItem }): number
-	local n = 0
-	for _, entry in ipairs(entries) do
-		if entry.pinned then
-			n += 1
-		end
-	end
-	return n
 end
 
 --------------------------------------------------------------------------------
