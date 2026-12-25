@@ -273,7 +273,11 @@ fn run_target(item: &mut SyncPluginDescriptor, force: bool) -> SyncTargetRunOutc
     }
     item.conflict_paths.clear();
     item.last_error = None;
-    item.status = SyncTargetState::Ok;
+    item.status = match item.mode {
+        SyncTargetMode::Disabled => SyncTargetState::Disabled,
+        SyncTargetMode::Auto if !item.detected => SyncTargetState::NotDetected,
+        SyncTargetMode::Auto | SyncTargetMode::Enabled => SyncTargetState::Ok,
+    };
     item.last_run_unix = Some(1_797_200_100);
     item.owned_file_count = item.owned_file_count.max(1);
     SyncTargetRunOutcome {

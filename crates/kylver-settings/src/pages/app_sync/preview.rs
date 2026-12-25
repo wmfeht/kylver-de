@@ -7,15 +7,15 @@ use crate::controls::{
 };
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar};
-use kylver_protocol::ipc::{SyncFileDiff, SyncPreviewReport, SyncTargetPreview};
+use kylver_protocol::ipc::{SyncFileDiff, SyncPreviewReport, SyncTargetMode, SyncTargetPreview};
 use rune::{Color, El, ScrollSpec, col, row, text};
 
 const DIFF_PREVIEW_LINE_LIMIT: usize = 120;
 
-fn panel_header(look: &KylverLook, report: &SyncPreviewReport) -> El {
+fn panel_header(look: &KylverLook, report: &SyncPreviewReport, sync_enabled: bool) -> El {
     let c = &look.kit.c;
 
-    row()
+    let mut header = row()
         .w_full()
         .px(18.0)
         .py(12.0)
@@ -28,7 +28,11 @@ fn panel_header(look: &KylverLook, report: &SyncPreviewReport) -> El {
                 .font(row_title_font(look))
                 .color(c.text_base)
                 .grow(1.0),
-        )
+        );
+    if !sync_enabled {
+        header = header.child(badge_pill(look, "Global sync paused", BadgeTone::Warning));
+    }
+    header
         .child(badge_pill(
             look,
             format!("Global tone: {}", tone_label(report.global_tone)),
@@ -47,14 +51,15 @@ fn panel_header(look: &KylverLook, report: &SyncPreviewReport) -> El {
 
 pub(super) fn panel(state: &SettingsState, look: &KylverLook, report: &SyncPreviewReport) -> El {
     let c = &look.kit.c;
-    let header = panel_header(look, report);
+    let header = panel_header(look, report, state.sync_enabled);
     let mut body = col().w_full().min_w(0.0).px(18.0).py(14.0).gap(14.0);
     if report.targets.is_empty() {
-        body = body.child(
-            text("No active targets produced changes for this preview.")
-                .font(row_desc_font(look))
-                .color(c.text_muted),
-        );
+        let empty = if state.sync_enabled {
+            "No active targets produced changes for this preview."
+        } else {
+            "External app sync is paused — preview a specific target to inspect its diffs without writing."
+        };
+        body = body.child(text(empty).font(row_desc_font(look)).color(c.text_muted));
     } else {
         for target_preview in &report.targets {
             body = body.child(preview_target_block(state, look, target_preview));
@@ -92,8 +97,32 @@ pub(super) fn panel(state: &SettingsState, look: &KylverLook, report: &SyncPrevi
         .child(scroller)
 }
 
-fn target_header(look: &KylverLook, preview: &SyncTargetPreview) -> El {
+fn preview_target_status(
+    preview: &SyncTargetPreview,
+    target_mode: Option<SyncTargetMode>,
+    sync_enabled: bool,
+) -> (&'static str, BadgeTone) {
+    if !preview.active {
+        if target_mode == Some(SyncTargetMode::Disabled) || preview.detected {
+            ("Target disabled", BadgeTone::Warning)
+        } else {
+            ("Not detected", BadgeTone::Muted)
+        }
+    } else if sync_enabled {
+        ("Active", BadgeTone::Success)
+    } else {
+        ("Target active", BadgeTone::Muted)
+    }
+}
+
+fn target_header(
+    look: &KylverLook,
+    preview: &SyncTargetPreview,
+    target_mode: Option<SyncTargetMode>,
+    sync_enabled: bool,
+) -> El {
     let c = &look.kit.c;
+    let (status_label, status_tone) = preview_target_status(preview, target_mode, sync_enabled);
     row()
         .w_full()
         .gap(8.0)
@@ -108,15 +137,7 @@ fn target_header(look: &KylverLook, preview: &SyncTargetPreview) -> El {
             format!("Tone: {}", tone_label(preview.effective_tone)),
             BadgeTone::Muted,
         ))
-        .child(badge_pill(
-            look,
-            if preview.active { "Active" } else { "Inactive" },
-            if preview.active {
-                BadgeTone::Success
-            } else {
-                BadgeTone::Muted
-            },
-        ))
+        .child(badge_pill(look, status_label, status_tone))
 }
 
 #[derive(Clone, Copy)]
@@ -132,34 +153,47 @@ impl DiffSlot<'_> {
     }
 }
 
+fn preview_error_banner(look: &KylverLook, err: &str) -> El {
+    let c = &look.kit.c;
+    col()
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .radius(look.round(6.0))
+        .fill(c.danger.bg)
+        .border(1.0, c.danger.border)
+        .child(
+            text(err.to_owned())
+                .font(mono_font(look))
+                .color(c.danger.fg)
+                .wrap(),
+        )
+}
+
 fn preview_target_block(
     state: &SettingsState,
     look: &KylverLook,
     preview: &SyncTargetPreview,
 ) -> El {
     let c = &look.kit.c;
+    let target_mode = state
+        .sync_targets
+        .iter()
+        .find(|t| t.id == preview.target_id)
+        .map(|t| t.mode);
     let mut block = col()
         .key(format!("app-sync-preview-target-{}", preview.target_id))
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .child(target_header(look, preview));
+        .child(target_header(
+            look,
+            preview,
+            target_mode,
+            state.sync_enabled,
+        ));
     if let Some(err) = &preview.error {
-        block = block.child(
-            col()
-                .w_full()
-                .px(10.0)
-                .py(8.0)
-                .radius(look.round(6.0))
-                .fill(c.danger.bg)
-                .border(1.0, c.danger.border)
-                .child(
-                    text(err.clone())
-                        .font(mono_font(look))
-                        .color(c.danger.fg)
-                        .wrap(),
-                ),
-        );
+        block = block.child(preview_error_banner(look, err));
     }
 
     for (idx, file) in preview.files.iter().enumerate() {
@@ -438,5 +472,27 @@ mod tests {
         assert_eq!(omitted_lines_label(1), "1 more line omitted");
         assert_eq!(omitted_lines_label(2), "2 more lines omitted");
         assert_eq!(omitted_lines_label(25), "25 more lines omitted");
+    }
+
+    #[test]
+    fn preview_target_status_treats_disabled_undetected_target_as_disabled() {
+        let preview = SyncTargetPreview {
+            target_id: "kylver.zed".to_owned(),
+            detected: false,
+            active: false,
+            effective_tone: kylver_tokens::ThemeTone::Default,
+            files: Vec::new(),
+            gsettings: Vec::new(),
+            reloads: Vec::new(),
+            error: None,
+        };
+        assert_eq!(
+            preview_target_status(&preview, Some(SyncTargetMode::Disabled), true),
+            ("Target disabled", BadgeTone::Warning)
+        );
+        assert_eq!(
+            preview_target_status(&preview, Some(SyncTargetMode::Auto), true),
+            ("Not detected", BadgeTone::Muted)
+        );
     }
 }

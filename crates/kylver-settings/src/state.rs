@@ -58,7 +58,10 @@ pub use navigation::{
     NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup, NavSection, PageTarget, SettingsPage,
     parse_page_target,
 };
-pub use sync::{SyncRevertConflict, is_safe_sync_target_id};
+pub use sync::{
+    SyncPauseScope, SyncRevertConflict, SyncWriteConfirm, is_safe_sync_target_id,
+    target_has_conflict,
+};
 
 /// Duration in seconds before unconfirmed display configuration changes automatically revert.
 pub const DISPLAY_REVERT_TIMEOUT_SECS: u8 = 15;
@@ -249,6 +252,7 @@ pub struct SettingsState {
     /// Status toast / banner message shown after Sync Now, Revert, Reset, or Reducer edits.
     pub sync_feedback: Option<String>,
     pub sync_revert_conflict: Option<SyncRevertConflict>,
+    pub sync_write_confirm: Option<SyncWriteConfirm>,
 
     /// Whether the `xdg_toplevel` window currently has compositor activation.
     pub window_active: bool,
@@ -385,7 +389,6 @@ impl SettingsState {
     pub fn new(host: Arc<dyn KylverSettingsHost>, initial_target: impl Into<PageTarget>) -> Self {
         let theme_snapshot = host.theme_snapshot();
         let shell_config = host.shell_config();
-        let sync_status = host.sync_status();
         let t = &theme_snapshot.tokens;
 
         let mut state = Self {
@@ -440,10 +443,10 @@ impl SettingsState {
             power_lock: host.load_power_lock(),
             power_inhibitors_expanded: false,
             autostart_entries: host.list_autostart(),
-            sync_enabled: sync_status.enabled,
-            sync_auto: sync_status.auto_sync_on_change,
-            sync_global_tone: sync_status.global_tone,
-            sync_targets: host.sync_plugin_descriptors(),
+            sync_enabled: false,
+            sync_auto: false,
+            sync_global_tone: ThemeTone::Default,
+            sync_targets: Vec::new(),
             selected_sync_target: None,
             collapsed_sync_search: None,
             sync_preview: None,
@@ -451,6 +454,7 @@ impl SettingsState {
             expanded_sync_diffs: BTreeSet::new(),
             sync_feedback: None,
             sync_revert_conflict: None,
+            sync_write_confirm: None,
             window_active: true,
             page: SettingsPage::default(),
             search_query: TextEdit::new(""),
@@ -515,10 +519,10 @@ impl SettingsState {
 
     fn finalize_init(&mut self, target: &PageTarget) {
         self.refresh_keybinds();
+        self.refresh_sync();
         self.selected_display_connector = default_selected_display(&self.displays.outputs);
         self.display_draft_outputs
             .clone_from(&self.displays.outputs);
-        self.config_health = self.host.config_health();
         let _ = self.sync_compositor_hdr_revert_state(&[]);
         self.apply_page_target(target);
         self.nav.page_scroll.pending_offset = None;
@@ -651,6 +655,7 @@ impl SettingsState {
         self.sync_preview_modal_open = false;
         self.expanded_sync_diffs.clear();
         self.sync_revert_conflict = None;
+        self.sync_write_confirm = None;
         self.cancel_wifi_passphrase();
         self.bluetooth_remove_confirm_addr = None;
         self.network_forget_confirm_uuid = None;
