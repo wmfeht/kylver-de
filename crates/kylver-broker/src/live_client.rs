@@ -19,6 +19,9 @@ use kylver_protocol::ipc::broker::live::{
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::{SendFlags, send};
 
+#[cfg(test)]
+mod tests;
+
 const PRESENT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const REVOKE_TIMEOUT: Duration = Duration::from_millis(200);
@@ -329,15 +332,32 @@ impl LiveCompositorClient {
         if let Some(reason) = self.poll_revoked() {
             return Err(LiveClientError::Revoked(reason));
         }
-        self.send_request(req, deadline)?;
         let expect_settled = matches!(req, LiveRequest::WaitSettled { .. });
+        if expect_settled && self.late_settled > 0 {
+            return Err(self.mark_revoked("overlapping_wait_settled".into()));
+        }
+        self.send_request(req, deadline)
+            .map_err(|err| self.revoke_on_non_wait_timeout(expect_settled, err))?;
         loop {
-            let (event, fd) = self.recv_event(deadline)?;
+            let (event, fd) = self
+                .recv_event(deadline)
+                .map_err(|err| self.revoke_on_non_wait_timeout(expect_settled, err))?;
             if self.discard_if_stale_settled(expect_settled, &event) {
                 continue;
             }
             return Ok((event, fd));
         }
+    }
+
+    fn revoke_on_non_wait_timeout(
+        &mut self,
+        expect_settled: bool,
+        err: LiveClientError,
+    ) -> LiveClientError {
+        if !expect_settled && err == LiveClientError::Timeout {
+            return self.mark_revoked("request_timeout".into());
+        }
+        err
     }
 
     fn discard_if_stale_settled(&mut self, expect_settled: bool, event: &LiveEvent) -> bool {
