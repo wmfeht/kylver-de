@@ -49,6 +49,12 @@ pub use peer::{
 };
 pub use spawn::{resolve_shell_binary, spawn_trusted_shell, spawn_trusted_shell_for_state};
 
+pub enum LaunchDesktopAppDispatch {
+    Tracked(ClientId),
+    Legacy,
+    Disconnected,
+}
+
 /// Relayed shell command reply received via `kylver_shell_manager_v1.shell_reply`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellCommandReply {
@@ -464,7 +470,9 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
-            kylver_shell_manager_v1::Request::Destroy => manager::disconnect(state, resource),
+            kylver_shell_manager_v1::Request::Destroy => {
+                manager::disconnect(state, &client.id(), resource);
+            }
             command => manager::request(state, client, resource, command, data_init),
         }
     }

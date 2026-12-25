@@ -41,8 +41,9 @@ use crate::overview_section::{
     overview_section_header_cache_key, quantize_section_header_width,
 };
 use crate::overview_target::{
-    OverviewTargetStripSpec, build_target_strip_el, overview_target_strip_cache_key,
-    target_strip_height, target_strip_width,
+    OVERVIEW_LAUNCH_EDIT_KEY, OVERVIEW_LAUNCH_RETRY_KEY, OverviewTargetStripSpec,
+    build_target_strip_el, overview_target_strip_cache_key, target_strip_height,
+    target_strip_width,
 };
 
 /// Default logical height of an overview window label pill in pixels.
@@ -432,6 +433,8 @@ impl CompiledView for CompiledOverviewHud {
             cache_key: key.cache_key,
             instances,
             stash_button_rect: None,
+            retry_button_rect: None,
+            edit_search_button_rect: None,
         }
     }
 }
@@ -735,6 +738,8 @@ impl LabelCompiler {
             cache_key,
             instances,
             stash_button_rect,
+            retry_button_rect: None,
+            edit_search_button_rect: None,
         };
         if self.hud_cache.len() >= MAX_COMPILED_HUD_CACHE {
             self.hud_cache.clear();
@@ -753,13 +758,50 @@ impl LabelCompiler {
         self.compile_overview(OverviewView::EmptyState(spec), look, theme_revision)
     }
 
+    fn element_rect(&self, key: &str) -> Option<Rect> {
+        self.runtime
+            .elements()
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+            .map(|el| Rect::new(el.rect[0], el.rect[1], el.rect[2], el.rect[3]))
+    }
+
     pub(crate) fn compile_overview_target_strip(
         &mut self,
         spec: &OverviewTargetStripSpec,
         look: &KylverLook,
         theme_revision: u64,
     ) -> CompiledOverviewHud {
-        self.compile_overview(OverviewView::TargetStrip(spec), look, theme_revision)
+        self.prepare_runtime(look, theme_revision);
+        let key = OverviewView::TargetStrip(spec).key(theme_revision);
+        let cache_key = key.cache_key;
+        if let Some(cached) = self.hud_cache.get(&cache_key) {
+            return cached.clone();
+        }
+        let kind = OverviewView::TargetStrip(spec).into_kind(key.height);
+        let instances = self.render_view((key.width, key.height), kind, look);
+        let (retry_button_rect, edit_search_button_rect) = if spec.launch_failure.is_some() {
+            (
+                self.element_rect(OVERVIEW_LAUNCH_RETRY_KEY),
+                self.element_rect(OVERVIEW_LAUNCH_EDIT_KEY),
+            )
+        } else {
+            (None, None)
+        };
+        let compiled = CompiledOverviewHud {
+            width: key.width,
+            height: key.height,
+            cache_key,
+            instances,
+            stash_button_rect: None,
+            retry_button_rect,
+            edit_search_button_rect,
+        };
+        if self.hud_cache.len() >= MAX_COMPILED_HUD_CACHE {
+            self.hud_cache.clear();
+        }
+        self.hud_cache.insert(cache_key, compiled.clone());
+        compiled
     }
 
     /// Compiles an overview section divider header on the shared Rune runtime and glyph atlas.

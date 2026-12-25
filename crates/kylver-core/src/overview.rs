@@ -42,6 +42,7 @@ pub const MAX_OVERVIEW_FILTER_CHARS: usize = 128;
 pub const OVERVIEW_FILTER_BAR_TOP_MARGIN: i32 = 16;
 pub const OVERVIEW_FILTER_HUD_INSET: f32 = 56.0;
 pub const OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN: i32 = 8;
+pub const MAX_PENDING_OVERVIEW_LAUNCHES: usize = 16;
 
 /// Score returned for an exact match against a primary searchable field.
 pub const EXACT_MATCH_SCORE: i32 = 1000;
@@ -158,6 +159,25 @@ pub struct OverviewSelectionNotice {
     pub kind: OverviewSelectionNoticeKind,
     pub title: String,
     pub app_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewLaunchAttempt {
+    pub request_id: u64,
+    pub desktop_id: String,
+    pub app_label: String,
+    pub target_workspace: u32,
+    pub target_output: OutputId,
+    pub origin_window: Option<WindowId>,
+    pub filter_query: String,
+    pub stash_only: bool,
+    pub selected_item: OverviewItemId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewLaunchFailure {
+    pub attempt: OverviewLaunchAttempt,
+    pub error: String,
 }
 
 /// 2D spatial navigation direction inside overview mode.
@@ -623,6 +643,9 @@ pub struct OverviewState {
     /// Guarded command currently revealing an off-screen selected window before a fresh press.
     pub reveal_action: Option<OverviewTargetAction>,
     pub selection_notice: Option<OverviewSelectionNotice>,
+    pub next_launch_request_id: u64,
+    pub pending_launches: Vec<OverviewLaunchAttempt>,
+    pub launch_failure: Option<OverviewLaunchFailure>,
     /// Sticky column index preserved across vertical `Up`/`Down` and section-jump navigation.
     pub preferred_col: Option<usize>,
     /// Preferred uniform square cell side length (clamped to `160..=400`).
@@ -666,6 +689,9 @@ impl Default for OverviewState {
             manual_scroll: false,
             reveal_action: None,
             selection_notice: None,
+            next_launch_request_id: 1,
+            pending_launches: Vec::new(),
+            launch_failure: None,
             preferred_col: None,
             cell_size: DEFAULT_OVERVIEW_CELL_SIZE,
             max_ghost_cards: DEFAULT_MAX_GHOST_CARDS,

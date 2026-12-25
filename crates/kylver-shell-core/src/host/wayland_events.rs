@@ -97,9 +97,10 @@ impl<T: HostTransport> HostRuntime<T> {
             } => self.dpms_changed(&output_name, powered),
             LockStateChanged { locked, secure } => self.lock_changed(locked, secure),
             LaunchDesktopApp {
+                request_id,
                 desktop_id,
                 target_workspace,
-            } => self.handle_launch_desktop_app(&desktop_id, target_workspace),
+            } => self.handle_launch_desktop_app(request_id, &desktop_id, target_workspace),
             HdrPopoverCommand {
                 action,
                 target_window_id,

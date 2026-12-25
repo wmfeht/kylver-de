@@ -137,6 +137,24 @@ fn hash_opt_str(hash: &mut u64, value: Option<&str>) {
     }
 }
 
+fn hash_overview_launch_failure(state: &KylverState) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let Some(ref failure) = state.core.overview().launch_failure else {
+        fnv1a_mix_u64(&mut hash, 0);
+        return hash;
+    };
+    fnv1a_mix_u64(&mut hash, failure.attempt.request_id);
+    fnv1a_mix_str(&mut hash, &failure.attempt.app_label);
+    fnv1a_mix_str(&mut hash, &failure.error);
+    let hover = match state.overview_launch_button_hovered {
+        None => 0,
+        Some(kylver_ssd::OverviewLaunchFailureAction::Retry) => 1,
+        Some(kylver_ssd::OverviewLaunchFailureAction::EditSearch) => 2,
+    };
+    fnv1a_mix_u64(&mut hash, hover);
+    hash
+}
+
 fn hash_overview_shortcuts(shortcuts: &kylver_ssd::OverviewTargetShortcuts) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     hash_opt_str(&mut hash, shortcuts.stash.as_deref());
@@ -275,7 +293,7 @@ fn build_decoration_sync_key(
         },
         overview_selection_notice_hash: hash_overview_selection_notice(
             overview.selection_notice.as_ref(),
-        ),
+        ) ^ hash_overview_launch_failure(state).rotate_left(17),
         overview_stash_restore_hash: if viewport.active {
             hash_overview_stash_restore(state)
         } else {

@@ -105,6 +105,19 @@ impl KylverState {
             super::overview::OverviewFilterBarHit::Bar => return,
             super::overview::OverviewFilterBarHit::None => {}
         }
+        match self.overview_launch_failure_hit(pt) {
+            super::overview::OverviewTargetStripHit::Retry => {
+                self.dispatch(Action::OverviewRetryFailedLaunch);
+                self.sync_pointer_focus_if_changed(time_msec);
+                return;
+            }
+            super::overview::OverviewTargetStripHit::EditSearch => {
+                self.dispatch(Action::OverviewDismissLaunchFailure);
+                return;
+            }
+            super::overview::OverviewTargetStripHit::Strip => return,
+            super::overview::OverviewTargetStripHit::None => {}
+        }
         if self.overview_empty_state_contains(pt) {
             return;
         }

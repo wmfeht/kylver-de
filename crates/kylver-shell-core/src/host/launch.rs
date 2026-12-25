@@ -2,8 +2,9 @@
 
 //! Resolve desktop entries and launch child processes with the session display environment.
 
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +14,7 @@ use kylver_services::launcher::actions::{detect_terminal_command, parse_exec_arg
 use kylver_services::launcher::{LauncherActionKind, MenuKind};
 
 use super::transport::HostTransport;
-use super::{Displays, HostRuntime};
+use super::{DesktopAppLaunchResult, Displays, HostRuntime, LaunchOutcome};
 
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn displays(&self) -> Displays {
@@ -27,32 +28,15 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
-    pub(super) fn handle_launch_desktop_app(&mut self, desktop_id: &str, target_workspace: u32) {
-        let Some((resolved_id, program, args, terminal)) =
-            resolve_desktop_app_launch(&self.latest_snapshot, desktop_id)
-        else {
-            tracing::warn!(
-                target: super::LOG_TARGET,
-                %desktop_id,
-                target_workspace,
-                "cannot launch desktop app requested by compositor: no matching entry in launcher catalog"
-            );
-            return;
-        };
-
-        #[cfg(test)]
-        if let Some(ref recorder) = self.launched_desktop_apps {
-            recorder.lock().expect("launched_desktop_apps lock").push((
-                resolved_id,
-                target_workspace,
-                program,
-                args,
-                terminal,
-            ));
-            return;
-        }
-
+    fn spawn_desktop_app_async(
+        &self,
+        request_id: Option<u64>,
+        target_workspace: u32,
+        resolved: (String, String, Vec<String>, bool),
+    ) {
+        let (resolved_id, program, args, terminal) = resolved;
         let displays = self.displays();
+        let reply_tx = self.launch_reply_tx.clone();
         tracing::info!(
             target: super::LOG_TARGET,
             desktop_id = %resolved_id,
@@ -67,16 +51,68 @@ impl<T: HostTransport> HostRuntime<T> {
                 args: &args,
                 terminal,
             };
-            if let Err(err) = spawn_desktop_app_scoped(&resolved_id, app, &displays) {
-                tracing::warn!(
-                    target: super::LOG_TARGET,
-                    desktop_id = %resolved_id,
-                    program = %program,
-                    error = %err,
-                    "failed to launch desktop app from overview ghost card"
-                );
+            let error = match spawn_desktop_app_scoped(&resolved_id, app, &displays) {
+                Ok(()) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        target: super::LOG_TARGET,
+                        desktop_id = %resolved_id,
+                        program = %program,
+                        error = %err,
+                        "failed to launch desktop app from overview ghost card"
+                    );
+                    Some(err)
+                }
+            };
+            if let (Some(req_id), Some(tx)) = (request_id, reply_tx) {
+                let _ = tx.send(LaunchOutcome::DesktopApp(DesktopAppLaunchResult {
+                    request_id: req_id,
+                    error,
+                }));
             }
         });
+    }
+
+    pub(super) fn handle_launch_desktop_app(
+        &mut self,
+        request_id: Option<u64>,
+        desktop_id: &str,
+        target_workspace: u32,
+    ) {
+        let Some(resolved) = resolve_desktop_app_launch(&self.latest_snapshot, desktop_id) else {
+            tracing::warn!(
+                target: super::LOG_TARGET,
+                %desktop_id,
+                target_workspace,
+                "cannot launch desktop app requested by compositor: no matching entry in launcher catalog"
+            );
+            if let Some(req_id) = request_id {
+                let _ = self.wayland.launch_desktop_app_result(
+                    req_id,
+                    false,
+                    &format!("No matching launcher entry for `{desktop_id}`"),
+                );
+            }
+            return;
+        };
+
+        #[cfg(test)]
+        if let Some(ref recorder) = self.launched_desktop_apps {
+            let (resolved_id, program, args, terminal) = resolved;
+            recorder.lock().expect("launched_desktop_apps lock").push((
+                resolved_id,
+                target_workspace,
+                program,
+                args,
+                terminal,
+            ));
+            if let Some(req_id) = request_id {
+                let _ = self.wayland.launch_desktop_app_result(req_id, true, "");
+            }
+            return;
+        }
+
+        self.spawn_desktop_app_async(request_id, target_workspace, resolved);
     }
 }
 
@@ -285,7 +321,35 @@ pub(super) fn build_scoped_desktop_app_command(
     Ok(configure_command(cmd, displays))
 }
 
-fn spawn_desktop_app_scoped(
+fn is_executable_file(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+fn validate_executable(program: &str) -> Result<(), String> {
+    if program.trim().is_empty() {
+        return Err("empty program name".to_owned());
+    }
+    let candidate = Path::new(program);
+    if candidate.components().count() > 1 || program.contains('/') {
+        let meta = candidate
+            .metadata()
+            .map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
+        if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
+            return Err(format!("`{program}` is not executable"));
+        }
+        return Ok(());
+    }
+    let found = std::env::var_os("PATH").is_some_and(|path_var| {
+        std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(program)))
+    });
+    if !found {
+        return Err(format!("executable `{program}` was not found in PATH"));
+    }
+    Ok(())
+}
+
+pub(super) fn spawn_desktop_app_scoped(
     desktop_id: &str,
     app: AppCommand<'_>,
     displays: &Displays,
@@ -295,6 +359,8 @@ fn spawn_desktop_app_scoped(
         args,
         terminal,
     } = app;
+    // Validate before invoking systemd-run so missing targets report failure instead of succeeding via the wrapper.
+    validate_executable(program)?;
     if is_systemd_user_active()
         && let Ok(mut scoped_cmd) =
             build_scoped_desktop_app_command(desktop_id, app, displays, true)

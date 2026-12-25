@@ -11,6 +11,7 @@ pub(crate) mod layout_apply;
 mod lock_policy;
 mod monitor;
 pub(crate) mod overview;
+mod overview_launch;
 mod overview_nav;
 pub(crate) mod resize;
 pub(crate) mod spatial;
@@ -396,6 +397,13 @@ fn try_dispatch_overview_lifecycle(
         Action::OpenOverview => overview::handle_open_overview(ctx),
         Action::CloseOverview { mode } => overview::handle_close_overview(ctx, mode),
         Action::SyncAppCatalog(entries) => overview::handle_sync_app_catalog(ctx, entries),
+        Action::OverviewLaunchFinished {
+            request_id,
+            ok,
+            error,
+        } => overview_launch::handle_launch_finished(ctx, request_id, ok, error),
+        Action::OverviewRetryFailedLaunch => overview_launch::handle_retry_failed_launch(ctx),
+        Action::OverviewDismissLaunchFailure => overview_launch::handle_dismiss_launch_failure(ctx),
         other => return Err(other),
     }
     Ok(())

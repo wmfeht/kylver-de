@@ -30,6 +30,7 @@ const MAX_INLINE_SHELL_REPLY_BYTES: usize = 3072;
 const MAX_HDR_LABEL_BYTES: usize = 256;
 /// Maximum byte length accepted for `hdr_revert_pending.error_message`.
 const MAX_HDR_ERROR_BYTES: usize = 1024;
+const MAX_LAUNCH_ERROR_BYTES: usize = 1024;
 
 fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
     if value.len() <= max_bytes {
@@ -503,6 +504,24 @@ impl WaylandShellState {
             },
         )
     }
+
+    #[must_use]
+    pub fn launch_desktop_app_result(
+        &self,
+        request_id: u64,
+        ok: bool,
+        error_message: &str,
+    ) -> bool {
+        let (lo, hi) = pack_u64(request_id);
+        let safe_error = truncate_utf8_bytes(error_message, MAX_LAUNCH_ERROR_BYTES).to_owned();
+        self.send_versioned(
+            RequestVersion::Required(19),
+            "launch_desktop_app_result",
+            |manager| {
+                manager.launch_desktop_app_result(lo, hi, u32::from(ok), safe_error.clone());
+            },
+        )
+    }
 }
 
 fn snapshot_event(json: &str, label: &str) -> Option<WaylandEvent> {
@@ -637,9 +656,26 @@ pub(super) fn translate_event(event: Event) -> Option<WaylandEvent> {
             desktop_id,
             target_workspace,
         } => Some(WaylandEvent::LaunchDesktopApp {
+            request_id: None,
             desktop_id,
             target_workspace,
         }),
+        Event::LaunchDesktopAppTracked {
+            request_id_lo,
+            request_id_hi,
+            desktop_id,
+            target_workspace,
+        } => Some(WaylandEvent::LaunchDesktopApp {
+            request_id: Some(unpack_u64(request_id_lo, request_id_hi)),
+            desktop_id,
+            target_workspace,
+        }),
+        other => translate_hdr_or_keybinds_event(other),
+    }
+}
+
+fn translate_hdr_or_keybinds_event(event: Event) -> Option<WaylandEvent> {
+    match event {
         Event::HdrPopoverCommand {
             action,
             target_window_id_lo,

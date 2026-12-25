@@ -29,7 +29,11 @@ fn check_ghost_maximize(source: &str, destination: &str, declare_geometry: bool)
     state.dispatch(Action::SwitchWorkspace(2));
     state.dispatch(Action::SetWorkspaceLayout(source.into()));
     let app = "org.kylver.Ghost";
-    state.record_ghost_launch_affinity(app, (1, state.core.workspace_output(1)), Instant::now());
+    state.record_ghost_launch_affinity(
+        (1, app),
+        (1, state.core.workspace_output(1)),
+        Instant::now(),
+    );
     let window = client.shell(5, 6).window();
     window.top.set_maximized();
     if declare_geometry {
@@ -87,7 +91,7 @@ fn late_ghost_affinity_routes_across_outputs_with_same_workspace_number() {
     );
 
     let app = "org.kylver.LateGhost";
-    state.record_ghost_launch_affinity(app, (1, out_a), Instant::now());
+    state.record_ghost_launch_affinity((1, app), (1, out_a), Instant::now());
     window.top.set_app_id(app.into());
     window.surface.commit();
     client.pump(&mut display, &mut state);

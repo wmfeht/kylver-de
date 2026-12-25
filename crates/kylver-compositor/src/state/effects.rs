@@ -143,6 +143,14 @@ impl KylverState {
     }
 
     pub(super) fn spawn_process_effect(&mut self, program: &str, args: &[String]) {
+        let _ = self.spawn_process_effect_result(program, args);
+    }
+
+    pub(super) fn spawn_process_effect_result(
+        &mut self,
+        program: &str,
+        args: &[String],
+    ) -> Result<(), String> {
         #[cfg(test)]
         self.spawned_commands
             .push((program.to_owned(), args.to_vec()));
@@ -192,7 +200,9 @@ impl KylverState {
                 );
                 self.notify_terminal_error("Terminal launch failed", &body);
             }
+            return Err(format!("failed to spawn `{program}`: {err}"));
         }
+        Ok(())
     }
 
     pub(super) fn execute_effects(&mut self, effects: Vec<Effect>) {
@@ -352,20 +362,73 @@ impl KylverState {
             None,
         );
     }
+}
 
-    fn execute_launch_desktop_app_fallback(
+struct GhostLaunchRequest<'a> {
+    request_id: u64,
+    desktop_id: &'a str,
+    target_workspace: u32,
+    target_output: OutputId,
+}
+
+impl KylverState {
+    fn finish_overview_launch(&mut self, request_id: u64, error: Option<String>) {
+        let ok = error.is_none();
+        self.dispatch(Action::OverviewLaunchFinished {
+            request_id,
+            ok,
+            error,
+        });
+    }
+
+    fn spawn_ghost_fallback(
         &mut self,
-        desktop_id: &str,
-        target_workspace: u32,
-        target_output: OutputId,
-    ) {
-        let Some(meta) = self.app_catalog_cache.get(desktop_id).cloned() else {
-            warn!(
-                %desktop_id,
-                target_workspace,
-                target_output = ?target_output,
-                "cannot launch overview ghost app: kylver-shell v6 disconnected and no fallback exec_argv cached"
+        req: &GhostLaunchRequest<'_>,
+        meta: &super::CachedGhostAppMeta,
+        argv: (&str, &[String]),
+    ) -> Result<(), String> {
+        let (program, args) = argv;
+        if meta.terminal {
+            let Some(term) = self.resolve_configured_terminal() else {
+                self.notify_missing_terminal();
+                return Err("No terminal emulator found".to_owned());
+            };
+            let wrapped_args = term.wrap_exec_args(&meta.exec_argv);
+            info!(
+                desktop_id = %req.desktop_id,
+                target_workspace = req.target_workspace,
+                target_output = ?req.target_output,
+                terminal = %term.program,
+                program = %program,
+                "kylver-shell disconnected; launching Terminal=true ghost app via configured terminal fallback"
             );
+            return self.spawn_process_effect_result(&term.program, &wrapped_args);
+        }
+        info!(
+            desktop_id = %req.desktop_id,
+            target_workspace = req.target_workspace,
+            target_output = ?req.target_output,
+            program = %program,
+            "kylver-shell disconnected; launching ghost app via cached exec_argv fallback"
+        );
+        self.spawn_process_effect_result(program, args)
+    }
+
+    fn execute_launch_desktop_app_fallback(&mut self, req: &GhostLaunchRequest<'_>) {
+        let missing_msg = || {
+            format!(
+                "Shell disconnected and no launch command cached for `{}`",
+                req.desktop_id
+            )
+        };
+        let Some(meta) = self.app_catalog_cache.get(req.desktop_id).cloned() else {
+            warn!(
+                desktop_id = %req.desktop_id,
+                target_workspace = req.target_workspace,
+                target_output = ?req.target_output,
+                "cannot launch overview ghost app: kylver-shell disconnected and no fallback exec_argv cached"
+            );
+            self.finish_overview_launch(req.request_id, Some(missing_msg()));
             return;
         };
         let Some((program, args)) = meta
@@ -374,66 +437,71 @@ impl KylverState {
             .filter(|(p, _)| !p.trim().is_empty())
         else {
             warn!(
-                %desktop_id,
-                target_workspace,
-                target_output = ?target_output,
-                "cannot launch overview ghost app: kylver-shell v6 disconnected and no fallback exec_argv cached"
+                desktop_id = %req.desktop_id,
+                target_workspace = req.target_workspace,
+                target_output = ?req.target_output,
+                "cannot launch overview ghost app: kylver-shell disconnected and no fallback exec_argv cached"
             );
+            self.finish_overview_launch(req.request_id, Some(missing_msg()));
             return;
         };
-        if meta.terminal {
-            let Some(term) = self.resolve_configured_terminal() else {
-                self.notify_missing_terminal();
-                return;
-            };
-            let wrapped_args = term.wrap_exec_args(&meta.exec_argv);
-            info!(
-                %desktop_id,
-                target_workspace,
-                target_output = ?target_output,
-                terminal = %term.program,
-                program = %program,
-                "kylver-shell disconnected; launching Terminal=true ghost app via configured terminal fallback"
+        let spawn_result = self.spawn_ghost_fallback(req, &meta, (program, args));
+        if spawn_result.is_ok() {
+            // Record affinity only after spawn succeeds so failures never poison future windows.
+            self.record_ghost_launch_affinity(
+                (req.request_id, req.desktop_id),
+                (req.target_workspace, req.target_output),
+                Instant::now(),
             );
-            self.spawn_process_effect(&term.program, &wrapped_args);
-            return;
         }
-        info!(
-            %desktop_id,
-            target_workspace,
-            target_output = ?target_output,
-            program = %program,
-            "kylver-shell disconnected; launching ghost app via cached exec_argv fallback"
-        );
-        self.spawn_process_effect(program, args);
+        self.finish_overview_launch(req.request_id, spawn_result.err());
     }
 
-    fn execute_launch_desktop_app(
-        &mut self,
-        desktop_id: &str,
-        target_workspace: u32,
-        target_output: OutputId,
-    ) {
-        self.record_ghost_launch_affinity(
-            desktop_id,
-            (target_workspace, target_output),
-            Instant::now(),
-        );
-        if self
-            .shell
-            .send_launch_desktop_app(desktop_id, target_workspace)
-        {
-            info!(
-                %desktop_id,
-                target_workspace,
-                target_output = ?target_output,
-                "dispatched overview ghost launch to kylver-shell via kylver_shell_v1 v6"
-            );
-            return;
+    fn execute_launch_desktop_app(&mut self, req: GhostLaunchRequest<'_>) {
+        match self.shell.send_launch_desktop_app_tracked(
+            req.request_id,
+            req.desktop_id,
+            req.target_workspace,
+        ) {
+            crate::shell_protocol::LaunchDesktopAppDispatch::Tracked(client_id) => {
+                self.record_ghost_launch_affinity(
+                    (req.request_id, req.desktop_id),
+                    (req.target_workspace, req.target_output),
+                    Instant::now(),
+                );
+                self.pending_ghost_shell_requests
+                    .insert(req.request_id, client_id);
+                info!(
+                    request_id = req.request_id,
+                    desktop_id = %req.desktop_id,
+                    target_workspace = req.target_workspace,
+                    target_output = ?req.target_output,
+                    "dispatched tracked overview ghost launch to kylver-shell via kylver_shell_v1 v19"
+                );
+            }
+            crate::shell_protocol::LaunchDesktopAppDispatch::Legacy => {
+                self.record_ghost_launch_affinity(
+                    (req.request_id, req.desktop_id),
+                    (req.target_workspace, req.target_output),
+                    Instant::now(),
+                );
+                self.finish_overview_launch(req.request_id, None);
+                info!(
+                    request_id = req.request_id,
+                    desktop_id = %req.desktop_id,
+                    target_workspace = req.target_workspace,
+                    target_output = ?req.target_output,
+                    "dispatched legacy overview ghost launch to kylver-shell via kylver_shell_v1 v6"
+                );
+            }
+            crate::shell_protocol::LaunchDesktopAppDispatch::Disconnected => {
+                self.execute_launch_desktop_app_fallback(&req);
+            }
         }
-        self.execute_launch_desktop_app_fallback(desktop_id, target_workspace, target_output);
     }
+}
 
+impl KylverState {
     fn raise_x11_window_if_present(&mut self, id: Option<WindowId>) {
         let Some(win_id) = id else {
             return;
@@ -768,10 +836,16 @@ impl KylverState {
                 self.execute_resume_stashed_window(id, defer_resume_configure);
             }
             Effect::LaunchDesktopApp {
+                request_id,
                 desktop_id,
                 target_workspace,
                 target_output,
-            } => self.execute_launch_desktop_app(&desktop_id, target_workspace, target_output),
+            } => self.execute_launch_desktop_app(GhostLaunchRequest {
+                request_id,
+                desktop_id: &desktop_id,
+                target_workspace,
+                target_output,
+            }),
             Effect::SetKeyboardFocus { id } => self.execute_set_keyboard_focus(id),
             Effect::CloseWindow { id } => self.execute_close_window_effect(id),
             Effect::SpawnProcess { program, args } => self.spawn_process_effect(&program, &args),

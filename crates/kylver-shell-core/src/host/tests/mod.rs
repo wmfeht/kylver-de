@@ -82,6 +82,7 @@ struct MockRecords {
     output_hdr_enabled: Vec<(String, bool)>,
     output_hdr_confirms: Vec<(String, bool)>,
     hdr_ab_compares: Vec<(u64, bool)>,
+    launch_desktop_app_results: Vec<(u64, bool, String)>,
 }
 
 struct MockPanelHandle {
@@ -462,6 +463,15 @@ impl HostTransport for MockHostTransport {
             .push((window_id, bypass));
         true
     }
+
+    fn launch_desktop_app_result(&self, request_id: u64, ok: bool, error_message: &str) -> bool {
+        self.records
+            .lock()
+            .expect("records lock")
+            .launch_desktop_app_results
+            .push((request_id, ok, error_message.to_owned()));
+        true
+    }
 }
 
 #[derive(Default)]
@@ -605,4 +615,5 @@ mod hardware;
 mod hdr;
 mod history;
 mod launch_recovery;
+mod overview_launch;
 mod tooltip_outputs;

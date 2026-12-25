@@ -15,6 +15,20 @@ pub const OVERVIEW_STASH_TARGET_STRIP_HEIGHT: u32 = 56;
 pub const OVERVIEW_TARGET_STRIP_MIN_WIDTH: u32 = 300;
 pub const OVERVIEW_TARGET_STRIP_MAX_WIDTH: u32 = 640;
 pub const OVERVIEW_STASH_TARGET_STRIP_MAX_WIDTH: u32 = 720;
+pub const OVERVIEW_LAUNCH_RETRY_KEY: &str = "overview-launch-retry";
+pub const OVERVIEW_LAUNCH_EDIT_KEY: &str = "overview-launch-edit-search";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverviewLaunchFailureAction {
+    Retry,
+    EditSearch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewLaunchFailureInfo {
+    pub error: String,
+    pub hovered_action: Option<OverviewLaunchFailureAction>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OverviewStashRestoreInfo {
@@ -48,6 +62,7 @@ pub struct OverviewTargetStripSpec {
     pub stashed: bool,
     pub revealing: Option<OverviewTargetAction>,
     pub notice: Option<OverviewSelectionNoticeKind>,
+    pub launch_failure: Option<OverviewLaunchFailureInfo>,
     pub stash_restore: Option<OverviewStashRestoreInfo>,
     pub shortcuts: OverviewTargetShortcuts,
     pub max_width: u32,
@@ -62,6 +77,7 @@ impl Default for OverviewTargetStripSpec {
             stashed: false,
             revealing: None,
             notice: None,
+            launch_failure: None,
             stash_restore: None,
             shortcuts: OverviewTargetShortcuts::default(),
             max_width: OVERVIEW_TARGET_STRIP_MAX_WIDTH,
@@ -79,7 +95,7 @@ pub const fn quantize_target_strip_width(max_width: u32) -> u32 {
 
 #[must_use]
 pub const fn target_strip_width(spec: &OverviewTargetStripSpec) -> u32 {
-    let max_bound = if spec.stash_restore.is_some() {
+    let max_bound = if spec.stash_restore.is_some() || spec.launch_failure.is_some() {
         OVERVIEW_STASH_TARGET_STRIP_MAX_WIDTH
     } else {
         OVERVIEW_TARGET_STRIP_MAX_WIDTH
@@ -89,7 +105,7 @@ pub const fn target_strip_width(spec: &OverviewTargetStripSpec) -> u32 {
 
 #[must_use]
 pub const fn target_strip_height(spec: &OverviewTargetStripSpec) -> u32 {
-    if spec.stash_restore.is_some() {
+    if spec.stash_restore.is_some() || spec.launch_failure.is_some() {
         OVERVIEW_STASH_TARGET_STRIP_HEIGHT
     } else {
         OVERVIEW_TARGET_STRIP_HEIGHT
@@ -217,6 +233,21 @@ fn mix_stash_restore(hasher: &mut Fnv1a, info: Option<&OverviewStashRestoreInfo>
     hasher.mix_u64(u64::from(info.matches_here) | (u64::from(info.destination_missing) << 1));
 }
 
+fn mix_launch_failure(hasher: &mut Fnv1a, info: Option<&OverviewLaunchFailureInfo>) {
+    let Some(info) = info else {
+        hasher.mix_u64(0);
+        return;
+    };
+    hasher.mix_u64(1);
+    hasher.mix_str(&info.error);
+    let hover = match info.hovered_action {
+        None => 0,
+        Some(OverviewLaunchFailureAction::Retry) => 1,
+        Some(OverviewLaunchFailureAction::EditSearch) => 2,
+    };
+    hasher.mix_u64(hover);
+}
+
 #[must_use]
 pub fn overview_target_strip_cache_key(spec: &OverviewTargetStripSpec, theme_revision: u64) -> u64 {
     let width = target_strip_width(spec);
@@ -228,6 +259,7 @@ pub fn overview_target_strip_cache_key(spec: &OverviewTargetStripSpec, theme_rev
     hasher.mix_u64(u64::from(spec.stashed));
     hasher.mix_u64(revealing_tag(spec.revealing));
     hasher.mix_u64(notice_tag(spec.notice));
+    mix_launch_failure(&mut hasher, spec.launch_failure.as_ref());
     mix_stash_restore(&mut hasher, spec.stash_restore.as_ref());
     mix_opt_str(
         &mut hasher,
@@ -372,11 +404,128 @@ fn separator_dot(look: &KylverLook) -> El {
         .a11y_hidden()
 }
 
+struct FailureButtonSpec {
+    key: &'static str,
+    label: &'static str,
+    primary: bool,
+    hovered: bool,
+}
+
+fn failure_action_button(look: &KylverLook, spec: FailureButtonSpec) -> El {
+    let kit = &look.kit;
+    let (fill, border, fg) = if spec.primary {
+        let alpha = if spec.hovered { 0.30 } else { 0.20 };
+        (
+            kit.alpha(kit.c.danger.fg, alpha),
+            kit.alpha(kit.c.danger.border, if spec.hovered { 0.90 } else { 0.65 }),
+            kit.c.danger.fg,
+        )
+    } else if spec.hovered {
+        (
+            panel_translucent(look.bg_raised, 1.0),
+            look.border_accent,
+            look.text_strong,
+        )
+    } else {
+        (
+            panel_translucent(look.bg_raised, 0.85),
+            look.border_subtle.alpha(0.85),
+            look.text_strong,
+        )
+    };
+    row()
+        .key(spec.key)
+        .h(22.0)
+        .px(9.0)
+        .center()
+        .radius(look.round(5.0))
+        .fill(fill)
+        .border(1.0, border)
+        .child(
+            text(spec.label)
+                .font(
+                    TextStyle {
+                        size: 11.0,
+                        weight: 600.0,
+                        ..kit.ty.small_medium
+                    }
+                    .lh(14.0),
+                )
+                .color(fg),
+        )
+}
+
+fn build_launch_failure_strip(
+    look: &KylverLook,
+    spec: &OverviewTargetStripSpec,
+    failure: &OverviewLaunchFailureInfo,
+    height: u32,
+) -> El {
+    let pill_h = height as f32;
+    let pill_radius = look.round(11.0).min(pill_h * 0.5);
+    let bg_fill = look.transparency.panel_fill(look.bg_elevated);
+    let badge = spec.origin_badge.as_deref().unwrap_or("FAILED");
+    let top_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .items_center()
+        .child(origin_pill(look, badge))
+        .child(title_label(look, target_strip_display_title(spec)))
+        .child(failure_action_button(
+            look,
+            FailureButtonSpec {
+                key: OVERVIEW_LAUNCH_RETRY_KEY,
+                label: "Retry",
+                primary: true,
+                hovered: failure.hovered_action == Some(OverviewLaunchFailureAction::Retry),
+            },
+        ))
+        .child(failure_action_button(
+            look,
+            FailureButtonSpec {
+                key: OVERVIEW_LAUNCH_EDIT_KEY,
+                label: "Edit search",
+                primary: false,
+                hovered: failure.hovered_action == Some(OverviewLaunchFailureAction::EditSearch),
+            },
+        ));
+    let detail_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center()
+        .child(look.icon_el(IconName::Warning, 11.5, look.kit.c.danger.fg))
+        .child(
+            text(failure.error.clone())
+                .font(destination_style(look))
+                .color(look.kit.c.danger.fg)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    col()
+        .w_full()
+        .h_full()
+        .px(12.0)
+        .py(7.0)
+        .gap(4.0)
+        .justify_center()
+        .radius(pill_radius)
+        .fill(bg_fill)
+        .border(1.5, look.kit.c.danger.border)
+        .child(top_row)
+        .child(detail_row)
+}
+
 pub(crate) fn build_target_strip_el(
     look: &KylverLook,
     spec: &OverviewTargetStripSpec,
     height: u32,
 ) -> El {
+    if let Some(ref failure) = spec.launch_failure {
+        return build_launch_failure_strip(look, spec, failure, height);
+    }
     let pill_h = height as f32;
     let is_highlighted = spec.revealing.is_some() || spec.notice.is_some();
     let has_warning = spec

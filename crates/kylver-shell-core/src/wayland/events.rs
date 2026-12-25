@@ -96,8 +96,9 @@ pub enum WaylandEvent {
         /// `true` when lock surfaces are committed on all outputs.
         secure: bool,
     },
-    /// Compositor requested launching a desktop app from an overview ghost card (`v6`).
+    /// Compositor requested launching a desktop app from an overview ghost card (`v6` / `v19`).
     LaunchDesktopApp {
+        request_id: Option<u64>,
         /// `.desktop` entry identifier from the synced application catalog.
         desktop_id: String,
         /// 1-based target workspace where the launched application should open.

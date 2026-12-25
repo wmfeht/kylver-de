@@ -91,6 +91,7 @@ fn notice_target_strip_spec(
         stashed: false,
         revealing: None,
         notice: Some(notice.kind),
+        launch_failure: None,
         stash_restore: None,
         shortcuts: OverviewTargetShortcuts::default(),
         max_width,
@@ -148,6 +149,7 @@ pub(crate) fn window_target_strip_spec(
         stashed,
         revealing: overview.reveal_action,
         notice: None,
+        launch_failure: None,
         stash_restore,
         shortcuts: state
             .cached_overview_target_shortcuts()
@@ -489,7 +491,9 @@ impl StageBSceneHost {
             .as_ref()
             .and_then(OverviewItemId::window_id)
             .filter(|&win_id| state.core.is_window_stashed(win_id));
-        let spec = if let Some(ref notice) = state.core.overview().selection_notice {
+        let spec = if let Some(ref failure) = state.core.overview().launch_failure {
+            crate::state::overview::build_overview_launch_failure_spec(state, failure, max_width)
+        } else if let Some(ref notice) = state.core.overview().selection_notice {
             notice_target_strip_spec(notice, max_width)
         } else if let Some(win_id) = state
             .core

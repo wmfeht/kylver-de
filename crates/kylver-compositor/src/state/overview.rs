@@ -5,14 +5,17 @@
 
 use kylver_core::{
     Action, DEFAULT_OVERVIEW_LABEL_GAP, OVERVIEW_FILTER_BAR_TOP_MARGIN, OVERVIEW_FILTER_HUD_INSET,
-    OverviewItemId, OverviewSectionHeaderGeometry, OverviewState, ReconciledWindow, Rect,
-    SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT, WindowId, hit_test_card_or_label_scrolled,
+    OverviewItemId, OverviewLaunchFailure, OverviewSectionHeaderGeometry, OverviewState,
+    ReconciledWindow, Rect, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT, WindowId,
+    hit_test_card_or_label_scrolled,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
 use kylver_ssd::{
     DEFAULT_LABEL_HEIGHT, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
-    OverviewFilterBarSpec, OverviewHudSpec, OverviewSelectedAction, ThemeRef, hit_test_tab_segment,
-    quantize_empty_state_width, quantize_label_width, quantize_section_header_width,
+    OverviewFilterBarSpec, OverviewHudSpec, OverviewLaunchFailureAction, OverviewLaunchFailureInfo,
+    OverviewSelectedAction, OverviewTargetShortcuts, OverviewTargetStripSpec, ThemeRef,
+    hit_test_tab_segment, quantize_empty_state_width, quantize_label_width,
+    quantize_section_header_width,
 };
 use smithay::{
     input::pointer::MotionEvent,
@@ -62,6 +65,14 @@ pub(crate) enum OverviewFilterBarHit {
     None,
     Bar,
     StashToggle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverviewTargetStripHit {
+    None,
+    Strip,
+    Retry,
+    EditSearch,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -271,6 +282,28 @@ fn resolve_overview_selected_action(
     }
 }
 
+pub(crate) fn build_overview_launch_failure_spec(
+    state: &KylverState,
+    failure: &OverviewLaunchFailure,
+    max_width: u32,
+) -> OverviewTargetStripSpec {
+    OverviewTargetStripSpec {
+        title: format!("Failed to launch {}", failure.attempt.app_label),
+        app_id: failure.attempt.desktop_id.clone(),
+        origin_badge: Some("FAILED".to_owned()),
+        stashed: false,
+        revealing: None,
+        notice: None,
+        launch_failure: Some(OverviewLaunchFailureInfo {
+            error: failure.error.clone(),
+            hovered_action: state.overview_launch_button_hovered,
+        }),
+        stash_restore: None,
+        shortcuts: OverviewTargetShortcuts::default(),
+        max_width,
+    }
+}
+
 pub(crate) fn build_overview_filter_bar_spec(
     state: &KylverState,
     max_width: u32,
@@ -361,6 +394,91 @@ impl KylverState {
         }
         let (bar_rect, stash_chip) = self.compiled_overview_filter_bar();
         bar_hit_for_rect(bar_rect, stash_chip, pt)
+    }
+
+    fn compiled_overview_launch_failure_strip(
+        &mut self,
+    ) -> Option<(Rect, Option<Rect>, Option<Rect>)> {
+        let failure = self.core.overview().launch_failure.clone()?;
+        let metrics = self.overview_output_metrics();
+        let max_width = (metrics.width.round().max(1.0) as u32)
+            .saturating_sub(48)
+            .max(1);
+        let spec = build_overview_launch_failure_spec(self, &failure, max_width);
+        let snap = self.theme_store.snapshot();
+        let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
+        let compiled = self.ssd_engine.compile_overview_hud(
+            OverviewHudSpec::TargetStrip(&spec),
+            ThemeRef::new(&snap.tokens, theme_rev),
+        );
+        let local = crate::backend::scene::overview_target_strip_rect(
+            crate::backend::scene::OverviewStripPlacement {
+                viewport_w: metrics.width,
+                viewport_h: metrics.height,
+                avail_top: metrics.top_inset as f32 + OVERVIEW_FILTER_HUD_INSET,
+                strip_w: compiled.width as f32,
+                strip_h: compiled.height as f32,
+            },
+        );
+        let strip_rect = Rect::new(
+            metrics.origin_x + local.x,
+            metrics.origin_y + local.y,
+            local.width,
+            local.height,
+        );
+        Some((
+            strip_rect,
+            compiled.retry_button_rect,
+            compiled.edit_search_button_rect,
+        ))
+    }
+
+    pub(crate) fn overview_launch_failure_hit(
+        &mut self,
+        pt: Point<f32, Logical>,
+    ) -> OverviewTargetStripHit {
+        if !self.core.is_overview_active() || !is_finite_point(pt) {
+            return OverviewTargetStripHit::None;
+        }
+        let Some((strip_rect, retry_rect, edit_rect)) =
+            self.compiled_overview_launch_failure_strip()
+        else {
+            return OverviewTargetStripHit::None;
+        };
+        if !strip_rect.contains(pt.x, pt.y) {
+            return OverviewTargetStripHit::None;
+        }
+        let contains_local = |local: Option<Rect>| {
+            local.is_some_and(|r| {
+                Rect::new(strip_rect.x + r.x, strip_rect.y + r.y, r.width, r.height)
+                    .contains(pt.x, pt.y)
+            })
+        };
+        if contains_local(retry_rect) {
+            OverviewTargetStripHit::Retry
+        } else if contains_local(edit_rect) {
+            OverviewTargetStripHit::EditSearch
+        } else {
+            OverviewTargetStripHit::Strip
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overview_launch_failure_button_rect(
+        &mut self,
+        action: OverviewLaunchFailureAction,
+    ) -> Option<Rect> {
+        let (strip_rect, retry_rect, edit_rect) = self.compiled_overview_launch_failure_strip()?;
+        let local = match action {
+            OverviewLaunchFailureAction::Retry => retry_rect?,
+            OverviewLaunchFailureAction::EditSearch => edit_rect?,
+        };
+        Some(Rect::new(
+            strip_rect.x + local.x,
+            strip_rect.y + local.y,
+            local.width,
+            local.height,
+        ))
     }
 
     pub(crate) fn overview_empty_state_bounds(&self) -> Option<Rect> {
@@ -592,6 +710,14 @@ impl KylverState {
         }
     }
 
+    fn set_overview_launch_button_hovered(&mut self, hovered: Option<OverviewLaunchFailureAction>) {
+        if self.overview_launch_button_hovered != hovered {
+            self.overview_launch_button_hovered = hovered;
+            self.decorations_dirty = true;
+            self.needs_redraw = true;
+        }
+    }
+
     fn apply_overview_hover_item(&mut self, hovered: Option<OverviewItemId>) {
         if hovered == self.core.overview().hovered_item {
             return;
@@ -608,6 +734,7 @@ impl KylverState {
     fn clear_overview_hover(&mut self) {
         self.apply_overview_hover_item(None);
         self.set_overview_stash_hovered(false);
+        self.set_overview_launch_button_hovered(None);
     }
 
     pub(crate) fn refresh_overview_hover_from_pointer(&mut self) {
@@ -653,18 +780,36 @@ impl KylverState {
         self.clear_overview_hover();
     }
 
+    fn overview_chrome_hits(
+        &mut self,
+        over_badge: bool,
+        pt: Point<f32, Logical>,
+    ) -> (OverviewFilterBarHit, OverviewTargetStripHit) {
+        if over_badge {
+            return (OverviewFilterBarHit::None, OverviewTargetStripHit::None);
+        }
+        let bar_hit = self.overview_filter_bar_hit(pt);
+        if bar_hit != OverviewFilterBarHit::None {
+            return (bar_hit, OverviewTargetStripHit::None);
+        }
+        (bar_hit, self.overview_launch_failure_hit(pt))
+    }
+
     fn update_overview_hover(&mut self, over_badge: bool, next: Point<f64, Logical>) {
-        let bar_hit = if over_badge {
-            OverviewFilterBarHit::None
-        } else {
-            self.overview_filter_bar_hit((next.x as f32, next.y as f32).into())
-        };
+        let pt = (next.x as f32, next.y as f32).into();
+        let (bar_hit, strip_hit) = self.overview_chrome_hits(over_badge, pt);
         self.set_overview_stash_hovered(bar_hit == OverviewFilterBarHit::StashToggle);
-        let hovered = if over_badge || bar_hit != OverviewFilterBarHit::None {
-            None
-        } else {
-            self.overview_item_at(next.x as f32, next.y as f32)
-        };
+        self.set_overview_launch_button_hovered(match strip_hit {
+            OverviewTargetStripHit::Retry => Some(OverviewLaunchFailureAction::Retry),
+            OverviewTargetStripHit::EditSearch => Some(OverviewLaunchFailureAction::EditSearch),
+            OverviewTargetStripHit::None | OverviewTargetStripHit::Strip => None,
+        });
+        let blocked = over_badge
+            || bar_hit != OverviewFilterBarHit::None
+            || strip_hit != OverviewTargetStripHit::None;
+        let hovered = (!blocked)
+            .then(|| self.overview_item_at(pt.x, pt.y))
+            .flatten();
         self.apply_overview_hover_item(hovered);
     }
 

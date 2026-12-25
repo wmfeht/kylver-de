@@ -45,6 +45,7 @@ const fn is_allowed_while_locked(action: &Action) -> bool {
             | Action::WindowMetadataChanged { .. }
             | Action::WindowSuspendStateChanged { .. }
             | Action::SyncAppCatalog(_)
+            | Action::OverviewLaunchFinished { .. }
             | Action::SetFloatingRect { .. }
             | Action::UpdateFloatingRect { .. }
             | Action::SetFullscreen { .. }
