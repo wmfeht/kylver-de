@@ -333,7 +333,10 @@ pub fn matches_query(entry: &MenuItem, query: &str) -> bool {
         return true;
     }
     let needle = trimmed.to_lowercase();
-    if is_direct_settings_destination(entry) && needle.chars().count() < MIN_DESCRIPTION_PREFIX_LEN
+    if is_direct_settings_destination(entry)
+        && all_search_terms_match(&needle, |term| {
+            term.chars().count() < MIN_DESCRIPTION_PREFIX_LEN
+        })
     {
         return all_search_terms_match(&needle, |term| short_query_matches_words(entry, term));
     }
@@ -1537,6 +1540,23 @@ mod tests {
         }
 
         assert!(search(",").is_empty() && search("...").is_empty());
+
+        for query in ["on", "on,", ",on,", "bi,", "on, al"] {
+            let rows = search(query);
+            assert!(
+                !rows.iter().any(|r| matches!(
+                    r.item_id.as_str(),
+                    "settings.notifications" | "settings.extensions" | "settings.keybinds"
+                )),
+                "unexpected direct settings hit for short query `{query}`: {rows:?}"
+            );
+        }
+
+        assert!(
+            search("no,")
+                .iter()
+                .any(|r| r.item_id == "settings.notifications")
+        );
 
         let no_rows = search("no");
         assert!(
