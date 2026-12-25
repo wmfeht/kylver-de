@@ -357,8 +357,6 @@ impl KylverState {
             .collect()
     }
 
-    /// Pushes an updated JSON [`CompositorSnapshot`] over `kylver_shell_v1` if any trusted shell
-    /// client is connected and the snapshot changed.
     pub(crate) fn shell_compositor_snapshot(&self) -> CompositorSnapshot {
         let mut snapshot = self.compositor_snapshot();
         // Keep the shell state_snapshot event within MAX_INLINE_SHELL_REPLY_BYTES.
@@ -368,6 +366,8 @@ impl KylverState {
         snapshot
     }
 
+    /// Pushes an updated JSON [`CompositorSnapshot`] over `kylver_shell_v1` if any trusted shell
+    /// client is connected and the snapshot changed.
     pub fn push_shell_state_snapshot(&mut self) {
         self.state_revision = self.state_revision.wrapping_add(1);
         if !self.shell.is_connected() {

@@ -324,35 +324,53 @@ fn live_settings_host_offline_per_monitor_preserves_default_and_peers() {
     assert!(output_entry(&entry, "DP-3").is_none());
 }
 
-#[test]
-fn live_settings_host_offline_span_default_same_and_clear_preserve_overrides() {
-    let fx = setup_fixture(WallpaperMode::PerMonitor, true, false);
-    fx.host
-        .set_wallpaper_fit(WallpaperMode::Span, None, WallpaperFit::Stretch)
-        .expect("span fit");
-    fx.host
-        .set_wallpaper_fit(WallpaperMode::PerMonitor, None, WallpaperFit::Stretch)
-        .expect("explicit default fit");
-    fx.host
-        .set_wallpaper_fit(WallpaperMode::Same, None, WallpaperFit::Contain)
-        .expect("same mode fit");
-
-    let after_same = load_entry(&fx);
+fn assert_entry_state(
+    fx: &WallpaperFixture,
+    expected_fit: WallpaperFit,
+    expected_span_fit: WallpaperFit,
+) {
+    let entry = load_entry(fx);
     assert_eq!(
-        (after_same.fit, after_same.span_image()),
         (
-            WallpaperFit::Contain,
-            Some(("/wp/span.png", WallpaperFit::Stretch)),
+            entry.path.as_str(),
+            entry.fit,
+            entry.outputs.len(),
+            entry.span_image(),
+        ),
+        (
+            "/wp/default.png",
+            expected_fit,
+            1,
+            Some(("/wp/span.png", expected_span_fit)),
         )
     );
     assert_output(
-        &after_same,
+        &entry,
         ExpectedOutput {
             connector: "DP-1",
             path: "/wp/dp1.png",
             fit: WallpaperFit::Cover,
         },
     );
+}
+
+#[test]
+fn live_settings_host_offline_span_default_same_and_clear_preserve_overrides() {
+    let fx = setup_fixture(WallpaperMode::PerMonitor, true, false);
+    fx.host
+        .set_wallpaper_fit(WallpaperMode::Span, None, WallpaperFit::Stretch)
+        .expect("span fit");
+    assert_entry_state(&fx, WallpaperFit::Cover, WallpaperFit::Stretch);
+
+    fx.host
+        .set_wallpaper_fit(WallpaperMode::PerMonitor, None, WallpaperFit::Stretch)
+        .expect("explicit default fit");
+    assert_entry_state(&fx, WallpaperFit::Stretch, WallpaperFit::Stretch);
+
+    fx.host
+        .set_wallpaper_fit(WallpaperMode::Same, None, WallpaperFit::Contain)
+        .expect("same mode fit");
+    assert_entry_state(&fx, WallpaperFit::Contain, WallpaperFit::Stretch);
 
     fx.host.clear_wallpaper().expect("clear default");
     let after_clear = load_entry(&fx);
@@ -512,12 +530,17 @@ fn live_settings_host_ipc_sets_default_same_and_span_targets() {
     fx.host
         .set_wallpaper_fit(WallpaperMode::PerMonitor, None, WallpaperFit::Stretch)
         .expect("explicit default");
+    assert_entry_state(&fx, WallpaperFit::Stretch, WallpaperFit::Cover);
+
     fx.host
         .set_wallpaper_fit(WallpaperMode::Same, None, WallpaperFit::Contain)
         .expect("same mode");
+    assert_entry_state(&fx, WallpaperFit::Contain, WallpaperFit::Cover);
+
     fx.host
         .set_wallpaper_fit(WallpaperMode::Span, None, WallpaperFit::Center)
         .expect("span mode");
+    assert_entry_state(&fx, WallpaperFit::Contain, WallpaperFit::Center);
 
     let received = server.join().expect("ipc server thread");
     assert!(matches!(
@@ -540,16 +563,6 @@ fn live_settings_host_ipc_sets_default_same_and_span_targets() {
             output: None,
             mode: Some("span"),
         },
-    );
-
-    let entry = load_entry(&fx);
-    assert_eq!(
-        (entry.fit, entry.outputs.len(), entry.span_image()),
-        (
-            WallpaperFit::Contain,
-            1,
-            Some(("/wp/span.png", WallpaperFit::Center)),
-        )
     );
 }
 
