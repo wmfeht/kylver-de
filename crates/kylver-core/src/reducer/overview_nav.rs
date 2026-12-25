@@ -164,10 +164,18 @@ fn finish_filter_mutation(ctx: &mut ReduceCtx<'_, '_>) {
     ctx.layout_dirty = true;
 }
 
+fn finish_query_edit(ctx: &mut ReduceCtx<'_, '_>, prev_trimmed: &str) {
+    let query_unchanged = prev_trimmed == ctx.state.overview.filter_query.trim();
+    if overview::apply_overview_filter_for_query_edit(ctx.state, ctx.layout, query_unchanged) {
+        ctx.layout_dirty = true;
+    }
+}
+
 pub(crate) fn handle_filter_append(ctx: &mut ReduceCtx<'_, '_>, text: String) {
     if !ctx.state.overview.active {
         return;
     }
+    let prev_trimmed = ctx.state.overview.filter_query.trim().to_owned();
     let mut count = ctx.state.overview.filter_query.chars().count();
     let mut appended = false;
     for ch in text.chars().filter(|c| !c.is_control()) {
@@ -182,13 +190,17 @@ pub(crate) fn handle_filter_append(ctx: &mut ReduceCtx<'_, '_>, text: String) {
         appended = true;
     }
     if appended {
-        finish_filter_mutation(ctx);
+        finish_query_edit(ctx, &prev_trimmed);
     }
 }
 
 pub(crate) fn handle_filter_pop(ctx: &mut ReduceCtx<'_, '_>) {
-    if ctx.state.overview.active && ctx.state.overview.filter_query.pop().is_some() {
-        finish_filter_mutation(ctx);
+    if !ctx.state.overview.active {
+        return;
+    }
+    let prev_trimmed = ctx.state.overview.filter_query.trim().to_owned();
+    if ctx.state.overview.filter_query.pop().is_some() {
+        finish_query_edit(ctx, &prev_trimmed);
     }
 }
 
@@ -196,11 +208,12 @@ pub(crate) fn handle_filter_pop_word(ctx: &mut ReduceCtx<'_, '_>) {
     if !ctx.state.overview.active || ctx.state.overview.filter_query.is_empty() {
         return;
     }
+    let prev_trimmed = ctx.state.overview.filter_query.trim().to_owned();
     let prev_len = ctx.state.overview.filter_query.len();
     pop_trailing_while(&mut ctx.state.overview.filter_query, char::is_whitespace);
     pop_trailing_while(&mut ctx.state.overview.filter_query, |c| !c.is_whitespace());
     if ctx.state.overview.filter_query.len() != prev_len {
-        finish_filter_mutation(ctx);
+        finish_query_edit(ctx, &prev_trimmed);
     }
 }
 
@@ -221,6 +234,7 @@ pub(crate) fn handle_set_filter(ctx: &mut ReduceCtx<'_, '_>, query: String) {
     if !ctx.state.overview.active {
         return;
     }
+    let prev_trimmed = ctx.state.overview.filter_query.trim().to_owned();
     let sanitized: String = query
         .chars()
         .filter(|c| !c.is_control())
@@ -229,7 +243,7 @@ pub(crate) fn handle_set_filter(ctx: &mut ReduceCtx<'_, '_>, query: String) {
         .collect();
     if ctx.state.overview.filter_query != sanitized {
         ctx.state.overview.filter_query = sanitized;
-        finish_filter_mutation(ctx);
+        finish_query_edit(ctx, &prev_trimmed);
     }
 }
 

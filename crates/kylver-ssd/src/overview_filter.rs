@@ -18,6 +18,7 @@ use crate::label::panel_translucent;
 
 /// Logical height of the in-compositor overview live-filter pill in pixels.
 pub const OVERVIEW_FILTER_BAR_HEIGHT: u32 = 40;
+pub const OVERVIEW_FILTER_BAR_ACTION_HEIGHT: u32 = 64;
 /// Minimum quantized logical width of the overview live-filter pill in pixels.
 pub const OVERVIEW_FILTER_BAR_MIN_WIDTH: u32 = 320;
 /// Maximum quantized logical width of the overview live-filter pill in pixels.
@@ -34,6 +35,13 @@ pub const OVERVIEW_EMPTY_STATE_MAX_WIDTH: u32 = 460;
 /// Width quantization bucket step in logical pixels for overview HUD pills.
 pub const OVERVIEW_HUD_WIDTH_BUCKET_PX: u32 = 16;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverviewSelectedAction {
+    Launch(String),
+    Switch(String),
+    Restore(String),
+}
+
 /// Declarative specification of the in-compositor overview live-filter HUD pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewFilterBarSpec {
@@ -49,6 +57,7 @@ pub struct OverviewFilterBarSpec {
     pub stash_count: usize,
     pub stash_only: bool,
     pub stash_hovered: bool,
+    pub selected_action: Option<OverviewSelectedAction>,
     /// Active 1-based workspace number being filtered.
     pub workspace: u32,
     /// Available logical width in pixels (clamped to
@@ -67,6 +76,7 @@ impl Default for OverviewFilterBarSpec {
             stash_count: 0,
             stash_only: false,
             stash_hovered: false,
+            selected_action: None,
             workspace: 1,
             max_width: OVERVIEW_FILTER_BAR_MAX_WIDTH,
         }
@@ -156,15 +166,43 @@ pub(crate) const fn quantize_width_in_range(
     min_width + bucket_offset
 }
 
+#[must_use]
+pub const fn filter_bar_height(spec: &OverviewFilterBarSpec) -> u32 {
+    if spec.selected_action.is_some() {
+        OVERVIEW_FILTER_BAR_ACTION_HEIGHT
+    } else {
+        OVERVIEW_FILTER_BAR_HEIGHT
+    }
+}
+
+#[must_use]
+pub fn filter_bar_match_count_label(spec: &OverviewFilterBarSpec) -> String {
+    spec.match_count().label()
+}
+
+#[must_use]
+pub fn filter_bar_action_label(spec: &OverviewFilterBarSpec) -> Option<String> {
+    let action = spec.selected_action.as_ref()?;
+    let (verb, fallback, raw_name) = match action {
+        OverviewSelectedAction::Launch(name) => ("Launch", "app", name.as_str()),
+        OverviewSelectedAction::Switch(name) => ("Switch to", "window", name.as_str()),
+        OverviewSelectedAction::Restore(name) => ("Restore", "window", name.as_str()),
+    };
+    let name = raw_name.trim();
+    let target = if name.is_empty() { fallback } else { name };
+    Some(format!("{verb} {target}"))
+}
+
 /// Computes the deterministic 64-bit FNV-1a cache key for an [`OverviewFilterBarSpec`] at
 /// `theme_revision`, using its 16px-quantized width bucket.
 #[must_use]
 pub fn overview_filter_bar_cache_key(spec: &OverviewFilterBarSpec, theme_revision: u64) -> u64 {
     let width = quantize_filter_bar_width(spec.max_width);
-    let mut hasher = Fnv1a::new(b"kylver:overview-filter-bar:v1");
+    let height = filter_bar_height(spec);
+    let mut hasher = Fnv1a::new(b"kylver:overview-filter-bar:v2");
     spec.hash_content(&mut hasher);
     hasher.mix_u32(width);
-    hasher.mix_u32(OVERVIEW_FILTER_BAR_HEIGHT);
+    hasher.mix_u32(height);
     hasher.mix_u64(theme_revision);
     hasher.finish()
 }
@@ -177,11 +215,35 @@ impl OverviewFilterBarSpec {
         hasher.mix_u64(self.ghost_count as u64);
         hasher.mix_u64(self.stash_count as u64);
         hasher.mix_u32(u32::from(self.stash_only) | (u32::from(self.stash_hovered) << 1));
+        match &self.selected_action {
+            None => hasher.mix_u64(0),
+            Some(OverviewSelectedAction::Launch(name)) => {
+                hasher.mix_u64(1);
+                hasher.mix_str(name);
+            }
+            Some(OverviewSelectedAction::Switch(name)) => {
+                hasher.mix_u64(2);
+                hasher.mix_str(name);
+            }
+            Some(OverviewSelectedAction::Restore(name)) => {
+                hasher.mix_u64(3);
+                hasher.mix_str(name);
+            }
+        }
         hasher.mix_u32(self.workspace);
     }
 
     fn match_count(&self) -> MatchCount {
-        if self.ghost_count > 0 {
+        if self.ghost_count > 0 && self.matched_count > 0 {
+            MatchCount::Mixed {
+                apps: self.ghost_count,
+                windows: self.matched_count,
+                launch_selected: matches!(
+                    self.selected_action,
+                    Some(OverviewSelectedAction::Launch(_))
+                ),
+            }
+        } else if self.ghost_count > 0 {
             MatchCount::Launch(self.ghost_count)
         } else {
             MatchCount::Windows {
@@ -216,29 +278,126 @@ pub(crate) fn build_filter_bar_el(
     let pill_h = height as f32;
     let pill_radius = look.round(11.0).min(pill_h * 0.5);
     let bg_fill = look.transparency.panel_fill(look.bg_elevated);
-
-    let query_area = build_query_area(look, spec);
-    let stash_chip = build_stash_filter_chip(look, spec);
-    let count_badge = build_match_count_badge(look, spec.match_count());
     let border_color = if !spec.query.is_empty() || spec.stash_only {
         look.border_accent
     } else {
         look.border_subtle
     };
+    let main_row = build_filter_bar_main_row(look, spec);
 
-    row()
+    let Some(action_row) = build_selected_action_row(look, spec) else {
+        return row()
+            .w_full()
+            .h_full()
+            .px(12.0)
+            .items_center()
+            .radius(pill_radius)
+            .fill(bg_fill)
+            .border(1.5, border_color)
+            .child(main_row);
+    };
+
+    col()
         .w_full()
         .h_full()
         .px(12.0)
-        .gap(8.0)
-        .items_center()
+        .py(6.0)
+        .gap(4.0)
+        .justify_center()
         .radius(pill_radius)
         .fill(bg_fill)
         .border(1.5, border_color)
+        .child(main_row)
+        .child(action_row)
+}
+
+fn build_filter_bar_main_row(look: &KylverLook, spec: &OverviewFilterBarSpec) -> El {
+    let query_area = build_query_area(look, spec);
+    let stash_chip = build_stash_filter_chip(look, spec);
+    let count_badge = build_match_count_badge(look, spec.match_count());
+
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .items_center()
         .child(look.icon_el(IconName::Search, 15.0, look.text_accent))
         .child(query_area)
         .child(stash_chip)
         .child(count_badge)
+}
+
+fn selected_action_colors(
+    look: &KylverLook,
+    action: &OverviewSelectedAction,
+) -> (rune::Color, rune::Color, rune::Color) {
+    let kit = &look.kit;
+    if matches!(action, OverviewSelectedAction::Launch(_)) {
+        (
+            kit.alpha(look.accent, 0.18),
+            kit.alpha(look.border_accent, 0.45),
+            look.text_accent,
+        )
+    } else {
+        (
+            panel_translucent(look.bg_raised, 0.85),
+            look.border_subtle.alpha(0.75),
+            look.text_strong,
+        )
+    }
+}
+
+fn build_selected_action_row(look: &KylverLook, spec: &OverviewFilterBarSpec) -> Option<El> {
+    let action = spec.selected_action.as_ref()?;
+    let label = filter_bar_action_label(spec)?;
+    let (fill, border, fg) = selected_action_colors(look, action);
+    let action_chip = row()
+        .h(20.0)
+        .px(8.0)
+        .min_w(0.0)
+        .shrink()
+        .center()
+        .radius(look.round(5.0))
+        .fill(fill)
+        .border(1.0, border)
+        .a11y_hidden()
+        .child(
+            text(label)
+                .font(
+                    TextStyle {
+                        size: 11.0,
+                        weight: 600.0,
+                        ..look.kit.ty.small_medium
+                    }
+                    .lh(14.0),
+                )
+                .color(fg)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    Some(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .items_center()
+            .justify_between()
+            .child(
+                text("Enter")
+                    .font(
+                        TextStyle {
+                            size: 10.5,
+                            weight: 500.0,
+                            ..look.kit.ty.small
+                        }
+                        .lh(14.0),
+                    )
+                    .color(look.text_muted)
+                    .a11y_hidden(),
+            )
+            .child(action_chip),
+    )
 }
 
 fn build_query_area(look: &KylverLook, spec: &OverviewFilterBarSpec) -> El {
@@ -341,13 +500,31 @@ fn query_caret(look: &KylverLook) -> El {
 }
 
 enum MatchCount {
+    Mixed {
+        apps: usize,
+        windows: usize,
+        launch_selected: bool,
+    },
     Launch(usize),
-    Windows { matched: usize, total: usize },
+    Windows {
+        matched: usize,
+        total: usize,
+    },
+}
+
+fn pluralize_count(count: usize, singular: &str, plural: &str) -> String {
+    let noun = if count == 1 { singular } else { plural };
+    format!("{count} {noun}")
 }
 
 impl MatchCount {
     fn label(&self) -> String {
         match self {
+            Self::Mixed { apps, windows, .. } => format!(
+                "{} · {}",
+                pluralize_count(*apps, "app", "apps"),
+                pluralize_count(*windows, "window", "windows"),
+            ),
             Self::Launch(ghost_count) => format!("Launch · {ghost_count}"),
             Self::Windows { matched, total } => format!("{matched} / {total}"),
         }
@@ -356,10 +533,22 @@ impl MatchCount {
     fn badge_colors(&self, look: &KylverLook) -> (rune::Color, rune::Color, rune::Color) {
         let kit = &look.kit;
         match self {
-            Self::Launch(_) => (
+            Self::Launch(_)
+            | Self::Mixed {
+                launch_selected: true,
+                ..
+            } => (
                 kit.alpha(look.accent, 0.18),
                 kit.alpha(look.border_accent, 0.45),
                 look.text_accent,
+            ),
+            Self::Mixed {
+                launch_selected: false,
+                ..
+            } => (
+                panel_translucent(look.bg_raised, 0.85),
+                look.border_subtle.alpha(0.75),
+                look.text_strong,
             ),
             Self::Windows { matched: 0, .. } => (
                 kit.alpha(look.border_danger, 0.16),

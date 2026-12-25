@@ -10,8 +10,8 @@ use kylver_core::{
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
 use kylver_ssd::{
-    DEFAULT_LABEL_HEIGHT, OverviewFilterBarSpec, OverviewHudSpec, ThemeRef, hit_test_tab_segment,
-    quantize_label_width,
+    DEFAULT_LABEL_HEIGHT, OverviewFilterBarSpec, OverviewHudSpec, OverviewSelectedAction, ThemeRef,
+    hit_test_tab_segment, quantize_label_width,
 };
 use smithay::{
     input::pointer::MotionEvent,
@@ -104,6 +104,117 @@ fn bar_hit_for_rect(
     }
 }
 
+fn non_empty_trimmed(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn non_empty_trimmed_matches(value: &str, target: &str) -> bool {
+    non_empty_trimmed(value).is_some_and(|trimmed| trimmed.eq_ignore_ascii_case(target))
+}
+
+fn entry_matches_fallback(
+    entry: &kylver_core::AppCatalogEntry,
+    trimmed_app: &str,
+    leaf: Option<&str>,
+) -> bool {
+    entry.desktop_id.eq_ignore_ascii_case(trimmed_app)
+        || leaf.is_some_and(|leaf| {
+            non_empty_trimmed_matches(&entry.exec_basename, leaf)
+                || non_empty_trimmed_matches(&entry.app_id, leaf)
+        })
+}
+
+fn named_catalog_entry(
+    catalog: &[kylver_core::AppCatalogEntry],
+    predicate: impl Fn(&kylver_core::AppCatalogEntry) -> bool,
+) -> Option<&str> {
+    catalog
+        .iter()
+        .filter(|entry| predicate(entry))
+        .find_map(|entry| non_empty_trimmed(&entry.name))
+}
+
+fn catalog_name_for_window(state: &KylverState, app_id: &str) -> Option<String> {
+    let trimmed_app = non_empty_trimmed(app_id)?;
+    let leaf = trimmed_app
+        .rsplit(['.', '/'])
+        .next()
+        .and_then(non_empty_trimmed);
+    let catalog = state.core.app_catalog();
+    named_catalog_entry(catalog, |entry| {
+        non_empty_trimmed_matches(&entry.app_id, trimmed_app)
+    })
+    .or_else(|| {
+        named_catalog_entry(catalog, |entry| {
+            entry_matches_fallback(entry, trimmed_app, leaf)
+        })
+    })
+    .map(str::to_owned)
+}
+
+fn resolve_window_action_target(state: &KylverState, win_id: WindowId) -> String {
+    let (app_id, title) = state.windows.get(&win_id).map_or_else(
+        || {
+            state.core.window(win_id).map_or_else(
+                || (String::new(), String::new()),
+                |w| (w.app_id.clone(), w.title.clone()),
+            )
+        },
+        crate::state::managed_window_metadata,
+    );
+    if let Some(name) = catalog_name_for_window(state, &app_id) {
+        return name;
+    }
+    if let Some(title) = non_empty_trimmed(&title) {
+        return title.to_owned();
+    }
+    let leaf = app_id.rsplit(['.', '/']).next().unwrap_or(&app_id);
+    non_empty_trimmed(leaf).unwrap_or("window").to_owned()
+}
+
+fn resolve_ghost_action_target(state: &KylverState, desktop_id: &str) -> String {
+    let meta = state.ghost_app_meta(desktop_id);
+    if let Some(name) = meta
+        .as_ref()
+        .and_then(|m| non_empty_trimmed(&m.name).or_else(|| non_empty_trimmed(&m.app_id)))
+    {
+        return name.to_owned();
+    }
+    if let Some(name) = state
+        .core
+        .app_catalog()
+        .iter()
+        .find(|entry| entry.desktop_id == desktop_id)
+        .and_then(|e| non_empty_trimmed(&e.name).or_else(|| non_empty_trimmed(&e.app_id)))
+    {
+        return name.to_owned();
+    }
+    non_empty_trimmed(desktop_id).unwrap_or("app").to_owned()
+}
+
+fn resolve_overview_selected_action(
+    state: &KylverState,
+    ghost_count: usize,
+) -> Option<OverviewSelectedAction> {
+    if ghost_count == 0 {
+        return None;
+    }
+    match state.core.overview().selected_item.as_ref()? {
+        OverviewItemId::GhostApp(desktop_id) => Some(OverviewSelectedAction::Launch(
+            resolve_ghost_action_target(state, desktop_id),
+        )),
+        OverviewItemId::Window(win_id) => {
+            let target = resolve_window_action_target(state, *win_id);
+            if state.core.is_window_stashed(*win_id) {
+                Some(OverviewSelectedAction::Restore(target))
+            } else {
+                Some(OverviewSelectedAction::Switch(target))
+            }
+        }
+    }
+}
+
 pub(crate) fn build_overview_filter_bar_spec(
     state: &KylverState,
     max_width: u32,
@@ -120,6 +231,7 @@ pub(crate) fn build_overview_filter_bar_spec(
     } else {
         overview.all_items.len()
     };
+    let selected_action = resolve_overview_selected_action(state, ghost_count);
     OverviewFilterBarSpec {
         query: overview.filter_query.clone(),
         matched_count: overview.items.len(),
@@ -128,6 +240,7 @@ pub(crate) fn build_overview_filter_bar_spec(
         stash_count,
         stash_only: overview.stash_only,
         stash_hovered: state.overview_stash_hovered,
+        selected_action,
         workspace: overview.workspace,
         max_width,
     }

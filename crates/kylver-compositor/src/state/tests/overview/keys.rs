@@ -748,3 +748,151 @@ fn overview_mod_return_restores_stashed_window_to_origin_and_swallows_otherwise(
     assert_swallowed(&state, &[("Return", MOD), ("KP_Enter", MOD)]);
     let _ = w1;
 }
+
+fn mixed_gimp_browser_state() -> (Display<KylverState>, KylverState, WindowId) {
+    let (display, mut state) = test_state("kylver-overview-mixed-448", Size::new(1280, 720));
+    let w_browser = add_window(&mut state, "org.mozilla.firefox", "GitHub - issue merge pr");
+    state.dispatch(Action::SyncAppCatalog(vec![
+        kylver_core::AppCatalogEntry {
+            desktop_id: "org.gimp.GIMP".to_owned(),
+            name: "GIMP".to_owned(),
+            app_id: "gimp".to_owned(),
+            exec_basename: "gimp".to_owned(),
+            ..kylver_core::AppCatalogEntry::default()
+        },
+        kylver_core::AppCatalogEntry {
+            desktop_id: "firefox".to_owned(),
+            name: "Firefox".to_owned(),
+            app_id: "org.mozilla.firefox".to_owned(),
+            exec_basename: "firefox".to_owned(),
+            ..kylver_core::AppCatalogEntry::default()
+        },
+    ]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    (display, state, w_browser)
+}
+
+fn assert_filter_bar_labels(state: &KylverState, count: &str, action: &str) {
+    let spec = crate::state::overview::build_overview_filter_bar_spec(state, 480);
+    assert_eq!(
+        (
+            kylver_ssd::filter_bar_match_count_label(&spec),
+            kylver_ssd::filter_bar_action_label(&spec),
+        ),
+        (count.to_owned(), Some(action.to_owned()))
+    );
+}
+
+fn assert_enter_switches_to(state: &mut KylverState, window: WindowId) {
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Return")));
+    assert_eq!(
+        (state.core.is_overview_active(), state.core.focused_window()),
+        (false, Some(window))
+    );
+}
+
+#[test]
+fn mixed_results_filter_bar_counts_both_types_and_preserves_browser_on_space() {
+    let (_display, mut state, w_browser) = mixed_gimp_browser_state();
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Launch GIMP");
+
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Right")));
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Switch to Firefox");
+
+    // Space keeps the browser selected and Enter switches to it.
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "space")));
+    assert_eq!(
+        (
+            state.core.overview().filter_query.as_str(),
+            state.core.overview().selected_item.as_ref(),
+        ),
+        ("gimp ", Some(&OverviewItemId::Window(w_browser)))
+    );
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Switch to Firefox");
+    assert_enter_switches_to(&mut state, w_browser);
+
+    // Removing the trailing space keeps the browser selected and Enter switches to it.
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Right")));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "space")));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "BackSpace")));
+    assert_eq!(
+        (
+            state.core.overview().filter_query.as_str(),
+            state.core.overview().selected_item.as_ref(),
+        ),
+        ("gimp", Some(&OverviewItemId::Window(w_browser)))
+    );
+    assert_enter_switches_to(&mut state, w_browser);
+
+    // Substantive edit re-ranks normally and selects the top ghost item.
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Right")));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "BackSpace")));
+    assert_eq!(
+        (
+            state.core.overview().filter_query.as_str(),
+            state.core.overview().selected_item.as_ref(),
+        ),
+        (
+            "gim",
+            Some(&OverviewItemId::GhostApp("org.gimp.GIMP".to_owned())),
+        )
+    );
+}
+
+fn catalog_entry(
+    desktop_id: &str,
+    name: &str,
+    app_id: &str,
+    exec_basename: &str,
+) -> kylver_core::AppCatalogEntry {
+    kylver_core::AppCatalogEntry {
+        desktop_id: desktop_id.to_owned(),
+        name: name.to_owned(),
+        app_id: app_id.to_owned(),
+        exec_basename: exec_basename.to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }
+}
+
+#[test]
+fn catalog_name_ignores_empty_leaf_and_blank_name_entries() {
+    let (_display, mut state) = test_state("kylver-overview-catalog-edge", Size::new(1280, 720));
+    let w_dot = add_window(&mut state, "org.example.", "GitHub - issue merge pr dot");
+    let w_slash = add_window(&mut state, "org.example/", "GitHub - issue merge pr slash");
+    let w_shadowed = add_window(
+        &mut state,
+        "org.shadow.App",
+        "GitHub - issue merge pr shadow",
+    );
+    state.dispatch(Action::SyncAppCatalog(vec![
+        catalog_entry("org.gimp.GIMP", "GIMP", "gimp", "gimp"),
+        catalog_entry("unrelated.empty-exec", "Unrelated App", "", ""),
+        catalog_entry("shadow.blank-exact", "   ", "org.shadow.App", ""),
+        catalog_entry("shadow.blank-fallback", "", "", "app"),
+        catalog_entry("org.shadow.App", "Shadow Real App", "", "app"),
+    ]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+
+    for (window, expected) in [
+        (w_dot, "Switch to GitHub - issue merge pr dot"),
+        (w_slash, "Switch to GitHub - issue merge pr slash"),
+        (w_shadowed, "Switch to Shadow Real App"),
+    ] {
+        state.dispatch(Action::OverviewSelectWindow(window));
+        assert_filter_bar_labels(&state, "1 app · 3 windows", expected);
+    }
+
+    state.dispatch(Action::SyncAppCatalog(vec![
+        catalog_entry("org.gimp.GIMP", "GIMP", "gimp", "gimp"),
+        catalog_entry("unrelated.empty-exec", "Unrelated App", "", ""),
+        catalog_entry("org.example.", "Dot Desktop App", "", ""),
+    ]));
+    state.dispatch(Action::OverviewSelectWindow(w_dot));
+    assert_filter_bar_labels(&state, "1 app · 3 windows", "Switch to Dot Desktop App");
+}
