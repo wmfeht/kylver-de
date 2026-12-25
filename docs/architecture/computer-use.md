@@ -498,7 +498,7 @@ Replay accepts up to 16 steps, 16 KiB of compact scenario JSONL and 15 seconds o
 
 With the broker running and Bubblewrap installed, `kylverctl drive --sandbox -- /usr/bin/COMMAND` starts a client from the installed system runtime. The launcher mounts a single private socket at `$KYLVER_BROKER_SOCKET` in the child, clears inherited environment variables and provides a temporary working directory. It leaves the user's home, session bus, Wayland display and ordinary control socket outside the mount namespace. The broker retires the endpoint on connection and stops serving it when the launcher disconnects.
 
-On Linux the broker can verify the direct client launched by `kylverctl` through Bubblewrap. It checks process ancestry, privileges, namespaces, mount layout and the identity of the reserved socket before reporting `sandboxed`. An unverified peer that knows the socket path remains `local-unconfined`. Both receive zero grants today.
+On Linux the broker can verify the direct client launched by `kylverctl` through Bubblewrap. It checks process ancestry, privileges, namespaces, mount layout and the identity of the reserved socket before reporting `sandboxed`. An unverified peer that knows the socket path remains `local-unconfined`. Both receive zero grants unless the user approves a live session prompt, and only Bubblewrap-verified clients are labeled `sandboxed`.
 
 ## Rehearse the emergency stop
 
@@ -519,7 +519,7 @@ Run `mise run test-audio-inspection` to exercise the service without a desktop o
 
 ## Rehearse one Audio read
 
-The [launcher](../../scripts/demo-automation-audio.sh) starts a debug compositor, shell, broker and CLI with a temporary home, runtime directory and private session bus. Both backends use a synthetic `pw-dump` with one muted output at 50%. Starting the debug broker alone does not provide that isolation. Inspection of a personal audio session remains unverified and production grants stay disabled.
+The [launcher](../../scripts/demo-automation-audio.sh) starts a debug compositor, shell, broker and CLI with a temporary home, runtime directory and private session bus. Both backends use a synthetic `pw-dump` with one muted output at 50%. Starting the debug broker alone does not provide that isolation. This debug-only rehearsal endpoint does not grant live access; personal audio inspection requires an approved live `.broker.live` session (see [Live release boundary](#live-release-boundary)).
 
 Run each command separately from the repository root. The rehearsal needs executable storage under `/tmp` and `busctl`, `dbus-run-session`, `jq`, `python3` and `timeout` in `/usr/bin`.
 
@@ -790,7 +790,7 @@ The [broker](../../crates/kylver-broker/src/session/panel.rs) requires a direct 
 
 The broker sends a `ConsentBar` request and one file descriptor for the accepted client socket over the authenticated `.broker.scene` connection. The compositor requires a single visible status bar and binds the prompt to its owner, shell generation, surface and output configuration. It must observe the protected prompt commit a frame. The decision and the Wayland hide event travel separately. After approval the compositor waits for the prompt to close and capture protection to clear, rechecks the target and requires a matching STOP presentation receipt on every enabled output. It then returns the first redacted observation over the same revocable connection.
 
-A pending frame, a new frame or a change in the approved panel’s input routing invalidates the old view immediately, even if the controls look the same. The compositor requests a fresh tree and checks the acknowledged frame before forwarding it. During a burst of redraws it discards superseded trees and retries within the same one-second refresh deadline. Loss of the STOP receipt, a changed owner, shell generation, geometry, output configuration or structural revision, renewed protection, lock, expiry or disconnect revokes access. STOP interrupts even a read waiting for a replacement frame. The CLI receives no reusable lease. The default broker and installed desktop still deny live inspection.
+A pending frame, a new frame or a change in the approved panel’s input routing invalidates the old view immediately, even if the controls look the same. The compositor requests a fresh tree and checks the acknowledged frame before forwarding it. During a burst of redraws it discards superseded trees and retries within the same one-second refresh deadline. Loss of the STOP receipt, a changed owner, shell generation, geometry, output configuration or structural revision, renewed protection, lock, expiry or disconnect revokes access. STOP interrupts even a read waiting for a replacement frame. The CLI receives no reusable lease. Without an approved live `.broker.live` session, the default broker denies live inspection (and this debug-only panel rehearsal endpoint stays disabled in release builds).
 
 ## Live release boundary
 
@@ -819,6 +819,6 @@ The broker sends `ShowActivity` over `.broker.scene` and requires a matching pre
 
 The [private Audio launcher](#rehearse-one-audio-read) sets `KYLVER_TEST_AUDIO_INSPECTION=1` for the debug compositor, shell, broker and CLI. The ticket and activity watch each have an eight-second limit. The broker waits five seconds after presentation for STOP before spending the single use and calling `ReadAudioInspection`. The CLI allows 25 seconds for a bare `ui.inspect` of `audio.default_output` so that a late decision can still complete. Without this opt-in, the ticket and activity limits remain three seconds with a one-second STOP wait and a 20-second CLI exchange timeout.
 
-The shell checks a fresh reading of the exact global default sink. The broker rechecks the watch and peers before returning data. Production grants remain disabled.
+The shell checks a fresh reading of the exact global default sink. The broker rechecks the watch and peers before returning data. The debug-only `--demo-audio-inspection` endpoint stays disabled in release builds; live audio access goes through the coarse `.broker.live` consent flow above.
 
 The [plan](../plans/computer-use-automation.md) tracks the implementation against the [proposal](../proposals/computer-use-and-desktop-automation.md). Protected panel handling and successful fixture runs alone cannot authorize live access. Live inspection requires trusted consent, a verified broker channel, a visible grant indicator and immediate revocation. Live foreground input also requires physical interruption and release tests on nested and DRM backends, confinement evidence and verified application binding.

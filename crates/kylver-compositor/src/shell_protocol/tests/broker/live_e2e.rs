@@ -364,6 +364,9 @@ fn live_e2e_consent_denied_fails_closed() {
         false,
     );
     assert_zero_grant_hello(&hello);
+    cluster
+        .shell
+        .wait_for(|v| v["event"] == "requested", TIMEOUT);
     assert_eq!(cluster.shell.count_event("requested"), 1);
     assert_snapshot_denied(&mut cluster, &mut cli, 2);
 }
@@ -449,6 +452,12 @@ fn check_manage_and_overview(cluster: &mut E2eCluster, cli: &mut CliClient, win_
         true,
     );
     assert_eq!(power["ok"], false, "{power}");
+    let power_code = power["error"]["code"].as_str().unwrap_or_default();
+    assert!(
+        matches!(power_code, "denied" | "invalid_argument" | "unsupported"),
+        "unexpected poweroff error code: {power}"
+    );
+    assert_ne!(power.get("delivered"), Some(&json!(true)), "{power}");
 }
 
 fn verify_stop_releases_held_input(
@@ -465,8 +474,11 @@ fn verify_stop_releases_held_input(
         shot["ok"], false,
         "headless capture must fail closed: {shot}"
     );
+    assert_eq!(shot["error"]["code"], "blocked", "{shot}");
     assert!(shot.get("image").is_none(), "no pixels leaked: {shot}");
 
+    cluster.app.app.keys.clear();
+    cluster.app.app.pointer_buttons.clear();
     let hold = cluster.exchange(
         cli,
         json!({
@@ -486,6 +498,7 @@ fn verify_stop_releases_held_input(
         cluster.server.broker_for_test().held_counts_for_test(),
         (2, 1)
     );
+    assert_client_input_state(cluster, 1, "press");
 
     cluster.trigger_stop(case.trigger);
     assert_eq!(
@@ -494,9 +507,31 @@ fn verify_stop_releases_held_input(
     );
     assert!(!cluster.state.broker_activity);
     assert!(!cluster.server.broker_for_test().shows_badge_for_test());
+    assert_client_input_state(cluster, 0, "release");
 
     assert_snapshot_denied(cluster, cli, 11);
     cluster.shell.wait_revoked(case.ticket, TIMEOUT);
+}
+
+fn assert_client_input_state(cluster: &mut E2eCluster, expected: u32, label: &str) {
+    for _ in 0..4 {
+        cluster.app.pump(&mut cluster.display, &mut cluster.state);
+    }
+    assert!(
+        cluster.app.app.keys.iter().any(|&(_, s)| s == expected),
+        "client did not receive key {label}: {:?}",
+        cluster.app.app.keys
+    );
+    assert!(
+        cluster
+            .app
+            .app
+            .pointer_buttons
+            .iter()
+            .any(|&(b, s)| b == 0x110 && s == expected),
+        "client did not receive pointer {label}: {:?}",
+        cluster.app.app.pointer_buttons
+    );
 }
 
 #[test]
