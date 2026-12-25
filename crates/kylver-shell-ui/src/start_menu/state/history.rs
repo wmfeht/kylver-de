@@ -17,12 +17,19 @@ struct HomeOrigin {
 #[derive(Clone, Debug)]
 pub(super) struct NavOrigin {
     pub(super) route: String,
+    pub(super) prev_nav_stack_len: usize,
     home: Option<HomeOrigin>,
     query: Option<String>,
     pane: Pane,
     selection: Option<SelectionKey>,
     selected_index: usize,
     scroll_y: f32,
+}
+
+impl NavOrigin {
+    pub(super) fn matches_browse_route(&self, route: &str) -> bool {
+        self.home.is_none() && self.route == route
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +72,7 @@ impl StartMenuState {
         let query = self.is_searching().then(|| self.query.text.clone());
         NavOrigin {
             route: self.active_menu.clone(),
+            prev_nav_stack_len: self.nav_stack.len(),
             home,
             query,
             pane,
@@ -72,6 +80,49 @@ impl StartMenuState {
             selected_index,
             scroll_y: self.pane_scroll_offset(pane),
         }
+    }
+
+    pub(super) fn push_nav_origin(&mut self, mut origin: NavOrigin) -> Vec<String> {
+        let mut stack = std::mem::take(&mut self.nav_stack);
+        origin.prev_nav_stack_len = stack.len();
+        if stack.last().map(String::as_str) != Some(origin.route.as_str()) {
+            stack.push(origin.route.clone());
+        }
+        self.return_stack.push(origin);
+        stack
+    }
+
+    pub(super) fn pop_nav_origin(&mut self) -> Option<NavOrigin> {
+        let origin = self.return_stack.pop()?;
+        self.nav_stack.truncate(origin.prev_nav_stack_len);
+        Some(origin)
+    }
+
+    pub(super) fn take_browse_origin(&mut self, target: &str) -> Option<NavOrigin> {
+        let pos = self
+            .return_stack
+            .iter()
+            .rposition(|origin| origin.matches_browse_route(target))?;
+        let origin = self.return_stack.drain(pos..).next()?;
+        self.nav_stack.truncate(origin.prev_nav_stack_len);
+        Some(origin)
+    }
+
+    pub(super) fn truncate_to_nav_pos(&mut self, nav_pos: usize) -> String {
+        while self
+            .return_stack
+            .last()
+            .is_some_and(|origin| origin.prev_nav_stack_len >= nav_pos)
+        {
+            let _ = self.return_stack.pop();
+        }
+        let exited = self
+            .nav_stack
+            .get(nav_pos + 1)
+            .cloned()
+            .unwrap_or_else(|| self.active_menu.clone());
+        self.nav_stack.truncate(nav_pos);
+        exited
     }
 
     pub(super) fn restore_nav_origin(&mut self, origin: NavOrigin, tx: Option<&mut Tx>) {

@@ -94,11 +94,11 @@ fn calculator_legend(action_kind: &LauncherActionKind) -> String {
 }
 
 fn footer_legend(state: &StartMenuState) -> String {
-    if let Some(hint) = &state.status_hint {
-        return hint.clone();
-    }
     if state.has_valid_context_menu() {
         return "↑↓ Navigate · ↵ Select · Esc Close menu".to_owned();
+    }
+    if let Some(hint) = &state.status_hint {
+        return hint.clone();
     }
     if state.is_command_mode() {
         return "↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear".to_owned();

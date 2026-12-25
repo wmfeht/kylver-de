@@ -124,7 +124,6 @@ impl StartMenuState {
         tx: Option<&mut Tx>,
     ) {
         let origin = self.capture_nav_origin(origin_item_id);
-        let prev_route = origin.route.clone();
         let canonical_key = canonical_key_for_resolved(&resolved);
         let target = resolved_browse_target(&self.launcher.menu_tree, &resolved);
         let Some((route, preselect)) = target else {
@@ -132,11 +131,7 @@ impl StartMenuState {
             return;
         };
 
-        let mut stack = std::mem::take(&mut self.nav_stack);
-        if stack.last().map(String::as_str) != Some(prev_route.as_str()) {
-            stack.push(prev_route);
-        }
-        self.return_stack.push(origin);
+        let stack = self.push_nav_origin(origin);
         self.prepare_browse_transition();
         self.enter_browse_route(&route, stack);
         self.finish_browse_entry(canonical_key, preselect, tx);
@@ -149,12 +144,7 @@ impl StartMenuState {
         tx: Option<&mut Tx>,
     ) {
         let origin = self.capture_nav_origin(Some(origin_item_id));
-        let prev = origin.route.clone();
-        let mut stack = std::mem::take(&mut self.nav_stack);
-        if stack.last().map(String::as_str) != Some(prev.as_str()) {
-            stack.push(prev);
-        }
-        self.return_stack.push(origin);
+        let stack = self.push_nav_origin(origin);
         self.prepare_browse_transition();
         self.enter_browse_route(target, stack);
         let canonical_key = self.current_route_key();
@@ -324,7 +314,18 @@ impl StartMenuState {
             return;
         };
         let ancestors = self.launcher.menu_tree.ancestor_path(route);
-        if let Some(target) = ancestors.get(crumb_idx).cloned() {
+        let Some(target) = ancestors.get(crumb_idx).cloned() else {
+            return;
+        };
+        if target == *route {
+            return;
+        }
+        if let Some(origin) = self.take_browse_origin(&target) {
+            self.restore_nav_origin(origin, tx);
+        } else if let Some(nav_pos) = self.nav_stack.iter().rposition(|r| r == &target) {
+            let exited = self.truncate_to_nav_pos(nav_pos);
+            self.restore_browse_parent(&target, &exited, tx);
+        } else {
             self.open_route(&target, tx);
         }
     }
@@ -347,8 +348,7 @@ impl StartMenuState {
     }
 
     fn leave_browse_route(&mut self, tx: Option<&mut Tx>) {
-        if let Some(origin) = self.return_stack.pop() {
-            let _ = self.nav_stack.pop();
+        if let Some(origin) = self.pop_nav_origin() {
             self.restore_nav_origin(origin, tx);
             return;
         }
@@ -357,20 +357,18 @@ impl StartMenuState {
             return;
         };
         let exited = self.active_menu.clone();
-        let breadcrumbs = breadcrumbs_for_route(&self.launcher.menu_tree, &prev);
-        self.clear_context_menu_raw();
-        self.clear_selection_missing(Pane::Browse);
-        self.active_menu = prev.clone();
-        self.mode = ViewMode::Browse {
-            route: prev,
-            breadcrumbs,
-        };
+        self.restore_browse_parent(&prev, &exited, tx);
+    }
+
+    fn restore_browse_parent(&mut self, target: &str, exited: &str, tx: Option<&mut Tx>) {
+        self.prepare_browse_transition();
+        self.restore_browse_route(target);
         self.active_route_key = Some(self.current_route_key());
         self.rebuild_all();
         if let Some(idx) = self
             .browse_rows
             .iter()
-            .position(|r| r.item_id == exited || r.target == exited)
+            .position(|row| row.item_id == exited || row.target == exited)
         {
             self.browse_selected = idx;
         }

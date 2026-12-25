@@ -71,7 +71,7 @@ impl StartMenuState {
             return;
         };
         self.clear_selection_missing(Pane::Menu);
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         match row.row_kind {
             TreeRowKind::RecentFolder => {
                 if self.recent_expanded {
@@ -127,7 +127,7 @@ impl StartMenuState {
         shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         if item_id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
             return;
@@ -195,7 +195,7 @@ impl StartMenuState {
         let Some(row) = row else {
             return;
         };
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         if row.item_id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
             return;
