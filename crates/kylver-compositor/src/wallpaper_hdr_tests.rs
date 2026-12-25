@@ -209,6 +209,76 @@ fn decodes_openexr_linear_half_with_white_luminance_and_sanitizes_bad_values() {
 }
 
 #[test]
+fn decode_exr_skips_leading_non_rgb_layer_and_uses_selected_layer_metadata() {
+    use exr::prelude::*;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("multilayer.exr");
+
+    let mut depth_layer = Layer::new(
+        (4, 4),
+        LayerAttributes::named("depth"),
+        Encoding::UNCOMPRESSED,
+        AnyChannels::sort(SmallVec::from_iter([AnyChannel::new(
+            "Z",
+            FlatSamples::F32(vec![1.0; 16]),
+        )])),
+    );
+    depth_layer.attributes.white_luminance = Some(10.0);
+
+    let mut color_layer = Layer::new(
+        (2, 1),
+        LayerAttributes::named("beauty"),
+        Encoding::UNCOMPRESSED,
+        AnyChannels::sort(SmallVec::from_iter([
+            AnyChannel::new("R", FlatSamples::F32(vec![2.0, 0.5])),
+            AnyChannel::new("G", FlatSamples::F32(vec![2.0, 0.5])),
+            AnyChannel::new("B", FlatSamples::F32(vec![2.0, 0.5])),
+        ])),
+    );
+    color_layer.attributes.white_luminance = Some(250.0);
+
+    let doc = Image::empty(ImageAttributes::with_size((4, 4)))
+        .with_layer(depth_layer)
+        .with_layer(color_layer);
+    doc.write().to_file(&path).expect("write multilayer exr");
+
+    let decoded = decode_exr(&path).expect("decode multilayer exr");
+    assert_eq!((decoded.width, decoded.height), (2, 1));
+    assert_eq!(decoded.pixels.len(), 2 * 4);
+    assert!((f16_to_f32(decoded.pixels[0]) - 500.0).abs() < 2.0);
+    assert!((f16_to_f32(decoded.pixels[3]) - 1.0).abs() < 0.01);
+    assert!((f16_to_f32(decoded.pixels[4]) - 125.0).abs() < 1.0);
+    assert!((f16_to_f32(decoded.pixels[7]) - 1.0).abs() < 0.01);
+    assert_eq!(decoded.color_desc.max_cll_nits, Some(500));
+}
+
+#[test]
+fn decode_exr_rejects_file_without_readable_rgb_layer() {
+    use exr::prelude::*;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("depth_only.exr");
+    let layer = Layer::new(
+        (2, 2),
+        LayerAttributes::named("depth"),
+        Encoding::UNCOMPRESSED,
+        AnyChannels::sort(SmallVec::from_iter([AnyChannel::new(
+            "Z",
+            FlatSamples::F32(vec![1.0; 4]),
+        )])),
+    );
+    Image::from_layer(layer)
+        .write()
+        .to_file(&path)
+        .expect("write depth exr");
+
+    let err = decode_exr(&path).expect_err("depth-only EXR must fail");
+    assert!(
+        err.contains("no readable RGB layer"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn decodes_ultrahdr_jpeg_with_xmp_and_mpf_gain_map() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("ultra.jpg");

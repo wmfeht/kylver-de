@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: MIT
 
+use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 
+use exr::math::Vec2;
 use exr::prelude::{ReadChannels as _, ReadLayers as _};
 use kylver_core::hdr::{
-    ChromaticityXy, ColorPrimaries, DEFAULT_SDR_WHITE_NITS, Mat3, mul_mat3_vec3,
+    ChromaticityXy, ColorPrimaries, DEFAULT_SDR_WHITE_NITS, Mat3, f32_to_f16_bits, mul_mat3_vec3,
     primaries_to_bt2020_matrix, rec709_to_bt2020_matrix,
 };
 
 use crate::wallpaper_hdr::{
-    HdrImage, linear_bt2020_hdr_desc, pack_f16_rgba, sanitize_f32_non_neg, validate_hdr_dimensions,
+    HdrImage, linear_bt2020_hdr_desc, sanitize_f32_non_neg, validate_hdr_dimensions,
 };
 
+#[derive(Clone, Copy)]
 struct ExrMeta {
     width: u32,
     height: u32,
@@ -39,52 +43,134 @@ impl ExrMeta {
         })
     }
 
-    fn read_pixels(&self, path: &Path) -> Result<Vec<[f32; 4]>, String> {
-        let width = self.width as usize;
-        let pixel_count = self.pixel_count;
+    fn convert_pixel(&self, rgba: (f32, f32, f32, f32)) -> ([u16; 4], f32) {
+        let lin = [
+            sanitize_f32_non_neg(rgba.0) * self.white_scale,
+            sanitize_f32_non_neg(rgba.1) * self.white_scale,
+            sanitize_f32_non_neg(rgba.2) * self.white_scale,
+        ];
+        let bt2020 = mul_mat3_vec3(self.to_bt2020, lin).map(sanitize_f32_non_neg);
+        let peak = bt2020[0].max(bt2020[1]).max(bt2020[2]);
+        let alpha = if rgba.3.is_finite() {
+            rgba.3.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let encoded = [
+            f32_to_f16_bits(bt2020[0].clamp(0.0, 65_504.0)),
+            f32_to_f16_bits(bt2020[1].clamp(0.0, 65_504.0)),
+            f32_to_f16_bits(bt2020[2].clamp(0.0, 65_504.0)),
+            f32_to_f16_bits(alpha),
+        ];
+        (encoded, peak)
+    }
+
+    fn read_into_hdr(
+        self,
+        chunks: exr::block::reader::Reader<BufReader<File>>,
+        path: &Path,
+    ) -> Result<HdrImage, String> {
+        let expected_size = Vec2(self.width as usize, self.height as usize);
         let image = exr::prelude::read()
             .no_deep_data()
             .largest_resolution_level()
             .rgba_channels(
-                move |_resolution, _channels| vec![[0.0_f32, 0.0, 0.0, 1.0]; pixel_count],
-                move |pixels, pos, (r, g, b, a): (f32, f32, f32, f32)| {
-                    if let Some(slot) = pixels.get_mut(pos.y() * width + pos.x()) {
-                        *slot = [r, g, b, a];
+                move |resolution, _channels| {
+                    if resolution == expected_size {
+                        ExrAccumulator::new(expected_size.x(), self.pixel_count)
+                    } else {
+                        ExrAccumulator::empty()
                     }
+                },
+                move |accum, pos, rgba: (f32, f32, f32, f32)| {
+                    let (encoded, peak) = self.convert_pixel(rgba);
+                    accum.write_pixel(pos, encoded, peak);
                 },
             )
             .first_valid_layer()
             .all_attributes()
-            .from_file(path)
+            .from_chunks(chunks)
             .map_err(|err| format!("decode EXR {}: {err}", path.display()))?;
-        Ok(image.layer_data.channel_data.pixels)
-    }
-
-    fn convert(&self, raw: Vec<[f32; 4]>) -> HdrImage {
-        let mut pixels = Vec::with_capacity(self.pixel_count * 4);
-        let mut max_nits = 0.0_f32;
-        for px in raw {
-            let lin = [
-                sanitize_f32_non_neg(px[0]) * self.white_scale,
-                sanitize_f32_non_neg(px[1]) * self.white_scale,
-                sanitize_f32_non_neg(px[2]) * self.white_scale,
-            ];
-            let bt2020 = mul_mat3_vec3(self.to_bt2020, lin).map(sanitize_f32_non_neg);
-            max_nits = max_nits.max(bt2020[0].max(bt2020[1]).max(bt2020[2]));
-            let alpha = if px[3].is_finite() {
-                px[3].clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            pack_f16_rgba(bt2020, alpha, &mut pixels);
+        let actual = image.layer_data.size;
+        if actual != expected_size {
+            return Err(format!(
+                "EXR {} decoded layer size {}x{} does not match validated {}x{}",
+                path.display(),
+                actual.x(),
+                actual.y(),
+                self.width,
+                self.height,
+            ));
         }
-        HdrImage {
+        let accum = image.layer_data.channel_data.pixels;
+        Ok(HdrImage {
             width: self.width,
             height: self.height,
+            pixels: accum.pixels,
+            color_desc: linear_bt2020_hdr_desc(accum.max_nits, accum.max_nits, 0.0),
+        })
+    }
+}
+
+struct ExrAccumulator {
+    width: usize,
+    pixels: Vec<u16>,
+    max_nits: f32,
+}
+
+impl ExrAccumulator {
+    fn new(width: usize, pixel_count: usize) -> Self {
+        let pixels = [0, 0, 0, f32_to_f16_bits(1.0)].repeat(pixel_count);
+        Self {
+            width,
             pixels,
-            color_desc: linear_bt2020_hdr_desc(max_nits, max_nits, 0.0),
+            max_nits: 0.0,
         }
     }
+
+    fn empty() -> Self {
+        Self {
+            width: 0,
+            pixels: Vec::new(),
+            max_nits: 0.0,
+        }
+    }
+
+    fn write_pixel(&mut self, pos: Vec2<usize>, rgba: [u16; 4], peak: f32) {
+        if pos.x() >= self.width {
+            return;
+        }
+        let Some(start) = pos
+            .y()
+            .checked_mul(self.width)
+            .and_then(|row| row.checked_add(pos.x()))
+            .and_then(|idx| idx.checked_mul(4))
+        else {
+            return;
+        };
+        let Some(end) = start.checked_add(4) else {
+            return;
+        };
+        let Some(slot) = self.pixels.get_mut(start..end) else {
+            return;
+        };
+        slot.copy_from_slice(&rgba);
+        self.max_nits = self.max_nits.max(peak);
+    }
+}
+
+fn header_has_readable_rgb(header: &exr::meta::header::Header) -> bool {
+    if header.deep {
+        return false;
+    }
+    let has = |target: &[u8]| {
+        header
+            .channels
+            .list
+            .iter()
+            .any(|ch| ch.name.bytes() == target)
+    };
+    has(b"R") && has(b"G") && has(b"B")
 }
 
 fn exr_primaries_matrix(header: &exr::meta::header::Header) -> Mat3 {
@@ -114,13 +200,14 @@ fn exr_primaries_matrix(header: &exr::meta::header::Header) -> Mat3 {
 }
 
 pub fn decode_exr(path: &Path) -> Result<HdrImage, String> {
-    let meta = exr::meta::MetaData::read_from_file(path, false)
+    let file = File::open(path).map_err(|err| format!("open EXR {}: {err}", path.display()))?;
+    let chunks = exr::block::read(BufReader::new(file), false)
         .map_err(|err| format!("read EXR metadata {}: {err}", path.display()))?;
-    let header = meta
-        .headers
-        .first()
-        .ok_or_else(|| format!("EXR {} has no headers", path.display()))?;
+    let header = chunks
+        .headers()
+        .iter()
+        .find(|h| header_has_readable_rgb(h))
+        .ok_or_else(|| format!("EXR {} has no readable RGB layer", path.display()))?;
     let parsed = ExrMeta::from_header(header)?;
-    let raw = parsed.read_pixels(path)?;
-    Ok(parsed.convert(raw))
+    parsed.read_into_hdr(chunks, path)
 }
