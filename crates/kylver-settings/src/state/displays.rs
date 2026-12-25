@@ -313,6 +313,14 @@ impl SettingsState {
         {
             self.selected_display_connector = default_selected_display(&self.displays.outputs);
         }
+        if self
+            .display_canvas_state
+            .identify_target
+            .as_deref()
+            .is_some_and(|name| !self.displays.outputs.iter().any(|o| o.name == name))
+        {
+            self.display_canvas_state.identify_target = None;
+        }
     }
 
     /// Synchronizes [`Self::display_revert_pending`] against compositor-authoritative
@@ -390,15 +398,28 @@ impl SettingsState {
 
     // ── Displays & Color Page Mutations ───────────────────────────────────────
 
-    /// Selects display `connector` for editing on the Displays & Color page.
-    pub fn select_display(&mut self, connector: &str) {
-        if self
-            .display_draft_outputs
+    fn has_display_output(&self, connector: &str) -> bool {
+        self.display_draft_outputs
             .iter()
             .any(|o| o.name == connector)
             || self.displays.outputs.iter().any(|o| o.name == connector)
-        {
+    }
+
+    /// Selects display `connector` for editing on the Displays & Color page.
+    pub fn select_display(&mut self, connector: &str) {
+        if self.has_display_output(connector) {
+            if self.selected_display_connector.as_deref() != Some(connector) {
+                self.display_canvas_state.identify_target = None;
+            }
             self.selected_display_connector = Some(connector.to_owned());
+        }
+    }
+
+    pub fn identify_display(&mut self, connector: &str) {
+        if self.display_canvas_state.identify_target.as_deref() == Some(connector) {
+            self.display_canvas_state.identify_target = None;
+        } else if self.has_display_output(connector) {
+            self.display_canvas_state.identify_target = Some(connector.to_owned());
         }
     }
 
@@ -406,21 +427,14 @@ impl SettingsState {
     #[must_use]
     pub fn selected_display_draft(&self) -> Option<&OutputSummary> {
         let target = self.selected_display_connector.as_deref()?;
-        self.display_draft_outputs
-            .iter()
-            .find(|o| o.name == target)
-            .or_else(|| self.display_draft_outputs.first())
+        self.display_draft_outputs.iter().find(|o| o.name == target)
     }
 
     /// Returns the currently selected display from the live [`Self::displays`] snapshot.
     #[must_use]
     pub fn selected_display_live(&self) -> Option<&OutputSummary> {
         let target = self.selected_display_connector.as_deref()?;
-        self.displays
-            .outputs
-            .iter()
-            .find(|o| o.name == target)
-            .or_else(|| self.displays.outputs.first())
+        self.displays.outputs.iter().find(|o| o.name == target)
     }
 
     /// Returns `true` when staged editable fields of [`Self::display_draft_outputs`] differ from

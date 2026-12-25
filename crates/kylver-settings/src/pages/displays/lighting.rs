@@ -170,7 +170,7 @@ fn backlight_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     BACKLIGHT_META.matches_with(query, &[dev, status, desc.as_ref()])
 }
 
-fn selected_brightness_matches(
+pub(super) fn selected_brightness_matches(
     state: &SettingsState,
     sel: &OutputSummary,
     query: &SearchQuery,
@@ -197,6 +197,8 @@ fn backlight_hit(
     if !backlight_matches(state, query) {
         return None;
     }
+    let display_label =
+        crate::display_identity::format_display_label(&state.display_draft_outputs, &sel.name);
     let bl = &state.displays.backlight;
     let value = if bl.available {
         format!("{}%", bl.percent)
@@ -211,8 +213,8 @@ fn backlight_hit(
     let mut item = SearchResult::from_spec(HitSpec {
         id: format!("displays-backlight-{}", sel.name),
         page: SettingsPage::Displays,
-        destination: format!("Displays \u{00B7} {}", sel.name).into(),
-        title: format!("{} brightness (Built-in)", sel.name),
+        destination: format!("Displays \u{00B7} {display_label}").into(),
+        title: format!("{display_label} brightness (Built-in)"),
         current_value: value,
         scroll_key: format!("settings-row-displays-backlight-{}", sel.name),
         focus_key,
@@ -237,6 +239,8 @@ fn ddc_hit(
     if !selected_brightness_matches(state, sel, query) {
         return None;
     }
+    let display_label =
+        crate::display_identity::format_display_label(&state.display_draft_outputs, &sel.name);
     let ddc = state.displays.ddc_brightness.get(&sel.name).copied();
     let scroll_key = if ddc.is_some() {
         format!("settings-row-displays-ddc-brightness-{}", sel.name)
@@ -251,8 +255,8 @@ fn ddc_hit(
     let mut item = SearchResult::from_spec(HitSpec {
         id: format!("displays-ddc-{}", sel.name),
         page: SettingsPage::Displays,
-        destination: format!("Displays \u{00B7} {}", sel.name).into(),
-        title: format!("{} brightness (DDC/CI)", sel.name),
+        destination: format!("Displays \u{00B7} {display_label}").into(),
+        title: format!("{display_label} brightness (DDC/CI)"),
         current_value: ddc.map_or_else(|| "Unavailable".to_owned(), |p| format!("{p}%")),
         scroll_key,
         focus_key,
@@ -400,42 +404,65 @@ pub(super) fn night_light_matches_query(state: &SettingsState, query: &SearchQue
         || (custom && (START_HOUR_META.matches(query) || END_HOUR_META.matches(query)))
 }
 
-pub(super) fn brightness_section(ctx: &SectionContext<'_>) -> Option<El> {
-    let state = ctx.state;
-    let look = &state.look;
-    let selected = ctx.selected;
-    if !ctx.output_hit && !brightness_matches_query(state, selected, ctx.query) {
-        return None;
-    }
-
-    let mut rows = Vec::new();
-
-    if let Some(sel) = selected {
-        append_selected_brightness(state, look, sel, &mut rows);
-    } else if state.displays.backlight.available {
-        rows.push(Some(internal_backlight_row(state, "Built-in", false)));
-    }
-
-    group_card(look, rows)
+pub(super) fn selected_brightness_matches_any(
+    state: &SettingsState,
+    sel: &OutputSummary,
+    query: &SearchQuery,
+) -> bool {
+    selected_brightness_matches(state, sel, query)
+        || (super::hdr::is_hdr_controls_visible(sel)
+            && query.matches_text(hdr_brightness_hint_message(sel)))
 }
 
-fn append_selected_brightness(
-    state: &SettingsState,
-    look: &KylverLook,
+pub(super) fn selected_brightness_rows(
+    ctx: &SectionContext<'_>,
     sel: &OutputSummary,
-    rows: &mut Vec<Option<El>>,
-) {
-    rows.push(Some(selected_brightness(state, sel)));
+) -> Vec<Option<El>> {
+    let state = ctx.state;
+    let look = &state.look;
+    if !ctx.output_hit && !selected_brightness_matches_any(state, sel, ctx.query) {
+        return Vec::new();
+    }
+    let mut rows = vec![Some(selected_brightness(state, sel))];
     if super::hdr::is_hdr_controls_visible(sel) {
         rows.push(Some(hdr_brightness_hint_row(look, sel)));
     }
+    rows
+}
+
+fn should_show_other_brightness(ctx: &SectionContext<'_>, other: &OutputSummary) -> bool {
+    other_brightness_matches(ctx.state, other, ctx.query)
+}
+
+fn append_other_brightness_rows(
+    ctx: &SectionContext<'_>,
+    sel: &OutputSummary,
+    rows: &mut Vec<Option<El>>,
+) {
+    let state = ctx.state;
     for other in &state.display_draft_outputs {
-        if other.name != sel.name
-            && let Some(row) = other_brightness(state, other)
-        {
-            rows.push(Some(row));
+        if other.name == sel.name || !should_show_other_brightness(ctx, other) {
+            continue;
         }
+        rows.extend(other_brightness(state, other).map(Some));
     }
+}
+
+fn should_show_standalone_backlight(ctx: &SectionContext<'_>) -> bool {
+    ctx.state.displays.backlight.available
+        && (ctx.output_hit || backlight_matches(ctx.state, ctx.query))
+}
+
+pub(super) fn brightness_section(ctx: &SectionContext<'_>) -> Option<El> {
+    let state = ctx.state;
+    let look = &state.look;
+    let mut rows = Vec::new();
+    if let Some(sel) = ctx.selected {
+        append_other_brightness_rows(ctx, sel, &mut rows);
+    } else if should_show_standalone_backlight(ctx) {
+        rows.push(Some(internal_backlight_row(state, "Built-in", false)));
+    }
+    group_card(look, rows)
 }
 
 fn hdr_brightness_hint_message(sel: &OutputSummary) -> &'static str {
@@ -510,7 +537,14 @@ fn internal_backlight_row(state: &SettingsState, connector: &str, indented: bool
     let percent = backlight.percent;
     let device = backlight.device.as_deref();
     let row_key = format!("displays-backlight-{connector}");
-    let title = format!("{connector} brightness (Built-in)");
+    let title = if connector == "Built-in" {
+        "Built-in brightness".to_owned()
+    } else {
+        format!(
+            "{} brightness (Built-in)",
+            crate::display_identity::format_display_label(&state.display_draft_outputs, connector)
+        )
+    };
     let desc = backlight_description(available, device);
     let control = if available {
         keyed_slider_control(
@@ -538,7 +572,10 @@ fn internal_backlight_row(state: &SettingsState, connector: &str, indented: bool
 fn external_ddc_row(state: &SettingsState, connector: &str, percent: u32, indented: bool) -> El {
     let look = &state.look;
     let row_key = format!("displays-ddc-brightness-{connector}");
-    let title = format!("{connector} brightness (DDC/CI)");
+    let title = format!(
+        "{} brightness (DDC/CI)",
+        crate::display_identity::format_display_label(&state.display_draft_outputs, connector)
+    );
     let target_conn = connector.to_owned();
     let slider = keyed_slider_control(
         state,

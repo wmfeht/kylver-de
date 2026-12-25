@@ -513,15 +513,6 @@ fn decoration_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Op
     }
 }
 
-fn format_output_choice_label(connector: &str, is_primary: bool, enabled: bool) -> String {
-    match (is_primary, enabled) {
-        (true, true) => format!("{connector} (Primary)"),
-        (true, false) => format!("{connector} (Primary, Disabled)"),
-        (false, true) => connector.to_owned(),
-        (false, false) => format!("{connector} (Disabled)"),
-    }
-}
-
 fn display_mode_row(look: &KylverLook, mode: BarDisplayMode) -> El {
     let control = segmented_toggles(
         look,
@@ -711,20 +702,24 @@ fn output_label(
     saved_target: Option<&str>,
     primary_name: Option<&str>,
 ) -> String {
+    let identities = crate::display_identity::display_identities(&state.displays.outputs);
     match saved_target {
         Some(target) => {
-            if let Some(found) = state.displays.outputs.iter().find(|o| o.name == target) {
-                format_output_choice_label(
-                    &found.name,
-                    primary_name == Some(found.name.as_str()),
-                    found.enabled,
-                )
+            if let Some((found, id)) = state
+                .displays
+                .outputs
+                .iter()
+                .zip(&identities)
+                .find(|(o, _)| o.name == target)
+            {
+                id.label_with_status(found, primary_name == Some(found.name.as_str()))
             } else {
                 format!("{target} (disconnected)")
             }
         }
         None => primary_name
-            .map(|p| format!("{p} (Primary)"))
+            .and_then(|p| identities.iter().find(|id| id.connector == p))
+            .map(|id| format!("{} (Primary)", id.full_label))
             .unwrap_or_else(|| "Primary monitor".to_owned()),
     }
 }
@@ -749,17 +744,15 @@ fn output_control(
             BadgeTone::Muted,
         )
     } else {
+        let identities = crate::display_identity::display_identities(&state.displays.outputs);
         let options: Vec<ChoiceOption> = state
             .displays
             .outputs
             .iter()
-            .map(|out| {
+            .zip(&identities)
+            .map(|(out, id)| {
                 let conn = out.name.clone();
-                let label = format_output_choice_label(
-                    &out.name,
-                    primary_name == Some(out.name.as_str()),
-                    out.enabled,
-                );
+                let label = id.label_with_status(out, primary_name == Some(out.name.as_str()));
                 let selected = saved_target == Some(out.name.as_str());
                 ChoiceOption::new(label, selected, move |s, _| {
                     s.set_bar_display_output(&conn);

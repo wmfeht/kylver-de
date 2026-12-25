@@ -401,10 +401,12 @@ fn hdr_toggle_hit(
     } else {
         format!("displays-hdr-toggle-{}", selected.name)
     };
+    let display_label =
+        crate::display_identity::format_display_label(&state.display_draft_outputs, &selected.name);
     let mut item = SearchResult::from_spec(HitSpec {
         id: format!("displays-hdr-{}", selected.name),
         page: SettingsPage::Displays,
-        destination: format!("Displays \u{00B7} {}", selected.name).into(),
+        destination: format!("Displays \u{00B7} {display_label}").into(),
         title: HDR_TOGGLE_META.label.to_owned(),
         current_value: hdr_status_label(status).to_owned(),
         scroll_key: "settings-row-displays-hdr".to_owned(),
@@ -462,10 +464,12 @@ fn peak_config_hit(
     let capable = selected.hdr_capable || state.hdr_output_config(&selected.name).force_hdr_capable;
     let status = output_hdr_status(state, selected, capable);
     let locked = state.is_calibration_mutation_locked(Some(&selected.name));
+    let display_label =
+        crate::display_identity::format_display_label(&state.display_draft_outputs, &selected.name);
     let mut item = SearchResult::from_spec(HitSpec {
         id: format!("hdr-open-config-{}", selected.name),
         page: SettingsPage::Displays,
-        destination: format!("Displays \u{00B7} {}", selected.name).into(),
+        destination: format!("Displays \u{00B7} {display_label}").into(),
         title: "Peak luminance & HDR config".to_owned(),
         current_value: peak_config_value(status).to_owned(),
         scroll_key: format!("settings-row-hdr-open-config-{}", selected.name),
@@ -527,11 +531,13 @@ fn sdr_white_hit(
         format!("hdr-sdr-white-{}-slider", selected.name)
     };
     let sdr = effective_output_sdr(state, cfg);
+    let display_label =
+        crate::display_identity::format_display_label(&state.display_draft_outputs, &selected.name);
     Some(
         SearchResult::from_spec(HitSpec {
             id: format!("hdr-sdr-white-{}", selected.name),
             page: SettingsPage::Displays,
-            destination: format!("Displays \u{00B7} {}", selected.name).into(),
+            destination: format!("Displays \u{00B7} {display_label}").into(),
             title: SDR_WHITE_META.label.to_owned(),
             current_value: format!("{:.0} nit", sdr.sdr_white_nits),
             scroll_key: format!("settings-row-hdr-sdr-white-{}", selected.name),

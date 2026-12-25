@@ -15,7 +15,6 @@ pub const SCALE_PRESETS: &[(u32, &str)] = &[
 
 const SCALE_MIN_120: u32 = 90;
 const SCALE_MAX_120: u32 = 360;
-const HIGH_REFRESH_BADGE_THRESHOLD_MHZ: u32 = 119_500;
 const MAX_INLINE_REFRESH_PILLS: usize = 5;
 
 /// Formats a refresh rate in millihertz cleanly for display pills and selectors
@@ -91,6 +90,37 @@ fn valid_resolution(width: u32, height: u32) -> bool {
     width > 0 && height > 0
 }
 
+#[must_use]
+pub fn format_resolution_label(width: u32, height: u32) -> String {
+    format!("{width} \u{00D7} {height}")
+}
+
+#[must_use]
+pub fn collect_unique_resolutions(output: &OutputSummary) -> Vec<(u32, u32)> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for mode in collect_sorted_modes(output) {
+        if seen.insert((mode.width, mode.height)) {
+            out.push((mode.width, mode.height));
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn pick_refresh_rate_for_resolution(
+    output: &OutputSummary,
+    width: u32,
+    height: u32,
+    preferred_mhz: u32,
+) -> u32 {
+    let rates = collect_refresh_rates_for_resolution(output, width, height);
+    if preferred_mhz > 0 && rates.contains(&preferred_mhz) {
+        return preferred_mhz;
+    }
+    rates.first().copied().unwrap_or(0)
+}
+
 /// Collects deduplicated non-zero refresh rates (in millihertz) supported by `output` at the
 /// requested physical resolution `(width, height)`, sorted descending (highest Hz first).
 #[must_use]
@@ -123,12 +153,6 @@ pub fn factor_to_scale_120(factor: f64) -> u32 {
     ((factor.clamp(0.75, 3.0) * 120.0).round() as u32).clamp(SCALE_MIN_120, SCALE_MAX_120)
 }
 
-const HEADER_META: SearchMeta = SearchMeta::new(
-    "displays-selected-header",
-    "Selected Display",
-    "Connected display output",
-    "displays display monitor selected internal external connector description focused",
-);
 const ENABLE_META: SearchMeta = SearchMeta::new(
     "displays-enable",
     "Enable display",
@@ -137,9 +161,9 @@ const ENABLE_META: SearchMeta = SearchMeta::new(
 );
 const MODE_META: SearchMeta = SearchMeta::new(
     "displays-mode",
-    "Resolution & refresh rate",
-    "Physical pixel mode and vertical refresh rate advertised by this panel.",
-    "displays display monitor resolution refresh rate hz mode high refresh 120hz 144hz 240hz",
+    "Resolution",
+    "Physical pixel resolution advertised by this panel.",
+    "displays display monitor resolution pixels mode size",
 );
 const REFRESH_META: SearchMeta = SearchMeta::new(
     "displays-refresh-rate",
@@ -167,7 +191,7 @@ const SCALE_FINE_META: SearchMeta = SearchMeta::new(
 );
 const ROTATION_META: SearchMeta = SearchMeta::new(
     "displays-rotation",
-    "Rotation",
+    "Orientation",
     "Rotate output orientation in 90\u{00B0} clockwise increments.",
     "displays display monitor rotation transform orientation portrait landscape degrees",
 );
@@ -204,7 +228,6 @@ fn row_metas(state: &SettingsState, selected: &OutputSummary) -> Vec<(SearchMeta
         .filter(|s| !s.is_empty());
 
     let mut items = vec![
-        (HEADER_META, ""),
         (
             ENABLE_META,
             enable_description(constraints.is_sole_independent),
@@ -238,6 +261,7 @@ pub(super) fn matches_query(
     row_metas(state, selected)
         .into_iter()
         .any(|(meta, desc)| meta.matches_with(query, &[desc]))
+        || super::lighting::selected_brightness_matches_any(state, selected, query)
 }
 
 pub(super) fn selected_display_section(
@@ -252,30 +276,32 @@ pub(super) fn selected_display_section(
     let constraints = MirrorConstraints::new(outputs, selected);
     let descs = dynamic_descriptions(state, selected, &constraints);
 
-    ctx.push_if(&mut rows, ctx.matches(HEADER_META), || {
-        header(look, selected, outputs)
-    });
     ctx.push_if(
         &mut rows,
         ctx.matches_with(ENABLE_META, &[descs.enable]),
         || enable_row(look, selected, constraints.is_sole_independent),
     );
-    append_mode_and_geometry_rows(ctx, selected, menu_layer, &mut rows);
+    append_primary_rows(ctx, selected, menu_layer, &mut rows);
     ctx.push_if(
         &mut rows,
         ctx.matches_with(MIRROR_META, &[descs.mirror]),
         || mirror_row(state, selected, constraints, menu_layer),
     );
-    ctx.push_if(
-        &mut rows,
-        ctx.matches_with(TEARING_META, &[descs.tearing]),
-        || tearing_row(look, selected),
-    );
+    rows.extend(super::lighting::selected_brightness_rows(ctx, selected));
     ctx.push_if(
         &mut rows,
         ctx.matches_with(super::hdr::HDR_TOGGLE_META, &[descs.hdr])
             || super::hdr::peak_luminance_query(ctx.query),
         || super::hdr::hdr_toggle_row(state, look, selected),
+    );
+    let vrr_desc = vrr_description(selected);
+    ctx.push_if(&mut rows, ctx.matches_with(VRR_META, &[vrr_desc]), || {
+        vrr_row(look, selected)
+    });
+    ctx.push_if(
+        &mut rows,
+        ctx.matches_with(TEARING_META, &[descs.tearing]),
+        || tearing_row(look, selected),
     );
     let has_rows = !rows.is_empty();
     ctx.push_if(&mut rows, has_rows, || {
@@ -316,7 +342,7 @@ fn dynamic_descriptions(
     }
 }
 
-fn append_mode_and_geometry_rows(
+fn append_primary_rows(
     ctx: &SectionContext<'_>,
     selected: &OutputSummary,
     menu_layer: &mut Vec<El>,
@@ -329,10 +355,6 @@ fn append_mode_and_geometry_rows(
     if show_refresh {
         rows.extend(refresh_row(ctx.state, selected, menu_layer).map(Some));
     }
-    let vrr_desc = vrr_description(selected);
-    ctx.push_if(rows, ctx.matches_with(VRR_META, &[vrr_desc]), || {
-        vrr_row(look, selected)
-    });
     ctx.push_if(rows, ctx.matches(SCALE_PRESETS_META), || {
         scale_presets(look, selected)
     });
@@ -342,145 +364,6 @@ fn append_mode_and_geometry_rows(
     ctx.push_if(rows, ctx.matches(ROTATION_META), || {
         rotation_row(look, selected)
     });
-}
-
-fn subtitle(selected: &OutputSummary) -> String {
-    if !selected.description.trim().is_empty() {
-        selected.description.clone()
-    } else {
-        let parts: Vec<&str> = [selected.make.trim(), selected.model.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.is_empty() {
-            "Connected display output".to_owned()
-        } else {
-            parts.join(" ")
-        }
-    }
-}
-
-fn header(look: &KylverLook, selected: &OutputSummary, outputs: &[OutputSummary]) -> El {
-    let subtitle = subtitle(selected);
-    let badges = header_badges(look, selected);
-    let mut header = col()
-        .key(format!("displays-selected-header-{}", selected.name))
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .items_center()
-                .child(look.icon_el(IconName::Monitor, 16.0, look.kit.c.icon_accent))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(selected.name.clone())
-                                .font(row_title_font(look))
-                                .color(look.kit.c.text_base)
-                                .truncate(),
-                        )
-                        .child(
-                            text(subtitle)
-                                .font(row_desc_font(look))
-                                .color(look.kit.c.text_muted)
-                                .wrap(),
-                        ),
-                )
-                .child(badges),
-        );
-
-    if outputs.len() >= 2 {
-        let selector_choices: Vec<OwnedSegmentChoice> = outputs
-            .iter()
-            .map(|out| {
-                let name = out.name.clone();
-                let active = out.name == selected.name;
-                (
-                    out.name.clone(),
-                    active,
-                    Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                        s.select_display(&name);
-                    }) as PickHandler,
-                )
-            })
-            .collect();
-        header = header.child(segmented_toggles_owned(
-            look,
-            "displays-selector-pills",
-            selector_choices,
-        ));
-    }
-
-    header
-}
-
-fn header_badges(look: &KylverLook, selected: &OutputSummary) -> El {
-    let (label, tone) = if selected.internal {
-        ("Internal", BadgeTone::Accent)
-    } else {
-        ("External", BadgeTone::Muted)
-    };
-    let mut badges = row()
-        .gap(6.0)
-        .items_center()
-        .child(badge_pill(look, label, tone));
-    if selected.focused {
-        badges = badges.child(badge_pill(look, "Focused", BadgeTone::Accent));
-    }
-    badges = refresh_badge(look, selected, badges);
-    let vrr_active = selected.enabled && selected.vrr_capable && selected.vrr_active;
-    if vrr_active {
-        badges = badges.child(badge_pill(look, "VRR Active", BadgeTone::Accent));
-    }
-    output_status(look, selected, badges)
-}
-
-fn refresh_badge(look: &KylverLook, selected: &OutputSummary, mut badges: El) -> El {
-    if selected.enabled && selected.refresh_mhz > 0 {
-        let hz_tone = if selected.refresh_mhz >= HIGH_REFRESH_BADGE_THRESHOLD_MHZ {
-            BadgeTone::Accent
-        } else {
-            BadgeTone::Muted
-        };
-        badges = badges.child(badge_pill(
-            look,
-            format_refresh_label(selected.refresh_mhz),
-            hz_tone,
-        ));
-    }
-    badges
-}
-
-fn output_status(look: &KylverLook, selected: &OutputSummary, mut badges: El) -> El {
-    if !selected.enabled {
-        badges = badges.child(badge_pill(look, "Disabled", BadgeTone::Danger));
-    } else if let Some(target) = selected
-        .mirror_of
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        badges = badges.child(badge_pill(
-            look,
-            format!("Mirror of {target}"),
-            BadgeTone::Accent,
-        ));
-    } else if selected.async_flip_capable && selected.tearing != TearingPolicy::Off {
-        badges = badges.child(badge_pill(
-            look,
-            format!("Tearing: {}", selected.tearing.label()),
-            BadgeTone::Accent,
-        ));
-    }
-    badges
 }
 
 fn enable_description(is_sole_independent: bool) -> &'static str {
@@ -545,24 +428,20 @@ fn set_enabled(s: &mut SettingsState, conn: &str, on: bool) {
 
 fn mode_row(state: &SettingsState, selected: &OutputSummary, menu_layer: &mut Vec<El>) -> El {
     let look = &state.look;
-    let modes = collect_sorted_modes(selected);
-    let current_label = format_mode_label(selected.width, selected.height, selected.refresh_mhz);
+    let resolutions = collect_unique_resolutions(selected);
+    let current_label = format_resolution_label(selected.width, selected.height);
     let conn = selected.name.clone();
-    let options: Vec<ChoiceOption> = modes
+    let options: Vec<ChoiceOption> = resolutions
         .into_iter()
-        .map(|mode| {
-            let is_cur = mode.width == selected.width
-                && mode.height == selected.height
-                && mode.refresh_mhz == selected.refresh_mhz;
+        .map(|(w, h)| {
+            let is_cur = w == selected.width && h == selected.height;
             let target_conn = conn.clone();
-            let w = mode.width;
-            let h = mode.height;
-            let r = mode.refresh_mhz;
-            ChoiceOption::new(format_mode_label(w, h, r), is_cur, move |s, _| {
+            ChoiceOption::new(format_resolution_label(w, h), is_cur, move |s, _| {
                 s.update_display_draft(&target_conn, |out| {
+                    let next_hz = pick_refresh_rate_for_resolution(out, w, h, out.refresh_mhz);
                     out.width = w;
                     out.height = h;
-                    out.refresh_mhz = r;
+                    out.refresh_mhz = next_hz;
                 });
             })
         })
@@ -574,7 +453,7 @@ fn mode_row(state: &SettingsState, selected: &OutputSummary, menu_layer: &mut Ve
         look,
         ChoiceSpec {
             id: Cow::Owned(format!("displays-mode-{}", selected.name)),
-            title: Cow::Borrowed("Resolution & refresh rate"),
+            title: Cow::Borrowed("Resolution"),
             current: current_label,
             disabled,
             options,
@@ -889,7 +768,11 @@ fn mirror_row(
         && !has_mirror_dependents
         && (!mirror_targets.is_empty() || current_mirror.is_some());
 
-    let options = mirror_options(selected, current_mirror, &mirror_targets);
+    let options = mirror_options(outputs, selected, current_mirror, &mirror_targets);
+    let current_label = current_mirror.map_or_else(
+        || "Off".to_owned(),
+        |target| crate::display_identity::format_display_label(outputs, target),
+    );
     let desc = constraints.description(&mirror_targets, current_mirror);
     let picker = choice_menu(
         state,
@@ -897,7 +780,7 @@ fn mirror_row(
         ChoiceSpec {
             id: Cow::Owned(format!("displays-mirror-{}", selected.name)),
             title: Cow::Borrowed("Mirror display"),
-            current: current_mirror.unwrap_or("Off").to_owned(),
+            current: current_label,
             disabled: !can_mirror,
             options,
         },
@@ -915,6 +798,7 @@ fn mirror_row(
 }
 
 fn mirror_options(
+    outputs: &[OutputSummary],
     selected: &OutputSummary,
     current_mirror: Option<&str>,
     mirror_targets: &[String],
@@ -930,8 +814,9 @@ fn mirror_options(
     for target in mirror_targets {
         let conn_set = selected.name.clone();
         let target_name = target.clone();
+        let label = crate::display_identity::format_display_label(outputs, target);
         options.push(ChoiceOption::new(
-            target.clone(),
+            label,
             current_mirror == Some(target.as_str()),
             move |s, _| {
                 s.update_display_draft(&conn_set, |out| {

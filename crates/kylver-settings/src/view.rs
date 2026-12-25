@@ -548,7 +548,8 @@ fn config_error_actions(
 fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>, compact_pad: bool) -> El {
     let banners = build_banners(state, look);
     let query = SearchQuery::parse(&state.search_query.text);
-    let results = search_results::results_panel(state, look, &query);
+    let (results, matched_current_page) =
+        search_results::results_panel_with_page_match(state, look, &query);
     let mut body = col()
         .key(format!("settings-page-body-{}", state.page.key()))
         .w_full()
@@ -558,7 +559,7 @@ fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>, compact
         .pb(40.0)
         .children(banners)
         .children(results);
-    if content.is_empty() {
+    if content.is_empty() && !matched_current_page {
         body = body.child(empty_search_state(state, look));
     } else {
         body = body.children(content);
@@ -699,13 +700,18 @@ fn build_main_column(
         tx.live_only();
     });
 
-    col()
+    let mut main = col()
         .key("settings-main")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .child(topbar)
-        .child(scroller)
+        .child(topbar);
+    if state.page == SettingsPage::Displays
+        && let Some(target_bar) = pages::displays::target_bar(state)
+    {
+        main = main.child(target_bar);
+    }
+    main.child(scroller)
 }

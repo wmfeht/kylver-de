@@ -7,6 +7,7 @@
 //! `ash` / `smithay` / `winit`), deriving live theme tokens directly from [`kylver_kit::KylverLook`].
 
 pub mod controls;
+pub mod display_identity;
 pub mod font_picker;
 pub mod host;
 pub mod instance;
