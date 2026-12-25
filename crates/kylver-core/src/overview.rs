@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Anchor, DecorationStyle, OutputId, Rect, Size, StashSuspendState, WindowId, WindowPose,
+    WorkspaceKey,
 };
 
 mod global;
@@ -269,6 +270,101 @@ pub struct OverviewLayoutInput {
     pub label_gap: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashRestorePlan {
+    pub source_output_name: Option<String>,
+    pub source_workspace: u32,
+    pub source_output_missing: bool,
+    pub origin_target_key: Option<WorkspaceKey>,
+    pub origin_target_output_name: Option<String>,
+    pub here_target_key: Option<WorkspaceKey>,
+    pub here_target_output_name: Option<String>,
+    pub show_output_names: bool,
+}
+
+fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn format_workspace_target(
+    show_output: bool,
+    output_name: Option<&str>,
+    workspace: u32,
+    prefix: &str,
+) -> String {
+    let ws = workspace.max(1);
+    match show_output
+        .then_some(non_empty_trimmed(output_name))
+        .flatten()
+    {
+        Some(name) => format!("{prefix} {name} · WS {ws}"),
+        None => format!("{prefix} WS {ws}"),
+    }
+}
+
+impl StashRestorePlan {
+    #[must_use]
+    pub fn source_label(&self) -> String {
+        format_workspace_target(
+            self.show_output_names,
+            self.source_output_name.as_deref(),
+            self.source_workspace,
+            "From",
+        )
+    }
+
+    #[must_use]
+    pub fn here_label(&self) -> Option<String> {
+        let key = self.here_target_key?;
+        Some(format_workspace_target(
+            self.show_output_names,
+            self.here_target_output_name.as_deref(),
+            key.index,
+            "Restore here ·",
+        ))
+    }
+
+    #[must_use]
+    pub fn origin_label(&self) -> Option<String> {
+        let key = self.origin_target_key?;
+        Some(format_workspace_target(
+            self.show_output_names,
+            self.origin_target_output_name.as_deref(),
+            key.index,
+            "Original ·",
+        ))
+    }
+
+    #[must_use]
+    pub fn matches_here(&self) -> bool {
+        !self.source_output_missing
+            && self.origin_target_key.is_some()
+            && self.origin_target_key == self.here_target_key
+    }
+
+    #[must_use]
+    pub fn destination_missing(&self) -> bool {
+        self.here_target_key.is_none() || self.origin_target_key.is_none()
+    }
+
+    #[must_use]
+    pub fn fallback_note(&self) -> Option<String> {
+        let Some(origin_key) = self.origin_target_key else {
+            return Some("No active output available".to_owned());
+        };
+        if !self.source_output_missing {
+            return None;
+        }
+        let missing =
+            non_empty_trimmed(self.source_output_name.as_deref()).unwrap_or("Original output");
+        let fallback_dest = match non_empty_trimmed(self.origin_target_output_name.as_deref()) {
+            Some(name) => format!("{name} · WS {}", origin_key.index),
+            None => format!("WS {}", origin_key.index),
+        };
+        Some(format!("{missing} missing · restores to {fallback_dest}"))
+    }
+}
+
 /// Pure output of [`filter_overview_items`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewFilterResult {
@@ -351,6 +447,7 @@ pub struct GlobalOverviewWindow {
     pub workspace: u32,
     /// Optional owning monitor connector name (shown when `output_count > 1`).
     pub output_name: Option<String>,
+    pub stash_origin_output_missing: bool,
     /// Preserved logical width (never resized during overview).
     pub width: f32,
     /// Preserved logical height (never resized during overview).

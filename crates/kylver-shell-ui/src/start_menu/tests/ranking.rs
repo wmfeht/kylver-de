@@ -368,3 +368,57 @@ fn window_title_query_ranks_window_above_weaker_matches() {
         )
     );
 }
+
+#[test]
+fn everyday_settings_queries_route_directly_and_explain_alias_hits() {
+    let cases = [
+        (
+            "notification",
+            "settings.notifications",
+            Some("notifications"),
+            "Settings · Anchor, decks, timeouts, rules",
+        ),
+        (
+            "notifications",
+            "settings.notifications",
+            Some("notifications"),
+            "Settings · Anchor, decks, timeouts, rules",
+        ),
+        (
+            "keybinds",
+            "settings.keybinds",
+            Some("keybinds"),
+            "Settings · Keyboard shortcuts, chords & keybinds.luau",
+        ),
+        (
+            "keyboard shortcuts",
+            "settings.keybinds",
+            Some("keybinds"),
+            "Settings · Matches \"keyboard shortcuts\"",
+        ),
+        (
+            "preferences",
+            "settings",
+            None,
+            "Matches \"preferences\" · Configure appearance, bar, launcher, notifications, keybinds, and extensions",
+        ),
+    ];
+
+    for (query, expected_id, expected_page, expected_detail) in cases {
+        let mut menu = ranking_menu();
+        menu.type_text(query);
+        let rows = &menu.state().search_rows;
+        assert_no_duplicate_ids(rows);
+        assert_eq!(rows.len(), 1, "unexpected rows for `{query}`: {rows:?}");
+        assert_eq!(rows[0].row.item_id, expected_id);
+        assert_eq!(rows[0].row.detail, expected_detail);
+        menu.press(Key::Enter);
+        assert_eq!(
+            menu.actions(),
+            vec![
+                ShellAction::OpenSettings(expected_page.map(str::to_owned)),
+                ShellAction::HideLauncher,
+            ]
+        );
+    }
+}

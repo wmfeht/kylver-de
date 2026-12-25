@@ -89,9 +89,11 @@ pub use overview_section::{
     quantize_section_header_width,
 };
 pub use overview_target::{
+    OVERVIEW_STASH_TARGET_STRIP_HEIGHT, OVERVIEW_STASH_TARGET_STRIP_MAX_WIDTH,
     OVERVIEW_TARGET_STRIP_HEIGHT, OVERVIEW_TARGET_STRIP_MAX_WIDTH, OVERVIEW_TARGET_STRIP_MIN_WIDTH,
-    OverviewTargetStripSpec, overview_target_strip_cache_key, quantize_target_strip_width,
-    target_strip_action_label, target_strip_display_title,
+    OverviewStashRestoreInfo, OverviewTargetStripSpec, overview_target_strip_cache_key,
+    quantize_target_strip_width, target_strip_action_label, target_strip_display_title,
+    target_strip_height, target_strip_width,
 };
 pub use resolve::{
     BleedInsets, ResolvedBorderLayer, ResolvedBorderPaint, ResolvedDecoration, ResolvedGlowLayer,

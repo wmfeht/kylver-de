@@ -13,7 +13,13 @@ local Carousel = {}
 
 local VISIBLE_RADIUS = 4
 local MAX_DOTS = 15
-local RAIL_HEIGHT = 14
+local DOT_TARGET_SIZE = 24
+local DOT_MARK_SIZE = 6
+local ACTIVE_DOT_W = 22
+local ACTIVE_DOT_H = 6
+local DOT_GAP = 2
+local RAIL_PAD_H = 4
+local RAIL_HEIGHT = DOT_TARGET_SIZE
 local RAIL_GAP = 12
 
 local function resolve_radius(corner_radius: number, max_radius: number): number
@@ -123,7 +129,19 @@ local function render_diffuse_backdrop(metrics: Metrics, modal_ctx: any): any
 	})
 end
 
-local function render_dot_rail(state: WallpaperPickerState, selected: number, modal_ctx: any): any?
+local function dot_window(count: number, selected: number, max_width: number): (number, number)
+	local avail = max_width - 2 * RAIL_PAD_H
+	local fit = math.max(1, math.floor((avail + DOT_GAP) / (DOT_TARGET_SIZE + DOT_GAP)))
+	local limit = math.min(MAX_DOTS, fit)
+	if count <= limit then
+		return 1, count
+	end
+	local half = math.floor(limit / 2)
+	local win_start = math.clamp(selected - half, 1, count - limit + 1)
+	return win_start, win_start + limit - 1
+end
+
+local function render_dot_rail(state: WallpaperPickerState, selected: number, stage_w: number, modal_ctx: any): any?
 	local count = #state.wallpapers
 	if count <= 1 then
 		return nil
@@ -134,13 +152,7 @@ local function render_dot_rail(state: WallpaperPickerState, selected: number, mo
 	local reduce_motion: boolean = modal_ctx.reduce_motion == true
 	local dot_radius = if corner_radius <= 0 then 0 else 999
 
-	local win_start = 1
-	local win_end = count
-	if count > MAX_DOTS then
-		local half = math.floor(MAX_DOTS / 2)
-		win_start = math.clamp(selected - half, 1, count - MAX_DOTS + 1)
-		win_end = win_start + MAX_DOTS - 1
-	end
+	local win_start, win_end = dot_window(count, selected, stage_w)
 
 	local dots: { any } = {}
 	for i = win_start, win_end do
@@ -150,15 +162,23 @@ local function render_dot_rail(state: WallpaperPickerState, selected: number, mo
 			table.insert(
 				dots,
 				ui.box({
-					key = "wp-dot-active",
-					tooltip = description,
-					width = 22,
-					height = 6,
-					radius = dot_radius,
-					bg = "surface.accent",
-					matched_id = "wp-carousel-dot",
-					matched_in_place = true,
-					motion = if reduce_motion then "none" else "reflow",
+					key = "wp-dot-active-slot",
+					width = DOT_TARGET_SIZE,
+					height = DOT_TARGET_SIZE,
+					align = "center",
+					justify = "center",
+				}, {
+					ui.box({
+						key = "wp-dot-active",
+						tooltip = description,
+						width = ACTIVE_DOT_W,
+						height = ACTIVE_DOT_H,
+						radius = dot_radius,
+						bg = "surface.accent",
+						matched_id = "wp-carousel-dot",
+						matched_in_place = true,
+						motion = if reduce_motion then "none" else "reflow",
+					}),
 				})
 			)
 		else
@@ -167,12 +187,20 @@ local function render_dot_rail(state: WallpaperPickerState, selected: number, mo
 				ui.box({
 					key = "wp-dot:" .. tostring(i),
 					tooltip = "Go to " .. description,
-					width = 6,
-					height = 6,
-					radius = dot_radius,
-					bg = "text.muted",
-					opacity = 0.45,
+					width = DOT_TARGET_SIZE,
+					height = DOT_TARGET_SIZE,
+					align = "center",
+					justify = "center",
 					on_press = ui.action("select_dot", { index = i }),
+				}, {
+					ui.box({
+						key = "wp-dot-mark:" .. tostring(i),
+						width = DOT_MARK_SIZE,
+						height = DOT_MARK_SIZE,
+						radius = dot_radius,
+						bg = "text.muted",
+						opacity = 0.45,
+					}),
 				})
 			)
 		end
@@ -181,10 +209,10 @@ local function render_dot_rail(state: WallpaperPickerState, selected: number, mo
 	return ui.row({
 		key = "wp-dot-rail",
 		height = RAIL_HEIGHT,
-		gap = 6,
+		gap = DOT_GAP,
 		align = "center",
 		justify = "center",
-		padding = { v = 4, h = 8 },
+		padding = { v = 0, h = RAIL_PAD_H },
 	}, dots)
 end
 
@@ -552,7 +580,7 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 		stage_slot,
 	}
 
-	local dot_rail = render_dot_rail(state, selected, modal_ctx)
+	local dot_rail = render_dot_rail(state, selected, stage_w, modal_ctx)
 	if dot_rail ~= nil then
 		table.insert(column_children, dot_rail)
 	end
