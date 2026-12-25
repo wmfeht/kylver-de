@@ -223,7 +223,7 @@ fn collect_reconciler_windows(
     seen: &mut HashSet<WindowId>,
 ) {
     for entry in state.reconciler.visible_windows(&state.core) {
-        if !is_visible_pose(&entry.pose) {
+        if state.is_pending_toplevel_placement(entry.id) || !is_visible_pose(&entry.pose) {
             continue;
         }
         let Some(win) = state.core.window(entry.id) else {
@@ -275,7 +275,7 @@ fn collect_fallback_output_windows(
     };
     let use_pre_overview = state.core.is_overview_active() && !overview_here;
     for win in fallback_windows {
-        if seen.contains(&win.id) {
+        if seen.contains(&win.id) || state.is_pending_toplevel_placement(win.id) {
             continue;
         }
         let pose = resolve_fallback_window_pose(state, win, use_pre_overview);
@@ -300,7 +300,7 @@ fn collect_overview_all_items(
     seen: &mut HashSet<WindowId>,
 ) {
     for &id in &state.core.overview().all_items {
-        if seen.contains(&id) {
+        if seen.contains(&id) || state.is_pending_toplevel_placement(id) {
             continue;
         }
         let Some(win) = state.core.window(id) else {
@@ -354,4 +354,25 @@ pub(super) fn collect_visible_windows_for_output_into(
             )
         });
     }
+}
+
+#[cfg(test)]
+pub(crate) fn visible_window_ids_on_output(
+    state: &KylverState,
+    output_id: OutputId,
+) -> Vec<WindowId> {
+    let mut visible = Vec::new();
+    let mut seen = HashSet::new();
+    collect_visible_windows_for_output_into(
+        state,
+        VisibleWindowQuery {
+            output_id,
+            target_workspace: state.core.active_workspace_on(output_id),
+            logical_origin: (0.0, 0.0),
+            only_window: None,
+        },
+        &mut visible,
+        &mut seen,
+    );
+    visible.into_iter().map(|w| w.id).collect()
 }

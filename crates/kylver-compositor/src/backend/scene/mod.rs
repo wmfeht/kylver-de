@@ -67,6 +67,8 @@ pub(crate) use self::render_frame_prep::visible_surface_icc_digests;
 pub(crate) use self::render_overlays::{OverviewStripPlacement, overview_target_strip_rect};
 #[cfg(test)]
 pub(crate) use self::tests::scene_gpu_guard;
+#[cfg(test)]
+pub(crate) use self::window_layout::visible_window_ids_on_output;
 
 use std::collections::{HashMap, HashSet};
 

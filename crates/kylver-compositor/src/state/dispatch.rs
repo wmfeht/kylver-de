@@ -651,6 +651,7 @@ impl KylverState {
         let _ = self
             .reconciler
             .reconcile_with_animations(&self.core, 0.0, animations_enabled);
+        self.snap_pending_toplevel_rects();
         self.refresh_overview_hover_after_dispatch(ctx);
         self.sync_x11_geometries();
         self.sync_pointer_focus_if_changed(self.elapsed_ms());

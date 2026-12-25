@@ -131,6 +131,19 @@ impl KylverState {
     }
 
     #[must_use]
+    pub(crate) fn is_pending_toplevel_placement(&self, id: WindowId) -> bool {
+        self.pending_toplevel_placement.contains_key(&id)
+    }
+
+    pub(super) fn snap_pending_toplevel_rects(&mut self) {
+        for &id in self.pending_toplevel_placement.keys() {
+            if let Some(target) = self.core.window(id).map(|w| &w.desired_pose) {
+                let _ = self.reconciler.snap_window_rect(id, target);
+            }
+        }
+    }
+
+    #[must_use]
     pub fn has_cross_client_parent(&self, id: WindowId) -> bool {
         let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) else {
             return false;
