@@ -11,7 +11,7 @@ use kylver_kit::scrollbar::ScrollBar;
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::launcher::{
     AppBadge, BuiltInMenuRoute, DisplayRow, LauncherActionKind, LauncherSnapshot, MenuKind,
-    PowerActionKind, ProviderRegistry, RecentFile, ResolvedRoute,
+    PowerActionKind, ProviderRegistry, RecentFile, RemovedPin, ResolvedRoute,
 };
 use kylver_services::{
     LauncherConfig, PowerConfirmPolicy, ServiceSlice, SessionPowerAction, SliceRevisions,
@@ -36,6 +36,7 @@ mod selection;
 mod shortcuts;
 
 pub(crate) use actions::RowActionVerb;
+pub(crate) use context_menu::is_pinnable_kind;
 use home::augment_menu_tree;
 pub(crate) use shortcuts::{
     PIN_SHORTCUT_MODIFIER, PinShortcutRange, default_launcher_shortcut, format_pin_shortcut,
@@ -288,6 +289,14 @@ pub const fn session_power_action_for(action: PowerActionKind) -> SessionPowerAc
 }
 
 pub const COPY_RETRY_BUTTON_KEY: &str = "startmenu-copy-retry";
+pub const UNPIN_UNDO_BUTTON_KEY: &str = "startmenu-unpin-undo";
+pub const BROWSE_APPS_EMPTY_KEY: &str = "startmenu-browse-apps-btn";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndoablePin {
+    pub removed: RemovedPin,
+    pub label: String,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ClipboardCopyState {
@@ -368,6 +377,7 @@ pub struct StartMenuState {
     /// Transient footer feedback message (e.g. `"Pinned Foot"`, `"Applied theme tokyo-night"`).
     pub status_hint: Option<String>,
     pub copy_state: ClipboardCopyState,
+    pub last_removed_pin: Option<UndoablePin>,
     /// Canonical route key of the active route (used by `toggle` to decide close vs switch).
     pub active_route_key: Option<String>,
 
@@ -438,6 +448,7 @@ impl StartMenuState {
             context_menu: None,
             status_hint: None,
             copy_state: ClipboardCopyState::Idle,
+            last_removed_pin: None,
             active_route_key: Some(
                 ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root).canonical_route_key(),
             ),
@@ -580,11 +591,13 @@ impl StartMenuState {
     pub(crate) fn clear_status_hint(&mut self) {
         self.status_hint = None;
         self.copy_state = ClipboardCopyState::Idle;
+        self.last_removed_pin = None;
     }
 
     pub(crate) fn set_status_hint(&mut self, hint: impl Into<String>) {
         self.status_hint = Some(hint.into());
         self.copy_state = ClipboardCopyState::Idle;
+        self.last_removed_pin = None;
     }
 
     /// Releases scrollbar hover/drag state when hiding or switching modes.

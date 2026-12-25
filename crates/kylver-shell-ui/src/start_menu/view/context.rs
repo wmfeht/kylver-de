@@ -108,9 +108,7 @@ fn pin_action(item_id: String, label: String, pinned: bool) -> KitMenuItem {
             .danger(true)
             .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
                 s.close_context_menu_with_tx(Some(tx));
-                if s.unpin_item(&item_id) {
-                    s.set_status_hint(format!("Unpinned {label}"));
-                }
+                s.unpin_item_with_feedback(&item_id, &label);
                 tx.focus(QUERY_FIELD_KEY, true);
             })
     } else {
@@ -119,9 +117,7 @@ fn pin_action(item_id: String, label: String, pinned: bool) -> KitMenuItem {
             .icon(icons::icon(IconName::Pin))
             .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
                 s.close_context_menu_with_tx(Some(tx));
-                if s.pin_item(&item_id) {
-                    s.set_status_hint(format!("Pinned {label}"));
-                }
+                s.pin_item_with_feedback(&item_id, &label);
                 tx.focus(QUERY_FIELD_KEY, true);
             })
     }

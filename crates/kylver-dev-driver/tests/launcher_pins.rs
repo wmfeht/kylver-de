@@ -15,7 +15,9 @@ use kylver_settings::{
 use kylver_shell_core::{
     CpuPanelRuntime, PanelDriver, ShellAction, ShellDispatcher, SurfaceContext,
 };
-use kylver_shell_ui::start_menu::{START_MENU_ID, StartMenu, StartMenuState};
+use kylver_shell_ui::start_menu::{
+    QUERY_FIELD_KEY, START_MENU_ID, StartMenu, StartMenuState, UNPIN_UNDO_BUTTON_KEY,
+};
 use rune::{Key, KeyEvent, Mods, PointerButton};
 
 type SettingsPanel = CpuPanelRuntime<SettingsState>;
@@ -459,4 +461,270 @@ fn unavailable_only_pins_stay_distinct_from_starter_pins_until_removed() {
             .entries()
             .is_empty()
     );
+}
+
+fn apply_pin_actions(hub: &ServiceHub, actions: Vec<ShellAction>) {
+    for action in actions {
+        match action {
+            ShellAction::PinItem(id) => {
+                hub.pin_item(&id).expect("persist pin");
+            }
+            ShellAction::UnpinItem(id) => {
+                hub.unpin_item(&id).expect("persist unpin");
+            }
+            ShellAction::RestorePin(removed) => {
+                hub.restore_pin(&removed).expect("persist restore");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+}
+
+fn send_launcher_key(
+    panel: &mut dyn PanelDriver,
+    key: Key,
+    mods: Mods,
+    dispatcher: &ShellDispatcher,
+) {
+    panel.on_key(KeyEvent { key, mods }, true, false, dispatcher);
+    let _ = panel.step_frame(0.016, dispatcher);
+}
+
+fn click_launcher_key(
+    panel: &mut kylver_shell_core::RunePanelComponent<StartMenuState>,
+    key: &str,
+    dispatcher: &ShellDispatcher,
+) {
+    let _ = panel.step_frame(0.016, dispatcher);
+    let (x, y) = panel
+        .cpu_runtime()
+        .runtime()
+        .find(key)
+        .unwrap_or_else(|| panic!("missing launcher key {key}"));
+    panel.on_pointer_move(x, y);
+    panel.on_pointer_button(x, y, PointerButton::Primary, true);
+    panel.on_pointer_button(x, y, PointerButton::Primary, false);
+    let _ = panel.step_frame(0.016, dispatcher);
+}
+
+fn seed_persistence_entries() -> Vec<PinEntry> {
+    vec![
+        PinEntry::Item {
+            id: "apps.foot".to_owned(),
+            label: None,
+        },
+        PinEntry::Item {
+            id: "apps.firefox".to_owned(),
+            label: Some("Web Browser".to_owned()),
+        },
+        PinEntry::Folder {
+            id: "folder.work".to_owned(),
+            name: "Work".to_owned(),
+            expanded: true,
+            items: vec![
+                PinnedChild {
+                    id: "apps.neovim".to_owned(),
+                    label: Some("Code Editor".to_owned()),
+                },
+                PinnedChild {
+                    id: "apps.app-4".to_owned(),
+                    label: None,
+                },
+            ],
+        },
+        PinEntry::Item {
+            id: "apps.app-5".to_owned(),
+            label: None,
+        },
+        PinEntry::Item {
+            id: "apps.app-6".to_owned(),
+            label: None,
+        },
+    ]
+}
+
+struct PersistentLauncher {
+    panel: kylver_shell_core::RunePanelComponent<StartMenuState>,
+    hub: ServiceHub,
+    rx: std::sync::mpsc::Receiver<ShellAction>,
+    dispatcher: ShellDispatcher,
+}
+
+fn open_persistent_launcher(paths: &ServicePaths) -> PersistentLauncher {
+    let hub = ServiceHub::with_paths(paths.clone());
+    hub.refresh_launcher();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let snap = Arc::new(hub.snapshot());
+    let mut panel = StartMenu::from_state(StartMenuState::from_snapshot(&snap))
+        .into_rune_panel()
+        .expect("create launcher panel");
+    let ctx = SurfaceContext::new(START_MENU_ID, snap, None, (960.0, 600.0), 1.0, true);
+    panel.set_viewport((960.0, 600.0), 1.0);
+    panel.on_context(&ctx);
+    panel.set_visible(true);
+    panel.on_keyboard_enter();
+    let _ = panel.step_frame(0.0, &dispatcher);
+    PersistentLauncher {
+        panel,
+        hub,
+        rx,
+        dispatcher,
+    }
+}
+
+fn assert_launcher_focus(
+    panel: &kylver_shell_core::RunePanelComponent<StartMenuState>,
+    expected: &str,
+) {
+    assert_eq!(
+        panel.cpu_runtime().runtime().presented_focus_key(),
+        Some(expected)
+    );
+}
+
+fn unpin_selected_via_keyboard(
+    panel: &mut kylver_shell_core::RunePanelComponent<StartMenuState>,
+    dispatcher: &ShellDispatcher,
+) {
+    send_launcher_key(panel, Key::ContextMenu, Mods::default(), dispatcher);
+    assert_launcher_focus(panel, "ctx-launch");
+    send_launcher_key(panel, Key::Down, Mods::default(), dispatcher);
+    assert_launcher_focus(panel, "ctx-unpin");
+    send_launcher_key(panel, Key::Enter, Mods::default(), dispatcher);
+    assert_launcher_focus(panel, QUERY_FIELD_KEY);
+}
+
+fn assert_unpin_undo_roundtrip(
+    launcher: &mut PersistentLauncher,
+    pins_path: &Path,
+    expected_entries: &[PinEntry],
+) {
+    launcher.hub.refresh_launcher();
+    let restart_snap = Arc::new(launcher.hub.snapshot());
+    launcher.panel.on_context(&SurfaceContext::new(
+        START_MENU_ID,
+        restart_snap,
+        None,
+        (960.0, 600.0),
+        1.0,
+        true,
+    ));
+    let _ = launcher.panel.step_frame(0.016, &launcher.dispatcher);
+    send_launcher_key(
+        &mut launcher.panel,
+        Key::Tab,
+        Mods::default(),
+        &launcher.dispatcher,
+    );
+    send_launcher_key(
+        &mut launcher.panel,
+        Key::Down,
+        Mods::default(),
+        &launcher.dispatcher,
+    );
+    send_launcher_key(
+        &mut launcher.panel,
+        Key::Down,
+        Mods::default(),
+        &launcher.dispatcher,
+    );
+    assert_eq!(
+        launcher.panel.cpu_runtime().runtime().state.pinned_tiles
+            [launcher.panel.cpu_runtime().runtime().state.pinned_selected]
+            .label,
+        "Code Editor"
+    );
+    unpin_selected_via_keyboard(&mut launcher.panel, &launcher.dispatcher);
+    apply_pin_actions(&launcher.hub, launcher.rx.try_iter().collect());
+
+    let after_unpin = PinStore::load(pins_path).expect("reload after unpin");
+    assert!(!after_unpin.is_pinned("apps.neovim"));
+
+    click_launcher_key(
+        &mut launcher.panel,
+        UNPIN_UNDO_BUTTON_KEY,
+        &launcher.dispatcher,
+    );
+    apply_pin_actions(&launcher.hub, launcher.rx.try_iter().collect());
+
+    let after_undo = PinStore::load(pins_path).expect("reload after undo");
+    assert_eq!(after_undo.entries(), expected_entries);
+}
+
+#[test]
+fn launcher_pin_unpin_and_undo_persist_order_labels_and_folders_across_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = ServicePaths::in_dir(tmp.path());
+    seed_standard_apps(&paths);
+    write_desktop_app(&paths.app_dirs[0], "btop", "Btop Monitor", "btop");
+    let pins_path = paths.pins.clone().expect("pins path");
+
+    let initial_entries = seed_persistence_entries();
+    PinStore::from_entries(initial_entries.clone())
+        .save(&pins_path)
+        .expect("save initial pins.toml");
+
+    let mut launcher = open_persistent_launcher(&paths);
+
+    for ch in "btop".chars() {
+        send_launcher_key(
+            &mut launcher.panel,
+            Key::Text(ch.to_string()),
+            Mods::default(),
+            &launcher.dispatcher,
+        );
+    }
+    send_launcher_key(
+        &mut launcher.panel,
+        Key::Function(10),
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+        &launcher.dispatcher,
+    );
+    assert_launcher_focus(&launcher.panel, "ctx-pin");
+    send_launcher_key(
+        &mut launcher.panel,
+        Key::Enter,
+        Mods::default(),
+        &launcher.dispatcher,
+    );
+    assert_launcher_focus(&launcher.panel, QUERY_FIELD_KEY);
+    apply_pin_actions(&launcher.hub, launcher.rx.try_iter().collect());
+
+    let state = &launcher.panel.cpu_runtime().runtime().state;
+    assert_eq!(state.query.text, "btop");
+    assert_eq!(
+        state.status_hint.as_deref(),
+        Some("Pinned Btop Monitor to slot 7 (Ctrl+7)")
+    );
+
+    send_launcher_key(
+        &mut launcher.panel,
+        Key::Escape,
+        Mods::default(),
+        &launcher.dispatcher,
+    );
+    let _ = launcher.panel.step_frame(0.016, &launcher.dispatcher);
+    assert_eq!(
+        capture_launcher_shortcut(&paths, '7'),
+        vec![
+            ShellAction::LaunchApp {
+                program: "btop".to_owned(),
+                args: Vec::new(),
+                terminal: false,
+            },
+            ShellAction::HideLauncher,
+        ]
+    );
+
+    let reloaded = PinStore::load(&pins_path).expect("reload pins after pin");
+    assert_eq!(reloaded.ids().len(), 7);
+    assert_eq!(reloaded.entries()[1], initial_entries[1]);
+    assert_eq!(reloaded.entries()[2], initial_entries[2]);
+    assert_eq!(reloaded.ids()[6], "apps.btop");
+
+    assert_unpin_undo_roundtrip(&mut launcher, &pins_path, reloaded.entries());
 }

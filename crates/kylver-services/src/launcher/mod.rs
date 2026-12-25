@@ -51,7 +51,7 @@ pub use model::{
     RowSection,
 };
 pub use pins::{
-    MAX_PIN_SHORTCUT_SLOTS, PinEntry, PinStore, PinTarget, PinnedChild, ResolvedPin,
+    MAX_PIN_SHORTCUT_SLOTS, PinEntry, PinStore, PinTarget, PinnedChild, RemovedPin, ResolvedPin,
     assign_pin_shortcut_slots, default_pins_path,
 };
 pub use provider::{DEFAULT_PROVIDER_PRIORITY, ProviderRegistry, SearchContext, SearchProvider};

@@ -7,6 +7,7 @@ mod clipboard_copy;
 mod context_menu;
 mod navigation;
 mod panel;
+mod pin_discoverability;
 mod power;
 mod ranking;
 mod rendering;

@@ -7,9 +7,10 @@ use kylver_services::launcher::{LauncherActionKind, RecentFile};
 use rune::{Cursor, El, PointerEvent, PointerPress, TextStyle, Tx, col, el, row, spacer, text};
 
 use super::{
-    ItemIconQuery, RenderMode, app_icon_tile, apply_row_selection, badge_pill, content_viewport,
-    radius_px, recent_file_icon, resolve_menu_item_icon, scaled_font, short_badge_label,
-    startmenu_bar_look, theme_palette_swatch_el,
+    ItemIconQuery, PinActionButton, RenderMode, app_icon_tile, apply_row_selection,
+    attach_pin_a11y_action, badge_pill, content_viewport, inline_pin_button, radius_px,
+    recent_file_icon, resolve_menu_item_icon, scaled_font, short_badge_label, startmenu_bar_look,
+    theme_palette_swatch_el,
 };
 use crate::start_menu::state::{
     ContextMenuOrigin, MENU_VIEWPORT_KEY, RECENT_FOLDER_ID, StartMenuState, TreeRow, TreeRowKind,
@@ -164,7 +165,7 @@ fn menu_rows(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El 
             }
             let selected = state.is_tree_row_selected(idx);
 
-            let visual = tree_row_visual(item, selected, state.recent_expanded, look);
+            let visual = tree_row_visual(item, (selected, state.recent_expanded), look, mode);
             list_col = list_col.child(match mode {
                 RenderMode::Interactive => bind_tree_row(visual, item, idx, look),
                 RenderMode::Component => visual,
@@ -191,7 +192,12 @@ fn menu_viewport(state: &StartMenuState, look: &KylverLook, list_col: El) -> El 
     .grow(1.0)
 }
 
-fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: &KylverLook) -> El {
+fn tree_row_visual(
+    item: &TreeRow,
+    (selected, recent_expanded): (bool, bool),
+    look: &KylverLook,
+    mode: RenderMode,
+) -> El {
     let base_row_height = match &item.row_kind {
         TreeRowKind::RecentFile(_) => 42.0,
         TreeRowKind::Menu | TreeRowKind::RecentFolder => 38.0,
@@ -209,7 +215,7 @@ fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: 
         .items_center()
         .radius(radius_px(look, 4.0));
 
-    let row_el = match &item.row_kind {
+    let mut row_el = match &item.row_kind {
         TreeRowKind::RecentFolder => {
             let kit = &look.kit;
             let chevron = if recent_expanded {
@@ -228,6 +234,18 @@ fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: 
         TreeRowKind::RecentFile(file) => recent_file(row_el, file, selected, look),
         TreeRowKind::Menu => menu_item(row_el, item, selected, look),
     };
+    if mode == RenderMode::Interactive && matches!(item.row_kind, TreeRowKind::Menu) {
+        row_el = row_el.child(inline_pin_button(
+            look,
+            PinActionButton {
+                key: format!("startmenu-tree-pin-action-{}", item.item_id),
+                item_id: &item.item_id,
+                label: &item.label,
+                pinned: item.pinned,
+                selected,
+            },
+        ));
+    }
     apply_row_selection(row_el, selected, look)
 }
 
@@ -434,7 +452,13 @@ fn bind_tree_row(mut row_el: El, item: &TreeRow, idx: usize, look: &KylverLook) 
         let ctx_id = item.item_id.clone();
         let ctx_label = item.label.clone();
         let is_container = item.is_folder;
-        row_el = row_el.on_secondary_press(
+        row_el = attach_pin_a11y_action(
+            row_el.hover_group(),
+            &item.item_id,
+            &item.label,
+            item.pinned,
+        )
+        .on_secondary_press(
             move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
                 s.select_tree_row(idx);
                 s.open_context_menu(

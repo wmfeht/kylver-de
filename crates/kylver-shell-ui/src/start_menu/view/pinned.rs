@@ -7,11 +7,12 @@ use kylver_services::launcher::MenuKind;
 use rune::{Cursor, El, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer, text};
 
 use super::{
-    ItemIconQuery, MenuItemIcon, RenderMode, app_icon_tile, apply_row_selection, content_viewport,
-    muted_pill_fill, radius_px, resolve_menu_item_icon, scaled_font, startmenu_bar_look,
+    ItemIconQuery, MenuItemIcon, PinActionButton, RenderMode, app_icon_tile, apply_row_selection,
+    attach_pin_a11y_action, content_viewport, inline_pin_button, muted_pill_fill, radius_px,
+    resolve_menu_item_icon, scaled_font, startmenu_bar_look,
 };
 use crate::start_menu::state::{
-    ContextMenuOrigin, PIN_SHORTCUT_MODIFIER, PINNED_VIEWPORT_KEY, PinnedTile, StartMenuState,
+    BROWSE_APPS_EMPTY_KEY, ContextMenuOrigin, PINNED_VIEWPORT_KEY, PinnedTile, StartMenuState,
     format_pin_shortcut, pinned_tile_key,
 };
 
@@ -22,7 +23,7 @@ pub(super) fn pinned_column(
     compact: bool,
 ) -> El {
     let body_area = if state.pinned_tiles.is_empty() {
-        empty_pins(look)
+        empty_pins(look, mode == RenderMode::Interactive)
     } else if mode == RenderMode::Component {
         content_viewport(PINNED_VIEWPORT_KEY, pinned_list(state, look, false)).role("listbox")
     } else {
@@ -75,8 +76,34 @@ fn pinned_header(state: &StartMenuState, look: &KylverLook) -> El {
         .child(pinned_meta_label(state, look))
 }
 
-fn empty_pins(look: &KylverLook) -> El {
+fn empty_pins(look: &KylverLook, interactive: bool) -> El {
     let kit = &look.kit;
+    let mut browse_btn = row()
+        .key(BROWSE_APPS_EMPTY_KEY)
+        .role("button")
+        .label("Browse apps")
+        .px(12.0)
+        .py(6.0)
+        .gap(6.0)
+        .items_center()
+        .radius(radius_px(look, 5.0))
+        .fill(kit.alpha(look.accent, 0.16))
+        .border(1.0, kit.alpha(look.border_accent, 0.45))
+        .child(look.icon_el(IconName::Apps, 13.0, kit.c.icon_accent))
+        .child(
+            text("Browse apps")
+                .font(scaled_font(look, kit.ty.small_medium))
+                .color(kit.c.text_accent),
+        );
+    if interactive {
+        browse_btn = browse_btn
+            .hover(kit.c.hover)
+            .press_fill(kit.c.pressed)
+            .focus_fill(kit.c.hover)
+            .focus_border(kit.c.border_focus)
+            .cursor(Cursor::Pointer)
+            .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.open_all_apps(Some(tx)));
+    }
     col()
         .key("startmenu-pinned-empty")
         .w_full()
@@ -96,17 +123,16 @@ fn empty_pins(look: &KylverLook) -> El {
                 .child(look.icon_el(IconName::Pin, 18.0, kit.c.icon_muted)),
         )
         .child(
-            text("No pinned shortcuts yet")
+            text("No pinned items yet")
                 .font(scaled_font(look, kit.ty.ui_medium))
                 .color(kit.c.text_muted),
         )
         .child(
-            text(format!(
-                "Right-click any app or menu item to pin it here. First 9 pins get {PIN_SHORTCUT_MODIFIER} shortcuts."
-            ))
+            text("Select any app or menu item and choose Pin (or press Menu / Shift+F10) to add it to this list.")
                 .font(scaled_font(look, kit.ty.small))
                 .color(kit.c.text_weak),
         )
+        .child(browse_btn)
 }
 
 fn pinned_list(state: &StartMenuState, look: &KylverLook, interactive: bool) -> El {
@@ -187,12 +213,28 @@ fn pinned_list_row(
         .child(text_col);
 
     row_el = with_shortcut(row_el, tile, selected, look);
+    if interactive {
+        row_el = row_el.child(inline_pin_button(
+            look,
+            PinActionButton {
+                key: format!("startmenu-pin-action-{}", tile.item_id),
+                item_id: &tile.item_id,
+                label: &tile.label,
+                pinned: true,
+                selected,
+            },
+        ));
+    }
     row_el = apply_row_selection(row_el, selected, look);
 
     if !interactive {
         return row_el;
     }
-    let row_el = row_el.cursor(Cursor::Pointer).press_fill(kit.c.pressed);
+    let row_el = row_el
+        .hover_group()
+        .cursor(Cursor::Pointer)
+        .press_fill(kit.c.pressed);
+    let row_el = attach_pin_a11y_action(row_el, &tile.item_id, &tile.label, true);
     bind_pin(row_el, tile, idx, is_container)
 }
 
@@ -327,7 +369,7 @@ fn pinned_preview_strip(state: &StartMenuState, look: &KylverLook) -> El {
         }
     } else if !state.pinned_tiles.is_empty() {
         strip = strip.child(
-            text("Right-click items to unpin · Tab switches columns")
+            text("Menu / Shift+F10 or Unpin to remove · Tab switches columns")
                 .font(scaled_font(look, kit.ty.small))
                 .color(kit.c.text_weak),
         );

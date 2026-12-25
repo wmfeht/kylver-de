@@ -24,6 +24,7 @@ mod context;
 mod footer;
 mod header;
 mod lists;
+mod pin_action;
 mod pinned;
 mod tree;
 
@@ -34,6 +35,7 @@ pub(crate) use footer::{FOOTER_LOCK_ICON, FooterButtonStyle, footer_button_style
 use footer::{component_footer_bar, footer_bar};
 use header::header_bar;
 use lists::Lists;
+use pin_action::{PinActionButton, attach_pin_a11y_action, inline_pin_button};
 use pinned::pinned_column;
 use tree::menu_column;
 

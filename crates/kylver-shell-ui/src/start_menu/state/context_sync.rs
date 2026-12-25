@@ -170,6 +170,13 @@ impl StartMenuState {
         let next = launcher_from_snapshot(snap);
         if self.launcher != next {
             changes.dismiss_menu |= self.context_target_shifted(&next);
+            if self
+                .last_removed_pin
+                .as_ref()
+                .is_some_and(|undo| next.pins.is_pinned(&undo.removed.id))
+            {
+                self.clear_status_hint();
+            }
             self.launcher = next;
             changes.redraw = true;
         }

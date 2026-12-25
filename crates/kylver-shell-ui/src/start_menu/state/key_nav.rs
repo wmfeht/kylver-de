@@ -41,9 +41,7 @@ impl StartMenuState {
         }
         match chord(ev) {
             Chord::PlainOrShift => self.handle_navigation_key(ev, tx),
-            Chord::Ctrl => {
-                self.handle_pin_shortcut(&ev.key, tx) || self.handle_ctrl_key(&ev.key, tx)
-            }
+            Chord::Ctrl => self.handle_pin_shortcut(&ev.key, tx) || self.handle_ctrl_key(ev, tx),
             Chord::Alt => self.handle_alt_key(&ev.key, tx),
             Chord::Other => false,
         }
@@ -85,10 +83,19 @@ impl StartMenuState {
                     self.confirm_enter(ev.mods.shift, tx);
                 }
             }
+            Key::ContextMenu => return self.handle_context_menu_key(tx),
+            Key::Function(10) if ev.mods.shift => return self.handle_context_menu_key(tx),
             _ if self.query.text.is_empty() => return self.handle_empty_query_key(&ev.key, tx),
             _ => return false,
         }
         true
+    }
+
+    fn handle_context_menu_key(&mut self, tx: &mut Tx) -> bool {
+        if tx.key_repeat() {
+            return true;
+        }
+        self.toggle_context_menu_for_selection(tx)
     }
 
     fn confirm_enter(&mut self, shift: bool, tx: &mut Tx) {
