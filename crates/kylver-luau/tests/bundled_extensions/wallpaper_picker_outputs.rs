@@ -42,34 +42,174 @@ fn collect_keys<'a>(node: &'a ViewNode, out: &mut Vec<&'a str>) {
     }
 }
 
-fn open_per_monitor_picker(
-    outputs_info: Option<Value>,
-    fail_outputs: bool,
-    monitor_name: &str,
-) -> (Arc<RealisticMockHostBridge>, ExtensionManager, ModalCtx) {
-    let bridge = Arc::new(RealisticMockHostBridge::default());
-    {
-        let mut s = bridge.lock_state();
-        s.wallpapers = Some(vec![
-            sample_wp(WP_A, "A", true),
-            sample_wp(WP_B, "B", false),
-        ]);
-        s.wallpaper_mode = Some("per-monitor".to_owned());
-        s.wallpaper_outputs_info = outputs_info;
-        s.fail_wallpaper_outputs = fail_outputs;
+struct PickerExpectation<'a> {
+    required: &'a [&'a str],
+    forbidden: &'a [&'a str],
+    active_wp: &'a str,
+    inactive_wp: &'a str,
+}
+
+struct ReconcileTarget {
+    next_outputs: Value,
+    expected_pill: &'static str,
+    forbidden_pill: &'static str,
+    active_wp: &'static str,
+    inactive_wp: &'static str,
+}
+
+struct PickerHarness {
+    bridge: Arc<RealisticMockHostBridge>,
+    mgr: ExtensionManager,
+    ctx: ModalCtx,
+}
+
+impl PickerHarness {
+    fn open(outputs_info: Option<Value>, fail_outputs: bool, monitor_name: &str) -> Self {
+        let bridge = Arc::new(RealisticMockHostBridge::default());
+        {
+            let mut s = bridge.lock_state();
+            s.wallpapers = Some(vec![
+                sample_wp(WP_A, "A", true),
+                sample_wp(WP_B, "B", false),
+            ]);
+            s.wallpaper_mode = Some("per-monitor".to_owned());
+            s.wallpaper_outputs_info = outputs_info;
+            s.fail_wallpaper_outputs = fail_outputs;
+        }
+        let mut mgr = bundled_manager(bridge.clone());
+        assert!(mgr.discover_and_load().is_empty());
+        let ctx = ModalCtx {
+            monitor_name: monitor_name.to_owned(),
+            corner_radius: 8.0,
+            ..default_test_modal_ctx()
+        };
+        let open = mgr
+            .on_modal_open(MODAL_ID, json!({}), &ctx)
+            .expect("open picker");
+        assert!(!open.cancel);
+        Self { bridge, mgr, ctx }
     }
-    let mut mgr = bundled_manager(bridge.clone());
-    assert!(mgr.discover_and_load().is_empty());
-    let modal_ctx = ModalCtx {
-        monitor_name: monitor_name.to_owned(),
-        corner_radius: 8.0,
-        ..default_test_modal_ctx()
-    };
-    let open = mgr
-        .on_modal_open(MODAL_ID, json!({}), &modal_ctx)
-        .expect("open picker");
-    assert!(!open.cancel);
-    (bridge, mgr, modal_ctx)
+
+    fn render_keys(&mut self) -> Vec<String> {
+        let tree = self
+            .mgr
+            .render_modal(MODAL_ID, &self.ctx)
+            .expect("render picker");
+        let mut keys = Vec::new();
+        collect_keys(&tree, &mut keys);
+        keys.into_iter().map(str::to_owned).collect()
+    }
+
+    fn render_texts(&mut self) -> Vec<String> {
+        let tree = self
+            .mgr
+            .render_modal(MODAL_ID, &self.ctx)
+            .expect("render picker");
+        texts_in(&tree).into_iter().map(str::to_owned).collect()
+    }
+
+    fn check_view(&mut self, exp: PickerExpectation<'_>) {
+        let keys = self.render_keys();
+        let active = format!("wp-active-badge:{}", exp.active_wp);
+        let inactive = format!("wp-active-badge:{}", exp.inactive_wp);
+        let missing: Vec<_> = exp
+            .required
+            .iter()
+            .copied()
+            .chain(std::iter::once(active.as_str()))
+            .filter(|k| !keys.iter().any(|got| got == k))
+            .collect();
+        let present: Vec<_> = exp
+            .forbidden
+            .iter()
+            .copied()
+            .chain(std::iter::once(inactive.as_str()))
+            .filter(|k| keys.iter().any(|got| got == k))
+            .collect();
+        assert!(
+            missing.is_empty() && present.is_empty(),
+            "missing={missing:?}, unexpected={present:?}, keys={keys:?}"
+        );
+    }
+
+    fn check_keys(&mut self, required: &[&str], forbidden: &[&str]) {
+        let keys = self.render_keys();
+        let missing: Vec<_> = required
+            .iter()
+            .copied()
+            .filter(|k| !keys.iter().any(|got| got == k))
+            .collect();
+        let present: Vec<_> = forbidden
+            .iter()
+            .copied()
+            .filter(|k| keys.iter().any(|got| got == k))
+            .collect();
+        assert!(
+            missing.is_empty() && present.is_empty(),
+            "missing={missing:?}, unexpected={present:?}, keys={keys:?}"
+        );
+    }
+
+    fn apply_and_check(&mut self, shift: bool, expected_target: &str, excluded: Option<&str>) {
+        assert!(
+            self.mgr
+                .on_modal_key(MODAL_ID, json!({ "key": "Enter", "shift": shift }))
+        );
+        let state = self.bridge.lock_state();
+        assert!(
+            state
+                .service_calls
+                .iter()
+                .any(|(ext, dom, method, params)| {
+                    let encoded = params.to_string();
+                    ext == MODAL_ID
+                        && *dom == ServiceDomain::Theme
+                        && method == "set_background"
+                        && encoded.contains(expected_target)
+                        && excluded.is_none_or(|f| !encoded.contains(f))
+                }),
+            "expected apply on {expected_target}, got {:?}",
+            state.service_calls
+        );
+    }
+
+    fn check_reconcile(
+        &mut self,
+        target: ReconcileTarget,
+        trigger: impl FnOnce(&mut ExtensionManager),
+    ) {
+        self.bridge.lock_state().wallpaper_outputs_info = Some(target.next_outputs);
+        trigger(&mut self.mgr);
+        self.check_view(PickerExpectation {
+            required: &[target.expected_pill],
+            forbidden: &[target.forbidden_pill],
+            active_wp: target.active_wp,
+            inactive_wp: target.inactive_wp,
+        });
+        let expected_name = target
+            .expected_pill
+            .strip_prefix("wp-target:")
+            .unwrap_or(target.expected_pill);
+        let excluded_name = target
+            .forbidden_pill
+            .strip_prefix("wp-target:")
+            .unwrap_or(target.forbidden_pill);
+        self.apply_and_check(true, expected_name, Some(excluded_name));
+    }
+}
+
+fn dual_outputs_payload(mode: &str) -> Value {
+    json!({
+        "available": true,
+        "mode": mode,
+        "default_wallpaper": WP_A,
+        "span_wallpaper": WP_B,
+        "outputs": [
+            { "name": "DP-1", "wallpaper": WP_A, "source": "fallback" },
+            { "name": "eDP-1", "wallpaper": WP_B, "source": "override" }
+        ],
+        "mirrored": {}
+    })
 }
 
 #[test]
@@ -87,44 +227,38 @@ fn wallpaper_picker_manifest_omits_compositor_capability() {
 
 #[test]
 fn per_monitor_selector_refreshes_checkmark_for_dp1_edp1_and_all() {
-    let outputs_info = json!({
-        "available": true,
-        "mode": "per-monitor",
-        "default_wallpaper": WP_A,
-        "span_wallpaper": WP_A,
-        "outputs": [
-            { "name": "DP-1", "wallpaper": WP_A, "source": "fallback" },
-            { "name": "eDP-1", "wallpaper": WP_B, "source": "override" }
+    let mut h = PickerHarness::open(Some(dual_outputs_payload("per-monitor")), false, "DP-1");
+    h.check_view(PickerExpectation {
+        required: &[
+            "wp-output-selector",
+            "wp-target:all",
+            "wp-target:DP-1",
+            "wp-target:eDP-1",
         ],
-        "mirrored": {}
+        forbidden: &[],
+        active_wp: WP_A,
+        inactive_wp: WP_B,
     });
-    let (_bridge, mut mgr, ctx) = open_per_monitor_picker(Some(outputs_info), false, "DP-1");
 
-    let tree_dp1 = mgr.render_modal(MODAL_ID, &ctx).expect("render DP-1");
-    let mut keys = Vec::new();
-    collect_keys(&tree_dp1, &mut keys);
-    assert!(keys.contains(&"wp-output-selector"), "{keys:?}");
-    assert!(keys.contains(&"wp-target:all"), "{keys:?}");
-    assert!(keys.contains(&"wp-target:DP-1"), "{keys:?}");
-    assert!(keys.contains(&"wp-target:eDP-1"), "{keys:?}");
-    assert!(keys.contains(&"wp-active-badge:/tmp/wp/a.png"), "{keys:?}");
-    assert!(!keys.contains(&"wp-active-badge:/tmp/wp/b.png"), "{keys:?}");
-
-    mgr.on_action(MODAL_ID, "set_target_output", json!({ "output": "eDP-1" }))
+    h.mgr
+        .on_action(MODAL_ID, "set_target_output", json!({ "output": "eDP-1" }))
         .expect("switch to eDP-1");
-    let tree_edp1 = mgr.render_modal(MODAL_ID, &ctx).expect("render eDP-1");
-    let mut keys = Vec::new();
-    collect_keys(&tree_edp1, &mut keys);
-    assert!(keys.contains(&"wp-active-badge:/tmp/wp/b.png"), "{keys:?}");
-    assert!(!keys.contains(&"wp-active-badge:/tmp/wp/a.png"), "{keys:?}");
+    h.check_view(PickerExpectation {
+        required: &[],
+        forbidden: &[],
+        active_wp: WP_B,
+        inactive_wp: WP_A,
+    });
 
-    mgr.on_action(MODAL_ID, "set_target_output", json!({ "output": "all" }))
+    h.mgr
+        .on_action(MODAL_ID, "set_target_output", json!({ "output": "all" }))
         .expect("switch to all");
-    let tree_all = mgr.render_modal(MODAL_ID, &ctx).expect("render All");
-    let mut keys = Vec::new();
-    collect_keys(&tree_all, &mut keys);
-    assert!(keys.contains(&"wp-active-badge:/tmp/wp/a.png"), "{keys:?}");
-    assert!(!keys.contains(&"wp-active-badge:/tmp/wp/b.png"), "{keys:?}");
+    h.check_view(PickerExpectation {
+        required: &[],
+        forbidden: &[],
+        active_wp: WP_A,
+        inactive_wp: WP_B,
+    });
 }
 
 #[test]
@@ -139,64 +273,35 @@ fn per_monitor_shows_single_independent_target_and_resolves_mirrored_monitor() {
         ],
         "mirrored": { "HDMI-A-1": "DP-1" }
     });
-    let (bridge, mut mgr, ctx) = open_per_monitor_picker(Some(outputs_info), false, "HDMI-A-1");
-
-    let tree = mgr.render_modal(MODAL_ID, &ctx).expect("render");
-    let mut keys = Vec::new();
-    collect_keys(&tree, &mut keys);
-    assert!(keys.contains(&"wp-output-selector"), "{keys:?}");
-    assert!(keys.contains(&"wp-target:all"), "{keys:?}");
-    assert!(keys.contains(&"wp-target:DP-1"), "{keys:?}");
-    assert!(!keys.contains(&"wp-target:HDMI-A-1"), "{keys:?}");
-    assert!(keys.contains(&"wp-active-badge:/tmp/wp/b.png"), "{keys:?}");
-
-    assert!(mgr.on_modal_key(MODAL_ID, json!({ "key": "Enter" })));
-    let state = bridge.lock_state();
-    assert!(
-        state
-            .service_calls
-            .iter()
-            .any(|(ext, dom, method, params)| {
-                ext == MODAL_ID
-                    && *dom == ServiceDomain::Theme
-                    && method == "set_background"
-                    && params.to_string().contains("DP-1")
-                    && !params.to_string().contains("HDMI-A-1")
-            }),
-        "expected apply on mirror source DP-1, got {:?}",
-        state.service_calls
-    );
+    let mut h = PickerHarness::open(Some(outputs_info), false, "HDMI-A-1");
+    h.check_view(PickerExpectation {
+        required: &["wp-output-selector", "wp-target:all", "wp-target:DP-1"],
+        forbidden: &["wp-target:HDMI-A-1"],
+        active_wp: WP_B,
+        inactive_wp: WP_A,
+    });
+    h.apply_and_check(false, "DP-1", Some("HDMI-A-1"));
 }
 
 #[test]
 fn per_monitor_explains_unavailable_outputs_and_no_independent_displays() {
-    let (_bridge, mut mgr, ctx) = open_per_monitor_picker(None, true, "");
-    let tree = mgr.render_modal(MODAL_ID, &ctx).expect("render error");
-    let mut keys = Vec::new();
-    collect_keys(&tree, &mut keys);
-    assert!(keys.contains(&"wp-output-unavailable"), "{keys:?}");
-    let texts = texts_in(&tree);
+    let mut h = PickerHarness::open(None, true, "");
+    h.check_keys(&["wp-output-unavailable"], &[]);
+    let texts = h.render_texts();
     assert!(
         texts.iter().any(|t| t.contains("Output list unavailable")),
         "{texts:?}"
     );
 
-    let (_bridge, mut mgr_fb, ctx_fb) = open_per_monitor_picker(None, true, "DP-2");
-    let tree_fb = mgr_fb.render_modal(MODAL_ID, &ctx_fb).expect("render fb");
-    let mut keys = Vec::new();
-    collect_keys(&tree_fb, &mut keys);
-    assert!(keys.contains(&"wp-target:all"), "{keys:?}");
-    assert!(keys.contains(&"wp-target:DP-2"), "{keys:?}");
-    assert!(keys.contains(&"wp-output-unavailable"), "{keys:?}");
-    mgr_fb
+    let mut fb = PickerHarness::open(None, true, "DP-2");
+    fb.check_keys(
+        &["wp-target:all", "wp-target:DP-2", "wp-output-unavailable"],
+        &[],
+    );
+    fb.mgr
         .on_action(MODAL_ID, "set_target_output", json!({ "output": "all" }))
         .expect("switch to all while unavailable");
-    let tree_after = mgr_fb
-        .render_modal(MODAL_ID, &ctx_fb)
-        .expect("render after all");
-    let mut keys = Vec::new();
-    collect_keys(&tree_after, &mut keys);
-    assert!(keys.contains(&"wp-target:DP-2"), "{keys:?}");
+    fb.check_keys(&["wp-target:DP-2"], &[]);
 
     let empty_avail = json!({
         "available": true,
@@ -206,14 +311,91 @@ fn per_monitor_explains_unavailable_outputs_and_no_independent_displays() {
         "outputs": [],
         "mirrored": {}
     });
-    let (_bridge, mut mgr_empty, ctx_empty) =
-        open_per_monitor_picker(Some(empty_avail), false, "DP-1");
-    let tree_empty = mgr_empty
-        .render_modal(MODAL_ID, &ctx_empty)
-        .expect("render empty");
-    let texts = texts_in(&tree_empty);
+    let mut empty = PickerHarness::open(Some(empty_avail), false, "DP-1");
+    let empty_texts = empty.render_texts();
     assert!(
-        texts.iter().any(|t| t.contains("No independent displays")),
-        "{texts:?}"
+        empty_texts
+            .iter()
+            .any(|t| t.contains("No independent displays")),
+        "{empty_texts:?}"
     );
+}
+
+fn single_output_payload(name: &str, wallpaper: &str, source: &str, mirrored: Value) -> Value {
+    json!({
+        "available": true,
+        "mode": "per-monitor",
+        "default_wallpaper": wallpaper,
+        "span_wallpaper": wallpaper,
+        "outputs": [{ "name": name, "wallpaper": wallpaper, "source": source }],
+        "mirrored": mirrored
+    })
+}
+
+#[test]
+fn reconciles_target_when_selected_output_becomes_mirrored_or_removed() {
+    let mut mirrored =
+        PickerHarness::open(Some(dual_outputs_payload("per-monitor")), false, "eDP-1");
+    mirrored.check_reconcile(
+        ReconcileTarget {
+            next_outputs: single_output_payload(
+                "DP-1",
+                WP_A,
+                "fallback",
+                json!({ "eDP-1": "DP-1" }),
+            ),
+            expected_pill: "wp-target:DP-1",
+            forbidden_pill: "wp-target:eDP-1",
+            active_wp: WP_A,
+            inactive_wp: WP_B,
+        },
+        |mgr| {
+            let _ = mgr.deliver_event("background.changed", json!({}));
+        },
+    );
+
+    let mut removed =
+        PickerHarness::open(Some(dual_outputs_payload("per-monitor")), false, "eDP-1");
+    removed.check_reconcile(
+        ReconcileTarget {
+            next_outputs: single_output_payload("HDMI-A-1", WP_B, "override", json!({})),
+            expected_pill: "wp-target:HDMI-A-1",
+            forbidden_pill: "wp-target:eDP-1",
+            active_wp: WP_B,
+            inactive_wp: WP_A,
+        },
+        |mgr| {
+            mgr.on_action(MODAL_ID, "set_mode", json!({ "mode": "per-monitor" }))
+                .expect("set_mode reconciles");
+        },
+    );
+}
+
+#[test]
+fn reconciles_target_when_outputs_become_available_and_updates_external_mode() {
+    let mut h = PickerHarness::open(None, true, "");
+    h.check_keys(&["wp-output-unavailable"], &[]);
+
+    h.bridge.lock_state().fail_wallpaper_outputs = false;
+    h.check_reconcile(
+        ReconcileTarget {
+            next_outputs: dual_outputs_payload("per-monitor"),
+            expected_pill: "wp-target:DP-1",
+            forbidden_pill: "wp-output-unavailable",
+            active_wp: WP_A,
+            inactive_wp: WP_B,
+        },
+        |mgr| {
+            let _ = mgr.deliver_event("theme.changed", json!({}));
+        },
+    );
+
+    h.bridge.lock_state().wallpaper_outputs_info = Some(dual_outputs_payload("span"));
+    let _ = h.mgr.deliver_event("background.changed", json!({}));
+    h.check_view(PickerExpectation {
+        required: &[],
+        forbidden: &["wp-output-selector"],
+        active_wp: WP_B,
+        inactive_wp: WP_A,
+    });
 }

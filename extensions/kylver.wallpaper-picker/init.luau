@@ -186,9 +186,13 @@ local function step_selection(state: WallpaperPickerState, delta: number)
 	end
 end
 
+local function is_valid_mode(raw: any): boolean
+	return raw == "same" or raw == "per-monitor" or raw == "span"
+end
+
 local function fetch_wallpaper_mode(): string
 	local ok, result = pcall(shell.theme.wallpaper_mode)
-	if ok and (result == "same" or result == "per-monitor" or result == "span") then
+	if ok and type(result) == "string" and is_valid_mode(result) then
 		return result
 	end
 	return "same"
@@ -252,8 +256,33 @@ local function optional_non_empty_string(raw: any): string?
 	return nil
 end
 
+local function has_output(outputs: { WallpaperOutputTarget }, name: string): boolean
+	for _, out in ipairs(outputs) do
+		if out.name == name then
+			return true
+		end
+	end
+	return false
+end
+
+local function resolve_mirror_source(mirrored: { [string]: string }, name: string): string
+	local current = name
+	local seen: { [string]: boolean } = {}
+	while not seen[current] do
+		seen[current] = true
+		local parent = mirrored[current]
+		if type(parent) == "string" and parent ~= "" then
+			current = parent
+		else
+			break
+		end
+	end
+	return current
+end
+
 local function fetch_wallpaper_outputs(): {
 	available: boolean,
+	mode: string?,
 	outputs: { WallpaperOutputTarget },
 	mirrored: { [string]: string },
 	default_wallpaper: string?,
@@ -263,6 +292,7 @@ local function fetch_wallpaper_outputs(): {
 	if not ok or type(result) ~= "table" then
 		return {
 			available = false,
+			mode = nil,
 			outputs = {},
 			mirrored = {},
 			default_wallpaper = nil,
@@ -293,8 +323,12 @@ local function fetch_wallpaper_outputs(): {
 			end
 		end
 	end
+	local mode: string? = if type(result.mode) == "string" and is_valid_mode(result.mode)
+		then result.mode
+		else nil
 	return {
 		available = result.available == true,
+		mode = mode,
 		outputs = outputs,
 		mirrored = mirrored,
 		default_wallpaper = optional_non_empty_string(result.default_wallpaper),
@@ -302,31 +336,35 @@ local function fetch_wallpaper_outputs(): {
 	}
 end
 
-local function apply_wallpaper_outputs(state: WallpaperPickerState)
+local function reconcile_target_output(state: WallpaperPickerState)
+	if not state.outputs_available then
+		return
+	end
+	state.fallback_output = nil
+	if state.target_output == "all" then
+		return
+	end
+	if type(state.target_output) == "string" and state.target_output ~= "" then
+		local resolved = resolve_mirror_source(state.mirrored_outputs, state.target_output)
+		if has_output(state.outputs, resolved) then
+			state.target_output = resolved
+			return
+		end
+	end
+	state.target_output = if #state.outputs > 0 then state.outputs[1].name else nil
+end
+
+local function apply_wallpaper_outputs(state: WallpaperPickerState, sync_mode: boolean?)
 	local info = fetch_wallpaper_outputs()
 	state.outputs = info.outputs
 	state.outputs_available = info.available
 	state.mirrored_outputs = info.mirrored
 	state.default_wallpaper = info.default_wallpaper
 	state.span_wallpaper = info.span_wallpaper
-	if info.available then
-		state.fallback_output = nil
+	if sync_mode and info.mode ~= nil then
+		state.mode = info.mode
 	end
-end
-
-local function resolve_mirror_source(mirrored: { [string]: string }, name: string): string
-	local current = name
-	local seen: { [string]: boolean } = {}
-	while not seen[current] do
-		seen[current] = true
-		local parent = mirrored[current]
-		if type(parent) == "string" and parent ~= "" then
-			current = parent
-		else
-			break
-		end
-	end
-	return current
+	reconcile_target_output(state)
 end
 
 local function resolve_initial_target(
@@ -337,10 +375,8 @@ local function resolve_initial_target(
 ): (string?, string?)
 	if type(opened_monitor) == "string" and opened_monitor ~= "" then
 		local resolved = resolve_mirror_source(mirrored, opened_monitor)
-		for _, out in ipairs(outputs) do
-			if out.name == resolved then
-				return resolved, nil
-			end
+		if has_output(outputs, resolved) then
+			return resolved, nil
 		end
 		if outputs_available then
 			if #outputs > 0 then
@@ -555,10 +591,10 @@ function M.on_action(state: WallpaperPickerState, action_id: string, payload: an
 			return
 		end
 		local next_mode = payload.mode
-		if next_mode == "same" or next_mode == "per-monitor" or next_mode == "span" then
+		if is_valid_mode(next_mode) then
 			state.mode = next_mode
 			pcall(shell.theme.set_wallpaper_mode, next_mode)
-			apply_wallpaper_outputs(state)
+			apply_wallpaper_outputs(state, false)
 		end
 	elseif action_id == "set_target_output" then
 		if type(payload) == "table" and type(payload.output) == "string" and payload.output ~= "" then
@@ -641,7 +677,7 @@ function M.on_event(state: WallpaperPickerState, topic: string, payload: any)
 	if topic == "background.changed" or topic == "theme.changed" then
 		local cur = current_entry(state)
 		state.wallpapers = fetch_wallpapers(state.query_opts)
-		apply_wallpaper_outputs(state)
+		apply_wallpaper_outputs(state, true)
 		local kept = find_index_by_path(state.wallpapers, if cur then cur.path else nil)
 		if kept ~= nil then
 			state.selected = kept
