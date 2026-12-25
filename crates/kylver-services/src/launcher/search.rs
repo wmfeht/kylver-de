@@ -1089,8 +1089,8 @@ mod tests {
                 vec![
                     "Firefox",
                     "Files",
+                    "Recent Files",
                     "config.toml",
-                    "Recent",
                     "Settings",
                     "Foot Terminal"
                 ],

@@ -31,12 +31,12 @@ fn check_frame<S>(rt: &CpuPanelRuntime<S>, height: f32, scale: f32) {
 }
 
 fn check_footer<S>(rt: &CpuPanelRuntime<S>, footer: f32, footer_h: f32, scale: f32) {
-    let [_, hint, _, hint_h] = presented(rt, "startmenu-footer-hint");
+    let [hint_x, hint, hint_w, hint_h] = presented(rt, "startmenu-footer-hint");
     assert!(hint >= footer && hint_h > 0.0 && hint + hint_h <= footer + footer_h);
     let footer_mid = footer + footer_h * 0.5;
     let check_button = |key: &str| {
         let [x, y, w, h] = presented(rt, key);
-        assert_eq!([w, h], [28.0, 28.0], "{key}");
+        assert!(w >= 28.0 && h >= 28.0, "{key} size [{w}, {h}]");
         assert!(y >= footer && y + h <= footer + footer_h, "{key}");
         let mid = y + h * 0.5;
         assert!(
@@ -55,9 +55,11 @@ fn check_footer<S>(rt: &CpuPanelRuntime<S>, footer: f32, footer_h: f32, scale: f
             "{key} icon center {icon_mid} not aligned with footer center {footer_mid}"
         );
     };
-    check_button(SETTINGS_BUTTON_KEY);
-    for i in 0..FOOTER_POWER_ACTIONS.len() {
-        check_button(&format!("startmenu-power-{i}"));
+    check_button(LOCK_BUTTON_KEY);
+    let actions = presented(rt, "startmenu-footer-actions");
+    assert!(hint_x + hint_w <= actions[0] + 1.0);
+    if let Some((desc, _)) = rt.runtime().presented("startmenu-footer-description") {
+        assert!(desc[0] + desc[2] <= actions[0] + 1.0);
     }
 }
 

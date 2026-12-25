@@ -167,18 +167,45 @@ fn panel_background_click_absorbs_without_dismissing_and_preserves_child_clicks(
         "duplicate footer reload-theme button must not be rendered"
     );
 
-    menu.click("startmenu-all-apps-btn", FRAME);
+    assert!(
+        menu.panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-all-apps-btn")
+            .is_none(),
+        "duplicate All apps button must not be rendered"
+    );
+    assert!(
+        menu.panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-settings-btn")
+            .is_none(),
+        "duplicate footer Settings button must not be rendered"
+    );
+
+    menu.click(&tree_row_key("apps"), FRAME);
     assert!(matches!(
         &menu.state().mode,
         ViewMode::Browse { route, .. } if route == "apps"
     ));
 
-    menu.click(SETTINGS_BUTTON_KEY, FRAME);
+    menu.click(LOCK_BUTTON_KEY, FRAME);
     assert_eq!(
         menu.actions(),
-        vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
+        vec![
+            ShellAction::HideLauncher,
+            ShellAction::RequestSessionAction {
+                action: SessionPowerAction::Lock,
+                skip_confirm: true,
+            },
+        ]
     );
 
+    assert_component_panel_clicks();
+}
+
+fn assert_component_panel_clicks() {
     // Also verify component_view absorbs interior clicks and dismisses on scrim clicks.
     let hub = ServiceHub::offline();
     let snap = Arc::new(hub.snapshot());

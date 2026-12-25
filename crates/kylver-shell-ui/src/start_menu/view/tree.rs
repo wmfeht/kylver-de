@@ -3,16 +3,17 @@
 use kylver_kit::icons::{self, IconName};
 use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::bounded_scroll_with_bar;
-use kylver_services::launcher::{AppBadge, LauncherActionKind, RecentFile};
-use rune::{Cursor, El, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer, text};
+use kylver_services::launcher::{LauncherActionKind, RecentFile};
+use rune::{Cursor, El, PointerEvent, PointerPress, TextStyle, Tx, col, el, row, spacer, text};
 
 use super::{
-    RenderMode, app_icon_tile, apply_row_selection, badge_pill, content_viewport,
-    control_surface_fill, radius_px, recent_file_icon, scaled_font, short_badge_label,
+    ItemIconQuery, RenderMode, app_icon_tile, apply_row_selection, badge_pill, content_viewport,
+    radius_px, recent_file_icon, resolve_menu_item_icon, scaled_font, short_badge_label,
     startmenu_bar_look, theme_palette_swatch_el,
 };
 use crate::start_menu::state::{
-    ContextMenuOrigin, MENU_VIEWPORT_KEY, StartMenuState, TreeRow, TreeRowKind, tree_row_key,
+    ContextMenuOrigin, MENU_VIEWPORT_KEY, RECENT_FOLDER_ID, StartMenuState, TreeRow, TreeRowKind,
+    tree_row_key,
 };
 
 const OMACAST_MENU_COL_WIDTH: f32 = 391.0;
@@ -43,7 +44,7 @@ pub(super) fn menu_column(
     let col_header = if mode == RenderMode::Interactive && state.is_in_subfolder() {
         folder_header(state, look)
     } else {
-        menu_header(look, mode)
+        menu_header(look)
     };
     column
         .w(OMACAST_MENU_COL_WIDTH)
@@ -104,47 +105,31 @@ fn folder_header(state: &StartMenuState, look: &KylverLook) -> El {
         )
 }
 
-pub(super) fn all_apps_button(look: &KylverLook, mode: RenderMode) -> El {
+fn menu_header(look: &KylverLook) -> El {
     let kit = &look.kit;
-    let all_apps_btn = row()
-        .key("startmenu-all-apps-btn")
-        .role("button")
-        .label("All apps")
-        .px(10.0)
-        .py(4.0)
-        .gap(4.0)
-        .items_center()
-        .radius(radius_px(look, 4.0))
-        .fill(control_surface_fill(look))
-        .border(1.0, kit.c.border_base);
-    let all_apps_btn = match mode {
-        RenderMode::Interactive => all_apps_btn
-            .hover(kit.c.hover)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.open_all_apps(Some(tx))),
-        RenderMode::Component => all_apps_btn,
-    };
-    all_apps_btn
-        .child(
-            text("All apps")
-                .font(scaled_font(look, kit.ty.small_medium))
-                .color(kit.c.text_base),
-        )
-        .child(look.icon_el(IconName::ChevronRight, 12.0, kit.c.icon_muted))
+    super::column_header(look).px(16.0).child(
+        text("BROWSE")
+            .key("startmenu-menu-heading")
+            .font(scaled_font(look, look.ty.heading))
+            .color(kit.c.text_weak),
+    )
 }
 
-fn menu_header(look: &KylverLook, mode: RenderMode) -> El {
-    let kit = &look.kit;
-    super::column_header(look)
-        .px(16.0)
-        .child(
-            text("KYLVER")
-                .key("startmenu-menu-heading")
-                .font(scaled_font(look, look.ty.heading))
-                .color(kit.c.text_weak),
-        )
-        .child(spacer())
-        .child(all_apps_button(look, mode))
+fn root_group(item_id: &str) -> Option<u8> {
+    match item_id {
+        "apps" | "windows" | RECENT_FOLDER_ID | "recent" => Some(0),
+        "appearance" | "utilities" | "settings" => Some(1),
+        "session" => Some(2),
+        _ => None,
+    }
+}
+
+fn group_divider(look: &KylverLook) -> El {
+    el().w_full()
+        .px(10.0)
+        .py(4.0)
+        .a11y_hidden()
+        .child(el().w_full().h(1.0).fill(look.border_subtle))
 }
 
 fn menu_rows(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
@@ -165,7 +150,18 @@ fn menu_rows(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El 
             ),
         );
     } else {
+        let in_root = !state.is_in_subfolder();
+        let mut prev_group = None;
         for (idx, item) in state.tree_rows.iter().enumerate() {
+            if in_root {
+                let curr_group = root_group(&item.item_id);
+                if let (Some(prev), Some(curr)) = (prev_group, curr_group)
+                    && prev != curr
+                {
+                    list_col = list_col.child(group_divider(look));
+                }
+                prev_group = curr_group.or(prev_group);
+            }
             let selected = state.is_tree_row_selected(idx);
 
             let visual = tree_row_visual(item, selected, state.recent_expanded, look);
@@ -181,7 +177,7 @@ fn menu_rows(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El 
 fn menu_viewport(state: &StartMenuState, look: &KylverLook, list_col: El) -> El {
     let viewport = content_viewport(MENU_VIEWPORT_KEY, list_col)
         .role("listbox")
-        .label("Kylver menu")
+        .label("Browse menu")
         .on_scroll_offset(state.menu_bar.watch())
         .preserve_focus_on_press(true);
 
@@ -312,21 +308,22 @@ fn recent_file(row_el: El, file: &RecentFile, selected: bool, look: &KylverLook)
 
 fn menu_item(row_el: El, item: &TreeRow, selected: bool, look: &KylverLook) -> El {
     let kit = &look.kit;
-    let icon_spec = icons::resolve_app_icon(
-        &item.item_id,
-        &item.app_id,
-        &item.label,
-        item.is_folder,
-        item.badge == AppBadge::Tui,
-        item.badge == AppBadge::WebApp,
-    );
+    let icon = resolve_menu_item_icon(ItemIconQuery {
+        kind: item.kind,
+        icon_id: &item.icon,
+        item_id: &item.item_id,
+        app_id: &item.app_id,
+        label: &item.label,
+        is_container: item.is_folder,
+        badge: item.badge,
+    });
 
     if !item.is_folder {
-        let icon_tile = app_icon_tile(look, icon_spec, &item.label, selected || item.active_theme);
+        let icon_tile = app_icon_tile(look, icon, &item.label, selected || item.active_theme);
         return app_row(row_el.child(icon_tile), item, selected, look);
     }
-    let folder_icon = if item.parent_id == "root" {
-        icons::render_icon(icon_spec.art, 16.0, kit.c.icon_accent)
+    let folder_icon = if item.parent_id == "root" || icon.explicit {
+        icons::render_icon(icon.spec.art, 16.0, kit.c.icon_accent)
     } else {
         look.icon_el(IconName::Folder, 15.0, kit.c.icon_accent)
     };

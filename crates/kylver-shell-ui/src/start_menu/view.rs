@@ -8,7 +8,7 @@ use kylver_kit::look::{KylverLook, ShellBorderSpec};
 use kylver_kit::panel_ui::scale_text_style;
 use kylver_kit::scrollbar::ScrollBarLook;
 use kylver_services::ThemePaletteSummary;
-use kylver_services::launcher::AppBadge;
+use kylver_services::launcher::{AppBadge, MenuKind};
 use kylver_shell_core::{ComponentHost, ShellAction, SurfaceContext};
 use rune::{Color, Cx, El, HelpLook, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::{TableStyle, TooltipAppearance, TooltipStyle, root};
@@ -30,9 +30,7 @@ mod tree;
 use compact::compact_home_body;
 use context::attach_context_menu;
 #[cfg(test)]
-pub(crate) use footer::{
-    FOOTER_SETTINGS_ICON, FooterButtonStyle, footer_button_style, footer_power_icon,
-};
+pub(crate) use footer::{FOOTER_LOCK_ICON, FooterButtonStyle, footer_button_style};
 use footer::{component_footer_bar, footer_bar};
 use header::header_bar;
 use lists::Lists;
@@ -335,7 +333,7 @@ fn home_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El 
         .child(pinned_column(state, look, mode, false))
 }
 
-// Reserve the same line for both columns, independent of the All apps button's padding.
+// Keep both column headers aligned to the same baseline height.
 fn column_header(look: &KylverLook) -> El {
     row()
         .w_full()
@@ -403,9 +401,79 @@ fn theme_palette_swatch_el(
         .children(dots)
 }
 
-fn app_icon_tile(look: &KylverLook, spec: AppIconSpec, label: &str, selected: bool) -> El {
+struct ItemIconQuery<'a> {
+    kind: MenuKind,
+    icon_id: &'a str,
+    item_id: &'a str,
+    app_id: &'a str,
+    label: &'a str,
+    is_container: bool,
+    badge: AppBadge,
+}
+
+#[derive(Clone, Copy)]
+struct MenuItemIcon {
+    spec: AppIconSpec,
+    explicit: bool,
+}
+
+fn resolve_menu_item_icon(query: ItemIconQuery<'_>) -> MenuItemIcon {
+    if query.kind != MenuKind::App
+        && let Some(explicit) = IconName::from_id(query.icon_id)
+    {
+        return MenuItemIcon {
+            spec: AppIconSpec::new(explicit),
+            explicit: true,
+        };
+    }
+    let spec = icons::resolve_app_icon(
+        query.item_id,
+        query.app_id,
+        query.label,
+        query.is_container,
+        query.badge == AppBadge::Tui,
+        query.badge == AppBadge::WebApp,
+    );
+    MenuItemIcon {
+        spec,
+        explicit: false,
+    }
+}
+
+fn monogram_tile(look: &KylverLook, label: &str, selected: bool) -> El {
     let kit = &look.kit;
-    if spec.branded_tile {
+    let mut tile = row()
+        .w(26.0)
+        .h(26.0)
+        .center()
+        .radius(radius_px(look, 4.0))
+        .fill(kit.alpha(look.accent, if selected { 0.24 } else { 0.14 }))
+        .a11y_hidden()
+        .child(
+            text(monogram_for(label))
+                .font(scaled_font(
+                    look,
+                    TextStyle {
+                        size: 10.5,
+                        weight: 700.0,
+                        ..kit.ty.small_medium
+                    },
+                ))
+                .color(if selected {
+                    look.text_accent
+                } else {
+                    look.text_strong
+                }),
+        );
+    if selected {
+        tile = tile.border(1.0, kit.c.border_focus);
+    }
+    tile
+}
+
+fn app_icon_tile(look: &KylverLook, icon: MenuItemIcon, label: &str, selected: bool) -> El {
+    let kit = &look.kit;
+    if icon.spec.branded_tile {
         return row()
             .w(26.0)
             .h(26.0)
@@ -414,40 +482,14 @@ fn app_icon_tile(look: &KylverLook, spec: AppIconSpec, label: &str, selected: bo
             .fill(kit.c.text_base)
             .a11y_hidden()
             .child(icons::render_icon(
-                spec.art,
+                icon.spec.art,
                 16.0,
                 look.transparency.opaque(look.bg_base),
             ));
     }
 
-    if spec.name == IconName::AppWindow {
-        let mut tile = row()
-            .w(26.0)
-            .h(26.0)
-            .center()
-            .radius(radius_px(look, 4.0))
-            .fill(kit.alpha(look.accent, if selected { 0.24 } else { 0.14 }))
-            .a11y_hidden()
-            .child(
-                text(monogram_for(label))
-                    .font(scaled_font(
-                        look,
-                        TextStyle {
-                            size: 10.5,
-                            weight: 700.0,
-                            ..kit.ty.small_medium
-                        },
-                    ))
-                    .color(if selected {
-                        look.text_accent
-                    } else {
-                        look.text_strong
-                    }),
-            );
-        if selected {
-            tile = tile.border(1.0, kit.c.border_focus);
-        }
-        return tile;
+    if icon.spec.name == IconName::AppWindow && !icon.explicit {
+        return monogram_tile(look, label, selected);
     }
 
     let icon_color = if selected {
@@ -462,7 +504,7 @@ fn app_icon_tile(look: &KylverLook, spec: AppIconSpec, label: &str, selected: bo
         .radius(radius_px(look, 4.0))
         .fill(look.fill.tile)
         .a11y_hidden()
-        .child(icons::render_icon(spec.art, 15.0, icon_color));
+        .child(icons::render_icon(icon.spec.art, 15.0, icon_color));
     if selected {
         tile = tile.border(1.0, kit.c.border_focus);
     }

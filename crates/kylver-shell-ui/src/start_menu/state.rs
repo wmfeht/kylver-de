@@ -71,8 +71,8 @@ pub const MENU_VIEWPORT_KEY: &str = "startmenu-menu-list";
 pub const PINNED_VIEWPORT_KEY: &str = "startmenu-pinned-grid";
 /// Stable Rune element key for the Browse / Search full-width scrollable list viewport.
 pub const LIST_VIEWPORT_KEY: &str = "startmenu-list";
-/// Stable Rune element key for the footer Settings button.
-pub const SETTINGS_BUTTON_KEY: &str = "startmenu-settings-btn";
+/// Stable Rune element key for the footer Lock shortcut button.
+pub const LOCK_BUTTON_KEY: &str = "startmenu-lock-btn";
 
 /// Synthetic collapsible folder identifier for Recent Files in the Home left column.
 pub const RECENT_FOLDER_ID: &str = "__recent__";
@@ -154,6 +154,8 @@ pub struct TreeRow {
     pub kind: MenuKind,
     /// Optional runtime badge (`TUI` / `WEB`).
     pub badge: AppBadge,
+    /// Semantic icon identifier from the menu tree.
+    pub icon: String,
     /// Desktop application ID (when applicable).
     pub app_id: String,
     /// Primary display label.
@@ -185,6 +187,8 @@ pub struct PinnedTile {
     pub kind: MenuKind,
     /// Optional runtime badge (`TUI` / `WEB`).
     pub badge: AppBadge,
+    /// Semantic icon identifier from the menu tree.
+    pub icon: String,
     /// Desktop application ID.
     pub app_id: String,
     /// Submenu target ID when `kind` is a container.
@@ -270,46 +274,6 @@ pub struct ContextMenuState {
     /// Pointer press anchor used by `rune_kit::context_menu`.
     pub point: PointerPress,
 }
-
-/// Descriptor for a compact footer power/session icon button.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FooterPowerAction {
-    /// Human-readable accessibility label and tooltip.
-    pub label: &'static str,
-    /// Typed power action emitted on click.
-    pub kind: PowerActionKind,
-    /// `true` for destructive actions (e.g. Shut Down).
-    pub danger: bool,
-}
-
-/// Canonical footer power/session actions shown on the right side of the Start Menu footer.
-pub const FOOTER_POWER_ACTIONS: &[FooterPowerAction] = &[
-    FooterPowerAction {
-        label: "Lock",
-        kind: PowerActionKind::Lock,
-        danger: false,
-    },
-    FooterPowerAction {
-        label: "Suspend",
-        kind: PowerActionKind::Suspend,
-        danger: false,
-    },
-    FooterPowerAction {
-        label: "Log Out",
-        kind: PowerActionKind::Logout,
-        danger: false,
-    },
-    FooterPowerAction {
-        label: "Reboot",
-        kind: PowerActionKind::Reboot,
-        danger: false,
-    },
-    FooterPowerAction {
-        label: "Shut Down",
-        kind: PowerActionKind::Shutdown,
-        danger: true,
-    },
-];
 
 /// Converts a launcher [`PowerActionKind`] into the canonical [`SessionPowerAction`].
 #[must_use]

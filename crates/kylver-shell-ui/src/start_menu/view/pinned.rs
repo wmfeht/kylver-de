@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_kit::icons::{self, AppIconSpec, IconName};
+use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::bounded_scroll_with_bar;
-use kylver_services::launcher::{AppBadge, MenuKind};
+use kylver_services::launcher::MenuKind;
 use rune::{Cursor, El, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer, text};
 
 use super::{
-    RenderMode, app_icon_tile, apply_row_selection, content_viewport, muted_pill_fill, radius_px,
-    scaled_font, startmenu_bar_look,
+    ItemIconQuery, MenuItemIcon, RenderMode, app_icon_tile, apply_row_selection, content_viewport,
+    muted_pill_fill, radius_px, resolve_menu_item_icon, scaled_font, startmenu_bar_look,
 };
 use crate::start_menu::state::{
     ContextMenuOrigin, PIN_SHORTCUT_MODIFIER, PINNED_VIEWPORT_KEY, PinnedTile, StartMenuState,
@@ -141,21 +141,22 @@ fn pinned_viewport(state: &StartMenuState, look: &KylverLook, content: El) -> El
     .grow(1.0)
 }
 
-fn tile_content(tile: &PinnedTile, is_container: bool) -> (AppIconSpec, String) {
-    let icon_spec = icons::resolve_app_icon(
-        &tile.item_id,
-        &tile.app_id,
-        &tile.label,
+fn tile_content(tile: &PinnedTile, is_container: bool) -> (MenuItemIcon, String) {
+    let icon = resolve_menu_item_icon(ItemIconQuery {
+        kind: tile.kind,
+        icon_id: &tile.icon,
+        item_id: &tile.item_id,
+        app_id: &tile.app_id,
+        label: &tile.label,
         is_container,
-        tile.badge == AppBadge::Tui,
-        tile.badge == AppBadge::WebApp,
-    );
+        badge: tile.badge,
+    });
 
     let tooltip = match tile.shortcut {
         Some(key) => format!("{} ({})", tile.label, format_pin_shortcut(key)),
         None => tile.label.clone(),
     };
-    (icon_spec, tooltip)
+    (icon, tooltip)
 }
 
 fn pinned_list_row(
@@ -167,8 +168,8 @@ fn pinned_list_row(
     let kit = &look.kit;
     let is_container = matches!(tile.kind, MenuKind::Menu | MenuKind::Link);
 
-    let (icon_spec, tooltip) = tile_content(tile, is_container);
-    let icon_tile = app_icon_tile(look, icon_spec, &tile.label, selected);
+    let (icon, tooltip) = tile_content(tile, is_container);
+    let icon_tile = app_icon_tile(look, icon, &tile.label, selected);
     let text_col = pinned_text(tile, selected, look);
     let mut row_el = row()
         .key(pinned_tile_key(&tile.item_id))

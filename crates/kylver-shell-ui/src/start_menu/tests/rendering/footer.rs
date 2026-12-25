@@ -18,53 +18,52 @@ fn component_host_runtime() -> (
     (rt, rx, look)
 }
 
-fn assert_footer_icons<S>(rt: &CpuPanelRuntime<S>) {
+fn assert_footer_controls<S>(rt: &CpuPanelRuntime<S>) {
     assert!(rt.runtime().find("startmenu-reload-theme-btn").is_none());
-    let settings = presented(rt, SETTINGS_BUTTON_KEY);
-    let reboot = presented(rt, "startmenu-power-3");
-    let icon = |rect| {
-        rt.instances()
-            .iter()
-            .rfind(|inst| is_icon_inside(inst, rect))
-    };
-    let settings_icon = icon(settings).expect("settings button renders an icon");
-    let reboot_icon = icon(reboot).expect("reboot renders an icon");
-    assert_ne!(
-        settings_icon.uv, reboot_icon.uv,
-        "Settings gear icon must not reuse Reboot's refresh icon glyph"
-    );
+    assert!(rt.runtime().find("startmenu-settings-btn").is_none());
+    assert!(rt.runtime().find("startmenu-all-apps-btn").is_none());
+    for idx in 0..5 {
+        assert!(
+            rt.runtime()
+                .find(&format!("startmenu-power-{idx}"))
+                .is_none(),
+            "persistent footer power button startmenu-power-{idx} must be consolidated"
+        );
+    }
+    let lock = presented(rt, LOCK_BUTTON_KEY);
+    let lock_icon = rt
+        .instances()
+        .iter()
+        .rfind(|inst| is_icon_inside(inst, lock))
+        .expect("Lock shortcut renders an icon");
+    assert!(lock_icon.rect[2] > 0.0 && lock_icon.rect[3] > 0.0);
 }
 
 #[test]
-fn footer_settings_button_replaces_duplicate_reload_icon_and_keeps_ctrl_r() {
+fn footer_consolidates_duplicate_actions_and_retains_labeled_lock_shortcut() {
     use kylver_kit::icons::IconName;
     use kylver_protocol::shm_ring::PanelGlassSpec;
 
-    // 1. Icon mapping uses IconName::Settings for Settings and only Reboot uses Refresh.
-    assert_eq!(view::FOOTER_SETTINGS_ICON, IconName::Settings);
-    let refresh_actions: Vec<_> = FOOTER_POWER_ACTIONS
-        .iter()
-        .filter(|a| view::footer_power_icon(a.kind) == IconName::Refresh)
-        .map(|a| a.kind)
-        .collect();
-    assert_eq!(refresh_actions, vec![PowerActionKind::Reboot]);
+    assert_eq!(view::FOOTER_LOCK_ICON, IconName::Lock);
 
-    // 2. Direct footer_bar: no reload-theme button, Settings button has distinct icon from
-    //    Reboot, emits OpenSettings(None) + HideLauncher, and Ctrl+R still emits ReloadTheme.
     let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
-    assert_footer_icons(menu.panel.cpu_runtime());
+    assert_footer_controls(menu.panel.cpu_runtime());
     let a11y_json = menu.panel.cpu_runtime().runtime().a11y_json();
     assert!(
-        a11y_json.contains("Settings (Ctrl+,)"),
-        "footer Settings button accessibility label must identify Settings"
+        a11y_json.contains("Lock"),
+        "footer Lock shortcut accessibility label must identify Lock"
     );
     assert!(
         !a11y_json.contains("Reload Theme (Ctrl+R)"),
         "footer must not contain removed Reload Theme button label"
     );
+    assert!(
+        !a11y_json.contains("Settings (Ctrl+,)"),
+        "footer must not duplicate the Browse Settings entry"
+    );
 
-    // Ctrl+R continues to reload theme even after footer button replacement.
+    // Ctrl+R and Ctrl+, continue working without duplicate footer buttons.
     let ctrl = Mods {
         ctrl: true,
         ..Mods::default()
@@ -72,31 +71,178 @@ fn footer_settings_button_replaces_duplicate_reload_icon_and_keeps_ctrl_r() {
     menu.shortcut("r", ctrl);
     assert_eq!(menu.actions(), vec![ShellAction::ReloadTheme]);
 
-    // Clicking Settings in footer_bar opens Settings and dismisses the Start Menu.
-    menu.click(SETTINGS_BUTTON_KEY, FRAME);
+    menu.shortcut(",", ctrl);
     assert_eq!(
         menu.actions(),
         vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
     );
     assert!(!menu.state().visible);
 
-    // 3. component_footer_bar: mirrors the same Settings button and omits reload-theme button.
+    // Clicking the retained Lock shortcut emits HideLauncher + immediate Lock request.
+    menu.show();
+    menu.click(LOCK_BUTTON_KEY, FRAME);
+    assert_eq!(
+        menu.actions(),
+        vec![
+            ShellAction::HideLauncher,
+            ShellAction::RequestSessionAction {
+                action: SessionPowerAction::Lock,
+                skip_confirm: true,
+            },
+        ]
+    );
+    assert!(!menu.state().visible);
+
+    // component_footer_bar mirrors the same consolidated footer with Lock shortcut.
     let (mut comp_rt, comp_rx, _look) = component_host_runtime();
-    assert_footer_icons(&comp_rt);
-    let (csx, csy) = comp_rt
+    assert_footer_controls(&comp_rt);
+    let (cx, cy) = comp_rt
         .runtime()
-        .find(SETTINGS_BUTTON_KEY)
-        .expect("component settings center");
-    comp_rt.pointer_move(csx, csy);
-    comp_rt.pointer_button(csx, csy, PointerButton::Primary, true);
-    comp_rt.pointer_button(csx, csy, PointerButton::Primary, false);
+        .find(LOCK_BUTTON_KEY)
+        .expect("component Lock shortcut center");
+    comp_rt.pointer_move(cx, cy);
+    comp_rt.pointer_button(cx, cy, PointerButton::Primary, true);
+    comp_rt.pointer_button(cx, cy, PointerButton::Primary, false);
     let _ = comp_rt
         .step_frame(1.0 / 60.0, PanelGlassSpec::default())
-        .expect("after component settings click");
+        .expect("after component Lock click");
     assert_eq!(
         drain_rx(&comp_rx),
-        vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
+        vec![
+            ShellAction::HideLauncher,
+            ShellAction::RequestSessionAction {
+                action: SessionPowerAction::Lock,
+                skip_confirm: true,
+            },
+        ]
     );
+}
+
+fn assert_distinct_root_icons(menu: &MenuPanel, ordered: &[(String, String)]) {
+    let rt = menu.panel.cpu_runtime();
+    let mut seen_uvs = std::collections::HashSet::new();
+    for (item_id, _) in ordered {
+        let rect = presented(rt, &tree_row_key(item_id));
+        let icon = rt
+            .instances()
+            .iter()
+            .find(|inst| is_icon_inside(inst, rect) && inst.rect[0] < rect[0] + 44.0)
+            .unwrap_or_else(|| panic!("row {item_id} must render a leading icon"));
+        let uv_key = icon.uv.map(f32::to_bits);
+        assert!(
+            seen_uvs.insert(uv_key),
+            "theme {} row {item_id} reuses another destination's icon",
+            menu.state().look.name
+        );
+    }
+}
+
+fn assert_footer_descriptions(menu: &mut MenuPanel, expected: &[&str]) {
+    for (idx, expected_desc) in expected.iter().enumerate() {
+        menu.update(|s| s.select_tree_row(idx));
+        menu.frame(FRAME);
+        let desc = menu
+            .panel
+            .cpu_runtime()
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some("startmenu-footer-description"))
+            .and_then(|el| el.text);
+        assert_eq!(desc.as_deref(), Some(*expected_desc), "row {idx}");
+    }
+}
+
+fn assert_session_power_submenu(menu: &mut MenuPanel) {
+    use kylver_kit::icons::IconName;
+
+    menu.press(Key::Enter);
+    menu.frame(FRAME);
+    let power_labels: Vec<String> = menu
+        .state()
+        .tree_rows
+        .iter()
+        .map(|r| r.label.clone())
+        .collect();
+    assert_eq!(
+        power_labels,
+        vec!["Lock", "Suspend", "Log Out", "Reboot", "Shut Down"]
+    );
+    let reboot = menu
+        .state()
+        .tree_rows
+        .iter()
+        .find(|r| r.item_id == "session.reboot")
+        .expect("session.reboot row");
+    assert_eq!(IconName::from_id(&reboot.icon), Some(IconName::RotateCcw));
+    assert_ne!(IconName::from_id(&reboot.icon), Some(IconName::Refresh));
+
+    assert_footer_descriptions(
+        menu,
+        &[
+            "Lock the active desktop session",
+            "Put the machine into sleep state",
+            "Exit the current Kylver session",
+            "Restart the machine",
+            "Power off the machine",
+        ],
+    );
+}
+
+#[test]
+fn home_browse_groups_distinct_icons_and_footer_descriptions_work_in_both_themes() {
+    use kylver_tokens::kylver_light;
+
+    for tokens in [SemanticTokens::dark_default(), kylver_light()] {
+        let mut state = fixture_state();
+        state.look = KylverLook::from_tokens(&tokens);
+        let mut menu = MenuPanel::visible(state);
+        menu.panel.on_keyboard_enter();
+
+        let heading = menu
+            .panel
+            .cpu_runtime()
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("startmenu-menu-heading"))
+            .and_then(|el| el.text);
+        assert_eq!(heading.as_deref(), Some("BROWSE"));
+
+        let ordered: Vec<(String, String)> = menu
+            .state()
+            .tree_rows
+            .iter()
+            .map(|r| (r.item_id.clone(), r.label.clone()))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                ("apps".to_owned(), "Apps".to_owned()),
+                ("windows".to_owned(), "Open Windows".to_owned()),
+                (RECENT_FOLDER_ID.to_owned(), "Recent Files".to_owned()),
+                ("appearance".to_owned(), "Appearance".to_owned()),
+                ("utilities".to_owned(), "Utilities".to_owned()),
+                ("settings".to_owned(), "Settings".to_owned()),
+                ("session".to_owned(), "Session & Power".to_owned()),
+            ]
+        );
+
+        assert_distinct_root_icons(&menu, &ordered);
+        assert_footer_descriptions(
+            &mut menu,
+            &[
+                "Installed desktop applications",
+                "Switch to a running compositor window",
+                "Recently opened files and folders",
+                "Themes and visual styling",
+                "Clipboard history, emoji picker, and desktop tools",
+                "Configure appearance, bar, launcher, notifications, keybinds, and extensions",
+                "Lock, suspend, log out, reboot, or shut down",
+            ],
+        );
+        assert_session_power_submenu(&mut menu);
+    }
 }
 
 #[test]
@@ -137,14 +283,9 @@ fn footer_button_hover_and_press_highlighting_matches_menu_items_and_distinguish
     }
 }
 
-fn footer_buttons(look: &KylverLook) -> [(&'static str, FooterButtonStyle); 3] {
+fn footer_buttons(look: &KylverLook) -> [(&'static str, FooterButtonStyle); 1] {
     let normal = view::footer_button_style(look, false);
-    let danger = view::footer_button_style(look, true);
-    [
-        (SETTINGS_BUTTON_KEY, normal),
-        ("startmenu-power-0", normal),
-        ("startmenu-power-4", danger),
-    ]
+    [(LOCK_BUTTON_KEY, normal)]
 }
 
 fn check_footer_style(look: &KylverLook) {
@@ -211,10 +352,6 @@ fn check_hover(hovered: &Instance, key: &str, style: FooterButtonStyle, srgb: bo
 fn check_hover_and_press(menu: &mut MenuPanel, key: &str, style: FooterButtonStyle, srgb: bool) {
     let rect = presented(menu.panel.cpu_runtime(), key);
     let (cx, cy) = menu.center(key);
-    assert!(
-        find_rect_instance(menu.panel.cpu_runtime().instances(), rect).is_none(),
-        "{key} must not paint a hover highlight rect at rest"
-    );
     menu.panel.on_pointer_move(cx, cy);
     settle_button(menu);
     let instances = menu.panel.cpu_runtime().instances();
@@ -223,7 +360,7 @@ fn check_hover_and_press(menu: &mut MenuPanel, key: &str, style: FooterButtonSty
     check_hover(&hovered, key, style, srgb);
     let icon = instances
         .iter()
-        .rfind(|inst| is_icon_inside(inst, rect))
+        .find(|inst| is_icon_inside(inst, rect))
         .expect("hovered footer button icon");
     check_color(
         icon.fill,

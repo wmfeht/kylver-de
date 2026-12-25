@@ -44,7 +44,7 @@ impl StartMenuState {
     #[must_use]
     pub fn menu_folder_title(&self) -> String {
         if self.menu_folder == "root" {
-            "Kylver".to_owned()
+            "Browse".to_owned()
         } else if let Some(entry) = self.launcher.menu_tree.get(&self.menu_folder) {
             entry.header_title().to_owned()
         } else {
@@ -90,8 +90,9 @@ impl StartMenuState {
             row_kind: TreeRowKind::RecentFolder,
             kind: MenuKind::Menu,
             badge: AppBadge::None,
+            icon: "clock".to_owned(),
             app_id: String::new(),
-            label: "Recent".to_owned(),
+            label: "Recent Files".to_owned(),
             description: "Recently opened files and folders".to_owned(),
             action_kind: LauncherActionKind::BuiltInRoute {
                 route: BuiltInMenuRoute::Recent,
@@ -136,6 +137,7 @@ impl StartMenuState {
             row_kind: TreeRowKind::Menu,
             kind: entry.kind,
             badge: entry.badge,
+            icon: entry.icon.clone(),
             app_id: entry.app_id.clone(),
             label: entry.label.clone(),
             description: entry.description.clone(),
@@ -166,6 +168,7 @@ impl StartMenuState {
                 label: resolved.label,
                 kind: entry.kind,
                 badge: entry.badge,
+                icon: entry.icon.clone(),
                 app_id: entry.app_id.clone(),
                 target: entry.open_target().to_owned(),
                 detail,
@@ -186,6 +189,7 @@ fn recent_file_row(file: &RecentFile) -> TreeRow {
         row_kind: TreeRowKind::RecentFile(file.clone()),
         kind: MenuKind::RecentFile,
         badge: AppBadge::None,
+        icon: if file.is_dir { "folder" } else { "file" }.to_owned(),
         app_id: String::new(),
         label: file.name.clone(),
         description: file.subtitle(),
