@@ -9,6 +9,8 @@ pub mod grants;
 pub mod images;
 pub mod journal;
 pub mod live_auth;
+pub mod live_client;
+pub mod live_session;
 pub mod mutations;
 pub mod panel;
 pub mod references;

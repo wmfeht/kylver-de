@@ -29,7 +29,15 @@ pub fn deliver_audio_demo(
             control: default_socket_path(),
             compositor: TrustedExecutable::sibling("kylver", None)?,
         };
-        host.deliver(socket, session, id, deadline).await
+        host.deliver(
+            socket,
+            DeliverRequest {
+                session,
+                id,
+                deadline,
+            },
+        )
+        .await
     });
     result.transpose().map(|written| written.is_some())
 }
@@ -42,14 +50,19 @@ struct Host {
     compositor: TrustedExecutable,
 }
 
+struct DeliverRequest {
+    session: String,
+    id: Value,
+    deadline: Instant,
+}
+
 impl Host {
-    async fn deliver(
-        self,
-        socket: &UnixStream,
-        session: String,
-        id: Value,
-        deadline: Instant,
-    ) -> Option<io::Result<()>> {
+    async fn deliver(self, socket: &UnixStream, req: DeliverRequest) -> Option<io::Result<()>> {
+        let DeliverRequest {
+            session,
+            id,
+            deadline,
+        } = req;
         let prompt_deadline = deadline.min(Instant::now() + PROMPT_LIMIT);
         let (ticket_limit, stop_window) = if self.rehearsal {
             (
@@ -60,46 +73,46 @@ impl Host {
             (Duration::from_secs(3), Duration::from_secs(1))
         };
         let deadline = deadline.min(prompt_deadline + ticket_limit);
-        let request = authenticated(
-            self.address,
+        let target = super::AuthTarget {
+            address: self.address,
             socket,
-            &self.shell,
+            expected: &self.shell,
             deadline,
-            async move |channel| {
-                let display = timeout_at(
-                    prompt_deadline.into(),
-                    Display::connect(self.control, self.compositor),
-                )
+        };
+        let request = authenticated(target, async move |channel| {
+            let display = timeout_at(
+                prompt_deadline.into(),
+                Display::connect(self.control, self.compositor),
+            )
+            .await
+            .ok()??;
+            if Instant::now() >= prompt_deadline || !display.owns_shell(&channel.shell.peer) {
+                return None;
+            }
+            if self.rehearsal {
+                eprintln!("Audio demo prompt requested");
+            }
+            let prompt = channel.prompt("BeginAudioInspection");
+            let ticket = timeout_at(prompt_deadline.into(), prompt).await.ok()??;
+            let Some(ticket) = NonZeroU64::new(ticket.body().deserialize().ok()?) else {
+                eprintln!("Audio inspection not approved");
+                return None;
+            };
+            let until = deadline.min(Instant::now() + ticket_limit);
+            if self.rehearsal {
+                eprintln!("Audio demo approved");
+            }
+            let caller = channel.client.caller(channel.socket, session)?;
+            let approval = Approval {
+                channel,
+                caller,
+                ticket,
+                until,
+            };
+            timeout_at(until.into(), approval.inspect(display, id, stop_window))
                 .await
-                .ok()??;
-                if Instant::now() >= prompt_deadline || !display.owns_shell(&channel.shell.peer) {
-                    return None;
-                }
-                if self.rehearsal {
-                    eprintln!("Audio demo prompt requested");
-                }
-                let prompt = channel.prompt("BeginAudioInspection");
-                let ticket = timeout_at(prompt_deadline.into(), prompt).await.ok()??;
-                let Some(ticket) = NonZeroU64::new(ticket.body().deserialize().ok()?) else {
-                    eprintln!("Audio inspection not approved");
-                    return None;
-                };
-                let until = deadline.min(Instant::now() + ticket_limit);
-                if self.rehearsal {
-                    eprintln!("Audio demo approved");
-                }
-                let caller = channel.client.caller(channel.socket, session)?;
-                let approval = Approval {
-                    channel,
-                    caller,
-                    ticket,
-                    until,
-                };
-                timeout_at(until.into(), approval.inspect(display, id, stop_window))
-                    .await
-                    .ok()?
-            },
-        );
+                .ok()?
+        });
         timeout_at(deadline.into(), request).await.ok()?
     }
 }

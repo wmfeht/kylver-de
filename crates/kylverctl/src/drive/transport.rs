@@ -15,6 +15,7 @@ use serde_json::Value;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(20);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[cfg(debug_assertions)]
 fn is_audio_demo_inspect(request: &Request) -> bool {
@@ -23,13 +24,15 @@ fn is_audio_demo_inspect(request: &Request) -> bool {
         && request.args.get("scope").and_then(Value::as_str) == Some("audio.default_output")
 }
 
-#[cfg(debug_assertions)]
-fn exchange_timeout(request: &Request, audio_demo: bool) -> Duration {
-    if audio_demo && is_audio_demo_inspect(request) {
-        Duration::from_secs(25)
-    } else {
-        EXCHANGE_TIMEOUT
+fn exchange_timeout(request: &Request, #[cfg(debug_assertions)] audio_demo: bool) -> Duration {
+    if request.op == Operation::Hello {
+        return HELLO_TIMEOUT;
     }
+    #[cfg(debug_assertions)]
+    if audio_demo && is_audio_demo_inspect(request) {
+        return Duration::from_secs(25);
+    }
+    EXCHANGE_TIMEOUT
 }
 
 fn check_peer_uid(peer_uid: u32, expected_uid: u32) -> io::Result<()> {
@@ -221,13 +224,11 @@ impl Connection {
     }
 
     pub(super) fn exchange(&mut self, request: &Request) -> Result<Reply, ExchangeError> {
-        #[cfg(debug_assertions)]
         let timeout = exchange_timeout(
             request,
+            #[cfg(debug_assertions)]
             kylver_protocol::ipc::broker::scene::audio_demo_requested(),
         );
-        #[cfg(not(debug_assertions))]
-        let timeout = EXCHANGE_TIMEOUT;
         self.exchange_with_timeout(request, timeout)
     }
 
@@ -347,6 +348,34 @@ mod tests {
         let my_uid = rustix::process::geteuid().as_raw();
         let err = check_peer_uid(my_uid.wrapping_add(1), my_uid).expect_err("mismatch");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn hello_timeout_allows_consent_prompt_while_other_ops_keep_default() {
+        let hello: Request = serde_json::from_value(serde_json::json!({
+            "id": 1, "op": "hello", "version": 1, "request": ["inspect"]
+        }))
+        .expect("hello");
+        let snapshot: Request = serde_json::from_value(serde_json::json!({
+            "id": 2, "op": "desktop.snapshot"
+        }))
+        .expect("snapshot");
+        assert_eq!(
+            exchange_timeout(
+                &hello,
+                #[cfg(debug_assertions)]
+                false
+            ),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            exchange_timeout(
+                &snapshot,
+                #[cfg(debug_assertions)]
+                false
+            ),
+            EXCHANGE_TIMEOUT
+        );
     }
 
     #[cfg(debug_assertions)]

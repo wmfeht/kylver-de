@@ -176,6 +176,69 @@ async fn run(case: Case) {
     exercise(case, false).await;
 }
 
+struct DriveContext<'a> {
+    case: Case,
+    rehearsal: bool,
+    ready: &'a UnixListener,
+    activity: &'a UnixListener,
+    link: &'a mut tokio::net::UnixStream,
+    client: &'a UnixStream,
+}
+
+async fn drive_case(mut ctx: DriveContext<'_>) {
+    let (mut peer, _) = ctx.ready.accept().await.expect("probe");
+    peer.write_all(READY).await.expect("marker");
+    drop(peer);
+    if ctx.case == Case::OtherSession {
+        return;
+    }
+    assert_eq!(ctx.link.read_u8().await.expect("prompt"), b'?');
+    if ctx.case == Case::Deny {
+        ctx.link.write_u8(b'n').await.expect("deny");
+        return;
+    }
+    ctx.link.write_u8(b'y').await.expect("allow");
+    for marker in [&[][..], READY] {
+        let (mut peer, _) = ctx.ready.accept().await.expect("probe");
+        peer.write_all(marker).await.expect("marker");
+    }
+    let mut watch = badge(ctx.activity).await;
+    let shown = Instant::now();
+    match ctx.case {
+        Case::Stop => {
+            let delay_ms = if ctx.rehearsal { 3500 } else { 50 };
+            sleep(Duration::from_millis(delay_ms)).await;
+            watch.write_all(b"stop").await.expect("stop");
+        }
+        Case::ReplaceShell => ctx.link.write_u8(b'x').await.expect("replace"),
+        Case::Disconnect => ctx
+            .client
+            .shutdown(std::net::Shutdown::Both)
+            .expect("disconnect"),
+        _ => drive_read_step(&mut ctx, &mut watch, shown).await,
+    }
+    assert!(watch.read_u8().await.is_err());
+}
+
+async fn drive_read_step(
+    ctx: &mut DriveContext<'_>,
+    watch: &mut tokio::net::UnixStream,
+    shown: Instant,
+) {
+    assert_eq!(ctx.link.read_u8().await.expect("read"), b'r');
+    let minimum_ms = if ctx.rehearsal { 4950 } else { 950 };
+    assert!(shown.elapsed() >= Duration::from_millis(minimum_ms));
+    if ctx.case == Case::StopDuringRead {
+        watch.write_all(b"stop").await.expect("stop");
+    }
+    let volume = if ctx.case == Case::InvalidVolume {
+        151
+    } else {
+        50
+    };
+    ctx.link.write_u8(volume).await.expect("volume");
+}
+
 async fn exercise(case: Case, rehearsal: bool) {
     let bus = Bus::new();
     let (mut link, child) = start_shell(&bus, case).await;
@@ -192,55 +255,20 @@ async fn exercise(case: Case, rehearsal: bool) {
     let (server, client) = bus.pair();
     let deliver = host.deliver(
         &server,
-        "demo".into(),
-        json!(3),
-        Instant::now() + Duration::from_secs(10),
+        DeliverRequest {
+            session: "demo".into(),
+            id: json!(3),
+            deadline: Instant::now() + Duration::from_secs(10),
+        },
     );
-    let drive = async {
-        let (mut peer, _) = ready.accept().await.expect("probe");
-        peer.write_all(READY).await.expect("marker");
-        drop(peer);
-        if case == Case::OtherSession {
-            return;
-        }
-        assert_eq!(link.read_u8().await.expect("prompt"), b'?');
-        if case == Case::Deny {
-            link.write_u8(b'n').await.expect("deny");
-            return;
-        }
-        link.write_u8(b'y').await.expect("allow");
-        for marker in [&[][..], READY] {
-            let (mut peer, _) = ready.accept().await.expect("probe");
-            peer.write_all(marker).await.expect("marker");
-        }
-        let mut watch = badge(&activity).await;
-        let shown = Instant::now();
-        match case {
-            Case::Stop => {
-                let delay_ms = if rehearsal { 3500 } else { 50 };
-                sleep(Duration::from_millis(delay_ms)).await;
-                watch.write_all(b"stop").await.expect("stop");
-            }
-            Case::ReplaceShell => {
-                link.write_u8(b'x').await.expect("replace");
-            }
-            Case::Disconnect => client
-                .shutdown(std::net::Shutdown::Both)
-                .expect("disconnect"),
-            _ => {
-                assert_eq!(link.read_u8().await.expect("read"), b'r');
-                let minimum_ms = if rehearsal { 4950 } else { 950 };
-                assert!(shown.elapsed() >= Duration::from_millis(minimum_ms));
-                if case == Case::StopDuringRead {
-                    watch.write_all(b"stop").await.expect("stop");
-                }
-                link.write_u8(if case == Case::InvalidVolume { 151 } else { 50 })
-                    .await
-                    .expect("volume");
-            }
-        }
-        assert!(watch.read_u8().await.is_err());
-    };
+    let drive = drive_case(DriveContext {
+        case,
+        rehearsal,
+        ready: &ready,
+        activity: &activity,
+        link: &mut link,
+        client: &client,
+    });
     let (result, ()) = timeout(Duration::from_secs(11), async {
         tokio::join!(deliver, drive)
     })

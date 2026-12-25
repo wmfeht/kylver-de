@@ -41,8 +41,36 @@ pub fn report(expires_in_s: u64, isolation: Isolation) -> DoctorAutomationReport
     )
 }
 
+pub struct LiveReadinessFlags {
+    pub granted: Vec<String>,
+    pub delivery_modes: Vec<kylver_protocol::automation::Delivery>,
+    pub private_exports: bool,
+    pub foreground_input: bool,
+    pub physical_abort: bool,
+}
+
 pub fn report_with_windows(
     session: SessionReadiness,
+    granted: &[GrantedWindow],
+    snapshot: &AtSpiSnapshot,
+) -> DoctorAutomationReport {
+    report_live(
+        session,
+        LiveReadinessFlags {
+            granted: Vec::new(),
+            delivery_modes: Vec::new(),
+            private_exports: false,
+            foreground_input: false,
+            physical_abort: false,
+        },
+        granted,
+        snapshot,
+    )
+}
+
+pub fn report_live(
+    session: SessionReadiness,
+    flags: LiveReadinessFlags,
     granted: &[GrantedWindow],
     snapshot: &AtSpiSnapshot,
 ) -> DoctorAutomationReport {
@@ -54,15 +82,15 @@ pub fn report_with_windows(
         compositor_ready: session.compositor_ready,
         version: VERSION,
         isolation: session.isolation,
-        granted: Vec::new(),
+        granted: flags.granted,
         expires_in_s: session.expires_in_s,
         atspi_bus: snapshot.bus_reachable,
         atspi_registry: snapshot.registry_reachable,
-        delivery_modes: Vec::new(),
+        delivery_modes: flags.delivery_modes,
         max_inline_png_bytes: MAX_INLINE_PNG_BYTES,
-        private_exports: false,
-        foreground_input: false,
-        physical_abort: false,
+        private_exports: flags.private_exports,
+        foreground_input: flags.foreground_input,
+        physical_abort: flags.physical_abort,
         windows,
     }
 }
