@@ -340,11 +340,12 @@ pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook, co
         .child(el().w(1.0).h(16.0).mx(4.0).fill(look.border_subtle));
 
     for (idx, action) in FOOTER_POWER_ACTIONS.iter().enumerate() {
-        let session_action = session_power_action_for(action.kind);
-        let skip_confirm =
-            matches!(action.kind, PowerActionKind::Lock) || !state.confirm_power_actions_enabled();
+        let kind = action.kind;
+        let session_action = session_power_action_for(kind);
         let btn = FooterButton::power(idx, action).render(look).on_press(
             move |host: &mut ComponentHost| {
+                let skip_confirm = matches!(kind, PowerActionKind::Lock)
+                    || !host.ctx.snapshot.config.power_confirm_policy().enabled;
                 host.dispatch(ShellAction::HideLauncher);
                 host.dispatch(ShellAction::RequestSessionAction {
                     action: session_action,

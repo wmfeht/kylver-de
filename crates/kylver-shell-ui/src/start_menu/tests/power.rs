@@ -291,29 +291,69 @@ fn conflicting_extension_settings_keep_confirmation_enabled_across_search_sessio
         menu.click_at(footer_pos, FRAME);
         assert_request(&menu, SessionPowerAction::Reboot, false);
 
-        assert_component_footer_requires_confirm(launcher_enabled, ext_id, ext_enabled);
+        assert_component_footer_policy(launcher_enabled, Some((ext_id, ext_enabled)), false);
     }
+    assert_component_footer_policy(false, None, true);
 }
 
-fn assert_component_footer_requires_confirm(
+fn component_snapshot(
     launcher_enabled: bool,
-    ext_id: &str,
-    ext_enabled: bool,
+    ext_override: Option<(&str, bool)>,
+) -> std::sync::Arc<kylver_services::ShellSnapshot> {
+    let mut comp_snap = ServiceHub::offline().snapshot();
+    comp_snap.config.launcher.confirm_power_actions = launcher_enabled;
+    if let Some((ext_id, ext_enabled)) = ext_override {
+        assert!(comp_snap.config.extensions.set_extension_setting(
+            ext_id,
+            POWER_CONFIRM_SETTING_KEY,
+            serde_json::json!(ext_enabled),
+        ));
+    }
+    comp_snap.launcher = std::sync::Arc::new(fixture_launcher());
+    std::sync::Arc::new(comp_snap)
+}
+
+fn click_component_footer_reboot(
+    comp_rt: &mut kylver_shell_core::CpuPanelRuntime<kylver_shell_core::ComponentHost>,
+    rx: &mpsc::Receiver<ShellAction>,
+    expected_skip_confirm: bool,
+) {
+    use kylver_protocol::shm_ring::PanelGlassSpec;
+
+    let (rx_pos, ry_pos) = comp_rt
+        .runtime()
+        .find("startmenu-power-3")
+        .expect("component footer reboot button");
+    comp_rt.set_modifiers(shift_mods(), KeyModifierState::default());
+    comp_rt.pointer_move(rx_pos, ry_pos);
+    comp_rt.pointer_button(rx_pos, ry_pos, PointerButton::Primary, true);
+    comp_rt.pointer_button(rx_pos, ry_pos, PointerButton::Primary, false);
+    let _ = comp_rt
+        .step_frame(FRAME, PanelGlassSpec::default())
+        .expect("component frame after click");
+    assert_eq!(
+        drain_rx(rx),
+        vec![
+            ShellAction::HideLauncher,
+            ShellAction::RequestSessionAction {
+                action: SessionPowerAction::Reboot,
+                skip_confirm: expected_skip_confirm,
+            },
+        ]
+    );
+}
+
+fn assert_component_footer_policy(
+    launcher_enabled: bool,
+    ext_override: Option<(&str, bool)>,
+    expected_skip_confirm: bool,
 ) {
     use kylver_protocol::shm_ring::PanelGlassSpec;
     use kylver_shell_core::{ComponentHost, CpuPanelRuntime};
 
-    let mut comp_snap = ServiceHub::offline().snapshot();
-    comp_snap.config.launcher.confirm_power_actions = launcher_enabled;
-    assert!(comp_snap.config.extensions.set_extension_setting(
-        ext_id,
-        POWER_CONFIRM_SETTING_KEY,
-        serde_json::json!(ext_enabled),
-    ));
-    comp_snap.launcher = std::sync::Arc::new(fixture_launcher());
     let comp_ctx = SurfaceContext::new(
         START_MENU_ID,
-        std::sync::Arc::new(comp_snap),
+        component_snapshot(launcher_enabled, ext_override),
         None,
         VIEWPORT,
         1.0,
@@ -323,6 +363,10 @@ fn assert_component_footer_requires_confirm(
     let comp_disp = ShellDispatcher::from_mpsc(comp_tx);
     let mut comp = StartMenu::new();
     comp.on_context(&comp_ctx);
+    assert_eq!(
+        comp.state().confirm_power_actions_enabled(),
+        !expected_skip_confirm
+    );
     let (size, scale) = (comp_ctx.logical_size, comp_ctx.scale);
     let host = ComponentHost::new(Box::new(comp), comp_ctx, comp_disp);
     let mut comp_rt = CpuPanelRuntime::new(
@@ -336,27 +380,13 @@ fn assert_component_footer_requires_confirm(
     let _ = comp_rt
         .step_frame(0.0, PanelGlassSpec::default())
         .expect("initial component frame");
-    let (rx, ry) = comp_rt
-        .runtime()
-        .find("startmenu-power-3")
-        .expect("component footer reboot button");
-    comp_rt.set_modifiers(shift_mods(), KeyModifierState::default());
-    comp_rt.pointer_move(rx, ry);
-    comp_rt.pointer_button(rx, ry, PointerButton::Primary, true);
-    comp_rt.pointer_button(rx, ry, PointerButton::Primary, false);
-    let _ = comp_rt
-        .step_frame(FRAME, PanelGlassSpec::default())
-        .expect("component frame after click");
-    assert_eq!(
-        drain_rx(&comp_rx),
-        vec![
-            ShellAction::HideLauncher,
-            ShellAction::RequestSessionAction {
-                action: SessionPowerAction::Reboot,
-                skip_confirm: false,
-            },
-        ]
-    );
+    click_component_footer_reboot(&mut comp_rt, &comp_rx, expected_skip_confirm);
+
+    // Updating host.ctx without calling on_context must still drive the emitted policy.
+    let flipped = !expected_skip_confirm;
+    let next_snap = component_snapshot(!flipped, None);
+    comp_rt.inspect_state(|host| host.ctx.snapshot = next_snap);
+    click_component_footer_reboot(&mut comp_rt, &comp_rx, flipped);
 }
 
 #[test]
