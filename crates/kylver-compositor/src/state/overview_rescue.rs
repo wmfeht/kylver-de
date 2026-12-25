@@ -74,18 +74,22 @@ impl KylverState {
     }
 
     fn finalize_rescued_modal_focus(&mut self, parent_id: WindowId, child_id: WindowId) {
-        if !self.core.is_window_visible(child_id) {
-            if self.core.is_window_visible(parent_id)
-                && self.core.focused_window() == Some(parent_id)
-            {
-                self.restore_suppressed_focus(parent_id);
-            }
-            return;
-        }
-        if self.core.focused_window() != Some(child_id) {
-            self.dispatch(Action::FocusWindow { id: child_id });
+        let target_id = if self.core.is_window_visible(child_id) {
+            Some(child_id)
+        } else if self.core.is_window_visible(parent_id) {
+            Some(parent_id)
         } else {
-            self.restore_suppressed_focus(child_id);
+            self.core
+                .focused_window()
+                .filter(|&id| self.core.is_window_visible(id))
+        };
+        let Some(target_id) = target_id else {
+            return;
+        };
+        if self.core.focused_window() != Some(target_id) {
+            self.dispatch(Action::FocusWindow { id: target_id });
+        } else {
+            self.restore_suppressed_focus(target_id);
         }
     }
 

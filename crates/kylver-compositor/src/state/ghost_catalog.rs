@@ -79,30 +79,31 @@ impl KylverState {
         let Some(affinity) = self.take_matching_ghost_launch_affinity(app_id, now) else {
             return;
         };
-        let current_ws = self
+        let Some(current_key) = self
             .core
             .window(id)
             .filter(|w| !w.stashed)
-            .map(|w| w.workspace);
-        if let Some(ws) = current_ws
-            && ws != affinity.target_workspace
-        {
+            .map(|w| w.workspace_key())
+        else {
+            return;
+        };
+        let target_output = self
+            .core
+            .output(affinity.target_output)
+            .filter(|o| o.is_independent())
+            .map_or_else(|| self.core.focused_output(), |o| o.id);
+        let target_key = kylver_core::WorkspaceKey::new(target_output, affinity.target_workspace);
+        if current_key != target_key {
             info!(
                 ?id,
                 app_id,
                 desktop_id = %affinity.desktop_id,
-                from_workspace = ws,
-                target_workspace = affinity.target_workspace,
-                target_output = ?affinity.target_output,
+                from_output = ?current_key.output,
+                from_workspace = current_key.index,
+                target_output = ?target_key.output,
+                target_workspace = target_key.index,
                 "routing newly mapped ghost-launched window to launch affinity workspace"
             );
-            let target_output = self
-                .core
-                .output(affinity.target_output)
-                .filter(|o| o.is_independent())
-                .map_or_else(|| self.core.focused_output(), |o| o.id);
-            let target_key =
-                kylver_core::WorkspaceKey::new(target_output, affinity.target_workspace);
             self.route_window_to_workspace_key(id, target_key);
             self.sync_window_output_membership(id);
         }

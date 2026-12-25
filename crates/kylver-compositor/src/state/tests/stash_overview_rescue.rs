@@ -614,3 +614,65 @@ fn rescue_with_hidden_child_focuses_parent_instead() {
         "parent must receive focus when child remains hidden"
     );
 }
+
+#[test]
+fn rescue_non_stashed_parent_with_hidden_child_and_other_last_focused_focuses_parent() {
+    let mut h = RescueHarness::new("kylver-rescue-hidden-child-other-focused");
+    h.state.dispatch(Action::FocusOutput { id: h.out_b });
+    h.state.dispatch(Action::SwitchWorkspaceOnOutput {
+        output: h.out_b,
+        workspace: 2,
+    });
+    let parent = h.map_window((700, 500));
+    let other = h.map_window((700, 500));
+    let dialog = h.map_dialog(None, false);
+    h.state.dispatch(Action::StashWindow(dialog.id));
+    h.state.dispatch(Action::FocusWindow { id: other.id });
+    h.state.dispatch(Action::SwitchWorkspaceOnOutput {
+        output: h.out_b,
+        workspace: 3,
+    });
+    h.state.dispatch(Action::FocusOutput { id: h.out_a });
+    h.state.dispatch(Action::SwitchWorkspaceOnOutput {
+        output: h.out_a,
+        workspace: 1,
+    });
+    h.pump();
+    settle(&mut h.state);
+
+    h.open_overview_and_close(parent.id);
+    dialog.top.set_parent(Some(&parent.top));
+    h.pump();
+
+    assert_eq!(
+        (
+            h.state.core.is_overview_active(),
+            h.state.core.is_window_stashed(parent.id),
+            h.state.core.is_window_stashed(dialog.id),
+            h.state.core.focused_output(),
+            h.state.core.active_workspace_on(h.out_b),
+            h.state.core.focused_window(),
+            h.state.core.window(parent.id).expect("parent").activated,
+            h.state.core.window(other.id).expect("other").activated,
+            h.client.data.keyboard_enters.contains(&parent.surface.id()),
+            h.client.data.activated_toplevels.contains(&parent.top.id()),
+            h.client.data.keyboard_enters.contains(&other.surface.id()),
+            h.client.data.activated_toplevels.contains(&other.top.id()),
+        ),
+        (
+            false,
+            false,
+            true,
+            h.out_b,
+            2,
+            Some(parent.id),
+            true,
+            false,
+            true,
+            true,
+            false,
+            false,
+        ),
+        "parent must receive focus and activation instead of last-focused sibling when child stays hidden"
+    );
+}
