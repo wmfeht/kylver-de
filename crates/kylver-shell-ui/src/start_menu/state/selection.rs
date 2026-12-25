@@ -122,6 +122,9 @@ pub(super) fn missing_selection_announcement(label: &str) -> String {
     format!("{label} is no longer available · select another item")
 }
 
+// One logical pixel plus tolerance for wl_fixed_t and fractional-scale rounding.
+const KEYBOARD_POINTER_DEAD_ZONE: f32 = 1.0 + 0.01;
+
 impl StartMenuState {
     fn underlying_pane(&self) -> Pane {
         match (&self.mode, self.home_focus) {
@@ -222,6 +225,7 @@ impl StartMenuState {
         let prev_pane = self.active_pane();
         self.clear_selection_missing(Pane::Menu);
         self.focus_home_pane(prev_pane, Pane::Menu);
+        self.keyboard_selection = false;
         self.tree_selected = idx;
     }
 
@@ -229,16 +233,19 @@ impl StartMenuState {
         let prev_pane = self.active_pane();
         self.clear_selection_missing(Pane::Pinned);
         self.focus_home_pane(prev_pane, Pane::Pinned);
+        self.keyboard_selection = false;
         self.pinned_selected = idx;
     }
 
     pub fn select_browse_row(&mut self, idx: usize) {
         self.clear_selection_missing(Pane::Browse);
+        self.keyboard_selection = false;
         self.browse_selected = idx;
     }
 
     pub fn select_search_row(&mut self, idx: usize) {
         self.clear_selection_missing(Pane::Search);
+        self.keyboard_selection = false;
         self.search_selected = idx;
     }
 
@@ -392,17 +399,32 @@ impl StartMenuState {
         }
     }
 
+    pub(super) fn reset_pointer_tracking(&mut self) {
+        self.last_pointer_pos = None;
+        self.keyboard_selection = false;
+    }
+
     fn pointer_moved(&mut self, pos: PointerPress) -> bool {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return false;
+        }
         let next = (pos.x, pos.y);
-        let dead_zone = if self.keyboard_selection { 1.0 } else { 0.0 };
-        if self
-            .last_pointer_pos
-            .is_some_and(|(x, y)| (pos.x - x).abs().max((pos.y - y).abs()) <= dead_zone)
-        {
+        if self.keyboard_selection {
+            let Some((x, y)) = self.last_pointer_pos else {
+                self.last_pointer_pos = Some(next);
+                return false;
+            };
+            if (pos.x - x).abs().max((pos.y - y).abs()) <= KEYBOARD_POINTER_DEAD_ZONE {
+                return false;
+            }
+            self.last_pointer_pos = Some(next);
+            self.keyboard_selection = false;
+            return true;
+        }
+        if self.last_pointer_pos == Some(next) {
             return false;
         }
         self.last_pointer_pos = Some(next);
-        self.keyboard_selection = false;
         true
     }
 
@@ -418,7 +440,7 @@ impl StartMenuState {
     }
 
     fn hover(&mut self, pane: Pane, idx: usize, pos: PointerPress) -> bool {
-        if !self.pointer_moved(pos) || idx >= self.pane_len(pane) {
+        if idx >= self.pane_len(pane) || !self.pointer_moved(pos) {
             return false;
         }
         let prev_pane = self.active_pane();

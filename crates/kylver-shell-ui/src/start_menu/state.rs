@@ -578,7 +578,7 @@ impl StartMenuState {
         self.context_menu = None;
         self.clear_status_hint();
         self.selection_missing.clear_all();
-        self.last_pointer_pos = None;
+        self.reset_pointer_tracking();
         self.rebuild_all();
     }
 
@@ -592,7 +592,7 @@ impl StartMenuState {
 
     fn reset_hidden_state(&mut self) {
         self.context_menu = None;
-        self.last_pointer_pos = None;
+        self.reset_pointer_tracking();
         self.query.clear();
         self.clear_status_hint();
         self.selection_missing.clear_all();

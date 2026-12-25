@@ -111,7 +111,7 @@ impl StartMenuState {
         self.clear_status_hint();
         self.clear_all_selection_missing();
         self.context_menu = None;
-        self.last_pointer_pos = None;
+        self.reset_pointer_tracking();
         self.release_scrollbars();
         self.home_focus = HomeFocus::Menu;
         self.tree_selected = 0;
@@ -188,6 +188,7 @@ impl StartMenuState {
         self.select_root();
         self.home_focus = HomeFocus::Menu;
         self.tree_selected = 0;
+        self.keyboard_selection = self.last_pointer_pos.is_some();
         self.active_route_key = Some(self.current_route_key());
         self.rebuild_all();
         if let Some(tx) = tx {
@@ -246,6 +247,7 @@ impl StartMenuState {
         {
             self.browse_selected = idx;
         }
+        self.keyboard_selection = self.last_pointer_pos.is_some();
         if let Some(tx) = tx {
             tx.focus(QUERY_FIELD_KEY, true);
         }
@@ -263,6 +265,7 @@ impl StartMenuState {
         {
             self.tree_selected = idx;
         }
+        self.keyboard_selection = self.last_pointer_pos.is_some();
         self.clamp_selections();
     }
 
@@ -306,7 +309,7 @@ impl StartMenuState {
         self.clear_selection_missing(Pane::Menu);
         self.sync_announcement_for_pane_switch(prev_pane, Pane::Menu);
         self.context_menu = None;
-        self.last_pointer_pos = None;
+        self.reset_pointer_tracking();
         self.active_route_key = Some(self.current_route_key());
         self.rebuild_all();
     }

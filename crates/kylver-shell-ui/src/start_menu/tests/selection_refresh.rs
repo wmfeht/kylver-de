@@ -901,6 +901,7 @@ fn hovering_opposite_home_pane_clears_stale_hint_and_preserves_invalidation() {
     let mut menu = invalidated_pinned_pane();
     let mut hovered = false;
     menu.update(|state| {
+        let _ = state.hover_tree_row(0, PointerPress { x: 30.0, y: 80.0 });
         hovered = state.hover_tree_row(0, PointerPress { x: 40.0, y: 80.0 });
     });
     assert!(hovered);
