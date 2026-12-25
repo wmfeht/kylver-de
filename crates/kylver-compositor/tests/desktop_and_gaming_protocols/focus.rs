@@ -320,19 +320,7 @@ pub(super) fn redirect_parent_click() {
 
     // Click directly on an exposed corner of parent window P (outside modal M's bounds):
     // focus MUST redirect back to modal M (parent P must NOT steal focus!).
-    let click_x = f64::from(parent_rect.x + 24.0);
-    let click_y = f64::from(parent_rect.y + parent_rect.height - 24.0);
-    click(&mut desktop, (click_x, click_y), 100);
-
-    assert_eq!(
-        desktop.state.core.focused_window(),
-        Some(modal_id),
-        "clicking parent window while modal child is open MUST redirect focus to modal child"
-    );
-    assert!(
-        desktop.state.last_visual_bell().is_some(),
-        "clicking modal-blocked parent should pulse visual bell"
-    );
+    assert_parent_click_bell_modes(&mut desktop, parent_rect, modal_id);
 
     // Destroy modal child M -> parent P automatically regains focus!
     m_dlg.destroy();
@@ -344,6 +332,34 @@ pub(super) fn redirect_parent_click() {
         desktop.state.core.focused_window(),
         Some(parent_id),
         "destroying modal child MUST restore focus to parent window"
+    );
+}
+
+fn assert_parent_click_bell_modes(desktop: &mut Desktop, parent_rect: Rect, modal_id: WindowId) {
+    let click_x = f64::from(parent_rect.x + 24.0);
+    let click_y = f64::from(parent_rect.y + parent_rect.height - 24.0);
+    desktop
+        .state
+        .set_system_bell_mode(kylver_tokens::SystemBellMode::Off);
+    click(desktop, (click_x, click_y), 100);
+    assert_eq!(
+        desktop.state.core.focused_window(),
+        Some(modal_id),
+        "clicking parent window while modal child is open MUST redirect focus to modal child"
+    );
+    assert!(
+        desktop.state.last_visual_bell().is_none(),
+        "Off mode must suppress visual bell on modal-blocked parent click"
+    );
+
+    desktop
+        .state
+        .set_system_bell_mode(kylver_tokens::SystemBellMode::Visual);
+    click(desktop, (click_x, click_y), 120);
+    assert_eq!(desktop.state.core.focused_window(), Some(modal_id));
+    assert!(
+        desktop.state.last_visual_bell().is_some(),
+        "clicking modal-blocked parent should pulse visual bell when Visual mode is enabled"
     );
 }
 
@@ -372,6 +388,7 @@ pub(super) fn ring_background_bell() {
     assert_ne!(w_a, w_b);
 
     // Focus w_a on workspace 1 so w_b is unfocused on workspace 2.
+    state.set_system_bell_mode(kylver_tokens::SystemBellMode::Both);
     state.dispatch(Action::SwitchWorkspace(1));
     state.dispatch(Action::FocusWindow { id: w_a });
     assert_eq!(state.system_bell_count(), 0);

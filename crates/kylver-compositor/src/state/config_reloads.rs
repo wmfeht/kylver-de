@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::{
     frame_scheduling::FrameSchedulingConfig,
-    stash::{OverviewConfig, StashConfig, WorkspaceConfig},
+    stash::{OverviewConfig, StashConfig, SystemBellConfig, WorkspaceConfig},
     theme_watch::ThemeWatcher,
 };
 
@@ -111,13 +111,7 @@ impl KylverState {
     /// Reloads layered `workspace_count`, `[stash]`, `[overview]`, and `[compositor]` settings
     /// from `shell.toml` / `kylver.toml` default paths and applies them live.
     pub fn reload_shell_toml_config(&mut self) {
-        let ws_cfg = WorkspaceConfig::load_default();
-        self.set_stash_config(StashConfig::load_default());
-        self.set_overview_config(OverviewConfig::load_default());
-        self.set_workspace_count(ws_cfg.workspace_count);
-        self.set_workspace_switching(ws_cfg.workspace_switching);
-        self.set_frame_scheduling_config(FrameSchedulingConfig::load_default());
-        self.perf_telemetry_enabled = crate::stash::PerfTelemetryConfig::load_default().enabled;
+        self.reload_shell_toml_from_paths(&FrameSchedulingConfig::default_config_paths());
     }
 
     /// Reloads layered `workspace_count`, `[stash]`, `[overview]`, and `[compositor]` settings
@@ -129,6 +123,7 @@ impl KylverState {
         self.set_workspace_count(ws_cfg.workspace_count);
         self.set_workspace_switching(ws_cfg.workspace_switching);
         self.set_frame_scheduling_config(FrameSchedulingConfig::load_layered(paths));
+        self.set_system_bell_mode(SystemBellConfig::load_layered(paths).system_bell_mode);
         self.perf_telemetry_enabled =
             crate::stash::PerfTelemetryConfig::load_layered(paths).enabled;
     }
@@ -191,9 +186,8 @@ impl KylverState {
         }
         let prev = self.theme_store.snapshot();
         let next = self.theme_store.reload();
-        if prev.tokens == next.tokens
-            && prev.active_preset == next.active_preset
-            && prev.wallpaper_config == next.wallpaper_config
+        if (&prev.tokens, &prev.active_preset, &prev.wallpaper_config)
+            == (&next.tokens, &next.active_preset, &next.wallpaper_config)
         {
             return;
         }

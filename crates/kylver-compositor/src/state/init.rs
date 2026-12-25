@@ -105,8 +105,8 @@ use crate::{
 };
 
 use super::{
-    BackendStartup, KylverState, MAX_RECENT_INPUT_SERIALS, StartupPaths, XdgOutputManager,
-    build_input_watcher, client_is_sandboxed,
+    BackendStartup, KylverState, MAX_RECENT_INPUT_SERIALS, StartupPaths, SystemBellPlayer,
+    XdgOutputManager, build_input_watcher, client_is_sandboxed,
 };
 
 // Keep the public state flat for disjoint borrows. Declare each startup bundle once and
@@ -231,6 +231,8 @@ state_parts! {
         image_capture: ImageCopyCaptureManager,
         perf: PerfMonitor,
         perf_telemetry_enabled: bool,
+        system_bell_mode: kylver_tokens::SystemBellMode,
+        system_bell_player: SystemBellPlayer,
         monitor_store: MonitorConfigStore,
         hdr_store: HdrConfigStore,
         hdr_watcher: Option<ThemeWatcher>,
@@ -264,7 +266,7 @@ state_parts! {
         suppressed_tablet_tip,
         modal_windows, headless_modal_parents, xdg_dialog_surfaces, pending_toplevel_placement, unmapped_wayland_toplevels,
         pending_compositor_resize_serial, suppress_compositor_resize_serial_for,
-        pending_resize_anchors, broker_activity, broker_badge, last_visual_bell, system_bell_count, pending_bell_event,
+        pending_resize_anchors, broker_activity, broker_badge, last_visual_bell, last_audible_bell, system_bell_count, system_bell_sound_count, pending_bell_event,
         bell_last_ring_by_client, bell_last_unattributed_ring,
         dmabuf_global, capture_dmabuf_formats, capture_dmabuf_dev_t, drm_syncobj_state,
         pending_syncobj_sources, app_catalog_cache, pending_ghost_launches,
@@ -725,22 +727,13 @@ fn init_runtime(
     }
 }
 
-fn init_desktop_services() -> DesktopServices {
+fn init_rules_store_and_watcher() -> (WindowRuleStore, Option<ThemeWatcher>) {
     #[cfg(test)]
-    let (hdr_store, hdr_watcher) = (HdrConfigStore::in_memory(), None);
+    {
+        (WindowRuleStore::in_memory(Vec::new()), None)
+    }
     #[cfg(not(test))]
-    let (hdr_store, hdr_watcher) = {
-        let store = HdrConfigStore::load_default();
-        let watcher = store
-            .path()
-            .map(Path::to_path_buf)
-            .and_then(|path| init_single_file_watcher(path, "hdr.toml"));
-        (store, watcher)
-    };
-    #[cfg(test)]
-    let (rules_store, rules_watcher) = (WindowRuleStore::in_memory(Vec::new()), None);
-    #[cfg(not(test))]
-    let (rules_store, rules_watcher) = {
+    {
         let store = WindowRuleStore::load_default();
         for err in store.last_errors() {
             warn!(
@@ -765,11 +758,44 @@ fn init_desktop_services() -> DesktopServices {
             }
         };
         (store, watcher)
+    }
+}
+
+fn init_system_bell_settings() -> (kylver_tokens::SystemBellMode, SystemBellPlayer) {
+    #[cfg(test)]
+    {
+        (
+            kylver_tokens::SystemBellMode::default(),
+            SystemBellPlayer::disabled(),
+        )
+    }
+    #[cfg(not(test))]
+    {
+        (
+            crate::stash::SystemBellConfig::load_default().system_bell_mode,
+            SystemBellPlayer::system(),
+        )
+    }
+}
+
+fn init_desktop_services() -> DesktopServices {
+    #[cfg(test)]
+    let (hdr_store, hdr_watcher) = (HdrConfigStore::in_memory(), None);
+    #[cfg(not(test))]
+    let (hdr_store, hdr_watcher) = {
+        let store = HdrConfigStore::load_default();
+        let watcher = store
+            .path()
+            .map(Path::to_path_buf)
+            .and_then(|path| init_single_file_watcher(path, "hdr.toml"));
+        (store, watcher)
     };
+    let (rules_store, rules_watcher) = init_rules_store_and_watcher();
     #[cfg(test)]
     let sync_opacity_cache = super::transparency::ActiveSyncOpacityCache::default();
     #[cfg(not(test))]
     let sync_opacity_cache = super::transparency::ActiveSyncOpacityCache::load_default();
+    let (system_bell_mode, system_bell_player) = init_system_bell_settings();
     DesktopServices {
         shell: ShellProtocolState::new(),
         shell_ownership_mode: ShellOwnershipMode::Disabled,
@@ -779,6 +805,8 @@ fn init_desktop_services() -> DesktopServices {
         image_capture: ImageCopyCaptureManager::new(),
         perf: PerfMonitor::new(),
         perf_telemetry_enabled: crate::stash::PerfTelemetryConfig::load_default().enabled,
+        system_bell_mode,
+        system_bell_player,
         monitor_store: MonitorConfigStore::load_default(),
         hdr_store,
         hdr_watcher,

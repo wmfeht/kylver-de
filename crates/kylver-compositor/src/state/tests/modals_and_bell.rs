@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_tokens::SystemBellMode;
+
 use super::*;
 use wayland_protocols::xdg::{
     dialog::v1::client::{xdg_dialog_v1::XdgDialogV1, xdg_wm_dialog_v1::XdgWmDialogV1},
@@ -158,6 +160,7 @@ fn xdg_dialog_modal_floats_above_parent_intercepts_focus_and_restores_parent_foc
     });
 
     // Attempting to focus parent P via Action::FocusWindow redirects to modal M1 and pulses bell.
+    state.set_system_bell_mode(SystemBellMode::Visual);
     assert!(state.last_visual_bell().is_none());
     state.dispatch(Action::FocusWindow { id: parent_id });
     assert_eq!(state.core.focused_window(), Some(modal1_id));
@@ -251,6 +254,7 @@ fn assert_bell_decay(state: &KylverState, t1: Instant) {
 fn xdg_system_bell_rate_limits_marks_unfocused_urgent_and_respects_lock() {
     let (mut display, mut state, mut client) =
         desktop("kylver-system-bell-test", Size::new(1280, 720));
+    state.set_system_bell_mode(SystemBellMode::Both);
     let shell = client.shell(6, 6);
     let bell = client.bind::<XdgSystemBellV1>(1);
     let first = shell.window();
