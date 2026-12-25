@@ -39,6 +39,7 @@ fn control(path: &str, role: &str, actionable: bool, bounds: Option<[f64; 4]>) -
     AtSpiControl {
         object_path: path.to_owned(),
         role: role.to_owned(),
+        name: None,
         actionable,
         bounds_window_relative: bounds,
     }

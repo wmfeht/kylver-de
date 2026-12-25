@@ -50,6 +50,7 @@ const DEFAULT_WAIT_TIMEOUT_MS: u64 = 5000;
 pub struct LiveSession {
     shell: LiveShell,
     compositor: LiveCompositorClient,
+    dbus_address: zbus::Address,
     granted: Vec<String>,
     granted_set: HashSet<String>,
     deadline: Instant,
@@ -125,6 +126,7 @@ impl LiveSession {
         Some(Self {
             shell,
             compositor,
+            dbus_address: endpoints.dbus_address.clone(),
             granted,
             granted_set,
             deadline,
@@ -189,7 +191,7 @@ impl LiveSession {
     }
 
     pub fn doctor_windows(&mut self) -> (Vec<GrantedWindow>, AtSpiSnapshot) {
-        let atspi = atspi::probe_atspi_snapshot();
+        let atspi = atspi::probe_atspi_snapshot_at(&self.dbus_address);
         if !self.has_capability("inspect") || self.check_alive().is_err() {
             return (Vec::new(), atspi);
         }
@@ -293,17 +295,25 @@ impl LiveSession {
             .capture_window(window_id, req.region_px, self.deadline)
             .map_err(|err| self.map_client_err(err))?;
         let capture_id = self.refs.alloc_capture_id();
-        let controls = self.bound_controls_for(window_id);
+        let (origin_logical, scale_120) = self.capture_geometry(window_id);
+        let controls = if req.annotate.is_some() {
+            self.refresh_bound_controls_for(window_id)
+        } else {
+            Vec::new()
+        };
+        let crop_offset_px = req.region_px.map_or([0, 0], |[x, y, _, _]| [x, y]);
         let annotated = maybe_annotate(AnnotateInput {
             capture_id: &capture_id,
             frame_seq: payload.frame_seq,
             structural_revision: payload.structural_revision,
             png_bytes: payload.png,
             size: [payload.width, payload.height],
+            origin_logical,
+            scale_120,
+            crop_offset_px,
             annotation: req.annotate.as_ref(),
             controls: &controls,
         })?;
-        let (origin_logical, scale_120) = self.capture_geometry(window_id);
         self.store_and_deliver(
             CaptureDelivery {
                 capture_id,
@@ -343,6 +353,9 @@ impl LiveSession {
             structural_revision: source.structural_revision,
             png_bytes: cropped,
             size: [width, height],
+            origin_logical: [0.0, 0.0],
+            scale_120: 120,
+            crop_offset_px: [0, 0],
             annotation: req.annotate.as_ref(),
             controls: &[],
         })?;
@@ -626,7 +639,7 @@ impl LiveSession {
             .resolve_window(token)
             .cloned()
             .ok_or(LiveError::Code(ErrorCode::StaleTarget))?;
-        let atspi = atspi::probe_atspi_snapshot();
+        let atspi = atspi::probe_atspi_snapshot_at(&self.dbus_address);
         self.refs.store_atspi(atspi.clone());
         let Some(pid) = NonZeroU32::new(window.info.pid) else {
             return Ok(unavailable_window_json(
@@ -836,6 +849,12 @@ impl LiveSession {
         snapshot
             .focused_window
             .ok_or(LiveError::Code(ErrorCode::NotFound))
+    }
+
+    fn refresh_bound_controls_for(&mut self, window_id: u64) -> Vec<binding::BoundControl> {
+        let atspi = atspi::probe_atspi_snapshot_at(&self.dbus_address);
+        self.refs.store_atspi(atspi);
+        self.bound_controls_for(window_id)
     }
 
     fn bound_controls_for(&self, window_id: u64) -> Vec<binding::BoundControl> {
@@ -1051,7 +1070,10 @@ fn build_capture_meta(delivery: &CaptureDelivery) -> Value {
                 })
             })
             .collect();
-        value["marks"] = json!(marks);
+        value["control_map"] = json!({
+            "capture": delivery.capture_id,
+            "marks": marks,
+        });
     }
     if let (Some(dst), Some(src)) = (value.as_object_mut(), delivery.extra.as_object()) {
         for (k, v) in src {

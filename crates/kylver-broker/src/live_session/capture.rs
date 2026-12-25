@@ -8,6 +8,7 @@ use crate::capture::annotate::{AnnotationRequest, MarkCandidate, annotate_captur
 use crate::capture::auth::CapturedFrame;
 use crate::capture::{FrameIdentity, Rect, RgbaFrame, SurfaceGeometry};
 
+use super::atspi::is_password_role;
 use super::refs::StoredMark;
 
 pub struct AnnotateOutcome {
@@ -98,6 +99,9 @@ pub struct AnnotateInput<'a> {
     pub structural_revision: u64,
     pub png_bytes: Vec<u8>,
     pub size: [u32; 2],
+    pub origin_logical: [f64; 2],
+    pub scale_120: u32,
+    pub crop_offset_px: [u32; 2],
     pub annotation: Option<&'a Annotation>,
     pub controls: &'a [BoundControl],
 }
@@ -115,7 +119,7 @@ pub fn maybe_annotate(input: AnnotateInput<'_>) -> Result<AnnotateOutcome, Error
         return Err(ErrorCode::Unsupported);
     }
     let captured = build_captured_frame(&input)?;
-    let candidates = build_mark_candidates(input.controls);
+    let candidates = build_mark_candidates(input.controls, input.origin_logical);
     let req = annotation_request(annotation);
     let annotated = annotate_capture(&captured, &candidates, &req)?;
     let marks = annotated
@@ -138,6 +142,13 @@ pub fn maybe_annotate(input: AnnotateInput<'_>) -> Result<AnnotateOutcome, Error
 
 fn build_captured_frame(input: &AnnotateInput<'_>) -> Result<CapturedFrame, ErrorCode> {
     let frame = decode_png(&input.png_bytes)?;
+    let scale_120 = input.scale_120.max(1);
+    let full_w = frame.width().saturating_add(input.crop_offset_px[0]);
+    let full_h = frame.height().saturating_add(input.crop_offset_px[1]);
+    let logical_w =
+        ((u64::from(full_w) * 120 + u64::from(scale_120) / 2) / u64::from(scale_120)).max(1) as u32;
+    let logical_h =
+        ((u64::from(full_h) * 120 + u64::from(scale_120) / 2) / u64::from(scale_120)).max(1) as u32;
     Ok(CapturedFrame {
         capture_id: input.capture_id.to_owned(),
         surface: String::new(),
@@ -151,34 +162,47 @@ fn build_captured_frame(input: &AnnotateInput<'_>) -> Result<CapturedFrame, Erro
         },
         geometry: SurfaceGeometry {
             origin_logical: [0.0, 0.0],
-            size_logical: [frame.width(), frame.height()],
-            scale_120: 120,
+            size_logical: [logical_w, logical_h],
+            scale_120,
             transform: 0,
         },
         surface_origin_px: [0, 0],
-        crop_offset_px: [0, 0],
+        crop_offset_px: input.crop_offset_px,
         native_frame: frame,
         png: input.png_bytes.clone(),
     })
 }
 
-fn build_mark_candidates(controls: &[BoundControl]) -> Vec<MarkCandidate> {
+fn build_mark_candidates(
+    controls: &[BoundControl],
+    origin_logical: [f64; 2],
+) -> Vec<MarkCandidate> {
     controls
         .iter()
         .enumerate()
-        .map(|(idx, control)| MarkCandidate {
-            id: (idx + 1) as u32,
-            role: control.role.clone(),
-            name: None,
-            name_status: NameStatus::Missing,
-            states: Vec::new(),
-            actions: Vec::new(),
-            bounds_logical: control.bounds_logical,
-            visible: true,
-            enabled: true,
-            interactive: true,
-            key: Some(control.object_path.clone()),
-            parent: None,
+        .map(|(idx, control)| {
+            let name_status = if control.name.is_some() {
+                NameStatus::Ok
+            } else if is_password_role(&control.role) {
+                NameStatus::Redacted
+            } else {
+                NameStatus::Missing
+            };
+            let [x, y, w, h] = control.bounds_logical;
+            MarkCandidate {
+                id: (idx + 1) as u32,
+                role: control.role.clone(),
+                name: control.name.clone(),
+                name_status,
+                states: Vec::new(),
+                actions: Vec::new(),
+                bounds_logical: [x - origin_logical[0], y - origin_logical[1], w, h],
+                visible: true,
+                enabled: true,
+                interactive: true,
+                key: Some(control.object_path.clone()),
+                parent: None,
+            }
         })
         .collect()
 }

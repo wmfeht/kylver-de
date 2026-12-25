@@ -34,6 +34,7 @@ pub struct GrantedWindow {
 pub struct AtSpiControl {
     pub object_path: String,
     pub role: String,
+    pub name: Option<String>,
     pub actionable: bool,
     pub bounds_window_relative: Option<[f64; 4]>,
 }
@@ -93,6 +94,7 @@ pub enum BindingReason {
 pub struct BoundControl {
     pub object_path: String,
     pub role: String,
+    pub name: Option<String>,
     pub bounds_logical: [f64; 4],
 }
 
@@ -318,6 +320,7 @@ fn transform_control(control: &AtSpiControl, window: &GrantedWindow) -> Option<B
     Some(BoundControl {
         object_path: control.object_path.clone(),
         role: control.role.clone(),
+        name: control.name.clone(),
         bounds_logical,
     })
 }

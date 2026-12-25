@@ -221,6 +221,7 @@ mod tests {
                 vec![AtSpiControl {
                     object_path: "/win/10/btn".to_owned(),
                     role: "push button".to_owned(),
+                    name: None,
                     actionable: true,
                     bounds_window_relative: Some([10.0, 10.0, 100.0, 32.0]),
                 }],
@@ -232,6 +233,7 @@ mod tests {
                 vec![AtSpiControl {
                     object_path: "/win/20/frame".to_owned(),
                     role: "frame".to_owned(),
+                    name: None,
                     actionable: false,
                     bounds_window_relative: Some(bounds),
                 }],

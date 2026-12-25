@@ -179,7 +179,7 @@ impl LiveRefs {
                     window_id,
                     object_path: control.object_path.clone(),
                     role: control.role.clone(),
-                    name: None,
+                    name: control.name.clone(),
                     bounds_logical: control.bounds_logical,
                 },
             );
