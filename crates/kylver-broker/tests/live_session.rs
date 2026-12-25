@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "live_session/atspi.rs"]
+mod atspi;
 #[path = "live_session/mock.rs"]
 mod mock;
 

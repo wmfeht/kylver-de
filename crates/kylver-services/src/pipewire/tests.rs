@@ -4,93 +4,73 @@ use super::*;
 
 #[test]
 fn normalizes_dbfs_and_clamps_volume() {
-    assert!((normalize_dbfs(-96.0) - 0.0).abs() < 1e-6);
-    assert!((normalize_dbfs(-45.0) - 0.0).abs() < 1e-6);
-    assert!((normalize_dbfs(-30.0) - 0.5).abs() < 1e-6);
-    assert!((normalize_dbfs(-15.0) - 1.0).abs() < 1e-6);
-    assert!((normalize_dbfs(f64::NAN) - 0.0).abs() < 1e-6);
+    for (db, expected) in [
+        (-96.0, 0.0),
+        (-45.0, 0.0),
+        (-30.0, 0.5),
+        (-15.0, 1.0),
+        (f64::NAN, 0.0),
+    ] {
+        assert!((normalize_dbfs(db) - expected).abs() < 1e-6);
+    }
 
     let loud = 32_767i16.to_le_bytes();
     assert!(pcm_s16le_peak_dbfs(&loud) > -0.1);
     assert!((pcm_s16le_peak_dbfs(&[0, 0, 0, 0]) - DBFS_SILENCE).abs() < 1e-6);
 
-    assert_eq!(volume_to_percent(0.75), 75);
-    assert_eq!(volume_to_percent(2.5), 150);
-    assert_eq!(volume_to_percent(-1.0), 0);
-    assert_eq!(volume_to_percent(f64::NAN), 0);
+    assert_eq!(
+        [
+            volume_to_percent(0.75),
+            volume_to_percent(2.5),
+            volume_to_percent(-1.0),
+            volume_to_percent(f64::NAN),
+        ],
+        [75, 150, 0, 0]
+    );
 }
 
 #[test]
 fn parses_pw_dump_sinks_sources_streams_and_defaults() {
     let dump = r#"[
-        {
-            "id": 10,
-            "type": "PipeWire:Interface:Metadata",
-            "props": { "metadata.name": "default" },
-            "metadata": [
-                { "key": "default.audio.sink", "value": { "name": "alsa_output.speakers" } },
-                { "key": "default.audio.source", "value": { "name": "alsa_input.mic" } }
-            ]
-        },
-        {
-            "id": 42,
-            "type": "PipeWire:Interface:Node",
-            "info": {
-                "state": "running",
-                "props": {
-                    "node.name": "alsa_output.speakers",
-                    "node.description": "Built-in Speakers",
-                    "media.class": "Audio/Sink"
-                },
-                "params": {
-                    "Props": [{ "mute": false, "channelVolumes": [0.125, 0.125] }]
-                }
-            }
-        },
-        {
-            "id": 43,
-            "type": "PipeWire:Interface:Node",
-            "info": {
-                "state": "idle",
-                "props": {
-                    "node.name": "alsa_input.mic",
-                    "node.description": "USB Mic",
-                    "media.class": "Audio/Source"
-                },
-                "params": {
-                    "Props": [{ "mute": true, "channelVolumes": [1.0] }]
-                }
-            }
-        },
-        {
-            "id": 44,
-            "type": "PipeWire:Interface:Node",
-            "info": {
-                "state": "running",
-                "props": {
-                    "node.name": "spotify",
-                    "media.class": "Stream/Output/Audio",
-                    "application.name": "Spotify"
-                }
-            }
-        }
+        {"id":10,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[
+            {"key":"default.audio.sink","value":{"name":"alsa_output.speakers"}},
+            {"key":"default.audio.source","value":{"name":"alsa_input.mic"}}
+        ]},
+        {"id":42,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"alsa_output.speakers","node.description":"Built-in Speakers","media.class":"Audio/Sink"},"params":{"Props":[{"mute":false,"channelVolumes":[0.125,0.125]}]}}},
+        {"id":43,"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{"node.name":"alsa_input.mic","node.description":"USB Mic","media.class":"Audio/Source"},"params":{"Props":[{"mute":true,"channelVolumes":[1.0]}]}}},
+        {"id":44,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"spotify","media.class":"Stream/Output/Audio","application.name":"Spotify"}}}
     ]"#;
 
     let parsed = parse_pw_dump_audio(dump).expect("parse pw-dump");
-    assert_eq!(parsed.sinks.len(), 1);
-    assert_eq!(parsed.default_sink_id, Some(42));
     // cbrt(0.125) == 0.5 -> 50%
-    assert_eq!(parsed.sinks[0].volume_pct, 50);
-    assert!(parsed.sinks[0].is_default);
-    assert_eq!(parsed.sources.len(), 1);
-    assert_eq!(parsed.default_source_id, Some(43));
-    assert!(parsed.sources[0].muted);
+    assert_eq!(
+        (
+            parsed.sinks.len(),
+            parsed.default_sink_id,
+            parsed.sinks[0].volume_pct,
+            parsed.sinks[0].is_default,
+        ),
+        (1, Some(42), 50, true)
+    );
+    assert_eq!(
+        (
+            parsed.sources.len(),
+            parsed.default_source_id,
+            parsed.sources[0].muted,
+        ),
+        (1, Some(43), true)
+    );
 
     let snap = build_snapshot_from_pw_dump(parsed, MicPeakSnapshot::default(), true);
-    assert_eq!(snap.active_playback_apps, vec!["Spotify".to_owned()]);
-    assert_eq!(snap.playback_streams().len(), 1);
-    assert!(snap.default_sink().is_some());
-    assert!(snap.default_source().is_some());
+    assert_eq!(
+        (
+            snap.active_playback_apps.as_slice(),
+            snap.playback_streams().len(),
+            snap.default_sink().is_some(),
+            snap.default_source().is_some(),
+        ),
+        (&["Spotify".to_owned()][..], 1, true, true)
+    );
 }
 
 const CLIENT_AND_VIDEO_DUMP: &str = r#"[
@@ -185,10 +165,15 @@ fn resolves_kernel_sec_pid_via_client_id_ignoring_spoofed_application_pid_and_de
  {
     let parsed = parse_pw_dump_audio(CLIENT_AND_VIDEO_DUMP).expect("parse pw-dump");
     let n200 = parsed.nodes.iter().find(|n| n.id == 200).expect("node 200");
-    assert_eq!(n200.sec_pid, Some(4242));
-    assert!(n200.is_active_playback);
-    assert!(n200.is_active_media_stream());
-    assert!(!n200.is_active_video_stream);
+    assert_eq!(
+        (
+            n200.sec_pid,
+            n200.is_active_playback,
+            n200.is_active_media_stream(),
+            n200.is_active_video_stream,
+        ),
+        (Some(4242), true, true, false)
+    );
 
     let s200 = parsed
         .streams
@@ -198,19 +183,34 @@ fn resolves_kernel_sec_pid_via_client_id_ignoring_spoofed_application_pid_and_de
     assert_eq!(s200.sec_pid, Some(4242));
 
     let n201 = parsed.nodes.iter().find(|n| n.id == 201).expect("node 201");
-    assert_eq!(n201.sec_pid, Some(5150));
-    assert!(n201.is_active_video_stream);
-    assert!(n201.is_active_media_stream());
+    assert_eq!(
+        (
+            n201.sec_pid,
+            n201.is_active_video_stream,
+            n201.is_active_media_stream(),
+        ),
+        (Some(5150), true, true)
+    );
 
     let n202 = parsed.nodes.iter().find(|n| n.id == 202).expect("node 202");
-    assert_eq!(n202.sec_pid, Some(5150));
-    assert!(n202.is_active_video_stream);
-    assert!(n202.is_active_media_stream());
+    assert_eq!(
+        (
+            n202.sec_pid,
+            n202.is_active_video_stream,
+            n202.is_active_media_stream(),
+        ),
+        (Some(5150), true, true)
+    );
 
     let n203 = parsed.nodes.iter().find(|n| n.id == 203).expect("node 203");
-    assert_eq!(n203.sec_pid, Some(5150));
-    assert!(!n203.is_active_video_stream);
-    assert!(!n203.is_active_media_stream());
+    assert_eq!(
+        (
+            n203.sec_pid,
+            n203.is_active_video_stream,
+            n203.is_active_media_stream(),
+        ),
+        (Some(5150), false, false)
+    );
 
     // Never falls back to client-supplied application.process.id.
     let n204 = parsed.nodes.iter().find(|n| n.id == 204).expect("node 204");
@@ -231,10 +231,15 @@ fn stream_parser_handles_split_chunks_strings_and_back_to_back_arrays() {
 
     assert!(parser.push(part1).expect("part1").is_empty());
     let batches = parser.push(part2).expect("part2");
-    assert_eq!(batches.len(), 2);
-    assert_eq!(batches[0][0]["id"], 1);
-    assert_eq!(batches[1][0]["id"], 2);
-    assert!(batches[1][0]["info"].is_null());
+    assert_eq!(
+        (
+            batches.len(),
+            batches[0][0]["id"].as_u64(),
+            batches[1][0]["id"].as_u64(),
+            batches[1][0]["info"].is_null(),
+        ),
+        (2, Some(1), Some(2), true)
+    );
 }
 
 #[test]
@@ -242,86 +247,63 @@ fn accumulator_merges_updates_and_removes_deleted_objects() {
     let mut acc = monitor::PwDumpAccumulator::default();
     let initial: Vec<serde_json::Value> = serde_json::from_str(
         r#"[
-            {
-                "id": 10,
-                "type": "PipeWire:Interface:Metadata",
-                "props": { "metadata.name": "default" },
-                "metadata": [{ "key": "default.audio.sink", "value": { "name": "sink-a" } }]
-            },
-            {
-                "id": 42,
-                "type": "PipeWire:Interface:Node",
-                "info": {
-                    "state": "running",
-                    "props": { "node.name": "sink-a", "media.class": "Audio/Sink", "node.description": "Speakers" },
-                    "params": { "Props": [{ "mute": false, "channelVolumes": [1.0] }] }
-                }
-            },
-            {
-                "id": 99,
-                "type": "PipeWire:Interface:Link",
-                "info": { "state": "active" }
-            },
-            {
-                "id": 100,
-                "type": "PipeWire:Interface:Port",
-                "info": { "direction": "out" }
-            }
+            {"id":10,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[{"key":"default.audio.sink","value":{"name":"sink-a"}}]},
+            {"id":42,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"sink-a","media.class":"Audio/Sink","node.description":"Speakers"},"params":{"Props":[{"mute":false,"channelVolumes":[1.0]}]}}},
+            {"id":99,"type":"PipeWire:Interface:Link","info":{"state":"active"}},
+            {"id":100,"type":"PipeWire:Interface:Port","info":{"direction":"out"}}
         ]"#,
     )
     .expect("initial");
     assert!(acc.apply_batch(initial));
-    assert_eq!(acc.parse_audio().sinks[0].volume_pct, 100);
-    assert_eq!(acc.parse_audio().default_sink_id, Some(42));
+    let parsed = acc.parse_audio();
+    assert_eq!(
+        (parsed.sinks[0].volume_pct, parsed.default_sink_id),
+        (100, Some(42))
+    );
 
     let irrelevant_update: Vec<serde_json::Value> = serde_json::from_str(
         r#"[
-            { "id": 99, "type": "PipeWire:Interface:Link", "info": { "state": "paused" } },
-            { "id": 100, "type": "PipeWire:Interface:Port", "info": null },
-            { "id": 101, "type": "PipeWire:Interface:Module", "info": {} }
+            {"id":99,"type":"PipeWire:Interface:Link","info":{"state":"paused"}},
+            {"id":100,"type":"PipeWire:Interface:Port","info":null},
+            {"id":101,"type":"PipeWire:Interface:Module","info":{}}
         ]"#,
     )
     .expect("irrelevant");
     assert!(!acc.apply_batch(irrelevant_update));
 
     let partial_update: Vec<serde_json::Value> = serde_json::from_str(
-        r#"[{
-            "id": 42,
-            "type": "PipeWire:Interface:Node",
-            "info": {
-                "params": { "Props": [{ "mute": true, "channelVolumes": [0.125] }] }
-            }
-        }]"#,
+        r#"[{"id":42,"type":"PipeWire:Interface:Node","info":{"params":{"Props":[{"mute":true,"channelVolumes":[0.125]}]}}}]"#,
     )
     .expect("partial update");
     assert!(acc.apply_batch(partial_update));
     let parsed = acc.parse_audio();
-    assert_eq!(parsed.sinks.len(), 1);
-    assert_eq!(parsed.sinks[0].name, "sink-a");
-    assert_eq!(parsed.sinks[0].description, "Speakers");
-    assert_eq!(parsed.sinks[0].state, "running");
-    assert_eq!(parsed.sinks[0].volume_pct, 50);
-    assert!(parsed.sinks[0].muted);
-    assert_eq!(parsed.default_sink_id, Some(42));
+    assert_eq!(
+        (
+            parsed.sinks.len(),
+            parsed.sinks[0].name.as_str(),
+            parsed.sinks[0].description.as_str(),
+            parsed.sinks[0].state.as_str(),
+            parsed.sinks[0].volume_pct,
+            parsed.sinks[0].muted,
+            parsed.default_sink_id,
+        ),
+        (1, "sink-a", "Speakers", "running", 50, true, Some(42))
+    );
 
-    let null_prop_removal: Vec<serde_json::Value> = serde_json::from_str(
-        r#"[{
-            "id": 42,
-            "info": { "props": { "node.description": null } }
-        }]"#,
-    )
-    .expect("null prop");
+    let null_prop_removal: Vec<serde_json::Value> =
+        serde_json::from_str(r#"[{"id":42,"info":{"props":{"node.description":null}}}]"#)
+            .expect("null prop");
     assert!(acc.apply_batch(null_prop_removal));
     assert_eq!(acc.parse_audio().sinks[0].description, "sink-a");
 
     let removed_with_type: Vec<serde_json::Value> =
-        serde_json::from_str(r#"[{ "id": 42, "type": "PipeWire:Interface:Node", "info": null }]"#)
+        serde_json::from_str(r#"[{"id":42,"type":"PipeWire:Interface:Node","info":null}]"#)
             .expect("removed with type");
     assert!(acc.apply_batch(removed_with_type));
     assert!(acc.parse_audio().sinks.is_empty());
 
     let duplicate_remove: Vec<serde_json::Value> =
-        serde_json::from_str(r#"[{ "id": 42, "info": null }]"#).expect("duplicate remove");
+        serde_json::from_str(r#"[{"id":42,"info":null}]"#).expect("duplicate remove");
     assert!(!acc.apply_batch(duplicate_remove));
 }
 
@@ -546,4 +528,114 @@ fn agent_consent_requires_an_unambiguous_observed_default_sink() {
         invalid["info"]["params"]["Props"] = props;
         assert_eq!(inspect(json!([metadata, invalid])), None);
     }
+}
+
+#[test]
+fn inspect_default_output_detail_accepts_multi_props_alsa_sink() {
+    use serde_json::json;
+
+    let sink_name = "alsa_output.usb-Schiit_Audio_Schiit_Modi_3-00.analog-stereo";
+    let build = |props: serde_json::Value| {
+        json!([
+            {"id":10,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[{"subject":0,"key":"default.audio.sink","value":{"name":sink_name}}]},
+            {"id":57,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":sink_name,"media.class":"Audio/Sink"},"params":{"Props":props}}}
+        ])
+        .to_string()
+    };
+
+    let raw = build(json!([
+        {"volume":0.125,"mute":false,"channelVolumes":[0.125,0.125],"channelMap":["FL","FR"]},
+        {"device":"hw:1,0","deviceName":"USB Audio","cardName":"Schiit Modi 3","latencyOffsetNsec":0,"params":["audio.channels",2]}
+    ]));
+    assert_eq!(
+        dump::inspect_default_output_detail(&raw),
+        Some(dump::DefaultOutputInfo {
+            node_id: 57,
+            device_id: format!("57:{sink_name}"),
+            muted: false,
+            volume_pct: 50,
+        })
+    );
+
+    let split = build(json!([
+        {"mute":true},
+        {"channelVolumes":[1.0,1.0],"channelMap":["FL","FR"]},
+        {"device":"hw:1,0","latencyOffsetNsec":0}
+    ]));
+    assert_eq!(
+        dump::inspect_default_output_detail(&split),
+        Some(dump::DefaultOutputInfo {
+            node_id: 57,
+            device_id: format!("57:{sink_name}"),
+            muted: true,
+            volume_pct: 100,
+        })
+    );
+}
+
+#[test]
+fn inspect_default_output_detail_rejects_duplicate_mute_or_volume_props() {
+    use serde_json::json;
+
+    let cases = [
+        json!([{"mute":true,"volume":1.0},{"mute":false}]),
+        json!([{"mute":false,"volume":1.0},{"mute":null}]),
+        json!([{"mute":false,"channelVolumes":[0.5,0.5]},{"channelVolumes":[0.5,0.5]}]),
+        json!([{"mute":false,"volume":0.5},{"volume":0.5}]),
+        json!([{"mute":false,"channelVolumes":[0.5,0.5]},{"volume":0.5}]),
+    ];
+    for props in cases {
+        let raw = json!([
+            {"id":10,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[{"subject":0,"key":"default.audio.sink","value":{"name":"sink"}}]},
+            {"id":57,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"sink","media.class":"Audio/Sink"},"params":{"Props":props}}}
+        ])
+        .to_string();
+        assert_eq!(
+            dump::inspect_default_output_detail(&raw),
+            None,
+            "expected None for props {props}"
+        );
+    }
+}
+
+#[test]
+fn inspect_default_output_detail_rejects_missing_or_invalid_props() {
+    use serde_json::json;
+
+    let cases = [
+        json!([]),
+        json!([{"volume":1.0},{"device":"hw:1,0"}]),
+        json!([{"mute":"false","volume":1.0},{"device":"hw:1,0"}]),
+        json!([{"mute":1,"volume":1.0}]),
+        json!([{"mute":null,"volume":1.0}]),
+        json!([{"mute":false},{"device":"hw:1,0"}]),
+        json!([{"mute":false,"channelVolumes":[-0.1,0.5]}]),
+        json!([{"mute":false,"channelVolumes":[1.0,null]}]),
+        json!([{"mute":false,"channelVolumes":[]}]),
+        json!([{"mute":false,"channelVolumes":null,"volume":1.0}]),
+        json!([{"mute":false,"volume":-0.1}]),
+        json!([{"mute":false,"volume":1.0},null]),
+        json!([{"mute":false,"volume":1.0},"bad"]),
+        json!([{"mute":false,"volume":1.0},1]),
+        json!([{"mute":false,"volume":1.0},[]]),
+        json!([{"mute":false,"channelVolumes":[1e308,1e308]}]),
+    ];
+    for props in cases {
+        let raw = json!([
+            {"id":10,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[{"subject":0,"key":"default.audio.sink","value":{"name":"sink"}}]},
+            {"id":57,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"sink","media.class":"Audio/Sink"},"params":{"Props":props}}}
+        ])
+        .to_string();
+        assert_eq!(
+            dump::inspect_default_output_detail(&raw),
+            None,
+            "expected None for props {props}"
+        );
+    }
+
+    let nan_raw = r#"[
+        {"id":10,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[{"subject":0,"key":"default.audio.sink","value":{"name":"sink"}}]},
+        {"id":57,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"sink","media.class":"Audio/Sink"},"params":{"Props":[{"mute":false,"channelVolumes":[NaN,0.5]}]}}}
+    ]"#;
+    assert_eq!(dump::inspect_default_output_detail(nan_raw), None);
 }
