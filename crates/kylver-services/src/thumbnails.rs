@@ -48,9 +48,8 @@ const HEADER_READ_BYTES: usize = 64 * 1024;
 const MAX_JPEG_SEGMENTS: usize = 256;
 
 /// Supported image file extensions (lowercase, without leading dot).
-pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "jxl", "exr",
-];
+pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] =
+    &["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "jxl"];
 
 /// Supported video file extensions (lowercase, without leading dot).
 pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov", "m4v", "avi"];

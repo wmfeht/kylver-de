@@ -8,10 +8,10 @@ use kylver_gpu::{
     ExternalTextureRef, GpuError, OutputTransform, SceneCompositor, SceneFrame, SceneLoadOp,
     SceneResources, ShmTextureCache, VulkanHostContext,
 };
-use kylver_tokens::hdr::SdrEotfMode;
+use kylver_tokens::hdr::{SdrEotfMode, ToneMapOperator};
 use tracing::warn;
 
-use crate::color_management::{SurfaceColorDescription, SurfaceTransferFunction};
+use crate::color_management::SurfaceColorDescription;
 
 use super::hdr_resolve::OutputHdrFrameState;
 use super::output_wallpapers::WallpaperDrawLayer;
@@ -65,6 +65,41 @@ impl BlurColorTargetKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrepassHdrKey {
+    hdr_global_hash: u64,
+    calibrated_sdr_active: bool,
+    exposure_ev_bits: u32,
+    midtone_gamma_bits: u32,
+    rolloff_knee_bits: u32,
+    saturation_bits: u32,
+    black_level_offset_bits: u32,
+    tone_map: ToneMapOperator,
+    target_peak_nits_bits: Option<u32>,
+    source_max_nits_override_bits: Option<u32>,
+}
+
+impl PrepassHdrKey {
+    fn from_hdr_ctx(hdr_ctx: &OutputHdrFrameState) -> Self {
+        let hdr = &hdr_ctx.default_hdr;
+        Self {
+            hdr_global_hash: hdr_ctx.hdr_global_hash,
+            calibrated_sdr_active: hdr_ctx.calibrated_sdr_active,
+            exposure_ev_bits: hdr.exposure_ev.to_bits(),
+            midtone_gamma_bits: hdr.midtone_gamma.to_bits(),
+            rolloff_knee_bits: hdr.rolloff_knee.to_bits(),
+            saturation_bits: hdr.saturation.to_bits(),
+            black_level_offset_bits: hdr.black_level_offset.to_bits(),
+            tone_map: hdr.tone_map,
+            target_peak_nits_bits: hdr.target_peak_nits.as_option().map(f32::to_bits),
+            source_max_nits_override_bits: hdr
+                .source_max_nits_override
+                .as_option()
+                .map(f32::to_bits),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WallpaperBlurSignature {
     source_buffer_id: ClientBufferId,
     source_gen: Option<u64>,
@@ -72,7 +107,7 @@ struct WallpaperBlurSignature {
     target_format: wgpu::TextureFormat,
     blur_px: u32,
     color_target: BlurColorTargetKey,
-    prepass_key: Option<(u32, u32, u32)>,
+    prepass_key: Option<PrepassHdrKey>,
 }
 
 struct BlurPrepassTarget {
@@ -375,11 +410,7 @@ impl OutputWallpaperBlurs {
         result: &mut WallpaperBlurFrameResult,
     ) -> Result<[bool; MAX_BLUR_LAYERS], GpuError> {
         let color_key = BlurColorTargetKey::from_target(req.color_target);
-        let prepass_hdr_key = (
-            req.hdr_ctx.effective_peak_nits.to_bits(),
-            req.hdr_ctx.desktop_sdr_white_nits.to_bits(),
-            req.hdr_ctx.calibration.min_luminance_nits.to_bits(),
-        );
+        let prepass_hdr_key = PrepassHdrKey::from_hdr_ctx(req.hdr_ctx);
         let mut used_slots = [false; MAX_BLUR_LAYERS];
 
         for draw in active_wallpaper_draws(req.wallpaper_draws, req.target_format)
@@ -614,9 +645,6 @@ fn classify_blur_draw(
     }
     let (is_linear_bt2020, needs_prepass) = match layer.hdr_color_desc {
         None => (false, false),
-        Some(desc) if is_hdr_target && desc.transfer == SurfaceTransferFunction::ExtLinear => {
-            (true, false)
-        }
         Some(_) => (is_hdr_target, true),
     };
     Some(ClassifiedBlurDraw {
@@ -662,6 +690,7 @@ fn max_tiled_blur_px(ordered_windows: &[OrderedVisibleWindow]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color_management::SurfaceTransferFunction;
 
     #[test]
     fn active_wallpaper_draws_skips_near_zero_and_retains_newest_layers() {
@@ -718,7 +747,7 @@ mod tests {
 
         let ext_on_hdr = classify_blur_draw(&ext_linear, true).expect("ext on hdr");
         assert!(ext_on_hdr.is_linear_bt2020);
-        assert!(!ext_on_hdr.needs_prepass);
+        assert!(ext_on_hdr.needs_prepass);
 
         let ext_on_sdr = classify_blur_draw(&ext_linear, false).expect("ext on sdr");
         assert!(!ext_on_sdr.is_linear_bt2020);
@@ -887,6 +916,336 @@ mod tests {
             use_hdr_ctx: true,
             expect_linear_bt2020: true,
         });
+    }
+
+    fn make_f16_rt(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-blur-test-rt"),
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    }
+
+    fn render_and_read_center_r(
+        gpu: (&VulkanHostContext, &mut SceneCompositor),
+        resources: &mut SceneResources<'_>,
+        hdr_ctx: &OutputHdrFrameState,
+        items: &[kylver_gpu::SceneItem<'_>],
+    ) -> f32 {
+        let (ctx, compositor) = gpu;
+        let (tex, view) = make_f16_rt(ctx.device());
+        let mut encoder = ctx.device().create_command_encoder(&Default::default());
+        let frame = SceneFrame {
+            output_width: 16,
+            output_height: 16,
+            logical_size: [16.0, 16.0],
+            output_scale: 1.0,
+            output_transform: OutputTransform::Normal,
+            color_matrix: None,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            hdr_chrome: hdr_ctx.frame_hdr_chrome(),
+            items,
+        };
+        compositor
+            .encode_pass(
+                ctx,
+                &mut encoder,
+                &view,
+                wgpu::TextureFormat::Rgba16Float,
+                &frame,
+                resources,
+                SceneLoadOp::Clear,
+            )
+            .expect("encode test pass");
+        let sub = ctx.queue().submit([encoder.finish()]);
+        let _ = ctx.device().poll(wgpu::PollType::Wait {
+            submission_index: Some(sub),
+            timeout: None,
+        });
+        let crop = kylver_gpu::CaptureCropRect::full(16, 16);
+        let f16 = kylver_gpu::AsyncCaptureReadback::new()
+            .read_region_f16_sync(ctx, &tex, wgpu::TextureFormat::Rgba16Float, (16, 16), crop)
+            .expect("read f16");
+        let center_idx = (8 * 16 + 8) * 4;
+        kylver_gpu::f16_to_f32(f16.rgba_f16[center_idx])
+    }
+
+    fn run_blur_pass(
+        blurs: &mut OutputWallpaperBlurs,
+        gpu: (
+            &VulkanHostContext,
+            &ShmTextureCache,
+            &mut BackdropBlurPipeline,
+            &mut SceneCompositor,
+        ),
+        req: &WallpaperBlurRequest<'_>,
+    ) -> WallpaperBlurFrameResult {
+        let (ctx, shm_cache, backdrop_blur, compositor) = gpu;
+        let mut encoder = ctx.device().create_command_encoder(&Default::default());
+        let res = blurs
+            .ensure_for_output(
+                req,
+                &mut WallpaperBlurGpu {
+                    shm_cache,
+                    backdrop_blur,
+                    compositor,
+                    ctx,
+                    encoder: &mut encoder,
+                },
+            )
+            .expect("ensure blur");
+        let sub = ctx.queue().submit([encoder.finish()]);
+        let _ = ctx.device().poll(wgpu::PollType::Wait {
+            submission_index: Some(sub),
+            timeout: None,
+        });
+        res
+    }
+
+    fn read_blurred_external_r(
+        ctx: &VulkanHostContext,
+        compositor: &mut SceneCompositor,
+        blurs: &OutputWallpaperBlurs,
+        (view_id, fctx): (u64, &OutputHdrFrameState),
+    ) -> f32 {
+        let mut quad = kylver_gpu::SceneQuad::new(kylver_core::WindowPose {
+            rect: kylver_core::Rect::new(0.0, 0.0, 16.0, 16.0),
+            ..kylver_core::WindowPose::default()
+        });
+        quad.flags.straight_alpha = true;
+        quad.color_uniforms = Some(kylver_gpu::QuadColorUniforms::linear_bt2020_passthrough());
+        let items = [kylver_gpu::SceneItem::TexturedQuad {
+            texture: kylver_gpu::SceneTextureKey::ExternalView(view_id),
+            quad,
+        }];
+        let mut ext_views: Vec<(u64, ExternalTextureRef<'_>)> = blurs.external_views().collect();
+        ext_views.sort_by_key(|(k, _)| *k);
+        let mut ext_resources = SceneResources {
+            external_views: &ext_views,
+            ..Default::default()
+        };
+        render_and_read_center_r((ctx, compositor), &mut ext_resources, fctx, &items)
+    }
+
+    struct ExtLinearBlurCase {
+        rgb: [f32; 3],
+        source_peak_nits: f32,
+        max_expected_r: f32,
+        tolerance: f32,
+        fctx: OutputHdrFrameState,
+        out_id: OutputId,
+    }
+
+    fn assert_ext_linear_blur_matches_unblurred(case: ExtLinearBlurCase) {
+        let _gpu = crate::backend::scene::tests::scene_gpu_guard();
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless ctx");
+        let mut shm_cache = ShmTextureCache::default();
+        let mut backdrop_blur = BackdropBlurPipeline::new();
+        let mut compositor = SceneCompositor::new(&ctx).expect("compositor");
+        let mut blurs = OutputWallpaperBlurs::default();
+        let id = ClientBufferId(9002);
+        upload_f16_solid_test_tex(&ctx, &mut shm_cache, id, case.rgb);
+        let win = test_blur_window();
+        let desc = crate::wallpaper_hdr::linear_bt2020_hdr_desc(
+            case.source_peak_nits,
+            case.source_peak_nits,
+            0.0,
+        );
+        let draw = [WallpaperDrawLayer {
+            buffer_id: id,
+            alpha: 1.0,
+            hdr_color_desc: Some(desc),
+        }];
+        let req = WallpaperBlurRequest {
+            render_output_id: case.out_id,
+            ordered_windows: std::slice::from_ref(&win),
+            wallpaper_draws: &draw,
+            wallpaper_slots: &[(id, Some(1))],
+            target_format: wgpu::TextureFormat::Rgba16Float,
+            output_size: (16, 16),
+            color_target: case.fctx.blur_color_target(),
+            hdr_ctx: &case.fctx,
+        };
+        let res = run_blur_pass(
+            &mut blurs,
+            (&ctx, &shm_cache, &mut backdrop_blur, &mut compositor),
+            &req,
+        );
+        assert_eq!(res.layers().len(), 1);
+        assert!(res.layers()[0].is_linear_bt2020);
+        assert!(res.stats.blur_passes_executed >= 2);
+
+        let mut unblurred_items = Vec::new();
+        emit_wallpaper_layer(&mut unblurred_items, &draw, [16.0, 16.0], &case.fctx);
+        let mut shm_resources = SceneResources {
+            shm: Some(&shm_cache),
+            ..Default::default()
+        };
+        let unblurred_r = render_and_read_center_r(
+            (&ctx, &mut compositor),
+            &mut shm_resources,
+            &case.fctx,
+            &unblurred_items,
+        );
+        let blurred_r = read_blurred_external_r(
+            &ctx,
+            &mut compositor,
+            &blurs,
+            (res.layers()[0].view_id, &case.fctx),
+        );
+        assert!(
+            (0.0..=case.max_expected_r).contains(&blurred_r),
+            "expected blur in [0, {}], got {blurred_r} (unblurred {unblurred_r})",
+            case.max_expected_r
+        );
+        assert!(
+            (blurred_r - unblurred_r).abs() < case.tolerance,
+            "blurred {blurred_r} diverged from unblurred {unblurred_r}"
+        );
+    }
+
+    #[test]
+    fn ensure_for_output_blurs_ext_linear_on_calibrated_sdr_f16_in_sdr_range() {
+        let (_sdr_ctx, mut fctx, out_id) = test_blur_ctx_pair();
+        fctx.uses_hdr_scene = true;
+        fctx.calibrated_sdr_active = true;
+        fctx.chrome_premul = fctx.chrome_premul.with_calibrated_sdr_linear_bt2020(true);
+        fctx.hdr_global_hash ^= 0x5d12;
+
+        assert_ext_linear_blur_matches_unblurred(ExtLinearBlurCase {
+            rgb: [1000.0, 0.0, 0.0],
+            source_peak_nits: 1000.0,
+            max_expected_r: 1.05,
+            tolerance: 0.05,
+            fctx,
+            out_id,
+        });
+    }
+
+    #[test]
+    fn ensure_for_output_blurs_ext_linear_above_peak_matches_tonemapped_wallpaper() {
+        let (_sdr_ctx, mut fctx, out_id) = test_blur_ctx_pair();
+        // Below BackdropBlurPipeline's 1.5x desktop_sdr_white_nits (304.5 nits) tap clamp so the
+        // assertion directly distinguishes prepass Path B tone mapping from raw nit clamping.
+        fctx.effective_peak_nits = 250.0;
+        fctx.calibration.effective_peak_nits = 250.0;
+        fctx.hdr_global_hash ^= 0x250;
+
+        assert_ext_linear_blur_matches_unblurred(ExtLinearBlurCase {
+            rgb: [2000.0, 2000.0, 2000.0],
+            source_peak_nits: 2000.0,
+            max_expected_r: 255.0,
+            tolerance: 5.0,
+            fctx,
+            out_id,
+        });
+    }
+
+    #[test]
+    fn prepass_hdr_key_tracks_global_hash_and_default_hdr_fields() {
+        use kylver_tokens::hdr::ClearableF32;
+
+        let (_sdr_ctx, base, _) = test_blur_ctx_pair();
+        let base_key = PrepassHdrKey::from_hdr_ctx(&base);
+
+        let mutations: Vec<fn(&mut OutputHdrFrameState)> = vec![
+            |c| c.hdr_global_hash ^= 1,
+            |c| c.calibrated_sdr_active = !c.calibrated_sdr_active,
+            |c| c.default_hdr.exposure_ev = 0.5,
+            |c| c.default_hdr.midtone_gamma = 1.2,
+            |c| c.default_hdr.rolloff_knee = 0.60,
+            |c| c.default_hdr.saturation = 1.15,
+            |c| c.default_hdr.black_level_offset = 0.01,
+            |c| c.default_hdr.tone_map = ToneMapOperator::HardClip,
+            |c| c.default_hdr.target_peak_nits = ClearableF32::Value(600.0),
+            |c| c.default_hdr.source_max_nits_override = ClearableF32::Value(1500.0),
+        ];
+        for mutate in mutations {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert_ne!(PrepassHdrKey::from_hdr_ctx(&changed), base_key);
+        }
+
+        let mut same = base.clone();
+        same.default_hdr.color_override = kylver_tokens::hdr::SurfaceColorOverride::ForceSdr;
+        assert_eq!(PrepassHdrKey::from_hdr_ctx(&same), base_key);
+    }
+
+    #[test]
+    fn ensure_for_output_invalidates_prepass_cache_on_default_hdr_change() {
+        let _gpu = crate::backend::scene::tests::scene_gpu_guard();
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless ctx");
+        let mut shm_cache = ShmTextureCache::default();
+        let mut backdrop_blur = BackdropBlurPipeline::new();
+        let mut compositor = SceneCompositor::new(&ctx).expect("compositor");
+        let mut blurs = OutputWallpaperBlurs::default();
+        let id = ClientBufferId(9003);
+        upload_f16_solid_test_tex(&ctx, &mut shm_cache, id, [1000.0, 1000.0, 1000.0]);
+        let (_sdr_ctx, mut fctx, out_id) = test_blur_ctx_pair();
+        let win = test_blur_window();
+        let draw = [WallpaperDrawLayer {
+            buffer_id: id,
+            alpha: 1.0,
+            hdr_color_desc: Some(crate::wallpaper_hdr::linear_bt2020_hdr_desc(
+                1000.0, 1000.0, 0.0,
+            )),
+        }];
+
+        let run = |blurs: &mut OutputWallpaperBlurs,
+                   backdrop_blur: &mut BackdropBlurPipeline,
+                   compositor: &mut SceneCompositor,
+                   fctx: &OutputHdrFrameState| {
+            let mut encoder = ctx.device().create_command_encoder(&Default::default());
+            let res = blurs
+                .ensure_for_output(
+                    &WallpaperBlurRequest {
+                        render_output_id: out_id,
+                        ordered_windows: std::slice::from_ref(&win),
+                        wallpaper_draws: &draw,
+                        wallpaper_slots: &[(id, Some(1))],
+                        target_format: wgpu::TextureFormat::Rgba16Float,
+                        output_size: (16, 16),
+                        color_target: fctx.blur_color_target(),
+                        hdr_ctx: fctx,
+                    },
+                    &mut WallpaperBlurGpu {
+                        shm_cache: &shm_cache,
+                        backdrop_blur,
+                        compositor,
+                        ctx: &ctx,
+                        encoder: &mut encoder,
+                    },
+                )
+                .expect("blur pass");
+            let sub = ctx.queue().submit([encoder.finish()]);
+            let _ = ctx.device().poll(wgpu::PollType::Wait {
+                submission_index: Some(sub),
+                timeout: None,
+            });
+            res.stats.blur_passes_executed
+        };
+
+        assert!(run(&mut blurs, &mut backdrop_blur, &mut compositor, &fctx) >= 2);
+        let first_rev = blurs.content_revisions(out_id);
+        assert_eq!(
+            run(&mut blurs, &mut backdrop_blur, &mut compositor, &fctx),
+            0
+        );
+
+        fctx.default_hdr.exposure_ev = 0.75;
+        assert!(run(&mut blurs, &mut backdrop_blur, &mut compositor, &fctx) >= 2);
+        assert_ne!(blurs.content_revisions(out_id), first_rev);
     }
 
     #[test]

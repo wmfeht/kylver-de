@@ -408,27 +408,6 @@ impl WallpaperRenderer {
         self.current.as_ref().map(|layer| layer.generation)
     }
 
-    #[must_use]
-    pub fn active_hdr_peak_nits(&self) -> Option<f32> {
-        let peak_of = |layer: &WallpaperLayer| match &layer.pixels {
-            WallpaperPixelData::Rgba8(_) => None,
-            WallpaperPixelData::Rgba16Float { color_desc, .. } => {
-                color_desc.max_cll_nits.map(|c| c as f32).or_else(|| {
-                    (color_desc.target_max_lum_nits.is_finite()
-                        && color_desc.target_max_lum_nits > 0.0)
-                        .then_some(color_desc.target_max_lum_nits)
-                })
-            }
-        };
-        let cur = self.current.as_ref().and_then(peak_of);
-        let prev = self.previous.as_ref().and_then(peak_of);
-        match (cur, prev) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
-    }
-
     /// Returns the generation of the previous layer during an active crossfade, if any.
     #[must_use]
     pub fn previous_generation(&self) -> Option<u64> {
