@@ -74,6 +74,52 @@ impl FrozenResumeFixture {
         fx
     }
 
+    fn exempt_failed_thaw(socket: &str, unit: &'static str) -> Self {
+        let mut fx = Self::new(socket, unit, "notes");
+        fx.freezer.log.lock().expect("log").fail_next_thaws = 1;
+        fx.shell.sync(
+            &mut fx.display,
+            &mut fx.state,
+            ActivitySnapshot {
+                active_media_pids: vec![std::process::id()],
+                ..ActivitySnapshot::default()
+            },
+        );
+        fx.pump();
+        let suspended_code = u32::from(xdg_toplevel::State::Suspended);
+        assert_suspend(&fx.state, fx.w1, StashSuspendState::ProcessFrozen);
+        assert!(fx.state.pending_stash_resumes.contains_key(&fx.w1));
+        assert!(fx.app.events.last_states.contains(&suspended_code));
+        fx.shell.client.events.shell_commands.clear();
+        fx
+    }
+
+    fn assert_stashed_exempt_recovered(&self) {
+        let suspended_code = u32::from(xdg_toplevel::State::Suspended);
+        let w1_last_states = &self
+            .app
+            .events
+            .toplevel_configure_history
+            .get(&self.win.top.id().protocol_id())
+            .expect("w1 configure history")
+            .last()
+            .expect("w1 configure")
+            .1;
+        assert_suspend(&self.state, self.w1, StashSuspendState::StashedExempt);
+        assert!(!self.state.pending_stash_resumes.contains_key(&self.w1));
+        assert!(!w1_last_states.contains(&suspended_code));
+        assert!(self.state.stash.frozen_units().is_empty());
+        assert_eq!(
+            self.shell.client.events.shell_commands,
+            vec![(
+                0,
+                "notifications".to_owned(),
+                "stash-resume-cleared".to_owned(),
+                serde_json::json!([self.w1.0.to_string()]).to_string()
+            )]
+        );
+    }
+
     fn pump(&mut self) {
         self.app.pump(&mut self.display, &mut self.state);
         self.shell.client.pump(&mut self.display, &mut self.state);
@@ -514,4 +560,38 @@ fn retry_stashed_exempt_not_frozen_and_non_exempt_does_not_rearm_timer() {
     assert_eq!(outcome, crate::stash::ThawOutcome::Thawed);
     assert_suspend(&fx.state, fx.w1, StashSuspendState::WaylandSuspended);
     assert_eq!(fx.state.next_stash_freeze_deadline(Instant::now()), None);
+}
+
+#[test]
+fn background_thaw_promotes_exempt_stashed_window_and_clears_suspended() {
+    let mut fx = FrozenResumeFixture::exempt_failed_thaw("kylver-bg-exempt-client", "app-ec.scope");
+    let client_id = fx.app.server.id();
+    fx.state.thaw_frozen_windows_for_client(&client_id);
+    fx.pump();
+    fx.assert_stashed_exempt_recovered();
+
+    let mut fx = FrozenResumeFixture::exempt_failed_thaw("kylver-bg-exempt-bp", "app-eb.scope");
+    let client_id = fx.app.server.id();
+    for _ in 0..3 {
+        fx.state.on_frozen_client_flush_would_block(&client_id);
+    }
+    fx.pump();
+    fx.assert_stashed_exempt_recovered();
+
+    let mut fx = FrozenResumeFixture::exempt_failed_thaw("kylver-bg-exempt-unit", "app-eu.scope");
+    let _w2 = fx
+        .app
+        .map(&mut fx.display, &mut fx.state, &fx.windows.window());
+    fx.pump();
+    fx.assert_stashed_exempt_recovered();
+
+    let mut fx =
+        FrozenResumeFixture::exempt_failed_thaw("kylver-bg-exempt-activation", "app-ea.scope");
+    let tok_obj = fx.activation.get_activation_token(&fx.windows.qh, ());
+    tok_obj.commit();
+    fx.pump();
+    let token_str = fx.app.events.tokens.pop().expect("activation token");
+    fx.activation.activate(token_str, &fx.win.surface);
+    fx.pump();
+    fx.assert_stashed_exempt_recovered();
 }

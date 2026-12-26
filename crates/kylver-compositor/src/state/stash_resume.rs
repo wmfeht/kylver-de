@@ -43,18 +43,11 @@ impl KylverState {
         }
     }
 
-    fn finish_thawed_window(&mut self, id: WindowId) -> bool {
-        let is_stashed = self.core.is_window_stashed(id);
-        let close_after_thaw = self.clear_stash_resume_failure(id);
-        if is_stashed {
-            self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
-        } else {
-            // Ensure backpressure/unit-wide thaws drop the tracked entry once unstashed.
-            let _ = self.stash.resume_window(id);
-            unset_wayland_suspended_if_set(self.windows.get(&id));
-            self.mirror_window_suspend_state(id, StashSuspendState::Active);
-        }
-        close_after_thaw
+    fn finish_unstashed_thaw(&mut self, id: WindowId) {
+        // Ensure backpressure/unit-wide thaws drop the tracked entry once unstashed.
+        let _ = self.stash.resume_window(id);
+        unset_wayland_suspended_if_set(self.windows.get(&id));
+        self.mirror_window_suspend_state(id, StashSuspendState::Active);
     }
 
     pub(super) fn send_deferred_close(&mut self, id: WindowId) {
@@ -64,7 +57,14 @@ impl KylverState {
     }
 
     pub(super) fn finish_background_thawed_window(&mut self, id: WindowId) {
-        if self.finish_thawed_window(id) {
+        let is_stashed = self.core.is_window_stashed(id);
+        let close_after_thaw = self.clear_stash_resume_failure(id);
+        if !is_stashed {
+            self.finish_unstashed_thaw(id);
+        } else if close_after_thaw || !self.try_promote_stashed_exempt(id) {
+            self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
+        }
+        if close_after_thaw {
             self.send_deferred_close(id);
         }
     }
@@ -76,7 +76,12 @@ impl KylverState {
         }
         match self.thaw_window_respecting_stash(id) {
             ThawOutcome::Thawed => {
-                let _ = self.finish_thawed_window(id);
+                let _ = self.clear_stash_resume_failure(id);
+                if is_stashed {
+                    self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
+                } else {
+                    self.finish_unstashed_thaw(id);
+                }
                 self.wake_toplevel_for_close(id);
                 true
             }
