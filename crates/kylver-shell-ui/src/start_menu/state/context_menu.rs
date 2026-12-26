@@ -342,17 +342,23 @@ impl StartMenuState {
     }
 
     pub fn undo_last_unpin(&mut self, tx: Option<&mut Tx>) -> bool {
-        let Some(entry) = self.last_removed_pin.take() else {
-            return false;
+        let blocked = match self.last_removed_pin.as_ref() {
+            Some(entry) => self.restore_blocked_by_shelf_cap(&entry.removed.id),
+            None => return false,
         };
-        if self.restore_blocked_by_shelf_cap(&entry.removed.id) {
+        if blocked {
+            let pending = self.last_removed_pin.take();
             self.set_status_hint(format!(
                 "Pin shelf is full ({}/{}). Unpin an item to restore another.",
                 kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS,
                 kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS
             ));
+            self.last_removed_pin = pending;
             return false;
         }
+        let Some(entry) = self.last_removed_pin.take() else {
+            return false;
+        };
         let prev = self.launcher.pins.clone();
         if !self.launcher.pins.restore_item(&entry.removed) {
             self.clear_status_hint();

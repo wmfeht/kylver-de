@@ -92,3 +92,51 @@ fn toggle_pin_enforces_shelf_capacity_and_allows_unpinning_when_full() {
     );
     assert!(hub.snapshot().launcher.pins.is_pinned(eleventh));
 }
+
+#[test]
+fn concurrent_pin_updates_do_not_lose_entries() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let paths = ServicePaths::in_dir(tmp.path());
+    let app_dir = paths.app_dirs[0].clone();
+    let pins_path = paths.pins.clone().expect("pins path");
+    fs::create_dir_all(&app_dir).expect("mkdir apps");
+    fs::create_dir_all(pins_path.parent().expect("pins parent")).expect("mkdir pins parent");
+    fs::write(&pins_path, "version = 2\nentries = []\n").expect("write empty pins");
+    for n in 1..=8 {
+        fs::write(
+            app_dir.join(format!("app-{n}.desktop")),
+            format!("[Desktop Entry]\nType=Application\nName=App {n}\nExec=app-{n}\n"),
+        )
+        .expect("write desktop entry");
+    }
+
+    let hub = Arc::new(ServiceHub::with_paths(paths));
+    let report = hub.refresh_launcher_with_report();
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (1..=8)
+        .map(|n| {
+            let hub = Arc::clone(&hub);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                hub.pin_item(&format!("apps.app-{n}"))
+                    .expect("concurrent pin_item must succeed")
+            })
+        })
+        .collect();
+    for handle in handles {
+        assert!(handle.join().expect("thread join"));
+    }
+
+    let mem_pins = hub.snapshot().launcher.pins.clone();
+    let disk_pins = PinStore::load(&pins_path).expect("load persisted pins.toml");
+    for n in 1..=8 {
+        let id = format!("apps.app-{n}");
+        assert!(mem_pins.is_pinned(&id), "missing {id} in memory");
+        assert!(disk_pins.is_pinned(&id), "missing {id} on disk");
+    }
+    assert_eq!(mem_pins.entries().len(), 8);
+    assert_eq!(disk_pins.entries().len(), 8);
+}

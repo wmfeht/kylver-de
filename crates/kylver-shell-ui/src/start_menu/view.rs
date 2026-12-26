@@ -23,6 +23,7 @@ mod context;
 mod empty;
 mod footer;
 mod header;
+mod highlights;
 mod lists;
 mod pin_action;
 mod shelf;
@@ -32,6 +33,8 @@ use context::attach_context_menu;
 pub(crate) use footer::{FOOTER_LOCK_ICON, FooterButtonStyle, footer_button_style};
 use footer::{component_footer_bar, footer_bar};
 use header::header_bar;
+#[cfg(test)]
+pub(crate) use highlights::map_detail_match_ranges;
 use lists::Lists;
 use pin_action::{PinActionButton, attach_pin_a11y_action, inline_pin_button};
 use shelf::shelf_body;

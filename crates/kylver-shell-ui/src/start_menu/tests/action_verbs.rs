@@ -266,12 +266,46 @@ fn three_windows_with_duplicate_titles_and_focus_show_distinct_matching_choices(
             },
             ExpectedRow {
                 item_id: "window.105",
-                detail: "Workspace 2 · spotify",
+                detail: "Switch to Spotify · Workspace 2",
                 a11y: "Switch to Liked Songs · Spotify · Workspace 2",
                 footer: "↵ Switch to Liked Songs · Spotify · Workspace 2 · Esc Clear",
                 action: focus_window(105),
             },
         ],
+    );
+}
+
+#[test]
+fn detail_match_ranges_map_onto_row_detail_without_dropping_verbs() {
+    use crate::start_menu::view::map_detail_match_ranges;
+
+    let app_row_detail = "Launch · Music player";
+    let app_item_detail = "Music player";
+    let app_mapped = map_detail_match_ranges(app_row_detail, app_item_detail, &[(0, 5)]);
+    assert_eq!(app_mapped, vec![(10, 15)]);
+    assert_eq!(&app_row_detail[10..15], "Music");
+
+    let win_row_detail = "Switch to Spotify · Workspace 2";
+    let win_item_detail = "Workspace 2 · spotify";
+    let sp_start = win_item_detail.find("spotify").expect("spotify offset");
+    let win_mapped =
+        map_detail_match_ranges(win_row_detail, win_item_detail, &[(sp_start, sp_start + 7)]);
+    assert_eq!(win_mapped, vec![(10, 17)]);
+    assert_eq!(&win_row_detail[10..17], "Spotify");
+
+    let discont = map_detail_match_ranges(
+        win_row_detail,
+        win_item_detail,
+        &[(sp_start, sp_start + 2), (sp_start + 5, sp_start + 7)],
+    );
+    assert_eq!(discont, vec![(10, 12), (15, 17)]);
+    assert_eq!(&win_row_detail[10..12], "Sp");
+    assert_eq!(&win_row_detail[15..17], "fy");
+
+    assert!(map_detail_match_ranges("Launch Spotify", "Apps", &[(0, 2)]).is_empty());
+    assert_eq!(
+        map_detail_match_ranges("Same detail", "Same detail", &[(0, 4)]),
+        vec![(0, 4)]
     );
 }
 

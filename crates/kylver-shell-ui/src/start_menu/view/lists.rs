@@ -806,14 +806,14 @@ impl ListRow<'_> {
             item, verb, look, ..
         } = *self;
         let kit = &look.kit;
-        let detail_str = if !item.detail_match_ranges.is_empty() {
-            &item.detail
-        } else {
-            &verb.row_detail
-        };
-        highlighted_text(
-            detail_str,
+        let detail_ranges = super::highlights::map_detail_match_ranges(
+            &verb.row_detail,
+            &item.detail,
             &item.detail_match_ranges,
+        );
+        highlighted_text(
+            &verb.row_detail,
+            &detail_ranges,
             HighlightStyle {
                 font: scaled_font(look, kit.ty.small),
                 base_color: kit.c.text_weak,

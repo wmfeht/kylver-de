@@ -94,6 +94,7 @@ impl ServiceHub {
             input_store: startup.input_store,
             sync_trigger_tx: Mutex::new(None),
             launcher_history,
+            pins_write_lock: Mutex::new(()),
             paths,
             running: Arc::new(AtomicBool::new(false)),
             session_running: Arc::new(AtomicBool::new(false)),

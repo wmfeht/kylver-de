@@ -381,3 +381,59 @@ fn context_menu_exposes_accessible_pin_and_unpin_labels_and_refuses_non_pinnable
         "expected accessible unpin label in a11y tree"
     );
 }
+
+#[test]
+fn undo_stays_available_after_shelf_full_rejection_until_slot_is_freed() {
+    let mut menu = menu_with_launcher(many_pins_launcher(10));
+    menu.type_text("Tool 1");
+    menu.frame(FRAME);
+    menu.click("startmenu-row-pin-action-apps.tool-1", FRAME);
+    assert!(menu.state().can_undo_unpin());
+    assert_eq!(menu.state().pinned_tiles.len(), 9);
+
+    let mut filled_launcher = menu.state().launcher.clone();
+    assert!(filled_launcher.pins.pin("apps.tool-11"));
+    let mut full_snap = ServiceHub::offline().snapshot();
+    full_snap.launcher = std::sync::Arc::new(filled_launcher);
+    full_snap
+        .slices
+        .bump(kylver_services::ServiceSlice::Launcher);
+    full_snap.revision = 1;
+    menu.update(|state| {
+        state.apply_context(&context(full_snap.clone(), true));
+    });
+    assert_eq!(menu.state().pinned_tiles.len(), 10);
+    assert!(menu.state().can_undo_unpin());
+
+    let mut blocked_undo = true;
+    menu.update(|state| blocked_undo = state.undo_last_unpin(None));
+    assert!(!blocked_undo);
+    assert!(
+        menu.state()
+            .status_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Pin shelf is full (10/10)"))
+    );
+    assert!(
+        menu.state().can_undo_unpin(),
+        "rejected undo must retain last_removed_pin"
+    );
+
+    let mut freed_launcher = menu.state().launcher.clone();
+    assert!(freed_launcher.pins.unpin("apps.tool-2"));
+    let mut snap = full_snap;
+    snap.launcher = std::sync::Arc::new(freed_launcher);
+    snap.slices.bump(kylver_services::ServiceSlice::Launcher);
+    snap.revision = 2;
+    menu.update(|state| {
+        state.apply_context(&context(snap, true));
+    });
+    assert_eq!(menu.state().pinned_tiles.len(), 9);
+    assert!(menu.state().can_undo_unpin());
+
+    let mut restored = false;
+    menu.update(|state| restored = state.undo_last_unpin(None));
+    assert!(restored);
+    assert!(menu.state().launcher.pins.is_pinned("apps.tool-1"));
+    assert_eq!(menu.state().pinned_tiles.len(), 10);
+}

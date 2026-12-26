@@ -137,6 +137,7 @@ struct ServiceHubInner {
     input_store: kylver_tokens::InputConfigStore,
     sync_trigger_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
     launcher_history: crate::LauncherHistoryStore,
+    pins_write_lock: Mutex<()>,
     paths: ServicePaths,
     running: Arc<AtomicBool>,
     session_running: Arc<AtomicBool>,

@@ -269,26 +269,36 @@ impl ServiceHub {
         &self,
         update: impl FnOnce(&mut PinStore, &crate::MenuTree) -> bool,
     ) -> Result<bool, ServiceError> {
-        let mut next_pins = {
-            let snap = self.snapshot();
-            let mut candidate = snap.launcher.pins.clone();
-            if !update(&mut candidate, &snap.launcher.menu_tree) {
-                return Ok(false);
+        let notification = {
+            let _guard = self
+                .inner
+                .pins_write_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut next_pins = {
+                let snap = self.snapshot();
+                let mut candidate = snap.launcher.pins.clone();
+                if !update(&mut candidate, &snap.launcher.menu_tree) {
+                    return Ok(false);
+                }
+                candidate
+            };
+            if let Some(path) = self.inner.paths.pins.as_deref() {
+                next_pins.save(path)?;
             }
-            candidate
+            let committed = std::mem::take(&mut next_pins);
+            self.inner.apply_slice_update(|snap| {
+                if snap.launcher.pins == committed {
+                    Vec::new()
+                } else {
+                    Arc::make_mut(&mut snap.launcher).pins = committed;
+                    vec![ServiceSlice::Launcher]
+                }
+            })
         };
-        if let Some(path) = self.inner.paths.pins.as_deref() {
-            next_pins.save(path)?;
+        if let Some((updated, changed_slices)) = notification {
+            self.inner.notify_subscribers(&updated, &changed_slices);
         }
-        let committed = std::mem::take(&mut next_pins);
-        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
-            if snap.launcher.pins == committed {
-                false
-            } else {
-                Arc::make_mut(&mut snap.launcher).pins = committed;
-                true
-            }
-        });
         Ok(true)
     }
 
