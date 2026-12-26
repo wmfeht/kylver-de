@@ -169,6 +169,9 @@ impl StartMenuState {
         }
         let next = launcher_from_snapshot(snap);
         if self.launcher != next {
+            if self.launcher.pins.entries() != next.pins.entries() {
+                self.clear_pending_pin_mutations();
+            }
             changes.dismiss_menu |= self.context_target_shifted(&next);
             if self
                 .last_removed_pin

@@ -83,27 +83,17 @@ fn assert_shelf_height_for_count(
     menu.frame(FRAME);
     let r = element_rect(menu, "startmenu-panel");
     let q = element_rect(menu, QUERY_FIELD_KEY);
+    let top_ok = (r[1] - anchor.0).abs() < 0.5 && (q[1] - anchor.1).abs() < 0.5;
     assert!(
-        (r[1] - anchor.0).abs() < 0.5,
-        "count={count}: top moved {} -> {}",
-        anchor.0,
-        r[1]
+        top_ok,
+        "count={count}: moved top {}->{}, query {}->{}",
+        anchor.0, r[1], anchor.1, q[1]
     );
+    let size_ok = (r[2] - SHELF_WIDTH).abs() < 0.5 && (r[3] - expected_h).abs() < 0.5;
     assert!(
-        (q[1] - anchor.1).abs() < 0.5,
-        "count={count}: query moved {} -> {}",
-        anchor.1,
-        q[1]
-    );
-    assert!(
-        (r[2] - SHELF_WIDTH).abs() < 0.5,
-        "count={count}: w={}",
-        r[2]
-    );
-    assert!(
-        (r[3] - expected_h).abs() < 0.5,
-        "count={count}: h={} expected={expected_h}",
-        r[3]
+        size_ok,
+        "count={count}: size={}x{} expected={SHELF_WIDTH}x{expected_h}",
+        r[2], r[3]
     );
 }
 
@@ -175,6 +165,45 @@ fn assert_full_shelf_rejects_eleventh(menu: &mut MenuPanel) {
     );
 }
 
+fn assert_ctrl_shifted_0_launches_tenth(menu: &mut MenuPanel) {
+    menu.show();
+    menu.frame(FRAME);
+    menu.panel
+        .cpu_runtime_mut()
+        .runtime_mut()
+        .physical_key_input(
+            rune::PhysicalInput::Key {
+                key: PhysicalKeyCode::Digit0,
+                mods: ctrl_mods(),
+                pressed: true,
+                repeat: false,
+                text: Some(")".to_owned()),
+                consumed_mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+            KeyEvent {
+                key: Key::Text(")".to_owned()),
+                mods: ctrl_mods(),
+            },
+            Some('0'),
+        );
+    menu.frame(FRAME);
+    assert_eq!(
+        menu.actions(),
+        vec![
+            ShellAction::LaunchApp {
+                program: "app-10".to_owned(),
+                args: Vec::new(),
+                terminal: false,
+                desktop_id: Some("app-10".to_owned()),
+            },
+            ShellAction::HideLauncher,
+        ]
+    );
+}
+
 #[test]
 fn shelf_ten_slots_ctrl_0_reorder_across_rows_and_full_rejection() {
     let mut menu = visible_shelf(n_pins_launcher(10, 12), KylverLook::default());
@@ -196,31 +225,24 @@ fn shelf_ten_slots_ctrl_0_reorder_across_rows_and_full_rejection() {
         ]
     );
 
+    assert_ctrl_shifted_0_launches_tenth(&mut menu);
     menu.show();
-    menu.panel.on_key(
-        KeyEvent {
-            key: Key::Text(")".to_owned()),
-            mods: ctrl_mods(),
-        },
-        true,
-        false,
-        &menu.dispatcher,
-    );
-    assert_eq!(
-        physical_digit_to_pin_index(PhysicalKeyCode::Digit0),
-        Some(9)
-    );
-    assert_eq!(digit_to_pin_index('0'), Some(9));
+    menu.frame(FRAME);
 
     menu.update(|s| s.pinned_selected = 4);
     menu.frame(FRAME);
     menu.key(Key::Right, alt_mods());
     menu.frame(FRAME);
-    assert_eq!(menu.state().pinned_tiles[5].item_id, "apps.app-5");
-    assert_eq!(menu.state().pinned_tiles[5].shortcut, Some("6"));
-    assert_eq!(menu.state().pinned_tiles[4].item_id, "apps.app-6");
-    assert_eq!(menu.state().pinned_tiles[4].shortcut, Some("5"));
-    assert_eq!(menu.state().pinned_selected, 5);
+    assert_eq!(
+        (
+            menu.state().pinned_tiles[5].item_id.as_str(),
+            menu.state().pinned_tiles[5].shortcut,
+            menu.state().pinned_tiles[4].item_id.as_str(),
+            menu.state().pinned_tiles[4].shortcut,
+            menu.state().pinned_selected,
+        ),
+        ("apps.app-5", Some("6"), "apps.app-6", Some("5"), 5)
+    );
     assert_eq!(
         menu.actions(),
         vec![ShellAction::ReorderPin {
@@ -232,9 +254,14 @@ fn shelf_ten_slots_ctrl_0_reorder_across_rows_and_full_rejection() {
 
     menu.key(Key::Up, alt_mods());
     menu.frame(FRAME);
-    assert_eq!(menu.state().pinned_tiles[0].item_id, "apps.app-5");
-    assert_eq!(menu.state().pinned_tiles[0].shortcut, Some("1"));
-    assert_eq!(menu.state().pinned_selected, 0);
+    assert_eq!(
+        (
+            menu.state().pinned_tiles[0].item_id.as_str(),
+            menu.state().pinned_tiles[0].shortcut,
+            menu.state().pinned_selected,
+        ),
+        ("apps.app-5", Some("1"), 0)
+    );
 
     assert_full_shelf_rejects_eleventh(&mut menu);
 }
@@ -380,14 +407,23 @@ fn overflow_pins_file_keeps_all_entries_and_shows_only_ten_on_shelf() {
     });
 
     let menu = visible_shelf(launcher, KylverLook::default());
-    // All 13 entries remain intact in PinStore.
-    assert_eq!(menu.state().launcher.pins.ids().len(), 13);
-    // Active shelf holds only the first 10 available targets (unavailable skipped).
-    assert_eq!(menu.state().pinned_tiles.len(), 10);
-    assert_eq!(menu.state().pinned_tiles[0].item_id, "apps.app-1");
-    assert_eq!(menu.state().pinned_tiles[0].label, "One");
-    assert_eq!(menu.state().pinned_tiles[9].item_id, "apps.app-10");
-    assert_eq!(menu.state().pinned_tiles[9].shortcut, Some("0"));
+    // All 13 entries remain intact in PinStore; active shelf holds only first 10 available.
+    assert_eq!(
+        (
+            menu.state().launcher.pins.ids().len(),
+            menu.state().pinned_tiles.len(),
+            menu.state().pinned_tiles[0].item_id.as_str(),
+            menu.state().pinned_tiles[0].label.as_str(),
+        ),
+        (13, 10, "apps.app-1", "One")
+    );
+    assert_eq!(
+        (
+            menu.state().pinned_tiles[9].item_id.as_str(),
+            menu.state().pinned_tiles[9].shortcut,
+        ),
+        ("apps.app-10", Some("0"))
+    );
 }
 
 #[test]
@@ -396,14 +432,199 @@ fn square_theme_and_reduced_motion_are_respected() {
     tokens.motion.animations_enabled = false;
     let mut look = KylverLook::from_tokens(&tokens);
     look.base_radius = 0.0;
-    let menu = visible_shelf(n_pins_launcher(5, 5), look);
+    let menu = visible_shelf(n_pins_launcher(5, 5), look.clone());
     let rt = menu.panel.cpu_runtime().runtime();
     let panel_el = rt
         .elements()
         .into_iter()
         .find(|el| el.key.as_deref() == Some("startmenu-panel"))
         .expect("panel");
-    assert!((panel_el.rect[2] - SHELF_WIDTH).abs() < 0.5);
-    assert!((panel_el.rect[3] - SHELF_ONE_ROW_HEIGHT).abs() < 0.5);
+    let tile_el = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(pinned_tile_key("apps.app-1").as_str()))
+        .expect("tile");
+    assert!(
+        (panel_el.rect[2] - SHELF_WIDTH).abs() < 0.5
+            && (panel_el.rect[3] - SHELF_ONE_ROW_HEIGHT).abs() < 0.5
+    );
+    assert_eq!((panel_el.radius, tile_el.radius), (0.0, 0.0));
     assert!(!menu.state().look.animations);
+    assert_eq!(
+        crate::start_menu::view::view_motion(&look),
+        rune::Spring::NONE
+    );
+}
+
+fn drag_grip_to_tile(menu: &mut MenuPanel, src_item: &str, dst_item: &str, expected_target: usize) {
+    let grip = element_rect(menu, &pin_grip_key(src_item));
+    let start = (grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5);
+    let tile = element_rect(menu, &pinned_tile_key(dst_item));
+    let drop = (tile[0] + tile[2] * 0.75, tile[1] + tile[3] * 0.5);
+
+    menu.panel.on_pointer_move(start.0, start.1);
+    menu.frame(FRAME);
+    menu.panel
+        .on_pointer_button(start.0, start.1, PointerButton::Primary, true);
+    menu.frame(FRAME);
+    for iter in 0..3 {
+        menu.panel.on_pointer_move(drop.0, drop.1);
+        menu.frame(FRAME);
+        assert_eq!(
+            menu.state()
+                .shelf_drag
+                .active
+                .as_ref()
+                .and_then(|d| d.target_index),
+            Some(expected_target),
+            "iter={iter} active={:?}",
+            menu.state().shelf_drag.active
+        );
+        assert!(
+            menu.panel
+                .cpu_runtime()
+                .runtime()
+                .elements()
+                .iter()
+                .any(|el| !el.exiting && el.key.as_deref() == Some("startmenu-shelf-drop-marker")),
+            "expected visible drop destination marker during active drag"
+        );
+    }
+    menu.panel
+        .on_pointer_button(drop.0, drop.1, PointerButton::Primary, false);
+    menu.frame(FRAME);
+}
+
+#[test]
+fn interactive_mouse_drag_shows_drop_marker_and_reorders_across_rows() {
+    let mut menu = visible_shelf(n_pins_launcher(10, 10), KylverLook::default());
+
+    drag_grip_to_tile(&mut menu, "apps.app-5", "apps.app-6", 5);
+    assert_eq!(
+        (
+            menu.state().pinned_tiles[5].item_id.as_str(),
+            menu.state().pinned_tiles[5].shortcut,
+            menu.state().pinned_selected,
+        ),
+        ("apps.app-5", Some("6"), 5)
+    );
+    assert!(
+        menu.actions()
+            .iter()
+            .any(|a| matches!(a, ShellAction::ReorderPin { item_id, target_id, after: true } if item_id == "apps.app-5" && target_id == "apps.app-6"))
+    );
+
+    drag_grip_to_tile(&mut menu, "apps.app-9", "apps.app-10", 9);
+    assert_eq!(
+        (
+            menu.state().pinned_tiles[9].item_id.as_str(),
+            menu.state().pinned_tiles[9].shortcut,
+            menu.state().pinned_selected,
+        ),
+        ("apps.app-9", Some("0"), 9)
+    );
+}
+
+#[test]
+fn shelf_tiles_fit_unclipped_at_font_scale_1_5() {
+    let look = KylverLook {
+        base_font_size: 18.0,
+        ..KylverLook::default()
+    };
+    assert!((look.font_scale() - 1.5).abs() < 0.01);
+
+    for count in [5, 10] {
+        let menu = visible_shelf(n_pins_launcher(count, count), look.clone());
+        let panel = element_rect(&menu, "startmenu-panel");
+        let footer = element_rect(&menu, "startmenu-footer");
+        let panel_bottom = panel[1] + panel[3];
+        assert!(
+            footer[1] + footer[3] <= panel_bottom + 0.5,
+            "count={count}: footer clipped outside panel"
+        );
+        for n in 1..=count {
+            let tile = element_rect(&menu, &pinned_tile_key(&format!("apps.app-{n}")));
+            assert!(
+                tile[1] + tile[3] <= footer[1] + 0.5,
+                "count={count}: tile {n} bottom {} overlaps footer top {}",
+                tile[1] + tile[3],
+                footer[1]
+            );
+            assert!(
+                tile[0] >= panel[0] - 0.5 && tile[0] + tile[2] <= panel[0] + panel[2] + 0.5,
+                "count={count}: tile {n} exceeds panel width"
+            );
+        }
+    }
+}
+
+#[test]
+fn rapid_pin_edits_rollback_in_order_and_ignore_stale_host_results() {
+    let mut menu = visible_shelf(n_pins_launcher(4, 8), KylverLook::default());
+    // Two consecutive edits: pin app-5, then reorder app-1 after app-2.
+    menu.update(|s| {
+        assert!(s.pin_item("apps.app-5"));
+        assert!(s.reorder_shelf_pin(
+            crate::start_menu::state::ReorderRequest {
+                item_id: "apps.app-1",
+                target_id: "apps.app-2",
+                after: true,
+            },
+            None,
+        ));
+    });
+    assert_eq!(menu.state().pinned_tiles.len(), 5);
+    assert_eq!(menu.state().pinned_tiles[0].item_id, "apps.app-2");
+
+    // Edit 1 succeeds (host_seq = 1), Edit 2 fails without `pins` -> rolls back to post-Edit-1 state.
+    let ok1 = menu.command("pin-result", r#"{"ok":true,"op":"pin","host_seq":1}"#);
+    assert_eq!(ok1["ok"], true);
+    let err2 = menu.command(
+        "pin-result",
+        r#"{"ok":false,"op":"reorder","error":"io error","host_seq":2}"#,
+    );
+    assert_eq!(err2["ok"], false);
+    assert_eq!(menu.state().pinned_tiles.len(), 5);
+    assert_eq!(menu.state().pinned_tiles[0].item_id, "apps.app-1");
+
+    // Stale host_seq must be ignored completely.
+    let stale = menu.command(
+        "pin-result",
+        r#"{"ok":false,"op":"pin","error":"stale","host_seq":1}"#,
+    );
+    assert_eq!(stale["stale"], true);
+    assert_eq!(
+        menu.state().status_hint.as_deref(),
+        Some("Could not save pins: io error")
+    );
+}
+
+#[test]
+fn unpinning_last_pin_keeps_empty_shelf_a11y_description() {
+    let mut menu = visible_shelf(n_pins_launcher(1, 4), KylverLook::default());
+    menu.update(|s| {
+        assert!(s.unpin_item("apps.app-1"));
+    });
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    assert_eq!(
+        menu.state().query_a11y_description(),
+        "Pinned shelf empty. Type to search or use All apps to browse"
+    );
+
+    menu.update(|s| {
+        s.open_browse_root(None);
+        s.return_home(None);
+    });
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    assert_eq!(
+        menu.state().query_a11y_description(),
+        "Pinned shelf empty. Type to search or use All apps to browse"
+    );
+
+    menu.update(|s| {
+        s.open_browse_root(None);
+        s.set_query("App");
+        assert!(s.search_everywhere(None));
+    });
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
 }

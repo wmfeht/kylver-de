@@ -194,10 +194,7 @@ impl<T: HostTransport> HostRuntime<T> {
             } => ("reorder", self.hub.reorder_pin(&item_id, &target_id, after)),
             _ => unreachable!("only pin actions are routed here"),
         };
-        if let Err(err) = result {
-            tracing::warn!(target: super::LOG_TARGET, op, error = %err, "failed to update launcher pins");
-            self.send_pin_error(op, &err);
-        }
+        self.report_pin_result(op, result);
     }
 
     fn toggle_panel(&mut self, id: &str) {

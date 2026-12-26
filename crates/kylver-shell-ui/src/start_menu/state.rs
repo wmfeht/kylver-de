@@ -134,12 +134,34 @@ pub fn shelf_row_count(pin_count: usize) -> usize {
 }
 
 #[must_use]
-pub fn shelf_panel_height(pin_count: usize) -> f32 {
-    if shelf_row_count(pin_count) >= 2 {
-        SHELF_TWO_ROW_HEIGHT
+pub fn shelf_tile_height_for_scale(font_scale: f32) -> f32 {
+    let scale = if font_scale.is_finite() {
+        font_scale.max(1.0)
     } else {
-        SHELF_ONE_ROW_HEIGHT
-    }
+        1.0
+    };
+    (SHELF_TILE_HEIGHT * scale).round()
+}
+
+#[must_use]
+pub fn shelf_panel_height_for_scale(pin_count: usize, font_scale: f32) -> f32 {
+    let scale = if font_scale.is_finite() {
+        font_scale.max(1.0)
+    } else {
+        1.0
+    };
+    let rows = shelf_row_count(pin_count);
+    let header_h = (SHELF_HEADER_HEIGHT * scale).round();
+    let heading_h = (SHELF_HEADING_HEIGHT * scale).round();
+    let footer_h = (SHELF_FOOTER_HEIGHT * scale).round();
+    let tile_h = shelf_tile_height_for_scale(scale);
+    let grid_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * SHELF_GAP;
+    4.0 + header_h + heading_h + grid_h + SHELF_BOTTOM_INSET + footer_h
+}
+
+#[must_use]
+pub fn shelf_panel_height(pin_count: usize) -> f32 {
+    shelf_panel_height_for_scale(pin_count, 1.0)
 }
 
 #[must_use]
@@ -379,6 +401,12 @@ pub const LAUNCH_REMOVE_RECENT_BUTTON_KEY: &str = "startmenu-launch-remove-recen
 pub const UNPIN_UNDO_BUTTON_KEY: &str = "startmenu-unpin-undo";
 pub const BROWSE_APPS_EMPTY_KEY: &str = "startmenu-browse-apps-btn";
 
+#[derive(Clone, Debug)]
+struct PendingPinMutation {
+    seq: u64,
+    before: kylver_services::PinStore,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UndoablePin {
     pub removed: RemovedPin,
@@ -480,7 +508,9 @@ pub struct StartMenuState {
     pub shelf_drag: shelf_drag::PinShelfDragState,
     pub query_generation: u64,
     pub now_override: Option<u64>,
-    previous_pins_backup: Option<kylver_services::PinStore>,
+    pin_mutation_seq: u64,
+    last_host_pin_seq: u64,
+    pending_pin_mutations: std::collections::VecDeque<PendingPinMutation>,
 
     pending_actions: Vec<ShellAction>,
     pending_reveal_pin: Option<String>,
@@ -556,7 +586,9 @@ impl StartMenuState {
             shelf_drag: shelf_drag::PinShelfDragState::default(),
             query_generation: 0,
             now_override: None,
-            previous_pins_backup: None,
+            pin_mutation_seq: 0,
+            last_host_pin_seq: 0,
+            pending_pin_mutations: std::collections::VecDeque::new(),
             pending_actions: Vec::new(),
             pending_reveal_pin: None,
             selection_missing: selection::PaneInvalidation::default(),
@@ -611,7 +643,17 @@ impl StartMenuState {
 
     #[must_use]
     pub fn desired_panel_height(&self, viewport_h: f32) -> f32 {
+        self.desired_panel_height_for_scale(viewport_h, self.look.font_scale())
+    }
+
+    #[must_use]
+    pub fn desired_panel_height_for_scale(&self, viewport_h: f32, font_scale: f32) -> f32 {
         let max_h = max_panel_height_for_viewport(viewport_h, self.effective_top_inset());
+        let scale = if font_scale.is_finite() {
+            font_scale.max(1.0)
+        } else {
+            1.0
+        };
         let target = if self.is_searching() {
             let min_rows = if self.pinned_tiles.len() > SHELF_COLUMNS {
                 6
@@ -623,7 +665,7 @@ impl StartMenuState {
                 .len()
                 .clamp(min_rows, SEARCH_MAX_VISIBLE_ROWS);
             let rows_h = if self.search_rows.is_empty() {
-                SHELF_TILE_HEIGHT + 24.0
+                shelf_tile_height_for_scale(scale) + 24.0
             } else {
                 visible_rows as f32 * SEARCH_ROW_HEIGHT
                     + visible_rows.saturating_sub(1) as f32 * SEARCH_ROW_GAP
@@ -640,16 +682,12 @@ impl StartMenuState {
             } else {
                 0.0
             };
-            2.0 + SHELF_HEADER_HEIGHT
-                + 1.0
-                + banner_h
-                + scope_header_h
-                + rows_h
-                + 1.0
-                + SHELF_FOOTER_HEIGHT
+            let header_h = (SHELF_HEADER_HEIGHT * scale).round();
+            let footer_h = (SHELF_FOOTER_HEIGHT * scale).round();
+            4.0 + header_h + banner_h + scope_header_h + rows_h + footer_h
         } else {
             match self.mode {
-                ViewMode::Home => shelf_panel_height(self.pinned_tiles.len()),
+                ViewMode::Home => shelf_panel_height_for_scale(self.pinned_tiles.len(), scale),
                 ViewMode::Browse { .. } => BROWSE_TARGET_HEIGHT,
             }
         };

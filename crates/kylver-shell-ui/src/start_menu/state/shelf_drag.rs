@@ -49,7 +49,7 @@ impl PinShelfDragState {
     }
 
     pub fn record_shelf_rect(&mut self, rect: [f32; 4]) -> bool {
-        if self.shelf_rect.is_some_and(|prev| rects_close(prev, rect)) {
+        if self.is_dragging() || self.shelf_rect.is_some_and(|prev| rects_close(prev, rect)) {
             return false;
         }
         self.shelf_rect = Some(rect);
@@ -57,10 +57,11 @@ impl PinShelfDragState {
     }
 
     pub fn record_tile_rect(&mut self, id: &str, rect: [f32; 4]) -> bool {
-        if self
-            .tile_rects
-            .get(id)
-            .is_some_and(|prev| rects_close(*prev, rect))
+        if self.is_dragging()
+            || self
+                .tile_rects
+                .get(id)
+                .is_some_and(|prev| rects_close(*prev, rect))
         {
             return false;
         }
@@ -203,5 +204,10 @@ mod tests {
             target_index: Some(5),
         });
         assert_eq!(drag.visual_order(6), vec![1, 2, 3, 4, 5, 0]);
+
+        // Slot coordinates stay frozen while dragging so preview relayout cannot oscillate.
+        let orig_rect = drag.tile_rect("apps.a1");
+        assert!(!drag.record_tile_rect("apps.a1", [100.0, 94.0, 132.0, 86.0]));
+        assert_eq!(drag.tile_rect("apps.a1"), orig_rect);
     }
 }

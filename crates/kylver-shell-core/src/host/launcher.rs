@@ -53,17 +53,15 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.send_launcher_command(LauncherCommand::Refresh, &[]);
             }
             "pin" => {
-                if let Some(item_id) = route
-                    && let Err(err) = self.hub.pin_item(item_id)
-                {
-                    tracing::warn!(target: super::LOG_TARGET, item_id, error = %err, "failed to pin item from launcher_command");
+                if let Some(item_id) = route {
+                    let result = self.hub.pin_item(item_id);
+                    self.report_pin_result("pin", result);
                 }
             }
             "unpin" => {
-                if let Some(item_id) = route
-                    && let Err(err) = self.hub.unpin_item(item_id)
-                {
-                    tracing::warn!(target: super::LOG_TARGET, item_id, error = %err, "failed to unpin item from launcher_command");
+                if let Some(item_id) = route {
+                    let result = self.hub.unpin_item(item_id);
+                    self.report_pin_result("unpin", result);
                 }
             }
             other => {
@@ -130,13 +128,34 @@ impl<T: HostTransport> HostRuntime<T> {
         }))
     }
 
-    pub(super) fn send_pin_error(&mut self, op: &str, err: &kylver_services::ServiceError) {
-        let payload = serde_json::json!({
-            "ok": false,
-            "op": op,
-            "error": err.to_string(),
-            "shelf_full": matches!(err, kylver_services::ServiceError::Config(_)),
-        })
+    pub(super) fn report_pin_result(
+        &mut self,
+        op: &str,
+        result: Result<bool, kylver_services::ServiceError>,
+    ) {
+        self.pin_result_seq = self.pin_result_seq.wrapping_add(1);
+        let host_seq = self.pin_result_seq;
+        let pins = self.hub.snapshot().launcher.pins.entries().to_vec();
+        let payload = match result {
+            Ok(changed) => serde_json::json!({
+                "ok": true,
+                "op": op,
+                "changed": changed,
+                "host_seq": host_seq,
+                "pins": pins,
+            }),
+            Err(err) => {
+                tracing::warn!(target: super::LOG_TARGET, op, error = %err, "failed to update launcher pins");
+                serde_json::json!({
+                    "ok": false,
+                    "op": op,
+                    "error": err.to_string(),
+                    "shelf_full": matches!(err, kylver_services::ServiceError::Config(_)),
+                    "host_seq": host_seq,
+                    "pins": pins,
+                })
+            }
+        }
         .to_string();
         self.send_launcher_command(LauncherCommand::Other("pin-result"), &[payload]);
     }

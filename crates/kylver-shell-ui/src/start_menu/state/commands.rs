@@ -186,11 +186,24 @@ impl StartMenuState {
         let ok = value["ok"]
             .as_bool()
             .ok_or("pin-result missing boolean `ok`")?;
-        if !ok {
-            let err = value["error"].as_str().unwrap_or("failed to save pins");
-            self.rollback_failed_pin_save(err);
+        if let Some(host_seq) = value.get("host_seq").and_then(Value::as_u64) {
+            if host_seq != 0 && host_seq <= self.last_host_pin_seq {
+                return Ok(json!({ "panel_id": START_MENU_ID, "ok": ok, "stale": true }));
+            }
+            self.last_host_pin_seq = host_seq;
+        }
+        let seq = value.get("seq").and_then(Value::as_u64);
+        let authoritative_pins = value
+            .get("pins")
+            .and_then(|v| {
+                serde_json::from_value::<Vec<kylver_services::launcher::PinEntry>>(v.clone()).ok()
+            })
+            .map(kylver_services::PinStore::from_entries);
+        if ok {
+            self.ack_pin_mutation(seq, authoritative_pins);
         } else {
-            self.previous_pins_backup = None;
+            let err = value["error"].as_str().unwrap_or("failed to save pins");
+            self.rollback_failed_pin_save_with(seq, authoritative_pins, err);
         }
         Ok(json!({ "panel_id": START_MENU_ID, "ok": ok }))
     }

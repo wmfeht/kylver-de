@@ -29,6 +29,7 @@ pub(super) fn check(
 
         check_unique(&rows, active_menu, query)?;
         check_scope(&snap, &rows, active_menu)?;
+        check_match_ranges(&rows)?;
     } else {
         check_empty_query(app, active_menu, &rows)?;
     }
@@ -73,6 +74,59 @@ fn check_unique(
                 ),
             ));
         }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum RangeField {
+    Label,
+    Detail,
+}
+
+impl RangeField {
+    fn inspect(self, row: &DisplayRow) -> (&str, &[(usize, usize)], &str, &str) {
+        match self {
+            Self::Label => (
+                &row.label,
+                &row.match_ranges,
+                "valid-label-match-ranges",
+                "match_ranges",
+            ),
+            Self::Detail => (
+                &row.detail,
+                &row.detail_match_ranges,
+                "valid-detail-match-ranges",
+                "detail_match_ranges",
+            ),
+        }
+    }
+}
+
+fn is_valid_range(text: &str, (s, e): (usize, usize)) -> bool {
+    if s > e || e > text.len() {
+        return false;
+    }
+    text.is_char_boundary(s) && text.is_char_boundary(e)
+}
+
+fn check_field_ranges(row: &DisplayRow, field: RangeField) -> Result<(), (String, String)> {
+    let (text, ranges, check_name, name) = field.inspect(row);
+    for &range in ranges {
+        if !is_valid_range(text, range) {
+            return Err((
+                check_name.to_owned(),
+                format!("invalid {name} {range:?} for {text:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_match_ranges(rows: &[DisplayRow]) -> Result<(), (String, String)> {
+    for r in rows {
+        check_field_ranges(r, RangeField::Label)?;
+        check_field_ranges(r, RangeField::Detail)?;
     }
     Ok(())
 }

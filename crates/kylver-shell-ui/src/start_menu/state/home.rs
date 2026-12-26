@@ -153,7 +153,7 @@ impl StartMenuState {
         {
             return false;
         }
-        self.previous_pins_backup = Some(prev);
+        self.record_pending_pin_mutation(prev);
         self.clear_context_menu_raw();
         self.rebuild_all();
         if let Some(new_idx) = self

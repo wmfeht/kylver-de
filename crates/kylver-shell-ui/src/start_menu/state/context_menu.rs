@@ -159,7 +159,7 @@ impl StartMenuState {
         let prev = self.launcher.pins.clone();
         let changed = self.launcher.pins.pin(item_id);
         if changed {
-            self.previous_pins_backup = Some(prev);
+            self.record_pending_pin_mutation(prev);
             if self.is_searching() || !matches!(self.mode, ViewMode::Home) {
                 self.pending_reveal_pin = Some(item_id.to_owned());
             }
@@ -194,8 +194,68 @@ impl StartMenuState {
         changed
     }
 
+    pub(super) fn record_pending_pin_mutation(&mut self, before: kylver_services::PinStore) -> u64 {
+        self.pin_mutation_seq = self.pin_mutation_seq.wrapping_add(1);
+        let seq = self.pin_mutation_seq;
+        self.pending_pin_mutations
+            .push_back(super::PendingPinMutation { seq, before });
+        seq
+    }
+
+    pub(super) fn clear_pending_pin_mutations(&mut self) {
+        self.pending_pin_mutations.clear();
+    }
+
+    fn take_pending_pin_mutation(&mut self, seq: Option<u64>) -> Option<super::PendingPinMutation> {
+        match seq {
+            Some(target) => {
+                let idx = self
+                    .pending_pin_mutations
+                    .iter()
+                    .position(|entry| entry.seq == target)?;
+                let entry = self.pending_pin_mutations.remove(idx);
+                self.pending_pin_mutations.drain(..idx);
+                entry
+            }
+            None => self.pending_pin_mutations.pop_front(),
+        }
+    }
+
+    pub(super) fn ack_pin_mutation(
+        &mut self,
+        seq: Option<u64>,
+        authoritative_pins: Option<kylver_services::PinStore>,
+    ) {
+        let _ = self.take_pending_pin_mutation(seq);
+        let Some(pins) = authoritative_pins else {
+            return;
+        };
+        if !self.pending_pin_mutations.is_empty() {
+            return;
+        }
+        if self.launcher.pins.entries() == pins.entries() {
+            return;
+        }
+        self.launcher.pins = pins;
+        let saved = self.capture_selections();
+        self.rebuild_and_restore(saved);
+    }
+
     pub fn rollback_failed_pin_save(&mut self, error: &str) {
-        if let Some(prev) = self.previous_pins_backup.take() {
+        self.rollback_failed_pin_save_with(None, None, error);
+    }
+
+    pub(super) fn rollback_failed_pin_save_with(
+        &mut self,
+        seq: Option<u64>,
+        authoritative_pins: Option<kylver_services::PinStore>,
+        error: &str,
+    ) {
+        let popped = self.take_pending_pin_mutation(seq);
+        let target_pins = authoritative_pins.or_else(|| popped.map(|entry| entry.before));
+        if let Some(prev) = target_pins
+            && self.launcher.pins.entries() != prev.entries()
+        {
             self.launcher.pins = prev;
             let saved = self.capture_selections();
             self.rebuild_and_restore(saved);
@@ -230,7 +290,7 @@ impl StartMenuState {
         let Some(removed) = self.launcher.pins.take_item(item_id) else {
             return false;
         };
-        self.previous_pins_backup = Some(prev);
+        self.record_pending_pin_mutation(prev);
         if self.pending_reveal_pin.as_deref() == Some(item_id) {
             self.pending_reveal_pin = None;
         }
@@ -253,11 +313,9 @@ impl StartMenuState {
         self.rebuild_all();
         self.clear_selection_missing(Pane::Pinned);
         self.clear_selection_missing(Pane::Menu);
+        self.home_focus = HomeFocus::Pinned;
         if !self.pinned_tiles.is_empty() {
-            self.home_focus = HomeFocus::Pinned;
             self.pinned_selected = prev_pinned_idx.min(self.pinned_tiles.len() - 1);
-        } else {
-            self.home_focus = HomeFocus::Menu;
         }
     }
 
@@ -300,7 +358,7 @@ impl StartMenuState {
             self.clear_status_hint();
             return false;
         }
-        self.previous_pins_backup = Some(prev);
+        self.record_pending_pin_mutation(prev);
         let from_pinned = self.active_pane() == Pane::Pinned;
         let saved = self.capture_selections();
         self.rebuild_and_restore(saved);

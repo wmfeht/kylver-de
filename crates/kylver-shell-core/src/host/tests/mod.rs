@@ -544,6 +544,7 @@ fn new_test_host_with_hub(
         clipboard_copy_seq: 0,
         launch_reply_tx: None,
         launch_seq: 0,
+        pin_result_seq: 0,
         bar_factory: Some(Box::new(|out, _disp| {
             let spec = SurfaceSpec::bar(format!("bar:{}", out.connector_name), BarEdge::Top, 30.0);
             Ok(build_mock_panel(spec, &out.connector_name))

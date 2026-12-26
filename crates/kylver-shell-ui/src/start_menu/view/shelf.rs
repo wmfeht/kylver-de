@@ -16,9 +16,9 @@ use super::{
 use crate::start_menu::state::{
     ActiveShelfDrag, ContextMenuOrigin, EDIT_PINS_BUTTON_KEY, MAX_SHELF_SLOTS, PinnedTile,
     QUERY_FIELD_KEY, SHELF_BOTTOM_INSET, SHELF_COLUMNS, SHELF_CONTAINER_KEY, SHELF_GAP,
-    SHELF_HEADING_HEIGHT, SHELF_INSET_X, SHELF_TILE_HEIGHT, StartMenuState, format_pin_shortcut,
-    monogram_for, pin_grip_key, pin_move_earlier_key, pin_move_later_key, pin_remove_key,
-    pinned_tile_key,
+    SHELF_HEADING_HEIGHT, SHELF_INSET_X, StartMenuState, format_pin_shortcut, monogram_for,
+    pin_grip_key, pin_move_earlier_key, pin_move_later_key, pin_remove_key, pinned_tile_key,
+    shelf_tile_height_for_scale,
 };
 
 pub(super) fn shelf_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
@@ -163,10 +163,11 @@ fn empty_shelf(look: &KylverLook, interactive: bool) -> El {
             });
     }
 
+    let tile_h = shelf_tile_height_for_scale(look.font_scale());
     row()
         .key("startmenu-pinned-empty")
         .w_full()
-        .h(SHELF_TILE_HEIGHT)
+        .h(tile_h)
         .px(16.0)
         .gap(12.0)
         .center()
@@ -190,18 +191,19 @@ struct GridCtx<'a> {
 }
 
 fn shelf_slot_el(ctx: &GridCtx<'_>, slot_idx: usize) -> El {
+    let tile_h = shelf_tile_height_for_scale(ctx.look.font_scale());
     let Some(&tile_idx) = ctx.order.get(slot_idx) else {
-        return empty_slot();
+        return empty_slot(tile_h);
     };
     let tiles = &ctx.state.pinned_tiles;
     let total = tiles.len();
     let tile = &tiles[tile_idx];
     let drag = ctx.state.shelf_drag.active.as_ref().filter(|d| d.dragging);
     let is_dragging = drag.is_some_and(|d| d.item_id == tile.item_id);
-    let is_drop_slot = drag.is_some_and(|d| d.target_index == Some(slot_idx)) && !is_dragging;
+    let is_drop_slot = drag.is_some_and(|d| d.target_index == Some(slot_idx));
     let can_earlier = tile_idx > 0 && ctx.state.can_move_shelf_tile(tile_idx, -1);
     let can_later = tile_idx + 1 < total && ctx.state.can_move_shelf_tile(tile_idx, 1);
-    shelf_tile(
+    let card = shelf_tile(
         tile,
         TileSpec {
             tile_idx,
@@ -215,13 +217,42 @@ fn shelf_slot_el(ctx: &GridCtx<'_>, slot_idx: usize) -> El {
             can_later,
         },
         ctx.look,
-    )
+    );
+    slot_frame(card, tile_h, is_drop_slot, ctx.look)
+}
+
+fn slot_frame(card: El, tile_h: f32, is_drop_slot: bool, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let mut frame = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(tile_h)
+        .radius(radius_px(look, 6.0));
+    if is_drop_slot {
+        frame = frame
+            .fill(kit.alpha(look.accent, 0.10))
+            .border(2.0, kit.c.border_focus);
+    }
+    frame = frame.child(card.w_full().h_full());
+    if is_drop_slot {
+        frame = frame.child(
+            el().key("startmenu-shelf-drop-marker")
+                .pin(Some(3.0), Some(6.0), None, Some(6.0))
+                .w(3.0)
+                .radius(radius_px(look, 2.0))
+                .fill(kit.c.border_focus)
+                .a11y_hidden(),
+        );
+    }
+    frame
 }
 
 fn shelf_row_el(ctx: &GridCtx<'_>, row_idx: usize) -> El {
     let base = row_idx * SHELF_COLUMNS;
+    let tile_h = shelf_tile_height_for_scale(ctx.look.font_scale());
     (0..SHELF_COLUMNS).fold(
-        row().w_full().h(SHELF_TILE_HEIGHT).gap(SHELF_GAP),
+        row().w_full().h(tile_h).gap(SHELF_GAP),
         |grid_row, col_idx| grid_row.child(shelf_slot_el(ctx, base + col_idx)),
     )
 }
@@ -247,7 +278,7 @@ fn shelf_grid(state: &StartMenuState, look: &KylverLook, interactive: bool) -> E
     if interactive {
         container =
             container.on_layout_tx(|s: &mut StartMenuState, rect: [f32; 4], tx: &mut Tx| {
-                if !s.shelf_drag.record_shelf_rect(rect) {
+                if s.shelf_drag.is_dragging() || !s.shelf_drag.record_shelf_rect(rect) {
                     tx.live_only();
                 }
             });
@@ -255,12 +286,8 @@ fn shelf_grid(state: &StartMenuState, look: &KylverLook, interactive: bool) -> E
     container
 }
 
-fn empty_slot() -> El {
-    el().grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h(SHELF_TILE_HEIGHT)
-        .a11y_hidden()
+fn empty_slot(tile_h: f32) -> El {
+    el().grow(1.0).shrink().min_w(0.0).h(tile_h).a11y_hidden()
 }
 
 struct TileSpec {
@@ -296,7 +323,7 @@ fn tile_card_colors(spec: &TileSpec, look: &KylverLook) -> (Color, Color, f32) {
 fn attach_tile_handlers(card: El, tile: &PinnedTile, spec: &TileSpec, look: &KylverLook) -> El {
     let layout_id = tile.item_id.clone();
     let card = card.on_layout_tx(move |s: &mut StartMenuState, rect: [f32; 4], tx: &mut Tx| {
-        if !s.shelf_drag.record_tile_rect(&layout_id, rect) {
+        if s.shelf_drag.is_dragging() || !s.shelf_drag.record_tile_rect(&layout_id, rect) {
             tx.live_only();
         }
     });
@@ -361,7 +388,7 @@ fn shelf_tile(tile: &PinnedTile, spec: TileSpec, look: &KylverLook) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(SHELF_TILE_HEIGHT)
+        .h(shelf_tile_height_for_scale(look.font_scale()))
         .px(8.0)
         .py(6.0)
         .gap(4.0)
@@ -424,9 +451,10 @@ fn tile_top_row(
         grip = grip.a11y_hidden();
     }
 
+    let top_h = (16.0 * look.font_scale().max(1.0)).round();
     let mut top = row()
         .w_full()
-        .h(16.0)
+        .h(top_h)
         .items_center()
         .child(grip)
         .child(spacer());
@@ -560,7 +588,8 @@ fn tile_icon_center(
 
 fn tile_label_el(label: &str, selected: bool, look: &KylverLook) -> El {
     let kit = &look.kit;
-    row().w_full().h(18.0).center().child(
+    let label_h = (18.0 * look.font_scale().max(1.0)).round();
+    row().w_full().h(label_h).center().child(
         text(label.to_owned())
             .font(scaled_font(
                 look,
@@ -631,9 +660,10 @@ fn edit_controls_row(tile: &PinnedTile, spec: &TileSpec, look: &KylverLook) -> E
         },
     );
 
+    let row_h = (20.0 * look.font_scale().max(1.0)).round();
     row()
         .w_full()
-        .h(20.0)
+        .h(row_h)
         .center()
         .gap(4.0)
         .fill(Color::TRANSPARENT)

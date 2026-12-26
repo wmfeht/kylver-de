@@ -39,7 +39,7 @@ use shelf::shelf_body;
 pub(super) const PANEL_RADIUS_BASE: f32 = 12.0;
 const VIEW_TRANSITION_SPRING: rune::Spring = rune::Spring::new(0.12, 0.0);
 
-fn view_motion(look: &KylverLook) -> rune::Spring {
+pub(crate) fn view_motion(look: &KylverLook) -> rune::Spring {
     if look.animations {
         VIEW_TRANSITION_SPRING
     } else {
@@ -221,7 +221,7 @@ impl PanelFrame {
     fn new(state: &StartMenuState, look: &KylverLook, viewport: (f32, f32)) -> Self {
         let kit = &look.kit;
         let panel_w = effective_panel_width(viewport.0);
-        let panel_h = state.desired_panel_height(viewport.1);
+        let panel_h = state.desired_panel_height_for_scale(viewport.1, look.font_scale());
         let panel_radius = look.panel_corner_radius(radius_px(look, PANEL_RADIUS_BASE));
         let card_fill = look.transparency.panel_fill(look.bg_overlay);
         let border_color = look

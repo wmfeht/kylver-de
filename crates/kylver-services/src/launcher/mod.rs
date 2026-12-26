@@ -130,6 +130,14 @@ pub struct LauncherSnapshot {
     pub launcher_history: LauncherHistoryStore,
 }
 
+pub struct SearchRequest<'a> {
+    pub registry: &'a ProviderRegistry,
+    pub active_menu: &'a str,
+    pub query: &'a str,
+    pub cfg: &'a LauncherConfig,
+    pub now_unix: u64,
+}
+
 pub(crate) struct LoadFromParams<'a, S: AsRef<str>> {
     pub(crate) app_dirs: &'a [PathBuf],
     pub(crate) pins: Option<PinStore>,
@@ -309,39 +317,38 @@ impl LauncherSnapshot {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        self.search_with_registry_at(registry, active_menu, query, cfg, now_unix)
+        self.search_with_registry_at(&SearchRequest {
+            registry,
+            active_menu,
+            query,
+            cfg,
+            now_unix,
+        })
     }
 
     #[must_use]
-    pub fn search_with_registry_at(
-        &self,
-        registry: &ProviderRegistry,
-        active_menu: &str,
-        query: &str,
-        cfg: &LauncherConfig,
-        now_unix: u64,
-    ) -> Vec<DisplayRow> {
-        if query.trim().is_empty() {
+    pub fn search_with_registry_at(&self, req: &SearchRequest<'_>) -> Vec<DisplayRow> {
+        if req.query.trim().is_empty() {
             return build_display_rows(
                 &self.menu_tree,
                 &self.pins,
                 &self.open_windows,
                 &self.recent_files,
-                active_menu,
+                req.active_menu,
                 "",
-                cfg.show_open_windows,
+                req.cfg.show_open_windows,
             );
         }
         let ctx = SearchContext::new(
             self,
-            active_menu,
-            query,
-            cfg.show_open_windows,
-            cfg.enable_calculator,
-            cfg.enable_command_runner,
+            req.active_menu,
+            req.query,
+            req.cfg.show_open_windows,
+            req.cfg.enable_calculator,
+            req.cfg.enable_command_runner,
         )
-        .with_now(now_unix);
-        registry.search(&ctx)
+        .with_now(req.now_unix);
+        req.registry.search(&ctx)
     }
 
     /// Resolves a route string or JSON payload against [`Self::menu_tree`].

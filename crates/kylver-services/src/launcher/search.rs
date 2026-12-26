@@ -70,14 +70,14 @@ impl SearchProvider for MenuTreeProvider {
             return Vec::new();
         }
         let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
-        search_menu_tree_rows(
-            &ctx.snapshot.menu_tree,
-            &ctx.snapshot.pins,
-            &ctx.snapshot.launcher_history,
+        search_menu_tree_rows(&MenuTreeSearch {
+            tree: &ctx.snapshot.menu_tree,
+            pins: &ctx.snapshot.pins,
+            history: &ctx.snapshot.launcher_history,
             active,
-            ctx.trimmed_query,
-            ctx.now_unix,
-        )
+            trimmed_query: ctx.trimmed_query,
+            now_unix: ctx.now_unix,
+        })
     }
 }
 
@@ -443,14 +443,6 @@ fn score_alias(
     if alias.trim().is_empty() || normalize_phrase(alias) == label_norm {
         return None;
     }
-    let alias_lower = alias.to_lowercase();
-    let q_lower = query_norm.to_lowercase();
-    let ok = all_search_terms_match(&q_lower, |term| {
-        term_matches_description(term, &alias_lower) || alias_lower.contains(term)
-    });
-    if !ok {
-        return None;
-    }
     let m = fzf_match_either(trimmed, query_norm, alias)?;
     let ranges = m.byte_ranges(alias);
     Some((m.score, Some((alias.to_owned(), ranges)), true))
@@ -458,11 +450,9 @@ fn score_alias(
 
 fn score_token(token: &str, trimmed: &str, query_norm: &str) -> Option<SecondaryHit> {
     let hay = searchable_token(token);
-    if !hay.to_lowercase().contains(&query_norm.to_lowercase()) {
-        return None;
-    }
     let m = fzf_match_either(trimmed, query_norm, &hay)?;
-    Some((m.score, None, false))
+    let ranges = m.byte_ranges(&hay);
+    Some((m.score, Some((hay, ranges)), true))
 }
 
 fn rank_secondary_fields(
@@ -615,8 +605,14 @@ pub fn build_display_rows(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let mut results =
-            search_menu_tree_rows(tree, pins, &empty_history, active, trimmed, now_unix);
+        let mut results = search_menu_tree_rows(&MenuTreeSearch {
+            tree,
+            pins,
+            history: &empty_history,
+            active,
+            trimmed_query: trimmed,
+            now_unix,
+        });
         results.extend(search_open_window_rows(
             open_windows,
             active,
@@ -746,28 +742,33 @@ pub fn search_launcher(
     )
 }
 
-fn search_menu_tree_rows(
-    tree: &MenuTree,
-    pins: &PinStore,
-    history: &LauncherHistoryStore,
-    active: &str,
-    trimmed_query: &str,
+struct MenuTreeSearch<'a> {
+    tree: &'a MenuTree,
+    pins: &'a PinStore,
+    history: &'a LauncherHistoryStore,
+    active: &'a str,
+    trimmed_query: &'a str,
     now_unix: u64,
-) -> Vec<DisplayRow> {
-    if matches!(active, "windows" | "recent") {
+}
+
+fn search_menu_tree_rows(params: &MenuTreeSearch<'_>) -> Vec<DisplayRow> {
+    if matches!(params.active, "windows" | "recent") {
         return Vec::new();
     }
-    let query_norm = normalize_phrase(trimmed_query);
+    let query_norm = normalize_phrase(params.trimmed_query);
     if query_norm.is_empty() {
         return Vec::new();
     }
-    let matched: Vec<(&MenuItem, MenuMatchHit)> = tree
+    let matched: Vec<(&MenuItem, MenuMatchHit)> = params
+        .tree
         .order
         .iter()
-        .filter_map(|id| tree.get(id))
-        .filter(|entry| entry.id != "root" && tree.is_descendant_of(&entry.id, active))
+        .filter_map(|id| params.tree.get(id))
+        .filter(|entry| {
+            entry.id != "root" && params.tree.is_descendant_of(&entry.id, params.active)
+        })
         .filter_map(|entry| {
-            rank_menu_entry(entry, trimmed_query, &query_norm).map(|hit| (entry, hit))
+            rank_menu_entry(entry, params.trimmed_query, &query_norm).map(|hit| (entry, hit))
         })
         .collect();
     let has_settings_child_match = matched.iter().any(|(entry, _)| entry.parent == "settings");
@@ -777,26 +778,26 @@ fn search_menu_tree_rows(
         if should_skip_redundant_settings(entry, hit.tier_base, has_settings_child_match) {
             continue;
         }
-        let pinned = pins.is_pinned(&entry.id);
+        let pinned = params.pins.is_pinned(&entry.id);
         let frecency = if entry.kind == MenuKind::App {
-            history.boost_for(&entry.app_id, now_unix)
+            params.history.boost_for(&entry.app_id, params.now_unix)
         } else {
             0.0
         };
         let last_launched = if entry.kind == MenuKind::App {
-            history.last_accessed(&entry.app_id)
+            params.history.last_accessed(&entry.app_id)
         } else {
             None
         };
-        let (detail, detail_match_ranges) = format_hit_detail(tree, entry, &hit);
+        let (detail, detail_match_ranges) = format_hit_detail(params.tree, entry, &hit);
         let score = combined_rank_score(hit.tier_base, hit.fzf_score, frecency);
         let mut row = make_display_row(
-            tree,
+            params.tree,
             entry,
             detail,
             RowPlacement {
                 score,
-                section: search_section(entry, active),
+                section: search_section(entry, params.active),
                 pinned,
             },
         );
@@ -818,6 +819,33 @@ fn search_section(entry: &MenuItem, active: &str) -> RowSection {
     }
 }
 
+struct DetailSlice<'a> {
+    detail: &'a str,
+    sub: &'a str,
+    ranges: &'a [(usize, usize)],
+}
+
+fn shift_ranges_in_detail(slice: &DetailSlice<'_>) -> Option<Vec<(usize, usize)>> {
+    if slice.ranges.is_empty() {
+        return None;
+    }
+    let offset = slice.detail.find(slice.sub)?;
+    let in_bounds = slice
+        .ranges
+        .iter()
+        .all(|&(_, e)| offset + e <= slice.detail.len());
+    if !in_bounds {
+        return None;
+    }
+    Some(
+        slice
+            .ranges
+            .iter()
+            .map(|&(s, e)| (offset + s, offset + e))
+            .collect(),
+    )
+}
+
 fn search_open_window_rows(
     open_windows: &[OpenWindowEntry],
     active: &str,
@@ -837,9 +865,22 @@ fn search_open_window_rows(
             win.app_id,
             win.workspace_id
         );
-        if let Some((score, match_ranges, _)) = score_text_fzf(trimmed_query, &label, &extra) {
+        if let Some((score, match_ranges, detail_ranges)) =
+            score_text_fzf(trimmed_query, &label, &extra)
+        {
             let disambiguate = is_duplicate_window(win, &duplicates);
             let mut row = window_to_row(win, score, disambiguate);
+            if match_ranges.is_empty() {
+                row.detail_match_ranges = shift_ranges_in_detail(&DetailSlice {
+                    detail: &row.detail,
+                    sub: &extra,
+                    ranges: &detail_ranges,
+                })
+                .or_else(|| {
+                    fzf_score(trimmed_query, &row.detail).map(|m| m.byte_ranges(&row.detail))
+                })
+                .unwrap_or_default();
+            }
             row.match_ranges = match_ranges;
             results.push(row);
         }
@@ -874,9 +915,22 @@ fn search_recent_file_rows(
     }
     let mut results = Vec::new();
     for file in recent_files {
-        let extra = searchable_token(&file.parent_display);
-        if let Some((score, match_ranges, _)) = score_text_fzf(trimmed_query, &file.name, &extra) {
+        let extra = &file.parent_display;
+        if let Some((score, match_ranges, detail_ranges)) =
+            score_text_fzf(trimmed_query, &file.name, extra)
+        {
             let mut row = recent_to_row(file, score);
+            if match_ranges.is_empty() {
+                row.detail_match_ranges = shift_ranges_in_detail(&DetailSlice {
+                    detail: &row.detail,
+                    sub: extra,
+                    ranges: &detail_ranges,
+                })
+                .or_else(|| {
+                    fzf_score(trimmed_query, &row.detail).map(|m| m.byte_ranges(&row.detail))
+                })
+                .unwrap_or_default();
+            }
             row.match_ranges = match_ranges;
             results.push(row);
         }
@@ -1644,30 +1698,83 @@ mod tests {
         let cfg = crate::config::LauncherConfig::default();
 
         // ghst finds Ghostty and highlights matched chars.
-        let ghst = snapshot.search_with_registry_at(&registry, "root", "ghst", &cfg, now);
+        let search_at = |query: &str, at: u64| {
+            snapshot.search_with_registry_at(&crate::launcher::SearchRequest {
+                registry: &registry,
+                active_menu: "root",
+                query,
+                cfg: &cfg,
+                now_unix: at,
+            })
+        };
+        let ghst = search_at("ghst", now);
         assert_eq!(ghst[0].item_id, "apps.ghostty");
         assert_eq!(ghst[0].match_ranges, vec![(0, 2), (3, 5)]);
         assert!(!ghst.iter().any(|r| r.item_id == "apps.calculator"));
 
         // Exact Ghostty wins over secondary keyword match regardless of frecency.
         history.record_at("gamma-term", now);
-        let exact = snapshot.search_with_registry_at(&registry, "root", "Ghostty", &cfg, now);
+        let exact = search_at("Ghostty", now);
         assert_eq!(exact[0].item_id, "apps.ghostty");
 
         // Equal `terminal` matches: opening Gamma moves it above stale Alpha.
-        let term_now = snapshot.search_with_registry_at(&registry, "root", "terminal", &cfg, now);
+        let term_now = search_at("terminal", now);
         let pos = |rows: &[DisplayRow], id: &str| {
             rows.iter()
                 .position(|r| r.item_id == id)
                 .unwrap_or_else(|| panic!("missing row {id}"))
         };
         assert!(pos(&term_now, "apps.gamma-term") < pos(&term_now, "apps.alpha-term"));
-        // Exact keyword/secondary match for Ghostty stays below name matches.
+        // Exact keyword/secondary match for Ghostty stays below name matches and highlights keyword.
         assert!(pos(&term_now, "apps.alpha-term") < pos(&term_now, "apps.ghostty"));
+        let ghostty_term = &term_now[pos(&term_now, "apps.ghostty")];
+        assert!(ghostty_term.detail.contains("terminal"));
+        assert!(!ghostty_term.detail_match_ranges.is_empty());
+
+        // Fuzzy keyword subsequence also highlights the matched keyword.
+        let trm_rows = search_at("trm", now);
+        let ghostty_trm = &trm_rows[pos(&trm_rows, "apps.ghostty")];
+        assert!(!ghostty_trm.detail_match_ranges.is_empty());
 
         // Advancing clock 24h decays Gamma's recency advantage below Alpha's higher count.
-        let term_later =
-            snapshot.search_with_registry_at(&registry, "root", "terminal", &cfg, now + 24 * 3600);
+        let term_later = search_at("terminal", now + 24 * 3600);
         assert!(pos(&term_later, "apps.alpha-term") < pos(&term_later, "apps.gamma-term"));
+    }
+
+    #[test]
+    fn secondary_highlights_propagate_for_windows_and_recent_files() {
+        let windows = vec![OpenWindowEntry {
+            window_id: 1,
+            app_id: "org.wezfurlong.wezterm".to_owned(),
+            title: "Editor".to_owned(),
+            workspace_id: 3,
+            focused: false,
+            floating: false,
+            fullscreen: false,
+        }];
+        let win_rows = search_open_window_rows(&windows, "root", "wezterm", true);
+        assert_eq!(win_rows.len(), 1);
+        assert!(win_rows[0].match_ranges.is_empty());
+        assert!(!win_rows[0].detail_match_ranges.is_empty());
+        for &(s, e) in &win_rows[0].detail_match_ranges {
+            assert!(
+                win_rows[0].detail.is_char_boundary(s) && win_rows[0].detail.is_char_boundary(e)
+            );
+        }
+
+        let recent = vec![RecentFile {
+            path: PathBuf::from("/home/alice/projects/roadmap.md"),
+            name: "roadmap.md".to_owned(),
+            parent_display: "~/projects".to_owned(),
+            is_dir: false,
+            modified_unix: 100,
+            relative_time: "5 min ago".to_owned(),
+        }];
+        let rec_rows = search_recent_file_rows(&recent, "root", "projects");
+        assert_eq!(rec_rows.len(), 1);
+        assert!(rec_rows[0].match_ranges.is_empty());
+        assert!(!rec_rows[0].detail_match_ranges.is_empty());
+        let (s, e) = rec_rows[0].detail_match_ranges[0];
+        assert_eq!(&rec_rows[0].detail[s..e], "projects");
     }
 }

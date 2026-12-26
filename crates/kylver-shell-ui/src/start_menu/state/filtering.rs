@@ -108,7 +108,7 @@ impl StartMenuState {
         self.recent_origin_scroll_y = None;
         self.clear_context_menu_raw();
         self.select_root();
-        self.home_focus = HomeFocus::Menu;
+        self.home_focus = HomeFocus::Pinned;
         self.search_selected = 0;
         self.guard_resting_pointer();
         self.active_route_key = Some(self.current_route_key());
@@ -279,13 +279,16 @@ impl StartMenuState {
         };
 
         let mut raw = match self.now_override {
-            Some(now) => self.launcher.search_with_registry_at(
-                &self.provider_registry,
-                scope,
-                trimmed,
-                &self.config,
-                now,
-            ),
+            Some(now) => {
+                self.launcher
+                    .search_with_registry_at(&kylver_services::launcher::SearchRequest {
+                        registry: &self.provider_registry,
+                        active_menu: scope,
+                        query: trimmed,
+                        cfg: &self.config,
+                        now_unix: now,
+                    })
+            }
             None => self.launcher.search_with_registry(
                 &self.provider_registry,
                 scope,

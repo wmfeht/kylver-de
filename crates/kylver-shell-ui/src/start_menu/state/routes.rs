@@ -301,8 +301,8 @@ impl StartMenuState {
         self.query.clear();
         self.clear_selection_missing(Pane::Search);
         self.clear_selection_missing(Pane::Browse);
-        self.clear_selection_missing(Pane::Menu);
-        self.sync_announcement_for_pane_switch(prev_pane, Pane::Menu);
+        self.clear_selection_missing(Pane::Pinned);
+        self.sync_announcement_for_pane_switch(prev_pane, Pane::Pinned);
         self.nav_stack.clear();
         self.return_stack.clear();
         self.menu_folder = "root".to_owned();
@@ -312,7 +312,7 @@ impl StartMenuState {
         self.recent_origin_scroll_y = None;
         self.clear_context_menu_raw();
         self.select_root();
-        self.home_focus = HomeFocus::Menu;
+        self.home_focus = HomeFocus::Pinned;
         self.tree_selected = 0;
         self.guard_resting_pointer();
         self.active_route_key = Some(self.current_route_key());

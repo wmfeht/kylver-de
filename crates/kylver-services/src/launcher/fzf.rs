@@ -202,33 +202,29 @@ impl DpGrid {
         row * self.width + col
     }
 
-    fn first_row_gap(&self, col: usize) -> i32 {
-        if col > 0 && self.c[self.idx(0, col - 1)] > i32::MIN / 4 {
-            SCORE_GAP_START
-        } else {
-            SCORE_GAP_EXTENSION
-        }
-    }
-
     fn fill_first_row(&mut self, input: &DpInput<'_>) {
         let neg_inf = i32::MIN / 4;
         let pat0 = input.pat[0];
-        let mut max_score = neg_inf;
+        let mut in_gap = false;
+        let mut left = neg_inf;
         for col in 0..self.width {
             let ti = input.start + col;
             let cell = self.idx(0, col);
-            let score = if input.hay[ti] == pat0 {
-                let s = SCORE_MATCH + input.bonuses[ti] * BONUS_FIRST_CHAR_MULTIPLIER;
-                max_score = max_score.max(s);
-                s
+            let cur_c = if input.hay[ti] == pat0 {
+                SCORE_MATCH + input.bonuses[ti] * BONUS_FIRST_CHAR_MULTIPLIER
             } else {
-                if max_score > neg_inf {
-                    max_score += self.first_row_gap(col);
-                }
                 neg_inf
             };
-            self.c[cell] = score;
-            self.h[cell] = max_score;
+            self.c[cell] = cur_c;
+            let gap = if in_gap {
+                SCORE_GAP_EXTENSION
+            } else {
+                SCORE_GAP_START
+            };
+            let gap_score = if left > neg_inf { left + gap } else { neg_inf };
+            in_gap = cur_c < gap_score;
+            left = cur_c.max(gap_score);
+            self.h[cell] = left;
         }
     }
 
@@ -415,5 +411,31 @@ mod tests {
         let camel = fzf_score("fb", "FileBrowser").expect("camel");
         let flat = fzf_score("fb", "flambaster").expect("flat");
         assert!(camel.score > flat.score);
+    }
+
+    #[test]
+    fn dominated_first_row_match_continues_gap_extension() {
+        let hay: Vec<char> = "axazb".chars().collect();
+        let pat: Vec<char> = "ab".chars().collect();
+        let bonuses = build_bonuses(&hay);
+        let input = DpInput {
+            hay: &hay,
+            pat: &pat,
+            bonuses: &bonuses,
+            start: 0,
+        };
+        let mut grid = DpGrid::new(pat.len(), hay.len());
+        grid.fill_first_row(&input);
+        let start_score = grid.h[grid.idx(0, 0)];
+        // col 1 starts gap (-3), col 2 has weaker 'a' still dominated (-1), col 3 extends (-1).
+        assert_eq!(grid.h[grid.idx(0, 1)], start_score + SCORE_GAP_START);
+        assert_eq!(
+            grid.h[grid.idx(0, 2)],
+            start_score + SCORE_GAP_START + SCORE_GAP_EXTENSION
+        );
+        assert_eq!(
+            grid.h[grid.idx(0, 3)],
+            start_score + SCORE_GAP_START + 2 * SCORE_GAP_EXTENSION
+        );
     }
 }
