@@ -431,7 +431,9 @@ impl ProviderRegistry {
                 exec_provider_ranked(def, ctx, Some(pred), diag)
             }
             PredicateRoute::Provider(provider) => {
-                if !provider_is_feature_enabled(provider.as_ref(), ctx) {
+                if !provider_is_feature_enabled(provider.as_ref(), ctx)
+                    || !provider.handles_query(ctx)
+                {
                     return Vec::new();
                 }
                 match provider.query_checked(ctx, Some(pred)) {

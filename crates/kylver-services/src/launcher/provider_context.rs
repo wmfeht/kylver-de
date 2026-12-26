@@ -12,6 +12,7 @@ pub struct SearchFeatures {
     pub show_open_windows: bool,
     pub enable_calculator: bool,
     pub enable_command_runner: bool,
+    pub max_recent: Option<usize>,
 }
 
 impl SearchFeatures {
@@ -25,7 +26,14 @@ impl SearchFeatures {
             show_open_windows,
             enable_calculator,
             enable_command_runner,
+            max_recent: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_max_recent(mut self, max_recent: usize) -> Self {
+        self.max_recent = Some(max_recent);
+        self
     }
 }
 
@@ -35,6 +43,7 @@ impl Default for SearchFeatures {
             show_open_windows: true,
             enable_calculator: true,
             enable_command_runner: true,
+            max_recent: None,
         }
     }
 }
@@ -49,6 +58,7 @@ pub struct SearchContext<'a> {
     pub show_open_windows: bool,
     pub enable_calculator: bool,
     pub enable_command_runner: bool,
+    pub max_recent: Option<usize>,
     pub now_unix: u64,
     pub generation: u64,
 }
@@ -65,6 +75,12 @@ impl<'a> SearchContext<'a> {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let max_recent =
+            if snapshot.recent_files_status == crate::launcher::RecentFilesStatus::Disabled {
+                Some(0)
+            } else {
+                features.max_recent
+            };
         Self {
             snapshot,
             snapshot_arc: None,
@@ -74,6 +90,7 @@ impl<'a> SearchContext<'a> {
             show_open_windows: features.show_open_windows,
             enable_calculator: features.enable_calculator,
             enable_command_runner: features.enable_command_runner,
+            max_recent,
             now_unix,
             generation: 0,
         }

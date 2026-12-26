@@ -528,7 +528,6 @@ struct LauncherRuntimeExtras {
     provider_diagnostics: LauncherProviderDiagnostics,
     last_reported_diagnostics: LauncherProviderDiagnostics,
     anchored_top: Option<(f32, f32, f32)>,
-    notified_conflict_keys: std::collections::BTreeSet<String>,
     async_search: Option<async_search::AsyncSearchWorker>,
     pending_registry: Option<SharedPendingRegistry>,
     launcher_arc: Option<std::sync::Arc<LauncherSnapshot>>,

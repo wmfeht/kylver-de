@@ -83,9 +83,6 @@ impl<T: HostTransport> HostRuntime<T> {
                 let _ = self.hub.reload_theme();
                 self.wayland.reload_theme();
             }
-            NotifyLauncherConflict { sync_tag, summary } => {
-                self.emit_launcher_conflict_notification(sync_tag, summary);
-            }
             ReportLauncherDiagnostics(diagnostics) => {
                 self.handle_launcher_diagnostics(diagnostics);
             }

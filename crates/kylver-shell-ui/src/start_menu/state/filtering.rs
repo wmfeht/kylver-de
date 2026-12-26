@@ -101,19 +101,6 @@ impl StartMenuState {
         &mut self,
         diagnostics: kylver_services::launcher::LauncherProviderDiagnostics,
     ) {
-        let active_keys = diagnostics.conflict_dedup_keys();
-        for conflict in &diagnostics.conflicts {
-            let key = conflict.dedup_key();
-            if self.runtime_extras.notified_conflict_keys.insert(key) {
-                self.queue_action(kylver_shell_core::ShellAction::NotifyLauncherConflict {
-                    sync_tag: conflict.notification_sync_tag(),
-                    summary: conflict.summary.clone(),
-                });
-            }
-        }
-        self.runtime_extras
-            .notified_conflict_keys
-            .retain(|key| active_keys.contains(key));
         if self.runtime_extras.last_reported_diagnostics != diagnostics {
             self.runtime_extras.last_reported_diagnostics = diagnostics.clone();
             self.queue_action(kylver_shell_core::ShellAction::ReportLauncherDiagnostics(
@@ -407,7 +394,8 @@ impl StartMenuState {
             self.config.show_open_windows,
             self.config.enable_calculator,
             self.config.enable_command_runner,
-        );
+        )
+        .with_max_recent(self.config.max_recent);
 
         if self.provider_registry.has_async_providers() {
             let current_gen = Some((self.provider_registry.generation(), self.query_generation));

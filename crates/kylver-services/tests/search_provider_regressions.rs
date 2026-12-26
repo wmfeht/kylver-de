@@ -8,7 +8,7 @@ use kylver_services::launcher::{
     FileIndex, FileIndexLimits, LauncherSnapshot, OpenWindowEntry, ProviderRegistry, RowSection,
     SearchContext, SearchFeatures, build_kylver_menu_tree, build_provider_registry_from_dirs,
 };
-use kylver_services::{DesktopApp, RecentFile, RecentFilesStatus};
+use kylver_services::{DesktopApp, LauncherConfig, RecentFile, RecentFilesStatus};
 
 fn fixture_snapshot() -> LauncherSnapshot {
     let app = DesktopApp {
@@ -191,4 +191,173 @@ fn plugin_load_errors_are_recorded_sanitized_in_registry_diagnostics() {
         2,
         "load errors must survive registry re-resolution"
     );
+}
+
+#[test]
+fn scope_restricted_prefix_plugin_does_not_execute_outside_declared_scopes() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let scoped = tmp.path().join("user.apps-only");
+    std::fs::create_dir_all(&scoped).expect("mkdir");
+    std::fs::write(
+        scoped.join("manifest.toml"),
+        "id = \"user.apps-only\"\nname = \"Apps Only\"\ngeneral_search = false\nscopes = [\"apps\"]\npredicates = [\"prefix:foo:\"]\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        scoped.join("init.luau"),
+        "return {\n  query = function(req)\n    if req.scope ~= \"apps\" then\n      error(\"must not run outside apps scope\")\n    end\n    return {\n      rows = {{\n        id = \"apps-only.hit\",\n        kind = \"action\",\n        badge = \"none\",\n        icon = \"search\",\n        label = \"Scoped Hit: \" .. req.query,\n        detail = req.scope,\n        path = \"\",\n        score = 0,\n        section = \"extension\",\n        action = { kind = \"none\" },\n      }}\n    }\n  end\n}\n",
+    )
+    .expect("script");
+
+    let registry = build_provider_registry_from_dirs(
+        &[(tmp.path().to_path_buf(), ManifestSource::User)],
+        BTreeSet::new(),
+    );
+    let snap = fixture_snapshot();
+
+    for scope in ["root", "windows", "recent"] {
+        let (rows, diag) = registry.search_with_diagnostics(&SearchContext::new(
+            &snap,
+            scope,
+            "foo:bar",
+            SearchFeatures::default(),
+        ));
+        assert!(
+            diag.is_empty(),
+            "plugin must not execute in out-of-scope `{scope}`: {diag:?}"
+        );
+        assert!(
+            rows.is_empty(),
+            "expected no rows in out-of-scope `{scope}`, got {rows:?}"
+        );
+    }
+
+    let (rows, diag) = registry.search_with_diagnostics(&SearchContext::new(
+        &snap,
+        "apps",
+        "foo:bar",
+        SearchFeatures::default(),
+    ));
+    assert!(diag.is_empty(), "unexpected diagnostics: {diag:?}");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].item_id, "apps-only.hit");
+}
+
+#[test]
+fn bundled_prefix_providers_work_from_non_root_scopes_without_leaking_general_search() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let registry = build_provider_registry_from_dirs(
+        &[(repo_root.join("search_providers"), ManifestSource::Bundled)],
+        BTreeSet::new(),
+    );
+    let mut snap = fixture_snapshot();
+    snap.recent_files_status = RecentFilesStatus::Loaded;
+
+    let win_rows = registry.search(&SearchContext::new(
+        &snap,
+        "apps",
+        "@Docs",
+        SearchFeatures::default(),
+    ));
+    assert!(
+        win_rows.iter().any(|r| r.item_id == "window.7"),
+        "expected `@` to find windows from `apps` scope: {win_rows:?}"
+    );
+
+    let file_rows = registry.search(&SearchContext::new(
+        &snap,
+        "apps",
+        "/readme",
+        SearchFeatures::default(),
+    ));
+    assert!(
+        file_rows.iter().any(|r| r.label == "readme.md"),
+        "expected `/` to search files from `apps` scope: {file_rows:?}"
+    );
+
+    let general_rows = registry.search(&SearchContext::new(
+        &snap,
+        "apps",
+        "readme",
+        SearchFeatures::default(),
+    ));
+    assert!(
+        general_rows.iter().all(|r| r.section != RowSection::Recent),
+        "unprefixed recent files must stay scoped to root/recent: {general_rows:?}"
+    );
+    let general_win_rows = registry.search(&SearchContext::new(
+        &snap,
+        "apps",
+        "Docs",
+        SearchFeatures::default(),
+    ));
+    assert!(
+        general_win_rows
+            .iter()
+            .all(|r| r.section != RowSection::Windows),
+        "unprefixed windows must stay scoped to root/windows: {general_win_rows:?}"
+    );
+}
+
+#[test]
+fn zero_max_recent_config_propagates_to_luau_and_suppresses_recent_rows() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let luau_registry = build_provider_registry_from_dirs(
+        &[(repo_root.join("search_providers"), ManifestSource::Bundled)],
+        BTreeSet::new(),
+    );
+    let builtin_registry = ProviderRegistry::default_built_in();
+
+    let mut snap = fixture_snapshot();
+    snap.recent_files_status = RecentFilesStatus::Loaded;
+    let cfg = LauncherConfig {
+        max_recent: 0,
+        ..LauncherConfig::default()
+    };
+
+    for (label, registry) in [("luau", &luau_registry), ("builtin", &builtin_registry)] {
+        let general = snap.search_with_registry(registry, "root", "readme", &cfg);
+        assert!(
+            general.iter().all(|r| r.section != RowSection::Recent),
+            "{label}: expected no recent rows when cfg.max_recent == 0: {general:?}"
+        );
+        let slash = snap.search_with_registry(registry, "root", "/readme", &cfg);
+        assert!(
+            slash.iter().all(|r| r.section != RowSection::Recent),
+            "{label}: expected no `/` recent fallback rows when cfg.max_recent == 0: {slash:?}"
+        );
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let probe = tmp.path().join("user.max-recent-probe");
+    std::fs::create_dir_all(&probe).expect("mkdir");
+    std::fs::write(
+        probe.join("manifest.toml"),
+        "id = \"user.max-recent-probe\"\nname = \"Probe\"\ngeneral_search = false\npredicates = [\"prefix:mr:\"]\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        probe.join("init.luau"),
+        "return {\n  query = function(req)\n    return {\n      rows = {{\n        id = \"probe.mr\",\n        kind = \"action\",\n        badge = \"none\",\n        icon = \"search\",\n        label = tostring(req.features.max_recent),\n        detail = \"\",\n        path = \"\",\n        score = 0,\n        section = \"extension\",\n        action = { kind = \"none\" },\n      }}\n    }\n  end\n}\n",
+    )
+    .expect("script");
+
+    let probe_registry = build_provider_registry_from_dirs(
+        &[(tmp.path().to_path_buf(), ManifestSource::User)],
+        BTreeSet::new(),
+    );
+    let rows = snap.search_with_registry(&probe_registry, "root", "mr:check", &cfg);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].label, "0");
+
+    let mut disabled_snap = snap;
+    disabled_snap.recent_files_status = RecentFilesStatus::Disabled;
+    let nonzero_cfg = LauncherConfig {
+        max_recent: 5,
+        ..LauncherConfig::default()
+    };
+    let rows_disabled =
+        disabled_snap.search_with_registry(&probe_registry, "root", "mr:check", &nonzero_cfg);
+    assert_eq!(rows_disabled.len(), 1);
+    assert_eq!(rows_disabled[0].label, "0");
 }

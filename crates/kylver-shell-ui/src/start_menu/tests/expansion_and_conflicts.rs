@@ -152,6 +152,10 @@ fn step_query_sequence(
     }
 }
 
+fn is_conflict_report(action: &ShellAction) -> bool {
+    matches!(action, ShellAction::ReportLauncherDiagnostics(diag) if !diag.conflicts.is_empty())
+}
+
 fn step_conflict_cycle(
     panel: &mut RunePanelComponent<StartMenuState>,
     dispatcher: &ShellDispatcher,
@@ -217,11 +221,8 @@ fn step_conflict_cycle(
             .any(|e| e.key.as_deref() == Some("startmenu-conflict-banner"))
     );
 
-    let notifications: Vec<_> = rx
-        .try_iter()
-        .filter(|a| matches!(a, ShellAction::NotifyLauncherConflict { .. }))
-        .collect();
-    assert_eq!(notifications.len(), 1);
+    let conflict_reports: Vec<_> = rx.try_iter().filter(is_conflict_report).collect();
+    assert_eq!(conflict_reports.len(), 1);
 }
 
 fn verify_fixed_top_edge(viewport: (f32, f32), scale: f32, animations: bool) {
@@ -776,11 +777,11 @@ fn wait_for_async_search(state: &mut StartMenuState) {
     panic!("timed out waiting for async search worker");
 }
 
-fn count_conflict_notifications(state: &mut StartMenuState) -> usize {
+fn count_conflict_reports(state: &mut StartMenuState) -> usize {
     state
         .take_actions()
         .into_iter()
-        .filter(|action| matches!(action, ShellAction::NotifyLauncherConflict { .. }))
+        .filter(is_conflict_report)
         .count()
 }
 
@@ -798,17 +799,17 @@ fn async_dynamic_conflict_emits_notification_once_across_keystrokes() {
     }));
 
     let mut state = StartMenuState::from_snapshot(&snap).with_provider_registry(reg);
-    let mut notified = 0usize;
+    let mut reported = 0usize;
 
     for q in ["ambig", "ambig1", "ambig12"] {
         state.set_query(q);
-        notified += count_conflict_notifications(&mut state);
+        reported += count_conflict_reports(&mut state);
         wait_for_async_search(&mut state);
         assert!(
             state.active_conflict_banner().is_some(),
             "dynamic conflict banner should stay active for `{q}`"
         );
-        notified += count_conflict_notifications(&mut state);
+        reported += count_conflict_reports(&mut state);
     }
 
     let mut refreshed = snap;
@@ -829,15 +830,15 @@ fn async_dynamic_conflict_emits_notification_once_across_keystrokes() {
         .slices
         .bump(kylver_services::ServiceSlice::Launcher);
     state.apply_context(&context(refreshed, true));
-    notified += count_conflict_notifications(&mut state);
+    reported += count_conflict_reports(&mut state);
     assert!(
         state.active_conflict_banner().is_some(),
         "apply_context must preserve active async dynamic conflict"
     );
 
     assert_eq!(
-        notified, 1,
-        "NotifyLauncherConflict must fire only once across consecutive keystrokes"
+        reported, 1,
+        "ReportLauncherDiagnostics conflict must fire only once across consecutive keystrokes"
     );
 
     state.clear_query(None);

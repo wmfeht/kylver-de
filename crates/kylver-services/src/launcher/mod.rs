@@ -421,7 +421,8 @@ impl LauncherSnapshot {
                 req.cfg.show_open_windows,
                 req.cfg.enable_calculator,
                 req.cfg.enable_command_runner,
-            ),
+            )
+            .with_max_recent(req.cfg.max_recent),
         )
         .with_now(req.now_unix);
         req.registry.search(&ctx)

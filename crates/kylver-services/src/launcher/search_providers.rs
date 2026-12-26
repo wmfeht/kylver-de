@@ -271,7 +271,7 @@ impl SearchProvider for RecentFileProvider {
             if !indexed.is_empty() {
                 return indexed;
             }
-            if ctx.snapshot.recent_files_status == crate::launcher::RecentFilesStatus::Disabled {
+            if recent_disabled(ctx) {
                 return Vec::new();
             }
             if trimmed.is_empty() {
@@ -285,12 +285,17 @@ impl SearchProvider for RecentFileProvider {
             }
             return search_recent_file_rows(&ctx.snapshot.recent_files, "recent", trimmed);
         }
-        if ctx.snapshot.recent_files_status == crate::launcher::RecentFilesStatus::Disabled {
+        if recent_disabled(ctx) {
             return Vec::new();
         }
         let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
         search_recent_file_rows(&ctx.snapshot.recent_files, active, ctx.trimmed_query)
     }
+}
+
+fn recent_disabled(ctx: &SearchContext<'_>) -> bool {
+    ctx.snapshot.recent_files_status == crate::launcher::RecentFilesStatus::Disabled
+        || ctx.max_recent == Some(0)
 }
 
 impl ProviderRegistry {

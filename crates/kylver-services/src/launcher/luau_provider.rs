@@ -87,7 +87,8 @@ impl LuauSearchProvider {
             if ctx.snapshot.recent_files_status == crate::launcher::RecentFilesStatus::Disabled {
                 0
             } else {
-                ctx.snapshot.recent_files.len().max(1)
+                ctx.max_recent
+                    .unwrap_or_else(|| ctx.snapshot.recent_files.len().max(1))
             };
         SearchQueryInput {
             query,
