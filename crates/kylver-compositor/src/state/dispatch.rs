@@ -732,6 +732,7 @@ impl KylverState {
         }
         self.sync_lock_state_broadcast();
         self.recompute_idle_inhibition(Instant::now());
+        self.sync_overview_a11y();
         self.decorations_dirty = true;
         self.needs_redraw = true;
     }

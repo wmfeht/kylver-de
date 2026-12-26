@@ -136,6 +136,7 @@ mod monitor_layout;
 mod output_color;
 mod outputs;
 pub(crate) mod overview;
+pub(crate) mod overview_a11y;
 mod overview_keys;
 pub(crate) use overview_keys::overview_can_confirm_empty_preview;
 mod overview_rescue;
@@ -705,6 +706,7 @@ pub struct KylverState {
     overview_pan_drag: bool,
     pub(crate) overview_stash_hovered: bool,
     pub(crate) overview_launch_button_hovered: Option<kylver_ssd::OverviewLaunchFailureAction>,
+    pub(crate) overview_a11y: overview_a11y::OverviewA11yBridge,
     /// Active libinput multi-finger touchpad swipe gesture state.
     active_swipe: Option<ActiveSwipeGesture>,
     /// Cached `(1-based tab index, total tabs)` per `(workspace, window_id)` snapshotted before
