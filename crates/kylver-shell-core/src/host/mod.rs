@@ -362,7 +362,7 @@ pub(super) struct RemoveRecentResult {
 struct HostRuntime<T: HostTransport> {
     observation: Option<observation::Observation>,
     panel_consent: Option<panel_consent::PanelConsent>,
-    a11y_wake: Option<Sender<()>>,
+    a11y_wake: Option<calloop::ping::Ping>,
     hub: ServiceHub,
     wayland: T,
     dispatcher: ShellDispatcher,

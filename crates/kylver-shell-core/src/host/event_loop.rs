@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use calloop::channel::{self, Channel, Event as ChannelEvent};
 use calloop::generic::Generic;
+use calloop::ping::{self, PingSource};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use calloop_wayland_source::WaylandSource;
 use kylver_protocol::ipc::{sd_notify_ready, sd_notify_stopping};
@@ -90,7 +91,7 @@ impl ShellHost {
         let _keep_alive = (self.hub.clone(), self.action_tx.clone());
         let mut panels = std::mem::take(&mut self.global_panels);
         let (mut runtime, reply_channels) = self.build_runtime(wayland_state, dispatcher, true);
-        let a11y_rx = install_a11y_channel(&mut runtime);
+        let a11y_source = install_a11y_ping(&mut runtime)?;
         runtime.mount_initial_panels(&mut panels);
         // Arm initial ext-idle-notify-v1 timeout stages and process any events captured during the
         // initial roundtrip (e.g. initial state_snapshot or theme_changed) before entering the
@@ -133,8 +134,10 @@ impl ShellHost {
             &loop_handle,
             reply_channels.clipboard_rx,
             reply_channels.launch_rx,
-            a11y_rx,
         )?;
+        if let Some(source) = a11y_source {
+            register_a11y_source(&loop_handle, source)?;
+        }
         register_signal_source(&loop_handle, signal_watcher)?;
 
         run_event_loop(&mut event_loop, &mut runtime, || connection.flush())
@@ -404,20 +407,33 @@ fn register_replies(
     Ok(())
 }
 
-fn install_a11y_channel<T: HostTransport>(runtime: &mut HostRuntime<T>) -> Option<Channel<()>> {
+fn install_a11y_ping<T: HostTransport>(
+    runtime: &mut HostRuntime<T>,
+) -> Result<Option<PingSource>, ShellHostError> {
     if !crate::a11y::at_bridge_enabled() {
-        return None;
+        return Ok(None);
     }
-    let (tx, rx) = channel::channel::<()>();
-    runtime.a11y_wake = Some(tx);
-    Some(rx)
+    let (ping, source) = ping::make_ping().map_err(calloop::Error::IoError)?;
+    runtime.a11y_wake = Some(ping);
+    Ok(Some(source))
+}
+
+pub(super) fn register_a11y_source<T: HostTransport>(
+    loop_handle: &LoopHandle<'_, HostRuntime<T>>,
+    source: PingSource,
+) -> Result<(), ShellHostError> {
+    loop_handle
+        .insert_source(source, |(), (), rt: &mut HostRuntime<T>| {
+            rt.flush_a11y();
+        })
+        .map_err(|err| err.error)?;
+    Ok(())
 }
 
 fn register_async_sources(
     loop_handle: &LoopHandle<'_, HostRuntime<WaylandShellState>>,
     clipboard_rx: Channel<ClipboardCopyResult>,
     launch_rx: Channel<LaunchOutcome>,
-    a11y_rx: Option<Channel<()>>,
 ) -> Result<(), ShellHostError> {
     register_channel(loop_handle, clipboard_rx, |rt, result| {
         rt.handle_clipboard_copy_result(result);
@@ -425,11 +441,6 @@ fn register_async_sources(
     register_channel(loop_handle, launch_rx, |rt, outcome| {
         rt.handle_launch_outcome(outcome);
     })?;
-    if let Some(rx) = a11y_rx {
-        register_channel(loop_handle, rx, |rt, ()| {
-            rt.flush_a11y();
-        })?;
-    }
     Ok(())
 }
 
