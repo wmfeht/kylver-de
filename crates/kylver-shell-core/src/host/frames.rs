@@ -15,7 +15,7 @@ use super::{HostRuntime, MountedPanel};
 struct FrameCtx<'a> {
     observation: Option<&'a mut super::observation::Observation>,
     session_locked: bool,
-    a11y_wake: Option<&'a calloop::channel::Sender<()>>,
+    a11y_wake: Option<&'a calloop::ping::Ping>,
 }
 
 impl<T: HostTransport> HostRuntime<T> {
@@ -24,11 +24,10 @@ impl<T: HostTransport> HostRuntime<T> {
         let now = Instant::now();
         self.prune_observation(now);
         let session_locked = self.idle_daemon.lock_status().locked;
-        let a11y_wake = self.a11y_wake.clone();
         let mut ctx = FrameCtx {
             observation: self.observation.as_mut(),
             session_locked,
-            a11y_wake: a11y_wake.as_ref(),
+            a11y_wake: self.a11y_wake.as_ref(),
         };
         let mut panicked_panels = Vec::new();
         for panel in self.panels.values_mut() {

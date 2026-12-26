@@ -272,3 +272,50 @@ fn shell_host_event_loop_continues_on_wayland_flush_would_block() {
     );
     assert_eq!(records.lock().expect("records lock").quit_session_calls, 1);
 }
+
+#[test]
+fn commit_pending_frames_does_not_spuriously_wake_a11y_ping_source() {
+    let (mut runtime, _records) = new_test_host(DisplayCutouts::empty());
+    let bar_spec = SurfaceSpec::bar("bar:DP-1", BarEdge::Top, 30.0);
+    runtime
+        .mount_panel(build_mock_panel(bar_spec, "DP-1"), None)
+        .expect("mount bar panel");
+
+    let (ping, source) = calloop::ping::make_ping().expect("create a11y ping");
+    let wake_cb = super::super::a11y::wake_callback(&ping);
+    runtime.a11y_wake = Some(ping);
+
+    let mut event_loop: EventLoop<HostRuntime<MockHostTransport>> =
+        EventLoop::try_new().expect("create event loop");
+    register_a11y_source(&event_loop.handle(), source).expect("register a11y source");
+
+    runtime.commit_pending_frames();
+    runtime.commit_pending_frames();
+
+    let started = Instant::now();
+    event_loop
+        .dispatch(Some(Duration::from_millis(40)), &mut runtime)
+        .expect("dispatch should block without spurious a11y wake");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(25),
+        "dispatch returned too early ({elapsed:?}); a11y_wake spuriously woke the event loop"
+    );
+
+    let cb_clone = Arc::clone(&wake_cb);
+    drop(cb_clone);
+    drop(wake_cb);
+    let started = Instant::now();
+    event_loop
+        .dispatch(Some(Duration::from_millis(40)), &mut runtime)
+        .expect("dispatch should block after dropping wake callbacks");
+    assert!(started.elapsed() >= Duration::from_millis(25));
+
+    let wake_cb = super::super::a11y::wake_callback(runtime.a11y_wake.as_ref().expect("a11y ping"));
+    wake_cb();
+    let started = Instant::now();
+    event_loop
+        .dispatch(Some(Duration::from_millis(500)), &mut runtime)
+        .expect("dispatch should wake immediately on explicit a11y ping");
+    assert!(started.elapsed() < Duration::from_millis(250));
+}

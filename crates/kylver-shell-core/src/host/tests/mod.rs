@@ -26,7 +26,7 @@ use crate::wayland::{KeyRepeatInfo, WaylandEvent, WaylandShellState};
 
 use super::activity::initial_activity_service_readiness;
 use super::commands::parse_command_args;
-use super::event_loop::{register_signal_source, run_event_loop};
+use super::event_loop::{register_a11y_source, register_signal_source, run_event_loop};
 use super::launch::{AppCommand, build_detached_app_command, build_scoped_desktop_app_command};
 use super::network::{parse_nmcli_saved_profiles, read_iface_mac_address, read_resolv_conf_dns};
 use super::transport::PanelRequest;

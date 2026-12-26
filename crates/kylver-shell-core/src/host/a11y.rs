@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use calloop::channel::Sender;
+use calloop::ping::Ping;
 
 use crate::a11y::{NativeA11yBridge, WakeCallback, at_bridge_enabled};
 
@@ -10,10 +10,10 @@ use super::panels::guard_panel_call;
 use super::transport::HostTransport;
 use super::{HostRuntime, MountedPanel};
 
-pub(super) fn wake_callback(sender: &Sender<()>) -> WakeCallback {
-    let tx = sender.clone();
+pub(super) fn wake_callback(ping: &Ping) -> WakeCallback {
+    let ping = ping.clone();
     Arc::new(move || {
-        let _ = tx.send(());
+        ping.ping();
     })
 }
 
@@ -34,19 +34,15 @@ fn panel_is_visible(panel: &MountedPanel) -> bool {
 
 fn ensure_bridge<'a>(
     panel: &'a mut MountedPanel,
-    wake: Option<&Sender<()>>,
+    wake: Option<&Ping>,
 ) -> Option<&'a mut NativeA11yBridge> {
     if panel.a11y.is_none() && at_bridge_enabled() {
-        panel.a11y = wake.and_then(|tx| NativeA11yBridge::new(Some(wake_callback(tx))));
+        panel.a11y = wake.and_then(|ping| NativeA11yBridge::new(Some(wake_callback(ping))));
     }
     panel.a11y.as_mut()
 }
 
-pub(super) fn sync_panel_a11y(
-    panel: &mut MountedPanel,
-    session_locked: bool,
-    wake: Option<&Sender<()>>,
-) {
+pub(super) fn sync_panel_a11y(panel: &mut MountedPanel, session_locked: bool, wake: Option<&Ping>) {
     if panel_is_protected(panel, session_locked) {
         panel.a11y = None;
         return;
@@ -89,7 +85,7 @@ fn dispatch_panel_actions(panel: &mut MountedPanel) {
     });
 }
 
-fn flush_panel_a11y(panel: &mut MountedPanel, session_locked: bool, wake: Option<&Sender<()>>) {
+fn flush_panel_a11y(panel: &mut MountedPanel, session_locked: bool, wake: Option<&Ping>) {
     if panel_is_protected(panel, session_locked) {
         panel.a11y = None;
         return;
@@ -109,9 +105,9 @@ fn flush_panel_a11y(panel: &mut MountedPanel, session_locked: bool, wake: Option
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn flush_a11y(&mut self) {
         let session_locked = self.idle_daemon.lock_status().locked;
-        let wake = self.a11y_wake.clone();
+        let wake = self.a11y_wake.as_ref();
         for panel in self.panels.values_mut() {
-            flush_panel_a11y(panel, session_locked, wake.as_ref());
+            flush_panel_a11y(panel, session_locked, wake);
         }
     }
 }
