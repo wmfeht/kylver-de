@@ -490,6 +490,16 @@ fn handle_shelf_drag(info: DragEventInfo<'_>, s: &mut StartMenuState, d: &mut Dr
     }
 }
 
+fn icon_badge_box(look: &KylverLook, fill: Color, child: El) -> El {
+    row()
+        .w(28.0)
+        .h(28.0)
+        .center()
+        .radius(radius_px(look, 6.0))
+        .fill(fill)
+        .child(child)
+}
+
 fn tile_icon_center(
     tile: &PinnedTile,
     is_container: bool,
@@ -507,56 +517,43 @@ fn tile_icon_center(
         badge: tile.badge,
     });
     let inner = if icon.spec.branded_tile {
-        row()
-            .w(28.0)
-            .h(28.0)
-            .center()
-            .radius(radius_px(look, 6.0))
-            .fill(kit.c.text_base)
-            .child(icons::render_icon(
-                icon.spec.art,
-                18.0,
-                look.transparency.opaque(look.bg_base),
-            ))
+        icon_badge_box(
+            look,
+            kit.c.text_base,
+            icons::render_icon(icon.spec.art, 18.0, look.transparency.opaque(look.bg_base)),
+        )
     } else if icon.spec.name == IconName::AppWindow && !icon.explicit {
-        row()
-            .w(28.0)
-            .h(28.0)
-            .center()
-            .radius(radius_px(look, 6.0))
-            .fill(kit.alpha(look.accent, if selected { 0.24 } else { 0.14 }))
-            .child(
-                text(monogram_for(&tile.label))
-                    .font(scaled_font(
-                        look,
-                        TextStyle {
-                            size: 11.0,
-                            weight: 700.0,
-                            ..kit.ty.small_medium
-                        },
-                    ))
-                    .color(if selected {
-                        look.text_accent
-                    } else {
-                        look.text_strong
-                    }),
-            )
-    } else {
-        row()
-            .w(28.0)
-            .h(28.0)
-            .center()
-            .radius(radius_px(look, 6.0))
-            .fill(look.fill.tile)
-            .child(icons::render_icon(
-                icon.spec.art,
-                18.0,
-                if selected {
-                    kit.c.icon_accent
-                } else {
-                    kit.c.icon_base
+        let fg = if selected {
+            look.text_accent
+        } else {
+            look.text_strong
+        };
+        let label = text(monogram_for(&tile.label))
+            .font(scaled_font(
+                look,
+                TextStyle {
+                    size: 11.0,
+                    weight: 700.0,
+                    ..kit.ty.small_medium
                 },
             ))
+            .color(fg);
+        icon_badge_box(
+            look,
+            kit.alpha(look.accent, if selected { 0.24 } else { 0.14 }),
+            label,
+        )
+    } else {
+        let fg = if selected {
+            kit.c.icon_accent
+        } else {
+            kit.c.icon_base
+        };
+        icon_badge_box(
+            look,
+            look.fill.tile,
+            icons::render_icon(icon.spec.art, 18.0, fg),
+        )
     };
     row().w_full().grow(1.0).center().a11y_hidden().child(inner)
 }

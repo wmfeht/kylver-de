@@ -70,17 +70,50 @@ fn active_texts(menu: &MenuPanel) -> Vec<String> {
         .collect()
 }
 
+fn assert_shelf_height_for_count(
+    menu: &mut MenuPanel,
+    count: usize,
+    expected_h: f32,
+    anchor: (f32, f32),
+) {
+    menu.update(|s| {
+        s.launcher.pins = PinStore::from_ids((1..=count).map(|n| format!("apps.app-{n}")));
+        s.rebuild_all();
+    });
+    menu.frame(FRAME);
+    let r = element_rect(menu, "startmenu-panel");
+    let q = element_rect(menu, QUERY_FIELD_KEY);
+    assert!(
+        (r[1] - anchor.0).abs() < 0.5,
+        "count={count}: top moved {} -> {}",
+        anchor.0,
+        r[1]
+    );
+    assert!(
+        (q[1] - anchor.1).abs() < 0.5,
+        "count={count}: query moved {} -> {}",
+        anchor.1,
+        q[1]
+    );
+    assert!(
+        (r[2] - SHELF_WIDTH).abs() < 0.5,
+        "count={count}: w={}",
+        r[2]
+    );
+    assert!(
+        (r[3] - expected_h).abs() < 0.5,
+        "count={count}: h={} expected={expected_h}",
+        r[3]
+    );
+}
+
 #[test]
 fn shelf_dimensions_and_fixed_top_edge_across_pin_counts_and_search() {
     let mut menu = visible_shelf(n_pins_launcher(0, 14), KylverLook::default());
     let r0 = element_rect(&menu, "startmenu-panel");
     let q0 = element_rect(&menu, QUERY_FIELD_KEY);
     assert!((r0[2] - SHELF_WIDTH).abs() < 0.5, "width={}", r0[2]);
-    assert!(
-        (r0[3] - SHELF_ONE_ROW_HEIGHT).abs() < 0.5,
-        "0-pin height={}",
-        r0[3]
-    );
+    assert!((r0[3] - SHELF_ONE_ROW_HEIGHT).abs() < 0.5, "h={}", r0[3]);
     let texts = active_texts(&menu).join("\n");
     assert!(
         texts.contains("Pin apps from search or All apps"),
@@ -96,51 +129,17 @@ fn shelf_dimensions_and_fixed_top_edge_across_pin_counts_and_search() {
         (9, SHELF_TWO_ROW_HEIGHT),
         (10, SHELF_TWO_ROW_HEIGHT),
     ] {
-        menu.update(|s| {
-            s.launcher.pins = PinStore::from_ids((1..=count).map(|n| format!("apps.app-{n}")));
-            s.rebuild_all();
-        });
-        menu.frame(FRAME);
-        let r = element_rect(&menu, "startmenu-panel");
-        let q = element_rect(&menu, QUERY_FIELD_KEY);
-        assert!(
-            (r[1] - r0[1]).abs() < 0.5,
-            "count={count}: top edge moved {} -> {}",
-            r0[1],
-            r[1]
-        );
-        assert!(
-            (q[1] - q0[1]).abs() < 0.5,
-            "count={count}: search input moved {} -> {}",
-            q0[1],
-            q[1]
-        );
-        assert!(
-            (r[2] - SHELF_WIDTH).abs() < 0.5,
-            "count={count}: w={}",
-            r[2]
-        );
-        assert!(
-            (r[3] - expected_h).abs() < 0.5,
-            "count={count}: h={} expected={expected_h}",
-            r[3]
-        );
+        assert_shelf_height_for_count(&mut menu, count, expected_h, (r0[1], q0[1]));
     }
 
-    // Typing swaps to search and expands downward only while keeping top edge & input fixed.
     menu.type_text("App");
     menu.frame(FRAME);
     let rs = element_rect(&menu, "startmenu-panel");
     let qs = element_rect(&menu, QUERY_FIELD_KEY);
     assert!((rs[1] - r0[1]).abs() < 0.5, "search top moved");
     assert!((qs[1] - q0[1]).abs() < 0.5, "search input moved");
-    assert!(
-        rs[3] > SHELF_TWO_ROW_HEIGHT,
-        "expected downward expansion for 14 matches: {}",
-        rs[3]
-    );
+    assert!(rs[3] > SHELF_TWO_ROW_HEIGHT, "search h={}", rs[3]);
 
-    // Clearing query collapses back to shelf without moving top edge.
     menu.press(Key::Escape);
     menu.frame(FRAME);
     let rc = element_rect(&menu, "startmenu-panel");
