@@ -142,6 +142,7 @@ fn launch_spotify() -> Vec<ShellAction> {
             program: "spotify".to_owned(),
             args: Vec::new(),
             terminal: false,
+            desktop_id: Some("spotify".to_owned()),
         },
         ShellAction::HideLauncher,
     ]
@@ -227,7 +228,7 @@ fn one_window_distinguishes_launch_from_switch_for_pinned_and_unpinned_apps() {
     verify_search_rows(
         spotify_launcher("", false, vec![spotify_window(103, "Spotify", 1, false)]),
         true,
-        vec![expected_switch_ws1_row(), expected_launch_row()],
+        vec![expected_launch_row(), expected_switch_ws1_row()],
     );
 }
 
@@ -250,18 +251,18 @@ fn three_windows_with_duplicate_titles_and_focus_show_distinct_matching_choices(
                 action: launch_spotify(),
             },
             ExpectedRow {
-                item_id: "window.104",
-                detail: "Switch to Spotify · Workspace 1 · Window #104",
-                a11y: "Switch to Spotify · Workspace 1 · Window #104",
-                footer: "↵ Switch to Spotify · Workspace 1 · Window #104 · Esc Clear",
-                action: focus_window(104),
-            },
-            ExpectedRow {
                 item_id: "window.103",
                 detail: "Switch to Spotify · Workspace 1 · Focused · Window #103",
                 a11y: "Switch to Spotify · Workspace 1 · Focused · Window #103",
                 footer: "↵ Switch to Spotify · Workspace 1 · Focused · Window #103 · Esc Clear",
                 action: focus_window(103),
+            },
+            ExpectedRow {
+                item_id: "window.104",
+                detail: "Switch to Spotify · Workspace 1 · Window #104",
+                a11y: "Switch to Spotify · Workspace 1 · Window #104",
+                footer: "↵ Switch to Spotify · Workspace 1 · Window #104 · Esc Clear",
+                action: focus_window(104),
             },
             ExpectedRow {
                 item_id: "window.105",

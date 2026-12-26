@@ -241,6 +241,9 @@ fn result_row(result: CalcResult) -> DisplayRow {
         pinned: false,
         score: CALCULATOR_RESULT_SCORE,
         section: RowSection::Calculator,
+        match_ranges: Vec::new(),
+        detail_match_ranges: Vec::new(),
+        last_launched: None,
     }
 }
 
@@ -263,6 +266,9 @@ fn error_row(diag: CalcDiagnostic) -> DisplayRow {
         pinned: false,
         score: CALCULATOR_RESULT_SCORE,
         section: RowSection::Calculator,
+        match_ranges: Vec::new(),
+        detail_match_ranges: Vec::new(),
+        last_launched: None,
     }
 }
 

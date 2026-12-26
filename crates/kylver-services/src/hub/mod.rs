@@ -136,6 +136,7 @@ struct ServiceHubInner {
     sync: SyncService,
     input_store: kylver_tokens::InputConfigStore,
     sync_trigger_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
+    launcher_history: crate::LauncherHistoryStore,
     paths: ServicePaths,
     running: Arc<AtomicBool>,
     session_running: Arc<AtomicBool>,
@@ -162,6 +163,7 @@ impl ServiceHubInner {
         self.notifications.stop();
         self.clipboard.stop_watchers();
         self.thumbnails.shutdown();
+        let _ = self.launcher_history.flush_default();
         for task in self
             .tasks
             .lock()
@@ -298,6 +300,11 @@ impl ServiceHub {
     #[must_use]
     pub fn fcitx5(&self) -> &Fcitx5Service {
         &self.inner.fcitx5
+    }
+
+    #[must_use]
+    pub fn launcher_history(&self) -> &crate::LauncherHistoryStore {
+        &self.inner.launcher_history
     }
 
     /// Returns the clipboard history store service handle.

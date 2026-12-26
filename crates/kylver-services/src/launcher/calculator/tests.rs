@@ -418,6 +418,9 @@ fn provider_registry_ranks_calculator_first_without_suppressing_app_matches() {
                 pinned: false,
                 score: 10,
                 section: RowSection::Apps,
+                match_ranges: Vec::new(),
+                detail_match_ranges: Vec::new(),
+                last_launched: None,
             }]
         }
     }

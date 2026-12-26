@@ -15,23 +15,29 @@ use super::{
 use crate::start_menu::state::{
     COPY_RETRY_BUTTON_KEY, ClipboardCopyState, LAUNCH_EDIT_BUTTON_KEY,
     LAUNCH_REMOVE_RECENT_BUTTON_KEY, LAUNCH_RETRY_BUTTON_KEY, LOCK_BUTTON_KEY, LaunchRecoveryState,
-    StartMenuState, UNPIN_UNDO_BUTTON_KEY,
+    SHELF_FOOTER_HEIGHT, StartMenuState, UNPIN_UNDO_BUTTON_KEY,
 };
 
-const OMACAST_FOOTER_HEIGHT: f32 = 46.0;
+const OMACAST_FOOTER_HEIGHT: f32 = SHELF_FOOTER_HEIGHT;
 const OMACAST_FOOTER_ACTION_SIZE: f32 = 28.0;
 
 fn default_footer_legend(state: &StartMenuState) -> String {
-    let mut parts = vec!["↑↓ Navigate".to_owned()];
+    if state.edit_pins {
+        return "Edit pins · Move or unpin · Esc Done".to_owned();
+    }
+    let mut parts = vec!["←↑↓→ Navigate".to_owned()];
     if let Some(verb) = state.selected_footer_verb() {
         parts.push(format!("↵ {verb}"));
     }
     if state.is_nested_view() {
         parts.push("Bksp Back".to_owned());
         parts.push("Alt+Home Home".to_owned());
-    } else if let Some(range) = state.pinned_shortcut_range() {
-        let noun = if range.count == 1 { "Pin" } else { "Pins" };
-        parts.push(format!("{} {noun}", range.label));
+    } else if !state.pinned_tiles.is_empty() {
+        parts.push("Alt+Arrows Move".to_owned());
+        if let Some(range) = state.pinned_shortcut_range() {
+            let noun = if range.count == 1 { "Pin" } else { "Pins" };
+            parts.push(format!("{} {noun}", range.label));
+        }
     }
     parts.push("Esc Close".to_owned());
     parts.join(" · ")

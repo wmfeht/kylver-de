@@ -72,6 +72,7 @@ impl StartMenuState {
             "refresh" => Ok(self.refresh_command()),
             // Invalid pin arguments return before draining already queued actions.
             "pin" | "unpin" => Ok(self.pin_command(&normalized, route_arg)?),
+            "pin-result" => self.pin_result_command(route_arg),
             "clipboard-result" => self.clipboard_result_command(route_arg),
             "launch-result" => self.async_result_command("launch-result", route_arg),
             "remove-recent-result" => self.async_result_command("remove-recent-result", route_arg),
@@ -176,6 +177,22 @@ impl StartMenuState {
             "windows": self.launcher.open_windows.len(),
             "recent": self.launcher.recent_files.len(),
         })
+    }
+
+    fn pin_result_command(&mut self, arg: Option<&str>) -> Result<Value, String> {
+        let raw = require_json_arg("pin-result", arg)?;
+        let value: Value = serde_json::from_str(raw)
+            .map_err(|err| format!("invalid pin-result payload: {err}"))?;
+        let ok = value["ok"]
+            .as_bool()
+            .ok_or("pin-result missing boolean `ok`")?;
+        if !ok {
+            let err = value["error"].as_str().unwrap_or("failed to save pins");
+            self.rollback_failed_pin_save(err);
+        } else {
+            self.previous_pins_backup = None;
+        }
+        Ok(json!({ "panel_id": START_MENU_ID, "ok": ok }))
     }
 
     fn clipboard_result_command(&mut self, arg: Option<&str>) -> Result<Value, String> {

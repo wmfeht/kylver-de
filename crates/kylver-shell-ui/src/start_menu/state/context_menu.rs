@@ -139,10 +139,27 @@ impl StartMenuState {
         }
     }
 
-    /// Pins `item_id` locally and emits [`ShellAction::PinItem`]. Returns `true` if newly pinned.
     pub fn pin_item(&mut self, item_id: &str) -> bool {
+        if self.launcher.pins.is_pinned(item_id) {
+            return false;
+        }
+        if self.launcher.menu_tree.get(item_id).is_some()
+            && !self
+                .launcher
+                .pins
+                .can_pin_on_shelf(&self.launcher.menu_tree)
+        {
+            self.set_status_hint(format!(
+                "Pin shelf is full ({}/{}). Unpin an item to add another.",
+                kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS,
+                kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS
+            ));
+            return false;
+        }
+        let prev = self.launcher.pins.clone();
         let changed = self.launcher.pins.pin(item_id);
         if changed {
+            self.previous_pins_backup = Some(prev);
             if self.is_searching() || !matches!(self.mode, ViewMode::Home) {
                 self.pending_reveal_pin = Some(item_id.to_owned());
             }
@@ -162,6 +179,36 @@ impl StartMenuState {
         changed
     }
 
+    pub fn toggle_pin_selected(&mut self, tx: Option<&mut Tx>) -> bool {
+        let Some(target) = self.selected_context_menu_target() else {
+            return false;
+        };
+        let changed = if self.launcher.pins.is_pinned(&target.item_id) {
+            self.unpin_item_with_feedback(&target.item_id, &target.label)
+        } else {
+            self.pin_item_with_feedback(&target.item_id, &target.label)
+        };
+        if let Some(tx) = tx {
+            tx.focus(QUERY_FIELD_KEY, true);
+        }
+        changed
+    }
+
+    pub fn rollback_failed_pin_save(&mut self, error: &str) {
+        if let Some(prev) = self.previous_pins_backup.take() {
+            self.launcher.pins = prev;
+            let saved = self.capture_selections();
+            self.rebuild_and_restore(saved);
+        }
+        let detail = error.trim();
+        let message = if detail.is_empty() {
+            "Could not save pins".to_owned()
+        } else {
+            format!("Could not save pins: {detail}")
+        };
+        self.set_status_hint(message);
+    }
+
     /// Unpins `item_id` locally and emits [`ShellAction::UnpinItem`]. Returns `true` if removed.
     pub fn unpin_item(&mut self, item_id: &str) -> bool {
         let label = self.resolve_pin_label(item_id);
@@ -179,9 +226,11 @@ impl StartMenuState {
                 .pane_selection(Pane::Pinned)
                 .and_then(|idx| self.pinned_tiles.get(idx))
                 .is_some_and(|tile| tile.item_id == item_id);
+        let prev = self.launcher.pins.clone();
         let Some(removed) = self.launcher.pins.take_item(item_id) else {
             return false;
         };
+        self.previous_pins_backup = Some(prev);
         if self.pending_reveal_pin.as_deref() == Some(item_id) {
             self.pending_reveal_pin = None;
         }
@@ -212,36 +261,65 @@ impl StartMenuState {
         }
     }
 
+    fn restore_blocked_by_shelf_cap(&self, item_id: &str) -> bool {
+        !self.launcher.pins.is_pinned(item_id)
+            && self.launcher.menu_tree.get(item_id).is_some()
+            && !self
+                .launcher
+                .pins
+                .can_pin_on_shelf(&self.launcher.menu_tree)
+    }
+
+    fn focus_restored_pin(&mut self, item_id: &str) {
+        let Some(pos) = self
+            .pinned_tiles
+            .iter()
+            .position(|tile| tile.item_id == item_id)
+        else {
+            return;
+        };
+        self.clear_selection_missing(Pane::Pinned);
+        self.home_focus = HomeFocus::Pinned;
+        self.pinned_selected = pos;
+    }
+
     pub fn undo_last_unpin(&mut self, tx: Option<&mut Tx>) -> bool {
         let Some(entry) = self.last_removed_pin.take() else {
             return false;
         };
+        if self.restore_blocked_by_shelf_cap(&entry.removed.id) {
+            self.set_status_hint(format!(
+                "Pin shelf is full ({}/{}). Unpin an item to restore another.",
+                kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS,
+                kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS
+            ));
+            return false;
+        }
+        let prev = self.launcher.pins.clone();
         if !self.launcher.pins.restore_item(&entry.removed) {
             self.clear_status_hint();
             return false;
         }
+        self.previous_pins_backup = Some(prev);
         let from_pinned = self.active_pane() == Pane::Pinned;
         let saved = self.capture_selections();
         self.rebuild_and_restore(saved);
-        if from_pinned
-            && let Some(pos) = self
-                .pinned_tiles
-                .iter()
-                .position(|tile| tile.item_id == entry.removed.id)
-        {
-            self.clear_selection_missing(Pane::Pinned);
-            self.home_focus = HomeFocus::Pinned;
-            self.pinned_selected = pos;
+        if from_pinned {
+            self.focus_restored_pin(&entry.removed.id);
         }
         self.set_status_hint(self.slot_feedback("Restored", &entry.removed.id, &entry.label));
         self.queue_action(ShellAction::RestorePin(entry.removed));
         if let Some(tx) = tx {
-            if self.home_focus == HomeFocus::Pinned && !self.is_searching() {
-                self.scroll_pin_selection(tx);
-            }
+            self.scroll_restored_pin(tx);
             tx.focus(QUERY_FIELD_KEY, true);
         }
         true
+    }
+
+    fn scroll_restored_pin(&self, tx: &mut Tx) {
+        if self.home_focus == HomeFocus::Pinned && !self.is_searching() {
+            self.scroll_pin_selection(tx);
+        }
     }
 
     fn resolve_pin_label(&self, item_id: &str) -> String {
@@ -254,7 +332,7 @@ impl StartMenuState {
         item_id.to_owned()
     }
 
-    fn slot_feedback(&self, verb: &str, item_id: &str, label: &str) -> String {
+    pub(super) fn slot_feedback(&self, verb: &str, item_id: &str, label: &str) -> String {
         let Some(pos) = self
             .pinned_tiles
             .iter()

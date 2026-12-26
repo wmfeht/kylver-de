@@ -18,6 +18,7 @@ pub enum LaunchTarget {
         program: String,
         args: Vec<String>,
         terminal: bool,
+        desktop_id: Option<String>,
     },
     Command {
         command: String,
@@ -36,10 +37,12 @@ impl LaunchTarget {
                 program,
                 args,
                 terminal,
+                desktop_id,
             } => ShellAction::LaunchApp {
                 program: program.clone(),
                 args: args.clone(),
                 terminal: *terminal,
+                desktop_id: desktop_id.clone(),
             },
             Self::Command { command, terminal } => ShellAction::RunCommand {
                 command: command.clone(),

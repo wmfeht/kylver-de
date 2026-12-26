@@ -135,31 +135,20 @@ fn home_pinned_query_result_action_menu_and_back_preserve_a11y_contract() {
     let mut menu = a11y_menu();
 
     let home = A11ySnapshot::capture(&mut menu);
-    let menu_len = menu.state().tree_rows.len();
-    assert_active_matches(&home, &tree_row_key("apps"), MENU_VIEWPORT_KEY);
+    let pinned_len = menu.state().pinned_tiles.len();
+    assert_active_matches(&home, &pinned_tile_key("apps.foot"), SHELF_CONTAINER_KEY);
     assert_position(
         &home,
-        (MENU_VIEWPORT_KEY, &tree_row_key("apps")),
-        (1, menu_len),
-    );
-    assert_eq!(
-        home.by_key(QUERY_FIELD_KEY).description(),
-        Some("Browse menu pane. Tab switches to Pinned")
-    );
-    assert_count_status(&home, &format!("{menu_len} items"));
-
-    menu.press(Key::Tab);
-    let pinned = A11ySnapshot::capture(&mut menu);
-    let pinned_len = menu.state().pinned_tiles.len();
-    assert_active_matches(&pinned, &pinned_tile_key("apps.foot"), PINNED_VIEWPORT_KEY);
-    assert_position(
-        &pinned,
-        (PINNED_VIEWPORT_KEY, &pinned_tile_key("apps.foot")),
+        (SHELF_CONTAINER_KEY, &pinned_tile_key("apps.foot")),
         (1, pinned_len),
     );
     assert_eq!(
-        pinned.by_key(QUERY_FIELD_KEY).description(),
-        Some("Pinned pane. Tab switches to Browse menu")
+        home.by_key(QUERY_FIELD_KEY).description(),
+        Some("Pinned shelf. Arrow keys navigate, Alt+Arrows move, Ctrl+1 through Ctrl+0 launch")
+    );
+    assert_eq!(
+        home.by_key("startmenu-pinned-meta").label(),
+        Some(format!("{pinned_len}/{MAX_SHELF_SLOTS}").as_str())
     );
 
     menu.type_text("btop");
@@ -184,7 +173,7 @@ fn home_pinned_query_result_action_menu_and_back_preserve_a11y_contract() {
     assert_active_matches(
         &back_to_pinned,
         &pinned_tile_key("apps.foot"),
-        PINNED_VIEWPORT_KEY,
+        SHELF_CONTAINER_KEY,
     );
 
     menu.type_text("btop");
@@ -196,6 +185,7 @@ fn home_pinned_query_result_action_menu_and_back_preserve_a11y_contract() {
                 program: "btop".to_owned(),
                 args: vec!["--utf-force".to_owned()],
                 terminal: true,
+                desktop_id: Some("btop".to_owned()),
             },
             ShellAction::HideLauncher,
         ]
@@ -205,42 +195,40 @@ fn home_pinned_query_result_action_menu_and_back_preserve_a11y_contract() {
 #[test]
 fn recent_folder_exposes_expanded_state_and_updates_positions() {
     let mut menu = a11y_menu();
+    menu.click(ALL_APPS_BUTTON_KEY, FRAME);
+    let browse = A11ySnapshot::capture(&mut menu);
+    let browse_len = menu.state().browse_rows.len();
     let recent_idx = menu
         .state()
-        .tree_rows
+        .browse_rows
         .iter()
-        .position(|r| r.item_id == RECENT_FOLDER_ID)
-        .expect("Recent Files row");
-    menu.update(|s| s.select_tree_row(recent_idx));
-
-    let collapsed = A11ySnapshot::capture(&mut menu);
-    let collapsed_len = menu.state().tree_rows.len();
-    let recent_key = tree_row_key(RECENT_FOLDER_ID);
-    assert_active_matches(&collapsed, &recent_key, MENU_VIEWPORT_KEY);
-    assert_eq!(collapsed.by_key(&recent_key).is_expanded(), Some(false));
+        .position(|r| r.item_id == "recent")
+        .expect("Recent Files row in All apps");
+    assert_active_matches(&browse, &row_element_key(0), LIST_VIEWPORT_KEY);
     assert_position(
-        &collapsed,
-        (MENU_VIEWPORT_KEY, &recent_key),
-        (recent_idx + 1, collapsed_len),
+        &browse,
+        (LIST_VIEWPORT_KEY, &row_element_key(recent_idx)),
+        (recent_idx + 1, browse_len),
     );
 
+    menu.update(|s| s.select_browse_row(recent_idx));
     menu.press(Key::Enter);
-    let expanded = A11ySnapshot::capture(&mut menu);
-    let expanded_len = menu.state().tree_rows.len();
-    assert!(expanded_len > collapsed_len);
-    assert_active_matches(&expanded, &recent_key, MENU_VIEWPORT_KEY);
-    assert_eq!(expanded.by_key(&recent_key).is_expanded(), Some(true));
-    assert_eq!(
-        expanded.by_key("startmenu-result-count").label(),
-        Some(format!("{expanded_len} items").as_str())
+    let recent_view = A11ySnapshot::capture(&mut menu);
+    let file_count = menu.state().browse_rows.len();
+    assert!(file_count > 0);
+    assert_active_matches(&recent_view, &row_element_key(0), LIST_VIEWPORT_KEY);
+    assert_position(
+        &recent_view,
+        (LIST_VIEWPORT_KEY, &row_element_key(0)),
+        (1, file_count),
     );
 
-    menu.press(Key::Backspace);
-    let recollapsed = A11ySnapshot::capture(&mut menu);
-    assert_eq!(recollapsed.by_key(&recent_key).is_expanded(), Some(false));
-    assert_eq!(
-        recollapsed.by_key("startmenu-result-count").label(),
-        Some(format!("{collapsed_len} items").as_str())
+    menu.press(Key::Escape);
+    let back_to_root = A11ySnapshot::capture(&mut menu);
+    assert_active_matches(
+        &back_to_root,
+        &row_element_key(recent_idx),
+        LIST_VIEWPORT_KEY,
     );
 }
 
@@ -289,7 +277,7 @@ fn empty_results_command_mode_and_empty_pins_expose_polite_status_and_tab_help()
     let no_pins_snap = A11ySnapshot::capture(&mut no_pins);
     assert_eq!(
         no_pins_snap.by_key(QUERY_FIELD_KEY).description(),
-        Some("Browse menu pane. Arrow keys navigate items")
+        Some("Pinned shelf empty. Type to search or use All apps to browse")
     );
 }
 
@@ -375,7 +363,7 @@ fn active_row_and_secondary_controls_are_exposed_in_dark_and_light_themes() {
         menu.panel.on_keyboard_enter();
 
         let snap = A11ySnapshot::capture(&mut menu);
-        assert_active_matches(&snap, &tree_row_key("apps"), MENU_VIEWPORT_KEY);
+        assert_active_matches(&snap, &pinned_tile_key("apps.foot"), SHELF_CONTAINER_KEY);
         assert_eq!(snap.by_key(LOCK_BUTTON_KEY).role(), Role::Button);
         assert_eq!(snap.by_key(LOCK_BUTTON_KEY).label(), Some("Lock"));
 

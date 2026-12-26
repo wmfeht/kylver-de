@@ -22,6 +22,7 @@ fn typing_filters_apps_and_windows_and_return_dispatches_launch_or_focus() {
                 program: "btop".to_owned(),
                 args: vec!["--utf-force".to_owned()],
                 terminal: true,
+                desktop_id: Some("btop".to_owned()),
             },
             ShellAction::HideLauncher,
         ]
@@ -54,8 +55,8 @@ fn typing_filters_apps_and_windows_and_return_dispatches_launch_or_focus() {
 #[test]
 fn ctrl_1_through_9_launches_pinned_slots_in_list_layout() {
     let mut menu = MenuPanel::default_visible();
-    assert_eq!(menu.state().pinned_cols(), 1);
-    assert_eq!(panel_size(), (960.0, 600.0));
+    assert_eq!(menu.state().pinned_cols(), SHELF_COLUMNS);
+    assert_eq!(panel_size(), (SHELF_WIDTH, SHELF_ONE_ROW_HEIGHT));
 
     menu.panel.on_keyboard_enter();
     let alt = Mods {
@@ -78,6 +79,7 @@ fn ctrl_1_through_9_launches_pinned_slots_in_list_layout() {
                 program: "firefox".to_owned(),
                 args: vec!["--new-window".to_owned()],
                 terminal: false,
+                desktop_id: Some("firefox".to_owned()),
             },
             ShellAction::HideLauncher,
         ]
@@ -93,6 +95,7 @@ fn ctrl_1_through_9_launches_pinned_slots_in_list_layout() {
                 program: "foot".to_owned(),
                 args: vec!["--title".to_owned(), "Shell".to_owned()],
                 terminal: false,
+                desktop_id: Some("foot".to_owned()),
             },
             ShellAction::HideLauncher,
         ]
@@ -148,12 +151,10 @@ fn assert_selected(menu: &mut MenuPanel, key: &str, role: &str) {
 
 #[test]
 fn launcher_selection_tracks_the_active_pane_and_calculator() {
+    // Re-show and search -> verify selection tracking.
     let state = fixture_state();
     let mut menu = MenuPanel::visible(state);
     menu.panel.on_keyboard_enter();
-    let first = tree_row_key(&menu.state().tree_rows[0].item_id);
-    assert_selected(&mut menu, &first, "option");
-    menu.press(Key::Tab);
     let pin = pinned_tile_key(&menu.state().pinned_tiles[0].item_id);
     assert_selected(&mut menu, &pin, "option");
     menu.type_text("6 * 7");
@@ -169,44 +170,30 @@ fn keyboard_navigation_ctrl_shortcuts_and_collapsible_recent_folder() {
     let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
-    // Tab switches Home focus from Menu to Pinned and back.
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
-    menu.press(Key::Tab);
+    // Shelf keyboard navigation moves across occupied tiles only.
     assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
-    menu.press(Key::Tab);
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
+    assert_eq!(menu.state().pinned_selected, 0);
+    menu.press(Key::Right);
+    assert_eq!(menu.state().pinned_selected, 1);
+    menu.press(Key::Right);
+    assert_eq!(menu.state().pinned_selected, 1); // stays on last occupied
+    menu.press(Key::Left);
+    assert_eq!(menu.state().pinned_selected, 0);
 
-    // Ctrl+N moves down, Ctrl+P moves back up.
+    // Ctrl+N / Ctrl+K navigate inside All apps browser, Ctrl+W/U edit query, Ctrl+R reloads theme.
     let ctrl = Mods {
         ctrl: true,
         ..Mods::default()
     };
-    let initial = menu.state().tree_selected;
+    menu.update(|s| s.open_browse_root(None));
+    menu.frame(FRAME);
+    let initial = menu.state().browse_selected;
     menu.shortcut("n", ctrl);
-    assert_eq!(menu.state().tree_selected, initial + 1);
-    menu.shortcut("p", ctrl);
-    assert_eq!(menu.state().tree_selected, initial);
-
-    // Expand and collapse the inline Recent folder with Right / Left.
-    let recent_idx = menu
-        .state()
-        .tree_rows
-        .iter()
-        .position(|r| matches!(r.row_kind, TreeRowKind::RecentFolder))
-        .expect("recent folder row");
-    menu.update(|s| {
-        s.tree_selected = recent_idx;
-    });
-    menu.press(Key::Right);
-    assert!(menu.state().recent_expanded);
-    assert!(
-        menu.state()
-            .tree_rows
-            .iter()
-            .any(|r| matches!(r.row_kind, TreeRowKind::RecentFile(_)))
-    );
-    menu.press(Key::Left);
-    assert!(!menu.state().recent_expanded);
+    assert_eq!(menu.state().browse_selected, initial + 1);
+    menu.shortcut("k", ctrl);
+    assert_eq!(menu.state().browse_selected, initial);
+    menu.press(Key::Escape);
+    assert_eq!(menu.state().mode, ViewMode::Home);
 
     // Ctrl+W deletes last word, Ctrl+U clears query, Ctrl+R reloads theme.
     menu.type_text("foo bar");

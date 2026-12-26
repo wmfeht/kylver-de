@@ -82,10 +82,6 @@ fn assert_shell_bounds<S>(rt: &CpuPanelRuntime<S>, (vw, vh): (f32, f32), label: 
 
     let header = presented(rt, "startmenu-header");
     assert_inside(header, panel, &format!("{label} header"));
-    if let Some((hint, _)) = rt.runtime().presented("startmenu-shortcut-hint") {
-        assert_inside(hint, header, &format!("{label} shortcut hint"));
-    }
-
     let footer = presented(rt, "startmenu-footer");
     assert_inside(footer, panel, &format!("{label} footer"));
     let actions = presented(rt, "startmenu-footer-actions");
@@ -97,14 +93,6 @@ fn assert_shell_bounds<S>(rt: &CpuPanelRuntime<S>, (vw, vh): (f32, f32), label: 
         "{label}: footer hint {hint:?} overlaps actions {actions:?}"
     );
 
-    if let Some((desc, _)) = rt.runtime().presented("startmenu-footer-description") {
-        assert_inside(desc, footer, &format!("{label} footer description"));
-        assert!(
-            desc[0] + desc[2] <= actions[0] + 1.0,
-            "{label}: footer description {desc:?} overlaps actions {actions:?}"
-        );
-    }
-
     let lock_rect = presented(rt, LOCK_BUTTON_KEY);
     assert!(
         lock_rect[2] >= 28.0 && lock_rect[3] >= 28.0,
@@ -115,7 +103,6 @@ fn assert_shell_bounds<S>(rt: &CpuPanelRuntime<S>, (vw, vh): (f32, f32), label: 
         [0.0, 30.0, vw, vh - 30.0],
         &format!("{label} {LOCK_BUTTON_KEY}"),
     );
-    assert!(rt.runtime().presented("startmenu-all-apps-btn").is_none());
     assert!(rt.runtime().presented("startmenu-settings-btn").is_none());
     for idx in 0..5 {
         assert!(
@@ -137,10 +124,10 @@ fn assert_query_bounds(menu: &MenuPanel, label: &str) {
         "{label}: query width {} too narrow",
         query[2]
     );
-    if let Some((hint, _)) = rt.runtime().presented("startmenu-shortcut-hint") {
+    if let Some((btn, _)) = rt.runtime().presented(ALL_APPS_BUTTON_KEY) {
         assert!(
-            query[0] + query[2] <= hint[0] + 1.0,
-            "{label}: query {query:?} overlaps shortcut hint {hint:?}"
+            query[0] + query[2] <= btn[0] + 1.0,
+            "{label}: query {query:?} overlaps All apps button {btn:?}"
         );
     }
 }
@@ -170,24 +157,24 @@ fn assert_selected_visible(menu: &mut MenuPanel, label: &str) {
 #[test]
 fn compact_helpers_cap_width_and_validate_viewport() {
     assert_eq!(effective_panel_width(640.0), 640.0);
-    assert_eq!(effective_panel_width(800.0), 800.0);
-    assert_eq!(effective_panel_width(960.0), 960.0);
-    assert_eq!(effective_panel_width(1280.0), 960.0);
-    assert_eq!(effective_panel_width(0.0), OMACAST_WIDTH);
-    assert_eq!(effective_panel_width(f32::NAN), OMACAST_WIDTH);
+    assert_eq!(effective_panel_width(800.0), SHELF_WIDTH);
+    assert_eq!(effective_panel_width(960.0), SHELF_WIDTH);
+    assert_eq!(effective_panel_width(1280.0), SHELF_WIDTH);
+    assert_eq!(effective_panel_width(0.0), SHELF_WIDTH);
+    assert_eq!(effective_panel_width(f32::NAN), SHELF_WIDTH);
 
-    assert!(is_compact_width(640.0));
-    assert!(is_compact_width(800.0));
+    assert!(is_compact_width(480.0));
+    assert!(!is_compact_width(640.0));
+    assert!(!is_compact_width(800.0));
     assert!(!is_compact_width(960.0));
-    assert!(!is_compact_width(1024.0));
     assert!(!is_compact_width(1280.0));
 
     let mut state = fixture_state();
     assert!(!state.set_viewport((0.0, 480.0)));
     assert!(!state.set_viewport((f32::INFINITY, 480.0)));
-    assert!(state.set_viewport((640.0, 480.0)));
+    assert!(state.set_viewport((480.0, 480.0)));
     assert!(state.is_compact());
-    assert!(!state.set_viewport((640.0, 480.0)));
+    assert!(!state.set_viewport((480.0, 480.0)));
     assert!(state.set_viewport((1024.0, 768.0)));
     assert!(!state.is_compact());
 }
@@ -212,103 +199,19 @@ fn interactive_launcher_fits_across_widths_and_text_scales() {
 
             let rt = menu.panel.cpu_runtime();
             let panel = presented(rt, "startmenu-panel");
-            if is_compact_width(size.0) {
-                assert_compact_panes(&mut menu, panel, &label);
-            } else {
-                assert!(
-                    rt.runtime().presented("startmenu-pane-switch").is_none(),
-                    "{label}: wide layout must not show compact pane switch"
-                );
-                let menu_col = presented(rt, "startmenu-menu-col");
-                let pin_col = presented(rt, "startmenu-pinned-col");
-                assert_inside(menu_col, panel, &format!("{label} menu col"));
-                assert_inside(pin_col, panel, &format!("{label} pinned col"));
-                assert!(
-                    menu_col[0] + menu_col[2] <= pin_col[0] + 1.0,
-                    "{label}: columns overlap"
-                );
-                let first_menu =
-                    presented(rt, &tree_row_key(&rt.runtime().state.tree_rows[0].item_id));
-                let first_pin = presented(
-                    rt,
-                    &pinned_tile_key(&rt.runtime().state.pinned_tiles[0].item_id),
-                );
-                assert_inside(first_menu, menu_col, &format!("{label} first menu row"));
-                assert_inside(first_pin, pin_col, &format!("{label} first pin row"));
-            }
+            let shelf = presented(rt, SHELF_CONTAINER_KEY);
+            assert_inside(shelf, panel, &format!("{label} shelf"));
+            let first_pin = presented(
+                rt,
+                &pinned_tile_key(&rt.runtime().state.pinned_tiles[0].item_id),
+            );
+            assert_inside(first_pin, shelf, &format!("{label} first pin tile"));
         }
     }
 }
 
-#[track_caller]
-fn assert_compact_panes(menu: &mut MenuPanel, panel: [f32; 4], label: &str) {
-    let rt = menu.panel.cpu_runtime();
-    let switch = presented(rt, "startmenu-pane-switch");
-    assert_inside(switch, panel, &format!("{label} pane switch"));
-    assert_inside(
-        presented(rt, "startmenu-pane-browse"),
-        switch,
-        &format!("{label} browse tab"),
-    );
-    assert_inside(
-        presented(rt, "startmenu-pane-pinned"),
-        switch,
-        &format!("{label} pinned tab"),
-    );
-    assert!(rt.runtime().presented("startmenu-menu-col").is_some());
-    assert!(rt.runtime().presented("startmenu-pinned-col").is_none());
-    let menu_col = presented(rt, "startmenu-menu-col");
-    let first_menu = presented(rt, &tree_row_key(&rt.runtime().state.tree_rows[0].item_id));
-    assert_inside(first_menu, menu_col, &format!("{label} first menu row"));
-
-    // Pointer switch to Pinned.
-    menu.click("startmenu-pane-pinned", FRAME);
-    settle(menu);
-    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
-    assert!(
-        menu.panel
-            .cpu_runtime()
-            .runtime()
-            .presented("startmenu-menu-col")
-            .is_none()
-    );
-    let pin_col = presented(menu.panel.cpu_runtime(), "startmenu-pinned-col");
-    assert_inside(pin_col, panel, &format!("{label} pinned col"));
-    let first_pin = presented(
-        menu.panel.cpu_runtime(),
-        &pinned_tile_key(&menu.state().pinned_tiles[0].item_id),
-    );
-    assert_inside(first_pin, pin_col, &format!("{label} first pin row"));
-    let texts: Vec<String> = menu
-        .panel
-        .cpu_runtime()
-        .runtime()
-        .elements()
-        .into_iter()
-        .filter_map(|el| el.text)
-        .collect();
-    assert!(
-        texts.iter().any(|t| t == "Ctrl+1"),
-        "{label}: expected Ctrl+1 shortcut badge in Pinned tab"
-    );
-    assert_selected_visible(menu, &format!("{label} pinned"));
-
-    // Keyboard Tab switches back to Browse.
-    menu.press(Key::Tab);
-    settle(menu);
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
-    assert!(
-        menu.panel
-            .cpu_runtime()
-            .runtime()
-            .presented("startmenu-menu-col")
-            .is_some()
-    );
-    assert_selected_visible(menu, &format!("{label} browse after tab"));
-}
-
 #[test]
-fn component_view_caps_narrow_widths_and_shows_pane_switch() {
+fn component_view_caps_narrow_widths_and_centers_shelf() {
     for font_scale in [1.0_f32, 1.5_f32] {
         let snap = Arc::new(snapshot_with_font_scale(font_scale));
         for size in [(640.0, 480.0), (800.0, 600.0)] {
@@ -320,47 +223,20 @@ fn component_view_caps_narrow_widths_and_shows_pane_switch() {
                 ShellDispatcher::noop(),
             );
             assert_shell_bounds(&rt, size, &label);
-            assert!(rt.runtime().presented("startmenu-pane-switch").is_some());
-            assert!(rt.runtime().presented("startmenu-menu-col").is_some());
-            assert!(rt.runtime().presented("startmenu-pinned-col").is_none());
+            assert!(rt.runtime().presented(SHELF_CONTAINER_KEY).is_some());
+            assert!(rt.runtime().presented(ALL_APPS_BUTTON_KEY).is_some());
         }
     }
 }
 
 #[test]
-fn compact_session_menu_and_subfolder_back_stay_reachable() {
+fn compact_session_menu_stays_reachable_via_all_apps_and_route() {
     for font_scale in [1.0_f32, 1.5_f32] {
         let snap = snapshot_with_font_scale(font_scale);
         let size = (640.0, 480.0);
         let label = format!("session 640x480@{font_scale}x");
         let mut menu = interactive_panel(&snap, size);
 
-        // Enter Session subfolder in the compact menu column and back out via pointer.
-        let session_idx = menu
-            .state()
-            .tree_rows
-            .iter()
-            .position(|row| row.item_id == "session")
-            .expect("session row");
-        menu.update(|s| {
-            s.tree_selected = session_idx;
-        });
-        menu.press(Key::Enter);
-        settle(&mut menu);
-        assert!(menu.state().is_in_subfolder());
-        let header_switch = presented(menu.panel.cpu_runtime(), "startmenu-pane-switch");
-        let back_btn = presented(menu.panel.cpu_runtime(), "startmenu-menu-back");
-        let panel = presented(menu.panel.cpu_runtime(), "startmenu-panel");
-        assert_inside(back_btn, panel, &format!("{label} back button"));
-        assert!(
-            header_switch[0] + header_switch[2] <= back_btn[0] + 1.0,
-            "{label}: pane switch overlaps subfolder back button"
-        );
-        menu.click("startmenu-menu-back", FRAME);
-        settle(&mut menu);
-        assert!(!menu.state().is_in_subfolder());
-
-        // Browse route "session" exposes all 5 session actions cleanly.
         let _ = menu.command("show", "session");
         settle(&mut menu);
         assert_shell_bounds(menu.panel.cpu_runtime(), size, &label);
@@ -385,31 +261,22 @@ fn compact_session_menu_and_subfolder_back_stay_reachable() {
 }
 
 #[test]
-fn compact_empty_pins_disables_pinned_tab_and_resize_switches_modes() {
+fn empty_pins_prompt_and_resize_keep_query_and_shelf_stable() {
     let empty_snap = empty_pins_snapshot(1.0);
-    let mut empty_menu = interactive_panel(&empty_snap, (640.0, 480.0));
-    empty_menu.click("startmenu-pane-pinned", FRAME);
-    settle(&mut empty_menu);
-    assert_eq!(empty_menu.state().home_focus, HomeFocus::Menu);
+    let empty_menu = interactive_panel(&empty_snap, (640.0, 480.0));
     assert!(
         empty_menu
             .panel
             .cpu_runtime()
             .runtime()
-            .presented("startmenu-menu-col")
+            .presented("startmenu-pinned-empty")
             .is_some()
     );
+    assert_shell_bounds(empty_menu.panel.cpu_runtime(), (640.0, 480.0), "empty 640");
 
     let snap = snapshot_with_font_scale(1.0);
     let mut menu = interactive_panel(&snap, (1280.0, 720.0));
     menu.type_text("foot");
-    assert!(
-        menu.panel
-            .cpu_runtime()
-            .runtime()
-            .presented("startmenu-pane-switch")
-            .is_none()
-    );
     menu.panel.set_viewport((640.0, 480.0), 1.0);
     settle(&mut menu);
     assert_eq!(menu.state().query.text, "foot");
@@ -420,23 +287,10 @@ fn compact_empty_pins_disables_pinned_tab_and_resize_switches_modes() {
         menu.panel
             .cpu_runtime()
             .runtime()
-            .presented("startmenu-pane-switch")
+            .presented(SHELF_CONTAINER_KEY)
             .is_some()
     );
     menu.panel.set_viewport((960.0, 600.0), 1.0);
     settle(&mut menu);
-    assert!(
-        menu.panel
-            .cpu_runtime()
-            .runtime()
-            .presented("startmenu-pane-switch")
-            .is_none()
-    );
-    assert!(
-        menu.panel
-            .cpu_runtime()
-            .runtime()
-            .presented("startmenu-pinned-col")
-            .is_some()
-    );
+    assert_shell_bounds(menu.panel.cpu_runtime(), (960.0, 600.0), "resized 960");
 }

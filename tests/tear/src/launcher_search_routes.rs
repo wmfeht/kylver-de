@@ -97,6 +97,7 @@ impl LauncherApp {
             menu_tree,
             theme_palettes: Default::default(),
             command_history: Default::default(),
+            launcher_history: Default::default(),
             path_executables: Vec::new(),
         }
     }

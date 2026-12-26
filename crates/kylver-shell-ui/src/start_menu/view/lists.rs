@@ -4,8 +4,11 @@ use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::bounded_scroll_with_bar;
 use kylver_services::ThemePaletteSummary;
-use kylver_services::launcher::{DisplayRow, LauncherActionKind, MenuKind};
-use rune::{Cursor, El, Family, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer, text};
+use kylver_services::launcher::{DisplayRow, LauncherActionKind, MenuKind, format_relative_time};
+use rune::{
+    Cursor, El, Family, PointerEvent, PointerPress, Span, TextStyle, Tx, col, rich, row, spacer,
+    text,
+};
 
 use super::empty::{
     browse_empty_state, disabled_provider_banner, disabled_provider_empty_state, search_empty_state,
@@ -18,8 +21,8 @@ use super::{
 };
 use crate::readable_accent_ink;
 use crate::start_menu::state::{
-    ContextMenuOrigin, LIST_VIEWPORT_KEY, RowActionVerb, SearchRow, SearchSection, StartMenuState,
-    ViewMode, is_pinnable_kind, row_element_key,
+    ContextMenuOrigin, LIST_VIEWPORT_KEY, RowActionVerb, SEARCH_ROW_GAP, SEARCH_ROW_HEIGHT,
+    SearchRow, SearchSection, StartMenuState, ViewMode, is_pinnable_kind, row_element_key,
 };
 
 #[derive(Clone, Copy)]
@@ -48,7 +51,7 @@ impl Lists<'_> {
             .role("presentation")
             .w_full()
             .px(12.0)
-            .gap(2.0)
+            .gap(SEARCH_ROW_GAP)
     }
 
     fn browse_header(&self, breadcrumbs: &[String], trailing: El) -> El {
@@ -119,7 +122,6 @@ impl Lists<'_> {
     fn search_rows_list(&self) -> El {
         let total = self.state.search_rows.len();
         let mut list_col = Self::rows("startmenu-search-rows").py(8.0);
-        let mut last_section: Option<SearchSection> = None;
         let mut last_command_group: Option<&'static str> = None;
         for (idx, SearchRow { section, row }) in self
             .visible_rows(&self.state.search_rows)
@@ -128,15 +130,13 @@ impl Lists<'_> {
         {
             if *section == SearchSection::Command {
                 let group = command_group_label(row, last_command_group);
-                if last_section != Some(*section) || last_command_group != Some(group) {
+                if last_command_group != Some(group) {
                     list_col = list_col.child(section_label(group, self.look));
                     last_command_group = Some(group);
                 }
-            } else if last_section != Some(*section) {
-                list_col = list_col.child(section_label(section.title(), self.look));
+            } else {
                 last_command_group = None;
             }
-            last_section = Some(*section);
             list_col = list_col.child(self.display_row(row, (idx, total), ListRowTarget::Search));
         }
         list_col
@@ -239,6 +239,12 @@ impl Lists<'_> {
             ListRowTarget::Browse => self.state.is_browse_row_selected(idx),
         };
         let verb = self.state.row_action_verb(item);
+        let now_unix = self.state.now_override.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        });
         let row = ListRow {
             item,
             verb: &verb,
@@ -246,6 +252,8 @@ impl Lists<'_> {
             total,
             active,
             look: self.look,
+            now_unix,
+            is_search: matches!(target, ListRowTarget::Search),
         };
         let theme = row_theme_preview(self.state, &item.action_kind);
         match self.mode {
@@ -630,6 +638,8 @@ struct ListRow<'a> {
     total: usize,
     active: bool,
     look: &'a KylverLook,
+    now_unix: u64,
+    is_search: bool,
 }
 
 impl ListRow<'_> {
@@ -641,13 +651,21 @@ impl ListRow<'_> {
             total,
             active,
             look,
+            is_search,
+            ..
         } = *self;
         if item.kind == MenuKind::Calculator {
             return calculator_result_card_visual(item, (idx, total), active, look);
         }
 
         let has_detail = !verb.row_detail.is_empty();
-        let base_height = if has_detail { 46.0 } else { 38.0 };
+        let base_height = if is_search {
+            SEARCH_ROW_HEIGHT
+        } else if has_detail {
+            42.0
+        } else {
+            36.0
+        };
         let height = (base_height * look.font_scale().max(1.0)).round();
         let is_container = matches!(item.kind, MenuKind::Menu | MenuKind::Link);
         let a11y_label = row_a11y_label(item, verb);
@@ -658,11 +676,12 @@ impl ListRow<'_> {
             .key(row_element_key(idx))
             .role("option")
             .label(a11y_label.to_owned())
+            .help(item.label.clone())
             .position_in_set(idx + 1, total)
             .w_full()
             .min_h(height)
             .px(10.0)
-            .gap(10.0)
+            .gap(8.0)
             .items_center()
             .radius(radius_px(look, 4.0))
             .child(tile)
@@ -696,6 +715,19 @@ impl ListRow<'_> {
         }
         if trailing.active_theme {
             row_el = row_el.child(look.icon_el(IconName::Check, 13.0, kit.c.icon_accent));
+        }
+        if let Some(ts) = item.last_launched {
+            let rel = format_relative_time(
+                i64::try_from(ts).unwrap_or(i64::MAX),
+                i64::try_from(self.now_unix).unwrap_or(i64::MAX),
+            );
+            row_el = row_el.child(
+                text(rel)
+                    .font(scaled_font(look, kit.ty.small))
+                    .color(kit.c.text_weak)
+                    .shrink()
+                    .a11y_hidden(),
+            );
         }
         if item.pinned {
             row_el = row_el.child(badge_pill("PIN", look, true));
@@ -768,42 +800,69 @@ impl ListRow<'_> {
         tile
     }
 
+    fn detail_el(&self) -> El {
+        let Self {
+            item, verb, look, ..
+        } = *self;
+        let kit = &look.kit;
+        let detail_str = if !item.detail_match_ranges.is_empty() {
+            &item.detail
+        } else {
+            &verb.row_detail
+        };
+        highlighted_text(
+            detail_str,
+            &item.detail_match_ranges,
+            HighlightStyle {
+                font: scaled_font(look, kit.ty.small),
+                base_color: kit.c.text_weak,
+                highlight_color: kit.c.text_accent,
+            },
+        )
+    }
+
     fn text(&self, has_detail: bool) -> El {
         let Self {
             item,
-            verb,
             active,
             look,
+            is_search,
             ..
         } = *self;
         let kit = &look.kit;
-        let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(
-            text(item.label.clone())
-                .font(scaled_font(
-                    look,
-                    TextStyle {
-                        weight: if active {
-                            kit.ty.ui_medium.weight
-                        } else {
-                            kit.ty.ui.weight
-                        },
-                        ..kit.ty.ui_compact
-                    },
-                ))
-                .color(kit.c.text_base)
-                .truncate(),
+        let label_font = scaled_font(
+            look,
+            TextStyle {
+                weight: if active {
+                    kit.ty.ui_medium.weight
+                } else {
+                    kit.ty.ui.weight
+                },
+                ..kit.ty.ui_compact
+            },
         );
-
-        if has_detail {
-            text_col = text_col.child(
-                text(verb.row_detail.clone())
-                    .font(scaled_font(look, kit.ty.small))
-                    .color(kit.c.text_weak)
-                    .truncate(),
-            );
+        let label_el = highlighted_text(
+            &item.label,
+            &item.match_ranges,
+            HighlightStyle {
+                font: label_font,
+                base_color: kit.c.text_base,
+                highlight_color: kit.c.text_accent,
+            },
+        );
+        let mut container = if is_search {
+            row().gap(8.0).items_center()
+        } else {
+            col().gap(1.0)
         }
-
-        text_col
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(label_el);
+        if has_detail {
+            container = container.child(self.detail_el());
+        }
+        container
     }
 
     fn interactive(&self, theme: ThemePreview<'_>, target: ListRowTarget) -> El {
@@ -871,6 +930,46 @@ impl ListRow<'_> {
         }
 
         row_el
+    }
+}
+
+struct HighlightStyle {
+    font: TextStyle,
+    base_color: rune::Color,
+    highlight_color: rune::Color,
+}
+
+fn highlighted_text(content: &str, ranges: &[(usize, usize)], style: HighlightStyle) -> El {
+    let valid_spans: Vec<Span> = ranges
+        .iter()
+        .filter(|&&(s, e)| {
+            s < e
+                && e <= content.len()
+                && content.is_char_boundary(s)
+                && content.is_char_boundary(e)
+        })
+        .map(|&(s, e)| Span {
+            start: s as u32,
+            end: e as u32,
+            weight: Some(700.0),
+            color: Some(style.highlight_color),
+            ..Span::default()
+        })
+        .collect();
+    if valid_spans.is_empty() {
+        text(content.to_owned())
+            .font(style.font)
+            .color(style.base_color)
+            .truncate()
+            .shrink()
+            .min_w(0.0)
+    } else {
+        rich(content.to_owned(), valid_spans)
+            .font(style.font)
+            .color(style.base_color)
+            .truncate()
+            .shrink()
+            .min_w(0.0)
     }
 }
 

@@ -63,12 +63,9 @@ impl SettingsState {
             .flatten();
         let total = self.pinned_items.len();
         let pos = idx + 1;
-        let message = match shortcut_slot {
-            Some(ctrl_slot) => {
-                format!(
-                    "Moved {} to slot {pos} of {total} (Ctrl+{ctrl_slot})",
-                    item.label
-                )
+        let message = match shortcut_slot.and_then(kylver_services::pin_slot_shortcut) {
+            Some(shortcut) => {
+                format!("Moved {} to slot {pos} of {total} ({shortcut})", item.label)
             }
             None if !item.available => {
                 format!(
@@ -76,7 +73,7 @@ impl SettingsState {
                     item.label
                 )
             }
-            None => format!("Moved {} to slot {pos} of {total}", item.label),
+            None => format!("Moved {} to slot {pos} of {total} (off-shelf)", item.label),
         };
         self.set_status_banner(message);
     }

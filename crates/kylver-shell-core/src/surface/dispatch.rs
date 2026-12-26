@@ -75,6 +75,7 @@ pub enum ShellAction {
         args: Vec<String>,
         /// When `true`, wrap `program` inside the user's terminal emulator.
         terminal: bool,
+        desktop_id: Option<String>,
     },
     /// Open a local file or directory path via `xdg-open`.
     OpenFile(String),
@@ -84,6 +85,15 @@ pub enum ShellAction {
     /// Unpin a launcher item identifier in `pins.toml`.
     UnpinItem(String),
     RestorePin(RemovedPin),
+    MovePin {
+        item_id: String,
+        delta: isize,
+    },
+    ReorderPin {
+        item_id: String,
+        target_id: String,
+        after: bool,
+    },
     /// Apply a named bundled theme preset locally in `ServiceHub`.
     ApplyThemePreset(String),
     /// Open a standalone Luau modal extension by ID or command alias (e.g.

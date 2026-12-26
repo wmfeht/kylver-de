@@ -28,16 +28,23 @@ use kylver_shell_core::{
 use rune::{Cx, El, KeyEvent, Tx};
 
 pub use state::{
-    BROWSE_APPS_EMPTY_KEY, COMPACT_WIDTH_THRESHOLD, COPY_RETRY_BUTTON_KEY, ClipboardCopyState,
-    ContextMenuOrigin, ContextMenuState, HomeFocus, LAUNCH_EDIT_BUTTON_KEY,
+    ALL_APPS_BUTTON_KEY, ActiveShelfDrag, BROWSE_APPS_EMPTY_KEY, BROWSE_TARGET_HEIGHT,
+    COMPACT_WIDTH_THRESHOLD, COPY_RETRY_BUTTON_KEY, ClipboardCopyState, ContextMenuOrigin,
+    ContextMenuState, EDIT_PINS_BUTTON_KEY, HomeFocus, LAUNCH_EDIT_BUTTON_KEY,
     LAUNCH_REMOVE_RECENT_BUTTON_KEY, LAUNCH_RETRY_BUTTON_KEY, LIST_VIEWPORT_KEY, LOCK_BUTTON_KEY,
-    LaunchAttempt, LaunchRecoveryState, LaunchTarget, MENU_VIEWPORT_KEY, OMACAST_HEIGHT,
-    OMACAST_WIDTH, PAGE_STEP, PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY, RECENT_FOLDER_ID,
-    RELOAD_THEME_ITEM_ID, START_MENU_ID, START_MENU_SLICES, SearchRow, SearchSection,
-    StartMenuState, TreeRow, TreeRowKind, UNPIN_UNDO_BUTTON_KEY, UndoablePin, ViewMode,
-    digit_to_pin_index, effective_panel_width, is_compact_width, monogram_for, panel_size,
-    physical_digit_to_pin_index, pinned_tile_key, row_element_key, session_power_action_for,
-    tree_row_key,
+    LaunchAttempt, LaunchRecoveryState, LaunchTarget, MAX_SHELF_SLOTS, MENU_VIEWPORT_KEY,
+    OMACAST_HEIGHT, OMACAST_WIDTH, PAGE_STEP, PINNED_VIEWPORT_KEY, PinShelfDragState, PinnedTile,
+    QUERY_FIELD_KEY, RECENT_FOLDER_ID, RELOAD_THEME_ITEM_ID, SEARCH_MAX_VISIBLE_ROWS,
+    SEARCH_MIN_VISIBLE_ROWS, SEARCH_ROW_GAP, SEARCH_ROW_HEIGHT, SHELF_BOTTOM_INSET, SHELF_COLUMNS,
+    SHELF_CONTAINER_KEY, SHELF_DRAG_ACTIVATE_THRESHOLD_PX, SHELF_FOOTER_HEIGHT, SHELF_GAP,
+    SHELF_HEADER_HEIGHT, SHELF_HEADING_HEIGHT, SHELF_INSET_X, SHELF_ONE_ROW_HEIGHT,
+    SHELF_TILE_HEIGHT, SHELF_TWO_ROW_HEIGHT, SHELF_WIDTH, START_MENU_ID, START_MENU_SLICES,
+    SearchRow, SearchSection, StartMenuState, TreeRow, TreeRowKind, UNPIN_UNDO_BUTTON_KEY,
+    UndoablePin, ViewMode, digit_to_pin_index, effective_panel_width, is_compact_width,
+    max_panel_height_for_viewport, monogram_for, panel_anchor_top, panel_size,
+    physical_digit_to_pin_index, pin_grip_key, pin_move_earlier_key, pin_move_later_key,
+    pin_remove_key, pinned_tile_key, row_element_key, session_power_action_for, shelf_panel_height,
+    shelf_row_count, tree_row_key,
 };
 pub use view::{component_view, view};
 

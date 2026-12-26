@@ -8,7 +8,10 @@ pub mod actions;
 pub mod apps;
 pub mod calculator;
 pub mod command_runner;
+pub mod fzf;
+pub mod history;
 pub mod model;
+pub mod pin_slots;
 pub mod pins;
 pub mod provider;
 pub mod recent;
@@ -45,14 +48,21 @@ pub use command_runner::{
     build_command_runner_rows, default_command_history_path, parse_command_runner_query,
     scan_path_executables, scan_path_executables_from,
 };
+pub use fzf::{FzfMatch, compare_match_score, fzf_score, fzf_score_token};
+pub use history::{
+    LAUNCHER_HISTORY_MAX_ENTRIES, LAUNCHER_HISTORY_MAX_TOTAL_RANK, LAUNCHER_HISTORY_VERSION,
+    LauncherHistoryData, LauncherHistoryEntry, LauncherHistoryStore, default_launcher_history_path,
+    frecency_boost,
+};
 pub use model::{
     AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, DesktopApp, DisplayRow,
     LauncherActionKind, MenuItem, MenuKind, MenuTree, OpenWindowEntry, PowerActionKind, RecentFile,
     RowSection,
 };
 pub use pins::{
-    MAX_PIN_SHORTCUT_SLOTS, PinEntry, PinStore, PinTarget, PinnedChild, RemovedPin, ResolvedPin,
-    assign_pin_shortcut_slots, default_pins_path,
+    MAX_PIN_SHORTCUT_SLOTS, PIN_SLOT_DIGITS, PIN_SLOT_LABELS, PinEntry, PinStore, PinTarget,
+    PinnedChild, RemovedPin, ResolvedPin, assign_pin_shortcut_slots, default_pins_path,
+    digit_to_pin_index, pin_slot_digit, pin_slot_label, pin_slot_shortcut,
 };
 pub use provider::{DEFAULT_PROVIDER_PRIORITY, ProviderRegistry, SearchContext, SearchProvider};
 pub use recent::{
@@ -117,6 +127,7 @@ pub struct LauncherSnapshot {
     pub command_history: CommandHistoryStore,
     /// Cached deduplicated sorted `$PATH` executable basenames for `>` command completion.
     pub path_executables: Vec<String>,
+    pub launcher_history: LauncherHistoryStore,
 }
 
 pub(crate) struct LoadFromParams<'a, S: AsRef<str>> {
@@ -150,6 +161,7 @@ impl LauncherSnapshot {
             theme_palettes: bundled_theme_palettes(),
             command_history: CommandHistoryStore::default(),
             path_executables: Vec::new(),
+            launcher_history: LauncherHistoryStore::in_memory(),
         }
     }
 
@@ -237,6 +249,7 @@ impl LauncherSnapshot {
             theme_palettes,
             command_history: CommandHistoryStore::default(),
             path_executables: Vec::new(),
+            launcher_history: LauncherHistoryStore::in_memory(),
         }
     }
 
@@ -263,6 +276,12 @@ impl LauncherSnapshot {
         self
     }
 
+    #[must_use]
+    pub fn with_launcher_history(mut self, launcher_history: LauncherHistoryStore) -> Self {
+        self.launcher_history = launcher_history;
+        self
+    }
+
     /// Searches and builds ordered [`DisplayRow`] results for `active_menu` and `query`.
     #[must_use]
     pub fn search(
@@ -286,6 +305,22 @@ impl LauncherSnapshot {
         query: &str,
         cfg: &LauncherConfig,
     ) -> Vec<DisplayRow> {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.search_with_registry_at(registry, active_menu, query, cfg, now_unix)
+    }
+
+    #[must_use]
+    pub fn search_with_registry_at(
+        &self,
+        registry: &ProviderRegistry,
+        active_menu: &str,
+        query: &str,
+        cfg: &LauncherConfig,
+        now_unix: u64,
+    ) -> Vec<DisplayRow> {
         if query.trim().is_empty() {
             return build_display_rows(
                 &self.menu_tree,
@@ -304,7 +339,8 @@ impl LauncherSnapshot {
             cfg.show_open_windows,
             cfg.enable_calculator,
             cfg.enable_command_runner,
-        );
+        )
+        .with_now(now_unix);
         registry.search(&ctx)
     }
 

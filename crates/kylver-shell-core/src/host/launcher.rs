@@ -18,6 +18,13 @@ use super::{
     RemoveRecentResult,
 };
 
+pub(super) struct LaunchAppRequest {
+    pub(super) program: String,
+    pub(super) args: Vec<String>,
+    pub(super) terminal: bool,
+    pub(super) desktop_id: Option<String>,
+}
+
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn handle_launcher_command(&mut self, action: &str, route: Option<&str>) {
         let id = self.launcher_panel_id.clone();
@@ -123,10 +130,28 @@ impl<T: HostTransport> HostRuntime<T> {
         }))
     }
 
-    pub(super) fn launch_app(&mut self, program: String, args: Vec<String>, terminal: bool) {
+    pub(super) fn send_pin_error(&mut self, op: &str, err: &kylver_services::ServiceError) {
+        let payload = serde_json::json!({
+            "ok": false,
+            "op": op,
+            "error": err.to_string(),
+            "shelf_full": matches!(err, kylver_services::ServiceError::Config(_)),
+        })
+        .to_string();
+        self.send_launcher_command(LauncherCommand::Other("pin-result"), &[payload]);
+    }
+
+    pub(super) fn launch_app(&mut self, req: LaunchAppRequest) {
+        let LaunchAppRequest {
+            program,
+            args,
+            terminal,
+            desktop_id,
+        } = req;
         self.launch_seq = self.launch_seq.wrapping_add(1);
         let seq = self.launch_seq;
         let reply_tx = self.launch_reply_tx.clone();
+        let hub = self.hub.clone();
         #[cfg(test)]
         let launch_override = self.launch_override.clone();
         let displays = self.displays();
@@ -139,7 +164,12 @@ impl<T: HostTransport> HostRuntime<T> {
             #[cfg(not(test))]
             let result = spawn_detached_app(&program, &args, terminal, &displays);
             let error = match result {
-                Ok(()) => None,
+                Ok(()) => {
+                    if let Some(id) = desktop_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let _ = hub.record_launcher_activation(id);
+                    }
+                    None
+                }
                 Err(err) => {
                     tracing::warn!(target: super::LOG_TARGET, program = %program, error = %err, "failed to launch app");
                     Some(err)

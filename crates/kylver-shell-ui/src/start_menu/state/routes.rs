@@ -268,6 +268,20 @@ impl StartMenuState {
         self.enter_browse_route(target, stack);
     }
 
+    /// Switches into the full nested Kylver browser (Apps, Windows, Recent, Appearance, Utilities, Settings, Session).
+    pub fn open_browse_root(&mut self, tx: Option<&mut Tx>) {
+        let origin = self.capture_nav_origin(None);
+        let stack = self.push_nav_origin(origin);
+        self.prepare_browse_transition();
+        self.active_menu = "root".to_owned();
+        self.nav_stack = stack;
+        self.mode = ViewMode::Browse {
+            route: "root".to_owned(),
+            breadcrumbs: vec!["All apps".to_owned()],
+        };
+        self.finish_browse_entry("browse:all".to_owned(), None, tx);
+    }
+
     /// Switches into the full `Apps` browser route.
     pub fn open_all_apps(&mut self, tx: Option<&mut Tx>) {
         let origin_item_id = self.current_selection_item_id();

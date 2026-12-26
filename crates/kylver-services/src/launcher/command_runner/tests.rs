@@ -39,6 +39,9 @@ impl SearchProvider for DummyNormalProvider {
             pinned: false,
             score: -100,
             section: RowSection::Apps,
+            match_ranges: Vec::new(),
+            detail_match_ranges: Vec::new(),
+            last_launched: None,
         }]
     }
 }

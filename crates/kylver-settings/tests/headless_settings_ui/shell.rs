@@ -85,7 +85,7 @@ fn assert_slot_9_to_10_and_back(rt: &mut Panel) {
     );
     assert_eq!(
         rt.inspect_state(|s| s.status_banner.clone()),
-        Some("Moved App 9 to slot 10 of 10".to_owned())
+        Some("Moved App 9 to slot 10 of 10 (Ctrl+0)".to_owned())
     );
     assert!(
         rt.runtime()

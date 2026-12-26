@@ -20,6 +20,7 @@ mod routes;
 mod search;
 mod search_scope;
 mod selection_refresh;
+mod shelf;
 
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};

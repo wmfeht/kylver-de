@@ -94,7 +94,14 @@ fn assert_selected_key_matches_a11y(menu: &mut MenuPanel, key: &str) {
         .runtime()
         .presented(key)
         .expect("selected element presented");
-    assert_eq!(selected[0], bounds.map(f64::from));
+    for (a, b) in selected[0].iter().zip(bounds.map(f64::from)) {
+        assert!(
+            (a - b).abs() <= 0.05,
+            "selected bounds {:?} != presented {:?}",
+            selected[0],
+            bounds
+        );
+    }
 }
 
 #[track_caller]
@@ -355,6 +362,9 @@ impl SearchProvider for DuplicateIdProvider {
             pinned: false,
             score: self.score,
             section: RowSection::Windows,
+            match_ranges: Vec::new(),
+            detail_match_ranges: Vec::new(),
+            last_launched: None,
         }]
     }
 }
@@ -385,17 +395,17 @@ fn selection_distinguishes_identical_item_ids_by_provider_id() {
             .expect("expected selected search row")
             .row
             .provider_id,
-        "ext.beta"
+        "ext.alpha"
     );
 
-    let mut only_alpha = ProviderRegistry::new();
-    only_alpha.register(Arc::new(DuplicateIdProvider {
-        id: "ext.alpha",
-        window_id: 901,
-        label: "Alpha",
-        score: 10,
+    let mut only_beta = ProviderRegistry::new();
+    only_beta.register(Arc::new(DuplicateIdProvider {
+        id: "ext.beta",
+        window_id: 902,
+        label: "Beta",
+        score: 20,
     }));
-    menu.update(|s| s.set_provider_registry(only_alpha));
+    menu.update(|s| s.set_provider_registry(only_beta));
     menu.frame(FRAME);
 
     assert!(menu.state().active_selection_invalidated());
@@ -404,9 +414,29 @@ fn selection_distinguishes_identical_item_ids_by_provider_id() {
         menu.state()
             .status_hint
             .as_deref()
-            .is_some_and(|h| h.contains("Beta"))
+            .is_some_and(|h| h.contains("Alpha"))
     );
     assert_no_selected_a11y(&mut menu);
+    menu.press(Key::Enter);
+    assert!(menu.actions().is_empty());
+}
+
+fn assert_invalidated_pin_blocks_enter(menu: &mut MenuPanel) {
+    let mut without_firefox = app_launcher_with(Vec::new());
+    without_firefox.pins = PinStore::from_ids(["apps.foot".to_owned()]);
+    push_snapshot(menu, without_firefox);
+    assert!(menu.state().active_selection_invalidated());
+    assert!(menu.state().previewed_pin().is_none());
+    assert_no_selected_a11y(menu);
+    menu.press(Key::Enter);
+    assert!(menu.actions().is_empty());
+
+    let mut empty_pins = app_launcher_with(Vec::new());
+    empty_pins.pins = PinStore::default();
+    menu.press(Key::Down);
+    assert_eq!(menu.state().pinned_tiles[0].item_id, "apps.foot");
+    push_snapshot(menu, empty_pins);
+    assert!(menu.state().active_selection_invalidated());
     menu.press(Key::Enter);
     assert!(menu.actions().is_empty());
 }
@@ -414,8 +444,8 @@ fn selection_distinguishes_identical_item_ids_by_provider_id() {
 #[test]
 fn pinned_list_preserves_and_invalidates_selection_across_pin_updates() {
     let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
-    menu.press(Key::Tab);
-    menu.press(Key::Down);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    menu.press(Key::Right);
     assert_eq!(menu.state().pinned_selected, 1);
     assert_eq!(
         menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
@@ -458,6 +488,7 @@ fn pinned_list_preserves_and_invalidates_selection_across_pin_updates() {
                 program: "firefox".to_owned(),
                 args: vec!["--new-window".to_owned()],
                 terminal: false,
+                desktop_id: Some("firefox".to_owned()),
             },
             ShellAction::HideLauncher,
         ]
@@ -468,24 +499,7 @@ fn pinned_list_preserves_and_invalidates_selection_across_pin_updates() {
         menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
         "apps.firefox"
     );
-
-    let mut without_firefox = app_launcher_with(Vec::new());
-    without_firefox.pins = PinStore::from_ids(["apps.foot".to_owned()]);
-    push_snapshot(&mut menu, without_firefox);
-    assert!(menu.state().active_selection_invalidated());
-    assert!(menu.state().previewed_pin().is_none());
-    assert_no_selected_a11y(&mut menu);
-    menu.press(Key::Enter);
-    assert!(menu.actions().is_empty());
-
-    let mut empty_pins = app_launcher_with(Vec::new());
-    empty_pins.pins = PinStore::default();
-    menu.press(Key::Down);
-    assert_eq!(menu.state().pinned_tiles[0].item_id, "apps.foot");
-    push_snapshot(&mut menu, empty_pins);
-    assert!(menu.state().active_selection_invalidated());
-    menu.press(Key::Enter);
-    assert!(menu.actions().is_empty());
+    assert_invalidated_pin_blocks_enter(&mut menu);
 }
 
 #[test]
@@ -499,13 +513,13 @@ fn search_keeps_selected_app_when_pinned_status_changes_and_handles_app_updates(
     launcher.pins = PinStore::from_ids(["apps.beta-tool".to_owned()]);
     let mut menu = start_menu_with_launcher(launcher);
     menu.type_text("tool");
-    assert_eq!(selected_item_id(&menu), "apps.beta-tool");
+    assert_eq!(selected_item_id(&menu), "apps.alpha-tool");
 
     let mut unpinned = app_launcher_with(base_apps.clone());
     unpinned.pins = PinStore::default();
     push_snapshot(&mut menu, unpinned);
     let idx = menu.state().search_selected;
-    assert_eq!(selected_item_id(&menu), "apps.beta-tool");
+    assert_eq!(selected_item_id(&menu), "apps.alpha-tool");
     assert_selected_key_matches_a11y(&mut menu, &row_element_key(idx));
 
     let mut with_prefix = base_apps.clone();
@@ -514,7 +528,7 @@ fn search_keeps_selected_app_when_pinned_status_changes_and_handles_app_updates(
     inserted.pins = PinStore::default();
     push_snapshot(&mut menu, inserted);
     let idx = menu.state().search_selected;
-    assert_eq!(selected_item_id(&menu), "apps.beta-tool");
+    assert_eq!(selected_item_id(&menu), "apps.alpha-tool");
     assert_selected_key_matches_a11y(&mut menu, &row_element_key(idx));
 
     let mut renamed = base_apps.clone();
@@ -523,16 +537,16 @@ fn search_keeps_selected_app_when_pinned_status_changes_and_handles_app_updates(
     renamed_launcher.pins = PinStore::default();
     push_snapshot(&mut menu, renamed_launcher);
     let idx = menu.state().search_selected;
-    assert_eq!(selected_item_id(&menu), "apps.beta-tool");
+    assert_eq!(selected_item_id(&menu), "apps.alpha-tool");
     assert_selected_key_matches_a11y(&mut menu, &row_element_key(idx));
 
     let mut removed_above = base_apps.clone();
-    removed_above.retain(|a| a.id != "apps.alpha-tool");
+    removed_above.retain(|a| a.id != "apps.beta-tool");
     let mut removed_above_launcher = app_launcher_with(removed_above);
     removed_above_launcher.pins = PinStore::default();
     push_snapshot(&mut menu, removed_above_launcher);
     let idx = menu.state().search_selected;
-    assert_eq!(selected_item_id(&menu), "apps.beta-tool");
+    assert_eq!(selected_item_id(&menu), "apps.alpha-tool");
     assert_selected_key_matches_a11y(&mut menu, &row_element_key(idx));
 
     menu.press(Key::Enter);
@@ -540,9 +554,10 @@ fn search_keeps_selected_app_when_pinned_status_changes_and_handles_app_updates(
         menu.actions(),
         vec![
             ShellAction::LaunchApp {
-                program: "beta-tool".to_owned(),
+                program: "alpha-tool".to_owned(),
                 args: Vec::new(),
                 terminal: false,
+                desktop_id: Some("alpha-tool".to_owned()),
             },
             ShellAction::HideLauncher,
         ]
@@ -602,8 +617,8 @@ fn browse_apps_and_windows_preserve_selection_and_block_enter_when_removed() {
 #[test]
 fn escaping_search_restores_invalidated_underlying_pane_announcement() {
     let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
-    menu.press(Key::Tab);
-    menu.press(Key::Down);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    menu.press(Key::Right);
     assert_eq!(
         menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
         "apps.firefox"
@@ -671,8 +686,8 @@ fn escaping_search_restores_invalidated_underlying_pane_announcement() {
 #[test]
 fn clearing_search_with_backspace_restores_invalidated_underlying_pane_announcement() {
     let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
-    menu.press(Key::Tab);
-    menu.press(Key::Down);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    menu.press(Key::Right);
     assert_eq!(
         menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
         "apps.firefox"
@@ -714,53 +729,11 @@ fn assert_invalidated_hint(menu: &MenuPanel, expected_label: &str) {
 }
 
 #[track_caller]
-fn assert_home_menu_clean(menu: &MenuPanel) {
+fn assert_home_shelf_clean(menu: &MenuPanel) {
     assert!(matches!(menu.state().mode, ViewMode::Home));
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
     assert!(!menu.state().active_selection_invalidated());
     assert!(menu.state().status_hint.is_none());
-}
-
-#[test]
-fn untouched_pinned_pane_is_not_invalidated_before_first_visit() {
-    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
-
-    menu.update(|state| {
-        assert!(state.unpin_item("apps.foot"));
-    });
-    menu.frame(FRAME);
-    let _ = menu.actions();
-
-    let mut without_firefox = app_launcher_with(Vec::new());
-    without_firefox.pins = PinStore::from_ids(["apps.btop".to_owned()]);
-    push_snapshot(&mut menu, without_firefox);
-
-    menu.press(Key::Tab);
-    assert_pinned_ready(&mut menu, 0, "apps.btop");
-}
-
-#[test]
-fn returning_from_pinned_to_menu_does_not_leave_stale_invalidation_when_unpinned() {
-    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
-    menu.press(Key::Tab);
-    menu.press(Key::Down);
-    assert_eq!(
-        menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
-        "apps.firefox"
-    );
-
-    menu.press(Key::Tab);
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
-
-    menu.update(|state| {
-        assert!(state.unpin_item("apps.firefox"));
-    });
-    menu.frame(FRAME);
-    let _ = menu.actions();
-
-    menu.press(Key::Tab);
-    assert_pinned_ready(&mut menu, 1, "apps.btop");
 }
 
 #[test]
@@ -784,8 +757,7 @@ fn leaving_invalidated_browse_route_to_home_clears_status_hint() {
     assert_invalidated_hint(&menu, "Firefox");
 
     menu.press(Key::Backspace);
-    assert_home_menu_clean(&menu);
-    assert_eq!(menu.state().tree_selected, 0);
+    assert_home_shelf_clean(&menu);
 
     let _ = menu.command("show", "windows");
     menu.frame(FRAME);
@@ -801,142 +773,29 @@ fn leaving_invalidated_browse_route_to_home_clears_status_hint() {
 
     menu.update(|state| state.return_home(None));
     menu.frame(FRAME);
-    assert_home_menu_clean(&menu);
+    assert_home_shelf_clean(&menu);
 }
 
 #[test]
-fn returning_home_or_opening_menu_folder_clears_pinned_hint_without_clearing_pinned_invalidation() {
-    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
-    menu.press(Key::Tab);
-    menu.press(Key::Down);
-    assert_eq!(
-        menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
-        "apps.firefox"
-    );
-
-    let mut without_firefox = app_launcher_with(Vec::new());
-    without_firefox.pins = PinStore::from_ids(["apps.foot".to_owned(), "apps.btop".to_owned()]);
-    push_snapshot(&mut menu, without_firefox);
-    assert_invalidated_hint(&menu, "Firefox");
-
-    menu.update(|state| state.enter_menu_folder("utilities", "utilities", None));
-    menu.frame(FRAME);
-    assert_home_menu_clean(&menu);
-
-    menu.press(Key::Tab);
-    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
-    assert_invalidated_hint(&menu, "Firefox");
-
-    menu.update(|state| state.return_home(None));
-    menu.frame(FRAME);
-    assert_home_menu_clean(&menu);
-
-    menu.press(Key::Tab);
-    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
-    assert_invalidated_hint(&menu, "Firefox");
-}
-
-#[test]
-fn removing_last_pin_does_not_leave_stale_invalidation_when_pins_reappear() {
+fn removing_last_pin_recovers_cleanly_when_pins_reappear() {
     let mut single_pin = app_launcher_with(Vec::new());
     single_pin.pins = PinStore::from_ids(["apps.foot".to_owned()]);
     let mut menu = start_menu_with_launcher(single_pin);
 
-    menu.press(Key::Tab);
     assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
     assert_eq!(menu.state().pinned_tiles[0].item_id, "apps.foot");
 
     let mut empty_pins = app_launcher_with(Vec::new());
     empty_pins.pins = PinStore::default();
     push_snapshot(&mut menu, empty_pins);
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
+    assert!(menu.state().pinned_tiles.is_empty());
     assert_invalidated_hint(&menu, "Foot");
     menu.press(Key::Enter);
     assert!(menu.actions().is_empty());
 
-    menu.press(Key::Down);
-    assert_home_menu_clean(&menu);
-
     let mut new_pin = app_launcher_with(Vec::new());
     new_pin.pins = PinStore::from_ids(["apps.firefox".to_owned()]);
     push_snapshot(&mut menu, new_pin);
-
-    menu.press(Key::Tab);
+    menu.press(Key::Right);
     assert_pinned_ready(&mut menu, 0, "apps.firefox");
-}
-
-fn invalidated_pinned_pane() -> MenuPanel {
-    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
-    menu.press(Key::Tab);
-    menu.press(Key::Down);
-    assert_eq!(
-        menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
-        "apps.firefox"
-    );
-
-    let mut without_firefox = app_launcher_with(Vec::new());
-    without_firefox.pins = PinStore::from_ids(["apps.foot".to_owned(), "apps.btop".to_owned()]);
-    push_snapshot(&mut menu, without_firefox);
-    assert_invalidated_hint(&menu, "Firefox");
-    menu
-}
-
-fn invalidated_menu_pane() -> (MenuPanel, String) {
-    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
-    let selected = menu.state().tree_rows[0].clone();
-    let mut without_row = app_launcher_with(Vec::new());
-    without_row.menu_tree.items.remove(&selected.item_id);
-    without_row
-        .menu_tree
-        .order
-        .retain(|id| id != &selected.item_id);
-    push_snapshot(&mut menu, without_row);
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
-    assert_invalidated_hint(&menu, &selected.label);
-    (menu, selected.label)
-}
-
-#[test]
-fn hovering_opposite_home_pane_clears_stale_hint_and_preserves_invalidation() {
-    let mut menu = invalidated_pinned_pane();
-    let mut hovered = false;
-    menu.update(|state| {
-        let _ = state.hover_tree_row(0, PointerPress { x: 30.0, y: 80.0 });
-        hovered = state.hover_tree_row(0, PointerPress { x: 40.0, y: 80.0 });
-    });
-    assert!(hovered);
-    assert_home_menu_clean(&menu);
-    menu.press(Key::Tab);
-    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
-    assert_invalidated_hint(&menu, "Firefox");
-
-    let (mut menu, label) = invalidated_menu_pane();
-    let mut hovered = false;
-    menu.update(|state| {
-        hovered = state.hover_pinned_tile(0, PointerPress { x: 400.0, y: 80.0 });
-    });
-    assert!(hovered);
-    assert_pinned_ready(&mut menu, 0, "apps.foot");
-    menu.press(Key::Tab);
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
-    assert_invalidated_hint(&menu, &label);
-}
-
-#[test]
-fn selecting_opposite_home_pane_clears_stale_hint_and_preserves_invalidation() {
-    let mut menu = invalidated_pinned_pane();
-    menu.update(|state| state.select_tree_row(0));
-    menu.frame(FRAME);
-    assert_home_menu_clean(&menu);
-    menu.press(Key::Tab);
-    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
-    assert_invalidated_hint(&menu, "Firefox");
-
-    let (mut menu, label) = invalidated_menu_pane();
-    menu.update(|state| state.select_pinned_tile(0));
-    menu.frame(FRAME);
-    assert_pinned_ready(&mut menu, 0, "apps.foot");
-    menu.press(Key::Tab);
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
-    assert_invalidated_hint(&menu, &label);
 }

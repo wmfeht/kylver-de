@@ -3,8 +3,8 @@
 {"key":{"text":"fjord"}}
 {"remember":{"control":{"key":"startmenu-row-0","within":{"surface":"launcher"}}},"as":"first_row"}
 {"hover":{"target":{"ref":"first_row"}}}
-{"expect":{"launcher":{"rows":5,"selected_index":0,"selected_window":102,"hit_targets_valid":true}},"message":"search result hit targets stay within usable bounds"}
+{"expect":{"launcher":{"rows":5,"selected_index":0,"selected_window":101,"hit_targets_valid":true}},"message":"search result hit targets stay within usable bounds"}
 {"key":{"key":"Down"}}
-{"expect":{"launcher":{"rows":5,"selected_index":1,"selected_window":103,"selection_preserved":true,"hit_targets_valid":true}},"message":"keyboard navigation keeps selection and hit targets contained"}
+{"expect":{"launcher":{"rows":5,"selected_index":1,"selected_window":102,"selection_preserved":true,"hit_targets_valid":true}},"message":"keyboard navigation keeps selection and hit targets contained"}
 {"key":{"key":"Enter"}}
-{"expect":{"launcher":{"focused_window":103,"focus_emitted_selected":true}},"message":"confirming focuses the navigated window"}
+{"expect":{"launcher":{"focused_window":102,"focus_emitted_selected":true}},"message":"confirming focuses the navigated window"}

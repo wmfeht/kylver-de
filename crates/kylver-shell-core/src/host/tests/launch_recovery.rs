@@ -155,6 +155,7 @@ fn host_reports_app_command_and_missing_file_outcomes_without_stale_overwrite() 
             program: "kylver-definitely-missing-binary-435".to_owned(),
             args: Vec::new(),
             terminal: false,
+            desktop_id: Some("missing".to_owned()),
         },
         0,
     );
@@ -165,6 +166,7 @@ fn host_reports_app_command_and_missing_file_outcomes_without_stale_overwrite() 
             program: "true".to_owned(),
             args: Vec::new(),
             terminal: false,
+            desktop_id: Some("true".to_owned()),
         },
         1,
     );
@@ -236,6 +238,7 @@ fn host_reports_terminal_app_and_command_outcomes_via_injected_spawner() {
             program: "btop".to_owned(),
             args: Vec::new(),
             terminal: true,
+            desktop_id: Some("btop".to_owned()),
         },
         0,
     );
@@ -247,6 +250,7 @@ fn host_reports_terminal_app_and_command_outcomes_via_injected_spawner() {
             program: "btop".to_owned(),
             args: Vec::new(),
             terminal: true,
+            desktop_id: Some("btop".to_owned()),
         },
         1,
     );

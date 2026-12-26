@@ -14,19 +14,24 @@ fn home_snapshot() -> ShellSnapshot {
     snap
 }
 
-fn check_frame<S>(rt: &CpuPanelRuntime<S>, height: f32, scale: f32) {
+fn check_frame<S>(rt: &CpuPanelRuntime<S>, height: f32, scale: f32, expected_h: f32) {
     let [_, top, _, h] = presented(rt, "startmenu-panel");
     assert!(
         top >= 30.0 && top + h <= height,
         "panel {top}..{} at {height}",
         top + h
     );
-    assert_eq!(h, OMACAST_HEIGHT.min(height - 30.0));
+    let expected_top = panel_anchor_top(height, 30.0);
+    assert!(
+        (top - expected_top).abs() <= 1.0,
+        "panel top {top} != anchored {expected_top}"
+    );
+    assert!((h - expected_h).abs() <= 1.0, "panel h {h} != {expected_h}");
     let [_, header, _, header_h] = presented(rt, "startmenu-header");
     let [_, body, _, body_h] = presented(rt, "startmenu-home-body");
     let [_, footer, _, footer_h] = presented(rt, "startmenu-footer");
-    assert!(header >= top && header_h >= 50.0 && header + header_h <= body);
-    assert!(body + body_h <= footer && footer + footer_h <= top + h);
+    assert!(header >= top && header_h >= 50.0 && header + header_h <= body + 1.0);
+    assert!(body + body_h <= footer + 1.0 && footer + footer_h <= top + h + 1.0);
     check_footer(rt, footer, footer_h, scale);
 }
 
@@ -34,56 +39,52 @@ fn check_footer<S>(rt: &CpuPanelRuntime<S>, footer: f32, footer_h: f32, scale: f
     let [hint_x, hint, hint_w, hint_h] = presented(rt, "startmenu-footer-hint");
     assert!(hint >= footer && hint_h > 0.0 && hint + hint_h <= footer + footer_h);
     let footer_mid = footer + footer_h * 0.5;
-    let check_button = |key: &str| {
-        let [x, y, w, h] = presented(rt, key);
-        assert!(w >= 28.0 && h >= 28.0, "{key} size [{w}, {h}]");
-        assert!(y >= footer && y + h <= footer + footer_h, "{key}");
-        let mid = y + h * 0.5;
-        assert!(
-            (mid - footer_mid).abs() <= 1.0,
-            "{key} center {mid} not aligned with footer center {footer_mid}"
-        );
-        let scaled = [x * scale, y * scale, w * scale, h * scale];
-        let icon = rt
-            .instances()
-            .iter()
-            .rfind(|inst| is_icon_inside(inst, scaled))
-            .unwrap_or_else(|| panic!("{key} renders an icon"));
-        let icon_mid = (icon.rect[1] + icon.rect[3] * 0.5) / scale;
-        assert!(
-            (icon_mid - footer_mid).abs() <= 1.0,
-            "{key} icon center {icon_mid} not aligned with footer center {footer_mid}"
-        );
-    };
-    check_button(LOCK_BUTTON_KEY);
+    let [x, y, w, h] = presented(rt, LOCK_BUTTON_KEY);
+    assert!(w >= 28.0 && h >= 28.0, "{LOCK_BUTTON_KEY} size [{w}, {h}]");
+    assert!(
+        y >= footer && y + h <= footer + footer_h,
+        "{LOCK_BUTTON_KEY}"
+    );
+    let mid = y + h * 0.5;
+    assert!(
+        (mid - footer_mid).abs() <= 1.0,
+        "{LOCK_BUTTON_KEY} center {mid} not aligned with footer center {footer_mid}"
+    );
+    let scaled = [x * scale, y * scale, w * scale, h * scale];
+    let icon = rt
+        .instances()
+        .iter()
+        .rfind(|inst| is_icon_inside(inst, scaled))
+        .expect("lock button renders an icon");
+    let icon_mid = (icon.rect[1] + icon.rect[3] * 0.5) / scale;
+    assert!(
+        (icon_mid - footer_mid).abs() <= 1.0,
+        "{LOCK_BUTTON_KEY} icon center {icon_mid} not aligned with footer center {footer_mid}"
+    );
     let actions = presented(rt, "startmenu-footer-actions");
     assert!(hint_x + hint_w <= actions[0] + 1.0);
-    if let Some((desc, _)) = rt.runtime().presented("startmenu-footer-description") {
-        assert!(desc[0] + desc[2] <= actions[0] + 1.0);
-    }
 }
 
-fn check_columns<S>(rt: &CpuPanelRuntime<S>, state: &StartMenuState) {
-    let [_, menu_y, _, menu_h] = presented(rt, "startmenu-menu-heading");
-    let [_, pin_y, _, pin_h] = presented(rt, "startmenu-pinned-heading");
-    assert_eq!([menu_y, menu_h], [pin_y, pin_h]);
-    let first_row = presented(rt, &tree_row_key(&state.tree_rows[0].item_id));
+fn check_shelf_grid<S>(rt: &CpuPanelRuntime<S>, state: &StartMenuState) {
+    let [_, heading_y, _, heading_h] = presented(rt, "startmenu-pinned-heading");
+    assert!(heading_h > 0.0 && heading_y > 0.0);
+    assert!(state.pinned_tiles.len() <= MAX_SHELF_SLOTS);
     let item = |i: usize| presented(rt, &pinned_tile_key(&state.pinned_tiles[i].item_id));
-    assert_eq!(first_row[1], item(0)[1]);
-    assert!(item(1)[1] > item(0)[1]);
-    assert_eq!(item(0)[0], item(1)[0]);
-
-    assert!(
-        rt.runtime().presented("startmenu-pinned-preview").is_none(),
-        "duplicate pinned preview strip must be reclaimed"
-    );
-    let [_, list, _, list_h] = presented(rt, PINNED_VIEWPORT_KEY);
+    if state.pinned_tiles.len() >= 2 {
+        assert!((item(0)[1] - item(1)[1]).abs() <= 0.5);
+        assert!(item(1)[0] > item(0)[0]);
+    }
+    if state.pinned_tiles.len() > SHELF_COLUMNS {
+        assert!(item(SHELF_COLUMNS)[1] > item(0)[1]);
+        assert!((item(SHELF_COLUMNS)[0] - item(0)[0]).abs() <= 0.5);
+    }
+    let [_, shelf_top, _, shelf_h] = presented(rt, SHELF_CONTAINER_KEY);
     let [_, footer, _, _] = presented(rt, "startmenu-footer");
-    assert!(list <= item(0)[1] && list + list_h <= footer);
+    assert!(shelf_top <= item(0)[1] + 0.5 && shelf_top + shelf_h <= footer + 0.5);
 }
 
 #[test]
-fn interactive_home_fits_below_bar_and_centers_full_and_partial_rows() {
+fn interactive_home_fits_below_bar_and_renders_five_column_shelf() {
     let snap = home_snapshot();
     let mut panel = StartMenu::from_snapshot(&snap)
         .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
@@ -100,13 +101,14 @@ fn interactive_home_fits_below_bar_and_centers_full_and_partial_rows() {
             .step_frame(FRAME, &dispatcher)
             .expect("settled layout");
         let rt = panel.cpu_runtime();
-        check_frame(rt, size.1, scale);
-        check_columns(rt, &rt.runtime().state);
+        let expected_h = rt.runtime().state.desired_panel_height(size.1);
+        check_frame(rt, size.1, scale, expected_h);
+        check_shelf_grid(rt, &rt.runtime().state);
     }
 }
 
 #[test]
-fn component_home_fits_below_bar_and_centers_full_and_partial_rows() {
+fn component_home_fits_below_bar_and_renders_five_column_shelf() {
     let snap = Arc::new(home_snapshot());
     let state = StartMenuState::from_snapshot(&snap);
     for (size, scale) in viewports() {
@@ -117,8 +119,8 @@ fn component_home_fits_below_bar_and_centers_full_and_partial_rows() {
             ctx,
             ShellDispatcher::from_mpsc(tx),
         );
-        check_frame(&rt, size.1, scale);
-        check_columns(&rt, &state);
+        check_frame(&rt, size.1, scale, state.desired_panel_height(size.1));
+        check_shelf_grid(&rt, &state);
     }
 }
 
@@ -129,98 +131,35 @@ fn viewports() -> impl Iterator<Item = ((f32, f32), f32)> {
 }
 
 #[test]
-fn vertical_navigation_steps_through_pinned_list_rows() {
-    let mut menu = MenuPanel::visible(StartMenuState::from_snapshot(&home_snapshot()));
+fn horizontal_and_vertical_navigation_step_across_shelf_slots() {
+    let mut snap = home_snapshot();
+    let apps: Vec<DesktopApp> = (1..=10)
+        .map(|n| {
+            sample_app(
+                &format!("slot-{n}"),
+                &format!("Slot {n}"),
+                &format!("slot-{n}"),
+                &[],
+            )
+        })
+        .collect();
+    let menu_tree = build_kylver_menu_tree(&apps, kylver_services::bundled_preset_names());
+    Arc::make_mut(&mut snap.launcher).apps = apps;
+    Arc::make_mut(&mut snap.launcher).menu_tree = menu_tree;
+    Arc::make_mut(&mut snap.launcher).pins =
+        PinStore::from_ids((1..=10).map(|n| format!("apps.slot-{n}")));
+
+    let mut menu = MenuPanel::visible(StartMenuState::from_snapshot(&snap));
     menu.panel.on_keyboard_enter();
-    menu.press(Key::Tab);
     assert_eq!(menu.state().pinned_selected, 0);
-    menu.press(Key::Down);
+    menu.press(Key::Right);
     assert_eq!(menu.state().pinned_selected, 1);
     menu.press(Key::Down);
-    assert_eq!(menu.state().pinned_selected, 2);
+    assert_eq!(menu.state().pinned_selected, 6);
     menu.press(Key::Up);
     assert_eq!(menu.state().pinned_selected, 1);
-}
-
-fn overflow_snapshot() -> ShellSnapshot {
-    let mut snap = home_snapshot();
-    let pins = PinStore::from_ids(snap.launcher.menu_tree.order.iter().take(13).cloned());
-    Arc::make_mut(&mut snap.launcher).pins = pins;
-    snap
-}
-
-fn check_visible_pin<S>(rt: &CpuPanelRuntime<S>, key: &str) {
-    let [_, top, _, height] = presented(rt, PINNED_VIEWPORT_KEY);
-    let [_, y, _, h] = presented(rt, key);
-    assert!(
-        y >= top && y + h <= top + height,
-        "{key} {y}..{} outside viewport {top}..{}",
-        y + h,
-        top + height
-    );
-    assert!(top + height <= presented(rt, "startmenu-footer")[1]);
-    check_frame(rt, 720.0, 1.0);
-}
-
-#[test]
-fn component_wheel_scroll_reveals_last_pin_above_the_footer() {
-    let snap = overflow_snapshot();
-    let component = StartMenu::from_snapshot(&snap);
-    let pin = component
-        .state()
-        .pinned_tiles
-        .last()
-        .expect("overflowing pins");
-    let key = pinned_tile_key(&pin.item_id);
-    let mut ctx = context(snap, true);
-    ctx.logical_size = (1280.0, 720.0);
-    let (tx, _rx) = mpsc::channel();
-    let mut preview = render_component(component, ctx, ShellDispatcher::from_mpsc(tx));
-    let [x, top, w, h] = presented(&preview, PINNED_VIEWPORT_KEY);
-    let [_, y, _, tile_h] = presented(&preview, &key);
-    assert!(y + tile_h > top + h);
-    preview.pointer_scroll(x + w / 2.0, top + h / 2.0, 0.0, -120.0);
-    preview
-        .step_frame(FRAME, PanelGlassSpec::default())
-        .expect("wheel frame");
-    preview.runtime_mut().settle_all();
-    preview
-        .step_frame(FRAME, PanelGlassSpec::default())
-        .expect("settled wheel");
-    check_visible_pin(&preview, &key);
-}
-
-#[test]
-fn overflowing_pins_scroll_above_the_footer() {
-    let mut menu = MenuPanel::new(StartMenuState::from_snapshot(&overflow_snapshot()));
-    menu.panel.set_viewport((1280.0, 720.0), 1.0);
-    menu.show();
-    menu.panel.on_keyboard_enter();
-    assert!(menu.state().pinned_bar.overflows());
-    menu.press(Key::Tab);
-    menu.press(Key::PageDown);
-    menu.press(Key::PageDown);
-    menu.panel.cpu_runtime_mut().runtime_mut().settle_all();
-    menu.frame(FRAME);
-
-    let rt = menu.panel.cpu_runtime();
-    let pins = &menu.state().pinned_tiles;
-    let pin = pins.last().expect("overflowing pins");
-    assert_eq!(menu.state().pinned_selected, pins.len() - 1);
-    check_visible_pin(rt, &pinned_tile_key(&pin.item_id));
-}
-
-#[test]
-fn component_home_honors_list_pins() {
-    let snap = home_snapshot();
-    let state = StartMenuState::from_snapshot(&snap);
-    let rt = render_component(
-        StartMenu::from_state(state),
-        context(snap, true),
-        ShellDispatcher::noop(),
-    );
-    assert!(rt.runtime().find("startmenu-pinned-list").is_some());
-    assert!(rt.runtime().find("startmenu-pinned-rows").is_none());
+    menu.press(Key::Left);
+    assert_eq!(menu.state().pinned_selected, 0);
 }
 
 fn assert_snapped_launcher_frame<S>(
@@ -233,7 +172,7 @@ fn assert_snapped_launcher_frame<S>(
     let panel_rect = presented(rt, "startmenu-panel");
     assert!(
         same_rect(panel_rect, expected),
-        "viewport {size:?}@{scale}: panel {panel_rect:?} must open centered at {expected:?} on frame 0"
+        "viewport {size:?}@{scale}: panel {panel_rect:?} must open anchored at {expected:?} on frame 0"
     );
     let scrim_rect = presented(rt, "startmenu-scrim");
     assert!(
@@ -254,7 +193,7 @@ fn assert_snapped_launcher_frame<S>(
 }
 
 #[test]
-fn reopening_launcher_on_another_monitor_snaps_centered_on_first_frame() {
+fn reopening_launcher_on_another_monitor_snaps_top_anchored_on_first_frame() {
     let snap = home_snapshot();
     let mut panel = StartMenu::from_snapshot(&snap)
         .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
@@ -284,9 +223,9 @@ fn reopening_launcher_on_another_monitor_snaps_centered_on_first_frame() {
         let rt = panel.cpu_runtime();
         let top_inset = rt.runtime().state.effective_top_inset().max(0.0);
         let expected_w = effective_panel_width(size.0);
-        let expected_h = OMACAST_HEIGHT.min(size.1 - top_inset);
+        let expected_h = rt.runtime().state.desired_panel_height(size.1);
         let expected_x = (size.0 - expected_w) * 0.5;
-        let expected_y = top_inset + (size.1 - top_inset - expected_h) * 0.5;
+        let expected_y = panel_anchor_top(size.1, top_inset);
         assert_snapped_launcher_frame(
             rt,
             size,

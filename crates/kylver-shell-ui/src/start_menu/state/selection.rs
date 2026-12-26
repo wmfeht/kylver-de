@@ -141,10 +141,9 @@ pub(super) fn missing_selection_announcement(label: &str) -> String {
 
 impl StartMenuState {
     fn underlying_pane(&self) -> Pane {
-        match (&self.mode, self.home_focus) {
-            (ViewMode::Browse { .. }, _) => Pane::Browse,
-            (ViewMode::Home, HomeFocus::Menu) => Pane::Menu,
-            (ViewMode::Home, HomeFocus::Pinned) => Pane::Pinned,
+        match &self.mode {
+            ViewMode::Browse { .. } => Pane::Browse,
+            ViewMode::Home => Pane::Pinned,
         }
     }
 
@@ -449,11 +448,14 @@ impl StartMenuState {
                 "{} pane. Tab and Shift+Tab step through items",
                 self.header_title()
             ),
-            Pane::Menu if !self.pinned_tiles.is_empty() => {
-                "Browse menu pane. Tab switches to Pinned".to_owned()
+            Pane::Pinned if self.pinned_tiles.is_empty() => {
+                "Pinned shelf empty. Type to search or use All apps to browse".to_owned()
+            }
+            Pane::Pinned => {
+                "Pinned shelf. Arrow keys navigate, Alt+Arrows move, Ctrl+1 through Ctrl+0 launch"
+                    .to_owned()
             }
             Pane::Menu => "Browse menu pane. Arrow keys navigate items".to_owned(),
-            Pane::Pinned => "Pinned pane. Tab switches to Browse menu".to_owned(),
         }
     }
 
@@ -463,9 +465,7 @@ impl StartMenuState {
             let selected = self.selection(pane);
             *selected = (*selected).min(last);
         }
-        if self.pinned_tiles.is_empty() {
-            self.home_focus = HomeFocus::Menu;
-        }
+        self.home_focus = HomeFocus::Pinned;
     }
 
     fn focus_home_pane(&mut self, prev_pane: Pane, pane: Pane) {
@@ -738,7 +738,7 @@ struct SelectionStep {
 pub(super) const fn viewport_key_for_pane(pane: Pane) -> &'static str {
     match pane {
         Pane::Menu => MENU_VIEWPORT_KEY,
-        Pane::Pinned => PINNED_VIEWPORT_KEY,
+        Pane::Pinned => super::SHELF_CONTAINER_KEY,
         Pane::Browse | Pane::Search => LIST_VIEWPORT_KEY,
     }
 }

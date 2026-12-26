@@ -555,6 +555,9 @@ pub struct DisplayRow {
     pub score: i64,
     /// Logical display section.
     pub section: RowSection,
+    pub match_ranges: Vec<(usize, usize)>,
+    pub detail_match_ranges: Vec<(usize, usize)>,
+    pub last_launched: Option<u64>,
 }
 
 impl DisplayRow {

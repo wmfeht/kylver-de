@@ -200,7 +200,7 @@ fn assert_shortcut_slot(
     available: &[&kylver_settings::PinnedItemSummary],
     slot: usize,
 ) {
-    let digit = char::from(b'0' + slot as u8);
+    let digit = kylver_services::pin_slot_digit(slot as u8).expect("valid slot");
     let actions = capture_launcher_shortcut(paths, digit);
     let Some(item) = available.get(slot - 1) else {
         assert!(
@@ -209,7 +209,7 @@ fn assert_shortcut_slot(
         );
         return;
     };
-    let expected_badge = format!("Ctrl+{slot}");
+    let expected_badge = kylver_services::pin_slot_shortcut(slot as u8).expect("valid shortcut");
     assert_eq!(
         row_ctrl_badge(rt, &item.id).as_deref(),
         Some(expected_badge.as_str()),
@@ -223,6 +223,7 @@ fn assert_shortcut_slot(
                 program: program_for_id(&item.id),
                 args: Vec::new(),
                 terminal: false,
+                desktop_id: item.id.strip_prefix("apps.").map(str::to_owned),
             },
             ShellAction::HideLauncher,
         ],
@@ -247,14 +248,14 @@ fn assert_badges_match_captured_actions(rt: &mut SettingsPanel, paths: &ServiceP
     for item in &items {
         assert_row_metadata(rt, item);
     }
-    for slot in 1..=9usize {
+    for slot in 1..=10usize {
         assert_shortcut_slot(rt, paths, &available, slot);
     }
-    for item in available.iter().skip(9) {
+    for item in available.iter().skip(10) {
         assert_eq!(
             row_ctrl_badge(rt, &item.id),
             None,
-            "beyond slot 9 item {} must omit badge",
+            "beyond slot 10 item {} must omit Ctrl badge",
             item.id
         );
     }
@@ -320,7 +321,10 @@ fn settings_badges_match_captured_launcher_shortcuts_across_filter_reorder_reloa
         Some("Ctrl+2")
     );
     set_search(&mut rt, "app-10");
-    assert_eq!(row_ctrl_badge(&rt, "apps.app-10"), None);
+    assert_eq!(
+        row_ctrl_badge(&rt, "apps.app-10").as_deref(),
+        Some("Ctrl+0")
+    );
     set_search(&mut rt, "unavailable");
     assert!(
         row_texts(&rt, "apps.missing-tool")
@@ -333,9 +337,9 @@ fn settings_badges_match_captured_launcher_shortcuts_across_filter_reorder_reloa
     click_settings_key(&mut rt, &pin_move_down_key("apps.app-9"));
     assert_eq!(
         rt.inspect_state(|s| s.status_banner.clone()),
-        Some("Moved App 9 to slot 11 of 11".to_owned())
+        Some("Moved App 9 to slot 11 of 11 (Ctrl+0)".to_owned())
     );
-    assert_eq!(row_ctrl_badge(&rt, "apps.app-9"), None);
+    assert_eq!(row_ctrl_badge(&rt, "apps.app-9").as_deref(), Some("Ctrl+0"));
     assert_eq!(
         row_ctrl_badge(&rt, "apps.app-10").as_deref(),
         Some("Ctrl+9")
@@ -610,22 +614,20 @@ fn assert_unpin_undo_roundtrip(
         1.0,
         true,
     ));
+    launcher.panel.cpu_runtime_mut().update_state(|s, _| {
+        s.pinned_selected = 0;
+        true
+    });
     let _ = launcher.panel.step_frame(0.016, &launcher.dispatcher);
     send_launcher_key(
         &mut launcher.panel,
-        Key::Tab,
+        Key::Right,
         Mods::default(),
         &launcher.dispatcher,
     );
     send_launcher_key(
         &mut launcher.panel,
-        Key::Down,
-        Mods::default(),
-        &launcher.dispatcher,
-    );
-    send_launcher_key(
-        &mut launcher.panel,
-        Key::Down,
+        Key::Right,
         Mods::default(),
         &launcher.dispatcher,
     );
@@ -715,6 +717,7 @@ fn launcher_pin_unpin_and_undo_persist_order_labels_and_folders_across_restart()
                 program: "btop".to_owned(),
                 args: Vec::new(),
                 terminal: false,
+                desktop_id: Some("btop".to_owned()),
             },
             ShellAction::HideLauncher,
         ]

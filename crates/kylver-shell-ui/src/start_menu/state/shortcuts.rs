@@ -4,6 +4,7 @@
 
 use kylver_luau::builtin_keybind_by_id;
 use kylver_protocol::ipc::KeybindSummary;
+pub use kylver_services::launcher::digit_to_pin_index;
 use kylver_services::launcher::{LauncherActionKind, MenuKind};
 use kylver_shell_core::ShellAction;
 use rune::{Key, KeyEvent, PhysicalKeyCode, Tx};
@@ -93,7 +94,12 @@ impl StartMenuState {
                 return self.query.anchor == self.query.focus && self.try_copy_calculator_row(tx);
             }
             Some('n' | 'j') => self.step_selection(1, Some(tx)),
-            Some('p' | 'k') => self.step_selection(-1, Some(tx)),
+            Some('k') => self.step_selection(-1, Some(tx)),
+            Some('p') => {
+                if !tx.key_repeat() {
+                    self.toggle_pin_selected(Some(tx));
+                }
+            }
             Some('u') => self.clear_query(Some(tx)),
             Some('w') => self.delete_query_word(Some(tx)),
             Some('r' | ',') if tx.key_repeat() => {}
@@ -215,6 +221,7 @@ fn ctrl_shortcut_fallback(tx: &Tx) -> Option<char> {
     let physical = tx.physical_key();
     [
         ('c', PhysicalKeyCode::KeyC),
+        ('p', PhysicalKeyCode::KeyP),
         ('z', PhysicalKeyCode::KeyZ),
         (',', PhysicalKeyCode::Comma),
     ]
@@ -222,16 +229,7 @@ fn ctrl_shortcut_fallback(tx: &Tx) -> Option<char> {
     .find_map(|(ch, code)| (key_base == Some(ch) || physical == Some(code)).then_some(ch))
 }
 
-/// Maps `Ctrl+1`..`Ctrl+9` characters to pinned tile indices `0..=8`.
-#[must_use]
-pub const fn digit_to_pin_index(ch: char) -> Option<usize> {
-    match ch {
-        '1'..='9' => Some((ch as u8 - b'1') as usize),
-        _ => None,
-    }
-}
-
-/// Maps physical top-row digit keys `Digit1`..`Digit9` to pinned tile indices `0..=8`.
+/// Maps physical top-row digit keys `Digit1`..`Digit9` and `Digit0` to pinned tile indices `0..=9`.
 #[must_use]
 pub const fn physical_digit_to_pin_index(code: PhysicalKeyCode) -> Option<usize> {
     match code {
@@ -244,6 +242,7 @@ pub const fn physical_digit_to_pin_index(code: PhysicalKeyCode) -> Option<usize>
         PhysicalKeyCode::Digit7 => Some(6),
         PhysicalKeyCode::Digit8 => Some(7),
         PhysicalKeyCode::Digit9 => Some(8),
+        PhysicalKeyCode::Digit0 => Some(9),
         _ => None,
     }
 }

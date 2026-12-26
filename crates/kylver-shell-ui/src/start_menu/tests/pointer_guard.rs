@@ -19,7 +19,7 @@ fn scrollable_launcher() -> LauncherSnapshot {
     apps.extend(extra_apps());
     let menu_tree = build_kylver_menu_tree(&apps, kylver_services::bundled_preset_names());
     let mut pin_ids = vec!["apps.foot".to_owned(), "apps.firefox".to_owned()];
-    pin_ids.extend((0..14).map(|i| format!("apps.app-{i:02}")));
+    pin_ids.extend((0..8).map(|i| format!("apps.app-{i:02}")));
     let pins = PinStore::from_ids(pin_ids);
     let recent_files = (0..14)
         .map(|i| RecentFile {
@@ -42,12 +42,11 @@ fn scrollable_launcher() -> LauncherSnapshot {
 }
 
 fn menu_at_scale(scale: f32) -> MenuPanel {
-    let mut state = StartMenuState::new(
+    let state = StartMenuState::new(
         KylverLook::default(),
         scrollable_launcher(),
         default_test_config(),
     );
-    state.recent_expanded = true;
     let mut menu = MenuPanel::new(state);
     menu.panel.set_viewport((1280.0, 720.0), scale);
     menu.show();
@@ -62,6 +61,7 @@ fn launch_action(program: &str, args: &[&str], terminal: bool) -> Vec<ShellActio
             program: program.to_owned(),
             args: args.iter().map(|s| (*s).to_owned()).collect(),
             terminal,
+            desktop_id: Some(program.to_owned()),
         },
         ShellAction::HideLauncher,
     ]
@@ -69,7 +69,11 @@ fn launch_action(program: &str, args: &[&str], terminal: bool) -> Vec<ShellActio
 
 fn action_for_kind(kind: &LauncherActionKind) -> Vec<ShellAction> {
     match kind {
-        LauncherActionKind::LaunchApp { exec, terminal, .. } => {
+        LauncherActionKind::LaunchApp {
+            app_id,
+            exec,
+            terminal,
+        } => {
             let mut argv = kylver_services::launcher::actions::parse_exec_argv(exec).into_iter();
             let program = argv.next().expect("non-empty exec");
             vec![
@@ -77,6 +81,7 @@ fn action_for_kind(kind: &LauncherActionKind) -> Vec<ShellAction> {
                     program,
                     args: argv.collect(),
                     terminal: *terminal,
+                    desktop_id: (!app_id.trim().is_empty()).then(|| app_id.clone()),
                 },
                 ShellAction::HideLauncher,
             ]
@@ -102,8 +107,6 @@ fn action_for_kind(kind: &LauncherActionKind) -> Vec<ShellAction> {
 
 #[derive(Clone, Copy, Debug)]
 enum PaneCase {
-    HomeMenu,
-    HomePinned,
     Browse,
     Search,
 }
@@ -111,32 +114,6 @@ enum PaneCase {
 impl PaneCase {
     fn open(self, menu: &mut MenuPanel) -> (String, String, Vec<ShellAction>, Vec<ShellAction>) {
         match self {
-            Self::HomeMenu => {
-                menu.update(|state| state.enter_menu_folder("apps", "apps", None));
-                menu.frame(FRAME);
-                let first = &menu.state().tree_rows[0];
-                let second = &menu.state().tree_rows[1];
-                let third = &menu.state().tree_rows[2];
-                (
-                    tree_row_key(&first.item_id),
-                    tree_row_key(&third.item_id),
-                    action_for_kind(&first.action_kind),
-                    action_for_kind(&second.action_kind),
-                )
-            }
-            Self::HomePinned => {
-                menu.press(Key::Tab);
-                assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
-                let first = &menu.state().pinned_tiles[0];
-                let second = &menu.state().pinned_tiles[1];
-                let third = &menu.state().pinned_tiles[2];
-                (
-                    pinned_tile_key(&first.item_id),
-                    pinned_tile_key(&third.item_id),
-                    action_for_kind(&first.action_kind),
-                    action_for_kind(&second.action_kind),
-                )
-            }
             Self::Browse => {
                 let _ = menu.command("show", "apps");
                 menu.frame(FRAME);
@@ -150,7 +127,7 @@ impl PaneCase {
                 )
             }
             Self::Search => {
-                menu.type_text("app");
+                menu.type_text("demo app");
                 menu.frame(FRAME);
                 let first = &menu.state().search_rows[0].row;
                 let second = &menu.state().search_rows[1].row;
@@ -165,23 +142,11 @@ impl PaneCase {
     }
 
     fn scrollbar(self, state: &StartMenuState) -> &kylver_kit::scrollbar::ScrollBar {
-        match self {
-            Self::HomeMenu => &state.menu_bar,
-            Self::HomePinned => &state.pinned_bar,
-            Self::Browse | Self::Search => &state.list_bar,
-        }
+        &state.list_bar
     }
 
     fn selected_index(self, state: &StartMenuState) -> usize {
         match self {
-            Self::HomeMenu => {
-                assert_eq!(state.home_focus, HomeFocus::Menu);
-                state.tree_selected
-            }
-            Self::HomePinned => {
-                assert_eq!(state.home_focus, HomeFocus::Pinned);
-                state.pinned_selected
-            }
             Self::Browse => state.browse_selected,
             Self::Search => state.search_selected,
         }
@@ -189,12 +154,6 @@ impl PaneCase {
 
     fn assert_single_selected(self, state: &StartMenuState, expected_idx: usize) {
         let count = match self {
-            Self::HomeMenu => (0..state.tree_rows.len())
-                .filter(|&i| state.is_tree_row_selected(i))
-                .count(),
-            Self::HomePinned => (0..state.pinned_tiles.len())
-                .filter(|&i| state.is_pinned_tile_selected(i))
-                .count(),
             Self::Browse => (0..state.browse_rows.len())
                 .filter(|&i| state.is_browse_row_selected(i))
                 .count(),
@@ -223,12 +182,7 @@ fn prepare_jittered_pane(
     let mut menu = menu_at_scale(scale);
     let (row0_key, target_key, first_action, second_action) = pane.open(&mut menu);
     let row0 = menu.center(&row0_key);
-    // Scroll far enough that a row past index 1 (or the next row in a grid) lands under row0.
-    let target_y = if matches!(pane, PaneCase::HomePinned) {
-        row0.1 + 136.0
-    } else {
-        menu.center(&target_key).1
-    };
+    let target_y = menu.center(&target_key).1;
     let post_scroll_delta = row0.1 - target_y;
     menu.panel.on_pointer_move(row0.0, row0.1);
     menu.frame(FRAME);
@@ -237,14 +191,12 @@ fn prepare_jittered_pane(
     menu.press(Key::Down);
     pane.assert_single_selected(menu.state(), 1);
 
-    // Stationary event, 1 logical px jitter, and wl_fixed_t rounding overshoot.
     for x in [row0.0, row0.0 + 1.0, row0.0 + 1.0 + (1.0 / 256.0)] {
         menu.panel.on_pointer_move(x, row0.1);
         menu.frame(FRAME);
         pane.assert_single_selected(menu.state(), 1);
     }
 
-    // Scroll content well past row 1 under the resting pointer, then emit stationary and 1px jitter.
     assert!(
         pane.scrollbar(menu.state()).overflows(),
         "{pane:?} @ {scale}x must overflow so scroll test is meaningful"
@@ -270,7 +222,6 @@ fn verify_pane_at_scale(pane: PaneCase, scale: f32) {
     assert_eq!(menu.actions(), second_action, "{pane:?} @ {scale}x Enter");
 
     let (mut menu, row0, _, _) = prepare_jittered_pane(pane, scale);
-    // Confirm the scrolled resting coordinate hovers past row 1 so the guard check isn't vacuous.
     menu.panel.on_pointer_move(row0.0 + 12.0, row0.1);
     menu.frame(FRAME);
     assert!(
@@ -280,7 +231,6 @@ fn verify_pane_at_scale(pane: PaneCase, scale: f32) {
 
     let (mut menu, row0, first_action, _) = prepare_jittered_pane(pane, scale);
     settle_scroll(&mut menu, row0, SCROLL_BACK_DELTA);
-    // Deliberate movement switches back to pointer selection.
     menu.panel.on_pointer_move(row0.0 + 12.0, row0.1);
     menu.frame(FRAME);
     pane.assert_single_selected(menu.state(), 0);
@@ -298,46 +248,44 @@ fn verify_pane_at_scale(pane: PaneCase, scale: f32) {
 }
 
 #[test]
-fn all_panes_keep_keyboard_target_across_scales() {
+fn scrollable_panes_keep_keyboard_target_across_scales() {
     for scale in [1.0, 1.25, 1.5, 1.75] {
-        for pane in [
-            PaneCase::HomeMenu,
-            PaneCase::HomePinned,
-            PaneCase::Browse,
-            PaneCase::Search,
-        ] {
+        for pane in [PaneCase::Browse, PaneCase::Search] {
             verify_pane_at_scale(pane, scale);
         }
     }
 }
 
 #[test]
-fn tab_switch_ignores_jitter_over_previous_home_pane() {
-    let mut menu = menu_at_scale(1.5);
-    let menu_row0 = menu.center(&tree_row_key(&menu.state().tree_rows[0].item_id));
-    menu.panel.on_pointer_move(menu_row0.0, menu_row0.1);
-    menu.frame(FRAME);
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
+fn shelf_tiles_ignore_jitter_after_keyboard_navigation() {
+    for scale in [1.0, 1.25, 1.5, 1.75] {
+        let mut menu = menu_at_scale(scale);
+        let tile0 = menu.center(&pinned_tile_key("apps.foot"));
+        menu.panel.on_pointer_move(tile0.0, tile0.1);
+        menu.frame(FRAME);
+        assert_eq!(menu.state().pinned_selected, 0);
 
-    menu.press(Key::Tab);
-    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+        menu.press(Key::Right);
+        assert_eq!(menu.state().pinned_selected, 1);
 
-    menu.panel.on_pointer_move(menu_row0.0 + 1.0, menu_row0.1);
-    menu.frame(FRAME);
-    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+        for x in [tile0.0, tile0.0 + 1.0, tile0.0 + 1.0 + (1.0 / 256.0)] {
+            menu.panel.on_pointer_move(x, tile0.1);
+            menu.frame(FRAME);
+            assert_eq!(menu.state().pinned_selected, 1, "scale={scale} x={x}");
+        }
 
-    menu.press(Key::Enter);
-    assert_eq!(
-        menu.actions(),
-        launch_action("foot", &["--title", "Shell"], false)
-    );
+        menu.press(Key::Enter);
+        assert_eq!(
+            menu.actions(),
+            launch_action("firefox", &["--new-window"], false)
+        );
+    }
 }
 
 #[test]
 fn unanchored_first_pointer_move_after_keyboard_nav_keeps_selection() {
     let mut menu = menu_at_scale(1.25);
-    menu.press(Key::Tab);
-    menu.press(Key::Down);
+    menu.press(Key::Right);
     assert_eq!(menu.state().pinned_selected, 1);
 
     let pin0 = menu.center(&pinned_tile_key("apps.foot"));
@@ -349,71 +297,6 @@ fn unanchored_first_pointer_move_after_keyboard_nav_keeps_selection() {
     assert_eq!(
         menu.actions(),
         launch_action("firefox", &["--new-window"], false)
-    );
-}
-
-fn non_zero_home_rest_pos(menu: &MenuPanel) -> (usize, (f32, f32)) {
-    let mut probe = menu_at_scale(1.5);
-    probe.type_text("app");
-    probe.frame(FRAME);
-    for idx in 1..menu.state().tree_rows.len() {
-        let pos = menu.center(&tree_row_key(&menu.state().tree_rows[idx].item_id));
-        probe.panel.on_pointer_move(pos.0, pos.1);
-        probe.frame(FRAME);
-        if probe.state().search_selected > 0 {
-            return (idx, pos);
-        }
-    }
-    panic!("home fixture must have a non-zero row overlapping a non-zero search row");
-}
-
-#[test]
-fn typing_and_clearing_query_protect_selection_from_resting_jitter() {
-    let mut menu = menu_at_scale(1.5);
-    let (rest_idx, rest_pos) = non_zero_home_rest_pos(&menu);
-    menu.panel.on_pointer_move(rest_pos.0, rest_pos.1);
-    menu.frame(FRAME);
-    assert_eq!(menu.state().tree_selected, rest_idx);
-
-    menu.type_text("app");
-    menu.frame(FRAME);
-    for x in [rest_pos.0, rest_pos.0 + 1.0] {
-        menu.panel.on_pointer_move(x, rest_pos.1);
-        menu.frame(FRAME);
-        PaneCase::Search.assert_single_selected(menu.state(), 0);
-    }
-    menu.panel.on_pointer_move(rest_pos.0 + 12.0, rest_pos.1);
-    menu.frame(FRAME);
-    assert!(
-        menu.state().search_selected > 0,
-        "resting coordinate must overlap a non-zero Search row"
-    );
-
-    let mut menu = menu_at_scale(1.5);
-    let (_, rest_pos) = non_zero_home_rest_pos(&menu);
-    menu.type_text("app");
-    menu.frame(FRAME);
-    menu.panel.on_pointer_move(rest_pos.0, rest_pos.1);
-    menu.frame(FRAME);
-    assert!(
-        menu.state().search_selected > 0,
-        "pointer must hover a non-zero Search row before clearing query"
-    );
-
-    menu.press(Key::Escape);
-    menu.frame(FRAME);
-    assert!(!menu.state().is_searching());
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
-    for x in [rest_pos.0, rest_pos.0 + 1.0] {
-        menu.panel.on_pointer_move(x, rest_pos.1);
-        menu.frame(FRAME);
-        PaneCase::HomeMenu.assert_single_selected(menu.state(), 0);
-    }
-    menu.panel.on_pointer_move(rest_pos.0 + 12.0, rest_pos.1);
-    menu.frame(FRAME);
-    assert!(
-        menu.state().tree_selected > 0,
-        "resting coordinate must overlap a non-zero Home row"
     );
 }
 
@@ -444,75 +327,8 @@ fn non_finite_and_out_of_bounds_hover_preserve_keyboard_selection() {
     assert!(!state.hover_search_row(999, PointerPress { x: 100.0, y: 200.0 }));
     assert_eq!(state.search_selected, 1);
 
-    // Out-of-bounds hover must not clear keyboard dead-zone protection.
     assert!(!state.hover_search_row(0, PointerPress { x: 41.0, ..origin }));
     assert_eq!(state.search_selected, 1);
-}
-
-#[test]
-fn home_submenu_enter_and_leave_guard_resting_pointer() {
-    let mut menu = menu_at_scale(1.5);
-    let folder_idx = menu
-        .state()
-        .tree_rows
-        .iter()
-        .position(|r| r.item_id == "appearance")
-        .expect("appearance folder row");
-    assert!(folder_idx > 0, "appearance folder must sit below row 0");
-
-    // Rest pointer over row 0, then move keyboard to `appearance` and enter it.
-    let root_row0 = menu.center(&tree_row_key(&menu.state().tree_rows[0].item_id));
-    menu.panel.on_pointer_move(root_row0.0, root_row0.1);
-    menu.frame(FRAME);
-    for _ in 0..folder_idx {
-        menu.press(Key::Down);
-    }
-    assert_eq!(menu.state().tree_selected, folder_idx);
-
-    menu.press(Key::Right);
-    menu.frame(FRAME);
-    assert_eq!(menu.state().menu_folder, "appearance");
-    assert_eq!(menu.state().tree_selected, 0);
-    let first_child_action = action_for_kind(&menu.state().tree_rows[0].action_kind);
-
-    // Stationary and 1px jitter at the resting pointer position must keep row 0 selected.
-    for x in [root_row0.0, root_row0.0 + 1.0] {
-        menu.panel.on_pointer_move(x, root_row0.1);
-        menu.frame(FRAME);
-        PaneCase::HomeMenu.assert_single_selected(menu.state(), 0);
-    }
-    menu.press(Key::Enter);
-    assert_eq!(menu.actions(), first_child_action);
-
-    // Re-enter from a fresh menu to verify leaving restores `appearance` despite resting pointer.
-    let mut menu = menu_at_scale(1.5);
-    let folder_idx = menu
-        .state()
-        .tree_rows
-        .iter()
-        .position(|r| r.item_id == "appearance")
-        .expect("appearance folder row");
-    let root_row0 = menu.center(&tree_row_key(&menu.state().tree_rows[0].item_id));
-    menu.panel.on_pointer_move(root_row0.0, root_row0.1);
-    menu.frame(FRAME);
-    menu.update(|state| state.enter_menu_folder("appearance", "appearance", None));
-    menu.frame(FRAME);
-
-    menu.press(Key::Left);
-    menu.frame(FRAME);
-    assert_eq!(menu.state().menu_folder, "root");
-    PaneCase::HomeMenu.assert_single_selected(menu.state(), folder_idx);
-
-    for x in [root_row0.0, root_row0.0 + 1.0] {
-        menu.panel.on_pointer_move(x, root_row0.1);
-        menu.frame(FRAME);
-        PaneCase::HomeMenu.assert_single_selected(menu.state(), folder_idx);
-    }
-    // Pressing Enter activates the restored `appearance` folder instead of the row under the pointer.
-    menu.press(Key::Enter);
-    menu.frame(FRAME);
-    assert_eq!(menu.state().menu_folder, "appearance");
-    assert_eq!(menu.state().tree_selected, 0);
 }
 
 fn nested_appearance_menu() -> MenuPanel {
@@ -589,54 +405,6 @@ fn clicking_browse_subfolder_guards_first_item_from_jitter() {
     assert_eq!(menu.actions(), action_for_kind(&first_row.action_kind));
 }
 
-#[test]
-fn opening_builtin_browse_route_from_home_guards_resting_pointer() {
-    let mut menu = menu_at_scale(1.5);
-    let home_row0 = menu.center(&tree_row_key(&menu.state().tree_rows[0].item_id));
-    menu.panel.on_pointer_move(home_row0.0, home_row0.1);
-    menu.frame(FRAME);
-
-    // Navigate via `open_route` while visible (same path as `All apps`, Home tree Enter, IPC).
-    menu.update(|state| state.open_route("apps", None));
-    menu.frame(FRAME);
-    assert!(matches!(menu.state().mode, ViewMode::Browse { .. }));
-    let first_action = action_for_kind(&menu.state().browse_rows[0].action_kind);
-
-    for x in [home_row0.0, home_row0.0 + 1.0] {
-        menu.panel.on_pointer_move(x, home_row0.1);
-        menu.frame(FRAME);
-        PaneCase::Browse.assert_single_selected(menu.state(), 0);
-    }
-    menu.press(Key::Enter);
-    assert_eq!(menu.actions(), first_action);
-
-    // Also test a resting pointer coordinate that overlaps a non-zero Browse row.
-    let mut menu = menu_at_scale(1.5);
-    let rest_idx = 3.min(menu.state().tree_rows.len() - 1);
-    let rest_pos = menu.center(&tree_row_key(&menu.state().tree_rows[rest_idx].item_id));
-    menu.panel.on_pointer_move(rest_pos.0, rest_pos.1);
-    menu.frame(FRAME);
-    menu.update(|state| state.open_route("apps", None));
-    menu.frame(FRAME);
-    let first_action = action_for_kind(&menu.state().browse_rows[0].action_kind);
-
-    for x in [rest_pos.0, rest_pos.0 + 1.0] {
-        menu.panel.on_pointer_move(x, rest_pos.1);
-        menu.frame(FRAME);
-        PaneCase::Browse.assert_single_selected(menu.state(), 0);
-    }
-    menu.press(Key::Enter);
-    assert_eq!(menu.actions(), first_action);
-
-    // Confirm a deliberate move at `rest_pos` hits a non-zero row so the guard isn't vacuous.
-    menu.panel.on_pointer_move(rest_pos.0 + 12.0, rest_pos.1);
-    menu.frame(FRAME);
-    assert!(
-        menu.state().browse_selected > 0,
-        "resting coordinate must overlap a non-zero Browse row"
-    );
-}
-
 fn assert_unanchored_guard(menu: &mut MenuPanel, pane: PaneCase, target_key: &str) {
     let expected_idx = pane.selected_index(menu.state());
     let target = menu.center(target_key);
@@ -652,69 +420,6 @@ fn assert_unanchored_guard(menu: &mut MenuPanel, pane: PaneCase, target_key: &st
         expected_idx,
         "{pane:?}: deliberate move after anchoring must hit a different row"
     );
-}
-
-#[test]
-fn unanchored_route_and_recent_nav_preserve_first_move_guard() {
-    let mut menu = menu_at_scale(1.5);
-    menu.press(Key::Down);
-    menu.update(|state| state.open_route("apps", None));
-    menu.frame(FRAME);
-    assert_eq!(menu.state().browse_selected, 0);
-    assert_unanchored_guard(&mut menu, PaneCase::Browse, &row_element_key(2));
-
-    let mut menu = menu_at_scale(1.5);
-    menu.press(Key::Down);
-    menu.update(|state| state.enter_menu_folder("appearance", "appearance", None));
-    menu.frame(FRAME);
-    assert_eq!(menu.state().tree_selected, 0);
-    let target_key = tree_row_key(&menu.state().tree_rows[1].item_id);
-    assert_unanchored_guard(&mut menu, PaneCase::HomeMenu, &target_key);
-
-    let mut menu = menu_at_scale(1.5);
-    menu.press(Key::Down);
-    menu.update(|state| state.return_home(None));
-    menu.frame(FRAME);
-    assert_eq!(menu.state().tree_selected, 0);
-    let target_key = tree_row_key(&menu.state().tree_rows[2].item_id);
-    assert_unanchored_guard(&mut menu, PaneCase::HomeMenu, &target_key);
-
-    let mut menu = menu_at_scale(1.5);
-    let recent_idx = menu
-        .state()
-        .tree_rows
-        .iter()
-        .position(|r| matches!(r.row_kind, TreeRowKind::RecentFolder))
-        .expect("recent folder row");
-    for _ in 0..recent_idx {
-        menu.press(Key::Down);
-    }
-    menu.press(Key::Left);
-    menu.frame(FRAME);
-    assert!(!menu.state().recent_expanded);
-    assert_eq!(menu.state().tree_selected, recent_idx);
-    let target_key = tree_row_key(&menu.state().tree_rows[0].item_id);
-    assert_unanchored_guard(&mut menu, PaneCase::HomeMenu, &target_key);
-}
-
-#[test]
-fn unanchored_query_edits_preserve_first_move_guard() {
-    let mut menu = menu_at_scale(1.5);
-    menu.press(Key::Down);
-    menu.type_text("app");
-    menu.frame(FRAME);
-    assert_eq!(menu.state().search_selected, 0);
-    assert_unanchored_guard(&mut menu, PaneCase::Search, &row_element_key(2));
-
-    let mut menu = menu_at_scale(1.5);
-    menu.type_text("app");
-    menu.press(Key::Down);
-    menu.press(Key::Escape);
-    menu.frame(FRAME);
-    assert!(!menu.state().is_searching());
-    assert_eq!(menu.state().tree_selected, 0);
-    let target_key = tree_row_key(&menu.state().tree_rows[2].item_id);
-    assert_unanchored_guard(&mut menu, PaneCase::HomeMenu, &target_key);
 }
 
 #[test]
@@ -757,42 +462,11 @@ fn unanchored_browse_subfolder_enter_and_leave_preserve_first_move_guard() {
 }
 
 #[test]
-fn toggling_recent_folder_guards_resting_pointer() {
+fn typing_and_clearing_query_protect_selection_from_resting_jitter() {
     let mut menu = menu_at_scale(1.5);
-    let recent_idx = menu
-        .state()
-        .tree_rows
-        .iter()
-        .position(|r| matches!(r.row_kind, TreeRowKind::RecentFolder))
-        .expect("recent folder row");
-    let other_idx = usize::from(recent_idx == 0);
-    let origin = PointerPress { x: 40.0, y: 60.0 };
-    menu.update(|state| {
-        // Hover Recent directly (keyboard_selection == false), then toggle it.
-        state.hover_tree_row(recent_idx, origin);
-        assert_eq!(state.tree_selected, recent_idx);
-        let was_expanded = state.recent_expanded;
-        state.activate_tree_row(recent_idx, None);
-        assert_ne!(state.recent_expanded, was_expanded);
-
-        // 1px jitter after reflow must not steal selection from Recent.
-        assert!(!state.hover_tree_row(
-            other_idx,
-            PointerPress {
-                x: origin.x + 1.0,
-                y: origin.y,
-            }
-        ));
-        PaneCase::HomeMenu.assert_single_selected(state, recent_idx);
-
-        // Deliberate movement resumes pointer hover selection.
-        assert!(state.hover_tree_row(
-            other_idx,
-            PointerPress {
-                x: origin.x + 12.0,
-                y: origin.y,
-            }
-        ));
-        PaneCase::HomeMenu.assert_single_selected(state, other_idx);
-    });
+    menu.press(Key::Right);
+    menu.type_text("app");
+    menu.frame(FRAME);
+    assert_eq!(menu.state().search_selected, 0);
+    assert_unanchored_guard(&mut menu, PaneCase::Search, &row_element_key(2));
 }

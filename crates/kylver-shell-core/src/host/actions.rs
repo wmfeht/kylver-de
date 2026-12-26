@@ -20,10 +20,6 @@ impl<T: HostTransport> HostRuntime<T> {
             window @ (FocusWindow(_) | RetryResumeWindow(_) | CloseWindow(_) | ToggleFloat(_)) => {
                 self.window_action(window)
             }
-            ReloadTheme => {
-                let _ = self.hub.reload_theme();
-                self.wayland.reload_theme();
-            }
             ShowPanel(id) => self.request_action_panel_visibility(&id, true),
             HidePanel(id) => self.hide_retired_panel(&id),
 
@@ -39,10 +35,20 @@ impl<T: HostTransport> HostRuntime<T> {
                 program,
                 args,
                 terminal,
-            } => self.launch_app(program, args, terminal),
+                desktop_id,
+            } => self.launch_app(super::launcher::LaunchAppRequest {
+                program,
+                args,
+                terminal,
+                desktop_id,
+            }),
             file @ (OpenFile(_) | RemoveRecentFile(_)) => self.file_action(file),
             AnnotateScreenshot(path) => self.annotate_screenshot(path),
-            pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_)) => self.pin_action(pin),
+            pin @ (PinItem(_)
+            | UnpinItem(_)
+            | RestorePin(_)
+            | MovePin { .. }
+            | ReorderPin { .. }) => self.pin_action(pin),
             ApplyThemePreset(preset) => self.apply_preset(&preset),
             OpenModal { modal_id, args } => self.open_modal(modal_id, args),
             OpenSettings(page) => self.open_settings(page),
@@ -63,6 +69,17 @@ impl<T: HostTransport> HostRuntime<T> {
                 skip_confirm,
             } => self.request_session_action(action, skip_confirm),
             ExecuteSessionAction(action) => self.execute_session_action(action),
+            other => self.misc_action(other),
+        }
+    }
+
+    fn misc_action(&mut self, action: ShellAction) {
+        use ShellAction::*;
+        match action {
+            ReloadTheme => {
+                let _ = self.hub.reload_theme();
+                self.wayland.reload_theme();
+            }
             SimulateUserActivity => self.simulate_activity(),
             RequestRedraw => self.refresh_visible_panels(),
             CopyToClipboard { text, feedback } => self.copy_text(text, feedback),
@@ -76,6 +93,7 @@ impl<T: HostTransport> HostRuntime<T> {
             | SetOutputHdrEnabled { .. }
             | ConfirmOutputHdr { .. }
             | SetHdrAbCompare { .. }) => self.hdr_action(hdr),
+            _ => {}
         }
     }
 
@@ -163,30 +181,22 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
-    fn pin_action(&self, action: ShellAction) {
-        match action {
-            ShellAction::PinItem(id) => self.pin(&id),
-            ShellAction::UnpinItem(id) => self.unpin(&id),
-            ShellAction::RestorePin(removed) => self.restore_pin(&removed),
+    fn pin_action(&mut self, action: ShellAction) {
+        let (op, result) = match action {
+            ShellAction::PinItem(id) => ("pin", self.hub.pin_item(&id)),
+            ShellAction::UnpinItem(id) => ("unpin", self.hub.unpin_item(&id)),
+            ShellAction::RestorePin(removed) => ("restore", self.hub.restore_pin(&removed)),
+            ShellAction::MovePin { item_id, delta } => ("move", self.hub.move_pin(&item_id, delta)),
+            ShellAction::ReorderPin {
+                item_id,
+                target_id,
+                after,
+            } => ("reorder", self.hub.reorder_pin(&item_id, &target_id, after)),
             _ => unreachable!("only pin actions are routed here"),
-        }
-    }
-
-    fn pin(&self, id: &str) {
-        if let Err(err) = self.hub.pin_item(id) {
-            tracing::warn!(target: super::LOG_TARGET, item_id = %id, error = %err, "failed to pin launcher item");
-        }
-    }
-
-    fn unpin(&self, id: &str) {
-        if let Err(err) = self.hub.unpin_item(id) {
-            tracing::warn!(target: super::LOG_TARGET, item_id = %id, error = %err, "failed to unpin launcher item");
-        }
-    }
-
-    fn restore_pin(&self, removed: &kylver_services::RemovedPin) {
-        if let Err(err) = self.hub.restore_pin(removed) {
-            tracing::warn!(target: super::LOG_TARGET, item_id = %removed.id, error = %err, "failed to restore launcher pin");
+        };
+        if let Err(err) = result {
+            tracing::warn!(target: super::LOG_TARGET, op, error = %err, "failed to update launcher pins");
+            self.send_pin_error(op, &err);
         }
     }
 

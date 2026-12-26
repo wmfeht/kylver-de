@@ -188,8 +188,11 @@ fn check_home_submenu(snap: &ShellSnapshot) {
         LauncherConfig::default(),
     );
     tree_state.visible = true;
-    tree_state.mode = ViewMode::Home;
-    tree_state.menu_folder = "appearance.themes".to_owned();
+    tree_state.mode = ViewMode::Browse {
+        route: "appearance.themes".to_owned(),
+        breadcrumbs: vec!["Appearance".to_owned(), "Themes".to_owned()],
+    };
+    tree_state.active_menu = "appearance.themes".to_owned();
     tree_state.rebuild_all();
 
     let mut menu = swatch_menu(tree_state);
