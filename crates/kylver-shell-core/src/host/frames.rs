@@ -20,6 +20,7 @@ struct FrameCtx<'a> {
 
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn commit_pending_frames(&mut self) {
+        self.sync_luau_panel_popout_switch();
         self.flush_a11y();
         let now = Instant::now();
         self.prune_observation(now);

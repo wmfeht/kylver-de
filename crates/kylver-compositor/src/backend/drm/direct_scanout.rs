@@ -503,6 +503,32 @@ fn ensure_overlay_panel_registered_and_sized(
     Ok(())
 }
 
+fn record_overlay_commit_outcome(
+    rt: &mut DrmRuntime,
+    panel_id: PanelId,
+    frame_seq: u32,
+    encoded: bool,
+) {
+    let Some(rec) = rt.state.shell.panel_mut(panel_id) else {
+        return;
+    };
+    rec.pending_commit = None;
+    rec.last_frame_seq = Some(frame_seq);
+    if !encoded {
+        rec.freshness.discard_pending();
+        return;
+    }
+    let blocked = rec.protection.blocked();
+    rec.protection.encoded();
+    rec.protection.finish(true);
+    let protection_cleared = blocked && !rec.protection.blocked();
+    let revealed = rec.freshness.mark_encoded();
+    let structure_changed = revealed || protection_cleared;
+    if rec.visible && structure_changed {
+        rt.state.bump_structure();
+    }
+}
+
 fn ingest_overlay_panel_commit(
     rt: &mut DrmRuntime,
     panel_id: PanelId,
@@ -524,24 +550,16 @@ fn ingest_overlay_panel_commit(
             error = %err,
             "promoted overlay panel commit ingest failed; falling back to compositing"
         );
+        if let Some(rec) = rt.state.shell.panel_mut(panel_id) {
+            rec.freshness.discard_pending();
+        }
         ack_overlay_panel_commits_immediately(&rt.state, panel_id, &synced_superseded);
         return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
             OverlayBlockerKind::HudOrOsd,
         ));
     }
 
-    if let Some(rec) = rt.state.shell.panel_mut(panel_id) {
-        rec.pending_commit = None;
-        rec.last_frame_seq = Some(commit.frame_seq);
-        if matches!(ingest, Ok(true)) {
-            let blocked = rec.protection.blocked();
-            rec.protection.encoded();
-            rec.protection.finish(true);
-            if rec.visible && blocked && !rec.protection.blocked() {
-                rt.state.bump_structure();
-            }
-        }
-    }
+    record_overlay_commit_outcome(rt, panel_id, commit.frame_seq, matches!(ingest, Ok(true)));
     for superseded in synced_superseded {
         queued_overlay_dones.push((panel_id, superseded.slot_idx, superseded.frame_seq));
     }

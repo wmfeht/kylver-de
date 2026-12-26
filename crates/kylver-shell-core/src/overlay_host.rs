@@ -341,6 +341,13 @@ impl PopupCoordinator {
             .and_then(|a| a.content_panel_id.as_deref())
     }
 
+    #[must_use]
+    pub fn active_popout_identity(&self) -> Option<(String, Option<String>)> {
+        self.active
+            .as_ref()
+            .map(|a| (a.kind.owner_id().to_owned(), a.content_panel_id.clone()))
+    }
+
     /// Looks up a registered [`BarHitTarget`] for `owner_id` on `monitor_global_id`.
     #[must_use]
     pub fn find_bar_target(

@@ -150,6 +150,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         cutouts: DisplayCutouts::empty(),
         bar_anchors: Arc::new(BarAnchorRegistry::new()),
         popups: Arc::new(Mutex::new(PopupCoordinator::new())),
+        last_luau_popout: None,
         active_modal: ActiveModalState::new(),
         ext_configs: Arc::new(Mutex::new(std::collections::HashMap::new())),
         extensions: Some(Arc::clone(ext_mgr)),

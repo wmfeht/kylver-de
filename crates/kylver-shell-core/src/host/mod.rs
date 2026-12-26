@@ -374,6 +374,7 @@ struct HostRuntime<T: HostTransport> {
     cutouts: DisplayCutouts,
     bar_anchors: Arc<BarAnchorRegistry>,
     popups: Arc<Mutex<PopupCoordinator>>,
+    last_luau_popout: Option<(String, Option<String>)>,
     active_modal: ActiveModalState,
     ext_configs: RuntimeExtensionConfigs,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,

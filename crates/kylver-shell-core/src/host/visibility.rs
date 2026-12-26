@@ -12,12 +12,44 @@ use crate::surface::{
     SurfaceContext, TOOLTIP_SURFACE_ID,
 };
 
-use super::panels::guard_panel_call;
+use super::panels::{clear_luau_panel_surface, guard_panel_call};
 use super::transport::HostTransport;
 use super::{HostRuntime, MountedPanel, PanelLayout};
 
 impl<T: HostTransport> HostRuntime<T> {
+    fn active_luau_popout_identity(&self) -> Option<(String, Option<String>)> {
+        self.popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_popout_identity()
+    }
+
+    fn finish_luau_panel_switch(&mut self, panel: &mut MountedPanel) {
+        self.reset_panel_transition(panel);
+        clear_luau_panel_surface(panel);
+        let ctx = self.build_context(panel, true);
+        let _ = guard_panel_call(LUAU_PANEL_SURFACE_ID, "on_context", || {
+            panel.driver.on_context(&ctx);
+        });
+    }
+
+    pub(super) fn sync_luau_panel_popout_switch(&mut self) {
+        let next = self.active_luau_popout_identity();
+        if next.is_none() || next == self.last_luau_popout {
+            return;
+        }
+        let Some(mut panel) = self.panels.remove(LUAU_PANEL_SURFACE_ID) else {
+            return;
+        };
+        if panel.driver.is_visible() {
+            self.last_luau_popout = next;
+            self.finish_luau_panel_switch(&mut panel);
+        }
+        self.panels.insert(LUAU_PANEL_SURFACE_ID.to_owned(), panel);
+    }
+
     pub(super) fn refresh_visible_panels(&mut self) {
+        self.sync_luau_panel_popout_switch();
         let owner = self.effective_active_popout_owner();
         let ids: Vec<String> = self
             .panels
@@ -117,16 +149,41 @@ impl<T: HostTransport> HostRuntime<T> {
         self.refresh_bar_popout_owners();
     }
 
+    fn prepare_luau_panel_transition(
+        &mut self,
+        panel: &mut MountedPanel,
+        was_visible: bool,
+        visible: bool,
+    ) -> bool {
+        let next = visible
+            .then(|| self.active_luau_popout_identity())
+            .flatten();
+        let switched = visible && was_visible && next != self.last_luau_popout;
+        self.last_luau_popout = next;
+        if switched {
+            self.finish_luau_panel_switch(panel);
+            return true;
+        }
+        if was_visible != visible {
+            self.reset_panel_transition(panel);
+            panel.awaiting_first_commit = visible;
+        }
+        false
+    }
+
     fn apply_panel_visibility(&mut self, panel_id: &str, visible: bool) {
         let Some(mut panel) = self.panels.remove(panel_id) else {
             return;
         };
         let was_visible = panel.driver.is_visible();
-        if was_visible != visible {
-            self.reset_panel_transition(&mut panel);
-            if panel_id == LUAU_PANEL_SURFACE_ID {
-                panel.awaiting_first_commit = visible;
+        if panel_id == LUAU_PANEL_SURFACE_ID {
+            if self.prepare_luau_panel_transition(&mut panel, was_visible, visible) {
+                self.panels.insert(panel_id.to_owned(), panel);
+                self.finish_visibility_side_effects(false, false);
+                return;
             }
+        } else if was_visible != visible {
+            self.reset_panel_transition(&mut panel);
         }
 
         let dismiss_tooltip = !visible && self.prepare_hide(panel_id, &panel);
