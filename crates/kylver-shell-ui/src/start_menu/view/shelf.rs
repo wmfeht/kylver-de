@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_kit::icons::{self, IconName};
+use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
 use kylver_services::launcher::MenuKind;
 use rune::{
@@ -10,14 +10,14 @@ use rune::{
 use rune_kit::TableStyle;
 
 use super::{
-    ItemIconQuery, RenderMode, control_surface_fill, muted_pill_fill, radius_px,
-    resolve_menu_item_icon, scaled_font,
+    IconTileSpec, ItemIconQuery, RenderMode, control_surface_fill, muted_pill_fill, radius_px,
+    render_resolved_app_icon, scaled_font,
 };
 use crate::start_menu::state::{
     ActiveShelfDrag, ContextMenuOrigin, ContextMenuState, EDIT_PINS_BUTTON_KEY, MAX_SHELF_SLOTS,
     PinnedTile, QUERY_FIELD_KEY, SHELF_BOTTOM_INSET, SHELF_COLUMNS, SHELF_CONTAINER_KEY, SHELF_GAP,
-    SHELF_HEADING_HEIGHT, SHELF_INSET_X, StartMenuState, format_pin_shortcut, monogram_for,
-    pin_grip_key, pin_move_earlier_key, pin_move_later_key, pin_remove_key, pinned_tile_key,
+    SHELF_HEADING_HEIGHT, SHELF_INSET_X, StartMenuState, format_pin_shortcut, pin_grip_key,
+    pin_move_earlier_key, pin_move_later_key, pin_remove_key, pinned_tile_key,
     shelf_tile_height_for_scale,
 };
 
@@ -524,71 +524,27 @@ fn handle_shelf_drag(info: DragEventInfo<'_>, s: &mut StartMenuState, d: &mut Dr
     }
 }
 
-fn icon_badge_box(look: &KylverLook, fill: Color, child: El) -> El {
-    row()
-        .w(28.0)
-        .h(28.0)
-        .center()
-        .radius(radius_px(look, 6.0))
-        .fill(fill)
-        .child(child)
-}
-
 fn tile_icon_center(
     tile: &PinnedTile,
     is_container: bool,
     selected: bool,
     look: &KylverLook,
 ) -> El {
-    let kit = &look.kit;
-    let icon = resolve_menu_item_icon(ItemIconQuery {
-        kind: tile.kind,
-        icon_id: &tile.icon,
-        item_id: &tile.item_id,
-        app_id: &tile.app_id,
-        label: &tile.label,
-        is_container,
-        badge: tile.badge,
-    });
-    let inner = if icon.spec.branded_tile {
-        icon_badge_box(
-            look,
-            kit.c.text_base,
-            icons::render_icon(icon.spec.art, 18.0, look.transparency.opaque(look.bg_base)),
-        )
-    } else if icon.spec.name == IconName::AppWindow && !icon.explicit {
-        let fg = if selected {
-            look.text_accent
-        } else {
-            look.text_strong
-        };
-        let label = text(monogram_for(&tile.label))
-            .font(scaled_font(
-                look,
-                TextStyle {
-                    size: 11.0,
-                    weight: 700.0,
-                    ..kit.ty.small_medium
-                },
-            ))
-            .color(fg);
-        icon_badge_box(
-            look,
-            kit.alpha(look.accent, if selected { 0.24 } else { 0.14 }),
-            label,
-        )
-    } else {
-        let fg = if selected {
-            kit.c.icon_accent
-        } else {
-            kit.c.icon_base
-        };
-        icon_badge_box(
-            look,
-            look.fill.tile,
-            icons::render_icon(icon.spec.art, 18.0, fg),
-        )
-    };
+    let inner = render_resolved_app_icon(
+        look,
+        ItemIconQuery {
+            kind: tile.kind,
+            icon_id: &tile.icon,
+            item_id: &tile.item_id,
+            app_id: &tile.app_id,
+            label: &tile.label,
+            is_container,
+            badge: tile.badge,
+            icon_override: tile.icon_override.as_deref(),
+            color_override: tile.color_override.as_deref(),
+        },
+        IconTileSpec::new(28.0, 18.0, selected),
+    );
     row().w_full().grow(1.0).center().a11y_hidden().child(inner)
 }
 

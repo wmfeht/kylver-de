@@ -160,6 +160,42 @@ impl<T: HostTransport> HostRuntime<T> {
         self.send_launcher_command(LauncherCommand::Other("pin-result"), &[payload]);
     }
 
+    pub(super) fn report_app_override_result(
+        &mut self,
+        op: &str,
+        desktop_id: &str,
+        result: Result<bool, kylver_services::ServiceError>,
+    ) {
+        let overrides = self.hub.snapshot().launcher.app_overrides.entries().clone();
+        let payload = match result {
+            Ok(changed) => serde_json::json!({
+                "ok": true,
+                "op": op,
+                "desktop_id": desktop_id,
+                "changed": changed,
+                "overrides": overrides,
+            }),
+            Err(err) => {
+                tracing::warn!(
+                    target: super::LOG_TARGET,
+                    op,
+                    desktop_id,
+                    error = %err,
+                    "failed to save app override"
+                );
+                serde_json::json!({
+                    "ok": false,
+                    "op": op,
+                    "desktop_id": desktop_id,
+                    "error": err.to_string(),
+                    "overrides": overrides,
+                })
+            }
+        }
+        .to_string();
+        self.send_launcher_command(LauncherCommand::Other("app-override-result"), &[payload]);
+    }
+
     pub(super) fn launch_app(&mut self, req: LaunchAppRequest) {
         let LaunchAppRequest {
             program,

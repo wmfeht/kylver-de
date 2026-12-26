@@ -28,6 +28,7 @@ pub struct ServicePaths {
     pub user_theme: Option<PathBuf>,
     /// Optional per-user `pins.toml` path.
     pub pins: Option<PathBuf>,
+    pub app_overrides: Option<PathBuf>,
     /// Optional XDG `recently-used.xbel` path.
     pub recent_xbel: Option<PathBuf>,
     /// Application `.desktop` search directories (highest priority first).
@@ -97,6 +98,7 @@ impl ServicePaths {
             themes_dirs,
             user_theme: user_theme_path(),
             pins: launcher::default_pins_path(),
+            app_overrides: launcher::default_app_overrides_path(),
             recent_xbel: Some(launcher::default_recent_xbel_path()),
             app_dirs: launcher::xdg_application_dirs(),
             icon_dirs: default_xdg_icon_dirs(),
@@ -135,6 +137,7 @@ impl ServicePaths {
             themes_dirs: vec![root.join("system/themes"), root.join("config/themes")],
             user_theme: Some(root.join("config/theme.toml")),
             pins: Some(root.join("config/pins.toml")),
+            app_overrides: Some(root.join("config/app-overrides.toml")),
             recent_xbel: Some(root.join("data/recently-used.xbel")),
             app_dirs: vec![root.join("data/applications")],
             icon_dirs: vec![root.join("data/icons")],
@@ -168,6 +171,7 @@ impl ServicePaths {
             themes_dirs: Vec::new(),
             user_theme: None,
             pins: None,
+            app_overrides: None,
             recent_xbel: None,
             app_dirs: Vec::new(),
             icon_dirs: Vec::new(),

@@ -96,6 +96,8 @@ impl ServiceHub {
             launcher_history,
             pins_write_lock: Mutex::new(()),
             pins_write_rev: AtomicU64::new(0),
+            app_overrides_write_lock: Mutex::new(()),
+            app_overrides_write_rev: AtomicU64::new(0),
             paths,
             running: Arc::new(AtomicBool::new(false)),
             session_running: Arc::new(AtomicBool::new(false)),

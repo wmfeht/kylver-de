@@ -248,17 +248,221 @@ fn refresh_preserves_pins_when_write_commits_after_disk_read() {
         .load(std::sync::atomic::Ordering::Acquire);
     assert!(rev_after > rev_before);
 
-    hub.inner
-        .apply_launcher_refresh(&mut stale_snapshot, true, Some(rev_before));
+    hub.inner.apply_launcher_refresh(
+        &mut stale_snapshot,
+        true,
+        crate::hub::launch::RefreshRevs {
+            pins: Some(rev_before),
+            overrides: None,
+        },
+    );
     let current = hub.snapshot().launcher.pins.clone();
     assert!(current.is_pinned("apps.app-1"));
     assert!(current.is_pinned("apps.app-2"));
 
     let mut fresh_snapshot = (*hub.snapshot().launcher).clone();
     assert!(fresh_snapshot.pins.unpin("apps.app-1"));
-    hub.inner
-        .apply_launcher_refresh(&mut fresh_snapshot, true, Some(rev_after));
+    hub.inner.apply_launcher_refresh(
+        &mut fresh_snapshot,
+        true,
+        crate::hub::launch::RefreshRevs {
+            pins: Some(rev_after),
+            overrides: None,
+        },
+    );
     let after_fresh = hub.snapshot().launcher.pins.clone();
     assert!(!after_fresh.is_pinned("apps.app-1"));
     assert!(after_fresh.is_pinned("apps.app-2"));
+}
+
+fn setup_strata_hub() -> (tempfile::TempDir, ServicePaths, PathBuf, ServiceHub) {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let paths = ServicePaths::in_dir(tmp.path());
+    let app_dir = paths.app_dirs[0].clone();
+    let pins_path = paths.pins.clone().expect("pins path");
+    fs::create_dir_all(&app_dir).expect("mkdir apps");
+    fs::create_dir_all(pins_path.parent().expect("pins parent")).expect("mkdir config");
+    fs::write(
+        &pins_path,
+        "version = 2\n[[entries]]\nkind = \"item\"\nid = \"apps.strata\"\nlabel = \"Legacy Pin\"\n",
+    )
+    .expect("write pins");
+    let desktop_path = app_dir.join("strata.desktop");
+    fs::write(
+        &desktop_path,
+        "[Desktop Entry]\nType=Application\nName=Strata\nGenericName=Code Editor\nExec=strata --open\n",
+    )
+    .expect("write strata.desktop");
+    let hub = ServiceHub::with_paths(paths.clone());
+    assert!(hub.refresh_launcher_with_report().errors.is_empty());
+    (tmp, paths, desktop_path, hub)
+}
+
+fn projects_override() -> crate::AppOverride {
+    crate::AppOverride {
+        display_name: Some("  Projects  ".to_owned()),
+        icon: Some("git-branch".to_owned()),
+        color: Some("gold".to_owned()),
+    }
+}
+
+fn menu_label(hub: &ServiceHub, id: &str) -> Option<String> {
+    hub.snapshot()
+        .launcher
+        .menu_tree
+        .get(id)
+        .map(|m| m.label.clone())
+}
+
+#[test]
+fn app_override_search_hits_custom_name_and_original_secondary_context() {
+    let (_tmp, _paths, _desktop_path, hub) = setup_strata_hub();
+    assert_eq!(
+        menu_label(&hub, "apps.strata").as_deref(),
+        Some("Legacy Pin")
+    );
+
+    hub.set_app_override("strata", projects_override())
+        .expect("save override");
+    let snap = hub.snapshot().launcher.clone();
+    let prj_rows = snap.search("root", "prj", true);
+    let prj = prj_rows
+        .iter()
+        .find(|r| r.item_id == "apps.strata")
+        .expect("prj finds renamed Strata");
+    assert_eq!(prj.label, "Projects");
+    assert!(!prj.match_ranges.is_empty());
+    assert!(matches!(
+        &prj.action_kind,
+        crate::LauncherActionKind::LaunchApp { app_id, exec, .. }
+            if app_id == "strata" && exec == "strata --open"
+    ));
+
+    let orig_rows = snap.search("root", "Strata", true);
+    let orig_hits: Vec<_> = orig_rows
+        .iter()
+        .filter(|r| r.item_id == "apps.strata")
+        .collect();
+    assert_eq!(orig_hits.len(), 1);
+    assert!(orig_hits[0].match_ranges.is_empty());
+    assert!(orig_hits[0].detail.contains("Matches \"Strata\""));
+    assert!(!orig_hits[0].detail_match_ranges.is_empty());
+}
+
+#[test]
+fn app_override_survives_unpin_reinstall_theme_change_and_clear() {
+    let (_tmp, paths, desktop_path, hub) = setup_strata_hub();
+    let overrides_path = paths.app_overrides.clone().expect("overrides path");
+    hub.set_app_override("strata", projects_override())
+        .expect("save override");
+
+    assert!(hub.unpin_item("apps.strata").expect("unpin"));
+    fs::remove_file(&desktop_path).expect("remove desktop");
+    let _ = hub.refresh_launcher_with_report();
+    assert!(
+        hub.snapshot()
+            .launcher
+            .app_overrides
+            .get("strata")
+            .is_some()
+    );
+
+    fs::write(
+        &desktop_path,
+        "[Desktop Entry]\nType=Application\nName=Strata\nGenericName=Code Editor\nExec=strata --open\n",
+    )
+    .expect("reinstall desktop");
+    let _ = hub.refresh_launcher_with_report();
+    let reloaded = hub
+        .snapshot()
+        .launcher
+        .menu_tree
+        .get("apps.strata")
+        .cloned()
+        .expect("strata back");
+    assert_eq!(reloaded.label, "Projects");
+    assert_eq!(reloaded.icon_override.as_deref(), Some("git-branch"));
+    assert_eq!(reloaded.color_override.as_deref(), Some("gold"));
+
+    let raw_toml = fs::read_to_string(&overrides_path).expect("read overrides toml");
+    assert!(raw_toml.contains("color = \"gold\""));
+    let _ = hub.apply_theme_preset("nord");
+    assert_eq!(
+        hub.snapshot()
+            .launcher
+            .app_overrides
+            .get("strata")
+            .and_then(|o| o.color.as_deref()),
+        Some("gold")
+    );
+
+    assert!(hub.clear_app_override("strata").expect("clear override"));
+    assert!(
+        crate::AppOverrideStore::load(&overrides_path)
+            .expect("load")
+            .is_empty()
+    );
+}
+
+fn make_test_app(id: &str, name: &str, exec: &str) -> crate::DesktopApp {
+    crate::DesktopApp {
+        id: format!("apps.{id}"),
+        desktop_id: id.to_owned(),
+        name: name.to_owned(),
+        generic_name: String::new(),
+        comment: String::new(),
+        exec: exec.to_owned(),
+        raw_exec: exec.to_owned(),
+        icon_name: id.to_owned(),
+        icon_path: None,
+        keywords: Vec::new(),
+        categories: Vec::new(),
+        terminal: false,
+        startup_wm_class: None,
+        badge: crate::AppBadge::None,
+        desktop_file: PathBuf::from(format!("/usr/share/applications/{id}.desktop")),
+    }
+}
+
+#[test]
+fn duplicate_custom_display_names_are_disambiguated_without_merging_targets() {
+    let apps = vec![
+        make_test_app("strata", "Strata", "strata"),
+        make_test_app("other", "Other Tool", "other-tool"),
+    ];
+    let mut tree = crate::build_kylver_menu_tree(&apps, &[] as &[&str]);
+    let mut overrides = crate::AppOverrideStore::new();
+    for id in ["strata", "other"] {
+        overrides.set(
+            id,
+            crate::AppOverride {
+                display_name: Some("Projects".to_owned()),
+                icon: None,
+                color: None,
+            },
+        );
+    }
+    let pins = PinStore::default();
+    crate::apply_app_overrides_to_menu_tree(&mut tree, &apps, &pins, &overrides);
+    let rows = crate::launcher::build_display_rows(&crate::launcher::DisplayRowRequest {
+        tree: &tree,
+        pins: &pins,
+        open_windows: &[],
+        recent_files: &[],
+        active_menu: "root",
+        query: "Projects",
+        show_open_windows: false,
+    });
+    assert_eq!(rows.len(), 2);
+    let strata_row = rows
+        .iter()
+        .find(|r| r.item_id == "apps.strata")
+        .expect("strata row");
+    let other_row = rows
+        .iter()
+        .find(|r| r.item_id == "apps.other")
+        .expect("other row");
+    assert!(strata_row.detail.contains("Strata"));
+    assert!(other_row.detail.contains("Other Tool"));
+    assert_ne!(strata_row.action_kind, other_row.action_kind);
 }

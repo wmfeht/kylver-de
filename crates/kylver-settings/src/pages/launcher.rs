@@ -130,7 +130,8 @@ fn pinned_item_matches(item: &PinnedItemSummary, query: &SearchQuery) -> bool {
     } else {
         "unavailable unresolved"
     };
-    query.matches_fields(&[&item.id, &item.label, status])
+    let original = item.original_label.as_deref().unwrap_or("");
+    query.matches_fields(&[&item.id, &item.label, original, status])
 }
 
 #[must_use]
@@ -674,6 +675,43 @@ impl PinDragSource {
     }
 }
 
+fn pin_handle_icon(look: &KylverLook, item: &PinnedItemSummary) -> Option<El> {
+    let override_icon = item
+        .icon_override
+        .as_deref()
+        .and_then(kylver_services::AppIconOverride::parse);
+    let override_color = item
+        .color_override
+        .as_deref()
+        .and_then(kylver_services::AppColorValue::parse)
+        .map(|value| {
+            let [r, g, b] = value.to_rgb();
+            kylver_kit::to_rune_color(kylver_tokens::Rgba::from_rgb8(r, g, b))
+        });
+    if override_icon.is_none() && override_color.is_none() {
+        return None;
+    }
+    let kit = &look.kit;
+    let tint = override_color.unwrap_or(kit.c.icon_accent);
+    let bg = kit.alpha(tint, 0.18);
+    let glyph = match override_icon {
+        Some(kylver_services::AppIconOverride::Emoji(emoji)) => text(emoji).font(body_font(look)),
+        Some(kylver_services::AppIconOverride::Glyph(id)) => {
+            let name = IconName::from_id(&id).unwrap_or(IconName::AppWindow);
+            look.icon_el(name, 14.0, tint)
+        }
+        None => look.icon_el(IconName::AppWindow, 14.0, tint),
+    };
+    Some(
+        el().size(24.0, 24.0)
+            .center()
+            .radius(look.round(5.0))
+            .fill(bg)
+            .a11y_hidden()
+            .child(glyph),
+    )
+}
+
 fn pin_drag_handle(look: &KylverLook, spec: &PinRowSpec<'_>) -> El {
     let c = &look.kit.c;
     let item = spec.item;
@@ -701,8 +739,11 @@ fn pin_drag_handle(look: &KylverLook, spec: &PinRowSpec<'_>) -> El {
                 .center()
                 .a11y_hidden()
                 .child(look.icon_el(icon, 15.0, icon_color)),
-        )
-        .child(pin_handle_caption(look, item));
+        );
+    if let Some(badge) = pin_handle_icon(look, item) {
+        handle = handle.child(badge);
+    }
+    handle = handle.child(pin_handle_caption(look, item));
 
     if spec.drag_enabled {
         let source = PinDragSource {
@@ -737,10 +778,12 @@ fn pin_handle_caption(look: &KylverLook, item: &PinnedItemSummary) -> El {
     } else {
         c.text_muted
     };
-    let subtitle = if item.available {
-        item.id.clone()
-    } else {
-        format!("{} · Unavailable", item.id)
+    let subtitle = match (item.available, item.original_label.as_deref()) {
+        (true, Some(orig)) if !orig.is_empty() && orig != item.label => {
+            format!("{orig} · {}", item.id)
+        }
+        (true, _) => item.id.clone(),
+        (false, _) => format!("{} · Unavailable", item.id),
     };
     col()
         .grow(1.0)

@@ -112,7 +112,13 @@ fn pin_from_search_via_shift_f10_keeps_query_and_reports_assigned_slot() {
 
     menu.press(Key::Down);
     menu.frame(FRAME);
+    assert_focus_key(&menu, "ctx-customize");
+    menu.press(Key::Down);
+    menu.frame(FRAME);
     assert_focus_key(&menu, "ctx-launch");
+    menu.press(Key::Up);
+    menu.frame(FRAME);
+    assert_focus_key(&menu, "ctx-customize");
     menu.press(Key::Up);
     menu.frame(FRAME);
     assert_focus_key(&menu, "ctx-pin");
@@ -172,6 +178,9 @@ fn menu_key_unpins_selected_row_keeps_predictable_focus_and_offers_undo() {
     menu.frame(FRAME);
     assert_context_item_visible(&menu, "ctx-unpin");
     assert_focus_key(&menu, "ctx-launch");
+    menu.press(Key::Down);
+    menu.frame(FRAME);
+    assert_focus_key(&menu, "ctx-customize");
     menu.press(Key::Down);
     menu.frame(FRAME);
     assert_focus_key(&menu, "ctx-unpin");

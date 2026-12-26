@@ -7,6 +7,7 @@ mod calculator;
 mod clipboard_copy;
 mod command_runner;
 mod context_menu;
+mod customize;
 mod guidance;
 mod launch_recovery;
 mod navigation;

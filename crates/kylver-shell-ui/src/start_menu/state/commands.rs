@@ -73,6 +73,8 @@ impl StartMenuState {
             // Invalid pin arguments return before draining already queued actions.
             "pin" | "unpin" => Ok(self.pin_command(&normalized, route_arg)?),
             "pin-result" => self.pin_result_command(route_arg),
+            "app-override-result" => self.app_override_result_command(route_arg),
+            "customize" => self.customize_command(route_arg),
             "clipboard-result" => self.clipboard_result_command(route_arg),
             "launch-result" => self.async_result_command("launch-result", route_arg),
             "remove-recent-result" => self.async_result_command("remove-recent-result", route_arg),
@@ -206,6 +208,29 @@ impl StartMenuState {
             self.rollback_failed_pin_save_with(seq, authoritative_pins, err);
         }
         Ok(json!({ "panel_id": START_MENU_ID, "ok": ok }))
+    }
+
+    fn app_override_result_command(&mut self, arg: Option<&str>) -> Result<Value, String> {
+        let raw = require_json_arg("app-override-result", arg)?;
+        let payload = super::customize::AppOverrideResultPayload::parse(raw)?;
+        let applied = self.apply_app_override_result(&payload, None);
+        Ok(json!({
+            "panel_id": START_MENU_ID,
+            "ok": payload.ok,
+            "applied": applied,
+        }))
+    }
+
+    fn customize_command(&mut self, arg: Option<&str>) -> Result<Value, String> {
+        let Some(item_id) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("launcher `customize` requires an item_id argument".to_owned());
+        };
+        let opened = self.open_customize_for_app(item_id, None);
+        Ok(json!({
+            "panel_id": START_MENU_ID,
+            "item_id": item_id,
+            "opened": opened,
+        }))
     }
 
     fn clipboard_result_command(&mut self, arg: Option<&str>) -> Result<Value, String> {

@@ -594,6 +594,8 @@ fn unpin_selected_via_keyboard(
     send_launcher_key(panel, Key::ContextMenu, Mods::default(), dispatcher);
     assert_launcher_focus(panel, "ctx-launch");
     send_launcher_key(panel, Key::Down, Mods::default(), dispatcher);
+    assert_launcher_focus(panel, "ctx-customize");
+    send_launcher_key(panel, Key::Down, Mods::default(), dispatcher);
     assert_launcher_focus(panel, "ctx-unpin");
     send_launcher_key(panel, Key::Enter, Mods::default(), dispatcher);
     assert_launcher_focus(panel, QUERY_FIELD_KEY);

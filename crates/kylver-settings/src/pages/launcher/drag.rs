@@ -325,6 +325,9 @@ mod tests {
         PinnedItemSummary {
             id: id.to_owned(),
             label: id.to_owned(),
+            original_label: None,
+            icon_override: None,
+            color_override: None,
             folder_id: folder.map(str::to_owned),
             folder_name: folder.map(str::to_owned),
             available: true,

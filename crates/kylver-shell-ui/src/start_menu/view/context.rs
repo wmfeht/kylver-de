@@ -3,6 +3,7 @@
 use kylver_kit::icons::{self, IconName};
 use kylver_kit::look::{BASE_RADIUS, KylverLook};
 use kylver_kit::panel_ui::scale_text_style;
+use kylver_services::launcher::MenuKind;
 use rune::{El, Tx};
 use rune_kit::{Kit, MenuItem as KitMenuItem, Radius, context_menu};
 
@@ -80,24 +81,43 @@ pub(super) fn attach_context_menu(
         });
 
     if let Some(ctx) = active_ctx {
-        let item_id = ctx.item_id.clone();
-        let label = ctx.label.clone();
-        let is_pinned = state.launcher.pins.is_pinned(&item_id);
-        let open_label = if ctx.is_container { "Open" } else { "Launch" };
-
-        menu = match ctx.origin {
-            ContextMenuOrigin::MenuItem => menu
-                .item(pin_action(item_id.clone(), label, is_pinned))
-                .separator()
-                .item(launch_action(item_id, open_label)),
-            ContextMenuOrigin::PinnedTile { .. } => menu
-                .item(launch_action(item_id.clone(), open_label))
-                .separator()
-                .item(pin_action(item_id, label, true)),
-        };
+        menu = populate_context_menu(menu, state, ctx);
     }
 
     menu.build(&kit, layer)
+}
+
+fn populate_context_menu(
+    menu: rune_kit::Menu,
+    state: &StartMenuState,
+    ctx: &crate::start_menu::state::ContextMenuState,
+) -> rune_kit::Menu {
+    let item_id = ctx.item_id.clone();
+    let label = ctx.label.clone();
+    let is_pinned = state.launcher.pins.is_pinned(&item_id);
+    let is_customizable_app = state
+        .launcher
+        .menu_tree
+        .get(&item_id)
+        .is_some_and(|entry| entry.kind == MenuKind::App && !entry.app_id.trim().is_empty());
+    let open_label = if ctx.is_container { "Open" } else { "Launch" };
+
+    match ctx.origin {
+        ContextMenuOrigin::MenuItem => {
+            let mut m = menu.item(pin_action(item_id.clone(), label, is_pinned));
+            if is_customizable_app {
+                m = m.item(customize_action(item_id.clone()));
+            }
+            m.separator().item(launch_action(item_id, open_label))
+        }
+        ContextMenuOrigin::PinnedTile { .. } => {
+            let mut m = menu.item(launch_action(item_id.clone(), open_label));
+            if is_customizable_app {
+                m = m.item(customize_action(item_id.clone()));
+            }
+            m.separator().item(pin_action(item_id, label, true))
+        }
+    }
 }
 
 fn pin_action(item_id: String, label: String, pinned: bool) -> KitMenuItem {
@@ -121,6 +141,16 @@ fn pin_action(item_id: String, label: String, pinned: bool) -> KitMenuItem {
                 tx.focus(QUERY_FIELD_KEY, true);
             })
     }
+}
+
+fn customize_action(item_id: String) -> KitMenuItem {
+    KitMenuItem::new("Customize…")
+        .key("ctx-customize")
+        .icon(icons::icon(IconName::Palette))
+        .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            s.close_context_menu_with_tx(Some(tx));
+            s.open_customize_for_app(&item_id, Some(tx));
+        })
 }
 
 fn launch_action(launch_id: String, open_label: &'static str) -> KitMenuItem {

@@ -30,6 +30,9 @@ fn launcher_pinned_move_and_drag_reorder_update_badges_focus_and_status() {
         .map(|n| kylver_settings::PinnedItemSummary {
             id: format!("apps.app-{n}"),
             label: format!("App {n}"),
+            original_label: None,
+            icon_override: None,
+            color_override: None,
             folder_id: None,
             folder_name: None,
             available: true,

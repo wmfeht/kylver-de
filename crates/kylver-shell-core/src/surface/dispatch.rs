@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, mpsc};
 
-use kylver_services::{RemovedPin, SessionPowerAction};
+use kylver_services::{AppOverride, RemovedPin, SessionPowerAction};
 
 use super::{DpmsMode, KeyboardMode, LogicalRect};
 
@@ -94,6 +94,11 @@ pub enum ShellAction {
         target_id: String,
         after: bool,
     },
+    SetAppOverride {
+        desktop_id: String,
+        override_value: AppOverride,
+    },
+    ClearAppOverride(String),
     /// Apply a named bundled theme preset locally in `ServiceHub`.
     ApplyThemePreset(String),
     /// Open a standalone Luau modal extension by ID or command alias (e.g.
