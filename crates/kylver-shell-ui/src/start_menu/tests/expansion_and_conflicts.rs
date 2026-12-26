@@ -374,8 +374,13 @@ fn search_never_shrinks_below_home_footprint_and_drops_stale_registry_results() 
     // Late results from stale registry generation are dropped
     let old_reg_gen = state.provider_registry.generation();
     state.set_query("Item");
-    let query_gen = state.query_generation;
     state.set_provider_registry(ProviderRegistry::default_built_in());
+    let new_reg_gen = state.provider_registry.generation();
+    assert_ne!(
+        new_reg_gen, old_reg_gen,
+        "replacement registry must allocate a distinct generation"
+    );
+    let query_gen = state.query_generation;
     let applied =
         state.apply_provider_results_for_registry(crate::start_menu::state::ProviderResultBatch {
             registry_generation: old_reg_gen,
@@ -408,6 +413,43 @@ fn search_never_shrinks_below_home_footprint_and_drops_stale_registry_results() 
             }],
         });
     assert!(!applied, "stale registry generation must be dropped");
+}
+
+#[test]
+fn search_with_active_conflict_banner_does_not_shrink_below_home_footprint() {
+    let snap = many_apps_snapshot(6, 12);
+    let mut state = StartMenuState::from_snapshot(&snap);
+    let mut conflicting = ProviderRegistry::default_built_in();
+    conflicting.register(Arc::new(DummyPrefixProvider {
+        id: "user.conflict-a",
+        prefix: "@",
+        priority: 10,
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    conflicting.register(Arc::new(DummyPrefixProvider {
+        id: "user.conflict-b",
+        prefix: "@",
+        priority: 20,
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    state.set_provider_registry(conflicting);
+    assert!(
+        state.active_conflict_banner().is_some(),
+        "expected conflict banner on Home"
+    );
+    let home_with_conflict = state.desired_panel_height(1080.0);
+    assert!(
+        home_with_conflict > SHELF_TWO_ROW_HEIGHT,
+        "Home height with conflict banner ({home_with_conflict}) must exceed bare 2-row shelf ({SHELF_TWO_ROW_HEIGHT})"
+    );
+
+    state.set_query("Item 01");
+    assert_eq!(state.search_rows.len(), 1);
+    let search_h = state.desired_panel_height(1080.0);
+    assert!(
+        search_h >= home_with_conflict,
+        "short search ({search_h}) must not shrink below Home+conflict footprint ({home_with_conflict})"
+    );
 }
 
 fn mock_search_row(provider_id: &str, item_id: &str, label: &str, score: i64) -> DisplayRow {

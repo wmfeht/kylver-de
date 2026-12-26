@@ -53,7 +53,8 @@ impl WatcherLoopState {
             if fs_changed {
                 let _ = self.watcher.drain_events();
             }
-            if fs_changed || self.refresh_policy() {
+            let policy_changed = self.refresh_policy();
+            if fs_changed || policy_changed {
                 rebuild_and_publish_providers(
                     &self.dirs,
                     &self.last_policy,

@@ -83,9 +83,11 @@ fn disabling_user_replacement_plugin_leaves_builtin_default_enabled() {
         SearchFeatures::default(),
     ));
     assert!(diag.is_empty(), "unexpected diagnostics: {diag:?}");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].provider_id, "kylver.open-windows");
-    assert_eq!(rows[0].item_id, "window.7");
+    let got: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r.provider_id.as_str(), r.item_id.as_str()))
+        .collect();
+    assert_eq!(got, vec![("kylver.open-windows", "window.7")]);
 }
 
 #[test]
@@ -440,16 +442,143 @@ fn dynamic_conflict_reports_disabled_when_builtin_feature_flag_is_off() {
         "2+2",
         SearchFeatures::new(true, false, true),
     ));
-    assert!(rows.is_empty(), "expected empty rows, got {rows:?}");
     assert!(
-        diag.errors.is_empty(),
-        "unexpected errors: {:?}",
+        rows.is_empty() && diag.errors.is_empty(),
+        "expected empty rows and no errors, got rows={rows:?}, errors={:?}",
         diag.errors
     );
-    assert_eq!(diag.conflicts.len(), 1);
-    assert_eq!(diag.conflicts[0].predicate, "named:calculator.implicit");
+    let summary: Vec<(&str, &kylver_services::ConflictFallback)> = diag
+        .conflicts
+        .iter()
+        .map(|c| (c.predicate.as_str(), &c.fallback))
+        .collect();
     assert_eq!(
-        diag.conflicts[0].fallback,
-        kylver_services::ConflictFallback::Disabled
+        summary,
+        vec![(
+            "named:calculator.implicit",
+            &kylver_services::ConflictFallback::Disabled
+        )]
+    );
+}
+
+fn fixture_snapshot_with_calc_app() -> LauncherSnapshot {
+    let mut snap = fixture_snapshot();
+    snap.apps.push(DesktopApp {
+        id: "apps.calc22".to_owned(),
+        desktop_id: "calc22".to_owned(),
+        name: "Notes 2+2".to_owned(),
+        generic_name: String::new(),
+        comment: String::new(),
+        exec: "true".to_owned(),
+        raw_exec: "true".to_owned(),
+        icon_name: "notes".to_owned(),
+        icon_path: None,
+        keywords: Vec::new(),
+        categories: Vec::new(),
+        terminal: false,
+        startup_wm_class: None,
+        badge: kylver_services::AppBadge::None,
+        desktop_file: PathBuf::from("/usr/share/applications/calc22.desktop"),
+    });
+    snap.menu_tree = build_kylver_menu_tree(&snap.apps, kylver_services::bundled_preset_names());
+    snap
+}
+
+#[test]
+fn failing_additive_calculator_override_without_replaces_falls_back_to_builtin() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let dir = tmp.path().join("user.calc-broken");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(
+        dir.join("manifest.toml"),
+        "id = \"user.calc-broken\"\nname = \"Broken Calc\"\ngeneral_search = true\nscopes = [\"*\"]\npredicates = [\"named:calculator.implicit\"]\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        dir.join("init.luau"),
+        "return {\n  matches = function(req)\n    if req.query == '2+2' then return 'named:calculator.implicit' end\n    return nil\n  end,\n  query = function()\n    error('boom')\n  end\n}\n",
+    )
+    .expect("script");
+
+    let registry = build_provider_registry_from_dirs(
+        &[(tmp.path().to_path_buf(), ManifestSource::User)],
+        BTreeSet::new(),
+    );
+    let snap = fixture_snapshot_with_calc_app();
+    let (rows, diag) = registry.search_with_diagnostics(&SearchContext::new(
+        &snap,
+        "root",
+        "2+2",
+        SearchFeatures::default(),
+    ));
+    let calc_labels: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.provider_id == "kylver.calculator")
+        .map(|r| r.label.as_str())
+        .collect();
+    let error_ids: Vec<&str> = diag.errors.iter().map(|e| e.provider_id.as_str()).collect();
+    assert_eq!(
+        (
+            calc_labels,
+            rows.iter().any(|r| r.item_id == "apps.calc22"),
+            error_ids,
+        ),
+        (vec!["4"], true, vec!["user.calc-broken"]),
+        "unexpected rows={rows:?}"
+    );
+}
+
+#[test]
+fn dynamic_conflict_on_additive_calculator_merges_builtin_with_general_search() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    for id in ["user.dyn-calc-a", "user.dyn-calc-b"] {
+        let dir = tmp.path().join(id);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            format!("id = \"{id}\"\nname = \"{id}\"\ngeneral_search = true\nscopes = [\"*\"]\n"),
+        )
+        .expect("manifest");
+        std::fs::write(
+            dir.join("init.luau"),
+            "return {\n  matches = function(req)\n    if req.query == '2+2' then return 'named:calculator.implicit' end\n    return nil\n  end,\n  query = function()\n    error('conflicting dynamic claimant must not execute')\n  end\n}\n",
+        )
+        .expect("script");
+    }
+
+    let registry = build_provider_registry_from_dirs(
+        &[(tmp.path().to_path_buf(), ManifestSource::User)],
+        BTreeSet::new(),
+    );
+    let snap = fixture_snapshot_with_calc_app();
+    let (rows, diag) = registry.search_with_diagnostics(&SearchContext::new(
+        &snap,
+        "root",
+        "2+2",
+        SearchFeatures::default(),
+    ));
+    let conflict_preds: Vec<&str> = diag
+        .conflicts
+        .iter()
+        .map(|c| c.predicate.as_str())
+        .collect();
+    let has_calc = rows
+        .iter()
+        .any(|r| r.provider_id == "kylver.calculator" && r.label == "4");
+    let has_app = rows.iter().any(|r| r.item_id == "apps.calc22");
+    let has_claimant = rows
+        .iter()
+        .any(|r| r.provider_id.starts_with("user.dyn-calc-"));
+    assert_eq!(
+        (
+            diag.errors.is_empty(),
+            conflict_preds,
+            has_calc,
+            has_app,
+            has_claimant,
+        ),
+        (true, vec!["named:calculator.implicit"], true, true, false),
+        "unexpected rows={rows:?}, errors={:?}",
+        diag.errors
     );
 }

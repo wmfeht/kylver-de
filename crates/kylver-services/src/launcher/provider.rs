@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kylver_luau::{NormalizedPredicate, PredicateKind};
 
@@ -22,6 +23,12 @@ use crate::launcher::provider_routing::{
 };
 
 pub const DEFAULT_PROVIDER_PRIORITY: u16 = 100;
+
+static NEXT_REGISTRY_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_registry_generation() -> u64 {
+    NEXT_REGISTRY_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 pub trait SearchProvider: Send + Sync {
     fn id(&self) -> &str;
@@ -105,7 +112,7 @@ pub trait SearchProvider: Send + Sync {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ProviderRegistry {
     defaults: Vec<Arc<dyn SearchProvider>>,
     bundled_defaults: Vec<Arc<dyn SearchProvider>>,
@@ -137,9 +144,15 @@ impl fmt::Debug for ProviderRegistry {
     }
 }
 
+impl Default for ProviderRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProviderRegistry {
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             defaults: Vec::new(),
             bundled_defaults: Vec::new(),
@@ -156,7 +169,7 @@ impl ProviderRegistry {
                 conflicts: Vec::new(),
                 errors: Vec::new(),
             },
-            generation: 1,
+            generation: next_registry_generation(),
         }
     }
 
@@ -250,7 +263,6 @@ impl ProviderRegistry {
         replacements: Vec<Arc<dyn SearchProvider>>,
         disabled_ids: BTreeSet<String>,
     ) {
-        let next_gen = self.generation.wrapping_add(1).max(1);
         let (bundled, user): (Vec<_>, Vec<_>) =
             replacements.into_iter().partition(|p| p.is_bundled());
         self.defaults = defaults;
@@ -259,7 +271,6 @@ impl ProviderRegistry {
         self.disabled_ids = disabled_ids;
         self.load_errors.clear();
         self.resolve();
-        self.generation = next_gen;
     }
 
     #[must_use]
@@ -333,7 +344,7 @@ impl ProviderRegistry {
     }
 
     fn resolve(&mut self) {
-        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation = next_registry_generation();
         self.default_predicates = collect_predicate_map(self.defaults.iter());
         self.prefix_routes.clear();
         self.named_routes.clear();
@@ -494,7 +505,7 @@ impl ProviderRegistry {
 
         let claims = resolve_effective_dynamic_claims(collect_dynamic_claims(&matching, ctx, diag));
         if claims.len() > 1 {
-            return self.run_dynamic_conflict(&claims, ctx, diag);
+            return self.run_dynamic_conflict(&claims, &matching, (ctx, diag));
         }
         if let Some(claim) = claims.first() {
             if is_additive_dynamic_claim(claim, ctx) {
@@ -527,8 +538,8 @@ impl ProviderRegistry {
     fn run_dynamic_conflict(
         &self,
         exclusive: &[DynamicClaim<'_>],
-        ctx: &SearchContext<'_>,
-        diag: &mut LauncherProviderDiagnostics,
+        matching: &[&Arc<dyn SearchProvider>],
+        (ctx, diag): (&SearchContext<'_>, &mut LauncherProviderDiagnostics),
     ) -> Vec<DisplayRow> {
         let ids: Vec<String> = exclusive
             .iter()
@@ -544,7 +555,23 @@ impl ProviderRegistry {
             } else {
                 ConflictFallback::Disabled
             };
-            diag.upsert_conflict(ProviderConflictDiagnostic::new(first_pred, ids, fallback));
+            diag.upsert_conflict(ProviderConflictDiagnostic::new(
+                first_pred,
+                ids.clone(),
+                fallback,
+            ));
+            if !def.is_exclusive(ctx) {
+                return self.merge_additive_dynamic_conflict(
+                    &AdditiveConflictFallback {
+                        def,
+                        predicate: first_pred,
+                        matching,
+                        claimant_ids: &ids,
+                    },
+                    ctx,
+                    diag,
+                );
+            }
             return self.run_default_fallback(first_pred, ctx, diag);
         }
 
@@ -560,6 +587,50 @@ impl ProviderRegistry {
             ConflictFallback::LiteralSearch,
         ));
         self.run_literal_built_in_search(ctx, diag)
+    }
+
+    fn merge_additive_dynamic_conflict(
+        &self,
+        target: &AdditiveConflictFallback<'_>,
+        ctx: &SearchContext<'_>,
+        diag: &mut LauncherProviderDiagnostics,
+    ) -> Vec<DisplayRow> {
+        let mut merged: Vec<(u16, DisplayRow)> = Vec::new();
+        let mut sink = MergeSink {
+            diag,
+            out: &mut merged,
+        };
+        self.collect_default_for_additive_conflict(target, ctx, &mut sink);
+        for provider in target.matching {
+            if !target.excludes(provider) {
+                let query_target = ProviderQuery {
+                    provider,
+                    predicate: None,
+                };
+                self.collect_provider_rows(query_target, ctx, &mut sink);
+            }
+        }
+        sort_ranked_rows(&mut merged);
+        merged.into_iter().map(|(_, row)| row).collect()
+    }
+
+    fn collect_default_for_additive_conflict(
+        &self,
+        target: &AdditiveConflictFallback<'_>,
+        ctx: &SearchContext<'_>,
+        sink: &mut MergeSink<'_>,
+    ) {
+        if !self.provider_can_run(target.def, ctx) || !target.def.handles_query(ctx) {
+            return;
+        }
+        match target.def.query_checked(ctx, Some(target.predicate)) {
+            Ok(rows) => push_tagged_rows(sink.out, target.def.id(), target.def.priority(), rows),
+            Err(msg) => {
+                let terms = ctx.redaction_terms(Some(target.predicate));
+                sink.diag
+                    .record_sanitized_error(target.def.id(), &msg, &terms);
+            }
+        }
     }
 
     fn run_literal_built_in_search(
@@ -653,23 +724,45 @@ impl ProviderRegistry {
                 let terms = ctx.redaction_terms(predicate);
                 sink.diag
                     .record_sanitized_error(provider.id(), &msg, &terms);
-                self.push_fallback_default_rows(provider.id(), ctx, sink.out);
+                self.push_fallback_default_rows(&target, ctx, sink.out);
             }
         }
     }
 
     fn push_fallback_default_rows(
         &self,
-        provider_id: &str,
+        target: &ProviderQuery<'_>,
         ctx: &SearchContext<'_>,
         out: &mut Vec<(u16, DisplayRow)>,
     ) {
-        let Some(def) = self.default_for_id(provider_id) else {
+        let Some(def) = self.default_for_id(target.provider.id()).or_else(|| {
+            target
+                .predicate
+                .and_then(|p| self.default_predicates.get(p))
+        }) else {
             return;
         };
+        if out.iter().any(|(_, row)| row.provider_id == def.id()) {
+            return;
+        }
         if self.provider_can_run(def, ctx) && def.handles_query(ctx) {
             push_tagged_rows(out, def.id(), def.priority(), def.query(ctx));
         }
+    }
+}
+
+struct AdditiveConflictFallback<'a> {
+    def: &'a Arc<dyn SearchProvider>,
+    predicate: &'a NormalizedPredicate,
+    matching: &'a [&'a Arc<dyn SearchProvider>],
+    claimant_ids: &'a [String],
+}
+
+impl AdditiveConflictFallback<'_> {
+    fn excludes(&self, provider: &Arc<dyn SearchProvider>) -> bool {
+        let is_claimant = self.claimant_ids.iter().any(|id| id == provider.id());
+        let shadowed = provider.is_bundled() && provider.predicates().contains(self.predicate);
+        is_claimant || provider.id() == self.def.id() || shadowed
     }
 }
 
@@ -969,5 +1062,29 @@ mod tests {
         assert_eq!(rows[0].item_id, "cmd.custom");
         assert_eq!(custom_calls.load(AtomicOrdering::Relaxed), 1);
         assert_eq!(builtin_calls.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[test]
+    fn registry_generations_are_process_wide_unique_across_constructions_and_replaces() {
+        let reg_a = ProviderRegistry::new();
+        let reg_b = ProviderRegistry::default();
+        let reg_c = ProviderRegistry::from_layers(vec![], vec![], vec![], BTreeSet::new());
+        let mut reg_d = ProviderRegistry::from_layers(vec![], vec![], vec![], BTreeSet::new());
+        let gen_d_before = reg_d.generation();
+        reg_d.replace_atomic(vec![], vec![], BTreeSet::new());
+        let gens = [
+            reg_a.generation(),
+            reg_b.generation(),
+            reg_c.generation(),
+            gen_d_before,
+            reg_d.generation(),
+        ];
+        assert!(gens.iter().all(|&g| g > 0));
+        let unique: BTreeSet<u64> = gens.into_iter().collect();
+        assert_eq!(
+            unique.len(),
+            gens.len(),
+            "generations must be unique: {gens:?}"
+        );
     }
 }

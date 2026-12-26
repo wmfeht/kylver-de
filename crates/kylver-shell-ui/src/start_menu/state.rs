@@ -775,7 +775,7 @@ impl StartMenuState {
             let footer_h = (SHELF_FOOTER_HEIGHT * scale).round();
             let natural_h =
                 4.0 + header_h + conflict_h + banner_h + scope_header_h + rows_h + footer_h;
-            natural_h.max(home_h)
+            natural_h.max(home_h + conflict_h)
         } else {
             match self.mode {
                 ViewMode::Home => {
