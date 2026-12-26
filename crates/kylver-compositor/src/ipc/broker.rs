@@ -4,7 +4,7 @@ mod actions;
 mod live;
 mod scene;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
@@ -15,7 +15,7 @@ use kylver_protocol::ipc::{
     bind_listener,
     broker::{READY, TrustedExecutable, live::path as live_path, readiness_path, scene::path},
 };
-use smithay::backend::input::{ButtonState, KeyState, Keycode};
+use smithay::backend::input::{KeyState, Keycode};
 
 use crate::state::KylverState;
 
@@ -79,26 +79,11 @@ pub(crate) struct BrokerProbe {
     channel: scene::Channel,
     live: live::LiveChannel,
     actions: actions::ActionChannel,
-    #[cfg(debug_assertions)]
-    pub(super) nested_stop_escape: bool,
     keyboards: HashMap<String, Keyboard>,
-    stopped_pointers: HashSet<String>,
 }
 
 impl BrokerProbe {
-    #[cfg(debug_assertions)]
-    fn requires_broker_binary() -> bool {
-        !cfg!(test)
-            && (crate::ipc::audio_demo_requested()
-                || crate::ipc::window_inspection_requested()
-                || crate::ipc::launcher_inspection_requested())
-    }
-
     pub(super) fn bind(control: &Path, binary: Option<&Path>) -> Option<Self> {
-        #[cfg(debug_assertions)]
-        if Self::requires_broker_binary() && binary.is_none() {
-            return None;
-        }
         let executable = TrustedExecutable::sibling("kylver-broker", binary)?;
         let ready = Endpoint::bind(readiness_path(control))?;
         let scene = Endpoint::bind(path(control));
@@ -106,20 +91,12 @@ impl BrokerProbe {
         Some(Self {
             executable,
             ready,
-            #[cfg(debug_assertions)]
-            channel: scene::Channel::with_drill(
-                scene.is_some() && crate::ipc::stop_drill_requested(),
-            ),
-            #[cfg(not(debug_assertions))]
             channel: scene::Channel::default(),
             live: live::LiveChannel::default(),
             actions: actions::ActionChannel::default(),
-            #[cfg(debug_assertions)]
-            nested_stop_escape: false,
             scene,
             live_endpoint,
             keyboards: HashMap::new(),
-            stopped_pointers: HashSet::new(),
         })
     }
 
@@ -149,36 +126,9 @@ impl BrokerProbe {
 
     pub(super) fn remove_device(&mut self, state: &KylverState, id: &str) {
         self.keyboards.remove(id);
-        self.stopped_pointers.remove(id);
         self.actions.revoke();
         self.live.revoke("device_removed");
         self.channel.cancel(state);
-    }
-
-    pub(super) fn primary_button(
-        &mut self,
-        state: &KylverState,
-        transition: ButtonState,
-        device: impl FnOnce() -> String,
-    ) -> bool {
-        if !state.broker_activity && self.stopped_pointers.is_empty() {
-            return false;
-        }
-        let id = device();
-        // A missing release after focus loss must not suppress the next ordinary click.
-        let consumed = self.stopped_pointers.remove(&id);
-        if transition == ButtonState::Released {
-            return consumed;
-        }
-        if !state.broker_badge_contains(state.pointer_location) {
-            return false;
-        }
-        // The badge can stay visible until the next poll after revocation.
-        self.actions.revoke();
-        self.live.revoke("click");
-        self.channel.stop(state, &self.executable, "click");
-        self.stopped_pointers.insert(id);
-        true
     }
 
     pub(super) fn physical_key(
@@ -203,26 +153,17 @@ impl BrokerProbe {
         }
     }
 
-    fn escape_trigger(&self, state: &KylverState) -> Option<&'static str> {
-        if self
-            .keyboards
+    fn escape_trigger(&self) -> Option<&'static str> {
+        self.keyboards
             .values()
             .any(|k| k.super_keys.contains(&true))
-        {
-            return Some("Super+Escape");
-        }
-        #[cfg(debug_assertions)]
-        if self.nested_stop_escape && self.channel.demo_active(state) {
-            return Some("Escape");
-        }
-        let _ = state;
-        None
+            .then_some("Super+Escape")
     }
 
     fn fire_stop_trigger(&mut self, state: &KylverState, key: &'static str) -> bool {
         let stopped_actions = self.actions.revoke();
         let stopped_live = self.live.revoke(key);
-        self.channel.stop(state, &self.executable, key) || stopped_actions || stopped_live
+        self.channel.stop(state) || stopped_actions || stopped_live
     }
 
     fn escape(&mut self, state: &KylverState, id: String, transition: KeyState) -> bool {
@@ -230,7 +171,7 @@ impl BrokerProbe {
             let escape = &mut self.keyboards.entry(id).or_default().escape;
             return !matches!(std::mem::take(escape), Escape::Up);
         }
-        let trigger = self.escape_trigger(state);
+        let trigger = self.escape_trigger();
         let stopped = trigger.is_some_and(|key| self.fire_stop_trigger(state, key));
         let escape = &mut self.keyboards.entry(id).or_default().escape;
         if stopped || matches!(escape, Escape::Consumed) {
@@ -239,20 +180,6 @@ impl BrokerProbe {
         }
         *escape = Escape::Up;
         false
-    }
-
-    #[cfg(test)]
-    pub(crate) fn held_counts_for_test(&self) -> (usize, usize) {
-        self.actions.held_counts()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shows_badge_for_test(&self) -> bool {
-        self.shows_badge()
-    }
-
-    pub(super) fn shows_badge(&self) -> bool {
-        self.channel.shows_badge() || self.live.shows_badge() || self.actions.shows_badge()
     }
 
     pub(super) fn needs_poll(&self) -> bool {
@@ -267,26 +194,6 @@ impl BrokerProbe {
 
     pub(super) fn flush_pending_release(&mut self, state: &mut KylverState) {
         self.actions.flush_pending_release(state);
-    }
-
-    #[cfg(all(test, debug_assertions))]
-    pub(super) fn enable_audio_demo(&mut self) {
-        self.channel.audio_demo = true;
-    }
-
-    #[cfg(all(test, debug_assertions))]
-    pub(super) fn enable_panel_consent(&mut self) {
-        self.channel.allow_consent = true;
-    }
-
-    #[cfg(all(test, debug_assertions))]
-    pub(super) fn enable_window_consent(&mut self, kind: crate::state::window_scene::WindowKind) {
-        self.channel.window_consent = Some(kind);
-    }
-
-    #[cfg(all(test, debug_assertions))]
-    pub(super) fn enable_launcher_consent(&mut self) {
-        self.channel.allow_launcher_consent = true;
     }
 
     #[cfg(test)]
@@ -310,27 +217,19 @@ impl BrokerProbe {
     }
 
     #[cfg(test)]
-    pub(crate) fn grant_badge_scene(
+    pub(crate) fn grant_scene(
         &mut self,
         state: &KylverState,
         grant: BadgeSceneGrant,
         deadline: std::time::Instant,
     ) -> bool {
         match grant {
-            BadgeSceneGrant::Window(scope) => {
-                self.channel.grant_window_with_badge(state, scope, deadline)
-            }
-            BadgeSceneGrant::Output(scope) => {
-                self.channel.grant_output_with_badge(state, scope, deadline)
-            }
+            BadgeSceneGrant::Window(scope) => self.channel.grant_window(state, scope, deadline),
+            BadgeSceneGrant::Output(scope) => self.channel.grant_output(state, scope, deadline),
         }
     }
 
     fn ready(&self, state: &KylverState) -> bool {
-        #[cfg(debug_assertions)]
-        if !self.channel.consent_ready(state) {
-            return false;
-        }
         state.shell.supports_protection() && !state.capture_blocked()
     }
 
@@ -369,13 +268,11 @@ impl BrokerProbe {
         let Some(live_endpoint) = &self.live_endpoint else {
             return false;
         };
-        let other_badge = self.channel.shows_badge() || self.actions.shows_badge();
         self.live.poll(live::LivePollCtx {
             listener: &live_endpoint.listener,
             executable: &self.executable,
             actions: &mut self.actions,
             state,
-            other_badge_active: other_badge,
         })
     }
 }

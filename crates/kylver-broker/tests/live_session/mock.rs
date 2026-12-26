@@ -1,137 +1,84 @@
 // SPDX-License-Identifier: MIT
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::num::NonZeroU64;
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kylver_broker::capture::RgbaFrame;
+use kylver_broker::live_session::{
+    LiveAudioBackend, LiveAudioError, LiveAudioInfo, LiveMuteOutcome,
+};
 use kylver_protocol::ipc::broker::live::{
     LIVE_FRAME_BYTES, LIVE_MAX_CAPTURE_BYTES, LiveActionResult, LiveDesktopSnapshot, LiveEvent,
     LiveOutputInfo, LiveOverviewInfo, LiveRequest, LiveWindowInfo, create_sealed_memfd,
     receive_live_frame, send_live_event_with_fd,
 };
-use zbus::{Address, Connection, connection::Builder};
-
-const NAME: &str = "org.kylver.Shell.AgentConsent";
-const PATH: &str = "/org/kylver/Shell/AgentConsent";
+use zbus::Address;
 
 #[derive(Default)]
 pub struct AudioState {
     pub muted: bool,
     pub volume_pct: u32,
     pub device_id: String,
-    pub revoked_tickets: Vec<String>,
-    pub allow: bool,
-    pub ticket: String,
+    pub revoked: bool,
 }
 
-struct MockShell(Arc<Mutex<AudioState>>);
+pub struct MockAudio(pub Arc<Mutex<AudioState>>);
 
-#[zbus::interface(name = "org.kylver.Shell.AgentConsent")]
-impl MockShell {
-    async fn request_live_session(
-        &self,
-        request: (zbus::zvariant::OwnedFd, String, Vec<String>, u64),
-    ) -> (bool, String) {
-        let _ = request;
-        let state = self.0.lock().expect("state");
-        if state.allow {
-            (true, state.ticket.clone())
-        } else {
-            (false, String::new())
-        }
+impl LiveAudioBackend for MockAudio {
+    fn is_current(&self) -> bool {
+        !self.0.lock().expect("state").revoked
     }
 
-    async fn inspect_default_audio(&self, _ticket: String) -> (bool, bool, u32, String, String) {
+    fn inspect_default_audio(&mut self) -> Result<LiveAudioInfo, LiveAudioError> {
         let state = self.0.lock().expect("state");
-        (
-            true,
-            state.muted,
-            state.volume_pct,
-            state.device_id.clone(),
-            String::new(),
-        )
+        Ok(LiveAudioInfo {
+            muted: state.muted,
+            volume_pct: state.volume_pct,
+            device_id: state.device_id.clone(),
+        })
     }
 
-    async fn set_default_audio_muted(
-        &self,
-        request: (String, String, bool, bool),
-    ) -> (bool, bool, u32, String) {
-        let (_ticket, device_id, muted, still_default) = request;
+    fn set_default_audio_muted(
+        &mut self,
+        device_id: &str,
+        muted: bool,
+        still_default: bool,
+    ) -> Result<LiveMuteOutcome, LiveAudioError> {
         let mut state = self.0.lock().expect("state");
         if !still_default || state.device_id != device_id {
-            return (false, false, state.volume_pct, "stale_target".into());
+            return Err(LiveAudioError::StaleTarget);
         }
         let changed = state.muted != muted;
         state.muted = muted;
-        (true, changed, state.volume_pct, String::new())
+        Ok(LiveMuteOutcome {
+            changed,
+            volume_pct: state.volume_pct,
+        })
     }
 
-    async fn revoke_live_session(&self, ticket: String) {
-        self.0.lock().expect("state").revoked_tickets.push(ticket);
+    fn revoke(&mut self) {
+        self.0.lock().expect("state").revoked = true;
     }
 }
 
-pub struct PrivateBus {
-    child: Child,
+pub struct PrivateDir {
     pub address: Address,
     pub dir: tempfile::TempDir,
-    _conn: Connection,
-    _rt: tokio::runtime::Runtime,
 }
 
-impl Drop for PrivateBus {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl PrivateBus {
-    pub fn start(state: Arc<Mutex<AudioState>>) -> Self {
+impl PrivateDir {
+    pub fn new() -> Self {
         let dir = tempfile::tempdir().expect("dir");
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address=1"])
-            .arg(format!("--address=unix:path={}/bus", dir.path().display()))
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("dbus-daemon");
-        let address: Address = BufReader::new(child.stdout.take().expect("stdout"))
-            .lines()
-            .next()
-            .expect("line")
-            .expect("address")
+        let address: Address = format!("unix:path={}/nonexistent-bus", dir.path().display())
             .parse()
             .expect("parse");
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("rt");
-        let conn = rt.block_on(async {
-            Builder::address(address.clone())
-                .expect("builder")
-                .serve_at(PATH, MockShell(state))
-                .expect("serve")
-                .name(NAME)
-                .expect("name")
-                .build()
-                .await
-                .expect("conn")
-        });
-        Self {
-            child,
-            address,
-            dir,
-            _conn: conn,
-            _rt: rt,
-        }
+        Self { address, dir }
     }
 
     pub fn client_socket(&self, name: &str) -> (UnixStream, UnixStream) {
@@ -424,24 +371,4 @@ fn handle_compositor_request(state: &mut CompositorState<'_>, req: LiveRequest) 
         LiveRequest::RevokeSession { .. } | LiveRequest::ActivateSession { .. } => return true,
     }
     false
-}
-
-pub fn wait_for_ticket_revocation(state: &Arc<Mutex<AudioState>>, expected: &str) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if state
-            .lock()
-            .expect("state")
-            .revoked_tickets
-            .iter()
-            .any(|t| t == expected)
-        {
-            return;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    panic!(
-        "expected revocation of {expected}, got {:?}",
-        state.lock().expect("state").revoked_tickets
-    );
 }

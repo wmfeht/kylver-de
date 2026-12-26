@@ -20,25 +20,22 @@ use kylver_protocol::automation::command::{
 use kylver_protocol::automation::{Delivery, ErrorCode, TargetRef};
 use serde_json::json;
 
-use mock::{
-    AudioState, CompositorMode, PrivateBus, spawn_mock_compositor, wait_for_ticket_revocation,
-};
+use mock::{AudioState, CompositorMode, MockAudio, PrivateDir, spawn_mock_compositor};
 
-fn endpoints_for(bus: &PrivateBus, comp_path: PathBuf) -> LiveEndpoints {
+fn endpoints_for(dir: &PrivateDir, comp_path: PathBuf) -> LiveEndpoints {
     let exe = std::env::current_exe().expect("exe");
     LiveEndpoints {
-        dbus_address: bus.address.clone(),
-        shell_exe: exe.clone(),
+        dbus_address: dir.address.clone(),
         compositor_socket: comp_path,
         compositor_exe: Some(exe),
     }
 }
 
 fn open_session(
-    endpoints: &LiveEndpoints,
-    client: &std::os::unix::net::UnixStream,
+    (endpoints, client): (&LiveEndpoints, &std::os::unix::net::UnixStream),
     session_id: &str,
     caps: &[&str],
+    audio: Arc<Mutex<AudioState>>,
 ) -> Option<LiveSession> {
     let capabilities: Vec<String> = caps.iter().map(|s| (*s).to_owned()).collect();
     LiveSession::open(
@@ -49,6 +46,7 @@ fn open_session(
             isolation: "local-unconfined",
             capabilities: &capabilities,
             deadline: Instant::now() + Duration::from_secs(10),
+            audio: Some(Box::new(MockAudio(audio))),
         },
     )
 }
@@ -206,20 +204,18 @@ fn exercise_captures(live: &mut LiveSession, images: &mut ImageStore) -> PathBuf
 }
 
 #[test]
-fn approved_live_session_exercises_all_capabilities() {
+fn live_session_exercises_all_capabilities() {
     let state = Arc::new(Mutex::new(AudioState {
         muted: false,
         volume_pct: 65,
         device_id: "alsa_output.test".into(),
-        revoked_tickets: Vec::new(),
-        allow: true,
-        ticket: "tok-live-1".into(),
+        revoked: false,
     }));
-    let bus = PrivateBus::start(state.clone());
-    let comp_path = bus.dir.path().join("control.broker.live");
+    let dir = PrivateDir::new();
+    let comp_path = dir.dir.path().join("control.broker.live");
     let comp = spawn_mock_compositor(comp_path.clone(), CompositorMode::Normal);
-    let (client_sock, _peer) = bus.client_socket("client.sock");
-    let endpoints = endpoints_for(&bus, comp_path);
+    let (client_sock, _peer) = dir.client_socket("client.sock");
+    let endpoints = endpoints_for(&dir, comp_path);
     let caps = [
         "inspect",
         "capture",
@@ -229,7 +225,8 @@ fn approved_live_session_exercises_all_capabilities() {
         "audio.inspect",
         "audio.set_muted",
     ];
-    let mut live = open_session(&endpoints, &client_sock, "sess-1", &caps).expect("live session");
+    let mut live =
+        open_session((&endpoints, &client_sock), "sess-1", &caps, state.clone()).expect("live");
     assert_eq!(
         live.delivery_modes(),
         vec![Delivery::Handle, Delivery::Inline, Delivery::File]
@@ -241,58 +238,47 @@ fn approved_live_session_exercises_all_capabilities() {
     drop(live);
     images.purge();
     assert!(!export_path.exists());
-    wait_for_ticket_revocation(&state, "tok-live-1");
+    assert!(state.lock().expect("state").revoked);
     let _ = comp.join();
 }
 
 #[test]
-fn denied_consent_and_failed_presentation_fail_closed_and_revoke_ticket() {
-    let denied_state = Arc::new(Mutex::new(AudioState::default()));
-    let bus = PrivateBus::start(denied_state);
-    let (client_sock, _peer) = bus.client_socket("client.sock");
-    let endpoints = endpoints_for(&bus, bus.dir.path().join("control.broker.live"));
-    assert!(open_session(&endpoints, &client_sock, "sess-denied", &["inspect"]).is_none());
-
-    let present_state = Arc::new(Mutex::new(AudioState {
-        allow: true,
-        ticket: "tok-present-fail".into(),
-        ..Default::default()
-    }));
-    let bus2 = PrivateBus::start(present_state.clone());
-    let comp_path2 = bus2.dir.path().join("control.broker.live");
-    let comp = spawn_mock_compositor(comp_path2.clone(), CompositorMode::FailPresent);
-    let (client_sock2, _peer2) = bus2.client_socket("client2.sock");
-    let endpoints2 = endpoints_for(&bus2, comp_path2);
+fn failed_compositor_activation_fails_closed_and_revokes_audio() {
+    let state = Arc::new(Mutex::new(AudioState::default()));
+    let dir = PrivateDir::new();
+    let comp_path = dir.dir.path().join("control.broker.live");
+    let comp = spawn_mock_compositor(comp_path.clone(), CompositorMode::FailPresent);
+    let (client_sock, _peer) = dir.client_socket("client.sock");
+    let endpoints = endpoints_for(&dir, comp_path);
     assert!(
         open_session(
-            &endpoints2,
-            &client_sock2,
+            (&endpoints, &client_sock),
             "sess-fail-present",
-            &["inspect"]
+            &["inspect"],
+            state.clone()
         )
         .is_none()
     );
-    wait_for_ticket_revocation(&present_state, "tok-present-fail");
+    assert!(state.lock().expect("state").revoked);
     let _ = comp.join();
 }
 
 #[test]
-fn compositor_revoked_event_purges_exports_and_revokes_shell() {
+fn compositor_revoked_event_purges_exports_and_revokes_audio() {
     let state = Arc::new(Mutex::new(AudioState {
         muted: false,
         volume_pct: 50,
         device_id: "alsa_output.rev".into(),
-        revoked_tickets: Vec::new(),
-        allow: true,
-        ticket: "tok-revoke-1".into(),
+        revoked: false,
     }));
-    let bus = PrivateBus::start(state.clone());
-    let comp_path = bus.dir.path().join("control.broker.live");
+    let dir = PrivateDir::new();
+    let comp_path = dir.dir.path().join("control.broker.live");
     let comp = spawn_mock_compositor(comp_path.clone(), CompositorMode::RevokeAfterCapture);
-    let (client_sock, _peer) = bus.client_socket("client.sock");
-    let endpoints = endpoints_for(&bus, comp_path);
+    let (client_sock, _peer) = dir.client_socket("client.sock");
+    let endpoints = endpoints_for(&dir, comp_path);
     let caps = ["inspect", "capture", "audio.set_muted"];
-    let mut live = open_session(&endpoints, &client_sock, "sess-rev", &caps).expect("live");
+    let mut live =
+        open_session((&endpoints, &client_sock), "sess-rev", &caps, state.clone()).expect("live");
     let mut images = ImageStore::with_export_dir(live.export_dir_path().expect("export").into());
     let shot = live
         .ui_screenshot(&screenshot_req(Delivery::File, None), &mut images)
@@ -312,7 +298,7 @@ fn compositor_revoked_event_purges_exports_and_revokes_shell() {
     images.purge();
     assert!(!export_path.exists());
     drop(live);
-    wait_for_ticket_revocation(&state, "tok-revoke-1");
+    assert!(state.lock().expect("state").revoked);
     let _ = comp.join();
 }
 
@@ -335,17 +321,16 @@ fn preflight_sequence_rejects_missing_step_capability() {
         muted: false,
         volume_pct: 40,
         device_id: "alsa_output.seq".into(),
-        allow: true,
-        ticket: "tok-seq-preflight".into(),
-        ..Default::default()
+        revoked: false,
     }));
-    let bus = PrivateBus::start(state);
-    let comp_path = bus.dir.path().join("control.broker.live");
+    let dir = PrivateDir::new();
+    let comp_path = dir.dir.path().join("control.broker.live");
     let comp = spawn_mock_compositor(comp_path.clone(), CompositorMode::Normal);
-    let (client_sock, _peer) = bus.client_socket("client.sock");
-    let endpoints = endpoints_for(&bus, comp_path);
+    let (client_sock, _peer) = dir.client_socket("client.sock");
+    let endpoints = endpoints_for(&dir, comp_path);
     let caps = ["audio.inspect", "audio.set_muted"];
-    let mut live = open_session(&endpoints, &client_sock, "sess-preflight", &caps).expect("live");
+    let mut live =
+        open_session((&endpoints, &client_sock), "sess-preflight", &caps, state).expect("live");
     bind_audio_ref(&mut live);
     let seq = Sequence {
         window: Some("w1".into()),
@@ -364,17 +349,14 @@ fn preflight_sequence_rejects_missing_step_capability() {
 
 #[test]
 fn wait_timeout_preserves_live_session() {
-    let state = Arc::new(Mutex::new(AudioState {
-        allow: true,
-        ticket: "tok-wait-timeout".into(),
-        ..Default::default()
-    }));
-    let bus = PrivateBus::start(state);
-    let comp_path = bus.dir.path().join("control.broker.live");
+    let state = Arc::new(Mutex::new(AudioState::default()));
+    let dir = PrivateDir::new();
+    let comp_path = dir.dir.path().join("control.broker.live");
     let comp = spawn_mock_compositor(comp_path.clone(), CompositorMode::IgnoreWaitSettled);
-    let (client_sock, _peer) = bus.client_socket("client.sock");
-    let endpoints = endpoints_for(&bus, comp_path);
-    let mut live = open_session(&endpoints, &client_sock, "sess-wait", &["inspect"]).expect("live");
+    let (client_sock, _peer) = dir.client_socket("client.sock");
+    let endpoints = endpoints_for(&dir, comp_path);
+    let mut live =
+        open_session((&endpoints, &client_sock), "sess-wait", &["inspect"], state).expect("live");
     let err = live
         .ui_wait(&Wait {
             request_id: None,
@@ -401,22 +383,21 @@ fn sequence_reports_completed_prefix_on_mid_sequence_revocation() {
         muted: false,
         volume_pct: 40,
         device_id: "alsa_output.mid".into(),
-        allow: true,
-        ticket: "tok-mid-seq".into(),
-        ..Default::default()
+        revoked: false,
     }));
-    let bus = PrivateBus::start(state.clone());
-    let comp_path = bus.dir.path().join("control.broker.live");
+    let dir = PrivateDir::new();
+    let comp_path = dir.dir.path().join("control.broker.live");
     let comp = spawn_mock_compositor(comp_path.clone(), CompositorMode::RevokeAfterInput);
-    let (client_sock, _peer) = bus.client_socket("client.sock");
-    let endpoints = endpoints_for(&bus, comp_path);
+    let (client_sock, _peer) = dir.client_socket("client.sock");
+    let endpoints = endpoints_for(&dir, comp_path);
     let caps = [
         "inspect",
         "foreground_input",
         "audio.inspect",
         "audio.set_muted",
     ];
-    let mut live = open_session(&endpoints, &client_sock, "sess-mid", &caps).expect("live");
+    let mut live =
+        open_session((&endpoints, &client_sock), "sess-mid", &caps, state.clone()).expect("live");
     live.desktop_snapshot(&Snapshot {
         scope: None,
         changes_since: None,
@@ -433,7 +414,7 @@ fn sequence_reports_completed_prefix_on_mid_sequence_revocation() {
     };
     assert_eq!(live.run_sequence(&seq), Err((LiveError::Revoked, 1)));
     drop(live);
-    wait_for_ticket_revocation(&state, "tok-mid-seq");
+    assert!(state.lock().expect("state").revoked);
     let _ = comp.join();
 }
 
@@ -446,21 +427,17 @@ fn capture_rejects_unsealed_memfd_and_oversized_byte_len() {
     .into_iter()
     .enumerate()
     {
-        let state = Arc::new(Mutex::new(AudioState {
-            allow: true,
-            ticket: format!("tok-cap-{idx}"),
-            ..Default::default()
-        }));
-        let bus = PrivateBus::start(state);
-        let comp_path = bus.dir.path().join("control.broker.live");
+        let state = Arc::new(Mutex::new(AudioState::default()));
+        let dir = PrivateDir::new();
+        let comp_path = dir.dir.path().join("control.broker.live");
         let comp = spawn_mock_compositor(comp_path.clone(), mode);
-        let (client_sock, _peer) = bus.client_socket("client.sock");
-        let endpoints = endpoints_for(&bus, comp_path);
+        let (client_sock, _peer) = dir.client_socket("client.sock");
+        let endpoints = endpoints_for(&dir, comp_path);
         let mut live = open_session(
-            &endpoints,
-            &client_sock,
+            (&endpoints, &client_sock),
             &format!("sess-cap-{idx}"),
             &["inspect", "capture"],
+            state,
         )
         .expect("live");
         let mut images =
@@ -476,20 +453,16 @@ fn capture_rejects_unsealed_memfd_and_oversized_byte_len() {
 
 #[test]
 fn cross_session_and_post_invalidation_refs_are_rejected() {
-    let state_a = Arc::new(Mutex::new(AudioState {
-        allow: true,
-        ticket: "tok-ref-a".into(),
-        ..Default::default()
-    }));
-    let bus_a = PrivateBus::start(state_a);
-    let comp_a = bus_a.dir.path().join("control.broker.live");
+    let state_a = Arc::new(Mutex::new(AudioState::default()));
+    let dir_a = PrivateDir::new();
+    let comp_a = dir_a.dir.path().join("control.broker.live");
     let handle_a = spawn_mock_compositor(comp_a.clone(), CompositorMode::EmptySecondSnapshot);
-    let (sock_a, _peer_a) = bus_a.client_socket("a.sock");
+    let (sock_a, _peer_a) = dir_a.client_socket("a.sock");
     let mut live_a = open_session(
-        &endpoints_for(&bus_a, comp_a),
-        &sock_a,
+        (&endpoints_for(&dir_a, comp_a), &sock_a),
         "sess-a",
         &["inspect", "window_manage"],
+        state_a,
     )
     .expect("live a");
     live_a
@@ -500,20 +473,16 @@ fn cross_session_and_post_invalidation_refs_are_rejected() {
         })
         .expect("snapshot a1");
 
-    let state_b = Arc::new(Mutex::new(AudioState {
-        allow: true,
-        ticket: "tok-ref-b".into(),
-        ..Default::default()
-    }));
-    let bus_b = PrivateBus::start(state_b);
-    let comp_b = bus_b.dir.path().join("control.broker.live");
+    let state_b = Arc::new(Mutex::new(AudioState::default()));
+    let dir_b = PrivateDir::new();
+    let comp_b = dir_b.dir.path().join("control.broker.live");
     let handle_b = spawn_mock_compositor(comp_b.clone(), CompositorMode::Normal);
-    let (sock_b, _peer_b) = bus_b.client_socket("b.sock");
+    let (sock_b, _peer_b) = dir_b.client_socket("b.sock");
     let mut live_b = open_session(
-        &endpoints_for(&bus_b, comp_b),
-        &sock_b,
+        (&endpoints_for(&dir_b, comp_b), &sock_b),
         "sess-b",
         &["inspect", "window_manage"],
+        state_b,
     )
     .expect("live b");
     assert_eq!(

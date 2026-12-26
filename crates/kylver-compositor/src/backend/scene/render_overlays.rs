@@ -448,7 +448,6 @@ pub(super) struct CursorAndDndEmitCtx<'a> {
     pub(super) hdr_ctx: &'a OutputHdrFrameState,
     pub(super) software_cursor_metrics: Option<(u32, u32, i32, i32)>,
     pub(super) ssd_hover_cursor: SsdCursorIcon,
-    pub(super) broker_badge: bool,
     pub(super) overview_active: bool,
     pub(super) isolating_window: bool,
 }
@@ -529,9 +528,7 @@ fn emit_pointer_cursor(
     let Some((cw, ch, hx, hy)) = ctx.software_cursor_metrics else {
         return;
     };
-    let force_default = ctx.broker_badge
-        || ctx.state.shell.has_visible_overlay_or_launcher()
-        || ctx.overview_active;
+    let force_default = ctx.state.shell.has_visible_overlay_or_launcher() || ctx.overview_active;
     if is_cursor_hidden_on_frame(ctx, force_default) {
         return;
     }
@@ -549,16 +546,6 @@ pub(super) fn emit_dnd_and_cursor_layers(
     let on_output = ctx.viewport.pointer_on_output(local_pointer);
     if on_output {
         emit_dnd_icon_item(items, ctx, local_pointer);
-    }
-    if ctx.broker_badge {
-        super::broker_badge::emit(
-            items,
-            ctx.state,
-            ctx.viewport.scene_output_id,
-            ctx.viewport.src_logical_size,
-        );
-    }
-    if on_output {
         emit_pointer_cursor(items, ctx, local_pointer);
     }
 }

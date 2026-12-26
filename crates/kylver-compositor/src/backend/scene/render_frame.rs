@@ -189,7 +189,6 @@ fn compute_partial_damage_plan(
         software_cursor_metrics: prepared.software_cursor_metrics,
         ssd_hover_cursor: host.ssd_hover.cursor_icon(),
         overview_active: prepared.overview_active,
-        broker_badge: prepared.broker_badge,
         isolating_window,
         is_workspace_sliding: state.reconciler.is_workspace_sliding(),
         hdr_ctx: &prepared.hdr_ctx,
@@ -364,7 +363,6 @@ impl StageBSceneHost {
                 software_cursor_metrics: prepared.software_cursor_metrics,
                 ssd_hover_cursor: self.ssd_hover.cursor_icon(),
                 overview_active: prepared.overview_active,
-                broker_badge: prepared.broker_badge,
                 isolating_window,
             },
         );

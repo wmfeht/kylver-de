@@ -10,7 +10,7 @@ use kylver_protocol::ipc::broker::live::{
     LIVE_PROTOCOL_VERSION, LiveDesktopAction, LiveEvent, LiveInputEvent, LivePointerButton,
     LiveRequest, LiveWindowAction,
 };
-use smithay::backend::input::{ButtonState, KeyState, Keycode};
+use smithay::backend::input::{KeyState, Keycode};
 
 use super::{LiveHarness, all_caps, grant_id, recv_event, send_req};
 
@@ -171,8 +171,6 @@ fn input_super_chords_never_trigger_stop_or_global_shortcuts() {
         panic!("expected action result");
     };
     assert_eq!(res.delivered_events, 1);
-    assert!(h.state.broker_activity);
-    assert!(h.server.broker_for_test().shows_badge());
     h.pump(4);
     assert!(h.app.keys.iter().any(|&(k, s)| k == 1 && s == 1));
     assert!(h.app.keys.iter().any(|&(k, s)| k == 1 && s == 0));
@@ -247,22 +245,6 @@ fn fire_revocation_trigger(
             ));
             h.server.flush_broker_releases(&mut h.state);
         }
-        "badge_click" => {
-            let rect = h
-                .state
-                .broker_badge_rect(h.state.primary_output().expect("out").id, [1280.0, 720.0]);
-            h.state.pointer_location = (
-                f64::from(rect.x + rect.width * 0.5),
-                f64::from(rect.y + rect.height * 0.5),
-            )
-                .into();
-            assert!(h.server.intercept_broker_primary(
-                &h.state,
-                ButtonState::Pressed,
-                || "ptr0".to_owned(),
-            ));
-            h.server.flush_broker_releases(&mut h.state);
-        }
         "client_disconnect" => drop(client_end),
         "revoke_op" => send_req(
             peer,
@@ -279,8 +261,6 @@ fn fire_revocation_trigger(
 fn assert_revoked_and_closed(h: &mut LiveHarness, peer: &mut UnixStream, trigger: &str) {
     assert!(matches!(recv_event(peer), LiveEvent::Revoked { .. }));
     assert_eq!(h.server.broker_for_test().actions.held_counts(), (0, 0));
-    assert!(!h.server.broker_for_test().shows_badge());
-    assert!(!h.state.broker_activity);
     let mut writer = &*peer;
     let _ = kylver_protocol::automation::write_frame(
         &mut writer,
@@ -301,13 +281,7 @@ fn assert_revoked_and_closed(h: &mut LiveHarness, peer: &mut UnixStream, trigger
 
 #[test]
 fn stop_revokes_and_releases_mid_chord_and_mid_drag() {
-    for trigger in [
-        "super_escape",
-        "badge_click",
-        "client_disconnect",
-        "revoke_op",
-        "lock",
-    ] {
+    for trigger in ["super_escape", "client_disconnect", "revoke_op", "lock"] {
         let mut h = LiveHarness::new(&format!("live-stop-{trigger}"));
         let win = h.map_window("org.kylver.drag", 800, 600);
         let pose = h.state.visual_pose(win.id).expect("pose");

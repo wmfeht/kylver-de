@@ -54,7 +54,6 @@ mod network;
 mod observation;
 mod outputs;
 mod overlays;
-mod panel_consent;
 mod panel_layout;
 mod panels;
 mod power;
@@ -361,7 +360,6 @@ pub(super) struct RemoveRecentResult {
 
 struct HostRuntime<T: HostTransport> {
     observation: Option<observation::Observation>,
-    panel_consent: Option<panel_consent::PanelConsent>,
     a11y_wake: Option<calloop::ping::Ping>,
     hub: ServiceHub,
     wayland: T,

@@ -556,7 +556,6 @@ impl KylverState {
     }
 
     fn execute_apply_dpms(&mut self, powered: bool) {
-        self.invalidate_broker_badge();
         let target_output = self.pending_dpms_target_output.take();
         self.pending_dpms_apply = Some((powered, target_output.clone()));
         if let Some(ref output_name) = target_output {
@@ -774,7 +773,6 @@ impl KylverState {
                 self.needs_redraw = true;
             }
             Effect::LockSession => {
-                self.invalidate_broker_badge();
                 self.enforce_lock_entry_lockdown();
             }
             Effect::RespawnBuiltInLocker => {

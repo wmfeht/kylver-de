@@ -24,9 +24,7 @@ impl<T: HostTransport> HostRuntime<T> {
     fn process_event(&mut self, event: WaylandEvent) {
         use WaylandEvent::*;
         match event {
-            consent @ (PanelConsent { .. } | ObservePanel { .. }) => {
-                self.panel_control_event(consent)
-            }
+            observe @ ObservePanel { .. } => self.panel_control_event(observe),
             command @ (LauncherCommand { .. }
             | BarCommand { .. }
             | ShellCommand { .. }
@@ -65,38 +63,17 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn panel_control_event(&mut self, event: WaylandEvent) {
-        use WaylandEvent::*;
-        match event {
-            PanelConsent {
-                target,
-                surface_id,
-                client,
-                decision,
-                deadline,
-            } => {
-                if let (Ok(client), Ok(decision)) = (
-                    std::sync::Arc::try_unwrap(client),
-                    std::sync::Arc::try_unwrap(decision),
-                ) {
-                    self.request_panel_consent(
-                        target,
-                        SurfaceKey::Wayland(surface_id),
-                        client,
-                        decision,
-                        deadline,
-                    );
-                }
+        if let WaylandEvent::ObservePanel {
+            surface_id,
+            reply,
+            deadline,
+        } = event
+        {
+            if let Ok(fd) = std::sync::Arc::try_unwrap(reply) {
+                self.request_observation(SurfaceKey::Wayland(surface_id), fd, deadline);
             }
-            ObservePanel {
-                surface_id,
-                reply,
-                deadline,
-            } => {
-                if let Ok(fd) = std::sync::Arc::try_unwrap(reply) {
-                    self.request_observation(SurfaceKey::Wayland(surface_id), fd, deadline);
-                }
-            }
-            _ => unreachable!("only panel control events are routed here"),
+        } else {
+            unreachable!("only panel control events are routed here");
         }
     }
 
@@ -349,7 +326,6 @@ impl<T: HostTransport> HostRuntime<T> {
         let locked = snapshot.locked;
         if locked {
             self.revoke_observation();
-            self.cancel_panel_consent();
         }
         let _ = self
             .idle_daemon
@@ -373,7 +349,6 @@ impl<T: HostTransport> HostRuntime<T> {
 
     fn gpu_reset(&mut self) {
         self.revoke_observation();
-        self.cancel_panel_consent();
         tracing::info!(target: super::LOG_TARGET, "received compositor gpu_reset; resyncing all panel atlases");
         for panel in self.panels.values_mut() {
             panel.in_flight_seq = None;
@@ -390,7 +365,6 @@ impl<T: HostTransport> HostRuntime<T> {
         let trimmed = output_name.trim();
         let target = (!trimmed.is_empty()).then_some(trimmed);
         if !powered {
-            self.cancel_panel_consent();
             self.hub.monitors().invalidate_cache(target);
         } else if let Some(connector) = target {
             let _ = self
@@ -407,7 +381,6 @@ impl<T: HostTransport> HostRuntime<T> {
         self.idle_daemon.sync_to_service(self.hub.idle());
         if locked {
             self.revoke_observation();
-            self.cancel_panel_consent();
             self.dismiss_hdr_popover();
         }
     }
@@ -451,9 +424,6 @@ impl<T: HostTransport> HostRuntime<T> {
         if panel_id == HDR_POPOVER_SURFACE_ID {
             self.dismiss_hdr_popover();
             return;
-        }
-        if panel_id == crate::luau_host::LUAU_MODAL_SURFACE_ID {
-            self.cancel_panel_consent();
         }
         self.clear_panel_focus(&panel_id);
         let cleared_hover = self.clear_hover(&panel_id);

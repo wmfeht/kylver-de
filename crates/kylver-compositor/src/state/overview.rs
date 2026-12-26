@@ -742,19 +742,17 @@ impl KylverState {
             return;
         }
         let pos = self.pointer_location;
-        let over_badge = self.broker_badge_contains(pos);
-        if !over_badge
-            && self
-                .shell_panel_under_pointer_in_layers(
-                    panel_layer_rank(PanelLayer::Bar),
-                    panel_layer_rank(PanelLayer::Overlay),
-                )
-                .is_some()
+        if self
+            .shell_panel_under_pointer_in_layers(
+                panel_layer_rank(PanelLayer::Bar),
+                panel_layer_rank(PanelLayer::Overlay),
+            )
+            .is_some()
         {
             self.clear_overview_hover();
             return;
         }
-        self.update_overview_hover(over_badge, pos);
+        self.update_overview_hover(pos);
     }
 
     fn forward_overview_motion_to_panel(
@@ -782,12 +780,8 @@ impl KylverState {
 
     fn overview_chrome_hits(
         &mut self,
-        over_badge: bool,
         pt: Point<f32, Logical>,
     ) -> (OverviewFilterBarHit, OverviewTargetStripHit) {
-        if over_badge {
-            return (OverviewFilterBarHit::None, OverviewTargetStripHit::None);
-        }
         let bar_hit = self.overview_filter_bar_hit(pt);
         if bar_hit != OverviewFilterBarHit::None {
             return (bar_hit, OverviewTargetStripHit::None);
@@ -795,18 +789,17 @@ impl KylverState {
         (bar_hit, self.overview_launch_failure_hit(pt))
     }
 
-    fn update_overview_hover(&mut self, over_badge: bool, next: Point<f64, Logical>) {
+    fn update_overview_hover(&mut self, next: Point<f64, Logical>) {
         let pt = (next.x as f32, next.y as f32).into();
-        let (bar_hit, strip_hit) = self.overview_chrome_hits(over_badge, pt);
+        let (bar_hit, strip_hit) = self.overview_chrome_hits(pt);
         self.set_overview_stash_hovered(bar_hit == OverviewFilterBarHit::StashToggle);
         self.set_overview_launch_button_hovered(match strip_hit {
             OverviewTargetStripHit::Retry => Some(OverviewLaunchFailureAction::Retry),
             OverviewTargetStripHit::EditSearch => Some(OverviewLaunchFailureAction::EditSearch),
             OverviewTargetStripHit::None | OverviewTargetStripHit::Strip => None,
         });
-        let blocked = over_badge
-            || bar_hit != OverviewFilterBarHit::None
-            || strip_hit != OverviewTargetStripHit::None;
+        let blocked =
+            bar_hit != OverviewFilterBarHit::None || strip_hit != OverviewTargetStripHit::None;
         let hovered = (!blocked)
             .then(|| self.overview_item_at(pt.x, pt.y))
             .flatten();
@@ -831,13 +824,10 @@ impl KylverState {
             return;
         }
 
-        let over_badge = self.broker_badge_contains(next);
-        if !over_badge
-            && let Some(panel_hit) = self.shell_panel_under_pointer_in_layers(
-                panel_layer_rank(PanelLayer::Bar),
-                panel_layer_rank(PanelLayer::Overlay),
-            )
-        {
+        if let Some(panel_hit) = self.shell_panel_under_pointer_in_layers(
+            panel_layer_rank(PanelLayer::Bar),
+            panel_layer_rank(PanelLayer::Overlay),
+        ) {
             self.forward_overview_motion_to_panel(panel_hit, next, time_msec);
             return;
         }
@@ -858,7 +848,7 @@ impl KylverState {
             pointer.frame(self);
         }
         self.sync_cursor_output_membership();
-        self.update_overview_hover(over_badge, next);
+        self.update_overview_hover(next);
     }
 
     fn hit_test_tab_strip_entry(

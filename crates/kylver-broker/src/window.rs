@@ -24,12 +24,6 @@ use crate::scene::Channel;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowMode {
-    Fixed,
-    Updates,
-}
-
 fn valid(scene: &WindowScene) -> bool {
     let [_, _, width, height] = scene.bounds_logical;
     scene.structural_revision != 0 && scene.scale_120 != 0 && width > 0 && height > 0
@@ -38,7 +32,6 @@ fn valid(scene: &WindowScene) -> bool {
 pub struct WindowInspection {
     watch: Channel,
     scene: WindowScene,
-    update_revision: Option<u64>,
     surface: String,
     cursor: Option<Cursor>,
     grant: Option<Arc<()>>,
@@ -62,21 +55,16 @@ impl WindowInspection {
         if scene.scope != scope {
             return None;
         }
-        Self::new(watch, scene, WindowMode::Fixed)
+        Self::new(watch, scene)
     }
 
-    pub(crate) fn current(&self) -> bool {
-        self.watch.current()
-    }
-
-    pub(crate) fn new(watch: Channel, scene: WindowScene, mode: WindowMode) -> Option<Self> {
+    pub(crate) fn new(watch: Channel, scene: WindowScene) -> Option<Self> {
         if !valid(&scene) {
             return None;
         }
         Some(Self {
             watch,
             scene,
-            update_revision: (mode == WindowMode::Updates).then_some(1),
             surface: format!("s{:016x}", RandomState::new().hash_one(0u8)),
             cursor: None,
             grant: None,
@@ -105,32 +93,6 @@ impl WindowInspection {
         }
         refs.invalidate(&self.access().target);
         Err(ErrorCode::Revoked)
-    }
-
-    fn continuous(&self, next: &WindowScene) -> bool {
-        valid(next)
-            && next.scope == self.scene.scope
-            && next.focused
-            && next.output_id == self.scene.output_id
-            && next.output_epoch == self.scene.output_epoch
-            && next.structural_revision >= self.scene.structural_revision
-    }
-
-    async fn refresh(&mut self, refs: &mut References) -> Option<bool> {
-        let (Some(revision), Some(_)) = (self.update_revision, self.cursor) else {
-            return Some(false);
-        };
-        let (scene, next) = self.watch.refresh_window().await?;
-        if next == revision {
-            return (scene == self.scene).then_some(false);
-        }
-        if next < revision || !self.continuous(&scene) {
-            return None;
-        }
-        refs.retire_surface(&self.surface);
-        self.scene = scene;
-        self.update_revision = Some(next);
-        Some(true)
     }
 
     fn since(&self, command: Command) -> Result<Option<Cursor>, ErrorCode> {
@@ -165,23 +127,15 @@ impl WindowInspection {
         let cancellation = permit.cancellation().clone();
         self.check_watch(refs, &cancellation)?;
         let since = self.since(request.command)?;
-        let Some(changed) = self.refresh(refs).await else {
-            refs.invalidate(&access.target);
-            return Err(ErrorCode::Revoked);
-        };
         let delivery = Delivery {
             caller,
             access: &access,
             permit,
             now: Instant::now(),
         };
-        let cursor = match self.cursor {
-            Some(Cursor(last)) if changed => {
-                Cursor(last.checked_add(1).ok_or(ErrorCode::Internal)?)
-            }
-            Some(current) => current,
-            None => Cursor(RandomState::new().hash_one(0u8) >> 12),
-        };
+        let cursor = self
+            .cursor
+            .unwrap_or_else(|| Cursor(RandomState::new().hash_one(0u8) >> 12));
         let result = self.reply(refs, delivery, request.id, cursor, since == Some(cursor));
         self.check_watch(refs, &cancellation)?;
         let reply = result?;

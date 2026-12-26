@@ -2,13 +2,13 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use kylver_broker::live_session::atspi::is_password_role;
 use zbus::{Address, Connection, connection::Builder, zvariant::OwnedObjectPath};
 
-use crate::mock::{AudioState, PrivateBus};
+use std::os::unix::net::{UnixListener, UnixStream};
 
 pub const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 pub const FRAME_PATH: &str = "/org/example/win/1";
@@ -210,8 +210,41 @@ impl MockComponent {
     }
 }
 
+pub struct PrivateSessionBus {
+    child: Child,
+    pub address: Address,
+    pub dir: tempfile::TempDir,
+}
+
+impl Drop for PrivateSessionBus {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl PrivateSessionBus {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().expect("dir");
+        let (child, address) = spawn_dbus_daemon(&dir, "bus");
+        Self {
+            child,
+            address,
+            dir,
+        }
+    }
+
+    pub fn client_socket(&self, name: &str) -> (UnixStream, UnixStream) {
+        let path = self.dir.path().join(name);
+        let listener = UnixListener::bind(&path).expect("bind");
+        let peer = UnixStream::connect(&path).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        (server, peer)
+    }
+}
+
 pub struct AtSpiHarness {
-    pub session_bus: PrivateBus,
+    pub session_bus: PrivateSessionBus,
     pub metrics: Arc<AtSpiMetrics>,
     a11y_daemon: Child,
     _dir: tempfile::TempDir,
@@ -242,14 +275,8 @@ impl AtSpiHarness {
     }
 
     fn start_with_nodes(nodes: Vec<(&'static str, MockNodeSpec)>) -> Self {
-        let state = Arc::new(Mutex::new(AudioState {
-            allow: true,
-            ticket: "tok-atspi-1".into(),
-            device_id: "alsa_output.atspi".into(),
-            ..Default::default()
-        }));
         let metrics = Arc::new(AtSpiMetrics::default());
-        let session_bus = PrivateBus::start(state);
+        let session_bus = PrivateSessionBus::start();
         let dir = tempfile::tempdir().expect("a11y dir");
         let (a11y_daemon, a11y_addr) = spawn_dbus_daemon(&dir, "a11y-bus");
         let rt = tokio::runtime::Builder::new_multi_thread()

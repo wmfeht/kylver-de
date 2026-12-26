@@ -21,7 +21,6 @@ impl Scene {
     fn request_tree(&mut self) -> (UnixStream, UnixDatagram) {
         self.grant();
         let peer = self.observe(self.scope);
-        assert!(self.state.broker_activity);
         assert!(self.server.has_active_io());
         let (id, fd) = self.shell.2.observations.pop().expect("observation");
         assert_eq!(id, self.bar_surface_id);
@@ -73,7 +72,6 @@ fn broker_scene_observes_only_a_new_accepted_frame_then_watches_it() {
     scene.commit_bar(4);
     scene.poll();
     revoked(peer);
-    assert!(!scene.state.broker_activity);
 }
 
 #[test]
@@ -182,7 +180,6 @@ fn broker_scene_stop_closes_pending_reply_even_during_renderer_commit() {
     revoked(peer);
     assert!(reply.send(b"late").is_err());
     scene.poll();
-    assert!(!scene.state.broker_activity);
 }
 
 #[test]

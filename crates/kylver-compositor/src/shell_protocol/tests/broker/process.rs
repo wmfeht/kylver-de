@@ -14,8 +14,6 @@ use smithay::reexports::wayland_server::{Display, Resource};
 use super::*;
 use crate::shell_protocol::{ShellPanelRecord, spawn_trusted_shell_for_state};
 
-#[cfg(debug_assertions)]
-mod consent;
 mod queries;
 
 const BUNDLED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");

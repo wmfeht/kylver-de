@@ -341,11 +341,6 @@ fn trigger_bar_revocation(host: &mut Host, reason: &str) {
             });
             host.set_panel_visibility(LUAU_MODAL_SURFACE_ID, true);
         }
-        "agent_consent" => {
-            let (prompt, _) = kylver_services::ConsentPrompt::channel("agent".into());
-            assert!(host.active_modal.open_agent_consent(prompt));
-            host.set_panel_visibility(LUAU_MODAL_SURFACE_ID, true);
-        }
         "lock" => {
             host.wayland.push_event(WaylandEvent::LockStateChanged {
                 locked: true,
@@ -434,7 +429,6 @@ fn status_bar_observation_redacts_secrets_and_revokes_on_protected_modals_lock_h
     for reason in [
         "polkit",
         "portal_picker",
-        "agent_consent",
         "lock",
         "hide",
         "protect",
@@ -584,10 +578,7 @@ fn service_observation_projects_live_audio_and_tracks_revisions() {
 
 #[test]
 fn service_observation_fails_closed_for_all_blockers() {
-    use crate::host::service_observation::{
-        ObservationBlocker, ObservationGate, project_service_observation,
-        project_service_observation_status,
-    };
+    use crate::host::service_observation::ObservationBlocker;
 
     let (mut host, _) = new_test_host(DisplayCutouts::empty());
     modals::mount_protected_modal(&mut host);
@@ -606,11 +597,7 @@ fn service_observation_fails_closed_for_all_blockers() {
     });
     host.process_wayland_events();
 
-    for ext_id in [
-        POLKIT_MODAL_EXTENSION_ID,
-        PORTAL_PICKER_MODAL_EXTENSION_ID,
-        "kylver.agent-consent",
-    ] {
+    for ext_id in [POLKIT_MODAL_EXTENSION_ID, PORTAL_PICKER_MODAL_EXTENSION_ID] {
         host.active_modal.set(crate::ActiveModal {
             ext_id: ext_id.to_owned(),
             args: serde_json::Value::Null,
@@ -624,17 +611,4 @@ fn service_observation_fails_closed_for_all_blockers() {
     host.set_panel_visibility(LUAU_MODAL_SURFACE_ID, true);
     assert_service_blocked(&host, true, ObservationBlocker::PanelProtected);
     host.set_panel_visibility(LUAU_MODAL_SURFACE_ID, false);
-
-    let snap = host.hub.snapshot();
-    let consent_gate = ObservationGate {
-        locked: false,
-        protected_modal: false,
-        panel_consent: true,
-        panel_protected: false,
-        allowed: true,
-    };
-    assert!(project_service_observation(&snap, consent_gate).is_none());
-    let status = project_service_observation_status(&snap, consent_gate);
-    assert_eq!(status.blocker, Some(ObservationBlocker::PanelConsent));
-    assert!(status.default_sink.is_none());
 }

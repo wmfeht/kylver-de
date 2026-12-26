@@ -369,15 +369,6 @@ fn init_wayland_and_state(
         config.keybinds_path.clone(),
         config.settings_socket_path.clone(),
     )?;
-    #[cfg(debug_assertions)]
-    if crate::ipc::stop_drill_requested()
-        || crate::ipc::audio_demo_requested()
-        || crate::ipc::panel_inspection_requested()
-        || crate::ipc::window_inspection_requested()
-        || crate::ipc::launcher_inspection_requested()
-    {
-        state.suppress_activation_env = true;
-    }
     state.set_presentation_clock_id(hw.dev.presentation_clk_id);
     state.max_outcome_strength = Some(kylver_protocol::automation::OutcomeStrength::Presented);
     Ok((

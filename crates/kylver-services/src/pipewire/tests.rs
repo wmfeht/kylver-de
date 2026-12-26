@@ -484,7 +484,7 @@ sleep 30
 
 #[cfg(debug_assertions)]
 #[test]
-fn agent_consent_requires_an_unambiguous_observed_default_sink() {
+fn inspect_default_output_requires_an_unambiguous_observed_default_sink() {
     use serde_json::json;
     let metadata = json!({"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},
         "metadata":[{"subject":0,"key":"default.audio.sink","value":{"name":"sink"}}]});

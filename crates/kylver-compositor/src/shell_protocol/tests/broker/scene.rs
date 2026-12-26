@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-#[cfg(debug_assertions)]
-mod activity;
-mod badge;
 mod bar;
-mod consent;
 mod coverage;
-#[cfg(debug_assertions)]
-mod inspection;
 mod observation;
 mod routing;
 
@@ -195,39 +189,6 @@ fn revoked(mut peer: UnixStream) {
     let mut bytes = Vec::new();
     peer.read_to_end(&mut bytes).expect("closed");
     assert_eq!(bytes, b"{\"event\":\"revoked\"}\n");
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn broker_scene_panel_readiness_requires_a_committed_idle_bar_and_consent_manager() {
-    for version in [12, 13, 14] {
-        let mut scene = Scene::with_version(version);
-        scene.server.enable_panel_consent_for_test();
-        let _modal = mount_panel(
-            &scene.shell.2,
-            &scene.shell.1.handle(),
-            "luau-modal",
-            PanelRole::Modal,
-            PanelLayer::Overlay,
-        );
-        let output = scene.state.primary_output().expect("output").id;
-        let bar = scene.panel_mut();
-        bar.output_id = Some(output);
-        bar.output_name = Some("DP-1".into());
-        bar.panel_key = "bar:DP-1".into();
-        scene.pump_bar();
-        assert!(probe(&mut scene.server, &mut scene.state).is_empty());
-
-        scene.commit_bar(1);
-        let expected = if version == 14 { READY } else { &[] };
-        assert_eq!(probe(&mut scene.server, &mut scene.state), expected);
-        scene.state.track_renderer_buffers = true;
-        scene.commit_bar(2);
-        assert!(probe(&mut scene.server, &mut scene.state).is_empty());
-        scene.state.track_renderer_buffers = false;
-        scene.commit_bar(3);
-        assert_eq!(probe(&mut scene.server, &mut scene.state), expected);
-    }
 }
 
 #[test]
@@ -566,29 +527,21 @@ mod stop {
 }
 
 #[test]
-fn broker_scene_badge_tracks_access_without_exposing_partial_requests() {
+fn broker_scene_suspends_and_cleans_up_panel_watches() {
     let mut scene = Scene::new();
     let peer = open(&scene.server);
     scene.poll();
-    assert!(!scene.state.broker_activity);
     drop(peer);
     scene.grant();
     assert!(scene.server.needs_poll(&scene.state));
-    assert!(scene.server.poll(&mut scene.state));
-    assert!(scene.state.broker_activity);
-    assert!(!scene.server.poll(&mut scene.state));
     let peer = scene.inspect(scene.scope);
     assert!(matches!(event(&peer), Event::Panel(_)));
-    assert!(scene.state.broker_activity);
     scene.server.suspend_broker(&scene.state);
     revoked(peer);
     assert!(!scene.server.has_active_io());
-    assert!(scene.server.needs_poll(&scene.state));
-    assert!(scene.server.poll(&mut scene.state));
-    assert!(!scene.state.broker_activity);
     assert!(!scene.server.needs_poll(&scene.state));
     let peer = scene.subscribe();
     drop(peer);
-    assert!(scene.server.poll(&mut scene.state));
-    assert!(!scene.state.broker_activity);
+    scene.server.poll(&mut scene.state);
+    assert!(!scene.server.has_active_io());
 }

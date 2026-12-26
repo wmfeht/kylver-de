@@ -36,9 +36,6 @@ fn main() -> Result<()> {
 }
 
 fn run_cli(args: &[std::ffi::OsString]) -> Result<()> {
-    if let Some(result) = maybe_run_demo_cli(args) {
-        return result;
-    }
     let strs: Vec<_> = args.iter().map(|s| s.to_str()).collect();
     match strs.as_slice() {
         [] => listen(Session::new),
@@ -60,28 +57,6 @@ fn run_cli(args: &[std::ffi::OsString]) -> Result<()> {
     }
 }
 
-fn maybe_run_demo_cli(args: &[std::ffi::OsString]) -> Option<Result<()>> {
-    #[cfg(debug_assertions)]
-    {
-        let [flag] = args else {
-            return None;
-        };
-        let ctor: fn(Instant) -> Session = match flag.to_str()? {
-            "--demo-audio-inspection" => Session::audio_demo,
-            "--demo-panel-inspection" => Session::panel_demo,
-            "--demo-launcher-inspection" => Session::launcher_demo,
-            "--demo-window-inspection" => Session::window_demo,
-            _ => return None,
-        };
-        Some(listen(ctor))
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        let _ = args;
-        None
-    }
-}
-
 fn run_decisions_cli(socket: &Path, rest: &[std::ffi::OsString]) -> Result<()> {
     let config = match rest {
         [] => None,
@@ -93,10 +68,6 @@ fn run_decisions_cli(socket: &Path, rest: &[std::ffi::OsString]) -> Result<()> {
 
 fn print_help() -> Result<()> {
     println!("{USAGE}");
-    #[cfg(debug_assertions)]
-    println!(
-        "       kylver-broker --demo-audio-inspection | --demo-panel-inspection | --demo-launcher-inspection | --demo-window-inspection"
-    );
     Ok(())
 }
 
@@ -155,7 +126,6 @@ impl Read for Reader<'_> {
 
 enum FrameOutcome {
     Reply(Reply),
-    Handled,
     Close,
 }
 
@@ -168,31 +138,7 @@ fn is_fatal_reply(reply: &Reply) -> bool {
     })
 }
 
-fn maybe_handle_demo(
-    stream: &UnixStream,
-    deadline: Instant,
-    session: &mut Session,
-    value: &Value,
-) -> Result<bool> {
-    #[cfg(debug_assertions)]
-    {
-        if let Some((id, name)) = session.take_audio_request(value)
-            && kylver_broker::consent::deliver_audio_demo(stream, name, id, deadline)?
-        {
-            return Ok(true);
-        }
-        if session.deliver_panel(stream, value)? || session.deliver_window(stream, value)? {
-            return Ok(true);
-        }
-    }
-    #[cfg(not(debug_assertions))]
-    let _ = (stream, deadline, session, value);
-    Ok(false)
-}
-
 struct SessionLoop<'a> {
-    stream: &'a UnixStream,
-    deadline: Instant,
     session: Session,
     owner: Option<&'a UnixStream>,
 }
@@ -230,8 +176,6 @@ fn handle_frame(
     };
     if let Some(launcher) = ctx.owner {
         sandbox::check_owner(launcher)?;
-    } else if maybe_handle_demo(ctx.stream, ctx.deadline, &mut ctx.session, &value)? {
-        return Ok(FrameOutcome::Handled);
     }
     Ok(FrameOutcome::Reply(ctx.session.dispatch(value)))
 }
@@ -243,12 +187,7 @@ fn serve_session(
     owner: Option<&UnixStream>,
 ) -> Result<()> {
     session.set_client(stream.try_clone().ok());
-    let mut ctx = SessionLoop {
-        stream,
-        deadline,
-        session,
-        owner,
-    };
+    let mut ctx = SessionLoop { session, owner };
     let mut can_mint = owner.is_none();
     let mut reader = BufReader::new(Reader {
         stream,
@@ -263,10 +202,6 @@ fn serve_session(
         }
         let reply = match handle_frame(&mut ctx, frame)? {
             FrameOutcome::Reply(reply) => reply,
-            FrameOutcome::Handled => {
-                can_mint = false;
-                continue;
-            }
             FrameOutcome::Close => return Ok(()),
         };
         can_mint = false;

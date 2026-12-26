@@ -419,11 +419,11 @@ mise run test -- "${exclude[@]}" --test "$app" -- --ignored --nocapture "${app}_
 '''
 
 [tasks.test-panel-inspection]
-description = "Verify panel inspection with private shell, broker and CLI processes"
+description = "Verify isolated panel inspection with a private shell process"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --workspace --bin kylver-shell --bin kylverctl --bin kylver-broker --all-features
+cargo build --workspace --bin kylver-shell --all-features
 exclude=()
 for crate in crates/*; do
   if [[ "$crate" != crates/kylver-compositor ]]; then
@@ -431,17 +431,12 @@ for crate in crates/*; do
   fi
 done
 KYLVER_SHELL_BIN="$(realpath -e "${CARGO_TARGET_DIR:-target}/debug/kylver-shell")"
-tmp="$(mktemp -d /tmp/kylver-panel.XXXXXXXX)"
-trap 'rm -rf "$tmp"' EXIT
-KYLVERCTL_BIN="$tmp/kylverctl"
-install -m 700 "${CARGO_TARGET_DIR:-target}/debug/kylverctl" "$KYLVERCTL_BIN"
-KYLVER_BROKER_BIN="$(realpath -e "${CARGO_TARGET_DIR:-target}/debug/kylver-broker")"
-export KYLVER_SHELL_BIN KYLVERCTL_BIN KYLVER_BROKER_BIN
+export KYLVER_SHELL_BIN
 mise run test -- "${exclude[@]}" --lib -- --ignored panel_process_
 '''
 
 [tasks.test-audio-inspection]
-description = "Verify single-use Audio observations against a private PipeWire server"
+description = "Verify Audio observations against a private PipeWire server"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -459,42 +454,6 @@ for crate in crates/*; do
 done
 CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true mise run test -- "${exclude[@]}" --lib -- --ignored inspect_private_pipewire_default
 '''
-
-[tasks.demo-automation-audio]
-description = "Rehearse one protected Audio read (allow, deny, stop or expire) on nested or DRM"
-raw_args = true
-interactive = true
-run = "./scripts/demo-automation-audio.sh"
-
-[tasks.demo-automation-panel]
-description = "Rehearse private status bar inspection (allow, updates, deny, stop or expire) on nested or DRM"
-raw_args = true
-interactive = true
-run = "./scripts/demo-automation-panel.sh"
-
-[tasks.demo-automation-window]
-description = "Rehearse private window inspection (allow, updates, updates-expire, deny, stop or expire) on a nested desktop"
-raw_args = true
-interactive = true
-run = "./scripts/demo-automation-panel.sh --window"
-
-[tasks.demo-automation-xwayland]
-description = "Rehearse XWayland window replacement and inspection (allow, updates, updates-expire, deny, stop or expire) on a nested desktop"
-raw_args = true
-interactive = true
-run = "./scripts/demo-automation-panel.sh --xwayland"
-
-[tasks.demo-automation-launcher]
-description = "Rehearse launcher selection updates (allow, deny, stop or expire) on a nested desktop"
-raw_args = true
-interactive = true
-run = "./scripts/demo-automation-panel.sh --launcher"
-
-[tasks.demo-automation-stop]
-description = "Rehearse the STOP badge without granting desktop access (nested or drm)"
-raw_args = true
-interactive = true
-run = "./scripts/demo-automation-stop.sh"
 
 [tasks.demo-strata]
 description = "Navigate Strata on a private Wayland display and save screenshots (--show for a live preview)"

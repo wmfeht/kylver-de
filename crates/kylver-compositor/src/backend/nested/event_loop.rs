@@ -59,12 +59,6 @@ impl ApplicationHandler for FrameEventCollector<'_> {
 
 impl NestedBackend {
     pub(super) fn run_loop(&mut self) -> anyhow::Result<()> {
-        #[cfg(debug_assertions)]
-        if std::env::var_os("KYLVER_TEST_NESTED_STOP_ESCAPE").is_some_and(|v| v == "1")
-            && let Some(ipc) = &mut self.session.ipc_server
-        {
-            ipc.enable_nested_stop_escape();
-        }
         if std::env::var_os("KYLVER_NESTED_SIMULATE_HDR").is_some_and(|v| v == "1") {
             self.state.simulated_nested_hdr = true;
             info!(
@@ -177,11 +171,6 @@ impl NestedBackend {
     }
 
     fn set_host_cursor(&self, icon: SsdCursorIcon) {
-        let icon = if self.state.broker_activity {
-            SsdCursorIcon::Default
-        } else {
-            icon
-        };
         self.window.set_cursor(map_ssd_cursor_icon(icon));
     }
 
@@ -263,22 +252,9 @@ impl NestedBackend {
     }
 
     fn poll_services(&mut self) {
-        let was_active = self.state.broker_activity;
-        if self.state.broker_badge_presented()
-            && (!self.window.has_focus() || self.window.is_minimized() == Some(true))
-        {
-            self.state.invalidate_broker_badge();
-            if let Some(ipc) = &mut self.session.ipc_server {
-                ipc.suspend_broker(&self.state);
-                ipc.flush_broker_releases(&mut self.state);
-            }
-        }
         if let Some(ref mut srv) = self.session.ipc_server
             && srv.poll_with_accept_limit(&mut self.state, ACCEPTS_PER_LISTENER)
         {
-            if was_active != self.state.broker_activity {
-                self.set_host_cursor(self.graphics.scene.ssd_hover.cursor_icon());
-            }
             self.needs_redraw = true;
         }
 

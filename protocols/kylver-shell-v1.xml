@@ -568,94 +568,66 @@
     </event>
 
     <event name="request_panel_consent" since="13">
-      <description summary="request protected consent to inspect one offline status bar">
-        Identify the caller from the accepted client socket without reading or
-        writing it. Ask only for the visible status bar on this surface. On
-        the private decision stream, send one byte (1 for allow, 0 for deny)
-        and close. Cancellation, expiry after 15 seconds, loss of the surface
-        or an invalid request must never produce an allow byte. Closing the
-        stream without a reply denies the request.
+      <description summary="retired; no longer emitted by the compositor">
+        Retained solely to preserve opcode numbering for later events.
       </description>
       <arg name="wl_surface_id" type="uint" summary="protocol object ID of the shell's wl_surface"/>
-      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
-      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+      <arg name="client" type="fd" summary="unused"/>
+      <arg name="decision" type="fd" summary="unused"/>
     </event>
 
     <event name="request_panel_updates_consent" since="14">
-      <description summary="request protected consent to inspect changes to one offline status bar">
-        Use the caller identification, decision stream and expiry rules of
-        request_panel_consent. Explicitly ask to include updates to this bar
-        in at most eight reads over ten seconds. A decision for the older
-        single-frame request cannot authorize updates.
+      <description summary="retired; no longer emitted by the compositor">
+        Retained solely to preserve opcode numbering for later events.
       </description>
       <arg name="wl_surface_id" type="uint" summary="protocol object ID of the shell's wl_surface"/>
-      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
-      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+      <arg name="client" type="fd" summary="unused"/>
+      <arg name="decision" type="fd" summary="unused"/>
     </event>
 
     <event name="request_window_consent" since="15">
-      <description summary="request protected consent for one focused native window">
-        Use the caller identification, decision stream and expiry rules of
-        request_panel_consent. The bar identifies the output only. Ask for
-        up to eight reads of one fixed snapshot of window geometry, focus
-        and input routing over ten seconds. A bar decision cannot authorize
-        a window and a window decision cannot authorize the bar.
+      <description summary="retired; no longer emitted by the compositor">
+        Retained solely to preserve opcode numbering for later events.
       </description>
       <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
-      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
-      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+      <arg name="client" type="fd" summary="unused"/>
+      <arg name="decision" type="fd" summary="unused"/>
     </event>
 
     <event name="request_window_updates_consent" since="16">
-      <description summary="request protected consent for updates to one focused native window">
-        Use the caller identification, decision stream and expiry rules of
-        request_panel_consent. The bar identifies the output only. Explicitly
-        ask to include changes to bounds, focus and input routing for the
-        same focused native window in at most eight reads over ten seconds.
-        A decision for a fixed snapshot cannot authorize updates.
+      <description summary="retired; no longer emitted by the compositor">
+        Retained solely to preserve opcode numbering for later events.
       </description>
       <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
-      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
-      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+      <arg name="client" type="fd" summary="unused"/>
+      <arg name="decision" type="fd" summary="unused"/>
     </event>
 
     <event name="request_launcher_consent" since="17">
-      <description summary="request protected consent for launcher selection updates">
-        Use the caller identification, decision stream and expiry rules of
-        request_panel_consent. The bar identifies the output only. Ask for
-        selection, visible option geometry and input routing for the same
-        visible launcher in at most eight reads over ten seconds. Exclude
-        names, search text, images and actions.
+      <description summary="retired; no longer emitted by the compositor">
+        Retained solely to preserve opcode numbering for later events.
       </description>
       <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
-      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
-      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+      <arg name="client" type="fd" summary="unused"/>
+      <arg name="decision" type="fd" summary="unused"/>
     </event>
 
     <event name="request_xwayland_window_consent" since="18">
-      <description summary="request protected consent for one focused XWayland window">
-        Use the caller identification, decision stream and expiry rules of
-        request_panel_consent. The bar identifies the output only. Ask for
-        up to eight reads of one fixed snapshot of window geometry, focus
-        and input routing over ten seconds. A native window decision cannot
-        authorize an XWayland window.
+      <description summary="retired; no longer emitted by the compositor">
+        Retained solely to preserve opcode numbering for later events.
       </description>
       <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
-      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
-      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+      <arg name="client" type="fd" summary="unused"/>
+      <arg name="decision" type="fd" summary="unused"/>
     </event>
 
     <event name="request_xwayland_window_updates_consent" since="18">
-      <description summary="request protected consent for updates to one focused XWayland window">
-        Use the caller identification, decision stream and expiry rules of
-        request_panel_consent. The bar identifies the output only. Explicitly
-        ask to include changes to bounds, focus and input routing for the
-        same focused XWayland window in at most eight reads over ten seconds.
-        A decision for a fixed snapshot cannot authorize updates.
+      <description summary="retired; no longer emitted by the compositor">
+        Retained solely to preserve opcode numbering for later events.
       </description>
       <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
-      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
-      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+      <arg name="client" type="fd" summary="unused"/>
+      <arg name="decision" type="fd" summary="unused"/>
     </event>
 
     <event name="launch_desktop_app_tracked" since="19">

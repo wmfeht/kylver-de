@@ -12,7 +12,6 @@
 //! `wgpu::Queue::submit` batch.
 
 mod backdrop;
-mod broker_badge;
 mod capture;
 mod crossfade;
 mod cursor;

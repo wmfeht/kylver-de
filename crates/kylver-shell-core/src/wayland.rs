@@ -50,7 +50,7 @@ mod text_input;
 
 pub use axis::{PointerAxisState, WHEEL_DETENT_POINTS};
 pub use client::{WaylandClientError, WaylandShellClient};
-pub use events::{InspectionTarget, TrackedTouchEvent, WaylandEvent};
+pub use events::{TrackedTouchEvent, WaylandEvent};
 use keyboard::XkbState;
 pub use keyboard::{KeyRepeatInfo, translate_xkb_key};
 pub use pointer::translate_linux_button;
@@ -626,77 +626,19 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
         _qh: &QueueHandle<Self>,
     ) {
         use kylver_shell_manager_v1::Event;
-        let (target, surface, client, decision) = match event {
+        match event {
             Event::ObservePanel {
                 wl_surface_id,
                 reply,
             } => {
                 state.observe_panel(manager, conn, wl_surface_id, reply);
-                return;
             }
-            Event::RequestPanelUpdatesConsent {
-                wl_surface_id,
-                client,
-                decision,
-            } => (InspectionTarget::StatusBar, wl_surface_id, client, decision),
-            #[cfg(debug_assertions)]
-            Event::RequestWindowConsent {
-                wl_surface_id,
-                client,
-                decision,
-            } => (
-                InspectionTarget::FocusedWindow,
-                wl_surface_id,
-                client,
-                decision,
-            ),
-            #[cfg(debug_assertions)]
-            Event::RequestWindowUpdatesConsent {
-                wl_surface_id,
-                client,
-                decision,
-            } => (
-                InspectionTarget::FocusedWindowUpdates,
-                wl_surface_id,
-                client,
-                decision,
-            ),
-            #[cfg(debug_assertions)]
-            Event::RequestXwaylandWindowConsent {
-                wl_surface_id,
-                client,
-                decision,
-            } => (
-                InspectionTarget::XWaylandWindow,
-                wl_surface_id,
-                client,
-                decision,
-            ),
-            #[cfg(debug_assertions)]
-            Event::RequestXwaylandWindowUpdatesConsent {
-                wl_surface_id,
-                client,
-                decision,
-            } => (
-                InspectionTarget::XWaylandWindowUpdates,
-                wl_surface_id,
-                client,
-                decision,
-            ),
-            #[cfg(debug_assertions)]
-            Event::RequestLauncherConsent {
-                wl_surface_id,
-                client,
-                decision,
-            } => (InspectionTarget::Launcher, wl_surface_id, client, decision),
             event => {
                 if let Some(event) = manager::manager_event(manager, event) {
                     state.events.push_back(event);
                 }
-                return;
             }
-        };
-        state.panel_consent(manager, conn, surface, target, client, decision);
+        }
     }
 }
 

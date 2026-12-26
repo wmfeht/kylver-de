@@ -459,21 +459,6 @@ fn poll_ready_ipc(rt: &mut DrmRuntime, readiness: super::runtime::DrmLoopReadine
     if !readiness.should_poll_ipc(srv.needs_poll(&rt.state)) {
         return;
     }
-    if rt.state.broker_activity {
-        #[cfg(debug_assertions)]
-        let already_presented = rt.state.broker_badge_presented();
-        // Only VBlank promotes a submitted frame to current_frame.
-        rt.state.record_broker_badge_frames(|id| {
-            rt.outputs
-                .get(&id)?
-                .active_frame(rt.session_active)?
-                .broker_badge
-        });
-        #[cfg(debug_assertions)]
-        if !already_presented && rt.state.broker_badge_presented() {
-            rt.state.record_drm_badge_presentation();
-        }
-    }
     if srv.poll(&mut rt.state) {
         rt.mark_all_enabled_outputs_dirty();
     }

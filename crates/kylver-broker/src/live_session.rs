@@ -7,7 +7,10 @@ pub mod refs;
 pub mod translate;
 pub mod types;
 
-pub use types::{LiveEndpoints, LiveError, LiveMuteResult, LiveOpenRequest};
+pub use types::{
+    LiveAudioBackend, LiveAudioError, LiveAudioInfo, LiveEndpoints, LiveError, LiveMuteOutcome,
+    LiveMuteResult, LiveOpenRequest,
+};
 
 use std::collections::HashSet;
 use std::num::NonZeroU32;
@@ -27,7 +30,6 @@ use kylver_protocol::ipc::broker::live::{
 use serde_json::{Value, json};
 
 use crate::binding::{self, AtSpiSnapshot, GrantedWindow};
-use crate::consent::live::{LiveConsentError, LiveGrantRequest, LiveShell};
 use crate::images::{DeliveryRequest, ImageStore};
 use crate::live_client::{
     ActivateInit, InputPerformParams, LiveClientError, LiveCompositorClient, WaitSettledParams,
@@ -50,7 +52,7 @@ const DEFAULT_SETTLED_MS: u64 = 200;
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 5000;
 
 pub struct LiveSession {
-    shell: LiveShell,
+    audio: Option<Box<dyn LiveAudioBackend>>,
     compositor: LiveCompositorClient,
     dbus_address: zbus::Address,
     granted: Vec<String>,
@@ -67,66 +69,64 @@ impl Drop for LiveSession {
     }
 }
 
+fn revoke_audio(audio: &mut Option<Box<dyn LiveAudioBackend>>) {
+    if let Some(backend) = audio.as_mut() {
+        backend.revoke();
+    }
+}
+
+fn prepare_export_dir(granted_set: &HashSet<String>) -> Result<Option<tempfile::TempDir>, ()> {
+    if !granted_set.contains("capture") {
+        return Ok(None);
+    }
+    create_private_export_dir().map(Some).ok_or(())
+}
+
 impl LiveSession {
     pub fn open(endpoints: &LiveEndpoints, req: LiveOpenRequest<'_>) -> Option<Self> {
         if validate_capabilities(req.capabilities).is_err() {
             return None;
         }
+        let now = Instant::now();
         let duration_s = req
             .deadline
-            .saturating_duration_since(Instant::now())
+            .saturating_duration_since(now)
             .as_secs()
             .clamp(1, LIVE_MAX_DURATION_S);
-        let mut shell = LiveShell::request_with(
-            endpoints.dbus_address.clone(),
-            &endpoints.shell_exe,
-            LiveGrantRequest {
-                client: req.client,
-                isolation: req.isolation,
-                capabilities: req.capabilities,
-                duration_s,
-                deadline: req.deadline,
-            },
-        )?;
-        let deadline = shell.deadline();
-        let grant = generate_grant_token()?;
+        let deadline = req.deadline.min(now + Duration::from_secs(duration_s));
+        if now >= deadline {
+            return None;
+        }
+        let mut audio = req.audio;
         let init = ActivateInit {
             session_id: req.session_id.to_owned(),
-            grant,
+            grant: generate_grant_token()?,
             capabilities: req.capabilities.to_vec(),
             duration_s,
             deadline,
         };
         let Some(compositor_exe) = endpoints.resolve_compositor() else {
-            shell.revoke();
+            revoke_audio(&mut audio);
             return None;
         };
-        let (mut compositor, _activity, _outputs) = match LiveCompositorClient::activate(
+        let Ok((mut compositor, _activity, _outputs)) = LiveCompositorClient::activate(
             &endpoints.compositor_socket,
             compositor_exe,
             req.client.as_fd(),
             init,
-        ) {
-            Ok(ok) => ok,
-            Err(_) => {
-                shell.revoke();
-                return None;
-            }
+        ) else {
+            revoke_audio(&mut audio);
+            return None;
         };
         let granted = req.capabilities.to_vec();
         let granted_set: HashSet<String> = granted.iter().cloned().collect();
-        let export_dir = if granted_set.contains("capture") {
-            let Some(dir) = create_private_export_dir() else {
-                compositor.revoke();
-                shell.revoke();
-                return None;
-            };
-            Some(dir)
-        } else {
-            None
+        let Ok(export_dir) = prepare_export_dir(&granted_set) else {
+            compositor.revoke();
+            revoke_audio(&mut audio);
+            return None;
         };
         Some(Self {
-            shell,
+            audio,
             compositor,
             dbus_address: endpoints.dbus_address.clone(),
             granted,
@@ -166,7 +166,9 @@ impl LiveSession {
             self.revoke();
             return Err(LiveError::Revoked);
         }
-        if !self.shell.is_current() || self.compositor.poll_revoked().is_some() {
+        if self.audio.as_ref().is_some_and(|a| !a.is_current())
+            || self.compositor.poll_revoked().is_some()
+        {
             self.revoke();
             return Err(LiveError::Revoked);
         }
@@ -180,7 +182,9 @@ impl LiveSession {
         self.revoked = true;
         self.refs.clear();
         self.compositor.revoke();
-        self.shell.revoke();
+        if let Some(backend) = self.audio.as_mut() {
+            backend.revoke();
+        }
     }
 
     fn require_cap(&mut self, cap: &str) -> Result<(), LiveError> {
@@ -518,10 +522,13 @@ impl LiveSession {
             .ok_or(LiveError::Code(ErrorCode::StaleTarget))?;
         let still_default =
             act.preconditions.as_ref().is_none_or(|p| p.still_default) && is_default;
-        let outcome = self
-            .shell
+        let backend = self
+            .audio
+            .as_mut()
+            .ok_or(LiveError::Code(ErrorCode::Unavailable))?;
+        let outcome = backend
             .set_default_audio_muted(&device_id, muted, still_default)
-            .map_err(|err| self.map_consent_err(err))?;
+            .map_err(|err| self.map_audio_err(err))?;
         Ok(LiveMuteResult {
             changed: outcome.changed,
             muted,
@@ -627,10 +634,13 @@ impl LiveSession {
 
     fn inspect_audio(&mut self) -> Result<Value, LiveError> {
         self.require_cap("audio.inspect")?;
-        let info = self
-            .shell
+        let backend = self
+            .audio
+            .as_mut()
+            .ok_or(LiveError::Code(ErrorCode::Unavailable))?;
+        let info = backend
             .inspect_default_audio()
-            .map_err(|err| self.map_consent_err(err))?;
+            .map_err(|err| self.map_audio_err(err))?;
         let token = self.refs.bind_default_device(&info.device_id);
         Ok(json!({
             "ref": token,
@@ -777,9 +787,11 @@ impl LiveSession {
         self.require_cap("audio.inspect")?;
         loop {
             let info = self
-                .shell
+                .audio
+                .as_mut()
+                .ok_or(LiveError::Code(ErrorCode::Unavailable))?
                 .inspect_default_audio()
-                .map_err(|err| self.map_consent_err(err))?;
+                .map_err(|err| self.map_audio_err(err))?;
             let bound = self.refs.bind_default_device(&info.device_id);
             if bound == target && info.muted == muted {
                 return Ok(
@@ -972,11 +984,11 @@ impl LiveSession {
         )
     }
 
-    fn map_consent_err(&mut self, err: LiveConsentError) -> LiveError {
-        if err == LiveConsentError::Revoked {
+    fn map_audio_err(&mut self, err: LiveAudioError) -> LiveError {
+        if err == LiveAudioError::Revoked {
             self.revoke();
         }
-        LiveError::from_consent(err)
+        LiveError::from_audio(err)
     }
 
     fn map_client_err(&mut self, err: LiveClientError) -> LiveError {

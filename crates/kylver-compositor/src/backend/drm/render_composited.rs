@@ -860,7 +860,6 @@ fn record_composited_dmabuf_submitted(
         std::mem::take(&mut slot.rendered),
         receipts,
         frame.damage_clips_blob,
-        ctx.broker_badge,
     ));
     slot.vblank_pending = true;
     slot.clear_async_flip_state();

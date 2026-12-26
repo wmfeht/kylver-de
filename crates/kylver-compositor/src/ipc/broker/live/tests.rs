@@ -464,11 +464,6 @@ impl LiveHarness {
         };
         send_live_request_with_fd(&peer, &req, client_b.as_fd()).expect("activate");
         self.server.poll(&mut self.state);
-        assert!(self.state.broker_activity);
-        assert!(self.server.broker_for_test().shows_badge());
-        let epoch = self.state.broker_badge_epoch().expect("badge epoch");
-        self.state.record_broker_badge_frames(|_| Some(epoch));
-        self.server.poll(&mut self.state);
         let expected_outputs =
             u32::try_from(super::snapshot::enabled_independent_output_ids(&self.state).len())
                 .expect("output count");

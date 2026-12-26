@@ -437,7 +437,6 @@ fn record_cpu_fallback_submitted(
         std::mem::take(&mut slot.rendered),
         receipts,
         None,
-        ctx.broker_badge,
     ));
     slot.vblank_pending = true;
     slot.clear_async_flip_state();

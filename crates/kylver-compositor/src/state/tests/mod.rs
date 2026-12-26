@@ -60,7 +60,6 @@ macro_rules! desktop_event {
 }
 
 mod activation;
-mod broker_badge;
 mod commits_and_frames;
 mod dialog_floating;
 mod gestures;

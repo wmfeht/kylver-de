@@ -14,13 +14,6 @@ use super::super::super::hdr::map_wayland_toplevel;
 use super::{Scene, event, open};
 use crate::ipc::BadgeSceneGrant;
 
-fn present_badge(scene: &mut Scene) {
-    scene.state.set_broker_activity(true);
-    let epoch = scene.state.broker_badge_epoch().expect("badge epoch");
-    scene.state.record_broker_badge_frames(|_| Some(epoch));
-    assert!(scene.state.broker_badge_presented());
-}
-
 fn settle_frames(scene: &mut Scene) {
     let start = scene.state.last_tick;
     for i in 1..=90 {
@@ -61,30 +54,17 @@ fn watch_window(scene: &mut Scene, scope: InspectWindow) -> std::os::unix::net::
 }
 
 #[test]
-fn output_scene_requires_presented_badge_and_reports_geometry_and_insets() {
+fn output_scene_reports_geometry_and_insets() {
     let mut scene = Scene::new();
     let output_id = scene.state.core.focused_output();
     let scope = output_scope(output_id);
     let deadline = Instant::now() + HANDSHAKE;
 
-    assert!(!scene.server.broker_for_test().grant_badge_scene(
-        &scene.state,
-        BadgeSceneGrant::Output(scope),
-        deadline
-    ));
-    scene.state.set_broker_activity(true);
-    assert!(!scene.server.broker_for_test().grant_badge_scene(
-        &scene.state,
-        BadgeSceneGrant::Output(scope),
-        deadline
-    ));
-
-    present_badge(&mut scene);
     scene.state.dispatch(Action::SetOutputInsets {
         output: output_id,
         insets: OutputInsets::new(36, 12, 8, 4),
     });
-    assert!(scene.server.broker_for_test().grant_badge_scene(
+    assert!(scene.server.broker_for_test().grant_scene(
         &scene.state,
         BadgeSceneGrant::Output(scope),
         deadline
@@ -115,13 +95,12 @@ fn output_scene_requires_presented_badge_and_reports_geometry_and_insets() {
 }
 
 #[test]
-fn output_scene_revokes_on_lock_protected_panel_stop_and_disconnect() {
-    for reason in ["lock", "protected", "stop", "epoch", "trailing_bytes"] {
+fn output_scene_revokes_on_lock_protected_panel_epoch_and_disconnect() {
+    for reason in ["lock", "protected", "epoch", "trailing_bytes"] {
         let mut scene = Scene::new();
         let output_id = scene.state.core.focused_output();
         let scope = output_scope(output_id);
-        present_badge(&mut scene);
-        assert!(scene.server.broker_for_test().grant_badge_scene(
+        assert!(scene.server.broker_for_test().grant_scene(
             &scene.state,
             BadgeSceneGrant::Output(scope),
             Instant::now() + HANDSHAKE,
@@ -132,7 +111,6 @@ fn output_scene_revokes_on_lock_protected_panel_stop_and_disconnect() {
         match reason {
             "lock" => scene.state.dispatch(Action::LockSession),
             "protected" => scene.protect(),
-            "stop" => scene.state.invalidate_broker_badge(),
             "epoch" => {
                 let mut info = scene
                     .state
@@ -158,7 +136,7 @@ fn output_scene_revokes_on_lock_protected_panel_stop_and_disconnect() {
 }
 
 #[test]
-fn window_scene_requires_presented_badge_and_revokes_on_protected_or_stop() {
+fn window_scene_revokes_on_protected() {
     let mut scene = Scene::new();
     let app = map_wayland_toplevel(&mut scene.display, &mut scene.state, "app.test", "Secret");
     scene
@@ -168,20 +146,13 @@ fn window_scene_requires_presented_badge_and_revokes_on_protected_or_stop() {
     let scope = window_scope(app.window_id.0);
     let deadline = Instant::now() + HANDSHAKE;
 
-    assert!(!scene.server.broker_for_test().grant_badge_scene(
-        &scene.state,
-        BadgeSceneGrant::Window(scope),
-        deadline
-    ));
-
-    present_badge(&mut scene);
     let projection = scene.state.window_scene(scope).expect("projection");
     assert!(projection.scene.focused);
     assert_eq!(projection.detail.modal_parent, None);
     assert!(projection.detail.content_bounds_logical[2] > 0);
     assert!(projection.detail.content_bounds_logical[3] > 0);
 
-    assert!(scene.server.broker_for_test().grant_badge_scene(
+    assert!(scene.server.broker_for_test().grant_scene(
         &scene.state,
         BadgeSceneGrant::Window(scope),
         deadline
@@ -200,36 +171,29 @@ fn window_scene_requires_presented_badge_and_revokes_on_protected_or_stop() {
 }
 
 #[test]
-fn window_scene_revokes_on_lock_and_badge_invalidation() {
-    for lock in [false, true] {
-        let mut scene = Scene::new();
-        let app = map_wayland_toplevel(
-            &mut scene.display,
-            &mut scene.state,
-            "app.test",
-            "Window Title",
-        );
-        scene
-            .state
-            .dispatch(Action::FocusWindow { id: app.window_id });
-        settle_frames(&mut scene);
-        present_badge(&mut scene);
-        let scope = window_scope(app.window_id.0);
-        assert!(scene.server.broker_for_test().grant_badge_scene(
-            &scene.state,
-            BadgeSceneGrant::Window(scope),
-            Instant::now() + HANDSHAKE,
-        ));
-        let peer = watch_window(&mut scene, scope);
-        assert!(matches!(event(&peer), Event::Window(_)));
-        if lock {
-            scene.state.dispatch(Action::LockSession);
-        } else {
-            scene.state.invalidate_broker_badge();
-        }
-        scene.server.poll(&mut scene.state);
-        assert_eq!(event(&peer), Event::Revoked);
-    }
+fn window_scene_revokes_on_lock() {
+    let mut scene = Scene::new();
+    let app = map_wayland_toplevel(
+        &mut scene.display,
+        &mut scene.state,
+        "app.test",
+        "Window Title",
+    );
+    scene
+        .state
+        .dispatch(Action::FocusWindow { id: app.window_id });
+    settle_frames(&mut scene);
+    let scope = window_scope(app.window_id.0);
+    assert!(scene.server.broker_for_test().grant_scene(
+        &scene.state,
+        BadgeSceneGrant::Window(scope),
+        Instant::now() + HANDSHAKE,
+    ));
+    let peer = watch_window(&mut scene, scope);
+    assert!(matches!(event(&peer), Event::Window(_)));
+    scene.state.dispatch(Action::LockSession);
+    scene.server.poll(&mut scene.state);
+    assert_eq!(event(&peer), Event::Revoked);
 }
 
 #[test]
@@ -243,7 +207,6 @@ fn control_socket_rejects_broker_scene_requests_and_never_mints_grants() {
         .state
         .dispatch(Action::FocusWindow { id: app.window_id });
     settle_frames(&mut scene);
-    present_badge(&mut scene);
 
     for payload in [
         format!(

@@ -110,7 +110,6 @@ pub(super) enum PresentedBuffer {
 /// `FB_DAMAGE_CLIPS` property blob ownership (destroyed automatically on [`Drop`]), and drained
 /// `wp_presentation_feedback` callbacks.
 pub(super) struct PresentedFrame {
-    pub(super) broker_badge: Option<std::num::NonZeroU64>,
     pub(super) contents: crate::presentation::FrameContents,
     pub(super) receipts: super::receipts::FrameReceipts,
     pub(super) buffer: PresentedBuffer,
@@ -131,7 +130,6 @@ impl PresentedFrame {
             contents,
             receipts,
             _damage_clips: None,
-            broker_badge: None,
         }
     }
 
@@ -141,11 +139,9 @@ impl PresentedFrame {
         contents: crate::presentation::FrameContents,
         receipts: super::receipts::FrameReceipts,
         damage_clips: Option<PlaneDamageClips>,
-        broker_badge: Option<std::num::NonZeroU64>,
     ) -> Self {
         Self {
             _damage_clips: damage_clips,
-            broker_badge,
             ..Self::new(buffer, feedbacks, contents, receipts)
         }
     }
@@ -389,13 +385,6 @@ pub(super) fn has_calibration_shader_override(
 }
 
 impl DrmOutputSlot {
-    pub(super) fn active_frame(&self, session_active: bool) -> Option<&PresentedFrame> {
-        if !session_active || !self.is_active() || !self.surface_is_active() {
-            return None;
-        }
-        self.current_frame.as_ref()
-    }
-
     pub(super) fn take_receipts(&self, rt: &mut DrmRuntime) -> super::receipts::FrameReceipts {
         super::receipts::FrameReceipts::collect(
             &mut rt.state,

@@ -408,7 +408,6 @@ impl ExtensionRuntime {
         mounts.host.set_extensions(Arc::clone(&ext_mgr));
         mounts.host.attach_polkit_auto_modal();
         mounts.host.attach_portal_picker_auto_modal();
-        mounts.host.attach_agent_consent_auto_modal();
 
         self.event_guard = Some(wire_service_events_to_extensions(
             hub,

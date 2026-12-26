@@ -363,7 +363,6 @@ fn atomic_release_on_lock_does_not_leak_releases_to_pre_lock_client() {
     f.channels.poll(&mut f.state);
     assert_eq!(f.channels.held_counts(), (0, 0));
     assert!(!f.channels.has_grants());
-    assert!(!f.channels.shows_badge());
     f.pump(4);
     assert_eq!(f.app.keys.len(), keys_before_lock);
 }

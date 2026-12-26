@@ -10,27 +10,61 @@ use kylver_protocol::ipc::broker::live::path as live_socket_path;
 use kylver_protocol::ipc::default_socket_path;
 use zbus::Address;
 
-use crate::consent::live::LiveConsentError;
 use crate::images::ImageError;
 use crate::live_client::LiveClientError;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveAudioInfo {
+    pub muted: bool,
+    pub volume_pct: u32,
+    pub device_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveMuteOutcome {
+    pub changed: bool,
+    pub volume_pct: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveAudioError {
+    Denied,
+    Revoked,
+    StaleTarget,
+    InvalidArgument,
+    Unavailable,
+}
+
+pub trait LiveAudioBackend: Send {
+    fn is_current(&self) -> bool {
+        true
+    }
+
+    fn inspect_default_audio(&mut self) -> Result<LiveAudioInfo, LiveAudioError>;
+
+    fn set_default_audio_muted(
+        &mut self,
+        device_id: &str,
+        muted: bool,
+        still_default: bool,
+    ) -> Result<LiveMuteOutcome, LiveAudioError>;
+
+    fn revoke(&mut self) {}
+}
 
 #[derive(Clone, Debug)]
 pub struct LiveEndpoints {
     pub dbus_address: Address,
-    pub shell_exe: PathBuf,
     pub compositor_socket: PathBuf,
     pub compositor_exe: Option<PathBuf>,
 }
 
 impl LiveEndpoints {
     pub fn from_environment() -> Option<Self> {
-        let broker = std::env::current_exe().ok()?;
         let dbus_address = Address::session().ok()?;
-        let shell_exe = broker.with_file_name("kylver-shell");
         let compositor_socket = live_socket_path(&default_socket_path());
         Some(Self {
             dbus_address,
-            shell_exe,
             compositor_socket,
             compositor_exe: None,
         })
@@ -47,6 +81,7 @@ pub struct LiveOpenRequest<'a> {
     pub isolation: &'a str,
     pub capabilities: &'a [String],
     pub deadline: Instant,
+    pub audio: Option<Box<dyn LiveAudioBackend>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,13 +98,13 @@ impl From<ErrorCode> for LiveError {
 }
 
 impl LiveError {
-    pub fn from_consent(err: LiveConsentError) -> Self {
+    pub fn from_audio(err: LiveAudioError) -> Self {
         match err {
-            LiveConsentError::Revoked => Self::Revoked,
-            LiveConsentError::Denied => Self::Code(ErrorCode::Denied),
-            LiveConsentError::StaleTarget => Self::Code(ErrorCode::StaleTarget),
-            LiveConsentError::InvalidArgument => Self::Code(ErrorCode::InvalidArgument),
-            LiveConsentError::Unavailable => Self::Code(ErrorCode::Unavailable),
+            LiveAudioError::Revoked => Self::Revoked,
+            LiveAudioError::Denied => Self::Code(ErrorCode::Denied),
+            LiveAudioError::StaleTarget => Self::Code(ErrorCode::StaleTarget),
+            LiveAudioError::InvalidArgument => Self::Code(ErrorCode::InvalidArgument),
+            LiveAudioError::Unavailable => Self::Code(ErrorCode::Unavailable),
         }
     }
 

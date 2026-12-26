@@ -754,9 +754,7 @@ fn resolve_cursor_policy(state: &KylverState, ssd_cursor: SsdCursorIcon) -> Reso
     let force_default_cursor = if session_locked {
         active_lock_client.is_none()
     } else {
-        state.broker_activity
-            || state.shell.has_visible_overlay_or_launcher()
-            || state.core.is_overview_active()
+        state.shell.has_visible_overlay_or_launcher() || state.core.is_overview_active()
     };
     let pointer_locked = !session_locked && state.is_pointer_locked();
     let lock_state = LockCursorState {
@@ -902,41 +900,4 @@ fn legacy_move_cursor(
 )]
 fn legacy_clear_cursor(drm_fd: &DrmDeviceFd, crtc: crtc::Handle) -> std::io::Result<()> {
     ControlDevice::set_cursor2(drm_fd, crtc, Option::<&DumbBuffer>::None, (0, 0))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use kylver_core::Size;
-    use smithay::reexports::wayland_server::Display;
-
-    #[test]
-    fn broker_badge_forces_hardware_arrow_only_while_active() {
-        let display = Display::<KylverState>::new().expect("display");
-        let mut state = KylverState::new(
-            display.handle(),
-            "cursor-policy".into(),
-            Size::new(800, 600),
-            true,
-            None,
-            None,
-            None,
-        )
-        .expect("state");
-        for (status, expected) in [
-            (CursorImageStatus::Hidden, None),
-            (
-                CursorImageStatus::Named(CursorIcon::Text),
-                Some(CursorIcon::Text),
-            ),
-        ] {
-            state.cursor_status = status;
-            state.broker_activity = true;
-            let trusted = resolve_cursor_policy(&state, SsdCursorIcon::Grab);
-            assert_eq!(trusted.named_icon_to_upload(), Some(CursorIcon::Default));
-            state.broker_activity = false;
-            let restored = resolve_cursor_policy(&state, SsdCursorIcon::Default);
-            assert_eq!(restored.named_icon_to_upload(), expected);
-        }
-    }
 }

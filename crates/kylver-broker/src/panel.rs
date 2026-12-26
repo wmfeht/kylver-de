@@ -127,37 +127,8 @@ impl PanelInspection {
         if self.watch.current().is_some() {
             return Ok(());
         }
-        #[cfg(debug_assertions)]
-        if self.watch.follows_panel() {
-            refs.retire_surface(&self.surface);
-            self.continuation = None;
-            if self.drain_updates().is_ok() {
-                return Err(ErrorCode::StaleFrame);
-            }
-        }
         refs.invalidate(&self.access().target);
         Err(ErrorCode::Revoked)
-    }
-
-    #[cfg(debug_assertions)]
-    fn drain_updates(&mut self) -> Result<(), ErrorCode> {
-        // Bound synchronous work at delivery even if the peer keeps writing.
-        for _ in 0..16 {
-            let Some(update) = self.watch.queued_update()? else {
-                return Ok(());
-            };
-            self.replace_frame(update);
-        }
-        Err(ErrorCode::Revoked)
-    }
-
-    #[cfg(debug_assertions)]
-    fn replace_frame(&mut self, update: kylver_protocol::ipc::broker::panel::ObservedPanel) {
-        self.snapshots.rotate_right(1);
-        self.snapshots[0] = None;
-        self.frame_id += 1;
-        self.tree = update.tree;
-        self.scene = update.scene;
     }
 
     pub(crate) fn publish(&mut self, snapshot: Option<Cursor>) {
@@ -244,48 +215,11 @@ impl PanelInspection {
             }
             _ => (Duration::ZERO, HANDSHAKE),
         };
-        #[cfg(debug_assertions)]
-        if self.watch.follows_panel() {
-            let result = tokio::select! {
-                biased;
-                () = cancellation.wait() => Err(ErrorCode::Revoked),
-                result = self.follow(refs, stable, timeout) => result,
-            };
-            if result == Err(ErrorCode::Timeout) {
-                return match self.check_watch(refs) {
-                    Err(ErrorCode::Revoked) => Err(ErrorCode::Revoked),
-                    Err(ErrorCode::StaleFrame) if stable.is_zero() => Err(ErrorCode::StaleFrame),
-                    _ => Err(ErrorCode::Timeout),
-                };
-            }
-            result?;
-            return self.check_watch(refs);
-        }
         self.check_watch(refs)?;
         if !stable.is_zero() {
             self.watch
                 .wait_stable(stable, timeout, cancellation)
                 .await?;
-        }
-        Ok(())
-    }
-
-    #[cfg(debug_assertions)]
-    async fn follow(
-        &mut self,
-        refs: &mut References,
-        stable: Duration,
-        timeout: Duration,
-    ) -> Result<(), ErrorCode> {
-        let start = Instant::now();
-        let deadline = start + timeout;
-        let mut stable_at = start + stable;
-        while let Some(update) = self.watch.next_update(stable_at, deadline).await? {
-            refs.retire_surface(&self.surface);
-            self.continuation = None;
-            self.replace_frame(update);
-            stable_at = Instant::now() + stable;
-            tokio::task::yield_now().await;
         }
         Ok(())
     }
@@ -303,8 +237,6 @@ impl PanelInspection {
                 Ok(Selection::Snapshot(self.snapshot_controls()))
             }
             Command::UiInspect(query) => self.inspect(query),
-            #[cfg(debug_assertions)]
-            Command::UiFind(_) if self.watch.is_launcher() => Err(ErrorCode::Denied),
             Command::UiFind(query) => {
                 let Within::Surface { surface } = query.within else {
                     return Err(ErrorCode::Denied);
@@ -358,8 +290,6 @@ impl PanelInspection {
             return Err(ErrorCode::InvalidArgument);
         }
         let include_non_actionable = query.include_non_actionable;
-        #[cfg(debug_assertions)]
-        let include_non_actionable = include_non_actionable || self.watch.is_launcher();
         let offset = match query.cursor {
             None => 0,
             Some(cursor) => {

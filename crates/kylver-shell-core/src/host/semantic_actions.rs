@@ -219,7 +219,6 @@ pub fn map_observation_blocker(blocker: ObservationBlocker) -> SemanticActionErr
         ObservationBlocker::ProtectedModal => {
             (ErrorCode::ProtectedSurface, "protected modal is visible")
         }
-        ObservationBlocker::PanelConsent => (ErrorCode::Blocked, "consent prompt is active"),
         ObservationBlocker::PanelProtected => {
             (ErrorCode::ProtectedSurface, "protected panel is visible")
         }

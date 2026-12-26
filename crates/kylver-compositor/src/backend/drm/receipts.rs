@@ -12,8 +12,6 @@ use crate::{presentation::FrameContents, state::KylverState};
 #[derive(Default)]
 pub(in crate::backend) struct FrameReceipts {
     recipients: Vec<(Recipient, u32, u32)>,
-    #[cfg(debug_assertions)]
-    pub(super) cleared_badge: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Clone)]
@@ -31,8 +29,6 @@ impl FrameReceipts {
     ) -> Self {
         let mut receipts = Self {
             recipients: Vec::new(),
-            #[cfg(debug_assertions)]
-            cleared_badge: state.drm_badge_clear_epoch(),
         };
         if mirror_of.is_some_and(source_active) {
             return receipts;

@@ -14,11 +14,7 @@ use tokio::net::{UnixListener, UnixStream};
 use super::*;
 use crate::grants::Grants;
 
-#[cfg(debug_assertions)]
-mod consent;
 mod routing;
-#[cfg(debug_assertions)]
-mod updates;
 
 const TTL: Duration = Duration::from_secs(5);
 

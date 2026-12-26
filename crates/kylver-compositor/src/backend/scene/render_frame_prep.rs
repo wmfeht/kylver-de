@@ -58,7 +58,6 @@ struct SyncedFrameStyle {
 }
 
 struct SyncedFrameAssets {
-    broker_badge: bool,
     software_cursor_metrics: Option<(u32, u32, i32, i32)>,
     wallpaper_draws: Vec<WallpaperDrawLayer>,
     synced: SyncedSurfaceBuffers,
@@ -77,7 +76,6 @@ pub(super) struct PreparedFrameScene {
     pub(super) target_workspace: u32,
     pub(super) has_fullscreen: bool,
     pub(super) overview_active: bool,
-    pub(super) broker_badge: bool,
     pub(super) colors: ThemeFrameColors,
     pub(super) panel_specs: Vec<PanelDrawSpec>,
     pub(super) ordered_windows: Vec<OrderedVisibleWindow>,
@@ -328,17 +326,12 @@ impl StageBSceneHost {
         ctx: &VulkanHostContext,
         state: &KylverState,
         include_and_scale: (bool, f32),
-        broker_badge: bool,
     ) -> Result<Option<(u32, u32, i32, i32)>, GpuError> {
         let (include_cursor, scene_scale) = include_and_scale;
         if !include_cursor {
             return Ok(None);
         }
-        let icon = if broker_badge {
-            CursorIcon::Default
-        } else {
-            resolve_frame_software_cursor_icon(state, self.ssd_hover.cursor_icon())
-        };
+        let icon = resolve_frame_software_cursor_icon(state, self.ssd_hover.cursor_icon());
         self.ensure_software_cursor_uploaded(ctx, state, (icon, scale_to_scale_120(scene_scale)))
             .map(Some)
     }
@@ -356,14 +349,8 @@ impl StageBSceneHost {
         ),
     ) -> Result<SyncedFrameAssets, GpuError> {
         let (ctx_gen, scene_scale, options, now, output) = asset_args;
-        let broker_badge =
-            state.broker_activity && options.only_window.is_none() && !options.exclude_capture_ui;
-        let software_cursor_metrics = self.upload_frame_software_cursor(
-            ctx,
-            state,
-            (options.include_cursor, scene_scale),
-            broker_badge,
-        )?;
+        let software_cursor_metrics =
+            self.upload_frame_software_cursor(ctx, state, (options.include_cursor, scene_scale))?;
         self.ssd_builder.set_scale(scene_scale);
         let _ = self.sync_window_decorations(ctx, ctx_gen, state);
         let wallpaper_draws = if options.only_window.is_none() {
@@ -375,7 +362,6 @@ impl StageBSceneHost {
         self.update_window_snapshots(state, &synced, now);
         self.prune_expired_crossfades(now);
         Ok(SyncedFrameAssets {
-            broker_badge,
             software_cursor_metrics,
             wallpaper_draws,
             synced,
@@ -594,7 +580,6 @@ impl StageBSceneHost {
             target_workspace,
             has_fullscreen,
             overview_active,
-            broker_badge: assets.broker_badge,
             colors: style.colors,
             panel_specs: style.panel_specs,
             ordered_windows,

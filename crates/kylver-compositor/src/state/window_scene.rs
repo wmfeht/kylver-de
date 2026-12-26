@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_core::{OutputId, Rect, WindowId};
+#[cfg(test)]
+use kylver_core::OutputId;
+use kylver_core::{Rect, WindowId};
 use kylver_protocol::ipc::{
     SceneTarget,
     broker::scene::{InspectWindow, WindowScene},
@@ -18,6 +20,7 @@ use super::{
 };
 use crate::xwayland::ManagedWindow;
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WindowKind {
     Native,
@@ -42,6 +45,7 @@ struct WindowBinding {
     focus_epoch: u64,
 }
 
+#[cfg(test)]
 #[derive(PartialEq)]
 pub(crate) struct FocusedWindow {
     pub(crate) id: WindowId,
@@ -49,6 +53,7 @@ pub(crate) struct FocusedWindow {
     binding: WindowBinding,
 }
 
+#[cfg(test)]
 impl FocusedWindow {
     pub(crate) fn kind(&self) -> WindowKind {
         match self.binding.toplevel {
@@ -128,7 +133,7 @@ impl KylverState {
         let binding = WindowBinding {
             surface: surface.id(),
             toplevel,
-            focus_epoch: self.broker_badge.focus_epoch,
+            focus_epoch: self.focus_epoch,
         };
         Some((binding, surface))
     }
@@ -143,6 +148,7 @@ impl KylverState {
         (width > 0 && height > 0 && rects_overlap(rect, output)).then_some(bounds)
     }
 
+    #[cfg(test)]
     pub(crate) fn focused_inspection_window(
         &self,
         output: OutputId,
