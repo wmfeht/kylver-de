@@ -5,7 +5,19 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+
 use super::{NotificationRule, NotificationUrgency, NotificationsConfig};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuppressionReason {
+    DoNotDisturb,
+    FullscreenQuiet,
+    AppMuted,
+    RuleMuted,
+    RuleIgnored,
+}
 
 /// Metadata extracted from an incoming notification for rule evaluation.
 #[derive(Clone, Copy, Debug)]
@@ -36,11 +48,9 @@ impl RuleMatchContext<'_> {
 pub struct RuleDecision {
     /// Drop the notification completely (neither show toast nor append to history).
     pub ignore: bool,
-    /// Display a toast card on the overlay surface.
     pub show_toast: bool,
-    /// True when delivery was suppressed by DND, fullscreen quiet, or a mute rule.
     pub silenced: bool,
-    /// Effective urgency after applying any matching rule's `urgency_override`.
+    pub suppression: Option<SuppressionReason>,
     pub effective_urgency: NotificationUrgency,
     /// Optional explicit timeout override from a matching rule (`Some(0)` = never expire).
     pub timeout_override_ms: Option<u32>,
@@ -187,20 +197,29 @@ fn bypasses_quiet(
 fn ignored(
     effective_urgency: NotificationUrgency,
     timeout_override_ms: Option<u32>,
+    suppression: SuppressionReason,
 ) -> RuleDecision {
     RuleDecision {
         ignore: true,
         show_toast: false,
         silenced: true,
+        suppression: Some(suppression),
         effective_urgency,
         timeout_override_ms,
         suppress_sound: true,
     }
 }
 
-/// Evaluates ordered [`NotificationRule`]s, per-app mute lists, Do Not Disturb, and fullscreen
-/// quiet rules to determine whether an incoming notification should show as a toast, chime, or be
-/// silenced/ignored.
+fn quiet_suppression(silenced: bool, dnd: bool) -> Option<SuppressionReason> {
+    if !silenced {
+        None
+    } else if dnd {
+        Some(SuppressionReason::DoNotDisturb)
+    } else {
+        Some(SuppressionReason::FullscreenQuiet)
+    }
+}
+
 #[must_use]
 pub fn evaluate_rules(
     config: &NotificationsConfig,
@@ -215,21 +234,35 @@ pub fn evaluate_rules(
         .unwrap_or(ctx.urgency);
     let timeout_override_ms = matched.and_then(|r| r.timeout_ms);
     if matched.is_some_and(|r| r.ignore) {
-        return ignored(effective_urgency, timeout_override_ms);
+        return ignored(
+            effective_urgency,
+            timeout_override_ms,
+            SuppressionReason::RuleIgnored,
+        );
     }
 
-    let app_muted = is_app_muted(config, runtime_muted, ctx.app_name, ctx.desktop_entry);
-    if matched.is_some_and(|r| r.mute) || app_muted {
-        return ignored(effective_urgency, timeout_override_ms);
+    if matched.is_some_and(|r| r.mute) {
+        return ignored(
+            effective_urgency,
+            timeout_override_ms,
+            SuppressionReason::RuleMuted,
+        );
+    }
+    if is_app_muted(config, runtime_muted, ctx.app_name, ctx.desktop_entry) {
+        return ignored(
+            effective_urgency,
+            timeout_override_ms,
+            SuppressionReason::AppMuted,
+        );
     }
 
     let quiet_active = dnd || (config.quiet_on_fullscreen && fullscreen_active);
-    let bypasses_quiet = bypasses_quiet(config, matched, effective_urgency);
-    let silenced = quiet_active && !bypasses_quiet;
+    let silenced = quiet_active && !bypasses_quiet(config, matched, effective_urgency);
     RuleDecision {
         ignore: false,
         show_toast: !silenced,
         silenced,
+        suppression: quiet_suppression(silenced, dnd),
         effective_urgency,
         timeout_override_ms,
         suppress_sound: silenced,
@@ -475,5 +508,68 @@ mod tests {
         });
         assert!(!allowed.ignored);
         assert!(allowed.shown_toast);
+        assert_eq!(allowed.suppression, None);
+    }
+
+    #[test]
+    fn send_test_with_outcome_reports_each_suppression_policy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let normal = NotificationService::offline(NotificationsConfig::default(), dir.path());
+        let ok = normal.send_test_with_outcome();
+        assert!(!ok.ignored);
+        assert!(ok.shown_toast);
+        assert_eq!(ok.suppression, None);
+
+        normal.set_dnd(true);
+        let dnd = normal.send_test_with_outcome();
+        assert!(!dnd.ignored);
+        assert!(!dnd.shown_toast);
+        assert_eq!(dnd.suppression, Some(SuppressionReason::DoNotDisturb));
+
+        normal.set_dnd(false);
+        normal.set_fullscreen_active(true);
+        let fs = normal.send_test_with_outcome();
+        assert!(!fs.ignored);
+        assert!(!fs.shown_toast);
+        assert_eq!(fs.suppression, Some(SuppressionReason::FullscreenQuiet));
+
+        let app_muted_cfg = NotificationsConfig {
+            muted_apps: vec!["Kylver".to_owned()],
+            ..NotificationsConfig::default()
+        };
+        let app_muted = NotificationService::offline(app_muted_cfg, dir.path());
+        let muted = app_muted.send_test_with_outcome();
+        assert!(muted.ignored);
+        assert!(!muted.shown_toast);
+        assert_eq!(muted.suppression, Some(SuppressionReason::AppMuted));
+
+        let rule_muted_cfg = NotificationsConfig {
+            rules: vec![NotificationRule {
+                desktop_entry: Some("kylver".to_owned()),
+                mute: true,
+                ..NotificationRule::default()
+            }],
+            ..NotificationsConfig::default()
+        };
+        let rule_muted = NotificationService::offline(rule_muted_cfg, dir.path());
+        let rm = rule_muted.send_test_with_outcome();
+        assert!(rm.ignored);
+        assert!(!rm.shown_toast);
+        assert_eq!(rm.suppression, Some(SuppressionReason::RuleMuted));
+
+        let rule_ignored_cfg = NotificationsConfig {
+            rules: vec![NotificationRule {
+                desktop_entry: Some("kylver".to_owned()),
+                ignore: true,
+                ..NotificationRule::default()
+            }],
+            ..NotificationsConfig::default()
+        };
+        let rule_ignored = NotificationService::offline(rule_ignored_cfg, dir.path());
+        let ri = rule_ignored.send_test_with_outcome();
+        assert!(ri.ignored);
+        assert!(!ri.shown_toast);
+        assert_eq!(ri.suppression, Some(SuppressionReason::RuleIgnored));
     }
 }

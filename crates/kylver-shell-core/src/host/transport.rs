@@ -165,6 +165,10 @@ pub(super) trait HostTransport {
     fn set_output_hdr_enabled(&self, output_name: &str, enabled: bool) -> bool;
     fn confirm_output_hdr(&self, output_name: &str, keep: bool) -> bool;
     fn set_hdr_ab_compare(&self, window_id: u64, bypass: bool) -> bool;
+    fn launch_desktop_app_result(&self, request_id: u64, ok: bool, error_message: &str) -> bool {
+        let _ = (request_id, ok, error_message);
+        false
+    }
 }
 
 impl HostTransport for WaylandShellState {
@@ -335,5 +339,9 @@ impl HostTransport for WaylandShellState {
 
     fn set_hdr_ab_compare(&self, window_id: u64, bypass: bool) -> bool {
         WaylandShellState::set_hdr_ab_compare(self, window_id, bypass)
+    }
+
+    fn launch_desktop_app_result(&self, request_id: u64, ok: bool, error_message: &str) -> bool {
+        WaylandShellState::launch_desktop_app_result(self, request_id, ok, error_message)
     }
 }

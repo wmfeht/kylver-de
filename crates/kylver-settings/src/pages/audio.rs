@@ -16,10 +16,12 @@ use rune::{El, row, text};
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, Range, RowSpec, SegmentChoice, action_button,
     badge_pill, choice_menu, group_card, icon_button, keyed_slider_control, level_meter_bar,
-    option_row, row_desc_font, section_heading, segmented_toggles, switch_row,
+    option_row, row_desc_font, section_heading, segmented_toggles,
 };
+use crate::pages::linked::{self, LinkTarget, SummaryBadge};
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, SearchResult};
+use crate::state::{SettingRowLink, SettingsPage, SettingsState};
 
 /// Searchable keywords for global settings search across the Audio page.
 pub const SEARCH_KEYWORDS: &str = "audio sound volume mute unmute speaker headphones output sink microphone mic input source gain meter level dbfs pipewire wireplumber mixer stream streams playback recording test chime notification notifications system bell visual both off";
@@ -76,7 +78,7 @@ const MIXER_META: SearchMeta = SearchMeta::new(
 const NOTIFICATION_SOUND_META: SearchMeta = SearchMeta::new(
     "audio-notification-sound",
     "Notification Chime Sound",
-    "Play a subtle system alert chime when audible notifications arrive.",
+    "Managed in Notifications. Play a subtle system alert chime when audible notifications arrive.",
     "audio sound chime notification notifications alert playback system",
 );
 const SYSTEM_BELL_META: SearchMeta = SearchMeta::new(
@@ -98,6 +100,90 @@ const SYSTEM_BELL_OPTIONS: &[(&str, SystemBellMode)] = &[
     ("Both", SystemBellMode::Both),
     ("Off", SystemBellMode::Off),
 ];
+
+fn audio_unavailable_hit(query: &SearchQuery) -> Vec<SearchResult> {
+    if !UNAVAILABLE_META.matches(query) {
+        return Vec::new();
+    }
+    vec![
+        SearchResult::from_spec(HitSpec {
+            id: UNAVAILABLE_META.id.to_owned(),
+            page: SettingsPage::Audio,
+            destination: "Audio".into(),
+            title: UNAVAILABLE_META.label.to_owned(),
+            current_value: "Unavailable".to_owned(),
+            scroll_key: "settings-row-audio-pipewire-unavailable".to_owned(),
+            focus_key: "audio-retry-btn".to_owned(),
+        })
+        .with_unavailable(UNAVAILABLE_META.description),
+    ]
+}
+
+fn test_sound_hit(state: &SettingsState) -> SearchResult {
+    let has_sinks = !state.audio.sinks.is_empty();
+    let (value, focus_key) = if has_sinks {
+        ("Action", "audio-test-sound-btn".to_owned())
+    } else {
+        ("No Output", String::new())
+    };
+    let mut item = SearchResult::from_spec(HitSpec {
+        id: TEST_SOUND_META.id.to_owned(),
+        page: SettingsPage::Audio,
+        destination: "Audio \u{00B7} Output".into(),
+        title: TEST_SOUND_META.label.to_owned(),
+        current_value: value.to_owned(),
+        scroll_key: format!("settings-row-{}", TEST_SOUND_META.id),
+        focus_key,
+    });
+    if !has_sinks {
+        item = item.with_unavailable("Connect or enable an output device to play a test sound.");
+    }
+    item
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    if NOTIFICATION_SOUND_META.matches(query) {
+        let (label, _) = linked::notification_chime_effective(state);
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: NOTIFICATION_SOUND_META.id.to_owned(),
+            page: SettingsPage::Audio,
+            destination: "Audio \u{00B7} System Sounds".into(),
+            title: NOTIFICATION_SOUND_META.label.to_owned(),
+            current_value: label.to_owned(),
+            scroll_key: format!("settings-row-{}", NOTIFICATION_SOUND_META.id),
+            focus_key: "audio-open-notification-sound".to_owned(),
+        }));
+    }
+    if !state.audio.available {
+        hits.extend(audio_unavailable_hit(query));
+        return hits;
+    }
+    if MIC_METER_META.matches(query) {
+        let value = if state.audio.mic_peak.active {
+            "Active"
+        } else {
+            "Idle"
+        };
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: MIC_METER_META.id.to_owned(),
+            page: SettingsPage::Audio,
+            destination: "Audio \u{00B7} Input".into(),
+            title: MIC_METER_META.label.to_owned(),
+            current_value: value.to_owned(),
+            scroll_key: format!("settings-row-{}", MIC_METER_META.id),
+            focus_key: String::new(),
+        }));
+    }
+    if TEST_SOUND_META.matches(query) {
+        hits.push(test_sound_hit(state));
+    }
+    hits
+}
 
 /// Returns `true` if `needle` (already lowercased) matches any setting, audio device, stream, or
 /// active microphone recorder on this page.
@@ -626,15 +712,25 @@ fn system_sounds_section(
     let mut rows: Vec<Option<El>> = Vec::new();
 
     if NOTIFICATION_SOUND_META.matches(query) {
-        let sound_enabled = state.shell_config.notifications.sound_enabled;
-        rows.push(Some(switch_row(
+        let (label, tone) = linked::notification_chime_effective(state);
+        let mut spec = NOTIFICATION_SOUND_META.row_spec();
+        if state.shell_config.notifications.sound_enabled
+            && state.diagnostics.notifications_status.dnd
+        {
+            spec.description = "Managed in Notifications. Do Not Disturb is active.";
+        }
+        rows.push(Some(linked::summary_row(
             look,
-            NOTIFICATION_SOUND_META.row_spec().overridden(sound_enabled),
-            sound_enabled,
-            |s, on, _| {
-                let mut next = s.shell_config.notifications.clone();
-                next.sound_enabled = on;
-                s.set_notifications_config(next);
+            spec,
+            SummaryBadge::new(label, tone),
+            LinkTarget {
+                row: SettingRowLink {
+                    page: SettingsPage::Notifications,
+                    scroll_key: "settings-row-notifications-sound-enabled",
+                    focus_key: "settings-switch-notifications-sound-enabled",
+                },
+                button_key: "audio-open-notification-sound",
+                button_label: "Open in Notifications",
             },
         )));
     }
@@ -1393,5 +1489,29 @@ mod tests {
             "expected PipeWire-unavailable Audio render with >20 instances, got {}",
             unavailable_meta.instance_count
         );
+    }
+
+    #[test]
+    fn test_sound_hit_clears_focus_when_no_output_sinks() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Audio);
+        state.audio.available = true;
+        assert!(!state.audio.sinks.is_empty());
+
+        let with_sink = search_hits(&state, &SearchQuery::parse("test sound"))
+            .into_iter()
+            .find(|r| r.id == TEST_SOUND_META.id)
+            .expect("missing test sound hit with sink");
+        assert_eq!(with_sink.focus_key, "audio-test-sound-btn");
+        assert!(with_sink.unavailable.is_none());
+
+        state.audio.sinks.clear();
+        let no_sink = search_hits(&state, &SearchQuery::parse("test sound"))
+            .into_iter()
+            .find(|r| r.id == TEST_SOUND_META.id)
+            .expect("missing test sound hit without sink");
+        assert!(no_sink.focus_key.is_empty());
+        assert_eq!(no_sink.current_value, "No Output");
+        assert!(no_sink.unavailable.is_some());
     }
 }

@@ -191,10 +191,14 @@ fn assert_background_children(state: &KylverState, children: &Children, parent_r
     let m_rect = m_win.floating_rect.expect("modal floating rect");
     // The child was tiled when configured, but became a hidden floating modal before map.
     assert_eq!(m_win.committed_size, Size::new(360, 220));
-    let chrome = kylver_ssd::compute_ssd_insets(
-        DecorationStyle::FloatingTitlebar,
-        kylver_ssd::SsdWindowState::Normal,
-        &state.theme_store.snapshot().tokens,
+    let chrome = kylver_compositor::ssd_input::floating_window_ssd_insets(
+        state,
+        children.modal_id,
+        kylver_ssd::SsdNegotiationPolicy::default(),
+    );
+    assert_eq!(
+        m_win.desired_pose.decorations,
+        DecorationStyle::TilingBorder
     );
     assert_eq!(m_rect.width, 360.0 + chrome.horizontal());
     assert_eq!(m_rect.height, 220.0 + chrome.vertical());

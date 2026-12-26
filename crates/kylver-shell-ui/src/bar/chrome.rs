@@ -14,7 +14,12 @@ use kylver_tokens::SemanticTokens;
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, el, text};
 
 mod compose;
+pub mod pressure;
 pub use compose::compose_five_zone_bar;
+pub use pressure::{
+    COMPACT_CAPTURE_WIDTH, MIN_MEDIA_WIDTH, PressureBudget, PressureItem, PressurePlan,
+    compute_pressure_plan, estimate_widget_width,
+};
 
 /// Default fallback Nerd Font family name for Private-Use-Area bar icon glyphs.
 pub const NERD_FONT_FAMILY: &str = DEFAULT_NERD_FONT_FAMILY;

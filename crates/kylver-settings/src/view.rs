@@ -8,11 +8,13 @@ use rune::{Color, Cursor, Cx, DragAutoScroll, El, ScrollSpec, TextStyle, Tx, col
 
 use crate::controls::{
     BadgeTone, SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET, action_button, badge_pill, body_font,
-    danger_action_button, mono_font, page_title_font, panel_border, row_desc_font, row_title_font,
-    scaled_font, search_field, section_heading_font, settings_bar_look,
+    danger_action_button, global_search_field, mono_font, page_title_font, panel_border,
+    row_desc_font, row_title_font, scaled_font, section_heading_font, settings_bar_look,
 };
 use crate::host::ConfigFileKind;
 use crate::pages;
+use crate::search::SearchQuery;
+use crate::search_results;
 use crate::state::{NAV_GROUPS, NavEntry, SettingsPage, SettingsState};
 
 const RAIL_WIDTH: f32 = 250.0;
@@ -32,7 +34,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     let compact = cx.window_width() < COMPACT_WINDOW_BREAKPOINT;
     let chrome = ChromeMode {
         compact,
-        show_rail: !compact || !state.rail.collapsed,
+        show_rail: !compact || !state.nav.rail.collapsed,
     };
     let mut menu_layer = Vec::new();
 
@@ -53,7 +55,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         })
         .on_layout_tx(move |s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
             if !show_rail {
-                s.rail.pending_scroll = true;
+                s.nav.rail.pending_scroll = true;
             }
             tx.live_only();
         });
@@ -80,7 +82,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     if let Some(pending) = &state.display_revert_pending {
         shell = shell.child(pages::displays::revert_confirmation_modal(look, pending));
     } else if state.confirm_reset_all {
-        shell = shell.child(pages::about::reset_confirmation_modal(state, look));
+        shell = shell.child(pages::system::reset_confirmation_modal(state, look));
     }
 
     shell
@@ -136,13 +138,7 @@ fn navigation_items(state: &SettingsState, look: &KylverLook) -> El {
 fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
     let nav_items = navigation_items(state, look).on_layout_tx(
         |s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
-            if s.rail.pending_scroll {
-                s.rail.pending_scroll = false;
-                tx.scroll_into_view_in(
-                    "settings-rail-scroll",
-                    format!("settings-nav-{}", s.page.key()),
-                );
-            }
+            s.flush_pending_rail_scroll(tx);
             tx.live_only();
         },
     );
@@ -167,15 +163,11 @@ fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
     )
     .grow(1.0);
 
-    let search = col().w_full().px(look.space.lg).pb(2.0).child(search_field(
-        state,
-        look,
-        "settings-search",
-        "Search all settings",
-        |s| &s.search_query,
-        |s| &mut s.search_query,
-        None,
-    ));
+    let search = col()
+        .w_full()
+        .px(look.space.lg)
+        .pb(2.0)
+        .child(global_search_field(state, look));
 
     col()
         .key("settings-rail")
@@ -239,8 +231,11 @@ fn nav_button(state: &SettingsState, look: &KylverLook, entry: &NavEntry, search
         .focus_ring(2.0, -2.0, c.border_focus)
         .cursor(Cursor::Pointer)
         .press_on_return()
-        .on_press(move |s: &mut SettingsState| {
+        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
+            s.clear_search_return();
             s.navigate_to(page);
+            s.flush_pending_page_scroll(tx);
+            s.flush_pending_rail_scroll(tx);
         })
         .child(look.icon_el(entry.icon, 17.0, icon_color))
         .child(nav_labels(look, entry, title_color, sub_color));
@@ -275,12 +270,10 @@ fn nav_labels(look: &KylverLook, entry: &NavEntry, title_color: Color, sub_color
         )
 }
 
-fn page_header(state: &SettingsState, look: &KylverLook, is_compact: bool) -> El {
+fn close_button(look: &KylverLook) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-
-    let close_btn = el()
-        .key("settings-close")
+    el().key("settings-close")
         .role("button")
         .label("Close settings")
         .size(28.0, 28.0)
@@ -294,8 +287,50 @@ fn page_header(state: &SettingsState, look: &KylverLook, is_compact: bool) -> El
         .cursor(Cursor::Pointer)
         .press_on_return()
         .on_press(|s: &mut SettingsState, tx: &mut Tx| s.close(tx))
-        .child(look.icon_el(IconName::Close, 18.0, kit.alpha(c.icon_accent, 0.65)));
+        .child(look.icon_el(IconName::Close, 18.0, kit.alpha(c.icon_accent, 0.65)))
+}
 
+fn search_back_button(look: &KylverLook) -> El {
+    action_button(
+        look,
+        "settings-search-back".to_owned(),
+        "Back to search",
+        Some(IconName::ChevronLeft),
+        false,
+        false,
+        |s: &mut SettingsState, tx: &mut Tx| {
+            let _ = s.return_to_search(tx);
+        },
+    )
+}
+
+fn rail_toggle_button(state: &SettingsState, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let (icon, label) = if state.nav.rail.collapsed {
+        (IconName::Menu, "Show sidebar")
+    } else {
+        (IconName::ChevronLeft, "Hide sidebar")
+    };
+    el().key("settings-rail-toggle")
+        .role("button")
+        .label(label)
+        .checked(!state.nav.rail.collapsed)
+        .size(28.0, 28.0)
+        .center()
+        .radius(kit.radius.sm)
+        .fill(Color::TRANSPARENT)
+        .hover(c.hover)
+        .press(c.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press(|s: &mut SettingsState| s.toggle_rail())
+        .child(look.icon_el(icon, 18.0, kit.alpha(c.icon_accent, 0.85)))
+}
+
+fn page_header(state: &SettingsState, look: &KylverLook, is_compact: bool) -> El {
     let mut header = row()
         .w_full()
         .min_w(0.0)
@@ -307,42 +342,23 @@ fn page_header(state: &SettingsState, look: &KylverLook, is_compact: bool) -> El
         .border_sides([0.0, 0.0, 1.0, 0.0], panel_border(look));
 
     if is_compact {
-        let (icon, label) = if state.rail.collapsed {
-            (IconName::Menu, "Show sidebar")
-        } else {
-            (IconName::ChevronLeft, "Hide sidebar")
-        };
-        let toggle_btn = el()
-            .key("settings-rail-toggle")
-            .role("button")
-            .label(label)
-            .checked(!state.rail.collapsed)
-            .size(28.0, 28.0)
-            .center()
-            .radius(kit.radius.sm)
-            .fill(Color::TRANSPARENT)
-            .hover(c.hover)
-            .press(c.pressed)
-            .focusable(true)
-            .focus_ring(2.0, -2.0, c.border_focus)
-            .cursor(Cursor::Pointer)
-            .press_on_return()
-            .on_press(|s: &mut SettingsState| s.toggle_rail())
-            .child(look.icon_el(icon, 18.0, kit.alpha(c.icon_accent, 0.85)));
-        header = header.child(toggle_btn);
+        header = header.child(rail_toggle_button(state, look));
+    }
+    if state.search_return().is_some() {
+        header = header.child(search_back_button(look));
     }
 
     header
         .child(
             text(state.page.title().to_owned())
                 .font(page_title_font(look))
-                .color(c.text_base)
+                .color(look.kit.c.text_base)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(close_btn)
+        .child(close_button(look))
 }
 
 fn page_content(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
@@ -352,6 +368,7 @@ fn page_content(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         SettingsPage::Bar => pages::bar::build(state, menu_layer),
         SettingsPage::Launcher => pages::launcher::build(state, menu_layer),
         SettingsPage::Notifications => pages::notifications::build(state, menu_layer),
+        SettingsPage::Windows => pages::windows::build(state, menu_layer),
         SettingsPage::Keybinds => pages::keybinds::build(state),
         SettingsPage::Extensions => pages::extensions::build(state, menu_layer),
         SettingsPage::Displays => pages::displays::build(state, menu_layer),
@@ -362,61 +379,79 @@ fn page_content(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         SettingsPage::PowerLock => pages::power_lock::build(state, menu_layer),
         SettingsPage::Startup => pages::startup::build(state, menu_layer),
         SettingsPage::System => pages::system::build(state),
-        SettingsPage::About => pages::about::build(state),
     }
 }
 
-fn prepend_banners(state: &SettingsState, look: &KylverLook, content: &mut Vec<El>) {
+struct BannerSpec<'a> {
+    key: &'static str,
+    role: Option<&'static str>,
+    message: &'a str,
+    margin_bottom: f32,
+    fill: Color,
+    border: Color,
+    fg: Color,
+}
+
+fn build_banners(state: &SettingsState, look: &KylverLook) -> Vec<El> {
     let kit = &look.kit;
     let c = &kit.c;
-    if let Some(banner) = &state.status_banner {
-        content.insert(
-            0,
-            row()
-                .key("settings-status-banner")
-                .role("status")
-                .w_full()
-                .mb(12.0)
-                .px(14.0)
-                .py(10.0)
-                .radius(look.round(8.0))
-                .fill(kit.alpha(c.bg_accent, 0.14))
-                .border(1.0, kit.alpha(c.bg_accent, 0.45))
-                .child(
-                    text(banner.clone())
-                        .font(row_desc_font(look))
-                        .color(c.text_accent)
-                        .wrap(),
-                ),
-        );
-    }
-
-    if let Some(err) = &state.save_error {
-        content.insert(
-            0,
-            row()
-                .key("settings-error-banner")
-                .w_full()
-                .mb(16.0)
-                .px(14.0)
-                .py(10.0)
-                .radius(look.round(8.0))
-                .fill(c.danger.bg)
-                .border(1.0, c.danger.border)
-                .child(
-                    text(err.clone())
-                        .font(row_desc_font(look))
-                        .color(c.danger.fg)
-                        .wrap(),
-                ),
-        );
-    }
-
-    for &kind in state.page.config_files().iter().rev() {
+    let mut banners = Vec::new();
+    for &kind in state.page.config_files() {
         if let Some(banner) = config_error_banner(state, look, kind) {
-            content.insert(0, banner);
+            banners.push(banner);
         }
     }
+    if let Some(err) = &state.save_error {
+        banners.push(banner_row(
+            look,
+            BannerSpec {
+                key: "settings-error-banner",
+                role: None,
+                message: err,
+                margin_bottom: 16.0,
+                fill: c.danger.bg,
+                border: c.danger.border,
+                fg: c.danger.fg,
+            },
+        ));
+    }
+    if let Some(banner) = state.visible_status_banner() {
+        banners.push(banner_row(
+            look,
+            BannerSpec {
+                key: "settings-status-banner",
+                role: Some("status"),
+                message: banner,
+                margin_bottom: 12.0,
+                fill: kit.alpha(c.bg_accent, 0.14),
+                border: kit.alpha(c.bg_accent, 0.45),
+                fg: c.text_accent,
+            },
+        ));
+    }
+    banners
+}
+
+fn banner_row(look: &KylverLook, spec: BannerSpec<'_>) -> El {
+    let mut banner = row()
+        .key(spec.key)
+        .w_full()
+        .mb(spec.margin_bottom)
+        .px(14.0)
+        .py(10.0)
+        .radius(look.round(8.0))
+        .fill(spec.fill)
+        .border(1.0, spec.border)
+        .child(
+            text(spec.message.to_owned())
+                .font(row_desc_font(look))
+                .color(spec.fg)
+                .wrap(),
+        );
+    if let Some(role) = spec.role {
+        banner = banner.role(role);
+    }
+    banner
 }
 
 fn config_error_banner(
@@ -511,39 +546,114 @@ fn config_error_actions(
 }
 
 fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>, compact_pad: bool) -> El {
-    let c = &look.kit.c;
-    if content.is_empty() {
-        let other_matches: Vec<SettingsPage> = state
-            .matching_pages()
-            .into_iter()
-            .filter(|&p| p != state.page)
-            .collect();
-        let hint = if other_matches.is_empty() {
-            "No settings match your search.".to_owned()
-        } else {
-            let names: Vec<&str> = other_matches.into_iter().map(SettingsPage::title).collect();
-            format!(
-                "No matches on this page. Matching sections found in: {}",
-                names.join(", ")
-            )
-        };
-        col()
-            .key("settings-empty-search")
-            .w_full()
-            .py(48.0)
-            .px(24.0)
-            .items_center()
-            .child(text(hint).font(body_font(look)).color(c.text_muted).wrap())
+    let banners = build_banners(state, look);
+    let query = SearchQuery::parse(&state.search_query.text);
+    let (results, matched_current_page) =
+        search_results::results_panel_with_page_match(state, look, &query);
+    let mut body = col()
+        .key(format!("settings-page-body-{}", state.page.key()))
+        .w_full()
+        .min_w(0.0)
+        .px(if compact_pad { 20.0 } else { 32.0 })
+        .pt(24.0)
+        .pb(40.0)
+        .children(banners)
+        .children(results);
+    if content.is_empty() && !matched_current_page {
+        body = body.child(empty_search_state(state, look));
     } else {
-        col()
-            .key(format!("settings-page-body-{}", state.page.key()))
-            .w_full()
-            .min_w(0.0)
-            .px(if compact_pad { 20.0 } else { 32.0 })
-            .pt(24.0)
-            .pb(40.0)
-            .children(content)
+        body = body.children(content);
     }
+    body
+}
+
+fn empty_search_state(state: &SettingsState, look: &KylverLook) -> El {
+    let c = &look.kit.c;
+    let other_matches: Vec<SettingsPage> = state
+        .matching_pages()
+        .into_iter()
+        .filter(|&p| p != state.page)
+        .collect();
+    let empty = col()
+        .key("settings-empty-search")
+        .w_full()
+        .py(48.0)
+        .px(24.0)
+        .gap(12.0)
+        .items_center();
+    if other_matches.is_empty() {
+        return empty.child(
+            text("No settings match your search.")
+                .font(body_font(look))
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+
+    let mut links = row()
+        .key("settings-empty-search-links")
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .justify_center()
+        .items_center();
+    for target in other_matches {
+        links = links.child(empty_search_page_link(look, target));
+    }
+
+    empty
+        .child(
+            text("No matches on this page. Matching sections found in:")
+                .font(body_font(look))
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(links)
+}
+
+fn empty_search_page_link(look: &KylverLook, target: SettingsPage) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let title = target.title().to_owned();
+    row()
+        .key(format!("settings-empty-search-link-{}", target.key()))
+        .role("link")
+        .label(title.clone())
+        .min_h(28.0)
+        .px(10.0)
+        .py(4.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(kit.alpha(c.bg_accent, 0.12))
+        .border(1.0, kit.alpha(c.bg_accent, 0.40))
+        .hover(kit.alpha(c.bg_accent, 0.22))
+        .press(c.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
+            s.clear_search_return();
+            s.navigate_to(target);
+            s.flush_pending_page_scroll(tx);
+            s.flush_pending_rail_scroll(tx);
+        })
+        .child(
+            text(title)
+                .font(row_desc_font(look))
+                .color(c.text_accent)
+                .a11y_hidden(),
+        )
+}
+
+fn page_top_strip(state: &SettingsState) -> Option<El> {
+    if state.page == SettingsPage::Displays {
+        return pages::displays::target_bar(state);
+    }
+    if state.page == SettingsPage::Keybinds {
+        return pages::keybinds::toolbar_bar(state);
+    }
+    None
 }
 
 fn build_main_column(
@@ -553,9 +663,20 @@ fn build_main_column(
     menu_layer: &mut Vec<El>,
 ) -> El {
     let topbar = page_header(state, look, chrome.compact);
-    let mut content = page_content(state, menu_layer);
-    prepend_banners(state, look, &mut content);
-    let body_inner = page_body(state, look, content, chrome.compact && chrome.show_rail);
+    let content = page_content(state, menu_layer);
+    let show_rail = chrome.show_rail;
+    let body_inner = page_body(state, look, content, chrome.compact && show_rail).on_layout_tx(
+        move |s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
+            s.flush_pending_page_scroll(tx);
+            if show_rail {
+                s.flush_pending_rail_scroll(tx);
+            }
+            s.flush_pending_focus(tx);
+            tx.live_only();
+        },
+    );
+    let page_bar_watch = state.page_bar.watch();
+    let awaiting_scroll_sync = state.nav.page_scroll.sync_handle();
     let mut viewport = col()
         .key("settings-page-scroll")
         .w_full()
@@ -565,7 +686,10 @@ fn build_main_column(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .on_scroll_offset(state.page_bar.watch())
+        .on_scroll_offset(move |pos| {
+            page_bar_watch(pos);
+            awaiting_scroll_sync.set(false);
+        })
         .child(body_inner);
 
     if state.is_drag_auto_scrolling() {
@@ -586,13 +710,16 @@ fn build_main_column(
         tx.live_only();
     });
 
-    col()
+    let mut main = col()
         .key("settings-main")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .child(topbar)
-        .child(scroller)
+        .child(topbar);
+    if let Some(strip) = page_top_strip(state) {
+        main = main.child(strip);
+    }
+    main.child(scroller)
 }

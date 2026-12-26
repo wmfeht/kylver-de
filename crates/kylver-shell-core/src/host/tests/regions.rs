@@ -193,26 +193,7 @@ fn luau_panel_guards_prevent_empty_fullscreen_show_and_clear_input_on_panic() {
 }
 
 fn check_active_popout(runtime: &mut TestHost, records: &Records) {
-    // 2. With an active popout, ShowPanel succeeds and full-surface input region is restored;
-    //    DismissPopout hides luau-panel and restores empty click-through input region.
-    let _ = runtime.popups.lock().expect("popups").request_popout(
-        PopoutKind::Card(PopupCardSpec {
-            owner_id: "kylver.tray".to_owned(),
-            panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
-            section: BarSection::Right,
-            anchor_rect: LogicalRect::from_array([1200.0, 0.0, 48.0, 30.0]),
-            size: (320.0, 260.0),
-            max_height: None,
-            bar_edge: BarEdge::Top,
-            bar_thickness: 30.0,
-            gaps_out: 8.0,
-            monitor_size: (1440.0, 900.0),
-            monitor_global_id: None,
-            outside_click_dismiss: true,
-        }),
-        false,
-        Instant::now(),
-    );
+    request_test_popout(runtime, "kylver.tray");
     runtime.handle_action(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
     assert!(runtime.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible());
     assert_eq!(
@@ -231,10 +212,26 @@ fn check_active_popout(runtime: &mut TestHost, records: &Records) {
 }
 
 fn check_popout_panic(runtime: &mut TestHost, records: &Records) {
-    // 3. Panic recovery on an active luau-panel must also clear input_region to empty!
+    request_test_popout(runtime, "kylver.tray");
+    runtime.handle_action(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
+    assert_eq!(
+        records.lock().expect("records").input_regions.last(),
+        Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), None))
+    );
+    runtime.recover_from_panel_panic(LUAU_PANEL_SURFACE_ID);
+    assert!(!runtime.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible());
+    assert!(runtime.popups.lock().expect("popups").active().is_none());
+    assert_eq!(
+        records.lock().expect("records").input_regions.last(),
+        Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), Some(Vec::new()))),
+        "panic recovery must install empty click-through input region"
+    );
+}
+
+fn request_test_popout(runtime: &TestHost, owner: &str) {
     let _ = runtime.popups.lock().expect("popups").request_popout(
         PopoutKind::Card(PopupCardSpec {
-            owner_id: "kylver.tray".to_owned(),
+            owner_id: owner.to_owned(),
             panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
             section: BarSection::Right,
             anchor_rect: LogicalRect::from_array([1200.0, 0.0, 48.0, 30.0]),
@@ -250,17 +247,159 @@ fn check_popout_panic(runtime: &mut TestHost, records: &Records) {
         false,
         Instant::now(),
     );
+}
+
+fn luau_panel_events(records: &Records) -> Vec<String> {
+    records
+        .lock()
+        .expect("records")
+        .panel_events
+        .iter()
+        .filter(|(id, _)| id == LUAU_PANEL_SURFACE_ID)
+        .map(|(_, ev)| ev.clone())
+        .collect()
+}
+
+fn mount_deferred_luau_panel(
+    runtime: &mut TestHost,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let blur_flag = std::sync::Arc::clone(&ready);
+    let panel_spec = SurfaceSpec {
+        panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+        role: PanelRole::Panel,
+        layer: SurfaceLayer::Top,
+        placement: crate::surface::SurfacePlacement::FullScreen,
+        exclusive_zone: None,
+        keyboard_mode: KeyboardMode::OnDemand,
+        initially_visible: false,
+        glass_blur_px: 16,
+        glass_opacity_u8: 238,
+    };
+    let panel_driver =
+        RunePanelComponent::new(panel_spec, false, |_, _| rune::el().w_full().h_full())
+            .expect("luau-panel driver")
+            .with_on_show(|vis| *vis = true)
+            .with_on_hide(|vis| *vis = false)
+            .with_on_snapshot(|_, _| true)
+            .with_input_region_fn(move |vis, _spec, _els| {
+                if *vis && ready.load(std::sync::atomic::Ordering::Acquire) {
+                    None
+                } else {
+                    Some(Vec::new())
+                }
+            })
+            .with_blur_rect_fn(move |vis, _spec, _els| {
+                (*vis && blur_flag.load(std::sync::atomic::Ordering::Acquire)).then_some(
+                    PanelBlurRect {
+                        x: 1100,
+                        y: 38,
+                        width: 320,
+                        height: 260,
+                        corner_radius_px: 12,
+                    },
+                )
+            });
+    runtime
+        .mount_panel(Box::new(panel_driver), None)
+        .expect("mount luau-panel");
+}
+
+#[test]
+fn luau_panel_defers_visible_until_first_frame_commits_after_hide() {
+    use std::sync::atomic::AtomicBool;
+    let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+    let ready = std::sync::Arc::new(AtomicBool::new(false));
+    mount_deferred_luau_panel(&mut runtime, std::sync::Arc::clone(&ready));
+
+    check_initial_deferred_show(&mut runtime, &records, &ready);
+    check_reopen_and_dismiss_before_commit(&mut runtime, &records);
+}
+
+fn assert_event_before(events: &[String], first: &str, second: &str, context: &str) {
+    let first_idx = events.iter().position(|e| e == first).expect(first);
+    let second_idx = events.iter().position(|e| e == second).expect(second);
+    assert!(first_idx < second_idx, "{context}: {events:?}");
+}
+
+fn check_initial_deferred_show(
+    runtime: &mut TestHost,
+    records: &Records,
+    ready: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    request_test_popout(runtime, "kylver.audio");
+    records.lock().expect("records").panel_events.clear();
     runtime.handle_action(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
-    assert_eq!(
-        records.lock().expect("records").input_regions.last(),
-        Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), None))
+    assert!(
+        luau_panel_events(records)
+            .iter()
+            .all(|ev| ev != "visible:true"),
+        "ShowPanel must not emit set_visible(true) before the first frame commits"
     );
-    runtime.recover_from_panel_panic(LUAU_PANEL_SURFACE_ID);
-    assert!(!runtime.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible());
-    assert!(runtime.popups.lock().expect("popups").active().is_none());
-    assert_eq!(
-        records.lock().expect("records").input_regions.last(),
-        Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), Some(Vec::new()))),
-        "panic recovery must install empty click-through input region"
+
+    runtime.commit_pending_frames();
+    assert!(
+        luau_panel_events(records)
+            .iter()
+            .all(|ev| ev != "visible:true"),
+        "empty frame with click-through input region must not emit set_visible(true)"
+    );
+
+    ready.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(panel) = runtime.panels.get_mut(LUAU_PANEL_SURFACE_ID) {
+        let seq = panel.in_flight_seq.take().expect("in-flight empty commit");
+        panel.driver.on_frame_done(0, seq);
+    }
+    runtime.handle_action(ShellAction::RequestRedraw);
+    runtime.commit_pending_frames();
+    let audio_events = luau_panel_events(records);
+    assert_event_before(
+        &audio_events,
+        "blur:320",
+        "commit:2",
+        "blur must precede commit",
+    );
+    assert_event_before(
+        &audio_events,
+        "commit:2",
+        "visible:true",
+        "commit must precede set_visible(true)",
+    );
+}
+
+fn check_reopen_and_dismiss_before_commit(runtime: &mut TestHost, records: &Records) {
+    runtime.handle_action(ShellAction::DismissPopout);
+    records.lock().expect("records").panel_events.clear();
+    request_test_popout(runtime, "kylver.clock");
+    runtime.handle_action(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
+    assert!(
+        luau_panel_events(records)
+            .iter()
+            .all(|ev| ev != "visible:true"),
+        "re-opening luau-panel for a second widget must withhold set_visible(true)"
+    );
+
+    runtime.handle_action(ShellAction::DismissPopout);
+    assert!(
+        luau_panel_events(records)
+            .iter()
+            .all(|ev| ev != "visible:true"),
+        "dismissing before commit must never emit set_visible(true)"
+    );
+
+    records.lock().expect("records").panel_events.clear();
+    request_test_popout(runtime, "kylver.network");
+    runtime.handle_action(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
+    runtime.commit_pending_frames();
+    let network_events = luau_panel_events(records);
+    let net_commit = network_events
+        .iter()
+        .find(|e| e.starts_with("commit:"))
+        .expect("network commit");
+    assert_event_before(
+        &network_events,
+        net_commit,
+        "visible:true",
+        "second widget commit must precede set_visible(true)",
     );
 }

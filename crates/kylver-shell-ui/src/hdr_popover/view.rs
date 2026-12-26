@@ -15,7 +15,8 @@ use super::hdr_view::native_hdr_controls;
 use super::output_view::output_tab;
 use super::sdr_view::sdr_to_hdr_controls;
 use super::state::{
-    HDR_POPOVER_MARGIN_PX, HDR_POPOVER_TOP_OFFSET_PX, HdrPopoverState, HdrPopoverTab,
+    HDR_BODY_SCROLL_KEY, HDR_POPOVER_MARGIN_PX, HDR_POPOVER_TOP_OFFSET_PX, HdrPopoverState,
+    HdrPopoverTab,
 };
 
 pub(super) fn lerp(norm: f32, min: f32, max: f32) -> f32 {
@@ -24,7 +25,7 @@ pub(super) fn lerp(norm: f32, min: f32, max: f32) -> f32 {
 
 fn scroll_body(content: El, body_max_h: f32) -> El {
     col()
-        .key("hdr-popover-body-scroll")
+        .key(HDR_BODY_SCROLL_KEY)
         .w_full()
         .max_h(body_max_h)
         .shrink()
@@ -63,6 +64,46 @@ fn estimate_pinned_height(state: &HdrPopoverState, has_footer: bool) -> f32 {
     pinned
 }
 
+fn popover_body(
+    state: &HdrPopoverState,
+    look: &KylverLook,
+    style: PanelStyle,
+    body_max_h: f32,
+) -> Vec<El> {
+    match state.active_tab {
+        HdrPopoverTab::Output => {
+            vec![scroll_body(output_tab(state, look, style), body_max_h)]
+        }
+        HdrPopoverTab::Window
+            if !state.snapshot.target_content_is_hdr && !state.snapshot.output_hdr_enabled =>
+        {
+            vec![scroll_body(
+                sdr_on_hdr_off_card(state, look, style),
+                body_max_h,
+            )]
+        }
+        HdrPopoverTab::Window => {
+            let mut body = col().w_full().gap(8.0);
+            if state.snapshot.target_content_is_hdr && !state.snapshot.output_hdr_enabled {
+                body = body.child(hdr_window_on_sdr_banner(state, look, style));
+            }
+            body = body
+                .child(preset_strip(state, look, style))
+                .child(section_divider(look));
+            if state.snapshot.target_content_is_hdr {
+                body = body.child(native_hdr_controls(state, look, style));
+            } else {
+                body = body.child(sdr_to_hdr_controls(state, look, style));
+            }
+            vec![
+                scroll_body(body, body_max_h),
+                section_divider(look),
+                footer_bar(state, look, style),
+            ]
+        }
+    }
+}
+
 /// Top-level Rune view function rendering the zero-dimming click-outside backdrop and 372px
 /// frosted-glass HDR controls card with pinned chrome and a vertically scrolling body.
 pub(super) fn render_popover(state: &HdrPopoverState, _cx: &mut Cx<HdrPopoverState>) -> El {
@@ -83,37 +124,7 @@ pub(super) fn render_popover(state: &HdrPopoverState, _cx: &mut Cx<HdrPopoverSta
         children.push(banner);
     }
     children.push(tab_bar(state, look, style));
-
-    match state.active_tab {
-        HdrPopoverTab::Output => {
-            children.push(scroll_body(output_tab(state, look, style), body_max_h));
-        }
-        HdrPopoverTab::Window
-            if !state.snapshot.target_content_is_hdr && !state.snapshot.output_hdr_enabled =>
-        {
-            children.push(scroll_body(
-                sdr_on_hdr_off_card(state, look, style),
-                body_max_h,
-            ));
-        }
-        HdrPopoverTab::Window => {
-            let mut body = col().w_full().gap(8.0);
-            if state.snapshot.target_content_is_hdr && !state.snapshot.output_hdr_enabled {
-                body = body.child(hdr_window_on_sdr_banner(state, look, style));
-            }
-            body = body
-                .child(preset_strip(state, look, style))
-                .child(section_divider(look));
-            if state.snapshot.target_content_is_hdr {
-                body = body.child(native_hdr_controls(state, look, style));
-            } else {
-                body = body.child(sdr_to_hdr_controls(state, look, style));
-            }
-            children.push(scroll_body(body, body_max_h));
-            children.push(section_divider(look));
-            children.push(footer_bar(state, look, style));
-        }
-    }
+    children.extend(popover_body(state, look, style, body_max_h));
 
     let card = panel_card_frame_with_effects(
         "hdr-popover-card",
@@ -125,6 +136,7 @@ pub(super) fn render_popover(state: &HdrPopoverState, _cx: &mut Cx<HdrPopoverSta
         None,
         children,
     )
+    .motion(rune::Spring::NONE)
     .max_h(max_h)
     .on_layout(|s: &mut HdrPopoverState, rect: [f32; 4]| {
         s.measured_card_rect = Some(rect);
@@ -136,11 +148,13 @@ pub(super) fn render_popover(state: &HdrPopoverState, _cx: &mut Cx<HdrPopoverSta
 
     let card_slot = col()
         .key("hdr-popover-card-slot")
+        .motion(rune::Spring::NONE)
         .absolute(card_bounds.x, HDR_POPOVER_TOP_OFFSET_PX)
         .max_h(max_h)
         .child(card);
 
     el().key("hdr-popover-stage")
+        .motion(rune::Spring::NONE)
         .w_full()
         .h_full()
         .fill(Color::TRANSPARENT)

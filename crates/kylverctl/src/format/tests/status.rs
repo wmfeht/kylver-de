@@ -453,6 +453,7 @@ fn check_ghost_overview() {
         scroll_x: 0.0,
         scroll_y: 0.0,
         stashed_window_count: 2,
+        stash_only: false,
     });
     let status_resp = ControlResponse::ok_data(
         "status",

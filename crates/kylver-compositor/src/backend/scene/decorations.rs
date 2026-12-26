@@ -21,14 +21,17 @@ use kylver_tokens::SemanticTokens;
 use tracing::warn;
 
 use crate::{
-    state::{KylverState, managed_window_metadata},
+    state::{KylverState, managed_window_metadata, overview_can_confirm_empty_preview},
     xwayland::ManagedWindow,
 };
 
 use super::{
     StageBSceneHost,
     decorations_overview::{OverviewKeepSets, OverviewSyncContext, OverviewViewport},
-    ghost_icons::{fnv1a_hash_str, fnv1a_mix_str, fnv1a_mix_u64, hash_overview_item},
+    ghost_icons::{
+        fnv1a_hash_str, fnv1a_mix_str, fnv1a_mix_u64, hash_overview_item,
+        hash_overview_selection_notice,
+    },
     types::{DecorationSyncKey, FROZEN_CAPTURE_VIEW_ID, WindowDecorationPlan},
 };
 
@@ -56,14 +59,16 @@ struct WindowPlanBuildCtx<'a> {
     overview_card_by_win: &'a HashMap<WindowId, usize>,
 }
 
-fn compute_overview_sections_hash(
+pub(super) fn compute_overview_sections_hash(
     overview_active: bool,
     sections: &[OverviewSectionHeaderGeometry],
+    can_confirm_empty_preview: bool,
 ) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     if !overview_active {
         return hash;
     }
+    fnv1a_mix_u64(&mut hash, u64::from(can_confirm_empty_preview));
     for sec in sections {
         fnv1a_mix_str(&mut hash, &sec.label);
         if let Some(ref b) = sec.badge {
@@ -81,7 +86,9 @@ fn compute_overview_sections_hash(
         );
         fnv1a_mix_u64(
             &mut hash,
-            u64::from(is_active) | (u64::from(sec.is_empty_placeholder) << 1),
+            u64::from(is_active)
+                | (u64::from(sec.is_empty_placeholder) << 1)
+                | (u64::from(sec.is_preview) << 2),
         );
         fnv1a_mix_u64(&mut hash, u64::from(sec.rect.width.to_bits()));
         fnv1a_mix_u64(&mut hash, u64::from(sec.rect.y.to_bits()));
@@ -117,6 +124,75 @@ fn compute_overview_cards_hash(overview_active: bool, cards: &[OverviewCardGeome
             fnv1a_mix_u64(&mut hash, 0);
         }
     }
+    hash
+}
+
+fn hash_opt_str(hash: &mut u64, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            fnv1a_mix_u64(hash, 1);
+            fnv1a_mix_str(hash, s);
+        }
+        None => fnv1a_mix_u64(hash, 0),
+    }
+}
+
+fn hash_overview_launch_failure(state: &KylverState) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let Some(ref failure) = state.core.overview().launch_failure else {
+        fnv1a_mix_u64(&mut hash, 0);
+        return hash;
+    };
+    fnv1a_mix_u64(&mut hash, failure.attempt.request_id);
+    fnv1a_mix_str(&mut hash, &failure.attempt.app_label);
+    fnv1a_mix_str(&mut hash, &failure.error);
+    let hover = match state.overview_launch_button_hovered {
+        None => 0,
+        Some(kylver_ssd::OverviewLaunchFailureAction::Retry) => 1,
+        Some(kylver_ssd::OverviewLaunchFailureAction::EditSearch) => 2,
+    };
+    fnv1a_mix_u64(&mut hash, hover);
+    hash
+}
+
+fn hash_overview_shortcuts(shortcuts: &kylver_ssd::OverviewTargetShortcuts) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_opt_str(&mut hash, shortcuts.stash.as_deref());
+    hash_opt_str(&mut hash, shortcuts.close.as_deref());
+    hash
+}
+
+fn hash_overview_stash_restore(state: &KylverState) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let Some(win_id) = state
+        .core
+        .overview()
+        .selected_item
+        .as_ref()
+        .and_then(kylver_core::OverviewItemId::window_id)
+    else {
+        return hash;
+    };
+    let Some(plan) = state.core.stash_restore_plan(win_id) else {
+        return hash;
+    };
+    fnv1a_mix_str(&mut hash, &plan.source_label());
+    if let Some(here) = plan.here_label() {
+        fnv1a_mix_u64(&mut hash, 1);
+        fnv1a_mix_str(&mut hash, &here);
+    }
+    if let Some(origin) = plan.origin_label() {
+        fnv1a_mix_u64(&mut hash, 2);
+        fnv1a_mix_str(&mut hash, &origin);
+    }
+    if let Some(note) = plan.fallback_note() {
+        fnv1a_mix_u64(&mut hash, 3);
+        fnv1a_mix_str(&mut hash, &note);
+    }
+    fnv1a_mix_u64(
+        &mut hash,
+        u64::from(plan.matches_here()) | (u64::from(plan.destination_missing()) << 1),
+    );
     hash
 }
 
@@ -164,7 +240,7 @@ fn resolve_overview_viewport(state: &KylverState, overview_active: bool) -> Over
     } else {
         (0.0, 0.0)
     };
-    let has_filter_bar = overview_active && !state.core.overview().filter_query.is_empty();
+    let has_filter_bar = overview_active;
     let top_hud_inset = if has_filter_bar {
         OVERVIEW_FILTER_HUD_INSET
     } else {
@@ -186,9 +262,10 @@ fn build_decoration_sync_key(
     state: &KylverState,
     ctx_gen: u64,
     theme_rev_and_anim: (u64, bool),
-    viewport: &OverviewViewport,
+    viewport_and_shortcuts: (&OverviewViewport, u64),
 ) -> DecorationSyncKey {
     let (theme_rev, animations_enabled) = theme_rev_and_anim;
+    let (viewport, overview_shortcuts_hash) = viewport_and_shortcuts;
     let overview = state.core.overview();
     let ghost_count = overview
         .filtered_items
@@ -209,13 +286,34 @@ fn build_decoration_sync_key(
         overview_active: viewport.active,
         overview_selected_hash: hash_overview_item(overview.selected_item.as_ref()),
         overview_hovered_hash: hash_overview_item(overview.hovered_item.as_ref()),
+        overview_reveal_action: match overview.reveal_action {
+            None => 0,
+            Some(kylver_core::OverviewTargetAction::Close) => 1,
+            Some(kylver_core::OverviewTargetAction::Stash) => 2,
+        },
+        overview_selection_notice_hash: hash_overview_selection_notice(
+            overview.selection_notice.as_ref(),
+        ) ^ hash_overview_launch_failure(state).rotate_left(17),
+        overview_stash_restore_hash: if viewport.active {
+            hash_overview_stash_restore(state)
+        } else {
+            0
+        },
+        overview_shortcuts_hash,
         overview_workspace: overview.workspace,
         overview_origin_workspace: overview.origin_workspace.max(1),
         overview_filter_hash: fnv1a_hash_str(&overview.filter_query),
         overview_matched_count: overview.items.len(),
         overview_ghost_count: ghost_count,
         overview_total_count: overview.all_items.len(),
-        overview_sections_hash: compute_overview_sections_hash(viewport.active, &overview.sections),
+        overview_stash_count: state.core.stash_len(),
+        overview_stash_flags: u8::from(overview.stash_only)
+            | (u8::from(state.overview_stash_hovered) << 1),
+        overview_sections_hash: compute_overview_sections_hash(
+            viewport.active,
+            &overview.sections,
+            overview_can_confirm_empty_preview(overview),
+        ),
         overview_cards_hash: compute_overview_cards_hash(viewport.active, &overview.cards),
         overview_scroll_x_bits: viewport.scroll_x.to_bits(),
         overview_scroll_y_bits: viewport.scroll_y.to_bits(),
@@ -508,6 +606,9 @@ fn is_stale_decoration_surface(
         DecorationSurfaceId::OverviewEmptyState => !host
             .overview_empty_state
             .is_some_and(|(id, _, _, _, _)| id == surf_id),
+        DecorationSurfaceId::OverviewTargetStrip => !host
+            .overview_target_strip
+            .is_some_and(|(id, _, _, _, _)| id == surf_id),
         DecorationSurfaceId::OverviewSectionHeader(key) => {
             !overview_active || !keep.sections.contains(&key)
         }
@@ -730,6 +831,7 @@ impl StageBSceneHost {
             tokens,
             theme_rev,
             viewport,
+            can_confirm_empty_preview: overview_can_confirm_empty_preview(state.core.overview()),
         };
         let keep = self.sync_overview_decorations(state, (&ov_ctx, &next_plans), &mut updated);
         self.evict_stale_decorations(&next_plans, (viewport.active, &keep));
@@ -758,8 +860,17 @@ impl StageBSceneHost {
         let theme_rev = snap.revision ^ state.decoration_registry.revision().rotate_left(32);
         let animations_enabled = snap.tokens.motion.animations_enabled;
         let viewport = resolve_overview_viewport(state, state.core.is_overview_active());
-        let mut sync_key =
-            build_decoration_sync_key(state, ctx_gen, (theme_rev, animations_enabled), &viewport);
+        let overview_shortcuts_hash = if viewport.active {
+            hash_overview_shortcuts(state.refresh_overview_target_shortcuts())
+        } else {
+            0
+        };
+        let mut sync_key = build_decoration_sync_key(
+            state,
+            ctx_gen,
+            (theme_rev, animations_enabled),
+            (&viewport, overview_shortcuts_hash),
+        );
 
         if !state.decorations_dirty && self.last_deco_sync_key == Some(sync_key) {
             return false;

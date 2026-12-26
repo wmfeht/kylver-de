@@ -329,6 +329,7 @@ impl<S: 'static> CpuPanelRuntime<S> {
 }
 
 type SnapshotHook<S> = Box<dyn FnMut(&mut S, &SurfaceContext, &mut Tx) -> bool>;
+type ViewportHook<S> = Box<dyn FnMut(&mut S, (f32, f32), f32) -> bool>;
 type CommandHook<S> =
     Box<dyn FnMut(&mut S, &str, &[String], &ShellDispatcher) -> Result<serde_json::Value, String>>;
 type ActionDrainHook<S> = Box<dyn FnMut(&mut S, &ShellDispatcher)>;
@@ -355,6 +356,7 @@ pub struct RunePanelComponent<S: 'static> {
 
 struct PanelHooks<S> {
     on_snapshot: Option<SnapshotHook<S>>,
+    on_viewport: Option<ViewportHook<S>>,
     on_command: Option<CommandHook<S>>,
     on_action_drain: Option<ActionDrainHook<S>>,
     on_show: Option<LifecycleHook<S>>,
@@ -398,6 +400,7 @@ impl<S: 'static> RunePanelComponent<S> {
             runtime,
             hooks: PanelHooks {
                 on_snapshot: None,
+                on_viewport: None,
                 on_command: None,
                 on_action_drain: None,
                 on_show: None,
@@ -439,6 +442,15 @@ impl<S: 'static> RunePanelComponent<S> {
         hook: impl FnMut(&mut S, &SurfaceContext, &mut Tx) -> bool + 'static,
     ) -> Self {
         self.hooks.on_snapshot = Some(Box::new(hook));
+        self
+    }
+
+    #[must_use]
+    pub fn with_on_viewport(
+        mut self,
+        hook: impl FnMut(&mut S, (f32, f32), f32) -> bool + 'static,
+    ) -> Self {
+        self.hooks.on_viewport = Some(Box::new(hook));
         self
     }
 
@@ -648,6 +660,12 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
 
     fn set_viewport(&mut self, logical_size: (f32, f32), scale: f32) {
         self.runtime.set_viewport(logical_size, scale);
+        let effective = self.runtime.viewport;
+        if let Some(hook) = &mut self.hooks.on_viewport {
+            let _ = self
+                .runtime
+                .update_state(|state, _tx| hook(state, effective.logical_size, effective.scale));
+        }
     }
 
     fn compact_when_hidden(&mut self) -> bool {

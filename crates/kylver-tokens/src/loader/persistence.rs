@@ -482,6 +482,7 @@ fn merge_layout(table: &mut toml::Table, patch: &ThemeOverride) {
 fn merge_effects(table: &mut toml::Table, patch: &ThemeOverride) {
     if let Some(transparency) = &patch.transparency {
         merge_subtable(table, "transparency", |sub| {
+            insert_opt_bool(sub, "enabled", transparency.enabled);
             insert_opt_f32(sub, "surface_opacity", transparency.surface_opacity);
             insert_opt_f32(sub, "raised_opacity", transparency.raised_opacity);
             insert_opt_bool(sub, "frosted_glass", transparency.frosted_glass);

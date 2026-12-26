@@ -6,10 +6,130 @@ use kylver_kit::{IconName, KylverLook};
 use rune::{Cursor, El, Key, KeyEvent, TextEdit, Tx, row, text_input};
 use std::rc::Rc;
 
-pub(super) struct Search {
+pub struct Search {
     pub key: &'static str,
     pub placeholder: &'static str,
     pub width: Option<f32>,
+}
+
+struct SearchBox<'a> {
+    look: &'a KylverLook,
+    edit: &'a TextEdit,
+    spec: Search,
+    get_mut: fn(&mut SettingsState) -> &mut TextEdit,
+}
+
+impl SearchBox<'_> {
+    fn input(&self) -> El {
+        let kit = &self.look.kit;
+        let c = &kit.c;
+        let get_mut = self.get_mut;
+        text_input(self.edit, compact_font(self.look))
+            .single_line()
+            .key(self.spec.key)
+            .label(self.spec.placeholder.to_owned())
+            .placeholder(self.spec.placeholder.to_owned(), c.text_weak)
+            .color(c.text_base)
+            .caret(c.text_accent, kit.selection())
+            .spellcheck(false)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .on_edit(move |s: &mut SettingsState| get_mut(s))
+    }
+
+    fn wrap(self, field: El) -> El {
+        let c = &self.look.kit.c;
+        let get_mut = self.get_mut;
+        let mut box_el = row()
+            .h(32.0)
+            .px(10.0)
+            .gap(8.0)
+            .items_center()
+            .radius(self.look.round(8.0))
+            .fill(self.look.fill.muted)
+            .border(
+                1.0,
+                if self.edit.focused {
+                    c.border_focus
+                } else {
+                    control_border(self.look)
+                },
+            )
+            .child(self.look.icon_el(IconName::Search, 14.0, c.icon_muted))
+            .child(field);
+
+        if !self.edit.text.is_empty() {
+            box_el = box_el.child(
+                row()
+                    .key(format!("{}-clear", self.spec.key))
+                    .role("button")
+                    .label("Clear search")
+                    .size(20.0, 20.0)
+                    .center()
+                    .radius(self.look.round(4.0))
+                    .hover(c.hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut SettingsState| get_mut(s).clear())
+                    .child(self.look.icon_el(IconName::Close, 12.0, c.icon_muted)),
+            );
+        }
+
+        if let Some(w) = self.spec.width {
+            box_el.w(w)
+        } else {
+            box_el.w_full()
+        }
+    }
+}
+
+pub fn global_search_field(state: &SettingsState, look: &KylverLook) -> El {
+    let spec = Search {
+        key: "settings-search",
+        placeholder: "Search all settings",
+        width: None,
+    };
+    let key = spec.key;
+    let search_box = SearchBox {
+        look,
+        edit: &state.search_query,
+        spec,
+        get_mut: |s| &mut s.search_query,
+    };
+    let field = search_box.input().on_input_key(
+        move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
+            handle_global_search_key(s, key, ev, tx)
+        },
+    );
+    search_box.wrap(field)
+}
+
+fn handle_global_search_key(
+    s: &mut SettingsState,
+    key: &'static str,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    match ev.key {
+        Key::Enter => {
+            let query = crate::search::SearchQuery::parse(&s.search_query.text);
+            if let Some(target) = crate::search_results::first_result_target(s, &query) {
+                s.open_search_result(target, tx);
+                return true;
+            }
+            false
+        }
+        Key::Escape => {
+            if !s.search_query.text.is_empty() {
+                s.search_query.clear();
+                tx.focus(key, true);
+                return true;
+            }
+            // Rune's TextEdit consumes Escape to blur before App::on_key runs.
+            s.handle_key(ev, tx)
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn search(
@@ -18,67 +138,14 @@ pub(super) fn search(
     spec: Search,
     get_mut: fn(&mut SettingsState) -> &mut TextEdit,
 ) -> El {
-    let Search {
-        key,
-        placeholder,
-        width,
-    } = spec;
-    let kit = &look.kit;
-    let c = &kit.c;
-    let has_text = !edit.text.is_empty();
-
-    let field = text_input(edit, compact_font(look))
-        .single_line()
-        .key(key)
-        .label(placeholder.to_owned())
-        .placeholder(placeholder.to_owned(), c.text_weak)
-        .color(c.text_base)
-        .caret(c.text_accent, kit.selection())
-        .spellcheck(false)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .on_edit(move |s: &mut SettingsState| get_mut(s));
-
-    let mut box_el = row()
-        .h(32.0)
-        .px(10.0)
-        .gap(8.0)
-        .items_center()
-        .radius(look.round(8.0))
-        .fill(look.fill.muted)
-        .border(
-            1.0,
-            if edit.focused {
-                c.border_focus
-            } else {
-                control_border(look)
-            },
-        )
-        .child(look.icon_el(IconName::Search, 14.0, c.icon_muted))
-        .child(field);
-
-    if has_text {
-        box_el = box_el.child(
-            row()
-                .key(format!("{key}-clear"))
-                .role("button")
-                .label("Clear search")
-                .size(20.0, 20.0)
-                .center()
-                .radius(look.round(4.0))
-                .hover(c.hover)
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut SettingsState| get_mut(s).clear())
-                .child(look.icon_el(IconName::Close, 12.0, c.icon_muted)),
-        );
-    }
-
-    if let Some(w) = width {
-        box_el.w(w)
-    } else {
-        box_el.w_full()
-    }
+    let search_box = SearchBox {
+        look,
+        edit,
+        spec,
+        get_mut,
+    };
+    let field = search_box.input();
+    search_box.wrap(field)
 }
 
 pub(super) struct TextField<'a> {

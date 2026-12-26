@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use super::AppCatalogEntry;
+use super::{AppCatalogEntry, EXACT_MATCH_SCORE};
 
 /// Replaces common `app_id` and title delimiters (`.`, `-`, `_`, `/`) with ASCII spaces so
 /// queries like `"code oss"` or `"firefox"` match `"code-oss"` and `"org.mozilla.firefox"`.
@@ -386,7 +386,7 @@ pub fn score_fuzzy_candidate(
         .filter(|f| f.is_primary)
         .any(|f| f.exact(&query))
     {
-        return Some(1000);
+        return Some(EXACT_MATCH_SCORE);
     }
     fields
         .iter()

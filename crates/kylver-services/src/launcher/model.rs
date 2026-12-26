@@ -190,6 +190,8 @@ pub enum LauncherActionKind {
         /// When `true`, wrap inside the detected terminal emulator.
         terminal: bool,
     },
+    /// Non-interactive row (e.g. inline calculator error); activation performs no action.
+    None,
 }
 
 impl Default for LauncherActionKind {
@@ -342,6 +344,25 @@ impl OpenWindowEntry {
             parts.push("Floating".to_owned());
         }
         parts.join(" · ")
+    }
+
+    #[must_use]
+    pub fn identity_key(&self) -> (String, String, u32) {
+        (
+            self.display_label().to_lowercase(),
+            self.app_id.trim().to_lowercase(),
+            self.workspace_id,
+        )
+    }
+
+    #[must_use]
+    pub fn detail_with_disambiguation(&self, disambiguate: bool) -> String {
+        let base = self.detail();
+        if disambiguate {
+            format!("{base} · Window #{}", self.window_id)
+        } else {
+            base
+        }
     }
 }
 
@@ -500,6 +521,8 @@ pub enum RowSection {
 /// - `path`: optional alternate representations (e.g. `"HEX 0x2A · BIN 0b101010"`)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayRow {
+    /// Stable identifier of the [`SearchProvider`](crate::launcher::SearchProvider) that produced this row.
+    pub provider_id: String,
     /// Unique identifier for selection, pinning, and activation.
     pub item_id: String,
     /// Item kind.

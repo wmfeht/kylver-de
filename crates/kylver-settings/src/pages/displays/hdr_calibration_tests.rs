@@ -450,12 +450,26 @@ fn in_memory_host_calibration_round_trip_and_validation() {
     assert_eq!(host.hdr_reload_calls(), 1);
 }
 
+fn active_hdr_runtime() -> CpuPanelRuntime<SettingsState> {
+    let (host, mut state) = new_host_and_state();
+    host.mutate_displays(|d| {
+        if let Some(dp) = d.outputs.iter_mut().find(|o| o.name == "DP-1") {
+            dp.enabled = true;
+            dp.hdr_capable = true;
+            dp.hdr_enabled = true;
+            dp.hdr_active = true;
+            dp.hdr_revert_remaining_secs = None;
+        }
+    });
+    state.refresh_displays();
+    state.select_display("DP-1");
+    CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+        .expect("runtime")
+}
+
 #[test]
 fn wizard_ui_renders_gpu_free_across_active_steps() {
-    let (_host, mut state) = new_host_and_state();
-    state.select_display("DP-1");
-    let mut rt = CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
-        .expect("runtime");
+    let mut rt = active_hdr_runtime();
     let _ = rt
         .step_frame(0.0, PanelGlassSpec::default())
         .expect("idle frame");

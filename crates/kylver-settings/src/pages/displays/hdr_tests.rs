@@ -25,7 +25,7 @@ use crate::host::{
     InMemorySettingsHost, KylverSettingsHost, build_monitor_set_command,
     order_display_layout_commands,
 };
-use crate::pages::about;
+use crate::pages::system;
 use crate::state::{DISPLAY_REVERT_TIMEOUT_SECS, SettingsPage, parse_page_target};
 use crate::watcher::ConfigChange;
 use crate::{APP_ID, SETTINGS_HEIGHT, SETTINGS_WIDTH, view};
@@ -659,14 +659,7 @@ fn calibration_dimmer_metadata_capture_and_window_accordion_clear_fields() {
     let _ = rt
         .step_frame(0.0, PanelGlassSpec::default())
         .expect("frame");
-    assert!(rt.runtime().find("displays-hdr-section").is_some());
-    assert!(rt.runtime().find("settings-row-hdr-dimmer-DP-1").is_some());
-    assert!(rt.runtime().find("hdr-peak-DP-1-reset-edid").is_some());
-    assert!(
-        rt.runtime()
-            .find("settings-choice-hdr-metadata-mode-DP-1-toggle")
-            .is_some()
-    );
+    assert!(rt.runtime().find("displays-hdr-section").is_none());
     assert!(
         rt.runtime()
             .find("settings-row-hdr-capture-screenshots")
@@ -879,8 +872,6 @@ fn deep_link_cold_and_hot_clear_search_and_select_connector_and_reload_all_and_s
         "pq",
         "st2084",
         "bt2020",
-        "bt2390",
-        "autohdr",
         "discord",
         "streaming",
         "recording",
@@ -888,7 +879,7 @@ fn deep_link_cold_and_hot_clear_search_and_select_connector_and_reload_all_and_s
     ] {
         assert!(matches_search(&state, kw), "Displays must match `{kw}`");
     }
-    assert!(about::matches_search(&state, "hdr.toml"));
+    assert!(system::matches_search(&state, "hdr.toml"));
     assert!(state.diagnostics.hdr_config_path.ends_with("hdr.toml"));
     let _ = (BTreeSet::<String>::new(), TearingPolicy::Off, VrrMode::Off);
 }
@@ -1040,52 +1031,15 @@ fn pointer_clicking_reset_dots_clears_rule_and_session_override_fields() {
 }
 
 #[test]
-fn dimmer_readout_connector_search_and_installed_app_prefill_work() {
-    let scaled = hdr::dimmer_description(200.0, 0.65);
-    assert!(
-        scaled.contains("Effective scaled SDR white: 130 nit"),
-        "unexpected dimmer readout: {scaled}"
-    );
-    let full = hdr::dimmer_description(200.0, 1.0);
-    assert!(
-        !full.contains("Effective scaled SDR white"),
-        "100% scale should omit redundant scaled white readout: {full}"
-    );
-
-    // Connector-name search ("dp-1") keeps SDR/HDR mapping cards mounted.
+fn installed_app_prefill_creates_rule_and_clears_draft_inputs() {
     let (_host, mut state) = new_host_and_state();
-    state.select_display("DP-1");
-    state.search_query.replace_text("dp-1");
-    let mut rt =
-        CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, 2400.0), 1.0).expect("runtime");
-    let _ = rt
-        .step_frame(0.0, PanelGlassSpec::default())
-        .expect("frame");
-    assert!(
-        rt.runtime()
-            .find("settings-row-hdr-sdr-white-DP-1")
-            .is_some()
-    );
-    assert!(
-        rt.runtime()
-            .find("settings-row-hdr-exposure-DP-1")
-            .is_some()
-    );
-
-    // Prefill helper populates draft_edits and add_custom_hdr_profile consumes them cleanly.
-    let _ = rt.update_state(|s, _| {
-        s.search_query.clear();
-        s.hdr_add_profile_open = true;
-        s.prefill_hdr_draft("vlc", "VLC Media Player");
-        s.add_custom_hdr_profile();
-        true
-    });
-    assert!(rt.inspect_state(|s| {
-        s.hdr.window_rules.iter().any(|r| {
-            r.matcher.app_id == MatchPattern::Exact("vlc".to_owned())
-                && r.label == "VLC Media Player"
-        }) && !s.draft_edits.contains_key("hdr-draft-app-id")
+    state.hdr_add_profile_open = true;
+    state.prefill_hdr_draft("vlc", "VLC Media Player");
+    state.add_custom_hdr_profile();
+    assert!(state.hdr.window_rules.iter().any(|r| {
+        r.matcher.app_id == MatchPattern::Exact("vlc".to_owned()) && r.label == "VLC Media Player"
     }));
+    assert!(!state.draft_edits.contains_key("hdr-draft-app-id"));
 }
 
 #[test]

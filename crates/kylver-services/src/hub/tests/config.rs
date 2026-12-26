@@ -443,3 +443,131 @@ return {
     .expect("write decoration.luau");
     user_pack_dir
 }
+
+fn two_outputs_snapshot() -> CompositorSnapshot {
+    CompositorSnapshot {
+        outputs: vec![
+            kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                enabled: true,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            },
+            kylver_protocol::ipc::OutputSummary {
+                name: "eDP-1".to_owned(),
+                width: 1920,
+                height: 1080,
+                x: 1920,
+                enabled: true,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            },
+        ],
+        ..CompositorSnapshot::default()
+    }
+}
+
+struct WallpaperReloadFixture {
+    _dir: tempfile::TempDir,
+    hub: ServiceHub,
+    writer: ServiceHub,
+    wakeups: Arc<AtomicUsize>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<bool>,
+    wp_a: String,
+    wp_b: String,
+    wp_span: String,
+}
+
+impl WallpaperReloadFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = ServicePaths::in_dir(dir.path());
+        let wp_dir = paths.wallpaper_dirs[0].clone();
+        fs::create_dir_all(&wp_dir).expect("mkdir wallpapers");
+        let make = |name: &str| {
+            let path = wp_dir.join(name);
+            fs::write(&path, name.as_bytes()).expect("write wallpaper");
+            path.to_string_lossy().into_owned()
+        };
+        let (wp_a, wp_b, wp_span) = (make("a.png"), make("b.png"), make("span.png"));
+        let hub = ServiceHub::with_paths(paths.clone());
+        hub.apply_theme_preset("nord").expect("set nord");
+        hub.update_compositor_snapshot(two_outputs_snapshot());
+        hub.set_wallpaper(&wp_a, None).expect("set default a");
+        let writer = ServiceHub::with_paths(paths);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *hub.inner.sync_trigger_tx.lock().expect("sync trigger") = Some(tx);
+        let wakeups = count_wakeups(&hub, &[ServiceSlice::Theme]);
+        Self {
+            _dir: dir,
+            hub,
+            writer,
+            wakeups,
+            rx,
+            wp_a,
+            wp_b,
+            wp_span,
+        }
+    }
+
+    fn reload_and_check(&mut self, expected_wakeups: usize, mode: kylver_tokens::WallpaperMode) {
+        self.hub.reload_theme();
+        assert_eq!(
+            (
+                self.hub.wallpaper_mode(),
+                self.hub.wallpaper_outputs().mode,
+                self.wakeups.load(Ordering::Acquire),
+                self.rx.try_recv(),
+            ),
+            (mode, mode.as_str().to_owned(), expected_wakeups, Ok(false))
+        );
+    }
+}
+
+#[test]
+fn reload_theme_updates_wallpaper_outputs_when_only_wallpaper_config_changes() {
+    use kylver_tokens::WallpaperMode;
+    let mut f = WallpaperReloadFixture::new();
+    let base_tokens = f.hub.snapshot().theme.tokens;
+
+    f.writer
+        .set_wallpaper_mode(WallpaperMode::PerMonitor)
+        .expect("writer per-monitor");
+    f.reload_and_check(1, WallpaperMode::PerMonitor);
+    assert_eq!(f.hub.snapshot().theme.tokens, base_tokens);
+
+    f.writer
+        .set_wallpaper_targeted(
+            &f.wp_b,
+            None,
+            Some("eDP-1"),
+            Some(WallpaperMode::PerMonitor),
+        )
+        .expect("writer override edp-1");
+    f.reload_and_check(2, WallpaperMode::PerMonitor);
+    let info = f.hub.wallpaper_outputs();
+    assert_eq!(
+        (
+            info.outputs[0].wallpaper.as_deref(),
+            info.outputs[0].source.as_str(),
+            info.outputs[1].wallpaper.as_deref(),
+            info.outputs[1].source.as_str(),
+        ),
+        (
+            Some(f.wp_a.as_str()),
+            "fallback",
+            Some(f.wp_b.as_str()),
+            "override",
+        )
+    );
+
+    f.writer
+        .set_wallpaper_targeted(&f.wp_span, None, None, Some(WallpaperMode::Span))
+        .expect("writer span");
+    f.reload_and_check(3, WallpaperMode::Span);
+    assert_eq!(
+        f.hub.wallpaper_outputs().span_wallpaper.as_deref(),
+        Some(f.wp_span.as_str())
+    );
+}

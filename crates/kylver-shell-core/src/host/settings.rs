@@ -129,8 +129,13 @@ impl<T: HostTransport> HostRuntime<T> {
 
             "set-dnd" => self.set_dnd(request),
             "send-test-notification" => {
-                let id = self.hub.notifications().send_test();
-                Ok(serde_json::json!({ "id": id }))
+                let outcome = self.hub.notifications().send_test_with_outcome();
+                Ok(serde_json::json!({
+                    "id": outcome.id,
+                    "ignored": outcome.ignored,
+                    "shown_toast": outcome.shown_toast,
+                    "suppression": outcome.suppression,
+                }))
             }
             "idle-status" => {
                 let snap = self.hub.idle().snapshot();
@@ -173,6 +178,7 @@ impl<T: HostTransport> HostRuntime<T> {
             "dbus_owned": snap.dbus_owned,
             "owner_name": snap.owner_name,
             "dnd": snap.dnd,
+            "fullscreen_quiet_active": snap.fullscreen_quiet_active,
             "muted_apps": snap.muted_apps,
         }))
     }

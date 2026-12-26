@@ -186,15 +186,20 @@ impl HostSetup {
             Arc::clone(bar_anchors),
             dispatcher.clone(),
         )
-        .with_output_local_layout();
+        .with_output_local_layout()
+        .with_popups(Arc::clone(popups));
+        let overflow = composer.overflow_registry();
         let right_indicators = Some(composer.right_indicators_hook_for::<ComponentHost>());
         let status_bar = Some(LuauStatusBar::new("bar:DP-1", composer));
-        let panel = Some(LuauPanelSurface::new(
-            Arc::clone(&ext_mgr),
-            Arc::clone(popups),
-            Arc::clone(bar_anchors),
-            dispatcher.clone(),
-        ));
+        let panel = Some(
+            LuauPanelSurface::new(
+                Arc::clone(&ext_mgr),
+                Arc::clone(popups),
+                Arc::clone(bar_anchors),
+                dispatcher.clone(),
+            )
+            .with_overflow(overflow),
+        );
         let modal = Some(LuauModalSurface::new(
             Arc::clone(&ext_mgr),
             active_modal.clone(),

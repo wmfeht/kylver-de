@@ -25,7 +25,13 @@ pub(crate) fn handle_focus_workspace_delta(ctx: &mut ReduceCtx<'_, '_>, delta: i
 }
 
 pub(crate) fn handle_focus_workspace_previous(ctx: &mut ReduceCtx<'_, '_>) {
-    let target_ws = ctx.state.prev_workspace.max(1);
+    let target_ws = if ctx.state.overview.active
+        && ctx.state.overview.workspace != ctx.state.overview.origin_workspace
+    {
+        ctx.state.overview.origin_workspace.max(1)
+    } else {
+        ctx.state.prev_workspace.max(1)
+    };
     switch_workspace_internal(ctx, target_ws);
 }
 
@@ -46,8 +52,9 @@ pub(crate) fn handle_set_workspace_switching(
             .filter(|o| o.is_independent())
             .map(|o| o.id)
             .collect();
+        let opts = SwitchOpts::for_context(ctx.state.overview.active);
         for out_id in outputs {
-            switch_single_output_to_workspace(ctx, out_id, target_ws);
+            switch_single_output_to_workspace(ctx, out_id, target_ws, opts);
         }
     }
 }
@@ -177,6 +184,68 @@ pub(crate) fn switch_workspace_on_output_internal(
     output: OutputId,
     target_ws: u32,
 ) {
+    let opts = SwitchOpts::for_context(ctx.state.overview.active);
+    switch_workspace_on_output_with_opts(ctx, output, target_ws, opts);
+}
+
+pub(crate) fn switch_workspace_without_history(
+    ctx: &mut ReduceCtx<'_, '_>,
+    output: OutputId,
+    target_ws: u32,
+) {
+    switch_workspace_on_output_with_opts(ctx, output, target_ws, SwitchOpts::NO_HISTORY);
+}
+
+pub(crate) struct OverviewWorkspaceCommit {
+    pub(crate) origin_output: OutputId,
+    pub(crate) origin_workspace: u32,
+    pub(crate) target_output: OutputId,
+    pub(crate) target_workspace: u32,
+}
+
+pub(crate) fn record_overview_workspace_history(
+    ctx: &mut ReduceCtx<'_, '_>,
+    commit: OverviewWorkspaceCommit,
+) {
+    if commit.target_workspace == commit.origin_workspace {
+        return;
+    }
+    if ctx.state.workspace_switching == WorkspaceSwitchingMode::Linked {
+        record_linked_prev_workspace(ctx.state, commit.origin_workspace);
+        return;
+    }
+    if commit.target_output != commit.origin_output {
+        return;
+    }
+    if let Some(out) = ctx.state.outputs.get_mut(&commit.origin_output) {
+        out.prev_workspace = commit.origin_workspace;
+    }
+    ctx.state.prev_workspace = commit.origin_workspace;
+}
+
+fn record_linked_prev_workspace(state: &mut CompositorState, prev_ws: u32) {
+    for out in state.outputs.values_mut() {
+        if out.is_independent() {
+            out.prev_workspace = prev_ws;
+        }
+    }
+    state.prev_workspace = prev_ws;
+}
+
+fn should_focus_switched_output(
+    state: &CompositorState,
+    output: OutputId,
+    opts: SwitchOpts,
+) -> bool {
+    opts.focus_output && !state.overview.active && output != state.focused_output
+}
+
+fn switch_workspace_on_output_with_opts(
+    ctx: &mut ReduceCtx<'_, '_>,
+    output: OutputId,
+    target_ws: u32,
+    opts: SwitchOpts,
+) {
     let target_ws = target_ws.clamp(1, WorkspaceKey::MAX_INDEX);
     if resolve_output_active_workspace(ctx.state, output).is_none() {
         return;
@@ -190,24 +259,25 @@ pub(crate) fn switch_workspace_on_output_internal(
             .map(|o| o.id)
             .collect();
         if outputs.is_empty() {
-            switch_single_output_to_workspace(ctx, output, target_ws);
+            switch_single_output_to_workspace(ctx, output, target_ws, opts);
         } else {
             for out_id in outputs {
-                switch_single_output_to_workspace(ctx, out_id, target_ws);
+                switch_single_output_to_workspace(ctx, out_id, target_ws, opts);
             }
         }
-        if output != ctx.state.focused_output && !ctx.state.overview.active {
+        if should_focus_switched_output(ctx.state, output, opts) {
             monitor::focus_output_internal(ctx, output);
         }
         return;
     }
-    switch_single_output_to_workspace(ctx, output, target_ws);
+    switch_single_output_to_workspace(ctx, output, target_ws, opts);
 }
 
 fn switch_single_output_to_workspace(
     ctx: &mut ReduceCtx<'_, '_>,
     output: OutputId,
     target_ws: u32,
+    opts: SwitchOpts,
 ) {
     let Some(current_ws) = resolve_output_active_workspace(ctx.state, output) else {
         return;
@@ -222,6 +292,7 @@ fn switch_single_output_to_workspace(
             old_ws: current_ws,
             target_ws,
         },
+        opts,
     );
 }
 
@@ -234,48 +305,82 @@ fn resolve_output_active_workspace(state: &CompositorState, output: OutputId) ->
 }
 
 #[derive(Debug, Clone, Copy)]
+struct SwitchOpts {
+    record_history: bool,
+    sync_overview: bool,
+    focus_output: bool,
+}
+
+impl SwitchOpts {
+    const NO_HISTORY: Self = Self {
+        record_history: false,
+        sync_overview: false,
+        focus_output: false,
+    };
+
+    const fn for_context(overview_active: bool) -> Self {
+        Self {
+            record_history: !overview_active,
+            sync_overview: overview_active,
+            focus_output: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct WorkspaceSwitch {
     output: OutputId,
     old_ws: u32,
     target_ws: u32,
 }
 
-fn perform_workspace_switch(ctx: &mut ReduceCtx<'_, '_>, sw: WorkspaceSwitch) {
-    let old_key = WorkspaceKey::new(sw.output, sw.old_ws);
-    let new_key = WorkspaceKey::new(sw.output, sw.target_ws);
+fn notify_layout_workspace_event(
+    ctx: &mut ReduceCtx<'_, '_>,
+    key: WorkspaceKey,
+    event: LayoutEvent,
+) {
     if let Some(engine) = ctx.layout.as_deref_mut() {
-        let old_input = ctx.state.layout_input_for_key(old_key);
-        let _ = engine.on_event(
-            old_key.engine_id(),
-            &LayoutEvent::WorkspaceDeactivated,
-            &old_input,
-        );
+        let input = ctx.state.layout_input_for_key(key);
+        let _ = engine.on_event(key.engine_id(), &event, &input);
     }
+}
 
-    if let Some(out) = ctx.state.outputs.get_mut(&sw.output) {
-        out.prev_workspace = sw.old_ws;
+fn update_output_workspace(state: &mut CompositorState, sw: WorkspaceSwitch, record_history: bool) {
+    if let Some(out) = state.outputs.get_mut(&sw.output) {
+        if record_history {
+            out.prev_workspace = sw.old_ws;
+        }
         out.active_workspace = sw.target_ws;
     }
+}
 
+fn should_sync_overview(state: &CompositorState, output: OutputId, opts: SwitchOpts) -> bool {
+    opts.sync_overview && state.overview.active && output == state.focused_output
+}
+
+fn perform_workspace_switch(ctx: &mut ReduceCtx<'_, '_>, sw: WorkspaceSwitch, opts: SwitchOpts) {
+    let old_key = WorkspaceKey::new(sw.output, sw.old_ws);
+    let new_key = WorkspaceKey::new(sw.output, sw.target_ws);
+    notify_layout_workspace_event(ctx, old_key, LayoutEvent::WorkspaceDeactivated);
+    update_output_workspace(ctx.state, sw, opts.record_history);
     if sw.output == ctx.state.focused_output {
-        apply_focused_output_workspace_switch(ctx.state, sw);
+        apply_focused_output_workspace_switch(ctx.state, sw, opts.record_history);
     }
-    if let Some(engine) = ctx.layout.as_deref_mut() {
-        let new_input = ctx.state.layout_input_for_key(new_key);
-        let _ = engine.on_event(
-            new_key.engine_id(),
-            &LayoutEvent::WorkspaceActivated,
-            &new_input,
-        );
-    }
-    if sw.output == ctx.state.focused_output && ctx.state.overview.active {
+    notify_layout_workspace_event(ctx, new_key, LayoutEvent::WorkspaceActivated);
+    if should_sync_overview(ctx.state, sw.output, opts) {
         sync_overview_after_workspace_preview(ctx, sw.target_ws, true);
     }
     ctx.layout_dirty = true;
 }
 
-fn apply_focused_output_workspace_switch(state: &mut CompositorState, sw: WorkspaceSwitch) {
-    state.prev_workspace = sw.old_ws;
+fn apply_focused_output_workspace_switch(
+    state: &mut CompositorState,
+    sw: WorkspaceSwitch,
+    record_history: bool,
+) {
+    if record_history {
+        state.prev_workspace = sw.old_ws;
+    }
     state.active_grab = None;
     state.drag_plugin_handled = false;
     state.snap_tiled_springs = false;
@@ -291,6 +396,7 @@ fn sync_overview_after_workspace_preview(
 ) {
     ctx.state.overview.workspace = target_ws;
     ctx.state.overview.filter_query.clear();
+    ctx.state.overview.stash_only = false;
     overview::refresh_overview_items(ctx.state, ctx.layout);
     let from_focused = prefer_focused
         .then_some(ctx.state.focused)
@@ -306,6 +412,8 @@ fn sync_overview_after_workspace_preview(
             .filter(|item| ctx.state.overview.filtered_items.contains(item))
     });
     ctx.state.overview.hovered_item = None;
+    ctx.state.overview.reveal_action = None;
+    ctx.state.overview.selection_notice = None;
     ctx.state.overview.manual_pan = false;
     ctx.state.overview.manual_scroll = false;
     ctx.state.overview.preferred_col = None;

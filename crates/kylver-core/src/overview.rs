@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Anchor, DecorationStyle, OutputId, Rect, Size, StashSuspendState, WindowId, WindowPose,
+    WorkspaceKey,
 };
 
 mod global;
@@ -38,9 +39,13 @@ pub const DEFAULT_OVERVIEW_LABEL_HEIGHT: f32 = 56.0;
 pub const DEFAULT_OVERVIEW_LABEL_GAP: f32 = 12.0;
 /// Maximum Unicode scalar count permitted in [`OverviewState::filter_query`].
 pub const MAX_OVERVIEW_FILTER_CHARS: usize = 128;
-/// Extra top inset reserved for the native overview filter HUD pill when a filter query is active.
+pub const OVERVIEW_FILTER_BAR_TOP_MARGIN: i32 = 16;
 pub const OVERVIEW_FILTER_HUD_INSET: f32 = 56.0;
+pub const OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN: i32 = 8;
+pub const MAX_PENDING_OVERVIEW_LAUNCHES: usize = 16;
 
+/// Score returned for an exact match against a primary searchable field.
+pub const EXACT_MATCH_SCORE: i32 = 1000;
 /// Minimum fuzzy score considered a strong open-window match (below this, matching desktop apps
 /// appear as ghost launcher cards at the front of the centered filter row).
 pub const GOOD_WINDOW_MATCH_THRESHOLD: i32 = 300;
@@ -60,8 +65,9 @@ pub const OVERVIEW_MAX_CONTAINER_WIDTH: f32 = 1680.0;
 pub const OVERVIEW_SIDE_MARGIN: f32 = 56.0;
 /// Top margin (logical px) below the status bar / filter HUD.
 pub const OVERVIEW_TOP_MARGIN: f32 = 40.0;
-/// Bottom margin (logical px) reserved at the bottom of the overview viewport.
-pub const OVERVIEW_BOTTOM_MARGIN: f32 = 44.0;
+/// Bottom margin (logical px) reserved for the stash target strip (56), its bottom margin (8),
+/// and an 8 px gap above it.
+pub const OVERVIEW_BOTTOM_MARGIN: f32 = 72.0;
 /// Logical height of a labeled section divider header row in unfiltered grid mode.
 pub const SECTION_HEADER_HEIGHT: f32 = 28.0;
 /// Vertical gap (logical px) between a section header and its first row of cards.
@@ -133,6 +139,47 @@ pub enum OverviewSectionKind {
     Stash,
 }
 
+/// Identifies a guarded destructive overview action targeting the selected window card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverviewTargetAction {
+    /// Request graceful close on the selected window.
+    Close,
+    /// Toggle stash membership on the selected window.
+    Stash,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverviewSelectionNoticeKind {
+    WindowClosed,
+    SelectionChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OverviewSelectionNotice {
+    pub kind: OverviewSelectionNoticeKind,
+    pub title: String,
+    pub app_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewLaunchAttempt {
+    pub request_id: u64,
+    pub desktop_id: String,
+    pub app_label: String,
+    pub target_workspace: u32,
+    pub target_output: OutputId,
+    pub origin_window: Option<WindowId>,
+    pub filter_query: String,
+    pub stash_only: bool,
+    pub selected_item: OverviewItemId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewLaunchFailure {
+    pub attempt: OverviewLaunchAttempt,
+    pub error: String,
+}
+
 /// 2D spatial navigation direction inside overview mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OverviewDirection {
@@ -192,6 +239,7 @@ pub struct OverviewSectionHeaderGeometry {
     pub rect: Rect,
     /// `true` when this section currently has no windows (e.g. empty active workspace).
     pub is_empty_placeholder: bool,
+    pub is_preview: bool,
 }
 
 /// Read-only snapshot of a single *already-filtered* window passed to
@@ -245,6 +293,122 @@ pub struct OverviewLayoutInput {
     pub label_height: f32,
     /// Vertical gap between a card's bottom edge and its label pill in logical pixels.
     pub label_gap: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashRestorePlan {
+    pub source_output_name: Option<String>,
+    pub source_workspace: u32,
+    pub source_output_missing: bool,
+    pub origin_target_key: Option<WorkspaceKey>,
+    pub origin_target_output_name: Option<String>,
+    pub here_target_key: Option<WorkspaceKey>,
+    pub here_target_output_name: Option<String>,
+    pub show_output_names: bool,
+}
+
+fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+struct WorkspaceTarget<'a> {
+    show_output: bool,
+    output_name: Option<&'a str>,
+    workspace: u32,
+}
+
+impl WorkspaceTarget<'_> {
+    fn format_dest(self) -> String {
+        let ws = self.workspace.max(1);
+        match self
+            .show_output
+            .then_some(non_empty_trimmed(self.output_name))
+            .flatten()
+        {
+            Some(name) => format!("{name} · WS {ws}"),
+            None => format!("WS {ws}"),
+        }
+    }
+
+    fn format_prefixed(self, prefix: &str) -> String {
+        format!("{prefix} {}", self.format_dest())
+    }
+}
+
+impl StashRestorePlan {
+    fn here_target(&self) -> Option<WorkspaceTarget<'_>> {
+        let key = self.here_target_key?;
+        Some(WorkspaceTarget {
+            show_output: self.show_output_names,
+            output_name: self.here_target_output_name.as_deref(),
+            workspace: key.index,
+        })
+    }
+
+    #[must_use]
+    pub fn source_label(&self) -> String {
+        WorkspaceTarget {
+            show_output: self.show_output_names,
+            output_name: self.source_output_name.as_deref(),
+            workspace: self.source_workspace,
+        }
+        .format_prefixed("From")
+    }
+
+    #[must_use]
+    pub fn here_destination_label(&self) -> Option<String> {
+        self.here_target().map(WorkspaceTarget::format_dest)
+    }
+
+    #[must_use]
+    pub fn here_label(&self) -> Option<String> {
+        self.here_target()
+            .map(|target| target.format_prefixed("Restore here ·"))
+    }
+
+    #[must_use]
+    pub fn origin_label(&self) -> Option<String> {
+        let key = self.origin_target_key?;
+        Some(
+            WorkspaceTarget {
+                show_output: self.show_output_names,
+                output_name: self.origin_target_output_name.as_deref(),
+                workspace: key.index,
+            }
+            .format_prefixed("Original ·"),
+        )
+    }
+
+    #[must_use]
+    pub fn matches_here(&self) -> bool {
+        !self.source_output_missing
+            && self.origin_target_key.is_some()
+            && self.origin_target_key == self.here_target_key
+    }
+
+    #[must_use]
+    pub fn destination_missing(&self) -> bool {
+        self.here_target_key.is_none() || self.origin_target_key.is_none()
+    }
+
+    #[must_use]
+    pub fn fallback_note(&self) -> Option<String> {
+        let Some(origin_key) = self.origin_target_key else {
+            return Some("No active output available".to_owned());
+        };
+        if !self.source_output_missing {
+            return None;
+        }
+        let missing =
+            non_empty_trimmed(self.source_output_name.as_deref()).unwrap_or("Original output");
+        let fallback_dest = WorkspaceTarget {
+            show_output: true,
+            output_name: self.origin_target_output_name.as_deref(),
+            workspace: origin_key.index,
+        }
+        .format_dest();
+        Some(format!("{missing} missing · restores to {fallback_dest}"))
+    }
 }
 
 /// Pure output of [`filter_overview_items`].
@@ -329,6 +493,7 @@ pub struct GlobalOverviewWindow {
     pub workspace: u32,
     /// Optional owning monitor connector name (shown when `output_count > 1`).
     pub output_name: Option<String>,
+    pub stash_origin_output_missing: bool,
     /// Preserved logical width (never resized during overview).
     pub width: f32,
     /// Preserved logical height (never resized during overview).
@@ -362,6 +527,7 @@ pub struct GlobalOverviewLayoutInput<'a> {
     pub app_catalog: &'a [AppCatalogEntry],
     /// Current filter query (empty/whitespace = unfiltered grid; non-empty = centered filter row).
     pub filter_query: &'a str,
+    pub stash_only: bool,
     /// Currently selected overview item (window or ghost app).
     pub selected: Option<&'a OverviewItemId>,
     /// Currently hovered overview item (window or ghost app).
@@ -374,6 +540,7 @@ pub struct GlobalOverviewLayoutInput<'a> {
     pub output_count: usize,
     /// 1-based origin workspace (used for initial vertical centering & ghost launch context).
     pub origin_workspace: u32,
+    pub preview_workspace: Option<u32>,
     /// Current horizontal camera offset (used when `manual_pan == true` in filtered mode).
     pub camera_x: f32,
     /// Current vertical camera offset (used when `manual_scroll == true` in unfiltered mode).
@@ -464,6 +631,7 @@ pub struct OverviewState {
     pub filtered_items: Vec<OverviewItemId>,
     /// Current user-typed fuzzy filter query.
     pub filter_query: String,
+    pub stash_only: bool,
     /// Horizontal camera scroll offset in logical pixels (`0.0` in unfiltered vertical grid).
     pub camera_x: f32,
     /// Vertical camera scroll offset in logical pixels (`0.0` in filtered single centered row).
@@ -472,6 +640,12 @@ pub struct OverviewState {
     pub manual_pan: bool,
     /// When `true`, preserves manual vertical scroll rather than auto-centering the active section.
     pub manual_scroll: bool,
+    /// Guarded command currently revealing an off-screen selected window before a fresh press.
+    pub reveal_action: Option<OverviewTargetAction>,
+    pub selection_notice: Option<OverviewSelectionNotice>,
+    pub next_launch_request_id: u64,
+    pub pending_launches: Vec<OverviewLaunchAttempt>,
+    pub launch_failure: Option<OverviewLaunchFailure>,
     /// Sticky column index preserved across vertical `Up`/`Down` and section-jump navigation.
     pub preferred_col: Option<usize>,
     /// Preferred uniform square cell side length (clamped to `160..=400`).
@@ -508,10 +682,16 @@ impl Default for OverviewState {
             items: Vec::new(),
             filtered_items: Vec::new(),
             filter_query: String::new(),
+            stash_only: false,
             camera_x: 0.0,
             camera_y: 0.0,
             manual_pan: false,
             manual_scroll: false,
+            reveal_action: None,
+            selection_notice: None,
+            next_launch_request_id: 1,
+            pending_launches: Vec::new(),
+            launch_failure: None,
             preferred_col: None,
             cell_size: DEFAULT_OVERVIEW_CELL_SIZE,
             max_ghost_cards: DEFAULT_MAX_GHOST_CARDS,
@@ -529,7 +709,7 @@ impl OverviewState {
     /// Returns `true` when a non-empty filter query is active (single centered horizontal row).
     #[must_use]
     pub fn is_filtered(&self) -> bool {
-        !self.filter_query.trim().is_empty()
+        self.stash_only || !self.filter_query.trim().is_empty()
     }
 
     /// Synchronizes legacy window-only fields (`selected`, `hovered`, `items`) from the unified
@@ -550,8 +730,9 @@ impl OverviewState {
             .collect();
     }
 
-    /// Hit-tests the most recently computed overview cards (square cell + label) against
-    /// output-space `(px, py)` at live overview scroll offset `(scroll_x, scroll_y)`.
+    /// Hit-tests the most recently computed overview cards (window preview and label, plus the
+    /// visible square frame for ghost launcher cards) against output-space `(px, py)` at live
+    /// overview scroll offset `(scroll_x, scroll_y)`.
     #[must_use]
     pub fn hit_test_item_scrolled(
         &self,
@@ -572,9 +753,10 @@ impl OverviewState {
     }
 }
 
-/// Hit-tests a slice of [`OverviewCardGeometry`] entries (uniform square `cell_rect`, preview
-/// `visual_rect`, and underneath `label_rect`) against output-space point `(px, py)` after
-/// applying live overview scroll offset `(scroll_x, scroll_y)`.
+/// Hit-tests a slice of [`OverviewCardGeometry`] entries (preview `visual_rect` and underneath
+/// `label_rect` for window cards; full visible square `cell_rect` and `label_rect` for ghost
+/// launcher cards) against output-space point `(px, py)` after applying live overview scroll
+/// offset `(scroll_x, scroll_y)`.
 #[must_use]
 pub fn hit_test_card_or_label_scrolled(
     cards: &[OverviewCardGeometry],
@@ -590,9 +772,9 @@ pub fn hit_test_card_or_label_scrolled(
     let cy = py + scroll_y;
 
     let contains = |card: &OverviewCardGeometry| {
-        card.cell_rect.contains(cx, cy)
-            || card.visual_rect.contains(cx, cy)
-            || card.label_rect.contains(cx, cy)
+        let hit_frame =
+            matches!(card.item, OverviewItemId::GhostApp(_)) && card.cell_rect.contains(cx, cy);
+        hit_frame || card.visual_rect.contains(cx, cy) || card.label_rect.contains(cx, cy)
     };
 
     // Check selected card first since it renders with elevated z-index (`50`).
@@ -613,6 +795,75 @@ pub fn hit_test_card_or_label(
     py: f32,
 ) -> Option<WindowId> {
     hit_test_card_or_label_scrolled(cards, 0.0, 0.0, px, py).and_then(|item| item.window_id())
+}
+
+#[derive(Clone, Copy)]
+struct AxisSpan {
+    start: f32,
+    end: f32,
+}
+
+impl AxisSpan {
+    fn in_viewport(self, viewport: Self, eps: f32) -> bool {
+        let span = self.end - self.start;
+        let vp_span = (viewport.end - viewport.start).max(0.0);
+        if span <= vp_span + eps {
+            self.start >= viewport.start - eps && self.end <= viewport.end + eps
+        } else {
+            let mid = (self.start + self.end) * 0.5;
+            mid >= viewport.start - eps && mid <= viewport.end + eps
+        }
+    }
+}
+
+/// Returns `true` when `card` (including its underneath label pill) lies inside `viewport`
+/// after subtracting `origin` and live overview scroll `(scroll_x, scroll_y)`.
+#[must_use]
+pub fn is_overview_card_in_viewport(
+    card: &OverviewCardGeometry,
+    origin: (f32, f32),
+    scroll: (f32, f32),
+    viewport: Rect,
+) -> bool {
+    const EPS: f32 = 1.0;
+    if ![
+        origin.0,
+        origin.1,
+        scroll.0,
+        scroll.1,
+        viewport.x,
+        viewport.y,
+        viewport.width,
+        viewport.height,
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+    {
+        return false;
+    }
+    let left = card.cell_rect.x - origin.0 - scroll.0;
+    let x = AxisSpan {
+        start: left,
+        end: left + card.cell_rect.width,
+    };
+    let top = card.cell_rect.y - origin.1 - scroll.1;
+    let bottom = (card.label_rect.y + card.label_rect.height)
+        .max(card.cell_rect.y + card.cell_rect.height)
+        - origin.1
+        - scroll.1;
+    let y = AxisSpan {
+        start: top,
+        end: bottom,
+    };
+    let vp_x = AxisSpan {
+        start: viewport.x,
+        end: viewport.x + viewport.width,
+    };
+    let vp_y = AxisSpan {
+        start: viewport.y,
+        end: viewport.y + viewport.height,
+    };
+    x.in_viewport(vp_x, EPS) && y.in_viewport(vp_y, EPS)
 }
 
 impl OverviewFilterResult {

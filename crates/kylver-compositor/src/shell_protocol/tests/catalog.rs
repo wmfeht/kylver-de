@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "catalog_recovery.rs"]
+mod recovery;
+
 use std::fs::File;
 use std::io::Write as _;
 use std::os::fd::AsFd as _;

@@ -5,7 +5,7 @@ use kylver_kit::look::KylverLook;
 use rune::{Cursor, El, KeyEvent, TextStyle, Tx, row, text, text_input};
 
 use super::{RenderMode, control_surface_fill, muted_pill_fill, radius_px, scaled_font};
-use crate::start_menu::state::{QUERY_FIELD_KEY, StartMenuState, ViewMode};
+use crate::start_menu::state::{QUERY_FIELD_KEY, StartMenuState};
 
 fn command_mode_pill(look: &KylverLook) -> El {
     let kit = &look.kit;
@@ -20,7 +20,7 @@ fn command_mode_pill(look: &KylverLook) -> El {
         .border(1.0, kit.alpha(look.border_accent, 0.45))
         .child(look.icon_el(IconName::Terminal, 11.0, kit.c.icon_accent))
         .child(
-            text("Run Command")
+            text("Run a program")
                 .font(scaled_font(look, kit.ty.small_medium))
                 .color(kit.c.text_accent),
         )
@@ -46,66 +46,126 @@ fn shortcut_hint(state: &StartMenuState, look: &KylverLook) -> Option<El> {
     )
 }
 
-fn query_controls(state: &StartMenuState, look: &KylverLook, command_mode: bool) -> Option<El> {
+fn scope_chip(scope: &str, look: &KylverLook) -> El {
     let kit = &look.kit;
-    if !state.query.text.is_empty() {
-        let clear_btn = row()
-            .key("startmenu-clear-btn")
-            .role("button")
-            .label("Clear search")
-            .px(6.0)
-            .py(3.0)
-            .items_center()
-            .radius(radius_px(look, 3.0))
-            .hover(kit.c.hover)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.clear_query(Some(tx)))
-            .child(look.icon_el(IconName::Close, 13.0, kit.c.icon_muted));
-        Some(if command_mode {
+    row()
+        .key("startmenu-scope-chip")
+        .role("status")
+        .label(format!("Search scope: {scope}"))
+        .px(8.0)
+        .py(3.0)
+        .gap(4.0)
+        .items_center()
+        .shrink()
+        .max_w(160.0)
+        .radius(radius_px(look, 4.0))
+        .fill(kit.alpha(look.accent, 0.14))
+        .border(1.0, kit.alpha(look.border_accent, 0.38))
+        .child(
+            text(scope.to_owned())
+                .font(scaled_font(look, kit.ty.small_medium))
+                .color(kit.c.text_accent)
+                .truncate(),
+        )
+}
+
+fn clear_button(look: &KylverLook) -> El {
+    let kit = &look.kit;
+    row()
+        .key("startmenu-clear-btn")
+        .role("button")
+        .label("Clear search")
+        .help("Clear search (Esc)")
+        .px(6.0)
+        .py(3.0)
+        .items_center()
+        .radius(radius_px(look, 3.0))
+        .hover(kit.c.hover)
+        .focus_ring(2.0, -2.0, kit.c.border_focus)
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.clear_query(Some(tx)))
+        .child(look.icon_el(IconName::Close, 13.0, kit.c.icon_muted))
+}
+
+fn home_button(look: &KylverLook) -> El {
+    let kit = &look.kit;
+    row()
+        .key("startmenu-home-btn")
+        .role("button")
+        .label("Back to Home")
+        .help("Back to Home (Alt+Home)")
+        .px(8.0)
+        .py(3.0)
+        .gap(4.0)
+        .items_center()
+        .radius(radius_px(look, 3.0))
+        .fill(muted_pill_fill(look))
+        .border(1.0, kit.c.border_muted)
+        .hover(kit.c.hover)
+        .focus_ring(2.0, -2.0, kit.c.border_focus)
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.return_home(Some(tx)))
+        .child(look.icon_el(IconName::ChevronLeft, 12.0, kit.c.text_muted))
+        .child(
+            text("Home")
+                .font(scaled_font(look, kit.ty.small_medium))
+                .color(kit.c.text_muted),
+        )
+}
+
+fn query_controls(state: &StartMenuState, look: &KylverLook, command_mode: bool) -> Option<El> {
+    let has_query = !state.query.text.is_empty();
+    let show_home = state.is_nested_view();
+
+    match (has_query, show_home) {
+        (true, _) if command_mode => Some(
             row()
                 .gap(6.0)
                 .items_center()
                 .child(command_mode_pill(look))
-                .child(clear_btn)
-        } else {
-            clear_btn
-        })
-    } else if !matches!(state.mode, ViewMode::Home) {
-        Some(
+                .child(clear_button(look)),
+        ),
+        (true, true) => Some(
             row()
-                .key("startmenu-home-btn")
-                .role("button")
-                .label("Back to Home")
-                .px(8.0)
-                .py(3.0)
-                .gap(4.0)
+                .gap(6.0)
                 .items_center()
-                .radius(radius_px(look, 3.0))
-                .fill(muted_pill_fill(look))
-                .border(1.0, kit.c.border_muted)
-                .hover(kit.c.hover)
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.return_home(Some(tx)))
-                .child(look.icon_el(IconName::ChevronLeft, 12.0, kit.c.text_muted))
-                .child(
-                    text("Home")
-                        .font(scaled_font(look, kit.ty.small_medium))
-                        .color(kit.c.text_muted),
-                ),
-        )
-    } else {
-        shortcut_hint(state, look)
+                .child(clear_button(look))
+                .child(home_button(look)),
+        ),
+        (true, false) => Some(clear_button(look)),
+        (false, true) => Some(home_button(look)),
+        (false, false) => shortcut_hint(state, look),
     }
 }
 
-pub(super) fn header_bar(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
+struct QueryLabels {
+    placeholder: String,
+    a11y_label: String,
+}
+
+impl QueryLabels {
+    fn for_state(state: &StartMenuState, scope: Option<&str>) -> Self {
+        let a11y_label = match scope {
+            None => "Search launcher".to_owned(),
+            Some(label) => format!("Search {label}"),
+        };
+        Self {
+            placeholder: state.search_placeholder(),
+            a11y_label,
+        }
+    }
+}
+
+pub(super) fn header_bar(
+    state: &StartMenuState,
+    look: &KylverLook,
+    mode: RenderMode,
+    compact: bool,
+) -> El {
     let kit = &look.kit;
     let command_mode = state.is_command_mode();
-
-    let placeholder = match &state.mode {
-        ViewMode::Home => "Search apps, windows, files, math, or > command...".to_owned(),
-        ViewMode::Browse { .. } => format!("Search {}...", state.header_title()),
-    };
+    let scope = state.search_scope_label();
+    let labels = QueryLabels::for_state(state, scope.as_deref());
 
     let search_icon = look.icon_el(
         if command_mode {
@@ -128,11 +188,11 @@ pub(super) fn header_bar(state: &StartMenuState, look: &KylverLook, mode: Render
 
     let (field, right_adornment) = match mode {
         RenderMode::Interactive => (
-            query_input(state, look, input_font, placeholder),
+            query_input(state, look, input_font, labels),
             query_controls(state, look, command_mode),
         ),
         RenderMode::Component => (
-            query_display(state, look, input_font, placeholder),
+            query_display(state, look, input_font, labels.placeholder),
             if command_mode {
                 Some(command_mode_pill(look))
             } else {
@@ -140,21 +200,23 @@ pub(super) fn header_bar(state: &StartMenuState, look: &KylverLook, mode: Render
             },
         ),
     };
-    header_layout(look, search_icon, (field, right_adornment))
+    let chip = scope.as_deref().map(|label| scope_chip(label, look));
+    header_layout(look, compact, search_icon, (chip, field, right_adornment))
 }
 
 fn query_input(
     state: &StartMenuState,
     look: &KylverLook,
     input_font: TextStyle,
-    placeholder: String,
+    labels: QueryLabels,
 ) -> El {
     let kit = &look.kit;
-    text_input(&state.query, input_font)
+    let mut field = text_input(&state.query, input_font)
         .single_line()
         .key(QUERY_FIELD_KEY)
-        .label("Search launcher")
-        .placeholder(placeholder, kit.c.text_weak)
+        .label(labels.a11y_label)
+        .description(state.query_a11y_description())
+        .placeholder(labels.placeholder, kit.c.text_weak)
         .color(kit.c.text_strong)
         .caret(kit.c.text_accent, kit.selection())
         .spellcheck(false)
@@ -162,8 +224,15 @@ fn query_input(
         .shrink()
         .min_w(0.0)
         .on_edit(|s: &mut StartMenuState| &mut s.query)
-        .on_input_change(|s: &mut StartMenuState, _tx: &mut Tx| s.on_query_changed())
-        .on_input_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx))
+        .on_input_change(|s: &mut StartMenuState, tx: &mut Tx| s.on_query_changed_with_tx(Some(tx)))
+        .on_input_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx));
+    if let Some(listbox_key) = state.active_listbox_key() {
+        field = field.controls(listbox_key);
+    }
+    if let Some(active_key) = state.active_option_key() {
+        field = field.active_descendant(active_key);
+    }
+    field
 }
 
 fn query_display(
@@ -190,18 +259,24 @@ fn query_display(
 
 fn header_layout(
     look: &KylverLook,
+    compact: bool,
     search_icon: El,
-    (field, right_adornment): (El, Option<El>),
+    (scope_chip, field, right_adornment): (Option<El>, El, Option<El>),
 ) -> El {
+    let (pad_x, gap) = if compact { (12.0, 8.0) } else { (20.0, 12.0) };
     let mut bar = row()
         .key("startmenu-header")
         .w_full()
+        .min_w(0.0)
         .min_h((56.0 * look.font_scale().max(1.0)).round())
-        .px(20.0)
-        .gap(12.0)
+        .px(pad_x)
+        .gap(gap)
         .items_center()
-        .child(search_icon)
-        .child(field);
+        .child(search_icon);
+    if let Some(chip) = scope_chip {
+        bar = bar.child(chip);
+    }
+    bar = bar.child(field);
     if let Some(adornment) = right_adornment {
         bar = bar.child(adornment);
     }

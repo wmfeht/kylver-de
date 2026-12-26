@@ -48,10 +48,9 @@ impl<T: HostTransport> HostRuntime<T> {
                 args,
                 terminal,
             } => self.launch_app(program, args, terminal),
-            OpenFile(path) => self.open_file(path),
+            file @ (OpenFile(_) | RemoveRecentFile(_)) => self.file_action(file),
             AnnotateScreenshot(path) => self.annotate_screenshot(path),
-            PinItem(id) => self.pin(&id),
-            UnpinItem(id) => self.unpin(&id),
+            pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_)) => self.pin_action(pin),
             ApplyThemePreset(preset) => self.apply_preset(&preset),
             OpenModal { modal_id, args } => self.open_modal(modal_id, args),
             OpenSettings(page) => self.open_settings(page),
@@ -85,6 +84,14 @@ impl<T: HostTransport> HostRuntime<T> {
             | SetOutputHdrEnabled { .. }
             | ConfirmOutputHdr { .. }
             | SetHdrAbCompare { .. }) => self.hdr_action(hdr),
+        }
+    }
+
+    fn file_action(&mut self, action: ShellAction) {
+        match action {
+            ShellAction::OpenFile(path) => self.open_file(path),
+            ShellAction::RemoveRecentFile(path) => self.remove_recent_file(path),
+            _ => unreachable!("only file actions are routed here"),
         }
     }
 
@@ -130,6 +137,15 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
+    fn pin_action(&self, action: ShellAction) {
+        match action {
+            ShellAction::PinItem(id) => self.pin(&id),
+            ShellAction::UnpinItem(id) => self.unpin(&id),
+            ShellAction::RestorePin(removed) => self.restore_pin(&removed),
+            _ => unreachable!("only pin actions are routed here"),
+        }
+    }
+
     fn pin(&self, id: &str) {
         if let Err(err) = self.hub.pin_item(id) {
             tracing::warn!(target: super::LOG_TARGET, item_id = %id, error = %err, "failed to pin launcher item");
@@ -139,6 +155,12 @@ impl<T: HostTransport> HostRuntime<T> {
     fn unpin(&self, id: &str) {
         if let Err(err) = self.hub.unpin_item(id) {
             tracing::warn!(target: super::LOG_TARGET, item_id = %id, error = %err, "failed to unpin launcher item");
+        }
+    }
+
+    fn restore_pin(&self, removed: &kylver_services::RemovedPin) {
+        if let Err(err) = self.hub.restore_pin(removed) {
+            tracing::warn!(target: super::LOG_TARGET, item_id = %removed.id, error = %err, "failed to restore launcher pin");
         }
     }
 

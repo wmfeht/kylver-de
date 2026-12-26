@@ -70,7 +70,9 @@ pub use compositor::{
     readback_texture_rgb10a2, readback_texture_rgba, readback_texture_rgba_f32,
     sanitize_scissor_rects, unpack_rgb10a2,
 };
-pub use decoration_host::{DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId};
+pub use decoration_host::{
+    DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId, OverviewTextSurface,
+};
 pub use device::{
     AmdModifierInfo, DRM_FORMAT_MOD_VENDOR_AMD, DrmFormatModifier, DrmNodeId,
     VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles, decode_amd_modifier,

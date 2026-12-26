@@ -68,6 +68,7 @@ fn network_devices() -> Vec<NetworkDeviceInfo> {
             ipv4_address: Some("192.168.1.42".to_owned()),
             gateway: Some("192.168.1.1".to_owned()),
             speed_mbps: Some(1000),
+            carrier: Some(true),
         },
         NetworkDeviceInfo {
             object_path: "/org/freedesktop/NetworkManager/Devices/2".to_owned(),
@@ -78,6 +79,7 @@ fn network_devices() -> Vec<NetworkDeviceInfo> {
             ipv4_address: Some("192.168.1.43".to_owned()),
             gateway: Some("192.168.1.1".to_owned()),
             speed_mbps: None,
+            carrier: None,
         },
     ]
 }

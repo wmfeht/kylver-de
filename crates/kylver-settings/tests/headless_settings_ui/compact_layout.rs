@@ -75,6 +75,7 @@ fn seed_wired_ethernet(rt: &mut Panel) {
             ipv4_address: Some("192.168.1.42".to_owned()),
             gateway: Some("192.168.1.1".to_owned()),
             speed_mbps: Some(1000),
+            carrier: Some(true),
         }];
         true
     });
@@ -86,16 +87,46 @@ fn check_extensions(rt: &mut Panel, compact: bool, ctx: &str) {
     let els = rt.runtime().elements();
     let card = find_el(&els, "scripts-card").rect;
 
+    let (title_key, control_key, min_w) = (
+        "settings-row-title-extensions-window-decorations",
+        "extensions-open-appearance-decoration",
+        120.0,
+    );
+    let title = find_el(&els, title_key).rect;
+    let control = find_el(&els, control_key).rect;
+    assert!(
+        title[2] >= min_w,
+        "{ctx}: `{title_key}` too narrow ({}px < {min_w}px)",
+        title[2]
+    );
+    assert_no_overlap(title, control, &format!("{ctx} {title_key}"));
+    assert_within_x(control, card, &format!("{ctx} {control_key}"));
+    if compact {
+        assert_below(control, title, &format!("{ctx} {title_key}"));
+    } else {
+        assert!(
+            control[0] >= title[0] + title[2] - 0.5,
+            "{ctx}: expected `{control_key}` inline to the right of `{title_key}`"
+        );
+    }
+}
+
+fn check_windows(rt: &mut Panel, _compact: bool, ctx: &str) {
+    navigate(rt, SettingsPage::Windows);
+    step_expect_frame(rt, ctx);
+    let els = rt.runtime().elements();
+    let card = find_el(&els, "windows-layout-section").rect;
+
     for (title_key, control_key, min_w) in [
         (
-            "settings-row-title-extensions-window-layouts",
-            "settings-choice-extensions-active-layout-toggle",
-            95.0,
+            "settings-row-title-windows-window-layout",
+            "settings-choice-windows-active-layout-toggle",
+            90.0,
         ),
         (
-            "settings-row-title-extensions-window-decorations",
-            "settings-choice-extensions-active-decoration-toggle",
-            120.0,
+            "settings-row-title-windows-layout-example",
+            "windows-layout-preview",
+            90.0,
         ),
     ] {
         let title = find_el(&els, title_key).rect;
@@ -107,14 +138,10 @@ fn check_extensions(rt: &mut Panel, compact: bool, ctx: &str) {
         );
         assert_no_overlap(title, control, &format!("{ctx} {title_key}"));
         assert_within_x(control, card, &format!("{ctx} {control_key}"));
-        if compact {
-            assert_below(control, title, &format!("{ctx} {title_key}"));
-        } else {
-            assert!(
-                control[0] >= title[0] + title[2] - 0.5,
-                "{ctx}: expected `{control_key}` inline to the right of `{title_key}`"
-            );
-        }
+        assert!(
+            control[0] >= title[0] + title[2] - 0.5,
+            "{ctx}: expected `{control_key}` inline to the right of `{title_key}`"
+        );
     }
 }
 
@@ -133,6 +160,13 @@ fn check_network(rt: &mut Panel, compact: bool, ctx: &str) {
         iface[2] >= 40.0,
         "{ctx}: wired interface name too narrow ({}px)",
         iface[2]
+    );
+    assert_eq!(
+        els.iter()
+            .filter(|el| el.text.as_deref() == Some("enp3s0"))
+            .count(),
+        1,
+        "{ctx}: wired interface name `enp3s0` must appear only once"
     );
     assert_no_overlap(iface, controls, &format!("{ctx} eth iface vs controls"));
     assert_no_overlap(iface, disconnect, &format!("{ctx} eth iface vs disconnect"));
@@ -235,6 +269,14 @@ fn check_system(rt: &mut Panel, compact: bool, ctx: &str) {
     assert_no_overlap(editor_title, editor_field, &format!("{ctx} system editor"));
     assert_within_x(editor_field, editor_row, &format!("{ctx} system editor"));
 
+    let ipc_trigger = find_el(&els, "settings-disclosure-system-advanced-env");
+    let _ = ipc_trigger;
+    let _ = rt.update_state(|state, _| {
+        state.toggle_disclosure("system-advanced-env", false);
+        true
+    });
+    step_expect_frame(rt, &format!("{ctx} system env expanded"));
+    let els = rt.runtime().elements();
     let ipc_row = find_el(&els, "settings-row-system-compositor-ipc").rect;
     let ipc_title = find_el(&els, "settings-row-title-system-compositor-ipc").rect;
     let ipc_path = find_el(&els, "system-ipc-socket-path").rect;
@@ -249,6 +291,10 @@ fn check_system(rt: &mut Panel, compact: bool, ctx: &str) {
         assert_below(editor_field, editor_title, &format!("{ctx} system editor"));
         assert_below(ipc_path, ipc_title, &format!("{ctx} system ipc"));
     }
+    let _ = rt.update_state(|state, _| {
+        state.toggle_disclosure("system-advanced-env", true);
+        true
+    });
 }
 
 fn check_appearance(rt: &mut Panel, compact: bool, ctx: &str) {
@@ -294,6 +340,7 @@ fn issue_352_compact_and_standard_layouts_avoid_truncation_and_overlap() {
             let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, size);
             set_theme(&mut rt, preset);
             let ctx = format!("{preset}/{vp_label}");
+            check_windows(&mut rt, compact, &ctx);
             check_extensions(&mut rt, compact, &ctx);
             check_network(&mut rt, compact, &ctx);
             check_startup(&mut rt, compact, &ctx);
@@ -325,9 +372,24 @@ fn assert_nav_visible_in_rail(rt: &mut Panel, page: SettingsPage, ctx: &str) {
     );
 }
 
+fn shrink_switch_and_widen(rt: &mut Panel, page: SettingsPage, shrink_ctx: &str, widen_ctx: &str) {
+    rt.runtime_mut().set_viewport((MIN_WIDTH, MIN_HEIGHT), 1.0);
+    rt.mark_dirty();
+    step_expect_frame(rt, shrink_ctx);
+    assert!(rt.runtime().find("settings-rail").is_none());
+    navigate(rt, page);
+    rt.runtime_mut()
+        .set_viewport((SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0);
+    rt.mark_dirty();
+    step_expect_frame(rt, widen_ctx);
+    assert!(rt.runtime().find("settings-rail").is_some());
+    assert_nav_visible_in_rail(rt, page, widen_ctx);
+}
+
 #[test]
 fn issue_352_compact_sidebar_collapses_and_restores_with_active_nav_visible() {
-    let (_host, mut rt) = open_page_at_size(SettingsPage::About, (SETTINGS_WIDTH, SETTINGS_HEIGHT));
+    let (_host, mut rt) =
+        open_page_at_size(SettingsPage::System, (SETTINGS_WIDTH, SETTINGS_HEIGHT));
     step_expect_frame(&mut rt, "standard 960x720");
     assert!(rt.runtime().find("settings-rail").is_some());
     assert!(
@@ -341,24 +403,22 @@ fn issue_352_compact_sidebar_collapses_and_restores_with_active_nav_visible() {
     assert!(rt.runtime().find("settings-rail").is_some());
     assert!(rt.runtime().find("settings-rail-toggle").is_some());
 
-    // Collapse at compact width: rail unmounts and Extensions selectors fit inline again.
     click_control(&mut rt, "settings-rail-toggle", "collapse sidebar");
     assert!(rt.runtime().find("settings-rail").is_none());
+    check_windows(&mut rt, false, "760x520-collapsed-rail");
     check_extensions(&mut rt, false, "760x520-collapsed-rail");
 
-    // Restore on a bottom-of-rail page (About) and confirm it scrolls into view.
-    navigate(&mut rt, SettingsPage::About);
-    step_expect_frame(&mut rt, "navigate to About while collapsed");
+    navigate(&mut rt, SettingsPage::System);
+    step_expect_frame(&mut rt, "navigate to System while collapsed");
     click_control(&mut rt, "settings-rail-toggle", "restore sidebar");
     assert!(rt.runtime().find("settings-rail").is_some());
-    assert_nav_visible_in_rail(&mut rt, SettingsPage::About, "restore sidebar on About");
+    assert_nav_visible_in_rail(&mut rt, SettingsPage::System, "restore sidebar on System");
 
-    // Collapse on System, then widen window back to 960x720: rail auto-restores with System visible.
-    navigate(&mut rt, SettingsPage::System);
+    navigate(&mut rt, SettingsPage::PowerLock);
     click_control(
         &mut rt,
         "settings-rail-toggle",
-        "collapse sidebar on System",
+        "collapse sidebar on PowerLock",
     );
     assert!(rt.runtime().find("settings-rail").is_none());
     rt.runtime_mut()
@@ -366,34 +426,24 @@ fn issue_352_compact_sidebar_collapses_and_restores_with_active_nav_visible() {
     rt.mark_dirty();
     step_expect_frame(&mut rt, "widen to 960x720");
     assert!(rt.runtime().find("settings-rail").is_some());
-    assert_nav_visible_in_rail(&mut rt, SettingsPage::System, "widen restore on System");
+    assert_nav_visible_in_rail(
+        &mut rt,
+        SettingsPage::PowerLock,
+        "widen restore on PowerLock",
+    );
 
-    // Shrink back to 760x520 while collapsed stays true (rail unmounts without toggling),
-    // switch to Appearance (top of rail), and widen again to verify pending_scroll re-armed.
-    rt.runtime_mut().set_viewport((MIN_WIDTH, MIN_HEIGHT), 1.0);
-    rt.mark_dirty();
-    step_expect_frame(&mut rt, "second shrink to 760x520");
-    assert!(rt.runtime().find("settings-rail").is_none());
-    navigate(&mut rt, SettingsPage::Appearance);
-    rt.runtime_mut()
-        .set_viewport((SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0);
-    rt.mark_dirty();
-    step_expect_frame(&mut rt, "widen on Appearance");
-    assert!(rt.runtime().find("settings-rail").is_some());
-    assert_nav_visible_in_rail(&mut rt, SettingsPage::Appearance, "widen on Appearance");
-
-    // Repeat the shrink -> switch to About (bottom of rail) -> widen cycle.
-    rt.runtime_mut().set_viewport((MIN_WIDTH, MIN_HEIGHT), 1.0);
-    rt.mark_dirty();
-    step_expect_frame(&mut rt, "third shrink to 760x520");
-    assert!(rt.runtime().find("settings-rail").is_none());
-    navigate(&mut rt, SettingsPage::About);
-    rt.runtime_mut()
-        .set_viewport((SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0);
-    rt.mark_dirty();
-    step_expect_frame(&mut rt, "third widen to 960x720");
-    assert!(rt.runtime().find("settings-rail").is_some());
-    assert_nav_visible_in_rail(&mut rt, SettingsPage::About, "third widen restore on About");
+    shrink_switch_and_widen(
+        &mut rt,
+        SettingsPage::Appearance,
+        "second shrink to 760x520",
+        "widen on Appearance",
+    );
+    shrink_switch_and_widen(
+        &mut rt,
+        SettingsPage::System,
+        "third shrink to 760x520",
+        "third widen restore on System",
+    );
 
     assert!(
         rt.runtime().live_only_warnings().is_empty(),

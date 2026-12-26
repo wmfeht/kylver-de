@@ -154,14 +154,20 @@ impl KylverState {
     }
 
     /// Route a launch or rescued dialog without treating initial placement as a user move.
-    pub(super) fn route_window_to_workspace(&mut self, id: WindowId, workspace: u32) {
-        if self.relocate_unmapped_window_to_target(id, None, workspace) {
+    pub(super) fn route_window_to_workspace_key(&mut self, id: WindowId, target_key: WorkspaceKey) {
+        if self.relocate_unmapped_window_to_target(id, Some(target_key.output), target_key.index) {
             return;
         }
-        if !self.window_is_on_workspace(id, workspace) {
-            self.dispatch(Action::MoveWindowsToWorkspace {
+        if !self.window_is_on_workspace_key(id, target_key) {
+            self.dispatch(Action::RelocateWindowToWorkspace {
                 windows: vec![id],
-                workspace,
+                output: Some(target_key.output),
+                workspace: target_key.index,
+                restore_focus: None,
+                restore_fullscreen: Box::new([]),
+                restore_last_fullscreen_focus: None,
+                restore_maximized: Box::new([]),
+                restore_last_maximized_focus: None,
             });
         }
         self.finish_child_placement(id, false);

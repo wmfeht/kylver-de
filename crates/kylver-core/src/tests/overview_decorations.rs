@@ -91,6 +91,17 @@ fn assert_titlebar_restored(
 
 fn floating_origin() -> (CompositorState, [WindowId; 2], Size) {
     let mut state = CompositorState::new(Size::new(1280, 720));
+    let _ = reduce(
+        &mut state,
+        Action::SetAvailableLayouts {
+            layouts: vec![DEFAULT_LAYOUT_ID.to_owned(), FLOATING_LAYOUT_ID.to_owned()],
+            default_layout: DEFAULT_LAYOUT_ID.to_owned(),
+        },
+    );
+    let _ = reduce(
+        &mut state,
+        Action::SetWorkspaceLayout(FLOATING_LAYOUT_ID.to_owned()),
+    );
     let w1 = state.allocate_window_id();
     let w2 = state.allocate_window_id();
     let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
@@ -253,4 +264,137 @@ fn overview_confirm_restores_off_workspace_tab_strip_decorations() {
     );
     assert!(!state.window(w1).expect("w1").activated);
     assert_configuration(&confirm_fx, w1, w1_size, false);
+}
+
+struct FloatingTitlebarPlugin;
+
+impl LayoutEngine for FloatingTitlebarPlugin {
+    fn compute(&mut self, input: &LayoutInput) -> Result<BTreeMap<WindowId, WindowPose>, String> {
+        let mut poses = BTreeMap::new();
+        for w in &input.windows {
+            if let Some(rect) = w.floating_rect {
+                poses.insert(
+                    w.id,
+                    WindowPose {
+                        rect,
+                        decorations: DecorationStyle::FloatingTitlebar,
+                        ..WindowPose::default()
+                    },
+                );
+            }
+        }
+        Ok(poses)
+    }
+}
+
+fn setup_floating_window_with_dual_workspaces() -> (CompositorState, WindowId, Rect) {
+    let mut state = CompositorState::new(Size::new(1280, 720));
+    let _ = reduce(
+        &mut state,
+        Action::SetAvailableLayouts {
+            layouts: vec![DEFAULT_LAYOUT_ID.to_owned(), FLOATING_LAYOUT_ID.to_owned()],
+            default_layout: DEFAULT_LAYOUT_ID.to_owned(),
+        },
+    );
+    let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+    let _ = reduce(
+        &mut state,
+        Action::SetWorkspaceLayout(FLOATING_LAYOUT_ID.to_owned()),
+    );
+    let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+
+    let rect = Rect::new(140.0, 100.0, 520.0, 360.0);
+    let w1 = state.allocate_window_id();
+    let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+    let _ = reduce(&mut state, Action::SetFloatingRect { id: w1, rect });
+    (state, w1, rect)
+}
+
+fn assert_layout_switch_configures(
+    state: &mut CompositorState,
+    w1: WindowId,
+    layout_id: &str,
+    expected: DecorationStyle,
+) {
+    let effects = reduce(state, Action::SetWorkspaceLayout(layout_id.to_owned()));
+    assert_eq!(
+        state.window(w1).expect("w1").desired_pose.decorations,
+        expected
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|fx| matches!(fx, Effect::ConfigureWindow { id, .. } if *id == w1)),
+        "layout switch to {layout_id} must emit ConfigureWindow: {effects:?}"
+    );
+}
+
+#[test]
+fn floating_titlebar_is_gated_on_floating_layout_across_switch_move_and_resize() {
+    let (mut state, w1, rect) = setup_floating_window_with_dual_workspaces();
+    assert_eq!(
+        state.window(w1).expect("w1").desired_pose.decorations,
+        DecorationStyle::TilingBorder
+    );
+
+    let mut plugin = FloatingTitlebarPlugin;
+    let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut plugin));
+    assert_eq!(
+        state.window(w1).expect("w1").desired_pose.decorations,
+        DecorationStyle::TilingBorder
+    );
+
+    let _ = reduce(
+        &mut state,
+        Action::BeginResize {
+            window: w1,
+            pointer: (rect.x + rect.width, rect.y + rect.height),
+            edges: Some(ResizeEdges::RIGHT),
+        },
+    );
+    let _ = reduce(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (rect.x + rect.width + 40.0, rect.y + rect.height),
+        },
+    );
+    assert_eq!(
+        state.window(w1).expect("w1").desired_pose.decorations,
+        DecorationStyle::TilingBorder
+    );
+    let _ = reduce(&mut state, Action::EndGrab);
+
+    assert_layout_switch_configures(
+        &mut state,
+        w1,
+        FLOATING_LAYOUT_ID,
+        DecorationStyle::FloatingTitlebar,
+    );
+    assert_layout_switch_configures(
+        &mut state,
+        w1,
+        DEFAULT_LAYOUT_ID,
+        DecorationStyle::TilingBorder,
+    );
+
+    let _ = reduce(&mut state, Action::MoveFocusedToWorkspace(2));
+    assert_eq!(
+        state.floating_decoration_style_for_key(state.window(w1).expect("w1").workspace_key()),
+        DecorationStyle::FloatingTitlebar
+    );
+    let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+    assert_eq!(
+        state.window(w1).expect("w1").desired_pose.decorations,
+        DecorationStyle::FloatingTitlebar
+    );
+    let _ = reduce(&mut state, Action::MoveFocusedToWorkspace(1));
+    assert_eq!(
+        state.floating_decoration_style_for_key(state.window(w1).expect("w1").workspace_key()),
+        DecorationStyle::TilingBorder
+    );
+    let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+    assert_eq!(
+        state.window(w1).expect("w1").desired_pose.decorations,
+        DecorationStyle::TilingBorder
+    );
 }

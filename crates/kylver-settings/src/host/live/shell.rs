@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 
 use crate::host::config_health::ConfigFileKind;
-use crate::host::{HostResult, LiveSettingsHost, PinnedItemSummary, format_theme_display_name};
+use crate::host::{HostResult, LauncherReloadStatus, LiveSettingsHost, PinnedItemSummary};
 use kylver_protocol::ipc::{BarAction, ControlRequest, ControlResponse, LauncherAction};
-use kylver_services::{CommandHistoryStore, PinEntry, PinStore, ShellConfig};
+use kylver_services::{
+    CommandHistoryStore, PinStore, ShellConfig, build_kylver_menu_tree, bundled_preset_names,
+    ensure_reload_theme_item,
+};
 use kylver_tokens::ThemeTone;
 
 pub(in crate::host) fn shell_config(host: &LiveSettingsHost) -> ShellConfig {
@@ -54,50 +57,21 @@ pub(in crate::host) fn save_theme_variant(
 }
 
 pub(in crate::host) fn pinned_items(host: &LiveSettingsHost) -> Vec<PinnedItemSummary> {
-    let store = host
-        .service_paths
-        .pins
-        .as_deref()
-        .map(PinStore::load_or_default)
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    for entry in store.entries() {
-        match entry {
-            PinEntry::Item { id, label } => {
-                let display = label
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| format_pin_label(id));
-                out.push(PinnedItemSummary {
-                    id: id.clone(),
-                    label: display,
-                    folder_id: None,
-                    folder_name: None,
-                });
-            }
-            PinEntry::Folder {
-                id: folder_id,
-                name,
-                items,
-                ..
-            } => {
-                for child in items {
-                    let display = child
-                        .label
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| format_pin_label(&child.id));
-                    out.push(PinnedItemSummary {
-                        id: child.id.clone(),
-                        label: display,
-                        folder_id: Some(folder_id.clone()),
-                        folder_name: Some(name.clone()),
-                    });
-                }
-            }
-        }
-    }
-    out
+    let apps = super::autostart::list_installed_apps(host);
+    let mut tree = build_kylver_menu_tree(&apps, bundled_preset_names());
+    ensure_reload_theme_item(&mut tree);
+    let store = PinStore::load_effective(host.service_paths.pins.as_deref(), &apps);
+    store
+        .resolve_entries(&tree)
+        .into_iter()
+        .map(|pin| PinnedItemSummary {
+            id: pin.id,
+            label: pin.label,
+            folder_id: pin.folder_id,
+            folder_name: pin.folder_name,
+            available: pin.available,
+        })
+        .collect()
 }
 
 pub(in crate::host) fn unpin_item(host: &LiveSettingsHost, id: &str) -> HostResult {
@@ -123,7 +97,8 @@ fn update_pins(host: &LiveSettingsHost, mutate: impl FnOnce(&mut PinStore) -> bo
     let Some(path) = host.service_paths.pins.as_deref() else {
         return Err("Could not determine pins.toml path".to_owned());
     };
-    let mut store = PinStore::load_or_default(path);
+    let apps = super::autostart::list_installed_apps(host);
+    let mut store = PinStore::load_effective(Some(path), &apps);
     if mutate(&mut store) {
         store
             .save(path)
@@ -137,14 +112,66 @@ fn update_pins(host: &LiveSettingsHost, mutate: impl FnOnce(&mut PinStore) -> bo
     Ok(())
 }
 
-pub(in crate::host) fn reload_launcher(host: &LiveSettingsHost) -> HostResult {
-    match host.send_ipc(&ControlRequest::Launcher {
-        action: LauncherAction::Refresh,
-        route: None,
-        item_id: None,
-    })? {
-        ControlResponse::Ok { .. } => Ok(()),
+pub(in crate::host) fn reload_launcher(
+    host: &LiveSettingsHost,
+) -> HostResult<LauncherReloadStatus> {
+    let response = host.send_ipc(&ControlRequest::ShellDispatch {
+        target: "launcher".to_owned(),
+        action: "refresh".to_owned(),
+        args: Vec::new(),
+    })?;
+    parse_launcher_reload_response(response)
+}
+
+pub(super) fn parse_launcher_reload_response(
+    response: ControlResponse,
+) -> HostResult<LauncherReloadStatus> {
+    match response {
         ControlResponse::Err { message } => Err(message),
+        ControlResponse::Ok {
+            data: Some(data), ..
+        } => {
+            if let Some(errors) = data.get("errors").and_then(serde_json::Value::as_array) {
+                let messages: Vec<&str> = errors
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !messages.is_empty() {
+                    return Err(format!("Launcher rescan failed: {}", messages.join("; ")));
+                }
+            }
+            if data
+                .get("recent_status")
+                .and_then(serde_json::Value::as_str)
+                == Some("unavailable")
+            {
+                return Err("Launcher rescan failed: could not read recently-used.xbel".to_owned());
+            }
+            if data.get("completed").and_then(serde_json::Value::as_bool) != Some(true) {
+                return Ok(LauncherReloadStatus::Requested);
+            }
+            let count = |key: &str| {
+                data.get(key)
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0)
+            };
+            let recent = count("recent");
+            let recent_status = data
+                .get("recent_status")
+                .and_then(serde_json::Value::as_str);
+            let recent_disabled = recent_status == Some("disabled");
+            let recent_empty = !recent_disabled && (recent_status == Some("empty") || recent == 0);
+            Ok(LauncherReloadStatus::Completed {
+                apps: count("apps"),
+                windows: count("windows"),
+                recent,
+                recent_empty,
+                recent_disabled,
+            })
+        }
+        ControlResponse::Ok { data: None, .. } => Ok(LauncherReloadStatus::Requested),
     }
 }
 
@@ -182,7 +209,84 @@ pub(in crate::host) fn clear_command_history(host: &LiveSettingsHost) -> HostRes
     }
 }
 
-fn format_pin_label(id: &str) -> String {
-    let tail = id.rsplit('.').next().unwrap_or(id);
-    format_theme_display_name(tail)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_launcher_reload_response_distinguishes_requested_empty_and_disabled() {
+        assert_eq!(
+            parse_launcher_reload_response(ControlResponse::ok("Dispatched launcher refresh"))
+                .expect("ack ok"),
+            LauncherReloadStatus::Requested
+        );
+        assert_eq!(
+            parse_launcher_reload_response(ControlResponse::ok_data(
+                "ok",
+                serde_json::json!({
+                    "completed": true,
+                    "apps": 0,
+                    "windows": 0,
+                    "recent": 0,
+                    "recent_status": "empty",
+                })
+            ))
+            .expect("empty completed ok"),
+            LauncherReloadStatus::Completed {
+                apps: 0,
+                windows: 0,
+                recent: 0,
+                recent_empty: true,
+                recent_disabled: false,
+            }
+        );
+        assert_eq!(
+            parse_launcher_reload_response(ControlResponse::ok_data(
+                "ok",
+                serde_json::json!({
+                    "completed": true,
+                    "apps": 3,
+                    "windows": 1,
+                    "recent": 0,
+                    "recent_status": "disabled",
+                })
+            ))
+            .expect("disabled completed ok"),
+            LauncherReloadStatus::Completed {
+                apps: 3,
+                windows: 1,
+                recent: 0,
+                recent_empty: false,
+                recent_disabled: true,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_launcher_reload_response_reports_rescan_and_ipc_failures() {
+        assert!(
+            parse_launcher_reload_response(ControlResponse::ok_data(
+                "ok",
+                serde_json::json!({
+                    "completed": true,
+                    "recent_status": "unavailable",
+                })
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_launcher_reload_response(ControlResponse::ok_data(
+                "ok",
+                serde_json::json!({
+                    "completed": true,
+                    "errors": ["bad pins.toml"],
+                })
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_launcher_reload_response(ControlResponse::err("kylver-shell is not connected"))
+                .is_err()
+        );
+    }
 }

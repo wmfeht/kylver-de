@@ -110,6 +110,32 @@ impl AnimatedWindow {
         }
     }
 
+    pub(super) fn snap_rect_to(&mut self, target: &WindowPose) -> bool {
+        let rect = target.rect;
+        self.x.snap(rect.x);
+        self.y.snap(rect.y);
+        self.width.snap(rect.width);
+        self.height.snap(rect.height);
+        let target_inv_p = target_inv_perspective(target);
+        self.geometry_animating = [
+            (&self.scale, target.scale),
+            (&self.scale_x, target.scale_x),
+            (&self.scale_y, target.scale_y),
+            (&self.rotation, target.rotation),
+            (&self.rotate_x, target.rotate_x),
+            (&self.rotate_y, target.rotate_y),
+            (&self.inv_perspective, target_inv_p),
+        ]
+        .into_iter()
+        .any(|(spring, goal)| spring.velocity != 0.0 || (spring.value - goal).abs() > f32::EPSILON);
+        if self.pose.rect != rect {
+            self.pose.rect = rect;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn step(
         &mut self,
         target: &WindowPose,

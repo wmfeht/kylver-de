@@ -528,12 +528,15 @@ fn live_host_move_and_reorder_pins_preserve_custom_names_and_folders() {
     assert_eq!(items[0].id, "apps.foot");
     assert_eq!(items[0].label, "My Terminal");
     assert_eq!(items[0].folder_id, None);
+    assert!(!items[0].available);
     assert_eq!(items[1].id, "apps.firefox");
     assert_eq!(items[1].label, "Browser");
     assert_eq!(items[1].folder_name.as_deref(), Some("Work"));
+    assert!(!items[1].available);
     assert_eq!(items[2].id, "apps.zed");
     assert_eq!(items[2].label, "Editor");
     assert_eq!(items[2].folder_name.as_deref(), Some("Work"));
+    assert!(!items[2].available);
 
     host.reorder_pin("apps.foot", "apps.zed", true)
         .expect("move foot after folder");

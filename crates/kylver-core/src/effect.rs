@@ -43,6 +43,7 @@ pub enum Effect {
     /// Request launching a desktop application from an overview ghost launcher card into
     /// `target_workspace` on `target_output`.
     LaunchDesktopApp {
+        request_id: u64,
         /// Desktop entry ID from [`crate::AppCatalogEntry::desktop_id`].
         desktop_id: String,
         /// 1-based workspace where the newly launched app should open.

@@ -290,7 +290,7 @@ fn overlapping_windows() -> (LockTest, WindowId, WindowId) {
         .window_order()
         .first()
         .expect("window A mapped");
-    // Add floating window B overlapping A with a standard floating SSD titlebar.
+    // Add floating window B overlapping tiled A.
     let win_b = test.state.core.allocate_window_id();
     test.state.dispatch(Action::WindowAdded { id: win_b });
     test.state.dispatch(Action::SetFloatingRect {
@@ -310,10 +310,10 @@ fn active_pointer_lock_blocks_ssd_stealing_refresh_focus_and_clamps_out_of_bound
     let locked_ptr = test.lock(None);
     assert!(test.client.data.locked && test.state.is_pointer_locked());
 
-    // Hint directly onto floating B's SSD titlebar region (y = 150 + 14 = 164).
+    // Hint directly onto floating B's top border resize handle (y = 150 + 1 = 151).
     let a_bounds = test.state.visual_pose(win_a).expect("pose A").rect;
     let titlebar_x = 600.0_f64;
-    let titlebar_y = 164.0_f64;
+    let titlebar_y = 151.0_f64;
     locked_ptr.set_cursor_position_hint(
         titlebar_x - f64::from(a_bounds.x),
         titlebar_y - f64::from(a_bounds.y),

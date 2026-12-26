@@ -21,6 +21,8 @@ use super::wifi::{
 use super::*;
 use crate::host::{InMemorySettingsHost, KylverSettingsHost};
 use crate::state::{SettingsPage, SettingsState};
+
+mod ethernet;
 use crate::view::view;
 use crate::{SETTINGS_HEIGHT, SETTINGS_WIDTH};
 
@@ -317,6 +319,7 @@ fn configure_connected_network(state: &mut SettingsState) {
         ipv4_address: None,
         gateway: None,
         speed_mbps: None,
+        carrier: Some(true),
     });
     state.network.snapshot.vpns.push(VpnConnection {
         uuid: "ovpn-lab-0002".to_owned(),
@@ -336,6 +339,7 @@ fn configure_connected_network(state: &mut SettingsState) {
         ipv4_address: Some("10.8.0.2".to_owned()),
         gateway: None,
         speed_mbps: None,
+        carrier: None,
     });
     state.network_vpn_toggle("wg-work-0001", true);
 }

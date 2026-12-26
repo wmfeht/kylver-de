@@ -59,6 +59,7 @@ struct MockRecords {
     protections: Vec<(String, bool)>,
     legacy_manager: bool,
     visibilities: Vec<(String, bool)>,
+    panel_events: Vec<(String, String)>,
     input_regions: Vec<RecordedInputRegion>,
     shell_replies: Vec<(u32, bool, String)>,
     capture_requests: Vec<(String, String)>,
@@ -81,6 +82,7 @@ struct MockRecords {
     output_hdr_enabled: Vec<(String, bool)>,
     output_hdr_confirms: Vec<(String, bool)>,
     hdr_ab_compares: Vec<(u64, bool)>,
+    launch_desktop_app_results: Vec<(u64, bool, String)>,
 }
 
 struct MockPanelHandle {
@@ -119,11 +121,11 @@ impl PanelTransport for MockPanelHandle {
     }
 
     fn set_keyboard_interactivity(&self, mode: KeyboardMode) {
-        self.records
-            .lock()
-            .expect("records lock")
-            .keyboard_modes
-            .push((self.panel_id.clone(), mode));
+        let mut records = self.records.lock().expect("records lock");
+        records.keyboard_modes.push((self.panel_id.clone(), mode));
+        records
+            .panel_events
+            .push((self.panel_id.clone(), format!("kb:{mode:?}")));
     }
 
     fn set_protected(&self, protected: bool) -> bool {
@@ -136,11 +138,11 @@ impl PanelTransport for MockPanelHandle {
     }
 
     fn set_visible(&self, visible: bool) {
-        self.records
-            .lock()
-            .expect("records lock")
-            .visibilities
-            .push((self.panel_id.clone(), visible));
+        let mut records = self.records.lock().expect("records lock");
+        records.visibilities.push((self.panel_id.clone(), visible));
+        records
+            .panel_events
+            .push((self.panel_id.clone(), format!("visible:{visible}")));
     }
 
     fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>) {
@@ -155,19 +157,19 @@ impl PanelTransport for MockPanelHandle {
     }
 
     fn set_blur_rect(&self, rect: PanelBlurRect) {
-        self.records
-            .lock()
-            .expect("records lock")
-            .blur_rects
-            .push((self.panel_id.clone(), rect));
+        let mut records = self.records.lock().expect("records lock");
+        records.blur_rects.push((self.panel_id.clone(), rect));
+        records
+            .panel_events
+            .push((self.panel_id.clone(), format!("blur:{}", rect.width)));
     }
 
     fn commit_frame(&self, meta: &FrameCommitMeta) {
-        self.records
-            .lock()
-            .expect("records lock")
-            .commits
-            .push((self.panel_id.clone(), *meta));
+        let mut records = self.records.lock().expect("records lock");
+        records.commits.push((self.panel_id.clone(), *meta));
+        records
+            .panel_events
+            .push((self.panel_id.clone(), format!("commit:{}", meta.frame_seq)));
     }
 }
 
@@ -461,6 +463,15 @@ impl HostTransport for MockHostTransport {
             .push((window_id, bypass));
         true
     }
+
+    fn launch_desktop_app_result(&self, request_id: u64, ok: bool, error_message: &str) -> bool {
+        self.records
+            .lock()
+            .expect("records lock")
+            .launch_desktop_app_results
+            .push((request_id, ok, error_message.to_owned()));
+        true
+    }
 }
 
 #[derive(Default)]
@@ -528,6 +539,8 @@ fn new_test_host_with_hub(
         sync_reply_tx: None,
         clipboard_reply_tx: None,
         clipboard_copy_seq: 0,
+        launch_reply_tx: None,
+        launch_seq: 0,
         bar_factory: Some(Box::new(|out, _disp| {
             let spec = SurfaceSpec::bar(format!("bar:{}", out.connector_name), BarEdge::Top, 30.0);
             Ok(build_mock_panel(spec, &out.connector_name))
@@ -566,6 +579,7 @@ fn new_test_host_with_hub(
         settings_bin_override: None,
         launched_desktop_apps: None,
         clipboard_override: None,
+        launch_override: None,
         audio_test_sound_override: None,
     };
     (runtime, records)
@@ -591,6 +605,7 @@ mod regions;
 mod semantic_actions;
 mod session;
 mod settings;
+mod settings_app;
 mod sync;
 mod tooltips;
 
@@ -600,4 +615,6 @@ type Records = Arc<Mutex<MockRecords>>;
 mod hardware;
 mod hdr;
 mod history;
+mod launch_recovery;
+mod overview_launch;
 mod tooltip_outputs;

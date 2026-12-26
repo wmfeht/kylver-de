@@ -40,8 +40,16 @@ fn default_notifications_status() -> NotificationsRuntimeStatus {
         dbus_owned: true,
         owner_name: None,
         dnd: false,
+        fullscreen_quiet_active: false,
         active_count: 0,
         history_count: 3,
+    }
+}
+
+fn default_hdr_snapshot() -> HdrSettingsSnapshot {
+    HdrSettingsSnapshot {
+        loaded: true,
+        ..HdrSettingsSnapshot::default()
     }
 }
 
@@ -62,10 +70,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         notifications_status: default_notifications_status(),
         input_config: hardware::input_config(),
         displays: hardware::displays(),
-        hdr: HdrSettingsSnapshot {
-            loaded: true,
-            ..HdrSettingsSnapshot::default()
-        },
+        hdr: default_hdr_snapshot(),
         hdr_session_overrides: BTreeMap::new(),
         network: network::network(),
         bluetooth: network::bluetooth(),
@@ -78,17 +83,15 @@ pub(super) fn initial_state() -> InMemoryInner {
         sync_global_tone: ThemeTone::Default,
         sync_targets: sync::targets(),
         test_notifications_sent: 0,
+        test_notification_override: None,
         wallpaper_picker_opened: 0,
-        launcher_reloads: 0,
+        launcher_mock: super::LauncherMockState::default(),
         workflow_reloads: 0,
         decoration_reloads: 0,
         layout_reloads: 0,
         reload_all_calls: 0,
         reload_all_report_override: None,
-        network_scans: 0,
-        network_connect_calls: Vec::new(),
-        network_forget_calls: Vec::new(),
-        fail_wifi_connect_for: BTreeMap::new(),
+        network_mock: super::NetworkMockState::default(),
         audio_test_sounds: 0,
         command_history_clears: 0,
         sync_reload_calls: 0,
@@ -112,6 +115,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         async_brightness_errors: Vec::new(),
         held_brightness_targets: BTreeSet::new(),
         bluetooth_cancel_pairing_calls: Vec::new(),
+        fail_bluetooth_discovery: None,
         config_health: ConfigHealth::default(),
         backup_reset_calls: Vec::new(),
     }

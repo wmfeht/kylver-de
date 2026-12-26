@@ -26,6 +26,7 @@ pub(super) enum WindowSurfaceKey {
     TabIndicator { window_id: WindowId },
     OverviewFilterBar,
     OverviewEmptyState,
+    OverviewTargetStrip,
     OverviewSectionHeader(u64),
     OverviewCardFrame(u64),
     OverviewGhostCard(u64),
@@ -40,6 +41,7 @@ impl WindowSurfaceKey {
             | Self::TabIndicator { window_id } => Some(window_id),
             Self::OverviewFilterBar
             | Self::OverviewEmptyState
+            | Self::OverviewTargetStrip
             | Self::OverviewSectionHeader(_)
             | Self::OverviewCardFrame(_)
             | Self::OverviewGhostCard(_) => None,
@@ -66,6 +68,7 @@ impl WindowSurfaceKey {
             Self::TabIndicator { window_id } => DecorationSurfaceId::TabIndicator { window_id },
             Self::OverviewFilterBar => DecorationSurfaceId::OverviewFilterBar,
             Self::OverviewEmptyState => DecorationSurfaceId::OverviewEmptyState,
+            Self::OverviewTargetStrip => DecorationSurfaceId::OverviewTargetStrip,
             Self::OverviewSectionHeader(key) => DecorationSurfaceId::OverviewSectionHeader(key),
             Self::OverviewCardFrame(key) => DecorationSurfaceId::OverviewCardFrame(key),
             Self::OverviewGhostCard(key) => DecorationSurfaceId::OverviewGhostCard(key),
@@ -85,6 +88,7 @@ impl WindowSurfaceKey {
             | Self::TabIndicator { .. }
             | Self::OverviewFilterBar
             | Self::OverviewEmptyState
+            | Self::OverviewTargetStrip
             | Self::OverviewSectionHeader(_)
             | Self::OverviewCardFrame(_)
             | Self::OverviewGhostCard(_) => COMPACT_BUCKET_STEP_PX,
@@ -121,6 +125,7 @@ impl From<DecorationSurfaceId> for SurfaceKey {
             }
             DecorationSurfaceId::OverviewFilterBar => WindowSurfaceKey::OverviewFilterBar,
             DecorationSurfaceId::OverviewEmptyState => WindowSurfaceKey::OverviewEmptyState,
+            DecorationSurfaceId::OverviewTargetStrip => WindowSurfaceKey::OverviewTargetStrip,
             DecorationSurfaceId::OverviewSectionHeader(hdr_key) => {
                 WindowSurfaceKey::OverviewSectionHeader(hdr_key)
             }

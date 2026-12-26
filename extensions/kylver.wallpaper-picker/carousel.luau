@@ -13,7 +13,13 @@ local Carousel = {}
 
 local VISIBLE_RADIUS = 4
 local MAX_DOTS = 15
-local RAIL_HEIGHT = 14
+local DOT_TARGET_SIZE = 24
+local DOT_MARK_SIZE = 6
+local ACTIVE_DOT_W = 22
+local ACTIVE_DOT_H = 6
+local DOT_GAP = 2
+local RAIL_PAD_H = 4
+local RAIL_HEIGHT = DOT_TARGET_SIZE
 local RAIL_GAP = 12
 
 local function resolve_radius(corner_radius: number, max_radius: number): number
@@ -123,7 +129,19 @@ local function render_diffuse_backdrop(metrics: Metrics, modal_ctx: any): any
 	})
 end
 
-local function render_dot_rail(state: WallpaperPickerState, selected: number, modal_ctx: any): any?
+local function dot_window(count: number, selected: number, max_width: number): (number, number)
+	local avail = max_width - 2 * RAIL_PAD_H
+	local fit = math.max(1, math.floor((avail + DOT_GAP) / (DOT_TARGET_SIZE + DOT_GAP)))
+	local limit = math.min(MAX_DOTS, fit)
+	if count <= limit then
+		return 1, count
+	end
+	local half = math.floor(limit / 2)
+	local win_start = math.clamp(selected - half, 1, count - limit + 1)
+	return win_start, win_start + limit - 1
+end
+
+local function render_dot_rail(state: WallpaperPickerState, selected: number, stage_w: number, modal_ctx: any): any?
 	local count = #state.wallpapers
 	if count <= 1 then
 		return nil
@@ -134,30 +152,33 @@ local function render_dot_rail(state: WallpaperPickerState, selected: number, mo
 	local reduce_motion: boolean = modal_ctx.reduce_motion == true
 	local dot_radius = if corner_radius <= 0 then 0 else 999
 
-	local win_start = 1
-	local win_end = count
-	if count > MAX_DOTS then
-		local half = math.floor(MAX_DOTS / 2)
-		win_start = math.clamp(selected - half, 1, count - MAX_DOTS + 1)
-		win_end = win_start + MAX_DOTS - 1
-	end
+	local win_start, win_end = dot_window(count, selected, stage_w)
 
 	local dots: { any } = {}
 	for i = win_start, win_end do
-		local description = Card.description(state.wallpapers[i], i, count, i == selected)
+		local entry = state.wallpapers[i]
+		local description = Card.description(entry, i, count, i == selected, Card.is_applied(state, entry))
 		if i == selected then
 			table.insert(
 				dots,
 				ui.box({
-					key = "wp-dot-active",
-					tooltip = description,
-					width = 22,
-					height = 6,
-					radius = dot_radius,
-					bg = "surface.accent",
-					matched_id = "wp-carousel-dot",
-					matched_in_place = true,
-					motion = if reduce_motion then "none" else "reflow",
+					key = "wp-dot-active-slot",
+					width = DOT_TARGET_SIZE,
+					height = DOT_TARGET_SIZE,
+					align = "center",
+					justify = "center",
+				}, {
+					ui.box({
+						key = "wp-dot-active",
+						tooltip = description,
+						width = ACTIVE_DOT_W,
+						height = ACTIVE_DOT_H,
+						radius = dot_radius,
+						bg = "surface.accent",
+						matched_id = "wp-carousel-dot",
+						matched_in_place = true,
+						motion = if reduce_motion then "none" else "reflow",
+					}),
 				})
 			)
 		else
@@ -166,12 +187,20 @@ local function render_dot_rail(state: WallpaperPickerState, selected: number, mo
 				ui.box({
 					key = "wp-dot:" .. tostring(i),
 					tooltip = "Go to " .. description,
-					width = 6,
-					height = 6,
-					radius = dot_radius,
-					bg = "text.muted",
-					opacity = 0.45,
+					width = DOT_TARGET_SIZE,
+					height = DOT_TARGET_SIZE,
+					align = "center",
+					justify = "center",
 					on_press = ui.action("select_dot", { index = i }),
+				}, {
+					ui.box({
+						key = "wp-dot-mark:" .. tostring(i),
+						width = DOT_MARK_SIZE,
+						height = DOT_MARK_SIZE,
+						radius = dot_radius,
+						bg = "text.muted",
+						opacity = 0.45,
+					}),
 				})
 			)
 		end
@@ -180,10 +209,10 @@ local function render_dot_rail(state: WallpaperPickerState, selected: number, mo
 	return ui.row({
 		key = "wp-dot-rail",
 		height = RAIL_HEIGHT,
-		gap = 6,
+		gap = DOT_GAP,
 		align = "center",
 		justify = "center",
-		padding = { v = 4, h = 8 },
+		padding = { v = 0, h = RAIL_PAD_H },
 	}, dots)
 end
 
@@ -250,6 +279,84 @@ local function build_library_action_pills(state: WallpaperPickerState, corner_ra
 	return pills
 end
 
+local function output_strip_kind(state: WallpaperPickerState): string
+	if state.mode ~= "per-monitor" then
+		return "none"
+	end
+	if #state.outputs >= 1 then
+		return "selector"
+	end
+	if not state.outputs_available and type(state.fallback_output) == "string" and state.fallback_output ~= "" then
+		return "selector_unavailable"
+	end
+	return "unavailable"
+end
+
+local function output_strip_extra_height(kind: string): number
+	if kind == "selector" then
+		return 42
+	elseif kind == "selector_unavailable" then
+		return 72
+	elseif kind == "unavailable" then
+		return 30
+	end
+	return 0
+end
+
+local function render_output_selector_row(names: { string }, active_target: string?, corner_radius: number): any
+	local out_pills: { any } = {
+		render_pill_button(
+			"wp-target:all",
+			"All",
+			active_target == "all",
+			"set_target_output",
+			{ output = "all" },
+			corner_radius
+		),
+	}
+	for _, name in ipairs(names) do
+		table.insert(
+			out_pills,
+			render_pill_button(
+				"wp-target:" .. name,
+				name,
+				active_target == name,
+				"set_target_output",
+				{ output = name },
+				corner_radius
+			)
+		)
+	end
+	return ui.row({
+		key = "wp-output-selector",
+		gap = 6,
+		align = "center",
+		justify = "center",
+		padding = { v = 4, h = 8 },
+		radius = resolve_radius(corner_radius, 12),
+		bg = "surface.base",
+		surface_effects = "panel",
+	}, out_pills)
+end
+
+local function render_output_unavailable_note(message: string, corner_radius: number): any
+	return ui.row({
+		key = "wp-output-unavailable",
+		align = "center",
+		justify = "center",
+		padding = { v = 4, h = 10 },
+		radius = resolve_radius(corner_radius, 10),
+		bg = "surface.base",
+		surface_effects = "panel",
+	}, {
+		ui.text(message, {
+			font_size = 11,
+			color = "text.muted",
+			align = "center",
+		}),
+	})
+end
+
 local function render_mode_controls(state: WallpaperPickerState, modal_ctx: any, mon_w: number): any?
 	local corner_radius: number = if type(modal_ctx.corner_radius) == "number"
 		then modal_ctx.corner_radius
@@ -310,43 +417,24 @@ local function render_mode_controls(state: WallpaperPickerState, modal_ctx: any,
 		table.insert(rows, mode_row)
 	end
 
-	if state.mode == "per-monitor" and #state.outputs > 1 then
-		local out_pills: { any } = {
-			render_pill_button(
-				"wp-target:all",
-				"All",
-				state.target_output == "all",
-				"set_target_output",
-				{ output = "all" },
-				corner_radius
-			),
-		}
-		for _, name in ipairs(state.outputs) do
-			table.insert(
-				out_pills,
-				render_pill_button(
-					"wp-target:" .. name,
-					name,
-					state.target_output == name,
-					"set_target_output",
-					{ output = name },
-					corner_radius
-				)
-			)
+	local strip_kind = output_strip_kind(state)
+	if strip_kind == "selector" then
+		local names: { string } = {}
+		for _, out in ipairs(state.outputs) do
+			table.insert(names, out.name)
 		end
+		table.insert(rows, render_output_selector_row(names, state.target_output, corner_radius))
+	elseif strip_kind == "selector_unavailable" and state.fallback_output ~= nil then
 		table.insert(
 			rows,
-			ui.row({
-				key = "wp-output-selector",
-				gap = 6,
-				align = "center",
-				justify = "center",
-				padding = { v = 4, h = 8 },
-				radius = resolve_radius(corner_radius, 12),
-				bg = "surface.base",
-				surface_effects = "panel",
-			}, out_pills)
+			render_output_selector_row({ state.fallback_output }, state.target_output, corner_radius)
 		)
+		table.insert(rows, render_output_unavailable_note("Output list unavailable", corner_radius))
+	elseif strip_kind == "unavailable" then
+		local note = if state.outputs_available
+			then "No independent displays available — changes apply to all displays."
+			else "Output list unavailable — changes apply to all displays."
+		table.insert(rows, render_output_unavailable_note(note, corner_radius))
 	end
 
 	return ui.col({
@@ -444,11 +532,11 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 		}, empty_children)
 	end
 
-	local has_output_strip = state.mode == "per-monitor" and #state.outputs > 1
+	local output_extra_h = output_strip_extra_height(output_strip_kind(state))
 	local has_stacked_actions = mon_w < 600 and (state.can_choose_image or state.can_open_folder)
 	local mode_extra_h = RAIL_GAP
 		+ 36
-		+ (if has_output_strip then 42 else 0)
+		+ output_extra_h
 		+ (if has_stacked_actions then 42 else 0)
 	local metrics = compute_metrics(mon_w, positive(modal_ctx.monitor_height, 1080), total > 1, mode_extra_h)
 	local hero_w, hero_h = metrics.hero_w, metrics.hero_h
@@ -492,7 +580,7 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 		stage_slot,
 	}
 
-	local dot_rail = render_dot_rail(state, selected, modal_ctx)
+	local dot_rail = render_dot_rail(state, selected, stage_w, modal_ctx)
 	if dot_rail ~= nil then
 		table.insert(column_children, dot_rail)
 	end

@@ -248,8 +248,8 @@ fn start_menu_tooltips_use_active_kylver_theme_tokens() {
         let (bx, by) = panel
             .cpu_runtime()
             .runtime()
-            .find(SETTINGS_BUTTON_KEY)
-            .expect("settings button center");
+            .find(LOCK_BUTTON_KEY)
+            .expect("Lock shortcut button center");
         panel.cpu_runtime_mut().pointer_move(bx, by);
         let rt = panel.cpu_runtime_mut().runtime_mut();
         rt.frame(1.0 / 60.0);

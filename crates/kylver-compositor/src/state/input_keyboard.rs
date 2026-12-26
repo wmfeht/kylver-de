@@ -92,22 +92,34 @@ pub(super) fn is_escape_key(mod_sym: Keysym, raw_sym: Keysym) -> bool {
     mod_sym.raw() == xkb::keysyms::KEY_Escape || raw_sym.raw() == xkb::keysyms::KEY_Escape
 }
 
+fn filter_overview_repeat_outcome(
+    outcome: OverviewKeyOutcome,
+    is_repeat: bool,
+) -> OverviewKeyOutcome {
+    if !is_repeat {
+        return outcome;
+    }
+    match outcome {
+        OverviewKeyOutcome::Actions(mut actions) => {
+            actions.retain(kylver_luau::action_is_repeatable);
+            if actions.is_empty() {
+                OverviewKeyOutcome::Swallow
+            } else {
+                OverviewKeyOutcome::Actions(actions)
+            }
+        }
+        OverviewKeyOutcome::CloseWindow(_) | OverviewKeyOutcome::Swallow => {
+            OverviewKeyOutcome::Swallow
+        }
+    }
+}
+
 fn overview_key_name_for_sym(sym: Keysym) -> String {
     if sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
         "ISO_Left_Tab".to_owned()
     } else {
         xkb::keysym_get_name(sym)
     }
-}
-
-fn is_capture_only_action_set(actions: &[Action]) -> bool {
-    !actions.is_empty()
-        && actions.iter().all(|act| {
-            matches!(
-                act,
-                Action::OpenCaptureOverlay { .. } | Action::ToggleScreenRecording
-            )
-        })
 }
 
 fn copy_paste_action_from_candidates(
@@ -317,19 +329,25 @@ impl KylverState {
             modifiers: input.modifiers,
             has_active_fullscreen: false,
             locked: false,
-            is_repeat: input.is_repeat,
+            // Resolve workflow bindings before repeat filtering so held non-repeatable
+            // overrides swallow instead of falling through to local navigation.
+            is_repeat: false,
         };
         let binding = self.dispatch_workflow_key_candidates(keysym_handle, &query);
         let workflow_outcome = binding.and_then(|(chord, _, actions)| {
-            if is_capture_only_action_set(&actions) {
+            let resolved = filter_overview_repeat_outcome(
+                self.overview_workflow_outcome(&chord, actions)?,
+                input.is_repeat,
+            );
+            if matches!(resolved, OverviewKeyOutcome::Actions(_)) {
                 outcome.matched_chord = Some(chord);
-                return Some(OverviewKeyOutcome::Actions(actions));
             }
-            self.overview_close_binding(&chord, &actions)
+            Some(resolved)
         });
-        match workflow_outcome.unwrap_or_else(|| {
+        let raw = workflow_outcome.unwrap_or_else(|| {
             self.resolve_overview_key_press_outcome(input.modifiers, keysym_handle)
-        }) {
+        });
+        match self.guard_overview_target_outcome(raw, input.is_repeat) {
             OverviewKeyOutcome::Actions(actions) => FilterResult::Intercept(actions),
             OverviewKeyOutcome::CloseWindow(win_id) => {
                 outcome.overview_close_window = Some(win_id);
@@ -650,6 +668,7 @@ impl KylverState {
             return;
         }
         if let Some(win_id) = post.outcome.overview_close_window {
+            self.core.clear_overview_reveal_action();
             let _ = self.close_window(win_id);
             return;
         }

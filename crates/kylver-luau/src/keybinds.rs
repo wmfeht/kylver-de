@@ -734,6 +734,13 @@ impl LockscreenKeybindPolicy {
     pub const fn is_default(&self) -> bool {
         self.allow_audio_keys && self.allow_media_keys && self.allow_brightness_keys
     }
+
+    #[must_use]
+    pub const fn allowed_count(&self) -> usize {
+        self.allow_audio_keys as usize
+            + self.allow_media_keys as usize
+            + self.allow_brightness_keys as usize
+    }
 }
 
 /// Sparse declarative keybind chord overrides loaded from `~/.config/kylver/keybinds.toml`.

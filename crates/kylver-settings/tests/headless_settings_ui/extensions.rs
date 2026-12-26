@@ -452,3 +452,30 @@ fn layout_empty_state_keeps_reload_button_visible() {
     );
     assert_eq!(host.layout_reloads(), 1);
 }
+
+#[test]
+fn extension_error_search_excludes_healthy_entries_and_filters_configured() {
+    let (_host, mut rt) = open_page(SettingsPage::Extensions);
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("error");
+        true
+    });
+    step_expect_frame(&mut rt, "extensions filtered by error");
+
+    assert!(rt.runtime().find("extensions-row-kylver.broken").is_some());
+    assert!(rt.runtime().find("extensions-row-kylver.clock").is_none());
+    assert!(rt.runtime().find("extensions-row-kylver.media").is_none());
+
+    let _ = rt.update_state(|s, _| {
+        for ext in &mut s.extensions {
+            if ext.health == ExtensionHealth::Active {
+                ext.health = ExtensionHealth::Configured;
+            }
+        }
+        s.search_query.replace_text("configured");
+        true
+    });
+    step_expect_frame(&mut rt, "extensions filtered by configured");
+    assert!(rt.runtime().find("extensions-row-kylver.clock").is_some());
+    assert!(rt.runtime().find("extensions-row-kylver.broken").is_none());
+}

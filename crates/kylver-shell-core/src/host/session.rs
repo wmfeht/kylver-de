@@ -40,17 +40,7 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn confirm_power_actions_enabled(&self) -> bool {
-        let ext_cfg = &self.latest_snapshot.config.extensions;
-        for ext_id in ["kylver.menu-dialog", "kylver.power"] {
-            if let Some(enabled) = ext_cfg
-                .extension_settings_json(ext_id)
-                .get("confirm_power_actions")
-                .and_then(serde_json::Value::as_bool)
-            {
-                return enabled;
-            }
-        }
-        self.latest_snapshot.config.launcher.confirm_power_actions
+        self.latest_snapshot.config.power_confirm_policy().enabled
     }
 
     fn confirm_countdown_secs(&self) -> u64 {
@@ -85,6 +75,7 @@ impl<T: HostTransport> HostRuntime<T> {
             "mode": "confirm",
             "session_action": action.as_str(),
             "countdown_secs": countdown_secs,
+            "default_focus": "cancel",
         });
         self.handle_action(ShellAction::OpenModal {
             modal_id: MENU_CONFIRM_MODAL_ID.to_owned(),

@@ -28,13 +28,16 @@ use kylver_shell_core::{
 use rune::{Cx, El, KeyEvent, Tx};
 
 pub use state::{
-    COPY_RETRY_BUTTON_KEY, ClipboardCopyState, ContextMenuOrigin, ContextMenuState,
-    FOOTER_POWER_ACTIONS, FooterPowerAction, HomeFocus, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY,
-    OMACAST_HEIGHT, OMACAST_WIDTH, PAGE_STEP, PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY,
-    RECENT_FOLDER_ID, RELOAD_THEME_ITEM_ID, SETTINGS_BUTTON_KEY, START_MENU_ID, START_MENU_SLICES,
-    SearchRow, SearchSection, StartMenuState, TreeRow, TreeRowKind, ViewMode, digit_to_pin_index,
-    monogram_for, panel_size, physical_digit_to_pin_index, pinned_tile_key, row_element_key,
-    session_power_action_for, tree_row_key,
+    BROWSE_APPS_EMPTY_KEY, COMPACT_WIDTH_THRESHOLD, COPY_RETRY_BUTTON_KEY, ClipboardCopyState,
+    ContextMenuOrigin, ContextMenuState, HomeFocus, LAUNCH_EDIT_BUTTON_KEY,
+    LAUNCH_REMOVE_RECENT_BUTTON_KEY, LAUNCH_RETRY_BUTTON_KEY, LIST_VIEWPORT_KEY, LOCK_BUTTON_KEY,
+    LaunchAttempt, LaunchRecoveryState, LaunchTarget, MENU_VIEWPORT_KEY, OMACAST_HEIGHT,
+    OMACAST_WIDTH, PAGE_STEP, PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY, RECENT_FOLDER_ID,
+    RELOAD_THEME_ITEM_ID, START_MENU_ID, START_MENU_SLICES, SearchRow, SearchSection,
+    StartMenuState, TreeRow, TreeRowKind, UNPIN_UNDO_BUTTON_KEY, UndoablePin, ViewMode,
+    digit_to_pin_index, effective_panel_width, is_compact_width, monogram_for, panel_size,
+    physical_digit_to_pin_index, pinned_tile_key, row_element_key, session_power_action_for,
+    tree_row_key,
 };
 pub use view::{component_view, view};
 
@@ -141,6 +144,7 @@ impl StartMenu {
         let mut component = RunePanelComponent::new(spec, self.state, view::view)?
             .with_interested_slices(START_MENU_SLICES)
             .with_on_snapshot_tx(|state, ctx, tx| state.apply_context_with_tx(ctx, Some(tx)))
+            .with_on_viewport(|state, size, _scale| state.set_viewport(size))
             .with_on_key(StartMenuState::handle_fallback_key)
             .with_on_command(StartMenuState::handle_command)
             .with_on_action_drain(StartMenuState::drain_actions)
@@ -212,6 +216,10 @@ impl ShellComponent for StartMenu {
 
     fn on_hide(&mut self) {
         self.state.on_hide();
+    }
+
+    fn on_context(&mut self, ctx: &SurfaceContext) {
+        let _ = self.state.apply_context(ctx);
     }
 
     fn on_key(

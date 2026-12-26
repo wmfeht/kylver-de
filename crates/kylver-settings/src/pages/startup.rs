@@ -7,8 +7,8 @@ use kylver_services::{AutostartEntry, AutostartSource, DesktopApp, NewAutostartS
 use rune::{El, TextEdit, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, RowSpec, action_button, badge_pill, body_font, card_surface, group_card,
-    icon_button, keyed_draft_text_field_submit, middle_truncate, mono_font, option_row,
+    BadgeTone, RowSpec, action_button, badge_pill, body_font, card_surface, danger_action_button,
+    group_card, icon_button, keyed_draft_text_field_submit, middle_truncate, mono_font, option_row,
     panel_border, readable_accent_ink, row_desc_font, row_title_font, section_heading,
     small_medium_font, switch_control, switch_row,
 };
@@ -64,14 +64,20 @@ const DRAFT_KEY_NAME: &str = "startup-name";
 const DRAFT_KEY_EXEC: &str = "startup-exec";
 const DRAFT_KEY_COMMENT: &str = "startup-comment";
 
+pub(crate) fn is_draft_key(key: &str) -> bool {
+    matches!(key, DRAFT_KEY_NAME | DRAFT_KEY_EXEC | DRAFT_KEY_COMMENT)
+}
+
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))
 }
 
 fn toolbar_toggle_label(state: &SettingsState) -> &'static str {
-    if state.startup_add_open {
+    if state.startup.add_open {
         "Close Form"
+    } else if state.has_startup_draft() {
+        "Resume Draft"
     } else {
         "+ Add Startup App"
     }
@@ -86,7 +92,7 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     if query.is_empty() || toolbar_matches(state, query) {
         return true;
     }
-    if state.startup_add_open && ADD_FORM_METAS.iter().any(|meta| meta.matches(query)) {
+    if state.startup.add_open && ADD_FORM_METAS.iter().any(|meta| meta.matches(query)) {
         return true;
     }
     state
@@ -117,7 +123,7 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     out.push(header_toolbar_row(state, look));
 
     let mut first_section = true;
-    if state.startup_add_open
+    if state.startup.add_open
         && let Some(add_card) = add_startup_app_card(state, look, menu_layer)
     {
         out.push(
@@ -170,10 +176,10 @@ pub fn apply_installed_app_to_draft(state: &mut SettingsState, app: &DesktopApp)
     let exec = app.exec.trim().to_owned();
     let comment = app.description().trim().to_owned();
 
-    state.startup_draft_name.clone_from(&name);
-    state.startup_draft_exec.clone_from(&exec);
-    state.startup_draft_comment.clone_from(&comment);
-    state.startup_draft_terminal = app.terminal;
+    state.startup.draft_name.clone_from(&name);
+    state.startup.draft_exec.clone_from(&exec);
+    state.startup.draft_comment.clone_from(&comment);
+    state.startup.draft_terminal = app.terminal;
 
     state
         .draft_edits
@@ -189,13 +195,13 @@ pub fn apply_installed_app_to_draft(state: &mut SettingsState, app: &DesktopApp)
 /// Reads the current inline creation form draft from `state` and submits a new user autostart
 /// entry via [`SettingsState::create_autostart`].
 pub fn submit_startup_add_form(state: &mut SettingsState) -> bool {
-    let name = draft_text(state, DRAFT_KEY_NAME, &state.startup_draft_name)
+    let name = draft_text(state, DRAFT_KEY_NAME, &state.startup.draft_name)
         .trim()
         .to_owned();
-    let exec = draft_text(state, DRAFT_KEY_EXEC, &state.startup_draft_exec)
+    let exec = draft_text(state, DRAFT_KEY_EXEC, &state.startup.draft_exec)
         .trim()
         .to_owned();
-    let comment = draft_text(state, DRAFT_KEY_COMMENT, &state.startup_draft_comment)
+    let comment = draft_text(state, DRAFT_KEY_COMMENT, &state.startup.draft_comment)
         .trim()
         .to_owned();
 
@@ -204,7 +210,7 @@ pub fn submit_startup_add_form(state: &mut SettingsState) -> bool {
         exec,
         comment,
         icon: String::new(),
-        terminal: state.startup_draft_terminal,
+        terminal: state.startup.draft_terminal,
     };
     state.create_autostart(&spec)
 }
@@ -230,16 +236,16 @@ fn header_toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
         look,
         "startup-add-toggle".to_owned(),
         toolbar_toggle_label(state),
-        Some(if state.startup_add_open {
+        Some(if state.startup.add_open {
             IconName::Close
         } else {
             IconName::Plus
         }),
-        !state.startup_add_open,
+        !state.startup.add_open,
         false,
         |s, _| {
-            if s.startup_add_open {
-                s.cancel_startup_add_form();
+            if s.startup.add_open {
+                s.hide_startup_add_form();
             } else {
                 s.open_startup_add_form();
             }
@@ -310,9 +316,9 @@ fn add_startup_app_card(
             "Run in terminal",
             "Set Terminal=true so the command launches inside your terminal emulator.",
         ),
-        state.startup_draft_terminal,
+        state.startup.draft_terminal,
         |s, on, _| {
-            s.startup_draft_terminal = on;
+            s.startup.draft_terminal = on;
         },
     )));
     rows.push(Some(startup_form_actions(state, look)));
@@ -373,10 +379,10 @@ fn startup_fields(state: &SettingsState, look: &KylverLook) -> [El; 3] {
 }
 
 fn startup_form_actions(state: &SettingsState, look: &KylverLook) -> El {
-    let has_name = !draft_text(state, DRAFT_KEY_NAME, &state.startup_draft_name)
+    let has_name = !draft_text(state, DRAFT_KEY_NAME, &state.startup.draft_name)
         .trim()
         .is_empty();
-    let has_exec = !draft_text(state, DRAFT_KEY_EXEC, &state.startup_draft_exec)
+    let has_exec = !draft_text(state, DRAFT_KEY_EXEC, &state.startup.draft_exec)
         .trim()
         .is_empty();
     let can_submit = has_name && has_exec;
@@ -384,7 +390,7 @@ fn startup_form_actions(state: &SettingsState, look: &KylverLook) -> El {
     let cancel_btn = action_button(
         look,
         "startup-add-cancel".to_owned(),
-        "Cancel",
+        "Discard",
         None,
         false,
         false,
@@ -422,7 +428,7 @@ fn autostart_entries_card(
     let c = &look.kit.c;
     let generic_match = toolbar_matches(state, query);
     let add_form_match =
-        state.startup_add_open && ADD_FORM_METAS.iter().any(|meta| meta.matches(query));
+        state.startup.add_open && ADD_FORM_METAS.iter().any(|meta| meta.matches(query));
     let matching: Vec<&AutostartEntry> = state
         .autostart_entries
         .iter()
@@ -463,22 +469,69 @@ fn autostart_entries_card(
 
     let rows: Vec<Option<El>> = matching
         .into_iter()
-        .map(|entry| Some(autostart_entry_row(look, entry)))
+        .map(|entry| Some(autostart_entry_row(state, look, entry)))
         .collect();
 
     group_card(look, rows)
 }
 
-fn autostart_entry_row(look: &KylverLook, entry: &AutostartEntry) -> El {
-    let kit = &look.kit;
-    let c = &kit.c;
+fn autostart_entry_row(state: &SettingsState, look: &KylverLook, entry: &AutostartEntry) -> El {
     let icon = resolve_startup_icon(entry);
     let icon_color = if entry.enabled {
-        c.icon_accent
+        look.kit.c.icon_accent
     } else {
-        c.text_muted
+        look.kit.c.text_muted
     };
+    let confirming_delete = entry.source == AutostartSource::User
+        && state.startup.remove_confirm_id.as_deref() == Some(entry.id.as_str());
 
+    let icon_tile = el()
+        .size(30.0, 30.0)
+        .center()
+        .radius(look.round(8.0))
+        .fill(look.fill.muted)
+        .border(1.0, panel_border(look))
+        .child(look.icon_el(icon, 16.0, icon_color))
+        .a11y_hidden();
+
+    let header = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(210.0)
+        .gap(12.0)
+        .items_center()
+        .child(icon_tile)
+        .child(entry_meta_col(look, entry));
+
+    let main_row = row()
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .gaps(8.0, 12.0)
+        .items_center()
+        .child(header)
+        .child(entry_actions(look, entry, confirming_delete));
+
+    if !confirming_delete {
+        return main_row
+            .key(format!("startup-entry-{}", entry.id))
+            .px(18.0)
+            .py(12.0);
+    }
+
+    col()
+        .key(format!("startup-entry-{}", entry.id))
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(main_row)
+        .child(delete_confirmation_bar(look, entry))
+}
+
+fn entry_meta_col(look: &KylverLook, entry: &AutostartEntry) -> El {
+    let c = &look.kit.c;
     let exec_display = middle_truncate(&entry.exec, 48);
 
     let mut meta_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
@@ -499,48 +552,70 @@ fn autostart_entry_row(look: &KylverLook, entry: &AutostartEntry) -> El {
         );
     }
 
-    meta_col = meta_col.child(
+    meta_col.child(
         text(exec_display)
             .key(format!("startup-entry-{}-exec", entry.id))
             .font(mono_font(look))
             .color(c.text_muted)
             .truncate(),
+    )
+}
+
+fn delete_confirmation_bar(look: &KylverLook, entry: &AutostartEntry) -> El {
+    let c = &look.kit.c;
+    let id_confirm = entry.id.clone();
+    let prompt = format!(
+        "Delete \u{201c}{}\u{201d}? Disabling only turns it off at login.",
+        entry.name
     );
 
-    let actions = entry_actions(look, entry);
-
-    let icon_tile = el()
-        .size(30.0, 30.0)
-        .center()
-        .radius(look.round(8.0))
-        .fill(look.fill.muted)
-        .border(1.0, panel_border(look))
-        .child(look.icon_el(icon, 16.0, icon_color))
-        .a11y_hidden();
-
-    let header = row()
-        .grow(1.0)
-        .shrink()
-        .min_w(210.0)
-        .gap(12.0)
-        .items_center()
-        .child(icon_tile)
-        .child(meta_col);
-
     row()
-        .key(format!("startup-entry-{}", entry.id))
+        .key(format!("startup-entry-{}-delete-confirm-bar", entry.id))
         .w_full()
         .min_w(0.0)
-        .px(18.0)
-        .py(12.0)
+        .px(12.0)
+        .py(8.0)
         .flex_wrap()
         .gaps(8.0, 12.0)
         .items_center()
-        .child(header)
-        .child(actions)
+        .radius(look.round(8.0))
+        .fill(c.danger.bg)
+        .border(1.0, c.danger.border)
+        .child(
+            text(prompt)
+                .font(row_desc_font(look))
+                .color(c.danger.fg)
+                .wrap()
+                .grow(1.0)
+                .shrink()
+                .min_w(180.0),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .flex_wrap()
+                .items_center()
+                .child(action_button(
+                    look,
+                    format!("startup-entry-{}-delete-cancel", entry.id),
+                    "Cancel",
+                    None,
+                    false,
+                    false,
+                    |s, _| s.cancel_startup_remove(),
+                ))
+                .child(danger_action_button(
+                    look,
+                    format!("startup-entry-{}-delete-confirm", entry.id),
+                    format!("Delete {}", entry.name),
+                    Some(IconName::Trash),
+                    false,
+                    move |s, _| s.confirm_startup_remove(&id_confirm),
+                )),
+        )
 }
 
-fn entry_actions(look: &KylverLook, entry: &AutostartEntry) -> El {
+fn entry_actions(look: &KylverLook, entry: &AutostartEntry, confirming_delete: bool) -> El {
     let id_toggle = entry.id.clone();
     let source_pill = render_source_pill(look, &entry.id, entry.source);
 
@@ -562,7 +637,7 @@ fn entry_actions(look: &KylverLook, entry: &AutostartEntry) -> El {
         .child(source_pill)
         .child(toggle);
 
-    if entry.source == AutostartSource::User {
+    if entry.source == AutostartSource::User && !confirming_delete {
         let id_delete = entry.id.clone();
         actions = actions.child(icon_button(
             look,
@@ -570,7 +645,7 @@ fn entry_actions(look: &KylverLook, entry: &AutostartEntry) -> El {
             format!("Delete {}", entry.name),
             IconName::Trash,
             false,
-            move |s, _| s.remove_autostart(&id_delete),
+            move |s, _| s.arm_startup_remove(&id_delete),
         ));
     }
 
@@ -607,197 +682,4 @@ fn render_source_pill(look: &KylverLook, entry_id: &str, source: AutostartSource
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    use kylver_protocol::shm_ring::PanelGlassSpec;
-    use kylver_services::{AppBadge, AutostartSource, DesktopApp};
-    use kylver_shell_core::CpuPanelRuntime;
-    use rune::FontSmoothing;
-
-    use super::*;
-    use crate::host::{InMemorySettingsHost, KylverSettingsHost};
-    use crate::state::{SettingsPage, SettingsState};
-    use crate::{APP_ID, SETTINGS_HEIGHT, SETTINGS_WIDTH, view};
-
-    #[test]
-    fn source_labels_and_user_system_overridden_mutations() {
-        assert_eq!(source_pill_label(AutostartSource::User), "User");
-        assert_eq!(source_pill_label(AutostartSource::System), "System");
-        assert_eq!(
-            source_pill_label(AutostartSource::SystemOverridden),
-            "Overridden"
-        );
-
-        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
-        let mut state = SettingsState::new(host, SettingsPage::Startup);
-        assert_initial_sources(&state);
-        check_system_override(&mut state);
-        check_user_app_lifecycle(&mut state);
-    }
-
-    fn assert_initial_sources(state: &SettingsState) {
-        // Fixture has System (`polkit-agent`), SystemOverridden (`nm-applet`), and User (`syncthing`).
-        assert_eq!(state.autostart_entries.len(), 3);
-        assert!(
-            state
-                .autostart_entries
-                .iter()
-                .any(|e| e.source == AutostartSource::System)
-        );
-        assert!(
-            state
-                .autostart_entries
-                .iter()
-                .any(|e| e.source == AutostartSource::SystemOverridden)
-        );
-        assert!(
-            state
-                .autostart_entries
-                .iter()
-                .any(|e| e.source == AutostartSource::User)
-        );
-    }
-
-    fn check_system_override(state: &mut SettingsState) {
-        // Disable System entry -> transitions to SystemOverridden (`enabled == false`).
-        state.set_autostart_enabled("polkit-agent", false);
-        let polkit = state
-            .autostart_entries
-            .iter()
-            .find(|e| e.id == "polkit-agent")
-            .expect("polkit-agent");
-        assert!(!polkit.enabled);
-        assert_eq!(polkit.source, AutostartSource::SystemOverridden);
-
-        // Re-enable transitions back to System (`enabled == true`).
-        state.set_autostart_enabled("polkit-agent", true);
-        let polkit = state
-            .autostart_entries
-            .iter()
-            .find(|e| e.id == "polkit-agent")
-            .expect("polkit-agent");
-        assert!(polkit.enabled);
-        assert_eq!(polkit.source, AutostartSource::System);
-    }
-
-    fn check_user_app_lifecycle(state: &mut SettingsState) {
-        // Open inline add form, apply an installed desktop app, and submit.
-        state.open_startup_add_form();
-        assert!(state.startup_add_open);
-        let sample_app = DesktopApp {
-            id: "apps.foot".to_owned(),
-            desktop_id: "foot".to_owned(),
-            name: "Foot Terminal".to_owned(),
-            generic_name: "Wayland terminal emulator".to_owned(),
-            comment: "Fast Wayland terminal".to_owned(),
-            exec: "foot".to_owned(),
-            raw_exec: "foot".to_owned(),
-            icon_name: "foot".to_owned(),
-            icon_path: None,
-            keywords: Vec::new(),
-            categories: Vec::new(),
-            terminal: false,
-            startup_wm_class: None,
-            badge: AppBadge::None,
-            desktop_file: PathBuf::from("/usr/share/applications/foot.desktop"),
-        };
-        apply_installed_app_to_draft(state, &sample_app);
-        assert_eq!(
-            state
-                .draft_edits
-                .get(DRAFT_KEY_NAME)
-                .map(|e| e.text.as_str()),
-            Some("Foot Terminal")
-        );
-        assert!(submit_startup_add_form(state));
-        assert!(!state.startup_add_open);
-        let created = state
-            .autostart_entries
-            .iter()
-            .find(|e| e.name == "Foot Terminal")
-            .cloned()
-            .expect("Foot Terminal created");
-        assert_eq!(created.source, AutostartSource::User);
-
-        // Delete User entry succeeds.
-        state.remove_autostart(&created.id);
-        assert!(!state.autostart_entries.iter().any(|e| e.id == created.id));
-    }
-
-    #[test]
-    fn search_filtering_and_empty_state_render_cleanly() {
-        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
-        let mut state = SettingsState::new(host, SettingsPage::Startup);
-
-        for word in SEARCH_KEYWORDS.split_whitespace() {
-            assert!(
-                matches_search(&state, word),
-                "Startup Apps must match keyword `{word}`"
-            );
-            state.search_query.replace_text(word.to_owned());
-            let mut menu_layer = Vec::new();
-            assert!(
-                !build(&state, &mut menu_layer).is_empty(),
-                "Startup Apps build() must render for keyword `{word}`"
-            );
-        }
-
-        // Dynamic entry name and exec match.
-        assert!(matches_search(&state, "syncthing"));
-        assert!(matches_search(&state, "nm-applet"));
-        assert!(!matches_search(&state, "zzzz-missing-app-999"));
-
-        // Empty autostart list renders clean empty state without panicking.
-        state.search_query.clear();
-        state.autostart_entries.clear();
-        let mut menu_layer = Vec::new();
-        let els = build(&state, &mut menu_layer);
-        assert!(els.len() >= 3);
-    }
-
-    #[test]
-    fn headless_cpu_panel_runtime_renders_startup_page_closed_open_and_empty() {
-        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
-        let state = SettingsState::new(host, SettingsPage::Startup);
-
-        let mut rt =
-            CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
-                .expect("create CpuPanelRuntime for Startup");
-        assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
-
-        // 1. Default populated list.
-        let commit = rt
-            .step_frame(0.0, PanelGlassSpec::default())
-            .expect("step initial Startup frame")
-            .expect("Startup frame commit");
-        assert!(commit.instance_count > 10);
-        rt.on_frame_done(commit.slot_idx, commit.frame_seq);
-
-        // 2. Expanded inline add form.
-        let _ = rt.update_state(|s, _| {
-            s.open_startup_add_form();
-            true
-        });
-        let open_commit = rt
-            .step_frame(0.016, PanelGlassSpec::default())
-            .expect("step Startup frame with add form")
-            .expect("Startup add form commit");
-        assert!(open_commit.instance_count > commit.instance_count);
-        rt.on_frame_done(open_commit.slot_idx, open_commit.frame_seq);
-
-        // 3. Empty state renders cleanly.
-        let _ = rt.update_state(|s, _| {
-            s.cancel_startup_add_form();
-            s.autostart_entries.clear();
-            true
-        });
-        let empty_commit = rt
-            .step_frame(0.016, PanelGlassSpec::default())
-            .expect("step Startup empty-state frame")
-            .expect("Startup empty-state commit");
-        assert!(empty_commit.instance_count > 10);
-        rt.on_frame_done(empty_commit.slot_idx, empty_commit.frame_seq);
-    }
-}
+mod tests;

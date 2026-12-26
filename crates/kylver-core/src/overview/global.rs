@@ -48,9 +48,15 @@ fn solve_square_window_pose(
     (Rect::new(vis_x, vis_y, vis_w, vis_h), pose)
 }
 
+fn usable_vertical_viewport(out_h: f32, top_inset: f32) -> (f32, f32) {
+    let avail_top = top_inset + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
+    let avail_h = (out_h - OVERVIEW_BOTTOM_MARGIN - avail_top).max(1.0);
+    (avail_top, avail_h)
+}
+
 fn compute_grid_cell_metrics(
     input: &GlobalOverviewLayoutInput<'_>,
-    out_w: f32,
+    (out_w, max_cell_h): (f32, f32),
     card_gap: f32,
 ) -> (f32, f32, usize, f32) {
     let raw_avail_w = (out_w - 2.0 * OVERVIEW_SIDE_MARGIN).max(1.0);
@@ -61,16 +67,19 @@ fn compute_grid_cell_metrics(
     };
     let container_x = (out_w - avail_w) * 0.5;
 
+    let max_cell = MAX_OVERVIEW_CELL_SIZE.min(max_cell_h.max(1.0));
     let target_cell_pref = input.cell_size;
     let target_cell = if target_cell_pref.is_finite() {
-        target_cell_pref.clamp(MIN_OVERVIEW_CELL_SIZE, MAX_OVERVIEW_CELL_SIZE)
+        target_cell_pref
+            .clamp(MIN_OVERVIEW_CELL_SIZE, MAX_OVERVIEW_CELL_SIZE)
+            .min(max_cell)
     } else {
-        DEFAULT_OVERVIEW_CELL_SIZE
+        DEFAULT_OVERVIEW_CELL_SIZE.min(max_cell)
     };
     let gap = sanitize_non_neg(card_gap, DEFAULT_OVERVIEW_CARD_GAP);
     let cols = ((avail_w + gap) / (target_cell + gap)).floor().max(1.0) as usize;
-    let cell_size = ((avail_w - (cols.saturating_sub(1) as f32) * gap) / (cols as f32))
-        .clamp(1.0, MAX_OVERVIEW_CELL_SIZE);
+    let cell_size =
+        ((avail_w - (cols.saturating_sub(1) as f32) * gap) / (cols as f32)).clamp(1.0, max_cell);
 
     (avail_w, container_x, cols, cell_size)
 }
@@ -84,11 +93,33 @@ fn output_suffix(count: usize, name: Option<&str>) -> Option<&str> {
 
 fn origin_badge_for_window(win: &GlobalOverviewWindow, output_count: usize) -> String {
     if win.stashed {
-        "STASH".to_owned()
-    } else if let Some(name) = output_suffix(output_count, win.output_name.as_deref()) {
+        let show_output = output_count > 1 || win.stash_origin_output_missing;
+        let out = show_output
+            .then_some(win.output_name.as_deref())
+            .flatten()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        return match out {
+            Some(name) => format!("From {name} · WS {}", win.workspace),
+            None => format!("From WS {}", win.workspace),
+        };
+    }
+    if let Some(name) = output_suffix(output_count, win.output_name.as_deref()) {
         format!("WS {} · {name}", win.workspace)
     } else {
         format!("WS {}", win.workspace)
+    }
+}
+
+fn workspace_section_badge(is_origin: bool, is_preview: bool, has_preview: bool) -> Option<String> {
+    if is_preview {
+        Some("PREVIEW".to_owned())
+    } else if is_origin && has_preview {
+        Some("ORIGIN".to_owned())
+    } else if is_origin {
+        Some("ACTIVE".to_owned())
+    } else {
+        None
     }
 }
 
@@ -130,6 +161,7 @@ struct SectionSpan {
     first_row_mid_y: f32,
     last_row_mid_y: f32,
     is_origin_workspace: bool,
+    is_preview_workspace: bool,
 }
 
 struct Grid<'a> {
@@ -167,7 +199,7 @@ pub fn compute_global_overview_layout(
 ) -> GlobalOverviewLayout {
     let grid = Grid::new(input);
     let query = input.filter_query.trim();
-    if query.is_empty() {
+    if query.is_empty() && !input.stash_only {
         grid.sections()
     } else {
         grid.filtered(query)
@@ -186,8 +218,10 @@ impl<'a> Grid<'a> {
         let label_gap = sanitize_non_neg(input.label_gap, DEFAULT_OVERVIEW_LABEL_GAP);
         let row_block_h = label_gap + label_height;
 
+        let (_, avail_h) = usable_vertical_viewport(out_h, top_inset_f);
+        let max_cell_h = (avail_h - row_block_h).max(1.0);
         let (avail_w, container_x, cols, cell_size) =
-            compute_grid_cell_metrics(input, out_w, card_gap);
+            compute_grid_cell_metrics(input, (out_w, max_cell_h), card_gap);
         let total_row_h = cell_size + row_block_h;
         Self {
             input,
@@ -252,9 +286,12 @@ impl<'a> Grid<'a> {
         self.layout.filtered_items.push(item);
     }
 
-    fn header(&mut self, sec: &GlobalOverviewSectionInput, cursor_y: f32) -> bool {
+    fn header(&mut self, sec: &GlobalOverviewSectionInput, cursor_y: f32) -> (bool, bool) {
         let input = self.input;
-        let (label, badge, is_origin_workspace) = match &sec.kind {
+        let active_preview = input
+            .preview_workspace
+            .filter(|&pw| pw != input.origin_workspace);
+        let (label, badge, is_origin_workspace, is_preview_workspace) = match &sec.kind {
             OverviewSectionKind::Workspace {
                 workspace,
                 output_name,
@@ -266,14 +303,12 @@ impl<'a> Grid<'a> {
                     } else {
                         format!("WORKSPACE {workspace}")
                     };
-                let bdg = if *is_active {
-                    Some("ACTIVE".to_owned())
-                } else {
-                    None
-                };
-                (lbl, bdg, *is_active || *workspace == input.origin_workspace)
+                let is_origin = *is_active || *workspace == input.origin_workspace;
+                let is_preview = active_preview == Some(*workspace);
+                let bdg = workspace_section_badge(is_origin, is_preview, active_preview.is_some());
+                (lbl, bdg, is_origin, is_preview)
             }
-            OverviewSectionKind::Stash => ("STASH".to_owned(), None, false),
+            OverviewSectionKind::Stash => ("STASH".to_owned(), None, false, false),
         };
 
         let is_empty = sec.windows.is_empty();
@@ -288,8 +323,9 @@ impl<'a> Grid<'a> {
                 SECTION_HEADER_HEIGHT,
             ),
             is_empty_placeholder: is_empty,
+            is_preview: is_preview_workspace,
         });
-        is_origin_workspace
+        (is_origin_workspace, is_preview_workspace)
     }
 
     fn rows(
@@ -319,7 +355,7 @@ impl<'a> Grid<'a> {
                 col: col_in_row,
                 index: self.layout.cards.len(),
             };
-            let badge = (self.input.output_count > 1)
+            let badge = (self.input.output_count > 1 || win.stashed)
                 .then(|| origin_badge_for_window(win, self.input.output_count));
             self.add_card(slot, CardSource::Window(win, badge));
         }
@@ -341,7 +377,7 @@ impl<'a> Grid<'a> {
         let mut cursor_y = 0.0_f32;
         for (section_idx, sec) in input.sections.iter().enumerate() {
             let section_top = cursor_y;
-            let is_origin_workspace = self.header(sec, cursor_y);
+            let (is_origin_workspace, is_preview_workspace) = self.header(sec, cursor_y);
             cursor_y += SECTION_HEADER_HEIGHT + SECTION_HEADER_GAP;
             let (first_row_mid_y, last_row_mid_y, bottom) = self.rows(section_idx, sec, cursor_y);
             cursor_y = bottom;
@@ -351,6 +387,7 @@ impl<'a> Grid<'a> {
                 first_row_mid_y,
                 last_row_mid_y,
                 is_origin_workspace,
+                is_preview_workspace,
             });
 
             if section_idx + 1 < input.sections.len() {
@@ -366,8 +403,7 @@ impl<'a> Grid<'a> {
             return;
         }
         let input = self.input;
-        let avail_top = self.top_inset + OVERVIEW_TOP_MARGIN;
-        let avail_h = (self.out_h - OVERVIEW_BOTTOM_MARGIN - avail_top).max(1.0);
+        let (avail_top, avail_h) = usable_vertical_viewport(self.out_h, self.top_inset);
         let viewport_mid_y = avail_top + avail_h * 0.5;
         // Compute symmetric vertical centering overscroll bounds `[min_camera_y, max_camera_y]`.
         let first = &spans[0];
@@ -409,6 +445,7 @@ impl<'a> Grid<'a> {
         let selected_card_idx = cards.iter().rposition(|card| card.selected);
         let focus_sec_idx = selected_card_idx
             .map(|idx| cards[idx].section_idx)
+            .or_else(|| spans.iter().position(|s| s.is_preview_workspace))
             .or_else(|| spans.iter().position(|s| s.is_origin_workspace))
             .unwrap_or(0);
         let span = &spans[focus_sec_idx];
@@ -429,16 +466,29 @@ impl<'a> Grid<'a> {
         let input = self.input;
         let cell_size = self.layout.cell_size;
         let card_gap = self.card_gap;
+        let (stash_sections, rank_sections, max_ghosts) = if input.stash_only {
+            let only_stash: Vec<GlobalOverviewSectionInput> = input
+                .sections
+                .iter()
+                .filter(|s| s.kind == OverviewSectionKind::Stash)
+                .cloned()
+                .collect();
+            (Some(only_stash), None, 0)
+        } else {
+            (None, Some(input.sections.as_slice()), input.max_ghost_cards)
+        };
+        let target_sections = stash_sections
+            .as_deref()
+            .unwrap_or_else(|| rank_sections.unwrap_or(&[]));
         let ranked = rank_global_overview_items(
-            &input.sections,
+            target_sections,
             input.app_catalog,
             trimmed_query,
-            input.max_ghost_cards,
+            max_ghosts,
         );
-        let win_lookup = window_lookup(&input.sections);
+        let win_lookup = window_lookup(target_sections);
 
-        let avail_top = self.top_inset + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
-        let avail_h = (self.out_h - OVERVIEW_BOTTOM_MARGIN - avail_top).max(1.0);
+        let (avail_top, avail_h) = usable_vertical_viewport(self.out_h, self.top_inset);
         let row_top = avail_top + ((avail_h - self.total_row_h) * 0.5).max(0.0);
         self.layout.cards.reserve(ranked.len());
         self.layout.filtered_items.reserve(ranked.len());

@@ -65,6 +65,21 @@ impl MountedPanel {
     }
 }
 
+pub(super) fn sync_panel_keyboard_mode(panel: &mut MountedPanel, visible: bool) {
+    let kb_mode = if visible {
+        guard_panel_call(&panel.panel_id, "keyboard_mode", || {
+            panel.driver.keyboard_mode()
+        })
+        .unwrap_or(KeyboardMode::None)
+    } else {
+        KeyboardMode::None
+    };
+    if panel.last_keyboard_mode != Some(kb_mode) {
+        panel.wayland.set_keyboard_interactivity(kb_mode);
+        panel.last_keyboard_mode = Some(kb_mode);
+    }
+}
+
 pub(super) fn sync_panel_input_region(panel: &mut MountedPanel) {
     let Some(raw) = guard_panel_call(&panel.panel_id, "input_region", || {
         panel.driver.input_region()
@@ -135,6 +150,7 @@ impl<T: HostTransport> HostRuntime<T> {
             panel.last_blur_rect = None;
             panel.wayland.set_visible(false);
             panel.last_visible = Some(false);
+            panel.awaiting_first_commit = false;
             panel.wayland.set_keyboard_interactivity(KeyboardMode::None);
             panel.last_keyboard_mode = Some(KeyboardMode::None);
         }
@@ -193,6 +209,7 @@ impl<T: HostTransport> HostRuntime<T> {
             last_exclusive_zone: None,
             last_keyboard_mode: None,
             last_visible: None,
+            awaiting_first_commit: false,
             protected: false,
             a11y: None,
             last_input_region: None,

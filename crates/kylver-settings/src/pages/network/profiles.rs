@@ -550,6 +550,7 @@ mod tests {
             ipv4_address: Some("10.200.0.2".to_owned()),
             gateway: None,
             speed_mbps: None,
+            carrier: None,
         }];
         assert_eq!(
             resolve_vpn_active_ip(&wg_vpn, &devices).as_deref(),
@@ -568,6 +569,7 @@ mod tests {
                 ipv4_address: Some("10.9.0.5".to_owned()),
                 gateway: None,
                 speed_mbps: None,
+                carrier: None,
             },
             NetworkDeviceInfo {
                 object_path: "/dev/wg0".to_owned(),
@@ -578,6 +580,7 @@ mod tests {
                 ipv4_address: Some("10.200.0.2".to_owned()),
                 gateway: None,
                 speed_mbps: None,
+                carrier: None,
             },
             NetworkDeviceInfo {
                 object_path: "/dev/corp".to_owned(),
@@ -588,6 +591,7 @@ mod tests {
                 ipv4_address: Some("10.201.0.9".to_owned()),
                 gateway: None,
                 speed_mbps: None,
+                carrier: None,
             },
         ]
     }

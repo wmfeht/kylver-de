@@ -406,7 +406,10 @@ pub(crate) fn floating_commit_insets(
     state: &KylverState,
     win: &WindowState,
 ) -> kylver_ssd::SsdInsets {
-    insets_with_configured_activation(state, win, Some(DecorationStyle::FloatingTitlebar))
+    let style = state
+        .core
+        .floating_decoration_style_for_key(win.workspace_key());
+    insets_with_configured_activation(state, win, Some(style))
 }
 
 // Overview focus and move highlights can change without sending an activation configure.
@@ -427,21 +430,16 @@ fn insets_with_configured_activation(
     insets_for_resolved_style(state, style, ssd_state)
 }
 
-/// Returns the [`kylver_ssd::SsdInsets`] that `window_id` will receive as a floating window
-/// (`DecorationStyle::FloatingTitlebar` negotiated against its CSD/fullscreen state), used to
-/// expand client-requested floating dimensions so SSD chrome never crops client content.
+/// Returns the [`kylver_ssd::SsdInsets`] that `window_id` will receive as a floating window on
+/// its current workspace layout (titlebar only on the floating layout, border on tiling layouts).
 #[must_use]
 pub fn floating_window_ssd_insets(
     state: &KylverState,
     window_id: WindowId,
     policy: SsdNegotiationPolicy,
 ) -> kylver_ssd::SsdInsets {
-    target_insets(
-        state,
-        window_id,
-        policy,
-        Some(DecorationStyle::FloatingTitlebar),
-    )
+    let requested = floating_style_for_window(state, window_id);
+    target_insets(state, window_id, policy, requested)
 }
 
 pub(crate) fn ssd_insets_for_managed(
@@ -475,8 +473,8 @@ fn target_insets(
 }
 
 /// Returns the [`kylver_ssd::SsdInsets`] that `window_id` will receive during an interactive
-/// resize grab (`SsdWindowState::Grabbed`), selecting `DecorationStyle::FloatingTitlebar` when
-/// `as_floating` is `true` and preserving `desired_pose.decorations` otherwise.
+/// resize grab (`SsdWindowState::Grabbed`), matching the workspace layout's floating decoration
+/// style when `as_floating` is `true` and preserving `desired_pose.decorations` otherwise.
 #[must_use]
 pub fn resize_window_content_insets(
     state: &KylverState,
@@ -484,11 +482,24 @@ pub fn resize_window_content_insets(
     as_floating: bool,
     policy: SsdNegotiationPolicy,
 ) -> kylver_ssd::SsdInsets {
-    let requested = as_floating.then_some(DecorationStyle::FloatingTitlebar);
+    let requested = if as_floating {
+        floating_style_for_window(state, window_id)
+    } else {
+        None
+    };
     let Some(style) = target_style(state, window_id, policy, requested) else {
         return kylver_ssd::SsdInsets::ZERO;
     };
     insets_for_resolved_style(state, style, SsdWindowState::Grabbed)
+}
+
+fn floating_style_for_window(state: &KylverState, window_id: WindowId) -> Option<DecorationStyle> {
+    let win = state.core.window(window_id)?;
+    Some(
+        state
+            .core
+            .floating_decoration_style_for_key(win.workspace_key()),
+    )
 }
 
 fn target_style(
@@ -618,34 +629,48 @@ pub fn route_ssd_button_press(
     )
 }
 
-/// Routes a pointer button press at logical `(point_x, point_y)` against SSD chrome using an
-/// explicit [`SsdNegotiationPolicy`].
-#[must_use]
-pub fn route_ssd_button_press_with_policy(
+fn modal_redirect_outcome(
     state: &KylverState,
-    point_x: f32,
-    point_y: f32,
-    is_left_button: bool,
+    window_id: WindowId,
+    zone: SsdHitZone,
+) -> Option<SsdPointerOutcome> {
+    let modal_id = state.topmost_modal_descendant(window_id)?;
+    if !state.should_restore_stashed_modal(window_id, modal_id) {
+        return Some(focus_outcome(modal_id, zone));
+    }
+    let target_workspace = state
+        .core
+        .window(modal_id)
+        .map_or_else(|| state.core.active_workspace(), |w| w.workspace);
+    Some(SsdPointerOutcome::HandledAction {
+        window_id: modal_id,
+        zone,
+        action: Some(Action::UnstashWindow {
+            id: modal_id,
+            target_workspace,
+        }),
+        start_move: false,
+        start_resize: None,
+        close_window: false,
+    })
+}
+
+struct SsdButtonHit {
+    window_id: WindowId,
+    zone: SsdHitZone,
+    pointer: (f32, f32),
+}
+
+fn left_button_ssd_outcome(
+    state: &KylverState,
+    hit: SsdButtonHit,
     policy: SsdNegotiationPolicy,
 ) -> SsdPointerOutcome {
-    let Some((window_id, zone)) = hit_test_windows_ssd_with_policy(state, point_x, point_y, policy)
-    else {
-        return SsdPointerOutcome::Miss;
-    };
-
-    if zone == SsdHitZone::ClientArea {
-        return SsdPointerOutcome::ClientArea { window_id };
-    }
-
-    if let Some(modal_id) = state.topmost_modal_descendant(window_id) {
-        return focus_outcome(modal_id, zone);
-    }
-
-    if !is_left_button {
-        return focus_outcome(window_id, zone);
-    }
-
-    let pointer = (point_x, point_y);
+    let SsdButtonHit {
+        window_id,
+        zone,
+        pointer,
+    } = hit;
     let action = match zone {
         SsdHitZone::ClientArea => return SsdPointerOutcome::ClientArea { window_id },
         SsdHitZone::ButtonClose => return button_outcome(window_id, zone, None),
@@ -689,6 +714,37 @@ pub fn route_ssd_button_press_with_policy(
         },
         close_window: false,
     }
+}
+
+/// Routes a pointer button press at logical `(point_x, point_y)` against SSD chrome using an
+/// explicit [`SsdNegotiationPolicy`].
+#[must_use]
+pub fn route_ssd_button_press_with_policy(
+    state: &KylverState,
+    point_x: f32,
+    point_y: f32,
+    is_left_button: bool,
+    policy: SsdNegotiationPolicy,
+) -> SsdPointerOutcome {
+    let Some((window_id, zone)) = hit_test_windows_ssd_with_policy(state, point_x, point_y, policy)
+    else {
+        return SsdPointerOutcome::Miss;
+    };
+    if zone == SsdHitZone::ClientArea {
+        return SsdPointerOutcome::ClientArea { window_id };
+    }
+    if let Some(outcome) = modal_redirect_outcome(state, window_id, zone) {
+        return outcome;
+    }
+    if !is_left_button {
+        return focus_outcome(window_id, zone);
+    }
+    let hit = SsdButtonHit {
+        window_id,
+        zone,
+        pointer: (point_x, point_y),
+    };
+    left_button_ssd_outcome(state, hit, policy)
 }
 
 fn focus_outcome(window_id: WindowId, zone: SsdHitZone) -> SsdPointerOutcome {
@@ -1181,6 +1237,16 @@ mod tests {
         (display, state)
     }
 
+    fn enable_floating_layout(state: &mut KylverState) {
+        state.dispatch(Action::SetAvailableLayouts {
+            layouts: vec![
+                kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+                kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+            ],
+            default_layout: kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+        });
+    }
+
     fn add_floating_window(state: &mut KylverState, rect: Rect) -> WindowId {
         let id = state.core.allocate_window_id();
         state.dispatch(Action::WindowAdded { id });
@@ -1330,6 +1396,7 @@ mod tests {
     #[test]
     fn floating_titlebar_hit_zones_route_drag_buttons_resize_and_client_pass_through() {
         let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        enable_floating_layout(&mut state);
         let rect = Rect::new(100.0, 80.0, 480.0, 320.0);
         let win_id = add_floating_window(&mut state, rect);
 
@@ -1393,6 +1460,7 @@ mod tests {
     #[test]
     fn front_to_back_overlap_prefers_higher_z_index_window() {
         let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        enable_floating_layout(&mut state);
 
         // Lower floating window at (100, 100) 400x300.
         let back_id = add_floating_window(&mut state, Rect::new(100.0, 100.0, 400.0, 300.0));
@@ -1427,6 +1495,7 @@ mod tests {
     #[test]
     fn hover_state_maps_all_zones_to_semantic_cursor_icons() {
         let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        enable_floating_layout(&mut state);
         let rect = Rect::new(100.0, 80.0, 480.0, 320.0);
         let win_id = add_floating_window(&mut state, rect);
         let tokens = state.theme_store.snapshot().tokens.clone();
@@ -1594,6 +1663,7 @@ mod tests {
 
         // Fullscreen always resolves to DecorationStyle::None across all policies.
         let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        enable_floating_layout(&mut state);
         let win_id = add_floating_window(&mut state, Rect::new(100.0, 80.0, 480.0, 320.0));
         for policy in [prefer_ssd, force_ssd, allow_csd] {
             let spec = build_ssd_window_spec_with_policy(&state, win_id, None, policy)
@@ -1621,6 +1691,7 @@ mod tests {
     #[test]
     fn overview_mode_bypasses_ssd_hit_testing_and_button_routing_on_floating_windows() {
         let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        enable_floating_layout(&mut state);
 
         let win_id = add_floating_window(&mut state, Rect::new(120.0, 80.0, 500.0, 360.0));
         let floating_rect = state.visual_pose(win_id).expect("floating pose").rect;
@@ -1656,38 +1727,46 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ssd_maximize_button_toggles_maximize_and_suppresses_border_resize_handles() {
-        let (_display, mut state) = create_test_state(Size::new(1280, 720));
-        let original = Rect::new(160.0, 90.0, 640.0, 420.0);
-        let win_id = add_floating_window(&mut state, original);
-
-        let tokens = state.theme_store.snapshot().tokens.clone();
-        let metrics = SsdMetrics::from_tokens(&tokens);
-        let layout = compute_titlebar_layout(original.width, SsdWindowState::Focused, &metrics);
-        let max_btn = layout.maximize_button.expect("maximize button must fit");
-
-        // Clicking maximize on an unmaximized window emits `SetMaximized { maximized: true }`.
-        let first_click = route_ssd_button_press(
-            &state,
-            original.x + max_btn.x + max_btn.width * 0.5,
-            original.y + max_btn.y + max_btn.height * 0.5,
+    fn assert_maximize_button_click(
+        state: &KylverState,
+        metrics: &SsdMetrics,
+        (win_id, rect): (WindowId, Rect),
+        maximized: bool,
+    ) {
+        let layout = compute_titlebar_layout(rect.width, SsdWindowState::Focused, metrics);
+        let btn = layout.maximize_button.expect("maximize button must fit");
+        let outcome = route_ssd_button_press(
+            state,
+            rect.x + btn.x + btn.width * 0.5,
+            rect.y + btn.y + btn.height * 0.5,
             true,
         );
         assert_eq!(
-            first_click,
+            outcome,
             SsdPointerOutcome::HandledAction {
                 window_id: win_id,
                 zone: SsdHitZone::ButtonMaximize,
                 action: Some(Action::SetMaximized {
                     id: win_id,
-                    maximized: true,
+                    maximized,
                 }),
                 start_move: false,
                 start_resize: None,
                 close_window: false,
             }
         );
+    }
+
+    #[test]
+    fn ssd_maximize_button_toggles_maximize_and_suppresses_border_resize_handles() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        enable_floating_layout(&mut state);
+        let original = Rect::new(160.0, 90.0, 640.0, 420.0);
+        let win_id = add_floating_window(&mut state, original);
+
+        let tokens = state.theme_store.snapshot().tokens.clone();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        assert_maximize_button_click(&state, &metrics, (win_id, original), true);
 
         state.dispatch(Action::SetMaximized {
             id: win_id,
@@ -1709,31 +1788,7 @@ mod tests {
             ),
             Some((win_id, SsdHitZone::ClientArea))
         );
-
-        // Clicking maximize again on the maximized titlebar emits `SetMaximized { maximized: false }`.
-        let max_layout = compute_titlebar_layout(max_rect.width, SsdWindowState::Focused, &metrics);
-        let restore_btn = max_layout
-            .maximize_button
-            .expect("restore button must fit on maximized titlebar");
-        assert_eq!(
-            route_ssd_button_press(
-                &state,
-                max_rect.x + restore_btn.x + restore_btn.width * 0.5,
-                max_rect.y + restore_btn.y + restore_btn.height * 0.5,
-                true,
-            ),
-            SsdPointerOutcome::HandledAction {
-                window_id: win_id,
-                zone: SsdHitZone::ButtonMaximize,
-                action: Some(Action::SetMaximized {
-                    id: win_id,
-                    maximized: false,
-                }),
-                start_move: false,
-                start_resize: None,
-                close_window: false,
-            }
-        );
+        assert_maximize_button_click(&state, &metrics, (win_id, max_rect), false);
     }
 
     fn reset_spec_build_count() {
@@ -1902,6 +1957,7 @@ mod tests {
     #[test]
     fn fast_path_falls_back_on_titlebar_buttons_resize_margins_and_recovers_on_reentry() {
         let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        enable_floating_layout(&mut state);
         let rect = Rect::new(100.0, 80.0, 480.0, 320.0);
         let win_id = add_floating_window(&mut state, rect);
         let policy = SsdNegotiationPolicy::default();
@@ -2010,49 +2066,29 @@ mod tests {
             (Some(tiled_id), Some(SsdHitZone::ClientArea))
         );
 
-        // 2. Move onto overlapping floating window's titlebar (still inside `tiled_id`'s
-        //    `content_rect`!): fast path MUST yield to `float_id`!
-        let tokens = state.theme_store.snapshot().tokens.clone();
-        let metrics = SsdMetrics::from_tokens(&tokens);
-        let float_layout =
-            compute_titlebar_layout(float_rect.width, SsdWindowState::Normal, &metrics);
-        let float_title_x = float_rect.x + float_layout.title_rect.x + 12.0;
-        let float_title_y =
-            float_rect.y + float_layout.bar_rect.y + float_layout.bar_rect.height * 0.5;
-        let (changed, path) =
-            hover.update_from_pointer_traced(&state, (float_title_x, float_title_y), policy);
+        // 2. Move onto overlapping floating window's top border resize edge (still inside
+        //    `tiled_id`'s `content_rect`!): fast path MUST yield to `float_id`!
+        let (changed, path) = hover.update_from_pointer_traced(
+            &state,
+            (float_rect.x + float_rect.width * 0.5, float_rect.y + 1.0),
+            policy,
+        );
         assert!(changed);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
         assert_hover(
             &hover,
             float_id,
-            SsdHitZone::TitlebarDrag,
-            SsdCursorIcon::Grab,
+            SsdHitZone::BorderResize(ResizeEdge::Top),
+            SsdCursorIcon::ResizeN,
         );
 
-        // 3. Move onto overlapping floating window's close button -> `float_id` ButtonClose.
-        let close_btn = float_layout.close_button.expect("close button");
+        // 3. Move onto overlapping floating window's upper interior (no titlebar on tiling
+        //    layout) -> `float_id` ClientArea.
         let (changed, path) = hover.update_from_pointer_traced(
             &state,
-            (
-                float_rect.x + close_btn.x + close_btn.width * 0.5,
-                float_rect.y + close_btn.y + close_btn.height * 0.5,
-            ),
+            (float_rect.x + float_rect.width * 0.5, float_rect.y + 14.0),
             policy,
         );
-        assert!(changed);
-        assert_eq!(path, HoverUpdatePath::FullHitTest);
-        assert_eq!(
-            hover.hovered(),
-            (Some(float_id), Some(SsdHitZone::ButtonClose))
-        );
-
-        // 4. Enter `float_id`'s client area -> first move clears button highlight (`FullHitTest`),
-        //    subsequent motion stays on `FastClientArea` targeting `float_id` even while unfocused.
-        let float_client_x = float_rect.x + float_rect.width * 0.5;
-        let float_client_y = float_rect.y + float_rect.height * 0.6;
-        let (changed, path) =
-            hover.update_from_pointer_traced(&state, (float_client_x, float_client_y), policy);
         assert!(changed);
         assert_eq!(path, HoverUpdatePath::FullHitTest);
         assert_eq!(
@@ -2060,13 +2096,18 @@ mod tests {
             (Some(float_id), Some(SsdHitZone::ClientArea))
         );
 
-        let (changed, path) = hover.update_from_pointer_traced(
-            &state,
-            (float_client_x + 4.0, float_client_y + 4.0),
-            policy,
-        );
+        // 4. Subsequent motion inside `float_id`'s client area stays on `FastClientArea`
+        //    targeting `float_id` even while unfocused.
+        let float_client_x = float_rect.x + float_rect.width * 0.5;
+        let float_client_y = float_rect.y + float_rect.height * 0.6;
+        let (changed, path) =
+            hover.update_from_pointer_traced(&state, (float_client_x, float_client_y), policy);
         assert!(!changed);
         assert_eq!(path, HoverUpdatePath::FastClientArea);
+        assert_eq!(
+            hover.hovered(),
+            (Some(float_id), Some(SsdHitZone::ClientArea))
+        );
         assert_eq!(spec_build_count(), 0);
     }
 
@@ -2898,5 +2939,67 @@ mod tests {
         });
         let fallback = assert_only_live_tab(&state, w1, &pose_partial);
         assert!(fallback[0].active);
+    }
+
+    #[test]
+    fn floating_window_omits_titlebar_on_tiling_layout_and_restores_on_floating_layout() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        state.dispatch(Action::SetAvailableLayouts {
+            layouts: vec![
+                kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+                kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+            ],
+            default_layout: kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+        });
+        let rect = Rect::new(120.0, 90.0, 480.0, 320.0);
+        let win_id = add_floating_window(&mut state, rect);
+        let policy = SsdNegotiationPolicy::default();
+
+        // Tiling layout: border only, zero titlebar top inset, former titlebar hits ClientArea.
+        let tiled_spec = build_ssd_window_spec(&state, win_id, None).expect("tiled spec");
+        assert_eq!(tiled_spec.style, DecorationStyle::TilingBorder);
+        let tiled_insets = floating_window_ssd_insets(&state, win_id, policy);
+        assert!(
+            tiled_insets.top <= 2.0,
+            "tiling layout floating window must not reserve titlebar inset, got {tiled_insets:?}"
+        );
+        assert_eq!(
+            hit_test_windows_ssd(&state, rect.x + rect.width * 0.5, rect.y + 12.0),
+            Some((win_id, SsdHitZone::ClientArea))
+        );
+        assert_eq!(
+            hit_test_windows_ssd(&state, rect.x + rect.width * 0.5, rect.y + 1.0),
+            Some((win_id, SsdHitZone::BorderResize(ResizeEdge::Top)))
+        );
+
+        // Switching to the floating layout restores titlebar chrome, top inset, and drag zone.
+        state.dispatch(Action::SetWorkspaceLayout(
+            kylver_core::FLOATING_LAYOUT_ID.to_owned(),
+        ));
+        settle_reconciler(&mut state);
+        let float_spec = build_ssd_window_spec(&state, win_id, None).expect("float spec");
+        assert_eq!(float_spec.style, DecorationStyle::FloatingTitlebar);
+        let float_insets = floating_window_ssd_insets(&state, win_id, policy);
+        assert!(
+            float_insets.top > 20.0,
+            "floating layout must reserve titlebar top inset, got {float_insets:?}"
+        );
+        assert_eq!(
+            hit_test_windows_ssd(&state, rect.x + rect.width * 0.5, rect.y + 12.0),
+            Some((win_id, SsdHitZone::TitlebarDrag))
+        );
+
+        // Switching back to the tiling layout strips titlebar chrome, inset, and drag zone.
+        state.dispatch(Action::SetWorkspaceLayout(
+            kylver_core::DEFAULT_LAYOUT_ID.to_owned(),
+        ));
+        settle_reconciler(&mut state);
+        let back_spec = build_ssd_window_spec(&state, win_id, None).expect("back spec");
+        assert_eq!(back_spec.style, DecorationStyle::TilingBorder);
+        assert!(floating_window_ssd_insets(&state, win_id, policy).top <= 2.0);
+        assert_eq!(
+            hit_test_windows_ssd(&state, rect.x + rect.width * 0.5, rect.y + 12.0),
+            Some((win_id, SsdHitZone::ClientArea))
+        );
     }
 }

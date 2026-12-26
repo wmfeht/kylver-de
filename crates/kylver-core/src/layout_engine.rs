@@ -385,7 +385,7 @@ fn place_pinned_floating(
             WindowPose {
                 rect,
                 z_index,
-                decorations: DecorationStyle::FloatingTitlebar,
+                decorations: DecorationStyle::TilingBorder,
                 hover_focusable: true,
                 ..WindowPose::default()
             },

@@ -33,6 +33,7 @@ pub(super) fn settings(state: &mut KylverState, page: Option<String>) -> Control
                 "page": clean_page,
             }),
         ),
+        SettingsLaunchOutcome::Failed { reason } => ControlResponse::err(reason),
     }
 }
 

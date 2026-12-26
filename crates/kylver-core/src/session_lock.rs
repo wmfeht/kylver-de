@@ -111,6 +111,39 @@ impl LidCloseAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LidCloseOutcome {
+    LockAndSuspend,
+    DisableInternalPanel,
+    LockOnly,
+    Ignore,
+}
+
+#[must_use]
+pub const fn evaluate_lid_close_policy(
+    action: LidCloseAction,
+    has_external_display: bool,
+) -> LidCloseOutcome {
+    match action {
+        LidCloseAction::LockAndSuspend => {
+            if has_external_display {
+                LidCloseOutcome::DisableInternalPanel
+            } else {
+                LidCloseOutcome::LockAndSuspend
+            }
+        }
+        LidCloseAction::DisableInternalPanel => {
+            if has_external_display {
+                LidCloseOutcome::DisableInternalPanel
+            } else {
+                LidCloseOutcome::LockOnly
+            }
+        }
+        LidCloseAction::LockOnly => LidCloseOutcome::LockOnly,
+        LidCloseAction::Ignore => LidCloseOutcome::Ignore,
+    }
+}
+
 /// Policy executed when the hardware power button (`XF86PowerOff`) is pressed (`lock.power_button_action`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -194,5 +227,41 @@ mod tests {
         assert_eq!(PowerButtonAction::Lock.as_str(), "lock");
         assert_eq!(PowerButtonAction::Shutdown.as_str(), "shutdown");
         assert_eq!(PowerButtonAction::Ignore.as_str(), "ignore");
+    }
+
+    #[test]
+    fn lid_close_policy_evaluation_matches_external_display_presence() {
+        for (action, has_external, expected) in [
+            (
+                LidCloseAction::LockAndSuspend,
+                false,
+                LidCloseOutcome::LockAndSuspend,
+            ),
+            (
+                LidCloseAction::LockAndSuspend,
+                true,
+                LidCloseOutcome::DisableInternalPanel,
+            ),
+            (
+                LidCloseAction::DisableInternalPanel,
+                false,
+                LidCloseOutcome::LockOnly,
+            ),
+            (
+                LidCloseAction::DisableInternalPanel,
+                true,
+                LidCloseOutcome::DisableInternalPanel,
+            ),
+            (LidCloseAction::LockOnly, false, LidCloseOutcome::LockOnly),
+            (LidCloseAction::LockOnly, true, LidCloseOutcome::LockOnly),
+            (LidCloseAction::Ignore, false, LidCloseOutcome::Ignore),
+            (LidCloseAction::Ignore, true, LidCloseOutcome::Ignore),
+        ] {
+            assert_eq!(
+                evaluate_lid_close_policy(action, has_external),
+                expected,
+                "{action:?}, has_external={has_external}"
+            );
+        }
     }
 }

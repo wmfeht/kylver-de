@@ -629,11 +629,8 @@ fn try_handle_ssd_pointer_button(
     };
 
     rt.consumed_ssd_buttons.insert(button);
-    if close_window {
-        let _ = rt.state.close_window(window_id);
-    } else if let Some(act) = action {
-        rt.state.dispatch(act);
-    }
+    rt.state
+        .apply_ssd_chrome_action(window_id, close_window, action);
     let _ = rt.scene.ssd_hover.update_from_pointer_with_policy(
         &rt.state,
         px,

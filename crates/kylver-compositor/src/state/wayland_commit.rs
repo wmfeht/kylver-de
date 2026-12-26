@@ -422,6 +422,7 @@ impl KylverState {
             self.sync_pointer_focus_if_changed(self.elapsed_ms());
         }
         if snap.commit_info.input_region_changed && self.is_visible_shell_panel_surface(surface) {
+            self.refresh_overview_hover_from_pointer();
             self.needs_redraw = true;
         }
         self.sync_subsurface_and_idle_on_commit(surface, snap.commit_info.kind);
@@ -706,6 +707,12 @@ impl KylverState {
         }
     }
 
+    fn finish_pending_first_buffer(&mut self, win_id: WindowId) {
+        self.pending_toplevel_placement.remove(&win_id);
+        self.decorations_dirty = true;
+        self.needs_redraw = true;
+    }
+
     fn handle_managed_window_commit(
         &mut self,
         win_id: WindowId,
@@ -725,14 +732,11 @@ impl KylverState {
             .map(|w| w.committed_size)
             .filter(|s| s.width > 0 && s.height > 0);
         let committed_size = self.resolve_window_committed_size(surface, snap);
-        let first_buffer = self.pending_toplevel_placement.contains_key(&win_id)
-            && self.has_mapping_buffer(surface, snap);
+        let is_pending = self.pending_toplevel_placement.contains_key(&win_id);
+        let first_buffer = is_pending && self.has_mapping_buffer(surface, snap);
         self.apply_committed_window_size(win_id, committed_size, false);
-        if first_buffer {
-            let _ = self.apply_auto_float_placement(win_id, true);
-            self.pending_toplevel_placement.remove(&win_id);
-        } else if self.pending_toplevel_placement.contains_key(&win_id) {
-            let _ = self.apply_auto_float_placement(win_id, false);
+        if is_pending {
+            let _ = self.apply_auto_float_placement(win_id, first_buffer);
         }
 
         let has_pending_resize =
@@ -747,6 +751,9 @@ impl KylverState {
             && let Some(client_size) = self.compute_floating_target_client_size(win_id, &inputs)
         {
             self.sync_floating_wayland_frame_for_commit(win_id, client_size);
+        }
+        if first_buffer {
+            self.finish_pending_first_buffer(win_id);
         }
     }
 }

@@ -304,16 +304,20 @@ fn apply_overview_layout(state: &mut CompositorState, layout: &mut Option<&mut d
         .filter(|out| out.is_independent())
         .count()
         .max(1);
+    let preview_workspace = (state.overview.workspace != state.overview.origin_workspace)
+        .then_some(state.overview.workspace);
     let ov = compute_global_overview_layout(&GlobalOverviewLayoutInput {
         sections,
         app_catalog: &state.app_catalog,
         filter_query: &state.overview.filter_query,
+        stash_only: state.overview.stash_only,
         selected: state.overview.selected_item.as_ref(),
         hovered: state.overview.hovered_item.as_ref(),
         output_size: state.output_size,
         top_inset: state.top_inset,
         output_count,
         origin_workspace: state.overview.origin_workspace,
+        preview_workspace,
         camera_x: state.overview.camera_x,
         camera_y: state.overview.camera_y,
         manual_pan: state.overview.manual_pan,
@@ -610,10 +614,10 @@ fn apply_computed_poses(
             continue;
         }
         if win.floating {
-            apply_floating_window_pose(win, pose, usable_rect, false);
+            apply_floating_window_pose(win, pose, usable_rect, (is_floating_ws, false));
             handled_floating.insert(id);
         } else if is_floating_ws {
-            apply_floating_window_pose(win, pose, usable_rect, true);
+            apply_floating_window_pose(win, pose, usable_rect, (true, true));
         } else {
             if !preserve_tiled_rect {
                 win.tiled_rect = pose.rect;
@@ -626,12 +630,24 @@ fn apply_computed_poses(
     handled_floating
 }
 
+const fn resolve_floating_pose_decorations(
+    current: DecorationStyle,
+    is_floating_ws: bool,
+) -> DecorationStyle {
+    if !is_floating_ws && matches!(current, DecorationStyle::FloatingTitlebar) {
+        DecorationStyle::TilingBorder
+    } else {
+        current
+    }
+}
+
 fn apply_floating_window_pose(
     win: &mut WindowState,
     mut pose: WindowPose,
     usable_rect: Rect,
-    is_floating_ws_member: bool,
+    (is_floating_ws, is_floating_ws_member): (bool, bool),
 ) {
+    pose.decorations = resolve_floating_pose_decorations(pose.decorations, is_floating_ws);
     if win.maximized && !win.fullscreen {
         apply_maximized_floating_pose(win, &mut pose, usable_rect, is_floating_ws_member);
         win.desired_pose = pose;
@@ -723,7 +739,10 @@ fn apply_fallback_floating_poses(
         win.desired_pose = WindowPose {
             rect,
             z_index: z,
-            decorations: DecorationStyle::FloatingTitlebar,
+            decorations: resolve_floating_pose_decorations(
+                DecorationStyle::FloatingTitlebar,
+                is_floating_ws,
+            ),
             hover_focusable: !is_floating_ws,
             ..WindowPose::default()
         };

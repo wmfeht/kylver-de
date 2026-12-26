@@ -57,6 +57,12 @@ Allows unprivileged `xdg_toplevel` applications (such as `kylver-settings`) to s
 - **`kylver-shell-ui`:** Consolidates built-in Rune surfaces—5-zone status bar (`bar/`), Start Menu launcher (`start_menu/`), quick settings, dock, notifications/OSD (`notifications_overlay/`), capture overlay & HUD, HDR quick popover (`hdr_popover/`), lock screen (`lock_screen.rs`), and the declarative Luau `ViewNode` renderer (`luau_renderer/`, `luau_bar/`, `luau_panel/`, `luau_modal/`).
 - **Headless UI harness (`kylver-shell-harness`):** Drives `kylver-shell-ui` offline with deterministic fixtures (`mise run harness`, `mise run test-harness`), isolated from the live desktop session unless `--live` is passed.
 
+### Kylver icon: Panes
+
+<img src="../branding/kylver-panes.svg" alt="Panes: a tall left pane and three triangular panes form a K" width="96" height="96">
+
+[Panes](../branding/kylver-panes.svg) is the selected design for `IconName::KylverLogo`. The gaps between four tiled panes trace a K. Preserve the 24 × 24 view box, the rounded left corners and the transparent gaps. Render the panes as a single `currentColor` fill without a stroke so the shell can tint the icon at any size, including 15 px in the launcher footer.
+
 ## 5. Standalone Settings App (`kylver-settings`)
 
 `kylver-settings` is a standalone, GPU-free 15-page Control Center running over `kylver_rune_surface_v1`:

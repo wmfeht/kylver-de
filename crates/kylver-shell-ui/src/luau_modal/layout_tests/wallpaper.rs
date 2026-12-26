@@ -420,3 +420,159 @@ fn wallpaper_picker_discovers_thumbnails_fallbacks_and_renders_vivid_wallpaper_p
 
     hub.stop();
 }
+
+fn click_element(harness: &mut ModalLayoutHarness, key: &str) {
+    let [x, y, w, h] = harness.element_rect(key);
+    harness.click(x + w / 2.0, y + h / 2.0);
+    harness.settle_and_step();
+}
+
+fn has_element(harness: &ModalLayoutHarness, key: &str) -> bool {
+    harness
+        .runtime
+        .runtime()
+        .elements()
+        .into_iter()
+        .any(|el| el.key.as_deref() == Some(key) && !el.exiting)
+}
+
+fn setup_per_monitor_fixture(
+    outputs: Vec<kylver_protocol::ipc::OutputSummary>,
+) -> (TempDir, ServiceHub, String, String) {
+    let tmp = TempDir::new().expect("tempdir");
+    let wp_dir = tmp.path().join("config/wallpapers");
+    std::fs::create_dir_all(&wp_dir).expect("mkdir wallpapers");
+    let wp_a = wp_dir.join("a-green.png");
+    let wp_b = wp_dir.join("b-orange.png");
+    image::RgbaImage::from_pixel(160, 90, image::Rgba([0, 200, 60, 255]))
+        .save(&wp_a)
+        .expect("save green");
+    image::RgbaImage::from_pixel(160, 90, image::Rgba([240, 120, 20, 255]))
+        .save(&wp_b)
+        .expect("save orange");
+    let canon_a = std::fs::canonicalize(&wp_a)
+        .expect("canon a")
+        .to_string_lossy()
+        .into_owned();
+    let canon_b = std::fs::canonicalize(&wp_b)
+        .expect("canon b")
+        .to_string_lossy()
+        .into_owned();
+
+    let hub = ServiceHub::with_paths(ServicePaths::in_dir(tmp.path()));
+    hub.set_wallpaper_targeted(
+        &canon_a,
+        None,
+        Some("all"),
+        Some(kylver_tokens::WallpaperMode::PerMonitor),
+    )
+    .expect("set default wallpaper A");
+    hub.set_wallpaper_targeted(
+        &canon_b,
+        None,
+        Some("eDP-1"),
+        Some(kylver_tokens::WallpaperMode::PerMonitor),
+    )
+    .expect("set eDP-1 override B");
+    hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+        outputs,
+        ..kylver_protocol::ipc::CompositorSnapshot::default()
+    });
+    (tmp, hub, canon_a, canon_b)
+}
+
+#[test]
+fn offline_per_monitor_picker_mounts_targets_and_updates_applied_checkmark() {
+    use kylver_protocol::ipc::OutputSummary;
+    let outputs = vec![
+        OutputSummary {
+            name: "DP-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            x: 0,
+            enabled: true,
+            focused: true,
+            ..OutputSummary::default()
+        },
+        OutputSummary {
+            name: "eDP-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            x: 1920,
+            enabled: true,
+            ..OutputSummary::default()
+        },
+    ];
+    let (_tmp, hub, canon_a, canon_b) = setup_per_monitor_fixture(outputs);
+    let (mut harness, _bridge, _rx) = wallpaper_harness(&hub, (1280.0, 720.0));
+    harness.open_modal(&["kylver.wallpaper-picker".into()]);
+    harness.step(1.0 / 60.0);
+    harness.settle_and_step();
+
+    assert!(has_element(&harness, &format!("{WP}output-selector")));
+    assert!(has_element(&harness, &format!("{WP}target:all")));
+    assert!(has_element(&harness, &format!("{WP}target:DP-1")));
+    assert!(has_element(&harness, &format!("{WP}target:eDP-1")));
+
+    let badge_a = format!("{WP}active-badge:{canon_a}");
+    let badge_b = format!("{WP}active-badge:{canon_b}");
+
+    click_element(&mut harness, &format!("{WP}target:DP-1"));
+    assert!(has_element(&harness, &badge_a), "DP-1 must mark A");
+    assert!(!has_element(&harness, &badge_b), "DP-1 must not mark B");
+
+    click_element(&mut harness, &format!("{WP}target:eDP-1"));
+    assert!(has_element(&harness, &badge_b), "eDP-1 must mark B");
+    assert!(!has_element(&harness, &badge_a), "eDP-1 must not mark A");
+
+    click_element(&mut harness, &format!("{WP}target:all"));
+    assert!(has_element(&harness, &badge_a), "All must mark A");
+    assert!(!has_element(&harness, &badge_b), "All must not mark B");
+
+    hub.stop();
+}
+
+#[test]
+fn offline_per_monitor_picker_shows_single_independent_target_without_mirror() {
+    use kylver_protocol::ipc::OutputSummary;
+    let outputs = vec![
+        OutputSummary {
+            name: "DP-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            x: 0,
+            enabled: true,
+            focused: true,
+            ..OutputSummary::default()
+        },
+        OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            x: 0,
+            enabled: true,
+            mirror_of: Some("DP-1".to_owned()),
+            ..OutputSummary::default()
+        },
+    ];
+    let (_tmp, hub, canon_a, canon_b) = setup_per_monitor_fixture(outputs);
+    let (mut harness, _bridge, _rx) = wallpaper_harness(&hub, (1280.0, 720.0));
+    harness.open_modal(&["kylver.wallpaper-picker".into()]);
+    harness.step(1.0 / 60.0);
+    harness.settle_and_step();
+
+    assert!(has_element(&harness, &format!("{WP}output-selector")));
+    assert!(has_element(&harness, &format!("{WP}target:all")));
+    assert!(has_element(&harness, &format!("{WP}target:DP-1")));
+    assert!(!has_element(&harness, &format!("{WP}target:HDMI-A-1")));
+    assert!(has_element(
+        &harness,
+        &format!("{WP}active-badge:{canon_a}")
+    ));
+    assert!(!has_element(
+        &harness,
+        &format!("{WP}active-badge:{canon_b}")
+    ));
+
+    hub.stop();
+}

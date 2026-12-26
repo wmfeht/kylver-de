@@ -523,16 +523,31 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 		end
 
 		if #controllable >= 2 then
+			local list_items = controllable
+			local list_title = "All Displays"
+			local list_count_label = string.format("%d controllable", #controllable)
+			if sel_bright_avail then
+				local others: { { mon: MonitorInfo, percent: number, backend: string } } = {}
+				for _, item in ipairs(controllable) do
+					if item.mon.name ~= mon.name then
+						table.insert(others, item)
+					end
+				end
+				list_items = others
+				list_title = "Other Displays"
+				list_count_label = if #others == 1 then "1 other" else string.format("%d others", #others)
+			end
+
 			local multi_rows: { any } = {
 				ui.row({ width = section_width, align = "center", justify = "space-between" }, {
-					ui.text("All Displays", { font_size = 11, font_weight = "medium" }),
-					ui.text(string.format("%d controllable", #controllable), {
+					ui.text(list_title, { font_size = 11, font_weight = "medium" }),
+					ui.text(list_count_label, {
 						font_size = 10,
 						color = "text.muted",
 					}),
 				}),
 			}
-			for _, item in ipairs(controllable) do
+			for _, item in ipairs(list_items) do
 				local item_min_pct = if item.backend == "sysfs" then 1 else 0
 				local item_pct = math.clamp(item.percent, item_min_pct, 100)
 				local tag = if item.backend == "ddc-ci"
@@ -568,7 +583,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 						}),
 						ui.slider({
 							key = "multi_brightness_slider:" .. item.mon.name,
-							tooltip = "All Displays: Brightness for " .. item.mon.name,
+							tooltip = list_title .. ": Brightness for " .. item.mon.name,
 							width = section_width,
 							min = item_min_pct,
 							max = 100,
@@ -945,6 +960,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 	return ui.col({
 		key = "monitor_panel_root",
 		width = inner_width,
+		padding = { bottom = 4 },
 		gap = 10,
 		on_key = "panel_key",
 	}, children)

@@ -166,6 +166,7 @@ impl SettingsState {
         self.apply_brightness_holds(&mut next, Instant::now());
         self.displays = next;
         self.reconcile_display_draft(had_unsaved_draft);
+        self.refresh_wallpaper_hdr_cache();
         let _ = self.sync_compositor_hdr_revert_state(&prev_live);
         let _ = self.reconcile_calibration_with_live_outputs();
     }
@@ -183,6 +184,7 @@ impl SettingsState {
         let had_unsaved_draft = self.display_draft_has_changes();
         self.displays = next;
         self.reconcile_display_draft(had_unsaved_draft);
+        self.refresh_wallpaper_hdr_cache();
         let _ = self.sync_compositor_hdr_revert_state(&prev_live);
         let _ = self.reconcile_calibration_with_live_outputs();
         true
@@ -235,7 +237,7 @@ impl SettingsState {
                 self.brightness_holds.remove(&key);
             }
             self.save_error = Some(err);
-            self.status_banner = None;
+            self.clear_status_banner();
         }
         true
     }
@@ -312,6 +314,14 @@ impl SettingsState {
             .is_none_or(|name| !self.displays.outputs.iter().any(|o| o.name == name))
         {
             self.selected_display_connector = default_selected_display(&self.displays.outputs);
+        }
+        if self
+            .display_canvas_state
+            .identify_target
+            .as_deref()
+            .is_some_and(|name| !self.displays.outputs.iter().any(|o| o.name == name))
+        {
+            self.display_canvas_state.identify_target = None;
         }
     }
 
@@ -390,15 +400,28 @@ impl SettingsState {
 
     // ── Displays & Color Page Mutations ───────────────────────────────────────
 
-    /// Selects display `connector` for editing on the Displays & Color page.
-    pub fn select_display(&mut self, connector: &str) {
-        if self
-            .display_draft_outputs
+    fn has_display_output(&self, connector: &str) -> bool {
+        self.display_draft_outputs
             .iter()
             .any(|o| o.name == connector)
             || self.displays.outputs.iter().any(|o| o.name == connector)
-        {
+    }
+
+    /// Selects display `connector` for editing on the Displays & Color page.
+    pub fn select_display(&mut self, connector: &str) {
+        if self.has_display_output(connector) {
+            if self.selected_display_connector.as_deref() != Some(connector) {
+                self.display_canvas_state.identify_target = None;
+            }
             self.selected_display_connector = Some(connector.to_owned());
+        }
+    }
+
+    pub fn identify_display(&mut self, connector: &str) {
+        if self.display_canvas_state.identify_target.as_deref() == Some(connector) {
+            self.display_canvas_state.identify_target = None;
+        } else if self.has_display_output(connector) {
+            self.display_canvas_state.identify_target = Some(connector.to_owned());
         }
     }
 
@@ -406,21 +429,14 @@ impl SettingsState {
     #[must_use]
     pub fn selected_display_draft(&self) -> Option<&OutputSummary> {
         let target = self.selected_display_connector.as_deref()?;
-        self.display_draft_outputs
-            .iter()
-            .find(|o| o.name == target)
-            .or_else(|| self.display_draft_outputs.first())
+        self.display_draft_outputs.iter().find(|o| o.name == target)
     }
 
     /// Returns the currently selected display from the live [`Self::displays`] snapshot.
     #[must_use]
     pub fn selected_display_live(&self) -> Option<&OutputSummary> {
         let target = self.selected_display_connector.as_deref()?;
-        self.displays
-            .outputs
-            .iter()
-            .find(|o| o.name == target)
-            .or_else(|| self.displays.outputs.first())
+        self.displays.outputs.iter().find(|o| o.name == target)
     }
 
     /// Returns `true` when staged editable fields of [`Self::display_draft_outputs`] differ from
@@ -524,7 +540,7 @@ impl SettingsState {
         staged: &[OutputSummary],
     ) {
         self.save_error = None;
-        self.status_banner = None;
+        self.clear_status_banner();
         self.displays = self.host.load_displays();
         self.display_draft_outputs = self.displays.outputs.clone();
         let (compositor_hdr_outputs, _) = pending_hdr_outputs(&self.displays.outputs);
@@ -573,7 +589,7 @@ impl SettingsState {
         previous_outputs: &[OutputSummary],
         pre_apply_live: &[OutputSummary],
     ) {
-        self.status_banner = None;
+        self.clear_status_banner();
         let _ = self.poll_displays();
         let remaining = remaining_changed_outputs(&self.displays.outputs, pre_apply_live);
         if remaining.is_empty() {
@@ -622,7 +638,7 @@ impl SettingsState {
         match first_err {
             None => {
                 self.save_error = None;
-                self.status_banner = Some("Display changes kept".to_owned());
+                self.set_status_banner("Display changes kept".to_owned());
             }
             Some(err) => {
                 self.record_host_result(Err(err), None);
@@ -731,7 +747,7 @@ impl SettingsState {
             }
             Err(err) => {
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
             }
         }
     }
@@ -766,7 +782,7 @@ impl SettingsState {
                     self.displays.backlight.percent = prev_percent;
                 }
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
             }
         }
     }
@@ -802,7 +818,7 @@ impl SettingsState {
                     }
                 }
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
             }
         }
     }
