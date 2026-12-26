@@ -149,6 +149,23 @@ impl LauncherProviderDiagnostics {
         self.errors.retain(|e| e.provider_id != provider_id);
     }
 
+    pub fn record_sanitized_error(
+        &mut self,
+        provider_id: &str,
+        message: &str,
+        redact_terms: &[&str],
+    ) {
+        let leaks_query = redact_terms
+            .iter()
+            .any(|term| !term.is_empty() && message.contains(term));
+        let sanitized = if leaks_query {
+            "provider execution failed"
+        } else {
+            message
+        };
+        self.record_error(provider_id, sanitized);
+    }
+
     pub fn upsert_conflict(&mut self, conflict: ProviderConflictDiagnostic) {
         if let Some(existing) = self
             .conflicts

@@ -11,7 +11,7 @@ use kylver_luau::{ManifestSource, NormalizedPredicate, SearchProviderPlugin};
 use kylver_services::launcher::{
     ConflictFallback, DisplayRow, FileIndex, FileIndexLimits, LauncherActionKind, LauncherSnapshot,
     LuauSearchProvider, MenuKind, OpenWindowEntry, ProviderRegistry, RowSection, SearchContext,
-    SearchProvider, build_kylver_menu_tree, build_provider_registry_from_dirs,
+    SearchFeatures, SearchProvider, build_kylver_menu_tree, build_provider_registry_from_dirs,
 };
 use kylver_services::{DesktopApp, LauncherConfig, RecentFile};
 
@@ -181,23 +181,20 @@ fn fixture_snapshot() -> LauncherSnapshot {
 }
 
 fn assert_conflict_unrelated_queries(registry: &ProviderRegistry, snap: &LauncherSnapshot) {
-    let calc = registry.search(&SearchContext::new(snap, "root", "= 2+2", true, true, true));
-    let cmd = registry.search(&SearchContext::new(
-        snap,
-        "root",
-        "> echo hi",
-        true,
-        true,
-        true,
-    ));
-    let files = registry.search(&SearchContext::new(
-        snap, "root", "/readme", true, true, true,
-    ));
-    let general = registry.search(&SearchContext::new(snap, "root", "foot", true, true, true));
-    assert_eq!(calc[0].label, "4");
-    assert!(cmd.iter().any(|r| r.item_id == "cmd.run"));
-    assert!(files.iter().any(|r| r.label == "readme.md"));
-    assert!(general.iter().any(|r| r.item_id == "apps.foot"));
+    let features = SearchFeatures::default();
+    let calc = registry.search(&SearchContext::new(snap, "root", "= 2+2", features));
+    let cmd = registry.search(&SearchContext::new(snap, "root", "> echo hi", features));
+    let files = registry.search(&SearchContext::new(snap, "root", "/readme", features));
+    let general = registry.search(&SearchContext::new(snap, "root", "foot", features));
+    assert_eq!(
+        (
+            calc[0].label.as_str(),
+            cmd.iter().any(|r| r.item_id == "cmd.run"),
+            files.iter().any(|r| r.label == "readme.md"),
+            general.iter().any(|r| r.item_id == "apps.foot"),
+        ),
+        ("4", true, true, true)
+    );
 }
 
 #[test]
@@ -232,7 +229,10 @@ fn two_plugins_claiming_at_prefix_fail_deterministically_regardless_of_priority_
             )
         );
         let rows = registry.search(&SearchContext::new(
-            &snap, "root", "@Docs", true, true, true,
+            &snap,
+            "root",
+            "@Docs",
+            SearchFeatures::default(),
         ));
         assert_eq!(
             rows.iter().map(|r| r.item_id.as_str()).collect::<Vec<_>>(),
@@ -285,23 +285,29 @@ fn three_claimants_alias_collisions_custom_only_and_resolution_recovery() {
     );
 
     let rows = registry.search(&SearchContext::new(
-        &snap, "root", "bm:foot", true, true, true,
+        &snap,
+        "root",
+        "bm:foot",
+        SearchFeatures::default(),
     ));
-    assert!(!rows.iter().any(|r| r.item_id.starts_with("row.user.")));
     assert_eq!(
         (
+            !rows.iter().any(|r| r.item_id.starts_with("row.user.")),
             c1.load(Ordering::Relaxed),
             c2.load(Ordering::Relaxed),
-            c3.load(Ordering::Relaxed)
+            c3.load(Ordering::Relaxed),
+            !conflict.summary.contains("bm:foot"),
         ),
-        (0, 0, 0)
+        (true, 0, 0, 0, true)
     );
-    assert!(!conflict.summary.contains("bm:foot"));
 
     assert!(registry.unregister("user.one") && registry.unregister("user.three"));
     assert!(registry.diagnostics().conflicts.is_empty());
     let survivor_rows = registry.search(&SearchContext::new(
-        &snap, "root", "bm:docs", true, true, true,
+        &snap,
+        "root",
+        "bm:docs",
+        SearchFeatures::default(),
     ));
     assert_eq!(
         survivor_rows
@@ -331,7 +337,10 @@ fn disabled_default_stays_disabled_and_dynamic_ambiguity_falls_back() {
     let conflict = &registry.diagnostics().conflicts[0];
     assert_eq!(conflict.fallback, ConflictFallback::Disabled);
     let rows = registry.search(&SearchContext::new(
-        &snap, "root", "@Docs", true, true, true,
+        &snap,
+        "root",
+        "@Docs",
+        SearchFeatures::default(),
     ));
     assert!(rows.is_empty(), "disabled built-in must stay disabled");
 
@@ -347,7 +356,7 @@ fn disabled_default_stays_disabled_and_dynamic_ambiguity_falls_back() {
     let d2_calls = Arc::clone(&d2.calls);
     dyn_reg.register(Arc::new(d1));
     dyn_reg.register(Arc::new(d2));
-    let ctx = SearchContext::new(&snap, "root", "dyn.a dyn.b foot", true, true, true);
+    let ctx = SearchContext::new(&snap, "root", "dyn.a dyn.b foot", SearchFeatures::default());
     let (rows, diag) = dyn_reg.search_with_diagnostics(&ctx);
     assert!(!diag.conflicts.is_empty() && !rows.iter().any(|r| r.item_id.starts_with("row.user.")));
     assert_eq!(
@@ -368,15 +377,19 @@ fn failing_override_isolates_error_and_falls_back_to_built_in_default() {
         .failing("boom secret-query");
     registry.register(Arc::new(bad));
 
-    let ctx = SearchContext::new(&snap, "root", "@secret-query", true, true, true);
+    let ctx = SearchContext::new(&snap, "root", "@secret-query", SearchFeatures::default());
     let (rows, diag) = registry.search_with_diagnostics(&ctx);
-    assert_eq!(diag.errors.len(), 1);
-    assert_eq!(diag.errors[0].provider_id, "user.bad-win");
-    // Built-in fallback runs cleanly even when the single override failed (if query matched)
-    assert!(rows.is_empty() || rows.iter().all(|r| r.provider_id == "kylver.open-windows"));
+    assert_eq!(
+        (
+            diag.errors.len(),
+            diag.errors[0].provider_id.as_str(),
+            !diag.errors[0].message.contains("secret-query"),
+            rows.is_empty() || rows.iter().all(|r| r.provider_id == "kylver.open-windows"),
+        ),
+        (1, "user.bad-win", true, true)
+    );
 
-    // Matching window query falls back to built-in window row
-    let ctx_match = SearchContext::new(&snap, "root", "@Docs", true, true, true);
+    let ctx_match = SearchContext::new(&snap, "root", "@Docs", SearchFeatures::default());
     let (match_rows, _) = registry.search_with_diagnostics(&ctx_match);
     assert_eq!(match_rows.len(), 1);
     assert_eq!(match_rows[0].item_id, "window.7");
@@ -389,9 +402,25 @@ fn bundled_luau_providers_replace_defaults_without_conflict() {
     let registry =
         build_provider_registry_from_dirs(&[(bundled, ManifestSource::Bundled)], BTreeSet::new());
     assert!(registry.diagnostics().conflicts.is_empty());
+    let effective_ids: Vec<&str> = registry.providers().iter().map(|p| p.id()).collect();
+    assert!(!effective_ids.contains(&"kylver.open-windows"));
+    assert!(!effective_ids.contains(&"kylver.recent-files"));
+    assert_eq!(effective_ids.len(), 6);
 
     let snap = fixture_snapshot();
     let cfg = LauncherConfig::default();
+
+    for q in ["foot", "Docs", "readme", "Launcher"] {
+        let rows = snap.search_with_registry(&registry, "root", q, &cfg);
+        let mut seen = BTreeSet::new();
+        for row in &rows {
+            assert!(
+                seen.insert(row.item_id.clone()),
+                "duplicate item_id `{}` returned for general search `{q}`: {rows:?}",
+                row.item_id
+            );
+        }
+    }
 
     let win = snap.search_with_registry(&registry, "root", "@Docs", &cfg);
     assert_eq!(win.len(), 1);
@@ -408,6 +437,114 @@ fn bundled_luau_providers_replace_defaults_without_conflict() {
 
     let files = snap.search_with_registry(&registry, "root", "/readme", &cfg);
     assert!(files.iter().any(|r| r.provider_id == "kylver.files"));
+}
+
+#[test]
+fn disabling_bundled_luau_provider_suppresses_replaced_rust_default() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let bundled = repo_root.join("search_providers");
+    let mut disabled = BTreeSet::new();
+    disabled.insert("kylver.windows".to_owned());
+    let registry =
+        build_provider_registry_from_dirs(&[(bundled, ManifestSource::Bundled)], disabled);
+    let snap = fixture_snapshot();
+    let cfg = LauncherConfig::default();
+    assert!(
+        snap.search_with_registry(&registry, "root", "@Docs", &cfg)
+            .is_empty()
+    );
+    let general = snap.search_with_registry(&registry, "root", "Docs", &cfg);
+    assert!(
+        !general
+            .iter()
+            .any(|r| r.item_id == "window.7" || r.provider_id == "kylver.open-windows"),
+        "replaced window default must stay suppressed when kylver.windows is disabled: {general:?}"
+    );
+}
+
+#[test]
+fn general_search_respects_feature_flags_and_disabled_error_fallback() {
+    let snap = fixture_snapshot();
+    let mut registry = ProviderRegistry::default_built_in();
+    let replacement = CountingProvider::new("user.win-repl", 20, "Win").failing("boom secret-body");
+    registry.register(Arc::new(replacement));
+
+    let ctx_disabled = SearchContext::new(
+        &snap,
+        "root",
+        "Docs",
+        SearchFeatures::new(false, true, true),
+    );
+    let (rows, _) = registry.search_with_diagnostics(&ctx_disabled);
+    assert!(!rows.iter().any(|r| r.item_id == "window.7"));
+
+    let mut disabled_reg = ProviderRegistry::default_built_in();
+    let mut disabled = BTreeSet::new();
+    disabled.insert("kylver.open-windows".to_owned());
+    disabled_reg.set_disabled_ids(disabled);
+    let (rows_fallback, _) = disabled_reg.search_with_diagnostics(&SearchContext::new(
+        &snap,
+        "root",
+        "Docs",
+        SearchFeatures::new(true, true, true),
+    ));
+    assert!(!rows_fallback.iter().any(|r| r.item_id == "window.7"));
+}
+
+#[test]
+fn luau_dynamic_predicate_conflicts_detected_before_execution() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    for (id, pred) in [
+        ("user.dyn-luau-a", "named:calculator.implicit"),
+        ("user.dyn-luau-b", "named:calculator.implicit"),
+    ] {
+        let dir = tmp.path().join(id);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            format!("id = \"{id}\"\nname = \"{id}\"\ngeneral_search = true\nscopes = [\"*\"]\n"),
+        )
+        .expect("manifest");
+        std::fs::write(
+            dir.join("init.luau"),
+            format!(
+                "return {{\n  matches = function(req)\n    if string.find(req.query, 'MAGIC') ~= nil then return '{pred}' end\n    return nil\n  end,\n  query = function()\n    error('must not execute conflicting dynamic claimant')\n  end\n}}\n"
+            ),
+        )
+        .expect("script");
+    }
+
+    let registry = build_provider_registry_from_dirs(
+        &[(tmp.path().to_path_buf(), ManifestSource::User)],
+        BTreeSet::new(),
+    );
+    let snap = fixture_snapshot();
+    let (rows, diag) = registry.search_with_diagnostics(&SearchContext::new(
+        &snap,
+        "root",
+        "MAGIC",
+        SearchFeatures::default(),
+    ));
+    assert!(
+        diag.errors.is_empty(),
+        "conflicting claimants must not run: {:?}",
+        diag.errors
+    );
+    assert_eq!(diag.conflicts.len(), 1);
+    let conflict = &diag.conflicts[0];
+    assert_eq!(
+        (
+            conflict.predicate.as_str(),
+            &conflict.provider_ids,
+            rows.iter()
+                .any(|r| r.provider_id.starts_with("user.dyn-luau-")),
+        ),
+        (
+            "named:calculator.implicit",
+            &vec!["user.dyn-luau-a".to_owned(), "user.dyn-luau-b".to_owned()],
+            false,
+        )
+    );
 }
 
 #[test]

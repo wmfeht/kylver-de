@@ -228,6 +228,8 @@ pub struct SearchProviderManifest {
     #[serde(default = "default_true")]
     pub enabled_by_default: bool,
     #[serde(default)]
+    pub replaces: Vec<String>,
+    #[serde(default)]
     pub defaults: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub settings_schema: Vec<SettingFieldSchema>,

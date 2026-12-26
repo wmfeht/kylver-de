@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kylver_luau::{
-    FzfMatchOutput, ManifestSource, NormalizedPredicate, PredicateKind, SearchCalcEvalOutput,
-    SearchCommandHistoryInput, SearchFeaturesInput, SearchHostData, SearchIndexedFileInput,
-    SearchMatchSpan, SearchMenuItemInput, SearchProviderPlugin, SearchQueryInput,
-    SearchRecentFileInput, SearchWindowInput, discover_search_plugins_with_sources,
+    FzfMatchOutput, LuauError, ManifestSource, NormalizedPredicate, PredicateKind,
+    SearchCalcEvalOutput, SearchCommandHistoryInput, SearchFeaturesInput, SearchHostData,
+    SearchIndexedFileInput, SearchMatchSpan, SearchMenuItemInput, SearchProviderPlugin,
+    SearchQueryInput, SearchRecentFileInput, SearchWindowInput,
+    discover_search_plugins_with_sources,
 };
 
 use self::convert::{convert_menu_item, convert_row};
@@ -102,6 +103,14 @@ impl SearchProvider for LuauSearchProvider {
         false
     }
 
+    fn is_async(&self) -> bool {
+        true
+    }
+
+    fn replaces(&self) -> Vec<String> {
+        self.plugin.manifest().replaces.clone()
+    }
+
     fn participates_in_general_search(&self) -> bool {
         self.plugin.manifest().general_search
     }
@@ -119,6 +128,28 @@ impl SearchProvider for LuauSearchProvider {
                 p.kind == PredicateKind::Prefix && ctx.trimmed_query.starts_with(&p.value)
             });
         has_prefix || self.plugin.manifest().general_search
+    }
+
+    fn check_dynamic_claim(
+        &self,
+        ctx: &SearchContext<'_>,
+    ) -> Result<Option<NormalizedPredicate>, String> {
+        if self.plugin.has_matches_fn() == Some(false) || !self.handles_query(ctx) {
+            return Ok(None);
+        }
+        let req = self.build_request(ctx, None);
+        let host = Arc::new(SnapshotHostData {
+            snapshot: snapshot_arc(ctx),
+        });
+        let matched = self
+            .plugin
+            .check_dynamic_match(&req, host)
+            .map_err(categorize_luau_error)?;
+        Ok(matched.and_then(|raw| {
+            NormalizedPredicate::parse_spec(&raw)
+                .or_else(|_| NormalizedPredicate::named(&format!("dynamic.{}", self.id())))
+                .ok()
+        }))
     }
 
     fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
@@ -140,12 +171,12 @@ impl SearchProvider for LuauSearchProvider {
     ) -> Result<Vec<DisplayRow>, String> {
         let req = self.build_request(ctx, predicate);
         let host = Arc::new(SnapshotHostData {
-            snapshot: ctx.snapshot.clone(),
+            snapshot: snapshot_arc(ctx),
         });
         let response = self
             .plugin
             .query(&req, host)
-            .map_err(|err| sanitize_error_message(&err.to_string(), ctx.raw_query))?;
+            .map_err(categorize_luau_error)?;
         Ok(response
             .rows
             .into_iter()
@@ -154,16 +185,28 @@ impl SearchProvider for LuauSearchProvider {
     }
 }
 
-fn sanitize_error_message(message: &str, raw_query: &str) -> String {
-    let trimmed = raw_query.trim();
-    if !trimmed.is_empty() && message.contains(trimmed) {
-        return "provider execution failed".to_owned();
+fn snapshot_arc(ctx: &SearchContext<'_>) -> Arc<LauncherSnapshot> {
+    ctx.snapshot_arc
+        .as_ref()
+        .map_or_else(|| Arc::new(ctx.snapshot.clone()), Arc::clone)
+}
+
+fn categorize_luau_error(err: LuauError) -> String {
+    match err {
+        LuauError::BudgetExceeded { .. } | LuauError::InterruptTimeout { .. } => {
+            "budget exceeded".to_owned()
+        }
+        LuauError::InvalidOutput { .. } => "invalid output".to_owned(),
+        LuauError::InvalidManifest { .. } | LuauError::ManifestParse { .. } => {
+            "invalid manifest".to_owned()
+        }
+        LuauError::Io { .. } => "io error".to_owned(),
+        _ => "runtime error".to_owned(),
     }
-    message.to_owned()
 }
 
 struct SnapshotHostData {
-    snapshot: LauncherSnapshot,
+    snapshot: Arc<LauncherSnapshot>,
 }
 
 impl SearchHostData for SnapshotHostData {

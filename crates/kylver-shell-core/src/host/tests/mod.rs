@@ -558,6 +558,7 @@ fn new_test_host_with_hub(
         tooltips: Arc::new(TooltipManager::new()),
         idle_daemon,
         launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
+        launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics::default(),
         outputs: BTreeMap::new(),
         configured_geometry: BTreeMap::new(),
         panels: BTreeMap::new(),

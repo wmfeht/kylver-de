@@ -92,24 +92,27 @@ impl<T: HostTransport> HostRuntime<T> {
             t if crate::hardware_dispatch::is_hardware_command_target(t) => {
                 self.hardware_command(route, &args)
             }
-            t if t == self.launcher_panel_id => {
-                if action == "refresh" {
-                    self.handle_launcher_refresh()
-                } else {
-                    self.handle_launcher_command(action, args.first().map(String::as_str));
-                    let visible = self
-                        .panels
-                        .get(&self.launcher_panel_id)
-                        .is_some_and(|p| p.driver.is_visible());
-                    Ok(
-                        serde_json::json!({ "panel_id": self.launcher_panel_id, "visible": visible }),
-                    )
-                }
-            }
+            t if t == self.launcher_panel_id => self.dispatch_launcher_command(action, &args),
 
             _ => self.panel_command(route, &args),
         };
         self.finish_shell_command_reply(route, result);
+    }
+
+    fn dispatch_launcher_command(&mut self, action: &str, args: &[String]) -> CommandResult {
+        match action {
+            "refresh" => self.handle_launcher_refresh(),
+            "diagnostics" => serde_json::to_value(&self.launcher_provider_diagnostics)
+                .map_err(|err| format!("failed to serialize launcher diagnostics: {err}")),
+            _ => {
+                self.handle_launcher_command(action, args.first().map(String::as_str));
+                let visible = self
+                    .panels
+                    .get(&self.launcher_panel_id)
+                    .is_some_and(|p| p.driver.is_visible());
+                Ok(serde_json::json!({ "panel_id": self.launcher_panel_id, "visible": visible }))
+            }
+        }
     }
 
     fn try_dispatch_deferred_settings(&self, route: CommandRoute<'_>, args: &[String]) -> bool {

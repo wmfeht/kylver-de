@@ -382,6 +382,7 @@ struct HostRuntime<T: HostTransport> {
     tooltips: Arc<TooltipManager>,
     idle_daemon: IdleDaemon,
     launcher_panel_id: String,
+    launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics,
     outputs: BTreeMap<u32, OutputInfo>,
     /// Exact output geometry from panel `configure` events, keyed by connector name.
     configured_geometry: BTreeMap<String, outputs::ConfiguredGeometry>,

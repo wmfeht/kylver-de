@@ -57,14 +57,28 @@ pub(in crate::host) fn save_theme_variant(
 }
 
 pub(in crate::host) fn launcher_provider_diagnostics(
-    _host: &LiveSettingsHost,
+    host: &LiveSettingsHost,
 ) -> kylver_services::LauncherProviderDiagnostics {
-    let dirs = kylver_services::discover_search_provider_dirs();
-    let registry = kylver_services::build_provider_registry_from_dirs(
-        &dirs,
-        std::collections::BTreeSet::new(),
-    );
-    registry.diagnostics().clone()
+    let response = host.send_ipc(&ControlRequest::ShellDispatch {
+        target: "launcher".to_owned(),
+        action: "diagnostics".to_owned(),
+        args: Vec::new(),
+    });
+    if let Ok(ControlResponse::Ok {
+        data: Some(data), ..
+    }) = response
+        && let Ok(diag) =
+            serde_json::from_value::<kylver_services::LauncherProviderDiagnostics>(data)
+    {
+        if let Ok(mut guard) = host.cached_launcher_diagnostics.lock() {
+            *guard = diag.clone();
+        }
+        return diag;
+    }
+    host.cached_launcher_diagnostics
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }
 
 pub(in crate::host) fn pinned_items(host: &LiveSettingsHost) -> Vec<PinnedItemSummary> {

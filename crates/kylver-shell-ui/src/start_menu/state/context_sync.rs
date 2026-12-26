@@ -109,6 +109,7 @@ impl StartMenuState {
         if launcher_changed {
             self.sync_launcher(snap, &mut changes);
         }
+        changes.redraw |= self.poll_async_search();
         if changes.dismiss_menu {
             self.close_context_menu();
         }
@@ -183,6 +184,7 @@ impl StartMenuState {
                 self.clear_status_hint();
             }
             self.launcher = next;
+            self.runtime_extras.launcher_arc = None;
             self.last_history_rev = next_history_rev;
             let mut merged_diag = self.provider_registry.diagnostics().clone();
             for conflict in &self.launcher.provider_diagnostics.conflicts {

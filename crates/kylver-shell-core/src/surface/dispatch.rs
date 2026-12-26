@@ -281,6 +281,7 @@ pub enum ShellAction {
         sync_tag: String,
         summary: String,
     },
+    ReportLauncherDiagnostics(kylver_services::LauncherProviderDiagnostics),
 }
 
 impl ShellAction {

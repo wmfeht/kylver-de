@@ -293,3 +293,257 @@ fn search_never_shrinks_below_home_footprint_and_drops_stale_registry_results() 
         });
     assert!(!applied, "stale registry generation must be dropped");
 }
+
+fn mock_search_row(provider_id: &str, item_id: &str, label: &str, score: i64) -> DisplayRow {
+    DisplayRow {
+        provider_id: provider_id.to_owned(),
+        item_id: item_id.to_owned(),
+        kind: MenuKind::Action,
+        badge: AppBadge::None,
+        icon: "search".to_owned(),
+        app_icon: String::new(),
+        icon_path: None,
+        app_id: String::new(),
+        label: label.to_owned(),
+        original_label: label.to_owned(),
+        icon_override: None,
+        color_override: None,
+        target: String::new(),
+        detail: String::new(),
+        path: String::new(),
+        child_count: 0,
+        action_kind: LauncherActionKind::None,
+        pinned: false,
+        score,
+        section: RowSection::Main,
+        match_ranges: Vec::new(),
+        detail_match_ranges: Vec::new(),
+        last_launched: None,
+    }
+}
+
+#[test]
+fn eight_visible_rows_fit_without_clipping_and_scroll_beyond_eight_and_on_short_viewport() {
+    let snap = many_apps_snapshot(5, 14);
+    let mut state = StartMenuState::from_snapshot(&snap);
+    state.set_query("Item");
+    assert!(state.search_rows.len() >= 14);
+
+    let full_h = state.desired_panel_height(1080.0);
+    let expected_8 = 4.0
+        + SHELF_HEADER_HEIGHT
+        + (SEARCH_MAX_VISIBLE_ROWS as f32 * SEARCH_ROW_HEIGHT)
+        + ((SEARCH_MAX_VISIBLE_ROWS - 1) as f32 * SEARCH_ROW_GAP)
+        + 16.0
+        + SHELF_FOOTER_HEIGHT;
+    assert!(
+        (full_h - expected_8).abs() <= 1.0,
+        "expected 8-row height ~{expected_8}, got {full_h}"
+    );
+
+    let short_h = state.desired_panel_height(320.0);
+    assert!(
+        short_h <= max_panel_height_for_viewport(320.0, state.effective_top_inset()),
+        "short viewport must constrain panel height"
+    );
+
+    let mut panel = StartMenu::from_state(state)
+        .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
+        .into_rune_panel()
+        .expect("panel");
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    panel.set_viewport((1440.0, 320.0), 1.0);
+    panel.set_visible(true);
+    panel.step_frame(FRAME, &dispatcher).expect("short frame");
+
+    let elements = panel.cpu_runtime().runtime().elements();
+    let panel_rect = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("startmenu-panel"))
+        .expect("panel rect")
+        .rect;
+    let query_rect = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some(QUERY_FIELD_KEY))
+        .expect("query rect")
+        .rect;
+    let list_rect = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some(LIST_VIEWPORT_KEY))
+        .expect("list viewport rect")
+        .rect;
+    assert!(query_rect[1] >= panel_rect[1]);
+    assert!(list_rect[1] + list_rect[3] <= panel_rect[1] + panel_rect[3] + 1.0);
+}
+
+#[test]
+fn clicking_conflict_manage_button_dispatches_open_launcher_settings() {
+    let snap = many_apps_snapshot(5, 8);
+    let mut state = StartMenuState::from_snapshot(&snap);
+    let mut conflicting = ProviderRegistry::default_built_in();
+    conflicting.register(Arc::new(DummyPrefixProvider {
+        id: "user.a",
+        prefix: "@",
+        priority: 1,
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    conflicting.register(Arc::new(DummyPrefixProvider {
+        id: "user.b",
+        prefix: "@",
+        priority: 2,
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    state.set_provider_registry(conflicting);
+    state.set_query("@Docs");
+
+    let mut panel = StartMenu::from_state(state)
+        .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
+        .into_rune_panel()
+        .expect("panel");
+    let (tx, rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    panel.set_viewport((1440.0, 900.0), 1.0);
+    panel.set_visible(true);
+    panel.step_frame(FRAME, &dispatcher).expect("frame");
+
+    let btn = panel
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("startmenu-conflict-manage-btn"))
+        .expect("manage button")
+        .rect;
+    click(&mut panel, (btn[0] + btn[2] * 0.5, btn[1] + btn[3] * 0.5));
+    let _ = panel.step_frame(FRAME, &dispatcher);
+    let opened = rx
+        .try_iter()
+        .any(|a| matches!(a, ShellAction::OpenSettings(Some(ref page)) if page == "launcher"));
+    assert!(
+        opened,
+        "Manage button must dispatch OpenSettings(\"launcher\")"
+    );
+}
+
+fn apply_test_batch(
+    panel: &mut RunePanelComponent<StartMenuState>,
+    (reg_gen, q_gen): (u64, u64),
+    rows: Vec<DisplayRow>,
+) -> bool {
+    panel.cpu_runtime_mut().update_state(|s, _| {
+        s.apply_provider_results_for_registry(crate::start_menu::state::ProviderResultBatch {
+            registry_generation: reg_gen,
+            query_generation: q_gen,
+            query: "Item",
+            rows,
+        })
+    })
+}
+
+#[test]
+fn stable_id_selection_survives_reordered_provider_batches_and_keyboard_nav() {
+    let snap = many_apps_snapshot(5, 8);
+    let mut state = StartMenuState::from_snapshot(&snap);
+    state.set_query("Item");
+
+    let mut panel = StartMenu::from_state(state)
+        .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
+        .into_rune_panel()
+        .expect("panel");
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    panel.set_viewport((1440.0, 900.0), 1.0);
+    panel.set_visible(true);
+    panel.step_frame(FRAME, &dispatcher).expect("frame");
+
+    let gens = {
+        let s = &panel.cpu_runtime().runtime().state;
+        (s.provider_registry.generation(), s.query_generation)
+    };
+    let batch1 = vec![
+        mock_search_row("prov", "id.alpha", "Alpha", 10),
+        mock_search_row("prov", "id.bravo", "Bravo", 20),
+        mock_search_row("prov", "id.charlie", "Charlie", 30),
+    ];
+    assert!(apply_test_batch(&mut panel, gens, batch1));
+    panel.step_frame(FRAME, &dispatcher).expect("batch 1");
+
+    // First Down restores selection onto id.alpha; second Down moves to id.bravo.
+    let down = KeyEvent {
+        key: rune::Key::Down,
+        mods: rune::Mods::default(),
+    };
+    send_key(&mut panel, down.clone(), &dispatcher);
+    send_key(&mut panel, down, &dispatcher);
+    assert_eq!(
+        panel
+            .cpu_runtime()
+            .runtime()
+            .state
+            .selected_search_row()
+            .expect("selected row before reorder")
+            .row
+            .item_id,
+        "id.bravo"
+    );
+
+    let batch2 = vec![
+        mock_search_row("prov", "id.charlie", "Charlie", 5),
+        mock_search_row("prov", "id.alpha", "Alpha", 10),
+        mock_search_row("prov", "id.bravo", "Bravo", 20),
+    ];
+    assert!(apply_test_batch(&mut panel, gens, batch2));
+    let st = &panel.cpu_runtime().runtime().state;
+    assert_eq!(
+        st.selected_search_row()
+            .expect("selected row after reorder")
+            .row
+            .item_id,
+        "id.bravo"
+    );
+    assert_eq!(st.search_selected, 2);
+}
+
+#[test]
+fn desired_panel_height_scales_banners_calculator_and_command_headers() {
+    let snap = many_apps_snapshot(5, 8);
+    let mut state = StartMenuState::from_snapshot(&snap);
+    state.set_query("= 2+2");
+    let calc_1 = state.desired_panel_height_for_scale(1080.0, 1.0);
+    let calc_15 = state.desired_panel_height_for_scale(1080.0, 1.5);
+    assert!(
+        calc_15 > calc_1 + 30.0,
+        "calculator panel height must scale with font_scale: 1.0={calc_1}, 1.5={calc_15}"
+    );
+
+    state.set_query("> ls");
+    let cmd_1 = state.desired_panel_height_for_scale(1080.0, 1.0);
+    let cmd_15 = state.desired_panel_height_for_scale(1080.0, 1.5);
+    assert!(
+        cmd_15 > cmd_1,
+        "command-mode height must scale with font_scale: 1.0={cmd_1}, 1.5={cmd_15}"
+    );
+
+    let mut conflicting = ProviderRegistry::default_built_in();
+    conflicting.register(Arc::new(DummyPrefixProvider {
+        id: "user.a",
+        prefix: "@",
+        priority: 1,
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    conflicting.register(Arc::new(DummyPrefixProvider {
+        id: "user.b",
+        prefix: "@",
+        priority: 2,
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    state.set_provider_registry(conflicting);
+    state.set_query("@Docs");
+    let conf_1 = state.desired_panel_height_for_scale(1080.0, 1.0);
+    let conf_15 = state.desired_panel_height_for_scale(1080.0, 1.5);
+    assert!(
+        conf_15 - conf_1 > 20.0,
+        "conflict banner height must scale with font_scale: 1.0={conf_1}, 1.5={conf_15}"
+    );
+}

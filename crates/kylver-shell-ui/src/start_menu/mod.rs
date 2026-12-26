@@ -46,12 +46,13 @@ pub use state::{
     SHELF_DRAG_ACTIVATE_THRESHOLD_PX, SHELF_FOOTER_HEIGHT, SHELF_GAP, SHELF_HEADER_HEIGHT,
     SHELF_HEADING_HEIGHT, SHELF_INSET_X, SHELF_ONE_ROW_HEIGHT, SHELF_TILE_HEIGHT,
     SHELF_TWO_ROW_HEIGHT, SHELF_WIDTH, START_MENU_ID, START_MENU_SLICES, SearchRow, SearchSection,
-    StartMenuState, TreeRow, TreeRowKind, UNPIN_UNDO_BUTTON_KEY, UndoablePin, ViewMode,
-    customize_color_preset_key, customize_emoji_choice_key, customize_icon_choice_key,
-    digit_to_pin_index, effective_panel_width, is_compact_width, max_panel_height_for_viewport,
-    monogram_for, panel_anchor_top, panel_size, physical_digit_to_pin_index, pin_grip_key,
-    pin_move_earlier_key, pin_move_later_key, pin_remove_key, pinned_tile_key, row_element_key,
-    session_power_action_for, shelf_panel_height, shelf_row_count, tree_row_key,
+    SharedPendingRegistry, StartMenuState, TreeRow, TreeRowKind, UNPIN_UNDO_BUTTON_KEY,
+    UndoablePin, ViewMode, customize_color_preset_key, customize_emoji_choice_key,
+    customize_icon_choice_key, digit_to_pin_index, effective_panel_width, is_compact_width,
+    max_panel_height_for_viewport, monogram_for, panel_anchor_top, panel_size,
+    physical_digit_to_pin_index, pin_grip_key, pin_move_earlier_key, pin_move_later_key,
+    pin_remove_key, pinned_tile_key, row_element_key, session_power_action_for, shelf_panel_height,
+    shelf_row_count, tree_row_key,
 };
 pub use view::{component_view, view};
 

@@ -35,12 +35,56 @@ impl StartMenuState {
         let saved = self.capture_pane_selection(Pane::Search);
         let active_search = self.active_pane() == Pane::Search;
         self.provider_registry = registry;
+        self.runtime_extras.registry_arc = None;
         self.query_generation = self.query_generation.wrapping_add(1);
         self.sync_provider_diagnostics(self.provider_registry.diagnostics().clone());
         self.guard_resting_pointer();
         self.rebuild_search_rows();
         self.clamp_selections();
         self.restore_pane_selection(Pane::Search, saved.as_ref(), active_search);
+    }
+
+    pub fn set_pending_registry(&mut self, slot: super::SharedPendingRegistry) {
+        self.runtime_extras.pending_registry = Some(slot);
+    }
+
+    pub fn set_async_dispatcher(&mut self, dispatcher: kylver_shell_core::ShellDispatcher) {
+        self.runtime_extras.async_dispatcher = Some(dispatcher);
+    }
+
+    pub fn poll_async_search(&mut self) -> bool {
+        let mut changed = false;
+        let incoming_registry = self
+            .runtime_extras
+            .pending_registry
+            .as_ref()
+            .and_then(|slot| slot.lock().ok().and_then(|mut g| g.take()));
+        if let Some(registry) = incoming_registry {
+            self.set_provider_registry(registry);
+            changed = true;
+        }
+        let latest = self
+            .runtime_extras
+            .async_search
+            .as_ref()
+            .and_then(super::async_search::AsyncSearchWorker::drain_latest);
+        if let Some(res) = latest {
+            let applied = self.apply_provider_results_for_registry(ProviderResultBatch {
+                registry_generation: res.registry_generation,
+                query_generation: res.query_generation,
+                query: &res.query,
+                rows: res.rows,
+            });
+            if applied {
+                let mut merged_diag = res.diagnostics;
+                for c in &self.launcher.provider_diagnostics.conflicts {
+                    merged_diag.upsert_conflict(c.clone());
+                }
+                self.sync_provider_diagnostics(merged_diag);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub(crate) fn sync_provider_diagnostics(
@@ -60,6 +104,12 @@ impl StartMenuState {
         self.runtime_extras
             .notified_conflict_keys
             .retain(|key| active_keys.contains(key));
+        if self.runtime_extras.last_reported_diagnostics != diagnostics {
+            self.runtime_extras.last_reported_diagnostics = diagnostics.clone();
+            self.queue_action(kylver_shell_core::ShellAction::ReportLauncherDiagnostics(
+                diagnostics.clone(),
+            ));
+        }
         self.runtime_extras.provider_diagnostics = diagnostics;
     }
 
@@ -325,21 +375,35 @@ impl StartMenuState {
             ViewMode::Home => "root",
             ViewMode::Browse { route, .. } => route.as_str(),
         };
+        let now_unix = self.now_override.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        });
+        let features = kylver_services::launcher::SearchFeatures::new(
+            self.config.show_open_windows,
+            self.config.enable_calculator,
+            self.config.enable_command_runner,
+        );
+
+        if self.provider_registry.has_async_providers() {
+            let req = AsyncSearchRequest {
+                scope: scope.to_owned(),
+                trimmed: trimmed.to_owned(),
+                features,
+                now_unix,
+            };
+            self.dispatch_async_search(req);
+            return;
+        }
 
         let (mut raw, runtime_diag) = {
-            let now_unix = self.now_override.unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-            });
             let ctx = kylver_services::launcher::SearchContext::new(
                 &self.launcher,
                 scope,
                 trimmed,
-                self.config.show_open_windows,
-                self.config.enable_calculator,
-                self.config.enable_command_runner,
+                features,
             )
             .with_now(now_unix);
             self.provider_registry.search_with_diagnostics(&ctx)
@@ -354,6 +418,42 @@ impl StartMenuState {
         self.sync_provider_diagnostics(merged_diag);
 
         self.search_rows = group_results(raw);
+    }
+
+    fn dispatch_async_search(&mut self, req: AsyncSearchRequest) {
+        let mut static_diag = self.provider_registry.diagnostics().clone();
+        for c in &self.launcher.provider_diagnostics.conflicts {
+            static_diag.upsert_conflict(c.clone());
+        }
+        self.sync_provider_diagnostics(static_diag);
+
+        if self.runtime_extras.async_search.is_none() {
+            self.runtime_extras.async_search = super::async_search::AsyncSearchWorker::spawn();
+        }
+        let Some(worker) = self.runtime_extras.async_search.as_ref() else {
+            return;
+        };
+        let registry = self
+            .runtime_extras
+            .registry_arc
+            .get_or_insert_with(|| std::sync::Arc::new(self.provider_registry.clone()))
+            .clone();
+        let snapshot = self
+            .runtime_extras
+            .launcher_arc
+            .get_or_insert_with(|| std::sync::Arc::new(self.launcher.clone()))
+            .clone();
+        worker.submit(super::async_search::AsyncSearchJob {
+            registry_generation: registry.generation(),
+            query_generation: self.query_generation,
+            registry,
+            snapshot,
+            scope: req.scope,
+            query: req.trimmed,
+            features: req.features,
+            now_unix: req.now_unix,
+            dispatcher: self.runtime_extras.async_dispatcher.clone(),
+        });
     }
 
     /// Completes the highlighted `$PATH` executable or history item (or the top-ranked completion
@@ -391,6 +491,40 @@ impl StartMenuState {
         }
         candidates.find(|&cmd| cmd != first).or(Some(first))
     }
+}
+
+struct AsyncSearchRequest {
+    scope: String,
+    trimmed: String,
+    features: kylver_services::launcher::SearchFeatures,
+    now_unix: u64,
+}
+
+pub(super) fn command_section_headers_height(rows: &[SearchRow], scale: f32) -> f32 {
+    let mut last_group: Option<&'static str> = None;
+    let mut header_count = 0usize;
+    for entry in rows {
+        if entry.section == SearchSection::Command {
+            let group = if entry.row.item_id == "cmd.run" {
+                SearchSection::Command.title()
+            } else if matches!(last_group, None | Some("HISTORY COMPLETIONS")) {
+                "HISTORY COMPLETIONS"
+            } else {
+                "COMPLETIONS"
+            };
+            if last_group != Some(group) {
+                header_count += 1;
+                last_group = Some(group);
+            }
+        } else {
+            last_group = None;
+        }
+    }
+    if header_count == 0 {
+        return 0.0;
+    }
+    let header_h = (28.0 * scale).round();
+    header_count as f32 * (header_h + super::SEARCH_ROW_GAP)
 }
 
 fn completion(entry: &SearchRow) -> Option<&str> {

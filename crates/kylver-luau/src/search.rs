@@ -4,15 +4,17 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
+use mlua::{Function, Lua, LuaSerdeExt, RegistryKey, Table, Value};
 
 use crate::error::LuauError;
 use crate::ext_manifest::{ManifestSource, resolve_and_validate_settings};
 use crate::sandbox::{create_sandboxed_vm, run_with_budget};
-use crate::search_manifest::{NormalizedPredicate, SearchCapability, SearchProviderManifest};
+use crate::search_host_api::{HostSlot, HostSlotGuard, register_search_api};
+use crate::search_manifest::{NormalizedPredicate, SearchProviderManifest};
 use crate::search_plan::{
     SearchHostData, SearchQueryInput, SearchResponseOutput, SearchResultRowOutput,
     validate_and_bound_rows,
@@ -23,7 +25,18 @@ pub const SEARCH_VM_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SEARCH_MANIFEST_BYTES: usize = 128 * 1024;
 pub const MAX_SEARCH_SCRIPT_BYTES: usize = 256 * 1024;
 
-#[derive(Debug, Clone)]
+const MATCHES_NO: u8 = 0;
+const MATCHES_YES: u8 = 1;
+const MATCHES_UNKNOWN: u8 = 2;
+
+struct CachedSearchVm {
+    lua: Lua,
+    host_slot: HostSlot,
+    query_key: RegistryKey,
+    matches_key: Option<RegistryKey>,
+}
+
+#[derive(Clone)]
 pub struct SearchProviderPlugin {
     manifest: SearchProviderManifest,
     predicates: Vec<NormalizedPredicate>,
@@ -31,6 +44,19 @@ pub struct SearchProviderPlugin {
     plugin_dir: PathBuf,
     script_source: String,
     budget: Duration,
+    has_matches_fn: Arc<AtomicU8>,
+    cached_vm: Arc<Mutex<Option<CachedSearchVm>>>,
+}
+
+impl std::fmt::Debug for SearchProviderPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchProviderPlugin")
+            .field("id", &self.manifest.id)
+            .field("source", &self.source)
+            .field("plugin_dir", &self.plugin_dir)
+            .field("budget", &self.budget)
+            .finish()
+    }
 }
 
 impl SearchProviderPlugin {
@@ -61,6 +87,8 @@ impl SearchProviderPlugin {
             plugin_dir: dir.to_path_buf(),
             script_source,
             budget,
+            has_matches_fn: Arc::new(AtomicU8::new(MATCHES_UNKNOWN)),
+            cached_vm: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -94,21 +122,37 @@ impl SearchProviderPlugin {
         self
     }
 
+    #[must_use]
+    pub fn has_matches_fn(&self) -> Option<bool> {
+        match self.has_matches_fn.load(Ordering::Acquire) {
+            MATCHES_NO => Some(false),
+            MATCHES_YES => Some(true),
+            _ => None,
+        }
+    }
+
     pub fn query(
         &self,
         req: &SearchQueryInput,
         host: Arc<dyn SearchHostData>,
     ) -> Result<SearchResponseOutput, LuauError> {
-        let id = &self.manifest.id;
-        let lua = self.prepare_vm(host)?;
         let req_with_settings = self.with_validated_settings(req);
-        let value = run_with_budget(&lua, id, self.budget, || {
-            let module: Table = lua.load(&self.script_source).set_name(id).eval()?;
-            let query_fn: Function = module.get("query")?;
-            let req_val = lua.to_value(&req_with_settings)?;
-            query_fn.call::<Value>(req_val)
-        })?;
-        self.decode_response(&lua, value, req.limit)
+        let mut guard = self
+            .cached_vm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = self.with_cached_vm(&mut guard, host, |vm| {
+            let value = run_with_budget(&vm.lua, &self.manifest.id, self.budget, || {
+                let query_fn: Function = vm.lua.registry_value(&vm.query_key)?;
+                let req_val = vm.lua.to_value(&req_with_settings)?;
+                query_fn.call::<Value>(req_val)
+            })?;
+            self.decode_response(&vm.lua, value, req.limit)
+        });
+        if result.is_err() {
+            *guard = None;
+        }
+        result
     }
 
     pub fn check_dynamic_match(
@@ -116,31 +160,99 @@ impl SearchProviderPlugin {
         req: &SearchQueryInput,
         host: Arc<dyn SearchHostData>,
     ) -> Result<Option<String>, LuauError> {
-        let id = &self.manifest.id;
-        let lua = self.prepare_vm(host)?;
+        if self.has_matches_fn.load(Ordering::Acquire) == MATCHES_NO {
+            return Ok(None);
+        }
         let req_with_settings = self.with_validated_settings(req);
-        run_with_budget(&lua, id, self.budget, || {
-            let module: Table = lua.load(&self.script_source).set_name(id).eval()?;
-            let Some(matches_fn) = module.get::<Option<Function>>("matches")? else {
+        let mut guard = self
+            .cached_vm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = self.with_cached_vm(&mut guard, host, |vm| {
+            let Some(matches_key) = vm.matches_key.as_ref() else {
                 return Ok(None);
             };
-            let req_val = lua.to_value(&req_with_settings)?;
-            let val: Value = matches_fn.call(req_val)?;
-            match val {
-                Value::Nil | Value::Boolean(false) => Ok(None),
-                Value::String(s) => Ok(Some(s.to_str()?.to_owned())),
-                _ => Ok(None),
-            }
+            run_with_budget(&vm.lua, &self.manifest.id, self.budget, || {
+                let matches_fn: Function = vm.lua.registry_value(matches_key)?;
+                let req_val = vm.lua.to_value(&req_with_settings)?;
+                let val: Value = matches_fn.call(req_val)?;
+                match val {
+                    Value::Nil | Value::Boolean(false) => Ok(None),
+                    Value::String(s) => Ok(Some(s.to_str()?.to_owned())),
+                    _ => Ok(None),
+                }
+            })
+        });
+        if result.is_err() {
+            *guard = None;
+        }
+        result
+    }
+
+    fn with_cached_vm<R>(
+        &self,
+        slot: &mut Option<CachedSearchVm>,
+        host: Arc<dyn SearchHostData>,
+        f: impl FnOnce(&CachedSearchVm) -> Result<R, LuauError>,
+    ) -> Result<R, LuauError> {
+        if slot.is_none() {
+            *slot = Some(self.build_cached_vm(Arc::clone(&host))?);
+        }
+        let vm = slot.as_ref().expect("cached VM initialized");
+        if let Ok(mut host_guard) = vm.host_slot.write() {
+            *host_guard = Some(host);
+        }
+        let _reset = HostSlotGuard {
+            slot: Arc::clone(&vm.host_slot),
+        };
+        f(vm)
+    }
+
+    fn build_cached_vm(
+        &self,
+        initial_host: Arc<dyn SearchHostData>,
+    ) -> Result<CachedSearchVm, LuauError> {
+        let id = &self.manifest.id;
+        let host_slot: HostSlot = Arc::new(RwLock::new(Some(initial_host)));
+        let _reset = HostSlotGuard {
+            slot: Arc::clone(&host_slot),
+        };
+        let lua = self.prepare_vm(Arc::clone(&host_slot))?;
+        let (query_key, matches_key) = run_with_budget(&lua, id, self.budget, || {
+            let module: Table = lua.load(&self.script_source).set_name(id).eval()?;
+            let query_fn: Function = module.get("query")?;
+            let query_key = lua.create_registry_value(query_fn)?;
+            let matches_key = match module.get::<Option<Function>>("matches")? {
+                Some(matches_fn) => Some(lua.create_registry_value(matches_fn)?),
+                None => None,
+            };
+            Ok((query_key, matches_key))
+        })?;
+        self.has_matches_fn.store(
+            if matches_key.is_some() {
+                MATCHES_YES
+            } else {
+                MATCHES_NO
+            },
+            Ordering::Release,
+        );
+        Ok(CachedSearchVm {
+            lua,
+            host_slot,
+            query_key,
+            matches_key,
         })
     }
 
-    fn prepare_vm(&self, host: Arc<dyn SearchHostData>) -> Result<Lua, LuauError> {
+    fn prepare_vm(&self, host_slot: HostSlot) -> Result<Lua, LuauError> {
         let id = &self.manifest.id;
         let lua = create_sandboxed_vm(id)?;
         let _ = lua.set_memory_limit(SEARCH_VM_MEMORY_LIMIT_BYTES);
-        register_search_api(&lua, &self.manifest, host).map_err(|source| LuauError::Runtime {
-            plugin_id: id.clone(),
-            source,
+        register_search_api(&lua, &self.manifest, host_slot).map_err(|source| {
+            LuauError::Runtime {
+                plugin_id: id.clone(),
+                source,
+            }
         })?;
         Ok(lua)
     }
@@ -215,172 +327,6 @@ impl SearchProviderPlugin {
             dynamic_predicate,
         })
     }
-}
-
-fn register_search_api(
-    lua: &Lua,
-    manifest: &SearchProviderManifest,
-    host: Arc<dyn SearchHostData>,
-) -> mlua::Result<()> {
-    let search = lua.create_table()?;
-    register_pure_helpers(lua, &search, &host)?;
-    register_data_helpers(lua, &search, manifest, &host)?;
-    let kylver = lua.create_table()?;
-    kylver.set("search", search)?;
-    lua.globals().set("kylver", kylver)?;
-    Ok(())
-}
-
-fn register_pure_helpers(
-    lua: &Lua,
-    search: &Table,
-    host: &Arc<dyn SearchHostData>,
-) -> mlua::Result<()> {
-    let h = Arc::clone(host);
-    search.set(
-        "fzf_score",
-        lua.create_function(move |lua, (query, text): (String, String)| {
-            match h.fzf_score(&query, &text) {
-                Some(hit) => lua.to_value(&hit),
-                None => Ok(Value::Nil),
-            }
-        })?,
-    )?;
-    let h = Arc::clone(host);
-    search.set(
-        "normalize_phrase",
-        lua.create_function(move |_, value: String| Ok(h.normalize_phrase(&value)))?,
-    )?;
-    let h = Arc::clone(host);
-    search.set(
-        "searchable_token",
-        lua.create_function(move |_, value: String| Ok(h.searchable_token(&value)))?,
-    )?;
-    let h = Arc::clone(host);
-    search.set(
-        "relative_time",
-        lua.create_function(move |_, (ts, now): (i64, u64)| Ok(h.relative_time(ts, now)))?,
-    )?;
-    Ok(())
-}
-
-fn register_data_helpers(
-    lua: &Lua,
-    search: &Table,
-    manifest: &SearchProviderManifest,
-    host: &Arc<dyn SearchHostData>,
-) -> mlua::Result<()> {
-    if manifest.has_capability(SearchCapability::Apps) {
-        register_apps_api(lua, search, host)?;
-    }
-    if manifest.has_capability(SearchCapability::Menu) {
-        let h = Arc::clone(host);
-        search.set(
-            "menu_items",
-            lua.create_function(move |lua, scope: String| lua.to_value(&h.menu_items(&scope)))?,
-        )?;
-    }
-    if manifest.has_capability(SearchCapability::Windows) {
-        let h = Arc::clone(host);
-        search.set(
-            "windows",
-            lua.create_function(move |lua, ()| lua.to_value(&h.windows()))?,
-        )?;
-    }
-    if manifest.has_capability(SearchCapability::RecentFiles) {
-        let h = Arc::clone(host);
-        search.set(
-            "recent_files",
-            lua.create_function(move |lua, ()| lua.to_value(&h.recent_files()))?,
-        )?;
-    }
-    if manifest.has_capability(SearchCapability::Files) {
-        let h = Arc::clone(host);
-        search.set(
-            "search_files",
-            lua.create_function(move |lua, (query, limit): (String, usize)| {
-                lua.to_value(&h.search_files(&query, limit.min(64)))
-            })?,
-        )?;
-    }
-    if manifest.has_capability(SearchCapability::Calculator) {
-        register_calc_api(lua, search, host)?;
-    }
-    if manifest.has_capability(SearchCapability::CommandRunner) {
-        register_command_api(lua, search, host)?;
-    }
-    Ok(())
-}
-
-fn register_apps_api(
-    lua: &Lua,
-    search: &Table,
-    host: &Arc<dyn SearchHostData>,
-) -> mlua::Result<()> {
-    let h = Arc::clone(host);
-    search.set(
-        "apps",
-        lua.create_function(move |lua, ()| lua.to_value(&h.apps()))?,
-    )?;
-    let h = Arc::clone(host);
-    search.set(
-        "frecency_boost",
-        lua.create_function(move |_, (app_id, now): (String, u64)| {
-            Ok(h.frecency_boost(&app_id, now))
-        })?,
-    )?;
-    let h = Arc::clone(host);
-    search.set(
-        "last_launched",
-        lua.create_function(move |_, app_id: String| Ok(h.last_launched(&app_id)))?,
-    )?;
-    Ok(())
-}
-
-fn register_calc_api(
-    lua: &Lua,
-    search: &Table,
-    host: &Arc<dyn SearchHostData>,
-) -> mlua::Result<()> {
-    let h = Arc::clone(host);
-    search.set(
-        "is_calc_expression",
-        lua.create_function(move |_, query: String| Ok(h.is_calc_expression(&query)))?,
-    )?;
-    let h = Arc::clone(host);
-    search.set(
-        "eval_calc",
-        lua.create_function(move |lua, query: String| match h.eval_calc(&query) {
-            Some(out) => lua.to_value(&out),
-            None => Ok(Value::Nil),
-        })?,
-    )?;
-    Ok(())
-}
-
-fn register_command_api(
-    lua: &Lua,
-    search: &Table,
-    host: &Arc<dyn SearchHostData>,
-) -> mlua::Result<()> {
-    let h = Arc::clone(host);
-    search.set(
-        "parse_command",
-        lua.create_function(move |_, query: String| Ok(h.parse_command(&query)))?,
-    )?;
-    let h = Arc::clone(host);
-    search.set(
-        "command_history",
-        lua.create_function(move |lua, ()| lua.to_value(&h.command_history()))?,
-    )?;
-    let h = Arc::clone(host);
-    search.set(
-        "path_executables",
-        lua.create_function(move |lua, (prefix, limit): (String, usize)| {
-            lua.to_value(&h.path_executables(&prefix, limit.min(64)))
-        })?,
-    )?;
-    Ok(())
 }
 
 pub fn discover_search_plugins_with_sources(

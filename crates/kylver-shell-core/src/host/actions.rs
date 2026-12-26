@@ -105,6 +105,9 @@ impl<T: HostTransport> HostRuntime<T> {
                     });
                 self.hub.sync_service_snapshots();
             }
+            ReportLauncherDiagnostics(diagnostics) => {
+                self.launcher_provider_diagnostics = diagnostics;
+            }
             SimulateUserActivity => self.simulate_activity(),
             RequestRedraw => self.refresh_visible_panels(),
             CopyToClipboard { text, feedback } => self.copy_text(text, feedback),

@@ -359,7 +359,12 @@ fn calculator_provider_emits_top_ranked_copy_row_and_respects_toggle() {
     assert_eq!(provider.id(), "kylver.calculator");
     assert_eq!(provider.priority(), CALCULATOR_PROVIDER_PRIORITY);
 
-    let enabled_ctx = SearchContext::new(&snapshot, "root", "6 * 7", true, true, true);
+    let enabled_ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        "6 * 7",
+        crate::launcher::SearchFeatures::new(true, true, true),
+    );
     assert!(provider.handles_query(&enabled_ctx));
     assert!(!provider.is_exclusive(&enabled_ctx));
 
@@ -369,11 +374,21 @@ fn calculator_provider_emits_top_ranked_copy_row_and_respects_toggle() {
     assert_calculator_identity(row);
     assert_answer_content(row);
 
-    let disabled_ctx = SearchContext::new(&snapshot, "root", "6 * 7", true, false, true);
+    let disabled_ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        "6 * 7",
+        crate::launcher::SearchFeatures::new(true, false, true),
+    );
     assert!(!provider.handles_query(&disabled_ctx));
     assert!(provider.query(&disabled_ctx).is_empty());
 
-    let app_ctx = SearchContext::new(&snapshot, "root", "firefox", true, true, true);
+    let app_ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        "firefox",
+        crate::launcher::SearchFeatures::new(true, true, true),
+    );
     assert!(!provider.handles_query(&app_ctx));
     assert!(provider.query(&app_ctx).is_empty());
 }
@@ -433,7 +448,12 @@ fn provider_registry_ranks_calculator_first_without_suppressing_app_matches() {
     registry.register(Arc::new(StaticAppProvider));
     registry.register(Arc::new(CalculatorProvider::new()));
 
-    let math_ctx = SearchContext::new(&snapshot, "root", "2^10 + 48", true, true, true);
+    let math_ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        "2^10 + 48",
+        crate::launcher::SearchFeatures::new(true, true, true),
+    );
     let rows = registry.search(&math_ctx);
     assert_eq!(rows.len(), 2);
     let first = &rows[0];
@@ -441,7 +461,12 @@ fn provider_registry_ranks_calculator_first_without_suppressing_app_matches() {
     assert_eq!(first.label, "1072");
     assert_eq!(rows[1].item_id, "apps.sample");
 
-    let app_ctx = SearchContext::new(&snapshot, "root", "sample", true, true, true);
+    let app_ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        "sample",
+        crate::launcher::SearchFeatures::new(true, true, true),
+    );
     let app_rows = registry.search(&app_ctx);
     assert_eq!(app_rows.len(), 1);
     assert_eq!(app_rows[0].item_id, "apps.sample");

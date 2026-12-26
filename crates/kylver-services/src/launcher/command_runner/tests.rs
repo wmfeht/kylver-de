@@ -209,7 +209,12 @@ fn empty_command_runner_query_lists_up_to_15_mru_history_rows() {
 
     let provider = CommandRunnerProvider::new(history, PathExecutableIndex::default());
     let snapshot = LauncherSnapshot::offline();
-    let ctx = SearchContext::new(&snapshot, "root", ">", true, true, true);
+    let ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        ">",
+        crate::launcher::SearchFeatures::new(true, true, true),
+    );
 
     assert!(provider.handles_query(&ctx));
     assert!(provider.is_exclusive(&ctx));
@@ -247,7 +252,12 @@ fn non_empty_query_ranks_direct_run_history_and_deduplicated_path_completions() 
     registry.register(Arc::new(provider.clone()));
 
     // Exclusive `> ht` suppresses DummyNormalProvider and ranks direct run -> history -> $PATH.
-    let ctx = SearchContext::new(&snapshot, "root", "> ht", true, true, true);
+    let ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        "> ht",
+        crate::launcher::SearchFeatures::new(true, true, true),
+    );
     let rows = registry.search(&ctx);
     assert!(rows.iter().all(|r| r.kind == MenuKind::Command));
     assert!(rows.iter().all(|r| r.section == RowSection::Command));
@@ -264,7 +274,12 @@ fn non_empty_query_ranks_direct_run_history_and_deduplicated_path_completions() 
     assert_path_completions(&rows);
 
     // Fuzzy `$PATH` completion (`> ffx` -> `firefox`).
-    let fuzzy_ctx = SearchContext::new(&snapshot, "root", "> ffx", true, true, true);
+    let fuzzy_ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        "> ffx",
+        crate::launcher::SearchFeatures::new(true, true, true),
+    );
     let fuzzy_rows = registry.search(&fuzzy_ctx);
     assert_eq!(fuzzy_rows[0].item_id, "cmd.run");
     assert!(
@@ -274,14 +289,24 @@ fn non_empty_query_ranks_direct_run_history_and_deduplicated_path_completions() 
     );
 
     // Multi-token query suppresses `$PATH` completions while still showing direct run & history.
-    let multi_ctx = SearchContext::new(&snapshot, "root", "> notify-send 'hi'", true, true, true);
+    let multi_ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        "> notify-send 'hi'",
+        crate::launcher::SearchFeatures::new(true, true, true),
+    );
     let multi_rows = registry.search(&multi_ctx);
     assert_eq!(multi_rows[0].item_id, "cmd.run");
     assert_eq!(multi_rows[0].label, "Run `notify-send 'hi'`");
     assert_quoted_history_without_completions(&multi_rows);
 
-    // Disabled command runner falls back to DummyNormalProvider when non-conflicting.
-    let disabled_ctx = SearchContext::new(&snapshot, "root", "> ht", true, true, false);
+    // Disabled command runner leaves `>` unserved and returns empty rows.
+    let disabled_ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        "> ht",
+        crate::launcher::SearchFeatures::new(true, true, false),
+    );
     assert!(!provider.handles_query(&disabled_ctx));
     assert!(!provider.is_exclusive(&disabled_ctx));
     let fallback_rows = registry.search(&disabled_ctx);
@@ -371,9 +396,7 @@ fn direct_run_preview_shows_parsed_arguments_without_implicit_shell() {
         &snapshot,
         "root",
         "> notify-send 'hi world' --urgency=low",
-        true,
-        true,
-        true,
+        crate::launcher::SearchFeatures::new(true, true, true),
     );
     let quoted_rows = provider.query(&quoted_ctx);
     assert_eq!(quoted_rows.len(), 1);
@@ -386,14 +409,24 @@ fn direct_run_preview_shows_parsed_arguments_without_implicit_shell() {
         r#"Direct launch: notify-send · args: ["hi world", "--urgency=low"] · No shell"#
     );
 
-    let pipe_ctx = SearchContext::new(&snapshot, "root", "> echo a | cat $HOME", true, true, true);
+    let pipe_ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        "> echo a | cat $HOME",
+        crate::launcher::SearchFeatures::new(true, true, true),
+    );
     let pipe_rows = provider.query(&pipe_ctx);
     assert_eq!(
         pipe_rows[0].detail,
         r#"Direct launch: echo · args: ["a", "|", "cat", "$HOME"] · No shell"#
     );
 
-    let blank_ctx = SearchContext::new(&snapshot, "root", r#"> "" --flag"#, true, true, true);
+    let blank_ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        r#"> "" --flag"#,
+        crate::launcher::SearchFeatures::new(true, true, true),
+    );
     let blank_rows = provider.query(&blank_ctx);
     assert_eq!(
         blank_rows[0].detail,

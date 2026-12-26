@@ -25,6 +25,7 @@ use rune::{PointerPress, TextEdit, Tx};
 
 mod actions;
 mod activation;
+mod async_search;
 mod commands;
 mod context_menu;
 mod context_sync;
@@ -42,6 +43,7 @@ mod selection;
 mod shelf_drag;
 mod shortcuts;
 
+pub use async_search::SharedPendingRegistry;
 pub use commands::CommandCall;
 #[cfg(test)]
 pub(crate) use customize::AppOverrideResultPayload;
@@ -561,8 +563,14 @@ impl Default for StartMenuState {
 #[derive(Default)]
 struct LauncherRuntimeExtras {
     provider_diagnostics: LauncherProviderDiagnostics,
+    last_reported_diagnostics: LauncherProviderDiagnostics,
     anchored_top: Option<(f32, f32, f32)>,
     notified_conflict_keys: std::collections::BTreeSet<String>,
+    async_search: Option<async_search::AsyncSearchWorker>,
+    pending_registry: Option<SharedPendingRegistry>,
+    launcher_arc: Option<std::sync::Arc<LauncherSnapshot>>,
+    registry_arc: Option<std::sync::Arc<ProviderRegistry>>,
+    async_dispatcher: Option<kylver_shell_core::ShellDispatcher>,
 }
 
 fn anchor_matches(saved: (f32, f32), current: (f32, f32)) -> bool {
@@ -749,7 +757,7 @@ impl StartMenuState {
             1.0
         };
         let conflict_h = if self.active_conflict_banner().is_some() {
-            48.0
+            (48.0 * scale).round()
         } else {
             0.0
         };
@@ -760,26 +768,32 @@ impl StartMenuState {
                 shelf_tile_height_for_scale(scale) + 24.0
             } else {
                 let row_h = (SEARCH_ROW_HEIGHT * scale).round();
+                let calc_h = (72.0 * scale).round();
                 let calc_extra = self
                     .search_rows
                     .iter()
                     .take(visible_rows)
                     .filter(|entry| entry.row.kind == MenuKind::Calculator)
                     .count() as f32
-                    * (72.0 - row_h).max(0.0);
+                    * (calc_h - row_h).max(0.0);
+                let cmd_headers_h = filtering::command_section_headers_height(
+                    &self.search_rows[..visible_rows],
+                    scale,
+                );
                 visible_rows as f32 * row_h
                     + visible_rows.saturating_sub(1) as f32 * SEARCH_ROW_GAP
                     + calc_extra
+                    + cmd_headers_h
                     + 16.0
             };
             let banner_h =
                 if self.disabled_provider_notice().is_some() && !self.search_rows.is_empty() {
-                    46.0
+                    (46.0 * scale).round()
                 } else {
                     0.0
                 };
             let scope_header_h = if self.search_scope_route().is_some() {
-                32.0
+                (32.0 * scale).round()
             } else {
                 0.0
             };

@@ -249,6 +249,8 @@ impl StartMenuState {
 
     /// Drains all queued [`ShellAction`]s directly into `dispatcher`.
     pub fn drain_actions(&mut self, dispatcher: &ShellDispatcher) {
+        self.runtime_extras.async_dispatcher = Some(dispatcher.clone());
+        let _ = self.poll_async_search();
         for action in self.pending_actions.drain(..) {
             dispatcher.dispatch(action);
         }

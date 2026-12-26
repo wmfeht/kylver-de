@@ -219,6 +219,7 @@ impl ShellHost {
             tooltips: self.tooltips,
             idle_daemon: args.idle_daemon,
             launcher_panel_id: self.launcher_panel_id,
+            launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics::default(),
             outputs: args.outputs,
             configured_geometry: BTreeMap::new(),
             panels: BTreeMap::new(),

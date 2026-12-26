@@ -17,6 +17,7 @@ pub mod layout_config;
 pub mod manifest;
 pub mod sandbox;
 pub mod search;
+mod search_host_api;
 pub mod search_manifest;
 pub mod search_plan;
 pub mod sync;

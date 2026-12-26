@@ -7,4 +7,5 @@ priority = 60
 general_search = true
 scopes = ["root", "windows"]
 predicates = ["prefix:@"]
+replaces = ["kylver.open-windows"]
 capabilities = ["windows"]

@@ -7,4 +7,5 @@ priority = 70
 general_search = true
 scopes = ["root", "recent"]
 predicates = ["prefix:/"]
+replaces = ["kylver.recent-files"]
 capabilities = ["recent-files", "files"]

@@ -200,7 +200,12 @@ fn non_math_queries_bypass_calculator_and_error_row_disables_action() {
 
     let snapshot = LauncherSnapshot::offline();
     let provider = CalculatorProvider::new();
-    let ctx = SearchContext::new(&snapshot, "root", "=1/0", true, true, true);
+    let ctx = SearchContext::new(
+        &snapshot,
+        "root",
+        "=1/0",
+        crate::launcher::SearchFeatures::new(true, true, true),
+    );
     assert!(provider.handles_query(&ctx));
     let rows = provider.query(&ctx);
     assert_eq!(rows.len(), 1);

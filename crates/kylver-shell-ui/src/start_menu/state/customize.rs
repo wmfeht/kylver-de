@@ -208,6 +208,7 @@ impl StartMenuState {
     ) -> bool {
         if let Some(overrides) = payload.overrides.clone() {
             self.launcher.app_overrides = overrides;
+            self.runtime_extras.launcher_arc = None;
             self.launcher.apply_app_overrides();
             let saved = self.capture_selections();
             self.rebuild_and_restore(saved);

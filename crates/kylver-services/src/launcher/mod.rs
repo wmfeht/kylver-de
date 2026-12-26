@@ -18,9 +18,12 @@ pub mod model;
 pub mod pin_slots;
 pub mod pins;
 pub mod provider;
+mod provider_context;
+mod provider_routing;
 pub mod recent;
 pub mod routes;
 pub mod search;
+pub mod search_providers;
 pub mod settings_pages;
 
 use std::collections::BTreeMap;
@@ -87,7 +90,9 @@ pub use pins::{
     PinnedChild, RemovedPin, ResolvedPin, assign_pin_shortcut_slots, default_pins_path,
     digit_to_pin_index, pin_slot_digit, pin_slot_label, pin_slot_shortcut,
 };
-pub use provider::{DEFAULT_PROVIDER_PRIORITY, ProviderRegistry, SearchContext, SearchProvider};
+pub use provider::{
+    DEFAULT_PROVIDER_PRIORITY, ProviderRegistry, SearchContext, SearchFeatures, SearchProvider,
+};
 pub use recent::{
     RecentFilesStatus, default_recent_xbel_path, format_relative_time, load_recent_files,
     load_recent_files_with_status, parse_iso8601_unix, parse_recent_xbel, remove_recent_file,
@@ -98,11 +103,14 @@ pub use routes::{
     parse_route_input, resolve_route,
 };
 pub use search::{
-    DisplayRowRequest, MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuTreeProvider,
-    OPEN_WINDOW_PROVIDER_ID, OPEN_WINDOW_PROVIDER_PRIORITY, OpenWindowProvider,
-    RECENT_FILE_PROVIDER_ID, RECENT_FILE_PROVIDER_PRIORITY, RecentFileProvider, build_display_rows,
-    built_in_registry, fuzzy_subsequence_score, leaf_id_for, matches_query, name_search_text,
-    search_launcher, search_score, searchable_token,
+    DisplayRowRequest, build_display_rows, fuzzy_subsequence_score, leaf_id_for, matches_query,
+    name_search_text, search_launcher, search_score, searchable_token,
+};
+pub use search_providers::{
+    APPS_PROVIDER_ID, APPS_PROVIDER_PRIORITY, AppsProvider, MENU_PROVIDER_ID,
+    MENU_PROVIDER_PRIORITY, MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuProvider,
+    MenuTreeProvider, OPEN_WINDOW_PROVIDER_ID, OPEN_WINDOW_PROVIDER_PRIORITY, OpenWindowProvider,
+    RECENT_FILE_PROVIDER_ID, RECENT_FILE_PROVIDER_PRIORITY, RecentFileProvider, built_in_registry,
 };
 pub use settings_pages::{
     SETTINGS_DESTINATIONS, SettingsDestination, direct_launcher_settings_destinations,
@@ -407,9 +415,11 @@ impl LauncherSnapshot {
             self,
             req.active_menu,
             req.query,
-            req.cfg.show_open_windows,
-            req.cfg.enable_calculator,
-            req.cfg.enable_command_runner,
+            SearchFeatures::new(
+                req.cfg.show_open_windows,
+                req.cfg.enable_calculator,
+                req.cfg.enable_command_runner,
+            ),
         )
         .with_now(req.now_unix);
         req.registry.search(&ctx)
