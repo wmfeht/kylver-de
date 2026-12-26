@@ -15,32 +15,40 @@ use rune_kit::{TableStyle, TooltipAppearance, TooltipStyle, root};
 
 use crate::luau_renderer::parse_hex_color;
 use crate::start_menu::state::{
-    OMACAST_HEIGHT, StartMenuState, ViewMode, effective_panel_width, is_compact_width,
-    monogram_for, theme_swatch_key,
+    StartMenuState, ViewMode, effective_panel_width, is_compact_width, monogram_for,
+    panel_anchor_top, theme_swatch_key,
 };
 
-mod compact;
 mod context;
 mod empty;
 mod footer;
 mod header;
+mod highlights;
 mod lists;
 mod pin_action;
-mod pinned;
-mod tree;
+mod shelf;
 
-use compact::compact_home_body;
 use context::attach_context_menu;
 #[cfg(test)]
 pub(crate) use footer::{FOOTER_LOCK_ICON, FooterButtonStyle, footer_button_style};
 use footer::{component_footer_bar, footer_bar};
 use header::header_bar;
+#[cfg(test)]
+pub(crate) use highlights::map_detail_match_ranges;
 use lists::Lists;
 use pin_action::{PinActionButton, attach_pin_a11y_action, inline_pin_button};
-use pinned::pinned_column;
-use tree::menu_column;
+use shelf::shelf_body;
 
 pub(super) const PANEL_RADIUS_BASE: f32 = 12.0;
+const VIEW_TRANSITION_SPRING: rune::Spring = rune::Spring::new(0.12, 0.0);
+
+pub(crate) fn view_motion(look: &KylverLook) -> rune::Spring {
+    if look.animations {
+        VIEW_TRANSITION_SPRING
+    } else {
+        rune::Spring::NONE
+    }
+}
 
 /// The component host dispatches shell actions but only previews launcher content.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,11 +116,12 @@ pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     state.mark_frame_rendered();
     let look = &state.look;
     let viewport_w = state.viewport_width();
+    let viewport_h = state.viewport_height();
     let compact = is_compact_width(viewport_w);
     cx.help_look(startmenu_help_look(look));
     let body = menu_body(state, look, RenderMode::Interactive, compact);
 
-    let frame = PanelFrame::new(look, viewport_w);
+    let frame = PanelFrame::new(state, look, (viewport_w, viewport_h));
     let panel = frame
         .panel()
         .child(header_bar(state, look, RenderMode::Interactive, compact))
@@ -129,7 +138,7 @@ pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
         .preserve_focus_on_press(true);
     let backdrop =
         scrim(state, look).on_press(|s: &mut StartMenuState, tx: &mut Tx| s.dismiss(Some(tx)));
-    let stage = stage(state, backdrop, panel);
+    let stage = stage(state, viewport_h, backdrop, panel);
     let mut layer = Vec::new();
     let wrapped = attach_context_menu(state, look, stage, &mut layer);
     root(wrapped, layer)
@@ -137,9 +146,9 @@ pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
 
 /// Renders a read/dispatch Start Menu view suitable for [`kylver_shell_core::ShellComponent::view`].
 ///
-/// Mirrors the visual layout of [`view`] (search header, two-column Home with KYLVER menu tree +
-/// PINNED quick-launch grid and preview strip, Browse/Search lists, and Kylver footer with power
-/// controls) while binding interactive chrome to [`ComponentHost`] and [`ShellAction`].
+/// Mirrors the visual layout of [`view`] (search header, five-column Home pin shelf,
+/// Browse/Search lists, and Kylver footer with session controls) while binding interactive
+/// chrome to [`ComponentHost`] and [`ShellAction`].
 pub fn component_view(
     state: &StartMenuState,
     ctx: &SurfaceContext,
@@ -153,9 +162,9 @@ pub fn component_view(
         &state.look
     };
     cx.help_look(startmenu_help_look(look));
-    let viewport_w = ctx.logical_size.0;
+    let (viewport_w, viewport_h) = ctx.logical_size;
     let compact = is_compact_width(viewport_w);
-    let frame = PanelFrame::new(look, viewport_w);
+    let frame = PanelFrame::new(state, look, (viewport_w, viewport_h));
     let header = header_bar(state, look, RenderMode::Component, compact);
     let body = menu_body(state, look, RenderMode::Component, compact);
     let footer = component_footer_bar(state, look, compact);
@@ -173,18 +182,19 @@ pub fn component_view(
     let backdrop = scrim(state, look).on_press(|host: &mut ComponentHost| {
         host.dispatch(ShellAction::HideLauncher);
     });
-    stage(state, backdrop, panel)
+    stage(state, viewport_h, backdrop, panel)
 }
 
-fn stage(state: &StartMenuState, backdrop: El, panel: El) -> El {
-    let top_inset = state.effective_top_inset().max(0.0);
+fn stage(state: &StartMenuState, viewport_h: f32, backdrop: El, panel: El) -> El {
+    let top = panel_anchor_top(viewport_h, state.effective_top_inset());
     col()
         .key("startmenu-stage")
         .motion(rune::Spring::NONE)
         .w_full()
         .h_full()
-        .pt(top_inset)
-        .center()
+        .pt(top)
+        .items_center()
+        .justify_start()
         .child(backdrop)
         .child(panel)
 }
@@ -211,10 +221,10 @@ struct PanelFrame {
 }
 
 impl PanelFrame {
-    fn new(look: &KylverLook, viewport_w: f32) -> Self {
+    fn new(state: &StartMenuState, look: &KylverLook, viewport: (f32, f32)) -> Self {
         let kit = &look.kit;
-        let panel_w = effective_panel_width(viewport_w);
-        let panel_h = OMACAST_HEIGHT;
+        let panel_w = effective_panel_width(viewport.0);
+        let panel_h = state.desired_panel_height_for_scale(viewport.1, look.font_scale());
         let panel_radius = look.panel_corner_radius(radius_px(look, PANEL_RADIUS_BASE));
         let card_fill = look.transparency.panel_fill(look.bg_overlay);
         let border_color = look
@@ -292,10 +302,6 @@ fn hairline(color: Color) -> El {
     el().w_full().h(1.0).fill(color)
 }
 
-fn v_hairline(color: Color) -> El {
-    el().w(1.0).h_full().fill(color)
-}
-
 fn startmenu_bar_look(look: &KylverLook) -> ScrollBarLook {
     ScrollBarLook::from_look(look).with_insets(2.0, 4.0)
 }
@@ -314,38 +320,16 @@ fn content_viewport(key: &'static str, content: El) -> El {
         .child(content)
 }
 
-fn menu_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode, compact: bool) -> El {
+fn menu_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode, _compact: bool) -> El {
     let lists = Lists { state, look, mode };
+    let motion = view_motion(look);
     if state.is_searching() {
-        return lists.search();
+        return lists.search().motion(motion);
     }
     match &state.mode {
-        ViewMode::Browse { breadcrumbs, .. } => lists.browse(breadcrumbs),
-        ViewMode::Home if compact => compact_home_body(state, look, mode),
-        ViewMode::Home => home_body(state, look, mode),
+        ViewMode::Browse { breadcrumbs, .. } => lists.browse(breadcrumbs).motion(motion),
+        ViewMode::Home => shelf_body(state, look, mode).motion(motion),
     }
-}
-
-fn home_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
-    row()
-        .key("startmenu-home-body")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(menu_column(state, look, mode, false))
-        .child(v_hairline(look.border_subtle))
-        .child(pinned_column(state, look, mode, false))
-}
-
-// Keep both column headers aligned to the same baseline height.
-fn column_header(look: &KylverLook) -> El {
-    row()
-        .w_full()
-        .h((48.0 * look.font_scale().max(1.0)).round())
-        .pt(4.0)
-        .items_center()
 }
 
 fn theme_palette_swatch_el(

@@ -108,10 +108,10 @@ fn assert_pin_count_hints(case: &PinHintCase) {
         "pin_count={}",
         case.pin_count
     );
-    assert_eq!(
-        texts_inside(&els, "startmenu-shortcut-hint"),
-        Some(vec!["Mod+D".to_owned()]),
-        "pin_count={} must retain rebound launcher key",
+    assert!(
+        els.iter()
+            .any(|el| el.key.as_deref() == Some(ALL_APPS_BUTTON_KEY)),
+        "pin_count={} must render All apps button in header",
         case.pin_count
     );
     for text in [&all_text, &a11y_json] {
@@ -137,27 +137,17 @@ fn assert_pin_count_hints(case: &PinHintCase) {
 }
 
 fn assert_tile_badges(menu: &MenuPanel, els: &[rune::ElementInfo]) {
-    const SLOTS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    const SLOTS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
     for (idx, tile) in menu.state().pinned_tiles.iter().enumerate() {
         let key = pinned_tile_key(&tile.item_id);
         let tile_texts = texts_inside(els, &key).expect("pinned tile rendered");
-        if let Some(&digit) = SLOTS.get(idx) {
-            let expected = format!("Ctrl+{digit}");
-            assert_eq!(tile.shortcut, Some(digit));
-            assert!(
-                tile_texts.iter().any(|t| t == &expected),
-                "tile {idx} texts {tile_texts:?} must contain {expected}"
-            );
-        } else {
-            assert_eq!(
-                tile.shortcut, None,
-                "tile {idx} beyond slot 9 has no shortcut"
-            );
-            assert!(
-                !tile_texts.iter().any(|t| t.contains("Ctrl+")),
-                "tile {idx} beyond slot 9 must not advertise a Ctrl shortcut: {tile_texts:?}"
-            );
-        }
+        let &digit = SLOTS.get(idx).expect("shelf holds at most 10 slots");
+        let expected = format!("Ctrl+{digit}");
+        assert_eq!(tile.shortcut, Some(digit));
+        assert!(
+            tile_texts.iter().any(|t| t == &expected),
+            "tile {idx} texts {tile_texts:?} must contain {expected}"
+        );
     }
 }
 
@@ -166,23 +156,23 @@ fn pin_shortcut_hints_match_occupied_slots_for_list_and_tiles() {
     let cases = [
         PinHintCase {
             pin_count: 0,
-            expected_meta: "Optional",
-            expected_footer: "↑↓ Navigate · ↵ Open · Esc Close",
+            expected_meta: "0 pinned",
+            expected_footer: "←↑↓→ Navigate · Esc Close",
         },
         PinHintCase {
             pin_count: 1,
-            expected_meta: "1 · Ctrl+1",
-            expected_footer: "↑↓ Navigate · ↵ Open · Ctrl+1 Pin · Esc Close",
+            expected_meta: "1/10",
+            expected_footer: "←↑↓→ Navigate · ↵ Launch App 1 · Alt+Arrows Move · Ctrl+1 Pin · Esc Close",
         },
         PinHintCase {
             pin_count: 6,
-            expected_meta: "6 · Ctrl+1–6",
-            expected_footer: "↑↓ Navigate · ↵ Open · Ctrl+1–6 Pins · Esc Close",
+            expected_meta: "6/10",
+            expected_footer: "←↑↓→ Navigate · ↵ Launch App 1 · Alt+Arrows Move · Ctrl+1–6 Pins · Esc Close",
         },
         PinHintCase {
             pin_count: 10,
-            expected_meta: "10 · Ctrl+1–9",
-            expected_footer: "↑↓ Navigate · ↵ Open · Ctrl+1–9 Pins · Esc Close",
+            expected_meta: "10/10 · Full",
+            expected_footer: "←↑↓→ Navigate · ↵ Launch App 1 · Alt+Arrows Move · Ctrl+1–0 Pins · Esc Close",
         },
     ];
     for case in &cases {
@@ -197,29 +187,21 @@ fn launcher_shortcut_hint_tracks_live_keybinds_snapshot() {
     let mut menu = MenuPanel::visible(StartMenuState::from_snapshot(&hub.snapshot()));
     menu.panel.on_context(&context(hub.snapshot(), true));
     menu.frame(0.0);
-
-    assert_eq!(
-        texts_inside(&elements(&menu), "startmenu-shortcut-hint"),
-        Some(vec!["Mod+Space".to_owned()])
-    );
+    assert_eq!(menu.state().launcher_shortcut.as_deref(), Some("Mod+Space"));
 
     hub.update_keybinds(vec![launcher_keybind("Mod+D")]);
     menu.panel.on_context(&context(hub.snapshot(), true));
     menu.frame(0.0);
-    assert_eq!(
-        texts_inside(&elements(&menu), "startmenu-shortcut-hint"),
-        Some(vec!["Mod+D".to_owned()])
-    );
+    assert_eq!(menu.state().launcher_shortcut.as_deref(), Some("Mod+D"));
 
     hub.update_keybinds(vec![launcher_keybind("Ctrl+Shift+Space")]);
     menu.panel.on_context(&context(hub.snapshot(), true));
     menu.frame(0.0);
     assert_eq!(
-        texts_inside(&elements(&menu), "startmenu-shortcut-hint"),
-        Some(vec!["Ctrl+Shift+Space".to_owned()])
+        menu.state().launcher_shortcut.as_deref(),
+        Some("Ctrl+Shift+Space")
     );
 
-    // Non-empty snapshot omitting launcher_toggle hides the hint instead of falling back.
     hub.update_keybinds(vec![KeybindSummary {
         id: "terminal_open".to_owned(),
         chord: "Mod+Return".to_owned(),
@@ -232,14 +214,11 @@ fn launcher_shortcut_hint_tracks_live_keybinds_snapshot() {
     }]);
     menu.panel.on_context(&context(hub.snapshot(), true));
     menu.frame(0.0);
-    assert_eq!(
-        texts_inside(&elements(&menu), "startmenu-shortcut-hint"),
-        None
-    );
+    assert_eq!(menu.state().launcher_shortcut, None);
 }
 
 #[test]
-fn ctrl_1_through_9_activate_occupied_pins_and_alt_is_ignored() {
+fn ctrl_1_through_0_activate_occupied_pins_and_alt_is_ignored() {
     let snap = snapshot_with_pins_and_binding(10, vec![launcher_keybind("Mod+D")]);
     let mut menu = MenuPanel::visible(StartMenuState::from_snapshot(&snap));
     menu.panel.on_keyboard_enter();
@@ -254,8 +233,10 @@ fn ctrl_1_through_9_activate_occupied_pins_and_alt_is_ignored() {
         ..Mods::default()
     };
 
-    for slot in 1..=9 {
-        let digit = slot.to_string();
+    for slot in 1..=10u8 {
+        let digit = kylver_services::pin_slot_digit(slot)
+            .expect("digit")
+            .to_string();
         menu.shortcut(&digit, alt);
         assert!(
             menu.actions().is_empty(),
@@ -263,8 +244,10 @@ fn ctrl_1_through_9_activate_occupied_pins_and_alt_is_ignored() {
         );
     }
 
-    for slot in 1..=9 {
-        let digit = slot.to_string();
+    for slot in 1..=10u8 {
+        let digit = kylver_services::pin_slot_digit(slot)
+            .expect("digit")
+            .to_string();
         menu.show();
         menu.shortcut(&digit, ctrl);
         assert_eq!(
@@ -274,6 +257,7 @@ fn ctrl_1_through_9_activate_occupied_pins_and_alt_is_ignored() {
                     program: format!("app-{slot}"),
                     args: Vec::new(),
                     terminal: false,
+                    desktop_id: Some(format!("app-{slot}")),
                 },
                 ShellAction::HideLauncher,
             ],
@@ -300,6 +284,7 @@ fn ctrl_1_through_9_activate_occupied_pins_and_alt_is_ignored() {
                 program: "app-1".to_owned(),
                 args: Vec::new(),
                 terminal: false,
+                desktop_id: Some("app-1".to_owned()),
             },
             ShellAction::HideLauncher,
         ]

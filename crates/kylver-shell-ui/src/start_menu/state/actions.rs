@@ -321,9 +321,11 @@ impl StartMenuState {
         tx: Option<&mut Tx>,
     ) {
         match action {
-            LauncherActionKind::LaunchApp { exec, terminal, .. } => {
-                self.launch_app((&exec, terminal), &ctx, tx)
-            }
+            LauncherActionKind::LaunchApp {
+                app_id,
+                exec,
+                terminal,
+            } => self.launch_app((&app_id, &exec, terminal), &ctx, tx),
             LauncherActionKind::FocusWindow { window_id } => {
                 self.dispatch_and_dismiss(ShellAction::FocusWindow(window_id), tx);
             }
@@ -376,7 +378,7 @@ impl StartMenuState {
 
     fn launch_app(
         &mut self,
-        (exec, terminal): (&str, bool),
+        (app_id, exec, terminal): (&str, &str, bool),
         ctx: &LaunchContext<'_>,
         tx: Option<&mut Tx>,
     ) {
@@ -387,12 +389,14 @@ impl StartMenuState {
             } else {
                 ctx.label.to_owned()
             };
+            let desktop_id = (!app_id.trim().is_empty()).then(|| app_id.trim().to_owned());
             self.begin_launch_attempt(
                 LaunchRequest {
                     target: LaunchTarget::App {
                         program,
                         args: argv.collect(),
                         terminal,
+                        desktop_id,
                     },
                     label,
                     origin_item_id: ctx.item_id,

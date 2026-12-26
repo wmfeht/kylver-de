@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use super::{ServiceHub, ServiceHubInner, ServiceSlice};
 use crate::launcher::{LoadFromParams, remove_recent_file};
@@ -10,6 +11,16 @@ use crate::{
     CommandHistoryStore, LauncherRefreshReport, LauncherSnapshot, OpenWindowEntry, PinStore,
     RecentFilesStatus, RemovedPin, ServiceError, ThemePaletteSummary, scan_path_executables_from,
 };
+
+fn is_shelf_blocked(pins: &PinStore, tree: &crate::MenuTree, item_id: &str) -> bool {
+    if pins.is_pinned(item_id) {
+        return false;
+    }
+    if tree.get(item_id).is_none() {
+        return false;
+    }
+    !pins.can_pin_on_shelf(tree)
+}
 
 impl ServiceHubInner {
     pub(super) fn refresh_launcher(&self) {
@@ -29,8 +40,9 @@ impl ServiceHubInner {
             .map(CommandHistoryStore::load_from_path);
         let path_executables = scan_path_executables_from(&self.paths.path_dirs);
         let mut errors = self.collect_app_dir_errors();
+        let pins_rev_before = self.pins_write_rev.load(Ordering::Acquire);
         let loaded_pins = self.load_pins_checked(&mut errors);
-        let pins_failed = loaded_pins.is_none();
+        let pins_rev = loaded_pins.is_some().then_some(pins_rev_before);
         let mut next = LauncherSnapshot::load_from_with_loaded_pins(LoadFromParams {
             app_dirs: &self.paths.app_dirs,
             pins: loaded_pins,
@@ -44,10 +56,28 @@ impl ServiceHubInner {
         .with_command_runner_data(
             disk_command_history.clone().unwrap_or_default(),
             path_executables,
-        );
+        )
+        .with_launcher_history(self.launcher_history.clone());
         if next.recent_files_status == RecentFilesStatus::Unavailable {
             errors.push("could not read recently-used.xbel".to_owned());
         }
+        self.apply_launcher_refresh(&mut next, disk_command_history.is_none(), pins_rev);
+        LauncherRefreshReport {
+            completed: true,
+            apps: next.apps.len(),
+            windows: next.open_windows.len(),
+            recent: next.recent_files.len(),
+            recent_status: next.recent_files_status,
+            errors,
+        }
+    }
+
+    pub(super) fn apply_launcher_refresh(
+        &self,
+        next: &mut LauncherSnapshot,
+        keep_command_history: bool,
+        pins_rev: Option<u64>,
+    ) {
         self.mutate_slice(ServiceSlice::Launcher, |snap| {
             // Sync open_windows from the live compositor snapshot under the write lock so
             // concurrent compositor updates during disk scanning are never clobbered.
@@ -57,27 +87,19 @@ impl ServiceHubInner {
                 .into_iter()
                 .map(OpenWindowEntry::from)
                 .collect();
-            if disk_command_history.is_none() {
+            if keep_command_history {
                 next.command_history = snap.launcher.command_history.clone();
             }
-            if pins_failed {
+            if pins_rev != Some(self.pins_write_rev.load(Ordering::Acquire)) {
                 next.pins = snap.launcher.pins.clone();
             }
-            if *snap.launcher == next {
+            if *snap.launcher == *next {
                 false
             } else {
                 snap.launcher = Arc::new(next.clone());
                 true
             }
         });
-        LauncherRefreshReport {
-            completed: true,
-            apps: next.apps.len(),
-            windows: next.open_windows.len(),
-            recent: next.recent_files.len(),
-            recent_status: next.recent_files_status,
-            errors,
-        }
     }
 
     fn collect_app_dir_errors(&self) -> Vec<String> {
@@ -161,7 +183,11 @@ impl ServiceHub {
     /// # Errors
     /// Returns [`ServiceError`] if saving `pins.toml` fails.
     pub fn pin_item(&self, item_id: &str) -> Result<bool, ServiceError> {
-        self.update_pins(|pins| pins.pin(item_id))
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        self.update_pin_respecting_shelf(trimmed, "add", |pins| pins.pin(trimmed))
     }
 
     /// Unpins `item_id`, persists `pins.toml` when a pins path is configured, and wakes
@@ -174,28 +200,112 @@ impl ServiceHub {
     }
 
     pub fn restore_pin(&self, removed: &RemovedPin) -> Result<bool, ServiceError> {
-        self.update_pins(|pins| pins.restore_item(removed))
+        let trimmed = removed.id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        self.update_pin_respecting_shelf(trimmed, "restore", |pins| pins.restore_item(removed))
+    }
+
+    /// Moves `id` by `delta` within its container and persists atomically to `pins.toml`.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if saving `pins.toml` fails.
+    pub fn move_pin(&self, id: &str, delta: isize) -> Result<bool, ServiceError> {
+        self.update_pins(|pins| pins.move_within_container(id, delta))
+    }
+
+    /// Places `id` before or after `target_id` and persists atomically to `pins.toml`.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if saving `pins.toml` fails.
+    pub fn reorder_pin(
+        &self,
+        id: &str,
+        target_id: &str,
+        after: bool,
+    ) -> Result<bool, ServiceError> {
+        self.update_pins(|pins| pins.place_relative_to_item(id, target_id, after))
+    }
+
+    pub fn record_launcher_activation(&self, desktop_id: &str) -> bool {
+        if !self.inner.launcher_history.record(desktop_id) {
+            return false;
+        }
+        self.inner.mutate_slice(ServiceSlice::Launcher, |_| true);
+        true
+    }
+
+    pub fn clear_launcher_history(&self) {
+        self.inner.launcher_history.clear();
+        self.inner.mutate_slice(ServiceSlice::Launcher, |_| true);
     }
 
     fn update_pins(
         &self,
         update: impl FnOnce(&mut PinStore) -> bool,
     ) -> Result<bool, ServiceError> {
-        let mut changed = false;
-        let mut store_to_save = None;
-        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
-            let mut next_pins = snap.launcher.pins.clone();
-            if update(&mut next_pins) {
-                changed = true;
-                store_to_save = Some(next_pins.clone());
-                Arc::make_mut(&mut snap.launcher).pins = next_pins;
-                true
-            } else {
-                false
+        self.update_pins_checked(|pins, _| update(pins))
+    }
+
+    fn update_pins_checked(
+        &self,
+        update: impl FnOnce(&mut PinStore, &crate::MenuTree) -> bool,
+    ) -> Result<bool, ServiceError> {
+        let notification = {
+            let _guard = self
+                .inner
+                .pins_write_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut next_pins = {
+                let snap = self.snapshot();
+                let mut candidate = snap.launcher.pins.clone();
+                if !update(&mut candidate, &snap.launcher.menu_tree) {
+                    return Ok(false);
+                }
+                candidate
+            };
+            if let Some(path) = self.inner.paths.pins.as_deref() {
+                next_pins.save(path)?;
             }
-        });
-        if let (Some(store), Some(path)) = (store_to_save, self.inner.paths.pins.as_deref()) {
-            store.save(path)?;
+            let committed = std::mem::take(&mut next_pins);
+            self.inner.apply_slice_update(|snap| {
+                self.inner.pins_write_rev.fetch_add(1, Ordering::Release);
+                if snap.launcher.pins == committed {
+                    Vec::new()
+                } else {
+                    Arc::make_mut(&mut snap.launcher).pins = committed;
+                    vec![ServiceSlice::Launcher]
+                }
+            })
+        };
+        if let Some((updated, changed_slices)) = notification {
+            self.inner.notify_subscribers(&updated, &changed_slices);
+        }
+        Ok(true)
+    }
+
+    fn update_pin_respecting_shelf(
+        &self,
+        trimmed_id: &str,
+        verb: &str,
+        update: impl FnOnce(&mut PinStore) -> bool,
+    ) -> Result<bool, ServiceError> {
+        let mut shelf_full = false;
+        let changed = self.update_pins_checked(|pins, tree| {
+            if is_shelf_blocked(pins, tree, trimmed_id) {
+                shelf_full = true;
+                return false;
+            }
+            update(pins)
+        })?;
+        if shelf_full {
+            return Err(ServiceError::Config(format!(
+                "Pin shelf is full ({}/{}). Unpin an item to {verb} another.",
+                crate::MAX_PIN_SHORTCUT_SLOTS,
+                crate::MAX_PIN_SHORTCUT_SLOTS
+            )));
         }
         Ok(changed)
     }
@@ -211,8 +321,7 @@ impl ServiceHub {
             return Ok(false);
         }
         let mut now_pinned = false;
-
-        self.update_pins(|pins| {
+        self.update_pin_respecting_shelf(trimmed, "add", |pins| {
             let before = pins.is_pinned(trimmed);
             now_pinned = pins.toggle(trimmed);
             now_pinned != before

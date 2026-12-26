@@ -249,7 +249,11 @@ impl HarnessActionLoop {
             ShowTooltip { owner, text, .. } => self.active_tooltip = Some((owner, text)),
             SyncBarTooltip { owner, text, .. } => self.sync_bar_tooltip(&owner, text),
             HideTooltip { owner } => self.hide_tooltip(owner.as_deref()),
-            pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_)) => apply_pin_action(hub, pin),
+            pin @ (PinItem(_)
+            | UnpinItem(_)
+            | RestorePin(_)
+            | MovePin { .. }
+            | ReorderPin { .. }) => apply_pin_action(hub, pin),
             other => self.apply_compositor_or_noop(other, hub),
         }
     }
@@ -360,16 +364,11 @@ fn action_to_json(action: &ShellAction) -> Value {
         | RetryResumeWindow(_)
         | CloseWindow(_)
         | ToggleFloat(_) => workspace_action_json(action),
-        ReloadTheme => json!({ "kind": "ReloadTheme" }),
         launch @ (LaunchApp { .. } | OpenFile(_) | RemoveRecentFile(_) | AnnotateScreenshot(_)) => {
             file_action_json(launch)
         }
-        pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_)) => pin_action_json(pin),
-        ApplyThemePreset(name) => {
-            json!({ "kind": "ApplyThemePreset", "name": name })
-        }
-        OpenSettings(page) => {
-            json!({ "kind": "OpenSettings", "page": page })
+        pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_) | MovePin { .. } | ReorderPin { .. }) => {
+            pin_action_json(pin)
         }
         SetNightLight { .. }
         | SetDpms { .. }
@@ -378,16 +377,6 @@ fn action_to_json(action: &ShellAction) -> Value {
         | SetKeyboardLayoutIndex(_)
         | RequestSessionAction { .. }
         | ExecuteSessionAction(_) => system_action_json(action),
-        SimulateUserActivity => json!({ "kind": "SimulateUserActivity" }),
-        RequestRedraw => json!({ "kind": "RequestRedraw" }),
-        CopyToClipboard { text, feedback } => {
-            json!({ "kind": "CopyToClipboard", "text": text, "feedback": feedback })
-        }
-        RunCommand { command, terminal } => {
-            json!({ "kind": "RunCommand", "command": command, "terminal": terminal })
-        }
-        Quit => json!({ "kind": "Quit" }),
-        QuitSession => json!({ "kind": "QuitSession" }),
         ShowPanel(_)
         | HidePanel(_)
         | TogglePanel(_)
@@ -411,6 +400,27 @@ fn action_to_json(action: &ShellAction) -> Value {
         | SetOutputHdrEnabled { .. }
         | ConfirmOutputHdr { .. }
         | SetHdrAbCompare { .. } => hdr_action_json(action),
+        other => simple_action_json(other),
+    }
+}
+
+fn simple_action_json(action: &ShellAction) -> Value {
+    use ShellAction::*;
+    match action {
+        ReloadTheme => json!({ "kind": "ReloadTheme" }),
+        ApplyThemePreset(name) => json!({ "kind": "ApplyThemePreset", "name": name }),
+        OpenSettings(page) => json!({ "kind": "OpenSettings", "page": page }),
+        SimulateUserActivity => json!({ "kind": "SimulateUserActivity" }),
+        RequestRedraw => json!({ "kind": "RequestRedraw" }),
+        CopyToClipboard { text, feedback } => {
+            json!({ "kind": "CopyToClipboard", "text": text, "feedback": feedback })
+        }
+        RunCommand { command, terminal } => {
+            json!({ "kind": "RunCommand", "command": command, "terminal": terminal })
+        }
+        Quit => json!({ "kind": "Quit" }),
+        QuitSession => json!({ "kind": "QuitSession" }),
+        _ => json!({ "kind": "Unknown" }),
     }
 }
 
@@ -603,6 +613,16 @@ fn apply_pin_action(hub: &ServiceHub, action: ShellAction) {
         ShellAction::RestorePin(removed) => {
             let _ = hub.restore_pin(&removed);
         }
+        ShellAction::MovePin { item_id, delta } => {
+            let _ = hub.move_pin(&item_id, delta);
+        }
+        ShellAction::ReorderPin {
+            item_id,
+            target_id,
+            after,
+        } => {
+            let _ = hub.reorder_pin(&item_id, &target_id, after);
+        }
         _ => unreachable!("only pin actions are routed here"),
     }
 }
@@ -618,6 +638,21 @@ fn pin_action_json(action: &ShellAction) -> Value {
             "folder_id": removed.folder_id,
             "index": removed.index,
         }),
+        ShellAction::MovePin { item_id, delta } => json!({
+            "kind": "MovePin",
+            "id": item_id,
+            "delta": delta,
+        }),
+        ShellAction::ReorderPin {
+            item_id,
+            target_id,
+            after,
+        } => json!({
+            "kind": "ReorderPin",
+            "id": item_id,
+            "target_id": target_id,
+            "after": after,
+        }),
         _ => unreachable!("only pin actions are routed here"),
     }
 }
@@ -628,7 +663,10 @@ fn file_action_json(action: &ShellAction) -> Value {
             program,
             args,
             terminal,
-        } => json!({ "kind": "LaunchApp", "program": program, "args": args, "terminal": terminal }),
+            desktop_id,
+        } => {
+            json!({ "kind": "LaunchApp", "program": program, "args": args, "terminal": terminal, "desktop_id": desktop_id })
+        }
         ShellAction::OpenFile(path) => json!({ "kind": "OpenFile", "path": path }),
         ShellAction::RemoveRecentFile(path) => json!({ "kind": "RemoveRecentFile", "path": path }),
         ShellAction::AnnotateScreenshot(path) => {

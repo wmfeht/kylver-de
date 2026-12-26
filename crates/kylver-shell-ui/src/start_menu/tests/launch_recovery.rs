@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::path::Path;
-
 use super::*;
 
 struct LaunchReply<'a> {
@@ -92,19 +90,16 @@ fn assert_dispatched_command(menu: &MenuPanel, command: &str, terminal: bool) {
 
 fn open_and_activate_recent(menu: &mut MenuPanel, path: &str) {
     menu.panel.on_keyboard_enter();
+    let _ = menu.command("show", "recent");
+    menu.frame(FRAME);
     menu.update(|s| {
-        let folder_idx = s
-            .tree_rows
-            .iter()
-            .position(|row| matches!(row.row_kind, TreeRowKind::RecentFolder))
-            .expect("recent folder row");
-        s.activate_tree_row(folder_idx, None);
+        let item_id = format!("recent.{path}");
         let idx = s
-            .tree_rows
+            .browse_rows
             .iter()
-            .position(|row| matches!(&row.row_kind, TreeRowKind::RecentFile(f) if f.path == Path::new(path)))
+            .position(|row| row.item_id == item_id)
             .expect("recent file row");
-        s.select_tree_row(idx);
+        s.select_browse_row(idx);
     });
     menu.frame(FRAME);
     menu.press(Key::Enter);
@@ -261,7 +256,10 @@ fn missing_recent_file_offers_removal_and_handles_remove_failure() {
     );
     menu.frame(0.0);
     assert_eq!(fail_reply["applied"], true);
-    assert!(menu.state().recent_expanded);
+    assert!(matches!(
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "recent"
+    ));
     assert_recovery_buttons(&menu, true);
     let _ = menu.actions();
 
@@ -362,7 +360,7 @@ fn existing_recent_file_open_failure_hides_remove_button() {
     assert_eq!(
         (
             menu.state().visible,
-            menu.state().recent_expanded,
+            matches!(&menu.state().mode, ViewMode::Browse { route, .. } if route == "recent"),
             menu.state().can_remove_missing_recent(),
         ),
         (true, true, false)

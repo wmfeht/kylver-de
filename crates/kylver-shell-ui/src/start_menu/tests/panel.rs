@@ -172,8 +172,8 @@ fn panel_background_click_absorbs_without_dismissing_and_preserves_child_clicks(
             .cpu_runtime()
             .runtime()
             .find("startmenu-all-apps-btn")
-            .is_none(),
-        "duplicate All apps button must not be rendered"
+            .is_some(),
+        "All apps button must be rendered in header"
     );
     assert!(
         menu.panel
@@ -184,10 +184,10 @@ fn panel_background_click_absorbs_without_dismissing_and_preserves_child_clicks(
         "duplicate footer Settings button must not be rendered"
     );
 
-    menu.click(&tree_row_key("apps"), FRAME);
+    menu.click(ALL_APPS_BUTTON_KEY, FRAME);
     assert!(matches!(
         &menu.state().mode,
-        ViewMode::Browse { route, .. } if route == "apps"
+        ViewMode::Browse { route, .. } if route == "root"
     ));
 
     menu.click(LOCK_BUTTON_KEY, FRAME);
@@ -217,8 +217,8 @@ fn assert_component_panel_clicks() {
             .expect("component panel driver");
     let _ = comp_driver.step_frame(0.0, &comp_disp).expect("frame");
 
-    // Center of 1440x900 viewport is inside the centered 780x760 panel.
-    click(&mut comp_driver, (720.0, 450.0));
+    // Inside the top-anchored 744x232 pin shelf at (720, 220).
+    click(&mut comp_driver, (720.0, 220.0));
     let _ = comp_driver
         .step_frame(1.0 / 60.0, &comp_disp)
         .expect("step");
@@ -264,13 +264,13 @@ fn start_menu_respects_pinned_layout_top_inset_backdrop_dim_and_scrollbars() {
 }
 
 fn assert_list_with_auto_inset(state: &StartMenuState) {
-    assert_eq!(state.pinned_cols(), 1);
+    assert_eq!(state.pinned_cols(), SHELF_COLUMNS);
     assert_eq!(state.effective_top_inset(), 30.0 + 12.0);
     assert_eq!(state.look.scrollbar_hover_width, Some(14.0));
 }
 
 fn assert_list_with_fixed_inset(state: &StartMenuState) {
-    assert_eq!(state.pinned_cols(), 1);
+    assert_eq!(state.pinned_cols(), SHELF_COLUMNS);
     assert!((state.effective_top_inset() - 72.0).abs() < 0.01);
     assert_eq!(state.look.scrollbar_hover_width, None);
 }
@@ -462,4 +462,58 @@ fn start_menu_blur_rect_tracks_launcher_card_when_visible_and_clears_when_hidden
         .expect("StartMenu must emit blur_rect after step_frame on re-show");
     assert!(reshown.width > 0 && reshown.width < 1920);
     assert!(reshown.height > 0 && reshown.height < 1080);
+}
+
+#[test]
+fn sync_launcher_redraws_and_updates_last_launched_on_history_record_and_clear() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let paths = kylver_services::ServicePaths::in_dir(tmp.path());
+    let app_dir = paths.app_dirs[0].clone();
+    std::fs::create_dir_all(&app_dir).expect("mkdir apps");
+    std::fs::write(
+        app_dir.join("foot.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Foot\nExec=foot\n",
+    )
+    .expect("write foot desktop");
+
+    let hub = ServiceHub::with_paths(paths);
+    let _ = hub.refresh_launcher_with_report();
+    assert!(hub.record_launcher_activation("foot"));
+
+    let mut state = StartMenuState::from_snapshot(&hub.snapshot());
+    state.visible = true;
+    state.set_query("foot");
+    let initial_ts = state
+        .search_rows
+        .iter()
+        .find(|row| row.row.app_id == "foot")
+        .and_then(|row| row.row.last_launched);
+    assert!(initial_ts.is_some());
+
+    hub.clear_launcher_history();
+    assert!(
+        state.apply_context(&context(hub.snapshot(), true)),
+        "clearing history must trigger redraw while launcher is open"
+    );
+    let cleared_ts = state
+        .search_rows
+        .iter()
+        .find(|row| row.row.app_id == "foot")
+        .and_then(|row| row.row.last_launched);
+    assert_eq!(cleared_ts, None);
+
+    assert!(hub.record_launcher_activation("foot"));
+    assert!(
+        state.apply_context(&context(hub.snapshot(), true)),
+        "recording activation must trigger redraw while launcher is open"
+    );
+    let recorded_ts = state
+        .search_rows
+        .iter()
+        .find(|row| row.row.app_id == "foot")
+        .and_then(|row| row.row.last_launched);
+    assert!(recorded_ts.is_some());
+
+    assert!(!state.apply_context(&context(hub.snapshot(), true)));
+    let _ = hub.launcher_history().flush_default();
 }

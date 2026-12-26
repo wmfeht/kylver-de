@@ -139,27 +139,136 @@ impl StartMenuState {
         }
     }
 
-    /// Pins `item_id` locally and emits [`ShellAction::PinItem`]. Returns `true` if newly pinned.
     pub fn pin_item(&mut self, item_id: &str) -> bool {
-        let changed = self.launcher.pins.pin(item_id);
+        let trimmed = item_id.trim();
+        if self.launcher.pins.is_pinned(trimmed) {
+            return false;
+        }
+        if self.launcher.menu_tree.get(trimmed).is_some()
+            && !self
+                .launcher
+                .pins
+                .can_pin_on_shelf(&self.launcher.menu_tree)
+        {
+            self.set_status_hint(format!(
+                "Pin shelf is full ({}/{}). Unpin an item to add another.",
+                kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS,
+                kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS
+            ));
+            return false;
+        }
+        let prev = self.launcher.pins.clone();
+        let changed = self.launcher.pins.pin(trimmed);
         if changed {
+            self.record_pending_pin_mutation(prev);
             if self.is_searching() || !matches!(self.mode, ViewMode::Home) {
-                self.pending_reveal_pin = Some(item_id.to_owned());
+                self.pending_reveal_pin = Some(trimmed.to_owned());
             }
             self.clear_context_menu_raw();
             let saved = self.capture_selections();
             self.rebuild_and_restore(saved);
-            self.queue_action(ShellAction::PinItem(item_id.to_owned()));
+            self.queue_action(ShellAction::PinItem(trimmed.to_owned()));
         }
         changed
     }
 
     pub fn pin_item_with_feedback(&mut self, item_id: &str, label: &str) -> bool {
-        let changed = self.pin_item(item_id);
+        let trimmed = item_id.trim();
+        let changed = self.pin_item(trimmed);
         if changed {
-            self.set_status_hint(self.slot_feedback("Pinned", item_id, label));
+            self.set_status_hint(self.slot_feedback("Pinned", trimmed, label));
         }
         changed
+    }
+
+    pub fn toggle_pin_selected(&mut self, tx: Option<&mut Tx>) -> bool {
+        let Some(target) = self.selected_context_menu_target() else {
+            return false;
+        };
+        let changed = if self.launcher.pins.is_pinned(&target.item_id) {
+            self.unpin_item_with_feedback(&target.item_id, &target.label)
+        } else {
+            self.pin_item_with_feedback(&target.item_id, &target.label)
+        };
+        if let Some(tx) = tx {
+            tx.focus(QUERY_FIELD_KEY, true);
+        }
+        changed
+    }
+
+    pub(super) fn record_pending_pin_mutation(&mut self, before: kylver_services::PinStore) -> u64 {
+        self.pin_mutation_seq = self.pin_mutation_seq.wrapping_add(1);
+        let seq = self.pin_mutation_seq;
+        self.pending_pin_mutations
+            .push_back(super::PendingPinMutation { seq, before });
+        seq
+    }
+
+    pub(super) fn clear_pending_pin_mutations(&mut self) {
+        self.pending_pin_mutations.clear();
+    }
+
+    fn take_pending_pin_mutation(&mut self, seq: Option<u64>) -> Option<super::PendingPinMutation> {
+        match seq {
+            Some(target) => {
+                let idx = self
+                    .pending_pin_mutations
+                    .iter()
+                    .position(|entry| entry.seq == target)?;
+                let entry = self.pending_pin_mutations.remove(idx);
+                self.pending_pin_mutations.drain(..idx);
+                entry
+            }
+            None => self.pending_pin_mutations.pop_front(),
+        }
+    }
+
+    pub(super) fn ack_pin_mutation(
+        &mut self,
+        seq: Option<u64>,
+        authoritative_pins: Option<kylver_services::PinStore>,
+    ) {
+        let _ = self.take_pending_pin_mutation(seq);
+        let Some(pins) = authoritative_pins else {
+            return;
+        };
+        if !self.pending_pin_mutations.is_empty() {
+            return;
+        }
+        if self.launcher.pins.entries() == pins.entries() {
+            return;
+        }
+        self.launcher.pins = pins;
+        let saved = self.capture_selections();
+        self.rebuild_and_restore(saved);
+    }
+
+    pub fn rollback_failed_pin_save(&mut self, error: &str) {
+        self.rollback_failed_pin_save_with(None, None, error);
+    }
+
+    pub(super) fn rollback_failed_pin_save_with(
+        &mut self,
+        seq: Option<u64>,
+        authoritative_pins: Option<kylver_services::PinStore>,
+        error: &str,
+    ) {
+        let popped = self.take_pending_pin_mutation(seq);
+        let target_pins = authoritative_pins.or_else(|| popped.map(|entry| entry.before));
+        if let Some(prev) = target_pins
+            && self.launcher.pins.entries() != prev.entries()
+        {
+            self.launcher.pins = prev;
+            let saved = self.capture_selections();
+            self.rebuild_and_restore(saved);
+        }
+        let detail = error.trim();
+        let message = if detail.is_empty() {
+            "Could not save pins".to_owned()
+        } else {
+            format!("Could not save pins: {detail}")
+        };
+        self.set_status_hint(message);
     }
 
     /// Unpins `item_id` locally and emits [`ShellAction::UnpinItem`]. Returns `true` if removed.
@@ -179,9 +288,11 @@ impl StartMenuState {
                 .pane_selection(Pane::Pinned)
                 .and_then(|idx| self.pinned_tiles.get(idx))
                 .is_some_and(|tile| tile.item_id == item_id);
+        let prev = self.launcher.pins.clone();
         let Some(removed) = self.launcher.pins.take_item(item_id) else {
             return false;
         };
+        self.record_pending_pin_mutation(prev);
         if self.pending_reveal_pin.as_deref() == Some(item_id) {
             self.pending_reveal_pin = None;
         }
@@ -204,44 +315,78 @@ impl StartMenuState {
         self.rebuild_all();
         self.clear_selection_missing(Pane::Pinned);
         self.clear_selection_missing(Pane::Menu);
+        self.home_focus = HomeFocus::Pinned;
         if !self.pinned_tiles.is_empty() {
-            self.home_focus = HomeFocus::Pinned;
             self.pinned_selected = prev_pinned_idx.min(self.pinned_tiles.len() - 1);
-        } else {
-            self.home_focus = HomeFocus::Menu;
         }
     }
 
+    fn restore_blocked_by_shelf_cap(&self, item_id: &str) -> bool {
+        let trimmed = item_id.trim();
+        !self.launcher.pins.is_pinned(trimmed)
+            && self.launcher.menu_tree.get(trimmed).is_some()
+            && !self
+                .launcher
+                .pins
+                .can_pin_on_shelf(&self.launcher.menu_tree)
+    }
+
+    fn focus_restored_pin(&mut self, item_id: &str) {
+        let Some(pos) = self
+            .pinned_tiles
+            .iter()
+            .position(|tile| tile.item_id == item_id)
+        else {
+            return;
+        };
+        self.clear_selection_missing(Pane::Pinned);
+        self.home_focus = HomeFocus::Pinned;
+        self.pinned_selected = pos;
+    }
+
     pub fn undo_last_unpin(&mut self, tx: Option<&mut Tx>) -> bool {
+        let blocked = match self.last_removed_pin.as_ref() {
+            Some(entry) => self.restore_blocked_by_shelf_cap(&entry.removed.id),
+            None => return false,
+        };
+        if blocked {
+            let pending = self.last_removed_pin.take();
+            self.set_status_hint(format!(
+                "Pin shelf is full ({}/{}). Unpin an item to restore another.",
+                kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS,
+                kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS
+            ));
+            self.last_removed_pin = pending;
+            return false;
+        }
         let Some(entry) = self.last_removed_pin.take() else {
             return false;
         };
+        let prev = self.launcher.pins.clone();
         if !self.launcher.pins.restore_item(&entry.removed) {
             self.clear_status_hint();
             return false;
         }
+        self.record_pending_pin_mutation(prev);
         let from_pinned = self.active_pane() == Pane::Pinned;
         let saved = self.capture_selections();
         self.rebuild_and_restore(saved);
-        if from_pinned
-            && let Some(pos) = self
-                .pinned_tiles
-                .iter()
-                .position(|tile| tile.item_id == entry.removed.id)
-        {
-            self.clear_selection_missing(Pane::Pinned);
-            self.home_focus = HomeFocus::Pinned;
-            self.pinned_selected = pos;
+        if from_pinned {
+            self.focus_restored_pin(&entry.removed.id);
         }
         self.set_status_hint(self.slot_feedback("Restored", &entry.removed.id, &entry.label));
         self.queue_action(ShellAction::RestorePin(entry.removed));
         if let Some(tx) = tx {
-            if self.home_focus == HomeFocus::Pinned && !self.is_searching() {
-                self.scroll_pin_selection(tx);
-            }
+            self.scroll_restored_pin(tx);
             tx.focus(QUERY_FIELD_KEY, true);
         }
         true
+    }
+
+    fn scroll_restored_pin(&self, tx: &mut Tx) {
+        if self.home_focus == HomeFocus::Pinned && !self.is_searching() {
+            self.scroll_pin_selection(tx);
+        }
     }
 
     fn resolve_pin_label(&self, item_id: &str) -> String {
@@ -254,7 +399,7 @@ impl StartMenuState {
         item_id.to_owned()
     }
 
-    fn slot_feedback(&self, verb: &str, item_id: &str, label: &str) -> String {
+    pub(super) fn slot_feedback(&self, verb: &str, item_id: &str, label: &str) -> String {
         let Some(pos) = self
             .pinned_tiles
             .iter()
@@ -289,13 +434,13 @@ impl StartMenuState {
                 },
                 None => PointerPress { x: 480.0, y: 260.0 },
             };
-            s.open_context_menu(
-                target.item_id,
-                target.label,
-                target.is_container,
-                target.origin,
+            s.open_context_menu(ContextMenuState {
+                item_id: target.item_id,
+                label: target.label,
+                is_container: target.is_container,
+                origin: target.origin,
                 point,
-            );
+            });
             s.reconcile_context_menu();
             if s.has_valid_context_menu() {
                 tx.focus_when_shown(CONTEXT_MENU_SURFACE_KEY, true);

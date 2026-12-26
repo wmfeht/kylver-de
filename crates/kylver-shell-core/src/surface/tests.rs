@@ -214,6 +214,7 @@ fn shell_dispatcher_forwards_actions_via_mpsc_and_calloop() {
         program: "foot".to_owned(),
         args: vec!["--title".to_owned(), "Shell".to_owned()],
         terminal: false,
+        desktop_id: Some("foot".to_owned()),
     });
     dispatcher.dispatch(ShellAction::Quit);
 
@@ -229,6 +230,7 @@ fn shell_dispatcher_forwards_actions_via_mpsc_and_calloop() {
             program: "foot".to_owned(),
             args: vec!["--title".to_owned(), "Shell".to_owned()],
             terminal: false,
+            desktop_id: Some("foot".to_owned()),
         }
     );
     assert_eq!(rx.recv().expect("action 4"), ShellAction::Quit);

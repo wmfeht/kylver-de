@@ -37,7 +37,10 @@ mod paging;
 mod pointer;
 mod routes;
 mod selection;
+mod shelf_drag;
 mod shortcuts;
+
+pub use shelf_drag::{ActiveShelfDrag, PinShelfDragState, SHELF_DRAG_ACTIVATE_THRESHOLD_PX};
 
 pub(crate) use actions::RowActionVerb;
 pub(crate) use context_menu::is_pinnable_kind;
@@ -46,8 +49,8 @@ pub(crate) use guidance::{
     windows_disabled_copy,
 };
 use home::augment_menu_tree;
+pub use home::{ReorderRequest, ShelfDragFinish};
 pub use launch_recovery::{LaunchAttempt, LaunchRecoveryState, LaunchTarget};
-pub(crate) use paging::PINNED_LIST_GAP;
 #[cfg(test)]
 pub(crate) use paging::{ListMetrics, PageDirection, PageQuery, PageRequest, visible_page_step};
 pub(crate) use shortcuts::{
@@ -69,12 +72,34 @@ pub const START_MENU_SLICES: &[ServiceSlice] = &[
     ServiceSlice::Config,
 ];
 
-/// Logical width of the centered Omacast launcher panel.
-pub const OMACAST_WIDTH: f32 = 960.0;
-/// Logical height of the centered Omacast launcher panel.
-pub const OMACAST_HEIGHT: f32 = 600.0;
-/// Minimum logical panel width required to show the two-column Home layout.
-pub const COMPACT_WIDTH_THRESHOLD: f32 = OMACAST_WIDTH;
+pub const SHELF_WIDTH: f32 = 744.0;
+pub const SHELF_ONE_ROW_HEIGHT: f32 = 232.0;
+pub const SHELF_TWO_ROW_HEIGHT: f32 = 326.0;
+pub const SHELF_COLUMNS: usize = 5;
+pub const MAX_SHELF_SLOTS: usize = kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS;
+pub const SHELF_HEADER_HEIGHT: f32 = 52.0;
+pub const SHELF_HEADING_HEIGHT: f32 = 36.0;
+pub const SHELF_TILE_HEIGHT: f32 = 86.0;
+pub const SHELF_BOTTOM_INSET: f32 = 14.0;
+pub const SHELF_FOOTER_HEIGHT: f32 = 40.0;
+pub const SHELF_INSET_X: f32 = 16.0;
+pub const SHELF_GAP: f32 = 8.0;
+pub const SEARCH_ROW_HEIGHT: f32 = 32.0;
+pub const SEARCH_ROW_GAP: f32 = 2.0;
+pub const SEARCH_MIN_VISIBLE_ROWS: usize = 4;
+pub const SEARCH_MAX_VISIBLE_ROWS: usize = 8;
+pub const BROWSE_TARGET_HEIGHT: f32 = 460.0;
+
+/// Logical width of the centered launcher panel.
+pub const OMACAST_WIDTH: f32 = SHELF_WIDTH;
+/// Logical height of the two-row launcher shelf panel.
+pub const OMACAST_HEIGHT: f32 = SHELF_TWO_ROW_HEIGHT;
+/// Minimum logical panel width required for standard layout.
+pub const COMPACT_WIDTH_THRESHOLD: f32 = 520.0;
+
+pub const ALL_APPS_BUTTON_KEY: &str = "startmenu-all-apps-btn";
+pub const EDIT_PINS_BUTTON_KEY: &str = "startmenu-edit-pins-btn";
+pub const SHELF_CONTAINER_KEY: &str = "startmenu-pin-shelf";
 
 /// Stable Rune element key for the search query input field.
 pub const QUERY_FIELD_KEY: &str = "startmenu-query";
@@ -100,15 +125,80 @@ pub const PAGE_STEP: isize = 6;
 /// Logical `(width, height)` of the elevated launcher card.
 #[must_use]
 pub const fn panel_size() -> (f32, f32) {
-    (OMACAST_WIDTH, OMACAST_HEIGHT)
+    (SHELF_WIDTH, SHELF_ONE_ROW_HEIGHT)
+}
+
+#[must_use]
+pub fn shelf_row_count(pin_count: usize) -> usize {
+    if pin_count > SHELF_COLUMNS { 2 } else { 1 }
+}
+
+#[must_use]
+pub fn shelf_tile_height_for_scale(font_scale: f32) -> f32 {
+    let scale = if font_scale.is_finite() {
+        font_scale.max(1.0)
+    } else {
+        1.0
+    };
+    (SHELF_TILE_HEIGHT * scale).round()
+}
+
+#[must_use]
+pub fn shelf_panel_height_for_scale(pin_count: usize, font_scale: f32) -> f32 {
+    let scale = if font_scale.is_finite() {
+        font_scale.max(1.0)
+    } else {
+        1.0
+    };
+    let rows = shelf_row_count(pin_count);
+    let header_h = (SHELF_HEADER_HEIGHT * scale).round();
+    let heading_h = (SHELF_HEADING_HEIGHT * scale).round();
+    let footer_h = (SHELF_FOOTER_HEIGHT * scale).round();
+    let tile_h = shelf_tile_height_for_scale(scale);
+    let grid_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * SHELF_GAP;
+    4.0 + header_h + heading_h + grid_h + SHELF_BOTTOM_INSET + footer_h
+}
+
+#[must_use]
+pub fn shelf_panel_height(pin_count: usize) -> f32 {
+    shelf_panel_height_for_scale(pin_count, 1.0)
+}
+
+#[must_use]
+pub fn panel_anchor_top(viewport_h: f32, top_inset: f32) -> f32 {
+    let inset = if top_inset.is_finite() {
+        top_inset.max(0.0)
+    } else {
+        0.0
+    };
+    if !viewport_h.is_finite() || viewport_h <= 0.0 {
+        return inset;
+    }
+    let spare = (viewport_h - inset - SHELF_TWO_ROW_HEIGHT).max(0.0);
+    let top_gap = (spare * 0.28).round().min(120.0);
+    inset + top_gap
+}
+
+#[must_use]
+pub fn max_panel_height_for_viewport(viewport_h: f32, top_inset: f32) -> f32 {
+    let inset = if top_inset.is_finite() {
+        top_inset.max(0.0)
+    } else {
+        0.0
+    };
+    if !viewport_h.is_finite() || viewport_h <= 0.0 {
+        return BROWSE_TARGET_HEIGHT;
+    }
+    let anchor = panel_anchor_top(viewport_h, inset);
+    (viewport_h - anchor - 8.0).max(SHELF_ONE_ROW_HEIGHT.min((viewport_h - inset).max(160.0)))
 }
 
 #[must_use]
 pub fn effective_panel_width(viewport_w: f32) -> f32 {
     if viewport_w.is_finite() && viewport_w > 0.0 {
-        OMACAST_WIDTH.min(viewport_w)
+        SHELF_WIDTH.min(viewport_w)
     } else {
-        OMACAST_WIDTH
+        SHELF_WIDTH
     }
 }
 
@@ -120,8 +210,7 @@ pub fn is_compact_width(viewport_w: f32) -> bool {
 /// Active Start Menu body mode when the search query is empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewMode {
-    /// Two-column Start Menu: left Menu/Apps tree (with collapsible Recent folder) + right
-    /// 3×3 or 4×4 Pinned quick-launch tile grid with `Ctrl+1..9` shortcuts.
+    /// Five-column pin shelf with up to ten `Ctrl+1..0` quick-launch slots.
     Home,
     /// Full-width submenu / category browser with clickable breadcrumb navigation.
     Browse {
@@ -214,7 +303,7 @@ pub struct PinnedTile {
     pub detail: String,
     /// Typed action triggered on activation.
     pub action_kind: LauncherActionKind,
-    /// Single-digit `Ctrl+1..9` shortcut badge for the first 9 pinned tiles.
+    /// Single-digit `Ctrl+1..0` shortcut badge for the ten active shelf slots.
     pub shortcut: Option<&'static str>,
 }
 
@@ -310,6 +399,12 @@ pub const LAUNCH_RETRY_BUTTON_KEY: &str = "startmenu-launch-retry";
 pub const LAUNCH_REMOVE_RECENT_BUTTON_KEY: &str = "startmenu-launch-remove-recent";
 pub const UNPIN_UNDO_BUTTON_KEY: &str = "startmenu-unpin-undo";
 pub const BROWSE_APPS_EMPTY_KEY: &str = "startmenu-browse-apps-btn";
+
+#[derive(Clone, Debug)]
+struct PendingPinMutation {
+    seq: u64,
+    before: kylver_services::PinStore,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UndoablePin {
@@ -408,6 +503,13 @@ pub struct StartMenuState {
     /// Scrollbar handle for the Browse and Search full-width lists.
     pub list_bar: ScrollBar,
     pub(crate) pinned_metrics: paging::ListMetrics,
+    pub edit_pins: bool,
+    pub shelf_drag: shelf_drag::PinShelfDragState,
+    pub query_generation: u64,
+    pub now_override: Option<u64>,
+    pin_mutation_seq: u64,
+    last_host_pin_seq: u64,
+    pending_pin_mutations: std::collections::VecDeque<PendingPinMutation>,
 
     pending_actions: Vec<ShellAction>,
     pending_reveal_pin: Option<String>,
@@ -419,6 +521,7 @@ pub struct StartMenuState {
     last_pointer_pos: Option<(f32, f32)>,
     keyboard_selection: bool,
     last_slices: Option<SliceRevisions>,
+    last_history_rev: u64,
     shell_fonts: Option<ShellFonts>,
     has_rendered_since_show: AtomicBool,
 }
@@ -440,6 +543,7 @@ impl StartMenuState {
     pub fn new(look: KylverLook, mut launcher: LauncherSnapshot, config: LauncherConfig) -> Self {
         let active_theme_name = look.name.clone();
         augment_menu_tree(&mut launcher.menu_tree);
+        let last_history_rev = launcher.launcher_history.revision();
         let mut state = Self {
             look,
             active_theme_name,
@@ -451,7 +555,7 @@ impl StartMenuState {
             viewport_size: None,
             visible: false,
             mode: ViewMode::Home,
-            home_focus: HomeFocus::Menu,
+            home_focus: HomeFocus::Pinned,
             active_menu: "root".to_owned(),
             nav_stack: Vec::new(),
             query: TextEdit::new(""),
@@ -479,6 +583,13 @@ impl StartMenuState {
             pinned_bar: ScrollBar::always(),
             list_bar: ScrollBar::always(),
             pinned_metrics: paging::ListMetrics::default(),
+            edit_pins: false,
+            shelf_drag: shelf_drag::PinShelfDragState::default(),
+            query_generation: 0,
+            now_override: None,
+            pin_mutation_seq: 0,
+            last_host_pin_seq: 0,
+            pending_pin_mutations: std::collections::VecDeque::new(),
             pending_actions: Vec::new(),
             pending_reveal_pin: None,
             selection_missing: selection::PaneInvalidation::default(),
@@ -489,6 +600,7 @@ impl StartMenuState {
             last_pointer_pos: None,
             keyboard_selection: false,
             last_slices: None,
+            last_history_rev,
             shell_fonts: None,
             has_rendered_since_show: AtomicBool::new(false),
         };
@@ -523,7 +635,66 @@ impl StartMenuState {
 
     #[must_use]
     pub fn viewport_width(&self) -> f32 {
-        self.viewport_size.map_or(OMACAST_WIDTH, |(w, _)| w)
+        self.viewport_size.map_or(SHELF_WIDTH, |(w, _)| w)
+    }
+
+    #[must_use]
+    pub fn viewport_height(&self) -> f32 {
+        self.viewport_size.map_or(900.0, |(_, h)| h)
+    }
+
+    #[must_use]
+    pub fn desired_panel_height(&self, viewport_h: f32) -> f32 {
+        self.desired_panel_height_for_scale(viewport_h, self.look.font_scale())
+    }
+
+    #[must_use]
+    pub fn desired_panel_height_for_scale(&self, viewport_h: f32, font_scale: f32) -> f32 {
+        let max_h = max_panel_height_for_viewport(viewport_h, self.effective_top_inset());
+        let scale = if font_scale.is_finite() {
+            font_scale.max(1.0)
+        } else {
+            1.0
+        };
+        let target = if self.is_searching() {
+            let min_rows = if self.pinned_tiles.len() > SHELF_COLUMNS {
+                6
+            } else {
+                SEARCH_MIN_VISIBLE_ROWS
+            };
+            let visible_rows = self
+                .search_rows
+                .len()
+                .clamp(min_rows, SEARCH_MAX_VISIBLE_ROWS);
+            let rows_h = if self.search_rows.is_empty() {
+                shelf_tile_height_for_scale(scale) + 24.0
+            } else {
+                let row_h = (SEARCH_ROW_HEIGHT * scale).round();
+                visible_rows as f32 * row_h
+                    + visible_rows.saturating_sub(1) as f32 * SEARCH_ROW_GAP
+                    + 16.0
+            };
+            let banner_h =
+                if self.disabled_provider_notice().is_some() && !self.search_rows.is_empty() {
+                    46.0
+                } else {
+                    0.0
+                };
+            let scope_header_h = if self.search_scope_route().is_some() {
+                32.0
+            } else {
+                0.0
+            };
+            let header_h = (SHELF_HEADER_HEIGHT * scale).round();
+            let footer_h = (SHELF_FOOTER_HEIGHT * scale).round();
+            4.0 + header_h + banner_h + scope_header_h + rows_h + footer_h
+        } else {
+            match self.mode {
+                ViewMode::Home => shelf_panel_height_for_scale(self.pinned_tiles.len(), scale),
+                ViewMode::Browse { .. } => BROWSE_TARGET_HEIGHT,
+            }
+        };
+        target.min(max_h)
     }
 
     #[must_use]
@@ -608,8 +779,11 @@ impl StartMenuState {
 
     fn reset_hidden_state(&mut self) {
         self.clear_context_menu_raw();
+        self.edit_pins = false;
+        self.shelf_drag.cancel();
         self.reset_pointer_tracking();
         self.query.clear();
+        self.query_generation = self.query_generation.wrapping_add(1);
         self.clear_status_hint_preserving_pending_launch();
         self.pending_reveal_pin = None;
         self.selection_missing.clear_all();
@@ -664,23 +838,11 @@ impl StartMenuState {
         self.context_menu_origin = None;
     }
 
-    /// Opens the right-click context menu (`Pin to Start` / `Unpin from Start`) for `item_id`.
-    pub fn open_context_menu(
-        &mut self,
-        item_id: String,
-        label: String,
-        is_container: bool,
-        origin: ContextMenuOrigin,
-        point: PointerPress,
-    ) {
-        self.context_menu_origin = Some(self.capture_context_menu_origin(&item_id, origin));
-        self.context_menu = Some(ContextMenuState {
-            item_id,
-            label,
-            is_container,
-            origin,
-            point,
-        });
+    /// Opens the right-click context menu (`Pin to Start` / `Unpin from Start`) for `menu.item_id`.
+    pub fn open_context_menu(&mut self, menu: ContextMenuState) {
+        self.context_menu_origin =
+            Some(self.capture_context_menu_origin(&menu.item_id, menu.origin));
+        self.context_menu = Some(menu);
     }
 
     /// Dismisses the launcher, resets transient state, and emits [`ShellAction::HideLauncher`].
@@ -733,6 +895,26 @@ pub fn tree_row_key(item_id: &str) -> String {
 #[must_use]
 pub fn pinned_tile_key(item_id: &str) -> String {
     format!("startmenu-pin-{item_id}")
+}
+
+#[must_use]
+pub fn pin_grip_key(item_id: &str) -> String {
+    format!("startmenu-pin-grip-{item_id}")
+}
+
+#[must_use]
+pub fn pin_move_earlier_key(item_id: &str) -> String {
+    format!("startmenu-pin-earlier-{item_id}")
+}
+
+#[must_use]
+pub fn pin_move_later_key(item_id: &str) -> String {
+    format!("startmenu-pin-later-{item_id}")
+}
+
+#[must_use]
+pub fn pin_remove_key(item_id: &str) -> String {
+    format!("startmenu-pin-remove-{item_id}")
 }
 
 /// Stable Rune element key for a Browse or Search list row at `index`.

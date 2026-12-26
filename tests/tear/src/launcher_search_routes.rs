@@ -7,9 +7,10 @@ mod routes;
 mod search;
 
 use kylver_services::launcher::{
-    AppBadge, BuiltInMenuRoute, DesktopApp, LauncherSnapshot, MenuItem, MenuTree, OpenWindowEntry,
-    PinStore, RecentFile, ResolvedRoute, build_exec_command, build_kylver_menu_tree,
-    fuzzy_subsequence_score, matches_query, parse_exec_argv, strip_desktop_field_codes,
+    AppBadge, BuiltInMenuRoute, DesktopApp, LauncherSnapshot, MAX_PIN_SHORTCUT_SLOTS, MenuItem,
+    MenuTree, OpenWindowEntry, PinStore, RecentFile, ResolvedRoute, build_exec_command,
+    build_kylver_menu_tree, digit_to_pin_index, fuzzy_subsequence_score, matches_query,
+    parse_exec_argv, pin_slot_label, strip_desktop_field_codes,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -93,10 +94,12 @@ impl LauncherApp {
             apps: self.apps.clone(),
             open_windows: self.windows.clone(),
             recent_files: self.recent.clone(),
+            recent_files_status: Default::default(),
             pins: self.pins.clone(),
             menu_tree,
             theme_palettes: Default::default(),
             command_history: Default::default(),
+            launcher_history: Default::default(),
             path_executables: Vec::new(),
         }
     }
@@ -378,6 +381,7 @@ impl Test for LauncherSearchRoutesTest {
         let tree = &snap.menu_tree;
 
         check_tree(tree)?;
+        check_pins(&snap)?;
         for id in &tree.order {
             let item = &tree.items[id];
             if item.id == "root" {
@@ -425,6 +429,49 @@ fn check_tree(tree: &MenuTree) -> Result<(), Failure> {
         ));
     }
     Ok(())
+}
+
+fn assert_cond(cond: bool, name: &'static str, msg: impl Into<String>) -> Result<(), Failure> {
+    if cond {
+        Ok(())
+    } else {
+        Err(Failure::assert(name.to_owned(), msg.into()))
+    }
+}
+
+fn check_pins(snap: &LauncherSnapshot) -> Result<(), Failure> {
+    let resolved = snap.pins.resolve_entries(&snap.menu_tree);
+    let assigned: Vec<u8> = resolved.iter().filter_map(|r| r.shortcut_slot).collect();
+    assert_cond(
+        assigned.len() <= MAX_PIN_SHORTCUT_SLOTS,
+        "pin-shelf-cap",
+        format!(
+            "assigned {} slots > {MAX_PIN_SHORTCUT_SLOTS}",
+            assigned.len()
+        ),
+    )?;
+    let unavailable_has_slot = resolved
+        .iter()
+        .any(|r| !r.available && r.shortcut_slot.is_some());
+    assert_cond(
+        !unavailable_has_slot,
+        "unavailable-pin-no-slot",
+        "unavailable pin consumed a shortcut digit",
+    )?;
+    let tenth_ok = assigned.len() != MAX_PIN_SHORTCUT_SLOTS
+        || (pin_slot_label(10) == Some("0") && digit_to_pin_index('0') == Some(9));
+    assert_cond(
+        tenth_ok,
+        "pin-slot-10-ctrl-0",
+        "tenth pin slot must map to digit 0",
+    )?;
+    let full_rejects =
+        assigned.len() < MAX_PIN_SHORTCUT_SLOTS || !snap.pins.can_pin_on_shelf(&snap.menu_tree);
+    assert_cond(
+        full_rejects,
+        "full-shelf-rejects-new-pin",
+        "can_pin_on_shelf returned true when shelf is full",
+    )
 }
 
 fn check_item(tree: &MenuTree, item: &MenuItem) -> Result<(), Failure> {

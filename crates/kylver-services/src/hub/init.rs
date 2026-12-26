@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::{
@@ -12,11 +12,11 @@ use super::{
 use crate::{
     BluetoothService, ClipboardHistoryPaths, ClipboardHistoryService, ClockSnapshot,
     CommandHistoryStore, DEFAULT_ICON_CACHE_CAPACITY, Fcitx5Service, HostDetectEnv,
-    HostReloadRunner, IdleService, KylverCompositorSnapshot, LauncherSnapshot, MediaService,
-    MonitorBrightnessService, MonitorSnapshot, NetworkService, NotificationPaths,
-    NotificationService, PipeWireService, PolkitAgent, PortalPickerService, PowerService,
-    SYSTEM_FLATPAK_APP_DIR, ShellConfig, SyncService, ThemePaletteSummary, ThemeService,
-    ThumbnailManager, TrayService, XdgIconCache, clipboard_history, notifications,
+    HostReloadRunner, IdleService, KylverCompositorSnapshot, LauncherHistoryStore,
+    LauncherSnapshot, MediaService, MonitorBrightnessService, MonitorSnapshot, NetworkService,
+    NotificationPaths, NotificationService, PipeWireService, PolkitAgent, PortalPickerService,
+    PowerService, SYSTEM_FLATPAK_APP_DIR, ShellConfig, SyncService, ThemePaletteSummary,
+    ThemeService, ThumbnailManager, TrayService, XdgIconCache, clipboard_history, notifications,
     scan_path_executables_from, sync,
 };
 
@@ -61,6 +61,7 @@ impl ServiceHub {
         monitors.attach_runtime(handle.clone());
 
         let (startup, seed) = Startup::load(&paths, monitors);
+        let launcher_history = seed.launcher.launcher_history.clone();
         let initial_wallpapers =
             crate::theme::discover_wallpaper_paths(startup.theme.wallpaper_dirs());
         let (initial, decorations) = startup.snapshot(&paths, seed);
@@ -92,6 +93,9 @@ impl ServiceHub {
             sync: startup.sync,
             input_store: startup.input_store,
             sync_trigger_tx: Mutex::new(None),
+            launcher_history,
+            pins_write_lock: Mutex::new(()),
+            pins_write_rev: AtomicU64::new(0),
             paths,
             running: Arc::new(AtomicBool::new(false)),
             session_running: Arc::new(AtomicBool::new(false)),
@@ -317,6 +321,10 @@ impl ServicePaths {
             .map(CommandHistoryStore::load_from_path)
             .unwrap_or_default();
         let path_executables = scan_path_executables_from(&self.path_dirs);
+        let launcher_history = self
+            .launcher_history
+            .clone()
+            .map_or_else(LauncherHistoryStore::in_memory, LauncherHistoryStore::open);
         let launcher = LauncherSnapshot::load_from_with_themes(
             &self.app_dirs,
             self.pins.as_deref(),
@@ -327,7 +335,8 @@ impl ServicePaths {
             &theme_names,
         )
         .with_theme_palettes(theme_palettes)
-        .with_command_runner_data(command_history, path_executables);
+        .with_command_runner_data(command_history, path_executables)
+        .with_launcher_history(launcher_history);
 
         ShellSeed {
             config,

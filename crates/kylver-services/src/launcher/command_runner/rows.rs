@@ -121,6 +121,9 @@ impl CommandSource<'_> {
             pinned: false,
             score,
             section: RowSection::Command,
+            match_ranges: Vec::new(),
+            detail_match_ranges: Vec::new(),
+            last_launched: None,
         }
     }
 }

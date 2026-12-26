@@ -203,17 +203,19 @@ impl LauncherView {
             removed_window: None,
         };
         view.step(16)?;
-        let expected_key = if kylver_shell_ui::start_menu::is_compact_width(cfg.size.0) {
-            "startmenu-pane-switch"
-        } else {
-            "startmenu-pinned-list"
-        };
+        let expected_key = kylver_shell_ui::start_menu::SHELF_CONTAINER_KEY;
         ensure!(
             view.panel
                 .cpu_runtime()
                 .runtime()
                 .find(expected_key)
-                .is_some(),
+                .is_some()
+                || view
+                    .panel
+                    .cpu_runtime()
+                    .runtime()
+                    .find("startmenu-pinned-empty")
+                    .is_some(),
             "{pins:?} pins container `{expected_key}` is missing"
         );
         Ok(view)

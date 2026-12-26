@@ -371,6 +371,7 @@ struct HostRuntime<T: HostTransport> {
     clipboard_copy_seq: u64,
     launch_reply_tx: Option<Sender<LaunchOutcome>>,
     launch_seq: u64,
+    pin_result_seq: u64,
     bar_factory: Option<BarDriverFactory>,
     cutouts: DisplayCutouts,
     bar_anchors: Arc<BarAnchorRegistry>,

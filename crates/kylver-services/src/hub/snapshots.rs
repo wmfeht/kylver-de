@@ -144,23 +144,36 @@ impl ServiceHubInner {
         &self,
         update: impl FnOnce(&mut ShellSnapshot) -> Vec<ServiceSlice>,
     ) {
-        let (updated, changed_slices) = {
-            let mut guard = self
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let next = Arc::make_mut(&mut *guard);
-            let changed = update(next);
-            if changed.is_empty() {
-                return;
-            }
-            for &slice in &changed {
-                next.slices.bump(slice);
-            }
-            next.revision = next.revision.saturating_add(1);
-            (Arc::clone(&*guard), changed)
-        };
+        if let Some((updated, changed_slices)) = self.apply_slice_update(update) {
+            self.notify_subscribers(&updated, &changed_slices);
+        }
+    }
 
+    pub(super) fn apply_slice_update(
+        &self,
+        update: impl FnOnce(&mut ShellSnapshot) -> Vec<ServiceSlice>,
+    ) -> Option<(Arc<ShellSnapshot>, Vec<ServiceSlice>)> {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = Arc::make_mut(&mut *guard);
+        let changed = update(next);
+        if changed.is_empty() {
+            return None;
+        }
+        for &slice in &changed {
+            next.slices.bump(slice);
+        }
+        next.revision = next.revision.saturating_add(1);
+        Some((Arc::clone(&*guard), changed))
+    }
+
+    pub(super) fn notify_subscribers(
+        &self,
+        updated: &Arc<ShellSnapshot>,
+        changed_slices: &[ServiceSlice],
+    ) {
         let listeners: Vec<Subscriber> = self
             .subscribers
             .lock()
@@ -174,7 +187,7 @@ impl ServiceHubInner {
             .map(|entry| Arc::clone(&entry.listener))
             .collect();
         for listener in listeners {
-            listener(&updated);
+            listener(updated);
         }
     }
 

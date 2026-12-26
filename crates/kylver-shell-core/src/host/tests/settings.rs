@@ -146,6 +146,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         clipboard_copy_seq: 0,
         launch_reply_tx: None,
         launch_seq: 0,
+        pin_result_seq: 0,
         bar_factory: None,
         cutouts: DisplayCutouts::empty(),
         bar_anchors: Arc::new(BarAnchorRegistry::new()),

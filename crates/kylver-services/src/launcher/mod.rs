@@ -8,7 +8,10 @@ pub mod actions;
 pub mod apps;
 pub mod calculator;
 pub mod command_runner;
+pub mod fzf;
+pub mod history;
 pub mod model;
+pub mod pin_slots;
 pub mod pins;
 pub mod provider;
 pub mod recent;
@@ -45,14 +48,21 @@ pub use command_runner::{
     build_command_runner_rows, default_command_history_path, parse_command_runner_query,
     scan_path_executables, scan_path_executables_from,
 };
+pub use fzf::{FzfMatch, compare_match_score, fzf_score, fzf_score_token};
+pub use history::{
+    LAUNCHER_HISTORY_MAX_ENTRIES, LAUNCHER_HISTORY_MAX_TOTAL_RANK, LAUNCHER_HISTORY_VERSION,
+    LauncherHistoryData, LauncherHistoryEntry, LauncherHistoryStore, default_launcher_history_path,
+    frecency_boost,
+};
 pub use model::{
     AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, DesktopApp, DisplayRow,
     LauncherActionKind, MenuItem, MenuKind, MenuTree, OpenWindowEntry, PowerActionKind, RecentFile,
     RowSection,
 };
 pub use pins::{
-    MAX_PIN_SHORTCUT_SLOTS, PinEntry, PinStore, PinTarget, PinnedChild, RemovedPin, ResolvedPin,
-    assign_pin_shortcut_slots, default_pins_path,
+    MAX_PIN_SHORTCUT_SLOTS, PIN_SLOT_DIGITS, PIN_SLOT_LABELS, PinEntry, PinStore, PinTarget,
+    PinnedChild, RemovedPin, ResolvedPin, assign_pin_shortcut_slots, default_pins_path,
+    digit_to_pin_index, pin_slot_digit, pin_slot_label, pin_slot_shortcut,
 };
 pub use provider::{DEFAULT_PROVIDER_PRIORITY, ProviderRegistry, SearchContext, SearchProvider};
 pub use recent::{
@@ -65,11 +75,11 @@ pub use routes::{
     parse_route_input, resolve_route,
 };
 pub use search::{
-    MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuTreeProvider, OPEN_WINDOW_PROVIDER_ID,
-    OPEN_WINDOW_PROVIDER_PRIORITY, OpenWindowProvider, RECENT_FILE_PROVIDER_ID,
-    RECENT_FILE_PROVIDER_PRIORITY, RecentFileProvider, build_display_rows, built_in_registry,
-    fuzzy_subsequence_score, leaf_id_for, matches_query, name_search_text, search_launcher,
-    search_score, searchable_token,
+    DisplayRowRequest, MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuTreeProvider,
+    OPEN_WINDOW_PROVIDER_ID, OPEN_WINDOW_PROVIDER_PRIORITY, OpenWindowProvider,
+    RECENT_FILE_PROVIDER_ID, RECENT_FILE_PROVIDER_PRIORITY, RecentFileProvider, build_display_rows,
+    built_in_registry, fuzzy_subsequence_score, leaf_id_for, matches_query, name_search_text,
+    search_launcher, search_score, searchable_token,
 };
 pub use settings_pages::{
     SETTINGS_DESTINATIONS, SettingsDestination, direct_launcher_settings_destinations,
@@ -117,6 +127,15 @@ pub struct LauncherSnapshot {
     pub command_history: CommandHistoryStore,
     /// Cached deduplicated sorted `$PATH` executable basenames for `>` command completion.
     pub path_executables: Vec<String>,
+    pub launcher_history: LauncherHistoryStore,
+}
+
+pub struct SearchRequest<'a> {
+    pub registry: &'a ProviderRegistry,
+    pub active_menu: &'a str,
+    pub query: &'a str,
+    pub cfg: &'a LauncherConfig,
+    pub now_unix: u64,
 }
 
 pub(crate) struct LoadFromParams<'a, S: AsRef<str>> {
@@ -150,6 +169,7 @@ impl LauncherSnapshot {
             theme_palettes: bundled_theme_palettes(),
             command_history: CommandHistoryStore::default(),
             path_executables: Vec::new(),
+            launcher_history: LauncherHistoryStore::in_memory(),
         }
     }
 
@@ -237,6 +257,7 @@ impl LauncherSnapshot {
             theme_palettes,
             command_history: CommandHistoryStore::default(),
             path_executables: Vec::new(),
+            launcher_history: LauncherHistoryStore::in_memory(),
         }
     }
 
@@ -263,6 +284,12 @@ impl LauncherSnapshot {
         self
     }
 
+    #[must_use]
+    pub fn with_launcher_history(mut self, launcher_history: LauncherHistoryStore) -> Self {
+        self.launcher_history = launcher_history;
+        self
+    }
+
     /// Searches and builds ordered [`DisplayRow`] results for `active_menu` and `query`.
     #[must_use]
     pub fn search(
@@ -286,26 +313,42 @@ impl LauncherSnapshot {
         query: &str,
         cfg: &LauncherConfig,
     ) -> Vec<DisplayRow> {
-        if query.trim().is_empty() {
-            return build_display_rows(
-                &self.menu_tree,
-                &self.pins,
-                &self.open_windows,
-                &self.recent_files,
-                active_menu,
-                "",
-                cfg.show_open_windows,
-            );
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.search_with_registry_at(&SearchRequest {
+            registry,
+            active_menu,
+            query,
+            cfg,
+            now_unix,
+        })
+    }
+
+    #[must_use]
+    pub fn search_with_registry_at(&self, req: &SearchRequest<'_>) -> Vec<DisplayRow> {
+        if req.query.trim().is_empty() {
+            return build_display_rows(&DisplayRowRequest {
+                tree: &self.menu_tree,
+                pins: &self.pins,
+                open_windows: &self.open_windows,
+                recent_files: &self.recent_files,
+                active_menu: req.active_menu,
+                query: "",
+                show_open_windows: req.cfg.show_open_windows,
+            });
         }
         let ctx = SearchContext::new(
             self,
-            active_menu,
-            query,
-            cfg.show_open_windows,
-            cfg.enable_calculator,
-            cfg.enable_command_runner,
-        );
-        registry.search(&ctx)
+            req.active_menu,
+            req.query,
+            req.cfg.show_open_windows,
+            req.cfg.enable_calculator,
+            req.cfg.enable_command_runner,
+        )
+        .with_now(req.now_unix);
+        req.registry.search(&ctx)
     }
 
     /// Resolves a route string or JSON payload against [`Self::menu_tree`].

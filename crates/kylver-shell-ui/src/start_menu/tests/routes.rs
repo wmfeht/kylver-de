@@ -319,19 +319,6 @@ fn modal_routes_and_menu_tree_modal_items_emit_open_modal_cleanly() {
     }
 }
 
-fn walk_tree_ids(menu: &mut MenuPanel) -> Vec<String> {
-    let mut visited = Vec::new();
-    let count = menu.state().tree_rows.len();
-    for idx in 0..count {
-        let sel = menu.state().tree_selected;
-        visited.push(menu.state().tree_rows[sel].item_id.clone());
-        if idx + 1 < count {
-            menu.press(Key::Down);
-        }
-    }
-    visited
-}
-
 fn assert_route_aliases(cases: &[(&str, &str)]) {
     for &(alias, expected_key) in cases {
         let mut state = fixture_state();
@@ -344,16 +331,33 @@ fn assert_route_aliases(cases: &[(&str, &str)]) {
     }
 }
 
+fn collect_browse_ids(menu: &mut MenuPanel) -> Vec<String> {
+    let count = menu.state().browse_rows.len();
+    let mut visited = Vec::with_capacity(count);
+    for idx in 0..count {
+        visited.push(
+            menu.state().browse_rows[menu.state().browse_selected]
+                .item_id
+                .clone(),
+        );
+        if idx + 1 < count {
+            menu.press(Key::Down);
+        }
+    }
+    visited
+}
+
 #[test]
 fn keyboard_reaches_every_retained_home_and_session_action_and_aliases_resolve() {
     let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
+    menu.click(ALL_APPS_BUTTON_KEY, FRAME);
     assert_eq!(
-        walk_tree_ids(&mut menu),
+        collect_browse_ids(&mut menu),
         vec![
             "apps",
             "windows",
-            RECENT_FOLDER_ID,
+            "recent",
             "appearance",
             "utilities",
             "settings",
@@ -363,7 +367,7 @@ fn keyboard_reaches_every_retained_home_and_session_action_and_aliases_resolve()
 
     menu.press(Key::Enter);
     assert_eq!(
-        walk_tree_ids(&mut menu),
+        collect_browse_ids(&mut menu),
         vec![
             "session.lock",
             "session.suspend",
@@ -374,9 +378,12 @@ fn keyboard_reaches_every_retained_home_and_session_action_and_aliases_resolve()
     );
 
     menu.press(Key::Backspace);
-    assert_eq!(menu.state().menu_folder, "root");
+    assert!(matches!(
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "root"
+    ));
     assert_eq!(
-        menu.state().tree_rows[menu.state().tree_selected].item_id,
+        menu.state().browse_rows[menu.state().browse_selected].item_id,
         "session"
     );
 

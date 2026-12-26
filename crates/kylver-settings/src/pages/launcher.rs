@@ -5,7 +5,7 @@
 //! provider reload.
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_services::{MAX_RECENT_LIMIT, assign_pin_shortcut_slots};
+use kylver_services::{MAX_RECENT_LIMIT, assign_pin_shortcut_slots, pin_slot_shortcut};
 use rune::{Color, Cursor, Drag, El, Phase, Tx, col, el, row, text};
 
 use crate::controls::{
@@ -586,8 +586,10 @@ fn append_pin_badges(mut item_row: El, look: &KylverLook, spec: &PinRowSpec<'_>)
     }
     if !spec.item.available {
         item_row = item_row.child(badge_pill(look, "Unavailable", BadgeTone::Warning));
-    } else if let Some(slot) = spec.shortcut_slot {
-        item_row = item_row.child(badge_pill(look, format!("Ctrl+{slot}"), BadgeTone::Muted));
+    } else if let Some(shortcut) = spec.shortcut_slot.and_then(pin_slot_shortcut) {
+        item_row = item_row.child(badge_pill(look, shortcut, BadgeTone::Muted));
+    } else {
+        item_row = item_row.child(badge_pill(look, "Off-shelf", BadgeTone::Warning));
     }
     item_row
 }

@@ -14,7 +14,8 @@ use kylver_services::{
 };
 use kylver_shell_core::{ShellAction, ShellDispatcher, SurfaceContext};
 use kylver_shell_ui::start_menu::{
-    ContextMenuOrigin, HomeFocus, START_MENU_ID, StartMenuState, TreeRowKind, ViewMode,
+    ContextMenuOrigin, ContextMenuState, HomeFocus, START_MENU_ID, StartMenuState, TreeRowKind,
+    ViewMode,
 };
 use rune::{Key, KeyEvent, Mods, PointerPress};
 use serde::{Deserialize, Serialize};
@@ -374,25 +375,25 @@ impl StartMenuApp {
 
     fn tree_context(&mut self, idx: usize) {
         if let Some(row) = self.state.tree_rows.get(idx).cloned() {
-            self.state.open_context_menu(
-                row.item_id,
-                row.label,
-                row.is_folder,
-                ContextMenuOrigin::MenuItem,
-                PointerPress { x: 120.0, y: 80.0 },
-            );
+            self.state.open_context_menu(ContextMenuState {
+                item_id: row.item_id,
+                label: row.label,
+                is_container: row.is_folder,
+                origin: ContextMenuOrigin::MenuItem,
+                point: PointerPress { x: 120.0, y: 80.0 },
+            });
         }
     }
 
     fn pin_context(&mut self, idx: usize) {
         if let Some(tile) = self.state.pinned_tiles.get(idx).cloned() {
-            self.state.open_context_menu(
-                tile.item_id,
-                tile.label,
-                false,
-                ContextMenuOrigin::PinnedTile { index: idx },
-                PointerPress { x: 420.0, y: 120.0 },
-            );
+            self.state.open_context_menu(ContextMenuState {
+                item_id: tile.item_id,
+                label: tile.label,
+                is_container: false,
+                origin: ContextMenuOrigin::PinnedTile { index: idx },
+                point: PointerPress { x: 420.0, y: 120.0 },
+            });
         }
     }
 

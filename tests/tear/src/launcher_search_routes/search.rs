@@ -2,7 +2,8 @@
 
 use super::{LauncherAction, LauncherApp};
 use kylver_services::launcher::{
-    DisplayRow, LauncherSnapshot, RowSection, build_display_rows, search_launcher,
+    DisplayRow, DisplayRowRequest, LauncherSnapshot, RowSection, build_display_rows,
+    search_launcher,
 };
 use std::collections::BTreeSet;
 use tear_host::Choice;
@@ -29,6 +30,7 @@ pub(super) fn check(
 
         check_unique(&rows, active_menu, query)?;
         check_scope(&snap, &rows, active_menu)?;
+        check_match_ranges(&rows)?;
     } else {
         check_empty_query(app, active_menu, &rows)?;
     }
@@ -73,6 +75,59 @@ fn check_unique(
                 ),
             ));
         }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum RangeField {
+    Label,
+    Detail,
+}
+
+impl RangeField {
+    fn inspect(self, row: &DisplayRow) -> (&str, &[(usize, usize)], &str, &str) {
+        match self {
+            Self::Label => (
+                &row.label,
+                &row.match_ranges,
+                "valid-label-match-ranges",
+                "match_ranges",
+            ),
+            Self::Detail => (
+                &row.detail,
+                &row.detail_match_ranges,
+                "valid-detail-match-ranges",
+                "detail_match_ranges",
+            ),
+        }
+    }
+}
+
+fn is_valid_range(text: &str, (s, e): (usize, usize)) -> bool {
+    if s > e || e > text.len() {
+        return false;
+    }
+    text.is_char_boundary(s) && text.is_char_boundary(e)
+}
+
+fn check_field_ranges(row: &DisplayRow, field: RangeField) -> Result<(), (String, String)> {
+    let (text, ranges, check_name, name) = field.inspect(row);
+    for &range in ranges {
+        if !is_valid_range(text, range) {
+            return Err((
+                check_name.to_owned(),
+                format!("invalid {name} {range:?} for {text:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_match_ranges(rows: &[DisplayRow]) -> Result<(), (String, String)> {
+    for r in rows {
+        check_field_ranges(r, RangeField::Label)?;
+        check_field_ranges(r, RangeField::Detail)?;
     }
     Ok(())
 }
@@ -174,15 +229,15 @@ fn display_rows(
     show_open_windows: bool,
 ) -> Result<Vec<DisplayRow>, (String, String)> {
     let rows = search_launcher(snap, active_menu, query, show_open_windows);
-    let direct = build_display_rows(
-        &snap.menu_tree,
-        &snap.pins,
-        &snap.open_windows,
-        &snap.recent_files,
+    let direct = build_display_rows(&DisplayRowRequest {
+        tree: &snap.menu_tree,
+        pins: &snap.pins,
+        open_windows: &snap.open_windows,
+        recent_files: &snap.recent_files,
         active_menu,
         query,
         show_open_windows,
-    );
+    });
     if rows != direct {
         return Err((
             "search-launcher-agrees".to_owned(),

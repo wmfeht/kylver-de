@@ -159,13 +159,13 @@ fn check_context_popup(panel: &mut RunePanelComponent<StartMenuState>) {
     let (tx, _rx) = mpsc::channel();
     let dispatcher = ShellDispatcher::from_mpsc(tx);
     panel.cpu_runtime_mut().update_state(|s, _tx| {
-        s.open_context_menu(
-            "apps.foot".to_owned(),
-            "Foot Terminal".to_owned(),
-            false,
-            ContextMenuOrigin::PinnedTile { index: 0 },
-            PointerPress { x: 860.0, y: 260.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: "apps.foot".to_owned(),
+            label: "Foot Terminal".to_owned(),
+            is_container: false,
+            origin: ContextMenuOrigin::PinnedTile { index: 0 },
+            point: PointerPress { x: 860.0, y: 260.0 },
+        });
         true
     });
     panel.cpu_runtime_mut().runtime_mut().settle_all();

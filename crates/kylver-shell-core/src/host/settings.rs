@@ -155,6 +155,10 @@ impl<T: HostTransport> HostRuntime<T> {
                     .map_err(|err| format!("failed to clear command history: {err}"))?;
                 Ok(serde_json::json!({ "ok": true, "cleared": cleared }))
             }
+            "clear-launcher-history" => {
+                self.hub.clear_launcher_history();
+                Ok(serde_json::json!({ "ok": true }))
+            }
             "monitors-brightness" => {
                 let _ = self.hub.monitors().request_refresh_if_stale();
                 let map = self.hub.snapshot().brightness_by_connector;

@@ -32,6 +32,7 @@ pub struct SearchContext<'a> {
     pub enable_calculator: bool,
     /// Whether the `>` command runner mode is enabled.
     pub enable_command_runner: bool,
+    pub now_unix: u64,
 }
 
 impl<'a> SearchContext<'a> {
@@ -45,6 +46,10 @@ impl<'a> SearchContext<'a> {
         enable_calculator: bool,
         enable_command_runner: bool,
     ) -> Self {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         Self {
             snapshot,
             active_menu,
@@ -53,7 +58,14 @@ impl<'a> SearchContext<'a> {
             show_open_windows,
             enable_calculator,
             enable_command_runner,
+            now_unix,
         }
+    }
+
+    #[must_use]
+    pub const fn with_now(mut self, now_unix: u64) -> Self {
+        self.now_unix = now_unix;
+        self
     }
 }
 
@@ -328,6 +340,9 @@ mod tests {
             pinned: false,
             score,
             section,
+            match_ranges: Vec::new(),
+            detail_match_ranges: Vec::new(),
+            last_launched: None,
         }
     }
 

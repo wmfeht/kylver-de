@@ -49,6 +49,7 @@ pub struct ServicePaths {
     /// Optional command-runner history file (`~/.local/state/kylver/command-history.json` in live
     /// mode).
     pub command_history: Option<PathBuf>,
+    pub launcher_history: Option<PathBuf>,
     /// Directories scanned for `$PATH` executable completions in the `>` command runner.
     pub path_dirs: Vec<PathBuf>,
     /// Optional per-user `sync.toml` configuration path (`~/.config/kylver/sync.toml` in live
@@ -105,6 +106,7 @@ impl ServicePaths {
             wallpaper_dirs: default_wallpaper_dirs(),
             fcitx5_profile: Some(fcitx5::default_profile_path()),
             command_history: launcher::default_command_history_path(),
+            launcher_history: launcher::default_launcher_history_path(),
             path_dirs,
             sync_config,
             sync_dirs,
@@ -142,6 +144,7 @@ impl ServicePaths {
             wallpaper_dirs: vec![root.join("config/wallpapers")],
             fcitx5_profile: Some(root.join("config/fcitx5/profile")),
             command_history: Some(root.join("state/command-history.json")),
+            launcher_history: Some(root.join("state/launcher-history.json")),
             path_dirs: vec![root.join("bin")],
             sync_config: Some(root.join("config/kylver/sync.toml")),
             sync_dirs: vec![root.join("system/sync"), root.join("config/kylver/sync")],
@@ -174,6 +177,7 @@ impl ServicePaths {
             wallpaper_dirs: Vec::new(),
             fcitx5_profile: None,
             command_history: None,
+            launcher_history: None,
             path_dirs: Vec::new(),
             sync_config: None,
             sync_dirs: Vec::new(),

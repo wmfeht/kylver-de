@@ -205,6 +205,7 @@ impl ShellHost {
             clipboard_copy_seq: 0,
             launch_reply_tx: Some(args.senders.launch_tx),
             launch_seq: 0,
+            pin_result_seq: 0,
             bar_factory: self.bar_factory.take(),
             cutouts: self.cutouts,
             bar_anchors: self.bar_anchors,

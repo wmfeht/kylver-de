@@ -21,7 +21,19 @@ fn component_host_runtime() -> (
 fn assert_footer_controls<S>(rt: &CpuPanelRuntime<S>) {
     assert!(rt.runtime().find("startmenu-reload-theme-btn").is_none());
     assert!(rt.runtime().find("startmenu-settings-btn").is_none());
-    assert!(rt.runtime().find("startmenu-all-apps-btn").is_none());
+    let footer = presented(rt, "startmenu-footer");
+    if let Some((all_apps, _)) = rt.runtime().presented("startmenu-all-apps-btn") {
+        let header = presented(rt, "startmenu-header");
+        assert!(
+            all_apps[1] >= header[1] - 0.5
+                && all_apps[1] + all_apps[3] <= header[1] + header[3] + 0.5,
+            "All apps button must live in header, not footer"
+        );
+        assert!(
+            all_apps[1] + all_apps[3] <= footer[1] + 0.5,
+            "All apps button must not overlap footer"
+        );
+    }
     for idx in 0..5 {
         assert!(
             rt.runtime()
@@ -118,11 +130,11 @@ fn footer_consolidates_duplicate_actions_and_retains_labeled_lock_shortcut() {
     );
 }
 
-fn assert_distinct_root_icons(menu: &MenuPanel, ordered: &[(String, String)]) {
+fn assert_distinct_browse_icons(menu: &MenuPanel, ordered: &[(String, String)]) {
     let rt = menu.panel.cpu_runtime();
     let mut seen_uvs = std::collections::HashSet::new();
-    for (item_id, _) in ordered {
-        let rect = presented(rt, &tree_row_key(item_id));
+    for (idx, (item_id, _)) in ordered.iter().enumerate() {
+        let rect = presented(rt, &row_element_key(idx));
         let icon = rt
             .instances()
             .iter()
@@ -137,58 +149,6 @@ fn assert_distinct_root_icons(menu: &MenuPanel, ordered: &[(String, String)]) {
     }
 }
 
-fn assert_footer_descriptions(menu: &mut MenuPanel, expected: &[&str]) {
-    for (idx, expected_desc) in expected.iter().enumerate() {
-        menu.update(|s| s.select_tree_row(idx));
-        menu.frame(FRAME);
-        let desc = menu
-            .panel
-            .cpu_runtime()
-            .runtime()
-            .elements()
-            .into_iter()
-            .find(|el| !el.exiting && el.key.as_deref() == Some("startmenu-footer-description"))
-            .and_then(|el| el.text);
-        assert_eq!(desc.as_deref(), Some(*expected_desc), "row {idx}");
-    }
-}
-
-fn assert_session_power_submenu(menu: &mut MenuPanel) {
-    use kylver_kit::icons::IconName;
-
-    menu.press(Key::Enter);
-    menu.frame(FRAME);
-    let power_labels: Vec<String> = menu
-        .state()
-        .tree_rows
-        .iter()
-        .map(|r| r.label.clone())
-        .collect();
-    assert_eq!(
-        power_labels,
-        vec!["Lock", "Suspend", "Log Out", "Reboot", "Shut Down"]
-    );
-    let reboot = menu
-        .state()
-        .tree_rows
-        .iter()
-        .find(|r| r.item_id == "session.reboot")
-        .expect("session.reboot row");
-    assert_eq!(IconName::from_id(&reboot.icon), Some(IconName::RotateCcw));
-    assert_ne!(IconName::from_id(&reboot.icon), Some(IconName::Refresh));
-
-    assert_footer_descriptions(
-        menu,
-        &[
-            "Lock the active desktop session",
-            "Put the machine into sleep state",
-            "Exit the current Kylver session",
-            "Restart the machine",
-            "Power off the machine",
-        ],
-    );
-}
-
 #[test]
 fn home_browse_groups_distinct_icons_and_footer_descriptions_work_in_both_themes() {
     use kylver_tokens::kylver_light;
@@ -198,20 +158,12 @@ fn home_browse_groups_distinct_icons_and_footer_descriptions_work_in_both_themes
         state.look = KylverLook::from_tokens(&tokens);
         let mut menu = MenuPanel::visible(state);
         menu.panel.on_keyboard_enter();
-
-        let heading = menu
-            .panel
-            .cpu_runtime()
-            .runtime()
-            .elements()
-            .into_iter()
-            .find(|el| el.key.as_deref() == Some("startmenu-menu-heading"))
-            .and_then(|el| el.text);
-        assert_eq!(heading.as_deref(), Some("BROWSE"));
+        menu.click(ALL_APPS_BUTTON_KEY, FRAME);
+        menu.frame(FRAME);
 
         let ordered: Vec<(String, String)> = menu
             .state()
-            .tree_rows
+            .browse_rows
             .iter()
             .map(|r| (r.item_id.clone(), r.label.clone()))
             .collect();
@@ -220,28 +172,44 @@ fn home_browse_groups_distinct_icons_and_footer_descriptions_work_in_both_themes
             vec![
                 ("apps".to_owned(), "Apps".to_owned()),
                 ("windows".to_owned(), "Open Windows".to_owned()),
-                (RECENT_FOLDER_ID.to_owned(), "Recent Files".to_owned()),
+                ("recent".to_owned(), "Recent Files".to_owned()),
                 ("appearance".to_owned(), "Appearance".to_owned()),
                 ("utilities".to_owned(), "Utilities".to_owned()),
                 ("settings".to_owned(), "Settings".to_owned()),
                 ("session".to_owned(), "Session & Power".to_owned()),
             ]
         );
+        assert_distinct_browse_icons(&menu, &ordered);
 
-        assert_distinct_root_icons(&menu, &ordered);
-        assert_footer_descriptions(
-            &mut menu,
-            &[
-                "Installed desktop applications",
-                "Switch to a running compositor window",
-                "Recently used local files and folders",
-                "Themes and visual styling",
-                "Clipboard history, emoji picker, and desktop tools",
-                "Configure appearance, bar, launcher, notifications, keybinds, and extensions",
-                "Lock, suspend, log out, reboot, or shut down",
-            ],
+        let session_idx = ordered.len() - 1;
+        menu.update(|s| s.select_browse_row(session_idx));
+        menu.frame(FRAME);
+        menu.press(Key::Enter);
+        menu.frame(FRAME);
+        let power_labels: Vec<String> = menu
+            .state()
+            .browse_rows
+            .iter()
+            .map(|r| r.label.clone())
+            .collect();
+        assert_eq!(
+            power_labels,
+            vec!["Lock", "Suspend", "Log Out", "Reboot", "Shut Down"]
         );
-        assert_session_power_submenu(&mut menu);
+        let reboot = menu
+            .state()
+            .browse_rows
+            .iter()
+            .find(|r| r.item_id == "session.reboot")
+            .expect("session.reboot row");
+        assert_eq!(
+            kylver_kit::icons::IconName::from_id(&reboot.icon),
+            Some(kylver_kit::icons::IconName::RotateCcw)
+        );
+        assert_ne!(
+            kylver_kit::icons::IconName::from_id(&reboot.icon),
+            Some(kylver_kit::icons::IconName::Refresh)
+        );
     }
 }
 

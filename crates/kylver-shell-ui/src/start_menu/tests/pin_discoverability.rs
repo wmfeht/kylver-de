@@ -142,6 +142,7 @@ fn pin_from_search_via_shift_f10_keeps_query_and_reports_assigned_slot() {
                 program: "btop".to_owned(),
                 args: vec!["--utf-force".to_owned()],
                 terminal: true,
+                desktop_id: Some("btop".to_owned()),
             },
             ShellAction::HideLauncher,
         ]
@@ -151,7 +152,6 @@ fn pin_from_search_via_shift_f10_keeps_query_and_reports_assigned_slot() {
 #[test]
 fn menu_key_escape_closes_context_menu_and_restores_focus() {
     let mut menu = menu_with_launcher(fixture_launcher());
-    menu.press(Key::Tab);
     assert_pinned_selection(&menu, "apps.foot");
 
     menu.press(Key::ContextMenu);
@@ -167,7 +167,7 @@ fn menu_key_escape_closes_context_menu_and_restores_focus() {
 #[test]
 fn menu_key_unpins_selected_row_keeps_predictable_focus_and_offers_undo() {
     let mut menu = menu_with_launcher(fixture_launcher());
-    menu.press(Key::Tab);
+    assert_pinned_selection(&menu, "apps.foot");
     menu.press(Key::ContextMenu);
     menu.frame(FRAME);
     assert_context_item_visible(&menu, "ctx-unpin");
@@ -248,26 +248,27 @@ fn inline_pin_and_unpin_buttons_act_without_launching_and_return_home_focus_when
     );
 
     menu.press(Key::Escape);
-    menu.press(Key::Tab);
     assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
 
+    menu.click(EDIT_PINS_BUTTON_KEY, FRAME);
     for id in ["apps.foot", "apps.firefox", "apps.btop"] {
-        let key = format!("startmenu-pin-action-{id}");
+        let key = pin_remove_key(id);
         menu.click(&key, FRAME);
         assert_eq!(menu.actions(), vec![ShellAction::UnpinItem(id.to_owned())]);
     }
     assert!(menu.state().pinned_tiles.is_empty());
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
-    assert!(!menu.state().active_selection_invalidated());
 
     let texts = element_texts(&menu);
-    assert!(texts.contains("No pinned items yet"), "{texts}");
+    assert!(
+        texts.contains("Pin apps from search or All apps"),
+        "{texts}"
+    );
     assert!(!texts.contains("Ctrl+1"), "{texts}");
 
-    menu.click(BROWSE_APPS_EMPTY_KEY, FRAME);
+    menu.click("startmenu-empty-all-apps-btn", FRAME);
     assert!(matches!(
         &menu.state().mode,
-        ViewMode::Browse { route, .. } if route == "apps"
+        ViewMode::Browse { route, .. } if route == "root"
     ));
 }
 
@@ -295,18 +296,17 @@ fn long_pin_list_reports_slots_past_nine_without_shortcut_and_preserves_folder_u
     menu.type_text("Tool 11");
     menu.frame(FRAME);
     menu.click("startmenu-row-pin-action-apps.tool-11", FRAME);
-    assert_eq!(
-        menu.actions(),
-        vec![ShellAction::PinItem("apps.tool-11".to_owned())]
+    assert!(menu.actions().is_empty());
+    assert!(
+        menu.state()
+            .status_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Pin shelf is full"))
     );
-    assert_eq!(
-        menu.state().status_hint.as_deref(),
-        Some("Pinned Tool 11 to slot 11")
-    );
-    assert_eq!(menu.state().pinned_tiles[10].shortcut, None);
+    assert_eq!(menu.state().pinned_tiles.len(), 10);
+    assert_eq!(menu.state().pinned_tiles[9].shortcut, Some("0"));
 
     menu.press(Key::Escape);
-    menu.press(Key::Tab);
     assert_eq!(menu.state().pinned_tiles[0].label, "Primary Tool");
     let (rx, ry) = menu.center(&pinned_tile_key("apps.tool-1"));
     menu.panel.on_pointer_move(rx, ry);
@@ -342,29 +342,17 @@ fn long_pin_list_reports_slots_past_nine_without_shortcut_and_preserves_folder_u
 #[test]
 fn inline_pin_button_is_revealed_on_selection_and_hides_at_rest() {
     let mut menu = menu_with_launcher(fixture_launcher());
-    menu.press(Key::Tab);
+    menu.type_text("a");
     menu.panel.cpu_runtime_mut().runtime_mut().settle_all();
     menu.frame(FRAME);
 
+    assert!(!menu.state().search_rows.is_empty());
+    let first_id = menu.state().search_rows[0].row.item_id.clone();
     let rt = menu.panel.cpu_runtime().runtime();
     let (_, selected_opacity) = rt
-        .presented("startmenu-pin-action-apps.foot")
+        .presented(&format!("startmenu-row-pin-action-{first_id}"))
         .expect("selected pin action button");
-    let (_, unselected_opacity) = rt
-        .presented("startmenu-pin-action-apps.firefox")
-        .expect("unselected pin action button");
     assert!((selected_opacity - 1.0).abs() < 0.01);
-    assert!(unselected_opacity < 0.01);
-
-    let (hx, hy) = menu.center(&pinned_tile_key("apps.firefox"));
-    menu.panel.on_pointer_move(hx, hy);
-    menu.panel.cpu_runtime_mut().runtime_mut().settle_all();
-    menu.frame(FRAME);
-    let rt = menu.panel.cpu_runtime().runtime();
-    let (_, hovered_opacity) = rt
-        .presented("startmenu-pin-action-apps.firefox")
-        .expect("hovered pin action button");
-    assert!((hovered_opacity - 1.0).abs() < 0.01);
 }
 
 #[test]
@@ -386,11 +374,129 @@ fn context_menu_exposes_accessible_pin_and_unpin_labels_and_refuses_non_pinnable
     );
 
     menu.press(Key::Escape);
-    menu.press(Key::Tab);
-    menu.frame(FRAME);
+    menu.click(EDIT_PINS_BUTTON_KEY, FRAME);
     let a11y_json = menu.panel.cpu_runtime().runtime().a11y_json();
     assert!(
-        a11y_json.contains("Unpin Foot Terminal from Start"),
+        a11y_json.contains("Unpin Foot Terminal"),
         "expected accessible unpin label in a11y tree"
     );
+}
+
+#[test]
+fn undo_stays_available_after_shelf_full_rejection_until_slot_is_freed() {
+    let mut menu = menu_with_launcher(many_pins_launcher(10));
+    menu.type_text("Tool 1");
+    menu.frame(FRAME);
+    menu.click("startmenu-row-pin-action-apps.tool-1", FRAME);
+    assert!(menu.state().can_undo_unpin());
+    assert_eq!(menu.state().pinned_tiles.len(), 9);
+
+    let mut filled_launcher = menu.state().launcher.clone();
+    assert!(filled_launcher.pins.pin("apps.tool-11"));
+    let mut full_snap = ServiceHub::offline().snapshot();
+    full_snap.launcher = std::sync::Arc::new(filled_launcher);
+    full_snap
+        .slices
+        .bump(kylver_services::ServiceSlice::Launcher);
+    full_snap.revision = 1;
+    menu.update(|state| {
+        state.apply_context(&context(full_snap.clone(), true));
+    });
+    assert_eq!(menu.state().pinned_tiles.len(), 10);
+    assert!(menu.state().can_undo_unpin());
+
+    let mut blocked_undo = true;
+    menu.update(|state| blocked_undo = state.undo_last_unpin(None));
+    assert!(!blocked_undo);
+    assert!(
+        menu.state()
+            .status_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Pin shelf is full (10/10)"))
+    );
+    assert!(
+        menu.state().can_undo_unpin(),
+        "rejected undo must retain last_removed_pin"
+    );
+
+    let mut freed_launcher = menu.state().launcher.clone();
+    assert!(freed_launcher.pins.unpin("apps.tool-2"));
+    let mut snap = full_snap;
+    snap.launcher = std::sync::Arc::new(freed_launcher);
+    snap.slices.bump(kylver_services::ServiceSlice::Launcher);
+    snap.revision = 2;
+    menu.update(|state| {
+        state.apply_context(&context(snap, true));
+    });
+    assert_eq!(menu.state().pinned_tiles.len(), 9);
+    assert!(menu.state().can_undo_unpin());
+
+    let mut restored = false;
+    menu.update(|state| restored = state.undo_last_unpin(None));
+    assert!(restored);
+    assert!(menu.state().launcher.pins.is_pinned("apps.tool-1"));
+    assert_eq!(menu.state().pinned_tiles.len(), 10);
+}
+
+#[test]
+fn whitespace_padded_pin_and_restore_respect_shelf_cap_and_trim_id() {
+    let mut menu = menu_with_launcher(many_pins_launcher(10));
+    let mut pinned = true;
+    menu.update(|state| pinned = state.pin_item(" apps.tool-11 "));
+    assert!(!pinned);
+    assert!(!menu.state().launcher.pins.is_pinned("apps.tool-11"));
+    assert_eq!(menu.state().pinned_tiles.len(), 10);
+    assert!(
+        menu.state()
+            .status_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Pin shelf is full (10/10)"))
+    );
+
+    menu.update(|state| {
+        state.last_removed_pin = Some(crate::start_menu::state::UndoablePin {
+            removed: kylver_services::RemovedPin {
+                id: " apps.tool-11 ".to_owned(),
+                label: None,
+                folder_id: None,
+                index: 0,
+            },
+            label: "Tool 11".to_owned(),
+        });
+    });
+    let mut restored = true;
+    menu.update(|state| restored = state.undo_last_unpin(None));
+    assert!(!restored);
+    assert!(!menu.state().launcher.pins.is_pinned("apps.tool-11"));
+    assert_eq!(menu.state().pinned_tiles.len(), 10);
+
+    menu.update(|state| {
+        assert!(state.unpin_item("apps.tool-1"));
+        let _ = state.take_actions();
+    });
+    menu.type_text("Tool 11");
+    menu.frame(FRAME);
+    let mut actions = Vec::new();
+    menu.update(|state| {
+        assert!(state.pin_item_with_feedback(" apps.tool-11 ", "Tool 11"));
+        actions = state.take_actions();
+    });
+    assert_eq!(
+        actions,
+        vec![kylver_shell_core::ShellAction::PinItem(
+            "apps.tool-11".to_owned()
+        )]
+    );
+    assert_eq!(
+        menu.state().status_hint.as_deref(),
+        Some("Pinned Tool 11 to slot 10 (Ctrl+0)")
+    );
+    menu.press(Key::Escape);
+    menu.frame(FRAME);
+    let selected = menu
+        .state()
+        .pinned_tiles
+        .get(menu.state().pinned_selected)
+        .map(|t| t.item_id.as_str());
+    assert_eq!(selected, Some("apps.tool-11"));
 }

@@ -4,8 +4,10 @@ use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
 use rune::{Cursor, El, KeyEvent, TextStyle, Tx, row, text, text_input};
 
-use super::{RenderMode, control_surface_fill, muted_pill_fill, radius_px, scaled_font};
-use crate::start_menu::state::{QUERY_FIELD_KEY, StartMenuState};
+use super::{RenderMode, muted_pill_fill, radius_px, scaled_font};
+use crate::start_menu::state::{
+    ALL_APPS_BUTTON_KEY, QUERY_FIELD_KEY, SHELF_HEADER_HEIGHT, StartMenuState,
+};
 
 fn command_mode_pill(look: &KylverLook) -> El {
     let kit = &look.kit;
@@ -24,26 +26,6 @@ fn command_mode_pill(look: &KylverLook) -> El {
                 .font(scaled_font(look, kit.ty.small_medium))
                 .color(kit.c.text_accent),
         )
-}
-
-fn shortcut_hint(state: &StartMenuState, look: &KylverLook) -> Option<El> {
-    let label = state.launcher_shortcut.as_deref()?;
-    let kit = &look.kit;
-    Some(
-        row()
-            .key("startmenu-shortcut-hint")
-            .px(7.0)
-            .py(3.0)
-            .items_center()
-            .radius(radius_px(look, 4.0))
-            .fill(control_surface_fill(look))
-            .border(1.0, kit.c.border_muted)
-            .child(
-                text(label.to_owned())
-                    .font(scaled_font(look, kit.ty.small))
-                    .color(kit.c.text_weak),
-            ),
-    )
 }
 
 fn scope_chip(scope: &str, look: &KylverLook) -> El {
@@ -113,6 +95,43 @@ fn home_button(look: &KylverLook) -> El {
         )
 }
 
+fn all_apps_button(look: &KylverLook, interactive: bool) -> El {
+    let kit = &look.kit;
+    let mut btn = row()
+        .key(ALL_APPS_BUTTON_KEY)
+        .role("button")
+        .label("All apps")
+        .help("Browse all apps, windows, recent files, appearance, utilities and session")
+        .px(10.0)
+        .py(4.0)
+        .gap(5.0)
+        .items_center()
+        .shrink()
+        .radius(radius_px(look, 4.0))
+        .fill(muted_pill_fill(look))
+        .border(1.0, kit.c.border_muted)
+        .child(look.icon_el(IconName::Apps, 12.0, kit.c.icon_accent))
+        .child(
+            text("All apps")
+                .font(scaled_font(look, kit.ty.small_medium))
+                .color(kit.c.text_base),
+        );
+    if interactive {
+        btn = btn
+            .hover(kit.c.hover)
+            .press_fill(kit.c.pressed)
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .focus_ring(2.0, -2.0, kit.c.border_focus)
+            .cursor(Cursor::Pointer)
+            .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+                s.open_browse_root(Some(tx));
+            });
+    }
+    btn
+}
+
 fn query_controls(state: &StartMenuState, look: &KylverLook, command_mode: bool) -> Option<El> {
     let has_query = !state.query.text.is_empty();
     let show_home = state.is_nested_view();
@@ -134,7 +153,7 @@ fn query_controls(state: &StartMenuState, look: &KylverLook, command_mode: bool)
         ),
         (true, false) => Some(clear_button(look)),
         (false, true) => Some(home_button(look)),
-        (false, false) => shortcut_hint(state, look),
+        (false, false) => Some(all_apps_button(look, true)),
     }
 }
 
@@ -196,7 +215,7 @@ pub(super) fn header_bar(
             if command_mode {
                 Some(command_mode_pill(look))
             } else {
-                shortcut_hint(state, look)
+                Some(all_apps_button(look, false))
             },
         ),
     };
@@ -263,12 +282,14 @@ fn header_layout(
     search_icon: El,
     (scope_chip, field, right_adornment): (Option<El>, El, Option<El>),
 ) -> El {
-    let (pad_x, gap) = if compact { (12.0, 8.0) } else { (20.0, 12.0) };
+    let (pad_x, gap) = if compact { (12.0, 8.0) } else { (16.0, 10.0) };
+    let header_h = (SHELF_HEADER_HEIGHT * look.font_scale().max(1.0)).round();
     let mut bar = row()
         .key("startmenu-header")
         .w_full()
         .min_w(0.0)
-        .min_h((56.0 * look.font_scale().max(1.0)).round())
+        .h(header_h)
+        .min_h(header_h)
         .px(pad_x)
         .gap(gap)
         .items_center()

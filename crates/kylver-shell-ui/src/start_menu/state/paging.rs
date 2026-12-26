@@ -60,12 +60,14 @@ struct ListMetricsInner {
 pub(crate) struct ListMetrics(Rc<RefCell<ListMetricsInner>>);
 
 impl ListMetrics {
+    #[cfg(test)]
     pub(crate) fn set_viewport_height(&self, height: f32) {
         if is_positive_finite(height) {
             self.0.borrow_mut().viewport_h = height;
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_row_height(&self, item_id: &str, height: f32) {
         if !is_positive_finite(height) {
             return;

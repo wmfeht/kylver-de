@@ -171,10 +171,15 @@ fn open_windows_clear_query_back_enter_reopens_and_escape_twice_dismisses() {
     let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
-    let windows_idx = select_tree_id(&mut menu, "windows");
-    assert_ne!(windows_idx, 0);
-    assert!(!has_element(&menu, "startmenu-home-btn"));
-
+    menu.click(ALL_APPS_BUTTON_KEY, FRAME);
+    let windows_idx = menu
+        .state()
+        .browse_rows
+        .iter()
+        .position(|r| r.item_id == "windows")
+        .expect("windows row in All apps");
+    menu.update(|s| s.select_browse_row(windows_idx));
+    menu.frame(FRAME);
     menu.press(Key::Enter);
     assert!(matches!(
         &menu.state().mode,
@@ -201,10 +206,12 @@ fn open_windows_clear_query_back_enter_reopens_and_escape_twice_dismisses() {
     assert_nested_chrome(&menu);
 
     menu.press(Key::Backspace);
-    assert_eq!(menu.state().mode, ViewMode::Home);
-    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
+    assert!(matches!(
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "root"
+    ));
     assert_eq!(
-        menu.state().tree_rows[menu.state().tree_selected].item_id,
+        menu.state().browse_rows[menu.state().browse_selected].item_id,
         "windows"
     );
 
@@ -220,6 +227,13 @@ fn open_windows_clear_query_back_enter_reopens_and_escape_twice_dismisses() {
     assert!(menu.state().query.text.is_empty());
     assert!(menu.actions().is_empty());
     menu.press(Key::Escape);
+    assert!(matches!(
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "root"
+    ));
+    menu.press(Key::Escape);
+    assert_eq!(menu.state().mode, ViewMode::Home);
+    menu.press(Key::Escape);
     assert!(!menu.state().visible);
     assert_eq!(menu.actions(), vec![ShellAction::HideLauncher]);
 }
@@ -229,37 +243,47 @@ fn home_subfolder_clear_back_and_enter_restores_folder_and_home_action() {
     let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
-    let appearance_idx = select_tree_id(&mut menu, "appearance");
-    assert_ne!(appearance_idx, 0);
+    menu.click(ALL_APPS_BUTTON_KEY, FRAME);
+    let appearance_idx = menu
+        .state()
+        .browse_rows
+        .iter()
+        .position(|r| r.item_id == "appearance")
+        .expect("appearance row");
+    menu.update(|s| s.select_browse_row(appearance_idx));
     menu.press(Key::Enter);
-    assert!(menu.state().is_in_subfolder());
-    assert_eq!(menu.state().menu_folder, "appearance");
+    assert!(matches!(
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "appearance"
+    ));
     assert_nested_chrome(&menu);
 
     menu.type_text("tokyo");
     assert!(footer_hint(&menu).is_some_and(|h| h.contains("Esc Clear")));
     menu.press(Key::Left);
-    assert_eq!(menu.state().menu_folder, "appearance");
     assert_eq!(menu.state().query.focus, 4);
 
     menu.press(Key::Escape);
-    assert_eq!(menu.state().menu_folder, "appearance");
     assert!(menu.state().query.text.is_empty());
 
     menu.press(Key::Backspace);
-    assert_eq!(menu.state().menu_folder, "root");
+    assert!(matches!(
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "root"
+    ));
     assert_eq!(
-        menu.state().tree_rows[menu.state().tree_selected].item_id,
+        menu.state().browse_rows[menu.state().browse_selected].item_id,
         "appearance"
     );
 
     menu.press(Key::Enter);
-    assert_eq!(menu.state().menu_folder, "appearance");
+    assert!(matches!(
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "appearance"
+    ));
 
     menu.key(Key::Home, alt_mods());
     assert_eq!(menu.state().mode, ViewMode::Home);
-    assert_eq!(menu.state().menu_folder, "root");
-    assert_eq!(menu.state().tree_selected, 0);
 }
 
 #[test]
@@ -267,56 +291,43 @@ fn expanded_recent_clear_back_reexpands_and_home_collapses() {
     let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
-    select_tree_id(&mut menu, RECENT_FOLDER_ID);
+    menu.click(ALL_APPS_BUTTON_KEY, FRAME);
+    let recent_idx = menu
+        .state()
+        .browse_rows
+        .iter()
+        .position(|r| r.item_id == "recent")
+        .expect("Recent Files row");
+    menu.update(|s| s.select_browse_row(recent_idx));
     menu.press(Key::Enter);
-    assert!(menu.state().recent_expanded);
-    assert_nested_chrome(&menu);
-
-    menu.press(Key::Down);
     assert!(matches!(
-        menu.state().tree_rows[menu.state().tree_selected].row_kind,
-        TreeRowKind::RecentFile(_)
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "recent"
     ));
+    assert_nested_chrome(&menu);
 
     menu.type_text("design");
     assert!(footer_hint(&menu).is_some_and(|h| h.contains("Esc Clear")));
     menu.press(Key::Escape);
-    assert!(menu.state().recent_expanded);
+    assert!(matches!(
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "recent"
+    ));
 
     menu.press(Key::Backspace);
-    assert!(!menu.state().recent_expanded);
-    assert_eq!(
-        menu.state().tree_rows[menu.state().tree_selected].item_id,
-        RECENT_FOLDER_ID
-    );
+    assert!(matches!(
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "root"
+    ));
 
     menu.press(Key::Enter);
-    assert!(menu.state().recent_expanded);
+    assert!(matches!(
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "recent"
+    ));
 
     menu.click("startmenu-home-btn", FRAME);
-    assert!(!menu.state().recent_expanded);
-    assert_eq!(menu.state().tree_selected, 0);
-}
-
-fn assert_home_restored(menu: &MenuPanel, focus: HomeFocus, item_id: &str, expected_scroll: f32) {
     assert_eq!(menu.state().mode, ViewMode::Home);
-    assert_eq!(menu.state().home_focus, focus);
-    let (actual_id, actual_scroll) = match focus {
-        HomeFocus::Menu => (
-            menu.state().tree_rows[menu.state().tree_selected]
-                .item_id
-                .as_str(),
-            menu.state().menu_bar.pos().offset[1],
-        ),
-        HomeFocus::Pinned => (
-            menu.state().pinned_tiles[menu.state().pinned_selected]
-                .item_id
-                .as_str(),
-            menu.state().pinned_bar.pos().offset[1],
-        ),
-    };
-    assert_eq!(actual_id, item_id);
-    assert!((actual_scroll - expected_scroll).abs() <= 1.0);
 }
 
 fn assert_browse_restored(menu: &MenuPanel, route: &str, item_id: &str, expected_scroll: f32) {
@@ -353,46 +364,6 @@ fn enter_apps_nested(menu: &mut MenuPanel) -> f32 {
 #[test]
 fn scrolled_menu_pinned_browse_and_recent_restore_pane_item_and_scroll_offset() {
     let mut menu = overflow_menu();
-
-    scroll_viewport_to(&mut menu, MENU_VIEWPORT_KEY, 160.0);
-    let menu_scroll = menu.state().menu_bar.pos().offset[1];
-    assert!(menu_scroll > 50.0);
-    select_tree_id(&mut menu, "root_extra_10");
-    menu.update(|s| s.open_all_apps(None));
-    menu.frame(FRAME);
-    menu.press(Key::Backspace);
-    settle_scroll(&mut menu);
-    assert_home_restored(&menu, HomeFocus::Menu, "root_extra_10", menu_scroll);
-
-    menu.press(Key::Tab);
-    let win_pin_idx = menu
-        .state()
-        .pinned_tiles
-        .iter()
-        .position(|t| t.item_id == "windows")
-        .expect("pinned Open Windows tile");
-    menu.update(|s| s.select_pinned_tile(win_pin_idx));
-    scroll_viewport_to(&mut menu, PINNED_VIEWPORT_KEY, 180.0);
-    let pin_scroll = menu.state().pinned_bar.pos().offset[1];
-    assert!(pin_scroll > 50.0);
-    menu.press(Key::Enter);
-    assert!(matches!(
-        &menu.state().mode,
-        ViewMode::Browse { route, .. } if route == "windows"
-    ));
-    menu.type_text("status");
-    menu.press(Key::Escape);
-    menu.press(Key::Backspace);
-    settle_scroll(&mut menu);
-    assert_home_restored(&menu, HomeFocus::Pinned, "windows", pin_scroll);
-    menu.press(Key::Enter);
-    assert!(matches!(
-        &menu.state().mode,
-        ViewMode::Browse { route, .. } if route == "windows"
-    ));
-    menu.press(Key::Backspace);
-    settle_scroll(&mut menu);
-
     assert_browse_subfolder_and_recent_scroll(&mut menu);
 }
 
@@ -434,41 +405,34 @@ fn assert_browse_subfolder_and_recent_scroll(menu: &mut MenuPanel) {
     ));
     menu.key(Key::Home, alt_mods());
     settle_scroll(menu);
-
-    scroll_viewport_to(menu, MENU_VIEWPORT_KEY, 120.0);
-    let pre_expand_scroll = menu.state().menu_bar.pos().offset[1];
-    assert!(pre_expand_scroll > 50.0);
-    select_tree_id(menu, RECENT_FOLDER_ID);
-    menu.press(Key::Enter);
-    assert!(menu.state().recent_expanded);
-    scroll_viewport_to(menu, MENU_VIEWPORT_KEY, 280.0);
-    menu.press(Key::Backspace);
-    settle_scroll(menu);
-    assert!(!menu.state().recent_expanded);
-    assert_eq!(
-        menu.state().tree_rows[menu.state().tree_selected].item_id,
-        RECENT_FOLDER_ID
-    );
-    assert!((menu.state().menu_bar.pos().offset[1] - pre_expand_scroll).abs() <= 1.0);
+    assert_eq!(menu.state().mode, ViewMode::Home);
 }
 
 #[test]
 fn context_menu_escape_hint_and_closing_restores_menu_item_and_scroll() {
     let mut menu = overflow_menu();
 
-    select_tree_id(&mut menu, "windows");
-    scroll_viewport_to(&mut menu, MENU_VIEWPORT_KEY, 90.0);
-    let menu_scroll = menu.state().menu_bar.pos().offset[1];
-    assert!(menu_scroll > 30.0);
+    menu.update(|s| s.open_all_apps(None));
+    menu.frame(FRAME);
+    let nested_idx = menu
+        .state()
+        .browse_rows
+        .iter()
+        .position(|r| r.item_id == "apps.nested")
+        .expect("nested row");
+    menu.update(|s| s.select_browse_row(nested_idx));
+    scroll_viewport_to(&mut menu, LIST_VIEWPORT_KEY, 90.0);
+    let list_scroll = menu.state().list_bar.pos().offset[1];
+    assert!(list_scroll > 30.0);
     menu.update(|s| {
-        s.open_context_menu(
-            "windows".to_owned(),
-            "Open Windows".to_owned(),
-            true,
-            ContextMenuOrigin::MenuItem,
-            PointerPress { x: 160.0, y: 200.0 },
-        );
-        s.tree_selected = 0;
+        s.open_context_menu(ContextMenuState {
+            item_id: "apps.nested".to_owned(),
+            label: "Nested Group".to_owned(),
+            is_container: true,
+            origin: ContextMenuOrigin::MenuItem,
+            point: PointerPress { x: 160.0, y: 200.0 },
+        });
+        s.browse_selected = 0;
     });
     menu.frame(FRAME);
     assert_eq!(
@@ -478,35 +442,24 @@ fn context_menu_escape_hint_and_closing_restores_menu_item_and_scroll() {
     menu.press(Key::Escape);
     settle_scroll(&mut menu);
     assert!(menu.state().context_menu.is_none());
-    assert_home_restored(&menu, HomeFocus::Menu, "windows", menu_scroll);
-    menu.press(Key::Enter);
-    assert!(matches!(
-        &menu.state().mode,
-        ViewMode::Browse { route, .. } if route == "windows"
-    ));
+    assert_browse_restored(&menu, "apps", "apps.nested", list_scroll);
 }
 
 #[test]
 fn context_menu_closing_restores_pinned_tile_and_browse_row() {
     let mut menu = overflow_menu();
-    let pin_idx = menu
-        .state()
-        .pinned_tiles
-        .iter()
-        .position(|t| t.item_id == "apps.tool-12")
-        .expect("pinned tool-12");
+    let pin_idx = 2;
+    let pin_id = menu.state().pinned_tiles[pin_idx].item_id.clone();
+    let pin_label = menu.state().pinned_tiles[pin_idx].label.clone();
     menu.update(|s| s.select_pinned_tile(pin_idx));
-    scroll_viewport_to(&mut menu, PINNED_VIEWPORT_KEY, 160.0);
-    assert!(menu.state().pinned_bar.pos().offset[1] > 40.0);
     menu.update(|s| {
-        s.open_context_menu(
-            "apps.tool-12".to_owned(),
-            "Tool 12".to_owned(),
-            false,
-            ContextMenuOrigin::PinnedTile { index: pin_idx },
-            PointerPress { x: 640.0, y: 260.0 },
-        );
-        s.home_focus = HomeFocus::Menu;
+        s.open_context_menu(ContextMenuState {
+            item_id: pin_id.clone(),
+            label: pin_label,
+            is_container: false,
+            origin: ContextMenuOrigin::PinnedTile { index: pin_idx },
+            point: PointerPress { x: 400.0, y: 260.0 },
+        });
         s.pinned_selected = 0;
     });
     menu.frame(FRAME);
@@ -519,7 +472,7 @@ fn context_menu_closing_restores_pinned_tile_and_browse_row() {
     assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
     assert_eq!(
         menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
-        "apps.tool-12"
+        pin_id
     );
 
     menu.update(|s| s.open_all_apps(None));
@@ -534,13 +487,13 @@ fn context_menu_closing_restores_pinned_tile_and_browse_row() {
     scroll_viewport_to(&mut menu, LIST_VIEWPORT_KEY, 180.0);
     let list_scroll = menu.state().list_bar.pos().offset[1];
     menu.update(|s| {
-        s.open_context_menu(
-            "apps.nested".to_owned(),
-            "Nested Group".to_owned(),
-            true,
-            ContextMenuOrigin::MenuItem,
-            PointerPress { x: 240.0, y: 240.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: "apps.nested".to_owned(),
+            label: "Nested Group".to_owned(),
+            is_container: true,
+            origin: ContextMenuOrigin::MenuItem,
+            point: PointerPress { x: 240.0, y: 240.0 },
+        });
         s.browse_selected = 0;
     });
     menu.frame(FRAME);
@@ -598,13 +551,13 @@ fn activation_clears_context_menu_origin_so_later_close_does_not_restore() {
         .position(|r| r.item_id == "root_extra_02")
         .expect("root_extra_02 row");
     menu.update(|s| {
-        s.open_context_menu(
-            "windows".to_owned(),
-            "Open Windows".to_owned(),
-            true,
-            ContextMenuOrigin::MenuItem,
-            PointerPress { x: 160.0, y: 200.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: "windows".to_owned(),
+            label: "Open Windows".to_owned(),
+            is_container: true,
+            origin: ContextMenuOrigin::MenuItem,
+            point: PointerPress { x: 160.0, y: 200.0 },
+        });
         s.tree_selected = action_idx;
         s.activate_tree_row_with_shift(action_idx, false, None);
         s.tree_selected = 0;
@@ -614,13 +567,13 @@ fn activation_clears_context_menu_origin_so_later_close_does_not_restore() {
 
     menu.update(|s| {
         s.visible = true;
-        s.open_context_menu(
-            "windows".to_owned(),
-            "Open Windows".to_owned(),
-            true,
-            ContextMenuOrigin::MenuItem,
-            PointerPress { x: 160.0, y: 200.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: "windows".to_owned(),
+            label: "Open Windows".to_owned(),
+            is_container: true,
+            origin: ContextMenuOrigin::MenuItem,
+            point: PointerPress { x: 160.0, y: 200.0 },
+        });
         s.activate_item_by_id_with_shift("root_extra_02", false, None);
         s.tree_selected = 0;
         s.close_context_menu();
@@ -639,13 +592,13 @@ fn activation_clears_context_menu_origin_so_later_close_does_not_restore() {
         .position(|r| r.item_id == "apps.tool-05")
         .expect("apps.tool-05 row");
     menu.update(|s| {
-        s.open_context_menu(
-            "apps.nested".to_owned(),
-            "Nested Group".to_owned(),
-            true,
-            ContextMenuOrigin::MenuItem,
-            PointerPress { x: 240.0, y: 240.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: "apps.nested".to_owned(),
+            label: "Nested Group".to_owned(),
+            is_container: true,
+            origin: ContextMenuOrigin::MenuItem,
+            point: PointerPress { x: 240.0, y: 240.0 },
+        });
         s.activate_browse_index_with_shift(app_idx, false, None);
         s.browse_selected = 0;
         s.close_context_menu();
@@ -657,13 +610,8 @@ fn activation_clears_context_menu_origin_so_later_close_does_not_restore() {
 fn breadcrumb_jump_restores_menu_origin_and_scroll() {
     let mut menu = overflow_menu();
 
-    scroll_viewport_to(&mut menu, MENU_VIEWPORT_KEY, 160.0);
-    let menu_scroll = menu.state().menu_bar.pos().offset[1];
-    assert!(menu_scroll > 50.0);
-    select_tree_id(&mut menu, "root_extra_10");
     menu.update(|s| s.open_all_apps(None));
     menu.frame(FRAME);
-
     let list_scroll = enter_apps_nested(&mut menu);
     menu.click("startmenu-crumb-0", FRAME);
     settle_scroll(&mut menu);
@@ -671,17 +619,17 @@ fn breadcrumb_jump_restores_menu_origin_and_scroll() {
 
     menu.press(Key::Backspace);
     settle_scroll(&mut menu);
-    assert_home_restored(&menu, HomeFocus::Menu, "root_extra_10", menu_scroll);
+    assert_eq!(menu.state().mode, ViewMode::Home);
 }
 
 #[test]
 fn breadcrumb_jump_restores_pinned_origin_and_scroll() {
-    let mut menu = overflow_menu();
-    menu.update(|s| {
-        s.pin_item("apps");
-    });
-    menu.frame(FRAME);
-    menu.press(Key::Tab);
+    let mut launcher = overflow_launcher_with_nested_subfolder();
+    launcher.pins = PinStore::from_ids(["apps".to_owned(), "windows".to_owned()]);
+    let state = StartMenuState::new(KylverLook::default(), launcher, default_test_config());
+    let mut menu = MenuPanel::visible(state);
+    menu.panel.on_keyboard_enter();
+
     let apps_pin_idx = menu
         .state()
         .pinned_tiles
@@ -689,9 +637,6 @@ fn breadcrumb_jump_restores_pinned_origin_and_scroll() {
         .position(|t| t.item_id == "apps")
         .expect("pinned apps tile");
     menu.update(|s| s.select_pinned_tile(apps_pin_idx));
-    scroll_viewport_to(&mut menu, PINNED_VIEWPORT_KEY, 180.0);
-    let pin_scroll = menu.state().pinned_bar.pos().offset[1];
-    assert!(pin_scroll > 50.0);
 
     menu.press(Key::Enter);
     let list_scroll = enter_apps_nested(&mut menu);
@@ -701,7 +646,12 @@ fn breadcrumb_jump_restores_pinned_origin_and_scroll() {
 
     menu.press(Key::Backspace);
     settle_scroll(&mut menu);
-    assert_home_restored(&menu, HomeFocus::Pinned, "apps", pin_scroll);
+    assert_eq!(menu.state().mode, ViewMode::Home);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    assert_eq!(
+        menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
+        "apps"
+    );
 }
 
 #[test]
@@ -839,13 +789,13 @@ fn context_menu_footer_takes_precedence_over_status_hint() {
     assert_eq!(footer_hint(&menu).as_deref(), Some("Pinned Open Windows"));
 
     menu.update(|s| {
-        s.open_context_menu(
-            "windows".to_owned(),
-            "Open Windows".to_owned(),
-            true,
-            ContextMenuOrigin::MenuItem,
-            PointerPress { x: 160.0, y: 200.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: "windows".to_owned(),
+            label: "Open Windows".to_owned(),
+            is_container: true,
+            origin: ContextMenuOrigin::MenuItem,
+            point: PointerPress { x: 160.0, y: 200.0 },
+        });
     });
     menu.frame(FRAME);
     assert_eq!(

@@ -85,7 +85,10 @@ pub enum PinTarget {
     },
 }
 
-pub const MAX_PIN_SHORTCUT_SLOTS: usize = 9;
+pub use super::pin_slots::{
+    MAX_PIN_SHORTCUT_SLOTS, PIN_SLOT_DIGITS, PIN_SLOT_LABELS, assign_pin_shortcut_slots,
+    digit_to_pin_index, pin_slot_digit, pin_slot_label, pin_slot_shortcut,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedPin {
@@ -95,22 +98,6 @@ pub struct ResolvedPin {
     pub folder_name: Option<String>,
     pub available: bool,
     pub shortcut_slot: Option<u8>,
-}
-
-#[must_use]
-pub fn assign_pin_shortcut_slots(availability: impl IntoIterator<Item = bool>) -> Vec<Option<u8>> {
-    let mut next_slot = 1usize;
-    availability
-        .into_iter()
-        .map(|available| {
-            if !available {
-                return None;
-            }
-            let slot = (next_slot <= MAX_PIN_SHORTCUT_SLOTS).then_some(next_slot as u8);
-            next_slot += 1;
-            slot
-        })
-        .collect()
 }
 
 /// Resolves the default user pins path (`$XDG_CONFIG_HOME/kylver/pins.toml` or
@@ -298,6 +285,19 @@ impl PinStore {
             }
         }
         out
+    }
+
+    #[must_use]
+    pub fn available_count(&self, tree: &MenuTree) -> usize {
+        self.resolve_entries(tree)
+            .into_iter()
+            .filter(|pin| pin.available)
+            .count()
+    }
+
+    #[must_use]
+    pub fn can_pin_on_shelf(&self, tree: &MenuTree) -> bool {
+        self.available_count(tree) < MAX_PIN_SHORTCUT_SLOTS
     }
 
     /// Saves pinned entries atomically to `path` in v2 TOML format.
@@ -1237,7 +1237,7 @@ mod tests {
                 resolved[12].available,
                 resolved[12].shortcut_slot,
             ),
-            (Some(9), None, true, None)
+            (Some(9), Some(10), true, None)
         );
         assert_eq!(
             assign_pin_shortcut_slots(resolved.iter().map(|r| r.available)),

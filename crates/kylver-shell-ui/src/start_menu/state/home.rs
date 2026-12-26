@@ -4,18 +4,28 @@
 
 use kylver_services::ThemePaletteSummary;
 use kylver_services::launcher::{
-    AppBadge, BuiltInMenuRoute, LauncherActionKind, MenuItem, MenuKind, MenuTree, RecentFile,
-    RecentFilesStatus, ensure_reload_theme_item,
+    AppBadge, BuiltInMenuRoute, LauncherActionKind, MAX_PIN_SHORTCUT_SLOTS, MenuItem, MenuKind,
+    MenuTree, RecentFile, RecentFilesStatus, ensure_reload_theme_item, pin_slot_label,
 };
 
 use super::guidance::{recent_folder_description, recent_notice_copy};
 use super::selection::Pane;
 use super::{
-    HomeFocus, PinnedTile, RECENT_FOLDER_ID, RECENT_NOTICE_ID, StartMenuState, TreeRow,
-    TreeRowKind, ViewMode,
+    HomeFocus, PinnedTile, RECENT_FOLDER_ID, RECENT_NOTICE_ID, SHELF_COLUMNS, StartMenuState,
+    TreeRow, TreeRowKind, ViewMode,
 };
 
-const PIN_SLOT_LABELS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+pub struct ReorderRequest<'a> {
+    pub item_id: &'a str,
+    pub target_id: &'a str,
+    pub after: bool,
+}
+
+pub struct ShelfDragFinish<'a> {
+    pub item_id: &'a str,
+    pub pointer: [f32; 2],
+    pub cancelled: bool,
+}
 
 impl StartMenuState {
     /// Returns the [`ThemePaletteSummary`] for a theme `preset` slug when available.
@@ -30,10 +40,212 @@ impl StartMenuState {
         preset == self.active_theme_name || preset == self.look.name
     }
 
-    /// Returns the number of columns in the right-column pinned list (`1`).
+    /// Returns the number of columns in the pinned shelf (`5`).
     #[must_use]
     pub const fn pinned_cols(&self) -> usize {
-        1
+        SHELF_COLUMNS
+    }
+
+    #[must_use]
+    pub fn is_pin_shelf_full(&self) -> bool {
+        self.pinned_tiles.len() >= MAX_PIN_SHORTCUT_SLOTS
+    }
+
+    pub fn toggle_edit_pins(&mut self, tx: Option<&mut rune::Tx>) {
+        if self.pinned_tiles.is_empty() {
+            self.edit_pins = false;
+            return;
+        }
+        self.edit_pins = !self.edit_pins;
+        if let Some(tx) = tx {
+            tx.focus(super::QUERY_FIELD_KEY, true);
+        }
+    }
+
+    pub fn exit_edit_pins(&mut self) -> bool {
+        if !self.edit_pins {
+            return false;
+        }
+        self.edit_pins = false;
+        true
+    }
+
+    #[must_use]
+    pub fn can_move_shelf_tile(&self, tile_idx: usize, delta: isize) -> bool {
+        let Some(target_idx) = tile_idx.checked_add_signed(delta) else {
+            return false;
+        };
+        if target_idx >= self.pinned_tiles.len() {
+            return false;
+        }
+        let (Some(src), Some(dst)) = (
+            self.pinned_tiles.get(tile_idx),
+            self.pinned_tiles.get(target_idx),
+        ) else {
+            return false;
+        };
+        let mut probe = self.launcher.pins.clone();
+        probe.place_relative_to_item(&src.item_id, &dst.item_id, delta > 0)
+    }
+
+    pub fn move_shelf_pin_by_id(
+        &mut self,
+        item_id: &str,
+        delta: isize,
+        tx: Option<&mut rune::Tx>,
+    ) -> bool {
+        let Some(src_idx) = self
+            .pinned_tiles
+            .iter()
+            .position(|tile| tile.item_id == item_id)
+        else {
+            return false;
+        };
+        let Some(dst_idx) = src_idx.checked_add_signed(delta) else {
+            return false;
+        };
+        if dst_idx >= self.pinned_tiles.len() {
+            return false;
+        }
+        let target_id = self.pinned_tiles[dst_idx].item_id.clone();
+        self.reorder_shelf_pin(
+            ReorderRequest {
+                item_id,
+                target_id: &target_id,
+                after: delta > 0,
+            },
+            tx,
+        )
+    }
+
+    pub fn move_selected_shelf_pin(&mut self, delta: isize, tx: Option<&mut rune::Tx>) -> bool {
+        if !matches!(self.mode, ViewMode::Home) || self.is_searching() {
+            return false;
+        }
+        let Some(item_id) = self
+            .pinned_tiles
+            .get(self.pinned_selected)
+            .map(|t| t.item_id.clone())
+        else {
+            return false;
+        };
+        self.move_shelf_pin_by_id(&item_id, delta, tx)
+    }
+
+    pub fn reorder_shelf_pin(
+        &mut self,
+        req: ReorderRequest<'_>,
+        tx: Option<&mut rune::Tx>,
+    ) -> bool {
+        let ReorderRequest {
+            item_id,
+            target_id,
+            after,
+        } = req;
+        if item_id == target_id {
+            return false;
+        }
+        let prev = self.launcher.pins.clone();
+        if !self
+            .launcher
+            .pins
+            .place_relative_to_item(item_id, target_id, after)
+        {
+            return false;
+        }
+        self.record_pending_pin_mutation(prev);
+        self.clear_context_menu_raw();
+        self.rebuild_all();
+        if let Some(new_idx) = self
+            .pinned_tiles
+            .iter()
+            .position(|tile| tile.item_id == item_id)
+        {
+            self.pinned_selected = new_idx;
+            self.home_focus = HomeFocus::Pinned;
+            let label = self.pinned_tiles[new_idx].label.clone();
+            self.set_status_hint(self.slot_feedback("Moved", item_id, &label));
+        }
+        self.queue_action(kylver_shell_core::ShellAction::ReorderPin {
+            item_id: item_id.to_owned(),
+            target_id: target_id.to_owned(),
+            after,
+        });
+        if let Some(tx) = tx {
+            tx.focus(super::QUERY_FIELD_KEY, true);
+        }
+        true
+    }
+
+    pub fn begin_shelf_drag(&mut self, drag: super::shelf_drag::ActiveShelfDrag) {
+        self.shelf_drag.active = Some(drag);
+    }
+
+    pub fn update_shelf_drag(&mut self, item_id: &str, pointer: [f32; 2]) -> bool {
+        let Some(active) = self.shelf_drag.active.as_ref() else {
+            return false;
+        };
+        if active.item_id != item_id {
+            return false;
+        }
+        let should_drag = super::shelf_drag::shelf_drag_activated(active, pointer);
+        let ids: Vec<String> = self
+            .pinned_tiles
+            .iter()
+            .map(|tile| tile.item_id.clone())
+            .collect();
+        let target_index = if should_drag {
+            self.shelf_drag
+                .compute_drop_target(active.source_index, &ids, pointer)
+                .map(|(_, _, idx)| idx)
+        } else {
+            None
+        };
+        let Some(active_mut) = self.shelf_drag.active.as_mut() else {
+            return false;
+        };
+        let changed = active_mut.dragging != should_drag
+            || active_mut.target_index != target_index
+            || active_mut.pointer_window != pointer;
+        active_mut.dragging = should_drag;
+        active_mut.pointer_window = pointer;
+        active_mut.target_index = target_index;
+        changed
+    }
+
+    pub fn finish_shelf_drag(
+        &mut self,
+        finish: ShelfDragFinish<'_>,
+        tx: Option<&mut rune::Tx>,
+    ) -> bool {
+        let Some(active) = self.shelf_drag.active.take() else {
+            return false;
+        };
+        if active.item_id != finish.item_id || finish.cancelled {
+            return false;
+        }
+        if !active.dragging {
+            return false;
+        }
+        let ids: Vec<String> = self
+            .pinned_tiles
+            .iter()
+            .map(|tile| tile.item_id.clone())
+            .collect();
+        let Some((target_id, after, _)) =
+            self.shelf_drag
+                .compute_drop_target(active.source_index, &ids, finish.pointer)
+        else {
+            return false;
+        };
+        self.reorder_shelf_pin(
+            ReorderRequest {
+                item_id: finish.item_id,
+                target_id: &target_id,
+                after,
+            },
+            tx,
+        )
     }
 
     /// Returns `true` when the Home left column is currently drilled into a submenu folder.
@@ -181,9 +393,7 @@ impl StartMenuState {
                 continue;
             };
             let detail = tile_detail(&self.launcher.menu_tree, &resolved.id, entry);
-            let shortcut = resolved
-                .shortcut_slot
-                .and_then(|slot| PIN_SLOT_LABELS.get(usize::from(slot - 1)).copied());
+            let shortcut = resolved.shortcut_slot.and_then(pin_slot_label);
             tiles.push(PinnedTile {
                 item_id: entry.id.clone(),
                 label: resolved.label,
@@ -196,9 +406,17 @@ impl StartMenuState {
                 action_kind: entry.action_kind.clone(),
                 shortcut,
             });
+            if tiles.len() >= MAX_PIN_SHORTCUT_SLOTS {
+                break;
+            }
         }
 
         self.pinned_tiles = tiles;
+        if self.pinned_tiles.is_empty() {
+            self.edit_pins = false;
+        }
+        self.shelf_drag
+            .retain_ids(self.pinned_tiles.iter().map(|tile| tile.item_id.as_str()));
         self.pinned_metrics
             .retain_ids(self.pinned_tiles.iter().map(|tile| tile.item_id.as_str()));
     }
