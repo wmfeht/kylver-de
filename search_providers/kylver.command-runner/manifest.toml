@@ -1,0 +1,10 @@
+id = "kylver.command-runner"
+name = "Command Runner"
+version = "1.0.0"
+description = "Exclusive > command runner with history, $PATH completions, and execution policies."
+entry = "init.luau"
+priority = 10
+general_search = false
+scopes = ["*"]
+predicates = ["prefix:>"]
+capabilities = ["command-runner"]

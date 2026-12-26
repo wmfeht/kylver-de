@@ -56,6 +56,31 @@ pub(in crate::host) fn save_theme_variant(
     Ok(())
 }
 
+pub(in crate::host) fn launcher_provider_diagnostics(
+    host: &LiveSettingsHost,
+) -> kylver_services::LauncherProviderDiagnostics {
+    let response = host.send_ipc(&ControlRequest::ShellDispatch {
+        target: "launcher".to_owned(),
+        action: "diagnostics".to_owned(),
+        args: Vec::new(),
+    });
+    if let Ok(ControlResponse::Ok {
+        data: Some(data), ..
+    }) = response
+        && let Ok(diag) =
+            serde_json::from_value::<kylver_services::LauncherProviderDiagnostics>(data)
+    {
+        if let Ok(mut guard) = host.cached_launcher_diagnostics.lock() {
+            *guard = diag.clone();
+        }
+        return diag;
+    }
+    host.cached_launcher_diagnostics
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
 pub(in crate::host) fn pinned_items(host: &LiveSettingsHost) -> Vec<PinnedItemSummary> {
     let apps = super::autostart::list_installed_apps(host);
     let overrides = host

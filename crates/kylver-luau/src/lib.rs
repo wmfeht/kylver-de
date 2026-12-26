@@ -16,6 +16,10 @@ pub mod layout;
 pub mod layout_config;
 pub mod manifest;
 pub mod sandbox;
+pub mod search;
+mod search_host_api;
+pub mod search_manifest;
+pub mod search_plan;
 pub mod sync;
 pub mod sync_helpers;
 pub mod sync_manifest;
@@ -65,6 +69,20 @@ pub use layout_config::{
 };
 pub use manifest::{Capability, DefaultValue, FocusPolicy, PluginKind, PluginManifest};
 pub use sandbox::{DEFAULT_DECORATION_BUDGET, DEFAULT_LAYOUT_BUDGET};
+pub use search::{
+    DEFAULT_SEARCH_BUDGET, MAX_SEARCH_MANIFEST_BYTES, MAX_SEARCH_SCRIPT_BYTES,
+    SEARCH_VM_MEMORY_LIMIT_BYTES, SearchProviderPlugin, discover_search_plugins_with_sources,
+};
+pub use search_manifest::{
+    DEFAULT_SEARCH_PROVIDER_PRIORITY, MAX_PREDICATE_ALIASES, MAX_PREDICATES_PER_PROVIDER,
+    NormalizedPredicate, PredicateKind, PredicateSpec, SearchCapability, SearchProviderManifest,
+};
+pub use search_plan::{
+    FzfMatchOutput, MAX_SEARCH_ROWS, MAX_SEARCH_SPANS, MAX_SEARCH_TEXT_BYTES, SearchActionOutput,
+    SearchCalcEvalOutput, SearchCommandHistoryInput, SearchFeaturesInput, SearchHostData,
+    SearchIndexedFileInput, SearchMatchSpan, SearchMenuItemInput, SearchQueryInput,
+    SearchRecentFileInput, SearchResponseOutput, SearchResultRowOutput, SearchWindowInput,
+};
 pub use sync::{
     DEFAULT_SYNC_BUDGET, MAX_MANIFEST_BYTES, MAX_SCRIPT_BYTES, MAX_TEMPLATE_BYTES,
     MAX_TEMPLATES_PER_PLUGIN, SYNC_VM_MEMORY_LIMIT_BYTES, SyncPlugin, classify_sync_dir_source,

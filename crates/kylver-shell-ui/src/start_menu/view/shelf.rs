@@ -230,6 +230,7 @@ fn shelf_slot_el(ctx: &GridCtx<'_>, slot_idx: usize) -> El {
 fn slot_frame(card: El, tile_h: f32, is_drop_slot: bool, look: &KylverLook) -> El {
     let kit = &look.kit;
     let mut frame = col()
+        .motion(super::view_motion(look))
         .grow(1.0)
         .shrink()
         .min_w(0.0)

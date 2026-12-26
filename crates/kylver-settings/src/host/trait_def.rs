@@ -157,6 +157,8 @@ settings_host! {
         /// Returns live pinned launcher items from `pins.toml`.
         fn pinned_items(&self) -> Vec<PinnedItemSummary>;
 
+        fn launcher_provider_diagnostics(&self) -> kylver_services::LauncherProviderDiagnostics;
+
         /// Removes `id` from `pins.toml` and refreshes launcher providers.
         ///
         /// # Errors

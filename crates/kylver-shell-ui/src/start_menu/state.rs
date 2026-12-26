@@ -10,8 +10,9 @@ use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::ScrollBar;
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::launcher::{
-    AppBadge, BuiltInMenuRoute, DisplayRow, LauncherActionKind, LauncherSnapshot, MenuKind,
-    PowerActionKind, ProviderRegistry, RecentFile, RecentFilesStatus, RemovedPin, ResolvedRoute,
+    AppBadge, BuiltInMenuRoute, DisplayRow, LauncherActionKind, LauncherProviderDiagnostics,
+    LauncherSnapshot, MenuKind, PowerActionKind, ProviderConflictDiagnostic, ProviderRegistry,
+    RecentFile, RecentFilesStatus, RemovedPin, ResolvedRoute,
 };
 use kylver_services::{
     LauncherConfig, PowerConfirmPolicy, ServiceSlice, SessionPowerAction, SliceRevisions,
@@ -24,11 +25,13 @@ use rune::{PointerPress, TextEdit, Tx};
 
 mod actions;
 mod activation;
+mod async_search;
 mod commands;
 mod context_menu;
 mod context_sync;
 mod customize;
 mod filtering;
+mod geometry;
 mod guidance;
 mod history;
 mod home;
@@ -37,10 +40,12 @@ mod launch_recovery;
 mod paging;
 mod pointer;
 mod routes;
+mod search_grouping;
 mod selection;
 mod shelf_drag;
 mod shortcuts;
 
+pub use async_search::SharedPendingRegistry;
 pub use commands::CommandCall;
 #[cfg(test)]
 pub(crate) use customize::AppOverrideResultPayload;
@@ -54,6 +59,8 @@ pub use customize::{
     CustomizeSaveState, GLYPH_GRID_COLUMNS, customize_color_preset_key, customize_emoji_choice_key,
     customize_icon_choice_key,
 };
+pub use filtering::ProviderResultBatch;
+pub use geometry::{PANEL_BOTTOM_MARGIN, PanelAnchor, PanelWidth, ShelfMetrics};
 pub use shelf_drag::{ActiveShelfDrag, PinShelfDragState, SHELF_DRAG_ACTIVATE_THRESHOLD_PX};
 
 pub(crate) use actions::RowActionVerb;
@@ -136,7 +143,6 @@ pub use kylver_services::launcher::RELOAD_THEME_ITEM_ID;
 /// Number of rows stepped by `PageUp` / `PageDown`.
 pub const PAGE_STEP: isize = 6;
 
-/// Logical `(width, height)` of the elevated launcher card.
 #[must_use]
 pub const fn panel_size() -> (f32, f32) {
     (SHELF_WIDTH, SHELF_ONE_ROW_HEIGHT)
@@ -144,33 +150,17 @@ pub const fn panel_size() -> (f32, f32) {
 
 #[must_use]
 pub fn shelf_row_count(pin_count: usize) -> usize {
-    if pin_count > SHELF_COLUMNS { 2 } else { 1 }
+    ShelfMetrics::new(pin_count, 1.0).row_count()
 }
 
 #[must_use]
 pub fn shelf_tile_height_for_scale(font_scale: f32) -> f32 {
-    let scale = if font_scale.is_finite() {
-        font_scale.max(1.0)
-    } else {
-        1.0
-    };
-    (SHELF_TILE_HEIGHT * scale).round()
+    ShelfMetrics::new(0, font_scale).tile_height()
 }
 
 #[must_use]
 pub fn shelf_panel_height_for_scale(pin_count: usize, font_scale: f32) -> f32 {
-    let scale = if font_scale.is_finite() {
-        font_scale.max(1.0)
-    } else {
-        1.0
-    };
-    let rows = shelf_row_count(pin_count);
-    let header_h = (SHELF_HEADER_HEIGHT * scale).round();
-    let heading_h = (SHELF_HEADING_HEIGHT * scale).round();
-    let footer_h = (SHELF_FOOTER_HEIGHT * scale).round();
-    let tile_h = shelf_tile_height_for_scale(scale);
-    let grid_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * SHELF_GAP;
-    4.0 + header_h + heading_h + grid_h + SHELF_BOTTOM_INSET + footer_h
+    ShelfMetrics::new(pin_count, font_scale).panel_height()
 }
 
 #[must_use]
@@ -180,45 +170,22 @@ pub fn shelf_panel_height(pin_count: usize) -> f32 {
 
 #[must_use]
 pub fn panel_anchor_top(viewport_h: f32, top_inset: f32) -> f32 {
-    let inset = if top_inset.is_finite() {
-        top_inset.max(0.0)
-    } else {
-        0.0
-    };
-    if !viewport_h.is_finite() || viewport_h <= 0.0 {
-        return inset;
-    }
-    let spare = (viewport_h - inset - SHELF_TWO_ROW_HEIGHT).max(0.0);
-    let top_gap = (spare * 0.28).round().min(120.0);
-    inset + top_gap
+    PanelAnchor::new(viewport_h, top_inset).top()
 }
 
 #[must_use]
 pub fn max_panel_height_for_viewport(viewport_h: f32, top_inset: f32) -> f32 {
-    let inset = if top_inset.is_finite() {
-        top_inset.max(0.0)
-    } else {
-        0.0
-    };
-    if !viewport_h.is_finite() || viewport_h <= 0.0 {
-        return BROWSE_TARGET_HEIGHT;
-    }
-    let anchor = panel_anchor_top(viewport_h, inset);
-    (viewport_h - anchor - 8.0).max(SHELF_ONE_ROW_HEIGHT.min((viewport_h - inset).max(160.0)))
+    PanelAnchor::new(viewport_h, top_inset).max_height()
 }
 
 #[must_use]
 pub fn effective_panel_width(viewport_w: f32) -> f32 {
-    if viewport_w.is_finite() && viewport_w > 0.0 {
-        SHELF_WIDTH.min(viewport_w)
-    } else {
-        SHELF_WIDTH
-    }
+    PanelWidth(viewport_w).effective()
 }
 
 #[must_use]
 pub fn is_compact_width(viewport_w: f32) -> bool {
-    effective_panel_width(viewport_w) < COMPACT_WIDTH_THRESHOLD
+    PanelWidth(viewport_w).is_compact()
 }
 
 /// Active Start Menu body mode when the search query is empty.
@@ -461,6 +428,7 @@ pub struct StartMenuState {
     /// Automatically computed top inset derived from a top-docked status bar (`0.0` otherwise).
     pub bar_top_inset: f32,
     viewport_size: Option<(f32, f32)>,
+    runtime_extras: LauncherRuntimeExtras,
     /// Whether the Start Menu panel is currently visible.
     pub visible: bool,
 
@@ -555,6 +523,19 @@ impl Default for StartMenuState {
     }
 }
 
+#[derive(Default)]
+struct LauncherRuntimeExtras {
+    provider_diagnostics: LauncherProviderDiagnostics,
+    last_reported_diagnostics: LauncherProviderDiagnostics,
+    anchored_top: Option<(f32, f32, f32)>,
+    async_search: Option<async_search::AsyncSearchWorker>,
+    pending_registry: Option<SharedPendingRegistry>,
+    launcher_arc: Option<std::sync::Arc<LauncherSnapshot>>,
+    registry_arc: Option<std::sync::Arc<ProviderRegistry>>,
+    async_dispatcher: Option<kylver_shell_core::ShellDispatcher>,
+    search_rows_gen: Option<(u64, u64)>,
+}
+
 fn initial_route_key() -> String {
     ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root).canonical_route_key()
 }
@@ -567,16 +548,37 @@ impl StartMenuState {
         let active_theme_name = look.name.clone();
         launcher.apply_app_overrides();
         augment_menu_tree(&mut launcher.menu_tree);
-        let last_history_rev = launcher.launcher_history.revision();
-        let mut state = Self {
+        let mut state = Self::empty_with(look, active_theme_name, launcher, config.normalized());
+        state.last_history_rev = state.launcher.launcher_history.revision();
+        state.rebuild_all();
+        state
+    }
+
+    fn default_scrollbars() -> (ScrollBar, ScrollBar, ScrollBar) {
+        (
+            ScrollBar::always(),
+            ScrollBar::always(),
+            ScrollBar::always(),
+        )
+    }
+
+    fn empty_with(
+        look: KylverLook,
+        active_theme_name: String,
+        launcher: LauncherSnapshot,
+        config: LauncherConfig,
+    ) -> Self {
+        let (menu_bar, pinned_bar, list_bar) = Self::default_scrollbars();
+        Self {
             look,
             active_theme_name,
             launcher,
             provider_registry: ProviderRegistry::default_built_in(),
-            config: config.normalized(),
+            config,
             power_confirm_overrides: Vec::new(),
             bar_top_inset: 0.0,
             viewport_size: None,
+            runtime_extras: LauncherRuntimeExtras::default(),
             visible: false,
             mode: ViewMode::Home,
             home_focus: HomeFocus::Pinned,
@@ -603,20 +605,20 @@ impl StartMenuState {
             launch_state: LaunchRecoveryState::Idle,
             last_removed_pin: None,
             active_route_key: Some(initial_route_key()),
-            menu_bar: ScrollBar::always(),
-            pinned_bar: ScrollBar::always(),
-            list_bar: ScrollBar::always(),
-            pinned_metrics: paging::ListMetrics::default(),
+            menu_bar,
+            pinned_bar,
+            list_bar,
+            pinned_metrics: Default::default(),
             edit_pins: false,
-            shelf_drag: shelf_drag::PinShelfDragState::default(),
+            shelf_drag: Default::default(),
             query_generation: 0,
             now_override: None,
             pin_mutation_seq: 0,
             last_host_pin_seq: 0,
-            pending_pin_mutations: std::collections::VecDeque::new(),
+            pending_pin_mutations: Default::default(),
             pending_actions: Vec::new(),
             pending_reveal_pin: None,
-            selection_missing: selection::PaneInvalidation::default(),
+            selection_missing: Default::default(),
             return_stack: Vec::new(),
             menu_scroll_stack: Vec::new(),
             recent_origin_scroll_y: None,
@@ -624,12 +626,10 @@ impl StartMenuState {
             last_pointer_pos: None,
             keyboard_selection: false,
             last_slices: None,
-            last_history_rev,
+            last_history_rev: 0,
             shell_fonts: None,
             has_rendered_since_show: AtomicBool::new(false),
-        };
-        state.rebuild_all();
-        state
+        }
     }
 
     #[must_use]
@@ -645,6 +645,21 @@ impl StartMenuState {
         self.power_confirm_policy().enabled
     }
 
+    fn initial_open_height(&self) -> f32 {
+        let scale = self.look.font_scale();
+        let conflict_h = if self.active_conflict_banner().is_some() {
+            (48.0 * scale).round()
+        } else {
+            0.0
+        };
+        match self.mode {
+            ViewMode::Home => {
+                shelf_panel_height_for_scale(self.pinned_tiles.len(), scale) + conflict_h
+            }
+            ViewMode::Browse { .. } => BROWSE_TARGET_HEIGHT + conflict_h,
+        }
+    }
+
     pub fn set_viewport(&mut self, logical_size: (f32, f32)) -> bool {
         let valid = |v: f32| v.is_finite() && v >= 1.0;
         if !valid(logical_size.0) || !valid(logical_size.1) {
@@ -654,7 +669,40 @@ impl StartMenuState {
             return false;
         }
         self.viewport_size = Some(logical_size);
+        let inset = self.effective_top_inset();
+        let top =
+            PanelAnchor::new(logical_size.1, inset).top_for_height(self.initial_open_height());
+        self.runtime_extras.anchored_top = Some((logical_size.1, inset, top));
         true
+    }
+
+    #[must_use]
+    pub fn anchored_panel_top(&self, viewport_h: f32) -> f32 {
+        let current = PanelAnchor::new(viewport_h, self.effective_top_inset());
+        if let Some((saved_h, saved_inset, top)) = self.runtime_extras.anchored_top
+            && PanelAnchor::new(saved_h, saved_inset).matches(current)
+        {
+            return top;
+        }
+        current.top_for_height(self.initial_open_height())
+    }
+
+    #[must_use]
+    pub const fn provider_diagnostics(&self) -> &LauncherProviderDiagnostics {
+        &self.runtime_extras.provider_diagnostics
+    }
+
+    #[must_use]
+    pub fn active_conflict_banner(&self) -> Option<&ProviderConflictDiagnostic> {
+        if self.is_searching()
+            && let Some(conflict) = self
+                .runtime_extras
+                .provider_diagnostics
+                .conflict_for_query(&self.query.text)
+        {
+            return Some(conflict);
+        }
+        self.runtime_extras.provider_diagnostics.conflicts.first()
     }
 
     #[must_use]
@@ -674,48 +722,66 @@ impl StartMenuState {
 
     #[must_use]
     pub fn desired_panel_height_for_scale(&self, viewport_h: f32, font_scale: f32) -> f32 {
-        let max_h = max_panel_height_for_viewport(viewport_h, self.effective_top_inset());
+        let anchor = self.anchored_panel_top(viewport_h);
+        let max_h =
+            PanelAnchor::new(viewport_h, self.effective_top_inset()).max_height_from(anchor);
         let scale = if font_scale.is_finite() {
             font_scale.max(1.0)
         } else {
             1.0
         };
+        let conflict_h = if self.active_conflict_banner().is_some() {
+            (48.0 * scale).round()
+        } else {
+            0.0
+        };
         let target = if self.is_searching() {
-            let min_rows = if self.pinned_tiles.len() > SHELF_COLUMNS {
-                6
-            } else {
-                SEARCH_MIN_VISIBLE_ROWS
-            };
-            let visible_rows = self
-                .search_rows
-                .len()
-                .clamp(min_rows, SEARCH_MAX_VISIBLE_ROWS);
+            let home_h = shelf_panel_height_for_scale(self.pinned_tiles.len(), scale);
+            let visible_rows = self.search_rows.len().min(SEARCH_MAX_VISIBLE_ROWS);
             let rows_h = if self.search_rows.is_empty() {
                 shelf_tile_height_for_scale(scale) + 24.0
             } else {
                 let row_h = (SEARCH_ROW_HEIGHT * scale).round();
+                let calc_h = (72.0 * scale).round();
+                let calc_extra = self
+                    .search_rows
+                    .iter()
+                    .take(visible_rows)
+                    .filter(|entry| entry.row.kind == MenuKind::Calculator)
+                    .count() as f32
+                    * (calc_h - row_h).max(0.0);
+                let cmd_headers_h = search_grouping::command_section_headers_height(
+                    &self.search_rows[..visible_rows],
+                    scale,
+                );
                 visible_rows as f32 * row_h
                     + visible_rows.saturating_sub(1) as f32 * SEARCH_ROW_GAP
+                    + calc_extra
+                    + cmd_headers_h
                     + 16.0
             };
             let banner_h =
                 if self.disabled_provider_notice().is_some() && !self.search_rows.is_empty() {
-                    46.0
+                    (46.0 * scale).round()
                 } else {
                     0.0
                 };
             let scope_header_h = if self.search_scope_route().is_some() {
-                32.0
+                (32.0 * scale).round()
             } else {
                 0.0
             };
             let header_h = (SHELF_HEADER_HEIGHT * scale).round();
             let footer_h = (SHELF_FOOTER_HEIGHT * scale).round();
-            4.0 + header_h + banner_h + scope_header_h + rows_h + footer_h
+            let natural_h =
+                4.0 + header_h + conflict_h + banner_h + scope_header_h + rows_h + footer_h;
+            natural_h.max(home_h + conflict_h)
         } else {
             match self.mode {
-                ViewMode::Home => shelf_panel_height_for_scale(self.pinned_tiles.len(), scale),
-                ViewMode::Browse { .. } => BROWSE_TARGET_HEIGHT,
+                ViewMode::Home => {
+                    shelf_panel_height_for_scale(self.pinned_tiles.len(), scale) + conflict_h
+                }
+                ViewMode::Browse { .. } => BROWSE_TARGET_HEIGHT + conflict_h,
             }
         };
         target.min(max_h)
@@ -781,6 +847,10 @@ impl StartMenuState {
     /// Lifecycle hook invoked when the panel transitions from hidden to visible.
     pub fn on_show(&mut self) {
         self.visible = true;
+        let vh = self.viewport_height();
+        let inset = self.effective_top_inset();
+        let top = PanelAnchor::new(vh, inset).top_for_height(self.initial_open_height());
+        self.runtime_extras.anchored_top = Some((vh, inset, top));
         self.has_rendered_since_show.store(false, Ordering::Release);
         self.query.focused = true;
         self.clear_context_menu_raw();
@@ -796,6 +866,7 @@ impl StartMenuState {
     /// Lifecycle hook invoked when the panel transitions from visible to hidden.
     pub fn on_hide(&mut self) {
         self.visible = false;
+        self.runtime_extras.anchored_top = None;
         self.has_rendered_since_show.store(false, Ordering::Release);
         self.query.focused = false;
         self.reset_hidden_state();

@@ -60,6 +60,7 @@ pub struct LiveSettingsHost {
     sync_service: SyncService,
     sync_config_path: Option<PathBuf>,
     cached_bar_hidden: Mutex<bool>,
+    cached_launcher_diagnostics: Mutex<kylver_services::LauncherProviderDiagnostics>,
     cached_stay_awake: Mutex<bool>,
     cached_backlight_device: Mutex<Option<String>>,
     cached_backlight_available: Mutex<Option<bool>>,
@@ -102,6 +103,9 @@ impl LiveSettingsHost {
             sync_service,
             sync_config_path,
             cached_bar_hidden: Mutex::new(false),
+            cached_launcher_diagnostics: Mutex::new(
+                kylver_services::LauncherProviderDiagnostics::default(),
+            ),
             cached_stay_awake: Mutex::new(false),
             cached_backlight_device: Mutex::new(None),
             cached_backlight_available: Mutex::new(None),
@@ -142,6 +146,9 @@ impl LiveSettingsHost {
             sync_service,
             sync_config_path,
             cached_bar_hidden: Mutex::new(false),
+            cached_launcher_diagnostics: Mutex::new(
+                kylver_services::LauncherProviderDiagnostics::default(),
+            ),
             cached_stay_awake: Mutex::new(false),
             cached_backlight_device: Mutex::new(None),
             cached_backlight_available: Mutex::new(None),

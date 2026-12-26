@@ -40,6 +40,8 @@ use tempfile::NamedTempFile;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+mod search_providers_watch;
+
 /// Command-line flags for the `kylver-shell` out-of-process desktop shell daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
@@ -104,6 +106,7 @@ struct ShellRuntimeBundle {
     _temp_cfg_guard: Option<NamedTempFile>,
     _ext_event_guard: Option<ExtensionEventGuard>,
     _ext_hot_reload_guard: Option<ExtensionHotReloadGuard>,
+    _search_providers_watch_guard: Option<search_providers_watch::SearchProvidersWatchGuard>,
     loaded_extension_count: usize,
     #[cfg(test)]
     mounted_panel_ids: Vec<String>,
@@ -133,22 +136,25 @@ fn load_cutouts(path: Option<&Path>, no_watchers: bool) -> Result<DisplayCutouts
     }
 }
 
+fn build_floating_service_hub(cli: &Cli) -> Result<(ServiceHub, Option<NamedTempFile>)> {
+    let mut paths = if cli.no_watchers {
+        ServicePaths::offline()
+    } else {
+        ServicePaths::live()
+    };
+    let guard = apply_floating_override(&mut paths)?;
+    let hub = ServiceHub::with_paths(paths);
+    if !cli.no_watchers {
+        hub.start_background_watchers();
+        hub.start_session_services();
+    }
+    Ok((hub, Some(guard)))
+}
+
 fn build_service_hub(cli: &Cli) -> Result<(ServiceHub, Option<NamedTempFile>)> {
     if cli.floating {
-        let mut paths = if cli.no_watchers {
-            ServicePaths::offline()
-        } else {
-            ServicePaths::live()
-        };
-        let guard = apply_floating_override(&mut paths)?;
-        let hub = ServiceHub::with_paths(paths);
-        if !cli.no_watchers {
-            hub.start_background_watchers();
-            hub.start_session_services();
-        }
-        return Ok((hub, Some(guard)));
+        return build_floating_service_hub(cli);
     }
-
     if cli.no_watchers {
         let hub = ServiceHub::offline();
         #[cfg(debug_assertions)]
@@ -157,13 +163,12 @@ fn build_service_hub(cli: &Cli) -> Result<(ServiceHub, Option<NamedTempFile>)> {
             config.bar.display_mode = kylver_services::BarDisplayMode::Primary;
             hub.set_config(config);
         }
-        Ok((hub, None))
-    } else {
-        let hub = ServiceHub::new();
-        hub.start_background_watchers();
-        hub.start_session_services();
-        Ok((hub, None))
+        return Ok((hub, None));
     }
+    let hub = ServiceHub::new();
+    hub.start_background_watchers();
+    hub.start_session_services();
+    Ok((hub, None))
 }
 
 fn overlay_surface_context(
@@ -422,11 +427,77 @@ impl ExtensionRuntime {
     }
 }
 
+struct SearchProviderSetup {
+    dirs: Vec<(PathBuf, kylver_luau::ManifestSource)>,
+    pending_registry: kylver_shell_ui::start_menu::SharedPendingRegistry,
+    initial_diagnostics: Option<kylver_services::LauncherProviderDiagnostics>,
+}
+
+fn init_search_providers(
+    cli: &Cli,
+    config: &ShellConfig,
+    start_menu: &mut StartMenu,
+) -> SearchProviderSetup {
+    let pending_registry = search_providers_watch::new_pending_registry_slot();
+    let dirs = if !cli.no_extensions {
+        search_providers_watch::filter_search_provider_dirs(!cli.no_watchers)
+    } else {
+        Vec::new()
+    };
+    let initial_diagnostics = if !dirs.is_empty() {
+        let policy = kylver_services::search_provider_policy(config);
+        let registry =
+            kylver_services::build_provider_registry_from_dirs_with_policy(&dirs, &policy);
+        let diag = registry.diagnostics().clone();
+        start_menu
+            .state_mut()
+            .set_pending_registry(Arc::clone(&pending_registry));
+        start_menu.state_mut().set_provider_registry(registry);
+        Some(diag)
+    } else {
+        None
+    };
+    SearchProviderSetup {
+        dirs,
+        pending_registry,
+        initial_diagnostics,
+    }
+}
+
+fn finish_search_provider_setup(
+    cli: &Cli,
+    hub: &ServiceHub,
+    setup: SearchProviderSetup,
+    dispatcher: &ShellDispatcher,
+) -> Option<search_providers_watch::SearchProvidersWatchGuard> {
+    if let Some(diag) = setup.initial_diagnostics {
+        dispatcher.dispatch(kylver_shell_core::ShellAction::ReportLauncherDiagnostics(
+            diag,
+        ));
+    }
+    if !cli.no_watchers {
+        hub.spawn_file_index_scan();
+    }
+    if !cli.no_watchers && !cli.no_extensions {
+        search_providers_watch::spawn_search_providers_watcher(
+            setup.dirs,
+            hub.clone(),
+            setup.pending_registry,
+            dispatcher.clone(),
+        )
+    } else {
+        None
+    }
+}
+
 fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
     let (hub, temp_cfg_guard) = build_service_hub(cli)?;
     let cutouts = load_cutouts(cli.cutouts.as_deref(), cli.no_watchers)?;
 
-    let launcher = StartMenu::from_snapshot(&hub.snapshot())
+    let snapshot = hub.snapshot();
+    let mut start_menu = StartMenu::from_snapshot(&snapshot);
+    let search_setup = init_search_providers(cli, &snapshot.config, &mut start_menu);
+    let launcher = start_menu
         .into_panel_driver()
         .context("failed to initialize Start Menu panel runtime")?;
     #[cfg(test)]
@@ -437,6 +508,8 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         .with_panel(launcher);
 
     let dispatcher = host.dispatcher();
+    let search_providers_watch_guard =
+        finish_search_provider_setup(cli, &hub, search_setup, &dispatcher);
 
     let mut mounts = PanelMounts {
         host: &mut host,
@@ -462,6 +535,7 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         _temp_cfg_guard: temp_cfg_guard,
         _ext_event_guard: extensions.event_guard,
         _ext_hot_reload_guard: extensions.hot_reload_guard,
+        _search_providers_watch_guard: search_providers_watch_guard,
         loaded_extension_count: extensions.loaded_count,
         #[cfg(test)]
         mounted_panel_ids,
@@ -602,6 +676,7 @@ fn main() -> Result<()> {
         _temp_cfg_guard,
         _ext_event_guard,
         _ext_hot_reload_guard,
+        _search_providers_watch_guard,
         ..
     } = bundle;
 

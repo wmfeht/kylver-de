@@ -156,6 +156,8 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         tooltips: Arc::new(TooltipManager::new()),
         idle_daemon,
         launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
+        launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics::default(),
+        notified_launcher_conflict_keys: std::collections::BTreeSet::new(),
         outputs: BTreeMap::new(),
         configured_geometry: BTreeMap::new(),
         panels: BTreeMap::new(),

@@ -8,6 +8,7 @@ mod rows;
 
 pub use executables::{PathExecutableIndex, scan_path_executables, scan_path_executables_from};
 pub use rows::build_command_runner_rows;
+pub(crate) use rows::score_path_executable;
 
 use std::collections::HashSet;
 use std::fs;
@@ -363,6 +364,20 @@ impl SearchProvider for CommandRunnerProvider {
 
     fn priority(&self) -> u16 {
         COMMAND_RUNNER_PROVIDER_PRIORITY
+    }
+
+    fn is_built_in(&self) -> bool {
+        true
+    }
+
+    fn participates_in_general_search(&self) -> bool {
+        false
+    }
+
+    fn predicates(&self) -> Vec<kylver_luau::NormalizedPredicate> {
+        kylver_luau::NormalizedPredicate::prefix(">")
+            .into_iter()
+            .collect()
     }
 
     fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {

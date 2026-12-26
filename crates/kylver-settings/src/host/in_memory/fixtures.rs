@@ -59,6 +59,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         catalog: desktop::catalog(),
         shell_config: default_shell_config(),
         pinned_items: desktop::pinned_items(),
+        launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics::default(),
         keybinds: KeybindOverrides::default(),
         extensions: desktop::extensions(),
         decorations: desktop::decorations(),

@@ -109,10 +109,13 @@ impl StartMenuState {
         if launcher_changed {
             self.sync_launcher(snap, &mut changes);
         }
+        let needs_rebuild = changes.redraw;
+        let async_applied = self.poll_async_search();
+        changes.redraw |= async_applied;
         if changes.dismiss_menu {
             self.close_context_menu();
         }
-        if changes.redraw {
+        if needs_rebuild {
             self.rebuild_after_sync(launcher_changed, tx);
         }
         changes.redraw
@@ -146,6 +149,10 @@ impl StartMenuState {
         let next = snap.config.launcher.clone().normalized();
         if self.config != next {
             changes.dismiss_menu |= self.layout_changed(&next);
+            if search_config_changed(&self.config, &next) {
+                self.query_generation = self.query_generation.wrapping_add(1);
+                self.runtime_extras.search_rows_gen = None;
+            }
             self.config = next;
             changes.redraw = true;
         }
@@ -183,9 +190,28 @@ impl StartMenuState {
                 self.clear_status_hint();
             }
             self.launcher = next;
+            self.runtime_extras.launcher_arc = None;
+            if self.is_searching() {
+                self.query_generation = self.query_generation.wrapping_add(1);
+                self.runtime_extras.search_rows_gen = None;
+            }
             self.last_history_rev = next_history_rev;
+            self.sync_launcher_diagnostics();
             changes.redraw = true;
         }
+    }
+
+    fn sync_launcher_diagnostics(&mut self) {
+        let merged_diag = if self.provider_registry.has_async_providers() && self.is_searching() {
+            let mut current = self.runtime_extras.provider_diagnostics.clone();
+            for conflict in &self.launcher.provider_diagnostics.conflicts {
+                current.upsert_conflict(conflict.clone());
+            }
+            current
+        } else {
+            self.merged_static_diagnostics()
+        };
+        self.sync_provider_diagnostics(merged_diag);
     }
 
     fn rebuild_after_sync(&mut self, launcher_changed: bool, tx: Option<&mut Tx>) {
@@ -256,6 +282,13 @@ fn needs_override_sync(launcher: &LauncherSnapshot) -> bool {
             .apps
             .iter()
             .any(|app| launcher.pins.label_for(&app.id).is_some())
+}
+
+const fn search_config_changed(prev: &LauncherConfig, next: &LauncherConfig) -> bool {
+    prev.show_open_windows != next.show_open_windows
+        || prev.enable_calculator != next.enable_calculator
+        || prev.enable_command_runner != next.enable_command_runner
+        || prev.max_recent != next.max_recent
 }
 
 /// Computes the automatic top inset for the launcher from a top-docked status bar (`0.0` when

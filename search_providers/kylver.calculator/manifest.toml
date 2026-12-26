@@ -1,0 +1,10 @@
+id = "kylver.calculator"
+name = "Calculator"
+version = "1.0.0"
+description = "Inline arithmetic evaluation and explicit calculation with the = prefix."
+entry = "init.luau"
+priority = 10
+general_search = true
+scopes = ["*"]
+predicates = ["prefix:=", "named:calculator.implicit"]
+capabilities = ["calculator"]

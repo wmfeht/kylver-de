@@ -1,0 +1,11 @@
+id = "kylver.files"
+name = "Files"
+version = "1.0.0"
+description = "Recent files in general search and bounded, permission-aware file search via the / prefix."
+entry = "init.luau"
+priority = 70
+general_search = true
+scopes = ["*"]
+predicates = ["prefix:/"]
+replaces = ["kylver.recent-files"]
+capabilities = ["recent-files", "files"]

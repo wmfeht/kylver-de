@@ -163,6 +163,12 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         out.push(card);
     }
 
+    if let Some(card) = provider_diagnostics_section(state, look) {
+        out.push(section_heading(look, "PROVIDER DIAGNOSTICS", first));
+        first = false;
+        out.push(card);
+    }
+
     if let Some(card) = pinned_items_section(state, look, &query, menu_layer) {
         out.push(section_heading(look, "PINNED ITEMS (pins.toml)", first));
         first = false;
@@ -423,6 +429,89 @@ fn custom_inset_row(state: &SettingsState) -> El {
     let mut spec = CUSTOM_INSET_META.row_spec().indented().disabled(disabled);
     spec.description = description;
     option_row(look, spec, control)
+}
+
+struct DiagnosticRowSpec {
+    key: String,
+    icon: IconName,
+    icon_color: Color,
+    title: String,
+    detail: String,
+    badge: (&'static str, BadgeTone),
+}
+
+fn diagnostic_row(look: &KylverLook, spec: DiagnosticRowSpec) -> El {
+    let kit = &look.kit;
+    row()
+        .key(spec.key)
+        .role("status")
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(10.0)
+        .items_center()
+        .child(look.icon_el(spec.icon, 16.0, spec.icon_color))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(spec.title)
+                        .font(body_font(look))
+                        .color(kit.c.text_strong),
+                )
+                .child(
+                    text(spec.detail)
+                        .font(row_desc_font(look))
+                        .color(kit.c.text_muted),
+                ),
+        )
+        .child(badge_pill(look, spec.badge.0, spec.badge.1))
+}
+
+fn provider_diagnostics_section(state: &SettingsState, look: &KylverLook) -> Option<El> {
+    let diag = state.host.launcher_provider_diagnostics();
+    if diag.is_empty() {
+        return None;
+    }
+    let kit = &look.kit;
+    let mut rows = Vec::new();
+    for conflict in &diag.conflicts {
+        rows.push(Some(diagnostic_row(
+            look,
+            DiagnosticRowSpec {
+                key: format!("settings-launcher-conflict-{}", conflict.predicate),
+                icon: IconName::Warning,
+                icon_color: kit.c.warning.icon,
+                title: format!(
+                    "Conflict on {} ({})",
+                    conflict.display_trigger, conflict.predicate
+                ),
+                detail: format!(
+                    "Claimed by {} · Using {}",
+                    conflict.provider_ids.join(", "),
+                    conflict.fallback.description()
+                ),
+                badge: ("CONFLICT", BadgeTone::Warning),
+            },
+        )));
+    }
+    for err in &diag.errors {
+        rows.push(Some(diagnostic_row(
+            look,
+            DiagnosticRowSpec {
+                key: format!("settings-launcher-error-{}", err.provider_id),
+                icon: IconName::Error,
+                icon_color: kit.c.danger.icon,
+                title: format!("Provider error: {}", err.provider_id),
+                detail: err.message.clone(),
+                badge: ("ERROR", BadgeTone::Danger),
+            },
+        )));
+    }
+    group_card(look, rows)
 }
 
 fn pinned_items_section(
@@ -1225,5 +1314,28 @@ mod tests {
             pin_glyph_target(&emoji),
             PinGlyphTarget::Emoji(g) if g == "🚀"
         ));
+    }
+
+    #[test]
+    fn provider_diagnostics_section_renders_conflicts_and_runtime_errors() {
+        let host = InMemorySettingsHost::new();
+        let pred = kylver_luau::NormalizedPredicate::prefix("@").expect("valid");
+        let mut diag = kylver_services::LauncherProviderDiagnostics::default();
+        diag.upsert_conflict(kylver_services::ProviderConflictDiagnostic::new(
+            &pred,
+            vec!["user.alpha".to_owned(), "user.beta".to_owned()],
+            kylver_services::ConflictFallback::BuiltIn {
+                provider_id: "kylver.open-windows".to_owned(),
+            },
+        ));
+        diag.record_error("user.broken", "budget exceeded");
+        host.set_launcher_provider_diagnostics(diag);
+
+        let state = SettingsState::new(Arc::new(host), SettingsPage::Launcher);
+        let mut menu_layer = Vec::new();
+        let section = provider_diagnostics_section(&state, &state.look);
+        assert!(section.is_some());
+        let elems = build(&state, &mut menu_layer);
+        assert!(elems.len() >= 2);
     }
 }

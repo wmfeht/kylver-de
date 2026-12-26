@@ -7,7 +7,7 @@
 //! [`ServiceHub`] reactive snapshots, and [`ShellAction`]s on a single `calloop` loop, and
 //! signals readiness/shutdown via `sd_notify`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -380,6 +380,8 @@ struct HostRuntime<T: HostTransport> {
     tooltips: Arc<TooltipManager>,
     idle_daemon: IdleDaemon,
     launcher_panel_id: String,
+    launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics,
+    notified_launcher_conflict_keys: BTreeSet<String>,
     outputs: BTreeMap<u32, OutputInfo>,
     /// Exact output geometry from panel `configure` events, keyed by connector name.
     configured_geometry: BTreeMap<String, outputs::ConfiguredGeometry>,

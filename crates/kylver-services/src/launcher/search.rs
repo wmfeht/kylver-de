@@ -2,15 +2,13 @@
 
 //! Multi-tier fuzzy, prefix, word, and keyword ranked search across desktop applications, open
 //! compositor windows, recent files, and Kylver system menu items, exposed both via legacy
-//! helpers and pluggable [`SearchProvider`] implementations registered in [`ProviderRegistry`].
+//! helpers and pluggable [`crate::launcher::SearchProvider`] implementations registered in
+//! [`crate::launcher::ProviderRegistry`].
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use crate::launcher::LauncherSnapshot;
-use crate::launcher::calculator::CalculatorProvider;
-use crate::launcher::command_runner::CommandRunnerProvider;
 use crate::launcher::fzf::{FzfMatch, fzf_score};
 use crate::launcher::history::LauncherHistoryStore;
 use crate::launcher::model::{
@@ -18,173 +16,13 @@ use crate::launcher::model::{
     RecentFile, RowSection,
 };
 use crate::launcher::pins::PinStore;
-use crate::launcher::provider::{ProviderRegistry, SearchContext, SearchProvider};
-
-/// Stable [`SearchProvider::id`] for [`MenuTreeProvider`].
-pub const MENU_TREE_PROVIDER_ID: &str = "kylver.menu-tree";
-/// Built-in [`SearchProvider::priority`] for [`MenuTreeProvider`].
-pub const MENU_TREE_PROVIDER_PRIORITY: u16 = 50;
-
-/// Stable [`SearchProvider::id`] for [`OpenWindowProvider`].
-pub const OPEN_WINDOW_PROVIDER_ID: &str = "kylver.open-windows";
-/// Built-in [`SearchProvider::priority`] for [`OpenWindowProvider`].
-pub const OPEN_WINDOW_PROVIDER_PRIORITY: u16 = 60;
-
-/// Stable [`SearchProvider::id`] for [`RecentFileProvider`].
-pub const RECENT_FILE_PROVIDER_ID: &str = "kylver.recent-files";
-/// Built-in [`SearchProvider::priority`] for [`RecentFileProvider`].
-pub const RECENT_FILE_PROVIDER_PRIORITY: u16 = 70;
-
-/// Built-in [`SearchProvider`] searching installed desktop applications and system menu items
-/// inside [`LauncherSnapshot::menu_tree`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MenuTreeProvider;
-
-impl MenuTreeProvider {
-    /// Creates a new [`MenuTreeProvider`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl SearchProvider for MenuTreeProvider {
-    fn id(&self) -> &str {
-        MENU_TREE_PROVIDER_ID
-    }
-
-    fn priority(&self) -> u16 {
-        MENU_TREE_PROVIDER_PRIORITY
-    }
-
-    fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
-        if ctx.trimmed_query.is_empty() {
-            return false;
-        }
-        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
-        active != "windows" && active != "recent"
-    }
-
-    fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
-        if ctx.trimmed_query.is_empty() {
-            return Vec::new();
-        }
-        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
-        search_menu_tree_rows(&MenuTreeSearch {
-            tree: &ctx.snapshot.menu_tree,
-            pins: &ctx.snapshot.pins,
-            history: &ctx.snapshot.launcher_history,
-            active,
-            trimmed_query: ctx.trimmed_query,
-            now_unix: ctx.now_unix,
-        })
-    }
-}
-
-/// Built-in [`SearchProvider`] searching open compositor windows inside
-/// [`LauncherSnapshot::open_windows`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct OpenWindowProvider;
-
-impl OpenWindowProvider {
-    /// Creates a new [`OpenWindowProvider`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl SearchProvider for OpenWindowProvider {
-    fn id(&self) -> &str {
-        OPEN_WINDOW_PROVIDER_ID
-    }
-
-    fn priority(&self) -> u16 {
-        OPEN_WINDOW_PROVIDER_PRIORITY
-    }
-
-    fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
-        if ctx.trimmed_query.is_empty() || !ctx.show_open_windows {
-            return false;
-        }
-        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
-        active == "root" || active == "windows"
-    }
-
-    fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
-        if ctx.trimmed_query.is_empty() || !ctx.show_open_windows {
-            return Vec::new();
-        }
-        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
-        search_open_window_rows(
-            &ctx.snapshot.open_windows,
-            active,
-            ctx.trimmed_query,
-            ctx.show_open_windows,
-        )
-    }
-}
-
-/// Built-in [`SearchProvider`] searching recently opened local files inside
-/// [`LauncherSnapshot::recent_files`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RecentFileProvider;
-
-impl RecentFileProvider {
-    /// Creates a new [`RecentFileProvider`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl SearchProvider for RecentFileProvider {
-    fn id(&self) -> &str {
-        RECENT_FILE_PROVIDER_ID
-    }
-
-    fn priority(&self) -> u16 {
-        RECENT_FILE_PROVIDER_PRIORITY
-    }
-
-    fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
-        if ctx.trimmed_query.is_empty() {
-            return false;
-        }
-        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
-        active == "root" || active == "recent"
-    }
-
-    fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
-        if ctx.trimmed_query.is_empty() {
-            return Vec::new();
-        }
-        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
-        search_recent_file_rows(&ctx.snapshot.recent_files, active, ctx.trimmed_query)
-    }
-}
-
-impl ProviderRegistry {
-    /// Builds a [`ProviderRegistry`] pre-registered with Kylver's five built-in launcher search
-    /// providers: [`CalculatorProvider`], snapshot-backed [`CommandRunnerProvider`],
-    /// [`MenuTreeProvider`], [`OpenWindowProvider`], and [`RecentFileProvider`].
-    #[must_use]
-    pub fn default_built_in() -> Self {
-        let mut registry = Self::new();
-        registry.register(Arc::new(CalculatorProvider::new()));
-        registry.register(Arc::new(CommandRunnerProvider::from_snapshot()));
-        registry.register(Arc::new(MenuTreeProvider::new()));
-        registry.register(Arc::new(OpenWindowProvider::new()));
-        registry.register(Arc::new(RecentFileProvider::new()));
-        registry
-    }
-}
-
-/// Convenience constructor returning [`ProviderRegistry::default_built_in`].
-#[must_use]
-pub fn built_in_registry() -> ProviderRegistry {
-    ProviderRegistry::default_built_in()
-}
+use crate::launcher::provider::SearchContext;
+pub use crate::launcher::search_providers::{
+    APPS_PROVIDER_ID, APPS_PROVIDER_PRIORITY, AppsProvider, MENU_PROVIDER_ID,
+    MENU_PROVIDER_PRIORITY, MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuProvider,
+    MenuTreeProvider, OPEN_WINDOW_PROVIDER_ID, OPEN_WINDOW_PROVIDER_PRIORITY, OpenWindowProvider,
+    RECENT_FILE_PROVIDER_ID, RECENT_FILE_PROVIDER_PRIORITY, RecentFileProvider, built_in_registry,
+};
 
 /// Normalizes a dotted/slugged identifier into space-separated search tokens.
 #[must_use]
@@ -358,9 +196,25 @@ fn combined_rank_score(tier_base: i64, fzf: i32, frecency: f64) -> i64 {
 pub fn search_score(_tree: &MenuTree, entry: &MenuItem, query: &str, _pinned: bool) -> i64 {
     let trimmed = query.trim();
     let query_norm = normalize_phrase(trimmed);
-    rank_menu_entry(entry, trimmed, &query_norm).map_or(i64::MAX, |hit| {
+    let q = MatchQuery {
+        trimmed,
+        norm: &query_norm,
+    };
+    rank_menu_entry(entry, q).map_or(i64::MAX, |hit| {
         combined_rank_score(hit.tier_base, hit.fzf_score, 0.0)
     })
+}
+
+#[derive(Clone, Copy)]
+struct MatchQuery<'a> {
+    trimmed: &'a str,
+    norm: &'a str,
+}
+
+impl MatchQuery<'_> {
+    fn fzf_either(self, haystack: &str) -> Option<crate::launcher::fzf::FzfMatch> {
+        fzf_score(self.trimmed, haystack).or_else(|| fzf_score(self.norm, haystack))
+    }
 }
 
 struct MenuMatchHit {
@@ -379,25 +233,16 @@ fn is_short_settings_blocked(entry: &MenuItem, needle: &str) -> bool {
         && !all_search_terms_match(needle, |term| short_query_matches_words(entry, term))
 }
 
-fn fzf_match_either(
-    trimmed: &str,
-    query_norm: &str,
-    haystack: &str,
-) -> Option<crate::launcher::fzf::FzfMatch> {
-    fzf_score(trimmed, haystack).or_else(|| fzf_score(query_norm, haystack))
-}
-
-fn rank_menu_entry(entry: &MenuItem, trimmed: &str, query_norm: &str) -> Option<MenuMatchHit> {
-    if entry.id == "root" || query_norm.is_empty() {
+fn rank_menu_entry(entry: &MenuItem, q: MatchQuery<'_>) -> Option<MenuMatchHit> {
+    if entry.id == "root" || q.norm.is_empty() {
         return None;
     }
-    let needle = trimmed.to_lowercase();
+    let needle = q.trimmed.to_lowercase();
     if is_short_settings_blocked(entry, &needle) {
         return None;
     }
-    let is_exact =
-        entry.label.to_lowercase() == needle || normalize_phrase(&entry.label) == query_norm;
-    if let Some(m) = fzf_match_either(trimmed, query_norm, &entry.label) {
+    let is_exact = entry.label.to_lowercase() == needle || normalize_phrase(&entry.label) == q.norm;
+    if let Some(m) = q.fzf_either(&entry.label) {
         return Some(MenuMatchHit {
             tier_base: if is_exact { TIER_EXACT } else { TIER_NAME },
             fzf_score: m.score,
@@ -415,76 +260,67 @@ fn rank_menu_entry(entry: &MenuItem, trimmed: &str, query_norm: &str) -> Option<
             matched_alias: false,
         });
     }
-    rank_secondary_fields(entry, trimmed, query_norm)
+    rank_secondary_fields(entry, q)
 }
 
 type SecondaryHit = (i32, Option<(String, Vec<(usize, usize)>)>, bool);
 
-fn score_description(entry: &MenuItem, trimmed: &str, query_norm: &str) -> Option<SecondaryHit> {
+fn score_description(entry: &MenuItem, q: MatchQuery<'_>) -> Option<SecondaryHit> {
     if entry.description.is_empty() {
         return None;
     }
     let desc_lower = entry.description.to_lowercase();
-    let q_lower = query_norm.to_lowercase();
+    let q_lower = q.norm.to_lowercase();
     if !all_search_terms_match(&q_lower, |term| term_matches_description(term, &desc_lower)) {
         return None;
     }
-    let m = fzf_match_either(trimmed, query_norm, &entry.description)?;
+    let m = q.fzf_either(&entry.description)?;
     let ranges = m.byte_ranges(&entry.description);
     Some((m.score, Some((entry.description.clone(), ranges)), false))
 }
 
-fn score_alias(
-    alias: &str,
-    label_norm: &str,
-    trimmed: &str,
-    query_norm: &str,
-) -> Option<SecondaryHit> {
+fn score_alias(alias: &str, label_norm: &str, q: MatchQuery<'_>) -> Option<SecondaryHit> {
     if alias.trim().is_empty() || normalize_phrase(alias) == label_norm {
         return None;
     }
-    let m = fzf_match_either(trimmed, query_norm, alias)?;
+    let m = q.fzf_either(alias)?;
     let ranges = m.byte_ranges(alias);
     Some((m.score, Some((alias.to_owned(), ranges)), true))
 }
 
-fn score_token(token: &str, trimmed: &str, query_norm: &str) -> Option<SecondaryHit> {
+fn score_token(token: &str, q: MatchQuery<'_>) -> Option<SecondaryHit> {
     let hay = searchable_token(token);
-    let m = fzf_match_either(trimmed, query_norm, &hay)?;
+    let m = q.fzf_either(&hay)?;
     let ranges = m.byte_ranges(&hay);
     Some((m.score, Some((hay, ranges)), true))
 }
 
-fn score_original_label(entry: &MenuItem, trimmed: &str, query_norm: &str) -> Option<SecondaryHit> {
+fn score_original_label(entry: &MenuItem, q: MatchQuery<'_>) -> Option<SecondaryHit> {
     if entry.kind != MenuKind::App {
         return None;
     }
     if entry.original_label.is_empty() || entry.original_label == entry.label {
         return None;
     }
-    let m = fzf_match_either(trimmed, query_norm, &entry.original_label)?;
+    let m = q.fzf_either(&entry.original_label)?;
     let ranges = m.byte_ranges(&entry.original_label);
     Some((m.score, Some((entry.original_label.clone(), ranges)), true))
 }
 
-fn rank_secondary_fields(
-    entry: &MenuItem,
-    trimmed: &str,
-    query_norm: &str,
-) -> Option<MenuMatchHit> {
+fn rank_secondary_fields(entry: &MenuItem, q: MatchQuery<'_>) -> Option<MenuMatchHit> {
     let label_norm = normalize_phrase(&entry.label);
-    let desc_hit = score_description(entry, trimmed, query_norm);
+    let desc_hit = score_description(entry, q);
     let alias_hit = entry
         .aliases
         .iter()
-        .filter_map(|alias| score_alias(alias, &label_norm, trimmed, query_norm))
+        .filter_map(|alias| score_alias(alias, &label_norm, q))
         .max_by_key(|hit| hit.0);
     let token_hit = std::iter::once(leaf_id_for(&entry.id))
         .chain((!entry.app_id.is_empty()).then_some(entry.app_id.as_str()))
         .chain(entry.search_terms.iter().map(String::as_str))
-        .filter_map(|token| score_token(token, trimmed, query_norm))
+        .filter_map(|token| score_token(token, q))
         .max_by_key(|hit| hit.0);
-    let orig_hit = score_original_label(entry, trimmed, query_norm);
+    let orig_hit = score_original_label(entry, q);
     let (score, detail_override, matched_alias) = [token_hit, alias_hit, desc_hit, orig_hit]
         .into_iter()
         .flatten()
@@ -557,6 +393,10 @@ fn format_hit_detail(
     (detail, shifted)
 }
 
+pub(crate) fn normalize_phrase_public(value: &str) -> String {
+    normalize_phrase(value)
+}
+
 fn normalize_phrase(value: &str) -> String {
     search_words(value)
         .map(str::to_lowercase)
@@ -588,7 +428,7 @@ fn score_text_fzf(trimmed: &str, label: &str, extra: &str) -> Option<TextMatchSc
     Some((score, Vec::new(), m.byte_ranges(extra)))
 }
 
-fn resolve_active_menu<'a>(tree: &MenuTree, active_menu: &'a str) -> &'a str {
+pub(super) fn resolve_active_menu<'a>(tree: &MenuTree, active_menu: &'a str) -> &'a str {
     match active_menu {
         "windows" | "recent" => active_menu,
         "power" if tree.get("session").is_some() => "session",
@@ -768,7 +608,68 @@ struct MenuTreeSearch<'a> {
     now_unix: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuTreeFilter {
+    All,
+    AppsOnly,
+    MenuOnly,
+}
+
+impl MenuTreeFilter {
+    fn allows(self, entry: &MenuItem) -> bool {
+        match self {
+            Self::All => true,
+            Self::AppsOnly => entry.kind == MenuKind::App,
+            Self::MenuOnly => entry.kind != MenuKind::App,
+        }
+    }
+}
+
 fn search_menu_tree_rows(params: &MenuTreeSearch<'_>) -> Vec<DisplayRow> {
+    search_menu_tree_rows_filtered(params, MenuTreeFilter::All)
+}
+
+pub(super) fn query_menu_tree(ctx: &SearchContext<'_>, filter: MenuTreeFilter) -> Vec<DisplayRow> {
+    if ctx.trimmed_query.is_empty() {
+        return Vec::new();
+    }
+    let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
+    search_menu_tree_rows_filtered(
+        &MenuTreeSearch {
+            tree: &ctx.snapshot.menu_tree,
+            pins: &ctx.snapshot.pins,
+            history: &ctx.snapshot.launcher_history,
+            active,
+            trimmed_query: ctx.trimmed_query,
+            now_unix: ctx.now_unix,
+        },
+        filter,
+    )
+}
+
+fn collect_filtered_menu_matches<'a>(
+    params: &MenuTreeSearch<'a>,
+    q: MatchQuery<'_>,
+    filter: MenuTreeFilter,
+) -> Vec<(&'a MenuItem, MenuMatchHit)> {
+    params
+        .tree
+        .order
+        .iter()
+        .filter_map(|id| params.tree.get(id))
+        .filter(|entry| {
+            entry.id != "root"
+                && filter.allows(entry)
+                && params.tree.is_descendant_of(&entry.id, params.active)
+        })
+        .filter_map(|entry| rank_menu_entry(entry, q).map(|hit| (entry, hit)))
+        .collect()
+}
+
+fn search_menu_tree_rows_filtered(
+    params: &MenuTreeSearch<'_>,
+    filter: MenuTreeFilter,
+) -> Vec<DisplayRow> {
     if matches!(params.active, "windows" | "recent") {
         return Vec::new();
     }
@@ -776,18 +677,11 @@ fn search_menu_tree_rows(params: &MenuTreeSearch<'_>) -> Vec<DisplayRow> {
     if query_norm.is_empty() {
         return Vec::new();
     }
-    let matched: Vec<(&MenuItem, MenuMatchHit)> = params
-        .tree
-        .order
-        .iter()
-        .filter_map(|id| params.tree.get(id))
-        .filter(|entry| {
-            entry.id != "root" && params.tree.is_descendant_of(&entry.id, params.active)
-        })
-        .filter_map(|entry| {
-            rank_menu_entry(entry, params.trimmed_query, &query_norm).map(|hit| (entry, hit))
-        })
-        .collect();
+    let q = MatchQuery {
+        trimmed: params.trimmed_query,
+        norm: &query_norm,
+    };
+    let matched = collect_filtered_menu_matches(params, q, filter);
     let has_settings_child_match = matched.iter().any(|(entry, _)| entry.parent == "settings");
 
     let mut results = Vec::with_capacity(matched.len());
@@ -905,7 +799,7 @@ fn shift_ranges_in_detail(slice: &DetailSlice<'_>) -> Option<Vec<(usize, usize)>
     )
 }
 
-fn search_open_window_rows(
+pub(super) fn search_open_window_rows(
     open_windows: &[OpenWindowEntry],
     active: &str,
     trimmed_query: &str,
@@ -947,7 +841,7 @@ fn search_open_window_rows(
     results
 }
 
-fn window_duplicate_counts(
+pub(super) fn window_duplicate_counts(
     open_windows: &[OpenWindowEntry],
 ) -> HashMap<(String, String, u32), usize> {
     let mut counts = HashMap::new();
@@ -957,14 +851,14 @@ fn window_duplicate_counts(
     counts
 }
 
-fn is_duplicate_window(
+pub(super) fn is_duplicate_window(
     win: &OpenWindowEntry,
     counts: &HashMap<(String, String, u32), usize>,
 ) -> bool {
     counts.get(&win.identity_key()).copied().unwrap_or(0) > 1
 }
 
-fn search_recent_file_rows(
+pub(super) fn search_recent_file_rows(
     recent_files: &[RecentFile],
     active: &str,
     trimmed_query: &str,
@@ -1042,7 +936,7 @@ fn make_display_row(
     }
 }
 
-fn window_to_row(win: &OpenWindowEntry, score: i64, disambiguate: bool) -> DisplayRow {
+pub(super) fn window_to_row(win: &OpenWindowEntry, score: i64, disambiguate: bool) -> DisplayRow {
     let label = win.display_label();
     DisplayRow {
         provider_id: OPEN_WINDOW_PROVIDER_ID.to_owned(),
@@ -1073,7 +967,7 @@ fn window_to_row(win: &OpenWindowEntry, score: i64, disambiguate: bool) -> Displ
     }
 }
 
-fn recent_to_row(file: &RecentFile, score: i64) -> DisplayRow {
+pub(super) fn recent_to_row(file: &RecentFile, score: i64) -> DisplayRow {
     DisplayRow {
         provider_id: RECENT_FILE_PROVIDER_ID.to_owned(),
         item_id: file.item_id(),
@@ -1106,8 +1000,10 @@ fn recent_to_row(file: &RecentFile, score: i64) -> DisplayRow {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use super::*;
+    use crate::launcher::SearchProvider;
     use crate::launcher::model::DesktopApp;
     use crate::launcher::routes::build_kylver_menu_tree;
 
@@ -1464,9 +1360,9 @@ mod tests {
 
         let snapshot = provider_snapshot();
         let mut registry = built_in_registry();
-        assert_eq!(registry.len(), 5);
-        registry.register(Arc::new(CustomMockProvider));
         assert_eq!(registry.len(), 6);
+        registry.register(Arc::new(CustomMockProvider));
+        assert_eq!(registry.len(), 7);
 
         let cfg = LauncherConfig::default();
 
@@ -1706,15 +1602,27 @@ mod tests {
             .get("settings.keybinds")
             .expect("settings.keybinds should exist");
         assert_eq!(
-            rank_menu_entry(notifications, "notifications,", "notifications")
-                .expect("exact match")
-                .tier_base,
+            rank_menu_entry(
+                notifications,
+                MatchQuery {
+                    trimmed: "notifications,",
+                    norm: "notifications",
+                },
+            )
+            .expect("exact match")
+            .tier_base,
             TIER_EXACT
         );
         assert_eq!(
-            rank_menu_entry(keybinds, "keybind,", "keybind")
-                .expect("prefix match")
-                .tier_base,
+            rank_menu_entry(
+                keybinds,
+                MatchQuery {
+                    trimmed: "keybind,",
+                    norm: "keybind",
+                },
+            )
+            .expect("prefix match")
+            .tier_base,
             TIER_NAME
         );
 

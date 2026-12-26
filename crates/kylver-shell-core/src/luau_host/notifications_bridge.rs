@@ -6,7 +6,8 @@ use kylver_luau::{HostBridge, HostError, HostResult, ServiceDomain};
 use kylver_protocol::ipc::CaptureEventPayload;
 use kylver_services::notifications::{InvokeTarget, match_notification_window_id};
 use kylver_services::{
-    SCREENSHOT_ANNOTATE_ACTION_KEY, ServiceHub, parse_stash_resume_retry_action_key,
+    SCREENSHOT_ANNOTATE_ACTION_KEY, ServiceHub, launcher::LAUNCHER_CONFLICT_MANAGE_ACTION_KEY,
+    parse_stash_resume_retry_action_key,
 };
 use serde_json::{Value, json};
 
@@ -142,6 +143,10 @@ pub fn dispatch_notification_invocation(
                 message: "Screenshot is no longer available to annotate".to_owned(),
             });
         }
+        return;
+    }
+    if target.dbus_action_key.as_deref() == Some(LAUNCHER_CONFLICT_MANAGE_ACTION_KEY) {
+        dispatch(ShellAction::OpenSettings(Some("launcher".to_owned())));
         return;
     }
     if let Some(window_id) = parse_stash_resume_retry_action_key(target.dbus_action_key.as_deref())

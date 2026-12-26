@@ -277,6 +277,7 @@ pub enum ShellAction {
         /// `true` to bypass window overrides and preview the output default.
         bypass: bool,
     },
+    ReportLauncherDiagnostics(kylver_services::LauncherProviderDiagnostics),
 }
 
 impl ShellAction {

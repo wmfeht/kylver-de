@@ -376,11 +376,12 @@ fn disabled_command_runner_offers_settings_route() {
     let config = disabled_providers_config();
     let mut cmd = menu_with(fixture_launcher(), config.clone());
     cmd.type_text("> foot");
+    assert!(cmd.state().search_rows.is_empty());
     assert!(
         cmd.panel
             .cpu_runtime()
             .runtime()
-            .find("startmenu-disabled-provider-banner")
+            .find("startmenu-disabled-provider-empty")
             .is_some()
     );
     assert!(
@@ -395,7 +396,7 @@ fn disabled_command_runner_offers_settings_route() {
     );
     assert_eq!(
         footer_hint(&cmd).as_deref(),
-        Some("Run a program is disabled · ↵ Launch Foot Terminal · Esc Clear")
+        Some("Run a program is disabled · ↵ Open Launcher Settings · Esc Clear")
     );
     cmd.click("startmenu-open-settings-btn", FRAME);
     assert_eq!(

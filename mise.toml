@@ -58,6 +58,7 @@ env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u K
   KYLVER_WORKFLOWS_DIR="$PWD/workflows" \
   KYLVER_DECORATIONS_DIR="$PWD/decorations" \
   KYLVER_SYNC_DIR="$PWD/sync" \
+  KYLVER_SEARCH_PROVIDERS_DIR="$PWD/search_providers" \
   KYLVER_RULES_DIR="$PWD/rules" \
   cargo test --workspace --all-targets --all-features "$@"
 '''
@@ -141,7 +142,7 @@ description = "Compile bundled Luau and check each plugin family against its hos
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-luau-compile --null extensions layouts workflows decorations sync
+luau-compile --null extensions layouts workflows decorations sync search_providers
 
 # Each sandbox has its own globals. Resolve sibling imports relative to init.luau.
 analyze() {
@@ -159,6 +160,7 @@ analyze layout layouts
 analyze workflow workflows
 analyze decoration decorations
 analyze sync sync
+analyze search search_providers
 '''
 
 [tasks.check]

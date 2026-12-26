@@ -217,8 +217,11 @@ fn assert_component_panel_clicks() {
             .expect("component panel driver");
     let _ = comp_driver.step_frame(0.0, &comp_disp).expect("frame");
 
-    // Inside the top-anchored 744x232 pin shelf at (720, 220).
-    click(&mut comp_driver, (720.0, 220.0));
+    let panel_top = PanelAnchor::new(900.0, 0.0).top_for_height(SHELF_ONE_ROW_HEIGHT);
+    click(
+        &mut comp_driver,
+        (720.0, panel_top + SHELF_ONE_ROW_HEIGHT * 0.5),
+    );
     let _ = comp_driver
         .step_frame(1.0 / 60.0, &comp_disp)
         .expect("step");

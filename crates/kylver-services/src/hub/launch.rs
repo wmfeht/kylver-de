@@ -45,6 +45,23 @@ fn load_store_checked<T: Default>(
     }
 }
 
+fn default_file_index_roots(home: &Path) -> Vec<std::path::PathBuf> {
+    let candidates = [
+        home.join("Documents"),
+        home.join("Downloads"),
+        home.join("Desktop"),
+        home.join("Pictures"),
+        home.join("Music"),
+        home.join("Videos"),
+    ];
+    let existing: Vec<std::path::PathBuf> = candidates.into_iter().filter(|p| p.is_dir()).collect();
+    if existing.is_empty() {
+        vec![home.to_path_buf()]
+    } else {
+        existing
+    }
+}
+
 fn is_shelf_blocked(pins: &PinStore, tree: &crate::MenuTree, item_id: &str) -> bool {
     if pins.is_pinned(item_id) {
         return false;
@@ -139,6 +156,9 @@ impl ServiceHubInner {
             if keep_command_history {
                 next.command_history = snap.launcher.command_history.clone();
             }
+            if next.file_index.is_empty() && !snap.launcher.file_index.is_empty() {
+                next.file_index = snap.launcher.file_index.clone();
+            }
             let mut reapply_overrides = false;
             if revs.pins != Some(self.pins_write_rev.load(Ordering::Acquire)) {
                 next.pins = snap.launcher.pins.clone();
@@ -182,6 +202,28 @@ impl ServiceHub {
 
     pub fn refresh_launcher_with_report(&self) -> LauncherRefreshReport {
         self.inner.refresh_launcher_with_report()
+    }
+
+    pub fn spawn_file_index_scan(&self) {
+        let hub = self.clone();
+        drop(self.spawn_blocking(move || {
+            let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+                return;
+            };
+            let roots = default_file_index_roots(&home);
+            let index = crate::launcher::FileIndex::scan_roots(
+                &roots,
+                Some(&home),
+                &crate::launcher::FileIndexLimits::default(),
+            );
+            hub.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
+                if snap.launcher.file_index == index {
+                    return false;
+                }
+                Arc::make_mut(&mut snap.launcher).file_index = index;
+                true
+            });
+        }));
     }
 
     pub fn remove_recent_file(&self, path: &Path) -> Result<bool, ServiceError> {

@@ -1,0 +1,11 @@
+id = "kylver.windows"
+name = "Open Windows"
+version = "1.0.0"
+description = "Search open compositor windows in general search or exclusively with the @ prefix."
+entry = "init.luau"
+priority = 60
+general_search = true
+scopes = ["*"]
+predicates = ["prefix:@"]
+replaces = ["kylver.open-windows"]
+capabilities = ["windows"]
