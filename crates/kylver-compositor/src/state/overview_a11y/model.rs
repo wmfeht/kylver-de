@@ -446,7 +446,6 @@ struct CollectedOptions {
 fn collect_options(state: &KylverState, show_outputs: bool) -> CollectedOptions {
     let overview = state.core.overview();
     let total = overview.filtered_items.len();
-    let origin_ws = overview.origin_workspace.max(1);
     let origin_dest = format_origin_dest(state, show_outputs);
     let is_filtered = !overview.filter_query.is_empty();
     let mut options = Vec::with_capacity(total);
@@ -481,7 +480,7 @@ fn collect_options(state: &KylverState, show_outputs: bool) -> CollectedOptions 
                         position,
                         total,
                         selected,
-                        origin_ws,
+                        origin_dest: &origin_dest,
                     },
                 )
             }
@@ -573,16 +572,13 @@ struct GhostOptionInput<'a> {
     position: usize,
     total: usize,
     selected: bool,
-    origin_ws: u32,
+    origin_dest: &'a str,
 }
 
 fn build_ghost_option(state: &KylverState, input: GhostOptionInput<'_>) -> OverviewA11yOption {
     let app_label = resolve_ghost_action_target(state, input.desktop_id);
-    let location = format!("Launch on Workspace {}", input.origin_ws);
-    let hint = format!(
-        "Enter launches {app_label} on Workspace {}.",
-        input.origin_ws
-    );
+    let location = format!("Launch on {}", input.origin_dest);
+    let hint = format!("Enter launches {app_label} on {}.", input.origin_dest);
     OverviewA11yOption {
         item: OverviewItemId::GhostApp(input.desktop_id.to_owned()),
         author_id: format!("overview-ghost-{}", input.desktop_id),

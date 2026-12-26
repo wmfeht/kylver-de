@@ -504,3 +504,79 @@ fn missing_stash_output_is_announced_with_fallback_note() {
     assert!(label.contains("From DP-2 · WS 1"), "got {label}");
     assert!(desc.contains("DP-2 missing"), "got {desc}");
 }
+
+#[test]
+fn clicking_missing_destination_stashed_window_is_rejected_without_mutating_selection() {
+    let (_display, mut state) = new_test_state();
+    let active_win = add_window(&mut state, "foot", "Active");
+    let stashed_win = add_window(&mut state, "firefox", "Stashed");
+    state.dispatch(Action::StashWindow(stashed_win));
+    state.dispatch(Action::OutputRemoved {
+        id: kylver_core::OutputId::DEFAULT,
+    });
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSelectWindow(active_win));
+    assert!(
+        state
+            .core
+            .stash_restore_plan(stashed_win)
+            .is_some_and(|plan| plan.destination_missing())
+    );
+
+    let stashed_key = format!("overview-window-{}", stashed_win.0);
+    assert!(view_of(&state).by_key(&stashed_key).is_disabled());
+    let stashed_node_id = state
+        .overview_a11y
+        .last_tree()
+        .expect("tree")
+        .nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some(stashed_key.as_str()))
+        .map(|(id, _)| *id)
+        .expect("stashed option node id");
+    let selected_before = state.core.overview().selected_item.clone();
+    assert_ne!(selected_before, Some(OverviewItemId::Window(stashed_win)));
+
+    let req = ActionRequest {
+        action: A11yAction::Click,
+        target_tree: TreeId::ROOT,
+        target_node: stashed_node_id,
+        data: None,
+    };
+    assert!(!state.dispatch_overview_a11y_action(req));
+    assert_eq!(state.core.overview().selected_item, selected_before);
+    assert!(state.core.is_overview_active());
+}
+
+#[test]
+fn ghost_option_includes_origin_output_on_multi_monitor() {
+    let (_display, mut state) = new_test_state();
+    let dp2 = state.add_output(OutputSummary {
+        name: "DP-2".to_owned(),
+        x: 1920,
+        ..state.primary_output_info().expect("summary").clone()
+    });
+    state.dispatch(Action::FocusOutput { id: dp2 });
+    state.dispatch(Action::SyncAppCatalog(vec![fire_catalog_entry()]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("fire".to_owned()));
+
+    let ghost = state
+        .overview_a11y
+        .last_snapshot()
+        .expect("snapshot")
+        .options
+        .iter()
+        .find(|opt| matches!(opt.item, OverviewItemId::GhostApp(_)))
+        .expect("ghost option");
+    let view = view_of(&state);
+    let node = view.by_key(&ghost.author_id);
+    assert_contains_all(
+        node.label().expect("ghost label"),
+        &["Launch Fire", "Launch on Workspace 1 · DP-2"],
+    );
+    assert_contains_all(
+        node.description().expect("ghost description"),
+        &["Enter launches Fire on Workspace 1 · DP-2."],
+    );
+}

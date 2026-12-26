@@ -221,17 +221,19 @@ impl OverviewA11yBridge {
         }
     }
 
-    fn apply_inactive(&mut self) {
-        if self.last_snapshot.is_none() {
+    fn apply_inactive(&mut self, force: bool) {
+        let had_snapshot = self.last_snapshot.take().is_some();
+        if !force && !had_snapshot {
             return;
         }
-        self.last_snapshot = None;
-        self.node_ids.clear();
-        self.targets.clear();
-        #[cfg(test)]
-        {
-            self.last_tree = Some(blank_tree());
-            self.update_count += 1;
+        if had_snapshot {
+            self.node_ids.clear();
+            self.targets.clear();
+            #[cfg(test)]
+            {
+                self.last_tree = Some(blank_tree());
+                self.update_count += 1;
+            }
         }
         if let Some(adapter) = &mut self.adapter {
             adapter.update(blank_tree(), (1, 1), false);
@@ -268,18 +270,23 @@ pub(super) fn resolve_click_target(
     overview_active: bool,
     filtered_items: &[kylver_core::OverviewItemId],
     target: &OverviewA11yTarget,
+    can_confirm_item: impl Fn(&kylver_core::OverviewItemId) -> bool,
 ) -> Option<Vec<Action>> {
     if !overview_active {
         return None;
     }
     match target {
         OverviewA11yTarget::StashToggle => Some(vec![Action::OverviewToggleStashFilter]),
-        OverviewA11yTarget::Item(item) if filtered_items.contains(item) => Some(vec![
-            Action::OverviewSelectItem(item.clone()),
-            Action::CloseOverview {
-                mode: CloseOverviewMode::Confirm,
-            },
-        ]),
+        OverviewA11yTarget::Item(item)
+            if filtered_items.contains(item) && can_confirm_item(item) =>
+        {
+            Some(vec![
+                Action::OverviewSelectItem(item.clone()),
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::Confirm,
+                },
+            ])
+        }
         OverviewA11yTarget::Item(_) => None,
     }
 }
@@ -298,9 +305,21 @@ impl KylverState {
         (size.width.max(1) as u32, size.height.max(1) as u32)
     }
 
+    fn can_confirm_overview_item(&self, item: &kylver_core::OverviewItemId) -> bool {
+        let kylver_core::OverviewItemId::Window(win_id) = item else {
+            return true;
+        };
+        if !self.core.is_window_stashed(*win_id) {
+            return true;
+        }
+        self.core
+            .stash_restore_plan(*win_id)
+            .is_some_and(|plan| !plan.destination_missing())
+    }
+
     pub(crate) fn sync_overview_a11y(&mut self) {
         if !self.core.is_overview_active() {
-            self.overview_a11y.apply_inactive();
+            self.overview_a11y.apply_inactive(false);
             return;
         }
         let force = self.overview_a11y.take_requested();
@@ -320,7 +339,7 @@ impl KylverState {
                 let viewport = self.overview_a11y_viewport();
                 self.overview_a11y.apply_active(snapshot, viewport, true);
             } else {
-                self.overview_a11y.apply_inactive();
+                self.overview_a11y.apply_inactive(true);
             }
         }
     }
@@ -341,6 +360,7 @@ impl KylverState {
             self.core.is_overview_active(),
             &self.core.overview().filtered_items,
             &target,
+            |item| self.can_confirm_overview_item(item),
         ) else {
             return false;
         };
