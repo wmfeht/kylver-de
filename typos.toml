@@ -86,5 +86,9 @@ extend-ignore-re = ['"caf"']
 [type.md]
 extend-ignore-re = ['\bmis-clipped\b']
 
+[type.md.extend-identifiers]
+# Strata ships separate Darcula and Dracula themes.
+darcula = "darcula"
+
 [files]
 extend-exclude = ["target/", "Cargo.lock"]

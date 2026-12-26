@@ -4,6 +4,8 @@ Each page compares the same view with **rounded corners and Inter** on the left 
 
 Use the linked issues to track implementation and acceptance criteria. For a design revision, update the page and replace the matching WebP files under [images](./images/) in the same commit. Keep filenames stable so the issue links keep working. Some pages share a study, such as the bar overflow menu. Check other references before changing a shared image. Keep the [review captures](./images/review/) separate from proposed designs.
 
+For shared design decisions, see the [Kylver design standards from Strata](./strata/README.md) and [reference captures](./strata/captures.md). The reference pairs hold typography constant to isolate corner shape.
+
 ## Settings
 
 | Issue | Proposal |
