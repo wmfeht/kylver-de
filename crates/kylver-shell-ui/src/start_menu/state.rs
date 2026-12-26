@@ -39,6 +39,7 @@ mod launch_recovery;
 mod paging;
 mod pointer;
 mod routes;
+mod search_grouping;
 mod selection;
 mod shelf_drag;
 mod shortcuts;
@@ -571,6 +572,7 @@ struct LauncherRuntimeExtras {
     launcher_arc: Option<std::sync::Arc<LauncherSnapshot>>,
     registry_arc: Option<std::sync::Arc<ProviderRegistry>>,
     async_dispatcher: Option<kylver_shell_core::ShellDispatcher>,
+    search_rows_gen: Option<(u64, u64)>,
 }
 
 fn anchor_matches(saved: (f32, f32), current: (f32, f32)) -> bool {
@@ -776,7 +778,7 @@ impl StartMenuState {
                     .filter(|entry| entry.row.kind == MenuKind::Calculator)
                     .count() as f32
                     * (calc_h - row_h).max(0.0);
-                let cmd_headers_h = filtering::command_section_headers_height(
+                let cmd_headers_h = search_grouping::command_section_headers_height(
                     &self.search_rows[..visible_rows],
                     scale,
                 );

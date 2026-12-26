@@ -3,8 +3,7 @@
 //! Query editing, command completion and ranked provider results.
 
 use kylver_services::launcher::{
-    DisplayRow, LauncherActionKind, MenuKind, ProviderRegistry, RowSection,
-    parse_command_runner_query,
+    DisplayRow, ProviderRegistry, RowSection, parse_command_runner_query,
 };
 use rune::{TextEdit, Tx};
 
@@ -12,8 +11,9 @@ use super::guidance::{
     DisabledProvider, NoticeCopy, disabled_provider_for_query, no_match_message,
     scoped_source_notice, search_placeholder,
 };
+use super::search_grouping::{command_completion, group_results};
 use super::selection::Pane;
-use super::{HomeFocus, QUERY_FIELD_KEY, SearchRow, SearchSection, StartMenuState, ViewMode};
+use super::{HomeFocus, QUERY_FIELD_KEY, SearchRow, StartMenuState, ViewMode};
 
 pub struct ProviderResultBatch<'a> {
     pub registry_generation: u64,
@@ -341,6 +341,8 @@ impl StartMenuState {
             filtered.retain(|row| row.section != RowSection::Recent);
         }
         self.search_rows = group_results(filtered);
+        self.runtime_extras.search_rows_gen =
+            Some((batch.registry_generation, batch.query_generation));
         self.guard_resting_pointer();
         self.clamp_selections();
         self.restore_pane_selection(Pane::Search, saved.as_ref(), active_search);
@@ -368,6 +370,7 @@ impl StartMenuState {
         let trimmed = self.query.text.trim();
         if trimmed.is_empty() {
             self.search_rows.clear();
+            self.runtime_extras.search_rows_gen = None;
             return;
         }
 
@@ -405,7 +408,8 @@ impl StartMenuState {
                 trimmed,
                 features,
             )
-            .with_now(now_unix);
+            .with_now(now_unix)
+            .with_generation(self.query_generation);
             self.provider_registry.search_with_diagnostics(&ctx)
         };
         if self.config.max_recent == 0 {
@@ -418,6 +422,8 @@ impl StartMenuState {
         self.sync_provider_diagnostics(merged_diag);
 
         self.search_rows = group_results(raw);
+        self.runtime_extras.search_rows_gen =
+            Some((self.provider_registry.generation(), self.query_generation));
     }
 
     fn dispatch_async_search(&mut self, req: AsyncSearchRequest) {
@@ -481,10 +487,10 @@ impl StartMenuState {
     }
 
     fn command_runner_completion_candidate(&self) -> Option<&str> {
-        if let Some(cmd) = self.selected_search_row().and_then(completion) {
+        if let Some(cmd) = self.selected_search_row().and_then(command_completion) {
             return Some(cmd);
         }
-        let mut candidates = self.search_rows.iter().filter_map(completion);
+        let mut candidates = self.search_rows.iter().filter_map(command_completion);
         let first = candidates.next()?;
         if format!("> {first} ") != self.query.text {
             return Some(first);
@@ -498,100 +504,4 @@ struct AsyncSearchRequest {
     trimmed: String,
     features: kylver_services::launcher::SearchFeatures,
     now_unix: u64,
-}
-
-pub(super) fn command_section_headers_height(rows: &[SearchRow], scale: f32) -> f32 {
-    let mut last_group: Option<&'static str> = None;
-    let mut header_count = 0usize;
-    for entry in rows {
-        if entry.section == SearchSection::Command {
-            let group = if entry.row.item_id == "cmd.run" {
-                SearchSection::Command.title()
-            } else if matches!(last_group, None | Some("HISTORY COMPLETIONS")) {
-                "HISTORY COMPLETIONS"
-            } else {
-                "COMPLETIONS"
-            };
-            if last_group != Some(group) {
-                header_count += 1;
-                last_group = Some(group);
-            }
-        } else {
-            last_group = None;
-        }
-    }
-    if header_count == 0 {
-        return 0.0;
-    }
-    let header_h = (28.0 * scale).round();
-    header_count as f32 * (header_h + super::SEARCH_ROW_GAP)
-}
-
-fn completion(entry: &SearchRow) -> Option<&str> {
-    let row = &entry.row;
-    if row.kind != MenuKind::Command || row.item_id == "cmd.run" {
-        return None;
-    }
-    if !row.item_id.starts_with("cmd.path.") && !row.item_id.starts_with("cmd.history.") {
-        return None;
-    }
-    let candidate = match &row.action_kind {
-        LauncherActionKind::RunCommand { command, .. } if !command.trim().is_empty() => command,
-        _ => &row.label,
-    }
-    .trim();
-    (!candidate.is_empty()).then_some(candidate)
-}
-
-fn group_results(raw: Vec<DisplayRow>) -> Vec<SearchRow> {
-    let mut calculator = Vec::new();
-    let mut command = Vec::new();
-    let mut regular = Vec::new();
-    let mut seen_app_ids = std::collections::HashSet::new();
-    let mut seen_provider_ids = std::collections::HashSet::new();
-
-    for row in raw {
-        if !row.item_id.is_empty() {
-            let is_new = if row.kind == MenuKind::App {
-                seen_app_ids.insert(row.item_id.clone())
-            } else {
-                seen_provider_ids.insert((row.provider_id.clone(), row.item_id.clone()))
-            };
-            if !is_new {
-                continue;
-            }
-        }
-        let section = SearchSection::for_row(&row);
-        let entry = SearchRow { section, row };
-        match section {
-            SearchSection::Calculator => calculator.push(entry),
-            SearchSection::Command => command.push(entry),
-            _ => regular.push(entry),
-        }
-    }
-
-    let mut ordered = Vec::with_capacity(calculator.len() + command.len() + regular.len());
-    ordered.extend(calculator);
-    ordered.extend(command);
-    ordered.extend(regular);
-    ordered
-}
-
-impl SearchSection {
-    fn for_row(row: &DisplayRow) -> Self {
-        match (row.kind, row.section) {
-            (MenuKind::Calculator, _) | (_, RowSection::Calculator) => Self::Calculator,
-            (MenuKind::Command, _) | (_, RowSection::Command) => Self::Command,
-            (_, RowSection::Windows) => Self::Windows,
-            (_, RowSection::Apps) => Self::Apps,
-            (_, RowSection::Recent) => Self::Recent,
-            (
-                _,
-                RowSection::Pinned
-                | RowSection::Main
-                | RowSection::Drilldown
-                | RowSection::Extension,
-            ) => Self::System,
-        }
-    }
 }

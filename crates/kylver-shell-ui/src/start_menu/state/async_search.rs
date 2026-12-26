@@ -122,7 +122,8 @@ fn worker_loop(slot: &(Mutex<WorkerSlot>, Condvar), tx: &Sender<AsyncSearchResul
         };
         let ctx = SearchContext::new(&job.snapshot, &job.scope, &job.query, job.features)
             .with_snapshot_arc(Arc::clone(&job.snapshot))
-            .with_now(job.now_unix);
+            .with_now(job.now_unix)
+            .with_generation(job.query_generation);
         let (rows, diagnostics) = job.registry.search_with_diagnostics(&ctx);
         let res = AsyncSearchResult {
             registry_generation: job.registry_generation,

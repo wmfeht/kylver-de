@@ -37,6 +37,10 @@ pub trait SearchProvider: Send + Sync {
         false
     }
 
+    fn enabled_by_default(&self) -> bool {
+        true
+    }
+
     fn replaces(&self) -> Vec<String> {
         Vec::new()
     }
@@ -312,7 +316,9 @@ impl ProviderRegistry {
     fn active_replacements(&self) -> BTreeMap<String, Arc<dyn SearchProvider>> {
         self.replacements
             .iter()
-            .filter(|rep| !self.effective_disabled_ids.contains(rep.id()))
+            .filter(|rep| {
+                rep.enabled_by_default() && !self.effective_disabled_ids.contains(rep.id())
+            })
             .map(|rep| (rep.id().to_owned(), Arc::clone(rep)))
             .collect()
     }
@@ -432,12 +438,15 @@ impl ProviderRegistry {
             return Vec::new();
         }
 
-        let exclusive = collect_dynamic_claims(&matching, ctx, diag);
-        if exclusive.len() == 1 {
-            return self.run_single_exclusive(&exclusive[0], ctx, diag);
+        let claims = collect_dynamic_claims(&matching, ctx, diag);
+        if claims.len() > 1 {
+            return self.run_dynamic_conflict(&claims, ctx, diag);
         }
-        if exclusive.len() > 1 {
-            return self.run_dynamic_conflict(&exclusive, ctx, diag);
+        if let Some(claim) = claims.first() {
+            if is_additive_dynamic_claim(claim, ctx) {
+                return self.merge_providers_with_claim(&matching, claim, (ctx, diag));
+            }
+            return self.run_single_exclusive(claim, ctx, diag);
         }
 
         self.merge_providers(&matching, ctx, diag)
@@ -524,8 +533,48 @@ impl ProviderRegistry {
         diag: &mut LauncherProviderDiagnostics,
     ) -> Vec<DisplayRow> {
         let mut merged: Vec<(u16, DisplayRow)> = Vec::new();
+        let mut sink = MergeSink {
+            diag,
+            out: &mut merged,
+        };
         for provider in matching {
-            self.collect_provider_rows(provider, ctx, (diag, &mut merged));
+            let target = ProviderQuery {
+                provider,
+                predicate: None,
+            };
+            self.collect_provider_rows(target, ctx, &mut sink);
+        }
+        sort_ranked_rows(&mut merged);
+        merged.into_iter().map(|(_, row)| row).collect()
+    }
+
+    fn merge_providers_with_claim(
+        &self,
+        matching: &[&Arc<dyn SearchProvider>],
+        claim: &DynamicClaim<'_>,
+        (ctx, diag): (&SearchContext<'_>, &mut LauncherProviderDiagnostics),
+    ) -> Vec<DisplayRow> {
+        let mut merged: Vec<(u16, DisplayRow)> = Vec::new();
+        let mut sink = MergeSink {
+            diag,
+            out: &mut merged,
+        };
+        self.collect_provider_rows(
+            ProviderQuery {
+                provider: claim.provider,
+                predicate: Some(&claim.predicate),
+            },
+            ctx,
+            &mut sink,
+        );
+        for provider in matching {
+            if provider.id() != claim.provider.id() {
+                let target = ProviderQuery {
+                    provider,
+                    predicate: None,
+                };
+                self.collect_provider_rows(target, ctx, &mut sink);
+            }
         }
         sort_ranked_rows(&mut merged);
         merged.into_iter().map(|(_, row)| row).collect()
@@ -533,18 +582,21 @@ impl ProviderRegistry {
 
     fn collect_provider_rows(
         &self,
-        provider: &Arc<dyn SearchProvider>,
+        target: ProviderQuery<'_>,
         ctx: &SearchContext<'_>,
-        (diag, out): (
-            &mut LauncherProviderDiagnostics,
-            &mut Vec<(u16, DisplayRow)>,
-        ),
+        sink: &mut MergeSink<'_>,
     ) {
-        match provider.query_checked(ctx, None) {
-            Ok(rows) => push_tagged_rows(out, provider.id(), provider.priority(), rows),
+        let ProviderQuery {
+            provider,
+            predicate,
+        } = target;
+        match provider.query_checked(ctx, predicate) {
+            Ok(rows) => push_tagged_rows(sink.out, provider.id(), provider.priority(), rows),
             Err(msg) => {
-                ctx.record_error(diag, provider.id(), &msg);
-                self.push_fallback_default_rows(provider.id(), ctx, out);
+                let terms = ctx.redaction_terms(predicate);
+                sink.diag
+                    .record_sanitized_error(provider.id(), &msg, &terms);
+                self.push_fallback_default_rows(provider.id(), ctx, sink.out);
             }
         }
     }
@@ -562,6 +614,20 @@ impl ProviderRegistry {
             push_tagged_rows(out, def.id(), def.priority(), def.query(ctx));
         }
     }
+}
+
+struct ProviderQuery<'a> {
+    provider: &'a Arc<dyn SearchProvider>,
+    predicate: Option<&'a NormalizedPredicate>,
+}
+
+struct MergeSink<'a> {
+    diag: &'a mut LauncherProviderDiagnostics,
+    out: &'a mut Vec<(u16, DisplayRow)>,
+}
+
+fn is_additive_dynamic_claim(claim: &DynamicClaim<'_>, ctx: &SearchContext<'_>) -> bool {
+    claim.predicate.canonical == "named:calculator.implicit" && !claim.provider.is_exclusive(ctx)
 }
 
 #[cfg(test)]

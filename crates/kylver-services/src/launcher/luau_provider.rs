@@ -75,7 +75,7 @@ impl LuauSearchProvider {
             query,
             raw_query: ctx.raw_query.to_owned(),
             scope: ctx.active_menu.to_owned(),
-            generation: 0,
+            generation: ctx.generation,
             limit: self.result_limit,
             predicate: predicate.map(|p| p.canonical.clone()),
             now_unix: ctx.now_unix,
@@ -105,6 +105,10 @@ impl SearchProvider for LuauSearchProvider {
 
     fn is_async(&self) -> bool {
         true
+    }
+
+    fn enabled_by_default(&self) -> bool {
+        self.plugin.manifest().enabled_by_default
     }
 
     fn replaces(&self) -> Vec<String> {
@@ -388,18 +392,28 @@ impl SearchHostData for SnapshotHostData {
 
 #[must_use]
 pub fn discover_search_provider_dirs() -> Vec<(PathBuf, ManifestSource)> {
+    let env_dir = std::env::var(SEARCH_PROVIDERS_DIR_ENV_VAR).ok();
+    let user_dir = crate::config::kylver_config_dir().map(|cfg| cfg.join("search_providers"));
+    discover_search_provider_dirs_with(
+        env_dir.as_deref(),
+        Path::new("/usr/share/kylver/search_providers"),
+        user_dir,
+    )
+}
+
+fn discover_search_provider_dirs_with(
+    env_dir: Option<&str>,
+    system_dir: &Path,
+    user_dir: Option<PathBuf>,
+) -> Vec<(PathBuf, ManifestSource)> {
     let mut dirs = Vec::new();
-    if let Ok(env_dir) = std::env::var(SEARCH_PROVIDERS_DIR_ENV_VAR)
-        && !env_dir.trim().is_empty()
-    {
-        dirs.push((PathBuf::from(env_dir), ManifestSource::Bundled));
+    if let Some(override_dir) = env_dir.map(str::trim).filter(|d| !d.is_empty()) {
+        dirs.push((PathBuf::from(override_dir), ManifestSource::Bundled));
+    } else if system_dir.is_dir() {
+        dirs.push((system_dir.to_path_buf(), ManifestSource::Bundled));
     }
-    let system = PathBuf::from("/usr/share/kylver/search_providers");
-    if system.is_dir() {
-        dirs.push((system, ManifestSource::Bundled));
-    }
-    if let Some(cfg) = crate::config::kylver_config_dir() {
-        dirs.push((cfg.join("search_providers"), ManifestSource::User));
+    if let Some(user) = user_dir {
+        dirs.push((user, ManifestSource::User));
     }
     dirs
 }
@@ -410,20 +424,13 @@ pub fn build_provider_registry_from_dirs(
     disabled_ids: BTreeSet<String>,
 ) -> ProviderRegistry {
     let (plugins, load_errors) = discover_search_plugins_with_sources(dirs);
-    let mut replacements: Vec<Arc<dyn SearchProvider>> = Vec::new();
-    let mut effective_disabled = disabled_ids;
-    for (id, plugin) in plugins {
-        if !plugin.manifest().enabled_by_default && !effective_disabled.contains(&id) {
-            effective_disabled.insert(id.clone());
-        }
-        replacements.push(Arc::new(LuauSearchProvider::new(plugin)));
-    }
+    let replacements: Vec<Arc<dyn SearchProvider>> = plugins
+        .into_values()
+        .map(|plugin| Arc::new(LuauSearchProvider::new(plugin)) as Arc<dyn SearchProvider>)
+        .collect();
     let defaults = ProviderRegistry::default_built_in().defaults().to_vec();
-    let registry = ProviderRegistry::from_defaults_and_replacements(
-        defaults,
-        replacements,
-        effective_disabled,
-    );
+    let registry =
+        ProviderRegistry::from_defaults_and_replacements(defaults, replacements, disabled_ids);
     log_load_errors(&load_errors);
     registry
 }
@@ -446,5 +453,41 @@ pub fn load_single_luau_provider(dir: &Path, source: ManifestSource) -> Option<L
             tracing::warn!(path = %dir.display(), error = %err, "failed to load search provider");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_dir_replaces_system_dir_and_keeps_user_dir_last() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let system = tmp.path().join("system");
+        let override_dir = tmp.path().join("override");
+        let user = tmp.path().join("user");
+        std::fs::create_dir_all(&system).expect("mkdir system");
+        std::fs::create_dir_all(&override_dir).expect("mkdir override");
+        std::fs::create_dir_all(&user).expect("mkdir user");
+
+        let with_env =
+            discover_search_provider_dirs_with(override_dir.to_str(), &system, Some(user.clone()));
+        assert_eq!(
+            with_env,
+            vec![
+                (override_dir, ManifestSource::Bundled),
+                (user.clone(), ManifestSource::User),
+            ]
+        );
+
+        let without_env =
+            discover_search_provider_dirs_with(Some("  "), &system, Some(user.clone()));
+        assert_eq!(
+            without_env,
+            vec![
+                (system, ManifestSource::Bundled),
+                (user, ManifestSource::User),
+            ]
+        );
     }
 }

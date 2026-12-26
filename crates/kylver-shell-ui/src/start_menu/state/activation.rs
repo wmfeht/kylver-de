@@ -202,7 +202,14 @@ impl StartMenuState {
     fn activate_list_row(&mut self, target: ListTarget, tx: Option<&mut Tx>) {
         let row = match target.pane {
             Pane::Browse => self.browse_rows.get(target.idx).cloned(),
-            Pane::Search => self.search_rows.get(target.idx).map(|e| e.row.clone()),
+            Pane::Search => {
+                if self.runtime_extras.search_rows_gen
+                    != Some((self.provider_registry.generation(), self.query_generation))
+                {
+                    return;
+                }
+                self.search_rows.get(target.idx).map(|e| e.row.clone())
+            }
             Pane::Menu | Pane::Pinned => None,
         };
         let Some(row) = row else {

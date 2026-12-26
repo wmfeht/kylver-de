@@ -42,6 +42,37 @@ impl SearchProvider for DummyPrefixProvider {
     }
 }
 
+struct DummyAsyncProvider {
+    id: &'static str,
+    prefix: &'static str,
+    calls: Arc<AtomicUsize>,
+}
+
+impl SearchProvider for DummyAsyncProvider {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    fn is_async(&self) -> bool {
+        true
+    }
+
+    fn predicates(&self) -> Vec<NormalizedPredicate> {
+        NormalizedPredicate::prefix(self.prefix)
+            .into_iter()
+            .collect()
+    }
+
+    fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
+        ctx.trimmed_query.starts_with(self.prefix)
+    }
+
+    fn query(&self, _ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Vec::new()
+    }
+}
+
 fn many_apps_snapshot(pin_count: usize, app_count: usize) -> ShellSnapshot {
     let apps: Vec<DesktopApp> = (1..=app_count)
         .map(|n| {
@@ -545,5 +576,75 @@ fn desired_panel_height_scales_banners_calculator_and_command_headers() {
     assert!(
         conf_15 - conf_1 > 20.0,
         "conflict banner height must scale with font_scale: 1.0={conf_1}, 1.5={conf_15}"
+    );
+}
+
+#[test]
+fn enter_does_not_activate_stale_search_rows_while_async_query_or_reload_is_pending() {
+    let snap = many_apps_snapshot(5, 8);
+    let mut state = StartMenuState::from_snapshot(&snap);
+    state.set_query("Item 01");
+    assert_eq!(state.search_rows.len(), 1);
+
+    let mut async_reg = ProviderRegistry::default_built_in();
+    async_reg.register(Arc::new(DummyAsyncProvider {
+        id: "user.async",
+        prefix: "async:",
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    state.set_provider_registry(async_reg);
+    let old_row_count = state.search_rows.len();
+    assert_eq!(old_row_count, 1, "previous rows remain visible in transit");
+
+    state.activate_selected(None);
+    assert!(
+        state.take_actions().is_empty(),
+        "Enter must not activate stale rows after registry reload while async search is pending"
+    );
+
+    let reg_gen = state.provider_registry.generation();
+    let query_gen = state.query_generation;
+    let mut row = mock_search_row("prov", "apps.item-02", "Item 02", 0);
+    row.action_kind = LauncherActionKind::LaunchApp {
+        app_id: "item-02".to_owned(),
+        exec: "item-02".to_owned(),
+        terminal: false,
+    };
+    assert!(state.apply_provider_results_for_registry(
+        crate::start_menu::state::ProviderResultBatch {
+            registry_generation: reg_gen,
+            query_generation: query_gen,
+            query: "Item 01",
+            rows: vec![row],
+        }
+    ));
+
+    state.set_query("Item 02");
+    state.activate_selected(None);
+    assert!(
+        state.take_actions().is_empty(),
+        "Enter must not activate stale rows while a new async query is pending"
+    );
+
+    let new_query_gen = state.query_generation;
+    let mut fresh_row = mock_search_row("prov", "apps.item-02", "Item 02", 0);
+    fresh_row.action_kind = LauncherActionKind::LaunchApp {
+        app_id: "item-02".to_owned(),
+        exec: "item-02".to_owned(),
+        terminal: false,
+    };
+    assert!(state.apply_provider_results_for_registry(
+        crate::start_menu::state::ProviderResultBatch {
+            registry_generation: reg_gen,
+            query_generation: new_query_gen,
+            query: "Item 02",
+            rows: vec![fresh_row],
+        }
+    ));
+
+    state.activate_selected(None);
+    assert!(
+        !state.take_actions().is_empty(),
+        "Enter must activate once matching (registry_generation, query_generation) arrives"
     );
 }

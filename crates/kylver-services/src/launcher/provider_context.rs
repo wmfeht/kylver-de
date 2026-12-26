@@ -50,6 +50,7 @@ pub struct SearchContext<'a> {
     pub enable_calculator: bool,
     pub enable_command_runner: bool,
     pub now_unix: u64,
+    pub generation: u64,
 }
 
 impl<'a> SearchContext<'a> {
@@ -74,6 +75,7 @@ impl<'a> SearchContext<'a> {
             enable_calculator: features.enable_calculator,
             enable_command_runner: features.enable_command_runner,
             now_unix,
+            generation: 0,
         }
     }
 
@@ -86,6 +88,12 @@ impl<'a> SearchContext<'a> {
     #[must_use]
     pub const fn with_now(mut self, now_unix: u64) -> Self {
         self.now_unix = now_unix;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_generation(mut self, generation: u64) -> Self {
+        self.generation = generation;
         self
     }
 

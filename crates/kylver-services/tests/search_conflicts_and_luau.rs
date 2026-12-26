@@ -249,12 +249,77 @@ fn two_plugins_claiming_at_prefix_fail_deterministically_regardless_of_priority_
     }
 }
 
+fn assert_luau_alias_collision(snap: &LauncherSnapshot) {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let markers = [
+        ("user.one", r#"predicates = ["prefix:bm:"]"#),
+        ("user.two", r#"predicates = ["prefix:bm:"]"#),
+        (
+            "user.three",
+            r#"predicates = [{ prefix = "other:", aliases = ["bm:"] }]"#,
+        ),
+    ];
+    for (id, preds) in markers {
+        let dir = tmp.path().join(id);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            format!("id = \"{id}\"\nname = \"{id}\"\n{preds}\n"),
+        )
+        .expect("manifest");
+        std::fs::write(
+            dir.join("init.luau"),
+            format!("return {{ query = function() error('must not execute {id}') end }}\n"),
+        )
+        .expect("script");
+    }
+
+    let alias_registry = build_provider_registry_from_dirs(
+        &[(tmp.path().to_path_buf(), ManifestSource::User)],
+        BTreeSet::new(),
+    );
+    let alias_conflict = alias_registry
+        .diagnostics()
+        .conflicts
+        .iter()
+        .find(|c| c.predicate == "prefix:bm:")
+        .expect("alias collision conflict on prefix:bm:");
+    assert_eq!(
+        (&alias_conflict.provider_ids, &alias_conflict.fallback),
+        (
+            &vec![
+                "user.one".to_owned(),
+                "user.three".to_owned(),
+                "user.two".to_owned(),
+            ],
+            &ConflictFallback::LiteralSearch,
+        )
+    );
+    let (alias_rows, alias_diag) = alias_registry.search_with_diagnostics(&SearchContext::new(
+        snap,
+        "root",
+        "bm:foot",
+        SearchFeatures::default(),
+    ));
+    assert!(
+        alias_diag.errors.is_empty(),
+        "conflicting alias claimants must not execute: {:?}",
+        alias_diag.errors
+    );
+    assert!(
+        !alias_rows
+            .iter()
+            .any(|r| r.provider_id.starts_with("user."))
+    );
+    assert!(!alias_conflict.summary.contains("bm:foot"));
+}
+
 #[test]
 fn three_claimants_alias_collisions_custom_only_and_resolution_recovery() {
     let snap = fixture_snapshot();
-    let mut registry = ProviderRegistry::default_built_in();
+    assert_luau_alias_collision(&snap);
 
-    // Three claimants on custom prefix `bm:` (one via alias)
+    let mut registry = ProviderRegistry::default_built_in();
     let p1 = CountingProvider::new("user.one", 10, "One").with_prefix("bm:");
     let p2 = CountingProvider::new("user.two", 20, "Two").with_prefix("bm:");
     let p3 = CountingProvider::new("user.three", 5, "Three").with_prefix("bm:");
@@ -618,4 +683,108 @@ fn bounded_file_index_skips_hidden_symlinks_and_respects_limits() {
             .collect::<Vec<_>>(),
         vec!["visible.txt"]
     );
+}
+
+#[test]
+fn bundled_luau_implicit_calculator_ranks_first_without_suppressing_general_search() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let bundled = repo_root.join("search_providers");
+    let registry =
+        build_provider_registry_from_dirs(&[(bundled, ManifestSource::Bundled)], BTreeSet::new());
+
+    let mut snap = fixture_snapshot();
+    let math_app = DesktopApp {
+        id: "apps.math".to_owned(),
+        desktop_id: "math".to_owned(),
+        name: "Notes 2+2".to_owned(),
+        generic_name: "Calculator 2^10 + 48".to_owned(),
+        comment: String::new(),
+        exec: "math".to_owned(),
+        raw_exec: "math".to_owned(),
+        icon_name: "math".to_owned(),
+        icon_path: None,
+        keywords: Vec::new(),
+        categories: Vec::new(),
+        terminal: false,
+        startup_wm_class: None,
+        badge: kylver_services::AppBadge::None,
+        desktop_file: PathBuf::from("/usr/share/applications/math.desktop"),
+    };
+    snap.apps.push(math_app);
+    snap.menu_tree = build_kylver_menu_tree(&snap.apps, kylver_services::bundled_preset_names());
+    let cfg = LauncherConfig::default();
+
+    let rows_simple = snap.search_with_registry(&registry, "root", "2+2", &cfg);
+    assert_eq!(rows_simple[0].provider_id, "kylver.calculator");
+    assert_eq!(rows_simple[0].label, "4");
+    assert!(
+        rows_simple.iter().any(|r| r.item_id == "apps.math"),
+        "implicit calculator query must not suppress matching apps: {rows_simple:?}"
+    );
+
+    let rows_power = snap.search_with_registry(&registry, "root", "2^10 + 48", &cfg);
+    assert_eq!(rows_power[0].provider_id, "kylver.calculator");
+    assert_eq!(rows_power[0].label, "1072");
+    assert!(
+        rows_power.iter().any(|r| r.item_id == "apps.math"),
+        "implicit power query must not suppress matching general results: {rows_power:?}"
+    );
+}
+
+#[test]
+fn opt_in_plugin_disabled_by_default_does_not_disable_replaced_built_in() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let dir = tmp.path().join("user.opt-in-win");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(
+        dir.join("manifest.toml"),
+        "id = \"user.opt-in-win\"\nname = \"Opt-in Windows\"\nenabled_by_default = false\nreplaces = [\"kylver.open-windows\"]\npredicates = [\"prefix:@\"]\ncapabilities = [\"windows\"]\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        dir.join("init.luau"),
+        "return { query = function() error('disabled opt-in plugin must not execute') end }\n",
+    )
+    .expect("script");
+
+    let registry = build_provider_registry_from_dirs(
+        &[(tmp.path().to_path_buf(), ManifestSource::User)],
+        BTreeSet::new(),
+    );
+    assert!(registry.diagnostics().conflicts.is_empty());
+
+    let snap = fixture_snapshot();
+    let cfg = LauncherConfig::default();
+    let rows = snap.search_with_registry(&registry, "root", "@Docs", &cfg);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].provider_id, "kylver.open-windows");
+    assert_eq!(rows[0].item_id, "window.7");
+}
+
+#[test]
+fn luau_provider_receives_context_query_generation() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let dir = tmp.path().join("user.gen-echo");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(
+        dir.join("manifest.toml"),
+        "id = \"user.gen-echo\"\nname = \"Gen Echo\"\npredicates = [\"prefix:gen:\"]\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        dir.join("init.luau"),
+        "return { query = function(req) return { rows = { { id = 'gen.row', label = tostring(req.generation), score = 0, action = { kind = 'none' } } } } end }\n",
+    )
+    .expect("script");
+
+    let registry = build_provider_registry_from_dirs(
+        &[(tmp.path().to_path_buf(), ManifestSource::User)],
+        BTreeSet::new(),
+    );
+    let snap = fixture_snapshot();
+    let ctx = SearchContext::new(&snap, "root", "gen:test", SearchFeatures::default())
+        .with_generation(42);
+    let rows = registry.search(&ctx);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].label, "42");
 }
