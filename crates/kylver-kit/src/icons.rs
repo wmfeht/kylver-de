@@ -92,10 +92,12 @@ macro_rules! define_icons {
     };
 }
 
+const KYLVER_PANES_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path fill-rule="evenodd" d="M2 5Q2 2 5 2H8V22H5Q2 22 2 19ZM10.25 2H19.25L10.25 11ZM22 4V20L14 12ZM10.25 13 19.25 22H10.25Z"/></svg>"#;
+
 define_icons! {
     // Brand, shell, bar & launcher
     /// Kylver geometric brand mark.
-    KylverLogo = "kylver-logo" => lucide_svg!(r#"<polygon points="12 2 21 7 21 17 12 22 3 17 3 7"/><path d="M9 8v8"/><path d="m15 8-6 4 6 4"/>"#),
+    KylverLogo = "kylver-logo" => KYLVER_PANES_SVG,
     /// Application launcher grid.
     Launcher = "launcher" => lucide_svg!(r#"<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>"#),
     /// Hamburger menu trigger.
@@ -907,6 +909,147 @@ mod tests {
             grip_cov.iter().any(|&px| px > 0),
             "grip-vertical icon must rasterize non-empty coverage"
         );
+    }
+
+    #[test]
+    fn kylver_logo_matches_panes_reference_svg_and_preserves_lucide_defaults() {
+        let svg = lucide(IconName::KylverLogo);
+        let reference = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/branding/kylver-panes.svg"
+        ));
+
+        let ref_svg = strip_svg_metadata(reference);
+        assert_eq!(
+            svg, ref_svg,
+            "KylverLogo SVG must match docs/branding/kylver-panes.svg"
+        );
+        for required in [
+            r#"viewBox="0 0 24 24""#,
+            r#"width="24" height="24""#,
+            r#"fill="currentColor""#,
+            r#"fill-rule="evenodd""#,
+        ] {
+            assert!(svg.contains(required), "KylverLogo SVG missing {required}");
+        }
+        for forbidden in ["stroke", "<polygon"] {
+            assert!(
+                !svg.contains(forbidden),
+                "KylverLogo SVG must not contain {forbidden}"
+            );
+        }
+
+        assert_eq!(IconName::from_id("kylver-logo"), Some(IconName::KylverLogo));
+        assert_eq!(IconName::KylverLogo.id(), "kylver-logo");
+
+        let lucide_default = lucide(IconName::Launcher);
+        for expected in [
+            r#"fill="none""#,
+            r#"stroke="currentColor""#,
+            r#"stroke-width="2""#,
+        ] {
+            assert!(
+                lucide_default.contains(expected),
+                "Lucide default icon missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn kylver_logo_rasterizes_four_filled_panes_with_clear_k_gaps() {
+        let art = icon(IconName::KylverLogo);
+        for px in [15_u32, 19, 23, 24, 30, 38, 45] {
+            assert_panes_coverage_at(art, px);
+        }
+
+        // Filled-only geometry must ignore optical stroke-weight scaling.
+        let unscaled = rune::text::icon_coverage(art, 24);
+        let scaled = rune::text::icon_coverage_scaled(art, 24, 2.0);
+        assert_eq!(unscaled, scaled);
+    }
+
+    fn assert_panes_coverage_at(art: &'static Icon, px: u32) {
+        let cov = rune::text::icon_coverage(art, px);
+        let filled_points = [
+            (5.0, 5.0),
+            (5.0, 12.0),
+            (5.0, 19.0),
+            (12.0, 4.0),
+            (20.0, 12.0),
+            (12.0, 20.0),
+        ];
+        for (vx, vy) in filled_points {
+            assert!(
+                sample_coverage(&cov, px, vx, vy) >= 200,
+                "pane interior ({vx}, {vy}) must be solidly filled at {px}px"
+            );
+        }
+
+        let gap_points = [
+            (9.125, 5.0),
+            (9.125, 19.0),
+            (12.0, 12.0),
+            (16.0, 8.0),
+            (16.0, 16.0),
+        ];
+        let max_gap = if px <= 19 { 96 } else { 0 };
+        for (vx, vy) in gap_points {
+            let alpha = sample_coverage(&cov, px, vx, vy);
+            assert!(
+                alpha <= max_gap,
+                "K gap ({vx}, {vy}) must stay clear at {px}px (got {alpha}, max {max_gap})"
+            );
+        }
+
+        if px >= 24 {
+            assert_clear_corners_and_margins(&cov, px);
+        }
+    }
+
+    fn assert_clear_corners_and_margins(cov: &[u8], px: u32) {
+        // Pixel (2, 2) at 24px spans [2, 3) and grazes the Q(2,2) corner curve (~24/255).
+        for (vx, vy) in [(2.3, 2.3), (2.3, 21.7)] {
+            let alpha = sample_coverage(cov, px, vx, vy);
+            assert!(
+                alpha <= 32,
+                "rounded left corner ({vx}, {vy}) must stay low at {px}px (got {alpha})"
+            );
+        }
+        for (vx, vy) in [(0.5, 12.0), (23.5, 12.0), (12.0, 0.5), (12.0, 23.5)] {
+            assert_eq!(
+                sample_coverage(cov, px, vx, vy),
+                0,
+                "outer margin ({vx}, {vy}) must stay empty at {px}px"
+            );
+        }
+    }
+
+    fn strip_svg_metadata(raw: &str) -> String {
+        let mut out = String::new();
+        let mut rest = raw;
+        while let Some(start) = rest.find("<!--") {
+            out.push_str(&rest[..start]);
+            rest = rest[start + 4..]
+                .find("-->")
+                .map_or("", |end| &rest[start + 4 + end + 3..]);
+        }
+        out.push_str(rest);
+        if let Some(start) = out.find("<title>")
+            && let Some(end) = out[start..].find("</title>")
+        {
+            out.replace_range(start..start + end + "</title>".len(), "");
+        }
+        out.lines().map(str::trim).collect()
+    }
+
+    fn sample_coverage(cov: &[u8], px: u32, vx: f32, vy: f32) -> u8 {
+        let x = ((vx / 24.0) * px as f32)
+            .floor()
+            .clamp(0.0, (px - 1) as f32) as usize;
+        let y = ((vy / 24.0) * px as f32)
+            .floor()
+            .clamp(0.0, (px - 1) as f32) as usize;
+        cov[y * px as usize + x]
     }
 
     #[test]
