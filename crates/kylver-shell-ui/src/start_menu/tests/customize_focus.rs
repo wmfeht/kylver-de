@@ -141,3 +141,161 @@ fn customize_dialog_traps_tab_focus_away_from_background_launcher() {
         Some(QUERY_FIELD_KEY)
     );
 }
+
+fn collect_tab_cycle(menu: &mut MenuPanel, steps: usize) -> Vec<String> {
+    let mut visited = Vec::new();
+    for step in 0..steps {
+        assert_customize_focus(menu, step, "Tab");
+        if let Some(key) = menu.panel.cpu_runtime().runtime().presented_focus_key() {
+            visited.push(key.to_owned());
+        }
+        menu.press(Key::Tab);
+        menu.frame(FRAME);
+    }
+    visited
+}
+
+#[test]
+fn customize_subpanels_include_rgb_steppers_and_emoji_tiles_in_tab_cycle() {
+    let mut menu = new_menu();
+    menu.frame(0.0);
+    assert_eq!(menu.command("customize", "apps.strata")["opened"], true);
+    menu.update(|s| {
+        s.customize
+            .as_mut()
+            .expect("dialog open")
+            .open_custom_color();
+    });
+    menu.frame(FRAME);
+
+    let visited = collect_tab_cycle(&mut menu, 100);
+    for expected in [
+        "startmenu-customize-rgb-r-dec",
+        "startmenu-customize-rgb-r-inc",
+        "startmenu-customize-rgb-g-dec",
+        "startmenu-customize-rgb-g-inc",
+        "startmenu-customize-rgb-b-dec",
+        "startmenu-customize-rgb-b-inc",
+    ] {
+        assert!(
+            visited.iter().any(|k| k == expected),
+            "Tab cycle missed RGB stepper {expected}"
+        );
+    }
+
+    let before_g = menu
+        .state()
+        .customize
+        .as_ref()
+        .expect("dialog open")
+        .custom_rgb[1];
+    menu.click("startmenu-customize-rgb-g-inc", FRAME);
+    menu.frame(FRAME);
+    assert_eq!(
+        menu.panel.cpu_runtime().runtime().presented_focus_key(),
+        Some("startmenu-customize-rgb-g-inc")
+    );
+    menu.press(Key::Enter);
+    menu.frame(FRAME);
+    let after_g = menu
+        .state()
+        .customize
+        .as_ref()
+        .expect("dialog open")
+        .custom_rgb[1];
+    assert_eq!(after_g, before_g.saturating_add(32));
+    assert_eq!(
+        menu.panel.cpu_runtime().runtime().presented_focus_key(),
+        Some("startmenu-customize-rgb-g-inc")
+    );
+
+    menu.update(|s| {
+        s.customize
+            .as_mut()
+            .expect("dialog open")
+            .toggle_emoji_picker();
+    });
+    menu.frame(FRAME);
+
+    let visited = collect_tab_cycle(&mut menu, 120);
+    let first_emoji_key = customize_emoji_choice_key(0);
+    assert!(
+        visited.iter().any(|k| k == &first_emoji_key),
+        "Tab cycle missed emoji tile {first_emoji_key}"
+    );
+
+    menu.click(&first_emoji_key, FRAME);
+    menu.frame(FRAME);
+    let d = menu.state().customize.as_ref().expect("dialog open");
+    assert!(!d.emoji_picker_open);
+    assert!(d.icon.as_deref().is_some_and(|i| i.starts_with("emoji:")));
+    assert_eq!(
+        menu.panel.cpu_runtime().runtime().presented_focus_key(),
+        Some(CUSTOMIZE_EMOJI_BUTTON_KEY)
+    );
+}
+
+#[test]
+fn customize_reset_color_and_icon_restore_focus_to_surviving_controls() {
+    let mut menu = new_menu();
+    menu.frame(0.0);
+    assert_eq!(menu.command("customize", "apps.strata")["opened"], true);
+    menu.update(|s| {
+        let d = s.customize.as_mut().expect("dialog open");
+        d.select_preset_color(Some(AppColorPreset::Blue));
+        d.select_glyph(CUSTOMIZE_ICON_CHOICES[2].0);
+    });
+    menu.frame(FRAME);
+
+    menu.click(CUSTOMIZE_COLOR_RESET_KEY, FRAME);
+    menu.frame(FRAME);
+    assert!(
+        menu.state()
+            .customize
+            .as_ref()
+            .expect("dialog open")
+            .color
+            .is_none()
+    );
+    assert_eq!(
+        menu.panel.cpu_runtime().runtime().presented_focus_key(),
+        Some(CUSTOMIZE_COLOR_DEFAULT_KEY)
+    );
+
+    menu.click(CUSTOMIZE_ICON_DEFAULT_KEY, FRAME);
+    menu.frame(FRAME);
+    assert!(
+        menu.state()
+            .customize
+            .as_ref()
+            .expect("dialog open")
+            .icon
+            .is_none()
+    );
+    assert_eq!(
+        menu.panel.cpu_runtime().runtime().presented_focus_key(),
+        Some(customize_icon_choice_key(2).as_str())
+    );
+
+    menu.update(|s| {
+        s.customize
+            .as_mut()
+            .expect("dialog open")
+            .select_emoji("🚀");
+    });
+    menu.frame(FRAME);
+    menu.click(CUSTOMIZE_ICON_DEFAULT_KEY, FRAME);
+    menu.frame(FRAME);
+    assert!(
+        menu.state()
+            .customize
+            .as_ref()
+            .expect("dialog open")
+            .icon
+            .is_none()
+    );
+    assert_eq!(
+        menu.panel.cpu_runtime().runtime().presented_focus_key(),
+        Some(CUSTOMIZE_EMOJI_BUTTON_KEY)
+    );
+}

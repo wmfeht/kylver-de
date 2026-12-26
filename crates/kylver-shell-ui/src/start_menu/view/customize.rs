@@ -284,15 +284,25 @@ fn reset_name_action(s: &mut StartMenuState, tx: &mut Tx) {
     tx.focus(CUSTOMIZE_NAME_FIELD_KEY, true);
 }
 
-fn reset_color_action(s: &mut StartMenuState, _tx: &mut Tx) {
+fn reset_color_action(s: &mut StartMenuState, tx: &mut Tx) {
     if let Some(d) = s.customize.as_mut() {
         d.reset_color();
     }
+    tx.focus(CUSTOMIZE_COLOR_DEFAULT_KEY, true);
 }
 
-fn reset_icon_action(s: &mut StartMenuState, _tx: &mut Tx) {
-    if let Some(d) = s.customize.as_mut() {
+fn reset_icon_action(s: &mut StartMenuState, tx: &mut Tx) {
+    let focus_key = s.customize.as_mut().map(|d| {
+        let was_emoji = matches!(d.parsed_icon(), Some(AppIconOverride::Emoji(_)));
         d.reset_icon();
+        if was_emoji || CUSTOMIZE_ICON_CHOICES.is_empty() {
+            CUSTOMIZE_EMOJI_BUTTON_KEY.to_owned()
+        } else {
+            customize_icon_choice_key(d.glyph_selected.min(CUSTOMIZE_ICON_CHOICES.len() - 1))
+        }
+    });
+    if let Some(key) = focus_key {
+        tx.focus(key, true);
     }
 }
 
@@ -636,34 +646,31 @@ fn rgb_stepper(look: &KylverLook, label: &'static str, channel: usize, val: u8) 
                 .font(scaled_font(look, kit.ty.small_medium))
                 .color(kit.c.text_muted),
         )
-        .child(step_btn(look, format!("Decrease {label}"), "-", move |s| {
-            if let Some(d) = s.customize.as_mut() {
-                d.adjust_rgb(channel, -16);
-            }
-        }))
+        .child(rgb_step_btn(look, label, channel, -16))
         .child(
             text(format!("{val}"))
                 .w(26.0)
                 .font(scaled_font(look, kit.ty.mono))
                 .color(kit.c.text_base),
         )
-        .child(step_btn(look, format!("Increase {label}"), "+", move |s| {
-            if let Some(d) = s.customize.as_mut() {
-                d.adjust_rgb(channel, 16);
-            }
-        }))
+        .child(rgb_step_btn(look, label, channel, 16))
 }
 
-fn step_btn(
-    look: &KylverLook,
-    a11y: String,
-    glyph: &'static str,
-    on_press: impl Fn(&mut StartMenuState) + 'static,
-) -> El {
+fn rgb_step_btn(look: &KylverLook, label: &'static str, channel: usize, delta: i16) -> El {
     let kit = &look.kit;
+    let (dir, action, glyph) = if delta < 0 {
+        ("dec", "Decrease", "-")
+    } else {
+        ("inc", "Increase", "+")
+    };
+    let key = format!(
+        "startmenu-customize-rgb-{}-{dir}",
+        label.to_ascii_lowercase()
+    );
     row()
+        .key(key)
         .role("button")
-        .label(a11y)
+        .label(format!("{action} {label}"))
         .size(20.0, 20.0)
         .center()
         .radius(radius_px(look, 4.0))
@@ -671,10 +678,15 @@ fn step_btn(
         .border(1.0, kit.c.border_muted)
         .hover(kit.c.hover)
         .focusable(true)
+        .tab_always(true)
         .press_on_return()
         .focus_ring(2.0, -1.0, kit.c.border_focus)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut StartMenuState, _tx: &mut Tx| on_press(s))
+        .on_press(move |s: &mut StartMenuState, _tx: &mut Tx| {
+            if let Some(d) = s.customize.as_mut() {
+                d.adjust_rgb(channel, delta);
+            }
+        })
         .child(
             text(glyph)
                 .font(scaled_font(look, kit.ty.small_medium))
@@ -837,33 +849,7 @@ fn emoji_picker_panel(dialog: &CustomizeDialogState, look: &KylverLook) -> El {
 
     let mut grid = row().w_full().flex_wrap().gap(4.0);
     for (idx, (glyph, name)) in dialog.filtered_emojis().into_iter().enumerate() {
-        let choice = glyph.clone();
-        let label = if name.is_empty() { glyph.clone() } else { name };
-        let tile = row()
-            .key(customize_emoji_choice_key(idx))
-            .role("button")
-            .label(label)
-            .size(34.0, 34.0)
-            .center()
-            .radius(radius_px(look, 5.0))
-            .hover(kit.c.hover)
-            .focusable(true)
-            .press_on_return()
-            .focus_ring(2.0, -1.0, kit.c.border_focus)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut StartMenuState, _tx: &mut Tx| {
-                if let Some(d) = s.customize.as_mut() {
-                    d.select_emoji(&choice);
-                }
-            })
-            .child(text(glyph).font(scaled_font(
-                look,
-                TextStyle {
-                    size: 17.0,
-                    ..kit.ty.ui
-                },
-            )));
-        grid = grid.child(tile);
+        grid = grid.child(emoji_choice_tile(look, idx, glyph, name));
     }
 
     col()
@@ -876,6 +862,42 @@ fn emoji_picker_panel(dialog: &CustomizeDialogState, look: &KylverLook) -> El {
         .border(1.0, kit.c.border_muted)
         .child(query_input)
         .child(grid)
+}
+
+fn emoji_choice_tile(look: &KylverLook, idx: usize, glyph: String, name: String) -> El {
+    let kit = &look.kit;
+    let choice = glyph.clone();
+    let label = if name.is_empty() { glyph.clone() } else { name };
+    row()
+        .key(customize_emoji_choice_key(idx))
+        .role("button")
+        .label(label)
+        .size(34.0, 34.0)
+        .center()
+        .radius(radius_px(look, 5.0))
+        .hover(kit.c.hover)
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, -1.0, kit.c.border_focus)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
+            let selected = s.customize.as_mut().is_some_and(|d| {
+                let prev_open = d.emoji_picker_open;
+                d.select_emoji(&choice);
+                prev_open && !d.emoji_picker_open
+            });
+            if selected {
+                tx.focus(CUSTOMIZE_EMOJI_BUTTON_KEY, true);
+            }
+        })
+        .child(text(glyph).font(scaled_font(
+            look,
+            TextStyle {
+                size: 17.0,
+                ..kit.ty.ui
+            },
+        )))
 }
 
 fn save_error_banner(error: &str, look: &KylverLook) -> El {
