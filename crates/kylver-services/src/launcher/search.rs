@@ -57,6 +57,10 @@ impl SearchProvider for MenuTreeProvider {
         MENU_TREE_PROVIDER_PRIORITY
     }
 
+    fn is_built_in(&self) -> bool {
+        true
+    }
+
     fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
         if ctx.trimmed_query.is_empty() {
             return false;
@@ -103,17 +107,56 @@ impl SearchProvider for OpenWindowProvider {
         OPEN_WINDOW_PROVIDER_PRIORITY
     }
 
+    fn is_built_in(&self) -> bool {
+        true
+    }
+
+    fn predicates(&self) -> Vec<kylver_luau::NormalizedPredicate> {
+        kylver_luau::NormalizedPredicate::prefix("@")
+            .into_iter()
+            .collect()
+    }
+
     fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
         if ctx.trimmed_query.is_empty() || !ctx.show_open_windows {
             return false;
+        }
+        if ctx.trimmed_query.starts_with('@') {
+            return true;
         }
         let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
         active == "root" || active == "windows"
     }
 
+    fn is_exclusive(&self, ctx: &SearchContext<'_>) -> bool {
+        ctx.show_open_windows && ctx.trimmed_query.starts_with('@')
+    }
+
     fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
         if ctx.trimmed_query.is_empty() || !ctx.show_open_windows {
             return Vec::new();
+        }
+        if let Some(rest) = ctx.trimmed_query.strip_prefix('@') {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                let duplicates = window_duplicate_counts(&ctx.snapshot.open_windows);
+                return ctx
+                    .snapshot
+                    .open_windows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, win)| {
+                        let disambiguate = is_duplicate_window(win, &duplicates);
+                        window_to_row(win, i64::try_from(idx).unwrap_or(0), disambiguate)
+                    })
+                    .collect();
+            }
+            return search_open_window_rows(
+                &ctx.snapshot.open_windows,
+                "windows",
+                trimmed,
+                ctx.show_open_windows,
+            );
         }
         let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
         search_open_window_rows(
@@ -147,17 +190,54 @@ impl SearchProvider for RecentFileProvider {
         RECENT_FILE_PROVIDER_PRIORITY
     }
 
+    fn is_built_in(&self) -> bool {
+        true
+    }
+
+    fn predicates(&self) -> Vec<kylver_luau::NormalizedPredicate> {
+        kylver_luau::NormalizedPredicate::prefix("/")
+            .into_iter()
+            .collect()
+    }
+
     fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
         if ctx.trimmed_query.is_empty() {
             return false;
+        }
+        if ctx.trimmed_query.starts_with('/') {
+            return true;
         }
         let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
         active == "root" || active == "recent"
     }
 
+    fn is_exclusive(&self, ctx: &SearchContext<'_>) -> bool {
+        ctx.trimmed_query.starts_with('/')
+    }
+
     fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
         if ctx.trimmed_query.is_empty() {
             return Vec::new();
+        }
+        if let Some(rest) = ctx.trimmed_query.strip_prefix('/') {
+            let trimmed = rest.trim();
+            let indexed = ctx
+                .snapshot
+                .file_index
+                .search_rows(RECENT_FILE_PROVIDER_ID, trimmed, 32);
+            if !indexed.is_empty() {
+                return indexed;
+            }
+            if trimmed.is_empty() {
+                return ctx
+                    .snapshot
+                    .recent_files
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, file)| recent_to_row(file, i64::try_from(idx).unwrap_or(0)))
+                    .collect();
+            }
+            return search_recent_file_rows(&ctx.snapshot.recent_files, "recent", trimmed);
         }
         let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
         search_recent_file_rows(&ctx.snapshot.recent_files, active, ctx.trimmed_query)
@@ -171,11 +251,11 @@ impl ProviderRegistry {
     #[must_use]
     pub fn default_built_in() -> Self {
         let mut registry = Self::new();
-        registry.register(Arc::new(CalculatorProvider::new()));
-        registry.register(Arc::new(CommandRunnerProvider::from_snapshot()));
-        registry.register(Arc::new(MenuTreeProvider::new()));
-        registry.register(Arc::new(OpenWindowProvider::new()));
-        registry.register(Arc::new(RecentFileProvider::new()));
+        registry.register_default(Arc::new(CalculatorProvider::new()));
+        registry.register_default(Arc::new(CommandRunnerProvider::from_snapshot()));
+        registry.register_default(Arc::new(MenuTreeProvider::new()));
+        registry.register_default(Arc::new(OpenWindowProvider::new()));
+        registry.register_default(Arc::new(RecentFileProvider::new()));
         registry
     }
 }
@@ -555,6 +635,10 @@ fn format_hit_detail(
         format!("{prefix}{matched_text}\"")
     };
     (detail, shifted)
+}
+
+pub(crate) fn normalize_phrase_public(value: &str) -> String {
+    normalize_phrase(value)
 }
 
 fn normalize_phrase(value: &str) -> String {

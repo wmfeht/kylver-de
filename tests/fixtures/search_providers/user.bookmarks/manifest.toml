@@ -1,0 +1,10 @@
+id = "user.bookmarks"
+name = "Bookmarks"
+version = "1.0.0"
+description = "Example custom prefix search provider for saved URLs."
+entry = "init.luau"
+priority = 200
+general_search = false
+scopes = ["*"]
+predicates = [{ prefix = "bm:", aliases = ["b:"] }]
+capabilities = []

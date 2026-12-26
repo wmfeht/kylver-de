@@ -10,8 +10,9 @@ use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::ScrollBar;
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::launcher::{
-    AppBadge, BuiltInMenuRoute, DisplayRow, LauncherActionKind, LauncherSnapshot, MenuKind,
-    PowerActionKind, ProviderRegistry, RecentFile, RecentFilesStatus, RemovedPin, ResolvedRoute,
+    AppBadge, BuiltInMenuRoute, DisplayRow, LauncherActionKind, LauncherProviderDiagnostics,
+    LauncherSnapshot, MenuKind, PowerActionKind, ProviderConflictDiagnostic, ProviderRegistry,
+    RecentFile, RecentFilesStatus, RemovedPin, ResolvedRoute,
 };
 use kylver_services::{
     LauncherConfig, PowerConfirmPolicy, ServiceSlice, SessionPowerAction, SliceRevisions,
@@ -54,6 +55,7 @@ pub use customize::{
     CustomizeSaveState, GLYPH_GRID_COLUMNS, customize_color_preset_key, customize_emoji_choice_key,
     customize_icon_choice_key,
 };
+pub use filtering::ProviderResultBatch;
 pub use shelf_drag::{ActiveShelfDrag, PinShelfDragState, SHELF_DRAG_ACTIVATE_THRESHOLD_PX};
 
 pub(crate) use actions::RowActionVerb;
@@ -461,6 +463,7 @@ pub struct StartMenuState {
     /// Automatically computed top inset derived from a top-docked status bar (`0.0` otherwise).
     pub bar_top_inset: f32,
     viewport_size: Option<(f32, f32)>,
+    runtime_extras: LauncherRuntimeExtras,
     /// Whether the Start Menu panel is currently visible.
     pub visible: bool,
 
@@ -555,6 +558,17 @@ impl Default for StartMenuState {
     }
 }
 
+#[derive(Default)]
+struct LauncherRuntimeExtras {
+    provider_diagnostics: LauncherProviderDiagnostics,
+    anchored_top: Option<(f32, f32, f32)>,
+    notified_conflict_keys: std::collections::BTreeSet<String>,
+}
+
+fn anchor_matches(saved: (f32, f32), current: (f32, f32)) -> bool {
+    (saved.0 - current.0).abs() <= f32::EPSILON && (saved.1 - current.1).abs() <= f32::EPSILON
+}
+
 fn initial_route_key() -> String {
     ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root).canonical_route_key()
 }
@@ -567,16 +581,37 @@ impl StartMenuState {
         let active_theme_name = look.name.clone();
         launcher.apply_app_overrides();
         augment_menu_tree(&mut launcher.menu_tree);
-        let last_history_rev = launcher.launcher_history.revision();
-        let mut state = Self {
+        let mut state = Self::empty_with(look, active_theme_name, launcher, config.normalized());
+        state.last_history_rev = state.launcher.launcher_history.revision();
+        state.rebuild_all();
+        state
+    }
+
+    fn default_scrollbars() -> (ScrollBar, ScrollBar, ScrollBar) {
+        (
+            ScrollBar::always(),
+            ScrollBar::always(),
+            ScrollBar::always(),
+        )
+    }
+
+    fn empty_with(
+        look: KylverLook,
+        active_theme_name: String,
+        launcher: LauncherSnapshot,
+        config: LauncherConfig,
+    ) -> Self {
+        let (menu_bar, pinned_bar, list_bar) = Self::default_scrollbars();
+        Self {
             look,
             active_theme_name,
             launcher,
             provider_registry: ProviderRegistry::default_built_in(),
-            config: config.normalized(),
+            config,
             power_confirm_overrides: Vec::new(),
             bar_top_inset: 0.0,
             viewport_size: None,
+            runtime_extras: LauncherRuntimeExtras::default(),
             visible: false,
             mode: ViewMode::Home,
             home_focus: HomeFocus::Pinned,
@@ -603,20 +638,20 @@ impl StartMenuState {
             launch_state: LaunchRecoveryState::Idle,
             last_removed_pin: None,
             active_route_key: Some(initial_route_key()),
-            menu_bar: ScrollBar::always(),
-            pinned_bar: ScrollBar::always(),
-            list_bar: ScrollBar::always(),
-            pinned_metrics: paging::ListMetrics::default(),
+            menu_bar,
+            pinned_bar,
+            list_bar,
+            pinned_metrics: Default::default(),
             edit_pins: false,
-            shelf_drag: shelf_drag::PinShelfDragState::default(),
+            shelf_drag: Default::default(),
             query_generation: 0,
             now_override: None,
             pin_mutation_seq: 0,
             last_host_pin_seq: 0,
-            pending_pin_mutations: std::collections::VecDeque::new(),
+            pending_pin_mutations: Default::default(),
             pending_actions: Vec::new(),
             pending_reveal_pin: None,
-            selection_missing: selection::PaneInvalidation::default(),
+            selection_missing: Default::default(),
             return_stack: Vec::new(),
             menu_scroll_stack: Vec::new(),
             recent_origin_scroll_y: None,
@@ -624,12 +659,10 @@ impl StartMenuState {
             last_pointer_pos: None,
             keyboard_selection: false,
             last_slices: None,
-            last_history_rev,
+            last_history_rev: 0,
             shell_fonts: None,
             has_rendered_since_show: AtomicBool::new(false),
-        };
-        state.rebuild_all();
-        state
+        }
     }
 
     #[must_use]
@@ -654,7 +687,42 @@ impl StartMenuState {
             return false;
         }
         self.viewport_size = Some(logical_size);
+        let inset = self.effective_top_inset();
+        self.runtime_extras.anchored_top = Some((
+            logical_size.1,
+            inset,
+            panel_anchor_top(logical_size.1, inset),
+        ));
         true
+    }
+
+    #[must_use]
+    pub fn anchored_panel_top(&self, viewport_h: f32) -> f32 {
+        let inset = self.effective_top_inset();
+        if let Some((saved_h, saved_inset, top)) = self.runtime_extras.anchored_top
+            && anchor_matches((saved_h, saved_inset), (viewport_h, inset))
+        {
+            return top;
+        }
+        panel_anchor_top(viewport_h, inset)
+    }
+
+    #[must_use]
+    pub const fn provider_diagnostics(&self) -> &LauncherProviderDiagnostics {
+        &self.runtime_extras.provider_diagnostics
+    }
+
+    #[must_use]
+    pub fn active_conflict_banner(&self) -> Option<&ProviderConflictDiagnostic> {
+        if self.is_searching()
+            && let Some(conflict) = self
+                .runtime_extras
+                .provider_diagnostics
+                .conflict_for_query(&self.query.text)
+        {
+            return Some(conflict);
+        }
+        self.runtime_extras.provider_diagnostics.conflicts.first()
     }
 
     #[must_use]
@@ -680,22 +748,28 @@ impl StartMenuState {
         } else {
             1.0
         };
+        let conflict_h = if self.active_conflict_banner().is_some() {
+            48.0
+        } else {
+            0.0
+        };
         let target = if self.is_searching() {
-            let min_rows = if self.pinned_tiles.len() > SHELF_COLUMNS {
-                6
-            } else {
-                SEARCH_MIN_VISIBLE_ROWS
-            };
-            let visible_rows = self
-                .search_rows
-                .len()
-                .clamp(min_rows, SEARCH_MAX_VISIBLE_ROWS);
+            let home_h = shelf_panel_height_for_scale(self.pinned_tiles.len(), scale);
+            let visible_rows = self.search_rows.len().min(SEARCH_MAX_VISIBLE_ROWS);
             let rows_h = if self.search_rows.is_empty() {
                 shelf_tile_height_for_scale(scale) + 24.0
             } else {
                 let row_h = (SEARCH_ROW_HEIGHT * scale).round();
+                let calc_extra = self
+                    .search_rows
+                    .iter()
+                    .take(visible_rows)
+                    .filter(|entry| entry.row.kind == MenuKind::Calculator)
+                    .count() as f32
+                    * (72.0 - row_h).max(0.0);
                 visible_rows as f32 * row_h
                     + visible_rows.saturating_sub(1) as f32 * SEARCH_ROW_GAP
+                    + calc_extra
                     + 16.0
             };
             let banner_h =
@@ -711,11 +785,15 @@ impl StartMenuState {
             };
             let header_h = (SHELF_HEADER_HEIGHT * scale).round();
             let footer_h = (SHELF_FOOTER_HEIGHT * scale).round();
-            4.0 + header_h + banner_h + scope_header_h + rows_h + footer_h
+            let natural_h =
+                4.0 + header_h + conflict_h + banner_h + scope_header_h + rows_h + footer_h;
+            natural_h.max(home_h)
         } else {
             match self.mode {
-                ViewMode::Home => shelf_panel_height_for_scale(self.pinned_tiles.len(), scale),
-                ViewMode::Browse { .. } => BROWSE_TARGET_HEIGHT,
+                ViewMode::Home => {
+                    shelf_panel_height_for_scale(self.pinned_tiles.len(), scale) + conflict_h
+                }
+                ViewMode::Browse { .. } => BROWSE_TARGET_HEIGHT + conflict_h,
             }
         };
         target.min(max_h)
@@ -781,6 +859,9 @@ impl StartMenuState {
     /// Lifecycle hook invoked when the panel transitions from hidden to visible.
     pub fn on_show(&mut self) {
         self.visible = true;
+        let vh = self.viewport_height();
+        let inset = self.effective_top_inset();
+        self.runtime_extras.anchored_top = Some((vh, inset, panel_anchor_top(vh, inset)));
         self.has_rendered_since_show.store(false, Ordering::Release);
         self.query.focused = true;
         self.clear_context_menu_raw();
@@ -796,6 +877,7 @@ impl StartMenuState {
     /// Lifecycle hook invoked when the panel transitions from visible to hidden.
     pub fn on_hide(&mut self) {
         self.visible = false;
+        self.runtime_extras.anchored_top = None;
         self.has_rendered_since_show.store(false, Ordering::Release);
         self.query.focused = false;
         self.reset_hidden_state();

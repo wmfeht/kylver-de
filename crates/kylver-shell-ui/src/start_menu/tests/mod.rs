@@ -9,6 +9,7 @@ mod command_runner;
 mod context_menu;
 mod customize;
 mod customize_focus;
+mod expansion_and_conflicts;
 mod guidance;
 mod launch_recovery;
 mod navigation;

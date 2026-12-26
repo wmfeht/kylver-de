@@ -365,6 +365,20 @@ impl SearchProvider for CommandRunnerProvider {
         COMMAND_RUNNER_PROVIDER_PRIORITY
     }
 
+    fn is_built_in(&self) -> bool {
+        true
+    }
+
+    fn participates_in_general_search(&self) -> bool {
+        false
+    }
+
+    fn predicates(&self) -> Vec<kylver_luau::NormalizedPredicate> {
+        kylver_luau::NormalizedPredicate::prefix(">")
+            .into_iter()
+            .collect()
+    }
+
     fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
         ctx.enable_command_runner && parse_command_runner_query(ctx.trimmed_query).is_some()
     }

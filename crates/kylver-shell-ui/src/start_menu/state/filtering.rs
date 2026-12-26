@@ -15,6 +15,13 @@ use super::guidance::{
 use super::selection::Pane;
 use super::{HomeFocus, QUERY_FIELD_KEY, SearchRow, SearchSection, StartMenuState, ViewMode};
 
+pub struct ProviderResultBatch<'a> {
+    pub registry_generation: u64,
+    pub query_generation: u64,
+    pub query: &'a str,
+    pub rows: Vec<DisplayRow>,
+}
+
 impl StartMenuState {
     /// Replaces the search [`ProviderRegistry`] on this state and rebuilds ranked search rows.
     #[must_use]
@@ -28,9 +35,32 @@ impl StartMenuState {
         let saved = self.capture_pane_selection(Pane::Search);
         let active_search = self.active_pane() == Pane::Search;
         self.provider_registry = registry;
+        self.query_generation = self.query_generation.wrapping_add(1);
+        self.sync_provider_diagnostics(self.provider_registry.diagnostics().clone());
+        self.guard_resting_pointer();
         self.rebuild_search_rows();
         self.clamp_selections();
         self.restore_pane_selection(Pane::Search, saved.as_ref(), active_search);
+    }
+
+    pub(crate) fn sync_provider_diagnostics(
+        &mut self,
+        diagnostics: kylver_services::launcher::LauncherProviderDiagnostics,
+    ) {
+        let active_keys = diagnostics.conflict_dedup_keys();
+        for conflict in &diagnostics.conflicts {
+            let key = conflict.dedup_key();
+            if self.runtime_extras.notified_conflict_keys.insert(key) {
+                self.queue_action(kylver_shell_core::ShellAction::NotifyLauncherConflict {
+                    sync_tag: conflict.notification_sync_tag(),
+                    summary: conflict.summary.clone(),
+                });
+            }
+        }
+        self.runtime_extras
+            .notified_conflict_keys
+            .retain(|key| active_keys.contains(key));
+        self.runtime_extras.provider_diagnostics = diagnostics;
     }
 
     /// Returns `true` when the live search query is non-empty (activating full-width ranked search).
@@ -240,15 +270,30 @@ impl StartMenuState {
         query: &str,
         rows: Vec<DisplayRow>,
     ) -> bool {
-        if !self.is_current_provider_response(generation, query) {
+        self.apply_provider_results_for_registry(ProviderResultBatch {
+            registry_generation: self.provider_registry.generation(),
+            query_generation: generation,
+            query,
+            rows,
+        })
+    }
+
+    pub fn apply_provider_results_for_registry(&mut self, batch: ProviderResultBatch<'_>) -> bool {
+        if batch.registry_generation != self.provider_registry.generation()
+            || !self.is_current_provider_response(batch.query_generation, batch.query)
+        {
             return false;
         }
-        let mut filtered = rows;
+        let saved = self.capture_pane_selection(Pane::Search);
+        let active_search = self.active_pane() == Pane::Search;
+        let mut filtered = batch.rows;
         if self.config.max_recent == 0 {
             filtered.retain(|row| row.section != RowSection::Recent);
         }
         self.search_rows = group_results(filtered);
+        self.guard_resting_pointer();
         self.clamp_selections();
+        self.restore_pane_selection(Pane::Search, saved.as_ref(), active_search);
         true
     }
 
@@ -281,27 +326,32 @@ impl StartMenuState {
             ViewMode::Browse { route, .. } => route.as_str(),
         };
 
-        let mut raw = match self.now_override {
-            Some(now) => {
-                self.launcher
-                    .search_with_registry_at(&kylver_services::launcher::SearchRequest {
-                        registry: &self.provider_registry,
-                        active_menu: scope,
-                        query: trimmed,
-                        cfg: &self.config,
-                        now_unix: now,
-                    })
-            }
-            None => self.launcher.search_with_registry(
-                &self.provider_registry,
+        let (mut raw, runtime_diag) = {
+            let now_unix = self.now_override.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+            });
+            let ctx = kylver_services::launcher::SearchContext::new(
+                &self.launcher,
                 scope,
                 trimmed,
-                &self.config,
-            ),
+                self.config.show_open_windows,
+                self.config.enable_calculator,
+                self.config.enable_command_runner,
+            )
+            .with_now(now_unix);
+            self.provider_registry.search_with_diagnostics(&ctx)
         };
         if self.config.max_recent == 0 {
             raw.retain(|row| row.section != RowSection::Recent);
         }
+        let mut merged_diag = runtime_diag;
+        for c in &self.launcher.provider_diagnostics.conflicts {
+            merged_diag.upsert_conflict(c.clone());
+        }
+        self.sync_provider_diagnostics(merged_diag);
 
         self.search_rows = group_results(raw);
     }

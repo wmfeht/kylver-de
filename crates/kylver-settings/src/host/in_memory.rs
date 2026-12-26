@@ -76,6 +76,7 @@ struct InMemoryInner {
     catalog: Vec<ThemeCatalogEntry>,
     shell_config: ShellConfig,
     pinned_items: Vec<PinnedItemSummary>,
+    launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics,
     keybinds: KeybindOverrides,
     extensions: Vec<ExtensionSettingsDescriptor>,
     decorations: Vec<DecorationPackSummary>,
@@ -229,6 +230,13 @@ impl InMemorySettingsHost {
 
     pub fn set_pinned_items(&self, items: Vec<PinnedItemSummary>) {
         self.lock().pinned_items = items;
+    }
+
+    pub fn set_launcher_provider_diagnostics(
+        &self,
+        diagnostics: kylver_services::LauncherProviderDiagnostics,
+    ) {
+        self.lock().launcher_provider_diagnostics = diagnostics;
     }
 
     pub fn set_pin_write_error(&self, message: Option<String>) {

@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: MIT
+
+mod convert;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use kylver_luau::{
+    FzfMatchOutput, ManifestSource, NormalizedPredicate, PredicateKind, SearchCalcEvalOutput,
+    SearchCommandHistoryInput, SearchFeaturesInput, SearchHostData, SearchIndexedFileInput,
+    SearchMatchSpan, SearchMenuItemInput, SearchProviderPlugin, SearchQueryInput,
+    SearchRecentFileInput, SearchWindowInput, discover_search_plugins_with_sources,
+};
+
+use self::convert::{convert_menu_item, convert_row};
+use crate::launcher::LauncherSnapshot;
+use crate::launcher::calculator::{evaluate_query, is_implicit_calc_query};
+use crate::launcher::command_runner::parse_command_runner_query;
+use crate::launcher::fzf::fzf_score;
+use crate::launcher::model::{DisplayRow, MenuKind};
+use crate::launcher::provider::{ProviderRegistry, SearchContext, SearchProvider};
+use crate::launcher::recent::format_relative_time;
+use crate::launcher::search::{normalize_phrase_public, searchable_token};
+
+pub const SEARCH_PROVIDERS_DIR_ENV_VAR: &str = "KYLVER_SEARCH_PROVIDERS_DIR";
+pub const DEFAULT_SEARCH_RESULT_LIMIT: usize = 32;
+
+pub struct LuauSearchProvider {
+    plugin: SearchProviderPlugin,
+    result_limit: usize,
+}
+
+impl LuauSearchProvider {
+    #[must_use]
+    pub fn new(plugin: SearchProviderPlugin) -> Self {
+        Self {
+            plugin,
+            result_limit: DEFAULT_SEARCH_RESULT_LIMIT,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_result_limit(mut self, limit: usize) -> Self {
+        self.result_limit = limit;
+        self
+    }
+
+    #[must_use]
+    pub const fn plugin(&self) -> &SearchProviderPlugin {
+        &self.plugin
+    }
+
+    fn build_request(
+        &self,
+        ctx: &SearchContext<'_>,
+        predicate: Option<&NormalizedPredicate>,
+    ) -> SearchQueryInput {
+        let query = match predicate {
+            Some(pred) if pred.kind == PredicateKind::Prefix => ctx
+                .trimmed_query
+                .strip_prefix(pred.value.as_str())
+                .map_or(ctx.trimmed_query, str::trim)
+                .to_owned(),
+            _ => ctx.trimmed_query.to_owned(),
+        };
+        let max_recent =
+            if ctx.snapshot.recent_files_status == crate::launcher::RecentFilesStatus::Disabled {
+                0
+            } else {
+                ctx.snapshot.recent_files.len().max(1)
+            };
+        SearchQueryInput {
+            query,
+            raw_query: ctx.raw_query.to_owned(),
+            scope: ctx.active_menu.to_owned(),
+            generation: 0,
+            limit: self.result_limit,
+            predicate: predicate.map(|p| p.canonical.clone()),
+            now_unix: ctx.now_unix,
+            features: SearchFeaturesInput {
+                show_open_windows: ctx.show_open_windows,
+                enable_calculator: ctx.enable_calculator,
+                enable_command_runner: ctx.enable_command_runner,
+                max_recent,
+            },
+            settings: serde_json::Map::new(),
+        }
+    }
+}
+
+impl SearchProvider for LuauSearchProvider {
+    fn id(&self) -> &str {
+        &self.plugin.manifest().id
+    }
+
+    fn priority(&self) -> u16 {
+        self.plugin.manifest().priority
+    }
+
+    fn is_built_in(&self) -> bool {
+        false
+    }
+
+    fn participates_in_general_search(&self) -> bool {
+        self.plugin.manifest().general_search
+    }
+
+    fn predicates(&self) -> Vec<NormalizedPredicate> {
+        self.plugin.predicates().to_vec()
+    }
+
+    fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
+        if ctx.trimmed_query.is_empty() || !self.plugin.manifest().supports_scope(ctx.active_menu) {
+            return false;
+        }
+        let has_prefix =
+            self.plugin.predicates().iter().any(|p| {
+                p.kind == PredicateKind::Prefix && ctx.trimmed_query.starts_with(&p.value)
+            });
+        has_prefix || self.plugin.manifest().general_search
+    }
+
+    fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
+        self.query_checked(ctx, None).unwrap_or_default()
+    }
+
+    fn query_with_predicate(
+        &self,
+        ctx: &SearchContext<'_>,
+        predicate: Option<&NormalizedPredicate>,
+    ) -> Vec<DisplayRow> {
+        self.query_checked(ctx, predicate).unwrap_or_default()
+    }
+
+    fn query_checked(
+        &self,
+        ctx: &SearchContext<'_>,
+        predicate: Option<&NormalizedPredicate>,
+    ) -> Result<Vec<DisplayRow>, String> {
+        let req = self.build_request(ctx, predicate);
+        let host = Arc::new(SnapshotHostData {
+            snapshot: ctx.snapshot.clone(),
+        });
+        let response = self
+            .plugin
+            .query(&req, host)
+            .map_err(|err| sanitize_error_message(&err.to_string(), ctx.raw_query))?;
+        Ok(response
+            .rows
+            .into_iter()
+            .map(|row| convert_row(self.id(), row))
+            .collect())
+    }
+}
+
+fn sanitize_error_message(message: &str, raw_query: &str) -> String {
+    let trimmed = raw_query.trim();
+    if !trimmed.is_empty() && message.contains(trimmed) {
+        return "provider execution failed".to_owned();
+    }
+    message.to_owned()
+}
+
+struct SnapshotHostData {
+    snapshot: LauncherSnapshot,
+}
+
+impl SearchHostData for SnapshotHostData {
+    fn fzf_score(&self, query: &str, text: &str) -> Option<FzfMatchOutput> {
+        let hit = fzf_score(query, text)?;
+        let ranges = hit
+            .byte_ranges(text)
+            .into_iter()
+            .map(|(start, end)| SearchMatchSpan { start, end })
+            .collect();
+        Some(FzfMatchOutput {
+            score: hit.score,
+            ranges,
+        })
+    }
+
+    fn normalize_phrase(&self, value: &str) -> String {
+        normalize_phrase_public(value)
+    }
+
+    fn searchable_token(&self, value: &str) -> String {
+        searchable_token(value)
+    }
+
+    fn relative_time(&self, unix_ts: i64, now_unix: u64) -> String {
+        format_relative_time(unix_ts, i64::try_from(now_unix).unwrap_or(i64::MAX))
+    }
+
+    fn frecency_boost(&self, app_id: &str, now_unix: u64) -> f64 {
+        self.snapshot.launcher_history.boost_for(app_id, now_unix)
+    }
+
+    fn last_launched(&self, app_id: &str) -> Option<u64> {
+        self.snapshot.launcher_history.last_accessed(app_id)
+    }
+
+    fn apps(&self) -> Vec<SearchMenuItemInput> {
+        self.snapshot
+            .menu_tree
+            .order
+            .iter()
+            .filter_map(|id| self.snapshot.menu_tree.get(id))
+            .filter(|entry| entry.kind == MenuKind::App)
+            .map(|entry| convert_menu_item(&self.snapshot, entry))
+            .collect()
+    }
+
+    fn menu_items(&self, scope: &str) -> Vec<SearchMenuItemInput> {
+        self.snapshot
+            .menu_tree
+            .order
+            .iter()
+            .filter_map(|id| self.snapshot.menu_tree.get(id))
+            .filter(|entry| {
+                entry.id != "root"
+                    && entry.kind != MenuKind::App
+                    && self.snapshot.menu_tree.is_descendant_of(&entry.id, scope)
+            })
+            .map(|entry| convert_menu_item(&self.snapshot, entry))
+            .collect()
+    }
+
+    fn windows(&self) -> Vec<SearchWindowInput> {
+        self.snapshot
+            .open_windows
+            .iter()
+            .map(|win| SearchWindowInput {
+                window_id: win.window_id,
+                item_id: win.item_id(),
+                app_id: win.app_id.clone(),
+                title: win.title.clone(),
+                label: win.display_label(),
+                detail: win.detail(),
+                workspace_id: win.workspace_id,
+                focused: win.focused,
+                floating: win.floating,
+                fullscreen: win.fullscreen,
+            })
+            .collect()
+    }
+
+    fn recent_files(&self) -> Vec<SearchRecentFileInput> {
+        self.snapshot
+            .recent_files
+            .iter()
+            .map(|file| SearchRecentFileInput {
+                path: file.path.to_string_lossy().into_owned(),
+                name: file.name.clone(),
+                parent_display: file.parent_display.clone(),
+                is_dir: file.is_dir,
+                modified_unix: file.modified_unix,
+                detail: file.parent_display.clone(),
+            })
+            .collect()
+    }
+
+    fn search_files(&self, query: &str, limit: usize) -> Vec<SearchIndexedFileInput> {
+        self.snapshot
+            .file_index
+            .search(query, limit)
+            .into_iter()
+            .map(|hit| SearchIndexedFileInput {
+                path: hit.file.path.to_string_lossy().into_owned(),
+                name: hit.file.name,
+                parent_display: hit.file.parent_display,
+                is_dir: hit.file.is_dir,
+                score: hit.score,
+                match_ranges: hit
+                    .match_ranges
+                    .into_iter()
+                    .map(|(start, end)| SearchMatchSpan { start, end })
+                    .collect(),
+                detail_match_ranges: hit
+                    .detail_match_ranges
+                    .into_iter()
+                    .map(|(start, end)| SearchMatchSpan { start, end })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn is_calc_expression(&self, query: &str) -> bool {
+        is_implicit_calc_query(query)
+    }
+
+    fn eval_calc(&self, query: &str) -> Option<SearchCalcEvalOutput> {
+        let outcome = evaluate_query(query)?;
+        match outcome {
+            Ok(result) => Some(SearchCalcEvalOutput {
+                ok: true,
+                display: Some(result.formatted.clone()),
+                raw_value: Some(result.formatted),
+                expression: result.expression,
+                is_conversion: result.alternate.is_some(),
+                error_message: None,
+                error_hint: None,
+            }),
+            Err(diag) => Some(SearchCalcEvalOutput {
+                ok: false,
+                display: None,
+                raw_value: None,
+                expression: diag.expression,
+                is_conversion: false,
+                error_message: Some(diag.error.message().to_owned()),
+                error_hint: Some(diag.error.hint().to_owned()),
+            }),
+        }
+    }
+
+    fn parse_command(&self, query: &str) -> Option<String> {
+        parse_command_runner_query(query).map(str::to_owned)
+    }
+
+    fn command_history(&self) -> Vec<SearchCommandHistoryInput> {
+        self.snapshot
+            .command_history
+            .entries
+            .iter()
+            .map(|e| SearchCommandHistoryInput {
+                command: e.command.clone(),
+                terminal: e.terminal,
+                run_count: e.run_count,
+                last_used_unix: e.last_used_unix,
+            })
+            .collect()
+    }
+
+    fn path_executables(&self, prefix: &str, limit: usize) -> Vec<String> {
+        let needle = prefix.to_ascii_lowercase();
+        self.snapshot
+            .path_executables
+            .iter()
+            .filter(|exe| needle.is_empty() || exe.to_ascii_lowercase().starts_with(&needle))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+}
+
+#[must_use]
+pub fn discover_search_provider_dirs() -> Vec<(PathBuf, ManifestSource)> {
+    let mut dirs = Vec::new();
+    if let Ok(env_dir) = std::env::var(SEARCH_PROVIDERS_DIR_ENV_VAR)
+        && !env_dir.trim().is_empty()
+    {
+        dirs.push((PathBuf::from(env_dir), ManifestSource::Bundled));
+    }
+    let system = PathBuf::from("/usr/share/kylver/search_providers");
+    if system.is_dir() {
+        dirs.push((system, ManifestSource::Bundled));
+    }
+    if let Some(cfg) = crate::config::kylver_config_dir() {
+        dirs.push((cfg.join("search_providers"), ManifestSource::User));
+    }
+    dirs
+}
+
+#[must_use]
+pub fn build_provider_registry_from_dirs(
+    dirs: &[(PathBuf, ManifestSource)],
+    disabled_ids: BTreeSet<String>,
+) -> ProviderRegistry {
+    let (plugins, load_errors) = discover_search_plugins_with_sources(dirs);
+    let mut replacements: Vec<Arc<dyn SearchProvider>> = Vec::new();
+    let mut effective_disabled = disabled_ids;
+    for (id, plugin) in plugins {
+        if !plugin.manifest().enabled_by_default && !effective_disabled.contains(&id) {
+            effective_disabled.insert(id.clone());
+        }
+        replacements.push(Arc::new(LuauSearchProvider::new(plugin)));
+    }
+    let defaults = ProviderRegistry::default_built_in().defaults().to_vec();
+    let registry = ProviderRegistry::from_defaults_and_replacements(
+        defaults,
+        replacements,
+        effective_disabled,
+    );
+    log_load_errors(&load_errors);
+    registry
+}
+
+fn log_load_errors(load_errors: &[(PathBuf, kylver_luau::LuauError)]) {
+    for (dir, err) in load_errors {
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown");
+        tracing::warn!(provider = name, error = %err, "failed to load search provider plugin");
+    }
+}
+
+#[must_use]
+pub fn load_single_luau_provider(dir: &Path, source: ManifestSource) -> Option<LuauSearchProvider> {
+    match SearchProviderPlugin::load_from_dir(dir, source) {
+        Ok(plugin) => Some(LuauSearchProvider::new(plugin)),
+        Err(err) => {
+            tracing::warn!(path = %dir.display(), error = %err, "failed to load search provider");
+            None
+        }
+    }
+}

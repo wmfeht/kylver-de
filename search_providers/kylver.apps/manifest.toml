@@ -1,0 +1,9 @@
+id = "kylver.apps"
+name = "Applications"
+version = "1.0.0"
+description = "Unprefixed fzf + frecency search over installed desktop applications, honoring effective names and aliases."
+entry = "init.luau"
+priority = 50
+general_search = true
+scopes = ["root", "apps"]
+capabilities = ["apps"]

@@ -56,6 +56,17 @@ pub(in crate::host) fn save_theme_variant(
     Ok(())
 }
 
+pub(in crate::host) fn launcher_provider_diagnostics(
+    _host: &LiveSettingsHost,
+) -> kylver_services::LauncherProviderDiagnostics {
+    let dirs = kylver_services::discover_search_provider_dirs();
+    let registry = kylver_services::build_provider_registry_from_dirs(
+        &dirs,
+        std::collections::BTreeSet::new(),
+    );
+    registry.diagnostics().clone()
+}
+
 pub(in crate::host) fn pinned_items(host: &LiveSettingsHost) -> Vec<PinnedItemSummary> {
     let apps = super::autostart::list_installed_apps(host);
     let overrides = host

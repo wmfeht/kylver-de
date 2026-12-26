@@ -277,6 +277,10 @@ pub enum ShellAction {
         /// `true` to bypass window overrides and preview the output default.
         bypass: bool,
     },
+    NotifyLauncherConflict {
+        sync_tag: String,
+        summary: String,
+    },
 }
 
 impl ShellAction {

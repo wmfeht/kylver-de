@@ -427,7 +427,18 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
     let (hub, temp_cfg_guard) = build_service_hub(cli)?;
     let cutouts = load_cutouts(cli.cutouts.as_deref(), cli.no_watchers)?;
 
-    let launcher = StartMenu::from_snapshot(&hub.snapshot())
+    let mut start_menu = StartMenu::from_snapshot(&hub.snapshot());
+    if !cli.no_watchers && !cli.no_extensions {
+        let dirs = kylver_services::discover_search_provider_dirs();
+        if !dirs.is_empty() {
+            let registry = kylver_services::build_provider_registry_from_dirs(
+                &dirs,
+                std::collections::BTreeSet::new(),
+            );
+            start_menu.state_mut().set_provider_registry(registry);
+        }
+    }
+    let launcher = start_menu
         .into_panel_driver()
         .context("failed to initialize Start Menu panel runtime")?;
     #[cfg(test)]

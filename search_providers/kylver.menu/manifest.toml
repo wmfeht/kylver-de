@@ -1,0 +1,9 @@
+id = "kylver.menu"
+name = "Menu & Settings"
+version = "1.0.0"
+description = "Search built-in Kylver menu actions, submenus, themes, and Settings destinations."
+entry = "init.luau"
+priority = 55
+general_search = true
+scopes = ["*"]
+capabilities = ["menu"]

@@ -280,13 +280,12 @@ fn non_empty_query_ranks_direct_run_history_and_deduplicated_path_completions() 
     assert_eq!(multi_rows[0].label, "Run `notify-send 'hi'`");
     assert_quoted_history_without_completions(&multi_rows);
 
-    // Disabled command runner falls back to DummyNormalProvider.
+    // Disabled command runner falls back to DummyNormalProvider when non-conflicting.
     let disabled_ctx = SearchContext::new(&snapshot, "root", "> ht", true, true, false);
     assert!(!provider.handles_query(&disabled_ctx));
     assert!(!provider.is_exclusive(&disabled_ctx));
     let fallback_rows = registry.search(&disabled_ctx);
-    assert_eq!(fallback_rows.len(), 1);
-    assert_eq!(fallback_rows[0].item_id, "apps.firefox");
+    assert!(fallback_rows.is_empty());
 }
 
 fn assert_promoted_history(store: &CommandHistoryStore) {

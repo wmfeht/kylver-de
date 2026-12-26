@@ -191,6 +191,20 @@ impl SearchProvider for CalculatorProvider {
         CALCULATOR_PROVIDER_PRIORITY
     }
 
+    fn is_built_in(&self) -> bool {
+        true
+    }
+
+    fn predicates(&self) -> Vec<kylver_luau::NormalizedPredicate> {
+        [
+            kylver_luau::NormalizedPredicate::prefix("="),
+            kylver_luau::NormalizedPredicate::named("calculator.implicit"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
     fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
         ctx.enable_calculator
             && !ctx.trimmed_query.is_empty()
@@ -286,6 +300,12 @@ fn error_row(diag: CalcDiagnostic) -> DisplayRow {
 #[must_use]
 pub fn evaluate_expression(query: &str) -> Option<CalcResult> {
     evaluate_query(query)?.ok()
+}
+
+#[must_use]
+pub fn is_implicit_calc_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    !trimmed.is_empty() && !trimmed.starts_with('=') && evaluate_query(trimmed).is_some()
 }
 
 #[must_use]

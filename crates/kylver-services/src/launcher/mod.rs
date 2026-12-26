@@ -9,8 +9,11 @@ pub mod app_overrides;
 pub mod apps;
 pub mod calculator;
 pub mod command_runner;
+pub mod conflicts;
+pub mod file_index;
 pub mod fzf;
 pub mod history;
+pub mod luau_provider;
 pub mod model;
 pub mod pin_slots;
 pub mod pins;
@@ -48,7 +51,7 @@ pub use apps::{
 pub use calculator::{
     CALCULATOR_PROVIDER_ID, CALCULATOR_PROVIDER_PRIORITY, CALCULATOR_RESULT_SCORE, CalcDiagnostic,
     CalcError, CalcResult, CalculatorProvider, MAX_EXPRESSION_BYTES, MAX_RECURSION_DEPTH,
-    evaluate_expression, evaluate_query,
+    evaluate_expression, evaluate_query, is_implicit_calc_query,
 };
 pub use command_runner::{
     COMMAND_RUNNER_PROVIDER_ID, COMMAND_RUNNER_PROVIDER_PRIORITY, CommandHistoryEntry,
@@ -56,11 +59,23 @@ pub use command_runner::{
     build_command_runner_rows, default_command_history_path, parse_command_runner_query,
     scan_path_executables, scan_path_executables_from,
 };
+pub use conflicts::{
+    ConflictFallback, LAUNCHER_CONFLICT_MANAGE_ACTION_KEY, LauncherProviderDiagnostics,
+    ProviderConflictDiagnostic, ProviderRuntimeDiagnostic,
+};
+pub use file_index::{
+    DEFAULT_FILE_INDEX_BUDGET, DEFAULT_FILE_INDEX_MAX_DEPTH, DEFAULT_FILE_INDEX_MAX_ENTRIES,
+    FileIndex, FileIndexLimits, IndexedFile, IndexedFileMatch,
+};
 pub use fzf::{FzfMatch, compare_match_score, fzf_score, fzf_score_token};
 pub use history::{
     LAUNCHER_HISTORY_MAX_ENTRIES, LAUNCHER_HISTORY_MAX_TOTAL_RANK, LAUNCHER_HISTORY_VERSION,
     LauncherHistoryData, LauncherHistoryEntry, LauncherHistoryStore, default_launcher_history_path,
     frecency_boost,
+};
+pub use luau_provider::{
+    DEFAULT_SEARCH_RESULT_LIMIT, LuauSearchProvider, SEARCH_PROVIDERS_DIR_ENV_VAR,
+    build_provider_registry_from_dirs, discover_search_provider_dirs, load_single_luau_provider,
 };
 pub use model::{
     AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, DesktopApp, DisplayRow,
@@ -137,6 +152,8 @@ pub struct LauncherSnapshot {
     /// Cached deduplicated sorted `$PATH` executable basenames for `>` command completion.
     pub path_executables: Vec<String>,
     pub launcher_history: LauncherHistoryStore,
+    pub file_index: FileIndex,
+    pub provider_diagnostics: LauncherProviderDiagnostics,
 }
 
 pub struct SearchRequest<'a> {
@@ -181,6 +198,8 @@ impl LauncherSnapshot {
             command_history: CommandHistoryStore::default(),
             path_executables: Vec::new(),
             launcher_history: LauncherHistoryStore::in_memory(),
+            file_index: FileIndex::empty(),
+            provider_diagnostics: LauncherProviderDiagnostics::default(),
         }
     }
 
@@ -273,6 +292,8 @@ impl LauncherSnapshot {
             command_history: CommandHistoryStore::default(),
             path_executables: Vec::new(),
             launcher_history: LauncherHistoryStore::in_memory(),
+            file_index: FileIndex::empty(),
+            provider_diagnostics: LauncherProviderDiagnostics::default(),
         }
     }
 
@@ -318,6 +339,18 @@ impl LauncherSnapshot {
     #[must_use]
     pub fn with_launcher_history(mut self, launcher_history: LauncherHistoryStore) -> Self {
         self.launcher_history = launcher_history;
+        self
+    }
+
+    #[must_use]
+    pub fn with_file_index(mut self, file_index: FileIndex) -> Self {
+        self.file_index = file_index;
+        self
+    }
+
+    #[must_use]
+    pub fn with_provider_diagnostics(mut self, diagnostics: LauncherProviderDiagnostics) -> Self {
+        self.provider_diagnostics = diagnostics;
         self
     }
 

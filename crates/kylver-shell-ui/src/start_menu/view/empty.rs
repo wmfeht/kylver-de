@@ -96,6 +96,87 @@ pub(super) fn disabled_provider_empty_state(
         .child(row().pt(6.0).child(open_settings_button(look, mode, true)))
 }
 
+fn conflict_manage_button(look: &KylverLook, mode: RenderMode) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let mut btn = row()
+        .key("startmenu-conflict-manage-btn")
+        .role("button")
+        .label("Manage launcher providers")
+        .px(8.0)
+        .py(4.0)
+        .gap(5.0)
+        .items_center()
+        .shrink()
+        .radius(radius_px(look, 4.0))
+        .fill(kit.alpha(c.warning.fg, if kit.dark { 0.18 } else { 0.14 }))
+        .border(1.0, kit.alpha(c.warning.fg, 0.45))
+        .child(
+            text("Manage")
+                .font(scaled_font(look, kit.ty.small_medium))
+                .color(c.warning.fg),
+        );
+    if mode == RenderMode::Interactive {
+        btn = btn
+            .hover(kit.c.hover)
+            .focus_ring(2.0, -2.0, kit.c.border_focus)
+            .cursor(Cursor::Pointer)
+            .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+                s.open_launcher_settings(Some(tx));
+            });
+    }
+    btn
+}
+
+pub(super) fn conflict_banner(
+    conflict: &kylver_services::launcher::ProviderConflictDiagnostic,
+    look: &KylverLook,
+    mode: RenderMode,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    row()
+        .key("startmenu-conflict-banner")
+        .role("status")
+        .live_region(LiveRegion::Polite)
+        .label(conflict.summary.clone())
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .gap(10.0)
+        .items_center()
+        .fill(kit.alpha(c.warning.fg, if kit.dark { 0.12 } else { 0.08 }))
+        .border(1.0, kit.alpha(c.warning.fg, 0.35))
+        .child(look.icon_el(IconName::Warning, 15.0, c.warning.icon))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(format!(
+                        "Conflict on {} ({})",
+                        conflict.display_trigger, conflict.predicate
+                    ))
+                    .font(scaled_font(look, kit.ty.small_medium))
+                    .color(c.text_strong)
+                    .truncate(),
+                )
+                .child(
+                    text(format!(
+                        "Claimed by {} · Using {}",
+                        conflict.provider_ids.join(", "),
+                        conflict.fallback.description()
+                    ))
+                    .font(scaled_font(look, kit.ty.small))
+                    .color(c.text_muted)
+                    .truncate(),
+                ),
+        )
+        .child(conflict_manage_button(look, mode))
+}
+
 pub(super) fn disabled_provider_banner(
     provider: DisabledProvider,
     look: &KylverLook,

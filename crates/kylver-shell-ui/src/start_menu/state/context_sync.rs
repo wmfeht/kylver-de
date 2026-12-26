@@ -184,6 +184,11 @@ impl StartMenuState {
             }
             self.launcher = next;
             self.last_history_rev = next_history_rev;
+            let mut merged_diag = self.provider_registry.diagnostics().clone();
+            for conflict in &self.launcher.provider_diagnostics.conflicts {
+                merged_diag.upsert_conflict(conflict.clone());
+            }
+            self.sync_provider_diagnostics(merged_diag);
             changes.redraw = true;
         }
     }

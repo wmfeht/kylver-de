@@ -33,6 +33,12 @@ pub(in crate::host) fn pinned_items(host: &InMemorySettingsHost) -> Vec<PinnedIt
     host.lock().pinned_items.clone()
 }
 
+pub(in crate::host) fn launcher_provider_diagnostics(
+    host: &InMemorySettingsHost,
+) -> kylver_services::LauncherProviderDiagnostics {
+    host.lock().launcher_provider_diagnostics.clone()
+}
+
 pub(in crate::host) fn unpin_item(host: &InMemorySettingsHost, id: &str) -> HostResult {
     mutate_pins(host, |items| items.retain(|item| item.id != id))
 }

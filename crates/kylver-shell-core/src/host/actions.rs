@@ -83,6 +83,28 @@ impl<T: HostTransport> HostRuntime<T> {
                 let _ = self.hub.reload_theme();
                 self.wayland.reload_theme();
             }
+            NotifyLauncherConflict { sync_tag, summary } => {
+                let _ = self
+                    .hub
+                    .notifications()
+                    .ingest(kylver_services::IncomingNotification {
+                        app_name: "Kylver".to_owned(),
+                        app_icon: "dialog-warning-symbolic".to_owned(),
+                        summary: "Launcher provider conflict".to_owned(),
+                        body: summary,
+                        actions: vec![
+                            kylver_services::LAUNCHER_CONFLICT_MANAGE_ACTION_KEY.to_owned(),
+                            "Manage".to_owned(),
+                        ],
+                        urgency: kylver_services::NotificationUrgency::Normal,
+                        expire_timeout: 0,
+                        transient: true,
+                        category: Some("system.warning".to_owned()),
+                        sync_tag: Some(sync_tag),
+                        ..kylver_services::IncomingNotification::default()
+                    });
+                self.hub.sync_service_snapshots();
+            }
             SimulateUserActivity => self.simulate_activity(),
             RequestRedraw => self.refresh_visible_panels(),
             CopyToClipboard { text, feedback } => self.copy_text(text, feedback),

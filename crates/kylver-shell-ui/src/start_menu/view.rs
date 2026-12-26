@@ -15,8 +15,7 @@ use rune_kit::{TableStyle, TooltipAppearance, TooltipStyle, root};
 
 use crate::luau_renderer::parse_hex_color;
 use crate::start_menu::state::{
-    StartMenuState, ViewMode, effective_panel_width, is_compact_width, panel_anchor_top,
-    theme_swatch_key,
+    StartMenuState, ViewMode, effective_panel_width, is_compact_width, theme_swatch_key,
 };
 
 mod context;
@@ -133,10 +132,20 @@ pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     let body = menu_body(state, look, RenderMode::Interactive, compact);
 
     let frame = PanelFrame::new(state, look, (viewport_w, viewport_h));
-    let panel = frame
+    let mut panel = frame
         .panel()
         .child(header_bar(state, look, RenderMode::Interactive, compact))
-        .child(hairline(look.border_subtle))
+        .child(hairline(look.border_subtle));
+    if let Some(conflict) = state.active_conflict_banner() {
+        panel = panel
+            .child(empty::conflict_banner(
+                conflict,
+                look,
+                RenderMode::Interactive,
+            ))
+            .child(hairline(look.border_subtle));
+    }
+    let panel = panel
         .child(body)
         .child(hairline(look.border_subtle))
         .child(footer_bar(state, look, compact));
@@ -183,10 +192,20 @@ pub fn component_view(
     let header = header_bar(state, look, RenderMode::Component, compact);
     let body = menu_body(state, look, RenderMode::Component, compact);
     let footer = component_footer_bar(state, look, compact);
-    let panel = frame
+    let mut panel = frame
         .panel()
         .child(header)
-        .child(hairline(look.border_subtle))
+        .child(hairline(look.border_subtle));
+    if let Some(conflict) = state.active_conflict_banner() {
+        panel = panel
+            .child(empty::conflict_banner(
+                conflict,
+                look,
+                RenderMode::Component,
+            ))
+            .child(hairline(look.border_subtle));
+    }
+    let panel = panel
         .child(body)
         .child(hairline(look.border_subtle))
         .child(footer);
@@ -201,7 +220,7 @@ pub fn component_view(
 }
 
 fn stage(state: &StartMenuState, viewport_h: f32, backdrop: El, panel: El) -> El {
-    let top = panel_anchor_top(viewport_h, state.effective_top_inset());
+    let top = state.anchored_panel_top(viewport_h);
     col()
         .key("startmenu-stage")
         .motion(rune::Spring::NONE)

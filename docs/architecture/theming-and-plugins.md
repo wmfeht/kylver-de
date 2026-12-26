@@ -1,6 +1,6 @@
 # Semantic Tokens, External Sync & Luau Platform
 
-Kylver drives all visual styling from a single semantic token schema (`kylver-tokens`) and replaces bash desktop glue with five sandboxed, statically typed `--!strict` Luau plugin families (`kylver-luau`).
+Kylver drives all visual styling from a single semantic token schema (`kylver-tokens`) and replaces bash desktop glue with six sandboxed, statically typed `--!strict` Luau plugin families (`kylver-luau`).
 
 ## 1. Semantic Tokens & Layered Configuration (`kylver-tokens`)
 
@@ -21,7 +21,7 @@ All scripting runs inside a vendored `mlua` Luau VM (`sandbox.rs`) enforcing str
 - **Layered discovery & hot-reload:** User plugins in `~/.config/kylver/<family>/<id>/` override bundled `/usr/share/kylver/<family>/<id>/` plugins of the same ID. `inotify` watchers (`watcher.rs`, `ext_watcher.rs`) hot-reload changes automatically.
 - **Static typing (`types/`):** Every plugin family has a dedicated host definition file (`types/kylver-{layout,decoration,shell,workflow,sync}.d.luau`) verified by `luau-compile` and `luau-lsp analyze` in `mise run luau-check`.
 
-## 3. The Five Plugin Families
+## 3. The Six Plugin Families
 
 | Family | Bundled Dir | Host Defs | Runtime Contract |
 | --- | --- | --- | --- |
@@ -30,6 +30,16 @@ All scripting runs inside a vendored `mlua` Luau VM (`sandbox.rs`) enforcing str
 | **Workflows & Keybinds** | `workflows/` (`keybinds`) | `types/kylver-workflow.d.luau` | Registers `kylver.chord(id, default_keys)` bindings merged with declarative `~/.config/kylver/keybinds.toml` overrides and `[lockscreen]` policy, allowing GUI chord rebinding while preserving scripted workflow logic. |
 | **Shell Extensions** | `extensions/` (23 bundled) | `types/kylver-shell.d.luau` | Emit declarative `ViewNode` UI trees (bar widgets, popups, carousels, modals) rendered by `kylver-shell-ui` against `ShellSnapshot` and `HostBridge`. Includes system modals (`kylver.polkit`, `kylver.portal-picker`, `kylver.menu-dialog`, `kylver.osd`) and daily-driver widgets (`audio`, `bluetooth`, `capture`, `clipboard`, `clock`, `emojis`, `indicators`, `keyboard-layout`, `media`, `monitor`, `network`, `notifications`, `perf`, `power`, `stay-awake`, `theme-picker`, `tray`, `wallpaper-picker`, `workspaces`). |
 | **External Theme Sync** | `sync/` (16 bundled) | `types/kylver-sync.d.luau` | Pure reducers emitting declarative `SyncPlan` IR executed by Rust (`kylver-services::sync`). |
+| **Launcher Search Providers** | `search_providers/` (`kylver.apps`, `kylver.menu`, `kylver.windows`, `kylver.files`, `kylver.calculator`, `kylver.command-runner`) | `types/kylver-search.d.luau` | Pure query handlers returning bounded, validated rows and typed actions; see §4.1 below. |
+
+### 3.1 Launcher Search Providers
+
+Each default search feature ships as an independent `--!strict` `.luau` plugin under `search_providers/` (installed to `/usr/share/kylver/search_providers/` or overridden via `$KYLVER_SEARCH_PROVIDERS_DIR`):
+
+- **Install or add a custom prefix:** place a folder containing `manifest.toml` and `init.luau` in `~/.config/kylver/search_providers/<id>/`. See `tests/fixtures/search_providers/user.bookmarks/` for a custom prefix (`bm:` with alias `b:`) example.
+- **Replace a built-in provider:** use the same `id` in `~/.config/kylver/search_providers/<id>/` to override a bundled provider cleanly without triggering a conflict.
+- **Enable or disable:** set `enabled_by_default = false` in `manifest.toml`, or toggle built-in feature flags (`show_open_windows`, `enable_calculator`, `enable_command_runner`, `max_recent`) in **Settings → Launcher**.
+- **Conflict resolution:** a predicate (`prefix:@`, `prefix:/`, `prefix:=`, `prefix:>`, `named:calculator.implicit`, or any custom prefix/alias) allows at most one active replacement plugin. If two or more plugins claim the same predicate (or collide dynamically), Kylver rejects every competing claimant without calling any of them, routes directly to the trusted built-in default (or literal built-in search for custom-only prefixes), keeps disabled defaults disabled, emits a deduplicated notification with a **Manage** action, and shows the diagnostic in both the launcher and **Settings → Launcher** without moving the launcher's top edge. Removing a conflicting plugin restores the survivor and clears the diagnostic immediately.
 
 ## 4. External Theme & Settings Sync (`kylver-sync`)
 

@@ -1,42 +1,33 @@
 // SPDX-License-Identifier: MIT
 
-//! Pluggable launcher search provider trait and deterministic [`ProviderRegistry`].
-//!
-//! Built-in providers (menu tree, open windows, recent files, inline calculator, `>` command
-//! runner) and future dynamic/Luau providers implement [`SearchProvider`] so ranked [`DisplayRow`]
-//! results can be composed and sorted without coupling provider logic into `search.rs`.
-
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use kylver_luau::{NormalizedPredicate, PredicateKind};
+
 use crate::launcher::LauncherSnapshot;
+use crate::launcher::conflicts::{
+    ConflictFallback, LauncherProviderDiagnostics, ProviderConflictDiagnostic,
+    collect_predicate_claims, longest_matching_prefix,
+};
 use crate::launcher::model::DisplayRow;
 
-/// Default tie-breaking priority for built-in [`SearchProvider`] implementations.
 pub const DEFAULT_PROVIDER_PRIORITY: u16 = 100;
 
-/// Read-only context supplied to every registered [`SearchProvider`].
 #[derive(Clone, Copy, Debug)]
 pub struct SearchContext<'a> {
-    /// Immutable launcher snapshot containing apps, windows, recent files, pins, and menu tree.
     pub snapshot: &'a LauncherSnapshot,
-    /// Active launcher menu scope (e.g. `"root"`, `"apps"`, `"windows"`, `"recent"`).
     pub active_menu: &'a str,
-    /// Raw unmodified query text typed by the user.
     pub raw_query: &'a str,
-    /// Trimmed query text (`raw_query.trim()`).
     pub trimmed_query: &'a str,
-    /// Whether open compositor windows should be surfaced in search results.
     pub show_open_windows: bool,
-    /// Whether inline calculator evaluation is enabled.
     pub enable_calculator: bool,
-    /// Whether the `>` command runner mode is enabled.
     pub enable_command_runner: bool,
     pub now_unix: u64,
 }
 
 impl<'a> SearchContext<'a> {
-    /// Builds a [`SearchContext`] from `raw_query`, automatically populating [`Self::trimmed_query`].
     #[must_use]
     pub fn new(
         snapshot: &'a LauncherSnapshot,
@@ -67,36 +58,95 @@ impl<'a> SearchContext<'a> {
         self.now_unix = now_unix;
         self
     }
+
+    #[must_use]
+    pub fn feature_enabled_for(&self, provider_id: &str) -> bool {
+        match provider_id {
+            "kylver.open-windows" | "kylver.windows" => self.show_open_windows,
+            "kylver.calculator" => self.enable_calculator,
+            "kylver.command-runner" => self.enable_command_runner,
+            "kylver.recent-files" | "kylver.files" => {
+                self.snapshot.recent_files_status != crate::launcher::RecentFilesStatus::Disabled
+            }
+            _ => true,
+        }
+    }
 }
 
-/// Pluggable launcher search provider producing ranked [`DisplayRow`] items.
 pub trait SearchProvider: Send + Sync {
-    /// Stable provider identifier (e.g. `"kylver.calculator"`, `"kylver.command-runner"`).
     fn id(&self) -> &str;
 
-    /// Static tie-breaking priority (lower runs earlier; built-ins use `0..=100`,
-    /// external/Luau providers default to `200`).
     fn priority(&self) -> u16 {
         DEFAULT_PROVIDER_PRIORITY
     }
 
-    /// Fast pre-filter avoiding work when this provider does not apply to `ctx`.
+    fn is_built_in(&self) -> bool {
+        false
+    }
+
+    fn participates_in_general_search(&self) -> bool {
+        true
+    }
+
+    fn predicates(&self) -> Vec<NormalizedPredicate> {
+        Vec::new()
+    }
+
     fn handles_query(&self, ctx: &SearchContext<'_>) -> bool;
 
-    /// When `true` (e.g. `>` command runner), suppresses lower-priority providers so the
-    /// launcher renders a focused mode list.
     fn is_exclusive(&self, _ctx: &SearchContext<'_>) -> bool {
         false
     }
 
-    /// Evaluates `ctx` and returns ranked [`DisplayRow`] results (lower `score` = higher rank).
+    fn dynamic_predicate(&self, ctx: &SearchContext<'_>) -> Option<NormalizedPredicate> {
+        if self.is_exclusive(ctx) {
+            self.predicates()
+                .into_iter()
+                .find(|p| p.kind == PredicateKind::Named)
+                .or_else(|| NormalizedPredicate::named(&format!("dynamic.{}", self.id())).ok())
+        } else {
+            None
+        }
+    }
+
     fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow>;
+
+    fn query_with_predicate(
+        &self,
+        ctx: &SearchContext<'_>,
+        _predicate: Option<&NormalizedPredicate>,
+    ) -> Vec<DisplayRow> {
+        self.query(ctx)
+    }
+
+    fn query_checked(
+        &self,
+        ctx: &SearchContext<'_>,
+        predicate: Option<&NormalizedPredicate>,
+    ) -> Result<Vec<DisplayRow>, String> {
+        Ok(self.query_with_predicate(ctx, predicate))
+    }
 }
 
-/// Ordered registry merging built-in and dynamic/Luau [`SearchProvider`] implementations.
+#[derive(Clone)]
+enum PredicateRoute {
+    Provider(Arc<dyn SearchProvider>),
+    BuiltInFallback(Arc<dyn SearchProvider>),
+    LiteralSearch,
+    Disabled,
+}
+
 #[derive(Clone, Default)]
 pub struct ProviderRegistry {
+    defaults: Vec<Arc<dyn SearchProvider>>,
+    replacements: Vec<Arc<dyn SearchProvider>>,
     providers: Vec<Arc<dyn SearchProvider>>,
+    default_predicates: BTreeMap<NormalizedPredicate, Arc<dyn SearchProvider>>,
+    prefix_routes: BTreeMap<NormalizedPredicate, PredicateRoute>,
+    named_routes: BTreeMap<NormalizedPredicate, PredicateRoute>,
+    disabled_ids: BTreeSet<String>,
+    diagnostics: LauncherProviderDiagnostics,
+    generation: u64,
 }
 
 impl fmt::Debug for ProviderRegistry {
@@ -107,123 +157,542 @@ impl fmt::Debug for ProviderRegistry {
             .map(|p| (p.id(), p.priority()))
             .collect();
         f.debug_struct("ProviderRegistry")
+            .field("generation", &self.generation)
             .field("providers", &entries)
+            .field("conflicts", &self.diagnostics.conflicts.len())
             .finish()
     }
 }
 
 impl ProviderRegistry {
-    /// Creates an empty [`ProviderRegistry`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            defaults: Vec::new(),
+            replacements: Vec::new(),
             providers: Vec::new(),
+            default_predicates: BTreeMap::new(),
+            prefix_routes: BTreeMap::new(),
+            named_routes: BTreeMap::new(),
+            disabled_ids: BTreeSet::new(),
+            diagnostics: LauncherProviderDiagnostics {
+                conflicts: Vec::new(),
+                errors: Vec::new(),
+            },
+            generation: 1,
         }
     }
 
-    /// Creates a [`ProviderRegistry`] pre-populated with default built-in providers.
     #[must_use]
     pub fn with_defaults() -> Self {
         Self::new()
     }
 
-    /// Registers `provider` in deterministic priority order `(priority(), id())`.
-    ///
-    /// If a provider with the same [`SearchProvider::id`] is already registered, it is replaced.
+    #[must_use]
+    pub fn from_defaults_and_replacements(
+        defaults: Vec<Arc<dyn SearchProvider>>,
+        replacements: Vec<Arc<dyn SearchProvider>>,
+        disabled_ids: BTreeSet<String>,
+    ) -> Self {
+        let mut registry = Self::new();
+        registry.defaults = defaults;
+        registry.replacements = replacements;
+        registry.disabled_ids = disabled_ids;
+        registry.resolve();
+        registry
+    }
+
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub const fn diagnostics(&self) -> &LauncherProviderDiagnostics {
+        &self.diagnostics
+    }
+
+    pub fn set_disabled_ids(&mut self, disabled_ids: BTreeSet<String>) {
+        self.disabled_ids = disabled_ids;
+        self.resolve();
+    }
+
+    pub fn register_default(&mut self, provider: Arc<dyn SearchProvider>) {
+        upsert_provider(&mut self.defaults, provider);
+        self.resolve();
+    }
+
     pub fn register(&mut self, provider: Arc<dyn SearchProvider>) {
-        let target_id = provider.id().to_owned();
-        self.providers.retain(|existing| existing.id() != target_id);
-        self.providers.push(provider);
-        self.providers.sort_by(|a, b| {
-            a.priority()
-                .cmp(&b.priority())
-                .then_with(|| a.id().cmp(b.id()))
-        });
+        if provider.is_built_in() {
+            upsert_provider(&mut self.defaults, provider);
+        } else {
+            upsert_provider(&mut self.replacements, provider);
+        }
+        self.resolve();
     }
 
-    /// Removes the provider with matching `id`, returning `true` if one was removed.
     pub fn unregister(&mut self, id: &str) -> bool {
-        let before = self.providers.len();
-        self.providers.retain(|provider| provider.id() != id);
-        self.providers.len() != before
+        let before_def = self.defaults.len();
+        let before_rep = self.replacements.len();
+        self.defaults.retain(|p| p.id() != id);
+        self.replacements.retain(|p| p.id() != id);
+        let removed = before_def != self.defaults.len() || before_rep != self.replacements.len();
+        if removed {
+            self.resolve();
+        }
+        removed
     }
 
-    /// Returns all registered providers in deterministic priority order.
+    pub fn replace_atomic(
+        &mut self,
+        defaults: Vec<Arc<dyn SearchProvider>>,
+        replacements: Vec<Arc<dyn SearchProvider>>,
+        disabled_ids: BTreeSet<String>,
+    ) {
+        let next_gen = self.generation.wrapping_add(1).max(1);
+        self.defaults = defaults;
+        self.replacements = replacements;
+        self.disabled_ids = disabled_ids;
+        self.resolve();
+        self.generation = next_gen;
+    }
+
     #[must_use]
     pub fn providers(&self) -> &[Arc<dyn SearchProvider>] {
         &self.providers
     }
 
-    /// Returns the number of registered providers.
+    #[must_use]
+    pub fn defaults(&self) -> &[Arc<dyn SearchProvider>] {
+        &self.defaults
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.providers.len()
     }
 
-    /// Returns `true` when no providers are registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
     }
 
-    /// Executes matching providers against `ctx` and returns merged, deterministically ranked
-    /// [`DisplayRow`] results.
-    ///
-    /// - Only providers where [`SearchProvider::handles_query`] returns `true` are considered.
-    /// - If one or more matching providers report [`SearchProvider::is_exclusive`] as `true`, only
-    ///   the highest-priority exclusive provider (lowest [`SearchProvider::priority`], breaking
-    ///   ties lexicographically by [`SearchProvider::id`]) is executed.
-    /// - Otherwise, all matching providers run and their rows are merged and sorted by
-    ///   `(row.score, provider_priority, row.label.to_lowercase(), row.item_id)`.
+    #[must_use]
+    pub fn default_for_id(&self, id: &str) -> Option<&Arc<dyn SearchProvider>> {
+        self.defaults.iter().find(|p| p.id() == id)
+    }
+
+    #[must_use]
+    pub fn has_conflict_for_query(&self, query: &str) -> bool {
+        self.diagnostics.conflict_for_query(query).is_some()
+    }
+
     #[must_use]
     pub fn search(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
+        self.search_with_diagnostics(ctx).0
+    }
+
+    #[must_use]
+    pub fn search_with_diagnostics(
+        &self,
+        ctx: &SearchContext<'_>,
+    ) -> (Vec<DisplayRow>, LauncherProviderDiagnostics) {
+        let mut runtime_diag = self.diagnostics.clone();
+        if let Some((pred, route)) = longest_matching_prefix(&self.prefix_routes, ctx.trimmed_query)
+        {
+            let rows =
+                self.run_predicate_route(PredicateTarget { pred, route }, ctx, &mut runtime_diag);
+            return (rows, runtime_diag);
+        }
+
+        let rows = self.run_general_or_dynamic(ctx, &mut runtime_diag);
+        (rows, runtime_diag)
+    }
+
+    fn resolve(&mut self) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.default_predicates.clear();
+        self.prefix_routes.clear();
+        self.named_routes.clear();
+        self.diagnostics = LauncherProviderDiagnostics::default();
+
+        for def in &self.defaults {
+            for pred in def.predicates() {
+                self.default_predicates.insert(pred, Arc::clone(def));
+            }
+        }
+
+        let active_replacements = self.active_replacements();
+        let claims = collect_active_claims(&active_replacements);
+        self.populate_predicate_routes(&claims, &active_replacements);
+        self.providers =
+            build_effective_providers(&self.defaults, &active_replacements, &self.disabled_ids);
+    }
+
+    fn active_replacements(&self) -> BTreeMap<String, Arc<dyn SearchProvider>> {
+        self.replacements
+            .iter()
+            .filter(|rep| !self.disabled_ids.contains(rep.id()))
+            .map(|rep| (rep.id().to_owned(), Arc::clone(rep)))
+            .collect()
+    }
+
+    fn populate_predicate_routes(
+        &mut self,
+        claims: &BTreeMap<NormalizedPredicate, BTreeSet<String>>,
+        active_replacements: &BTreeMap<String, Arc<dyn SearchProvider>>,
+    ) {
+        let mut all_predicates: BTreeSet<NormalizedPredicate> =
+            self.default_predicates.keys().cloned().collect();
+        all_predicates.extend(claims.keys().cloned());
+
+        let mut env = RouteEnv {
+            active_replacements,
+            disabled_ids: &self.disabled_ids,
+            diagnostics: &mut self.diagnostics,
+        };
+        for pred in all_predicates {
+            let route = resolve_predicate_route(
+                &pred,
+                claims.get(&pred),
+                self.default_predicates.get(&pred),
+                &mut env,
+            );
+            match pred.kind {
+                PredicateKind::Prefix => {
+                    self.prefix_routes.insert(pred, route);
+                }
+                PredicateKind::Named => {
+                    self.named_routes.insert(pred, route);
+                }
+            }
+        }
+    }
+
+    fn run_predicate_route(
+        &self,
+        target: PredicateTarget<'_>,
+        ctx: &SearchContext<'_>,
+        diag: &mut LauncherProviderDiagnostics,
+    ) -> Vec<DisplayRow> {
+        let PredicateTarget { pred, route } = target;
+        match route {
+            PredicateRoute::Disabled => Vec::new(),
+            PredicateRoute::LiteralSearch => self.run_literal_built_in_search(ctx, diag),
+            PredicateRoute::BuiltInFallback(def) => {
+                if !self.provider_can_run(def, ctx) {
+                    if self
+                        .diagnostics
+                        .conflicts
+                        .iter()
+                        .any(|c| c.predicate == pred.canonical)
+                    {
+                        return Vec::new();
+                    }
+                    return self.run_literal_built_in_search(ctx, diag);
+                }
+                if !def.handles_query(ctx) {
+                    return Vec::new();
+                }
+                exec_provider_ranked(def, ctx, Some(pred), diag)
+            }
+            PredicateRoute::Provider(provider) => {
+                if !ctx.feature_enabled_for(provider.id()) {
+                    return Vec::new();
+                }
+                match provider.query_checked(ctx, Some(pred)) {
+                    Ok(rows) => rank_single_provider(provider.id(), provider.priority(), rows),
+                    Err(msg) => {
+                        diag.record_error(provider.id(), msg);
+                        self.run_default_fallback(pred, ctx, diag)
+                    }
+                }
+            }
+        }
+    }
+
+    fn provider_can_run(
+        &self,
+        provider: &Arc<dyn SearchProvider>,
+        ctx: &SearchContext<'_>,
+    ) -> bool {
+        !self.disabled_ids.contains(provider.id()) && ctx.feature_enabled_for(provider.id())
+    }
+
+    fn run_default_fallback(
+        &self,
+        pred: &NormalizedPredicate,
+        ctx: &SearchContext<'_>,
+        diag: &mut LauncherProviderDiagnostics,
+    ) -> Vec<DisplayRow> {
+        let Some(def) = self.default_predicates.get(pred) else {
+            return self.run_literal_built_in_search(ctx, diag);
+        };
+        if !self.provider_can_run(def, ctx) || !def.handles_query(ctx) {
+            return Vec::new();
+        }
+        exec_provider_ranked(def, ctx, Some(pred), diag)
+    }
+
+    fn run_general_or_dynamic(
+        &self,
+        ctx: &SearchContext<'_>,
+        diag: &mut LauncherProviderDiagnostics,
+    ) -> Vec<DisplayRow> {
         let matching: Vec<&Arc<dyn SearchProvider>> = self
             .providers
             .iter()
             .filter(|provider| provider.handles_query(ctx))
             .collect();
-
         if matching.is_empty() {
             return Vec::new();
         }
 
-        let exclusive = matching
+        let exclusive: Vec<&Arc<dyn SearchProvider>> = matching
             .iter()
             .copied()
             .filter(|provider| provider.is_exclusive(ctx))
-            .min_by(|a, b| {
-                a.priority()
-                    .cmp(&b.priority())
-                    .then_with(|| a.id().cmp(b.id()))
-            });
+            .collect();
 
-        if let Some(provider) = exclusive {
-            let id = provider.id();
-            let priority = provider.priority();
-            let mut rows: Vec<(u16, DisplayRow)> = provider
-                .query(ctx)
-                .into_iter()
-                .map(|mut row| {
-                    row.provider_id = id.to_owned();
-                    (priority, row)
-                })
-                .collect();
-            sort_ranked_rows(&mut rows);
-            return rows.into_iter().map(|(_, row)| row).collect();
+        if exclusive.len() == 1 {
+            let provider = exclusive[0];
+            let pred = provider.dynamic_predicate(ctx);
+            return match provider.query_checked(ctx, pred.as_ref()) {
+                Ok(rows) => rank_single_provider(provider.id(), provider.priority(), rows),
+                Err(msg) => {
+                    diag.record_error(provider.id(), msg);
+                    match pred.as_ref() {
+                        Some(p) => self.run_default_fallback(p, ctx, diag),
+                        None => Vec::new(),
+                    }
+                }
+            };
         }
 
+        if exclusive.len() > 1 {
+            let ids: Vec<String> = exclusive.iter().map(|p| p.id().to_owned()).collect();
+            let pred = NormalizedPredicate::named("dynamic.exclusive")
+                .expect("static named predicate is valid");
+            diag.upsert_conflict(ProviderConflictDiagnostic::new(
+                &pred,
+                ids,
+                ConflictFallback::LiteralSearch,
+            ));
+            return self.run_literal_built_in_search(ctx, diag);
+        }
+
+        self.merge_providers(&matching, ctx, diag)
+    }
+
+    fn run_literal_built_in_search(
+        &self,
+        ctx: &SearchContext<'_>,
+        diag: &mut LauncherProviderDiagnostics,
+    ) -> Vec<DisplayRow> {
+        let matching: Vec<&Arc<dyn SearchProvider>> = self
+            .defaults
+            .iter()
+            .filter(|p| {
+                self.provider_can_run(p, ctx)
+                    && p.participates_in_general_search()
+                    && p.handles_query(ctx)
+                    && !p.is_exclusive(ctx)
+            })
+            .collect();
+        self.merge_providers(&matching, ctx, diag)
+    }
+
+    fn merge_providers(
+        &self,
+        matching: &[&Arc<dyn SearchProvider>],
+        ctx: &SearchContext<'_>,
+        diag: &mut LauncherProviderDiagnostics,
+    ) -> Vec<DisplayRow> {
         let mut merged: Vec<(u16, DisplayRow)> = Vec::new();
         for provider in matching {
-            let id = provider.id();
-            let priority = provider.priority();
-            for mut row in provider.query(ctx) {
-                row.provider_id = id.to_owned();
-                merged.push((priority, row));
-            }
+            self.collect_provider_rows(provider, ctx, (diag, &mut merged));
         }
         sort_ranked_rows(&mut merged);
         merged.into_iter().map(|(_, row)| row).collect()
     }
+
+    fn collect_provider_rows(
+        &self,
+        provider: &Arc<dyn SearchProvider>,
+        ctx: &SearchContext<'_>,
+        (diag, out): (
+            &mut LauncherProviderDiagnostics,
+            &mut Vec<(u16, DisplayRow)>,
+        ),
+    ) {
+        match provider.query_checked(ctx, None) {
+            Ok(rows) => push_tagged_rows(out, provider.id(), provider.priority(), rows),
+            Err(msg) => {
+                diag.record_error(provider.id(), msg);
+                if let Some(def) = self.default_for_id(provider.id())
+                    && def.handles_query(ctx)
+                {
+                    push_tagged_rows(out, def.id(), def.priority(), def.query(ctx));
+                }
+            }
+        }
+    }
+}
+
+struct PredicateTarget<'a> {
+    pred: &'a NormalizedPredicate,
+    route: &'a PredicateRoute,
+}
+
+struct RouteEnv<'a> {
+    active_replacements: &'a BTreeMap<String, Arc<dyn SearchProvider>>,
+    disabled_ids: &'a BTreeSet<String>,
+    diagnostics: &'a mut LauncherProviderDiagnostics,
+}
+
+fn collect_active_claims(
+    active_replacements: &BTreeMap<String, Arc<dyn SearchProvider>>,
+) -> BTreeMap<NormalizedPredicate, BTreeSet<String>> {
+    let inputs: Vec<(String, Vec<NormalizedPredicate>)> = active_replacements
+        .values()
+        .map(|p| (p.id().to_owned(), p.predicates()))
+        .collect();
+    collect_predicate_claims(&inputs)
+}
+
+fn build_effective_providers(
+    defaults: &[Arc<dyn SearchProvider>],
+    active_replacements: &BTreeMap<String, Arc<dyn SearchProvider>>,
+    disabled_ids: &BTreeSet<String>,
+) -> Vec<Arc<dyn SearchProvider>> {
+    let mut effective: Vec<Arc<dyn SearchProvider>> = defaults
+        .iter()
+        .filter(|def| {
+            !disabled_ids.contains(def.id()) && !active_replacements.contains_key(def.id())
+        })
+        .cloned()
+        .collect();
+    effective.extend(active_replacements.values().cloned());
+    effective.sort_by(|a, b| {
+        a.priority()
+            .cmp(&b.priority())
+            .then_with(|| a.id().cmp(b.id()))
+    });
+    effective
+}
+
+fn resolve_predicate_route(
+    pred: &NormalizedPredicate,
+    claimants: Option<&BTreeSet<String>>,
+    default_provider: Option<&Arc<dyn SearchProvider>>,
+    env: &mut RouteEnv<'_>,
+) -> PredicateRoute {
+    let count = claimants.map_or(0, BTreeSet::len);
+    match count {
+        0 => default_route(default_provider, env.disabled_ids),
+        1 => single_replacement_route(claimants, env.active_replacements),
+        _ => conflict_route(pred, claimants, default_provider, env),
+    }
+}
+
+fn default_route(
+    default_provider: Option<&Arc<dyn SearchProvider>>,
+    disabled_ids: &BTreeSet<String>,
+) -> PredicateRoute {
+    match default_provider {
+        Some(def) if !disabled_ids.contains(def.id()) => {
+            PredicateRoute::BuiltInFallback(Arc::clone(def))
+        }
+        _ => PredicateRoute::Disabled,
+    }
+}
+
+fn single_replacement_route(
+    claimants: Option<&BTreeSet<String>>,
+    active_replacements: &BTreeMap<String, Arc<dyn SearchProvider>>,
+) -> PredicateRoute {
+    let Some(id) = claimants.and_then(|set| set.iter().next()) else {
+        return PredicateRoute::Disabled;
+    };
+    active_replacements
+        .get(id)
+        .map_or(PredicateRoute::Disabled, |p| {
+            PredicateRoute::Provider(Arc::clone(p))
+        })
+}
+
+fn conflict_route(
+    pred: &NormalizedPredicate,
+    claimants: Option<&BTreeSet<String>>,
+    default_provider: Option<&Arc<dyn SearchProvider>>,
+    env: &mut RouteEnv<'_>,
+) -> PredicateRoute {
+    let ids: Vec<String> = claimants
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+    let (fallback, route) = match default_provider {
+        Some(def) if env.disabled_ids.contains(def.id()) => {
+            (ConflictFallback::Disabled, PredicateRoute::Disabled)
+        }
+        Some(def) => (
+            ConflictFallback::BuiltIn {
+                provider_id: def.id().to_owned(),
+            },
+            PredicateRoute::BuiltInFallback(Arc::clone(def)),
+        ),
+        None => (
+            ConflictFallback::LiteralSearch,
+            PredicateRoute::LiteralSearch,
+        ),
+    };
+    env.diagnostics
+        .upsert_conflict(ProviderConflictDiagnostic::new(pred, ids, fallback));
+    route
+}
+
+fn push_tagged_rows(
+    out: &mut Vec<(u16, DisplayRow)>,
+    id: &str,
+    priority: u16,
+    rows: Vec<DisplayRow>,
+) {
+    for mut row in rows {
+        row.provider_id = id.to_owned();
+        out.push((priority, row));
+    }
+}
+
+fn exec_provider_ranked(
+    provider: &Arc<dyn SearchProvider>,
+    ctx: &SearchContext<'_>,
+    pred: Option<&NormalizedPredicate>,
+    diag: &mut LauncherProviderDiagnostics,
+) -> Vec<DisplayRow> {
+    match provider.query_checked(ctx, pred) {
+        Ok(rows) => rank_single_provider(provider.id(), provider.priority(), rows),
+        Err(msg) => {
+            diag.record_error(provider.id(), msg);
+            Vec::new()
+        }
+    }
+}
+
+fn upsert_provider(list: &mut Vec<Arc<dyn SearchProvider>>, provider: Arc<dyn SearchProvider>) {
+    let target_id = provider.id().to_owned();
+    list.retain(|existing| existing.id() != target_id);
+    list.push(provider);
+}
+
+fn rank_single_provider(id: &str, priority: u16, rows: Vec<DisplayRow>) -> Vec<DisplayRow> {
+    let mut tagged: Vec<(u16, DisplayRow)> = rows
+        .into_iter()
+        .map(|mut row| {
+            row.provider_id = id.to_owned();
+            (priority, row)
+        })
+        .collect();
+    sort_ranked_rows(&mut tagged);
+    tagged.into_iter().map(|(_, row)| row).collect()
 }
 
 fn sort_ranked_rows(rows: &mut [(u16, DisplayRow)]) {
@@ -262,7 +731,9 @@ mod tests {
         id: &'static str,
         priority: u16,
         prefix: Option<&'static str>,
+        predicates: Vec<NormalizedPredicate>,
         exclusive: bool,
+        built_in: bool,
         rows: Vec<DisplayRow>,
         calls: Arc<AtomicUsize>,
     }
@@ -273,7 +744,9 @@ mod tests {
                 id,
                 priority,
                 prefix: None,
+                predicates: Vec::new(),
                 exclusive: false,
+                built_in: false,
                 rows,
                 calls: Arc::new(AtomicUsize::new(0)),
             }
@@ -281,6 +754,13 @@ mod tests {
 
         fn with_prefix(mut self, prefix: &'static str) -> Self {
             self.prefix = Some(prefix);
+            self.predicates
+                .push(NormalizedPredicate::prefix(prefix).expect("valid prefix"));
+            self
+        }
+
+        fn built_in(mut self) -> Self {
+            self.built_in = true;
             self
         }
 
@@ -297,6 +777,14 @@ mod tests {
 
         fn priority(&self) -> u16 {
             self.priority
+        }
+
+        fn is_built_in(&self) -> bool {
+            self.built_in
+        }
+
+        fn predicates(&self) -> Vec<NormalizedPredicate> {
+            self.predicates.clone()
         }
 
         fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
@@ -366,7 +854,6 @@ mod tests {
         );
         assert_eq!(registry.len(), 4);
 
-        // Re-registering an existing ID replaces it cleanly and updates priority ordering.
         registry.register(Arc::new(MockProvider::new("ext.zeta", 5, vec![])));
         let ids_after_replace: Vec<&str> = registry.providers().iter().map(|p| p.id()).collect();
         assert_eq!(
@@ -388,7 +875,6 @@ mod tests {
         let snapshot = LauncherSnapshot::offline();
         let mut registry = ProviderRegistry::new();
 
-        // Provider A (priority 40): has score tie with Provider B and case-insensitive label tie.
         registry.register(Arc::new(MockProvider::new(
             "prov.a",
             40,
@@ -400,7 +886,6 @@ mod tests {
             ],
         )));
 
-        // Provider B (priority 20): higher priority (lower number) breaks ties at score 10.
         registry.register(Arc::new(MockProvider::new(
             "prov.b",
             20,
@@ -417,73 +902,95 @@ mod tests {
             vec!["id.top", "id.prio", "id.a1", "id.a2", "id.b"]
         );
 
-        // Sanity check compare_ranked_rows agrees with sort order.
         let pair_a = (20, rows[1].clone());
         let pair_b = (40, rows[2].clone());
         assert_eq!(compare_ranked_rows(&pair_a, &pair_b), Ordering::Less);
     }
 
-    fn exclusive_command(
-        id: &'static str,
-        priority: u16,
-        item_id: &str,
-        label: &str,
-    ) -> MockProvider {
-        let row = make_row(item_id, label, 0, RowSection::Command);
-        MockProvider::new(id, priority, vec![row])
-            .with_prefix(">")
-            .exclusive()
-    }
-
     #[test]
-    fn exclusive_provider_suppresses_non_exclusive_and_lower_priority_exclusive_providers() {
+    fn conflicting_exclusive_providers_fall_back_to_built_in_without_running_claimants() {
         let snapshot = LauncherSnapshot::offline();
         let mut registry = ProviderRegistry::new();
 
-        let normal = MockProvider::new(
-            "kylver.normal",
+        let builtin = MockProvider::new(
+            "kylver.command-runner",
             10,
-            vec![make_row("normal.1", "Normal Item", -100, RowSection::Apps)],
-        );
-        let normal_calls = Arc::clone(&normal.calls);
+            vec![make_row("cmd.builtin", "Built-in", 0, RowSection::Command)],
+        )
+        .with_prefix(">")
+        .built_in()
+        .exclusive();
+        let builtin_calls = Arc::clone(&builtin.calls);
 
-        let exclusive_low = exclusive_command(
-            "kylver.exclusive-low",
-            50,
-            "cmd.low",
-            "Low Priority Exclusive",
-        );
-        let exclusive_low_calls = Arc::clone(&exclusive_low.calls);
+        let claim_a = MockProvider::new(
+            "user.cmd-a",
+            1,
+            vec![make_row("cmd.a", "Claim A", 0, RowSection::Command)],
+        )
+        .with_prefix(">")
+        .exclusive();
+        let claim_a_calls = Arc::clone(&claim_a.calls);
 
-        // Two exclusive providers tied at priority 20: lexicographically smaller id wins.
-        let exclusive_tie_b = exclusive_command("kylver.exclusive-b", 20, "cmd.b", "Exclusive B");
-        let exclusive_tie_b_calls = Arc::clone(&exclusive_tie_b.calls);
+        let claim_b = MockProvider::new(
+            "user.cmd-b",
+            500,
+            vec![make_row("cmd.b", "Claim B", 0, RowSection::Command)],
+        )
+        .with_prefix(">")
+        .exclusive();
+        let claim_b_calls = Arc::clone(&claim_b.calls);
 
-        let exclusive_tie_a = exclusive_command("kylver.exclusive-a", 20, "cmd.a", "Exclusive A");
-        let exclusive_tie_a_calls = Arc::clone(&exclusive_tie_a.calls);
+        registry.register_default(Arc::new(builtin));
+        registry.register(Arc::new(claim_a));
+        registry.register(Arc::new(claim_b));
 
-        registry.register(Arc::new(normal));
-        registry.register(Arc::new(exclusive_low));
-        registry.register(Arc::new(exclusive_tie_b));
-        registry.register(Arc::new(exclusive_tie_a));
+        assert_eq!(registry.diagnostics().conflicts.len(), 1);
+        let conflict = &registry.diagnostics().conflicts[0];
+        assert_eq!(conflict.predicate, "prefix:>");
+        assert_eq!(conflict.provider_ids, vec!["user.cmd-a", "user.cmd-b"]);
 
-        // Exclusive query (`> ls`): ONLY `kylver.exclusive-a` runs.
-        let excl_ctx = SearchContext::new(&snapshot, "root", "> ls", true, true, true);
-        let excl_rows = registry.search(&excl_ctx);
-        assert_eq!(excl_rows.len(), 1);
-        assert_eq!(excl_rows[0].provider_id, "kylver.exclusive-a");
-        assert_eq!(excl_rows[0].item_id, "cmd.a");
-        assert_eq!(exclusive_tie_a_calls.load(AtomicOrdering::Relaxed), 1);
-        assert_eq!(exclusive_tie_b_calls.load(AtomicOrdering::Relaxed), 0);
-        assert_eq!(exclusive_low_calls.load(AtomicOrdering::Relaxed), 0);
-        assert_eq!(normal_calls.load(AtomicOrdering::Relaxed), 0);
+        let ctx = SearchContext::new(&snapshot, "root", "> ls", true, true, true);
+        let rows = registry.search(&ctx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].item_id, "cmd.builtin");
+        assert_eq!(builtin_calls.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(claim_a_calls.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(claim_b_calls.load(AtomicOrdering::Relaxed), 0);
+    }
 
-        // Non-exclusive query (`foot`): exclusive providers don't match; normal provider runs.
-        let normal_ctx = SearchContext::new(&snapshot, "root", "foot", true, true, true);
-        let normal_rows = registry.search(&normal_ctx);
-        assert_eq!(normal_rows.len(), 1);
-        assert_eq!(normal_rows[0].provider_id, "kylver.normal");
-        assert_eq!(normal_rows[0].item_id, "normal.1");
-        assert_eq!(normal_calls.load(AtomicOrdering::Relaxed), 1);
+    #[test]
+    fn single_replacement_overrides_default_without_conflict() {
+        let snapshot = LauncherSnapshot::offline();
+        let mut registry = ProviderRegistry::new();
+
+        let builtin = MockProvider::new(
+            "kylver.command-runner",
+            10,
+            vec![make_row("cmd.builtin", "Built-in", 0, RowSection::Command)],
+        )
+        .with_prefix(">")
+        .built_in()
+        .exclusive();
+        let builtin_calls = Arc::clone(&builtin.calls);
+
+        let custom = MockProvider::new(
+            "user.cmd",
+            200,
+            vec![make_row("cmd.custom", "Custom", 0, RowSection::Command)],
+        )
+        .with_prefix(">")
+        .exclusive();
+        let custom_calls = Arc::clone(&custom.calls);
+
+        registry.register_default(Arc::new(builtin));
+        registry.register(Arc::new(custom));
+
+        assert!(registry.diagnostics().conflicts.is_empty());
+        let ctx = SearchContext::new(&snapshot, "root", "> ls", true, true, true);
+        let rows = registry.search(&ctx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].item_id, "cmd.custom");
+        assert_eq!(custom_calls.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(builtin_calls.load(AtomicOrdering::Relaxed), 0);
     }
 }
