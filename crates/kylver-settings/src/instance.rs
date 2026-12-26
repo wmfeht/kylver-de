@@ -129,7 +129,7 @@ impl WireResponse {
 
 fn recovery_message(detail: &str) -> String {
     format!(
-        "{detail}. Restore it with `kylverctl window unstash` or close the unresponsive Settings instance and try again."
+        "{detail}. Find the Settings window ID in `kylverctl window list` and restore it with `kylverctl window unstash <id>`, or close the unresponsive Settings instance and try again."
     )
 }
 
@@ -263,7 +263,7 @@ fn parse_wire_response(line: &str) -> FocusAttempt {
                 .unwrap_or_else(|| {
                     "Kylver Settings could not activate the existing window".to_owned()
                 });
-            FocusAttempt::Failed(recovery_message(&reason))
+            FocusAttempt::Failed(reason)
         }
         Err(err) => FocusAttempt::Failed(recovery_message(&format!(
             "Received invalid activation response from running Kylver Settings instance: {err}"
@@ -455,10 +455,10 @@ fn process_focus_request(
     match reply_rx.recv_timeout(activation_timeout) {
         Ok(Ok(())) => WireResponse::ok(),
         Ok(Err(message)) => WireResponse::err(message),
-        Err(mpsc::RecvTimeoutError::Timeout) => WireResponse::err(format!(
+        Err(mpsc::RecvTimeoutError::Timeout) => WireResponse::err(recovery_message(&format!(
             "Kylver Settings event loop did not acknowledge activation within {}ms (it may be frozen or stashed)",
             activation_timeout.as_millis()
-        )),
+        ))),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             WireResponse::err("Kylver Settings stopped before acknowledging activation")
         }
@@ -563,7 +563,10 @@ mod tests {
         match outcome {
             FocusAttempt::Failed(msg) => {
                 assert!(msg.contains("session is locked"), "unexpected msg: {msg}");
-                assert!(msg.contains("unstash"), "missing recovery hint: {msg}");
+                assert!(
+                    !msg.contains("unstash"),
+                    "actionable server error must not append generic recovery hint: {msg}"
+                );
             }
             other => panic!("expected Failed, got {other:?}"),
         }
@@ -585,7 +588,10 @@ mod tests {
             FocusAttempt::Failed(msg) => {
                 assert!(msg.contains("did not acknowledge"), "unexpected msg: {msg}");
                 assert!(msg.contains("frozen"), "unexpected msg: {msg}");
-                assert!(msg.contains("unstash"), "missing recovery hint: {msg}");
+                assert!(
+                    msg.contains("kylverctl window unstash <id>"),
+                    "missing recovery hint: {msg}"
+                );
             }
             other => panic!("expected Failed, got {other:?}"),
         }
@@ -609,7 +615,10 @@ mod tests {
             FocusAttempt::Failed(msg) => {
                 assert!(msg.contains("did not respond"), "unexpected msg: {msg}");
                 assert!(msg.contains("frozen"), "unexpected msg: {msg}");
-                assert!(msg.contains("unstash"), "missing recovery hint: {msg}");
+                assert!(
+                    msg.contains("kylverctl window unstash <id>"),
+                    "missing recovery hint: {msg}"
+                );
             }
             other => panic!("expected Failed, got {other:?}"),
         }
@@ -622,6 +631,8 @@ mod tests {
         let listener = UnixListener::bind(&sock).expect("bind closing mock");
         let closer = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
             drop(stream);
         });
 

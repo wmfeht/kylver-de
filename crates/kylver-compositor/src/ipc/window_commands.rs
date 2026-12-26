@@ -8,6 +8,9 @@ use kylver_protocol::ipc::ControlResponse;
 use crate::state::KylverState;
 
 pub(super) fn focus(state: &mut KylverState, id: u64) -> ControlResponse {
+    if state.core.is_locked() {
+        return ControlResponse::err("session is locked");
+    }
     let win_id = WindowId(id);
     if state.core.is_window_stashed(win_id) {
         return ControlResponse::err(format!(
@@ -59,6 +62,9 @@ pub(super) fn stash(state: &mut KylverState, id: Option<u64>) -> ControlResponse
 }
 
 pub(super) fn unstash(state: &mut KylverState, id: Option<u64>) -> ControlResponse {
+    if state.core.is_locked() {
+        return ControlResponse::err("session is locked");
+    }
     let target = match id {
         Some(raw_id) => {
             let win_id = WindowId(raw_id);
@@ -82,6 +88,9 @@ pub(super) fn unstash(state: &mut KylverState, id: Option<u64>) -> ControlRespon
         id: target,
         target_workspace,
     });
+    if state.core.is_window_stashed(target) {
+        return ControlResponse::err(format!("window {} remained stashed", target.0));
+    }
     ControlResponse::ok(format!(
         "Unstashed window {} to workspace {target_workspace}",
         target.0

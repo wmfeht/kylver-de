@@ -6,6 +6,7 @@ use kylver_core::Size;
 use smithay::reexports::wayland_server::Display;
 
 use super::*;
+use crate::ipc::window_commands;
 use crate::state::{SETTINGS_APP_ID, SettingsLaunchOutcome};
 
 fn spawn_mock_settings_ack_server(
@@ -149,6 +150,18 @@ fn open_settings_reports_failure_when_locked_and_only_stashed_match_exists() {
         }
         other => panic!("expected Failed while locked, got {other:?}"),
     }
+    assert!(matches!(
+        window_commands::unstash(&mut state, Some(stashed_win.0)),
+        ControlResponse::Err { ref message } if message == "session is locked"
+    ));
+    assert!(matches!(
+        window_commands::focus(&mut state, stashed_win.0),
+        ControlResponse::Err { ref message } if message == "session is locked"
+    ));
+    assert!(matches!(
+        handle_request(&mut state, ControlRequest::UnstashWindow { id: Some(stashed_win.0) }),
+        DispatchOutcome::Immediate(ControlResponse::Err { ref message }) if message == "session is locked"
+    ));
     assert!(state.core.is_window_stashed(stashed_win));
     assert!(state.spawned_commands.is_empty());
 }

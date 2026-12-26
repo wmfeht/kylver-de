@@ -22,7 +22,7 @@ enum SettingsFocusAttempt {
 
 fn recovery_message(detail: &str) -> String {
     format!(
-        "{detail}. Restore it with `kylverctl window unstash` or close the unresponsive Settings instance and try again."
+        "{detail}. Find the Settings window ID in `kylverctl window list` and restore it with `kylverctl window unstash <id>`, or close the unresponsive Settings instance and try again."
     )
 }
 
@@ -161,7 +161,7 @@ fn parse_focus_reply(line: &str) -> SettingsFocusAttempt {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Kylver Settings could not activate the existing window");
-    SettingsFocusAttempt::Failed(recovery_message(reason))
+    SettingsFocusAttempt::Failed(reason.to_owned())
 }
 
 impl<T: HostTransport> HostRuntime<T> {

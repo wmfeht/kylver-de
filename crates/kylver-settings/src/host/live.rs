@@ -32,6 +32,7 @@ pub(super) mod config_guard;
 pub(super) mod decorations;
 pub(super) mod displays;
 pub(super) mod extensions;
+pub(super) mod focus;
 pub(super) mod hdr;
 pub(super) mod input;
 pub(super) mod keybinds;

@@ -224,7 +224,8 @@ fn check_blocked_requests(state: &mut KylverState, win_id: WindowId) {
                 SessionLockPhase::LockedCrashed
             );
         }
-        let mut blocked_requests = desktop_requests(win_id);
+        let mut blocked_requests = desktop_requests();
+        blocked_requests.extend(window_requests(win_id));
         blocked_requests.extend(input_requests());
         blocked_requests.push(ControlRequest::Quit);
         for req in blocked_requests {
@@ -254,7 +255,17 @@ fn unlock(state: &mut KylverState) {
     assert_eq!(restored_snap.windows.len(), 1);
 }
 
-fn desktop_requests(win_id: WindowId) -> Vec<ControlRequest> {
+fn window_requests(win_id: WindowId) -> Vec<ControlRequest> {
+    vec![
+        ControlRequest::WindowList,
+        ControlRequest::WindowFocus { id: win_id.0 },
+        ControlRequest::WindowClose { id: Some(win_id.0) },
+        ControlRequest::WindowToggleFloat { id: Some(win_id.0) },
+        ControlRequest::UnstashWindow { id: Some(win_id.0) },
+    ]
+}
+
+fn desktop_requests() -> Vec<ControlRequest> {
     vec![
         ControlRequest::SwitchWorkspace {
             id: 2,
@@ -276,10 +287,6 @@ fn desktop_requests(win_id: WindowId) -> Vec<ControlRequest> {
         ControlRequest::Overview {
             action: OverviewAction::Toggle,
         },
-        ControlRequest::WindowList,
-        ControlRequest::WindowFocus { id: win_id.0 },
-        ControlRequest::WindowClose { id: Some(win_id.0) },
-        ControlRequest::WindowToggleFloat { id: Some(win_id.0) },
         ControlRequest::Theme {
             command: ThemeCommand::Get,
         },

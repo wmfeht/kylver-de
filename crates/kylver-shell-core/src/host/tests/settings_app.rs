@@ -69,7 +69,10 @@ fn open_settings_surfaces_activation_failure_without_spawning_duplicate() {
         serde_json::from_str(server.join().expect("server").trim()).expect("json");
     assert_eq!(received["page"], serde_json::json!("notifications"));
     let body = wait_for_settings_error_toast(&host, "session is locked");
-    assert!(body.contains("unstash"), "missing recovery hint: {body}");
+    assert!(
+        !body.contains("unstash"),
+        "actionable server error must not append generic recovery hint: {body}"
+    );
     assert!(!marker.exists(), "must not spawn duplicate on ok:false");
     host.hub.stop();
 }
@@ -93,7 +96,10 @@ fn open_settings_surfaces_timeout_on_frozen_instance_without_spawning_duplicate(
 
     let body = wait_for_settings_error_toast(&host, "did not respond");
     assert!(body.contains("frozen"), "unexpected body: {body}");
-    assert!(body.contains("unstash"), "missing recovery hint: {body}");
+    assert!(
+        body.contains("kylverctl window unstash <id>"),
+        "missing recovery hint: {body}"
+    );
     assert!(
         !marker.exists(),
         "must not spawn duplicate on frozen timeout"

@@ -405,6 +405,17 @@ impl LoopData {
     pub(super) fn handle_focus_request(&mut self, pending: PendingFocusRequest) {
         let target = pending.target();
         let mut focus_result = Ok(());
+        let _ = self.runtime.update_state(|state, _| {
+            if let Some(target) = target.as_ref() {
+                state.apply_page_target(target);
+            }
+            focus_result = state.host.focus_settings_window();
+            true
+        });
+        if let Err(ref err) = focus_result {
+            tracing::warn!(error = %err, "failed to activate kylver-settings window");
+        }
+        pending.acknowledge(focus_result);
         let _ = self.runtime.update_state(|state, tx| {
             state.refresh_from_host();
             if let Some(target) = target.as_ref() {
@@ -415,15 +426,10 @@ impl LoopData {
                 state.pending_font_sync = false;
                 state.sync_font_families(tx);
             }
-            focus_result = state.host.focus_settings_window();
             true
         });
-        if let Err(ref err) = focus_result {
-            tracing::warn!(error = %err, "failed to activate kylver-settings window");
-        }
         self.poll_and_render();
         self.sync_hardware_poll_timer();
-        pending.acknowledge(focus_result);
     }
 
     pub(super) fn handle_config_change(&mut self, change: ConfigChange) {
