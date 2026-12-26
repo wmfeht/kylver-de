@@ -11,23 +11,15 @@ impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn handle_action(&mut self, action: ShellAction) {
         use ShellAction::*;
         match action {
-            SwitchWorkspace(id) => self.wayland.switch_workspace(id),
-            SwitchWorkspaceOnOutput {
-                output_name,
-                workspace_id,
-            } => self
-                .wayland
-                .switch_workspace_on_output(&output_name, workspace_id),
-            CycleLayout => self.wayland.cycle_layout(),
-            CycleLayoutOnOutput(output_name) => self.wayland.cycle_layout_on_output(&output_name),
-            SetLayout(layout_id) => self.wayland.set_layout(&layout_id),
-            SetLayoutOnOutput {
-                output_name,
-                layout_id,
-            } => self.wayland.set_layout_on_output(&output_name, &layout_id),
-            FocusWindow(id) => self.wayland.focus_window(id),
-            CloseWindow(id) => self.wayland.close_window(id),
-            ToggleFloat(id) => self.wayland.toggle_float(id),
+            nav @ (SwitchWorkspace(_)
+            | SwitchWorkspaceOnOutput { .. }
+            | CycleLayout
+            | CycleLayoutOnOutput(_)
+            | SetLayout(_)
+            | SetLayoutOnOutput { .. }) => self.workspace_layout_action(nav),
+            window @ (FocusWindow(_) | RetryResumeWindow(_) | CloseWindow(_) | ToggleFloat(_)) => {
+                self.window_action(window)
+            }
             ReloadTheme => {
                 let _ = self.hub.reload_theme();
                 self.wayland.reload_theme();
@@ -84,6 +76,40 @@ impl<T: HostTransport> HostRuntime<T> {
             | SetOutputHdrEnabled { .. }
             | ConfirmOutputHdr { .. }
             | SetHdrAbCompare { .. }) => self.hdr_action(hdr),
+        }
+    }
+
+    fn workspace_layout_action(&mut self, action: ShellAction) {
+        match action {
+            ShellAction::SwitchWorkspace(id) => self.wayland.switch_workspace(id),
+            ShellAction::SwitchWorkspaceOnOutput {
+                output_name,
+                workspace_id,
+            } => self
+                .wayland
+                .switch_workspace_on_output(&output_name, workspace_id),
+            ShellAction::CycleLayout => self.wayland.cycle_layout(),
+            ShellAction::CycleLayoutOnOutput(output_name) => {
+                self.wayland.cycle_layout_on_output(&output_name)
+            }
+            ShellAction::SetLayout(layout_id) => self.wayland.set_layout(&layout_id),
+            ShellAction::SetLayoutOnOutput {
+                output_name,
+                layout_id,
+            } => self.wayland.set_layout_on_output(&output_name, &layout_id),
+            _ => unreachable!("only workspace/layout actions are routed here"),
+        }
+    }
+
+    fn window_action(&mut self, action: ShellAction) {
+        match action {
+            ShellAction::FocusWindow(id) => self.wayland.focus_window(id),
+            ShellAction::RetryResumeWindow(id) => {
+                let _ = self.wayland.retry_resume_window(id);
+            }
+            ShellAction::CloseWindow(id) => self.wayland.close_window(id),
+            ShellAction::ToggleFloat(id) => self.wayland.toggle_float(id),
+            _ => unreachable!("only window actions are routed here"),
         }
     }
 

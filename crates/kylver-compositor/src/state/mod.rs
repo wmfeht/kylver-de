@@ -146,6 +146,7 @@ pub(crate) use scene::logical_bounds;
 mod shell_panels;
 mod snapshots;
 mod stash;
+mod stash_resume;
 mod surface_geometry;
 mod surface_outputs;
 mod theme;
@@ -479,6 +480,7 @@ pub struct KylverState {
     /// Hybrid Window Stash suspension manager (`WaylandSuspended` + `systemd --user`
     /// `FreezeUnit`/`ThawUnit`).
     pub stash: StashSuspendManager,
+    pub(crate) pending_stash_resumes: HashMap<WindowId, bool>,
     /// Cached synced Start Menu app catalog metadata & fallback `exec_argv` keyed by `desktop_id`.
     app_catalog_cache: HashMap<String, CachedGhostAppMeta>,
     /// Short-lived workspace affinities for recently launched overview ghost apps (`15 s` TTL).

@@ -60,6 +60,25 @@ pub use store::{
 };
 pub use windows::match_notification_window_id;
 
+pub const STASH_RESUME_RETRY_ACTION_PREFIX: &str = "stash-resume-retry:";
+pub const STASH_RESUME_SYNC_TAG_PREFIX: &str = "stash-resume:";
+
+#[must_use]
+pub fn stash_resume_retry_action_key(window_id: u64) -> String {
+    format!("{STASH_RESUME_RETRY_ACTION_PREFIX}{window_id}")
+}
+
+#[must_use]
+pub fn parse_stash_resume_retry_action_key(key: Option<&str>) -> Option<u64> {
+    let raw = key?.strip_prefix(STASH_RESUME_RETRY_ACTION_PREFIX)?;
+    raw.parse::<u64>().ok().filter(|&id| id > 0)
+}
+
+#[must_use]
+pub fn stash_resume_sync_tag(window_id: u64) -> String {
+    format!("{STASH_RESUME_SYNC_TAG_PREFIX}{window_id}")
+}
+
 type Subscriber = Arc<dyn Fn(&NotificationSnapshot) + Send + Sync>;
 
 struct NotificationServiceInner {

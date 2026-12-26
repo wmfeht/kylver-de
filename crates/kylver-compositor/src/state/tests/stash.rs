@@ -2,7 +2,8 @@
 
 use super::*;
 use kylver_protocol::{
-    ipc::ActivitySnapshot, wayland::client::kylver_shell_manager_v1::KylverShellManagerV1,
+    ipc::ActivitySnapshot,
+    wayland::client::kylver_shell_manager_v1::{Event as ManagerEvent, KylverShellManagerV1},
 };
 use std::{os::fd::BorrowedFd, sync::Mutex};
 use wayland_client::protocol::{
@@ -16,7 +17,7 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
 };
 
-delegate_noop!(DesktopProtoClient: ignore KylverShellManagerV1);
+desktop_event!(KylverShellManagerV1, () => shell_manager_event);
 delegate_noop!(DesktopProtoClient: ignore WlDataDeviceManager);
 delegate_noop!(DesktopProtoClient: ignore WlDataSource);
 delegate_noop!(DesktopProtoClient: ignore WlDataOffer);
@@ -38,6 +39,18 @@ desktop_event!(ZwpPrimarySelectionDeviceV1, () => ignore_offer;
 
 impl DesktopProtoClient {
     fn ignore_offer<P: Proxy>(&mut self, _: &P, _: P::Event, (): &()) {}
+
+    fn shell_manager_event(&mut self, _: &KylverShellManagerV1, event: ManagerEvent, (): &()) {
+        if let ManagerEvent::ShellCommand {
+            seq,
+            target,
+            action,
+            args_json,
+        } = event
+        {
+            self.shell_commands.push((seq, target, action, args_json));
+        }
+    }
 }
 
 #[test]
@@ -171,19 +184,21 @@ fn overview_close_save_changes_modal_rescue_unstashes_parent_and_focuses_dialog_
 }
 
 #[derive(Default)]
-struct FreezerLog {
+pub(super) struct FreezerLog {
     frozen: Vec<String>,
     thawed: Vec<String>,
+    thaw_attempts: Vec<String>,
+    pub(super) fail_next_thaws: usize,
 }
 
 #[derive(Clone)]
-struct RecordingFreezer {
+pub(super) struct RecordingFreezer {
     unit: &'static str,
-    log: Arc<Mutex<FreezerLog>>,
+    pub(super) log: Arc<Mutex<FreezerLog>>,
 }
 
 impl RecordingFreezer {
-    fn install(state: &mut KylverState, unit: &'static str) -> Self {
+    pub(super) fn install(state: &mut KylverState, unit: &'static str) -> Self {
         let freezer = Self {
             unit,
             log: Arc::default(),
@@ -213,16 +228,22 @@ impl crate::stash::UnitFreezer for RecordingFreezer {
     }
 
     fn thaw_unit(&mut self, unit: &str) -> Result<(), String> {
-        self.log.lock().expect("log").thawed.push(unit.to_owned());
+        let mut guard = self.log.lock().expect("log");
+        guard.thaw_attempts.push(unit.to_owned());
+        if guard.fail_next_thaws > 0 {
+            guard.fail_next_thaws -= 1;
+            return Err("D-Bus ThawUnit failed".to_owned());
+        }
+        guard.thawed.push(unit.to_owned());
         Ok(())
     }
 }
 
-fn after_grace() -> Instant {
+pub(super) fn after_grace() -> Instant {
     Instant::now() + Duration::from_secs(2)
 }
 
-fn assert_suspend(state: &KylverState, id: WindowId, expected: StashSuspendState) {
+pub(super) fn assert_suspend(state: &KylverState, id: WindowId, expected: StashSuspendState) {
     assert_eq!(
         state
             .core
@@ -233,21 +254,21 @@ fn assert_suspend(state: &KylverState, id: WindowId, expected: StashSuspendState
     );
 }
 
-struct ShellSession {
-    client: DesktopClient,
-    manager: KylverShellManagerV1,
+pub(super) struct ShellSession {
+    pub(super) client: DesktopClient,
+    pub(super) manager: KylverShellManagerV1,
 }
 
 impl ShellSession {
-    fn connect(display: &mut Display<KylverState>, state: &mut KylverState) -> Self {
+    pub(super) fn connect(display: &mut Display<KylverState>, state: &mut KylverState) -> Self {
         let mut client = DesktopClient::connect(display, state, ClientState::trusted_shell());
-        assert_eq!(client.events.globals["kylver_shell_manager_v1"].1, 19);
-        let manager = client.bind(6);
+        assert_eq!(client.events.globals["kylver_shell_manager_v1"].1, 20);
+        let manager = client.bind(20);
         client.pump(display, state);
         Self { client, manager }
     }
 
-    fn sync(
+    pub(super) fn sync(
         &mut self,
         display: &mut Display<KylverState>,
         state: &mut KylverState,
@@ -366,8 +387,10 @@ fn assert_backpressure_thaw(
     state.on_frozen_client_flush_would_block(client_id);
     state.on_frozen_client_flush_would_block(client_id);
     assert_suspend(state, w1, StashSuspendState::ProcessFrozen);
+    let rev_before = state.state_revision;
     state.on_frozen_client_flush_would_block(client_id);
     assert_suspend(state, w1, StashSuspendState::WaylandSuspended);
+    assert!(state.state_revision > rev_before);
 }
 
 #[test]
@@ -410,4 +433,141 @@ fn stash_per_client_flush_backpressure_and_exact_selection_owner_tracking_and_ta
     assert_suspend(&state, w1, StashSuspendState::ProcessFrozen);
     assert_backpressure_thaw(&mut display, &mut state, &client_id, w1);
     freezer.assert_thaws(1);
+}
+
+pub(super) fn assert_retry_cleared(
+    shell: &ShellSession,
+    id: WindowId,
+    state: &KylverState,
+    app: &DesktopClient,
+) {
+    let suspended_code = u32::from(xdg_toplevel::State::Suspended);
+    assert!(!app.events.last_states.contains(&suspended_code));
+    assert!(state.stash.frozen_units().is_empty());
+    assert_eq!(
+        shell.client.events.shell_commands,
+        vec![(
+            0,
+            "notifications".to_owned(),
+            "stash-resume-cleared".to_owned(),
+            serde_json::json!([id.0.to_string()]).to_string()
+        )]
+    );
+}
+
+#[test]
+fn stash_resume_failure_keeps_process_frozen_notifies_retry_and_recovers() {
+    let (mut display, mut state) = test_state("kylver-stash-retry-test", Size::new(1600, 900));
+    let freezer = RecordingFreezer::install(&mut state, "app-editor-retry.scope");
+    let mut shell = ShellSession::connect(&mut display, &mut state);
+    let mut app = DesktopClient::connect(&mut display, &mut state, ClientState::default());
+    let win = app.shell(6, 6).window();
+    win.top.set_app_id("org.example.editor".to_owned());
+    let w1 = app.map(&mut display, &mut state, &win);
+    let suspended_code = u32::from(xdg_toplevel::State::Suspended);
+
+    shell.sync(&mut display, &mut state, ActivitySnapshot::default());
+    state.dispatch(Action::StashFocused);
+    assert!(state.tick_stash_suspend(after_grace()));
+
+    shell.client.events.shell_commands.clear();
+    freezer.log.lock().expect("log").fail_next_thaws = 1;
+    state.dispatch(Action::UnstashWindow {
+        id: w1,
+        target_workspace: 1,
+    });
+    app.pump(&mut display, &mut state);
+    shell.client.pump(&mut display, &mut state);
+
+    assert!(!state.core.is_window_stashed(w1));
+    assert_eq!(state.core.focused_window(), Some(w1));
+    assert_suspend(&state, w1, StashSuspendState::ProcessFrozen);
+    assert!(state.core.window(w1).expect("w1").configured_suspended);
+    assert!(app.events.last_states.contains(&suspended_code));
+    assert!(!state.should_ping_window(w1));
+    assert_eq!(state.stash.frozen_units().len(), 1);
+    assert_eq!(
+        shell.client.events.shell_commands,
+        vec![(
+            0,
+            "notifications".to_owned(),
+            "stash-resume-failed".to_owned(),
+            serde_json::json!([
+                w1.0.to_string(),
+                "org.example.editor",
+                "D-Bus ThawUnit failed"
+            ])
+            .to_string()
+        )]
+    );
+
+    shell.client.events.shell_commands.clear();
+    let (lo, hi) = kylver_protocol::wayland::pack_u64(w1.0);
+    shell.manager.retry_resume_window(lo, hi);
+    shell.client.pump(&mut display, &mut state);
+    app.pump(&mut display, &mut state);
+
+    assert_suspend(&state, w1, StashSuspendState::Active);
+    assert!(!state.core.window(w1).expect("w1").configured_suspended);
+    assert!(state.should_ping_window(w1));
+    assert_retry_cleared(&shell, w1, &state, &app);
+    freezer.assert_thaws(1);
+}
+
+#[test]
+fn close_from_stash_retains_failed_thaw_defers_close_and_recovers_on_retry() {
+    let (mut display, mut state) =
+        test_state("kylver-stash-close-retry-test", Size::new(1600, 900));
+    let freezer = RecordingFreezer::install(&mut state, "app-notes-close.scope");
+    let mut shell = ShellSession::connect(&mut display, &mut state);
+    let mut app = DesktopClient::connect(&mut display, &mut state, ClientState::default());
+    let win = app.shell(6, 6).window();
+    win.top.set_app_id("notes".to_owned());
+    let w1 = app.map(&mut display, &mut state, &win);
+    let suspended_code = u32::from(xdg_toplevel::State::Suspended);
+
+    shell.sync(&mut display, &mut state, ActivitySnapshot::default());
+    state.dispatch(Action::StashFocused);
+    assert!(state.tick_stash_suspend(after_grace()));
+    assert_suspend(&state, w1, StashSuspendState::ProcessFrozen);
+
+    shell.client.events.shell_commands.clear();
+    freezer.log.lock().expect("log").fail_next_thaws = 1;
+    assert!(state.close_window(w1));
+    app.pump(&mut display, &mut state);
+    shell.client.pump(&mut display, &mut state);
+
+    assert_eq!(app.events.close_count, 0);
+    assert!(app.events.last_states.contains(&suspended_code));
+    assert_suspend(&state, w1, StashSuspendState::ProcessFrozen);
+    assert!(state.stash.frozen_units().contains("app-notes-close.scope"));
+    assert_eq!(
+        shell.client.events.shell_commands,
+        vec![(
+            0,
+            "notifications".to_owned(),
+            "stash-resume-failed".to_owned(),
+            serde_json::json!([w1.0.to_string(), "notes", "D-Bus ThawUnit failed"]).to_string()
+        )]
+    );
+
+    shell.client.events.shell_commands.clear();
+    let (lo, hi) = kylver_protocol::wayland::pack_u64(w1.0);
+    shell.manager.retry_resume_window(lo, hi);
+    shell.client.pump(&mut display, &mut state);
+    app.pump(&mut display, &mut state);
+
+    assert_eq!(app.events.close_count, 1);
+    assert!(!app.events.last_states.contains(&suspended_code));
+    assert_suspend(&state, w1, StashSuspendState::WaylandSuspended);
+    assert!(state.stash.frozen_units().is_empty());
+    assert_eq!(
+        shell.client.events.shell_commands,
+        vec![(
+            0,
+            "notifications".to_owned(),
+            "stash-resume-cleared".to_owned(),
+            serde_json::json!([w1.0.to_string()]).to_string()
+        )]
+    );
 }

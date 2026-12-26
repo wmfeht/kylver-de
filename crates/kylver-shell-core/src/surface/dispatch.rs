@@ -33,6 +33,8 @@ pub enum ShellAction {
     },
     /// Focus a compositor top-level window by 64-bit identifier.
     FocusWindow(u64),
+    /// Retry thawing a window whose stash resume failed.
+    RetryResumeWindow(u64),
     /// Request closure of a compositor top-level window by 64-bit identifier.
     CloseWindow(u64),
     /// Toggle floating mode on a compositor top-level window by 64-bit identifier.

@@ -190,16 +190,10 @@ impl KylverState {
             return false;
         }
         self.record_overview_close_request(id, Instant::now());
-        self.wake_stashed_toplevel_before_close(id);
-        let Some(window) = self.windows.get(&id) else {
-            return false;
-        };
-        match window {
-            ManagedWindow::Wayland(toplevel) => toplevel.send_close(),
-            ManagedWindow::X11(x11) => {
-                let _ = x11.close();
-            }
+        if !self.wake_stashed_toplevel_before_close(id) {
+            return true;
         }
+        self.send_window_close_now(id);
         true
     }
 }

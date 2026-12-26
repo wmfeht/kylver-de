@@ -168,37 +168,14 @@ fn assert_unbound_power_requests(state: &WaylandShellState) {
 
 #[test]
 fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
-    for (
-        advertised_version,
-        expected_bound,
-        expected_quit_session,
-        expected_night_light,
-        expected_v4,
-        expected_v5,
-        expected_v6,
-        expected_v7,
-    ) in [
-        (1_u32, 1_u32, false, false, false, false, false, false),
-        (2, 2, true, false, false, false, false, false),
-        (3, 3, true, true, false, false, false, false),
-        (4, 4, true, true, true, false, false, false),
-        (5, 5, true, true, true, true, false, false),
-        (6, 6, true, true, true, true, true, false),
-        (7, 7, true, true, true, true, true, true),
-        (8, 8, true, true, true, true, true, true),
-        (9, 9, true, true, true, true, true, true),
-        (10, 10, true, true, true, true, true, true),
-        (11, 11, true, true, true, true, true, true),
-        (12, 12, true, true, true, true, true, true),
-        (13, 13, true, true, true, true, true, true),
-        (14, 14, true, true, true, true, true, true),
-        (15, 15, true, true, true, true, true, true),
-        (16, 16, true, true, true, true, true, true),
-        (17, 17, true, true, true, true, true, true),
-        (18, 18, true, true, true, true, true, true),
-        (19, 19, true, true, true, true, true, true),
-        (20, 19, true, true, true, true, true, true),
-    ] {
+    for advertised_version in 1_u32..=21 {
+        let expected_bound = advertised_version.min(20);
+        let expected_quit_session = advertised_version >= 2;
+        let expected_night_light = advertised_version >= 3;
+        let expected_v4 = advertised_version >= 4;
+        let expected_v5 = advertised_version >= 5;
+        let expected_v6 = advertised_version >= 6;
+        let expected_v7 = advertised_version >= 7;
         let mut h = DispatchHarness::new();
         h.global(1, "kylver_shell_manager_v1", advertised_version);
         let state = &h.state;
@@ -238,6 +215,18 @@ fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
 }
 
 fn assert_hdr_support(state: &WaylandShellState, advertised_version: u32, expected_v7: bool) {
+    assert_eq!(
+        state.launch_desktop_app_result(7, true, ""),
+        advertised_version >= 19,
+        "advertised version {advertised_version} should return launch_desktop_app_result={}",
+        advertised_version >= 19
+    );
+    assert_eq!(
+        state.retry_resume_window(42),
+        advertised_version >= 20,
+        "advertised version {advertised_version} should return retry_resume_window={}",
+        advertised_version >= 20
+    );
     assert_eq!(
         state.set_window_hdr(42, "{}"),
         expected_v7,

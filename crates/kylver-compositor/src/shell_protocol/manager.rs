@@ -141,115 +141,6 @@ fn toggle_float(state: &mut KylverState, id: WindowId) {
     }
 }
 
-fn handle_command(
-    state: &mut KylverState,
-    client: &Client,
-    request: kylver_shell_manager_v1::Request,
-) {
-    use kylver_shell_manager_v1::Request::*;
-    match request {
-        SwitchWorkspace { workspace_id } => {
-            state.dispatch(Action::SwitchWorkspace(workspace_id.max(1)))
-        }
-        SwitchWorkspaceOnOutput {
-            output_name,
-            workspace_id,
-        } => {
-            if let Some(out) = state
-                .outputs
-                .output_by_name(&output_name)
-                .filter(|o| o.is_independent())
-            {
-                let id = out.id;
-                state.dispatch(Action::SwitchWorkspaceOnOutput {
-                    output: id,
-                    workspace: workspace_id.max(1),
-                });
-            }
-        }
-        CycleLayout => state.dispatch(Action::CycleWorkspaceLayout),
-        CycleLayoutOnOutput { output_name } => {
-            if let Some(out) = state
-                .outputs
-                .output_by_name(&output_name)
-                .filter(|o| o.is_independent())
-            {
-                let id = out.id;
-                state.dispatch(Action::CycleWorkspaceLayoutOnOutput { output: id });
-            }
-        }
-        SetLayout { layout_id } => set_layout(state, &layout_id),
-        SetLayoutOnOutput {
-            output_name,
-            layout_id,
-        } => {
-            if let Some(out) = state
-                .outputs
-                .output_by_name(&output_name)
-                .filter(|o| o.is_independent())
-            {
-                let id = out.id;
-                if let Err(err) = state.set_layout_on_output(id, &layout_id) {
-                    warn!(output = %output_name, layout_id = %layout_id, error = %err, "shell requested unknown layout");
-                }
-            }
-        }
-        FocusWindow {
-            window_id_lo,
-            window_id_hi,
-        } => {
-            let _ = state.focus_window(WindowId(unpack_u64(window_id_lo, window_id_hi)));
-        }
-        CloseWindow {
-            window_id_lo,
-            window_id_hi,
-        } => {
-            let _ = state.close_window(WindowId(unpack_u64(window_id_lo, window_id_hi)));
-        }
-        ToggleFloat {
-            window_id_lo,
-            window_id_hi,
-        } => toggle_float(state, WindowId(unpack_u64(window_id_lo, window_id_hi))),
-        ReloadTheme => {
-            let _ = state.reload_theme();
-        }
-        ShellReply {
-            seq,
-            ok,
-            json_payload,
-        } => state.shell.record_shell_reply(seq, ok != 0, json_payload),
-        ShellReplyFd {
-            seq,
-            ok,
-            memfd,
-            byte_size,
-        } => {
-            let payload = payloads::read_reply(seq, memfd, byte_size);
-            payloads::shell_reply(&mut state.shell, seq, ok, payload);
-        }
-        CaptureRequest { action, args_json } => {
-            state.execute_capture_wire_request(&action, &args_json);
-        }
-        QuitSession => session::quit(state, client),
-        SetNightLight {
-            enabled,
-            temperature_k,
-            mode,
-        } => session::night_light(state, client, (enabled, temperature_k), &mode),
-        SetDpms { mode, output_name } => session::dpms(state, client, mode, &output_name),
-        RequestLock => session::lock(state, client),
-        SwitchKeyboardLayout { delta } => session::cycle_layout(state, client, delta),
-        SetKeyboardLayoutIndex { index } => session::set_layout_index(state, client, index),
-        SyncAppCatalogFd { memfd, byte_size } => {
-            payloads::sync_catalog(state, client, memfd, byte_size)
-        }
-        SyncActivitySnapshot { json_payload } => {
-            payloads::sync_activity(state, client, &json_payload)
-        }
-        other => handle_hdr_or_launch_command(state, client, other),
-    }
-}
-
 fn handle_hdr_or_launch_command(
     state: &mut KylverState,
     client: &Client,
@@ -314,6 +205,164 @@ fn handle_hdr_or_launch_command(
                 error_message: &error_message,
             },
         ),
+        _ => {}
+    }
+}
+
+fn handle_command(
+    state: &mut KylverState,
+    client: &Client,
+    request: kylver_shell_manager_v1::Request,
+) {
+    use kylver_shell_manager_v1::Request::*;
+    match request {
+        SwitchWorkspace { .. }
+        | SwitchWorkspaceOnOutput { .. }
+        | CycleLayout
+        | CycleLayoutOnOutput { .. }
+        | SetLayout { .. }
+        | SetLayoutOnOutput { .. } => handle_workspace_layout_command(state, request),
+        FocusWindow { .. } | RetryResumeWindow { .. } | CloseWindow { .. } | ToggleFloat { .. } => {
+            handle_window_command(state, request)
+        }
+        ReloadTheme => {
+            let _ = state.reload_theme();
+        }
+        ShellReply {
+            seq,
+            ok,
+            json_payload,
+        } => state.shell.record_shell_reply(seq, ok != 0, json_payload),
+        ShellReplyFd {
+            seq,
+            ok,
+            memfd,
+            byte_size,
+        } => {
+            let payload = payloads::read_reply(seq, memfd, byte_size);
+            payloads::shell_reply(&mut state.shell, seq, ok, payload);
+        }
+        CaptureRequest { action, args_json } => {
+            state.execute_capture_wire_request(&action, &args_json);
+        }
+        QuitSession
+        | SetNightLight { .. }
+        | SetDpms { .. }
+        | RequestLock
+        | SwitchKeyboardLayout { .. }
+        | SetKeyboardLayoutIndex { .. } => handle_session_command(state, client, request),
+        SyncAppCatalogFd { memfd, byte_size } => {
+            payloads::sync_catalog(state, client, memfd, byte_size)
+        }
+        SyncActivitySnapshot { json_payload } => {
+            payloads::sync_activity(state, client, &json_payload)
+        }
+        other => handle_hdr_or_launch_command(state, client, other),
+    }
+}
+
+fn handle_window_command(state: &mut KylverState, request: kylver_shell_manager_v1::Request) {
+    use kylver_shell_manager_v1::Request::*;
+    match request {
+        FocusWindow {
+            window_id_lo,
+            window_id_hi,
+        } => {
+            let _ = state.focus_window(WindowId(unpack_u64(window_id_lo, window_id_hi)));
+        }
+        RetryResumeWindow {
+            window_id_lo,
+            window_id_hi,
+        } => {
+            let _ = state.retry_stash_resume(WindowId(unpack_u64(window_id_lo, window_id_hi)));
+        }
+        CloseWindow {
+            window_id_lo,
+            window_id_hi,
+        } => {
+            let _ = state.close_window(WindowId(unpack_u64(window_id_lo, window_id_hi)));
+        }
+        ToggleFloat {
+            window_id_lo,
+            window_id_hi,
+        } => toggle_float(state, WindowId(unpack_u64(window_id_lo, window_id_hi))),
+        _ => {}
+    }
+}
+
+fn handle_session_command(
+    state: &mut KylverState,
+    client: &Client,
+    request: kylver_shell_manager_v1::Request,
+) {
+    use kylver_shell_manager_v1::Request::*;
+    match request {
+        QuitSession => session::quit(state, client),
+        SetNightLight {
+            enabled,
+            temperature_k,
+            mode,
+        } => session::night_light(state, client, (enabled, temperature_k), &mode),
+        SetDpms { mode, output_name } => session::dpms(state, client, mode, &output_name),
+        RequestLock => session::lock(state, client),
+        SwitchKeyboardLayout { delta } => session::cycle_layout(state, client, delta),
+        SetKeyboardLayoutIndex { index } => session::set_layout_index(state, client, index),
+        _ => {}
+    }
+}
+
+fn handle_workspace_layout_command(
+    state: &mut KylverState,
+    request: kylver_shell_manager_v1::Request,
+) {
+    use kylver_shell_manager_v1::Request::*;
+    match request {
+        SwitchWorkspace { workspace_id } => {
+            state.dispatch(Action::SwitchWorkspace(workspace_id.max(1)))
+        }
+        SwitchWorkspaceOnOutput {
+            output_name,
+            workspace_id,
+        } => {
+            if let Some(out) = state
+                .outputs
+                .output_by_name(&output_name)
+                .filter(|o| o.is_independent())
+            {
+                let id = out.id;
+                state.dispatch(Action::SwitchWorkspaceOnOutput {
+                    output: id,
+                    workspace: workspace_id.max(1),
+                });
+            }
+        }
+        CycleLayout => state.dispatch(Action::CycleWorkspaceLayout),
+        CycleLayoutOnOutput { output_name } => {
+            if let Some(out) = state
+                .outputs
+                .output_by_name(&output_name)
+                .filter(|o| o.is_independent())
+            {
+                let id = out.id;
+                state.dispatch(Action::CycleWorkspaceLayoutOnOutput { output: id });
+            }
+        }
+        SetLayout { layout_id } => set_layout(state, &layout_id),
+        SetLayoutOnOutput {
+            output_name,
+            layout_id,
+        } => {
+            if let Some(out) = state
+                .outputs
+                .output_by_name(&output_name)
+                .filter(|o| o.is_independent())
+            {
+                let id = out.id;
+                if let Err(err) = state.set_layout_on_output(id, &layout_id) {
+                    warn!(output = %output_name, layout_id = %layout_id, error = %err, "shell requested unknown layout");
+                }
+            }
+        }
         _ => {}
     }
 }

@@ -264,6 +264,7 @@ impl HarnessActionLoop {
             | SetLayout(_)
             | SetLayoutOnOutput { .. }
             | FocusWindow(_)
+            | RetryResumeWindow(_)
             | CloseWindow(_)
             | ToggleFloat(_)
             | SwitchKeyboardLayout(_)
@@ -356,6 +357,7 @@ fn action_to_json(action: &ShellAction) -> Value {
         | SetLayout(_)
         | SetLayoutOnOutput { .. }
         | FocusWindow(_)
+        | RetryResumeWindow(_)
         | CloseWindow(_)
         | ToggleFloat(_) => workspace_action_json(action),
         ReloadTheme => json!({ "kind": "ReloadTheme" }),
@@ -432,6 +434,7 @@ fn workspace_action_json(action: &ShellAction) -> Value {
             layout_id,
         } => json!({ "kind": "SetLayoutOnOutput", "output": output_name, "id": layout_id }),
         FocusWindow(id) => json!({ "kind": "FocusWindow", "id": id }),
+        RetryResumeWindow(id) => json!({ "kind": "RetryResumeWindow", "id": id }),
         CloseWindow(id) => json!({ "kind": "CloseWindow", "id": id }),
         ToggleFloat(id) => json!({ "kind": "ToggleFloat", "id": id }),
         _ => unreachable!("only workspace actions are routed here"),

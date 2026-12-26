@@ -646,6 +646,24 @@ impl NotificationStore {
         dismissed
     }
 
+    pub fn dismiss_by_sync_tag(&mut self, tag: &str) -> Vec<u32> {
+        let needle = tag.trim();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut dismissed = Vec::new();
+        self.active.retain(|entry| {
+            if entry.toast.record.overlay.sync_tag.as_deref() == Some(needle) {
+                dismissed.push(entry.toast.record.id);
+                false
+            } else {
+                true
+            }
+        });
+        self.clear_pause_if_empty();
+        dismissed
+    }
+
     /// Dismisses all active toasts and returns their IDs.
     pub fn dismiss_all(&mut self) -> Vec<u32> {
         let ids = self.active.drain(..).map(|e| e.toast.record.id).collect();

@@ -32,22 +32,11 @@ pub(super) fn apply(comp: &mut CompositorSnapshot, action: ShellAction, hub: &Se
             output_name,
             layout_id,
         } => set_layout(comp, Some(&output_name), layout_id),
+        ShellAction::RetryResumeWindow(_) => {}
         ShellAction::FocusWindow(id) => {
-            let Some(target_ws) = comp
-                .windows
-                .iter()
-                .find(|win| win.id == id)
-                .map(|w| w.workspace_id)
-            else {
+            if !focus_window(comp, id) {
                 return;
-            };
-            if let Some(out) = focused_output_mut(comp, None) {
-                out.active_workspace = target_ws;
-                for ws in &mut out.workspaces {
-                    ws.active = ws.id == target_ws;
-                }
             }
-            set_focus(comp, Some(id));
         }
         ShellAction::CloseWindow(id) => close_window(comp, id),
         ShellAction::ToggleFloat(id) => {
@@ -76,6 +65,25 @@ pub(super) fn apply(comp: &mut CompositorSnapshot, action: ShellAction, hub: &Se
         _ => return,
     }
     hub.update_compositor_snapshot(comp.clone());
+}
+
+fn focus_window(comp: &mut CompositorSnapshot, id: u64) -> bool {
+    let Some(target_ws) = comp
+        .windows
+        .iter()
+        .find(|win| win.id == id)
+        .map(|w| w.workspace_id)
+    else {
+        return false;
+    };
+    if let Some(out) = focused_output_mut(comp, None) {
+        out.active_workspace = target_ws;
+        for ws in &mut out.workspaces {
+            ws.active = ws.id == target_ws;
+        }
+    }
+    set_focus(comp, Some(id));
+    true
 }
 
 fn focused_output_ref<'a>(

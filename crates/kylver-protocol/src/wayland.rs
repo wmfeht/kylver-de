@@ -137,7 +137,7 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_manager_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 19);
+        assert_eq!(iface.version, 20);
         for (opcode, name, since) in [
             (12, "quit_session", 2),
             (13, "set_night_light", 3),
@@ -159,6 +159,7 @@ mod tests {
             (29, "cycle_layout_on_output", 9),
             (30, "set_layout_on_output", 9),
             (31, "launch_desktop_app_result", 19),
+            (32, "retry_resume_window", 20),
         ] {
             assert_eq!(iface.requests[opcode].name, name);
             assert_eq!(iface.requests[opcode].since, since);
@@ -589,6 +590,41 @@ mod tests {
                 let _ = (memfd, byte_size);
             }
             ManagerRequest::SyncActivitySnapshot { json_payload: _ } => {}
+            ManagerRequest::SetWindowHdr { .. }
+            | ManagerRequest::SaveWindowHdr { .. }
+            | ManagerRequest::ResetWindowHdr { .. }
+            | ManagerRequest::SetOutputHdr { .. }
+            | ManagerRequest::SetOutputHdrFd { .. }
+            | ManagerRequest::SetOutputHdrEnabled { .. }
+            | ManagerRequest::ConfirmOutputHdr { .. }
+            | ManagerRequest::SetHdrAbCompare { .. }
+            | ManagerRequest::LaunchDesktopAppResult { .. } => assert_server_hdr_requests(req),
+            ManagerRequest::SwitchWorkspaceOnOutput {
+                output_name,
+                workspace_id,
+            } => {
+                let _ = (output_name, workspace_id);
+            }
+            ManagerRequest::CycleLayoutOnOutput { output_name: _ } => {}
+            ManagerRequest::SetLayoutOnOutput {
+                output_name,
+                layout_id,
+            } => {
+                let _ = (output_name, layout_id);
+            }
+            ManagerRequest::RetryResumeWindow {
+                window_id_lo,
+                window_id_hi,
+            } => {
+                let _ = unpack_u64(window_id_lo, window_id_hi);
+            }
+        };
+    }
+
+    #[cfg(feature = "server")]
+    fn assert_server_hdr_requests(req: super::server::kylver_shell_manager_v1::Request) {
+        use super::server::kylver_shell_manager_v1::Request as ManagerRequest;
+        match req {
             ManagerRequest::SetWindowHdr {
                 window_id_lo,
                 window_id_hi,
@@ -648,19 +684,6 @@ mod tests {
             }
             ManagerRequest::ConfirmOutputHdr { output_name, keep } => {
                 let _ = (output_name, keep);
-            }
-            ManagerRequest::SwitchWorkspaceOnOutput {
-                output_name,
-                workspace_id,
-            } => {
-                let _ = (output_name, workspace_id);
-            }
-            ManagerRequest::CycleLayoutOnOutput { output_name: _ } => {}
-            ManagerRequest::SetLayoutOnOutput {
-                output_name,
-                layout_id,
-            } => {
-                let _ = (output_name, layout_id);
             }
             ManagerRequest::SetHdrAbCompare {
                 window_id_lo,

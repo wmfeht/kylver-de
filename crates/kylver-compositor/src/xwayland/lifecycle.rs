@@ -152,7 +152,8 @@ impl KylverState {
     }
 
     fn unregister_x11_window(&mut self, id: WindowId, prune_touch: bool) {
-        self.stash.resume_window(id);
+        let _ = self.clear_stash_resume_failure(id);
+        let _ = self.stash.resume_window(id);
         self.recent_overview_close_requests.remove(&id);
         self.modal_windows.remove(&id);
         self.foreign_toplevels

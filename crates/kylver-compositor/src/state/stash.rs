@@ -8,33 +8,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_core::{Action, StashSuspendState, WindowId};
+use kylver_core::{StashSuspendState, WindowId};
 use smithay::reexports::{
     wayland_protocols::xdg::shell::server::xdg_toplevel,
     wayland_server::{Display, Resource, backend::ClientId, protocol::wl_surface::WlSurface},
 };
 
 use crate::{
-    stash::{StashEvalDecision, StashWindowContext, open_pidfd},
+    stash::{StashEvalDecision, StashWindowContext, ThawOutcome, open_pidfd},
     syncobj::surface_has_unsignaled_acquire_point,
     xwayland::ManagedWindow,
 };
 
 use super::KylverState;
-
-fn unset_wayland_suspended_if_set(window: Option<&ManagedWindow>) {
-    let Some(ManagedWindow::Wayland(toplevel)) = window else {
-        return;
-    };
-    let was_suspended = toplevel.with_pending_state(|pending| {
-        let had = pending.states.contains(xdg_toplevel::State::Suspended);
-        pending.states.unset(xdg_toplevel::State::Suspended);
-        had
-    });
-    if was_suspended {
-        toplevel.send_configure();
-    }
-}
+use super::stash_resume::unset_wayland_suspended_if_set;
 
 impl KylverState {
     /// Returns `true` if `xdg_wm_base::ping` hung-client checks should be sent for `id`.
@@ -127,11 +114,22 @@ impl KylverState {
             .into_iter()
             .filter(|&win_id| self.wayland_window_client_id(win_id).as_ref() == Some(client_id))
             .collect();
-        let transitions = self
+        let outcomes = self
             .stash
             .on_client_flush_backpressure(client_id.clone(), &windows_for_client);
-        for (win_id, state) in transitions {
-            self.mirror_window_suspend_state(win_id, state);
+        let any_changed = !outcomes.is_empty();
+        for (win_id, outcome) in outcomes {
+            match outcome {
+                ThawOutcome::Thawed => self.finish_background_thawed_window(win_id),
+                ThawOutcome::Failed { error, .. } => {
+                    self.record_stash_resume_failure(win_id, &error, None);
+                    self.mirror_window_suspend_state(win_id, StashSuspendState::ProcessFrozen);
+                }
+                ThawOutcome::NotFrozen => {}
+            }
+        }
+        if any_changed {
+            self.push_shell_state_snapshot();
         }
     }
 
@@ -147,10 +145,24 @@ impl KylverState {
                     && self.wayland_window_client_id(win_id).as_ref() == Some(client_id)
             })
             .collect();
+        let mut any_changed = false;
+        let mut any_failed = false;
         for win_id in matching_ids {
-            if self.stash.thaw_window(win_id) {
-                self.mirror_window_suspend_state(win_id, StashSuspendState::WaylandSuspended);
+            match self.thaw_window_respecting_stash(win_id) {
+                ThawOutcome::Thawed => {
+                    self.finish_background_thawed_window(win_id);
+                    any_changed = true;
+                }
+                ThawOutcome::NotFrozen => {}
+                ThawOutcome::Failed { error, .. } => {
+                    self.record_stash_resume_failure(win_id, &error, None);
+                    self.mirror_window_suspend_state(win_id, StashSuspendState::ProcessFrozen);
+                    any_failed = true;
+                }
             }
+        }
+        if any_changed || any_failed {
+            self.push_shell_state_snapshot();
         }
     }
 
@@ -315,7 +327,10 @@ impl KylverState {
     }
 
     /// Builds the full safety evaluation context for a managed or core-only stashed window `id`.
-    fn build_stash_window_context(&mut self, id: WindowId) -> Option<StashWindowContext> {
+    pub(super) fn build_stash_window_context(
+        &mut self,
+        id: WindowId,
+    ) -> Option<StashWindowContext> {
         let app_id = self.core.window(id)?.app_id.clone();
         match self.windows.get(&id) {
             Some(ManagedWindow::Wayland(tl)) => {
@@ -329,18 +344,7 @@ impl KylverState {
         }
     }
 
-    pub(super) fn mirror_window_suspend_state(&mut self, id: WindowId, state: StashSuspendState) {
-        let _ = kylver_core::reduce_with_layout(
-            &mut self.core,
-            Action::WindowSuspendStateChanged { id, state },
-            None,
-        );
-        self.sync_overview_a11y();
-        self.needs_redraw = true;
-        self.decorations_dirty = true;
-    }
-
-    fn apply_stash_eval_decision(&mut self, id: WindowId, decision: StashEvalDecision) {
+    pub(super) fn apply_stash_eval_decision(&mut self, id: WindowId, decision: StashEvalDecision) {
         match self.windows.get(&id) {
             Some(ManagedWindow::Wayland(toplevel)) => {
                 let needs_configure = toplevel.with_pending_state(|pending| {
@@ -380,7 +384,19 @@ impl KylverState {
             return;
         };
         let decision = self.stash.evaluate_window(&ctx, now);
+        let thaw_error = decision.thaw_error.clone();
+        let recovered = decision.state != StashSuspendState::ProcessFrozen
+            && self.pending_stash_resumes.contains_key(&id);
         self.apply_stash_eval_decision(id, decision);
+        if let Some(error) = thaw_error {
+            self.record_stash_resume_failure(id, &error, None);
+            self.push_shell_state_snapshot();
+        } else if recovered {
+            if self.clear_stash_resume_failure(id) {
+                self.send_deferred_close(id);
+            }
+            self.push_shell_state_snapshot();
+        }
     }
 
     /// Re-evaluates all currently stashed windows (called when `ActivitySnapshot`, idle
@@ -435,26 +451,5 @@ impl KylverState {
         }
         self.push_shell_state_snapshot();
         true
-    }
-
-    /// Synchronously thaws any frozen systemd unit and clears `xdg_toplevel::State::Suspended`
-    /// before closing a stashed Wayland toplevel so the client wakes promptly to process
-    /// `xdg_toplevel::close` (e.g. `"Save changes?"` dialogs).
-    pub(super) fn wake_stashed_toplevel_before_close(&mut self, id: WindowId) {
-        if !self.core.is_window_stashed(id) {
-            return;
-        }
-        if self.stash.thaw_window(id) {
-            self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
-        }
-        match self.windows.get(&id) {
-            Some(ManagedWindow::Wayland(_)) => {
-                unset_wayland_suspended_if_set(self.windows.get(&id));
-            }
-            Some(ManagedWindow::X11(x11)) if x11.is_minimized() => {
-                let _ = x11.set_suspended(false);
-            }
-            Some(ManagedWindow::X11(_)) | None => {}
-        }
     }
 }

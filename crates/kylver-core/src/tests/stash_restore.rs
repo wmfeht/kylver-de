@@ -427,3 +427,65 @@ fn stash_here_target_matches_across_hud_toggle_and_enter_after_origin_removed() 
             .contains(&doc)
     );
 }
+
+#[test]
+fn failed_unstash_keeps_configured_suspended_true_across_focus_and_workspace_switch() {
+    let (mut state, [w1, w2, _]) = desktop(Size::new(1280, 720));
+    let _ = reduce(&mut state, Action::StashWindow(w1));
+    let _ = reduce(
+        &mut state,
+        Action::WindowSuspendStateChanged {
+            id: w1,
+            state: StashSuspendState::ProcessFrozen,
+        },
+    );
+    let _ = reduce(
+        &mut state,
+        Action::UnstashWindow {
+            id: w1,
+            target_workspace: 1,
+        },
+    );
+    let _ = reduce(
+        &mut state,
+        Action::WindowSuspendStateChanged {
+            id: w1,
+            state: StashSuspendState::ProcessFrozen,
+        },
+    );
+    assert!(state.window(w1).expect("w1").configured_suspended);
+
+    let focus_fx = reduce(&mut state, Action::FocusWindow { id: w2 });
+    assert!(state.window(w1).expect("w1").configured_suspended);
+    assert!(focus_fx.iter().any(|fx| matches!(
+        fx,
+        Effect::ConfigureWindow {
+            id,
+            activated: false,
+            suspended: true,
+            ..
+        } if *id == w1
+    )));
+
+    let ws_fx = reduce(&mut state, Action::SwitchWorkspace(2));
+    assert!(state.window(w1).expect("w1").configured_suspended);
+    assert!(!ws_fx.iter().any(|fx| matches!(
+        fx,
+        Effect::ConfigureWindow {
+            id,
+            suspended: false,
+            ..
+        } if *id == w1
+    )));
+
+    let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+    assert!(state.window(w1).expect("w1").configured_suspended);
+    let _ = reduce(
+        &mut state,
+        Action::WindowSuspendStateChanged {
+            id: w1,
+            state: StashSuspendState::Active,
+        },
+    );
+    assert!(!state.window(w1).expect("w1").configured_suspended);
+}

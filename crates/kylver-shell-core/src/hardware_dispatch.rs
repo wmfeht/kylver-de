@@ -7,12 +7,15 @@
 //! session power keys) directly into in-process [`ServiceHub`] mutations and [`ShellAction`]s
 //! without spawning external shell scripts or helper binaries.
 
+mod notifications;
+
 use kylver_services::{
-    IncomingNotification, MediaSnapshot, MprisPlayer, NotificationUrgency, PlaybackStatus,
-    ServiceHub, SessionPowerAction,
+    MediaSnapshot, MprisPlayer, PlaybackStatus, ServiceHub, SessionPowerAction,
     pipewire::{clamp_volume, volume_to_percent},
 };
 use serde_json::{Value, json};
+
+use self::notifications::dispatch_notifications;
 
 use crate::surface::{ShellAction, ShellDispatcher};
 
@@ -57,7 +60,7 @@ pub fn resolve_max_volume(hub: &ServiceHub) -> f64 {
 /// - `"audio"`: `"volume-step"`, `"toggle-mute"`, `"toggle-mic-mute"`
 /// - `"media"`: `"play-pause"`, `"play"`, `"pause"`, `"stop"`, `"next"`, `"previous"` (alias `"prev"`)
 /// - `"brightness"`: `"display-step"`, `"kbd-step"`
-/// - `"notifications"`: `"toggle-dnd"`, `"dismiss-latest"`, `"dismiss-all"`, `"notify"`
+/// - `"notifications"`: `"toggle-dnd"`, `"dismiss-latest"`, `"dismiss-all"`, `"notify"`, `"stash-resume-failed"`, `"stash-resume-cleared"`
 /// - `"session"`: `"lock"`, `"logout"`, `"suspend"`, `"reboot"`, `"shutdown"` (alias `"poweroff"`)
 ///
 /// # Errors
@@ -369,62 +372,6 @@ fn dispatch_brightness(hub: &ServiceHub, action: &str, args: &[String]) -> Resul
     }
 }
 
-fn dispatch_notifications(
-    hub: &ServiceHub,
-    action: &str,
-    args: &[String],
-) -> Result<Value, String> {
-    match action {
-        "toggle-dnd" | "toggle_dnd" => {
-            let dnd = hub.notifications().toggle_dnd();
-            hub.sync_service_snapshots();
-            Ok(json!({ "dnd": dnd }))
-        }
-        "dismiss-latest" | "dismiss_latest" => {
-            let dismissed_id = hub.notifications().dismiss_newest();
-            hub.sync_service_snapshots();
-            Ok(json!({
-                "dismissed": dismissed_id.is_some(),
-                "id": dismissed_id,
-            }))
-        }
-        "dismiss-all" | "dismiss_all" => {
-            let ids = hub.notifications().dismiss_all();
-            hub.sync_service_snapshots();
-            Ok(json!({
-                "dismissed_count": ids.len(),
-                "ids": ids,
-            }))
-        }
-        "notify" => dispatch_notification_error(hub, args),
-        other => Err(format!(
-            "unsupported notifications hardware action `{other}`"
-        )),
-    }
-}
-
-fn dispatch_notification_error(hub: &ServiceHub, args: &[String]) -> Result<Value, String> {
-    let summary = args
-        .first()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "notifications.notify requires a non-empty summary".to_owned())?;
-    let body = args.get(1).map(|s| s.trim()).unwrap_or_default();
-    let stored = hub.notifications().ingest(IncomingNotification {
-        app_name: "Kylver".to_owned(),
-        app_icon: "dialog-error-symbolic".to_owned(),
-        summary: summary.to_owned(),
-        body: body.to_owned(),
-        urgency: NotificationUrgency::Critical,
-        expire_timeout: 8000,
-        transient: true,
-        category: Some("system.error".to_owned()),
-        ..IncomingNotification::default()
-    });
-    hub.sync_service_snapshots();
-    Ok(json!({ "id": stored.id }))
-}
-
 fn dispatch_session(
     dispatcher: &ShellDispatcher,
     action: &str,
@@ -491,7 +438,9 @@ mod tests {
     use std::fs;
     use std::sync::mpsc;
 
-    use kylver_services::{AudioDevice, IncomingNotification, PipeWireSnapshot, ServiceSlice};
+    use kylver_services::{
+        AudioDevice, IncomingNotification, NotificationUrgency, PipeWireSnapshot, ServiceSlice,
+    };
     use tempfile::TempDir;
 
     use super::*;

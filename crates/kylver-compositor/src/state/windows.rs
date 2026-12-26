@@ -234,9 +234,26 @@ impl KylverState {
         let Some(unit) = self.resolve_wayland_window_systemd_unit(id) else {
             return;
         };
-        let downgraded = self.stash.thaw_unit_if_frozen(&unit);
-        for win_id in downgraded {
-            self.mirror_window_suspend_state(win_id, StashSuspendState::WaylandSuspended);
+        let result = self.stash.thaw_unit_if_frozen(&unit);
+        if let crate::stash::ThawOutcome::Failed { error, .. } = result.outcome {
+            let affected: Vec<WindowId> = self
+                .stash
+                .frozen_window_ids()
+                .into_iter()
+                .filter(|&win_id| self.stash.window_unit(win_id) == Some(unit.as_str()))
+                .collect();
+            for win_id in affected {
+                self.record_stash_resume_failure(win_id, &error, None);
+                self.mirror_window_suspend_state(win_id, StashSuspendState::ProcessFrozen);
+            }
+            self.push_shell_state_snapshot();
+            return;
+        }
+        if !result.downgraded.is_empty() {
+            for win_id in result.downgraded {
+                self.finish_background_thawed_window(win_id);
+            }
+            self.push_shell_state_snapshot();
         }
     }
 
@@ -543,6 +560,7 @@ impl KylverState {
             self.deactivate_pointer_constraint();
         }
         self.dismiss_popups_for_window(id);
+        let _ = self.clear_stash_resume_failure(id);
         let _ = self.stash.resume_window(id);
         self.recent_overview_close_requests.remove(&id);
         self.cleanup_unmanaged_window_pidfd(id);

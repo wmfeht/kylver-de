@@ -131,6 +131,7 @@ pub(super) trait HostTransport {
         self.set_layout(layout_id);
     }
     fn focus_window(&self, window_id: u64);
+    fn retry_resume_window(&self, window_id: u64) -> bool;
     fn close_window(&self, window_id: u64);
     fn toggle_float(&self, window_id: u64);
     fn reload_theme(&self);
@@ -236,6 +237,10 @@ impl HostTransport for WaylandShellState {
 
     fn focus_window(&self, window_id: u64) {
         WaylandShellState::focus_window(self, window_id);
+    }
+
+    fn retry_resume_window(&self, window_id: u64) -> bool {
+        WaylandShellState::retry_resume_window(self, window_id)
     }
 
     fn close_window(&self, window_id: u64) {
