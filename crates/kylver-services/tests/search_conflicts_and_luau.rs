@@ -998,9 +998,12 @@ fn bundled_luau_menu_provider_resolves_power_scope_to_session() {
 
     let rows = snap.search_with_registry(&registry, "power", "reboot", &cfg);
     assert!(
-        rows.iter()
-            .any(|r| r.provider_id == "kylver.menu" && r.label.to_lowercase().contains("reboot")),
-        "expected power scope to resolve to session menu items: {rows:?}"
+        rows.iter().any(|r| {
+            r.provider_id == "kylver.menu"
+                && r.label.to_lowercase().contains("reboot")
+                && r.section == RowSection::Main
+        }),
+        "expected power scope to resolve direct session menu items into Main: {rows:?}"
     );
 }
 

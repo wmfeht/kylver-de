@@ -202,10 +202,11 @@ local function query(req: SearchQueryRequest): SearchResponse
 		end
 	end
 
+	local effective_scope = if req.scope == "power" then "session" else req.scope
 	local rows: { SearchResultRow } = {}
 	for _, c in matched do
 		if not (c.item.id == "settings" and has_settings_child and c.tier_base > TIER_NAME) then
-			local section: SearchRowSection = if c.item.parent == req.scope then "main" else "drilldown"
+			local section: SearchRowSection = if c.item.parent == effective_scope then "main" else "drilldown"
 			table.insert(rows, {
 				id = c.item.id,
 				kind = c.item.kind,

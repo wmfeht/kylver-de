@@ -361,3 +361,95 @@ fn zero_max_recent_config_propagates_to_luau_and_suppresses_recent_rows() {
     assert_eq!(rows_disabled.len(), 1);
     assert_eq!(rows_disabled[0].label, "0");
 }
+
+#[test]
+fn disabled_builtin_default_prefix_routes_return_empty_rows() {
+    let registry = ProviderRegistry::default_built_in();
+    let mut snap = fixture_snapshot();
+    snap.apps.push(DesktopApp {
+        id: "apps.docs".to_owned(),
+        desktop_id: "docs".to_owned(),
+        name: "Docs 2+2".to_owned(),
+        generic_name: String::new(),
+        comment: "Docs and math".to_owned(),
+        exec: "docs".to_owned(),
+        raw_exec: "docs".to_owned(),
+        icon_name: "docs".to_owned(),
+        icon_path: None,
+        keywords: Vec::new(),
+        categories: Vec::new(),
+        terminal: false,
+        startup_wm_class: None,
+        badge: kylver_services::AppBadge::None,
+        desktop_file: PathBuf::from("/usr/share/applications/docs.desktop"),
+    });
+    snap.menu_tree = build_kylver_menu_tree(&snap.apps, kylver_services::bundled_preset_names());
+
+    let cases = [
+        ("> foot", SearchFeatures::new(true, true, false)),
+        ("@Docs", SearchFeatures::new(false, true, true)),
+        ("= 2+2", SearchFeatures::new(true, false, true)),
+    ];
+    for (query, disabled_features) in cases {
+        let enabled_rows = registry.search(&SearchContext::new(
+            &snap,
+            "root",
+            query,
+            SearchFeatures::new(true, true, true),
+        ));
+        assert!(
+            !enabled_rows.is_empty(),
+            "expected built-in rows when `{query}` feature is enabled"
+        );
+
+        let disabled_rows =
+            registry.search(&SearchContext::new(&snap, "root", query, disabled_features));
+        assert!(
+            disabled_rows.is_empty(),
+            "expected empty rows when `{query}` feature is disabled, got {disabled_rows:?}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_conflict_reports_disabled_when_builtin_feature_flag_is_off() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    for id in ["user.dyn-calc-a", "user.dyn-calc-b"] {
+        let dir = tmp.path().join(id);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            format!("id = \"{id}\"\nname = \"{id}\"\ngeneral_search = true\nscopes = [\"*\"]\n"),
+        )
+        .expect("manifest");
+        std::fs::write(
+            dir.join("init.luau"),
+            "return {\n  matches = function(req)\n    if req.query == '2+2' then return 'named:calculator.implicit' end\n    return nil\n  end,\n  query = function()\n    error('conflicting dynamic claimant must not execute')\n  end\n}\n",
+        )
+        .expect("script");
+    }
+
+    let registry = build_provider_registry_from_dirs(
+        &[(tmp.path().to_path_buf(), ManifestSource::User)],
+        BTreeSet::new(),
+    );
+    let snap = fixture_snapshot();
+    let (rows, diag) = registry.search_with_diagnostics(&SearchContext::new(
+        &snap,
+        "root",
+        "2+2",
+        SearchFeatures::new(true, false, true),
+    ));
+    assert!(rows.is_empty(), "expected empty rows, got {rows:?}");
+    assert!(
+        diag.errors.is_empty(),
+        "unexpected errors: {:?}",
+        diag.errors
+    );
+    assert_eq!(diag.conflicts.len(), 1);
+    assert_eq!(diag.conflicts[0].predicate, "named:calculator.implicit");
+    assert_eq!(
+        diag.conflicts[0].fallback,
+        kylver_services::ConflictFallback::Disabled
+    );
+}

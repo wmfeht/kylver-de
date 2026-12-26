@@ -414,18 +414,7 @@ impl ProviderRegistry {
             PredicateRoute::Disabled => Vec::new(),
             PredicateRoute::LiteralSearch => self.run_literal_built_in_search(ctx, diag),
             PredicateRoute::BuiltInFallback(def) => {
-                if !self.provider_can_run(def, ctx) {
-                    if self
-                        .diagnostics
-                        .conflicts
-                        .iter()
-                        .any(|c| c.predicate == pred.canonical)
-                    {
-                        return Vec::new();
-                    }
-                    return self.run_literal_built_in_search(ctx, diag);
-                }
-                if !def.handles_query(ctx) {
+                if !self.provider_can_run(def, ctx) || !def.handles_query(ctx) {
                     return Vec::new();
                 }
                 exec_provider_ranked(def, ctx, Some(pred), diag)
@@ -548,12 +537,12 @@ impl ProviderRegistry {
         let first_pred = &exclusive[0].predicate;
         let same_pred = exclusive.iter().all(|c| &c.predicate == first_pred);
         if same_pred && let Some(def) = self.default_predicates.get(first_pred) {
-            let fallback = if self.effective_disabled_ids.contains(def.id()) {
-                ConflictFallback::Disabled
-            } else {
+            let fallback = if self.provider_can_run(def, ctx) {
                 ConflictFallback::BuiltIn {
                     provider_id: def.id().to_owned(),
                 }
+            } else {
+                ConflictFallback::Disabled
             };
             diag.upsert_conflict(ProviderConflictDiagnostic::new(first_pred, ids, fallback));
             return self.run_default_fallback(first_pred, ctx, diag);
