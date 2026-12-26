@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::time::Instant;
+
 use kylver_core::{Action, StashSuspendState, WindowId};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 
@@ -55,10 +57,15 @@ impl KylverState {
         close_after_thaw
     }
 
+    pub(super) fn send_deferred_close(&mut self, id: WindowId) {
+        self.wake_toplevel_for_close(id);
+        self.record_overview_close_request(id, Instant::now());
+        self.send_window_close_now(id);
+    }
+
     pub(super) fn finish_background_thawed_window(&mut self, id: WindowId) {
         if self.finish_thawed_window(id) {
-            self.wake_toplevel_for_close(id);
-            self.send_window_close_now(id);
+            self.send_deferred_close(id);
         }
     }
 
@@ -168,19 +175,19 @@ impl KylverState {
             ThawOutcome::Thawed | ThawOutcome::NotFrozen => {
                 let close_after_thaw = self.clear_stash_resume_failure(id);
                 if is_stashed {
-                    if outcome.was_thawed() {
+                    let was_process_frozen = self
+                        .core
+                        .window(id)
+                        .is_some_and(|w| w.stash_suspend_state == StashSuspendState::ProcessFrozen);
+                    if outcome.was_thawed() || was_process_frozen {
                         self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
-                    }
-                    if close_after_thaw {
-                        self.wake_toplevel_for_close(id);
-                        self.send_window_close_now(id);
                     }
                 } else {
                     unset_wayland_suspended_if_set(self.windows.get(&id));
                     self.mirror_window_suspend_state(id, StashSuspendState::Active);
-                    if close_after_thaw {
-                        self.send_window_close_now(id);
-                    }
+                }
+                if close_after_thaw {
+                    self.send_deferred_close(id);
                 }
             }
             ThawOutcome::Failed { error, .. } => {

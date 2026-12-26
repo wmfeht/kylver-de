@@ -387,8 +387,10 @@ fn assert_backpressure_thaw(
     state.on_frozen_client_flush_would_block(client_id);
     state.on_frozen_client_flush_would_block(client_id);
     assert_suspend(state, w1, StashSuspendState::ProcessFrozen);
+    let rev_before = state.state_revision;
     state.on_frozen_client_flush_would_block(client_id);
     assert_suspend(state, w1, StashSuspendState::WaylandSuspended);
+    assert!(state.state_revision > rev_before);
 }
 
 #[test]

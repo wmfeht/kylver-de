@@ -657,10 +657,11 @@ fn drop_and_exempt_eval_retry_outstanding_failed_thaw() {
         decision.state,
         decision.set_wayland_suspended,
         mgr.frozen_units().contains("app-gimp-2002.scope"),
+        decision.thaw_error.is_some(),
     );
     assert_eq!(
         exempt_result,
-        (StashSuspendState::ProcessFrozen, true, true)
+        (StashSuspendState::ProcessFrozen, true, true, true)
     );
 
     // Drop makes another thaw attempt for the outstanding retained unit and succeeds.

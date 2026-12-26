@@ -26,7 +26,7 @@ use crate::effect::Effect;
 use crate::geometry::{DecorationStyle, Rect, Size, WindowId};
 use crate::layout_contract::LayoutEvent;
 use crate::overview::OverviewItemId;
-use crate::state::{ActiveGrab, CompositorState, WindowState};
+use crate::state::{ActiveGrab, CompositorState, StashSuspendState, WindowState};
 
 use self::ctx::ReduceCtx;
 use self::workspace_move::RelocateRequest;
@@ -681,9 +681,10 @@ fn emit_configure_for_window(
         return;
     }
     let is_floating_layout = floating_keys.contains(&key);
+    let suspended = win.stash_suspend_state == StashSuspendState::ProcessFrozen;
     let next = DesiredConfigure {
         activated: should_activate,
-        suspended: false,
+        suspended,
         ..DesiredConfigure::placement(win, is_floating_layout, frame_size(win.desired_pose.rect))
     };
     let chrome = ctx.state.window_decorations.entry(id).or_default();
@@ -819,11 +820,12 @@ fn apply_window_configure(
 }
 
 fn deactivate_offscreen_window(win: &mut crate::state::WindowState, effects: &mut Vec<Effect>) {
-    if !win.activated && !win.configured_suspended {
+    let suspended = win.stash_suspend_state == StashSuspendState::ProcessFrozen;
+    if !win.activated && win.configured_suspended == suspended {
         return;
     }
     win.activated = false;
-    win.configured_suspended = false;
+    win.configured_suspended = suspended;
     effects.push(Effect::ConfigureWindow {
         id: win.id,
         size: win.configured_size,
@@ -831,6 +833,6 @@ fn deactivate_offscreen_window(win: &mut crate::state::WindowState, effects: &mu
         tiled: win.configured_tiled,
         fullscreen: win.configured_fullscreen,
         maximized: win.configured_maximized,
-        suspended: false,
+        suspended,
     });
 }

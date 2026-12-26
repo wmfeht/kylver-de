@@ -114,15 +114,21 @@ impl KylverState {
             .into_iter()
             .filter(|&win_id| self.wayland_window_client_id(win_id).as_ref() == Some(client_id))
             .collect();
-        let transitions = self
+        let outcomes = self
             .stash
             .on_client_flush_backpressure(client_id.clone(), &windows_for_client);
-        let mut any_cleared = false;
-        for (win_id, _state) in transitions {
-            any_cleared |= self.pending_stash_resumes.contains_key(&win_id);
-            self.finish_background_thawed_window(win_id);
+        let any_changed = !outcomes.is_empty();
+        for (win_id, outcome) in outcomes {
+            match outcome {
+                ThawOutcome::Thawed => self.finish_background_thawed_window(win_id),
+                ThawOutcome::Failed { error, .. } => {
+                    self.record_stash_resume_failure(win_id, &error, None);
+                    self.mirror_window_suspend_state(win_id, StashSuspendState::ProcessFrozen);
+                }
+                ThawOutcome::NotFrozen => {}
+            }
         }
-        if any_cleared {
+        if any_changed {
             self.push_shell_state_snapshot();
         }
     }
@@ -375,7 +381,19 @@ impl KylverState {
             return;
         };
         let decision = self.stash.evaluate_window(&ctx, now);
+        let thaw_error = decision.thaw_error.clone();
+        let recovered = decision.state != StashSuspendState::ProcessFrozen
+            && self.pending_stash_resumes.contains_key(&id);
         self.apply_stash_eval_decision(id, decision);
+        if let Some(error) = thaw_error {
+            self.record_stash_resume_failure(id, &error, None);
+            self.push_shell_state_snapshot();
+        } else if recovered {
+            if self.clear_stash_resume_failure(id) {
+                self.send_deferred_close(id);
+            }
+            self.push_shell_state_snapshot();
+        }
     }
 
     /// Re-evaluates all currently stashed windows (called when `ActivitySnapshot`, idle

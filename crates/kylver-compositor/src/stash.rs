@@ -105,7 +105,7 @@ pub struct UnitThawResult {
 }
 
 /// Decision emitted by [`StashSuspendManager::evaluate_window`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StashEvalDecision {
     /// Resulting effective [`StashSuspendState`] for the window.
     pub state: StashSuspendState,
@@ -113,6 +113,7 @@ pub struct StashEvalDecision {
     pub set_wayland_suspended: bool,
     /// `true` if `state` changed relative to the previously tracked state.
     pub changed: bool,
+    pub thaw_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -419,13 +420,9 @@ impl StashSuspendManager {
         let eligible_base = self.is_freeze_eligible_ignoring_transient_blocks(ctx);
         let eligible_now = eligible_base && !ctx.transient_freeze_block();
         if prev_state == Some(StashSuspendState::ProcessFrozen)
-            && self.retain_frozen_unit(ctx, prev_unit, eligible_now)
+            && let Some(decision) = self.retain_frozen_unit(ctx, prev_unit, eligible_now)
         {
-            return StashEvalDecision {
-                state: StashSuspendState::ProcessFrozen,
-                set_wayland_suspended: true,
-                changed: false,
-            };
+            return decision;
         }
 
         // Preserve any already-running grace timer while base freeze eligibility remains true so
@@ -449,6 +446,7 @@ impl StashSuspendManager {
             state: StashSuspendState::WaylandSuspended,
             set_wayland_suspended: true,
             changed: prev_state != Some(StashSuspendState::WaylandSuspended),
+            thaw_error: None,
         }
     }
 
@@ -458,8 +456,8 @@ impl StashSuspendManager {
         prev_state: Option<StashSuspendState>,
         prev_unit: Option<&str>,
     ) -> StashEvalDecision {
-        if let Some(unit) = self.failed_exempt_thaw_unit(prev_state, prev_unit) {
-            return self.retain_failed_frozen_window(ctx.id, &unit);
+        if let Some((unit, error)) = self.failed_exempt_thaw_unit(prev_state, prev_unit) {
+            return self.retain_failed_frozen_window(ctx.id, &unit, error);
         }
         self.tracked.insert(
             ctx.id,
@@ -473,6 +471,7 @@ impl StashSuspendManager {
             state: StashSuspendState::StashedExempt,
             set_wayland_suspended: false,
             changed: prev_state != Some(StashSuspendState::StashedExempt),
+            thaw_error: None,
         }
     }
 
@@ -480,17 +479,23 @@ impl StashSuspendManager {
         &mut self,
         prev_state: Option<StashSuspendState>,
         prev_unit: Option<&str>,
-    ) -> Option<String> {
+    ) -> Option<(String, String)> {
         if prev_state != Some(StashSuspendState::ProcessFrozen) {
             return None;
         }
         let unit = prev_unit?;
-        self.thaw_tracked_unit(unit)
-            .is_failed()
-            .then(|| unit.to_owned())
+        match self.thaw_tracked_unit(unit) {
+            ThawOutcome::Failed { error, .. } => Some((unit.to_owned(), error)),
+            ThawOutcome::Thawed | ThawOutcome::NotFrozen => None,
+        }
     }
 
-    fn retain_failed_frozen_window(&mut self, id: WindowId, unit: &str) -> StashEvalDecision {
+    fn retain_failed_frozen_window(
+        &mut self,
+        id: WindowId,
+        unit: &str,
+        error: String,
+    ) -> StashEvalDecision {
         self.tracked.insert(
             id,
             TrackedStashedWindow {
@@ -503,6 +508,7 @@ impl StashSuspendManager {
             state: StashSuspendState::ProcessFrozen,
             set_wayland_suspended: true,
             changed: false,
+            thaw_error: Some(error),
         }
     }
 
@@ -511,21 +517,31 @@ impl StashSuspendManager {
         ctx: &StashWindowContext,
         prev_unit: Option<&str>,
         eligible_now: bool,
-    ) -> bool {
+    ) -> Option<StashEvalDecision> {
         let still_same_frozen_unit = eligible_now
             && prev_unit.is_some_and(|u| {
                 ctx.systemd_unit.as_deref() == Some(u) && self.frozen_units.contains(u)
             });
         if still_same_frozen_unit {
-            return true;
+            return Some(StashEvalDecision {
+                state: StashSuspendState::ProcessFrozen,
+                set_wayland_suspended: true,
+                changed: false,
+                thaw_error: None,
+            });
         }
         if let Some(unit) = prev_unit
-            && self.thaw_tracked_unit(unit).is_failed()
+            && let ThawOutcome::Failed { error, .. } = self.thaw_tracked_unit(unit)
         {
             self.cancel_freeze(ctx.id);
-            return true;
+            return Some(StashEvalDecision {
+                state: StashSuspendState::ProcessFrozen,
+                set_wayland_suspended: true,
+                changed: false,
+                thaw_error: Some(error),
+            });
         }
-        false
+        None
     }
 
     /// Advances pending 250 ms grace timers at `now`, re-verifying every guard (including
@@ -729,7 +745,7 @@ impl StashSuspendManager {
         &mut self,
         client_id: ClientId,
         windows_for_client: &[WindowId],
-    ) -> Vec<(WindowId, StashSuspendState)> {
+    ) -> Vec<(WindowId, ThawOutcome)> {
         let count = self
             .client_backpressure_counts
             .entry(client_id.clone())
@@ -739,13 +755,14 @@ impl StashSuspendManager {
             return Vec::new();
         }
         self.client_backpressure_counts.remove(&client_id);
-        let mut thawed = Vec::new();
+        let mut outcomes = Vec::new();
         for &win_id in windows_for_client {
-            if self.thaw_window(win_id).was_thawed() {
-                thawed.push((win_id, StashSuspendState::WaylandSuspended));
+            let outcome = self.thaw_window(win_id);
+            if !matches!(outcome, ThawOutcome::NotFrozen) {
+                outcomes.push((win_id, outcome));
             }
         }
-        thawed
+        outcomes
     }
 
     /// Clears the accumulated flush-backpressure counter for `client_id` after a clean flush.

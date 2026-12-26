@@ -331,3 +331,139 @@ fn background_thaw_executes_deferred_close_across_all_paths() {
     assert!(fx.state.state_revision > rev);
     fx.assert_deferred_close_sent();
 }
+
+#[test]
+fn retry_and_bg_thaw_refresh_overview_close_rescue_window() {
+    let mut fx =
+        FrozenResumeFixture::deferred_close("kylver-bg-close-rescue", "app-rescue-1.scope");
+    fx.state.dispatch(Action::OpenOverview);
+    let stale = Instant::now() - OVERVIEW_CLOSE_RESCUE_WINDOW - Duration::from_secs(5);
+    fx.state.recent_overview_close_requests.insert(fx.w1, stale);
+    let client_id = fx.app.server.id();
+    for _ in 0..3 {
+        fx.state.on_frozen_client_flush_would_block(&client_id);
+    }
+    fx.pump();
+    let refreshed = fx
+        .state
+        .recent_overview_close_requests
+        .get(&fx.w1)
+        .copied()
+        .expect("refreshed rescue timestamp");
+    assert!(refreshed > stale);
+    assert_eq!(fx.app.events.close_count, 1);
+
+    let mut fx = FrozenResumeFixture::deferred_close("kylver-retry-rescue", "app-rescue-2.scope");
+    fx.state.dispatch(Action::OpenOverview);
+    let stale = Instant::now() - OVERVIEW_CLOSE_RESCUE_WINDOW - Duration::from_secs(5);
+    fx.state.recent_overview_close_requests.insert(fx.w1, stale);
+    let (lo, hi) = kylver_protocol::wayland::pack_u64(fx.w1.0);
+    fx.shell.manager.retry_resume_window(lo, hi);
+    fx.shell.client.pump(&mut fx.display, &mut fx.state);
+    fx.app.pump(&mut fx.display, &mut fx.state);
+    let refreshed = fx
+        .state
+        .recent_overview_close_requests
+        .get(&fx.w1)
+        .copied()
+        .expect("refreshed rescue timestamp");
+    assert!(refreshed > stale);
+    assert_eq!(fx.app.events.close_count, 1);
+}
+
+#[test]
+fn retry_stash_resume_clears_stale_process_frozen_when_not_frozen() {
+    let mut fx = FrozenResumeFixture::new("kylver-retry-not-frozen", "app-nf.scope", "notes");
+    assert!(fx.state.stash.thaw_window(fx.w1).was_thawed());
+    fx.state
+        .record_stash_resume_failure(fx.w1, "stale error", None);
+    fx.state
+        .mirror_window_suspend_state(fx.w1, StashSuspendState::ProcessFrozen);
+    fx.pump();
+    fx.shell.client.events.shell_commands.clear();
+
+    let outcome = fx.state.retry_stash_resume(fx.w1);
+    fx.pump();
+    assert_eq!(outcome, crate::stash::ThawOutcome::NotFrozen);
+    assert_suspend(&fx.state, fx.w1, StashSuspendState::WaylandSuspended);
+    assert!(!fx.state.pending_stash_resumes.contains_key(&fx.w1));
+    assert!(fx.state.stash.frozen_units().is_empty());
+    assert_eq!(
+        fx.shell.client.events.shell_commands,
+        vec![(
+            0,
+            "notifications".to_owned(),
+            "stash-resume-cleared".to_owned(),
+            serde_json::json!([fx.w1.0.to_string()]).to_string()
+        )]
+    );
+}
+
+#[test]
+fn retry_unstashed_deferred_close_wakes_toplevel_before_close() {
+    let mut fx =
+        FrozenResumeFixture::deferred_close("kylver-retry-unstashed-close", "app-uc.scope");
+    fx.freezer.log.lock().expect("log").fail_next_thaws = 1;
+    let w1 = fx.w1;
+    fx.state.dispatch(Action::UnstashWindow {
+        id: w1,
+        target_workspace: 1,
+    });
+    fx.state.pending_stash_resumes.insert(w1, true);
+    fx.pump();
+    assert!(!fx.state.core.is_window_stashed(w1));
+    assert!(fx.state.stash.is_window_frozen(w1));
+
+    let _ = fx.state.retry_stash_resume(w1);
+    fx.pump();
+    let suspended_code = u32::from(xdg_toplevel::State::Suspended);
+    assert_eq!(fx.app.events.close_count, 1);
+    assert!(!fx.app.events.last_states.contains(&suspended_code));
+    assert_suspend(&fx.state, w1, StashSuspendState::Active);
+}
+
+#[test]
+fn backpressure_and_exempt_eval_failures_notify_retry_and_recover() {
+    let mut fx = FrozenResumeFixture::unstashed("kylver-bp-fail", "app-bp-fail.scope");
+    let client_id = fx.app.server.id();
+    fx.freezer.log.lock().expect("log").fail_next_thaws = 1;
+    let rev_before = fx.state.state_revision;
+    for _ in 0..3 {
+        fx.state.on_frozen_client_flush_would_block(&client_id);
+    }
+    fx.pump();
+    assert!(fx.state.state_revision > rev_before);
+    fx.assert_failed_notification();
+
+    let mut fx = FrozenResumeFixture::new("kylver-eval-fail", "app-eval-fail.scope", "notes");
+    fx.shell.client.events.shell_commands.clear();
+    fx.freezer.log.lock().expect("log").fail_next_thaws = 1;
+    fx.shell.sync(
+        &mut fx.display,
+        &mut fx.state,
+        ActivitySnapshot {
+            active_media_pids: vec![std::process::id()],
+            ..ActivitySnapshot::default()
+        },
+    );
+    fx.pump();
+    assert_suspend(&fx.state, fx.w1, StashSuspendState::ProcessFrozen);
+    assert!(fx.state.pending_stash_resumes.contains_key(&fx.w1));
+    assert_eq!(
+        fx.shell.client.events.shell_commands,
+        vec![(
+            0,
+            "notifications".to_owned(),
+            "stash-resume-failed".to_owned(),
+            serde_json::json!([fx.w1.0.to_string(), "notes", "D-Bus ThawUnit failed"]).to_string()
+        )]
+    );
+
+    fx.shell.client.events.shell_commands.clear();
+    fx.state
+        .evaluate_stash_suspend_for_window(fx.w1, after_grace());
+    fx.pump();
+    assert_suspend(&fx.state, fx.w1, StashSuspendState::StashedExempt);
+    assert!(!fx.state.pending_stash_resumes.contains_key(&fx.w1));
+    assert_retry_cleared(&fx.shell, fx.w1, &fx.state, &fx.app);
+}
