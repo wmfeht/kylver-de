@@ -644,8 +644,11 @@ fn array_of_tables_header_comment(item: Option<&Item>) -> Option<String> {
     let Item::ArrayOfTables(arr) = item? else {
         return None;
     };
-    let prefix = arr.get(0)?.decor().prefix()?.as_str()?;
-    prefix.contains('#').then(|| prefix.to_owned())
+    let decor = arr.get(0)?.decor();
+    let mut comments = String::new();
+    push_raw_comment(&mut comments, decor.prefix(), false);
+    push_raw_comment(&mut comments, decor.suffix(), true);
+    (!comments.is_empty()).then_some(comments)
 }
 
 fn apply_header_comment_to_key(table: &mut Table, key: &str, prefix: &str) {

@@ -667,7 +667,7 @@ fn replace_array_of_tables_preserves_header_comment() {
 max_visible = 5
 
 # custom rules note
-[[notifications.rules]]
+[[notifications.rules]] # inline rules note
 app_name = "foo"
 mute = true
 "#,
@@ -680,7 +680,14 @@ mute = true
     cfg.save_atomic(&path).expect("save cleared rules");
 
     let written = fs::read_to_string(&path).expect("read cleared rules");
-    assert_contains_all(&written, &["max_visible = 5", "# custom rules note"]);
+    assert_contains_all(
+        &written,
+        &[
+            "max_visible = 5",
+            "# custom rules note",
+            "# inline rules note",
+        ],
+    );
     assert_omits_all(&written, &["[[notifications.rules]]", "app_name = \"foo\""]);
     let reloaded = ShellConfig::load_from_path(&path).expect("reload cleared rules");
     assert!(reloaded.notifications.rules.is_empty());
@@ -689,7 +696,7 @@ mute = true
     fs::write(
         &path,
         r#"# implicit rules note
-[[notifications.rules]]
+[[notifications.rules]] # implicit inline note
 app_name = "foo"
 mute = true
 "#,
@@ -705,7 +712,10 @@ mute = true
     cfg.save_atomic(&path).expect("save updated implicit rules");
 
     let written = fs::read_to_string(&path).expect("read updated implicit rules");
-    assert_contains_all(&written, &["# implicit rules note", "bar"]);
+    assert_contains_all(
+        &written,
+        &["# implicit rules note", "# implicit inline note", "bar"],
+    );
     assert_omits_all(&written, &["[[notifications.rules]]"]);
     let reloaded = ShellConfig::load_from_path(&path).expect("reload updated implicit rules");
     assert_eq!(reloaded.notifications.rules.len(), 2);
