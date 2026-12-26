@@ -157,7 +157,7 @@ impl StartMenuState {
         self.clear_selection_missing(Pane::Search);
         self.clear_selection_missing(Pane::Browse);
         self.clear_context_menu_raw();
-        self.last_pointer_pos = None;
+        self.guard_or_reset_pointer();
         self.release_scrollbars();
         self.browse_selected = 0;
     }
@@ -211,7 +211,7 @@ impl StartMenuState {
         self.clear_status_hint();
         self.clear_all_selection_missing();
         self.clear_context_menu_raw();
-        self.last_pointer_pos = None;
+        self.guard_or_reset_pointer();
         self.release_scrollbars();
         self.home_focus = HomeFocus::Menu;
         self.tree_selected = 0;
@@ -300,6 +300,7 @@ impl StartMenuState {
         self.select_root();
         self.home_focus = HomeFocus::Menu;
         self.tree_selected = 0;
+        self.guard_resting_pointer();
         self.active_route_key = Some(self.current_route_key());
         self.rebuild_all();
         if let Some(tx) = tx {
@@ -373,6 +374,7 @@ impl StartMenuState {
         {
             self.browse_selected = idx;
         }
+        self.guard_resting_pointer();
         if let Some(tx) = tx {
             self.scroll_pane_selection(Pane::Browse, tx);
             tx.focus(QUERY_FIELD_KEY, true);
@@ -387,6 +389,7 @@ impl StartMenuState {
         self.recent_expanded = true;
         self.rebuild_tree_rows();
         self.clamp_selections();
+        self.guard_resting_pointer();
     }
 
     pub(super) fn collapse_recent(&mut self, tx: Option<&mut Tx>) {
@@ -402,6 +405,7 @@ impl StartMenuState {
         {
             self.tree_selected = idx;
         }
+        self.guard_resting_pointer();
         self.clamp_selections();
         if let Some(tx) = tx {
             match saved_scroll_y {
@@ -469,7 +473,7 @@ impl StartMenuState {
         self.clear_selection_missing(Pane::Menu);
         self.sync_announcement_for_pane_switch(prev_pane, Pane::Menu);
         self.clear_context_menu_raw();
-        self.last_pointer_pos = None;
+        self.guard_resting_pointer();
         self.active_route_key = Some(self.current_route_key());
         self.rebuild_all();
     }

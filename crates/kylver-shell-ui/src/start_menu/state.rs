@@ -34,6 +34,7 @@ mod home;
 mod key_nav;
 mod launch_recovery;
 mod paging;
+mod pointer;
 mod routes;
 mod selection;
 mod shortcuts;
@@ -593,7 +594,7 @@ impl StartMenuState {
         }
         self.pending_reveal_pin = None;
         self.selection_missing.clear_all();
-        self.last_pointer_pos = None;
+        self.reset_pointer_tracking();
         self.rebuild_all();
     }
 
@@ -607,7 +608,7 @@ impl StartMenuState {
 
     fn reset_hidden_state(&mut self) {
         self.clear_context_menu_raw();
-        self.last_pointer_pos = None;
+        self.reset_pointer_tracking();
         self.query.clear();
         self.clear_status_hint_preserving_pending_launch();
         self.pending_reveal_pin = None;

@@ -130,7 +130,7 @@ impl StartMenuState {
         self.clear_context_menu_raw();
         self.clear_status_hint();
         self.clear_all_selection_missing();
-        self.last_pointer_pos = None;
+        self.guard_or_reset_pointer();
 
         match origin.home {
             Some(home) => self.restore_home_origin(home),

@@ -91,6 +91,11 @@ impl StartMenuState {
         true
     }
 
+    fn focus_home_by_key(&mut self, focus: HomeFocus, tx: &mut Tx) {
+        self.switch_home_focus(focus, Some(tx));
+        self.keyboard_selection = true;
+    }
+
     fn handle_context_menu_key(&mut self, tx: &mut Tx) -> bool {
         if tx.key_repeat() {
             return true;
@@ -117,9 +122,9 @@ impl StartMenuState {
                 }
             }
             Pane::Menu if !self.pinned_tiles.is_empty() => {
-                self.switch_home_focus(HomeFocus::Pinned, Some(tx));
+                self.focus_home_by_key(HomeFocus::Pinned, tx);
             }
-            Pane::Menu | Pane::Pinned => self.switch_home_focus(HomeFocus::Menu, Some(tx)),
+            Pane::Menu | Pane::Pinned => self.focus_home_by_key(HomeFocus::Menu, tx),
             Pane::Search | Pane::Browse => self.step_selection(delta, Some(tx)),
         }
     }
@@ -163,6 +168,7 @@ impl StartMenuState {
                     && selected + 1 < self.pinned_tiles.len()
                 {
                     self.pinned_selected = selected + 1;
+                    self.keyboard_selection = true;
                     self.scroll_pin_selection(tx);
                 }
                 true
@@ -187,7 +193,7 @@ impl StartMenuState {
         if can_enter {
             self.activate_tree_row(selected, Some(tx));
         } else if !self.pinned_tiles.is_empty() {
-            self.switch_home_focus(HomeFocus::Pinned, Some(tx));
+            self.focus_home_by_key(HomeFocus::Pinned, tx);
         } else {
             return false;
         }
@@ -211,9 +217,10 @@ impl StartMenuState {
             return self.navigate_back(Some(tx));
         }
         if self.pinned_selected.is_multiple_of(self.pinned_cols()) {
-            self.switch_home_focus(HomeFocus::Menu, Some(tx));
+            self.focus_home_by_key(HomeFocus::Menu, tx);
         } else {
             self.pinned_selected -= 1;
+            self.keyboard_selection = true;
             self.scroll_pin_selection(tx);
         }
         true

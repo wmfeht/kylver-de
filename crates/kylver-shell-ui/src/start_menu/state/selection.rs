@@ -243,6 +243,7 @@ impl StartMenuState {
         let prev_pane = self.active_pane();
         self.clear_selection_missing(Pane::Menu);
         self.focus_home_pane(prev_pane, Pane::Menu);
+        self.keyboard_selection = false;
         self.tree_selected = idx;
     }
 
@@ -250,16 +251,19 @@ impl StartMenuState {
         let prev_pane = self.active_pane();
         self.clear_selection_missing(Pane::Pinned);
         self.focus_home_pane(prev_pane, Pane::Pinned);
+        self.keyboard_selection = false;
         self.pinned_selected = idx;
     }
 
     pub fn select_browse_row(&mut self, idx: usize) {
         self.clear_selection_missing(Pane::Browse);
+        self.keyboard_selection = false;
         self.browse_selected = idx;
     }
 
     pub fn select_search_row(&mut self, idx: usize) {
         self.clear_selection_missing(Pane::Search);
+        self.keyboard_selection = false;
         self.search_selected = idx;
     }
 
@@ -464,20 +468,6 @@ impl StartMenuState {
         }
     }
 
-    fn pointer_moved(&mut self, pos: PointerPress) -> bool {
-        let next = (pos.x, pos.y);
-        let dead_zone = if self.keyboard_selection { 1.0 } else { 0.0 };
-        if self
-            .last_pointer_pos
-            .is_some_and(|(x, y)| (pos.x - x).abs().max((pos.y - y).abs()) <= dead_zone)
-        {
-            return false;
-        }
-        self.last_pointer_pos = Some(next);
-        self.keyboard_selection = false;
-        true
-    }
-
     fn focus_home_pane(&mut self, prev_pane: Pane, pane: Pane) {
         match pane {
             Pane::Menu => self.home_focus = HomeFocus::Menu,
@@ -490,7 +480,7 @@ impl StartMenuState {
     }
 
     fn hover(&mut self, pane: Pane, idx: usize, pos: PointerPress) -> bool {
-        if !self.pointer_moved(pos) || idx >= self.pane_len(pane) {
+        if idx >= self.pane_len(pane) || !self.pointer_moved(pos) {
             return false;
         }
         let prev_pane = self.active_pane();

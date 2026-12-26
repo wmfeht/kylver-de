@@ -112,6 +112,7 @@ impl StartMenuState {
         self.select_root();
         self.home_focus = HomeFocus::Menu;
         self.search_selected = 0;
+        self.guard_resting_pointer();
         self.active_route_key = Some(self.current_route_key());
         self.rebuild_all();
         self.sync_announcement_for_pane_switch(prev_pane, self.active_pane());
@@ -147,6 +148,7 @@ impl StartMenuState {
         }
         self.query.clear();
         self.search_selected = 0;
+        self.guard_resting_pointer();
         self.clear_selection_missing(Pane::Search);
         self.clear_status_hint();
         self.clear_context_menu_raw();
@@ -213,6 +215,7 @@ impl StartMenuState {
         self.clear_selection_missing(Pane::Search);
         self.clear_context_menu_raw();
         self.search_selected = 0;
+        self.guard_resting_pointer();
         self.rebuild_search_rows();
         self.clamp_selections();
         if !self.is_searching() {
