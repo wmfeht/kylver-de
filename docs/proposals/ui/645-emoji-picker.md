@@ -1,10 +1,12 @@
 # Emoji picker: verify search context and keyboard navigation in a compact grid
 
-[Issue #645 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/645) · [All UI proposals](./README.md)
+[Issue #645 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/645) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
 Searching `cat` returned 49 of 1,502 fixture entries. Review the grid’s keyboard path and preserve the active category work from [#261](https://github.com/wmfeht/kylver-de/issues/261).
 
 ## Design comparison
+
+The 49 matches for “cat” fit in five rows. The category underline stays on All while the focus ring and preview identify the emoji Enter will copy.
 
 ### Emoji search with a focused result and keyboard navigation
 

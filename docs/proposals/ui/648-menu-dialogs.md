@@ -1,10 +1,12 @@
 # Menu dialogs: verify each variant with representative arguments
 
-[Issue #648 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/648) · [All UI proposals](./README.md)
+[Issue #648 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/648) · [All UI proposals](./README.md) · [Menus and dialogs](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#menus-and-dialogs)
 
 The offline harness passed empty modal arguments. Select, confirmation, power and keybinding aliases showed generic Input, so those screens still need a representative walkthrough.
 
 ## Design comparison
+
+Each dialog shows its own title, content and keyboard focus. The shutdown prompt explains the risk to unsaved work and focuses Cancel.
 
 ### Input, Select, Power, Keybindings and confirmation dialog examples
 

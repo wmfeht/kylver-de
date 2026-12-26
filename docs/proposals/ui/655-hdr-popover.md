@@ -1,10 +1,12 @@
 # HDR popover: dismiss the Save for App submenu before closing the parent
 
-[Issue #655 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/655) · [All UI proposals](./README.md)
+[Issue #655 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/655) · [All UI proposals](./README.md) · [Menus and dialogs](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#menus-and-dialogs)
 
 In the Mod+H state handler, Escape closes the popover even when the Save for App submenu is open. The walkthrough reviewed source, not live HDR hardware.
 
 ## Design comparison
+
+The submenu separates app and window targets by monitor scope. Esc returns to Save without applying a profile; another Esc closes HDR Controls.
 
 ### HDR Save submenu with an Escape hint for returning to Save
 

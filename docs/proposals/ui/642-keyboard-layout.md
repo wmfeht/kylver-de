@@ -1,10 +1,12 @@
 # Keyboard layout widget: report the active input method consistently in overflow
 
-[Issue #642 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/642) · [All UI proposals](./README.md)
+[Issue #642 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/642) · [All UI proposals](./README.md) · [Kylver surfaces](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#kylver-surfaces)
 
 The stress fixture shows Mozc / あ on the bar while More Bar Items says Keyboard Layout DE. The XKB layout and effective input method serve different purposes.
 
 ## Design comparison
+
+The bar, overflow menu and picker agree on Mozc あ. The picker identifies German (DE) as the underlying XKB layout in a separate group.
 
 ### Mozc shown consistently in the bar, overflow and input picker
 

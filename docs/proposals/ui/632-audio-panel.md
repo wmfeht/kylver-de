@@ -1,10 +1,12 @@
 # Audio panel: keep the active device readable at compact widths
 
-[Issue #632 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/632) · [All UI proposals](./README.md)
+[Issue #632 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/632) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
 At 320 px the output name competes with the Active badge, and the muted state is repeated in several controls. The active device and saved volume should remain identifiable.
 
 ## Design comparison
+
+A check marks the active output beside its two-line name. Unmute stays separate from the saved 100% level, with the microphone and both app streams visible below.
 
 ### Active output, saved volume and input controls at 320 px
 
@@ -14,7 +16,7 @@ At 320 px the output name competes with the Active badge, and the muted state is
 
 ## Walkthrough and verification
 
-In the narrow fixture, inspect both the active-device badge and the input/output rows. Prioritize one clear active marker, device identity and accessible mute state over repeated summaries. Scroll to the final app stream. Compare Settings ([#625](./625-audio-settings.md)) and the OSD ([#650](./650-volume-osd.md)).
+At 320 px, switch outputs, unmute and scroll to the final app stream. Verify each device retains its own level. Compare [Audio Settings](./625-audio-settings.md) and the [OSD](./650-volume-osd.md) with the same device selected.
 
 Start with the offline scene in a built checkout, then exercise the state described above:
 

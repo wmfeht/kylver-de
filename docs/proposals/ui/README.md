@@ -1,10 +1,10 @@
 # Desktop UI proposals
 
-Each page compares the same view with **rounded corners and Inter** on the left and **square corners and FiraCode Nerd Font** on the right. Select an image to inspect it at full size. The comparisons are static design studies. Expand **Review captures** on a page to see the earlier UI or fixture state, where available.
+These 47 proposals apply the [Kylver UI style guide](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md) to Settings, the bar and desktop surfaces. Each comparison shows the same state and dimensions with **rounded corners and Inter** on the left and **square corners and FiraCode Nerd Font** on the right. Select an image to inspect it at full size.
 
 Use the linked issues to track implementation and acceptance criteria. For a design revision, update the page and replace the matching WebP files under [images](./images/) in the same commit. Keep filenames stable so the issue links keep working. Some pages share a study, such as the bar overflow menu. Check other references before changing a shared image. Keep the [review captures](./images/review/) separate from proposed designs.
 
-For shared design decisions, see the [Kylver design standards from Strata](./strata/README.md) and [reference captures](./strata/captures.md). The reference pairs hold typography constant to isolate corner shape.
+The 49 comparisons are static studies. Each page describes the proposed change and how to verify it in Kylver. Expand **Review captures** to see the original UI or test fixture where available. The [Strata examples](./strata/README.md) and [reference captures](./strata/captures.md) hold typography constant to isolate corner shape.
 
 ## Settings
 

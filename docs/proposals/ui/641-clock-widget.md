@@ -1,10 +1,12 @@
 # Clock widget: make the full bar height clickable
 
-[Issue #641 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/641) · [All UI proposals](./README.md)
+[Issue #641 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/641) · [All UI proposals](./README.md) · [Horizontal and vertical alignment](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#horizontal-and-vertical-alignment)
 
 In the full Luau scene the clock’s hit region occupied 15 px of a 30 px bar. At the same horizontal coordinate y=2 missed and y=15 opened the calendar.
 
 ## Design comparison
+
+The clock’s highlight spans all 30 px of the bar. Its text stays centered, with the calendar directly below it.
 
 ### Calendar with the active clock highlighted across the bar height
 

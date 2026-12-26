@@ -1,10 +1,12 @@
 # Media widget: expand its hit area and handle missing players
 
-[Issue #640 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/640) · [All UI proposals](./README.md)
+[Issue #640 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/640) · [All UI proposals](./README.md) · [Horizontal and vertical alignment](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#horizontal-and-vertical-alignment)
 
 On a 30 px Luau bar the Media target was 15 px tall. Clicking at y=2 missed while y=15 opened the panel. Forcing the minimal media scene also produced an empty panel layer; verify whether users can reach it.
 
 ## Design comparison
+
+The active track spans the full bar height. The panel shows the track title and artist, with separate Playing and Paused labels for the available sources.
 
 ### Media panel and full-height active track in the bar
 
@@ -20,7 +22,7 @@ On a 30 px Luau bar the Media target was 15 px tall. Clicking at y=2 missed whil
 
 ## Walkthrough and verification
 
-The lower pair of images shows the same horizontal coordinate near the edge and at the center. Keep hit testing across the full bar thickness. The compact bar study illustrates where a long track can move into overflow. Also force the minimal panel and check whether a real user can reach the empty layer.
+The lower pair of review captures shows the same horizontal coordinate near the edge and at the center. Keep hit testing across the full bar thickness. The compact bar study illustrates where a long track can move into overflow. Also force the minimal panel and check whether a real user can reach the empty layer.
 
 Start with the offline scene in a built checkout, then exercise the state described above:
 

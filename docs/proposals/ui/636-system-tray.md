@@ -1,10 +1,12 @@
 # System tray: verify focus and return through nested menus and overflow
 
-[Issue #636 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/636) · [All UI proposals](./README.md)
+[Issue #636 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/636) · [All UI proposals](./README.md) · [Feedback and motion](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#feedback-and-motion)
 
 The harness exercised tray expansion and overflow navigation. Review the path through tray submenus, particularly on short outputs. This is a verification task, not a confirmed menu regression.
 
 ## Design comparison
+
+Dropbox stays selected while a focus ring marks “1 hour” under Pause syncing. The footer shows where Esc and Left return.
 
 ### Tray submenu with a focused duration and keyboard return hints
 
@@ -14,7 +16,7 @@ The harness exercised tray expansion and overflow navigation. Review the path th
 
 ## Walkthrough and verification
 
-Open the tray through the bar and More Bar Items. Move into a nested application menu, dismiss one level, then return to the original bar item. The screenshot shows the expanded fixture tray; use a mock tray application to check submenu behavior.
+Open the tray through the bar and More Bar Items. Move into a nested application menu, dismiss one level, then return to the original bar item. The original capture shows the expanded fixture tray; use a mock tray application to check submenu behavior.
 
 Start with the offline scene in a built checkout, then exercise the state described above:
 

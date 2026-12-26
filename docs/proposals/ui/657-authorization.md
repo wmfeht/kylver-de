@@ -1,10 +1,12 @@
 # Authorization dialogs: show Caps Lock and keyboard layout during password entry
 
-[Issue #657 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/657) · [All UI proposals](./README.md)
+[Issue #657 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/657) · [All UI proposals](./README.md) · [Menus and dialogs](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#menus-and-dialogs)
 
 Source review of Polkit and encrypted-drive prompts found no equivalent to the lock screen’s layout and Caps Lock cues. Protected prompts were excluded from live inspection.
 
 ## Design comparison
+
+The layout and Caps Lock warning share the Password row. A failed attempt leaves the error below the focused field and keeps the account selector and request details available.
 
 ### Authorization prompt with account, keyboard layout and Caps Lock
 

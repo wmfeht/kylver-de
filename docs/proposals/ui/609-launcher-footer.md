@@ -1,10 +1,12 @@
 # Launcher: prune footer shortcut help text so it fits reliably without truncating
 
-[Issue #609 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/609) · [All UI proposals](./README.md)
+[Issue #609 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/609) · [All UI proposals](./README.md) · [Collections and search](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#collections-and-search)
 
 At narrow widths, the launcher footer runs out of room beside the system actions. Keep the hints short and independent of the selected app’s name: `↵ Open · Alt+←→ Move`.
 
 ## Design comparison
+
+Both widths keep Open and Move together, with Ctrl shortcuts on the tiles. The selected app has its own label so a longer name never becomes part of a shortcut.
 
 ### Pinned launcher at 640 px with fixed Open and Move hints
 
@@ -12,15 +14,15 @@ At narrow widths, the launcher footer runs out of room beside the system actions
 | :---: | :---: |
 | [![Pinned launcher at 640 px with fixed Open and Move hints — rounded corners, Inter](./images/609-launcher-footer-rounded.webp)](./images/609-launcher-footer-rounded.webp) | [![Pinned launcher at 640 px with fixed Open and Move hints — square corners, FiraCode Nerd Font](./images/609-launcher-footer-square.webp)](./images/609-launcher-footer-square.webp) |
 
-### Keyboard-focused pinned launcher at 744 px
+### Pinned launcher at 744 px with keyboard focus on Foot Terminal
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Keyboard-focused pinned launcher at 744 px — rounded corners, Inter](./images/643-launcher-grid-rounded.webp)](./images/643-launcher-grid-rounded.webp) | [![Keyboard-focused pinned launcher at 744 px — square corners, FiraCode Nerd Font](./images/643-launcher-grid-square.webp)](./images/643-launcher-grid-square.webp) |
+| [![Pinned launcher at 744 px with keyboard focus on Foot Terminal — rounded corners, Inter](./images/643-launcher-grid-rounded.webp)](./images/643-launcher-grid-rounded.webp) | [![Pinned launcher at 744 px with keyboard focus on Foot Terminal — square corners, FiraCode Nerd Font](./images/643-launcher-grid-square.webp)](./images/643-launcher-grid-square.webp) |
 
 ## Walkthrough and verification
 
-At 744 px the harness clips “Esc Close”; at 640 px the shortcut line loses more text. Keep the shortcuts on the tiles. The 640 px study shows the shorter footer. The 744 px study retains the earlier grid for comparison; omit its Escape hint in the implementation. Verify the current pin order, system actions and longer app names. Launcher selection is tracked separately in [#643](./643-launcher-selection.md).
+Compare 640 and 744 px with short and long app names. Check that Open and Move stay clear of the six system actions. In All apps, verify the focused app against [#643](./643-launcher-selection.md).
 
 Start with the offline scene in a built checkout, then exercise the state described above:
 

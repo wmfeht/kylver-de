@@ -1,26 +1,28 @@
 # Settings search: rank direct controls above page links and make Enter predictable
 
-[Issue #613 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/613) · [All UI proposals](./README.md)
+[Issue #613 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/613) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
 From Appearance, search `drag`. Four page links precede Tap-and-Drag. Enter opens Appearance. Searching `hdr` also routes to Appearance. Page controls and result badges make it hard to tell which result will open. Keep the prerequisite behavior from [#402](https://github.com/wmfeht/kylver-de/issues/402).
 
 ## Design comparison
 
-### Settings search A with the direct control first
+Tap-and-Drag appears first for “drag”. The selected row names its prerequisite, Tap-to-Click. Enter takes you there without changing it. Back returns to the query.
+
+### A · Search with the direct match and its prerequisite first
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Settings search A with the direct control first — rounded corners, Inter](./images/613-search-sidebar-rounded.webp)](./images/613-search-sidebar-rounded.webp) | [![Settings search A with the direct control first — square corners, FiraCode Nerd Font](./images/613-search-sidebar-square.webp)](./images/613-search-sidebar-square.webp) |
+| [![A · Search with the direct match and its prerequisite first — rounded corners, Inter](./images/613-search-sidebar-rounded.webp)](./images/613-search-sidebar-rounded.webp) | [![A · Search with the direct match and its prerequisite first — square corners, FiraCode Nerd Font](./images/613-search-sidebar-square.webp)](./images/613-search-sidebar-square.webp) |
 
-### Compact search B with a Back action
+### B · Compact search with a Back action
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Compact search B with a Back action — rounded corners, Inter](./images/613-search-compact-rounded.webp)](./images/613-search-compact-rounded.webp) | [![Compact search B with a Back action — square corners, FiraCode Nerd Font](./images/613-search-compact-square.webp)](./images/613-search-compact-square.webp) |
+| [![B · Compact search with a Back action — rounded corners, Inter](./images/613-search-compact-rounded.webp)](./images/613-search-compact-rounded.webp) | [![B · Compact search with a Back action — square corners, FiraCode Nerd Font](./images/613-search-compact-square.webp)](./images/613-search-compact-square.webp) |
 
 ## Walkthrough and verification
 
-Use **A** as the starting point: one-line sidebar destinations, a single highlighted action, state on that row and related pages below. In compact mode compare **B** with a Back path. Both follow the user’s theme. Have `first_result_target` and the list consume one ordering. In `view.rs`, avoid appending filtered page content or duplicate links after results. Try `drag` and `hdr` from Appearance, Enter, Back, then a query with no hits.
+Try `drag` and `hdr` from Appearance at both sides of the 880 px breakpoint. Use the same ordering for the visible rows, selection and `first_result_target`. Open a result, go back, and try a query with no matches. Check that the page body never appears under the results.
 
 Settings walkthrough with disposable data. Verify at 1440×900 and below the 880 px compact breakpoint.
 

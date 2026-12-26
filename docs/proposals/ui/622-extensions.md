@@ -1,10 +1,12 @@
 # Extensions: include the layout name in each Use action
 
-[Issue #622 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/622) · [All UI proposals](./README.md)
+[Issue #622 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/622) · [All UI proposals](./README.md) · [Settings](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#settings)
 
 The accessibility tree exposes several buttons simply named Use. Users navigating by button cannot tell which layout each selects.
 
 ## Design comparison
+
+Each Use button names its layout. With both drawers open, the focus ring marks “Use Master Stack” while a check and “Active on Workspace 1” identify Dwindle as the current layout.
 
 ### Named layout actions and the active workspace assignment
 

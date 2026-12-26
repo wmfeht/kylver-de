@@ -1,10 +1,12 @@
 # Notifications settings: clarify test delivery, history limits and muted apps
 
-[Issue #619 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/619) · [All UI proposals](./README.md)
+[Issue #619 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/619) · [All UI proposals](./README.md) · [Horizontal and vertical alignment](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#horizontal-and-vertical-alignment)
 
 The fixture distinguishes a queued test from one suppressed by Do Not Disturb. Preserve this feedback as the page is simplified. This covers the settings UI; upgrade persistence is tracked in [#611](https://github.com/wmfeht/kylver-de/issues/611).
 
 ## Design comparison
+
+The delivery result explains why the test appeared only in history. The preview stays available while Do Not Disturb is on, next to the position and timeout settings.
 
 ### Test notification suppressed by Do Not Disturb, with a separate preview
 

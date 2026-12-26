@@ -1,16 +1,18 @@
 # Bluetooth settings: make device identity unambiguous during pairing and removal
 
-[Issue #627 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/627) · [All UI proposals](./README.md)
+[Issue #627 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/627) · [All UI proposals](./README.md) · [Settings](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#settings)
 
 The walkthrough covered power, nearby and paired lists, scan and removal confirmation. Verify identity throughout these transitions with similar long device names.
 
 ## Design comparison
 
-### Bluetooth removal confirmation naming the selected device
+“Remove MX Master 3S?” keeps the device address visible and gives Cancel initial focus. The prompt explains that the mouse will need pairing again.
+
+### Inline removal confirmation for the selected mouse
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Bluetooth removal confirmation naming the selected device — rounded corners, Inter](./images/627-bluetooth-settings-rounded.webp)](./images/627-bluetooth-settings-rounded.webp) | [![Bluetooth removal confirmation naming the selected device — square corners, FiraCode Nerd Font](./images/627-bluetooth-settings-square.webp)](./images/627-bluetooth-settings-square.webp) |
+| [![Inline removal confirmation for the selected mouse — rounded corners, Inter](./images/627-bluetooth-settings-rounded.webp)](./images/627-bluetooth-settings-rounded.webp) | [![Inline removal confirmation for the selected mouse — square corners, FiraCode Nerd Font](./images/627-bluetooth-settings-square.webp)](./images/627-bluetooth-settings-square.webp) |
 
 ### Bluetooth panel with a wrapped device name at 320 px
 

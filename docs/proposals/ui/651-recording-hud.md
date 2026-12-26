@@ -1,10 +1,12 @@
 # Recording HUD: maintain a visible boundary on varied backgrounds
 
-[Issue #651 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/651) · [All UI proposals](./README.md)
+[Issue #651 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/651) · [All UI proposals](./README.md) · [Color and contrast](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#color-and-contrast)
 
 The 1 px recording perimeter measured about 1.75:1 against one fixture background. The corner brackets were much clearer. This is a single sample; verify additional backgrounds.
 
 ## Design comparison
+
+Two contrasting strokes trace the recording region across light and dark content. The strokes and heavier corner marks stay outside the captured area.
 
 ### Recording region with a double boundary against light and dark content
 

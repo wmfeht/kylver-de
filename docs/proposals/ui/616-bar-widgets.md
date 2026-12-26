@@ -1,10 +1,12 @@
 # Bar settings: edit the selected widget with one set of actions
 
-[Issue #616 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/616) · [All UI proposals](./README.md)
+[Issue #616 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/616) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
 The default Right zone repeats Move, up, down, settings and remove for each of ten widgets. The isolated Settings app shows two reset scopes nearby. The study moves actions to a selected-widget editor.
 
 ## Design comparison
+
+Selecting Media opens one editor beside the ordered list. Add widget stays above the list even for an empty zone. Reset applies only to the widget layout.
 
 ### Widget layout with one editor for the selected item
 

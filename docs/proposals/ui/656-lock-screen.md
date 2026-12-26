@@ -1,10 +1,12 @@
 # Lock screen: verify Caps Lock and layout cues with constrained space
 
-[Issue #656 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/656) · [All UI proposals](./README.md)
+[Issue #656 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/656) · [All UI proposals](./README.md) · [Color and contrast](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#color-and-contrast)
 
 The lock screen already has a keyboard layout badge and Caps Lock warning. Use it as the reference for other credential prompts. The isolated scenario covered blocking behavior, not visual verification of a live lock.
 
 ## Design comparison
+
+The US layout and Caps Lock warning stay together above the password field. The error wraps below the field without displacing either cue.
 
 ### Lock screen with keyboard layout, Caps Lock and error feedback
 

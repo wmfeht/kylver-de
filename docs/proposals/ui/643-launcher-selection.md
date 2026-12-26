@@ -1,26 +1,28 @@
 # Launcher: keep keyboard selection visible and explain scoped search misses
 
-[Issue #643 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/643) · [All UI proposals](./README.md)
+[Issue #643 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/643) · [All UI proposals](./README.md) · [Collections and search](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#collections-and-search)
 
 In the harness, type `apps`, press Enter, then End. The list scrolls to Spotify while Launch Btop Monitor still refers to an item above the viewport. Seven Down presses selected Spotify. Confirm with the interactive view. The footer itself is tracked in [#609](./609-launcher-footer.md).
 
 ## Design comparison
 
-### All apps at 640 px with Spotify selected and its action in view
+The footer names the focused app beside a fixed Open shortcut: Spotify in All apps and Foot Terminal in the grid. Move appears only where reordering is available.
+
+### All apps at 640 px with Spotify selected and Open in view
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![All apps at 640 px with Spotify selected and its action in view — rounded corners, Inter](./images/643-launcher-selection-rounded.webp)](./images/643-launcher-selection-rounded.webp) | [![All apps at 640 px with Spotify selected and its action in view — square corners, FiraCode Nerd Font](./images/643-launcher-selection-square.webp)](./images/643-launcher-selection-square.webp) |
+| [![All apps at 640 px with Spotify selected and Open in view — rounded corners, Inter](./images/643-launcher-selection-rounded.webp)](./images/643-launcher-selection-rounded.webp) | [![All apps at 640 px with Spotify selected and Open in view — square corners, FiraCode Nerd Font](./images/643-launcher-selection-square.webp)](./images/643-launcher-selection-square.webp) |
 
-### Keyboard-focused pinned launcher at 744 px
+### Pinned launcher at 744 px with keyboard focus on Foot Terminal
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Keyboard-focused pinned launcher at 744 px — rounded corners, Inter](./images/643-launcher-grid-rounded.webp)](./images/643-launcher-grid-rounded.webp) | [![Keyboard-focused pinned launcher at 744 px — square corners, FiraCode Nerd Font](./images/643-launcher-grid-square.webp)](./images/643-launcher-grid-square.webp) |
+| [![Pinned launcher at 744 px with keyboard focus on Foot Terminal — rounded corners, Inter](./images/643-launcher-grid-rounded.webp)](./images/643-launcher-grid-rounded.webp) | [![Pinned launcher at 744 px with keyboard focus on Foot Terminal — square corners, FiraCode Nerd Font](./images/643-launcher-grid-square.webp)](./images/643-launcher-grid-square.webp) |
 
 ## Walkthrough and verification
 
-Compare the four fixture states: initial selection, End, repeated Down and return to the start. Confirm in an interactive launcher before changing navigation. For `@` and `/` misses show the relevant source. Preserve the configured list or grid and real app icons; the mockup uses illustrative symbols. Footer text is covered by [#609](./609-launcher-footer.md).
+Compare initial selection, End, repeated Down and Home in the interactive launcher. Check the selected item, footer and activation together. For `@` and `/` misses, identify the searched source. Keep the user's layout and app icons; these studies use illustrative symbols. See [footer sizing](./609-launcher-footer.md).
 
 Start with the offline scene in a built checkout, then exercise the state described above:
 

@@ -1,10 +1,12 @@
 # Launcher settings: explain automatic inset and preserve pin order in compact views
 
-[Issue #618 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/618) · [All UI proposals](./README.md)
+[Issue #618 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/618) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
 The walkthrough exercised automatic and manual inset, pin reordering and empty pins. This is a usability and regression check. Keep the entry point for restoring hidden items in [#610](https://github.com/wmfeht/kylver-de/issues/610) separate.
 
 ## Design comparison
+
+The saved 36 px inset is editable when automatic sizing is off. Pinned apps keep their shortcut numbers and reorder controls during filtering.
 
 ### Manual bar inset and pinned shortcuts in their original order
 

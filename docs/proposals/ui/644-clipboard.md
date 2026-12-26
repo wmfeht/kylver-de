@@ -1,10 +1,12 @@
 # Clipboard picker: check filtered selection and return to history
 
-[Issue #644 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/644) · [All UI proposals](./README.md)
+[Issue #644 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/644) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
 The offline walkthrough exercised filtering and restoring ten fixture entries. Preserve that behavior when reducing picker chrome. No live clipboard content is needed.
 
 ## Design comparison
+
+The selected URL and its preview stay side by side. Esc clears the query. Clear history stays in the header, away from the selected item’s Copy and Remove actions.
 
 ### Filtered clipboard with matching selection, preview and copy action
 

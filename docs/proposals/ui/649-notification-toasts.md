@@ -1,10 +1,12 @@
 # Notification toasts: enlarge Dismiss and Mark Read hit areas
 
-[Issue #649 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/649) · [All UI proposals](./README.md)
+[Issue #649 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/649) · [All UI proposals](./README.md) · [Horizontal and vertical alignment](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#horizontal-and-vertical-alignment)
 
 In the fixture, Dismiss measured 22×22 logical pixels and Mark Read measured about 76×22. Small targets are harder to acquire in a changing stack.
 
 ## Design comparison
+
+Each toast reserves a 32 × 32 px Dismiss target at the upper right. Mark Read sits below the message. Both use 16 px icons.
 
 ### Notification stack with separate dismissal and Mark Read targets
 
@@ -14,7 +16,7 @@ In the fixture, Dismiss measured 22×22 logical pixels and Mark Read measured ab
 
 ## Walkthrough and verification
 
-Dismiss measured 22×22 and Mark Read roughly 76×22 logical pixels. Expand independent hit bounds before enlarging glyphs. Dismiss a group, then confirm that the next item and its actions remain visible and reachable.
+In the original fixture, Dismiss measured 22 × 22 and Mark Read about 76 × 22 logical px. Test the padded edges. Hold the pointer over Dismiss as a new toast arrives and confirm the same notification stays under it.
 
 Start with the offline scene in a built checkout, then exercise the state described above:
 

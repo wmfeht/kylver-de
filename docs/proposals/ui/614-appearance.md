@@ -1,10 +1,12 @@
 # Appearance: remove repeated transparency help and clarify inherited effects
 
-[Issue #614 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/614) · [All UI proposals](./README.md)
+[Issue #614 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/614) · [All UI proposals](./README.md) · [Settings](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#settings)
 
 Search `hdr` from Appearance and expand Per-application transparency rules. The heading and description repeat in the expanded content. Appearance also links to shadow settings owned by Bar. Preserve the single editor from [#409](https://github.com/wmfeht/kylver-de/issues/409).
 
 ## Design comparison
+
+After opening a result, Back to results preserves the search. One disclosure explains transparency rules and offers Add App Rule. Shadow and glow show their inherited values with a link to Bar.
 
 ### Appearance with one transparency disclosure and a link to inherited bar effects
 
@@ -14,7 +16,7 @@ Search `hdr` from Appearance and expand Per-application transparency rules. The 
 
 ## Walkthrough and verification
 
-The screenshot shows the duplicated content under the page matches. Keep one description with the disclosure and expose the rule count once. Search ranking belongs to [#613](./613-settings-search.md). Use the inherited Bar state in the second review capture to check the link back to the controlling editor ([#617](./617-bar-effects.md)).
+Search `hdr`, open Appearance, and expand the rule disclosure. Repeat after clearing the query. Check the return path to [search](./613-settings-search.md) and the inherited values against the [Bar editor](./617-bar-effects.md).
 
 Settings walkthrough with disposable data. Verify at 1440×900 and below the 880 px compact breakpoint.
 

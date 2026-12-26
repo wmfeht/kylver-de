@@ -1,10 +1,12 @@
 # Theme picker: make search and carousel navigation discoverable
 
-[Issue #646 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/646) · [All UI proposals](./README.md)
+[Issue #646 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/646) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
 The default carousel displayed seven dots without a visible search hint. Typing `dark` successfully filtered to two themes; the capability is hard to discover.
 
 ## Design comparison
+
+The search field is visible before typing. “dark” narrows seven themes to two. Esc clears the query first and cancels the picker when empty.
 
 ### Theme picker before and after filtering for dark themes
 

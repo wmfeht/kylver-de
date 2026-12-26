@@ -1,10 +1,12 @@
 # Windows & Workspaces: preserve context when opening layout settings
 
-[Issue #620 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/620) · [All UI proposals](./README.md)
+[Issue #620 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/620) · [All UI proposals](./README.md) · [Settings](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#settings)
 
 The layout selector and Extensions drawer participate in one task. Verify the navigation path with multiple layouts and workspace counts. This is a review of the handoff described in [#408](https://github.com/wmfeht/kylver-de/issues/408).
 
 ## Design comparison
+
+The preview follows the workspace and layout selectors. Open Extensions sits next to Master Stack and Workspace 1 so you can see which layout you’ll edit.
 
 ### Workspace layout and its matching extension controls
 

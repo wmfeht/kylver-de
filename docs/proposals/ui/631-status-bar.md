@@ -1,10 +1,12 @@
 # Status bar: protect essential widgets and route overflow around display cutouts
 
-[Issue #631 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/631) · [All UI proposals](./README.md)
+[Issue #631 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/631) · [All UI proposals](./README.md) · [Kylver surfaces](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#kylver-surfaces)
 
 The default harness clipped the clock to “Th” at 800 px. A stress run collapsed launcher, workspaces and clock at 640 px. In the notch scene the clock at x=681–817 falls inside x=610–830. The full Luau composition kept the clock and eight overflow items. Verify which paths ship before changing layout.
 
 ## Design comparison
+
+At 640 px, the bar keeps the launcher, active workspace, clock and recording stop action visible. More Bar Items shows all eight entries, with focus on Indicators.
 
 ### Status bar with More Bar Items at 640 px
 

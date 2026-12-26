@@ -1,10 +1,12 @@
 # Notifications panel: keep the title, DND and Clear readable at 320 px
 
-[Issue #635 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/635) · [All UI proposals](./README.md)
+[Issue #635 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/635) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
 The compact header clips Notifications beside Clear and DND. In the fixture the daemon ownership warning competes with the filter and grouping controls.
 
 ## Design comparison
+
+Clear moves beside History so the full title and Do Not Disturb control fit at 320 px. Each group shows how many items Dismiss affects.
 
 ### Notification history with independent DND and Clear controls
 

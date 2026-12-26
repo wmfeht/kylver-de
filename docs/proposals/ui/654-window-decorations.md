@@ -1,10 +1,12 @@
 # Window decorations: expand titlebar and tab-close hit areas
 
-[Issue #654 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/654) · [All UI proposals](./README.md)
+[Issue #654 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/654) · [All UI proposals](./README.md) · [Horizontal and vertical alignment](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#horizontal-and-vertical-alignment)
 
 Source review found control targets as small as 18 logical px in the titlebar and 14 px for closing tabs. Confirm the effective hit rectangles before changing visual sizing.
 
 ## Design comparison
+
+Each close control has a 32 × 32 px target around a 16 px icon. Hover affects only the close target; the active tab underline and drag area stay visible.
 
 ### Window tabs with separate close, pin and maximize controls
 
@@ -14,7 +16,7 @@ Source review found control targets as small as 18 logical px in the titlebar an
 
 ## Walkthrough and verification
 
-The crop shows the existing decoration. Confirm actual hit rectangles through the SSD hit-test code rather than measuring glyphs in an image. Check close, tab selection, drag and resize near shared edges, including fractional scaling.
+The review capture shows the existing decoration. Confirm actual hit rectangles through the SSD hit-test code rather than measuring glyphs in an image. Check close, tab selection, drag and resize near shared edges, including fractional scaling.
 
 Repository screenshot; geometry and interaction checks require separate verification.
 

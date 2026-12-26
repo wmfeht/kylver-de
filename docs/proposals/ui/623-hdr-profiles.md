@@ -1,10 +1,12 @@
 # Displays & Color: keep HDR profile validation beside the required app ID
 
-[Issue #623 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/623) · [All UI proposals](./README.md)
+[Issue #623 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/623) · [All UI proposals](./README.md) · [Horizontal and vertical alignment](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#horizontal-and-vertical-alignment)
 
 Under Per-window HDR profiles, open Add Window Profile and submit a blank form. The invalid profile is rejected, but the error appears above the display controls, outside the viewport. The add button also shows two plus signs.
 
 ## Design comparison
+
+The required App ID or glob field has focus and an error directly below it. The optional fields and display scope stay in place. Create Profile has one plus sign.
 
 ### HDR profile validation next to the required app ID
 
@@ -14,7 +16,7 @@ Under Per-window HDR profiles, open Add Window Profile and submit a blank form. 
 
 ## Walkthrough and verification
 
-Compare the first two captures: the empty form remains low on the page while the error appears above the display controls. The mockup keeps ID, optional title, display label and output scope together. Repeat with a glob and a named output. Do not disturb display apply/keep/revert or its safety timer.
+In the original captures the error appears above the display controls, far from the form. Repeat with an empty value, a glob and a named output. Keep the draft intact and the display safety timer independent of validation.
 
 Settings walkthrough with disposable data. Verify at 1440×900 and below the 880 px compact breakpoint.
 

@@ -1,10 +1,12 @@
 # Startup Apps: remove the double plus and distinguish ways to add an app
 
-[Issue #629 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/629) · [All UI proposals](./README.md)
+[Issue #629 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/629) · [All UI proposals](./README.md) · [Horizontal and vertical alignment](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#horizontal-and-vertical-alignment)
 
 The add action shows both an icon and a literal plus. The installed-app picker and command entry should be easy to distinguish in the same form.
 
 ## Design comparison
+
+Pick Installed App and Manual Command share one selector. Add Startup App has one plus icon and stays disabled until both required fields are filled.
 
 ### Installed app and manual command options with a single Add icon
 
@@ -14,7 +16,7 @@ The add action shows both an icon and a literal plus. The installed-app picker a
 
 ## Walkthrough and verification
 
-The crop shows a plus icon and the literal “+ Add Startup App”. Retain one visible glyph and use a plain action label. Verify both the installed app picker and manual command entry at narrow widths before checking cancel and delete.
+Compare the double plus in the original capture with the single icon below the form. Try both add paths at a narrow width, including cancellation and deletion.
 
 Settings walkthrough with disposable data. Verify at 1440×900 and below the 880 px compact breakpoint.
 

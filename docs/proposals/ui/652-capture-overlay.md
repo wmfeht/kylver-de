@@ -1,10 +1,12 @@
 # Capture overlay: make full-screen fallback an explicit decision
 
-[Issue #652 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/652) · [All UI proposals](./README.md)
+[Issue #652 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/652) · [All UI proposals](./README.md) · [Menus and dialogs](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#menus-and-dialogs)
 
 Source review: untouched Region mode currently accepts Enter for full screen, with a hint and the regression test `initial_region_mode_preserves_full_screen_shortcut`. Window mode may also resolve to full screen if no target exists. This is an intentional shortcut with a scope trade-off.
 
 ## Design comparison
+
+Record region stays disabled until there is a valid selection. To record the full screen, select Screen with 3, then press Enter.
 
 ### Region capture before a selection is made
 
@@ -12,11 +14,11 @@ Source review: untouched Region mode currently accepts Enter for full screen, wi
 | :---: | :---: |
 | [![Region capture before a selection is made — rounded corners, Inter](./images/652-capture-overlay-rounded.webp)](./images/652-capture-overlay-rounded.webp) | [![Region capture before a selection is made — square corners, FiraCode Nerd Font](./images/652-capture-overlay-square.webp)](./images/652-capture-overlay-square.webp) |
 
-### Recording details and Stop action at 320 px
+### Active recording and next-recording settings at 320 px
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Recording details and Stop action at 320 px — rounded corners, Inter](./images/637-capture-panel-rounded.webp)](./images/637-capture-panel-rounded.webp) | [![Recording details and Stop action at 320 px — square corners, FiraCode Nerd Font](./images/637-capture-panel-square.webp)](./images/637-capture-panel-square.webp) |
+| [![Active recording and next-recording settings at 320 px — rounded corners, Inter](./images/637-capture-panel-rounded.webp)](./images/637-capture-panel-rounded.webp) | [![Active recording and next-recording settings at 320 px — square corners, FiraCode Nerd Font](./images/637-capture-panel-square.webp)](./images/637-capture-panel-square.webp) |
 
 ## Walkthrough and verification
 

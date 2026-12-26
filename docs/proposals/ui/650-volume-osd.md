@@ -1,10 +1,12 @@
 # Volume OSD: label mute independently of the retained percentage
 
-[Issue #650 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/650) · [All UI proposals](./README.md)
+[Issue #650 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/650) · [All UI proposals](./README.md) · [Feedback and motion](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#feedback-and-motion)
 
 The muted fixture still showed 65% and a filled track. A crossed speaker and softer color carried most of the state change.
 
 ## Design comparison
+
+A crossed speaker and “Muted” show the current state. “Saved: 65%” and a striped track show the level that unmuting will restore.
 
 ### Muted volume indicator retaining the saved level
 
@@ -14,7 +16,7 @@ The muted fixture still showed 65% and a filled track. A crossed speaker and sof
 
 ## Walkthrough and verification
 
-The screenshot shows 65% retained while muted. Keep that level for unmute and add an explicit muted status beside it. Compare zero, muted and audible states under both theme variants; verify that the transient OSD times out.
+The original capture shows 65% retained while muted. Keep that level for unmute and add an explicit muted status beside it. Compare zero, muted and audible states under both theme variants; verify that the transient OSD times out.
 
 Start with the offline scene in a built checkout, then exercise the state described above:
 

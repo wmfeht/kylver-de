@@ -1,10 +1,12 @@
 # Screen sharing portal: separate long requester names from the requested action
 
-[Issue #658 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/658) · [All UI proposals](./README.md)
+[Issue #658 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/658) · [All UI proposals](./README.md) · [Visual anti-patterns](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#visual-anti-patterns)
 
 The portal picker combines requester and permission description in one ellipsized heading. A long app ID can obscure the purpose of the dialog. This was identified in source review.
 
 ## Design comparison
+
+“Share your screen” stays above the full requester ID. A check marks the chosen monitor, and the footer repeats “Entire screen: Desktop” beside Cancel and Share.
 
 ### Sharing picker with the full requester ID separate from the action
 
@@ -14,7 +16,7 @@ The portal picker combines requester and permission description in one ellipsize
 
 ## Walkthrough and verification
 
-The simulated requester `org.example.VideoConference.ExtendedDesktopSharingPreview` pushes “wants to share your screen” out of the main heading. A smaller selection hint remains. Give the action a stable heading and let the full requester wrap separately. Recheck the grid and footer with both tabs, a long ID and increased text size. No screen was shared.
+Use the simulated `org.example.VideoConference.ExtendedDesktopSharingPreview` requester. In the original, it pushes the action out of the heading. Recheck both tabs, larger text and a wrapped ID. No screen was shared.
 
 Offline synthetic render using Kylver’s own views. No live lock, credentials, authorization, display change or sharing request.
 

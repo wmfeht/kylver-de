@@ -1,16 +1,18 @@
 # Network panel: prioritize the active connection over transfer statistics
 
-[Issue #633 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/633) · [All UI proposals](./README.md)
+[Issue #633 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/633) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
 The rich panel shows throughput, transfer totals, IP, gateway, VPNs, bands and networks together. This makes it difficult to find a connection quickly.
 
 ## Design comparison
 
-### Connected network with collapsed details and a Wi-Fi password prompt
+The Wi-Fi switch, connected network and VPN count stay above the list. The expanded password form names NeighborMesh; Cancel and Connect remain visible together.
+
+### Connected network and a separate passphrase prompt
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Connected network with collapsed details and a Wi-Fi password prompt — rounded corners, Inter](./images/633-network-panel-rounded.webp)](./images/633-network-panel-rounded.webp) | [![Connected network with collapsed details and a Wi-Fi password prompt — square corners, FiraCode Nerd Font](./images/633-network-panel-square.webp)](./images/633-network-panel-square.webp) |
+| [![Connected network and a separate passphrase prompt — rounded corners, Inter](./images/633-network-panel-rounded.webp)](./images/633-network-panel-rounded.webp) | [![Connected network and a separate passphrase prompt — square corners, FiraCode Nerd Font](./images/633-network-panel-square.webp)](./images/633-network-panel-square.webp) |
 
 ## Walkthrough and verification
 

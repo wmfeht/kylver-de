@@ -1,10 +1,12 @@
 # Audio settings: distinguish mute from saved level across device changes
 
-[Issue #625 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/625) · [All UI proposals](./README.md)
+[Issue #625 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/625) · [All UI proposals](./README.md) · [Horizontal and vertical alignment](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#horizontal-and-vertical-alignment)
 
 The walkthrough covered output switching, mute, microphone level and the app mixer. Review clarity when a muted device still has a nonzero saved volume.
 
 ## Design comparison
+
+Built-in Speakers shows Unmute alongside the saved 65% level. The microphone peak uses a segmented meter and a decibel reading so it looks different from an editable slider.
 
 ### Muted speakers with the saved level and microphone meter still visible
 

@@ -1,10 +1,12 @@
 # Monitor panel: separate everyday adjustments from display configuration
 
-[Issue #638 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/638) · [All UI proposals](./README.md)
+[Issue #638 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/638) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
 The panel combines display identity, brightness, Night Light, text size, scaling, resolution, refresh, rotation and arrangement. Frequent adjustments compete with configuration controls.
 
 ## Design comparison
+
+Each display has its own brightness slider. A check marks the selected output, and Display details summarizes its port, resolution and refresh rate before expansion.
 
 ### Per-display brightness with advanced configuration collapsed
 

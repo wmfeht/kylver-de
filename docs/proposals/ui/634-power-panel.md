@@ -1,10 +1,12 @@
 # Power panel: separate charge controls, usage history and session actions
 
-[Issue #634 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/634) · [All UI proposals](./README.md)
+[Issue #634 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/634) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
 Battery time, charge limits, history, power rate, profile and session commands share one panel. The review recommends making the current state and profile easier to find.
 
 ## Design comparison
+
+Charge, remaining time and profile stay visible above the charging controls. History and power readings expand on demand. Session actions have their own footer.
 
 ### Power profile, charging limits and separate session controls
 

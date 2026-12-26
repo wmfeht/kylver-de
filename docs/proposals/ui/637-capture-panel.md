@@ -1,16 +1,18 @@
 # Capture panel: fit recording metadata and Stop at 320 px
 
-[Issue #637 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/637) · [All UI proposals](./README.md)
+[Issue #637 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/637) · [All UI proposals](./README.md) · [Feedback and motion](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#feedback-and-motion)
 
 At 320 px, System + Microphone extends about 10 px beyond the active recording card. The distinct current and next-recording states introduced in [#395](https://github.com/wmfeht/kylver-de/issues/395) should remain clear.
 
 ## Design comparison
 
-### Recording details and Stop action at 320 px
+Elapsed time, video format and current audio sit above a full-width Stop recording button. The next recording’s defaults and the two screenshot actions stay separate.
+
+### Active recording and next-recording settings at 320 px
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Recording details and Stop action at 320 px — rounded corners, Inter](./images/637-capture-panel-rounded.webp)](./images/637-capture-panel-rounded.webp) | [![Recording details and Stop action at 320 px — square corners, FiraCode Nerd Font](./images/637-capture-panel-square.webp)](./images/637-capture-panel-square.webp) |
+| [![Active recording and next-recording settings at 320 px — rounded corners, Inter](./images/637-capture-panel-rounded.webp)](./images/637-capture-panel-rounded.webp) | [![Active recording and next-recording settings at 320 px — square corners, FiraCode Nerd Font](./images/637-capture-panel-square.webp)](./images/637-capture-panel-square.webp) |
 
 ### Region capture before a selection is made
 

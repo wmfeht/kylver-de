@@ -1,10 +1,12 @@
 # Bluetooth panel: give long device names space above connection actions
 
-[Issue #639 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/639) · [All UI proposals](./README.md)
+[Issue #639 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/639) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
 In the 320 px stress fixture, MX Master 3S and Sony WH-1000XM5 Studio Edition appear as “MX Ma…” and “Sony W…”. Battery and Disconnect compete with the names.
 
 ## Design comparison
+
+The long headphone name wraps above the battery level and Disconnect button. Both device names stay visible alongside the Paired and Available sections during a scan.
 
 ### Bluetooth panel with a wrapped device name at 320 px
 
