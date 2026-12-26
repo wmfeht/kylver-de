@@ -14,7 +14,7 @@ use std::fmt;
 
 use kylver_core::{DecorationStyle, WindowId};
 use kylver_kit::panel_ui::scale_text_style;
-use kylver_kit::{IconName, KylverLook, icon_el, resolve_app_icon};
+use kylver_kit::{IconName, KylverLook, icon_el, readable_app_name, resolve_app_icon};
 use kylver_tokens::SemanticTokens;
 use rune::render::Instance;
 use rune::text::{ATLAS_SIZE, Atlas};
@@ -1001,9 +1001,9 @@ fn resolve_window_title<'a>(title: &'a str, app_id: &'a str) -> &'a str {
     if !trimmed_title.is_empty() {
         return trimmed_title;
     }
-    let trimmed_app = app_id.trim();
-    if !trimmed_app.is_empty() {
-        return trimmed_app;
+    let readable_app = readable_app_name(app_id);
+    if !readable_app.is_empty() {
+        return readable_app;
     }
     "Window"
 }
@@ -1633,5 +1633,86 @@ mod tests {
         let (_, rev6) = builder.sync_window_with_revision(&spec, &tokens, 1);
         assert!(rev6 > rev5);
         assert_eq!(builder.window_revision(WindowId(400)), Some(rev6));
+    }
+
+    fn sample_chrome_view(
+        id: u64,
+        app_id: &str,
+        title: &str,
+        tokens: &SemanticTokens,
+    ) -> SsdViewState {
+        let mut spec = floating_spec(id, title);
+        spec.app_id = app_id.to_owned();
+        SsdViewState {
+            title: spec.title,
+            app_id: spec.app_id,
+            style: spec.style,
+            state: spec.state,
+            is_floating: spec.is_floating,
+            is_maximized: spec.is_maximized,
+            width: 480.0,
+            height: 320.0,
+            tabs: vec![SsdTabItem {
+                window_id: spec.window_id,
+                title: title.to_owned(),
+                app_id: app_id.to_owned(),
+                active: true,
+                focused: true,
+            }],
+            hovered_zone: None,
+            look: KylverLook::from_tokens(tokens),
+            metrics: SsdMetrics::from_tokens(tokens),
+        }
+    }
+
+    #[test]
+    fn floating_and_tabbed_chrome_resolve_consistent_icons_and_readable_titles() {
+        let tokens = SemanticTokens::dark_default();
+        let cases = [
+            (
+                "dev.zed.Zed",
+                "kylver-de — README.md",
+                "kylver-de — README.md",
+                IconName::Code,
+            ),
+            ("dev.zed.Zed", "", "Zed", IconName::Code),
+            (
+                "foot",
+                "agy ~/d/kylver-de",
+                "agy ~/d/kylver-de",
+                IconName::Terminal,
+            ),
+            (
+                "foot",
+                "Kylver Settings",
+                "Kylver Settings",
+                IconName::Terminal,
+            ),
+            (
+                "org.kylver.Settings",
+                "Kylver Settings",
+                "Kylver Settings",
+                IconName::KylverLogo,
+            ),
+            ("org.kylver.Settings", "", "Settings", IconName::KylverLogo),
+            ("ai.opencode.desktop.dev", "", "opencode", IconName::Code),
+        ];
+
+        for (idx, (app_id, title, expected_title, expected_icon)) in cases.into_iter().enumerate() {
+            assert_eq!(resolve_window_title(title, app_id), expected_title);
+            let view = sample_chrome_view(500 + idx as u64, app_id, title, &tokens);
+            let caption = TitleCaption::new(&view);
+            assert_eq!(caption.display_title, expected_title);
+            assert_eq!(caption.app_icon, expected_icon);
+            let tab_icon = resolve_app_icon(
+                "",
+                &view.tabs[0].app_id,
+                expected_title,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(tab_icon.name, expected_icon);
+        }
     }
 }

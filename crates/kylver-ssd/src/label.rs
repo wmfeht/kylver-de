@@ -903,15 +903,16 @@ fn render_window_label_el(look: &KylverLook, label: &WindowLabelView) -> El {
         )
     };
 
+    let readable_app = icons::readable_app_name(&label.app_id);
     let primary_title = if !label.title.trim().is_empty() {
         label.title.trim().to_owned()
-    } else if !label.app_id.trim().is_empty() {
-        label.app_id.trim().to_owned()
+    } else if !readable_app.is_empty() {
+        readable_app.to_owned()
     } else {
         "Window".to_owned()
     };
-    let subtitle = label.app_id.trim();
-    let show_app_subtitle = !subtitle.is_empty() && !subtitle.eq_ignore_ascii_case(&primary_title);
+    let show_app_subtitle =
+        !readable_app.is_empty() && !readable_app.eq_ignore_ascii_case(&primary_title);
 
     let icon_tile = build_icon_badge(look, &label.app_id, &primary_title, label.selected);
 
@@ -919,7 +920,7 @@ fn render_window_label_el(look: &KylverLook, label: &WindowLabelView) -> El {
         look,
         label,
         primary_title,
-        show_app_subtitle.then_some(subtitle),
+        show_app_subtitle.then_some(readable_app),
     );
 
     let mut pill = row()
@@ -969,32 +970,73 @@ fn build_label_text(
             .truncate(),
     );
 
-    let subtitle_text = match (subtitle, label.origin_badge.as_deref()) {
-        (Some(subtitle), Some(origin)) => Some(format!("{subtitle} · {origin}")),
-        (Some(subtitle), None) => Some(subtitle.to_owned()),
-        (None, Some(origin)) => Some(origin.to_owned()),
-        (None, None) => None,
-    };
-
-    if label.stash_status.is_some() || subtitle_text.is_some() {
-        let mut sub_row = row().w_full().min_w(0.0).items_center().gap(6.0);
-        if let Some(st) = label.stash_status {
-            sub_row = sub_row.child(build_stash_status_chip(look, st));
-        }
-        if let Some(sub) = subtitle_text {
-            sub_row = sub_row.child(
-                text(sub)
-                    .font(subtitle_style)
-                    .color(look.text_muted)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            );
-        }
+    if let Some(sub_row) = build_label_sub_row(look, label, subtitle_style, subtitle) {
         text_col = text_col.child(sub_row);
     }
 
     text_col
+}
+
+fn build_label_sub_row(
+    look: &KylverLook,
+    label: &WindowLabelView,
+    subtitle_style: TextStyle,
+    subtitle: Option<&str>,
+) -> Option<El> {
+    let meta_row = build_label_meta_row(
+        look,
+        subtitle_style,
+        subtitle,
+        label.origin_badge.as_deref(),
+    );
+    if label.stash_status.is_none() && meta_row.is_none() {
+        return None;
+    }
+    let mut sub_row = row().w_full().min_w(0.0).items_center().gap(6.0);
+    if let Some(st) = label.stash_status {
+        sub_row = sub_row.child(build_stash_status_chip(look, st));
+    }
+    if let Some(meta) = meta_row {
+        sub_row = sub_row.child(meta);
+    }
+    Some(sub_row)
+}
+
+fn build_label_meta_row(
+    look: &KylverLook,
+    subtitle_style: TextStyle,
+    subtitle: Option<&str>,
+    origin: Option<&str>,
+) -> Option<El> {
+    if subtitle.is_none() && origin.is_none() {
+        return None;
+    }
+    let mut meta_row = row().grow(1.0).shrink().min_w(0.0).items_center().gap(4.0);
+    if let Some(sub) = subtitle {
+        meta_row = meta_row.child(
+            text(sub.to_owned())
+                .font(subtitle_style)
+                .color(look.text_muted)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    if let Some(origin_text) = origin {
+        if subtitle.is_some() {
+            meta_row = meta_row.child(
+                text("·".to_owned())
+                    .font(subtitle_style)
+                    .color(look.text_muted),
+            );
+        }
+        meta_row = meta_row.child(
+            text(origin_text.to_owned())
+                .font(subtitle_style)
+                .color(look.text_muted),
+        );
+    }
+    Some(meta_row)
 }
 
 fn build_stash_status_chip(look: &KylverLook, suspend_state: StashSuspendState) -> El {
