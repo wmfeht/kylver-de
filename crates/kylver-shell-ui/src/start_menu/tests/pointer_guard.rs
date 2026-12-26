@@ -352,25 +352,69 @@ fn unanchored_first_pointer_move_after_keyboard_nav_keeps_selection() {
     );
 }
 
+fn non_zero_home_rest_pos(menu: &MenuPanel) -> (usize, (f32, f32)) {
+    let mut probe = menu_at_scale(1.5);
+    probe.type_text("app");
+    probe.frame(FRAME);
+    for idx in 1..menu.state().tree_rows.len() {
+        let pos = menu.center(&tree_row_key(&menu.state().tree_rows[idx].item_id));
+        probe.panel.on_pointer_move(pos.0, pos.1);
+        probe.frame(FRAME);
+        if probe.state().search_selected > 0 {
+            return (idx, pos);
+        }
+    }
+    panic!("home fixture must have a non-zero row overlapping a non-zero search row");
+}
+
 #[test]
 fn typing_and_clearing_query_protect_selection_from_resting_jitter() {
     let mut menu = menu_at_scale(1.5);
-    let menu_row0 = menu.center(&tree_row_key(&menu.state().tree_rows[0].item_id));
-    menu.panel.on_pointer_move(menu_row0.0, menu_row0.1);
+    let (rest_idx, rest_pos) = non_zero_home_rest_pos(&menu);
+    menu.panel.on_pointer_move(rest_pos.0, rest_pos.1);
     menu.frame(FRAME);
+    assert_eq!(menu.state().tree_selected, rest_idx);
 
-    menu.type_text("fire");
-    assert_eq!(menu.state().search_selected, 0);
-    menu.panel.on_pointer_move(menu_row0.0 + 1.0, menu_row0.1);
+    menu.type_text("app");
     menu.frame(FRAME);
-    assert_eq!(menu.state().search_selected, 0);
+    for x in [rest_pos.0, rest_pos.0 + 1.0] {
+        menu.panel.on_pointer_move(x, rest_pos.1);
+        menu.frame(FRAME);
+        PaneCase::Search.assert_single_selected(menu.state(), 0);
+    }
+    menu.panel.on_pointer_move(rest_pos.0 + 12.0, rest_pos.1);
+    menu.frame(FRAME);
+    assert!(
+        menu.state().search_selected > 0,
+        "resting coordinate must overlap a non-zero Search row"
+    );
+
+    let mut menu = menu_at_scale(1.5);
+    let (_, rest_pos) = non_zero_home_rest_pos(&menu);
+    menu.type_text("app");
+    menu.frame(FRAME);
+    menu.panel.on_pointer_move(rest_pos.0, rest_pos.1);
+    menu.frame(FRAME);
+    assert!(
+        menu.state().search_selected > 0,
+        "pointer must hover a non-zero Search row before clearing query"
+    );
 
     menu.press(Key::Escape);
-    assert!(!menu.state().is_searching());
-    menu.panel.on_pointer_move(menu_row0.0 + 1.0, menu_row0.1);
     menu.frame(FRAME);
+    assert!(!menu.state().is_searching());
     assert_eq!(menu.state().home_focus, HomeFocus::Menu);
-    assert_eq!(menu.state().tree_selected, 0);
+    for x in [rest_pos.0, rest_pos.0 + 1.0] {
+        menu.panel.on_pointer_move(x, rest_pos.1);
+        menu.frame(FRAME);
+        PaneCase::HomeMenu.assert_single_selected(menu.state(), 0);
+    }
+    menu.panel.on_pointer_move(rest_pos.0 + 12.0, rest_pos.1);
+    menu.frame(FRAME);
+    assert!(
+        menu.state().tree_selected > 0,
+        "resting coordinate must overlap a non-zero Home row"
+    );
 }
 
 #[test]
