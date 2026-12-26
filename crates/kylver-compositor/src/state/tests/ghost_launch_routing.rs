@@ -134,6 +134,16 @@ impl DualOutputGhostRig {
         assert!(self.state.is_pending_toplevel_placement(window));
     }
 
+    fn drag_window_to_point(&mut self, window: WindowId, start: (f32, f32), target: (f32, f32)) {
+        self.state.dispatch(Action::BeginMove {
+            window,
+            pointer: start,
+        });
+        assert!(self.state.core.active_grab().is_some());
+        self.state.dispatch(Action::UpdateGrab { pointer: target });
+        self.state.dispatch(Action::EndGrab);
+    }
+
     fn map_modal_child(
         &mut self,
         wm_dialog: &wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1,
@@ -575,4 +585,44 @@ fn move_window_to_output_on_stashed_window_keeps_pending_placement() {
     assert!(rig.state.is_pending_toplevel_placement(id));
 
     rig.assert_rejected_move_keeps_pending_placement(id, out_c);
+
+    rig.state.dispatch(Action::MoveWindowsToWorkspace {
+        windows: vec![id],
+        workspace: 4,
+    });
+    assert!(rig.state.is_pending_toplevel_placement(id));
+}
+
+#[test]
+fn late_ghost_affinity_respects_cross_output_drag_and_retains_target() {
+    let mut rig = DualOutputGhostRig::new("kylver-ghost-drag-move", 1, 1);
+    let out_c = rig.state.add_output(OutputSummary {
+        name: "DP-7".to_owned(),
+        x: 3200,
+        ..rig.state.primary_output_info().expect("summary").clone()
+    });
+    let app = "org.kylver.Dragged";
+    let launch_key = kylver_core::WorkspaceKey::new(rig.out_a, 1);
+    let drop_key = kylver_core::WorkspaceKey::new(out_c, 1);
+    rig.record_affinity(1, app, launch_key);
+
+    let (win, id) = rig.map_window();
+    let buffer = commits_and_frames::square_buffer(&rig.client, 320);
+    win.surface.attach(Some(&buffer), 0, 0);
+    win.surface.commit();
+    rig.client.pump(&mut rig.display, &mut rig.state);
+    assert!(!rig.state.pending_toplevel_placement.contains_key(&id));
+    assert!(rig.state.unrouted_new_windows.contains(&id));
+
+    rig.drag_window_to_point(id, (2400.0, 450.0), (4000.0, 450.0));
+    assert_eq!(rig.key(id), drop_key);
+    assert!(!rig.state.unrouted_new_windows.contains(&id));
+    assert!(!rig.state.pending_toplevel_placement.contains_key(&id));
+
+    rig.set_app_id_and_commit(&win, app);
+    assert_eq!(rig.key(id), drop_key);
+
+    rig.state.dispatch(Action::FocusOutput { id: rig.out_b });
+    let (_final_win, final_id) = rig.map_late(app, false);
+    assert_eq!(rig.key(final_id), launch_key);
 }

@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use kylver_core::{
-    Action, CloseOverviewMode, Effect, GesturePhase, OutputId, OverviewItemId,
+    Action, ActiveGrab, CloseOverviewMode, Effect, GesturePhase, OutputId, OverviewItemId,
     OverviewTargetAction, Size, WindowId, WindowSizeHints, WorkspaceKey,
 };
 
@@ -190,6 +190,34 @@ impl KylverState {
         }
     }
 
+    fn can_clear_pending_for_output_move(&self, window: WindowId, output: OutputId) -> bool {
+        self.core.output(output).is_some_and(|o| o.is_independent())
+            && self.core.window(window).is_some_and(|w| !w.stashed)
+    }
+
+    fn clear_pending_if_unstashed(&mut self, id: WindowId) {
+        if self.core.window(id).is_some_and(|w| !w.stashed) {
+            self.clear_pending_initial_routing(id);
+        }
+    }
+
+    fn clear_pending_ended_move_grab(&mut self) {
+        let Some(ActiveGrab::Move {
+            window,
+            origin_output,
+            hovered_output: Some(target_out),
+            ..
+        }) = self.core.active_grab()
+        else {
+            return;
+        };
+        let (window, origin_output, target_out) = (*window, *origin_output, *target_out);
+        if target_out != origin_output && self.can_clear_pending_for_output_move(window, target_out)
+        {
+            self.clear_pending_initial_routing(window);
+        }
+    }
+
     fn update_pending_placement(&mut self, action: &Action) {
         if self.core.is_locked() {
             return;
@@ -203,24 +231,20 @@ impl KylverState {
             }
             Action::MoveFocusedToWorkspace(_) => {
                 if let Some(focused) = self.core.focused_window() {
-                    self.clear_pending_initial_routing(focused);
+                    self.clear_pending_if_unstashed(focused);
                 }
             }
             Action::MoveWindowsToWorkspace { windows, .. } => {
                 for id in windows {
-                    self.clear_pending_initial_routing(*id);
+                    self.clear_pending_if_unstashed(*id);
                 }
             }
             Action::MoveWindowToOutput { window, output } => {
-                if self
-                    .core
-                    .output(*output)
-                    .is_some_and(|o| o.is_independent())
-                    && self.core.window(*window).is_some_and(|w| !w.stashed)
-                {
+                if self.can_clear_pending_for_output_move(*window, *output) {
                     self.clear_pending_initial_routing(*window);
                 }
             }
+            Action::EndGrab => self.clear_pending_ended_move_grab(),
             Action::CloseOverview {
                 mode: CloseOverviewMode::PullToCurrent,
             } => self.clear_pending_pulled_overview_window(),
