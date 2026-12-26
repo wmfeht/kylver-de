@@ -94,12 +94,12 @@ pub const START_MENU_SLICES: &[ServiceSlice] = &[
 ];
 
 pub const SHELF_WIDTH: f32 = 744.0;
-pub const SHELF_ONE_ROW_HEIGHT: f32 = 232.0;
-pub const SHELF_TWO_ROW_HEIGHT: f32 = 326.0;
+pub const SHELF_ONE_ROW_HEIGHT: f32 = 210.0;
+pub const SHELF_TWO_ROW_HEIGHT: f32 = 304.0;
 pub const SHELF_COLUMNS: usize = 5;
 pub const MAX_SHELF_SLOTS: usize = kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS;
 pub const SHELF_HEADER_HEIGHT: f32 = 52.0;
-pub const SHELF_HEADING_HEIGHT: f32 = 36.0;
+pub const SHELF_TOP_INSET: f32 = 14.0;
 pub const SHELF_TILE_HEIGHT: f32 = 86.0;
 pub const SHELF_BOTTOM_INSET: f32 = 14.0;
 pub const SHELF_FOOTER_HEIGHT: f32 = 40.0;
@@ -119,7 +119,6 @@ pub const OMACAST_HEIGHT: f32 = SHELF_TWO_ROW_HEIGHT;
 pub const COMPACT_WIDTH_THRESHOLD: f32 = 520.0;
 
 pub const ALL_APPS_BUTTON_KEY: &str = "startmenu-all-apps-btn";
-pub const EDIT_PINS_BUTTON_KEY: &str = "startmenu-edit-pins-btn";
 pub const SHELF_CONTAINER_KEY: &str = "startmenu-pin-shelf";
 
 /// Stable Rune element key for the search query input field.
@@ -130,8 +129,13 @@ pub const MENU_VIEWPORT_KEY: &str = "startmenu-menu-list";
 pub const PINNED_VIEWPORT_KEY: &str = "startmenu-pinned-grid";
 /// Stable Rune element key for the Browse / Search full-width scrollable list viewport.
 pub const LIST_VIEWPORT_KEY: &str = "startmenu-list";
+pub const SETTINGS_BUTTON_KEY: &str = "startmenu-settings-btn";
 /// Stable Rune element key for the footer Lock shortcut button.
 pub const LOCK_BUTTON_KEY: &str = "startmenu-lock-btn";
+pub const SUSPEND_BUTTON_KEY: &str = "startmenu-suspend-btn";
+pub const LOGOUT_BUTTON_KEY: &str = "startmenu-logout-btn";
+pub const REBOOT_BUTTON_KEY: &str = "startmenu-reboot-btn";
+pub const SHUTDOWN_BUTTON_KEY: &str = "startmenu-shutdown-btn";
 
 /// Synthetic collapsible folder identifier for Recent Files in the Home left column.
 pub const RECENT_FOLDER_ID: &str = "__recent__";
@@ -364,6 +368,52 @@ pub struct ContextMenuState {
     /// Pointer press anchor used by `rune_kit::context_menu`.
     pub point: PointerPress,
 }
+
+pub struct FooterPowerAction {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub tooltip: &'static str,
+    pub kind: PowerActionKind,
+    pub danger: bool,
+}
+
+pub const FOOTER_POWER_ACTIONS: &[FooterPowerAction] = &[
+    FooterPowerAction {
+        key: LOCK_BUTTON_KEY,
+        label: "Lock",
+        tooltip: "Lock the active desktop session",
+        kind: PowerActionKind::Lock,
+        danger: false,
+    },
+    FooterPowerAction {
+        key: SUSPEND_BUTTON_KEY,
+        label: "Suspend",
+        tooltip: "Put the machine into sleep state",
+        kind: PowerActionKind::Suspend,
+        danger: false,
+    },
+    FooterPowerAction {
+        key: LOGOUT_BUTTON_KEY,
+        label: "Log Out",
+        tooltip: "Exit the current Kylver session",
+        kind: PowerActionKind::Logout,
+        danger: false,
+    },
+    FooterPowerAction {
+        key: REBOOT_BUTTON_KEY,
+        label: "Reboot",
+        tooltip: "Restart the machine",
+        kind: PowerActionKind::Reboot,
+        danger: false,
+    },
+    FooterPowerAction {
+        key: SHUTDOWN_BUTTON_KEY,
+        label: "Shut Down",
+        tooltip: "Power off the machine",
+        kind: PowerActionKind::Shutdown,
+        danger: true,
+    },
+];
 
 /// Converts a launcher [`PowerActionKind`] into the canonical [`SessionPowerAction`].
 #[must_use]

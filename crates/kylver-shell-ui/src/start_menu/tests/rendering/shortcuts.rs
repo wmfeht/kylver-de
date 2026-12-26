@@ -5,7 +5,6 @@ use kylver_protocol::ipc::KeybindSummary;
 
 struct PinHintCase {
     pin_count: usize,
-    expected_meta: &'static str,
     expected_footer: &'static str,
 }
 
@@ -97,9 +96,15 @@ fn assert_pin_count_hints(case: &PinHintCase) {
     let a11y_json = menu.panel.cpu_runtime().runtime().a11y_json();
 
     assert_eq!(
-        element_text(&els, "startmenu-pinned-meta").as_deref(),
-        Some(case.expected_meta),
-        "pin_count={}",
+        element_text(&els, "startmenu-pinned-meta"),
+        None,
+        "pin_count={} must omit redundant PINNED count meta",
+        case.pin_count
+    );
+    assert_eq!(
+        element_text(&els, "startmenu-result-count"),
+        None,
+        "pin_count={} must omit redundant footer item count badge",
         case.pin_count
     );
     assert_eq!(
@@ -156,22 +161,18 @@ fn pin_shortcut_hints_match_occupied_slots_for_list_and_tiles() {
     let cases = [
         PinHintCase {
             pin_count: 0,
-            expected_meta: "0 pinned",
             expected_footer: "←↑↓→ Navigate · Esc Close",
         },
         PinHintCase {
             pin_count: 1,
-            expected_meta: "1/10",
             expected_footer: "←↑↓→ Navigate · ↵ Launch App 1 · Alt+Arrows Move · Ctrl+1 Pin · Esc Close",
         },
         PinHintCase {
             pin_count: 6,
-            expected_meta: "6/10",
             expected_footer: "←↑↓→ Navigate · ↵ Launch App 1 · Alt+Arrows Move · Ctrl+1–6 Pins · Esc Close",
         },
         PinHintCase {
             pin_count: 10,
-            expected_meta: "10/10 · Full",
             expected_footer: "←↑↓→ Navigate · ↵ Launch App 1 · Alt+Arrows Move · Ctrl+1–0 Pins · Esc Close",
         },
     ];

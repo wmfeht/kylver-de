@@ -146,7 +146,14 @@ fn panel_background_click_absorbs_without_dismissing_and_preserves_child_clicks(
     assert!(menu.state().query.text.is_empty());
     assert!(menu.actions().is_empty());
 
-    menu.click("startmenu-pinned-heading", FRAME);
+    // Click a non-interactive empty region inside `startmenu-panel` (the shelf padding area).
+    let ([px, py, pw, _], _) = menu
+        .panel
+        .cpu_runtime()
+        .runtime()
+        .presented("startmenu-panel")
+        .expect("startmenu-panel rect");
+    menu.click_at((px + pw * 0.5, py + SHELF_HEADER_HEIGHT + 8.0), FRAME);
 
     assert!(
         menu.state().visible,
@@ -179,9 +186,9 @@ fn panel_background_click_absorbs_without_dismissing_and_preserves_child_clicks(
         menu.panel
             .cpu_runtime()
             .runtime()
-            .find("startmenu-settings-btn")
-            .is_none(),
-        "duplicate footer Settings button must not be rendered"
+            .find(SETTINGS_BUTTON_KEY)
+            .is_some(),
+        "footer Settings button must be rendered"
     );
 
     menu.click(ALL_APPS_BUTTON_KEY, FRAME);

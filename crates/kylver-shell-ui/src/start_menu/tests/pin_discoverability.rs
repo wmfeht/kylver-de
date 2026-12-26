@@ -259,7 +259,15 @@ fn inline_pin_and_unpin_buttons_act_without_launching_and_return_home_focus_when
     menu.press(Key::Escape);
     assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
 
-    menu.click(EDIT_PINS_BUTTON_KEY, FRAME);
+    assert!(
+        menu.panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-edit-pins-btn")
+            .is_none()
+    );
+    menu.update(|s| s.toggle_edit_pins(None));
+    menu.frame(FRAME);
     for id in ["apps.foot", "apps.firefox", "apps.btop"] {
         let key = pin_remove_key(id);
         menu.click(&key, FRAME);
@@ -383,7 +391,8 @@ fn context_menu_exposes_accessible_pin_and_unpin_labels_and_refuses_non_pinnable
     );
 
     menu.press(Key::Escape);
-    menu.click(EDIT_PINS_BUTTON_KEY, FRAME);
+    menu.update(|s| s.toggle_edit_pins(None));
+    menu.frame(FRAME);
     let a11y_json = menu.panel.cpu_runtime().runtime().a11y_json();
     assert!(
         a11y_json.contains("Unpin Foot Terminal"),

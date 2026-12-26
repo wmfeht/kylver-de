@@ -26,6 +26,7 @@ pub(crate) struct IconTileSpec {
     pub(super) box_size: f32,
     pub(super) glyph_size: f32,
     pub(super) selected: bool,
+    pub(super) unboxed: bool,
 }
 
 impl IconTileSpec {
@@ -34,7 +35,13 @@ impl IconTileSpec {
             box_size,
             glyph_size,
             selected,
+            unboxed: false,
         }
+    }
+
+    pub(crate) const fn unboxed(mut self) -> Self {
+        self.unboxed = true;
+        self
     }
 }
 
@@ -69,10 +76,12 @@ fn finish_icon_tile(look: &KylverLook, spec: IconTileSpec, fill: Color, child: E
         .h(spec.box_size)
         .center()
         .radius(tile_radius(look, spec.box_size))
-        .fill(fill)
         .a11y_hidden()
         .child(child);
-    if spec.selected {
+    if fill.a > 0.0 {
+        tile = tile.fill(fill);
+    }
+    if spec.selected && !spec.unboxed {
         tile = tile.border(1.0, look.kit.c.border_focus);
     }
     tile
@@ -101,9 +110,13 @@ fn render_override_icon_tile(
 ) -> Option<El> {
     let kit = &look.kit;
     let parsed = query.icon_override.and_then(AppIconOverride::parse)?;
-    let badge_bg = accent_badge_bg(look, accent, spec.selected);
     match parsed {
         AppIconOverride::Emoji(emoji) => {
+            let badge_bg = if spec.unboxed && accent.is_none() {
+                Color::TRANSPARENT
+            } else {
+                accent_badge_bg(look, accent, spec.selected)
+            };
             let font = scaled_font(
                 look,
                 TextStyle {
@@ -120,6 +133,11 @@ fn render_override_icon_tile(
         }
         AppIconOverride::Glyph(ref id) => {
             let icon_name = IconName::from_id(id)?;
+            let badge_bg = if spec.unboxed {
+                Color::TRANSPARENT
+            } else {
+                accent_badge_bg(look, accent, spec.selected)
+            };
             let fg = icon_fg(look, accent, spec.selected);
             Some(finish_icon_tile(
                 look,
@@ -138,9 +156,13 @@ fn render_monogram_tile(
     accent: Option<Color>,
 ) -> El {
     let kit = &look.kit;
-    let bg = match accent {
-        Some(c) => kit.alpha(c, if spec.selected { 0.28 } else { 0.18 }),
-        None => kit.alpha(look.accent, if spec.selected { 0.24 } else { 0.14 }),
+    let bg = if spec.unboxed {
+        Color::TRANSPARENT
+    } else {
+        match accent {
+            Some(c) => kit.alpha(c, if spec.selected { 0.28 } else { 0.18 }),
+            None => kit.alpha(look.accent, if spec.selected { 0.24 } else { 0.14 }),
+        }
     };
     let fg = accent.unwrap_or(if spec.selected {
         look.text_accent
@@ -204,7 +226,11 @@ pub(crate) fn render_resolved_app_icon(
     if icon.spec.name == IconName::AppWindow && !icon.explicit {
         return render_monogram_tile(look, query.label, spec, accent);
     }
-    let bg = accent_badge_bg(look, accent, spec.selected);
+    let bg = if spec.unboxed {
+        Color::TRANSPARENT
+    } else {
+        accent_badge_bg(look, accent, spec.selected)
+    };
     let fg = icon_fg(look, accent, spec.selected);
     let child = icons::render_icon(icon.spec.art, spec.glyph_size, fg);
     finish_icon_tile(look, spec, bg, child)

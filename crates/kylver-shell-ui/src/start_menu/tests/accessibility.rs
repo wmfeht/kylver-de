@@ -130,26 +130,22 @@ fn assert_action_menu_roundtrip(menu: &mut MenuPanel) {
     assert_active_matches(&after_menu, &row_element_key(0), LIST_VIEWPORT_KEY);
 }
 
+fn assert_home_a11y(home: &A11ySnapshot) {
+    assert_active_matches(home, &pinned_tile_key("apps.foot"), SHELF_CONTAINER_KEY);
+    assert_eq!(
+        home.by_key(QUERY_FIELD_KEY).description(),
+        Some("Pinned shelf. Arrow keys navigate, Alt+Arrows move, Ctrl+1 through Ctrl+0 launch")
+    );
+    assert!(home.find_by_key("startmenu-pinned-meta").is_none());
+    assert!(home.find_by_key("startmenu-result-count").is_none());
+}
+
 #[test]
 fn home_pinned_query_result_action_menu_and_back_preserve_a11y_contract() {
     let mut menu = a11y_menu();
 
     let home = A11ySnapshot::capture(&mut menu);
-    let pinned_len = menu.state().pinned_tiles.len();
-    assert_active_matches(&home, &pinned_tile_key("apps.foot"), SHELF_CONTAINER_KEY);
-    assert_position(
-        &home,
-        (SHELF_CONTAINER_KEY, &pinned_tile_key("apps.foot")),
-        (1, pinned_len),
-    );
-    assert_eq!(
-        home.by_key(QUERY_FIELD_KEY).description(),
-        Some("Pinned shelf. Arrow keys navigate, Alt+Arrows move, Ctrl+1 through Ctrl+0 launch")
-    );
-    assert_eq!(
-        home.by_key("startmenu-pinned-meta").label(),
-        Some(format!("{pinned_len}/{MAX_SHELF_SLOTS}").as_str())
-    );
+    assert_home_a11y(&home);
 
     menu.type_text("btop");
     let search = A11ySnapshot::capture(&mut menu);
@@ -232,19 +228,20 @@ fn recent_folder_exposes_expanded_state_and_updates_positions() {
     );
 }
 
+fn assert_empty_search_a11y(empty: &A11ySnapshot) {
+    assert_eq!(empty.focused_key(), Some(QUERY_FIELD_KEY));
+    assert_eq!(empty.active_descendant_key(QUERY_FIELD_KEY), None);
+    assert!(empty.controls_keys(QUERY_FIELD_KEY).is_empty());
+}
+
 #[test]
 fn empty_results_command_mode_and_empty_pins_expose_polite_status_and_tab_help() {
     let mut menu = a11y_menu();
 
     menu.type_text("zzznomatch");
     let empty = A11ySnapshot::capture(&mut menu);
-    assert_eq!(empty.focused_key(), Some(QUERY_FIELD_KEY));
-    assert_eq!(empty.active_descendant_key(QUERY_FIELD_KEY), None);
-    assert!(empty.controls_keys(QUERY_FIELD_KEY).is_empty());
-    let empty_count = empty.by_key("startmenu-result-count");
-    assert_eq!(empty_count.role(), Role::Status);
-    assert_eq!(empty_count.live(), Some(Live::Polite));
-    assert_eq!(empty_count.label(), Some("0 matches"));
+    assert_empty_search_a11y(&empty);
+    assert_count_status(&empty, "0 matches");
     let has_empty_status = empty.tree.nodes.iter().any(|(_, node)| {
         node.role() == Role::Status
             && node.live() == Some(Live::Polite)
