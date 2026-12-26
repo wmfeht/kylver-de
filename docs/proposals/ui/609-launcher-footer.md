@@ -6,23 +6,29 @@ At narrow widths, the launcher footer runs out of room beside the system actions
 
 ## Design comparison
 
-Both widths keep Open and Move together, with Ctrl shortcuts on the tiles. The selected app has its own label so a longer name never becomes part of a shortcut.
+The launcher opens five tiles wide at 744 px. Adding a sixth pin starts a second row without moving the first five. At 640 px the tiles narrow, and the Open and Move hints still fit beside the app name.
 
-### Pinned launcher at 640 px with fixed Open and Move hints
-
-| Rounded corners · Inter | Square corners · FiraCode Nerd Font |
-| :---: | :---: |
-| [![Pinned launcher at 640 px with fixed Open and Move hints — rounded corners, Inter](./images/609-launcher-footer-rounded.webp)](./images/609-launcher-footer-rounded.webp) | [![Pinned launcher at 640 px with fixed Open and Move hints — square corners, FiraCode Nerd Font](./images/609-launcher-footer-square.webp)](./images/609-launcher-footer-square.webp) |
-
-### Pinned launcher at 744 px with keyboard focus on Foot Terminal
+### Five pins in one row · 744 × 210 px
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Pinned launcher at 744 px with keyboard focus on Foot Terminal — rounded corners, Inter](./images/643-launcher-grid-rounded.webp)](./images/643-launcher-grid-rounded.webp) | [![Pinned launcher at 744 px with keyboard focus on Foot Terminal — square corners, FiraCode Nerd Font](./images/643-launcher-grid-square.webp)](./images/643-launcher-grid-square.webp) |
+| [![Five pins in one row · 744 × 210 px — rounded corners, Inter](./images/609-launcher-single-row-rounded.webp)](./images/609-launcher-single-row-rounded.webp) | [![Five pins in one row · 744 × 210 px — square corners, FiraCode Nerd Font](./images/609-launcher-single-row-square.webp)](./images/609-launcher-single-row-square.webp) |
+
+### Six pins in two rows · 744 × 304 px
+
+| Rounded corners · Inter | Square corners · FiraCode Nerd Font |
+| :---: | :---: |
+| [![Six pins in two rows · 744 × 304 px — rounded corners, Inter](./images/643-launcher-grid-rounded.webp)](./images/643-launcher-grid-rounded.webp) | [![Six pins in two rows · 744 × 304 px — square corners, FiraCode Nerd Font](./images/643-launcher-grid-square.webp)](./images/643-launcher-grid-square.webp) |
+
+### Six pins at a narrower width · 640 × 304 px
+
+| Rounded corners · Inter | Square corners · FiraCode Nerd Font |
+| :---: | :---: |
+| [![Six pins at a narrower width · 640 × 304 px — rounded corners, Inter](./images/609-launcher-footer-rounded.webp)](./images/609-launcher-footer-rounded.webp) | [![Six pins at a narrower width · 640 × 304 px — square corners, FiraCode Nerd Font](./images/609-launcher-footer-square.webp)](./images/609-launcher-footer-square.webp) |
 
 ## Walkthrough and verification
 
-Compare 640 and 744 px with short and long app names. Check that Open and Move stay clear of the six system actions. In All apps, verify the focused app against [#643](./643-launcher-selection.md).
+Open with five pins, then add a sixth. Check that the window grows downward and the first row stays in place. Repeat at 640 px with a long app name and check that Open and Move stay clear of all six system actions. In All apps, verify the focused app against [#643](./643-launcher-selection.md).
 
 Start with the offline scene in a built checkout, then exercise the state described above:
 
