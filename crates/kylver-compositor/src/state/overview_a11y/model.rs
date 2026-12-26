@@ -403,11 +403,21 @@ fn format_search_description(
     if input.window_count == 0 && input.ghost_count == 0 {
         return format_empty_description(input);
     }
-    if input.stash_only {
-        "Stash filter active. Arrow keys select, Enter restores, Esc shows all windows.".to_owned()
+    let esc_hint = if input.query.is_empty() {
+        if input.stash_only {
+            "Esc shows all windows."
+        } else {
+            "Esc cancels."
+        }
     } else {
-        "Global overview. Arrow keys select, Enter activates, Shift+Enter moves here, Esc cancels."
-            .to_owned()
+        "Esc clears filter."
+    };
+    if input.stash_only {
+        format!("Stash filter active. Arrow keys select, Enter restores, {esc_hint}")
+    } else {
+        format!(
+            "Global overview. Arrow keys select, Enter activates, Shift+Enter moves here, {esc_hint}"
+        )
     }
 }
 
@@ -438,12 +448,13 @@ fn collect_options(state: &KylverState, show_outputs: bool) -> CollectedOptions 
     let total = overview.filtered_items.len();
     let origin_ws = overview.origin_workspace.max(1);
     let origin_dest = format_origin_dest(state, show_outputs);
-    let is_filtered = !overview.filter_query.trim().is_empty();
+    let is_filtered = !overview.filter_query.is_empty();
     let mut options = Vec::with_capacity(total);
     let mut window_count = 0usize;
     let mut ghost_count = 0usize;
 
-    for (position, item) in overview.filtered_items.iter().enumerate() {
+    for (index, item) in overview.filtered_items.iter().enumerate() {
+        let position = index + 1;
         let selected = overview.selected_item.as_ref() == Some(item);
         let opt = match item {
             OverviewItemId::Window(win_id) => {
@@ -596,7 +607,7 @@ fn build_window_option(
 ) -> OverviewA11yOption {
     let (app_id, title) = window_metadata(state, win_id);
     let app_label = catalog_name_for_window(state, &app_id)
-        .unwrap_or_else(|| resolve_window_app_label(&app_id, &title, state, win_id));
+        .unwrap_or_else(|| resolve_window_app_label(&app_id, state, win_id));
     let badge = state.overview_badge_for_window(win_id);
 
     if state.core.is_window_stashed(win_id) {
@@ -653,17 +664,14 @@ fn build_stashed_window_option(
     let location = input
         .plan
         .map_or_else(|| "Stash".to_owned(), StashRestorePlan::source_label);
-    let missing = input.plan.is_none_or(StashRestorePlan::destination_missing);
-    let (action_label, hint) = if missing {
-        let note = input
-            .plan
-            .and_then(StashRestorePlan::fallback_note)
-            .unwrap_or_else(|| "No active output available.".to_owned());
-        ("Cannot restore", note)
-    } else if let Some(plan) = input.plan {
-        ("Restore", stash_restore_hint(plan))
-    } else {
-        ("Restore", "Enter restores window.".to_owned())
+    let (action_label, hint, missing) = match input.plan {
+        Some(plan) if !plan.destination_missing() => ("Restore", stash_restore_hint(plan), false),
+        plan => (
+            "Cannot restore",
+            plan.and_then(StashRestorePlan::fallback_note)
+                .unwrap_or_else(|| "No active output available.".to_owned()),
+            true,
+        ),
     };
     OverviewA11yOption {
         item: OverviewItemId::Window(input.win_id),
@@ -745,12 +753,7 @@ fn window_metadata(state: &KylverState, win_id: WindowId) -> (String, String) {
     )
 }
 
-fn resolve_window_app_label(
-    app_id: &str,
-    _title: &str,
-    state: &KylverState,
-    win_id: WindowId,
-) -> String {
+fn resolve_window_app_label(app_id: &str, state: &KylverState, win_id: WindowId) -> String {
     let leaf = app_id.rsplit(['.', '/']).next().unwrap_or(app_id).trim();
     if !leaf.is_empty() {
         return leaf.to_owned();

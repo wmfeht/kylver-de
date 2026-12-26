@@ -200,23 +200,21 @@ impl OverviewA11yBridge {
         if !force && self.last_snapshot.as_ref() == Some(&snapshot) {
             return;
         }
-        let prev_announcement = self
-            .last_snapshot
-            .as_ref()
-            .map(|prev| prev.announcement.as_str());
-        let announcement_changed = prev_announcement != Some(snapshot.announcement.as_str());
         let (update, targets) = build_tree_update(&snapshot, &mut self.node_ids, viewport);
         self.targets = targets;
         #[cfg(test)]
         {
-            if announcement_changed {
+            let prev_announcement = self
+                .last_snapshot
+                .as_ref()
+                .map(|prev| prev.announcement.as_str());
+            if prev_announcement != Some(snapshot.announcement.as_str()) {
                 self.announcement_history
                     .push(snapshot.announcement.clone());
             }
             self.last_tree = Some(update.clone());
             self.update_count += 1;
         }
-        let _ = announcement_changed;
         self.last_snapshot = Some(snapshot);
         if let Some(adapter) = self.ensure_adapter() {
             adapter.update(update, viewport, true);

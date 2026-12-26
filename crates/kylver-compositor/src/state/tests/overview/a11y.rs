@@ -42,10 +42,25 @@ impl<'a> TreeView<'a> {
 
     fn assert_status(&self, expected: &str) {
         let status = self.by_key(STATUS_KEY);
-        assert_eq!(status.role(), Role::Status);
-        assert_eq!(status.live(), Some(Live::Polite));
-        assert!(status.is_live_atomic());
-        assert_eq!(status.label(), Some(expected));
+        assert_eq!(
+            (
+                status.role(),
+                status.live(),
+                status.is_live_atomic(),
+                status.label(),
+            ),
+            (Role::Status, Some(Live::Polite), true, Some(expected))
+        );
+    }
+
+    fn assert_option_pos(&self, key: &str, position: usize, total: usize) -> &'a Node {
+        let node = self.by_key(key);
+        assert_eq!(
+            (node.position_in_set(), node.size_of_set()),
+            (Some(position), Some(total)),
+            "unexpected position for `{key}`"
+        );
+        node
     }
 }
 
@@ -62,12 +77,27 @@ fn firefox_catalog_entry() -> AppCatalogEntry {
     }
 }
 
+fn fire_catalog_entry() -> AppCatalogEntry {
+    AppCatalogEntry {
+        desktop_id: "fire.desktop".to_owned(),
+        name: "Fire".to_owned(),
+        app_id: "fire".to_owned(),
+        ..AppCatalogEntry::default()
+    }
+}
+
 fn foot_catalog_entry() -> AppCatalogEntry {
     AppCatalogEntry {
         desktop_id: "foot.desktop".to_owned(),
         name: "Foot Terminal".to_owned(),
         app_id: "foot".to_owned(),
         ..AppCatalogEntry::default()
+    }
+}
+
+fn assert_contains_all(actual: &str, expected: &[&str]) {
+    for needle in expected {
+        assert!(actual.contains(needle), "expected `{needle}` in `{actual}`");
     }
 }
 
@@ -138,54 +168,125 @@ fn mixed_results_expose_app_title_action_location_and_position() {
     let (_display, mut state, ws1_win, ws2_win) = seed_two_workspace_overview();
     let view = view_of(&state);
     view.assert_status("2 windows");
-    assert_eq!(
-        view.active_descendant_key(),
-        Some(format!("overview-window-{}", ws1_win.0).as_str())
-    );
+    let ws1_key = format!("overview-window-{}", ws1_win.0);
+    view.assert_option_pos(&ws1_key, 1, 2);
+    assert_eq!(view.active_descendant_key(), Some(ws1_key.as_str()));
 
     let ws2_key = format!("overview-window-{}", ws2_win.0);
-    let ws2_node = view.by_key(&ws2_key);
-    assert_eq!(ws2_node.position_in_set(), Some(1));
-    assert_eq!(ws2_node.size_of_set(), Some(2));
+    let ws2_node = view.assert_option_pos(&ws2_key, 2, 2);
     let ws2_label = ws2_node.label().expect("ws2 label");
-    assert!(ws2_label.contains("Switch to"), "got {ws2_label}");
-    assert!(ws2_label.contains("foot"), "got {ws2_label}");
-    assert!(ws2_label.contains("Build Log"), "got {ws2_label}");
-    assert!(ws2_label.contains("Workspace 2"), "got {ws2_label}");
+    assert_contains_all(
+        ws2_label,
+        &["Switch to", "foot", "Build Log", "Workspace 2"],
+    );
     let ws2_desc = ws2_node.description().expect("ws2 description");
-    assert!(
-        ws2_desc.contains("Shift+Enter moves to Workspace 1"),
-        "got {ws2_desc}"
+    assert_contains_all(
+        ws2_desc,
+        &["Shift+Enter moves to Workspace 1", "Delete closes."],
     );
 
     // Navigating between options updates active_descendant without re-announcing the count.
     let announcements_before_nav = state.overview_a11y.announcement_history().len();
     state.dispatch(Action::OverviewMoveSelection(OverviewDirection::Right));
     let view = view_of(&state);
-    assert_eq!(view.active_descendant_key(), Some(ws2_key.as_str()));
-    assert_eq!(view.by_key(&ws2_key).is_selected(), Some(true));
     assert_eq!(
-        state.overview_a11y.announcement_history().len(),
-        announcements_before_nav
+        (
+            view.active_descendant_key(),
+            view.by_key(&ws2_key).is_selected(),
+            state.overview_a11y.announcement_history().len(),
+        ),
+        (Some(ws2_key.as_str()), Some(true), announcements_before_nav)
     );
+}
 
+#[test]
+fn filtered_mixed_results_expose_ghost_card_and_hide_delete() {
+    let (_display, mut state, ws1_win, _) = seed_two_workspace_overview();
+    let ws1_key = format!("overview-window-{}", ws1_win.0);
+    state.dispatch(Action::SyncAppCatalog(vec![
+        firefox_catalog_entry(),
+        fire_catalog_entry(),
+    ]));
     state.dispatch(Action::OverviewSetFilter("fire".to_owned()));
+
     let view = view_of(&state);
-    let ghost_opt = state
+    let ghost = state
         .overview_a11y
         .last_snapshot()
         .expect("snapshot")
         .options
         .iter()
-        .find(|opt| matches!(opt.item, OverviewItemId::GhostApp(_)));
-    if let Some(ghost) = ghost_opt {
-        let label = view.by_key(&ghost.author_id).label().expect("ghost label");
-        assert!(label.contains("Launch Firefox"), "got {label}");
-        assert!(label.contains("Launch on Workspace 1"), "got {label}");
-        view.assert_status("1 app to launch, 1 window");
-    } else {
-        view.assert_status("1 of 2 windows");
-    }
+        .find(|opt| matches!(opt.item, OverviewItemId::GhostApp(_)))
+        .expect("exact-match unopened catalog entry should produce a ghost card");
+    let ghost_node = view.assert_option_pos(&ghost.author_id, 2, 2);
+    let label = ghost_node.label().expect("ghost label");
+    assert_contains_all(label, &["Launch Fire", "Launch on Workspace 1"]);
+    view.assert_status("1 app to launch, 1 window");
+
+    let filtered_search_desc = view
+        .by_key(SEARCH_FIELD_KEY)
+        .description()
+        .expect("search desc");
+    assert!(
+        filtered_search_desc.contains("Esc clears filter."),
+        "got {filtered_search_desc}"
+    );
+    let filtered_ws1_desc = view.by_key(&ws1_key).description().expect("ws1 desc");
+    assert!(
+        !filtered_ws1_desc.contains("Delete closes."),
+        "filtered window must not advertise Delete: {filtered_ws1_desc}"
+    );
+}
+
+#[test]
+fn filtered_stash_and_global_search_descriptions_match_escape_order() {
+    let (_display, mut state, _, ws2_win) = seed_two_workspace_overview();
+    let global_desc = view_of(&state)
+        .by_key(SEARCH_FIELD_KEY)
+        .description()
+        .expect("search desc");
+    assert!(global_desc.contains("Esc cancels."), "got {global_desc}");
+
+    state.dispatch(Action::OverviewSetFilter("foot ".to_owned()));
+    let view = view_of(&state);
+    let search_desc = view
+        .by_key(SEARCH_FIELD_KEY)
+        .description()
+        .expect("search desc");
+    assert!(
+        search_desc.contains("Esc clears filter."),
+        "got {search_desc}"
+    );
+    let ws2_desc = view
+        .by_key(&format!("overview-window-{}", ws2_win.0))
+        .description()
+        .expect("ws2 desc");
+    assert!(
+        !ws2_desc.contains("Delete closes."),
+        "filtered query must not advertise Delete: {ws2_desc}"
+    );
+
+    let stashed_win = add_window(&mut state, "foot", "Stashed Shell");
+    state.dispatch(Action::StashWindow(stashed_win));
+    state.dispatch(Action::OverviewSetStashFilter(true));
+    let stash_filtered_desc = view_of(&state)
+        .by_key(SEARCH_FIELD_KEY)
+        .description()
+        .expect("stash search desc");
+    assert!(
+        stash_filtered_desc.contains("Esc clears filter."),
+        "got {stash_filtered_desc}"
+    );
+
+    state.dispatch(Action::OverviewFilterClear);
+    let stash_unfiltered_desc = view_of(&state)
+        .by_key(SEARCH_FIELD_KEY)
+        .description()
+        .expect("stash unfiltered desc");
+    assert!(
+        stash_unfiltered_desc.contains("Esc shows all windows."),
+        "got {stash_unfiltered_desc}"
+    );
 }
 
 #[test]
@@ -338,12 +439,14 @@ fn a11y_click_actions_toggle_stash_confirm_option_and_reject_stale_or_invalid() 
         data,
     };
 
-    assert!(!state.dispatch_overview_a11y_action(req(opt_id, A11yAction::Focus, None)));
-    assert!(!state.dispatch_overview_a11y_action(req(
-        opt_id,
-        A11yAction::Click,
-        Some(ActionData::NumericValue(1.0)),
-    )));
+    assert!(
+        !state.dispatch_overview_a11y_action(req(opt_id, A11yAction::Focus, None))
+            && !state.dispatch_overview_a11y_action(req(
+                opt_id,
+                A11yAction::Click,
+                Some(ActionData::NumericValue(1.0)),
+            ))
+    );
     assert!(state.dispatch_overview_a11y_action(req(stash_id, A11yAction::Click, None)));
     assert!(state.core.overview().stash_only);
 
