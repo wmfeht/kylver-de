@@ -78,6 +78,41 @@ Kylver `xxl` resolves to 36 by default. Copying the Strata token name would add 
 
 **Worked check.** In the first row above, the 37 px text block starts at y=410 and the 24 px switch starts at y=416.5. Both centers are **428.5**. The next two rows repeat at a 58 px interval. In the [delete dialog](./images/delete-tokyo-night-60.webp), Cancel and the wider destructive action both center at y=472.5. These coordinates describe the reference fixture; derive the guides from the available space in Kylver.
 
+### Different controls on one vertical edge
+
+![Four controls of different widths align on the same right edge: a language picker, segmented choice, switch and stepper.](./alignment-controls.webp)
+
+In [wide General](./images/wide-tokyo-night-60.webp), follow the green line down the right side. The language picker (160 px), units selector (348 px), switch (46 px) and numeric stepper (104 px) all **end at x=1278**. Their labels start at x=412. Both guides continue across the section break. The crop removes vertical space only.
+
+The units selector shows why the choice of edge matters. Its frame starts at x=930 and ends at 1278. The last segment ends at 1275 because it sits 3 px inside that frame. Aligning the segment itself to the switch would push the frame 3 px too far right.
+
+**Kylver rule:** Give the parent one trailing guide. Place each control at `guide − outer width`, keeping its own internal padding. Anchor a stepper by its frame, a switch by its track and a picker by its field. When the value changes or a switch moves, the column stays still. In the [stacked layout](./images/general-tokyo-night-60.webp), a full-width field inherits both text and control edges.
+
+### A shared centerline across the top bar
+
+![The breadcrumb text, separators, toolbar glyphs and window controls share y 18. The seven buttons on the right have centers 24 pixels apart.](./alignment-toolbar.webp)
+
+In the [Columns top bar](./images/rune-tokyo-night-60-columns.webp), the dotted line runs through the middle of the 36 px bar at **y=18**. The 24 px button targets start at y=6. Their 16 px icons and the breadcrumb line boxes start at y=10. The regular path, bold current folder and larger slash all use the same 16 px line box. These measurements establish box alignment; check the shaped text baseline separately.
+
+Look at the transition from Settings to Minimize. The seven action and window-control centers run from x=1038 to 1182 in 24 px steps. The gear, short minus stroke and close glyph occupy very different amounts of their icons, yet the spacing stays regular across that boundary. The crop omits the empty middle of the bar.
+
+**Kylver rule:** Use one row center and one slot width for peer actions. In a 30 px bar, a 16 px icon starts at y=7 and a 20 px clock line at y=5. Both center at y=15. Let the title or breadcrumb yield space first. Switching a widget from text to an icon must preserve the row center, adjacent gaps and full-height hit area.
+
+### Sidebar alignment across components
+
+![Browser toggle and place icons share x 17. Settings search and navigation icons share x 57. The label columns and horizontal row centers are marked separately.](./alignment-sidebars.webp)
+
+The two crops use coordinates from their respective original windows. Green marks icon centers, purple marks label starts and amber marks row centers.
+
+- **[Browser sidebar](./images/rune-tokyo-night-60-columns.webp):** The toolbar toggle is 16 px wide at x=9. The four place icons are 17 px wide at x=8.5. They share **x=17** even though the toolbar and sidebar are separate components. Home, Trash, Network and Desktop all start their labels at x=37. In Home, the icon starts at y=46.5 and the 16 px text line at y=47. Both center at y=55. Keep the half-pixel coordinates until output scaling.
+- **[Settings sidebar](./images/general-tokyo-night-60.webp):** The search field and navigation rows span x=37–261. A 16 px search icon at x=49 and the 18 px destination icons at x=48 share **x=57**. Each title and subtitle starts at x=76. The search text starts at x=72, a 4 px difference inside the field. The search icon and navigation icons stay in one column. The General icon centers at y=144, halfway through the combined title and subtitle.
+
+**Kylver rule:** Share the icon center across the header, search and navigation where those regions meet. Give peer labels a common start and reserve a trailing slot for badges or counts. Highlight the whole row without moving its contents. In icon-only mode, recenter the common icon column once for the narrower rail. Check the top toggle and the first and last destinations together.
+
+The guides above held across all four themes at both corner settings. The absolute coordinates belong to the captures; the relationships are what Kylver should preserve.
+
+### Checking alignment
+
 **Review gate.** Compare leading/trailing edges, text baselines and centers (`start + size / 2`) in logical coordinates before rounding. Exclude shadows, focus halos and separator strokes. At 1×, fractional scale and 2×, overlay guides on the rendered result. Expect equal layout positions and allow **at most one physical pixel** of rasterization difference. Inspect the visible ink too: if a glyph looks off-center in an aligned slot, correct its artwork or shared icon metrics once. Keep the hit area and neighboring items fixed. Repeat with both proposal fonts, a wrapped label, a missing icon and each corner style.
 
 ## Type and icons
