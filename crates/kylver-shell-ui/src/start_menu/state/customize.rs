@@ -287,6 +287,22 @@ impl StartMenuState {
         false
     }
 
+    pub fn handle_customize_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(dialog) = self.customize.as_ref() else {
+            return false;
+        };
+        if dialog.is_composing() {
+            return false;
+        }
+        if ev.key == Key::Escape {
+            return self.handle_customize_escape(tx);
+        }
+        if ev.key == Key::Enter {
+            return self.handle_customize_enter(tx);
+        }
+        false
+    }
+
     fn handle_customize_escape(&mut self, tx: &mut Tx) -> bool {
         if tx.key_repeat() {
             return true;
@@ -311,7 +327,9 @@ impl StartMenuState {
         if tx.key_repeat() {
             return true;
         }
-        let in_custom = self.customize.as_ref().is_some_and(|d| d.custom_color_open);
+        let (in_custom, in_emoji) = self.customize.as_ref().map_or((false, false), |d| {
+            (d.custom_color_open, d.emoji_picker_open)
+        });
         if in_custom {
             let applied = self
                 .customize
@@ -322,11 +340,31 @@ impl StartMenuState {
             }
             return true;
         }
+        if in_emoji {
+            self.handle_customize_emoji_enter(tx);
+            return true;
+        }
         let _ = self.commit_customize(Some(tx));
         true
     }
 
-    pub fn handle_customize_glyph_grid_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    fn handle_customize_emoji_enter(&mut self, tx: &mut Tx) {
+        let Some(dialog) = self.customize.as_mut() else {
+            return;
+        };
+        let Some((glyph, _)) = dialog.filtered_emojis().into_iter().next() else {
+            return;
+        };
+        dialog.select_emoji(&glyph);
+        tx.focus(CUSTOMIZE_EMOJI_BUTTON_KEY, true);
+    }
+
+    pub fn handle_customize_glyph_grid_key(
+        &mut self,
+        focused_idx: usize,
+        ev: &KeyEvent,
+        tx: &mut Tx,
+    ) -> bool {
         let Some(dialog) = self.customize.as_mut() else {
             return false;
         };
@@ -334,13 +372,15 @@ impl StartMenuState {
         if total == 0 {
             return false;
         }
+        let current = focused_idx.min(total - 1);
+        dialog.glyph_selected = current;
         if is_activation_key(&ev.key) {
-            if let Some((icon, _)) = CUSTOMIZE_ICON_CHOICES.get(dialog.glyph_selected) {
+            if let Some((icon, _)) = CUSTOMIZE_ICON_CHOICES.get(current) {
                 dialog.select_glyph(*icon);
             }
             return true;
         }
-        let Some(next) = next_glyph_index(dialog.glyph_selected, total, &ev.key) else {
+        let Some(next) = next_glyph_index(current, total, &ev.key) else {
             return false;
         };
         dialog.glyph_selected = next;

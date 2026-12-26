@@ -675,6 +675,38 @@ impl PinDragSource {
     }
 }
 
+enum PinGlyphTarget {
+    Emoji(String),
+    Icon(kylver_kit::icons::AppIconSpec),
+}
+
+fn pin_glyph_target(item: &PinnedItemSummary) -> PinGlyphTarget {
+    let override_icon = item
+        .icon_override
+        .as_deref()
+        .and_then(kylver_services::AppIconOverride::parse);
+    if let Some(kylver_services::AppIconOverride::Emoji(emoji)) = override_icon {
+        return PinGlyphTarget::Emoji(emoji);
+    }
+    if let Some(kylver_services::AppIconOverride::Glyph(id)) = override_icon
+        && let Some(name) = IconName::from_id(&id)
+    {
+        return PinGlyphTarget::Icon(kylver_kit::icons::AppIconSpec::new(name));
+    }
+    let app_id = item.id.strip_prefix("apps.").unwrap_or(&item.id);
+    let label = item.original_label.as_deref().unwrap_or(&item.label);
+    PinGlyphTarget::Icon(kylver_kit::icons::resolve_app_icon(
+        &item.id, app_id, label, false, false, false,
+    ))
+}
+
+fn resolved_pin_glyph(look: &KylverLook, item: &PinnedItemSummary, tint: Color) -> El {
+    match pin_glyph_target(item) {
+        PinGlyphTarget::Emoji(emoji) => text(emoji).font(body_font(look)),
+        PinGlyphTarget::Icon(spec) => kylver_kit::icons::render_icon(spec.art, 14.0, tint),
+    }
+}
+
 fn pin_handle_icon(look: &KylverLook, item: &PinnedItemSummary) -> Option<El> {
     let override_icon = item
         .icon_override
@@ -694,14 +726,7 @@ fn pin_handle_icon(look: &KylverLook, item: &PinnedItemSummary) -> Option<El> {
     let kit = &look.kit;
     let tint = override_color.unwrap_or(kit.c.icon_accent);
     let bg = kit.alpha(tint, 0.18);
-    let glyph = match override_icon {
-        Some(kylver_services::AppIconOverride::Emoji(emoji)) => text(emoji).font(body_font(look)),
-        Some(kylver_services::AppIconOverride::Glyph(id)) => {
-            let name = IconName::from_id(&id).unwrap_or(IconName::AppWindow);
-            look.icon_el(name, 14.0, tint)
-        }
-        None => look.icon_el(IconName::AppWindow, 14.0, tint),
-    };
+    let glyph = resolved_pin_glyph(look, item, tint);
     Some(
         el().size(24.0, 24.0)
             .center()
@@ -1140,5 +1165,65 @@ mod tests {
             "history row ({history_pos:?}) must sit directly below Run a program ({runner_pos:?}) and above confirm power ({confirm_pos:?})"
         );
         rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    }
+
+    #[test]
+    fn pin_glyph_falls_back_to_resolved_app_icon_before_placeholder() {
+        let color_only = PinnedItemSummary {
+            id: "apps.foot".to_owned(),
+            label: "Projects".to_owned(),
+            original_label: Some("Foot Terminal".to_owned()),
+            icon_override: None,
+            color_override: Some("gold".to_owned()),
+            folder_id: None,
+            folder_name: None,
+            available: true,
+        };
+        assert!(matches!(
+            pin_glyph_target(&color_only),
+            PinGlyphTarget::Icon(spec) if spec.name == IconName::Terminal
+        ));
+
+        let missing_glyph = PinnedItemSummary {
+            icon_override: Some("missing-glyph-xyz".to_owned()),
+            ..color_only.clone()
+        };
+        assert!(matches!(
+            pin_glyph_target(&missing_glyph),
+            PinGlyphTarget::Icon(spec) if spec.name == IconName::Terminal
+        ));
+
+        let unknown_app = PinnedItemSummary {
+            id: "apps.totally-unknown-tool".to_owned(),
+            label: "Mystery".to_owned(),
+            original_label: Some("Mystery".to_owned()),
+            icon_override: Some("missing-glyph-xyz".to_owned()),
+            color_override: Some("#12ab34".to_owned()),
+            folder_id: None,
+            folder_name: None,
+            available: true,
+        };
+        assert!(matches!(
+            pin_glyph_target(&unknown_app),
+            PinGlyphTarget::Icon(spec) if spec.name == IconName::AppWindow
+        ));
+
+        let valid_glyph = PinnedItemSummary {
+            icon_override: Some("git-branch".to_owned()),
+            ..color_only.clone()
+        };
+        assert!(matches!(
+            pin_glyph_target(&valid_glyph),
+            PinGlyphTarget::Icon(spec) if spec.name == IconName::GitBranch
+        ));
+
+        let emoji = PinnedItemSummary {
+            icon_override: Some("emoji:🚀".to_owned()),
+            ..color_only
+        };
+        assert!(matches!(
+            pin_glyph_target(&emoji),
+            PinGlyphTarget::Emoji(g) if g == "🚀"
+        ));
     }
 }

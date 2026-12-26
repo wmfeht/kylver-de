@@ -9,27 +9,27 @@ use super::{radius_px, scaled_font};
 use crate::start_menu::state::monogram_for;
 
 #[derive(Clone, Copy)]
-pub(super) struct ItemIconQuery<'a> {
-    pub(super) kind: MenuKind,
-    pub(super) icon_id: &'a str,
-    pub(super) item_id: &'a str,
-    pub(super) app_id: &'a str,
-    pub(super) label: &'a str,
-    pub(super) is_container: bool,
-    pub(super) badge: AppBadge,
-    pub(super) icon_override: Option<&'a str>,
-    pub(super) color_override: Option<&'a str>,
+pub(crate) struct ItemIconQuery<'a> {
+    pub(crate) kind: MenuKind,
+    pub(crate) icon_id: &'a str,
+    pub(crate) item_id: &'a str,
+    pub(crate) app_id: &'a str,
+    pub(crate) label: &'a str,
+    pub(crate) is_container: bool,
+    pub(crate) badge: AppBadge,
+    pub(crate) icon_override: Option<&'a str>,
+    pub(crate) color_override: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct IconTileSpec {
+pub(crate) struct IconTileSpec {
     pub(super) box_size: f32,
     pub(super) glyph_size: f32,
     pub(super) selected: bool,
 }
 
 impl IconTileSpec {
-    pub(super) const fn new(box_size: f32, glyph_size: f32, selected: bool) -> Self {
+    pub(crate) const fn new(box_size: f32, glyph_size: f32, selected: bool) -> Self {
         Self {
             box_size,
             glyph_size,
@@ -44,7 +44,7 @@ struct MenuItemIcon {
     explicit: bool,
 }
 
-pub(super) fn override_accent_color(_look: &KylverLook, raw: Option<&str>) -> Option<Color> {
+pub(crate) fn override_accent_color(_look: &KylverLook, raw: Option<&str>) -> Option<Color> {
     let parsed = raw.and_then(AppColorValue::parse)?;
     let [r, g, b] = parsed.to_rgb();
     Some(kylver_kit::to_rune_color(kylver_tokens::Rgba::from_rgb8(
@@ -186,7 +186,7 @@ fn resolve_menu_item_icon(query: ItemIconQuery<'_>) -> MenuItemIcon {
     }
 }
 
-pub(super) fn render_resolved_app_icon(
+pub(crate) fn render_resolved_app_icon(
     look: &KylverLook,
     query: ItemIconQuery<'_>,
     spec: IconTileSpec,

@@ -32,14 +32,20 @@ mod shelf;
 
 use context::attach_context_menu;
 #[cfg(test)]
+pub(crate) use customize::swatch_check_ink;
+#[cfg(test)]
 pub(crate) use footer::{FOOTER_LOCK_ICON, FooterButtonStyle, footer_button_style};
 use footer::{component_footer_bar, footer_bar};
 use header::header_bar;
 #[cfg(test)]
 pub(crate) use highlights::map_detail_match_ranges;
-use icon_tile::{
-    IconTileSpec, ItemIconQuery, app_icon_tile, override_accent_color, render_resolved_app_icon,
+use icon_tile::app_icon_tile;
+#[cfg(test)]
+pub(crate) use icon_tile::{
+    IconTileSpec, ItemIconQuery, override_accent_color, render_resolved_app_icon,
 };
+#[cfg(not(test))]
+use icon_tile::{IconTileSpec, ItemIconQuery, override_accent_color, render_resolved_app_icon};
 use lists::Lists;
 use pin_action::{PinActionButton, attach_pin_a11y_action, inline_pin_button};
 use shelf::shelf_body;

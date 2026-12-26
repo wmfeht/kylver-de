@@ -466,3 +466,63 @@ fn duplicate_custom_display_names_are_disambiguated_without_merging_targets() {
     assert!(other_row.detail.contains("Other Tool"));
     assert_ne!(strata_row.action_kind, other_row.action_kind);
 }
+
+#[test]
+fn duplicate_custom_and_original_labels_disambiguate_by_app_id_and_segments() {
+    let apps = vec![
+        make_test_app("org.example.alpha", "Docs", "alpha"),
+        make_test_app("org.example.beta", "Docs", "beta"),
+    ];
+    let mut tree = crate::build_kylver_menu_tree(&apps, &[] as &[&str]);
+    // Put "org.example.alpha" inside a word in detail to prove segment matching is used.
+    if let Some(entry) = tree.items.get_mut("apps.org.example.alpha") {
+        entry.description = "notorg.example.alphalike".to_owned();
+    }
+    let mut overrides = crate::AppOverrideStore::new();
+    for id in ["org.example.alpha", "org.example.beta"] {
+        overrides.set(
+            id,
+            crate::AppOverride {
+                display_name: Some("Manual".to_owned()),
+                icon: None,
+                color: None,
+            },
+        );
+    }
+    let pins = PinStore::default();
+    crate::apply_app_overrides_to_menu_tree(&mut tree, &apps, &pins, &overrides);
+    let rows = crate::launcher::build_display_rows(&crate::launcher::DisplayRowRequest {
+        tree: &tree,
+        pins: &pins,
+        open_windows: &[],
+        recent_files: &[],
+        active_menu: "root",
+        query: "Manual",
+        show_open_windows: false,
+    });
+    assert_eq!(rows.len(), 2);
+    let alpha_row = rows
+        .iter()
+        .find(|r| r.item_id == "apps.org.example.alpha")
+        .expect("alpha row");
+    let beta_row = rows
+        .iter()
+        .find(|r| r.item_id == "apps.org.example.beta")
+        .expect("beta row");
+    assert!(
+        alpha_row
+            .detail
+            .split(" · ")
+            .any(|seg| seg == "org.example.alpha"),
+        "expected exact app_id segment in {:?}",
+        alpha_row.detail
+    );
+    assert!(
+        beta_row
+            .detail
+            .split(" · ")
+            .any(|seg| seg == "org.example.beta"),
+        "expected exact app_id segment in {:?}",
+        beta_row.detail
+    );
+}

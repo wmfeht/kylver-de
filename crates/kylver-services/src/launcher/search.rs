@@ -828,24 +828,37 @@ fn search_menu_tree_rows(params: &MenuTreeSearch<'_>) -> Vec<DisplayRow> {
 }
 
 fn disambiguate_duplicate_app_labels(rows: &mut [DisplayRow]) {
-    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    let mut label_orig_counts: HashMap<(String, String), usize> = HashMap::new();
     for row in rows.iter().filter(|row| row.kind == MenuKind::App) {
-        *counts.entry(row.label.to_lowercase()).or_insert(0) += 1;
+        let label_key = row.label.to_lowercase();
+        let orig_key = row.original_label.to_lowercase();
+        *label_counts.entry(label_key.clone()).or_insert(0) += 1;
+        *label_orig_counts.entry((label_key, orig_key)).or_insert(0) += 1;
     }
     for row in rows.iter_mut().filter(|row| row.kind == MenuKind::App) {
-        if counts.get(&row.label.to_lowercase()).copied().unwrap_or(0) > 1 {
-            append_disambiguation_marker(row);
+        let label_key = row.label.to_lowercase();
+        if label_counts.get(&label_key).copied().unwrap_or(0) > 1 {
+            let orig_key = row.original_label.to_lowercase();
+            let orig_collides = label_orig_counts
+                .get(&(label_key, orig_key))
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            append_disambiguation_marker(row, orig_collides);
         }
     }
 }
 
-fn append_disambiguation_marker(row: &mut DisplayRow) {
-    let marker = if !row.original_label.is_empty() && row.original_label != row.label {
+fn append_disambiguation_marker(row: &mut DisplayRow, orig_collides: bool) {
+    let use_original =
+        !orig_collides && !row.original_label.is_empty() && row.original_label != row.label;
+    let marker = if use_original {
         row.original_label.as_str()
     } else {
         row.app_id.as_str()
     };
-    if marker.is_empty() || row.detail.contains(marker) {
+    if marker.is_empty() || row.detail.split(" · ").any(|seg| seg.trim() == marker) {
         return;
     }
     if row.detail.is_empty() {

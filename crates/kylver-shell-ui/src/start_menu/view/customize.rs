@@ -4,7 +4,8 @@ use kylver_kit::icons::{self, IconName};
 use kylver_kit::look::KylverLook;
 use kylver_services::launcher::{AppColorPreset, AppColorValue, AppIconOverride, MenuKind};
 use rune::{
-    Color, Cursor, El, KeyEvent, Shadow, TextStyle, Tx, col, el, row, spacer, text, text_input,
+    Color, Cursor, El, KeyEvent, ScrollSpec, Shadow, TextStyle, Tx, col, el, row, spacer, text,
+    text_input,
 };
 
 use super::{
@@ -38,12 +39,15 @@ pub(super) fn customize_dialog(state: &StartMenuState, look: &KylverLook) -> Opt
             s.close_customize_discard(Some(tx));
         });
 
+    let card_max_h = (state.viewport_height() - 40.0).max(320.0);
+    let body_max_h = (card_max_h - 112.0).max(160.0);
+
     let card = col()
         .key(CUSTOMIZE_DIALOG_KEY)
         .role("dialog")
         .label(format!("Customize {}", dialog.original_name))
         .w(DIALOG_WIDTH.min(state.viewport_width() - 24.0).max(320.0))
-        .max_h((state.viewport_height() - 40.0).max(320.0))
+        .max_h(card_max_h)
         .radius(look.panel_corner_radius(radius_px(look, 12.0)))
         .fill(look.transparency.opaque(look.bg_overlay))
         .border(1.0, look.border_base)
@@ -58,7 +62,18 @@ pub(super) fn customize_dialog(state: &StartMenuState, look: &KylverLook) -> Opt
         })
         .child(dialog_header(dialog, look))
         .child(hairline(look))
-        .child(dialog_body(dialog, look))
+        .child(
+            col()
+                .key("startmenu-customize-body-scroll")
+                .w_full()
+                .max_h(body_max_h)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(dialog_body(dialog, look)),
+        )
         .child(hairline(look))
         .child(dialog_footer(dialog, look));
 
@@ -321,7 +336,7 @@ fn display_name_input(dialog: &CustomizeDialogState, look: &KylverLook) -> El {
             }
         })
         .on_input_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| {
-            s.handle_customize_key(ev, tx)
+            s.handle_customize_input_key(ev, tx)
         })
 }
 
@@ -372,6 +387,16 @@ fn theme_default_dot(dialog: &CustomizeDialogState, look: &KylverLook) -> El {
     })
 }
 
+pub(crate) fn swatch_check_ink(look: &KylverLook, fill: Color) -> Color {
+    let white = look.kit.c.white;
+    let dark = Color::BLACK;
+    if crate::linear_contrast_ratio(white, fill) >= crate::linear_contrast_ratio(dark, fill) {
+        white
+    } else {
+        dark
+    }
+}
+
 fn preset_color_dot(
     dialog: &CustomizeDialogState,
     look: &KylverLook,
@@ -381,7 +406,7 @@ fn preset_color_dot(
     let active = dialog.color.as_ref() == Some(&AppColorValue::Preset(preset));
     let fill = override_accent_color(look, Some(preset.slug())).unwrap_or(look.accent);
     let art = if active {
-        look.icon_el(IconName::Check, 11.0, kit.c.white)
+        look.icon_el(IconName::Check, 11.0, swatch_check_ink(look, fill))
     } else {
         el().size(11.0, 11.0).a11y_hidden()
     };
@@ -407,11 +432,15 @@ fn custom_color_dot(dialog: &CustomizeDialogState, look: &KylverLook) -> El {
         .as_ref()
         .filter(|v| matches!(v, AppColorValue::Custom(_)));
     let (label, fill, art) = match custom_value {
-        Some(v) => (
-            format!("Custom ({})", v.hex()),
-            override_accent_color(look, Some(v.hex())).unwrap_or(look.accent),
-            look.icon_el(IconName::Check, 11.0, kit.c.white),
-        ),
+        Some(v) => {
+            let fill = override_accent_color(look, Some(v.hex())).unwrap_or(look.accent);
+            let ink = swatch_check_ink(look, fill);
+            (
+                format!("Custom ({})", v.hex()),
+                fill,
+                look.icon_el(IconName::Check, 11.0, ink),
+            )
+        }
         None => (
             "Custom color…".to_owned(),
             kit.alpha(look.accent, 0.12),
@@ -531,7 +560,7 @@ fn hex_field(dialog: &CustomizeDialogState, look: &KylverLook) -> El {
             }
         })
         .on_input_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| {
-            s.handle_customize_key(ev, tx)
+            s.handle_customize_input_key(ev, tx)
         })
 }
 
@@ -697,8 +726,8 @@ fn glyph_tile(
                 d.select_glyph(icon_name);
             }
         })
-        .on_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| {
-            s.handle_customize_glyph_grid_key(ev, tx)
+        .on_key(move |s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| {
+            s.handle_customize_glyph_grid_key(idx, ev, tx)
         })
         .child(icons::icon_el(icon_name, 19.0, ink))
 }
@@ -803,7 +832,7 @@ fn emoji_picker_panel(dialog: &CustomizeDialogState, look: &KylverLook) -> El {
                 .emoji_query
         })
         .on_input_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| {
-            s.handle_customize_key(ev, tx)
+            s.handle_customize_input_key(ev, tx)
         });
 
     let mut grid = row().w_full().flex_wrap().gap(4.0);
