@@ -599,6 +599,73 @@ fn luau_panel_pending_fresh_reverts_on_rehide_and_ring_replace() {
     assert!(fx.record().freshness.is_awaiting_new());
 }
 
+fn assert_single_panel_blur_rect(
+    fx: &RenderedLuauPanel,
+    expected: crate::shell_protocol::PanelBlurRect,
+) {
+    let draws = super::panels::collect_visible_panel_draws_for_output(
+        &fx.state,
+        &fx.panel_host,
+        &fx.tokens,
+        &default_panel_filter(&fx.state, fx.output_size),
+    );
+    let actual_draw = draws.first().and_then(|d| {
+        d.blur_regions
+            .first()
+            .map(|r| (draws.len(), d.blur_regions.len(), r.rect.x, r.rect.width))
+    });
+    assert_eq!(
+        (fx.record().custom_blur_rect, actual_draw),
+        (
+            Some(expected),
+            Some((1, 1, expected.x as f32, expected.width as f32))
+        )
+    );
+}
+
+#[test]
+fn luau_panel_switch_clears_previous_blur_and_waits_for_new_encoded_frame() {
+    let output_size = (1280, 720);
+    let mut fx = RenderedLuauPanel::mount(output_size);
+    let caps = super::lock_and_ime::unscaled_scanout_caps(output_size);
+
+    assert_single_panel_blur_rect(
+        &fx,
+        crate::shell_protocol::PanelBlurRect {
+            x: 900,
+            y: 38,
+            width: 360,
+            height: 280,
+            corner_radius_px: 12,
+        },
+    );
+
+    fx.panel.set_visible(0);
+    fx.panel.set_blur_rect(120, 38, 280, 220, 10);
+    fx.panel.set_visible(1);
+    fx.pump();
+    assert!(fx.record().freshness.is_awaiting_new());
+    fx.assert_hidden(&caps, 0);
+
+    attach_and_commit_luau_panel(&fx.panel, &fx.ring, 2);
+    fx.pump();
+    assert!(!fx.record().freshness.is_awaiting_new());
+    fx.assert_hidden(&caps, 1);
+
+    sync_and_submit_shell_frame(&mut fx.state, &mut fx.panel_host);
+    assert!(!fx.record().freshness.is_awaiting());
+    assert_single_panel_blur_rect(
+        &fx,
+        crate::shell_protocol::PanelBlurRect {
+            x: 120,
+            y: 38,
+            width: 280,
+            height: 220,
+            corner_radius_px: 10,
+        },
+    );
+}
+
 #[test]
 fn sub_output_tooltip_and_bar_preserve_bounded_blur_regions() {
     let output_size = (3840, 2160);

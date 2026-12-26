@@ -212,6 +212,7 @@ impl ShellHost {
             cutouts: self.cutouts,
             bar_anchors: self.bar_anchors,
             popups: self.popups,
+            last_luau_popout: None,
             active_modal: self.active_modal,
             ext_configs: self.ext_configs,
             extensions: self.extensions.take(),

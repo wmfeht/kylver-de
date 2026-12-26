@@ -49,7 +49,8 @@ use super::{
     },
     cursor_sync::{CursorPackSpec, pack_rgba_to_argb8888_cursor, pointer_obstructed_above_windows},
     direct_scanout::{
-        DrmAsyncFlipAttemptArgs, can_attempt_drm_async_flip, should_blacklist_async_flip_format,
+        DrmAsyncFlipAttemptArgs, can_attempt_drm_async_flip, finalize_overlay_commit_ingest,
+        record_overlay_commit_outcome, should_blacklist_async_flip_format,
     },
     dpms_lid::{
         DrmPowerKeyAction, EMPTY_OUTPUT_REPROBE_COOLDOWN, SleepResumeDpmsInput,
@@ -134,6 +135,7 @@ mod frame_callbacks;
 mod hdr;
 mod input_and_dpms;
 mod outputs_and_gamma;
+mod overlay_commit;
 mod runtime_and_scheduling;
 mod scanout_and_async_flip;
 mod vrr_and_pacing;

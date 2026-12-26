@@ -110,6 +110,17 @@ pub(super) fn sync_panel_blur_rect(panel: &mut MountedPanel) {
     }
 }
 
+pub(super) fn clear_luau_panel_surface(panel: &mut MountedPanel) {
+    panel.awaiting_first_commit = true;
+    panel.wayland.set_input_region(Some(&[]));
+    panel.last_input_region = Some(Vec::new());
+    panel.wayland.set_blur_rect(PanelBlurRect::default());
+    panel.last_blur_rect = None;
+    sync_panel_keyboard_mode(panel, false);
+    panel.wayland.set_visible(false);
+    panel.last_visible = Some(false);
+}
+
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn recover_from_panel_panic(&mut self, panel_id: &str) {
         if panel_id == LUAU_PANEL_SURFACE_ID {
@@ -118,6 +129,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .dismiss();
+            self.last_luau_popout = None;
             self.hide_failed_overlay(panel_id);
             self.refresh_bar_popout_owners();
         } else if panel_id == LUAU_MODAL_SURFACE_ID {

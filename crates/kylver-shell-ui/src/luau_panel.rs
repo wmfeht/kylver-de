@@ -3,7 +3,6 @@
 //! Anchored Luau popup panel surface ([`LuauPanelSurface`]) and non-interactive HUD / OSD
 //! overlay surface ([`LuauHudSurface`]).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -36,6 +35,28 @@ pub const LUAU_OVERLAY_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 // so the frame and the dimensions advertised to Luau agree on all four sides.
 const CARD_INSET: f32 = 15.0;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PopoutKey {
+    owner_id: String,
+    content_panel_id: Option<String>,
+}
+
+impl PopoutKey {
+    fn new(owner_id: String, content_panel_id: Option<String>) -> Self {
+        Self {
+            owner_id,
+            content_panel_id,
+        }
+    }
+
+    fn card_key(&self) -> String {
+        match &self.content_panel_id {
+            Some(content) => format!("{}:{content}", self.owner_id),
+            None => self.owner_id.clone(),
+        }
+    }
+}
+
 /// Anchored popup panel overlay surface (`panel_id = "luau-panel"`) backed by
 /// [`ExtensionManager::render_panel`] and [`PopupCoordinator`].
 pub struct LuauPanelSurface {
@@ -46,7 +67,7 @@ pub struct LuauPanelSurface {
     tooltip_anchors: Arc<TooltipAnchorCache>,
     image_pool: Arc<ScaledImagePool>,
     dispatcher: ShellDispatcher,
-    has_rendered_popup: AtomicBool,
+    rendered_popout: Mutex<Option<PopoutKey>>,
 }
 
 impl std::fmt::Debug for LuauPanelSurface {
@@ -72,8 +93,36 @@ impl LuauPanelSurface {
             tooltip_anchors: Arc::new(TooltipAnchorCache::default()),
             image_pool: default_image_cache(),
             dispatcher,
-            has_rendered_popup: AtomicBool::new(false),
+            rendered_popout: Mutex::new(None),
         }
+    }
+
+    fn active_popout_key(&self) -> Option<PopoutKey> {
+        let popups = self
+            .popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = popups.active()?;
+        Some(PopoutKey::new(
+            active.kind.owner_id().to_owned(),
+            active.content_panel_id.clone(),
+        ))
+    }
+
+    fn set_rendered_popout(&self, key: Option<PopoutKey>) {
+        *self
+            .rendered_popout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = key;
+    }
+
+    fn matching_rendered_popout(&self) -> Option<PopoutKey> {
+        let active = self.active_popout_key()?;
+        let rendered = self
+            .rendered_popout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (rendered.as_ref() == Some(&active)).then_some(active)
     }
 
     #[must_use]
@@ -154,8 +203,8 @@ struct PanelLayout {
 }
 
 impl PanelLayout {
-    fn viewport(&self, owner_id: &str, body: El, look: &kylver_kit::look::KylverLook) -> El {
-        let scroll_key = format!("luau-panel-scroll:{owner_id}");
+    fn viewport(&self, card_key: &str, body: El, look: &kylver_kit::look::KylverLook) -> El {
+        let scroll_key = format!("luau-panel-scroll:{card_key}");
         let clip_gutter = crate::luau_scroll::PANEL_SCROLL_CLIP_GUTTER_PX;
         let vp = rune::col()
             .key(scroll_key.clone())
@@ -253,7 +302,7 @@ impl LuauPanelSurface {
     }
 
     fn empty_panel(&self, ctx: &SurfaceContext) -> El {
-        self.has_rendered_popup.store(false, Ordering::Release);
+        self.set_rendered_popout(None);
         if ctx.visible {
             self.dispatcher.dispatch(ShellAction::DismissPopout);
         }
@@ -370,13 +419,33 @@ impl ShellComponent for LuauPanelSurface {
     }
 
     fn on_show(&mut self) {
-        self.has_rendered_popup.store(false, Ordering::Release);
+        self.set_rendered_popout(None);
     }
 
     fn on_hide(&mut self) {
-        self.has_rendered_popup.store(false, Ordering::Release);
+        self.set_rendered_popout(None);
         self.image_pool.clear();
         self.tooltip_anchors.clear();
+    }
+
+    fn on_context(&mut self, _ctx: &SurfaceContext) {
+        let active = self.active_popout_key();
+        let changed = {
+            let mut rendered = self
+                .rendered_popout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if rendered.as_ref() != active.as_ref() {
+                *rendered = None;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.image_pool.clear();
+            self.tooltip_anchors.clear();
+        }
     }
 
     fn on_key(
@@ -421,20 +490,23 @@ impl ShellComponent for LuauPanelSurface {
         };
         let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
-        let Some(body) = self.render_body(ctx, &look, (&owner_id, content_panel_id, &layout))
+        let Some(body) =
+            self.render_body(ctx, &look, (&owner_id, content_panel_id.clone(), &layout))
         else {
             return self.empty_panel(ctx);
         };
-        self.has_rendered_popup.store(true, Ordering::Release);
+        let popout_key = PopoutKey::new(owner_id.clone(), content_panel_id);
+        let card_key = popout_key.card_key();
+        self.set_rendered_popout(Some(popout_key));
         let card = panel_card_frame_with_effects(
-            &format!("luau-panel-card:{owner_id}"),
+            &format!("luau-panel-card:{card_key}"),
             &owner_id,
             layout.outer_width,
             panel_style.corner_radius,
             1.0,
             &look,
             Some(&look.effects),
-            [layout.viewport(&owner_id, body, &look)],
+            [layout.viewport(&card_key, body, &look)],
         )
         .pt(CARD_INSET)
         .pr(CARD_INSET - crate::luau_scroll::PANEL_SCROLL_CLIP_GUTTER_PX)
@@ -454,7 +526,7 @@ impl ShellComponent for LuauPanelSurface {
             });
 
         let position = rune::col()
-            .key(format!("luau-panel-pos:{owner_id}"))
+            .key(format!("luau-panel-pos:{card_key}"))
             .motion(rune::Spring::NONE)
             .absolute(layout.card_x, layout.card_y)
             .w(layout.outer_width);
@@ -480,16 +552,7 @@ impl ShellComponent for LuauPanelSurface {
         ctx: &SurfaceContext,
         elements: &[rune::ElementInfo],
     ) -> Option<Vec<LogicalRect>> {
-        if !ctx.visible || !self.has_rendered_popup.load(Ordering::Acquire) {
-            return Some(Vec::new());
-        }
-        let has_active_popout = self
-            .popups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active()
-            .is_some();
-        if !has_active_popout {
+        if !ctx.visible || self.matching_rendered_popout().is_none() {
             return Some(Vec::new());
         }
         let has_rendered_backdrop = elements
@@ -514,13 +577,15 @@ impl ShellComponent for LuauPanelSurface {
         ctx: &SurfaceContext,
         elements: &[rune::ElementInfo],
     ) -> Option<PanelBlurRect> {
-        if !ctx.visible || !self.has_rendered_popup.load(Ordering::Acquire) {
+        if !ctx.visible {
             return None;
         }
+        let active = self.matching_rendered_popout()?;
         let look = crate::look_from_snapshot(&ctx.snapshot);
         let style = PanelStyle::from_look(&look);
         let radius = look.panel_corner_radius(style.corner_radius);
-        crate::blur_rect_from_element(elements, |key| key.starts_with("luau-panel-card:"), radius)
+        let card_key = format!("luau-panel-card:{}", active.card_key());
+        crate::blur_rect_from_element(elements, |key| key == card_key, radius)
     }
 }
 

@@ -503,6 +503,53 @@ fn ensure_overlay_panel_registered_and_sized(
     Ok(())
 }
 
+pub(super) fn record_overlay_commit_outcome(
+    state: &mut crate::state::KylverState,
+    panel_id: PanelId,
+    frame_seq: u32,
+    encoded: bool,
+) {
+    let Some(rec) = state.shell.panel_mut(panel_id) else {
+        return;
+    };
+    rec.pending_commit = None;
+    rec.last_frame_seq = Some(frame_seq);
+    if !encoded {
+        rec.freshness.discard_pending();
+        return;
+    }
+    let blocked = rec.protection.blocked();
+    rec.protection.encoded();
+    rec.protection.finish(true);
+    let protection_cleared = blocked && !rec.protection.blocked();
+    let revealed = rec.freshness.mark_encoded();
+    let structure_changed = revealed || protection_cleared;
+    if rec.visible && structure_changed {
+        state.bump_structure();
+    }
+}
+
+pub(super) fn finalize_overlay_commit_ingest(
+    state: &mut crate::state::KylverState,
+    panel_id: PanelId,
+    frame_seq: u32,
+    ingest: Result<bool, kylver_gpu::GpuError>,
+) -> Result<(), DirectScanoutFallbackReason> {
+    if let Err(err) = ingest {
+        debug!(
+            ?panel_id,
+            error = %err,
+            "promoted overlay panel commit ingest failed; falling back to compositing"
+        );
+        return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
+            OverlayBlockerKind::HudOrOsd,
+        ));
+    }
+
+    record_overlay_commit_outcome(state, panel_id, frame_seq, matches!(ingest, Ok(true)));
+    Ok(())
+}
+
 fn ingest_overlay_panel_commit(
     rt: &mut DrmRuntime,
     panel_id: PanelId,
@@ -518,30 +565,13 @@ fn ingest_overlay_panel_commit(
     let synced_superseded = queue_superseded_overlay_commits(rt, panel_id, superseded_commits);
 
     let ingest = rt.panel_host.ingest_commit(panel_id, &commit);
-    if let Err(err) = ingest {
-        debug!(
-            ?panel_id,
-            error = %err,
-            "promoted overlay panel commit ingest failed; falling back to compositing"
-        );
+    if let Err(reason) =
+        finalize_overlay_commit_ingest(&mut rt.state, panel_id, commit.frame_seq, ingest)
+    {
         ack_overlay_panel_commits_immediately(&rt.state, panel_id, &synced_superseded);
-        return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
-            OverlayBlockerKind::HudOrOsd,
-        ));
+        return Err(reason);
     }
 
-    if let Some(rec) = rt.state.shell.panel_mut(panel_id) {
-        rec.pending_commit = None;
-        rec.last_frame_seq = Some(commit.frame_seq);
-        if matches!(ingest, Ok(true)) {
-            let blocked = rec.protection.blocked();
-            rec.protection.encoded();
-            rec.protection.finish(true);
-            if rec.visible && blocked && !rec.protection.blocked() {
-                rt.state.bump_structure();
-            }
-        }
-    }
     for superseded in synced_superseded {
         queued_overlay_dones.push((panel_id, superseded.slot_idx, superseded.frame_seq));
     }

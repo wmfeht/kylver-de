@@ -601,3 +601,73 @@ fn luau_panel_blur_rect_tracks_active_card_and_clears_when_empty() {
     driver.on_context(&panel_context(&snap, false));
     assert_eq!(driver.blur_rect(), None);
 }
+
+fn open_test_subpanel(popups: &Mutex<PopupCoordinator>, content: Option<&str>, anchor_x: f32) {
+    let mut p = popups.lock().expect("popups");
+    let _ = p.request_popout_with_content_id(
+        PopoutKind::Card(PopupCardSpec {
+            owner_id: "test.audio".to_owned(),
+            panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+            section: kylver_shell_core::BarSection::Right,
+            anchor_rect: LogicalRect::from_array([anchor_x, 0.0, 40.0, 30.0]),
+            size: (320.0, 280.0),
+            max_height: None,
+            bar_edge: kylver_shell_core::BarEdge::Top,
+            bar_thickness: 30.0,
+            gaps_out: 8.0,
+            monitor_size: (1440.0, 900.0),
+            monitor_global_id: None,
+            outside_click_dismiss: true,
+        }),
+        content.map(str::to_owned),
+        false,
+        Instant::now(),
+    );
+}
+
+fn has_card_key(driver: &ComponentPanelDriver, key: &str) -> bool {
+    driver
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .iter()
+        .any(|el| el.key.as_deref() == Some(key))
+}
+
+#[test]
+fn luau_panel_switch_invalidates_input_region_blur_and_isolates_subpanel_keys() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mgr = Arc::new(Mutex::new(audio_panel(&tmp, "Widget Content")));
+    let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    let anchors = Arc::new(BarAnchorRegistry::new());
+    let dispatcher = ShellDispatcher::noop();
+    let hub = ServiceHub::offline();
+    let snap = Arc::new(hub.snapshot());
+
+    let surface = LuauPanelSurface::new(mgr, Arc::clone(&popups), anchors, dispatcher.clone());
+    let mut driver = ComponentPanelDriver::new(
+        Box::new(surface),
+        panel_context(&snap, false),
+        dispatcher.clone(),
+    )
+    .expect("panel driver");
+
+    open_test_subpanel(&popups, Some("first"), 200.0);
+    driver.set_visible(true);
+    driver.on_context(&panel_context(&snap, true));
+    let _ = driver.step_frame(0.0, &dispatcher).expect("first frame");
+    let first_blur = driver.blur_rect().expect("first blur rect");
+    assert_eq!(driver.input_region(), None);
+    assert!(has_card_key(&driver, "luau-panel-card:test.audio:first"));
+
+    open_test_subpanel(&popups, Some("second"), 1000.0);
+    assert_eq!(driver.input_region(), Some(Vec::new()));
+    assert_eq!(driver.blur_rect(), None);
+
+    driver.on_context(&panel_context(&snap, true));
+    let _ = driver.step_frame(0.0, &dispatcher).expect("second frame");
+    let second_blur = driver.blur_rect().expect("second blur rect");
+    assert_eq!(driver.input_region(), None);
+    assert!(second_blur.x > first_blur.x);
+    assert!(has_card_key(&driver, "luau-panel-card:test.audio:second"));
+}

@@ -229,24 +229,7 @@ fn check_popout_panic(runtime: &mut TestHost, records: &Records) {
 }
 
 fn request_test_popout(runtime: &TestHost, owner: &str) {
-    let _ = runtime.popups.lock().expect("popups").request_popout(
-        PopoutKind::Card(PopupCardSpec {
-            owner_id: owner.to_owned(),
-            panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
-            section: BarSection::Right,
-            anchor_rect: LogicalRect::from_array([1200.0, 0.0, 48.0, 30.0]),
-            size: (320.0, 260.0),
-            max_height: None,
-            bar_edge: BarEdge::Top,
-            bar_thickness: 30.0,
-            gaps_out: 8.0,
-            monitor_size: (1440.0, 900.0),
-            monitor_global_id: None,
-            outside_click_dismiss: true,
-        }),
-        false,
-        Instant::now(),
-    );
+    request_test_popout_with_content(runtime, owner, None);
 }
 
 fn luau_panel_events(records: &Records) -> Vec<String> {
@@ -401,5 +384,146 @@ fn check_reopen_and_dismiss_before_commit(runtime: &mut TestHost, records: &Reco
         net_commit,
         "visible:true",
         "second widget commit must precede set_visible(true)",
+    );
+}
+
+fn request_test_popout_with_content(runtime: &TestHost, owner: &str, content: Option<&str>) {
+    let _ = runtime
+        .popups
+        .lock()
+        .expect("popups")
+        .request_popout_with_content_id(
+            PopoutKind::Card(PopupCardSpec {
+                owner_id: owner.to_owned(),
+                panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+                section: BarSection::Right,
+                anchor_rect: LogicalRect::from_array([1200.0, 0.0, 48.0, 30.0]),
+                size: (320.0, 260.0),
+                max_height: None,
+                bar_edge: BarEdge::Top,
+                bar_thickness: 30.0,
+                gaps_out: 8.0,
+                monitor_size: (1440.0, 900.0),
+                monitor_global_id: None,
+                outside_click_dismiss: true,
+            }),
+            content.map(str::to_owned),
+            false,
+            Instant::now(),
+        );
+}
+
+fn assert_switch_hides_then_commits(
+    runtime: &mut TestHost,
+    records: &Records,
+    context: &str,
+    trigger: impl FnOnce(&mut TestHost),
+) {
+    records.lock().expect("records").panel_events.clear();
+    trigger(runtime);
+    let pre_commit = luau_panel_events(records);
+    assert!(
+        pre_commit.iter().any(|ev| ev == "visible:false"),
+        "{context} must hide stale widget immediately: {pre_commit:?}"
+    );
+    assert!(
+        pre_commit.iter().all(|ev| ev != "visible:true"),
+        "{context} must withhold set_visible(true) before commit: {pre_commit:?}"
+    );
+    assert_eq!(
+        records.lock().expect("records").input_regions.last(),
+        Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), Some(Vec::new()))),
+        "{context} must clear input region on switch"
+    );
+    assert_eq!(
+        runtime.panels[LUAU_PANEL_SURFACE_ID].last_blur_rect, None,
+        "{context} must clear blur rect on switch"
+    );
+    assert!(
+        pre_commit.iter().any(|ev| ev == "blur:0"),
+        "{context} must emit clearing blur:0 on switch: {pre_commit:?}"
+    );
+
+    runtime.commit_pending_frames();
+    let events = luau_panel_events(records);
+    let commit = events
+        .iter()
+        .find(|e| e.starts_with("commit:"))
+        .expect("switched widget commit");
+    assert_event_before(
+        &events,
+        "blur:0",
+        commit,
+        &format!("{context}: blur clear must precede new commit"),
+    );
+    assert_event_before(
+        &events,
+        "visible:false",
+        commit,
+        &format!("{context}: hide must precede new commit"),
+    );
+    assert_event_before(
+        &events,
+        commit,
+        "visible:true",
+        &format!("{context}: new commit must precede reveal"),
+    );
+}
+
+#[test]
+fn luau_panel_switch_while_open_hides_clears_inflight_and_defers_reveal() {
+    use std::sync::atomic::AtomicBool;
+    let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+    let ready = std::sync::Arc::new(AtomicBool::new(true));
+    mount_deferred_luau_panel(&mut runtime, ready);
+
+    request_test_popout_with_content(&runtime, "kylver.audio", None);
+    runtime.handle_action(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
+    runtime.commit_pending_frames();
+    assert!(
+        runtime.panels[LUAU_PANEL_SURFACE_ID]
+            .in_flight_seq
+            .is_some()
+    );
+    assert_eq!(
+        runtime.panels[LUAU_PANEL_SURFACE_ID].last_visible,
+        Some(true)
+    );
+
+    assert_switch_hides_then_commits(
+        &mut runtime,
+        &records,
+        "ShowPanel owner switch while in-flight",
+        |rt| {
+            request_test_popout_with_content(rt, "kylver.clock", None);
+            rt.handle_action(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
+        },
+    );
+
+    assert_switch_hides_then_commits(
+        &mut runtime,
+        &records,
+        "RequestRedraw owner switch while in-flight",
+        |rt| {
+            request_test_popout_with_content(rt, "kylver.tray", Some("manage"));
+            rt.handle_action(ShellAction::RequestRedraw);
+        },
+    );
+
+    assert_switch_hides_then_commits(
+        &mut runtime,
+        &records,
+        "same-owner sub-panel switch while in-flight",
+        |rt| {
+            request_test_popout_with_content(rt, "kylver.tray", Some("dbusmenu"));
+            rt.handle_action(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
+        },
+    );
+
+    runtime.handle_action(ShellAction::DismissPopout);
+    assert_eq!(runtime.last_luau_popout, None);
+    assert_eq!(
+        runtime.panels[LUAU_PANEL_SURFACE_ID].last_visible,
+        Some(false)
     );
 }

@@ -551,6 +551,7 @@ fn new_test_host_with_hub(
         cutouts,
         bar_anchors: Arc::new(BarAnchorRegistry::new()),
         popups: Arc::new(Mutex::new(PopupCoordinator::new())),
+        last_luau_popout: None,
         active_modal: ActiveModalState::new(),
         ext_configs: Arc::new(Mutex::new(std::collections::HashMap::new())),
         extensions: None,
