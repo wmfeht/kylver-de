@@ -156,7 +156,7 @@ fn collect_tab_cycle(menu: &mut MenuPanel, steps: usize) -> Vec<String> {
 }
 
 #[test]
-fn customize_subpanels_include_rgb_steppers_and_emoji_tiles_in_tab_cycle() {
+fn customize_custom_color_panel_tabs_through_rgb_steppers_and_keeps_focus() {
     let mut menu = new_menu();
     menu.frame(0.0);
     assert_eq!(menu.command("customize", "apps.strata")["opened"], true);
@@ -208,7 +208,13 @@ fn customize_subpanels_include_rgb_steppers_and_emoji_tiles_in_tab_cycle() {
         menu.panel.cpu_runtime().runtime().presented_focus_key(),
         Some("startmenu-customize-rgb-g-inc")
     );
+}
 
+#[test]
+fn customize_emoji_picker_tabs_through_tiles_and_restores_button_focus() {
+    let mut menu = new_menu();
+    menu.frame(0.0);
+    assert_eq!(menu.command("customize", "apps.strata")["opened"], true);
     menu.update(|s| {
         s.customize
             .as_mut()
