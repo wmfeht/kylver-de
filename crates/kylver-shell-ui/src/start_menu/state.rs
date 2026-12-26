@@ -50,8 +50,8 @@ pub use customize::{
     CUSTOMIZE_COLOR_RESET_KEY, CUSTOMIZE_DIALOG_KEY, CUSTOMIZE_DONE_BUTTON_KEY,
     CUSTOMIZE_EMOJI_BUTTON_KEY, CUSTOMIZE_EMOJI_QUERY_KEY, CUSTOMIZE_HEX_FIELD_KEY,
     CUSTOMIZE_ICON_CHOICES, CUSTOMIZE_ICON_DEFAULT_KEY, CUSTOMIZE_NAME_FIELD_KEY,
-    CUSTOMIZE_NAME_RESET_KEY, CustomizeDialogState, CustomizeOrigin, CustomizeSaveState,
-    GLYPH_GRID_COLUMNS, customize_color_preset_key, customize_emoji_choice_key,
+    CUSTOMIZE_NAME_RESET_KEY, CustomizeDialogState, CustomizeInputField, CustomizeOrigin,
+    CustomizeSaveState, GLYPH_GRID_COLUMNS, customize_color_preset_key, customize_emoji_choice_key,
     customize_icon_choice_key,
 };
 pub use shelf_drag::{ActiveShelfDrag, PinShelfDragState, SHELF_DRAG_ACTIVATE_THRESHOLD_PX};

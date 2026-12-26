@@ -8,6 +8,7 @@ mod clipboard_copy;
 mod command_runner;
 mod context_menu;
 mod customize;
+mod customize_focus;
 mod guidance;
 mod launch_recovery;
 mod navigation;

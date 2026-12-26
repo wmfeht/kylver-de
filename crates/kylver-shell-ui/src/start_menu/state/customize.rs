@@ -22,6 +22,13 @@ pub use dialog::{
     customize_icon_choice_key,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomizeInputField {
+    Name,
+    Hex,
+    EmojiQuery,
+}
+
 impl StartMenuState {
     #[must_use]
     pub fn is_customize_open(&self) -> bool {
@@ -303,7 +310,12 @@ impl StartMenuState {
         false
     }
 
-    pub fn handle_customize_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    pub fn handle_customize_input_key(
+        &mut self,
+        field: CustomizeInputField,
+        ev: &KeyEvent,
+        tx: &mut Tx,
+    ) -> bool {
         let Some(dialog) = self.customize.as_ref() else {
             return false;
         };
@@ -314,7 +326,7 @@ impl StartMenuState {
             return self.handle_customize_escape(tx);
         }
         if ev.key == Key::Enter {
-            return self.handle_customize_enter(tx);
+            return self.handle_customize_field_enter(field, tx);
         }
         false
     }
@@ -340,28 +352,47 @@ impl StartMenuState {
     }
 
     fn handle_customize_enter(&mut self, tx: &mut Tx) -> bool {
+        let field = self
+            .customize
+            .as_ref()
+            .map_or(CustomizeInputField::Name, |d| {
+                if d.custom_color_open {
+                    CustomizeInputField::Hex
+                } else if d.emoji_picker_open {
+                    CustomizeInputField::EmojiQuery
+                } else {
+                    CustomizeInputField::Name
+                }
+            });
+        self.handle_customize_field_enter(field, tx)
+    }
+
+    fn handle_customize_field_enter(&mut self, field: CustomizeInputField, tx: &mut Tx) -> bool {
         if tx.key_repeat() {
             return true;
         }
-        let (in_custom, in_emoji) = self.customize.as_ref().map_or((false, false), |d| {
-            (d.custom_color_open, d.emoji_picker_open)
-        });
-        if in_custom {
-            let applied = self
-                .customize
-                .as_mut()
-                .is_some_and(CustomizeDialogState::apply_custom_color);
-            if applied {
-                tx.focus(CUSTOMIZE_COLOR_CUSTOM_KEY, true);
+        match field {
+            CustomizeInputField::Name => {
+                let _ = self.commit_customize(Some(tx));
             }
-            return true;
+            CustomizeInputField::Hex => {
+                self.handle_customize_hex_enter(tx);
+            }
+            CustomizeInputField::EmojiQuery => {
+                self.handle_customize_emoji_enter(tx);
+            }
         }
-        if in_emoji {
-            self.handle_customize_emoji_enter(tx);
-            return true;
-        }
-        let _ = self.commit_customize(Some(tx));
         true
+    }
+
+    fn handle_customize_hex_enter(&mut self, tx: &mut Tx) {
+        let applied = self
+            .customize
+            .as_mut()
+            .is_some_and(CustomizeDialogState::apply_custom_color);
+        if applied {
+            tx.focus(CUSTOMIZE_COLOR_CUSTOM_KEY, true);
+        }
     }
 
     fn handle_customize_emoji_enter(&mut self, tx: &mut Tx) {

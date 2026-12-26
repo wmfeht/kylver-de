@@ -18,8 +18,8 @@ use crate::start_menu::state::{
     CUSTOMIZE_COLOR_RESET_KEY, CUSTOMIZE_DIALOG_KEY, CUSTOMIZE_DONE_BUTTON_KEY,
     CUSTOMIZE_EMOJI_BUTTON_KEY, CUSTOMIZE_EMOJI_QUERY_KEY, CUSTOMIZE_HEX_FIELD_KEY,
     CUSTOMIZE_ICON_CHOICES, CUSTOMIZE_ICON_DEFAULT_KEY, CUSTOMIZE_NAME_FIELD_KEY,
-    CUSTOMIZE_NAME_RESET_KEY, CustomizeDialogState, CustomizeSaveState, GLYPH_GRID_COLUMNS,
-    StartMenuState, customize_color_preset_key, customize_emoji_choice_key,
+    CUSTOMIZE_NAME_RESET_KEY, CustomizeDialogState, CustomizeInputField, CustomizeSaveState,
+    GLYPH_GRID_COLUMNS, StartMenuState, customize_color_preset_key, customize_emoji_choice_key,
     customize_icon_choice_key,
 };
 
@@ -336,7 +336,7 @@ fn display_name_input(dialog: &CustomizeDialogState, look: &KylverLook) -> El {
             }
         })
         .on_input_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| {
-            s.handle_customize_input_key(ev, tx)
+            s.handle_customize_input_key(CustomizeInputField::Name, ev, tx)
         })
 }
 
@@ -560,7 +560,7 @@ fn hex_field(dialog: &CustomizeDialogState, look: &KylverLook) -> El {
             }
         })
         .on_input_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| {
-            s.handle_customize_input_key(ev, tx)
+            s.handle_customize_input_key(CustomizeInputField::Hex, ev, tx)
         })
 }
 
@@ -832,7 +832,7 @@ fn emoji_picker_panel(dialog: &CustomizeDialogState, look: &KylverLook) -> El {
                 .emoji_query
         })
         .on_input_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| {
-            s.handle_customize_input_key(ev, tx)
+            s.handle_customize_input_key(CustomizeInputField::EmojiQuery, ev, tx)
         });
 
     let mut grid = row().w_full().flex_wrap().gap(4.0);

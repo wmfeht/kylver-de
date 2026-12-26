@@ -187,11 +187,15 @@ pub enum AppIconOverride {
     Emoji(String),
 }
 
+pub(super) const fn is_disallowed_control_or_linebreak(ch: char) -> bool {
+    ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')
+}
+
 impl AppIconOverride {
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        if trimmed.is_empty() || trimmed.chars().any(is_disallowed_control_or_linebreak) {
             return None;
         }
         if let Some(emoji) = trimmed.strip_prefix(EMOJI_ICON_PREFIX) {
@@ -234,12 +238,12 @@ pub fn custom_emoji_from_icon(raw: &str) -> Option<&str> {
 fn valid_emoji(emoji: &str) -> bool {
     !emoji.is_empty()
         && emoji.len() <= MAX_EMOJI_BYTES
-        && !emoji.chars().any(char::is_control)
+        && !emoji.chars().any(is_disallowed_control_or_linebreak)
         && !emoji.chars().all(char::is_whitespace)
 }
 
 pub fn validate_display_name(raw: &str) -> Result<Option<String>, &'static str> {
-    if raw.chars().any(char::is_control) {
+    if raw.chars().any(is_disallowed_control_or_linebreak) {
         return Err("Display name cannot contain line breaks or control characters");
     }
     let trimmed = raw.trim();

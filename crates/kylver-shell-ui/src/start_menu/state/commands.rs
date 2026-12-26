@@ -96,7 +96,7 @@ impl StartMenuState {
             "pin" | "unpin" => Ok(self.pin_command(&normalized, route_arg)?),
             "pin-result" => self.pin_result_command(route_arg),
             "app-override-result" => self.app_override_result_command(route_arg, tx),
-            "customize" => self.customize_command(route_arg),
+            "customize" => self.customize_command(route_arg, tx),
             "clipboard-result" => self.clipboard_result_command(route_arg),
             "launch-result" => self.async_result_command("launch-result", route_arg),
             "remove-recent-result" => self.async_result_command("remove-recent-result", route_arg),
@@ -247,11 +247,15 @@ impl StartMenuState {
         }))
     }
 
-    fn customize_command(&mut self, arg: Option<&str>) -> Result<Value, String> {
+    fn customize_command(
+        &mut self,
+        arg: Option<&str>,
+        tx: Option<&mut Tx>,
+    ) -> Result<Value, String> {
         let Some(item_id) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
             return Err("launcher `customize` requires an item_id argument".to_owned());
         };
-        let opened = self.open_customize_for_app(item_id, None);
+        let opened = self.open_customize_for_app(item_id, tx);
         Ok(json!({
             "panel_id": START_MENU_ID,
             "item_id": item_id,

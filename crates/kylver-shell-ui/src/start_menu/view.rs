@@ -151,8 +151,9 @@ pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
         scrim(state, look).on_press(|s: &mut StartMenuState, tx: &mut Tx| s.dismiss(Some(tx)));
     let stage = stage(state, viewport_h, backdrop, panel);
     let mut layer = Vec::new();
-    let wrapped = attach_context_menu(state, look, stage, &mut layer);
+    let mut wrapped = attach_context_menu(state, look, stage, &mut layer);
     if let Some(dialog) = customize::customize_dialog(state, look) {
+        wrapped = wrapped.inert();
         layer.push(dialog);
     }
     root(wrapped, layer)

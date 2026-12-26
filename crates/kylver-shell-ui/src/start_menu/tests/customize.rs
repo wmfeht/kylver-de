@@ -5,7 +5,7 @@ use kylver_services::launcher::{
 };
 
 use super::*;
-use crate::start_menu::state::AppOverrideResultPayload;
+use crate::start_menu::state::{AppOverrideResultPayload, CustomizeInputField};
 
 fn strata_launcher() -> LauncherSnapshot {
     let apps = vec![
@@ -45,7 +45,7 @@ fn strata_launcher() -> LauncherSnapshot {
     snapshot
 }
 
-fn new_menu() -> MenuPanel {
+pub(super) fn new_menu() -> MenuPanel {
     MenuPanel::visible(StartMenuState::new(
         KylverLook::default(),
         strata_launcher(),
@@ -413,7 +413,7 @@ fn editing_shortcuts_reach_text_inputs_while_ctrl_digit_stays_blocked() {
         let mut handled = true;
         let ev = KeyEvent { key, mods: ctrl };
         menu.panel.cpu_runtime_mut().update_state(|s, tx| {
-            handled = s.handle_customize_input_key(&ev, tx);
+            handled = s.handle_customize_input_key(CustomizeInputField::Name, &ev, tx);
             false
         });
         assert!(!handled, "editing chord {ev:?} must reach TextEdit");
@@ -737,7 +737,7 @@ fn ime_composition_prevents_escape_and_enter_from_closing_dialog() {
         let mut input_handled = true;
         menu.panel.cpu_runtime_mut().update_state(|s, tx| {
             dialog_handled = s.handle_customize_key(&ev, tx);
-            input_handled = s.handle_customize_input_key(&ev, tx);
+            input_handled = s.handle_customize_input_key(CustomizeInputField::Name, &ev, tx);
             false
         });
         assert!(!dialog_handled, "{key:?} must yield during IME composition");

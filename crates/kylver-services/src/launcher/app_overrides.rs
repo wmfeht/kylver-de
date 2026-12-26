@@ -24,7 +24,10 @@ pub const APP_OVERRIDES_VERSION: u32 = 1;
 #[must_use]
 pub fn valid_app_desktop_id(raw: &str) -> bool {
     let trimmed = raw.trim();
-    !trimmed.is_empty() && !trimmed.chars().any(char::is_control)
+    !trimmed.is_empty()
+        && !trimmed
+            .chars()
+            .any(values::is_disallowed_control_or_linebreak)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,8 +426,12 @@ mod tests {
         );
         assert_eq!(validate_display_name("   "), Ok(None));
         assert!(validate_display_name("line1\nline2").is_err());
+        assert!(validate_display_name("line1\u{2028}line2").is_err());
+        assert!(validate_display_name("para1\u{2029}para2").is_err());
         assert!(validate_display_name("bad\tname").is_err());
         assert!(validate_display_name("null\0char").is_err());
+        assert!(!valid_app_desktop_id("strata\u{2028}app"));
+        assert!(!valid_app_desktop_id("strata\u{2029}app"));
 
         assert_eq!(
             AppColorValue::parse("gold"),
@@ -449,6 +456,9 @@ mod tests {
         );
         assert_eq!(AppIconOverride::parse("emoji:"), None);
         assert_eq!(AppIconOverride::parse("emoji:a\nb"), None);
+        assert_eq!(AppIconOverride::parse("emoji:a\u{2028}b"), None);
+        assert_eq!(AppIconOverride::parse("emoji:a\u{2029}b"), None);
+        assert_eq!(AppIconOverride::parse("git\u{2028}branch"), None);
         assert_eq!(
             AppIconOverride::parse("git_branch"),
             Some(AppIconOverride::Glyph("git-branch".to_owned()))
