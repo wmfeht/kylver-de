@@ -508,10 +508,13 @@ fn interactive_mouse_drag_shows_drop_marker_and_reorders_across_rows() {
         ),
         ("apps.app-5", Some("6"), 5)
     );
-    assert!(
-        menu.actions()
-            .iter()
-            .any(|a| matches!(a, ShellAction::ReorderPin { item_id, target_id, after: true } if item_id == "apps.app-5" && target_id == "apps.app-6"))
+    assert_eq!(
+        menu.actions(),
+        vec![ShellAction::ReorderPin {
+            item_id: "apps.app-5".to_owned(),
+            target_id: "apps.app-6".to_owned(),
+            after: true,
+        }]
     );
 
     drag_grip_to_tile(&mut menu, "apps.app-9", "apps.app-10", 9);
@@ -523,6 +526,214 @@ fn interactive_mouse_drag_shows_drop_marker_and_reorders_across_rows() {
         ),
         ("apps.app-9", Some("0"), 9)
     );
+    assert_eq!(
+        menu.actions(),
+        vec![ShellAction::ReorderPin {
+            item_id: "apps.app-9".to_owned(),
+            target_id: "apps.app-10".to_owned(),
+            after: true,
+        }]
+    );
+}
+
+#[test]
+fn interactive_drag_cancel_by_escape_or_outside_drop_never_reorders_or_launches() {
+    let mut menu = visible_shelf(n_pins_launcher(6, 6), KylverLook::default());
+    let before: Vec<String> = menu
+        .state()
+        .pinned_tiles
+        .iter()
+        .map(|t| t.item_id.clone())
+        .collect();
+
+    let grip = element_rect(&menu, &pin_grip_key("apps.app-1"));
+    let start = (grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5);
+    let tile = element_rect(&menu, &pinned_tile_key("apps.app-3"));
+    let over = (tile[0] + tile[2] * 0.75, tile[1] + tile[3] * 0.5);
+
+    menu.panel.on_pointer_move(start.0, start.1);
+    menu.frame(FRAME);
+    menu.panel
+        .on_pointer_button(start.0, start.1, PointerButton::Primary, true);
+    menu.frame(FRAME);
+    menu.panel.on_pointer_move(over.0, over.1);
+    menu.frame(FRAME);
+    assert!(menu.state().shelf_drag.is_dragging());
+
+    menu.press(Key::Escape);
+    menu.frame(FRAME);
+    menu.panel
+        .on_pointer_button(over.0, over.1, PointerButton::Primary, false);
+    menu.frame(FRAME);
+    assert!(!menu.state().shelf_drag.is_active());
+    assert!(menu.state().visible);
+    assert_eq!(
+        menu.state()
+            .pinned_tiles
+            .iter()
+            .map(|t| t.item_id.clone())
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(menu.actions(), Vec::<ShellAction>::new());
+
+    menu.panel.on_pointer_move(start.0, start.1);
+    menu.frame(FRAME);
+    menu.panel
+        .on_pointer_button(start.0, start.1, PointerButton::Primary, true);
+    menu.frame(FRAME);
+    menu.panel.on_pointer_move(start.0, start.1 + 400.0);
+    menu.frame(FRAME);
+    assert!(menu.state().shelf_drag.is_dragging());
+    menu.panel
+        .on_pointer_button(start.0, start.1 + 400.0, PointerButton::Primary, false);
+    menu.frame(FRAME);
+    assert!(!menu.state().shelf_drag.is_active());
+    assert_eq!(
+        menu.state()
+            .pinned_tiles
+            .iter()
+            .map(|t| t.item_id.clone())
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(menu.actions(), Vec::<ShellAction>::new());
+}
+
+fn tab_until_focused(menu: &mut MenuPanel, target_key: &str) {
+    for _ in 0..24 {
+        if menu.panel.cpu_runtime().runtime().presented_focus_key() == Some(target_key) {
+            return;
+        }
+        menu.press(Key::Tab);
+        menu.frame(FRAME);
+    }
+    let focused = menu
+        .panel
+        .cpu_runtime()
+        .runtime()
+        .presented_focus_key()
+        .map(str::to_owned);
+    panic!("Tab did not reach {target_key}; focused={focused:?}");
+}
+
+#[test]
+fn keyboard_tab_reaches_all_apps_on_empty_shelf_and_edit_pins_controls() {
+    let mut empty = visible_shelf(n_pins_launcher(0, 6), KylverLook::default());
+    tab_until_focused(&mut empty, ALL_APPS_BUTTON_KEY);
+    empty.press(Key::Enter);
+    empty.frame(FRAME);
+    assert!(matches!(
+        &empty.state().mode,
+        ViewMode::Browse { route, .. } if route == "root"
+    ));
+
+    let mut empty_prompt = visible_shelf(n_pins_launcher(0, 6), KylverLook::default());
+    tab_until_focused(&mut empty_prompt, "startmenu-empty-all-apps-btn");
+    empty_prompt.press(Key::Enter);
+    empty_prompt.frame(FRAME);
+    assert!(matches!(
+        &empty_prompt.state().mode,
+        ViewMode::Browse { route, .. } if route == "root"
+    ));
+
+    let mut menu = visible_shelf(n_pins_launcher(3, 6), KylverLook::default());
+    tab_until_focused(&mut menu, EDIT_PINS_BUTTON_KEY);
+    menu.press(Key::Enter);
+    menu.frame(FRAME);
+    assert!(menu.state().edit_pins);
+
+    tab_until_focused(&mut menu, &pin_move_later_key("apps.app-1"));
+    menu.press(Key::Enter);
+    menu.frame(FRAME);
+    assert_eq!(menu.state().pinned_tiles[1].item_id, "apps.app-1");
+
+    tab_until_focused(&mut menu, &pin_remove_key("apps.app-1"));
+    menu.press(Key::Enter);
+    menu.frame(FRAME);
+    assert_eq!(menu.state().pinned_tiles.len(), 2);
+}
+
+#[test]
+fn typing_from_edit_pins_clears_query_on_first_escape() {
+    let mut menu = visible_shelf(n_pins_launcher(3, 6), KylverLook::default());
+    menu.click(EDIT_PINS_BUTTON_KEY, FRAME);
+    assert!(menu.state().edit_pins);
+
+    menu.type_text("App 2");
+    menu.frame(FRAME);
+    assert!(!menu.state().edit_pins);
+    assert_eq!(menu.state().query.text, "App 2");
+
+    menu.press(Key::Escape);
+    menu.frame(FRAME);
+    assert_eq!(menu.state().query.text, "");
+    assert!(!menu.state().edit_pins);
+    assert!(menu.state().visible);
+    assert!(matches!(menu.state().mode, ViewMode::Home));
+}
+
+#[test]
+fn fractional_scale_keeps_top_edge_and_query_fixed_on_late_results_and_error() {
+    for scale in [1.25_f32, 1.5_f32] {
+        let mut menu = visible_shelf(n_pins_launcher(5, 10), KylverLook::default());
+        menu.panel.set_viewport((1280.0, 720.0), scale);
+        menu.frame(FRAME);
+        let r0 = element_rect(&menu, "startmenu-panel");
+        let q0 = element_rect(&menu, QUERY_FIELD_KEY);
+
+        menu.type_text("App");
+        let generation = menu.state().query_generation;
+        menu.frame(FRAME);
+        let rs = element_rect(&menu, "startmenu-panel");
+        let qs = element_rect(&menu, QUERY_FIELD_KEY);
+        assert!(
+            (rs[1] - r0[1]).abs() < 0.5 && (qs[1] - q0[1]).abs() < 0.5,
+            "scale={scale}: search moved top {}->{} query {}->{}",
+            r0[1],
+            rs[1],
+            q0[1],
+            qs[1]
+        );
+
+        let template = menu.state().search_rows[0].row.clone();
+        let late_rows = (1..=8)
+            .map(|n| {
+                let mut row = template.clone();
+                row.item_id = format!("apps.late-{n}");
+                row.label = format!("Late App {n}");
+                row
+            })
+            .collect();
+        menu.panel.cpu_runtime_mut().update_state(|s, _| {
+            assert!(s.apply_provider_results(generation, "App", late_rows));
+            true
+        });
+        menu.frame(FRAME);
+        let rl = element_rect(&menu, "startmenu-panel");
+        let ql = element_rect(&menu, QUERY_FIELD_KEY);
+        assert!(
+            (rl[1] - r0[1]).abs() < 0.5 && (ql[1] - q0[1]).abs() < 0.5,
+            "scale={scale}: late results moved top {}->{} query {}->{}",
+            r0[1],
+            rl[1],
+            q0[1],
+            ql[1]
+        );
+
+        menu.update(|s| s.set_status_hint("Provider unavailable"));
+        menu.frame(FRAME);
+        let re = element_rect(&menu, "startmenu-panel");
+        let qe = element_rect(&menu, QUERY_FIELD_KEY);
+        assert!(
+            (re[1] - r0[1]).abs() < 0.5 && (qe[1] - q0[1]).abs() < 0.5,
+            "scale={scale}: provider error moved top {}->{} query {}->{}",
+            r0[1],
+            re[1],
+            q0[1],
+            qe[1]
+        );
+    }
 }
 
 #[test]

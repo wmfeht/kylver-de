@@ -57,6 +57,10 @@ impl StartMenuState {
         }
     }
 
+    fn is_on_home_shelf(&self) -> bool {
+        matches!(self.mode, ViewMode::Home) && self.query.text.is_empty()
+    }
+
     fn handle_alt_key(&mut self, key: &Key, tx: &mut Tx) -> bool {
         if *key == Key::Home && self.is_nested_view() {
             if !tx.key_repeat() {
@@ -64,8 +68,8 @@ impl StartMenuState {
             }
             return true;
         }
-        let on_home_shelf = matches!(self.mode, ViewMode::Home) && self.query.text.is_empty();
-        let Some(delta) = on_home_shelf
+        let Some(delta) = self
+            .is_on_home_shelf()
             .then(|| Self::alt_shelf_move_delta(key))
             .flatten()
         else {
@@ -86,10 +90,10 @@ impl StartMenuState {
         } else if self.context_menu.is_some() {
             self.close_context_menu_with_tx(Some(tx));
             tx.focus(QUERY_FIELD_KEY, true);
-        } else if self.exit_edit_pins() {
-            tx.focus(QUERY_FIELD_KEY, true);
         } else if !self.query.text.is_empty() {
             self.clear_query(Some(tx));
+        } else if self.exit_edit_pins() {
+            tx.focus(QUERY_FIELD_KEY, true);
         } else if matches!(self.mode, ViewMode::Browse { .. }) {
             let _ = self.navigate_back(Some(tx));
         } else {
@@ -98,7 +102,7 @@ impl StartMenuState {
     }
 
     fn handle_navigation_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if matches!(self.mode, ViewMode::Home) && self.query.text.is_empty() {
+        if self.is_on_home_shelf() {
             return self.handle_shelf_nav_key(ev, tx);
         }
         match ev.key {
@@ -135,7 +139,7 @@ impl StartMenuState {
             Key::Left => self.move_shelf_focus_linear(-1),
             Key::Down => self.move_shelf_focus_row(1),
             Key::Up => self.move_shelf_focus_row(-1),
-            Key::Tab => self.move_shelf_focus_linear(if ev.mods.shift { -1 } else { 1 }),
+            Key::Tab => return false,
             Key::Enter => self.activate_focused_shelf_tile(ev.mods.shift, tx),
             Key::ContextMenu => return self.handle_context_menu_key(tx),
             Key::Function(10) if ev.mods.shift => return self.handle_context_menu_key(tx),
@@ -242,6 +246,9 @@ impl StartMenuState {
     /// Fallback Rune `on_key` handler invoked when a key arrives while [`QUERY_FIELD_KEY`] does not
     /// yet hold focus (for example, on the very first keypress after showing the panel).
     pub fn handle_fallback_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if ev.key == Key::Tab && self.is_on_home_shelf() {
+            return false;
+        }
         tx.focus(QUERY_FIELD_KEY, true);
         if self.handle_key(ev, tx) {
             return true;

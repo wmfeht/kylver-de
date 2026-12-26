@@ -211,6 +211,9 @@ impl StartMenuState {
 
     pub(crate) fn on_query_changed_with_tx(&mut self, tx: Option<&mut Tx>) {
         self.query_generation = self.query_generation.wrapping_add(1);
+        if self.is_searching() {
+            self.edit_pins = false;
+        }
         self.clear_status_hint();
         self.clear_selection_missing(Pane::Search);
         self.clear_context_menu_raw();

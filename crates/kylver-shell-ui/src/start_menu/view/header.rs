@@ -120,6 +120,9 @@ fn all_apps_button(look: &KylverLook, interactive: bool) -> El {
         btn = btn
             .hover(kit.c.hover)
             .press_fill(kit.c.pressed)
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
             .focus_ring(2.0, -2.0, kit.c.border_focus)
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut StartMenuState, tx: &mut Tx| {

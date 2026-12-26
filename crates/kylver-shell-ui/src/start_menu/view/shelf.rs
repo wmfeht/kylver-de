@@ -124,6 +124,9 @@ fn edit_pins_button(editing: bool, look: &KylverLook, interactive: bool) -> El {
         btn = btn
             .hover(kit.c.hover)
             .press_fill(kit.c.pressed)
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
             .focus_ring(2.0, -2.0, kit.c.border_focus)
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
@@ -156,6 +159,9 @@ fn empty_shelf(look: &KylverLook, interactive: bool) -> El {
         browse_btn = browse_btn
             .hover(kit.c.hover)
             .press_fill(kit.c.pressed)
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
             .focus_ring(2.0, -2.0, kit.c.border_focus)
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
@@ -712,6 +718,9 @@ fn mini_icon_btn(
             .cursor(Cursor::Pointer)
             .hover(kit.c.hover)
             .press_fill(kit.c.pressed)
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
             .focus_ring(2.0, -1.0, kit.c.border_focus)
             .on_press(on_press);
     }
