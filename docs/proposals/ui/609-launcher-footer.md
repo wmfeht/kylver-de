@@ -26,9 +26,23 @@ The launcher opens five tiles wide at 744 px. Adding a sixth pin starts a second
 | :---: | :---: |
 | [![Six pins at a narrower width · 640 × 304 px — rounded corners, Inter](./images/609-launcher-footer-rounded.webp)](./images/609-launcher-footer-rounded.webp) | [![Six pins at a narrower width · 640 × 304 px — square corners, FiraCode Nerd Font](./images/609-launcher-footer-square.webp)](./images/609-launcher-footer-square.webp) |
 
+### Drag a pin to reorder
+
+- **Pick up.** After the drag threshold, lift the whole tile above the grid with a shadow and a clear outline. Keep the point you grabbed under the pointer as it moves.
+- **Make room.** As the pointer crosses a tile’s midpoint, slide the intervening tiles into their new positions, including across rows. Leave one tile-sized gap at the drop position. With reduced motion, shift the tiles instantly.
+- **Drop or cancel.** Release to place the tile in the gap and save the order. Esc or a drop outside the launcher restores the original order. Keep focus on the moved tile.
+
+Here, Kylver Settings moves from sixth to third. Before release, Neovim and Spotify have shifted right and Files has moved to the second row.
+
+| Rounded corners · Inter | Square corners · FiraCode Nerd Font |
+| :---: | :---: |
+| [![Kylver Settings follows the pointer above the gap in third position — rounded corners, Inter](./images/609-launcher-drag-rounded.webp)](./images/609-launcher-drag-rounded.webp) | [![Kylver Settings follows the pointer above the gap in third position — square corners, FiraCode Nerd Font](./images/609-launcher-drag-square.webp)](./images/609-launcher-drag-square.webp) |
+
 ## Walkthrough and verification
 
 Open with five pins, then add a sixth. Check that the window grows downward and the first row stays in place. Repeat at 640 px with a long app name and check that Open and Move stay clear of all six system actions. In All apps, verify the focused app against [#643](./643-launcher-selection.md).
+
+Drag the sixth pin to third, reverse direction and cancel. Repeat and drop. Compare the resulting order with the Alt+Arrow keyboard controls.
 
 Start with the offline scene in a built checkout, then exercise the state described above:
 
