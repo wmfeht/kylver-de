@@ -188,10 +188,10 @@ impl TableTarget<'_> {
         }
     }
 
-    fn child_is_empty_and_uncommented(&self, key: &str) -> bool {
+    fn child_is_empty_table(&self, key: &str) -> bool {
         match self {
             Self::Root(table) | Self::Standard(table) => match table.get(key) {
-                Some(Item::Table(child)) => table_item_is_removable(table, key, child),
+                Some(Item::Table(child)) => child.is_empty(),
                 Some(Item::Value(EditValue::InlineTable(child))) => child.is_empty(),
                 _ => false,
             },
@@ -248,16 +248,19 @@ impl TableTarget<'_> {
         }
     }
 
-    fn remove_key(&mut self, key: &str) -> DiffOutcome {
+    fn remove_key(&mut self, key: &str, child_orphan: &str) -> DiffOutcome {
         if !self.contains_key(key) {
-            return DiffOutcome::default();
+            return DiffOutcome {
+                changed: false,
+                orphan: child_orphan.to_owned(),
+            };
         }
         let orphan = match self {
-            Self::Root(table) => remove_key_preserving_header(table, key, true),
-            Self::Standard(table) => remove_key_preserving_header(table, key, false),
+            Self::Root(table) => remove_key_preserving_header(table, key, true, child_orphan),
+            Self::Standard(table) => remove_key_preserving_header(table, key, false, child_orphan),
             Self::Inline(table) => {
                 table.remove(key);
-                None
+                (!child_orphan.is_empty()).then(|| child_orphan.to_owned())
             }
         };
         DiffOutcome {
@@ -341,10 +344,10 @@ fn remove_missing_key(
 ) -> DiffOutcome {
     let doc_key = target.resolve_key(prefix, key).to_owned();
     let toml::Value::Table(base_sub) = base_val else {
-        return target.remove_key(&doc_key);
+        return target.remove_key(&doc_key, "");
     };
     let Some(child) = target.child_table(&doc_key) else {
-        return target.remove_key(&doc_key);
+        return target.remove_key(&doc_key, "");
     };
     let child_path = join_path(prefix, key);
     let empty_next = toml::Table::new();
@@ -364,15 +367,26 @@ fn finish_child_removal(
     doc_key: &str,
     child_outcome: DiffOutcome,
 ) -> DiffOutcome {
+    if target.child_is_empty_table(doc_key) {
+        let mut outcome = DiffOutcome {
+            changed: child_outcome.changed,
+            orphan: String::new(),
+        };
+        outcome.merge(target.remove_key(doc_key, &child_outcome.orphan));
+        return outcome;
+    }
+    place_child_orphan(target, doc_key, child_outcome)
+}
+
+fn place_child_orphan(
+    target: &mut TableTarget<'_>,
+    doc_key: &str,
+    child_outcome: DiffOutcome,
+) -> DiffOutcome {
     let mut outcome = DiffOutcome {
         changed: child_outcome.changed,
         orphan: String::new(),
     };
-    if target.child_is_empty_and_uncommented(doc_key) {
-        outcome.orphan = target.place_orphan_near(doc_key, &child_outcome.orphan);
-        outcome.merge(target.remove_key(doc_key));
-        return outcome;
-    }
     if child_outcome.orphan.is_empty() {
         return outcome;
     }
@@ -414,13 +428,14 @@ fn apply_updated_key(
         next: next_sub,
         prefix: &child_path,
     };
-    match target.child_table(&doc_key) {
-        Some(child) => apply_table_diff(child, &child_diff),
-        None => DiffOutcome {
+    let Some(child) = target.child_table(&doc_key) else {
+        return DiffOutcome {
             changed: target.insert_new_table(&doc_key, &child_diff),
             orphan: String::new(),
-        },
-    }
+        };
+    };
+    let child_outcome = apply_table_diff(child, &child_diff);
+    place_child_orphan(target, &doc_key, child_outcome)
 }
 
 fn toml_value_to_edit(value: &toml::Value) -> EditValue {
@@ -471,24 +486,53 @@ fn collect_key_neighbors(table: &Table, key: &str) -> KeyNeighbors {
     }
 }
 
-fn remove_key_preserving_header(table: &mut Table, key: &str, is_root: bool) -> Option<String> {
-    let saved_prefix = table
-        .key(key)
-        .and_then(|k| k.leaf_decor().prefix())
-        .and_then(|raw| raw.as_str())
-        .filter(|prefix| prefix.contains('#'))
-        .map(str::to_owned);
-
-    let neighbors = saved_prefix
-        .as_ref()
-        .map(|_| collect_key_neighbors(table, key));
+fn remove_key_preserving_header(
+    table: &mut Table,
+    key: &str,
+    is_root: bool,
+    child_orphan: &str,
+) -> Option<String> {
+    let mut saved = collect_removed_comments(table, key);
+    if !child_orphan.is_empty() {
+        saved.push_str(child_orphan);
+    }
+    let neighbors = (!saved.is_empty()).then(|| collect_key_neighbors(table, key));
 
     table.remove(key);
 
-    let (Some(prefix), Some(neighbors)) = (saved_prefix, neighbors) else {
-        return None;
+    let neighbors = neighbors?;
+    place_removed_comment(table, &neighbors, &saved, is_root)
+}
+
+fn collect_removed_comments(table: &Table, key: &str) -> String {
+    let mut comments = String::new();
+    if let Some(k) = table.key(key) {
+        push_raw_comment(&mut comments, k.leaf_decor().prefix(), false);
+    }
+    if let Some(Item::Table(child)) = table.get(key) {
+        let decor = child.decor();
+        push_raw_comment(&mut comments, decor.prefix(), false);
+        push_raw_comment(&mut comments, decor.suffix(), true);
+    }
+    comments
+}
+
+fn push_raw_comment(out: &mut String, raw: Option<&RawString>, trim_leading_space: bool) {
+    let Some(text) = raw.and_then(RawString::as_str) else {
+        return;
     };
-    place_removed_comment(table, &neighbors, &prefix, is_root)
+    if !text.contains('#') {
+        return;
+    }
+    let text = if trim_leading_space {
+        text.trim_start_matches([' ', '\t'])
+    } else {
+        text
+    };
+    out.push_str(text);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
 }
 
 fn place_removed_comment(
@@ -589,23 +633,6 @@ fn prepend_decor_prefix(decor: &mut Decor, prefix: &str) {
         .unwrap_or("")
         .to_owned();
     decor.set_prefix(format!("{prefix}{existing}"));
-}
-
-fn table_item_is_removable(table: &Table, key: &str, child: &Table) -> bool {
-    if !child.is_empty() {
-        return false;
-    }
-    if child.is_dotted() || child.is_implicit() {
-        return true;
-    }
-    let key_commented = table
-        .key(key)
-        .is_some_and(|k| raw_has_comment(k.leaf_decor().prefix()));
-    !key_commented && !decor_has_comment(child.decor())
-}
-
-fn decor_has_comment(decor: &Decor) -> bool {
-    raw_has_comment(decor.prefix()) || raw_has_comment(decor.suffix())
 }
 
 fn raw_has_comment(raw: Option<&RawString>) -> bool {

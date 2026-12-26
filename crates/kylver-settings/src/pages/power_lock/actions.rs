@@ -311,6 +311,9 @@ mod tests {
         let mut state = SettingsState::new(trait_host, SettingsPage::PowerLock);
         let tmp = TempDir::new().expect("tempdir");
         let cfg_path = tmp.path().join("shell.toml");
+        // Seed a non-default value so diff-based save_atomic writes LockAndSuspend explicitly.
+        std::fs::write(&cfg_path, "[lock]\nlid_close_action = \"ignore\"\n")
+            .expect("seed shell.toml");
 
         for action in LID_CHOICES {
             state.set_lid_close_action(action);

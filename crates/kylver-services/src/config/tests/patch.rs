@@ -545,6 +545,117 @@ floating = true
     );
 }
 
+fn assert_in_order(raw: &str, snippets: &[&str]) {
+    let mut prev = 0;
+    for snippet in snippets {
+        let offset = raw[prev..]
+            .find(snippet)
+            .unwrap_or_else(|| panic!("missing `{snippet}` in order in:\n{raw}"));
+        prev += offset + snippet.len();
+    }
+}
+
+fn clear_bar_layout_and_reload(path: &Path, input: &str) -> (String, ShellConfig) {
+    fs::write(path, input).expect("write shell.toml");
+    let mut cfg = ShellConfig::load_from_path(path).expect("load shell.toml");
+    assert!(cfg.bar.layout.is_some());
+    cfg.bar.layout = None;
+    cfg.save_atomic(path).expect("save_atomic");
+    let written = fs::read_to_string(path).expect("read shell.toml");
+    assert_omits_all(&written, &["[bar.layout]", "left ="]);
+    let reloaded = ShellConfig::load_from_path(path).expect("reload shell.toml");
+    assert!(reloaded.bar.layout.is_none());
+    (written, reloaded)
+}
+
+#[test]
+fn remove_commented_standard_table_solo_preserves_comments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shell.toml");
+    let (written, _) = clear_bar_layout_and_reload(
+        &path,
+        r#"# layout note
+[bar.layout] # note
+# left note
+left = ["kylver.workspaces"]
+"#,
+    );
+    assert_in_order(&written, &["# layout note", "# note", "# left note"]);
+}
+
+#[test]
+fn remove_commented_standard_table_with_siblings_preserves_comments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shell.toml");
+    let (written, reloaded) = clear_bar_layout_and_reload(
+        &path,
+        r#"[bar]
+floating = true
+
+# layout note
+[bar.layout] # note
+left = ["kylver.workspaces"]
+
+[launcher]
+backdrop_dim = 45
+"#,
+    );
+    assert_in_order(
+        &written,
+        &[
+            "[bar]",
+            "floating = true",
+            "# layout note",
+            "# note",
+            "[launcher]",
+            "backdrop_dim = 45",
+        ],
+    );
+    assert!(reloaded.bar.floating);
+    assert_eq!(reloaded.launcher.backdrop_dim, 45);
+}
+
+#[test]
+fn remove_commented_standard_table_with_implicit_parent_preserves_comments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shell.toml");
+    let (written, reloaded) = clear_bar_layout_and_reload(
+        &path,
+        r#"# layout note
+[bar.layout] # note
+left = ["kylver.workspaces"]
+
+[launcher]
+backdrop_dim = 45
+"#,
+    );
+    assert_in_order(
+        &written,
+        &["# layout note", "# note", "[launcher]", "backdrop_dim = 45"],
+    );
+    assert_eq!(reloaded.launcher.backdrop_dim, 45);
+}
+
+#[test]
+fn remove_already_empty_commented_standard_table_reloads_none() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shell.toml");
+    let (written, reloaded) = clear_bar_layout_and_reload(
+        &path,
+        r#"# layout note
+[bar.layout] # note
+
+[launcher]
+backdrop_dim = 45
+"#,
+    );
+    assert_in_order(
+        &written,
+        &["# layout note", "# note", "[launcher]", "backdrop_dim = 45"],
+    );
+    assert_eq!(reloaded.launcher.backdrop_dim, 45);
+}
+
 #[test]
 fn replace_array_of_tables_preserves_header_comment() {
     let dir = tempfile::tempdir().expect("tempdir");
