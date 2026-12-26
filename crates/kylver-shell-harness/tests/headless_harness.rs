@@ -684,14 +684,15 @@ fn overlays_scenes_and_only_ext_filter_work_cleanly() {
     harness.set_scene("launcher");
     assert_eq!(harness.telemetry()["launcher_visible"], true);
     assert!(harness.element_rect("startmenu-panel").is_some());
-    assert!(harness.element_rect("startmenu-menu-col").is_some());
-    assert!(harness.element_rect("startmenu-pinned-col").is_some());
+    assert!(harness.element_rect("startmenu-pin-shelf").is_some());
+    assert!(harness.element_rect("startmenu-all-apps-btn").is_some());
+    assert!(harness.element_rect("startmenu-menu-col").is_none());
     let launcher_texts = visible_texts(&harness);
     assert!(
-        launcher_texts.iter().any(|t| t == "Apps")
-            && launcher_texts.iter().any(|t| t == "Open Windows")
-            && launcher_texts.iter().any(|t| t == "Foot Terminal"),
-        "expected populated Start Menu items and pinned tiles, got: {launcher_texts:?}"
+        launcher_texts.iter().any(|t| t == "All apps")
+            && launcher_texts.iter().any(|t| t == "Foot Terminal")
+            && !launcher_texts.iter().any(|t| t == "Open Windows"),
+        "expected pin shelf with All apps and no home app tree, got: {launcher_texts:?}"
     );
 
     harness.set_scene("modal-wallpaper");

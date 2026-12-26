@@ -14,8 +14,8 @@ use super::{
     resolve_menu_item_icon, scaled_font,
 };
 use crate::start_menu::state::{
-    ActiveShelfDrag, ContextMenuOrigin, EDIT_PINS_BUTTON_KEY, MAX_SHELF_SLOTS, PinnedTile,
-    QUERY_FIELD_KEY, SHELF_BOTTOM_INSET, SHELF_COLUMNS, SHELF_CONTAINER_KEY, SHELF_GAP,
+    ActiveShelfDrag, ContextMenuOrigin, ContextMenuState, EDIT_PINS_BUTTON_KEY, MAX_SHELF_SLOTS,
+    PinnedTile, QUERY_FIELD_KEY, SHELF_BOTTOM_INSET, SHELF_COLUMNS, SHELF_CONTAINER_KEY, SHELF_GAP,
     SHELF_HEADING_HEIGHT, SHELF_INSET_X, StartMenuState, format_pin_shortcut, monogram_for,
     pin_grip_key, pin_move_earlier_key, pin_move_later_key, pin_remove_key, pinned_tile_key,
     shelf_tile_height_for_scale,
@@ -359,13 +359,13 @@ fn attach_tile_handlers(card: El, tile: &PinnedTile, spec: &TileSpec, look: &Kyl
         .on_secondary_press(
             move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
                 s.select_pinned_tile(idx);
-                s.open_context_menu(
-                    ctx_id.clone(),
-                    ctx_label.clone(),
+                s.open_context_menu(ContextMenuState {
+                    item_id: ctx_id.clone(),
+                    label: ctx_label.clone(),
                     is_container,
-                    ContextMenuOrigin::PinnedTile { index: idx },
+                    origin: ContextMenuOrigin::PinnedTile { index: idx },
                     point,
-                );
+                });
             },
         )
 }

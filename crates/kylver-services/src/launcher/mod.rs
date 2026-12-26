@@ -75,11 +75,11 @@ pub use routes::{
     parse_route_input, resolve_route,
 };
 pub use search::{
-    MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuTreeProvider, OPEN_WINDOW_PROVIDER_ID,
-    OPEN_WINDOW_PROVIDER_PRIORITY, OpenWindowProvider, RECENT_FILE_PROVIDER_ID,
-    RECENT_FILE_PROVIDER_PRIORITY, RecentFileProvider, build_display_rows, built_in_registry,
-    fuzzy_subsequence_score, leaf_id_for, matches_query, name_search_text, search_launcher,
-    search_score, searchable_token,
+    DisplayRowRequest, MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuTreeProvider,
+    OPEN_WINDOW_PROVIDER_ID, OPEN_WINDOW_PROVIDER_PRIORITY, OpenWindowProvider,
+    RECENT_FILE_PROVIDER_ID, RECENT_FILE_PROVIDER_PRIORITY, RecentFileProvider, build_display_rows,
+    built_in_registry, fuzzy_subsequence_score, leaf_id_for, matches_query, name_search_text,
+    search_launcher, search_score, searchable_token,
 };
 pub use settings_pages::{
     SETTINGS_DESTINATIONS, SettingsDestination, direct_launcher_settings_destinations,
@@ -329,15 +329,15 @@ impl LauncherSnapshot {
     #[must_use]
     pub fn search_with_registry_at(&self, req: &SearchRequest<'_>) -> Vec<DisplayRow> {
         if req.query.trim().is_empty() {
-            return build_display_rows(
-                &self.menu_tree,
-                &self.pins,
-                &self.open_windows,
-                &self.recent_files,
-                req.active_menu,
-                "",
-                req.cfg.show_open_windows,
-            );
+            return build_display_rows(&DisplayRowRequest {
+                tree: &self.menu_tree,
+                pins: &self.pins,
+                open_windows: &self.open_windows,
+                recent_files: &self.recent_files,
+                active_menu: req.active_menu,
+                query: "",
+                show_open_windows: req.cfg.show_open_windows,
+            });
         }
         let ctx = SearchContext::new(
             self,

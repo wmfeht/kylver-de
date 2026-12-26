@@ -21,8 +21,9 @@ use super::{
 };
 use crate::readable_accent_ink;
 use crate::start_menu::state::{
-    ContextMenuOrigin, LIST_VIEWPORT_KEY, RowActionVerb, SEARCH_ROW_GAP, SEARCH_ROW_HEIGHT,
-    SearchRow, SearchSection, StartMenuState, ViewMode, is_pinnable_kind, row_element_key,
+    ContextMenuOrigin, ContextMenuState, LIST_VIEWPORT_KEY, RowActionVerb, SEARCH_ROW_GAP,
+    SEARCH_ROW_HEIGHT, SearchRow, SearchSection, StartMenuState, ViewMode, is_pinnable_kind,
+    row_element_key,
 };
 
 #[derive(Clone, Copy)]
@@ -918,13 +919,13 @@ impl ListRow<'_> {
                         ListRowTarget::Search => s.select_search_row(idx),
                         ListRowTarget::Browse => s.select_browse_row(idx),
                     }
-                    s.open_context_menu(
-                        ctx_id.clone(),
-                        ctx_label.clone(),
+                    s.open_context_menu(ContextMenuState {
+                        item_id: ctx_id.clone(),
+                        label: ctx_label.clone(),
                         is_container,
-                        ContextMenuOrigin::MenuItem,
+                        origin: ContextMenuOrigin::MenuItem,
                         point,
-                    );
+                    });
                 },
             );
         }

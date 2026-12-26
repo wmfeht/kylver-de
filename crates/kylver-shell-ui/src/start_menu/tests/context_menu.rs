@@ -3,23 +3,23 @@
 use super::*;
 
 fn open_btop(state: &mut StartMenuState, at: PointerPress) {
-    state.open_context_menu(
-        "apps.btop".to_owned(),
-        "Btop Monitor".to_owned(),
-        false,
-        ContextMenuOrigin::MenuItem,
-        at,
-    );
+    state.open_context_menu(ContextMenuState {
+        item_id: "apps.btop".to_owned(),
+        label: "Btop Monitor".to_owned(),
+        is_container: false,
+        origin: ContextMenuOrigin::MenuItem,
+        point: at,
+    });
 }
 
 fn open_pinned_foot(state: &mut StartMenuState) {
-    state.open_context_menu(
-        "apps.foot".to_owned(),
-        "Foot Terminal".to_owned(),
-        false,
-        ContextMenuOrigin::PinnedTile { index: 0 },
-        PointerPress { x: 640.0, y: 260.0 },
-    );
+    state.open_context_menu(ContextMenuState {
+        item_id: "apps.foot".to_owned(),
+        label: "Foot Terminal".to_owned(),
+        is_container: false,
+        origin: ContextMenuOrigin::PinnedTile { index: 0 },
+        point: PointerPress { x: 640.0, y: 260.0 },
+    });
 }
 
 fn assert_pin_change(reply: &serde_json::Value, pinned: bool) {
@@ -144,26 +144,26 @@ fn pinned_tile_context_menu_closes_on_pin_and_unpin_mutations() {
 fn shifted_tiles_and_new_pins_close_the_menu_but_a_no_op_preserves_it() {
     let mut state = fixture_state();
     state.visible = true;
-    state.open_context_menu(
-        "apps.firefox".to_owned(),
-        "Firefox".to_owned(),
-        false,
-        ContextMenuOrigin::PinnedTile { index: 1 },
-        PointerPress { x: 720.0, y: 260.0 },
-    );
+    state.open_context_menu(ContextMenuState {
+        item_id: "apps.firefox".to_owned(),
+        label: "Firefox".to_owned(),
+        is_container: false,
+        origin: ContextMenuOrigin::PinnedTile { index: 1 },
+        point: PointerPress { x: 720.0, y: 260.0 },
+    });
     assert!(state.unpin_item("apps.foot"));
     assert!(
         state.context_menu.is_none(),
         "unpinning an earlier tile must close a shifted/out-of-bounds PinnedTile context menu"
     );
 
-    state.open_context_menu(
-        "apps.firefox".to_owned(),
-        "Firefox".to_owned(),
-        false,
-        ContextMenuOrigin::PinnedTile { index: 0 },
-        PointerPress { x: 640.0, y: 260.0 },
-    );
+    state.open_context_menu(ContextMenuState {
+        item_id: "apps.firefox".to_owned(),
+        label: "Firefox".to_owned(),
+        is_container: false,
+        origin: ContextMenuOrigin::PinnedTile { index: 0 },
+        point: PointerPress { x: 640.0, y: 260.0 },
+    });
     assert!(
         !state.pin_item("apps.firefox"),
         "pinning an already-pinned item is a no-op"
@@ -270,13 +270,13 @@ fn check_pin_changes(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
     );
 
     // Removing the targeted pin via `apply_context` closes it.
-    state.open_context_menu(
-        "apps.firefox".to_owned(),
-        "Firefox".to_owned(),
-        false,
-        ContextMenuOrigin::PinnedTile { index: 0 },
-        PointerPress { x: 640.0, y: 260.0 },
-    );
+    state.open_context_menu(ContextMenuState {
+        item_id: "apps.firefox".to_owned(),
+        label: "Firefox".to_owned(),
+        is_container: false,
+        origin: ContextMenuOrigin::PinnedTile { index: 0 },
+        point: PointerPress { x: 640.0, y: 260.0 },
+    });
     Arc::make_mut(&mut snap.launcher).pins = PinStore::from_ids(["apps.foot".to_owned()]);
     snap.slices.bump(ServiceSlice::Launcher);
     assert!(state.apply_context(&context(snap.clone(), true)));
@@ -298,13 +298,13 @@ fn check_pin_changes(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
 
     // Flipping pin state of a MenuItem target via `apply_context` closes its context menu.
     state.open_all_apps(None);
-    state.open_context_menu(
-        "apps.firefox".to_owned(),
-        "Firefox".to_owned(),
-        false,
-        ContextMenuOrigin::MenuItem,
-        PointerPress { x: 240.0, y: 260.0 },
-    );
+    state.open_context_menu(ContextMenuState {
+        item_id: "apps.firefox".to_owned(),
+        label: "Firefox".to_owned(),
+        is_container: false,
+        origin: ContextMenuOrigin::MenuItem,
+        point: PointerPress { x: 240.0, y: 260.0 },
+    });
     assert!(
         state
             .context_menu
@@ -445,13 +445,13 @@ fn reparent_reload_theme(state: &mut StartMenuState) {
             .iter()
             .any(|row| row.item_id == RELOAD_THEME_ITEM_ID)
     );
-    state.open_context_menu(
-        RELOAD_THEME_ITEM_ID.to_owned(),
-        "Reload Theme".to_owned(),
-        false,
-        ContextMenuOrigin::MenuItem,
-        PointerPress { x: 240.0, y: 240.0 },
-    );
+    state.open_context_menu(ContextMenuState {
+        item_id: RELOAD_THEME_ITEM_ID.to_owned(),
+        label: "Reload Theme".to_owned(),
+        is_container: false,
+        origin: ContextMenuOrigin::MenuItem,
+        point: PointerPress { x: 240.0, y: 240.0 },
+    });
     let browse_ctx = state.context_menu.clone().expect("open browse menu");
     assert!(state.is_context_menu_valid(&browse_ctx));
     state
@@ -483,13 +483,13 @@ fn check_recent_layout_shifts(state: &mut StartMenuState, snap: &mut ShellSnapsh
     state.return_home(None);
     state.recent_expanded = true;
     state.rebuild_all();
-    state.open_context_menu(
-        "settings".to_owned(),
-        "Settings".to_owned(),
-        false,
-        ContextMenuOrigin::MenuItem,
-        PointerPress { x: 160.0, y: 360.0 },
-    );
+    state.open_context_menu(ContextMenuState {
+        item_id: "settings".to_owned(),
+        label: "Settings".to_owned(),
+        is_container: false,
+        origin: ContextMenuOrigin::MenuItem,
+        point: PointerPress { x: 160.0, y: 360.0 },
+    });
     add_recent_note(state, snap, "roadmap.md", 1_700_000_100);
     assert!(
         state.context_menu.is_none(),
@@ -508,13 +508,13 @@ fn check_recent_layout_shifts(state: &mut StartMenuState, snap: &mut ShellSnapsh
     // With recent_expanded == false, a Home root MenuItem menu survives recent_files updates.
     state.recent_expanded = false;
     state.rebuild_all();
-    state.open_context_menu(
-        "settings".to_owned(),
-        "Settings".to_owned(),
-        false,
-        ContextMenuOrigin::MenuItem,
-        PointerPress { x: 160.0, y: 320.0 },
-    );
+    state.open_context_menu(ContextMenuState {
+        item_id: "settings".to_owned(),
+        label: "Settings".to_owned(),
+        is_container: false,
+        origin: ContextMenuOrigin::MenuItem,
+        point: PointerPress { x: 160.0, y: 320.0 },
+    });
     add_recent_note(state, snap, "changelog.md", 1_700_000_300);
     assert!(
         state.context_menu.is_some(),
@@ -524,13 +524,13 @@ fn check_recent_layout_shifts(state: &mut StartMenuState, snap: &mut ShellSnapsh
 
 fn hide_open_windows(state: &mut StartMenuState) {
     // Home root `show_open_windows = false` invalidates `"windows"` MenuItem context menu.
-    state.open_context_menu(
-        "windows".to_owned(),
-        "Open Windows".to_owned(),
-        true,
-        ContextMenuOrigin::MenuItem,
-        PointerPress { x: 160.0, y: 200.0 },
-    );
+    state.open_context_menu(ContextMenuState {
+        item_id: "windows".to_owned(),
+        label: "Open Windows".to_owned(),
+        is_container: true,
+        origin: ContextMenuOrigin::MenuItem,
+        point: PointerPress { x: 160.0, y: 200.0 },
+    });
     assert!(
         state
             .context_menu

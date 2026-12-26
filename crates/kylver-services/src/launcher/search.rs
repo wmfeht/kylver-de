@@ -584,20 +584,21 @@ fn resolve_active_menu<'a>(tree: &MenuTree, active_menu: &'a str) -> &'a str {
     }
 }
 
-/// Builds ordered [`DisplayRow`] items for `active_menu` and `query` across Apps, Open Windows,
-/// Recent Files, and System Menu items.
+#[derive(Clone, Copy, Debug)]
+pub struct DisplayRowRequest<'a> {
+    pub tree: &'a MenuTree,
+    pub pins: &'a PinStore,
+    pub open_windows: &'a [OpenWindowEntry],
+    pub recent_files: &'a [RecentFile],
+    pub active_menu: &'a str,
+    pub query: &'a str,
+    pub show_open_windows: bool,
+}
+
 #[must_use]
-pub fn build_display_rows(
-    tree: &MenuTree,
-    pins: &PinStore,
-    open_windows: &[OpenWindowEntry],
-    recent_files: &[RecentFile],
-    active_menu: &str,
-    query: &str,
-    show_open_windows: bool,
-) -> Vec<DisplayRow> {
-    let active = resolve_active_menu(tree, active_menu);
-    let trimmed = query.trim();
+pub fn build_display_rows(req: &DisplayRowRequest<'_>) -> Vec<DisplayRow> {
+    let active = resolve_active_menu(req.tree, req.active_menu);
+    let trimmed = req.query.trim();
 
     if !trimmed.is_empty() {
         let empty_history = LauncherHistoryStore::in_memory();
@@ -606,20 +607,20 @@ pub fn build_display_rows(
             .unwrap_or_default()
             .as_secs();
         let mut results = search_menu_tree_rows(&MenuTreeSearch {
-            tree,
-            pins,
+            tree: req.tree,
+            pins: req.pins,
             history: &empty_history,
             active,
             trimmed_query: trimmed,
             now_unix,
         });
         results.extend(search_open_window_rows(
-            open_windows,
+            req.open_windows,
             active,
             trimmed,
-            show_open_windows,
+            req.show_open_windows,
         ));
-        results.extend(search_recent_file_rows(recent_files, active, trimmed));
+        results.extend(search_recent_file_rows(req.recent_files, active, trimmed));
         results.sort_by(|a, b| {
             a.score
                 .cmp(&b.score)
@@ -630,11 +631,12 @@ pub fn build_display_rows(
     }
 
     if active == "windows" {
-        if !show_open_windows {
+        if !req.show_open_windows {
             return Vec::new();
         }
-        let duplicates = window_duplicate_counts(open_windows);
-        return open_windows
+        let duplicates = window_duplicate_counts(req.open_windows);
+        return req
+            .open_windows
             .iter()
             .enumerate()
             .map(|(idx, win)| {
@@ -645,14 +647,15 @@ pub fn build_display_rows(
     }
 
     if active == "recent" {
-        return recent_files
+        return req
+            .recent_files
             .iter()
             .enumerate()
             .map(|(idx, file)| recent_to_row(file, i64::try_from(idx).unwrap_or(0)))
             .collect();
     }
 
-    browse_menu_rows(tree, pins, active)
+    browse_menu_rows(req.tree, req.pins, active)
 }
 
 fn pinned_rows(tree: &MenuTree, pins: &PinStore) -> Vec<DisplayRow> {
@@ -731,15 +734,15 @@ pub fn search_launcher(
     query: &str,
     show_open_windows: bool,
 ) -> Vec<DisplayRow> {
-    build_display_rows(
-        &snapshot.menu_tree,
-        &snapshot.pins,
-        &snapshot.open_windows,
-        &snapshot.recent_files,
+    build_display_rows(&DisplayRowRequest {
+        tree: &snapshot.menu_tree,
+        pins: &snapshot.pins,
+        open_windows: &snapshot.open_windows,
+        recent_files: &snapshot.recent_files,
         active_menu,
         query,
         show_open_windows,
-    )
+    })
 }
 
 struct MenuTreeSearch<'a> {
@@ -1063,6 +1066,42 @@ mod tests {
         }
     }
 
+    fn rows_for(
+        tree: &MenuTree,
+        pins: &PinStore,
+        active_menu: &str,
+        query: &str,
+    ) -> Vec<DisplayRow> {
+        build_display_rows(&DisplayRowRequest {
+            tree,
+            pins,
+            open_windows: &[],
+            recent_files: &[],
+            active_menu,
+            query,
+            show_open_windows: true,
+        })
+    }
+
+    fn window_rows(
+        windows: &[OpenWindowEntry],
+        active_menu: &str,
+        query: &str,
+        show_open_windows: bool,
+    ) -> Vec<DisplayRow> {
+        let tree = build_kylver_menu_tree::<&str>(&[], &[]);
+        let pins = PinStore::default();
+        build_display_rows(&DisplayRowRequest {
+            tree: &tree,
+            pins: &pins,
+            open_windows: windows,
+            recent_files: &[],
+            active_menu,
+            query,
+            show_open_windows,
+        })
+    }
+
     #[test]
     fn ranks_exact_prefix_pinned_fuzzy_windows_and_recent_files() {
         let apps = vec![
@@ -1090,22 +1129,26 @@ mod tests {
             relative_time: "5 min ago".to_owned(),
         }];
 
-        // Exact match ("Firefox") must rank above prefix ("Firefox Developer Edition"),
-        // open window, and recent file.
-        let rows = build_display_rows(&tree, &pins, &windows, &recent, "root", "firefox", true);
+        let rows = build_display_rows(&DisplayRowRequest {
+            tree: &tree,
+            pins: &pins,
+            open_windows: &windows,
+            recent_files: &recent,
+            active_menu: "root",
+            query: "firefox",
+            show_open_windows: true,
+        });
         assert_eq!(rows[0].item_id, "apps.firefox");
         assert!(rows.iter().any(|r| r.section == RowSection::Windows));
         assert!(rows.iter().any(|r| r.section == RowSection::Recent));
 
-        // Ties between equal matches break deterministically by display name, independent of pins.
         let tied_apps = vec![
             sample_app("alpha-edit", "Alpha Editor", &[]),
             sample_app("alpha-extra", "Alpha Extras", &[]),
         ];
         let tied_tree = build_kylver_menu_tree::<&str>(&tied_apps, &[]);
         let pinned_second = PinStore::from_ids(["apps.alpha-extra".to_owned()]);
-        let tied_rows =
-            build_display_rows(&tied_tree, &pinned_second, &[], &[], "root", "alpha", true);
+        let tied_rows = rows_for(&tied_tree, &pinned_second, "root", "alpha");
         assert_eq!(tied_rows[0].item_id, "apps.alpha-edit");
         assert!(
             tied_rows
@@ -1113,9 +1156,7 @@ mod tests {
                 .any(|r| r.item_id == "apps.alpha-extra" && r.pinned)
         );
 
-        // Fuzzy subsequence match ("ffx" -> "Firefox").
-        let fuzzy_rows =
-            build_display_rows(&tree, &PinStore::default(), &[], &[], "root", "ffx", true);
+        let fuzzy_rows = rows_for(&tree, &PinStore::default(), "root", "ffx");
         assert_eq!(
             fuzzy_rows.first().map(|r| r.item_id.as_str()),
             Some("apps.firefox")
@@ -1127,7 +1168,15 @@ mod tests {
         let apps = vec![sample_app("foot", "Foot", &[])];
         let tree = build_kylver_menu_tree(&apps, &["kylver-dark"]);
         let pins = PinStore::from_ids(["apps.foot".to_owned(), "session.lock".to_owned()]);
-        let rows = build_display_rows(&tree, &pins, &[], &[], "root", "", true);
+        let rows = build_display_rows(&DisplayRowRequest {
+            tree: &tree,
+            pins: &pins,
+            open_windows: &[],
+            recent_files: &[],
+            active_menu: "root",
+            query: "",
+            show_open_windows: true,
+        });
         assert_eq!(rows[0].section, RowSection::Pinned);
         assert_eq!(rows[0].item_id, "apps.foot");
         assert_eq!(rows[1].section, RowSection::Pinned);
@@ -1159,8 +1208,15 @@ mod tests {
             relative_time: "1 hr ago".to_owned(),
         }];
 
-        let settings_rows =
-            build_display_rows(&tree, &pins, &[], &recent, "root", "settings", true);
+        let settings_rows = build_display_rows(&DisplayRowRequest {
+            tree: &tree,
+            pins: &pins,
+            open_windows: &[],
+            recent_files: &recent,
+            active_menu: "root",
+            query: "settings",
+            show_open_windows: true,
+        });
         assert_eq!(
             settings_rows[..2]
                 .iter()
@@ -1179,7 +1235,15 @@ mod tests {
             ]
         );
 
-        let fi_rows = build_display_rows(&tree, &pins, &[], &recent, "root", "fi", true);
+        let fi_rows = build_display_rows(&DisplayRowRequest {
+            tree: &tree,
+            pins: &pins,
+            open_windows: &[],
+            recent_files: &recent,
+            active_menu: "root",
+            query: "fi",
+            show_open_windows: true,
+        });
         let top_two: Vec<&str> = fi_rows[..2].iter().map(|r| r.label.as_str()).collect();
         assert_eq!(top_two, vec!["Files", "Firefox"]);
         assert!(fi_rows.iter().any(|r| r.label == "Recent Files"));
@@ -1191,7 +1255,15 @@ mod tests {
         let exact_app = vec![sample_app("exact-settings", "Settings", &[])];
         let exact_tree = build_kylver_menu_tree::<&str>(&exact_app, &[]);
         let exact_pins = PinStore::from_ids(["apps.exact-settings".to_owned()]);
-        let tied = build_display_rows(&exact_tree, &exact_pins, &[], &[], "root", "settings", true);
+        let tied = build_display_rows(&DisplayRowRequest {
+            tree: &exact_tree,
+            pins: &exact_pins,
+            open_windows: &[],
+            recent_files: &[],
+            active_menu: "root",
+            query: "settings",
+            show_open_windows: true,
+        });
         assert_eq!(
             (tied[0].item_id.as_str(), tied[1].item_id.as_str()),
             ("apps.exact-settings", "settings")
@@ -1206,15 +1278,16 @@ mod tests {
         }
         apps.push(sample_app("settings-exact", "Settings", &[]));
         let tree = build_kylver_menu_tree::<&str>(&apps, &[]);
-        let rows = build_display_rows(
-            &tree,
-            &PinStore::default(),
-            &[],
-            &[],
-            "root",
-            "settings",
-            true,
-        );
+        let empty_pins = PinStore::default();
+        let rows = build_display_rows(&DisplayRowRequest {
+            tree: &tree,
+            pins: &empty_pins,
+            open_windows: &[],
+            recent_files: &[],
+            active_menu: "root",
+            query: "settings",
+            show_open_windows: true,
+        });
         assert_eq!(rows[0].item_id, "apps.settings-exact");
         assert_eq!(rows[1].item_id, "settings");
         assert!(rows[0].score <= rows[1].score);
@@ -1417,13 +1490,10 @@ mod tests {
                 fullscreen: false,
             },
         ];
-        let tree = build_kylver_menu_tree::<&str>(&[], &[]);
-        let pins = PinStore::default();
-
-        let searched = build_display_rows(&tree, &pins, &windows, &[], "root", "spotify", true);
-        let browse = build_display_rows(&tree, &pins, &windows, &[], "windows", "", true);
+        let searched = window_rows(&windows, "root", "spotify", true);
+        let browse = window_rows(&windows, "windows", "", true);
         assert!(
-            build_display_rows(&tree, &pins, &windows, &[], "windows", "", false).is_empty(),
+            window_rows(&windows, "windows", "", false).is_empty(),
             "disabled open windows must return no browse rows"
         );
         for rows in [searched, browse] {
@@ -1462,15 +1532,16 @@ mod tests {
 
     #[track_caller]
     fn assert_single_settings_hit(tree: &MenuTree, case: &SettingsHitCase<'_>) {
-        let rows = build_display_rows(
+        let empty_pins = PinStore::default();
+        let rows = build_display_rows(&DisplayRowRequest {
             tree,
-            &PinStore::default(),
-            &[],
-            &[],
-            "root",
-            case.query,
-            true,
-        );
+            pins: &empty_pins,
+            open_windows: &[],
+            recent_files: &[],
+            active_menu: "root",
+            query: case.query,
+            show_open_windows: true,
+        });
         assert_eq!(
             rows.len(),
             1,
@@ -1591,15 +1662,16 @@ mod tests {
 
         let apps_with_alias = vec![sample_app("notif-alias", "Alerts Hub", &["notifications"])];
         let alias_tree = build_kylver_menu_tree::<&str>(&apps_with_alias, &[]);
-        let ranked = build_display_rows(
-            &alias_tree,
-            &PinStore::default(),
-            &[],
-            &[],
-            "root",
-            "notifications,",
-            true,
-        );
+        let empty_pins = PinStore::default();
+        let ranked = build_display_rows(&DisplayRowRequest {
+            tree: &alias_tree,
+            pins: &empty_pins,
+            open_windows: &[],
+            recent_files: &[],
+            active_menu: "root",
+            query: "notifications,",
+            show_open_windows: true,
+        });
         let ids: Vec<&str> = ranked.iter().map(|r| r.item_id.as_str()).collect();
         assert_eq!(ids, vec!["settings.notifications", "apps.notif-alias"]);
         assert!(ranked[0].score < ranked[1].score);
@@ -1608,8 +1680,18 @@ mod tests {
     #[test]
     fn settings_punctuation_and_short_prefixes_preserve_natural_matches() {
         let tree = settings_test_tree();
-        let search =
-            |q: &str| build_display_rows(&tree, &PinStore::default(), &[], &[], "root", q, true);
+        let empty_pins = PinStore::default();
+        let search = |q: &str| {
+            build_display_rows(&DisplayRowRequest {
+                tree: &tree,
+                pins: &empty_pins,
+                open_windows: &[],
+                recent_files: &[],
+                active_menu: "root",
+                query: q,
+                show_open_windows: true,
+            })
+        };
 
         let appearance = search("appearance");
         let appearance_summary: Vec<(&str, &str)> = appearance

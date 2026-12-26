@@ -425,13 +425,13 @@ impl StartMenuState {
                 },
                 None => PointerPress { x: 480.0, y: 260.0 },
             };
-            s.open_context_menu(
-                target.item_id,
-                target.label,
-                target.is_container,
-                target.origin,
+            s.open_context_menu(ContextMenuState {
+                item_id: target.item_id,
+                label: target.label,
+                is_container: target.is_container,
+                origin: target.origin,
                 point,
-            );
+            });
             s.reconcile_context_menu();
             if s.has_valid_context_menu() {
                 tx.focus_when_shown(CONTEXT_MENU_SURFACE_KEY, true);

@@ -266,7 +266,7 @@ fn three_windows_with_duplicate_titles_and_focus_show_distinct_matching_choices(
             },
             ExpectedRow {
                 item_id: "window.105",
-                detail: "Switch to Spotify · Workspace 2",
+                detail: "Workspace 2 · spotify",
                 a11y: "Switch to Liked Songs · Spotify · Workspace 2",
                 footer: "↵ Switch to Liked Songs · Spotify · Workspace 2 · Esc Clear",
                 action: focus_window(105),

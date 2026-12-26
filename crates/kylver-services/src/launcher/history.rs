@@ -515,24 +515,22 @@ impl LauncherHistoryStore {
     }
 
     pub fn record_at(&self, desktop_id: &str, now: u64) -> bool {
-        let snapshot = {
-            let mut guard = self.data.write().unwrap_or_else(PoisonError::into_inner);
-            if !guard.record_at(desktop_id, now) {
-                return false;
-            }
-            guard.clone()
-        };
+        // Hold the data write guard across enqueue so updates and writer generations
+        // linearize under one lock order (data -> writer.queue).
+        let mut guard = self.data.write().unwrap_or_else(PoisonError::into_inner);
+        if !guard.record_at(desktop_id, now) {
+            return false;
+        }
         if let Some(path) = self.path.clone() {
+            let snapshot = guard.clone();
             shared_writer().enqueue(path, Box::new(move || snapshot.to_json_bytes()));
         }
         true
     }
 
     pub fn clear(&self) {
-        self.data
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        let mut guard = self.data.write().unwrap_or_else(PoisonError::into_inner);
+        guard.clear();
         if let Some(path) = self.path.clone() {
             let empty_bytes = LauncherHistoryData::default()
                 .to_json_bytes()
@@ -553,126 +551,4 @@ impl LauncherHistoryStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trips_versioned_json_and_recovers_from_invalid_state() {
-        let now = 1_798_243_200;
-        let mut data = LauncherHistoryData::default();
-        assert!(data.record_at("foot", now));
-        assert!(data.record_at("foot", now + 60));
-        assert!(data.record_at("foot", now + 120));
-        let bytes = data.to_json_bytes().expect("serialize");
-        let parsed = LauncherHistoryData::from_json_bytes(&bytes, now + 120);
-        assert_eq!(parsed.entries().len(), 1);
-        assert_eq!(parsed.entries()[0].desktop_id, "foot");
-        assert!((parsed.entries()[0].rank - 3.0).abs() < f64::EPSILON);
-        assert_eq!(parsed.entries()[0].last_accessed, now + 120);
-
-        assert!(LauncherHistoryData::from_json_bytes(b"not json", now).is_empty());
-        assert!(
-            LauncherHistoryData::from_json_bytes(br#"{"version":2,"entries":[]}"#, now).is_empty()
-        );
-    }
-
-    #[test]
-    fn merges_duplicates_skips_invalid_entries_and_clamps_future_timestamps() {
-        let now = 1_000_000;
-        let payload = br#"{
-            "version": 1,
-            "entries": [
-                {"desktop_id": "foot", "rank": 2.0, "last_accessed": 900000},
-                {"desktop_id": "foot", "rank": 3.5, "last_accessed": 950000},
-                {"desktop_id": "", "rank": 5.0, "last_accessed": 950000},
-                {"desktop_id": "bad\nctrl", "rank": 5.0, "last_accessed": 950000},
-                {"desktop_id": "zero", "rank": 0.0, "last_accessed": 950000},
-                {"desktop_id": "neg", "rank": -1.0, "last_accessed": 950000}
-            ]
-        }"#;
-        let parsed = LauncherHistoryData::from_json_bytes(payload, now);
-        assert_eq!(parsed.entries().len(), 1);
-        assert_eq!(parsed.entries()[0].desktop_id, "foot");
-        assert!((parsed.entries()[0].rank - 5.5).abs() < f64::EPSILON);
-        assert_eq!(parsed.entries()[0].last_accessed, 950_000);
-
-        let future = frecency_boost(1.0, now + 99_999, now);
-        let current = frecency_boost(1.0, now, now);
-        assert!((future - current).abs() < 1e-12);
-    }
-
-    #[test]
-    fn ages_above_10000_and_prunes_at_1001_entries() {
-        let now = 2_000_000;
-        let big = serde_json::json!({
-            "version": 1,
-            "entries": [
-                {"desktop_id": "heavy", "rank": 9_999.0, "last_accessed": now},
-                {"desktop_id": "tiny", "rank": 1.0, "last_accessed": now},
-                {"desktop_id": "push", "rank": 1.0, "last_accessed": now},
-            ]
-        });
-        let data = LauncherHistoryData::from_json_bytes(
-            serde_json::to_string(&big).expect("json").as_bytes(),
-            now,
-        );
-        assert!(data.entry("tiny").is_none());
-        assert!(data.entry("push").is_none());
-        let heavy_rank = data.entry("heavy").expect("heavy retained").rank;
-        assert!((heavy_rank - 8_998.2).abs() < 0.5);
-
-        let mut many = LauncherHistoryData::default();
-        for i in 0..1_001 {
-            many.record_at(&format!("app-{i:04}"), now + i as u64);
-        }
-        assert_eq!(many.len(), LAUNCHER_HISTORY_MAX_ENTRIES);
-        assert!(many.entry("app-0000").is_none());
-        assert!(many.entry("app-1000").is_some());
-    }
-
-    #[test]
-    fn rapid_activations_flush_and_clear_invalidates_pending_save() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("launcher-history.json");
-        let store = LauncherHistoryStore::open(path.clone());
-
-        let held = shared_writer().hold();
-        for i in 0..10 {
-            assert!(store.record_at("foot", 1_000 + i));
-        }
-        store.clear();
-        drop(held);
-        assert!(store.flush(Duration::from_secs(5)));
-
-        let reloaded = LauncherHistoryStore::open(path.clone());
-        assert!(reloaded.snapshot().is_empty());
-
-        for i in 0..5 {
-            assert!(store.record_at("ghostty", 2_000 + i));
-        }
-        assert!(store.flush(Duration::from_secs(5)));
-
-        let after_restart = LauncherHistoryStore::open(path);
-        let entry = after_restart
-            .snapshot()
-            .entry("ghostty")
-            .cloned()
-            .expect("ghostty persisted");
-        assert!((entry.rank - 5.0).abs() < f64::EPSILON);
-        assert_eq!(entry.last_accessed, 2_004);
-    }
-
-    #[test]
-    fn frecency_decay_moves_recent_above_stale_then_decays_back() {
-        let t0 = 10_000_000;
-        let stale_ts = t0 - 30 * 24 * 3600;
-        let stale_now = frecency_boost(10.0, stale_ts, t0);
-        let fresh_now = frecency_boost(1.0, t0, t0);
-        assert!(fresh_now > stale_now);
-
-        let t1 = t0 + 24 * 3600;
-        let stale_later = frecency_boost(10.0, stale_ts, t1);
-        let fresh_later = frecency_boost(1.0, t0, t1);
-        assert!(stale_later > fresh_later);
-    }
-}
+mod tests;

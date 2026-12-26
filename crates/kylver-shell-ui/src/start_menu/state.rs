@@ -835,23 +835,11 @@ impl StartMenuState {
         self.context_menu_origin = None;
     }
 
-    /// Opens the right-click context menu (`Pin to Start` / `Unpin from Start`) for `item_id`.
-    pub fn open_context_menu(
-        &mut self,
-        item_id: String,
-        label: String,
-        is_container: bool,
-        origin: ContextMenuOrigin,
-        point: PointerPress,
-    ) {
-        self.context_menu_origin = Some(self.capture_context_menu_origin(&item_id, origin));
-        self.context_menu = Some(ContextMenuState {
-            item_id,
-            label,
-            is_container,
-            origin,
-            point,
-        });
+    /// Opens the right-click context menu (`Pin to Start` / `Unpin from Start`) for `menu.item_id`.
+    pub fn open_context_menu(&mut self, menu: ContextMenuState) {
+        self.context_menu_origin =
+            Some(self.capture_context_menu_origin(&menu.item_id, menu.origin));
+        self.context_menu = Some(menu);
     }
 
     /// Dismisses the launcher, resets transient state, and emits [`ShellAction::HideLauncher`].

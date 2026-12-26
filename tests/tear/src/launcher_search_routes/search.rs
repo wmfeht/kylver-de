@@ -2,7 +2,8 @@
 
 use super::{LauncherAction, LauncherApp};
 use kylver_services::launcher::{
-    DisplayRow, LauncherSnapshot, RowSection, build_display_rows, search_launcher,
+    DisplayRow, DisplayRowRequest, LauncherSnapshot, RowSection, build_display_rows,
+    search_launcher,
 };
 use std::collections::BTreeSet;
 use tear_host::Choice;
@@ -228,15 +229,15 @@ fn display_rows(
     show_open_windows: bool,
 ) -> Result<Vec<DisplayRow>, (String, String)> {
     let rows = search_launcher(snap, active_menu, query, show_open_windows);
-    let direct = build_display_rows(
-        &snap.menu_tree,
-        &snap.pins,
-        &snap.open_windows,
-        &snap.recent_files,
+    let direct = build_display_rows(&DisplayRowRequest {
+        tree: &snap.menu_tree,
+        pins: &snap.pins,
+        open_windows: &snap.open_windows,
+        recent_files: &snap.recent_files,
         active_menu,
         query,
         show_open_windows,
-    );
+    });
     if rows != direct {
         return Err((
             "search-launcher-agrees".to_owned(),

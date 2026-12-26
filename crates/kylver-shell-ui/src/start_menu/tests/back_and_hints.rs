@@ -425,13 +425,13 @@ fn context_menu_escape_hint_and_closing_restores_menu_item_and_scroll() {
     let list_scroll = menu.state().list_bar.pos().offset[1];
     assert!(list_scroll > 30.0);
     menu.update(|s| {
-        s.open_context_menu(
-            "apps.nested".to_owned(),
-            "Nested Group".to_owned(),
-            true,
-            ContextMenuOrigin::MenuItem,
-            PointerPress { x: 160.0, y: 200.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: "apps.nested".to_owned(),
+            label: "Nested Group".to_owned(),
+            is_container: true,
+            origin: ContextMenuOrigin::MenuItem,
+            point: PointerPress { x: 160.0, y: 200.0 },
+        });
         s.browse_selected = 0;
     });
     menu.frame(FRAME);
@@ -453,13 +453,13 @@ fn context_menu_closing_restores_pinned_tile_and_browse_row() {
     let pin_label = menu.state().pinned_tiles[pin_idx].label.clone();
     menu.update(|s| s.select_pinned_tile(pin_idx));
     menu.update(|s| {
-        s.open_context_menu(
-            pin_id.clone(),
-            pin_label,
-            false,
-            ContextMenuOrigin::PinnedTile { index: pin_idx },
-            PointerPress { x: 400.0, y: 260.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: pin_id.clone(),
+            label: pin_label,
+            is_container: false,
+            origin: ContextMenuOrigin::PinnedTile { index: pin_idx },
+            point: PointerPress { x: 400.0, y: 260.0 },
+        });
         s.pinned_selected = 0;
     });
     menu.frame(FRAME);
@@ -487,13 +487,13 @@ fn context_menu_closing_restores_pinned_tile_and_browse_row() {
     scroll_viewport_to(&mut menu, LIST_VIEWPORT_KEY, 180.0);
     let list_scroll = menu.state().list_bar.pos().offset[1];
     menu.update(|s| {
-        s.open_context_menu(
-            "apps.nested".to_owned(),
-            "Nested Group".to_owned(),
-            true,
-            ContextMenuOrigin::MenuItem,
-            PointerPress { x: 240.0, y: 240.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: "apps.nested".to_owned(),
+            label: "Nested Group".to_owned(),
+            is_container: true,
+            origin: ContextMenuOrigin::MenuItem,
+            point: PointerPress { x: 240.0, y: 240.0 },
+        });
         s.browse_selected = 0;
     });
     menu.frame(FRAME);
@@ -551,13 +551,13 @@ fn activation_clears_context_menu_origin_so_later_close_does_not_restore() {
         .position(|r| r.item_id == "root_extra_02")
         .expect("root_extra_02 row");
     menu.update(|s| {
-        s.open_context_menu(
-            "windows".to_owned(),
-            "Open Windows".to_owned(),
-            true,
-            ContextMenuOrigin::MenuItem,
-            PointerPress { x: 160.0, y: 200.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: "windows".to_owned(),
+            label: "Open Windows".to_owned(),
+            is_container: true,
+            origin: ContextMenuOrigin::MenuItem,
+            point: PointerPress { x: 160.0, y: 200.0 },
+        });
         s.tree_selected = action_idx;
         s.activate_tree_row_with_shift(action_idx, false, None);
         s.tree_selected = 0;
@@ -567,13 +567,13 @@ fn activation_clears_context_menu_origin_so_later_close_does_not_restore() {
 
     menu.update(|s| {
         s.visible = true;
-        s.open_context_menu(
-            "windows".to_owned(),
-            "Open Windows".to_owned(),
-            true,
-            ContextMenuOrigin::MenuItem,
-            PointerPress { x: 160.0, y: 200.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: "windows".to_owned(),
+            label: "Open Windows".to_owned(),
+            is_container: true,
+            origin: ContextMenuOrigin::MenuItem,
+            point: PointerPress { x: 160.0, y: 200.0 },
+        });
         s.activate_item_by_id_with_shift("root_extra_02", false, None);
         s.tree_selected = 0;
         s.close_context_menu();
@@ -592,13 +592,13 @@ fn activation_clears_context_menu_origin_so_later_close_does_not_restore() {
         .position(|r| r.item_id == "apps.tool-05")
         .expect("apps.tool-05 row");
     menu.update(|s| {
-        s.open_context_menu(
-            "apps.nested".to_owned(),
-            "Nested Group".to_owned(),
-            true,
-            ContextMenuOrigin::MenuItem,
-            PointerPress { x: 240.0, y: 240.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: "apps.nested".to_owned(),
+            label: "Nested Group".to_owned(),
+            is_container: true,
+            origin: ContextMenuOrigin::MenuItem,
+            point: PointerPress { x: 240.0, y: 240.0 },
+        });
         s.activate_browse_index_with_shift(app_idx, false, None);
         s.browse_selected = 0;
         s.close_context_menu();
@@ -789,13 +789,13 @@ fn context_menu_footer_takes_precedence_over_status_hint() {
     assert_eq!(footer_hint(&menu).as_deref(), Some("Pinned Open Windows"));
 
     menu.update(|s| {
-        s.open_context_menu(
-            "windows".to_owned(),
-            "Open Windows".to_owned(),
-            true,
-            ContextMenuOrigin::MenuItem,
-            PointerPress { x: 160.0, y: 200.0 },
-        );
+        s.open_context_menu(ContextMenuState {
+            item_id: "windows".to_owned(),
+            label: "Open Windows".to_owned(),
+            is_container: true,
+            origin: ContextMenuOrigin::MenuItem,
+            point: PointerPress { x: 160.0, y: 200.0 },
+        });
     });
     menu.frame(FRAME);
     assert_eq!(
