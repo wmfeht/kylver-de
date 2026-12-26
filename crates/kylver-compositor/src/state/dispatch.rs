@@ -6,8 +6,8 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use kylver_core::{
-    Action, Effect, GesturePhase, OutputId, OverviewItemId, OverviewTargetAction, Size, WindowId,
-    WindowSizeHints, WorkspaceKey,
+    Action, ActiveGrab, CloseOverviewMode, Effect, GesturePhase, OutputId, OverviewItemId,
+    OverviewTargetAction, Size, WindowId, WindowSizeHints, WorkspaceKey,
 };
 
 use crate::xwayland::ManagedWindow;
@@ -45,6 +45,7 @@ struct DispatchContext {
     post_sync_key: WorkspaceKey,
     added_window_id: Option<WindowId>,
     metadata_app_id: Option<(WindowId, String)>,
+    prune_stashed_unrouted: bool,
     ending_resize_grab: Option<(WindowId, ContentResizeAnchor)>,
     clear_anchor: ClearResizeAnchor,
     removed_window_id: Option<WindowId>,
@@ -168,6 +169,55 @@ impl KylverState {
         self.execute_effects(cancel_effects);
     }
 
+    fn clear_pending_initial_routing(&mut self, id: WindowId) {
+        self.pending_toplevel_placement.remove(&id);
+        self.unrouted_new_windows.remove(&id);
+    }
+
+    fn clear_pending_pulled_overview_window(&mut self) {
+        if !self.core.is_overview_active() {
+            return;
+        }
+        let pulled = self
+            .core
+            .overview()
+            .selected_item
+            .as_ref()
+            .and_then(OverviewItemId::window_id)
+            .filter(|&id| !self.core.is_window_stashed(id) && self.core.window(id).is_some());
+        if let Some(id) = pulled {
+            self.clear_pending_initial_routing(id);
+        }
+    }
+
+    fn can_clear_pending_for_output_move(&self, window: WindowId, output: OutputId) -> bool {
+        self.core.output(output).is_some_and(|o| o.is_independent())
+            && self.core.window(window).is_some_and(|w| !w.stashed)
+    }
+
+    fn clear_pending_if_unstashed(&mut self, id: WindowId) {
+        if self.core.window(id).is_some_and(|w| !w.stashed) {
+            self.clear_pending_initial_routing(id);
+        }
+    }
+
+    fn clear_pending_ended_move_grab(&mut self) {
+        let Some(ActiveGrab::Move {
+            window,
+            origin_output,
+            hovered_output: Some(target_out),
+            ..
+        }) = self.core.active_grab()
+        else {
+            return;
+        };
+        let (window, origin_output, target_out) = (*window, *origin_output, *target_out);
+        if target_out != origin_output && self.can_clear_pending_for_output_move(window, target_out)
+        {
+            self.clear_pending_initial_routing(window);
+        }
+    }
+
     fn update_pending_placement(&mut self, action: &Action) {
         if self.core.is_locked() {
             return;
@@ -181,17 +231,23 @@ impl KylverState {
             }
             Action::MoveFocusedToWorkspace(_) => {
                 if let Some(focused) = self.core.focused_window() {
-                    self.pending_toplevel_placement.remove(&focused);
+                    self.clear_pending_if_unstashed(focused);
                 }
             }
             Action::MoveWindowsToWorkspace { windows, .. } => {
                 for id in windows {
-                    self.pending_toplevel_placement.remove(id);
+                    self.clear_pending_if_unstashed(*id);
                 }
             }
-            Action::MoveWindowToOutput { window, .. } => {
-                self.pending_toplevel_placement.remove(window);
+            Action::MoveWindowToOutput { window, output } => {
+                if self.can_clear_pending_for_output_move(*window, *output) {
+                    self.clear_pending_initial_routing(*window);
+                }
             }
+            Action::EndGrab => self.clear_pending_ended_move_grab(),
+            Action::CloseOverview {
+                mode: CloseOverviewMode::PullToCurrent,
+            } => self.clear_pending_pulled_overview_window(),
             _ => {}
         }
     }
@@ -461,6 +517,12 @@ impl KylverState {
                 }
                 _ => None,
             },
+            prune_stashed_unrouted: matches!(
+                action,
+                Action::StashFocused
+                    | Action::StashWindow(_)
+                    | Action::ToggleStashSelectedInOverview
+            ),
             ending_resize_grab: self.ending_resize_grab_for_action(action),
             clear_anchor: self.classify_clear_resize_anchor(action),
             removed_window_id: match *action {
@@ -589,9 +651,32 @@ impl KylverState {
         }
     }
 
+    fn handle_post_dispatch_window_removed(&mut self, removed_id: WindowId) {
+        self.unrouted_new_windows.remove(&removed_id);
+        self.pending_compositor_resize_serial.remove(&removed_id);
+        self.pending_resize_anchors.remove(&removed_id);
+        self.image_capture.handle_window_removed(removed_id);
+        if let Some(ev) = self.capture.stop_recording_for_removed_window(removed_id) {
+            self.shell.send_capture_event(&ev);
+            self.needs_redraw = true;
+        }
+        self.hdr_store.remove_window_state(removed_id);
+        if let Some((Some(target_win), out_id)) = self.active_hdr_popover_target
+            && target_win == removed_id
+        {
+            self.clear_hdr_ab_compare_and_notify();
+            self.active_hdr_popover_target = Some((None, out_id));
+            self.hdr_state_dirty_for_popover = true;
+        }
+    }
+
     fn handle_post_dispatch_window_lifecycle(&mut self, ctx: &DispatchContext) {
         if let Some(added_id) = ctx.added_window_id {
             self.unrouted_new_windows.insert(added_id);
+        }
+        if ctx.prune_stashed_unrouted {
+            self.unrouted_new_windows
+                .retain(|&id| !self.core.is_window_stashed(id));
         }
         if let Some((meta_id, ref app_id)) = ctx.metadata_app_id
             && self.unrouted_new_windows.remove(&meta_id)
@@ -599,22 +684,7 @@ impl KylverState {
             self.try_apply_ghost_launch_affinity(meta_id, app_id, Instant::now());
         }
         if let Some(removed_id) = ctx.removed_window_id {
-            self.unrouted_new_windows.remove(&removed_id);
-            self.pending_compositor_resize_serial.remove(&removed_id);
-            self.pending_resize_anchors.remove(&removed_id);
-            self.image_capture.handle_window_removed(removed_id);
-            if let Some(ev) = self.capture.stop_recording_for_removed_window(removed_id) {
-                self.shell.send_capture_event(&ev);
-                self.needs_redraw = true;
-            }
-            self.hdr_store.remove_window_state(removed_id);
-            if let Some((Some(target_win), out_id)) = self.active_hdr_popover_target
-                && target_win == removed_id
-            {
-                self.clear_hdr_ab_compare_and_notify();
-                self.active_hdr_popover_target = Some((None, out_id));
-                self.hdr_state_dirty_for_popover = true;
-            }
+            self.handle_post_dispatch_window_removed(removed_id);
         }
         if !self.core.is_locked() && self.image_capture.has_damage_tracking_sessions() {
             self.image_capture.mark_all_content_dirty();
@@ -733,6 +803,24 @@ impl KylverState {
             .collect()
     }
 
+    fn record_window_tab_badges(&mut self, key: WorkspaceKey, id: WindowId) {
+        let Some(win) = self.core.window(id) else {
+            return;
+        };
+        if win.output != key.output || win.workspace != key.index {
+            return;
+        }
+        if let Some(ref strip) = win.desired_pose.tab_strip
+            && strip.tabs.len() > 1
+        {
+            let total = strip.tabs.len();
+            for (idx, entry) in strip.tabs.iter().enumerate() {
+                self.tab_badge_cache
+                    .insert((key, entry.id), (idx + 1, total));
+            }
+        }
+    }
+
     fn refresh_tab_badge_cache(&mut self) {
         #[cfg(test)]
         {
@@ -746,22 +834,9 @@ impl KylverState {
                     .window(id)
                     .is_some_and(|w| WorkspaceKey::new(w.output, w.workspace) == cached_key)
         });
-        for &id in self.core.window_order() {
-            let Some(win) = self.core.window(id) else {
-                continue;
-            };
-            if win.output != key.output || win.workspace != key.index {
-                continue;
-            }
-            if let Some(ref strip) = win.desired_pose.tab_strip
-                && strip.tabs.len() > 1
-            {
-                let total = strip.tabs.len();
-                for (idx, entry) in strip.tabs.iter().enumerate() {
-                    self.tab_badge_cache
-                        .insert((key, entry.id), (idx + 1, total));
-                }
-            }
+        let ids: Vec<WindowId> = self.core.window_order().to_vec();
+        for id in ids {
+            self.record_window_tab_badges(key, id);
         }
     }
 
