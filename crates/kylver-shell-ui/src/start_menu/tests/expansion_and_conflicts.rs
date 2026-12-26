@@ -846,3 +846,52 @@ fn async_dynamic_conflict_emits_notification_once_across_keystrokes() {
         "clearing the query should clear dynamic conflict diagnostics"
     );
 }
+
+#[test]
+fn apply_context_after_async_search_completion_does_not_redispatch() {
+    let snap = many_apps_snapshot(5, 8);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut reg = ProviderRegistry::default_built_in();
+    reg.register(Arc::new(DummyAsyncProvider {
+        id: "user.async-count",
+        prefix: "?",
+        calls: Arc::clone(&calls),
+    }));
+
+    let mut state = StartMenuState::from_snapshot(&snap).with_provider_registry(reg);
+    state.apply_context(&context(snap.clone(), true));
+    state.set_query("?hello");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while calls.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    let mut applied = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !applied && std::time::Instant::now() < deadline {
+        applied = state.apply_context(&context(snap.clone(), true));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        applied,
+        "expected completed async search to trigger redraw once"
+    );
+
+    let mut theme_snap = snap.clone();
+    theme_snap.slices.bump(kylver_services::ServiceSlice::Theme);
+    let _ = state.apply_context(&context(theme_snap.clone(), true));
+    let second = state.apply_context(&context(theme_snap, true));
+    assert!(
+        !second,
+        "subsequent unchanged apply_context must not redraw"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "apply_context must not re-dispatch async search after completion"
+    );
+}

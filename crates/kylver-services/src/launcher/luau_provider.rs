@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 mod convert;
+mod discovery;
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kylver_luau::{
@@ -11,25 +10,29 @@ use kylver_luau::{
     SearchCalcEvalOutput, SearchCommandHistoryInput, SearchFeaturesInput, SearchHostData,
     SearchIndexedFileInput, SearchMatchSpan, SearchMenuItemInput, SearchProviderPlugin,
     SearchQueryInput, SearchRecentFileInput, SearchWindowInput,
-    discover_search_plugins_with_sources,
 };
 
 use self::convert::{convert_menu_item, convert_row};
+pub use self::discovery::{
+    SEARCH_PROVIDERS_DIR_ENV_VAR, SearchProviderPolicy, build_provider_registry_from_dirs,
+    build_provider_registry_from_dirs_with_policy, build_provider_registry_from_dirs_with_settings,
+    discover_search_provider_dirs, load_single_luau_provider, search_provider_policy,
+};
 use crate::launcher::LauncherSnapshot;
 use crate::launcher::calculator::{evaluate_query, is_implicit_calc_query};
 use crate::launcher::command_runner::{parse_command_runner_query, score_path_executable};
 use crate::launcher::fzf::fzf_score;
 use crate::launcher::model::{DisplayRow, MenuKind};
-use crate::launcher::provider::{ProviderRegistry, SearchContext, SearchProvider};
+use crate::launcher::provider::{SearchContext, SearchProvider};
 use crate::launcher::recent::format_relative_time;
 use crate::launcher::search::{normalize_phrase_public, resolve_active_menu, searchable_token};
 
-pub const SEARCH_PROVIDERS_DIR_ENV_VAR: &str = "KYLVER_SEARCH_PROVIDERS_DIR";
 pub const DEFAULT_SEARCH_RESULT_LIMIT: usize = 32;
 
 pub struct LuauSearchProvider {
     plugin: SearchProviderPlugin,
     result_limit: usize,
+    settings_overrides: serde_json::Map<String, serde_json::Value>,
 }
 
 impl LuauSearchProvider {
@@ -38,7 +41,17 @@ impl LuauSearchProvider {
         Self {
             plugin,
             result_limit: DEFAULT_SEARCH_RESULT_LIMIT,
+            settings_overrides: serde_json::Map::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_settings_overrides(
+        mut self,
+        settings: serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        self.settings_overrides = settings;
+        self
     }
 
     #[must_use]
@@ -90,7 +103,7 @@ impl LuauSearchProvider {
                 enable_command_runner: ctx.enable_command_runner,
                 max_recent,
             },
-            settings: serde_json::Map::new(),
+            settings: self.settings_overrides.clone(),
         }
     }
 }
@@ -425,113 +438,5 @@ impl SearchHostData for SnapshotHostData {
             .take(limit)
             .map(|(_, _, exe)| exe.to_owned())
             .collect()
-    }
-}
-
-#[must_use]
-pub fn discover_search_provider_dirs() -> Vec<(PathBuf, ManifestSource)> {
-    let env_dir = std::env::var(SEARCH_PROVIDERS_DIR_ENV_VAR).ok();
-    let user_dir = crate::config::kylver_config_dir().map(|cfg| cfg.join("search_providers"));
-    discover_search_provider_dirs_with(
-        env_dir.as_deref(),
-        Path::new("/usr/share/kylver/search_providers"),
-        user_dir,
-    )
-}
-
-fn discover_search_provider_dirs_with(
-    env_dir: Option<&str>,
-    system_dir: &Path,
-    user_dir: Option<PathBuf>,
-) -> Vec<(PathBuf, ManifestSource)> {
-    let mut dirs = Vec::new();
-    if let Some(override_dir) = env_dir.map(str::trim).filter(|d| !d.is_empty()) {
-        dirs.push((PathBuf::from(override_dir), ManifestSource::Bundled));
-    } else if system_dir.is_dir() {
-        dirs.push((system_dir.to_path_buf(), ManifestSource::Bundled));
-    }
-    if let Some(user) = user_dir {
-        dirs.push((user, ManifestSource::User));
-    }
-    dirs
-}
-
-#[must_use]
-pub fn build_provider_registry_from_dirs(
-    dirs: &[(PathBuf, ManifestSource)],
-    disabled_ids: BTreeSet<String>,
-) -> ProviderRegistry {
-    let (plugins, load_errors) = discover_search_plugins_with_sources(dirs);
-    let mut bundled = Vec::new();
-    let mut replacements = Vec::new();
-    for plugin in plugins.into_values() {
-        let is_bundled = plugin.source() == ManifestSource::Bundled;
-        let provider = Arc::new(LuauSearchProvider::new(plugin)) as Arc<dyn SearchProvider>;
-        if is_bundled {
-            bundled.push(provider);
-        } else {
-            replacements.push(provider);
-        }
-    }
-    let defaults = ProviderRegistry::default_built_in().defaults().to_vec();
-    let registry = ProviderRegistry::from_layers(defaults, bundled, replacements, disabled_ids);
-    log_load_errors(&load_errors);
-    registry
-}
-
-fn log_load_errors(load_errors: &[(PathBuf, kylver_luau::LuauError)]) {
-    for (dir, err) in load_errors {
-        let name = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown");
-        tracing::warn!(provider = name, error = %err, "failed to load search provider plugin");
-    }
-}
-
-#[must_use]
-pub fn load_single_luau_provider(dir: &Path, source: ManifestSource) -> Option<LuauSearchProvider> {
-    match SearchProviderPlugin::load_from_dir(dir, source) {
-        Ok(plugin) => Some(LuauSearchProvider::new(plugin)),
-        Err(err) => {
-            tracing::warn!(path = %dir.display(), error = %err, "failed to load search provider");
-            None
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn env_dir_replaces_system_dir_and_keeps_user_dir_last() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let system = tmp.path().join("system");
-        let override_dir = tmp.path().join("override");
-        let user = tmp.path().join("user");
-        std::fs::create_dir_all(&system).expect("mkdir system");
-        std::fs::create_dir_all(&override_dir).expect("mkdir override");
-        std::fs::create_dir_all(&user).expect("mkdir user");
-
-        let with_env =
-            discover_search_provider_dirs_with(override_dir.to_str(), &system, Some(user.clone()));
-        assert_eq!(
-            with_env,
-            vec![
-                (override_dir, ManifestSource::Bundled),
-                (user.clone(), ManifestSource::User),
-            ]
-        );
-
-        let without_env =
-            discover_search_provider_dirs_with(Some("  "), &system, Some(user.clone()));
-        assert_eq!(
-            without_env,
-            vec![
-                (system, ManifestSource::Bundled),
-                (user, ManifestSource::User),
-            ]
-        );
     }
 }

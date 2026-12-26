@@ -84,29 +84,10 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.wayland.reload_theme();
             }
             NotifyLauncherConflict { sync_tag, summary } => {
-                let _ = self
-                    .hub
-                    .notifications()
-                    .ingest(kylver_services::IncomingNotification {
-                        app_name: "Kylver".to_owned(),
-                        app_icon: "dialog-warning-symbolic".to_owned(),
-                        summary: "Launcher provider conflict".to_owned(),
-                        body: summary,
-                        actions: vec![
-                            kylver_services::LAUNCHER_CONFLICT_MANAGE_ACTION_KEY.to_owned(),
-                            "Manage".to_owned(),
-                        ],
-                        urgency: kylver_services::NotificationUrgency::Normal,
-                        expire_timeout: 0,
-                        transient: true,
-                        category: Some("system.warning".to_owned()),
-                        sync_tag: Some(sync_tag),
-                        ..kylver_services::IncomingNotification::default()
-                    });
-                self.hub.sync_service_snapshots();
+                self.emit_launcher_conflict_notification(sync_tag, summary);
             }
             ReportLauncherDiagnostics(diagnostics) => {
-                self.launcher_provider_diagnostics = diagnostics;
+                self.handle_launcher_diagnostics(diagnostics);
             }
             SimulateUserActivity => self.simulate_activity(),
             RequestRedraw => self.refresh_visible_panels(),
@@ -270,5 +251,49 @@ impl<T: HostTransport> HostRuntime<T> {
             panel.wayland.set_keyboard_interactivity(mode);
             panel.last_keyboard_mode = Some(mode);
         }
+    }
+
+    fn emit_launcher_conflict_notification(&self, sync_tag: String, summary: String) {
+        let _ = self
+            .hub
+            .notifications()
+            .ingest(kylver_services::IncomingNotification {
+                app_name: "Kylver".to_owned(),
+                app_icon: "dialog-warning-symbolic".to_owned(),
+                summary: "Launcher provider conflict".to_owned(),
+                body: summary,
+                actions: vec![
+                    kylver_services::LAUNCHER_CONFLICT_MANAGE_ACTION_KEY.to_owned(),
+                    "Manage".to_owned(),
+                ],
+                urgency: kylver_services::NotificationUrgency::Normal,
+                expire_timeout: 0,
+                transient: true,
+                category: Some("system.warning".to_owned()),
+                sync_tag: Some(sync_tag),
+                ..kylver_services::IncomingNotification::default()
+            });
+        self.hub.sync_service_snapshots();
+    }
+
+    fn handle_launcher_diagnostics(
+        &mut self,
+        diagnostics: kylver_services::LauncherProviderDiagnostics,
+    ) {
+        let active_keys = diagnostics.conflict_dedup_keys();
+        for conflict in &diagnostics.conflicts {
+            if self
+                .notified_launcher_conflict_keys
+                .insert(conflict.dedup_key())
+            {
+                self.emit_launcher_conflict_notification(
+                    conflict.notification_sync_tag(),
+                    conflict.summary.clone(),
+                );
+            }
+        }
+        self.notified_launcher_conflict_keys
+            .retain(|key| active_keys.contains(key));
+        self.launcher_provider_diagnostics = diagnostics;
     }
 }

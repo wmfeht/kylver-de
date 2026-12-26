@@ -399,3 +399,29 @@ fn rejects_timeouts_malformed_output_and_enforces_capabilities() {
         .expect("capability assertion passes");
     assert!(cap_res.rows.is_empty());
 }
+
+#[test]
+fn duplicate_provider_ids_in_same_layer_emit_error_and_keep_first() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    for (folder, name) in [("a-first", "First"), ("b-second", "Second")] {
+        let dir = tmp.path().join(folder);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            format!("id = \"user.dup\"\nname = \"{name}\"\npredicates = [\"!\"]\n"),
+        )
+        .expect("manifest");
+        std::fs::write(
+            dir.join("init.luau"),
+            "return { query = function() return { rows = {} } end }\n",
+        )
+        .expect("script");
+    }
+
+    let (loaded, errors) =
+        discover_search_plugins_with_sources(&[(tmp.path().to_path_buf(), ManifestSource::User)]);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded["user.dup"].manifest().name, "First");
+    assert_eq!(errors.len(), 1);
+    assert!(matches!(errors[0].1, LuauError::InvalidManifest { .. }));
+}

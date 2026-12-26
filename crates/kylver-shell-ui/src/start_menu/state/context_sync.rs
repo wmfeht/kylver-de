@@ -109,11 +109,13 @@ impl StartMenuState {
         if launcher_changed {
             self.sync_launcher(snap, &mut changes);
         }
-        changes.redraw |= self.poll_async_search();
+        let needs_rebuild = changes.redraw;
+        let async_applied = self.poll_async_search();
+        changes.redraw |= async_applied;
         if changes.dismiss_menu {
             self.close_context_menu();
         }
-        if changes.redraw {
+        if needs_rebuild {
             self.rebuild_after_sync(launcher_changed, tx);
         }
         changes.redraw
@@ -147,6 +149,9 @@ impl StartMenuState {
         let next = snap.config.launcher.clone().normalized();
         if self.config != next {
             changes.dismiss_menu |= self.layout_changed(&next);
+            if search_config_changed(&self.config, &next) {
+                self.runtime_extras.search_rows_gen = None;
+            }
             self.config = next;
             changes.redraw = true;
         }
@@ -272,6 +277,13 @@ fn needs_override_sync(launcher: &LauncherSnapshot) -> bool {
             .apps
             .iter()
             .any(|app| launcher.pins.label_for(&app.id).is_some())
+}
+
+const fn search_config_changed(prev: &LauncherConfig, next: &LauncherConfig) -> bool {
+    prev.show_open_windows != next.show_open_windows
+        || prev.enable_calculator != next.enable_calculator
+        || prev.enable_command_runner != next.enable_command_runner
+        || prev.max_recent != next.max_recent
 }
 
 /// Computes the automatic top inset for the launcher from a top-docked status bar (`0.0` when

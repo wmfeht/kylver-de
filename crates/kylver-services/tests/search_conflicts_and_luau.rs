@@ -1003,3 +1003,102 @@ fn bundled_luau_menu_provider_resolves_power_scope_to_session() {
         "expected power scope to resolve to session menu items: {rows:?}"
     );
 }
+
+#[test]
+fn conflicting_named_predicate_with_replaces_keeps_builtin_calculator_fallback() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    for (id, prio) in [("user.calc-a", 10), ("user.calc-b", 20)] {
+        let dir = tmp.path().join(id);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            format!(
+                "id = \"{id}\"\nname = \"{id}\"\npriority = {prio}\nreplaces = [\"kylver.calculator\"]\npredicates = [\"named:calculator.implicit\"]\n"
+            ),
+        )
+        .expect("manifest");
+        std::fs::write(
+            dir.join("init.luau"),
+            "return { query = function() error(\"must not execute\") end }\n",
+        )
+        .expect("script");
+    }
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let registry = build_provider_registry_from_dirs(
+        &[
+            (repo_root.join("search_providers"), ManifestSource::Bundled),
+            (tmp.path().to_path_buf(), ManifestSource::User),
+        ],
+        BTreeSet::new(),
+    );
+    assert!(
+        registry.diagnostics().conflicts.iter().any(|c| {
+            c.predicate == "named:calculator.implicit"
+                && c.fallback
+                    == kylver_services::ConflictFallback::BuiltIn {
+                        provider_id: "kylver.calculator".to_owned(),
+                    }
+        }),
+        "expected calculator conflict diagnostic: {:?}",
+        registry.diagnostics()
+    );
+
+    let snap = fixture_snapshot();
+    let cfg = LauncherConfig::default();
+    let rows = snap.search_with_registry(&registry, "root", "2+2", &cfg);
+    assert!(
+        rows.iter()
+            .any(|r| r.provider_id == "kylver.calculator" && r.label == "4"),
+        "expected built-in calculator fallback for `2+2`: {rows:?}"
+    );
+}
+
+fn write_settings_echo_plugin(root: &Path) {
+    let dir = root.join("user.settings-echo");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(
+        dir.join("manifest.toml"),
+        "id = \"user.settings-echo\"\nname = \"Settings Echo\"\npredicates = [\"prefix:se:\"]\ngeneral_search = false\n\n[defaults]\nlabel = \"default-label\"\n\n[[settings_schema]]\nkey = \"label\"\nlabel = \"Label\"\ntype = \"string\"\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        dir.join("init.luau"),
+        "return {\n    query = function(req)\n        local v = tostring(req.settings.label)\n        return { rows = { { id = \"echo.1\", kind = \"action\", label = v, detail = \"\", icon = \"info\", score = 1, section = \"extension\", action = { kind = \"copy-text\", value = v, feedback = \"copied\" } } } }\n    end\n}\n",
+    )
+    .expect("script");
+}
+
+#[test]
+fn provider_registry_plumbs_settings_overrides_to_luau() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    write_settings_echo_plugin(tmp.path());
+
+    let mut overrides = std::collections::BTreeMap::new();
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "label".to_owned(),
+        serde_json::Value::String("custom-label".to_owned()),
+    );
+    overrides.insert("user.settings-echo".to_owned(), map);
+
+    let registry = kylver_services::build_provider_registry_from_dirs_with_settings(
+        &[(tmp.path().to_path_buf(), ManifestSource::User)],
+        BTreeSet::new(),
+        &overrides,
+    );
+    assert!(
+        registry.diagnostics().is_empty(),
+        "unexpected registry diagnostics: {:?}",
+        registry.diagnostics()
+    );
+    let snap = fixture_snapshot();
+    let (rows, diag) = registry.search_with_diagnostics(&SearchContext::new(
+        &snap,
+        "root",
+        "se:test",
+        SearchFeatures::new(true, true, true),
+    ));
+    assert!(diag.is_empty(), "unexpected query diagnostics: {diag:?}");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].label, "custom-label");
+}

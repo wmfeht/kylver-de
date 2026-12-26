@@ -402,6 +402,12 @@ impl StartMenuState {
         );
 
         if self.provider_registry.has_async_providers() {
+            let current_gen = Some((self.provider_registry.generation(), self.query_generation));
+            if self.runtime_extras.search_rows_gen == current_gen
+                && self.runtime_extras.launcher_arc.is_some()
+            {
+                return;
+            }
             let req = AsyncSearchRequest {
                 scope: scope.to_owned(),
                 trimmed: trimmed.to_owned(),

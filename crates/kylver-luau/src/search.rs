@@ -336,6 +336,8 @@ pub fn discover_search_plugins_with_sources(
     Vec<(PathBuf, LuauError)>,
 ) {
     let mut loaded: BTreeMap<String, SearchProviderPlugin> = BTreeMap::new();
+    let mut seen_bundled = std::collections::BTreeSet::new();
+    let mut seen_user = std::collections::BTreeSet::new();
     let mut errors = Vec::new();
     for (dir, source) in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -347,10 +349,27 @@ pub fn discover_search_plugins_with_sources(
             .filter(|p| p.is_dir() && p.join("manifest.toml").is_file())
             .collect();
         subdirs.sort();
+        let seen_in_layer = match source {
+            ManifestSource::Bundled => &mut seen_bundled,
+            ManifestSource::User => &mut seen_user,
+        };
         for plugin_dir in subdirs {
             match SearchProviderPlugin::load_from_dir(&plugin_dir, *source) {
                 Ok(plugin) => {
-                    loaded.insert(plugin.manifest().id.clone(), plugin);
+                    let id = plugin.manifest().id.clone();
+                    if !seen_in_layer.insert(id.clone()) {
+                        errors.push((
+                            plugin_dir,
+                            LuauError::InvalidManifest {
+                                id,
+                                message: format!(
+                                    "duplicate search provider id in {source:?} layer; ignoring duplicate"
+                                ),
+                            },
+                        ));
+                        continue;
+                    }
+                    loaded.insert(id, plugin);
                 }
                 Err(err) => {
                     errors.push((plugin_dir, err));

@@ -276,6 +276,8 @@ impl PanelFrame {
     fn panel(&self) -> El {
         col()
             .key("startmenu-panel")
+            // Keep the outer panel snapped: Rune's `.motion(spring)` interpolates x/y alongside
+            // height, drifting the anchored top edge on viewport/monitor changes.
             .motion(rune::Spring::NONE)
             .role("dialog")
             .label("Kylver Start Menu")

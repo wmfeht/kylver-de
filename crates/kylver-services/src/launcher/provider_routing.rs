@@ -140,6 +140,36 @@ pub(super) fn collect_suppressed_defaults(
     suppressed
 }
 
+pub(super) fn conflicted_named_fallback_ids(
+    named_routes: &BTreeMap<NormalizedPredicate, PredicateRoute>,
+    claims: &BTreeMap<NormalizedPredicate, BTreeSet<String>>,
+    effective_disabled_ids: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    named_routes
+        .iter()
+        .filter_map(|(pred, route)| {
+            conflicted_builtin_fallback_id(pred, route, claims, effective_disabled_ids)
+        })
+        .collect()
+}
+
+fn conflicted_builtin_fallback_id(
+    pred: &NormalizedPredicate,
+    route: &PredicateRoute,
+    claims: &BTreeMap<NormalizedPredicate, BTreeSet<String>>,
+    effective_disabled_ids: &BTreeSet<String>,
+) -> Option<String> {
+    let count = claims.get(pred).map_or(0, BTreeSet::len);
+    if count <= 1 {
+        return None;
+    }
+    let PredicateRoute::BuiltInFallback(def) = route else {
+        return None;
+    };
+    let id = def.id();
+    (!effective_disabled_ids.contains(id)).then(|| id.to_owned())
+}
+
 pub(super) fn build_effective_providers(
     defaults: &[Arc<dyn SearchProvider>],
     active_bundled: &BTreeMap<String, Arc<dyn SearchProvider>>,

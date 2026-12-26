@@ -434,7 +434,11 @@ struct SearchProviderSetup {
     initial_diagnostics: Option<kylver_services::LauncherProviderDiagnostics>,
 }
 
-fn init_search_providers(cli: &Cli, start_menu: &mut StartMenu) -> SearchProviderSetup {
+fn init_search_providers(
+    cli: &Cli,
+    config: &ShellConfig,
+    start_menu: &mut StartMenu,
+) -> SearchProviderSetup {
     let pending_registry = search_providers_watch::new_pending_registry_slot();
     let dirs = if !cli.no_extensions {
         search_providers_watch::filter_search_provider_dirs(!cli.no_watchers)
@@ -442,10 +446,9 @@ fn init_search_providers(cli: &Cli, start_menu: &mut StartMenu) -> SearchProvide
         Vec::new()
     };
     let initial_diagnostics = if !dirs.is_empty() {
-        let registry = kylver_services::build_provider_registry_from_dirs(
-            &dirs,
-            std::collections::BTreeSet::new(),
-        );
+        let policy = kylver_services::search_provider_policy(config);
+        let registry =
+            kylver_services::build_provider_registry_from_dirs_with_policy(&dirs, &policy);
         let diag = registry.diagnostics().clone();
         start_menu
             .state_mut()
@@ -479,6 +482,7 @@ fn finish_search_provider_setup(
     if !cli.no_watchers && !cli.no_extensions {
         search_providers_watch::spawn_search_providers_watcher(
             setup.dirs,
+            hub.clone(),
             setup.pending_registry,
             dispatcher.clone(),
         )
@@ -491,8 +495,9 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
     let (hub, temp_cfg_guard) = build_service_hub(cli)?;
     let cutouts = load_cutouts(cli.cutouts.as_deref(), cli.no_watchers)?;
 
-    let mut start_menu = StartMenu::from_snapshot(&hub.snapshot());
-    let search_setup = init_search_providers(cli, &mut start_menu);
+    let snapshot = hub.snapshot();
+    let mut start_menu = StartMenu::from_snapshot(&snapshot);
+    let search_setup = init_search_providers(cli, &snapshot.config, &mut start_menu);
     let launcher = start_menu
         .into_panel_driver()
         .context("failed to initialize Start Menu panel runtime")?;
@@ -672,6 +677,7 @@ fn main() -> Result<()> {
         _temp_cfg_guard,
         _ext_event_guard,
         _ext_hot_reload_guard,
+        _search_providers_watch_guard,
         ..
     } = bundle;
 

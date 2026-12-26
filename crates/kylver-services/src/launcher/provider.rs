@@ -15,10 +15,10 @@ pub use crate::launcher::provider_context::{SearchContext, SearchFeatures};
 use crate::launcher::provider_routing::{
     DynamicClaim, PredicateRoute, PredicateTarget, RouteEnv, build_effective_providers,
     collect_active_claims, collect_dynamic_claims, collect_predicate_map,
-    collect_suppressed_defaults, compute_effective_disabled_ids, exec_provider_ranked,
-    filter_active_bundled, filter_active_providers, provider_is_feature_enabled, push_tagged_rows,
-    rank_single_provider, resolve_effective_dynamic_claims, resolve_predicate_route,
-    sort_ranked_rows, upsert_provider,
+    collect_suppressed_defaults, compute_effective_disabled_ids, conflicted_named_fallback_ids,
+    exec_provider_ranked, filter_active_bundled, filter_active_providers,
+    provider_is_feature_enabled, push_tagged_rows, rank_single_provider,
+    resolve_effective_dynamic_claims, resolve_predicate_route, sort_ranked_rows, upsert_provider,
 };
 
 pub const DEFAULT_PROVIDER_PRIORITY: u16 = 100;
@@ -346,11 +346,16 @@ impl ProviderRegistry {
         self.bundled_predicates = collect_predicate_map(active_bundled.values());
         let claims = collect_active_claims(&active_replacements);
         self.populate_predicate_routes(&claims, &active_replacements);
-        let suppressed_defaults = collect_suppressed_defaults(
+        let mut suppressed_defaults = collect_suppressed_defaults(
             &active_bundled,
             &active_replacements,
             &self.effective_disabled_ids,
         );
+        for id in
+            conflicted_named_fallback_ids(&self.named_routes, &claims, &self.effective_disabled_ids)
+        {
+            suppressed_defaults.remove(&id);
+        }
         self.providers = build_effective_providers(
             &self.defaults,
             &active_bundled,

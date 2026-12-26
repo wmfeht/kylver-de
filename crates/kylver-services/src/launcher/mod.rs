@@ -78,7 +78,9 @@ pub use history::{
 };
 pub use luau_provider::{
     DEFAULT_SEARCH_RESULT_LIMIT, LuauSearchProvider, SEARCH_PROVIDERS_DIR_ENV_VAR,
-    build_provider_registry_from_dirs, discover_search_provider_dirs, load_single_luau_provider,
+    SearchProviderPolicy, build_provider_registry_from_dirs,
+    build_provider_registry_from_dirs_with_policy, build_provider_registry_from_dirs_with_settings,
+    discover_search_provider_dirs, load_single_luau_provider, search_provider_policy,
 };
 pub use model::{
     AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, DesktopApp, DisplayRow,

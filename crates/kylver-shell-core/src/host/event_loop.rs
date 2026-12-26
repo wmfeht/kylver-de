@@ -220,6 +220,7 @@ impl ShellHost {
             idle_daemon: args.idle_daemon,
             launcher_panel_id: self.launcher_panel_id,
             launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics::default(),
+            notified_launcher_conflict_keys: std::collections::BTreeSet::new(),
             outputs: args.outputs,
             configured_geometry: BTreeMap::new(),
             panels: BTreeMap::new(),

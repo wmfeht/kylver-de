@@ -559,6 +559,7 @@ fn new_test_host_with_hub(
         idle_daemon,
         launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
         launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics::default(),
+        notified_launcher_conflict_keys: std::collections::BTreeSet::new(),
         outputs: BTreeMap::new(),
         configured_geometry: BTreeMap::new(),
         panels: BTreeMap::new(),
@@ -600,6 +601,7 @@ mod event_loop;
 mod geometry;
 mod idle;
 mod input;
+mod launcher_diagnostics;
 mod lifecycle;
 mod modals;
 mod monitors;
