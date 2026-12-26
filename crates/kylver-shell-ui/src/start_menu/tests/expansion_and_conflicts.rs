@@ -246,6 +246,21 @@ fn verify_fixed_top_edge(viewport: (f32, f32), scale: f32, animations: bool) {
         rect_y(panel.cpu_runtime(), "startmenu-panel"),
         rect_y(panel.cpu_runtime(), QUERY_FIELD_KEY),
     );
+    let [base_x, base_y, base_w, base_h] = panel
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("startmenu-panel"))
+        .expect("panel rect")
+        .rect;
+    let expected_x = (viewport.0 - base_w) * 0.5;
+    let inset = panel.cpu_runtime().runtime().state.effective_top_inset();
+    let expected_y = PanelAnchor::new(viewport.1, inset).top_for_height(base_h);
+    assert!(
+        (base_x - expected_x).abs() <= 1.0 && (base_y - expected_y).abs() <= 1.0,
+        "open rect ({base_x}, {base_y}) must be centered at ({expected_x}, {expected_y}) for {viewport:?}@{scale}"
+    );
     panel.cpu_runtime_mut().update_state(|s, _| {
         s.pin_item("apps.item-06");
         true
@@ -263,6 +278,75 @@ fn panel_top_and_query_y_stay_constant_across_shelf_search_and_conflicts() {
     verify_fixed_top_edge((1440.0, 900.0), 1.5, true);
     verify_fixed_top_edge((1440.0, 900.0), 1.0, false);
     verify_fixed_top_edge((1024.0, 360.0), 1.0, true);
+}
+
+#[test]
+fn panel_anchor_top_centers_vertically_on_normal_short_and_scaled_viewports() {
+    let cases = [
+        ((1920.0, 1080.0), 30.0, 5, 1.0),
+        ((1920.0, 1080.0), 30.0, 10, 1.0),
+        ((1440.0, 900.0), 30.0, 5, 1.5),
+        ((1024.0, 360.0), 0.0, 5, 1.0),
+        ((1024.0, 320.0), 30.0, 10, 1.0),
+    ];
+    for ((vw, vh), inset, pins, scale) in cases {
+        let snap = many_apps_snapshot(pins, 12);
+        let mut state = StartMenuState::from_snapshot(&snap);
+        state.bar_top_inset = inset;
+        state.set_viewport((vw, vh));
+        state.on_show();
+
+        let mut panel = StartMenu::from_state(state)
+            .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
+            .into_rune_panel()
+            .expect("panel");
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        panel.set_viewport((vw, vh), scale);
+        panel.set_visible(true);
+        panel.step_frame(FRAME, &dispatcher).expect("open frame");
+
+        let rect = panel
+            .cpu_runtime()
+            .runtime()
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("startmenu-panel"))
+            .expect("panel rect")
+            .rect;
+        let expected_x = (vw - rect[2]) * 0.5;
+        let anchor = PanelAnchor::new(vh, inset);
+        let expected_y = anchor.top_for_height(rect[3]);
+        assert!(
+            (rect[0] - expected_x).abs() <= 1.0 && (rect[1] - expected_y).abs() <= 1.0,
+            "({vw}x{vh}@{scale}, inset={inset}, pins={pins}): rect={rect:?}, expected=({expected_x}, {expected_y})"
+        );
+        let usable_bottom = vh - PANEL_BOTTOM_MARGIN;
+        if rect[3] <= usable_bottom - inset {
+            let top_gap = rect[1] - inset;
+            let bottom_gap = usable_bottom - (rect[1] + rect[3]);
+            assert!(
+                (top_gap - bottom_gap).abs() <= 2.0,
+                "({vw}x{vh}@{scale}, inset={inset}, pins={pins}): top_gap={top_gap}, bottom_gap={bottom_gap}"
+            );
+        }
+        assert!(
+            rect[1] >= inset - 0.5,
+            "panel top must not intrude into top inset: {rect:?}, inset={inset}"
+        );
+        let max_h = anchor.max_height_from(rect[1]);
+        assert!(
+            rect[3] <= max_h + 1.0,
+            "panel height {} exceeds anchor max {max_h}",
+            rect[3]
+        );
+    }
+
+    assert_eq!(
+        panel_anchor_top(1080.0, 30.0),
+        30.0 + ((1080.0 - 30.0 - PANEL_BOTTOM_MARGIN - SHELF_TWO_ROW_HEIGHT) * 0.5).round()
+    );
+    assert_eq!(panel_anchor_top(320.0, 30.0), 30.0);
 }
 
 #[test]
@@ -646,5 +730,119 @@ fn enter_does_not_activate_stale_search_rows_while_async_query_or_reload_is_pend
     assert!(
         !state.take_actions().is_empty(),
         "Enter must activate once matching (registry_generation, query_generation) arrives"
+    );
+}
+
+struct AsyncDynamicConflictProvider {
+    id: &'static str,
+    predicate: &'static str,
+}
+
+impl SearchProvider for AsyncDynamicConflictProvider {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    fn is_async(&self) -> bool {
+        true
+    }
+
+    fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
+        ctx.trimmed_query.starts_with("ambig")
+    }
+
+    fn is_exclusive(&self, ctx: &SearchContext<'_>) -> bool {
+        self.handles_query(ctx)
+    }
+
+    fn dynamic_predicate(&self, ctx: &SearchContext<'_>) -> Option<NormalizedPredicate> {
+        self.handles_query(ctx)
+            .then(|| NormalizedPredicate::named(self.predicate).expect("valid named"))
+    }
+
+    fn query(&self, _ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
+        Vec::new()
+    }
+}
+
+fn wait_for_async_search(state: &mut StartMenuState) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if state.poll_async_search() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("timed out waiting for async search worker");
+}
+
+fn count_conflict_notifications(state: &mut StartMenuState) -> usize {
+    state
+        .take_actions()
+        .into_iter()
+        .filter(|action| matches!(action, ShellAction::NotifyLauncherConflict { .. }))
+        .count()
+}
+
+#[test]
+fn async_dynamic_conflict_emits_notification_once_across_keystrokes() {
+    let snap = many_apps_snapshot(5, 8);
+    let mut reg = ProviderRegistry::default_built_in();
+    reg.register(Arc::new(AsyncDynamicConflictProvider {
+        id: "user.dyn-a",
+        predicate: "dyn.ambig",
+    }));
+    reg.register(Arc::new(AsyncDynamicConflictProvider {
+        id: "user.dyn-b",
+        predicate: "dyn.ambig",
+    }));
+
+    let mut state = StartMenuState::from_snapshot(&snap).with_provider_registry(reg);
+    let mut notified = 0usize;
+
+    for q in ["ambig", "ambig1", "ambig12"] {
+        state.set_query(q);
+        notified += count_conflict_notifications(&mut state);
+        wait_for_async_search(&mut state);
+        assert!(
+            state.active_conflict_banner().is_some(),
+            "dynamic conflict banner should stay active for `{q}`"
+        );
+        notified += count_conflict_notifications(&mut state);
+    }
+
+    let mut refreshed = snap;
+    let mut launcher = (*refreshed.launcher).clone();
+    launcher
+        .open_windows
+        .push(kylver_services::launcher::OpenWindowEntry {
+            window_id: 99,
+            app_id: "foot".to_owned(),
+            title: "Extra".to_owned(),
+            workspace_id: 1,
+            focused: false,
+            floating: false,
+            fullscreen: false,
+        });
+    refreshed.launcher = Arc::new(launcher);
+    refreshed
+        .slices
+        .bump(kylver_services::ServiceSlice::Launcher);
+    state.apply_context(&context(refreshed, true));
+    notified += count_conflict_notifications(&mut state);
+    assert!(
+        state.active_conflict_banner().is_some(),
+        "apply_context must preserve active async dynamic conflict"
+    );
+
+    assert_eq!(
+        notified, 1,
+        "NotifyLauncherConflict must fire only once across consecutive keystrokes"
+    );
+
+    state.clear_query(None);
+    assert!(
+        state.active_conflict_banner().is_none(),
+        "clearing the query should clear dynamic conflict diagnostics"
     );
 }

@@ -788,3 +788,218 @@ fn luau_provider_receives_context_query_generation() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].label, "42");
 }
+
+#[test]
+fn bundled_providers_allow_single_different_id_user_override_for_at_prefix() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let user_win = tmp.path().join("user.custom-windows");
+    std::fs::create_dir_all(&user_win).expect("mkdir");
+    std::fs::write(
+        user_win.join("manifest.toml"),
+        "id = \"user.custom-windows\"\nname = \"User Windows\"\npredicates = [\"prefix:@\"]\ncapabilities = [\"windows\"]\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        user_win.join("init.luau"),
+        "return { query = function() return { rows = { { id = 'user.win.row', label = 'User Window', score = 0, action = { kind = 'none' } } } } end }\n",
+    )
+    .expect("script");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let registry = build_provider_registry_from_dirs(
+        &[
+            (repo_root.join("search_providers"), ManifestSource::Bundled),
+            (tmp.path().to_path_buf(), ManifestSource::User),
+        ],
+        BTreeSet::new(),
+    );
+    assert!(
+        registry.diagnostics().conflicts.is_empty(),
+        "bundled provider must not conflict with single user override: {:?}",
+        registry.diagnostics().conflicts
+    );
+
+    let snap = fixture_snapshot();
+    let rows = snap.search_with_registry(&registry, "root", "@Docs", &LauncherConfig::default());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].provider_id, "user.custom-windows");
+    assert_eq!(rows[0].item_id, "user.win.row");
+}
+
+#[test]
+fn bundled_providers_conflict_with_two_user_plugins_on_at_prefix_excludes_bundled() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let snap = fixture_snapshot();
+    let cfg = LauncherConfig::default();
+
+    for (prio_a, prio_b) in [(1, 900), (900, 1)] {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        for (id, prio) in [("user.win-alpha", prio_a), ("user.win-beta", prio_b)] {
+            let dir = tmp.path().join(id);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(
+                dir.join("manifest.toml"),
+                format!(
+                    "id = \"{id}\"\nname = \"{id}\"\npriority = {prio}\npredicates = [\"prefix:@\"]\ncapabilities = [\"windows\"]\n"
+                ),
+            )
+            .expect("manifest");
+            std::fs::write(
+                dir.join("init.luau"),
+                format!("return {{ query = function() error('must not execute {id}') end }}\n"),
+            )
+            .expect("script");
+        }
+
+        let registry = build_provider_registry_from_dirs(
+            &[
+                (repo_root.join("search_providers"), ManifestSource::Bundled),
+                (tmp.path().to_path_buf(), ManifestSource::User),
+            ],
+            BTreeSet::new(),
+        );
+        assert_eq!(registry.diagnostics().conflicts.len(), 1);
+        let conflict = &registry.diagnostics().conflicts[0];
+        assert_eq!(
+            (
+                conflict.predicate.as_str(),
+                &conflict.provider_ids,
+                &conflict.fallback,
+            ),
+            (
+                "prefix:@",
+                &vec!["user.win-alpha".to_owned(), "user.win-beta".to_owned()],
+                &ConflictFallback::BuiltIn {
+                    provider_id: "kylver.open-windows".to_owned(),
+                },
+            )
+        );
+        let (rows, diag) = registry.search_with_diagnostics(&SearchContext::new(
+            &snap,
+            "root",
+            "@Docs",
+            SearchFeatures::default(),
+        ));
+        assert!(diag.errors.is_empty(), "claimants must not run: {diag:?}");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider_id, "kylver.open-windows");
+        assert_eq!(rows[0].item_id, "window.7");
+        assert!(
+            snap.search_with_registry(&registry, "root", "= 2+2", &cfg)
+                .iter()
+                .any(|r| r.label == "4")
+        );
+    }
+}
+
+#[test]
+fn bundled_providers_allow_single_different_id_user_override_for_implicit_calc() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let user_calc = tmp.path().join("user.custom-calc");
+    std::fs::create_dir_all(&user_calc).expect("mkdir");
+    std::fs::write(
+        user_calc.join("manifest.toml"),
+        "id = \"user.custom-calc\"\nname = \"User Calc\"\ngeneral_search = true\nscopes = [\"*\"]\npredicates = [\"prefix:=\", \"named:calculator.implicit\"]\ncapabilities = [\"calculator\"]\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        user_calc.join("init.luau"),
+        "return {\n  matches = function(req)\n    if req.query == '2+2' then return 'named:calculator.implicit' end\n    return nil\n  end,\n  query = function()\n    return { rows = { { id = 'user.calc.row', label = 'FOUR', score = -100000, section = 'calculator', action = { kind = 'none' } } } }\n  end\n}\n",
+    )
+    .expect("script");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let registry = build_provider_registry_from_dirs(
+        &[
+            (repo_root.join("search_providers"), ManifestSource::Bundled),
+            (tmp.path().to_path_buf(), ManifestSource::User),
+        ],
+        BTreeSet::new(),
+    );
+    assert!(
+        registry.diagnostics().conflicts.is_empty(),
+        "bundled calculator must not conflict with single user override: {:?}",
+        registry.diagnostics().conflicts
+    );
+
+    let snap = fixture_snapshot();
+    let cfg = LauncherConfig::default();
+    let explicit = snap.search_with_registry(&registry, "root", "= 2+2", &cfg);
+    assert_eq!(explicit.len(), 1);
+    assert_eq!(explicit[0].provider_id, "user.custom-calc");
+    assert_eq!(explicit[0].label, "FOUR");
+
+    let implicit = snap.search_with_registry(&registry, "root", "2+2", &cfg);
+    assert_eq!(implicit[0].provider_id, "user.custom-calc");
+    assert_eq!(implicit[0].label, "FOUR");
+    assert!(
+        !implicit
+            .iter()
+            .any(|r| r.provider_id == "kylver.calculator"),
+        "bundled calculator must not emit duplicate rows when overridden: {implicit:?}"
+    );
+}
+
+#[test]
+fn bundled_luau_command_runner_supports_fuzzy_path_and_history_matching() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let registry = build_provider_registry_from_dirs(
+        &[(repo_root.join("search_providers"), ManifestSource::Bundled)],
+        BTreeSet::new(),
+    );
+
+    let mut snap = fixture_snapshot();
+    snap.path_executables = vec!["firefox".to_owned(), "foot".to_owned(), "fzf".to_owned()];
+    snap.command_history.record("git commit -m fix", false, 100);
+    snap.command_history
+        .record("cargo test --workspace", false, 200);
+    let cfg = LauncherConfig::default();
+
+    let fuzzy_path = snap.search_with_registry(&registry, "root", "> ffx", &cfg);
+    assert!(
+        fuzzy_path.iter().any(|r| r.item_id == "cmd.path.firefox"),
+        "expected fuzzy $PATH completion for `> ffx`: {fuzzy_path:?}"
+    );
+
+    let word_prefix = snap.search_with_registry(&registry, "root", "> commit", &cfg);
+    assert!(
+        word_prefix
+            .iter()
+            .any(|r| r.label == "git commit -m fix" && r.item_id.starts_with("cmd.history.")),
+        "expected word-prefix history match for `> commit`: {word_prefix:?}"
+    );
+
+    let multi_token = snap.search_with_registry(&registry, "root", "> git fix", &cfg);
+    assert!(
+        multi_token
+            .iter()
+            .any(|r| r.label == "git commit -m fix" && r.item_id.starts_with("cmd.history.")),
+        "expected multi-token history match for `> git fix`: {multi_token:?}"
+    );
+
+    let fuzzy_hist = snap.search_with_registry(&registry, "root", "> cgtw", &cfg);
+    assert!(
+        fuzzy_hist
+            .iter()
+            .any(|r| r.label == "cargo test --workspace" && r.item_id.starts_with("cmd.history.")),
+        "expected fuzzy history match for `> cgtw`: {fuzzy_hist:?}"
+    );
+}
+
+#[test]
+fn bundled_luau_menu_provider_resolves_power_scope_to_session() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let registry = build_provider_registry_from_dirs(
+        &[(repo_root.join("search_providers"), ManifestSource::Bundled)],
+        BTreeSet::new(),
+    );
+    let snap = fixture_snapshot();
+    let cfg = LauncherConfig::default();
+
+    let rows = snap.search_with_registry(&registry, "power", "reboot", &cfg);
+    assert!(
+        rows.iter()
+            .any(|r| r.provider_id == "kylver.menu" && r.label.to_lowercase().contains("reboot")),
+        "expected power scope to resolve to session menu items: {rows:?}"
+    );
+}

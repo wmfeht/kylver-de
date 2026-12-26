@@ -27,6 +27,8 @@ pub(super) struct PredicateTarget<'a> {
 
 pub(super) struct RouteEnv<'a> {
     pub(super) active_replacements: &'a BTreeMap<String, Arc<dyn SearchProvider>>,
+    pub(super) bundled_predicates: &'a BTreeMap<NormalizedPredicate, Arc<dyn SearchProvider>>,
+    pub(super) default_predicates: &'a BTreeMap<NormalizedPredicate, Arc<dyn SearchProvider>>,
     pub(super) disabled_ids: &'a BTreeSet<String>,
     pub(super) diagnostics: &'a mut LauncherProviderDiagnostics,
 }
@@ -77,11 +79,12 @@ pub(super) fn collect_active_claims(
 }
 
 pub(super) fn compute_effective_disabled_ids(
+    bundled_defaults: &[Arc<dyn SearchProvider>],
     replacements: &[Arc<dyn SearchProvider>],
     disabled_ids: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut effective = disabled_ids.clone();
-    for rep in replacements {
+    for rep in bundled_defaults.iter().chain(replacements.iter()) {
         if disabled_ids.contains(rep.id()) {
             for target in rep.replaces() {
                 effective.insert(target);
@@ -91,14 +94,46 @@ pub(super) fn compute_effective_disabled_ids(
     effective
 }
 
+pub(super) fn filter_active_providers(
+    providers: &[Arc<dyn SearchProvider>],
+    effective_disabled_ids: &BTreeSet<String>,
+) -> BTreeMap<String, Arc<dyn SearchProvider>> {
+    providers
+        .iter()
+        .filter(|p| p.enabled_by_default() && !effective_disabled_ids.contains(p.id()))
+        .map(|p| (p.id().to_owned(), Arc::clone(p)))
+        .collect()
+}
+
+pub(super) fn filter_active_bundled(
+    bundled_defaults: &[Arc<dyn SearchProvider>],
+    effective_disabled_ids: &BTreeSet<String>,
+    active_replacements: &BTreeMap<String, Arc<dyn SearchProvider>>,
+) -> BTreeMap<String, Arc<dyn SearchProvider>> {
+    let mut overridden: BTreeSet<String> = active_replacements.keys().cloned().collect();
+    for rep in active_replacements.values() {
+        overridden.extend(rep.replaces());
+    }
+    bundled_defaults
+        .iter()
+        .filter(|p| {
+            p.enabled_by_default()
+                && !effective_disabled_ids.contains(p.id())
+                && !overridden.contains(p.id())
+        })
+        .map(|p| (p.id().to_owned(), Arc::clone(p)))
+        .collect()
+}
+
 pub(super) fn collect_suppressed_defaults(
+    active_bundled: &BTreeMap<String, Arc<dyn SearchProvider>>,
     active_replacements: &BTreeMap<String, Arc<dyn SearchProvider>>,
     effective_disabled_ids: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut suppressed = effective_disabled_ids.clone();
-    for rep in active_replacements.values() {
-        suppressed.insert(rep.id().to_owned());
-        for target in rep.replaces() {
+    for p in active_bundled.values().chain(active_replacements.values()) {
+        suppressed.insert(p.id().to_owned());
+        for target in p.replaces() {
             suppressed.insert(target);
         }
     }
@@ -107,6 +142,7 @@ pub(super) fn collect_suppressed_defaults(
 
 pub(super) fn build_effective_providers(
     defaults: &[Arc<dyn SearchProvider>],
+    active_bundled: &BTreeMap<String, Arc<dyn SearchProvider>>,
     active_replacements: &BTreeMap<String, Arc<dyn SearchProvider>>,
     suppressed_defaults: &BTreeSet<String>,
 ) -> Vec<Arc<dyn SearchProvider>> {
@@ -115,6 +151,7 @@ pub(super) fn build_effective_providers(
         .filter(|def| !suppressed_defaults.contains(def.id()))
         .cloned()
         .collect();
+    effective.extend(active_bundled.values().cloned());
     effective.extend(active_replacements.values().cloned());
     effective.sort_by(|a, b| {
         a.priority()
@@ -124,24 +161,59 @@ pub(super) fn build_effective_providers(
     effective
 }
 
+pub(super) fn resolve_effective_dynamic_claims<'a>(
+    mut claims: Vec<DynamicClaim<'a>>,
+) -> Vec<DynamicClaim<'a>> {
+    let user_preds: BTreeSet<NormalizedPredicate> = claims
+        .iter()
+        .filter(|c| !c.provider.is_bundled())
+        .map(|c| c.predicate.clone())
+        .collect();
+    if !user_preds.is_empty() {
+        claims.retain(|c| !c.provider.is_bundled() || !user_preds.contains(&c.predicate));
+    }
+    claims
+}
+
+pub(super) fn collect_predicate_map<'a>(
+    providers: impl Iterator<Item = &'a Arc<dyn SearchProvider>>,
+) -> BTreeMap<NormalizedPredicate, Arc<dyn SearchProvider>> {
+    let mut map = BTreeMap::new();
+    for provider in providers {
+        for pred in provider.predicates() {
+            map.insert(pred, Arc::clone(provider));
+        }
+    }
+    map
+}
+
 pub(super) fn resolve_predicate_route(
     pred: &NormalizedPredicate,
     claimants: Option<&BTreeSet<String>>,
-    default_provider: Option<&Arc<dyn SearchProvider>>,
     env: &mut RouteEnv<'_>,
 ) -> PredicateRoute {
     let count = claimants.map_or(0, BTreeSet::len);
     match count {
-        0 => default_route(default_provider, env.disabled_ids),
+        0 => default_route(
+            env.bundled_predicates.get(pred),
+            env.default_predicates.get(pred),
+            env.disabled_ids,
+        ),
         1 => single_replacement_route(claimants, env.active_replacements),
-        _ => conflict_route(pred, claimants, default_provider, env),
+        _ => conflict_route(pred, claimants, env.default_predicates.get(pred), env),
     }
 }
 
 fn default_route(
+    bundled_provider: Option<&Arc<dyn SearchProvider>>,
     default_provider: Option<&Arc<dyn SearchProvider>>,
     disabled_ids: &BTreeSet<String>,
 ) -> PredicateRoute {
+    if let Some(bundled) = bundled_provider
+        && !disabled_ids.contains(bundled.id())
+    {
+        return PredicateRoute::Provider(Arc::clone(bundled));
+    }
     match default_provider {
         Some(def) if !disabled_ids.contains(def.id()) => {
             PredicateRoute::BuiltInFallback(Arc::clone(def))

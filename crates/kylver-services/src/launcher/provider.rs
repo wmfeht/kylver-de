@@ -14,10 +14,11 @@ use crate::launcher::model::DisplayRow;
 pub use crate::launcher::provider_context::{SearchContext, SearchFeatures};
 use crate::launcher::provider_routing::{
     DynamicClaim, PredicateRoute, PredicateTarget, RouteEnv, build_effective_providers,
-    collect_active_claims, collect_dynamic_claims, collect_suppressed_defaults,
-    compute_effective_disabled_ids, exec_provider_ranked, provider_is_feature_enabled,
-    push_tagged_rows, rank_single_provider, resolve_predicate_route, sort_ranked_rows,
-    upsert_provider,
+    collect_active_claims, collect_dynamic_claims, collect_predicate_map,
+    collect_suppressed_defaults, compute_effective_disabled_ids, exec_provider_ranked,
+    filter_active_bundled, filter_active_providers, provider_is_feature_enabled, push_tagged_rows,
+    rank_single_provider, resolve_effective_dynamic_claims, resolve_predicate_route,
+    sort_ranked_rows, upsert_provider,
 };
 
 pub const DEFAULT_PROVIDER_PRIORITY: u16 = 100;
@@ -31,6 +32,10 @@ pub trait SearchProvider: Send + Sync {
 
     fn is_built_in(&self) -> bool {
         false
+    }
+
+    fn is_bundled(&self) -> bool {
+        self.is_built_in()
     }
 
     fn is_async(&self) -> bool {
@@ -103,9 +108,11 @@ pub trait SearchProvider: Send + Sync {
 #[derive(Clone, Default)]
 pub struct ProviderRegistry {
     defaults: Vec<Arc<dyn SearchProvider>>,
+    bundled_defaults: Vec<Arc<dyn SearchProvider>>,
     replacements: Vec<Arc<dyn SearchProvider>>,
     providers: Vec<Arc<dyn SearchProvider>>,
     default_predicates: BTreeMap<NormalizedPredicate, Arc<dyn SearchProvider>>,
+    bundled_predicates: BTreeMap<NormalizedPredicate, Arc<dyn SearchProvider>>,
     prefix_routes: BTreeMap<NormalizedPredicate, PredicateRoute>,
     named_routes: BTreeMap<NormalizedPredicate, PredicateRoute>,
     disabled_ids: BTreeSet<String>,
@@ -134,9 +141,11 @@ impl ProviderRegistry {
     pub const fn new() -> Self {
         Self {
             defaults: Vec::new(),
+            bundled_defaults: Vec::new(),
             replacements: Vec::new(),
             providers: Vec::new(),
             default_predicates: BTreeMap::new(),
+            bundled_predicates: BTreeMap::new(),
             prefix_routes: BTreeMap::new(),
             named_routes: BTreeMap::new(),
             disabled_ids: BTreeSet::new(),
@@ -160,8 +169,21 @@ impl ProviderRegistry {
         replacements: Vec<Arc<dyn SearchProvider>>,
         disabled_ids: BTreeSet<String>,
     ) -> Self {
+        let (bundled, user): (Vec<_>, Vec<_>) =
+            replacements.into_iter().partition(|p| p.is_bundled());
+        Self::from_layers(defaults, bundled, user, disabled_ids)
+    }
+
+    #[must_use]
+    pub fn from_layers(
+        defaults: Vec<Arc<dyn SearchProvider>>,
+        bundled_defaults: Vec<Arc<dyn SearchProvider>>,
+        replacements: Vec<Arc<dyn SearchProvider>>,
+        disabled_ids: BTreeSet<String>,
+    ) -> Self {
         let mut registry = Self::new();
         registry.defaults = defaults;
+        registry.bundled_defaults = bundled_defaults;
         registry.replacements = replacements;
         registry.disabled_ids = disabled_ids;
         registry.resolve();
@@ -191,6 +213,8 @@ impl ProviderRegistry {
     pub fn register(&mut self, provider: Arc<dyn SearchProvider>) {
         if provider.is_built_in() {
             upsert_provider(&mut self.defaults, provider);
+        } else if provider.is_bundled() {
+            upsert_provider(&mut self.bundled_defaults, provider);
         } else {
             upsert_provider(&mut self.replacements, provider);
         }
@@ -199,10 +223,14 @@ impl ProviderRegistry {
 
     pub fn unregister(&mut self, id: &str) -> bool {
         let before_def = self.defaults.len();
+        let before_bun = self.bundled_defaults.len();
         let before_rep = self.replacements.len();
         self.defaults.retain(|p| p.id() != id);
+        self.bundled_defaults.retain(|p| p.id() != id);
         self.replacements.retain(|p| p.id() != id);
-        let removed = before_def != self.defaults.len() || before_rep != self.replacements.len();
+        let removed = before_def != self.defaults.len()
+            || before_bun != self.bundled_defaults.len()
+            || before_rep != self.replacements.len();
         if removed {
             self.resolve();
         }
@@ -216,8 +244,11 @@ impl ProviderRegistry {
         disabled_ids: BTreeSet<String>,
     ) {
         let next_gen = self.generation.wrapping_add(1).max(1);
+        let (bundled, user): (Vec<_>, Vec<_>) =
+            replacements.into_iter().partition(|p| p.is_bundled());
         self.defaults = defaults;
-        self.replacements = replacements;
+        self.bundled_defaults = bundled;
+        self.replacements = user;
         self.disabled_ids = disabled_ids;
         self.resolve();
         self.generation = next_gen;
@@ -253,7 +284,11 @@ impl ProviderRegistry {
         if let Some(def) = self.defaults.iter().find(|p| p.id() == id) {
             return Some(def);
         }
-        let rep = self.replacements.iter().find(|p| p.id() == id)?;
+        let rep = self
+            .replacements
+            .iter()
+            .chain(self.bundled_defaults.iter())
+            .find(|p| p.id() == id)?;
         for target_id in rep.replaces() {
             if let Some(def) = self.defaults.iter().find(|p| p.id() == target_id) {
                 return Some(def);
@@ -291,36 +326,37 @@ impl ProviderRegistry {
 
     fn resolve(&mut self) {
         self.generation = self.generation.wrapping_add(1).max(1);
-        self.default_predicates.clear();
+        self.default_predicates = collect_predicate_map(self.defaults.iter());
         self.prefix_routes.clear();
         self.named_routes.clear();
         self.diagnostics = LauncherProviderDiagnostics::default();
 
-        for def in &self.defaults {
-            for pred in def.predicates() {
-                self.default_predicates.insert(pred, Arc::clone(def));
-            }
-        }
-
-        self.effective_disabled_ids =
-            compute_effective_disabled_ids(&self.replacements, &self.disabled_ids);
-        let active_replacements = self.active_replacements();
+        self.effective_disabled_ids = compute_effective_disabled_ids(
+            &self.bundled_defaults,
+            &self.replacements,
+            &self.disabled_ids,
+        );
+        let active_replacements =
+            filter_active_providers(&self.replacements, &self.effective_disabled_ids);
+        let active_bundled = filter_active_bundled(
+            &self.bundled_defaults,
+            &self.effective_disabled_ids,
+            &active_replacements,
+        );
+        self.bundled_predicates = collect_predicate_map(active_bundled.values());
         let claims = collect_active_claims(&active_replacements);
         self.populate_predicate_routes(&claims, &active_replacements);
-        let suppressed_defaults =
-            collect_suppressed_defaults(&active_replacements, &self.effective_disabled_ids);
-        self.providers =
-            build_effective_providers(&self.defaults, &active_replacements, &suppressed_defaults);
-    }
-
-    fn active_replacements(&self) -> BTreeMap<String, Arc<dyn SearchProvider>> {
-        self.replacements
-            .iter()
-            .filter(|rep| {
-                rep.enabled_by_default() && !self.effective_disabled_ids.contains(rep.id())
-            })
-            .map(|rep| (rep.id().to_owned(), Arc::clone(rep)))
-            .collect()
+        let suppressed_defaults = collect_suppressed_defaults(
+            &active_bundled,
+            &active_replacements,
+            &self.effective_disabled_ids,
+        );
+        self.providers = build_effective_providers(
+            &self.defaults,
+            &active_bundled,
+            &active_replacements,
+            &suppressed_defaults,
+        );
     }
 
     fn populate_predicate_routes(
@@ -330,20 +366,18 @@ impl ProviderRegistry {
     ) {
         let mut all_predicates: BTreeSet<NormalizedPredicate> =
             self.default_predicates.keys().cloned().collect();
+        all_predicates.extend(self.bundled_predicates.keys().cloned());
         all_predicates.extend(claims.keys().cloned());
 
         let mut env = RouteEnv {
             active_replacements,
+            bundled_predicates: &self.bundled_predicates,
+            default_predicates: &self.default_predicates,
             disabled_ids: &self.effective_disabled_ids,
             diagnostics: &mut self.diagnostics,
         };
         for pred in all_predicates {
-            let route = resolve_predicate_route(
-                &pred,
-                claims.get(&pred),
-                self.default_predicates.get(&pred),
-                &mut env,
-            );
+            let route = resolve_predicate_route(&pred, claims.get(&pred), &mut env);
             match pred.kind {
                 PredicateKind::Prefix => {
                     self.prefix_routes.insert(pred, route);
@@ -422,6 +456,19 @@ impl ProviderRegistry {
         exec_provider_ranked(def, ctx, Some(pred), diag)
     }
 
+    fn is_conflicted_named_claimant(&self, provider: &Arc<dyn SearchProvider>) -> bool {
+        if self.diagnostics.conflicts.is_empty() || provider.is_bundled() {
+            return false;
+        }
+        provider.predicates().iter().any(|p| {
+            p.kind == PredicateKind::Named
+                && self.diagnostics.conflicts.iter().any(|c| {
+                    c.predicate == p.canonical
+                        && c.provider_ids.iter().any(|id| id == provider.id())
+                })
+        })
+    }
+
     fn run_general_or_dynamic(
         &self,
         ctx: &SearchContext<'_>,
@@ -431,14 +478,16 @@ impl ProviderRegistry {
             .providers
             .iter()
             .filter(|provider| {
-                provider_is_feature_enabled(provider.as_ref(), ctx) && provider.handles_query(ctx)
+                provider_is_feature_enabled(provider.as_ref(), ctx)
+                    && provider.handles_query(ctx)
+                    && !self.is_conflicted_named_claimant(provider)
             })
             .collect();
         if matching.is_empty() {
             return Vec::new();
         }
 
-        let claims = collect_dynamic_claims(&matching, ctx, diag);
+        let claims = resolve_effective_dynamic_claims(collect_dynamic_claims(&matching, ctx, diag));
         if claims.len() > 1 {
             return self.run_dynamic_conflict(&claims, ctx, diag);
         }
@@ -568,7 +617,10 @@ impl ProviderRegistry {
             &mut sink,
         );
         for provider in matching {
-            if provider.id() != claim.provider.id() {
+            let shadowed_by_claim = provider.is_bundled()
+                && !claim.provider.is_bundled()
+                && provider.predicates().contains(&claim.predicate);
+            if provider.id() != claim.provider.id() && !shadowed_by_claim {
                 let target = ProviderQuery {
                     provider,
                     predicate: None,

@@ -8,6 +8,7 @@ mod rows;
 
 pub use executables::{PathExecutableIndex, scan_path_executables, scan_path_executables_from};
 pub use rows::build_command_runner_rows;
+pub(crate) use rows::score_path_executable;
 
 use std::collections::HashSet;
 use std::fs;

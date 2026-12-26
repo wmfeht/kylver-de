@@ -131,7 +131,7 @@ impl CommandSource<'_> {
     }
 }
 
-fn score_path_executable(needle: &str, exe_lower: &str) -> Option<i64> {
+pub(crate) fn score_path_executable(needle: &str, exe_lower: &str) -> Option<i64> {
     let len_diff = i64::try_from(exe_lower.len().saturating_sub(needle.len()))
         .unwrap_or(1_000)
         .min(1_000);

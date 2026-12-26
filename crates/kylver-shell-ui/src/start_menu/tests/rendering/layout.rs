@@ -21,10 +21,16 @@ fn check_frame<S>(rt: &CpuPanelRuntime<S>, height: f32, scale: f32, expected_h: 
         "panel {top}..{} at {height}",
         top + h
     );
-    let expected_top = panel_anchor_top(height, 30.0);
+    let expected_top = PanelAnchor::new(height, 30.0).top_for_height(expected_h);
     assert!(
         (top - expected_top).abs() <= 1.0,
         "panel top {top} != anchored {expected_top}"
+    );
+    let top_gap = top - 30.0;
+    let bottom_gap = (height - PANEL_BOTTOM_MARGIN) - (top + h);
+    assert!(
+        (top_gap - bottom_gap).abs() <= 2.0,
+        "panel must open vertically centered in usable area: top_gap={top_gap}, bottom_gap={bottom_gap}"
     );
     assert!((h - expected_h).abs() <= 1.0, "panel h {h} != {expected_h}");
     let [_, header, _, header_h] = presented(rt, "startmenu-header");
@@ -225,7 +231,7 @@ fn reopening_launcher_on_another_monitor_snaps_top_anchored_on_first_frame() {
         let expected_w = effective_panel_width(size.0);
         let expected_h = rt.runtime().state.desired_panel_height(size.1);
         let expected_x = (size.0 - expected_w) * 0.5;
-        let expected_y = panel_anchor_top(size.1, top_inset);
+        let expected_y = PanelAnchor::new(size.1, top_inset).top_for_height(expected_h);
         assert_snapped_launcher_frame(
             rt,
             size,

@@ -37,7 +37,7 @@ impl StartMenuState {
         self.provider_registry = registry;
         self.runtime_extras.registry_arc = None;
         self.query_generation = self.query_generation.wrapping_add(1);
-        self.sync_provider_diagnostics(self.provider_registry.diagnostics().clone());
+        self.sync_provider_diagnostics(self.merged_static_diagnostics());
         self.guard_resting_pointer();
         self.rebuild_search_rows();
         self.clamp_selections();
@@ -85,6 +85,16 @@ impl StartMenuState {
             }
         }
         changed
+    }
+
+    pub(super) fn merged_static_diagnostics(
+        &self,
+    ) -> kylver_services::launcher::LauncherProviderDiagnostics {
+        let mut diag = self.provider_registry.diagnostics().clone();
+        for c in &self.launcher.provider_diagnostics.conflicts {
+            diag.upsert_conflict(c.clone());
+        }
+        diag
     }
 
     pub(crate) fn sync_provider_diagnostics(
@@ -371,6 +381,7 @@ impl StartMenuState {
         if trimmed.is_empty() {
             self.search_rows.clear();
             self.runtime_extras.search_rows_gen = None;
+            self.sync_provider_diagnostics(self.merged_static_diagnostics());
             return;
         }
 
@@ -427,12 +438,6 @@ impl StartMenuState {
     }
 
     fn dispatch_async_search(&mut self, req: AsyncSearchRequest) {
-        let mut static_diag = self.provider_registry.diagnostics().clone();
-        for c in &self.launcher.provider_diagnostics.conflicts {
-            static_diag.upsert_conflict(c.clone());
-        }
-        self.sync_provider_diagnostics(static_diag);
-
         if self.runtime_extras.async_search.is_none() {
             self.runtime_extras.async_search = super::async_search::AsyncSearchWorker::spawn();
         }

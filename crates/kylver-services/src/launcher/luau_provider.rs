@@ -17,12 +17,12 @@ use kylver_luau::{
 use self::convert::{convert_menu_item, convert_row};
 use crate::launcher::LauncherSnapshot;
 use crate::launcher::calculator::{evaluate_query, is_implicit_calc_query};
-use crate::launcher::command_runner::parse_command_runner_query;
+use crate::launcher::command_runner::{parse_command_runner_query, score_path_executable};
 use crate::launcher::fzf::fzf_score;
 use crate::launcher::model::{DisplayRow, MenuKind};
 use crate::launcher::provider::{ProviderRegistry, SearchContext, SearchProvider};
 use crate::launcher::recent::format_relative_time;
-use crate::launcher::search::{normalize_phrase_public, searchable_token};
+use crate::launcher::search::{normalize_phrase_public, resolve_active_menu, searchable_token};
 
 pub const SEARCH_PROVIDERS_DIR_ENV_VAR: &str = "KYLVER_SEARCH_PROVIDERS_DIR";
 pub const DEFAULT_SEARCH_RESULT_LIMIT: usize = 32;
@@ -50,6 +50,11 @@ impl LuauSearchProvider {
     #[must_use]
     pub const fn plugin(&self) -> &SearchProviderPlugin {
         &self.plugin
+    }
+
+    #[must_use]
+    pub const fn source(&self) -> ManifestSource {
+        self.plugin.source()
     }
 
     fn build_request(
@@ -101,6 +106,10 @@ impl SearchProvider for LuauSearchProvider {
 
     fn is_built_in(&self) -> bool {
         false
+    }
+
+    fn is_bundled(&self) -> bool {
+        self.source() == ManifestSource::Bundled
     }
 
     fn is_async(&self) -> bool {
@@ -259,6 +268,7 @@ impl SearchHostData for SnapshotHostData {
     }
 
     fn menu_items(&self, scope: &str) -> Vec<SearchMenuItemInput> {
+        let resolved = resolve_active_menu(&self.snapshot.menu_tree, scope);
         self.snapshot
             .menu_tree
             .order
@@ -267,7 +277,10 @@ impl SearchHostData for SnapshotHostData {
             .filter(|entry| {
                 entry.id != "root"
                     && entry.kind != MenuKind::App
-                    && self.snapshot.menu_tree.is_descendant_of(&entry.id, scope)
+                    && self
+                        .snapshot
+                        .menu_tree
+                        .is_descendant_of(&entry.id, resolved)
             })
             .map(|entry| convert_menu_item(&self.snapshot, entry))
             .collect()
@@ -379,13 +392,38 @@ impl SearchHostData for SnapshotHostData {
     }
 
     fn path_executables(&self, prefix: &str, limit: usize) -> Vec<String> {
-        let needle = prefix.to_ascii_lowercase();
-        self.snapshot
+        if limit == 0 {
+            return Vec::new();
+        }
+        let needle = prefix.trim().to_lowercase();
+        if needle.is_empty() {
+            return self
+                .snapshot
+                .path_executables
+                .iter()
+                .take(limit)
+                .cloned()
+                .collect();
+        }
+        let mut ranked: Vec<(i64, String, &str)> = self
+            .snapshot
             .path_executables
             .iter()
-            .filter(|exe| needle.is_empty() || exe.to_ascii_lowercase().starts_with(&needle))
+            .filter_map(|exe| {
+                let exe_lower = exe.to_lowercase();
+                let score = score_path_executable(&needle, &exe_lower)?;
+                Some((score, exe_lower, exe.as_str()))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(b.2))
+        });
+        ranked
+            .into_iter()
             .take(limit)
-            .cloned()
+            .map(|(_, _, exe)| exe.to_owned())
             .collect()
     }
 }
@@ -424,13 +462,19 @@ pub fn build_provider_registry_from_dirs(
     disabled_ids: BTreeSet<String>,
 ) -> ProviderRegistry {
     let (plugins, load_errors) = discover_search_plugins_with_sources(dirs);
-    let replacements: Vec<Arc<dyn SearchProvider>> = plugins
-        .into_values()
-        .map(|plugin| Arc::new(LuauSearchProvider::new(plugin)) as Arc<dyn SearchProvider>)
-        .collect();
+    let mut bundled = Vec::new();
+    let mut replacements = Vec::new();
+    for plugin in plugins.into_values() {
+        let is_bundled = plugin.source() == ManifestSource::Bundled;
+        let provider = Arc::new(LuauSearchProvider::new(plugin)) as Arc<dyn SearchProvider>;
+        if is_bundled {
+            bundled.push(provider);
+        } else {
+            replacements.push(provider);
+        }
+    }
     let defaults = ProviderRegistry::default_built_in().defaults().to_vec();
-    let registry =
-        ProviderRegistry::from_defaults_and_replacements(defaults, replacements, disabled_ids);
+    let registry = ProviderRegistry::from_layers(defaults, bundled, replacements, disabled_ids);
     log_load_errors(&load_errors);
     registry
 }

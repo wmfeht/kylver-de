@@ -31,6 +31,7 @@ mod context_menu;
 mod context_sync;
 mod customize;
 mod filtering;
+mod geometry;
 mod guidance;
 mod history;
 mod home;
@@ -59,6 +60,7 @@ pub use customize::{
     customize_icon_choice_key,
 };
 pub use filtering::ProviderResultBatch;
+pub use geometry::{PANEL_BOTTOM_MARGIN, PanelAnchor, PanelWidth, ShelfMetrics};
 pub use shelf_drag::{ActiveShelfDrag, PinShelfDragState, SHELF_DRAG_ACTIVATE_THRESHOLD_PX};
 
 pub(crate) use actions::RowActionVerb;
@@ -141,7 +143,6 @@ pub use kylver_services::launcher::RELOAD_THEME_ITEM_ID;
 /// Number of rows stepped by `PageUp` / `PageDown`.
 pub const PAGE_STEP: isize = 6;
 
-/// Logical `(width, height)` of the elevated launcher card.
 #[must_use]
 pub const fn panel_size() -> (f32, f32) {
     (SHELF_WIDTH, SHELF_ONE_ROW_HEIGHT)
@@ -149,33 +150,17 @@ pub const fn panel_size() -> (f32, f32) {
 
 #[must_use]
 pub fn shelf_row_count(pin_count: usize) -> usize {
-    if pin_count > SHELF_COLUMNS { 2 } else { 1 }
+    ShelfMetrics::new(pin_count, 1.0).row_count()
 }
 
 #[must_use]
 pub fn shelf_tile_height_for_scale(font_scale: f32) -> f32 {
-    let scale = if font_scale.is_finite() {
-        font_scale.max(1.0)
-    } else {
-        1.0
-    };
-    (SHELF_TILE_HEIGHT * scale).round()
+    ShelfMetrics::new(0, font_scale).tile_height()
 }
 
 #[must_use]
 pub fn shelf_panel_height_for_scale(pin_count: usize, font_scale: f32) -> f32 {
-    let scale = if font_scale.is_finite() {
-        font_scale.max(1.0)
-    } else {
-        1.0
-    };
-    let rows = shelf_row_count(pin_count);
-    let header_h = (SHELF_HEADER_HEIGHT * scale).round();
-    let heading_h = (SHELF_HEADING_HEIGHT * scale).round();
-    let footer_h = (SHELF_FOOTER_HEIGHT * scale).round();
-    let tile_h = shelf_tile_height_for_scale(scale);
-    let grid_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * SHELF_GAP;
-    4.0 + header_h + heading_h + grid_h + SHELF_BOTTOM_INSET + footer_h
+    ShelfMetrics::new(pin_count, font_scale).panel_height()
 }
 
 #[must_use]
@@ -185,45 +170,22 @@ pub fn shelf_panel_height(pin_count: usize) -> f32 {
 
 #[must_use]
 pub fn panel_anchor_top(viewport_h: f32, top_inset: f32) -> f32 {
-    let inset = if top_inset.is_finite() {
-        top_inset.max(0.0)
-    } else {
-        0.0
-    };
-    if !viewport_h.is_finite() || viewport_h <= 0.0 {
-        return inset;
-    }
-    let spare = (viewport_h - inset - SHELF_TWO_ROW_HEIGHT).max(0.0);
-    let top_gap = (spare * 0.28).round().min(120.0);
-    inset + top_gap
+    PanelAnchor::new(viewport_h, top_inset).top()
 }
 
 #[must_use]
 pub fn max_panel_height_for_viewport(viewport_h: f32, top_inset: f32) -> f32 {
-    let inset = if top_inset.is_finite() {
-        top_inset.max(0.0)
-    } else {
-        0.0
-    };
-    if !viewport_h.is_finite() || viewport_h <= 0.0 {
-        return BROWSE_TARGET_HEIGHT;
-    }
-    let anchor = panel_anchor_top(viewport_h, inset);
-    (viewport_h - anchor - 8.0).max(SHELF_ONE_ROW_HEIGHT.min((viewport_h - inset).max(160.0)))
+    PanelAnchor::new(viewport_h, top_inset).max_height()
 }
 
 #[must_use]
 pub fn effective_panel_width(viewport_w: f32) -> f32 {
-    if viewport_w.is_finite() && viewport_w > 0.0 {
-        SHELF_WIDTH.min(viewport_w)
-    } else {
-        SHELF_WIDTH
-    }
+    PanelWidth(viewport_w).effective()
 }
 
 #[must_use]
 pub fn is_compact_width(viewport_w: f32) -> bool {
-    effective_panel_width(viewport_w) < COMPACT_WIDTH_THRESHOLD
+    PanelWidth(viewport_w).is_compact()
 }
 
 /// Active Start Menu body mode when the search query is empty.
@@ -575,10 +537,6 @@ struct LauncherRuntimeExtras {
     search_rows_gen: Option<(u64, u64)>,
 }
 
-fn anchor_matches(saved: (f32, f32), current: (f32, f32)) -> bool {
-    (saved.0 - current.0).abs() <= f32::EPSILON && (saved.1 - current.1).abs() <= f32::EPSILON
-}
-
 fn initial_route_key() -> String {
     ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root).canonical_route_key()
 }
@@ -688,6 +646,21 @@ impl StartMenuState {
         self.power_confirm_policy().enabled
     }
 
+    fn initial_open_height(&self) -> f32 {
+        let scale = self.look.font_scale();
+        let conflict_h = if self.active_conflict_banner().is_some() {
+            (48.0 * scale).round()
+        } else {
+            0.0
+        };
+        match self.mode {
+            ViewMode::Home => {
+                shelf_panel_height_for_scale(self.pinned_tiles.len(), scale) + conflict_h
+            }
+            ViewMode::Browse { .. } => BROWSE_TARGET_HEIGHT + conflict_h,
+        }
+    }
+
     pub fn set_viewport(&mut self, logical_size: (f32, f32)) -> bool {
         let valid = |v: f32| v.is_finite() && v >= 1.0;
         if !valid(logical_size.0) || !valid(logical_size.1) {
@@ -698,23 +671,21 @@ impl StartMenuState {
         }
         self.viewport_size = Some(logical_size);
         let inset = self.effective_top_inset();
-        self.runtime_extras.anchored_top = Some((
-            logical_size.1,
-            inset,
-            panel_anchor_top(logical_size.1, inset),
-        ));
+        let top =
+            PanelAnchor::new(logical_size.1, inset).top_for_height(self.initial_open_height());
+        self.runtime_extras.anchored_top = Some((logical_size.1, inset, top));
         true
     }
 
     #[must_use]
     pub fn anchored_panel_top(&self, viewport_h: f32) -> f32 {
-        let inset = self.effective_top_inset();
+        let current = PanelAnchor::new(viewport_h, self.effective_top_inset());
         if let Some((saved_h, saved_inset, top)) = self.runtime_extras.anchored_top
-            && anchor_matches((saved_h, saved_inset), (viewport_h, inset))
+            && PanelAnchor::new(saved_h, saved_inset).matches(current)
         {
             return top;
         }
-        panel_anchor_top(viewport_h, inset)
+        current.top_for_height(self.initial_open_height())
     }
 
     #[must_use]
@@ -752,7 +723,9 @@ impl StartMenuState {
 
     #[must_use]
     pub fn desired_panel_height_for_scale(&self, viewport_h: f32, font_scale: f32) -> f32 {
-        let max_h = max_panel_height_for_viewport(viewport_h, self.effective_top_inset());
+        let anchor = self.anchored_panel_top(viewport_h);
+        let max_h =
+            PanelAnchor::new(viewport_h, self.effective_top_inset()).max_height_from(anchor);
         let scale = if font_scale.is_finite() {
             font_scale.max(1.0)
         } else {
@@ -877,7 +850,8 @@ impl StartMenuState {
         self.visible = true;
         let vh = self.viewport_height();
         let inset = self.effective_top_inset();
-        self.runtime_extras.anchored_top = Some((vh, inset, panel_anchor_top(vh, inset)));
+        let top = PanelAnchor::new(vh, inset).top_for_height(self.initial_open_height());
+        self.runtime_extras.anchored_top = Some((vh, inset, top));
         self.has_rendered_since_show.store(false, Ordering::Release);
         self.query.focused = true;
         self.clear_context_menu_raw();

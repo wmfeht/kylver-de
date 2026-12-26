@@ -186,13 +186,22 @@ impl StartMenuState {
             self.launcher = next;
             self.runtime_extras.launcher_arc = None;
             self.last_history_rev = next_history_rev;
-            let mut merged_diag = self.provider_registry.diagnostics().clone();
-            for conflict in &self.launcher.provider_diagnostics.conflicts {
-                merged_diag.upsert_conflict(conflict.clone());
-            }
-            self.sync_provider_diagnostics(merged_diag);
+            self.sync_launcher_diagnostics();
             changes.redraw = true;
         }
+    }
+
+    fn sync_launcher_diagnostics(&mut self) {
+        let merged_diag = if self.provider_registry.has_async_providers() && self.is_searching() {
+            let mut current = self.runtime_extras.provider_diagnostics.clone();
+            for conflict in &self.launcher.provider_diagnostics.conflicts {
+                current.upsert_conflict(conflict.clone());
+            }
+            current
+        } else {
+            self.merged_static_diagnostics()
+        };
+        self.sync_provider_diagnostics(merged_diag);
     }
 
     fn rebuild_after_sync(&mut self, launcher_changed: bool, tx: Option<&mut Tx>) {
