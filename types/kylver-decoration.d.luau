@@ -31,8 +31,6 @@ export type ColorTokenSpec = {
 	lighten: number?,
 }
 
---- Accepts a semantic token name, a `#RGB` / `#RRGGBB` / `#RRGGBBAA` hex literal, or a
---- modified token table `{ token = "...", alpha = 0.25, lighten = 0.06 }`.
 export type ColorRef = SemanticColorToken | string | ColorTokenSpec
 
 export type CornerRadiusTable = {
