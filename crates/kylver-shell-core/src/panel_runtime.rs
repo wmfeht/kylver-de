@@ -201,11 +201,11 @@ impl<S: 'static> CpuPanelRuntime<S> {
     /// before reporting a missing callback.
     fn apply_command(
         &mut self,
-        command: impl FnOnce(&mut S) -> Result<serde_json::Value, String>,
+        command: impl FnOnce(&mut S, &mut Tx) -> Result<serde_json::Value, String>,
     ) -> Option<Result<serde_json::Value, String>> {
         let mut result = None;
-        self.update_state(|state, _tx| {
-            let response = command(state);
+        self.update_state(|state, tx| {
+            let response = command(state, tx);
             let ok = response.is_ok();
             result = Some(response);
             ok
@@ -330,8 +330,15 @@ impl<S: 'static> CpuPanelRuntime<S> {
 
 type SnapshotHook<S> = Box<dyn FnMut(&mut S, &SurfaceContext, &mut Tx) -> bool>;
 type ViewportHook<S> = Box<dyn FnMut(&mut S, (f32, f32), f32) -> bool>;
-type CommandHook<S> =
-    Box<dyn FnMut(&mut S, &str, &[String], &ShellDispatcher) -> Result<serde_json::Value, String>>;
+type CommandHook<S> = Box<
+    dyn FnMut(
+        &mut S,
+        &str,
+        &[String],
+        &ShellDispatcher,
+        &mut Tx,
+    ) -> Result<serde_json::Value, String>,
+>;
 type ActionDrainHook<S> = Box<dyn FnMut(&mut S, &ShellDispatcher)>;
 type LifecycleHook<S> = Box<dyn FnMut(&mut S)>;
 type GlassHook<S> = Box<dyn Fn(&S, &SurfaceSpec) -> PanelGlassSpec>;
@@ -466,7 +473,30 @@ impl<S: 'static> RunePanelComponent<S> {
     #[must_use]
     pub fn with_on_command(
         mut self,
-        hook: impl FnMut(&mut S, &str, &[String], &ShellDispatcher) -> Result<serde_json::Value, String>
+        mut hook: impl FnMut(
+            &mut S,
+            &str,
+            &[String],
+            &ShellDispatcher,
+        ) -> Result<serde_json::Value, String>
+        + 'static,
+    ) -> Self {
+        self.hooks.on_command = Some(Box::new(move |state, action, args, dispatcher, _tx| {
+            hook(state, action, args, dispatcher)
+        }));
+        self
+    }
+
+    #[must_use]
+    pub fn with_on_command_tx(
+        mut self,
+        hook: impl FnMut(
+            &mut S,
+            &str,
+            &[String],
+            &ShellDispatcher,
+            &mut Tx,
+        ) -> Result<serde_json::Value, String>
         + 'static,
     ) -> Self {
         self.hooks.on_command = Some(Box::new(hook));
@@ -788,7 +818,7 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
         };
         let result = self
             .runtime
-            .apply_command(|state| hook(state, action, args, dispatcher));
+            .apply_command(|state, tx| hook(state, action, args, dispatcher, tx));
         self.drain_actions(dispatcher);
         result.unwrap_or_else(|| Err("command hook did not run".to_owned()))
     }
@@ -1147,7 +1177,7 @@ impl PanelDriver for ComponentPanelDriver {
         dispatcher: &ShellDispatcher,
     ) -> Result<serde_json::Value, String> {
         self.runtime
-            .apply_command(|host| host.component.on_command(action, args, dispatcher))
+            .apply_command(|host, _tx| host.component.on_command(action, args, dispatcher))
             .unwrap_or_else(|| Err("command hook did not run".to_owned()))
     }
 

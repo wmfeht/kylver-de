@@ -41,6 +41,7 @@ mod selection;
 mod shelf_drag;
 mod shortcuts;
 
+pub use commands::CommandCall;
 #[cfg(test)]
 pub(crate) use customize::AppOverrideResultPayload;
 pub use customize::{

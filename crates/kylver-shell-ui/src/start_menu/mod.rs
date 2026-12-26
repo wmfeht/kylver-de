@@ -160,7 +160,14 @@ impl StartMenu {
             .with_on_snapshot_tx(|state, ctx, tx| state.apply_context_with_tx(ctx, Some(tx)))
             .with_on_viewport(|state, size, _scale| state.set_viewport(size))
             .with_on_key(StartMenuState::handle_fallback_key)
-            .with_on_command(StartMenuState::handle_command)
+            .with_on_command_tx(|state, action, args, dispatcher, tx| {
+                let call = state::CommandCall {
+                    action,
+                    args,
+                    dispatcher,
+                };
+                state.handle_command_with_tx(call, Some(tx))
+            })
             .with_on_action_drain(StartMenuState::drain_actions)
             .with_on_show(StartMenuState::on_show)
             .with_on_hide(StartMenuState::on_hide)

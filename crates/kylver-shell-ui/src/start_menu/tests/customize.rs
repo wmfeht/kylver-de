@@ -180,6 +180,7 @@ fn customize_unpinned_app_set_name_icon_color_pin_and_search() {
                 icon: Some("git-branch".to_owned()),
                 color: Some("gold".to_owned()),
             },
+            generation: 1,
         }]
     );
     let overrides = projects_override_store();
@@ -188,6 +189,7 @@ fn customize_unpinned_app_set_name_icon_color_pin_and_search() {
             &AppOverrideResultPayload {
                 ok: true,
                 desktop_id: "strata".to_owned(),
+                generation: Some(1),
                 error: None,
                 overrides: Some(overrides),
             },
@@ -236,12 +238,16 @@ fn clear_is_draft_until_done_cancel_discards_and_failed_save_keeps_draft() {
         assert!(s.commit_customize(None));
         assert_eq!(
             s.take_actions(),
-            vec![ShellAction::ClearAppOverride("strata".to_owned())]
+            vec![ShellAction::ClearAppOverride {
+                desktop_id: "strata".to_owned(),
+                generation: 2,
+            }]
         );
         let failed = s.apply_app_override_result(
             &AppOverrideResultPayload {
                 ok: false,
                 desktop_id: "strata".to_owned(),
+                generation: Some(2),
                 error: Some("read-only filesystem".to_owned()),
                 overrides: None,
             },
@@ -361,10 +367,12 @@ fn pin_label_fallback_and_keystroke_isolation_and_focus_return() {
     menu.update(|s| {
         s.set_query("Str");
         assert!(s.open_customize_for_app("apps.strata", None));
+        let dialog_gen = s.customize.as_ref().expect("open").generation;
         s.apply_app_override_result(
             &AppOverrideResultPayload {
                 ok: true,
                 desktop_id: "strata".to_owned(),
+                generation: Some(dialog_gen),
                 error: None,
                 overrides: Some(overrides),
             },
@@ -646,10 +654,12 @@ fn renaming_pinned_app_and_folder_child_preserves_slot_folder_shortcut_and_frece
     let overrides = renamed_pin_overrides();
     menu.update(|s| {
         assert!(s.open_customize_for_app("apps.foot", None));
+        let dialog_gen = s.customize.as_ref().expect("open").generation;
         assert!(s.apply_app_override_result(
             &AppOverrideResultPayload {
                 ok: true,
                 desktop_id: "foot".to_owned(),
+                generation: Some(dialog_gen),
                 error: None,
                 overrides: Some(overrides),
             },
@@ -816,4 +826,208 @@ fn emoji_with_custom_color_preserves_emoji_artwork_and_tints_badge() {
         "emoji artwork must not be tinted with the custom accent color"
     );
     rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+}
+
+#[test]
+fn opening_custom_color_without_editing_preserves_theme_default_and_preset() {
+    let mut menu = new_menu();
+
+    // Theme default stays None (inherited) when Custom color… is merely opened.
+    menu.update(|s| {
+        assert!(s.open_customize_for_app("apps.strata", None));
+        let d = s.customize.as_mut().expect("open");
+        d.display_name = rune::TextEdit::new("Projects");
+        d.open_custom_color();
+        assert!(d.custom_color_open);
+        assert!(!d.custom_color_dirty);
+        assert!(s.commit_customize(None));
+    });
+    menu.frame(0.0);
+    assert_eq!(
+        menu.actions(),
+        vec![ShellAction::SetAppOverride {
+            desktop_id: "strata".to_owned(),
+            override_value: AppOverride {
+                display_name: Some("Projects".to_owned()),
+                icon: None,
+                color: None,
+            },
+            generation: 1,
+        }]
+    );
+
+    // Named preset stays "gold" instead of converting to "#e5a50a".
+    let mut initial = AppOverrideStore::new();
+    initial.set(
+        "strata",
+        AppOverride {
+            display_name: None,
+            icon: None,
+            color: Some("gold".to_owned()),
+        },
+    );
+    menu.update(|s| {
+        s.close_customize_discard(None);
+        s.launcher.app_overrides = initial;
+        s.launcher.apply_app_overrides();
+        s.rebuild_all();
+        assert!(s.open_customize_for_app("apps.strata", None));
+        let d = s.customize.as_mut().expect("open");
+        d.open_custom_color();
+        assert!(d.custom_color_open);
+        assert!(!d.custom_color_dirty);
+        assert!(s.commit_customize(None));
+    });
+    menu.frame(0.0);
+    assert_eq!(
+        menu.actions(),
+        vec![ShellAction::SetAppOverride {
+            desktop_id: "strata".to_owned(),
+            override_value: AppOverride {
+                display_name: None,
+                icon: None,
+                color: Some("gold".to_owned()),
+            },
+            generation: 2,
+        }]
+    );
+}
+
+#[test]
+fn app_override_result_command_restores_focus_to_query_field() {
+    let mut menu = new_menu();
+    menu.update(|s| {
+        s.set_query("Strata");
+        assert!(s.open_customize_for_app("apps.strata", None));
+        let d = s.customize.as_mut().expect("open");
+        d.display_name = rune::TextEdit::new("Projects");
+    });
+    menu.frame(0.0);
+    menu.click(CUSTOMIZE_DONE_BUTTON_KEY, FRAME);
+    let emitted = menu.actions();
+    assert_eq!(emitted.len(), 1);
+    assert!(menu.state().is_customize_open());
+    menu.frame(0.0);
+    assert_ne!(
+        menu.panel.cpu_runtime().runtime().presented_focus_key(),
+        Some(QUERY_FIELD_KEY)
+    );
+
+    let reply = serde_json::json!({
+        "ok": true,
+        "op": "set",
+        "desktop_id": "strata",
+        "generation": 1,
+        "changed": true,
+        "overrides": projects_override_store().entries(),
+    })
+    .to_string();
+    let response = menu.command("app-override-result", &reply);
+    assert_eq!(response["applied"], true);
+    menu.frame(0.0);
+    assert!(!menu.state().is_customize_open());
+    assert_eq!(
+        menu.panel.cpu_runtime().runtime().presented_focus_key(),
+        Some(QUERY_FIELD_KEY)
+    );
+    assert_eq!(
+        menu.state()
+            .search_rows
+            .get(menu.state().search_selected)
+            .map(|r| r.row.item_id.as_str()),
+        Some("apps.strata")
+    );
+}
+
+fn override_reply_json(desktop_id: &str, generation: u64, error: Option<&str>) -> String {
+    match error {
+        None => serde_json::json!({
+            "ok": true,
+            "op": "set",
+            "desktop_id": desktop_id,
+            "generation": generation,
+            "changed": true,
+        })
+        .to_string(),
+        Some(msg) => serde_json::json!({
+            "ok": false,
+            "op": "set",
+            "desktop_id": desktop_id,
+            "generation": generation,
+            "error": msg,
+        })
+        .to_string(),
+    }
+}
+
+fn assert_done_disabled_while_saving(menu: &mut MenuPanel) {
+    let done_disabled = menu
+        .panel
+        .cpu_runtime()
+        .runtime()
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some(CUSTOMIZE_DONE_BUTTON_KEY))
+        .is_some_and(|(_, n)| n.is_disabled());
+    assert!(done_disabled, "Done button must be disabled while Saving");
+    menu.click(CUSTOMIZE_DONE_BUTTON_KEY, FRAME);
+    assert!(menu.actions().is_empty());
+}
+
+#[test]
+fn duplicate_commit_while_saving_and_stale_replies_are_ignored() {
+    let mut menu = new_menu();
+    menu.update(|s| {
+        assert!(s.open_customize_for_app("apps.strata", None));
+        let d = s.customize.as_mut().expect("open");
+        d.display_name = rune::TextEdit::new("First Draft");
+        assert!(s.commit_customize(None));
+        assert!(!s.commit_customize(None));
+    });
+    menu.frame(0.0);
+    assert_eq!(
+        menu.actions(),
+        vec![ShellAction::SetAppOverride {
+            desktop_id: "strata".to_owned(),
+            override_value: AppOverride {
+                display_name: Some("First Draft".to_owned()),
+                icon: None,
+                color: None,
+            },
+            generation: 1,
+        }]
+    );
+    assert_done_disabled_while_saving(&mut menu);
+
+    menu.update(|s| {
+        s.close_customize_discard(None);
+        assert!(s.open_customize_for_app("apps.strata", None));
+        let d = s.customize.as_mut().expect("open");
+        assert_eq!(d.generation, 2);
+        d.display_name = rune::TextEdit::new("Second Draft");
+    });
+
+    let stale_ok = override_reply_json("strata", 1, None);
+    let stale_err = override_reply_json("strata", 1, Some("stale disk error"));
+    let fresh_ok = override_reply_json("strata", 2, None);
+    assert_eq!(
+        menu.command("app-override-result", &stale_ok)["applied"],
+        false
+    );
+    assert!(menu.state().is_customize_open());
+    assert_eq!(
+        menu.command("app-override-result", &stale_err)["applied"],
+        false
+    );
+    let d = menu.state().customize.as_ref().expect("open");
+    assert_eq!(d.display_name.text, "Second Draft");
+    assert_eq!(d.save_state, CustomizeSaveState::Idle);
+    assert!(menu.state().status_hint.is_none());
+
+    assert_eq!(
+        menu.command("app-override-result", &fresh_ok)["applied"],
+        true
+    );
+    assert!(!menu.state().is_customize_open());
 }

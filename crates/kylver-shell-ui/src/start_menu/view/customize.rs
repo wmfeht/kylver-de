@@ -920,18 +920,16 @@ fn dialog_footer(dialog: &CustomizeDialogState, look: &KylverLook) -> El {
         },
     );
 
-    let done_label = if matches!(dialog.save_state, CustomizeSaveState::Saving) {
-        "Saving…"
-    } else {
-        "Done"
-    };
+    let saving = matches!(dialog.save_state, CustomizeSaveState::Saving);
+    let done_label = if saving { "Saving…" } else { "Done" };
     let done_btn = small_btn(
         look,
         BtnSpec::primary(CUSTOMIZE_DONE_BUTTON_KEY, done_label),
         |s, tx| {
             let _ = s.commit_customize(Some(tx));
         },
-    );
+    )
+    .disabled(saving);
 
     row()
         .w_full()

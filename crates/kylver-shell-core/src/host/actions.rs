@@ -49,7 +49,7 @@ impl<T: HostTransport> HostRuntime<T> {
             | RestorePin(_)
             | MovePin { .. }
             | ReorderPin { .. }) => self.pin_action(pin),
-            override_action @ (SetAppOverride { .. } | ClearAppOverride(_)) => {
+            override_action @ (SetAppOverride { .. } | ClearAppOverride { .. }) => {
                 self.app_override_action(override_action)
             }
             ApplyThemePreset(preset) => self.apply_preset(&preset),
@@ -201,21 +201,35 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn app_override_action(&mut self, action: ShellAction) {
-        let (op, desktop_id, result) = match action {
+        let outcome = match action {
             ShellAction::SetAppOverride {
                 desktop_id,
                 override_value,
+                generation,
             } => {
-                let res = self.hub.set_app_override(&desktop_id, override_value);
-                ("set", desktop_id, res)
+                let result = self.hub.set_app_override(&desktop_id, override_value);
+                super::launcher::AppOverrideOutcome {
+                    op: "set",
+                    desktop_id,
+                    generation,
+                    result,
+                }
             }
-            ShellAction::ClearAppOverride(desktop_id) => {
-                let res = self.hub.clear_app_override(&desktop_id);
-                ("clear", desktop_id, res)
+            ShellAction::ClearAppOverride {
+                desktop_id,
+                generation,
+            } => {
+                let result = self.hub.clear_app_override(&desktop_id);
+                super::launcher::AppOverrideOutcome {
+                    op: "clear",
+                    desktop_id,
+                    generation,
+                    result,
+                }
             }
             _ => unreachable!("only app override actions are routed here"),
         };
-        self.report_app_override_result(op, &desktop_id, result);
+        self.report_app_override_result(outcome);
     }
 
     fn toggle_panel(&mut self, id: &str) {

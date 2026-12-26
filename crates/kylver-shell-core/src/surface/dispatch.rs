@@ -97,8 +97,12 @@ pub enum ShellAction {
     SetAppOverride {
         desktop_id: String,
         override_value: AppOverride,
+        generation: u64,
     },
-    ClearAppOverride(String),
+    ClearAppOverride {
+        desktop_id: String,
+        generation: u64,
+    },
     /// Apply a named bundled theme preset locally in `ServiceHub`.
     ApplyThemePreset(String),
     /// Open a standalone Luau modal extension by ID or command alias (e.g.

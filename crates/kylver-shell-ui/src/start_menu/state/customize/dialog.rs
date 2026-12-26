@@ -115,7 +115,6 @@ pub struct CustomizeOrigin {
     pub was_search: bool,
     pub was_pinned_tile: bool,
     pub index: usize,
-    pub return_focus_key: String,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +132,7 @@ pub struct CustomizeDialogState {
     pub hex_error: Option<String>,
     pub name_error: Option<String>,
     pub custom_color_open: bool,
+    pub custom_color_dirty: bool,
     pub custom_rgb: [u8; 3],
     pub emoji_picker_open: bool,
     pub emoji_query: TextEdit,
@@ -209,6 +209,7 @@ impl CustomizeDialogState {
     pub fn reset_color(&mut self) {
         self.color = None;
         self.custom_color_open = false;
+        self.custom_color_dirty = false;
         self.hex_error = None;
     }
 
@@ -225,6 +226,7 @@ impl CustomizeDialogState {
 
     pub fn select_preset_color(&mut self, preset: Option<AppColorPreset>) {
         self.custom_color_open = false;
+        self.custom_color_dirty = false;
         self.hex_error = None;
         self.color = match preset {
             None => None,
@@ -243,14 +245,17 @@ impl CustomizeDialogState {
         self.hex_input = TextEdit::new(kylver_services::launcher::format_hex_rgb(rgb));
         self.hex_error = None;
         self.custom_color_open = true;
+        self.custom_color_dirty = false;
     }
 
     pub fn cancel_custom_color(&mut self) {
         self.custom_color_open = false;
+        self.custom_color_dirty = false;
         self.hex_error = None;
     }
 
     pub fn on_hex_changed(&mut self) {
+        self.custom_color_dirty = true;
         match parse_hex_rgb_bytes(&self.hex_input.text) {
             Some(rgb) => {
                 self.custom_rgb = rgb;
@@ -269,6 +274,7 @@ impl CustomizeDialogState {
             self.hex_input =
                 TextEdit::new(kylver_services::launcher::format_hex_rgb(self.custom_rgb));
             self.hex_error = None;
+            self.custom_color_dirty = true;
         }
     }
 
@@ -279,6 +285,7 @@ impl CustomizeDialogState {
         };
         self.color = Some(AppColorValue::Custom(hex));
         self.custom_color_open = false;
+        self.custom_color_dirty = false;
         self.hex_error = None;
         true
     }
@@ -304,6 +311,7 @@ impl CustomizeDialogState {
 
     pub fn toggle_emoji_picker(&mut self) {
         self.custom_color_open = false;
+        self.custom_color_dirty = false;
         self.emoji_picker_open = !self.emoji_picker_open;
     }
 
@@ -333,7 +341,7 @@ impl CustomizeDialogState {
                 return Err(err);
             }
         };
-        if self.custom_color_open && !self.apply_custom_color() {
+        if self.should_apply_custom_color() && !self.apply_custom_color() {
             return Err("Enter a valid #RRGGBB color");
         }
         Ok(AppOverride {
@@ -341,6 +349,10 @@ impl CustomizeDialogState {
             icon: self.icon.clone(),
             color: self.color.as_ref().map(AppColorValue::to_stored_string),
         })
+    }
+
+    const fn should_apply_custom_color(&self) -> bool {
+        self.custom_color_open && (self.custom_color_dirty || self.hex_error.is_some())
     }
 }
 
@@ -389,6 +401,7 @@ fn read_emojis_json() -> Option<String> {
 pub struct AppOverrideResultPayload {
     pub ok: bool,
     pub desktop_id: String,
+    pub generation: Option<u64>,
     pub error: Option<String>,
     pub overrides: Option<AppOverrideStore>,
 }
@@ -404,6 +417,7 @@ impl AppOverrideResultPayload {
             .as_str()
             .ok_or("app-override-result missing string `desktop_id`")?
             .to_owned();
+        let generation = value.get("generation").and_then(Value::as_u64);
         let error = value["error"].as_str().map(str::to_owned);
         let overrides = value.get("overrides").and_then(|raw_map| {
             serde_json::from_value::<BTreeMap<String, AppOverride>>(raw_map.clone())
@@ -413,6 +427,7 @@ impl AppOverrideResultPayload {
         Ok(Self {
             ok,
             desktop_id,
+            generation,
             error,
             overrides,
         })

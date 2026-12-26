@@ -7,9 +7,7 @@ use kylver_shell_core::ShellAction;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use super::selection::Pane;
-use super::{
-    HomeFocus, QUERY_FIELD_KEY, StartMenuState, ViewMode, pinned_tile_key, row_element_key,
-};
+use super::{HomeFocus, QUERY_FIELD_KEY, StartMenuState, ViewMode};
 
 mod dialog;
 
@@ -83,6 +81,7 @@ impl StartMenuState {
             hex_error: None,
             name_error: None,
             custom_color_open: false,
+            custom_color_dirty: false,
             custom_rgb: initial_rgb,
             emoji_picker_open: false,
             emoji_query: TextEdit::new(""),
@@ -117,7 +116,6 @@ impl StartMenuState {
                 was_search: true,
                 was_pinned_tile: false,
                 index: idx,
-                return_focus_key: row_element_key(idx),
             };
         }
         if matches!(self.mode, ViewMode::Home) {
@@ -131,7 +129,6 @@ impl StartMenuState {
                 was_search: false,
                 was_pinned_tile: true,
                 index: idx,
-                return_focus_key: pinned_tile_key(item_id),
             };
         }
         let idx = self
@@ -144,7 +141,6 @@ impl StartMenuState {
             was_search: false,
             was_pinned_tile: false,
             index: idx,
-            return_focus_key: row_element_key(idx),
         }
     }
 
@@ -159,6 +155,9 @@ impl StartMenuState {
         let Some(dialog) = self.customize.as_mut() else {
             return false;
         };
+        if matches!(dialog.save_state, CustomizeSaveState::Saving) {
+            return false;
+        }
         let override_value = match dialog.build_override() {
             Ok(val) => val,
             Err(_) => {
@@ -174,13 +173,18 @@ impl StartMenuState {
             }
         };
         let desktop_id = dialog.desktop_id.clone();
+        let generation = dialog.generation;
         dialog.save_state = CustomizeSaveState::Saving;
         let action = if override_value.is_empty() {
-            ShellAction::ClearAppOverride(desktop_id)
+            ShellAction::ClearAppOverride {
+                desktop_id,
+                generation,
+            }
         } else {
             ShellAction::SetAppOverride {
                 desktop_id,
                 override_value,
+                generation,
             }
         };
         self.queue_action(action);
@@ -201,10 +205,10 @@ impl StartMenuState {
             let saved = self.capture_selections();
             self.rebuild_and_restore(saved);
         }
-        let matches_dialog = self
-            .customize
-            .as_ref()
-            .is_some_and(|d| d.desktop_id == payload.desktop_id);
+        if self.is_stale_customize_reply(payload) {
+            return false;
+        }
+        let matches_dialog = self.matches_active_customize_dialog(payload);
         if !payload.ok {
             return self.handle_override_save_error(payload, matches_dialog);
         }
@@ -217,6 +221,18 @@ impl StartMenuState {
             self.restore_focus_after_customize(&origin, tx);
         }
         true
+    }
+
+    fn is_stale_customize_reply(&self, payload: &AppOverrideResultPayload) -> bool {
+        self.customize.as_ref().is_some_and(|d| {
+            d.desktop_id == payload.desktop_id && payload.generation != Some(d.generation)
+        })
+    }
+
+    fn matches_active_customize_dialog(&self, payload: &AppOverrideResultPayload) -> bool {
+        self.customize.as_ref().is_some_and(|d| {
+            d.desktop_id == payload.desktop_id && payload.generation == Some(d.generation)
+        })
     }
 
     fn handle_override_save_error(

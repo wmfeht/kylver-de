@@ -25,6 +25,13 @@ pub(super) struct LaunchAppRequest {
     pub(super) desktop_id: Option<String>,
 }
 
+pub(super) struct AppOverrideOutcome {
+    pub(super) op: &'static str,
+    pub(super) desktop_id: String,
+    pub(super) generation: u64,
+    pub(super) result: Result<bool, kylver_services::ServiceError>,
+}
+
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn handle_launcher_command(&mut self, action: &str, route: Option<&str>) {
         let id = self.launcher_panel_id.clone();
@@ -160,18 +167,20 @@ impl<T: HostTransport> HostRuntime<T> {
         self.send_launcher_command(LauncherCommand::Other("pin-result"), &[payload]);
     }
 
-    pub(super) fn report_app_override_result(
-        &mut self,
-        op: &str,
-        desktop_id: &str,
-        result: Result<bool, kylver_services::ServiceError>,
-    ) {
+    pub(super) fn report_app_override_result(&mut self, outcome: AppOverrideOutcome) {
+        let AppOverrideOutcome {
+            op,
+            desktop_id,
+            generation,
+            result,
+        } = outcome;
         let overrides = self.hub.snapshot().launcher.app_overrides.entries().clone();
         let payload = match result {
             Ok(changed) => serde_json::json!({
                 "ok": true,
                 "op": op,
                 "desktop_id": desktop_id,
+                "generation": generation,
                 "changed": changed,
                 "overrides": overrides,
             }),
@@ -179,7 +188,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 tracing::warn!(
                     target: super::LOG_TARGET,
                     op,
-                    desktop_id,
+                    desktop_id = %desktop_id,
                     error = %err,
                     "failed to save app override"
                 );
@@ -187,6 +196,7 @@ impl<T: HostTransport> HostRuntime<T> {
                     "ok": false,
                     "op": op,
                     "desktop_id": desktop_id,
+                    "generation": generation,
                     "error": err.to_string(),
                     "overrides": overrides,
                 })
