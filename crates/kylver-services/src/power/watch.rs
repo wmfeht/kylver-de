@@ -35,7 +35,6 @@ fn any_open<S>(upower: &Option<S>, display: &Option<S>, profiles: &Option<S>) ->
 }
 
 impl PowerService {
-    /// Starts the async system D-Bus UPower & PowerProfiles watchers on `rt`.
     pub fn start(
         &self,
         rt: &tokio::runtime::Handle,

@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-Window HDR Profiles searchable accordion matching `pages/extensions.rs`, supporting
-//! saved `[[window_rules]]`, live unsaved session overrides, installed-app picker, per-field
-//! `clear_fields` reset dots, profile creation, and editor handoff.
-
 use std::borrow::Cow;
 
 use kylver_kit::{IconName, KylverLook};

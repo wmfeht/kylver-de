@@ -1,17 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.capture
--- Native Kylver screen & video capture bar widget + quick-controls popup panel.
---
--- Features:
--- - Idle status bar camera icon opening the capture quick-actions & recent captures popup.
--- - Active recording pill with urgent red tint, live PipeWire microphone peak circle
---   (adapted from Omarchy/RuneShell's screen_recording indicator), monospace `REC MM:SS`
---   elapsed timer (1s timer active ONLY while recording), and 1-click Stop Recording.
--- - Popup panel with live status hero, quick actions (Open Capture Overlay, Full Screen
---   Screenshot, Start/Stop Recording, Audio/FPS toggles), and Recent Captures list.
-
 local EXT_ID = "kylver.capture"
 local REC_GLYPH = "󰻂"
 local CAMERA_GLYPH = "󰄀"

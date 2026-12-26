@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded output capture and reaping for session helper processes.
-
 use std::{
     io::Read,
     process::Child,
@@ -13,15 +11,10 @@ use tracing::debug;
 
 use super::CommandOutput;
 
-/// Maximum bytes captured from a single helper command's stdout or stderr stream (`64 KiB`).
 const MAX_COMMAND_OUTPUT_BYTES: u64 = 64 * 1024;
 
-/// Polling granularity while waiting on a bounded child process.
 const CHILD_POLL_STEP: Duration = Duration::from_millis(5);
 
-/// Maximum time spent draining `stderr` after the direct child process has already exited, so a
-/// daemonized grandchild (such as `gnome-keyring-daemon --start`) holding `stderr` open never
-/// hangs or burns the full command timeout budget.
 const POST_EXIT_STDERR_DRAIN_CAP: Duration = Duration::from_millis(100);
 
 fn drain_output(stream: impl Read + Send + 'static, name: &'static str) -> mpsc::Receiver<String> {

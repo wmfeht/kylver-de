@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Theme token and summary views.
-
 use std::fmt::Write as _;
 
 use kylver_tokens::SemanticTokens;

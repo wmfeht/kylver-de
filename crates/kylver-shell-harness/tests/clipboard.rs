@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Offline clipboard modal geometry, hit targets and keyboard navigation.
-
 use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness};
 use rune::{ElementInfo, Key};

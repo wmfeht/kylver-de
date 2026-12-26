@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Slider display and drag-phase action dispatch.
-
 use kylver_kit::panel_ui::{PanelSliderSpec, panel_slider_styled_with_phase};
 use kylver_luau::{ActionBinding, ActionRef, SliderTick, ViewNode};
 use rune::{El, Phase, Tx};
@@ -191,7 +189,6 @@ pub(super) fn format_slider_value(value: f64, unit: Option<&str>) -> String {
     }
 }
 
-/// Snaps `value` to `[min, max]` and optional `step` increment.
 #[must_use]
 pub fn snap_slider_value(value: f64, min: f64, max: f64, step: Option<f64>) -> f64 {
     let lo = finite_f64_or(min, 0.0);

@@ -29,9 +29,6 @@ fn has_invalid_segments(rel: &str) -> bool {
             .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
-/// Validates an absolute helper executable path override, rejecting empty/whitespace-only values,
-/// relative paths, NUL/control characters, empty segments (`//`), and `.` / `..` traversal
-/// segments.
 fn is_valid_helper_override(raw: &str) -> bool {
     if raw.trim().is_empty() || raw.chars().any(is_control) {
         return false;
@@ -40,16 +37,6 @@ fn is_valid_helper_override(raw: &str) -> bool {
         .is_some_and(|rel| !has_invalid_segments(rel))
 }
 
-/// Resolves the `polkit-agent-helper-1` binary path across Linux distributions.
-///
-/// Resolution order:
-/// 1. `KYLVER_POLKIT_HELPER` environment variable (validated non-empty absolute path without
-///    traversal or control characters).
-/// 2. `/usr/lib/polkit-1/polkit-agent-helper-1` (Arch, Debian/Ubuntu, openSUSE).
-/// 3. `/usr/libexec/polkit-agent-helper-1` (Fedora, RHEL, NixOS, Gentoo).
-/// 4. `/usr/lib/x86_64-linux-gnu/polkit-1/polkit-agent-helper-1` (Debian/Ubuntu multiarch x86_64).
-/// 5. `/usr/lib/aarch64-linux-gnu/polkit-1/polkit-agent-helper-1` (Debian/Ubuntu multiarch aarch64).
-/// 6. Fallback default [`DEFAULT_POLKIT_HELPER_PATH`].
 #[must_use]
 pub fn resolve_polkit_helper_path() -> PathBuf {
     let env_override = std::env::var(POLKIT_HELPER_ENV_VAR).ok();
@@ -60,8 +47,6 @@ pub fn resolve_polkit_helper_path() -> PathBuf {
     resolve_polkit_helper_path_with(env_override.as_deref(), &candidates)
 }
 
-/// Pure helper implementing [`resolve_polkit_helper_path`] with explicit environment override and
-/// candidate path list (enabling deterministic unit tests without mutating process environment).
 #[must_use]
 pub fn resolve_polkit_helper_path_with(
     env_override: Option<&str>,
@@ -117,12 +102,6 @@ fn validate_device_characters(device: &str) -> Result<(), ServiceError> {
     Ok(())
 }
 
-/// Validates a block device path for `udisksctl unlock`, rejecting empty values, flag-like
-/// leading dashes, non-`/dev/` paths, empty/`.`/`..` raw path segments, whitespace, NUL, or
-/// control characters.
-///
-/// # Errors
-/// Returns [`ServiceError::InvalidArgs`] if `device` fails validation.
 pub fn validate_block_device_path(device: &str) -> Result<&str, ServiceError> {
     if device.is_empty() {
         return Err(ServiceError::InvalidArgs(
@@ -148,10 +127,6 @@ pub fn validate_block_device_path(device: &str) -> Result<&str, ServiceError> {
     Ok(device)
 }
 
-/// Validates a PolicyKit1 authentication cookie (non-empty and free of newlines or NUL).
-///
-/// # Errors
-/// Returns [`ServiceError::InvalidArgs`] if `cookie` is invalid.
 pub fn validate_polkit_cookie(cookie: &str) -> Result<&str, ServiceError> {
     if cookie.is_empty() || cookie.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
         return Err(ServiceError::InvalidArgs(
@@ -161,11 +136,6 @@ pub fn validate_polkit_cookie(cookie: &str) -> Result<&str, ServiceError> {
     Ok(cookie)
 }
 
-/// Validates that `username` is a safe Unix username and belongs to the prompt's eligible
-/// `identities`.
-///
-/// # Errors
-/// Returns [`ServiceError::InvalidArgs`] if `username` is malformed or not authorized for the prompt.
 pub fn validate_polkit_username<'a>(
     username: &'a str,
     identities: &[PolkitIdentity],
@@ -183,14 +153,12 @@ pub fn validate_polkit_username<'a>(
     Ok(username)
 }
 
-/// Looks up a Unix username for `uid` by scanning `/etc/passwd` (100% safe Rust, no libc FFI).
 #[must_use]
 pub fn lookup_username_by_uid(uid: u32) -> Option<String> {
     let contents = fs::read_to_string("/etc/passwd").ok()?;
     parse_username_from_passwd(&contents, uid)
 }
 
-/// Parses an `/etc/passwd`-formatted string to resolve `uid` -> username.
 #[must_use]
 pub fn parse_username_from_passwd(passwd: &str, uid: u32) -> Option<String> {
     for line in passwd.lines() {
@@ -211,7 +179,6 @@ pub fn parse_username_from_passwd(passwd: &str, uid: u32) -> Option<String> {
     None
 }
 
-/// Resolves PolicyKit1 `identities` tuples (`a(sa{sv})`) into structured [`PolkitIdentity`] entries.
 #[must_use]
 pub fn parse_polkit_identities(
     raw: &[(String, HashMap<String, OwnedValue>)],

@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Thin hover-expanding scrollbars for Rune scroll viewports, styled from [`KylverLook`].
-//!
-//! Renders a sleek `4px` resting scrollbar that expands smoothly on pointer hover or thumb drag to
-//! `look.scrollbar_hover_width` (default `8px`), supports thumb dragging, track jumping, and wheel
-//! forwarding, and respects active theme colors, animations, and parametric corner roundness.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -17,24 +11,16 @@ use crate::look::KylverLook;
 mod drag;
 mod layout;
 
-/// How long an overlay scrollbar stays visible after scroll activity before fading out.
 pub const HOLD: Duration = Duration::from_secs(1);
 
-/// Fade in/out spring (`180ms` ease-out).
 const FADE: Spring = Spring::new(0.18, 0.0);
 
-/// Trough tint and hover-width expansion spring (`150ms`).
 const TINT: Spring = Spring::new(0.15, 0.0);
 
-/// Default resting scrollbar thickness in logical points.
 const DEFAULT_THICKNESS: f32 = 4.0;
-/// Default minimum thumb length in logical points.
 const DEFAULT_MIN_LENGTH: f32 = 32.0;
-/// Default base thumb/trough corner radius at `100%` roundness.
 const DEFAULT_BASE_RADIUS: f32 = 2.0;
-/// Default resting trough opacity multiplier.
 const DEFAULT_TROUGH_OPACITY: f32 = 0.25;
-/// Default hovered/dragged trough opacity multiplier.
 const DEFAULT_TROUGH_HOVER_OPACITY: f32 = 0.45;
 
 #[inline]
@@ -46,7 +32,6 @@ const fn finite_non_neg(value: f32) -> f32 {
     }
 }
 
-/// Computes the thumb's `(start, length)` along a track of length `track`.
 #[must_use]
 pub fn thumb(offset: f32, max: f32, shown: f32, track: f32, min: f32) -> (f32, f32) {
     let track = finite_non_neg(track);
@@ -75,8 +60,6 @@ pub fn thumb(offset: f32, max: f32, shown: f32, track: f32, min: f32) -> (f32, f
     (start, len)
 }
 
-/// Computes the scroll offset that places the thumb's start at `start` on the track, clamped to
-/// `0.0..=max`.
 #[must_use]
 pub fn offset_at(start: f32, max: f32, shown: f32, track: f32, min: f32) -> f32 {
     let max = finite_non_neg(max);
@@ -102,52 +85,30 @@ pub fn offset_at(start: f32, max: f32, shown: f32, track: f32, min: f32) -> f32 
     }
 }
 
-/// Visual tokens controlling a [`ScrollBar`]'s geometry, colors, and motion.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ScrollBarLook {
-    /// Along the viewport's bottom edge (horizontal); otherwise down its right edge (vertical).
     pub horizontal: bool,
-    /// The trough's resting thickness in logical pixels.
     pub thickness: f32,
-    /// Optional expanded trough thickness while hovered or dragged.
     pub hover_thickness: Option<f32>,
-    /// The thumb's resting thickness, centered inside the trough.
     pub thumb_width: f32,
-    /// Minimum thumb length along the scroll axis.
     pub min_length: f32,
-    /// Gap between the thumb track and the trough's start/end edges.
     pub ends: f32,
-    /// Gap between the scrollbar and the viewport edge it runs along (right or bottom).
     pub edge: f32,
-    /// Gap between the trough start and the viewport's top (or left) edge.
     pub start: f32,
-    /// Optional cross-axis margin band around the trough.
     pub margin: f32,
-    /// Thumb fill color.
     pub thumb: Color,
-    /// Trough fill color at rest.
     pub trough: Color,
-    /// Trough fill color while hovered or dragged.
     pub trough_hover: Color,
-    /// Optional opaque backdrop band behind the trough.
     pub base: Option<Color>,
-    /// Optional inner ring around the trough.
     pub ring: Option<Color>,
-    /// Width of [`Self::ring`] when set.
     pub ring_width: f32,
-    /// Corner radius of the thumb (scaled by roundness; `0.0` when square).
     pub thumb_radius: f32,
-    /// Corner radius of the trough (scaled by roundness; `0.0` when square).
     pub trough_radius: f32,
-    /// Whether opacity, tint, and hover width animate via springs.
     pub animations: bool,
 }
 
 impl ScrollBarLook {
-    /// Builds a [`ScrollBarLook`] from a [`KylverLook`], matching a `4px` resting scrollbar
-    /// expanding to `look.scrollbar_hover_width` with accent thumb and `std_border` trough at
-    /// `0.25` rest / `0.45` hover.
     #[must_use]
     pub fn from_look(look: &KylverLook) -> Self {
         let border = look.kit.c.std_border;
@@ -178,7 +139,6 @@ impl ScrollBarLook {
         }
     }
 
-    /// Applies edge and end insets (e.g. `edge = 2.0, ends = 4.0` inside rounded cards).
     #[must_use]
     pub const fn with_insets(mut self, edge: f32, ends: f32) -> Self {
         self.edge = edge;
@@ -186,45 +146,37 @@ impl ScrollBarLook {
         self
     }
 
-    /// Orients the scrollbar horizontally along the viewport's bottom edge.
     #[must_use]
     pub const fn horizontal(mut self) -> Self {
         self.horizontal = true;
         self
     }
 
-    /// Enables or disables spring transitions (useful for deterministic headless tests or
-    /// reduced-motion desktops).
     #[must_use]
     pub const fn with_animations(mut self, animations: bool) -> Self {
         self.animations = animations;
         self
     }
 
-    /// Axis index along which the bar runs (`0` = horizontal, `1` = vertical).
     const fn along(&self) -> usize {
         if self.horizontal { 0 } else { 1 }
     }
 
-    /// Usable thumb track length (`trough - 2 * ends`).
     fn track(&self, trough: f32) -> f32 {
         finite_non_neg(trough) - 2.0 * finite_non_neg(self.ends)
     }
 
-    /// Cross-axis band thickness (`thickness + 2 * margin`).
     #[must_use]
     pub fn band(&self) -> f32 {
         self.thickness + 2.0 * self.margin
     }
 
-    /// Expanded trough thickness when hover expansion is active and wider than rest.
     pub(crate) fn expanded_thickness(&self) -> f32 {
         self.hover_thickness
             .filter(|&w| w.is_finite() && w > self.thickness)
             .unwrap_or(self.thickness)
     }
 
-    /// Effective `(thickness, thumb_width)` for resting vs. hovered/dragged state.
     pub(crate) fn active_widths(&self, held: bool) -> (f32, f32) {
         if !held {
             return (self.thickness, self.thumb_width);
@@ -247,13 +199,10 @@ impl ScrollBarLook {
     }
 }
 
-/// Controls when a [`ScrollBar`] is visible when its viewport overflows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScrollBarMode {
-    /// Fades in during scroll or hover and fades back out after [`HOLD`].
     #[default]
     Overlay,
-    /// Shown whenever content overflows, hidden when content fits.
     Always,
 }
 
@@ -274,7 +223,6 @@ struct Inner {
     opacity: Live<f32>,
 }
 
-/// Stateful handle driving a thin, hover-expanding Rune scrollbar overlay.
 #[derive(Clone)]
 pub struct ScrollBar(Rc<Inner>);
 
@@ -285,7 +233,6 @@ impl Default for ScrollBar {
 }
 
 impl ScrollBar {
-    /// Creates an overlay scrollbar ([`ScrollBarMode::Overlay`]) that hides until scrolled.
     #[must_use]
     pub fn new() -> Self {
         Self(Rc::new(Inner {
@@ -306,7 +253,6 @@ impl ScrollBar {
         }))
     }
 
-    /// Creates a scrollbar in [`ScrollBarMode::Always`] (shown whenever content overflows).
     #[must_use]
     pub fn always() -> Self {
         let bar = Self::new();
@@ -314,64 +260,53 @@ impl ScrollBar {
         bar
     }
 
-    /// Sets when the scrollbar shows.
     pub fn set_mode(&self, mode: ScrollBarMode) {
         self.0.mode.set(mode);
         self.0.settle();
     }
 
-    /// Returns the active [`ScrollBarMode`].
     #[must_use]
     pub fn mode(&self) -> ScrollBarMode {
         self.0.mode.get()
     }
 
-    /// Updates scrollbar geometry from a viewport's [`ScrollPos`] callback.
     pub fn follow(&self, p: ScrollPos) {
         self.0.follow(p);
     }
 
-    /// Tracks `p` without pulsing an overlay bar visible (for programmatic scrolls).
     pub fn follow_quiet(&self, p: ScrollPos) {
         self.0.follow_quiet(p);
     }
 
-    /// Constrains cross-axis bar placement to an outer scroll viewport's visible slice.
     pub fn follow_across(&self, p: ScrollPos) {
         self.0.outer.set(Some(p));
         self.0.layout();
     }
 
-    /// Resets hover and drag state (e.g. when a panel hides or resets).
     pub fn release(&self) {
         self.0.release();
     }
 
-    /// Returns a handler suitable for `El::on_scroll_offset` that calls [`Self::follow`].
     pub fn watch(&self) -> impl Fn(ScrollPos) + 'static {
         let bar = self.clone();
         move |p| bar.follow(p)
     }
 
-    /// Returns `true` when the viewport overflows and the scrollbar can display.
     #[must_use]
     pub fn overflows(&self) -> bool {
         self.0.shows()
     }
 
-    /// Returns `true` while the user is actively dragging this scrollbar's thumb.
     #[must_use]
     pub fn is_dragging(&self) -> bool {
         self.0.dragging.get()
     }
 
-    /// Returns the latest observed [`ScrollPos`].
     #[must_use]
     pub fn pos(&self) -> ScrollPos {
         self.0.pos.get()
     }
 
-    /// Wraps `listing` so pointer movement over the scroll area reveals an overlay scrollbar.
     #[must_use]
     pub fn area(&self, listing: El) -> El {
         let bar = self.clone();
@@ -387,7 +322,6 @@ impl ScrollBar {
             .child(listing)
     }
 
-    /// Builds the interactive scrollbar [`El`] bound to scroll viewport `target`.
     #[must_use]
     pub fn build<S: 'static>(&self, key: &str, target: &str, look: ScrollBarLook) -> El {
         let inner = &self.0;
@@ -459,8 +393,6 @@ impl std::fmt::Debug for ScrollBar {
     }
 }
 
-/// Pins a scrollbar [`El`] at `(x, y)` in a zero-sized anchor so it overlays without affecting
-/// sibling flex layout.
 #[must_use]
 pub fn anchor(x: f32, y: f32, bar: El) -> El {
     col()
@@ -470,7 +402,6 @@ pub fn anchor(x: f32, y: f32, bar: El) -> El {
         .child(bar)
 }
 
-/// Wraps a full-size `viewport` together with one or more overlay scrollbar elements.
 #[must_use]
 pub fn overlay(viewport: El, bars: impl IntoIterator<Item = El>) -> El {
     let mut out = col()
@@ -486,8 +417,6 @@ pub fn overlay(viewport: El, bars: impl IntoIterator<Item = El>) -> El {
     out
 }
 
-/// Wraps a scrollable `viewport` with a paired [`ScrollBar`] that forwards wheel events to
-/// `scroll_key`.
 #[must_use]
 pub fn bounded_scroll_with_bar<S: 'static>(
     viewport: El,

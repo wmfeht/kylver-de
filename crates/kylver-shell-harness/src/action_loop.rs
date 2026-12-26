@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! In-process [`ShellAction`] reducer and overlay state coordinator for the headless harness.
-//!
-//! Replaces the Wayland compositor + `ShellHost` event loop when running bar and widget surfaces
-//! headlessly inside a single Rune `App<ComponentHost>`.
-
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
@@ -30,43 +25,28 @@ struct ModalServices<'a> {
 
 const MAX_RECORDED_ACTIONS: usize = 256;
 
-/// Layout geometry passed to [`HarnessActionLoop::open_extension_panel`].
 #[derive(Clone, Copy, Debug)]
 pub struct PanelOpenGeometry {
-    /// Logical monitor size `(width, height)` in points.
     pub output_size: (f32, f32),
-    /// Active status bar edge.
     pub bar_edge: BarEdge,
-    /// Status bar chrome thickness before any floating margin.
     pub bar_thickness: f32,
-    /// Whether the bar is in floating mode.
     pub floating: bool,
 }
 
-/// Mutable overlay visibility and recorded-action log owned by the harness reducer.
 #[derive(Debug)]
 pub struct HarnessActionLoop {
     rx: mpsc::Receiver<ShellAction>,
-    /// Bounded FIFO of serialized [`ShellAction`]s dispatched during this session.
     pub dispatched_actions: VecDeque<Value>,
-    /// Whether the built-in Start Menu overlay is currently visible.
     pub launcher_visible: bool,
-    /// Whether the anchored Luau popup panel surface is visible.
     pub panel_visible: bool,
-    /// Whether the standalone Luau modal surface is visible.
     pub modal_visible: bool,
-    /// Whether the notification toast overlay is enabled for rendering.
     pub toasts_visible: bool,
-    /// Whether the active-recording border HUD overlay is enabled for rendering.
     pub capture_hud_visible: bool,
-    /// Currently active tooltip `(owner, text)`, if any.
     pub active_tooltip: Option<(String, String)>,
-    /// Mutable local copy of the compositor snapshot updated by workspace/layout/window actions.
     compositor_state: Option<CompositorSnapshot>,
 }
 
 impl HarnessActionLoop {
-    /// Creates a new [`HarnessActionLoop`] draining from `rx`.
     #[must_use]
     pub const fn new(
         rx: mpsc::Receiver<ShellAction>,
@@ -85,13 +65,10 @@ impl HarnessActionLoop {
         }
     }
 
-    /// Replaces the local mock compositor snapshot (used when switching fixtures/scenes).
     pub fn set_compositor_state(&mut self, snapshot: CompositorSnapshot) {
         self.compositor_state = Some(snapshot);
     }
 
-    /// Drains all queued [`ShellAction`]s, applying local state transitions and returning `true`
-    /// when any action mutated state or requested a redraw.
     pub fn drain(
         &mut self,
         hub: &ServiceHub,
@@ -114,7 +91,6 @@ impl HarnessActionLoop {
         changed
     }
 
-    /// Opens a popup with explicit geometry and the default floating margins.
     pub fn open_extension_panel(
         &mut self,
         ext_id: &str,
@@ -135,7 +111,6 @@ impl HarnessActionLoop {
         self.open_panel_spec(spec, popups);
     }
 
-    /// Opens an anchored popup using the same resolved spec as the shell.
     pub(super) fn open_panel_spec(
         &mut self,
         spec: PopupCardSpec,
@@ -149,7 +124,6 @@ impl HarnessActionLoop {
         self.panel_visible = true;
     }
 
-    /// Opens a standalone Luau modal extension by ID or command alias.
     pub fn open_extension_modal(
         &mut self,
         modal_id_or_alias: &str,
@@ -208,7 +182,6 @@ impl HarnessActionLoop {
         true
     }
 
-    /// Returns a JSON array copy of all recorded [`ShellAction`]s.
     #[must_use]
     pub fn recorded_actions_json(&self) -> Vec<Value> {
         self.dispatched_actions.iter().cloned().collect()

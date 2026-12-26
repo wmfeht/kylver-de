@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Script for inspecting, previewing, changing, and reverting the Kitty sync target.
-
 use kylver_protocol::ipc::{
     ControlRequest, ControlResponse, SyncCommand, SyncFileDiff, SyncPreviewReport, SyncRunReport,
     SyncStatusSnapshot, SyncTargetMode, SyncTargetPreview, SyncTargetRunOutcome, SyncTargetState,

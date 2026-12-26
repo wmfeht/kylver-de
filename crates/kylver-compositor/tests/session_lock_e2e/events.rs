@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Wayland bindings and event observations, local to each client connection.
-
 use kylver_protocol::wayland::client::{
     kylver_rune_surface_manager_v1::KylverRuneSurfaceManagerV1,
     kylver_rune_surface_v1::{self, KylverRuneSurfaceV1},

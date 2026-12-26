@@ -2,9 +2,7 @@
 
 use super::*;
 
-// ============================================================================
 // Suite 6: `MemfdPanelHost` Idle Renderer Pool & `DrmCtmController` Encoding
-// ============================================================================
 
 pub(super) fn bench_suite_6_pool_and_ctm(rows: &mut Vec<BenchRow>) {
     let ctx = VulkanHostContext::new().expect("init VulkanHostContext for Suite 6");

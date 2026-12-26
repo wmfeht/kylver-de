@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Click-through active-recording border HUD (`panel_id = "capture-hud"`).
-//!
-//! Mounted on `SurfaceLayer::Overlay` with `PanelRole::Hud` (strictly click-through in
-//! `kylver-compositor` pointer hit-testing) and automatically shown/hidden by `ShellHost`
-//! whenever `ShellSnapshot::capture.status.recording` flips.
-//!
-//! Renders crisp danger-red corner L-brackets framing the actively recorded screen region (or
-//! full output perimeter) with `.instant_changes()` so recording incurs zero UI animation load.
-
 use kylver_kit::look::KylverLook;
 use kylver_services::ServiceSlice;
 use kylver_shell_core::{
@@ -16,28 +7,21 @@ use kylver_shell_core::{
 };
 use rune::{Cx, El, el};
 
-/// Reactive slices subscribed to by [`CaptureHudSurface`].
 pub const CAPTURE_HUD_SLICES: [ServiceSlice; 2] = [ServiceSlice::Capture, ServiceSlice::Theme];
 
-/// Length of each corner L-bracket arm in logical pixels.
 const BRACKET_LEN: f32 = 22.0;
-/// Thickness of each corner L-bracket stroke in logical pixels.
 const BRACKET_THICKNESS: f32 = 3.0;
-/// Gap separating the HUD border outside the recorded region so the border never touches pixels.
 const BRACKET_OUTSET: f32 = 3.0;
 
-/// Click-through recording border HUD surface (`panel_id = "capture-hud"`).
 #[derive(Debug, Default)]
 pub struct CaptureHudSurface;
 
 impl CaptureHudSurface {
-    /// Creates a new [`CaptureHudSurface`].
     #[must_use]
     pub const fn new() -> Self {
         Self
     }
 
-    /// Returns the canonical panel identifier (`"capture-hud"`).
     #[must_use]
     pub const fn panel_id() -> &'static str {
         CAPTURE_HUD_SURFACE_ID

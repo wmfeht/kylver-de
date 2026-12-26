@@ -66,7 +66,6 @@ impl Default for ImageCopyCaptureManager {
 }
 
 impl ImageCopyCaptureManager {
-    /// Creates an empty [`ImageCopyCaptureManager`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -82,35 +81,26 @@ impl ImageCopyCaptureManager {
         }
     }
 
-    /// Returns the count of currently active (non-stopped, non-destroyed)
-    /// `ext_image_copy_capture_session_v1` sessions.
     #[must_use]
     pub fn active_session_count(&self) -> usize {
         self.sessions.values().filter(|s| s.is_active()).count()
     }
 
-    /// Returns the count of currently active (non-stopped)
-    /// `ext_image_copy_capture_cursor_session_v1` sessions.
     #[must_use]
     pub fn active_cursor_session_count(&self) -> usize {
         self.cursor_sessions.values().filter(|c| !c.stopped).count()
     }
 
-    /// Returns `true` if at least one `ext_image_copy_capture_session_v1` session is active.
     #[must_use]
     pub fn has_active_sessions(&self) -> bool {
         self.sessions.values().any(ImageCopySession::is_active)
     }
 
-    /// Returns `true` if any active content `ext_image_copy_capture_session_v1` session targets
-    /// `window_id`.
     #[must_use]
     pub fn is_window_captured(&self, window_id: WindowId) -> bool {
         self.is_window_actively_captured(window_id)
     }
 
-    /// Returns `true` if at least one active (non-stopped, non-destroyed) content capture session
-    /// targets a toplevel window (`CaptureSourceTarget::Toplevel`).
     #[must_use]
     pub fn has_active_toplevel_captures(&self) -> bool {
         self.sessions.values().any(|session| {
@@ -120,11 +110,6 @@ impl ImageCopyCaptureManager {
         })
     }
 
-    /// Returns `true` if `window_id` is currently targeted by at least one active (non-stopped,
-    /// non-destroyed) content `ext_image_copy_capture_session_v1` session.
-    ///
-    /// Pointer-cursor-only sessions (`SessionKind::Cursor`) are excluded because they do not
-    /// capture the toplevel's surface frames.
     #[must_use]
     pub fn is_window_actively_captured(&self, window_id: WindowId) -> bool {
         self.sessions.values().any(|session| {
@@ -134,14 +119,11 @@ impl ImageCopyCaptureManager {
         })
     }
 
-    /// Returns `true` if any live or detached-with-in-flight-frame session is tracking damage.
     #[must_use]
     pub fn has_damage_tracking_sessions(&self) -> bool {
         self.sessions.values().any(ImageCopySession::tracks_damage)
     }
 
-    /// Returns `true` if any `ext_image_copy_capture_frame_v1` is currently parked/pending
-    /// fulfillment (even if its parent session resource was already destroyed).
     #[must_use]
     pub fn has_in_flight_frames(&self) -> bool {
         !self.pending_async_shm.is_empty()
@@ -164,8 +146,6 @@ impl ImageCopyCaptureManager {
         }
     }
 
-    /// Returns `true` if any pending `ext_image_copy_capture_frame_v1` is ready to be fulfilled
-    /// right now (either its target is dirty or it is the first frame on its session).
     #[must_use]
     pub fn has_due_frames(&self) -> bool {
         self.frames.values().any(|frame| {
@@ -178,8 +158,6 @@ impl ImageCopyCaptureManager {
         })
     }
 
-    /// Marks all damage-tracking non-cursor sessions dirty so parked frames capture on the next
-    /// render pass.
     pub fn mark_all_content_dirty(&mut self) {
         self.mark_content_matching(|_| true);
     }
@@ -191,21 +169,17 @@ impl ImageCopyCaptureManager {
             }
         }
     }
-    /// Marks all damage-tracking sessions targeting `output_name` dirty.
     pub fn mark_output_dirty(&mut self, output_name: &str) {
         self.mark_content_matching(
             |target| matches!(target,CaptureSourceTarget::Output(name) if name == output_name),
         );
     }
-    /// Marks all damage-tracking content sessions targeting `CaptureSourceTarget::Output(_)` dirty.
     pub fn mark_all_outputs_dirty(&mut self) {
         self.mark_content_matching(|target| matches!(target, CaptureSourceTarget::Output(_)));
     }
-    /// Marks all damage-tracking sessions targeting `CaptureSourceTarget::Toplevel(window_id)` dirty.
     pub fn mark_window_dirty(&mut self, window_id: WindowId) {
         self.mark_content_matching(|target| *target == CaptureSourceTarget::Toplevel(window_id));
     }
-    /// Marks all damage-tracking cursor sessions (and content sessions with `paint_cursors`) dirty.
     pub fn mark_cursor_dirty(&mut self, cursor_image_changed: bool) {
         for session in self.sessions.values_mut() {
             if !session.tracks_damage() {
@@ -231,25 +205,16 @@ impl ImageCopyCaptureManager {
         }
     }
 
-    /// Stops every active capture session and cursor session targeting `output_name` (invoked
-    /// when an output disconnects or is disabled), emitting `session.stopped()` and failing any
-    /// pending frames with [`FailureReason::Stopped`].
     pub fn handle_output_removed(&mut self, output_name: &str) {
         self.stop_sessions_matching(
             |target| matches!(target, CaptureSourceTarget::Output(name) if name == output_name),
         );
     }
 
-    /// Stops every active capture session and cursor session targeting `window_id` (invoked when
-    /// a Wayland toplevel or X11 window closes), emitting `session.stopped()` and failing any
-    /// pending frames with [`FailureReason::Stopped`].
     pub fn handle_window_removed(&mut self, window_id: WindowId) {
         self.stop_sessions_matching(|target| *target == CaptureSourceTarget::Toplevel(window_id));
     }
 
-    /// Immediately aborts all pending capture frames and emits `leave` on entered cursor sessions
-    /// when the session locks so zero pre-lock or lock-screen pixels or pointer positions ever
-    /// leak.
     pub fn abort_all_for_session_lock(&mut self) {
         for frame in self.frames.values_mut() {
             frame.fail_pending(FailureReason::Unknown);
@@ -360,25 +325,16 @@ impl ImageCopyCaptureManager {
 }
 
 impl KylverState {
-    /// Component 06 portal contract helper: returns `true` when at least one
-    /// `ext_image_copy_capture_session_v1` capture session is active.
-    ///
-    /// Used by KMS Direct Scanout coordination (`OverlayBlockerKind::CaptureInProgress`) and
-    /// `kylver-shell` screen-sharing status indicators.
     #[must_use]
     pub fn has_active_image_copy_captures(&self) -> bool {
         self.image_capture.has_active_sessions()
     }
 
-    /// Component 06 portal contract helper: returns the number of currently active
-    /// `ext_image_copy_capture_session_v1` sessions.
     #[must_use]
     pub fn image_copy_session_count(&self) -> usize {
         self.image_capture.active_session_count()
     }
 
-    /// Returns `true` when at least one parked `ext_image_copy_capture_frame_v1` is ready for
-    /// fulfillment on the next render pass.
     #[must_use]
     pub fn has_due_image_copy_captures(&self) -> bool {
         self.image_capture.has_due_frames()
@@ -436,8 +392,6 @@ impl KylverState {
         })
     }
 
-    /// Returns `true` when a parked `ext_image_copy_capture_frame_v1` targeting `output_id` is
-    /// ready for fulfillment right now.
     #[must_use]
     pub fn has_due_image_copy_captures_for_output(&self, output_id: OutputId) -> bool {
         let Some(output_name) = self

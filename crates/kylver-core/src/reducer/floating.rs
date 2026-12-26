@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! Floating geometry clamping, cross-output rect reconciliation, and explicit floating rect
-//! actions.
-
 use crate::geometry::{Rect, WindowId};
 use crate::output::{OutputId, WorkspaceKey};
 use crate::state::{CompositorState, MIN_FLOATING_VISIBLE_X, MIN_FLOATING_VISIBLE_Y, WindowState};
 
 use super::ctx::ReduceCtx;
 
-/// Options controlling how a window's floating rectangles are reconciled against a usable rect.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FloatingReconcileOpts {
     pub(crate) is_floating_ws: bool,
@@ -26,8 +22,6 @@ fn finite_or_clamp(val: f32, bounds: (f32, f32), fallback: f32) -> f32 {
     }
 }
 
-/// Clamps `rect` so it fits completely inside `usable`, shrinking oversized dimensions to
-/// `usable` when the window no longer fits (e.g. after an output shrinks or changes scale).
 pub(crate) fn clamp_floating_rect_to_usable(rect: Rect, usable: Rect) -> Rect {
     let uw = usable.width.max(1.0);
     let uh = usable.height.max(1.0);
@@ -40,8 +34,6 @@ pub(crate) fn clamp_floating_rect_to_usable(rect: Rect, usable: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-/// Ensures at least a grabbable portion of `rect` (including its top edge) stays within `usable`
-/// without snapping windows that are only partially near the left, right, or bottom edge.
 pub(crate) fn ensure_floating_rect_visible(rect: Rect, usable: Rect) -> Rect {
     let uw = usable.width.max(1.0);
     let uh = usable.height.max(1.0);

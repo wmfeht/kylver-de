@@ -45,7 +45,6 @@ fn memfd_panel_host_end_to_end_renders_text_skips_unchanged_and_grows_atlas_past
     assert_eq!(host.panel_id_by_key("e2e-panel"), Some(panel_id));
     host.attach_ring(panel_id, reader).expect("attach ring");
 
-    // --- Frame 1: initial text + banner rect (atlas height <= 256) ---
     let glass_1 = PanelGlassSpec {
         blur_px: 14,
         opacity_u8: 230,
@@ -66,7 +65,6 @@ fn memfd_panel_host_end_to_end_renders_text_skips_unchanged_and_grows_atlas_past
         panel::initial_label_pixels(&host, panel_id, glass_1, (width, height));
     panel::check_duplicate(&mut host, panel_id, &commit_1);
 
-    // --- Frame 2: fill shelves below row 256 so ALPHA's rows (< 30) are untouched next ---
     panel::advance_phase(&mut rt, 1);
     let commit_2 = write_runtime_frame_to_ring(&mut rt, &writer, (1, 2), glass_1);
     assert!(
@@ -79,7 +77,6 @@ fn memfd_panel_host_end_to_end_renders_text_skips_unchanged_and_grows_atlas_past
             .expect("ingest frame 2")
     );
 
-    // --- Frame 3: grow glyph atlas past 256 rows (256 -> 512+) ---
     // Mutate state so Rune rasterizes many new large glyphs strictly past ALPHA's rows while
     // keeping the original "ALPHA KYLVER 12:34" glyphs from rows < 30 live. Notice
     // `commit_3.atlas_dirty_y_start >= commit_1.atlas_dirty_y_end`, so the memfd commit does

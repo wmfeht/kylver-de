@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Service paths, disk stores and IPC shared across live settings domains.
-
 use kylver_kit::ShellFonts;
 use kylver_luau::{
     KeybindOverrides, ManifestSource, classify_sync_dir_source, default_keybinds_path,
@@ -46,9 +44,6 @@ pub(super) mod shell;
 pub(super) mod sync;
 pub(super) mod themes;
 
-/// Production [`super::KylverSettingsHost`] wired to `~/.config/kylver/` atomic TOML stores,
-/// `kylver_services::editor::open_in_editor`, `kylver_services::SyncService`, and `kylver`
-/// compositor + `kylver-shell` IPC.
 pub struct LiveSettingsHost {
     theme_store: ThemeStore,
     service_paths: ServicePaths,
@@ -70,8 +65,6 @@ pub struct LiveSettingsHost {
 }
 
 impl LiveSettingsHost {
-    /// Creates a new [`LiveSettingsHost`] using default XDG paths ([`ServicePaths::live`]) and
-    /// compositor control socket.
     #[must_use]
     pub fn new(shell_fonts: Option<&'static ShellFonts>) -> Self {
         let service_paths = ServicePaths::live();
@@ -115,8 +108,6 @@ impl LiveSettingsHost {
         }
     }
 
-    /// Creates a [`LiveSettingsHost`] pinned to explicit [`ServicePaths`] and `socket_path`
-    /// (ideal for isolated `TempDir` integration tests).
     #[must_use]
     pub fn with_service_paths(
         service_paths: ServicePaths,
@@ -289,9 +280,6 @@ impl LiveSettingsHost {
         Self::find_bundled_subdir_with(&env, env_override.as_deref(), sub, name)
     }
 
-    /// Resolves a bundled plugin/asset subdirectory `<sub_root>/<name>` across `env_override`,
-    /// [`kylver_data_dirs`] (highest data priority first: `$XDG_DATA_HOME`, prefix share,
-    /// `$XDG_DATA_DIRS`), and development checkout fallbacks (`<cwd>/<sub>`, `<exe_dir>/../../<sub>`).
     #[must_use]
     pub fn find_bundled_subdir_with(
         env: &XdgEnv,

@@ -1,54 +1,35 @@
 // SPDX-License-Identifier: MIT
 
-//! CSD/SSD negotiation policy, semantic SSD metrics, frame insets, and per-window decoration
-//! specifications.
-
 use kylver_core::{DecorationStyle, Rect, WindowId, WindowPose};
 use kylver_tokens::SemanticTokens;
 
 use crate::hit_test::SsdHitZone;
 
-/// Default crisp border thickness in logical pixels for unfocused windows.
 pub const DEFAULT_UNFOCUSED_BORDER_PX: f32 = 1.0;
 
-/// Default crisp border thickness in logical pixels for focused, grabbed, or drop-target windows.
 pub const DEFAULT_FOCUSED_BORDER_PX: f32 = 2.0;
 
-/// Default invisible outer resize grab thickness in logical pixels for floating windows.
 pub const DEFAULT_RESIZE_HANDLE_PX: f32 = 6.0;
 
-/// Compositor policy governing negotiation between Client-Side Decorations (CSD) and
-/// Server-Side Decorations (SSD).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SsdNegotiationMode {
-    /// Prefer server-side decorations: keep compositor layout chrome (`TilingBorder`, `TabStrip`),
-    /// and downgrade `FloatingTitlebar` to `TilingBorder` when a client explicitly requests CSD so
-    /// windows never display double titlebars.
     #[default]
     PreferSsd,
-    /// Unconditionally enforce the compositor's requested [`DecorationStyle`] even when the client
-    /// prefers CSD (fullscreen windows still resolve to [`DecorationStyle::None`]).
     ForceSsd,
-    /// Honor client CSD preference completely by returning [`DecorationStyle::None`] whenever the
-    /// client prefers CSD.
     AllowCsd,
 }
 
-/// Configurable CSD/SSD negotiation policy wrapper around [`SsdNegotiationMode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct SsdNegotiationPolicy {
-    /// Active negotiation mode.
     pub mode: SsdNegotiationMode,
 }
 
 impl SsdNegotiationPolicy {
-    /// Creates a new negotiation policy with the given [`SsdNegotiationMode`].
     #[must_use]
     pub const fn new(mode: SsdNegotiationMode) -> Self {
         Self { mode }
     }
 
-    /// Resolves the effective [`DecorationStyle`] for a window using [`negotiate_decoration_style`].
     #[must_use]
     pub const fn negotiate(
         self,
@@ -65,11 +46,6 @@ impl SsdNegotiationPolicy {
     }
 }
 
-/// Resolves the effective [`DecorationStyle`] from the compositor negotiation policy, the layout's
-/// requested decoration style, the client's CSD preference, and fullscreen state.
-///
-/// Fullscreen windows always resolve to [`DecorationStyle::None`] so unobstructed fullscreen
-/// clients remain eligible for Direct Scanout and display zero chrome.
 #[must_use]
 pub const fn negotiate_decoration_style(
     policy: SsdNegotiationMode,
@@ -97,21 +73,15 @@ pub const fn negotiate_decoration_style(
     }
 }
 
-/// Frame insets (in logical pixels) reserved by server-side decorations around client content.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SsdInsets {
-    /// Top inset in logical pixels (border + optional titlebar or tab strip).
     pub top: f32,
-    /// Right border inset in logical pixels.
     pub right: f32,
-    /// Bottom border inset in logical pixels.
     pub bottom: f32,
-    /// Left border inset in logical pixels.
     pub left: f32,
 }
 
 impl SsdInsets {
-    /// Zero insets on all four sides (used for [`DecorationStyle::None`]).
     pub const ZERO: Self = Self {
         top: 0.0,
         right: 0.0,
@@ -119,7 +89,6 @@ impl SsdInsets {
         left: 0.0,
     };
 
-    /// Creates symmetric insets of `px` logical pixels on all four sides.
     #[must_use]
     pub fn uniform(px: f32) -> Self {
         let clamped = sanitize_non_neg(px);
@@ -131,19 +100,16 @@ impl SsdInsets {
         }
     }
 
-    /// Returns `true` when all four insets are zero.
     #[must_use]
     pub fn is_zero(&self) -> bool {
         self.top == 0.0 && self.right == 0.0 && self.bottom == 0.0 && self.left == 0.0
     }
 
-    /// Total horizontal chrome thickness (`left + right`).
     #[must_use]
     pub fn horizontal(&self) -> f32 {
         self.left + self.right
     }
 
-    /// Total vertical chrome thickness (`top + bottom`).
     #[must_use]
     pub fn vertical(&self) -> f32 {
         self.top + self.bottom
@@ -158,7 +124,6 @@ impl SsdInsets {
         }
     }
 
-    /// Computes the inner client content rectangle inside `outer`, clamping dimensions to `>= 0.0`.
     #[must_use]
     pub fn content_rect(&self, outer: Rect) -> Rect {
         let inset = self.sanitized();
@@ -171,8 +136,6 @@ impl SsdInsets {
         )
     }
 
-    /// Expands a client `content` rectangle outward by these insets to produce the outer decorated
-    /// frame rectangle.
     #[must_use]
     pub fn outer_rect(&self, content: Rect) -> Rect {
         let inset = self.sanitized();
@@ -186,104 +149,64 @@ impl SsdInsets {
     }
 }
 
-/// Visual interaction state of a decorated window driving border width and semantic color accents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SsdWindowState {
-    /// Unfocused idle window (`1px` subtle border).
     #[default]
     Normal,
-    /// Keyboard-focused active window (`2px` accent border).
     Focused,
-    /// Actively moved or resized window (`2px` warning/grab accent border).
     Grabbed,
-    /// Hovered tiled drop-target slot during an interactive move (`2px` success highlight border).
     DropTarget,
 }
 
 impl SsdWindowState {
-    /// Returns `true` for elevated interaction states (`Focused`, `Grabbed`, `DropTarget`).
     #[must_use]
     pub const fn is_active(self) -> bool {
         !matches!(self, Self::Normal)
     }
 }
 
-/// Metadata describing a single tab entry inside a [`DecorationStyle::TabStrip`] container header.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SsdTabItem {
-    /// Managed window identifier represented by this tab.
     pub window_id: WindowId,
-    /// Display title rendered inside the tab pill.
     pub title: String,
-    /// Application identifier used to resolve a semantic Lucide icon.
     pub app_id: String,
-    /// Whether this tab is currently visible/selected in the tabbed container.
     pub active: bool,
-    /// Whether this tab's window currently owns keyboard focus.
     pub focused: bool,
 }
 
-/// Complete per-window decoration input passed to hit-testing and the CPU-only Rune SSD builder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SsdWindowSpec {
-    /// Unique managed window identifier.
     pub window_id: WindowId,
-    /// Window title text (falls back to `app_id` or `"Window"` when blank).
     pub title: String,
-    /// Desktop/Wayland application ID for semantic icon lookup.
     pub app_id: String,
-    /// Effective decoration style (post-negotiation).
     pub style: DecorationStyle,
-    /// Active focus / grab / drop-target state.
     pub state: SsdWindowState,
-    /// Whether the window is currently floating rather than tiled.
     pub is_floating: bool,
-    /// Whether the window is currently maximized.
     pub is_maximized: bool,
-    /// Live visual [`WindowPose`] (outer frame rect, scale, anchor, rotation, z-index, opacity).
     pub pose: WindowPose,
-    /// Ordered tabs when [`Self::style`] is [`DecorationStyle::TabStrip`].
     pub tabs: Vec<SsdTabItem>,
-    /// Currently hovered SSD hit-zone (if pointer is over this window's chrome).
     pub hovered_zone: Option<SsdHitZone>,
 }
 
-/// Resolved SSD chrome geometry metrics derived deterministically from [`SemanticTokens`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SsdMetrics {
-    /// Floating titlebar strip height in logical pixels (excluding outer border).
     pub titlebar_height: f32,
-    /// Tabbed container strip height in logical pixels (excluding outer border).
     pub tab_strip_height: f32,
-    /// Unfocused border thickness in logical pixels (`1.0`).
     pub border_width_unfocused: f32,
-    /// Focused / grabbed / drop-target border thickness in logical pixels (`2.0`).
     pub border_width_focused: f32,
-    /// Ergonomic outer edge resize grab band for floating windows in logical pixels.
     pub resize_handle_thickness: f32,
-    /// Square icon button side length in floating titlebars.
     pub button_size: f32,
-    /// Horizontal spacing between adjacent titlebar buttons.
     pub button_gap: f32,
-    /// Horizontal inner padding on titlebars and tab strips.
     pub header_padding_x: f32,
-    /// Horizontal gap between adjacent tab pills.
     pub tab_gap: f32,
-    /// Square close icon button side length inside each tab pill.
     pub tab_close_size: f32,
-    /// Scaled outer frame corner radius (`tokens.scaled_radius(outer_base)`).
     pub outer_radius: f32,
-    /// Concentric inner content radius when unfocused (`max(0, outer_radius - border_unfocused)`).
     pub inner_radius_unfocused: f32,
-    /// Concentric inner content radius when focused/active (`max(0, outer_radius - border_focused)`).
     pub inner_radius_focused: f32,
-    /// Scaled corner radius for titlebar buttons and tab pills.
     pub button_radius: f32,
 }
 
 impl SsdMetrics {
-    /// Computes [`SsdMetrics`] from [`SemanticTokens`], honoring parametric `0–200%` roundness
-    /// and concentric inner corner radius math.
     #[must_use]
     pub fn from_tokens(tokens: &SemanticTokens) -> Self {
         let space = tokens.space.normalized();
@@ -331,7 +254,6 @@ impl SsdMetrics {
         }
     }
 
-    /// Returns the border thickness in logical pixels for `state`.
     #[must_use]
     pub const fn border_width(&self, state: SsdWindowState) -> f32 {
         match state {
@@ -342,7 +264,6 @@ impl SsdMetrics {
         }
     }
 
-    /// Returns the concentric inner content corner radius for `(style, state)`.
     #[must_use]
     pub const fn content_radius(&self, style: DecorationStyle, state: SsdWindowState) -> f32 {
         match style {
@@ -358,7 +279,6 @@ impl SsdMetrics {
         }
     }
 
-    /// Computes [`SsdInsets`] for `(style, state)`.
     #[must_use]
     pub fn insets(&self, style: DecorationStyle, state: SsdWindowState) -> SsdInsets {
         let bw = self.border_width(state);
@@ -381,7 +301,6 @@ impl SsdMetrics {
     }
 }
 
-/// Convenience helper computing [`SsdInsets`] directly from `(style, state, tokens)`.
 #[must_use]
 pub fn compute_ssd_insets(
     style: DecorationStyle,

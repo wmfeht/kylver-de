@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Thin binary entrypoint for the GPU-free out-of-process `kylver-shell` daemon.
-//!
-//! Connects to `kylver` over `WAYLAND_SOCKET` (trusted pre-authenticated descriptor) or
-//! `WAYLAND_DISPLAY`, runs CPU-only Rune layouts (`FontSmoothing::Off`), and commits 128-byte
-//! draw instances plus incremental `R8` glyph atlas rows over double-buffered `memfd` rings
-//! without opening any GPU, Vulkan, or EGL device.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -42,7 +35,6 @@ use tracing_subscriber::EnvFilter;
 
 mod search_providers_watch;
 
-/// Command-line flags for the `kylver-shell` out-of-process desktop shell daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "kylver-shell",
@@ -50,22 +42,15 @@ mod search_providers_watch;
     about = "Kylver out-of-process GPU-free desktop shell daemon"
 )]
 struct Cli {
-    /// Run as the standalone GPU-free native Wayland `ext-session-lock-v1` + PAM screen locker
-    /// without mounting desktop bars, launcher, or Luau extensions.
     #[arg(long, default_value_t = false)]
     locker: bool,
 
-    /// Explicit Linux-PAM service name override used in `--locker` mode (defaults to
-    /// `[lock].pam_service` from `shell.toml`, then `kylver-lock`, then `login`).
     #[arg(long, value_name = "SERVICE")]
     pam_service: Option<String>,
 
-    /// Inset the status bar and reserve its thickness plus the outer margin.
     #[arg(long, default_value_t = false)]
     floating: bool,
 
-    /// Run completely offline without reading host XDG config/app directories or spawning
-    /// filesystem/D-Bus watchers (ideal for isolated or headless test runs).
     #[arg(long, default_value_t = false)]
     no_watchers: bool,
 
@@ -78,20 +63,16 @@ struct Cli {
     )]
     offline_primary_bar: bool,
 
-    /// Explicit JSON file describing per-connector display cutouts / notches.
     #[arg(long, value_name = "PATH")]
     cutouts: Option<PathBuf>,
 
-    /// Explicit directory containing bundled Luau shell extensions (overrides discovery).
     #[arg(long, value_name = "PATH")]
     extensions_dir: Option<PathBuf>,
 
-    /// Disable Luau shell extensions completely and render only built-in Rust chrome.
     #[arg(long, default_value_t = false)]
     no_extensions: bool,
 }
 
-/// Overlay only the CLI flag so changes to the user's shell.toml remain visible to watchers.
 fn apply_floating_override(paths: &mut ServicePaths) -> Result<NamedTempFile> {
     let mut guard = NamedTempFile::new().context("create floating bar override")?;
     guard.write_all(b"[bar]\nfloating = true\n")?;
@@ -100,7 +81,6 @@ fn apply_floating_override(paths: &mut ServicePaths) -> Result<NamedTempFile> {
     Ok(guard)
 }
 
-/// Keeps shell host, service hub, temp config, and Luau extension lifecycle guards alive together.
 struct ShellRuntimeBundle {
     host: ShellHost,
     _temp_cfg_guard: Option<NamedTempFile>,

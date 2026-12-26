@@ -1,42 +1,28 @@
 // SPDX-License-Identifier: MIT
 
-//! Colorimetric matrices, Bradford Night Light adaptation, ST 2084 PQ, BT.2390-10 EETF, and SDR
-//! EOTF/OETF helpers shared across compositor CPU encoders and GPU uniform preparation.
-
 use kylver_tokens::hdr::{SdrEotfMode, SdrGamutMapping};
 
-/// Row-major 3×3 floating-point matrix.
 pub type Mat3 = [[f32; 3]; 3];
 
-/// CIE 1931 xy chromaticity coordinates for a primary color or white point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChromaticityXy {
-    /// CIE `x` coordinate.
     pub x: f32,
-    /// CIE `y` coordinate.
     pub y: f32,
 }
 
-/// RGB primary and reference white CIE 1931 xy chromaticities defining a color space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorPrimaries {
-    /// Red primary chromaticity.
     pub red: ChromaticityXy,
-    /// Green primary chromaticity.
     pub green: ChromaticityXy,
-    /// Blue primary chromaticity.
     pub blue: ChromaticityXy,
-    /// Reference white point chromaticity.
     pub white: ChromaticityXy,
 }
 
-/// Standard D65 white point (`x = 0.3127, y = 0.3290`).
 pub const D65_WHITE: ChromaticityXy = ChromaticityXy {
     x: 0.3127,
     y: 0.3290,
 };
 
-/// ITU-R BT.709 / sRGB primaries with D65 white point.
 pub const REC709_PRIMARIES: ColorPrimaries = ColorPrimaries {
     red: ChromaticityXy {
         x: 0.6400,
@@ -53,7 +39,6 @@ pub const REC709_PRIMARIES: ColorPrimaries = ColorPrimaries {
     white: D65_WHITE,
 };
 
-/// Display-P3 primaries with D65 white point.
 pub const DISPLAY_P3_PRIMARIES: ColorPrimaries = ColorPrimaries {
     red: ChromaticityXy {
         x: 0.6800,
@@ -70,7 +55,6 @@ pub const DISPLAY_P3_PRIMARIES: ColorPrimaries = ColorPrimaries {
     white: D65_WHITE,
 };
 
-/// ITU-R BT.2020 primaries with D65 white point.
 pub const BT2020_PRIMARIES: ColorPrimaries = ColorPrimaries {
     red: ChromaticityXy {
         x: 0.7080,
@@ -87,7 +71,6 @@ pub const BT2020_PRIMARIES: ColorPrimaries = ColorPrimaries {
     white: D65_WHITE,
 };
 
-/// SMPTE ST 2084 peak reference luminance in cd/m².
 pub const PQ_MAX_NITS: f32 = 10_000.0;
 
 const PQ_M1: f64 = 2610.0 / 16384.0;
@@ -148,13 +131,11 @@ const BRADFORD_INV: Mat3 = [
     [-0.0085287, 0.0400428, 0.9684867],
 ];
 
-/// Returns the 3×3 identity matrix.
 #[must_use]
 pub const fn identity_mat3() -> Mat3 {
     [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 }
 
-/// Multiplies two row-major 3×3 matrices (`a * b`).
 #[must_use]
 pub fn mul_mat3(a: Mat3, b: Mat3) -> Mat3 {
     let mut out = [[0.0_f32; 3]; 3];
@@ -166,7 +147,6 @@ pub fn mul_mat3(a: Mat3, b: Mat3) -> Mat3 {
     out
 }
 
-/// Multiplies a row-major 3×3 matrix by a column vector `v`.
 #[must_use]
 pub fn mul_mat3_vec3(m: Mat3, v: [f32; 3]) -> [f32; 3] {
     [
@@ -176,7 +156,6 @@ pub fn mul_mat3_vec3(m: Mat3, v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// Inverts a row-major 3×3 matrix, returning `None` if singular.
 #[must_use]
 pub fn invert_mat3(m: Mat3) -> Option<Mat3> {
     let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
@@ -206,14 +185,12 @@ pub fn invert_mat3(m: Mat3) -> Option<Mat3> {
     ])
 }
 
-/// Converts CIE 1931 xy chromaticity coordinates to XYZ tristimulus with `Y = 1.0`.
 #[must_use]
 pub fn xy_to_xyz(xy: ChromaticityXy) -> [f32; 3] {
     let y = xy.y.max(1e-6);
     [xy.x / y, 1.0, (1.0 - xy.x - xy.y) / y]
 }
 
-/// Derives the row-major linear RGB -> CIE XYZ matrix from [`ColorPrimaries`].
 #[must_use]
 pub fn primaries_to_xyz_matrix(primaries: ColorPrimaries) -> Mat3 {
     let r = xy_to_xyz(primaries.red);
@@ -232,7 +209,6 @@ pub fn primaries_to_xyz_matrix(primaries: ColorPrimaries) -> Mat3 {
     ]
 }
 
-/// Computes the Bradford chromatic adaptation matrix in XYZ space from `src_white` to `dst_white`.
 #[must_use]
 pub fn bradford_adapt_xyz_matrix(src_white: [f32; 3], dst_white: [f32; 3]) -> Mat3 {
     let src_cone = mul_mat3_vec3(BRADFORD_FWD, src_white);
@@ -250,8 +226,6 @@ pub fn bradford_adapt_xyz_matrix(src_white: [f32; 3], dst_white: [f32; 3]) -> Ma
     mul_mat3(BRADFORD_INV, mul_mat3(diag, BRADFORD_FWD))
 }
 
-/// Computes the linear RGB -> linear BT.2020 matrix for arbitrary source primaries (with Bradford
-/// chromatic adaptation when the source white point differs from D65).
 #[must_use]
 pub fn primaries_to_bt2020_matrix(src: ColorPrimaries) -> Mat3 {
     let src_to_xyz = primaries_to_xyz_matrix(src);
@@ -269,7 +243,6 @@ pub fn primaries_to_bt2020_matrix(src: ColorPrimaries) -> Mat3 {
     }
 }
 
-/// Returns the linear BT.2020 -> linear Rec.709 matrix.
 #[must_use]
 pub fn bt2020_to_rec709_matrix() -> Mat3 {
     let bt2020_to_xyz = primaries_to_xyz_matrix(BT2020_PRIMARIES);
@@ -279,20 +252,16 @@ pub fn bt2020_to_rec709_matrix() -> Mat3 {
     })
 }
 
-/// Returns the linear Rec.709 -> linear BT.2020 matrix.
 #[must_use]
 pub fn rec709_to_bt2020_matrix() -> Mat3 {
     primaries_to_bt2020_matrix(REC709_PRIMARIES)
 }
 
-/// Returns the linear Display-P3 -> linear BT.2020 matrix.
 #[must_use]
 pub fn display_p3_to_bt2020_matrix() -> Mat3 {
     primaries_to_bt2020_matrix(DISPLAY_P3_PRIMARIES)
 }
 
-/// Computes the pre-composed SDR source primaries -> linear BT.2020 matrix including optional
-/// [`SdrGamutMapping`] saturation expansion.
 #[must_use]
 pub fn sdr_gamut_to_bt2020_matrix(
     src: ColorPrimaries,
@@ -313,9 +282,6 @@ pub fn sdr_gamut_to_bt2020_matrix(
     lerp_mat3(accurate, target, t)
 }
 
-/// Approximates the CIE 1931 xy chromaticity of a correlated color temperature (`1700..=6500 K`)
-/// using the Kang/Kim Planckian locus approximation below 4000 K and the CIE D-illuminant locus at
-/// or above 4000 K.
 #[must_use]
 pub fn kelvin_to_xy(kelvin: u32) -> ChromaticityXy {
     let t = f64::from(kelvin.clamp(1700, 6500));
@@ -343,8 +309,6 @@ pub fn kelvin_to_xy(kelvin: u32) -> ChromaticityXy {
     }
 }
 
-/// Computes the white-normalized (`max row sum <= 1.0`) Bradford D65 -> `kelvin` Night Light matrix
-/// in linear BT.2020 space. Returns exact identity at `kelvin >= 6500`.
 #[must_use]
 pub fn night_light_bt2020_matrix(kelvin: u32) -> Mat3 {
     if kelvin >= 6500 {
@@ -371,8 +335,6 @@ pub fn night_light_bt2020_matrix(kelvin: u32) -> Mat3 {
     matrix
 }
 
-/// SMPTE ST 2084 PQ Inverse EOTF (linear normalized `L / 10000.0` -> PQ) without upper clamp so
-/// BT.2390-10 handles super-10,000-nit values cleanly. Negative or NaN inputs map to `0.0`.
 #[must_use]
 pub fn linear_to_pq_unclamped(l_norm: f32) -> f32 {
     if !l_norm.is_finite() || l_norm <= 0.0 {
@@ -384,13 +346,11 @@ pub fn linear_to_pq_unclamped(l_norm: f32) -> f32 {
     (num / den).powf(PQ_M2) as f32
 }
 
-/// SMPTE ST 2084 PQ Inverse EOTF clamped strictly into `[0.0, 1.0]`.
 #[must_use]
 pub fn linear_to_pq(l_norm: f32) -> f32 {
     linear_to_pq_unclamped(l_norm.clamp(0.0, 1.0)).clamp(0.0, 1.0)
 }
 
-/// SMPTE ST 2084 PQ EOTF (PQ code in `[0.0, 1.0]` -> linear normalized `L / 10000.0`).
 #[must_use]
 pub fn pq_to_linear(pq: f32) -> f32 {
     if !pq.is_finite() || pq <= 0.0 {
@@ -402,9 +362,6 @@ pub fn pq_to_linear(pq: f32) -> f32 {
     (num / den).powf(1.0 / PQ_M1) as f32
 }
 
-/// True-black-anchored ITU-R BT.2390-10 EETF with `m0`-clamped C¹ monotone Hermite spline.
-///
-/// Bypasses cleanly whenever `source_max_nits <= target_peak_nits`.
 #[must_use]
 pub fn bt2390_eetf_nits(l_nits: f32, source_max_nits: f32, target_peak_nits: f32) -> f32 {
     bt2390_eetf_nits_with_black(
@@ -575,7 +532,6 @@ pub fn hlg_ootf_nits_rgb(e_prime_rgb: [f32; 3], display: HlgDisplayRange) -> [f3
     linear.map(|c| c * scale)
 }
 
-/// Decodes a single electrical SDR value into linear light using [`SdrEotfMode`].
 #[must_use]
 pub fn decode_sdr_eotf_scalar(value: f32, mode: SdrEotfMode) -> f32 {
     if !value.is_finite() {
@@ -610,8 +566,6 @@ pub fn decode_sdr_eotf_scalar(value: f32, mode: SdrEotfMode) -> f32 {
     }
 }
 
-/// Encodes a single linear light value into an electrical SDR code using the inverse of
-/// [`SdrEotfMode`].
 #[must_use]
 pub fn encode_sdr_oetf_scalar(value: f32, mode: SdrEotfMode) -> f32 {
     if !value.is_finite() {
@@ -646,7 +600,6 @@ pub fn encode_sdr_oetf_scalar(value: f32, mode: SdrEotfMode) -> f32 {
     }
 }
 
-/// Decodes an RGB triplet using [`decode_sdr_eotf_scalar`].
 #[must_use]
 pub fn decode_sdr_eotf_rgb(rgb: [f32; 3], mode: SdrEotfMode) -> [f32; 3] {
     [
@@ -656,7 +609,6 @@ pub fn decode_sdr_eotf_rgb(rgb: [f32; 3], mode: SdrEotfMode) -> [f32; 3] {
     ]
 }
 
-/// Encodes an RGB triplet using [`encode_sdr_oetf_scalar`].
 #[must_use]
 pub fn encode_sdr_oetf_rgb(rgb: [f32; 3], mode: SdrEotfMode) -> [f32; 3] {
     [

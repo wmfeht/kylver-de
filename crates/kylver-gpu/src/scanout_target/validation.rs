@@ -22,17 +22,6 @@ pub(super) fn validate_dimensions(width: u32, height: u32, max_dim: u32) -> Resu
     Ok(())
 }
 
-/// Validates a requested `(modifier, plane_count, is_disjoint)` tuple against driver-reported
-/// `VkDrmFormatModifierPropertiesEXT` entries for a scanout render target format.
-///
-/// Requires `VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT`, exact `drmFormatModifierPlaneCount` match,
-/// and `VK_FORMAT_FEATURE_DISJOINT_BIT` when `is_disjoint` is `true`. Reports optional
-/// `SAMPLED_IMAGE | SAMPLED_IMAGE_FILTER_LINEAR` and `TRANSFER_SRC` capabilities in
-/// [`ScanoutModifierCaps`].
-///
-/// # Errors
-/// Returns [`GpuError::ScanoutTarget`] if the modifier is unsupported, lacks
-/// `COLOR_ATTACHMENT`, mismatches `plane_count`, or lacks `DISJOINT` for disjoint planes.
 pub fn validate_scanout_modifier_props(
     modifier: u64,
     plane_count: usize,
@@ -76,10 +65,6 @@ pub fn validate_scanout_modifier_props(
     })
 }
 
-/// Validates a [`ScanoutDmabufDesc`] purely on the CPU before touching Vulkan.
-///
-/// Red/blue-swapped 10-bit formats (`XR30`/`AR30`) are accepted only when `allow_swap_rb` is
-/// `true` (for HDR encode passes that perform the channel swap explicitly in shader code).
 pub(super) fn validate_scanout_desc(
     desc: &ScanoutDmabufDesc<'_>,
     max_texture_dimension_2d: u32,

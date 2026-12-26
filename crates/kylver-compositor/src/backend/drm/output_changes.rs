@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Live DRM monitor reconfiguration dispatch (`PendingOutputChange` planning, ordering, mode
-//! switches, CRTC enable/disable, and mirror/registry reconciliation).
-
 use kylver_core::{OutputId, Size};
 use kylver_gpu::{PanelId, TearingPolicy};
 use tracing::{debug, info, warn};
@@ -21,7 +18,6 @@ use super::{
 };
 use crate::{dpms::OutputPowerState, monitors::PendingOutputChange};
 
-/// Pure snapshot of a managed output slot inspected by [`plan_drm_output_change_dispatch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DrmOutputDispatchSlot {
     pub(super) output_id: OutputId,
@@ -33,19 +29,15 @@ pub(super) struct DrmOutputDispatchSlot {
     pub(super) mirror_of: Option<OutputId>,
 }
 
-/// Pure transition plan produced by [`plan_drm_output_change_dispatch`] for a single
-/// [`PendingOutputChange`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DrmOutputChangeDispatchPlan {
-    /// Target connector name is no longer registered.
     UnknownOutput,
-    /// Target is currently in `overflow_connectors` (CRTC-starved) and requested enable; trigger
-    /// CRTC reconciliation to claim any freed CRTC.
-    PromoteOverflow { output_id: OutputId },
-    /// Target is currently in `overflow_connectors` and remains disabled (no hardware action).
-    KeepOverflowDisabled { output_id: OutputId },
-    /// Target owns a [`DrmOutputSlot`] and transitions to the planned state without disturbing
-    /// sibling outputs.
+    PromoteOverflow {
+        output_id: OutputId,
+    },
+    KeepOverflowDisabled {
+        output_id: OutputId,
+    },
     UpdateSlot {
         output_id: OutputId,
         disable_crtc: bool,
@@ -57,8 +49,6 @@ pub(super) enum DrmOutputChangeDispatchPlan {
     },
 }
 
-/// Resolves a [`PendingOutputChange`] against the current output set into a deterministic
-/// [`DrmOutputChangeDispatchPlan`] targeting strictly the matching [`OutputId`].
 pub(super) fn plan_drm_output_change_dispatch(
     slots: &[DrmOutputDispatchSlot],
     change: &PendingOutputChange,
@@ -99,11 +89,6 @@ pub(super) fn plan_drm_output_change_dispatch(
     }
 }
 
-/// Orders a batch of queued [`PendingOutputChange`] requests so CRTC disables (`!enabled`)
-/// execute before CRTC enables (`enabled`) while preserving relative order within each group.
-///
-/// Prevents transient CRTC exhaustion when an atomic layout update simultaneously disables a
-/// higher-`OutputId` active head and enables a lower-`OutputId` CRTC-starved overflow head.
 pub(super) fn order_pending_output_changes(changes: &mut [PendingOutputChange]) {
     changes.sort_by_key(|change| change.enabled);
 }
@@ -611,11 +596,6 @@ fn apply_slot_metadata_update(
     slot.last_direct_scanout_format = None;
 }
 
-/// Resets per-slot swapchains/caches after a modeset or HDR polarity change.
-///
-/// When `preserve_in_flight_vblank` is `true` (live active-slot transitions where `DrmEvent::VBlank`
-/// may still be in flight), keeps `current_frame`, `pending_frame`, and `vblank_pending` intact so
-/// the unified modeset frame waits cleanly for `!slot.vblank_pending`.
 pub(super) fn reset_slot_buffers_after_modeset(
     slot: &mut DrmOutputSlot,
     new_phys_size: Size,

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Revalidate each output before copying to a client SHM or DMA-BUF destination.
-
 use super::super::{
     ScreencopyFrameSpec, output_render_target_spec, screencopy_dmabuf_flags_supported,
 };

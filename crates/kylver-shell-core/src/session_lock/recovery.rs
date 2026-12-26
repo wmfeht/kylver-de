@@ -1,28 +1,19 @@
 // SPDX-License-Identifier: MIT
 
-//! Rune frame acknowledgement deadlines and bounded fallback stages.
-
 use super::surface::RuneTarget;
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RuneRecoveryTrigger {
-    /// `kylver_rune_surface_v1.frame_done` did not arrive within `frame_ack_timeout`.
     FrameAckTimeout,
-    /// `CpuPanelRuntime::step_frame` failed synchronously inside `render_and_commit_surface`.
     StepError,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RuneRecoveryAction {
-    /// Disable wallpaper and rebuild a compact v1 gradient-only Rune ring.
     RetryGradientOnlyRune,
-    /// Destroy `kylver_rune_surface_v1` and switch the lock surface to `wl_shm` CPU fallback.
     FallbackToWlShm,
-    /// No `wl_shm` is available after an async `FrameAckTimeout`; clear in-flight gate and retry once.
     ResyncRuneOnce,
-    /// Already in gradient-only Rune mode with no `wl_shm` during a synchronous `StepError`;
-    /// clear in-flight state and stop without recursing into `render_and_commit_surface`.
     AbortWithoutRecursing,
 }
 
@@ -139,17 +130,6 @@ impl WaylandLockState {
         }
     }
 
-    /// Recovers a lock surface whose `kylver_rune_surface_v1` ring/commit failed or timed out
-    /// waiting for `frame_done`, preventing a permanent black-screen deadlock while strictly
-    /// bounding synchronous re-entry:
-    /// 1. First, if a wallpaper was active on the Rune surface, disable wallpaper and rebuild a
-    ///    minimal v1 `CpuPanelRuntime` (no image region) so a compact gradient-only ring attaches.
-    /// 2. Otherwise, if `wl_shm` is available, seamlessly switch the surface to `wl_shm` fallback
-    ///    (destroying `rune_surface`) and commit a CPU-rasterized lock frame immediately.
-    /// 3. If `wl_shm` is unavailable: on asynchronous [`RuneRecoveryTrigger::FrameAckTimeout`],
-    ///    unblock the in-flight gate and retry once; on synchronous
-    ///    [`RuneRecoveryTrigger::StepError`], log and return without recursing into
-    ///    `render_and_commit_surface` so persistent step errors cannot overflow the stack.
     pub(super) fn recover_stalled_rune_surface(
         &mut self,
         output_id: u32,

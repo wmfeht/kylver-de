@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Capture panels, live display probes and asynchronous screenshot completion.
-
 use std::{
     path::Path,
     thread,

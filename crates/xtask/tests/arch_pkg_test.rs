@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Hermetic integration tests for Arch Linux packaging (`packaging/arch/*` and `xtask pkg-arch`).
-//!
-//! Every test runs inside an isolated [`tempfile::TempDir`] without modifying host paths.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -141,8 +137,6 @@ fn write_executable(path: &Path, content: &str) {
         .expect("set executable mode");
 }
 
-/// Builds a valid synthetic Arch `.pkg.tar.gz` archive containing the real staged FHS tree,
-/// `.PKGINFO`, and optional `.INSTALL` so `verify::run_verify_arch_pkg` exercises real verification.
 fn build_synthetic_arch_pkg(dest_archive: &Path, pkgver: &str, pkgrel: u32, include_install: bool) {
     let temp = tempfile::tempdir().expect("tempdir for synthetic pkg");
     let source_bin_dir = temp.path().join("release-bins");

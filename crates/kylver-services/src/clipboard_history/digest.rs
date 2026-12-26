@@ -84,7 +84,6 @@ fn message_schedule(chunk: &[u8; 64]) -> [u32; 64] {
     w
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 returning lowercase 64-character hex.
 #[must_use]
 pub fn sha256_hex(input: &[u8]) -> String {
     let mut h: [u32; 8] = [

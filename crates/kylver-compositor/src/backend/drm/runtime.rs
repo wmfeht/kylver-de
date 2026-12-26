@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Core DRM backend runtime structs (`DrmRuntime`, `DrmOutputSlot`), frame ownership,
-//! readiness/maintenance trackers, late-latch calloop timer, and per-slot timing helpers.
-
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
@@ -82,7 +79,6 @@ use crate::{
     xwayland::ManagedWindow,
 };
 
-/// Cached DRM framebuffer exported from a promoted shell overlay panel's DMA-BUF.
 pub(super) struct CachedOverlayFb {
     pub(super) target_generation: u64,
     pub(super) fb: Arc<GbmFramebuffer>,
@@ -90,7 +86,6 @@ pub(super) struct CachedOverlayFb {
     pub(super) height: u32,
 }
 
-/// Active frame buffer ownership held while queued for or scanning out on the DRM CRTC.
 pub(super) enum PresentedBuffer {
     CompositedGbm {
         _slot: Slot<GbmBuffer>,
@@ -106,9 +101,6 @@ pub(super) enum PresentedBuffer {
     },
 }
 
-/// Active or pending DRM CRTC frame bundling framebuffer lifetime ownership, optional atomic
-/// `FB_DAMAGE_CLIPS` property blob ownership (destroyed automatically on [`Drop`]), and drained
-/// `wp_presentation_feedback` callbacks.
 pub(super) struct PresentedFrame {
     pub(super) contents: crate::presentation::FrameContents,
     pub(super) receipts: super::receipts::FrameReceipts,
@@ -154,9 +146,6 @@ impl PresentedFrame {
     }
 }
 
-/// Tracks the one-shot post-flip idle `wl_surface.frame` callback token for asynchronous tearing
-/// Direct Scanout flips so the first post-flip idle callback dispatches immediately without
-/// allowing repeated empty-damage loops to busy-spin at 100% CPU.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DrmAsyncFlipIdleCbState {
     post_flip_idle_cb_ready: bool,
@@ -184,11 +173,8 @@ impl DrmAsyncFlipIdleCbState {
     }
 }
 
-/// Maximum consecutive non-`EBUSY` KMS error escalations allowed per output slot before automatic
-/// `ALLOW_MODESET` retries stop until a successful VBlank, session resume, or DPMS wake.
 pub(super) const MAX_KMS_ERROR_ESCALATIONS: u32 = 3;
 
-/// Per-slot bounded retry and backoff tracker for non-`EBUSY` KMS commit/page-flip escalations.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KmsErrorEscalationState {
     attempts: u32,
@@ -218,8 +204,6 @@ impl KmsErrorEscalationState {
         self.attempts
     }
 
-    /// Records a non-`EBUSY` KMS error and returns the exponential backoff delay when another
-    /// `ALLOW_MODESET` retry should be armed, or `None` once the retry budget is exhausted.
     pub(super) fn record_failure(
         &mut self,
         base_backoff: Duration,
@@ -238,7 +222,6 @@ impl KmsErrorEscalationState {
         Some(base_backoff.saturating_mul(1_u32 << shift))
     }
 
-    /// Clears escalation counters and pending HDR recovery state.
     pub(super) fn reset(&mut self) {
         self.attempts = 0;
         self.hdr_recovery_pending = false;
@@ -246,7 +229,6 @@ impl KmsErrorEscalationState {
     }
 }
 
-/// Mutable slot retry flags updated by [`escalate_modeset_flags_after_kms_error`].
 pub(super) struct KmsModesetEscalationTarget<'a> {
     pub(super) hdr_enabled: bool,
     pub(super) first_frame: &'a mut bool,
@@ -255,12 +237,6 @@ pub(super) struct KmsModesetEscalationTarget<'a> {
     pub(super) busy_retry_at: &'a mut Option<Instant>,
 }
 
-/// Applies bounded KMS error-escalation policy to a slot's modeset/retry flags.
-///
-/// Returns `true` when an `ALLOW_MODESET` retry was armed with backoff, or `false` when skipped
-/// (inactive session / `DeviceInactive` / `EACCES`) or when the retry budget is exhausted
-/// (clearing `first_frame`, `hdr_needs_modeset_commit`, `needs_redraw`, and `busy_retry_at` so
-/// persistent KMS errors stop spinning at 10 Hz).
 pub(super) fn escalate_modeset_flags_after_kms_error(
     escalation: &mut KmsErrorEscalationState,
     target: KmsModesetEscalationTarget<'_>,
@@ -288,9 +264,6 @@ pub(super) fn escalate_modeset_flags_after_kms_error(
     }
 }
 
-/// Per-output DRM/KMS runtime state owning its dedicated CRTC, `DrmSurface`, swapchains,
-/// hardware cursor, VRR/CTM/gamma/content-type controllers, backdrop blur cache, damage tracker,
-/// and VBlank pacing state.
 pub(super) struct DrmOutputSlot {
     pub(super) output_id: OutputId,
     pub(super) name: String,
@@ -338,9 +311,6 @@ pub(super) struct DrmOutputSlot {
     pub(super) dpms_off: bool,
     pub(super) locked_frame_pending: bool,
     pub(super) locked_frame_presented: bool,
-    /// Whether the currently queued KMS commit rendered a locked (blank or lock-surface) frame
-    /// while `core.is_locked()`, promoted on `DrmEvent::VBlank` to
-    /// `KylverState::mark_output_locked_frame_presented`.
     pub(super) session_lock_frame_pending: bool,
     pub(super) needs_redraw: bool,
     pub(super) first_frame: bool,
@@ -356,22 +326,13 @@ pub(super) struct DrmOutputSlot {
     pub(super) hw_ctm_failure_logged: bool,
     pub(super) last_client_frame_cb: Instant,
     pub(super) pending_overlay_frame_dones: Vec<(PanelId, u32, u32)>,
-    /// Most recently probed EDID HDR static capabilities for change detection during refreshes.
     pub(super) edid_hdr_caps: EdidHdrCapabilities,
-    /// Connector HDR property controller (`Colorspace`, optional `"max bpc"`, `HDR_OUTPUT_METADATA`).
     pub(super) hdr: DrmHdrController,
-    /// Whether this output slot is currently running in binary 10-bit PQ HDR mode.
     pub(super) hdr_enabled: bool,
-    /// Lazily allocated linear optical BT.2020 `Rgba16Float` scene target owned on the slot so
-    /// captures can borrow `&slot.hdr_scene_target` alongside `&mut rt.scene`.
     pub(super) hdr_scene_target: Option<PooledRenderTarget>,
-    /// True when the next frame must execute the unified `PAGE_FLIP_EVENT | ALLOW_MODESET` commit.
     pub(super) hdr_needs_modeset_commit: bool,
-    /// Target SDR mode awaiting post-commit `use_mode` convergence after an `HDR -> SDR` swap.
     pub(super) sync_sdr_pending_mode: Option<Mode>,
-    /// Target HDR mode awaiting pre-commit SDR reset + `use_mode` sync at `!slot.vblank_pending`.
     pub(super) deferred_hdr_mode_sync: Option<Mode>,
-    /// Bounded retry/backoff tracker for non-`EBUSY` KMS error escalations.
     pub(super) kms_error_escalation: KmsErrorEscalationState,
 }
 
@@ -398,29 +359,22 @@ impl DrmOutputSlot {
         )
     }
 
-    /// Returns `true` when this output slot is both logically enabled and powered on (not sleeping
-    /// in DPMS off).
     pub(super) const fn is_active(&self) -> bool {
         self.enabled && !self.dpms_off
     }
 
-    /// Returns `true` when this slot uses legacy (non-atomic) KMS or has been detached.
     pub(super) fn surface_is_legacy(&self) -> bool {
         self.drm_surface.as_ref().is_none_or(DrmSurface::is_legacy)
     }
 
-    /// Returns `true` when the backing [`DrmSurface`] reports active scanout state.
     pub(super) fn surface_is_active(&self) -> bool {
         self.drm_surface.as_ref().is_some_and(DrmSurface::is_active)
     }
 
-    /// Returns the primary plane handle of the backing [`DrmSurface`], if attached.
     pub(super) fn surface_plane(&self) -> Option<plane::Handle> {
         self.drm_surface.as_ref().map(DrmSurface::plane)
     }
 
-    /// Returns `true` when a unified modeset commit is queued or (on SDR) Smithay reports a pending
-    /// commit. Bypasses Smithay 0.7's stale `commit_pending()` bug across steady-state HDR frames.
     pub(super) fn has_pending_modeset_commit(&self) -> bool {
         self.hdr_needs_modeset_commit
             || (!self.hdr_enabled
@@ -430,22 +384,17 @@ impl DrmOutputSlot {
                     .is_some_and(DrmSurface::commit_pending))
     }
 
-    /// Clears per-frame asynchronous tearing state and disarms any pending post-flip idle callback
-    /// token.
     pub(super) fn clear_async_flip_state(&mut self) {
         self.last_frame_async_flip = false;
         self.async_flip_idle_cb.reset();
     }
 
-    /// Returns `true` when this DRM surface and primary plane can submit asynchronous tearing
-    /// page flips.
     pub(super) fn async_flip_capable(&self, caps: DrmAsyncFlipCaps) -> bool {
         let is_legacy = self.surface_is_legacy();
         caps.supports_for_surface(is_legacy)
             && (is_legacy || self.primary_async_props.fb_id.is_some())
     }
 
-    /// Computes post-invariant effective HDR display calibration for this slot.
     pub(super) fn effective_hdr_calibration(
         &self,
         state: &KylverState,
@@ -463,9 +412,6 @@ impl DrmOutputSlot {
             .effective_calibration(&self.name, serial.as_deref(), edid_cal)
     }
 
-    /// Returns `true` when output-level HDR shader processing or calibration override is active
-    /// (calibration LUT, active calibration patch, global dimmer != `1.0`, explicit output peak
-    /// clamp, or Night Light below `6500 K`).
     pub(super) fn output_hdr_shader_override_active(&self, state: &KylverState) -> bool {
         if has_calibration_shader_override(state, self.output_id, self.hdr_enabled) {
             return true;
@@ -493,7 +439,6 @@ impl DrmOutputSlot {
             || night_light_active
     }
 
-    /// Returns this output's default SDR decode EOTF mode (used by PQ hardware cursor encoding).
     pub(super) fn output_default_sdr_eotf(
         &self,
         state: &KylverState,
@@ -509,8 +454,6 @@ impl DrmOutputSlot {
         sdr_defaults.eotf
     }
 
-    /// Discards any `wp_presentation_feedback` callbacks queued on the pending frame without
-    /// releasing the pending framebuffer handle prematurely.
     pub(super) fn discard_pending_feedbacks(&mut self) {
         if let Some(frame) = self.pending_frame.as_mut() {
             let _ = frame.feedbacks.discard_in_place();
@@ -575,9 +518,6 @@ impl DrmOutputSlot {
         self.vrr.desired_enabled(self.vrr_evaluation_context(state))
     }
 
-    /// Re-arms a bounded `ALLOW_MODESET` retry (and unified HDR modeset when in HDR) after a
-    /// non-`EBUSY` KMS commit/page-flip rejection so a transient dropped CRTC state recovers
-    /// without spinning indefinitely or immediately reverting HDR to SDR.
     pub(super) fn escalate_modeset_after_kms_error(
         &mut self,
         session_active: bool,
@@ -611,11 +551,6 @@ impl DrmOutputSlot {
     }
 }
 
-/// Tracks per-turn non-blocking `wgpu::Device::poll(wgpu::PollType::Poll)` maintenance state on
-/// the DRM backend so completed submissions and deferred GPU resource drops are always reclaimed
-/// promptly (including across VBlank -> idle transitions and when `VulkanFence` /
-/// `ExportedFencePair` or zero explicit-sync batches are active) while never double-polling in
-/// the same event-loop turn.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DrmWgpuMaintenance {
     dirty: bool,
@@ -659,8 +594,6 @@ impl DrmWgpuMaintenance {
         self.polled_this_turn = false;
     }
 
-    /// Reclaims completed explicit-sync batches and guarantees one non-blocking
-    /// `wgpu::Device::poll(wgpu::PollType::Poll)` when `!ctx.gpu_lost()`, without double-polling.
     pub(super) fn run_poll(
         &mut self,
         ctx: &VulkanHostContext,
@@ -683,10 +616,6 @@ impl DrmWgpuMaintenance {
     }
 }
 
-/// Per-source FD readiness flags populated by `calloop` callbacks during
-/// `EventLoop::dispatch()` so the Stage B DRM loop only dispatches subsystems
-/// whose file descriptors became readable (plus explicit state-driven fallbacks
-/// such as active IPC I/O or due XWayland restart timers).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DrmLoopReadiness {
     pub(super) listener: bool,
@@ -696,8 +625,6 @@ pub(super) struct DrmLoopReadiness {
 }
 
 impl DrmLoopReadiness {
-    /// Returns an initial readiness set with every source marked ready so the
-    /// first DRM event-loop iteration drains any startup connections/events.
     pub(super) const fn initial() -> Self {
         Self {
             listener: true,
@@ -707,28 +634,22 @@ impl DrmLoopReadiness {
         }
     }
 
-    /// Marks the Wayland listening socket FD as readable.
     pub(super) const fn mark_listener_ready(&mut self) {
         self.listener = true;
     }
 
-    /// Marks the Wayland display poll FD as readable (or a newly accepted client pending).
     pub(super) const fn mark_wayland_ready(&mut self) {
         self.wayland = true;
     }
 
-    /// Marks the XWayland `calloop` epoll FD as readable.
     pub(super) const fn mark_xwayland_ready(&mut self) {
         self.xwayland = true;
     }
 
-    /// Marks the control IPC listener FD as readable.
     pub(super) const fn mark_ipc_ready(&mut self) {
         self.ipc = true;
     }
 
-    /// Takes the accumulated readiness flags for the current turn and resets all
-    /// flags to `false` for the next `EventLoop::dispatch()`.
     pub(super) const fn take(&mut self) -> Self {
         let taken = *self;
         *self = Self {
@@ -740,20 +661,14 @@ impl DrmLoopReadiness {
         taken
     }
 
-    /// Returns `true` if the Wayland listening socket should be drained via `accept()`.
     pub(super) const fn should_accept_wayland(self) -> bool {
         self.listener
     }
 
-    /// Returns `true` if connected Wayland clients should be dispatched (either
-    /// because `wayland_poll_fd` fired or because new clients were accepted on
-    /// this turn).
     pub(super) const fn should_dispatch_wayland(self, accepted_new_clients: bool) -> bool {
         self.wayland || accepted_new_clients
     }
 
-    /// Returns `true` if `XWaylandHost::dispatch()` should run on this turn
-    /// (FD readable, pending crash restart flag, or scheduled restart timer due).
     pub(super) const fn should_dispatch_xwayland(
         self,
         needs_restart: bool,
@@ -762,15 +677,11 @@ impl DrmLoopReadiness {
         self.xwayland || needs_restart || restart_due
     }
 
-    /// Returns `true` if `IpcServer::poll()` should run on this turn (listener
-    /// FD readable or in-flight non-blocking reader/reply/writer I/O active).
     pub(super) const fn should_poll_ipc(self, has_active_io: bool) -> bool {
         self.ipc || has_active_io
     }
 }
 
-/// Manages a single one-shot `calloop::timer::Timer` armed for the earliest deferred output
-/// late-latch render deadline (`next_vblank - render_margin`) across all active DRM outputs.
 #[derive(Debug, Default)]
 pub(super) struct LateLatchTimer {
     token: Option<RegistrationToken>,
@@ -884,13 +795,9 @@ pub(super) struct DrmRuntime {
     pub(super) consumed_ssd_buttons: HashSet<u32>,
     pub(super) session_active: bool,
     pub(super) last_inactive_frame_cb: Instant,
-    /// Fallback recovery timer armed when `change_vt()` succeeds while active HDR slots were reset.
     pub(super) vt_switch_hdr_recovery_deadline: Option<Instant>,
-    /// Last monotonic instant when user input triggered a full DRM connector re-probe because zero
-    /// output slots were registered.
     pub(super) last_empty_output_reprobe: Option<Instant>,
     pub(super) clamshell_disabled_outputs: HashSet<String>,
-    /// Shared live snapshot read by the installed synchronous `OutputConfigValidator`.
     pub(super) validator_snapshot: Option<SharedDrmValidatorSnapshot>,
 }
 
@@ -979,8 +886,6 @@ pub(super) fn slot_direct_scanout_tearing_active(
     )
 }
 
-/// Returns `true` when an active HDR slot must be suppressed while awaiting `PauseSession` after
-/// `apply_pending_vt_switch` already reset connector HDR signaling to SDR.
 pub(super) const fn slot_suppressed_for_vt_switch_hdr(
     rt_deadline: Option<Instant>,
     slot: &DrmOutputSlot,

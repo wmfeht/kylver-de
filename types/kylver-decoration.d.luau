@@ -1,8 +1,5 @@
 -- SPDX-License-Identifier: MIT
 
--- Strict Luau type definitions for `kylver-de` compositor window decoration packs.
--- Place packs in `~/.config/kylver/decorations/<name>/` with a `manifest.toml` (`kind = "decoration"`).
-
 export type SemanticColorToken =
 	"surface.base"
 	| "surface.raised"
@@ -34,8 +31,6 @@ export type ColorTokenSpec = {
 	lighten: number?,
 }
 
---- Accepts a semantic token name, a `#RGB` / `#RRGGBB` / `#RRGGBBAA` hex literal, or a
---- modified token table `{ token = "...", alpha = 0.25, lighten = 0.06 }`.
 export type ColorRef = SemanticColorToken | string | ColorTokenSpec
 
 export type CornerRadiusTable = {

@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Integration tests for the bundled `kylver.media` `--!strict` Luau extension
-//! (bar marquee & pause rules, 64x64 album-art popup panel, interactive seek slider,
-//! live elapsed interpolation, strict 1s timer lifecycle, multi-player switcher, and IPC).
-
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},

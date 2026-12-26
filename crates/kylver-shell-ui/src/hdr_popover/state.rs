@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Reactive state, layout bounds, blur rectangle computation, and keyboard dispatch for
-//! [`super::HdrPopoverSurface`].
-
 use std::sync::Mutex;
 
 use kylver_kit::look::KylverLook;
@@ -14,137 +11,81 @@ use kylver_shell_core::{
 };
 use rune::{Key, KeyEvent, Tx};
 
-/// Fixed popover card width in logical pixels.
 pub const HDR_POPOVER_CARD_WIDTH: f32 = 372.0;
-/// Outer horizontal and bottom margin from the output edges in logical pixels.
 pub const HDR_POPOVER_MARGIN_PX: f32 = 16.0;
-/// Top offset below the status bar in logical pixels.
 pub const HDR_POPOVER_TOP_OFFSET_PX: f32 = 44.0;
-/// Base outer card corner radius in logical pixels at 100% roundness.
 pub const HDR_POPOVER_BASE_RADIUS_PX: f32 = 14.0;
 pub(super) const HDR_BODY_SCROLL_KEY: &str = "hdr-popover-body-scroll";
 const SLIDER_TRACK_HORIZONTAL_INSET_PX: f32 = 2.0 * (14.0 + 1.0 + 4.0 + 1.0);
 const MIN_SLIDER_TRACK_WIDTH: f32 = 60.0;
 
-/// Active tab inside [`super::HdrPopoverSurface`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HdrPopoverTab {
-    /// Per-window SDR -> HDR or native HDR mapping controls.
     #[default]
     Window,
-    /// Per-output HDR toggle, dimmer, calibration, and signaling controls.
     Output,
 }
 
-/// Screen edge where the 372px HDR card docks inside the fullscreen overlay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HdrDockSide {
-    /// Dock along the left output edge (`[` key).
     Left,
-    /// Dock along the right output edge (`]` key, default).
     #[default]
     Right,
 }
 
-/// Focusable control row identifier used for keyboard navigation (`↑`/`↓`, `←`/`→`, `Backspace`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HdrControlRow {
     // Native HDR controls
-    /// Exposure trim EV slider (`-2.0..=+2.0`).
     ExposureEv,
-    /// Target peak luminance slider (`Auto` or `100..=10000`).
     TargetPeakNits,
-    /// Tone-mapping operator selector.
     ToneMap,
-    /// Spline shoulder roll-off knee slider.
     RolloffKnee,
-    /// PQ midtone gamma slider.
     MidtoneGamma,
-    /// PQ black floor trim slider.
     HdrBlackLevel,
-    /// Native HDR color saturation slider.
     HdrSaturation,
-    /// Collapsible `▸ Advanced` toggle row.
     AdvancedToggle,
-    /// Surface source `MaxCLL` override slider.
     SourceMaxNitsOverride,
-    /// Surface color-space interpretation override selector.
     ColorOverride,
 
     // SDR -> HDR controls
-    /// SDR diffuse white level slider (`50..=1000`).
     SdrWhiteNits,
-    /// SDR EOTF decode curve selector.
     SdrEotf,
-    /// Custom SDR power gamma slider (`1.8..=2.8`).
     SdrCustomGamma,
-    /// White-pinned SDR mid-gray contrast slider.
     SdrContrast,
-    /// Perceptual electrical black level offset slider.
     SdrBlackLevel,
-    /// SDR color saturation slider.
     SdrSaturation,
-    /// SDR gamut mapping selector.
     GamutMapping,
-    /// SDR gamut expansion blend slider.
     GamutExpansion,
-    /// Inverse tone-mapping mode selector.
     InverseToneMap,
-    /// ITM highlight peak luminance slider.
     ItmPeakNits,
-    /// ITM knee fraction slider.
     ItmKnee,
-    /// AutoHDR expansion strength slider.
     ItmStrength,
 
     // Display Output controls
-    /// Binary per-output HDR toggle.
     OutputHdrEnabled,
-    /// Global software master HDR dimmer (`25–100%`).
     OutputDimmer,
-    /// Desktop chrome SDR diffuse white slider (`80..=600`).
     DesktopWhite,
-    /// Link desktop chrome white to output SDR default toggle.
     LinkDesktopWhite,
-    /// Output calibrated peak luminance slider (`Auto` or `200..=10000`).
     PeakLuminance,
-    /// Output sustained `MaxFALL` slider (`Auto` or `100..=4000`).
     MaxFall,
-    /// Output panel black floor slider (`Auto` or `0.0..=1.0`).
     MinLuminance,
-    /// Output peak ceiling clamp slider (`Auto` or `150..=10000`).
     OutputPeakCap,
-    /// Static `HDR_OUTPUT_METADATA` mode selector.
     MetadataMode,
-    /// Preferred connector `"max bpc"` selector.
     OutputBpc,
-    /// Escape hatch allowing HDR on displays lacking CTA-861 HDR blocks.
     ForceHdrCapable,
 }
 
-/// Complete Rune state hosted inside [`super::HdrPopoverSurface`].
 pub struct HdrPopoverState {
-    /// Latest compositor-pushed HDR popover snapshot.
     pub snapshot: HdrPopoverStateSnapshot,
-    /// Active theme look tokens (dark/light, roundness, transparency).
     pub look: KylverLook,
-    /// Active font stacks `(sans, mono)`.
     pub font_families: Option<(String, String)>,
-    /// Current fullscreen viewport logical dimensions `(width, height)`.
     pub viewport: (f32, f32),
-    /// Currently selected tab.
     pub active_tab: HdrPopoverTab,
-    /// Screen edge docking side (`Left` or `Right`).
     pub dock_side: HdrDockSide,
-    /// Whether the native HDR `▸ Advanced` section is expanded.
     pub advanced_expanded: bool,
-    /// Whether the footer `Save for App ▾` scope menu is expanded.
     pub save_menu_open: bool,
-    /// Shows a subtle `"Target window closed"` notice after target closes mid-session.
     pub window_closed_notice: bool,
-    /// Currently keyboard-focused control row.
     pub focused_row: Option<HdrControlRow>,
-    /// Exact measured card rect captured from Rune's `on_layout`.
     pub measured_card_rect: Option<[f32; 4]>,
     pending_actions: Mutex<Vec<ShellAction>>,
 }
@@ -545,7 +486,6 @@ impl HdrPopoverState {
         self.focused_row = Some(rows[next]);
     }
 
-    /// Computes the current card bounding rectangle in panel-local logical coordinates.
     #[must_use]
     pub fn card_rect(&self) -> LogicalRect {
         let (vw, vh) = (
@@ -579,7 +519,6 @@ impl HdrPopoverState {
         }
     }
 
-    /// Returns the card's corner radius in logical pixels respecting theme roundness.
     #[must_use]
     pub fn card_corner_radius(&self) -> f32 {
         let style = PanelStyle::from_look(&self.look);
@@ -589,7 +528,6 @@ impl HdrPopoverState {
         )
     }
 
-    /// Returns the exact panel-local [`PanelBlurRect`] covering only the popover card.
     #[must_use]
     pub fn blur_rect(&self) -> PanelBlurRect {
         let rect = self.card_rect();

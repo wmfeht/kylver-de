@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Requests to the shell manager and translation of its events.
-
 use std::ffi::CStr;
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -19,16 +17,9 @@ use wayland_client::Proxy;
 
 use super::{DpmsMode, KylverShellManagerV1, WaylandEvent, WaylandShellState};
 
-/// Maximum byte length accepted for a `memfd`-backed shell event (`state_snapshot_fd` /
-/// `theme_changed_fd` / `hdr_state_snapshot_fd`) sent by the compositor (4 MiB).
 const MAX_SHELL_EVENT_BYTES: usize = 4 * 1024 * 1024;
-/// Conservative byte ceiling for inline Wayland string messages.
-/// Wayland's wire ring buffer caps single messages at 4096 bytes; larger replies and output HDR
-/// patches automatically stream over a `memfd` so `kylver-shell` never triggers `ECONNRESET`.
 const MAX_INLINE_SHELL_REPLY_BYTES: usize = 3072;
-/// Maximum byte length of `save_window_hdr.label` sent inline on the Wayland wire.
 const MAX_HDR_LABEL_BYTES: usize = 256;
-/// Maximum byte length accepted for `hdr_revert_pending.error_message`.
 const MAX_HDR_ERROR_BYTES: usize = 1024;
 const MAX_LAUNCH_ERROR_BYTES: usize = 1024;
 
@@ -84,7 +75,6 @@ enum RequestVersion {
 }
 
 impl WaylandShellState {
-    /// Requests the compositor to activate workspace `workspace_id`.
     pub fn switch_workspace(&self, workspace_id: u32) {
         if let Some(manager) = &self.manager {
             manager.switch_workspace(workspace_id);
@@ -101,7 +91,6 @@ impl WaylandShellState {
         }
     }
 
-    /// Requests the compositor to cycle the active workspace's layout plugin.
     pub fn cycle_layout(&self) {
         if let Some(manager) = &self.manager {
             manager.cycle_layout();
@@ -118,7 +107,6 @@ impl WaylandShellState {
         }
     }
 
-    /// Requests the compositor to activate `layout_id` on the current workspace.
     pub fn set_layout(&self, layout_id: &str) {
         if let Some(manager) = &self.manager {
             manager.set_layout(layout_id.to_owned());
@@ -135,7 +123,6 @@ impl WaylandShellState {
         }
     }
 
-    /// Requests the compositor to focus window `window_id`.
     pub fn focus_window(&self, window_id: u64) {
         if let Some(manager) = &self.manager {
             let (lo, hi) = pack_u64(window_id);
@@ -155,7 +142,6 @@ impl WaylandShellState {
         )
     }
 
-    /// Requests the compositor to close window `window_id`.
     pub fn close_window(&self, window_id: u64) {
         if let Some(manager) = &self.manager {
             let (lo, hi) = pack_u64(window_id);
@@ -163,7 +149,6 @@ impl WaylandShellState {
         }
     }
 
-    /// Requests the compositor to toggle floating mode on window `window_id`.
     pub fn toggle_float(&self, window_id: u64) {
         if let Some(manager) = &self.manager {
             let (lo, hi) = pack_u64(window_id);
@@ -171,15 +156,12 @@ impl WaylandShellState {
         }
     }
 
-    /// Requests the compositor to reload theme files and broadcast updated tokens.
     pub fn reload_theme(&self) {
         if let Some(manager) = &self.manager {
             manager.reload_theme();
         }
     }
 
-    /// Sends a `shell_reply` (or `shell_reply_fd` via `memfd` when the payload exceeds Wayland's
-    /// inline wire message limit) completing a relayed `shell_command` event.
     pub fn shell_reply(&self, seq: u32, ok: bool, json_payload: &str) {
         let Some(manager) = &self.manager else {
             return;
@@ -209,7 +191,6 @@ impl WaylandShellState {
         }
     }
 
-    /// Sends a `capture_request(action, args_json)` to the compositor.
     pub fn capture_request(&self, action: &str, args_json: &str) {
         if let Some(manager) = &self.manager {
             manager.capture_request(action.to_owned(), args_json.to_owned());
@@ -253,11 +234,6 @@ impl WaylandShellState {
         false
     }
 
-    /// Requests the compositor to terminate the user desktop session cleanly via
-    /// `kylver_shell_manager_v1.quit_session` (protocol v2).
-    ///
-    /// Returns `true` when the request was queued on a bound v2+ manager, or `false` (after
-    /// logging a warning) when the manager is unbound or negotiated at protocol v1.
     #[must_use]
     pub fn quit_session(&self) -> bool {
         self.send_versioned(
@@ -267,11 +243,6 @@ impl WaylandShellState {
         )
     }
 
-    /// Requests the compositor to update native Night Light settings via
-    /// `kylver_shell_manager_v1.set_night_light` (protocol v3).
-    ///
-    /// Returns `true` when the request was queued on a bound v3+ manager, or `false` (after
-    /// logging a warning) when the manager is unbound or negotiated below v3.
     #[must_use]
     pub fn set_night_light(&self, enabled: bool, temperature_k: u32, mode: &str) -> bool {
         self.send_versioned(RequestVersion::Required(3), "set_night_light", |manager| {
@@ -279,11 +250,6 @@ impl WaylandShellState {
         })
     }
 
-    /// Requests the compositor to update display output DPMS power state via
-    /// `kylver_shell_manager_v1.set_dpms` (protocol v4).
-    ///
-    /// Returns `true` when the request was queued on a bound v4+ manager, or `false` (after
-    /// logging a warning) when the manager is unbound or negotiated below v4.
     #[must_use]
     pub fn set_dpms(&self, mode: DpmsMode, output_name: Option<&str>) -> bool {
         self.send_versioned(RequestVersion::Required(4), "set_dpms", |manager| {
@@ -291,11 +257,6 @@ impl WaylandShellState {
         })
     }
 
-    /// Requests compositor-supervised session lock via `kylver_shell_manager_v1.request_lock`
-    /// (protocol v4).
-    ///
-    /// Returns `true` when the request was queued on a bound v4+ manager, or `false` (after
-    /// logging a warning) when the manager is unbound or negotiated below v4.
     #[must_use]
     pub fn request_lock(&self) -> bool {
         self.send_versioned(
@@ -305,12 +266,6 @@ impl WaylandShellState {
         )
     }
 
-    /// Requests the compositor to cycle the active XKB keyboard layout group by signed `delta`
-    /// (`+1` next, `-1` previous) via `kylver_shell_manager_v1.switch_keyboard_layout`
-    /// (protocol v5).
-    ///
-    /// Returns `true` when the request was queued on a bound v5+ manager, or `false` (after
-    /// logging a warning) when the manager is unbound or negotiated below v5.
     #[must_use]
     pub fn switch_keyboard_layout(&self, delta: i32) -> bool {
         self.send_versioned(
@@ -322,11 +277,6 @@ impl WaylandShellState {
         )
     }
 
-    /// Requests the compositor to activate zero-based XKB keyboard layout group `index` via
-    /// `kylver_shell_manager_v1.set_keyboard_layout_index` (protocol v5).
-    ///
-    /// Returns `true` when the request was queued on a bound v5+ manager, or `false` (after
-    /// logging a warning) when the manager is unbound or negotiated below v5.
     #[must_use]
     pub fn set_keyboard_layout_index(&self, index: u32) -> bool {
         self.send_versioned(
@@ -338,12 +288,6 @@ impl WaylandShellState {
         )
     }
 
-    /// Pushes a JSON-encoded `ActivitySnapshot` to the compositor via
-    /// `kylver_shell_manager_v1.sync_activity_snapshot` (protocol v6).
-    ///
-    /// Returns `true` when the request was queued on a bound v6+ manager, or `false` when the
-    /// manager is unbound, negotiated below v6, or the payload exceeds the inline Wayland wire
-    /// ceiling.
     #[must_use]
     pub fn sync_activity_snapshot(&self, json_payload: &str) -> bool {
         if json_payload.len() > MAX_INLINE_SHELL_REPLY_BYTES {
@@ -363,11 +307,6 @@ impl WaylandShellState {
         )
     }
 
-    /// Pushes the Start Menu application catalog via `kylver_shell_manager_v1.sync_app_catalog_fd`
-    /// (protocol v6).
-    ///
-    /// Returns `true` when the request was queued on a bound v6+ manager, or `false` when the
-    /// manager is unbound or negotiated below v6.
     #[must_use]
     pub fn sync_app_catalog_fd(&self, memfd: BorrowedFd<'_>, byte_size: u32) -> bool {
         self.send_versioned(
@@ -379,9 +318,6 @@ impl WaylandShellState {
         )
     }
 
-    /// Applies a live Tier 3 HDR session override patch on `window_id` (`v7`).
-    ///
-    /// Returns `false` when unbound, below v7, or `patch_json` exceeds 3072 bytes.
     #[must_use]
     pub fn set_window_hdr(&self, window_id: u64, patch_json: &str) -> bool {
         if patch_json.len() > MAX_INLINE_SHELL_REPLY_BYTES {
@@ -398,9 +334,6 @@ impl WaylandShellState {
         })
     }
 
-    /// Persists a window's effective HDR overrides as an `"app"` or `"window"` rule (`v7`).
-    ///
-    /// Truncates `label` UTF-8-safely to at most 256 bytes before queuing on the wire.
     #[must_use]
     pub fn save_window_hdr(
         &self,
@@ -423,7 +356,6 @@ impl WaylandShellState {
         })
     }
 
-    /// Resets a window's live HDR session override and optionally deletes its saved rule (`v7`).
     #[must_use]
     pub fn reset_window_hdr(&self, window_id: u64, delete_saved: bool) -> bool {
         let (lo, hi) = pack_u64(window_id);
@@ -432,8 +364,6 @@ impl WaylandShellState {
         })
     }
 
-    /// Updates an output's HDR calibration/defaults (`v7`), streaming over `set_output_hdr_fd`
-    /// whenever `patch_json` exceeds 3072 bytes.
     #[must_use]
     pub fn set_output_hdr(&self, output_name: &str, patch_json: &str) -> bool {
         let bytes = patch_json.as_bytes();
@@ -463,7 +393,6 @@ impl WaylandShellState {
         version_ok && sent
     }
 
-    /// Updates an output's HDR calibration/defaults via an explicit `memfd` (`v7`).
     #[must_use]
     pub fn set_output_hdr_fd(
         &self,
@@ -480,7 +409,6 @@ impl WaylandShellState {
         )
     }
 
-    /// Toggles binary HDR mode on `output_name` (`v7`).
     #[must_use]
     pub fn set_output_hdr_enabled(&self, output_name: &str, enabled: bool) -> bool {
         self.send_versioned(
@@ -492,7 +420,6 @@ impl WaylandShellState {
         )
     }
 
-    /// Confirms (`keep = true`) or reverts (`keep = false`) a pending 15s HDR switch (`v7`).
     #[must_use]
     pub fn confirm_output_hdr(&self, output_name: &str, keep: bool) -> bool {
         self.send_versioned(
@@ -504,7 +431,6 @@ impl WaylandShellState {
         )
     }
 
-    /// Engages or clears live before/after A/B HDR comparison bypass for `window_id` (`v7`).
     #[must_use]
     pub fn set_hdr_ab_compare(&self, window_id: u64, bypass: bool) -> bool {
         let (lo, hi) = pack_u64(window_id);

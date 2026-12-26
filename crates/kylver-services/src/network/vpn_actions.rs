@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! VPN selection, activation and authorization fallback.
-
 use super::{
     NM_ACTIVE_CONNECTION_STATE_ACTIVATING, NM_ACTIVE_CONNECTION_STATE_DEACTIVATING, NM_BUS_NAME,
     NM_INTERFACE, NM_OBJECT_PATH, NetworkService, VpnConnection, normalize_object_path,
@@ -149,11 +147,6 @@ const fn is_vpn_disconnectable(vpn: &VpnConnection) -> bool {
         || vpn.state == NM_ACTIVE_CONNECTION_STATE_DEACTIVATING
 }
 
-/// Resolves a VPN target from `vpns` by exact `uuid` first, then exact `name`, then unique
-/// case-insensitive `name`.
-///
-/// # Errors
-/// Returns [`ServiceError::InvalidArgs`] if `uuid_or_name` is invalid, ambiguous, or not found.
 pub fn resolve_vpn_connection<'a>(
     vpns: &'a [VpnConnection],
     uuid_or_name: &str,
@@ -191,17 +184,6 @@ pub fn resolve_vpn_connection<'a>(
 }
 
 impl NetworkService {
-    /// Activates a saved NetworkManager VPN connection by exact UUID, exact name, or unique
-    /// case-insensitive name.
-    ///
-    /// Calls `org.freedesktop.NetworkManager.ActivateConnection(settings_path, "/", "/")` via
-    /// D-Bus and falls back to `nmcli connection up uuid <uuid>` only when D-Bus returns an
-    /// authorization error or `settings_path` is unavailable (with strict UUID validation before
-    /// spawning `nmcli`). Refreshes the snapshot after success.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if `uuid_or_name` is empty, unsafe, ambiguous, or
-    /// unknown, or [`ServiceError::Dbus`] if offline or activation fails.
     pub async fn vpn_connect(&self, uuid_or_name: &str) -> Result<(), ServiceError> {
         let query = validate_vpn_identifier(uuid_or_name)?;
         let snap = self.snapshot();
@@ -241,17 +223,6 @@ impl NetworkService {
         Ok(())
     }
 
-    /// Deactivates an active or transitioning NetworkManager VPN connection by exact UUID, exact
-    /// name, or unique case-insensitive name.
-    ///
-    /// Calls `org.freedesktop.NetworkManager.DeactivateConnection(active_path)` via D-Bus and
-    /// falls back to `nmcli connection down uuid <uuid>` only when D-Bus returns an
-    /// authorization error or `active_path` is unavailable (with strict UUID validation before
-    /// spawning `nmcli`). Refreshes the snapshot after success.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if `uuid_or_name` is empty, unsafe, ambiguous,
-    /// unknown, or not active, or [`ServiceError::Dbus`] if offline or deactivation fails.
     pub async fn vpn_disconnect(&self, uuid_or_name: &str) -> Result<(), ServiceError> {
         let query = validate_vpn_identifier(uuid_or_name)?;
         let snap = self.snapshot();

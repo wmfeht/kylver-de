@@ -1,20 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Native compositor screen/video capture engine and `zwlr_screencopy_manager_v1` protocol server.
-//!
-//! Provides two complementary capture paths sharing a single Stage B `wgpu` capture pipeline
-//! ([`kylver_gpu::DmabufCaptureBlitter`] for zero-copy GPU-to-DMA-BUF blits and
-//! [`kylver_gpu::AsyncCaptureReadback`] for `wl_shm` / PNG / video readback, plus a deterministic
-//! headless fallback for integration tests):
-//! - **Native Kylver capture:** PNG screenshots (encoded on a worker thread and published directly
-//!   to the compositor Wayland clipboard via [`KylverState::publish_compositor_clipboard`] with
-//!   zero external `wl-copy` dependency) and hardware-accelerated H.264 MP4 recordings (`ffmpeg`
-//!   with `h264_nvenc` → `h264_vaapi` → `libx264` auto-detection and optional PipeWire/PulseAudio
-//!   system/microphone audio).
-//! - **Standard `zwlr_screencopy_manager_v1` (v3):** Lets privileged unsandboxed Wayland utilities
-//!   (`grim`, color pickers, recorders) capture specific Kylver `wl_output`s and regions via
-//!   zero-copy `linux_dmabuf` (on hardware Vulkan) or `wl_shm`.
-
 use crate::{backend::scene::StageBSceneHost, state::KylverState};
 use kylver_core::{OutputId, Size as CoreSize, WindowId};
 use kylver_gpu::{MemfdPanelHost, OutputTransform};
@@ -73,7 +58,6 @@ pub(crate) use screencopy::screencopy_dmabuf_flags_supported;
 pub(crate) use shm::{write_mapped_capture_to_shm, write_rgba_to_shm_argb8888};
 use wgpu_readback::WgpuCaptureCtx;
 
-/// Pre-resolved output and physical crop for starting an isolated single-window video recording.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResolvedWindowRecording {
     pub(crate) window_id: WindowId,
@@ -82,29 +66,19 @@ pub(crate) struct ResolvedWindowRecording {
     pub(crate) physical_crop: kylver_gpu::CaptureCropRect,
 }
 
-/// Panel key of the interactive Rune capture overlay (excluded from captured pixels).
 pub const CAPTURE_OVERLAY_PANEL_KEY: &str = "capture-overlay";
-/// Panel key of the click-through recording border HUD (excluded from captured pixels).
 pub const CAPTURE_HUD_PANEL_KEY: &str = "capture-hud";
 
-/// Monotonic identifier for a `zwlr_screencopy_frame_v1` resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScreencopyFrameId(pub u64);
 
-/// Immediate outcome returned by [`CaptureManager::handle_action`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureActionOutcome {
-    /// Forward an overlay UI command to `kylver-shell`.
     OpenOverlay {
-        /// Requested initial overlay mode.
         mode: CaptureOverlayMode,
     },
-    /// Action queued or executed cleanly with a human-readable summary and optional lifecycle
-    /// event to broadcast to `kylver-shell`.
     Ok {
-        /// Short summary message (returned to `kylverctl`).
         message: String,
-        /// Optional event emitted immediately (e.g. `RecordingStarted` or `RecordingStopped`).
         event: Option<CaptureEventPayload>,
     },
 }
@@ -179,7 +153,6 @@ struct ActiveRecording {
     worker: Option<JoinHandle<()>>,
 }
 
-/// Compositor-owned screen/video capture engine and `zwlr_screencopy_manager_v1` coordinator.
 pub struct CaptureManager {
     next_screencopy_id: u64,
     next_recording_session_id: u64,
@@ -211,7 +184,6 @@ impl Default for CaptureManager {
 }
 
 impl CaptureManager {
-    /// Creates an idle capture manager with zero background threads or GPU allocations.
     #[must_use]
     pub fn new() -> Self {
         let (async_tx, async_rx) = mpsc::channel();
@@ -254,7 +226,6 @@ impl CaptureManager {
         }
     }
 
-    /// Updates the HDR10 recording policy applied to subsequently started recordings.
     pub fn set_recording_hdr_policy(
         &mut self,
         mode: kylver_tokens::hdr::RecordingColorMode,
@@ -264,8 +235,6 @@ impl CaptureManager {
         self.recording_output_is_hdr = output_is_hdr;
     }
 
-    /// Updates the recording target output ID and mastering luminance metadata (`peak`, `min`,
-    /// `max_fall` in cd/m²) used for subsequent HDR10 recordings.
     pub fn set_recording_target_context(
         &mut self,
         target_output_id: OutputId,
@@ -279,12 +248,6 @@ impl CaptureManager {
         self.recording_mastering_nits = mastering_nits;
     }
 
-    /// Executes or queues a [`CaptureAction`] from IPC, D-Bus, keybinds, or `kylver-shell`.
-    ///
-    /// # Errors
-    /// Returns a human-readable error if the requested target is invalid, a recording is already
-    /// running (for `RecordStart`), no recording is active (for `RecordStop`), or spawning
-    /// `ffmpeg` fails.
     pub fn handle_action(
         &mut self,
         action: CaptureAction,
@@ -402,20 +365,6 @@ impl CaptureManager {
 }
 
 impl KylverState {
-    /// Executes any due Stage B `wgpu` captures (screenshots, `zwlr_screencopy_v1`,
-    /// `ext-image-copy-capture-v1`, and active screen recording frames) using [`StageBSceneHost`],
-    /// [`kylver_gpu::DmabufCaptureBlitter`], and [`kylver_gpu::AsyncCaptureReadback`].
-    ///
-    /// - Reuses `rendered_output` directly (zero redundant full-scene re-render) whenever no
-    ///   capture UI (`capture-overlay`, `capture-hud`) is visible, `rendered_output` matches the
-    ///   target output and supports the required usages, the capture is not single-window
-    ///   isolated, and cursor inclusion matches `include_software_cursor`.
-    /// - Otherwise renders a capture-filtered frame (`exclude_capture_ui: true`) into a pooled
-    ///   offscreen `Rgba8Unorm` capture texture on `scene`.
-    /// - Fulfills client DMA-BUF `zwlr_screencopy_v1` / `ext-image-copy-capture-v1` buffers via
-    ///   zero-copy [`kylver_gpu::DmabufCaptureBlitter`] (zero CPU readback), falls back cleanly to
-    ///   [`kylver_gpu::AsyncCaptureReadback::read_region_sync`] for `wl_shm` and PNG screenshots,
-    ///   and uses non-blocking async staging copies for active recordings so VSync never stalls.
     pub fn process_wgpu_captures(
         &mut self,
         scene: &mut StageBSceneHost,
@@ -437,14 +386,6 @@ impl KylverState {
         );
     }
 
-    /// Multi-output aware Stage B `wgpu` capture execution entrypoint.
-    ///
-    /// When `process_primary_work` is `true`, drains screenshots, active recording frames, and
-    /// all ready `zwlr_screencopy_v1` / `ext-image-copy-capture-v1` frames (reusing
-    /// `rendered_output` when `rendered_output_id` matches each frame's target output). When
-    /// `process_primary_work` is `false` (for secondary DRM output slots), fulfills only ready
-    /// frames targeting `rendered_output_id` so they reuse that output's rendered scanout texture
-    /// with zero re-render.
     pub fn process_wgpu_captures_for_output(
         &mut self,
         scene: &mut StageBSceneHost,
@@ -574,9 +515,7 @@ impl KylverState {
     }
 }
 
-// ============================================================================
 // Standard `zwlr_screencopy_manager_v1` (v3) Wayland Global & Dispatch
-// ============================================================================
 impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for KylverState {
     fn bind(
         _state: &mut Self,

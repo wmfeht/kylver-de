@@ -12,69 +12,40 @@ use super::{
     SyncConfig, SyncLedger, SyncService, TargetLedgerEntry, detect_target, resolve_mode_and_active,
 };
 
-/// Rich descriptor for a discovered external sync plugin combining manifest metadata, RuneShell
-/// `settings_schema`, resolved settings, detection status, and ledger state (used by
-/// `kylver-settings`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SyncPluginDescriptor {
-    /// Unique reverse-DNS target plugin identifier (e.g. `"kylver.kitty"`).
     pub id: String,
-    /// Human-readable display name (e.g. `"Kitty Terminal"`).
     pub name: String,
-    /// Plugin semantic version string.
     pub version: String,
-    /// Logical category grouping (`toolkit`, `terminal`, `editor`, `cli`, `browser`, `desktop`).
     pub category: SyncCategory,
-    /// Short summary of what this sync target updates.
     pub description: String,
-    /// Manifest default activation mode (`auto`, `opt-in`, `always`).
     pub default_mode: SyncDefaultMode,
-    /// Origin layer (`bundled` or `user`).
     pub source: ManifestSource,
-    /// Directory containing this plugin's `manifest.toml` and reducer.
     pub plugin_dir: PathBuf,
-    /// Full path to this plugin's entry `.luau` reducer script.
     pub entry_path: PathBuf,
-    /// Effective configured activation mode (`auto`, `enabled`, `disabled`).
     pub mode: SyncTargetMode,
-    /// Optional per-target [`ThemeTone`] override (`None` inherits global tone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone_override: Option<ThemeTone>,
-    /// Resolved [`ThemeTone`] applied when evaluating this target.
     pub effective_tone: ThemeTone,
-    /// Whether host application detection rules matched.
     pub detected: bool,
-    /// Whether this target is effectively active.
     pub active: bool,
-    /// Current status pill state (`ok`, `skipped`, `conflict`, `error`, `not-detected`,
-    /// `disabled`, `never-run`).
     pub status: SyncTargetState,
-    /// Unix epoch timestamp in seconds of the most recent sync run, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_unix: Option<u64>,
-    /// Most recent error message, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// Filesystem paths currently paused due to manual user edits.
     #[serde(default)]
     pub conflict_paths: Vec<String>,
-    /// Number of Kylver-owned files currently tracked in the state ledger.
     pub owned_file_count: usize,
-    /// Manifest default setting values (`[defaults]`).
     #[serde(default)]
     pub defaults: serde_json::Map<String, serde_json::Value>,
-    /// Manifest declarative settings schema (`[[settings_schema]]`).
     #[serde(default)]
     pub settings_schema: Vec<SettingFieldSchema>,
-    /// Raw user setting overrides stored in `sync.toml`.
     #[serde(default)]
     pub user_settings: serde_json::Map<String, serde_json::Value>,
-    /// Validated & clamped effective settings (`defaults` + `user_settings` via `settings_schema`).
     #[serde(default)]
     pub resolved_settings: serde_json::Map<String, serde_json::Value>,
-    /// Whether this plugin declares any `permissions.commands` reload rules.
     pub uses_commands: bool,
-    /// Whether this plugin is trusted to execute its declared `permissions.commands`.
     pub trusted_for_commands: bool,
 }
 
@@ -93,8 +64,6 @@ impl SyncService {
         )
     }
 
-    /// Returns a wire-ready [`SyncStatusSnapshot`] summarizing global sync settings, context hash,
-    /// and every discovered sync target.
     #[must_use]
     pub fn status_snapshot(&self) -> SyncStatusSnapshot {
         let (config, ledger, plugins) = self.status_inputs();
@@ -154,8 +123,6 @@ impl SyncService {
         }
     }
 
-    /// Returns rich [`SyncPluginDescriptor`] entries for every discovered sync plugin, including
-    /// `settings_schema`, `defaults`, resolved user settings, paths, tone, and ledger state.
     #[must_use]
     pub fn plugin_descriptors(&self) -> Vec<SyncPluginDescriptor> {
         let (config, ledger, plugins) = self.status_inputs();

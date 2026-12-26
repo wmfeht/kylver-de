@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Deterministic in-memory HDR host operations for headless tests and UI verification.
-
 use kylver_protocol::ipc::{HdrCommand, HdrPresetTarget, HdrSaveScope};
 use kylver_tokens::hdr::{
     CaptureHdrConfig, CaptureHdrPatch, HdrContentPatch, HdrRuleSource, MatchPattern,

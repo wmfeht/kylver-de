@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared RuneShell [`SettingFieldSchema`] native control renderer.
-//!
-//! Renders declarative `[[settings_schema]]` fields (`Bool`, `Int`, `Float`, `Enum`, `String`,
-//! `StringList`, `ObjectList`) with optional `section` header grouping, descriptions, bounded
-//! sliders, unbounded number steppers, segmented toggles / choice menus, and chip-list editors.
-//! Shared between Shell Extensions (`pages/extensions.rs`) and External App Sync plugins
-//! (`pages/app_sync.rs`).
-
 use std::borrow::Cow;
 use std::rc::Rc;
 
@@ -27,19 +19,14 @@ use crate::controls::{
 use crate::search::SearchQuery;
 use crate::state::SettingsState;
 
-/// Owner target receiving mutations dispatched from a shared RuneShell schema form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SchemaFormTarget {
-    /// Shell extension identified by its plugin ID (e.g. `"kylver.clock"`).
     Extension(String),
-    /// External theme & settings sync plugin identified by its plugin ID (e.g. `"kylver.kitty"`).
     SyncTarget(String),
-    /// Compositor layout plugin identified by its plugin ID (e.g. `"kylver.master"`).
     Layout(String),
 }
 
 impl SchemaFormTarget {
-    /// Builds a stable Rune element key prefix for `field_key`.
     #[must_use]
     pub fn row_key(&self, field_key: &str) -> String {
         match self {
@@ -49,7 +36,6 @@ impl SchemaFormTarget {
         }
     }
 
-    /// Label shown on the editor handoff button for [`SettingFieldKind::ObjectList`] fields.
     #[must_use]
     const fn object_list_editor_label(&self) -> &'static str {
         match self {
@@ -83,10 +69,6 @@ impl SchemaFormTarget {
         }
     }
 
-    /// Opens the backing Luau editor for an [`SettingFieldKind::ObjectList`] field.
-    ///
-    /// For [`Self::SyncTarget`], always routes through [`SettingsState::customize_sync_reducer`]
-    /// so bundled sync targets perform safe copy-on-edit and reload plugins cleanly.
     pub fn open_object_list_editor(
         &self,
         state: &mut SettingsState,
@@ -103,8 +85,6 @@ impl SchemaFormTarget {
     }
 }
 
-/// Returns `true` if `query` matches any field key, label, description, or section title in
-/// `schema`.
 #[must_use]
 pub fn schema_matches_query(schema: &[SettingFieldSchema], query: &SearchQuery) -> bool {
     if query.is_empty() {
@@ -113,7 +93,6 @@ pub fn schema_matches_query(schema: &[SettingFieldSchema], query: &SearchQuery) 
     schema.iter().any(|field| field_matches_query(field, query))
 }
 
-/// Returns `true` if `query` matches a single [`SettingFieldSchema`].
 #[must_use]
 pub fn field_matches_query(field: &SettingFieldSchema, query: &SearchQuery) -> bool {
     query.matches_fields(&[
@@ -124,22 +103,16 @@ pub fn field_matches_query(field: &SettingFieldSchema, query: &SearchQuery) -> b
     ])
 }
 
-/// Returns `true` if `needle` matches any field key, label, description, or section title in
-/// `schema`.
 #[must_use]
 pub fn schema_matches_search(schema: &[SettingFieldSchema], needle: &str) -> bool {
     schema_matches_query(schema, &SearchQuery::parse(needle))
 }
 
-/// Returns `true` if `needle` matches a single [`SettingFieldSchema`].
 #[must_use]
 pub fn field_matches_needle(field: &SettingFieldSchema, needle: &str) -> bool {
     field_matches_query(field, &SearchQuery::parse(needle))
 }
 
-/// Builds card-ready rows for `fields`, grouping named `section` fields in first-seen section
-/// order with compact subsection headers while keeping ungrouped (`section: None`) fields at the
-/// top with no extra header.
 #[must_use]
 pub fn build_schema_rows<'a>(
     state: &SettingsState,
@@ -219,7 +192,6 @@ fn section_header(look: &KylverLook, sec_key: String, section_title: &str) -> El
         )
 }
 
-/// Renders a single native Rune control row for a RuneShell [`SettingFieldSchema`].
 #[must_use]
 pub fn schema_field_row(
     state: &SettingsState,

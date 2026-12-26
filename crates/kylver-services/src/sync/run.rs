@@ -11,14 +11,6 @@ use super::execute::Execution;
 use super::plan::{Request, Target};
 
 impl SyncService {
-    /// Executes sync for all active targets (or a single explicit `target_filter`), writing changed
-    /// files atomically, guarding against conflicts on manually edited `write` targets (unless
-    /// `force` is `true`), updating the ledger and pre-first-touch backups, and firing reload
-    /// hooks only for targets whose files or GSettings actually changed.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Config`] if an explicit `target_filter` does not match any
-    /// discovered sync plugin, or [`ServiceError`] if persisting the state ledger fails.
     pub fn run(
         &self,
         target_filter: Option<&str>,

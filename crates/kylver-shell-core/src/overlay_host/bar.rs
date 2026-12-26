@@ -16,7 +16,6 @@ fn section_offset(section: BarSection, extent: f32, origin: f32, margin: f32) ->
     }
 }
 
-/// Shared bar geometry for translating anchors and laying out their popouts.
 #[derive(Clone, Copy)]
 pub(super) struct BarGeometry {
     edge: BarEdge,

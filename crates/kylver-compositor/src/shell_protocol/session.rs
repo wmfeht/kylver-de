@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Session, display power and keyboard requests from the manager.
-
 use kylver_core::{Action, DpmsMode};
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::DpmsMode as WireDpmsMode;
 use smithay::reexports::wayland_server::{Client, WEnum};

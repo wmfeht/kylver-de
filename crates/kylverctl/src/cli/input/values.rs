@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Value parsers for the input settings shared by the device subcommands.
-
 use std::ops::RangeInclusive;
 
 use kylver_tokens::{
@@ -9,10 +7,6 @@ use kylver_tokens::{
     MIN_ACCEL_SPEED, MIN_CURSOR_SIZE, MIN_REPEAT_DELAY_MS, MIN_REPEAT_RATE, MIN_SCROLL_FACTOR,
 };
 
-/// Parses a CLI boolean flag value (`true`/`false`, `on`/`off`, `yes`/`no`, `1`/`0`).
-///
-/// # Errors
-/// Returns a human-readable validation error if `raw` is not a recognized boolean literal.
 pub fn parse_cli_bool(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "on" | "yes" | "1" => Ok(true),
@@ -23,19 +17,10 @@ pub fn parse_cli_bool(raw: &str) -> Result<bool, String> {
     }
 }
 
-/// Parses and validates a pointer/touchpad acceleration speed in `-1.0..=1.0` (rejecting non-finite
-/// values).
-///
-/// # Errors
-/// Returns a human-readable validation error if `raw` is not a finite float in `-1.0..=1.0`.
 pub fn parse_accel_speed(raw: &str) -> Result<f64, String> {
     parse_input_factor(raw, "accel-speed", MIN_ACCEL_SPEED..=MAX_ACCEL_SPEED)
 }
 
-/// Parses and validates a scroll speed multiplier in `0.1..=10.0` (rejecting non-finite values).
-///
-/// # Errors
-/// Returns a human-readable validation error if `raw` is not a finite float in `0.1..=10.0`.
 pub fn parse_scroll_factor(raw: &str) -> Result<f64, String> {
     parse_input_factor(raw, "scroll-factor", MIN_SCROLL_FACTOR..=MAX_SCROLL_FACTOR)
 }
@@ -54,10 +39,6 @@ fn parse_input_factor(raw: &str, name: &str, range: RangeInclusive<f64>) -> Resu
     Ok(value)
 }
 
-/// Parses and validates a logical cursor pixel size in `16..=64`.
-///
-/// # Errors
-/// Returns a human-readable validation error if `raw` is not an integer in `16..=64`.
 pub fn parse_cursor_size(raw: &str) -> Result<u32, String> {
     IntegerSetting {
         name: "cursor size",
@@ -67,10 +48,6 @@ pub fn parse_cursor_size(raw: &str) -> Result<u32, String> {
     .parse(raw)
 }
 
-/// Parses and validates a keyboard repeat delay in milliseconds (`100..=2000`).
-///
-/// # Errors
-/// Returns a human-readable validation error if `raw` is not an integer in `100..=2000`.
 pub fn parse_repeat_delay(raw: &str) -> Result<i32, String> {
     IntegerSetting {
         name: "repeat-delay",
@@ -80,10 +57,6 @@ pub fn parse_repeat_delay(raw: &str) -> Result<i32, String> {
     .parse(raw)
 }
 
-/// Parses and validates a keyboard repeat rate in characters per second (`0..=200`).
-///
-/// # Errors
-/// Returns a human-readable validation error if `raw` is not an integer in `0..=200`.
 pub fn parse_repeat_rate(raw: &str) -> Result<i32, String> {
     IntegerSetting {
         name: "repeat-rate",

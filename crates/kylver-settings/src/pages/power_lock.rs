@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Power & Lock page — power profiles, battery telemetry & charge limit, lid/button actions,
-//! 4-stage idle pipeline, and lock screen appearance.
-
 use std::rc::Rc;
 
 use kylver_kit::KylverLook;
@@ -23,7 +20,6 @@ mod battery;
 mod idle;
 mod lock_keys;
 
-/// Searchable keywords for global settings search across the Power & Lock page.
 pub const SEARCH_KEYWORDS: &str = "power lock lock screen profile balanced performance saver battery health charge limit threshold lid close clamshell ac power button idle pipeline dim screensaver dpms display off suspend sleep stay awake inhibitor lockscreen clock media blur volume mute playback brightness keybinds";
 
 const POWER_PROFILE_META: SearchMeta = SearchMeta::new(
@@ -165,8 +161,6 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     out
 }
 
-/// Formats a `power-profiles-daemon` profile slug (`"power-saver"`, `"balanced"`, `"performance"`)
-/// into a human-friendly UI label.
 #[must_use]
 pub fn format_power_profile_label(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -192,7 +186,6 @@ pub fn format_power_profile_label(raw: &str) -> String {
     }
 }
 
-/// Formats a battery charge/discharge state into a short human-readable label.
 #[must_use]
 pub const fn format_battery_state(state: BatteryState) -> &'static str {
     match state {
@@ -206,7 +199,6 @@ pub const fn format_battery_state(state: BatteryState) -> &'static str {
     }
 }
 
-/// Formats a positive duration in seconds into a compact hours/minutes string (e.g. `"3h 20m"`).
 #[must_use]
 pub fn format_duration_hm(secs: u64) -> String {
     if secs < 60 {
@@ -222,7 +214,6 @@ pub fn format_duration_hm(secs: u64) -> String {
     }
 }
 
-/// Formats an idle pipeline stage timeout in seconds (`0` -> `"Disabled"`, `150` -> `"2m 30s"`).
 #[must_use]
 pub fn format_idle_stage_duration(secs: u64) -> String {
     if secs == 0 {
@@ -244,8 +235,6 @@ pub fn format_idle_stage_duration(secs: u64) -> String {
     parts.join(" ")
 }
 
-/// Inspects an [`IdleConfig`] and returns gentle, non-blocking warning messages when a later
-/// non-zero stage is scheduled earlier than an upstream non-zero stage.
 #[must_use]
 pub fn idle_pipeline_ordering_warnings(idle: &IdleConfig) -> Vec<String> {
     let mut warnings = Vec::new();

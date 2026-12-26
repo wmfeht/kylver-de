@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Built-in Rune `--scene` presets for the headless Kylver shell harness.
-//!
-//! Each scene dispatches `"scene"` via [`kylver_shell_core::ShellComponent::on_command`] on
-//! [`ComponentHost`], keeping scenes thread-isolated and compatible with parallel `cargo test` runs.
-
 use kylver_shell_core::ComponentHost;
 
 fn run_scene(host: &mut ComponentHost, name: &str) {
@@ -117,10 +112,8 @@ fn scene_recording(host: &mut ComponentHost) {
     run_scene(host, "recording");
 }
 
-/// Single named Rune `--scene` entry pairing a scene slug with its [`ComponentHost`] mutator.
 pub type SceneEntry = (&'static str, fn(&mut ComponentHost));
 
-/// Complete table of named Rune `--scene` presets exposed by `kylver-shell-harness`.
 pub const SCENES: &[SceneEntry] = &[
     ("bar", scene_bar),
     ("bar-floating", scene_bar_floating),

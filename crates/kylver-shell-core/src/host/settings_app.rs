@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Focus an existing Settings window or start the application.
-
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};

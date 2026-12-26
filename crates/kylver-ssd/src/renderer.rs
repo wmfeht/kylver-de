@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! CPU-only Rune Server-Side Decoration (SSD) instance builder and per-window dirty cache.
-//!
-//! [`SsdSceneBuilder`] runs a single shared [`rune::Runtime`] configured with
-//! [`FontSmoothing::Off`] and transparent root background so `kylver-ssd` remains 100% safe,
-//! CPU-only, and free of any Vulkan / `wgpu` / Smithay initialization. Compiled 128-byte
-//! [`rune::render::Instance`] slices and the shared `R8` [`rune::text::Atlas`] are borrowed via
-//! [`SsdFrameOutput`] (or [`SsdSceneBuilder::sync_window`] + [`SsdSceneBuilder::atlas`]) for
-//! direct submission inside `kylver-gpu`'s single-pass `rune::render::Renderer`.
-
 use std::collections::HashMap;
 use std::fmt;
 
@@ -25,17 +16,10 @@ use crate::hit_test::{
 };
 use crate::policy::{SsdMetrics, SsdTabItem, SsdWindowSpec, SsdWindowState};
 
-/// Borrowed compiled SSD draw instances and shared `R8` glyph atlas state for a single window.
-///
-/// Consumed directly by `kylver-gpu` inside the compositor's unified `rune::render::Renderer`
-/// pass with zero GPU initialization inside `kylver-ssd`.
 #[derive(Clone, Copy)]
 pub struct SsdFrameOutput<'a> {
-    /// Compiled 128-byte Rune draw instances in window-local logical coordinates.
     pub instances: &'a [Instance],
-    /// Shared CPU-rasterized `R8` glyph & SVG icon atlas.
     pub atlas: &'a Atlas,
-    /// Pending dirty `R8` atlas row range `(y_start, y_end)` awaiting GPU upload, if any.
     pub atlas_dirty: Option<(u32, u32)>,
 }
 
@@ -61,7 +45,6 @@ impl WindowSize {
     }
 }
 
-/// Cheap, copyable portion of the dirty signature, checked before comparing text or tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DecorationSignature {
     style: DecorationStyle,
@@ -92,7 +75,6 @@ impl DecorationSignature {
     }
 }
 
-/// Dirty-tracking cache signature for a single window's compiled SSD instance stream.
 struct SsdCacheKey {
     signature: DecorationSignature,
     title: String,
@@ -124,7 +106,6 @@ struct CachedWindowSsd {
     revision: u64,
 }
 
-/// Internal Rune view model updated on cache misses only.
 struct SsdViewState {
     style: DecorationStyle,
     state: SsdWindowState,
@@ -160,10 +141,6 @@ impl Default for SsdViewState {
     }
 }
 
-/// CPU-only Rune SSD layout engine and per-window [`Instance`] cache.
-///
-/// Unchanged windows return their cached `&[Instance]` slice immediately without running Rune
-/// layout, text shaping, or icon rasterization.
 pub struct SsdSceneBuilder {
     runtime: Runtime<SsdViewState>,
     scale: f32,
@@ -196,15 +173,11 @@ impl Default for SsdSceneBuilder {
 }
 
 impl SsdSceneBuilder {
-    /// Creates a new CPU-only [`SsdSceneBuilder`] at `1.0` logical output scale with
-    /// [`FontSmoothing::Off`].
     #[must_use]
     pub fn new() -> Self {
         Self::with_scale(1.0)
     }
 
-    /// Creates a new CPU-only [`SsdSceneBuilder`] at the given logical output `scale` with
-    /// [`FontSmoothing::Off`].
     #[must_use]
     pub fn with_scale(scale: f32) -> Self {
         let safe_scale = sanitize_scale(scale);
@@ -232,14 +205,11 @@ impl SsdSceneBuilder {
         }
     }
 
-    /// Returns the active output scale factor used when rasterizing text and vector icons.
     #[must_use]
     pub const fn scale(&self) -> f32 {
         self.scale
     }
 
-    /// Updates the logical output scale factor, invalidating cached per-window instances when the
-    /// scale changes.
     pub fn set_scale(&mut self, scale: f32) {
         let safe_scale = sanitize_scale(scale);
         if (self.scale - safe_scale).abs() < 0.001 {
@@ -249,47 +219,36 @@ impl SsdSceneBuilder {
         self.cache.clear();
     }
 
-    /// Returns the active [`FontSmoothing`] mode (always [`FontSmoothing::Off`]).
     #[must_use]
     pub fn font_smoothing(&self) -> FontSmoothing {
         self.runtime.font_smoothing()
     }
 
-    /// Returns the cumulative number of per-window cache hits (zero Rune relayout work).
     #[must_use]
     pub const fn cache_hits(&self) -> u64 {
         self.cache_hits
     }
 
-    /// Returns the cumulative number of per-window cache misses that rebuilt SSD instances.
     #[must_use]
     pub const fn cache_misses(&self) -> u64 {
         self.cache_misses
     }
 
-    /// Returns the number of windows currently tracked in the per-window instance cache.
     #[must_use]
     pub fn cached_window_count(&self) -> usize {
         self.cache.len()
     }
 
-    /// Returns the cached [`Instance`] slice for `id`, if synchronized.
     #[must_use]
     pub fn cached_instances(&self, id: WindowId) -> Option<&[Instance]> {
         self.cache.get(&id).map(|entry| entry.instances.as_slice())
     }
 
-    /// Returns the monotonic content revision for a synchronized window `window_id`, if cached.
-    ///
-    /// The revision starts at `1` on first build and advances only when the window's compiled
-    /// [`Instance`] slice is rebuilt on a cache miss, enabling downstream GPU hosts to skip
-    /// per-frame `memcmp` instance comparisons in `O(1)`.
     #[must_use]
     pub fn window_revision(&self, window_id: WindowId) -> Option<u64> {
         self.cache.get(&window_id).map(|entry| entry.revision)
     }
 
-    /// Returns a borrowed [`SsdFrameOutput`] for a previously synchronized window `id`.
     #[must_use]
     pub fn frame_output(&self, id: WindowId) -> Option<SsdFrameOutput<'_>> {
         let entry = self.cache.get(&id)?;
@@ -300,8 +259,6 @@ impl SsdSceneBuilder {
         })
     }
 
-    /// Synchronizes `spec` with the per-window dirty cache and returns a borrowed
-    /// [`SsdFrameOutput`] combining the compiled instances and shared atlas state.
     pub fn build_frame_output(
         &mut self,
         spec: &SsdWindowSpec,
@@ -320,15 +277,6 @@ impl SsdSceneBuilder {
         }
     }
 
-    /// Synchronizes `spec` into the per-window SSD instance cache and returns its compiled
-    /// [`Instance`] slice.
-    ///
-    /// - Returns `&[]` immediately for [`DecorationStyle::None`] or zero-sized rects without
-    ///   running Rune layout.
-    /// - When the window's dirty signature `(style, state, width_px, height_px, title, app_id,
-    ///   is_floating, is_maximized, hovered_zone, tabs, theme_revision, scale)` is unchanged and
-    ///   the shared glyph atlas has not been reset, returns the cached slice with **zero**
-    ///   allocations and **zero** Rune layout or text-shaping work.
     pub fn sync_window(
         &mut self,
         spec: &SsdWindowSpec,
@@ -339,12 +287,6 @@ impl SsdSceneBuilder {
             .0
     }
 
-    /// Synchronizes `spec` into the per-window SSD instance cache and returns both its compiled
-    /// [`Instance`] slice and its monotonic per-window content revision (`>= 1`).
-    ///
-    /// The returned revision stays identical across steady-state cache hits and advances whenever
-    /// the window's compiled instances are rebuilt (dirty signature change, scale change, or atlas
-    /// reset).
     pub fn sync_window_with_revision(
         &mut self,
         spec: &SsdWindowSpec,
@@ -395,35 +337,27 @@ impl SsdSceneBuilder {
             })
     }
 
-    /// Removes cached SSD instances for a closed/unmapped window.
     pub fn remove_window(&mut self, id: WindowId) {
         self.cache.remove(&id);
     }
 
-    /// Retains only cached windows for which `keep(window_id)` returns `true`.
     pub fn retain_windows(&mut self, mut keep: impl FnMut(WindowId) -> bool) {
         self.cache.retain(|&id, _| keep(id));
     }
 
-    /// Returns a shared reference to the CPU-rasterized `R8` glyph & icon [`Atlas`].
     #[must_use]
     pub const fn atlas(&self) -> &Atlas {
         &self.runtime.text.atlas
     }
 
-    /// Returns a mutable reference to the shared [`Atlas`] for direct submission to
-    /// `rune::render::Renderer::prepare_lists`.
     pub const fn atlas_mut(&mut self) -> &mut Atlas {
         &mut self.runtime.text.atlas
     }
 
-    /// Takes and clears the pending dirty `R8` glyph atlas row range `(y_start, y_end)`.
     pub fn take_atlas_dirty(&mut self) -> Option<(u32, u32)> {
         normalized_dirty(self.runtime.text.atlas.dirty.take())
     }
 
-    /// Invalidates all cached per-window instances and marks the populated `R8` glyph atlas for
-    /// full re-upload (called after `GPU_LOST` recovery or theme reload).
     pub fn invalidate_all(&mut self) {
         self.cache.clear();
         self.runtime.text.atlas.invalidate();

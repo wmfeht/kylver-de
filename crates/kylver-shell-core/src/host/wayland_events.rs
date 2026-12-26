@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Drain compositor events in order and route them to the appropriate host handlers.
-
 use std::time::Instant;
 
 use kylver_services::IdleNotificationKind;

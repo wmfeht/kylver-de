@@ -1,23 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-//! DRM plane transform, logical-to-physical coordinate, hotspot, and scanout rectangle helpers.
-
 use kylver_core::Rect;
 use kylver_gpu::{OutputScanoutCaps, OutputTransform};
 use smithay::utils::{Physical, Rectangle, Transform};
 
-/// Pure plan specifying how a plane transform is split between KMS hardware `"rotation"` and
-/// compositor/sprite pre-rotation so buffers are never double-rotated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PlaneTransformPlan {
-    /// Transform to pass on KMS `PlaneConfig::transform`.
     pub(super) kms_transform: Transform,
-    /// Residual transform that must be pre-baked into the buffer (`OutputTransform::Normal` when
-    /// the buffer already matches physical orientation or KMS hardware handles rotation).
     pub(super) pre_rotate: OutputTransform,
 }
 
-/// Inputs for mapping an output-local logical point into physical CRTC pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct LogicalPointTransform {
     pub(super) local_x: f64,
@@ -27,7 +19,6 @@ pub(super) struct LogicalPointTransform {
     pub(super) output_transform: OutputTransform,
 }
 
-/// Inputs for remapping a cursor hotspot inside a dumb buffer under a hardware KMS transform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BufferHotspotTransform {
     pub(super) hotspot: (i32, i32),
@@ -35,7 +26,6 @@ pub(super) struct BufferHotspotTransform {
     pub(super) kms_transform: Transform,
 }
 
-/// Converts a Smithay-free [`OutputTransform`] to a Smithay [`Transform`].
 pub(super) const fn output_transform_to_smithay(transform: OutputTransform) -> Transform {
     match transform {
         OutputTransform::Normal => Transform::Normal,
@@ -49,7 +39,6 @@ pub(super) const fn output_transform_to_smithay(transform: OutputTransform) -> T
     }
 }
 
-/// Converts a Smithay [`Transform`] to a Smithay-free [`OutputTransform`].
 pub(super) const fn map_smithay_transform(transform: Transform) -> OutputTransform {
     match transform {
         Transform::Normal => OutputTransform::Normal,
@@ -63,9 +52,6 @@ pub(super) const fn map_smithay_transform(transform: Transform) -> OutputTransfo
     }
 }
 
-/// Resolves whether a KMS plane can present a buffer with `buffer_transform` on an output with
-/// physical `output_transform` using hardware `"rotation"` (`supported_transforms`) or must fall
-/// back to pre-rotating pixels (`pre_rotate`) and passing `Transform::Normal` to KMS.
 pub(super) fn resolve_plane_transform_for_buffer(
     buffer_transform: OutputTransform,
     output_transform: OutputTransform,
@@ -91,8 +77,6 @@ pub(super) fn resolve_plane_transform_for_buffer(
     }
 }
 
-/// Maps an output-local logical pointer position into physical CRTC pixel coordinates accounting
-/// for fractional `scale` and `output_transform`.
 pub(super) fn map_point_logical_to_physical(spec: LogicalPointTransform) -> (i32, i32) {
     let eff_scale = if spec.scale.is_finite() && spec.scale > 0.0 {
         spec.scale
@@ -126,8 +110,6 @@ fn rotate_scaled_point(
     }
 }
 
-/// Remaps a hotspot inside a cursor dumb buffer when KMS rotates the hardware cursor plane by
-/// `kms_transform` in hardware.
 pub(super) fn map_buffer_hotspot_for_transform(spec: BufferHotspotTransform) -> (i32, i32) {
     let w = i32::try_from(spec.buffer_size.0.max(1)).unwrap_or(1);
     let h = i32::try_from(spec.buffer_size.1.max(1)).unwrap_or(1);

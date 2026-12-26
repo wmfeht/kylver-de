@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Relayed launcher commands and their JSON replies.
-
 use kylver_services::launcher::ResolvedRoute;
 use kylver_shell_core::{ShellAction, ShellDispatcher};
 use rune::Tx;
@@ -54,11 +52,6 @@ pub struct CommandCall<'a> {
 }
 
 impl StartMenuState {
-    /// Handles a relayed `launcher_command` (`toggle`, `show`, `summon`, `close`, `hide`,
-    /// `refresh`, `pin`, `unpin`, `clipboard-result`, `status`).
-    ///
-    /// # Errors
-    /// Returns an error string when `action` is unrecognized or required arguments are missing.
     pub fn handle_command(
         &mut self,
         action: &str,
@@ -326,7 +319,6 @@ impl StartMenuState {
         }))
     }
 
-    /// Returns a JSON summary of the launcher's current visibility, route, query, and counts.
     #[must_use]
     pub fn status_json(&self) -> serde_json::Value {
         let mode_label = if self.is_searching() {

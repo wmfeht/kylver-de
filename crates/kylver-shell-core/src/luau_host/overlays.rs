@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Panel placement, modal ownership and deferred lifecycle callbacks.
-
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -33,17 +31,11 @@ fn popup_monitor_size(output: &kylver_protocol::ipc::OutputSummary) -> (f32, f32
     ((w as f32 / scale).max(320.0), (h as f32 / scale).max(240.0))
 }
 
-/// Active standalone modal descriptor shared between [`RealHostBridge`], [`crate::ShellHost`],
-/// and the modal overlay surface.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveModal {
-    /// Extension ID owning the modal.
     pub ext_id: String,
-    /// Structured JSON arguments passed to `on_open` / `render_modal`.
     pub args: Value,
-    /// Optional target output connector name.
     pub monitor: Option<String>,
-    /// Modal presentation specification from the extension manifest.
     pub spec: ModalSpec,
 }
 
@@ -56,14 +48,12 @@ impl ActiveModal {
     }
 }
 
-/// Thread-safe handle storing the single currently active Luau modal (if any).
 #[derive(Clone, Debug, Default)]
 pub struct ActiveModalState {
     inner: Arc<Mutex<Option<ActiveModal>>>,
 }
 
 impl ActiveModalState {
-    /// Creates an empty [`ActiveModalState`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -77,7 +67,6 @@ impl ActiveModalState {
             .is_some_and(ActiveModal::is_protected)
     }
 
-    /// Returns a clone of the currently active modal, if any.
     #[must_use]
     pub fn get(&self) -> Option<ActiveModal> {
         self.inner
@@ -86,7 +75,6 @@ impl ActiveModalState {
             .clone()
     }
 
-    /// Sets the currently active modal, returning the previously active one if replaced.
     pub fn set(&self, modal: ActiveModal) -> Option<ActiveModal> {
         self.inner
             .lock()
@@ -94,7 +82,6 @@ impl ActiveModalState {
             .replace(modal)
     }
 
-    /// Clears the active modal, returning it if one was open.
     pub fn clear(&self) -> Option<ActiveModal> {
         self.inner
             .lock()
@@ -102,7 +89,6 @@ impl ActiveModalState {
             .take()
     }
 
-    /// Clears the active modal only when owned by `ext_id`, returning `true` if cleared.
     pub fn clear_if_ext(&self, ext_id: &str) -> bool {
         let mut guard = self
             .inner
@@ -116,7 +102,6 @@ impl ActiveModalState {
         }
     }
 
-    /// Returns `true` if a modal is currently active.
     #[must_use]
     pub fn is_open(&self) -> bool {
         self.inner
@@ -125,7 +110,6 @@ impl ActiveModalState {
             .is_some()
     }
 
-    /// Returns `true` if `ext_id` owns the currently active modal.
     #[must_use]
     pub fn is_active(&self, ext_id: &str) -> bool {
         self.inner
@@ -235,7 +219,6 @@ fn popup_bar(snap: &ShellSnapshot) -> (&BarConfig, f32) {
 }
 
 impl BarAnchorRegistry {
-    /// Resolve a Luau popup in the logical coordinate space of its host output.
     #[must_use]
     pub fn luau_panel_spec(
         &self,
@@ -246,8 +229,6 @@ impl BarAnchorRegistry {
         self.luau_panel_spec_for_bar(owner, popup_bar(snap), output)
     }
 
-    /// Resolve a popup for a host supplying the bar configuration and raw
-    /// chrome thickness directly, without a shell snapshot.
     #[must_use]
     pub fn luau_panel_spec_for_bar(
         &self,

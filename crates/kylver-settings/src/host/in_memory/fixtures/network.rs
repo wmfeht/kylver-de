@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Network profiles, interfaces and Bluetooth devices.
-
 use kylver_services::network::VpnConnection;
 use kylver_services::{
     BluetoothAdapter, BluetoothDevice, BluetoothSnapshot, ConnectivityState, NetworkDeviceInfo,

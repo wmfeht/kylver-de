@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Startup Apps page — manage XDG autostart `.desktop` applications launched at session login.
-
 use kylver_kit::{IconName, KylverLook, resolve_app_icon};
 use kylver_services::{AutostartEntry, AutostartSource, DesktopApp, NewAutostartSpec};
 use rune::{El, TextEdit, col, el, row, text};
@@ -18,7 +16,6 @@ use crate::state::SettingsState;
 mod picker;
 pub use picker::{StartupAppPickerState, app_matches_query};
 
-/// Searchable keywords for global settings search across the Startup Apps page.
 pub const SEARCH_KEYWORDS: &str = "startup autostart login xdg applications apps desktop session launch add terminal user system overridden";
 
 const TOOLBAR_META: SearchMeta = SearchMeta::new(
@@ -145,7 +142,6 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     out
 }
 
-/// Returns the human-readable source pill label for an [`AutostartSource`].
 #[must_use]
 pub const fn source_pill_label(source: AutostartSource) -> &'static str {
     match source {
@@ -155,7 +151,6 @@ pub const fn source_pill_label(source: AutostartSource) -> &'static str {
     }
 }
 
-/// Resolves a Lucide [`IconName`] for an [`AutostartEntry`].
 #[must_use]
 pub fn resolve_startup_icon(entry: &AutostartEntry) -> IconName {
     if entry.terminal {
@@ -169,8 +164,6 @@ pub fn resolve_startup_icon(entry: &AutostartEntry) -> IconName {
     }
 }
 
-/// Applies an installed [`DesktopApp`] selection into the Startup Apps inline creation draft
-/// fields.
 pub fn apply_installed_app_to_draft(state: &mut SettingsState, app: &DesktopApp) {
     let name = app.name.trim().to_owned();
     let exec = app.exec.trim().to_owned();
@@ -192,8 +185,6 @@ pub fn apply_installed_app_to_draft(state: &mut SettingsState, app: &DesktopApp)
         .insert(DRAFT_KEY_COMMENT.to_owned(), TextEdit::new(comment));
 }
 
-/// Reads the current inline creation form draft from `state` and submits a new user autostart
-/// entry via [`SettingsState::create_autostart`].
 pub fn submit_startup_add_form(state: &mut SettingsState) -> bool {
     let name = draft_text(state, DRAFT_KEY_NAME, &state.startup.draft_name)
         .trim()

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Live input changes and sparse input.toml updates.
-
 use kylver_core::Action;
 use kylver_protocol::ipc::{ControlResponse, InputCommand, KeyboardLayoutSnapshot};
 use kylver_tokens::{

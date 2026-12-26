@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Hardware display cutout / notch metadata loader (`/usr/share/kylver/display-cutouts.json`).
-//!
-//! On laptops with a top-center camera notch, the status bar raises its thickness to at least
-//! the notch floor (`max(bar_size, notch_floor)`) and shifts the center widget cluster beside
-//! the `right` zone so widgets never collide with the hardware cutout.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -15,25 +9,18 @@ use serde_json::Value;
 
 use crate::surface::BarEdge;
 
-/// Default Kylver platform path containing per-connector display cutout definitions.
 pub const DEFAULT_CUTOUTS_PATH: &str = "/usr/share/kylver/display-cutouts.json";
 
-/// Hardware cutout / notch specification for a single display connector.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NotchSpec {
-    /// Display connector name (e.g. `"eDP-1"`), or `"*"` for a wildcard fallback.
     #[serde(default)]
     pub connector: String,
-    /// Height (thickness) of the display cutout in logical pixels.
     #[serde(default, alias = "notch_height", alias = "bar_floor", alias = "top")]
     pub height: f32,
-    /// Optional width of the display cutout in logical pixels.
     #[serde(default, alias = "notch_width")]
     pub width: f32,
-    /// Screen edge where the cutout is located (defaults to [`BarEdge::Top`]).
     #[serde(default)]
     pub edge: BarEdge,
-    /// Optional explicit minimum bar thickness; defaults to [`Self::height`] when unset.
     #[serde(default, alias = "min_bar_height", alias = "floor")]
     pub notch_floor: Option<f32>,
 }
@@ -47,15 +34,11 @@ fn sanitize_positive_f32(value: f32) -> f32 {
 }
 
 impl NotchSpec {
-    /// Returns the effective minimum bar thickness (in logical pixels) required to clear the
-    /// hardware cutout.
     #[must_use]
     pub fn effective_floor(&self) -> f32 {
         sanitize_positive_f32(self.notch_floor.unwrap_or(self.height))
     }
 
-    /// Raises `bar_size` to `max(bar_size, notch_floor)` when the bar occupies the same edge as
-    /// the display cutout.
     #[must_use]
     pub fn effective_bar_size(&self, bar_edge: BarEdge, bar_size: f32) -> f32 {
         let base = sanitize_positive_f32(bar_size);
@@ -66,8 +49,6 @@ impl NotchSpec {
         }
     }
 
-    /// Returns `true` when a bar placed along `bar_edge` at `bar_size` should shift its center
-    /// cluster beside the `right` zone to avoid overlapping a top-center hardware notch.
     #[must_use]
     pub fn center_beside_right(&self, bar_edge: BarEdge, bar_size: f32) -> bool {
         bar_edge == BarEdge::Top
@@ -78,21 +59,17 @@ impl NotchSpec {
     }
 }
 
-/// Collection of per-connector hardware display cutout specs loaded from Kylver platform metadata.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayCutouts {
     by_connector: BTreeMap<String, NotchSpec>,
 }
 
 impl DisplayCutouts {
-    /// Creates an empty cutout map (no notched displays).
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
     }
 
-    /// Loads cutouts from [`DEFAULT_CUTOUTS_PATH`], gracefully returning an empty table if the
-    /// file does not exist or cannot be parsed.
     #[must_use]
     pub fn load_default() -> Self {
         let path = Path::new(DEFAULT_CUTOUTS_PATH);
@@ -112,23 +89,12 @@ impl DisplayCutouts {
         }
     }
 
-    /// Loads and parses display cutouts from an arbitrary JSON file path.
-    ///
-    /// # Errors
-    /// Returns an error if the file cannot be read or contains invalid JSON.
     pub fn from_path(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
         Self::from_json(&raw)
     }
 
-    /// Parses display cutouts JSON supporting:
-    /// - Object map keyed by connector name: `{ "eDP-1": { "height": 37, "width": 200 } }`
-    /// - Wrapped object: `{ "cutouts": [...] }` or `{ "displays": { ... } }`
-    /// - Top-level array: `[ { "connector": "eDP-1", "height": 37 } ]`
-    ///
-    /// # Errors
-    /// Returns an error if `raw` is not valid JSON or has an unsupported top-level type.
     pub fn from_json(raw: &str) -> Result<Self, String> {
         let value: Value =
             serde_json::from_str(raw).map_err(|err| format!("invalid cutouts JSON: {err}"))?;
@@ -137,26 +103,22 @@ impl DisplayCutouts {
         Ok(Self { by_connector })
     }
 
-    /// Inserts or replaces a cutout specification for its connector name.
     pub fn insert(&mut self, spec: NotchSpec) {
         if !spec.connector.is_empty() {
             self.by_connector.insert(spec.connector.clone(), spec);
         }
     }
 
-    /// Returns `true` if no display cutouts are registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.by_connector.is_empty()
     }
 
-    /// Returns the number of configured connector cutout specs.
     #[must_use]
     pub fn len(&self) -> usize {
         self.by_connector.len()
     }
 
-    /// Looks up the [`NotchSpec`] for `connector`, falling back to a `"*"` wildcard entry if set.
     #[must_use]
     pub fn get(&self, connector: &str) -> Option<&NotchSpec> {
         self.by_connector
@@ -164,8 +126,6 @@ impl DisplayCutouts {
             .or_else(|| self.by_connector.get("*"))
     }
 
-    /// Computes the effective bar thickness for `connector` along `bar_edge`, raising `bar_size`
-    /// to at least the connector's notch floor when present.
     #[must_use]
     pub fn effective_bar_size(&self, connector: &str, bar_edge: BarEdge, bar_size: f32) -> f32 {
         let base = sanitize_positive_f32(bar_size);
@@ -173,8 +133,6 @@ impl DisplayCutouts {
             .map_or(base, |spec| spec.effective_bar_size(bar_edge, base))
     }
 
-    /// Returns `true` when `connector` has a top hardware notch requiring the center bar cluster
-    /// to be shifted beside the `right` zone.
     #[must_use]
     pub fn center_beside_right(&self, connector: &str, bar_edge: BarEdge, bar_size: f32) -> bool {
         self.get(connector)

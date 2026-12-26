@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Thumb grabs, track jumps, and instant scrolling during a drag.
-
 use std::time::Duration;
 
 use rune::{Drag, Phase, Tx};
@@ -44,7 +42,6 @@ impl Inner {
         tx.scroll_to_instant(target, offset[0], offset[1]);
     }
 
-    /// Return true for a thumb grab. A track press instead jumps to center the thumb.
     fn begin_drag(&self, along: f32, start: f32, len: f32) -> bool {
         let was_held = self.held();
         self.dragging.set(true);

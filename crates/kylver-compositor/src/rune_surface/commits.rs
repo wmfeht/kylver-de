@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Retention and eviction of pending Rune atlas updates.
-
 use kylver_protocol::shm_ring::{FrameCommitMeta, RING_SLOTS};
 
 fn evict_slot(
@@ -19,14 +17,6 @@ fn evict_slot(
     });
 }
 
-/// Replaces `pending_commit` with `meta`, preserving any superseded commit carrying dirty `R8`
-/// glyph atlas rows in a distinct valid ring slot when `has_ring` is `true` (strictly capped at
-/// `RING_SLOTS - 1`).
-///
-/// Returns every commit that is no longer retained (evicted because its slot was overwritten,
-/// evicted by the `RING_SLOTS - 1` capacity bound, or carrying no retainable dirty atlas rows) so
-/// the caller immediately emits `frame_done` for those commits while deferring `frame_done` for
-/// retained commits until `MemfdPanelHost` reads their ring slots.
 pub(crate) fn coalesce_pending_commit(
     pending_commit: &mut Option<FrameCommitMeta>,
     superseded_atlas_commits: &mut Vec<FrameCommitMeta>,

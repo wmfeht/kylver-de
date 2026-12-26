@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Anchored popup coordination, bar widget anchor tracking, and floating tooltip timing state
-//! machine for `kylver_shell_v1` panels.
-//!
-//! All coordinates are expressed in output-local logical points so anchored cards, keyboard
-//! panels, and tooltips map directly onto `kylver_shell_panel_v1.set_geometry`.
-
 mod anchors;
 mod bar;
 mod bleed;
@@ -50,11 +44,8 @@ pub use typography::{
 
 use crate::surface::{BarEdge, KeyboardMode, OutputInfo};
 
-// ============================================================================
 // Floating Tooltip State Machine & Coordinator
-// ============================================================================
 
-/// Computes the clamped floating tooltip rectangle `offset` px off `anchor_rect`.
 #[must_use]
 pub fn compute_tooltip_rect(
     anchor_rect: LogicalRect,
@@ -67,8 +58,6 @@ pub fn compute_tooltip_rect(
         .at_edge(bar_edge)
 }
 
-/// Thread-safe, GPU-free floating tooltip coordinator driven by `calloop` timers inside
-/// [`crate::ShellHost`].
 #[derive(Debug)]
 pub struct TooltipManager {
     machine: Mutex<TooltipStateMachine>,
@@ -83,7 +72,6 @@ impl Default for TooltipManager {
 }
 
 impl TooltipManager {
-    /// Creates a new [`TooltipManager`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -108,7 +96,6 @@ impl TooltipManager {
         cmd
     }
 
-    /// Returns the pending or visible [`TooltipRequest`], if any.
     #[must_use]
     pub fn pending_or_visible_request(&self) -> Option<TooltipRequest> {
         match self.state().phase() {
@@ -119,50 +106,41 @@ impl TooltipManager {
         }
     }
 
-    /// Returns `true` when the tooltip is currently in [`TooltipPhase::Visible`].
     #[must_use]
     pub fn is_visible(&self) -> bool {
         self.state().is_visible()
     }
 
-    /// Returns the currently visible tooltip request, if any.
     #[must_use]
     pub fn visible_request(&self) -> Option<TooltipRequest> {
         self.state().visible_request().cloned()
     }
 
-    /// Returns the next timer deadline required by the tooltip state machine, or `None` when idle.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
         self.state().next_deadline()
     }
 
-    /// Records a pointer hover entry and updates tracked tooltip geometry when shown immediately.
     pub fn hover_enter(&self, request: TooltipRequest, now: Instant) -> TooltipCommand {
         self.transition(|state| state.on_hover_enter(request, now))
     }
 
-    /// Refreshes hover liveness for `owner_id`.
     pub fn hover_heartbeat(&self, owner_id: &str, now: Instant) {
         self.state().on_hover_heartbeat(owner_id, now);
     }
 
-    /// Records a pointer hover leave for `owner_id`.
     pub fn hover_leave(&self, owner_id: &str, now: Instant) -> TooltipCommand {
         self.transition(|state| state.on_hover_leave(owner_id, now))
     }
 
-    /// Advances reveal/cooldown timers to `now`.
     pub fn tick(&self, now: Instant) -> TooltipCommand {
         self.transition(|state| state.tick(now))
     }
 
-    /// Runs the 100 ms stale-hover watchdog check.
     pub fn watchdog_tick(&self, now: Instant, hover_alive: bool) -> TooltipCommand {
         self.transition(|state| state.watchdog_tick(now, hover_alive))
     }
 
-    /// Synchronizes an active pending or visible tooltip's text for `(monitor_global_id, is_panel)`.
     pub fn sync_owner_texts_for_surface(
         &self,
         monitor_global_id: Option<u32>,
@@ -184,17 +162,13 @@ impl TooltipManager {
         (changed, cmd)
     }
 
-    /// Immediately dismisses any visible or pending tooltip.
     pub fn dismiss(&self, now: Instant, preserve_warm: bool) -> TooltipCommand {
         self.transition(|state| state.dismiss(now, preserve_warm))
     }
 }
 
-// ============================================================================
 // Anchored PopupCard, KeyboardPanel & PopupCoordinator
-// ============================================================================
 
-/// Computes the top-left `(x, y)` origin of a bar surface in output-local logical coordinates.
 #[must_use]
 pub fn bar_surface_origin(
     edge: BarEdge,
@@ -205,8 +179,6 @@ pub fn bar_surface_origin(
     bar_surface_origin_with_bleed(edge, bar_thickness, floating_margins, monitor_size, 0.0)
 }
 
-/// Computes the top-left `(x, y)` origin of a bar surface accounting for optional floating
-/// margins and shadow bleed expansion.
 #[must_use]
 pub fn bar_surface_origin_with_bleed(
     edge: BarEdge,
@@ -218,7 +190,6 @@ pub fn bar_surface_origin_with_bleed(
     BarGeometry::new(edge, bar_thickness, monitor_size).origin(floating_margins, shadow_bleed)
 }
 
-/// Translates a bar-local bounding box into output-local logical coordinates.
 #[must_use]
 pub fn translate_bar_rect_to_monitor(
     bar_local_rect: LogicalRect,
@@ -237,8 +208,6 @@ pub fn translate_bar_rect_to_monitor(
     )
 }
 
-/// Translates a bar-local bounding box into output-local logical coordinates, accounting for
-/// active shadow bleed expansion.
 #[must_use]
 pub fn translate_bar_rect_to_monitor_with_bleed(
     bar_local_rect: LogicalRect,
@@ -263,8 +232,6 @@ pub fn translate_bar_rect_to_monitor_with_bleed(
     }
 }
 
-/// Computes a section-aware fallback anchor rectangle in output-local coordinates when no live
-/// `El::on_layout` bounding box has been captured yet.
 #[must_use]
 pub fn fallback_anchor_for_section(
     section: BarSection,
@@ -281,8 +248,6 @@ pub fn fallback_anchor_for_section(
     )
 }
 
-/// Computes an anchored popup or panel card rectangle clamped within `monitor_size` with `gaps_out`
-/// screen-edge margins.
 #[must_use]
 pub fn compute_popup_rect(
     anchor_rect: LogicalRect,
@@ -299,9 +264,6 @@ pub fn compute_popup_rect(
     )
 }
 
-/// Coordinates single-active-popup state, `active_popout_owner` tracking, focus priming,
-/// single-click bar-strip forwarding, secondary-monitor dismiss helpers, and `Tab` / `Shift+Tab`
-/// same-section panel cycling.
 #[derive(Clone, Debug, Default)]
 pub struct PopupCoordinator {
     active: Option<ActivePopout>,
@@ -309,31 +271,26 @@ pub struct PopupCoordinator {
 }
 
 impl PopupCoordinator {
-    /// Creates an empty [`PopupCoordinator`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns the currently active popout, if any.
     #[must_use]
     pub const fn active(&self) -> Option<&ActivePopout> {
         self.active.as_ref()
     }
 
-    /// Returns the resolved output-local card rectangle for the currently active popout, if any.
     #[must_use]
     pub fn active_rect(&self) -> Option<LogicalRect> {
         self.active.as_ref().map(|a| a.kind.card_rect())
     }
 
-    /// Returns the ID of the bar widget currently owning an open popup/panel.
     #[must_use]
     pub fn active_popout_owner(&self) -> Option<&str> {
         self.active.as_ref().map(|a| a.kind.owner_id())
     }
 
-    /// Returns the optional sub-panel / popup content identifier for the active popout, if any.
     #[must_use]
     pub fn active_content_panel_id(&self) -> Option<&str> {
         self.active
@@ -348,7 +305,6 @@ impl PopupCoordinator {
             .map(|a| (a.kind.owner_id().to_owned(), a.content_panel_id.clone()))
     }
 
-    /// Looks up a registered [`BarHitTarget`] for `owner_id` on `monitor_global_id`.
     #[must_use]
     pub fn find_bar_target(
         &self,
@@ -366,8 +322,6 @@ impl PopupCoordinator {
             })
     }
 
-    /// Requests opening (or toggling) a popup or keyboard panel, enforcing the single-active-popup
-    /// invariant.
     pub fn request_popout(
         &mut self,
         kind: PopoutKind,
@@ -377,12 +331,6 @@ impl PopupCoordinator {
         self.request_popout_with_content_id(kind, None, toggle_if_same, now)
     }
 
-    /// Requests opening (or toggling) a popup or keyboard panel with an optional sub-panel
-    /// `content_panel_id`, enforcing the single-active-popup invariant.
-    ///
-    /// When `toggle_if_same` is `true`, an existing popout owned by the same extension toggles off
-    /// only when its normalized `content_panel_id` also matches; switching to a different sub-panel
-    /// within the same extension returns [`PopoutTransition::Replaced`].
     pub fn request_popout_with_content_id(
         &mut self,
         kind: PopoutKind,
@@ -414,8 +362,6 @@ impl PopupCoordinator {
         PopoutTransition::Opened { active }
     }
 
-    /// Convenience helper for opening or toggling an anchored popup card using default top bar
-    /// thickness (`30px`) and gaps (`8px`).
     pub fn request_anchored_card(
         &mut self,
         owner_id: impl Into<String>,
@@ -448,12 +394,10 @@ impl PopupCoordinator {
         self.request_popout(PopoutKind::Card(spec), true, now)
     }
 
-    /// Dismisses the currently active popout, returning it if one was open.
     pub fn dismiss(&mut self) -> Option<ActivePopout> {
         self.active.take()
     }
 
-    /// Dismisses the active popout only if it is owned by `owner_id`.
     pub fn dismiss_if_owner(&mut self, owner_id: &str) -> bool {
         if self.active_popout_owner() == Some(owner_id) {
             self.active = None;
@@ -463,12 +407,6 @@ impl PopupCoordinator {
         }
     }
 
-    /// Dismisses the active popout for a `close_panel` / `close_popup` request issued by `ext_id`.
-    ///
-    /// - When `panel_id` is `None` or blank, dismisses any currently active popout.
-    /// - When `panel_id` is `Some(req)`, dismisses if the active popout is directly owned by `req`,
-    ///   OR if it is owned by `ext_id` and either `req == ext_id` or `active.content_panel_id`
-    ///   matches `req`.
     pub fn dismiss_if_owner_or_content(&mut self, ext_id: &str, panel_id: Option<&str>) -> bool {
         let Some(req) = panel_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return self.dismiss().is_some();
@@ -487,7 +425,6 @@ impl PopupCoordinator {
         }
     }
 
-    /// Dismisses the active popout if it is anchored on `monitor_global_id`.
     pub fn dismiss_for_monitor(&mut self, monitor_global_id: u32) -> Option<ActivePopout> {
         if self
             .active
@@ -500,8 +437,6 @@ impl PopupCoordinator {
         }
     }
 
-    /// Advances the 75 ms [`KeyboardMode::Exclusive`] → [`KeyboardMode::OnDemand`] focus-priming
-    /// state machine to `now`. Returns `true` on the transition into `OnDemand`.
     pub fn advance_focus_prime(&mut self, now: Instant) -> bool {
         let Some(active) = &mut self.active else {
             return false;
@@ -515,7 +450,6 @@ impl PopupCoordinator {
         false
     }
 
-    /// Registers or updates a hit-testable bar widget target.
     pub fn register_bar_target(&mut self, target: BarHitTarget) {
         if let Some(existing) = self.bar_targets.iter_mut().find(|t| {
             t.owner_id == target.owner_id && t.monitor_global_id == target.monitor_global_id
@@ -526,13 +460,11 @@ impl PopupCoordinator {
         }
     }
 
-    /// Removes all registered bar hit targets associated with `monitor_global_id`.
     pub fn clear_bar_targets_for_monitor(&mut self, monitor_global_id: Option<u32>) {
         self.bar_targets
             .retain(|t| t.monitor_global_id != monitor_global_id);
     }
 
-    /// Resolves a click at `(x, y)` on the active panel's fullscreen dismiss backdrop.
     #[must_use]
     pub fn handle_backdrop_click(&self, x: f32, y: f32) -> BackdropClickOutcome {
         let Some(active) = &self.active else {
@@ -565,8 +497,6 @@ impl PopupCoordinator {
         BackdropClickOutcome::Dismiss
     }
 
-    /// Cycles to the next (`forward = true`, `Tab`) or previous (`forward = false`, `Shift+Tab`)
-    /// panel-capable widget in the same [`BarSection`] on the active panel's monitor.
     #[must_use]
     pub fn cycle_same_section_panel(&self, forward: bool) -> Option<&BarHitTarget> {
         let active = self.active.as_ref()?;
@@ -597,7 +527,6 @@ impl PopupCoordinator {
         peers.get(next_idx).copied()
     }
 
-    /// Returns all connected secondary outputs excluding the active panel's monitor.
     #[must_use]
     pub fn secondary_dismiss_monitors<'a>(
         &self,
@@ -616,7 +545,6 @@ impl PopupCoordinator {
     }
 }
 
-/// Returns `true` if output-local point `(x, y)` lies inside the bar's screen-edge strip.
 #[must_use]
 pub fn is_point_in_bar_strip(
     x: f32,

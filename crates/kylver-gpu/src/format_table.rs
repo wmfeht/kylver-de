@@ -1,82 +1,50 @@
 // SPDX-License-Identifier: MIT
 
-//! Bidirectional Linux DRM FourCC, Wayland `wl_shm`, Vulkan (`vk::Format`), and `wgpu`
-//! (`wgpu::TextureFormat`) pixel format table for client buffer ingestion.
-//!
-//! This module is 100% safe Rust and completely free of Smithay/Wayland server types so
-//! `kylver-gpu` stays decoupled from protocol bindings.
-
 use ash::vk;
 
 pub use crate::dmabuf_bridge::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888};
 
-/// DRM FourCC for little-endian `B8G8R8X8` (`XR24`, opaque variant of [`DRM_FORMAT_ARGB8888`]).
 pub const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 
-/// DRM FourCC for little-endian `R8G8B8X8` (`XB24`, opaque variant of [`DRM_FORMAT_ABGR8888`]).
 pub const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 
-/// DRM FourCC for little-endian `A2R10G10B10` (`AR30`).
 pub const DRM_FORMAT_ARGB2101010: u32 = u32::from_le_bytes(*b"AR30");
 
-/// DRM FourCC for little-endian `X2R10G10B10` (`XR30`, opaque variant of
-/// [`DRM_FORMAT_ARGB2101010`]).
 pub const DRM_FORMAT_XRGB2101010: u32 = u32::from_le_bytes(*b"XR30");
 
-/// DRM FourCC for little-endian `A2B10G10R10` (`AB30`).
 pub const DRM_FORMAT_ABGR2101010: u32 = u32::from_le_bytes(*b"AB30");
 
-/// DRM FourCC for little-endian `X2B10G10R10` (`XB30`, opaque variant of
-/// [`DRM_FORMAT_ABGR2101010`]).
 pub const DRM_FORMAT_XBGR2101010: u32 = u32::from_le_bytes(*b"XB30");
 
-/// DRM FourCC for little-endian `R16G16B16A16F` (`AB4H`, 64-bit half-float RGBA).
 pub const DRM_FORMAT_ABGR16161616F: u32 = u32::from_le_bytes(*b"AB4H");
 
-/// DRM FourCC for little-endian `R16G16B16X16F` (`XB4H`, opaque variant of
-/// [`DRM_FORMAT_ABGR16161616F`]).
 pub const DRM_FORMAT_XBGR16161616F: u32 = u32::from_le_bytes(*b"XB4H");
 
-/// Wayland `wl_shm::Format::Argb8888` wire code (`0`).
 pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 
-/// Wayland `wl_shm::Format::Xrgb8888` wire code (`1`).
 pub const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 
-/// Bidirectional pixel format metadata for an imported Wayland client buffer (DMA-BUF or
-/// `wl_shm`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientFormatInfo {
-    /// Linux DRM FourCC code (little-endian ASCII bytes, e.g. `AR24`, `XR24`, `AB24`, `XB24`).
     pub fourcc: u32,
-    /// Vulkan image format used for `VkImage` creation on DMA-BUF import.
     pub vk_format: vk::Format,
-    /// Corresponding `wgpu::TextureFormat` used for `wgpu::Texture` wrapping and shader sampling.
     pub wgpu_format: wgpu::TextureFormat,
-    /// Whether the source format carries an undefined `X` channel that the compositor shader must
-    /// treat as opaque (`alpha = 1.0`).
     pub is_opaque: bool,
-    /// Bytes per pixel for single-plane packed formats.
     pub bytes_per_pixel: u32,
 }
 
 impl ClientFormatInfo {
-    /// Returns `true` when `wgpu` samples this format through a red/blue-swapped 10-bit view
-    /// (`A2R10G10B10_UNORM_PACK32` viewed as `wgpu::TextureFormat::Rgb10a2Unorm` /
-    /// `A2B10G10R10_UNORM_PACK32`), indicating the compositor shader should swap R and B channels.
     #[must_use]
     pub const fn swaps_red_blue(&self) -> bool {
         matches!(self.vk_format, vk::Format::A2R10G10B10_UNORM_PACK32)
     }
 
-    /// Returns the DRM FourCC decoded as 4 little-endian ASCII bytes (for diagnostics/logging).
     #[must_use]
     pub const fn fourcc_bytes(&self) -> [u8; 4] {
         self.fourcc.to_le_bytes()
     }
 }
 
-/// Complete table of supported little-endian client buffer pixel formats.
 pub const CLIENT_FORMAT_TABLE: &[ClientFormatInfo] = &[
     ClientFormatInfo {
         fourcc: DRM_FORMAT_ARGB8888,
@@ -150,8 +118,6 @@ pub const CLIENT_FORMAT_TABLE: &[ClientFormatInfo] = &[
     },
 ];
 
-/// Maps a Linux DRM FourCC code to its [`ClientFormatInfo`], returning `None` for unsupported
-/// formats.
 #[must_use]
 pub const fn fourcc_to_client_format(fourcc: u32) -> Option<ClientFormatInfo> {
     let mut i = 0;
@@ -165,10 +131,6 @@ pub const fn fourcc_to_client_format(fourcc: u32) -> Option<ClientFormatInfo> {
     None
 }
 
-/// Maps a `(vk::Format, is_opaque)` pair back to its corresponding [`ClientFormatInfo`].
-///
-/// sRGB Vulkan variants (`B8G8R8A8_SRGB`, `R8G8B8A8_SRGB`) map to the same DRM FourCC family as
-/// their linear/UNORM counterparts.
 #[must_use]
 pub const fn vk_format_to_client_format(
     vk_format: vk::Format,
@@ -191,11 +153,6 @@ pub const fn vk_format_to_client_format(
     None
 }
 
-/// Maps a `(wgpu::TextureFormat, is_opaque)` pair to its canonical [`ClientFormatInfo`].
-///
-/// For `Rgb10a2Unorm`, this selects the native Vulkan `A2B10G10R10_UNORM_PACK32` entry
-/// (`ABGR2101010` / `XBGR2101010`), which matches `wgpu`'s channel order without red/blue
-/// swizzling.
 #[must_use]
 pub const fn wgpu_format_to_client_format(
     format: wgpu::TextureFormat,
@@ -208,11 +165,6 @@ pub const fn wgpu_format_to_client_format(
     fourcc_to_client_format(fourcc)
 }
 
-/// Maps a `(wgpu::TextureFormat, is_opaque)` pair to its canonical Linux DRM FourCC code.
-///
-/// Both UNORM and sRGB 8-bit formats map to their corresponding DRM FourCC family (`AR24`/`XR24`
-/// for BGRA, `AB24`/`XB24` for RGBA), `Rgb10a2Unorm` maps to `AB30`/`XB30`, and `Rgba16Float` maps
-/// to `AB4H`/`XB4H`.
 #[must_use]
 pub const fn wgpu_format_to_fourcc(format: wgpu::TextureFormat, is_opaque: bool) -> Option<u32> {
     match (format, is_opaque) {
@@ -236,24 +188,16 @@ pub const fn wgpu_format_to_fourcc(format: wgpu::TextureFormat, is_opaque: bool)
     }
 }
 
-/// Supported Wayland `wl_shm` CPU pixel formats for [`crate::ShmTextureCache`] uploads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShmPixelFormat {
-    /// Little-endian `[B, G, R, A]` (`WL_SHM_FORMAT_ARGB8888` / `AR24`).
     Argb8888,
-    /// Little-endian `[B, G, R, X]` (`WL_SHM_FORMAT_XRGB8888` / `XR24`, opaque).
     Xrgb8888,
-    /// Little-endian `[R, G, B, A]` (`AB24`).
     Abgr8888,
-    /// Little-endian `[R, G, B, X]` (`XB24`, opaque).
     Xbgr8888,
-    /// Little-endian `R16G16B16A16F` (`AB4H`, 64-bit half-float RGBA).
     Rgba16Float,
 }
 
 impl ShmPixelFormat {
-    /// Converts a Wayland `wl_shm::Format` raw `u32` code (where `0 = Argb8888`, `1 = Xrgb8888`,
-    /// and all other codes equal their DRM FourCC) into a [`ShmPixelFormat`].
     #[must_use]
     pub const fn from_wl_shm_code(code: u32) -> Option<Self> {
         match code {
@@ -265,7 +209,6 @@ impl ShmPixelFormat {
         }
     }
 
-    /// Converts a Linux DRM FourCC code into a [`ShmPixelFormat`] if supported for SHM uploads.
     #[must_use]
     pub const fn from_fourcc(fourcc: u32) -> Option<Self> {
         match fourcc {
@@ -278,7 +221,6 @@ impl ShmPixelFormat {
         }
     }
 
-    /// Returns the Linux DRM FourCC corresponding to this SHM pixel format.
     #[must_use]
     pub const fn to_fourcc(self) -> u32 {
         match self {
@@ -290,7 +232,6 @@ impl ShmPixelFormat {
         }
     }
 
-    /// Returns the full [`ClientFormatInfo`] metadata for this SHM pixel format.
     #[must_use]
     pub const fn to_client_format(self) -> ClientFormatInfo {
         match self {
@@ -332,13 +273,11 @@ impl ShmPixelFormat {
         }
     }
 
-    /// Returns `true` if this SHM format ignores the alpha channel (`Xrgb8888` / `Xbgr8888`).
     #[must_use]
     pub const fn is_opaque(self) -> bool {
         matches!(self, Self::Xrgb8888 | Self::Xbgr8888)
     }
 
-    /// Returns the byte width of one pixel.
     #[must_use]
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {

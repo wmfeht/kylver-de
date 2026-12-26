@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Normalize, match, and deliver an incoming notification.
-
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::notifications::images::{NotificationImageResolver, ResolvedNotificationImages};
@@ -217,8 +215,6 @@ impl PreparedNotification {
 }
 
 impl NotificationStore {
-    /// Ingests an incoming notification, resolving markup, images, rules, replacement/dedup,
-    /// expiry deadlines, and history persistence.
     pub fn ingest(
         &mut self,
         mut incoming: IncomingNotification,

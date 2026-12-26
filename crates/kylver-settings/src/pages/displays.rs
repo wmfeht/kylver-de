@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Page 7: Displays & Color — multi-monitor arrangement canvas with snapping & quick alignment,
-//! 15-second revert safety banner, mode/scale/rotation/mirroring controls, internal backlight &
-//! external DDC/CI brightness, and Night Light color temperature & scheduling.
-
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -49,13 +45,10 @@ pub use selected::{
 };
 pub(crate) use target_bar::target_bar;
 
-/// Searchable keywords for global settings search across the Displays & Color page.
 pub const SEARCH_KEYWORDS: &str = "displays display monitors monitor arrangement position align snap left right top center resolution refresh rate hz high refresh 120hz 144hz 240hz vrr variable refresh rate adaptive sync freesync gsync scale scaling rotation transform orientation mirror duplicate tearing screen tearing async page flip vsync low latency gaming brightness backlight ddc internal external night light color temperature kelvin warm amber schedule sunset sunrise custom manual ctm hdr high dynamic range pq st2084 bt2020 10-bit sdr white nits gamma 2.2 2.4 eotf tone mapping bt2390 inverse tone map autohdr peak luminance calibration per-window screenshot streaming recording discord";
 
 const SLIDER_PREVIEW_WIDTH: f32 = 176.0;
 
-/// Returns `true` if `output` is enabled and renders an independent desktop surface (not mirroring
-/// another output).
 #[must_use]
 pub fn is_independent_output(output: &OutputSummary) -> bool {
     output.enabled

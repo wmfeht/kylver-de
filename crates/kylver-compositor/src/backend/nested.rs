@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Nested windowed dev backend (`winit` + `wgpu::Surface` Stage B pipeline).
-//!
-//! Runs `kylver` inside an existing host Wayland/X11 desktop session for rapid local iteration
-//! without switching TTYs, presenting directly through the exact same Stage B single-pass
-//! [`crate::backend::scene::StageBSceneHost`] + [`kylver_gpu::MemfdPanelHost`] (`InternalTexture`
-//! mode) + `kylver-ssd` + frosted-glass backdrop blur pipeline as bare-metal DRM/KMS.
-//!
-//! This module is 100% safe Rust (zero `unsafe` blocks).
-
 mod adapter;
 mod bootstrap;
 mod dpms;
@@ -49,13 +40,6 @@ use winit::{
     keyboard::PhysicalKey,
 };
 
-/// Applies a translated [`NestedEvent`] to [`KylverState`], [`SsdHoverState`], and
-/// [`SsdButtonTracker`], routing SSD hover updates and pointer chrome actions while keeping
-/// press/release pairs symmetric and respecting active grabs, `Mod+Drag`, popups, and obstructing
-/// shell panels.
-///
-/// For stateful DPMS wake-keystroke grace and matching key-release suppression across multiple
-/// events, use [`apply_nested_event_with_dpms`].
 pub fn apply_nested_event(
     event: NestedEvent,
     state: &mut KylverState,
@@ -75,10 +59,6 @@ pub fn apply_nested_event(
     )
 }
 
-/// Applies a translated [`NestedEvent`] using a persistent [`DpmsController`] and monotonic
-/// timestamp `now`, mirroring the bare-metal DRM backend's DPMS wake-on-input, non-waking
-/// `KeyState::Released`/`ButtonState::Released` handling, locked `150 ms` wake-keystroke grace,
-/// and matching wake-key release suppression.
 pub fn apply_nested_event_with_dpms(
     event: NestedEvent,
     state: &mut KylverState,
@@ -101,12 +81,6 @@ pub fn apply_nested_event_with_dpms(
 }
 
 impl NestedInputAdapter {
-    /// Translates a keyboard key press/release into [`NestedEvent::Input`], ignoring key repeats,
-    /// synthetic presses, and unmapped physical keys.
-    ///
-    /// Synthetic [`ElementState::Released`] events (emitted by `winit` when the host window loses
-    /// focus, e.g. on host `Alt+Tab`) are forwarded so held modifiers (`Alt`/`Super`) release
-    /// cleanly and [`Self::pressed_key_count`] decrements accurately.
     pub fn translate_keyboard_input(
         &mut self,
         physical_key: PhysicalKey,
@@ -122,8 +96,6 @@ impl NestedInputAdapter {
         self.key_event(physical_key, state, time_us)
     }
 
-    /// Translates raw touch components `(id, phase, location, time_us)` into a [`NestedEvent`]
-    /// (usable both from live `winit::event::WindowEvent::Touch` and deterministic unit tests).
     #[must_use]
     pub fn translate_touch_parts(
         &self,

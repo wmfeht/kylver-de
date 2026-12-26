@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Import a validated scanout descriptor and hand ownership to wgpu-hal.
 use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
 use std::sync::atomic::AtomicBool;
 
@@ -87,8 +86,6 @@ fn resolve_fallback_tilings(
     Ok(supported)
 }
 
-/// Determines whether multi-plane DMA-BUF descriptors reference distinct underlying kernel
-/// DMA-BUF objects (requiring `VK_IMAGE_CREATE_DISJOINT_BIT` and per-plane memory binds).
 fn planes_are_disjoint(planes: &[DmabufPlaneDesc<'_>]) -> Result<bool, GpuError> {
     if planes.len() <= 1 {
         return Ok(false);
@@ -734,10 +731,6 @@ fn usage_attempts(modifier_caps: ScanoutModifierCaps) -> Vec<UsageAttempt> {
 }
 
 impl ImagePlan<'_> {
-    /// Creates a renderable `VkImage` (`COLOR_ATTACHMENT` + optional `TRANSFER_SRC` + optional
-    /// `SAMPLED`) configured for external DMA-BUF memory import.
-    ///
-    /// Returns `(vk_image, supports_sampling, supports_copy_src)`.
     fn create_scanout_vk_image(&self) -> Result<(vk::Image, bool, bool), GpuError> {
         let attempts = usage_attempts(self.modifier_caps);
         if self.use_drm_modifier {
@@ -912,7 +905,6 @@ impl ImagePlan<'_> {
     }
 }
 
-/// RAII cleanup guard destroying a `VkImage` unless disarmed upon ownership transfer to `wgpu-hal`.
 struct VkImageGuard<'a> {
     device: &'a ash::Device,
     image: Option<vk::Image>,
@@ -947,8 +939,6 @@ impl Drop for VkImageGuard<'_> {
     }
 }
 
-/// RAII cleanup guard freeing one or more imported `VkDeviceMemory` allocations unless disarmed
-/// upon ownership transfer to `wgpu-hal`.
 struct VkMemoryListGuard<'a> {
     device: &'a ash::Device,
     memories: Vec<vk::DeviceMemory>,

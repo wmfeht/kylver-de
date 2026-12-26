@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared mutable context threaded through pure reducer domain handlers.
-
 use crate::effect::Effect;
 use crate::geometry::WindowId;
 use crate::layout_engine::LayoutEngine;
 use crate::state::CompositorState;
 
-/// Mutable accumulator passed to domain-specific reducer handlers during a single
-/// [`crate::reduce_with_layout`] step.
 pub(crate) struct ReduceCtx<'a, 'b> {
     pub(crate) state: &'a mut CompositorState,
     pub(crate) layout: &'a mut Option<&'b mut dyn LayoutEngine>,

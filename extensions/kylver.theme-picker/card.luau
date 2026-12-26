@@ -1,11 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.theme-picker/card.luau
--- Theme carousel card: 76% cover-fit preview wallpaper (or procedural mini-desktop
--- palette poster fallback) + subtle bottom vignette + active checkmark pill +
--- Light/Custom tag badges + 24% frosted footer with theme name and 7-swatch strip.
-
 export type ThemePalette = {
 	background: string?,
 	dark_background: string?,
@@ -175,9 +170,6 @@ function Card.palette_color(palette: ThemePalette?, key: string, is_light: boole
 	return default_palette_color(key, is_light)
 end
 
---- Strictly validates that an image source is a safe local absolute filesystem path
---- starting with `/`, with zero `..` segments, zero control bytes, zero backslashes,
---- zero UNC `//` prefixes, and zero remote URL schemes (`://`).
 function Card.sanitize_local_image_path(raw: any): string?
 	if type(raw) ~= "string" then
 		return nil
@@ -252,9 +244,6 @@ local function theme_monogram(name: string): string
 	return table.concat(letters, "")
 end
 
---- Procedural mini-desktop palette poster rendered when a theme has no valid preview
---- wallpaper: diagonal background -> lighter_background gradient, stylized mini-bar
---- and mini-window chrome mockup + monogram badge in accent + 7 ANSI color bars.
 local function render_palette_poster(
 	entry: ThemeEntry,
 	width: number,

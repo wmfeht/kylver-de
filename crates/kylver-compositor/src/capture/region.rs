@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Native capture bounds and output-local screencopy scaling.
-
 use crate::{backend::scene::OutputRenderTargetSpec, output_registry::ManagedOutput};
 use kylver_core::{Rect as CoreRect, Size as CoreSize, WindowId};
 use kylver_gpu::{CaptureCropRect, OutputTransform, logical_rect_to_physical_transformed};
@@ -26,7 +24,6 @@ pub(super) fn clamp_region_to_crop(region: [i32; 4], out_w: u32, out_h: u32) -> 
     )
 }
 
-/// Converts a clamped output-local logical rectangle into `[x, y, width, height]` integer coords.
 #[must_use]
 pub(crate) fn logical_rect_to_region(rect: CoreRect) -> [i32; 4] {
     [
@@ -37,7 +34,6 @@ pub(crate) fn logical_rect_to_region(rect: CoreRect) -> [i32; 4] {
     ]
 }
 
-/// Rounds a physical window crop to even dimensions `>= 2` strictly within `physical_size`.
 pub(crate) fn even_physical_crop(
     crop: CaptureCropRect,
     physical_size: (u32, u32),
@@ -55,8 +51,6 @@ pub(crate) fn even_physical_crop(
     Ok(CaptureCropRect::new(x, y, w, h))
 }
 
-/// Places a fixed `(width, height)` video crop at `(crop.x, crop.y)`, clamped strictly inside
-/// `output_size`. Returns `None` if `output_size` is smaller than the active encoder pipe.
 #[must_use]
 pub(crate) fn fit_fixed_size_crop(
     crop: CaptureCropRect,
@@ -75,16 +69,6 @@ pub(crate) fn fit_fixed_size_crop(
     ))
 }
 
-/// Resolves a [`CaptureTarget`] into clamped output-local `[x, y, width, height]` bounds and an
-/// optional single-window isolation [`WindowId`].
-///
-/// When `even_dimensions` is `true` (required for H.264 YUV420P video encoding), width and height
-/// are adjusted to even integers `>= 2` while remaining strictly within `output_size`.
-///
-/// # Errors
-/// Returns an error if `output_size` is non-positive (or smaller than `2x2` when
-/// `even_dimensions` is `true`), if a target window does not exist or has empty geometry, if a
-/// target region has zero width or height, or if the target does not intersect `output_size`.
 pub fn resolve_target_region(
     target: CaptureTarget,
     output_size: CoreSize,

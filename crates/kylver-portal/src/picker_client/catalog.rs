@@ -5,9 +5,6 @@ use crate::wayland_capture::{
     CaptureCatalog, CaptureTarget, OutputCatalogEntry, ToplevelCatalogEntry,
 };
 
-/// Builds deterministic monitor and window [`OfferedCandidate`] entries from a live
-/// [`CaptureCatalog`], filtered by `allow_monitors` and `allow_windows` and bounded to
-/// [`MAX_PICKER_CANDIDATES`] (`256`) matching `org.kylver.Shell.PortalPicker`.
 #[must_use]
 pub fn build_candidates_from_catalog(
     catalog: &CaptureCatalog,

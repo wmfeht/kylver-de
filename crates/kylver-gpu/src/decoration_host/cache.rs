@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Decoration cache keys, draw inputs and target reuse criteria.
-
 use kylver_core::WindowId;
 use rune::render::Instance;
 use rune::text::Atlas;
@@ -11,13 +9,9 @@ use super::{
     GradientRingDraw, VulkanHostContext,
 };
 
-/// Quantization bucket size (in pixels) for full-frame per-window decoration targets.
 const BUCKET_STEP_PX: u32 = 128;
-/// Quantization bucket size (in pixels) for compact label pill, tab strip, and per-window
-/// transient 9-slice surfaces.
 const COMPACT_BUCKET_STEP_PX: u32 = 64;
 
-/// Internal lookup key for bucketed per-window and singleton overview HUD GPU surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum WindowSurfaceKey {
     NineSlice { window_id: WindowId, pass_tag: u8 },

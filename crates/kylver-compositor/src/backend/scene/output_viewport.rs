@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared per-output viewport geometry resolution and intermediate-target post-processing blits
-//! (mirror letterboxing, CTM color-matrix post-pass, and direct intermediate blit).
-
 use kylver_core::{OutputCoreState, OutputId, Rect};
 use kylver_gpu::{
     ExternalTextureRef, GpuError, OutputTransform, SceneCompositor, SceneFrame, SceneItem,
@@ -22,7 +19,6 @@ use super::{
     },
 };
 
-/// Resolved logical/physical viewport parameters for rendering one Stage B output frame.
 pub(super) struct OutputSceneViewport {
     pub(super) spec: OutputRenderTargetSpec,
     pub(super) effective_scale: f32,
@@ -126,7 +122,6 @@ impl OutputSceneViewport {
     }
 }
 
-/// Target surface and clear color for resolving an intermediate render target to the final view.
 pub(super) struct IntermediateResolveTarget<'a> {
     pub(super) view: &'a wgpu::TextureView,
     pub(super) format: wgpu::TextureFormat,
@@ -163,8 +158,6 @@ fn encode_intermediate_blit(
     )
 }
 
-/// Encodes the final intermediate-to-target resolve pass (mirror letterbox blit, software CTM
-/// post-pass, or 1:1 fullscreen blit).
 pub(super) fn encode_intermediate_to_target_pass(
     compositor: &mut SceneCompositor,
     ctx_and_enc: (&VulkanHostContext, &mut wgpu::CommandEncoder),

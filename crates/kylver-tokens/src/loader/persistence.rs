@@ -1,18 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! Persist sparse patches without replacing unrelated user settings.
 use super::*;
 
 impl ThemeStore {
-    /// Persists `preset = "<preset_name>"` into the configured user `theme.toml` (when present)
-    /// and clears any stale top-level `decoration` or `wallpaper` override so the chosen theme's
-    /// own decoration pack and remembered per-theme wallpaper apply cleanly.
-    ///
-    /// Returns `Ok(())` as a no-op when [`Self::user_path`] is `None`.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] if the existing file cannot be
-    /// parsed or written atomically.
     pub fn persist_user_preset(&self, preset_name: &str) -> Result<(), TokenError> {
         let slug = normalize_theme_slug(preset_name);
         self.update_user_toml_table(|table| {
@@ -156,12 +146,6 @@ impl ThemeStore {
         })
     }
 
-    /// Persists `decoration = "<decoration_id>"` into the configured user `theme.toml`.
-    ///
-    /// Returns `Ok(())` as a no-op when [`Self::user_path`] is `None`.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on parse or filesystem failure.
     pub fn persist_user_decoration(&self, decoration_id: &str) -> Result<(), TokenError> {
         let trimmed = decoration_id.trim().to_owned();
         self.update_user_toml_table(|table| {
@@ -169,18 +153,6 @@ impl ThemeStore {
         })
     }
 
-    /// Persists `roundness = <0.0..=2.0>` into the configured user `theme.toml`.
-    ///
-    /// Writes a TOML floating-point multiplier clamped to `[0.0, 2.0]` so every value —
-    /// including `0.01` (1%) and `0.02` (2%), which would collide with legacy integer
-    /// multiplier shorthand `1` / `2` if serialized as integer percentages — round-trips
-    /// accurately on reload.
-    ///
-    /// Returns `Ok(())` as a no-op when [`Self::user_path`] is `None` and `roundness` is finite.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidValue`] if `roundness` is non-finite (`NaN` or `±Inf`), or
-    /// [`TokenError::InvalidToml`] / [`TokenError::Io`] on parse or filesystem failure.
     pub fn persist_user_roundness(&self, roundness: f32) -> Result<(), TokenError> {
         if !roundness.is_finite() {
             return Err(TokenError::InvalidValue(
@@ -193,14 +165,6 @@ impl ThemeStore {
         })
     }
 
-    /// Persists `[typography] base_size = <px>` into the configured user `theme.toml`.
-    ///
-    /// Clamps `px` to `[8.0, 28.0]`. Returns `Ok(())` as a no-op when [`Self::user_path`] is
-    /// `None` and `px` is finite.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidValue`] if `px` is non-finite (`NaN` or `±Inf`), or
-    /// [`TokenError::InvalidToml`] / [`TokenError::Io`] on parse or filesystem failure.
     pub fn persist_user_base_size(&self, px: f32) -> Result<(), TokenError> {
         if !px.is_finite() {
             return Err(TokenError::InvalidValue(
@@ -221,29 +185,12 @@ impl ThemeStore {
         })
     }
 
-    /// Atomically merges all `Some(...)` fields from `patch` into the configured user `theme.toml`
-    /// while preserving all untouched keys and sub-tables.
-    ///
-    /// - `roundness: Some(v)` is clamped via [`clamp_roundness`] before writing.
-    /// - `wallpaper: Some("")` (or whitespace-only) removes the `wallpaper` key cleanly.
-    /// - Returns `Ok(())` as a no-op when [`Self::user_path`] is `None`.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on parse or filesystem failure.
     pub fn persist_user_override(&self, patch: &ThemeOverride) -> Result<(), TokenError> {
         self.update_user_toml_table(|table| {
             merge_override_into_toml_table(table, patch);
         })
     }
 
-    /// Clears all sparse override keys and sub-tables in the configured user `theme.toml` while
-    /// preserving `preset = "<active_preset>"` (or the currently active preset slug from
-    /// [`Self::snapshot`]), writing atomically.
-    ///
-    /// Returns `Ok(())` as a no-op when [`Self::user_path`] is `None`.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on parse or filesystem failure.
     pub fn reset_user_overrides(&self) -> Result<(), TokenError> {
         let fallback_preset = normalize_theme_slug(&self.snapshot().active_preset);
         self.update_user_toml_table(|table| {

@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end Stage B Vulkan/`wgpu` golden pixel and integration test suite.
-//!
-//! Exercises real Wayland clients, shell memfd panels, SSD chrome, scanout,
-//! GPU recovery, buffer eviction, and live and frozen screenshot capture.
-//! Runs headlessly on software Vulkan (`llvmpipe`).
-
 use kylver_compositor::backend::scene::StageBRenderOptions;
 use kylver_core::{Action, Rect};
 use kylver_gpu::{

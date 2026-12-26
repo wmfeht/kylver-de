@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Client buffer texture import caches (`DmabufImportCache`, `ShmTextureCache`,
-//! `SinglePixelTextureCache`) and Vulkan foreign-queue ownership transfer helpers.
-//!
-//! All public descriptors (`ClientBufferId`, `DmabufPlaneDesc`, `ClientDmabufDesc`) are 100%
-//! independent of Smithay and Wayland protocol crates so `kylver-gpu` stays cleanly layered.
-//!
-//! `unsafe` is tightly quarantined to the Vulkan external-memory DMA-BUF import, RAII Vulkan
-//! resource guards, and `VK_QUEUE_FAMILY_FOREIGN_EXT` pipeline barrier recording functions; all
-//! validation, `wl_shm` uploads, single-pixel caching, and barrier descriptor construction are
-//! 100% safe Rust.
-
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -43,14 +32,10 @@ use dmabuf::import_dmabuf_texture;
 use dmabuf::{planes_are_disjoint, validate_drm_modifier_props};
 use shm::ShmUpload;
 
-/// Maximum number of DMA-BUF planes accepted per buffer (matches Linux DRM/Wayland `dmabuf` ABI).
 pub const MAX_DMABUF_PLANES: usize = 4;
 
-/// Default bounded capacity for [`SinglePixelTextureCache`].
 pub const DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY: usize = 256;
 
-/// Backend-agnostic identifier for a client-supplied Wayland buffer (e.g. compositor-assigned
-/// unique ID per `wl_buffer` or surface SHM backing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientBufferId(pub u64);
 
@@ -60,38 +45,22 @@ impl fmt::Display for ClientBufferId {
     }
 }
 
-/// Plane descriptor for a Linux DMA-BUF buffer imported via [`DmabufImportCache`].
 #[derive(Debug, Clone, Copy)]
 pub struct DmabufPlaneDesc<'a> {
-    /// Borrowed Linux DMA-BUF file descriptor for this plane.
-    ///
-    /// [`DmabufImportCache`] duplicates this descriptor (`F_DUPFD_CLOEXEC`) before transferring
-    /// ownership to Vulkan so the caller's FD remains untouched regardless of import success or
-    /// failure.
     pub fd: BorrowedFd<'a>,
-    /// Byte offset of this plane within the underlying DMA-BUF allocation.
     pub offset: u32,
-    /// Row stride (pitch) in bytes for this plane.
     pub stride: u32,
 }
 
-/// Backend-agnostic descriptor for importing a client Linux DMA-BUF into `kylver-gpu`.
 #[derive(Debug, Clone, Copy)]
 pub struct ClientDmabufDesc<'a> {
-    /// Buffer width in pixels (must be non-zero).
     pub width: u32,
-    /// Buffer height in pixels (must be non-zero).
     pub height: u32,
-    /// Linux DRM FourCC pixel format code (must exist in [`crate::format_table`]).
     pub fourcc: u32,
-    /// Linux DRM format modifier (use [`DRM_FORMAT_MOD_INVALID`] when implicit/unspecified).
     pub modifier: u64,
-    /// Plane descriptors (`1..=4` planes).
     pub planes: &'a [DmabufPlaneDesc<'a>],
 }
 
-/// GPU-resident client texture imported from a Linux DMA-BUF, uploaded from `wl_shm`, or created
-/// as a 1×1 single-pixel texture.
 pub struct ImportedClientTexture {
     // Field order is load-bearing: `view` MUST drop before `texture` so the `wgpu::TextureView`
     // is always released before its parent `wgpu::Texture`.
@@ -121,72 +90,52 @@ impl fmt::Debug for ImportedClientTexture {
 }
 
 impl ImportedClientTexture {
-    /// Returns the underlying `wgpu::Texture`.
     #[must_use]
     pub const fn texture(&self) -> &wgpu::Texture {
         &self.texture
     }
 
-    /// Returns the default `wgpu::TextureView` suitable for compositor bind groups.
     #[must_use]
     pub const fn view(&self) -> &wgpu::TextureView {
         &self.view
     }
 
-    /// Returns the texture width in pixels.
     #[must_use]
     pub const fn width(&self) -> u32 {
         self.width
     }
 
-    /// Returns the texture height in pixels.
     #[must_use]
     pub const fn height(&self) -> u32 {
         self.height
     }
 
-    /// Returns the pixel format metadata (including `is_opaque` and `swaps_red_blue()`).
     #[must_use]
     pub const fn format(&self) -> ClientFormatInfo {
         self.format
     }
 
-    /// Returns `true` if this texture was zero-copy imported from a Linux DMA-BUF.
     #[must_use]
     pub const fn is_dmabuf(&self) -> bool {
         self.is_dmabuf
     }
 
-    /// Returns the non-owning raw `vk::Image` handle for DMA-BUF imports (used for foreign-queue
-    /// ownership transfer barriers), or `None` for `wl_shm` / single-pixel textures.
     #[must_use]
     pub const fn raw_image(&self) -> Option<vk::Image> {
         self.raw_image
     }
 
-    /// Returns a monotonic texture allocation generation number.
-    ///
-    /// Remains constant across in-place `wl_shm` uploads and cache hits, and advances whenever a
-    /// new underlying `wgpu::Texture` is allocated so downstream bind-group caches know when to
-    /// rebuild.
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// Returns a monotonic content upload revision number.
-    ///
-    /// Advances on every `wl_shm` full or partial damage upload (including in-place uploads that
-    /// keep [`Self::generation`] constant) so downstream dirty-region caches can detect pixel
-    /// mutations reliably.
     #[must_use]
     pub const fn upload_revision(&self) -> u64 {
         self.upload_revision
     }
 }
 
-/// Cache of zero-copy imported Vulkan external-memory DMA-BUF client textures keyed by
-/// [`ClientBufferId`].
 #[derive(Debug)]
 pub struct DmabufImportCache {
     entries: HashMap<ClientBufferId, ImportedClientTexture>,
@@ -200,7 +149,6 @@ impl Default for DmabufImportCache {
 }
 
 impl DmabufImportCache {
-    /// Creates an empty [`DmabufImportCache`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -209,15 +157,6 @@ impl DmabufImportCache {
         }
     }
 
-    /// Returns the cached [`ImportedClientTexture`] for `id`, or imports `desc` into `ctx` and
-    /// caches it under `id`.
-    ///
-    /// # Errors
-    /// - Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
-    /// - Returns [`GpuError::InvalidDimensions`] if `desc.width == 0 || desc.height == 0`.
-    /// - Returns [`GpuError::DmabufImport`] if the FourCC, plane count, or plane stride is
-    ///   invalid, if the active context/driver does not support DMA-BUF import, or if any Vulkan
-    ///   import call fails.
     pub fn get_or_import(
         &mut self,
         ctx: &VulkanHostContext,
@@ -240,25 +179,20 @@ impl DmabufImportCache {
         }
     }
 
-    /// Returns a previously imported texture by [`ClientBufferId`], if cached.
     #[must_use]
     pub fn get(&self, id: ClientBufferId) -> Option<&ImportedClientTexture> {
         self.entries.get(&id)
     }
 
-    /// Returns `true` if `id` is currently cached.
     #[must_use]
     pub fn contains(&self, id: ClientBufferId) -> bool {
         self.entries.contains_key(&id)
     }
 
-    /// Evicts `id` from the cache (for example when a client destroys its `wl_buffer`), returning
-    /// `true` if an entry was removed.
     pub fn evict(&mut self, id: ClientBufferId) -> bool {
         self.entries.remove(&id).is_some()
     }
 
-    /// Retains only cached textures for which `predicate` returns `true`.
     pub fn retain<F>(&mut self, mut predicate: F)
     where
         F: FnMut(ClientBufferId, &ImportedClientTexture) -> bool,
@@ -266,26 +200,21 @@ impl DmabufImportCache {
         self.entries.retain(|&id, tex| predicate(id, tex));
     }
 
-    /// Evicts all cached textures (for example during `GPU_LOST` recovery).
     pub fn clear(&mut self) {
         self.entries.clear();
     }
 
-    /// Returns the number of cached DMA-BUF textures.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` if the cache contains no textures.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
 
-/// Safe `wgpu::Queue::write_texture` cache for Wayland `wl_shm` CPU-backed client buffers,
-/// supporting arbitrary row strides and damage-rectangle partial uploads.
 #[derive(Debug)]
 pub struct ShmTextureCache {
     entries: HashMap<ClientBufferId, ImportedClientTexture>,
@@ -299,7 +228,6 @@ impl Default for ShmTextureCache {
 }
 
 impl ShmTextureCache {
-    /// Creates an empty [`ShmTextureCache`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -308,17 +236,6 @@ impl ShmTextureCache {
         }
     }
 
-    /// Uploads a full `wl_shm` pixel buffer into the cached texture for `id`, recreating the
-    /// underlying `wgpu::Texture` only when `id` is new or its `(width, height, format)` changed.
-    ///
-    /// Arbitrary row strides (`stride >= width * 4`) are supported directly without extra CPU
-    /// repacking.
-    ///
-    /// # Errors
-    /// - Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
-    /// - Returns [`GpuError::InvalidDimensions`] if `width == 0 || height == 0`.
-    /// - Returns [`GpuError::DmabufImport`] if `stride < width * 4` or `pixels` is shorter than
-    ///   the required byte footprint for `(width, height, stride)`.
     #[expect(
         clippy::too_many_arguments,
         reason = "upload_full mirrors the explicit wl_shm buffer geometry (ctx, id, width, height, stride, format, pixels)"
@@ -339,18 +256,6 @@ impl ShmTextureCache {
         Ok(entry)
     }
 
-    /// Uploads one or more damage rectangles `(x, y, width, height)` from a `wl_shm` buffer into
-    /// the cached texture for `id`.
-    ///
-    /// Damage rectangles are clamped to `[0..width, 0..height]` and empty rects are skipped. If no
-    /// texture is cached for `id` yet, or if `(width, height, format)` changed, the texture is
-    /// recreated and automatically receives a full upload regardless of `damage`.
-    ///
-    /// # Errors
-    /// - Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
-    /// - Returns [`GpuError::InvalidDimensions`] if `width == 0 || height == 0`.
-    /// - Returns [`GpuError::DmabufImport`] if `stride < width * 4` or `pixels` is shorter than
-    ///   the required byte footprint for `(width, height, stride)`.
     #[expect(
         clippy::too_many_arguments,
         reason = "upload_damage mirrors the explicit wl_shm buffer geometry plus damage rects"
@@ -376,24 +281,20 @@ impl ShmTextureCache {
         Ok(entry)
     }
 
-    /// Returns a previously uploaded SHM texture by [`ClientBufferId`], if cached.
     #[must_use]
     pub fn get(&self, id: ClientBufferId) -> Option<&ImportedClientTexture> {
         self.entries.get(&id)
     }
 
-    /// Returns `true` if `id` is currently cached.
     #[must_use]
     pub fn contains(&self, id: ClientBufferId) -> bool {
         self.entries.contains_key(&id)
     }
 
-    /// Evicts `id` from the cache, returning `true` if an entry was removed.
     pub fn evict(&mut self, id: ClientBufferId) -> bool {
         self.entries.remove(&id).is_some()
     }
 
-    /// Retains only cached textures for which `predicate` returns `true`.
     pub fn retain<F>(&mut self, mut predicate: F)
     where
         F: FnMut(ClientBufferId, &ImportedClientTexture) -> bool,
@@ -401,26 +302,21 @@ impl ShmTextureCache {
         self.entries.retain(|&id, tex| predicate(id, tex));
     }
 
-    /// Evicts all cached textures (for example during `GPU_LOST` recovery).
     pub fn clear(&mut self) {
         self.entries.clear();
     }
 
-    /// Returns the number of cached SHM textures.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` if the cache contains no textures.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
 
-/// Bounded cache of 1×1 `Rgba8Unorm` `wgpu::Texture`s keyed by `[u8; 4]` RGBA color for Wayland
-/// `wp_single_pixel_buffer_v1` surfaces.
 #[derive(Debug)]
 pub struct SinglePixelTextureCache {
     entries: HashMap<[u8; 4], ImportedClientTexture>,
@@ -436,14 +332,11 @@ impl Default for SinglePixelTextureCache {
 }
 
 impl SinglePixelTextureCache {
-    /// Creates a [`SinglePixelTextureCache`] bounded to [`DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY`]
-    /// (`256`) unique colors.
     #[must_use]
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY)
     }
 
-    /// Creates a [`SinglePixelTextureCache`] bounded to `max_entries.max(1)` unique colors.
     #[must_use]
     pub fn with_capacity(max_entries: usize) -> Self {
         let cap = max_entries.max(1);
@@ -455,8 +348,6 @@ impl SinglePixelTextureCache {
         }
     }
 
-    /// Converts Wayland `wp_single_pixel_buffer_v1` 32-bit unsigned normalized color channels
-    /// (`0..=u32::MAX`) into an 8-bit `[r, g, b, a]` cache key with round-to-nearest quantization.
     #[must_use]
     pub const fn rgba8_from_wp_u32(r: u32, g: u32, b: u32, a: u32) -> [u8; 4] {
         [
@@ -467,11 +358,6 @@ impl SinglePixelTextureCache {
         ]
     }
 
-    /// Returns the cached 1×1 `Rgba8Unorm` texture for `rgba`, creating and uploading it if not
-    /// already present (evicting the oldest entry if the cache is at capacity).
-    ///
-    /// # Errors
-    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
     pub fn get_or_create(
         &mut self,
         ctx: &VulkanHostContext,
@@ -481,12 +367,6 @@ impl SinglePixelTextureCache {
             .map(|(tex, _evicted)| tex)
     }
 
-    /// Like [`Self::get_or_create`], additionally returning the evicted `[u8; 4]` color key when
-    /// inserting a new color displaced the oldest cached entry so downstream bind-group caches
-    /// (such as [`crate::SceneCompositor`]) can evict the stale bind group immediately.
-    ///
-    /// # Errors
-    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
     pub fn get_or_create_with_evicted(
         &mut self,
         ctx: &VulkanHostContext,
@@ -519,31 +399,26 @@ impl SinglePixelTextureCache {
         Ok((tex, evicted))
     }
 
-    /// Returns a cached 1×1 texture for `rgba`, if present.
     #[must_use]
     pub fn get(&self, rgba: [u8; 4]) -> Option<&ImportedClientTexture> {
         self.entries.get(&rgba)
     }
 
-    /// Returns the maximum number of cached 1×1 colors.
     #[must_use]
     pub const fn capacity(&self) -> usize {
         self.max_entries
     }
 
-    /// Returns the current number of cached 1×1 textures.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` if no 1×1 textures are cached.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Clears all cached 1×1 textures (for example during `GPU_LOST` recovery).
     pub fn clear(&mut self) {
         self.entries.clear();
         self.insertion_order.clear();
@@ -561,7 +436,6 @@ fn exceeds_limit(width: u32, height: u32, max_dim: u32) -> bool {
     width > max_dim || height > max_dim
 }
 
-/// Validates a [`ClientDmabufDesc`] purely on the CPU before touching Vulkan.
 fn validate_dmabuf_desc(
     desc: &ClientDmabufDesc<'_>,
     max_texture_dimension_2d: u32,
@@ -611,7 +485,6 @@ fn validate_planes(desc: &ClientDmabufDesc<'_>, bytes_per_pixel: u32) -> Result<
     Ok(())
 }
 
-/// Creates and populates a 1×1 `Rgba8Unorm` texture for [`SinglePixelTextureCache`].
 fn create_single_pixel_texture(
     ctx: &VulkanHostContext,
     rgba: [u8; 4],
@@ -674,8 +547,6 @@ fn create_single_pixel_texture(
     }
 }
 
-/// Round-to-nearest conversion from a Wayland `wp_single_pixel_buffer_v1` `u32` channel
-/// (`0..=u32::MAX`) to `u8` (`0..=255`).
 const fn quantize_u32_to_u8(value: u32) -> u8 {
     let numerator = (value as u64) * 255 + ((u32::MAX as u64) / 2);
     (numerator / (u32::MAX as u64)) as u8

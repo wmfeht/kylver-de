@@ -1,17 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! CPU-side Rune ghost launcher card compiler for global `Mod+O` overview.
-//!
-//! Renders the uniform `cell_size × cell_size` ghost card displayed at the front of the centered
-//! filter row when typing a query yields no strong open-window match while one or more Start Menu
-//! desktop applications match strongly:
-//! - Translucent glass fill with a distinct double-ring outline (`border_accent` when selected)
-//!   communicating "not yet running — press Enter to launch".
-//! - Compact `+ Launch` chip pinned in the top-right corner inside the card.
-//! - Centered `64×64` fallback `kylver_kit::icons::resolve_app_icon` branded tile / Lucide SVG
-//!   icon when `has_external_icon_texture == false`, or a clean transparent `64×64` center slot
-//!   when the compositor composites a decoded `.desktop` PNG icon texture above the frame.
-
 use kylver_kit::KylverLook;
 use kylver_kit::icons::{self, IconName};
 use rune::render::Instance;
@@ -20,28 +8,16 @@ use rune::{El, TextStyle, col, el, row, spacer, text};
 use crate::label::panel_translucent;
 use crate::overview_card::normalize_card_frame_size;
 
-/// Logical side length of the centered ghost launcher icon tile in pixels.
 pub const OVERVIEW_GHOST_ICON_SIZE: f32 = 64.0;
 
-/// Declarative specification of a uniform square overview ghost launcher card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewGhostCardSpec {
-    /// Logical side length (`cell_size × cell_size`) in pixels (`0` falls back to
-    /// [`crate::DEFAULT_OVERVIEW_CARD_SIZE`], clamped to
-    /// [`crate::MIN_OVERVIEW_CARD_SIZE`]..=[`crate::MAX_OVERVIEW_CARD_SIZE`]).
     pub cell_size: u32,
-    /// Wayland `app_id` / desktop ID used for fallback vector icon resolution.
     pub app_id: String,
-    /// Raw `.desktop` `Icon=` name used for fallback vector icon resolution.
     pub icon_name: String,
-    /// Localized application display name used for fallback vector icon resolution.
     pub name: String,
-    /// Whether this ghost card is the active keyboard/overview selection.
     pub selected: bool,
-    /// Whether the pointer is currently hovering this ghost card.
     pub hovered: bool,
-    /// When `true`, leaves the centered `64×64` icon area transparent so the compositor can
-    /// composite a decoded `.desktop` PNG `wgpu::Texture` directly above the frame.
     pub has_external_icon_texture: bool,
 }
 
@@ -59,26 +35,14 @@ impl Default for OverviewGhostCardSpec {
     }
 }
 
-/// Compiled Rune GPU instance payload for a uniform square overview ghost launcher card.
 #[derive(Debug, Clone)]
 pub struct CompiledOverviewGhostCard {
-    /// Effective logical width in pixels (equal to [`Self::height`]).
     pub width: u32,
-    /// Effective logical height in pixels (equal to [`Self::width`]).
     pub height: u32,
-    /// Deterministic 64-bit FNV-1a content hash for skipping redundant GPU redraws.
     pub cache_key: u64,
-    /// Direct 128-byte Rune GPU instances referencing the engine's shared glyph
-    /// [`rune::text::Atlas`].
     pub instances: Vec<Instance>,
 }
 
-/// Computes the deterministic 64-bit FNV-1a cache key for an [`OverviewGhostCardSpec`] at
-/// `theme_revision`.
-///
-/// When `has_external_icon_texture == true`, the compiled Rune chrome does not embed any
-/// app-specific fallback icon, so all ghost cards sharing `(cell_size, selected, hovered,
-/// theme_revision)` share a single GPU surface.
 #[must_use]
 pub fn overview_ghost_card_cache_key(spec: &OverviewGhostCardSpec, theme_revision: u64) -> u64 {
     let size = normalize_card_frame_size(spec.cell_size);
@@ -98,7 +62,6 @@ pub fn overview_ghost_card_cache_key(spec: &OverviewGhostCardSpec, theme_revisio
     hasher.finish()
 }
 
-/// Builds the Rune [`El`] tree for a uniform `size × size` overview ghost launcher card.
 pub(crate) fn build_ghost_card_el(
     look: &KylverLook,
     spec: &OverviewGhostCardSpec,

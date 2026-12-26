@@ -1,18 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Live desktop notification toast overlay surface ([`NotificationToastSurface`]) driven by
-//! [`kylver_services::notifications::NotificationService`] and [`ShellSnapshot::notifications`].
-//!
-//! Renders stacked notification toast cards in any of the six
-//! [`NotificationAnchor`](kylver_services::notifications::NotificationAnchor) screen
-//! positions with:
-//! - Urgency accent rails (`Low`, `Normal`, `Critical`)
-//! - Bounded raster/inline thumbnail decoding via [`ScaledImagePool`] with Lucide icon fallbacks
-//! - Rich sanitized [`MarkupSpan`](kylver_services::notifications::MarkupSpan) body text rendering (bold, italic, links)
-//! - Inline progress/OSD bars when `overlay.value` is present
-//! - Interactive action pills, default-action card click (focusing sender window), dismiss button,
-//!   and pointer-hover timer pause/resume
-
 mod card;
 mod placement;
 
@@ -32,7 +19,6 @@ use rune::{Cx, El, col, el};
 
 use crate::luau_renderer::{ScaledImagePool, create_image_cache};
 
-/// Slices subscribed to by [`NotificationToastSurface`].
 pub const NOTIFICATION_TOAST_SLICES: [ServiceSlice; 4] = [
     ServiceSlice::Notifications,
     ServiceSlice::Compositor,
@@ -40,19 +26,14 @@ pub const NOTIFICATION_TOAST_SLICES: [ServiceSlice; 4] = [
     ServiceSlice::Config,
 ];
 
-/// Vertical gap between stacked toast cards.
 const TOAST_STACK_GAP: f32 = 10.0;
-/// Capacity of the bounded notification icon/thumbnail image cache.
 const NOTIFICATION_IMAGE_POOL_CAPACITY: usize = 32;
 
-/// Returns `true` when [`NotificationToastSurface`] should be visible for `snapshot`.
 #[must_use]
 pub fn notification_toasts_should_be_visible(snapshot: &ShellSnapshot) -> bool {
     !snapshot.notifications.active_toasts.is_empty()
 }
 
-/// Live desktop notification toast overlay (`panel_id = "notifications-toast"`,
-/// [`PanelRole::Notification`], [`SurfaceLayer::Overlay`], [`KeyboardMode::None`]).
 pub struct NotificationToastSurface {
     hub: ServiceHub,
     bar_anchors: Option<Arc<BarAnchorRegistry>>,
@@ -67,7 +48,6 @@ impl std::fmt::Debug for NotificationToastSurface {
 }
 
 impl NotificationToastSurface {
-    /// Creates a new [`NotificationToastSurface`] connected to `hub`.
     #[must_use]
     pub fn new(hub: ServiceHub) -> Self {
         Self {
@@ -77,7 +57,6 @@ impl NotificationToastSurface {
         }
     }
 
-    /// Share the host's per-output bar reservations, including cutouts and floating margins.
     #[must_use]
     pub fn with_bar_anchors(mut self, anchors: Arc<BarAnchorRegistry>) -> Self {
         self.bar_anchors = Some(anchors);
@@ -209,7 +188,6 @@ fn valid_input_rect(rect: &LogicalRect) -> bool {
         && rect.height > 0.0
 }
 
-/// Preserve newest-first arrival order both within and across applications.
 fn group_toasts(toasts: &[ActiveToast]) -> Vec<Vec<&ActiveToast>> {
     let mut indices = BTreeMap::new();
     let mut groups: Vec<Vec<&ActiveToast>> = Vec::new();

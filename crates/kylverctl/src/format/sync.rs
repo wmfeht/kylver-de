@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sync targets, configuration changes and run reports.
-
 mod preview;
 
 use std::fmt::Write as _;

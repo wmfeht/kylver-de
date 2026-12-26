@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Tests for HDR capture DMA-BUF formats, pairwise `CaptureColorTransform`, `read_region_f16_sync`,
-//! verbatim `CapturePixelFormat::Rgb10a2Raw`, and `encode_blit_to_texture`.
-
 use super::super::{
     AsyncCaptureReadback, CaptureBlitStrategy, CaptureColorTransform, CaptureCropRect,
     CapturePixelFormat, DmabufCaptureBlitter, HdrCaptureTonemapParams,

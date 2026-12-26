@@ -1,18 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Comprehensive Stage B Vulkan/`wgpu` & CPU performance benchmark harness.
-//!
-//! Runs 100% headlessly on software Vulkan (`llvmpipe`) or hardware Vulkan without modifying
-//! `WAYLAND_DISPLAY`, `DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, or host XDG directories. All Wayland
-//! sockets, Luau layouts, and theme stores are strictly isolated in-memory or inside ephemeral
-//! `tempfile` directories.
-//!
-//! Run at full `opt-level = 3` (reusing cached dev external dependencies):
-//! ```text
-//! CARGO_TARGET_DIR=/home/antigravity/wmfeht/kylver-de-target \
-//!   cargo run --config 'profile.dev.opt-level=3' -p kylver-compositor --example stage_b_bench
-//! ```
-
 #[path = "stage_b_bench/blur.rs"]
 mod blur;
 #[path = "stage_b_bench/cpu.rs"]
@@ -84,7 +71,6 @@ const HEAVY_GPU_ITERS: usize = 60;
 const E2E_GPU_ITERS: usize = 30;
 const MICRO_BATCH: usize = 256;
 
-/// Summary row printed into the Markdown benchmark report table.
 struct BenchRow {
     suite: &'static str,
     name: String,
@@ -198,9 +184,7 @@ fn create_target_texture(
     (tex, view)
 }
 
-// ============================================================================
 // Shared Rune Panel Model for Suites 3, 5, and 6
-// ============================================================================
 
 #[derive(Clone)]
 struct BenchPanelModel {

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Reconcile per-app mutes with live toasts and Notification Center history.
-
 use std::collections::BTreeSet;
 
 use super::{NotificationRecord, NotificationStore, NotificationsConfig};
@@ -32,7 +30,6 @@ impl NotificationRecord {
 }
 
 impl NotificationStore {
-    /// Muting an application also removes its live toasts and saved history.
     pub fn set_app_muted(&mut self, app_name: &str, muted: bool) -> bool {
         self.apply_app_mute(app_name, muted).is_some()
     }

@@ -14,8 +14,6 @@ pub(super) fn validate_emojis_json(label: &str, content: &str, errors: &mut Vec<
     }
 }
 
-/// Validates RFC 8259 JSON syntax with zero external dependencies and ensures the root value is a
-/// non-empty JSON array or object.
 pub(super) fn validate_non_empty_json_container(input: &str) -> Result<(), String> {
     let mut parser = JsonValidator {
         bytes: input.as_bytes(),

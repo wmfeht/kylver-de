@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Decode, validate and encode ordered portal shortcut lists.
-
 use std::collections::{HashMap, HashSet};
 
 use zbus::zvariant::{Array, Dict, OwnedValue, Str, StructureBuilder, Type, Value};
@@ -13,7 +11,6 @@ use super::{
 };
 
 impl ShortcutDescriptor {
-    /// Converts this shortcut descriptor into the XDG GlobalShortcuts `(s, a{sv})` wire entry.
     #[must_use]
     pub fn to_portal_entry(&self) -> (String, HashMap<String, OwnedValue>) {
         let mut props = HashMap::with_capacity(2);
@@ -29,11 +26,6 @@ impl ShortcutDescriptor {
     }
 }
 
-/// Encodes a slice of [`ShortcutDescriptor`] entries into a D-Bus `OwnedValue` with signature
-/// `a(sa{sv})` for the `"shortcuts"` result key of `BindShortcuts` and `ListShortcuts`.
-///
-/// # Errors
-/// Returns a [`zbus::zvariant::Error`] if `zvariant` value construction fails.
 pub fn encode_shortcuts_owned_value(
     shortcuts: &[ShortcutDescriptor],
 ) -> Result<OwnedValue, zbus::zvariant::Error> {
@@ -70,11 +62,6 @@ fn invalid_text(text: &str, max_bytes: usize) -> bool {
     text.len() > max_bytes || text.chars().any(forbidden_character)
 }
 
-/// Validates a single global shortcut identifier.
-///
-/// # Errors
-/// Returns [`GlobalShortcutsError::InvalidId`] if empty, whitespace-only, longer than
-/// [`MAX_SHORTCUT_ID_LEN`], or containing NUL/control characters.
 pub fn validate_shortcut_id(id: &str) -> Result<&str, GlobalShortcutsError> {
     let blank = id.is_empty() || id.trim().is_empty();
     if blank || invalid_text(id, MAX_SHORTCUT_ID_LEN) {
@@ -90,11 +77,6 @@ fn malformed_separator(trigger: &str) -> bool {
     trigger.contains("++") || trigger.starts_with('+') || trigger.ends_with('+')
 }
 
-/// Validates a preferred shortcut trigger string (XDG Shortcuts syntax such as `"CTRL+SHIFT+m"`,
-/// `"LOGO+F1"`, or `"<Control><Alt>p"`).
-///
-/// # Errors
-/// Returns [`GlobalShortcutsError::InvalidTrigger`] when oversized or containing control chars.
 pub fn validate_preferred_trigger(id: &str, trigger: &str) -> Result<String, GlobalShortcutsError> {
     let trimmed = trigger.trim();
     if trimmed.len() > MAX_SHORTCUT_TRIGGER_LEN {
@@ -173,11 +155,6 @@ impl ShortcutOptions<'_> {
     }
 }
 
-/// Parses and validates the raw `shortcuts: a(sa{sv})` payload passed to `BindShortcuts`.
-///
-/// # Errors
-/// Returns [`GlobalShortcutsError`] if count limits, uniqueness, IDs, descriptions, or triggers
-/// fail validation.
 pub fn parse_bind_shortcuts(
     raw: &[(String, HashMap<String, OwnedValue>)],
 ) -> Result<Vec<ShortcutDescriptor>, GlobalShortcutsError> {

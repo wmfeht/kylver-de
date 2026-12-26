@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Acyclic `xdg_dialog_v1` modal parent DAG resolution, modal z-order boosting, and modal
-//! presentation/focus restoration on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{
@@ -41,9 +38,6 @@ fn check_cycle_edge(
     Some(Some(parent_id))
 }
 
-/// Resolves `window_id`'s immediate parent from `raw_parent` while breaking any directed cycle
-/// deterministically (dropping the unique outgoing edge from the lowest [`WindowId`] in the
-/// cycle) so the resulting modal-parent graph is strictly a DAG.
 pub(super) fn resolve_acyclic_modal_parent(
     window_id: WindowId,
     raw_parent: impl Fn(WindowId) -> Option<WindowId>,
@@ -102,12 +96,6 @@ impl KylverState {
         self.live_modal_parent(window_id, parent_id)
     }
 
-    /// Returns the immediate managed parent [`WindowId`] of a Wayland `xdg_toplevel` window, if
-    /// `xdg_toplevel::set_parent` points to a distinct live managed window.
-    ///
-    /// Cycles in `xdg_toplevel::set_parent` (e.g. `A <-> B`) are broken deterministically by
-    /// ignoring the outgoing edge from the lowest [`WindowId`] in the cycle so the effective
-    /// modal-parent relation is strictly a DAG.
     #[must_use]
     pub fn modal_parent_window(&self, window_id: WindowId) -> Option<WindowId> {
         resolve_acyclic_modal_parent(window_id, |id| self.raw_modal_parent_window(id))
@@ -140,10 +128,6 @@ impl KylverState {
         next_child.map(|(_, id)| id)
     }
 
-    /// Resolves the topmost active mapped `xdg_dialog_v1` modal descendant of `window_id` on the
-    /// same workspace (walking transitive modal chains with bounded depth and cycle protection).
-    ///
-    /// Returns `None` if `window_id` has no active modal children on its workspace.
     #[must_use]
     pub fn topmost_modal_descendant(&self, window_id: WindowId) -> Option<WindowId> {
         if self.modal_windows.is_empty() {
@@ -173,8 +157,6 @@ impl KylverState {
         deepest
     }
 
-    /// Returns `true` when `window_id` currently has at least one active mapped modal child on
-    /// the same workspace (used for parent dim scrims and focus interception).
     #[must_use]
     pub fn has_active_modal_child(&self, window_id: WindowId) -> bool {
         self.topmost_modal_descendant(window_id).is_some()
@@ -211,10 +193,6 @@ impl KylverState {
         !self.modal_windows.is_empty() || self.core.has_dialog_parents()
     }
 
-    /// Computes the effective stacking `z_index` for `win_id`, guaranteeing that every active
-    /// `xdg_dialog_v1` modal or non-modal dialog stacks strictly above its parent (including
-    /// fullscreen or floating parents and transitive chains) with zero heap allocation and cycle
-    /// safety.
     #[must_use]
     pub(crate) fn effective_modal_z_index(&self, win_id: WindowId, base_z: i32) -> i32 {
         if !self.is_elevated_dialog(win_id) {
@@ -249,9 +227,6 @@ impl KylverState {
         effective
     }
 
-    /// Mirrors the current acyclic modal and non-modal dialog parent graphs into
-    /// `kylver_core::CompositorState` so fullscreen focus rules preserve a fullscreen ancestor
-    /// while its dialog child is focused, without enabling modal scrim or focus trapping.
     pub(crate) fn sync_core_modal_parents(&mut self) {
         let mut modal_links = Vec::new();
         let mut dialog_links = Vec::new();
@@ -345,7 +320,6 @@ impl KylverState {
             && check.win_key.index == self.core.active_workspace_on(check.win_key.output)
     }
 
-    /// Finish parent placement before deciding whether a startup maximize can take effect.
     pub(super) fn finish_child_placement(&mut self, id: WindowId, was_focused: bool) {
         if self.modal_windows.contains(&id)
             && let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id).cloned()

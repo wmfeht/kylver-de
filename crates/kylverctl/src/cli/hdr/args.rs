@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared `clap` argument groups and value enums for `kylverctl hdr`.
-
 use std::path::PathBuf;
 
 use clap::{ArgAction, Args, ValueEnum};
@@ -29,31 +27,23 @@ use super::parsers::{
 };
 use crate::cli::{input::parse_cli_bool, parse_non_empty};
 
-/// Binary `on` / `off` argument used by `kylverctl hdr simulate-nested`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OnOffArg {
-    /// Enable the feature.
     On,
-    /// Disable the feature.
     Off,
 }
 
 impl OnOffArg {
-    /// Converts this switch into a boolean.
     #[must_use]
     pub const fn as_bool(self) -> bool {
         matches!(self, Self::On)
     }
 }
 
-/// Popover action CLI argument (`toggle`, `open`, `close`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PopoverActionArg {
-    /// Toggle popover visibility.
     Toggle,
-    /// Open popover.
     Open,
-    /// Close popover.
     Close,
 }
 
@@ -67,12 +57,9 @@ impl From<PopoverActionArg> for HdrPopoverAction {
     }
 }
 
-/// Save scope CLI argument (`app` or `window`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SaveScopeArg {
-    /// Persist as an `app_id`-scoped rule.
     App,
-    /// Persist as a window rule (`app_id` + `title`).
     Window,
 }
 
@@ -85,16 +72,12 @@ impl From<SaveScopeArg> for HdrSaveScope {
     }
 }
 
-/// SDR gamut mapping CLI argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SdrGamutArg {
-    /// Accurate Rec.709 -> BT.2020 colorimetry.
     #[value(name = "rec709", alias = "accurate-rec709")]
     Rec709,
-    /// Expand SDR colors toward Display-P3.
     #[value(name = "p3", alias = "expanded-p3")]
     P3,
-    /// Expand SDR colors toward BT.2020.
     #[value(name = "vivid", alias = "vivid-bt2020")]
     Vivid,
 }
@@ -109,15 +92,11 @@ impl From<SdrGamutArg> for SdrGamutMapping {
     }
 }
 
-/// Inverse tone-mapping mode CLI argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum InverseToneMapArg {
-    /// Disable inverse tone mapping.
     Off,
-    /// Smooth highlight rollout above `itm_knee`.
     #[value(name = "rollout", alias = "highlight-rollout")]
     Rollout,
-    /// Chroma- and luminance-weighted AutoHDR expansion.
     #[value(name = "autohdr", alias = "auto-hdr")]
     AutoHdr,
 }
@@ -132,18 +111,13 @@ impl From<InverseToneMapArg> for InverseToneMapMode {
     }
 }
 
-/// HDR tone-mapping operator CLI argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ToneMapArg {
-    /// Pass luminance through unmodified.
     Passthrough,
-    /// ITU-R BT.2390-10 Hermite EETF.
     #[value(name = "bt2390", alias = "bt2390-eetf")]
     Bt2390,
-    /// Rational shoulder roll-off starting at `rolloff_knee`.
     #[value(name = "spline", alias = "spline-rolloff")]
     Spline,
-    /// Hard-clamp RGB channels to `target_peak_nits`.
     #[value(name = "hard-clip")]
     HardClip,
 }
@@ -159,18 +133,13 @@ impl From<ToneMapArg> for ToneMapOperator {
     }
 }
 
-/// Surface color interpretation override CLI argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ColorOverrideArg {
-    /// Honor Wayland color protocol metadata.
     Auto,
-    /// Force interpretation as SDR Rec.709.
     #[value(name = "sdr", alias = "force-sdr")]
     Sdr,
-    /// Force interpretation as ST 2084 PQ BT.2020.
     #[value(name = "pq", alias = "force-hdr-pq-bt2020")]
     Pq,
-    /// Force interpretation as extended linear scRGB.
     #[value(name = "scrgb", alias = "force-hdr-sc-rgb")]
     ScRgb,
 }
@@ -186,13 +155,10 @@ impl From<ColorOverrideArg> for SurfaceColorOverride {
     }
 }
 
-/// Static CTA-861 `HDR_OUTPUT_METADATA` mode CLI argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MetadataModeArg {
-    /// Seed static metadata automatically from EDID CTA-861 blocks.
     #[value(name = "auto-edid")]
     AutoEdid,
-    /// Use user-configured calibration metadata explicitly.
     Manual,
 }
 
@@ -205,15 +171,11 @@ impl From<MetadataModeArg> for HdrMetadataMode {
     }
 }
 
-/// Screenshot color mode CLI argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ScreenshotModeArg {
-    /// Save both HDR 16-bit PNG and SDR 8-bit PNG.
     Both,
-    /// Save only the tone-mapped SDR 8-bit PNG.
     #[value(name = "sdr-only")]
     SdrOnly,
-    /// Save only the 16-bit PQ HDR PNG.
     #[value(name = "hdr-only")]
     HdrOnly,
 }
@@ -228,14 +190,10 @@ impl From<ScreenshotModeArg> for ScreenshotColorMode {
     }
 }
 
-/// Native recording color mode CLI argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RecordingModeArg {
-    /// Tone-map recordings to SDR BT.709 H.264.
     Sdr,
-    /// Record 10-bit PQ BT.2020 HEVC/AV1 on HDR outputs.
     Hdr10,
-    /// Record HDR10 on HDR outputs and SDR H.264 on SDR outputs.
     Auto,
 }
 
@@ -249,57 +207,43 @@ impl From<RecordingModeArg> for RecordingColorMode {
     }
 }
 
-/// Shared SDR -> HDR patch flags used across `output set`, `defaults set`, `window set`, and
-/// `rules upsert`.
 #[derive(Debug, Clone, Default, PartialEq, Args)]
 pub struct SdrPatchArgs {
-    /// SDR diffuse white level in cd/m² (`50.0..=1000.0`).
     #[arg(long = "sdr-white", value_name = "NITS", allow_hyphen_values = true, value_parser = parse_sdr_white)]
     pub sdr_white: Option<f32>,
 
-    /// SDR EOTF decode curve (`srgb`, `gamma22`, `gamma24`, or `custom:<1.8..=2.8>`).
     #[arg(long = "eotf", value_name = "CURVE", value_parser = parse_eotf)]
     pub eotf: Option<SdrEotfMode>,
 
-    /// White-pinned SDR perceptual black-level trim (`-0.02..=0.02`).
     #[arg(long = "sdr-black-level", value_name = "OFFSET", allow_hyphen_values = true, value_parser = parse_sdr_black_level)]
     pub sdr_black_level: Option<f32>,
 
-    /// White-pinned SDR mid-gray contrast exponent (`0.50..=2.00`).
     #[arg(long = "sdr-contrast", value_name = "FACTOR", allow_hyphen_values = true, value_parser = parse_sdr_contrast)]
     pub sdr_contrast: Option<f32>,
 
-    /// SDR luminance-preserving saturation multiplier (`0.50..=1.50`).
     #[arg(long = "sdr-saturation", value_name = "FACTOR", allow_hyphen_values = true, value_parser = parse_sdr_saturation)]
     pub sdr_saturation: Option<f32>,
 
-    /// SDR gamut mapping into BT.2020 (`rec709`, `p3`, or `vivid`).
     #[arg(long = "gamut", value_enum)]
     pub gamut: Option<SdrGamutArg>,
 
-    /// SDR gamut expansion blend weight (`0.0..=1.0`).
     #[arg(long = "gamut-expansion", value_name = "WEIGHT", allow_hyphen_values = true, value_parser = parse_unit_factor)]
     pub gamut_expansion: Option<f32>,
 
-    /// Inverse tone-mapping mode (`off`, `rollout`, or `autohdr`).
     #[arg(long = "itm", value_enum)]
     pub itm: Option<InverseToneMapArg>,
 
-    /// Inverse tone-mapping peak luminance target in cd/m² (`50.0..=10000.0`).
     #[arg(long = "itm-peak", value_name = "NITS", allow_hyphen_values = true, value_parser = parse_itm_peak)]
     pub itm_peak: Option<f32>,
 
-    /// Inverse tone-mapping relative luminance knee (`0.50..=0.95`).
     #[arg(long = "itm-knee", value_name = "KNEE", allow_hyphen_values = true, value_parser = parse_knee)]
     pub itm_knee: Option<f32>,
 
-    /// AutoHDR inverse tone-mapping strength (`0.0..=1.0`).
     #[arg(long = "itm-strength", value_name = "STRENGTH", allow_hyphen_values = true, value_parser = parse_unit_factor)]
     pub itm_strength: Option<f32>,
 }
 
 impl SdrPatchArgs {
-    /// Converts these flags into an [`SdrToHdrPatch`] (returning `None` when empty).
     #[must_use]
     pub fn to_patch(&self) -> Option<SdrToHdrPatch> {
         let patch = SdrToHdrPatch {
@@ -320,49 +264,37 @@ impl SdrPatchArgs {
     }
 }
 
-/// Shared native HDR content patch flags used across `output set`, `defaults set`, `window set`,
-/// and `rules upsert`.
 #[derive(Debug, Clone, Default, PartialEq, Args)]
 pub struct HdrPatchArgs {
-    /// Exposure trim in EV stops before tone mapping (`-2.0..=2.0`).
     #[arg(long = "exposure-ev", value_name = "EV", allow_hyphen_values = true, value_parser = parse_exposure_ev)]
     pub exposure_ev: Option<f32>,
 
-    /// Target peak luminance in cd/m² (`100.0..=10000.0`) or `auto`.
     #[arg(long = "target-peak", value_name = "NITS|auto", allow_hyphen_values = true, value_parser = parse_hdr_peak_or_auto)]
     pub target_peak: Option<ClearableF32>,
 
-    /// Highlight tone-mapping operator (`passthrough`, `bt2390`, `spline`, or `hard-clip`).
     #[arg(long = "tone-map", value_enum)]
     pub tone_map: Option<ToneMapArg>,
 
-    /// Shoulder roll-off knee fraction (`0.50..=0.95`).
     #[arg(long = "rolloff-knee", value_name = "KNEE", allow_hyphen_values = true, value_parser = parse_knee)]
     pub rolloff_knee: Option<f32>,
 
-    /// Perceptual PQ midtone gamma exponent (`0.70..=1.40`).
     #[arg(long = "midtone-gamma", value_name = "GAMMA", allow_hyphen_values = true, value_parser = parse_midtone_gamma)]
     pub midtone_gamma: Option<f32>,
 
-    /// White-pinned PQ black-level trim (`-0.02..=0.02`).
     #[arg(long = "hdr-black-level", value_name = "OFFSET", allow_hyphen_values = true, value_parser = parse_hdr_black_level)]
     pub hdr_black_level: Option<f32>,
 
-    /// Linear BT.2020 saturation multiplier (`0.50..=1.50`).
     #[arg(long = "hdr-saturation", value_name = "FACTOR", allow_hyphen_values = true, value_parser = parse_hdr_saturation)]
     pub hdr_saturation: Option<f32>,
 
-    /// Override source `MaxCLL` in cd/m² (`100.0..=10000.0`) or `auto`.
     #[arg(long = "source-max-nits", value_name = "NITS|auto", allow_hyphen_values = true, value_parser = parse_hdr_peak_or_auto)]
     pub source_max_nits: Option<ClearableF32>,
 
-    /// Surface color-space interpretation override (`auto`, `sdr`, `pq`, or `scrgb`).
     #[arg(long = "color-override", value_enum)]
     pub color_override: Option<ColorOverrideArg>,
 }
 
 impl HdrPatchArgs {
-    /// Converts these flags into an [`HdrContentPatch`] (returning `None` when empty).
     #[must_use]
     pub fn to_patch(&self) -> Option<HdrContentPatch> {
         let patch = HdrContentPatch {
@@ -381,24 +313,19 @@ impl HdrPatchArgs {
     }
 }
 
-/// Shared SDR/HDR patch flags plus `--clear <FIELD>` for `defaults set` and `window set`.
 #[derive(Debug, Clone, Default, PartialEq, Args)]
 pub struct WindowPatchArgs {
-    /// SDR -> HDR override flags.
     #[command(flatten)]
     pub sdr: SdrPatchArgs,
 
-    /// Native HDR content override flags.
     #[command(flatten)]
     pub hdr: HdrPatchArgs,
 
-    /// Explicitly unset one or more fields (repeatable or comma-separated).
     #[arg(long = "clear", value_name = "FIELD", action = ArgAction::Append, value_delimiter = ',', value_parser = parse_window_clear_field)]
     pub clear: Vec<WindowClearTarget>,
 }
 
 impl WindowPatchArgs {
-    /// Builds optional sparse `(sdr, hdr)` patches incorporating `--clear` entries.
     #[must_use]
     pub fn to_patches(&self) -> (Option<SdrToHdrPatch>, Option<HdrContentPatch>) {
         let mut sdr = self.sdr.to_patch();
@@ -425,68 +352,52 @@ impl WindowPatchArgs {
     }
 }
 
-/// Arguments for `kylverctl hdr output set <NAME>`.
 #[derive(Debug, Clone, PartialEq, Args)]
 pub struct HdrOutputSetArgs {
-    /// Wayland output connector name (e.g. `DP-1`, `eDP-1`).
     #[arg(value_name = "NAME", value_parser = parse_non_empty)]
     pub name: String,
 
-    /// Override panel peak luminance (`100.0..=10000.0` or `auto`).
     #[arg(long = "peak-nits", value_name = "NITS|auto", allow_hyphen_values = true, value_parser = parse_hdr_peak_or_auto)]
     pub peak_nits: Option<ClearableF32>,
 
-    /// Override panel sustained `MaxFALL` (`10.0..=10000.0` or `auto`).
     #[arg(long = "max-fall", value_name = "NITS|auto", allow_hyphen_values = true, value_parser = parse_max_fall_or_auto)]
     pub max_fall: Option<ClearableF32>,
 
-    /// Override panel black floor (`0.0..=10.0` or `auto`).
     #[arg(long = "min-nits", value_name = "NITS|auto", allow_hyphen_values = true, value_parser = parse_min_nits_or_auto)]
     pub min_nits: Option<ClearableF32>,
 
-    /// Static `HDR_OUTPUT_METADATA` policy (`auto-edid` or `manual`).
     #[arg(long = "metadata-mode", value_enum)]
     pub metadata_mode: Option<MetadataModeArg>,
 
-    /// Preferred connector `"max bpc"` bit depth (`auto`, `10`, or `12`).
     #[arg(long = "bpc", value_name = "auto|10|12", value_parser = parse_output_bpc)]
     pub bpc: Option<OutputBpc>,
 
-    /// Global software master HDR dimmer scale (`0.25..=1.0`).
     #[arg(long = "brightness-scale", value_name = "SCALE", allow_hyphen_values = true, value_parser = parse_brightness_scale)]
     pub brightness_scale: Option<f32>,
 
-    /// Optional software peak ceiling cap (`100.0..=10000.0`, `auto`, or `off`).
     #[arg(long = "peak-cap", value_name = "NITS|auto|off", allow_hyphen_values = true, value_parser = parse_peak_cap)]
     pub peak_cap: Option<ClearableF32>,
 
-    /// Desktop chrome SDR white level in cd/m² (`80.0..=600.0`).
     #[arg(long = "desktop-white-nits", value_name = "NITS", allow_hyphen_values = true, value_parser = parse_desktop_white_nits)]
     pub desktop_white_nits: Option<f32>,
 
-    /// Link desktop chrome white to the output's SDR default white level (`true`/`false`).
     #[arg(long = "link-desktop", value_name = "BOOL", value_parser = parse_cli_bool)]
     pub link_desktop: Option<bool>,
 
-    /// Force HDR capability when EDID lacks CTA-861 HDR metadata (`true`/`false`).
     #[arg(long = "force-capable", value_name = "BOOL", value_parser = parse_cli_bool)]
     pub force_capable: Option<bool>,
 
-    /// Output-level SDR -> HDR default override flags.
     #[command(flatten)]
     pub sdr: SdrPatchArgs,
 
-    /// Output-level native HDR default override flags.
     #[command(flatten)]
     pub hdr: HdrPatchArgs,
 
-    /// Reset output fields or unset output default overrides (repeatable or comma-separated).
     #[arg(long = "clear", value_name = "FIELD", action = ArgAction::Append, value_delimiter = ',', value_parser = parse_output_clear_field)]
     pub clear: Vec<OutputClearTarget>,
 }
 
 impl HdrOutputSetArgs {
-    /// Converts these arguments into an [`OutputHdrPatch`].
     #[must_use]
     pub fn to_patch(&self) -> OutputHdrPatch {
         let mut patch = OutputHdrPatch {
@@ -528,28 +439,22 @@ impl HdrOutputSetArgs {
     }
 }
 
-/// Arguments for `kylverctl hdr capture set`.
 #[derive(Debug, Clone, PartialEq, Args)]
 pub struct HdrCaptureSetArgs {
-    /// Screenshot emission mode on HDR outputs (`both`, `sdr-only`, or `hdr-only`).
     #[arg(long = "screenshot-mode", value_enum)]
     pub screenshot_mode: Option<ScreenshotModeArg>,
 
-    /// Native compositor video recording color mode (`sdr`, `hdr10`, or `auto`).
     #[arg(long = "recording-mode", value_enum)]
     pub recording_mode: Option<RecordingModeArg>,
 
-    /// SDR tone-map reference white for HDR captures (`80.0..=600.0` or `auto`).
     #[arg(long = "sdr-tonemap-white", value_name = "NITS|auto", allow_hyphen_values = true, value_parser = parse_desktop_white_or_auto)]
     pub sdr_tonemap_white: Option<ClearableF32>,
 
-    /// Bypass SDR -> HDR boost when capturing/streaming an isolated SDR window (`true`/`false`).
     #[arg(long = "bypass-sdr-window", value_name = "BOOL", value_parser = parse_cli_bool)]
     pub bypass_sdr_window: Option<bool>,
 }
 
 impl HdrCaptureSetArgs {
-    /// Converts these arguments into a [`CaptureHdrPatch`].
     #[must_use]
     pub fn to_patch(&self) -> CaptureHdrPatch {
         CaptureHdrPatch {
@@ -561,10 +466,8 @@ impl HdrCaptureSetArgs {
     }
 }
 
-/// Arguments for `kylverctl hdr rules upsert` (either JSON/file payload or explicit flags).
 #[derive(Debug, Clone, PartialEq, Args)]
 pub struct HdrRuleUpsertArgs {
-    /// Inline JSON representation of a [`WindowHdrRule`].
     #[arg(
         long = "rule-json",
         value_name = "JSON",
@@ -581,7 +484,6 @@ pub struct HdrRuleUpsertArgs {
     )]
     pub rule_json: Option<WindowHdrRule>,
 
-    /// Path to a JSON file containing a [`WindowHdrRule`].
     #[arg(
         long = "file",
         value_name = "PATH",
@@ -598,19 +500,15 @@ pub struct HdrRuleUpsertArgs {
     )]
     pub file: Option<WindowHdrRule>,
 
-    /// Stable unique rule ID (e.g. `app:mpv` or `win:firefox-youtube`).
     #[arg(long = "id", value_name = "ID", required_unless_present_any = ["rule_json", "file"], value_parser = parse_non_empty)]
     pub id: Option<String>,
 
-    /// Human-readable label shown in `kylver-settings` and the live popover.
     #[arg(long = "label", value_name = "TEXT")]
     pub label: Option<String>,
 
-    /// Whether this rule participates in resolution (`true`/`false`, defaults to `true`).
     #[arg(long = "enabled", value_name = "BOOL", value_parser = parse_cli_bool)]
     pub enabled: Option<bool>,
 
-    /// Exact case-insensitive `app_id` matcher.
     #[arg(
         long = "app-id",
         value_name = "PATTERN",
@@ -620,37 +518,29 @@ pub struct HdrRuleUpsertArgs {
     )]
     pub app_id: Option<String>,
 
-    /// Glob `app_id` matcher (`*`, `?`, backslash escapes).
     #[arg(long = "app-id-glob", value_name = "GLOB", value_parser = parse_non_empty)]
     pub app_id_glob: Option<String>,
 
-    /// Optional exact case-insensitive window title matcher.
     #[arg(long = "title", value_name = "PATTERN", conflicts_with = "title_glob", value_parser = parse_non_empty)]
     pub title: Option<String>,
 
-    /// Optional glob window title matcher (`*`, `?`, backslash escapes).
     #[arg(long = "title-glob", value_name = "GLOB", value_parser = parse_non_empty)]
     pub title_glob: Option<String>,
 
-    /// Optional connector name output scope fallback.
     #[arg(long = "output-name", value_name = "NAME", value_parser = parse_non_empty)]
     pub output_name: Option<String>,
 
-    /// Optional EDID serial output scope (matched ahead of `--output-name`).
     #[arg(long = "output-serial", value_name = "SERIAL", value_parser = parse_non_empty)]
     pub output_serial: Option<String>,
 
-    /// Sparse SDR -> HDR override flags for inline rule creation.
     #[command(flatten)]
     pub sdr: SdrPatchArgs,
 
-    /// Sparse native HDR content override flags for inline rule creation.
     #[command(flatten)]
     pub hdr: HdrPatchArgs,
 }
 
 impl HdrRuleUpsertArgs {
-    /// Builds the [`WindowHdrRule`] from either JSON/file input or explicit matcher/patch flags.
     #[must_use]
     pub fn to_rule(&self) -> WindowHdrRule {
         if let Some(ref rule) = self.rule_json {

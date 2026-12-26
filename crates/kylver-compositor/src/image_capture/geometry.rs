@@ -2,8 +2,6 @@
 
 use super::*;
 
-/// Maps an output-local logical point `(local_x, local_y)` into transformed physical framebuffer
-/// coordinates matching [`kylver_gpu::logical_rect_to_physical_transformed`].
 #[must_use]
 pub(super) fn logical_point_to_physical_transformed(
     (local_x, local_y): (f64, f64),
@@ -62,8 +60,6 @@ pub(super) fn resolve_target_geometry(
     }
 }
 
-/// Resolves the canonical output, output-local logical rectangle, and physical crop rectangle for
-/// isolated capture of `win_id` across multi-monitor, HiDPI, rotated, and off-workspace states.
 pub(crate) fn resolve_window_geometry(
     state: &KylverState,
     win_id: WindowId,
@@ -117,9 +113,6 @@ pub(crate) fn resolve_window_geometry(
     })
 }
 
-/// Returns an unrotated, unflipped offscreen render target spec and matching physical crop derived
-/// from `geom.local_logical_rect` and `geom.target_spec.scale` so single-window recordings stay
-/// upright with unswapped dimensions on rotated or flipped outputs.
 #[must_use]
 pub(crate) fn unrotated_window_render_target(
     geom: &ResolvedTargetGeometry,
@@ -193,7 +186,6 @@ fn pixel_crop(
     )
 }
 
-/// Maps a Kylver [`OutputTransform`] onto the corresponding Wayland [`wl_output::Transform`].
 #[must_use]
 pub(crate) const fn output_transform_to_wl(transform: OutputTransform) -> wl_output::Transform {
     match transform {

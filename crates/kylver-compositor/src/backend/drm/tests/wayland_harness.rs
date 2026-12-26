@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared headless Wayland client harness and raw wire helpers for DRM explicit-sync and
-//! frame-callback unit tests.
-
 use std::{
     collections::HashMap,
     io::{Read, Write},

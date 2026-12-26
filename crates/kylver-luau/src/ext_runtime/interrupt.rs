@@ -98,11 +98,6 @@ impl InterruptBudgetState {
     }
 }
 
-/// Shared CPU-time and wall-clock interrupt budget for a single Luau VM instance.
-///
-/// Pausing CPU accounting around synchronous `HostBridge` I/O calls (HTTP, subprocesses, sockets,
-/// filesystem, D-Bus) excludes short host waits from the 50 ms CPU budget while `wall_budget`
-/// guarantees repeated or stalled host calls still abort the turn promptly.
 #[derive(Debug, Default)]
 pub(crate) struct InterruptBudget {
     state: Mutex<InterruptBudgetState>,
@@ -136,8 +131,6 @@ impl InterruptBudget {
         *s = InterruptBudgetState::default();
     }
 
-    /// Pauses CPU budget accounting while a synchronous Rust `HostBridge` call runs.
-    /// Supports nesting safely and always resumes via [`HostPauseGuard::drop`].
     pub(crate) fn pause(self: &Arc<Self>) -> HostPauseGuard {
         let mut s = self
             .state
@@ -204,7 +197,6 @@ impl InterruptBudget {
     }
 }
 
-/// RAII guard returned by [`InterruptBudget::pause`] that automatically resumes CPU accounting.
 pub(crate) struct HostPauseGuard {
     budget: Arc<InterruptBudget>,
 }
@@ -215,7 +207,6 @@ impl Drop for HostPauseGuard {
     }
 }
 
-/// RAII guard that enforces instruction-level CPU-time and wall-clock budgets on a Luau VM.
 pub(super) struct InterruptGuard<'a> {
     pub(super) lua: &'a Lua,
     tracker: Arc<InterruptBudget>,

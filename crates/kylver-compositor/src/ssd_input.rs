@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! In-compositor Server-Side Decoration (SSD) pointer hit-testing, hover cursor feedback, and
-//! action routing built on [`kylver_ssd`].
-//!
-//! This module is 100% safe Rust (zero `unsafe` blocks). It bridges live [`KylverState`] window
-//! metadata, visual [`WindowPose`]s, and active [`kylver_tokens::SemanticTokens`] into pure
-//! [`SsdWindowSpec`] descriptors, evaluates front-to-back pointer hit-testing, tracks hovered SSD
-//! chrome zones for cursor icon feedback, and routes pointer button presses into
-//! [`kylver_core::Action`]s or client pass-throughs.
-
 use kylver_core::{Action, DecorationStyle, ResizeEdges, WindowId, WindowPose, WindowState};
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_ssd::{
@@ -39,36 +30,23 @@ enum HoverUpdatePath {
     FullHitTest,
 }
 
-/// Semantic cursor icon corresponding to an active SSD chrome hit zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SsdCursorIcon {
-    /// Standard pointer arrow (client area or unhovered output).
     #[default]
     Default,
-    /// Open-hand grab cursor over a draggable titlebar or tab-strip background.
     Grab,
-    /// Interactive button/link pointer over close, float, maximize, or tab buttons.
     Pointer,
-    /// North (top-edge) vertical resize arrow.
     ResizeN,
-    /// South (bottom-edge) vertical resize arrow.
     ResizeS,
-    /// East (right-edge) horizontal resize arrow.
     ResizeE,
-    /// West (left-edge) horizontal resize arrow.
     ResizeW,
-    /// North-east (top-right corner) diagonal resize arrow.
     ResizeNE,
-    /// North-west (top-left corner) diagonal resize arrow.
     ResizeNW,
-    /// South-east (bottom-right corner) diagonal resize arrow.
     ResizeSE,
-    /// South-west (bottom-left corner) diagonal resize arrow.
     ResizeSW,
 }
 
 impl SsdCursorIcon {
-    /// Maps an optional [`SsdHitZone`] to its semantic [`SsdCursorIcon`].
     #[must_use]
     pub const fn from_hit_zone(zone: Option<SsdHitZone>) -> Self {
         match zone {
@@ -85,7 +63,6 @@ impl SsdCursorIcon {
         }
     }
 
-    /// Maps an SSD border [`ResizeEdge`] to its directional resize [`SsdCursorIcon`].
     #[must_use]
     pub const fn from_resize_edge(edge: ResizeEdge) -> Self {
         match edge {
@@ -101,8 +78,6 @@ impl SsdCursorIcon {
     }
 }
 
-/// Persistent hover state tracking which window's SSD chrome zone currently sits under the
-/// pointer, along with its derived [`SsdCursorIcon`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SsdHoverState {
     window_id: Option<WindowId>,
@@ -110,7 +85,6 @@ pub struct SsdHoverState {
 }
 
 impl SsdHoverState {
-    /// Creates an empty [`SsdHoverState`] with no hovered window or chrome zone.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -119,26 +93,21 @@ impl SsdHoverState {
         }
     }
 
-    /// Returns the currently hovered `(Option<WindowId>, Option<SsdHitZone>)` pair.
     #[must_use]
     pub const fn hovered(&self) -> (Option<WindowId>, Option<SsdHitZone>) {
         (self.window_id, self.zone)
     }
 
-    /// Returns the hovered [`WindowId`], if any.
     #[must_use]
     pub const fn window_id(&self) -> Option<WindowId> {
         self.window_id
     }
 
-    /// Returns the hovered [`SsdHitZone`], if any.
     #[must_use]
     pub const fn zone(&self) -> Option<SsdHitZone> {
         self.zone
     }
 
-    /// Returns the hovered [`SsdHitZone`] for `window_id`, or `None` if another window (or no
-    /// window) is currently hovered.
     #[must_use]
     pub fn hovered_zone_for(&self, window_id: WindowId) -> Option<SsdHitZone> {
         if self.window_id == Some(window_id) {
@@ -148,14 +117,11 @@ impl SsdHoverState {
         }
     }
 
-    /// Returns the semantic [`SsdCursorIcon`] corresponding to the current hover zone.
     #[must_use]
     pub const fn cursor_icon(&self) -> SsdCursorIcon {
         SsdCursorIcon::from_hit_zone(self.zone)
     }
 
-    /// Replaces the tracked hover target with `hit`, returning `true` if either the window ID or
-    /// hit zone changed (signaling that SSD hover highlights or cursor shape should refresh).
     pub fn update(&mut self, hit: Option<(WindowId, SsdHitZone)>) -> bool {
         let (next_win, next_zone) = match hit {
             Some((id, zone)) => (Some(id), Some(zone)),
@@ -169,13 +135,6 @@ impl SsdHoverState {
         true
     }
 
-    /// Evaluates SSD pointer hover at logical `(point_x, point_y)` using the default
-    /// [`SsdNegotiationPolicy`] and updates this hover tracker, returning `true` if the hovered
-    /// window or zone changed.
-    ///
-    /// Uses a zero-allocation fast path when this hover state is not highlighting an SSD chrome
-    /// zone (`None` or [`SsdHitZone::ClientArea`]) and the pointer remains strictly inside the
-    /// topmost candidate window's inner client content area.
     pub fn update_from_pointer(&mut self, state: &KylverState, point_x: f32, point_y: f32) -> bool {
         self.update_from_pointer_with_policy(
             state,
@@ -185,14 +144,6 @@ impl SsdHoverState {
         )
     }
 
-    /// Evaluates SSD pointer hover at logical `(point_x, point_y)` using an explicit
-    /// [`SsdNegotiationPolicy`] and updates this hover tracker, returning `true` if the hovered
-    /// window or zone changed.
-    ///
-    /// Fast-paths pointer motion strictly inside the topmost candidate window's inner client
-    /// content area without constructing [`SsdWindowSpec`] or cloning window `title`/`app_id`
-    /// strings, falling back to full SSD hit-testing whenever the pointer enters a decoration
-    /// zone, crosses into an overlapping window, or encounters an active hover highlight/grab.
     pub fn update_from_pointer_with_policy(
         &mut self,
         state: &KylverState,
@@ -240,44 +191,27 @@ impl SsdHoverState {
         (changed, path)
     }
 
-    /// Clears the current hover target, returning `true` if anything was previously hovered.
     pub fn clear(&mut self) -> bool {
         self.update(None)
     }
 }
 
-/// Result of routing a pointer button press against in-compositor SSD chrome.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SsdPointerOutcome {
-    /// The click landed inside the client content area and should pass through to the Wayland/X11
-    /// client surface.
     ClientArea {
-        /// Window whose client content area was hit.
         window_id: WindowId,
     },
-    /// The click landed on an SSD decoration zone and was consumed by compositor chrome.
     HandledAction {
-        /// Target managed window ID (for `TabSelect`/`TabClose`, the specific tab's window ID).
         window_id: WindowId,
-        /// Exact SSD chrome zone that was clicked.
         zone: SsdHitZone,
-        /// Optional [`kylver_core::Action`] ready for [`KylverState::dispatch`].
         action: Option<Action>,
-        /// Whether the compositor should initiate an interactive window move drag.
         start_move: bool,
-        /// Optional border edge when the compositor should initiate an interactive resize drag.
         start_resize: Option<ResizeEdge>,
-        /// Whether the compositor should close `window_id` via [`KylverState::close_window`].
         close_window: bool,
     },
-    /// The click did not hit any managed window on the active workspace.
     Miss,
 }
 
-/// Builds a complete [`SsdWindowSpec`] for `window_id` from live [`KylverState`] using the default
-/// [`SsdNegotiationPolicy`] (`PreferSsd`).
-///
-/// Returns `None` if `window_id` is not present in `state.core`.
 #[must_use]
 pub fn build_ssd_window_spec(
     state: &KylverState,
@@ -292,10 +226,6 @@ pub fn build_ssd_window_spec(
     )
 }
 
-/// Builds a complete [`SsdWindowSpec`] for `window_id` using an explicit
-/// [`SsdNegotiationPolicy`].
-///
-/// Returns `None` if `window_id` is not present in `state.core`.
 #[must_use]
 pub fn build_ssd_window_spec_with_policy(
     state: &KylverState,
@@ -355,10 +285,6 @@ pub fn build_ssd_window_spec_with_policy(
     })
 }
 
-/// Returns the effective [`kylver_ssd::SsdInsets`] that Stage B scene rendering reserves around
-/// `window_id`'s client content (matching `StageBSceneHost`'s `use_ssd_builder` policy so pointer
-/// hit-testing, `xdg_popup` positioning, and popup unconstraining stay pixel-aligned with rendered
-/// frames).
 #[must_use]
 pub fn window_content_insets(
     state: &KylverState,
@@ -376,10 +302,6 @@ pub fn window_content_insets(
     insets_for_resolved_style(state, geom.style, geom.state)
 }
 
-/// Returns the authoritative target [`kylver_ssd::SsdInsets`] for `window_id` based on its
-/// `desired_pose.decorations` (rather than the spring-interpolated `visual_pose`), suitable for
-/// computing Wayland `xdg_toplevel::configure` and X11 `ConfigureWindow` inner client sizes
-/// immediately on layout/floating transitions.
 #[must_use]
 pub fn desired_window_content_insets(
     state: &KylverState,
@@ -389,7 +311,6 @@ pub fn desired_window_content_insets(
     target_insets(state, window_id, policy, None)
 }
 
-/// Size a configure with the decoration paired with its advertised frame.
 pub(crate) fn configured_window_content_insets(
     state: &KylverState,
     window_id: WindowId,
@@ -401,7 +322,6 @@ pub(crate) fn configured_window_content_insets(
     insets_with_configured_activation(state, win, requested)
 }
 
-/// A hidden child can become a floating modal after its last tiled configure.
 pub(crate) fn floating_commit_insets(
     state: &KylverState,
     win: &WindowState,
@@ -430,8 +350,6 @@ fn insets_with_configured_activation(
     insets_for_resolved_style(state, style, ssd_state)
 }
 
-/// Returns the [`kylver_ssd::SsdInsets`] that `window_id` will receive as a floating window on
-/// its current workspace layout (titlebar only on the floating layout, border on tiling layouts).
 #[must_use]
 pub fn floating_window_ssd_insets(
     state: &KylverState,
@@ -472,9 +390,6 @@ fn target_insets(
     insets_for_resolved_style(state, style, ssd_state)
 }
 
-/// Returns the [`kylver_ssd::SsdInsets`] that `window_id` will receive during an interactive
-/// resize grab (`SsdWindowState::Grabbed`), matching the workspace layout's floating decoration
-/// style when `as_floating` is `true` and preserving `desired_pose.decorations` otherwise.
 #[must_use]
 pub fn resize_window_content_insets(
     state: &KylverState,
@@ -553,12 +468,6 @@ fn insets_for_resolved_style(
     kylver_ssd::SsdMetrics::from_tokens(&theme.tokens).insets(style, ssd_state)
 }
 
-/// Hit-tests logical pointer `(point_x, point_y)` against all managed windows on the active
-/// workspace in front-to-back stacking order (`z_index` descending, matching visual compositing
-/// order).
-///
-/// Returns `Some((window_id, zone))` for the topmost window whose [`WindowPose`] bounds contain
-/// the pointer, or `None` if the pointer falls over empty workspace backdrop.
 #[must_use]
 pub fn hit_test_windows_ssd(
     state: &KylverState,
@@ -568,8 +477,6 @@ pub fn hit_test_windows_ssd(
     hit_test_windows_ssd_with_policy(state, point_x, point_y, SsdNegotiationPolicy::default())
 }
 
-/// Hit-tests logical pointer `(point_x, point_y)` front-to-back using an explicit
-/// [`SsdNegotiationPolicy`].
 #[must_use]
 pub fn hit_test_windows_ssd_with_policy(
     state: &KylverState,
@@ -598,21 +505,6 @@ pub fn hit_test_windows_ssd_with_policy(
         .map(|zone| (hit.win.id, zone))
 }
 
-/// Routes a pointer button press at logical `(point_x, point_y)` against SSD chrome using the
-/// default [`SsdNegotiationPolicy`].
-///
-/// - [`SsdHitZone::ClientArea`] returns [`SsdPointerOutcome::ClientArea`] so the event passes
-///   through to the underlying Wayland/X11 client.
-/// - Left-button presses on SSD controls map directly to compositor actions:
-///   - [`SsdHitZone::ButtonClose`] → `close_window = true`
-///   - [`SsdHitZone::ButtonFloat`] → `Action::ToggleFloating { id }`
-///   - [`SsdHitZone::ButtonMaximize`] → `Action::SetMaximized { id, maximized }`
-///   - [`SsdHitZone::TitlebarDrag`] → `Action::BeginMove` + `start_move = true`
-///   - [`SsdHitZone::BorderResize`] → `Action::BeginResize` + `start_resize = Some(edge)`
-///   - [`SsdHitZone::TabSelect`] → `Action::FocusWindow { id: tab_window_id }`
-///   - [`SsdHitZone::TabClose`] → `close_window = true` on `tab_window_id`
-/// - Non-left clicks on SSD chrome focus the hit window without triggering left-click buttons or
-///   leaking into the client surface.
 #[must_use]
 pub fn route_ssd_button_press(
     state: &KylverState,
@@ -716,8 +608,6 @@ fn left_button_ssd_outcome(
     }
 }
 
-/// Routes a pointer button press at logical `(point_x, point_y)` against SSD chrome using an
-/// explicit [`SsdNegotiationPolicy`].
 #[must_use]
 pub fn route_ssd_button_press_with_policy(
     state: &KylverState,
@@ -807,8 +697,6 @@ struct TopmostWindowHit<'a> {
     local_y: f32,
 }
 
-/// Returns a reference to the live visual [`WindowPose`] for `win` along with its vertical
-/// workspace-slide offset (`0.0` when idle), avoiding any [`WindowPose`] clone.
 fn visual_pose_ref<'a>(state: &'a KylverState, win: &'a WindowState) -> (&'a WindowPose, f32) {
     state
         .reconciler
@@ -816,8 +704,6 @@ fn visual_pose_ref<'a>(state: &'a KylverState, win: &'a WindowState) -> (&'a Win
         .map_or((&win.desired_pose, 0.0), |(pose, _ox, oy)| (pose, oy))
 }
 
-/// Resolves lightweight [`SsdHitGeometry`] for `win` at `pose` without cloning `title`, `app_id`,
-/// or `ToplevelState`.
 fn resolve_window_hit_geometry(
     state: &KylverState,
     win: &WindowState,
@@ -847,10 +733,6 @@ fn resolve_window_hit_geometry(
     }
 }
 
-/// Returns `true` if a visible, interactive above-window shell panel (`Overlay` / `Top` / `Bar`,
-/// excluding click-through `Hud` panels) accepts input at logical point `(px, py)` in its owning
-/// output-local coordinate space (honoring both `panel.geometry` and the panel `wl_surface`'s
-/// committed `input_region`), with zero heap allocations.
 #[must_use]
 pub(crate) fn has_obstructing_panel_at(state: &KylverState, px: f64, py: f64) -> bool {
     state
@@ -887,8 +769,6 @@ fn panel_obstructs(
         && crate::state::shell_panel_contains_input_point(panel, px - out_x, py - out_y)
 }
 
-/// Returns `true` if an alive X11 override-redirect window (menu, tooltip, dropdown) contains
-/// logical point `(px, py)`, with zero heap allocations.
 #[must_use]
 pub(crate) fn has_override_redirect_at(state: &KylverState, px: f64, py: f64) -> bool {
     for or_win in state.override_redirect_windows.iter().rev() {
@@ -920,17 +800,6 @@ fn pointer_is_reserved(state: &KylverState) -> bool {
         || state.has_active_pointer_constraint()
 }
 
-/// Zero-allocation fast-path check for pointer motion strictly inside `candidate_id`'s inner
-/// client content area.
-///
-/// Returns `Some(candidate_id)` only when:
-/// 1. Overview, session lock, active move/resize grabs, popup grabs, DnD, above-window shell
-///    panels, and X11 override-redirect windows do not obstruct `(point_x, point_y)`;
-/// 2. `candidate_id` is visible on an active workspace and `(point_x, point_y)` inverse-transforms
-///    strictly inside its client content area (outside all resize borders, titlebar chrome, and
-///    tab-strip chrome); and
-/// 3. No higher-stacking visible window (`(effective_modal_z_index, window_id)` strictly greater)
-///    overlaps `(point_x, point_y)`.
 fn try_fast_client_area_window(
     state: &KylverState,
     candidate_id: WindowId,
@@ -1006,9 +875,6 @@ fn overlapped_at(
     false
 }
 
-/// Finds the topmost visible managed window containing logical `(point_x, point_y)` in
-/// front-to-back stacking order (`(effective_modal_z_index, window_id)` descending), with zero
-/// heap allocations.
 fn topmost_window_at_point(
     state: &KylverState,
     point_x: f32,
@@ -1151,12 +1017,6 @@ fn collect_tab_strip_items(
     tabs
 }
 
-/// Maps Smithay 0.7's `X11Surface::is_decorated()` to `client_prefers_csd`.
-///
-/// In Smithay 0.7 (`smithay::xwayland::xwm::surface::X11Surface::is_decorated`), the method
-/// returns `true` when the X11 client explicitly set `_MOTIF_WM_HINTS` with
-/// `MWM_HINTS_DECORATIONS_FIELD == 0` ("Returns true if the window is client-side decorated",
-/// e.g. Steam/Electron/borderless apps) and `false` for standard X11 apps expecting WM SSD.
 #[must_use]
 pub(crate) const fn x11_client_prefers_csd(smithay_x11_is_decorated: bool) -> bool {
     smithay_x11_is_decorated
@@ -1799,8 +1659,6 @@ mod tests {
         SSD_SPEC_BUILD_COUNT.with(std::cell::Cell::get)
     }
 
-    /// Reference oracle matching the pre-optimization `build_ssd_window_spec_with_policy` +
-    /// `kylver_ssd::hit_test_window` path across every visible window in front-to-back order.
     fn reference_full_hit_test(
         state: &KylverState,
         point_x: f32,

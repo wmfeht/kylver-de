@@ -17,14 +17,8 @@ use smithay::{
 };
 use std::sync::Mutex;
 
-/// Double-buffered per-surface tearing control state stored via Smithay [`Cacheable`].
-///
-/// Updates sent via `wp_tearing_control_v1::set_presentation_hint` (or reverted by
-/// `wp_tearing_control_v1::destroy`) stage into `pending()` and take effect atomically on
-/// `wl_surface::commit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TearingControlCachedState {
-    /// Committed or pending tearing presentation hint (`Vsync` by default).
     pub hint: PresentationHint,
 }
 
@@ -46,9 +40,6 @@ impl Cacheable for TearingControlCachedState {
     }
 }
 
-/// Per-surface attachment lock tracking the live `wp_tearing_control_v1` resource [`ObjectId`]
-/// bound to a `wl_surface` so duplicate attachments raise `tearing_control_exists` while
-/// destroy-then-reattach works without a late `destroyed` hook clobbering the replacement object.
 #[derive(Debug, Default)]
 struct TearingControlSurfaceData {
     attached_object: Mutex<Option<ObjectId>>,
@@ -90,14 +81,12 @@ impl TearingControlSurfaceData {
     }
 }
 
-/// Server global state for `wp_tearing_control_manager_v1` (version 1).
 #[derive(Debug)]
 pub struct TearingControlState {
     global: GlobalId,
 }
 
 impl TearingControlState {
-    /// Registers a new `wp_tearing_control_manager_v1` global on `display`.
     #[must_use]
     pub fn new<D>(display: &DisplayHandle) -> Self
     where
@@ -110,15 +99,12 @@ impl TearingControlState {
         Self { global }
     }
 
-    /// Returns the registered `wp_tearing_control_manager_v1` [`GlobalId`].
     #[must_use]
     pub fn global(&self) -> GlobalId {
         self.global.clone()
     }
 }
 
-/// Returns the committed `wp_tearing_control_v1::PresentationHint` for `surface` (`Vsync` when
-/// unset).
 #[must_use]
 pub fn surface_presentation_hint(surface: &WlSurface) -> PresentationHint {
     with_states(surface, |states| {
@@ -130,7 +116,6 @@ pub fn surface_presentation_hint(surface: &WlSurface) -> PresentationHint {
     })
 }
 
-/// Returns `true` when `surface` has committed `wp_tearing_control_v1::PresentationHint::Async`.
 #[must_use]
 pub fn surface_wants_async_flip(surface: &WlSurface) -> bool {
     surface_presentation_hint(surface) == PresentationHint::Async

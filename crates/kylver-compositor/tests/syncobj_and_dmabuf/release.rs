@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pipe-backed release fence and calloop readiness checks.
 use kylver_compositor::syncobj::{PendingReleaseSync, PendingReleaseSyncQueue};
 use smithay::reexports::{
     calloop::{EventLoop, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},

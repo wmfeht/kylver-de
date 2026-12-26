@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! `systemd-logind` system D-Bus bridge (`org.freedesktop.login1`) for session lock/unlock
-//! signals, pre-suspend `"delay"` sleep inhibition, hardware lid/power `"block"` inhibitors, and
-//! non-blocking system power actions (`Suspend`, `Reboot`, `PowerOff`).
-//!
-//! Runs a lightweight single-threaded background `tokio` runtime (`kylver-logind`) that degrades
-//! gracefully to [`SleepInhibitState::Offline`] whenever `/run/dbus/system_bus_socket` is absent
-//! or `org.freedesktop.login1` is unavailable (CI, containers, non-systemd environments).
-
 use std::{
     future::poll_fn,
     path::Path,
@@ -33,86 +25,51 @@ use zbus::{
 
 use crate::{dbus::WakeCallback, state::KylverState};
 
-/// Well-known system D-Bus name for `systemd-logind`.
 pub const LOGIND_BUS_NAME: &str = "org.freedesktop.login1";
 
-/// D-Bus object path for `org.freedesktop.login1.Manager`.
 pub const LOGIND_MANAGER_PATH: &str = "/org/freedesktop/login1";
 
-/// D-Bus interface name for `org.freedesktop.login1.Manager`.
 pub const LOGIND_MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
 
-/// D-Bus property name on `org.freedesktop.login1.Manager` reporting whether the laptop lid is
-/// currently closed.
 pub const LOGIND_LID_CLOSED_PROPERTY: &str = "LidClosed";
 
-/// D-Bus interface name for `org.freedesktop.login1.Session`.
 pub const LOGIND_SESSION_INTERFACE: &str = "org.freedesktop.login1.Session";
 
-/// Fallback `systemd-logind` session object path used when PID and `$XDG_SESSION_ID` lookup both
-/// fail.
 pub const LOGIND_SESSION_AUTO_PATH: &str = "/org/freedesktop/login1/session/auto";
 
-/// Default system D-Bus Unix socket path on Linux.
 pub const DEFAULT_SYSTEM_BUS_SOCKET: &str = "/run/dbus/system_bus_socket";
 
-/// Default safety deadline (`4 s`, strictly below `systemd-logind`'s `5 s` `InhibitDelayMaxSec`
-/// default) after which the sleep delay inhibitor FD is unconditionally released while keeping
-/// displays censored solid black.
 pub const DEFAULT_SLEEP_LOCK_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Upper bound on establishing the background system D-Bus connection and initial inhibitor RPCs.
 const LOGIND_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Upper bound on waiting for the background task to drop inhibitor FDs cleanly during [`Drop`].
 const LOGIND_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(50);
 
-/// Inhibitor application identifier passed to `org.freedesktop.login1.Manager.Inhibit`.
 const INHIBIT_WHO: &str = "kylver";
 
-/// Human-readable reason for the `"sleep"` `"delay"` inhibitor.
 const SLEEP_INHIBIT_WHY: &str = "Lock screen before system suspend";
 
-/// Human-readable reason for the hardware lid/power `"block"` inhibitor.
 const HARDWARE_INHIBIT_WHY: &str = "Compositor manages lid switch and power button";
 
 mod config;
 pub use config::{LogindConfig, inhibit_what_string};
 
-/// Pure state of the pre-suspend `"delay"` sleep inhibitor handshake with `systemd-logind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SleepInhibitState {
-    /// Holding a valid `"delay"` sleep inhibitor FD; ready for the next suspend cycle.
     Armed,
-    /// `PrepareForSleep(true)` received; waiting for `LockedSecure` + submitted locked frame (or
-    /// `deadline`) before releasing the sleep inhibitor FD.
-    WaitingForLock {
-        /// Monotonic safety deadline (`now + 4 s`) at which the inhibitor is released while
-        /// keeping all outputs censored solid black.
-        deadline: Instant,
-    },
-    /// Inhibitor FD released; kernel suspend is in progress until `PrepareForSleep(false)`.
+    WaitingForLock { deadline: Instant },
     Suspended,
-    /// System D-Bus / `org.freedesktop.login1` is unavailable (CI / container / offline).
     Offline,
 }
 
-/// Side-effect instruction emitted by [`SleepInhibitCoordinator`] transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SleepInhibitAction {
-    /// No compositor or `logind` action required.
     Noop,
-    /// Trigger `Action::LockSession` and keep holding the `"delay"` sleep inhibitor FD until
-    /// `LockedSecure` + locked frame submission or the 4 s safety deadline.
     TriggerLockAndWait,
-    /// Drop the held `"delay"` sleep inhibitor FD immediately so kernel suspend can proceed.
     ReleaseInhibitorNow,
-    /// Reacquire a fresh `"delay"` sleep inhibitor FD and wake displays (`Action::SetDpms(On)`).
     ReacquireInhibitorAndWake,
 }
 
-/// Pure, deterministic state machine coordinating `org.freedesktop.login1.Manager.PrepareForSleep`
-/// with compositor session-lock readiness independently of `zbus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SleepInhibitCoordinator {
     state: SleepInhibitState,
@@ -126,20 +83,16 @@ impl Default for SleepInhibitCoordinator {
 }
 
 impl SleepInhibitCoordinator {
-    /// Creates an armed coordinator with [`DEFAULT_SLEEP_LOCK_TIMEOUT`] (`4 s`).
     #[must_use]
     pub const fn new() -> Self {
         Self::with_timeout(SleepInhibitState::Armed, DEFAULT_SLEEP_LOCK_TIMEOUT)
     }
 
-    /// Creates an offline coordinator (used before system D-Bus connects or when `logind` is
-    /// unavailable).
     #[must_use]
     pub const fn offline() -> Self {
         Self::with_timeout(SleepInhibitState::Offline, DEFAULT_SLEEP_LOCK_TIMEOUT)
     }
 
-    /// Creates a coordinator starting in `state` with an explicit pre-suspend `lock_timeout`.
     #[must_use]
     pub const fn with_timeout(state: SleepInhibitState, lock_timeout: Duration) -> Self {
         Self {
@@ -148,33 +101,26 @@ impl SleepInhibitCoordinator {
         }
     }
 
-    /// Returns the current [`SleepInhibitState`].
     #[must_use]
     pub const fn state(&self) -> SleepInhibitState {
         self.state
     }
 
-    /// Returns the configured pre-suspend lock readiness safety timeout.
     #[must_use]
     pub const fn lock_timeout(&self) -> Duration {
         self.lock_timeout
     }
 
-    /// Marks the coordinator as [`SleepInhibitState::Armed`] once the system D-Bus bridge has
-    /// connected and acquired the initial `"delay"` sleep inhibitor FD.
     pub const fn mark_armed(&mut self) {
         if matches!(self.state, SleepInhibitState::Offline) {
             self.state = SleepInhibitState::Armed;
         }
     }
 
-    /// Marks the coordinator as [`SleepInhibitState::Offline`] when system D-Bus disconnects.
     pub const fn mark_offline(&mut self) {
         self.state = SleepInhibitState::Offline;
     }
 
-    /// Returns the remaining time until the pre-suspend safety deadline if currently waiting in
-    /// [`SleepInhibitState::WaitingForLock`], so event loops can wake without busy-polling.
     #[must_use]
     pub fn next_deadline(&self, now: Instant) -> Option<Duration> {
         match self.state {
@@ -187,20 +133,6 @@ impl SleepInhibitCoordinator {
         }
     }
 
-    /// Handles an incoming `org.freedesktop.login1.Manager.PrepareForSleep(before_sleep)` signal.
-    ///
-    /// - When `before_sleep` is `true`:
-    ///   - Duplicate signals while already [`SleepInhibitState::WaitingForLock`] or
-    ///     [`SleepInhibitState::Suspended`] are idempotent (`Noop`; deadline is preserved and no
-    ///     double-release occurs).
-    ///   - If `!lock_on_sleep` or `already_secure`: transitions to [`SleepInhibitState::Suspended`]
-    ///     and returns [`SleepInhibitAction::ReleaseInhibitorNow`].
-    ///   - Otherwise: enters [`SleepInhibitState::WaitingForLock`] with `deadline = now +
-    ///     lock_timeout` and returns [`SleepInhibitAction::TriggerLockAndWait`].
-    /// - When `before_sleep` is `false` (system resume):
-    ///   - Transitions [`SleepInhibitState::Suspended`] or [`SleepInhibitState::WaitingForLock`]
-    ///     back to [`SleepInhibitState::Armed`] and returns
-    ///     [`SleepInhibitAction::ReacquireInhibitorAndWake`].
     pub fn on_prepare_for_sleep(
         &mut self,
         before_sleep: bool,
@@ -240,8 +172,6 @@ impl SleepInhibitCoordinator {
         }
     }
 
-    /// Evaluates whether lock readiness (`is_session_lock_secure() && frame_submitted_while_locked`)
-    /// has been satisfied while waiting to suspend.
     pub fn on_lock_secure_changed(&mut self, secure: bool) -> SleepInhibitAction {
         if secure && matches!(self.state, SleepInhibitState::WaitingForLock { .. }) {
             self.state = SleepInhibitState::Suspended;
@@ -251,11 +181,6 @@ impl SleepInhibitCoordinator {
         }
     }
 
-    /// Evaluates the 4 s safety ceiling while waiting for lock readiness before suspend.
-    ///
-    /// If `now >= deadline`, logs a warning, transitions to [`SleepInhibitState::Suspended`], and
-    /// returns [`SleepInhibitAction::ReleaseInhibitorNow`] while the compositor keeps every output
-    /// censored solid black.
     pub fn on_deadline_tick(&mut self, now: Instant) -> SleepInhibitAction {
         if let SleepInhibitState::WaitingForLock { deadline } = self.state
             && now >= deadline
@@ -277,42 +202,24 @@ pub use events::{
     parse_logind_lid_closed_properties_changed,
 };
 
-/// Control commands sent non-blockingly from the compositor main loop to the background
-/// `systemd-logind` task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogindControl {
-    /// Drop the held `"sleep"` `"delay"` inhibitor FD so kernel suspend can proceed.
     ReleaseSleepInhibitor,
-    /// Reacquire the `"sleep"` `"delay"` inhibitor FD after system resume.
     ReacquireSleepInhibitor,
-    /// Reconfigure the hardware switch `"block"` inhibitor (`lid` / `power` keys).
     UpdateHardwareInhibitor(Option<&'static str>),
-    /// Re-query `org.freedesktop.login1.Manager.LidClosed` (e.g. after VT reactivation).
     QueryLidClosed,
-    /// Invoke `org.freedesktop.login1.Manager.Suspend(true)`.
     Suspend,
-    /// Invoke `org.freedesktop.login1.Manager.Reboot(true)`.
     Reboot,
-    /// Invoke `org.freedesktop.login1.Manager.PowerOff(true)`.
     PowerOff,
 }
 
-/// Summary of actions taken during a single [`LogindBridge::poll`] call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LogindPollOutcome {
-    /// Whether any `logind` event or coordinator transition was processed.
     pub handled_any: bool,
-    /// Whether `Action::LockSession` was dispatched to [`KylverState`].
     pub locked_session: bool,
-    /// Whether [`KylverState::admin_unlock_from_logind`] unlocked the session.
     pub admin_unlocked: bool,
-    /// Whether the `"delay"` sleep inhibitor FD release was sent to the background task.
     pub released_sleep_inhibitor: bool,
-    /// Whether system resume reacquired the sleep inhibitor and dispatched
-    /// `Action::SetDpms(DpmsMode::On)`.
     pub resumed_from_sleep: bool,
-    /// Latest authoritative `org.freedesktop.login1.Manager.LidClosed` update (or loss of
-    /// monitoring) processed during this poll.
     pub lid_update: Option<LogindLidUpdate>,
 }
 

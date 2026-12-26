@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure Elm-style `(State, Action) -> (DesiredState, Effects[])` compositor reducer.
-
 mod ctx;
 mod floating;
 pub(crate) mod focus;
@@ -31,14 +29,11 @@ use crate::state::{ActiveGrab, CompositorState, StashSuspendState, WindowState};
 use self::ctx::ReduceCtx;
 use self::workspace_move::RelocateRequest;
 
-/// Pure Elm-style reducer using the built-in [`crate::MasterFallbackLayout`].
 #[must_use]
 pub fn reduce(state: &mut CompositorState, action: Action) -> Vec<Effect> {
     reduce_with_layout(state, action, None)
 }
 
-/// Pure Elm-style reducer using an optional pluggable [`crate::LayoutEngine`] (falling back to
-/// [`crate::MasterFallbackLayout`] if `layout` is `None` or returns an error).
 #[must_use]
 pub fn reduce_with_layout(
     state: &mut CompositorState,
@@ -734,9 +729,6 @@ impl DesiredConfigure {
 }
 
 impl CompositorState {
-    /// Prepare a required protocol reply when layout configures are suppressed. Record the
-    /// advertised frame and modes in the normal deduplication cache, preserving activation
-    /// and suspension. The next layout pass must compare against this reply, not an older one.
     pub fn prepare_placement_configure(&mut self, id: WindowId) -> Option<&WindowState> {
         let win = self.window(id)?;
         let floating_layout = self.is_workspace_key_floating_layout(win.workspace_key());

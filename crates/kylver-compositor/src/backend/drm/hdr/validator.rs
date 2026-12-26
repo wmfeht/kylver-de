@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared synchronous DRM `OutputConfigValidator` (`TEST_ONLY | ALLOW_MODESET`) backed by a
-//! live [`DrmValidatorSnapshot`], plus CRTC-free primary-plane format probing for overflow
-//! connectors.
-
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -48,11 +44,8 @@ use super::super::{
     runtime::DrmRuntime,
 };
 
-/// Linux DRM `DRM_PLANE_TYPE_PRIMARY` property value.
 const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
 
-/// Snapshot of a single active/allocated [`super::super::runtime::DrmOutputSlot`] for dry-run
-/// validation.
 #[derive(Debug, Clone)]
 pub(in crate::backend::drm) struct ValidatorActiveSlot {
     pub(in crate::backend::drm) output_id: OutputId,
@@ -72,8 +65,6 @@ pub(in crate::backend::drm) struct ValidatorActiveSlot {
     pub(in crate::backend::drm) enabled: bool,
 }
 
-/// Snapshot of a CRTC-starved overflow connector eligible for tentative CRTC binding in dry-run
-/// atomic validation.
 #[derive(Debug, Clone)]
 pub(in crate::backend::drm) struct ValidatorOverflowConnector {
     pub(in crate::backend::drm) output_id: OutputId,
@@ -88,7 +79,6 @@ pub(in crate::backend::drm) struct ValidatorOverflowConnector {
     pub(in crate::backend::drm) hdr_metadata_bytes: [u8; HDR_OUTPUT_METADATA_LEN],
 }
 
-/// Mutable backend state shared with the installed [`OutputConfigValidator`] closure.
 #[derive(Debug, Clone, Default)]
 pub(in crate::backend::drm) struct DrmValidatorSnapshot {
     pub(in crate::backend::drm) is_atomic: bool,
@@ -99,10 +89,8 @@ pub(in crate::backend::drm) struct DrmValidatorSnapshot {
     pub(in crate::backend::drm) overflow_connectors: Vec<ValidatorOverflowConnector>,
 }
 
-/// Shared handle held on [`DrmRuntime`] and cloned into `state.output_management.set_validator`.
 pub(in crate::backend::drm) type SharedDrmValidatorSnapshot = Rc<RefCell<DrmValidatorSnapshot>>;
 
-/// RAII dumb buffer + DRM framebuffer used as an SDR dry-run fallback in `OutputConfigValidator`.
 struct ScopedDumbBuffer<'a> {
     drm_fd: &'a DrmDeviceFd,
     buffer: DumbBuffer,
@@ -138,8 +126,6 @@ impl Drop for ScopedDumbBuffer<'_> {
     }
 }
 
-/// Holds temporary framebuffers and GBM buffer objects alive across a dry-run atomic commit.
-/// Field order ensures `GbmFramebuffer`s drop before their backing `GbmBuffer`s.
 struct TempValidationResources<'a> {
     gbm_fbs: Vec<GbmFramebuffer>,
     gbm_bos: Vec<GbmBuffer>,
@@ -158,8 +144,6 @@ impl<'a> TempValidationResources<'a> {
     }
 }
 
-/// Pure pre-commit validation checks covering non-atomic KMS, missing DMA-BUF export, and inactive
-/// VT states.
 pub(in crate::backend::drm) fn precheck_validator_changes(
     snap: &DrmValidatorSnapshot,
     changes: &[PendingOutputChange],
@@ -190,7 +174,6 @@ pub(in crate::backend::drm) fn precheck_validator_changes(
     Ok(true)
 }
 
-/// Orders validation entries so all disables (`enabled == false`) execute strictly before enables.
 pub(in crate::backend::drm) fn order_validation_changes(
     changes: &[PendingOutputChange],
 ) -> (Vec<&PendingOutputChange>, Vec<&PendingOutputChange>) {
@@ -206,8 +189,6 @@ pub(in crate::backend::drm) fn order_validation_changes(
     (disables, enables)
 }
 
-/// Pure CRTC reservation helper used by [`seed_occupied_crtcs`] and unit tests without requiring
-/// `drm::control::Mode` values.
 pub(in crate::backend::drm) fn seed_occupied_crtc_handles(
     slots: &[(&str, crtc::Handle, bool)],
     disables: &[&PendingOutputChange],
@@ -228,9 +209,6 @@ pub(in crate::backend::drm) fn seed_occupied_crtc_handles(
     occupied
 }
 
-/// Seeds initially occupied CRTCs for dry-run validation, reserving CRTCs for any active slot
-/// that is currently enabled OR being re-enabled in the same batch before removing disabled slots,
-/// so an overflow connector cannot steal a disabled active slot's CRTC during re-enable.
 pub(in crate::backend::drm) fn seed_occupied_crtcs(
     active_slots: &[ValidatorActiveSlot],
     disables: &[&PendingOutputChange],
@@ -243,7 +221,6 @@ pub(in crate::backend::drm) fn seed_occupied_crtcs(
     seed_occupied_crtc_handles(&tuples, disables, enables)
 }
 
-/// Builds a shared `OutputConfigValidator` bound to `drm_fd`, `gbm`, and `snapshot`.
 pub(in crate::backend::drm) fn build_drm_output_validator(
     drm_fd: DrmDeviceFd,
     gbm: GbmDevice<DrmDeviceFd>,
@@ -630,8 +607,6 @@ fn commit_test_only_with_ebusy_retry(
     }
 }
 
-/// Probes a compatible primary plane and its supported `(fourcc, modifier)` pairs for `crtc`
-/// without allocating a `DrmSurface`.
 pub(in crate::backend::drm) fn find_primary_plane_for_crtc(
     drm: &impl ControlDevice,
     target_crtc: crtc::Handle,
@@ -701,7 +676,6 @@ fn collect_raw_plane_formats(
         .collect()
 }
 
-/// Parses a Linux KMS `IN_FORMATS` property blob (`struct drm_format_modifier_blob`) safely.
 pub(in crate::backend::drm) fn parse_in_formats_blob(blob: &[u8]) -> Vec<ScanoutFormatModifier> {
     if blob.len() < 24 {
         return Vec::new();
@@ -762,8 +736,6 @@ pub(in crate::backend::drm) fn parse_in_formats_blob(blob: &[u8]) -> Vec<Scanout
     out
 }
 
-/// Shared inputs for CRTC-free 5-part HDR capability checks across startup, overflow refresh, and
-/// the dynamic `HdrCapabilityResolver`.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::backend::drm) struct CrtcFreeHdrProbe<'a> {
     pub(in crate::backend::drm) is_atomic: bool,
@@ -775,7 +747,6 @@ pub(in crate::backend::drm) struct CrtcFreeHdrProbe<'a> {
     pub(in crate::backend::drm) vulkan_modifiers: &'a [DrmFormatModifier],
 }
 
-/// Evaluates the 5-part HDR capability contract without allocating a `DrmSurface`.
 pub(in crate::backend::drm) fn connector_is_hdr_capable_crtc_free(
     drm: &impl ControlDevice,
     probe: CrtcFreeHdrProbe<'_>,
@@ -802,7 +773,6 @@ pub(in crate::backend::drm) fn connector_is_hdr_capable_crtc_free(
     .is_hdr_capable()
 }
 
-/// Evaluates the 5-part HDR capability check for a connector without requiring a `DrmSurface`.
 pub(in crate::backend::drm) fn overflow_connector_is_hdr_capable(
     rt: &DrmRuntime,
     disc: &DiscoveredConnector,
@@ -823,10 +793,6 @@ pub(in crate::backend::drm) fn overflow_connector_is_hdr_capable(
     )
 }
 
-/// Refreshes the shared [`DrmValidatorSnapshot`] from the current live [`DrmRuntime`] state.
-///
-/// Note: `hdr_metadata_bytes` and `output_bpc` are computed here from `hdr_store` + EDID whenever
-/// outputs change; live metadata commits use `compute_slot_hdr_metadata_config` directly.
 pub(in crate::backend::drm) fn refresh_drm_validator_snapshot(rt: &DrmRuntime) {
     let Some(ref shared) = rt.validator_snapshot else {
         return;
@@ -885,7 +851,6 @@ pub(in crate::backend::drm) fn refresh_drm_validator_snapshot(rt: &DrmRuntime) {
         .collect();
 }
 
-/// Computes `(OutputBpc, 32-byte hdr_output_metadata)` for an output from `hdr_store` + EDID.
 pub(super) fn compute_slot_hdr_metadata_config(
     rt: &DrmRuntime,
     output_id: OutputId,

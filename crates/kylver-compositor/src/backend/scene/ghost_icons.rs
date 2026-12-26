@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded LRU PNG icon cache for overview ghost launcher cards and shared FNV-1a hash helpers.
-
 use std::{
     collections::HashMap,
     fs::File,
@@ -14,17 +12,10 @@ use kylver_gpu::{ExternalTextureRef, VulkanHostContext};
 
 use super::types::FROZEN_CAPTURE_VIEW_ID;
 
-/// Maximum number of decoded `.desktop` PNG icons retained in the bounded overview ghost icon LRU
-/// texture cache.
 pub(super) const MAX_GHOST_ICON_CACHE_ENTRIES: usize = 16;
-/// Maximum file size in bytes accepted when decoding a `.desktop` PNG icon file (2 MiB).
 pub(super) const MAX_GHOST_ICON_FILE_BYTES: u64 = 2 * 1024 * 1024;
-/// Maximum decoded PNG dimension in pixels accepted for a ghost card icon texture.
 pub(super) const MAX_GHOST_ICON_DIMENSION: u32 = 2048;
-/// Maximum pixel allocation budget (16 MiB) enforced before decoding a ghost icon PNG.
 pub(super) const MAX_GHOST_ICON_DECODE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
-/// Domain salt mixed into ghost-card underneath label cache keys when hosted alongside ghost card
-/// frames in [`kylver_gpu::DecorationSurfaceId::OverviewGhostCard`].
 pub(super) const GHOST_LABEL_KEY_SALT: u64 = 0x686f_7374_6c61_626c;
 
 enum GhostIconCacheEntry {
@@ -63,9 +54,6 @@ impl GhostIconCacheEntry {
     }
 }
 
-/// Bounded LRU cache (max 16 entries, `<= 2 MiB` file size cap) decoding `.desktop` PNG icon files
-/// into `wgpu::Texture`s for overview ghost launcher cards, silently falling back to vector icons
-/// for SVG, missing, oversized, or unreadable files.
 #[derive(Default)]
 pub(super) struct GhostIconCache {
     entries: HashMap<String, GhostIconCacheEntry>,

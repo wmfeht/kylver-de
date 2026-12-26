@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Top-level Rune view layout for [`super::HdrPopoverSurface`].
-
 use kylver_kit::icons::{IconName, icon_el};
 use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::{
@@ -104,8 +102,6 @@ fn popover_body(
     }
 }
 
-/// Top-level Rune view function rendering the zero-dimming click-outside backdrop and 372px
-/// frosted-glass HDR controls card with pinned chrome and a vertically scrolling body.
 pub(super) fn render_popover(state: &HdrPopoverState, _cx: &mut Cx<HdrPopoverState>) -> El {
     let look = &state.look;
     let style = PanelStyle::from_look(look);

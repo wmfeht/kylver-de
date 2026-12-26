@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Built-in launcher, focused window, clock and capture controls.
-
 use kylver_kit::icons::{IconName, icon_el};
 use kylver_services::KylverCompositorSnapshot;
 use kylver_shell_core::{DEFAULT_LAUNCHER_PANEL_ID, ShellAction};
@@ -10,7 +8,6 @@ use rune::{Cursor, El, Family, TextStyle, col, el, row, text};
 use super::{StatusBarActionSink, render::BarRenderCtx};
 use crate::bar::chrome::{BarGlyph, BarIconButtonSpec, BarSlotKind, active_indicator_sides};
 
-/// Returns the display title of the focused window (falling back to `app_id`), if any.
 #[must_use]
 pub fn focused_window_title(compositor: &KylverCompositorSnapshot) -> Option<&str> {
     let win = compositor.focused_window()?;

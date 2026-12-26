@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Multi-finger touchpad gesture arbitration (compositor workspace/overview swipes and
-//! `zwp_pointer_gestures_v1` client swipe/pinch/hold forwarding) on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{Action, CloseOverviewMode, GesturePhase};
@@ -420,8 +417,6 @@ impl KylverState {
         self.emit_client_gesture_end(kind, &input, serial);
     }
 
-    /// Handles a touchpad pinch-begin event, forwarding to the focused Wayland client via
-    /// `zwp_pointer_gestures_v1` when unlocked, outside overview, and `pinch_to_client` is enabled.
     pub fn handle_pinch_begin(&mut self, fingers: u32, time_msec: u32) {
         self.start_client_gesture(
             ClientGestureKind::Pinch,
@@ -432,7 +427,6 @@ impl KylverState {
         );
     }
 
-    /// Handles a touchpad pinch-update event when a client-owned pinch is active.
     pub fn handle_pinch_update(
         &mut self,
         delta: Point<f64, Logical>,
@@ -458,7 +452,6 @@ impl KylverState {
         );
     }
 
-    /// Handles a touchpad pinch-end event when a client-owned pinch is active.
     pub fn handle_pinch_end(&mut self, cancelled: bool, time_msec: u32) {
         self.finish_client_gesture(
             ClientGestureKind::Pinch,
@@ -469,8 +462,6 @@ impl KylverState {
         );
     }
 
-    /// Handles a touchpad hold-begin event, forwarding to the focused Wayland client via
-    /// `zwp_pointer_gestures_v1` when unlocked, outside overview, and `pinch_to_client` is enabled.
     pub fn handle_hold_begin(&mut self, fingers: u32, time_msec: u32) {
         self.start_client_gesture(
             ClientGestureKind::Hold,
@@ -481,7 +472,6 @@ impl KylverState {
         );
     }
 
-    /// Handles a touchpad hold-end event when a client-owned hold is active.
     pub fn handle_hold_end(&mut self, cancelled: bool, time_msec: u32) {
         self.finish_client_gesture(
             ClientGestureKind::Hold,

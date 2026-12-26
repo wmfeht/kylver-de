@@ -1,9 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.notifications/panel.luau
--- Notification Center bar widget and history panel ViewNode builders.
-
 export type NotificationActionEntry = {
 	key: string,
 	label: string,

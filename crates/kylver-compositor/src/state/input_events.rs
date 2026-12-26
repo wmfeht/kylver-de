@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Top-level backend [`InputEvent`] dispatch, absolute pointer mapping, and pointer scroll axis
-//! handling on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{Action, KeyModifiers};
@@ -284,15 +281,10 @@ impl KylverState {
         }
     }
 
-    /// Processes a backend input event (keyboard shortcuts, pointer focus, touch, gestures,
-    /// graphics tablet tools, and forwarding).
     pub fn handle_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
         self.handle_input_event_with_device_context(event, None);
     }
 
-    /// Processes a backend input event with optional originating hardware [`InputDeviceContext`]
-    /// (`scroll_factor` and `mapped_output`), falling back to cached per-device maps keyed by
-    /// `Event::device(&event).id()`.
     pub fn handle_input_event_with_device_context<B: InputBackend>(
         &mut self,
         event: InputEvent<B>,

@@ -17,13 +17,6 @@ impl SessionLockRuntime {
 }
 
 impl KylverState {
-    /// Updates whether `output_id` is currently powered on (`true`) or powered off / blanked
-    /// (`false`, e.g. DRM CRTC cleared via DPMS-off or nested DPMS solid-black standby presented)
-    /// for `ext-session-lock-v1` presentation gating.
-    ///
-    /// Powering off an output removes it from any pending lock-confirmation set and immediately
-    /// emits `ext_session_lock_v1::locked` if all remaining active outputs have presented.
-    /// Returns `true` iff `ext_session_lock_v1::locked` was just emitted.
     pub fn set_output_powered_for_lock(&mut self, output_id: OutputId, powered: bool) -> bool {
         if powered {
             self.session_lock.powered_off_outputs.remove(&output_id);
@@ -41,12 +34,6 @@ impl KylverState {
         active.pending_locked_outputs.is_empty() && self.try_confirm_pending_session_lock()
     }
 
-    /// Updates whether display presentation is currently paused at the session level (e.g.
-    /// inactive VT after `SessionEvent::PauseSession`).
-    ///
-    /// Pausing presentation clears any pending lock-confirmation outputs and immediately emits
-    /// `ext_session_lock_v1::locked` so a lock requested while the VT is inactive never hangs.
-    /// Returns `true` iff `ext_session_lock_v1::locked` was just emitted.
     pub fn set_session_lock_presentation_paused(&mut self, paused: bool) -> bool {
         self.session_lock.presentation_paused = paused;
         if !paused {
@@ -59,8 +46,6 @@ impl KylverState {
         self.try_confirm_pending_session_lock()
     }
 
-    /// Adds a newly enabled, powered-on output to `pending_locked_outputs` if an accepted lock is
-    /// still waiting for initial locked-frame presentation.
     pub(crate) fn on_output_added_for_session_lock(&mut self, output_id: OutputId) {
         if self.session_lock.presentation_paused
             || self.session_lock.powered_off_outputs.contains(&output_id)
@@ -84,9 +69,6 @@ impl KylverState {
         }
     }
 
-    /// Re-configures any live lock surfaces whose owning output changed logical dimensions, prunes
-    /// entries and pending-locked outputs for removed/disabled outputs, and confirms a pending
-    /// lock immediately if no active outputs remain unpresented.
     pub(crate) fn reconfigure_lock_surfaces_for_outputs(&mut self) {
         self.session_lock
             .powered_off_outputs

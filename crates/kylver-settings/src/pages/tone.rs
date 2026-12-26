@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared palette choices for the independent shell and App Sync preferences.
-
 use std::rc::Rc;
 
 use kylver_kit::KylverLook;

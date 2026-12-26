@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Resolve desktop entries and launch child processes with the session display environment.
-
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};

@@ -3,8 +3,6 @@
 use super::*;
 use crate::search::SearchMeta;
 
-/// Quick-pick fractional scale presets (`scale_120`, label) shown above the fine-grained scale
-/// slider.
 pub const SCALE_PRESETS: &[(u32, &str)] = &[
     (120, "100%"),
     (150, "125%"),
@@ -17,9 +15,6 @@ const SCALE_MIN_120: u32 = 90;
 const SCALE_MAX_120: u32 = 360;
 const MAX_INLINE_REFRESH_PILLS: usize = 5;
 
-/// Formats a refresh rate in millihertz cleanly for display pills and selectors
-/// (e.g. `240_000` → `"240 Hz"`, `144_000` → `"144 Hz"`, `59_940` → `"59.94 Hz"`,
-/// `59_500` → `"59.5 Hz"`, returning `""` when `refresh_mhz == 0`).
 #[must_use]
 pub fn format_refresh_label(refresh_mhz: u32) -> String {
     if refresh_mhz == 0 {
@@ -37,7 +32,6 @@ pub fn format_refresh_label(refresh_mhz: u32) -> String {
     }
 }
 
-/// Formats a physical display mode as `"2560 × 1440 @ 144.0 Hz"` (omitting refresh when `0`).
 #[must_use]
 pub fn format_mode_label(width: u32, height: u32, refresh_mhz: u32) -> String {
     if refresh_mhz == 0 {
@@ -48,8 +42,6 @@ pub fn format_mode_label(width: u32, height: u32, refresh_mhz: u32) -> String {
     }
 }
 
-/// Collects deduplicated display modes sorted descending by pixel area and refresh rate, always
-/// preserving `output`'s active mode even if `available_modes` is empty.
 #[must_use]
 pub fn collect_sorted_modes(output: &OutputSummary) -> Vec<OutputModeSummary> {
     let mut seen = BTreeSet::new();
@@ -121,8 +113,6 @@ pub fn pick_refresh_rate_for_resolution(
     rates.first().copied().unwrap_or(0)
 }
 
-/// Collects deduplicated non-zero refresh rates (in millihertz) supported by `output` at the
-/// requested physical resolution `(width, height)`, sorted descending (highest Hz first).
 #[must_use]
 pub fn collect_refresh_rates_for_resolution(
     output: &OutputSummary,
@@ -136,15 +126,11 @@ pub fn collect_refresh_rates_for_resolution(
         .collect()
 }
 
-/// Converts a 1/120th fractional scale numerator (e.g. `150` → `1.25×`) to a floating-point
-/// scale multiplier.
 #[must_use]
 pub fn scale_120_to_factor(scale_120: u32) -> f64 {
     f64::from(scale_120.max(1)) / 120.0
 }
 
-/// Converts a UI scale multiplier (`0.75..=3.00×`) into a clamped `scale_120` numerator
-/// (`90..=360`).
 #[must_use]
 pub fn factor_to_scale_120(factor: f64) -> u32 {
     if !factor.is_finite() {

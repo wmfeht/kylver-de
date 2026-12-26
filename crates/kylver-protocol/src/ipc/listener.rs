@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Filesystem checks and publication of the control socket.
-
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -27,7 +25,6 @@ pub(super) fn bind(path: &Path) -> io::Result<UnixListener> {
     bind_directly(path)
 }
 
-/// Returns whether the socket can be bound privately in this directory.
 fn prepare_parent(parent: &Path, expected_uid: u32) -> io::Result<bool> {
     let is_fallback = parent == private_fallback_runtime_dir_with_uid(expected_uid);
     let existed = fs::symlink_metadata(parent).is_ok();

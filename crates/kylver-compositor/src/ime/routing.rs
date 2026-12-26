@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Arbitration between compositor shortcuts, physical IME grabs and virtual input.
 use super::{ImeKeyRouting, ImeState, KylverState, should_bypass_ime_grab};
 use crate::state::vt_switch_target;
 use smithay::{
@@ -20,8 +19,6 @@ use std::{
     },
 };
 
-/// Smithay tracks keys forwarded to the grab, even when the IME consumes them.
-/// Only a press actually delivered to the current focus needs a matching release.
 #[derive(Debug, Default)]
 pub(crate) struct ClientKeys {
     down: HashSet<Keycode>,
@@ -96,8 +93,6 @@ impl ClientKeys {
     }
 }
 
-/// RAII re-entrancy guard incrementing and decrementing `virtual_keyboard_dispatch_depth` around
-/// `zwp_virtual_keyboard_v1` dispatch so depth can never leak on early returns or panics.
 #[derive(Debug)]
 pub struct VirtualKeyboardDispatchGuard {
     depth: Arc<AtomicU32>,
@@ -113,16 +108,8 @@ impl Drop for VirtualKeyboardDispatchGuard {
     }
 }
 
-/// Maximum number of simultaneously held physical keys tracked while forwarded to an active
-/// `zwp_input_method_keyboard_grab_v2`.
 const MAX_TRACKED_IME_GRABBED_KEYS: usize = 64;
 
-/// Snapshot of a physically pressed key forwarded to an active `zwp_input_method_keyboard_grab_v2`.
-///
-/// Captures the XKB keysyms and modifier state computed during the physical press so when the IME
-/// daemon echoes the unconsumed key back via `zwp_virtual_keyboard_v1`, the compositor can
-/// evaluate compositor keybinds and deliver the key to the focused client without feeding a
-/// duplicate `xkb_state_update_key` into `state.keyboard`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ImeGrabbedKey {
     pub(crate) keycode: Keycode,
@@ -179,7 +166,6 @@ const fn is_reserved_hardware_key(raw: u32) -> bool {
     )
 }
 
-/// Returns `true` when `keyboard` currently has a Smithay [`InputMethodKeyboardGrab`] installed.
 #[must_use]
 pub fn is_ime_keyboard_grab(keyboard: &KeyboardHandle<KylverState>) -> bool {
     keyboard
@@ -187,15 +173,11 @@ pub fn is_ime_keyboard_grab(keyboard: &KeyboardHandle<KylverState>) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns `true` when the primary seat keyboard currently has a Smithay
-/// [`InputMethodKeyboardGrab`] installed.
 #[must_use]
 pub fn has_ime_keyboard_grab(state: &KylverState) -> bool {
     is_ime_keyboard_grab(&state.keyboard)
 }
 
-/// Unsets an active [`InputMethodKeyboardGrab`] on `state.keyboard` without disturbing any other
-/// grab type (such as `xdg_popup` grabs). Returns `true` if an IME grab was removed.
 pub fn unset_ime_keyboard_grab(state: &mut KylverState) -> bool {
     if has_ime_keyboard_grab(state) {
         let keyboard = state.keyboard.clone();
@@ -495,7 +477,6 @@ impl KeyEvent {
 }
 
 impl ImeState {
-    /// Records a physically pressed key that was forwarded to the active IME keyboard grab.
     pub(crate) fn record_grabbed_physical_key(&mut self, entry: ImeGrabbedKey) {
         if let Some(existing) = self
             .grabbed_physical_keys
@@ -511,7 +492,6 @@ impl ImeState {
         self.grabbed_physical_keys.push(entry);
     }
 
-    /// Looks up a physically held key that was forwarded to the active IME keyboard grab.
     #[must_use]
     pub(crate) fn grabbed_physical_key(&self, keycode: Keycode) -> Option<ImeGrabbedKey> {
         self.grabbed_physical_keys
@@ -520,30 +500,24 @@ impl ImeState {
             .copied()
     }
 
-    /// Removes `keycode` from the tracked IME-grabbed physical key set on physical key release.
     pub(crate) fn remove_grabbed_physical_key(&mut self, keycode: Keycode) {
         self.grabbed_physical_keys.retain(|k| k.keycode != keycode);
     }
 
-    /// Clears all tracked IME-grabbed physical keys (called when the IME keyboard grab ends).
     pub(crate) fn clear_grabbed_physical_keys(&mut self) {
         self.grabbed_physical_keys.clear();
     }
 
-    /// Returns the current nested `zwp_virtual_keyboard_v1` dispatch depth.
     #[must_use]
     pub fn virtual_keyboard_dispatch_depth(&self) -> u32 {
         self.virtual_keyboard_dispatch_depth.load(Ordering::Acquire)
     }
 
-    /// Returns `true` while executing inside a `zwp_virtual_keyboard_v1` dispatch frame.
     #[must_use]
     pub fn is_virtual_keyboard_dispatching(&self) -> bool {
         self.virtual_keyboard_dispatch_depth() > 0
     }
 
-    /// Enters a `zwp_virtual_keyboard_v1` dispatch scope, returning an RAII guard that decrements
-    /// the depth counter automatically on drop.
     #[must_use]
     pub fn enter_virtual_keyboard_dispatch(&self) -> VirtualKeyboardDispatchGuard {
         let _ = self.virtual_keyboard_dispatch_depth.try_update(

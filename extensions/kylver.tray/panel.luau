@@ -1,9 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.tray/panel.luau
--- DBusMenu dropdown and Manage Tray panel builders.
-
 export type TrayItemEntry = {
 	service_key: string?,
 	bus_name: string?,

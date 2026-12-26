@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Night Light state, partial updates and toggle semantics.
-
 use kylver_luau::HostResult;
 use kylver_protocol::ipc::NightLightSnapshot;
 use kylver_services::ShellSnapshot;

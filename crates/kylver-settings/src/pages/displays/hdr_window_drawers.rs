@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Expandable override drawer editors with clickable per-field `clear_fields` reset dots for
-//! saved HDR window rules and live session overrides.
-
 use kylver_tokens::hdr::{
     HdrContentConfig, HdrContentPatch, HdrPatchField, MAX_BLACK_LEVEL_OFFSET, MAX_EXPOSURE_EV,
     MAX_MIDTONE_GAMMA, MAX_SATURATION, MAX_SDR_CONTRAST, MAX_SDR_WHITE_NITS,

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! `wp_color_manager_v1` (v1–v3), `wp_color_management_output_v1`,
-//! `wp_color_management_surface_v1`, and `wp_color_management_surface_feedback_v1` handlers.
-
 use smithay::{
     output::WeakOutput,
     reexports::{
@@ -42,28 +39,20 @@ use super::{
     },
 };
 
-/// User data attached to each `wp_color_management_output_v1` resource.
 #[derive(Clone, Copy, Debug)]
 pub struct ColorOutputData {
-    /// Handle key in `ColorManagementState::outputs`.
     pub record_id: u64,
 }
 
-/// User data attached to each `wp_color_management_surface_v1` resource.
 #[derive(Clone, Debug)]
 pub struct ColorSurfaceData {
-    /// Backing `wl_surface` object ID.
     pub surface_id: ObjectId,
-    /// Backing `wl_surface` handle for pending state writes.
     pub surface: WlSurface,
 }
 
-/// User data attached to each `wp_color_management_surface_feedback_v1` resource.
 #[derive(Clone, Debug)]
 pub struct ColorFeedbackData {
-    /// Handle key in `ColorManagementState::feedbacks`.
     pub record_id: u64,
-    /// Backing `wl_surface` handle.
     pub surface: WlSurface,
 }
 

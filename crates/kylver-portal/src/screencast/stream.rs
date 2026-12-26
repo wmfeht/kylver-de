@@ -1,29 +1,19 @@
 // SPDX-License-Identifier: MIT
 
-//! Portal stream metadata, wire encoding and ownership of running media handles.
-
 use std::collections::HashMap;
 use zbus::zvariant::{Array, Dict, OwnedValue, Str, Structure, StructureBuilder, Type, Value};
 
-/// Metadata published for a single active ScreenCast PipeWire stream in `Start`'s `streams` array.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenCastStreamInfo {
-    /// Assigned PipeWire graph node ID.
     pub node_id: u32,
-    /// Stable stream identifier (e.g. `"monitor:DP-1"` or `"window:<id>"`).
     pub id: String,
-    /// Logical desktop position `(x, y)` in compositor space.
     pub position: (i32, i32),
-    /// Frame dimensions `(width, height)` in pixels.
     pub size: (i32, i32),
-    /// XDG Desktop Portal source type (`1` Monitor or `2` Window).
     pub source_type: u32,
-    /// Stable mapping identifier correlating the stream to its output connector or toplevel ID.
     pub mapping_id: String,
 }
 
 impl ScreenCastStreamInfo {
-    /// Converts this stream descriptor into the XDG Desktop Portal `(u, a{sv})` tuple entry.
     #[must_use]
     pub fn to_portal_entry(&self) -> (u32, HashMap<String, OwnedValue>) {
         let mut props = HashMap::with_capacity(5);
@@ -46,11 +36,6 @@ impl ScreenCastStreamInfo {
     }
 }
 
-/// Encodes a list of [`ScreenCastStreamInfo`] entries into a single D-Bus `OwnedValue` carrying
-/// signature `a(ua{sv})` as required for the `"streams"` key of `ScreenCast.Start` results.
-///
-/// # Errors
-/// Returns a [`zbus::zvariant::Error`] if `zvariant` value construction fails.
 pub fn encode_streams_owned_value(
     streams: &[ScreenCastStreamInfo],
 ) -> Result<OwnedValue, zbus::zvariant::Error> {
@@ -68,9 +53,7 @@ pub fn encode_streams_owned_value(
     OwnedValue::try_from(Value::Array(array))
 }
 
-/// Handle representing a single running ScreenCast media stream owned by a started session.
 pub struct StartedMediaStream {
-    /// Published D-Bus metadata for the stream.
     pub info: ScreenCastStreamInfo,
     stop_fn: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -84,8 +67,6 @@ impl std::fmt::Debug for StartedMediaStream {
 }
 
 impl StartedMediaStream {
-    /// Creates a [`StartedMediaStream`] pairing published metadata with an idempotent teardown
-    /// callback executed when the session closes or is dropped.
     #[must_use]
     pub fn new(info: ScreenCastStreamInfo, stop_fn: impl FnOnce() + Send + 'static) -> Self {
         Self {
@@ -94,7 +75,6 @@ impl StartedMediaStream {
         }
     }
 
-    /// Stops the underlying capture and PipeWire stream immediately (idempotent).
     pub fn stop(&mut self) {
         if let Some(cb) = self.stop_fn.take() {
             cb();

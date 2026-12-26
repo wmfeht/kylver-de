@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Initial workspace routing and pending maximized-state restoration for modal dialogs.
-
 use kylver_core::{Action, OutputId, WindowId, WorkspaceKey};
 
 use super::{KylverState, PendingToplevelPlacement};
@@ -153,7 +151,6 @@ impl KylverState {
         self.relocate_unmapped_window_to_target(id, Some(parent_out), parent_ws)
     }
 
-    /// Route a launch or rescued dialog without treating initial placement as a user move.
     pub(super) fn route_window_to_workspace_key(&mut self, id: WindowId, target_key: WorkspaceKey) {
         if self.relocate_unmapped_window_to_target(id, Some(target_key.output), target_key.index) {
             return;

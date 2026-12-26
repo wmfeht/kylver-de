@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Close-triggered `"Save changes?"` modal rescue out of overview/Stash and graceful window
-//! close dispatch on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{Action, CloseOverviewMode, WindowId, WorkspaceKey};
@@ -14,7 +11,6 @@ use crate::xwayland::ManagedWindow;
 use super::{KylverState, OVERVIEW_CLOSE_RESCUE_WINDOW};
 
 impl KylverState {
-    /// Records a close request sent while overview is active for `"Save changes?"` modal rescue.
     pub(super) fn record_overview_close_request(&mut self, id: WindowId, now: Instant) {
         self.recent_overview_close_requests
             .retain(|_, &mut at| now.saturating_duration_since(at) <= OVERVIEW_CLOSE_RESCUE_WINDOW);
@@ -93,10 +89,6 @@ impl KylverState {
         }
     }
 
-    /// Rescues a close-triggered `"Save changes?"` modal dialog (or activation) so a stashed or
-    /// off-workspace window prompting the user is never stranded behind overview or hidden in
-    /// Stash: unstashes the parent (if stashed), exits overview directly onto that
-    /// workspace/monitor, and focuses the modal dialog.
     fn rescue_overview_close_modal(
         &mut self,
         parent_id: WindowId,
@@ -128,9 +120,6 @@ impl KylverState {
         );
     }
 
-    /// Resolves the immediate transient/modal parent window for either a Wayland `xdg_toplevel`
-    /// (`xdg_toplevel::set_parent`) or an XWayland `X11Surface` (`WM_TRANSIENT_FOR`), breaking any
-    /// directed cycle deterministically through the shared DAG resolver.
     #[must_use]
     pub(crate) fn transient_parent_window(&self, window_id: WindowId) -> Option<WindowId> {
         super::modals::resolve_acyclic_modal_parent(window_id, |id| {
@@ -184,7 +173,6 @@ impl KylverState {
         false
     }
 
-    /// Sends a graceful close request to window `id`. Returns `true` if the window exists.
     pub fn close_window(&mut self, id: WindowId) -> bool {
         if !self.windows.contains_key(&id) {
             return false;

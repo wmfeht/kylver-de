@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Keyboard layout, cursor and input device summaries.
-
 use std::fmt::Write as _;
 
 use kylver_protocol::ipc::{

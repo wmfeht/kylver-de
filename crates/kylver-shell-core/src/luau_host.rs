@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Real [`HostBridge`] implementation connecting sandboxed Luau shell extensions to Kylver's
-//! [`ServiceHub`], [`ShellDispatcher`], [`PopupCoordinator`], [`ActiveModalState`], and OS I/O.
-//!
-//! Also provides extension directory discovery (`discover_bundled_extensions_dir`,
-//! `discover_user_extensions_dir`) and RAII lifecycle guards ([`ExtensionEventGuard`],
-//! [`ExtensionHotReloadGuard`]) wiring reactive service snapshots and filesystem hot-reloads into
-//! an [`ExtensionManager`].
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -84,36 +76,23 @@ use timers::{ActiveTimer, VirtualTimer};
 // Keep the original tracing target across capability modules.
 const LOG_TARGET: &str = module_path!();
 
-/// Canonical panel surface ID for the Luau anchored popup panel overlay.
 pub const LUAU_PANEL_SURFACE_ID: &str = "luau-panel";
 
-/// Canonical panel surface ID for the Luau modal dialog overlay.
 pub const LUAU_MODAL_SURFACE_ID: &str = "luau-modal";
 
-/// Canonical panel surface ID for the Luau HUD / OSD overlay.
 pub const LUAU_HUD_SURFACE_ID: &str = "luau-hud";
 
-/// Canonical panel surface ID for the live notification toast overlay.
 pub const NOTIFICATION_TOAST_SURFACE_ID: &str = "notifications-toast";
 
-/// Every [`ServiceSlice`] forwarded to Luau extensions via [`wire_service_events_to_extensions`].
 pub const EXTENSION_EVENT_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 
-/// Maximum UTF-8 or raw byte file size readable via `shell.fs.read*` (2 MiB).
 const MAX_FS_READ_BYTES: u64 = 2 * 1024 * 1024;
-/// Maximum payload size writable via `shell.fs.write_atomic` (2 MiB).
 const MAX_FS_WRITE_BYTES: usize = 2 * 1024 * 1024;
-/// Default anchored popup panel card size when an extension manifest omits explicit hints.
 const DEFAULT_LUAU_PANEL_SIZE: (f32, f32) = (360.0, 420.0);
-/// Tight upper bound for synchronous D-Bus/sysfs/fs waits executed from widget workers.
 const FAST_BRIDGE_OP_TIMEOUT: Duration = Duration::from_millis(1_500);
-/// Default upper bound for `try_block_on` host bridge waits so stalled services never hang a
-/// widget worker indefinitely.
 const DEFAULT_BRIDGE_OP_TIMEOUT: Duration = Duration::from_secs(5);
 use kylver_luau::POLKIT_SUBMIT_TIMEOUT;
 
-/// Production [`HostBridge`] connecting [`ExtensionManager`] to [`ServiceHub`],
-/// [`ShellDispatcher`], [`PopupCoordinator`], [`ActiveModalState`], and OS I/O helpers.
 pub struct RealHostBridge {
     hub: ServiceHub,
     dispatcher: ShellDispatcher,
@@ -150,7 +129,6 @@ impl std::fmt::Debug for RealHostBridge {
 }
 
 impl RealHostBridge {
-    /// Creates a new [`RealHostBridge`] wired to `hub`, `dispatcher`, and `popups`.
     #[must_use]
     pub fn new(
         hub: ServiceHub,
@@ -191,69 +169,54 @@ impl RealHostBridge {
         }
     }
 
-    /// Shares an explicit [`ActiveModalState`] with [`crate::ShellHost`] and the modal surface.
     #[must_use]
     pub fn with_active_modal(mut self, active_modal: ActiveModalState) -> Self {
         self.active_modal = active_modal;
         self
     }
 
-    /// Shares an explicit [`BarAnchorRegistry`] for anchored popup placement.
     #[must_use]
     pub fn with_bar_anchors(mut self, bar_anchors: Arc<BarAnchorRegistry>) -> Self {
         self.bar_anchors = bar_anchors;
         self
     }
 
-    /// Shares runtime extension config overrides with [`crate::ShellHost`].
     #[must_use]
     pub fn with_ext_configs(mut self, ext_configs: RuntimeExtensionConfigs) -> Self {
         self.ext_configs = ext_configs;
         self
     }
 
-    /// Overrides the `keybinds.toml` path read by `shell.compositor.keybinds()` (ideal for
-    /// deterministic unit tests).
     #[must_use]
     pub fn with_keybinds_path(mut self, path: PathBuf) -> Self {
         self.keybinds_path = Some(path);
         self
     }
 
-    /// Enables or disables offline I/O sandboxing (when `true`, outbound HTTP/process/socket I/O
-    /// and host clipboard commands return clean errors instead of touching host processes).
     #[must_use]
     pub const fn with_offline_io_sandbox(mut self, offline: bool) -> Self {
         self.offline_io_sandbox = offline;
         self
     }
 
-    /// Enables or disables deterministic virtual-clock timers for `shell.timer.*` (when `true`,
-    /// timers are queued in-memory rather than spawned on Tokio wall-clock tasks and fired via
-    /// [`Self::advance_virtual_timers`]).
     #[must_use]
     pub const fn with_virtual_timers(mut self, enabled: bool) -> Self {
         self.virtual_timers_enabled = enabled;
         self
     }
 
-    /// Overrides the reported [`XdgPaths`] (ideal for isolated tests).
     #[must_use]
     pub fn with_xdg_paths(mut self, xdg: XdgPaths) -> Self {
         self.xdg = xdg;
         self
     }
 
-    /// Overrides the HTTP download cache directory (ideal for isolated tests).
     #[must_use]
     pub fn with_cache_dir(mut self, cache_dir: PathBuf) -> Self {
         self.cache_dir = cache_dir;
         self
     }
 
-    /// Attaches a weak reference to the owning [`ExtensionManager`] so async timers, IPC calls,
-    /// and modal open/close hooks can re-enter extension scripts safely without reference cycles,
-    /// and snapshots any already-loaded modal aliases/specs into the lock-free modal cache.
     pub fn attach_extensions(&self, manager: &Arc<Mutex<ExtensionManager>>) {
         *self
             .extensions
@@ -264,11 +227,6 @@ impl RealHostBridge {
         }
     }
 
-    /// Rebuilds the cached modal command alias and [`kylver_luau::ModalSpec`] registry from `mgr`.
-    ///
-    /// Call after [`ExtensionManager::discover_and_load`] or extension hot-reloads so
-    /// [`Self::ui_command`] can resolve modals without ever locking [`ExtensionManager`]
-    /// synchronously from inside a Luau callback.
     pub fn refresh_modal_cache_from(&self, mgr: &ExtensionManager) {
         self.modal_registry
             .lock()
@@ -276,7 +234,6 @@ impl RealHostBridge {
             .rebuild_from(mgr);
     }
 
-    /// Rebuilds the cached modal registry from the attached [`ExtensionManager`] when uncontended.
     pub fn refresh_modal_cache(&self) {
         if let Some(mgr_arc) = self.upgrade_extensions()
             && let Ok(mgr) = mgr_arc.try_lock()
@@ -285,31 +242,26 @@ impl RealHostBridge {
         }
     }
 
-    /// Returns the shared [`ServiceHub`] handle.
     #[must_use]
     pub const fn service_hub(&self) -> &ServiceHub {
         &self.hub
     }
 
-    /// Returns the shared [`ShellDispatcher`].
     #[must_use]
     pub const fn dispatcher(&self) -> &ShellDispatcher {
         &self.dispatcher
     }
 
-    /// Returns the shared [`PopupCoordinator`].
     #[must_use]
     pub const fn popups(&self) -> &Arc<Mutex<PopupCoordinator>> {
         &self.popups
     }
 
-    /// Returns the shared [`ActiveModalState`].
     #[must_use]
     pub const fn active_modal(&self) -> &ActiveModalState {
         &self.active_modal
     }
 
-    /// Returns the last requested HUD [`OverlayInputMode`].
     #[must_use]
     pub fn hud_input_mode(&self) -> OverlayInputMode {
         *self
@@ -318,10 +270,6 @@ impl RealHostBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Returns a JSON snapshot for any [`ServiceDomain`].
-    ///
-    /// # Errors
-    /// Returns [`HostError`] if serializing the requested service snapshot fails.
     pub fn service_read(&self, domain: ServiceDomain) -> HostResult<Value> {
         match domain {
             ServiceDomain::Idle => self.live_idle_status_json(),

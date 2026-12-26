@@ -8,11 +8,6 @@ pub(super) enum Update<'a> {
 }
 
 impl ExtensionManager {
-    /// Dispatches a UI interaction (`on_action`) to an extension and invalidates its render cache.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::ExtensionNotFound`], [`LuauError::InterruptTimeout`], or
-    /// [`LuauError::ExtensionRuntime`].
     pub fn dispatch_action(
         &mut self,
         ext_id: &str,
@@ -29,11 +24,6 @@ impl ExtensionManager {
         res
     }
 
-    /// Alias for [`Self::dispatch_action`].
-    ///
-    /// # Errors
-    /// Returns [`LuauError::ExtensionNotFound`], [`LuauError::InterruptTimeout`], or
-    /// [`LuauError::ExtensionRuntime`].
     pub fn on_action(
         &mut self,
         ext_id: &str,
@@ -43,11 +33,6 @@ impl ExtensionManager {
         self.dispatch_action(ext_id, action_id, payload)
     }
 
-    /// Notifies an extension that its inline configuration changed (`on_config_changed`).
-    ///
-    /// # Errors
-    /// Returns [`LuauError::ExtensionNotFound`], [`LuauError::InterruptTimeout`], or
-    /// [`LuauError::ExtensionRuntime`].
     pub fn on_config_changed(
         &mut self,
         ext_id: &str,
@@ -63,12 +48,6 @@ impl ExtensionManager {
         res
     }
 
-    /// Dispatches an IPC command to the extension that registered `target` (or whose ID matches
-    /// `target`).
-    ///
-    /// # Errors
-    /// Returns [`LuauError::IpcTargetNotFound`], [`LuauError::InterruptTimeout`], or
-    /// [`LuauError::ExtensionRuntime`].
     pub fn on_ipc(
         &mut self,
         target: &str,

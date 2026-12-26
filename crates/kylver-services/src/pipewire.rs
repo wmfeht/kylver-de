@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! PipeWire / WirePlumber audio service for `kylver-shell`.
-//!
-//! Provides:
-//! - Structured output sinks, input sources, and playback/record streams parsed from `pw-dump`
-//!   and `pactl --format=json` (volume %, mute state, default device, active port & profile).
-//! - Active playback stream discovery for MPRIS prioritization and normalized `-45..-15 dBFS`
-//!   microphone peak level metering.
-//! - Safe argument-array (`Command::new`) `wpctl` volume/mute/default sink & source controls
-//!   with volume clamping (`0.0..=1.5`) and coalesced optimistic slider updates.
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -37,10 +27,6 @@ pub use dump::parse_pw_dump_audio;
 pub use pactl::{parse_pactl_devices_json, parse_pactl_streams_json};
 pub use snapshot::*;
 
-/// Parses `pw-dump` JSON output into structured [`PipeWireNode`] entries.
-///
-/// # Errors
-/// Returns [`ServiceError::Json`] if `raw` is not valid JSON.
 pub fn parse_pw_dump_json(raw: &str) -> Result<Vec<PipeWireNode>, ServiceError> {
     Ok(parse_pw_dump_audio(raw)?.nodes)
 }
@@ -68,21 +54,17 @@ struct PipeWireServiceInner {
     volume_writer_active: AtomicBool,
 }
 
-/// Reactive PipeWire / WirePlumber audio service.
 #[derive(Clone)]
 pub struct PipeWireService {
     inner: Arc<PipeWireServiceInner>,
 }
 
 impl PipeWireService {
-    /// Creates an offline [`PipeWireService`] without invoking PipeWire tools.
     #[must_use]
     pub fn offline() -> Self {
         Self::offline_with_programs("pw-dump", "wpctl")
     }
 
-    /// Creates an offline [`PipeWireService`] pinned to custom `pw-dump` / `wpctl` binary paths
-    /// (ideal for deterministic mock-script tests).
     #[must_use]
     pub fn offline_with_programs(
         pw_dump_program: impl Into<String>,
@@ -105,7 +87,6 @@ impl PipeWireService {
         }
     }
 
-    /// Returns `true` when the background PipeWire watcher has been started via [`Self::start`].
     #[must_use]
     pub fn is_live(&self) -> bool {
         self.inner.live.load(Ordering::Acquire)
@@ -122,7 +103,6 @@ impl PipeWireService {
         self.inner.stop_wake.notify_waiters();
     }
 
-    /// Returns a cloned copy of the latest [`PipeWireSnapshot`].
     #[must_use]
     pub fn snapshot(&self) -> PipeWireSnapshot {
         self.inner
@@ -132,7 +112,6 @@ impl PipeWireService {
             .clone()
     }
 
-    /// Replaces the in-memory snapshot directly (useful for headless tests).
     pub fn set_snapshot(&self, snapshot: PipeWireSnapshot) {
         *self
             .inner
@@ -141,7 +120,6 @@ impl PipeWireService {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
     }
 
-    /// Updates the live microphone peak dBFS reading (normalized automatically over `-45..-15 dBFS`).
     pub fn update_mic_peak(
         &self,
         dbfs: f64,
@@ -187,11 +165,6 @@ impl PipeWireService {
         (next, changed)
     }
 
-    /// Immediately queries `pw-dump`, updates the in-memory [`PipeWireSnapshot`], and notifies
-    /// any registered `on_change` listener when the snapshot changes.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `pw-dump` fails or outputs invalid JSON.
     pub async fn refresh_now(&self) -> Result<PipeWireSnapshot, ServiceError> {
         let parsed = query_pw_dump_audio(&self.inner.pw_dump_program).await?;
         let next = build_snapshot_from_pw_dump(parsed, self.snapshot().mic_peak, true);
@@ -259,33 +232,18 @@ impl PipeWireService {
         }
     }
 
-    /// Sets the default PipeWire output sink by node `id` via `wpctl set-default <id>` and
-    /// immediately refreshes the snapshot.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `wpctl` fails.
     pub async fn set_default_sink(&self, id: u32) -> Result<PipeWireSnapshot, ServiceError> {
         self.write_setting(id, PipeWireChange::Default { sink: true })
             .await?;
         self.refresh_after_mutation().await
     }
 
-    /// Sets the default PipeWire input source by node `id` via `wpctl set-default <id>` and
-    /// immediately refreshes the snapshot.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `wpctl` fails.
     pub async fn set_default_source(&self, id: u32) -> Result<PipeWireSnapshot, ServiceError> {
         self.write_setting(id, PipeWireChange::Default { sink: false })
             .await?;
         self.refresh_after_mutation().await
     }
 
-    /// Sets volume for `node_id` clamped to `0.0..=1.5` via `wpctl set-volume -l 1.5 <id> <vol>`
-    /// and immediately refreshes the snapshot.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `wpctl` fails.
     pub async fn set_volume(
         &self,
         node_id: u32,
@@ -296,10 +254,6 @@ impl PipeWireService {
         self.refresh_after_mutation().await
     }
 
-    /// Sets mute state for `node_id` via `wpctl set-mute <id> <1|0>` and immediately refreshes.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `wpctl` fails.
     pub async fn set_muted(
         &self,
         node_id: u32,
@@ -310,20 +264,12 @@ impl PipeWireService {
         self.refresh_after_mutation().await
     }
 
-    /// Toggles mute state for `node_id` via `wpctl set-mute <id> toggle` and immediately refreshes.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `wpctl` fails.
     pub async fn toggle_mute(&self, node_id: u32) -> Result<PipeWireSnapshot, ServiceError> {
         let id_str = node_id.to_string();
         run_wpctl(&self.inner.wpctl_program, &["set-mute", &id_str, "toggle"]).await?;
         self.refresh_after_mutation().await
     }
 
-    /// Sets volume for playback/record stream `id` clamped to `0.0..=1.5` and immediately refreshes.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `wpctl` fails.
     pub async fn set_stream_volume(
         &self,
         id: u32,
@@ -332,10 +278,6 @@ impl PipeWireService {
         self.set_volume(id, volume).await
     }
 
-    /// Sets mute state for playback/record stream `id` and immediately refreshes.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `wpctl` fails.
     pub async fn set_stream_muted(
         &self,
         id: u32,
@@ -357,8 +299,6 @@ impl PipeWireService {
         }
     }
 
-    /// Starts the event-driven `pw-dump --monitor` stream on `rt`, falling back cleanly to
-    /// backed-off polling if `--monitor` is unavailable.
     pub fn start(
         &self,
         rt: &tokio::runtime::Handle,

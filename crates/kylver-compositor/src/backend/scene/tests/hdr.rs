@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Unit and GPU integration tests for the Stage B linear optical BT.2020 HDR pipeline.
-
 use kylver_core::hdr::identity_mat3;
 use kylver_gpu::{
     ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, CaptureCropRect, INPUT_KIND_DESKTOP_CHROME_SDR,

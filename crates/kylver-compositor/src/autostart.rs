@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Native Rust Freedesktop XDG Autostart Specification (v0.5) discovery, filtering, and
-//! non-blocking detached launcher for standalone (non-systemd) Kylver sessions.
-//!
-//! When `systemd --user` is managing `xdg-desktop-autostart.target`, [`AutostartRunner`] skips
-//! launching so autostart applications are never double-spawned.
-
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
@@ -24,37 +18,20 @@ use crate::{
     session::{KYLVER_DESKTOP_NAME, SessionEnv},
 };
 
-/// Upper bound enforced on `X-GNOME-Autostart-Delay` (`30 s`).
 pub const MAX_AUTOSTART_DELAY: Duration = Duration::from_secs(30);
 
-/// Validated XDG autostart `.desktop` entry ready for execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutostartEntry {
-    /// Desktop filename (e.g. `"nm-applet.desktop"`), uniquely identifying the entry for shadowing.
     pub id: String,
-    /// Display name from `Name=` (falling back to [`Self::id`] if omitted).
     pub name: String,
-    /// Full path of the winning `.desktop` file.
     pub source_path: PathBuf,
-    /// Executable program parsed from `Exec=`.
     pub program: String,
-    /// Parsed `Exec=` arguments with Desktop Entry field codes stripped and `%%` unescaped.
     pub args: Vec<String>,
-    /// Optional working directory from `Path=`.
     pub working_dir: Option<PathBuf>,
-    /// Startup delay from `X-GNOME-Autostart-Delay` clamped to `0..=30s`.
     pub delay: Duration,
-    /// Whether the entry specifies `Terminal=true` and must launch inside a terminal emulator.
     pub terminal: bool,
 }
 
-/// Discovers and filters XDG autostart entries per the Freedesktop Autostart Specification v0.5.
-///
-/// Directories are scanned in descending precedence: `$XDG_CONFIG_HOME/autostart` first, followed
-/// by `<dir>/autostart` for each directory in `config_dirs`. The first `.desktop` file seen for a
-/// given filename completely shadows any lower-priority file with the same name — even when the
-/// shadowing user entry sets `Hidden=true` or `X-GNOME-Autostart-enabled=false` to disable a
-/// system entry.
 #[must_use]
 pub fn discover_autostart_entries(
     config_home: Option<&Path>,
@@ -140,7 +117,6 @@ impl EntryFilter<'_> {
     }
 }
 
-/// Discovers XDG autostart entries using the current process's [`XdgEnv`] and `$PATH`.
 #[must_use]
 pub fn discover_autostart_entries_from_env() -> Vec<AutostartEntry> {
     let xdg = XdgEnv::from_env();
@@ -155,13 +131,6 @@ pub fn discover_autostart_entries_from_env() -> Vec<AutostartEntry> {
     )
 }
 
-/// Parses a Desktop Entry `Exec=` value into `(program, args)` per the Freedesktop Desktop Entry
-/// Specification.
-///
-/// Supports double-quoted arguments with `\"`, `` \` ``, `\$`, and `\\` unescaping, strips
-/// Desktop Entry field codes (`%f`, `%F`, `%u`, `%U`, `%d`, `%D`, `%n`, `%N`, `%i`, `%c`, `%k`,
-/// `%v`, `%m`), and unescapes `%%` to literal `%`. Returns `None` if the line is empty, contains
-/// an unterminated quote, or yields no executable program after stripping field codes.
 #[must_use]
 pub fn parse_exec_line(exec: &str) -> Option<(String, Vec<String>)> {
     let raw_tokens = tokenize_exec(exec)?;
@@ -413,29 +382,18 @@ fn parse_clamped_delay(raw: &str) -> Duration {
     Duration::ZERO
 }
 
-/// Summary returned by [`AutostartRunner`] launch operations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutostartLaunchReport {
-    /// `true` when launch was suppressed because `xdg-desktop-autostart.target` is active.
     pub skipped_systemd: bool,
-    /// Entry IDs launched immediately (`delay == 0`).
     pub launched_immediate: Vec<String>,
-    /// Entry IDs scheduled for non-blocking delayed launch (`delay > 0`).
     pub scheduled_delayed: Vec<String>,
-    /// Entry IDs whose immediate launch returned an I/O error.
     pub failed: Vec<String>,
 }
 
-/// Executes XDG autostart entries in standalone (non-systemd) Kylver sessions.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AutostartRunner;
 
 impl AutostartRunner {
-    /// Launches discovered XDG autostart entries unless `systemd_autostart_active` is `true`.
-    ///
-    /// When `systemd_autostart_active` is `true`, returns immediately with
-    /// `report.skipped_systemd = true` so `xdg-desktop-autostart.target` remains the sole owner
-    /// of autostart applications (preventing duplicate tray applets and agents).
     pub fn launch_if_not_systemd_managed(
         env: &SessionEnv,
         systemd_autostart_active: bool,
@@ -457,8 +415,6 @@ impl AutostartRunner {
         )
     }
 
-    /// Injectable launcher implementation backing [`Self::launch_if_not_systemd_managed`],
-    /// allowing hermetic tests to verify suppression, immediate spawns, and delayed scheduling.
     pub fn launch_entries_if_not_systemd_managed<F>(
         entries: Vec<AutostartEntry>,
         env: &SessionEnv,

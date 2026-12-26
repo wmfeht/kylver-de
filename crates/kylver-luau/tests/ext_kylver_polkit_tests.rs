@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Integration tests for the bundled `kylver.polkit` `--!strict` Luau authentication modal.
-
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

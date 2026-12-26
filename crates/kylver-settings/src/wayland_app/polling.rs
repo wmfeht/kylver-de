@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Adaptive hardware refresh and display-revert scheduling.
-
 use std::time::{Duration, Instant};
 
 use calloop::timer::{TimeoutAction, Timer};
@@ -32,12 +30,6 @@ impl LoopData {
         self.last_polled_page = None;
     }
 
-    /// Synchronizes the `calloop` hardware-polling timer with the active page, focus state,
-    /// Bluetooth discovery flag, and display-revert countdown.
-    ///
-    /// Removes the timer registration completely whenever [`adaptive_poll_interval`] returns
-    /// `None` (zero timer wakeups while idle or unfocused), and immediately re-arms a fresh timer
-    /// on page or cadence transitions.
     pub(super) fn sync_hardware_poll_timer(&mut self) {
         let Some((page, cadence)) = self.hardware_schedule() else {
             self.disarm_hardware_poll_timer();

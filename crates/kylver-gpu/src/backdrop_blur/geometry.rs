@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Output mapping, visible effects, panel crops and half-resolution blur scissors.
 use super::plan::sanitize_unit_f32;
 use super::{BackdropBlurRegion, MAX_BLUR_RADIUS_PX, MAX_SHADOW_RADIUS_PX, OutputTransform, Rect};
 
@@ -16,11 +15,6 @@ fn valid_rect(rect: Rect) -> bool {
         && rect.height > 0.0
 }
 
-/// Computes the output-clamped scissor rectangle `[x, y, width, height]` covering `region`
-/// expanded by `halo_px` on all four sides.
-///
-/// Returns `None` if the output dimensions are zero, if `region` has non-finite or non-positive
-/// dimensions, or if the expanded rectangle does not intersect `[0..output_w, 0..output_h]`.
 #[must_use]
 pub fn compute_scissor_rect(
     region: Rect,

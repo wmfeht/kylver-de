@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! XKB workflow keybind candidate resolution and compositor-side key auto-repeat scheduling on
-//! [`KylverState`].
-
 use std::time::{Duration, Instant};
 
 use kylver_core::{Action, KeyChord, KeyModifiers};
@@ -172,8 +169,6 @@ impl KylverState {
         });
     }
 
-    /// Returns the remaining duration until the next scheduled compositor-side key repeat tick,
-    /// or `None` when no repeatable hardware/compositor key is currently held.
     #[must_use]
     pub fn next_key_repeat_deadline(&self, now: Instant) -> Option<Duration> {
         let repeat = self.active_key_repeat.as_ref()?;
@@ -238,9 +233,6 @@ impl KylverState {
         }
     }
 
-    /// Advances the compositor-side key-repeat timer at `now`, dispatching repeatable actions for
-    /// any due ticks while re-evaluating live session-lock and workflow keybind policies on every
-    /// tick. Returns `true` if at least one repeat tick fired.
     pub fn poll_key_repeat(&mut self, now: Instant) -> bool {
         let mut ticks = 0_usize;
         while ticks < MAX_KEY_REPEAT_TICKS_PER_POLL {
@@ -259,7 +251,6 @@ impl KylverState {
         ticks > 0
     }
 
-    /// Disarms any active compositor key-repeat chord whose required modifier is no longer active.
     pub(crate) fn disarm_key_repeat_for_modifiers(&mut self) {
         let Some(ref repeat) = self.active_key_repeat else {
             return;

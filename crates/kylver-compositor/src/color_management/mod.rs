@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Wayland `wp_color_manager_v1` (v1–v3), RGB-only `wp_color_representation_manager_v1`, and
-//! server-only `frog_color_management_factory_v1` protocol server state.
-//!
-//! Imports `wp_color_manager_v1` and `wp_color_representation_manager_v1` directly from Smithay's
-//! re-exported `wayland_protocols` server modules (zero `Cargo.toml` edits, zero new `unsafe`).
-
 mod frog;
 mod image_desc;
 mod manager;
@@ -66,8 +60,6 @@ pub(crate) use types::{
     surface_color_description_from_states, surface_color_representation,
 };
 
-/// Registers `wp_color_manager_v1` (v3), `wp_color_representation_manager_v1` (v1), and
-/// `frog_color_management_factory_v1` (v1) globals on `display_handle`.
 pub fn register_color_management_globals(display_handle: &DisplayHandle) {
     use kylver_protocol::wayland::frog_color_management::frog_color_management_factory_v1::FrogColorManagementFactoryV1;
     let _ = display_handle.create_global::<KylverState, WpColorManagerV1, ()>(3, ());
@@ -124,8 +116,6 @@ use types::DescCacheKey;
 
 const MAX_CACHED_CPU_ICC_PROFILES: usize = 64;
 
-/// Compositor-side state backing `wp_color_management_v1`, `wp_color_representation_v1`, and
-/// `frog_color_management_v1`.
 #[derive(Debug)]
 pub struct ColorManagementState {
     next_record_id: u64,
@@ -141,9 +131,6 @@ pub struct ColorManagementState {
     frog_by_wl: HashMap<ObjectId, FrogSurfaceRecord>,
     icc_profiles: HashMap<[u8; 32], (Arc<CompiledIccProfile>, AtomicU64)>,
     icc_tick: AtomicU64,
-    /// Destructor `wp_image_description_info_v1::done` events deferred until after
-    /// `Display::dispatch_clients` returns (`wayland-backend 0.3.17` panics if a `type="destructor"`
-    /// event destroys a `new_id` child inside the `Dispatch::request` that created it).
     pending_info_done: Vec<WpImageDescriptionInfoV1>,
 }
 
@@ -154,7 +141,6 @@ impl Default for ColorManagementState {
 }
 
 impl ColorManagementState {
-    /// Creates an empty [`ColorManagementState`] with monotonic non-zero image description IDs.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -175,9 +161,6 @@ impl ColorManagementState {
         }
     }
 
-    /// Emits queued `wp_image_description_info_v1::done` destructor events after
-    /// `Display::dispatch_clients` completes so `wayland-backend 0.3.17` finishes registering
-    /// child user data before destruction.
     pub fn flush_pending_info_done(&mut self) {
         for info in self.pending_info_done.drain(..) {
             if info.is_alive() {
@@ -192,14 +175,12 @@ impl ColorManagementState {
         id
     }
 
-    /// Allocates a fresh non-zero monotonic 64-bit image description ID (never recycled).
     pub(super) fn alloc_desc_id(&mut self) -> u64 {
         let id = self.next_image_desc_id.max(1);
         self.next_image_desc_id = id.wrapping_add(1).max(1);
         id
     }
 
-    /// Returns a stable monotonic ID for `desc` (reusing cached IDs for identical descriptions).
     pub(super) fn intern_desc_id(&mut self, desc: &SurfaceColorDescription) -> u64 {
         let key = desc.quantized_key();
         if let Some(&existing) = self.desc_id_cache.get(&key) {
@@ -253,8 +234,6 @@ impl ColorManagementState {
         Some(Arc::clone(profile))
     }
 
-    /// Marks all `wp_color_management_output_v1` objects bound to `output_id` permanently inert
-    /// (called on disable, mirror, rename, or removal so re-enabled outputs never rebind them).
     pub fn mark_output_inert(&mut self, output_id: OutputId) {
         for record in self.outputs.values_mut() {
             if record.output_id == Some(output_id) {
@@ -313,8 +292,6 @@ impl ColorManagementState {
             .and_then(|rec| surface_color_description(&rec.surface))
     }
 
-    /// Marks all color-management, feedback, representation, and frog extensions targeting
-    /// `surface_id` inert after the backing `wl_surface` is destroyed.
     pub fn on_surface_destroyed(&mut self, surface_id: &ObjectId) {
         if let Some(rec) = self.surfaces_by_wl.get_mut(surface_id) {
             rec.inert = true;
@@ -332,10 +309,6 @@ impl ColorManagementState {
         }
     }
 
-    /// Validates RGB-only `wp_color_representation_surface_v1` constraints on `wl_surface::commit`.
-    ///
-    /// Because Kylver is RGB-only in v1, any committed buffer paired with a `chroma_location`
-    /// (`type_0..=type_5`) raises `wp_color_representation_surface_v1::error::pixel_format`.
     pub fn validate_committed_representation(&self, surface: &WlSurface) {
         let Some(rec) = self.repr_by_wl.get(&surface.id()) else {
             return;
@@ -367,8 +340,6 @@ impl ColorManagementState {
 }
 
 impl KylverState {
-    /// Builds the active output's `SurfaceColorDescription` for `wp_color_management_output_v1`
-    /// (respecting bound protocol version for `srgb` vs `compound_power_2_4`).
     #[must_use]
     pub fn output_color_description(
         &self,
@@ -425,9 +396,6 @@ impl KylverState {
         )
     }
 
-    /// Emits `wp_color_management_output_v1::image_description_changed` (followed by
-    /// `if wl_output.version() >= 2 { wl_output.done(); }`) and refreshes surface feedback for
-    /// `output_id`.
     pub fn notify_color_management_output_changed(&mut self, output_id: OutputId) {
         let Some(live_output) = self
             .outputs
@@ -479,9 +447,6 @@ impl KylverState {
         }
     }
 
-    /// Recomputes preferred image description for `surface` and emits `preferred_changed` (v1) or
-    /// `preferred_changed2` (v2+) on any attached feedback resources, preserving per-version
-    /// SDR transfer-function ID consistency (`SrgbPiecewise` on v1, `CompoundPower24` on v2+).
     pub fn notify_surface_color_feedback_changed(&mut self, surface: &WlSurface) {
         let surface_id = surface.id();
         let desc_v1 = self.preferred_description_for_surface(surface, 1);
@@ -510,7 +475,6 @@ impl KylverState {
         }
     }
 
-    /// Emits updated `frog_color_managed_surface::preferred_metadata` if output metadata changed.
     pub fn notify_frog_preferred_metadata(&mut self, surface: &WlSurface) {
         let surface_id = surface.id();
         let desc = self.preferred_description_for_surface(surface, 2);
@@ -525,8 +489,6 @@ impl KylverState {
         }
     }
 
-    /// Resolves the preferred image description for `surface` (active output modulated by any
-    /// per-window `target_peak_nits` override).
     #[must_use]
     pub fn preferred_description_for_surface(
         &self,
@@ -632,8 +594,6 @@ pub fn edid_chromaticity_to_coords(chrom: crate::edid::EdidChromaticity) -> Chro
     ]
 }
 
-/// Converts integer fixed-point EDID fields on [`kylver_protocol::ipc::OutputSummary`] into
-/// [`kylver_core::hdr::OutputEdidCalibration`].
 #[must_use]
 pub(crate) fn edid_calibration_from_summary(
     info: &kylver_protocol::ipc::OutputSummary,

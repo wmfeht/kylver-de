@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sequential NetworkManager reads for a single snapshot.
-
 use super::{
     ActiveConnectionInfo, ConnectivityState, NM_ACTIVE_CONNECTION_INTERFACE,
     NM_ACTIVE_CONNECTION_STATE_UNKNOWN, NM_AP_INTERFACE, NM_BUS_NAME, NM_DEVICE_INTERFACE,

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Panel action buttons and labelled toggle switches.
-
 use kylver_kit::panel_ui::{
     ActionTone, PanelActionSpec, PanelGlyph, has_accessible_text, panel_action_button_frame,
     panel_button_text, resolve_panel_radius, resolve_pill_radius, scale_text_style,

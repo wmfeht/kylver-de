@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Standalone GPU-free Kylver Desktop Settings application (`org.kylver.Settings`).
-//!
-//! Renders native Rune UI over the unprivileged `kylver_rune_surface_v1` `memfd` Wayland bridge
-//! using [`kylver_shell_core::CpuPanelRuntime`] (`FontSmoothing::Off`, zero Vulkan / `wgpu` /
-//! `ash` / `smithay` / `winit`), deriving live theme tokens directly from [`kylver_kit::KylverLook`].
-
 pub mod controls;
 pub mod display_identity;
 pub mod font_picker;
@@ -24,15 +18,10 @@ pub mod watcher;
 #[cfg(feature = "wayland")]
 pub mod wayland_app;
 
-/// Wayland `xdg_toplevel` `app_id` and desktop `StartupWMClass`.
 pub const APP_ID: &str = "org.kylver.Settings";
-/// Default logical window width in pixels.
 pub const SETTINGS_WIDTH: f32 = 960.0;
-/// Default logical window height in pixels.
 pub const SETTINGS_HEIGHT: f32 = 720.0;
-/// Minimum logical window width in pixels.
 pub const MIN_WIDTH: f32 = 760.0;
-/// Minimum logical window height in pixels.
 pub const MIN_HEIGHT: f32 = 520.0;
 
 pub use controls::{
@@ -72,12 +61,6 @@ pub use watcher::{ConfigChange, ConfigWatcher, classify_path};
 #[cfg(feature = "wayland")]
 pub use wayland_app::{MISSING_COMPOSITOR_ERROR, run_wayland_settings};
 
-/// Launches the standalone GPU-free Kylver Settings window, optionally targeting a page or
-/// deep-link (`page#section[:connector]`).
-///
-/// # Errors
-/// Returns an error if connecting to the Kylver Wayland compositor fails or the event loop exits
-/// with an error.
 #[cfg(feature = "wayland")]
 pub fn run_settings(initial_target: Option<&str>) -> anyhow::Result<()> {
     let target = initial_target

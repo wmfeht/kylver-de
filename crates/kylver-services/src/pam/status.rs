@@ -14,8 +14,6 @@ pub(crate) const PAM_NEW_AUTHTOK_REQD: i32 = 12;
 pub(crate) const PAM_ACCT_EXPIRED: i32 = 13;
 pub(crate) const PAM_AUTHTOK_EXPIRED: i32 = 27;
 
-/// Maps a Linux-PAM return status plus any `PAM_ERROR_MSG` / `PAM_TEXT_INFO` conversation messages
-/// (such as `pam_faillock` lockout banners) into a [`PamAuthResult`].
 #[must_use]
 pub fn map_pam_status(
     status: i32,

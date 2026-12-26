@@ -1,36 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Data-control Wayland protocols (`ext-data-control-v1` and `zwlr_data_control_v1`),
-//! bounded compositor-side clipboard persistence with strict `x-kde-passwordManagerHint`
-//! zero-secret-leakage enforcement, and direct compositor clipboard publication.
-//!
-//! ## Architecture
-//! - Registers both Smithay `0.7.0` data-control globals (`ext_data_control_manager_v1` and
-//!   `zwlr_data_control_manager_v1`) with primary-selection support and the fail-closed sandbox
-//!   visibility filter `!client_is_sandboxed(client)`.
-//! - Wraps `ExtDataControlDeviceV1` and `ZwlrDataControlDeviceV1` `Dispatch` requests to:
-//!   1. Intercept and cancel `set_selection` / `set_primary_selection` while `core.is_locked()`
-//!      so zero `data_offer` or `selection` events are ever emitted to watchers during lock.
-//!   2. Record exact owning client liveness (`ClientState::disconnect_flag()` + source `IsAlive`)
-//!      for O(1), syscall-free disconnect detection with zero spurious `send()` probes.
-//! - Maintains a bounded in-memory [`ClipboardPersistenceStore`] (`<= 16 MiB` total, `<= 8 MiB`
-//!   per MIME, `<= 8` prioritized MIMEs, `250 ms` snapshot deadline) that eagerly snapshots
-//!   non-sensitive client selections on a single bounded background worker thread using
-//!   non-blocking `FD_CLOEXEC` pipes, strictly capping concurrent in-flight buffered memory at
-//!   [`MAX_PERSISTED_CLIPBOARD_BYTES`].
-//! - Whenever a selection advertises [`PASSWORD_MANAGER_HINT_MIME`] (`x-kde-passwordManagerHint`,
-//!   matched case-insensitively), the store immediately bumps its generation, cancels any
-//!   in-flight snapshot, zeroes and clears all cached bytes, marks `active_source_sensitive = true`,
-//!   never reads from the source, and never persists or re-publishes on disconnect or unlock.
-//! - Distinguishes **owning-client disconnect** (seamlessly promotes the cached snapshot via
-//!   `set_data_device_selection(..., SelectionOrigin::CompositorPersisted(generation))` and
-//!   bridges to `X11Wm` if active) from **explicit `set_selection(None)`** by a live client
-//!   (never resurrects an explicitly cleared clipboard).
-//! - Serves `SelectionHandler::send_selection` (and XWayland `send_selection`) for
-//!   [`SelectionOrigin::CompositorPersisted`] via O(1) `Arc` handoff to a bounded non-blocking
-//!   writer pool with fail-closed `O_NONBLOCK` and strict write deadline so a stalled or trickle
-//!   paste consumer can never block the compositor render loop.
-
 use std::{
     collections::HashMap,
     ops::Deref,
@@ -121,26 +90,16 @@ use persistence::transfers::SnapshotWorkerJob;
 pub(crate) use selection::ClipboardOwnerLiveness;
 use selection::{SelectionDispatch, TrackedSelectionSource};
 
-/// Freedesktop / KDE password-manager hint MIME type that strictly suppresses compositor
-/// clipboard snapshotting, caching, and disconnect persistence.
 pub const PASSWORD_MANAGER_HINT_MIME: &str = "x-kde-passwordManagerHint";
 
-/// Maximum total byte budget across all MIME variants retained in [`ClipboardPersistenceStore`]
-/// (`16 MiB`).
 pub const MAX_PERSISTED_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum byte budget for any single snapshotted or published MIME variant (`8 MiB`).
 pub const MAX_PERSISTED_MIME_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum number of MIME variants snapshotted or published per clipboard selection (`8`).
 pub const MAX_PERSISTED_MIMES: usize = 8;
 
-/// Maximum duration allowed for an eager clipboard snapshot job before timing out stalled
-/// clipboard owners (`250 ms`).
 pub const CLIPBOARD_SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Maximum duration allowed for a non-blocking paste writer thread to drain into a consumer pipe
-/// before timing out (`1000 ms`).
 pub const CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_millis(1000);
 
 impl ExtDataControlHandler for KylverState {
@@ -357,7 +316,6 @@ delegate_dispatch!(KylverState: [
     ExtDataControlSourceV1: ExtDataControlSourceUserData
 ] => ExtDataControlState);
 
-/// A null source is a selection clear. Only non-selection requests return `None`.
 trait ControlRequest {
     type Source: Resource;
 

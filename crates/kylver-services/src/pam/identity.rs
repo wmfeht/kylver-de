@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use super::{ACCOUNTS_SERVICE_ICONS_DIR, is_valid_single_filename};
 
-/// Resolves a sanitized username from candidate sources (`getpwuid_r`, `$USER`, `$LOGNAME`).
 #[must_use]
 pub fn resolve_username_with(
     pw_name: Option<String>,
@@ -25,7 +24,6 @@ pub fn resolve_username_with(
         })
 }
 
-/// Extracts the full display name from a POSIX GECOS field (the substring before the first `,`).
 #[must_use]
 pub fn parse_gecos_display_name(gecos: &str) -> Option<String> {
     let full_name = gecos.split(',').next().unwrap_or_default().trim();
@@ -36,8 +34,6 @@ pub fn parse_gecos_display_name(gecos: &str) -> Option<String> {
     }
 }
 
-/// Resolves the current effective user's login name via thread-safe `getpwuid_r(geteuid())`,
-/// falling back to `$USER` and `$LOGNAME`.
 #[must_use]
 pub fn current_username() -> Option<String> {
     let pw_name = lookup_effective_passwd_entry().and_then(|entry| entry.username);
@@ -46,8 +42,6 @@ pub fn current_username() -> Option<String> {
     resolve_username_with(pw_name, env_user, env_logname)
 }
 
-/// Resolves the current effective user's display name from the POSIX `passwd` GECOS full-name
-/// field (the text before the first `,`).
 #[must_use]
 pub fn current_display_name() -> Option<String> {
     lookup_effective_passwd_entry()
@@ -55,8 +49,6 @@ pub fn current_display_name() -> Option<String> {
         .and_then(|gecos| parse_gecos_display_name(&gecos))
 }
 
-/// Discovers the user's avatar image path by checking `~/.face`, `~/.face.icon`, and
-/// `/var/lib/AccountsService/icons/<username>` in priority order.
 #[must_use]
 pub fn discover_user_avatar(username: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
@@ -70,11 +62,6 @@ pub fn discover_user_avatar(username: &str) -> Option<PathBuf> {
     )
 }
 
-/// Deterministic helper for [`discover_user_avatar`] using explicit `home_dir` and
-/// `accounts_icons_dir` paths.
-///
-/// Checks `<home_dir>/.face`, `<home_dir>/.face.icon`, and `<accounts_icons_dir>/<username>` in
-/// order, rejecting invalid or path-traversal usernames before joining with `accounts_icons_dir`.
 #[must_use]
 pub fn discover_user_avatar_in(
     home_dir: Option<&Path>,

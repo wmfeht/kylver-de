@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Validate and stage visible quads in scene order before opening a render pass.
-
 use bytemuck::{Pod, Zeroable};
 use kylver_core::WindowPose;
 use tracing::trace;
@@ -19,27 +17,18 @@ use super::{
 };
 use crate::client_import::ImportedClientTexture;
 
-/// Shader flag: draw `solid_color` (straight RGBA premultiplied in fragment shader) instead of
-/// sampling the bound texture.
 const FLAG_SOLID_COLOR: u32 = 1;
 
-/// Shader flag: ignore sampled alpha and force `alpha = 1.0` (`XRGB*` / `XBGR*` formats).
 const FLAG_FORCE_OPAQUE: u32 = 2;
 
-/// Shader flag: swap red and blue channels (`AR30` / `XR30` formats where
-/// `ClientFormatInfo::swaps_red_blue()` is `true`).
 const FLAG_SWAP_RB: u32 = 4;
 
-/// Shader flag: sampled texture holds straight (un-premultiplied) alpha and must be premultiplied.
 const FLAG_TEXTURE_IS_STRAIGHT_ALPHA: u32 = 8;
 
-/// Shader flag: clip fragments against `clip_rect` with corner radius `clip_corner_radius_px`.
 const FLAG_CLIP_RECT: u32 = 16;
 
-/// Shader flag: apply analytical edge anti-aliasing for rotated or perspective-tilted quads.
 const FLAG_EDGE_AA: u32 = 32;
 
-/// Shader flag: sample texture using screen-space UVs derived from fragment position.
 const FLAG_SCREEN_SPACE_UV: u32 = 64;
 
 const fn output_transform_code(transform: crate::OutputTransform) -> u32 {
@@ -55,15 +44,11 @@ const fn output_transform_code(transform: crate::OutputTransform) -> u32 {
     }
 }
 
-/// Uniform payload matching `QuadUniforms` in `crates/kylver-gpu/src/shaders/scene.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(super) struct QuadUniforms {
-    /// Homogeneous clip X row in `xyz`; `w` holds horizontal AA pad in local pixels.
     clip_row0: [f32; 4],
-    /// Homogeneous clip Y row in `xyz`; `w` holds vertical AA pad in local pixels.
     clip_row1: [f32; 4],
-    /// Homogeneous clip W row in `xyz`; `w` holds fixed SDF scale (`0.0` = derivative AA).
     clip_row2: [f32; 4],
     rect_size: [f32; 2],
     corner_radius_px: f32,
@@ -252,8 +237,6 @@ impl QuadUniforms {
 }
 
 impl SceneCompositor {
-    /// Reuse both staging vectors; the optional clear occupies the final slot but is
-    /// emitted separately, before the scene draws in each scissor region.
     pub(super) fn stage_draws(
         &mut self,
         pass: &DrawInputs<'_>,
@@ -362,7 +345,6 @@ impl SceneCompositor {
     }
 }
 
-/// Resolved per-draw command queued for emission inside the single render pass.
 pub(super) struct PreparedDraw {
     pub(super) slot_index: usize,
     pub(super) bind_group_index: Option<usize>,

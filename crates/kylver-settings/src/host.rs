@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Decoupled [`KylverSettingsHost`] bridge connecting the Settings UI to live disk stores and
-//! compositor/shell IPC ([`LiveSettingsHost`]) or deterministic in-memory fixtures for headless
-//! unit tests ([`InMemorySettingsHost`]).
-
 mod audio;
 mod config_health;
 mod display;

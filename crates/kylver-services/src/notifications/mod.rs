@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Native in-process Freedesktop `org.freedesktop.Notifications` (spec v1.2) daemon,
-//! safe markup parser, bounded image/icon resolver, rule engine, optional alert chime,
-//! Notification Center history, Do Not Disturb, and toast deck.
-
 mod config;
 pub mod dbus;
 pub mod images;
@@ -92,7 +88,6 @@ struct NotificationServiceInner {
     persist_wakeup: Notify,
 }
 
-/// Reactive in-process Freedesktop `org.freedesktop.Notifications` service.
 #[derive(Clone)]
 pub struct NotificationService {
     inner: Arc<NotificationServiceInner>,
@@ -111,9 +106,6 @@ impl NotificationService {
         }
     }
 
-    /// Creates a live-configured [`NotificationService`] using default Kylver XDG state paths,
-    /// live XDG icon lookup, and the system alert chime helper. Does **not** touch session D-Bus
-    /// until [`Self::start`] is called.
     #[must_use]
     pub fn new(config: NotificationsConfig) -> Self {
         Self::from_parts(
@@ -124,8 +116,6 @@ impl NotificationService {
         )
     }
 
-    /// Creates a completely in-memory offline [`NotificationService`] that never reads or writes
-    /// the host filesystem, D-Bus, or external sound helpers.
     #[must_use]
     pub fn in_memory(config: NotificationsConfig) -> Self {
         let resolver = NotificationImageResolver::with_roots_and_cache(
@@ -141,8 +131,6 @@ impl NotificationService {
         )
     }
 
-    /// Creates an isolated offline [`NotificationService`] pinned to `state_dir` that never
-    /// touches live session D-Bus, host state files, or external sound helpers.
     #[must_use]
     pub fn offline(config: NotificationsConfig, state_dir: impl Into<PathBuf>) -> Self {
         let root = state_dir.into();
@@ -155,8 +143,6 @@ impl NotificationService {
         Self::from_parts(config, paths, resolver, SoundPlayer::disabled())
     }
 
-    /// Creates an offline [`NotificationService`] with explicit paths, icon resolver, and sound
-    /// player (for deterministic unit tests).
     #[must_use]
     pub fn offline_with_deps(
         config: NotificationsConfig,
@@ -215,13 +201,11 @@ impl NotificationService {
         true
     }
 
-    /// Returns a cloned snapshot of current notification state, active toasts, and history.
     #[must_use]
     pub fn snapshot(&self) -> NotificationSnapshot {
         self.store().snapshot()
     }
 
-    /// Registers a reactive listener invoked whenever notification state changes.
     pub fn subscribe(&self, callback: impl Fn(&NotificationSnapshot) + Send + Sync + 'static) {
         self.inner
             .subscribers
@@ -242,12 +226,10 @@ impl NotificationService {
         self.update_store(|store| store.set_dbus_ownership(owned, owner_name), None);
     }
 
-    /// Ingests an incoming notification at the current monotonic instant.
     pub fn ingest(&self, incoming: IncomingNotification) -> NotifyOutcome {
         self.ingest_at(incoming, Instant::now())
     }
 
-    /// Ingests an incoming notification using an explicit monotonic timestamp `now`.
     pub fn ingest_at(&self, incoming: IncomingNotification, now: Instant) -> NotifyOutcome {
         let (outcome, snap, sound_enabled, dirty) = {
             let mut store = self.store();
@@ -278,7 +260,6 @@ impl NotificationService {
         outcome
     }
 
-    /// Clears Notification Center history and resets `unread_count` to `0`.
     pub fn clear_history(&self) {
         self.update_store(
             NotificationStore::clear_history,
@@ -286,7 +267,6 @@ impl NotificationService {
         );
     }
 
-    /// Removes a single history entry by `id`.
     pub fn remove_history(&self, id: u32) -> bool {
         self.update_store(
             |store| store.remove_history(id),
@@ -313,7 +293,6 @@ impl NotificationService {
         marked
     }
 
-    /// Marks all history items read and resets `unread_count` to `0`.
     pub fn mark_all_read(&self) {
         self.update_store(
             NotificationStore::mark_all_read,
@@ -321,7 +300,6 @@ impl NotificationService {
         );
     }
 
-    /// Sets Do Not Disturb mode, persists state atomically, and notifies subscribers.
     pub fn set_dnd(&self, enabled: bool) -> bool {
         let (dnd, snap, dirty) = {
             let mut store = self.store();
@@ -340,34 +318,28 @@ impl NotificationService {
         dnd
     }
 
-    /// Toggles Do Not Disturb mode and returns the new value.
     pub fn toggle_dnd(&self) -> bool {
         let next_want = !self.is_dnd();
         self.set_dnd(next_want)
     }
 
-    /// Returns whether Do Not Disturb is currently enabled.
     #[must_use]
     pub fn is_dnd(&self) -> bool {
         self.store().is_dnd()
     }
 
-    /// Mutes or unmutes notifications from `app_name` at runtime.
     pub fn set_app_muted(&self, app_name: &str, muted: bool) -> bool {
         self.update_policy(|store| store.apply_app_mute(app_name, muted))
     }
 
-    /// Updates fullscreen quiet state from the compositor's focused window state.
     pub fn set_fullscreen_active(&self, active: bool) {
         self.update_store(|store| store.set_fullscreen_active(active), None);
     }
 
-    /// Applies updated [`NotificationsConfig`].
     pub fn update_config(&self, config: NotificationsConfig) {
         self.update_config_at(config, Instant::now());
     }
 
-    /// Applies updated [`NotificationsConfig`] at an explicit monotonic instant `now`.
     pub fn update_config_at(&self, config: NotificationsConfig, now: Instant) {
         self.update_policy(|store| store.apply_config(config, now));
     }
@@ -392,7 +364,6 @@ impl NotificationService {
         true
     }
 
-    /// Invalidates the bounded XDG icon lookup cache (call on theme reload).
     pub fn invalidate_icon_cache(&self) {
         self.inner.resolver.invalidate_icon_cache();
     }

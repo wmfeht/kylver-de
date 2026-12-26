@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Raw zwlr_screencopy requests against the secondary output.
 use super::*;
 use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::{
     zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,

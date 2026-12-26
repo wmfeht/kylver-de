@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Forward ordered service changes off the synchronous subscriber thread.
-
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -23,8 +21,6 @@ use super::runtime::panic_payload_message;
 use super::{EXTENSION_EVENT_SLICES, LOG_TARGET, serialize_json, snapshot_domain_to_json};
 use crate::surface::{ShellAction, ShellDispatcher};
 
-/// RAII guard stopping the asynchronous [`ServiceHub`] -> [`ExtensionManager`] event forwarding
-/// worker cleanly when dropped.
 pub struct ExtensionEventGuard {
     active: Arc<AtomicBool>,
     tx: Option<mpsc::Sender<Option<Arc<ShellSnapshot>>>>,
@@ -367,12 +363,6 @@ fn keyboard_layout_changed(prev: &KeyboardLayoutSnapshot, next: &KeyboardLayoutS
         || prev.layouts != next.layouts
 }
 
-/// Subscribes to [`ServiceHub`] reactive slices and forwards change events in deterministic
-/// order to `extensions` via isolated per-widget workers, requesting a shell redraw whenever any
-/// extension handles an event.
-///
-/// Also reconciles `shell.toml` `[extensions]` enable/disable flags and per-extension setting
-/// overrides whenever [`ServiceSlice::Config`] changes.
 #[must_use]
 pub fn wire_service_events_to_extensions(
     hub: &ServiceHub,
@@ -419,7 +409,6 @@ pub fn wire_service_events_to_extensions(
     }
 }
 
-/// Converts a [`ServiceSlice`] into its matching [`ServiceDomain`].
 #[must_use]
 pub const fn slice_to_domain(slice: ServiceSlice) -> ServiceDomain {
     match slice {
@@ -446,7 +435,6 @@ pub const fn slice_to_domain(slice: ServiceSlice) -> ServiceDomain {
     }
 }
 
-/// Returns the canonical Luau event topic emitted when `slice` changes.
 #[must_use]
 pub const fn service_event_topic(slice: ServiceSlice) -> &'static str {
     match slice {
@@ -473,7 +461,6 @@ pub const fn service_event_topic(slice: ServiceSlice) -> &'static str {
     }
 }
 
-/// Checks whether any [`ServiceSlice`] revision changed between `prev` and `next`.
 #[must_use]
 pub fn slices_changed(prev: &SliceRevisions, next: &SliceRevisions) -> bool {
     !next.changed_slices(prev).is_empty()

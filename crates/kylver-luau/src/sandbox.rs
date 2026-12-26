@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sandboxed Luau VM creation and per-call execution budget enforcement.
-
 use std::{
     sync::{
         Arc,
@@ -14,15 +12,9 @@ use mlua::{Lua, VmState};
 
 use crate::error::LuauError;
 
-/// Default per-callback CPU/time budget for compositor layout plugins (20 ms).
 pub const DEFAULT_LAYOUT_BUDGET: Duration = Duration::from_millis(20);
-/// Default per-callback CPU/time budget for window decoration plugins (4 ms).
 pub const DEFAULT_DECORATION_BUDGET: Duration = Duration::from_millis(4);
 
-/// Creates a fresh, sandboxed Luau VM with safe standard libraries only.
-///
-/// # Errors
-/// Returns [`LuauError::Runtime`] if enabling Luau sandboxing fails.
 pub fn create_sandboxed_vm(plugin_id: &str) -> Result<Lua, LuauError> {
     let lua = Lua::new();
     lua.sandbox(true).map_err(|source| LuauError::Runtime {
@@ -32,11 +24,6 @@ pub fn create_sandboxed_vm(plugin_id: &str) -> Result<Lua, LuauError> {
     Ok(lua)
 }
 
-/// Runs `f` with a strict Luau VM interrupt deadline so runaway scripts cannot hang the compositor.
-///
-/// # Errors
-/// Returns [`LuauError::BudgetExceeded`] if the deadline expires, or [`LuauError::Runtime`] on
-/// any other Luau error.
 pub fn run_with_budget<T>(
     lua: &Lua,
     plugin_id: &str,

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Headless `llvmpipe` tests for `scene_hdr.wgsl`, `hdr_output.wgsl`, `blur.wgsl` HDR clamp,
-//! uniform ABI sizes, WGSL `vec4<f32>` compliance, SDR/HDR shadow round-trips, and SSD seams.
-
 use super::*;
 use crate::backdrop_blur::{
     BackdropBlurPipeline, BackdropBlurRegion, BackdropCacheKey, BackdropContentFingerprint,

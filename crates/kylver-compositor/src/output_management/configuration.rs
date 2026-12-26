@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Configuration ownership and single-assignment rules for head edits.
 use super::{
     ConfigError, ConfigHeadError, ConfiguredHead, HeadConfigEdits, KylverState, Ordering,
     OutputConfigHeadData, OutputHeadData, OutputManagerId, OutputModeData, PendingConfiguration,

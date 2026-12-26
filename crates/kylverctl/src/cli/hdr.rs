@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! HDR inspection, calibration, per-window profile, rule, capture, and preset subcommands.
-
 use clap::Subcommand;
 use kylver_protocol::ipc::{ControlRequest, HdrCommand, HdrPopoverAction, HdrPresetTarget};
 
@@ -14,72 +12,52 @@ mod parsers;
 pub use args::*;
 pub use calibrate::*;
 
-/// Subcommands under `kylverctl hdr`.
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum HdrSubcommand {
-    /// Show complete HDR status across outputs, defaults, capture policy, and rules.
     Status,
 
-    /// Reload `~/.config/kylver/hdr.toml` from disk immediately.
     Reload,
 
-    /// Toggle simulated HDR preview mode on the nested development backend.
     #[command(name = "simulate-nested")]
     SimulateNested {
-        /// Enable (`on`) or disable (`off`) simulated HDR preview.
         #[arg(value_enum)]
         state: OnOffArg,
     },
 
-    /// Toggle, open, or close the live HDR overlay popover (`HdrPopoverSurface`).
     Popover {
-        /// Popover action (`toggle`, `open`, or `close`; defaults to `toggle`).
         #[arg(value_enum, default_value_t = PopoverActionArg::Toggle)]
         action: PopoverActionArg,
 
-        /// Optional target window ID (`None` targets the focused window or output tab).
         #[arg(long = "window", value_name = "ID")]
         window_id: Option<u64>,
     },
 
-    /// Inspect or configure per-output HDR calibration and defaults.
     Output {
-        /// Output HDR operation.
         #[command(subcommand)]
         command: HdrOutputSubcommand,
     },
 
-    /// Update global `[defaults.sdr]` and `[defaults.hdr]` settings.
     Defaults {
-        /// Defaults operation.
         #[command(subcommand)]
         command: HdrDefaultsSubcommand,
     },
 
-    /// Inspect or configure `[capture]` HDR screenshot and recording policy.
     Capture {
-        /// Capture HDR operation.
         #[command(subcommand)]
         command: HdrCaptureSubcommand,
     },
 
-    /// Inspect, live-edit, save, or reset per-window HDR overrides.
     Window {
-        /// Window HDR operation.
         #[command(subcommand)]
         command: HdrWindowSubcommand,
     },
 
-    /// List, upsert, or delete persisted `[[window_rules]]` entries.
     Rules {
-        /// Rule management operation.
         #[command(subcommand)]
         command: HdrRulesSubcommand,
     },
 
-    /// List or apply built-in HDR presets.
     Presets {
-        /// Preset operation.
         #[command(subcommand)]
         command: HdrPresetsSubcommand,
     },
@@ -117,138 +95,102 @@ pub enum HdrCalibrationSubcommand {
     },
 }
 
-/// Subcommands under `kylverctl hdr output`.
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum HdrOutputSubcommand {
-    /// Inspect calibration and defaults for a single output.
     Get {
-        /// Wayland output connector name (e.g. `DP-1`, `eDP-1`).
         #[arg(value_name = "NAME", value_parser = parse_non_empty)]
         name: String,
     },
 
-    /// Update calibration or default mapping overrides for a single output.
     Set(Box<HdrOutputSetArgs>),
 }
 
-/// Subcommands under `kylverctl hdr defaults`.
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum HdrDefaultsSubcommand {
-    /// Update global `[defaults.sdr]` and/or `[defaults.hdr]`.
     #[command(arg_required_else_help = true)]
     Set(Box<WindowPatchArgs>),
 }
 
-/// Subcommands under `kylverctl hdr capture`.
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum HdrCaptureSubcommand {
-    /// Show current `[capture]` HDR screenshot and recording policy.
     Get,
 
-    /// Update `[capture]` HDR screenshot and recording policy.
     #[command(arg_required_else_help = true)]
     Set(HdrCaptureSetArgs),
 }
 
-/// Subcommands under `kylverctl hdr window`.
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum HdrWindowSubcommand {
-    /// Inspect the resolved HDR profile and provenance for a window.
     Get {
-        /// Optional window ID (defaults to the focused window).
         #[arg(long = "window", value_name = "ID")]
         window_id: Option<u64>,
     },
 
-    /// Apply a live Tier 3 session override patch to a window (zero disk I/O).
     #[command(arg_required_else_help = true)]
     Set {
-        /// Optional window ID (defaults to the focused window).
         #[arg(long = "window", value_name = "ID")]
         window_id: Option<u64>,
 
-        /// SDR -> HDR / HDR patch flags and `--clear` entries.
         #[command(flatten)]
         patch: Box<WindowPatchArgs>,
     },
 
-    /// Persist a window's effective HDR overrides as an `app` or `window` rule.
     Save {
-        /// Optional window ID (defaults to the focused window).
         #[arg(long = "window", value_name = "ID")]
         window_id: Option<u64>,
 
-        /// Rule scope (`app` or `window`).
         #[arg(long = "scope", value_enum)]
         scope: SaveScopeArg,
 
-        /// Optional human-readable label for the saved rule.
         #[arg(long = "label", value_name = "TEXT", value_parser = parse_non_empty)]
         label: Option<String>,
 
-        /// Scope the saved rule strictly to the window's current output.
         #[arg(long = "output-scoped")]
         output_scoped: bool,
     },
 
-    /// Clear a window's live session override and optionally delete its non-inherited saved rule.
     Reset {
-        /// Optional window ID (defaults to the focused window).
         #[arg(long = "window", value_name = "ID")]
         window_id: Option<u64>,
 
-        /// Also delete the window's active non-inherited saved rule from `hdr.toml`.
         #[arg(long = "delete-saved")]
         delete_saved: bool,
     },
 }
 
-/// Subcommands under `kylverctl hdr rules`.
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum HdrRulesSubcommand {
-    /// List all persisted `[[window_rules]]` entries.
     List,
 
-    /// Insert or update a persisted window rule by `id` via JSON, file, or flags.
     #[command(arg_required_else_help = true)]
     Upsert(Box<HdrRuleUpsertArgs>),
 
-    /// Delete a persisted window rule by unique `id`.
     Delete {
-        /// Stable rule identifier to delete.
         #[arg(value_name = "ID", value_parser = parse_non_empty)]
         id: String,
     },
 }
 
-/// Subcommands under `kylverctl hdr presets`.
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum HdrPresetsSubcommand {
-    /// List all built-in HDR presets.
     List,
 
-    /// Apply a built-in HDR preset to a window, an output, or global defaults.
     Apply {
-        /// Preset slug (e.g. `default`, `reference`, `vivid`, `cinema`, `night`).
         #[arg(value_name = "SLUG", value_parser = parse_non_empty)]
         slug: String,
 
-        /// Apply the preset as a live session override onto a window ID.
         #[arg(long = "window", value_name = "ID", conflicts_with_all = ["output", "defaults"])]
         window_id: Option<u64>,
 
-        /// Apply the preset onto an output's default overrides.
         #[arg(long = "output", value_name = "NAME", conflicts_with_all = ["window_id", "defaults"], value_parser = parse_non_empty)]
         output: Option<String>,
 
-        /// Apply the preset onto global `[defaults]` (default target).
         #[arg(long = "defaults", conflicts_with_all = ["window_id", "output"])]
         defaults: bool,
     },
 }
 
 impl HdrSubcommand {
-    /// Converts this HDR subcommand into a [`ControlRequest`].
     #[must_use]
     pub fn to_request(&self) -> Option<ControlRequest> {
         let command = match self {

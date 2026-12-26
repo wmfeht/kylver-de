@@ -2,9 +2,7 @@
 
 use super::*;
 
-// ============================================================================
 // Suite 1: Direct Scanout + Multi-Plane Evaluator (Pure CPU)
-// ============================================================================
 
 pub(super) fn bench_suite_1_direct_scanout(rows: &mut Vec<BenchRow>) {
     let linear_xrgb = ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR);
@@ -198,9 +196,7 @@ fn overlays(
     (blockers, promotable)
 }
 
-// ============================================================================
 // Suite 2: `kylver-ssd` Steady-State Sync & Hit-Testing (Pure CPU)
-// ============================================================================
 
 pub(super) fn build_ssd_bench_specs() -> Vec<SsdWindowSpec> {
     let mut specs = Vec::with_capacity(8);

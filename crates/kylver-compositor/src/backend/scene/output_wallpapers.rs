@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! One decoded wallpaper per output.
-//!
-//! Every independent output gets its own [`WallpaperRenderer`], decoded and fitted to that
-//! output's own physical pixel size, and its own pair of crossfade texture slots. A single shared
-//! wallpaper sized to the focused output used to re-decode (and visibly crossfade to a new
-//! resolution and crop) on every focus change, and was stretched onto every other output.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -31,7 +24,6 @@ type OutputGeometryList = Vec<(OutputId, [i32; 4])>;
 
 pub(super) const SPAN_DEBOUNCE_DURATION: Duration = Duration::from_millis(150);
 
-/// Texture slots for one output: reserved buffer id plus the generation it currently holds.
 pub(super) type WallpaperSlots = [(ClientBufferId, Option<u64>); 2];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,8 +33,6 @@ pub(super) struct WallpaperDrawLayer {
     pub(super) hdr_color_desc: Option<SurfaceColorDescription>,
 }
 
-/// Reserved [`ClientBufferId`]s for `output`'s two crossfade layers. They count down from just
-/// below the software cursor's `u64::MAX`, far above any client-allocated buffer id.
 #[must_use]
 pub(super) fn wallpaper_buffer_ids(output: OutputId) -> [ClientBufferId; 2] {
     let base = u64::MAX - 1 - 2 * u64::from(output.0);
@@ -264,11 +254,8 @@ pub(super) struct OutputWallpapers {
     pub(super) sync_runs: u64,
 }
 
-/// What [`OutputWallpapers::sync`] changed.
 pub(super) struct WallpaperSyncResult {
-    /// A new frame was decoded or a crossfade is in progress: redraw.
     pub(super) needs_redraw: bool,
-    /// Texture slots of outputs that went away, to evict from the texture cache.
     pub(super) retired_buffers: Vec<ClientBufferId>,
 }
 
@@ -450,7 +437,6 @@ impl OutputWallpapers {
         }
     }
 
-    /// Returns `true` while any output's wallpaper is decoding or crossfading.
     pub(super) fn is_animating(&self) -> bool {
         self.by_output.values().any(|wp| wp.renderer.is_animating())
     }
@@ -459,14 +445,12 @@ impl OutputWallpapers {
         self.span_debounce.deadline()
     }
 
-    /// `output`'s texture slots (empty when it has no wallpaper yet).
     pub(super) fn slots(&self, output: OutputId) -> &[(ClientBufferId, Option<u64>)] {
         self.by_output
             .get(&output)
             .map_or(&[][..], |wp| &wp.bank.slots[..])
     }
 
-    /// The generations held by `output`'s two slots, for frame damage tracking.
     pub(super) fn generations(&self, output: OutputId) -> [Option<u64>; 2] {
         self.by_output
             .get(&output)
@@ -479,8 +463,6 @@ impl OutputWallpapers {
             .and_then(OutputWallpaper::peak_luminance_nits)
     }
 
-    /// Uploads `output`'s active layers (current and any crossfade predecessor) into its texture
-    /// slots and returns the draw layers, bottom first.
     pub(super) fn upload_layers(
         &mut self,
         output: OutputId,
@@ -507,7 +489,6 @@ impl OutputWallpapers {
         result
     }
 
-    /// Forgets which generations the GPU slots hold (their textures are gone after `GPU_LOST`).
     pub(super) fn invalidate_gpu_slots(&mut self) {
         for wp in self.by_output.values_mut() {
             for slot in &mut wp.bank.slots {
@@ -520,7 +501,6 @@ impl OutputWallpapers {
     }
 }
 
-/// `logical` at fractional `scale_120`, rounded to whole physical pixels.
 fn physical_size(logical: kylver_core::Size, scale_120: u32) -> (u32, u32) {
     let scale = f64::from(scale_120.max(30)) / 120.0;
     let px = |len: i32| {

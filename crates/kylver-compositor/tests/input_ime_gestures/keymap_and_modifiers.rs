@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Layout changes via IPC, VT pause and restoration after a custom virtual keymap.
 use crate::harness::*;
 use kylver_compositor::ipc::IpcServer;
 use kylver_protocol::ipc::{

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Device objects shared across regions, per-format pipelines and scratch storage.
 use super::plan::BlurUniforms;
 use super::{
     BLUR_SHADER_WGSL, HashMap, MAX_CACHED_SOURCE_BIND_GROUPS, UNIFORM_RING_SLOTS, VulkanHostContext,
@@ -286,9 +285,6 @@ impl SharedResources {
         self.uniform_buffer_allocations = self.uniform_buffer_allocations.saturating_add(1);
     }
 
-    /// Writes `uniforms` into contiguous dynamic uniform slots in **one** `queue.write_buffer`
-    /// call, growing the uniform ring buffer cleanly if needed without clobbering earlier passes.
-    /// Returns the byte offset of `uniforms[0]`; slot `k` lives at `base_offset + k * stride`.
     pub(super) fn write_uniform_batch(
         &mut self,
         device: &wgpu::Device,
@@ -342,8 +338,6 @@ impl SharedResources {
         })
     }
 
-    /// Returns the index into [`Self::source_bind_groups`] for `(source_id, generation)`,
-    /// creating or refreshing the cached `wgpu::BindGroup` only on miss or generation change.
     pub(super) fn get_or_create_cached_source_bind_group(
         &mut self,
         device: &wgpu::Device,

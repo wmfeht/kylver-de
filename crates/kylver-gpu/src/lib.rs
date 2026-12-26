@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Single-device Vulkan (`ash`) + `wgpu-hal` + `wgpu` GPU host, `memfd` glyph atlas mirror,
-//! zero-copy DMA-BUF export bridge, and out-of-process Rune panel renderer host.
-
 pub mod atlas_mirror;
 pub mod backdrop_blur;
 pub mod capture_readback;

@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded background image/video thumbnail pipeline for `kylver-shell`.
-//!
-//! - **Native pure-Rust image decoding** via `image` with explicit [`image::Limits`]
-//!   ([`MAX_SOURCE_IMAGE_DIMENSION`], [`MAX_SOURCE_IMAGE_ALLOC_BYTES`]) so oversized or malicious
-//!   images cannot exhaust memory.
-//! - **Optional external acceleration**: uses `vipsthumbnail` / `ffmpegthumbnailer` when installed
-//!   on `PATH`, seamlessly falling back to pure-Rust decoding for images.
-//! - **Header-only dimension parsing**: fast zero-allocation PNG / JPEG / WebP / GIF / BMP
-//!   dimension probing without decoding pixel buffers.
-//! - **Atomic Kylver disk cache**: `$XDG_CACHE_HOME/kylver/thumbnails/<md5(path\tsize:mtime)>.jpg`.
-
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -28,16 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::kylver_cache_dir;
 
-/// Default maximum thumbnail edge length in pixels.
 pub const DEFAULT_THUMBNAIL_MAX_PX: u32 = 1536;
-/// Maximum long-edge size for generated image thumbnails (`960x540` 16:9 uses ~2.6× less decoded
-/// RGBA memory than `1536x864`).
 pub const MAX_IMAGE_THUMBNAIL_PX: u32 = 960;
-/// Maximum permitted source image width or height (in pixels) enforced via [`image::Limits`]
-/// during pure-Rust thumbnail decoding to guard against decompression bombs.
 pub const MAX_SOURCE_IMAGE_DIMENSION: u32 = 8192;
-/// Maximum permitted allocation budget in bytes (256 MiB) enforced via [`image::Limits`] during
-/// pure-Rust thumbnail decoding (accommodates 8K RGBA8 images up to `8192×8192`).
 pub const MAX_SOURCE_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
 const MIN_THUMBNAIL_MAX_PX: u32 = 128;
@@ -47,15 +29,11 @@ const MAX_QUEUE_LEN: usize = 256;
 const HEADER_READ_BYTES: usize = 64 * 1024;
 const MAX_JPEG_SEGMENTS: usize = 256;
 
-/// Supported image file extensions (lowercase, without leading dot).
 pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] =
     &["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "jxl"];
 
-/// Supported video file extensions (lowercase, without leading dot).
 pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov", "m4v", "avi"];
 
-/// Returns the strict [`image::Limits`] applied to pure-Rust thumbnail decoding
-/// (`<= 8192×8192`, `<= 256 MiB` allocation).
 #[must_use]
 pub fn thumbnail_image_limits() -> Limits {
     let mut limits = Limits::default();
@@ -65,7 +43,6 @@ pub fn thumbnail_image_limits() -> Limits {
     limits
 }
 
-/// Returns `true` if `path` has a supported raster/animated image extension.
 #[must_use]
 pub fn is_supported_image_path(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -76,7 +53,6 @@ pub fn is_supported_image_path(path: &Path) -> bool {
         .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
-/// Returns `true` if `path` has a supported video extension.
 #[must_use]
 pub fn is_video_path(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -87,14 +63,11 @@ pub fn is_video_path(path: &Path) -> bool {
         .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
-/// Returns `true` if `path` is either a supported image or video file.
 #[must_use]
 pub fn is_supported_media_path(path: &Path) -> bool {
     is_supported_image_path(path) || is_video_path(path)
 }
 
-/// Resolves Kylver's thumbnail cache directory (`$XDG_CACHE_HOME/kylver/thumbnails` or
-/// `~/.cache/kylver/thumbnails`).
 #[must_use]
 pub fn default_thumbnail_cache_dir() -> PathBuf {
     kylver_cache_dir()
@@ -174,7 +147,6 @@ const MD5_CONSTANTS: [u32; 64] = [
     0xeb86_d391,
 ];
 
-/// Computes the RFC 1321 MD5 digest of `input` as a 32-character lowercase hexadecimal string.
 #[must_use]
 pub fn md5_hex(input: &[u8]) -> String {
     let bit_len = (input.len() as u64).wrapping_mul(8);
@@ -288,14 +260,11 @@ fn metadata_mtime_secs(meta: &fs::Metadata) -> Option<i64> {
     }
 }
 
-/// Computes the deterministic cache hash (`md5("<path>\t<size>:<mtime_secs>")`) for `source_path`.
 #[must_use]
 pub fn thumbnail_cache_hash(source_path: &Path) -> Option<String> {
     FileSignature::from_path(source_path).map(|sig| sig.cache_hash())
 }
 
-/// Fast header-only parser returning `(width, height)` for PNG, JPEG, WebP (VP8/VP8L/VP8X),
-/// GIF (87a/89a), and BMP buffers without full pixel decoding.
 #[must_use]
 pub fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     parse_png_dimensions(bytes)
@@ -305,7 +274,6 @@ pub fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         .or_else(|| parse_bmp_dimensions(bytes))
 }
 
-/// Reads fast header-only `(width, height)` from an image file on disk without full decoding.
 #[must_use]
 pub fn read_image_dimensions(path: &Path) -> Option<(u32, u32)> {
     let mut file = File::open(path).ok()?;
@@ -452,7 +420,6 @@ fn read_jpeg_dimensions_seek(file: &mut File) -> Option<(u32, u32)> {
     .dimensions()
 }
 
-/// Both scans start after SOI. Count skipped payloads against the same budget as reads.
 struct JpegScanner<R> {
     reader: R,
     remaining: u64,
@@ -505,33 +472,22 @@ impl<R: Read + Seek> JpegScanner<R> {
     }
 }
 
-/// Event payload emitted when a queued thumbnail finishes generating on disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThumbnailReady {
-    /// Original source media file path.
     pub source_path: PathBuf,
-    /// Generated thumbnail file path inside the disk cache.
     pub thumbnail_path: PathBuf,
-    /// Probed width of the generated thumbnail in pixels, if readable.
     pub width: Option<u32>,
-    /// Probed height of the generated thumbnail in pixels, if readable.
     pub height: Option<u32>,
 }
 
-/// Outcome returned by a thumbnail generation backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GenerationOutcome {
-    /// Temp file was written successfully and is ready for atomic rename into cache.
     Generated,
-    /// Generation skipped gracefully (e.g. optional tool not installed on `PATH`).
     Skipped,
-    /// Permanent failure for this `(path, size, mtime)` signature; write `.failed` marker.
     FailedPermanent,
-    /// Transient failure (e.g. timeout); do not persist a `.failed` marker.
     FailedTransient,
 }
 
-/// Injectable thumbnail generator callback: `(source_path, tmp_output_path, max_px) -> GenerationOutcome`.
 pub type ThumbnailGenerator =
     Arc<dyn Fn(&Path, &Path, u32) -> GenerationOutcome + Send + Sync + 'static>;
 
@@ -743,7 +699,6 @@ impl ThumbnailManagerInner {
     }
 }
 
-/// Bounded 2-thread background thumbnail pipeline backed by an atomic on-disk cache.
 #[derive(Clone)]
 pub struct ThumbnailManager {
     inner: Arc<ThumbnailManagerInner>,
@@ -759,21 +714,16 @@ impl std::fmt::Debug for ThumbnailManager {
 }
 
 impl ThumbnailManager {
-    /// Creates a [`ThumbnailManager`] backed by `cache_dir` using the default image/video backend.
     #[must_use]
     pub fn new(cache_dir: PathBuf) -> Self {
         Self::with_generator(cache_dir, Arc::new(default_generate_thumbnail))
     }
 
-    /// Creates a [`ThumbnailManager`] targeting Kylver's live disk cache
-    /// (`$XDG_CACHE_HOME/kylver/thumbnails`).
     #[must_use]
     pub fn live() -> Self {
         Self::new(default_thumbnail_cache_dir())
     }
 
-    /// Creates a [`ThumbnailManager`] with an explicit generator callback (for deterministic
-    /// isolated unit tests).
     #[must_use]
     pub fn with_generator(cache_dir: PathBuf, generator: ThumbnailGenerator) -> Self {
         let inner = Arc::new(ThumbnailManagerInner {
@@ -798,19 +748,16 @@ impl ThumbnailManager {
         }
     }
 
-    /// Returns the disk cache directory managed by this instance.
     #[must_use]
     pub fn cache_dir(&self) -> &Path {
         &self.inner.cache_dir
     }
 
-    /// Returns `true` if an external image thumbnailer (`vipsthumbnail`) is available on `PATH`.
     #[must_use]
     pub fn has_external_thumbnailer(&self) -> bool {
         vipsthumbnail_available()
     }
 
-    /// Looks up a cached thumbnail on disk inside `cache_dir` for `source_path`.
     #[must_use]
     pub fn cached_path_for_in_dir(cache_dir: &Path, source_path: &Path) -> Option<PathBuf> {
         if cache_dir.as_os_str().is_empty() {
@@ -820,19 +767,11 @@ impl ThumbnailManager {
         cached_path_for_sig(cache_dir, &sig)
     }
 
-    /// Looks up a cached thumbnail on disk for `source_path`.
     #[must_use]
     pub fn cached_path_for(&self, source_path: &Path) -> Option<PathBuf> {
         Self::cached_path_for_in_dir(&self.inner.cache_dir, source_path)
     }
 
-    /// Enqueues missing thumbnails in caller priority order onto the bounded 2-thread background
-    /// worker pool.
-    ///
-    /// - Deduplicates by `(source_path, file_size, mtime_secs)`.
-    /// - Skips paths that already have a cached thumbnail or `.failed` marker.
-    /// - Pushes newer requests to the front of the bounded queue so visible windows preempt stale
-    ///   background items.
     pub fn prefetch<I, F>(&self, paths: I, max_px: u32, on_ready: F)
     where
         I: IntoIterator<Item = PathBuf>,
@@ -907,7 +846,6 @@ impl ThumbnailManager {
         prepared
     }
 
-    /// Shuts down background thumbnail workers and clears pending jobs.
     pub fn shutdown(&self) {
         self.inner.shutdown();
     }
@@ -982,8 +920,6 @@ fn vipsthumbnail_available() -> bool {
     *AVAILABLE.get_or_init(|| has_command_on_path("vipsthumbnail"))
 }
 
-/// Decodes an image file in pure Rust enforcing explicit [`image::Limits`] and writes a resized
-/// JPEG thumbnail to `tmp_path`.
 #[must_use]
 pub fn generate_rust_image_thumbnail_with_limits(
     source_path: &Path,
@@ -1110,12 +1046,6 @@ fn generate_video_without_timeout(
     }
 }
 
-/// Builds an absolute, metacharacter-safe `vipsthumbnail -o` output specification (`<abs>[Q=82,strip]`).
-///
-/// `vipsthumbnail -o` resolves relative paths against the *input* file's directory rather than
-/// CWD and interprets `%s` and `[...]` options, so relative paths are absolutized against
-/// `current_dir` and paths containing `%`, `[`, or `]` (or non-UTF-8 bytes) return `None` so
-/// the caller falls back cleanly to the pure-Rust decoder.
 fn build_vips_output_spec(tmp_path: &Path) -> Option<String> {
     let abs = if tmp_path.is_relative() {
         std::env::current_dir().ok()?.join(tmp_path)

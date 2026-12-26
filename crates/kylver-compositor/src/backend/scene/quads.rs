@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pixel-grid snapping, native 1:1 surface quad construction, UV clipping, and subsurface tree traversal.
-
 use std::cell::Cell;
 
 use kylver_core::{Anchor, DecorationStyle, Rect, WindowPose};
@@ -27,7 +25,6 @@ pub(super) fn screen_pose(rect: Rect, opacity: f32) -> WindowPose {
     }
 }
 
-/// Returns `true` when `pose` has non-zero 2D rotation or 3D tilt (or non-finite angles).
 pub(super) fn pose_is_rotated_or_tilted(pose: &WindowPose) -> bool {
     !pose.rotation.is_finite()
         || !pose.rotate_x.is_finite()
@@ -47,10 +44,6 @@ fn non_trivial_axis_scale(pose: &WindowPose) -> Option<(f32, f32)> {
     (valid && !unit).then_some((sx, sy))
 }
 
-/// Transforms a screen-space clip rectangle into `pose`'s unscaled coordinate space around
-/// `pose`'s scaling pivot so unscaled child quads (client content, grow pads) rendered with
-/// [`child_pose_sharing_pivot`] clip accurately to the exact same screen-space boundary for
-/// axis-aligned uniform or non-uniform scaling. Returns `clip` unchanged for rotated/tilted poses.
 pub(super) fn unscale_clip_for_pose(clip: Rect, pose: &WindowPose) -> Rect {
     let Some((sx, sy)) = non_trivial_axis_scale(pose) else {
         return clip;
@@ -66,8 +59,6 @@ pub(super) fn unscale_clip_for_pose(clip: Rect, pose: &WindowPose) -> Rect {
     Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
-/// Computes a child [`WindowPose`] whose `rect` is `child_rect` while sharing the exact same
-/// output-space scale/rotation pivot as `parent_pose`.
 pub(super) fn child_pose_sharing_pivot(parent_pose: &WindowPose, child_rect: Rect) -> WindowPose {
     let pivot_x = parent_pose.rect.x + parent_pose.rect.width * parent_pose.anchor.x;
     let pivot_y = parent_pose.rect.y + parent_pose.rect.height * parent_pose.anchor.y;
@@ -86,7 +77,6 @@ pub(super) fn child_pose_sharing_pivot(parent_pose: &WindowPose, child_rect: Rec
     }
 }
 
-/// Flags governing whether a managed window is at rest and eligible for physical pixel-grid snapping.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PixelSnapFlags {
     pub(super) in_overview: bool,
@@ -96,7 +86,6 @@ pub(super) struct PixelSnapFlags {
     pub(super) window_geometry_animating: bool,
 }
 
-/// Parameters for cropping a native 1:1 surface quad inside `content_rect`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct NativeCropParams {
     pub(super) content_rect: Rect,
@@ -106,7 +95,6 @@ pub(super) struct NativeCropParams {
     pub(super) anchor_offset: (f32, f32),
 }
 
-/// Shared layout parameters for building root and child subsurface quads for a window.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SurfaceQuadLayout<'a> {
     pub(super) pose: &'a WindowPose,
@@ -119,8 +107,6 @@ pub(super) struct SurfaceQuadLayout<'a> {
     pub(super) snap_pixel_grid: bool,
 }
 
-/// Returns physical pixels per output-local logical unit along the logical `(X, Y)` axes
-/// matching `kylver_gpu::compute_output_ndc_basis` across all 8 [`OutputTransform`] orientations.
 pub(super) fn physical_pixels_per_logical(
     phys_size: (u32, u32),
     logical_size: [f32; 2],
@@ -152,7 +138,6 @@ fn has_positive_size(rect: Rect) -> bool {
     rect.width > 0.0 && rect.height > 0.0
 }
 
-/// Snaps a logical coordinate or offset onto the nearest physical pixel grid line.
 pub(super) fn snap_coord_to_physical_grid(coord: f32, px_per_logical: f32) -> f32 {
     if !coord.is_finite() || !is_positive_finite(px_per_logical) {
         return coord;
@@ -160,7 +145,6 @@ pub(super) fn snap_coord_to_physical_grid(coord: f32, px_per_logical: f32) -> f3
     (coord * px_per_logical).round() / px_per_logical
 }
 
-/// Snaps a positive logical extent onto the nearest non-zero physical pixel count.
 pub(super) fn snap_extent_to_physical_grid(extent: f32, px_per_logical: f32) -> f32 {
     if !extent.is_finite() || !is_positive_finite(px_per_logical) {
         return extent;
@@ -168,9 +152,6 @@ pub(super) fn snap_extent_to_physical_grid(extent: f32, px_per_logical: f32) -> 
     (extent * px_per_logical).round().max(1.0) / px_per_logical
 }
 
-/// Returns `true` when a managed window is at rest (unscaled, unrotated, not in overview, not
-/// sliding between workspaces, and without active geometry springs) and should snap onto the
-/// physical pixel grid for razor-sharp 1:1 texel presentation.
 pub(super) fn should_snap_window_to_pixel_grid(pose: &WindowPose, flags: PixelSnapFlags) -> bool {
     let static_scene = !flags.in_overview
         && !flags.outgoing
@@ -180,9 +161,6 @@ pub(super) fn should_snap_window_to_pixel_grid(pose: &WindowPose, flags: PixelSn
     static_scene && pose.is_identity_transform()
 }
 
-/// Snaps a resting window's `content_rect` origin and size onto the output physical pixel grid
-/// and shifts/resizes `pose.rect` by the exact same subpixel delta so SSD titlebars and Luau
-/// borders stay flush with client surfaces with zero seams or gaps.
 pub(super) fn snap_window_pose_and_content_rect(
     pose: &WindowPose,
     insets: kylver_ssd::SsdInsets,
@@ -222,13 +200,6 @@ fn resolve_native_axis(logical: f32, src_texels: f32, scale: f32) -> (f32, bool)
     }
 }
 
-/// Resolves logical drawing dimensions `(width, height)` plus per-axis `(native_x, native_y)`
-/// flags indicating whether the client buffer maps 1:1 to physical output pixels.
-///
-/// When `snap_pixel_grid` is `true` and a non-single-pixel surface's cropped buffer texel count
-/// matches `surface_size * px_per_logical` within `1.25` physical pixels (covering Wayland
-/// `wp_fractional_scale_v1` `floor`/`round`/`ceil` sizing), returns `src_texels / px_per_logical`
-/// so texel centers align 1:1 with framebuffer pixel centers without linear-filter blurring.
 pub(super) fn resolve_surface_logical_draw_size(
     resolved: &ResolvedSurfaceBuffer,
     px_per_logical: (f32, f32),
@@ -252,8 +223,6 @@ pub(super) fn resolve_surface_logical_draw_size(
     (eff_w, eff_h, native_x, native_y)
 }
 
-/// Computes the 1:1 native drawn destination rectangle and corresponding normalized UV crop rect
-/// for a client surface positioned inside `content_rect` with Wayland CSD `geo_offset`.
 pub(super) fn compute_native_cropped_quad(
     content_rect: Rect,
     surface_size: (i32, i32),
@@ -269,9 +238,6 @@ pub(super) fn compute_native_cropped_quad(
     })
 }
 
-/// Floating-point counterpart of [`compute_native_cropped_quad`] supporting physical-pixel-exact
-/// fractional-scale buffer dimensions, snapped CSD `geo_offset`s (including negative offsets when
-/// a subsurface extends past `(0, 0)`), and top/left resize `anchor_offset`s.
 pub(super) fn compute_native_cropped_quad_f32(params: NativeCropParams) -> Option<(Rect, Rect)> {
     let (surf_w, surf_h) = params.surface_size;
     let content = params.content_rect;
@@ -318,9 +284,6 @@ fn maybe_snap_coord(coord: f32, px_per_logical: f32, snap: bool) -> f32 {
     }
 }
 
-/// Builds the textured [`SceneQuad`] for a window's root surface, applying 1:1 native physical
-/// buffer sizing (when `snap_pixel_grid` is `true`), top/left resize anchoring, and clipping to
-/// the window's rounded `content_rect` when `content_radius_px > 0.0`.
 pub(super) fn build_root_surface_quad(
     layout: &SurfaceQuadLayout<'_>,
     resolved: &ResolvedSurfaceBuffer,
@@ -371,11 +334,6 @@ pub(super) fn build_root_surface_quad(
     Some(quad)
 }
 
-/// Builds the textured [`SceneQuad`] for a child `wl_subsurface`, keeping it locked to the
-/// window's snapped physical pixel grid when at rest, shifting in lockstep with any active
-/// top/left resize anchor, sizing native-scale buffers 1:1, and clipping against the window's
-/// rounded `content_rect` (`RoundedClipRect`) so corner-reaching subsurfaces respect rounded
-/// window corners without rounding interior subsurface edges.
 pub(super) fn build_subsurface_quad(
     layout: &SurfaceQuadLayout<'_>,
     resolved: &ResolvedSurfaceBuffer,
@@ -446,14 +404,6 @@ fn subsurface_offset_from_states(
         .location
 }
 
-/// Collects `root` and all mapped descendant subsurfaces in exact Wayland back-to-front painter's
-/// order (`with_surface_tree_upward`) with each surface's accumulated logical position.
-///
-/// Smithay's `with_surface_tree_upward` passes the parent's accumulated location (`initial`) to
-/// `processor` and only forwards `filter`'s `TraversalAction::DoChildren(loc)` to child surfaces;
-/// therefore both `filter` and `processor` MUST add each subsurface's own
-/// `SubsurfaceCachedState.location` (matching Smithay's `under_from_surface_tree` and
-/// `render_elements_from_surface_tree`).
 pub(super) fn collect_surface_tree_back_to_front(
     root: &WlSurface,
     origin: (i32, i32),

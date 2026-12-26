@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Compositor Unix domain socket control server (`kylver-protocol::ipc`) serving `kylverctl`
-//! directly for compositor state/actions and relaying shell commands over `kylver_shell_v1`.
-//!
-//! All accepted client sockets remain strictly non-blocking with bounded read buffers, bounded
-//! write queues, a connection cap, and per-operation deadlines so a stalled or trickling client
-//! can never block the compositor event loop.
-
 mod appearance;
 mod broker;
 mod calibration;
@@ -31,8 +24,6 @@ use kylver_protocol::ipc::socket_path_for_display;
 pub use server::IpcServer;
 use std::path::{Path, PathBuf};
 
-/// Resolves the control socket path for a compositor instance, honoring an explicit path first
-/// and otherwise deriving `$XDG_RUNTIME_DIR/kylver-<WAYLAND_DISPLAY>.sock`.
 #[must_use]
 pub fn resolve_control_socket_path(explicit: Option<&Path>, wayland_display: &str) -> PathBuf {
     if let Some(path) = explicit {

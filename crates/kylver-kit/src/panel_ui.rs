@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Reusable Kylver panel UI primitives built on [`KylverLook`] and Rune.
-//!
-//! Provides WCAG-contrast-checked panel frames, hero headers, section dividers, interactive menu
-//! rows, toggle switches, drag sliders, segmented controls, and tonal action buttons shared across
-//! shell popout panels, the Start Menu, and Slice 2 Luau extension panels.
-
 use rune::{
     Color, Cursor, Drag, El, Family, Icon, Phase, TextStyle, Tx, col, el, row, spacer, text,
 };
@@ -14,27 +8,18 @@ use crate::fonts::active_nerd_font_family;
 use crate::icons::{IconName, icon_el, render_icon};
 use crate::look::{KylverLook, ShellDecorationChrome, SurfaceEffects};
 
-/// Visual tone for [`panel_action_button`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ActionTone {
-    /// Standard neutral surface button.
     #[default]
     Neutral,
-    /// Accent-tinted primary action button.
     Accent,
-    /// Destructive / danger action button.
     Danger,
 }
 
-/// Source for an optically centered glyph inside [`panel_hero`], [`menu_row`], and
-/// [`panel_action_button`].
 #[derive(Clone, Copy, Debug)]
 pub enum PanelGlyph<'a> {
-    /// Named Lucide SVG icon from [`crate::icons`].
     Icon(IconName),
-    /// Arbitrary static [`rune::Icon`] SVG.
     Svg(&'static Icon),
-    /// Nerd Font Private Use Area glyph rendered with the active discovered Nerd Font family.
     NerdFont(&'a str),
 }
 
@@ -50,8 +35,6 @@ impl From<&'static Icon> for PanelGlyph<'_> {
     }
 }
 
-/// Minimum WCAG non-text / UI component contrast ratio enforced across rest, hover, and press
-/// states on both dark and light themes.
 const MIN_INTERACTIVE_CONTRAST: f32 = 3.0;
 
 fn linear_to_srgb(c: f32) -> f32 {
@@ -63,8 +46,6 @@ fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
-/// Composites `fg` over opaque linear `bg` using sRGB alpha blending (matching Rune's render
-/// target compositing) and returns the resulting opaque linear [`Color`].
 #[must_use]
 pub(crate) fn composite_srgb_over(fg: Color, bg: Color) -> Color {
     let a = crate::clamp_unit(fg.a, 1.0);
@@ -80,7 +61,6 @@ pub(crate) fn composite_srgb_over(fg: Color, bg: Color) -> Color {
     }
 }
 
-/// Computes the WCAG 2.1 contrast ratio between two opaque linear RGB colors.
 #[must_use]
 pub(crate) fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
     let lum = |c: Color| {
@@ -94,8 +74,6 @@ pub(crate) fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// Picks a foreground ink for an accent-tinted control that maintains at least `3.0:1` WCAG
-/// contrast across the rest, hover, and press fills composited over `backdrop`.
 #[must_use]
 pub(crate) fn readable_accent_ink(look: &KylverLook, backdrop: Color, fills: [Color; 3]) -> Color {
     let c = &look.kit.c;
@@ -208,7 +186,6 @@ fn readable_checked_toggle_colors(look: &KylverLook) -> (Color, Color, Color) {
     (c.bg_accent, c.bg_accent, extreme_solid)
 }
 
-/// Renders a [`PanelGlyph`] optically centered inside a `canvas × canvas` square box.
 #[must_use]
 fn render_panel_glyph(glyph: PanelGlyph<'_>, canvas: f32, icon_size: f32, color: Color) -> El {
     let inner = match glyph {
@@ -227,12 +204,9 @@ fn render_panel_glyph(glyph: PanelGlyph<'_>, canvas: f32, icon_size: f32, color:
         .child(inner.a11y_hidden())
 }
 
-/// Panel-level corner rounding and typography scale overrides propagated into panel UI primitives.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelStyle {
-    /// Effective surface corner radius cap (`0.0` for strict square corners).
     pub corner_radius: f32,
-    /// Typography scale factor (`base_size / 12.0`, clamped to `[0.5, 2.5]`).
     pub font_scale: f32,
 }
 
@@ -246,7 +220,6 @@ impl Default for PanelStyle {
 }
 
 impl PanelStyle {
-    /// Derives a [`PanelStyle`] directly from [`KylverLook`]'s roundness and base typography scale.
     #[must_use]
     pub fn from_look(look: &KylverLook) -> Self {
         Self {
@@ -264,7 +237,6 @@ fn is_positive_finite(value: f32) -> bool {
     value.is_finite() && value > 0.0
 }
 
-/// Clamps a typography scale factor into `[0.5, 2.5]`, defaulting to `1.0` for invalid values.
 #[must_use]
 pub fn clamp_font_scale(scale: f32) -> f32 {
     if is_positive_finite(scale) {
@@ -274,8 +246,6 @@ pub fn clamp_font_scale(scale: f32) -> f32 {
     }
 }
 
-/// Scales a Rune [`TextStyle`] by `font_scale` while preserving family, weight, and proportional
-/// line-height.
 #[must_use]
 pub fn scale_text_style(mut style: TextStyle, font_scale: f32) -> TextStyle {
     let scale = clamp_font_scale(font_scale);
@@ -289,10 +259,6 @@ pub fn scale_text_style(mut style: TextStyle, font_scale: f32) -> TextStyle {
     style
 }
 
-/// Resolves a requested corner radius against the active surface `corner_radius`.
-///
-/// When `corner_radius <= 0.0`, always returns `0.0` for strict square corners. When positive,
-/// clamps normal box radii to `corner_radius` while preserving explicit pill radii (`>= 50.0`).
 #[must_use]
 pub fn resolve_panel_radius(requested: f32, corner_radius: f32) -> f32 {
     if !is_positive_finite(corner_radius) || !is_positive_finite(requested) {
@@ -305,8 +271,6 @@ pub fn resolve_panel_radius(requested: f32, corner_radius: f32) -> f32 {
     }
 }
 
-/// Resolves a pill/circular control radius (such as toggle tracks/knobs or slider tracks/thumbs)
-/// against the active surface `corner_radius`. Returns `0.0` when `corner_radius <= 0.0`.
 #[must_use]
 pub fn resolve_pill_radius(pill_radius: f32, corner_radius: f32) -> f32 {
     if !is_positive_finite(corner_radius) || !is_positive_finite(pill_radius) {
@@ -316,8 +280,6 @@ pub fn resolve_pill_radius(pill_radius: f32, corner_radius: f32) -> f32 {
     }
 }
 
-/// Resolves a panel card's effective `(border_width, border_color)` from default theme styling
-/// and optional [`SurfaceEffects`].
 #[must_use]
 pub fn resolve_panel_card_border(
     default_width: f32,
@@ -343,8 +305,6 @@ pub fn resolve_panel_card_border(
     }
 }
 
-/// Wraps panel body children in a standard Kylver panel card frame (`1px` border, elevated surface
-/// fill, configurable corner radius, frosted glass backdrop, and theme surface effects).
 #[must_use]
 pub fn panel_card_frame(
     key: &str,
@@ -367,7 +327,6 @@ pub fn panel_card_frame(
     )
 }
 
-/// Wraps panel body children in a standard Kylver panel card frame with explicit [`SurfaceEffects`].
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -451,8 +410,6 @@ fn apply_panel_card_border(
     }
 }
 
-/// Panel hero banner featuring an optical icon/glyph alongside primary title and optional
-/// subtitle/trailing badge.
 #[must_use]
 pub fn panel_hero(
     key: &str,
@@ -473,7 +430,6 @@ pub fn panel_hero(
     )
 }
 
-/// Panel hero banner respecting [`PanelStyle`] corner rounding and font scaling.
 #[must_use]
 pub fn panel_hero_styled(
     key: &str,
@@ -523,13 +479,11 @@ pub fn panel_hero_styled(
     hero
 }
 
-/// Compact muted section header row with optional trailing label or control.
 #[must_use]
 pub fn panel_section_header(key: &str, title: &str, trailing: Option<El>, look: &KylverLook) -> El {
     panel_section_header_styled(key, title, trailing, look, PanelStyle::from_look(look))
 }
 
-/// Compact muted section header row respecting [`PanelStyle`] font scaling.
 #[must_use]
 pub fn panel_section_header_styled(
     key: &str,
@@ -560,13 +514,11 @@ pub fn panel_section_header_styled(
     header
 }
 
-/// Crisp `1px` horizontal panel separator using the theme's subtle border token.
 #[must_use]
 pub fn panel_separator(look: &KylverLook) -> El {
     el().w_full().h(1.0).fill(look.kit.c.border_muted)
 }
 
-/// Interactive boolean toggle switch row (label + on/off pill track).
 #[must_use]
 pub fn toggle_switch<S: 'static>(
     key: &str,
@@ -585,7 +537,6 @@ pub fn toggle_switch<S: 'static>(
     )
 }
 
-/// Interactive boolean toggle switch row respecting [`PanelStyle`] corner rounding and font scaling.
 #[must_use]
 pub fn toggle_switch_styled<S: 'static>(
     key: &str,
@@ -654,18 +605,13 @@ pub fn toggle_switch_styled<S: 'static>(
         .child(pill)
 }
 
-/// Single segment entry for [`segmented_control`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegmentOption<'a> {
-    /// Stable key suffix identifying this option.
     pub id: &'a str,
-    /// Human-readable display label.
     pub label: &'a str,
-    /// Keep the option visible but unavailable for selection.
     pub disabled: bool,
 }
 
-/// Horizontal multi-option segmented control with active segment fill and per-option callback.
 #[must_use]
 pub fn segmented_control<S: 'static>(
     key: &str,
@@ -684,8 +630,6 @@ pub fn segmented_control<S: 'static>(
     )
 }
 
-/// Horizontal multi-option segmented control respecting [`PanelStyle`] corner rounding and font
-/// scaling.
 #[must_use]
 pub fn segmented_control_styled<S: 'static>(
     key: &str,
@@ -758,32 +702,20 @@ pub fn segmented_control_styled<S: 'static>(
     bar
 }
 
-/// Configuration for [`panel_slider`].
 #[derive(Clone, Copy, Debug)]
 pub struct PanelSliderSpec<'a> {
-    /// Stable Rune element key.
     pub key: &'a str,
-    /// Leading header label, or empty when the surrounding panel supplies one.
     pub label: &'a str,
-    /// Name of the interactive track, independent of the optional visible header.
     pub a11y_label: &'a str,
-    /// Optional trailing formatted value readout (e.g. `"75%"`).
     pub value_label: Option<&'a str>,
-    /// Current value in the control's own units.
     pub value: f64,
-    /// Lower bound of the slider range.
     pub min: f64,
-    /// Upper bound of the slider range.
     pub max: f64,
-    /// Optional numeric increment.
     pub step: Option<f64>,
-    /// Tick values and optional captions in ascending order, in the same units as `value`.
     pub ticks: &'a [(f64, Option<&'a str>)],
-    /// Visual track width in logical points (used for thumb placement).
     pub track_width: f32,
 }
 
-/// Normalizes a pointer X coordinate inside a slider track `[0..width]` into `0.0..=1.0`.
 #[must_use]
 pub fn normalize_slider_position(x: f32, width: f32) -> f32 {
     if !x.is_finite() || !is_positive_finite(width) {
@@ -792,8 +724,6 @@ pub fn normalize_slider_position(x: f32, width: f32) -> f32 {
     (x / width).clamp(0.0, 1.0)
 }
 
-/// Horizontal slider with header readout, filled progress track, thumb knob, optional tick
-/// markers, and drag interaction emitting normalized `0.0..=1.0` values.
 #[must_use]
 pub fn panel_slider<S: 'static>(
     spec: PanelSliderSpec<'_>,
@@ -803,7 +733,6 @@ pub fn panel_slider<S: 'static>(
     panel_slider_styled(spec, look, PanelStyle::from_look(look), on_change)
 }
 
-/// Horizontal slider respecting [`PanelStyle`] corner rounding and font scaling.
 #[must_use]
 pub fn panel_slider_styled<S: 'static>(
     spec: PanelSliderSpec<'_>,
@@ -964,9 +893,6 @@ impl PanelSliderSpec<'_> {
 
 const SLIDER_HIT_HEIGHT: f32 = 20.0;
 
-/// Horizontal slider respecting [`PanelStyle`] corner rounding and font scaling, forwarding the
-/// Rune drag [`Phase`] (`Down`, `Move`, `Up`) so callers can distinguish live scrubbing from final
-/// commit.
 #[must_use]
 pub fn panel_slider_styled_with_phase<S: 'static>(
     spec: PanelSliderSpec<'_>,
@@ -1052,7 +978,6 @@ pub fn panel_button_text(label: &str) -> El {
     }
 }
 
-/// Panel action button supporting [`ActionTone`], optional leading glyph, and hover/press feedback.
 #[must_use]
 pub fn panel_action_button<S: 'static>(
     key: &str,
@@ -1073,7 +998,6 @@ pub fn panel_action_button<S: 'static>(
     )
 }
 
-/// Panel action button respecting [`PanelStyle`] corner rounding and font scaling.
 #[must_use]
 pub fn panel_action_button_styled<S: 'static>(
     key: &str,
@@ -1095,21 +1019,14 @@ pub fn panel_action_button_styled<S: 'static>(
         .on_press(on_press)
 }
 
-/// Content of a tonal panel action, independent of its input binding.
 #[derive(Clone, Copy, Debug)]
 pub struct PanelActionSpec<'a> {
-    /// Stable Rune element key.
     pub key: &'a str,
-    /// Button label.
     pub label: &'a str,
-    /// Optional leading icon.
     pub glyph: Option<PanelGlyph<'a>>,
-    /// Action color treatment.
     pub tone: ActionTone,
 }
 
-/// Builds a button without registering a press action. Hosts can attach the
-/// binding only when enabled so assistive technology never sees a no-op click.
 #[must_use]
 pub fn panel_action_button_frame(
     spec: PanelActionSpec<'_>,
@@ -1185,25 +1102,16 @@ pub fn panel_action_button_frame(
     btn
 }
 
-/// Configuration for [`menu_row`].
 #[derive(Clone, Copy, Debug)]
 pub struct MenuRowSpec<'a> {
-    /// Stable Rune element key.
     pub key: &'a str,
-    /// Primary menu row label.
     pub label: &'a str,
-    /// Optional trailing shortcut hint, count, or status badge.
     pub trailing: Option<&'a str>,
-    /// Optional leading glyph or Lucide icon.
     pub glyph: Option<PanelGlyph<'a>>,
-    /// Whether this row is currently active/selected.
     pub selected: bool,
-    /// Whether this row is disabled and non-interactive.
     pub disabled: bool,
 }
 
-/// Interactive panel/popup menu row with optional leading glyph, primary label, trailing hint,
-/// selected highlight, and hover feedback.
 #[must_use]
 pub fn menu_row<S: 'static>(
     spec: MenuRowSpec<'_>,
@@ -1213,7 +1121,6 @@ pub fn menu_row<S: 'static>(
     menu_row_styled(spec, look, PanelStyle::from_look(look), on_press)
 }
 
-/// Interactive panel/popup menu row respecting [`PanelStyle`] corner rounding and font scaling.
 #[must_use]
 pub fn menu_row_styled<S: 'static>(
     spec: MenuRowSpec<'_>,

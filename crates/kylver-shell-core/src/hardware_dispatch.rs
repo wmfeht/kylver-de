@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shell-side native hardware keybind command dispatcher.
-//!
-//! Translates compositor-relayed `kylver_shell_manager_v1.shell_command` events (from hardware
-//! volume, microphone mute, MPRIS2 media transport, display/keyboard backlight, notification, and
-//! session power keys) directly into in-process [`ServiceHub`] mutations and [`ShellAction`]s
-//! without spawning external shell scripts or helper binaries.
-
 mod notifications;
 
 use kylver_services::{
@@ -19,16 +12,13 @@ use self::notifications::dispatch_notifications;
 
 use crate::surface::{ShellAction, ShellDispatcher};
 
-/// Default maximum audio sink volume ceiling (`100%`) when over-amplification is disabled.
 pub const DEFAULT_MAX_VOLUME: f64 = 1.0;
 
-/// Maximum audio sink volume ceiling (`150%`) when over-amplification is explicitly enabled.
 pub const OVER_AMPLIFIED_MAX_VOLUME: f64 = 1.5;
 
 const MAX_STEP_PERCENT: f64 = 100.0;
 const MAX_STEP_PERCENT_I32: i32 = 100;
 
-/// Returns `true` when `target` is handled natively by [`dispatch_hardware_command`].
 #[must_use]
 pub fn is_hardware_command_target(target: &str) -> bool {
     matches!(
@@ -37,8 +27,6 @@ pub fn is_hardware_command_target(target: &str) -> bool {
     )
 }
 
-/// Resolves the active maximum output volume ceiling (`1.0` default, or `1.5` when
-/// over-amplification is enabled in `shell.toml` extension settings).
 #[must_use]
 pub fn resolve_max_volume(hub: &ServiceHub) -> f64 {
     let snap = hub.snapshot();
@@ -53,19 +41,6 @@ pub fn resolve_max_volume(hub: &ServiceHub) -> f64 {
     DEFAULT_MAX_VOLUME
 }
 
-/// Dispatches a native shell hardware command for `target`, `action`, and `args` against `hub` and
-/// `dispatcher`, deriving the output volume ceiling from [`resolve_max_volume`].
-///
-/// Supported targets:
-/// - `"audio"`: `"volume-step"`, `"toggle-mute"`, `"toggle-mic-mute"`
-/// - `"media"`: `"play-pause"`, `"play"`, `"pause"`, `"stop"`, `"next"`, `"previous"` (alias `"prev"`)
-/// - `"brightness"`: `"display-step"`, `"kbd-step"`
-/// - `"notifications"`: `"toggle-dnd"`, `"dismiss-latest"`, `"dismiss-all"`, `"notify"`, `"stash-resume-failed"`, `"stash-resume-cleared"`
-/// - `"session"`: `"lock"`, `"logout"`, `"suspend"`, `"reboot"`, `"shutdown"` (alias `"poweroff"`)
-///
-/// # Errors
-/// Returns a human-readable error message when `target` or `action` is unsupported, arguments are
-/// invalid, or the underlying hardware/service target is unavailable.
 pub fn dispatch_hardware_command(
     hub: &ServiceHub,
     dispatcher: &ShellDispatcher,
@@ -83,13 +58,6 @@ pub fn dispatch_hardware_command(
     )
 }
 
-/// Dispatches a native shell hardware command with an explicit maximum output volume ceiling
-/// (`max_volume`, clamped to `(0.0, 1.5]`; non-finite or non-positive values fall back to
-/// [`DEFAULT_MAX_VOLUME`]).
-///
-/// # Errors
-/// Returns a human-readable error message when `target` or `action` is unsupported, arguments are
-/// invalid, or the underlying hardware/service target is unavailable.
 pub fn dispatch_hardware_command_with_volume_cap(
     hub: &ServiceHub,
     dispatcher: &ShellDispatcher,

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pointer motion (relative and absolute), focus-follows-mouse hover policy, pointer focus
-//! synchronization, and DnD cancellation on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{Action, WindowId};
@@ -63,8 +60,6 @@ fn point_in_confined_region(
 }
 
 impl KylverState {
-    /// Returns the active workspace layout's declared [`FocusPolicy`] (`Hover` for tiling layouts,
-    /// `Click` for floating layouts).
     #[must_use]
     pub fn active_focus_policy(&self) -> FocusPolicy {
         self.layout_registry
@@ -268,10 +263,6 @@ impl KylverState {
         }
     }
 
-    /// Processes a relative pointer device motion event (`libinput` / hardware mouse) with full
-    /// `zwp_relative_pointer_v1` and `zwp_pointer_constraints_v1` (locked / confined) support.
-    ///
-    /// Returns `true` if the visible cursor position moved on screen.
     pub fn apply_relative_pointer_motion(
         &mut self,
         delta: Point<f64, Logical>,
@@ -316,7 +307,6 @@ impl KylverState {
         true
     }
 
-    /// Applies a clamped pointer position to either an active grab or Wayland client pointer focus.
     pub fn apply_pointer_motion(&mut self, pos: Point<f64, Logical>, time_msec: u32) {
         self.notify_user_activity(Instant::now());
         self.auto_centered_pointer = None;
@@ -352,8 +342,6 @@ impl KylverState {
         });
     }
 
-    /// Returns whether the Wayland seat pointer currently holds an active grab (e.g. a Chromium
-    /// `xdg_popup` context menu grab).
     #[must_use]
     pub fn has_popup_grab(&self) -> bool {
         self.pointer.is_grabbed()
@@ -389,12 +377,6 @@ impl KylverState {
         }
     }
 
-    /// Synchronizes pointer focus at the current cursor position if (and only if) the surface
-    /// under the pointer or its surface-local coordinates changed since the last pointer update.
-    ///
-    /// No-ops while a pointer grab (`xdg_popup` / DnD), compositor interactive move/resize grab,
-    /// or active pointer lock/confinement is held, and never triggers focus-follows-mouse hover
-    /// stealing.
     pub fn sync_pointer_focus_if_changed(&mut self, time_msec: u32) {
         if self.pointer_focus_sync_blocked() {
             return;
@@ -427,11 +409,6 @@ impl KylverState {
         }
     }
 
-    /// Refreshes pointer focus (or active `DnDGrab` target surface) at the current pointer
-    /// coordinates without moving the cursor (used after DnD drops and cross-workspace drags).
-    ///
-    /// No-ops while an active pointer lock or confinement is held so unrelated panel/output
-    /// refreshes never emit `wl_pointer.motion` or steal focus from the constrained surface.
     pub fn refresh_pointer_focus(&mut self, time_msec: u32) {
         if self.has_active_pointer_constraint() {
             return;
@@ -460,8 +437,6 @@ impl KylverState {
         }
     }
 
-    /// Cancels an active client-initiated drag-and-drop session (e.g. when pressing `Escape`),
-    /// sending `wl_data_source::cancelled` and restoring pointer focus cleanly.
     pub fn cancel_dnd(&mut self, serial: Serial, time_msec: u32) {
         if !self.dnd_active {
             return;

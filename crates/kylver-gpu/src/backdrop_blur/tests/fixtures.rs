@@ -61,7 +61,6 @@ pub(super) fn scene_texture(
     (texture, view)
 }
 
-/// Generates a crisp high-contrast vertical stripe / checkerboard RGBA8 pattern (`0` and `255`).
 pub(super) fn make_vertical_stripe_rgba(width: u32, height: u32, stripe_width: u32) -> Vec<u8> {
     let mut rgba = vec![0_u8; (width * height * 4) as usize];
     for y in 0..height {

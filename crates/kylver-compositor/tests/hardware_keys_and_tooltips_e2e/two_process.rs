@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Live shell process, isolated XDG environment and panel transitions.
 use super::{
     EVDEV_KEY_6, EVDEV_KEY_B, EVDEV_KEY_ESC, EVDEV_KEY_LEFTMETA, EVDEV_KEY_LEFTSHIFT, EVDEV_KEY_P,
     EVDEV_KEY_SLASH,

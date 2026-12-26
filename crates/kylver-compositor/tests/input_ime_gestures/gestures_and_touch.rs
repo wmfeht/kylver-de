@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Compositor gesture arbitration and surface-local touch delivery.
 use kylver_compositor::state::ClientState;
 use kylver_core::{Action, Rect, WindowId};
 use smithay::{

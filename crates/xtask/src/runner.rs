@@ -1,27 +1,19 @@
 // SPDX-License-Identifier: MIT
 
-//! Injectable external command runners (`systemctl --user` and `cargo build`) for hermetic
-//! testing without touching a live systemd session or recompiling binaries during tests.
-
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-/// Outcome returned by a [`SystemctlRunner`] invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutcome {
-    /// Whether the command exited with status 0.
     pub success: bool,
-    /// Captured standard output (trimmed or raw).
     pub stdout: String,
-    /// Captured standard error.
     pub stderr: String,
 }
 
 impl CommandOutcome {
-    /// Creates a successful empty [`CommandOutcome`].
     #[must_use]
     pub fn ok() -> Self {
         Self {
@@ -31,7 +23,6 @@ impl CommandOutcome {
         }
     }
 
-    /// Creates a failed [`CommandOutcome`] with an explanatory stderr message.
     #[must_use]
     pub fn failed(stderr: impl Into<String>) -> Self {
         Self {
@@ -42,13 +33,10 @@ impl CommandOutcome {
     }
 }
 
-/// Abstraction for executing `systemctl --user <args...>`, injectable in tests.
 pub trait SystemctlRunner {
-    /// Invokes `systemctl --user <args...>`.
     fn run_user(&mut self, args: &[&str]) -> Result<CommandOutcome>;
 }
 
-/// Production [`SystemctlRunner`] that spawns the `systemctl` executable found on `PATH`.
 #[derive(Debug, Default)]
 pub struct ProcessSystemctlRunner;
 
@@ -75,13 +63,10 @@ impl SystemctlRunner for ProcessSystemctlRunner {
     }
 }
 
-/// Abstraction for building the workspace release binaries, injectable in tests.
 pub trait BuildRunner {
-    /// Builds the specified binary packages in release mode inside `repo_root`.
     fn build_release(&mut self, repo_root: &Path, packages: &[&str]) -> Result<()>;
 }
 
-/// Production [`BuildRunner`] that executes `cargo build --release`.
 #[derive(Debug, Default)]
 pub struct CargoBuildRunner;
 

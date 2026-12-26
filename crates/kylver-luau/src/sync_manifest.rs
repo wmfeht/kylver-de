@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Manifest schema (`manifest.toml`) and static security validation for sandboxed `.luau`
-//! external theme & settings sync plugins (`kind = "sync"`).
-
 use std::{
     collections::HashSet,
     fmt,
@@ -24,13 +21,8 @@ pub(crate) use dbus::DbusCall;
 pub use dbus::is_forbidden_dbus_destination;
 pub use paths::{is_forbidden_sync_path, normalize_sync_logical_path};
 
-/// Maximum number of CLI arguments allowed in a command rule prefix or reload command.
 pub const MAX_COMMAND_ARGS: usize = 32;
 
-/// Interactive shells, scripting interpreters, command trampolines, privilege escalators, and
-/// session/bus wrappers unconditionally forbidden in `permissions.commands` and
-/// `ReloadAction::Command` (also matched against versioned suffixes such as `python3.12`,
-/// `bash5`, `zsh5`, `ksh93`, `ruby3.3`, `perl5`).
 const FORBIDDEN_COMMAND_STEMS: &[&str] = &[
     // Shells
     "sh",
@@ -103,27 +95,19 @@ const FORBIDDEN_COMMAND_STEMS: &[&str] = &[
     "exec",
 ];
 
-/// Logical category grouping a sync plugin in `kylver-settings` and `kylverctl sync list`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SyncCategory {
-    /// Desktop UI toolkits and standards (GTK, Qt, Xresources).
     Toolkit,
-    /// Terminal emulators (Ghostty, Kitty, Alacritty, Foot, WezTerm).
     Terminal,
-    /// Text editors and IDEs (Neovim, Zed, VS Code, Helix).
     Editor,
-    /// Command-line and TUI applications (btop, tmux, starship).
     Cli,
-    /// Web browsers.
     Browser,
-    /// General desktop applications and utilities.
     #[default]
     Desktop,
 }
 
 impl SyncCategory {
-    /// Returns the canonical kebab-case identifier used in `manifest.toml` and wire DTOs.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -143,21 +127,16 @@ impl fmt::Display for SyncCategory {
     }
 }
 
-/// Default activation policy for a sync target when the user has not pinned a mode in `sync.toml`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SyncDefaultMode {
-    /// Activate automatically only when host-side `detect` rules match.
     #[default]
     Auto,
-    /// Disabled by default until explicitly enabled by the user.
     OptIn,
-    /// Active unconditionally unless explicitly disabled by the user.
     Always,
 }
 
 impl SyncDefaultMode {
-    /// Returns the canonical kebab-case identifier used in `manifest.toml`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -174,22 +153,17 @@ impl fmt::Display for SyncDefaultMode {
     }
 }
 
-/// Allowlisted POSIX reload signals a sync plugin may request for matching same-UID processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SyncSignalKind {
-    /// `SIGUSR1` (e.g. Kitty config reload).
     #[serde(rename = "USR1")]
     Usr1,
-    /// `SIGUSR2` (e.g. Ghostty / btop config reload).
     #[serde(rename = "USR2")]
     Usr2,
-    /// `SIGHUP` (traditional daemon/terminal reload).
     #[serde(rename = "HUP")]
     Hup,
 }
 
 impl SyncSignalKind {
-    /// Returns the canonical uppercase signal name (`"USR1"`, `"USR2"`, `"HUP"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -199,7 +173,6 @@ impl SyncSignalKind {
         }
     }
 
-    /// Parses a signal name (`"USR1"`, `"USR2"`, or `"HUP"`).
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim() {
@@ -217,73 +190,50 @@ impl fmt::Display for SyncSignalKind {
     }
 }
 
-/// Static allowlist entry permitting a reload signal to be sent to processes matching `process`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SyncSignalRule {
-    /// Exact `/proc/<pid>/comm` process name (no path separators or NUL bytes).
     pub process: String,
-    /// Allowlisted POSIX reload signal.
     pub signal: SyncSignalKind,
 }
 
-/// Structured command allowlist rule matching a program name and optional leading argv prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SyncCommandRule {
-    /// Bare executable name (never a shell interpreter, wrapper, or path).
     pub program: String,
-    /// Required leading argument prefix (`args.starts_with(&args_prefix)`).
     #[serde(default)]
     pub args_prefix: Vec<String>,
 }
 
 impl SyncCommandRule {
-    /// Returns `true` if `(program, args)` satisfies this rule's executable and prefix constraints.
     #[must_use]
     pub fn matches(&self, program: &str, args: &[String]) -> bool {
         self.program == program && args.starts_with(&self.args_prefix)
     }
 }
 
-/// Static allowlist entry permitting an exact session D-Bus reload method invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SyncDbusRule {
-    /// Well-known D-Bus destination bus name (never a unique `:` name or forbidden system bus).
     pub destination: String,
-    /// D-Bus object path (e.g. `"/org/example/App"`).
     pub path: String,
-    /// D-Bus interface name (e.g. `"org.example.App"`).
     pub interface: String,
-    /// D-Bus method member name (e.g. `"Reload"`).
     pub method: String,
 }
 
-/// Declarative host-side detection rules (`[detect]`) indicating whether a target app is present.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncDetectSpec {
-    /// Executable names probed on `$PATH`.
     pub binaries: Vec<String>,
-    /// Anchored user-scoped config/data paths checked for existence.
     pub paths: Vec<String>,
-    /// Flatpak application IDs checked in user/system Flatpak installations.
     pub flatpaks: Vec<String>,
 }
 
-/// Static security & capability allowlists (`[permissions]`) enforced before any host side effect.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncPermissions {
-    /// Exhaustive list of anchored user-scoped file paths this plugin may mutate or remove.
     pub writes: Vec<String>,
-    /// Optional read-only user-scoped files preloaded into `ctx.files`.
     pub reads: Vec<String>,
-    /// Optional allowlisted GSettings schema IDs (e.g. `"org.gnome.desktop.interface"`).
     pub gsettings_schemas: Vec<String>,
-    /// Optional allowlisted same-UID process reload signals.
     pub signals: Vec<SyncSignalRule>,
-    /// Optional allowlisted non-shell reload command rules.
     pub commands: Vec<SyncCommandRule>,
-    /// Optional allowlisted session D-Bus reload method rules.
     pub dbus: Vec<SyncDbusRule>,
 }
 
@@ -295,53 +245,34 @@ fn default_sync_entry() -> String {
     "sync.luau".to_owned()
 }
 
-/// Parsed `manifest.toml` describing a sandboxed `.luau` external sync plugin (`kind = "sync"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncManifest {
-    /// Reverse-DNS unique target identifier (e.g. `"kylver.kitty"`).
     pub id: String,
-    /// Human-readable display name shown in Settings and CLI output.
     pub name: String,
-    /// Semantic version string.
     #[serde(default = "default_sync_version")]
     pub version: String,
-    /// Must be [`PluginKind::Sync`] (`"sync"`).
     pub kind: PluginKind,
-    /// Relative path to the entry `.luau` reducer inside the plugin directory (default `"sync.luau"`).
     #[serde(default = "default_sync_entry")]
     pub entry: String,
-    /// Logical app category for Settings grouping.
     #[serde(default)]
     pub category: SyncCategory,
-    /// Short human-readable summary of what this sync target updates.
     #[serde(default)]
     pub description: String,
-    /// Default activation policy when the user has not pinned a mode in `sync.toml`.
     #[serde(default)]
     pub default_mode: SyncDefaultMode,
-    /// Relative paths to static template assets inside the plugin directory.
     #[serde(default)]
     pub templates: Vec<String>,
-    /// Host-side detection rules (`[detect]`).
     #[serde(default)]
     pub detect: SyncDetectSpec,
-    /// Static filesystem, GSettings, signal, command, and D-Bus allowlists (`[permissions]`).
     #[serde(default)]
     pub permissions: SyncPermissions,
-    /// RuneShell-compatible default setting values (`[defaults]`).
     #[serde(default)]
     pub defaults: serde_json::Map<String, serde_json::Value>,
-    /// RuneShell-compatible declarative settings schema (`[[settings_schema]]`).
     #[serde(default)]
     pub settings_schema: Vec<SettingFieldSchema>,
 }
 
 impl SyncManifest {
-    /// Parses and validates a [`SyncManifest`] from TOML text.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::ManifestParse`], [`LuauError::InvalidManifest`], or
-    /// [`LuauError::ManifestValidation`].
     pub fn from_toml_str(source: &str, path: &Path) -> Result<Self, LuauError> {
         let manifest: Self = toml::from_str(source).map_err(|source| LuauError::ManifestParse {
             path: path.to_path_buf(),
@@ -351,11 +282,6 @@ impl SyncManifest {
         Ok(manifest)
     }
 
-    /// Reads, parses, and validates a sync plugin `manifest.toml` from disk.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::Io`], [`LuauError::ManifestParse`], [`LuauError::InvalidManifest`], or
-    /// [`LuauError::ManifestValidation`].
     pub fn from_file(path: &Path) -> Result<Self, LuauError> {
         let raw = std::fs::read_to_string(path).map_err(|source| LuauError::Io {
             path: path.to_path_buf(),
@@ -364,11 +290,6 @@ impl SyncManifest {
         Self::from_toml_str(&raw, path)
     }
 
-    /// Validates all static metadata, path-boundary, denylist, capability, detection, and
-    /// settings-schema invariants on this manifest.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::InvalidManifest`] or [`LuauError::ManifestValidation`] on violation.
     pub fn validate(&self) -> Result<(), LuauError> {
         self.validate_id()?;
         self.validate_metadata()?;
@@ -506,14 +427,11 @@ impl SyncManifest {
         Ok(())
     }
 
-    /// Resolves the full path to the plugin's entry `.luau` reducer inside `plugin_dir`.
     #[must_use]
     pub fn entry_path(&self, plugin_dir: &Path) -> PathBuf {
         plugin_dir.join(&self.entry)
     }
 
-    /// Merges user setting `overrides` over `self.defaults` and validates/clamps against
-    /// `self.settings_schema`.
     #[must_use]
     pub fn resolve_settings(
         &self,
@@ -523,11 +441,6 @@ impl SyncManifest {
     }
 }
 
-/// Returns `true` if `program` is a disallowed shell interpreter, scripting engine, command
-/// trampoline, debugger, sandbox escape, or privilege wrapper.
-///
-/// Checks both exact ASCII-case-insensitive basename and versioned suffixes (e.g. `python3`,
-/// `python3.12`, `bash5`, `zsh5`, `ksh93`, `ruby3.3`, `perl5`).
 #[must_use]
 pub fn is_forbidden_shell_program(program: &str) -> bool {
     let trimmed = program.trim();
@@ -551,8 +464,6 @@ pub fn is_forbidden_shell_program(program: &str) -> bool {
     false
 }
 
-/// Strips a trailing numeric version suffix such as `3`, `3.12`, `5`, `93`, or `8.6` when the
-/// suffix begins with an ASCII digit and consists solely of ASCII digits and `.`.
 fn strip_version_suffix(name: &str) -> Option<&str> {
     let stem = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
     if stem.is_empty() || stem.len() == name.len() {

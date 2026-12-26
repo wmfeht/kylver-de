@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Merge physical and virtual modifier flags and reconcile the seat's XKB state.
-
 use std::sync::PoisonError;
 
 use kylver_protocol::ipc::KeyboardLockState;
@@ -13,12 +11,10 @@ use smithay::{
 use super::{ModifierMask, VirtualKeyboardId, VirtualKeyboardInstance, VirtualModifiers};
 use crate::{focus::FocusTarget, state::KylverState};
 
-/// A default state has no active flags. Ignore serialized masks, as for seat updates.
 pub(super) fn has_any_modifier_flag(mods: &ModifiersState) -> bool {
     modifier_flags_differ(mods, &ModifiersState::default())
 }
 
-/// Returns `true` if any boolean modifier flag differs between `a` and `b`.
 const fn modifier_flags_differ(a: &ModifiersState, b: &ModifiersState) -> bool {
     a.ctrl != b.ctrl
         || a.alt != b.alt
@@ -30,18 +26,11 @@ const fn modifier_flags_differ(a: &ModifiersState, b: &ModifiersState) -> bool {
         || a.iso_level5_shift != b.iso_level5_shift
 }
 
-/// Reconciles `state.keyboard`'s live modifier mask and layout group with the union of physical
-/// modifiers and all currently live virtual keyboards, broadcasting `wl_keyboard::modifiers`
-/// once to the focused surface when delivery is permitted and the serialized state changed.
 pub(super) fn apply_effective_modifiers(state: &mut KylverState, allow_focus_delivery: bool) {
     let physical_layout = state.xkb_runtime.active_layout_index();
     reconcile_modifiers_for_physical_layout(state, physical_layout, allow_focus_delivery);
 }
 
-/// Same as [`apply_effective_modifiers`], accepting an explicit `physical_layout` index for
-/// callers (such as [`crate::xkb_state::XkbRuntimeState::cycle_layout`] and
-/// [`crate::xkb_state::XkbRuntimeState::set_layout_index`]) that temporarily move
-/// `state.xkb_runtime` out of `state` while restoring the physical keymap.
 pub(crate) fn reconcile_modifiers_for_physical_layout(
     state: &mut KylverState,
     physical_layout: u32,

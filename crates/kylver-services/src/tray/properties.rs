@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Read registered SNI properties, including legacy pixmap variants.
 use super::*;
 use zbus::names::InterfaceName;
 

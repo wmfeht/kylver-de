@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Exercise the actual Luau hit targets on crowded bars, including the clock's neighbours.
-
 use kylver_services::BarLayoutConfig;
 
 use super::{BarEdge, BarMode, FixtureProfile, HeadlessHarness, offline_config};

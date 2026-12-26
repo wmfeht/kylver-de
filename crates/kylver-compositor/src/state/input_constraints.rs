@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pointer clamping, `zwp_pointer_constraints_v1` lock/confinement management, surface bounds
-//! lookup, and interactive resize content anchoring on [`KylverState`].
-
 use kylver_core::{Rect, Size, WindowId};
 use smithay::{
     input::pointer::{MotionEvent, PointerHandle},
@@ -37,8 +34,6 @@ fn pointer_focus_matches_surface(
 }
 
 impl KylverState {
-    /// Clamps a global logical pointer position onto the union of non-mirrored enabled outputs,
-    /// sliding smoothly along monitor edges rather than teleporting across gaps.
     #[must_use]
     pub fn clamp_pointer(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
         if self.outputs.independent_output_count() > 0 {
@@ -52,7 +47,6 @@ impl KylverState {
         (pos.x.clamp(0.0, max_x), pos.y.clamp(0.0, max_y)).into()
     }
 
-    /// Returns `true` while the focused surface holds an active `zwp_locked_pointer_v1` lock.
     #[must_use]
     pub fn is_pointer_locked(&self) -> bool {
         let Some(focus) = self.pointer.current_focus() else {
@@ -69,7 +63,6 @@ impl KylverState {
         })
     }
 
-    /// Returns `true` while the focused surface holds an active pointer lock or confinement.
     #[must_use]
     pub fn has_active_pointer_constraint(&self) -> bool {
         let Some(focus) = self.pointer.current_focus() else {
@@ -83,8 +76,6 @@ impl KylverState {
         })
     }
 
-    /// Deactivates any active pointer lock/confinement on the current pointer focus (e.g. when
-    /// opening the Start Menu or switching workspaces/windows).
     pub fn deactivate_pointer_constraint(&mut self) {
         let Some(focus) = self.pointer.current_focus() else {
             return;
@@ -101,8 +92,6 @@ impl KylverState {
         });
     }
 
-    /// Returns the active or post-grab pending [`ContentResizeAnchor`] for `win_id` so stale
-    /// buffers stay pinned to the fixed bottom/right edge(s) during top/left interactive resizes.
     #[must_use]
     pub fn content_resize_anchor(&self, win_id: WindowId) -> ContentResizeAnchor {
         if let Some(kylver_core::ActiveGrab::Resize { window, edges, .. }) = self.core.active_grab()
@@ -115,8 +104,6 @@ impl KylverState {
             .map_or(ContentResizeAnchor::default(), |entry| entry.anchor)
     }
 
-    /// Computes the logical `(dx, dy)` stale-content anchor shift for `win_id` inside
-    /// `content_rect` during top/left edge resizes.
     #[must_use]
     pub fn resize_anchor_offset_for_window(
         &self,
@@ -251,9 +238,6 @@ impl KylverState {
         });
     }
 
-    /// Returns `true` when seat and shell state allow activating a `zwp_pointer_constraints_v1`
-    /// lock or confinement (never while locked, in overview, under an exclusive shell overlay, or
-    /// during pointer/compositor grabs).
     #[must_use]
     pub(super) fn can_activate_pointer_constraint(&self) -> bool {
         !self.core.is_locked()

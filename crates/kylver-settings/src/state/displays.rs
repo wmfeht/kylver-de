@@ -155,9 +155,6 @@ fn revert_sort_rank(output: &OutputSummary) -> u8 {
 }
 
 impl SettingsState {
-    /// Refreshes [`Self::displays`] from [`Self::host`], preserving staged draft edits if the user
-    /// has unapplied changes in [`Self::display_draft_outputs`] and synchronizing compositor HDR
-    /// revert state.
     pub fn refresh_displays(&mut self) {
         let prev_live = self.displays.outputs.clone();
         let had_unsaved_draft = self.display_draft_has_changes();
@@ -325,8 +322,6 @@ impl SettingsState {
         }
     }
 
-    /// Synchronizes [`Self::display_revert_pending`] against compositor-authoritative
-    /// `hdr_revert_remaining_secs` telemetry after refreshing [`Self::displays`].
     pub(crate) fn sync_compositor_hdr_revert_state(&mut self, prev_live: &[OutputSummary]) -> bool {
         let (active_hdr, max_hdr_secs) = pending_hdr_outputs(&self.displays.outputs);
         let Some(pending) = self.display_revert_pending.as_mut() else {
@@ -407,7 +402,6 @@ impl SettingsState {
             || self.displays.outputs.iter().any(|o| o.name == connector)
     }
 
-    /// Selects display `connector` for editing on the Displays & Color page.
     pub fn select_display(&mut self, connector: &str) {
         if self.has_display_output(connector) {
             if self.selected_display_connector.as_deref() != Some(connector) {
@@ -425,22 +419,18 @@ impl SettingsState {
         }
     }
 
-    /// Returns the currently selected display from [`Self::display_draft_outputs`].
     #[must_use]
     pub fn selected_display_draft(&self) -> Option<&OutputSummary> {
         let target = self.selected_display_connector.as_deref()?;
         self.display_draft_outputs.iter().find(|o| o.name == target)
     }
 
-    /// Returns the currently selected display from the live [`Self::displays`] snapshot.
     #[must_use]
     pub fn selected_display_live(&self) -> Option<&OutputSummary> {
         let target = self.selected_display_connector.as_deref()?;
         self.displays.outputs.iter().find(|o| o.name == target)
     }
 
-    /// Returns `true` when staged editable fields of [`Self::display_draft_outputs`] differ from
-    /// live [`Self::displays`]` outputs` (ignoring read-only VRR/HDR telemetry).
     #[must_use]
     pub fn display_draft_has_changes(&self) -> bool {
         if self.display_draft_outputs.len() != self.displays.outputs.len() {
@@ -452,13 +442,10 @@ impl SettingsState {
             .any(|(draft, live)| draft.name != live.name || editable_differs(draft, live))
     }
 
-    /// Discards unapplied display draft edits, resetting [`Self::display_draft_outputs`] back to
-    /// the live outputs snapshot.
     pub fn reset_display_draft(&mut self) {
         self.display_draft_outputs = self.displays.outputs.clone();
     }
 
-    /// Mutates the staged [`OutputSummary`] draft for `connector` in place.
     pub fn update_display_draft(
         &mut self,
         connector: &str,
@@ -494,11 +481,6 @@ impl SettingsState {
         }
     }
 
-    /// Applies [`Self::display_draft_outputs`] via [`Self::host`] and arms a 15-second
-    /// [`DisplayRevertPending`] safety countdown so unconfirmed display changes auto-revert.
-    ///
-    /// Preserves the true confirmed SDR baseline when a prior countdown mirrored compositor-owned
-    /// HDR confirmations without local non-HDR edits.
     pub fn apply_display_draft(&mut self) {
         let previous_outputs = self.resolve_apply_baseline();
         let pre_apply_live = self.displays.outputs.clone();
@@ -626,7 +608,6 @@ impl SettingsState {
         ));
     }
 
-    /// Confirms the applied display layout and any pending compositor HDR confirmations.
     pub fn keep_display_changes(&mut self) {
         let Some(pending) = self.display_revert_pending.take() else {
             return;
@@ -647,9 +628,6 @@ impl SettingsState {
         self.refresh_displays();
     }
 
-    /// Reverts the active display layout back to the confirmed baseline using Phase 2 only for
-    /// purely compositor-owned HDR countdowns and strict 3-phase ordering when local non-HDR
-    /// changes remain.
     pub fn revert_display_changes(&mut self) {
         let Some(pending) = self.display_revert_pending.take() else {
             return;
@@ -709,11 +687,6 @@ impl SettingsState {
         let _ = self.sync_compositor_hdr_revert_state(&prev_live);
     }
 
-    /// Advances any active [`Self::display_revert_pending`] countdown using `now`, automatically
-    /// reverting local non-HDR edits (or polling compositor state on pure HDR countdowns) when
-    /// remaining seconds reach `0`.
-    ///
-    /// Returns `true` when countdown state changed and the UI should redraw.
     pub fn tick_display_revert_countdown(&mut self, now: Instant) -> bool {
         let Some(pending) = self.display_revert_pending.as_mut() else {
             return false;
@@ -752,7 +725,6 @@ impl SettingsState {
         }
     }
 
-    /// Sets internal panel sysfs backlight brightness (`1..=100%`) optimistically.
     pub fn set_display_backlight(&mut self, percent: u32) {
         let clamped = percent.clamp(1, 100);
         let prev_percent = self.displays.backlight.percent;
@@ -787,7 +759,6 @@ impl SettingsState {
         }
     }
 
-    /// Sets external monitor DDC/CI brightness (`0..=100%`) for `connector` optimistically.
     pub fn set_display_ddc_brightness(&mut self, connector: &str, percent: u32) {
         let clamped = percent.min(100);
         let key = BrightnessHoldKey::Ddc(connector.to_owned());
@@ -823,7 +794,6 @@ impl SettingsState {
         }
     }
 
-    /// Applies and persists updated [`NightLightSettings`] via [`Self::host`].
     pub fn set_night_light(&mut self, settings: NightLightSettings) {
         let result = self.host.set_night_light(&settings).inspect_err(|err| {
             tracing::warn!(error = %err, "kylver-settings Night Light update failed");

@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Isolated private-bus end-to-end integration tests for `kylver-portal`.
-//!
-//! Spawns an ephemeral `dbus-daemon` bound to a temporary Unix domain socket inside a `0o700`
-//! temp directory with zero host D-Bus, PipeWire, Wayland, or home-directory side effects.
-//! Every spawned child process (`dbus-daemon`, `kylver-portal`) and temporary directory is torn
-//! down deterministically via RAII `Drop` guards even on test panic.
-
 use std::{
     collections::HashMap,
     fs,
@@ -351,9 +344,7 @@ mod screenshots;
 #[path = "portal_dbus_e2e/shortcuts.rs"]
 mod shortcuts;
 
-// ---------------------------------------------------------------------------
 // Authentic org.kylver.Shell.PortalPicker D-Bus service for private-bus E2E
-// ---------------------------------------------------------------------------
 
 struct IncomingPickerCall {
     request_id: String,
@@ -467,9 +458,7 @@ impl TestPortalPickerInterface {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Deterministic mock media provider
-// ---------------------------------------------------------------------------
 
 type TargetCloseHook = Arc<dyn Fn() + Send + Sync>;
 
@@ -605,9 +594,7 @@ impl ScreenCastMediaBackend for MockMediaBackend {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Test 1: Unconditional offline CLI verification (no dbus-daemon required)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn kylver_portal_offline_binary_exits_cleanly_without_host_session() {
@@ -633,9 +620,7 @@ fn kylver_portal_offline_binary_exits_cleanly_without_host_session() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Test 2: Real kylver-portal binary on private D-Bus + mock org.kylver.Compositor
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn kylver_portal_binary_settings_sync_global_shortcuts_and_replace_on_private_bus() {
@@ -648,9 +633,7 @@ async fn kylver_portal_binary_settings_sync_global_shortcuts_and_replace_on_priv
     binary::run(&tmp, &bus).await;
 }
 
-// ---------------------------------------------------------------------------
 // Test 3: ScreenCast + PortalPicker + Restore Token Rotation + Request.Close()
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn screencast_picker_restore_token_rotation_and_request_close_on_private_bus() {
@@ -663,9 +646,7 @@ async fn screencast_picker_restore_token_rotation_and_request_close_on_private_b
     screencast::run(&tmp, &bus).await;
 }
 
-// ---------------------------------------------------------------------------
 // Test 4: Screenshot.{Screenshot, PickColor} & Request.Close() cancellation
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn screenshot_pick_color_and_request_close_on_private_bus() {
@@ -678,9 +659,7 @@ async fn screenshot_pick_color_and_request_close_on_private_bus() {
     screenshots::run(&tmp, &bus).await;
 }
 
-// ---------------------------------------------------------------------------
 // Test 5: GlobalShortcuts round-trip, signals & bridge cleanup on private bus
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn global_shortcuts_round_trip_and_signals_on_private_bus() {

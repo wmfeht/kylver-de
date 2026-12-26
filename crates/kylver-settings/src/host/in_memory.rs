@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Deterministic settings state and observation of recorded host calls.
-
 use kylver_luau::{KeybindOverrides, WorkspaceLayoutConfig};
 use kylver_protocol::ipc::{
     HdrCommand, MonitorCommand, OutputSummary, WindowRuleSummary, WindowSummary,
@@ -138,8 +136,6 @@ struct InMemoryInner {
     backup_reset_calls: Vec<ConfigFileKind>,
 }
 
-/// Deterministic in-memory [`super::KylverSettingsHost`] pre-populated with realistic fixtures for
-/// isolated headless UI tests (never touches disk, Wayland, D-Bus, or host `$HOME`).
 pub struct InMemorySettingsHost {
     inner: Mutex<InMemoryInner>,
 }
@@ -151,8 +147,6 @@ impl Default for InMemorySettingsHost {
 }
 
 impl InMemorySettingsHost {
-    /// Creates a pre-populated [`InMemorySettingsHost`] with all 7 bundled presets, a sample
-    /// custom theme, realistic bar widgets, pinned items, muted apps, and keybinds.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -186,13 +180,11 @@ impl InMemorySettingsHost {
         self.lock().test_notification_override = result;
     }
 
-    /// Returns how many times `open_wallpaper_picker` was called in tests.
     #[must_use]
     pub fn wallpaper_picker_opened(&self) -> u32 {
         self.lock().wallpaper_picker_opened
     }
 
-    /// Returns how many times `reload_launcher` was called in tests.
     #[must_use]
     pub fn launcher_reloads(&self) -> u32 {
         self.lock().launcher_mock.reloads
@@ -202,13 +194,11 @@ impl InMemorySettingsHost {
         self.lock().launcher_mock.reload_result = result;
     }
 
-    /// Returns how many times `reload_workflows` was called in tests.
     #[must_use]
     pub fn workflow_reloads(&self) -> u32 {
         self.lock().workflow_reloads
     }
 
-    /// Returns how many times `reload_decorations` was called in tests.
     #[must_use]
     pub fn decoration_reloads(&self) -> u32 {
         self.lock().decoration_reloads
@@ -218,7 +208,6 @@ impl InMemorySettingsHost {
         self.lock().layout_reloads
     }
 
-    /// Returns how many times `reload_all` was called in tests.
     #[must_use]
     pub fn reload_all_calls(&self) -> u32 {
         self.lock().reload_all_calls
@@ -243,7 +232,6 @@ impl InMemorySettingsHost {
         self.lock().fail_pin_write = message;
     }
 
-    /// Returns how many times `network_scan` was called in tests.
     #[must_use]
     pub fn network_scans(&self) -> u32 {
         self.lock().network_mock.scans
@@ -306,25 +294,21 @@ impl InMemorySettingsHost {
         }
     }
 
-    /// Returns how many times `audio_test_sound` was called in tests.
     #[must_use]
     pub fn audio_test_sounds(&self) -> u32 {
         self.lock().audio_test_sounds
     }
 
-    /// Returns how many times `clear_command_history` was called in tests.
     #[must_use]
     pub fn command_history_clears(&self) -> u32 {
         self.lock().command_history_clears
     }
 
-    /// Returns extension IDs passed to `reload_extension` in tests.
     #[must_use]
     pub fn reloaded_extensions(&self) -> Vec<String> {
         self.lock().extension_reloads.clone()
     }
 
-    /// Returns reset scopes passed to `reset_defaults` in tests.
     #[must_use]
     pub fn reset_defaults_calls(&self) -> Vec<Option<String>> {
         self.lock().reset_defaults_calls.clone()
@@ -335,19 +319,16 @@ impl InMemorySettingsHost {
         self.lock().reset_selected_calls.clone()
     }
 
-    /// Returns recorded [`EditorTarget`]s opened via `open_in_editor`.
     #[must_use]
     pub fn recorded_editor_opens(&self) -> Vec<EditorTarget> {
         self.lock().editor_opens.clone()
     }
 
-    /// Returns recorded `(target, force)` calls passed to `sync_run` in tests.
     #[must_use]
     pub fn sync_run_calls(&self) -> Vec<(Option<String>, bool)> {
         self.lock().sync_run_calls.clone()
     }
 
-    /// Returns recorded target IDs passed to `sync_revert` in tests.
     #[must_use]
     pub fn sync_revert_calls(&self) -> Vec<String> {
         self.lock().sync_revert_calls.clone()
@@ -358,42 +339,35 @@ impl InMemorySettingsHost {
         self.lock().sync_revert_modes.clone()
     }
 
-    /// Returns recorded target filters passed to `sync_preview` in tests.
     #[must_use]
     pub fn sync_preview_calls(&self) -> Vec<Option<String>> {
         self.lock().sync_preview_calls.clone()
     }
 
-    /// Returns how many times `sync_reload_plugins` was called in tests.
     #[must_use]
     pub fn sync_reload_calls(&self) -> u32 {
         self.lock().sync_reload_calls
     }
 
-    /// Returns how many times `hdr_reload` was called in tests.
     #[must_use]
     pub fn hdr_reload_calls(&self) -> u32 {
         self.lock().hdr_reload_calls
     }
 
-    /// Returns all [`MonitorCommand`]s dispatched through this host in order.
     #[must_use]
     pub fn recorded_monitor_commands(&self) -> Vec<MonitorCommand> {
         self.lock().monitor_commands.clone()
     }
 
-    /// Clears recorded [`MonitorCommand`] history.
     pub fn clear_recorded_monitor_commands(&self) {
         self.lock().monitor_commands.clear();
     }
 
-    /// Returns all [`HdrCommand`]s dispatched through this host in order.
     #[must_use]
     pub fn recorded_hdr_commands(&self) -> Vec<HdrCommand> {
         self.lock().hdr_commands.clone()
     }
 
-    /// Mutates the in-memory [`DisplaysSnapshot`] directly to simulate external compositor events.
     pub fn mutate_displays(&self, mutate: impl FnOnce(&mut DisplaysSnapshot)) {
         mutate(&mut self.lock().displays);
     }
@@ -405,12 +379,10 @@ impl InMemorySettingsHost {
         }
     }
 
-    /// Replaces open windows exposed via [`HdrSettingsSnapshot::open_windows`].
     pub fn set_hdr_open_windows(&self, windows: Vec<WindowSummary>) {
         self.lock().hdr.open_windows = windows;
     }
 
-    /// Replaces the in-memory wallpaper selection and syncs default token fields.
     pub fn set_wallpaper_config(&self, config: kylver_tokens::ThemeWallpaperSelection) {
         let mut g = self.lock();
         g.theme_snapshot.tokens.wallpaper = config.default_image().map(|(p, _)| p.to_owned());
@@ -419,7 +391,6 @@ impl InMemorySettingsHost {
         g.advance_theme_revision();
     }
 
-    /// Replaces an output entry in the in-memory displays fixture (or appends it if absent).
     pub fn upsert_display_output(&self, output: OutputSummary) {
         let mut g = self.lock();
         if let Some(existing) = g
@@ -434,7 +405,6 @@ impl InMemorySettingsHost {
         }
     }
 
-    /// Injects an error when `MonitorCommand::Set` targets `name`.
     pub fn set_monitor_set_error(&self, name: &str, message: Option<String>) {
         let mut g = self.lock();
         if let Some(msg) = message {
@@ -444,7 +414,6 @@ impl InMemorySettingsHost {
         }
     }
 
-    /// Injects an error when `confirm_monitor` targets `name`.
     pub fn set_confirm_monitor_error(&self, name: &str, message: Option<String>) {
         let mut g = self.lock();
         if let Some(msg) = message {
@@ -454,7 +423,6 @@ impl InMemorySettingsHost {
         }
     }
 
-    /// Injects an error when `revert_monitor` targets `name`.
     pub fn set_revert_monitor_error(&self, name: &str, message: Option<String>) {
         let mut g = self.lock();
         if let Some(msg) = message {
@@ -464,18 +432,14 @@ impl InMemorySettingsHost {
         }
     }
 
-    /// Injects an error for `set_ddc_brightness` calls.
     pub fn set_ddc_brightness_error(&self, message: Option<String>) {
         self.lock().fail_ddc_set = message;
     }
 
-    /// Queues an asynchronous brightness write error to be returned by the next
-    /// `take_brightness_errors()` call (`None` for backlight, `Some(connector)` for DDC/CI).
     pub fn push_async_brightness_error(&self, target: Option<String>, message: String) {
         self.lock().async_brightness_errors.push((target, message));
     }
 
-    /// Replaces the in-memory `rules/*.toml` fixture list for headless tests.
     pub fn set_window_rules(&self, rules: Vec<WindowRuleSummary>) {
         self.lock().window_rules = rules;
     }
@@ -484,8 +448,6 @@ impl InMemorySettingsHost {
         self.lock().installed_apps = apps;
     }
 
-    /// Overrides whether the host reports an active optimistic brightness hold for `target`
-    /// (`None` for backlight, `Some(connector)` for DDC/CI).
     pub fn set_brightness_held(&self, target: Option<String>, held: bool) {
         let mut g = self.lock();
         if held {

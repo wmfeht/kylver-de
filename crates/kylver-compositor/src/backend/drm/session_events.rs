@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Calloop event-source registration and handlers for DRM `udev` hotplug, `libseat` session
-//! pause/resume, DRM `VBlank` promotion, and wakeup/poll file descriptors.
-
 use std::{os::fd::AsFd, sync::Arc, time::Instant};
 
 use anyhow::Context;
@@ -54,7 +51,6 @@ use crate::{
     xwayland::XWaylandHost,
 };
 
-/// All borrowed and owned event sources wired into the DRM `calloop` event loop at startup.
 pub(super) struct DrmCalloopSources<'a> {
     pub(super) seat_name: &'a str,
     pub(super) session_notifier: LibSeatSessionNotifier,
@@ -68,9 +64,6 @@ pub(super) struct DrmCalloopSources<'a> {
     pub(super) state: &'a KylverState,
 }
 
-/// Registers every startup `calloop` event source (udev hotplug, `libseat` session lifecycle,
-/// DRM `VBlank`/error notifier, libinput, Wayland/XWayland/IPC/signal poll fds, and D-Bus/logind
-/// wakeup pings) and starts the D-Bus and `logind` bridges.
 pub(super) fn register_all_calloop_sources(
     handle: &LoopHandle<'static, DrmRuntime>,
     sources: DrmCalloopSources<'_>,
@@ -92,7 +85,6 @@ pub(super) fn register_all_calloop_sources(
     register_bridge_pings(handle, sources.state)
 }
 
-/// Borrowed and owned pollable sources wired into the DRM `calloop` event loop at startup.
 struct DrmPollSources<'a> {
     libinput_backend: LibinputInputBackend,
     listener: &'a ListeningSocket,
@@ -102,7 +94,6 @@ struct DrmPollSources<'a> {
     signal_watcher: Arc<ShutdownSignalWatcher>,
 }
 
-/// Registers the runtime `udev` hotplug backend on `handle`, logging a warning on failure.
 fn register_udev_source(handle: &LoopHandle<'static, DrmRuntime>, seat_name: &str) {
     let udev_backend = match UdevBackend::new(seat_name) {
         Ok(backend) => backend,
@@ -154,7 +145,6 @@ fn handle_udev_event(rt: &mut DrmRuntime, event: UdevEvent) {
     }
 }
 
-/// Registers the `libseat` session pause/resume notifier on `handle`.
 fn register_session_source(
     handle: &LoopHandle<'static, DrmRuntime>,
     session_notifier: LibSeatSessionNotifier,
@@ -355,9 +345,6 @@ fn reset_slot_for_resume(
     slot.kms_error_escalation.reset();
 }
 
-/// Returns `true` when resume output restoration should keep a slot powered off because either
-/// global DPMS was just turned off by lid-close policy (`preserve_dpms_off`) or clamshell policy
-/// suppresses an internal laptop panel.
 pub(super) fn should_keep_slot_off_on_resume(
     preserve_dpms_off: bool,
     keep_internal_clamshell_off: bool,
@@ -474,8 +461,6 @@ fn restore_session_outputs_on_activate(rt: &mut DrmRuntime, preserve_dpms_off: b
     flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
 }
 
-/// Resets surface/swapchain/color caches, re-arms output power and modeset state, and refreshes
-/// HDR validator, cursor, and gamma/Night Light state after resume connector reconciliation.
 pub(super) fn restore_outputs_on_resume(rt: &mut DrmRuntime, preserve_dpms_off: bool) {
     restore_session_outputs_on_activate(rt, preserve_dpms_off);
     if !preserve_dpms_off && rt.outputs.values().any(DrmOutputSlot::is_active) {
@@ -486,8 +471,6 @@ pub(super) fn restore_outputs_on_resume(rt: &mut DrmRuntime, preserve_dpms_off: 
     sync_drm_gamma_and_night_light(rt);
 }
 
-/// Re-probes DRM connectors, resets surface/swapchain/color caches, and re-arms output power and
-/// modeset state after VT reactivation or `PrepareForSleep(false)` resume.
 pub(super) fn reconcile_and_restore_outputs_on_resume(
     rt: &mut DrmRuntime,
     preserve_dpms_off: bool,
@@ -516,7 +499,6 @@ fn handle_session_activate(rt: &mut DrmRuntime) {
     let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
 }
 
-/// Registers the DRM device event notifier (`VBlank` + `Error`) on `handle`.
 fn register_drm_notifier_source(
     handle: &LoopHandle<'static, DrmRuntime>,
     drm_notifier: DrmDeviceNotifier,
@@ -679,8 +661,6 @@ fn deliver_vblank_presentation_feedback(state: &KylverState, result: VBlankPromo
     }
 }
 
-/// Syncs `locked_frame_submitted` and wakes `logind` immediately if sleep inhibition is waiting on
-/// a presented lock frame.
 pub(super) fn sync_locked_frame_and_notify_logind(rt: &mut DrmRuntime) {
     sync_drm_locked_frame_submitted(rt);
     if !rt.locked_frame_submitted {
@@ -777,8 +757,6 @@ fn insert_read_fd_source(
     Ok(())
 }
 
-/// Registers libinput, Wayland listener/display, XWayland, IPC, and POSIX shutdown signal sources
-/// on `handle`.
 fn register_poll_sources(
     handle: &LoopHandle<'static, DrmRuntime>,
     sources: DrmPollSources<'_>,
@@ -841,7 +819,6 @@ fn register_poll_sources(
     Ok(())
 }
 
-/// Registers D-Bus and `logind` wakeup pings on `handle` and starts both bridges.
 fn register_bridge_pings(
     handle: &LoopHandle<'static, DrmRuntime>,
     state: &KylverState,

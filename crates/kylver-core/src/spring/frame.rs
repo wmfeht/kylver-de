@@ -6,7 +6,6 @@ use super::{
 };
 use crate::{OutputId, WindowState};
 
-/// Inputs shared by the camera and windows during a single reconciliation.
 struct Frame<'a> {
     state: &'a CompositorState,
     motion: Motion,

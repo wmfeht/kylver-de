@@ -5,15 +5,10 @@ use std::path::PathBuf;
 use super::{ServiceHubInner, ServiceSlice};
 use crate::{SemanticTokens, ThemeSnapshot};
 
-/// Resolved active window decoration pack snapshot mirrored into `kylver-shell` surfaces.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellDecorationSnapshot {
-    /// Active window decoration pack ID (e.g. `"kylver.default"`, `"kylver.neon"`,
-    /// `"kylver.minimal"`).
     pub pack_id: String,
-    /// Pure-Rust focused window [`kylver_core::DecorationSpec`] evaluated from the active pack.
     pub spec: kylver_core::DecorationSpec,
-    /// Monotonic revision bumped whenever the active pack ID or loaded `.luau` rules change.
     pub revision: u64,
 }
 
@@ -70,8 +65,6 @@ pub(super) fn decoration_content_changed(
     prev.pack_id != next.pack_id || prev.spec != next.spec
 }
 
-/// Discovers `.luau` window decoration packs under `roots` and evaluates the focused shell
-/// [`ShellDecorationSnapshot`] matching `tokens.decoration` and `tokens.is_light`.
 #[must_use]
 pub fn resolve_shell_decoration_from_roots(
     roots: Vec<PathBuf>,

@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust Arch Linux packaging, deterministic source tarball staging, FIPS 180-4 SHA-256
-//! hashing, `PKGBUILD`/`.SRCINFO` rendering, and optional `makepkg` / `repo-add` orchestration.
-//!
-//! Zero external crate dependencies beyond `xtask`'s existing `anyhow` and `clap` dependencies are
-//! used; SHA-256 hashing is implemented directly in safe Rust and verified against official NIST
-//! FIPS 180-4 test vectors.
-
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -31,8 +24,6 @@ pub use version::{
     validate_arch_pkgver,
 };
 
-/// Validates a local pacman repository name (`--repo-name`), rejecting path separators, leading
-/// `.` or `-`, and shell-unsafe characters.
 pub fn validate_arch_repo_name(name: &str) -> Result<()> {
     if name.is_empty() {
         bail!("invalid `--repo-name`: must not be empty");
@@ -52,23 +43,16 @@ pub fn validate_arch_repo_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // CLI Arguments & Injectable Runner
-// ---------------------------------------------------------------------------
 
-/// Strategy used to assemble the `<pkgname>-<pkgver>.tar.gz` source archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ArchSourceMode {
-    /// Pack tracked and non-ignored untracked working-tree files deterministically via `git ls-files`
-    /// and GNU `tar` (excluding `.git/`, `target/`, and `--out-dir`).
     #[default]
     Worktree,
-    /// Pack the committed `HEAD` tree via `git archive`.
     GitArchive,
 }
 
 impl ArchSourceMode {
-    /// Returns the human-readable CLI spelling of the source mode.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -78,74 +62,51 @@ impl ArchSourceMode {
     }
 }
 
-/// CLI arguments for `xtask pkg-arch`.
 #[derive(Debug, Clone, Args)]
 pub struct PkgArchArgs {
-    /// Output staging directory for the source tarball, `PKGBUILD`, `.SRCINFO`, install scriptlet,
-    /// built package archive, and optional local pacman repository database (defaults to
-    /// `${CARGO_TARGET_DIR:-<repo>/target}/arch-pkg`).
     #[arg(long, value_name = "DIR")]
     pub out_dir: Option<PathBuf>,
 
-    /// Source snapshot mode (`worktree` includes local non-ignored edits; `git-archive` packs `HEAD`).
     #[arg(long, value_enum, default_value_t = ArchSourceMode::Worktree)]
     pub source_mode: ArchSourceMode,
 
-    /// Explicit Arch `pkgver` override (defaults to `<workspace_ver>.r<revcount>.g<shortsha>`).
     #[arg(long, value_name = "VER")]
     pub pkgver: Option<String>,
 
-    /// Arch `pkgrel` integer (`>= 1`, defaults to `1`).
     #[arg(long, value_name = "N", default_value_t = ARCH_CANONICAL_PKGREL)]
     pub pkgrel: u32,
 
-    /// Only stage `PKGBUILD`, `.SRCINFO`, `kylver-de.install`, and `<pkgname>-<pkgver>.tar.gz`
-    /// without invoking `makepkg` (this is also the default when `--makepkg` is omitted).
     #[arg(long, conflicts_with = "makepkg")]
     pub stage_only: bool,
 
-    /// Invoke `makepkg` in `--out-dir` after staging and verify the resulting `.pkg.tar.*` archive
-    /// with `xtask verify-arch-pkg`.
     #[arg(long, conflicts_with = "stage_only")]
     pub makepkg: bool,
 
-    /// Pass `--nocheck` to `makepkg` (skip `check()`).
     #[arg(long, requires = "makepkg")]
     pub nocheck: bool,
 
-    /// Pass `--cleanbuild` to `makepkg` (clean `$srcdir` before building).
     #[arg(long, requires = "makepkg")]
     pub cleanbuild: bool,
 
-    /// Pass `--syncdeps` to `makepkg` (install missing dependencies with `pacman`).
     #[arg(long, requires = "makepkg")]
     pub syncdeps: bool,
 
-    /// Optional local pacman repository name (for example `kylver-local`). Runs `repo-add` to
-    /// create or update `<out-dir>/<NAME>.db.tar.gz` from the built or existing `.pkg.tar.*`.
     #[arg(long, value_name = "NAME")]
     pub repo_name: Option<String>,
 
-    /// Print every planned staging, tarball, `makepkg`, and `repo-add` action without modifying
-    /// disk or executing build tools.
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Override workspace root directory containing `Cargo.toml` and `packaging/arch/`.
     #[arg(long, value_name = "DIR")]
     pub repo_root: Option<PathBuf>,
 }
 
-/// Injectable abstraction for Arch Linux host packaging commands (`makepkg` and `repo-add`).
 pub trait ArchToolRunner {
-    /// Executes `makepkg <args...>` inside `work_dir`.
     fn run_makepkg(&mut self, work_dir: &Path, args: &[&str]) -> Result<()>;
 
-    /// Executes `repo-add <db_path> <packages...>`.
     fn run_repo_add(&mut self, db_path: &Path, packages: &[PathBuf]) -> Result<()>;
 }
 
-/// Production [`ArchToolRunner`] that spawns `makepkg` and `repo-add` from `PATH`.
 #[derive(Debug, Default)]
 pub struct ProcessArchToolRunner;
 
@@ -214,18 +175,13 @@ fn format_exit_status(code: Option<i32>) -> String {
     code.map_or_else(|| "signal".to_owned(), |c| c.to_string())
 }
 
-// ---------------------------------------------------------------------------
 // Execution Entry Points
-// ---------------------------------------------------------------------------
 
-/// Executes `xtask pkg-arch` using [`ProcessArchToolRunner`].
 pub fn run_pkg_arch(args: &PkgArchArgs, env_paths: &EnvPaths, out: &mut dyn Write) -> Result<()> {
     let mut runner = ProcessArchToolRunner;
     run_pkg_arch_with_runner(args, env_paths, &mut runner, out)
 }
 
-/// Executes `xtask pkg-arch` using a caller-supplied [`ArchToolRunner`] (for hermetic testing of
-/// `--makepkg` and `--repo-name` flows on non-Arch hosts).
 pub fn run_pkg_arch_with_runner(
     args: &PkgArchArgs,
     env_paths: &EnvPaths,
@@ -290,9 +246,7 @@ fn normalize_components(path: &Path) -> PathBuf {
     normalized
 }
 
-// ---------------------------------------------------------------------------
 // Built Package Discovery
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ParsedPacmanPkgName<'a> {
@@ -372,9 +326,6 @@ fn is_valid_pacman_arch(arch: &str) -> bool {
     first.is_ascii_alphabetic() && arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Strictly parses `<pkgname>-<pkgver>-<pkgrel>-<arch>.pkg.tar*` from the right via
-/// `rsplitn(4, '-')`, rejecting `.sig` files, malformed arch tails containing `-`, and
-/// non-numeric `pkgrel` components.
 fn parse_pacman_pkg_filename(name: &str) -> Option<ParsedPacmanPkgName<'_>> {
     let stem = strip_pacman_pkg_ext(name)?;
     let mut parts = stem.rsplitn(4, '-');
@@ -399,9 +350,7 @@ fn parse_pacman_pkg_filename(name: &str) -> Option<ParsedPacmanPkgName<'_>> {
     })
 }
 
-// ---------------------------------------------------------------------------
 // Unit Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

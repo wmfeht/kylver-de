@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Allocation and sampling of panel backing targets.
-
 use std::fmt;
 
 use rune::render::OFFSCREEN_FORMAT;
@@ -11,7 +9,6 @@ use crate::device::VulkanHostContext;
 use crate::dmabuf_bridge::{ExportedDmabuf, PanelRenderTarget};
 use crate::error::GpuError;
 
-/// Direct `wgpu::Texture` backing a panel in [`PanelTargetMode::InternalTexture`] mode.
 pub(super) struct InternalPanelTexture {
     // Field order is load-bearing: `view` MUST drop before `texture` so the `wgpu::TextureView`
     // is always released before its parent `wgpu::Texture`.
@@ -65,8 +62,6 @@ impl InternalPanelTexture {
     }
 }
 
-/// Internal panel backing target supporting both Stage A (`PanelRenderTarget`) and Stage B
-/// (`InternalTexture`) allocation modes without altering `dmabuf_bridge`.
 #[derive(Debug)]
 pub(super) enum PanelBackingTarget {
     Legacy(PanelRenderTarget),

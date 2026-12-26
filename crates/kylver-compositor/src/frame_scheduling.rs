@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Late-latching VBlank-aligned DRM frame scheduling and adaptive render-margin estimation.
-//!
-//! Reduces worst-case input-to-photon latency on V-Synced composited frames by deferring frame
-//! submission until `next_vblank - render_margin`, allowing late mouse/keyboard events and
-//! freshly committed client buffers arriving earlier in the refresh period to fold into the
-//! upcoming VBlank instead of waiting an extra full refresh interval.
-//!
-//! All timing and scheduling logic in this module is 100% pure, deterministic, Smithay-free Rust
-//! (zero `unsafe`) so it can be exhaustively verified without physical DRM/KMS hardware.
-
 use std::{
     fmt, fs,
     path::{Path, PathBuf},
@@ -20,54 +10,31 @@ use kylver_gpu::TearingPolicy;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-/// System-wide layered `shell.toml` path searched first for `[compositor]` scheduling defaults.
 const SYSTEM_SHELL_CONFIG_PATH: &str = "/usr/share/kylver/shell.toml";
-/// Per-user `shell.toml` relative path under `$XDG_CONFIG_HOME` / `~/.config`.
 const USER_SHELL_CONFIG_REL: &str = "kylver/shell.toml";
-/// Per-user `kylver.toml` relative path under `$XDG_CONFIG_HOME` / `~/.config`.
 const USER_COMPOSITOR_CONFIG_REL: &str = "kylver/kylver.toml";
 
-/// Minimum permitted adaptive or user-configured render margin in microseconds (`0.5 ms`).
 pub const MIN_RENDER_MARGIN_US: u32 = 500;
-/// Maximum permitted adaptive or user-configured render margin in microseconds (`3.0 ms`).
 pub const MAX_RENDER_MARGIN_US: u32 = 3_000;
-/// Initial conservative render margin in microseconds before render samples are collected (`1.5 ms`).
 pub const DEFAULT_INITIAL_RENDER_MARGIN_US: u32 = 1_500;
-/// Baseline safety headroom in microseconds added on top of the CPU render EMA to cover GPU
-/// execution and kernel wakeup jitter (`0.6 ms`).
 pub const DEFAULT_SAFETY_HEADROOM_US: u32 = 600;
-/// Headroom bump in microseconds applied immediately whenever a missed VBlank or render-margin
-/// overrun is detected (`0.5 ms`).
 pub const MISSED_VBLANK_HEADROOM_BUMP_US: u32 = 500;
-/// Gradual safety-headroom decay step in microseconds after sustained clean VBlanks.
 pub const CLEAN_VBLANK_DECAY_STEP_US: u32 = 50;
-/// Number of consecutive clean V-Synced VBlanks required before decaying extra safety headroom
-/// back toward [`DEFAULT_SAFETY_HEADROOM_US`].
 pub const CLEAN_VBLANKS_BEFORE_DECAY: u32 = 60;
-/// Maximum age of `last_vblank_at` before the VBlank phase anchor is treated as stale (protecting
-/// against long-idle crystal/clock drift by rendering immediately to re-anchor on the next VBlank).
 pub const MAX_PHASE_ANCHOR_AGE: Duration = Duration::from_secs(2);
 
-/// Asymmetric EMA smoothing factor when a frame renders slower than the current EMA (fast rise).
 const EMA_ALPHA_UP: f64 = 0.35;
-/// Asymmetric EMA smoothing factor when a frame renders faster than the current EMA (smooth decay).
 const EMA_ALPHA_DOWN: f64 = 0.10;
 
-/// DRM frame submission scheduling mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FrameSchedulingMode {
-    /// Render and queue KMS page flips immediately as soon as redraw work is ready and no VBlank
-    /// is pending.
     Immediate,
-    /// Defer V-Synced composited frame rendering until `next_vblank - render_margin` so late
-    /// input events and client commits are folded into the upcoming VBlank (default).
     #[default]
     Adaptive,
 }
 
 impl FrameSchedulingMode {
-    /// Returns the canonical lowercase configuration string (`"immediate"` or `"adaptive"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -83,20 +50,10 @@ impl fmt::Display for FrameSchedulingMode {
     }
 }
 
-/// Compositor DRM frame scheduling configuration.
-///
-/// Supports layered TOML loading from `/usr/share/kylver/shell.toml`,
-/// `$XDG_CONFIG_HOME/kylver/shell.toml`, and `$XDG_CONFIG_HOME/kylver/kylver.toml`, recognizing
-/// both `[compositor]` tables and top-level keys (`frame_scheduling`, `render_margin_us`) with
-/// backwards-compatible defaults when keys are omitted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FrameSchedulingConfig {
-    /// Frame scheduling strategy (`"adaptive"` by default, or `"immediate"`).
     pub frame_scheduling: FrameSchedulingMode,
-    /// Optional fixed render margin override in microseconds, clamped to
-    /// [`MIN_RENDER_MARGIN_US`]..=[`MAX_RENDER_MARGIN_US`] (`500..=3000` µs).
-    /// When `None`, the per-output rolling EMA + adaptive safety headroom is used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub render_margin_us: Option<u32>,
 }
@@ -141,8 +98,6 @@ impl FrameSchedulingEnvelope {
 }
 
 impl FrameSchedulingConfig {
-    /// Clamps a raw microsecond render margin into
-    /// [`MIN_RENDER_MARGIN_US`]..=[`MAX_RENDER_MARGIN_US`].
     #[must_use]
     pub const fn clamp_render_margin_us(margin_us: u32) -> u32 {
         if margin_us < MIN_RENDER_MARGIN_US {
@@ -154,7 +109,6 @@ impl FrameSchedulingConfig {
         }
     }
 
-    /// Returns a sanitized copy with any configured `render_margin_us` clamped to valid bounds.
     #[must_use]
     pub const fn sanitized(self) -> Self {
         Self {
@@ -166,8 +120,6 @@ impl FrameSchedulingConfig {
         }
     }
 
-    /// Merges optional explicit CLI or programmatic overrides on top of this configuration and
-    /// clamps any resulting margin into valid bounds.
     #[must_use]
     pub const fn with_overrides(
         self,
@@ -187,14 +139,6 @@ impl FrameSchedulingConfig {
         .sanitized()
     }
 
-    /// Parses frame scheduling configuration from a TOML document.
-    ///
-    /// Accepts either top-level `frame_scheduling` / `render_margin_us` keys or a `[compositor]`
-    /// section (`[compositor]` takes precedence when both are present). Omitted fields fall back
-    /// to [`Self::default`], and out-of-range `render_margin_us` values are clamped cleanly.
-    ///
-    /// # Errors
-    /// Returns [`toml::de::Error`] if `raw` is invalid TOML or contains mistyped scheduling keys.
     pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
         let env: FrameSchedulingEnvelope = toml::from_str(raw)?;
         let mut cfg = Self::default();
@@ -202,15 +146,11 @@ impl FrameSchedulingConfig {
         Ok(cfg.sanitized())
     }
 
-    /// Loads frame scheduling configuration from a single `path`, returning [`Self::default`] when
-    /// the file does not exist or cannot be parsed.
     #[must_use]
     pub fn load_from_path(path: &Path) -> Self {
         Self::load_layered(&[path.to_path_buf()])
     }
 
-    /// Loads frame scheduling configuration by merging each existing TOML layer in ascending
-    /// precedence order (later layers override individual fields from earlier layers).
     #[must_use]
     pub fn load_layered(paths: &[PathBuf]) -> Self {
         let mut cfg = Self::default();
@@ -232,7 +172,6 @@ impl FrameSchedulingConfig {
         cfg.sanitized()
     }
 
-    /// Returns the ascending-precedence configuration layer paths searched by [`Self::load_default`].
     #[must_use]
     pub fn default_config_paths() -> Vec<PathBuf> {
         let mut layers = vec![PathBuf::from(SYSTEM_SHELL_CONFIG_PATH)];
@@ -243,8 +182,6 @@ impl FrameSchedulingConfig {
         layers
     }
 
-    /// Returns the per-user configuration files (`shell.toml` and `kylver.toml`) watched for live
-    /// hot-reload.
     #[must_use]
     pub fn user_watch_paths() -> Vec<PathBuf> {
         match user_config_root() {
@@ -256,8 +193,6 @@ impl FrameSchedulingConfig {
         }
     }
 
-    /// Loads layered frame scheduling configuration from `/usr/share/kylver/shell.toml`,
-    /// `$XDG_CONFIG_HOME/kylver/shell.toml`, and `$XDG_CONFIG_HOME/kylver/kylver.toml`.
     #[must_use]
     pub fn load_default() -> Self {
         Self::load_layered(&Self::default_config_paths())
@@ -275,28 +210,19 @@ fn user_config_root() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".config"))
 }
 
-/// Per-output render scheduling decision returned by [`OutputFrameScheduler::plan_render`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderScheduleDecision {
-    /// Submit this output's frame immediately on the current event-loop turn.
     Immediate,
-    /// Defer rendering this output until the specified monotonic instant (`next_vblank - margin`).
     WaitUntil(Instant),
 }
 
-/// Aggregated scheduling decision across all active outputs that currently have redraw work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MultiOutputSchedulePlan {
-    /// No active output currently has unblocked redraw work.
     Idle,
-    /// At least one output must render immediately on this turn.
     RenderNow,
-    /// All outputs needing redraw are deferred; wake the event loop at the earliest deadline.
     WaitUntil(Instant),
 }
 
-/// Aggregates individual per-output [`RenderScheduleDecision`]s across a multi-monitor setup so
-/// the earliest deadline wins and faster-refresh outputs are never starved by slower displays.
 #[must_use]
 pub fn aggregate_output_schedule(
     decisions: impl IntoIterator<Item = RenderScheduleDecision>,
@@ -316,21 +242,15 @@ pub fn aggregate_output_schedule(
     }
 }
 
-/// Runtime conditions that require bypassing late-latch delay and submitting immediately.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LateLatchBypassContext {
-    /// Initial frame after startup, modeset, DPMS wake, or VT resume.
     pub first_frame: bool,
-    /// Variable Refresh Rate (VRR / Adaptive-Sync) is currently active on this CRTC.
     pub vrr_enabled: bool,
-    /// Direct Scanout with asynchronous tearing page-flips is active or eligible on this output.
     pub direct_scanout_tearing_active: bool,
-    /// Session lock is waiting for an immediate secure locked frame on this output.
     pub session_lock_pending: bool,
 }
 
 impl LateLatchBypassContext {
-    /// Returns `true` when this output must bypass late-latch delay and render immediately.
     #[must_use]
     pub const fn should_bypass(self) -> bool {
         self.first_frame
@@ -340,8 +260,6 @@ impl LateLatchBypassContext {
     }
 }
 
-/// Evaluates whether an output is in (or eligible for) Direct Scanout with tearing/async
-/// page-flips so late-latch deferral is bypassed for minimum latency.
 #[must_use]
 pub const fn is_direct_scanout_tearing_eligible(
     is_mirrored: bool,
@@ -370,11 +288,6 @@ pub const fn is_direct_scanout_tearing_eligible(
     }
 }
 
-/// Converts a hardware DRM VBlank clock timestamp (`vblank_ts`) and current presentation clock
-/// reading (`clock_now`) into a monotonic [`Instant`] anchored at `now`.
-///
-/// When hardware VBlank metadata is unavailable or clock domains disagree (e.g. negative or
-/// implausibly large age), safely falls back to `now`.
 #[must_use]
 pub fn vblank_instant_from_clock(
     now: Instant,
@@ -416,8 +329,6 @@ struct DeferredRender {
     vblank: Instant,
 }
 
-/// Per-output VBlank phase tracker and rolling EMA render-margin estimator for late-latching
-/// DRM/KMS frame scheduling.
 #[derive(Debug, Clone)]
 pub struct OutputFrameScheduler {
     last_vblank_at: Option<Instant>,
@@ -437,8 +348,6 @@ impl Default for OutputFrameScheduler {
 }
 
 impl OutputFrameScheduler {
-    /// Creates a new [`OutputFrameScheduler`] with no VBlank anchor and a conservative initial
-    /// render margin ([`DEFAULT_INITIAL_RENDER_MARGIN_US`]).
     #[must_use]
     pub const fn new() -> Self {
         let initial_ema =
@@ -455,47 +364,36 @@ impl OutputFrameScheduler {
         }
     }
 
-    /// Returns the most recent recorded hardware VBlank monotonic timestamp, if anchored.
     #[must_use]
     pub const fn last_vblank_at(&self) -> Option<Instant> {
         self.last_vblank_at
     }
 
-    /// Returns the current rolling EMA render duration estimate in microseconds.
     #[must_use]
     pub const fn ema_render_us(&self) -> f64 {
         self.ema_render_us
     }
 
-    /// Returns the current dynamic safety headroom in microseconds.
     #[must_use]
     pub const fn safety_headroom_us(&self) -> u32 {
         self.safety_headroom_us
     }
 
-    /// Returns the cumulative count of detected missed VBlanks on this output.
     #[must_use]
     pub const fn missed_vblanks(&self) -> u64 {
         self.missed_vblanks
     }
 
-    /// Clears any recorded deferred target VBlank (e.g. when an output has no pending render work).
     pub fn clear_deferred_target(&mut self) {
         self.deferred_target_vblank = None;
     }
 
-    /// Clears the VBlank phase anchor and any pending submission metadata (called after modeset,
-    /// DPMS off/on, VT pause/resume, output disable/enable, or `GPU_LOST` recovery so the next
-    /// frame submits immediately and re-anchors cleanly).
     pub fn reset_vblank_phase(&mut self) {
         self.last_vblank_at = None;
         self.deferred_target_vblank = None;
         self.pending_submission = None;
     }
 
-    /// Computes the unclamped-to-refresh render margin in microseconds (either the clamped explicit
-    /// `config.render_margin_us` override or `round(ema_render_us) + safety_headroom_us` clamped
-    /// to [`MIN_RENDER_MARGIN_US`]..=[`MAX_RENDER_MARGIN_US`]).
     #[must_use]
     pub fn estimated_margin_us(&self, config: FrameSchedulingConfig) -> u32 {
         if let Some(override_us) = config.render_margin_us {
@@ -516,9 +414,6 @@ impl OutputFrameScheduler {
         )
     }
 
-    /// Computes the effective render margin [`Duration`], capped at `frame_interval` so
-    /// `next_vblank - effective_margin` never underflows even on very high refresh-rate panels
-    /// (e.g. 240–500 Hz).
     #[must_use]
     pub fn effective_margin(
         &self,
@@ -529,12 +424,6 @@ impl OutputFrameScheduler {
         margin.min(frame_interval)
     }
 
-    /// Predicts the next upcoming hardware VBlank instant strictly after `now` by advancing
-    /// `last_vblank_at` by integer multiples of `frame_interval`.
-    ///
-    /// Returns `None` when no VBlank anchor is known, `frame_interval` is zero, or the anchor is
-    /// older than [`MAX_PHASE_ANCHOR_AGE`] (indicating long idle where immediate submission is
-    /// safer than risking crystal-drift phase error).
     #[must_use]
     pub fn predict_next_vblank(&self, now: Instant, frame_interval: Duration) -> Option<Instant> {
         let last = self.last_vblank_at?;
@@ -559,11 +448,6 @@ impl OutputFrameScheduler {
         last.checked_add(offset)
     }
 
-    /// Evaluates whether an output with pending redraw work should render immediately or defer
-    /// until `next_vblank - render_margin`, recording the deferred target VBlank whenever
-    /// [`RenderScheduleDecision::WaitUntil`] is returned so subsequent wakeup jitter past
-    /// `target_render_at` is still recognized as a late-latched frame in
-    /// [`Self::record_frame_submitted`].
     #[must_use]
     pub fn plan_render_tracked(
         &mut self,
@@ -583,8 +467,6 @@ impl OutputFrameScheduler {
         RenderScheduleDecision::WaitUntil(target.render_at)
     }
 
-    /// Evaluates whether an output with pending redraw work should render immediately or defer
-    /// until `next_vblank - render_margin`.
     #[must_use]
     pub fn plan_render(
         &self,
@@ -621,21 +503,6 @@ impl OutputFrameScheduler {
         (timing.start < render_at).then_some(DeferredRender { render_at, vblank })
     }
 
-    /// Records a submitted KMS frame, updating the rolling render-time EMA, bumping headroom
-    /// immediately on CPU deadline overrun in [`FrameSchedulingMode::Adaptive`], and storing the
-    /// expected VBlank target for subsequent missed-VBlank detection in [`Self::on_vblank`].
-    ///
-    /// To prevent false positive-feedback headroom ratcheting when an idle output receives a fresh
-    /// late commit inside `(target_render_at, next_vblank)` (or while running in
-    /// [`FrameSchedulingMode::Immediate`]), `expected_vblank` is only armed when:
-    /// - `config.frame_scheduling == FrameSchedulingMode::Adaptive` and `!non_vsync_or_vrr`, AND
-    /// - either the scheduler previously deferred a render targeting that VBlank (catching timer
-    ///   wakeup jitter past `target_render_at`), OR `next_vblank - render_started_at` was at least
-    ///   the active `effective_margin`.
-    ///
-    /// When `was_direct_scanout` is `true`, downward EMA updates are skipped so near-zero-CPU
-    /// direct-scanout frames do not deflate the composited render margin when returning to
-    /// composited desktop rendering.
     pub fn record_frame_submitted(
         &mut self,
         render_started_at: Instant,
@@ -738,11 +605,6 @@ impl OutputFrameScheduler {
         (was_deferred || full_margin).then_some(next)
     }
 
-    /// Updates VBlank phase tracking upon receiving `DrmEvent::VBlank`.
-    ///
-    /// Returns `true` if a fixed-refresh V-Synced frame missed its predicted VBlank deadline
-    /// (`vblank_at > expected_vblank + frame_interval / 2`), in which case `safety_headroom_us`
-    /// is bumped immediately to prevent recurring frame drops.
     pub fn on_vblank(&mut self, vblank_at: Instant, frame_interval: Duration) -> bool {
         self.deferred_target_vblank = None;
         let missed = self

@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded decoding of notification text and link targets.
-
 const MAX_ENTITY_PASSES: usize = 3;
 
-/// Decodes common HTML/XML entities with at most 3 bounded passes so doubly-escaped payloads
-/// render cleanly without unbounded expansion.
 #[must_use]
 pub fn decode_entities_bounded(input: &str) -> String {
     let mut current = input.to_owned();

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Zero-copy resize crossfade snapshots and exposed grow-pad strip geometry.
-
 use std::time::{Duration, Instant};
 
 use kylver_core::{Rect, Size, WindowId};
@@ -21,8 +19,6 @@ use super::{
     },
 };
 
-/// Computes the ease-out opacity (`1.0 -> 0.0`) of the previous 1:1 texture during a resize
-/// crossfade transition.
 #[must_use]
 pub fn crossfade_old_alpha(elapsed: Duration, duration: Duration) -> f32 {
     if duration.is_zero() || elapsed >= duration {
@@ -33,12 +29,6 @@ pub fn crossfade_old_alpha(elapsed: Duration, duration: Duration) -> f32 {
     remaining * remaining
 }
 
-/// Computes up to two non-overlapping exposed backdrop pad rectangles (`[right_strip, bottom_strip]`)
-/// between the 1:1 committed client buffer size and the animated window clip rect.
-///
-/// Shrinking yields `[None, None]` (cropped cleanly with zero pad). Growing yields only the
-/// exposed strip(s) outside the committed client pixels, preserving translucent terminal alpha
-/// over the already-painted region while seamlessly filling growing edges with `surface.canvas`.
 #[must_use]
 pub fn compute_pad_strips(
     clip: Rectangle<i32, Physical>,
@@ -125,11 +115,6 @@ fn build_vertical_pad_strip(
     ))
 }
 
-/// Computes up to two non-overlapping exposed grow-pad rectangles in logical coordinates when the
-/// committed client buffer is smaller than `content_rect`.
-///
-/// Honors [`ContentResizeAnchor`] so uncovered strips appear along the moving edge(s) (left/top
-/// when bottom-right anchored during top/left edge resizes; right/bottom when top-left anchored).
 pub(super) fn compute_logical_pad_strips(
     content_rect: Rect,
     committed: Size,

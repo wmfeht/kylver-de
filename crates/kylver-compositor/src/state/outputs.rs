@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Multi-output lifecycle, reconfiguration, and panel/core output synchronization on
-//! [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{Action, OutputId, OutputInsets, Rect, Size};
@@ -29,19 +26,16 @@ struct ReconfiguredOutputInfo {
 }
 
 impl KylverState {
-    /// Returns the primary display output, if any output is registered.
     #[must_use]
     pub fn primary_output(&self) -> Option<&ManagedOutput> {
         self.outputs.primary_output()
     }
 
-    /// Returns the [`OutputSummary`] of the primary display output, if any output is registered.
     #[must_use]
     pub fn primary_output_info(&self) -> Option<&OutputSummary> {
         self.outputs.primary_output().map(|out| &out.info)
     }
 
-    /// Returns the currently focused managed output (falling back to [`Self::primary_output`]).
     #[must_use]
     pub fn focused_output(&self) -> Option<&ManagedOutput> {
         self.outputs
@@ -50,14 +44,11 @@ impl KylverState {
             .or_else(|| self.outputs.primary_output())
     }
 
-    /// Returns the independent enabled output whose global logical rectangle contains `pt`.
     #[must_use]
     pub fn output_at_point(&self, pt: Point<f64, Logical>) -> Option<&ManagedOutput> {
         self.outputs.output_at_point(pt)
     }
 
-    /// Returns [`OutputSummary`] entries for all connected outputs sorted deterministically by
-    /// `(x, y, name)` with live `focused` and `active_workspace` fields populated.
     #[must_use]
     pub fn ordered_output_summaries(&self) -> Vec<OutputSummary> {
         self.outputs
@@ -78,9 +69,6 @@ impl KylverState {
         self.auto_centered_pointer == Some(self.pointer_location)
     }
 
-    /// Places the initial pointer at the logical center of `rect` and synchronizes Smithay's
-    /// `PointerHandle` position, pointer focus, cursor output membership, and image-copy cursor
-    /// metadata.
     pub(crate) fn place_initial_pointer_at_rect_center(&mut self, rect: Rect) {
         let center = Self::output_center(rect);
         self.pointer_location = center;
@@ -110,8 +98,6 @@ impl KylverState {
         }
     }
 
-    /// Registers a new output (e.g. DRM hotplug or headless virtual output), synchronizes it into
-    /// [`Self::core`] via [`Action::OutputAdded`], and refreshes snapshots and surface membership.
     pub fn add_output(&mut self, info: OutputSummary) -> OutputId {
         self.add_output_inner(info, None)
     }
@@ -155,9 +141,6 @@ impl KylverState {
         id
     }
 
-    /// Removes output `id`, emits `wl_surface::leave` for surfaces on it, removes its `wl_output`
-    /// global, migrates workspaces/windows in [`Self::core`], closes pinned shell panels, and
-    /// re-anchors unpinned panels onto the newly focused output.
     pub fn remove_output(&mut self, id: OutputId) -> Option<ManagedOutput> {
         if let Some(managed) = self.outputs.get(id) {
             let wl_output = managed.wl_output.clone();
@@ -369,12 +352,6 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
-    /// Applies an updated [`OutputSummary`] to existing output `id`, updating its `wl_output`
-    /// global, [`Self::core`] state, per-output shell panels, pointer clamp, and snapshots.
-    ///
-    /// # Errors
-    /// Returns a validation error if `id` is unknown, `mirror_of` is invalid/cyclic, or disabling
-    /// `id` would leave zero independent enabled outputs.
     pub fn reconfigure_output(
         &mut self,
         id: OutputId,
@@ -403,19 +380,14 @@ impl KylverState {
             .unwrap_or(reconf.summary))
     }
 
-    /// Broadcasts any pending `OutputRegistry` topology/mode/scale/transform/enable changes to
-    /// bound `zwlr_output_manager_v1` clients and bumps the monotonic configuration serial.
     pub fn sync_output_management(&mut self) {
         output_management::sync_outputs(self);
     }
 
-    /// Updates primary output geometry and runs layout/panel synchronization.
     pub fn resize_output(&mut self, size: Size) {
         self.resize_output_with_refresh(size, 60_000);
     }
 
-    /// Updates primary output geometry with an explicit refresh rate in millihertz (e.g. `120_000`
-    /// for 120 Hz) and updates Wayland, shell panels, and [`Self::core`].
     pub fn resize_output_with_refresh(&mut self, size: Size, refresh_mhz: i32) {
         let clamped = Size::new(size.width.max(1), size.height.max(1));
         let refresh = refresh_mhz.max(1_000);
@@ -435,8 +407,6 @@ impl KylverState {
         }
     }
 
-    /// Populates rich primary display metadata (connector name, EDID physical size, supported
-    /// modes, fractional scale, and rotation) from the active backend (`drm` / `nested`).
     pub fn configure_primary_output(&mut self, mut info: OutputSummary) {
         info.enabled = true;
         if let Some(primary_id) = self.primary_output().map(|o| o.id) {

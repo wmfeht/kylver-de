@@ -1,10 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.indicators/init.luau
--- Modular transient status pills container hosting Do Not Disturb,
--- Night Light, Screen Recording, and Caps Lock.
-
 local screen_recording = require("screen_recording")
 local caps_lock = require("caps_lock")
 local night_light = require("night_light")

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! One-shot native capture queue and PNG encoder.
-
 use super::{
     AsyncCaptureCompletion, CaptureActionOutcome, CaptureManager, PendingScreenshot,
     hdr_png::{HdrScreenshotParams, encode_hdr_screenshot_pair, encode_rgba8_png},

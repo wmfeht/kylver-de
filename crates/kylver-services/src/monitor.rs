@@ -1,23 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Display backlight and asynchronous DDC/CI external monitor brightness service for
-//! `kylver-shell`.
-//!
-//! Provides two layers:
-//! - Synchronous sysfs backlight helpers ([`BacklightStatus`], [`read_backlight_status`],
-//!   [`set_backlight_percent`], [`adjust_backlight_percent`]) preserved for backwards compatibility
-//!   with internal laptop panels (`/sys/class/backlight/*`).
-//! - Asynchronous per-connector brightness management ([`MonitorBrightnessService`]) unifying
-//!   kernel sysfs backlights with external DDC/CI monitors over Linux I2C buses (`/dev/i2c-*`):
-//!   - Fast DRM sysfs connector-to-I2C discovery (`/sys/class/drm/card*-<connector>/{ddc/,}i2c-*`)
-//!     with `ddcutil detect --terse` EDID fallback when sysfs lacks a `ddc` symlink.
-//!   - Per-connector brightness cache with 30 s on-demand refresh TTL (no unconditional background
-//!     polling while idle) and 1.5 s post-write readback holdoff to eliminate slider flicker during
-//!     rapid drags.
-//!   - Per-device async coalescing/throttled writer ensuring at most one write in flight per
-//!     device, live intermediate updates during drags, and immediate flush after slow DDC/CI
-//!     writes finish.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
@@ -66,32 +48,22 @@ const DDCUTIL_PROGRAM: &str = "ddcutil";
 const DDCUTIL_SLEEP_MULTIPLIER: &str = "0.4";
 const DDC_VCP_BRIGHTNESS: &str = "10";
 
-/// UPower well-known D-Bus service name used for keyboard backlight control fallback.
 pub const UPOWER_KBD_BACKLIGHT_BUS_NAME: &str = "org.freedesktop.UPower";
-/// UPower keyboard backlight D-Bus object path.
 pub const UPOWER_KBD_BACKLIGHT_OBJECT_PATH: &str = "/org/freedesktop/UPower/KbdBacklight";
-/// UPower keyboard backlight D-Bus interface name.
 pub const UPOWER_KBD_BACKLIGHT_INTERFACE: &str = "org.freedesktop.UPower.KbdBacklight";
 
 const UPOWER_KBD_BACKLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Default refresh TTL for cached per-connector brightness readbacks (30 seconds).
 pub const DEFAULT_BRIGHTNESS_CACHE_TTL: Duration = Duration::from_secs(30);
 
-/// Default post-write readback holdoff preventing stale DDC/CI readbacks from overwriting
-/// optimistic slider updates (1.5 seconds).
 pub const DEFAULT_BRIGHTNESS_WRITE_HOLDOFF: Duration = Duration::from_millis(1_500);
 
-/// Default per-bus DDC/CI write throttle interval coalescing rapid slider drags (30 ms).
 pub const DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE: Duration = Duration::from_millis(30);
 
-/// Default per-device sysfs backlight write throttle interval (25 ms).
 pub const DEFAULT_SYSFS_WRITE_DEBOUNCE: Duration = Duration::from_millis(25);
 
-/// Default write debounce interval for standalone per-monitor DDC/CI slider coalescing (250 ms).
 pub const DEFAULT_MONITOR_WRITE_DEBOUNCE: Duration = Duration::from_millis(250);
 
-/// Default bounded timeout per `ddcutil` subprocess invocation (3 seconds).
 pub const DEFAULT_DDCUTIL_TIMEOUT: Duration = Duration::from_secs(3);
 
 type BrightnessSubscriber = Arc<dyn Fn(&BTreeMap<String, DisplayBrightnessInfo>) + Send + Sync>;
@@ -323,10 +295,6 @@ impl Drop for MonitorBrightnessServiceInner {
     }
 }
 
-/// Asynchronous per-connector brightness service supporting internal sysfs backlights and
-/// external DDC/CI displays with on-demand 30 s TTL caching (zero idle polling), 1.5 s post-write
-/// readback holdoff, and per-device async coalesced writes (at most one in-flight write per
-/// device).
 #[derive(Clone)]
 pub struct MonitorBrightnessService {
     inner: Arc<MonitorBrightnessServiceInner>,
@@ -354,8 +322,6 @@ impl Default for MonitorBrightnessService {
 }
 
 impl MonitorBrightnessService {
-    /// Creates a hermetic offline [`MonitorBrightnessService`] that never probes `/sys/class/drm`,
-    /// `/sys/class/backlight`, or spawns `ddcutil`.
     #[must_use]
     pub fn offline() -> Self {
         Self {
@@ -390,8 +356,6 @@ impl MonitorBrightnessService {
         }
     }
 
-    /// Creates a live [`MonitorBrightnessService`] configured for `/sys/class/drm`,
-    /// `/sys/class/backlight`, and [`DdcutilTransport`].
     #[must_use]
     pub fn live(runtime_handle: Option<tokio::runtime::Handle>) -> Self {
         let service = Self::with_deps(
@@ -412,8 +376,6 @@ impl MonitorBrightnessService {
         service
     }
 
-    /// Creates a [`MonitorBrightnessService`] with explicit sysfs roots, [`DdcTransport`], cache
-    /// timing, and optional Tokio runtime handle (ideal for deterministic tests).
     #[must_use]
     pub fn with_deps(
         drm_root: PathBuf,
@@ -456,7 +418,6 @@ impl MonitorBrightnessService {
         }
     }
 
-    /// Attaches a Tokio runtime handle used for background discovery and per-bus write workers.
     pub fn attach_runtime(&self, handle: tokio::runtime::Handle) {
         self.inner
             .state
@@ -465,7 +426,6 @@ impl MonitorBrightnessService {
             .runtime_handle = Some(handle);
     }
 
-    /// Returns `true` if this service was created in hermetic offline mode.
     #[must_use]
     pub fn is_offline(&self) -> bool {
         self.inner
@@ -475,13 +435,11 @@ impl MonitorBrightnessService {
             .offline
     }
 
-    /// Returns a cloned snapshot of all known per-connector brightness states.
     #[must_use]
     pub fn snapshot(&self) -> BTreeMap<String, DisplayBrightnessInfo> {
         self.inner.snapshot()
     }
 
-    /// Returns the cached [`DisplayBrightnessInfo`] for `connector`, if known.
     #[must_use]
     pub fn get_cached(&self, connector: &str) -> Option<DisplayBrightnessInfo> {
         self.inner
@@ -493,7 +451,6 @@ impl MonitorBrightnessService {
             .map(|entry| entry.info.clone())
     }
 
-    /// Registers a listener invoked whenever the per-connector brightness map changes.
     pub fn subscribe(
         &self,
         listener: impl Fn(&BTreeMap<String, DisplayBrightnessInfo>) + Send + Sync + 'static,
@@ -506,8 +463,6 @@ impl MonitorBrightnessService {
             .push(Arc::new(listener));
     }
 
-    /// Directly inserts or updates a connector's cached [`DisplayBrightnessInfo`] (useful for
-    /// hermetic tests and previews) and notifies subscribers.
     pub fn set_connector_info(&self, info: DisplayBrightnessInfo) {
         let changed = {
             let mut guard = self
@@ -537,18 +492,6 @@ impl MonitorBrightnessService {
         }
     }
 
-    /// Starts live monitor brightness management on `rt` and performs one-shot initial discovery
-    /// for `initial_outputs` (if non-empty).
-    ///
-    /// Does **not** spawn an unconditional periodic polling loop: subsequent DDC/CI brightness
-    /// reads happen on-demand via [`Self::on_outputs_changed`], [`Self::request_refresh_if_stale`],
-    /// [`Self::request_connector_refresh_if_stale`], or explicit [`Self::refresh_all`] /
-    /// [`Self::refresh_connector`] calls so idle sessions incur zero `ddcutil` subprocess overhead.
-    ///
-    /// If the service was initially created offline (default in [`crate::ServiceHub`]), starting
-    /// upgrades its configuration to live `/sys/class/drm`, `/sys/class/backlight`, and
-    /// [`DdcutilTransport`]. Services configured with explicit dependencies via [`Self::with_deps`]
-    /// preserve their injected sysfs roots and transport.
     pub fn start(
         &self,
         rt: &tokio::runtime::Handle,
@@ -591,11 +534,6 @@ impl MonitorBrightnessService {
         })
     }
 
-    /// Marks cached brightness as stale for `connector` (or all tracked connectors when `None`)
-    /// without performing any I/O or clearing active post-write holdoffs.
-    ///
-    /// Call this when displays power off (DPMS off / suspend) so the next wake or brightness UI
-    /// query refreshes hardware brightness once on demand.
     pub fn invalidate_cache(&self, connector: Option<&str>) {
         let mut guard = self
             .inner
@@ -616,12 +554,6 @@ impl MonitorBrightnessService {
         }
     }
 
-    /// Schedules a non-blocking background refresh for any tracked connectors whose cached
-    /// brightness is stale (older than the configured cache TTL, outside post-write holdoff,
-    /// backed by a controllable backend, and not already refreshing).
-    ///
-    /// Returns `true` if a refresh task was scheduled, or `false` when offline, inactive, all
-    /// tracked entries are still fresh/in-holdoff, or a refresh is already in flight.
     #[must_use]
     pub fn request_refresh_if_stale(&self) -> bool {
         if !self.inner.active.load(Ordering::Acquire) {
@@ -664,11 +596,6 @@ impl MonitorBrightnessService {
         true
     }
 
-    /// Schedules a non-blocking background refresh for a single `connector` if its cached
-    /// brightness is stale (older than cache TTL, outside post-write holdoff, controllable, and
-    /// not already refreshing).
-    ///
-    /// Returns `true` if a refresh task was scheduled, or `false` otherwise.
     #[must_use]
     pub fn request_connector_refresh_if_stale(&self, connector: &str) -> bool {
         let trimmed = connector.trim();
@@ -726,13 +653,10 @@ impl MonitorBrightnessService {
         guard.refresh_tasks.push(handle);
     }
 
-    /// Stops all per-bus write workers, discovery tasks, and on-demand refresh tasks cleanly.
     pub fn stop(&self) {
         self.inner.stop_all_workers();
     }
 
-    /// Returns all currently tracked connectors as deterministic [`MonitorBrightnessEntry`]
-    /// records ordered by connector name.
     #[must_use]
     pub fn entries(&self) -> Vec<MonitorBrightnessEntry> {
         self.snapshot()
@@ -741,14 +665,6 @@ impl MonitorBrightnessService {
             .collect()
     }
 
-    /// Sets brightness (`0..=100` for DDC/CI, `1..=100` for sysfs) for `output_name`, preserving
-    /// internal backlight behavior when `output_name` is `None` (preferring an internal sysfs
-    /// connector or the first available connector) and dispatching external outputs through the
-    /// cached DDC/CI backend.
-    ///
-    /// # Errors
-    /// Returns an error message if no suitable backlight or DDC/CI monitor is available or
-    /// updating fails.
     pub fn set_monitor_brightness(
         &self,
         output_name: Option<&str>,

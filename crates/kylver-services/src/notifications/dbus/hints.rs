@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Decode notification hints, including legacy aliases and image data.
-
 use std::collections::HashMap;
 
 use zbus::zvariant::{OwnedValue, Value};
@@ -9,36 +7,21 @@ use zbus::zvariant::{OwnedValue, Value};
 use super::super::NotificationUrgency;
 use super::super::images::RawImageData;
 
-/// Parsed Freedesktop v1.2 hint values extracted from a `Notify` `a{sv}` dictionary.
 #[derive(Clone, Debug, Default)]
 pub struct ParsedDbusHints {
-    /// Notification urgency (`0 = Low`, `1 = Normal`, `2 = Critical`).
     pub urgency: NotificationUrgency,
-    /// Optional numeric progress/OSD value hint (`0..=100`).
     pub value: Option<i32>,
-    /// Optional replacement stack/sync tag (`x-canonical-private-synchronous`).
     pub sync_tag: Option<String>,
-    /// Whether the notification should bypass persistent history.
     pub transient: bool,
-    /// Whether invoking an action leaves the toast open.
     pub resident: bool,
-    /// Optional `.desktop` entry identifier for the sending app.
     pub desktop_entry: Option<String>,
-    /// Optional Freedesktop notification category (e.g. `"im.received"`).
     pub category: Option<String>,
-    /// Whether action keys should also be interpreted as icon names.
     pub action_icons: bool,
-    /// Optional inline raw `(iiibiiay)` pixel image data.
     pub image_data: Option<RawImageData>,
-    /// Optional local `image-path` / `file://` URI or icon name.
     pub image_path: Option<String>,
-    /// Optional sender UNIX PID.
     pub sender_pid: Option<u32>,
-    /// Optional Freedesktop sound theme event name.
     pub sound_name: Option<String>,
-    /// Optional local sound file path.
     pub sound_file: Option<String>,
-    /// Whether sound playback is explicitly suppressed for this notification.
     pub suppress_sound: bool,
 }
 
@@ -111,8 +94,6 @@ fn hint_u32(hints: &HashMap<String, OwnedValue>, key: &str) -> Option<u32> {
     }
 }
 
-/// Parses a Freedesktop `(iiibiiay)` image-data variant, validating dimensions, bit depth,
-/// channels, rowstride, and byte length **before** allocating or iterating the byte array.
 #[must_use]
 pub fn parse_image_data_value(val: &OwnedValue) -> Option<RawImageData> {
     let inner = unwrap_value(val);
@@ -146,7 +127,6 @@ pub fn parse_image_data_value(val: &OwnedValue) -> Option<RawImageData> {
     Some(raw)
 }
 
-/// Extracts all standard Freedesktop v1.2 hints from a `Notify` `hints` map.
 #[must_use]
 pub fn parse_dbus_hints(hints: &HashMap<String, OwnedValue>) -> ParsedDbusHints {
     let urgency = hint_u8(hints, "urgency")

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded stream pools with background readers.
-
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,11 +14,8 @@ use crate::ServiceError;
 
 const MAX_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const SOCKET_READ_CHUNK_BYTES: usize = 16 * 1024;
-/// Default receive timeout applied when `timeout_ms` is omitted (5 seconds).
 pub const DEFAULT_SOCKET_RECV_TIMEOUT_MS: u64 = 5_000;
-/// Maximum permitted receive timeout (30 seconds).
 pub const MAX_SOCKET_RECV_TIMEOUT_MS: u64 = 30_000;
-/// Maximum number of simultaneously open sockets per [`TcpSocketManager`] or [`UnixSocketManager`].
 pub const MAX_OPEN_SOCKETS: usize = 64;
 
 pub(super) fn clamped_socket_timeout(timeout_ms: Option<u64>) -> Duration {
@@ -230,21 +225,17 @@ impl<W: tokio::io::AsyncWrite + Unpin> SocketPool<W> {
     }
 }
 
-/// Binary-safe async TCP stream pool with `TCP_NODELAY` and background reader tasks.
 #[derive(Clone)]
 pub struct TcpSocketManager {
     pool: Arc<SocketPool<tokio::net::tcp::OwnedWriteHalf>>,
 }
 
 impl TcpSocketManager {
-    /// Creates a new [`TcpSocketManager`] spawning background readers onto `rt` with the default
-    /// [`MAX_OPEN_SOCKETS`] connection cap.
     #[must_use]
     pub fn new(rt: tokio::runtime::Handle) -> Self {
         Self::with_max_sockets(rt, MAX_OPEN_SOCKETS)
     }
 
-    /// Creates a new [`TcpSocketManager`] enforcing an explicit maximum open socket count.
     #[must_use]
     pub fn with_max_sockets(rt: tokio::runtime::Handle, max_sockets: usize) -> Self {
         Self {
@@ -252,12 +243,6 @@ impl TcpSocketManager {
         }
     }
 
-    /// Connects to `host:port`, configures `TCP_NODELAY`, starts a background reader, and returns
-    /// an opaque handle string.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if the open socket cap is reached, or
-    /// [`ServiceError::Io`] if connecting or configuring the socket fails.
     pub async fn connect(
         &self,
         host: &str,
@@ -270,18 +255,10 @@ impl TcpSocketManager {
         self.pool.register(move || stream.into_split())
     }
 
-    /// Writes raw `bytes` to `handle`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if the handle is unknown or the socket write fails.
     pub async fn send_bytes(&self, handle: &str, bytes: &[u8]) -> Result<usize, ServiceError> {
         self.pool.send(handle, bytes).await
     }
 
-    /// Reads up to `max_bytes` from `handle`'s background buffer, waiting up to `timeout_ms`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if the handle is unknown.
     pub async fn recv_bytes(
         &self,
         handle: &str,
@@ -291,35 +268,26 @@ impl TcpSocketManager {
         self.pool.recv(handle, max_bytes, timeout_ms).await
     }
 
-    /// Closes `handle` and aborts its background reader task.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if the handle is unknown.
     pub fn close(&self, handle: &str) -> Result<(), ServiceError> {
         self.pool.close(handle)
     }
 
-    /// Closes all active TCP handles and aborts every background reader task.
     pub fn close_all(&self) {
         self.pool.connections().clear();
     }
 }
 
-/// Binary-safe async Unix domain socket pool with background reader tasks.
 #[derive(Clone)]
 pub struct UnixSocketManager {
     pool: Arc<SocketPool<tokio::net::unix::OwnedWriteHalf>>,
 }
 
 impl UnixSocketManager {
-    /// Creates a new [`UnixSocketManager`] spawning background readers onto `rt` with the default
-    /// [`MAX_OPEN_SOCKETS`] connection cap.
     #[must_use]
     pub fn new(rt: tokio::runtime::Handle) -> Self {
         Self::with_max_sockets(rt, MAX_OPEN_SOCKETS)
     }
 
-    /// Creates a new [`UnixSocketManager`] enforcing an explicit maximum open socket count.
     #[must_use]
     pub fn with_max_sockets(rt: tokio::runtime::Handle, max_sockets: usize) -> Self {
         Self {
@@ -327,29 +295,16 @@ impl UnixSocketManager {
         }
     }
 
-    /// Connects to a Unix stream socket at `path` and returns an opaque handle string.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if the open socket cap is reached, or
-    /// [`ServiceError::Io`] if connecting fails.
     pub async fn connect(&self, path: &Path) -> Result<String, ServiceError> {
         self.pool.check_capacity(self.pool.connections().len())?;
         let stream = UnixStream::connect(path).await?;
         self.pool.register(move || stream.into_split())
     }
 
-    /// Writes raw `bytes` to `handle`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if the handle is unknown or the write fails.
     pub async fn send_bytes(&self, handle: &str, bytes: &[u8]) -> Result<usize, ServiceError> {
         self.pool.send(handle, bytes).await
     }
 
-    /// Reads up to `max_bytes` from `handle`'s background buffer, waiting up to `timeout_ms`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if the handle is unknown.
     pub async fn recv_bytes(
         &self,
         handle: &str,
@@ -359,15 +314,10 @@ impl UnixSocketManager {
         self.pool.recv(handle, max_bytes, timeout_ms).await
     }
 
-    /// Closes `handle` and aborts its background reader task.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if the handle is unknown.
     pub fn close(&self, handle: &str) -> Result<(), ServiceError> {
         self.pool.close(handle)
     }
 
-    /// Closes all active Unix socket handles and aborts every background reader task.
     pub fn close_all(&self) {
         self.pool.connections().clear();
     }

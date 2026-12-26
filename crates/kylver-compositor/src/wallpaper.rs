@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Compositor-native async still-image wallpaper decoder and crossfade state machine.
-//!
-//! Decodes PNG, JPEG, WebP, BMP, and GIF wallpapers off the compositor thread with strict
-//! [`image::Limits`] and exposes decoded RGBA8 frame layers with a 320 ms ease-out crossfade
-//! transition for Layer 0 compositing in the Stage B Vulkan/`wgpu` scene pipeline.
-
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -28,10 +22,8 @@ use crate::wallpaper_hdr::{
     fit_hdr_to_output, fit_span_hdr_to_output,
 };
 
-/// Duration of the ease-out crossfade between wallpaper switches.
 pub const WALLPAPER_CROSSFADE_DURATION: Duration = Duration::from_millis(320);
 
-/// Maximum output buffer edge length for decoded wallpaper surfaces.
 const MAX_OUTPUT_EDGE: u32 = 7680;
 
 pub struct WallpaperSpanJob {
@@ -221,7 +213,6 @@ struct WallpaperLayer {
     pixels: WallpaperPixelData,
 }
 
-/// Borrowed wallpaper layer ready for Layer 0 compositing in back-to-front order.
 #[derive(Debug, Clone, Copy)]
 pub struct WallpaperLayerDraw<'a> {
     pub generation: u64,
@@ -231,7 +222,6 @@ pub struct WallpaperLayerDraw<'a> {
     pub alpha: f32,
 }
 
-/// Manages off-thread wallpaper decoding, GPU buffer caching, and smooth crossfades.
 pub struct WallpaperRenderer {
     requested: Option<WallpaperRequest>,
     generation: Arc<AtomicU64>,
@@ -251,7 +241,6 @@ impl Default for WallpaperRenderer {
 }
 
 impl WallpaperRenderer {
-    /// Creates an idle [`WallpaperRenderer`] with no active wallpaper.
     #[must_use]
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
@@ -268,11 +257,6 @@ impl WallpaperRenderer {
         }
     }
 
-    /// Synchronizes desired wallpaper settings (`path`, `fit`, output size, and fallback backdrop
-    /// color), draining any completed background decode and dispatching a new off-thread decode
-    /// when the request changed.
-    ///
-    /// Returns `true` if a new frame was committed or an animation step requires a redraw.
     pub fn sync(
         &mut self,
         path: Option<&str>,
@@ -384,14 +368,11 @@ impl WallpaperRenderer {
         false
     }
 
-    /// Returns `true` while a background decode or crossfade transition is in flight.
     #[must_use]
     pub fn is_animating(&self) -> bool {
         self.in_flight_generation.is_some() || self.crossfade_start.is_some()
     }
 
-    /// Returns `true` if a decode/crossfade animation is active or any background decode worker
-    /// thread is still running and might post a result to drain.
     #[must_use]
     pub fn has_pending_work(&self) -> bool {
         self.is_animating() || self.active_workers.load(Ordering::Acquire) > 0
@@ -408,13 +389,11 @@ impl WallpaperRenderer {
         self.current.as_ref().map(|layer| layer.generation)
     }
 
-    /// Returns the generation of the previous layer during an active crossfade, if any.
     #[must_use]
     pub fn previous_generation(&self) -> Option<u64> {
         self.previous.as_ref().map(|layer| layer.generation)
     }
 
-    /// Returns the eased crossfade progress in `[0.0, 1.0]` (`1.0` when settled).
     #[must_use]
     pub fn crossfade_progress(&self) -> f32 {
         self.crossfade_start.map_or(1.0_f32, |start| {
@@ -424,7 +403,6 @@ impl WallpaperRenderer {
         })
     }
 
-    /// Returns the compositing opacity of the previous layer during an active crossfade.
     #[must_use]
     pub fn previous_alpha(&self) -> f32 {
         if self.previous.is_none() {
@@ -433,8 +411,6 @@ impl WallpaperRenderer {
         previous_alpha_for(self.current.is_some(), self.crossfade_progress())
     }
 
-    /// Returns the generation of the settled current wallpaper layer when no crossfade or decode
-    /// is active.
     #[must_use]
     pub fn settled_generation(&self) -> Option<u64> {
         if self.is_animating() || self.previous.is_some() {
@@ -486,9 +462,6 @@ impl WallpaperRenderer {
         }
     }
 
-    /// Returns active decoded wallpaper layers in **back-to-front** compositing order (previous
-    /// layer first during a crossfade, followed by the current layer) ready for Layer 0 upload in
-    /// the Stage B `wgpu` scene compositor.
     #[must_use]
     pub fn active_layers(&self) -> Vec<WallpaperLayerDraw<'_>> {
         let mut out = Vec::with_capacity(2);
@@ -722,7 +695,6 @@ pub fn fit_span_rgba_to_output(
     output.blit_at(&resized, dx, dy)
 }
 
-/// Pure RGBA8 scaling/cropping helper implementing [`WallpaperFit`] into exact `(out_w, out_h)`.
 #[must_use]
 pub fn fit_rgba_to_output(
     src: &RgbaImage,

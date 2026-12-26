@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! 9-slice and full-frame decoration quad emission for Stage B scene items.
-
 use kylver_core::{Rect, WindowPose};
 use kylver_gpu::{SceneItem, SceneQuad, SceneTextureKey};
 use kylver_ssd::RenderMode;
@@ -11,7 +9,6 @@ use super::quads::{
     unscale_clip_for_pose,
 };
 
-/// Draw parameters for a single decoration sub-quad emitted from an external decoration texture.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DecorationSubquadSpec<'a> {
     pub(super) external_view_id: u64,
@@ -22,7 +19,6 @@ pub(super) struct DecorationSubquadSpec<'a> {
     pub(super) viewport_clip: Option<Rect>,
 }
 
-/// Draw parameters for emitting all quads of a compiled decoration pass (`NineSlice` or `FullFrame`).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DecorationPassDrawSpec<'a> {
     pub(super) external_view_id: u64,

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pluggable layout engine trait, input/output snapshots, and built-in master-stack fallback.
-
 use std::collections::BTreeMap;
 
 use crate::geometry::{DecorationStyle, Rect, Size, WindowId, WindowPose};
@@ -10,94 +8,49 @@ use crate::overview::{OverviewLayout, OverviewLayoutInput};
 use crate::state::FLOATING_BASE_Z;
 use crate::{FLOATING_LAYOUT_ID, MAX_MASTER_RATIO, MIN_MASTER_RATIO};
 
-/// Snapshot of a single workspace window passed into a [`LayoutEngine`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutWindow {
-    /// Window identifier.
     pub id: WindowId,
-    /// Zero-based slot index in workspace order (`0` is master in master-stack layouts).
     pub order: usize,
-    /// Whether this window currently has focus.
     pub focused: bool,
-    /// Relative size weight within its group (e.g. stack height weight, default `1.0`).
     pub weight: f32,
-    /// Last buffer size actually committed by the Wayland client.
     pub committed_size: Size,
-    /// Wayland `app_id` or X11 `WM_CLASS` (empty when unset).
     pub app_id: String,
-    /// Window title (empty when unset).
     pub title: String,
-    /// Whether this window is currently pinned floating.
     pub floating: bool,
-    /// Whether this window is currently fullscreen.
     pub fullscreen: bool,
-    /// Saved floating bounds in output-local coordinates relative to
-    /// [`crate::CompositorState::output_layout_origin`] when present (for pinned floating windows or
-    /// moved/resized windows in floating layouts).
     pub floating_rect: Option<Rect>,
-    /// Minimum outer frame width in logical pixels (`0` = unconstrained).
     pub min_width: i32,
-    /// Minimum outer frame height in logical pixels (`0` = unconstrained).
     pub min_height: i32,
-    /// Maximum outer frame width in logical pixels (`0` = unconstrained).
     pub max_width: i32,
-    /// Maximum outer frame height in logical pixels (`0` = unconstrained).
     pub max_height: i32,
 }
 
-/// Summary of a single workspace shown in the top-bar workspace switcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkspaceSummary {
-    /// 1-based workspace number.
     pub id: u32,
-    /// Number of windows currently placed on this workspace.
     pub window_count: usize,
-    /// Whether this workspace is currently active.
     pub active: bool,
 }
 
-/// Pure input snapshot provided to a [`LayoutEngine`] (Rust fallback or Luau plugin).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutInput {
-    /// 1-based workspace ID being laid out.
     pub workspace: u32,
-    /// Active workspace's requested layout plugin ID (e.g. `"kylver.master"`, `"kylver.dwindle"`,
-    /// `"kylver.scroll"`).
     pub layout_id: String,
-    /// Output logical dimensions.
     pub output_size: Size,
-    /// Reserved top inset (e.g. top status bar height in logical pixels).
     pub top_inset: i32,
-    /// Outer margin around the usable workspace area.
     pub outer_gap: i32,
-    /// Gap between adjacent tiled windows.
     pub inner_gap: i32,
-    /// Primary split fraction in `[0.2, 0.8]` (e.g. master column width ratio).
     pub master_ratio: f32,
-    /// Currently focused window, if any.
     pub focused: Option<WindowId>,
-    /// Ordered list of tiled windows to arrange.
     pub windows: Vec<LayoutWindow>,
 }
 
-/// Output poses produced by a [`LayoutEngine`].
 pub type LayoutOutput = BTreeMap<WindowId, WindowPose>;
 
-/// Pluggable layout engine contract shared by built-in Rust layouts and sandboxed Luau plugins.
 pub trait LayoutEngine {
-    /// Computes target [`WindowPose`]s for the given [`LayoutInput`].
-    ///
-    /// # Errors
-    /// Returns a human-readable error description if layout evaluation fails.
     fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String>;
 
-    /// Handles a compositor lifecycle, directional, drag, scroll, or gesture [`LayoutEvent`] on
-    /// `workspace` and optionally returns declarative [`LayoutEffects`].
-    ///
-    /// Stateless layouts inherit the default no-op implementation.
-    ///
-    /// # Errors
-    /// Returns a human-readable error description if event handling fails.
     fn on_event(
         &mut self,
         _workspace: u32,
@@ -107,13 +60,6 @@ pub trait LayoutEngine {
         Ok(LayoutEffects::default())
     }
 
-    /// Handles a named layout command dispatched by keybinds or `kylverctl` on `workspace` and
-    /// optionally returns declarative [`LayoutEffects`].
-    ///
-    /// Stateless layouts inherit the default no-op implementation.
-    ///
-    /// # Errors
-    /// Returns a human-readable error description if command execution fails.
     fn on_command(
         &mut self,
         _workspace: u32,
@@ -124,22 +70,10 @@ pub trait LayoutEngine {
         Ok(LayoutEffects::default())
     }
 
-    /// Returns the layout's canonical visual window ordering (including hidden background tabs)
-    /// for `Mod+O` overview mode and `FocusNext`/`FocusPrev` focus cycling on `workspace`, or
-    /// `None` to fall back to compositor window order.
-    ///
-    /// Plugins returning `Some(_)` own their container ordering, so compositor-level
-    /// [`crate::Action::SwapMaster`] leaves `state.order` untouched on that workspace.
     fn overview_order(&mut self, _workspace: u32, _input: &LayoutInput) -> Option<Vec<WindowId>> {
         None
     }
 
-    /// Optionally computes custom zero-reflow overview poses for the already-filtered
-    /// `input.items`. Returning `Ok(None)` uses the built-in horizontal strip
-    /// ([`crate::compute_overview_poses`]).
-    ///
-    /// # Errors
-    /// Returns a human-readable error description if custom overview layout evaluation fails.
     fn compute_overview(
         &mut self,
         _workspace: u32,
@@ -148,11 +82,9 @@ pub trait LayoutEngine {
         Ok(None)
     }
 
-    /// Releases any plugin-owned state associated with `workspace`.
     fn drop_workspace_state(&mut self, _workspace: u32) {}
 }
 
-/// Built-in Rust fallback master-stack tiling layout used when no plugin is active or on error.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MasterFallbackLayout;
 

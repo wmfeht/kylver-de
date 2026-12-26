@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Parent-child HDR lineage resolution, unified target-dominance `SaveScopeAvailability`,
-//! shadow-safe `save_window_hdr`, and safe `reset_window_hdr`.
-
 use kylver_core::{
     WindowId,
     hdr::{
@@ -19,53 +16,36 @@ use kylver_tokens::hdr::{
 
 use super::{HdrConfigStore, truncate_utf8};
 
-/// Maximum transient-parent inheritance depth walked when resolving HDR profiles.
 pub const MAX_HDR_LINEAGE_DEPTH: usize = 8;
 
-/// Synthetic rule ID used when simulating target-dominance save checks.
 const CANDIDATE_RULE_ID: &str = "__kylver_save_candidate__";
 
-/// One window node along a transient lineage path ordered `[root, ..., parent, child]`.
 #[derive(Debug, Clone, Copy)]
 pub struct HdrLineageNode<'a> {
-    /// Window identifier.
     pub window_id: WindowId,
-    /// Window and output matching identity.
     pub match_input: WindowMatchInput<'a>,
 }
 
-/// Complete lineage-aware HDR resolution output for the target window (last element of lineage).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveWindowHdrResult {
-    /// Effective resolved HDR profile (including sparse session overrides & `effective_ab_bypass`).
     pub resolved: ResolvedWindowHdr,
-    /// Nearest transient ancestor title when inheriting from a parent window.
     pub inherited_from_window_title: Option<String>,
-    /// Whether live before/after A/B bypass is active for this window (inherited or local).
     pub effective_ab_bypass: bool,
-    /// Whether deleting the saved rule is permitted (`false` while inheriting or on output default).
     pub can_delete_saved_rule: bool,
 }
 
-/// Outcome returned by [`HdrConfigStore::save_window_hdr`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct HdrSaveOutcome {
-    /// The persisted rule created, merged in place, or replaced/moved to the end.
     pub rule: WindowHdrRule,
-    /// Whether an existing rule was updated in place or replaced rather than newly inserted.
     pub updated_existing: bool,
 }
 
-/// Outcome returned by [`HdrConfigStore::reset_window_hdr`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct HdrResetOutcome {
-    /// Whether a live Tier 3 session override was cleared.
     pub cleared_session: bool,
-    /// Persisted rule removed when `delete_saved` was requested on a non-inherited rule.
     pub deleted_rule: Option<WindowHdrRule>,
 }
 
-/// Resolves the target window (last node of `lineage`, bounded to [`MAX_HDR_LINEAGE_DEPTH`]).
 pub(super) fn resolve_effective_window_hdr(
     store: &HdrConfigStore,
     lineage: &[HdrLineageNode<'_>],
@@ -202,7 +182,6 @@ fn ancestor_badge_label(parent: WindowMatchInput<'_>) -> String {
     }
 }
 
-/// Computes unified target-dominance availability flags for all four save scopes.
 pub(super) fn save_scope_availability(
     store: &HdrConfigStore,
     lineage: &[HdrLineageNode<'_>],

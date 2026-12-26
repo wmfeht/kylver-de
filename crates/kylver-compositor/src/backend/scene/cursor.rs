@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Software pointer cursor sprite upload, theme generation synchronization, and fallback rasterizer.
-
 use kylver_core::Rect;
 use kylver_gpu::{
     GpuError, SceneItem, SceneQuad, SceneQuadFlags, SceneTextureKey, ShmPixelFormat,
@@ -40,12 +38,6 @@ pub(super) fn scale_to_scale_120(scale: f32) -> u32 {
 }
 
 impl StageBSceneHost {
-    /// Synchronizes the internal [`crate::cursor_theme::CursorThemeCache`] against
-    /// `state.cursor_generation()` and `state.effective_cursor_config()`, clearing any cached
-    /// software cursor upload whenever the active theme or logical cursor size changed.
-    ///
-    /// Returns `true` when the cursor theme or generation changed and any software-cursor frame
-    /// should redraw.
     pub fn sync_cursor_generation(&mut self, state: &KylverState) -> bool {
         let state_gen = state.cursor_generation();
         if self.cursor_generation == state_gen {
@@ -155,8 +147,6 @@ pub(super) fn push_software_cursor_item(
     });
 }
 
-/// Returns the default 16×22 RGBA8 pointer arrow pixels (`hotspot = (0, 0)`), shared between the
-/// bare-metal DRM software cursor and XWayland's default root cursor.
 #[must_use]
 pub fn default_cursor_rgba() -> Vec<u8> {
     const PATTERN: [&str; CURSOR_HEIGHT as usize] = [
@@ -206,7 +196,6 @@ fn cursor_pixel_color(
     (!is_gap && !is_single_stem_row).then_some([244, 247, 252, 255])
 }
 
-/// Converts the ASCII outline pattern into RGBA8 bytes with dark outline and bright white interior.
 #[must_use]
 pub fn rasterize_cursor_rgba(pattern: &[&str]) -> Vec<u8> {
     let mut out = vec![0u8; (CURSOR_WIDTH * CURSOR_HEIGHT * 4) as usize];

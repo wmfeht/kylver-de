@@ -2,10 +2,6 @@
 
 use super::*;
 
-/// Deterministic in-memory [`DdcTransport`] for unit and integration tests.
-///
-/// Tracks all `get_brightness` / `set_brightness` calls, optional simulated I2C latency, per-bus
-/// maximum concurrency (to assert at most one in-flight command per bus), and injectable errors.
 #[derive(Debug, Default)]
 pub struct InMemoryDdcTransport {
     state: Mutex<InMemoryDdcState>,
@@ -27,20 +23,17 @@ struct InMemoryDdcState {
 }
 
 impl InMemoryDdcTransport {
-    /// Creates an empty [`InMemoryDdcTransport`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Seeds an I2C `bus` with an initial brightness `percent` (`0..=100`).
     #[must_use]
     pub fn with_bus(self, bus: u32, percent: u32) -> Self {
         self.set_bus_value(bus, percent);
         self
     }
 
-    /// Configures fallback `ddcutil detect --terse` entries returned by [`Self::detect_displays`].
     #[must_use]
     pub fn with_detected(self, detected: Vec<DdcDetectedDisplay>) -> Self {
         self.state
@@ -50,7 +43,6 @@ impl InMemoryDdcTransport {
         self
     }
 
-    /// Configures artificial latency applied to each [`Self::set_brightness`] call.
     #[must_use]
     pub fn with_set_delay(self, delay: Duration) -> Self {
         self.state
@@ -60,7 +52,6 @@ impl InMemoryDdcTransport {
         self
     }
 
-    /// Configures artificial latency applied to each [`Self::get_brightness`] call.
     #[must_use]
     pub fn with_get_delay(self, delay: Duration) -> Self {
         self.state
@@ -70,7 +61,6 @@ impl InMemoryDdcTransport {
         self
     }
 
-    /// Configures artificial latency applied to each [`Self::detect_displays`] call.
     #[must_use]
     pub fn with_detect_delay(self, delay: Duration) -> Self {
         self.state
@@ -80,7 +70,6 @@ impl InMemoryDdcTransport {
         self
     }
 
-    /// Forces every transport method to fail with `error`.
     #[must_use]
     pub fn with_error(self, error: DdcError) -> Self {
         self.state
@@ -97,8 +86,6 @@ impl InMemoryDdcTransport {
             .forced_set_error = error;
     }
 
-    /// Sets or updates the simulated brightness reading for `bus` directly (useful to simulate a
-    /// stale or externally changed hardware register).
     pub fn set_bus_value(&self, bus: u32, percent: u32) {
         self.state
             .lock()
@@ -107,7 +94,6 @@ impl InMemoryDdcTransport {
             .insert(bus, percent.min(100));
     }
 
-    /// Returns the current simulated brightness stored for `bus`, if any.
     #[must_use]
     pub fn brightness_for_bus(&self, bus: u32) -> Option<u32> {
         self.state
@@ -118,7 +104,6 @@ impl InMemoryDdcTransport {
             .copied()
     }
 
-    /// Returns all recorded `(bus, percent)` write calls in execution order.
     #[must_use]
     pub fn set_calls(&self) -> Vec<(u32, u32)> {
         self.state
@@ -128,7 +113,6 @@ impl InMemoryDdcTransport {
             .clone()
     }
 
-    /// Returns all recorded `bus` read calls in execution order.
     #[must_use]
     pub fn get_calls(&self) -> Vec<u32> {
         self.state
@@ -138,8 +122,6 @@ impl InMemoryDdcTransport {
             .clone()
     }
 
-    /// Returns the highest simultaneous in-flight I2C command count (reads + writes) observed on
-    /// `bus`.
     #[must_use]
     pub fn max_concurrent_for_bus(&self, bus: u32) -> usize {
         self.state

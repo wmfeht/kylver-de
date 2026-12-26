@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Runtime names, configured globs, and ordered mute rules.
-
 use super::*;
 
 fn assert_only_unread_toast(snap: &NotificationSnapshot, id: u32) {

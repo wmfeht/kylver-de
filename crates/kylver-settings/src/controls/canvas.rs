@@ -13,24 +13,15 @@ use std::rc::Rc;
 const MONITOR_CANVAS_HEIGHT: f32 = 156.0;
 const MONITOR_CANVAS_PADDING: f32 = 18.0;
 
-/// Transient layout and drag state owned by [`SettingsState`] for [`super::monitor_arrangement_canvas`].
 #[derive(Clone, Debug, Default)]
 pub struct MonitorCanvasState {
-    /// Measured canvas width in logical pixels from `on_layout`.
     pub canvas_width: f32,
-    /// Connector name of the monitor tile currently being dragged, if any.
     pub dragging_name: Option<String>,
-    /// Connector name currently highlighted by the in-window Identify control.
     pub identify_target: Option<String>,
-    /// Starting logical `(x, y)` of the dragged monitor when the pointer pressed down.
     pub drag_origin_logical: (i32, i32),
-    /// Starting pointer `(x, y)` in canvas-local pixels when the pointer pressed down.
     pub drag_origin_px: (f32, f32),
-    /// Canvas transform scale locked for the duration of an active drag.
     pub drag_scale: f32,
-    /// Canvas transform origin locked for the duration of an active drag.
     pub drag_canvas_origin: (f32, f32),
-    /// Live snapped logical `(x, y)` preview while dragging.
     pub drag_preview_logical: Option<(i32, i32)>,
 }
 

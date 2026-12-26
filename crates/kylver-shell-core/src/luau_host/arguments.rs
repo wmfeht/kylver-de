@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Named, positional and scalar Luau arguments and strict integer validation.
-
 use kylver_luau::{HostError, HostResult};
 use serde_json::Value;
 

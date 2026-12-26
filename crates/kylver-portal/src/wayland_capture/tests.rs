@@ -145,9 +145,6 @@ fn mock_socket_pair() -> (
     (client_sock, server_sock)
 }
 
-/// Spawns a live [`WaylandCaptureClient`] connected to an in-process Unix socketpair peer,
-/// completing both initial registry roundtrips and advertising minimal capture globals +
-/// output `"DP-TEST"`.
 pub(crate) fn spawn_test_mock_client() -> (
     super::WaylandCaptureClient,
     std::os::unix::net::UnixStream,

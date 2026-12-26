@@ -1,17 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! Luau-facing JSON shapes for service snapshots.
-
 use kylver_luau::{HostResult, ServiceDomain};
 use kylver_services::{ShellSnapshot, ThemeService};
 use serde_json::{Value, json};
 
 use super::serialize_json;
 
-/// Serializes one [`ServiceDomain`] from `snap` into a Luau-friendly JSON snapshot.
-///
-/// # Errors
-/// Returns [`kylver_luau::HostError`] if JSON serialization fails.
 pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> HostResult<Value> {
     match domain {
         ServiceDomain::Compositor => Ok(compositor_snapshot(snap)),
@@ -61,7 +55,6 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
     }
 }
 
-/// Add only active app labels to both idle.changed and live shell.idle.status().
 pub(super) fn idle_snapshot(
     snap: &ShellSnapshot,
     idle: &impl serde::Serialize,

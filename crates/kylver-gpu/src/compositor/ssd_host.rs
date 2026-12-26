@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-window Rune render targets, revision caching, and shared glyph atlas fan-out.
-
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -225,12 +223,6 @@ fn populated_page_rows(data: &[u8], shelf_rows: u32) -> u32 {
     shelf_rows.max(data_rows).min(ATLAS_SIZE)
 }
 
-/// Integrated per-window Rune renderers and pooled offscreen textures for [`super::SceneItem::SsdOverlay`].
-///
-/// Each window owns an independent [`Renderer`] (matching [`crate::MemfdPanelSurface`]) so multiple
-/// dirty SSD overlays can safely encode into a single shared `wgpu::CommandEncoder` without
-/// clobbering uniform or instance buffers. Incoming CPU `Atlas` dirty row bands and reset events
-/// are fanned out to every tracked surface so no surface misses newly rasterized glyphs.
 pub(super) struct SsdGpuHost {
     surfaces: HashMap<WindowId, SsdSurfaceTarget>,
     next_generation: u64,
@@ -273,9 +265,6 @@ impl SsdGpuHost {
         self.surfaces.len()
     }
 
-    /// Consumes pending dirty row bands and reset counters from the shared CPU `atlas` and fans
-    /// them out to every existing per-window `SsdSurfaceTarget` so each surface's `Renderer`
-    /// uploads all newly rasterized glyphs when it next renders.
     pub(super) fn sync_shared_atlas_dirty(&mut self, atlas: &mut Atlas) {
         let current_resets = atlas.resets();
         let atlas_was_reset = self
@@ -308,9 +297,6 @@ impl SsdGpuHost {
         }
     }
 
-    /// Ensures the offscreen SSD texture for `item` is up to date, encoding a Rune render pass
-    /// into `encoder` only when the window's dimensions, instance stream, or glyph atlas reset
-    /// state changed. Guards against rendering the same `WindowId` twice in one `CommandEncoder`.
     pub(super) fn prepare_and_encode(
         &mut self,
         mut pass: SsdPass<'_>,

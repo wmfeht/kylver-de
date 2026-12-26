@@ -1,10 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
-
--- Default `kylver.default` window decoration pack.
--- Pure declarative cascade for normal windows plus memoized overview card selection/hover highlight.
-
 return {
 	base = {
 		radius = { token = "base_radius", scale = 2.0, continuous = true },

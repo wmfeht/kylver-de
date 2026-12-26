@@ -1,11 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.clipboard/init.luau
--- 680px framed-card Clipboard History modal with UTF-8-safe fuzzy search,
--- pinned-first ordering, bounded image thumbnails, per-item pin/delete,
--- 2-click Clear/Clear All confirmation with disarm timer, and copy-and-close.
-
 local View = require("./view")
 
 type ClipboardItem = View.ClipboardItem
@@ -24,9 +19,7 @@ local PINNED_SEARCH_BONUS = 25
 
 local M = {}
 
---------------------------------------------------------------------------------
 -- UTF-8, Formatting & Sanitization Helpers
---------------------------------------------------------------------------------
 
 local function trim(s: string): string
 	-- Avoid quadratic `^%s*(.-)%s*$` backtracking on multi-kilobyte clipboard entries.
@@ -344,9 +337,7 @@ local function normalize_entry_list(raw: any): { ClipboardItem }
 	return out
 end
 
---------------------------------------------------------------------------------
 -- Fuzzy Search & Pinned-First Ranking
---------------------------------------------------------------------------------
 
 local function fuzzy_token_score(haystack: string, token: string): number?
 	if token == "" then
@@ -499,9 +490,7 @@ local function rebuild_filtered(state: ClipboardState, keep_id: string?)
 	end
 end
 
---------------------------------------------------------------------------------
 -- Disarm Timer & Clipboard Mutations
---------------------------------------------------------------------------------
 
 local function host_call_succeeded(ok: boolean, res: any): boolean
 	if not ok then
@@ -690,9 +679,7 @@ local function release_state(state: ClipboardState)
 	state.filtered = {}
 end
 
---------------------------------------------------------------------------------
 -- Lifecycle Hooks
---------------------------------------------------------------------------------
 
 function M.init(ctx: any): ClipboardState
 	pcall(shell.clipboard.on_change, nil)

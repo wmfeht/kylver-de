@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Frame sequencing, glyph uploads, and shared ring growth.
-
 use std::os::fd::{BorrowedFd, OwnedFd};
 
 use kylver_protocol::shm_ring::{
@@ -12,10 +10,8 @@ use rune::text::ATLAS_SIZE;
 use super::images::ImageBytes;
 use super::{CpuPanelRuntime, PanelRuntimeError};
 
-/// Compact initial instance capacity per ring slot; rings grow on demand when frames exceed it.
 pub const COMPACT_MAX_INSTANCES: u32 = 256;
 
-/// Compact initial glyph atlas row height per ring slot; rings grow on demand when glyphs exceed it.
 pub const COMPACT_ATLAS_HEIGHT: u32 = 128;
 
 pub(super) fn compact_ring_layout() -> Result<RingLayout, PanelRuntimeError> {
@@ -60,53 +56,34 @@ pub(super) fn create_ring(
 }
 
 impl<S: 'static> CpuPanelRuntime<S> {
-    /// Returns the stable panel identifier.
     #[must_use]
     pub fn panel_id(&self) -> &str {
         &self.panel_id
     }
 
-    /// Returns the current backing [`RingLayout`].
     #[must_use]
     pub const fn ring_layout(&self) -> &RingLayout {
         self.ring.layout()
     }
 
-    /// Returns a borrowed `memfd` file descriptor for `kylver_shell_panel_v1.attach_ring`.
     #[must_use]
     pub fn ring_fd(&self) -> BorrowedFd<'_> {
         self.ring.as_fd()
     }
 
-    /// Duplicates the backing `memfd` descriptor into an owned handle (useful for tests).
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError::ShmRing`] if duplicating the descriptor fails.
     pub fn try_clone_ring_fd(&self) -> Result<OwnedFd, PanelRuntimeError> {
         Ok(self.ring.try_clone_fd()?)
     }
 
-    /// Returns the total byte length of the active `memfd` ring.
     #[must_use]
     pub fn ring_byte_size(&self) -> u32 {
         self.ring.byte_size_u32()
     }
 
-    /// Returns `true` and clears the reattach flag when the `memfd` ring was created or grown and
-    /// needs `kylver_shell_panel_v1.attach_ring`.
     pub fn take_ring_reattach(&mut self) -> bool {
         std::mem::replace(&mut self.ring_needs_reattach, false)
     }
 
-    /// Shrinks an oversized `memfd` ring back to the compact initial layout
-    /// ([`COMPACT_MAX_INSTANCES`], [`COMPACT_ATLAS_HEIGHT`]) while a panel is hidden.
-    ///
-    /// Leaves Rune's retained `instances` intact so incremental paint-keep stays valid, and marks
-    /// glyph and image atlases for full resync so the next visible frame restores all pixels
-    /// without visual or state loss.
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError`] if creating the compact replacement ring fails.
     pub fn compact_hidden_buffers(&mut self) -> Result<bool, PanelRuntimeError> {
         let cur = *self.ring.layout();
         let ring_grown = cur.max_instances() > COMPACT_MAX_INSTANCES
@@ -135,37 +112,27 @@ impl<S: 'static> CpuPanelRuntime<S> {
         Ok(true)
     }
 
-    /// Returns the last committed monotonic frame sequence number (`0` before the first commit).
     #[must_use]
     pub const fn frame_seq(&self) -> u32 {
         self.frame_seq
     }
 
-    /// Returns the highest page-0 `R8` glyph atlas row observed so far.
     #[must_use]
     pub const fn max_seen_atlas_row(&self) -> u32 {
         self.max_seen_row
     }
 
-    /// Acknowledges compositor completion of `(slot_idx, frame_seq)`.
     pub fn on_frame_done(&mut self, _slot_idx: u32, frame_seq: u32) {
         if self.in_flight_seq == Some(frame_seq) {
             self.in_flight_seq = None;
         }
     }
 
-    /// Returns `true` if a committed frame is awaiting `frame_done` from the compositor.
     #[must_use]
     pub const fn has_frame_in_flight(&self) -> bool {
         self.in_flight_seq.is_some()
     }
 
-    /// Steps Rune by `dt` seconds only when dirty, animating, or resyncing, writes raw 128-byte
-    /// instances and dirty `R8` atlas rows into the alternating `memfd` ring slot, and returns
-    /// `Ok(Some(meta))` for `kylver_shell_panel_v1.commit_frame` (or `Ok(None)` when idle).
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError`] if growing or writing the `memfd` ring fails.
     pub fn step_frame(
         &mut self,
         dt: f64,

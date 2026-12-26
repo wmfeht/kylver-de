@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Layer 3 managed windows, Layer 5 `xdg_popup`s, and Layer 6 XWayland override-redirect
-//! scene item emitters for Stage B frame composition.
-
 use std::collections::HashMap;
 
 use kylver_core::{Rect, Size, WindowId, WindowPose};
@@ -56,7 +53,6 @@ use super::{
     window_layout::OrderedVisibleWindow,
 };
 
-/// Borrowed per-frame context for emitting managed windows, popups, and override-redirect items.
 pub(super) struct WindowEmitCtx<'a, 's> {
     pub(super) state: &'s KylverState,
     pub(super) panel_host: &'s MemfdPanelHost,
@@ -945,8 +941,6 @@ fn or_rect_outside_output(rect: Rect, logical_size: [f32; 2]) -> bool {
     out_x || out_y
 }
 
-/// Emits all Layer 3 managed windows back-to-front, returning whether the scroll-drag drop preview
-/// was already emitted behind the grabbed window.
 pub(super) fn emit_managed_windows_layer<'a>(
     contents: Option<&mut crate::presentation::FrameContents>,
     items: &mut Vec<SceneItem<'a>>,
@@ -964,7 +958,6 @@ pub(super) fn emit_managed_windows_layer<'a>(
     )
 }
 
-/// Emits Layer 5 `xdg_popup` trees anchored to each window's SSD content origin.
 pub(super) fn emit_xdg_popups_layer(
     items: &mut Vec<SceneItem<'_>>,
     ctx: &WindowEmitCtx<'_, '_>,
@@ -973,7 +966,6 @@ pub(super) fn emit_xdg_popups_layer(
     ctx.emit_xdg_popups(items, ordered_windows);
 }
 
-/// Emits Layer 6 XWayland override-redirect windows (menus, tooltips, dropdowns).
 pub(super) fn emit_override_redirect_layer(
     items: &mut Vec<SceneItem<'_>>,
     ctx: &WindowEmitCtx<'_, '_>,

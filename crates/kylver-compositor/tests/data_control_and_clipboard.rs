@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end integration tests for `ext_data_control_manager_v1`,
-//! `zwlr_data_control_manager_v1`, compositor clipboard persistence on client disconnect,
-//! strict `x-kde-passwordManagerHint` secret non-persistence, bounded memory caps, and native
-//! screenshot-to-clipboard PNG publication without `wl-copy`.
-
 mod common;
 
 use std::{
@@ -185,9 +180,7 @@ impl<C: Default + Dispatch<wl_registry::WlRegistry, ()> + 'static> Peer<C> {
 type Watcher = Peer<ExtDataControlClient>;
 type App = Peer<AppClient>;
 
-// ---------------------------------------------------------------------------
 // 1. Live offers on BOTH `ext_data_control_manager_v1` and `zwlr_data_control_manager_v1`
-// ---------------------------------------------------------------------------
 
 #[test]
 fn ext_and_wlr_data_control_receive_live_offers_and_serve_bytes_over_pipes() {
@@ -249,9 +242,7 @@ fn ext_and_wlr_data_control_receive_live_offers_and_serve_bytes_over_pipes() {
     handle.stop().expect("stop headless compositor");
 }
 
-// ---------------------------------------------------------------------------
 // 2. Client-disconnect persistence + explicit clear non-resurrection
-// ---------------------------------------------------------------------------
 
 #[test]
 fn clipboard_persists_across_owner_disconnect_and_respects_explicit_clear() {
@@ -310,9 +301,7 @@ fn clipboard_persists_across_owner_disconnect_and_respects_explicit_clear() {
     handle.stop().expect("stop headless compositor");
 }
 
-// ---------------------------------------------------------------------------
 // 3. Strict secret non-persistence (`x-kde-passwordManagerHint`)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn secret_password_manager_hint_is_never_persisted_and_watchers_receive_hint() {
@@ -330,9 +319,7 @@ fn secret_password_manager_hint_is_never_persisted_and_watchers_receive_hint() {
     server.check_secret_disconnect(&mut ext, &mut wlr);
 }
 
-// ---------------------------------------------------------------------------
 // 4. Bounded memory cap (> 8 MiB single MIME & > 16 MiB total)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn bounded_memory_cap_rejects_oversized_mime_and_caps_total_bytes_without_stall() {
@@ -348,9 +335,7 @@ fn bounded_memory_cap_rejects_oversized_mime_and_caps_total_bytes_without_stall(
     server.check_responsive();
 }
 
-// ---------------------------------------------------------------------------
 // 5. Native screenshot-to-clipboard (`image/png`) without `wl-copy`
-// ---------------------------------------------------------------------------
 
 #[test]
 fn native_screenshot_to_clipboard_publishes_valid_png_to_ext_and_wl_data_device_without_wl_copy() {

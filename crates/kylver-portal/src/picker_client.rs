@@ -1,23 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Typed D-Bus client for `org.kylver.Shell.PortalPicker` and bounded `320×180` PNG thumbnail
-//! preparation for interactive ScreenCast source selection.
-//!
-//! Wire signatures and JSON schemas match `crates/kylver-services/src/portal_picker.rs` 1:1:
-//! - Bus name: [`PORTAL_PICKER_BUS_NAME`] (`org.kylver.Shell.PortalPicker`)
-//! - Object path: [`PORTAL_PICKER_OBJECT_PATH`] (`/org/kylver/Shell/PortalPicker`)
-//! - Interface: [`PORTAL_PICKER_INTERFACE`] (`org.kylver.Shell.PortalPicker`)
-//! - Methods:
-//!   - `PickSources(request_id, app_id, options_json, candidates_json) -> (bool, String, bool)`
-//!   - `CancelPick(request_id) -> ()`
-//!
-//! Temporary thumbnails are written with mode `0o600` inside a `0o700` per-request directory under
-//! `$XDG_RUNTIME_DIR/kylver-portal-thumbs/<sanitized_request_id>/` (refusing symlinks) within a
-//! strict [`THUMBNAIL_BUDGET`] (`250 ms`) wall-clock budget and removed via [`ThumbnailDirGuard`]
-//! as soon as `PickSources` settles or cancels.
-//!
-//! This module is 100% safe Rust (zero `unsafe`).
-
 use std::{collections::HashSet, future::Future, io, path::PathBuf, pin::Pin, time::Duration};
 
 use serde::{Deserialize, Serialize};
@@ -33,137 +15,84 @@ use crate::{
     },
 };
 
-/// Well-known session D-Bus name owned by `kylver-shell` for ScreenCast source picking.
 pub const PORTAL_PICKER_BUS_NAME: &str = "org.kylver.Shell.PortalPicker";
 
-/// Session D-Bus object path exported by `kylver-shell` for ScreenCast source picking.
 pub const PORTAL_PICKER_OBJECT_PATH: &str = "/org/kylver/Shell/PortalPicker";
 
-/// Session D-Bus interface implemented by `kylver-shell` for ScreenCast source picking.
 pub const PORTAL_PICKER_INTERFACE: &str = "org.kylver.Shell.PortalPicker";
 
-/// Total wall-clock budget allocated to capturing all candidate thumbnails before invoking
-/// `PickSources` (`250 ms`).
 pub const THUMBNAIL_BUDGET: Duration = Duration::from_millis(250);
 
-/// Subdirectory created under `$XDG_RUNTIME_DIR` for ephemeral picker thumbnail PNGs.
 pub const THUMBNAIL_ROOT_DIR_NAME: &str = "kylver-portal-thumbs";
 
-/// Maximum number of candidates sent to `org.kylver.Shell.PortalPicker` (matches
-/// `kylver-services::portal_picker`'s 256-candidate wire limit).
 pub const MAX_PICKER_CANDIDATES: usize = 256;
 
-/// Maximum byte length of `request_id` accepted by `org.kylver.Shell.PortalPicker`.
 pub const MAX_PICKER_REQUEST_ID_BYTES: usize = 256;
 
-/// Upper bound on sending `CancelPick` to `kylver-shell` after `Request.Close()`.
 const CANCEL_PICK_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Kind of shareable screen capture target offered in the portal source picker.
-///
-/// Mirrors `kylver_services::portal_picker::PortalSourceKind` (`"monitor"` / `"window"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PortalSourceKind {
-    /// Physical or virtual display output (`wl_output`).
     Monitor,
-    /// Open toplevel application window.
     Window,
 }
 
-/// Single selectable monitor or window candidate sent to `org.kylver.Shell.PortalPicker`.
-///
-/// Mirrors `kylver_services::portal_picker::PortalCandidate` 1:1.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortalCandidate {
-    /// Stable candidate identifier returned in `selected_ids` on confirmation.
     pub id: String,
-    /// Source category (`monitor` or `window`).
     pub kind: PortalSourceKind,
-    /// Primary display label (connector name or window title).
     pub title: String,
-    /// Secondary metadata line (e.g. resolution or application name).
     #[serde(default)]
     pub subtitle: String,
-    /// Application identifier for window candidates, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
-    /// Candidate width in pixels.
     #[serde(default)]
     pub width: u32,
-    /// Candidate height in pixels.
     #[serde(default)]
     pub height: u32,
-    /// Optional path to a downscaled `320×180` preview thumbnail PNG.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail_path: Option<String>,
 }
 
-/// JSON options payload sent to `org.kylver.Shell.PortalPicker.PickSources`.
-///
-/// Mirrors `kylver_services::portal_picker::PortalPickerOptions` 1:1.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortalPickerOptions {
-    /// Whether monitor sources are permitted.
     pub allow_monitors: bool,
-    /// Whether window sources are permitted.
     pub allow_windows: bool,
-    /// Whether the user may select multiple sources simultaneously.
     pub multiple: bool,
-    /// Whether the `"Remember this selection"` persistence toggle should be offered.
     pub allow_persist: bool,
-    /// Requested cursor mode bitmask (`1` Hidden, `2` Embedded, `4` Metadata).
     pub cursor_mode: u32,
 }
 
-/// Offered ScreenCast candidate pairing wire metadata with its Wayland [`CaptureTarget`].
 #[derive(Clone, Debug)]
 pub struct OfferedCandidate {
-    /// Wire candidate descriptor serialized into `candidates_json`.
     pub candidate: PortalCandidate,
-    /// Underlying Wayland capture target.
     pub target: CaptureTarget,
-    /// Logical/physical output metadata when this candidate is a monitor.
     pub output: Option<OutputCatalogEntry>,
-    /// Toplevel metadata when this candidate is a window.
     pub toplevel: Option<ToplevelCatalogEntry>,
 }
 
-/// Validated decision returned by [`validate_picker_response`] and [`run_picker_dialog`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PickerDecision {
-    /// User confirmed one or more validated candidate IDs.
     Selected {
-        /// Validated, deduplicated candidate IDs belonging to the offered set.
         selected_ids: Vec<String>,
-        /// Effective persistence consent (`true` only when both requested and allowed).
         persist: bool,
     },
-    /// User dismissed the picker or `Request.Close()` cancelled the operation.
     Cancelled,
 }
 
-/// Errors produced while preparing thumbnails, invoking `org.kylver.Shell.PortalPicker`, or
-/// validating the picker response.
 #[derive(Debug, Error)]
 pub enum PickerError {
-    /// Failed to serialize options or candidates to JSON, or parse `selected_ids_json`.
     #[error("portal picker JSON error: {0}")]
     Json(#[from] serde_json::Error),
-    /// Picker response contained empty, unknown, duplicate, disallowed, or multi-select tampered
-    /// candidate IDs.
     #[error("invalid portal picker selection: {0}")]
     InvalidSelection(String),
-    /// Refused to write thumbnails through a symlinked directory or file path.
     #[error("refusing symlink path for portal picker thumbnails: {0}")]
     SymlinkRefused(PathBuf),
-    /// Filesystem I/O error while creating or writing thumbnail files.
     #[error("portal picker thumbnail I/O error: {0}")]
     Io(#[from] io::Error),
-    /// Underlying `zbus` RPC failure calling `org.kylver.Shell.PortalPicker`.
     #[error("D-Bus call to {PORTAL_PICKER_BUS_NAME} failed: {0}")]
     Dbus(#[from] zbus::Error),
-    /// Picker backend is unavailable (for example, `kylver-shell` is not running).
     #[error("portal picker backend unavailable: {0}")]
     Unavailable(String),
 }
@@ -171,8 +100,6 @@ pub enum PickerError {
 mod storage;
 pub use storage::{ThumbnailDirGuard, default_thumbnail_root_dir, sanitize_request_id_for_path};
 
-/// Derives a valid `org.kylver.Shell.PortalPicker` `request_id` guaranteed to be non-empty, free
-/// of NUL/control characters, and strictly `<= MAX_PICKER_REQUEST_ID_BYTES` (`256` bytes).
 #[must_use]
 pub fn bound_picker_request_id(raw: &str) -> String {
     let cleaned: String = raw
@@ -211,12 +138,6 @@ pub fn bound_picker_request_id(raw: &str) -> String {
 mod catalog;
 pub use catalog::build_candidates_from_catalog;
 
-/// Captures fresh downscaled `320×180` PNG thumbnails for `offered` candidates into `thumb_dir`
-/// within a strict `budget` (normally [`THUMBNAIL_BUDGET`] = `250 ms`), offloading CPU-bound
-/// downscaling, PNG encoding, and file writes onto Tokio's blocking pool.
-///
-/// Any candidate whose snapshot times out, errors, or fails encoding gracefully keeps
-/// `thumbnail_path = None` so the picker opens immediately without blocking.
 pub async fn populate_thumbnails_with_budget<F, Fut>(
     offered: &mut [OfferedCandidate],
     thumb_dir: &ThumbnailDirGuard,
@@ -229,9 +150,6 @@ pub async fn populate_thumbnails_with_budget<F, Fut>(
     populate_thumbnails_with_budget_cancellable(offered, thumb_dir, budget, None, capture_fn).await;
 }
 
-/// Same as [`populate_thumbnails_with_budget`], additionally racing the entire thumbnail batch
-/// against an optional [`RequestCancelToken`] so `Request.Close()` aborts thumbnail capture
-/// immediately.
 pub async fn populate_thumbnails_with_budget_cancellable<F, Fut>(
     offered: &mut [OfferedCandidate],
     thumb_dir: &ThumbnailDirGuard,
@@ -253,8 +171,6 @@ pub async fn populate_thumbnails_with_budget_cancellable<F, Fut>(
 
 mod thumbnails;
 
-/// Convenience wrapper capturing fresh `320×180` candidate thumbnails from a live
-/// [`WaylandCaptureClient`] within [`THUMBNAIL_BUDGET`] (`250 ms`), raced against `cancel_token`.
 pub async fn populate_thumbnails_from_wayland(
     offered: &mut [OfferedCandidate],
     thumb_dir: &ThumbnailDirGuard,
@@ -275,19 +191,6 @@ pub async fn populate_thumbnails_from_wayland(
     .await;
 }
 
-/// Strictly validates the wire reply `(accepted, selected_ids_json, persist)` returned by
-/// `org.kylver.Shell.PortalPicker.PickSources` against `options` and the `offered` candidates.
-///
-/// Rejects tampered or out-of-policy responses:
-/// - Invalid JSON in `selected_ids_json`
-/// - Empty selection when `accepted == true`
-/// - Any candidate ID not present in `offered`
-/// - Duplicate candidate IDs
-/// - Multiple candidate IDs when `!options.multiple`
-/// - Any candidate whose [`PortalSourceKind`] is disallowed by `options`
-///
-/// # Errors
-/// Returns [`PickerError::Json`] or [`PickerError::InvalidSelection`] when validation fails.
 pub fn validate_picker_response(
     accepted: bool,
     selected_ids_json: &str,
@@ -356,14 +259,9 @@ fn validate_selected_ids(
     Ok(())
 }
 
-/// Boxed future alias returned by [`PortalPickerTransport`] implementations.
 pub type PickerFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, PickerError>> + Send + 'a>>;
 
-/// Transport abstraction for invoking `org.kylver.Shell.PortalPicker` (real session D-Bus client
-/// in production, deterministic mock in offline unit tests).
 pub trait PortalPickerTransport: Send + Sync {
-    /// Invokes `PickSources(request_id, app_id, options_json, candidates_json)` and returns the
-    /// raw wire reply `(accepted, selected_ids_json, persist)`.
     fn pick_sources<'a>(
         &'a self,
         request_id: &'a str,
@@ -372,20 +270,15 @@ pub trait PortalPickerTransport: Send + Sync {
         candidates_json: &'a str,
     ) -> PickerFuture<'a, (bool, String, bool)>;
 
-    /// Invokes `CancelPick(request_id)` to dismiss an in-flight picker dialog when
-    /// `org.freedesktop.impl.portal.Request.Close()` fires.
     fn cancel_pick<'a>(&'a self, request_id: &'a str) -> PickerFuture<'a, ()>;
 }
 
-/// Live session D-Bus client targeting `org.kylver.Shell.PortalPicker` at
-/// `/org/kylver/Shell/PortalPicker`.
 #[derive(Debug, Clone)]
 pub struct DbusPickerClient {
     connection: Connection,
 }
 
 impl DbusPickerClient {
-    /// Creates a new [`DbusPickerClient`] bound to an existing session D-Bus [`Connection`].
     #[must_use]
     pub fn new(connection: Connection) -> Self {
         Self { connection }
@@ -436,9 +329,6 @@ impl PortalPickerTransport for DbusPickerClient {
     }
 }
 
-/// High-level ScreenCast source picker helper that serializes options/candidates, races
-/// `PickSources` against [`RequestCancelToken`], invokes `CancelPick` on cancellation, and
-/// validates the returned candidate IDs against the offered list.
 pub async fn run_picker_dialog(
     transport: &dyn PortalPickerTransport,
     request_id: &str,

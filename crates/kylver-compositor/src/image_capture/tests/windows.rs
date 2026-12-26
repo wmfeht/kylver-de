@@ -167,7 +167,7 @@ pub(super) fn capture_green_window(
 ) -> (ConnectedTestClient, Session, wl_shm::WlShm) {
     // 3. Connect a privileged capturer client, bind ext_foreign_toplevel_list_v1 +
     //    ext_foreign_toplevel_image_capture_source_manager_v1 + ext_image_copy_capture_manager_v1,
-    //    and capture ONLY Window A ("target-green") through real Stage B wgpu (`llvmpipe`)!
+    //    and capture ONLY Window A ("target-green") through real wgpu (`llvmpipe`)!
     let mut capturer = connect(display, state);
     let cap_qh = capturer.queue.handle();
     let tl_handle_a = capturer

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Frozen-frame screenshot capture backdrop management, rendering, and readback.
-
 use std::collections::HashMap;
 
 use kylver_core::{OutputId, Rect};
@@ -38,7 +36,6 @@ use super::{
 
 const FROZEN_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
-/// A crop in logical coordinates, before applying the snapshot's freeze-time scale.
 pub(crate) struct FrozenScreenshot {
     pub output_id: OutputId,
     pub logical_output_dims: (u32, u32),
@@ -512,14 +509,11 @@ impl StageBSceneHost {
         })
     }
 
-    /// Returns `true` if at least one output currently has a frozen screenshot texture cached.
     #[must_use]
     pub(crate) fn has_frozen_frames(&self) -> bool {
         !self.frozen_outputs.is_empty() || !self.frozen_hdr_outputs.is_empty()
     }
 
-    /// Releases all frozen screenshot GPU textures and evicts any cached external bind group.
-    /// Returns `true` if any frozen textures were present and cleared.
     pub(crate) fn clear_frozen_frames(&mut self) -> bool {
         if self.frozen_outputs.is_empty() && self.frozen_hdr_outputs.is_empty() {
             return false;
@@ -532,14 +526,6 @@ impl StageBSceneHost {
         true
     }
 
-    /// Snapshots all enabled non-mirrored outputs (or the focused output fallback) into dedicated
-    /// GPU textures (`Rgba16Float` linear BT.2020 + tone-mapped `Rgba8Unorm` on HDR outputs,
-    /// `Rgba8Unorm` on SDR outputs) with `exclude_capture_ui: true` before `capture-overlay` takes
-    /// focus. Also captures a freeze-time cursor variant for any output under the pointer so
-    /// toggling "Include cursor" captures the exact pre-overlay cursor.
-    ///
-    /// # Errors
-    /// Returns [`GpuError`] if rendering any output snapshot fails.
     pub(crate) fn capture_frozen_frames_for_state(
         &mut self,
         state: &mut KylverState,
@@ -672,8 +658,6 @@ impl StageBSceneHost {
         Ok(())
     }
 
-    /// Reads a screenshot crop directly from the focused output's frozen snapshot texture (with
-    /// optional freeze-time cursor) when frozen screenshot mode is active.
     pub(crate) fn read_frozen_screenshot_sync(
         &mut self,
         panel_host: &MemfdPanelHost,
@@ -700,8 +684,6 @@ impl StageBSceneHost {
         ))
     }
 
-    /// Reads a linear optical BT.2020 FP16 screenshot crop directly from the output's frozen HDR
-    /// snapshot texture when frozen HDR screenshot mode is active.
     pub(crate) fn read_frozen_screenshot_f16_sync(
         &mut self,
         panel_host: &MemfdPanelHost,

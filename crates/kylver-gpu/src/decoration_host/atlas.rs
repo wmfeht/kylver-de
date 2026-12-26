@@ -4,7 +4,6 @@ use rune::text::{ATLAS_SIZE, Atlas};
 
 use crate::atlas_mirror::ATLAS_START_ROWS;
 
-/// Minimum CPU row allocation step matching Rune's `ATLAS_CPU_START_ROWS`.
 const ATLAS_CPU_START_ROWS: u32 = 128;
 
 #[derive(Default, PartialEq)]
@@ -16,11 +15,6 @@ struct AtlasRevision {
     dirty: Option<(u32, u32)>,
 }
 
-/// Host-side incremental mirror of an immutable [`rune::text::Atlas`] owned by `kylver-ssd`.
-///
-/// Tracks `rasterized()` and `resets()` counters plus GPU page-0 texture height so steady-state
-/// draws perform zero byte copies and zero GPU uploads while surviving `256 -> 512 -> 1024 -> 2048`
-/// texture growth and `GPU_LOST` resets cleanly.
 pub(super) struct LocalAtlasSync {
     pub(super) atlas: Atlas,
     pub(super) gpu_atlas_height: u32,

@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Compositor `ext-idle-notify-v1` (v2) server runtime and `zwp_idle_inhibit_manager_v1`
-//! inhibition tracking.
-//!
-//! Provides a pure virtual-clock core ([`IdleClockCore`]) for deterministic unit testing alongside
-//! [`IdleTracker`], which manages live `ext_idle_notification_v1` Wayland resources and
-//! reference-counted `zwp_idle_inhibitor_v1` surfaces on [`KylverState`].
-
 use std::{
     collections::{BTreeMap, HashMap},
     time::{Duration, Instant},
@@ -33,52 +26,30 @@ use crate::state::KylverState;
 mod inhibitors;
 mod timing;
 
-/// Protocol version advertised for `ext_idle_notifier_v1` (v2 adds
-/// `get_input_idle_notification`).
 pub const EXT_IDLE_NOTIFIER_VERSION: u32 = 2;
 
-/// Registers the `ext_idle_notifier_v1` (v2) Wayland global on `display_handle`.
 pub fn register_idle_notify_global(display_handle: &DisplayHandle) {
     display_handle
         .create_global::<KylverState, ExtIdleNotifierV1, ()>(EXT_IDLE_NOTIFIER_VERSION, ());
 }
 
-/// Stable compositor-internal identifier for a tracked `ext_idle_notification_v1` timer.
-///
-/// `IdleNotificationId(0)` is reserved for inert notification resources (for example when a client
-/// supplies an unknown `wl_seat`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IdleNotificationId(pub u64);
 
-/// Pure timer state tracked for a single `ext_idle_notification_v1` object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdleTimerEntry {
-    /// Minimum inactivity duration before transitioning to idle.
     pub timeout: Duration,
-    /// When `true` (`get_idle_notification`), active idle inhibitors prevent entering idle and
-    /// wake already-idled timers; when `false` (`get_input_idle_notification`), inhibitors are
-    /// ignored.
     pub respect_inhibitors: bool,
-    /// Timestamp of the most recent user activity, notification creation, or end of inhibition.
     pub last_activity: Instant,
-    /// Whether this notification has emitted `idled` and has not yet emitted `resumed`.
     pub is_idle: bool,
 }
 
-/// State transition produced by [`IdleClockCore`] for a tracked notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdleTransition {
-    /// Notification transitioned from active to idle (`ext_idle_notification_v1.idled`).
     Idled(IdleNotificationId),
-    /// Notification transitioned from idle back to active (`ext_idle_notification_v1.resumed`).
     Resumed(IdleNotificationId),
 }
 
-/// Pure virtual-clock state machine implementing `ext-idle-notify-v1` (v2) timing semantics.
-///
-/// Guarantees strict protocol event alternation (`idled` followed by `resumed`, never duplicate
-/// `idled` or spurious `resumed` prior to `idled`), zero-timeout support without underflow, and
-/// full timeout reset after idle inhibition ends.
 #[derive(Debug, Clone)]
 pub struct IdleClockCore {
     next_id: u64,
@@ -93,7 +64,6 @@ impl Default for IdleClockCore {
 }
 
 impl IdleClockCore {
-    /// Creates an empty [`IdleClockCore`] with idle inhibition inactive.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -103,38 +73,32 @@ impl IdleClockCore {
         }
     }
 
-    /// Returns `true` when at least one visible surface currently inhibits idle.
     #[must_use]
     pub const fn is_inhibited(&self) -> bool {
         self.inhibited
     }
 
-    /// Returns the number of tracked idle notifications.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` when no idle notifications are tracked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Looks up the timer entry for `id`, if present.
     #[must_use]
     pub fn entry(&self, id: IdleNotificationId) -> Option<&IdleTimerEntry> {
         self.entries.get(&id)
     }
 
-    /// Allocates the next non-zero monotonic [`IdleNotificationId`].
     pub fn allocate_id(&mut self) -> IdleNotificationId {
         let id = IdleNotificationId(self.next_id);
         self.next_id = self.next_id.saturating_add(1).max(1);
         id
     }
 
-    /// Inserts a new notification timer with a caller-allocated [`IdleNotificationId`].
     pub fn insert_with_id(
         &mut self,
         id: IdleNotificationId,
@@ -153,7 +117,6 @@ impl IdleClockCore {
         );
     }
 
-    /// Registers a new notification timer starting in the active (non-idle) state at `now`.
     pub fn add(
         &mut self,
         timeout: Duration,
@@ -165,55 +128,44 @@ impl IdleClockCore {
         id
     }
 
-    /// Removes the notification timer for `id`, returning `true` if it existed.
     pub fn remove(&mut self, id: IdleNotificationId) -> bool {
         self.entries.remove(&id).is_some()
     }
 }
 
-/// Compositor runtime coordinating `ext-idle-notify-v1` (v2) Wayland resources and
-/// reference-counted `zwp_idle_inhibit_manager_v1` inhibiting surfaces.
 #[derive(Debug, Default)]
 pub struct IdleTracker {
     clock: IdleClockCore,
     notifications: HashMap<IdleNotificationId, ExtIdleNotificationV1>,
     inhibiting_surfaces: HashMap<ObjectId, (WlSurface, usize)>,
-    /// Last effective roots, used to detect membership changes even while still inhibited.
     pub(crate) active_roots: Vec<ObjectId>,
 }
 
 impl IdleTracker {
-    /// Creates an empty [`IdleTracker`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Borrows the underlying pure [`IdleClockCore`].
     #[must_use]
     pub const fn clock(&self) -> &IdleClockCore {
         &self.clock
     }
 
-    /// Returns `true` when idle is currently inhibited by at least one visible surface.
     #[must_use]
     pub const fn is_inhibited(&self) -> bool {
         self.clock.is_inhibited()
     }
 
-    /// Returns the number of tracked `ext_idle_notification_v1` resources.
     #[must_use]
     pub fn notification_count(&self) -> usize {
         self.notifications.len()
     }
 
-    /// Allocates a new non-zero [`IdleNotificationId`] for Wayland resource initialization.
     pub fn allocate_notification_id(&mut self) -> IdleNotificationId {
         self.clock.allocate_id()
     }
 
-    /// Registers an initialized `ext_idle_notification_v1` resource with its timeout and
-    /// inhibitor policy.
     pub fn insert_notification(
         &mut self,
         id: IdleNotificationId,
@@ -227,14 +179,12 @@ impl IdleTracker {
         self.notifications.insert(id, resource);
     }
 
-    /// Removes a destroyed or disconnected `ext_idle_notification_v1` by [`IdleNotificationId`].
     pub fn remove_notification(&mut self, id: IdleNotificationId) -> bool {
         let removed_res = self.notifications.remove(&id).is_some();
         let removed_clock = self.clock.remove(id);
         removed_res || removed_clock
     }
 
-    /// Prunes any `ext_idle_notification_v1` resources whose client has disconnected.
     pub fn prune_dead_notifications(&mut self) -> usize {
         let dead: Vec<IdleNotificationId> = self
             .notifications
@@ -248,25 +198,18 @@ impl IdleTracker {
         dead.len()
     }
 
-    /// Records user input activity at `now`, emitting `ext_idle_notification_v1.resumed` to every
-    /// live notification that was previously idled.
     pub fn notify_activity(&mut self, now: Instant) {
         let _ = self.prune_dead_notifications();
         let transitions = self.clock.notify_activity(now);
         self.emit_transitions(&transitions);
     }
 
-    /// Updates effective idle inhibition state at `now`, emitting `resumed` to any live
-    /// inhibitor-respecting notifications that were idled when inhibition activates.
     pub fn set_inhibited(&mut self, inhibited: bool, now: Instant) {
         let _ = self.prune_dead_notifications();
         let transitions = self.clock.set_inhibited(inhibited, now);
         self.emit_transitions(&transitions);
     }
 
-    /// Prunes dead notifications, emits `ext_idle_notification_v1.idled` for any live
-    /// notifications whose timeout has elapsed at `now`, and returns the shortest remaining
-    /// [`Duration`] until the next pending deadline.
     pub fn poll(&mut self, now: Instant) -> Option<Duration> {
         let _ = self.prune_dead_notifications();
         let (transitions, next_deadline) = self.clock.poll(now);
@@ -274,8 +217,6 @@ impl IdleTracker {
         next_deadline
     }
 
-    /// Returns the shortest remaining [`Duration`] until the next live notification deadline at
-    /// `now` without mutating state.
     #[must_use]
     pub fn next_deadline(&self, now: Instant) -> Option<Duration> {
         self.clock.next_deadline_filtered(now, |id| {
@@ -437,7 +378,6 @@ mod test_client {
         Resumed,
     }
 
-    /// Bind only the globals used by each scenario, at its original protocol versions.
     #[derive(Default, PartialEq, Eq)]
     pub(super) enum Profile {
         #[default]

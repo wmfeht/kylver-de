@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Safe Freedesktop v1.2 Pango/HTML body-markup parser, bounded entity decoder, strict URL
-//! validator/linkifier, and browser origin lifter.
-
 use serde::{Deserialize, Serialize};
 
 mod browser;
@@ -18,37 +15,25 @@ const MAX_URL_LEN: usize = 2048;
 const MAX_TAG_SCAN_LEN: usize = MAX_URL_LEN + 64;
 const MAX_BR_SCAN_LEN: usize = 16;
 
-/// A single styled text span extracted from notification body markup.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkupSpan {
-    /// Decoded UTF-8 text content of this span.
     pub text: String,
-    /// Whether bold styling (`<b>`, `<strong>`) is active.
     #[serde(default)]
     pub bold: bool,
-    /// Whether italic styling (`<i>`, `<em>`) is active.
     #[serde(default)]
     pub italic: bool,
-    /// Whether underline styling (`<u>`) is active.
     #[serde(default)]
     pub underline: bool,
-    /// Whether strikethrough styling (`<s>`) is active.
     #[serde(default)]
     pub strikethrough: bool,
-    /// Validated hyperlink target (`http://`, `https://`, or `mailto:`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
 }
 
-/// Sanitized notification body representation containing rich spans, collapsed plain text, and an
-/// optional browser-lifted web origin (e.g. `"github.com"`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedBody {
-    /// Ordered styled text spans.
     pub spans: Vec<MarkupSpan>,
-    /// Collapsed single-line plain text representation.
     pub body_plain: String,
-    /// Optional origin host lifted from the leading line of browser notifications.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_origin: Option<String>,
 }
@@ -363,8 +348,6 @@ fn trim_trailing_url_punctuation(s: &str) -> &str {
     s.trim_end_matches(|last| balance.strip(last))
 }
 
-/// Parses a Freedesktop notification body string into a sanitized [`ParsedBody`] with styled
-/// spans, collapsed single-line plain text, and optional browser-lifted origin.
 #[must_use]
 pub fn parse_body(raw_body: &str, app_name: &str, desktop_entry: Option<&str>) -> ParsedBody {
     let normalized = raw_body.replace("\r\n", "\n").replace('\r', "\n");

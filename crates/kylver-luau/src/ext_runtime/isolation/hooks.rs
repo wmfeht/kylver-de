@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Panic-contained, non-blocking event, action, IPC, surface, and modal invocation methods for
-//! [`ExtensionHandle`].
-
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, mpsc};
@@ -152,7 +149,6 @@ where
 }
 
 impl ExtensionHandle {
-    /// Delivers a topic event synchronously on this extension's private mutex (panic-contained).
     pub fn deliver_event(&self, topic: &str, payload: &serde_json::Value) -> bool {
         if check_topic_capability(topic, |cap| self.manifest.has_capability(cap)).is_err() {
             return false;
@@ -185,8 +181,6 @@ impl ExtensionHandle {
         }
     }
 
-    /// Schedules an event on an isolated per-widget worker if idle, or coalesces it into the
-    /// bounded pending map when an earlier update for this widget is still running.
     pub fn spawn_event_if_idle(
         &self,
         topic: String,
@@ -196,11 +190,6 @@ impl ExtensionHandle {
         self.spawn_events_if_idle(vec![(topic, payload)], on_complete)
     }
 
-    /// Schedules a batch of events for a single extension in order on its isolated worker, or
-    /// coalesces them into the bounded pending map if an earlier job is still running.
-    ///
-    /// Re-checks `pending_events` after releasing the in-flight slot so events enqueued across
-    /// the release boundary are never stranded.
     pub fn spawn_events_if_idle(
         &self,
         events: Vec<(String, serde_json::Value)>,
@@ -236,8 +225,6 @@ impl ExtensionHandle {
         self.spawn_pending_worker(guard, on_complete)
     }
 
-    /// Schedules a latest-wins `on_config_changed` update on this extension's isolated worker if
-    /// idle, or stores it in the pending config slot to be drained as soon as the active job ends.
     pub fn spawn_config_if_idle(
         &self,
         new_config: serde_json::Value,
@@ -251,10 +238,6 @@ impl ExtensionHandle {
         self.spawn_pending_worker(guard, on_complete)
     }
 
-    /// Dispatches a UI action synchronously on this extension's private mutex (panic-contained).
-    ///
-    /// # Errors
-    /// Returns [`LuauError::InterruptTimeout`] or [`LuauError::ExtensionRuntime`].
     pub fn dispatch_action(
         &self,
         action_id: &str,
@@ -275,12 +258,6 @@ impl ExtensionHandle {
         self.unwrap_runtime_result("on_action", result)
     }
 
-    /// Runs a UI action on an isolated worker, waiting up to `wait_budget` so healthy clicks and
-    /// hovers land on the current frame while stalled actions never freeze the shell.
-    ///
-    /// Returns `true` if the action completed successfully within `wait_budget`. On timeout,
-    /// marks the widget stale, leaves the single in-flight worker running, and calls
-    /// `on_complete` when it eventually finishes.
     pub fn dispatch_action_with_timeout(
         &self,
         action_id: String,
@@ -330,10 +307,6 @@ impl ExtensionHandle {
         }
     }
 
-    /// Attempts a non-blocking `on_action` call without waiting on an in-flight VM.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if the action itself errors or times out.
     pub fn try_dispatch_action(
         &self,
         action_id: &str,
@@ -359,10 +332,6 @@ impl ExtensionHandle {
         self.unwrap_runtime_result("on_action", res).map(|()| true)
     }
 
-    /// Delivers `on_config_changed` synchronously on this extension's private mutex.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::InterruptTimeout`] or [`LuauError::ExtensionRuntime`].
     pub fn on_config_changed(&self, new_config: serde_json::Value) -> Result<(), LuauError> {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let mut ext = self.lock_instance();
@@ -379,11 +348,6 @@ impl ExtensionHandle {
         self.unwrap_runtime_result("on_config_changed", result)
     }
 
-    /// Dispatches an IPC command synchronously on this extension's private mutex.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::IpcTargetNotFound`], [`LuauError::InterruptTimeout`], or
-    /// [`LuauError::ExtensionRuntime`].
     pub fn on_ipc(
         &self,
         target: &str,
@@ -393,10 +357,6 @@ impl ExtensionHandle {
         self.invoke_ipc(target, action, args, false)
     }
 
-    /// Dispatches an IPC command without blocking if this extension's VM is currently busy.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] on re-entrancy, busy VM, timeout, or runtime failure.
     pub fn try_on_ipc(
         &self,
         target: &str,
@@ -406,13 +366,10 @@ impl ExtensionHandle {
         self.invoke_ipc(target, action, args, true)
     }
 
-    /// Non-blocking panel render returning a compact stale badge if the widget VM is busy.
     pub fn try_render_panel(&self, panel_ctx: &PanelCtx) -> Option<ViewNode> {
         self.render_panel_with_timeout(panel_ctx, DEFAULT_BAR_RENDER_WAIT, || {})
     }
 
-    /// Renders a panel on an isolated worker bounded by `wait_budget`, returning a stale badge on
-    /// timeout and invoking `on_complete` when the worker finishes.
     pub fn render_panel_with_timeout(
         &self,
         panel_ctx: &PanelCtx,
@@ -429,13 +386,10 @@ impl ExtensionHandle {
         )
     }
 
-    /// Non-blocking HUD render returning `None` if the widget VM is busy.
     pub fn try_render_hud(&self, overlay_ctx: &OverlayCtx) -> Option<ViewNode> {
         self.render_hud_with_timeout(overlay_ctx, DEFAULT_BAR_RENDER_WAIT, || {})
     }
 
-    /// Renders a HUD overlay on an isolated worker bounded by `wait_budget`, returning `None` on
-    /// timeout and invoking `on_complete` when the worker finishes.
     pub fn render_hud_with_timeout(
         &self,
         overlay_ctx: &OverlayCtx,
@@ -452,13 +406,10 @@ impl ExtensionHandle {
         )
     }
 
-    /// Non-blocking modal render returning a compact stale badge if the widget VM is busy.
     pub fn try_render_modal(&self, ctx: &ModalCtx) -> Option<ViewNode> {
         self.render_modal_with_timeout(ctx, DEFAULT_BAR_RENDER_WAIT, || {})
     }
 
-    /// Renders a modal on an isolated worker bounded by `wait_budget`, returning a stale badge on
-    /// timeout and invoking `on_complete` when the worker finishes.
     pub fn render_modal_with_timeout(
         &self,
         ctx: &ModalCtx,
@@ -475,7 +426,6 @@ impl ExtensionHandle {
         )
     }
 
-    /// Invokes a modal's `on_open` hook on its private mutex (panic-contained).
     pub fn on_modal_open(
         &self,
         args: serde_json::Value,
@@ -511,7 +461,6 @@ impl ExtensionHandle {
         })
     }
 
-    /// Invokes a modal's `on_close` hook without blocking if its VM is currently stuck.
     pub fn try_on_modal_close(&self, reason: &str) {
         let Ok(mut ext) = self.instance.try_lock() else {
             return;
@@ -537,7 +486,6 @@ impl ExtensionHandle {
         }
     }
 
-    /// Dispatches a keyboard event to a modal without blocking if its VM is currently stuck.
     pub fn try_on_modal_key_with_reveal(
         &self,
         key_event: serde_json::Value,

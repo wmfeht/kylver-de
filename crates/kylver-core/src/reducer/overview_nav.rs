@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Overview selection, 2D grid/section navigation, camera scrolling, and filter query editing.
-
 use crate::geometry::WindowId;
 use crate::overview::{
     MAX_OVERVIEW_FILTER_CHARS, OverviewCardGeometry, OverviewDirection, OverviewItemId,

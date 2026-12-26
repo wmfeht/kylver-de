@@ -14,26 +14,17 @@ use super::{PolkitHelperConfig, ServiceError, validate_block_device_path};
 
 const MAX_STDERR_BYTES: usize = 4096;
 
-/// Parsed message emitted on stdout by `polkit-agent-helper-1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HelperLine {
-    /// PAM prompt requesting masked user input (`PAM_PROMPT_ECHO_OFF`).
     PamPromptEchoOff(String),
-    /// PAM prompt requesting visible user input (`PAM_PROMPT_ECHO_ON`).
     PamPromptEchoOn(String),
-    /// PAM error message (`PAM_ERROR_MSG`).
     PamErrorMsg(String),
-    /// Informational PAM message (`PAM_TEXT_INFO`).
     PamTextInfo(String),
-    /// Authentication succeeded (`SUCCESS`).
     Success,
-    /// Authentication failed (`FAILURE`).
     Failure,
-    /// Unrecognized line emitted by the helper.
     Unknown(String),
 }
 
-/// Parses a single stdout line from `polkit-agent-helper-1`.
 #[must_use]
 pub fn parse_helper_line(line: &str) -> HelperLine {
     let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -58,23 +49,16 @@ pub fn parse_helper_line(line: &str) -> HelperLine {
     HelperLine::Unknown(trimmed.to_owned())
 }
 
-/// Outcome of a single authentication or drive-unlock attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubmitOutcome {
-    /// Credentials were accepted and the prompt has been completed.
     Succeeded,
-    /// Credentials were rejected; the prompt remains active in error state for retry.
     Failed(String),
-    /// The attempt was cancelled before completion.
     Cancelled,
 }
 
-/// Guarded byte buffer that overwrites its contents with zeroes on [`Self::zeroize_now`] or
-/// [`Drop`], and always redacts its contents in [`fmt::Debug`].
 pub struct SecretBytes(Vec<u8>);
 
 impl SecretBytes {
-    /// Wraps raw secret bytes from `secret`, zeroizing the source [`String`] buffer.
     #[must_use]
     pub fn from_string(mut secret: String) -> Self {
         let bytes = std::mem::take(&mut secret).into_bytes();
@@ -82,19 +66,16 @@ impl SecretBytes {
         Self(bytes)
     }
 
-    /// Wraps an owned byte vector for automatic zeroization on drop.
     #[must_use]
     fn from_vec(bytes: Vec<u8>) -> Self {
         Self(bytes)
     }
 
-    /// Returns a read-only view of the secret bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
-    /// Immediately overwrites every byte in the buffer with `0` and clears the length.
     pub fn zeroize_now(&mut self) {
         self.0.zeroize();
     }

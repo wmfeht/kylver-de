@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Persistent per-workspace and per-output layout selection (`~/.config/kylver/layouts.toml`) with
-//! atomic saves and safe normalization.
-
 use std::{
     collections::BTreeMap,
     fs,
@@ -56,10 +53,6 @@ impl WorkspaceLayoutConfig {
         default_layouts_config_path()
     }
 
-    /// Parses [`WorkspaceLayoutConfig`] from a TOML string and normalizes entries.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::LayoutConfigParse`] if the TOML syntax or field types are invalid.
     pub fn from_toml_str(raw: &str) -> Result<Self, LuauError> {
         let parsed: RawWorkspaceLayoutsFile =
             toml::from_str(raw).map_err(|source| LuauError::LayoutConfigParse {
@@ -94,12 +87,6 @@ impl WorkspaceLayoutConfig {
         out
     }
 
-    /// Loads `layouts.toml` from `path`, returning `Ok(Self::default())` when the file does not
-    /// exist yet.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::Io`] or [`LuauError::LayoutConfigParse`] if reading or parsing an
-    /// existing file fails.
     pub fn load_from_path(path: &Path) -> Result<Self, LuauError> {
         if !path.is_file() {
             return Ok(Self::default());
@@ -134,10 +121,6 @@ impl WorkspaceLayoutConfig {
         }
     }
 
-    /// Persists a normalized copy of `self` atomically to `path`.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::Io`] if disk persistence fails.
     pub fn save_atomic(&self, path: &Path) -> Result<(), LuauError> {
         let text = self.to_toml_string_pretty();
         write_file_atomic(path, text.as_bytes())

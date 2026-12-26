@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Unit tests for HDR IPC commands, JSON `ClearableF32` semantics, and snapshot schemas.
-
 use kylver_tokens::hdr::{
     CaptureHdrPatch, ClearableF32, HdrContentPatch, HdrPatchField, MatchPattern, OutputHdrPatch,
     OutputPatchField, RecordingColorMode, SaveScopeAvailability, ScreenshotColorMode,

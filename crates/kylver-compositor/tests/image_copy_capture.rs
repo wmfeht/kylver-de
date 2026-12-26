@@ -1,17 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end integration tests for `ext-image-capture-source-v1`, `ext-image-copy-capture-v1`,
-//! and upgraded multi-output `zwlr_screencopy_v1` on headless and Stage B `llvmpipe`:
-//! - Output capture (`wl_shm` round-trip verifying Stage B rendered pixels, `transform`, `damage`,
-//!   `presentation_time`, `ready`, and damage-paced parking)
-//! - Single-window isolated toplevel capture verifying sibling window & shell panel pixels do NOT
-//!   bleed into captured pixels
-//! - Resize `BufferConstraints` recovery
-//! - Toplevel close `stopped()`
-//! - Cursor session `enter` / `position` / `hotspot` / `leave` + cursor frame capture & protocol
-//!   errors
-//! - Upgraded `zwlr_screencopy_v1` `wl_output` resolution & stale/invalid output failure
-
 mod common;
 #[path = "image_copy_capture/events.rs"]
 mod events;
@@ -85,9 +73,7 @@ use wayland_protocols::{
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 
-// ---------------------------------------------------------------------------
 // Unified Wayland capture/app/shell test client
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
 struct ForeignRecord {
@@ -410,9 +396,7 @@ impl Window {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 1. Output capture (`wl_shm` round-trip on Stage B `llvmpipe`)
-// ---------------------------------------------------------------------------
+// 1. Output capture (`wl_shm` round-trip on `llvmpipe`)
 
 #[test]
 fn output_capture_wl_shm_verifies_rendered_pixels_transform_damage_presentation_time_and_ready() {
@@ -441,7 +425,7 @@ fn output_capture_wl_shm_verifies_rendered_pixels_transform_damage_presentation_
     cap.pump(&mut display, &mut state);
 
     check_output_constraints(&cap.state.sessions[sess_slot], (out_w, out_h));
-    // Submit frame 1 and render through real Stage B Vulkan/wgpu (`llvmpipe`).
+    // Submit frame 1 and render through real Vulkan/wgpu (`llvmpipe`).
     let (mut shm_file1, _pool1, buf1) = create_shm_buffer(
         &cap.state.shm.clone().expect("shm"),
         &cap_qh,
@@ -548,9 +532,7 @@ fn check_output_frame(f1: &FrameRecord, shm_file1: &mut File, (out_w, out_h): (u
         "output capture must contain real Stage B rendered orange window pixels, got BGRA={sampled_bgra:?}"
     );
 }
-// ---------------------------------------------------------------------------
 // 2. Single-window isolated toplevel capture (zero sibling / panel bleed)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn single_window_isolated_toplevel_capture_blocks_sibling_and_shell_panel_bleed() {
@@ -756,9 +738,7 @@ fn check_isolated_target(display: &mut Display<KylverState>, state: &mut KylverS
     }
 }
 
-// ---------------------------------------------------------------------------
 // 3. Resize `BufferConstraints` recovery & toplevel close `stopped()`
-// ---------------------------------------------------------------------------
 
 #[test]
 fn resize_buffer_constraints_recovery_and_toplevel_close_emit_stopped() {
@@ -891,9 +871,7 @@ fn check_toplevel_close(
     );
 }
 
-// ---------------------------------------------------------------------------
 // 4. Cursor session `enter` / `position` / `hotspot` / `leave` + protocol errors
-// ---------------------------------------------------------------------------
 
 #[test]
 fn cursor_session_events_cursor_frame_capture_and_protocol_errors() {
@@ -1107,9 +1085,7 @@ fn check_frame_errors(display: &mut Display<KylverState>, state: &mut KylverStat
     }
 }
 
-// ---------------------------------------------------------------------------
 // 5. Upgraded `zwlr_screencopy_v1` `wl_output` resolution & stale/OOB failure
-// ---------------------------------------------------------------------------
 
 #[test]
 fn upgraded_zwlr_screencopy_v1_resolves_wl_output_and_fails_on_stale_or_invalid_output() {
@@ -1144,9 +1120,7 @@ fn upgraded_zwlr_screencopy_v1_resolves_wl_output_and_fails_on_stale_or_invalid_
     manager.check_stale(&mut display, &mut state);
 }
 
-// ---------------------------------------------------------------------------
 // 6. Inactive-workspace toplevel screencast exempts frame callback throttling
-// ---------------------------------------------------------------------------
 
 #[test]
 fn inactive_workspace_toplevel_screencast_receives_active_frame_callbacks_and_continuous_frames() {

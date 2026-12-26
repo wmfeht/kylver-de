@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Synchronous offscreen RGBA readback with padded GPU rows.
-
 use std::sync::mpsc;
 
 use super::geometry::PhysicalSize;
@@ -9,16 +7,6 @@ use super::{SceneCompositor, SceneFrame, SceneResources};
 use crate::{GpuError, VulkanHostContext};
 
 impl SceneCompositor {
-    /// Convenience offscreen helper that renders `frame` into a temporary `Rgba8Unorm` texture in
-    /// **one** `CommandEncoder` / `queue.submit`, reads back tightly packed RGBA8 pixels, and
-    /// returns them (`output_width * output_height * 4` bytes).
-    ///
-    /// Intended for headless `llvmpipe` pixel verification tests and deterministic software
-    /// rendering checks.
-    ///
-    /// # Errors
-    /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`],
-    /// [`GpuError::RendererInit`], or [`GpuError::Poll`].
     pub fn render_offscreen_rgba(
         &mut self,
         ctx: &VulkanHostContext,
@@ -66,11 +54,6 @@ impl SceneCompositor {
     }
 }
 
-/// Reads back an `Rgba8Unorm` / `Bgra8Unorm` (4 bytes/pixel) `wgpu::Texture` created with
-/// `COPY_SRC` into tightly packed bytes (`width * height * 4`).
-///
-/// # Errors
-/// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`], or [`GpuError::Poll`].
 pub fn readback_texture_rgba(
     ctx: &VulkanHostContext,
     texture: &wgpu::Texture,
@@ -80,14 +63,6 @@ pub fn readback_texture_rgba(
     readback_texture_bytes(ctx, texture, width, height, 4)
 }
 
-/// Reads back an `Rgba16Float` (8 bytes/pixel) `wgpu::Texture` created with `COPY_SRC`, converting
-/// each IEEE 754 binary16 channel via [`f16_to_f32`] into `[r, g, b, a]` `f32` pixels
-/// (`width * height` entries).
-///
-/// # Errors
-/// Returns [`GpuError::SurfacePresent`] if `texture.format()` is not
-/// [`wgpu::TextureFormat::Rgba16Float`], or [`GpuError::DeviceLost`],
-/// [`GpuError::InvalidDimensions`], or [`GpuError::Poll`].
 pub fn readback_texture_rgba_f32(
     ctx: &VulkanHostContext,
     texture: &wgpu::Texture,
@@ -116,14 +91,6 @@ pub fn readback_texture_rgba_f32(
         .collect())
 }
 
-/// Reads back an `Rgb10a2Unorm` (4 bytes/pixel) `wgpu::Texture` created with `COPY_SRC`, unpacking
-/// each little-endian `A2B10G10R10` word via [`unpack_rgb10a2`] into integer `[r, g, b, a]` codes
-/// (`r, g, b` in `0..=1023`, `a` in `0..=3`; `width * height` entries).
-///
-/// # Errors
-/// Returns [`GpuError::SurfacePresent`] if `texture.format()` is not
-/// [`wgpu::TextureFormat::Rgb10a2Unorm`], or [`GpuError::DeviceLost`],
-/// [`GpuError::InvalidDimensions`], or [`GpuError::Poll`].
 pub fn readback_texture_rgb10a2(
     ctx: &VulkanHostContext,
     texture: &wgpu::Texture,
@@ -145,8 +112,6 @@ pub fn readback_texture_rgb10a2(
         .collect())
 }
 
-/// Converts an IEEE 754 binary16 (`f16`) bit pattern to `f32` without loss, preserving signed
-/// zero, subnormals, normals, infinities, and NaN payloads.
 #[must_use]
 pub fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
@@ -176,8 +141,6 @@ pub fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(out_bits)
 }
 
-/// Unpacks a little-endian `Rgb10a2Unorm` (`A2B10G10R10`) packed 32-bit texel into integer
-/// `[r, g, b, a]` codes (`r, g, b` in `0..=1023`, `a` in `0..=3`).
 #[must_use]
 pub const fn unpack_rgb10a2(packed: u32) -> [u16; 4] {
     [

@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Smithay Wayland/DRM/KMS/input compositor host wiring the pure reducer (`kylver-core`),
-//! Luau layout plugins (`kylver-luau`), in-compositor Rune SSD (`kylver-ssd`), `kylver_shell_v1`
-//! server (`kylver-protocol`), and the single-pass Vulkan/`wgpu` pipeline (`kylver-gpu`).
-
 pub mod autostart;
 pub mod backend;
 pub mod capture;
@@ -81,22 +77,14 @@ pub use stash::{
     WorkspaceConfig,
 };
 
-/// Compositor execution backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
-    /// Bare-metal Linux TTY backend (DRM/KMS + GBM + Vulkan/`wgpu` + Direct Scanout + `libseat`
-    /// + `libinput`).
     Drm,
-    /// Windowed nested dev backend (`winit` + `wgpu::Surface` Stage B Vulkan pipeline).
     Nested,
-    /// Headless Wayland server backend (`calloop`, no GPU/display required).
     Headless,
 }
 
 impl BackendKind {
-    /// Automatically chooses [`Self::Nested`] when launched inside an existing Wayland or X11
-    /// session (`WAYLAND_DISPLAY` or `DISPLAY` is set), and [`Self::Drm`] when launched directly
-    /// from a bare Linux TTY.
     #[must_use]
     pub fn detect_default() -> Self {
         let wayland = std::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty());
@@ -104,7 +92,6 @@ impl BackendKind {
         Self::detect_default_from_env(wayland.is_some(), x11.is_some())
     }
 
-    /// Pure environment helper backing [`Self::detect_default`].
     #[must_use]
     pub const fn detect_default_from_env(has_wayland: bool, has_x11: bool) -> Self {
         if has_wayland || has_x11 {
@@ -115,66 +102,29 @@ impl BackendKind {
     }
 }
 
-/// Configuration for starting the `kylver` compositor.
 #[derive(Debug, Clone)]
 pub struct CompositorConfig {
-    /// Execution backend to start.
     pub backend: BackendKind,
-    /// Explicit Wayland socket name (`WAYLAND_DISPLAY`), or `None` to auto-assign.
     pub socket_name: Option<String>,
-    /// Initial output dimensions in logical pixels.
     pub initial_size: Size,
-    /// Optional command + arguments to spawn once the Wayland socket is listening.
     pub spawn_command: Vec<String>,
-    /// Optional path where the bound `WAYLAND_DISPLAY` socket name is written on readiness.
     pub ready_file: Option<PathBuf>,
-    /// Optional explicit directory searched for `.luau` layout plugins.
     pub layouts_dir: Option<PathBuf>,
-    /// Optional explicit directory searched for `.luau` workflow/keybind plugins.
     pub workflows_dir: Option<PathBuf>,
-    /// Active layout plugin ID (defaults to `"kylver.master"`).
     pub active_layout: Option<String>,
-    /// Optional explicit Unix domain socket path for `kylverctl` control IPC.
     pub control_socket: Option<PathBuf>,
-    /// Optional explicit per-user `theme.toml` override path (primarily for isolated tests; when
-    /// `None`, loads from `/usr/share/kylver/theme.toml` and `~/.config/kylver/theme.toml`).
     pub user_theme_path: Option<PathBuf>,
-    /// Optional explicit per-user `keybinds.toml` override path (primarily for isolated tests;
-    /// when `None`, loads from `$XDG_CONFIG_HOME/kylver/keybinds.toml` /
-    /// `~/.config/kylver/keybinds.toml`).
     pub keybinds_path: Option<PathBuf>,
-    /// Optional explicit path for `kylver-settings`'s single-instance Unix socket (primarily for
-    /// isolated tests; when `None`, uses `$XDG_RUNTIME_DIR/kylver-settings.sock`).
     pub settings_socket_path: Option<PathBuf>,
-    /// Ownership and trust policy for the out-of-process `kylver-shell` daemon.
     pub shell_ownership: ShellOwnershipMode,
-    /// Optional explicit path to the `kylver-shell` executable used for spawning
-    /// ([`ShellOwnershipMode::CompositorOwned`]) and `SO_PEERCRED` canonical path verification
-    /// ([`ShellOwnershipMode::ExternalSystemd`]).
     pub shell_binary: Option<PathBuf>,
     pub broker_binary: Option<PathBuf>,
-    /// Whether `kylver` was launched as a full login session entrypoint (`--session`).
     pub session_mode: bool,
-    /// Whether `systemd --user` supervision (`kylver-session.target`) may be used when
-    /// [`Self::session_mode`] is `true`.
     pub allow_systemd_session: bool,
-    /// Whether to run the native Freedesktop XDG autostart runner after readiness in non-headless
-    /// standalone sessions (skipped automatically if `xdg-desktop-autostart.target` is active).
     pub enable_autostart: bool,
-    /// Whether to probe/unlock `gnome-keyring-daemon` on startup and merge whitelisted environment
-    /// variables (`GNOME_KEYRING_CONTROL`, `GNOME_KEYRING_PID`, `SSH_AUTH_SOCK`) into
-    /// [`session::SessionEnv`].
     pub enable_keyring: bool,
-    /// Optional explicit DRM frame scheduling mode override (`adaptive` or `immediate`). When
-    /// `None`, loads from layered `shell.toml` / `kylver.toml` configuration (defaulting to
-    /// [`FrameSchedulingMode::Adaptive`]).
     pub frame_scheduling: Option<FrameSchedulingMode>,
-    /// Optional explicit DRM late-latch render margin override in microseconds (clamped to
-    /// `500..=3000` µs). When `None`, loads from layered `shell.toml` / `kylver.toml`
-    /// configuration (or uses the rolling per-output EMA when unset).
     pub render_margin_us: Option<u32>,
-    /// Publish session environment variables to the host's `systemd --user` and D-Bus activation
-    /// environments in nested mode, snapshotting and restoring prior values on exit.
     pub publish_activation_env: bool,
 }
 
@@ -207,17 +157,6 @@ impl Default for CompositorConfig {
     }
 }
 
-/// Runs the compositor on the current thread until shutdown.
-///
-/// When [`CompositorConfig::session_mode`] is `true`, delegates first to
-/// [`session::run_session_entry`]: if `systemd --user` and `kylver.service` are available (and
-/// [`CompositorConfig::allow_systemd_session`] is `true`), supervises `kylver-session.target`
-/// until exit; otherwise falls through to standalone in-process execution with
-/// [`ShellOwnershipMode::CompositorOwned`].
-///
-/// # Errors
-/// Returns an error if session bootstrap or the selected backend fails to initialize or encounters
-/// a fatal loop error.
 pub fn run(mut config: CompositorConfig) -> anyhow::Result<()> {
     if config.session_mode {
         let signal_watcher = signals::ShutdownSignalWatcher::new()

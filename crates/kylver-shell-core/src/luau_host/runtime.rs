@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded synchronous bridge to async service operations.
-
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread;

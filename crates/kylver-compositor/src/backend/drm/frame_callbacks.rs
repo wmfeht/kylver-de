@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Frame callback interval/pacing math, visible surface traversal, and overlay/panel `frame_done`
-//! delivery.
-
 use std::{cell::Cell, time::Duration};
 
 use kylver_core::{OutputId, WindowId};
@@ -22,7 +19,6 @@ pub(super) fn drm_frame_interval(refresh_mhz: u32) -> Duration {
     Duration::from_micros((1_000_000_000 / hz_milli).max(1_000))
 }
 
-/// VRR and async-tearing state inputs for idle `wl_surface.frame` callback pacing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct IdleFramePacingSources {
     pub(super) vrr_active: bool,
@@ -31,7 +27,6 @@ pub(super) struct IdleFramePacingSources {
     pub(super) async_flip_post_flip_ready: bool,
 }
 
-/// Combined idle `wl_surface.frame` callback pacing state for an output without an in-flight flip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct IdleFrameCallbackPacing {
     pub(super) refresh_mhz: u32,
@@ -40,7 +35,6 @@ pub(super) struct IdleFrameCallbackPacing {
 }
 
 impl IdleFrameCallbackPacing {
-    /// Combines VRR and Direct Scanout asynchronous tearing state into an idle pacing descriptor.
     #[must_use]
     pub(super) const fn from_sources(refresh_mhz: u32, src: IdleFramePacingSources) -> Self {
         let unpaced_present_active = src.vrr_active || src.direct_scanout_tearing_active;
@@ -57,14 +51,6 @@ impl IdleFrameCallbackPacing {
         self.unpaced_present_active && self.post_flip_immediate_available
     }
 
-    /// Returns the minimum wait interval before delivering idle/empty-damage `wl_surface.frame`
-    /// callbacks on an output with no in-flight page flip (`!vblank_pending`).
-    ///
-    /// Damaged frames always deliver `wl_surface.frame` callbacks immediately upon flip completion
-    /// in `DrmEvent::VBlank`. When VRR or Direct Scanout asynchronous tearing is active, the first
-    /// post-flip idle callback is also permitted immediately (`post_flip_immediate_available`),
-    /// while repeated empty-damage-only loops without an intervening flip are rate-limited to
-    /// `drm_frame_interval(refresh_mhz)` so idle `requestAnimationFrame` loops never busy-spin.
     #[must_use]
     pub(super) fn interval(self) -> Duration {
         if self.allow_immediate() {
@@ -74,13 +60,11 @@ impl IdleFrameCallbackPacing {
         }
     }
 
-    /// Computes the remaining sleep duration before idle `wl_surface.frame` callbacks are due.
     #[must_use]
     pub(super) fn wait(self, elapsed_since_last_cb: Duration) -> Duration {
         self.interval().saturating_sub(elapsed_since_last_cb)
     }
 
-    /// Returns `true` when idle `wl_surface.frame` callbacks should be delivered now.
     #[must_use]
     pub(super) fn should_send(self, elapsed_since_last_cb: Duration) -> bool {
         self.allow_immediate() || elapsed_since_last_cb >= drm_frame_interval(self.refresh_mhz)
@@ -153,9 +137,6 @@ pub(super) fn pointer_belongs_to_output(state: &KylverState, output_id: OutputId
     }
 }
 
-/// Returns `true` if `win_id` is currently targeted by an active toplevel capture session, is NOT
-/// already on `output_id`'s active workspace, and belongs to `output_id` (falling back to the
-/// primary output when its owning output is disabled or mirrored).
 fn captured_off_workspace_window_belongs_to_output(
     state: &KylverState,
     win_id: WindowId,
@@ -334,8 +315,6 @@ fn visit_locked_surfaces_for_output(
     false
 }
 
-/// Visits every visible or actively captured Wayland surface associated with `output_id`,
-/// short-circuiting as soon as `visitor` returns `true`.
 fn visit_visible_surfaces_for_output(
     state: &KylverState,
     output_id: OutputId,
@@ -348,8 +327,6 @@ fn visit_visible_surfaces_for_output(
         || visit_output_auxiliary_surfaces(state, output_id, &mut visitor)
 }
 
-/// Returns `true` if any visible or actively captured Wayland surface associated with `output_id`
-/// currently has pending `wl_surface.frame` callbacks waiting to be signaled.
 pub(super) fn has_visible_pending_frame_callbacks_for_output(
     state: &KylverState,
     output_id: OutputId,
@@ -357,10 +334,6 @@ pub(super) fn has_visible_pending_frame_callbacks_for_output(
     visit_visible_surfaces_for_output(state, output_id, surface_tree_has_frame_callbacks)
 }
 
-/// Sends `wl_surface.frame` callbacks strictly for surfaces visible on `output_id` (plus any
-/// off-workspace toplevels assigned to `output_id` that are actively being captured), allowing
-/// mixed-refresh outputs (e.g. `144 Hz` + `60 Hz`) to pace clients independently on each CRTC's
-/// own VBlank without throttling active toplevel screencasts.
 pub(super) fn send_visible_frame_callbacks_for_output(
     state: &KylverState,
     output_id: OutputId,
@@ -381,9 +354,6 @@ pub(super) fn send_visible_frame_callbacks_for_output(
     });
 }
 
-/// Emits deferred `kylver_shell_panel_v1.frame_done` acknowledgements for promoted KMS overlay
-/// panels that are still alive, preventing shell clients from stalling when a pending VBlank is
-/// cancelled or completed.
 pub(super) fn flush_overlay_frame_dones(state: &KylverState, dones: Vec<(PanelId, u32, u32)>) {
     for (panel_id, slot_idx, frame_seq) in dones {
         if let Some(panel) = state.shell.panel(panel_id)

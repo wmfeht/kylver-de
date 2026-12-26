@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Hybrid Wayland/systemd window stash suspend/freeze/thaw orchestration on [`KylverState`].
-
 use std::{
     collections::HashSet,
     os::unix::io::AsFd,
@@ -24,44 +22,27 @@ use super::KylverState;
 use super::stash_resume::unset_wayland_suspended_if_set;
 
 impl KylverState {
-    /// Returns `true` if `xdg_wm_base::ping` hung-client checks should be sent for `id`.
-    ///
-    /// Always returns `false` for `ProcessFrozen` stashed windows so frozen clients are never
-    /// falsely flagged as unresponsive.
     #[must_use]
     pub fn should_ping_window(&self, id: WindowId) -> bool {
         !self.stash.is_window_frozen(id)
     }
 
-    /// Returns the shortest remaining duration until any stashed window's 250 ms freeze grace timer
-    /// expires at `now`.
     #[must_use]
     pub fn next_stash_freeze_deadline(&self, now: Instant) -> Option<Duration> {
         self.stash.next_deadline(now)
     }
 
-    /// Ingests an [`kylver_protocol::ipc::ActivitySnapshot`] pushed from `kylver-shell` over
-    /// `kylver_shell_v1` v6 and re-evaluates all stashed windows.
     pub fn on_shell_activity_snapshot(&mut self, snapshot: kylver_protocol::ipc::ActivitySnapshot) {
         self.stash.on_activity_snapshot(snapshot);
         self.reevaluate_stashed_windows();
     }
 
-    /// Shell-restart fail-safe: marks the shell activity snapshot stale so all new `FreezeUnit`
-    /// transitions hold at `WaylandSuspended` until a fresh `sync_activity_snapshot` arrives.
     pub fn on_shell_activity_disconnected(&mut self) {
         self.stash.on_shell_disconnected();
         self.clear_hdr_ab_compare_and_notify();
         self.clear_active_hdr_popover_target();
     }
 
-    /// Flushes outgoing Wayland events to all clients, explicitly probing per-client flush status
-    /// for any `ClientId` currently owning a `ProcessFrozen` stashed window so sustained
-    /// `WouldBlock` (`EAGAIN`) backpressure proactively thaws that client instead of letting
-    /// `wayland-server` disconnect it.
-    ///
-    /// # Errors
-    /// Returns any non-`WouldBlock` I/O error returned by `display.flush_clients()`.
     pub fn flush_display_clients(&mut self, display: &mut Display<Self>) -> std::io::Result<()> {
         let frozen_clients = self.frozen_window_client_ids();
         for client_id in frozen_clients {
@@ -90,8 +71,6 @@ impl KylverState {
             .map(|c| c.id())
     }
 
-    /// Returns distinct Wayland [`ClientId`]s that currently own at least one `ProcessFrozen`
-    /// window.
     fn frozen_window_client_ids(&self) -> Vec<ClientId> {
         let mut seen: HashSet<ClientId> = HashSet::new();
         let mut out = Vec::new();
@@ -105,8 +84,6 @@ impl KylverState {
         out
     }
 
-    /// Records a per-client `WouldBlock` (`EAGAIN`) flush event for `client_id` and proactively
-    /// thaws its `ProcessFrozen` windows once backpressure becomes sustained.
     pub fn on_frozen_client_flush_would_block(&mut self, client_id: &ClientId) {
         let windows_for_client: Vec<WindowId> = self
             .stash
@@ -133,8 +110,6 @@ impl KylverState {
         }
     }
 
-    /// Immediately thaws any `ProcessFrozen` windows owned by `client_id` (e.g. before reading a
-    /// clipboard or primary-selection paste pipe from that client).
     pub(crate) fn thaw_frozen_windows_for_client(&mut self, client_id: &ClientId) {
         let matching_ids: Vec<WindowId> = self
             .windows
@@ -166,8 +141,6 @@ impl KylverState {
         }
     }
 
-    /// Resolves the native Wayland client ID and OS peer PID for `id` (never XWayland), preferring
-    /// the PID captured at toplevel creation when available.
     fn wayland_client_and_pid(&self, id: WindowId) -> Option<(ClientId, Option<u32>)> {
         let ManagedWindow::Wayland(toplevel) = self.windows.get(&id)? else {
             return None;
@@ -190,8 +163,6 @@ impl KylverState {
         Some((client.id(), pid))
     }
 
-    /// Captures the native Wayland client's `(pid, pidfd)` at toplevel creation so later systemd
-    /// unit resolution is immune to connect-to-stash PID reuse.
     pub(super) fn capture_wayland_window_pidfd(&mut self, id: WindowId) {
         let Some((_, Some(pid))) = self.wayland_client_and_pid(id) else {
             return;
@@ -201,8 +172,6 @@ impl KylverState {
         }
     }
 
-    /// Resolves (with PID-level caching) the systemd user unit name for a native Wayland window
-    /// `id` via its captured `pidfd` (never XWayland).
     pub(super) fn resolve_wayland_window_systemd_unit(&mut self, id: WindowId) -> Option<String> {
         if let Some((pid, pidfd)) = self.wayland_window_pidfds.get(&id) {
             let pid = *pid;
@@ -326,7 +295,6 @@ impl KylverState {
         }
     }
 
-    /// Builds the full safety evaluation context for a managed or core-only stashed window `id`.
     pub(super) fn build_stash_window_context(
         &mut self,
         id: WindowId,
@@ -375,7 +343,6 @@ impl KylverState {
         self.mirror_window_suspend_state(id, decision.state);
     }
 
-    /// Evaluates keep-active exemptions and freeze eligibility for a single stashed window `id`.
     pub fn evaluate_stash_suspend_for_window(&mut self, id: WindowId, now: Instant) {
         if !self.core.is_window_stashed(id) {
             return;
@@ -399,8 +366,6 @@ impl KylverState {
         }
     }
 
-    /// Re-evaluates all currently stashed windows (called when `ActivitySnapshot`, idle
-    /// inhibitors, toplevel captures, selection ownership, or `[stash]` config changes).
     pub fn reevaluate_stashed_windows(&mut self) {
         let stashed_ids = self.core.stashed_window_order();
         if stashed_ids.is_empty() {
@@ -426,11 +391,6 @@ impl KylverState {
         contexts
     }
 
-    /// Advances stashed-window 250 ms freeze grace timers at `now` and mirrors any resulting
-    /// [`StashSuspendState`] transitions into `kylver-core`.
-    ///
-    /// Performs an O(1) early return when no freeze deadline is currently due (zero per-frame
-    /// D-Bus/proc overhead). Returns `true` if any stashed window transitioned state.
     pub fn tick_stash_suspend(&mut self, now: Instant) -> bool {
         if !self.stash.has_due_freeze(now) {
             return false;

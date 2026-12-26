@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shell manager binding, request routing and disconnect cleanup.
-
 use std::time::Instant;
 
 use kylver_core::{Action, WindowId};

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-window Luau decoration synchronization (`SsdEngine` -> `DecorationRenderHost`), fast-path
-//! `DecorationSyncKey` hashing, window label pills, and tab strip indicators.
-
 use std::collections::{HashMap, HashSet};
 
 use kylver_core::{
@@ -839,13 +836,6 @@ impl StageBSceneHost {
         updated
     }
 
-    /// Synchronizes Luau window decorations (`SsdEngine` -> `DecorationRenderHost`), overview
-    /// window label pills, Niri-style tab strip indicators, and overview filter/empty-state HUDs
-    /// into Stage B `InternalTexture` surfaces on the shared `VkDevice`.
-    ///
-    /// Uses an O(1) `DecorationSyncKey` fast-path skip so idle/cursor-only frames execute zero
-    /// compilation and zero GPU work. Returns `true` if any GPU decoration surface was newly
-    /// rendered or updated.
     pub fn sync_window_decorations(
         &mut self,
         ctx: &VulkanHostContext,

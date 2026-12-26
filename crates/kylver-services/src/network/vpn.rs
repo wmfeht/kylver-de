@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Merge saved VPN profiles and live NetworkManager connections by UUID.
-
 use super::{
     ActiveConnectionInfo, NM_ACTIVE_CONNECTION_STATE_ACTIVATED,
     NM_ACTIVE_CONNECTION_STATE_ACTIVATING, NM_ACTIVE_CONNECTION_STATE_DEACTIVATED,
@@ -27,22 +25,6 @@ const fn vpn_state_sort_rank(state: u32) -> u8 {
     }
 }
 
-/// Reconciles NetworkManager saved connection profiles and active connections into a
-/// deterministically sorted list of [`VpnConnection`] entries and the active VPN display name.
-///
-/// Rules:
-/// - Saved connections are filtered to `connection.type` in `{"vpn", "wireguard"}` (ignoring
-///   `802-11-wireless`, `802-3-ethernet`, `loopback`, `bridge`, etc.).
-/// - Active connections matching a saved VPN UUID, having `Type` in `{"vpn", "wireguard"}`, or
-///   reporting `Vpn == true` are cross-referenced to populate `active`, `state`, and `active_path`
-///   (and also surface active VPNs missing from `ListConnections`).
-/// - `active` is `true` strictly when `state == NM_ACTIVE_CONNECTION_STATE_ACTIVATED` (`2`);
-///   `activating` (`1`) and `deactivating` (`3`) preserve `state` and `active_path` with
-///   `active = false`. `deactivated` (`4`) entries are treated as inactive.
-/// - Sorting order: activated (`2`) -> activating (`1`) -> deactivating (`3`) -> inactive (`0`),
-///   then case-insensitive alphabetical by `name`, then exact `name`, then `uuid` tie-breaker.
-/// - `active_vpn` is the `name` of the first activated (`active == true`) VPN, or `None` if no VPN
-///   is currently activated.
 #[must_use]
 pub fn reconcile_vpn_connections(
     saved: &[SavedConnectionInfo],

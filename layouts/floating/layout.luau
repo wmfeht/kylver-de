@@ -1,12 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
-
--- Bundled `kylver.floating` layout plugin.
--- Arranges all workspace windows (including pinned floating windows) as free-floating panes with
--- click-to-focus (`hover_focusable = false`) and a unified MRU z-order stack so pinned floating
--- windows never override z-index in floating mode.
-
 type Rect = {
 	x: number,
 	y: number,

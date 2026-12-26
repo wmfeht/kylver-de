@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Wireless networks and background VPN activation.
-
 use kylver_luau::{HostError, HostResult, ServiceDomain};
 use kylver_services::ShellSnapshot;
 use serde_json::{Value, json};

@@ -2,9 +2,6 @@
 
 use super::{ImportedClientTexture, VulkanHostContext, VulkanInteropHandles, vk};
 
-/// Builds a `VkImageMemoryBarrier` acquiring queue-family ownership of an imported DMA-BUF image
-/// from `VK_QUEUE_FAMILY_FOREIGN_EXT` into `queue_family_index` and transitioning its layout from
-/// `GENERAL` to `SHADER_READ_ONLY_OPTIMAL`.
 pub fn foreign_queue_acquire_barrier(
     image: vk::Image,
     queue_family_index: u32,
@@ -12,9 +9,6 @@ pub fn foreign_queue_acquire_barrier(
     build_external_queue_acquire_barrier(image, vk::QUEUE_FAMILY_FOREIGN_EXT, queue_family_index)
 }
 
-/// Builds a `VkImageMemoryBarrier` releasing queue-family ownership of an imported DMA-BUF image
-/// from `queue_family_index` back to `VK_QUEUE_FAMILY_FOREIGN_EXT` and transitioning its layout
-/// from `SHADER_READ_ONLY_OPTIMAL` to `GENERAL`.
 pub fn foreign_queue_release_barrier(
     image: vk::Image,
     queue_family_index: u32,
@@ -22,13 +16,6 @@ pub fn foreign_queue_release_barrier(
     build_external_queue_release_barrier(image, vk::QUEUE_FAMILY_FOREIGN_EXT, queue_family_index)
 }
 
-/// Builds an acquire `VkImageMemoryBarrier` using the chosen external queue family
-/// (`VK_QUEUE_FAMILY_FOREIGN_EXT`, `VK_QUEUE_FAMILY_EXTERNAL`, or `VK_QUEUE_FAMILY_IGNORED`).
-///
-/// Honors Vulkan `VUID-VkImageMemoryBarrier-srcQueueFamilyIndex-04070`: when
-/// `external_queue_family == vk::QUEUE_FAMILY_IGNORED`, both `src_queue_family_index` and
-/// `dst_queue_family_index` are set to `VK_QUEUE_FAMILY_IGNORED` for a pure same-queue layout
-/// transition.
 pub(crate) fn build_external_queue_acquire_barrier(
     image: vk::Image,
     external_queue_family: u32,
@@ -37,8 +24,6 @@ pub(crate) fn build_external_queue_acquire_barrier(
     Transfer::Acquire.barrier(image, external_queue_family, local_queue_family)
 }
 
-/// Builds a release `VkImageMemoryBarrier` using the chosen external queue family
-/// (`VK_QUEUE_FAMILY_FOREIGN_EXT`, `VK_QUEUE_FAMILY_EXTERNAL`, or `VK_QUEUE_FAMILY_IGNORED`).
 pub(crate) fn build_external_queue_release_barrier(
     image: vk::Image,
     external_queue_family: u32,
@@ -87,13 +72,6 @@ impl Transfer {
     }
 }
 
-/// Selects the appropriate external queue family sentinel for `ctx`:
-/// - `VK_QUEUE_FAMILY_FOREIGN_EXT` when both external DMA-BUF support and
-///   `VK_EXT_queue_family_foreign` are active,
-/// - `VK_QUEUE_FAMILY_EXTERNAL` when external DMA-BUF support is active without
-///   `VK_EXT_queue_family_foreign`,
-/// - `VK_QUEUE_FAMILY_IGNORED` otherwise (pure `GENERAL <-> SHADER_READ_ONLY_OPTIMAL` layout
-///   transition).
 fn select_external_queue_family(ctx: &VulkanHostContext) -> u32 {
     if ctx.supports_dmabuf_export() {
         if ctx.capabilities().supports_queue_family_foreign {
@@ -106,8 +84,6 @@ fn select_external_queue_family(ctx: &VulkanHostContext) -> u32 {
     }
 }
 
-/// Collects unique non-null DMA-BUF `vk::Image` handles from `textures` in first-seen order so a
-/// single `vkCmdPipelineBarrier` never emits duplicate barriers for the same cached texture.
 pub(crate) fn collect_unique_dmabuf_images(textures: &[&ImportedClientTexture]) -> Vec<vk::Image> {
     let mut unique = Vec::with_capacity(textures.len());
     for tex in textures {
@@ -238,22 +214,6 @@ impl<'a> QueueTransfer<'a> {
     }
 }
 
-/// Records a batched acquire barrier into a dedicated raw `wgpu::CommandEncoder` for all unique
-/// DMA-BUF textures in `textures`.
-///
-/// Uses `VK_QUEUE_FAMILY_FOREIGN_EXT` when `supports_queue_family_foreign` is enabled on a
-/// DMA-BUF-capable context, falling back to `VK_QUEUE_FAMILY_EXTERNAL` (Vulkan 1.1+) or
-/// `VK_QUEUE_FAMILY_IGNORED` so imported images always transition cleanly from `GENERAL` to
-/// `SHADER_READ_ONLY_OPTIMAL`.
-///
-/// # `wgpu` Encoding Constraint
-/// `wgpu` 30 forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
-/// render/compute passes on the **same** `CommandEncoder`. Pass a dedicated `CommandEncoder` (or
-/// use [`encode_foreign_queue_acquire`]) and submit `[acquire_cmd, scene_cmd, release_cmd]`
-/// together in a single `wgpu::Queue::submit` call (`1` `vkQueueSubmit`).
-///
-/// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if `ctx.gpu_lost()`, no
-/// DMA-BUF images were provided, or the encoder is not backed by Vulkan.
 pub fn record_foreign_queue_acquire(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
@@ -263,22 +223,6 @@ pub fn record_foreign_queue_acquire(
         .is_some_and(|transfer| transfer.record(encoder, textures))
 }
 
-/// Records a batched release barrier into a dedicated raw `wgpu::CommandEncoder` for all unique
-/// DMA-BUF textures in `textures`.
-///
-/// Uses `VK_QUEUE_FAMILY_FOREIGN_EXT` when `supports_queue_family_foreign` is enabled on a
-/// DMA-BUF-capable context, falling back to `VK_QUEUE_FAMILY_EXTERNAL` (Vulkan 1.1+) or
-/// `VK_QUEUE_FAMILY_IGNORED` so imported images transition cleanly from `SHADER_READ_ONLY_OPTIMAL`
-/// back to `GENERAL`.
-///
-/// # `wgpu` Encoding Constraint
-/// `wgpu` 30 forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
-/// render/compute passes on the **same** `CommandEncoder`. Pass a dedicated `CommandEncoder` (or
-/// use [`encode_foreign_queue_release`]) and submit `[acquire_cmd, scene_cmd, release_cmd]`
-/// together in a single `wgpu::Queue::submit` call (`1` `vkQueueSubmit`).
-///
-/// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if `ctx.gpu_lost()`, no
-/// DMA-BUF images were provided, or the encoder is not backed by Vulkan.
 pub fn record_foreign_queue_release(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
@@ -288,12 +232,6 @@ pub fn record_foreign_queue_release(
         .is_some_and(|transfer| transfer.record(encoder, textures))
 }
 
-/// Allocates and finishes a standalone `wgpu::CommandBuffer` containing the batched DMA-BUF
-/// acquire barriers for `textures`, ready to prepend to a single `wgpu::Queue::submit` batch
-/// alongside the scene's `CommandBuffer`.
-///
-/// Returns `None` without allocating an encoder if `ctx.gpu_lost()`, `ctx.interop().is_none()`, or
-/// `textures` contains no DMA-BUF images.
 #[must_use]
 pub fn encode_foreign_queue_acquire(
     ctx: &VulkanHostContext,
@@ -302,12 +240,6 @@ pub fn encode_foreign_queue_acquire(
     QueueTransfer::new(ctx, Transfer::Acquire)?.encode(textures)
 }
 
-/// Allocates and finishes a standalone `wgpu::CommandBuffer` containing the batched DMA-BUF
-/// release barriers for `textures`, ready to append to a single `wgpu::Queue::submit` batch
-/// alongside the scene's `CommandBuffer`.
-///
-/// Returns `None` without allocating an encoder if `ctx.gpu_lost()`, `ctx.interop().is_none()`, or
-/// `textures` contains no DMA-BUF images.
 #[must_use]
 pub fn encode_foreign_queue_release(
     ctx: &VulkanHostContext,

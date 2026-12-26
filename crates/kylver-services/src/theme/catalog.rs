@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Theme catalog presentation, ownership and palette derivation.
-
 use super::*;
 
 fn display_name_for_theme(slug: &str, token_name: &str) -> String {
@@ -24,7 +22,6 @@ fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
 }
 
 impl ThemePaletteSummary {
-    /// Derives a complete 15-color [`ThemePaletteSummary`] from resolved [`SemanticTokens`].
     #[must_use]
     pub fn from_tokens(tokens: &SemanticTokens) -> Self {
         let base = tokens.surface.base;
@@ -78,8 +75,6 @@ impl From<&SemanticTokens> for ThemePaletteSummary {
 }
 
 impl ThemeService {
-    /// Returns all available themes (bundled presets, system themes, and custom user themes)
-    /// paired with their derived 15-color [`ThemePaletteSummary`].
     #[must_use]
     pub fn available_theme_palettes(&self) -> Vec<(String, ThemePaletteSummary)> {
         self.store
@@ -89,16 +84,11 @@ impl ThemeService {
             .collect()
     }
 
-    /// Lists all available themes enriched with 15-color palette summaries, user/stock/deletable
-    /// ownership flags, active status (reflecting the committed persisted theme), and
-    /// theme-matched wallpaper metadata.
     #[must_use]
     pub fn list_theme_entries(&self) -> Vec<ThemeCatalogEntry> {
         self.list_theme_entries_with_thumbnails(None)
     }
 
-    /// Lists all available themes enriched with 15-color palette summaries, ownership/deletable
-    /// flags, theme-matched wallpaper metadata, and optional cached thumbnail lookups.
     #[must_use]
     pub fn list_theme_entries_with_thumbnails(
         &self,
@@ -179,8 +169,6 @@ impl ThemeService {
             .collect()
     }
 
-    /// Returns metadata describing the currently active persisted theme (independent of any
-    /// transient live preview).
     #[must_use]
     pub fn current_theme_info(&self) -> ThemeCurrentInfo {
         let committed = self.committed_snapshot();

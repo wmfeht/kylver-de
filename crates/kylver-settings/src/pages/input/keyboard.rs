@@ -11,7 +11,6 @@ const REPEAT_DELAY_MAX_MS: i32 = 1000;
 const REPEAT_RATE_MIN_HZ: i32 = 5;
 const REPEAT_RATE_MAX_HZ: i32 = 80;
 
-/// Common XKB keyboard layouts offered in the `"+ Add Keyboard Layout"` picker.
 const COMMON_XKB_LAYOUTS: &[(&str, &str)] = &[
     ("us", "English (US)"),
     ("gb", "English (UK)"),
@@ -57,7 +56,6 @@ const COMPOSE_KEY_OPTIONS: &[(&str, Option<&str>)] = &[
 
 const COMPOSE_KEY_TOKENS: &[&str] = &["compose:ralt", "compose:rctrl", "compose:menu"];
 
-/// Ordered XKB layout code + optional variant slot parsed from `KeyboardConfig`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct XkbLayoutSlot {
     code: String,

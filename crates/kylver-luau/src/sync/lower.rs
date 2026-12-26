@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Decode reducer output, keeping VM failures distinct from schema errors.
 mod json;
 mod operations;
 mod reload;
@@ -194,9 +193,6 @@ fn sequence_index(k: Value, loc: &str) -> Decoded<i64> {
     }
 }
 
-/// Extracts elements from a Lua sequence table, strictly requiring contiguous `1..=N` integer
-/// keys (rejecting holes, key `0`, negative keys, non-integer keys, and sequences longer than
-/// `max_len`).
 fn extract_strict_sequence(tbl: &Table, loc: &str, max_len: usize) -> Decoded<Vec<Value>> {
     let mut entries: Vec<(i64, Value)> = Vec::new();
     for pair in tbl.pairs::<Value, Value>() {

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Workspace selection, layout labels, and interactive strip.
-
 use std::collections::BTreeMap;
 
 use kylver_kit::icons::{icon_el, resolve_layout_icon};
@@ -13,19 +11,12 @@ use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
 use super::{StatusBarActionSink, render::BarRenderCtx};
 use crate::bar::chrome::active_indicator_sides;
 
-/// Normalized workspace pill model rendered in the status bar's left workspace strip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspacePillItem {
-    /// 1-based workspace identifier.
     pub id: u32,
-    /// Number of windows currently placed on this workspace.
     pub window_count: usize,
-    /// `true` when this workspace is the one shown on the bar's output (or, for a bar without a
-    /// known output, the compositor's focused workspace).
     pub active: bool,
-    /// `true` when a window on this workspace requests urgent attention.
     pub urgent: bool,
-    /// Active layout identifier for this workspace (used to resolve the active layout icon).
     pub layout_id: String,
 }
 
@@ -41,12 +32,6 @@ impl WorkspacePillItem {
     }
 }
 
-/// Builds the ordered workspace pill list (`1..=min_workspaces` plus any higher visible or occupied
-/// workspaces) from `compositor` for the bar on `output_name`.
-///
-/// Only the workspace shown on `output_name` is marked active. A workspace visible on another
-/// output still gets a pill, but not the active style. Without a known output (or one the
-/// compositor doesn't report), the compositor's focused workspace is active.
 #[must_use]
 pub fn build_workspace_slots(
     compositor: &KylverCompositorSnapshot,
@@ -147,8 +132,6 @@ fn merge_visible_windows(
     }
 }
 
-/// Formats a compositor layout plugin identifier (e.g. `"kylver.dwindle"`, `"layout-master"`)
-/// into a concise human-readable label (`"dwindle"`, `"master"`).
 #[must_use]
 pub fn format_layout_label(layout_id: &str) -> String {
     let trimmed = layout_id.trim();

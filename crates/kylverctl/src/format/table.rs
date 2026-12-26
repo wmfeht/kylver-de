@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Plain-text tables and indented summary sections.
-
 use std::fmt::Write as _;
 
 pub(super) fn render_choices(
@@ -46,7 +44,6 @@ pub(super) fn append_indented(out: &mut String, block: &str) {
     }
 }
 
-/// Renders an aligned plain-text table with 2-space column gutters and no trailing whitespace.
 pub(super) fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let cols = headers.len();
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();

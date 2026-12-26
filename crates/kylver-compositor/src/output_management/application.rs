@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Commit validated updates, rolling back partial changes in dependency order.
 use super::{
     ConfigError, KylverState, OutputConfigId, OutputId, OutputSummary, PlannedHeadUpdate, Resource,
     ZwlrOutputConfigurationV1, sync_outputs,
@@ -10,14 +9,6 @@ use crate::monitors::{SavedMonitorConfig, TearingPolicy};
 use std::collections::BTreeSet;
 use tracing::{debug, warn};
 
-/// Returns the dependency-safe ordering rank for applying or rolling back an output summary:
-/// 1. `0`: independent enabled heads (`enabled && mirror_of.is_none()`),
-/// 2. `1`: mirrored enabled heads (`enabled && mirror_of.is_some()`),
-/// 3. `2`: disabled heads (`!enabled`).
-///
-/// Applying or restoring heads in ascending rank guarantees that independent outputs are always
-/// active before mirrors attach to them and before other outputs are disabled, avoiding transient
-/// "cannot disable the last active monitor" or "cannot mirror disabled monitor" errors mid-batch.
 pub(crate) fn restoration_order_rank(summary: &OutputSummary) -> u8 {
     if summary.enabled && summary.mirror_of.is_none() {
         0
@@ -28,11 +19,6 @@ pub(crate) fn restoration_order_rank(summary: &OutputSummary) -> u8 {
     }
 }
 
-/// Applies `planned` output reconfigurations atomically in dependency order, rolling back any
-/// already-applied heads in dependency-safe [`restoration_order_rank`] order on partial failure.
-///
-/// Returns the pre-apply `(OutputId, OutputSummary)` snapshots on success so the caller can diff
-/// which outputs changed.
 pub(super) fn apply_planned_outputs(
     state: &mut KylverState,
     planned: &mut [PlannedHeadUpdate],

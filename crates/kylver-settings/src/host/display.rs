@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-//! Translate display and night-light settings into ordered compositor commands.
-
 use kylver_protocol::ipc::{MonitorCommand, MonitorLayoutEntry, NightLightCommand, OutputSummary};
 
 use crate::host::NightLightSettings;
 
-/// Maximum accepted night-light transition ramp duration in minutes, matching
-/// `kylver-compositor`'s `MAX_TRANSITION_MINS`.
 pub(super) const MAX_NIGHT_LIGHT_TRANSITION_MINS: u16 = 720;
 
 pub(super) fn brightness_request(connector: &str, percent: u32) -> Result<(&str, u32), String> {
@@ -38,13 +34,6 @@ fn coordinate(value: Option<f64>, limit: f64) -> Option<f64> {
         .map(|v| v.clamp(-limit, limit))
 }
 
-/// Builds the exact sequence of [`NightLightCommand`] IPC messages for `settings` in compliance
-/// with `kylver-compositor`'s validation rules:
-/// - Populates `start_minute`/`end_minute` **only** when `mode == "schedule"`.
-/// - Populates `latitude_deg`/`longitude_deg` **only** when `mode` is `"auto-solar"` or `"solar"`.
-/// - Clamps `temperature_k` to `1700..=6500` and `transition_mins` to `<= 720`.
-/// - Avoids redundant `NightLightCommand::On` (active `Set` modes already enable night light) and
-///   avoids redundant `NightLightCommand::Off` after `Set { mode: Some("off"), .. }`.
 #[must_use]
 pub(crate) fn build_night_light_commands(settings: &NightLightSettings) -> Vec<NightLightCommand> {
     let raw_mode = settings.mode.trim().to_ascii_lowercase();
@@ -147,11 +136,6 @@ pub(crate) fn build_monitor_layout_entry(
     }
 }
 
-/// Builds a [`MonitorCommand::Set`] mirroring all editable fields of `output`.
-///
-/// Passes `hdr: None` whenever `!output.enabled` so disabling an HDR display or saving edits to
-/// sibling monitors while a disabled display retains confirmed `hdr_enabled == true` never trips
-/// the compositor's disabled-output HDR guard.
 #[must_use]
 pub(crate) fn build_monitor_set_command(
     output: &OutputSummary,
@@ -204,15 +188,6 @@ pub(crate) fn order_display_layout_entries(
         .collect())
 }
 
-/// Validates a full display layout and orders [`MonitorCommand::Set`] operations so that no
-/// intermediate compositor call ever disables or mirrors the last independent active monitor:
-/// 1. Enabled independent outputs (`enabled && mirror_of` empty/None)
-/// 2. Enabled mirrored outputs (`enabled && mirror_of` non-empty)
-/// 3. Disabled outputs (`!enabled`)
-///
-/// # Errors
-/// Returns an error if `outputs` is empty, contains an unnamed output, or leaves zero enabled
-/// non-mirrored displays.
 pub(crate) fn order_display_layout_commands(
     outputs: &[OutputSummary],
 ) -> Result<Vec<MonitorCommand>, String> {

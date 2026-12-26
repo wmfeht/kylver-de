@@ -2,16 +2,11 @@
 
 use super::*;
 
-/// Scans `/sys/class/drm` to map display connector names (e.g. `"DP-1"`) to Linux I2C bus indices
-/// (e.g. `7` for `/dev/i2c-7`).
 #[must_use]
 pub fn discover_connector_i2c_buses() -> BTreeMap<String, u32> {
     discover_connector_i2c_buses_in(Path::new(SYSFS_DRM_ROOT))
 }
 
-/// Deterministic helper scanning `drm_root` (`card*-<connector>/ddc/i2c-*`,
-/// `card*-<connector>/ddc` symlink -> `.../i2c-*`, and `card*-<connector>/i2c-*`) to map DRM
-/// connector names to I2C bus numbers without stalling on unrelated SMBus/GPU adapters.
 #[must_use]
 pub fn discover_connector_i2c_buses_in(drm_root: &Path) -> BTreeMap<String, u32> {
     let Ok(read_dir) = fs::read_dir(drm_root) else {
@@ -99,25 +94,19 @@ fn find_connector_i2c_bus(conn_dir: &Path) -> Option<u32> {
     find_i2c_bus_in_dir(&conn_dir.join("i2c-dev"))
 }
 
-/// Diagnostic summary of Linux `/dev/i2c-*` character device accessibility for DDC/CI.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct I2cDeviceAccess {
-    /// Total number of `/dev/i2c-*` device nodes discovered.
     pub device_count: usize,
-    /// Number of `/dev/i2c-*` device nodes readable and writable by the current user.
     pub accessible_count: usize,
-    /// Actionable remediation hint when `/dev/i2c-*` nodes exist but cannot be opened read/write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
 }
 
-/// Probes `/dev/i2c-*` read/write permissions for diagnostics (e.g. `kylverctl doctor`).
 #[must_use]
 pub fn probe_i2c_access() -> I2cDeviceAccess {
     probe_i2c_access_in(Path::new(DEV_ROOT))
 }
 
-/// Deterministic helper probing `i2c-*` device permissions inside `dev_root`.
 #[must_use]
 pub fn probe_i2c_access_in(dev_root: &Path) -> I2cDeviceAccess {
     let Ok(entries) = fs::read_dir(dev_root) else {
@@ -156,25 +145,16 @@ pub fn probe_i2c_access_in(dev_root: &Path) -> I2cDeviceAccess {
     }
 }
 
-/// Single DDC/CI-capable display entry parsed from `ddcutil detect --terse`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DdcDetectedDisplay {
-    /// 1-based display index reported by `ddcutil`.
     pub display_number: u32,
-    /// Linux I2C bus number parsed from `/dev/i2c-<bus>`.
     pub bus: u32,
-    /// Normalized DRM connector name (e.g. `"DP-1"` stripped from `"card0-DP-1"`), if reported.
     pub connector: Option<String>,
-    /// EDID 3-letter manufacturer identifier (first field of `Monitor:`), if present.
     pub manufacturer: Option<String>,
-    /// EDID monitor model name (second field of `Monitor:`), if present.
     pub model: Option<String>,
-    /// EDID monitor serial number (third field of `Monitor:`), if present.
     pub serial: Option<String>,
 }
 
-/// Parses `ddcutil --terse getvcp 10` stdout (e.g. `VCP 10 C 65 100`) into a brightness
-/// percentage (`0..=100`).
 #[must_use]
 pub fn parse_ddcutil_getvcp_terse(output: &str) -> Option<u32> {
     let (cur, max) = output.lines().find_map(brightness_values)?;
@@ -206,8 +186,6 @@ fn brightness_values(line: &str) -> Option<(u64, u64)> {
     Some((tokens[3].parse().ok()?, tokens[4].parse().ok()?))
 }
 
-/// Parses `ddcutil detect --terse` stdout into [`DdcDetectedDisplay`] records, skipping invalid or
-/// phantom displays.
 #[must_use]
 pub fn parse_ddcutil_detect_terse(output: &str) -> Vec<DdcDetectedDisplay> {
     let mut displays = Vec::new();
@@ -295,8 +273,6 @@ impl PartialDisplay {
     }
 }
 
-/// Matches an [`OutputDescriptor`] against `ddcutil detect --terse` entries using connector name
-/// first, then EDID serial, then EDID model.
 #[must_use]
 pub fn match_detected_display_bus(
     output: &OutputDescriptor,

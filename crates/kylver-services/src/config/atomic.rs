@@ -7,20 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ServiceError;
 
-/// Writes `bytes` atomically to `path` via a unique sibling temporary file + `sync_all` + rename.
-///
-/// # Errors
-/// Returns [`ServiceError::Io`] if directory creation, file writing, syncing, or renaming fails.
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
     write_file_atomic_inner(path, bytes, false)
 }
 
-/// Writes `bytes` atomically to `path` with strict owner-only permissions (`0600` file, `0700`
-/// parent directory on Unix) so sensitive state such as clipboard history or notification records
-/// is never world-readable.
-///
-/// # Errors
-/// Returns [`ServiceError::Io`] if directory creation, file writing, syncing, or renaming fails.
 pub(crate) fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
     write_file_atomic_inner(path, bytes, true)
 }

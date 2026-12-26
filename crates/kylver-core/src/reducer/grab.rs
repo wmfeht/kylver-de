@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Interactive move and resize pointer grab state machine (`BeginMove`, `BeginResize`,
-//! `UpdateGrab`, `EndGrab`, `CancelGrab`).
-
 use std::collections::BTreeMap;
 
 use crate::effect::Effect;

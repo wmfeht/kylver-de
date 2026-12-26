@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Initial numeric control ranges, increments and display units.
-
 use crate::controls::{NumberFieldState, Range, SliderFieldState};
 use kylver_services::ShellConfig;
 use kylver_tokens::{MAX_WINDOW_GAP, SemanticTokens};

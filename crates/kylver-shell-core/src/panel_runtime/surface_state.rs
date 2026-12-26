@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Panel registration, visibility transitions, and viewport validation.
-
 use kylver_services::ServiceSlice;
 
 use super::observation::PanelObservation;
@@ -46,7 +44,6 @@ impl Viewport {
         scale: 1.0,
     };
 
-    /// Keep the last valid value independently for each invalid dimension or scale.
     pub(super) fn updated(self, logical_size: (f32, f32), scale: f32) -> Self {
         let width = if logical_size.0.is_finite() && logical_size.0 >= 1.0 {
             logical_size.0
@@ -77,7 +74,6 @@ impl Viewport {
 }
 
 impl<S: 'static> CpuPanelRuntime<S> {
-    /// Updates logical viewport size and scale, marking the panel dirty when changed.
     pub fn set_viewport(&mut self, logical_size: (f32, f32), scale: f32) {
         let next = self.viewport.updated(logical_size, scale);
         if self.viewport.matches(next) {

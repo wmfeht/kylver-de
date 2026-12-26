@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Spring pose animation ticks, Luau window decoration synchronization, and visual-pose hit
-//! testing on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{WindowDecorationContext, WindowId, WindowPose};
@@ -48,8 +45,6 @@ impl KylverState {
             || slide_state_changed
     }
 
-    /// Advances critically damped window pose and SSD decoration springs by elapsed frame time.
-    /// Returns `true` if any animation is still in progress.
     pub fn tick_animations(&mut self) -> bool {
         let _ = self.poll_session_lock();
         self.tick_animations_at(Instant::now())
@@ -112,9 +107,6 @@ impl KylverState {
         pose_anim || ssd_anim || bell_anim
     }
 
-    /// Evaluates active `.luau` window decoration rules for every visible window (including
-    /// outgoing workspace windows sliding off-screen), advances decoration springs/clocks by
-    /// `dt_secs`, and prunes closed windows.
     pub fn update_window_decorations(&mut self, dt_secs: f32) -> bool {
         let snap = self.theme_store.snapshot();
         self.sync_window_decorations_state(&snap);
@@ -202,8 +194,6 @@ impl KylverState {
         self.decorations_dirty = false;
     }
 
-    /// Returns the reconciled visual [`WindowPose`] for `id`, falling back to its desired pose
-    /// (with live overview scroll offset applied when overview mode is active).
     #[must_use]
     pub fn visual_pose(&self, id: WindowId) -> Option<WindowPose> {
         self.reconciler.visual_pose(id).or_else(|| {

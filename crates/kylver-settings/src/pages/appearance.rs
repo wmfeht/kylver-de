@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Page 1: Appearance — Theme Library with swatches & custom theme editing, wallpaper fit &
-//! picker, window decoration pack, Interface & Monospace font pickers, base text size, corner
-//! shape, hover scrollbars, transparency/frosted glass, and effects & motion.
-
 use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
@@ -27,7 +23,6 @@ mod transparency_rules;
 
 pub(crate) use theme::{active_wallpaper_fit, active_wallpaper_path};
 
-/// Searchable keywords for global settings search across the Appearance page.
 pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset animations motion workspace slide gap reset theme overrides";
 
 const INTERFACE_FONT_META: SearchMeta = SearchMeta::new(
@@ -149,7 +144,6 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
         || transparency_rules::matches_query(query)
 }
 
-/// Applies corner roundness (`0..=200%`) to `theme.toml`.
 pub fn apply_roundness(state: &mut SettingsState, percent: f64, _tx: &mut Tx) {
     let mult = (percent.clamp(0.0, 200.0) / 100.0) as f32;
     state.patch_theme(ThemeOverride {
@@ -158,7 +152,6 @@ pub fn apply_roundness(state: &mut SettingsState, percent: f64, _tx: &mut Tx) {
     });
 }
 
-/// Applies base corner radius (`0..=16 px`) to `theme.toml`.
 pub fn apply_base_radius(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     let clamped = px.clamp(0.0, 16.0) as f32;
     state.patch_theme(ThemeOverride {
@@ -167,13 +160,11 @@ pub fn apply_base_radius(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     });
 }
 
-/// Applies expanded scrollbar hover width (`6..=24 px`) to `shell.toml`.
 pub fn apply_scrollbar_hover_width(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     let clamped = (px.round().max(6.0) as u32).clamp(6, 24);
     state.update_shell_config(|cfg| cfg.scrollbars.hover_width = clamped);
 }
 
-/// Applies background transparency percentage (`0..=100%` → `surface_opacity = 1.0 - p/100`).
 pub fn apply_background_transparency(state: &mut SettingsState, percent: f64, _tx: &mut Tx) {
     let opacity = (1.0 - percent.clamp(0.0, 100.0) / 100.0) as f32;
     state.patch_transparency(TransparencyOverride {
@@ -182,7 +173,6 @@ pub fn apply_background_transparency(state: &mut SettingsState, percent: f64, _t
     });
 }
 
-/// Applies raised surface transparency percentage (`0..=100%` → `raised_opacity = 1.0 - p/100`).
 pub fn apply_raised_transparency(state: &mut SettingsState, percent: f64, _tx: &mut Tx) {
     let opacity = (1.0 - percent.clamp(0.0, 100.0) / 100.0) as f32;
     state.patch_transparency(TransparencyOverride {
@@ -191,7 +181,6 @@ pub fn apply_raised_transparency(state: &mut SettingsState, percent: f64, _tx: &
     });
 }
 
-/// Applies frosted-glass backdrop blur radius (`0..=64 px`).
 pub fn apply_backdrop_blur(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     state.patch_transparency(TransparencyOverride {
         backdrop_blur: Some(px.clamp(0.0, 64.0) as f32),
@@ -199,7 +188,6 @@ pub fn apply_backdrop_blur(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     });
 }
 
-/// Applies unfocused window transparency multiplier (`0.00..=2.00×`).
 pub fn apply_unfocused_multiplier(state: &mut SettingsState, mult: f64, _tx: &mut Tx) {
     state.patch_transparency(TransparencyOverride {
         unfocused_multiplier: Some(mult.clamp(0.0, 2.0) as f32),
@@ -207,7 +195,6 @@ pub fn apply_unfocused_multiplier(state: &mut SettingsState, mult: f64, _tx: &mu
     });
 }
 
-/// Applies accent glow blur (`0..=48 px`).
 pub fn apply_glow_blur(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     state.patch_effects(SurfaceEffectsOverride {
         glow_blur: Some(px.clamp(0.0, 48.0) as f32),
@@ -215,7 +202,6 @@ pub fn apply_glow_blur(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     });
 }
 
-/// Applies accent glow spread (`-12..=24 px`).
 pub fn apply_glow_spread(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     state.patch_effects(SurfaceEffectsOverride {
         glow_spread: Some(px.clamp(-12.0, 24.0) as f32),
@@ -223,7 +209,6 @@ pub fn apply_glow_spread(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     });
 }
 
-/// Applies drop shadow blur (`0..=48 px`).
 pub fn apply_shadow_blur(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     state.patch_effects(SurfaceEffectsOverride {
         shadow_blur: Some(px.clamp(0.0, 48.0) as f32),
@@ -231,7 +216,6 @@ pub fn apply_shadow_blur(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     });
 }
 
-/// Applies drop shadow spread (`-12..=24 px`).
 pub fn apply_shadow_spread(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     state.patch_effects(SurfaceEffectsOverride {
         shadow_spread: Some(px.clamp(-12.0, 24.0) as f32),
@@ -239,7 +223,6 @@ pub fn apply_shadow_spread(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     });
 }
 
-/// Applies drop shadow vertical offset (`-24..=24 px`).
 pub fn apply_shadow_offset_y(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     state.patch_effects(SurfaceEffectsOverride {
         shadow_offset_y: Some(px.clamp(-24.0, 24.0) as f32),
@@ -247,7 +230,6 @@ pub fn apply_shadow_offset_y(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     });
 }
 
-/// Applies workspace slide gap (`0..=128 px`) to `theme.toml`.
 pub fn apply_workspace_slide_gap(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     state.patch_motion(MotionOverride {
         workspace_slide_gap: Some(px.clamp(0.0, 128.0) as f32),

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Route host events through DPMS, decorations and the compositor seat, in that order.
-
 use super::{
     NestedEvent, NestedInputBackend,
     dpms::WakeInput,
@@ -17,25 +15,14 @@ use kylver_core::{Action, DpmsMode, Size};
 use smithay::backend::input::{ButtonState, InputEvent, PointerButtonEvent};
 use std::time::Instant;
 
-/// Outcome returned by [`super::apply_nested_event`] describing side effects for the nested event loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NestedEventOutcome {
-    /// Whether the nested compositor should render a fresh frame.
     pub needs_redraw: bool,
-    /// Clamped non-zero `(width, height)` if the host window was resized and the `wgpu::Surface`
-    /// must be reconfigured.
     pub resized: Option<(u32, u32)>,
-    /// New fractional `scale_120` numerator when the host window's DPI scale factor changed.
     pub scale_120_changed: Option<u32>,
-    /// Updated SSD cursor icon when pointer hover transitioned over window chrome.
     pub ssd_cursor_icon: Option<SsdCursorIcon>,
-    /// `true` when the event (press or matching release) was consumed by in-compositor SSD chrome
-    /// rather than forwarded to a Wayland/X11 client surface.
     pub ssd_consumed: bool,
-    /// `true` when this input event woke the nested backend out of simulated DPMS off.
     pub dpms_woken: bool,
-    /// `true` when this key press or matching release was swallowed by locked DPMS wake-key
-    /// hygiene rather than forwarded to clients.
     pub wake_key_swallowed: bool,
 }
 

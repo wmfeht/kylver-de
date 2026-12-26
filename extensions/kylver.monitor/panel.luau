@@ -1,8 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.monitor popup panel builder mirroring RuneShell's omarchy.monitor
-
 local LayoutMap = require("layout_map")
 
 type MonitorInfo = LayoutMap.MonitorInfo

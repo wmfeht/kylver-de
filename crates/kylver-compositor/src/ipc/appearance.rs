@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Theme, decorations and wallpaper commands.
-
 use std::sync::Arc;
 
 use kylver_protocol::ipc::{ControlResponse, DecorationCommand, ThemeCommand, WallpaperCommand};

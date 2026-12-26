@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Input serial tracking, external activation token minting, and `xdg_activation_v1` handler
-//! with focus/serial validation and quota enforcement.
-
 use std::time::Instant;
 
 use kylver_core::{Action, StashSuspendState, WindowId};
@@ -43,8 +40,6 @@ fn activation_reject_reason(fresh: bool, token_data: &XdgActivationTokenData) ->
 }
 
 impl KylverState {
-    /// Records a user-initiated input press serial actually delivered to `client_id` into the
-    /// bounded ring buffer checked by `xdg_activation_v1`.
     pub(crate) fn record_input_serial(
         &mut self,
         serial: Serial,
@@ -151,10 +146,6 @@ impl KylverState {
             .map(|(tok, _)| tok.clone())
     }
 
-    /// Mints a compositor-owned external `xdg_activation_v1` token (`client_id: None`) for newly
-    /// spawned processes so user-initiated app launches focus cleanly, while respecting
-    /// [`MAX_ACTIVATION_TOKENS`] via strict priority eviction (untrusted client -> non-external
-    /// client -> external).
     pub fn mint_external_activation_token(&mut self, app_id: Option<String>) -> String {
         self.xdg_activation_state
             .retain_tokens(|_, d| d.timestamp.elapsed() <= MAX_ACTIVATION_TOKEN_AGE);

@@ -2,10 +2,6 @@
 
 use super::*;
 
-/// Samples an [`ImportedClientTexture`] through a minimal WGSL fullscreen-triangle shader into
-/// an offscreen `Rgba8Unorm` target, bracketed by `record_foreign_queue_acquire` and
-/// `record_foreign_queue_release` (with duplicate texture entries to exercise deduplication),
-/// and returns the tightly packed RGBA8 pixels.
 pub(super) fn sample_imported_texture_via_shader(
     ctx: &VulkanHostContext,
     imported: &ImportedClientTexture,
@@ -220,7 +216,6 @@ fn draw_sample(
     encoder.finish()
 }
 
-/// Reads tightly packed 4-bpp pixels back from a `wgpu::Texture` created with `COPY_SRC`.
 pub(super) fn readback_texture_bytes(
     ctx: &VulkanHostContext,
     texture: &wgpu::Texture,

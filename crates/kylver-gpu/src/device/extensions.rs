@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Vulkan interop extension dependencies, in device creation order.
 use ash::vk;
 use std::ffi::CStr;
 
@@ -54,9 +53,6 @@ impl Extensions<'_> {
     }
 }
 
-/// Collects all supported Linux Wayland/DRM interop device extensions for `hal_adapter`,
-/// respecting Vulkan extension dependency rules so `vkCreateDevice` never rejects a missing
-/// prerequisite.
 pub(super) fn collect_supported_interop_extensions(
     hal_adapter: &wgpu_hal::vulkan::Adapter,
 ) -> Vec<&'static CStr> {

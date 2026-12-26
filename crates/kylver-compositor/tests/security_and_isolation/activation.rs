@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-// ---------------------------------------------------------------------------
 // `xdg_activation_v1` client harness
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct ActivationClient {

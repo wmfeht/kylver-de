@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Multi-plane KMS direct scanout and overlay promotion evaluation, plus Wayland surface scanout
-//! metadata inspection.
-
 use std::{cell::Cell, time::Instant};
 
 use kylver_core::{DecorationStyle, OutputId, Rect, WindowId, WindowPose};
@@ -54,7 +51,6 @@ use crate::{
     xwayland::ManagedWindow,
 };
 
-/// Inspected DRM buffer metadata for a Wayland client surface considered for direct scanout.
 pub(super) struct SurfaceScanoutInfo {
     pub(super) wl_buffer: WlBuffer,
     pub(super) fourcc: u32,
@@ -63,7 +59,6 @@ pub(super) struct SurfaceScanoutInfo {
     pub(super) is_opaque: bool,
 }
 
-/// Inputs for evaluating multi-plane KMS direct scanout on a single output.
 pub(super) struct MultiPlaneScanoutEvalInput<'a> {
     pub(super) state: &'a KylverState,
     pub(super) scene: &'a StageBSceneHost,
@@ -75,9 +70,6 @@ pub(super) struct MultiPlaneScanoutEvalInput<'a> {
     pub(super) overlay_planes: &'a [OverlayPlaneCaps],
 }
 
-/// Cheap O(N) pre-check before running full Direct Scanout evaluation for `output_id`: returns
-/// `true` only when at least one window on `output_id`'s active workspace covers `logical_rect`
-/// and no global compositor mode (overview, workspace slide, active grab) precludes scanout.
 pub(super) fn has_potential_direct_scanout_candidate_for_output(
     state: &KylverState,
     output_id: OutputId,
@@ -133,8 +125,6 @@ pub(super) fn panel_belongs_to_output_drm(
     }
 }
 
-/// Evaluates zero-copy primary + multi-plane KMS overlay scanout for `input.output_id` using real
-/// per-output scale, physical transform, and CTM override status.
 pub(super) fn evaluate_drm_multi_plane_scanout(
     input: MultiPlaneScanoutEvalInput<'_>,
 ) -> MultiPlaneScanoutDecision {

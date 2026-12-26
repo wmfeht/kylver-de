@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust Freedesktop Desktop Application Autostart Specification manager.
-//!
-//! Manages XDG autostart `.desktop` entries across per-user (`$XDG_CONFIG_HOME/autostart` /
-//! `~/.config/autostart`) and system (`$XDG_CONFIG_DIRS` + `/autostart`, defaulting to
-//! `/etc/xdg/autostart`) directories with atomic writes and zero external subprocesses.
-
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -17,73 +11,45 @@ use crate::ServiceError;
 use crate::config::write_file_atomic;
 use crate::launcher::apps::slugify;
 
-/// Desktop environment identifier matched case-insensitively against `OnlyShowIn=` / `NotShowIn=`.
 const KYLVER_DESKTOP_NAME: &str = "Kylver";
 
-/// Default system XDG config directory used when `$XDG_CONFIG_DIRS` is unset or empty.
 const DEFAULT_SYSTEM_CONFIG_DIR: &str = "/etc/xdg";
 
-/// Origin of a discovered XDG autostart `.desktop` entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AutostartSource {
-    /// Defined only in the user's autostart directory (`~/.config/autostart/`).
     User,
-    /// Defined in a system autostart directory (`/etc/xdg/autostart/`) with no user override.
     System,
-    /// System entry shadowed by a matching `<id>.desktop` file in the user's autostart directory.
     SystemOverridden,
 }
 
-/// Parsed Freedesktop Desktop Application Autostart entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutostartEntry {
-    /// Filename stem without the `.desktop` suffix (e.g. `"nm-applet"`).
     pub id: String,
-    /// Human-readable display name (`Name=`).
     pub name: String,
-    /// Optional description (`Comment=`).
     pub comment: String,
-    /// Command line executed at session login (`Exec=`).
     pub exec: String,
-    /// Icon theme name or filesystem path (`Icon=`).
     pub icon: String,
-    /// Effective enabled state (`!hidden && x_gnome_autostart_enabled`).
     pub enabled: bool,
-    /// Whether the entry requests execution inside a terminal (`Terminal=true`).
     pub terminal: bool,
-    /// Whether the entry originates from user config, system config, or a user override.
     pub source: AutostartSource,
-    /// Effective `.desktop` file path (the user file for [`AutostartSource::User`] and
-    /// [`AutostartSource::SystemOverridden`], or the winning system file for
-    /// [`AutostartSource::System`]).
     pub desktop_path: PathBuf,
-    /// Desktop environments listed in `OnlyShowIn=` (empty means unrestricted).
     pub only_show_in: Vec<String>,
-    /// Desktop environments listed in `NotShowIn=`.
     pub not_show_in: Vec<String>,
 }
 
-/// Specification for creating a new user-owned XDG autostart `.desktop` entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewAutostartSpec {
-    /// Human-readable display name written to `Name=`.
     pub name: String,
-    /// Command line written to `Exec=`.
     pub exec: String,
-    /// Optional description written to `Comment=`.
     #[serde(default)]
     pub comment: String,
-    /// Optional icon theme name or path written to `Icon=`.
     #[serde(default)]
     pub icon: String,
-    /// Whether `Terminal=true` should be set.
     #[serde(default)]
     pub terminal: bool,
 }
 
-/// Resolves the default per-user XDG autostart directory (`$XDG_CONFIG_HOME/autostart` or
-/// `$HOME/.config/autostart`).
 #[must_use]
 pub fn default_user_autostart_dir() -> Option<PathBuf> {
     let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
@@ -102,10 +68,6 @@ fn resolve_user_autostart_dir(
         .map(|h| PathBuf::from(h).join(".config/autostart"))
 }
 
-/// Resolves the ordered list of system XDG autostart directories from `$XDG_CONFIG_DIRS` (each
-/// entry suffixed with `/autostart`), defaulting to `["/etc/xdg/autostart"]`.
-///
-/// Earlier directories have higher precedence per the XDG Base Directory Specification.
 #[must_use]
 pub fn default_system_autostart_dirs() -> Vec<PathBuf> {
     let xdg_config_dirs = std::env::var_os("XDG_CONFIG_DIRS");
@@ -134,15 +96,6 @@ fn resolve_system_autostart_dirs(xdg_config_dirs: Option<&OsStr>) -> Vec<PathBuf
     dirs
 }
 
-/// Validates an autostart entry ID (`.desktop` filename stem) to ensure it cannot escape the
-/// target autostart directory.
-///
-/// Rejects empty strings, leading/trailing whitespace, leading dots (`.`, `..`, `.hidden`),
-/// `.desktop` suffixes (case-insensitive), path separators (`/` or `\`), `..` substrings, NUL
-/// bytes, and ASCII/Unicode control characters.
-///
-/// # Errors
-/// Returns [`ServiceError::InvalidArgs`] if `id` is not a safe single filename stem.
 pub fn validate_autostart_id(id: &str) -> Result<&str, ServiceError> {
     let has_desktop_suffix = id.len() >= 8
         && id.is_char_boundary(id.len() - 8)
@@ -170,13 +123,6 @@ fn single_component(id: &str) -> bool {
     matches!((components.next(), components.next()), (Some(Component::Normal(part)), None) if part == OsStr::new(id))
 }
 
-/// Returns `true` when an entry's `OnlyShowIn=` / `NotShowIn=` desktop environment filters allow
-/// it to run in Kylver.
-///
-/// Per the Freedesktop Desktop Application Autostart Specification:
-/// - Excluded if `not_show_in` contains `"Kylver"` (case-insensitive).
-/// - Excluded if `only_show_in` is non-empty and does **not** contain `"Kylver"`
-///   (case-insensitive), filtering out GNOME/KDE/XFCE-only autostart entries.
 #[must_use]
 pub fn is_applicable_to_kylver(only_show_in: &[String], not_show_in: &[String]) -> bool {
     if not_show_in
@@ -195,7 +141,6 @@ pub fn is_applicable_to_kylver(only_show_in: &[String], not_show_in: &[String]) 
     true
 }
 
-/// Lists all applicable XDG autostart entries from the default user and system directories.
 #[must_use]
 pub fn list_autostart_entries() -> Vec<AutostartEntry> {
     let system_dirs = default_system_autostart_dirs();
@@ -205,16 +150,6 @@ pub fn list_autostart_entries() -> Vec<AutostartEntry> {
     list_autostart_entries_in(&user_dir, &system_dirs)
 }
 
-/// Lists all applicable XDG autostart entries merged across `system_dirs` (earlier directory wins)
-/// and `user_dir` (user overrides system).
-///
-/// - Parses only the `[Desktop Entry]` group (ignoring `[Desktop Action ...]` and other groups).
-/// - Computes `enabled = !hidden && x_gnome_autostart_enabled` (`Hidden` defaults to `false`,
-///   `X-GNOME-Autostart-enabled` defaults to `true`).
-/// - Filters entries excluded for Kylver via [`is_applicable_to_kylver`].
-/// - Skips malformed entries missing `Name` or `Exec`, except minimal user shadow overrides (e.g.
-///   `Hidden=true`) which inherit metadata from the shadowed system entry so disabled system apps
-///   remain visible with `enabled: false` and [`AutostartSource::SystemOverridden`].
 #[must_use]
 pub fn list_autostart_entries_in(user_dir: &Path, system_dirs: &[PathBuf]) -> Vec<AutostartEntry> {
     let mut system_map = scan_system_entries(system_dirs);
@@ -241,12 +176,6 @@ pub fn list_autostart_entries_in(user_dir: &Path, system_dirs: &[PathBuf]) -> Ve
     entries
 }
 
-/// Enables or disables the autostart entry identified by `id` in the default user and system
-/// directories.
-///
-/// # Errors
-/// Returns [`ServiceError`] if the user autostart directory cannot be resolved, `id` is invalid or
-/// not found, or atomic file persistence fails.
 pub fn set_autostart_enabled(id: &str, enabled: bool) -> Result<AutostartEntry, ServiceError> {
     let user_dir = default_user_autostart_dir().ok_or_else(|| {
         ServiceError::Config("unable to resolve user XDG autostart directory".to_owned())
@@ -255,21 +184,6 @@ pub fn set_autostart_enabled(id: &str, enabled: bool) -> Result<AutostartEntry, 
     set_autostart_enabled_in(&user_dir, &system_dirs, id, enabled)
 }
 
-/// Enables or disables the autostart entry `id` within explicit `user_dir` and `system_dirs`.
-///
-/// - Disabling a [`AutostartSource::System`] entry writes an atomic user shadow file at
-///   `user_dir/<id>.desktop` copying essential fields with `Hidden=true` and
-///   `X-GNOME-Autostart-enabled=false`.
-/// - Re-enabling a [`AutostartSource::SystemOverridden`] entry removes the user shadow file when
-///   it only toggled `Hidden`/`X-GNOME-Autostart-enabled` and the underlying system entry is
-///   enabled; otherwise updates `Hidden=false` and `X-GNOME-Autostart-enabled=true` atomically in
-///   place while preserving custom keys and sections.
-/// - Toggling a [`AutostartSource::User`] entry updates `Hidden=` and `X-GNOME-Autostart-enabled=`
-///   atomically in place while preserving unrelated keys and sections.
-///
-/// # Errors
-/// Returns [`ServiceError::InvalidArgs`] if `id` is invalid, [`ServiceError::Config`] if no entry
-/// with `id` exists, or [`ServiceError::Io`] if disk persistence fails.
 pub fn set_autostart_enabled_in(
     user_dir: &Path,
     system_dirs: &[PathBuf],
@@ -373,11 +287,6 @@ impl UserDesktop<'_> {
     }
 }
 
-/// Creates a new user-owned `.desktop` autostart entry in the default user autostart directory.
-///
-/// # Errors
-/// Returns [`ServiceError`] if the user autostart directory cannot be resolved, validation fails,
-/// or atomic file persistence fails.
 pub fn create_autostart_entry(spec: &NewAutostartSpec) -> Result<AutostartEntry, ServiceError> {
     let user_dir = default_user_autostart_dir().ok_or_else(|| {
         ServiceError::Config("unable to resolve user XDG autostart directory".to_owned())
@@ -385,15 +294,6 @@ pub fn create_autostart_entry(spec: &NewAutostartSpec) -> Result<AutostartEntry,
     create_autostart_entry_in(&user_dir, spec)
 }
 
-/// Creates a new user-owned `.desktop` autostart entry inside `user_dir` atomically.
-///
-/// Validates non-empty trimmed `name` and `exec`, rejects CR/LF/NUL/control characters across all
-/// fields to prevent `.desktop` key injection, and selects a collision-free `<slug>.desktop`
-/// filename (`slug`, `slug-2`, `slug-3`, ...).
-///
-/// # Errors
-/// Returns [`ServiceError::InvalidArgs`] if validation fails, or [`ServiceError::Io`] if atomic
-/// writing fails.
 pub fn create_autostart_entry_in(
     user_dir: &Path,
     spec: &NewAutostartSpec,
@@ -442,13 +342,6 @@ pub fn create_autostart_entry_in(
     })
 }
 
-/// Removes a user-owned `.desktop` autostart entry from the default user autostart directory.
-///
-/// Refuses to remove pure system entries.
-///
-/// # Errors
-/// Returns [`ServiceError`] if the user autostart directory cannot be resolved, `id` is invalid,
-/// the entry is system-owned, the entry does not exist, or file deletion fails.
 pub fn remove_autostart_entry(id: &str) -> Result<(), ServiceError> {
     let user_dir = default_user_autostart_dir().ok_or_else(|| {
         ServiceError::Config("unable to resolve user XDG autostart directory".to_owned())
@@ -457,15 +350,6 @@ pub fn remove_autostart_entry(id: &str) -> Result<(), ServiceError> {
     remove_autostart_entry_in(&user_dir, &system_dirs, id)
 }
 
-/// Removes a user-owned `.desktop` autostart entry (`user_dir/<id>.desktop`).
-///
-/// Refuses to delete pure [`AutostartSource::System`] entries, returning
-/// [`ServiceError::PermissionDenied`] directing callers to disable the entry instead.
-///
-/// # Errors
-/// Returns [`ServiceError::InvalidArgs`] if `id` is invalid, [`ServiceError::PermissionDenied`] if
-/// `id` exists only in `system_dirs`, [`ServiceError::Config`] if `id` does not exist, or
-/// [`ServiceError::Io`] if deletion fails.
 pub fn remove_autostart_entry_in(
     user_dir: &Path,
     system_dirs: &[PathBuf],

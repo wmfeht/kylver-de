@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-tick DRM GPU maintenance, frame orchestration (Direct Scanout -> DMA-BUF composited ->
-//! CPU dumb-buffer fallback), and `GPU_LOST` recovery.
-
 use std::time::Instant;
 
 use kylver_core::{OutputId, Rect};
@@ -28,7 +25,6 @@ use super::{
     },
 };
 
-/// Shared per-output rendering inputs passed to composited DMA-BUF and CPU fallback paths.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CompositedRenderContext {
     pub(super) logical_rect: Rect,
@@ -37,9 +33,6 @@ pub(super) struct CompositedRenderContext {
     pub(super) render_started_at: Instant,
 }
 
-/// Evicts destroyed Wayland client buffers, dead client framebuffers, and removed shell/rune
-/// panels from DRM and Stage B GPU caches. Returns `true` if any GPU-backed cache entry was
-/// removed so deferred `wgpu-core` drops are reclaimed promptly.
 pub(super) fn drain_drm_evictions(rt: &mut DrmRuntime) -> bool {
     let mut evicted_any = false;
 
@@ -78,9 +71,6 @@ pub(super) fn drain_drm_evictions(rt: &mut DrmRuntime) -> bool {
     evicted_any
 }
 
-/// Runs one non-blocking `wgpu` + explicit-sync maintenance pass (reclaiming completed semaphores,
-/// Vulkan fences, `wgpu-core` submission trackers, deferred GPU drops, and client release syncs)
-/// without blocking VSync or double-polling.
 pub(super) fn maintain_drm_wgpu_and_sync(rt: &mut DrmRuntime) -> ReclaimReport {
     let report = rt
         .wgpu_maintenance
@@ -91,9 +81,6 @@ pub(super) fn maintain_drm_wgpu_and_sync(rt: &mut DrmRuntime) -> ReclaimReport {
     report
 }
 
-/// Flushes deferred `wgpu` maintenance at the end of a DRM event-loop turn when VBlank completed,
-/// GPU resources were evicted while idle, or explicit-sync batches remain in flight and
-/// [`prepare_drm_render_tick`] did not already poll this turn.
 pub(super) fn flush_drm_wgpu_maintenance_if_needed(rt: &mut DrmRuntime) -> Option<ReclaimReport> {
     if drain_drm_evictions(rt) {
         rt.wgpu_maintenance.mark_dirty();
@@ -108,7 +95,6 @@ pub(super) fn flush_drm_wgpu_maintenance_if_needed(rt: &mut DrmRuntime) -> Optio
     }
 }
 
-/// Shared per-tick maintenance executed once before rendering any ready DRM output slots.
 pub(super) fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
     if rt.panel_host.gpu_lost() {
         recover_drm_gpu_lost(rt);
@@ -415,10 +401,6 @@ fn reinsert_slot_and_sync_vrr(rt: &mut DrmRuntime, output_id: OutputId, slot: Dr
         .set_output_vrr_state(output_id, vrr_capable, vrr_active);
 }
 
-/// Full Stage B `GPU_LOST` recovery sequence: tears down all old Vulkan/`wgpu` resources across
-/// every [`DrmOutputSlot`] before recreating `VulkanHostContext`, rebuilds `ExplicitSyncPool`,
-/// re-advertises Vulkan DMA-BUF formats, resets GBM buffers, and notifies `kylver-shell` to
-/// re-upload full `R8` glyph atlases.
 pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     warn!(
         "GPU_LOST detected on DRM backend; running full Stage B Vulkan recovery across all outputs"

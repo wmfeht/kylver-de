@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! DMA-BUF descriptor, modifier and queue barrier checks.
 use super::super::validate_capture_dmabuf_desc;
 use super::{CaptureCropRect, GpuError};
 

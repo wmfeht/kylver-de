@@ -27,8 +27,6 @@ struct PendingCopy {
 }
 
 impl KylverState {
-    /// Executes due `ext-image-copy-capture-v1` frames deterministically in `--backend headless`
-    /// without a Vulkan/GPU context.
     pub fn process_headless_image_copy_captures(&mut self) {
         if self.capture_blocked() {
             self.image_capture.abort_all_for_session_lock();

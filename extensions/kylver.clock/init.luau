@@ -1,9 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.clock
--- Native Kylver formatted bar clock with interactive calendar popup and optional world clocks.
-
 local Panel = require("panel")
 
 type ClockMode = Panel.ClockMode

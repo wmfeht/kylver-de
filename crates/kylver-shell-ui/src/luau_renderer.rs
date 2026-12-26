@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Declarative Luau [`ViewNode`] -> [`rune::El`] renderer built on [`KylverLook`],
-//! [`kylver_kit::icons`], [`kylver_kit::panel_ui`], [`kylver_kit::scrollbar`], and
-//! [`crate::bar::chrome`].
-//!
-//! All rendering is 100% GPU-free and supports both [`ComponentHost`] (panels, modals, HUDs,
-//! standalone bars) and [`StatusBarState`] (right-zone bar extensions mounted inside `StatusBar`)
-//! via the [`LuauHostTarget`] adapter trait.
-
 use crate::bar::chrome::BarMetrics;
 use crate::bar::status_bar::{StatusBarActionSink, StatusBarState};
 use kylver_kit::look::KylverLook;
@@ -62,58 +54,32 @@ use tooltip::attach_hover_and_tooltip;
 
 const LOG_TARGET: &str = module_path!();
 
-/// Shared contextual styling and dispatch parameters passed into [`render_view_node`].
 pub struct RenderViewCtx<'a> {
-    /// Active [`KylverLook`] derived from semantic theme tokens.
     pub look: &'a KylverLook,
-    /// Status bar metrics for [`ViewNode::BarIconButton`] sizing.
     pub bar_metrics: BarMetrics,
-    /// Active status bar edge orientation.
     pub bar_edge: BarEdge,
-    /// Effective status bar thickness in logical pixels (height for horizontal bars, width for
-    /// vertical bars).
     pub bar_thickness: f32,
-    /// Active floating bar `(margin_x, margin_y)` insets when floating bar mode is enabled.
     pub floating_margins: Option<(f32, f32)>,
-    /// Logical `(width, height)` of the host output in Wayland points.
     pub output_size: (f32, f32),
-    /// Outward bar shadow/glow bleed expansion in logical pixels.
     pub bleed_px: f32,
-    /// Optional connector name of the monitor hosting this surface (e.g. `"DP-1"`).
     pub monitor_name: Option<String>,
-    /// Optional Wayland `wl_output` registry global ID hosting this surface.
     pub monitor_global_id: Option<u32>,
-    /// Panel corner radius & font scaling parameters.
     pub panel_style: PanelStyle,
-    /// `true` when rendering inside a status bar surface.
     pub is_bar: bool,
-    /// Bar layout callbacks already include the surface origin in a shared output tree.
     pub output_local_layout: bool,
-    /// `true` when rendering inside an anchored popup/panel/modal surface (tooltips place below
-    /// and flip above near the bottom monitor edge).
     pub is_panel: bool,
-    /// Top-left `(x, y)` origin of a panel surface in output-local logical coordinates.
     pub panel_origin: (f32, f32),
-    /// Owning Luau extension identifier.
     pub ext_id: String,
-    /// Action sink invoked when interactive controls fire.
     pub action_sink: Arc<dyn LuauActionSink>,
-    /// Optional per-surface wheel remainders. Call [`WheelState::finish_frame`] after rendering.
     pub wheel_state: Option<&'a WheelState>,
-    /// Optional bounded raster image cache.
     pub image_pool: Option<Arc<ScaledImagePool>>,
-    /// Optional bounded LRU cache of raw panel-local tooltip anchor rectangles persisting across
-    /// frame rebuilds.
     pub tooltip_anchors: Option<Arc<TooltipAnchorCache>>,
     pub scroll_gutter_px: f32,
-    /// Suppresses springs/loops when `true`.
     pub reduce_motion: bool,
-    /// Stable prefix prepended to generated element keys.
     pub key_prefix: String,
 }
 
 impl<'a> RenderViewCtx<'a> {
-    /// Creates a panel/modal/HUD rendering context for `ext_id`.
     #[must_use]
     pub fn panel(
         look: &'a KylverLook,
@@ -123,7 +89,6 @@ impl<'a> RenderViewCtx<'a> {
         Self::new(look, ext_id.into(), action_sink, None)
     }
 
-    /// Creates a status bar rendering context for `ext_id`.
     #[must_use]
     pub fn bar(
         look: &'a KylverLook,
@@ -177,28 +142,24 @@ impl<'a> RenderViewCtx<'a> {
         }
     }
 
-    /// Attaches a bounded [`ScaledImagePool`] for [`ViewNode::Image`] rendering.
     #[must_use]
     pub fn with_image_pool(mut self, pool: Arc<ScaledImagePool>) -> Self {
         self.image_pool = Some(pool);
         self
     }
 
-    /// Overrides the [`PanelStyle`] (corner radius and font scale).
     #[must_use]
     pub fn with_panel_style(mut self, style: PanelStyle) -> Self {
         self.panel_style = style;
         self
     }
 
-    /// Overrides the reduced-motion flag.
     #[must_use]
     pub const fn with_reduce_motion(mut self, reduce: bool) -> Self {
         self.reduce_motion = reduce;
         self
     }
 
-    /// Attaches the host output's connector name and optional Wayland `wl_output` global ID.
     #[must_use]
     pub fn with_monitor(mut self, name: Option<String>, global_id: Option<u32>) -> Self {
         self.monitor_name = name;
@@ -206,8 +167,6 @@ impl<'a> RenderViewCtx<'a> {
         self
     }
 
-    /// Configures bar surface geometry used to translate bar-local widget rectangles into
-    /// output-local logical coordinates.
     #[must_use]
     pub const fn with_bar_geometry(
         mut self,
@@ -223,8 +182,6 @@ impl<'a> RenderViewCtx<'a> {
         self
     }
 
-    /// Configures panel/modal surface origin and output dimensions used to translate panel-local
-    /// widget rectangles into output-local logical coordinates.
     #[must_use]
     pub const fn with_panel_surface(
         mut self,
@@ -238,8 +195,6 @@ impl<'a> RenderViewCtx<'a> {
         self
     }
 
-    /// Attaches a shared bounded LRU [`TooltipAnchorCache`] persisting raw panel-local widget
-    /// rectangles across frame rebuilds.
     #[must_use]
     pub fn with_tooltip_anchors(mut self, anchors: Arc<TooltipAnchorCache>) -> Self {
         self.tooltip_anchors = Some(anchors);
@@ -254,7 +209,6 @@ impl<'a> RenderViewCtx<'a> {
 }
 
 impl ScaledImagePool {
-    /// Inserts a pre-built [`CachedPixels`] buffer under `(source, decode_w, decode_h)`.
     pub fn insert_ready(
         &self,
         source: impl Into<String>,
@@ -266,17 +220,9 @@ impl ScaledImagePool {
     }
 }
 
-/// Host runtime state target capable of receiving [`ShellAction`]s from rendered [`ViewNode`]
-/// callbacks.
-///
-/// Implemented for both [`ComponentHost`] (used by [`kylver_shell_core::ShellComponent`] surfaces)
-/// and [`StatusBarState`] (used by [`crate::bar::StatusBar`] right-indicator hooks) so Luau
-/// interactive widgets execute callbacks seamlessly in either host runtime.
 pub trait LuauHostTarget: 'static {
-    /// Emits a [`ShellAction`] to the shell event loop.
     fn emit_shell_action(&mut self, action: ShellAction);
 
-    /// Routes label changes after the current bar hover entry, even for queued hosts.
     fn bar_tooltip_updates(&mut self, dispatcher: ShellDispatcher) -> ShellDispatcher {
         dispatcher
     }
@@ -298,14 +244,10 @@ impl LuauHostTarget for StatusBarState {
     }
 }
 
-/// Sink receiving declarative [`kylver_luau::ActionRef`] invocations triggered by user interactions on rendered
-/// [`ViewNode`] elements.
 pub trait LuauActionSink: Send + Sync + 'static {
-    /// Dispatches `action_id` with `payload` for `ext_id`.
     fn dispatch_action(&self, ext_id: &str, action_id: &str, payload: Value);
 }
 
-/// No-op [`LuauActionSink`] for previews, snapshots, and static rendering.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopActionSink;
 
@@ -313,8 +255,6 @@ impl LuauActionSink for NoopActionSink {
     fn dispatch_action(&self, _ext_id: &str, _action_id: &str, _payload: Value) {}
 }
 
-/// Production [`LuauActionSink`] forwarding interactions into [`ExtensionManager::dispatch_action`]
-/// and queuing [`ShellAction::RequestRedraw`] on [`ShellDispatcher`].
 pub struct ExtensionActionSink {
     extensions: Arc<Mutex<ExtensionManager>>,
     dispatcher: ShellDispatcher,
@@ -328,7 +268,6 @@ impl std::fmt::Debug for ExtensionActionSink {
 }
 
 impl ExtensionActionSink {
-    /// Creates a new [`ExtensionActionSink`] targeting `extensions` and `dispatcher`.
     #[must_use]
     pub fn new(extensions: Arc<Mutex<ExtensionManager>>, dispatcher: ShellDispatcher) -> Self {
         Self {
@@ -440,17 +379,11 @@ fn finite_f64_clamped(val: f64, fallback: f64, lo: f64, hi: f64) -> f64 {
     }
 }
 
-/// Lowers a declarative [`ViewNode`] tree into a [`rune::El`] targeting [`ComponentHost`].
 #[must_use]
 pub fn render_view_node(node: &ViewNode, ctx: &RenderViewCtx<'_>) -> El {
     render_view_node_for::<ComponentHost>(node, ctx)
 }
 
-/// Lowers a declarative [`ViewNode`] tree into a [`rune::El`] targeting any [`LuauHostTarget`]
-/// runtime state `S` (such as [`ComponentHost`] or [`StatusBarState`]).
-///
-/// Any unexpected panic while lowering a malformed [`ViewNode`] tree is isolated so an extension
-/// cannot crash the host shell process.
 #[must_use]
 pub fn render_view_node_for<S: LuauHostTarget>(node: &ViewNode, ctx: &RenderViewCtx<'_>) -> El {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -478,7 +411,6 @@ pub fn render_view_node_for<S: LuauHostTarget>(node: &ViewNode, ctx: &RenderView
     }
 }
 
-/// Per-node data borrowed for the duration of lowering, never captured by callbacks.
 #[derive(Clone, Copy)]
 struct NodeRenderCtx<'a> {
     ctx: &'a RenderViewCtx<'a>,

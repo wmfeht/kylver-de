@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Presentation clock/VBlank tracking, content types, DMA-BUF, explicit DRM syncobj, client buffer
-//! tracking, and pending security context listeners on [`KylverState`].
-
 use std::time::Duration;
 
 use kylver_core::{OutputId, WindowId};
@@ -43,16 +40,11 @@ use crate::{
 use super::KylverState;
 
 impl KylverState {
-    /// Returns the POSIX clock identifier currently advertised by `wp_presentation`
-    /// (`CLOCK_MONOTONIC` = `1` by default, or `CLOCK_REALTIME` = `0` on legacy DRM drivers).
     #[must_use]
     pub const fn presentation_clock_id(&self) -> u32 {
         self.presentation_clock_id
     }
 
-    /// Updates the POSIX clock identifier advertised by `wp_presentation`, replacing the global if
-    /// `clk_id` differs from the current clock ID (intended for DRM startup before Wayland clients
-    /// connect).
     pub fn set_presentation_clock_id(&mut self, clk_id: u32) {
         if self.presentation_clock_id == clk_id {
             return;
@@ -63,7 +55,6 @@ impl KylverState {
         self.presentation_state = PresentationState::new::<Self>(&self.display_handle, clk_id);
     }
 
-    /// Records the latest presentation VBlank `(timestamp, sequence)` for `output_id`.
     pub fn record_output_vblank(
         &mut self,
         output_id: OutputId,
@@ -99,13 +90,11 @@ impl KylverState {
         self.last_output_vblanks.get(&output_id)
     }
 
-    /// Returns the latest recorded VBlank timing sample for `output_id`, if any.
     #[must_use]
     pub fn last_output_vblank(&self, output_id: OutputId) -> Option<LastVBlankSample> {
         self.last_output_frame(output_id).map(|(sample, _)| *sample)
     }
 
-    /// Removes any retained VBlank timing sample for a disconnected or removed output.
     pub fn clear_output_vblank(&mut self, output_id: OutputId) {
         self.last_output_vblanks.remove(&output_id);
         self.presentation_evidence.clear_output(output_id);
@@ -170,9 +159,6 @@ impl KylverState {
         Some(super::surface_content_commit_seq(&surface))
     }
 
-    /// Returns the committed `wp_content_type_v1::Type` of the active fullscreen surface on
-    /// `output_id`, or [`wp_content_type_v1::Type::None`] when the session is locked or no
-    /// fullscreen window is visible on `output_id`.
     #[must_use]
     pub fn active_fullscreen_content_type(&self, output_id: OutputId) -> wp_content_type_v1::Type {
         if self.core.is_locked() {
@@ -190,8 +176,6 @@ impl KylverState {
             })
     }
 
-    /// Returns the committed `wp_content_type_v1::Type` of the active fullscreen or focused
-    /// visible surface on `output_id`, or [`wp_content_type_v1::Type::None`] when locked or unset.
     #[must_use]
     pub fn active_output_content_type(&self, output_id: OutputId) -> wp_content_type_v1::Type {
         if self.core.is_locked() {
@@ -216,8 +200,6 @@ impl KylverState {
             })
     }
 
-    /// Advertises `zwp_linux_dmabuf_v1` for GPU-accelerated Wayland clients, destroying any
-    /// previously advertised global first so clients never see duplicate globals.
     pub fn init_dmabuf(
         &mut self,
         formats: impl IntoIterator<Item = Format>,
@@ -237,13 +219,6 @@ impl KylverState {
         self.dmabuf_global = Some(global);
     }
 
-    /// Advertises `zwp_linux_dmabuf_v1` directly from Vulkan-probed [`DrmFormatModifier`] pairs
-    /// (`VulkanHostContext::drm_format_modifiers()`), optionally attaching a `SCANOUT` preference
-    /// tranche from KMS primary-plane formats when `main_device_rdev` is available.
-    ///
-    /// Gracefully skips advertisement (and destroys any previously advertised global, e.g. on
-    /// software fallback after `GPU_LOST`) and returns `false` when `modifiers` yields no
-    /// sampleable formats.
     pub fn init_dmabuf_from_vulkan(
         &mut self,
         modifiers: &[DrmFormatModifier],
@@ -276,47 +251,29 @@ impl KylverState {
         true
     }
 
-    /// Returns `true` if `zwp_linux_dmabuf_v1` is currently advertised.
     #[must_use]
     pub const fn has_dmabuf(&self) -> bool {
         self.dmabuf_global.is_some()
     }
 
-    /// Returns the renderable 8-bit Linux DRM `(fourcc, modifiers)` formats supported for zero-copy
-    /// GPU-to-DMA-BUF screen capture (`zwlr_screencopy_v1` v3 and `ext-image-copy-capture-v1`).
-    ///
-    /// Empty on software Vulkan (`llvmpipe`) and headless fallback contexts.
     #[must_use]
     pub fn capture_dmabuf_formats(&self) -> &[CaptureDmabufFormat] {
         &self.capture_dmabuf_formats
     }
 
-    /// Replaces the advertised zero-copy GPU-to-DMA-BUF capture format list (typically populated
-    /// from [`kylver_gpu::VulkanHostContext::capture_dmabuf_formats`]).
     pub fn set_capture_dmabuf_formats(&mut self, formats: Vec<CaptureDmabufFormat>) {
         self.capture_dmabuf_formats = formats;
     }
 
-    /// Returns the DRM primary/render node `dev_t` advertised via
-    /// `ext_image_copy_capture_session_v1::dmabuf_device` when zero-copy DMA-BUF capture is
-    /// available.
     #[must_use]
     pub const fn capture_dmabuf_dev_t(&self) -> Option<u64> {
         self.capture_dmabuf_dev_t
     }
 
-    /// Sets the DRM primary/render node `dev_t` advertised via
-    /// `ext_image_copy_capture_session_v1::dmabuf_device`.
     pub const fn set_capture_dmabuf_dev_t(&mut self, dev_t: Option<u64>) {
         self.capture_dmabuf_dev_t = dev_t;
     }
 
-    /// Advertises `wp_linux_drm_syncobj_manager_v1` when both the Vulkan device supports explicit
-    /// sync (`VulkanHostContext::supports_explicit_sync()`) and `drm_node_fd` supports kernel
-    /// `syncobj_eventfd`.
-    ///
-    /// Gracefully skips advertisement on headless runs, software Vulkan (`llvmpipe`), or missing
-    /// DRM node FDs without failing compositor startup.
     pub fn init_drm_syncobj(
         &mut self,
         drm_node_fd: Option<DrmDeviceFd>,
@@ -341,8 +298,6 @@ impl KylverState {
         status
     }
 
-    /// Updates the DRM import device used by an active `wp_linux_drm_syncobj_manager_v1` global
-    /// (for example after DRM session resume or GPU reset). Returns `true` if updated.
     pub fn update_drm_syncobj_device(&mut self, drm_node_fd: DrmDeviceFd) -> bool {
         if let Some(state) = self.drm_syncobj_state.as_mut() {
             state.update_device(drm_node_fd);
@@ -352,17 +307,11 @@ impl KylverState {
         }
     }
 
-    /// Returns `true` if `wp_linux_drm_syncobj_manager_v1` is currently advertised.
     #[must_use]
     pub const fn has_drm_syncobj(&self) -> bool {
         self.drm_syncobj_state.is_some()
     }
 
-    /// Returns the stable, monotonically allocated [`ClientBufferId`] for a live `wl_buffer`,
-    /// assigning a new ID if this buffer has not been tracked yet.
-    ///
-    /// Dead buffers (`!buffer.is_alive()`) are never inserted into the live tracking map so
-    /// stale references can never leak entries after `buffer_destroyed` has already fired.
     pub fn client_buffer_id(&mut self, buffer: &wl_buffer::WlBuffer) -> ClientBufferId {
         let object_id = buffer.id();
         if let Some(&existing) = self.buffer_ids.get(&object_id) {
@@ -380,33 +329,24 @@ impl KylverState {
         assigned
     }
 
-    /// Pure read-only lookup for an already-tracked `wl_buffer`'s [`ClientBufferId`] (assigned
-    /// eagerly on `wl_surface::commit` or via [`Self::client_buffer_id`]).
     #[must_use]
     pub fn lookup_client_buffer_id(&self, buffer: &wl_buffer::WlBuffer) -> Option<ClientBufferId> {
         self.buffer_ids.get(&buffer.id()).copied()
     }
 
-    /// Drains and returns all [`ClientBufferId`]s whose backing `wl_buffer` objects were destroyed
-    /// since the previous call, ready for `DmabufImportCache::evict` / `ShmTextureCache::evict`.
     pub fn take_evicted_client_buffers(&mut self) -> Vec<ClientBufferId> {
         std::mem::take(&mut self.evicted_client_buffers)
     }
 
-    /// Returns the number of currently live tracked `wl_buffer` identities.
     #[must_use]
     pub fn tracked_client_buffer_count(&self) -> usize {
         self.buffer_ids.len()
     }
 
-    /// Drains any explicit-sync acquire-point event sources queued by surface pre-commit hooks so
-    /// the active `calloop` event loop can register them and unblock transactions on signal.
     pub fn take_pending_syncobj_sources(&mut self) -> Vec<(Client, DrmSyncPointSource)> {
         std::mem::take(&mut self.pending_syncobj_sources)
     }
 
-    /// Queues a `wp_security_context_v1` listener source created by a non-sandboxed Wayland client
-    /// for registration on the active backend event loop, enforcing global and per-client caps.
     pub(crate) fn queue_security_context(
         &mut self,
         source: SecurityContextListenerSource,
@@ -443,8 +383,6 @@ impl KylverState {
             .push(GuardedSecurityContextSource::new(source, context, slot));
     }
 
-    /// Drains all queued error-isolated `wp_security_context_v1` listener sources so the active
-    /// backend (`drm`, `nested`, or `headless`) can register them and accept sandboxed clients.
     pub fn take_pending_security_contexts(&mut self) -> Vec<GuardedSecurityContextSource> {
         std::mem::take(&mut self.pending_security_contexts)
     }

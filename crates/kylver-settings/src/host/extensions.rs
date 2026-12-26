@@ -1,62 +1,42 @@
 // SPDX-License-Identifier: MIT
 
-//! Extension descriptors and shell wire format compatibility.
-
 use kylver_luau::SettingFieldSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// Runtime health status of a Luau shell extension.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "message", rename_all = "kebab-case")]
 pub enum ExtensionHealth {
-    /// Extension loaded and running cleanly.
     #[default]
     Active,
-    /// Widget derived from bar configuration because `kylver-shell` IPC is unreachable.
     Configured,
-    /// Extension explicitly disabled by configuration.
     Disabled,
-    /// Extension encountered a load or runtime Luau error.
     Error(String),
 }
 
-/// Descriptor for a discovered shell extension and its current settings values.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionSettingsDescriptor {
-    /// Stable extension identifier (e.g. `"kylver.clock"`).
     pub id: String,
-    /// Human-readable display name.
     pub name: String,
-    /// Semver version string.
     #[serde(default)]
     pub version: String,
-    /// Short summary of what the extension provides.
     #[serde(default)]
     pub description: String,
-    /// Whether the extension is currently enabled.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// `true` when this extension renders a bar widget that can be placed in 5-zone bar layout.
     #[serde(default)]
     pub is_bar_widget: bool,
-    /// Current runtime health status.
     #[serde(default)]
     pub health: ExtensionHealth,
-    /// Manifest-declared settings schema fields.
     #[serde(default)]
     pub settings_schema: Vec<SettingFieldSchema>,
-    /// Current merged setting values as a JSON object.
     #[serde(default)]
     pub values: Value,
-    /// Immutable bundled source directory when shipped with Kylver.
     #[serde(default)]
     pub bundled_dir: Option<PathBuf>,
-    /// Per-user override directory under `~/.config/kylver/extensions/<id>`.
     #[serde(default)]
     pub user_dir: Option<PathBuf>,
-    /// Entry script filename (typically `"init.luau"`).
     #[serde(default = "default_ext_entry")]
     pub entry_file: String,
 }
@@ -69,7 +49,6 @@ fn default_ext_entry() -> String {
     "init.luau".to_owned()
 }
 
-/// Wire payload emitted by `kylver-shell-core`'s `"settings"` `"list-extensions"` command.
 #[derive(Debug, Deserialize)]
 struct ShellExtensionWire {
     id: String,
@@ -106,8 +85,6 @@ struct ShellExtensionWire {
     entry_file: String,
 }
 
-/// Parses the JSON payload returned by `kylver-shell-core`'s `"settings"` `"list-extensions"`
-/// command into typed [`ExtensionSettingsDescriptor`] entries.
 #[must_use]
 pub fn parse_shell_extensions_payload(
     data: &Value,

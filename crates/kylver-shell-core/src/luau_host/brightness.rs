@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Select explicit, focused or fallback monitor brightness and request lazy refresh.
-
 use kylver_luau::{HostError, HostResult};
 use kylver_services::ShellSnapshot;
 use serde_json::{Value, json};

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Active layout and decoration IDs, including legacy response shapes.
-
 use serde_json::Value;
 
 use super::table::render_choices;

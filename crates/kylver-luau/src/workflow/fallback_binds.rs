@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Built-in bindings for sessions without a loaded workflow.
-
 use super::WorkflowContext;
 use crate::{DEFAULT_RESIZE_STEP_PX, DEFAULT_SCROLL_LAYOUT_ID};
 use kylver_core::{

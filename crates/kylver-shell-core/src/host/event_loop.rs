@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Set up calloop sources and manage startup, dispatch and shutdown.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -32,13 +30,6 @@ use super::{
 };
 
 impl ShellHost {
-    /// Connects to the compositor via `WAYLAND_SOCKET` or `WAYLAND_DISPLAY` and runs the shell
-    /// `calloop` event loop until [`ShellAction::Quit`], [`ShellAction::QuitSession`], a POSIX
-    /// shutdown signal (`SIGTERM`, `SIGINT`, `SIGHUP`), or compositor disconnect.
-    ///
-    /// # Errors
-    /// Returns [`ShellHostError`] if connecting, binding `kylver_shell_manager_v1`, installing
-    /// signal handlers, or running the event loop fails.
     pub fn run(self) -> Result<(), ShellHostError> {
         let client = WaylandShellClient::connect_to_env()?;
         self.run_with_client(client, false)
@@ -51,12 +42,6 @@ impl ShellHost {
         self.run_with_client(client, observe)
     }
 
-    /// Runs the shell event loop on an already-connected Wayland [`Connection`] (ideal for
-    /// socketpair integration tests).
-    ///
-    /// # Errors
-    /// Returns [`ShellHostError`] if initial protocol setup, signal handler installation, or loop
-    /// dispatch fails.
     pub fn run_with_connection(self, connection: Connection) -> Result<(), ShellHostError> {
         let client = WaylandShellClient::from_connection(connection)?;
         self.run_with_client(client, false)

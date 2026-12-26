@@ -12,22 +12,18 @@ pub(super) enum Surface {
 }
 
 impl ExtensionManager {
-    /// Lazily renders an extension's panel body (`PopupCard` or `KeyboardPanel`).
     pub fn render_panel(&mut self, ext_id: &str, panel_ctx: &PanelCtx) -> Option<ViewNode> {
         self.render_surface(ext_id, Surface::Panel, panel_ctx)
     }
 
-    /// Renders an extension's fullscreen HUD overlay (`render_hud` or legacy `render_overlay`).
     pub fn render_hud(&mut self, ext_id: &str, overlay_ctx: &OverlayCtx) -> Option<ViewNode> {
         self.render_surface(ext_id, Surface::Hud, overlay_ctx)
     }
 
-    /// Alias for [`Self::render_hud`].
     pub fn render_overlay(&mut self, ext_id: &str, overlay_ctx: &OverlayCtx) -> Option<ViewNode> {
         self.render_hud(ext_id, overlay_ctx)
     }
 
-    /// Renders a standalone modal extension's declarative [`ViewNode`] tree via `render_modal`.
     pub fn render_modal(&mut self, ext_id: &str, ctx: &ModalCtx) -> Option<ViewNode> {
         self.render_surface(ext_id, Surface::Modal, ctx)
     }
@@ -57,7 +53,6 @@ impl ExtensionManager {
         node
     }
 
-    /// Renders an extension's bar [`ViewNode`] for `monitor_ctx`, using its cached node when clean.
     pub fn render_bar(&mut self, ext_id: &str, monitor_ctx: &MonitorCtx) -> Option<ViewNode> {
         let ext = self.extensions.get_mut(ext_id)?;
         let node = ext.handle.render_bar(monitor_ctx);

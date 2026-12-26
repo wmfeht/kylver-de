@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Filesystem path validation and XDG defaults.
-
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, PathBuf};

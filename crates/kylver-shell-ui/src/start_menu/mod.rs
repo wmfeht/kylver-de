@@ -1,18 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Native Rune Start Menu & application launcher for `kylver-shell`.
-//!
-//! Renders a GPU-free, Kylver-themed overlay panel (`PanelRole::Launcher`,
-//! `SurfaceLayer::Overlay`, `KeyboardMode::Exclusive` while visible) supporting:
-//! - Two-column [`ViewMode::Home`] layout (Kylver menu tree with collapsible Recent folder +
-//!   Pinned quick-launch list with `Ctrl+1..9` shortcuts).
-//! - Full-width [`ViewMode::Browse`] submenu browser with clickable breadcrumbs (`Apps`,
-//!   `Open Windows`, `Recent`, `Appearance`, `Utilities`, `Session`).
-//! - Automatic full-width sectioned ranked search across Pinned items, Open Windows, Applications,
-//!   Recent Files, and System actions whenever the search query is non-empty.
-//! - Right-click context menu (`Pin to Start` / `Unpin from Start`) and typed
-//!   [`kylver_shell_core::ShellAction`] dispatch with zero direct compositor/GPU coupling.
-
 pub mod state;
 pub mod view;
 
@@ -57,11 +44,6 @@ pub use state::{
 };
 pub use view::{component_view, view};
 
-/// Kylver Start Menu [`ShellComponent`] and [`PanelDriver`] factory.
-///
-/// Mount directly onto [`kylver_shell_core::ShellHost`] via [`Self::into_panel_driver`] (or
-/// [`Self::panel_driver`]) for full native Rune `text_input`, `context_menu`, and `ScrollBar`
-/// interactivity, or use as a [`ShellComponent`] trait object.
 pub struct StartMenu {
     state: StartMenuState,
     explicit_fonts: Option<ShellFonts>,
@@ -74,8 +56,6 @@ impl Default for StartMenu {
 }
 
 impl StartMenu {
-    /// Creates a hidden [`StartMenu`] backed by offline defaults until the first
-    /// [`SurfaceContext`] snapshot arrives.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -84,7 +64,6 @@ impl StartMenu {
         }
     }
 
-    /// Creates a [`StartMenu`] initialized from an explicit [`StartMenuState`].
     #[must_use]
     pub const fn from_state(state: StartMenuState) -> Self {
         Self {
@@ -93,7 +72,6 @@ impl StartMenu {
         }
     }
 
-    /// Creates a [`StartMenu`] pre-populated from a live [`ShellSnapshot`].
     #[must_use]
     pub fn from_snapshot(snapshot: &ShellSnapshot) -> Self {
         Self {
@@ -102,53 +80,37 @@ impl StartMenu {
         }
     }
 
-    /// Configures explicit [`ShellFonts`] applied via [`apply_shell_fonts_to_runtime`] instead of
-    /// querying host system fonts (useful for deterministic headless tests).
     #[must_use]
     pub fn with_shell_fonts(mut self, fonts: ShellFonts) -> Self {
         self.explicit_fonts = Some(fonts);
         self
     }
 
-    /// Returns the canonical [`SurfaceSpec`] for the Start Menu (`panel_id = "launcher"`,
-    /// `PanelRole::Launcher`, `SurfaceLayer::Overlay`, `KeyboardMode::Exclusive`,
-    /// `initially_visible = false`).
     #[must_use]
     pub fn surface_spec() -> SurfaceSpec {
         SurfaceSpec::launcher(START_MENU_ID)
     }
 
-    /// Returns the reactive [`ServiceSlice`] subscriptions (explicitly excluding
-    /// [`ServiceSlice::Clock`]).
     #[must_use]
     pub const fn subscribed_slices() -> &'static [ServiceSlice] {
         START_MENU_SLICES
     }
 
-    /// Returns a shared reference to the inner [`StartMenuState`].
     #[must_use]
     pub const fn state(&self) -> &StartMenuState {
         &self.state
     }
 
-    /// Returns a mutable reference to the inner [`StartMenuState`].
     #[must_use]
     pub const fn state_mut(&mut self) -> &mut StartMenuState {
         &mut self.state
     }
 
-    /// Returns the active [`KeyboardMode`] (`Exclusive` when visible, `None` when hidden).
     #[must_use]
     pub const fn keyboard_mode(&self) -> KeyboardMode {
         self.state.keyboard_mode()
     }
 
-    /// Converts this [`StartMenu`] into a GPU-free [`RunePanelComponent<StartMenuState>`] driving
-    /// native `text_input`, `context_menu`, `ScrollBar`, dynamic [`KeyboardMode`], and
-    /// [`kylver_protocol::shm_ring::PanelGlassSpec`].
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError`] if creating the backing `memfd` ring fails.
     pub fn into_rune_panel(
         mut self,
     ) -> Result<RunePanelComponent<StartMenuState>, PanelRuntimeError> {
@@ -187,19 +149,10 @@ impl StartMenu {
         Ok(component)
     }
 
-    /// Converts this [`StartMenu`] into a boxed [`PanelDriver`] ready for
-    /// [`kylver_shell_core::ShellHost::with_panel`] or `register_panel`.
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError`] if creating the backing `memfd` ring fails.
     pub fn into_panel_driver(self) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {
         Ok(Box::new(self.into_rune_panel()?))
     }
 
-    /// Convenience constructor building a boxed [`PanelDriver`] directly from `snapshot`.
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError`] if creating the backing `memfd` ring fails.
     pub fn panel_driver(
         snapshot: &ShellSnapshot,
     ) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> {

@@ -1,9 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.wallpaper-picker/init.luau
--- Standalone modal Wallpaper Picker with widescreen 16:9 spring coverflow carousel.
-
 local Card = require("card")
 local Carousel = require("carousel")
 

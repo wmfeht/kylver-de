@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Responsive title sizing and theme-dependent bar chrome.
-
 use super::render::BarRenderCtx;
 use crate::bar::chrome::{BarBackgroundMode, FiveZoneBarOptions};
 use kylver_shell_core::{DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, compute_bar_bleed_insets};

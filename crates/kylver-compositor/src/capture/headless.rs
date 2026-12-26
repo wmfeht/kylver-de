@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Deterministic CPU-only capture pass.
-
 use super::{CaptureManager, KylverState, ScreencopyFrameSpec};
 use crate::{
     output_registry::OutputRegistry,
@@ -45,9 +43,6 @@ pub(crate) fn is_headless_placeholder_rgba(rgba: &[u8]) -> bool {
 }
 
 impl KylverState {
-    /// Executes pending headless screenshots, `zwlr_screencopy` frames (validating active
-    /// `wl_output` liveness), `ext-image-copy-capture-v1` frames, and recording ticks in
-    /// `--backend headless`.
     pub fn process_headless_captures(&mut self) {
         if self.capture_blocked() {
             self.abort_protected_captures();
@@ -65,8 +60,6 @@ impl KylverState {
 }
 
 impl CaptureManager {
-    /// Executes pending screenshots, `zwlr_screencopy` frames, and recording ticks deterministically
-    /// in `--backend headless` (without a Vulkan/GPU context).
     pub fn process_headless_captures(&mut self) {
         self.process_headless_captures_with_outputs(None);
     }

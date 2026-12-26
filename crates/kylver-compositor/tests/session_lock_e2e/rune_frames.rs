@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Rune lock frames and the recycled glyph-atlas regression fixtures.
-
 use std::{
     thread,
     time::{Duration, Instant},
@@ -110,8 +108,6 @@ fn glyph_commit(instance_count: u32, atlas_height: u32, dirty: (u32, u32)) -> Fr
     }
 }
 
-/// Put a StatusBar renderer back into the one-slot pool, leaving stale glyphs
-/// that will show through if the next lock frame misses an atlas upload.
 pub(super) fn warm_recycled_renderer_with_text(
     panel_host: &mut MemfdPanelHost,
     label: &'static str,

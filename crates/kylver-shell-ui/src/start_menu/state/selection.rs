@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pointer and keyboard selection across the four selectable panes.
-
 use kylver_services::launcher::{DisplayRow, MENU_TREE_PROVIDER_ID, RECENT_FILE_PROVIDER_ID};
 use rune::{PointerPress, Tx};
 
@@ -498,27 +496,22 @@ impl StartMenuState {
         was_missing || previous != idx || previous_focus != self.home_focus
     }
 
-    /// Updates Home tree selection on genuine pointer motion.
     pub fn hover_tree_row(&mut self, idx: usize, pos: PointerPress) -> bool {
         self.hover(Pane::Menu, idx, pos)
     }
 
-    /// Updates Home pinned grid selection on genuine pointer motion.
     pub fn hover_pinned_tile(&mut self, idx: usize, pos: PointerPress) -> bool {
         self.hover(Pane::Pinned, idx, pos)
     }
 
-    /// Updates Browse selection on genuine pointer motion.
     pub fn hover_browse_row(&mut self, idx: usize, pos: PointerPress) -> bool {
         self.hover(Pane::Browse, idx, pos)
     }
 
-    /// Updates Search selection on genuine pointer motion.
     pub fn hover_search_row(&mut self, idx: usize, pos: PointerPress) -> bool {
         self.hover(Pane::Search, idx, pos)
     }
 
-    /// Moves selection by `delta` (`-1` up, `+1` down, or `±PAGE_STEP`) in the active view.
     pub fn step_selection(&mut self, delta: isize, tx: Option<&mut Tx>) {
         let pane = self.active_pane();
         self.apply_selection_step(

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded wallpaper and avatar decoding, scaling and blur.
-
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,55 +13,36 @@ use rune::Pixels;
 
 use super::{LockOutputWallpaper, is_valid_lock_configure_dimensions};
 
-/// Maximum wallpaper file size accepted on disk (64 MiB) to guard against image bombs.
 pub const MAX_WALLPAPER_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Maximum wallpaper image width or height accepted during decode (16384 px).
 pub const MAX_WALLPAPER_DIM: u32 = 16_384;
 
-/// Maximum allocation budget for decoding a wallpaper image (256 MiB).
 pub const MAX_WALLPAPER_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 
-/// Maximum width in pixels of a pre-blurred lock-screen wallpaper uploaded to Rune's `ImageAtlas`
-/// (`<= 480×270` = `<= 518 KiB` RGBA8; GPU scales to native output size via `SurfaceFit::Fill`).
 pub const MAX_BLURRED_WALLPAPER_WIDTH: u32 = 480;
 
-/// Maximum height in pixels of a pre-blurred lock-screen wallpaper uploaded to Rune's `ImageAtlas`.
 pub const MAX_BLURRED_WALLPAPER_HEIGHT: u32 = 270;
 
-/// Maximum width in pixels of an unblurred (`blur_wallpaper = false`) lock-screen wallpaper
-/// uploaded to Rune's `ImageAtlas` so 4K/8K outputs never overflow double-buffered ring budgets.
 pub const MAX_UNBLURRED_WALLPAPER_WIDTH: u32 = 1920;
 
-/// Maximum height in pixels of an unblurred (`blur_wallpaper = false`) lock-screen wallpaper
-/// uploaded to Rune's `ImageAtlas`.
 pub const MAX_UNBLURRED_WALLPAPER_HEIGHT: u32 = 1080;
 
-/// Maximum cached scaled/blurred wallpaper resolutions kept in memory per renderer.
 pub(super) const MAX_WALLPAPER_CACHE_ENTRIES: usize = 8;
 
-/// Maximum avatar image file size accepted on disk (8 MiB).
 pub const MAX_AVATAR_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Maximum avatar image dimension accepted during decode (4096 px).
 pub const MAX_AVATAR_DIM: u32 = 4_096;
 
-/// Maximum allocation budget for decoding an avatar image (64 MiB).
 pub const MAX_AVATAR_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 
-/// Decoded RGBA8 pixel buffer shared between [`WallpaperBackdrop`], user avatars, and Rune UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RgbaImageBuffer {
-    /// Image width in pixels.
     pub width: u32,
-    /// Image height in pixels.
     pub height: u32,
-    /// Straight RGBA8 pixel bytes (`width * height * 4`).
     pub rgba: Vec<u8>,
 }
 
 impl RgbaImageBuffer {
-    /// Converts this RGBA8 image into a [`rune::Pixels`] handle.
     #[must_use]
     pub fn to_rune_pixels(&self) -> Pixels {
         let px = Pixels::new();
@@ -83,8 +62,6 @@ impl RgbaImageBuffer {
     }
 }
 
-/// Returns `true` if `path` has a known video container extension that must be skipped by the
-/// still-image wallpaper loader.
 #[must_use]
 pub fn is_video_extension(path: &Path) -> bool {
     path.extension()
@@ -97,12 +74,6 @@ pub fn is_video_extension(path: &Path) -> bool {
         })
 }
 
-/// Pre-blurred or bounded cover-cropped wallpaper RGBA8 cache keyed by `(width, height, blur)`.
-///
-/// Enforces strict image-bomb limits ([`MAX_WALLPAPER_FILE_BYTES`], [`MAX_WALLPAPER_DIM`],
-/// [`MAX_WALLPAPER_DECODE_ALLOC`]), skips video files, keeps blurred wallpapers at compact blur
-/// resolution (`<= 480×270`, `< 1 MiB`) so GPU/Rune scales them for free via `SurfaceFit::Fill`,
-/// and gracefully degrades to `None` so the lock screen falls back cleanly to a theme gradient.
 pub(super) fn surface_base_rgba(tokens: &SemanticTokens) -> [u8; 4] {
     let bg = tokens.surface.base;
     [
@@ -125,14 +96,11 @@ pub struct WallpaperBackdrop {
 }
 
 impl WallpaperBackdrop {
-    /// Creates an empty backdrop (always uses theme gradient fallback).
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
     }
 
-    /// Loads and caches a still wallpaper image from `path` with strict file-size, dimension, and
-    /// decode allocation limits (gracefully degrades to theme gradient on any error or limit).
     #[must_use]
     pub fn from_path(path: Option<PathBuf>) -> Self {
         let Some(p) = path else {
@@ -174,39 +142,25 @@ impl WallpaperBackdrop {
         self.bg_rgba.unwrap_or(DEFAULT_BG_RGBA)
     }
 
-    /// Returns `true` if a wallpaper image was successfully decoded within safety limits.
     #[must_use]
     pub const fn is_loaded(&self) -> bool {
         self.decoded.is_some()
     }
 
-    /// Returns the number of cached scaled wallpaper resolutions currently retained.
     #[must_use]
     pub fn cached_resolution_count(&self) -> usize {
         self.scaled_cache.len()
     }
 
-    /// Returns the loaded source path, if any.
     #[must_use]
     pub fn source_path(&self) -> Option<&Path> {
         self.source_path.as_deref()
     }
 
-    /// Returns a blurred, cover-cropped [`RgbaImageBuffer`] prepared for output `(width, height)`
-    /// at compact blur resolution (`<= 480×270`, `< 1 MiB` RGBA8).
     pub fn get_or_prepare(&mut self, width: u32, height: u32) -> Option<Arc<RgbaImageBuffer>> {
         self.get_or_prepare_for_mode(width, height, true)
     }
 
-    /// Returns a cover-cropped [`RgbaImageBuffer`] prepared for output `(width, height)`.
-    ///
-    /// - When `blur == true`, keeps the image at compact blur resolution
-    ///   (`<= MAX_BLURRED_WALLPAPER_WIDTH × MAX_BLURRED_WALLPAPER_HEIGHT`, `< 1 MiB`) so Rune's
-    ///   `ImageAtlas` never allocates multi-megabyte 4K buffers and the GPU upscales smoothly via
-    ///   `SurfaceFit::Fill`.
-    /// - When `blur == false`, bounds the image to
-    ///   `<= MAX_UNBLURRED_WALLPAPER_WIDTH × MAX_UNBLURRED_WALLPAPER_HEIGHT` preserving aspect
-    ///   ratio so 4K/8K displays stay well within double-buffered ring budgets.
     pub fn get_or_prepare_for_mode(
         &mut self,
         width: u32,
@@ -562,8 +516,6 @@ fn blur_line(src: &[u8], dst: &mut [u8], stride: usize, radius: usize) {
     }
 }
 
-/// Decodes and center-crops a user avatar image (e.g. `~/.face` or AccountsService icon) into a
-/// square `target_px × target_px` [`RgbaImageBuffer`] with strict size/dimension bounds.
 #[must_use]
 pub fn load_bounded_avatar(path: &Path, target_px: u32) -> Option<Arc<RgbaImageBuffer>> {
     if !(1..=512).contains(&target_px) || is_video_extension(path) {

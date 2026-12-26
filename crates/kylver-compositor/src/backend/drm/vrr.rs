@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! DRM Variable Refresh Rate (`vrr_capable` / `VRR_ENABLED`) state machine and commit fallback.
-
 use kylver_protocol::ipc::VrrMode;
 use smithay::{
     backend::drm::{DrmError, DrmSurface, PlaneState, VrrSupport},
@@ -13,7 +11,6 @@ use super::{
     connectors::probe_crtc_vrr_enabled_prop, cursor_plan::is_drm_error_busy, runtime::DrmOutputSlot,
 };
 
-/// Pure evaluation inputs determining whether KMS `VRR_ENABLED` should be active for a frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct VrrEvaluationContext {
     pub(super) mode: VrrMode,
@@ -43,14 +40,6 @@ impl VrrEvaluationContext {
     }
 }
 
-/// Pure, deterministic VRR activation resolver.
-///
-/// - `VrrMode::Off` -> always `false`.
-/// - `VrrMode::On` -> `true` whenever the output is active, the connector advertises
-///   `vrr_capable`, and the CRTC exposes a writable `VRR_ENABLED` property.
-/// - `VrrMode::FullscreenOnly` -> `true` only when capable, active, and presenting an eligible
-///   fullscreen surface not obscured by session lock, overview, modal panels, workspace slide, or
-///   interactive pointer grab.
 #[must_use]
 pub(super) const fn resolve_desired_vrr(ctx: VrrEvaluationContext) -> bool {
     if !ctx.is_hardware_ready() {
@@ -63,17 +52,12 @@ pub(super) const fn resolve_desired_vrr(ctx: VrrEvaluationContext) -> bool {
     }
 }
 
-/// Planned atomic KMS VRR transition for the upcoming frame submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VrrCommitPlan {
-    /// Committed CRTC `VRR_ENABLED` state already matches desired state; no toggle needed.
     Unchanged { active: bool },
-    /// Desired `VRR_ENABLED` state differs from committed state (or requires resync after reset).
     Toggle { target: bool, require_modeset: bool },
 }
 
-/// Prepared VRR state passed into plane submission so seamless flips and `ALLOW_MODESET` fallback
-/// retries keep `DrmVrrController` strictly synchronized with committed KMS state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct PreparedVrrCommit {
     pub(super) target_enabled: bool,
@@ -81,7 +65,6 @@ pub(super) struct PreparedVrrCommit {
     pub(super) require_modeset: bool,
 }
 
-/// Inputs for probing a DRM output's VRR capabilities.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct VrrProbeSpec {
     pub(super) connector: connector::Handle,
@@ -90,14 +73,12 @@ pub(super) struct VrrProbeSpec {
     pub(super) mode: VrrMode,
 }
 
-/// Options controlling plane submission with VRR fallback.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct VrrPlaneSubmitOptions {
     pub(super) vrr_commit: PreparedVrrCommit,
     pub(super) first_frame: bool,
 }
 
-/// Per-output KMS Variable Refresh Rate (`vrr_capable` / `VRR_ENABLED`) state controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DrmVrrController {
     mode: VrrMode,
@@ -278,9 +259,6 @@ fn probe_surface_vrr_support(
     }
 }
 
-/// Minimal surface commit/VRR abstraction enabling deterministic unit tests of
-/// [`prepare_vrr_for_commit`], [`submit_planes_with_vrr_fallback`], and cursor-retry VRR
-/// re-preparation without physical DRM hardware.
 pub(super) trait DrmVrrSurfaceOps<'a> {
     type Error: std::fmt::Display;
 
@@ -315,8 +293,6 @@ impl<'a> DrmVrrSurfaceOps<'a> for DrmSurface {
     }
 }
 
-/// Stages any pending `VRR_ENABLED` transition on `surface` ahead of an atomic KMS flip/commit
-/// without breaking presentation if the driver rejects VRR.
 pub(super) fn prepare_vrr_for_commit<'a, S: DrmVrrSurfaceOps<'a>>(
     surface: &S,
     connector_name: &str,
@@ -368,9 +344,6 @@ fn stage_vrr_toggle<'a, S: DrmVrrSurfaceOps<'a>>(
     }
 }
 
-/// Plans a [`PreparedVrrCommit`] purely from [`DrmVrrController`] without calling
-/// `DrmSurface::use_vrr()` (used on steady-state HDR frames where `VRR_ENABLED` is committed
-/// directly via `rt.drm.atomic_commit`).
 #[must_use]
 pub(super) const fn plan_hdr_vrr_commit(
     vrr: &DrmVrrController,
@@ -406,15 +379,6 @@ pub(super) fn prepare_slot_vrr_for_commit(
     prepare_vrr_for_commit(surface, &slot.name, &mut slot.vrr, desired)
 }
 
-/// Submits an atomic KMS plane update with clean VRR fallback:
-/// - Uses seamless `page_flip` when no modeset is required.
-/// - If a driver rejects a seamless `VRR_ENABLED` toggle without `ALLOW_MODESET`, retries with
-///   `commit` (`ALLOW_MODESET`) and remembers `requires_modeset` for future toggles on this CRTC.
-/// - If enabling `VRR_ENABLED` fails even with `ALLOW_MODESET`, temporarily disables VRR and
-///   retries presentation. Only marks VRR failed (`mark_enable_failed`) when the `VRR_ENABLED=0`
-///   fallback succeeds — when it ALSO fails (e.g., cursor/overlay/modifier rejection unrelated to
-///   VRR), `runtime_disabled_on_error` is left untouched so subsequent cursor or composited retries
-///   cleanly re-stage VRR.
 pub(super) fn submit_planes_with_vrr_fallback<'a, S: DrmVrrSurfaceOps<'a>>(
     surface: &S,
     vrr: &mut DrmVrrController,

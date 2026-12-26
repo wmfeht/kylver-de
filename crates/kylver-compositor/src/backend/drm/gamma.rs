@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! DRM CRTC gamma LUT controller (`GAMMA_LUT` blob / legacy `set_gamma`) and Night Light CTM sync.
-
 use std::{collections::HashSet, io};
 
 use anyhow::{Context, bail};
@@ -18,8 +16,6 @@ use crate::{
 
 pub(super) type LegacySetGamma<D> = fn(&D, crtc::Handle, &[u16], &[u16], &[u16]) -> io::Result<()>;
 
-/// Select the unbound ioctl per device so tests can observe the exact channel order used
-/// by both LUT uploads and identity resets.
 pub(super) trait GammaDevice: ControlDevice + Sized {
     const SET_GAMMA: LegacySetGamma<Self> = Self::set_gamma;
 
@@ -30,11 +26,6 @@ pub(super) trait GammaDevice: ControlDevice + Sized {
 
 impl GammaDevice for smithay::backend::drm::DrmDevice {}
 
-/// Creates a DRM property blob for a serialized `struct drm_color_lut` slice (`8` bytes/entry)
-/// using exact heap-allocated fixed-size arrays (100% safe Rust, zero stack bloat).
-///
-/// Returns `Ok(None)` if `blob_bytes.len()` does not match a standard kernel LUT entry count so
-/// [`DrmGammaController`] can fall back transparently to legacy `ControlDevice::set_gamma`.
 fn create_gamma_lut_property_blob(
     drm: &impl ControlDevice,
     blob_bytes: &[u8],
@@ -81,13 +72,6 @@ fn create_fixed_gamma_blob<const N: usize>(
     Ok(Some(id))
 }
 
-/// Safe controller managing a DRM/KMS CRTC's `"GAMMA_LUT"` blob property with zero-leak error
-/// cleanup and automatic fallback to legacy `ControlDevice::set_gamma`.
-///
-/// Mirrors [`crate::ctm::DrmCtmController`]'s blob ownership invariants: unchanged LUTs are
-/// deduplicated with zero ioctls, newly created blobs are destroyed immediately if `set_property`
-/// fails, superseded blobs are destroyed only after the replacement commit succeeds, and `reset()`
-/// always releases any owned kernel blob and invalidates the deduplication cache.
 #[derive(Debug)]
 pub(super) struct DrmGammaController {
     gamma_lut_property: Option<property::Handle>,
@@ -97,7 +81,6 @@ pub(super) struct DrmGammaController {
 }
 
 impl DrmGammaController {
-    /// Returns a no-op controller representing a CRTC without hardware gamma LUT support.
     pub(super) const fn unsupported() -> Self {
         Self {
             gamma_lut_property: None,
@@ -107,8 +90,6 @@ impl DrmGammaController {
         }
     }
 
-    /// Probes `crtc` on `drm` for atomic `"GAMMA_LUT"` + `"GAMMA_LUT_SIZE"` properties, falling
-    /// back to legacy `drm.get_crtc(crtc)?.gamma_length()` when atomic gamma properties are absent.
     pub(super) fn probe(drm: &impl ControlDevice, crtc: crtc::Handle) -> Self {
         if let Some((prop, lut_size)) = probe_atomic_gamma_props(drm, crtc) {
             debug!(
@@ -145,7 +126,6 @@ impl DrmGammaController {
         }
     }
 
-    /// Returns the hardware CRTC gamma LUT ramp length (`0` when unsupported).
     pub(super) const fn gamma_size(&self) -> u32 {
         self.gamma_size
     }
@@ -160,10 +140,6 @@ impl DrmGammaController {
         self.active_blob
     }
 
-    /// Programs `lut` onto `crtc` via `"GAMMA_LUT"` blob property (or legacy `drm.set_gamma`).
-    ///
-    /// Returns `Ok(false)` when hardware gamma is unsupported on this CRTC, or `Ok(true)` when
-    /// `lut` was applied or already active (0 ioctls).
     pub(super) fn apply_lut(
         &mut self,
         drm: &impl GammaDevice,
@@ -268,8 +244,6 @@ impl DrmGammaController {
         Ok(())
     }
 
-    /// Resets `crtc` gamma back to identity (null `"GAMMA_LUT"` blob `0` or legacy identity ramp)
-    /// and destroys any owned kernel blob even if the DRM ioctl fails.
     pub(super) fn reset(&mut self, drm: &impl GammaDevice, crtc: crtc::Handle) {
         if self.gamma_size == 0 {
             return;
@@ -282,8 +256,6 @@ impl DrmGammaController {
         self.applied_lut = None;
     }
 
-    /// Records that an atomic modeset commit cleared `"GAMMA_LUT"` to `0`, releasing any owned
-    /// kernel blob without issuing a redundant legacy `set_property` ioctl.
     pub(super) fn mark_cleared_atomically(&mut self, drm: &impl ControlDevice, crtc: crtc::Handle) {
         if let Some(old_blob) = self.active_blob.take() {
             destroy_blob_with_warn(
@@ -319,7 +291,6 @@ impl DrmGammaController {
         }
     }
 
-    /// Applies a queued [`PendingGammaUpdate`] from `zwlr_gamma_control_v1`.
     pub(super) fn apply_pending_update(
         &mut self,
         drm: &impl GammaDevice,
@@ -335,7 +306,6 @@ impl DrmGammaController {
         }
     }
 
-    /// Re-programs `active_lut` after VT resume/modeset (or resets back to identity when `None`).
     pub(super) fn reapply_or_reset(
         &mut self,
         drm: &impl GammaDevice,
@@ -451,8 +421,6 @@ fn reset_legacy_gamma(drm: &impl GammaDevice, crtc: crtc::Handle, gamma_size: us
     }
 }
 
-/// Applies queued `zwlr_gamma_control_v1` updates via each slot's [`DrmGammaController`] and
-/// arbitrates per-output Night Light hardware CTM vs GPU shader fallback across all enabled slots.
 pub(super) fn sync_drm_gamma_and_night_light(rt: &mut DrmRuntime) {
     let resumed_outputs: HashSet<OutputId> = rt
         .state

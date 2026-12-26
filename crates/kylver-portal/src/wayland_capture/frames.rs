@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Frame completion and ownership transfer to snapshot, PipeWire, or cursor consumers.
 use tracing::debug;
 
 use super::*;
@@ -237,7 +236,6 @@ impl SnapshotCapture {
 }
 
 impl ContinuousCaptureSession {
-    /// Return false only when an actual frame was discarded due to pause/stop.
     fn deliver_frame(&mut self) -> bool {
         let Some(mut frame) = self.in_flight.take() else {
             return true;

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Native Kylver TOML theme service backed by [`kylver_tokens::ThemeStore`].
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -39,8 +37,6 @@ pub use portal::{
 pub(crate) use wallpapers::discover_wallpaper_paths;
 pub use wallpapers::{import_wallpaper_to_dir, is_system_wallpaper_dir};
 
-/// Formats a theme slug (e.g. `"tokyo-night"`) into a clean title-cased display name
-/// (e.g. `"Tokyo Night"`).
 #[must_use]
 pub fn format_theme_display_name(slug: &str) -> String {
     slug.split(['-', '_'])
@@ -60,11 +56,6 @@ pub fn format_theme_display_name(slug: &str) -> String {
         .join(" ")
 }
 
-/// Validates a raw theme slug, rejecting empty strings, path separators, traversal sequences,
-/// null bytes, leading dots/dashes/underscores, and control characters.
-///
-/// # Errors
-/// Returns [`ServiceError::InvalidArgs`] if `slug` fails validation.
 pub fn validate_theme_slug(slug: &str) -> Result<&str, ServiceError> {
     if slug.chars().any(char::is_control) {
         return Err(ServiceError::InvalidArgs(format!(
@@ -160,121 +151,68 @@ fn apply_service_wallpaper_write(
     }
 }
 
-/// 15-color hex palette summary derived from [`SemanticTokens`] matching
-/// `types/kylver-shell.d.luau::ThemePalette` for swatches and fallback theme posters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemePaletteSummary {
-    /// Primary canvas background (`#rrggbb`).
     pub background: String,
-    /// Slightly darkened background shade (`#rrggbb`).
     pub dark_background: String,
-    /// Deepest background shade (`#rrggbb`).
     pub darker_background: String,
-    /// Raised / elevated lighter background shade (`#rrggbb`).
     pub lighter_background: String,
-    /// Primary high-contrast foreground text color (`#rrggbb`).
     pub foreground: String,
-    /// Theme primary accent color (`#rrggbb`).
     pub accent: String,
-    /// Selection highlight fill derived from background and accent (`#rrggbb`).
     pub selection: String,
-    /// Secondary muted foreground color (`#rrggbb`).
     pub muted: String,
-    /// Semantic red / danger swatch (`#rrggbb`).
     pub red: String,
-    /// Semantic orange swatch interpolated between danger and warning (`#rrggbb`).
     pub orange: String,
-    /// Semantic yellow / warning swatch (`#rrggbb`).
     pub yellow: String,
-    /// Semantic green / success swatch (`#rrggbb`).
     pub green: String,
-    /// Semantic cyan swatch interpolated between accent and success (`#rrggbb`).
     pub cyan: String,
-    /// Semantic blue / accent ink swatch (`#rrggbb`).
     pub blue: String,
-    /// Semantic magenta swatch interpolated between accent and danger (`#rrggbb`).
     pub magenta: String,
 }
 
-/// Rich theme catalog entry returned to the shell and Luau theme picker matching
-/// `types/kylver-shell.d.luau::ThemeEntry`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeCatalogEntry {
-    /// Canonical normalized theme slug (e.g. `"tokyo-night"`, `"everforest"`).
     pub slug: String,
-    /// Human-readable display name (e.g. `"Tokyo Night"`).
     pub name: String,
-    /// Backing theme directory path for file-based themes, or empty string for pure built-in
-    /// presets.
     pub dir: String,
-    /// `true` when backed by a `.toml` file strictly inside the user's `themes/` directory.
     pub is_user: bool,
-    /// `true` when this slug is a bundled stock preset or provided by a system/data themes
-    /// directory.
     pub is_stock: bool,
-    /// `true` when this user theme may be safely removed (`is_user && !is_stock && !is_active`
-    /// and not currently under transient preview).
     pub deletable: bool,
-    /// `true` when this theme is the currently active persisted theme.
     pub is_active: bool,
-    /// `true` when authored for light surfaces.
     pub is_light: bool,
-    /// First theme-matched wallpaper path if present, else `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_path: Option<String>,
-    /// File size in bytes of [`Self::preview_path`], if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_file_size: Option<u64>,
-    /// Cached thumbnail image path for [`Self::preview_path`] if already generated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail_path: Option<String>,
-    /// Number of theme-matched wallpapers discovered for this theme.
     pub background_count: usize,
-    /// Derived 15-color palette summary for swatches and procedural fallback posters.
     pub palette: ThemePaletteSummary,
 }
 
-/// Metadata describing the currently active persisted theme matching
-/// `types/kylver-shell.d.luau::ThemeCurrent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeCurrentInfo {
-    /// Canonical normalized slug of the active persisted theme.
     pub slug: String,
-    /// Human-readable display name of the active persisted theme.
     pub name: String,
-    /// `true` when the active persisted theme is authored for light surfaces.
     pub is_light: bool,
-    /// Active wallpaper path for the persisted theme, or `None` when none is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
 }
 
-/// Rich wallpaper catalog entry returned to the shell and Luau wallpaper picker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallpaperCatalogEntry {
-    /// Canonical filesystem path to the wallpaper image.
     pub path: String,
-    /// File name including extension.
     pub filename: String,
-    /// Human-readable display label.
     pub label: String,
-    /// Theme slug when discovered under `<root>/<theme_slug>/`, or empty for global roots.
     pub theme_slug: String,
-    /// `true` when discovered in a user-owned wallpaper directory.
     pub is_user: bool,
-    /// `true` for video loops (always `false` for v1 still-image wallpapers).
     pub is_video: bool,
     #[serde(default)]
     pub is_hdr: bool,
-    /// `true` if this entry is currently active for the active theme.
     pub is_active: bool,
-    /// Cached thumbnail image path if already generated by [`ThumbnailManager`].
     pub thumbnail_path: Option<String>,
-    /// Source image width in pixels (header-probed without full decode).
     pub width: Option<u32>,
-    /// Source image height in pixels (header-probed without full decode).
     pub height: Option<u32>,
-    /// File size in bytes.
     pub file_size: Option<u64>,
 }
 
@@ -299,9 +237,6 @@ impl ThemePreviewState {
     }
 }
 
-/// Reactive wrapper around [`ThemeStore`] providing disk reloads, TOML payload application,
-/// preset switching, rich theme catalog queries, transient live preview, and safe user-theme
-/// removal for [`crate::ServiceHub`].
 #[derive(Clone, Debug)]
 pub struct ThemeService {
     store: ThemeStore,
@@ -319,10 +254,6 @@ impl ThemeService {
         }
     }
 
-    /// Creates a live [`ThemeService`] layering ascending `$XDG_DATA_DIRS` / `$XDG_DATA_HOME`
-    /// `theme.toml` files (e.g. `/usr/share/kylver/theme.toml`,
-    /// `/usr/local/share/kylver/theme.toml`, `~/.local/share/kylver/theme.toml`) with
-    /// `~/.config/kylver/theme.toml` and `~/.local/state/kylver/wallpapers.toml`.
     #[must_use]
     pub fn load_default() -> Self {
         let env = kylver_tokens::XdgEnv::from_env();
@@ -332,7 +263,6 @@ impl ThemeService {
         Self::load_default_with_env_and_pictures(&env, xdg_pictures.as_deref())
     }
 
-    /// Deterministic helper backing [`Self::load_default`] for isolated unit tests.
     #[must_use]
     pub fn load_default_with_env(env: &kylver_tokens::XdgEnv) -> Self {
         Self::load_default_with_env_and_pictures(env, None)
@@ -359,7 +289,6 @@ impl ThemeService {
         )
     }
 
-    /// Creates a [`ThemeService`] pinned to explicit system and user theme paths.
     #[must_use]
     pub fn from_paths(system_path: Option<PathBuf>, user_path: Option<PathBuf>) -> Self {
         let store = ThemeStore::load_from_paths(system_path.clone(), user_path.clone());
@@ -376,7 +305,6 @@ impl ThemeService {
         Self::from_store(store, watched_paths)
     }
 
-    /// Creates a [`ThemeService`] with explicit theme, wallpaper-state, and wallpaper-search paths.
     #[must_use]
     pub fn from_paths_full(
         system_path: Option<PathBuf>,
@@ -394,8 +322,6 @@ impl ThemeService {
         )
     }
 
-    /// Creates a [`ThemeService`] layering ascending `system_paths` before `user_path` with
-    /// explicit named-theme directories, wallpaper state path, and wallpaper search directories.
     #[must_use]
     pub fn from_layers_full(
         system_paths: Vec<PathBuf>,
@@ -430,7 +356,6 @@ impl ThemeService {
         Self::from_store(store, watched_paths)
     }
 
-    /// Creates an isolated offline [`ThemeService`] seeded with the built-in dark default theme.
     #[must_use]
     pub fn offline() -> Self {
         Self::from_store(ThemeStore::load_from_paths(None, None), Vec::new())
@@ -446,8 +371,6 @@ impl ThemeService {
         next
     }
 
-    /// Returns the current live [`ThemeSnapshot`] (reflecting an active transient preview when
-    /// previewing, or the committed theme otherwise).
     #[must_use]
     pub fn snapshot(&self) -> ThemeSnapshot {
         let guard = self
@@ -462,15 +385,11 @@ impl ThemeService {
         snap
     }
 
-    /// Returns the currently committed (persisted) [`ThemeSnapshot`], ignoring any active
-    /// transient preview.
     #[must_use]
     pub fn committed_snapshot(&self) -> ThemeSnapshot {
         (*self.store.snapshot()).clone()
     }
 
-    /// Returns the canonical slug of the theme currently under transient preview, or `None` when
-    /// no preview is active.
     #[must_use]
     pub fn preview_slug(&self) -> Option<String> {
         self.preview_state
@@ -481,37 +400,18 @@ impl ThemeService {
             .map(|snap| snap.active_preset.clone())
     }
 
-    /// Reloads the configured system and user TOML files from disk, clears any active transient
-    /// preview, and returns the updated [`ThemeSnapshot`].
     #[must_use]
     pub fn reload(&self) -> ThemeSnapshot {
         let next = (*self.store.reload()).clone();
         self.finish_committed_update(next)
     }
 
-    /// Parses a TOML theme payload (either a sparse [`ThemeOverride`] or a full
-    /// [`SemanticTokens`] document pushed via `kylver_shell_v1.theme_changed`), clears any active
-    /// transient preview, and applies it atomically to the committed store.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Token`] if `toml_payload` is not valid TOML or contains invalid
-    /// color values.
     pub fn apply_toml(&self, toml_payload: &str) -> Result<ThemeSnapshot, ServiceError> {
         let ov = ThemeOverride::from_toml_str(toml_payload)?;
         let next = (*self.store.apply_override(&ov)).clone();
         Ok(self.finish_committed_update(next))
     }
 
-    /// Switches to a named theme (custom `.toml` in configured `themes/` directories or a bundled
-    /// preset such as `"tokyo-night"`, `"nord"`, `"kylver-light"`), clearing any active transient
-    /// preview.
-    ///
-    /// When a user `theme.toml` path is configured, persists `preset = "<slug>"` atomically so the
-    /// compositor and future sessions observe the same theme.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Config`] if `preset_name` does not match any custom or built-in
-    /// theme.
     pub fn apply_preset(&self, preset_name: &str) -> Result<ThemeSnapshot, ServiceError> {
         let Some((slug, _)) = self.store.resolve_theme(preset_name) else {
             return Err(ServiceError::Config(format!(
@@ -541,19 +441,6 @@ impl ThemeService {
         Ok(self.finish_committed_update(next))
     }
 
-    /// Applies or clears a live transient in-memory theme preview without writing `theme.toml` to
-    /// disk.
-    ///
-    /// - When `slug` is `Some(name)`: resolves tokens for `name` purely in memory and updates the
-    ///   live snapshot while preserving the original committed [`ThemeSnapshot`] in the underlying
-    ///   [`ThemeStore`]. Chaining multiple previews (`Some(a)` -> `Some(b)`) preserves the
-    ///   original committed theme so a subsequent `None` restores the original persisted theme.
-    /// - When `slug` is `None`: clears any active preview and restores the committed
-    ///   [`ThemeSnapshot`].
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if `slug` fails strict slug validation, or
-    /// [`ServiceError::Config`] if `slug` does not match any known theme.
     pub fn preview_theme_preset(&self, slug: Option<&str>) -> Result<ThemeSnapshot, ServiceError> {
         match slug {
             Some(raw_slug) => {
@@ -601,20 +488,16 @@ impl ThemeService {
         }
     }
 
-    /// Returns the filesystem paths watched for live theme reloads.
     #[must_use]
     pub fn watched_paths(&self) -> &[PathBuf] {
         &self.watched_paths
     }
 
-    /// Returns the named-theme directories searched by this service.
     #[must_use]
     pub fn themes_dirs(&self) -> &[PathBuf] {
         self.store.themes_dirs()
     }
 
-    /// Returns the configured user-owned `themes/` directory (sibling to the configured user
-    /// `theme.toml` path), or `None` when running offline with no user config path.
     #[must_use]
     pub fn user_themes_dir(&self) -> Option<PathBuf> {
         self.store
@@ -623,7 +506,6 @@ impl ThemeService {
             .map(|parent| parent.join("themes"))
     }
 
-    /// Returns the Kylver wallpaper directories searched by this service.
     #[must_use]
     pub fn wallpaper_dirs(&self) -> &[PathBuf] {
         self.store.wallpaper_dirs()
@@ -652,8 +534,6 @@ impl ThemeService {
             .collect()
     }
 
-    /// Lists discovered Kylver wallpapers enriched with cached thumbnail paths, file sizes, and
-    /// header-probed dimensions.
     #[must_use]
     pub fn list_wallpapers(
         &self,
@@ -706,11 +586,6 @@ impl ThemeService {
         .collect()
     }
 
-    /// Sets the active theme's wallpaper to `path`, persisting the per-theme selection in
-    /// `wallpapers.toml` when configured and clearing any active transient preview.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Config`] if `path` does not exist or is an unsupported image format.
     pub fn set_wallpaper(
         &self,
         path: &str,
@@ -816,12 +691,6 @@ impl ThemeService {
         Ok(self.finish_committed_update(next))
     }
 
-    /// Updates `[typography] base_size` (clamped to `8.0..=28.0` px), persists it into the user
-    /// `theme.toml` when configured, clears any active transient preview, and reloads the active
-    /// [`ThemeSnapshot`].
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Config`] if `px` is non-finite.
     pub fn set_text_size(&self, px: f32) -> Result<ThemeSnapshot, ServiceError> {
         if !px.is_finite() {
             return Err(ServiceError::Config(
@@ -855,11 +724,6 @@ impl ThemeService {
         Ok(self.finish_committed_update(next))
     }
 
-    /// Cycles forward (`delta > 0`) or backward (`delta < 0`) through discovered wallpapers for
-    /// the active theme and global Kylver wallpaper roots.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Config`] if no wallpapers exist in the configured directories.
     pub fn cycle_wallpaper(&self, delta: isize) -> Result<ThemeSnapshot, ServiceError> {
         let snap = self.store.snapshot();
         let entries = discover_wallpapers_in_dirs(
@@ -889,13 +753,11 @@ impl ThemeService {
         self.set_wallpaper(&target, None)
     }
 
-    /// Returns all available theme slugs (built-in presets plus discovered custom `.toml` themes).
     #[must_use]
     pub fn available_themes(&self) -> Vec<String> {
         self.store.available_themes()
     }
 
-    /// Returns all bundled preset names supported by `kylver-tokens`.
     #[must_use]
     pub fn available_presets() -> &'static [&'static str] {
         bundled_preset_names()

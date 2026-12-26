@@ -6,12 +6,9 @@ use std::path::{Path, PathBuf};
 
 use super::{CheckStatus, DoctorCheck, DoctorContext};
 
-/// Required Kylver workspace binaries that must exist and be executable on `PATH`.
 pub(super) const REQUIRED_BINARIES: &[&str] =
     &["kylver", "kylver-shell", "kylver-settings", "kylverctl"];
 
-/// Optional runtime helper binaries that unlock XWayland, clipboard, capture, session env sync,
-/// systemd user units, and secret keyring integration.
 pub(super) const OPTIONAL_BINARIES: &[&str] = &[
     "Xwayland",
     "wl-copy",

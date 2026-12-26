@@ -12,13 +12,6 @@ use super::operations::{Edit, Link, OperationPaths, Prepared, Removal, Write, is
 use super::plan::{Request, Target};
 
 impl SyncService {
-    /// Evaluates active sync targets (or a single explicit `target_filter`) in pure dry-run mode
-    /// with **zero** filesystem writes, GSettings mutations, or reload hooks, returning unified
-    /// diffs and conflict flags.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Config`] if an explicit `target_filter` does not match any
-    /// discovered sync plugin.
     pub fn preview(
         &self,
         target_filter: Option<&str>,

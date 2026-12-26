@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Exercise initial status, asynchronous service events and clicks against the bundled widget.
 use super::*;
 use kylver_luau::{MonitorCtx, ViewNode};
 use kylver_protocol::ipc::CompositorSnapshot;

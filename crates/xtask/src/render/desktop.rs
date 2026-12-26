@@ -2,12 +2,6 @@
 
 use super::{Path, managed_lines, safe_unquoted, terminated_lines};
 
-/// Escapes a value as a Freedesktop `.desktop` key-file `string` (layer-1 escaping):
-/// - `\` -> `\\`
-/// - `\n` -> `\n` (literal backslash + `n`)
-/// - `\r` -> `\r` (literal backslash + `r`)
-/// - `\t` -> `\t` (literal backslash + `t`)
-/// - leading ASCII spaces -> `\s` so key-file whitespace trimming does not strip them.
 #[must_use]
 pub fn escape_desktop_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -29,14 +23,6 @@ pub fn escape_desktop_string(raw: &str) -> String {
     out
 }
 
-/// Formats an executable path for a Freedesktop `.desktop` `Exec=` key using the full two-layer
-/// escaping defined by the Desktop Entry Specification:
-/// 1. Clean paths matching `[A-Za-z0-9_./:@+-]+` remain unquoted.
-/// 2. Paths with spaces, quotes, `%`, backslashes, or reserved characters are first wrapped in
-///    `Exec=` double quotes with layer-2 escaping (`\` -> `\\`, `"` -> `\"`, `` ` `` -> `` \` ``,
-///    `$` -> `\$`, `%` -> `%%`) and then encoded with layer-1 key-file `string` escaping
-///    ([`escape_desktop_string`], producing `\` -> `\\\\`, `"` -> `\\"`, `` ` `` -> `` \\` ``,
-///    `$` -> `\\$`, `%` -> `%%`, and `\t`/`\n`/`\r`).
 #[must_use]
 pub fn format_desktop_exec_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
@@ -60,8 +46,6 @@ pub fn format_desktop_exec_path(path: &Path) -> String {
     escape_desktop_string(&layer2)
 }
 
-/// Renders `data/kylver.desktop` for Wayland session installation (`share/wayland-sessions/`),
-/// pointing `Exec=` and `TryExec=` at the runtime `kylver` binary path.
 #[must_use]
 pub fn render_wayland_session_desktop(template: &str, bin_dir: &Path) -> String {
     let kylver_bin = bin_dir.join("kylver");
@@ -84,9 +68,6 @@ pub fn render_wayland_session_desktop(template: &str, bin_dir: &Path) -> String 
     terminated_lines(&lines)
 }
 
-/// Renders `data/kylver-settings.desktop` for application menu installation
-/// (`share/applications/`), adding `# managed-by: kylver` and pointing `Exec=` at the installed
-/// `kylver-settings` binary path.
 #[must_use]
 pub fn render_settings_desktop(template: &str, bin_dir: &Path) -> String {
     let settings_bin = bin_dir.join("kylver-settings");

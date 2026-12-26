@@ -88,9 +88,6 @@ impl ConnectorEntry {
 }
 
 impl MonitorBrightnessService {
-    /// Refreshes cached brightness for all tracked connectors (skipping connectors inside their
-    /// 1.5 s post-write holdoff window, and skipping fresh entries within the 30 s TTL unless
-    /// `force` is `true`).
     pub async fn refresh_all(&self, force: bool) -> BTreeMap<String, DisplayBrightnessInfo> {
         let connectors: Vec<String> = {
             let guard = self
@@ -113,9 +110,6 @@ impl MonitorBrightnessService {
         self.snapshot()
     }
 
-    /// Refreshes brightness for a single `connector`, honoring the 1.5 s post-write readback
-    /// holdoff and the 30 s cache TTL (unless `force` is `true`; write holdoff is ALWAYS honored
-    /// so stale hardware readbacks never clobber an active slider drag).
     pub async fn refresh_connector(
         &self,
         connector: &str,

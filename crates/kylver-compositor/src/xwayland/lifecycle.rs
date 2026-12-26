@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Mapping, registration and teardown of X11 toplevels and override-redirect popups.
-
 use kylver_core::{Action, WindowId};
 use smithay::{reexports::wayland_server::Resource, xwayland::X11Surface};
 use tracing::info;
@@ -125,8 +123,6 @@ impl KylverState {
         }
     }
 
-    /// Snapshots direct transient children of the mapped X11 window BEFORE removing `x11_id`
-    /// from `x11_to_window` so `transient_parent_window` still resolves `x11_id` -> `id`.
     pub(super) fn take_x11_window_and_children(
         &mut self,
         x11_id: u32,

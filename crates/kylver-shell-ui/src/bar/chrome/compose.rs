@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! Rune toolbar tracks, decoration and shadow padding.
 use super::{
     BarBackgroundMode, BarChromePalette, BarEdge, FiveZoneBarOptions, FiveZoneSlots, KylverLook,
     bar_border_sides, finite_non_neg,
 };
 use rune::{El, col, row, spacer};
 
-/// Composes a horizontal (`Top`/`Bottom`) or vertical (`Left`/`Right`) 5-zone bar element tree.
-///
-/// The edge controls claim their space first. The middle track centers the clock on the bar
-/// when possible, or packs the cluster against the trailing edge on a notched display.
 #[must_use]
 pub fn compose_five_zone_bar(
     options: FiveZoneBarOptions<'_>,

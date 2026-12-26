@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Recording session startup, encoder selection and asynchronous shutdown.
-
 use super::{
     ActiveRecording, AsyncCaptureCompletion, CaptureActionOutcome, CaptureManager,
     ResolvedWindowRecording, paths::recording_path, resolve_target_region,

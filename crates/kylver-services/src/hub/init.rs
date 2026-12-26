@@ -23,35 +23,26 @@ use crate::{
 use super::decorations::evaluate_shell_decoration;
 
 impl ServiceHub {
-    /// Creates a live [`ServiceHub`] using standard XDG and Kylver paths.
     #[must_use]
     pub fn new() -> Self {
         Self::with_paths(ServicePaths::live())
     }
 
-    /// Creates a deterministic offline [`ServiceHub`] isolated from the host environment (never
-    /// reads `$HOME` / `XDG_*` configs, apps, or themes).
     #[must_use]
     pub fn offline() -> Self {
         Self::with_paths(ServicePaths::offline())
     }
 
-    /// Creates a deterministic offline [`ServiceHub`] with an injected [`MonitorBrightnessService`]
-    /// (ideal for hermetic unit tests exercising per-connector sysfs/DDC brightness).
     #[must_use]
     pub fn offline_with_monitors(monitors: MonitorBrightnessService) -> Self {
         Self::with_paths_and_monitors(ServicePaths::offline(), monitors)
     }
 
-    /// Creates a [`ServiceHub`] pinned to explicit [`ServicePaths`] (ideal for isolated tests or
-    /// custom installations).
     #[must_use]
     pub fn with_paths(paths: ServicePaths) -> Self {
         Self::with_paths_and_monitors(paths, MonitorBrightnessService::offline())
     }
 
-    /// Creates a [`ServiceHub`] pinned to explicit [`ServicePaths`] and a preconfigured
-    /// [`MonitorBrightnessService`].
     #[must_use]
     pub fn with_paths_and_monitors(
         paths: ServicePaths,

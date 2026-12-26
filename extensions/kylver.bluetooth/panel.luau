@@ -1,9 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.bluetooth/panel.luau
--- BlueZ Bluetooth bar indicator and popup panel ViewNode builders.
-
 export type BluetoothAdapter = {
 	path: string,
 	alias: string,

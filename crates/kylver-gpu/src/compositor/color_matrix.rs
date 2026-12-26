@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Optional fullscreen color correction and its pooled input texture.
-
 use std::collections::HashMap;
 use std::fmt;
 
@@ -12,8 +10,6 @@ use super::geometry::PhysicalSize;
 use super::pipelines::{COLOR_MATRIX, PipelineBindings, PipelineKind};
 use crate::{GpuError, VulkanHostContext};
 
-/// WGSL source for the lightweight fullscreen post-composite 3×3 RGB [`ColorMatrixPass`] shader
-/// (Night Light / color-temperature fallback when hardware DRM CRTC `CTM` is unavailable).
 pub const COLOR_MATRIX_WGSL: &str = r#"
 struct ColorMatrixUniforms {
     row0: vec4<f32>,
@@ -62,15 +58,10 @@ fn fs_color_matrix(in: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Tolerance used by [`is_identity_color_matrix`] to skip redundant color-matrix passes.
 const COLOR_MATRIX_IDENTITY_EPSILON: f32 = 1e-6;
 
-/// Exact 3×3 row-major RGB identity matrix.
 pub(super) const IDENTITY_COLOR_MATRIX: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
-/// Returns `true` when `matrix` is finite and matches the 3×3 identity matrix within `1e-6` on
-/// every element (allowing [`super::SceneCompositor`] and [`ColorMatrixPass`] to execute zero extra
-/// passes).
 #[must_use]
 pub fn is_identity_color_matrix(matrix: [f32; 9]) -> bool {
     matrix
@@ -79,16 +70,11 @@ pub fn is_identity_color_matrix(matrix: [f32; 9]) -> bool {
         .all(|(&val, &id)| val.is_finite() && (val - id).abs() <= COLOR_MATRIX_IDENTITY_EPSILON)
 }
 
-/// Uniform payload for [`ColorMatrixPass`] storing a 3×3 row-major RGB matrix padded to three
-/// 16-byte `vec4<f32>` rows (48 bytes total, strict 16-byte WGSL uniform alignment).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct ColorMatrixUniforms {
-    /// Matrix row 0: `[m00, m01, m02, 0.0]` (`R_out = dot(row0.xyz, rgb)`).
     pub row0: [f32; 4],
-    /// Matrix row 1: `[m10, m11, m12, 0.0]` (`G_out = dot(row1.xyz, rgb)`).
     pub row1: [f32; 4],
-    /// Matrix row 2: `[m20, m21, m22, 0.0]` (`B_out = dot(row2.xyz, rgb)`).
     pub row2: [f32; 4],
 }
 
@@ -98,9 +84,6 @@ const _: () = {
 };
 
 impl ColorMatrixUniforms {
-    /// Packs a row-major 3×3 RGB matrix `[r_r, r_g, r_b, g_r, g_g, g_b, b_r, b_g, b_b]` into
-    /// 16-byte aligned uniform rows. Falls back to the exact identity matrix if any element is
-    /// non-finite (`NaN` or `±Inf`).
     #[must_use]
     pub fn from_row_major(matrix: [f32; 9]) -> Self {
         let m = if matrix.iter().all(|v| v.is_finite()) {
@@ -116,16 +99,8 @@ impl ColorMatrixUniforms {
     }
 }
 
-/// Initial number of dynamic uniform slots pre-allocated by [`ColorMatrixPass`].
 const INITIAL_COLOR_MATRIX_SLOTS: usize = 16;
 
-/// Lightweight fullscreen post-composite 3×3 RGB color transformation pass used when hardware DRM
-/// CRTC `CTM` is unavailable (Night Light / color-temperature shader fallback).
-///
-/// Applying the 3×3 matrix as a final post-composite pass guarantees that windows, decorations,
-/// shell panels, and frosted-glass blurred backdrops are color-corrected identically to hardware
-/// CRTC `CTM`. When `matrix` is identity (checked via [`is_identity_color_matrix`]), [`Self::encode`]
-/// executes **zero** render passes.
 pub struct ColorMatrixPass {
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 
@@ -148,10 +123,6 @@ impl fmt::Debug for ColorMatrixPass {
 }
 
 impl ColorMatrixPass {
-    /// Creates a new [`ColorMatrixPass`] on `ctx`'s shared Vulkan/`wgpu` device.
-    ///
-    /// # Errors
-    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
     pub fn new(ctx: &VulkanHostContext) -> Result<Self, GpuError> {
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
@@ -171,7 +142,6 @@ impl ColorMatrixPass {
         })
     }
 
-    /// Resets the dynamic uniform slot cursor at the start of a new frame.
     pub fn begin_frame(&mut self) {
         self.slot_cursor = 0;
     }
@@ -269,18 +239,12 @@ impl ColorMatrixPass {
         Ok(true)
     }
 
-    /// Rebuilds all GPU resources for [`ColorMatrixPass`] after `GPU_LOST`.
-    ///
-    /// # Errors
-    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
     pub fn reset_for_gpu_lost(&mut self, ctx: &VulkanHostContext) -> Result<(), GpuError> {
         *self = Self::new(ctx)?;
         Ok(())
     }
 }
 
-/// Lazily allocated offscreen render target used by [`super::SceneCompositor`] only when a single-pass
-/// [`super::SceneFrame`] requests a non-identity `color_matrix`.
 pub(super) struct ColorMatrixScratch {
     // Field order is load-bearing: `view` MUST drop before `_texture`.
     pub(super) view: wgpu::TextureView,

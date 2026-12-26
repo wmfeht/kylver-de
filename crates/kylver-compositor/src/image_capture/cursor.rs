@@ -102,9 +102,6 @@ fn cursor_position(
 }
 
 impl KylverState {
-    /// Synchronizes all active `ext_image_copy_capture_cursor_session_v1` objects with the current
-    /// compositor pointer location and cursor image, emitting `enter`, `leave`, `position`, and
-    /// `hotspot` events and marking cursor / `paint_cursors` sessions dirty as needed.
     pub fn sync_image_copy_cursors(&mut self) {
         let current_sig = current_cursor_signature(&self.cursor_status);
         let cursor_image_changed = self

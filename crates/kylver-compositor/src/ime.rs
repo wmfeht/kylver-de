@@ -1,20 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Server-side Wayland Input Method Editor (IME) stack implementing `zwp_text_input_v3`,
-//! `zwp_input_method_v2`, and `zwp_virtual_keyboard_manager_v1`.
-//!
-//! # Security & Lock-Screen Isolation
-//! - `zwp_text_input_manager_v3` is advertised to **all** Wayland clients (including sandboxed
-//!   Flatpak/container apps accepted via `wp_security_context_v1`) so sandboxed apps can compose
-//!   CJK and dead-key input natively.
-//! - `zwp_input_method_manager_v2` and `zwp_virtual_keyboard_manager_v1` are strictly gated with
-//!   [`can_view_privileged_desktop`] so sandboxed clients and XWayland cannot bind privileged IME
-//!   keylogging or synthetic key-injection globals.
-//! - While [`kylver_core::CompositorState::is_locked`] is `true`, keystrokes NEVER reach
-//!   [`smithay::wayland::input_method::InputMethodKeyboardGrab`], `zwp_text_input_v3` focus is cleared and never attached to
-//!   [`crate::focus::FocusTarget::LockSurface`], IME popups are suppressed/cleared, and `zwp_virtual_keyboard_v1`
-//!   key and modifier injections are dropped at protocol dispatch time.
-
 use std::{
     collections::HashMap,
     sync::{Arc, atomic::AtomicU32},
@@ -56,29 +41,20 @@ use smithay::{
 };
 use tracing::debug;
 
-/// Logical pixel gap placed between the text caret rectangle and the IME candidate popup.
 pub const IME_POPUP_CARET_GAP_PX: i32 = 4;
 
-/// Maximum number of concurrently tracked `zwp_input_popup_surface_v2` surfaces.
 pub const MAX_IME_POPUPS: usize = 16;
 
-/// Bounded traversal depth for subsurface parent chains when resolving IME parent geometry.
 pub const MAX_SURFACE_PARENT_DEPTH: usize = 32;
 
-/// Server-side Smithay protocol manager handles for the Wayland IME stack.
 #[derive(Debug)]
 pub struct ImeManagerStates {
-    /// `zwp_text_input_manager_v3` global (visible to all clients, including sandboxes).
     pub text_input_manager: TextInputManagerState,
-    /// `zwp_input_method_manager_v2` global (gated by [`can_view_privileged_desktop`]).
     pub input_method_manager: InputMethodManagerState,
-    /// `zwp_virtual_keyboard_manager_v1` global (gated by [`can_view_privileged_desktop`]).
     pub virtual_keyboard_manager: VirtualKeyboardManagerState,
 }
 
 impl ImeManagerStates {
-    /// Registers `zwp_text_input_manager_v3` (unfiltered), `zwp_input_method_manager_v2`
-    /// (privileged-only), and `zwp_virtual_keyboard_manager_v1` (privileged-only) on `display`.
     #[must_use]
     pub fn register(display: &DisplayHandle) -> Self {
         let text_input_manager = TextInputManagerState::new::<KylverState>(display);
@@ -96,59 +72,31 @@ impl ImeManagerStates {
     }
 }
 
-/// Compositor-side runtime state for the Wayland IME stack (`zwp_text_input_v3`,
-/// `zwp_input_method_v2`, and `zwp_virtual_keyboard_manager_v1`).
 #[derive(Debug, Default)]
 pub struct ImeState {
-    /// Registered Wayland manager globals (present once attached to a [`DisplayHandle`]).
     managers: Option<ImeManagerStates>,
-    /// Active IME candidate popup surfaces in insertion/update order (bounded by [`MAX_IME_POPUPS`]).
     popups: Vec<ImePopupEntry>,
-    /// Most recent committed caret rectangle from `zwp_text_input_v3::set_cursor_rectangle`.
     last_cursor_rectangle: Option<Rectangle<i32, Logical>>,
-    /// Uncommitted caret rectangle staged before `zwp_text_input_v3::commit`.
     pending_cursor_rectangle: Option<Rectangle<i32, Logical>>,
-    /// Re-entrancy depth counter preventing `zwp_virtual_keyboard_v1` synthetic keys from feeding
-    /// back into [`smithay::wayland::input_method::InputMethodKeyboardGrab`].
     virtual_keyboard_dispatch_depth: Arc<AtomicU32>,
-    /// Number of currently bound live `zwp_input_method_v2` daemon instances.
     active_input_method_count: usize,
-    /// Wayland client ID of the active `zwp_input_method_v2` daemon, if connected.
     active_input_method_client: Option<ClientId>,
-    /// Physically held keys that were forwarded to the active `zwp_input_method_keyboard_grab_v2`
-    /// rather than directly to the focused client.
     grabbed_physical_keys: Vec<ImeGrabbedKey>,
-    /// Client-visible keys survive text-input deactivation on the same focused surface.
     pub(crate) client_keys: routing::ClientKeys,
-    /// Object ID of the last `wl_surface` synced into `zwp_text_input_v3` focus so stale cursor
-    /// rectangles are cleared even when Smithay's `WlSurface::enter` updated `TextInputHandle`
-    /// before `SeatHandler::focus_changed` ran.
     last_focused_surface: Option<ObjectId>,
-    /// Per-instance serial & enable state keyed by `ZwpTextInputV3` object ID.
     text_input_instances: HashMap<ObjectId, TextInputInstanceState>,
-    /// Currently active `ZwpTextInputV3` object ID for the focused surface (mirrors Smithay's
-    /// `active_text_input_id`, including when no `zwp_input_method_v2` daemon is connected).
     active_text_input_id: Option<ObjectId>,
-    /// Uncommitted preedit string staged by `zwp_input_method_v2::set_preedit_string` awaiting
-    /// `zwp_input_method_v2::commit`.
     pending_im_preedit: Option<ActivePreedit>,
-    /// Most recently committed preedit string currently displayed by the active client.
     active_im_preedit: Option<ActivePreedit>,
-    /// Whether `zwp_input_method_v2` has staged uncommitted text events (`commit_string`,
-    /// `set_preedit_string`, or `delete_surrounding_text`) awaiting `zwp_input_method_v2::commit`.
     im_has_pending_events: bool,
 }
 
 impl ImeState {
-    /// Creates an empty [`ImeState`] without registering Wayland globals (useful in pure unit
-    /// tests).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates an [`ImeState`] and registers all three IME Wayland globals on `display` with
-    /// fail-closed sandbox gating for privileged protocols.
     #[must_use]
     pub fn new_with_globals(display: &DisplayHandle) -> Self {
         Self {
@@ -157,19 +105,16 @@ impl ImeState {
         }
     }
 
-    /// Returns references to the registered Wayland IME manager globals, if initialized.
     #[must_use]
     pub const fn managers(&self) -> Option<&ImeManagerStates> {
         self.managers.as_ref()
     }
 
-    /// Returns `true` when at least one `zwp_input_method_v2` daemon instance is currently bound.
     #[must_use]
     pub const fn has_input_method(&self) -> bool {
         self.active_input_method_count > 0
     }
 
-    /// Returns the Wayland [`ClientId`] of the currently active `zwp_input_method_v2` daemon.
     #[must_use]
     pub(crate) const fn input_method_client_id(&self) -> Option<&ClientId> {
         self.active_input_method_client.as_ref()
@@ -197,28 +142,11 @@ fn clear_ime_popups(state: &mut KylverState) {
     }
 }
 
-/// Tears down any active [`smithay::wayland::input_method::InputMethodKeyboardGrab`], clears `zwp_text_input_v3` focus, and
-/// removes all tracked IME popups upon session lock.
-///
-/// Must NOT be called re-entrantly from inside [`smithay::input::SeatHandler::focus_changed`]
-/// because unsetting the keyboard grab acquires Smithay's `KeyboardHandle` internal mutex.
 pub fn clear_ime_for_session_lock(state: &mut KylverState) {
     let _ = unset_ime_keyboard_grab(state);
     sync_text_input_focus(state, None);
 }
 
-/// Returns `true` when a hardware key event MUST bypass an active `zwp_input_method_v2` keyboard
-/// grab and run through compositor/lock-screen handling instead.
-///
-/// Guarantees that:
-/// - Lock-screen input (`session_locked == true`) NEVER reaches any IME daemon.
-/// - Linux VT switch chords (`Ctrl+Alt+F1..F12` and `XF86_Switch_VT_1..=12`) ALWAYS execute.
-/// - Global overview navigation (`overview_active == true`) ALWAYS executes.
-/// - Drag-and-drop cancellation (`dnd_active && keysym == Escape`) ALWAYS executes.
-/// - Hardware audio, MPRIS2 media transport, display/keyboard brightness, lock, and power/sleep
-///   keys (`XF86Audio*`, `XF86MonBrightness*`, `XF86KbdBrightness*`, `XF86ScreenSaver`,
-///   `XF86PowerOff`/`Sleep`/`Suspend`/`Hibernate`) ALWAYS bypass IME grabs.
-/// - Compositor `Super` (`Logo`) chords ALWAYS execute. Nested routing also checks its Mod override.
 #[must_use]
 pub const fn should_bypass_ime_grab(
     modifiers: &ModifiersState,
@@ -234,33 +162,12 @@ pub const fn should_bypass_ime_grab(
     routing::is_reserved_key(modifiers, keysym, dnd_active)
 }
 
-/// Outcome of routing a hardware keyboard event through [`route_hardware_key_with_ime`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImeKeyRouting<T> {
-    /// The key event was forwarded directly to the active [`smithay::wayland::input_method::InputMethodKeyboardGrab`] (bypassing
-    /// non-reserved compositor bindings). Callers must NOT run `KeyboardHandle::input` again, but
-    /// may still notify idle/user activity on key press.
     HandledByIme,
-    /// The key event either had no active IME grab, occurred during virtual keyboard re-entrancy,
-    /// or matched [`should_bypass_ime_grab`], and was therefore processed through the caller's
-    /// `compositor_filter`. Contains the filter's intercepted value, if any.
     Fallthrough(Option<T>),
 }
 
-/// Routes a hardware keyboard event through the Wayland IME grab arbitration layer while updating
-/// XKB state exactly once.
-///
-/// - When [`kylver_core::CompositorState::is_locked`] is `true`, any lingering
-///   [`smithay::wayland::input_method::InputMethodKeyboardGrab`] is immediately unset and the event always falls through to
-///   `compositor_filter` / `FocusTarget::LockSurface`.
-/// - During [`ImeState::is_virtual_keyboard_dispatching`], forwarded keys go directly
-///   to the focused client if an IME grab is installed, avoiding a feedback loop.
-/// - When an IME grab is active and unlocked, evaluates [`should_bypass_ime_grab`] against both the
-///   modified and raw keysyms; non-bypassed keys forward directly to [`smithay::wayland::input_method::InputMethodKeyboardGrab`]
-///   ([`ImeKeyRouting::HandledByIme`]), while bypassed keys execute `compositor_filter`.
-/// - If a bypassed event during overview or active drag-and-drop returns [`FilterResult::Forward`],
-///   it is NOT leaked into [`smithay::wayland::input_method::InputMethodKeyboardGrab`]; if the session became locked during
-///   `compositor_filter`, any active [`smithay::wayland::input_method::InputMethodKeyboardGrab`] is unset before forwarding.
 pub fn route_hardware_key_with_ime<T, F>(
     state: &mut KylverState,
     keycode: Keycode,
@@ -333,8 +240,6 @@ impl Dispatch<ZwpTextInputV3, TextInputUserData> for KylverState {
     }
 }
 
-/// Zero-sized inert user-data tag for Wayland IME objects created while the session is locked or
-/// rejected due to a duplicate `zwp_input_method_manager_v2::get_input_method` request.
 #[derive(Debug, Clone, Copy, Default)]
 struct InertImeResource;
 
@@ -360,7 +265,6 @@ impl Dispatch<ZwpInputMethodV2, InertImeResource> for KylverState {
     }
 }
 
-/// Unlike the inert input method itself, these children cannot create further objects.
 struct InertImeChild;
 
 impl<R: Resource> Dispatch<R, InertImeChild> for KylverState {

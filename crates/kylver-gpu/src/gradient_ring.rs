@@ -1,53 +1,33 @@
 // SPDX-License-Identifier: MIT
 
-//! Safe `wgpu` SDF rounded-rect gradient-ring pipeline executed inline inside Rune's render pass
-//! via `Renderer::draw_with` (`KIND_EFFECT`) for angled linear, conic, and multi-stop (>2) border
-//! rings.
-
 use bytemuck::{Pod, Zeroable};
 use kylver_core::MAX_DECORATION_GRADIENT_STOPS;
 use rune::render::OFFSCREEN_FORMAT;
 
 use crate::error::GpuError;
 
-/// Maximum gradient-ring effect draws encoded in a single decoration pass.
 const MAX_EFFECTS_PER_PASS: usize = 8;
 
-/// GPU parameters for a single angled linear, conic, or multi-stop rounded-rect border ring.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GradientRingDraw {
-    /// Outer border rectangle `[x, y, width, height]` in target surface pixels.
     pub rect: [f32; 4],
-    /// Signed per-corner radii `[tl, tr, br, bl]` in pixels (negative = continuous corners).
     pub radii: [f32; 4],
-    /// Per-side border stroke widths `[top, right, bottom, left]` in pixels.
     pub widths: [f32; 4],
-    /// `true` for conic sweep around the window center; `false` for directional linear gradient.
     pub is_conic: bool,
-    /// Gradient angle in radians.
     pub angle_rad: f32,
-    /// Number of active color stops (`2..=8`).
     pub stop_count: u32,
-    /// Ordered stop positions (`0.0..=1.0`) and premultiplied sRGB RGBA colors.
     pub stops: [(f32, [f32; 4]); MAX_DECORATION_GRADIENT_STOPS],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GradientRingUniform {
-    /// `[viewport_w, viewport_h, is_conic, angle_rad]`
     viewport: [f32; 4],
-    /// `[x, y, width, height]`
     rect: [f32; 4],
-    /// Signed per-corner radii `[tl, tr, br, bl]`
     radii: [f32; 4],
-    /// Per-side widths `[top, right, bottom, left]`
     widths: [f32; 4],
-    /// `[stop_count, 0, 0, 0]`
     stop_meta: [f32; 4],
-    /// Up to 8 stop positions packed as two `vec4<f32>`.
     stop_pos: [[f32; 4]; 2],
-    /// Up to 8 premultiplied sRGB RGBA colors.
     stop_colors: [[f32; 4]; MAX_DECORATION_GRADIENT_STOPS],
 }
 
@@ -172,7 +152,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Compiled `wgpu` pipeline and fixed slot uniform buffers for inline gradient-ring border draws.
 pub struct GradientRingPipeline {
     pipeline: wgpu::RenderPipeline,
     uniform_buffers: Vec<wgpu::Buffer>,
@@ -188,10 +167,6 @@ impl std::fmt::Debug for GradientRingPipeline {
 }
 
 impl GradientRingPipeline {
-    /// Compiles the gradient-ring WGSL pipeline and allocates uniform slots on `device`.
-    ///
-    /// # Errors
-    /// Returns [`GpuError::RendererInit`] if shader compilation or pipeline creation fails.
     pub fn new(device: &wgpu::Device) -> Result<Self, GpuError> {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kylver-gradient-ring-wgsl"),
@@ -285,7 +260,6 @@ impl GradientRingPipeline {
         (uniform_buffers, bind_groups)
     }
 
-    /// Uploads uniform blocks for all `effects` in the current pass before opening the render pass.
     pub fn upload(&self, queue: &wgpu::Queue, viewport: (u32, u32), effects: &[GradientRingDraw]) {
         let count = effects.len().min(self.uniform_buffers.len());
         for (slot, eff) in effects.iter().take(count).enumerate() {
@@ -316,7 +290,6 @@ impl GradientRingPipeline {
         }
     }
 
-    /// Records the draw call for `slot` into an open Rune `RenderPass` (`EffectHook`).
     pub fn draw_slot(&self, pass: &mut wgpu::RenderPass<'_>, slot: usize) {
         if let Some(bg) = self.bind_groups.get(slot) {
             pass.set_pipeline(&self.pipeline);

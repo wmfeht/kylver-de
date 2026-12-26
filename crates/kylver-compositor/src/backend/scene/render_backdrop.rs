@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Stage 1 frosted panel backdrop planning and Stage 2 interleaved `SceneCompositor` +
-//! `BackdropBlurPipeline` multi-pass encoding.
-
 use std::collections::HashSet;
 
 use kylver_gpu::{
@@ -24,7 +21,6 @@ use super::{
     quads::screen_pose,
 };
 
-/// Borrowed context for planning panel backdrop blur cache hits/misses during Stage 1.
 pub(super) struct PanelLayerPlanCtx<'a> {
     pub(super) host: &'a StageBSceneHost,
     pub(super) panel_host: &'a MemfdPanelHost,
@@ -34,8 +30,6 @@ pub(super) struct PanelLayerPlanCtx<'a> {
     pub(super) deco_external_gens: &'a [(u64, u64)],
 }
 
-/// Emits all visible panels belonging to `layer` into `pending_items` and records any panel that
-/// requires frosted-glass backdrop blur or drop shadow into `planned_backdrops`.
 pub(super) fn emit_panel_layer_items(
     ctx: &PanelLayerPlanCtx<'_>,
     layer: PanelLayer,
@@ -111,7 +105,6 @@ pub(super) fn emit_panel_layer_items(
     }
 }
 
-/// Immutable per-frame Stage 2 encoding parameters.
 pub(super) struct Stage2PassConfig<'a> {
     pub(super) ctx: &'a VulkanHostContext,
     pub(super) panel_host: &'a MemfdPanelHost,
@@ -124,7 +117,6 @@ pub(super) struct Stage2PassConfig<'a> {
     pub(super) partial_render_damage: Option<&'a [PhysicalRect]>,
 }
 
-/// Mutable accumulators threaded across Stage 2 pass flushes.
 pub(super) struct Stage2EncodeState<'a> {
     pub(super) encoder: &'a mut wgpu::CommandEncoder,
     pub(super) pass_items: Vec<SceneItem<'a>>,
@@ -283,7 +275,6 @@ impl StageBSceneHost {
         Ok(())
     }
 
-    /// Encodes all interleaved Stage 2 scene and backdrop-blur passes into `state.encoder`.
     pub(super) fn encode_stage2_scene_and_backdrops<'a>(
         &mut self,
         cfg: &Stage2PassConfig<'_>,

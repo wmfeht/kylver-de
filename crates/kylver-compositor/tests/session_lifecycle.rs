@@ -1,21 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end session lifecycle integration tests for `kylver` and `kylver-shell`.
-//!
-//! Covers:
-//! 1. Real Logout E2E (`kylver_shell_manager_v1` v2 `quit_session` -> exit `0`, socket cleanup,
-//!    `NOTIFY_SOCKET` `STOPPING=1`).
-//! 2. Shell crash-loop supervision & recovery E2E (`CompositorOwned` automatic exponential backoff
-//!    respawn, `shell_restart_count` increments, circuit breaker open after 5 crashes, recovery
-//!    via `ControlRequest::ShellRestart`).
-//! 3. External systemd trust (`SO_PEERCRED` + `/proc/<pid>/exe`) E2E (untrusted client hidden from
-//!    `kylver_shell_manager_v1`, matching binary trusted, disconnect + reconnect receives fresh
-//!    `state_snapshot` and `theme_changed`).
-//! 4. POSIX `SIGTERM` teardown E2E for `kylver` (`READY=1` -> `SIGTERM` -> `STOPPING=1`, exit `0`,
-//!    IPC and Wayland socket removal).
-//! 5. POSIX `SIGTERM` teardown E2E for `kylver-shell` attached to a headless compositor
-//!    (`READY=1` -> `SIGTERM` -> `STOPPING=1`, exit `0`).
-
 #[path = "lifecycle/dispatch.rs"]
 mod dispatch;
 
@@ -95,7 +79,6 @@ fn build_workspace_package(pkg: &str) -> PathBuf {
     find_workspace_binary(pkg).unwrap_or_else(|| panic!("expected built {pkg} binary"))
 }
 
-/// Isolated `TempDir` environment for headless session tests (never touches host desktop state).
 struct IsolatedEnv {
     tmp: TempDir,
     runtime_dir: PathBuf,
@@ -157,7 +140,6 @@ impl IsolatedEnv {
     }
 }
 
-/// Mock `NOTIFY_SOCKET` Unix datagram listener capturing systemd `sd_notify` payloads.
 struct MockNotifySocket {
     path: PathBuf,
     socket: UnixDatagram,
@@ -224,7 +206,6 @@ impl MockNotifySocket {
     }
 }
 
-/// Ensures spawned test child processes are always terminated and reaped on panic or exit.
 struct ChildGuard {
     child: Option<Child>,
 }
@@ -571,11 +552,6 @@ fn real_logout_quit_session_exits_cleanly_removes_sockets_and_notifies_stopping(
     );
 }
 
-/// In-binary Wayland-connected mock `kylver-shell` helper invoked by
-/// [`shell_crash_loop_supervision_opens_circuit_breaker_and_recovers_on_shell_restart`] via a
-/// minimal `exec` wrapper that preserves the inherited pre-authenticated `WAYLAND_SOCKET` fd.
-///
-/// Safe no-op when invoked directly via `cargo test -- --ignored` without `HELPER_ACTIVE_ENV`.
 #[test]
 #[ignore = "internal helper process invoked by shell_crash_loop_supervision test"]
 fn crash_loop_wayland_shell_helper() {
@@ -906,7 +882,7 @@ fn wait_for_external_bar(control_sock: &Path, label: &str) {
     });
 }
 
-// Phase A: Real `kylver-shell` authenticated over `WAYLAND_DISPLAY` via `SO_PEERCRED` while
+// Real `kylver-shell` authenticated over `WAYLAND_DISPLAY` via `SO_PEERCRED` while
 // an untrusted process (this test binary) is denied `kylver_shell_manager_v1`.
 fn check_external_shell_trust(shell_bin: &Path, shell_bin_str: &str) {
     let env = IsolatedEnv::new();
@@ -1030,7 +1006,7 @@ fn check_reconnected_client(wayland_sock: &Path, control_sock: &Path) {
     assert!(fetch_status(control_sock).shell_connected);
 }
 
-// Phase B: Wire-level verification that a matching external executable binds
+// Wire-level verification that a matching external executable binds
 // `kylver_shell_manager_v1` over `WAYLAND_DISPLAY`, disconnects, reconnects, and receives a
 // fresh `state_snapshot` and `theme_changed` on both connections.
 fn check_external_protocol_reconnect() {

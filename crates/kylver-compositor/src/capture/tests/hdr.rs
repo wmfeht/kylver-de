@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Unit tests for dual HDR10/SDR PNG encoding, HDR10 `x2bgr10le` ffmpeg recording, mid-recording
-//! HDR-off finalization, and `zwlr_screencopy` HDR FourCC validation.
-
 use std::{io::Cursor, path::Path};
 
 use kylver_core::{OutputId, Size, hdr::decode_sdr_eotf_scalar, hdr::linear_to_pq};

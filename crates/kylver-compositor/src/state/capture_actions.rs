@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Screenshot/screen-recording capture action execution, shell wire-request decoding, and async
-//! completion polling on [`KylverState`].
-
 use kylver_core::{OutputId, WindowId};
 use kylver_protocol::ipc::{CaptureAction, CaptureEventPayload, CaptureOverlayMode, CaptureTarget};
 use tracing::warn;
@@ -141,12 +138,6 @@ impl KylverState {
         );
     }
 
-    /// Executes a [`CaptureAction`] through [`Self::capture`], emitting any `capture_command` /
-    /// `capture_event` updates and pushing a fresh `CompositorSnapshot` to `kylver-shell`.
-    ///
-    /// # Errors
-    /// Returns a human-readable error string if the session is locked or the capture request is
-    /// invalid or fails.
     pub fn execute_capture_action(&mut self, action: CaptureAction) -> Result<String, String> {
         if self.core.is_locked() {
             return Err("session is locked".to_owned());
@@ -225,8 +216,6 @@ impl KylverState {
         }
     }
 
-    /// Decodes and executes a `kylver_shell_manager_v1.capture_request(action, args_json)` wire
-    /// message from `kylver-shell`.
     pub fn execute_capture_wire_request(&mut self, action: &str, args_json: &str) {
         if action == "overlay-mode" {
             self.handle_capture_overlay_mode_request(args_json);
@@ -246,9 +235,6 @@ impl KylverState {
         }
     }
 
-    /// Drains completed async screenshot/recording events, publishes requested screenshot PNG
-    /// images directly to the compositor Wayland clipboard, emits `capture_event`, and refreshes
-    /// the compositor state snapshot if anything changed.
     pub fn poll_capture_completions(&mut self) -> bool {
         let _ = self.poll_session_lock();
         let events = self.drain_capture_completions();

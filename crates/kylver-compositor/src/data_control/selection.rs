@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! Track clipboard and primary owners across Smithay selection callbacks and XWayland.
-
 use super::*;
 
-/// Lightweight handle to a Wayland selection source so liveness can be checked in O(1) via
-/// Smithay's `IsAlive` atomic tracker without syscalls or probes.
 #[derive(Debug, Clone)]
 pub(super) enum TrackedSelectionSource {
     DataDevice(WlDataSource),
@@ -25,8 +21,6 @@ impl TrackedSelectionSource {
     }
 }
 
-/// Per-selection owner liveness handle recorded when a Wayland client sets a clipboard or
-/// primary selection.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ClipboardOwnerLiveness {
     disconnected: Option<Arc<AtomicBool>>,
@@ -51,7 +45,6 @@ impl ClipboardOwnerLiveness {
     }
 }
 
-/// Context shared by protocol requests before delegating to Smithay.
 pub(super) struct SelectionDispatch<'a> {
     pub state: &'a mut KylverState,
     pub client: &'a Client,
@@ -161,9 +154,6 @@ impl KylverState {
         }
     }
 
-    /// Handles a Wayland `SelectionHandler::new_selection` callback with lock-screen isolation,
-    /// `x-kde-passwordManagerHint` protection, eager snapshot scheduling, primary owner tracking,
-    /// and XWayland bridging.
     pub(crate) fn on_selection_changed(
         &mut self,
         ty: SelectionTarget,
@@ -269,8 +259,6 @@ impl KylverState {
         }
     }
 
-    /// Serves a paste request for [`SelectionOrigin::CompositorPersisted`] on a bounded
-    /// non-blocking background writer thread (blocked unconditionally while locked).
     pub(crate) fn on_send_persisted_selection(
         &self,
         generation: u64,
@@ -289,9 +277,6 @@ impl KylverState {
             .spawn_paste_writer(generation, mime_type, fd);
     }
 
-    /// Suspends active clipboard and primary selections on lock entry so neither existing nor
-    /// newly attached `ext-data-control-v1` / `zwlr_data_control_v1` clients can read clipboard
-    /// contents while the session is locked.
     pub(crate) fn suspend_selections_for_session_lock(&mut self) {
         self.clipboard_owner_client = None;
         self.clipboard_owner_source = None;

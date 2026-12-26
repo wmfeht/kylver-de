@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Convert Wayland keymaps and modifier masks into Rune key events.
-
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
@@ -10,7 +8,6 @@ use kylver_shell_core::wayland::translate_xkb_key;
 use rune::{KeyEvent, KeyModifierState, Mods};
 use xkbcommon::xkb;
 
-/// Maximum XKB keymap payload accepted from the compositor FD (16 MiB).
 const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct ModifierMask {

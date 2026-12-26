@@ -106,13 +106,11 @@ fn wheel_notches(pending: &mut f32, dy: f32, ticks: Option<f32>, precise: bool) 
     whole
 }
 
-/// Numeric text input with optional `-` / `+` steppers and blur commit.
 #[derive(Clone, Debug)]
 pub struct NumberFieldState {
     range: Range,
     suffix: String,
     value: f64,
-    /// Underlying Rune single-line text editor state.
     pub edit: TextEdit,
     pub(super) invalid: bool,
     seen: bool,
@@ -152,7 +150,6 @@ impl NumberFieldState {
         }
     }
 
-    /// Creates a new numeric field initialized to `value` within `range`.
     #[must_use]
     pub fn new(value: f64, range: Range) -> Self {
         let value = range.clamp(value);
@@ -167,51 +164,43 @@ impl NumberFieldState {
         }
     }
 
-    /// Attaches a display unit suffix (e.g. `"%"`, `"px"`, `"×"`).
     #[must_use]
     pub fn suffix(mut self, suffix: impl Into<String>) -> Self {
         self.suffix = suffix.into();
         self
     }
 
-    /// Current committed numeric value.
     #[must_use]
     pub const fn value(&self) -> f64 {
         self.value
     }
 
-    /// Configured numeric [`Range`].
     #[must_use]
     pub const fn range(&self) -> Range {
         self.range
     }
 
-    /// Display unit suffix.
     #[must_use]
     pub fn unit(&self) -> &str {
         &self.suffix
     }
 
-    /// Formatted value string including its unit suffix.
     #[must_use]
     pub fn value_text(&self) -> String {
         format!("{}{}", self.range.format(self.value), self.suffix)
     }
 
-    /// Updates value unconditionally and synchronizes the displayed text.
     pub fn set_value(&mut self, value: f64) {
         self.value = self.range.clamp(value);
         self.show_value();
     }
 
-    /// Synchronizes value from external state only when the text box is not focused.
     pub fn sync(&mut self, value: f64) {
         if !self.edit.focused {
             self.set_value(value);
         }
     }
 
-    /// Re-validates the current edit buffer after user typing.
     pub fn edited(&mut self) {
         self.invalid = self.parse().is_none();
     }
@@ -243,7 +232,6 @@ impl NumberFieldState {
             && points <= usize::from(self.range.decimal_places() > 0)
     }
 
-    /// Parses and commits the edit buffer, returning `Some(new_value)` when changed.
     pub fn commit_text(&mut self) -> Option<f64> {
         let moved = match self.parse() {
             Some(v) if (v - self.value).abs() > EPSILON => {
@@ -256,7 +244,6 @@ impl NumberFieldState {
         moved.then_some(self.value)
     }
 
-    /// Steps the numeric value by `steps` increments.
     pub fn step(&mut self, steps: i32) -> Option<f64> {
         let before = self.value;
         let _ = self.commit_text();
@@ -265,7 +252,6 @@ impl NumberFieldState {
         ((self.value - before).abs() > EPSILON).then_some(self.value)
     }
 
-    /// Jumps to the range minimum (`max == false`) or maximum (`max == true`).
     pub fn jump_to_end(&mut self, max: bool) -> Option<f64> {
         let before = self.value;
         let _ = self.commit_text();
@@ -278,7 +264,6 @@ impl NumberFieldState {
         ((self.value - before).abs() > EPSILON).then_some(self.value)
     }
 
-    /// Applies a mouse wheel delta to step the value.
     pub fn wheel(&mut self, dy: f32, precise: bool) -> Option<f64> {
         self.wheel_ticks(dy, None, precise)
     }
@@ -291,7 +276,6 @@ impl NumberFieldState {
         self.step(notches as i32)
     }
 
-    /// Detects focus loss and commits any edited text.
     pub fn poll_blur(&mut self) -> Option<Option<f64>> {
         if self.edit.focused {
             self.seen = true;
@@ -315,7 +299,6 @@ impl NumberFieldState {
     }
 }
 
-/// Interactive slider drag/step state, matching Strata's `SliderState`.
 #[derive(Clone, Debug)]
 pub struct SliderState {
     range: Range,
@@ -357,7 +340,6 @@ impl SliderState {
         }
     }
 
-    /// Creates a new slider initialized to `value` within `range`.
     #[must_use]
     pub fn new(value: f64, range: Range) -> Self {
         Self {
@@ -368,19 +350,16 @@ impl SliderState {
         }
     }
 
-    /// Current slider value.
     #[must_use]
     pub const fn value(&self) -> f64 {
         self.value
     }
 
-    /// Configured [`Range`].
     #[must_use]
     pub const fn range(&self) -> Range {
         self.range
     }
 
-    /// `true` while the user is dragging the slider thumb.
     #[must_use]
     pub const fn dragging(&self) -> bool {
         self.grab.is_some()
@@ -390,7 +369,6 @@ impl SliderState {
         self.grab.map(|(start, _)| start)
     }
 
-    /// Sets the slider value directly, clamped to [`Self::range`].
     pub fn set_value(&mut self, value: f64) {
         self.value = self.range.clamp(value);
     }
@@ -467,17 +445,13 @@ impl SliderState {
     }
 }
 
-/// Paired state for a Strata slider and direct numeric input box.
 #[derive(Clone, Debug)]
 pub struct SliderFieldState {
-    /// Interactive slider drag state.
     pub slider: SliderState,
-    /// Companion numeric input box state.
     pub field: NumberFieldState,
 }
 
 impl SliderFieldState {
-    /// Creates a paired slider + numeric field state initialized to `value`.
     #[must_use]
     pub fn new(value: f64, range: Range, suffix: impl Into<String>) -> Self {
         Self {
@@ -486,13 +460,11 @@ impl SliderFieldState {
         }
     }
 
-    /// Returns `true` when the companion text field holds keyboard focus.
     #[must_use]
     pub const fn focused(&self) -> bool {
         self.field.edit.focused
     }
 
-    /// Syncs both slider (unless dragging) and field (unless focused) from an external value.
     pub fn sync(&mut self, value: f64) {
         if !self.slider.dragging() {
             self.slider.set_value(value);
@@ -500,12 +472,10 @@ impl SliderFieldState {
         self.field.sync(value);
     }
 
-    /// Mirrors a slider change into the companion numeric text box.
     pub fn set_from_slider(&mut self, value: f64) {
         self.field.set_value(value);
     }
 
-    /// Mirrors a numeric text box change into the slider thumb.
     pub fn set_from_field(&mut self, value: f64) {
         self.slider.set_value(value);
     }

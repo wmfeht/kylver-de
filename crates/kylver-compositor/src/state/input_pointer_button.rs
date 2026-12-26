@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pointer button press/release routing across lock screen, overview, interactive grabs, shell
-//! panels, tabbed windows, and Wayland seat delivery on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{Action, CloseOverviewMode, OverviewItemId};
@@ -354,7 +351,6 @@ impl KylverState {
         true
     }
 
-    /// Handles a pointer button press/release (shared between live backends and headless tests).
     pub fn apply_pointer_button(&mut self, button: u32, state: ButtonState, time_msec: u32) {
         if state == ButtonState::Released && self.suppressed_pointer_buttons.remove(&button) {
             return;

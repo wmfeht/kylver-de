@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Offline regressions for Bluetooth discovery, device actions and battery badges.
-
 use kylver_shell_core::BarEdge;
 use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness};

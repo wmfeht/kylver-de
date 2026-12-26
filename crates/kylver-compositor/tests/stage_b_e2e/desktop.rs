@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sandboxed layouts and pixel expectations for the golden desktop and GPU recovery.
-
 use std::fs;
 
 use kylver_compositor::backend::scene::StageBRenderOptions;

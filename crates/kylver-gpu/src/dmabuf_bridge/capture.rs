@@ -215,8 +215,6 @@ impl CaptureImage<'_> {
     }
 }
 
-/// Imports a pre-validated client-supplied destination [`ScanoutDmabufDesc`] into `ctx` as an
-/// [`ImportedCaptureTarget`] with `RENDER_ATTACHMENT` and/or `COPY_DST` usages.
 pub(crate) fn import_capture_dmabuf_target(
     ctx: &VulkanHostContext,
     desc: &ScanoutDmabufDesc<'_>,
@@ -783,7 +781,6 @@ impl CaptureBinding<'_> {
     }
 }
 
-/// Panic-free RAII guard destroying a `VkImage` unless disarmed upon ownership transfer.
 struct VkCaptureImageGuard<'a> {
     device: &'a ash::Device,
     image: Option<vk::Image>,
@@ -816,7 +813,6 @@ impl Drop for VkCaptureImageGuard<'_> {
     }
 }
 
-/// Panic-free RAII guard freeing imported `VkDeviceMemory` allocations unless disarmed.
 struct VkCaptureMemoryListGuard<'a> {
     device: &'a ash::Device,
     memories: Vec<vk::DeviceMemory>,

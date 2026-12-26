@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Locked-session input, control socket and wire-level screencopy checks.
-
 use std::{
     path::Path,
     sync::{

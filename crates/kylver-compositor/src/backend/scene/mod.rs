@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Unified Stage B single-pass Vulkan/`wgpu` scene host, buffer synchronization, frosted-glass
-//! backdrop blur scheduling, in-compositor Rune SSD integration, and Direct Scanout evaluation.
-//!
-//! [`StageBSceneHost`] owns all per-output Stage B GPU caches and pipelines ([`SceneCompositor`],
-//! [`BackdropBlurPipeline`], [`DmabufImportCache`], [`ShmTextureCache`],
-//! [`SinglePixelTextureCache`], [`AsyncCaptureReadback`], [`SsdSceneBuilder`],
-//! [`SsdHoverState`], and [`DirectScanoutStats`]) and encodes an entire compositor frame (dirty
-//! `kylver-shell` panels, in-compositor `kylver-ssd` chrome, client surfaces, resize crossfades,
-//! scissor-clipped frosted-glass backdrop blur, drop shadows, overlays, and cursor) into a single
-//! `wgpu::Queue::submit` batch.
-
 mod backdrop;
 mod capture;
 mod crossfade;
@@ -120,35 +109,20 @@ pub use self::types::{
 pub(crate) use self::window_layout::resolve_isolated_window_pose;
 pub use kylver_gpu::OutputTargetEncoding;
 
-/// Unified Stage B GPU scene host owning all per-output compositing, blur, client import, SSD,
-/// Luau decoration rendering, wallpaper crossfading, capture readback, and Direct Scanout state.
 pub struct StageBSceneHost {
-    /// Single-pass `wgpu` scene compositor with dynamic uniform slab and bind-group cache.
     pub compositor: SceneCompositor,
-    /// Lazily allocated scissor-clipped frosted-glass backdrop blur & analytical drop shadow pass.
     pub backdrop_blur: BackdropBlurPipeline,
-    /// In-compositor GPU host for Luau decorations (9-slice borders/shadows, gradient rings,
-    /// overview label pills, Niri tab strip indicators, and overview filter/empty-state HUDs).
     pub decoration_host: DecorationRenderHost,
-    /// Compositor-native async still-image wallpaper decoders and crossfades, one per output.
     wallpapers: OutputWallpapers,
     wallpaper_blurs: OutputWallpaperBlurs,
-    /// Zero-copy imported client DMA-BUF texture cache.
     pub dmabuf_cache: DmabufImportCache,
-    /// Uploaded `wl_shm` CPU-backed client texture cache (plus software pointer cursor & wallpaper).
     pub shm_cache: ShmTextureCache,
-    /// Bounded 1×1 texture cache for `wp_single_pixel_buffer_v1` surfaces.
     pub single_pixel_cache: SinglePixelTextureCache,
-    /// Pooled double-buffered async/sync offscreen capture readback ring.
     pub capture_readback: AsyncCaptureReadback,
     pub shm_capture_readback: AsyncCaptureReadback,
-    /// Zero-copy GPU-to-DMA-BUF capture blitter (direct copy + WGSL crop/swizzle/opaque shader).
     pub dmabuf_capture_blitter: DmabufCaptureBlitter,
-    /// CPU-only Rune Server-Side Decoration (SSD) layout engine & per-window instance cache.
     pub ssd_builder: SsdSceneBuilder,
-    /// Pointer hover state over SSD chrome zones (drives hover highlights and cursor feedback).
     pub ssd_hover: SsdHoverState,
-    /// Per-output Direct Scanout decision telemetry.
     pub scanout_stats: DirectScanoutStats,
 
     ssd_negotiation: SsdNegotiationPolicy,
@@ -206,11 +180,6 @@ pub struct StageBSceneHost {
 }
 
 impl StageBSceneHost {
-    /// Creates a new [`StageBSceneHost`] backed by the shared [`VulkanHostContext`] device.
-    ///
-    /// # Errors
-    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`, or
-    /// [`GpuError::RendererInit`] if initializing [`DecorationRenderHost`] fails.
     pub fn new(ctx: &VulkanHostContext) -> Result<Self, GpuError> {
         Ok(Self {
             compositor: SceneCompositor::new(ctx)?,
@@ -281,28 +250,20 @@ impl StageBSceneHost {
         })
     }
 
-    /// Returns the active [`SsdNegotiationPolicy`] used for CSD/SSD decoration resolution.
     #[must_use]
     pub const fn ssd_negotiation(&self) -> SsdNegotiationPolicy {
         self.ssd_negotiation
     }
 
-    /// Updates the [`SsdNegotiationPolicy`] used when building window decorations.
     pub fn set_ssd_negotiation(&mut self, policy: SsdNegotiationPolicy) {
         self.ssd_negotiation = policy;
     }
 
-    /// Returns `true` while any window has an in-flight zero-copy resize texture crossfade.
     #[must_use]
     pub fn has_active_crossfades(&self) -> bool {
         !self.crossfades.is_empty()
     }
 
-    /// Polls and synchronizes each output's compositor-native wallpaper decoder and crossfade
-    /// against `state`'s active theme tokens and that output's physical size, evicting the
-    /// textures of outputs that went away.
-    ///
-    /// Returns `true` if a newly decoded wallpaper or crossfade step requires a redraw.
     pub fn sync_wallpaper(&mut self, state: &KylverState) -> bool {
         let result = self.wallpapers.sync(state);
         for buf in result.retired_buffers {
@@ -322,7 +283,6 @@ impl StageBSceneHost {
         result.needs_redraw || self.wallpapers.is_animating()
     }
 
-    /// Returns `true` while a wallpaper background decode or crossfade transition is active.
     #[must_use]
     pub fn has_active_wallpaper_animation(&self) -> bool {
         self.wallpapers.is_animating()
@@ -333,7 +293,6 @@ impl StageBSceneHost {
         self.wallpapers.span_debounce_deadline()
     }
 
-    /// Clears all cached Luau decoration plans and external-view bindings (used on `GPU_LOST`).
     pub fn clear_decorations(&mut self) {
         self.window_decorations.clear();
         self.overview_section_plans.clear();
@@ -356,7 +315,6 @@ impl StageBSceneHost {
         self.last_deco_sync_key = None;
     }
 
-    /// Returns the currently planned `(underlay, overlay)` [`DecorationSurfaceId`]s for `win_id`.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn window_decoration_surface_ids(
@@ -373,7 +331,6 @@ impl StageBSceneHost {
             })
     }
 
-    /// Returns `true` if `decoration_host` currently retains a live GPU surface for `id`.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn has_decoration_backing(&self, id: DecorationSurfaceId) -> bool {
@@ -391,13 +348,6 @@ impl StageBSceneHost {
             .upload_layers(output, &mut self.shm_cache, ctx)
     }
 
-    /// Records a runtime Direct Scanout fallback (e.g. KMS framebuffer export failure, atomic
-    /// `IN_FENCE_FD` export failure, or DRM pageflip rejection) so [`Self::scanout_stats`]
-    /// accurately reflects that the current frame fell back to GPU compositing.
-    ///
-    /// If the most recently recorded decision from [`Self::evaluate_output_scanout`] was
-    /// [`DirectScanoutDecision::DirectScanout`], this reclassifies that frame in-place without
-    /// double-counting `total_frames`; otherwise it appends a new `Composite { reason }` entry.
     pub fn record_direct_scanout_fallback(&mut self, reason: DirectScanoutFallbackReason) {
         if self.scanout_stats.is_currently_scanning_out() {
             self.scanout_stats.scanout_frames = self.scanout_stats.scanout_frames.saturating_sub(1);
@@ -410,8 +360,6 @@ impl StageBSceneHost {
         }
     }
 
-    /// Evicts the specified [`ClientBufferId`]s from [`DmabufImportCache`], [`ShmTextureCache`],
-    /// and [`SceneCompositor`]'s bind-group cache, dropping any crossfade referencing them.
     pub fn evict_client_buffers(&mut self, ids: &[ClientBufferId]) {
         if ids.is_empty() {
             return;
@@ -453,14 +401,6 @@ impl StageBSceneHost {
             .retain_ssd_windows(|id| live_ids.contains(&id));
     }
 
-    /// Resets every GPU cache, pipeline, pooled render target, SSD renderer, decoration host, and
-    /// capture readback ring cleanly on `GPU_LOST`, triggers [`MemfdPanelHost::handle_gpu_reset`],
-    /// and rebuilds [`SceneCompositor`] and [`DecorationRenderHost`] on the recreated
-    /// [`VulkanHostContext`].
-    ///
-    /// # Errors
-    /// Returns [`GpuError`] if recreating `panel_host`, `SceneCompositor`, or
-    /// `DecorationRenderHost` fails.
     pub fn reset_for_gpu_lost(&mut self, panel_host: &mut MemfdPanelHost) -> Result<(), GpuError> {
         self.dmabuf_cache.clear();
         self.shm_cache.clear();

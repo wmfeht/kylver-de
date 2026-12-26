@@ -1,60 +1,33 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust declarative window decoration intermediate representation (IR), rule cascade
-//! evaluator, sanitization caps, and built-in fallback specification.
-//!
-//! Shared across `kylver-luau` (`.luau` spec lowering), `kylver-ssd` (token resolution, spring
-//! animation, and Rune instance compilation), and `kylver-compositor`. Stays 100% pure Layer 0
-//! with zero Smithay, Vulkan, Rune, or `mlua` dependencies.
-
 use kylver_tokens::Rgba;
 
 use crate::{DecorationStyle, TabPosition, TabStripSpec, WindowId};
 
-/// Maximum number of stacked border rings allowed per window decoration.
 pub const MAX_DECORATION_BORDERS: usize = 4;
-/// Maximum number of stacked drop-shadow layers allowed per window decoration.
 pub const MAX_DECORATION_SHADOWS: usize = 4;
-/// Maximum number of stacked outer/inner glow layers allowed per window decoration.
 pub const MAX_DECORATION_GLOWS: usize = 4;
-/// Maximum number of color stops allowed per border gradient.
 pub const MAX_DECORATION_GRADIENT_STOPS: usize = 8;
-/// Maximum number of declarative `rules` entries compiled from a single decoration pack.
 pub const MAX_DECORATION_RULES: usize = 64;
-/// Maximum border width in logical pixels.
 pub const MAX_BORDER_WIDTH_PX: f32 = 32.0;
-/// Maximum Gaussian blur radius in logical pixels for shadows and glow.
 pub const MAX_BLUR_PX: f32 = 64.0;
-/// Maximum positive spread in logical pixels.
 pub const MAX_SPREAD_PX: f32 = 32.0;
-/// Minimum negative spread in logical pixels.
 pub const MIN_SPREAD_PX: f32 = -24.0;
-/// Maximum shadow/glow X/Y offset magnitude in logical pixels.
 pub const MAX_OFFSET_PX: f32 = 64.0;
-/// Maximum corner radius in logical pixels.
 pub const MAX_RADIUS_PX: f32 = 64.0;
-/// Maximum outward decoration bleed beyond a window's logical bounds.
 pub const MAX_BLEED_PX: f32 = 96.0;
 
-/// Color specification referencing either a live semantic theme token or a literal RGBA color.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColorRef {
-    /// Semantic token lookup (e.g. `"border.accent"`, `"surface.accent"`, `"text.warning"`),
-    /// optionally overriding alpha and applying an OKLab lightness shift (`-0.5..=0.5`).
     Token {
-        /// Canonical semantic token name.
         name: String,
-        /// Optional explicit alpha override in `[0.0, 1.0]`.
         alpha: Option<f32>,
-        /// Optional OKLab lightness delta in `[-0.5, 0.5]`.
         lighten: f32,
     },
-    /// Concrete sRGB RGBA color literal.
     Rgba(Rgba),
 }
 
 impl ColorRef {
-    /// Creates a plain semantic token color reference.
     #[must_use]
     pub fn token(name: impl Into<String>) -> Self {
         Self::Token {
@@ -64,7 +37,6 @@ impl ColorRef {
         }
     }
 
-    /// Creates a semantic token color reference with an explicit alpha multiplier/override.
     #[must_use]
     pub fn token_alpha(name: impl Into<String>, alpha: f32) -> Self {
         Self::Token {
@@ -74,13 +46,11 @@ impl ColorRef {
         }
     }
 
-    /// Creates a literal sRGB color reference.
     #[must_use]
     pub const fn rgba(color: Rgba) -> Self {
         Self::Rgba(color)
     }
 
-    /// Returns a sanitized copy with finite clamped modifiers.
     #[must_use]
     pub fn sanitized(self) -> Self {
         match self {
@@ -103,26 +73,16 @@ impl ColorRef {
     }
 }
 
-/// How corner radius values are sourced before applying theme roundness.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RadiusKind {
-    /// Explicit per-corner radii `[top_left, top_right, bottom_right, bottom_left]` in logical px.
     Fixed([f32; 4]),
-    /// Derived from `SemanticTokens::base_radius * scale`.
-    TokenScaled {
-        /// Multiplier applied to `tokens.base_radius`.
-        scale: f32,
-    },
+    TokenScaled { scale: f32 },
 }
 
-/// Declarative corner radius specification for both client corner rounding and decoration frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CornerRadiusSpec {
-    /// Base radius source (fixed corners or token-scaled).
     pub kind: RadiusKind,
-    /// When `true`, uses Rune's continuous/squircle corner curve.
     pub continuous: bool,
-    /// When `true`, scales the base radius by `SemanticTokens::roundness` (`0–200%`).
     pub scale_with_roundness: bool,
 }
 
@@ -137,7 +97,6 @@ impl Default for CornerRadiusSpec {
 }
 
 impl CornerRadiusSpec {
-    /// Square zero-radius corners.
     #[must_use]
     pub const fn zero() -> Self {
         Self {
@@ -147,7 +106,6 @@ impl CornerRadiusSpec {
         }
     }
 
-    /// Uniform fixed radius in logical pixels (scaled by theme roundness by default).
     #[must_use]
     pub const fn uniform(radius: f32) -> Self {
         Self {
@@ -157,7 +115,6 @@ impl CornerRadiusSpec {
         }
     }
 
-    /// Returns a sanitized copy with finite clamped radii.
     #[must_use]
     pub fn sanitized(self) -> Self {
         let kind = match self.kind {
@@ -179,32 +136,21 @@ impl CornerRadiusSpec {
     }
 }
 
-/// Alignment of a border ring relative to the window's logical client rectangle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum BorderPlacement {
-    /// Drawn completely outside the client rectangle (default; never obscures client edges).
     #[default]
     Outside,
-    /// Centered straddling the client rectangle edge (half outside, half inside).
     Center,
-    /// Drawn strictly inside the client rectangle edge.
     Inside,
 }
 
-/// Uniform or per-side border stroke widths in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BorderWidths {
-    /// Identical stroke width on all four edges.
     Uniform(f32),
-    /// Independent `[top, right, bottom, left]` widths in logical pixels.
     Sides {
-        /// Top edge border width.
         top: f32,
-        /// Right edge border width.
         right: f32,
-        /// Bottom edge border width.
         bottom: f32,
-        /// Left edge border width.
         left: f32,
     },
 }
@@ -216,7 +162,6 @@ impl Default for BorderWidths {
 }
 
 impl BorderWidths {
-    /// Returns `[top, right, bottom, left]` edge widths.
     #[must_use]
     pub const fn as_trbl(self) -> [f32; 4] {
         match self {
@@ -230,14 +175,12 @@ impl BorderWidths {
         }
     }
 
-    /// Returns the widest edge width.
     #[must_use]
     pub fn max_width(self) -> f32 {
         let [t, r, b, l] = self.as_trbl();
         t.max(r).max(b).max(l).max(0.0)
     }
 
-    /// Returns `true` if all four sides share the same width.
     #[must_use]
     pub fn is_uniform(self) -> bool {
         match self {
@@ -255,7 +198,6 @@ impl BorderWidths {
         }
     }
 
-    /// Returns a sanitized copy with widths clamped to `[0.0, MAX_BORDER_WIDTH_PX]`.
     #[must_use]
     pub fn sanitized(self) -> Self {
         match self {
@@ -275,40 +217,28 @@ impl BorderWidths {
     }
 }
 
-/// Geometry mode for a border ring gradient.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum GradientKind {
-    /// Directional linear gradient along `angle_deg` (`0°` = top-to-bottom / `180°` = vertical).
     #[default]
     Linear,
-    /// Conic sweep around the window center starting at `angle_deg`.
     Conic,
 }
 
-/// Single color stop inside a [`BorderGradientSpec`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct GradientStopSpec {
-    /// Normalized stop position in `[0.0, 1.0]`.
     pub pos: f32,
-    /// Stop color reference.
     pub color: ColorRef,
 }
 
-/// Multi-stop linear or conic gradient specification for a border ring.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BorderGradientSpec {
-    /// Linear or conic gradient mode.
     pub kind: GradientKind,
-    /// Base gradient angle in degrees (`0°` = right, `90°` = down, `45°` = diagonal).
     pub angle_deg: f32,
-    /// Optional continuous rotation speed in degrees per second (`0.0` = static).
     pub speed_deg_per_sec: f32,
-    /// Ordered gradient color stops (clamped to `2..=MAX_DECORATION_GRADIENT_STOPS`).
     pub stops: Vec<GradientStopSpec>,
 }
 
 impl BorderGradientSpec {
-    /// Returns a sanitized copy with finite angles, bounded stop count, and sorted positions.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         self.angle_deg = if self.angle_deg.is_finite() {
@@ -331,17 +261,13 @@ impl BorderGradientSpec {
     }
 }
 
-/// Fill paint for a border ring.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BorderPaint {
-    /// Single solid color.
     Solid(ColorRef),
-    /// Multi-stop linear or conic gradient.
     Gradient(BorderGradientSpec),
 }
 
 impl BorderPaint {
-    /// Returns a sanitized copy of this paint.
     #[must_use]
     pub fn sanitized(self) -> Self {
         match self {
@@ -363,21 +289,15 @@ impl BorderPaint {
     }
 }
 
-/// Optional dashed stroke configuration for a border ring.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BorderDashSpec {
-    /// Dash length along the perimeter in logical pixels.
     pub dash: f32,
-    /// Gap length along the perimeter in logical pixels.
     pub gap: f32,
-    /// Initial phase offset along the perimeter in logical pixels.
     pub phase: f32,
-    /// Optional marching animation speed in logical pixels per second (`0.0` = static).
     pub speed: f32,
 }
 
 impl BorderDashSpec {
-    /// Returns a sanitized copy with positive dash/gap lengths and bounded speed.
     #[must_use]
     pub fn sanitized(self) -> Self {
         Self {
@@ -393,22 +313,14 @@ impl BorderDashSpec {
     }
 }
 
-/// Declarative specification of a single border ring around a window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BorderLayerSpec {
-    /// Whether this border ring is rendered.
     pub enabled: bool,
-    /// Uniform or per-side border widths.
     pub widths: BorderWidths,
-    /// Alignment relative to the client rectangle (`outside`, `center`, `inside`).
     pub placement: BorderPlacement,
-    /// Radial inset offset in logical pixels (positive moves inward, negative outward).
     pub inset: f32,
-    /// Solid or gradient border paint.
     pub paint: BorderPaint,
-    /// Optional dash pattern (`None` = continuous solid/gradient ring).
     pub dash: Option<BorderDashSpec>,
-    /// Ring opacity multiplier in `[0.0, 1.0]`.
     pub opacity: f32,
 }
 
@@ -431,7 +343,6 @@ impl BorderLayerSpec {
         }
     }
 
-    /// Returns a sanitized copy with clamped dimensions and opacity.
     #[must_use]
     pub fn sanitized(self) -> Self {
         Self {
@@ -446,24 +357,15 @@ impl BorderLayerSpec {
     }
 }
 
-/// Declarative specification of an analytic Gaussian drop shadow behind a window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShadowLayerSpec {
-    /// Whether this shadow layer is rendered.
     pub enabled: bool,
-    /// Horizontal offset in logical pixels.
     pub x: f32,
-    /// Vertical offset in logical pixels.
     pub y: f32,
-    /// Gaussian blur radius in logical pixels (`0..=64`).
     pub blur: f32,
-    /// Spread expansion/contraction in logical pixels (`-24..=32`).
     pub spread: f32,
-    /// Shadow color reference.
     pub color: ColorRef,
-    /// Shadow opacity multiplier in `[0.0, 1.0]`.
     pub opacity: f32,
-    /// When `true` (default), clears the window interior so translucent terminals stay clean.
     pub punch_out: bool,
 }
 
@@ -490,7 +392,6 @@ fn sanitize_layer_geometry(x: &mut f32, y: &mut f32, blur: &mut f32, spread: &mu
 }
 
 impl ShadowLayerSpec {
-    /// Returns a sanitized copy with finite clamped values.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         sanitize_layer_geometry(&mut self.x, &mut self.y, &mut self.blur, &mut self.spread);
@@ -502,29 +403,21 @@ impl ShadowLayerSpec {
     }
 }
 
-/// Whether a glow layer renders outside the window (halo) or inside the border edge (rim light).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum GlowPlacement {
-    /// Luminous outer halo rendered in the underlay pass (`KIND_SHADOW` with interior punch-out).
     #[default]
     Outer,
-    /// Luminous inner rim/bevel rendered in the overlay pass (`KIND_INSET`).
     Inner,
 }
 
-/// Optional sinusoidal breathing animation for a glow layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlowPulseSpec {
-    /// Full oscillation period in seconds (`0.2..=60.0`).
     pub period_secs: f32,
-    /// Minimum opacity multiplier during the pulse cycle (`0.0..=1.0`).
     pub min_opacity: f32,
-    /// Maximum opacity multiplier during the pulse cycle (`0.0..=1.0`).
     pub max_opacity: f32,
 }
 
 impl GlowPulseSpec {
-    /// Returns a sanitized copy with bounded period and ordered opacity range.
     #[must_use]
     pub fn sanitized(self) -> Self {
         let min_op = clamp_finite(self.min_opacity, 0.0, 1.0, 0.15);
@@ -537,26 +430,16 @@ impl GlowPulseSpec {
     }
 }
 
-/// Declarative specification of a luminous outer halo or inner rim glow.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlowLayerSpec {
-    /// Whether this glow layer is rendered.
     pub enabled: bool,
-    /// Outer halo vs. inner rim placement.
     pub placement: GlowPlacement,
-    /// Horizontal offset in logical pixels.
     pub x: f32,
-    /// Vertical offset in logical pixels.
     pub y: f32,
-    /// Gaussian blur radius in logical pixels (`0..=64`).
     pub blur: f32,
-    /// Spread expansion/contraction in logical pixels (`-24..=32`).
     pub spread: f32,
-    /// Glow color reference.
     pub color: ColorRef,
-    /// Base glow opacity in `[0.0, 1.0]`.
     pub opacity: f32,
-    /// Optional breathing pulse animation.
     pub pulse: Option<GlowPulseSpec>,
 }
 
@@ -577,7 +460,6 @@ impl Default for GlowLayerSpec {
 }
 
 impl GlowLayerSpec {
-    /// Returns a sanitized copy with finite clamped values.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         sanitize_layer_geometry(&mut self.x, &mut self.y, &mut self.blur, &mut self.spread);
@@ -590,15 +472,10 @@ impl GlowLayerSpec {
     }
 }
 
-/// Spring transition configuration for smooth focus/grab/float decoration changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecorationTransitionSpec {
-    /// Enables spring interpolation between resolved decoration states (also gated by
-    /// `tokens.motion.animations_enabled`).
     pub enabled: bool,
-    /// Optional override for spring stiffness (defaults to `tokens.motion.spring_stiffness`).
     pub stiffness: Option<f32>,
-    /// Optional override for spring damping (defaults to `tokens.motion.spring_damping`).
     pub damping: Option<f32>,
 }
 
@@ -613,7 +490,6 @@ impl Default for DecorationTransitionSpec {
 }
 
 impl DecorationTransitionSpec {
-    /// Returns a sanitized copy with safe positive spring constants.
     #[must_use]
     pub fn sanitized(self) -> Self {
         Self {
@@ -624,23 +500,13 @@ impl DecorationTransitionSpec {
     }
 }
 
-/// Complete declarative decoration specification for a single window state.
-///
-/// Designed for v1 borders, shadows, and glow with room to add optional v2 titlebar/tab-strip
-/// chrome without breaking existing `.luau` packs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecorationSpec {
-    /// Master enable switch for this window (e.g. `false` for fullscreen windows).
     pub enabled: bool,
-    /// Corner radius configuration shared by client corner rounding and decoration frames.
     pub radius: CornerRadiusSpec,
-    /// Stacked border rings (outer-to-inner, capped at [`MAX_DECORATION_BORDERS`]).
     pub borders: Vec<BorderLayerSpec>,
-    /// Stacked drop-shadow layers (capped at [`MAX_DECORATION_SHADOWS`]).
     pub shadows: Vec<ShadowLayerSpec>,
-    /// Stacked outer/inner glow layers (capped at [`MAX_DECORATION_GLOWS`]).
     pub glows: Vec<GlowLayerSpec>,
-    /// Spring transition physics between state changes.
     pub transition: DecorationTransitionSpec,
 }
 
@@ -658,7 +524,6 @@ impl Default for DecorationSpec {
 }
 
 impl DecorationSpec {
-    /// Disabled empty decoration spec (no border, shadow, glow, or corner rounding).
     #[must_use]
     pub const fn disabled() -> Self {
         Self {
@@ -675,7 +540,6 @@ impl DecorationSpec {
         }
     }
 
-    /// Applies a sparse [`DecorationPatch`] in place.
     pub fn apply_patch(&mut self, patch: &DecorationPatch) {
         if let Some(enabled) = patch.enabled {
             self.enabled = enabled;
@@ -697,7 +561,6 @@ impl DecorationSpec {
         }
     }
 
-    /// Enforces hard structural caps and clamps every numeric field into finite safe bounds.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         self.radius = self.radius.sanitized();
@@ -724,25 +587,17 @@ impl DecorationSpec {
     }
 }
 
-/// Sparse partial decoration override produced by matching rules or dynamic `resolve(ctx)`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DecorationPatch {
-    /// Optional master enable override.
     pub enabled: Option<bool>,
-    /// Optional corner radius override.
     pub radius: Option<CornerRadiusSpec>,
-    /// Optional full replacement for the border layer list.
     pub borders: Option<Vec<BorderLayerSpec>>,
-    /// Optional full replacement for the drop-shadow layer list.
     pub shadows: Option<Vec<ShadowLayerSpec>>,
-    /// Optional full replacement for the glow layer list.
     pub glows: Option<Vec<GlowLayerSpec>>,
-    /// Optional spring transition override.
     pub transition: Option<DecorationTransitionSpec>,
 }
 
 impl DecorationPatch {
-    /// Returns a sanitized copy enforcing structural caps and finite clamping.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         self.radius = self.radius.map(CornerRadiusSpec::sanitized);
@@ -773,7 +628,6 @@ impl DecorationPatch {
     }
 }
 
-/// Case-insensitive exact or `*`-wildcard string matcher used in [`RulePredicate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StringMatcher {
     pattern: String,
@@ -781,7 +635,6 @@ pub struct StringMatcher {
 }
 
 impl StringMatcher {
-    /// Constructs a matcher from a pattern string (`*` matches any substring).
     #[must_use]
     pub fn new(pattern: impl Into<String>) -> Self {
         let pattern = pattern.into();
@@ -792,13 +645,11 @@ impl StringMatcher {
         }
     }
 
-    /// Returns the raw pattern text.
     #[must_use]
     pub fn pattern(&self) -> &str {
         &self.pattern
     }
 
-    /// Returns `true` if `candidate` matches this pattern (ASCII case-insensitive).
     #[must_use]
     pub fn matches(&self, candidate: &str) -> bool {
         if !self.has_wildcard {
@@ -808,46 +659,26 @@ impl StringMatcher {
     }
 }
 
-/// Declarative `when` predicate evaluated against a [`WindowDecorationContext`].
-///
-/// Every `Some(...)` condition must match (logical AND); list fields match if any entry in the
-/// list matches (logical OR).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RulePredicate {
-    /// Matches window focus state.
     pub focused: Option<bool>,
-    /// Matches whether the window is actively being pointer-grabbed (moved/resized).
     pub grabbed: Option<bool>,
-    /// Matches whether the window is the active tiled drag-and-drop swap target.
     pub drop_target: Option<bool>,
-    /// Matches floating window state.
     pub floating: Option<bool>,
-    /// Matches tiled window state (`!floating && !fullscreen`).
     pub tiled: Option<bool>,
-    /// Matches fullscreen window state.
     pub fullscreen: Option<bool>,
-    /// Matches urgency/attention state.
     pub urgent: Option<bool>,
-    /// Matches whether this is the sole visible window on its workspace (`window_count == 1`).
     pub solo: Option<bool>,
-    /// Matches whether this window is backed by XWayland.
     pub xwayland: Option<bool>,
-    /// Matches active theme light/dark polarity.
     pub is_light: Option<bool>,
-    /// Matches any of the listed layout-emitted [`DecorationStyle`] hints.
     pub decoration_styles: Option<Vec<DecorationStyle>>,
-    /// Matches any of the listed active workspace layout plugin IDs.
     pub layout_ids: Option<Vec<StringMatcher>>,
-    /// Matches any of the listed Wayland `app_id` / X11 `class` patterns.
     pub app_ids: Option<Vec<StringMatcher>>,
-    /// Matches any of the listed window title patterns.
     pub titles: Option<Vec<StringMatcher>>,
-    /// Matches any of the listed 1-based workspace IDs.
     pub workspaces: Option<Vec<u32>>,
 }
 
 impl RulePredicate {
-    /// Evaluates whether this predicate matches `ctx`.
     #[must_use]
     pub fn matches(&self, ctx: &WindowDecorationContext<'_>) -> bool {
         self.matches_interaction(ctx)
@@ -900,21 +731,15 @@ impl RulePredicate {
     }
 }
 
-/// Ordered conditional rule inside a [`CompiledDecorationSet`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecorationRule {
-    /// Predicate deciding whether `patch` applies to a window.
     pub when: RulePredicate,
-    /// Sparse override merged onto the running [`DecorationSpec`] when `when` matches.
     pub patch: DecorationPatch,
 }
 
-/// Pure-Rust compiled cascade (`base` + ordered `rules`) evaluated with zero Luau overhead.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledDecorationSet {
-    /// Default base specification before any conditional rule matches.
     pub base: DecorationSpec,
-    /// Ordered rules evaluated top-to-bottom (later matching rules override earlier ones).
     pub rules: Vec<DecorationRule>,
 }
 
@@ -925,8 +750,6 @@ impl Default for CompiledDecorationSet {
 }
 
 impl CompiledDecorationSet {
-    /// Evaluates `base` plus every matching rule in order for `ctx` and returns a sanitized
-    /// [`DecorationSpec`].
     #[must_use]
     pub fn evaluate(&self, ctx: &WindowDecorationContext<'_>) -> DecorationSpec {
         let mut spec = self.base.clone();
@@ -938,7 +761,6 @@ impl CompiledDecorationSet {
         spec.sanitized()
     }
 
-    /// Returns a sanitized copy enforcing rule count and layer caps.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         self.base = self.base.sanitized();
@@ -949,8 +771,6 @@ impl CompiledDecorationSet {
         self
     }
 
-    /// Built-in Rust fallback decoration set used when no `.luau` decoration pack is loaded or
-    /// when a plugin errors.
     #[must_use]
     pub fn builtin_default() -> Self {
         Self {
@@ -1115,49 +935,27 @@ impl DecorationRule {
     }
 }
 
-/// Snapshot of a managed window's state passed to decoration evaluators (`CompiledDecorationSet`
-/// and optional Luau `resolve(ctx)` hooks).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowDecorationContext<'a> {
-    /// Unique compositor window identifier.
     pub window_id: WindowId,
-    /// Whether this window currently holds keyboard focus.
     pub focused: bool,
-    /// Whether this window is actively grabbed (move/resize).
     pub grabbed: bool,
-    /// Whether this window is the highlighted drop target during a tiled drag.
     pub drop_target: bool,
-    /// Whether this window is floating rather than tiled.
     pub floating: bool,
-    /// Whether this window is fullscreen.
     pub fullscreen: bool,
-    /// Whether this window has an active urgency/attention hint.
     pub urgent: bool,
-    /// Whether this window is backed by XWayland.
     pub xwayland: bool,
-    /// Whether the active theme is light (`SemanticTokens::is_light`).
     pub is_light: bool,
-    /// Layout-emitted decoration style hint from [`crate::WindowPose::decorations`].
     pub decoration_style: DecorationStyle,
-    /// Active workspace's layout plugin ID (e.g. `"kylver.master"`).
     pub layout_id: &'a str,
-    /// 1-based workspace ID owning this window.
     pub workspace: u32,
-    /// Total number of visible windows on this window's workspace.
     pub window_count: usize,
-    /// Wayland `app_id` or X11 `WM_CLASS` (empty when unset).
     pub app_id: &'a str,
-    /// Window title (empty when unset).
     pub title: &'a str,
-    /// Whether compositor overview mode is currently active.
     pub in_overview: bool,
-    /// Whether this window is the currently selected card in overview mode.
     pub overview_selected: bool,
-    /// Whether the pointer is currently hovering over this window card in overview mode.
     pub overview_hovered: bool,
-    /// Current uniform visual scale applied to this window (`1.0` in normal mode).
     pub scale: f32,
-    /// Optional tab indicator strip metadata emitted by a tabbed layout container.
     pub tab_strip: Option<&'a TabStripSpec>,
 }
 
@@ -1204,8 +1002,6 @@ impl WindowDecorationContext<'_> {
             | (u64::from(self.overview_hovered) << 11)
     }
 
-    /// Computes a fast deterministic 64-bit FNV-1a fingerprint of every semantic field in this
-    /// context (used to memoize dynamic Luau `resolve(ctx)` calls across frames).
     #[must_use]
     pub fn state_fingerprint(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1269,10 +1065,7 @@ impl WindowDecorationContext<'_> {
     }
 }
 
-/// Pluggable window decoration provider implemented by both built-in Rust fallbacks and sandboxed
-/// `.luau` decoration plugins.
 pub trait DecorationProvider {
-    /// Resolves the declarative [`DecorationSpec`] for `ctx` at `theme_revision`.
     fn resolve(&mut self, ctx: &WindowDecorationContext<'_>, theme_revision: u64)
     -> DecorationSpec;
 }

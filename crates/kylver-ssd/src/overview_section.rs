@@ -1,34 +1,17 @@
 // SPDX-License-Identifier: MIT
 
-//! CPU-side Rune overview section divider header and empty-workspace inline hint compiler helpers.
-//!
-//! Renders the unfiltered multi-workspace overview divider headers (`WORKSPACE 1`,
-//! `WORKSPACE 2 · DP-2`, `STASH`) with an uppercase tracked label on the left, an optional
-//! compact badge (`ACTIVE`, monitor tag), and a `1px` trailing horizontal hairline rule — with
-//! **no collapse/uncollapse chevron**. Also compiles the subtle inline empty-workspace hint strip
-//! rendered beneath an empty active workspace section.
-//!
-//! Compilation executes on the shared [`rune::Runtime`] owned by [`crate::SsdEngine`] so all
-//! overview chrome shares a single CPU-rasterized [`rune::text::Atlas`].
-
 use kylver_kit::KylverLook;
 use rune::render::Instance;
 use rune::{El, TextStyle, el, row, text};
 
 use crate::label::panel_translucent;
 
-/// Logical height of an overview section divider header in pixels.
 pub const OVERVIEW_SECTION_HEADER_HEIGHT: u32 = 28;
-/// Logical height of the inline empty-workspace hint strip in pixels.
 pub const OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT: u32 = 56;
-/// Minimum quantized logical width of an overview section header or inline hint in pixels.
 pub const OVERVIEW_SECTION_MIN_WIDTH: u32 = 160;
-/// Maximum quantized logical width of an overview section header or inline hint in pixels.
 pub const OVERVIEW_SECTION_MAX_WIDTH: u32 = 1680;
-/// Width quantization bucket step in logical pixels for section headers and inline hints.
 pub const OVERVIEW_SECTION_WIDTH_BUCKET_PX: u32 = 16;
 
-/// Default inline hint text shown beneath an empty active workspace section in unfiltered overview.
 pub const OVERVIEW_EMPTY_WORKSPACE_HINT_TEXT: &str =
     "Empty workspace — type to search windows or launch an app";
 pub const OVERVIEW_EMPTY_PREVIEW_HINT_TEXT: &str =
@@ -63,20 +46,12 @@ impl OverviewEmptyHintKind {
     }
 }
 
-/// Declarative specification of a labeled overview section divider header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewSectionHeaderSpec {
-    /// Section label rendered in tracked uppercase on the left (e.g. `"WORKSPACE 1"`, `"STASH"`).
     pub label: String,
-    /// Optional compact badge shown next to [`Self::label`] (e.g. `Some("ACTIVE")`, `Some("DP-2")`).
     pub badge: Option<String>,
-    /// Available container logical width in pixels (clamped to
-    /// [`OVERVIEW_SECTION_MIN_WIDTH`]..=[`OVERVIEW_SECTION_MAX_WIDTH`] and quantized to 16px
-    /// buckets).
     pub width: u32,
-    /// Whether this section represents the active workspace (tints the label with `look.text_accent`).
     pub accent: bool,
-    /// Whether this section currently has zero windows (used to pair with an inline empty hint).
     pub is_empty_placeholder: bool,
 }
 
@@ -92,23 +67,14 @@ impl Default for OverviewSectionHeaderSpec {
     }
 }
 
-/// Compiled Rune GPU instance payload for an overview section divider header or inline empty hint.
 #[derive(Debug, Clone)]
 pub struct CompiledOverviewSectionHeader {
-    /// Quantized logical width in pixels.
     pub width: u32,
-    /// Effective logical height in pixels.
     pub height: u32,
-    /// Deterministic 64-bit FNV-1a content hash for skipping redundant GPU redraws.
     pub cache_key: u64,
-    /// Direct 128-byte Rune GPU instances referencing the engine's shared glyph
-    /// [`rune::text::Atlas`].
     pub instances: Vec<Instance>,
 }
 
-/// Quantizes `width` into `[OVERVIEW_SECTION_MIN_WIDTH, OVERVIEW_SECTION_MAX_WIDTH]` using
-/// [`OVERVIEW_SECTION_WIDTH_BUCKET_PX`] steps without exceeding `width` when
-/// `width >= OVERVIEW_SECTION_MIN_WIDTH`.
 #[must_use]
 pub const fn quantize_section_header_width(width: u32) -> u32 {
     let clamped = if width < OVERVIEW_SECTION_MIN_WIDTH {
@@ -123,8 +89,6 @@ pub const fn quantize_section_header_width(width: u32) -> u32 {
     OVERVIEW_SECTION_MIN_WIDTH + bucket_offset
 }
 
-/// Computes the deterministic 64-bit FNV-1a cache key for an [`OverviewSectionHeaderSpec`] at
-/// `theme_revision`, using its 16px-quantized width bucket.
 #[must_use]
 pub fn overview_section_header_cache_key(
     spec: &OverviewSectionHeaderSpec,
@@ -141,8 +105,6 @@ pub fn overview_section_header_cache_key(
     hasher.finish()
 }
 
-/// Computes the deterministic 64-bit FNV-1a cache key for the inline empty-workspace hint strip at
-/// quantized `width` and `theme_revision`.
 #[must_use]
 pub fn overview_empty_workspace_hint_cache_key(width: u32, theme_revision: u64) -> u64 {
     overview_empty_hint_cache_key(width, OverviewEmptyHintKind::Workspace, theme_revision)
@@ -162,9 +124,6 @@ pub fn overview_empty_hint_cache_key(
     hasher.finish()
 }
 
-/// Builds the Rune [`El`] tree for an overview section divider header:
-/// uppercase tracked label (`11px`, weight `600`, `+0.08em`), optional compact badge, and a `1px`
-/// horizontal hairline rule stretching to the right edge (no collapse chevron).
 pub(crate) fn build_section_header_el(
     look: &KylverLook,
     spec: &OverviewSectionHeaderSpec,
@@ -293,8 +252,6 @@ fn workspace_hint_style(look: &KylverLook) -> TextStyle {
     .lh(16.0)
 }
 
-/// Builds the Rune [`El`] tree for the compact inline empty-workspace hint strip rendered beneath
-/// an empty active workspace section header.
 pub(crate) fn build_empty_workspace_hint_el(
     look: &KylverLook,
     height: u32,

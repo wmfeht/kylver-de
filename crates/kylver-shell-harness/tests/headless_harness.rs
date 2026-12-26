@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Headless CPU-only integration tests verifying Kylver's status bar, built-in shell overlays,
-//! and all bundled Luau widgets through [`HeadlessHarness`].
-
 use std::path::PathBuf;
 use std::time::Duration;
 

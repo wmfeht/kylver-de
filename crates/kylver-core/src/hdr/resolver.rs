@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure 3-tier sparse HDR profile resolver and output calibration invariant enforcement.
-
 use kylver_tokens::hdr::{
     ClearableF32, DEFAULT_DISPLAY_MAX_FALL_NITS, DEFAULT_DISPLAY_MIN_NITS,
     DEFAULT_DISPLAY_PEAK_NITS, DEFAULT_SDR_WHITE_NITS, EffectiveOutputCalibration,
@@ -14,39 +12,21 @@ use kylver_tokens::hdr::{
 
 use super::matcher::{WindowMatchInput, find_winning_rule};
 
-/// EDID-seeded inputs for [`effective_output_calibration`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct OutputEdidCalibration {
-    /// EDID CTA-861 peak luminance in cd/m², if reported.
     pub max_luminance_nits: Option<f32>,
-    /// EDID CTA-861 sustained `MaxFALL` in cd/m², if reported.
     pub max_frame_avg_luminance_nits: Option<f32>,
-    /// EDID CTA-861 minimum panel black floor in cd/m², if reported.
     pub min_luminance_nits: Option<f32>,
 }
 
-/// Live Tier 3 in-memory session override attached to a `WindowId`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionHdrOverride {
-    /// Sparse SDR -> HDR session patch (may contain `clear_fields` tombstones).
     pub sdr: SdrToHdrPatch,
-    /// Sparse native HDR content session patch (may contain `clear_fields` tombstones).
     pub hdr: HdrContentPatch,
-    /// Monotonic in-memory mutation generation for transient dialog inheritance ordering.
     pub session_gen: u64,
-    /// Whether live A/B comparison bypass is currently held for this window.
     pub ab_compare_bypass: bool,
 }
 
-/// Computes post-invariant effective output calibration from `OutputHdrConfig`, `[defaults]`, and
-/// optional EDID CTA-861 luminance measurements.
-///
-/// Enforces:
-/// - `global_hdr_luminance_scale` in `0.25..=1.00`
-/// - `desktop_sdr_white_nits` in `80.0..=600.0` (linked to default SDR white when configured)
-/// - `effective_peak_nits = min(peak, clamp).max(100.0)`
-/// - `min_luminance_nits` in `0.0..=(effective_peak_nits - 1.0)`
-/// - `max_frame_avg_luminance_nits <= effective_peak_nits`
 #[must_use]
 pub fn effective_output_calibration(
     defaults: &HdrDefaultsConfig,
@@ -106,8 +86,6 @@ pub fn effective_output_calibration(
     }
 }
 
-/// Resolves Tier 1 Output Defaults by overlaying `output_cfg`'s `sdr_defaults`/`hdr_defaults`
-/// (ignoring any `clear_fields` tombstones) onto global `[defaults]`.
 #[must_use]
 pub fn resolve_output_defaults(
     defaults: &HdrDefaultsConfig,
@@ -128,9 +106,6 @@ pub fn resolve_output_defaults(
     (sdr, hdr)
 }
 
-/// Resolves a `(window, rendering_output)` pair through the pure 3-tier cascade (Tier 1 Output
-/// Default -> single winning Tier 2 6-tier rule -> Tier 3 live session override honoring
-/// `clear_fields` tombstones directly back to Tier 1 Output Default).
 #[must_use]
 pub fn resolve_window_hdr(
     defaults: &HdrDefaultsConfig,
@@ -184,9 +159,6 @@ pub fn resolve_window_hdr(
     }
 }
 
-/// Applies a Tier 3 sparse `session_override` on top of an already-resolved base profile (for
-/// example, an inheriting transient dialog's ancestor profile), reverting tombstoned
-/// `clear_fields` back to `tier1_sdr` / `tier1_hdr`.
 #[must_use]
 pub fn overlay_session_override(
     mut base: ResolvedWindowHdr,

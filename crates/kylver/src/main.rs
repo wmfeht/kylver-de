@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Thin binary entrypoint for the `kylver` Wayland compositor.
-
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
@@ -11,13 +9,9 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliBackend {
-    /// Auto-detect: `nested` if `WAYLAND_DISPLAY`/`DISPLAY` is set, otherwise bare-metal `drm`.
     Auto,
-    /// Bare-metal Linux TTY backend (DRM/KMS + GBM + Vulkan/wgpu + Direct Scanout + libseat + libinput).
     Drm,
-    /// Windowed nested development backend (winit + wgpu::Surface Stage B Vulkan pipeline).
     Nested,
-    /// Headless Wayland server backend (no GPU or host display required).
     Headless,
 }
 
@@ -34,9 +28,7 @@ impl From<CliBackend> for BackendKind {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliFrameScheduling {
-    /// Late-latching VBlank-aligned frame scheduling (`next_vblank - render_margin`).
     Adaptive,
-    /// Immediate frame submission without VBlank late-latch deferral.
     Immediate,
 }
 
@@ -52,58 +44,42 @@ impl From<CliFrameScheduling> for FrameSchedulingMode {
 #[derive(Debug, Parser)]
 #[command(name = "kylver", version, about = "Kylver unified Wayland compositor")]
 struct Cli {
-    /// Execution backend to launch.
     #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
     backend: CliBackend,
 
-    /// Explicit WAYLAND_DISPLAY socket name (auto-assigned if omitted).
     #[arg(long)]
     socket: Option<String>,
 
-    /// Initial logical output width in pixels.
     #[arg(long, default_value_t = 1440)]
     width: i32,
 
-    /// Initial logical output height in pixels.
     #[arg(long, default_value_t = 900)]
     height: i32,
 
-    /// Write the bound WAYLAND_DISPLAY socket name to this path once listening.
     #[arg(long)]
     ready_file: Option<PathBuf>,
 
-    /// Explicit directory containing `.luau` layout plugins.
     #[arg(long)]
     layouts_dir: Option<PathBuf>,
 
-    /// Explicit directory containing `.luau` workflow/keybind plugins.
     #[arg(long)]
     workflows_dir: Option<PathBuf>,
 
-    /// Active layout plugin ID (defaults to `kylver.master`).
     #[arg(long)]
     layout: Option<String>,
 
-    /// Explicit Unix domain socket path for `kylverctl` control IPC.
     #[arg(long)]
     control_socket: Option<PathBuf>,
 
-    /// Disable automatic spawning of the out-of-process `kylver-shell` daemon.
     #[arg(long, default_value_t = false)]
     no_shell: bool,
 
-    /// Run as a full login session entrypoint (display manager / TTY bootstrap via systemd or
-    /// standalone in-process supervision).
     #[arg(long, default_value_t = false)]
     session: bool,
 
-    /// Delegate `kylver-shell` lifecycle to `systemd --user` (`kylver-shell.service`) and
-    /// authenticate external shell connections via `SO_PEERCRED` + `/proc/<pid>/exe`.
     #[arg(long, default_value_t = false, conflicts_with = "no_shell")]
     external_shell: bool,
 
-    /// Explicit `kylver-shell` binary path used for both spawning and `SO_PEERCRED` canonical
-    /// executable verification.
     #[arg(long)]
     shell_bin: Option<PathBuf>,
 
@@ -113,33 +89,24 @@ struct Cli {
     )]
     broker_bin: Option<PathBuf>,
 
-    /// Force standalone in-process session mode even when `systemd --user` is active.
     #[arg(long, default_value_t = false)]
     no_systemd: bool,
 
-    /// Skip native Freedesktop XDG autostart execution during standalone `--session` startup.
     #[arg(long, default_value_t = false)]
     no_autostart: bool,
 
-    /// Skip optional `gnome-keyring-daemon` unlock and environment probing during `--session`
-    /// startup.
     #[arg(long, default_value_t = false)]
     no_keyring: bool,
 
-    /// Override DRM frame scheduling mode (`adaptive` or `immediate`).
     #[arg(long, value_enum)]
     frame_scheduling: Option<CliFrameScheduling>,
 
-    /// Override DRM late-latch render margin in microseconds (clamped to 500..=3000 µs).
     #[arg(long)]
     render_margin_us: Option<u32>,
 
-    /// Publish session environment variables to the host's systemd and D-Bus activation
-    /// environments in nested mode (restoring prior values on exit).
     #[arg(long, default_value_t = false)]
     publish_activation_env: bool,
 
-    /// Optional command (and arguments) to spawn inside the compositor once ready.
     #[arg(last = true)]
     spawn: Vec<String>,
 }

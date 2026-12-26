@@ -3,11 +3,6 @@
 use super::*;
 
 impl KylverState {
-    /// Enforces all compositor-side security lockdown invariants upon entering a locked phase:
-    /// cancels grabs, popups, DnD, pointer constraints, overview/swipe state, clears
-    /// `wl_data_device` & primary selection focus, resets cursor state, aborts pending
-    /// `zwlr_screencopy` frames & screenshots, stops active screen recordings, and strips
-    /// keyboard/pointer focus.
     pub(crate) fn enforce_lock_entry_lockdown(&mut self) {
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.elapsed_ms();
@@ -75,8 +70,6 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
-    /// Strips seat keyboard, pointer, cursor bitmap, clipboard, and primary selection focus while
-    /// locked.
     pub(crate) fn clear_seat_focus_for_lock(&mut self) {
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.elapsed_ms();
@@ -159,8 +152,6 @@ impl KylverState {
         keyboard.set_focus(self, desired, serial);
     }
 
-    /// Enforces exclusive keyboard focus on an active `FocusTarget::LockSurface` (or `None` while
-    /// locking, before any lock surface exists, or in `LockedCrashed`).
     pub(crate) fn sync_lock_keyboard_focus(&mut self) {
         let desired = self.desired_lock_focus();
         if self.keyboard.current_focus() != desired {
@@ -169,9 +160,6 @@ impl KylverState {
         }
     }
 
-    /// Resolves the exclusive pointer focus target while locked: returns
-    /// `Some((FocusTarget::LockSurface(surf), (out_x, out_y)))` ONLY for the active output's
-    /// committed live lock surface, and `None` otherwise (never windows, popups, or shell panels).
     #[must_use]
     pub(crate) fn lock_surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
         if self.core.session_lock_phase() != SessionLockPhase::Locked {

@@ -1,23 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! Validate the full set of normalized matches before unlinking any theme.
-
 use super::*;
 
 impl ThemeService {
-    /// Safely removes a user-created `.toml` theme file strictly inside [`Self::user_themes_dir`].
-    ///
-    /// Refuses invalid or traversal slugs, all bundled/stock themes, the currently active
-    /// persisted theme, any theme currently under transient preview, symlinks, non-`.toml` files,
-    /// and any target whose canonical path escapes [`Self::user_themes_dir`]. When multiple regular
-    /// `.toml` files in [`Self::user_themes_dir`] normalize to the same slug (e.g.
-    /// `sunset-glow.toml` and `sunset_glow.toml`), validates and removes all of them so the slug is
-    /// completely gone on `Ok(())`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] on invalid slugs or path-containment violations,
-    /// [`ServiceError::Config`] when the theme is stock, active, previewed, or missing, or
-    /// [`ServiceError::Io`] if deleting the file fails.
     pub fn remove_user_theme(&self, slug: &str) -> Result<(), ServiceError> {
         let valid = validate_theme_slug(slug)?;
         let normalized = normalize_theme_slug(valid);

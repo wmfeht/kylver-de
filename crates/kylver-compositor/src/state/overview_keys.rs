@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Overview keyboard command/filter mapping and workflow chord dispatch on [`KylverState`].
-
 use kylver_core::{
     Action, CloseOverviewMode, KeyChord, KeyModifiers, OverviewDirection, OverviewItemId,
     OverviewState, OverviewTargetAction,
@@ -389,9 +387,6 @@ impl KylverState {
         }
     }
 
-    /// Evaluates `chord` against the active `.luau` workflow plugins (or overview keyboard handler
-    /// while overview mode is active) and dispatches any emitted [`Action`]s through the pure Elm
-    /// reducer. Returns `true` if the chord was intercepted.
     pub fn trigger_key_chord(&mut self, chord: &KeyChord) -> bool {
         if self.is_session_locked() {
             return self.session_lock.policy.allow_media_keys

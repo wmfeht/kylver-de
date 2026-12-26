@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! DRM DPMS power transitions, lid-switch/logind handling, VT-return lock policy, wait timeout
-//! calculation, locked-frame readiness gate, and hardware power/sleep key classification.
-
 use std::time::{Duration, Instant};
 
 use kylver_core::{Action, DpmsMode, OutputId, PowerButtonAction};
@@ -26,19 +23,12 @@ use crate::{
     monitors::is_internal_connector,
 };
 
-/// Minimum cooldown between input-triggered full DRM connector re-probes while zero output slots
-/// are registered (e.g. a monitor dropped off during deep sleep without delivering a follow-up
-/// `udev` `Changed` event).
 pub(super) const EMPTY_OUTPUT_REPROBE_COOLDOWN: Duration = Duration::from_secs(1);
 
-/// Pure policy check returning `true` when `SessionEvent::ActivateSession` must lock the session
-/// before presenting an unlocked frame.
 pub(super) const fn should_lock_on_vt_return(lock_on_vt_return: bool, is_locked: bool) -> bool {
     lock_on_vt_return && !is_locked
 }
 
-/// Inputs governing whether `PrepareForSleep(false)` resume must preserve DPMS-off instead of
-/// powering slots back on and waking idle monitors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SleepResumeDpmsInput {
     pub(super) core_dpms_was_on: bool,
@@ -48,11 +38,6 @@ pub(super) struct SleepResumeDpmsInput {
     pub(super) lid_turned_dpms_off: bool,
 }
 
-/// Reconciles `core.is_dpms_on()`, `last_core_dpms_on`, and idle activity on `PrepareForSleep(false)`.
-///
-/// Returns `true` when output restoration must keep all slots powered off so a lid-close
-/// `LockOnly` / `LockAndSuspend` policy on a single-panel laptop is neither overwritten nor
-/// desynchronized from `core.is_dpms_on()`.
 pub(super) fn apply_sleep_resume_dpms_state(
     state: &mut crate::state::KylverState,
     last_core_dpms_on: &mut bool,
@@ -82,8 +67,6 @@ pub(super) fn apply_sleep_resume_dpms_state(
     preserve_dpms_off
 }
 
-/// Side effects required when a `PrepareForSleep(false)` resume and a `logind` lid-state
-/// transition are processed together after connector reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SleepResumeLidDecision {
     pub(super) lock_session: bool,
@@ -91,7 +74,6 @@ pub(super) struct SleepResumeLidDecision {
     pub(super) lid_turned_dpms_off: bool,
 }
 
-/// Inputs for [`apply_sleep_resume_with_lid_update`] after `reconcile_drm_outputs_for_resume`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SleepResumeLidUpdateInput {
     pub(super) core_dpms_was_on: bool,
@@ -100,17 +82,12 @@ pub(super) struct SleepResumeLidUpdateInput {
     pub(super) has_external_display: bool,
 }
 
-/// Result of applying a combined `PrepareForSleep(false)` resume and optional `logind` lid update
-/// against reconciled connector topology.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SleepResumeApplyOutcome {
     pub(super) preserve_dpms_off: bool,
     pub(super) request_suspend: bool,
 }
 
-/// Resolves the combined `PrepareForSleep(false)` resume and lid-state transition policy strictly
-/// from the reconciled `has_external_display` topology without inspecting temporary `dpms_off`
-/// slot flags produced by pre-policy connector reconciliation.
 pub(super) fn resolve_sleep_resume_lid_decision(
     transition: Option<LidStateTransition>,
     lid_close_action: kylver_core::LidCloseAction,
@@ -142,8 +119,6 @@ pub(super) fn resolve_sleep_resume_lid_decision(
     }
 }
 
-/// Applies an authoritative `logind` lid update and `PrepareForSleep(false)` DPMS policy against
-/// the reconciled connector topology.
 pub(super) fn apply_sleep_resume_with_lid_update(
     state: &mut crate::state::KylverState,
     dpms: &mut crate::dpms::DpmsController,
@@ -180,8 +155,6 @@ pub(super) fn apply_sleep_resume_with_lid_update(
     }
 }
 
-/// Runs `reprobe` and records `now` in `last_probe` iff [`should_reprobe_empty_outputs_on_input`]
-/// permits an empty-output connector re-probe for `wake_kind`.
 pub(super) fn maybe_run_empty_output_reprobe(
     session_active: bool,
     outputs_empty: bool,
@@ -204,8 +177,6 @@ pub(super) fn maybe_run_empty_output_reprobe(
     true
 }
 
-/// Executes the cooldown-gated empty-output re-probe and activity notification used when
-/// `Switch::Lid` opens while zero DRM output slots are registered.
 pub(super) fn apply_lid_opened_empty_output_recovery(
     state: &mut crate::state::KylverState,
     session_active: bool,
@@ -237,9 +208,6 @@ fn reprobe_outputs_and_record_wake(rt: &mut DrmRuntime, now: Instant) -> bool {
     false
 }
 
-/// Triggers a cooldown-gated full DRM connector re-probe when `wake_kind` arrives while the
-/// session is active and zero output slots are registered. Returns `true` if at least one active
-/// DRM output slot became available.
 pub(super) fn try_reprobe_empty_outputs_on_wake(
     rt: &mut DrmRuntime,
     wake_kind: InputWakeKind,
@@ -264,8 +232,6 @@ pub(super) fn try_reprobe_empty_outputs_on_wake(
     false
 }
 
-/// Pure policy check returning `true` when wake-eligible user input should trigger a rate-limited
-/// full DRM connector re-probe while zero output slots are registered.
 pub(super) fn should_reprobe_empty_outputs_on_input(
     session_active: bool,
     outputs_empty: bool,
@@ -280,8 +246,6 @@ pub(super) fn should_reprobe_empty_outputs_on_input(
         .is_none_or(|prev| now.saturating_duration_since(prev) >= EMPTY_OUTPUT_REPROBE_COOLDOWN)
 }
 
-/// Computes the earliest `calloop` wait timeout from `base` and any optional wakeup deadlines
-/// (shell supervisor, XWayland, Night Light, `ext-idle-notify-v1`, `logind`, and locker backoff).
 #[must_use]
 pub(super) fn compute_drm_wait_timeout(base: Duration, deadlines: &[Option<Duration>]) -> Duration {
     let mut timeout = base;
@@ -291,14 +255,6 @@ pub(super) fn compute_drm_wait_timeout(base: Duration, deadlines: &[Option<Durat
     timeout
 }
 
-/// Pure readiness gate deciding whether a locked DRM frame has been submitted across all active
-/// outputs so `logind` may release its `"delay"` pre-suspend sleep inhibitor.
-///
-/// - When `!is_lock_secure`, always returns `false`.
-/// - When `is_lock_secure` and at least one output is active, returns `true` iff every active
-///   output has submitted a locked frame.
-/// - When `is_lock_secure` and zero outputs are active (all outputs sleeping in DPMS off or
-///   unplugged), returns `true` because no unlocked framebuffer can be scanned out.
 #[must_use]
 pub(super) fn compute_locked_frame_submitted(
     is_lock_secure: bool,
@@ -318,15 +274,11 @@ pub(super) fn compute_locked_frame_submitted(
     !any_active || all_submitted
 }
 
-/// Promotes a queued locked DRM framebuffer (`locked_frame_pending`) to physically presented
-/// (`locked_frame_presented`) strictly on `DrmEvent::VBlank`, clearing the pending bit.
 pub(super) fn promote_locked_frame_on_vblank(pending: &mut bool, presented: &mut bool) {
     *presented = *pending;
     *pending = false;
 }
 
-/// Synchronizes `rt.locked_frame_submitted` against VBlank-presented per-slot flags and clears
-/// stale pending/presented bits whenever the session is unlocked or not yet lock-secure.
 pub(super) fn sync_drm_locked_frame_submitted(rt: &mut DrmRuntime) {
     if !rt.state.core.is_locked() {
         clear_session_lock_pending_flags(rt);
@@ -385,29 +337,16 @@ pub(super) fn load_power_button_action_default() -> PowerButtonAction {
         .unwrap_or_default()
 }
 
-/// Action resolved for hardware power/sleep/suspend keys (`KEY_POWER`, `KEY_SLEEP`, `KEY_SUSPEND`)
-/// on the DRM backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DrmPowerKeyAction {
-    /// Key is not a hardware power/sleep key; process normally.
     None,
-    /// Request system suspend via `logind.suspend()`.
     Suspend,
-    /// Request system power-off via `logind.power_off()`.
     PowerOff,
-    /// Lock the session immediately.
     Lock,
-    /// Open or toggle the shell power menu (ignored while locked).
     ShowPowerMenu,
-    /// Consume and ignore the hardware power key.
     Ignore,
 }
 
-/// Classifies an XKB keycode (evdev + 8) against the configured [`PowerButtonAction`].
-///
-/// `KEY_SLEEP` (evdev `142` -> XKB `150`) and `KEY_SUSPEND` (evdev `205` -> XKB `213`) always map
-/// to [`DrmPowerKeyAction::Suspend`]; `KEY_POWER` (evdev `116` -> XKB `124`) follows
-/// `power_button_action`.
 #[must_use]
 pub(super) const fn classify_drm_power_key_action(
     raw_xkb_keycode: u32,
@@ -439,14 +378,6 @@ pub(super) fn has_enabled_external_display(rt: &DrmRuntime) -> bool {
     )
 }
 
-/// Powers off matching enabled [`DrmOutputSlot`]s (`On -> Off`) by releasing hardware cursor
-/// planes, flushing pending overlay/shell/rune `frame_done` acknowledgements, clearing
-/// pending/current frames, calling `drm_surface.clear()` (CRTC `ACTIVE=0`) + best-effort
-/// connector `"DPMS"` = `3`, and marking `slot.dpms_off = true`.
-///
-/// When `internal_only` is `true`, only internal panels (`eDP-*`/`LVDS-*`/`DSI-*`) are powered
-/// off (clamshell mode) while external outputs remain active. When `target_output` is `Some(name)`,
-/// only the connector matching `name` is affected.
 pub(super) fn power_off_drm_slots(
     rt: &mut DrmRuntime,
     internal_only: bool,
@@ -571,16 +502,6 @@ struct WakeSlotFilter<'a> {
     keep_internal_clamshell_off: bool,
 }
 
-/// Wakes sleeping enabled [`DrmOutputSlot`]s (`Off -> On`), setting connector `"DPMS"` = `0`
-/// best-effort, resetting `drm_surface` state, reinitializing `hw_cursor`, restoring CTM/gamma
-/// state, and scheduling an immediate first-frame commit (`first_frame = true`, `needs_redraw =
-/// true`).
-///
-/// When `wake_kind` is `Some(kind)`, respects clamshell lid suppression via
-/// [`crate::dpms::DpmsController::connector_eligible_for_wake`] and arms first-wake keystroke
-/// swallowing if locked. When `None` (explicit `Action::SetDpms(DpmsMode::On)`), wakes matching
-/// sleeping enabled outputs (all non-clamshell outputs when `target_output` is `None`, or only
-/// `name` when `Some(name)`).
 pub(super) fn wake_drm_slots(
     rt: &mut DrmRuntime,
     wake_kind: Option<InputWakeKind>,
@@ -727,9 +648,6 @@ fn finalize_woken_slots(
     sync_drm_gamma_and_night_light(rt);
 }
 
-/// Synchronizes hardware DRM output DPMS state by flushing `state.take_pending_dpms_apply()`
-/// (including optional per-output targeting from `kylver_shell_manager_v1::set_dpms` or
-/// `ControlRequest::Dpms`) as well as any direct `core.is_dpms_on()` changes.
 pub(super) fn sync_drm_dpms_from_core(rt: &mut DrmRuntime) {
     let now = Instant::now();
     if let Some((powered, target_output)) = rt.state.take_pending_dpms_apply() {
@@ -759,8 +677,6 @@ fn apply_dpms_power_change(
     }
 }
 
-/// Polls [`crate::logind::LogindBridge`] and immediately reconciles any authoritative `LidClosed`
-/// updates delivered by `org.freedesktop.login1.Manager`.
 pub(super) fn poll_drm_logind(
     rt: &mut DrmRuntime,
     frame_submitted_while_locked: bool,
@@ -820,8 +736,6 @@ fn record_logind_lid_update(
     }
 }
 
-/// Applies an authoritative `org.freedesktop.login1.Manager.LidClosed` update (or loss of
-/// `logind` monitoring) to [`crate::dpms::DpmsController`] and the active DRM outputs.
 fn handle_logind_lid_update(rt: &mut DrmRuntime, update: LogindLidUpdate, now: Instant) {
     let Some(transition) = record_logind_lid_update(&mut rt.dpms, update) else {
         return;
@@ -837,10 +751,6 @@ fn handle_logind_lid_update(rt: &mut DrmRuntime, update: LogindLidUpdate, now: I
     apply_lid_state_transition(rt, transition, now);
 }
 
-/// Applies a fallback `libinput` `Switch::Lid` toggle (`On` = closed, `Off` = open).
-///
-/// Ignored when `systemd-logind` `LidClosed` monitoring is authoritative, or when the reported
-/// state matches the currently recorded lid state.
 pub(super) fn handle_lid_switch_toggle(rt: &mut DrmRuntime, lid_closed: bool, now: Instant) {
     let transition = rt
         .dpms
@@ -856,7 +766,6 @@ pub(super) fn handle_lid_switch_toggle(rt: &mut DrmRuntime, lid_closed: bool, no
     apply_lid_state_transition(rt, transition, now);
 }
 
-/// Executes DRM output DPMS and power-policy side effects for a reconciled [`LidStateTransition`].
 fn apply_lid_state_transition(rt: &mut DrmRuntime, transition: LidStateTransition, now: Instant) {
     match transition {
         LidStateTransition::Unchanged => {}

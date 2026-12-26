@@ -1,21 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Hybrid Window Stash suspension engine (`WaylandSuspended` + `systemd --user`
-//! `FreezeUnit`/`ThawUnit`).
-//!
-//! Stashed Wayland windows receive `xdg_toplevel::State::Suspended` (unless exempt) and, after a
-//! configurable grace period (`stash.freeze_grace_ms`, default `250 ms`), isolated native Wayland
-//! per-app scopes (`app-*.scope` / `app-*.service`) are atomically frozen via `systemd --user`'s
-//! `org.freedesktop.systemd1.Manager.{FreezeUnit,ThawUnit}` D-Bus API using race-free `pidfd`
-//! identity resolution.
-//!
-//! Design invariants:
-//! - **Zero `unsafe` code.**
-//! - **Zero raw `SIGSTOP` fallback** (non-scoped apps, XWayland windows, terminals, multi-window
-//!   scopes, D-Bus service owners, and clipboard owners stay cleanly unfrozen).
-//! - **Guaranteed thaw on exit/unwind:** [`StashSuspendManager`] implements [`Drop`] to
-//!   synchronously thaw every tracked frozen unit even on panic or compositor exit.
-
 mod config;
 mod freezer;
 mod process;
@@ -40,42 +24,22 @@ pub use process::{
     proc_stat_is_running_state, process_has_active_pty_or_child_workload,
 };
 
-/// Re-poll backoff (ms) when `FreezeUnit` is deferred due to an unsignaled `linux-drm-syncobj-v1`
-/// explicit-sync acquire point or transient active child workload, preventing a 100% CPU spin loop.
 pub const FREEZE_DEFER_POLL_MS: u64 = 50;
 
-/// Number of consecutive `WouldBlock` (`EAGAIN`) Wayland per-client flush ticks before proactively
-/// thawing frozen clients so they can drain their outbound socket buffers.
 pub const BACKPRESSURE_THAW_THRESHOLD: u32 = 3;
 
-/// Compositor snapshot of all safety signals for a single stashed window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StashWindowContext {
-    /// Target managed window ID.
     pub id: WindowId,
-    /// Window `app_id` (used for `never_suspend`, `never_freeze`, and fallback media name checks).
     pub app_id: String,
-    /// `true` for native Wayland `xdg_toplevel` clients, `false` for XWayland (`ManagedWindow::X11`).
     pub is_wayland: bool,
-    /// Native Wayland peer PID (`client.get_credentials().pid`), or `None` for XWayland.
     pub client_pid: Option<u32>,
-    /// Resolved `systemd --user` unit name (from `pidfd`), if available.
     pub systemd_unit: Option<String>,
-    /// Total count of live managed windows (stashed or non-stashed) belonging to `systemd_unit`.
     pub live_windows_in_unit: usize,
-    /// `true` when this window's surface or another surface owned by the same Wayland client holds
-    /// an active `zwp_idle_inhibitor_v1`.
     pub has_idle_inhibitor: bool,
-    /// `true` when an active `ext-image-copy-capture-v1` toplevel session or screen recording
-    /// targets this window.
     pub is_being_captured: bool,
-    /// `true` when this window's client currently owns the Wayland clipboard (`wl_data_source`) or
-    /// primary selection (`zwp_primary_selection_source_v1`).
     pub owns_selection: bool,
-    /// `true` when this window's last committed buffer (or any child subsurface) carries an
-    /// unsignaled `linux-drm-syncobj-v1` explicit-sync acquire timeline point.
     pub has_unsignaled_explicit_sync: bool,
-    /// `true` when the client process has an active foreground PTY or actively running child task.
     pub has_active_child_workload: bool,
 }
 
@@ -104,14 +68,10 @@ pub struct UnitThawResult {
     pub outcome: ThawOutcome,
 }
 
-/// Decision emitted by [`StashSuspendManager::evaluate_window`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StashEvalDecision {
-    /// Resulting effective [`StashSuspendState`] for the window.
     pub state: StashSuspendState,
-    /// Whether `xdg_toplevel::State::Suspended` should be advertised on this window.
     pub set_wayland_suspended: bool,
-    /// `true` if `state` changed relative to the previously tracked state.
     pub changed: bool,
     pub thaw_error: Option<String>,
 }
@@ -140,9 +100,6 @@ impl StashWindowContext {
     }
 }
 
-/// Coordinates keep-active exemptions, 250 ms grace timers, `systemd --user` `FreezeUnit`/`ThawUnit`
-/// lifecycle, shell-disconnect fail-safe, per-client backpressure thaws, and guaranteed [`Drop`]
-/// thawing.
 pub struct StashSuspendManager {
     config: StashConfig,
     freezer: Box<dyn UnitFreezer>,
@@ -192,7 +149,6 @@ impl Drop for StashSuspendManager {
 }
 
 impl StashSuspendManager {
-    /// Creates a new [`StashSuspendManager`] with an explicit [`StashConfig`] and [`UnitFreezer`].
     #[must_use]
     pub fn new(config: StashConfig, freezer: Box<dyn UnitFreezer>) -> Self {
         Self {
@@ -209,30 +165,25 @@ impl StashSuspendManager {
         }
     }
 
-    /// Creates a production [`StashSuspendManager`] backed by [`SystemdUnitFreezer`].
     #[must_use]
     pub fn with_systemd(config: StashConfig) -> Self {
         Self::new(config, Box::new(SystemdUnitFreezer::new()))
     }
 
-    /// Creates an offline [`StashSuspendManager`] backed by [`NoopUnitFreezer`] (used in tests).
     #[must_use]
     pub fn offline(config: StashConfig) -> Self {
         Self::new(config, Box::new(NoopUnitFreezer))
     }
 
-    /// Returns a shared reference to the active [`StashConfig`].
     #[must_use]
     pub const fn config(&self) -> &StashConfig {
         &self.config
     }
 
-    /// Replaces the active [`StashConfig`].
     pub fn set_config(&mut self, config: StashConfig) {
         self.config = config;
     }
 
-    /// Replaces the [`UnitFreezer`] backend (useful for injecting mock freezers in tests).
     pub fn set_freezer(&mut self, freezer: Box<dyn UnitFreezer>) {
         // Thaw any previously frozen units on the old backend before swapping, retaining failures.
         let units: Vec<String> = self.frozen_units.iter().cloned().collect();
@@ -244,27 +195,21 @@ impl StashSuspendManager {
         self.rebuild_activity_unit_sets();
     }
 
-    /// Returns `true` if a fresh `sync_activity_snapshot` has been received from a live
-    /// `kylver-shell` connection.
     #[must_use]
     pub const fn is_activity_snapshot_fresh(&self) -> bool {
         self.activity_snapshot_fresh
     }
 
-    /// Returns the most recently received [`ActivitySnapshot`].
     #[must_use]
     pub const fn activity_snapshot(&self) -> &ActivitySnapshot {
         &self.activity_snapshot
     }
 
-    /// Returns the set of currently frozen systemd user unit names.
     #[must_use]
     pub const fn frozen_units(&self) -> &HashSet<String> {
         &self.frozen_units
     }
 
-    /// Returns `true` when at least one tracked stashed window has a pending grace-period freeze
-    /// deadline.
     #[must_use]
     pub fn has_pending_freeze_deadlines(&self) -> bool {
         self.tracked.values().any(|entry| {
@@ -272,15 +217,11 @@ impl StashSuspendManager {
         })
     }
 
-    /// Returns `true` when at least one tracked stashed window's freeze deadline has elapsed at
-    /// `now` (enabling zero-cost O(1) early returns in the compositor main loop).
     #[must_use]
     pub fn has_due_freeze(&self, now: Instant) -> bool {
         self.tracked.values().any(|entry| entry.freeze_due(now))
     }
 
-    /// Returns the [`WindowId`]s of tracked stashed windows whose freeze deadline has elapsed at
-    /// `now`.
     #[must_use]
     pub fn due_freeze_window_ids(&self, now: Instant) -> Vec<WindowId> {
         self.tracked
@@ -289,7 +230,6 @@ impl StashSuspendManager {
             .collect()
     }
 
-    /// Returns all currently `ProcessFrozen` [`WindowId`]s.
     #[must_use]
     pub fn frozen_window_ids(&self) -> Vec<WindowId> {
         self.tracked
@@ -300,7 +240,6 @@ impl StashSuspendManager {
             .collect()
     }
 
-    /// Returns `true` when `id` is currently in [`StashSuspendState::ProcessFrozen`].
     #[must_use]
     pub fn is_window_frozen(&self, id: WindowId) -> bool {
         self.tracked
@@ -308,7 +247,6 @@ impl StashSuspendManager {
             .is_some_and(|entry| entry.state == StashSuspendState::ProcessFrozen)
     }
 
-    /// Returns the currently tracked [`StashSuspendState`] for `id`, if stashed.
     #[must_use]
     pub fn window_state(&self, id: WindowId) -> Option<StashSuspendState> {
         self.tracked.get(&id).map(|entry| entry.state)
@@ -321,8 +259,6 @@ impl StashSuspendManager {
             .and_then(|entry| entry.unit_name.as_deref())
     }
 
-    /// Resolves and caches the systemd unit for a native Wayland client identified by its captured
-    /// `pidfd` and `pid`.
     #[must_use]
     pub fn resolve_unit_for_pidfd_cached(
         &mut self,
@@ -341,23 +277,16 @@ impl StashSuspendManager {
         resolved
     }
 
-    /// Resolves the systemd unit for a native Wayland client `pid` via safe `pidfd_open` +
-    /// [`UnitFreezer::resolve_unit_for_pidfd`], using the cached lookup when available.
     #[must_use]
     pub fn resolve_unit_for_pid(&mut self, pid: u32) -> Option<String> {
         let pidfd = open_pidfd(pid)?;
         self.resolve_unit_for_pidfd_cached(pidfd.as_fd(), pid)
     }
 
-    /// Invalidates any cached systemd unit lookup for `pid` (called when the last window for that
-    /// PID is destroyed).
     pub fn invalidate_pid_cache(&mut self, pid: u32) {
         self.cached_units_by_pid.remove(&pid);
     }
 
-    /// Updates the live [`ActivitySnapshot`] pushed from `kylver-shell`, resolves isolated app
-    /// scopes for all reported PIDs (catching multi-process helper subprocesses inside the same
-    /// `app-*.scope`), and marks the snapshot fresh.
     pub fn on_activity_snapshot(&mut self, mut snapshot: ActivitySnapshot) {
         snapshot.normalize();
         self.activity_snapshot = snapshot;
@@ -387,9 +316,6 @@ impl StashSuspendManager {
         );
     }
 
-    /// Shell-restart fail-safe: marks the activity snapshot stale/unknown when `kylver-shell`
-    /// disconnects so all new `FreezeUnit` transitions are held at `WaylandSuspended` until a
-    /// fresh `sync_activity_snapshot` arrives.
     pub fn on_shell_disconnected(&mut self) {
         self.activity_snapshot_fresh = false;
         for entry in self.tracked.values_mut() {
@@ -397,12 +323,6 @@ impl StashSuspendManager {
         }
     }
 
-    /// Evaluates keep-active exemptions and `FreezeUnit` safety guards for a stashed window at
-    /// `now`.
-    ///
-    /// Never calls `FreezeUnit` directly on initial stash (transitions after the grace timer in
-    /// [`Self::tick`]); immediately calls `ThawUnit` if an already-frozen window becomes exempt or
-    /// loses freeze eligibility.
     pub fn evaluate_window(&mut self, ctx: &StashWindowContext, now: Instant) -> StashEvalDecision {
         let previous = self.tracked.get(&ctx.id).cloned();
         let prev_state = previous.as_ref().map(|entry| entry.state);
@@ -559,14 +479,6 @@ impl StashSuspendManager {
         None
     }
 
-    /// Advances pending 250 ms grace timers at `now`, re-verifying every guard (including
-    /// explicit-sync readiness) before calling `systemd --user` `FreezeUnit`.
-    ///
-    /// When freezing is deferred due to an unsignaled explicit-sync acquire point or active child
-    /// workload, advances `freeze_eligible_at` forward by [`FREEZE_DEFER_POLL_MS`] (`50 ms`) so
-    /// [`Self::next_deadline`] never returns `Duration::ZERO` in a busy loop.
-    ///
-    /// Returns all `(WindowId, StashSuspendState)` transitions produced on this tick.
     pub fn tick(
         &mut self,
         now: Instant,
@@ -648,8 +560,6 @@ impl StashSuspendManager {
         }
     }
 
-    /// Returns the shortest remaining [`Duration`] until the next pending grace-period freeze
-    /// deadline at `now`, or `None` when no stashed window is awaiting freeze.
     #[must_use]
     pub fn next_deadline(&self, now: Instant) -> Option<Duration> {
         let mut shortest: Option<Duration> = None;
@@ -751,11 +661,6 @@ impl StashSuspendManager {
             .collect()
     }
 
-    /// Records a Wayland outbound flush `WouldBlock` (`EAGAIN`) event for `client_id`.
-    ///
-    /// Once sustained (`>= BACKPRESSURE_THAW_THRESHOLD`), proactively thaws every `ProcessFrozen`
-    /// window owned by that client (downgrading to `WaylandSuspended`) so the client drains its
-    /// Wayland socket instead of being disconnected by `wayland-server`.
     pub fn on_client_flush_backpressure(
         &mut self,
         client_id: ClientId,
@@ -780,12 +685,10 @@ impl StashSuspendManager {
         outcomes
     }
 
-    /// Clears the accumulated flush-backpressure counter for `client_id` after a clean flush.
     pub fn clear_client_backpressure(&mut self, client_id: &ClientId) {
         self.client_backpressure_counts.remove(client_id);
     }
 
-    /// Clears all accumulated flush-backpressure counters.
     pub fn clear_all_backpressure(&mut self) {
         self.client_backpressure_counts.clear();
     }
@@ -871,8 +774,6 @@ impl StashSuspendManager {
     }
 }
 
-/// Matches a window `app_id` (or its reverse-DNS leaf segment, e.g. `"org.mozilla.firefox"` ->
-/// `"firefox"`) against normalized lowercase `active_media_app_names`.
 #[must_use]
 pub fn matches_active_media_app_name(app_id: &str, active_names: &[String]) -> bool {
     if active_names.is_empty() {

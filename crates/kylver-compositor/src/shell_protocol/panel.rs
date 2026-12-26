@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Panel requests and visibility side effects.
-
 use std::time::Instant;
 
 use kylver_core::OutputId;
@@ -102,9 +100,6 @@ pub(super) fn request(
     }
 }
 
-/// Validates and clamps a panel-local blur rectangle against `geom` (`width == 0 || height == 0`
-/// clears the custom rectangle). Coordinates remain panel-local to match [`PanelBlurRect`]'s
-/// contract.
 fn clamp_panel_blur_rect(geom: PanelGeometry, raw: PanelBlurRect) -> Option<PanelBlurRect> {
     if raw.width == 0 || raw.height == 0 {
         return None;

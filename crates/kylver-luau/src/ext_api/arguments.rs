@@ -3,8 +3,6 @@
 use mlua::{Lua, LuaSerdeExt, MultiValue, SerializeOptions, Value};
 use serde::Serialize;
 
-/// Serializes a Rust value into a Luau [`Value`], mapping `Option::None` and unit/`null`
-/// to Luau `nil` rather than the truthy `Value::NULL` userdata sentinel.
 pub(crate) fn to_lua_value<T: Serialize + ?Sized>(lua: &Lua, value: &T) -> mlua::Result<Value> {
     let opts = SerializeOptions::new()
         .serialize_none_to_null(false)

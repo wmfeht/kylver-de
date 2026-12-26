@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Mirror Smithay text-input serials and acknowledge focused client commits.
 use super::{ImeState, KylverState, clear_ime_popups};
 use crate::focus::FocusTarget;
 use smithay::reexports::wayland_protocols_misc::zwp_input_method_v2::server::zwp_input_method_v2;
@@ -17,23 +16,13 @@ use smithay::{
 };
 use tracing::debug;
 
-/// Per-`zwp_text_input_v3` client instance commit-serial and enable-state tracking so Kylver can
-/// emit protocol-mandated `zwp_text_input_v3.done(serial)` replies after client `commit` requests
-/// without diverging from Smithay 0.7's internal serial counter.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct TextInputInstanceState {
-    /// Total `zwp_text_input_v3.commit` requests received on this object (mirrors Smithay's
-    /// internal `Instance::serial`, wrapping on overflow).
     serial: u32,
-    /// Staged `enable` (`Some(true)`) or `disable` (`Some(false)`) awaiting `commit`.
     pending_enable: Option<bool>,
-    /// Whether this `zwp_text_input_v3` instance is currently enabled.
     enabled: bool,
 }
 
-/// Active preedit string last committed by `zwp_input_method_v2`, preserved across client-side
-/// `zwp_text_input_v3.commit` acknowledgements so sending `done(serial)` never wipes live CJK
-/// composition text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ActivePreedit {
     text: String,
@@ -41,21 +30,6 @@ pub(super) struct ActivePreedit {
     cursor_end: i32,
 }
 
-/// Synchronizes `zwp_text_input_v3` focus and IME lock-screen isolation with the current seat
-/// keyboard focus target.
-///
-/// This function is safe to invoke directly from [`smithay::input::SeatHandler::focus_changed`]
-/// while Smithay's `KeyboardHandle` internal mutex is held: it NEVER locks `state.keyboard`.
-/// Callers outside `SeatHandler::focus_changed` that also want to tear down any active
-/// [`smithay::wayland::input_method::InputMethodKeyboardGrab`] (such as session-lock entry) should call
-/// [`super::clear_ime_for_session_lock`].
-///
-/// - When [`kylver_core::CompositorState::is_locked`] is `true`, or when focusing
-///   [`FocusTarget::LockSurface`], [`FocusTarget::X11`], or `None`, clears `zwp_text_input_v3`
-///   focus, resets cached cursor rectangles, and removes tracked IME popups.
-/// - When unlocked and focusing [`FocusTarget::Wayland`] or [`FocusTarget::ShellPanel`], ensures
-///   `seat.text_input()` targets that `wl_surface` without emitting duplicate `enter` events when
-///   Smithay's `WlSurface` keyboard target already updated it.
 pub fn sync_text_input_focus(state: &mut KylverState, focused: Option<&FocusTarget>) {
     let Some(surface) = text_input_target(state.core.is_locked(), focused) else {
         clear_focus(state);
@@ -153,9 +127,6 @@ impl ImeState {
         self.reset_active_text_input_state();
     }
 
-    /// Resets active text-input enablement and live preedit tracking (e.g. on focus change,
-    /// session lock, or IME attach/detach) while preserving each `zwp_text_input_v3` object's
-    /// lifetime commit serial counter.
     pub(super) fn reset_active_text_input_state(&mut self) {
         self.active_text_input_id = None;
         self.pending_im_preedit = None;
@@ -167,8 +138,6 @@ impl ImeState {
         }
     }
 
-    /// Removes per-instance tracking for a destroyed `zwp_text_input_v3` object and clears active
-    /// text-input/preedit state if it was the active instance.
     pub(super) fn remove_text_input_instance(&mut self, resource_id: &ObjectId) {
         self.text_input_instances.remove(resource_id);
         if self.active_text_input_id.as_ref() == Some(resource_id) {

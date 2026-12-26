@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Client-initiated resize, stale commits and compositor-controlled geometry.
-
 use super::fixture::{Desktop, Toplevel};
 use kylver_core::{Action, Rect, Size, WindowId};
 

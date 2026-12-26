@@ -3,14 +3,6 @@
 use super::*;
 
 impl DmabufPanelTarget {
-    /// Allocates an exportable Vulkan image matching [`rune::render::OFFSCREEN_FORMAT`] +
-    /// dedicated DMA-BUF memory, wraps it as a `wgpu::Texture` on `ctx`, and exports its Linux
-    /// DMA-BUF FD and plane layout.
-    ///
-    /// # Errors
-    /// Returns [`GpuError::InvalidDimensions`] if `width == 0 || height == 0`, or
-    /// [`GpuError::DmabufExport`] if the active context or Vulkan driver does not support
-    /// DMA-BUF export for [`rune::render::OFFSCREEN_FORMAT`] render targets.
     pub fn new(ctx: &VulkanHostContext, width: u32, height: u32) -> Result<Self, GpuError> {
         if width == 0 || height == 0 {
             return Err(GpuError::InvalidDimensions { width, height });
@@ -288,11 +280,6 @@ fn wrap_panel_texture(
     Ok(texture)
 }
 
-/// Creates a DMA-BUF-exportable `VkImage`, preferring `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT`
-/// with `DRM_FORMAT_MOD_LINEAR` when `VK_EXT_image_drm_format_modifier` is enabled, and falling
-/// back to `VK_IMAGE_TILING_LINEAR`.
-///
-/// Returns `(vk_image, used_drm_modifier_tiling)`.
 #[expect(
     unsafe_code,
     reason = "creating a DMA-BUF exportable VkImage requires unsafe ash::Device::create_image"
@@ -361,7 +348,6 @@ fn create_exportable_image(
     Ok((image, false))
 }
 
-/// RAII cleanup guard destroying a `VkImage` unless disarmed upon ownership transfer to `wgpu-hal`.
 struct VkImageGuard<'a> {
     device: &'a ash::Device,
     image: Option<vk::Image>,
@@ -396,8 +382,6 @@ impl Drop for VkImageGuard<'_> {
     }
 }
 
-/// RAII cleanup guard freeing a `VkDeviceMemory` unless disarmed upon ownership transfer to
-/// `wgpu-hal`.
 struct VkMemoryGuard<'a> {
     device: &'a ash::Device,
     memory: Option<vk::DeviceMemory>,

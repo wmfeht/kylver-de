@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! Destination and submission options for a Stage B frame.
-
 use super::{
     OutputRenderTargetSpec, StageBRenderOptions, StageBScanoutSubmission,
     lock_render::SpecialFrameTarget, targets::PooledRenderTarget, types::StageBSubmitHooks,
 };
 
-/// Destination view and optional backing texture for a Stage B frame.
 #[derive(Clone, Copy)]
 pub struct FrameRenderTarget<'a> {
     pub(super) view: &'a wgpu::TextureView,
@@ -16,7 +13,6 @@ pub struct FrameRenderTarget<'a> {
 }
 
 impl<'a> FrameRenderTarget<'a> {
-    /// The texture, when available, allows sampling the destination for backdrop effects.
     #[must_use]
     pub fn new(
         view: &'a wgpu::TextureView,
@@ -30,7 +26,6 @@ impl<'a> FrameRenderTarget<'a> {
         }
     }
 
-    /// Render a frame using the output's geometry and color settings.
     #[must_use]
     pub fn output(
         self,
@@ -54,7 +49,6 @@ impl<'a> From<&'a PooledRenderTarget> for FrameRenderTarget<'a> {
     }
 }
 
-/// A frame built with [`FrameRenderTarget::output`] for [`super::StageBSceneHost::render_frame`].
 pub struct FrameRenderRequest<'a> {
     pub(super) target: FrameRenderTarget<'a>,
     pub(super) spec: OutputRenderTargetSpec,
@@ -65,7 +59,6 @@ pub struct FrameRenderRequest<'a> {
 }
 
 impl<'a> FrameRenderRequest<'a> {
-    /// Replace submission hooks with command buffers bracketing the scene submission.
     #[must_use]
     pub fn with_commands(
         mut self,
@@ -76,15 +69,12 @@ impl<'a> FrameRenderRequest<'a> {
         self
     }
 
-    /// Replace submission hooks with merged scanout barriers and explicit sync.
     #[must_use]
     pub fn with_scanout(mut self, scanout: StageBScanoutSubmission<'a>) -> Self {
         self.hooks = StageBSubmitHooks::Scanout(scanout);
         self
     }
 
-    /// Attach a caller-owned linear optical BT.2020 `Rgba16Float` scene target slot so HDR
-    /// compositing can reuse it across frames without borrowing `StageBSceneHost`.
     #[must_use]
     pub(crate) fn with_hdr_scene_target(
         mut self,
@@ -94,8 +84,6 @@ impl<'a> FrameRenderRequest<'a> {
         self
     }
 
-    /// Marks this render as an offscreen capture/frozen render so HDR encode forces
-    /// `global_hdr_luminance_scale = 1.0`, identity Night Light, and zero TPDF dithering.
     #[must_use]
     pub(super) fn with_offscreen_capture(mut self, offscreen: bool) -> Self {
         self.is_offscreen_capture = offscreen;

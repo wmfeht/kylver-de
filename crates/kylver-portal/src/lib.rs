@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Out-of-process XDG Desktop Portal backend (`kylver-portal`) for `kylver-de`.
-//!
-//! This **Layer 4** standalone binary owns the single well-known portal backend bus name
-//! [`PORTAL_BUS_NAME`] (`org.freedesktop.impl.portal.desktop.kylver`) on session D-Bus and serves
-//! portal backend interfaces at [`PORTAL_OBJECT_PATH`] (`/org/freedesktop/portal/desktop`).
-//!
-//! PipeWire (`pipewire` / `libspa`) is quarantined strictly to this binary by workspace `deny.toml`
-//! rules so the `kylver` compositor, `kylver-shell`, `kylver-settings`, and `kylverctl` never link
-//! PipeWire or risk DRM VSync stalls from ScreenCast consumers.
-
 pub mod dmabuf_pool;
 pub mod global_shortcuts;
 pub mod picker_client;
@@ -54,28 +44,20 @@ pub use settings::{
     PortalSettingsError, SettingsSyncHandle,
 };
 
-/// Well-known session D-Bus name owned by the Kylver XDG Desktop Portal backend.
 pub const PORTAL_BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.kylver";
 
-/// D-Bus object path exposing all `org.freedesktop.impl.portal.*` backend interfaces.
 pub const PORTAL_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
 
-/// Desktop environment identifier matched against `XDG_CURRENT_DESKTOP` in `kylver.portal`.
 pub const PORTAL_DESKTOP_NAME: &str = "kylver";
 
-/// XDG Desktop Portal backend interface for appearance and desktop settings (v1).
 pub const PORTAL_SETTINGS_INTERFACE: &str = "org.freedesktop.impl.portal.Settings";
 
-/// XDG Desktop Portal backend interface for PipeWire screen and window casting (v5).
 pub const PORTAL_SCREENCAST_INTERFACE: &str = "org.freedesktop.impl.portal.ScreenCast";
 
-/// XDG Desktop Portal backend interface for screenshots and color picking (v2).
 pub const PORTAL_SCREENSHOT_INTERFACE: &str = "org.freedesktop.impl.portal.Screenshot";
 
-/// XDG Desktop Portal backend interface for global desktop shortcuts (v1).
 pub const PORTAL_GLOBAL_SHORTCUTS_INTERFACE: &str = "org.freedesktop.impl.portal.GlobalShortcuts";
 
-/// Complete ordered list of `org.freedesktop.impl.portal.*` interfaces advertised by `kylver.portal`.
 pub const PORTAL_INTERFACES: &[&str] = &[
     PORTAL_SETTINGS_INTERFACE,
     PORTAL_SCREENCAST_INTERFACE,
@@ -83,13 +65,10 @@ pub const PORTAL_INTERFACES: &[&str] = &[
     PORTAL_GLOBAL_SHORTCUTS_INTERFACE,
 ];
 
-/// Image encoding format used for ScreenCast source-picker thumbnails and `Screenshot` captures.
 pub const PORTAL_CAPTURE_IMAGE_FORMAT: ImageFormat = ImageFormat::Png;
 
-/// Bitflag set type accepted by [`DBusProxy::request_name`].
 pub type RequestNameFlagSet = <RequestNameFlags as std::ops::BitOr>::Output;
 
-/// Command-line arguments for the `kylver-portal` XDG Desktop Portal backend daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "kylver-portal",
@@ -97,36 +76,24 @@ pub type RequestNameFlagSet = <RequestNameFlags as std::ops::BitOr>::Output;
     about = "Kylver out-of-process XDG Desktop Portal backend (Settings, PipeWire ScreenCast, Screenshot, GlobalShortcuts)"
 )]
 pub struct Cli {
-    /// Replace an existing running instance owning `org.freedesktop.impl.portal.desktop.kylver`.
     #[arg(long, default_value_t = false)]
     pub replace: bool,
 
-    /// Run in offline test mode without connecting to host PipeWire, Wayland, or session D-Bus.
     #[arg(long, default_value_t = false)]
     pub offline: bool,
 
-    /// Enable verbose debug logging when `RUST_LOG` is not explicitly set.
     #[arg(long, short = 'v', default_value_t = false)]
     pub verbose: bool,
 }
 
-/// D-Bus `RequestName` ownership policy applied when claiming [`PORTAL_BUS_NAME`].
-///
-/// Always enables `AllowReplacement` (so developer `--replace` restarts work cleanly) and
-/// `DoNotQueue` (failing fast instead of queuing behind an existing owner unless `--replace` is
-/// passed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NameRequestPolicy {
-    /// Whether a subsequent `--replace` invocation is permitted to take over the bus name.
     pub allow_replacement: bool,
-    /// Whether this instance should replace an existing owner of [`PORTAL_BUS_NAME`].
     pub replace_existing: bool,
-    /// Whether to fail immediately rather than queuing when the name is already owned.
     pub do_not_queue: bool,
 }
 
 impl NameRequestPolicy {
-    /// Builds the bus-name ownership policy for a given `--replace` CLI flag value.
     #[must_use]
     pub const fn for_cli(replace: bool) -> Self {
         Self {
@@ -136,8 +103,6 @@ impl NameRequestPolicy {
         }
     }
 
-    /// Converts every policy field (`allow_replacement`, `replace_existing`, `do_not_queue`)
-    /// into the corresponding D-Bus [`RequestNameFlags`] bitmask.
     #[must_use]
     pub fn flags(self) -> RequestNameFlagSet {
         let mut flags = RequestNameFlagSet::empty();
@@ -154,7 +119,6 @@ impl NameRequestPolicy {
     }
 }
 
-/// Returns the Wayland protocol global interface names required for screen and window capture.
 #[must_use]
 pub fn required_capture_protocols() -> [&'static str; 4] {
     [
@@ -165,13 +129,11 @@ pub fn required_capture_protocols() -> [&'static str; 4] {
     ]
 }
 
-/// Resolves the default `kylver` compositor Unix IPC socket path for portal control queries.
 #[must_use]
 pub fn compositor_ipc_socket_path() -> PathBuf {
     kylver_protocol::ipc::default_socket_path()
 }
 
-/// Initializes structured `tracing` output respecting `RUST_LOG` with a `--verbose` fallback.
 pub fn init_tracing(verbose: bool) {
     let default_directive = if verbose {
         "kylver_portal=debug"
@@ -187,11 +149,6 @@ pub fn init_tracing(verbose: bool) {
         .try_init();
 }
 
-/// Runs the `kylver-portal` backend lifecycle until `SIGTERM`, `SIGINT`, bus replacement, or
-/// session D-Bus disconnect.
-///
-/// In `--offline` mode, skips host PipeWire, Wayland, and session D-Bus registration and returns
-/// immediately so CI and headless test suites can exercise the binary deterministically.
 pub async fn run(cli: &Cli) -> Result<()> {
     if cli.offline {
         info!(
@@ -406,7 +363,6 @@ mod tests {
         compositor_ipc_socket_path, required_capture_protocols, run,
     };
 
-    /// Minimal strict INI parser for validating XDG portal, D-Bus service, and systemd unit files.
     fn parse_ini_strict(
         content: &str,
     ) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {

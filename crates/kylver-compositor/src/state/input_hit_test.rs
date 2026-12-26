@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Surface hit testing (lock surfaces, shell panels, override-redirect X11 windows, Wayland
-//! `xdg_popup`s, managed windows + subsurfaces) and popup unconstraining on [`KylverState`].
-
 use kylver_core::{Rect, WindowId, WindowPose};
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
 use smithay::{

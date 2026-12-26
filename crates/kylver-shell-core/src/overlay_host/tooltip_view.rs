@@ -9,25 +9,15 @@ use super::{
     estimate_tooltip_size_with_style,
 };
 
-/// Immutable snapshot of the currently visible floating tooltip for rendering inside
-/// `TooltipSurface`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TooltipSnapshot {
-    /// Widget or extension identifier owning this tooltip.
     pub owner_id: String,
-    /// Normalized tooltip text label.
     pub text: String,
-    /// Clamped output-local bounding rectangle for the floating tooltip surface.
     pub rect: LogicalRect,
-    /// Border thickness in logical pixels.
     pub border_width: f32,
-    /// Corner radius in logical pixels.
     pub corner_radius: f32,
-    /// Typography scale factor used when sizing [`Self::rect`].
     pub font_scale: f32,
-    /// Optional custom sans font family stack used when sizing [`Self::rect`].
     pub font_family: Option<String>,
-    /// Optional Wayland `wl_output` registry global ID hosting the tooltip.
     pub monitor_global_id: Option<u32>,
 }
 
@@ -37,8 +27,6 @@ fn measure_rect(req: &TooltipRequest, style: &TooltipStyle) -> LogicalRect {
 }
 
 impl TooltipManager {
-    /// Updates `(border_width, corner_radius)` styling for rendered tooltips, recomputing any
-    /// active tooltip rectangle if border thickness changed.
     pub fn set_style(&self, border_width: f32, corner_radius: f32) {
         let safe_border = if border_width.is_finite() {
             border_width.max(0.0)
@@ -65,8 +53,6 @@ impl TooltipManager {
         }
     }
 
-    /// Updates typography `(font_scale, font_family)` used to size and render tooltips,
-    /// recomputing any active tooltip rectangle when typography changes.
     pub fn set_typography(&self, font_scale: f32, font_family: Option<&str>) {
         let safe_scale = clamp_tooltip_font_scale(font_scale);
         let safe_family = sanitize_tooltip_font_family(font_family);
@@ -86,8 +72,6 @@ impl TooltipManager {
         }
     }
 
-    /// Synchronizes tooltip border, corner radius, font scale, and sans font family from active
-    /// [`SemanticTokens`], recomputing any active tooltip rectangle if sizing inputs changed.
     pub fn set_style_from_tokens(&self, tokens: &SemanticTokens) {
         let next = TooltipStyle::from_tokens(tokens);
         let sizing_changed = {
@@ -106,7 +90,6 @@ impl TooltipManager {
         }
     }
 
-    /// Returns the currently configured `(border_width, corner_radius)`.
     #[must_use]
     pub fn style(&self) -> (f32, f32) {
         let guard = self
@@ -116,7 +99,6 @@ impl TooltipManager {
         (guard.border_width, guard.corner_radius)
     }
 
-    /// Returns a snapshot of the full active [`TooltipStyle`].
     #[must_use]
     pub fn tooltip_style(&self) -> TooltipStyle {
         self.style
@@ -125,7 +107,6 @@ impl TooltipManager {
             .clone()
     }
 
-    /// Returns the resolved output-local rectangle of the currently visible tooltip, if any.
     #[must_use]
     pub fn active_rect(&self) -> Option<LogicalRect> {
         *self
@@ -134,8 +115,6 @@ impl TooltipManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Returns an immutable [`TooltipSnapshot`] of the currently visible tooltip, or `None` when
-    /// no tooltip is visible.
     #[must_use]
     pub fn active_snapshot(&self) -> Option<TooltipSnapshot> {
         let req = self.visible_request()?;

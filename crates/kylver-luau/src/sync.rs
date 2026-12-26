@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sandboxed `.luau` external theme & settings sync plugin loader, pure reducer evaluator, and
-//! layered multi-directory discovery.
-
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -25,26 +22,18 @@ use crate::{
     sync_plan::{SyncContextInput, SyncPlan},
 };
 
-/// Default per-reduction CPU/time interrupt budget for sandboxed sync reducers (15 ms).
 pub const DEFAULT_SYNC_BUDGET: Duration = Duration::from_millis(15);
 
-/// Maximum heap memory allocated by a sandboxed sync Luau VM (16 MiB).
 pub const SYNC_VM_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum allowed UTF-8 byte size for a sync plugin's `manifest.toml` (256 KiB).
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
-/// Maximum allowed UTF-8 byte size for a sync plugin's entry `.luau` reducer script (256 KiB).
 pub const MAX_SCRIPT_BYTES: usize = 256 * 1024;
 
-/// Maximum allowed UTF-8 byte size for a single preloaded template asset (256 KiB).
 pub const MAX_TEMPLATE_BYTES: usize = 256 * 1024;
 
-/// Maximum number of template assets a single sync plugin may declare in `manifest.toml`.
 pub const MAX_TEMPLATES_PER_PLUGIN: usize = 16;
 
-/// A loaded external theme & settings sync plugin (`manifest.toml` + `sync.luau` + preloaded
-/// `templates/*`) ready for pure sandboxed reduction into a validated [`SyncPlan`].
 #[derive(Debug, Clone)]
 pub struct SyncPlugin {
     manifest: SyncManifest,
@@ -56,21 +45,10 @@ pub struct SyncPlugin {
 }
 
 impl SyncPlugin {
-    /// Loads a sync plugin from `dir` (`manifest.toml`, entry `.luau` reducer, and all declared
-    /// `templates/*`) using [`DEFAULT_SYNC_BUDGET`].
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if the manifest is invalid, any file is a symlink or escapes `dir`,
-    /// the script/template count or size exceeds bounds, or reading any declared file fails.
     pub fn load_from_dir(dir: &Path, source: ManifestSource) -> Result<Self, LuauError> {
         Self::load_from_dir_with_budget(dir, source, DEFAULT_SYNC_BUDGET)
     }
 
-    /// Loads a sync plugin from `dir` with a custom per-reduction execution `budget`.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if the manifest is invalid, any file is a symlink or escapes `dir`,
-    /// the script/template count or size exceeds bounds, or reading any declared file fails.
     pub fn load_from_dir_with_budget(
         dir: &Path,
         source: ManifestSource,
@@ -108,46 +86,31 @@ impl SyncPlugin {
         })
     }
 
-    /// Returns the validated [`SyncManifest`] for this plugin.
     #[must_use]
     pub const fn manifest(&self) -> &SyncManifest {
         &self.manifest
     }
 
-    /// Returns whether this plugin originated from a bundled or user search directory.
     #[must_use]
     pub const fn source(&self) -> ManifestSource {
         self.source
     }
 
-    /// Returns the directory from which this plugin was loaded.
     #[must_use]
     pub fn plugin_dir(&self) -> &Path {
         &self.plugin_dir
     }
 
-    /// Returns the immutable map of preloaded template assets keyed by manifest relative path.
     #[must_use]
     pub const fn templates(&self) -> &BTreeMap<String, String> {
         &self.templates
     }
 
-    /// Returns the configured per-reduction CPU/time interrupt budget.
     #[must_use]
     pub const fn budget(&self) -> Duration {
         self.budget
     }
 
-    /// Evaluates `Sync.reduce(ctx)` inside a fresh, memory-capped, sandboxed Luau VM with
-    /// read-only `kylver.color` / `kylver.template` helpers and strict budget enforcement, lowers
-    /// the returned table into a pure Rust [`SyncPlan`], and validates & normalizes every
-    /// operation and reload action against `self.manifest.permissions`.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::BudgetExceeded`] if execution exceeds [`Self::budget`],
-    /// [`LuauError::Runtime`] on Luau syntax/runtime/memory errors, or
-    /// [`LuauError::InvalidOutput`] if the returned plan fails schema lowering or permission
-    /// validation.
     pub fn reduce(&self, ctx: &SyncContextInput) -> Result<SyncPlan, LuauError> {
         let resolved_settings = resolve_and_validate_settings(
             &self.manifest.defaults,
@@ -305,19 +268,6 @@ impl<'a> PluginDirectory<'a> {
 
 const SYSTEM_BUNDLED_PREFIXES: &[&str] = &["/usr/share", "/usr/local/share", "/opt"];
 
-/// Fail-closed classification of a sync plugin search directory into [`ManifestSource::Bundled`]
-/// or [`ManifestSource::User`].
-///
-/// Returns [`ManifestSource::Bundled`] **only** when `dir` (and its canonicalized target, if it
-/// exists on disk):
-/// 1. is strictly outside `xdg.home` and all user XDG roots (`config_home`, `data_home`,
-///    `cache_home`, `state_home`), checked both lexically and after canonicalization, AND
-/// 2. resides under a read-only system installation prefix (`/usr/share/`, `/usr/local/share/`, or
-///    `/opt/`) with no `..` traversal components.
-///
-/// All other directories—including `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME`, `$KYLVER_SYNC_DIR`,
-/// working-tree paths, temporary directories, or symlinks escaping into `$HOME`—default
-/// fail-closed to [`ManifestSource::User`].
 #[must_use]
 pub fn classify_sync_dir_source(dir: &Path, xdg: &kylver_tokens::XdgEnv) -> ManifestSource {
     if !is_under_system_prefix(dir) {
@@ -368,12 +318,6 @@ fn is_under_system_prefix(path: &Path) -> bool {
         .any(|prefix| path.starts_with(Path::new(prefix)))
 }
 
-/// Discovers and loads sync plugins across layered `dirs` in ascending priority order (later
-/// directories shadow earlier directories with the same `manifest.id`).
-///
-/// Each root is classified fail-closed via [`classify_sync_dir_source`] against the process
-/// [`kylver_tokens::XdgEnv`]. For explicit source tagging per root, use
-/// [`discover_sync_plugins_with_sources`].
 #[must_use]
 pub fn discover_sync_plugins(dirs: &[PathBuf]) -> Vec<Result<SyncPlugin, (PathBuf, LuauError)>> {
     let env = kylver_tokens::XdgEnv::from_env();
@@ -385,8 +329,6 @@ pub fn discover_sync_plugins(dirs: &[PathBuf]) -> Vec<Result<SyncPlugin, (PathBu
     discover_sync_plugins_with_sources(&tagged)
 }
 
-/// Discovers and loads sync plugins across explicitly source-tagged directories in ascending
-/// priority order (later directories shadow earlier directories by matching `manifest.id`).
 #[must_use]
 pub fn discover_sync_plugins_with_sources(
     dirs: &[(PathBuf, ManifestSource)],

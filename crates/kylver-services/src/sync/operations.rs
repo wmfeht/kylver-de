@@ -15,8 +15,6 @@ use super::{
 
 use super::files::{metadata, read_optional_utf8, validate_sync_file_mode};
 
-/// Only prepare the next operation. Later operations must see earlier writes
-/// and ownership updates in the same plan.
 pub(super) enum Prepared<'a> {
     Write(Write<'a>),
     Edit(Edit<'a>),

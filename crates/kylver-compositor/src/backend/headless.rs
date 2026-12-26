@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Headless Smithay Wayland server backend powered by `calloop`.
-//!
-//! Accepts real Wayland clients without requiring a GPU, DRM device, or host display server,
-//! making it ideal for fast isolated CI and integration test harnesses.
-
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
@@ -46,52 +41,31 @@ pub use control::{
     SequenceRequest, SequenceStatus, SequenceStep, WindowSample,
 };
 
-/// Diagnostic snapshot of a mounted out-of-process `kylver-shell` panel in the headless
-/// compositor (used by two-process E2E integration tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadlessPanelInfo {
-    /// Symbolic panel identifier (e.g. `"bar:kylver-0"`, `"launcher"`).
     pub panel_id: String,
-    /// Semantic role wire label (`"bar"`, `"launcher"`, ...).
     pub role: String,
-    /// Compositor layer wire label (`"bar"`, `"overlay"`, ...).
     pub layer: String,
-    /// Whether the panel is currently marked visible.
     pub visible: bool,
-    /// Logical panel width set via `set_geometry`.
     pub width: u32,
-    /// Logical panel height set via `set_geometry`.
     pub height: u32,
-    /// Whether a validated `memfd` ring is attached to this panel.
     pub has_ring: bool,
-    /// Sequence number of the most recently acknowledged `commit_frame`, if any.
     pub last_frame_seq: Option<u32>,
 }
 
-/// Diagnostic snapshot of an attached `kylver_rune_surface_v1` window surface in the headless
-/// compositor (used by integration tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadlessRuneSurfaceInfo {
-    /// Logical width reported by the latest valid `commit_frame`.
     pub logical_width: u32,
-    /// Logical height reported by the latest valid `commit_frame`.
     pub logical_height: u32,
-    /// Whether a validated `memfd` ring is attached to this surface.
     pub has_ring: bool,
-    /// Sequence number of the most recently acknowledged `commit_frame`, if any.
     pub last_frame_seq: Option<u32>,
-    /// Whether the surface requested another animation frame on its latest commit.
     pub wants_next_frame: bool,
 }
 
-/// Diagnostic pose snapshot of a managed window inside the headless compositor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadlessWindowPose {
-    /// Compositor-assigned window ID.
     pub id: WindowId,
-    /// Layout-emitted target pose (including `hidden`, `hover_focusable`, and `tab_strip`).
     pub desired: WindowPose,
-    /// Spring-reconciled live visual pose.
     pub visual: WindowPose,
 }
 
@@ -102,7 +76,6 @@ struct HeadlessReadyInfo {
     control_socket_path: Option<PathBuf>,
 }
 
-/// Running headless compositor instance managed by a background thread (primarily for tests).
 pub struct HeadlessHandle {
     socket_name: String,
     socket_path: PathBuf,
@@ -120,10 +93,6 @@ impl Drop for HeadlessHandle {
     }
 }
 
-/// Spawns a headless compositor on a background thread and waits until its Wayland socket is ready.
-///
-/// # Errors
-/// Returns an error if the compositor fails to bind its socket or initialize its state.
 pub fn spawn_headless(config: CompositorConfig) -> anyhow::Result<HeadlessHandle> {
     spawn(config, None)
 }
@@ -154,10 +123,6 @@ fn spawn(config: CompositorConfig, virtual_ms: Option<u64>) -> anyhow::Result<He
     })
 }
 
-/// Runs the headless Wayland compositor in the foreground on the current thread.
-///
-/// # Errors
-/// Returns an error if socket binding, state initialization, or the `calloop` loop fails.
 pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     run_loop(config, None, None, None)
 }

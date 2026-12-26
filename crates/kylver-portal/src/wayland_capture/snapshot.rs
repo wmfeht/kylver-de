@@ -1,25 +1,19 @@
 // SPDX-License-Identifier: MIT
 
-//! Snapshot image validation, thumbnail sizing and encoding.
 use crate::dmabuf_pool::compute_frame_geometry;
 use image::{ImageFormat, RgbaImage, imageops};
 use std::io::Cursor;
 
 use super::*;
 
-/// Captured tightly-packed `RGBA8` image returned by one-shot snapshots and thumbnail helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedImage {
-    /// Image width in pixels.
     pub width: u32,
-    /// Image height in pixels.
     pub height: u32,
-    /// Tightly packed `RGBA8` (`[R, G, B, A]`) pixel buffer of length `width * height * 4`.
     pub rgba8: Vec<u8>,
 }
 
 impl CapturedImage {
-    /// Validates dimensions and wraps tightly packed `RGBA8` pixel data.
     pub fn new(width: u32, height: u32, rgba8: Vec<u8>) -> Result<Self, CaptureError> {
         let geom = compute_frame_geometry(width, height, PixelFormat::Abgr8888)?;
         if rgba8.len() != geom.byte_size {
@@ -35,7 +29,6 @@ impl CapturedImage {
         })
     }
 
-    /// Converts this captured image into an [`image::RgbaImage`].
     pub fn to_rgba_image(&self) -> Result<RgbaImage, CaptureError> {
         RgbaImage::from_raw(self.width, self.height, self.rgba8.clone()).ok_or_else(|| {
             CaptureError::InvalidImageBuffer {
@@ -47,8 +40,6 @@ impl CapturedImage {
         })
     }
 
-    /// Downscales this image to fit within `(max_width, max_height)` while strictly preserving
-    /// aspect ratio and never upscaling images already smaller than the target box.
     pub fn downscale_thumbnail(
         &self,
         max_width: u32,
@@ -73,12 +64,10 @@ impl CapturedImage {
         })
     }
 
-    /// Downscales this image to a ScreenCast source-picker thumbnail fitting within `320×180`.
     pub fn to_picker_thumbnail(&self) -> Result<Self, CaptureError> {
         self.downscale_thumbnail(THUMBNAIL_MAX_WIDTH, THUMBNAIL_MAX_HEIGHT)
     }
 
-    /// Encodes this image into PNG bytes.
     pub fn encode_png(&self) -> Result<Vec<u8>, CaptureError> {
         let img = self.to_rgba_image()?;
         let mut out = Cursor::new(Vec::new());
@@ -88,8 +77,6 @@ impl CapturedImage {
     }
 }
 
-/// Computes aspect-preserving target dimensions that fit within `(max_width, max_height)` without
-/// upscaling.
 pub fn compute_aspect_fit_dimensions(
     src_width: u32,
     src_height: u32,

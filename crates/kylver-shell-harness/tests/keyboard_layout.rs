@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pointer switching and layout of the bundled keyboard indicator and popup.
-
 use kylver_shell_core::BarEdge;
 use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness};

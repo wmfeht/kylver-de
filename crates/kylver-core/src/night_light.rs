@@ -1,25 +1,17 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure Night Light configuration, scheduling, and smooth half-cosine twilight evaluation.
-
 use serde::{Deserialize, Serialize};
 
 use crate::astronomy::{DaylightKind, DaylightTimes, daylight_times};
 
-/// Minimum supported color temperature in Kelvin (deep candlelight warmth).
 pub const MIN_NIGHT_LIGHT_TEMP_K: u32 = 1700;
-/// Maximum supported color temperature in Kelvin (neutral D65 daylight white point).
 pub const MAX_NIGHT_LIGHT_TEMP_K: u32 = 6500;
-/// Default daytime color temperature in Kelvin.
 pub const DEFAULT_DAY_TEMP_K: u32 = 6500;
-/// Default nighttime color temperature in Kelvin.
 pub const DEFAULT_NIGHT_TEMP_K: u32 = 4000;
-/// Default twilight transition duration in minutes.
 pub const DEFAULT_TRANSITION_MINS: u16 = 30;
 
 const SECS_PER_DAY: i64 = 86_400;
 
-/// Clamps a color temperature in Kelvin into [`MIN_NIGHT_LIGHT_TEMP_K`]..=[`MAX_NIGHT_LIGHT_TEMP_K`].
 #[must_use]
 pub const fn clamp_kelvin(kelvin: u32) -> u32 {
     if kelvin < MIN_NIGHT_LIGHT_TEMP_K {
@@ -31,35 +23,23 @@ pub const fn clamp_kelvin(kelvin: u32) -> u32 {
     }
 }
 
-/// Scheduling policy for compositor Night Light color temperature adjustment.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum NightLightMode {
-    /// Night Light is inactive regardless of clock time.
     #[default]
     Off,
-    /// Constant nighttime temperature whenever `enabled` is `true`.
     Manual,
-    /// Fixed daily local-time window `[start_minute, end_minute)` in minutes since local midnight
-    /// (`0..1440`), supporting midnight wrap-around (e.g. `21:00` to `07:00`).
     Schedule {
-        /// Start time in minutes since local midnight (`0..1440`).
         start_minute: u16,
-        /// End time in minutes since local midnight (`0..1440`).
         end_minute: u16,
     },
-    /// Automatic solar schedule driven by [`crate::astronomy::daylight_times`] at the observer's
-    /// geographic coordinates.
     AutoSolar {
-        /// Observer latitude in degrees `[-90.0, 90.0]`.
         latitude_deg: f64,
-        /// Observer longitude in degrees `[-180.0, 180.0]`.
         longitude_deg: f64,
     },
 }
 
 impl NightLightMode {
-    /// Returns the canonical wire/display mode identifier.
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -83,22 +63,16 @@ const fn default_transition_mins() -> u16 {
     DEFAULT_TRANSITION_MINS
 }
 
-/// Persistent configuration for compositor Night Light color temperature adjustment.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct NightLightConfig {
-    /// Master enable switch for Night Light.
     #[serde(default)]
     pub enabled: bool,
-    /// Active scheduling mode.
     #[serde(default)]
     pub mode: NightLightMode,
-    /// Daytime color temperature in Kelvin (clamped to `1700..=6500`; default `6500`).
     #[serde(default = "default_day_temp_k")]
     pub day_temp_k: u32,
-    /// Nighttime color temperature in Kelvin (clamped to `1700..=6500`; default `4000`).
     #[serde(default = "default_night_temp_k")]
     pub night_temp_k: u32,
-    /// Smooth twilight transition duration in minutes around each boundary (default `30`).
     #[serde(default = "default_transition_mins")]
     pub transition_mins: u16,
 }
@@ -116,8 +90,6 @@ impl Default for NightLightConfig {
 }
 
 impl NightLightConfig {
-    /// Returns a sanitized copy of this configuration with temperatures clamped to `1700..=6500` K
-    /// and schedule/coordinate fields normalized to valid ranges.
     #[must_use]
     pub fn clamped(self) -> Self {
         let mode = match self.mode {
@@ -156,20 +128,14 @@ impl NightLightConfig {
     }
 }
 
-/// Instantaneous result of evaluating [`NightLightConfig`] at a UTC timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct NightLightEvaluation {
-    /// Whether Night Light is actively warming the display (`progress > 0.0`).
     pub active: bool,
-    /// Effective color temperature in Kelvin (`1700..=6500`).
     pub effective_kelvin: u32,
-    /// Smooth blend factor in `[0.0, 1.0]` (`0.0` = full day, `1.0` = full night).
     pub progress: f32,
-    /// Next UTC unix timestamp where the transition phase changes, if any.
     pub next_transition_unix: Option<i64>,
 }
 
-/// Smooth half-cosine easing in `[0.0, 1.0]`: `0.5 * (1.0 - cos(pi * t))`.
 #[must_use]
 fn half_cosine(t: f64) -> f64 {
     let u = t.clamp(0.0, 1.0);
@@ -211,9 +177,6 @@ fn build_evaluation(cfg: &NightLightConfig, phase: Phase) -> NightLightEvaluatio
     }
 }
 
-/// Evaluates the effective Night Light color temperature, smooth blend progress, and next
-/// transition timestamp for `cfg` at UTC instant `unix_secs` and local UTC offset
-/// `local_utc_offset_secs` (positive east of Greenwich).
 #[must_use]
 pub fn evaluate_night_light_kelvin(
     cfg: &NightLightConfig,

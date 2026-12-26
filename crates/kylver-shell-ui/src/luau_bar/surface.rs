@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Standalone bar rendering, hit testing and output placement.
 use super::*;
 use crate::bar::chrome::{FiveZoneBarOptions, bar_glass_spec, compose_five_zone_bar};
 use kylver_shell_core::{

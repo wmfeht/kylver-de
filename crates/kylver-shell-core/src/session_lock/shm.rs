@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! wl_shm buffer ownership, retirement and reuse.
-
 use std::io::{Seek, SeekFrom, Write};
 
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -9,8 +7,6 @@ use wayland_client::protocol::wl_shm;
 
 use super::*;
 
-/// Safe `wl_shm` backing buffer backed by `memfd_create` (with `tempfile` fallback), tracking
-/// compositor ownership via `busy: Arc<AtomicBool>` cleared on `wl_buffer::Event::Release`.
 pub(super) struct ShmFrameBuffer {
     file: File,
     pool: WlShmPool,

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Interactive authorization and portal picker responses.
-
 use kylver_luau::{HostError, HostResult};
 use kylver_services::polkit::SubmitOutcome;
 use serde_json::{Value, json};

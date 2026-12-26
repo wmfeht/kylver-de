@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Restore state and prepare atomic history and DND writes.
-
 use std::fs;
 use std::path::PathBuf;
 
@@ -12,18 +10,13 @@ use crate::config::{kylver_state_dir, write_file_atomic_private};
 
 use super::{NotificationRecord, NotificationStore};
 
-/// Persistent file paths for DND state and history storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationPaths {
-    /// Path to `notifications-state.json` (mode `0600`).
     pub state_path: Option<PathBuf>,
-    /// Path to `notifications-history.json` (mode `0600`).
     pub history_path: Option<PathBuf>,
 }
 
 impl NotificationPaths {
-    /// Default Kylver XDG state paths
-    /// (`$XDG_STATE_HOME/kylver/notifications-{state,history}.json`).
     #[must_use]
     pub fn default_live() -> Self {
         let base = kylver_state_dir()
@@ -31,7 +24,6 @@ impl NotificationPaths {
         Self::from_dir(base)
     }
 
-    /// Isolated state paths under `dir` (ideal for deterministic tests).
     #[must_use]
     pub fn from_dir(dir: impl Into<PathBuf>) -> Self {
         let root = dir.into();
@@ -41,7 +33,6 @@ impl NotificationPaths {
         }
     }
 
-    /// In-memory-only paths that never read or write the filesystem (ideal for `ServiceHub::offline()`).
     #[must_use]
     pub const fn in_memory() -> Self {
         Self {
@@ -62,7 +53,6 @@ fn read_json<T: serde::de::DeserializeOwned>(path: Option<&std::path::Path>) -> 
     serde_json::from_str(&raw).ok()
 }
 
-/// Serialized dirty state/history payload ready to be written atomically outside the store lock.
 #[derive(Clone, Debug, Default)]
 pub struct PersistenceBatch {
     state: Option<(PathBuf, Vec<u8>)>,
@@ -70,22 +60,16 @@ pub struct PersistenceBatch {
 }
 
 impl PersistenceBatch {
-    /// Returns `true` when there are no files to write.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.state.is_none() && self.history.is_none()
     }
 
-    /// Returns `(has_state, has_history)` for restoring dirty flags on write failure.
     #[must_use]
     pub const fn dirty_flags(&self) -> (bool, bool) {
         (self.state.is_some(), self.history.is_some())
     }
 
-    /// Persists all serialized payloads atomically (`0600`) with `sync_all()`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if directory creation, write, sync, or rename fails.
     pub fn write_atomic(self) -> Result<(), ServiceError> {
         if let Some((path, bytes)) = self.state {
             write_file_atomic_private(&path, &bytes)?;
@@ -136,16 +120,11 @@ impl NotificationStore {
         self.advance_past_id(max_id);
     }
 
-    /// Returns `true` if DND state or history has unflushed changes pending persistence.
     #[must_use]
     pub const fn has_pending_persistence(&self) -> bool {
         self.state_dirty || self.history_dirty
     }
 
-    /// Serializes any dirty state/history into a [`PersistenceBatch`] and clears the dirty flags.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Json`] if JSON serialization fails.
     pub fn take_dirty_persistence(&mut self) -> Result<PersistenceBatch, ServiceError> {
         let mut batch = PersistenceBatch::default();
         if self.state_dirty
@@ -169,17 +148,11 @@ impl NotificationStore {
         Ok(batch)
     }
 
-    /// Re-marks dirty persistence flags if an out-of-lock atomic disk write fails.
     pub fn restore_dirty_persistence(&mut self, state_dirty: bool, history_dirty: bool) {
         self.state_dirty |= state_dirty;
         self.history_dirty |= history_dirty;
     }
 
-    /// Flushes dirty state (`0600`) and history (`0600`, excluding transient entries) atomically
-    /// to disk.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if serialization or atomic file I/O fails.
     pub fn flush_persistence(&mut self) -> Result<(), ServiceError> {
         let batch = self.take_dirty_persistence()?;
         let (had_state, had_history) = batch.dirty_flags();

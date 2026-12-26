@@ -46,16 +46,6 @@ struct DeviceWriter {
 }
 
 impl MonitorBrightnessService {
-    /// Sets brightness for `connector` to `percent` (clamped to `0..=100` for DDC/CI and
-    /// `1..=100` for sysfs).
-    ///
-    /// Updates cached brightness optimistically, sets the post-write holdoff immediately, and
-    /// enqueues the target on the per-device async coalescing/throttled writer (at most one write
-    /// in flight per device; never blocks the caller thread).
-    ///
-    /// # Errors
-    /// Returns an error if `connector` is unknown or its backend is
-    /// [`BrightnessBackend::Unavailable`].
     pub fn set_brightness(
         &self,
         connector: &str,
@@ -67,11 +57,6 @@ impl MonitorBrightnessService {
         Ok(optimistic)
     }
 
-    /// Adjusts brightness for `connector` relatively by `delta_percent` (clamped to `0..=100` for
-    /// DDC/CI and `1..=100` for sysfs).
-    ///
-    /// # Errors
-    /// Returns an error if `connector` has no available brightness backend or updating fails.
     pub fn adjust_brightness(
         &self,
         connector: &str,

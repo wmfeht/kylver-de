@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Confirm session actions and forward them to the compositor or logind.
-
 use std::time::Instant;
 
 use kylver_services::{IncomingNotification, NotificationUrgency, SessionPowerAction};

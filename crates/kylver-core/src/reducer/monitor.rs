@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Multi-output lifecycle, Model A hotplug workspace migration, zero-output limbo, directional
-//! output focus, and inset/gap updates.
-
 use std::collections::BTreeSet;
 
 use kylver_tokens::{MonitorIdentity, MonitorKey, WorkspaceSwitchingMode};

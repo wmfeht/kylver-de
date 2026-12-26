@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! `wayland-client` + `xkbcommon` client plumbing for `kylver_shell_v1`.
-//!
-//! Connects automatically via `WAYLAND_SOCKET` (trusted pre-connected FD from `kylver`) or
-//! `WAYLAND_DISPLAY`, binds `wl_compositor`, `wl_seat` (`wl_pointer` + `wl_keyboard` with safe
-//! `xkbcommon` keymap loading), `wl_output` (multi-monitor hotplug), and `kylver_shell_manager_v1`,
-//! and emits structured [`WaylandEvent`]s consumed by [`crate::ShellHost`].
-
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
@@ -67,27 +60,22 @@ struct ActiveTouchSlot {
     last_time_ms: u32,
 }
 
-/// Tracks active `wl_touch` slot ownership `(surface_id, x, y)` so `motion`, `up`, and `cancel`
-/// route accurately to each finger's original target surface.
 #[derive(Clone, Debug, Default)]
 pub struct TouchTracker {
     slots: BTreeMap<i32, ActiveTouchSlot>,
 }
 
 impl TouchTracker {
-    /// Creates an empty [`TouchTracker`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns the number of currently pressed touch slots.
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.slots.len()
     }
 
-    /// Records a `wl_touch.down` contact and returns its [`TrackedTouchEvent`].
     pub fn on_down(
         &mut self,
         surface_id: ObjectId,
@@ -115,7 +103,6 @@ impl TouchTracker {
         }
     }
 
-    /// Updates a tracked touch slot on `wl_touch.motion`, returning `None` if `id` is unknown.
     pub fn on_motion(
         &mut self,
         id: i32,
@@ -137,7 +124,6 @@ impl TouchTracker {
         })
     }
 
-    /// Removes a tracked touch slot on `wl_touch.up`, returning `None` if `id` is unknown.
     pub fn on_up(&mut self, id: i32, time_ms: u32) -> Option<TrackedTouchEvent> {
         let slot = self.slots.remove(&id)?;
         Some(TrackedTouchEvent {
@@ -150,7 +136,6 @@ impl TouchTracker {
         })
     }
 
-    /// Cancels and drains all currently active touch slots in deterministic slot-ID order.
     pub fn on_cancel(&mut self) -> Vec<TrackedTouchEvent> {
         std::mem::take(&mut self.slots)
             .into_iter()
@@ -166,8 +151,6 @@ impl TouchTracker {
     }
 }
 
-/// Handle to a bound `wl_surface` + `kylver_shell_panel_v1` pair created through
-/// [`WaylandShellState::create_panel`].
 pub struct WaylandPanelHandle {
     panel_id: String,
     surface: wl_surface::WlSurface,
@@ -179,24 +162,20 @@ pub struct WaylandPanelHandle {
 }
 
 impl WaylandPanelHandle {
-    /// Returns the panel's stable identifier.
     #[must_use]
     pub fn panel_id(&self) -> &str {
         &self.panel_id
     }
 
-    /// Returns the Wayland [`ObjectId`] of the panel's `wl_surface` for seat input routing.
     #[must_use]
     pub fn surface_id(&self) -> ObjectId {
         self.surface.id()
     }
 
-    /// Sets the panel's output-local logical bounding rectangle.
     pub fn set_geometry(&self, x: i32, y: i32, width: u32, height: u32) {
         self.panel.set_geometry(x, y, width.max(1), height.max(1));
     }
 
-    /// Sets or clears the panel's exclusive edge reservation.
     pub fn set_exclusive_zone(&self, zone: Option<(BarEdge, u32)>) {
         match zone {
             Some((edge, size)) => {
@@ -210,22 +189,14 @@ impl WaylandPanelHandle {
         }
     }
 
-    /// Updates keyboard focus interactivity mode on the compositor.
     pub fn set_keyboard_interactivity(&self, mode: KeyboardMode) {
         self.panel.set_keyboard_interactivity(mode.to_protocol());
     }
 
-    /// Shows or hides this panel on the compositor.
     pub fn set_visible(&self, visible: bool) {
         self.panel.set_visible(u32::from(visible));
     }
 
-    /// Sets or clears the `wl_surface` input region (in surface-local logical coordinates) and
-    /// commits the surface so the compositor updates hit-testing immediately.
-    ///
-    /// - `None` restores the Wayland default (entire panel geometry accepts input).
-    /// - `Some(&[])` installs an empty `wl_region` (full pointer/touch pass-through).
-    /// - `Some(rects)` installs the union of `(x, y, width, height)` rectangles.
     pub fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>) {
         if self.destroyed {
             return;
@@ -250,7 +221,6 @@ impl WaylandPanelHandle {
     }
 }
 
-/// Shared Wayland client state dispatched by `wayland-client` inside `calloop`.
 pub struct WaylandShellState {
     qh: QueueHandle<Self>,
     compositor: Option<wl_compositor::WlCompositor>,
@@ -282,11 +252,6 @@ pub struct WaylandShellState {
 }
 
 impl WaylandShellState {
-    /// Creates a new `wl_surface` + `kylver_shell_panel_v1` bound to an optional `wl_output`.
-    ///
-    /// # Errors
-    /// Returns [`WaylandClientError::MissingGlobal`] if `wl_compositor` or
-    /// `kylver_shell_manager_v1` has not been bound.
     pub fn create_panel(
         &mut self,
         panel_id: impl Into<String>,

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Route identity, breadcrumb history, and Home folder navigation.
-
 use kylver_services::launcher::{BuiltInMenuRoute, MenuTree, ResolvedRoute};
 use kylver_shell_core::ShellAction;
 use rune::Tx;
@@ -21,7 +19,6 @@ impl StartMenuState {
         }
     }
 
-    /// Display title for the active Browse view.
     #[must_use]
     pub fn header_title(&self) -> String {
         match &self.mode {
@@ -36,7 +33,6 @@ impl StartMenuState {
         }
     }
 
-    /// Returns the canonical route key for the currently visible view/folder.
     #[must_use]
     pub fn current_route_key(&self) -> String {
         match &self.mode {
@@ -45,9 +41,6 @@ impl StartMenuState {
         }
     }
 
-    /// Navigates to `route` (accepting built-in aliases like `"root"`, `"apps"`, `"windows"`,
-    /// `"recent"`, `"themes"`, `"power"`, dotted submenu paths like `"appearance.themes"`, or JSON
-    /// route objects).
     pub fn open_route(&mut self, route: &str, tx: Option<&mut Tx>) {
         let resolved = self.launcher.resolve_route(route);
         self.apply_resolved_route(resolved, tx);
@@ -268,7 +261,6 @@ impl StartMenuState {
         self.enter_browse_route(target, stack);
     }
 
-    /// Switches into the full nested Kylver browser (Apps, Windows, Recent, Appearance, Utilities, Settings, Session).
     pub fn open_browse_root(&mut self, tx: Option<&mut Tx>) {
         let origin = self.capture_nav_origin(None);
         let stack = self.push_nav_origin(origin);
@@ -282,7 +274,6 @@ impl StartMenuState {
         self.finish_browse_entry("browse:all".to_owned(), None, tx);
     }
 
-    /// Switches into the full `Apps` browser route.
     pub fn open_all_apps(&mut self, tx: Option<&mut Tx>) {
         let origin_item_id = self.current_selection_item_id();
         self.open_route_from_current("apps", origin_item_id.as_deref(), tx);
@@ -295,7 +286,6 @@ impl StartMenuState {
             .map(|(key, _)| key.item_id)
     }
 
-    /// Returns to [`ViewMode::Home`] at root and clears the search query.
     pub fn return_home(&mut self, tx: Option<&mut Tx>) {
         let prev_pane = self.active_pane();
         self.query.clear();
@@ -324,7 +314,6 @@ impl StartMenuState {
         }
     }
 
-    /// Navigates directly to a breadcrumb index (`0` = first crumb after Home) inside `Browse`.
     pub fn jump_to_breadcrumb(&mut self, crumb_idx: usize, tx: Option<&mut Tx>) {
         let ViewMode::Browse { route, .. } = &self.mode else {
             return;
@@ -346,8 +335,6 @@ impl StartMenuState {
         }
     }
 
-    /// Steps back one breadcrumb level in `Browse`, or steps out of a subfolder / collapses Recent
-    /// in `Home`. Returns `true` if navigation occurred.
     pub fn navigate_back(&mut self, tx: Option<&mut Tx>) -> bool {
         match self.mode {
             ViewMode::Browse { .. } => {
@@ -430,7 +417,6 @@ impl StartMenuState {
         }
     }
 
-    /// Steps into a submenu folder inside the Home left column.
     pub fn enter_menu_folder(&mut self, target: &str, origin_item_id: &str, tx: Option<&mut Tx>) {
         self.menu_stack
             .push((self.menu_folder.clone(), origin_item_id.to_owned()));
@@ -443,7 +429,6 @@ impl StartMenuState {
         }
     }
 
-    /// Steps out of the current Home left-column submenu back to its parent folder.
     pub fn leave_menu_folder(&mut self, tx: Option<&mut Tx>) -> bool {
         if !self.is_in_subfolder() && self.menu_stack.is_empty() {
             return false;

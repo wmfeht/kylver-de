@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Offline layout and accessibility regressions for the bundled power popup.
-
 use kylver_shell_core::BarEdge;
 use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness};

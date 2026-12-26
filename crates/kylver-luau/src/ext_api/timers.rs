@@ -47,8 +47,6 @@ impl LocalTimerQueue {
         before - self.timers.len()
     }
 
-    /// Collects all timers due at or before `now`, removing one-shot timers and rescheduling
-    /// repeating timers.
     pub(crate) fn pop_due(&mut self, now: Instant) -> Vec<(String, String, String)> {
         let mut fired = Vec::new();
         let mut remaining = Vec::with_capacity(self.timers.len());

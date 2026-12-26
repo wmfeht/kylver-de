@@ -1,38 +1,18 @@
 // SPDX-License-Identifier: MIT
 
-//! Host-side mirror of a client panel's CPU-rasterized `R8` glyph [`rune::text::Atlas`].
-//!
-//! # Glyph Atlas Growth Gotcha
-//!
-//! Rune's GPU `Renderer` starts page 0 of its glyph atlas texture at [`ATLAS_START_ROWS`] (`256`
-//! rows × `2048` texels) and grows it in powers of two (`256 → 512 → 1024 → 2048`) whenever
-//! `atlas.page_rows(0)` exceeds the current GPU texture height. When growing, `Renderer`
-//! allocates a fresh zeroed GPU texture and calls `atlas.resend_page(0)`.
-//!
-//! Because the host-side mirror [`Atlas`] never runs Rune's internal shelf allocator, its shelf
-//! metadata is empty and `resend_page(0)` alone will **not** re-mark previously uploaded rows.
-//! [`MirrorAtlas`] solves this by tracking `gpu_atlas_height` and `max_seen_row` explicitly and
-//! widening `atlas.dirty` to `0..upload_end` whenever the atlas height grows or
-//! [`MirrorAtlas::invalidate`] is called on `gpu_reset`.
-
 use kylver_protocol::shm_ring::{FrameCommitMeta, ShmRingReader};
 use rune::text::{ATLAS_SIZE, Atlas};
 
 use crate::error::GpuError;
 
-/// Initial row height of page 0 of Rune's GPU glyph atlas texture (`256` rows).
 pub const ATLAS_START_ROWS: u32 = 256;
 
-/// Fixed width in texels of a Rune glyph atlas page (`2048` texels, `R8`).
 pub const ATLAS_PAGE_WIDTH: u32 = ATLAS_SIZE;
 
-/// Maximum height in texels of a Rune glyph atlas page (`2048` texels, `R8`).
 pub const ATLAS_PAGE_MAX_HEIGHT: u32 = ATLAS_SIZE;
 
-/// Minimum CPU row allocation step matching Rune's `ATLAS_CPU_START_ROWS`.
 const ATLAS_CPU_START_ROWS: u32 = 128;
 
-/// Host-side mirror of a single out-of-process panel's `R8` glyph atlas page 0.
 pub struct MirrorAtlas {
     atlas: Atlas,
     gpu_atlas_height: u32,
@@ -60,8 +40,6 @@ impl Default for MirrorAtlas {
 }
 
 impl MirrorAtlas {
-    /// Creates an empty [`MirrorAtlas`] synchronized to Rune's initial GPU atlas height
-    /// ([`ATLAS_START_ROWS`]).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -73,32 +51,25 @@ impl MirrorAtlas {
         }
     }
 
-    /// Returns the currently tracked GPU texture height for page 0 in rows.
     #[must_use]
     pub const fn gpu_atlas_height(&self) -> u32 {
         self.gpu_atlas_height
     }
 
-    /// Returns the exclusive maximum row index written to this mirror atlas so far.
     #[must_use]
     pub const fn max_seen_row(&self) -> u32 {
         self.max_seen_row
     }
 
-    /// Returns an immutable reference to the underlying [`rune::text::Atlas`].
     #[must_use]
     pub const fn atlas(&self) -> &Atlas {
         &self.atlas
     }
 
-    /// Returns a mutable reference to the underlying [`rune::text::Atlas`] for passing to
-    /// `rune::render::Renderer::prepare` / `prepare_lists`.
     pub const fn atlas_mut(&mut self) -> &mut Atlas {
         &mut self.atlas
     }
 
-    /// Marks the entire populated atlas (`0..max_seen_row`) for full re-upload on the next render
-    /// pass (for example after a `GPU_LOST` / `gpu_reset` device recreation).
     pub fn invalidate(&mut self) {
         self.atlas.invalidate();
         self.gpu_atlas_height = ATLAS_START_ROWS;
@@ -106,8 +77,6 @@ impl MirrorAtlas {
         self.atlas.dirty = (self.max_seen_row > 0).then_some((0, self.max_seen_row));
     }
 
-    /// Resets the mirror atlas completely, discarding all cached glyph rows (for example when a
-    /// panel's `memfd` ring is replaced after a shell client restart).
     pub fn reset(&mut self) {
         self.atlas = Atlas::new();
         self.gpu_atlas_height = ATLAS_START_ROWS;
@@ -116,20 +85,6 @@ impl MirrorAtlas {
         self.row_scratch.clear();
     }
 
-    /// Synchronizes dirty `R8` rows (`commit.atlas_dirty_y_start..commit.atlas_dirty_y_end`) from
-    /// `reader` into page 0 of the mirror [`Atlas`].
-    ///
-    /// Automatically grows the CPU backing buffer and widens `atlas.dirty` to `0..upload_end`
-    /// whenever `commit.atlas_height` or `max_seen_row` crosses `gpu_atlas_height` (or after
-    /// [`Self::invalidate`]), ensuring Rune's `Renderer` repopulates the entire recreated GPU
-    /// texture without corrupting previously cached glyphs.
-    ///
-    /// Returns `Ok(true)` if the mirror atlas now has dirty rows pending GPU upload.
-    ///
-    /// # Errors
-    /// Returns [`GpuError::ShmRing`] if `commit` fails bounds validation or reading from `memfd`
-    /// fails, or [`GpuError::AtlasWidthUnsupported`] / [`GpuError::AtlasHeightExceeded`] if the
-    /// dimensions exceed Rune's `ATLAS_SIZE × ATLAS_SIZE` page limits.
     pub fn sync_from_ring(
         &mut self,
         reader: &ShmRingReader,

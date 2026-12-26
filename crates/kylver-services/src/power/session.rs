@@ -4,24 +4,17 @@ use super::*;
 
 const LOGIND_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// User-initiated session or machine power transition action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionPowerAction {
-    /// Lock the active Wayland desktop session.
     Lock,
-    /// End the active compositor session and return to the login greeter.
     Logout,
-    /// Suspend the machine to RAM via `org.freedesktop.login1.Manager.Suspend`.
     Suspend,
-    /// Reboot the machine via `org.freedesktop.login1.Manager.Reboot`.
     Reboot,
-    /// Power off the machine via `org.freedesktop.login1.Manager.PowerOff`.
     Shutdown,
 }
 
 impl SessionPowerAction {
-    /// Returns the canonical lowercase kebab-case wire/UI identifier.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -33,8 +26,6 @@ impl SessionPowerAction {
         }
     }
 
-    /// Parses a session or power action name case-insensitively (accepting common aliases such as
-    /// `"poweroff"` / `"power-off"` for [`Self::Shutdown`]).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -50,19 +41,14 @@ impl SessionPowerAction {
     }
 }
 
-/// Machine power-transition capabilities reported by `org.freedesktop.login1.Manager`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerCapabilities {
-    /// Whether `CanSuspend()` permits suspending (`"yes"` or `"challenge"`).
     pub can_suspend: bool,
-    /// Whether `CanReboot()` permits rebooting (`"yes"` or `"challenge"`).
     pub can_reboot: bool,
-    /// Whether `CanPowerOff()` permits shutting down (`"yes"` or `"challenge"`).
     pub can_poweroff: bool,
 }
 
 impl PowerCapabilities {
-    /// Returns a [`PowerCapabilities`] value with suspend, reboot, and poweroff all enabled.
     #[must_use]
     pub const fn all_allowed() -> Self {
         Self {
@@ -73,7 +59,6 @@ impl PowerCapabilities {
     }
 }
 
-/// Interprets a `systemd-logind` `Can*()` string reply (`"yes"`, `"challenge"`, `"no"`, `"na"`).
 #[must_use]
 pub fn logind_can_result_is_allowed(reply: &str) -> bool {
     matches!(
@@ -83,7 +68,6 @@ pub fn logind_can_result_is_allowed(reply: &str) -> bool {
 }
 
 impl PowerService {
-    /// Returns the most recently probed (or configured) [`PowerCapabilities`].
     #[must_use]
     pub fn capabilities(&self) -> PowerCapabilities {
         *self
@@ -93,7 +77,6 @@ impl PowerService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Replaces cached [`PowerCapabilities`] directly (useful for headless tests).
     pub fn set_capabilities(&self, capabilities: PowerCapabilities) {
         *self
             .inner
@@ -102,7 +85,6 @@ impl PowerService {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = capabilities;
     }
 
-    /// Returns all [`SessionPowerAction`]s recorded while running in [`Self::offline`] mode.
     #[must_use]
     pub fn recorded_session_actions(&self) -> Vec<SessionPowerAction> {
         self.inner
@@ -112,8 +94,6 @@ impl PowerService {
             .clone()
     }
 
-    /// Drains and returns all [`SessionPowerAction`]s recorded while running in [`Self::offline`]
-    /// mode.
     #[must_use]
     pub fn take_recorded_session_actions(&self) -> Vec<SessionPowerAction> {
         std::mem::take(
@@ -125,10 +105,6 @@ impl PowerService {
         )
     }
 
-    /// Probes `org.freedesktop.login1.Manager` for `CanSuspend()`, `CanReboot()`, and
-    /// `CanPowerOff()`, updating and returning the cached [`PowerCapabilities`].
-    ///
-    /// In [`Self::offline`] mode this returns the in-memory capabilities without touching D-Bus.
     pub async fn probe_capabilities(&self) -> PowerCapabilities {
         if self.inner.offline_mode.load(Ordering::Acquire) {
             return self.capabilities();
@@ -189,16 +165,6 @@ impl PowerService {
         }
     }
 
-    /// Executes a machine power transition (`Suspend`, `Reboot`, or `Shutdown`) natively over
-    /// system D-Bus (`org.freedesktop.login1.Manager.{Suspend,Reboot,PowerOff}(true)`).
-    ///
-    /// When created via [`Self::offline`], deterministically records `action` in memory and
-    /// returns `Ok(())` without touching D-Bus.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if `Lock` or `Logout` is invoked in live mode (those
-    /// transitions must be dispatched through the compositor Wayland protocol), or
-    /// [`ServiceError::Dbus`] if `logind` rejects or times out.
     pub async fn execute_session_action(
         &self,
         action: SessionPowerAction,
@@ -250,31 +216,16 @@ impl PowerService {
         })?
     }
 
-    /// Suspends the machine via `org.freedesktop.login1.Manager.Suspend(true)` (or records
-    /// [`SessionPowerAction::Suspend`] in offline mode).
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `logind` rejects or times out.
     pub async fn suspend(&self) -> Result<(), ServiceError> {
         self.execute_session_action(SessionPowerAction::Suspend)
             .await
     }
 
-    /// Reboots the machine via `org.freedesktop.login1.Manager.Reboot(true)` (or records
-    /// [`SessionPowerAction::Reboot`] in offline mode).
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `logind` rejects or times out.
     pub async fn reboot(&self) -> Result<(), ServiceError> {
         self.execute_session_action(SessionPowerAction::Reboot)
             .await
     }
 
-    /// Powers off the machine via `org.freedesktop.login1.Manager.PowerOff(true)` (or records
-    /// [`SessionPowerAction::Shutdown`] in offline mode).
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `logind` rejects or times out.
     pub async fn power_off(&self) -> Result<(), ServiceError> {
         self.execute_session_action(SessionPowerAction::Shutdown)
             .await

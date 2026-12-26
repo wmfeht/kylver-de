@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Service lifecycle, shared state, and access to individual desktop services.
-
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,8 +48,6 @@ struct SubscriberEntry {
     listener: Subscriber,
 }
 
-/// Owns the shared background Tokio runtime and stops watchers/tasks + shuts down the runtime
-/// non-blockingly when the last [`ServiceHub`] handle is dropped.
 struct OwnedRuntime {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     inner: Mutex<Weak<ServiceHubInner>>,
@@ -207,9 +203,6 @@ impl Drop for ServiceHubInner {
     }
 }
 
-/// Thread-safe reactive service bus coordinating compositor snapshots, TOML themes, `shell.toml`
-/// hot-reload, wall-clock ticks, XDG icon caching, and launcher providers on a compact 2-thread
-/// background Tokio runtime.
 #[derive(Clone)]
 pub struct ServiceHub {
     // Declared BEFORE `inner` so `OwnedRuntime::drop` runs while `inner` is still alive and can
@@ -225,13 +218,11 @@ impl Default for ServiceHub {
 }
 
 impl ServiceHub {
-    /// Returns a handle to the shared background Tokio runtime (2 worker threads).
     #[must_use]
     pub fn runtime_handle(&self) -> tokio::runtime::Handle {
         self.inner.runtime_handle.clone()
     }
 
-    /// Spawns an asynchronous task onto the shared background Tokio runtime.
     pub fn spawn_task<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
@@ -240,8 +231,6 @@ impl ServiceHub {
         self.inner.runtime_handle.spawn(future)
     }
 
-    /// Runs a blocking closure on the Tokio blocking thread pool so UI threads never stall on
-    /// filesystem or subprocess I/O.
     pub fn spawn_blocking<F, R>(&self, f: F) -> tokio::task::JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
@@ -250,55 +239,46 @@ impl ServiceHub {
         self.inner.runtime_handle.spawn_blocking(f)
     }
 
-    /// Returns the shared bounded [`XdgIconCache`] (invalidated automatically on theme reloads).
     #[must_use]
     pub fn icon_cache(&self) -> Arc<XdgIconCache> {
         Arc::clone(&self.inner.icon_cache)
     }
 
-    /// Returns the SNI / DBusMenu system tray service handle.
     #[must_use]
     pub fn tray(&self) -> &TrayService {
         &self.inner.tray
     }
 
-    /// Returns the MPRIS2 media player service handle.
     #[must_use]
     pub fn media(&self) -> &MediaService {
         &self.inner.media
     }
 
-    /// Returns the NetworkManager D-Bus service handle.
     #[must_use]
     pub fn network(&self) -> &NetworkService {
         &self.inner.network
     }
 
-    /// Returns the UPower + PowerProfilesDaemon service handle.
     #[must_use]
     pub fn power(&self) -> &PowerService {
         &self.inner.power
     }
 
-    /// Returns the PipeWire / WirePlumber audio service handle.
     #[must_use]
     pub fn pipewire(&self) -> &PipeWireService {
         &self.inner.pipewire
     }
 
-    /// Returns the BlueZ Bluetooth service handle.
     #[must_use]
     pub fn bluetooth(&self) -> &BluetoothService {
         &self.inner.bluetooth
     }
 
-    /// Returns the `org.freedesktop.Notifications` service handle.
     #[must_use]
     pub fn notifications(&self) -> &NotificationService {
         &self.inner.notifications
     }
 
-    /// Returns the Fcitx5 input method indicator service handle.
     #[must_use]
     pub fn fcitx5(&self) -> &Fcitx5Service {
         &self.inner.fcitx5
@@ -309,63 +289,51 @@ impl ServiceHub {
         &self.inner.launcher_history
     }
 
-    /// Returns the clipboard history store service handle.
     #[must_use]
     pub fn clipboard(&self) -> &ClipboardHistoryService {
         &self.inner.clipboard
     }
 
-    /// Returns the idle / stay-awake inhibitor service handle.
     #[must_use]
     pub fn idle(&self) -> &IdleService {
         &self.inner.idle
     }
 
-    /// Returns the per-connector monitor brightness service handle (sysfs backlight + DDC/CI).
     #[must_use]
     pub fn monitors(&self) -> &MonitorBrightnessService {
         &self.inner.monitors
     }
 
-    /// Returns the native PolicyKit1 authentication agent & LUKS drive-unlock handle.
     #[must_use]
     pub fn polkit(&self) -> &PolkitAgent {
         &self.inner.polkit
     }
 
-    /// Returns the session D-Bus XDG Desktop Portal ScreenCast source picker service handle.
     #[must_use]
     pub fn portal_picker(&self) -> &PortalPickerService {
         &self.inner.portal_picker
     }
 
-    /// Returns the external theme & settings sync service handle.
     #[must_use]
     pub fn sync(&self) -> &SyncService {
         &self.inner.sync
     }
 
-    /// Builds current [`SyncRuntimeInputs`] from the committed theme snapshot and `input.toml`
-    /// configuration.
     #[must_use]
     pub fn sync_runtime_inputs(&self) -> SyncRuntimeInputs {
         self.inner.sync_runtime_inputs()
     }
 
-    /// Returns the bounded async image thumbnail manager handle.
     #[must_use]
     pub fn thumbnails(&self) -> &ThumbnailManager {
         &self.inner.thumbnails
     }
 
-    /// Returns `true` when background session services (D-Bus, PipeWire, NetworkManager, BlueZ,
-    /// UPower) have been started via [`Self::start_session_services`].
     #[must_use]
     pub fn is_session_services_running(&self) -> bool {
         self.inner.session_running.load(Ordering::Acquire)
     }
 
-    /// Stops all active background watchers, session services, and tasks cleanly without blocking.
     pub fn stop(&self) {
         self.inner.stop();
     }

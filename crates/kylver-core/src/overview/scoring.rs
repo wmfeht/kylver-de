@@ -2,8 +2,6 @@
 
 use super::{AppCatalogEntry, EXACT_MATCH_SCORE};
 
-/// Replaces common `app_id` and title delimiters (`.`, `-`, `_`, `/`) with ASCII spaces so
-/// queries like `"code oss"` or `"firefox"` match `"code-oss"` and `"org.mozilla.firefox"`.
 fn normalize_delimiters(text: &str) -> String {
     text.chars()
         .map(|ch| match ch {
@@ -106,11 +104,6 @@ fn boundary_score(needle: &[char], hay: &[char]) -> Option<i32> {
     Some(score_subsequence_positions(needle, hay, &positions))
 }
 
-/// Computes a higher-is-better fuzzy subsequence score in `100..=450` when every non-whitespace
-/// character of `query` appears in order inside `candidate` (case-insensitive).
-///
-/// Requires at least `2` non-whitespace characters in `query` to avoid 1-letter fuzzy noise.
-/// Rewards consecutive runs, word-boundary hits, and early starts while penalizing wide gaps.
 #[must_use]
 pub fn fuzzy_subsequence_score(query: &str, candidate: &str) -> Option<i32> {
     let needle: Vec<char> = query
@@ -349,14 +342,6 @@ fn normalized_fields(primary_fields: &[&str], secondary_fields: &[&str]) -> Vec<
     fields
 }
 
-/// Multi-tier fuzzy scorer across a candidate's primary and secondary searchable fields.
-///
-/// Returns a score in `100..=1000` (higher is better), or `None` when the candidate does not match:
-/// - **Exact (`1000`):** Exact match on a primary field (or delimiter-normalized primary field).
-/// - **Prefix (`850..=950`):** Field starts with query (bonus for compact length ratio & primary).
-/// - **Word-Prefix (`700..=840`):** Every query token is a prefix of a word across fields.
-/// - **Substring (`500..=690`):** Every query token appears as a contiguous substring across fields.
-/// - **Fuzzy Subsequence (`100..=450`):** Ordered non-whitespace char subsequence (`>= 2` chars).
 #[must_use]
 pub fn score_fuzzy_candidate(
     query: &str,
@@ -397,15 +382,12 @@ pub fn score_fuzzy_candidate(
         .or_else(|| fields.iter().filter_map(|f| f.fuzzy_score(&query)).max())
 }
 
-/// Scores an open window `(title, app_id)` against `query` using the unified multi-tier fuzzy
-/// scorer. Returns `None` when `query` is empty/whitespace or does not match.
 #[must_use]
 pub fn score_overview_window_fuzzy(query: &str, title: &str, app_id: &str) -> Option<i32> {
     let leaf = app_id_leaf(app_id);
     score_fuzzy_candidate(query, &[title, leaf, app_id], &[])
 }
 
-/// Scores a desktop [`AppCatalogEntry`] against `query` using the unified multi-tier fuzzy scorer.
 #[must_use]
 pub fn score_app_catalog_entry(query: &str, entry: &AppCatalogEntry) -> Option<i32> {
     let leaf = app_id_leaf(&entry.app_id);
@@ -427,8 +409,6 @@ pub fn score_app_catalog_entry(query: &str, entry: &AppCatalogEntry) -> Option<i
     score_fuzzy_candidate(query, &primary, &secondary)
 }
 
-/// Returns `true` if a window with `(title, app_id)` matches `query` (an empty or whitespace-only
-/// `query` matches every window).
 #[must_use]
 pub fn match_overview_window(query: &str, title: &str, app_id: &str) -> bool {
     if query.trim().is_empty() {

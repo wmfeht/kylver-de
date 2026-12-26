@@ -17,11 +17,6 @@ fn parse_ini_section_header(trimmed: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Section-aware INI updater preserving comments, blank lines, trailing inline comments on
-/// section headers (`[Settings] # comment` or `[Settings] ; comment`), unrelated sections, and
-/// unrelated keys (for GTK `settings.ini`, `qt5ct.conf`, `qt6ct.conf`, `kdeglobals`, etc.).
-///
-/// Repeated invocations with identical inputs are strictly idempotent.
 #[must_use]
 pub fn apply_ini_merge(
     existing: Option<&str>,

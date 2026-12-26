@@ -62,24 +62,14 @@ impl ServiceHubInner {
 }
 
 impl ServiceHub {
-    /// Reloads `shell.toml` from disk (keeping the previous config if the file is malformed) and
-    /// wakes [`ServiceSlice::Config`] subscribers when values change.
     pub fn reload_config(&self) -> ShellConfig {
         self.inner.reload_config()
     }
 
-    /// Replaces the in-memory [`ShellConfig`] snapshot directly (without touching disk) and wakes
-    /// [`ServiceSlice::Config`] subscribers when values change.
     pub fn set_config(&self, config: ShellConfig) {
         self.inner.apply_config(&config);
     }
 
-    /// Mutates the active [`ShellConfig`], persists it atomically to `shell.toml` when a config
-    /// path is configured, updates dependent services, and wakes [`ServiceSlice::Config`]
-    /// subscribers.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if saving `shell.toml` fails.
     pub fn update_config<F>(&self, mutate: F) -> Result<ShellConfig, ServiceError>
     where
         F: FnOnce(&mut ShellConfig),
@@ -96,11 +86,6 @@ impl ServiceHub {
         Ok(next)
     }
 
-    /// Enables or disables idle inhibition (`stay_awake`), persisting the stay-awake indicator
-    /// flag file when configured and immediately waking [`ServiceSlice::Idle`] subscribers.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if updating the stay-awake flag file fails.
     pub fn set_stay_awake(&self, enabled: bool) -> Result<IdleSnapshot, ServiceError> {
         let handle = self.inner.runtime_handle.clone();
         let idle = self.inner.idle.clone();

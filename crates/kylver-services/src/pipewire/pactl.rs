@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! PulseAudio compatibility JSON decoding.
 use super::{
     AudioDevice, AudioStream, AudioStreamDirection, ServiceError, clamp_volume, volume_to_percent,
 };
@@ -22,10 +21,6 @@ fn pactl_id(entry: &serde_json::Value) -> Option<u32> {
         })
 }
 
-/// Parses `pactl --format=json list sinks` or `list sources` output into [`AudioDevice`] entries.
-///
-/// # Errors
-/// Returns [`ServiceError::Json`] if `raw` is not valid JSON.
 pub fn parse_pactl_devices_json(
     raw: &str,
     default_name: Option<&str>,
@@ -95,11 +90,6 @@ pub fn parse_pactl_devices_json(
     Ok(devices)
 }
 
-/// Parses `pactl --format=json list sink-inputs` or `list source-outputs` into [`AudioStream`]
-/// entries.
-///
-/// # Errors
-/// Returns [`ServiceError::Json`] if `raw` is not valid JSON.
 pub fn parse_pactl_streams_json(
     raw: &str,
     direction: AudioStreamDirection,

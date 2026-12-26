@@ -5,8 +5,6 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Checks whether `path` resolves (following symlinks via `std::fs::metadata`) to a regular file
-/// with at least one Unix execute permission bit (`mode & 0o111 != 0`).
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -19,12 +17,6 @@ fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
-/// Scans an explicit list of directories in pure Rust, returning deduplicated executable basenames
-/// sorted alphabetically.
-///
-/// Symlinks are followed via [`std::fs::metadata`] so symlinked system binaries (e.g.
-/// `/usr/bin/sh`) are indexed properly, while broken symlinks, directories, and non-executable
-/// files are ignored cleanly.
 #[must_use]
 pub fn scan_path_executables_from(dirs: &[PathBuf]) -> Vec<String> {
     let mut names = BTreeSet::new();
@@ -65,23 +57,18 @@ fn scan_path_executables_from_os(path_var: Option<&OsStr>) -> Vec<String> {
     scan_path_executables_from(&dirs)
 }
 
-/// Scans directories listed in the current process `PATH` environment variable and returns
-/// deduplicated executable basenames sorted alphabetically.
 #[must_use]
 pub fn scan_path_executables() -> Vec<String> {
     let path_var = std::env::var_os("PATH");
     scan_path_executables_from_os(path_var.as_deref())
 }
 
-/// Cached, refreshable sorted index of executable basenames discovered on `$PATH`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PathExecutableIndex {
     executables: Vec<String>,
 }
 
 impl PathExecutableIndex {
-    /// Creates an index from an explicit list of executable names, deduplicating and sorting
-    /// alphabetically.
     #[must_use]
     pub fn new(executables: Vec<String>) -> Self {
         let deduped: BTreeSet<String> = executables
@@ -96,7 +83,6 @@ impl PathExecutableIndex {
         }
     }
 
-    /// Scans `dirs` to build a deterministic [`PathExecutableIndex`].
     #[must_use]
     pub fn scan_from(dirs: &[PathBuf]) -> Self {
         Self {
@@ -104,7 +90,6 @@ impl PathExecutableIndex {
         }
     }
 
-    /// Scans the current process `PATH` environment variable.
     #[must_use]
     pub fn scan_env() -> Self {
         Self {
@@ -112,35 +97,29 @@ impl PathExecutableIndex {
         }
     }
 
-    /// Re-scans `dirs` in place.
     pub fn refresh_from(&mut self, dirs: &[PathBuf]) {
         self.executables = scan_path_executables_from(dirs);
     }
 
-    /// Re-scans the current process `PATH` environment variable in place.
     pub fn refresh_env(&mut self) {
         self.executables = scan_path_executables();
     }
 
-    /// Returns the sorted, deduplicated slice of indexed executable basenames.
     #[must_use]
     pub fn executables(&self) -> &[String] {
         &self.executables
     }
 
-    /// Returns the number of indexed executables.
     #[must_use]
     pub fn len(&self) -> usize {
         self.executables.len()
     }
 
-    /// Returns `true` when no executables are indexed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.executables.is_empty()
     }
 
-    /// Consumes this index and returns the sorted vector of executable basenames.
     #[must_use]
     pub fn into_vec(self) -> Vec<String> {
         self.executables

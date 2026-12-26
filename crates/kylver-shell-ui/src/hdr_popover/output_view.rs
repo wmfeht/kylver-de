@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Display Output tab view builder for [`super::HdrPopoverSurface`].
-
 use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::{PanelStyle, SegmentOption};
 use kylver_tokens::hdr::{

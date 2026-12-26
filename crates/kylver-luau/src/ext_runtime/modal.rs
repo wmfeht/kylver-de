@@ -3,7 +3,6 @@
 use super::*;
 
 impl ExtensionManager {
-    /// Resolves a modal extension ID or `[modal].commands` alias to its canonical extension ID.
     #[must_use]
     pub fn resolve_modal_id(&self, id_or_command: &str) -> Option<String> {
         let needle = id_or_command.trim();
@@ -25,7 +24,6 @@ impl ExtensionManager {
         None
     }
 
-    /// Returns the effective [`ModalSpec`] for a loaded modal extension, if any.
     #[must_use]
     pub fn modal_spec(&self, ext_id: &str) -> Option<ModalSpec> {
         self.extensions
@@ -33,11 +31,6 @@ impl ExtensionManager {
             .and_then(|ext| ext.handle.modal_spec())
     }
 
-    /// Invokes a modal extension's optional `on_open(state, args, modal_ctx)` hook.
-    ///
-    /// Returns `None` if the extension does not exist, is not active, or threw an error;
-    /// returns `Some(ModalOpenOutcome)` on normal completion (with `cancel = false` if `on_open`
-    /// is omitted or returns `nil`).
     pub fn on_modal_open(
         &mut self,
         ext_id: &str,
@@ -50,7 +43,6 @@ impl ExtensionManager {
         out
     }
 
-    /// Invokes a modal extension's optional `on_close(state, reason)` hook.
     pub fn on_modal_close(&mut self, ext_id: &str, reason: &str) {
         if let Some(ext) = self.extensions.get_mut(ext_id) {
             ext.handle.try_on_modal_close(reason);
@@ -58,16 +50,10 @@ impl ExtensionManager {
         }
     }
 
-    /// Dispatches a keyboard event to a modal extension's optional
-    /// `on_key(state, key_event) -> boolean?`.
-    ///
-    /// Returns `true` if the extension consumed the key event, `false` otherwise.
     pub fn on_modal_key(&mut self, ext_id: &str, key_event: serde_json::Value) -> bool {
         self.on_modal_key_with_reveal(ext_id, key_event).0
     }
 
-    /// Dispatches `on_key` and returns the handled flag and optional element key to scroll
-    /// into view. Returning `true, key` requests a reveal only for this keyboard event.
     pub fn on_modal_key_with_reveal(
         &mut self,
         ext_id: &str,

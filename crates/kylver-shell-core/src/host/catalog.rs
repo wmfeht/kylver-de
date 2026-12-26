@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Build the launcher catalog and transfer changes to the compositor by file descriptor.
-
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -17,8 +15,6 @@ use rustix::fs::{MemfdFlags, memfd_create};
 use super::HostRuntime;
 use super::transport::HostTransport;
 
-/// Extracts the executable basename from a parsed `.desktop` `Exec=` argv, skipping leading
-/// `env` / `KEY=VALUE` wrapper tokens.
 fn extract_exec_basename(exec_argv: &[String]) -> String {
     for tok in exec_argv {
         let trimmed = tok.trim();
@@ -41,10 +37,6 @@ fn extract_exec_basename(exec_argv: &[String]) -> String {
         .to_owned()
 }
 
-/// Builds a deterministic sorted list of [`AppCatalogWireEntry`] items from the live
-/// [`ShellSnapshot::launcher`] state (all installed desktop applications in `apps` and `menu_tree`,
-/// incorporating Start Menu pins, recent command-history rank, resolved icon paths, and fallback
-/// `exec_argv`) for `kylver_shell_manager_v1.sync_app_catalog_fd` (protocol v6).
 #[must_use]
 pub fn build_app_catalog(snapshot: &ShellSnapshot) -> Vec<AppCatalogWireEntry> {
     let launcher = &snapshot.launcher;

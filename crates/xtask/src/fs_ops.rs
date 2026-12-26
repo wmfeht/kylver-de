@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Safe, atomic filesystem operations and managed-file protection helpers.
-//!
-//! All file and directory writes stage content in a sibling temporary path inside the destination
-//! parent directory before renaming into place, ensuring same-filesystem atomicity and leaving no
-//! stray staging or backup directories on either success or failure.
-
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -14,43 +8,30 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 
-/// Marker line written to every Kylver-managed unit, D-Bus activation file, and user desktop entry.
 pub const MANAGED_MARKER: &str = "# managed-by: kylver";
 
-/// Default POSIX permission mode for installed executables.
 pub const MODE_EXECUTABLE: u32 = 0o755;
 
-/// Default POSIX permission mode for installed non-executable data, unit, desktop, and D-Bus files.
 pub const MODE_DATA_FILE: u32 = 0o644;
 
-/// Default POSIX permission mode for installed directories.
 pub const MODE_DIR: u32 = 0o755;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Result of attempting to install a managed file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedWriteOutcome {
-    /// File was created or updated atomically.
     Written,
-    /// Existing managed file already had identical bytes and permissions.
     Unchanged,
-    /// Existing path was not managed by Kylver (or was a symlink/directory) and was left untouched.
     SkippedUnmanaged,
 }
 
-/// Result of attempting to remove a managed file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedRemoveOutcome {
-    /// Managed file existed and was removed.
     Removed,
-    /// Path did not exist.
     Missing,
-    /// Existing path was not managed by Kylver (or was a symlink/directory) and was left untouched.
     PreservedUnmanaged,
 }
 
-/// RAII guard that removes a staging file or directory unless explicitly disarmed.
 struct TempPathGuard {
     path: PathBuf,
     is_dir: bool,
@@ -84,14 +65,11 @@ impl Drop for TempPathGuard {
     }
 }
 
-/// Returns `true` if `path` exists (including dangling symlinks).
 #[must_use]
 pub fn path_exists_or_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-/// Returns `true` iff `path` is a regular file (not a symlink or directory) containing an exact
-/// line equal to [`MANAGED_MARKER`].
 pub fn is_managed_file(path: &Path) -> Result<bool> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -164,10 +142,6 @@ fn regular_file_with_mode(target: &Path, mode: u32) -> bool {
         && (meta.permissions().mode() & 0o777) == (mode & 0o777)
 }
 
-/// Atomically writes `bytes` to `target` with exact POSIX `mode` (e.g. `0o644` or `0o755`).
-///
-/// Returns `Ok(true)` if the file was written or replaced, or `Ok(false)` if an existing regular
-/// file at `target` already had identical contents and permissions.
 pub fn atomic_write_file(target: &Path, bytes: &[u8], mode: u32) -> Result<bool> {
     if regular_file_with_mode(target, mode) && fs::read(target).ok().as_deref() == Some(bytes) {
         return Ok(false);
@@ -204,16 +178,11 @@ pub fn atomic_write_file(target: &Path, bytes: &[u8], mode: u32) -> Result<bool>
     Ok(true)
 }
 
-/// Atomically installs a binary from `src` to `dst` with mode `0o755`.
-///
-/// Staging in `dst.parent()` and renaming avoids `ETXTBSY` when replacing a running executable.
 pub fn atomic_install_binary(src: &Path, dst: &Path) -> Result<bool> {
     let bytes = fs::read(src).with_context(|| format!("read binary {}", src.display()))?;
     atomic_write_file(dst, &bytes, MODE_EXECUTABLE)
 }
 
-/// Installs a Kylver-managed file with mode `0o644`, refusing to overwrite an existing unmanaged
-/// user file or symlink.
 pub fn install_managed_file(target: &Path, content: &str) -> Result<ManagedWriteOutcome> {
     if path_exists_or_symlink(target) && !is_managed_file(target)? {
         return Ok(ManagedWriteOutcome::SkippedUnmanaged);
@@ -227,7 +196,6 @@ pub fn install_managed_file(target: &Path, content: &str) -> Result<ManagedWrite
     }
 }
 
-/// Removes a Kylver-managed file only if it carries [`MANAGED_MARKER`].
 pub fn remove_managed_file(target: &Path) -> Result<ManagedRemoveOutcome> {
     if !path_exists_or_symlink(target) {
         return Ok(ManagedRemoveOutcome::Missing);
@@ -287,12 +255,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Atomically replaces directory `dst` with a fresh copy of `src` using a sibling staging
-/// directory and backup/rollback swap.
-///
-/// Stale files in `dst` are removed completely while ensuring `dst` is restored if the swap fails.
-/// If both the swap and rollback fail, the backup directory is preserved on disk and its path is
-/// included in the returned error.
 pub fn atomic_sync_dir(src: &Path, dst: &Path) -> Result<()> {
     atomic_sync_dir_with_rename(src, dst, |from, to| fs::rename(from, to))
 }
@@ -385,9 +347,6 @@ where
     Ok(())
 }
 
-/// Joins an absolute or relative POSIX prefix (such as `/usr`) beneath a staging `destdir`.
-///
-/// Unlike `Path::join`, this strips any leading `/` from `prefix` so `destdir` is never discarded.
 #[must_use]
 pub fn join_destdir(destdir: &Path, prefix: &Path) -> PathBuf {
     let stripped = prefix.strip_prefix("/").unwrap_or(prefix);

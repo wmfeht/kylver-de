@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! In-process Wayland clients used by the end-to-end suite.
 use super::*;
 
 // Keep the registry and both ends of the socket alive for the whole run.

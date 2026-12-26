@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Server-side `zwp_virtual_keyboard_manager_v1` / `zwp_virtual_keyboard_v1` handler that routes
-//! virtual-keyboard keystrokes through [`KylverState::handle_key_event`] (compositor keybinds,
-//! lock-screen isolation, idle tracking) while preserving custom XKB keymaps (e.g. `wtype`),
-//! avoiding IME grab recursion, and cleanly releasing held keys and restoring physical keyboard
-//! modifiers and keymap when a virtual keyboard is destroyed or disconnects.
-
 mod keymap;
 mod keys;
 mod modifiers;
@@ -45,19 +39,15 @@ use crate::{focus::FocusTarget, state::KylverState};
 
 const MANAGER_VERSION: u32 = 1;
 
-/// Upper bound on keymap file size accepted over `zwp_virtual_keyboard_v1::keymap` (4 MiB).
 pub const MAX_VIRTUAL_KEYMAP_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum number of simultaneously tracked pressed keys per `zwp_virtual_keyboard_v1` instance.
 pub const MAX_TRACKED_VK_PRESSED_KEYS: usize = 64;
 
-/// Server-side `zwp_virtual_keyboard_manager_v1` global handle.
 #[derive(Debug)]
 pub struct VirtualKeyboardManagerState {
     global: GlobalId,
 }
 
-/// Global user data storing the client visibility filter for `zwp_virtual_keyboard_manager_v1`.
 pub struct VirtualKeyboardManagerGlobalData {
     filter: Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>,
 }
@@ -70,7 +60,6 @@ impl fmt::Debug for VirtualKeyboardManagerGlobalData {
 }
 
 impl VirtualKeyboardManagerState {
-    /// Registers the `zwp_virtual_keyboard_manager_v1` global with client filter `filter`.
     #[must_use]
     pub fn new<D, F>(display: &DisplayHandle, filter: F) -> Self
     where
@@ -88,29 +77,23 @@ impl VirtualKeyboardManagerState {
         Self { global }
     }
 
-    /// Returns the registered `GlobalId` for `zwp_virtual_keyboard_manager_v1`.
     #[must_use]
     pub fn global(&self) -> GlobalId {
         self.global.clone()
     }
 }
 
-/// Monotonic compositor-internal identifier for a live `zwp_virtual_keyboard_v1` resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VirtualKeyboardId(u64);
 
-/// Wayland resource user data attached to each `zwp_virtual_keyboard_v1` object.
 #[derive(Debug, Clone, Copy)]
 pub struct VirtualKeyboardUserData {
     id: VirtualKeyboardId,
 }
 
-/// Modifier state contributed by a single `zwp_virtual_keyboard_v1` instance.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct VirtualModifiers {
     mods: ModifiersState,
-    /// Optional explicit non-zero (or custom-keymap) layout group selected by this virtual
-    /// keyboard via `zwp_virtual_keyboard_v1::modifiers`.
     group: Option<u32>,
 }
 
@@ -151,39 +134,26 @@ impl fmt::Debug for PhysicalKeymapCache {
     }
 }
 
-/// Compositor-side runtime registry tracking active `zwp_virtual_keyboard_v1` instances, their
-/// custom keymaps, held keys, and modifier contributions alongside the seat's physical state.
 #[derive(Debug, Default)]
 pub struct VirtualKeyboardRegistry {
     next_id: u64,
     instances: HashMap<VirtualKeyboardId, VirtualKeyboardInstance>,
-    /// Currently installed custom virtual keyboard `(id, keymap_generation, owned_by_ime_client)`
-    /// on `state.keyboard`, or `None` when the physical seat keymap is active.
     active_virtual_keymap: Option<(VirtualKeyboardId, u64, bool)>,
-    /// Cached canonical physical XKB keymap string + compiled `xkb::Keymap` (invalidated whenever
-    /// `XkbRuntimeState::apply_keyboard_config` installs a new physical config).
     physical_keymap_cache: Option<PhysicalKeymapCache>,
-    /// Last known modifier state of the physical seat keyboard so destroying a virtual keyboard
-    /// restores physical held modifiers and locks (`CapsLock` / `NumLock`) cleanly.
     physical_mods: ModifiersState,
 }
 
 impl VirtualKeyboardRegistry {
-    /// Creates an empty [`VirtualKeyboardRegistry`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns `true` when a custom `zwp_virtual_keyboard_v1` keymap is currently installed on
-    /// `state.keyboard` instead of the seat's physical keymap.
     #[must_use]
     pub const fn has_active_virtual_keymap(&self) -> bool {
         self.active_virtual_keymap.is_some()
     }
 
-    /// Returns `true` when a custom virtual keymap owned by the active IME client is installed
-    /// while an IME keyboard grab is active (avoiding per-keystroke keymap ping-pong).
     #[must_use]
     pub fn is_active_keymap_held_by_ime_grab(&self, state: &KylverState) -> bool {
         self.active_virtual_keymap
@@ -191,20 +161,16 @@ impl VirtualKeyboardRegistry {
             && crate::ime::has_ime_keyboard_grab(state)
     }
 
-    /// Returns the number of currently live `zwp_virtual_keyboard_v1` instances.
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.instances.len()
     }
 
-    /// Returns `true` if any live `zwp_virtual_keyboard_v1` instance currently holds `keycode`.
     #[must_use]
     pub fn any_holds_key(&self, keycode: Keycode) -> bool {
         self.instances.values().any(|inst| inst.holds_key(keycode))
     }
 
-    /// Returns `true` if any live `zwp_virtual_keyboard_v1` instance currently contributes any
-    /// active modifier bit or layout group override.
     #[must_use]
     pub fn has_active_vk_modifiers(&self) -> bool {
         self.instances.values().any(|inst| {
@@ -212,7 +178,6 @@ impl VirtualKeyboardRegistry {
         })
     }
 
-    /// Allocates and registers a new virtual keyboard instance, returning its [`VirtualKeyboardId`].
     fn allocate_instance(&mut self, client_id: ClientId, valid_seat: bool) -> VirtualKeyboardId {
         self.next_id = self.next_id.wrapping_add(1);
         let id = VirtualKeyboardId(self.next_id);
@@ -232,36 +197,24 @@ impl VirtualKeyboardRegistry {
         id
     }
 
-    /// Records the physical keyboard's current modifier state snapshot.
     pub fn set_physical_mods(&mut self, mods: ModifiersState) {
         self.physical_mods = mods;
     }
 
-    /// Updates only the active physical layout group without clobbering
-    /// physical modifier or lock flags (`CapsLock`, `NumLock`).
     pub fn set_physical_layout_group(&mut self, group: u32) {
         self.physical_mods.serialized.layout_effective = group;
     }
 
-    /// Clears the cached physical keymap and active virtual keymap marker after
-    /// `XkbRuntimeState::apply_keyboard_config` installs a new physical keymap onto `state.keyboard`.
     pub fn on_physical_keymap_reconfigured(&mut self, physical_mods: ModifiersState) {
         self.physical_keymap_cache = None;
         self.active_virtual_keymap = None;
         self.physical_mods = physical_mods;
     }
 
-    /// Marks the active virtual keymap as cleared (for example after restoring the physical keymap).
     pub fn clear_active_virtual_keymap(&mut self) {
         self.active_virtual_keymap = None;
     }
 
-    /// Updates the cached physical modifiers after a physical key event completes.
-    ///
-    /// When no virtual keyboard currently contributes modifiers, this copies `live_keyboard_mods`
-    /// in O(1). When a virtual keyboard *does* have active modifiers, it recomputes the exact
-    /// physical modifier state from `physical_pressed_keys` plus preserved physical locks so
-    /// virtual modifiers never bleed into the cached physical state.
     pub fn sync_physical_mods_after_physical_key(
         &mut self,
         live_keyboard_mods: ModifiersState,
@@ -315,8 +268,6 @@ impl VirtualKeyboardRegistry {
         }
     }
 
-    /// Computes the union of [`Self::physical_mods`] and all currently live virtual keyboards'
-    /// active modifier flags.
     fn effective_modifiers(&self) -> ModifiersState {
         let mut combined = self.physical_mods;
         for inst in self.instances.values() {
@@ -325,7 +276,6 @@ impl VirtualKeyboardRegistry {
         combined
     }
 
-    /// Resolves the effective layout group to apply on `state.keyboard`.
     fn effective_layout_group(&self, physical_active_layout: u32) -> u32 {
         if let Some((active_id, _, _)) = self.active_virtual_keymap
             && let Some(inst) = self.instances.get(&active_id)
@@ -343,7 +293,6 @@ impl VirtualKeyboardRegistry {
     }
 }
 
-/// Combines two [`ModifiersState`] flag sets with logical OR.
 const fn or_modifier_flags(a: ModifiersState, b: ModifiersState) -> ModifiersState {
     ModifiersState {
         ctrl: a.ctrl || b.ctrl,
@@ -362,8 +311,6 @@ const fn merge_level_shifts(mut a: ModifiersState, b: ModifiersState) -> Modifie
     a
 }
 
-/// Cleans up IME-echoed virtual key tracking and restores the physical keymap if an IME-owned
-/// virtual keymap was installed when an active `zwp_input_method_keyboard_grab_v2` ends.
 pub(crate) fn on_ime_keyboard_grab_ended(state: &mut KylverState) {
     for inst in state.virtual_keyboards.instances.values_mut() {
         inst.forget_ime_echoes();
@@ -377,9 +324,6 @@ pub(crate) fn on_ime_keyboard_grab_ended(state: &mut KylverState) {
     }
 }
 
-/// Idempotently releases every key held by `vk_id`, restores the physical keymap if `vk_id`'s
-/// custom keymap was active, and resets seat modifiers back to the physical keyboard state (plus
-/// any remaining live virtual keyboards).
 fn cleanup_virtual_keyboard(state: &mut KylverState, vk_id: VirtualKeyboardId) {
     let Some(removed) = state.virtual_keyboards.instances.remove(&vk_id) else {
         return;

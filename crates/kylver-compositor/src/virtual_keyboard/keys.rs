@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-device key tracking and first-press / last-release delivery to the seat.
-
 use smithay::{
     backend::input::{KeyState, Keycode},
     input::keyboard::{FilterResult, xkb},
@@ -20,11 +18,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyOrigin {
     Virtual,
-    /// Seat XKB already saw the physical transition. Remember whether to sync modifiers on
-    /// release even if the IME omits explicit `zwp_virtual_keyboard_v1::modifiers` updates.
-    ImeEcho {
-        mods_changed: bool,
-    },
+    ImeEcho { mods_changed: bool },
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Overview v2 section headers, window labels, ghost launcher cards, and HUD decoration sync.
-
 use std::collections::{HashMap, HashSet};
 
 use kylver_core::{

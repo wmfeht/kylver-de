@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Live `libinput` device classification, per-device configuration resolution, hardware setting
-//! application, and hotplug tracking registry.
-//!
-//! Hardware classification ([`classify_device_kind`]) and layered per-device setting resolution
-//! ([`resolve_device_settings`]) are 100% pure functions over [`DeviceMetadata`] and
-//! [`InputConfig`], allowing exhaustive unit testing without real `/dev/input` hardware.
-
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -19,7 +12,6 @@ use kylver_tokens::{
 use smithay::reexports::input::{self, DeviceCapability, DeviceConfigError, DeviceConfigResult};
 use tracing::{debug, warn};
 
-/// All `libinput` capabilities queried when classifying a connected hardware device.
 const ALL_DEVICE_CAPABILITIES: [DeviceCapability; 7] = [
     DeviceCapability::Keyboard,
     DeviceCapability::Pointer,
@@ -30,34 +22,22 @@ const ALL_DEVICE_CAPABILITIES: [DeviceCapability; 7] = [
     DeviceCapability::Switch,
 ];
 
-/// Identity 2×3 affine touch calibration matrix (`[a, b, c, d, e, f]`).
 const IDENTITY_CALIBRATION_MATRIX: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
-/// Classified hardware category of a `libinput` input device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeviceKind {
-    /// Keyboard device.
     Keyboard,
-    /// Multi-touch touchpad (pointer capability with tap-to-click support).
     Touchpad,
-    /// Standard mouse, trackball, trackpoint, or external pointing device.
     Pointer,
-    /// Direct touchscreen digitizer.
     Touch,
-    /// Graphics tablet stylus / pen tool.
     TabletTool,
-    /// Graphics tablet ExpressKeys / pad buttons.
     TabletPad,
-    /// Dedicated gesture-only device.
     Gesture,
-    /// Hardware switch (e.g. laptop lid or tablet-mode switch).
     Switch,
-    /// Device with no recognized `libinput` capability.
     Unknown,
 }
 
 impl DeviceKind {
-    /// Returns the canonical lowercase string stored in [`InputDeviceSummary::kind`].
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -80,21 +60,6 @@ impl fmt::Display for DeviceKind {
     }
 }
 
-/// Pure classifier mapping a device's `libinput` capabilities and tap finger count to a
-/// [`DeviceKind`].
-///
-/// Many physical input devices advertise multiple capabilities simultaneously (for example,
-/// gaming mice advertising both `Pointer` and `Keyboard` for macro keys, or touchpads advertising
-/// `Pointer` + `Gesture`). Classification resolves these deterministically by most-specific
-/// primary input role:
-/// 1. `TabletTool`
-/// 2. `TabletPad`
-/// 3. `Touch`
-/// 4. `Pointer` (`Touchpad` when `tap_finger_count > 0`, otherwise `Pointer`)
-/// 5. `Keyboard`
-/// 6. `Gesture`
-/// 7. `Switch`
-/// 8. `Unknown`
 #[must_use]
 pub fn classify_device_kind(caps: &[DeviceCapability], tap_finger_count: u32) -> DeviceKind {
     let priority = [
@@ -113,27 +78,18 @@ pub fn classify_device_kind(caps: &[DeviceCapability], tap_finger_count: u32) ->
     }
 }
 
-/// Static hardware metadata extracted from a connected `libinput` device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceMetadata {
-    /// Kernel sysfs device name (e.g. `"event4"`).
     pub sysname: String,
-    /// Human-readable hardware device name reported by the kernel/driver.
     pub name: String,
-    /// Classified device kind.
     pub kind: DeviceKind,
-    /// USB/PCI vendor identifier (`0` when unknown).
     pub vendor_id: u32,
-    /// USB/PCI product identifier (`0` when unknown).
     pub product_id: u32,
-    /// Whether the device supports tap-to-click configuration.
     pub tap_supported: bool,
-    /// Whether the device supports natural scrolling configuration.
     pub natural_scroll_supported: bool,
 }
 
 impl DeviceMetadata {
-    /// Extracts [`DeviceMetadata`] from a live `libinput` [`input::Device`] handle.
     #[must_use]
     pub fn from_libinput_device(device: &input::Device) -> Self {
         let mut caps = Vec::with_capacity(ALL_DEVICE_CAPABILITIES.len());
@@ -156,8 +112,6 @@ impl DeviceMetadata {
         }
     }
 
-    /// Builds an IPC [`InputDeviceSummary`] combining this device's hardware metadata with its
-    /// resolved Wayland output mapping.
     #[must_use]
     pub fn to_summary(&self, mapped_output: Option<String>) -> InputDeviceSummary {
         InputDeviceSummary {
@@ -173,44 +127,23 @@ impl DeviceMetadata {
     }
 }
 
-/// Effective per-device settings produced by [`resolve_device_settings`].
-///
-/// Optional `libinput` knobs remain `None` when not applicable to the device's base class and not
-/// explicitly specified by a matching `[[device]]` override block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedDeviceSettings {
-    /// Tap-to-click enablement.
     pub tap: Option<bool>,
-    /// Multi-finger tap button mapping (`lrm` or `lmr`).
     pub tap_button_map: Option<TapButtonMap>,
-    /// Tap-and-drag enablement.
     pub tap_and_drag: Option<bool>,
-    /// Tap drag-lock enablement.
     pub tap_drag_lock: Option<bool>,
-    /// Natural (inverted) scroll direction.
     pub natural_scroll: Option<bool>,
-    /// Clickpad physical click method.
     pub click_method: Option<ClickMethod>,
-    /// Virtual scroll trigger method.
     pub scroll_method: Option<ScrollMethod>,
-    /// Disable-while-typing enablement.
     pub dwt: Option<bool>,
-    /// Disable-while-trackpointing enablement (retained for forward compatibility with
-    /// `libinput` 1.21+ bindings).
     pub dwtp: Option<bool>,
-    /// Pointer acceleration speed clamped into `-1.0..=1.0`.
     pub accel_speed: Option<f64>,
-    /// Pointer acceleration profile (`adaptive` or `flat`).
     pub accel_profile: Option<AccelProfile>,
-    /// Middle-button emulation enablement.
     pub middle_emulation: Option<bool>,
-    /// Left-handed button swap enablement.
     pub left_handed: Option<bool>,
-    /// Compositor-applied scroll delta multiplier clamped into `0.1..=10.0`.
     pub scroll_factor: f64,
-    /// Optional Wayland output connector name mapped to this touchscreen or graphics tablet.
     pub mapped_output: Option<String>,
-    /// Optional validated finite 2×3 affine calibration matrix `[a, b, c, d, e, f]`.
     pub calibration_matrix: Option<[f32; 6]>,
 }
 
@@ -237,17 +170,6 @@ impl Default for ResolvedDeviceSettings {
     }
 }
 
-/// Evaluates whether a `[[device]]` override block matches the given [`DeviceMetadata`].
-///
-/// An override must specify at least one non-empty match criterion (`match_name`, `sysname`,
-/// `vendor_id`, or `product_id`); an override with zero criteria never matches so an incomplete
-/// configuration block cannot accidentally mutate every attached device. When one or more
-/// criteria are present, every specified criterion must match:
-/// - `match_name` matches `meta.name` via case-insensitive `*`/`?` globbing
-///   ([`device_pattern_matches`]).
-/// - `sysname` matches `meta.sysname` via case-insensitive `*`/`?` globbing
-///   ([`device_pattern_matches`]).
-/// - `vendor_id` and `product_id` match exact numeric USB/PCI identifiers.
 #[must_use]
 pub fn device_override_matches(override_cfg: &DeviceOverrideConfig, meta: &DeviceMetadata) -> bool {
     let name = non_blank(override_cfg.match_name.as_deref());
@@ -267,19 +189,6 @@ fn non_blank(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// Purely resolves effective per-device `libinput` and compositor settings for `meta` from
-/// `config`.
-///
-/// Resolution begins from:
-/// - `config.touchpad` for [`DeviceKind::Touchpad`],
-/// - `config.pointer` for [`DeviceKind::Pointer`], or
-/// - neutral defaults (`scroll_factor = 1.0`, all optional knobs `None`) for keyboards,
-///   touchscreens, graphics tablets, gesture-only devices, switches, and unknown devices.
-///
-/// Every matching `[[device]]` block in `config.devices` is then overlaid in declaration order so
-/// later blocks override earlier ones while preserving untouched fields. Numeric ranges and
-/// calibration matrices are sanitized defensively even when `config` was constructed without
-/// calling [`InputConfig::normalized`].
 #[must_use]
 pub fn resolve_device_settings(
     config: &InputConfig,
@@ -371,15 +280,6 @@ impl ResolvedDeviceSettings {
     }
 }
 
-/// Applies resolved settings to a live `libinput` [`input::Device`], guarding every setter with
-/// its corresponding capability check.
-///
-/// Non-fatal `DeviceConfigError::Unsupported` responses are logged at `debug!` and
-/// `DeviceConfigError::Invalid` responses are logged at `warn!`.
-///
-/// Note: `dwtp` (disable-while-trackpointing) is resolved on [`ResolvedDeviceSettings`] for schema
-/// completeness, while Smithay 0.7 compiles `input` with the `libinput_1_19` feature set (prior to
-/// `libinput_1_21` where `config_dwtp_*` bindings were introduced).
 pub fn apply_settings_to_libinput_device(
     device: &mut input::Device,
     settings: &ResolvedDeviceSettings,
@@ -574,7 +474,6 @@ fn apply_calibration(device: &mut input::Device, matrix: Option<[f32; 6]>) {
     );
 }
 
-/// Internal entry stored per connected `libinput` device inside [`DeviceRegistry`].
 #[derive(Debug)]
 struct TrackedDevice {
     device: input::Device,
@@ -582,25 +481,17 @@ struct TrackedDevice {
     settings: ResolvedDeviceSettings,
 }
 
-/// Live registry of connected `libinput` devices keyed deterministically by kernel sysname.
-///
-/// Handles hotplug registration/removal, immediate per-device configuration application, live
-/// `input.toml` reconfiguration across all connected devices, and fast lookup of cached
-/// `scroll_factor` and `mapped_output` values on hot input event paths.
 #[derive(Debug, Default)]
 pub struct DeviceRegistry {
     devices: BTreeMap<String, TrackedDevice>,
 }
 
 impl DeviceRegistry {
-    /// Creates an empty [`DeviceRegistry`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers a newly added `libinput` device, immediately resolves and applies `config`,
-    /// stores the live handle keyed by sysname, and returns its IPC [`InputDeviceSummary`].
     pub fn on_device_added(
         &mut self,
         mut device: input::Device,
@@ -623,22 +514,14 @@ impl DeviceRegistry {
         summary
     }
 
-    /// Removes a disconnected `libinput` device from the registry, returning `true` if it was
-    /// previously tracked.
     pub fn on_device_removed(&mut self, device: &input::Device) -> bool {
         self.remove_by_sysname(device.sysname())
     }
 
-    /// Removes a tracked device by kernel sysname (e.g. `"event4"`), returning `true` if an entry
-    /// was removed.
     pub fn remove_by_sysname(&mut self, sysname: &str) -> bool {
         self.devices.remove(sysname).is_some()
     }
 
-    /// Re-resolves and re-applies `config` across every tracked `libinput` device (for live
-    /// `input.toml` reloads, `kylverctl input` mutations, and VT resume).
-    ///
-    /// Returns the number of tracked devices reconfigured.
     pub fn reapply_all(&mut self, config: &InputConfig) -> usize {
         let mut count = 0_usize;
         for tracked in self.devices.values_mut() {
@@ -650,8 +533,6 @@ impl DeviceRegistry {
         count
     }
 
-    /// Returns the resolved scroll speed multiplier for `sysname`, or `1.0`
-    /// ([`DEFAULT_SCROLL_FACTOR`]) when `sysname` is not tracked.
     #[must_use]
     pub fn scroll_factor_for_sysname(&self, sysname: &str) -> f64 {
         self.devices
@@ -661,7 +542,6 @@ impl DeviceRegistry {
             })
     }
 
-    /// Returns the resolved Wayland output connector name mapped to `sysname`, if any.
     #[must_use]
     pub fn mapped_output_for_sysname(&self, sysname: &str) -> Option<&str> {
         self.devices
@@ -669,8 +549,6 @@ impl DeviceRegistry {
             .and_then(|tracked| tracked.settings.mapped_output.as_deref())
     }
 
-    /// Returns deterministic, sysname-sorted [`InputDeviceSummary`] records for every tracked
-    /// device.
     #[must_use]
     pub fn summaries(&self) -> Vec<InputDeviceSummary> {
         self.devices
@@ -683,13 +561,11 @@ impl DeviceRegistry {
             .collect()
     }
 
-    /// Returns the number of currently tracked `libinput` devices.
     #[must_use]
     pub fn len(&self) -> usize {
         self.devices.len()
     }
 
-    /// Returns `true` if no `libinput` devices are currently tracked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.devices.is_empty()

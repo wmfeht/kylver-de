@@ -43,9 +43,6 @@ pub(super) fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// Picks a foreground ink color for a tinted pill or badge that maintains at least `3.0:1` WCAG
-/// contrast against `fill` composited over `backdrop`, preferring `preferred` before falling back
-/// to theme and high-contrast inks.
 #[must_use]
 pub fn readable_accent_ink(
     look: &KylverLook,
@@ -89,10 +86,6 @@ pub fn readable_accent_ink(
     }
 }
 
-/// Live horizontal audio level meter (`160px × 8px`) smoothly transitioning from `icon_accent`
-/// (`0–70%`) through `warning` (`70–90%`) to `danger` (`90–100%`).
-///
-/// Non-finite or out-of-range `normalized` values are clamped safely to `0.0..=1.0`.
 #[must_use]
 pub fn level_meter_bar(
     look: &KylverLook,
@@ -160,8 +153,6 @@ pub fn level_meter_bar(
     }
 }
 
-/// Compact Wi-Fi signal strength badge with optional security lock icon, guaranteeing `>= 3.0:1`
-/// WCAG contrast via [`readable_accent_ink`].
 #[must_use]
 pub fn signal_badge(look: &KylverLook, strength_pct: u8, secured: bool) -> El {
     let kit = &look.kit;
@@ -199,8 +190,6 @@ pub fn signal_badge(look: &KylverLook, strength_pct: u8, secured: bool) -> El {
     )
 }
 
-/// Compact battery level pill with charging/low status icon, guaranteeing `>= 3.0:1` WCAG
-/// contrast via [`readable_accent_ink`].
 #[must_use]
 pub fn battery_pill(look: &KylverLook, pct: u8, charging: bool) -> El {
     let c = &look.kit.c;

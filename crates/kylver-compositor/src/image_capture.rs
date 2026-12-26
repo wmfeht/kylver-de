@@ -1,27 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Modern Wayland screen capture protocols (`ext-image-capture-source-v1` and
-//! `ext-image-copy-capture-v1`) and Component 06 portal contract helpers.
-//!
-//! Advertises three privileged globals — all strictly gated by
-//! [`crate::security_context::can_view_privileged_desktop`] so sandboxed clients and clients
-//! lacking a [`crate::state::ClientState`] attachment never see or bind them:
-//! - `ext_output_image_capture_source_manager_v1` (v1)
-//! - `ext_foreign_toplevel_image_capture_source_manager_v1` (v1)
-//! - `ext_image_copy_capture_manager_v1` (v1)
-//!
-//! All capture fulfillment shares the Stage B `wgpu` capture pipeline
-//! ([`kylver_gpu::DmabufCaptureBlitter`] for zero-copy GPU-to-DMA-BUF blits and
-//! [`kylver_gpu::AsyncCaptureReadback`] + `wl_shm` writer for shared-memory buffers) plus a
-//! deterministic headless fallback. Single-window captures render through
-//! [`StageBRenderOptions::only_window`] with `exclude_capture_ui: true` so sibling windows,
-//! notifications, and shell panels never bleed into captured pixels. While the session is locked
-//! (`KylverState::capture_blocked()`), all pending and newly submitted capture frames immediately
-//! fail with [`FailureReason::Unknown`] and cursor sessions emit `leave` so zero pre-lock or
-//! lock-screen pixels or pointer positions ever leak.
-//!
-//! This module is 100% safe Rust (zero `unsafe`).
-
 mod buffer;
 mod constraints;
 mod copy;
@@ -102,27 +80,18 @@ use crate::{
     state::KylverState,
 };
 
-/// Maximum number of concurrent active `ext_image_copy_capture_session_v1` (or cursor session)
-/// instances permitted compositor-wide to prevent unbounded resource exhaustion.
 pub const MAX_IMAGE_COPY_SESSIONS: usize = 32;
 
-/// Maximum number of client `damage_buffer` rectangles retained on a single frame.
 const MAX_FRAME_DAMAGE_RECTS: usize = 64;
 
-/// Protocol version advertised for `ext_output_image_capture_source_manager_v1`,
-/// `ext_foreign_toplevel_image_capture_source_manager_v1`, and
-/// `ext_image_copy_capture_manager_v1`.
 const IMAGE_CAPTURE_PROTOCOL_VERSION: u32 = 1;
 
-/// SHM buffer formats advertised on every `ext_image_copy_capture_session_v1`.
 const SUPPORTED_SHM_FORMATS: [wl_shm::Format; 3] = [
     wl_shm::Format::Argb8888,
     wl_shm::Format::Xrgb8888,
     wl_shm::Format::Abgr8888,
 ];
 
-/// Registers the three `ext-image-capture-source-v1` and `ext-image-copy-capture-v1` Wayland
-/// globals on `display_handle`, each gated by [`can_view_privileged_desktop`].
 pub fn register_image_capture_globals(display_handle: &DisplayHandle) {
     display_handle.create_global::<KylverState, ExtOutputImageCaptureSourceManagerV1, ()>(
         IMAGE_CAPTURE_PROTOCOL_VERSION,
@@ -138,44 +107,29 @@ pub fn register_image_capture_globals(display_handle: &DisplayHandle) {
     );
 }
 
-/// Logical target referenced by an `ext_image_capture_source_v1` object.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CaptureSourceTarget {
-    /// Captures a live compositor output identified by its connector/output name.
     Output(String),
-    /// Captures an isolated single managed window (and its popups) identified by [`WindowId`].
     Toplevel(WindowId),
-    /// Target could not be resolved or was already inactive when the source was created.
     Invalid,
 }
 
-/// User data attached to each `ext_image_capture_source_v1` resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageCaptureSourceData {
-    /// Resolved capture source target.
     pub target: CaptureSourceTarget,
 }
 
-/// Monotonic identifier for an `ext_image_copy_capture_session_v1` resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ImageCopySessionId(pub u64);
 
-/// Monotonic identifier for an `ext_image_copy_capture_frame_v1` resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ImageCopyFrameId(pub u64);
 
-/// Monotonic identifier for an `ext_image_copy_capture_cursor_session_v1` resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ImageCopyCursorSessionId(pub u64);
 
-/// User data attached to each `ext_image_copy_capture_session_v1` resource.
-///
-/// Tracks whether a live `ext_image_copy_capture_frame_v1` child object currently exists via an
-/// atomic flag so `Error::DuplicateFrame` is enforced unconditionally even on immediately-stopped
-/// or cap-rejected sessions without retaining dead entries in [`ImageCopyCaptureManager`].
 #[derive(Debug)]
 pub struct ImageCopySessionData {
-    /// Monotonic identifier for this session.
     pub id: ImageCopySessionId,
     live_frame: Arc<AtomicBool>,
 }
@@ -193,15 +147,8 @@ impl ImageCopySessionData {
     }
 }
 
-/// User data attached to each `ext_image_copy_capture_frame_v1` resource.
-///
-/// Carries an optional reference to the parent session's `live_frame` atomic flag (cleared on
-/// destroy/disconnect) plus lightweight per-frame atomics so frames created on immediately-stopped
-/// sessions enforce `NoBuffer`, `InvalidBufferDamage`, `AlreadyCaptured`, and
-/// `FailureReason::Stopped` without allocating entries in [`ImageCopyCaptureManager`].
 #[derive(Debug)]
 pub struct ImageCopyFrameData {
-    /// Monotonic identifier for this frame (`ImageCopyFrameId(0)` for stopped/inert frames).
     pub id: ImageCopyFrameId,
     session_live_frame: Option<Arc<AtomicBool>>,
     stopped_has_buffer: AtomicBool,
@@ -243,13 +190,8 @@ impl ImageCopyFrameData {
     }
 }
 
-/// User data attached to each `ext_image_copy_capture_cursor_session_v1` resource.
-///
-/// Tracks `get_capture_session` invocation atomically so `Error::DuplicateSession` is enforced
-/// unconditionally even on cap-rejected or immediately-stopped cursor sessions.
 #[derive(Debug)]
 pub struct ImageCopyCursorSessionData {
-    /// Monotonic identifier for this cursor session.
     pub id: ImageCopyCursorSessionId,
     capture_session_created: AtomicBool,
 }
@@ -338,8 +280,6 @@ struct PendingAsyncShmFrame {
     timestamp: Duration,
 }
 
-/// Compositor-owned runtime managing `ext-image-capture-source-v1` and
-/// `ext-image-copy-capture-v1` sessions, cursor sessions, and damage-paced frame fulfillment.
 pub struct ImageCopyCaptureManager {
     next_session_id: u64,
     next_frame_id: u64,
@@ -359,8 +299,6 @@ impl KylverState {
         self.sync_x11_hidden_states();
     }
 
-    /// Executes due `ext-image-copy-capture-v1` frames using the Stage B `wgpu` pipeline on the
-    /// primary output (or offscreen capture target).
     pub fn process_image_copy_captures(
         &mut self,
         scene: &mut StageBSceneHost,
@@ -382,7 +320,6 @@ impl KylverState {
         );
     }
 
-    /// Multi-output aware Stage B `wgpu` fulfillment entrypoint for `ext-image-copy-capture-v1`.
     pub fn process_image_copy_captures_for_output(
         &mut self,
         scene: &mut StageBSceneHost,
@@ -463,9 +400,7 @@ impl KylverState {
 
 pub(crate) use geometry::output_transform_to_wl;
 
-// ============================================================================
 // `ext-image-capture-source-v1` Wayland Global & Resource Dispatch
-// ============================================================================
 
 impl GlobalDispatch<ExtOutputImageCaptureSourceManagerV1, ()> for KylverState {
     fn bind(
@@ -565,9 +500,7 @@ impl Dispatch<ExtImageCaptureSourceV1, ImageCaptureSourceData> for KylverState {
     }
 }
 
-// ============================================================================
 // `ext-image-copy-capture-v1` Wayland Global & Resource Dispatch
-// ============================================================================
 
 impl GlobalDispatch<ExtImageCopyCaptureManagerV1, ()> for KylverState {
     fn bind(

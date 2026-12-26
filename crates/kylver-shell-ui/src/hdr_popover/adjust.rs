@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sparse patch emission, override dot resets, preset application, and Save/Reset guards for
-//! [`HdrPopoverState`].
-
 use kylver_shell_core::ShellAction;
 use kylver_tokens::hdr::{
     ClearableF32, HdrContentPatch, HdrMetadataMode, HdrPatchField, HdrPreset, InverseToneMapMode,
@@ -59,7 +56,6 @@ pub(super) const OUTPUT_BPCS: [OutputBpc; 3] =
     [OutputBpc::Auto, OutputBpc::Bpc10, OutputBpc::Bpc12];
 
 impl HdrPopoverState {
-    /// Returns the ordered list of keyboard-focusable rows currently visible on the active tab.
     #[must_use]
     pub fn visible_rows(&self) -> Vec<HdrControlRow> {
         use HdrControlRow::*;

@@ -1,46 +1,27 @@
 // SPDX-License-Identifier: MIT
 
-//! Nested swapchain configuration, acquisition policy and surface lifetime.
-
 use kylver_gpu::{GpuError, VulkanHostContext};
 use std::sync::Arc;
 use winit::window::Window;
 
-/// Non-optimal surface acquisition outcomes returned by `wgpu::Surface::get_current_texture()`
-/// (`wgpu` [`wgpu::CurrentSurfaceTexture`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceAcquireIssue {
-    /// A texture was acquired, but the swapchain is suboptimal and should be reconfigured after
-    /// presenting.
     Suboptimal,
-    /// Swapchain configuration is outdated (`CurrentSurfaceTexture::Outdated`).
     Outdated,
-    /// Surface was lost (`CurrentSurfaceTexture::Lost`).
     Lost,
-    /// Surface acquisition timed out (`CurrentSurfaceTexture::Timeout`).
     Timeout,
-    /// Window is occluded or minimized (`CurrentSurfaceTexture::Occluded`).
     Occluded,
-    /// Validation error occurred during surface acquisition (`CurrentSurfaceTexture::Validation`).
     Validation,
 }
 
-/// Recovery action selected when acquiring the next `wgpu::SurfaceTexture` reports a
-/// [`SurfaceAcquireIssue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceAcquireAction {
-    /// Reconfigure the existing `wgpu::Surface` (`Outdated` or `Suboptimal`).
     Reconfigure,
-    /// Recreate and reconfigure the `wgpu::Surface` on the active device (`Lost` when the device
-    /// is still healthy).
     RecreateSurface,
-    /// Skip this frame without tearing down the surface or GPU context (`Timeout` or `Occluded`).
     SkipFrame,
-    /// Trigger full Stage B `GPU_LOST` recovery (when the device is lost or `Validation` fails).
     TriggerGpuLost,
 }
 
-/// Stateful tracker for `wgpu::Surface` acquire failures and recovery transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SurfaceRecoveryState {
     consecutive_skips: u32,
@@ -53,7 +34,6 @@ pub struct SurfaceRecoveryState {
 }
 
 impl SurfaceRecoveryState {
-    /// Creates a clean [`SurfaceRecoveryState`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -67,15 +47,12 @@ impl SurfaceRecoveryState {
         }
     }
 
-    /// Records a clean `CurrentSurfaceTexture::Success` acquisition.
     pub const fn record_acquire_ok(&mut self) {
         self.consecutive_skips = 0;
         self.pending_reconfigure = false;
         self.pending_surface_recreate = false;
     }
 
-    /// Classifies `issue` (given `device_lost`), updates recovery counters/flags, and returns the
-    /// [`SurfaceAcquireAction`] the frame loop should execute.
     pub const fn record_acquire_issue(
         &mut self,
         issue: SurfaceAcquireIssue,
@@ -102,20 +79,17 @@ impl SurfaceRecoveryState {
         action
     }
 
-    /// Marks a surface reconfigure pass complete.
     pub const fn record_reconfigured(&mut self) {
         self.pending_reconfigure = false;
         self.reconfigure_count = self.reconfigure_count.saturating_add(1);
     }
 
-    /// Marks a surface recreation pass complete.
     pub const fn record_surface_recreated(&mut self) {
         self.pending_surface_recreate = false;
         self.pending_reconfigure = false;
         self.surface_recreate_count = self.surface_recreate_count.saturating_add(1);
     }
 
-    /// Marks a full `GPU_LOST` recovery pass complete.
     pub const fn record_gpu_reset(&mut self) {
         self.consecutive_skips = 0;
         self.pending_reconfigure = false;
@@ -124,65 +98,42 @@ impl SurfaceRecoveryState {
         self.gpu_reset_count = self.gpu_reset_count.saturating_add(1);
     }
 
-    /// Returns whether a surface reconfigure is currently pending.
     #[must_use]
     pub const fn pending_reconfigure(&self) -> bool {
         self.pending_reconfigure
     }
 
-    /// Returns whether a surface recreation is currently pending.
     #[must_use]
     pub const fn pending_surface_recreate(&self) -> bool {
         self.pending_surface_recreate
     }
 
-    /// Returns whether a `GPU_LOST` reset is currently pending.
     #[must_use]
     pub const fn pending_gpu_lost(&self) -> bool {
         self.pending_gpu_lost
     }
 
-    /// Returns the number of consecutive skipped timeout/occluded frames since the last success.
     #[must_use]
     pub const fn consecutive_skips(&self) -> u32 {
         self.consecutive_skips
     }
 
-    /// Returns the total number of surface reconfigurations performed.
     #[must_use]
     pub const fn reconfigure_count(&self) -> u64 {
         self.reconfigure_count
     }
 
-    /// Returns the total number of surface recreations performed without full device reset.
     #[must_use]
     pub const fn surface_recreate_count(&self) -> u64 {
         self.surface_recreate_count
     }
 
-    /// Returns the total number of completed `GPU_LOST` recoveries.
     #[must_use]
     pub const fn gpu_reset_count(&self) -> u64 {
         self.gpu_reset_count
     }
 }
 
-/// Classifies a [`SurfaceAcquireIssue`] into its deterministic nested-backend recovery action.
-///
-/// A lost surface can be recreated unless the device itself was lost.
-///
-/// ```
-/// use kylver_compositor::backend::nested::{
-///     SurfaceAcquireAction, SurfaceAcquireIssue, classify_surface_issue,
-/// };
-///
-/// const ACTION: SurfaceAcquireAction = classify_surface_issue(SurfaceAcquireIssue::Lost, false);
-/// assert_eq!(ACTION, SurfaceAcquireAction::RecreateSurface);
-/// assert_eq!(
-///     classify_surface_issue(SurfaceAcquireIssue::Lost, true),
-///     SurfaceAcquireAction::TriggerGpuLost,
-/// );
-/// ```
 #[must_use]
 pub const fn classify_surface_issue(
     issue: SurfaceAcquireIssue,
@@ -203,22 +154,6 @@ pub const fn classify_surface_issue(
     }
 }
 
-/// Builds a [`wgpu::SurfaceConfiguration`] for the nested `winit` presentation surface from its
-/// [`wgpu::SurfaceCapabilities`] and physical pixel dimensions `(width, height)`.
-///
-/// Selection rules:
-/// - **Format:** prefers linear `Bgra8Unorm`, then `Rgba8Unorm`, then the first advertised format.
-/// - **Present mode:** prefers `Fifo`, then `Mailbox`, then the first advertised mode (falling
-///   back to `Fifo` if empty).
-/// - **Usage:** always includes `RENDER_ATTACHMENT`, and adds `COPY_SRC` when advertised by
-///   `surface_caps.usages`.
-/// - **Alpha mode:** prefers `Opaque`, then `Auto`, then the first advertised alpha mode (falling
-///   back to `Auto` if empty).
-/// - **Dimensions:** clamped to at least `1×1` so minimized/zero-size events never panic
-///   `wgpu::Surface::configure`.
-///
-/// # Errors
-/// Returns [`GpuError::SurfacePresent`] if `surface_caps.formats` is empty.
 pub fn build_nested_surface_config(
     surface_caps: &wgpu::SurfaceCapabilities,
     width: u32,
@@ -271,8 +206,6 @@ pub fn build_nested_surface_config(
     })
 }
 
-/// Owned `wgpu::Surface<'static>` wrapper keeping configuration and clean teardown order explicit
-/// during resize, surface invalidation, and `GPU_LOST` recovery.
 pub(super) struct NestedSurfaceHost {
     surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,

@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! Extension search paths in override, installation and development order.
-
 use std::path::{Path, PathBuf};
 
-/// Discovers the bundled Kylver extensions directory using the canonical lookup order:
-///
-/// 1. `KYLVER_EXTENSIONS_DIR` environment variable
-/// 2. `<exe_dir>/../share/kylver/extensions`
-/// 3. `$XDG_DATA_HOME/kylver/extensions` (`~/.local/share/kylver/extensions`)
-/// 4. `$XDG_DATA_DIRS` (`<dir>/kylver/extensions`, e.g. `/usr/local/share/kylver/extensions`,
-///    `/usr/share/kylver/extensions`)
-/// 5. `./extensions`
-/// 6. `<exe_dir>/../../extensions`
 #[must_use]
 pub fn discover_bundled_extensions_dir() -> Option<PathBuf> {
     let env = kylver_tokens::XdgEnv::from_env();
@@ -22,7 +11,6 @@ pub fn discover_bundled_extensions_dir() -> Option<PathBuf> {
     discover_bundled_extensions_dir_with(&env, env_override.as_deref())
 }
 
-/// Deterministic helper backing [`discover_bundled_extensions_dir`] for isolated unit tests.
 #[must_use]
 pub fn discover_bundled_extensions_dir_with(
     env: &kylver_tokens::XdgEnv,
@@ -52,8 +40,6 @@ pub fn discover_bundled_extensions_dir_with(
     unique.into_iter().find(|path| path.is_dir())
 }
 
-/// Discovers the per-user Kylver extensions directory (`$XDG_CONFIG_HOME/kylver/extensions` or
-/// `~/.config/kylver/extensions`).
 #[must_use]
 pub fn discover_user_extensions_dir() -> Option<PathBuf> {
     kylver_tokens::XdgEnv::from_env()
@@ -61,7 +47,6 @@ pub fn discover_user_extensions_dir() -> Option<PathBuf> {
         .map(|dir| dir.join("extensions"))
 }
 
-/// Deterministic helper backing [`discover_user_extensions_dir`] for isolated unit tests.
 #[must_use]
 pub fn discover_user_extensions_dir_with(
     xdg_config_home: Option<&Path>,

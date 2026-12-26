@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Client Direct Scanout framebuffer cache, CPU dumb buffer ring, swapchain import, and panel
-//! overlay framebuffer helpers.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -35,7 +32,6 @@ use tracing::warn;
 
 use super::{CPU_DUMB_SLOT_COUNT, formats::smithay_dmabuf_from_exported, runtime::CachedOverlayFb};
 
-/// Cached client framebuffer entry for zero-copy Direct Scanout.
 struct ClientFbEntry<T> {
     buffer_id: ClientBufferId,
     wl_buffer: Option<WlBuffer>,
@@ -43,12 +39,6 @@ struct ClientFbEntry<T> {
     last_used_seq: u64,
 }
 
-/// Bounded cache of DRM framebuffers exported from fullscreen client DMA-BUFs for Direct Scanout.
-///
-/// Entries are keyed by the unified [`ClientBufferId`] owned by [`crate::state::KylverState`],
-/// evicted immediately when [`crate::state::KylverState::take_evicted_client_buffers`] reports a
-/// destroyed `wl_buffer`, pruned whenever `!wl_buffer.is_alive()`, and capped at
-/// [`super::MAX_CLIENT_FB_CACHE_ENTRIES`] with LRU replacement.
 pub(super) struct ClientFramebufferCache<T = Arc<GbmFramebuffer>> {
     entries: Vec<ClientFbEntry<T>>,
     max_entries: usize,
@@ -120,7 +110,6 @@ impl<T> ClientFramebufferCache<T> {
         }
     }
 
-    /// Evicts entries matching any destroyed [`ClientBufferId`] in `ids`.
     pub(super) fn evict(&mut self, ids: &[ClientBufferId]) {
         if ids.is_empty() || self.entries.is_empty() {
             return;
@@ -130,9 +119,6 @@ impl<T> ClientFramebufferCache<T> {
             .retain(|entry| !id_set.contains(&entry.buffer_id));
     }
 
-    /// Prunes entries whose tracked `wl_buffer` is no longer alive, returning their
-    /// [`ClientBufferId`]s so [`crate::backend::scene::StageBSceneHost`] can also evict them
-    /// immediately.
     pub(super) fn prune_dead(&mut self) -> Vec<ClientBufferId> {
         let mut dead_ids = Vec::new();
         self.entries.retain(|entry| {
@@ -162,7 +148,6 @@ impl<T> ClientFramebufferCache<T> {
     }
 }
 
-/// A single KMS dumb buffer + DRM framebuffer handle for the software-Vulkan CPU fallback path.
 pub(super) struct CpuDumbSlot {
     pub(super) buffer: std::sync::Mutex<DumbBuffer>,
     pub(super) fb: framebuffer::Handle,
@@ -182,8 +167,6 @@ impl Drop for CpuDumbSlot {
     }
 }
 
-/// Lazily allocated triple-buffered KMS dumb buffer ring used only when software Vulkan
-/// (`!ctx.supports_dmabuf_export()`) or driver DMA-BUF import rejection falls back to CPU readback.
 pub(super) struct CpuDumbRing {
     slots: Vec<Arc<CpuDumbSlot>>,
     size: (u32, u32),
@@ -252,8 +235,6 @@ fn allocate_cpu_dumb_slot(drm_fd: &DrmDeviceFd, size: (u32, u32)) -> anyhow::Res
     })
 }
 
-/// Pure round-robin slot selector for [`CpuDumbRing`], skipping any slot currently displayed on
-/// the CRTC (`busy_a`) or pending the next VBlank flip (`busy_b`).
 pub(super) fn select_free_dumb_slot_index(
     slot_count: usize,
     cursor: usize,
@@ -324,7 +305,6 @@ pub(super) fn import_dmabuf_into_scanout_swapchain<'a>(
     swapchain.import_slot_with_swap_rb(ctx, slot_key, &desc, allow_swap_rb)
 }
 
-/// Shared DRM/GBM device handles used to import panel overlay DMA-BUFs into KMS framebuffers.
 pub(super) struct PanelOverlayFbDevices<'a> {
     pub(super) drm_fd: &'a DrmDeviceFd,
     pub(super) gbm: &'a GbmDevice<DrmDeviceFd>,

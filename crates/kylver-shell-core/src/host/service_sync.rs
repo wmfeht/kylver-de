@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Reconcile changed service slices and update interested panel drivers.
-
 use std::sync::Arc;
 
 use kylver_services::{

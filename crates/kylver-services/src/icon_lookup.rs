@@ -1,23 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust Freedesktop XDG icon theme detection, path resolution, bounded lookup cache, and
-//! raster icon decoding.
-
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::ServiceError;
 
-/// Default maximum number of cached icon lookup results retained by [`XdgIconCache`].
 pub const DEFAULT_ICON_CACHE_CAPACITY: usize = 128;
 
-/// Maximum permitted raster icon dimension (width or height in pixels) enforced by
-/// [`load_raster_icon`] to guard against decompression bombs.
 pub const MAX_RASTER_ICON_DIMENSION: u32 = 2048;
 
-/// Maximum permitted allocation budget in bytes when decoding a raster icon via
-/// [`load_raster_icon`].
 pub const MAX_RASTER_ICON_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 
 const ICON_EXTENSIONS: &[&str] = &["svg", "svgz", "png", "ico"];
@@ -84,23 +76,13 @@ const THEME_SUBDIRS: &[&str] = &[
     "panel",
 ];
 
-/// Decoded RGBA8 raster icon image loaded from disk via `image`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RasterIcon {
-    /// Image width in pixels.
     pub width: u32,
-    /// Image height in pixels.
     pub height: u32,
-    /// Tightly packed RGBA8 pixel buffer (`width * height * 4` bytes).
     pub rgba: Vec<u8>,
 }
 
-/// Decodes a raster icon file (PNG, JPEG, WebP, BMP, or GIF) into tightly packed RGBA8 pixels
-/// with strict dimension (`<= 2048×2048`) and allocation (`<= 32 MiB`) limits.
-///
-/// # Errors
-/// Returns [`ServiceError::Image`] if the file cannot be read, exceeds dimension/allocation
-/// limits, has zero dimensions, or cannot be decoded as a supported raster image format.
 pub fn load_raster_icon(path: &Path) -> Result<RasterIcon, ServiceError> {
     use image::ImageDecoder;
 
@@ -140,7 +122,6 @@ pub fn load_raster_icon(path: &Path) -> Result<RasterIcon, ServiceError> {
     })
 }
 
-/// Detects whether an icon name or filename follows the freedesktop `*-symbolic` convention.
 #[must_use]
 pub fn is_symbolic_icon(name_or_path: &str) -> bool {
     let trimmed = name_or_path.trim();
@@ -171,7 +152,6 @@ fn push_unique_path(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
     }
 }
 
-/// Default XDG icon theme search directories on Linux.
 #[must_use]
 pub fn default_xdg_icon_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -263,8 +243,6 @@ fn parse_gtk_icon_theme(contents: &str) -> Option<String> {
     })
 }
 
-/// Detects active icon theme names from an explicit XDG config directory (`kylver/icons.theme`,
-/// `gtk-3.0/settings.ini`, and `gtk-4.0/settings.ini`).
 #[must_use]
 pub fn detect_active_icon_themes_from(config_home: Option<&Path>) -> Vec<String> {
     let mut themes = Vec::new();
@@ -286,8 +264,6 @@ pub fn detect_active_icon_themes_from(config_home: Option<&Path>) -> Vec<String>
     themes
 }
 
-/// Detects active icon themes from the user's XDG config directory (`kylver/icons.theme` and
-/// GTK 3/4 `settings.ini`).
 #[must_use]
 pub fn detect_active_icon_themes() -> Vec<String> {
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
@@ -553,8 +529,6 @@ fn app_theme_root(raw: &str) -> Option<PathBuf> {
     }
 }
 
-/// Resolves an icon name against `icon_theme_path`, explicit `active_themes`, and XDG icon
-/// search roots.
 #[must_use]
 pub fn resolve_xdg_icon_with_themes(
     icon_name: &str,
@@ -586,8 +560,6 @@ pub fn resolve_xdg_icon_with_themes(
     )
 }
 
-/// Resolves an icon name against `icon_theme_path`, active GTK/Kylver icon themes, and standard
-/// XDG icon search roots.
 #[must_use]
 pub fn resolve_xdg_icon(
     icon_name: &str,
@@ -624,8 +596,6 @@ impl IconCacheInner {
     }
 }
 
-/// Bounded in-memory cache of resolved XDG icon paths (default 128 entries), safe to share across
-/// threads and cheaply invalidated on theme reload.
 pub struct XdgIconCache {
     roots: Vec<PathBuf>,
     explicit_themes: Option<Vec<String>>,
@@ -633,14 +603,11 @@ pub struct XdgIconCache {
 }
 
 impl XdgIconCache {
-    /// Creates a new bounded icon cache using default XDG roots and live theme detection.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self::with_roots(capacity, default_xdg_icon_dirs(), None)
     }
 
-    /// Creates a new bounded icon cache with explicit roots and optional pinned theme list (ideal
-    /// for deterministic offline tests).
     #[must_use]
     pub fn with_roots(
         capacity: usize,
@@ -660,7 +627,6 @@ impl XdgIconCache {
         }
     }
 
-    /// Clears all cached paths and cached active theme list (call on theme reload).
     pub fn invalidate(&self) {
         let mut guard = self
             .inner
@@ -672,7 +638,6 @@ impl XdgIconCache {
         guard.active_themes = None;
     }
 
-    /// Returns the number of currently cached icon lookups.
     #[must_use]
     pub fn len(&self) -> usize {
         self.inner
@@ -682,13 +647,11 @@ impl XdgIconCache {
             .len()
     }
 
-    /// Returns `true` when the cache has no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Resolves `icon_name` through the bounded cache.
     #[must_use]
     pub fn resolve(&self, icon_name: &str, icon_theme_path: Option<&str>) -> Option<PathBuf> {
         let trimmed = icon_name.trim();

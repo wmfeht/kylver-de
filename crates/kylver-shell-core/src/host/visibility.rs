@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Change panel visibility and refresh dependent popup and bar state.
-
 use std::sync::Arc;
 use std::time::Instant;
 

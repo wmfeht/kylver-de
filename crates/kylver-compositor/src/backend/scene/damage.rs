@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-surface commit damage extraction, hashing utilities, and `TrackedDamageElement` construction.
-
 use std::hash::{Hash as _, Hasher as _};
 
 use kylver_core::{Rect, WindowPose};
@@ -19,7 +17,6 @@ use crate::backend::damage::{
 
 use super::{ghost_icons::fnv1a_mix_u64, types::ResolvedSurfaceBuffer};
 
-/// Output projection parameters shared across per-element physical damage bounding box projection.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DamageProjection {
     pub(super) src_logical_size: [f32; 2],
@@ -41,7 +38,6 @@ impl DamageProjection {
     }
 }
 
-/// Per-surface drawing attributes for building a [`TrackedDamageElement`].
 #[derive(Clone, Copy)]
 pub(super) struct SurfaceDamageSpec<'a> {
     pub(super) key: DamageElementKey,

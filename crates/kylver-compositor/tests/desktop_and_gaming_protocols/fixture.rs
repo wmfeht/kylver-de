@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! In-process Wayland transport and the client-side lifetime of a toplevel.
-
 use std::{
     fs::File,
     io::Write,
@@ -140,7 +138,6 @@ impl App {
         self.client.defer_ack = false;
     }
 
-    /// Queue a buffer commit without pumping, so callers can batch protocol requests.
     pub fn attach_solid_shm(
         &mut self,
         surface: &wl_surface::WlSurface,
@@ -244,13 +241,11 @@ impl Desktop {
         pump_clients(&mut self.display, &mut self.state, &mut [&mut self.app]);
     }
 
-    /// Commit and dispatch all pending requests, including any queued on other surfaces.
     pub fn commit(&mut self, window: &Toplevel) {
         window.surface.commit();
         self.pump();
     }
 
-    /// Attach a solid buffer, commit and pump both sides of the connection.
     pub fn attach(&mut self, window: &Toplevel, size: (i32, i32)) {
         self.app.attach_solid_shm(&window.surface, size);
         self.pump();

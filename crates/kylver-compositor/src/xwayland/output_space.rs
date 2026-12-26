@@ -1,46 +1,26 @@
 // SPDX-License-Identifier: MIT
 
-//! Deterministic placement and bidirectional lookup in native X11 pixel space.
-
 use kylver_core::{OutputId, Rect};
 use smithay::utils::{Logical, Rectangle};
 
-/// Pure specification of one independent output for [`XWaylandOutputSpace`] construction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct XWaylandOutputSpec {
-    /// Stable compositor output identifier.
     pub output_id: OutputId,
-    /// Global logical bounding rectangle `(x, y, logical_w, logical_h)` in compositor space.
     pub logical_rect: Rect,
-    /// Native physical oriented pixel dimensions `(phys_w, phys_h)` (already reflecting
-    /// 90°/270° rotation transforms).
     pub physical_size: (i32, i32),
-    /// Output scale factor in 1/120th units (`>= 60`, e.g. `180` for `1.5×`).
     pub scale_120: u32,
 }
 
-/// One independent output's bidirectional mapping between compositor logical coordinates and
-/// XWayland native physical pixel coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct XWaylandOutputEntry {
-    /// Stable compositor output identifier.
     pub output_id: OutputId,
-    /// Global logical bounding rectangle `(x, y, logical_w, logical_h)` in compositor space.
     pub logical_rect: Rect,
-    /// Non-overlapping native physical oriented rectangle `(x, y, phys_w, phys_h)` in X11 root
-    /// pixel coordinates (advertised via `zxdg_output_v1` to XWayland).
     pub x11_rect: Rectangle<i32, Logical>,
-    /// Exact horizontal X11-pixels-per-logical-unit ratio (`x11_w / logical_w`).
     pub scale_x: f64,
-    /// Exact vertical X11-pixels-per-logical-unit ratio (`x11_h / logical_h`).
     pub scale_y: f64,
-    /// Nominal output scale factor (`scale_120 / 120.0`).
     pub scale: f64,
 }
 
-/// Per-output physical X11 coordinate space laying out all independent outputs without overlap at
-/// their exact native oriented pixel resolutions and providing exact bidirectional logical ↔ X11
-/// coordinate conversion.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct XWaylandOutputSpace {
     entries: Vec<XWaylandOutputEntry>,
@@ -223,7 +203,6 @@ fn normalize_origin(placed: &mut [XWaylandOutputEntry]) {
 }
 
 impl XWaylandOutputSpace {
-    /// Builds an [`XWaylandOutputSpace`] from all independent enabled outputs in `outputs`.
     #[must_use]
     pub fn from_registry(outputs: &crate::output_registry::OutputRegistry) -> Self {
         let specs: Vec<XWaylandOutputSpec> = outputs
@@ -248,8 +227,6 @@ impl XWaylandOutputSpace {
         Self::from_specs(&specs)
     }
 
-    /// Builds a deterministic, non-overlapping, non-negative X11 physical output layout from pure
-    /// [`XWaylandOutputSpec`] entries, preserving left-to-right and top-to-bottom adjacency.
     #[must_use]
     pub fn from_specs(specs: &[XWaylandOutputSpec]) -> Self {
         if specs.is_empty() {
@@ -284,13 +261,11 @@ impl XWaylandOutputSpace {
         Self { entries: placed }
     }
 
-    /// Returns all mapped independent outputs in XWayland pixel space.
     #[must_use]
     pub fn entries(&self) -> &[XWaylandOutputEntry] {
         &self.entries
     }
 
-    /// Looks up the XWayland output entry for `output_id`.
     #[must_use]
     pub fn entry_for_output(&self, output_id: OutputId) -> Option<&XWaylandOutputEntry> {
         self.entries.iter().find(|e| e.output_id == output_id)
@@ -333,29 +308,21 @@ impl XWaylandOutputSpace {
         best.or_else(|| self.entry_for_point(x + w * 0.5, y + h * 0.5, bounds))
     }
 
-    /// Finds the output entry containing logical point `(px, py)`, falling back to the nearest
-    /// output entry when outside all output rectangles.
     #[must_use]
     pub fn entry_for_logical_point(&self, px: f64, py: f64) -> Option<&XWaylandOutputEntry> {
         self.entry_for_point(px, py, |e| logical_bounds(e.logical_rect))
     }
 
-    /// Finds the output entry with the largest overlap against logical `rect`, falling back to
-    /// the entry nearest its center.
     #[must_use]
     pub fn entry_for_logical_rect(&self, rect: Rect) -> Option<&XWaylandOutputEntry> {
         self.entry_for_rect(logical_bounds(rect), |e| logical_bounds(e.logical_rect))
     }
 
-    /// Finds the output entry containing X11 pixel point `(x, y)`, falling back to the nearest
-    /// output entry when outside all X11 output rectangles.
     #[must_use]
     pub fn entry_for_x11_point(&self, x: f64, y: f64) -> Option<&XWaylandOutputEntry> {
         self.entry_for_point(x, y, |e| pixel_bounds(e.x11_rect))
     }
 
-    /// Finds the output entry with the largest overlap against X11 pixel `rect`, falling back to
-    /// the entry nearest its center.
     #[must_use]
     pub fn entry_for_x11_rect(
         &self,
@@ -364,11 +331,6 @@ impl XWaylandOutputSpace {
         self.entry_for_rect(pixel_bounds(rect), |e| pixel_bounds(e.x11_rect))
     }
 
-    /// Maps a compositor logical rectangle `rect` into X11 physical pixel coordinates on
-    /// `preferred_output` (falling back to the output overlapping `rect`).
-    ///
-    /// Edge-based rounding (`round(x1) - round(x0)`) guarantees that fullscreen and adjacent tiled
-    /// windows align exactly with native output boundaries without 1px gaps or overflows.
     #[must_use]
     pub fn logical_rect_to_x11(
         &self,
@@ -398,11 +360,6 @@ impl XWaylandOutputSpace {
         Rectangle::new((ix0, iy0).into(), (iw, ih).into())
     }
 
-    /// Maps an X11 physical pixel rectangle `rect` back into compositor logical coordinates.
-    ///
-    /// Selects the output containing `rect` in X11 space (preferring `preferred_output` only when
-    /// `rect` does not intersect any other output or when `preferred_output` itself contains
-    /// `rect`), ensuring menus and floating requests map accurately on their actual output.
     #[must_use]
     pub fn x11_rect_to_logical(
         &self,

@@ -7,11 +7,6 @@ use std::{
     os::fd::{BorrowedFd, OwnedFd},
 };
 
-/// Returns `true` strictly when `unit` is a dedicated per-application `systemd --user` scope or
-/// service (`app-*.scope` or `app-*.service`) that is safe to freeze atomically.
-///
-/// Always rejects shared session scopes (`session-*.scope`), compositor/shell/portal units, slices,
-/// and malformed unit strings.
 #[must_use]
 pub fn is_isolated_app_systemd_unit(unit: &str) -> bool {
     let trimmed = unit.trim();
@@ -51,11 +46,6 @@ fn protected_unit(lower: &str) -> bool {
         || lower.ends_with(".slice")
 }
 
-/// Extracts the leaf systemd unit name (e.g. `"app-firefox-1234.scope"`) from `/proc/<pid>/cgroup`.
-///
-/// Handles hybrid cgroup v1+v2 hosts safely: prefers the unified cgroup v2 (`0::`) hierarchy line
-/// first, skips root-only lines (`/`), and falls back to v1 hierarchy lines if no v2 line yields
-/// a `.scope` or `.service` unit.
 #[must_use]
 pub fn parse_systemd_unit_from_cgroup(cgroup_contents: &str) -> Option<String> {
     let extract_unit = |path: &str| -> Option<String> {
@@ -87,7 +77,6 @@ pub fn parse_systemd_unit_from_cgroup(cgroup_contents: &str) -> Option<String> {
     None
 }
 
-/// Opens a non-blocking Linux `pidfd` for `pid` using safe `rustix::process::pidfd_open`.
 #[must_use]
 pub fn open_pidfd(pid: u32) -> Option<OwnedFd> {
     let raw_pid = i32::try_from(pid).ok()?;
@@ -95,9 +84,6 @@ pub fn open_pidfd(pid: u32) -> Option<OwnedFd> {
     pidfd_open(pid_obj, PidfdFlags::NONBLOCK).ok()
 }
 
-/// Returns `true` if `pidfd` still refers to a live (non-exited) process.
-///
-/// On Linux, a `pidfd` becomes readable (`POLLIN`) once the referenced process exits.
 #[must_use]
 pub fn is_pidfd_alive(pidfd: BorrowedFd<'_>) -> bool {
     let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
@@ -115,8 +101,6 @@ pub fn is_pidfd_alive(pidfd: BorrowedFd<'_>) -> bool {
     }
 }
 
-/// Parses a `/proc/<pid>/stat` line and returns `true` when the process state is `'R'` (running /
-/// runnable on CPU).
 #[must_use]
 pub fn proc_stat_is_running_state(stat_line: &str) -> bool {
     let Some(after_comm) = stat_line.rfind(')') else {
@@ -128,9 +112,6 @@ pub fn proc_stat_is_running_state(stat_line: &str) -> bool {
         == Some('R')
 }
 
-/// Inspects `/proc/<pid>` to detect whether the process has an open foreground PTY (`/dev/pts/*`)
-/// or an actively running (`R`) child task, preventing `FreezeUnit` from freezing active shell
-/// sessions or background build/agent workloads.
 #[must_use]
 pub fn process_has_active_pty_or_child_workload(pid: u32) -> bool {
     if pid == 0 {

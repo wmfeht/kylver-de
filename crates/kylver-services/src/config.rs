@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Kylver shell configuration (`~/.config/kylver/shell.toml`) with atomic persistence and safe
-//! defaults.
-
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,42 +42,26 @@ pub use power_confirm::{
     power_confirm_extension_overrides,
 };
 
-/// Immutable distribution-level default shell configuration path.
 pub const SYSTEM_SHELL_CONFIG_PATH: &str = "/usr/share/kylver/shell.toml";
 
-/// Default maximum number of recent files displayed in the launcher.
 pub const DEFAULT_MAX_RECENT: usize = 8;
-/// Upper bound on recent files shown in the launcher.
 pub const MAX_RECENT_LIMIT: usize = 50;
-/// Default custom launcher top inset in logical pixels.
 pub const DEFAULT_LAUNCHER_TOP_INSET_PX: f32 = 36.0;
-/// Maximum allowed custom launcher top inset in logical pixels.
 pub const MAX_LAUNCHER_TOP_INSET_PX: f32 = 240.0;
-/// Default launcher backdrop dim percentage (`0..=100`).
 pub const DEFAULT_LAUNCHER_BACKDROP_DIM: u8 = 36;
-/// Maximum launcher backdrop dim percentage (`0..=100`).
 pub const MAX_LAUNCHER_BACKDROP_DIM: u8 = 100;
-/// Default expanded overlay scrollbar width on hover in logical pixels.
 pub const DEFAULT_SCROLLBAR_HOVER_WIDTH: u32 = 8;
-/// Minimum allowed expanded overlay scrollbar width in logical pixels.
 pub const MIN_SCROLLBAR_HOVER_WIDTH: u32 = 6;
-/// Maximum allowed expanded overlay scrollbar width in logical pixels.
 pub const MAX_SCROLLBAR_HOVER_WIDTH: u32 = 24;
 
-/// `[general]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
-    /// Optional user-preferred text editor command (e.g. `"zed"`, `"nvim"`, `"code --wait"`).
-    /// Blank strings normalize to `None` so editor resolution falls back to `$VISUAL`, `$EDITOR`,
-    /// common GUI editors on `$PATH`, and finally `xdg-open`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor: Option<String>,
 }
 
 impl GeneralConfig {
-    /// Returns a normalized copy with leading/trailing whitespace trimmed and blank editor
-    /// strings collapsed to `None`.
     #[must_use]
     pub fn normalized(mut self) -> Self {
         self.editor = self
@@ -102,26 +83,16 @@ fn normalize_ids(list: &mut Vec<String>, seen: &mut HashSet<String>) {
     *list = cleaned;
 }
 
-/// `[launcher]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
-    /// Maximum number of recent files included in the launcher.
     pub max_recent: usize,
-    /// Whether open compositor windows are surfaced in launcher search and views.
     pub show_open_windows: bool,
-    /// Whether the launcher automatically computes its top inset from the active bar height.
     pub top_inset_auto: bool,
-    /// Custom top inset in logical pixels when `top_inset_auto == false` (`0.0..=240.0`).
     pub top_inset_px: f32,
-    /// Backdrop dimming percentage behind the launcher overlay (`0..=100`, default `36`).
     pub backdrop_dim: u8,
-    /// Whether inline calculator evaluation is enabled in launcher search (default `true`).
     pub enable_calculator: bool,
-    /// Whether the `>` command runner mode is enabled in the launcher (default `true`).
     pub enable_command_runner: bool,
-    /// Whether destructive session/power actions (`Logout`, `Reboot`, `Shutdown`) prompt for
-    /// confirmation before executing (default `true`).
     pub confirm_power_actions: bool,
 }
 
@@ -141,7 +112,6 @@ impl Default for LauncherConfig {
 }
 
 impl LauncherConfig {
-    /// Returns a normalized copy with numeric bounds clamped safely.
     #[must_use]
     pub fn normalized(mut self) -> Self {
         self.max_recent = self.max_recent.min(MAX_RECENT_LIMIT);
@@ -156,13 +126,10 @@ impl LauncherConfig {
     }
 }
 
-/// `[scrollbars]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScrollbarsConfig {
-    /// Whether overlay scrollbars expand smoothly on pointer hover.
     pub expand_on_hover: bool,
-    /// Expanded scrollbar width in logical pixels (`6..=24`, default `8`).
     pub hover_width: u32,
 }
 
@@ -176,7 +143,6 @@ impl Default for ScrollbarsConfig {
 }
 
 impl ScrollbarsConfig {
-    /// Returns a normalized copy with `hover_width` clamped into `6..=24`.
     #[must_use]
     pub fn normalized(mut self) -> Self {
         self.hover_width = self
@@ -188,16 +154,13 @@ impl ScrollbarsConfig {
 
 pub use kylver_tokens::SystemBellMode;
 
-/// `[audio]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioPreferencesConfig {
-    /// System bell feedback mode (default [`SystemBellMode::Sound`]).
     pub system_bell_mode: SystemBellMode,
 }
 
 impl AudioPreferencesConfig {
-    /// Returns a normalized copy of audio preferences.
     #[must_use]
     pub const fn normalized(self) -> Self {
         self
@@ -212,14 +175,12 @@ fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-/// Read, syntax, or schema error captured while loading a `shell.toml` layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayeredShellConfigError {
     pub path: PathBuf,
     pub message: String,
 }
 
-/// Merged [`ShellConfig`] paired with any per-layer read, parse, or validation errors.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayeredShellConfig {
     pub config: ShellConfig,
@@ -230,43 +191,25 @@ const fn default_workspace_count() -> u32 {
     DEFAULT_WORKSPACE_COUNT
 }
 
-/// Top-level Kylver shell configuration loaded from `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellConfig {
-    /// Configured minimum number of workspace slots (`1..=10`, default `5`).
-    ///
-    /// Synchronized across the compositor, overview, built-in status bar, and
-    /// `kylver.workspaces` bar widget.
     #[serde(default = "default_workspace_count")]
     pub workspace_count: u32,
-    /// Per-monitor workspace switching mode (`"independent"` or `"linked"`).
     #[serde(default)]
     pub workspace_switching: WorkspaceSwitchingMode,
-    /// Shell and Settings palette variants keyed by canonical theme slug.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub theme_variants: BTreeMap<String, ThemeTone>,
-    /// General shell preferences (such as preferred text editor).
     pub general: GeneralConfig,
-    /// Status bar behavior and visual configuration.
     pub bar: BarConfig,
-    /// Launcher layout and provider settings.
     pub launcher: LauncherConfig,
-    /// Overlay scrollbar behavior and hover width.
     pub scrollbars: ScrollbarsConfig,
-    /// Native desktop notification daemon and toast configuration.
     pub notifications: NotificationsConfig,
-    /// Screensaver, dim, DPMS, lock, and suspend timeout configuration.
     pub idle: IdleConfig,
-    /// Power trigger policies (lid close, power button) and battery charge limit configuration.
     pub power: PowerPolicyConfig,
-    /// Session lock screen, PAM service, and hardware switch policy configuration.
     pub lock: LockConfig,
-    /// Audio and system bell preferences.
     pub audio: AudioPreferencesConfig,
-    /// Screenshot annotation and capture shell preferences.
     pub capture: CaptureConfig,
-    /// Luau shell extension enablement and per-extension setting overrides.
     pub extensions: ExtensionsConfig,
 }
 
@@ -292,16 +235,11 @@ impl Default for ShellConfig {
 }
 
 impl ShellConfig {
-    /// Returns the remembered shell variant, falling back to the authored palette.
     #[must_use]
     pub fn theme_variant(&self, slug: &str) -> ThemeTone {
         self.theme_variants.get(slug).copied().unwrap_or_default()
     }
 
-    /// Updates just one user preference, preserving inherited defaults and compositor tables.
-    ///
-    /// # Errors
-    /// Returns an error for an immutable path, invalid configuration, or failed file operation.
     pub fn save_theme_variant(
         path: &Path,
         slug: &str,
@@ -325,8 +263,6 @@ impl ShellConfig {
         })
     }
 
-    /// Derives a presentation snapshot from the unmodified theme (including live previews).
-    /// App Sync always works from the original committed tokens.
     #[must_use]
     pub fn shell_theme(&self, mut base: ThemeSnapshot) -> ThemeSnapshot {
         let tone = self.theme_variant(&base.active_preset);
@@ -336,26 +272,16 @@ impl ShellConfig {
         base
     }
 
-    /// Resolves the default user configuration path: `$XDG_CONFIG_HOME/kylver/shell.toml` or
-    /// `~/.config/kylver/shell.toml`.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
         default_shell_config_path()
     }
 
-    /// Parses a [`ShellConfig`] from a TOML string and normalizes numeric ranges.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Toml`] if the TOML syntax or field types are invalid.
     pub fn from_toml_str(raw: &str) -> Result<Self, ServiceError> {
         let parsed: Self = toml::from_str(raw)?;
         Ok(parsed.normalized())
     }
 
-    /// Serializes this configuration to pretty-printed TOML with a trailing newline.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::TomlSerialize`] if TOML serialization fails.
     pub fn to_toml_string_pretty(&self) -> Result<String, ServiceError> {
         let mut text = toml::to_string_pretty(self)?;
         if !text.ends_with('\n') {
@@ -364,12 +290,6 @@ impl ShellConfig {
         Ok(text)
     }
 
-    /// Loads `shell.toml` from `path`, returning `Ok(ShellConfig::default())` when the file does
-    /// not exist yet.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Io`] or [`ServiceError::Toml`] if reading or parsing an existing
-    /// file fails.
     pub fn load_from_path(path: &Path) -> Result<Self, ServiceError> {
         if !path.is_file() {
             return Ok(Self::default());
@@ -378,12 +298,6 @@ impl ShellConfig {
         Self::from_toml_str(&raw)
     }
 
-    /// Loads and validates a single `shell.toml` file (including legacy alias canonicalization).
-    ///
-    /// Returns `Ok(None)` when `path` does not exist.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Io`] or [`ServiceError::Toml`] if reading or parsing fails.
     pub fn inspect_user_file(path: &Path) -> Result<Option<Self>, ServiceError> {
         let Some(table) = read_shell_layer_if_exists(path)? else {
             return Ok(None);
@@ -392,12 +306,6 @@ impl ShellConfig {
         Ok(Some(parsed.normalized()))
     }
 
-    /// Loads and recursively merges ascending-precedence `shell.toml` layers, returning any
-    /// per-layer read, parse, or validation errors instead of dropping them silently.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Toml`] if the final merged table cannot be deserialized into
-    /// [`ShellConfig`].
     pub fn load_layered_with_errors(
         layer_paths: &[PathBuf],
     ) -> Result<LayeredShellConfig, ServiceError> {
@@ -446,25 +354,10 @@ impl ShellConfig {
         })
     }
 
-    /// Loads and recursively merges ascending-precedence `shell.toml` layers.
-    ///
-    /// Later entries in `layer_paths` override earlier entries key-by-key via
-    /// [`merge_toml_tables`]. Missing files are skipped silently; unreadable, syntactically
-    /// malformed, or schema-invalid individual layers emit a warning and are skipped so valid
-    /// distribution/system defaults are never dropped.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Toml`] if the final merged table cannot be deserialized into
-    /// [`ShellConfig`].
     pub fn load_layered(layer_paths: &[PathBuf]) -> Result<Self, ServiceError> {
         Ok(Self::load_layered_with_errors(layer_paths)?.config)
     }
 
-    /// Loads layered `shell.toml` from `$XDG_DATA_DIRS` / `$XDG_DATA_HOME` (`kylver/shell.toml`,
-    /// covering `/usr/share/kylver/shell.toml`, `/usr/local/share/kylver/shell.toml`, and
-    /// `~/.local/share/kylver/shell.toml`) overlaid by [`Self::default_path`]
-    /// (`~/.config/kylver/shell.toml`), skipping missing files and warning without aborting if an
-    /// individual layer is malformed.
     #[must_use]
     pub fn load_default() -> Self {
         let env = XdgEnv::from_env();
@@ -481,27 +374,14 @@ impl ShellConfig {
         }
     }
 
-    /// Updates only keys changed relative to the existing user file, preserving unrelated tables,
-    /// comments, future keys, and formatting atomically.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Config`] if `path` targets an immutable system/data layer or the
-    /// existing file is malformed, or [`ServiceError`] if serialization or file I/O fails.
     pub fn save_atomic(&self, path: &Path) -> Result<(), ServiceError> {
         patch::save_shell_atomic(self, path)
     }
 
-    /// Updates only keys that differ between `base` and `next` in `path`, keeping inherited
-    /// lower-layer defaults, unrelated tables, comments, and future keys intact atomically.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Config`] if `path` targets an immutable system/data layer or the
-    /// existing file is malformed, or [`ServiceError`] if serialization or file I/O fails.
     pub fn save_diff_atomic(path: &Path, base: &Self, next: &Self) -> Result<(), ServiceError> {
         patch::save_shell_diff_atomic(path, base, next)
     }
 
-    /// Returns a normalized copy with all numeric bounds clamped and collections cleaned.
     #[must_use]
     pub fn normalized(self) -> Self {
         Self {
@@ -523,10 +403,6 @@ impl ShellConfig {
     }
 }
 
-/// Recursively merges `overlay` into `base`.
-///
-/// Nested TOML tables are merged key-by-key recursively; scalars, arrays, and values whose types
-/// differ between `base` and `overlay` are replaced wholesale by `overlay`.
 pub fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
     for (key, value) in overlay {
         match value {
@@ -575,10 +451,6 @@ fn rename_alias_key(section: &mut toml::Table, alias: &str, canonical: &str) {
     }
 }
 
-/// Resolves ascending-precedence `shell.toml` layer paths for `env`:
-/// data layers from [`kylver_data_file_candidates`] (e.g. `/usr/share/kylver/shell.toml`,
-/// `/usr/local/share/kylver/shell.toml`, `~/.local/share/kylver/shell.toml`) followed by the
-/// per-user `$XDG_CONFIG_HOME/kylver/shell.toml` (or `~/.config/kylver/shell.toml`).
 #[must_use]
 pub fn shell_config_layers_for_env(env: &XdgEnv) -> Vec<PathBuf> {
     let mut layers = kylver_data_file_candidates(env, "shell.toml");
@@ -613,29 +485,21 @@ fn is_immutable_data_config_path(path: &Path) -> bool {
             .any(|candidate| candidate == path)
 }
 
-/// Resolves the per-user Kylver config directory (`$XDG_CONFIG_HOME/kylver` or
-/// `~/.config/kylver`).
 #[must_use]
 pub fn kylver_config_dir() -> Option<PathBuf> {
     XdgEnv::from_env().kylver_config_dir()
 }
 
-/// Resolves the per-user Kylver state directory (`$XDG_STATE_HOME/kylver` or
-/// `~/.local/state/kylver`).
 #[must_use]
 pub fn kylver_state_dir() -> Option<PathBuf> {
     XdgEnv::from_env().kylver_state_dir()
 }
 
-/// Resolves the per-user Kylver cache directory (`$XDG_CACHE_HOME/kylver` or
-/// `~/.cache/kylver`).
 #[must_use]
 pub fn kylver_cache_dir() -> Option<PathBuf> {
     XdgEnv::from_env().kylver_cache_dir()
 }
 
-/// Resolves the default `shell.toml` path (`$XDG_CONFIG_HOME/kylver/shell.toml` or
-/// `~/.config/kylver/shell.toml`).
 #[must_use]
 pub fn default_shell_config_path() -> Option<PathBuf> {
     kylver_config_dir().map(|dir| dir.join("shell.toml"))

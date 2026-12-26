@@ -2,7 +2,6 @@
 
 use super::{ClipboardEntry, ClipboardEntryType};
 
-/// Parses `clipboard-history.json` (tolerating legacy bare strings and missing `id` fields).
 #[must_use]
 pub fn parse_history_json(raw: &str) -> Vec<ClipboardEntry> {
     let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {

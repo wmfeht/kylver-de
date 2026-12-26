@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Queue-family handoff and merged scene barriers.
 use super::{ScanoutSlot, VulkanHostContext, VulkanInteropHandles};
 use crate::client_import::{
     ImportedClientTexture, build_external_queue_acquire_barrier,
@@ -8,14 +7,9 @@ use crate::client_import::{
 };
 use ash::vk;
 
-/// What a scanout acquire barrier does with the pixels already in the image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanoutContents {
-    /// The image holds no frame yet (freshly imported): transition from `UNDEFINED`, letting the
-    /// driver skip preserving it. Only valid when the frame is rendered with a full clear.
     Discard,
-    /// The image holds the frame a previous release barrier left in `GENERAL`: transition from
-    /// `GENERAL` so damage-clipped `LoadOp::Load` rendering keeps every untouched pixel.
     Preserve,
 }
 
@@ -36,9 +30,6 @@ impl ScanoutContents {
     }
 }
 
-/// Builds a `VkImageMemoryBarrier` acquiring queue-family ownership of a scanout `VkImage` from
-/// `VK_QUEUE_FAMILY_FOREIGN_EXT` into `queue_family_index` and transitioning its layout to
-/// `COLOR_ATTACHMENT_OPTIMAL`, from `UNDEFINED` or `GENERAL` as `contents` says.
 pub fn scanout_acquire_barrier(
     image: vk::Image,
     queue_family_index: u32,
@@ -52,9 +43,6 @@ pub fn scanout_acquire_barrier(
     )
 }
 
-/// Builds a `VkImageMemoryBarrier` releasing queue-family ownership of a scanout `VkImage` from
-/// `queue_family_index` back to `VK_QUEUE_FAMILY_FOREIGN_EXT` and transitioning its layout from
-/// `COLOR_ATTACHMENT_OPTIMAL` to `GENERAL` for DRM/KMS scanout handoff.
 pub fn scanout_release_barrier(
     image: vk::Image,
     queue_family_index: u32,
@@ -84,12 +72,6 @@ fn acquire_families(external_queue_family: u32, local_queue_family: u32) -> (u32
     }
 }
 
-/// Builds an acquire `VkImageMemoryBarrier` using the selected external queue family
-/// (`VK_QUEUE_FAMILY_FOREIGN_EXT`, `VK_QUEUE_FAMILY_EXTERNAL`, or `VK_QUEUE_FAMILY_IGNORED`).
-///
-/// Honors Vulkan `VUID-VkImageMemoryBarrier-srcQueueFamilyIndex-04070`: when
-/// `external_queue_family == vk::QUEUE_FAMILY_IGNORED`, both queue-family indices are set to
-/// `VK_QUEUE_FAMILY_IGNORED`.
 pub(super) fn build_scanout_acquire_barrier(
     image: vk::Image,
     external_queue_family: u32,
@@ -106,8 +88,6 @@ pub(super) fn build_scanout_acquire_barrier(
         .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
 }
 
-/// Builds a release `VkImageMemoryBarrier` using the selected external queue family
-/// (`VK_QUEUE_FAMILY_FOREIGN_EXT`, `VK_QUEUE_FAMILY_EXTERNAL`, or `VK_QUEUE_FAMILY_IGNORED`).
 pub(super) fn build_scanout_release_barrier(
     image: vk::Image,
     external_queue_family: u32,
@@ -133,8 +113,6 @@ fn select_external_queue_family(ctx: &VulkanHostContext) -> u32 {
     }
 }
 
-/// Pipeline stage masks and batched `VkImageMemoryBarrier`s recorded into a single pre-scene or
-/// post-scene composited barrier `CommandEncoder`.
 #[derive(Debug)]
 pub(super) struct CompositedBarrierBatch {
     pub(super) src_stage_mask: vk::PipelineStageFlags,
@@ -146,12 +124,6 @@ fn skip_client(img: vk::Image, scanout_img: Option<vk::Image>, seen_client: &[vk
     img == vk::Image::null() || scanout_img == Some(img) || seen_client.contains(&img)
 }
 
-/// Builds a merged pre-scene acquire barrier batch combining an optional scanout render-target
-/// acquire (`UNDEFINED`/`GENERAL -> COLOR_ATTACHMENT_OPTIMAL`, per [`ScanoutContents`]) and any unique client DMA-BUF texture
-/// acquires (`GENERAL -> SHADER_READ_ONLY_OPTIMAL`) into a single `vkCmdPipelineBarrier`.
-///
-/// Returns `None` when neither a non-null scanout image nor any non-null client DMA-BUF image is
-/// present, allowing callers to skip allocating a `CommandEncoder` entirely.
 pub(super) fn build_composited_acquire_barriers(
     scanout: Option<(vk::Image, ScanoutContents)>,
     client_images: &[vk::Image],
@@ -199,12 +171,6 @@ pub(super) fn build_composited_acquire_barriers(
     })
 }
 
-/// Builds a merged post-scene release barrier batch combining any unique client DMA-BUF texture
-/// releases (`SHADER_READ_ONLY_OPTIMAL -> GENERAL`) and an optional scanout render-target release
-/// (`COLOR_ATTACHMENT_OPTIMAL -> GENERAL`) into a single `vkCmdPipelineBarrier`.
-///
-/// Returns `None` when neither a non-null scanout image nor any non-null client DMA-BUF image is
-/// present, allowing callers to skip allocating a `CommandEncoder` entirely.
 pub(super) fn build_composited_release_barriers(
     scanout_image: Option<vk::Image>,
     client_images: &[vk::Image],
@@ -291,14 +257,6 @@ fn record_barrier_batch(
     unsafe { encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(record) }
 }
 
-/// Records an acquire barrier for `slot` into a dedicated raw `wgpu::CommandEncoder` transitioning
-/// its `VkImage` from foreign queue ownership to `COLOR_ATTACHMENT_OPTIMAL` (from `GENERAL` once
-/// the slot holds a frame, so its pixels survive; from `UNDEFINED` before that).
-///
-/// # `wgpu` Encoding Constraint
-/// `wgpu` forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
-/// render/compute passes on the **same** `CommandEncoder`. Use a dedicated `CommandEncoder` (or
-/// [`encode_scanout_acquire`] / [`encode_composited_acquire_barriers`]).
 pub fn record_scanout_acquire(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
@@ -307,14 +265,6 @@ pub fn record_scanout_acquire(
     record_composited_acquire_barriers(ctx, encoder, Some(slot), &[])
 }
 
-/// Records a release barrier for `slot` into a dedicated raw `wgpu::CommandEncoder` transitioning
-/// its `VkImage` from `COLOR_ATTACHMENT_OPTIMAL` to `GENERAL` and releasing queue-family ownership
-/// to `VK_QUEUE_FAMILY_FOREIGN_EXT` (or `EXTERNAL` / `IGNORED`) for DRM/KMS scanout.
-///
-/// # `wgpu` Encoding Constraint
-/// `wgpu` forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
-/// render/compute passes on the **same** `CommandEncoder`. Use a dedicated `CommandEncoder` (or
-/// [`encode_scanout_release`] / [`encode_composited_release_barriers`]).
 pub fn record_scanout_release(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
@@ -323,13 +273,6 @@ pub fn record_scanout_release(
     record_composited_release_barriers(ctx, encoder, Some(slot), &[])
 }
 
-/// Records merged pre-scene acquire barriers for an optional scanout render target (`slot`) and
-/// any unique client DMA-BUF `client_textures` into a single dedicated raw `wgpu::CommandEncoder`
-/// using one `vkCmdPipelineBarrier`.
-///
-/// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if `ctx.gpu_lost()`,
-/// Vulkan interop is unavailable, neither `slot` nor `client_textures` contains a valid image, or
-/// the encoder is not backed by Vulkan.
 pub fn record_composited_acquire_barriers(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
@@ -341,13 +284,6 @@ pub fn record_composited_acquire_barriers(
         .is_some_and(|prepared| prepared.record(encoder))
 }
 
-/// Records merged post-scene release barriers for any unique client DMA-BUF `client_textures` and
-/// an optional scanout render target (`slot`) into a single dedicated raw `wgpu::CommandEncoder`
-/// using one `vkCmdPipelineBarrier`.
-///
-/// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if `ctx.gpu_lost()`,
-/// Vulkan interop is unavailable, neither `slot` nor `client_textures` contains a valid image, or
-/// the encoder is not backed by Vulkan.
 pub fn record_composited_release_barriers(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
@@ -361,13 +297,6 @@ pub fn record_composited_release_barriers(
     recorded
 }
 
-/// Allocates and finishes a single pre-scene `wgpu::CommandBuffer` containing merged acquire
-/// barriers for an optional scanout `slot` and all unique client DMA-BUF `client_textures`, ready
-/// to prepend to `[pre_barrier_cmd?, scene_cmd, post_barrier_cmd?]` (`3` encoders max instead of
-/// `5`).
-///
-/// Returns `None` without allocating an encoder if `ctx.gpu_lost()`, `ctx.interop().is_none()`, or
-/// neither `slot` nor `client_textures` contains a valid Vulkan image.
 #[must_use]
 pub fn encode_composited_acquire_barriers(
     ctx: &VulkanHostContext,
@@ -377,13 +306,6 @@ pub fn encode_composited_acquire_barriers(
     BarrierPhase::Acquire.encode(ctx, slot, client_textures)
 }
 
-/// Allocates and finishes a single post-scene `wgpu::CommandBuffer` containing merged release
-/// barriers for all unique client DMA-BUF `client_textures` and an optional scanout `slot`, ready
-/// to append to `[pre_barrier_cmd?, scene_cmd, post_barrier_cmd?]` (`3` encoders max instead of
-/// `5`).
-///
-/// Returns `None` without allocating an encoder if `ctx.gpu_lost()`, `ctx.interop().is_none()`, or
-/// neither `slot` nor `client_textures` contains a valid Vulkan image.
 #[must_use]
 pub fn encode_composited_release_barriers(
     ctx: &VulkanHostContext,
@@ -441,8 +363,6 @@ impl BarrierPhase {
         Some(PreparedBarriers { interop, batch })
     }
 
-    /// After a release barrier is recorded, the slot's image holds a rendered frame in `GENERAL`,
-    /// which every later acquire must preserve.
     fn finish(self, slot: Option<&ScanoutSlot>, recorded: bool) {
         if let (Self::Release, true, Some(slot)) = (self, recorded, slot) {
             slot.mark_contents_defined();
@@ -469,8 +389,6 @@ impl BarrierPhase {
     }
 }
 
-/// Allocates and finishes a standalone `wgpu::CommandBuffer` containing the scanout acquire
-/// barrier for `slot`, ready to submit before rendering into `slot`.
 #[must_use]
 pub fn encode_scanout_acquire(
     ctx: &VulkanHostContext,
@@ -479,8 +397,6 @@ pub fn encode_scanout_acquire(
     encode_composited_acquire_barriers(ctx, Some(slot), &[])
 }
 
-/// Allocates and finishes a standalone `wgpu::CommandBuffer` containing the scanout release
-/// barrier for `slot`, ready to submit after rendering and before DRM/KMS scanout commit.
 #[must_use]
 pub fn encode_scanout_release(
     ctx: &VulkanHostContext,

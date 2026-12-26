@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Workflow discovery, reload precedence and action filtering.
-
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -24,23 +22,16 @@ use crate::{
 };
 
 impl WorkflowRegistry {
-    /// Discovers and loads all workflow plugins across `roots` in lowest-to-highest precedence
-    /// order (later roots override earlier roots by `manifest.id`) with default keybind settings.
     #[must_use]
     pub fn discover(roots: Vec<PathBuf>) -> Self {
         Self::discover_with_overrides(roots, KeybindOverrides::default())
     }
 
-    /// Discovers and loads all workflow plugins across `roots`, applying declarative
-    /// [`KeybindOverrides`] to `kylver.chord()` and `kylver.defaults.resize_step_px`.
     #[must_use]
     pub fn discover_with_overrides(roots: Vec<PathBuf>, overrides: KeybindOverrides) -> Self {
         Self::load(roots, None, overrides.normalized())
     }
 
-    /// Discovers and loads all workflow plugins across `roots`, automatically loading declarative
-    /// [`KeybindOverrides`] from `keybinds_path` (when provided) on initial discovery and every
-    /// subsequent [`Self::rescan_and_reload`].
     #[must_use]
     pub fn discover_with_keybinds_path(
         roots: Vec<PathBuf>,
@@ -65,15 +56,6 @@ impl WorkflowRegistry {
         registry
     }
 
-    /// Returns the standard workflow discovery roots in ascending precedence order:
-    /// 1. `$XDG_DATA_DIRS` entries (reversed, e.g. `/usr/share/kylver/workflows`,
-    ///    `/usr/local/share/kylver/workflows`)
-    /// 2. `<exe_dir>/../share/kylver/workflows` (relocatable prefix installs)
-    /// 3. `$XDG_DATA_HOME/kylver/workflows` (fallback `~/.local/share/kylver/workflows`)
-    /// 4. In-repo development tree (`<exe_dir>/../../workflows`, `./workflows`)
-    /// 5. `$KYLVER_WORKFLOWS_DIR` (if set and non-empty)
-    /// 6. Explicit CLI/caller override (`explicit_dir`, if provided)
-    /// 7. `$XDG_CONFIG_HOME/kylver/workflows` (fallback `~/.config/kylver/workflows`)
     #[must_use]
     pub fn default_roots(explicit_dir: Option<&Path>) -> Vec<PathBuf> {
         let env = kylver_tokens::XdgEnv::from_env();
@@ -83,7 +65,6 @@ impl WorkflowRegistry {
         Self::default_roots_with(&env, env_dir.as_deref(), explicit_dir)
     }
 
-    /// Deterministic helper backing [`Self::default_roots`] for isolated unit tests.
     #[must_use]
     pub fn default_roots_with(
         env: &kylver_tokens::XdgEnv,
@@ -93,13 +74,11 @@ impl WorkflowRegistry {
         kylver_tokens::kylver_layered_asset_dirs(env, "workflows", env_dir, explicit_dir, true)
     }
 
-    /// Returns all search roots (for attaching a [`crate::PluginWatcher`]).
     #[must_use]
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
     }
 
-    /// Returns the loaded workflow plugin IDs.
     #[must_use]
     pub fn loaded_ids(&self) -> Vec<&str> {
         self.plugins
@@ -108,13 +87,11 @@ impl WorkflowRegistry {
             .collect()
     }
 
-    /// Returns `true` if at least one Luau workflow plugin is loaded.
     #[must_use]
     pub fn has_plugins(&self) -> bool {
         !self.plugins.is_empty()
     }
 
-    /// Returns the active declarative [`KeybindOverrides`] applied when loading plugins.
     #[must_use]
     pub const fn overrides(&self) -> &KeybindOverrides {
         &self.overrides
@@ -125,16 +102,12 @@ impl WorkflowRegistry {
         self.revision
     }
 
-    /// Replaces the active [`KeybindOverrides`] (clearing any attached `keybinds_path`) and
-    /// immediately reloads all workflow plugins so new chords take effect.
     pub fn set_overrides(&mut self, overrides: KeybindOverrides) {
         self.keybinds_path = None;
         self.overrides = overrides.normalized();
         self.rescan_and_reload();
     }
 
-    /// Rescans all search roots (and reloads `keybinds.toml` when path-backed) and reloads
-    /// workflow plugins from disk.
     pub fn rescan_and_reload(&mut self) {
         self.reload_overrides();
         let discovered = discover_workflows(&self.roots);
@@ -243,8 +216,6 @@ pub(super) fn filter_actions(
     Some(actions)
 }
 
-/// Returns `true` when `action` belongs to the safe hardware keybind allowlist that may execute
-/// while `ext-session-lock-v1` is active (subject to [`LockscreenKeybindPolicy`]).
 #[must_use]
 pub const fn action_allowed_when_locked(action: &Action) -> bool {
     matches!(
@@ -253,7 +224,6 @@ pub const fn action_allowed_when_locked(action: &Action) -> bool {
     )
 }
 
-/// Returns `true` when `action` is permitted while the session is locked under `policy`.
 #[must_use]
 pub const fn action_allowed_when_locked_with_policy(
     action: &Action,
@@ -267,7 +237,6 @@ pub const fn action_allowed_when_locked_with_policy(
     }
 }
 
-/// Returns `true` when holding a key should continuously repeat `action`.
 #[must_use]
 pub const fn action_is_repeatable(action: &Action) -> bool {
     matches!(

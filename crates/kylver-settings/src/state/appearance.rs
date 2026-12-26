@@ -10,7 +10,6 @@ use super::SettingsState;
 use crate::host::ConfigFileKind;
 
 impl SettingsState {
-    /// Remembers the shell and Settings variant for the active preset.
     pub fn set_theme_variant(&mut self, tone: ThemeTone) {
         if !self.guard_config_write(ConfigFileKind::Shell) {
             return;
@@ -22,7 +21,6 @@ impl SettingsState {
         self.rebuild_look();
     }
 
-    /// Switches active theme preset and rebuilds [`Self::look`] immediately.
     pub fn set_theme_preset(&mut self, slug: &str, tx: &mut Tx) {
         let prev_families = self.look.families.clone();
         self.record_host_result(self.host.set_theme_preset(slug), None);
@@ -33,13 +31,11 @@ impl SettingsState {
         }
     }
 
-    /// Applies a sparse [`ThemeOverride`] patch and rebuilds [`Self::look`] immediately.
     pub fn patch_theme(&mut self, patch: ThemeOverride) {
         self.record_host_result(self.host.patch_theme(&patch), None);
         self.refresh_from_host();
     }
 
-    /// Applies a sparse [`ThemeOverride`] patch and syncs Rune font families when changed.
     pub fn patch_theme_tx(&mut self, patch: ThemeOverride, tx: &mut Tx) {
         let prev_families = self.look.families.clone();
         self.record_host_result(self.host.patch_theme(&patch), None);
@@ -50,7 +46,6 @@ impl SettingsState {
         }
     }
 
-    /// Updates proportional UI font (`typography.sans`) and applies live to Rune.
     pub fn set_sans_font(&mut self, family: String, tx: &mut Tx) {
         self.patch_fonts(
             TypeOverride {
@@ -61,7 +56,6 @@ impl SettingsState {
         );
     }
 
-    /// Updates monospace font (`typography.mono`) and applies live to Rune.
     pub fn set_mono_font(&mut self, family: String, tx: &mut Tx) {
         self.patch_fonts(
             TypeOverride {
@@ -82,7 +76,6 @@ impl SettingsState {
         );
     }
 
-    /// Updates `typography.base_size` (`9..=20` px).
     pub fn set_base_font_size(&mut self, px: f32) {
         self.patch_theme(ThemeOverride {
             typography: Some(TypeOverride {
@@ -93,7 +86,6 @@ impl SettingsState {
         });
     }
 
-    /// Toggles transparency effects on or off cleanly while preserving saved values.
     pub fn set_transparency_enabled(&mut self, enabled: bool) {
         let t = &self.theme_snapshot.tokens.transparency;
         let has_active_value =
@@ -116,7 +108,6 @@ impl SettingsState {
         self.patch_transparency(transparency);
     }
 
-    /// Updates `[effects]` overrides atomically.
     pub fn patch_effects(&mut self, effects: SurfaceEffectsOverride) {
         self.patch_theme(ThemeOverride {
             effects: Some(effects),
@@ -124,7 +115,6 @@ impl SettingsState {
         });
     }
 
-    /// Updates `[transparency]` overrides atomically.
     pub fn patch_transparency(&mut self, transparency: TransparencyOverride) {
         self.patch_theme(ThemeOverride {
             transparency: Some(transparency),
@@ -132,7 +122,6 @@ impl SettingsState {
         });
     }
 
-    /// Updates `[motion]` overrides atomically.
     pub fn patch_motion(&mut self, motion: MotionOverride) {
         self.patch_theme(ThemeOverride {
             motion: Some(motion),
@@ -140,7 +129,6 @@ impl SettingsState {
         });
     }
 
-    /// Updates `[space]` overrides atomically.
     pub fn patch_space(&mut self, space: SpaceOverride) {
         self.patch_theme(ThemeOverride {
             space: Some(space),
@@ -148,7 +136,6 @@ impl SettingsState {
         });
     }
 
-    /// Clears sparse user theme overrides while keeping the active preset.
     pub fn reset_theme_overrides(&mut self, tx: &mut Tx) {
         let prev_families = self.look.families.clone();
         self.record_host_result(
@@ -162,7 +149,6 @@ impl SettingsState {
         }
     }
 
-    /// Updates wallpaper scaling fit mode for the active mode and selected output target.
     pub fn set_wallpaper_fit(&mut self, fit: WallpaperFit) {
         let mode = self.theme_snapshot.wallpaper_config.mode;
         let target = self.wallpaper_target_output.clone();
@@ -216,7 +202,6 @@ impl SettingsState {
         self.wallpaper_hdr_cache.0.as_deref() == Some(path) && self.wallpaper_hdr_cache.1
     }
 
-    /// Clears the active theme's wallpaper (or the selected output's override in per-monitor mode).
     pub fn clear_wallpaper(&mut self) {
         let mode = self.theme_snapshot.wallpaper_config.mode;
         if mode == WallpaperMode::PerMonitor
@@ -235,12 +220,10 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Opens the interactive shell wallpaper picker modal.
     pub fn open_wallpaper_picker(&mut self) {
         self.record_host_result(self.host.open_wallpaper_picker(), None);
     }
 
-    /// Switches active window decoration pack.
     pub fn set_decoration(&mut self, id: &str) {
         self.record_host_result(self.host.set_decoration(id), None);
         self.refresh_from_host();

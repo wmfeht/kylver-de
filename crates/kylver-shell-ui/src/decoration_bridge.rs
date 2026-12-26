@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust bridge converting declarative [`kylver_core::DecorationSpec`] packs
-//! (`decorations/*/decoration.luau`) into Rune-ready [`kylver_kit::ShellDecorationChrome`] specs
-//! consumed by status bars, Start Menu, Luau popups/modals/HUDs, notification toasts, and lock
-//! cards without linking `kylver-ssd` or GPU crates.
-
 use kylver_core::{
     BorderLayerSpec, BorderPaint, BorderWidths, ColorRef, CornerRadiusSpec, DecorationSpec,
     GlowLayerSpec, GlowPlacement, GradientKind, RadiusKind, ShadowLayerSpec,
@@ -16,12 +11,6 @@ use kylver_kit::{
 use kylver_tokens::SemanticTokens;
 use rune::Color;
 
-/// Resolves a pure-Rust [`DecorationSpec`] evaluated from the active window decoration pack
-/// (`pack_id`) against live [`SemanticTokens`] and [`KylverLook`].
-///
-/// Returns `None` when `spec.enabled == false`. Respects `tokens.motion.animations_enabled`
-/// (reduced motion settles pulsed glow opacities to their calm midpoint and flags
-/// `reduced_motion = true`).
 #[must_use]
 pub fn resolve_shell_decoration_chrome(
     pack_id: &str,
@@ -203,8 +192,6 @@ fn resolve_glow_layer(
     }
 }
 
-/// Resolves a [`ColorRef`] into a linear [`rune::Color`] using [`KylverLook`], supporting
-/// semantic token names, OKLab lightness shifts, explicit alpha overrides, and RGBA literals.
 #[must_use]
 pub fn resolve_color_ref(color_ref: &ColorRef, look: &KylverLook) -> Color {
     match color_ref {

@@ -1,24 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Zero-`unsafe` double-buffered Linux `memfd` ring for streaming CPU-rasterized Rune instances,
-//! incremental `R8` glyph atlas strips, and incremental RGBA8 `rune::render::ImageAtlas` page
-//! updates from `kylver-shell` / `kylver-settings` to `kylver`.
-//!
-//! # Binary Layout
-//!
-//! ```text
-//! [0 .. 64)                   RingHeader (64 bytes, little-endian)
-//! [64 + s * slot_stride ..)   Slot s (s in 0..RING_SLOTS):
-//!     [0 .. instances_bytes)                        max_instances * 128 bytes
-//!     [instances_bytes .. +atlas_bytes)             atlas_width * atlas_max_height bytes (R8)
-//!     [instances_bytes + atlas_bytes .. +img_bytes) optional RGBA8 image atlas delta (v2 only)
-//!     [.. slot_stride)                              64-byte alignment padding
-//! ```
-//!
-//! All reads and writes go through [`std::os::unix::fs::FileExt::read_exact_at`] and
-//! [`std::os::unix::fs::FileExt::write_all_at`] with overflow-checked byte ranges, avoiding
-//! `mmap` aliasing hazards and `unsafe` code entirely.
-
 use std::ffi::CString;
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -28,220 +9,109 @@ use rustix::fs::{MemfdFlags, memfd_create};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Exact size in bytes of a single `rune::render::Instance` record.
 pub const INSTANCE_BYTE_SIZE: usize = 128;
 
-/// Number of alternating slots in the double-buffered `memfd` ring.
 pub const RING_SLOTS: usize = 2;
 
-/// Default glyph atlas width in texels (`R8`, 1 byte per texel).
 pub const DEFAULT_ATLAS_WIDTH: u32 = 1024;
 
-/// Default maximum glyph atlas height in texels (`R8`, 1 byte per texel).
 pub const DEFAULT_ATLAS_MAX_HEIGHT: u32 = 2048;
 
-/// Default maximum Rune instance capacity per ring slot.
 pub const DEFAULT_MAX_INSTANCES: u32 = 4096;
 
-/// Magic header prefix identifying a `kylver_shell_v1` `memfd` ring (`b"KYLVSHM1"`).
 pub const RING_MAGIC: [u8; 8] = *b"KYLVSHM1";
 
-/// Legacy binary ring header format version (instances + `R8` glyph atlas only).
 pub const RING_VERSION: u32 = 1;
 
-/// Extended binary ring header format version adding an optional per-slot RGBA8 image atlas region.
 pub const RING_VERSION_IMAGES: u32 = 2;
 
-/// Fixed size in bytes of the little-endian [`RingHeader`] at offset `0`.
 pub const RING_HEADER_SIZE: usize = 64;
 
-/// Fixed size in bytes of the per-slot RGBA8 image delta header (`payload_len`, `flags`,
-/// `page_count`, `record_count`).
 pub const IMAGE_PAYLOAD_HEADER_SIZE: usize = 16;
 
-/// Fixed size in bytes of each per-page update record header inside a slot's image delta payload.
 pub const IMAGE_PAGE_RECORD_HEADER_SIZE: usize = 32;
 
-/// Image delta header flag bit indicating a full snapshot of pages `0..page_count`.
 pub const IMAGE_FLAG_FULL_RESYNC: u32 = 1 << 0;
 
-/// Maximum per-slot RGBA8 image delta region size in bytes (`64 MiB`).
 pub const MAX_IMAGE_REGION_BYTES: u32 = 64 * 1024 * 1024;
 
-/// Maximum number of image atlas pages accepted in a single image delta payload.
 pub const MAX_IMAGE_ATLAS_PAGES: u32 = 64;
 
-/// Maximum permitted width or height in texels for a single mirrored image atlas page
-/// (matches `rune::image::MAX_SIDE`).
 pub const MAX_IMAGE_PAGE_DIMENSION: u32 = 8192;
 
-/// Maximum cumulative RGBA8 CPU shadow bytes permitted per panel image atlas mirror (`64 MiB`).
 pub const MAX_IMAGE_MIRROR_CPU_BYTES: usize = MAX_IMAGE_REGION_BYTES as usize;
 
-/// Byte alignment applied to each ring slot stride (`64` bytes).
 pub const SLOT_ALIGNMENT: usize = 64;
 
-/// Errors produced when validating, creating, writing, or reading a `memfd` ring.
 #[derive(Debug, Error)]
 pub enum ShmRingError {
-    /// One or more ring dimensions are zero or otherwise invalid.
     #[error("invalid shm ring dimensions: {reason}")]
-    InvalidDimensions {
-        /// Human-readable reason explaining the invalid parameter.
-        reason: &'static str,
-    },
-    /// Byte-offset or size arithmetic overflowed platform or protocol bounds.
+    InvalidDimensions { reason: &'static str },
     #[error("shm ring size or offset arithmetic overflow")]
     Overflow,
-    /// The ring header failed magic, version, or consistency validation.
     #[error("invalid shm ring header: {reason}")]
-    InvalidHeader {
-        /// Human-readable description of the validation failure.
-        reason: String,
-    },
-    /// Declared or backing file size does not match the ring header layout.
+    InvalidHeader { reason: String },
     #[error("shm ring byte size mismatch: expected {expected} bytes, got {actual} bytes")]
-    SizeMismatch {
-        /// Expected byte length.
-        expected: usize,
-        /// Actual or declared byte length.
-        actual: usize,
-    },
-    /// Slot index is outside `0..RING_SLOTS`.
+    SizeMismatch { expected: usize, actual: usize },
     #[error("shm ring slot index {slot_idx} out of bounds (slots = {slots})")]
-    SlotOutOfBounds {
-        /// Out-of-bounds slot index.
-        slot_idx: usize,
-        /// Total configured slots.
-        slots: usize,
-    },
-    /// Instance byte slice length is not a multiple of [`INSTANCE_BYTE_SIZE`].
+    SlotOutOfBounds { slot_idx: usize, slots: usize },
     #[error("instance byte length {byte_len} is not a multiple of {INSTANCE_BYTE_SIZE}")]
-    InstanceBytesMisaligned {
-        /// Misaligned byte length.
-        byte_len: usize,
-    },
-    /// Requested instance count exceeds the slot's configured capacity.
+    InstanceBytesMisaligned { byte_len: usize },
     #[error("instance count {count} exceeds slot capacity {max_instances}")]
-    InstanceCountOutOfBounds {
-        /// Requested number of instances.
-        count: usize,
-        /// Maximum instances configured in the ring layout.
-        max_instances: u32,
-    },
-    /// Dirty atlas row range is inverted or exceeds the ring's `atlas_max_height`.
+    InstanceCountOutOfBounds { count: usize, max_instances: u32 },
     #[error("atlas row range {y_start}..{y_end} invalid for max height {max_height}")]
     AtlasRowRangeInvalid {
-        /// Inclusive start row.
         y_start: u32,
-        /// Exclusive end row.
         y_end: u32,
-        /// Configured maximum atlas height.
         max_height: u32,
     },
-    /// Atlas byte slice length does not match `(y_end - y_start) * atlas_width`.
     #[error("atlas row buffer length mismatch: expected {expected} bytes, got {actual} bytes")]
-    AtlasDataLengthMismatch {
-        /// Expected byte length.
-        expected: usize,
-        /// Provided slice byte length.
-        actual: usize,
-    },
-    /// Committed atlas width does not match the ring layout's configured width.
+    AtlasDataLengthMismatch { expected: usize, actual: usize },
     #[error("atlas width mismatch: ring expects {expected}, commit declared {actual}")]
-    AtlasWidthMismatch {
-        /// Configured ring atlas width.
-        expected: u32,
-        /// Atlas width declared in commit metadata.
-        actual: u32,
-    },
-    /// Buffer provided for reading into had an unexpected length.
+    AtlasWidthMismatch { expected: u32, actual: u32 },
     #[error("destination buffer length mismatch: expected {expected} bytes, got {actual} bytes")]
-    DestinationLengthMismatch {
-        /// Expected byte length.
-        expected: usize,
-        /// Actual destination slice length.
-        actual: usize,
-    },
-    /// Image atlas delta payload exceeds the slot's configured `image_region_bytes` capacity.
+    DestinationLengthMismatch { expected: usize, actual: usize },
     #[error(
         "image atlas payload {required} bytes exceeds slot image region capacity {capacity} bytes"
     )]
-    ImagePayloadTooLarge {
-        /// Encoded payload length required in bytes.
-        required: usize,
-        /// Configured per-slot image region capacity in bytes.
-        capacity: usize,
-    },
-    /// Encoded image atlas delta payload in the ring failed structural validation.
+    ImagePayloadTooLarge { required: usize, capacity: usize },
     #[error("invalid image atlas payload: {reason}")]
-    InvalidImagePayload {
-        /// Human-readable validation failure description.
-        reason: String,
-    },
-    /// Creating the Linux `memfd` failed.
+    InvalidImagePayload { reason: String },
     #[error("failed to create memfd: {0}")]
     MemfdCreate(#[source] std::io::Error),
-    /// Underlying file I/O error.
     #[error("shm ring I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
 
-/// Borrowed per-page RGBA8 image atlas update passed to [`ShmRingWriter::write_slot_image_delta`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImagePageUpdate<'a> {
-    /// Zero-based page index in Rune's `rune::render::ImageAtlas`.
     pub page_idx: u32,
-    /// `true` if the page is active (`width > 0 && height > 0`); `false` if emptied/inactive.
     pub active: bool,
-    /// Page width in texels (`0` when inactive).
     pub width: u32,
-    /// Page height in texels (`0` when inactive).
     pub height: u32,
-    /// Inclusive first dirty row in texels (`0` when inactive).
     pub dirty_y_start: u32,
-    /// Exclusive last dirty row in texels (`0` when inactive).
     pub dirty_y_end: u32,
-    /// Tightly packed straight-alpha RGBA8 bytes for rows `dirty_y_start..dirty_y_end`.
     pub rgba: &'a [u8],
 }
 
-/// Owned per-page RGBA8 image atlas update decoded by [`ShmRingReader::read_slot_image_delta`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedImagePageUpdate {
-    /// Zero-based page index in Rune's `rune::render::ImageAtlas`.
     pub page_idx: u32,
-    /// `true` if the page is active; `false` if emptied/inactive.
     pub active: bool,
-    /// Page width in texels (`0` when inactive).
     pub width: u32,
-    /// Page height in texels (`0` when inactive).
     pub height: u32,
-    /// Inclusive first dirty row in texels (`0` when inactive).
     pub dirty_y_start: u32,
-    /// Exclusive last dirty row in texels (`0` when inactive).
     pub dirty_y_end: u32,
-    /// Tightly packed straight-alpha RGBA8 bytes for rows `dirty_y_start..dirty_y_end`.
     pub rgba: Vec<u8>,
 }
 
-/// Decoded per-frame RGBA8 image atlas delta read from a ring slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageAtlasDelta {
-    /// `true` when this payload carries a full snapshot of pages `0..page_count`.
     pub full_resync: bool,
-    /// Total number of pages in the client's `ImageAtlas` (`0` when all images were cleared).
     pub page_count: u32,
-    /// Per-page activation, resize, or dirty-row updates for this frame.
     pub updates: Vec<OwnedImagePageUpdate>,
 }
 
-/// Computes the exact encoded byte size required to store `updates` in a ring slot's image region,
-/// validating every record's dimensions and byte length.
-///
-/// # Errors
-/// Returns [`ShmRingError::InvalidImagePayload`] if any record has inconsistent bounds or
-/// [`ShmRingError::Overflow`] if byte-size arithmetic overflows.
 pub fn encoded_image_delta_size(updates: &[ImagePageUpdate<'_>]) -> Result<usize, ShmRingError> {
     if updates.len() > MAX_IMAGE_ATLAS_PAGES as usize {
         return Err(ShmRingError::InvalidImagePayload {
@@ -350,12 +220,9 @@ fn validate_image_rows(rec: &ImagePageUpdate<'_>, width: usize) -> Result<(), Sh
     Ok(())
 }
 
-/// Frosted-glass backdrop blur and opacity metadata associated with a panel frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelGlassSpec {
-    /// Backdrop blur radius in logical pixels (`0` disables backdrop blur).
     pub blur_px: u32,
-    /// Panel opacity in `0..=255` (`255` is fully opaque).
     pub opacity_u8: u8,
 }
 
@@ -368,56 +235,34 @@ impl Default for PanelGlassSpec {
     }
 }
 
-/// Frame commit metadata mirrored from `kylver_shell_panel_v1.commit_frame`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FrameCommitMeta {
-    /// Ring slot index written for this frame (`0..RING_SLOTS`).
     pub slot_idx: u32,
-    /// Monotonically increasing frame sequence number.
     pub frame_seq: u32,
-    /// Number of 128-byte Rune instances written into `slot_idx`.
     pub instance_count: u32,
-    /// First dirty `R8` glyph atlas row (inclusive).
     pub atlas_dirty_y_start: u32,
-    /// Last dirty `R8` glyph atlas row (exclusive).
     pub atlas_dirty_y_end: u32,
-    /// Current glyph atlas width in texels.
     pub atlas_width: u32,
-    /// Current glyph atlas height in texels.
     pub atlas_height: u32,
-    /// Frosted-glass backdrop blur and opacity metadata.
     pub glass: PanelGlassSpec,
-    /// Whether the panel requests another frame tick (e.g. active spring animation).
     pub wants_next_frame: bool,
 }
 
-/// Serialized 64-byte little-endian header written at byte offset `0` of every `memfd` ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RingHeader {
-    /// Magic signature ([`RING_MAGIC`]).
     pub magic: [u8; 8],
-    /// Header format version ([`RING_VERSION`] or [`RING_VERSION_IMAGES`]).
     pub version: u32,
-    /// Number of ring slots ([`RING_SLOTS`]).
     pub slots: u32,
-    /// Bytes per Rune draw instance ([`INSTANCE_BYTE_SIZE`]).
     pub instance_byte_size: u32,
-    /// Maximum instances stored in each ring slot.
     pub max_instances: u32,
-    /// Glyph atlas width in texels (`R8`).
     pub atlas_width: u32,
-    /// Maximum glyph atlas height in texels (`R8`).
     pub atlas_max_height: u32,
-    /// Byte stride between consecutive slots.
     pub slot_stride_bytes: u64,
-    /// Total byte length of the ring backing file.
     pub total_byte_size: u64,
-    /// Per-slot RGBA8 image atlas delta region capacity in bytes (`0` for v1 rings).
     pub image_region_bytes: u32,
 }
 
 impl RingHeader {
-    /// Serializes this header into a fixed 64-byte little-endian array.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; RING_HEADER_SIZE] {
         let mut buf = [0_u8; RING_HEADER_SIZE];
@@ -436,11 +281,6 @@ impl RingHeader {
         buf
     }
 
-    /// Decodes a 64-byte little-endian header and validates its magic, version, and reserved bytes.
-    ///
-    /// # Errors
-    /// Returns [`ShmRingError::InvalidHeader`] if the magic bytes, format version, slot count,
-    /// instance size, or reserved padding bytes are invalid.
     pub fn from_bytes(buf: &[u8; RING_HEADER_SIZE]) -> Result<Self, ShmRingError> {
         let mut magic = [0_u8; 8];
         magic.copy_from_slice(&buf[0..8]);
@@ -516,7 +356,6 @@ impl RingHeader {
     }
 }
 
-/// Overflow-checked byte layout for a double-buffered `memfd` ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RingLayout {
     max_instances: u32,
@@ -536,12 +375,6 @@ impl Default for RingLayout {
 }
 
 impl RingLayout {
-    /// Computes an overflow-checked ring layout for the given per-slot instance capacity and
-    /// `R8` glyph atlas bounds (v1 layout without an RGBA8 image atlas region).
-    ///
-    /// # Errors
-    /// Returns [`ShmRingError::InvalidDimensions`] if any dimension is zero, or
-    /// [`ShmRingError::Overflow`] if byte sizes overflow `usize` or Wayland's `u32` `byte_size`.
     pub fn new(
         max_instances: u32,
         atlas_width: u32,
@@ -550,16 +383,6 @@ impl RingLayout {
         Self::with_image_region(max_instances, atlas_width, atlas_max_height, 0)
     }
 
-    /// Computes an overflow-checked ring layout with an optional per-slot RGBA8 image atlas delta
-    /// region (`image_region_bytes`).
-    ///
-    /// When `image_region_bytes == 0`, produces a standard v1 header ([`RING_VERSION`]); when
-    /// `image_region_bytes > 0`, produces a v2 header ([`RING_VERSION_IMAGES`]).
-    ///
-    /// # Errors
-    /// Returns [`ShmRingError::InvalidDimensions`] if any atlas/instance dimension is zero or
-    /// `image_region_bytes` exceeds [`MAX_IMAGE_REGION_BYTES`], or [`ShmRingError::Overflow`] if
-    /// byte sizes overflow `usize` or Wayland's `u32` `byte_size`.
     pub fn with_image_region(
         max_instances: u32,
         atlas_width: u32,
@@ -633,8 +456,6 @@ impl RingLayout {
         })
     }
 
-    /// Returns the default ring layout ([`DEFAULT_MAX_INSTANCES`], [`DEFAULT_ATLAS_WIDTH`],
-    /// [`DEFAULT_ATLAS_MAX_HEIGHT`]).
     #[must_use]
     pub fn default_layout() -> Self {
         let instances_region_bytes = (DEFAULT_MAX_INSTANCES as usize) * INSTANCE_BYTE_SIZE;
@@ -655,11 +476,6 @@ impl RingLayout {
         }
     }
 
-    /// Reconstructs and validates a [`RingLayout`] from a decoded [`RingHeader`].
-    ///
-    /// # Errors
-    /// Returns an error if the header dimensions are invalid or its precomputed stride/total sizes
-    /// disagree with the recomputed layout.
     pub fn from_header(header: &RingHeader) -> Result<Self, ShmRingError> {
         let layout = Self::with_image_region(
             header.max_instances,
@@ -686,7 +502,6 @@ impl RingLayout {
         Ok(layout)
     }
 
-    /// Builds the [`RingHeader`] describing this layout.
     #[must_use]
     pub const fn to_header(&self) -> RingHeader {
         let version = if self.image_region_bytes > 0 {
@@ -708,70 +523,56 @@ impl RingLayout {
         }
     }
 
-    /// Returns the number of alternating slots in the ring ([`RING_SLOTS`]).
     #[must_use]
     pub const fn slots(&self) -> usize {
         RING_SLOTS
     }
 
-    /// Returns the maximum number of 128-byte Rune instances stored per slot.
     #[must_use]
     pub const fn max_instances(&self) -> u32 {
         self.max_instances
     }
 
-    /// Returns the glyph atlas width in texels (`R8`).
     #[must_use]
     pub const fn atlas_width(&self) -> u32 {
         self.atlas_width
     }
 
-    /// Returns the maximum glyph atlas height in texels (`R8`).
     #[must_use]
     pub const fn atlas_max_height(&self) -> u32 {
         self.atlas_max_height
     }
 
-    /// Returns the per-slot instance region size in bytes.
     #[must_use]
     pub const fn instances_region_bytes(&self) -> usize {
         self.instances_region_bytes
     }
 
-    /// Returns the per-slot `R8` glyph atlas region size in bytes.
     #[must_use]
     pub const fn atlas_region_bytes(&self) -> usize {
         self.atlas_region_bytes
     }
 
-    /// Returns the per-slot RGBA8 image atlas delta region size in bytes (`0` for v1 rings).
     #[must_use]
     pub const fn image_region_bytes(&self) -> usize {
         self.image_region_bytes
     }
 
-    /// Returns the aligned byte stride between consecutive ring slots.
     #[must_use]
     pub const fn slot_stride_bytes(&self) -> usize {
         self.slot_stride_bytes
     }
 
-    /// Returns the total byte length of the backing `memfd`.
     #[must_use]
     pub const fn total_byte_size(&self) -> usize {
         self.total_byte_size
     }
 
-    /// Returns the total byte length as `u32` for Wayland `attach_ring(memfd, byte_size)`.
     #[must_use]
     pub fn total_byte_size_u32(&self) -> u32 {
         u32::try_from(self.total_byte_size).unwrap_or(u32::MAX)
     }
 
-    /// Computes the byte offset of the instance region for `slot_idx`.
-    ///
-    /// # Errors
-    /// Returns [`ShmRingError::SlotOutOfBounds`] if `slot_idx >= RING_SLOTS`.
     pub fn slot_instances_offset(&self, slot_idx: usize) -> Result<u64, ShmRingError> {
         if slot_idx >= RING_SLOTS {
             return Err(ShmRingError::SlotOutOfBounds {
@@ -786,10 +587,6 @@ impl RingLayout {
         u64::try_from(slot_offset).map_err(|_| ShmRingError::Overflow)
     }
 
-    /// Computes the byte offset of the `R8` glyph atlas region for `slot_idx`.
-    ///
-    /// # Errors
-    /// Returns [`ShmRingError::SlotOutOfBounds`] if `slot_idx >= RING_SLOTS`.
     pub fn slot_atlas_offset(&self, slot_idx: usize) -> Result<u64, ShmRingError> {
         let instances_offset = self.slot_instances_offset(slot_idx)?;
         let region_bytes =
@@ -799,10 +596,6 @@ impl RingLayout {
             .ok_or(ShmRingError::Overflow)
     }
 
-    /// Computes the byte offset of the optional RGBA8 image atlas delta region for `slot_idx`.
-    ///
-    /// # Errors
-    /// Returns [`ShmRingError::SlotOutOfBounds`] if `slot_idx >= RING_SLOTS`.
     pub fn slot_image_offset(&self, slot_idx: usize) -> Result<u64, ShmRingError> {
         let atlas_offset = self.slot_atlas_offset(slot_idx)?;
         let atlas_bytes =
@@ -812,12 +605,6 @@ impl RingLayout {
             .ok_or(ShmRingError::Overflow)
     }
 
-    /// Computes `(byte_offset, byte_len)` for the `R8` atlas row slice `y_start..y_end` in
-    /// `slot_idx`.
-    ///
-    /// # Errors
-    /// Returns [`ShmRingError::SlotOutOfBounds`] or [`ShmRingError::AtlasRowRangeInvalid`] if any
-    /// bound is out of range.
     pub fn slot_atlas_rows_range(
         &self,
         slot_idx: usize,
@@ -851,11 +638,6 @@ impl RingLayout {
         y_start <= y_end && y_end <= self.atlas_max_height
     }
 
-    /// Validates that a [`FrameCommitMeta`] fits safely within this ring layout.
-    ///
-    /// # Errors
-    /// Returns an error if the slot index, instance count, atlas width, atlas height, or dirty
-    /// row range is out of bounds.
     pub fn validate_commit(&self, meta: &FrameCommitMeta) -> Result<(), ShmRingError> {
         let slot_idx = usize::try_from(meta.slot_idx).map_err(|_| ShmRingError::Overflow)?;
         if slot_idx >= RING_SLOTS {
@@ -934,8 +716,6 @@ fn validate_image_pages(
     Ok(())
 }
 
-/// Producer handle (`kylver-shell`) for writing Rune instances and dirty `R8` glyph atlas rows
-/// into a double-buffered Linux `memfd` ring.
 #[derive(Debug)]
 pub struct ShmRingWriter {
     file: File,
@@ -943,12 +723,6 @@ pub struct ShmRingWriter {
 }
 
 impl ShmRingWriter {
-    /// Creates a new `memfd`-backed ring with the specified name and [`RingLayout`], sizes the
-    /// backing file, and writes the little-endian [`RingHeader`].
-    ///
-    /// # Errors
-    /// Returns an error if `name` contains an interior NUL byte, `memfd_create` fails, sizing
-    /// fails, or writing the header fails.
     pub fn create(name: &str, layout: RingLayout) -> Result<Self, ShmRingError> {
         let c_name = CString::new(name).map_err(|_| ShmRingError::InvalidDimensions {
             reason: "memfd name must not contain interior NUL bytes",
@@ -962,44 +736,30 @@ impl ShmRingWriter {
         Ok(Self { file, layout })
     }
 
-    /// Returns the validated [`RingLayout`] of this writer.
     #[must_use]
     pub const fn layout(&self) -> &RingLayout {
         &self.layout
     }
 
-    /// Returns a borrowed file descriptor suitable for `kylver_shell_panel_v1.attach_ring`.
     #[must_use]
     pub fn as_fd(&self) -> BorrowedFd<'_> {
         self.file.as_fd()
     }
 
-    /// Duplicates the underlying `memfd` file descriptor into an owned handle.
-    ///
-    /// # Errors
-    /// Returns [`ShmRingError::Io`] if duplicating the descriptor fails.
     pub fn try_clone_fd(&self) -> Result<OwnedFd, ShmRingError> {
         Ok(OwnedFd::from(self.file.try_clone()?))
     }
 
-    /// Returns the total byte length of the `memfd` ring.
     #[must_use]
     pub const fn byte_size(&self) -> usize {
         self.layout.total_byte_size()
     }
 
-    /// Returns the total byte length as `u32` for `kylver_shell_panel_v1.attach_ring`.
     #[must_use]
     pub fn byte_size_u32(&self) -> u32 {
         self.layout.total_byte_size_u32()
     }
 
-    /// Writes tightly packed 128-byte Rune instances into `slot_idx` and returns the instance
-    /// count written.
-    ///
-    /// # Errors
-    /// Returns an error if `slot_idx` is out of bounds, `instance_bytes.len()` is not a multiple
-    /// of [`INSTANCE_BYTE_SIZE`], the count exceeds `max_instances`, or writing fails.
     pub fn write_slot_instances(
         &self,
         slot_idx: usize,
@@ -1024,11 +784,6 @@ impl ShmRingWriter {
         u32::try_from(count).map_err(|_| ShmRingError::Overflow)
     }
 
-    /// Writes `R8` glyph atlas rows `y_start..y_end` into `slot_idx`.
-    ///
-    /// # Errors
-    /// Returns an error if `slot_idx` or `y_start..y_end` is out of bounds, `rows_r8.len()` does
-    /// not equal `(y_end - y_start) * atlas_width`, or writing fails.
     pub fn write_slot_atlas_rows(
         &self,
         slot_idx: usize,
@@ -1051,14 +806,6 @@ impl ShmRingWriter {
         Ok(())
     }
 
-    /// Encodes and writes an RGBA8 image atlas delta payload into `slot_idx`'s image region.
-    ///
-    /// Always writes at least the 16-byte image delta header when the ring has an image region so
-    /// stale payloads from earlier frames in the same ring slot are never re-read.
-    ///
-    /// # Errors
-    /// Returns an error if `slot_idx` is out of bounds, any update record is invalid, the encoded
-    /// payload exceeds `layout().image_region_bytes()`, or writing fails.
     pub fn write_slot_image_delta(
         &self,
         slot_idx: usize,
@@ -1143,8 +890,6 @@ impl AsFd for ShmRingWriter {
     }
 }
 
-/// Consumer handle (`kylver` compositor / `kylver-gpu`) for reading Rune instances and `R8` glyph
-/// atlas rows from a client-attached `memfd` ring.
 #[derive(Debug)]
 pub struct ShmRingReader {
     file: File,
@@ -1152,21 +897,10 @@ pub struct ShmRingReader {
 }
 
 impl ShmRingReader {
-    /// Adopts an [`OwnedFd`] received from `kylver_shell_panel_v1.attach_ring`, validating its
-    /// header and backing length against `declared_byte_size`.
-    ///
-    /// # Errors
-    /// Returns an error if the backing file is shorter than `declared_byte_size`, the header is
-    /// malformed, or the header's computed size does not match `declared_byte_size`.
     pub fn from_fd(fd: OwnedFd, declared_byte_size: usize) -> Result<Self, ShmRingError> {
         Self::from_file(File::from(fd), declared_byte_size)
     }
 
-    /// Wraps an already-opened [`File`], validating its header and backing length against
-    /// `declared_byte_size`.
-    ///
-    /// # Errors
-    /// Returns an error if the file length or header fails validation.
     pub fn from_file(file: File, declared_byte_size: usize) -> Result<Self, ShmRingError> {
         if declared_byte_size < RING_HEADER_SIZE {
             return Err(ShmRingError::SizeMismatch {
@@ -1198,29 +932,21 @@ impl ShmRingReader {
         Ok(Self { file, layout })
     }
 
-    /// Returns the validated [`RingLayout`] read from the ring header.
     #[must_use]
     pub const fn layout(&self) -> &RingLayout {
         &self.layout
     }
 
-    /// Returns the total byte length of the ring backing file.
     #[must_use]
     pub const fn byte_size(&self) -> usize {
         self.layout.total_byte_size()
     }
 
-    /// Returns a borrowed file descriptor for the underlying `memfd`.
     #[must_use]
     pub fn as_fd(&self) -> BorrowedFd<'_> {
         self.file.as_fd()
     }
 
-    /// Reads `instance_count` 128-byte Rune instances from `slot_idx`, resizing `dst` to the exact
-    /// byte length (`instance_count * INSTANCE_BYTE_SIZE`).
-    ///
-    /// # Errors
-    /// Returns an error if `slot_idx` or `instance_count` is out of bounds or reading fails.
     pub fn read_slot_instances(
         &self,
         slot_idx: usize,
@@ -1232,11 +958,6 @@ impl ShmRingReader {
         self.read_slot_instances_into(slot_idx, instance_count, dst.as_mut_slice())
     }
 
-    /// Reads `instance_count` 128-byte Rune instances from `slot_idx` into a pre-sized slice.
-    ///
-    /// # Errors
-    /// Returns an error if `slot_idx` or `instance_count` is out of bounds, `dst.len()` does not
-    /// equal `instance_count * INSTANCE_BYTE_SIZE`, or reading fails.
     pub fn read_slot_instances_into(
         &self,
         slot_idx: usize,
@@ -1257,11 +978,6 @@ impl ShmRingReader {
         Ok(())
     }
 
-    /// Reads `R8` glyph atlas rows `y_start..y_end` from `slot_idx`, resizing `dst` to the exact
-    /// byte length (`(y_end - y_start) * atlas_width`).
-    ///
-    /// # Errors
-    /// Returns an error if `slot_idx` or `y_start..y_end` is out of bounds or reading fails.
     pub fn read_slot_atlas_rows(
         &self,
         slot_idx: usize,
@@ -1276,11 +992,6 @@ impl ShmRingReader {
         self.read_slot_atlas_rows_into(slot_idx, y_start, y_end, dst.as_mut_slice())
     }
 
-    /// Reads `R8` glyph atlas rows `y_start..y_end` from `slot_idx` into a pre-sized slice.
-    ///
-    /// # Errors
-    /// Returns an error if `slot_idx` or `y_start..y_end` is out of bounds, `dst.len()` does not
-    /// match `(y_end - y_start) * atlas_width`, or reading fails.
     pub fn read_slot_atlas_rows_into(
         &self,
         slot_idx: usize,
@@ -1303,13 +1014,6 @@ impl ShmRingReader {
         Ok(())
     }
 
-    /// Reads and validates the optional per-slot RGBA8 image atlas delta from `slot_idx`.
-    ///
-    /// Returns `Ok(None)` for v1 rings (no image region) or when the slot has `payload_len == 0`.
-    ///
-    /// # Errors
-    /// Returns an error if `slot_idx` is out of bounds, the encoded header or any page record
-    /// fails bounds/consistency validation, or reading from `memfd` fails.
     pub fn read_slot_image_delta(
         &self,
         slot_idx: usize,
@@ -1355,7 +1059,6 @@ impl AsFd for ShmRingReader {
     }
 }
 
-/// Validated bounds for allocating and decoding one image delta.
 struct ImageDeltaHeader {
     body_len: usize,
     full_resync: bool,

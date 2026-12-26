@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Lock policy, theme and system metadata.
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -20,7 +18,6 @@ pub struct LockOutputWallpaper {
     pub span_bbox_size: Option<(f64, f64)>,
 }
 
-/// Resolves the local system hostname safely without FFI (`gethostname`).
 #[must_use]
 pub fn current_hostname() -> String {
     for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
@@ -38,32 +35,20 @@ pub fn current_hostname() -> String {
         .unwrap_or_else(|| "localhost".to_owned())
 }
 
-/// Live configuration bundle passed to [`super::NativeSessionLocker`].
 #[derive(Clone, Debug)]
 pub struct LockRuntimeConfig {
-    /// Active Kylver semantic design tokens (drives dark/light look, typography, roundness).
     pub tokens: SemanticTokens,
-    /// `[lock]` policy and widget visibility flags from `shell.toml`.
     pub lock_config: LockConfig,
-    /// Optional wallpaper image path to blur and composite behind the lock screen.
     pub wallpaper_path: Option<PathBuf>,
     pub wallpaper_fit: WallpaperFit,
     pub output_wallpapers: BTreeMap<String, LockOutputWallpaper>,
-    /// Target login username passed to Linux-PAM.
     pub username: String,
-    /// Human-readable display name shown on the auth card.
     pub display_name: String,
-    /// System hostname displayed in `username@hostname`.
     pub hostname: String,
-    /// Optional path to the user's avatar image (`~/.face` or AccountsService icon).
     pub avatar_path: Option<PathBuf>,
-    /// Initial battery telemetry (`!is_present` hides battery pill on desktops).
     pub battery: BatterySnapshot,
-    /// Optional currently playing media track summary.
     pub media: Option<LockMediaInfo>,
-    /// Initial keyboard layout short code before XKB keymap group reporting arrives.
     pub initial_xkb_layout: String,
-    /// Optional resolved active window decoration pack snapshot for auth-card chrome inheritance.
     pub decoration: Option<kylver_services::ShellDecorationSnapshot>,
 }
 
@@ -94,8 +79,6 @@ impl Default for LockRuntimeConfig {
 }
 
 impl LockRuntimeConfig {
-    /// Builds a [`LockRuntimeConfig`] populated from resolved theme tokens, `[lock]` config,
-    /// battery telemetry, media summary, and current POSIX user/host metadata.
     #[must_use]
     pub fn from_system(
         tokens: SemanticTokens,
@@ -195,7 +178,6 @@ impl LockRuntimeConfig {
         self
     }
 
-    /// Attaches a resolved active window decoration pack snapshot to this lock screen runtime.
     #[must_use]
     pub fn with_decoration(
         mut self,

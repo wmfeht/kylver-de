@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! GPU-free CPU-only [`rune::Runtime`] panel host streaming 128-byte [`rune::render::Instance`]
-//! slices and incremental `R8` glyph atlas rows into double-buffered Linux `memfd` rings.
-//!
-//! Every [`CpuPanelRuntime`] enforces [`FontSmoothing::Off`] so glyph rasterization stays 100%
-//! CPU-side and `kylver-shell` never initializes Vulkan or `wgpu`.
-
 use std::os::fd::BorrowedFd;
 
 use kylver_protocol::ipc::broker::panel::PanelTree;
@@ -40,22 +34,14 @@ use surface_state::{PanelSurface, Viewport};
 
 const _: () = assert!(std::mem::size_of::<Instance>() == INSTANCE_BYTE_SIZE);
 
-/// Errors emitted by [`CpuPanelRuntime`] when allocating or writing `memfd` ring buffers.
 #[derive(Debug, Error)]
 pub enum PanelRuntimeError {
-    /// Underlying `memfd` ring creation, bounds validation, or I/O error.
     #[error("panel shm ring error: {0}")]
     ShmRing(#[from] ShmRingError),
-    /// Instance or atlas count overflowed protocol 32-bit bounds.
     #[error("panel ring capacity overflow: {reason}")]
-    CapacityOverflow {
-        /// Human-readable description of the overflow.
-        reason: &'static str,
-    },
+    CapacityOverflow { reason: &'static str },
 }
 
-/// CPU-only Rune runtime paired with a double-buffered [`ShmRingWriter`] and incremental `R8`
-/// glyph atlas and RGBA8 image atlas dirty-row tracking.
 pub struct CpuPanelRuntime<S: 'static> {
     panel_id: String,
     // Mounting multiple panels can otherwise exhaust a default thread stack.
@@ -78,11 +64,6 @@ pub struct CpuPanelRuntime<S: 'static> {
 }
 
 impl<S: 'static> CpuPanelRuntime<S> {
-    /// Creates a new CPU-only [`CpuPanelRuntime`] with [`FontSmoothing::Off`] and a compact
-    /// `memfd` ring that grows automatically as instances, glyphs, or image pages require.
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError`] if creating the `memfd` ring fails.
     pub fn new(
         panel_id: impl Into<String>,
         state: S,
@@ -94,14 +75,6 @@ impl<S: 'static> CpuPanelRuntime<S> {
         Self::with_ring_layout(panel_id, state, view, logical_size, scale, layout)
     }
 
-    /// Creates a new CPU-only [`CpuPanelRuntime`] with an explicit initial [`RingLayout`].
-    ///
-    /// If future frames exceed `layout.max_instances()` or `layout.atlas_max_height()`, the ring
-    /// automatically grows and signals [`Self::take_ring_reattach`].
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError`] if `layout.atlas_width() != rune::text::ATLAS_SIZE` or if
-    /// creating the `memfd` ring fails.
     pub fn with_ring_layout(
         panel_id: impl Into<String>,
         state: S,
@@ -151,44 +124,36 @@ impl<S: 'static> CpuPanelRuntime<S> {
         })
     }
 
-    /// Returns a shared reference to the underlying CPU-only [`rune::Runtime<S>`].
     #[must_use]
     pub const fn runtime(&self) -> &Runtime<S> {
         &self.runtime
     }
 
-    /// Returns a mutable reference to the underlying CPU-only [`rune::Runtime<S>`].
     #[must_use]
     pub const fn runtime_mut(&mut self) -> &mut Runtime<S> {
         &mut self.runtime
     }
 
-    /// Returns the active [`FontSmoothing`] mode (always [`FontSmoothing::Off`]).
     #[must_use]
     pub fn font_smoothing(&self) -> FontSmoothing {
         self.runtime.font_smoothing()
     }
 
-    /// Returns the most recently built 128-byte Rune draw instances.
     #[must_use]
     pub fn instances(&self) -> &[Instance] {
         &self.runtime.instances
     }
 
-    /// Marks the panel dirty so the next [`Self::step_frame`] builds and commits a frame.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
 
-    /// Forces a full `0..max_seen_row` `R8` glyph atlas and RGBA8 image atlas upload on the next
-    /// committed frame (called after compositor `gpu_reset` or ring re-attachment).
     pub fn force_full_atlas_resync(&mut self) {
         self.force_full_atlas_resync = true;
         self.force_full_image_resync = true;
         self.dirty = true;
     }
 
-    /// Mutates Rune state `S` via `f`, marking the panel dirty when `f` returns `true`.
     pub fn update_state(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> bool {
         let changed = self.runtime.update_if(f);
         if changed {
@@ -197,8 +162,6 @@ impl<S: 'static> CpuPanelRuntime<S> {
         changed
     }
 
-    /// Only successful commands invalidate the view. Allow the caller to drain actions
-    /// before reporting a missing callback.
     fn apply_command(
         &mut self,
         command: impl FnOnce(&mut S, &mut Tx) -> Result<serde_json::Value, String>,
@@ -213,7 +176,6 @@ impl<S: 'static> CpuPanelRuntime<S> {
         result
     }
 
-    /// Inspects or drains side effects from state `S` without forcing a redraw.
     pub fn inspect_state<R>(&mut self, f: impl FnOnce(&mut S) -> R) -> R {
         let mut out = None;
         let _ = self.runtime.update_if(|state, _tx| {
@@ -227,7 +189,6 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.runtime.pressing() || self.runtime.has_pending_input()
     }
 
-    /// Forwards a panel-local pointer motion event into Rune.
     pub fn pointer_move(&mut self, x: f32, y: f32) {
         self.runtime.pointer_move(x, y);
         // Query live interactive hit targets first so `.inert()` decorative overlays (such as
@@ -242,7 +203,6 @@ impl<S: 'static> CpuPanelRuntime<S> {
         }
     }
 
-    /// Forwards a panel-local pointer button press or release into Rune.
     pub fn pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) {
         match (button, pressed) {
             (PointerButton::Primary, true) => self.runtime.pointer_down(x, y),
@@ -255,7 +215,6 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.dirty = true;
     }
 
-    /// Forwards a panel-local scroll delta `(dx, dy)` into Rune.
     pub fn pointer_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
         if dx == 0.0 && dy == 0.0 {
             return;
@@ -272,7 +231,6 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.dirty = true;
     }
 
-    /// Notifies Rune that the pointer left this panel surface.
     pub fn pointer_leave(&mut self) {
         self.runtime.pointer_leave();
         if self.last_hover.take().is_some() || self.has_pointer_activity() {
@@ -280,13 +238,11 @@ impl<S: 'static> CpuPanelRuntime<S> {
         }
     }
 
-    /// Notifies Rune of Wayland keyboard focus entry or loss.
     pub fn set_keyboard_focus(&mut self, focused: bool) {
         self.runtime.window_focus(focused);
         self.dirty = true;
     }
 
-    /// Forwards a translated keyboard press, repeat, or release event into Rune.
     pub fn key_event(&mut self, event: KeyEvent, pressed: bool, repeat: bool) -> bool {
         let handled = if pressed {
             if repeat {
@@ -302,14 +258,12 @@ impl<S: 'static> CpuPanelRuntime<S> {
         handled
     }
 
-    /// Updates Rune's held keyboard modifiers and extended lock state.
     pub fn set_modifiers(&mut self, mods: Mods, mod_state: KeyModifierState) {
         self.runtime
             .physical_input(rune::PhysicalInput::Modifiers(mods));
         self.runtime.set_key_modifier_state(mod_state);
     }
 
-    /// Forwards a panel-local `wl_touch` event into Rune (`time_ms` converted to seconds).
     pub fn touch(&mut self, id: i32, phase: TouchPhase, x: f32, y: f32, time_ms: u32) {
         let touch_id = u64::from(id.cast_unsigned());
         let time_secs = f64::from(time_ms) / 1000.0;
@@ -317,7 +271,6 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.dirty = true;
     }
 
-    /// Returns `true` when this runtime has pending work requiring a [`Self::step_frame`] call.
     #[must_use]
     pub fn needs_frame(&self) -> bool {
         self.dirty
@@ -353,8 +306,6 @@ type InputRegionHook<S> = Box<
 type BlurRectHook<S> =
     Box<dyn Fn(&S, &SurfaceSpec, &[rune::ElementInfo]) -> Option<crate::surface::PanelBlurRect>>;
 
-/// Generic [`PanelDriver`] wrapper hosting any concrete Rune state type `S` inside a CPU-only
-/// [`CpuPanelRuntime<S>`] without requiring components to touch Wayland or `memfd` plumbing.
 pub struct RunePanelComponent<S: 'static> {
     surface: PanelSurface,
     runtime: CpuPanelRuntime<S>,
@@ -377,11 +328,6 @@ struct PanelHooks<S> {
 }
 
 impl<S: 'static> RunePanelComponent<S> {
-    /// Creates a [`RunePanelComponent`] from `(spec, initial_state, view_fn)` using the spec's
-    /// default initial geometry.
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError`] if creating the backing `memfd` ring fails.
     pub fn new(
         spec: SurfaceSpec,
         initial_state: S,
@@ -422,15 +368,12 @@ impl<S: 'static> RunePanelComponent<S> {
         })
     }
 
-    /// Limits which [`ServiceSlice`] updates wake this panel.
     #[must_use]
     pub const fn with_interested_slices(mut self, slices: &'static [ServiceSlice]) -> Self {
         self.surface.interested_slices = slices;
         self
     }
 
-    /// Installs a snapshot/context update hook invoked whenever [`SurfaceContext`] changes.
-    /// Return `true` when state mutated and requires a Rune view rebuild.
     #[must_use]
     pub fn with_on_snapshot(
         mut self,
@@ -440,9 +383,6 @@ impl<S: 'static> RunePanelComponent<S> {
         self
     }
 
-    /// Installs a snapshot/context update hook that also receives [`rune::Tx`] so the panel can
-    /// live-update Rune runtime settings (such as typography font families) on theme changes.
-    /// Return `true` when state mutated and requires a Rune view rebuild.
     #[must_use]
     pub fn with_on_snapshot_tx(
         mut self,
@@ -461,15 +401,12 @@ impl<S: 'static> RunePanelComponent<S> {
         self
     }
 
-    /// Installs a Rune fallback keyboard handler (`runtime.on_key`) for keys unhandled by focused
-    /// text inputs or controls.
     #[must_use]
     pub fn with_on_key(mut self, handler: fn(&mut S, &KeyEvent, &mut Tx) -> bool) -> Self {
         self.runtime.runtime_mut().on_key = Some(handler);
         self
     }
 
-    /// Installs an IPC command handler for `launcher_command`, `bar_command`, and `shell_command`.
     #[must_use]
     pub fn with_on_command(
         mut self,
@@ -503,8 +440,6 @@ impl<S: 'static> RunePanelComponent<S> {
         self
     }
 
-    /// Installs an action drain hook invoked after input and frame stepping so actions queued
-    /// inside `S` by Rune event handlers are forwarded through [`ShellDispatcher`].
     #[must_use]
     pub fn with_on_action_drain(
         mut self,
@@ -514,21 +449,18 @@ impl<S: 'static> RunePanelComponent<S> {
         self
     }
 
-    /// Installs a lifecycle hook invoked when this panel transitions from hidden to visible.
     #[must_use]
     pub fn with_on_show(mut self, hook: impl FnMut(&mut S) + 'static) -> Self {
         self.hooks.on_show = Some(Box::new(hook));
         self
     }
 
-    /// Installs a lifecycle hook invoked when this panel transitions from visible to hidden.
     #[must_use]
     pub fn with_on_hide(mut self, hook: impl FnMut(&mut S) + 'static) -> Self {
         self.hooks.on_hide = Some(Box::new(hook));
         self
     }
 
-    /// Installs a dynamic [`PanelGlassSpec`] resolver reading from state `S`.
     #[must_use]
     pub fn with_glass_fn(
         mut self,
@@ -538,7 +470,6 @@ impl<S: 'static> RunePanelComponent<S> {
         self
     }
 
-    /// Installs a dynamic [`crate::surface::KeyboardMode`] resolver reading from state `S`.
     #[must_use]
     pub fn with_keyboard_mode_fn(
         mut self,
@@ -548,8 +479,6 @@ impl<S: 'static> RunePanelComponent<S> {
         self
     }
 
-    /// Installs a dynamic output-local [`crate::overlay_host::LogicalRect`] geometry resolver
-    /// reading live state `S` (e.g. dynamic bar edge, thickness, or floating margins).
     #[must_use]
     pub fn with_geometry_fn(
         mut self,
@@ -559,8 +488,6 @@ impl<S: 'static> RunePanelComponent<S> {
         self
     }
 
-    /// Installs a dynamic exclusive zone resolver `(state, spec, visible, floating)` reading live
-    /// state `S`.
     #[must_use]
     pub fn with_exclusive_zone_fn(
         mut self,
@@ -570,8 +497,6 @@ impl<S: 'static> RunePanelComponent<S> {
         self
     }
 
-    /// Installs a dynamic `wl_surface` input region resolver `(state, spec, elements)` reading
-    /// live state `S` and laid-out Rune elements.
     #[must_use]
     pub fn with_input_region_fn(
         mut self,
@@ -596,13 +521,11 @@ impl<S: 'static> RunePanelComponent<S> {
         self
     }
 
-    /// Returns a shared reference to the inner [`CpuPanelRuntime<S>`].
     #[must_use]
     pub const fn cpu_runtime(&self) -> &CpuPanelRuntime<S> {
         &self.runtime
     }
 
-    /// Returns a mutable reference to the inner [`CpuPanelRuntime<S>`].
     #[must_use]
     pub const fn cpu_runtime_mut(&mut self) -> &mut CpuPanelRuntime<S> {
         &mut self.runtime
@@ -906,8 +829,6 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
     }
 }
 
-/// [`PanelDriver`] adapter hosting any [`ShellComponent`] trait object on a CPU-only
-/// [`CpuPanelRuntime<ComponentHost>`].
 pub struct ComponentPanelDriver {
     surface: PanelSurface,
     runtime: CpuPanelRuntime<ComponentHost>,
@@ -915,10 +836,6 @@ pub struct ComponentPanelDriver {
 }
 
 impl ComponentPanelDriver {
-    /// Wraps `component` into a CPU-only [`PanelDriver`].
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError`] if creating the `memfd` ring fails.
     pub fn new(
         mut component: Box<dyn ShellComponent>,
         initial_ctx: SurfaceContext,
@@ -951,13 +868,11 @@ impl ComponentPanelDriver {
         })
     }
 
-    /// Returns a shared reference to the underlying [`CpuPanelRuntime<ComponentHost>`].
     #[must_use]
     pub const fn cpu_runtime(&self) -> &CpuPanelRuntime<ComponentHost> {
         &self.runtime
     }
 
-    /// Returns a mutable reference to the underlying [`CpuPanelRuntime<ComponentHost>`].
     #[must_use]
     pub const fn cpu_runtime_mut(&mut self) -> &mut CpuPanelRuntime<ComponentHost> {
         &mut self.runtime

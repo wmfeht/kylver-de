@@ -21,8 +21,6 @@ enum DeadOutputTraceEvent {
 pub(super) struct DeadOutputTraceClient {
     pub(super) compositor: Option<WlCompositor>,
     pub(super) wm_base: Option<XdgWmBase>,
-    /// Keep every bound `WlOutput` alive (intentionally never calling `.release()` on
-    /// `global_remove`, simulating a busy sctk client or same-turn disable+enable).
     bound_outputs: Vec<(u32, WlOutput)>,
     global_by_proxy: HashMap<ClientObjectId, u32>,
     name_by_global: HashMap<u32, String>,

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Session-lock action gating, session lock/unlock transitions, DPMS, and pass-through shell /
-//! hardware actions.
-
 use crate::action::Action;
 use crate::effect::Effect;
 use crate::layout_contract::{DragKind, LayoutEvent};
@@ -12,8 +9,6 @@ use crate::state::{ActiveGrab, CloseOverviewMode};
 use super::ctx::ReduceCtx;
 use super::{focus, layout_apply, overview};
 
-/// Returns `true` when `action` must be suppressed as a strict no-op while
-/// [`crate::CompositorState::is_locked`] is `true`.
 pub(crate) const fn is_blocked_while_locked(action: &Action) -> bool {
     !is_allowed_while_locked(action)
 }

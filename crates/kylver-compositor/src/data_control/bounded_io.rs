@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Deadline-bound pipe I/O for clipboard snapshots and pastes.
 use super::{MAX_PERSISTED_MIMES, SnapshotWorkerJob, enforce_snapshot_bounds, zero_bytes};
 use smithay::reexports::rustix::{
     event::{PollFd, PollFlags, Timespec, poll as rustix_poll},
@@ -13,12 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Poll slice used inside the single snapshot worker thread so generation cancellation and
-/// compositor shutdown wake promptly.
 const SNAPSHOT_POLL_SLICE: Duration = Duration::from_millis(10);
 
-/// Maximum bytes read from a single pipe per poll slice so fast writers cannot starve peer pipes,
-/// deadline checks, or generation cancellation.
 const MAX_SNAPSHOT_READ_BYTES_PER_SLICE: usize = 64 * 1024;
 
 fn duration_to_timespec(duration: Duration) -> Timespec {
@@ -28,24 +23,14 @@ fn duration_to_timespec(duration: Duration) -> Timespec {
     }
 }
 
-/// Outcome of a bounded non-blocking write to a clipboard consumer pipe fd.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardWriteOutcome {
-    /// All payload bytes were written and the write end was closed cleanly.
-    Completed {
-        /// Total bytes written to the consumer pipe.
-        bytes_written: usize,
-    },
-    /// Consumer closed the read end (`EPIPE` / `POLLERR` / `POLLHUP`) before completion.
+    Completed { bytes_written: usize },
     BrokenPipe,
-    /// Consumer failed to drain the pipe before the write deadline expired.
     TimedOut,
-    /// Another OS I/O error occurred (including failing to set `O_NONBLOCK` or `POLLNVAL`).
     IoError,
 }
 
-/// Writes `data` to `fd` using fail-closed non-blocking I/O (`O_NONBLOCK`) and `poll(2)` up to
-/// `timeout`, guaranteeing a stalled, trickle, or broken paste consumer never blocks indefinitely.
 #[must_use]
 pub fn write_fd_nonblocking_bounded(
     data: &[u8],

@@ -9,11 +9,6 @@ use smithay::{
 use std::collections::HashSet;
 use tracing::warn;
 
-/// Converts Vulkan-probed [`DrmFormatModifier`] entries (`VulkanHostContext::drm_format_modifiers`)
-/// into deduplicated Smithay [`Format`] pairs suitable for `zwp_linux_dmabuf_v1` advertisement.
-///
-/// Only entries with `sampleable == true` and a valid DRM [`Fourcc`] are included, preserving
-/// first-seen order.
 #[must_use]
 pub fn vulkan_dmabuf_formats(modifiers: &[DrmFormatModifier]) -> Vec<Format> {
     let mut seen = HashSet::with_capacity(modifiers.len());
@@ -38,11 +33,6 @@ pub fn vulkan_dmabuf_formats(modifiers: &[DrmFormatModifier]) -> Vec<Format> {
     formats
 }
 
-/// Filters KMS primary-plane [`ScanoutFormatModifier`] pairs to those that are also present in
-/// `sampleable_formats`, deduplicated in first-seen order.
-///
-/// Intersecting with Vulkan sampleable formats guarantees every scanout-tranche buffer can also
-/// fall back to Vulkan GPU compositing in a single frame whenever a shell overlay appears.
 #[must_use]
 pub fn vulkan_scanout_tranche_formats(
     scanout_formats: &[ScanoutFormatModifier],
@@ -68,13 +58,6 @@ pub fn vulkan_scanout_tranche_formats(
     result
 }
 
-/// Builds the Smithay [`Format`] list and optional v4 [`DmabufFeedback`] from Vulkan-probed format
-/// modifiers, optional KMS primary-plane scanout formats, and optional DRM render/primary node
-/// `dev_t` (`rdev`).
-///
-/// When both `main_device_rdev` and non-empty `scanout_formats` (intersected with Vulkan sampleable
-/// formats) are supplied, the returned [`DmabufFeedback`] includes a highest-priority
-/// [`TrancheFlags::Scanout`] tranche followed by the default Vulkan sampleable tranche.
 #[must_use]
 pub fn build_vulkan_dmabuf_feedback(
     modifiers: &[DrmFormatModifier],

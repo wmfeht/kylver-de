@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Compiles a [`ResolvedDecoration`] into Rune GPU [`Instance`] records (plus optional
-//! [`GradientRingEffect`] payloads for angled/conic/multi-stop gradient borders), choosing
-//! automatically between the zero-churn **9-slice fast path** and the **full-frame path**.
-
 use std::f32::consts::TAU;
 
 use kylver_core::{BorderPlacement, GlowPlacement, GradientKind, MAX_DECORATION_GRADIENT_STOPS};
@@ -17,77 +13,44 @@ use crate::resolve::{
     ResolvedShadowLayer,
 };
 
-/// Which compositing layer a compiled decoration pass targets relative to the client surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DecorationPass {
-    /// Drawn behind the client window surface (drop shadows + outer glows).
     Underlay,
-    /// Drawn above/around the client window edge (borders + inner rim glow).
     Overlay,
 }
 
-/// GPU payload for an angled linear, conic, or multi-stop (>2 stop) rounded-rect border ring
-/// rendered inline inside Rune's render pass at a `KIND_EFFECT` marker.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GradientRingEffect {
-    /// Outer border rectangle `[x, y, width, height]` in target surface pixels.
     pub rect: [f32; 4],
-    /// Signed per-corner radii `[tl, tr, br, bl]` in pixels (negative = continuous).
     pub radii: [f32; 4],
-    /// Per-side border stroke widths `[top, right, bottom, left]` in pixels.
     pub widths: [f32; 4],
-    /// Linear or conic sweep mode.
     pub kind: GradientKind,
-    /// Effective gradient angle in radians (including continuous animation rotation).
     pub angle_rad: f32,
-    /// Number of valid entries in [`Self::stops`] (`2..=8`).
     pub stop_count: u32,
-    /// Ordered stop positions (`[0..1]`) and sRGB premultiplied RGBA colors.
     pub stops: [(f32, [f32; 4]); MAX_DECORATION_GRADIENT_STOPS],
 }
 
-/// Stage A texture allocation and compositing strategy for a compiled pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderMode {
-    /// Tiny canonical square/rectangular patch rendered once per unique `cache_key` and
-    /// composited as 8 non-overlapping edge/corner quads (omitting the hollow center).
-    ///
-    /// Incurs **zero** GPU work during 120 Hz spring resizes/drags and shares one GPU texture
-    /// across all windows in identical visual states.
     NineSlice {
-        /// Canonical patch width in pixels.
         patch_width: u32,
-        /// Canonical patch height in pixels.
         patch_height: u32,
-        /// Left corner slice width in pixels (includes `bleed.left`).
         slice_left: u32,
-        /// Top corner slice height in pixels (includes `bleed.top`).
         slice_top: u32,
-        /// Right corner slice width in pixels (includes `bleed.right`).
         slice_right: u32,
-        /// Bottom corner slice height in pixels (includes `bleed.bottom`).
         slice_bottom: u32,
-        /// Outward bleed beyond the client rectangle.
         bleed: BleedInsets,
-        /// Content hash uniquely identifying the rendered patch pixels.
         cache_key: u64,
     },
-    /// Full window-plus-bleed render target (used for aspect-dependent angled/conic/vertical
-    /// gradient borders, dashed borders, or windows narrower than `2 * slice`).
     FullFrame {
-        /// Exact decoration surface width (`window_w + bleed.left + bleed.right`).
         width: u32,
-        /// Exact decoration surface height (`window_h + bleed.top + bleed.bottom`).
         height: u32,
-        /// Outward bleed beyond the client rectangle.
         bleed: BleedInsets,
-        /// Content hash uniquely identifying the rendered pixels (including dimensions & phase).
         cache_key: u64,
     },
 }
 
 impl RenderMode {
-    /// Returns the render target pixel dimensions `(width, height)` required for Rune drawing.
     #[must_use]
     pub const fn target_size(self) -> (u32, u32) {
         match self {
@@ -100,7 +63,6 @@ impl RenderMode {
         }
     }
 
-    /// Returns the outward bleed insets around the client rectangle.
     #[must_use]
     pub const fn bleed(self) -> BleedInsets {
         match self {
@@ -108,7 +70,6 @@ impl RenderMode {
         }
     }
 
-    /// Returns the deterministic 64-bit content cache key for skipping redundant GPU draws.
     #[must_use]
     pub const fn cache_key(self) -> u64 {
         match self {
@@ -117,34 +78,23 @@ impl RenderMode {
     }
 }
 
-/// Compiled Rune draw payload for one decoration pass (`Underlay` or `Overlay`).
 #[derive(Debug, Clone)]
 pub struct CompiledPass {
-    /// Target pass (`Underlay` or `Overlay`).
     pub pass: DecorationPass,
-    /// Stage A allocation & compositing mode (`NineSlice` or `FullFrame`).
     pub mode: RenderMode,
-    /// Direct 128-byte Rune GPU instances ready for `Renderer::prepare_lists`.
     pub instances: Vec<Instance>,
-    /// Optional inline gradient-ring shader payloads referenced by `KIND_EFFECT` instances.
     pub gradient_effects: Vec<GradientRingEffect>,
 }
 
-/// Complete compiled decoration output for one window on the current frame.
 #[derive(Debug, Clone)]
 pub struct CompiledWindowDecoration {
-    /// Corner radii `[tl, tr, br, bl]` to apply to the client surface itself in GLES / Vulkan.
     pub client_radii: [f32; 4],
-    /// Whether corner rounding uses continuous squircle corners.
     pub continuous_corners: bool,
-    /// Optional underlay pass (drop shadows + outer glows).
     pub underlay: Option<CompiledPass>,
-    /// Optional overlay pass (borders + inner rim glow).
     pub overlay: Option<CompiledPass>,
 }
 
 impl CompiledWindowDecoration {
-    /// Empty no-op decoration (used for fullscreen or `enabled = false` windows).
     #[must_use]
     pub const fn empty() -> Self {
         Self {
@@ -156,8 +106,6 @@ impl CompiledWindowDecoration {
     }
 }
 
-/// Compiles `resolved` for a window of pixel size `(window_w, window_h)` at animation clock
-/// `elapsed_secs` (with `animations_enabled` gating continuous animation phase).
 #[must_use]
 pub fn compile_window_decoration(
     resolved: &ResolvedDecoration,

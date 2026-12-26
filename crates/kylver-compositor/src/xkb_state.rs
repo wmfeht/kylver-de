@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Runtime XKB layout engine, deterministic short-code mapper, and VT-switch modifier hygiene.
-//!
-//! Owns live [`KeyboardConfig`] application onto Smithay's [`KeyboardHandle`], multi-layout
-//! switching (`next`/`prev`/index/target), RuneShell-compatible short indicator badge mapping
-//! (`short_code_for_xkb_layout`), and held-key tracking so VT switches (`Ctrl+Alt+F1..F12`)
-//! never leak stuck modifiers across `PauseSession` / `ActivateSession` while preserving the
-//! active XKB locked layout group.
-
 use std::sync::PoisonError;
 
 use kylver_protocol::ipc::{KeyboardLayoutSnapshot, KeyboardLockState, XkbLayoutEntry};
@@ -23,17 +15,8 @@ use tracing::debug;
 
 use crate::{focus::FocusTarget, state::KylverState};
 
-/// Maximum number of simultaneously held hardware keycodes tracked for VT-switch hygiene.
-///
-/// Caps [`XkbRuntimeState::pressed_keycodes`] so stuck events or misbehaving hardware cannot
-/// cause unbounded memory growth.
 pub const MAX_TRACKED_PRESSED_KEYS: usize = 64;
 
-/// Built-in 42-entry prefix-to-short-code table matching RuneShell's `BUILTIN_XKB_CODES`.
-///
-/// Matched case-insensitively against the prefix of XKB's human-readable layout description
-/// (e.g. `"English (US)"` → `"EN"`, `"German"` → `"DE"`, `"Latin American"` → `"LA"`) when no
-/// explicit configured XKB layout code is available.
 pub const BUILTIN_XKB_CODES: &[(&str, &str)] = &[
     ("english", "EN"),
     ("german", "DE"),
@@ -79,26 +62,12 @@ pub const BUILTIN_XKB_CODES: &[(&str, &str)] = &[
     ("latin american", "LA"),
 ];
 
-/// Parsed XKB layout and variant slot derived from [`KeyboardConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XkbLayoutSlot {
-    /// Configured base XKB layout token (e.g. `"us"`, `"de"`, `"jp"`).
     pub code: String,
-    /// Configured XKB variant for this layout slot (empty when default).
     pub variant: String,
 }
 
-/// Deterministic short indicator badge mapper for an XKB layout description and optional
-/// configured layout code.
-///
-/// Resolution priority:
-/// 1. Explicit `configured_code` (stripping any optional parenthesized variant suffix such as
-///    `"us(intl)"` → `"US"`, taking up to 3 uppercase ASCII letters when at least 2 ASCII letters
-///    are present).
-/// 2. Case-insensitive prefix lookup in the 42-entry [`BUILTIN_XKB_CODES`] table matching
-///    RuneShell (`"english"` → `"EN"`, `"german"` → `"DE"`, `"latin american"` → `"LA"`, etc.).
-/// 3. First 2–3 uppercase ASCII letters from `layout_name` (or `"??"` when `layout_name` is
-///    empty or contains no ASCII letters).
 #[must_use]
 pub fn short_code_for_xkb_layout(layout_name: &str, configured_code: Option<&str>) -> String {
     if let Some(code) = configured_code.and_then(|raw| ascii_code(strip_inline_variant(raw).0, 2)) {
@@ -118,7 +87,6 @@ pub fn short_code_for_xkb_layout(layout_name: &str, configured_code: Option<&str
     ascii_code(name, 1).unwrap_or_else(|| "??".to_owned())
 }
 
-/// Splits an inline variant token such as `"us(intl)"` into `("us", Some("intl"))`.
 fn strip_inline_variant(token: &str) -> (&str, Option<&str>) {
     let trimmed = token.trim();
     if let Some((base, rest)) = trimmed.split_once('(') {
@@ -139,7 +107,6 @@ fn ascii_code(input: &str, minimum: usize) -> Option<String> {
     (letters.len() >= minimum).then(|| letters.to_ascii_uppercase())
 }
 
-/// Normalizes a comma-separated list by trimming each entry and omitting empty entries.
 fn normalize_csv_non_empty(raw: &str) -> String {
     raw.split(',')
         .map(str::trim)
@@ -148,9 +115,6 @@ fn normalize_csv_non_empty(raw: &str) -> String {
         .join(",")
 }
 
-/// Normalizes paired comma-separated `layout` and positional `variant` strings together so
-/// empty middle layout slots (e.g. `"us, , de"` paired with `", , nodeadkeys"`) drop both the
-/// empty layout and its aligned variant slot, and excess trailing empty variants are trimmed.
 fn normalize_layout_and_variant(layout: &str, variant: &str) -> (String, String) {
     let raw_layouts: Vec<&str> = layout.split(',').map(str::trim).collect();
     let raw_variants: Vec<&str> = variant.split(',').map(str::trim).collect();
@@ -179,8 +143,6 @@ fn join_variants(mut variants: Vec<&str>) -> String {
     variants.join(",")
 }
 
-/// Normalizes a [`KeyboardConfig`] including aligned layout/variant normalization, option
-/// trimming, and repeat delay/rate clamping.
 fn normalize_keyboard_config(cfg: KeyboardConfig) -> KeyboardConfig {
     let mut normalized = cfg.normalized();
     let (layout, variant) = normalize_layout_and_variant(&normalized.layout, &normalized.variant);
@@ -190,8 +152,6 @@ fn normalize_keyboard_config(cfg: KeyboardConfig) -> KeyboardConfig {
     normalized
 }
 
-/// Parses comma-separated `layout` and positional `variant` strings into [`XkbLayoutSlot`]s,
-/// keeping variants aligned when empty layout entries are filtered out.
 #[must_use]
 pub fn parse_layout_slots(layout: &str, variant: &str) -> Vec<XkbLayoutSlot> {
     let raw_layouts: Vec<&str> = layout.split(',').map(str::trim).collect();
@@ -219,8 +179,6 @@ pub fn parse_layout_slots(layout: &str, variant: &str) -> Vec<XkbLayoutSlot> {
         .collect()
 }
 
-/// Compiles a read-only `xkb::Keymap` from `cfg` to extract real XKB layout names without
-/// mutating a [`KeyboardHandle`].
 fn compile_keymap_layout_names(cfg: &KeyboardConfig) -> Option<Vec<String>> {
     let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
     let options = (!cfg.options.is_empty()).then(|| cfg.options.clone());
@@ -262,8 +220,6 @@ fn live_layout_entry(idx: usize, raw_name: &str, slot: Option<&XkbLayoutSlot>) -
     }
 }
 
-/// Builds a [`KeyboardLayoutSnapshot`] from live XKB layout names (if available), parsed slots,
-/// active config, and requested active layout group index.
 fn build_snapshot(
     cfg: &KeyboardConfig,
     slots: &[XkbLayoutSlot],
@@ -317,7 +273,6 @@ fn build_snapshot(
     }
 }
 
-/// Runtime XKB layout engine, cached snapshot, and held-key tracker for VT modifier hygiene.
 #[derive(Debug, Clone)]
 pub struct XkbRuntimeState {
     config: KeyboardConfig,
@@ -333,8 +288,6 @@ impl Default for XkbRuntimeState {
 }
 
 impl XkbRuntimeState {
-    /// Creates a new [`XkbRuntimeState`] from `cfg`, extracting real XKB layout descriptions from
-    /// a compiled `xkb::Keymap` when available and falling back to parsed config slots otherwise.
     #[must_use]
     pub fn new(cfg: KeyboardConfig) -> Self {
         let config = normalize_keyboard_config(cfg);
@@ -349,8 +302,6 @@ impl XkbRuntimeState {
         }
     }
 
-    /// Creates a new [`XkbRuntimeState`] synchronized with an existing Smithay [`KeyboardHandle`],
-    /// preserving its active layout group, currently held keys, and real XKB layout names.
     #[must_use]
     pub fn from_keyboard_handle(
         keyboard: &KeyboardHandle<KylverState>,
@@ -374,44 +325,36 @@ impl XkbRuntimeState {
         }
     }
 
-    /// Returns the currently active normalized [`KeyboardConfig`].
     #[must_use]
     pub const fn config(&self) -> &KeyboardConfig {
         &self.config
     }
 
-    /// Returns the parsed `(code, variant)` layout slots from the active [`KeyboardConfig`].
     #[must_use]
     pub fn slots(&self) -> &[XkbLayoutSlot] {
         &self.slots
     }
 
-    /// Returns the cached [`KeyboardLayoutSnapshot`] suitable for IPC and shell broadcasts.
     #[must_use]
     pub const fn snapshot(&self) -> &KeyboardLayoutSnapshot {
         &self.snapshot
     }
 
-    /// Returns the currently tracked held hardware keycodes.
     #[must_use]
     pub fn pressed_keycodes(&self) -> &[Keycode] {
         &self.pressed_keycodes
     }
 
-    /// Returns the number of available XKB layout groups in the cached snapshot.
     #[must_use]
     pub fn layout_count(&self) -> usize {
         self.snapshot.layouts.len()
     }
 
-    /// Returns the currently active 0-based XKB layout group index.
     #[must_use]
     pub const fn active_layout_index(&self) -> u32 {
         self.snapshot.active_index
     }
 
-    /// Re-reads layout names and the active layout index directly from Smithay's live XKB state
-    /// and updates the cached [`KeyboardLayoutSnapshot`].
     pub fn sync_from_keyboard(
         &mut self,
         state: &mut KylverState,
@@ -422,15 +365,6 @@ impl XkbRuntimeState {
         self.snapshot.clone()
     }
 
-    /// Live-reconfigures Smithay's [`KeyboardHandle`] with `cfg`, updating the XKB keymap and
-    /// key repeat parameters (`wl_keyboard::keymap` and `wl_keyboard::repeat_info`), preserving
-    /// the previous live active layout index when still in range (clamping to `0` otherwise).
-    ///
-    /// On XKB compilation failure, leaves the previous keymap, repeat parameters, and cached
-    /// snapshot untouched.
-    ///
-    /// # Errors
-    /// Returns an error if `xkbcommon` cannot compile a valid keymap from `cfg`.
     pub fn apply_keyboard_config(
         &mut self,
         state: &mut KylverState,
@@ -507,9 +441,6 @@ impl XkbRuntimeState {
         Ok(self.snapshot.clone())
     }
 
-    /// Compiles and returns the canonical `XKB_KEYMAP_FORMAT_TEXT_V1` string and compiled
-    /// [`xkb::Keymap`] for the active physical [`KeyboardConfig`], or `None` if `xkbcommon`
-    /// cannot compile it.
     #[must_use]
     pub fn compile_physical_keymap(&self) -> Option<(String, xkb::Keymap)> {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
@@ -527,8 +458,6 @@ impl XkbRuntimeState {
         Some((text, keymap))
     }
 
-    /// Re-installs the configured physical XKB keymap onto `keyboard` and restores the active
-    /// physical layout group (used when restoring from a custom `zwp_virtual_keyboard_v1` keymap).
     pub fn restore_physical_keymap(
         &self,
         state: &mut KylverState,
@@ -561,10 +490,6 @@ impl XkbRuntimeState {
         true
     }
 
-    /// Cycles the active XKB layout group by `delta` (positive or negative, including extreme
-    /// values such as `i32::MIN`), wrapping cleanly around the live layout count.
-    ///
-    /// When only 0 or 1 layouts are configured, stays safely at index `0`.
     pub fn cycle_layout(
         &mut self,
         state: &mut KylverState,
@@ -626,11 +551,6 @@ impl XkbRuntimeState {
         self.snapshot.clone()
     }
 
-    /// Activates the 0-based XKB layout group `index`, validating that it is within the live
-    /// keymap's layout count.
-    ///
-    /// # Errors
-    /// Returns a human-readable error if `index` is out of range.
     pub fn set_layout_index(
         &mut self,
         state: &mut KylverState,
@@ -685,16 +605,6 @@ impl XkbRuntimeState {
         Ok(self.snapshot.clone())
     }
 
-    /// Activates an XKB layout group matching `target`.
-    ///
-    /// Matching order on trimmed `target`:
-    /// 1. Numeric 0-based index (e.g. `"0"`, `"1"`).
-    /// 2. Case-insensitive configured layout code (e.g. `"de"`, `"us(intl)"`).
-    /// 3. Case-insensitive indicator `short_code` (e.g. `"DE"`, `"EN"`).
-    /// 4. Case-insensitive exact full layout `name`, or unambiguous prefix match against `name`.
-    ///
-    /// # Errors
-    /// Returns a descriptive error if `target` is empty, out of range, ambiguous, or unmatched.
     pub fn set_layout_by_target(
         &mut self,
         state: &mut KylverState,
@@ -708,11 +618,6 @@ impl XkbRuntimeState {
         self.set_layout_index(state, keyboard, resolved_index)
     }
 
-    /// Resolves a user-supplied `target` string to a 0-based layout index against the cached
-    /// snapshot without mutating keyboard state.
-    ///
-    /// # Errors
-    /// Returns a descriptive error if `target` is empty, out of range, ambiguous, or unmatched.
     pub fn resolve_layout_target(&self, target: &str) -> Result<u32, String> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
@@ -809,10 +714,6 @@ impl XkbRuntimeState {
         ))
     }
 
-    /// Updates cached `active_index`, `active_name`, and `active_short_code` when XKB switches
-    /// layout groups natively (for example via `grp:win_space_toggle`).
-    ///
-    /// Returns `true` if the cached active layout changed.
     pub fn sync_active_layout_from_xkb(&mut self, active_layout: Layout) -> bool {
         let Ok(idx) = usize::try_from(active_layout.0) else {
             return false;
@@ -831,8 +732,6 @@ impl XkbRuntimeState {
         changed
     }
 
-    /// Records a hardware key press or release transition in the bounded [`Self::pressed_keycodes`]
-    /// list used for VT-switch modifier hygiene.
     pub fn record_key_transition(&mut self, code: Keycode, key_state: KeyState) {
         match key_state {
             KeyState::Pressed => {
@@ -849,16 +748,6 @@ impl XkbRuntimeState {
         }
     }
 
-    /// Drains all held hardware keycodes before suspending input (`SessionEvent::PauseSession`),
-    /// synthesizes `KeyState::Released` for every held key through `keyboard.input(...)`, clears
-    /// any remaining depressed/latched modifier bits in Smithay's internal `xkb::State` (while
-    /// preserving locked CapsLock/NumLock and the active XKB locked layout group), and syncs
-    /// `state.modifiers` from the live keyboard state.
-    ///
-    /// While the session is locked, enforces exclusive lock-surface focus gating so pre-lock
-    /// clients never receive synthetic key or modifier events.
-    ///
-    /// Returns the number of synthesized key-release events.
     pub fn reset_pressed_keys_for_pause(
         &mut self,
         state: &mut KylverState,
@@ -908,10 +797,6 @@ impl XkbRuntimeState {
         released_count
     }
 
-    /// Defensively verifies clean keyboard state on VT resume (`SessionEvent::ActivateSession`):
-    /// clears any stray tracked keys, zeroes depressed/latched modifiers in Smithay's XKB state
-    /// while preserving locked CapsLock/NumLock and the active XKB locked layout group, and
-    /// broadcasts current modifiers to the focused surface when delivery is permitted.
     pub fn verify_clean_on_resume(
         &mut self,
         state: &mut KylverState,
@@ -1021,15 +906,11 @@ impl XkbRuntimeState {
         }
     }
 
-    /// Returns `true` when synthetic key or modifier delivery to the currently focused surface is
-    /// permitted (unlocked session, or focused exclusively on an active `ext-session-lock-v1`
-    /// lock surface while locked).
     fn allow_focus_delivery(state: &KylverState, keyboard: &KeyboardHandle<KylverState>) -> bool {
         !state.core.is_locked()
             || matches!(keyboard.current_focus(), Some(FocusTarget::LockSurface(_)))
     }
 
-    /// Reads live XKB layout names and the active layout index from Smithay's [`KeyboardHandle`].
     fn read_live_xkb_layouts(
         state: &mut KylverState,
         keyboard: &KeyboardHandle<KylverState>,
@@ -1063,15 +944,10 @@ mod tests {
     mod focused_client;
     use focused_client::FocusedClient;
 
-    /// Linux evdev keycode `KEY_Y` (21) + XKB offset (8).
     const XKB_KEY_Y: Keycode = Keycode::new(21 + 8);
-    /// Linux evdev keycode `KEY_LEFTCTRL` (29) + XKB offset (8).
     const XKB_KEY_LEFTCTRL: Keycode = Keycode::new(29 + 8);
-    /// Linux evdev keycode `KEY_LEFTALT` (56) + XKB offset (8).
     const XKB_KEY_LEFTALT: Keycode = Keycode::new(56 + 8);
-    /// Linux evdev keycode `KEY_CAPSLOCK` (58) + XKB offset (8).
     const XKB_KEY_CAPSLOCK: Keycode = Keycode::new(58 + 8);
-    /// Linux evdev keycode `KEY_F2` (60) + XKB offset (8).
     const XKB_KEY_F2: Keycode = Keycode::new(60 + 8);
 
     fn new_test_state() -> (Display<KylverState>, KylverState) {

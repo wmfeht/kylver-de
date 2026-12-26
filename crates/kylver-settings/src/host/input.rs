@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Cursor discovery and keybinding presentation.
-
 use kylver_luau::{
     BUILTIN_KEYBINDS, KeybindOverrides, KeybindSpec, detect_conflicts, format_key_chord,
     validate_chord,
@@ -13,8 +11,6 @@ use std::path::PathBuf;
 
 use crate::host::KeybindEntry;
 
-/// Discovers installed XCursor theme names across explicit `icon_dirs` by checking for
-/// `<dir>/<theme>/cursors/` subdirectories, deduplicating and sorting alphabetically.
 #[must_use]
 pub fn discover_cursor_themes_in(icon_dirs: &[PathBuf]) -> Vec<String> {
     icon_dirs
@@ -40,7 +36,6 @@ fn cursor_theme_name(entry: fs::DirEntry) -> Option<String> {
     Some(name)
 }
 
-/// Discovers installed XCursor theme names from standard XDG icon directories.
 #[must_use]
 pub fn discover_cursor_themes() -> Vec<String> {
     let mut dirs = default_xdg_icon_dirs();
@@ -53,7 +48,6 @@ pub fn discover_cursor_themes() -> Vec<String> {
     discover_cursor_themes_in(&dirs)
 }
 
-/// Builds resolved [`KeybindEntry`] rows with active conflict annotations from `overrides`.
 #[must_use]
 pub fn resolve_keybind_entries(overrides: &KeybindOverrides) -> Vec<KeybindEntry> {
     let conflicts_by_chord = detect_conflicts(BUILTIN_KEYBINDS, overrides);

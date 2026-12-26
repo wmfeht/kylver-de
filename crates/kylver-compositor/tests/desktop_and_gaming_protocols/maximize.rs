@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Maximize must follow final placement without disturbing other window modes.
 use super::fixture::{Desktop, Toplevel};
 use kylver_core::{Action, CloseOverviewMode, DecorationStyle, Rect, Size, WindowId};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::State;

@@ -8,10 +8,6 @@ use std::time::Duration;
 use tracing::warn;
 
 impl ExplicitSyncPool {
-    /// Like [`Self::reclaim_completed`], returning a [`ReclaimReport`] detailing how many
-    /// semaphores and batches were retired and whether non-blocking
-    /// `wgpu::Device::poll(wgpu::PollType::Poll)` executed (allowing callers such as DRM render
-    /// ticks to avoid redundant double-polling in the same frame).
     pub fn reclaim_completed_with_report(&mut self, ctx: &VulkanHostContext) -> ReclaimReport {
         let gpu_lost = ctx.gpu_lost();
 
@@ -152,7 +148,6 @@ impl BatchCompletion {
     }
 }
 
-/// Checks whether a pooled Vulkan fence has signaled without blocking.
 fn poll_fence_nonblocking(backend: &VulkanSyncBackend, fence: vk::Fence) -> bool {
     match backend.is_fence_signaled(fence) {
         Ok(signaled) => signaled,
@@ -163,7 +158,6 @@ fn poll_fence_nonblocking(backend: &VulkanSyncBackend, fence: vk::Fence) -> bool
     }
 }
 
-/// Checks whether a specific [`wgpu::SubmissionIndex`] has completed without blocking.
 pub(super) fn poll_wgpu_submission_nonblocking(
     device: &wgpu::Device,
     submission_idx: &wgpu::SubmissionIndex,

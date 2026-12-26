@@ -64,7 +64,6 @@ impl ShmTextureSpec {
             && existing.format == self.format
     }
 
-    /// Creates a `wgpu::Texture` + `wgpu::TextureView` for `wl_shm` CPU uploads.
     fn create(&self, ctx: &VulkanHostContext, generation: u64) -> ImportedClientTexture {
         let Self {
             width,
@@ -146,7 +145,6 @@ impl<'a> ShmUpload<'a> {
         entry.upload_revision = entry.upload_revision.wrapping_add(1).max(1);
     }
 
-    /// Validates a `wl_shm` upload request before touching `wgpu`.
     fn validate(&self, ctx: &VulkanHostContext) -> Result<ShmTextureSpec, GpuError> {
         let Self {
             width,
@@ -192,9 +190,6 @@ impl<'a> ShmUpload<'a> {
         })
     }
 
-    /// Uploads a sub-rectangle `(x, y, width, height)` of `pixels` into `texture` via
-    /// `wgpu::Queue::write_texture`, slicing only the damaged byte span and preserving arbitrary row
-    /// strides directly.
     fn write(
         &self,
         queue: &wgpu::Queue,

@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust Kylver launcher providers: `.desktop` application scanner, open windows, XDG
-//! `recently-used.xbel`, persistent `pins.toml`, built-in menu tree, multi-tier ranked search,
-//! and detached launching.
-
 pub mod actions;
 pub mod app_overrides;
 pub mod apps;
@@ -139,27 +135,17 @@ pub struct LauncherRefreshReport {
     pub errors: Vec<String>,
 }
 
-/// Immutable reactive snapshot of launcher data maintained inside [`crate::ShellSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherSnapshot {
-    /// Installed `.desktop` applications sorted alphabetically.
     pub apps: Vec<DesktopApp>,
-    /// Currently open compositor windows mirrored from the compositor snapshot.
     pub open_windows: Vec<OpenWindowEntry>,
-    /// Recently opened local files loaded from XDG `recently-used.xbel`.
     pub recent_files: Vec<RecentFile>,
     pub recent_files_status: RecentFilesStatus,
-    /// Persistent user pins (seeded with sensible defaults when `pins.toml` does not exist).
     pub pins: PinStore,
     pub app_overrides: AppOverrideStore,
-    /// Built-in Kylver menu tree populated with apps and bundled theme presets.
     pub menu_tree: MenuTree,
-    /// Derived 15-color palette summaries keyed by theme slug (bundled dark/light presets,
-    /// system themes, and custom user themes) for inline theme color previews.
     pub theme_palettes: BTreeMap<String, ThemePaletteSummary>,
-    /// Persistent MRU history for the `>` command runner (`command-history.json`).
     pub command_history: CommandHistoryStore,
-    /// Cached deduplicated sorted `$PATH` executable basenames for `>` command completion.
     pub path_executables: Vec<String>,
     pub launcher_history: LauncherHistoryStore,
     pub file_index: FileIndex,
@@ -192,7 +178,6 @@ impl Default for LauncherSnapshot {
 }
 
 impl LauncherSnapshot {
-    /// Creates an empty deterministic offline snapshot containing only the built-in menu tree.
     #[must_use]
     pub fn offline() -> Self {
         let menu_tree = build_kylver_menu_tree(&[], bundled_preset_names());
@@ -213,8 +198,6 @@ impl LauncherSnapshot {
         }
     }
 
-    /// Scans apps, pins, and recent files from explicit paths (isolated from host `$HOME` /
-    /// `XDG_*` when explicit paths are supplied).
     #[must_use]
     pub fn load_from(
         app_dirs: &[PathBuf],
@@ -235,8 +218,6 @@ impl LauncherSnapshot {
         )
     }
 
-    /// Scans apps, pins, and recent files from explicit paths while populating
-    /// `Appearance › Themes` with `theme_names`.
     #[must_use]
     pub fn load_from_with_themes<S: AsRef<str>>(
         app_dirs: &[PathBuf],
@@ -323,8 +304,6 @@ impl LauncherSnapshot {
         );
     }
 
-    /// Attaches theme palette preview summaries (including custom user and system themes) to this
-    /// snapshot.
     #[must_use]
     pub fn with_theme_palettes(
         mut self,
@@ -334,7 +313,6 @@ impl LauncherSnapshot {
         self
     }
 
-    /// Attaches command-runner history and cached `$PATH` executable basenames to this snapshot.
     #[must_use]
     pub fn with_command_runner_data(
         mut self,
@@ -364,7 +342,6 @@ impl LauncherSnapshot {
         self
     }
 
-    /// Searches and builds ordered [`DisplayRow`] results for `active_menu` and `query`.
     #[must_use]
     pub fn search(
         &self,
@@ -375,10 +352,6 @@ impl LauncherSnapshot {
         search_launcher(self, active_menu, query, show_open_windows)
     }
 
-    /// Searches this snapshot through `registry` using the feature flags in `cfg`.
-    ///
-    /// When `query` is empty after trimming, returns clean browse rows for `active_menu`
-    /// (matching [`Self::search`]).
     #[must_use]
     pub fn search_with_registry(
         &self,
@@ -428,14 +401,11 @@ impl LauncherSnapshot {
         req.registry.search(&ctx)
     }
 
-    /// Resolves a route string or JSON payload against [`Self::menu_tree`].
     #[must_use]
     pub fn resolve_route(&self, route: &str) -> ResolvedRoute {
         resolve_route(&self.menu_tree, route)
     }
 
-    /// Looks up a [`DesktopApp`] by either its menu item ID (`"apps.foot"`) or desktop ID
-    /// (`"foot"`).
     #[must_use]
     pub fn app_by_id(&self, id: &str) -> Option<&DesktopApp> {
         self.apps
@@ -443,7 +413,6 @@ impl LauncherSnapshot {
             .find(|app| app.id == id || app.desktop_id == id)
     }
 
-    /// Looks up an [`OpenWindowEntry`] by compositor window ID.
     #[must_use]
     pub fn window_by_id(&self, window_id: u64) -> Option<&OpenWindowEntry> {
         self.open_windows.iter().find(|w| w.window_id == window_id)

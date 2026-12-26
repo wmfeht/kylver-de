@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Select outputs and reconcile bar mounts, exclusive zones and popup ownership.
-
 use std::collections::BTreeSet;
 use std::time::Instant;
 

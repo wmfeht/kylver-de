@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-//! Deterministic overlay matching, preferring unused planes before rerouting.
 use super::{
     OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps, OverlayPromotionCandidate,
 };
 
-/// Assigns each promotable overlay candidate to a distinct compatible hardware overlay plane using
-/// deterministic augmenting-path bipartite matching.
 pub(super) fn assign_overlay_planes(
     overlay_planes: &[OverlayPlaneCaps],
     to_promote: &[OverlayPromotionCandidate],

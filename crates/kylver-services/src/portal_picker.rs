@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Session D-Bus ScreenCast source-picker service (`org.kylver.Shell.PortalPicker`).
-//!
-//! Exports `org.kylver.Shell.PortalPicker` at `/org/kylver/Shell/PortalPicker` on the user's
-//! session D-Bus so `kylver-portal` can trigger interactive monitor/window selection inside
-//! `kylver-shell` without hitting the compositor's 1.5 s control-IPC timeout. Every incoming
-//! D-Bus method call verifies that the caller's Unix UID matches the current user's UID via
-//! `org.freedesktop.DBus.GetConnectionUnixUser` using 100% safe Rust (`rustix::process::getuid`).
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,11 +13,8 @@ use zbus::names::BusName;
 
 mod bus;
 
-/// Well-known session D-Bus service name exported by `kylver-shell` for ScreenCast source picking.
 pub const PORTAL_PICKER_BUS_NAME: &str = "org.kylver.Shell.PortalPicker";
-/// Session D-Bus object path exported by [`PortalPickerService`].
 pub const PORTAL_PICKER_OBJECT_PATH: &str = "/org/kylver/Shell/PortalPicker";
-/// D-Bus interface name implemented by [`PortalPickerService`].
 pub const PORTAL_PICKER_INTERFACE: &str = "org.kylver.Shell.PortalPicker";
 
 const MAX_REQUEST_ID_BYTES: usize = 256;
@@ -41,75 +30,51 @@ const fn default_cursor_mode() -> u32 {
     1
 }
 
-/// D-Bus errors returned by `org.kylver.Shell.PortalPicker`.
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.kylver.Shell.PortalPicker.Error")]
 pub enum PortalPickerDbusError {
-    /// Underlying `zbus` transport or wire error.
     #[zbus(error)]
     ZBus(zbus::Error),
-    /// Caller Unix UID does not match the current user's UID.
     Unauthorized(String),
-    /// Request identifier, options JSON, or candidates JSON failed validation.
     InvalidArgs(String),
-    /// Picker request was cancelled due to service shutdown or request drop.
     Cancelled(String),
-    /// Internal portal picker failure.
     Failed(String),
 }
 
-/// Kind of shareable screen capture target offered in the portal source picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PortalSourceKind {
-    /// Physical or virtual display output (`wl_output`).
     Monitor,
-    /// Open toplevel application window.
     Window,
 }
 
-/// Single selectable monitor or window candidate shown in the ScreenCast source picker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortalCandidate {
-    /// Stable candidate identifier returned in `selected_ids` on confirmation.
     pub id: String,
-    /// Source category (`monitor` or `window`).
     pub kind: PortalSourceKind,
-    /// Primary display label (connector name or window title).
     pub title: String,
-    /// Secondary metadata line (e.g. resolution or application name).
     #[serde(default)]
     pub subtitle: String,
-    /// Application identifier for window candidates, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
-    /// Candidate width in pixels.
     #[serde(default)]
     pub width: u32,
-    /// Candidate height in pixels.
     #[serde(default)]
     pub height: u32,
-    /// Optional path to a downscaled preview thumbnail image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail_path: Option<String>,
 }
 
-/// JSON options payload accepted by `org.kylver.Shell.PortalPicker.PickSources`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortalPickerOptions {
-    /// Whether monitor sources are permitted.
     #[serde(default = "default_true")]
     pub allow_monitors: bool,
-    /// Whether window sources are permitted.
     #[serde(default = "default_true")]
     pub allow_windows: bool,
-    /// Whether the user may select multiple sources simultaneously.
     #[serde(default)]
     pub multiple: bool,
-    /// Whether the `"Remember this selection"` persistence toggle should be offered.
     #[serde(default)]
     pub allow_persist: bool,
-    /// Requested cursor mode bitmask (`1` Hidden, `2` Embedded, `4` Metadata).
     #[serde(default = "default_cursor_mode")]
     pub cursor_mode: u32,
 }
@@ -126,46 +91,27 @@ impl Default for PortalPickerOptions {
     }
 }
 
-/// Active or queued ScreenCast source-picker request awaiting user decision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortalPickerRequest {
-    /// Unique caller-assigned request identifier.
     pub request_id: String,
-    /// Requesting application identifier (may be empty for unsandboxed apps).
     pub app_id: String,
-    /// Whether monitor sources may be selected.
     pub allow_monitors: bool,
-    /// Whether window sources may be selected.
     pub allow_windows: bool,
-    /// Whether multiple sources may be selected simultaneously.
     pub multiple: bool,
-    /// Whether `"Remember this selection"` persistence is offered.
     pub allow_persist: bool,
-    /// Requested cursor mode bitmask (`1` Hidden, `2` Embedded, `4` Metadata).
     pub cursor_mode: u32,
-    /// Candidate monitors and/or windows available for selection.
     pub candidates: Vec<PortalCandidate>,
 }
 
-/// Reactive snapshot of the portal source picker queue.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortalPickerSnapshot {
-    /// Currently active picker request at the front of the queue, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<PortalPickerRequest>,
-    /// Total number of pending picker requests (including `active`).
     pub queue_len: usize,
 }
 
-/// Reply payload resolved for a single `PickSources` D-Bus invocation:
-/// `(accepted, selected_ids_json, persist)`.
 pub type PortalPickerReply = Result<(bool, String, bool), PortalPickerDbusError>;
 
-/// Validates a portal picker `request_id` (non-empty, bounded length, no NUL/control characters).
-///
-/// # Errors
-/// Returns [`PortalPickerDbusError::InvalidArgs`] if `request_id` is empty, oversized, or contains
-/// control characters.
 pub fn validate_request_id(request_id: &str) -> Result<&str, PortalPickerDbusError> {
     if !(1..=MAX_REQUEST_ID_BYTES).contains(&request_id.len())
         || request_id.chars().any(char::is_control)
@@ -177,11 +123,6 @@ pub fn validate_request_id(request_id: &str) -> Result<&str, PortalPickerDbusErr
     Ok(request_id)
 }
 
-/// Parses and validates `PickSources` wire arguments into a [`PortalPickerRequest`].
-///
-/// # Errors
-/// Returns [`PortalPickerDbusError::InvalidArgs`] if any field exceeds size/count limits or fails
-/// JSON deserialization.
 pub fn parse_pick_sources_payload(
     request_id: String,
     app_id: String,
@@ -501,7 +442,6 @@ impl PortalPickerDbusInterface {
     }
 }
 
-/// Session D-Bus ScreenCast source-picker service for `kylver-shell`.
 #[derive(Clone)]
 pub struct PortalPickerService {
     inner: Arc<PortalPickerInner>,
@@ -514,8 +454,6 @@ impl Default for PortalPickerService {
 }
 
 impl PortalPickerService {
-    /// Creates an offline [`PortalPickerService`] without connecting to the session D-Bus (ideal
-    /// for unit tests and headless execution).
     #[must_use]
     pub fn offline() -> Self {
         Self {
@@ -530,13 +468,11 @@ impl PortalPickerService {
         }
     }
 
-    /// Returns a cloned snapshot of the active request and queue depth.
     #[must_use]
     pub fn snapshot(&self) -> PortalPickerSnapshot {
         self.inner.snapshot()
     }
 
-    /// Registers a reactive listener notified whenever the picker queue changes.
     pub fn subscribe(&self, callback: impl Fn(&PortalPickerSnapshot) + Send + Sync + 'static) {
         self.inner
             .subscribers
@@ -545,10 +481,6 @@ impl PortalPickerService {
             .push(Arc::new(callback));
     }
 
-    /// Exports `org.kylver.Shell.PortalPicker` at `/org/kylver/Shell/PortalPicker` on the user's
-    /// session D-Bus on `rt` and forwards state changes to `on_change`.
-    ///
-    /// Degrades gracefully if the session bus is unavailable.
     pub fn start(
         &self,
         rt: &tokio::runtime::Handle,
@@ -561,24 +493,14 @@ impl PortalPickerService {
         rt.spawn(bus::serve(inner, running))
     }
 
-    /// Confirms the request identified by `request_id` with `selected_ids` and `persist`,
-    /// resolving the waiting `PickSources` D-Bus reply and advancing the queue.
-    ///
-    /// Returns `true` if `request_id` was found and resolved with at least one valid candidate ID.
     pub fn confirm(&self, request_id: &str, selected_ids: Vec<String>, persist: bool) -> bool {
         self.inner.confirm(request_id, selected_ids, persist)
     }
 
-    /// Cancels the request identified by `request_id`, resolving `PickSources` with
-    /// `(false, "[]", false)` and advancing the queue.
-    ///
-    /// Returns `true` if a matching request was removed.
     pub fn cancel(&self, request_id: &str) -> bool {
         self.inner.cancel(request_id)
     }
 
-    /// Enqueues a synthetic [`PortalPickerRequest`] directly (useful for deterministic offline
-    /// unit tests without a session bus).
     #[must_use]
     pub fn enqueue_test_request(
         &self,
@@ -593,8 +515,6 @@ impl PortalPickerService {
         rx
     }
 
-    /// Stops the D-Bus loop (if running) and cancels all pending picker requests with a shutdown
-    /// error so awaiting callers never hang.
     pub fn stop(&self) {
         self.inner.stopped.store(true, Ordering::Release);
         self.inner.stop_notify.notify_waiters();

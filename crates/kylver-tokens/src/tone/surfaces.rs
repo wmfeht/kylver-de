@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shift each surface polarity independently, preserving relative elevation within it.
 use super::{Oklab, Rgba, SurfaceTokens, ThemeTone, oklab_to_srgb, srgb_to_oklab};
 
 const BASE: usize = 1;

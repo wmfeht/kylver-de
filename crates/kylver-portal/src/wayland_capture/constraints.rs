@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Batch SHM and DMA-BUF offers until done, retaining committed values on partial updates.
 use crate::dmabuf_pool::{decode_dmabuf_dev_t, decode_dmabuf_modifiers};
 
 use super::*;
@@ -37,9 +36,6 @@ impl PendingConstraints {
         self.batch_dmabuf_formats.push(offer);
     }
 
-    /// Commits the accumulated constraint batch on `ext_image_copy_capture_session_v1::done`,
-    /// preserving dimensions and previously committed format lists across partial updates while
-    /// resetting per-batch buffers so full re-emissions never accumulate duplicate formats.
     fn commit_done(&mut self) -> SessionConstraints {
         if !self.batch_shm_formats.is_empty() {
             self.committed_shm_formats = std::mem::take(&mut self.batch_shm_formats);

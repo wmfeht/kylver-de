@@ -153,7 +153,7 @@ fn hardware_actions_remain_available_to_locked_reducer() {
     let _ = reduce(&mut state, Action::SessionLockConfirmed);
     assert!(state.is_locked());
     // Hardware audio/media/brightness actions remain permitted by the pure reducer
-    // (compositor-level [lockscreen] policy gates them in WP-07-1).
+    // (compositor-level [lockscreen] policy gates them).
     assert_eq!(
         reduce(&mut state, Action::Audio(AudioAction::ToggleMute)),
         vec![Effect::Audio(AudioAction::ToggleMute)]

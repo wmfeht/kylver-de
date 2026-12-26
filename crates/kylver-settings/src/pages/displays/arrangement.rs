@@ -3,16 +3,11 @@
 use super::*;
 use crate::search::SearchMeta;
 
-/// Quick alignment action relative to the primary/reference display on the arrangement canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickAlign {
-    /// Place the selected monitor immediately to the left of the reference display.
     SnapLeft,
-    /// Place the selected monitor immediately to the right of the reference display.
     SnapRight,
-    /// Align the selected monitor's top edge with the reference display's top edge.
     AlignTop,
-    /// Vertically center the selected monitor relative to the reference display.
     CenterVertically,
 }
 
@@ -64,8 +59,6 @@ pub fn reference_output<'a>(
         .or_else(|| indep_peers.first().copied())
 }
 
-/// Computes a non-overlapping logical `(x, y)` coordinate for `selected_name` using a
-/// [`QuickAlign`] operation relative to the primary/reference display in `outputs`.
 #[must_use]
 pub fn compute_quick_align(
     outputs: &[OutputSummary],

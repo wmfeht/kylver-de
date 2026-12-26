@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! CPU-only coverage for region construction, geometry and kernel weights.
 use super::super::plan::compute_gaussian_taps;
 use super::super::{compute_scissor_rect, logical_rect_to_physical_transformed};
 use super::*;
@@ -25,7 +24,7 @@ fn compute_scissor_rect_clamps_handles_offscreen_and_degenerate_inputs() {
         Some([214, 204, 42, 52])
     );
 
-    // PoC P1 #2: 360x456 Control Center card at 4K touches ~2% of screen pixels
+    // 360x456 Control Center card at 4K touches ~2% of screen pixels
     let scissor_4k = compute_scissor_rect(Rect::new(100.0, 40.0, 360.0, 456.0), 16, 3840, 2160)
         .expect("4K scissor");
     let stats = BlurPassStats {

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Level-triggered readiness wakes one compositor turn. Only the frame clock grants a draw.
-
 use super::{
     FrameResult, NESTED_FRAME_INTERVAL, NestedBackend, NestedDpmsRenderAction,
     compute_nested_wait_interval,
@@ -80,8 +78,6 @@ enum Work {
 
 type RecordingDeadline = (u64, Instant);
 
-/// The ordering of protocol flushes, rendering and callback delivery is independent
-/// of the GPU and the host window.
 pub(super) trait FrameTarget {
     fn flush_clients(&mut self) -> anyhow::Result<()>;
     fn draw_frame(&mut self, action: NestedDpmsRenderAction) -> anyhow::Result<FrameResult>;

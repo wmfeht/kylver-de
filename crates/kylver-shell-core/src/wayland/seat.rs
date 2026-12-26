@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! Bind and release input devices as seat capabilities change.
-
 use wayland_client::protocol::wl_seat;
 use wayland_client::{Proxy, QueueHandle};
 
 use super::{WaylandEvent, WaylandShellState};
 
 impl WaylandShellState {
-    /// Returns `true` when `wl_touch` is currently bound on the active `wl_seat`.
     #[must_use]
     pub const fn has_touch(&self) -> bool {
         self.touch.is_some()

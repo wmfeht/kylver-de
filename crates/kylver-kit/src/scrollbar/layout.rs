@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Track visibility, hit geometry, and live rectangle updates.
-
 use rune::ScrollPos;
 
 use super::{Inner, ScrollBarLook, finite_non_neg, thumb};

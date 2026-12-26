@@ -3,11 +3,6 @@
 use super::*;
 
 impl KylverState {
-    /// Collects all currently active (enabled, powered-on) outputs that must present a blank or
-    /// lock-surface frame before `ext_session_lock_v1::locked` may be sent.
-    ///
-    /// Returns an empty set when display presentation is paused (inactive VT) or no outputs are
-    /// enabled and powered on.
     pub(super) fn collect_pending_locked_outputs(&self) -> HashSet<OutputId> {
         if self.session_lock.presentation_paused {
             return HashSet::new();
@@ -19,11 +14,6 @@ impl KylverState {
             .collect()
     }
 
-    /// Emits `ext_session_lock_v1::locked` and transitions core state to
-    /// [`SessionLockPhase::Locked`] when an accepted lock session has no remaining
-    /// `pending_locked_outputs` waiting for initial locked-frame presentation.
-    ///
-    /// Returns `true` iff `ext_session_lock_v1::locked` was just emitted.
     pub(super) fn try_confirm_pending_session_lock(&mut self) -> bool {
         let (lock_resource, client_id) = {
             let Some(active) = self.session_lock.active.as_mut() else {
@@ -59,12 +49,6 @@ impl KylverState {
         true
     }
 
-    /// Notifies the session-lock runtime that a locked (blank or lock-surface) frame has been
-    /// physically presented on `output_id` (e.g. DRM `DrmEvent::VBlank` completion, post-present
-    /// in nested `wgpu::Surface`, or headless present tick).
-    ///
-    /// Once every required active output has presented a locked frame, emits
-    /// `ext_session_lock_v1::locked`, flushes Wayland clients immediately, and returns `true`.
     pub fn mark_output_locked_frame_presented(&mut self, output_id: OutputId) -> bool {
         let should_try_confirm = {
             let Some(active) = self.session_lock.active.as_mut() else {
@@ -87,10 +71,6 @@ impl KylverState {
         }
     }
 
-    /// Marks every currently enabled output as having presented a locked frame.
-    ///
-    /// Used by the headless backend frame tick and deterministic direct-state tests. Returns
-    /// `true` iff `ext_session_lock_v1::locked` was just emitted.
     pub fn mark_all_outputs_locked_frame_presented(&mut self) -> bool {
         let ids: Vec<OutputId> = self
             .outputs

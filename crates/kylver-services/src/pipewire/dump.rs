@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Two-pass PipeWire dump decoding: index clients and routes before resolving nodes.
 use super::{
     AudioDevice, AudioStream, AudioStreamDirection, ParsedPwDump, PipeWireChange, PipeWireNode,
     ServiceError, clamp_volume, is_screen_recorder_app, volume_to_percent,
@@ -142,10 +141,6 @@ impl DumpIndex {
     }
 }
 
-/// Parses `pw-dump` JSON output into nodes, sinks, sources, streams, and default device IDs.
-///
-/// # Errors
-/// Returns [`ServiceError::Json`] if `raw` is not valid JSON.
 pub fn parse_pw_dump_audio(raw: &str) -> Result<ParsedPwDump, ServiceError> {
     let entries: Vec<Value> = serde_json::from_str(raw)?;
     Ok(parse_pw_dump_audio_entries(&entries))

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Wall-clock and virtual timers, including ownership checks and task cleanup.
-
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
@@ -36,10 +34,6 @@ impl RealHostBridge {
             .clone()
     }
 
-    /// Advances the deterministic virtual timer clock to `elapsed_ms`, firing every due timer
-    /// scheduled through `shell.timer.*` on the attached [`ExtensionManager`].
-    ///
-    /// Returns the number of timer firings delivered.
     pub fn advance_virtual_timers(&self, elapsed_ms: u64) -> usize {
         if !self.virtual_timers_enabled {
             return 0;

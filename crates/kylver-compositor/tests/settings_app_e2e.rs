@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Real two-process headless end-to-end integration tests:
-//! `kylver-compositor` (`spawn_headless`) + standalone GPU-free `kylver-settings` binary
-//! rendering over `kylver_rune_surface_v1` `memfd` bridge, exercising single-instance navigation,
-//! `ControlRequest::Settings`, `ControlRequest::WorkflowReload`, and clean `xdg_toplevel::close`
-//! shutdown without touching the host display, D-Bus, or `$HOME`.
-
 mod common;
 
 use std::{

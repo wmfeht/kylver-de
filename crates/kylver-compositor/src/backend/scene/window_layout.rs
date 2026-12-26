@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-output visible window collection and isolated single-window pose resolution.
-
 use std::collections::HashSet;
 
 use kylver_core::{OutputId, Rect, Size, WindowId, WindowPose, rules::EffectiveWindowTransparency};
@@ -19,7 +17,6 @@ pub(super) struct OrderedVisibleWindow {
     pub(super) transparency: EffectiveWindowTransparency,
 }
 
-/// Parameters for collecting visible windows on a single output.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct VisibleWindowQuery {
     pub(super) output_id: OutputId,
@@ -94,12 +91,6 @@ fn should_use_desired_isolated_pose(
     win.output != output_id || win.workspace != target_workspace || overview_active || sliding
 }
 
-/// Resolves the canonical compositor-global logical [`WindowPose`] used for isolated single-window
-/// capture (`only_window: Some(win_id)`).
-///
-/// Shared by both `ext-image-copy-capture-v1` geometry resolution and Stage B scene rendering so
-/// off-workspace, overview-scaled, sliding, or hidden windows always capture at their full
-/// unscaled `desired_pose` with zero geometry divergence.
 #[must_use]
 pub(crate) fn resolve_isolated_window_pose(
     state: &KylverState,

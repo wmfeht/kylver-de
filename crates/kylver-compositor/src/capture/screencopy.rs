@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Validate and advertise frames, then deliver buffers once per live resource.
-
 use super::{
     CaptureManager, KylverState, OutputId, ScreencopyFrameId, ScreencopyFrameSpec,
     output_render_target_spec, region::OutputMapping, write_rgba_to_shm_argb8888,
@@ -87,8 +85,6 @@ impl FrameRequest {
     }
 }
 
-/// Maps an output-local logical region to physical pixels, or uses the entire output if omitted.
-/// Rejects negative origins, non-positive extents and regions outside the logical bounds.
 fn resolve_region(
     request: Option<[i32; 4]>,
     managed: &ManagedOutput,
@@ -191,13 +187,6 @@ fn monotonic_timestamp_parts() -> (u32, u32, u32) {
     (tv_sec_hi, tv_sec_lo, tv_nsec)
 }
 
-/// Returns `true` when `dmabuf` has compatible orientation/layout flags for top-down zero-copy
-/// `zwlr_screencopy_v1` blits.
-///
-/// Smithay 0.7 exposes `DmabufFlags::Y_INVERT` via [`smithay::backend::allocator::dmabuf::Dmabuf::y_inverted`]
-/// (other `DmabufInternal::flags` bits are crate-private in smithay 0.7). Because
-/// [`kylver_gpu::DmabufCaptureBlitter`] writes top-down frames and signals
-/// `ScreencopyFlags::empty()`, Y-inverted destination buffers are rejected cleanly.
 #[must_use]
 pub(crate) fn screencopy_dmabuf_flags_supported(
     dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf,

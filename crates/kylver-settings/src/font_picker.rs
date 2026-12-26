@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Strata-modeled searchable virtualized font family picker popover supporting both Interface
-//! (`sans`) and Monospace (`mono`) typography slots.
-
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -22,12 +19,9 @@ const DEFAULT_LABEL: &str = "Default";
 const POPOVER_WIDTH: f32 = 260.0;
 const LIST_MAX_HEIGHT: f32 = 320.0;
 
-/// Selects which typography slot a [`FontPickerState`] targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FontSlot {
-    /// Proportional UI font (`typography.sans`).
     Sans,
-    /// Monospace font (`typography.mono`).
     Mono,
 }
 
@@ -112,7 +106,6 @@ impl FontSlot {
     }
 }
 
-/// State for a searchable font family dropdown picker.
 pub struct FontPickerState {
     slot: FontSlot,
     open: bool,
@@ -125,7 +118,6 @@ pub struct FontPickerState {
 }
 
 impl FontPickerState {
-    /// Creates a closed [`FontPickerState`] targeting `slot`.
     #[must_use]
     pub fn new(slot: FontSlot) -> Self {
         Self {
@@ -140,25 +132,21 @@ impl FontPickerState {
         }
     }
 
-    /// Returns `true` when the font picker popover is open.
     #[must_use]
     pub const fn is_open(&self) -> bool {
         self.open
     }
 
-    /// Returns `true` when the font picker's inline search input holds keyboard focus.
     #[must_use]
     pub const fn query_focused(&self) -> bool {
         self.query.focused
     }
 
-    /// Closes the popover without returning keyboard focus.
     pub fn close(&mut self) {
         self.open = false;
         self.query.focused = false;
     }
 
-    /// Closes the popover if open and returns focus to the trigger button.
     pub fn close_open_popover(&mut self, return_focus_ring: bool, tx: &mut Tx) -> bool {
         if !self.open {
             return false;
@@ -168,7 +156,6 @@ impl FontPickerState {
         true
     }
 
-    /// Pre-populates installed font families directly (useful for deterministic headless tests).
     pub fn set_installed_families(&mut self, families: Vec<String>) {
         self.installed = normalize_font_choices(families);
         self.loaded = true;
@@ -177,7 +164,6 @@ impl FontPickerState {
     }
 }
 
-/// Normalizes, deduplicates (case-insensitively), and sorts a list of installed font family names.
 #[must_use]
 pub fn normalize_font_choices(raw: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -195,8 +181,6 @@ pub fn normalize_font_choices(raw: impl IntoIterator<Item = String>) -> Vec<Stri
     out
 }
 
-/// Builds the full picker option list: `Default` (`None`) first, then case-insensitively sorted
-/// installed families, preserving any uninstalled saved custom family in sorted order.
 #[must_use]
 pub fn build_options(installed: &[String], current: Option<&str>) -> Vec<Option<String>> {
     let mut families: Vec<String> = installed.to_vec();
@@ -215,7 +199,6 @@ pub fn build_options(installed: &[String], current: Option<&str>) -> Vec<Option<
         .collect()
 }
 
-/// Filters font options by case-insensitive substring match, testing `default_label` for `None`.
 #[must_use]
 pub fn filter_options(
     options: &[Option<String>],
@@ -311,8 +294,6 @@ fn ensure_loaded(picker: &mut FontPickerState) {
     });
 }
 
-/// Drains finished background font discovery into `state.font_picker_sans` and
-/// `state.font_picker_mono`.
 pub(crate) fn drain_loaded(state: &mut SettingsState, tx: &mut Tx) -> bool {
     let sans_changed = drain_slot(state, FontSlot::Sans, tx);
     let mono_changed = drain_slot(state, FontSlot::Mono, tx);
@@ -483,8 +464,6 @@ fn handle_enter(state: &mut SettingsState, slot: FontSlot, ev: &KeyEvent, tx: &m
     true
 }
 
-/// Builds the font picker toggle button for `slot` and pushes its anchored popover into
-/// `menu_layer` when open.
 #[must_use]
 pub fn build(
     state: &SettingsState,

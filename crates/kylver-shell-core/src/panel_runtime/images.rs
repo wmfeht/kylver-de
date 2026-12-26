@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Measure and write the image atlas delta against the last successful upload.
-
 use kylver_protocol::shm_ring::{
     ImagePageUpdate, MAX_IMAGE_REGION_BYTES, RingLayout, encoded_image_delta_size,
 };
@@ -9,7 +7,6 @@ use rune::image::pixels::ImagePage;
 
 use super::{CpuPanelRuntime, PanelRuntimeError};
 
-/// Minimum per-slot RGBA8 image region size allocated once a panel emits `KIND_IMAGE` pages (`1 MiB`).
 const INITIAL_IMAGE_REGION_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

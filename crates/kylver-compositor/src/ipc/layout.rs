@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Workspace layout selection and conversion to plugin values.
-
 use std::collections::BTreeMap;
 
 use kylver_core::{Action, LayoutValue, OutputId, WorkspaceKey};
@@ -207,7 +205,6 @@ pub(crate) fn command(
     )
 }
 
-/// Maximum nesting depth when converting JSON IPC arguments into [`LayoutValue`].
 pub(super) const MAX_JSON_LAYOUT_VALUE_DEPTH: usize = 16;
 
 pub(super) fn json_to_layout_value(value: serde_json::Value, depth: usize) -> LayoutValue {

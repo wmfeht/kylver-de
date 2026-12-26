@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Strict JSON arguments for shell modals. Tables share one budget across the entire traversal.
-
 use mlua::{Error, Table, Value};
 use serde_json::{Map, Number, Value as Json};
 

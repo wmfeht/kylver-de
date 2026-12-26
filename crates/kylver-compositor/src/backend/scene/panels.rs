@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Out-of-process `kylver-shell` panel and `kylver_rune_surface_v1` memfd synchronization and draw specs.
-
 use kylver_core::{OutputCoreState, OutputId, Rect};
 use kylver_gpu::{BackdropBlurRegion, GpuError, MemfdPanelHost, PanelId, SceneTextureKey};
 use kylver_protocol::{
@@ -31,7 +29,6 @@ pub(super) struct PanelDrawSpec {
     pub(super) blur_regions: Vec<BackdropBlurRegion>,
 }
 
-/// Output-scoped context for filtering visible shell panels.
 #[derive(Clone, Copy)]
 pub(super) struct PanelOutputFilter<'a> {
     pub(super) output_id: OutputId,
@@ -43,8 +40,6 @@ pub(super) struct PanelOutputFilter<'a> {
     pub(super) exclude_capture_ui: bool,
 }
 
-/// Unified mutable view over either a [`ShellPanelRecord`] or [`RuneSurfaceRecord`] for shared
-/// `MemfdPanelHost` registration, resize, ring attach, and commit ingestion.
 pub(super) trait MemfdSurfaceTarget {
     fn panel_id(&self) -> PanelId;
     fn panel_key(&self) -> &str;

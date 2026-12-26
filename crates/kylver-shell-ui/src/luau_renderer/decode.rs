@@ -1,19 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded SVG and raster decoding for the scaled image pool.
-
 use image::imageops::FilterType;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::{CachedPixels, LOG_TARGET, image_pool::MAX_DECODE_DIMENSION};
 
-/// Upper bound on decoded source image file size (64 MiB — accommodates lossless 4K/5K/8K PNGs).
 const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Upper bound on input image dimensions accepted by the decoder before downscaling (8K).
 pub(super) const MAX_DECODE_SOURCE_DIMENSION: u32 = 8192;
-/// Upper bound on memory allocated during a single image decode (256 MiB — accommodates 8K RGBA).
 const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
 fn is_svg_path(path: &Path) -> bool {

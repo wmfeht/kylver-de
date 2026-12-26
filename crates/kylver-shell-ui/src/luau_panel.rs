@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Anchored Luau popup panel surface ([`LuauPanelSurface`]) and non-interactive HUD / OSD
-//! overlay surface ([`LuauHudSurface`]).
-
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -28,7 +25,6 @@ use crate::luau_renderer::{
     default_image_cache, key_event_to_json, render_view_node,
 };
 
-/// Slices subscribed to by [`LuauPanelSurface`] and [`LuauHudSurface`].
 pub const LUAU_OVERLAY_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 
 // Rune paints borders over the padding. Include the 1px border in the 15px inset
@@ -57,8 +53,6 @@ impl PopoutKey {
     }
 }
 
-/// Anchored popup panel overlay surface (`panel_id = "luau-panel"`) backed by
-/// [`ExtensionManager::render_panel`] and [`PopupCoordinator`].
 pub struct LuauPanelSurface {
     extensions: Arc<Mutex<ExtensionManager>>,
     popups: Arc<Mutex<PopupCoordinator>>,
@@ -77,7 +71,6 @@ impl std::fmt::Debug for LuauPanelSurface {
 }
 
 impl LuauPanelSurface {
-    /// Creates a new [`LuauPanelSurface`] wired to shared extension, popup, and anchor state.
     #[must_use]
     pub fn new(
         extensions: Arc<Mutex<ExtensionManager>>,
@@ -147,9 +140,6 @@ impl LuauPanelSurface {
     }
 }
 
-/// Computes sanitized `(card_y, available_outer_height, inner_max_height)` for a popup panel so
-/// tall panels never overflow `raw_output_height` or overlap a bottom-positioned bar, even on
-/// tiny viewports or when `raw_output_height` is non-finite.
 fn compute_panel_vertical_bounds(
     raw_card_y: f32,
     raw_output_height: f32,

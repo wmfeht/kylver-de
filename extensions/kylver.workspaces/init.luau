@@ -1,9 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.workspaces
--- Native Kylver workspace strip and active layout indicator.
-
 type WorkspaceEntry = {
 	id: number,
 	name: string,

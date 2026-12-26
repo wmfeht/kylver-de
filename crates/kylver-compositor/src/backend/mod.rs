@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Compositor execution backends (bare-metal TTY DRM/KMS, nested winit dev, headless tests)
-//! plus shared scene rendering helpers.
-
 use anyhow::Context;
 use smithay::reexports::wayland_server::Display;
 
@@ -12,21 +9,8 @@ pub mod headless;
 pub mod nested;
 pub mod scene;
 
-/// Default maximum per-client Wayland outgoing buffer size (1 MiB).
-///
-/// `wayland-backend` defaults to 4 KiB per client. A client that briefly stops reading
-/// (such as Chromium/Electron during a tab drag or a busy game) while receiving a
-/// high-polling-rate pointer motion burst fills the kernel socket buffer and then the
-/// 4 KiB userspace buffer, causing an immediate disconnect (`Broken pipe` /
-/// `Connection reset by peer`). Raising the per-client default cap to 1 MiB matches
-/// upstream niri (`niri-wm/niri#1989`).
 pub const DEFAULT_WAYLAND_MAX_BUFFER_SIZE: usize = 1024 * 1024;
 
-/// Creates a Wayland [`Display`] with [`DEFAULT_WAYLAND_MAX_BUFFER_SIZE`] configured on
-/// its [`smithay::reexports::wayland_server::DisplayHandle`].
-///
-/// # Errors
-/// Returns an error if [`Display::new`] fails to initialize the Wayland display.
 pub fn create_wayland_display<D: 'static>() -> anyhow::Result<Display<D>> {
     let display: Display<D> = Display::new().context("failed to create Wayland display")?;
     display

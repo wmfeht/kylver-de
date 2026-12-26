@@ -7,8 +7,6 @@ use std::thread::{self, JoinHandle};
 
 type Job<T> = Box<dyn FnOnce(&mut T) + Send>;
 
-/// Owns a `!Send` value on a dedicated worker thread so it can be used as a `tear_host::Host::App`.
-/// Panics inside closures are forwarded verbatim to the caller thread.
 pub struct LocalBox<T: 'static> {
     tx: Mutex<Option<mpsc::Sender<Job<T>>>>,
     handle: Mutex<Option<JoinHandle<()>>>,

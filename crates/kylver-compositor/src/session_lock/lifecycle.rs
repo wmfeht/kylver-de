@@ -3,8 +3,6 @@
 use super::*;
 
 impl KylverState {
-    /// Transitions the compositor into [`SessionLockPhase::LockedCrashed`] when the owning
-    /// `ext_session_lock_v1` client dies without issuing `unlock_and_destroy`.
     pub(super) fn handle_active_lock_crash(&mut self) {
         warn!(
             phase = self.core.session_lock_phase().as_str(),
@@ -22,16 +20,6 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
-    /// Administratively unlocks the session in response to a trusted `systemd-logind`
-    /// `org.freedesktop.login1.Session.Unlock` signal (`loginctl unlock-session`).
-    ///
-    /// Terminates any active `ext_session_lock_v1` resource cleanly by marking its lock flag
-    /// inactive and emitting `ext_session_lock_v1.finished`, clears `ActiveLockSession`,
-    /// dispatches [`Action::SessionUnlocked`], restores keyboard/pointer focus, and marks
-    /// `needs_redraw = true`.
-    ///
-    /// Returns `true` if a locked session (or stale lock handle) was unlocked, or `false` if the
-    /// session was already unlocked.
     pub fn admin_unlock_from_logind(&mut self) -> bool {
         if !self.core.is_locked() && self.session_lock.active.is_none() {
             return false;
@@ -74,8 +62,6 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
-    /// Removes a destroyed `ext_session_lock_surface_v1` resource from the active lock session and
-    /// immediately resyncs lock focus and redraw so the output falls back to solid black.
     pub(super) fn remove_lock_surface_resource(&mut self, lock_surface_id: &ObjectId) {
         if self
             .session_lock
@@ -86,15 +72,6 @@ impl KylverState {
         }
     }
 
-    /// Dead-man crash detector for `ext-session-lock-v1`.
-    ///
-    /// If the compositor is in [`SessionLockPhase::Locked`] and the owning `ext_session_lock_v1`
-    /// resource is no longer alive (locker crashed or disconnected without `unlock_and_destroy`),
-    /// clears the dead session, dispatches [`Action::SessionLockCrashed`] (**never**
-    /// [`Action::SessionUnlocked`]), strips all keyboard/pointer/selection focus, and marks
-    /// `needs_redraw = true` so every output immediately renders solid black.
-    ///
-    /// Returns `true` if session lock state changed.
     pub fn poll_session_lock(&mut self) -> bool {
         let mut changed = self.sync_rune_lock_surface_commits();
 

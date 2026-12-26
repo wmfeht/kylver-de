@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Focus, floating state and stash operations.
-
 use kylver_core::{Action, WindowId};
 use kylver_protocol::ipc::ControlResponse;
 

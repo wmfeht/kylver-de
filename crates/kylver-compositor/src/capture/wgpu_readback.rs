@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! One Stage B pass: drain readbacks, honor the lock, then capture in presentation order.
-
 use super::{
     AsyncCaptureCompletion, CaptureManager, FrozenCapturePhase, KylverState, PendingScreenshot,
     hdr_png::HdrScreenshotParams, region::clamp_region_to_crop,

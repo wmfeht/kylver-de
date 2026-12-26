@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Interface byte counters and throughput sampling.
-
 use super::{IfaceByteCounters, NetworkService, NetworkStats};
 use crate::ServiceError;
 use std::{fs, path::Path, time::Instant};
@@ -16,11 +14,6 @@ fn invalid_iface_name(name: &str) -> bool {
     name.is_empty() || name.contains('/') || name.contains("..")
 }
 
-/// Reads cumulative RX/TX byte counters from `<sys_net_root>/<iface>/statistics/{rx,tx}_bytes`.
-///
-/// # Errors
-/// Returns [`ServiceError::Io`] or [`ServiceError::InvalidArgs`] if the interface or stat files
-/// cannot be read or parsed.
 pub fn read_iface_bytes(
     sys_net_root: &Path,
     iface: &str,
@@ -45,7 +38,6 @@ pub fn read_iface_bytes(
     Ok(IfaceByteCounters { rx_bytes, tx_bytes })
 }
 
-/// Computes live RX/TX byte rates between two counter snapshots taken `elapsed_secs` apart.
 #[must_use]
 pub fn compute_net_rates(
     iface: &str,
@@ -73,11 +65,6 @@ pub fn compute_net_rates(
 }
 
 impl NetworkService {
-    /// Samples `/sys/class/net/<iface>/statistics/{rx,tx}_bytes` for the specified (or currently
-    /// active) interface and computes live RX/TX rates since the previous sample.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if no interface is active or the sysfs counters cannot be read.
     pub fn sample_stats(&self, iface_override: Option<&str>) -> Result<NetworkStats, ServiceError> {
         let iface = match iface_override.map(str::trim).filter(|s| !s.is_empty()) {
             Some(name) => name.to_owned(),

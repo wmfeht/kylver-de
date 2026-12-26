@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Safe, zero-shell post-write reload runners (native `/proc` + `rustix` same-UID/EUID signaling,
-//! direct `gsettings get`/`set` with `--` flag guard, and bounded non-shell allowlisted commands)
-//! plus a mock runner for hermetic tests.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -19,32 +15,15 @@ use rustix::process::{Pid, Signal, geteuid, getuid, kill_process};
 
 use crate::ServiceError;
 
-/// Hard wall-clock timeout enforced on direct reload subprocesses (`gsettings`, allowlisted
-/// commands).
 pub const RELOAD_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Maximum bytes retained in memory from a reload command's stdout or stderr pipe (64 KiB).
 pub const MAX_RELOAD_PIPE_BYTES: usize = 64 * 1024;
 
-/// Maximum grace period spent waiting for a pipe drainer thread to observe EOF after the direct
-/// child process has already exited (prevents hanging on detached grandchild FDs).
 const PIPE_EOF_GRACE: Duration = Duration::from_millis(100);
 
-/// Abstraction over host reload side effects (`signal`, `gsettings`, `command`, `dbus`) enabling
-/// deterministic offline testing without touching live processes or D-Bus.
 pub trait ReloadRunner: Send + Sync {
-    /// Sends `signal` to all running same-UID/EUID processes whose `/proc/<pid>/comm` equals
-    /// `process` (excluding the current process). Returns the number of processes signaled.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `/proc` cannot be inspected or the process name is invalid.
     fn send_signal(&self, process: &str, signal: SyncSignalKind) -> Result<usize, ServiceError>;
 
-    /// Applies `value` to GSettings `schema`/`key` if the current value differs. Returns `Ok(true)`
-    /// if the setting was mutated, or `Ok(false)` if it already matched.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `gsettings` fails to run or returns an error.
     fn apply_gsettings(
         &self,
         schema: &str,
@@ -52,17 +31,8 @@ pub trait ReloadRunner: Send + Sync {
         value: &SyncScalar,
     ) -> Result<bool, ServiceError>;
 
-    /// Runs an allowlisted non-shell executable directly via argv (no `sh -c`, 2-second timeout).
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `program` is forbidden, fails to spawn, times out, or exits
-    /// non-zero.
     fn run_command(&self, program: &str, args: &[String]) -> Result<(), ServiceError>;
 
-    /// Invokes a manifest-allowlisted session D-Bus reload method.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if the destination is forbidden or the invocation fails.
     fn invoke_dbus(
         &self,
         destination: &str,
@@ -73,12 +43,10 @@ pub trait ReloadRunner: Send + Sync {
     ) -> Result<(), ServiceError>;
 }
 
-/// Live Linux host implementation of [`ReloadRunner`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostReloadRunner;
 
 impl HostReloadRunner {
-    /// Creates a new live [`HostReloadRunner`].
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -200,12 +168,6 @@ impl ReloadRunner for HostReloadRunner {
     }
 }
 
-/// Scans a `/proc`-compatible directory tree and returns sorted PIDs whose real AND effective UIDs
-/// both match `expected_uid` and whose `comm` matches `process` exactly (never returning
-/// `self_pid`).
-///
-/// # Errors
-/// Returns [`ServiceError::Io`] if `proc_root` cannot be read.
 pub fn find_matching_pids_in(
     proc_root: &Path,
     process: &str,
@@ -215,12 +177,6 @@ pub fn find_matching_pids_in(
     find_matching_pids_with_uids_in(proc_root, process, expected_uid, expected_uid, self_pid)
 }
 
-/// Scans a `/proc`-compatible directory tree and returns sorted PIDs whose real UID matches
-/// `expected_real_uid`, effective UID matches `expected_euid`, and `comm` matches `process`
-/// exactly (never returning `self_pid`).
-///
-/// # Errors
-/// Returns [`ServiceError::Io`] if `proc_root` cannot be read.
 pub fn find_matching_pids_with_uids_in(
     proc_root: &Path,
     process: &str,
@@ -263,8 +219,6 @@ fn process_uids(pid_dir: &Path) -> Option<(u32, u32)> {
     parse_proc_status_uids(&status)
 }
 
-/// Parses the real UID (first column) and effective UID (second column) from the `Uid:` line of
-/// Linux `/proc/<pid>/status`.
 #[must_use]
 pub fn parse_proc_status_uids(status: &str) -> Option<(u32, u32)> {
     for line in status.lines() {
@@ -278,13 +232,11 @@ pub fn parse_proc_status_uids(status: &str) -> Option<(u32, u32)> {
     None
 }
 
-/// Parses the real UID (first numeric column on the `Uid:` line) from Linux `/proc/<pid>/status`.
 #[must_use]
 pub fn parse_proc_status_real_uid(status: &str) -> Option<u32> {
     parse_proc_status_uids(status).map(|(real_uid, _)| real_uid)
 }
 
-/// Formats a [`SyncScalar`] as a `gsettings set` GVariant value string.
 #[must_use]
 pub fn format_gsettings_value(value: &SyncScalar) -> String {
     match value {
@@ -310,7 +262,6 @@ pub fn format_gsettings_value(value: &SyncScalar) -> String {
     }
 }
 
-/// Compares `gsettings get` stdout against a desired [`SyncScalar`] value.
 #[must_use]
 pub fn gsettings_values_equal(current_stdout: &str, desired: &SyncScalar) -> bool {
     let trimmed = current_stdout.trim();
@@ -471,10 +422,8 @@ pub(crate) fn run_direct_command(
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
-/// Recorded D-Bus reload invocation tuple `(destination, path, interface, method, args)`.
 pub type RecordedDbusCall = (String, String, String, String, Vec<serde_json::Value>);
 
-/// Recorded mock reload invocation log for deterministic unit and integration tests.
 #[derive(Debug, Default)]
 pub struct MockReloadRunner {
     signals: Mutex<Vec<(String, SyncSignalKind)>>,
@@ -485,13 +434,11 @@ pub struct MockReloadRunner {
 }
 
 impl MockReloadRunner {
-    /// Creates an empty [`MockReloadRunner`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns all recorded `(process, signal)` calls in invocation order.
     #[must_use]
     pub fn recorded_signals(&self) -> Vec<(String, SyncSignalKind)> {
         self.signals
@@ -500,7 +447,6 @@ impl MockReloadRunner {
             .clone()
     }
 
-    /// Returns all recorded mutating GSettings `(schema, key, value)` writes in order.
     #[must_use]
     pub fn recorded_gsettings_writes(&self) -> Vec<(String, String, SyncScalar)> {
         self.gsettings_writes
@@ -509,7 +455,6 @@ impl MockReloadRunner {
             .clone()
     }
 
-    /// Returns all recorded `(program, args)` command invocations in order.
     #[must_use]
     pub fn recorded_commands(&self) -> Vec<(String, Vec<String>)> {
         self.commands
@@ -518,7 +463,6 @@ impl MockReloadRunner {
             .clone()
     }
 
-    /// Returns all recorded D-Bus reload invocations in order.
     #[must_use]
     pub fn recorded_dbus_calls(&self) -> Vec<RecordedDbusCall> {
         self.dbus_calls

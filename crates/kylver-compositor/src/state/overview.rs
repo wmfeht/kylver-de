@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Global overview pointer/scroll handling, overview card hit testing, and tabbed-window
-//! indicator hit testing on [`KylverState`].
-
 use kylver_core::{
     Action, DEFAULT_OVERVIEW_LABEL_GAP, OVERVIEW_FILTER_BAR_TOP_MARGIN, OVERVIEW_FILTER_HUD_INSET,
     OverviewItemId, OverviewLaunchFailure, OverviewSectionHeaderGeometry, OverviewState,
@@ -628,10 +625,6 @@ impl KylverState {
         self.overview_viewport_rect(overview).contains(pt.x, pt.y)
     }
 
-    /// Hit-tests currently matched global overview items (preview and label for window cards;
-    /// visible square card frame and label for ghost launcher cards) against global logical
-    /// `(px, py)` using the live spring-reconciled overview scroll offset `(scroll_x, scroll_y)`
-    /// and respecting the overview viewport top clip boundary.
     #[must_use]
     pub fn overview_item_at(&self, px: f32, py: f32) -> Option<OverviewItemId> {
         if !self.core.is_overview_active() {
@@ -656,18 +649,12 @@ impl KylverState {
         None
     }
 
-    /// Hit-tests currently matched global overview window cards and their underneath label pills
-    /// front-to-back using live spring-reconciled scroll offsets, strictly ignoring outgoing
-    /// workspace windows, filtered-out cards, ghost items, and hidden/faded windows.
     #[must_use]
     pub fn overview_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
         self.overview_item_at(px, py)
             .and_then(|item| item.window_id())
     }
 
-    /// Dispatches a mouse wheel / 2-finger scroll axis delta while overview mode is active:
-    /// vertical scroll in the unfiltered multi-workspace grid (`OverviewScrollY`), or horizontal
-    /// camera pan in the filtered single centered row (`OverviewPanCamera`).
     pub(crate) fn handle_overview_scroll_axis(&mut self, horizontal: f64, vertical: f64) {
         if self.core.is_locked() || !self.core.is_overview_active() {
             return;

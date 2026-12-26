@@ -155,8 +155,6 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    /// Safe implicit multiplication starts before `(` or a known constant/function identifier
-    /// (e.g. `2pi`, `2(3+4)`, `(1+2)(3+4)`, `2sin(0)`), never before a bare number literal.
     fn starts_implicit_mul(&self) -> bool {
         let Some(tok) = self.peek() else {
             return false;
@@ -175,7 +173,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Unary `+` / `-` binds looser than `^`, so `-2^2 == -(2^2) == -4` and `2^-3 == 0.125`.
     fn parse_unary(&mut self) -> Result<EvalTerm, CalcError> {
         let tok = self.peek().ok_or(CalcError::IncompleteExpression)?;
         match tok.kind {
@@ -202,7 +199,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Right-associative exponentiation (`2^3^2 == 512`, `2^-3 == 0.125`).
     fn parse_power(&mut self) -> Result<EvalTerm, CalcError> {
         let base = self.parse_postfix()?;
         if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Caret)) {
@@ -216,8 +212,6 @@ impl<'a> Parser<'a> {
         Ok(base)
     }
 
-    /// Handles postfix `%` (`50% -> 0.5`) and `% of <unary>` (`25% of 400 -> 100`), leaving binary
-    /// modulo (`10 % 3`, `10 % -3`, `10 % (1+2)`) for [`Self::parse_mul_div`].
     fn parse_postfix(&mut self) -> Result<EvalTerm, CalcError> {
         let mut term = self.parse_primary()?;
 
@@ -246,7 +240,6 @@ impl<'a> Parser<'a> {
         Ok(percent)
     }
 
-    /// Distinguishes postfix `%` / `% of` from binary modulo `%`.
     fn is_postfix_percent(&self) -> bool {
         let Some(pct) = self.peek() else {
             return false;
@@ -581,8 +574,6 @@ fn single_f64(args: &[CalcNumber]) -> Result<f64, CalcError> {
     }
 }
 
-/// Cleans `sin(pi)` / `cos(pi/2)` / `tan(pi)` `~1e-16` IEEE 754 `PI` rounding residue to `0.0`
-/// without disturbing genuine tiny-angle evaluations like `sin(1e-16)`.
 fn snap_trig_zero(arg: f64, res: f64) -> f64 {
     if arg.abs() > 1e-6 && res.abs() < 1e-15 {
         0.0

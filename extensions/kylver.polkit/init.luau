@@ -1,14 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.polkit/init.luau
--- Native PolicyKit1 authentication modal and LUKS encrypted drive unlock dialog.
---
--- Security invariants:
---   * Never render plaintext passwords — always display UTF-8 bullet dots (`•`).
---   * Never log or return `state.password` via IPC or diagnostics.
---   * Immediately wipe `state.password = ""` before submit and on error, cancel, close, and destroy.
-
 local MODAL_ID = "kylver.polkit"
 local BULLET = "•"
 
@@ -46,9 +38,7 @@ export type PolkitState = {
 
 local M = {}
 
---------------------------------------------------------------------------------
 -- UTF-8 & Security Helpers
---------------------------------------------------------------------------------
 
 local function trim(s: string): string
 	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
@@ -114,9 +104,7 @@ local function set_error(state: PolkitState, msg: string)
 	state.error_seq += 1
 end
 
---------------------------------------------------------------------------------
 -- Prompt Parsing & State Sync
---------------------------------------------------------------------------------
 
 local function parse_identities(raw: { string | JsonObject }?): { PolkitIdentityItem }
 	local out: { PolkitIdentityItem } = {}
@@ -594,9 +582,7 @@ local function submit_active(state: PolkitState)
 	end
 end
 
---------------------------------------------------------------------------------
 -- Lifecycle Hooks
---------------------------------------------------------------------------------
 
 function M.init(_ctx: any): PolkitState
 	pcall(shell.polkit.on_change, nil)
@@ -896,9 +882,7 @@ function M.on_ipc(state: PolkitState, action: string, args: any): any
 	return "error: unknown action '" .. action .. "'"
 end
 
---------------------------------------------------------------------------------
 -- Declarative Modal Renderer
---------------------------------------------------------------------------------
 
 function M.render_modal(state: PolkitState, modal_ctx: any): any
 	local ctx: any = if type(modal_ctx) == "table" then modal_ctx else {}

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-output hardware CRTC gamma control, Gamma <-> Night Light color policy arbitration, and
-//! Night Light ramp/command synchronization on [`KylverState`].
-
 use std::time::{Duration, Instant};
 
 use kylver_core::OutputId;
@@ -26,12 +23,6 @@ fn should_push_night_light_snapshot(
 }
 
 impl KylverState {
-    /// Updates the advertised hardware CRTC gamma LUT size for output `id` (`0` marks gamma
-    /// control unsupported on that output).
-    ///
-    /// If an active `zwlr_gamma_control_v1` client is revoked because `gamma_size` is unsupported
-    /// or changed from the ramp size previously advertised to that client, clears
-    /// `gamma_controlled`, refreshes shell snapshots, and marks a redraw.
     pub fn set_output_gamma_size(&mut self, id: OutputId, gamma_size: u32) {
         if self.gamma_control.set_output_gamma_size(id, gamma_size) {
             if let Some(managed) = self.outputs.get_mut(id) {
@@ -42,11 +33,6 @@ impl KylverState {
         }
     }
 
-    /// Records whether output `id` is currently running in binary HDR mode.
-    ///
-    /// Enabling HDR revokes any active `zwlr_gamma_control_v1` client (preserving hardware
-    /// `gamma_size`), clears `gamma_controlled`, updates `hdr_active`, refreshes shell snapshots,
-    /// and schedules a redraw.
     pub fn set_output_hdr_active(&mut self, id: OutputId, active: bool) {
         let revoked = self.gamma_control.set_output_hdr_active(id, active);
         let mut changed = revoked;
@@ -66,7 +52,6 @@ impl KylverState {
         }
     }
 
-    /// Drains all queued per-output [`PendingGammaUpdate`]s produced by `zwlr_gamma_control_v1`.
     #[must_use]
     pub fn take_pending_gamma_updates(
         &mut self,
@@ -74,14 +59,11 @@ impl KylverState {
         self.gamma_control.take_pending_updates()
     }
 
-    /// Drains the queued [`PendingGammaUpdate`] for a single output `id`, if any.
     #[must_use]
     pub fn take_pending_gamma_update_for(&mut self, id: OutputId) -> Option<PendingGammaUpdate> {
         self.gamma_control.take_pending_update_for(id)
     }
 
-    /// Resolves the deterministic Gamma <-> Night Light [`OutputColorPlan`] for output `id` using
-    /// live `zwlr_gamma_control_v1` ownership state and [`Self::color_arbiter`].
     #[must_use]
     pub fn resolve_output_color_policy(
         &self,
@@ -98,8 +80,6 @@ impl KylverState {
         )
     }
 
-    /// Resolves the deterministic Gamma <-> Night Light [`OutputColorPlan`] for output `id` using
-    /// the current live color temperature from [`Self::night_light`].
     #[must_use]
     pub fn resolve_output_color_policy_for_night_light(
         &self,
@@ -109,8 +89,6 @@ impl KylverState {
         self.resolve_output_color_policy(id, self.night_light.effective_kelvin(), hw_ctm_supported)
     }
 
-    /// Returns the connector names of all outputs currently yielded to an active
-    /// `zwlr_gamma_control_v1` client LUT.
     #[must_use]
     pub fn night_light_yielded_outputs(&self) -> Vec<String> {
         self.outputs
@@ -120,19 +98,12 @@ impl KylverState {
             .collect()
     }
 
-    /// Builds a live [`NightLightSnapshot`] combining [`Self::night_light`] state with currently
-    /// yielded `zwlr_gamma_control_v1` outputs.
     #[must_use]
     pub fn night_light_snapshot(&self) -> NightLightSnapshot {
         self.night_light
             .snapshot(self.night_light_yielded_outputs())
     }
 
-    /// Executes a [`NightLightCommand`] (control IPC / `kylverctl`), refreshing shell snapshots
-    /// and marking a redraw on any state change.
-    ///
-    /// # Errors
-    /// Returns a human-readable validation error if command arguments are invalid.
     pub fn apply_night_light_command(
         &mut self,
         command: NightLightCommand,
@@ -146,8 +117,6 @@ impl KylverState {
         Ok(self.night_light_snapshot())
     }
 
-    /// Applies a `kylver_shell_manager_v1.set_night_light` update from `kylver-shell`, pushing an
-    /// updated `CompositorSnapshot` and marking a redraw.
     pub fn apply_shell_night_light(&mut self, enabled: bool, temperature_k: u32, mode: &str) {
         self.night_light
             .apply_shell_set(enabled, temperature_k, mode);
@@ -156,10 +125,6 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
-    /// Advances the Night Light toggle ramp and adaptive schedule evaluator, marking a redraw
-    /// whenever the effective color temperature or schedule state changes and pushing
-    /// `CompositorSnapshot` updates on start, completion, and at most every `100 ms` during an
-    /// active `1200 ms` toggle ramp.
     pub fn tick_night_light(&mut self) -> bool {
         let was_ramping = self.night_light.is_toggle_ramping();
         let changed = self.night_light.tick();
@@ -181,8 +146,6 @@ impl KylverState {
         true
     }
 
-    /// Returns the immediate live transient children whose `transient_parent_window` equals
-    /// `parent_id` (snapshotted before removing `parent_id` on close/unmap).
     #[must_use]
     pub(crate) fn transient_children_of(
         &self,
@@ -197,8 +160,6 @@ impl KylverState {
             .collect()
     }
 
-    /// Builds the acyclic transient lineage `[root, ..., parent, win_id]` bounded to
-    /// [`crate::hdr_store::MAX_HDR_LINEAGE_DEPTH`] ancestor hops.
     #[must_use]
     pub(crate) fn hdr_lineage_chain(
         &self,
@@ -220,12 +181,6 @@ impl KylverState {
         chain
     }
 
-    /// Resolves the owning managed X11 window for an XWayland `override_redirect` popup/menu
-    /// according to §4.2:
-    /// - (a) `WM_TRANSIENT_FOR` -> `x11_to_window`
-    /// - (b) PID match against focused X11 window, else visible X11 window intersecting or nearest
-    ///   to `or_win`'s logical rect (matching PID first, then `WM_CLASS`)
-    /// - (c) `None` (caller falls back to Output Default).
     #[must_use]
     pub(crate) fn resolve_override_redirect_parent_window(
         &self,
@@ -296,8 +251,6 @@ impl KylverState {
         best_pid.or(best_class).map(|(_, _, wid)| wid)
     }
 
-    /// Captures owned transient lineage metadata and effective output calibration for
-    /// `(win_id, output_id)` so callers can invoke `&mut self.hdr_store` without borrow conflicts.
     #[must_use]
     pub(crate) fn build_hdr_lineage_for_output(
         &self,
@@ -335,8 +288,6 @@ impl KylverState {
         })
     }
 
-    /// Resolves effective HDR settings for `(win_id, output_id)` across its transient ancestor
-    /// chain (including live session overrides and A/B compare bypass).
     #[must_use]
     pub fn resolve_window_hdr_on_output(
         &self,
@@ -352,7 +303,6 @@ impl KylverState {
         )
     }
 
-    /// Computes unified target-dominance `SaveScopeAvailability` for `(win_id, output_id)`.
     #[must_use]
     pub fn window_save_scope_availability(
         &self,
@@ -370,8 +320,6 @@ impl KylverState {
         )
     }
 
-    /// Extracts `(content_is_hdr, content_transfer, content_primaries, content_max_nits)` for
-    /// window `win_id` from its committed `SurfaceColorDescription`.
     #[must_use]
     pub(crate) fn window_content_color_telemetry(
         &self,
@@ -395,9 +343,6 @@ impl KylverState {
         )
     }
 
-    /// Unified descendant notification invoked on all window HDR mutations, dynamic reparenting,
-    /// and parent removal: walks live transient descendants, marks redraw, updates color-management
-    /// feedback & frog preferred metadata, and flags popover snapshot refresh.
     pub fn notify_window_hdr_changed(&mut self, root_win_id: kylver_core::WindowId) {
         let mut queue = std::collections::VecDeque::from([root_win_id]);
         let mut visited = std::collections::HashSet::new();
@@ -432,7 +377,6 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
-    /// Refreshes color feedback, popover state, and shell snapshot after global/output HDR changes.
     pub fn notify_all_hdr_state_changed(&mut self) {
         let output_ids: Vec<OutputId> = self.outputs.iter().map(|m| m.id).collect();
         for oid in output_ids {
@@ -444,8 +388,6 @@ impl KylverState {
     }
 }
 
-/// Owned transient lineage snapshot and effective output calibration used to invoke both
-/// read-only and mutating [`crate::hdr_store::HdrConfigStore`] methods cleanly.
 pub(crate) struct OwnedHdrLineage {
     pub(crate) output_name: String,
     pub(crate) output_serial: String,
@@ -455,7 +397,6 @@ pub(crate) struct OwnedHdrLineage {
 }
 
 impl OwnedHdrLineage {
-    /// Borrows this lineage snapshot as [`crate::hdr_store::HdrLineageNode`] entries.
     #[must_use]
     pub(crate) fn nodes(&self) -> Vec<crate::hdr_store::HdrLineageNode<'_>> {
         self.entries

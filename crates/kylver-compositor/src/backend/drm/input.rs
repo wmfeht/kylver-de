@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Libinput device tracking, keyboard LED synchronization, input wake classification, SSD pointer
-//! routing, and DRM input event dispatch.
-
 use std::{
     collections::{BTreeMap, HashMap},
     time::Instant,
@@ -49,17 +46,11 @@ use crate::{
     state::InputDeviceContext,
 };
 
-/// Abstraction over a `libinput` device handle for keyboard LED synchronization, allowing
-/// deterministic unit testing without physical `/dev/input` hardware.
 pub(super) trait KeyboardLedDevice {
-    /// Returns the kernel sysfs device name (e.g. `"event3"`).
     fn sysname(&self) -> &str;
 
-    /// Returns `true` when the device advertises keyboard capability
-    /// (`LIBINPUT_DEVICE_CAP_KEYBOARD`).
     fn has_keyboard_capability(&self) -> bool;
 
-    /// Programs the device's physical LEDs to match `leds`.
     fn led_update(&mut self, leds: LibinputLed);
 }
 
@@ -77,14 +68,10 @@ impl KeyboardLedDevice for LibinputDevice {
     }
 }
 
-/// Converts Smithay's XKB [`LedState`] into the `libinput` [`LibinputLed`] bitmask covering Caps
-/// Lock, Num Lock, and Scroll Lock (every LED flag exposed by `libinput`).
 pub(super) fn led_state_to_libinput_leds(led_state: LedState) -> LibinputLed {
     LibinputLed::from(led_state)
 }
 
-/// Tracks keyboard-capable `libinput` devices on the DRM backend and synchronizes their physical
-/// Caps/Num/Scroll Lock LEDs with Smithay's active XKB [`LedState`].
 #[derive(Debug)]
 pub(super) struct KeyboardLedTracker<D> {
     devices: BTreeMap<String, D>,
@@ -97,7 +84,6 @@ impl<D> Default for KeyboardLedTracker<D> {
 }
 
 impl<D> KeyboardLedTracker<D> {
-    /// Creates an empty [`KeyboardLedTracker`].
     pub(super) const fn new() -> Self {
         Self {
             devices: BTreeMap::new(),
@@ -121,10 +107,6 @@ impl<D> KeyboardLedTracker<D> {
 }
 
 impl<D: KeyboardLedDevice> KeyboardLedTracker<D> {
-    /// Tracks `device` if it has keyboard capability (deduplicating by sysname) and immediately
-    /// applies `current_led_state` to its physical LEDs.
-    ///
-    /// Non-keyboard devices are ignored and return `false`.
     pub(super) fn on_device_added(&mut self, mut device: D, current_led_state: LedState) -> bool {
         if !device.has_keyboard_capability() {
             return false;
@@ -135,13 +117,10 @@ impl<D: KeyboardLedDevice> KeyboardLedTracker<D> {
         true
     }
 
-    /// Removes a disconnected device by sysname, returning `true` if it was tracked as a keyboard.
     pub(super) fn on_device_removed(&mut self, device: &D) -> bool {
         self.devices.remove(device.sysname()).is_some()
     }
 
-    /// Applies `led_state` to every currently tracked keyboard device, returning the number of
-    /// devices updated.
     pub(super) fn apply_led_state(&mut self, led_state: LedState) -> usize {
         let leds = led_state_to_libinput_leds(led_state);
         for device in self.devices.values_mut() {
@@ -150,27 +129,15 @@ impl<D: KeyboardLedDevice> KeyboardLedTracker<D> {
         self.devices.len()
     }
 
-    /// Applies `pending_led_state` across all tracked keyboards when present, returning the number
-    /// of updated devices (or `None` if no LED change was pending).
     pub(super) fn flush_pending(&mut self, pending_led_state: Option<LedState>) -> Option<usize> {
         pending_led_state.map(|led_state| self.apply_led_state(led_state))
     }
 
-    /// Unconditionally re-applies `current_led_state` across every tracked keyboard device after
-    /// VT resume (`SessionEvent::ActivateSession`) so physical LEDs stay synchronized even if
-    /// another VT modified them while paused.
     pub(super) fn reapply_on_resume(&mut self, current_led_state: LedState) -> usize {
         self.apply_led_state(current_led_state)
     }
 }
 
-/// Classifies a Smithay [`InputEvent`] into its [`InputWakeKind`] and optional keyboard tuple
-/// `(raw_xkb_keycode, key_state, is_printable)` for DPMS wake and locked wake-keystroke hygiene.
-///
-/// Only `KeyState::Pressed` and `ButtonState::Pressed` classify as wake-triggering input;
-/// `Released` events classify as [`InputWakeKind::Other`] so releasing a key/button held when
-/// DPMS engaged never wakes sleeping displays, while still returning keyboard key info so
-/// suppressed wake-key releases are matched cleanly.
 pub(super) fn classify_drm_input_wake<B: InputBackend>(
     event: &InputEvent<B>,
     non_shift_mod_held: bool,
@@ -222,8 +189,6 @@ pub(super) fn classify_drm_input_wake<B: InputBackend>(
     }
 }
 
-/// Synchronizes tracked `libinput` device summaries, per-device scroll multipliers, and output
-/// mappings from [`DrmRuntime::devices`] into [`crate::state::KylverState`].
 pub(super) fn sync_drm_device_registry(rt: &mut DrmRuntime) {
     let summaries = rt.devices.summaries();
     let mut scroll_factors = HashMap::with_capacity(summaries.len());
@@ -241,8 +206,6 @@ pub(super) fn sync_drm_device_registry(rt: &mut DrmRuntime) {
         .sync_device_registry_state(summaries, scroll_factors, mapped_outputs);
 }
 
-/// Extracts [`InputDeviceContext`] (`sysname`, `scroll_factor`, `mapped_output`) for a
-/// `libinput`-originated [`InputEvent`] from [`DeviceRegistry`].
 fn extract_drm_device_context(
     devices: &DeviceRegistry,
     event: &InputEvent<LibinputInputBackend>,
@@ -292,9 +255,6 @@ fn extract_libinput_event_device(
     Some(device)
 }
 
-/// Dispatches and drains queued `libinput` device and switch events placed in `libinput`'s
-/// userspace ring buffer by `udev_assign_seat` or `Libinput::resume()` without making the epoll
-/// fd readable.
 pub(super) fn drain_pending_libinput_events(rt: &mut DrmRuntime) {
     if let Err(err) = rt.libinput_context.dispatch() {
         warn!(error = %err, "failed to dispatch pending libinput events");
@@ -383,8 +343,6 @@ pub(super) fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputIn
     dispatch_regular_drm_input(rt, event, woke_dpms);
 }
 
-/// Notifies `ext-idle-notify-v1` monitors when a swallowed first wake keystroke woke DPMS so
-/// idle timers reset even though the keystroke itself is withheld from focused surfaces.
 pub(super) fn finalize_swallowed_wake_input(
     state: &mut crate::state::KylverState,
     woke_dpms: bool,

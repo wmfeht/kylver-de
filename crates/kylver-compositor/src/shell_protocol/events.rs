@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Manager broadcasts and version-gated events.
-
 use std::os::fd::{AsFd, BorrowedFd};
 
 use kylver_protocol::{
@@ -80,8 +78,6 @@ impl ShellProtocolState {
             .is_ok()
     }
 
-    /// Broadcasts `state_snapshot(json)` to all live shell managers if `json` differs from the
-    /// previously pushed snapshot.
     pub fn broadcast_state_snapshot(&mut self, json: String) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         if self.managers.is_empty() {
@@ -116,8 +112,6 @@ impl ShellProtocolState {
         self.last_keybinds_layout = Some(layout.to_owned());
     }
 
-    /// Broadcasts `theme_changed(toml_payload)` (or `theme_changed_fd` via `memfd` when large) to
-    /// all live shell managers.
     pub fn broadcast_theme_changed(&mut self, toml_payload: &str) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         for (_, manager) in &self.managers {
@@ -125,7 +119,6 @@ impl ShellProtocolState {
         }
     }
 
-    /// Sends `launcher_command(action, route)` to all live shell managers.
     pub fn send_launcher_command(&mut self, action: &str, route: &str) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         for (_, manager) in &self.managers {
@@ -133,7 +126,6 @@ impl ShellProtocolState {
         }
     }
 
-    /// Sends `bar_command(action)` to all live shell managers.
     pub fn send_bar_command(&mut self, action: &str) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         for (_, manager) in &self.managers {
@@ -203,7 +195,6 @@ impl ShellProtocolState {
         true
     }
 
-    /// Sends `gpu_reset()` to all live shell managers after host GPU recovery.
     pub fn send_gpu_reset(&mut self) {
         self.atlas_resync_needed = false;
         self.managers.retain(|(_, mgr)| mgr.is_alive());
@@ -212,7 +203,6 @@ impl ShellProtocolState {
         }
     }
 
-    /// Sends `capture_command(action, args_json)` to all live shell managers.
     pub fn send_capture_command(&mut self, action: &str, args_json: &str) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         for (_, manager) in &self.managers {
@@ -220,7 +210,6 @@ impl ShellProtocolState {
         }
     }
 
-    /// Sends `capture_event(event_json)` to all live shell managers.
     pub fn send_capture_event(&mut self, event: &CaptureEventPayload) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         if self.managers.is_empty() {
@@ -233,8 +222,6 @@ impl ShellProtocolState {
         }
     }
 
-    /// Broadcasts `kylver_shell_manager_v1.dpms_changed(output_name, powered)` to all live shell
-    /// managers bound at protocol version `>= 4`.
     pub fn broadcast_dpms_changed(&mut self, output_name: &str, powered: bool) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         let powered_u32 = u32::from(powered);
@@ -245,8 +232,6 @@ impl ShellProtocolState {
         }
     }
 
-    /// Broadcasts `kylver_shell_manager_v1.lock_state_changed(locked, secure)` to all live shell
-    /// managers bound at protocol version `>= 4`.
     pub fn broadcast_lock_state_changed(&mut self, locked: bool, secure: bool) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         let locked_u32 = u32::from(locked);
@@ -258,9 +243,6 @@ impl ShellProtocolState {
         }
     }
 
-    /// Sends `kylver_shell_manager_v1.launch_desktop_app(desktop_id, target_workspace)` to all
-    /// live shell managers bound at protocol version `>= 6`. Returns `true` if delivered to at
-    /// least one manager.
     pub fn send_launch_desktop_app(&mut self, desktop_id: &str, target_workspace: u32) -> bool {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         let mut sent = false;
@@ -295,7 +277,6 @@ impl ShellProtocolState {
         }
     }
 
-    /// Broadcasts `kylver_shell_manager_v1.hdr_popover_command` to live v7+ shell managers.
     pub fn send_hdr_popover_command(
         &mut self,
         action: &str,
@@ -312,8 +293,6 @@ impl ShellProtocolState {
         }
     }
 
-    /// Broadcasts `hdr_state_snapshot` (or `hdr_state_snapshot_fd` above 3072 bytes) to live v7+
-    /// shell managers.
     pub fn send_hdr_state_snapshot(&mut self, json: &str) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         for (_, manager) in &self.managers {
@@ -321,8 +300,6 @@ impl ShellProtocolState {
         }
     }
 
-    /// Broadcasts `kylver_shell_manager_v1.hdr_revert_pending` (with `error_message` truncated
-    /// UTF-8-safely to 1024 bytes) to live v7+ shell managers.
     pub fn send_hdr_revert_pending(
         &mut self,
         output_name: &str,

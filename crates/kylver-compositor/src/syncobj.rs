@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Explicit synchronization (`wp_linux_drm_syncobj_manager_v1`) and Vulkan-driven
-//! `zwp_linux_dmabuf_v1` format/feedback helpers.
-//!
-//! This module is 100% safe Rust (zero `unsafe`) and bridges Smithay's
-//! [`smithay::wayland::drm_syncobj`] and [`smithay::wayland::dmabuf`] protocol implementations
-//! with `kylver-gpu`'s Vulkan device capabilities ([`kylver_gpu::DrmFormatModifier`],
-//! [`kylver_gpu::ScanoutFormatModifier`], and `VulkanHostContext::supports_explicit_sync()`).
-
 mod dmabuf;
 mod surface;
 pub use dmabuf::{
@@ -42,36 +34,22 @@ use smithay::{
     wayland::drm_syncobj::{DrmSyncPoint, supports_syncobj_eventfd},
 };
 
-/// Outcome of attempting to advertise `wp_linux_drm_syncobj_manager_v1` on a Wayland display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncobjInitStatus {
-    /// `wp_linux_drm_syncobj_manager_v1` was advertised to Wayland clients.
     Advertised,
-    /// Skipped because the active Vulkan device does not support explicit sync
-    /// (`VK_KHR_external_semaphore_fd` + `VK_KHR_external_fence_fd`), e.g. on `llvmpipe`.
     SkippedUnsupportedVulkan,
-    /// Skipped because no DRM render/primary node FD was provided (e.g. headless mode).
     SkippedNoDrmNode,
-    /// Skipped because the DRM node does not support kernel `DRM_IOCTL_SYNCOBJ_EVENTFD`.
     SkippedUnsupportedKernelEventfd,
-    /// `wp_linux_drm_syncobj_manager_v1` was already advertised; existing global kept intact.
     AlreadyAdvertised,
 }
 
 impl SyncobjInitStatus {
-    /// Returns `true` if `wp_linux_drm_syncobj_manager_v1` is active on the display (either newly
-    /// advertised or already advertised).
     #[must_use]
     pub const fn is_advertised(self) -> bool {
         matches!(self, Self::Advertised | Self::AlreadyAdvertised)
     }
 }
 
-/// Safely opens a Linux DRM primary or render node (for example `/dev/dri/renderD128`) as a
-/// [`DrmDeviceFd`] suitable for [`crate::state::KylverState::init_drm_syncobj`].
-///
-/// # Errors
-/// Returns an [`io::Error`] if `path` cannot be opened read-write with `O_CLOEXEC | O_NONBLOCK`.
 pub fn open_drm_device_fd(path: &Path) -> io::Result<DrmDeviceFd> {
     let fd = rustix_open(
         path,
@@ -82,8 +60,6 @@ pub fn open_drm_device_fd(path: &Path) -> io::Result<DrmDeviceFd> {
     Ok(DrmDeviceFd::new(DeviceFd::from(fd)))
 }
 
-/// Checks whether a candidate DRM node FD and Vulkan explicit-sync capability flag allow
-/// advertising `wp_linux_drm_syncobj_manager_v1`.
 #[must_use]
 pub fn evaluate_syncobj_readiness(
     drm_node_fd: Option<&DrmDeviceFd>,
@@ -105,19 +81,13 @@ pub fn evaluate_syncobj_readiness(
     SyncobjInitStatus::Advertised
 }
 
-/// Pure representation of a timeline point `(timeline_id, point)` used to validate
-/// `linux-drm-syncobj-v1` commit invariants without requiring a kernel DRM device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SyncTimelinePoint {
-    /// Identity of the `wp_linux_drm_syncobj_timeline_v1` object.
     pub timeline_id: u64,
-    /// 64-bit timeline counter value (`(point_hi << 32) | point_lo`).
     pub point: u64,
 }
 
 impl SyncTimelinePoint {
-    /// Constructs a [`SyncTimelinePoint`] from a timeline object identifier and split 32-bit
-    /// Wayland wire coordinates `(point_hi, point_lo)`.
     #[must_use]
     pub const fn from_wire(timeline_id: u64, point_hi: u32, point_lo: u32) -> Self {
         Self {
@@ -127,19 +97,12 @@ impl SyncTimelinePoint {
     }
 }
 
-/// Protocol validation errors defined by `wp_linux_drm_syncobj_surface_v1::Error` on
-/// `wl_surface::commit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncobjCommitError {
-    /// Acquire or release point was set on a commit without attaching a new `wl_buffer`.
     NoBuffer,
-    /// Release point was set without a matching acquire point.
     NoAcquirePoint,
-    /// Acquire point was set without a matching release point.
     NoReleasePoint,
-    /// Acquire and release points reference the same timeline with `release.point <= acquire.point`.
     ConflictingPoints,
-    /// Explicit sync points were attached to a non-DMA-BUF buffer (e.g. `wl_shm`).
     UnsupportedBuffer,
 }
 
@@ -161,12 +124,6 @@ impl fmt::Display for SyncobjCommitError {
 
 impl std::error::Error for SyncobjCommitError {}
 
-/// Validates `wp_linux_drm_syncobj_surface_v1` commit invariants per the `linux-drm-syncobj-v1`
-/// Wayland protocol specification.
-///
-/// # Errors
-/// Returns a [`SyncobjCommitError`] matching the exact `wp_linux_drm_syncobj_surface_v1::Error`
-/// code when any protocol invariant is violated.
 pub const fn validate_syncobj_commit(
     has_new_buffer: bool,
     is_dmabuf_buffer: bool,
@@ -190,51 +147,30 @@ pub const fn validate_syncobj_commit(
     }
 }
 
-/// Committed explicit synchronization timeline points for a `wl_surface`.
 #[derive(Debug, Default, Clone)]
 pub struct SurfaceSyncPoints {
-    /// Client acquire timeline point signaled when the committed buffer is ready for GPU sampling
-    /// or direct scanout.
     pub acquire_point: Option<DrmSyncPoint>,
-    /// Compositor release timeline point to signal once the GPU/KMS is finished reading the
-    /// committed buffer.
     pub release_point: Option<DrmSyncPoint>,
 }
 
-/// Result of bridging a compositor release `SYNC_FD` back into a client's release timeline point.
 #[derive(Debug)]
 pub enum ReleaseSyncOutcome {
-    /// The surface commit used implicit sync (no release timeline point was attached).
     NoReleasePoint,
-    /// The release `SYNC_FD` was already signaled, so the client's release timeline point was
-    /// signaled immediately without blocking.
     SignaledImmediately,
-    /// The release `SYNC_FD` is still in flight on the GPU; poll or register the returned
-    /// [`PendingReleaseSync`] on a `calloop` event loop to signal the client's release timeline
-    /// point asynchronously when the fence completes.
     Pending(PendingReleaseSync),
 }
 
 impl SurfaceSyncPoints {
-    /// Returns `true` if both explicit acquire and release sync points are present.
     #[must_use]
     pub const fn is_explicit(&self) -> bool {
         self.acquire_point.is_some() && self.release_point.is_some()
     }
 
-    /// Returns `true` if neither acquire nor release sync point is attached (implicit sync).
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.acquire_point.is_none() && self.release_point.is_none()
     }
 
-    /// Exports the committed acquire timeline point as a binary Linux `SYNC_FD` suitable for
-    /// `kylver_gpu::ExplicitSyncPool::import_acquire_sync_fd` or DRM KMS `IN_FENCE_FD`.
-    ///
-    /// Returns `Ok(None)` when the surface uses implicit synchronization.
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if the underlying DRM syncobj timeline export ioctl fails.
     pub fn export_acquire_sync_file(&self) -> io::Result<Option<OwnedFd>> {
         match self.acquire_point.as_ref() {
             Some(point) => point.export_sync_file().map(Some),
@@ -242,14 +178,6 @@ impl SurfaceSyncPoints {
         }
     }
 
-    /// Signals the committed release timeline point immediately on the DRM device (used after
-    /// `ExplicitSyncPool::reclaim_completed()` confirms the GPU submission finished, or when
-    /// releasing an unrendered buffer).
-    ///
-    /// Returns `Ok(true)` if a release point was signaled, or `Ok(false)` for implicit sync.
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if signaling the DRM syncobj timeline point fails.
     pub fn signal_release(&self) -> io::Result<bool> {
         match self.release_point.as_ref() {
             Some(point) => {
@@ -260,15 +188,6 @@ impl SurfaceSyncPoints {
         }
     }
 
-    /// Bridges a compositor release `SYNC_FD` into the client's committed release timeline point
-    /// without blocking.
-    ///
-    /// If `sync_fd` is already signaled, the client's release point is signaled immediately.
-    /// Otherwise a [`PendingReleaseSync`] is returned so the backend can either register it on
-    /// `calloop` or poll it non-blockingly via [`PendingReleaseSyncQueue`].
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if polling `sync_fd` or signaling the release timeline point fails.
     pub fn import_release_sync_file(&self, sync_fd: OwnedFd) -> io::Result<ReleaseSyncOutcome> {
         let Some(release_point) = self.release_point.clone() else {
             return Ok(ReleaseSyncOutcome::NoReleasePoint);
@@ -286,13 +205,6 @@ impl SurfaceSyncPoints {
     }
 }
 
-/// Exports a timeline syncobj point `(timeline, point)` on `device` into a binary Linux `SYNC_FD`
-/// via safe `drm::control::Device` ioctls (`DRM_IOCTL_SYNCOBJ_TRANSFER` +
-/// `DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD`), always cleaning up the temporary binary syncobj handle.
-///
-/// # Errors
-/// Returns an [`io::Error`] if creating the temporary syncobj, transferring the timeline point, or
-/// exporting the sync file FD fails.
 pub fn export_syncobj_timeline_to_sync_file(
     device: &DrmDeviceFd,
     timeline: syncobj::Handle,
@@ -308,13 +220,6 @@ pub fn export_syncobj_timeline_to_sync_file(
     export_res
 }
 
-/// Imports a binary Linux `SYNC_FD` into a client's DRM syncobj timeline at `(timeline, point)`
-/// via safe `drm::control::Device` ioctls (`DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE` +
-/// `DRM_IOCTL_SYNCOBJ_TRANSFER`), always cleaning up the temporary binary syncobj handle.
-///
-/// # Errors
-/// Returns an [`io::Error`] if importing `sync_fd` or transferring it into the destination timeline
-/// point fails.
 pub fn import_sync_file_to_syncobj_timeline(
     device: &DrmDeviceFd,
     timeline: syncobj::Handle,
@@ -353,9 +258,6 @@ fn remaining_timeout(timeout_ms: Option<u32>, deadline: Option<Instant>) -> Opti
     }
 }
 
-/// Polls a file descriptor for readability (`POLLIN` / error / hangup) with an optional millisecond
-/// timeout (`Some(0)` for non-blocking, `None` for infinite), retrying on `EINTR` with remaining
-/// timeout and returning `EBADF` if `POLLNVAL` is reported.
 pub(crate) fn poll_fd_ready(fd: BorrowedFd<'_>, timeout_ms: Option<u32>) -> io::Result<bool> {
     let deadline = timeout_ms
         .filter(|&ms| ms > 0)

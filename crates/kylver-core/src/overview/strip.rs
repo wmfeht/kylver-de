@@ -2,8 +2,6 @@
 
 use super::*;
 
-/// Deterministically derives [`OverviewCardGeometry`] entries (`visual_rect` and underneath
-/// `label_rect`) from sanitized overview [`WindowPose`]s for `overview.items`.
 #[must_use]
 pub fn derive_overview_cards(
     overview: &OverviewState,
@@ -127,10 +125,6 @@ fn measure_strip(
     }
 }
 
-/// Computes legacy horizontal strip overview [`WindowPose`]s for `overview.items`.
-///
-/// Retained for compatibility with existing callers/plugins; global multi-workspace overview uses
-/// [`compute_global_overview_layout`].
 #[must_use]
 pub fn compute_overview_poses(
     overview: &OverviewState,

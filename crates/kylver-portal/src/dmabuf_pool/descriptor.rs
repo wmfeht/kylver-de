@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! DMA-BUF device discovery and plane descriptor validation.
-
 use super::{FrameGeometry, PixelFormat, PoolError, compute_frame_geometry};
 use std::{
     fs,
@@ -12,16 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Maximum number of DMA-BUF memory planes accepted by `zwp_linux_dmabuf_v1`.
 pub const MAX_DMABUF_PLANES: usize = 4;
 
-/// Default DRM render-node directory scanned when resolving a `dmabuf_device` `dev_t`.
 pub const DEFAULT_DRM_DEVICE_DIR: &str = "/dev/dri";
 
-/// Decodes a native-endian Linux `dev_t` payload received from
-/// `ext_image_copy_capture_session_v1::dmabuf_device`.
-///
-/// Accepts both 8-byte (`u64`, Linux x86_64/aarch64 glibc/musl) and 4-byte (`u32`) `dev_t` arrays.
 #[must_use]
 pub fn decode_dmabuf_dev_t(bytes: &[u8]) -> Option<u64> {
     if let Ok(arr) = <[u8; 8]>::try_from(bytes) {
@@ -33,8 +25,6 @@ pub fn decode_dmabuf_dev_t(bytes: &[u8]) -> Option<u64> {
     }
 }
 
-/// Decodes a native-endian array of 64-bit DRM format modifiers from
-/// `ext_image_copy_capture_session_v1::dmabuf_format`.
 #[must_use]
 pub fn decode_dmabuf_modifiers(bytes: &[u8]) -> Vec<u64> {
     bytes
@@ -46,16 +36,11 @@ pub fn decode_dmabuf_modifiers(bytes: &[u8]) -> Vec<u64> {
         .collect()
 }
 
-/// Resolves `/dev/dri/renderD*` (or `card*` fallback) matching the given `dev_t` from
-/// `ext_image_copy_capture_session_v1::dmabuf_device`.
 #[must_use]
 pub fn resolve_render_node_for_dev_t(dev_t: u64) -> Option<PathBuf> {
     resolve_render_node_in_dir(Path::new(DEFAULT_DRM_DEVICE_DIR), dev_t)
 }
 
-/// Resolves a DRM render node inside `dir` whose `st_rdev` matches `dev_t`.
-///
-/// Prefers `renderD*` entries over `card*` entries when both exist.
 #[must_use]
 pub fn resolve_render_node_in_dir(dir: &Path, dev_t: u64) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
@@ -90,38 +75,24 @@ fn matching_node(entry: &fs::DirEntry, dev_t: u64) -> Option<DrmNode> {
     (meta.file_type().is_char_device() && meta.rdev() == dev_t).then_some(node)
 }
 
-/// Single memory plane of an externally allocated DMA-BUF object.
 #[derive(Debug)]
 pub struct DmabufPlane {
-    /// Prime DMA-BUF file descriptor (`CLOEXEC`).
     pub fd: OwnedFd,
-    /// Zero-based plane index (`0..MAX_DMABUF_PLANES`).
     pub plane_idx: u32,
-    /// Byte offset of this plane within `fd`.
     pub offset: u32,
-    /// Row stride of this plane in bytes.
     pub stride: u32,
 }
 
-/// Descriptor for an externally allocated DMA-BUF ready for `zwp_linux_dmabuf_v1` import and
-/// PipeWire `SPA_DATA_DmaBuf` sharing.
 #[derive(Debug)]
 pub struct DmabufDescriptor {
-    /// Frame width in pixels.
     pub width: u32,
-    /// Frame height in pixels.
     pub height: u32,
-    /// Pixel format matching the DRM FourCC of the DMA-BUF.
     pub format: PixelFormat,
-    /// 64-bit DRM format modifier.
     pub modifier: u64,
-    /// Ordered plane descriptors (`1..=MAX_DMABUF_PLANES`).
     pub planes: Vec<DmabufPlane>,
 }
 
 impl DmabufDescriptor {
-    /// Validates descriptor dimensions, plane count, unique plane indices, and per-plane stride
-    /// bounds.
     pub fn validate(&self) -> Result<FrameGeometry, PoolError> {
         if self.planes.is_empty() {
             return Err(PoolError::InvalidDmabufDescriptor(
@@ -164,7 +135,6 @@ impl DmabufDescriptor {
         Ok(geom)
     }
 
-    /// Duplicates plane 0's FD with `CLOEXEC` for sharing into PipeWire `SPA_DATA_DmaBuf`.
     pub fn dup_primary_plane_fd(&self) -> Result<OwnedFd, PoolError> {
         let primary = self
             .planes

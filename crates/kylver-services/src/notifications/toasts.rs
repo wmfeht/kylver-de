@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Active toast lifecycle and ordered D-Bus signals.
-
 use std::time::Instant;
 
 use zbus::Connection;
@@ -59,7 +57,6 @@ impl NotificationService {
         });
     }
 
-    /// Handles `org.freedesktop.Notifications.CloseNotification(id)`.
     pub fn close_by_call(&self, id: u32) -> bool {
         self.update_store(
             |store| store.remove_active(id),
@@ -67,13 +64,11 @@ impl NotificationService {
         )
     }
 
-    /// Dismisses a single active toast by `id` (emitting `NotificationClosed(DismissedByUser)`).
     pub fn dismiss(&self, id: u32) -> bool {
         self.dismiss_one(|store| store.remove_active(id).then_some(id))
             .is_some()
     }
 
-    /// Dismisses the newest active toast and returns its ID if one existed.
     pub fn dismiss_newest(&self) -> Option<u32> {
         self.dismiss_one(NotificationStore::dismiss_newest)
     }
@@ -93,7 +88,6 @@ impl NotificationService {
         Some(id)
     }
 
-    /// Dismisses every active toast whose summary matches `query` (case-insensitive substring).
     pub fn dismiss_by_summary(&self, query: &str) -> Vec<u32> {
         self.close_many(NotificationCloseReason::DismissedByUser, |store| {
             store.dismiss_by_summary(query)
@@ -106,7 +100,6 @@ impl NotificationService {
         })
     }
 
-    /// Dismisses all active toasts and returns their IDs.
     pub fn dismiss_all(&self) -> Vec<u32> {
         self.close_many(
             NotificationCloseReason::DismissedByUser,
@@ -135,12 +128,10 @@ impl NotificationService {
         ids
     }
 
-    /// Invokes the default action for `id` (or the newest active toast if `None`).
     pub fn invoke(&self, id: Option<u32>, activation_token: Option<&str>) -> Option<InvokeTarget> {
         self.invoke_with(activation_token, |store| store.invoke(id))
     }
 
-    /// Invokes a named action key or 0-based action index for notification `id`.
     pub fn invoke_action(
         &self,
         id: u32,
@@ -179,8 +170,6 @@ impl NotificationService {
         }
     }
 
-    /// Freeze just the groups waiting for space on the overlay. Previously deferred
-    /// notifications resume with their remaining time once they fit and hover ends.
     pub fn defer_toasts(&self, ids: &[u32]) {
         self.update_store(
             |store| store.defer_toasts(ids, Instant::now()),
@@ -188,12 +177,10 @@ impl NotificationService {
         );
     }
 
-    /// Pauses active expiry countdowns (when `config.pause_on_hover` is enabled).
     pub fn pause_timers(&self) {
         self.pause_timers_at(Instant::now());
     }
 
-    /// Pauses active expiry countdowns at an explicit monotonic instant `now`.
     pub fn pause_timers_at(&self, now: Instant) {
         self.update_store(
             |store| store.pause_timers(now),
@@ -201,12 +188,10 @@ impl NotificationService {
         );
     }
 
-    /// Resumes paused expiry countdowns.
     pub fn resume_timers(&self) {
         self.resume_timers_at(Instant::now());
     }
 
-    /// Resumes paused expiry countdowns at an explicit monotonic instant `now`.
     pub fn resume_timers_at(&self, now: Instant) {
         self.update_store(
             |store| store.resume_timers(now),
@@ -214,13 +199,11 @@ impl NotificationService {
         );
     }
 
-    /// Returns the earliest expiry deadline across live toasts (`None` when idle or paused).
     #[must_use]
     pub fn next_expiry_deadline(&self) -> Option<Instant> {
         self.store().next_expiry_deadline()
     }
 
-    /// Expires all active toasts whose deadline is `<= now`, emitting `NotificationClosed(Expired)`.
     pub fn expire_due_at(&self, now: Instant) -> Vec<u32> {
         self.close_many(NotificationCloseReason::Expired, |store| {
             store.expire_due(now)

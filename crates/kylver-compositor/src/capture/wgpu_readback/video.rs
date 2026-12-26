@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Nonblocking recording queue, pinned target output, pacing, verbatim 4-bpp `x2bgr10le` HDR10
-//! forwarding, mid-recording HDR-off finalization, and readback-to-session matching.
-
 use super::super::{
     ActiveRecording, AsyncCaptureCompletion, CaptureActionOutcome, fit_fixed_size_crop,
     logical_rect_to_region,
@@ -221,8 +218,6 @@ fn apply_recording_frame_target(
 }
 
 impl WgpuCaptureCtx<'_> {
-    /// Cleanly finalizes an active HDR10 recording if HDR was turned off on its pinned target
-    /// output mid-session, preventing SDR bytes from entering an `x2bgr10le` PQ10 pipe.
     pub(super) fn finalize_hdr10_if_output_turned_sdr(
         &mut self,
         manager: &mut CaptureManager,
@@ -385,9 +380,6 @@ impl CaptureManager {
 
 #[cfg(test)]
 impl crate::state::KylverState {
-    /// Runs the non-GPU recording decision/finalization step mirroring
-    /// `process_wgpu_captures_for_output` (moving `self.capture` out and pushing a snapshot only
-    /// after restoring it). Returns `true` when the frame target is ready to render.
     pub(in crate::capture) fn process_recording_step_for_test(&mut self) -> bool {
         let out_size = self.core.output_size();
         let fallback_dims = (

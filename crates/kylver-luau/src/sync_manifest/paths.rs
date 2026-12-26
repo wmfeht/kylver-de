@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-/// Recognized user-scoped path anchors permitted in sync plugin manifests and plans.
 const SYNC_ANCHORS: &[(&str, &str)] = &[
     ("$XDG_CONFIG_HOME/", ".config"),
     ("$XDG_DATA_HOME/", ".local/share"),
@@ -9,10 +8,6 @@ const SYNC_ANCHORS: &[(&str, &str)] = &[
     ("$HOME/", ""),
 ];
 
-/// Sensitive home-relative subpaths unconditionally blocked from sync plugin reads and writes.
-///
-/// Matched segment-by-segment (case-sensitive on Linux) after normalizing redundant `/` and `.`
-/// path components.
 const FORBIDDEN_HOME_SUBPATHS: &[&[&str]] = &[
     // Credentials, keys & security stores
     &[".ssh"],
@@ -60,17 +55,6 @@ const FORBIDDEN_HOME_SUBPATHS: &[&[&str]] = &[
     &[".local", "state", "kylver"],
 ];
 
-/// Returns `true` if `anchor_rel` targets a sensitive home subpath blocked from external sync.
-///
-/// Accepts either:
-/// - a logical anchored path (`$XDG_CONFIG_HOME/...`, `$XDG_DATA_HOME/...`, `$XDG_CACHE_HOME/...`,
-///   `$XDG_STATE_HOME/...`, or `$HOME/...`), or
-/// - a home-relative path (such as `.ssh/config`, `.config/kylver/theme.toml`, or `.bashrc`).
-///
-/// Bare anchors (`"$HOME"`, `"$XDG_CONFIG_HOME"`, etc.), unknown `$` variables, tilde paths
-/// (`"~"`, `"~/.ssh/..."`), raw absolute `/` paths, NUL bytes, and `..` traversal components are
-/// unconditionally treated as forbidden (`true`). Matching is exact-segment and case-sensitive
-/// (Linux semantics) after collapsing redundant `/` and `.` segments.
 #[must_use]
 pub fn is_forbidden_sync_path(anchor_rel: &str) -> bool {
     let path = LogicalPath(anchor_rel);
@@ -97,24 +81,6 @@ fn contains_glob_meta(segment: &str) -> bool {
     segment.contains(['*', '?', '[', ']'])
 }
 
-/// Validates and canonically normalizes an anchored logical sync path.
-///
-/// Accepted anchors:
-/// - `$XDG_CONFIG_HOME/<rel>`
-/// - `$XDG_DATA_HOME/<rel>`
-/// - `$XDG_CACHE_HOME/<rel>`
-/// - `$XDG_STATE_HOME/<rel>`
-/// - `$HOME/.<dotfile_or_dir>[/<rel>]`
-///
-/// Rejects raw absolute paths, unanchored relative paths, tilde paths, NUL bytes, `..` traversal
-/// segments, non-dotfile paths directly under `$HOME/`, sensitive denylisted subpaths (via
-/// [`is_forbidden_sync_path`]), glob metacharacters (`*`, `?`, `[`, `]`) anywhere when
-/// `allow_globs` is `false`, and glob metacharacters in top-level app directory segments even when
-/// `allow_globs` is `true` (preventing `$HOME/.ss*/*`, `$XDG_CONFIG_HOME/kylve*/*`,
-/// `$XDG_DATA_HOME/keyring*/*`, etc.).
-///
-/// # Errors
-/// Returns a descriptive error string explaining why the path was rejected.
 pub fn normalize_sync_logical_path(raw: &str, allow_globs: bool) -> Result<String, String> {
     LogicalPath(raw).normalize(allow_globs)
 }

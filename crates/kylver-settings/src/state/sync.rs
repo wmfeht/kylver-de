@@ -24,8 +24,6 @@ pub struct SyncRevertConflict {
 }
 
 impl SettingsState {
-    /// Refreshes external app sync configuration, tone, and discovered target descriptors from
-    /// [`Self::host`].
     pub fn refresh_sync(&mut self) {
         let status = self.host.sync_status();
         self.sync_enabled = status.enabled;
@@ -55,7 +53,6 @@ impl SettingsState {
         }
     }
 
-    /// Selects sync target `id` to inspect its mode, tone override, actions, and schema settings.
     pub fn select_sync_target(&mut self, id: &str) {
         self.collapsed_sync_search = None;
         if self.selected_sync_target.as_deref() != Some(id) {
@@ -90,7 +87,6 @@ impl SettingsState {
         self.refresh_sync();
     }
 
-    /// Updates the master external app sync enabled toggle.
     pub fn set_sync_enabled(&mut self, enabled: bool) {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
@@ -105,7 +101,6 @@ impl SettingsState {
         });
     }
 
-    /// Updates whether theme, wallpaper, input, and setting edits auto-sync external apps.
     pub fn set_sync_auto(&mut self, auto_sync: bool) {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
@@ -147,7 +142,6 @@ impl SettingsState {
         }
     }
 
-    /// Updates the global Strata-style [`ThemeTone`] applied to synced app palettes.
     pub fn set_sync_global_tone(&mut self, tone: ThemeTone) {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
@@ -161,7 +155,6 @@ impl SettingsState {
         });
     }
 
-    /// Updates the activation mode (`auto`, `enabled`, or `disabled`) for sync target `id`.
     pub fn set_sync_target_mode(&mut self, id: &str, mode: SyncTargetMode) {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
@@ -179,7 +172,6 @@ impl SettingsState {
         });
     }
 
-    /// Updates or clears (`SyncToneOverride::Inherit`) the tone override for sync target `id`.
     pub fn set_sync_target_tone(&mut self, id: &str, tone: SyncToneOverride) {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
@@ -190,7 +182,6 @@ impl SettingsState {
         });
     }
 
-    /// Updates a single RuneShell-style setting value for sync target `id`.
     pub fn update_sync_target_setting(&mut self, id: &str, key: &str, value: Value) {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
@@ -201,7 +192,6 @@ impl SettingsState {
         });
     }
 
-    /// Appends a non-empty string item to a `StringList` setting on sync target `id`.
     pub fn add_sync_target_string_list_item(&mut self, id: &str, key: &str, raw_item: &str) {
         let Some(edit) = StringListEdit::append(raw_item) else {
             return;
@@ -209,7 +199,6 @@ impl SettingsState {
         self.edit_plugin_strings(PluginSetting::SyncTarget { id, key }, edit);
     }
 
-    /// Removes the element at `index` from a `StringList` setting on sync target `id`.
     pub fn remove_sync_target_string_list_item(&mut self, id: &str, key: &str, index: usize) {
         self.edit_plugin_strings(
             PluginSetting::SyncTarget { id, key },
@@ -217,7 +206,6 @@ impl SettingsState {
         );
     }
 
-    /// Resets all user setting overrides for sync target `id` back to manifest `[defaults]`.
     pub fn reset_sync_target_settings(&mut self, id: &str) {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
@@ -259,8 +247,6 @@ impl SettingsState {
         self.execute_sync_run(Some(confirm.target_id), confirm.force, confirm.pause_scope);
     }
 
-    /// Executes external app sync immediately for all active targets (`target = None`) or a single
-    /// target (`target = Some(id)`), optionally force-overwriting conflicting files.
     pub fn run_sync_now(&mut self, target: Option<String>, force: bool) {
         let pause_scope = target.as_deref().and_then(|id| {
             self.sync_targets
@@ -293,8 +279,6 @@ impl SettingsState {
         self.refresh_sync();
     }
 
-    /// Evaluates dry-run unified diffs, planned GSettings mutations, and reload hooks without
-    /// modifying disk, opening the diff preview panel.
     pub fn preview_sync_target(&mut self, target: Option<String>) {
         match self.host.sync_preview(target.as_deref()) {
             Ok(report) => {
@@ -330,7 +314,6 @@ impl SettingsState {
             });
     }
 
-    /// Closes the dry-run diff preview panel.
     pub fn close_sync_preview(&mut self) {
         self.sync_preview_modal_open = false;
         self.expanded_sync_diffs.clear();
@@ -405,8 +388,6 @@ impl SettingsState {
         self.refresh_sync();
     }
 
-    /// Opens sync target `id`'s `sync.luau` reducer in the native text editor, safely copying a
-    /// bundled plugin directory into `~/.config/kylver/sync/<id>/` on first edit.
     pub fn customize_sync_reducer(&mut self, id: &str) {
         if !is_safe_sync_target_id(id) {
             self.record_sync_err(format!("Invalid sync target ID `{id}`"));
@@ -450,7 +431,6 @@ impl SettingsState {
         }
     }
 
-    /// Re-discovers sync plugins from disk and refreshes the App Sync page state.
     pub fn reload_sync_plugins(&mut self) {
         match self.host.sync_reload_plugins() {
             Ok(()) => self.record_sync_ok(Some("Reloaded external sync plugins".to_owned())),
@@ -459,15 +439,11 @@ impl SettingsState {
         self.refresh_sync();
     }
 
-    /// Dismisses any visible App Sync status feedback banner.
     pub fn dismiss_sync_feedback(&mut self) {
         self.sync_feedback = None;
     }
 }
 
-/// Validates that a sync target plugin `id` is a single normal path segment safe to join onto
-/// `~/.config/kylver/sync/` (rejecting empty strings, `.`, `..`, path separators, NUL bytes, or
-/// any `..` substring).
 #[must_use]
 pub fn is_safe_sync_target_id(id: &str) -> bool {
     if id.is_empty() || ["/", "\\", "..", "\0"].iter().any(|part| id.contains(part)) {

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Event loop setup, authentication and lock teardown.
-
 use super::*;
 
 impl WaylandLockState {
@@ -336,7 +334,6 @@ impl WaylandLockState {
         }
     }
 
-    /// Explicit unlock path invoked ONLY after PAM authentication succeeds.
     fn destroy_surfaces_and_unlock(&mut self) {
         self.cancel_timers();
         if let Some(lock) = self.session_lock.take()
@@ -347,7 +344,6 @@ impl WaylandLockState {
         self.destroy_surfaces();
     }
 
-    /// Cleanup path invoked after `ext_session_lock_v1::Event::Finished`.
     pub(super) fn destroy_surfaces_after_finished(&mut self) {
         self.cancel_timers();
         if let Some(lock) = self.session_lock.take()

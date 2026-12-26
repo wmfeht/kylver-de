@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! Combine SPA's parsed defaults with explicitly advertised properties.
 use super::*;
 
-/// Parses a `SPA_TYPE_OBJECT_Format` pod (either a `ParamType::Format` from PipeWire
-/// `param_changed` or a serialized `ParamType::EnumFormat` pod) into [`ParsedVideoFormat`].
 pub fn parse_video_format_pod(pod: &Pod) -> Result<ParsedVideoFormat, PwError> {
     let mut info = VideoInfoRaw::new();
     let parsed_by_spa = info.parse(pod).is_ok();

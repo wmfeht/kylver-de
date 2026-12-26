@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Named icons, decoded images and placeholders.
-
 use kylver_kit::icons::{IconName, icon_el};
 use kylver_kit::panel_ui::resolve_panel_radius;
 use kylver_luau::{ImageFit, ViewNode};

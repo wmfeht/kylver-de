@@ -2,9 +2,6 @@
 
 use super::*;
 
-/// Imports a client Linux DMA-BUF into `ctx` via `VK_EXT_external_memory_dma_buf` +
-/// `VK_KHR_external_memory_fd` (and `VK_EXT_image_drm_format_modifier` when supported and
-/// `modifier != DRM_FORMAT_MOD_INVALID`) and wraps it as a `wgpu::Texture`.
 pub(super) fn import_dmabuf_texture(
     ctx: &VulkanHostContext,
     desc: &ClientDmabufDesc<'_>,
@@ -105,8 +102,6 @@ fn validate_layout(
     Ok(is_disjoint)
 }
 
-/// Determines whether multi-plane DMA-BUF descriptors reference distinct underlying kernel
-/// DMA-BUF objects (requiring `VK_IMAGE_CREATE_DISJOINT_BIT` and per-plane memory binds).
 pub(super) fn planes_are_disjoint(planes: &[DmabufPlaneDesc<'_>]) -> Result<bool, GpuError> {
     if planes.len() <= 1 {
         return Ok(false);
@@ -131,8 +126,6 @@ pub(super) fn planes_are_disjoint(planes: &[DmabufPlaneDesc<'_>]) -> Result<bool
     Ok(false)
 }
 
-/// Maps a DMA-BUF plane index (`0..=3`) to its `VK_EXT_image_drm_format_modifier` memory plane
-/// aspect flag.
 fn memory_plane_aspect(plane_idx: usize) -> Result<vk::ImageAspectFlags, GpuError> {
     match plane_idx {
         0 => Ok(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT),
@@ -145,8 +138,6 @@ fn memory_plane_aspect(plane_idx: usize) -> Result<vk::ImageAspectFlags, GpuErro
     }
 }
 
-/// Validates a requested `(modifier, plane_count, is_disjoint)` tuple against driver-reported
-/// `VkDrmFormatModifierPropertiesEXT` entries for a Vulkan format.
 pub(super) fn validate_drm_modifier_props(
     modifier: u64,
     plane_count: usize,
@@ -185,9 +176,6 @@ pub(super) fn validate_drm_modifier_props(
     Ok(())
 }
 
-/// Queries `vkGetPhysicalDeviceFormatProperties2` + `VkDrmFormatModifierPropertiesListEXT` for
-/// `vk_format` and verifies that `modifier`, `plane_count`, and `is_disjoint` are supported by the
-/// active Vulkan physical device before calling `vkCreateImage`.
 #[expect(
     unsafe_code,
     reason = "querying VkDrmFormatModifierPropertiesListEXT requires unsafe vkGetPhysicalDeviceFormatProperties2"
@@ -254,11 +242,6 @@ struct SampledImage<'a> {
 }
 
 impl SampledImage<'_> {
-    /// Creates a sampled-only `VkImage` configured for external DMA-BUF memory import.
-    ///
-    /// On the `VK_IMAGE_TILING_LINEAR` fallback path, also verifies via `vkGetImageSubresourceLayout`
-    /// that the driver's linear `row_pitch` matches `desc.planes[0].stride` and `offset == 0` so
-    /// stride-mismatched linear buffers are rejected cleanly instead of rendering skewed pixels.
     fn create(&self, use_drm_modifier: bool) -> Result<vk::Image, GpuError> {
         let Self {
             desc,
@@ -671,12 +654,6 @@ impl ImageBinding<'_> {
         Ok(())
     }
 
-    /// Duplicates `plane_fd` via `F_DUPFD_CLOEXEC`, queries `vkGetMemoryFdPropertiesKHR`, and imports
-    /// the DMA-BUF FD into a Vulkan `VkDeviceMemory` allocation.
-    ///
-    /// Guarantees strict FD ownership hygiene: on `vkAllocateMemory` error the duplicated `OwnedFd` is
-    /// closed automatically via Drop; on success ownership transfers to Vulkan via `into_raw_fd()` so
-    /// it is never double-closed.
     fn allocate(
         &self,
         plane_fd: BorrowedFd<'_>,
@@ -751,7 +728,6 @@ impl ImageBinding<'_> {
     }
 }
 
-/// RAII cleanup guard destroying a `VkImage` unless disarmed upon ownership transfer to `wgpu-hal`.
 struct VkImageGuard<'a> {
     device: &'a ash::Device,
     image: Option<vk::Image>,
@@ -786,8 +762,6 @@ impl Drop for VkImageGuard<'_> {
     }
 }
 
-/// RAII cleanup guard freeing one or more imported `VkDeviceMemory` allocations unless disarmed
-/// upon ownership transfer to `wgpu-hal`.
 struct VkMemoryListGuard<'a> {
     device: &'a ash::Device,
     memories: Vec<vk::DeviceMemory>,

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Detect browser notifications and lift the leading origin line.
-
 use super::url::extract_host_from_url;
 use super::{Attributes, TagScan, decode_entities_bounded, is_br_tag, validate_url};
 
@@ -30,8 +28,6 @@ const BROWSER_NAMES: &[&str] = &[
     "ungoogled-chromium",
 ];
 
-/// Returns `true` if `app_name` or `desktop_entry` identifies a known web browser whose
-/// notifications include a leading site-origin line.
 #[must_use]
 pub fn is_known_browser(app_name: &str, desktop_entry: Option<&str>) -> bool {
     let matches_browser = |raw: &str| {

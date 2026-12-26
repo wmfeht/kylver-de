@@ -2,16 +2,6 @@
 
 use super::{HashSet, MAX_SCHEMA_DEPTH, SettingFieldKind, SettingFieldSchema};
 
-/// Merges user setting `overrides` over manifest `defaults` and validates/clamps every key
-/// described in `schema`.
-///
-/// - Keys not listed in `schema` are merged directly (`overrides` wins over `defaults`).
-/// - Keys listed in `schema` are type-checked and clamped (`min`/`max`, allowed enum values,
-///   string list element types, and depth-bounded recursive `object_list` item validation up to
-///   [`MAX_SCHEMA_DEPTH`]).
-/// - If a user override has an invalid type or disallowed enum value, resolution falls back
-///   cleanly to the validated default from `defaults` (or a type-appropriate zero/first-option
-///   fallback if `defaults` does not provide a valid value).
 #[must_use]
 pub fn resolve_and_validate_settings(
     defaults: &serde_json::Map<String, serde_json::Value>,

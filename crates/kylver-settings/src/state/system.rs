@@ -13,73 +13,60 @@ use crate::host::{ConfigFileKind, ResetGroup, ResetSelection};
 impl SettingsState {
     // ── System & Diagnostics ─────────────────────────────────────────────────
 
-    /// Toggles stay-awake idle inhibition.
     pub fn set_stay_awake(&mut self, enabled: bool) {
         self.record_host_result(self.host.set_stay_awake(enabled), None);
         self.refresh_from_host();
     }
 
-    /// Updates `[idle] screensaver_secs` (`0..=3600`, `0` disables).
     pub fn set_screensaver_timeout_secs(&mut self, secs: u64) {
         let clamped = secs.min(3600);
         self.update_shell_config(|cfg| cfg.idle.screensaver_secs = clamped);
     }
 
-    /// Updates `[idle] dim_percent` (`5..=80`%).
     pub fn set_dim_percent(&mut self, percent: u32) {
         let clamped = percent.clamp(5, 80);
         self.update_shell_config(|cfg| cfg.idle.dim_percent = clamped);
     }
 
-    /// Updates `[idle] dpms_secs` (`0..=86400`, `0` disables).
     pub fn set_dpms_timeout_secs(&mut self, secs: u64) {
         let clamped = secs.min(86_400);
         self.update_shell_config(|cfg| cfg.idle.dpms_secs = clamped);
     }
 
-    /// Updates `[idle] lock_secs` (`0..=7200`, `0` disables).
     pub fn set_lock_timeout_secs(&mut self, secs: u64) {
         let clamped = secs.min(7200);
         self.update_shell_config(|cfg| cfg.idle.lock_secs = clamped);
     }
 
-    /// Updates `[idle] suspend_secs` (`0..=86400`, `0` disables).
     pub fn set_suspend_timeout_secs(&mut self, secs: u64) {
         let clamped = secs.min(86_400);
         self.update_shell_config(|cfg| cfg.idle.suspend_secs = clamped);
     }
 
-    /// Updates `[idle] suspend_on_battery_only`.
     pub fn set_suspend_on_battery_only(&mut self, enabled: bool) {
         self.update_shell_config(|cfg| cfg.idle.suspend_on_battery_only = enabled);
     }
 
-    /// Updates `[lock] lock_on_sleep`.
     pub fn set_lock_on_sleep(&mut self, enabled: bool) {
         self.update_shell_config(|cfg| cfg.lock.lock_on_sleep = enabled);
     }
 
-    /// Updates `[lock] lock_on_vt_return`.
     pub fn set_lock_on_vt_return(&mut self, enabled: bool) {
         self.update_shell_config(|cfg| cfg.lock.lock_on_vt_return = enabled);
     }
 
-    /// Updates `[lock] allow_media_keys`.
     pub fn set_allow_media_keys_on_lock(&mut self, enabled: bool) {
         self.update_shell_config(|cfg| cfg.lock.allow_media_keys = enabled);
     }
 
-    /// Updates `[lock] lid_close_action`.
     pub fn set_lid_close_action(&mut self, action: LidCloseAction) {
         self.update_shell_config(|cfg| cfg.lock.lid_close_action = action);
     }
 
-    /// Updates `[lock] power_button_action`.
     pub fn set_power_button_action(&mut self, action: PowerButtonAction) {
         self.update_shell_config(|cfg| cfg.lock.power_button_action = action);
     }
 
-    /// Updates `[general] editor` (blank collapses to `None` for automatic detection).
     pub fn set_preferred_editor(&mut self, editor: Option<String>) {
         let cleaned = editor
             .map(|s| s.trim().to_owned())
@@ -92,7 +79,6 @@ impl SettingsState {
         );
     }
 
-    /// Reloads compositor, shell, workflows, input, and theme across the desktop.
     pub fn reload_all(&mut self) {
         let report = self.host.reload_all_report();
         let summary = report.summary_message();
@@ -109,13 +95,11 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Arms the selective `"Reset Defaults"` confirmation dialog on the About page.
     pub fn arm_reset_all(&mut self) {
         self.reset_selection = ResetSelection::default();
         self.confirm_reset_all = true;
     }
 
-    /// Cancels the `"Reset Defaults"` confirmation dialog without resetting anything.
     pub fn cancel_reset_all(&mut self) {
         self.confirm_reset_all = false;
     }
@@ -128,8 +112,6 @@ impl SettingsState {
         self.reset_selection.set(group, selected);
     }
 
-    /// Executes the selected reset only when [`Self::confirm_reset_all`] is armed and at least
-    /// one group is checked.
     pub fn confirm_reset_all_defaults(&mut self) {
         if !self.confirm_reset_all {
             return;
@@ -179,13 +161,10 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Opens `target` in the resolved text editor and displays a status banner on success.
     pub fn open_in_editor(&mut self, target: &EditorTarget) {
         self.record_editor_result(self.host.open_in_editor(target));
     }
 
-    /// Opens a theme `.toml` file in the resolved text editor, performing non-destructive
-    /// copy-on-edit into the user's `themes/` directory whenever `source_path` resides outside it.
     pub fn open_theme_in_editor(&mut self, source_path: &Path) {
         let result = self.host.open_theme_in_editor(source_path);
         let opened = result.is_ok();
@@ -208,8 +187,6 @@ impl SettingsState {
         }
     }
 
-    /// Resets defaults for `scope` (`Some("appearance" | "bar" | "bar_layout" | "launcher" |
-    /// "notifications" | "keybinds")` or `None` for all).
     pub fn reset_defaults(&mut self, scope: Option<&str>) {
         self.bar_widget_drag.cancel();
         self.confirm_reset_bar = false;
@@ -236,7 +213,6 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Refreshes [`Self::autostart_entries`] from [`Self::host`].
     pub fn refresh_autostart(&mut self) {
         self.autostart_entries = self.host.list_autostart();
         if let Some(id) = self.startup.remove_confirm_id.as_deref() {
@@ -273,7 +249,6 @@ impl SettingsState {
             || self.startup.draft_terminal
     }
 
-    /// Expands the inline `"+ Add Startup App"` creation form, preserving any existing draft.
     pub fn open_startup_add_form(&mut self) {
         self.startup.add_open = true;
         if !self.has_startup_draft() {
@@ -287,7 +262,6 @@ impl SettingsState {
         self.startup_app_picker.close();
     }
 
-    /// Closes the inline `"+ Add Startup App"` creation form and clears draft inputs.
     pub fn cancel_startup_add_form(&mut self) {
         self.startup.add_open = false;
         self.startup_app_picker.reset();
@@ -335,15 +309,12 @@ impl SettingsState {
         self.draft_edits.remove("startup-comment");
     }
 
-    /// Enables or disables XDG autostart application `id`.
     pub fn set_autostart_enabled(&mut self, id: &str, enabled: bool) {
         let res = self.host.set_autostart_enabled(id, enabled).map(|_| ());
         self.record_host_result(res, None);
         self.refresh_autostart();
     }
 
-    /// Creates a new user-owned XDG autostart application from `spec`, closing the creation form
-    /// and refreshing [`Self::autostart_entries`] on success. Returns `true` when created.
     pub fn create_autostart(&mut self, spec: &NewAutostartSpec) -> bool {
         match self.host.create_autostart(spec) {
             Ok(entry) => {
@@ -362,7 +333,6 @@ impl SettingsState {
         }
     }
 
-    /// Deletes a user-owned XDG autostart application by `id`.
     pub fn remove_autostart(&mut self, id: &str) {
         let label = self
             .autostart_entries
@@ -379,7 +349,6 @@ impl SettingsState {
         self.refresh_autostart();
     }
 
-    /// Clears persisted `>` launcher command runner history.
     pub fn clear_command_history(&mut self) {
         self.record_host_result(
             self.host.clear_command_history(),

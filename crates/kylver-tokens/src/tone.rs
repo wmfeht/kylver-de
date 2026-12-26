@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Perceptual OKLab color math and Strata-style [`ThemeTone`] palette transforms.
-//!
-//! Provides pure-Rust, zero-`unsafe` sRGB ↔ OKLab conversion with hue-preserving gamut clamping
-//! and [`SemanticTokens::with_tone`], which shifts surface luminance ramps while preserving
-//! monotonic elevation separation and enforcing WCAG 2.1 contrast floors across text, borders,
-//! accents, and ANSI palettes.
-
 use std::fmt;
 use std::str::FromStr;
 
@@ -24,31 +17,19 @@ use contrast::Foreground;
 pub(crate) use contrast::ensure_contrast;
 use surfaces::transform_surfaces;
 
-/// Global tone/contrast modifier applied to resolved [`SemanticTokens`] and derived palettes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeTone {
-    /// Unmodified base theme tokens and derived ramps.
     #[default]
     Default,
-    /// Deeper surface luminance ramp (OLED-friendly / richer darks; slightly toned-down glare on
-    /// light themes) while preserving monotonic elevation steps and WCAG text contrast.
     Darker,
-    /// Lifted, softer surface luminance ramp (reduces harsh contrast on dark themes; airier bright
-    /// surfaces on light themes) while keeping elevation separation and WCAG AA legibility intact.
     Lighter,
-    /// High-contrast separation: pushes surfaces toward deeper/crisper extremes, sharpens borders
-    /// and muted ink to meet elevated WCAG floors (`>= 10.0:1` strong text, `>= 7.0:1` base text,
-    /// `>= 4.5:1` muted/status/accent ink, `>= 3.0:1` structural borders), and increases ANSI
-    /// clarity.
     Contrast,
 }
 
 impl ThemeTone {
-    /// All [`ThemeTone`] variants in canonical display order.
     pub const ALL: [ThemeTone; 4] = [Self::Default, Self::Darker, Self::Lighter, Self::Contrast];
 
-    /// Returns the canonical kebab-case wire/TOML slug for this tone.
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -82,31 +63,24 @@ impl FromStr for ThemeTone {
     }
 }
 
-/// Perceptual OKLab color coordinates (`L` in `[0.0, 1.0]`, chromaticity axes `a` and `b`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Oklab {
-    /// Perceptual lightness in `[0.0, 1.0]` (`0.0` = black, `1.0` = white).
     pub l: f32,
-    /// Green–red chromaticity axis.
     pub a: f32,
-    /// Blue–yellow chromaticity axis.
     pub b: f32,
 }
 
 impl Oklab {
-    /// Returns the perceptual chroma magnitude `sqrt(a^2 + b^2)`.
     #[must_use]
     pub fn chroma(self) -> f32 {
         self.a.hypot(self.b)
     }
 
-    /// Returns the hue angle in radians (`atan2(b, a)`).
     #[must_use]
     pub fn hue_radians(self) -> f32 {
         self.b.atan2(self.a)
     }
 
-    /// Constructs an [`Oklab`] color from lightness `l`, chroma `c`, and hue angle in radians.
     #[must_use]
     pub fn from_lch(l: f32, c: f32, hue_rad: f32) -> Self {
         let l = l.unit_or_zero();
@@ -120,7 +94,6 @@ impl Oklab {
     }
 }
 
-/// Converts an sRGB [`Rgba`] color into perceptual [`Oklab`] coordinates (ignoring alpha).
 #[must_use]
 pub fn srgb_to_oklab(color: Rgba) -> Oklab {
     let r = srgb_to_linear_f64(color.r);
@@ -146,11 +119,6 @@ pub fn srgb_to_oklab(color: Rgba) -> Oklab {
     }
 }
 
-/// Converts perceptual [`Oklab`] coordinates and an alpha value back into a gamut-clamped sRGB
-/// [`Rgba`] color.
-///
-/// Out-of-gamut colors are mapped back into the sRGB cube by reducing chroma along constant
-/// lightness `L` and hue angle so hues do not skew when pushing colors lighter or darker.
 #[must_use]
 pub fn oklab_to_srgb(lab: Oklab, alpha: f32) -> Rgba {
     let a_clamped = alpha.unit_or_opaque();
@@ -282,8 +250,6 @@ fn linear_to_srgb_f32(channel: f64) -> f32 {
 }
 
 impl Rgba {
-    /// Shifts this color's perceptual OKLab lightness by `delta_l` while preserving hue, alpha,
-    /// and sRGB gamut bounds.
     #[must_use]
     pub fn shift_oklab_lightness(self, delta_l: f32) -> Self {
         let base = self.sanitized();
@@ -295,8 +261,6 @@ impl Rgba {
         oklab_to_srgb(lab, base.a)
     }
 
-    /// Scales this color's perceptual OKLab chroma by `factor` (clamped non-negative) while
-    /// preserving lightness, hue, alpha, and sRGB gamut bounds.
     #[must_use]
     pub fn scale_oklab_chroma(self, factor: f32) -> Self {
         let base = self.sanitized();
@@ -317,20 +281,6 @@ impl Rgba {
 }
 
 impl SemanticTokens {
-    /// Returns a copy of these tokens transformed according to `tone`.
-    ///
-    /// - [`ThemeTone::Default`] returns an unmodified clone.
-    /// - [`ThemeTone::Darker`] deepens the surface ramp while preserving monotonic elevation
-    ///   ordering and WCAG contrast floors.
-    /// - [`ThemeTone::Lighter`] gently lifts the surface ramp while preserving monotonic elevation
-    ///   ordering and WCAG contrast floors.
-    /// - [`ThemeTone::Contrast`] widens surface, text, border, and accent separation to meet
-    ///   boosted WCAG contrast floors (`text.strong >= 10.0`, `text.base >= 7.0`,
-    ///   `text.muted >= 4.5`, `border.subtle`/`border.base >= 3.0`, accents/status `>= 4.5`).
-    ///
-    /// For non-default tones, [`Self::ansi`] is materialized and transformed via
-    /// [`AnsiPalette::with_tone`] against the tone-adjusted `surface.base` (deriving first from
-    /// the tone-adjusted tokens when [`Self::ansi`] was `None`).
     #[must_use]
     pub fn with_tone(&self, tone: ThemeTone) -> Self {
         if tone == ThemeTone::Default {

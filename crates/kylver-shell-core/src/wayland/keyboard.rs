@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! XKB keymaps, modifier state, and keyboard dispatch.
-
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
@@ -12,12 +10,9 @@ use xkbcommon::xkb;
 
 use super::{WaylandEvent, WaylandShellState};
 
-/// Active key-repeat scheduling parameters received from `wl_keyboard.repeat_info`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyRepeatInfo {
-    /// Repeat rate in characters per second (`0` disables key repeat).
     pub rate_hz: i32,
-    /// Initial delay before repeating begins, in milliseconds.
     pub delay_ms: i32,
 }
 
@@ -30,7 +25,6 @@ impl Default for KeyRepeatInfo {
     }
 }
 
-/// Maximum XKB keymap payload size read safely from a compositor-provided keymap FD (16 MiB).
 const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct XkbState {
@@ -134,7 +128,6 @@ impl XkbState {
 }
 
 impl WaylandShellState {
-    /// Returns the compositor's latest [`KeyRepeatInfo`].
     #[must_use]
     pub const fn repeat_info(&self) -> KeyRepeatInfo {
         self.repeat_info
@@ -166,7 +159,6 @@ impl WaylandShellState {
     }
 }
 
-/// Translates an XKB `(keysym, utf8, mods)` triple into a Rune [`KeyEvent`].
 #[must_use]
 pub fn translate_xkb_key(keysym: u32, utf8: &str, mods: Mods) -> Option<KeyEvent> {
     let key = special_key(keysym)

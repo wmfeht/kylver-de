@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Deterministic offline service fixtures for the headless Kylver shell harness.
-//!
-//! Populates [`ServiceHub`] in memory without touching D-Bus, Wayland, or user XDG directories
-//! so PNG snapshots, `--tree` dumps, and integration tests are bit-reproducible across machines.
-
 use std::io::Cursor;
 use std::str::FromStr;
 
@@ -34,22 +29,16 @@ use network::build_network_snapshot;
 use notifications::apply_notifications_fixture;
 use power::build_power_snapshot;
 
-/// Named offline fixture profile populating [`ServiceHub`] with deterministic state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FixtureProfile {
-    /// Realistic daily-driver desktop state (multi-workspace, audio, Wi-Fi, battery, tray, notifications).
     #[default]
     Rich,
-    /// Minimal empty/idle workstation state (no battery, no notifications, disconnected Wi-Fi).
     Minimal,
-    /// Stress-test state (long titles, 9 workspaces, critical battery, muted audio, DND, 12 notifications, 6 tray items).
     Stress,
-    /// Active screen-recording state with live microphone meter and recording HUD metadata.
     Recording,
 }
 
 impl FixtureProfile {
-    /// Canonical lowercase CLI name for this profile.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -60,7 +49,6 @@ impl FixtureProfile {
         }
     }
 
-    /// All supported fixture profiles.
     pub const ALL: [Self; 4] = [Self::Rich, Self::Minimal, Self::Stress, Self::Recording];
 }
 
@@ -80,7 +68,6 @@ impl FromStr for FixtureProfile {
     }
 }
 
-/// Deterministic wall-clock snapshot (`Thu Dec 10 2026 10:42:00 UTC`) used by offline fixtures.
 #[must_use]
 pub fn deterministic_clock() -> ClockSnapshot {
     let tz = FixedOffset::east_opt(0).unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC"));
@@ -91,7 +78,6 @@ pub fn deterministic_clock() -> ClockSnapshot {
     ClockSnapshot::from_datetime(&dt)
 }
 
-/// Populates `hub` with deterministic state for `profile` at logical `viewport_size` and `scale`.
 pub fn apply_fixture(
     hub: &ServiceHub,
     profile: FixtureProfile,

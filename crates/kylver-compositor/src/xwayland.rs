@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! XWayland (`X11`) window manager, override-redirect popup support, and bidirectional
-//! Wayland ↔ X11 clipboard bridge for Steam, Proton/DXVK games, and legacy X11 apps.
-//! The public API and Smithay XWM callbacks adapt protocol arguments to the
-//! geometry, window lifecycle, input and selection policies below.
-
 use std::os::fd::OwnedFd;
 
 use kylver_core::OutputId;
@@ -54,8 +49,6 @@ pub use windows::{ManagedWindow, should_hide_x11_window, x11_hidden_transition};
 const LOG_TARGET: &str = module_path!();
 
 impl XWaylandOutputSpace {
-    /// Converts an X11 physical pixel `(width, height)` size on `preferred_output` into rounded
-    /// logical dimensions (preserving `0` for unconstrained hints when `preserve_zero` is `true`).
     #[must_use]
     pub fn x11_size_to_logical(
         &self,
@@ -240,7 +233,6 @@ mod tests {
     mod supervisor;
     mod visibility;
 
-    /// Client-side protocol bindings for both native and simulated XWayland clients.
     #[derive(Default)]
     struct TestApp {
         compositor: Option<WlCompositor>,

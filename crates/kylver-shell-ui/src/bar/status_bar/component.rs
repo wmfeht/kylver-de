@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shell component adapter and conversion to the stateful Rune driver.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -28,11 +26,6 @@ use super::{
 };
 use crate::bar::chrome::{BarBackgroundMode, BarMetrics, bar_glass_spec};
 
-/// Configurable Kylver 5-zone status bar implementing [`ShellComponent`].
-///
-/// Can be mounted directly via [`kylver_shell_core::ComponentPanelDriver`] or converted into a
-/// font-registered, dynamic-glass [`RunePanelComponent<StatusBarState>`] via
-/// [`StatusBar::into_rune_component`] / [`StatusBar::into_driver`].
 pub struct StatusBar {
     panel_id: String,
     edge: BarEdge,
@@ -74,8 +67,6 @@ impl Default for StatusBar {
 }
 
 impl StatusBar {
-    /// Creates a new top-edge [`StatusBar`] with `panel_id = STATUS_BAR_ID`, `1..=5` workspace
-    /// slots, and default `base_size = 12.0` (`30px`) metrics.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -99,20 +90,17 @@ impl StatusBar {
         }
     }
 
-    /// Creates a per-output [`StatusBar`] with `panel_id = format!("bar:{}", output.connector_name)`.
     #[must_use]
     pub fn for_output(output: &OutputInfo) -> Self {
         Self::new().with_panel_id(bar_panel_id(&output.connector_name))
     }
 
-    /// Sets the stable panel identifier.
     #[must_use]
     pub fn with_panel_id(mut self, panel_id: impl Into<String>) -> Self {
         self.panel_id = panel_id.into();
         self
     }
 
-    /// Configures an explicit screen edge (`Top`, `Bottom`, `Left`, `Right`).
     #[must_use]
     pub const fn with_edge(mut self, edge: BarEdge) -> Self {
         self.edge = edge;
@@ -120,7 +108,6 @@ impl StatusBar {
         self
     }
 
-    /// Configures an explicit [`BarBackgroundMode`] (`Opaque`, `Glassy`, `Transparent`).
     #[must_use]
     pub const fn with_background(mut self, background: BarBackgroundMode) -> Self {
         self.background = background;
@@ -128,7 +115,6 @@ impl StatusBar {
         self
     }
 
-    /// Configures scaled [`BarMetrics`].
     #[must_use]
     pub const fn with_metrics(mut self, metrics: BarMetrics) -> Self {
         self.metrics = metrics;
@@ -136,16 +122,12 @@ impl StatusBar {
         self
     }
 
-    /// Configures hardware display cutout / notch avoidance from `notch`.
     #[must_use]
     pub fn with_notch(mut self, notch: Option<NotchSpec>) -> Self {
         self.notch = notch;
         self
     }
 
-    /// Sets an explicit minimum workspace slot count override (`>= 1`).
-    ///
-    /// When unset (the default), [`StatusBar`] tracks `snapshot.config.workspace_count` live.
     #[must_use]
     pub const fn with_min_workspaces(mut self, min_workspaces: u32) -> Self {
         self.min_workspaces = if min_workspaces == 0 {
@@ -157,52 +139,41 @@ impl StatusBar {
         self
     }
 
-    /// Attaches a Slice 2 right-zone system indicator hook.
     #[must_use]
     pub fn with_right_indicators(mut self, hook: RightIndicatorsHook) -> Self {
         self.right_indicators = Some(hook);
         self
     }
 
-    /// Attaches a 5-zone bar widget hook rendering Luau extensions across all 5 bar zones.
     #[must_use]
     pub fn with_zone_indicators(mut self, hook: ZoneIndicatorsHook) -> Self {
         self.zone_indicators = Some(hook);
         self
     }
 
-    /// Attaches a shared [`BarAnchorRegistry`] so built-in status bar controls record their
-    /// translated output-local anchor rectangles for anchored popouts and floating tooltips.
     #[must_use]
     pub fn with_bar_anchors(mut self, anchors: Arc<BarAnchorRegistry>) -> Self {
         self.bar_anchors = Some(anchors);
         self
     }
 
-    /// Set when embedding the component in a full-output Rune tree, where
-    /// control bounds already include the bar's origin.
     #[must_use]
     pub const fn with_output_local_layout(mut self, output_local: bool) -> Self {
         self.output_local_layout = output_local;
         self
     }
 
-    /// Configures explicit [`ShellFonts`] applied via [`apply_shell_fonts_to_runtime`] instead of
-    /// querying host system fonts (useful for deterministic headless tests).
     #[must_use]
     pub fn with_shell_fonts(mut self, fonts: ShellFonts) -> Self {
         self.explicit_fonts = Some(fonts);
         self
     }
 
-    /// Returns this bar's configured panel identifier.
     #[must_use]
     pub fn panel_id(&self) -> &str {
         &self.panel_id
     }
 
-    /// Builds a [`SurfaceSpec`] incorporating the configured edge, metrics, notch floor, and
-    /// [`PanelGlassSpec`].
     #[must_use]
     pub fn build_spec(&self, look: &KylverLook) -> SurfaceSpec {
         let layout = BarLayout::new(self.edge, self.metrics, self.notch.as_ref(), (10.0, 6.0));
@@ -259,12 +230,6 @@ impl StatusBar {
         )
     }
 
-    /// Converts this [`StatusBar`] into a concrete CPU-only [`RunePanelComponent<StatusBarState>`]
-    /// with shell fonts registered on its [`rune::Runtime`] and dynamic [`PanelGlassSpec`]
-    /// emission.
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError`] if creating the backing `memfd` ring fails.
     pub fn into_rune_component(
         self,
         initial_ctx: SurfaceContext,
@@ -309,11 +274,6 @@ impl StatusBar {
         Ok(component)
     }
 
-    /// Converts this [`StatusBar`] into a boxed [`PanelDriver`] ready for
-    /// [`kylver_shell_core::ShellHost`].
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError`] if creating the backing `memfd` ring fails.
     pub fn into_driver(
         self,
         initial_ctx: SurfaceContext,

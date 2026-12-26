@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Detached application and file launcher helpers inheriting `WAYLAND_DISPLAY` / `DISPLAY`
-//! cleanly in 100% safe Rust.
-
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -13,9 +10,6 @@ use crate::launcher::model::DesktopApp;
 
 static SPAWNED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 
-/// Non-blockingly reaps any previously spawned detached child processes that have already exited,
-/// returning the number of reaped children so long-lived `kylver-shell` processes do not
-/// accumulate `<defunct>` zombies.
 pub fn reap_exited_children() -> usize {
     let mut guard = SPAWNED_CHILDREN
         .lock()
@@ -33,12 +27,6 @@ fn track_spawned_child(child: Child) {
     guard.push(child);
 }
 
-/// Spawns `cmd` detached from the shell process (redirecting stdio to `/dev/null` and stripping
-/// the compositor's private `WAYLAND_SOCKET` FD) and tracks the child in [`SPAWNED_CHILDREN`] so
-/// exited processes are reaped non-blockingly.
-///
-/// # Errors
-/// Returns [`ServiceError::Spawn`] if spawning the command fails.
 pub(crate) fn spawn_detached_tracked(
     mut cmd: Command,
     display_command: impl Into<String>,
@@ -58,19 +46,11 @@ pub(crate) fn spawn_detached_tracked(
 
 pub use kylver_core::parse_exec_argv;
 
-/// Detects the user's preferred terminal emulator (`$KYLVER_DEV_TERMINAL`, `$TERMINAL`, or first
-/// executable fallback terminal in `$PATH`).
 #[must_use]
 pub fn detect_terminal_command() -> Option<(String, Vec<String>)> {
     kylver_core::detect_terminal().map(kylver_core::ResolvedTerminal::into_exec_command)
 }
 
-/// Builds a detached [`Command`] for launching a desktop `exec` string, inheriting
-/// `WAYLAND_DISPLAY` and `DISPLAY` cleanly and setting `XDG_ACTIVATION_TOKEN` when supplied.
-///
-/// # Errors
-/// Returns [`ServiceError::Launcher`] if `exec` is empty or if `terminal == true` and no terminal
-/// emulator is available.
 pub fn build_exec_command(
     exec: &str,
     terminal: bool,
@@ -127,11 +107,6 @@ pub fn build_exec_command(
     Ok(cmd)
 }
 
-/// Builds a detached [`Command`] for launching a [`DesktopApp`].
-///
-/// # Errors
-/// Returns [`ServiceError::Launcher`] if the app's `Exec` command is empty or no terminal is
-/// available for a `Terminal=true` app.
 pub fn build_desktop_app_command(
     app: &DesktopApp,
     activation_token: Option<&str>,
@@ -140,10 +115,6 @@ pub fn build_desktop_app_command(
     build_exec_command(&app.exec, app.terminal, activation_token, terminal_override)
 }
 
-/// Builds a detached [`Command`] for opening a local file via `xdg-open`.
-///
-/// # Errors
-/// Returns [`ServiceError::Launcher`] if `path` is empty.
 pub fn build_open_file_command(
     path: &Path,
     activation_token: Option<&str>,
@@ -165,12 +136,6 @@ pub fn build_open_file_command(
     Ok(cmd)
 }
 
-/// Spawns a desktop `Exec` command detached from the shell process, inheriting `WAYLAND_DISPLAY`
-/// and `DISPLAY` cleanly.
-///
-/// # Errors
-/// Returns [`ServiceError`] if `exec` is empty, no terminal is found for `terminal == true`, or
-/// spawning fails.
 pub fn spawn_exec(
     exec: &str,
     terminal: bool,
@@ -185,11 +150,6 @@ pub fn spawn_exec(
     Ok(())
 }
 
-/// Spawns a [`DesktopApp`] detached from the shell process, inheriting `WAYLAND_DISPLAY` and
-/// `DISPLAY` cleanly.
-///
-/// # Errors
-/// Returns [`ServiceError`] if the command is invalid or cannot be spawned.
 pub fn spawn_desktop_app(
     app: &DesktopApp,
     activation_token: Option<&str>,
@@ -197,20 +157,10 @@ pub fn spawn_desktop_app(
     spawn_exec(&app.exec, app.terminal, activation_token)
 }
 
-/// Opens a recently used local file or directory using `xdg-open`, inheriting `WAYLAND_DISPLAY`
-/// and `DISPLAY` cleanly.
-///
-/// # Errors
-/// Returns [`ServiceError`] if `path` does not exist or `xdg-open` cannot be spawned.
 pub fn open_recent_file(path: &Path, activation_token: Option<&str>) -> Result<(), ServiceError> {
     open_recent_file_with_env(path, activation_token, None, None)
 }
 
-/// Opens a recently used local file or directory using `xdg-open` with explicit compositor display
-/// environment overrides (`WAYLAND_DISPLAY` and `DISPLAY`).
-///
-/// # Errors
-/// Returns [`ServiceError`] if `path` does not exist or `xdg-open` cannot be spawned.
 pub fn open_recent_file_with_env(
     path: &Path,
     activation_token: Option<&str>,
@@ -263,17 +213,6 @@ fn build_command_line_with_env_inner(
     Ok(cmd)
 }
 
-/// Builds a detached [`Command`] for an arbitrary command-runner command line with clean
-/// compositor display environment hygiene (`WAYLAND_SOCKET` removed; non-empty `WAYLAND_DISPLAY`,
-/// `DISPLAY`, and `XDG_ACTIVATION_TOKEN` injected).
-///
-/// The command line is tokenized directly via [`parse_exec_argv`] without an implicit shell
-/// wrapper (`bash -c` / `sh -c`). When `terminal == true`, the parsed argv is wrapped inside
-/// [`detect_terminal_command`].
-///
-/// # Errors
-/// Returns [`ServiceError::Launcher`] if `command` tokenizes to an empty argv or blank program
-/// name, or if `terminal == true` and no terminal emulator is available.
 pub fn build_command_line_with_env(
     command: &str,
     terminal: bool,
@@ -289,14 +228,6 @@ pub fn build_command_line_with_env(
     build_command_line_with_env_inner(command, terminal, env, None)
 }
 
-/// Spawns an arbitrary command-runner command line detached from the shell process with clean
-/// compositor display environment hygiene (`WAYLAND_SOCKET` removed; non-empty `WAYLAND_DISPLAY`,
-/// `DISPLAY`, and `XDG_ACTIVATION_TOKEN` injected), process group isolation, and non-blocking
-/// child reaping.
-///
-/// # Errors
-/// Returns [`ServiceError::Launcher`] if `command` is empty or no terminal emulator is available
-/// when `terminal == true`, or [`ServiceError::Spawn`] if spawning fails.
 pub fn spawn_command_line_with_env(
     command: &str,
     terminal: bool,

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded image cache, freshness checks and source path normalization.
-
 use rune::Pixels;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -10,30 +8,21 @@ use std::time::SystemTime;
 
 use super::decode::decode_image_file;
 
-/// Default maximum decoded images cached in a [`ScaledImagePool`].
 pub const DEFAULT_IMAGE_POOL_CAPACITY: usize = 48;
 
-/// Default maximum total RGBA8 pixel bytes cached in a [`ScaledImagePool`] (`16 MiB`).
 pub const DEFAULT_IMAGE_POOL_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-/// Upper bound on requested/output decode width/height in pixels.
 pub(super) const MAX_DECODE_DIMENSION: u32 = 1024;
 
-/// Decoded RGBA8 pixel buffer cached in [`ScaledImagePool`].
 #[derive(Clone, Debug)]
 pub struct CachedPixels {
-    /// Pixel buffer width.
     pub width: u32,
-    /// Pixel buffer height.
     pub height: u32,
-    /// Raw RGBA8 bytes (`width * height * 4`).
     pub rgba: Arc<[u8]>,
-    /// Stable Rune [`Pixels`] handle sharing `rgba` with zero per-frame copy or atlas churn.
     pixels: Pixels,
 }
 
 impl CachedPixels {
-    /// Constructs a [`CachedPixels`] backed by a shared zero-copy Rune [`Pixels`] handle.
     #[must_use]
     pub fn new(width: u32, height: u32, rgba: Arc<[u8]>) -> Self {
         let pixels = Pixels::from_shared(width, height, Arc::clone(&rgba));
@@ -45,22 +34,15 @@ impl CachedPixels {
         }
     }
 
-    /// Returns a cheap clone of the cached Rune [`Pixels`] handle populated with this RGBA8 image.
-    ///
-    /// Keeping a stable [`Pixels`] identity across frames lets Rune's `ImageAtlas` keep the
-    /// uploaded slot resident without copying or re-uploading pixels on every animation frame.
     #[must_use]
     pub fn to_rune_pixels(&self) -> Pixels {
         self.pixels.clone()
     }
 }
 
-/// Cache lookup state returned by [`ScaledImagePool::get_or_load`].
 #[derive(Clone, Debug)]
 pub enum ScaledImageStatus {
-    /// Decoded RGBA8 buffer ready for rendering.
     Ready(CachedPixels),
-    /// Image path could not be read or decoded.
     Failed,
 }
 
@@ -105,9 +87,6 @@ fn entry_bytes(entry: &PoolEntry) -> usize {
     }
 }
 
-/// Bounded LRU image cache decoding local raster (PNG, JPEG, WebP, BMP, GIF, ICO) and vector
-/// (SVG, SVGZ) assets on demand, scaling them to the requested logical decode dimensions and
-/// automatically invalidating entries when the underlying file changes on disk.
 pub struct ScaledImagePool {
     inner: Mutex<ImagePoolInner>,
 }
@@ -127,15 +106,11 @@ impl Default for ScaledImagePool {
 }
 
 impl ScaledImagePool {
-    /// Creates a bounded [`ScaledImagePool`] holding at most `capacity` entries (`>= 1`) and
-    /// [`DEFAULT_IMAGE_POOL_MAX_BYTES`] total decoded RGBA8 bytes.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self::with_limits(capacity, DEFAULT_IMAGE_POOL_MAX_BYTES)
     }
 
-    /// Creates a bounded [`ScaledImagePool`] enforcing both an entry-count cap (`capacity >= 1`)
-    /// and a total decoded RGBA8 byte budget (`max_bytes >= 1`).
     #[must_use]
     pub fn with_limits(capacity: usize, max_bytes: usize) -> Self {
         Self {
@@ -149,7 +124,6 @@ impl ScaledImagePool {
         }
     }
 
-    /// Returns the total decoded RGBA8 pixel bytes currently cached.
     #[must_use]
     pub fn total_bytes(&self) -> usize {
         self.inner
@@ -158,7 +132,6 @@ impl ScaledImagePool {
             .total_bytes
     }
 
-    /// Returns the number of currently cached entries.
     #[must_use]
     pub fn len(&self) -> usize {
         self.inner
@@ -168,13 +141,11 @@ impl ScaledImagePool {
             .len()
     }
 
-    /// Returns `true` when the pool has no cached entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Evicts all decoded image buffers (e.g. when a panel or modal closes).
     pub fn clear(&self) {
         let mut inner = self
             .inner
@@ -212,12 +183,6 @@ impl ScaledImagePool {
         );
     }
 
-    /// Looks up or synchronously decodes and caches a local raster or SVG/SVGZ image path.
-    ///
-    /// Disk-backed entries are validated against the live filesystem stamp (`len`, `mtime`, and on
-    /// Unix `ino`/`ctime`) so in-place icon updates (e.g. dynamic system tray badges) invalidate
-    /// stale pixels while unchanged files retain their exact [`Pixels`] handle with zero atlas
-    /// re-upload.
     #[must_use]
     pub fn get_or_load(
         &self,
@@ -425,13 +390,11 @@ fn normalize_image_source_path(source: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Creates a shared bounded [`ScaledImagePool`] with `capacity`.
 #[must_use]
 pub fn create_image_cache(capacity: usize) -> Arc<ScaledImagePool> {
     Arc::new(ScaledImagePool::new(capacity))
 }
 
-/// Creates a shared [`ScaledImagePool`] with [`DEFAULT_IMAGE_POOL_CAPACITY`].
 #[must_use]
 pub fn default_image_cache() -> Arc<ScaledImagePool> {
     create_image_cache(DEFAULT_IMAGE_POOL_CAPACITY)

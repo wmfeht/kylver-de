@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Suppressed-key tracking, keyboard modifier reset, gesture/touch/tablet cancellation, and
-//! session-pause / session-lock transient input cleanup on [`KylverState`].
-
 use std::collections::{HashMap, HashSet};
 
 use kylver_core::{Action, GesturePhase};
@@ -40,43 +37,32 @@ fn collect_unframed_touch_clients(
 }
 
 impl KylverState {
-    /// Consumes a pending virtual terminal switch target (`1..=12`) triggered via `Ctrl+Alt+F1..F12`.
     #[must_use]
     pub fn take_pending_vt_switch(&mut self) -> Option<i32> {
         self.pending_vt_switch.take()
     }
 
-    /// Returns `true` if `keycode`'s press was intercepted by the compositor and its release
-    /// should likewise be suppressed from client delivery.
     #[must_use]
     pub(crate) fn is_key_suppressed(&self, keycode: Keycode) -> bool {
         self.suppressed_keys.contains(&keycode)
     }
 
-    /// Marks `keycode` as suppressed so its matching release is intercepted instead of leaked.
     pub(crate) fn suppress_key(&mut self, keycode: Keycode) {
         self.suppressed_keys.insert(keycode);
     }
 
-    /// Removes `keycode` from the suppressed-key set, returning `true` if it was present.
     pub(crate) fn take_suppressed_key(&mut self, keycode: Keycode) -> bool {
         self.suppressed_keys.remove(&keycode)
     }
 
-    /// Clears all tracked suppressed keycodes (e.g. across VT switch / session pause or nested
-    /// host focus loss where physical releases are no longer expected).
     pub fn clear_suppressed_keys(&mut self) {
         self.suppressed_keys.clear();
     }
 
-    /// Clears all tracked suppressed pointer button codes (e.g. on VT pause or nested focus loss).
     pub fn clear_suppressed_pointer_buttons(&mut self) {
         self.suppressed_pointer_buttons.clear();
     }
 
-    /// Releases all currently tracked pressed keys through [`Self::xkb_runtime`] and clears
-    /// depressed/latched modifier state while preserving locked CapsLock/NumLock and the active
-    /// XKB layout group.
     pub fn reset_keyboard_modifiers(&mut self) {
         self.active_key_repeat = None;
         let serial = SERIAL_COUNTER.next_serial();
@@ -101,9 +87,6 @@ impl KylverState {
         });
     }
 
-    /// Cancels all active multi-finger gestures (both compositor-owned and client-owned
-    /// `zwp_pointer_gestures_v1` swipe/pinch/hold streams), sending `cancelled = true` to clients
-    /// so no gesture can stick across VT pause or session lock.
     pub(super) fn cancel_active_gestures(&mut self, serial: Serial, time_ms: u32) {
         let owner = self.active_gesture_owner.take();
         let swipe = self.active_swipe.take();
@@ -177,8 +160,6 @@ impl KylverState {
         }
     }
 
-    /// Cancels all active `wl_touch` contact points, clears tracked slot state, and unsets any
-    /// active Smithay touch grab (including `frame_pending` slots after a pre-lock `TouchUp`).
     pub(super) fn cancel_active_touches(&mut self) {
         let active_slots = std::mem::take(&mut self.active_touch_points);
         let unframed_slots = std::mem::take(&mut self.touch_unframed_slots);
@@ -199,8 +180,6 @@ impl KylverState {
         self.cancel_framed_touch_slots(active_slots, &unframed_slots, &mut already_cancelled);
     }
 
-    /// Prunes tracked `wl_touch` slots and unsets any active touch grab targeting `surface_id`
-    /// when that surface is destroyed, unmapped, or disconnected.
     pub(crate) fn prune_touch_points_for_surface(&mut self, surface_id: &ObjectId) {
         let stale_slots: Vec<TouchSlot> = self
             .active_touch_points
@@ -243,8 +222,6 @@ impl KylverState {
         }
     }
 
-    /// Emits `proximity_out` for all tablet tools currently in proximity and clears any synthetic
-    /// fallback stylus tip or side button presses.
     pub(super) fn cancel_active_tablet_tools(&mut self, time_ms: u32, send_fallback_release: bool) {
         let tablet_seat = self.seat.tablet_seat();
         self.tablet_tool_nonzero_pressure.clear();
@@ -299,13 +276,6 @@ impl KylverState {
         }
     }
 
-    /// Resets all transient input state prior to `SessionEvent::PauseSession` / VT switch:
-    /// - Releases all held hardware keys and clears depressed/latched XKB modifiers while
-    ///   preserving locked CapsLock/NumLock and the active XKB layout group.
-    /// - Cancels active `wl_touch` sessions via `touch.cancel(...)`.
-    /// - Ends any active client or compositor swipe/pinch/hold gesture with `cancelled = true`.
-    /// - Emits `proximity_out` for any in-proximity tablet tools.
-    /// - Cancels active drag-and-drop and unsets active pointer/keyboard/touch grabs.
     pub fn reset_input_state_for_session_pause(&mut self) {
         self.active_key_repeat = None;
         let serial = SERIAL_COUNTER.next_serial();

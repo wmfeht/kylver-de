@@ -1,27 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end multi-monitor, fractional scaling, output management, gamma control, Night Light
-//! arbitration, and Stage B `llvmpipe` pixel verification integration suite (WP-03-8).
-//!
-//! Core multi-monitor & color verification scenarios:
-//! 1. **Multi-Output Lifecycle & Hotplug:** `DP-1` (`2560x1440 @ 1.25x`) + hotplugged `HDMI-A-1`
-//!    (`1920x1080 @ 1.0x` at `x=2048`), independent active workspaces, per-output shell panels,
-//!    unplug window migration, `kylver_shell_panel_v1::closed`, and `wl_output` global withdrawal.
-//! 2. **Cross-Output Pointer, Drag & Fractional Scale:** Dragging a real Wayland floating window
-//!    across the shared `x=2048` boundary from `DP-1` onto `HDMI-A-1`, asserting `wl_surface::leave`,
-//!    `wl_surface::enter`, and `wp_fractional_scale_v1::preferred_scale` (`150 -> 120`).
-//! 3. **`zwlr_output_management_v1` Transaction & Persistence:** Real Wayland client driving
-//!    `test` + `apply` to rotate `HDMI-A-1` to `90°` and set scale `1.5x`, verifying `monitors.toml`
-//!    persistence and live `ControlRequest::Monitor { List }` IPC response parity.
-//! 4. **`zwlr_gamma_control_v1` & Night Light Arbitration:** Enabling `3400K` Night Light, binding
-//!    `zwlr_gamma_control_v1` on `DP-1` with a valid `memfd` LUT, asserting `DP-1` yields while
-//!    `HDMI-A-1` remains warm, and verifying automatic Night Light resumption upon control destroy.
-//! 5. **Stage B `llvmpipe` Pixel Verification:** Rendering a `90°`-rotated `1.5x`-scaled
-//!    multi-window scene with frosted-glass panel blur and `3400K` shader CTM fallback offscreen,
-//!    verifying exact rotated physical coordinates, blur blending, and warm RGB channel attenuation.
-//!
-//! Regression cases cover mirrored and retired globals, scroll overflow, and XWayland geometry.
-
 mod common;
 
 use std::{

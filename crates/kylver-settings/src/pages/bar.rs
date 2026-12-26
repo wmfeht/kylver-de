@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Page 2: Bar — edge position, background style, height scale, floating margins, bar border,
-//! behavior toggles, and interactive 5-zone widget layout builder.
-
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::{BarLayoutConfig, BarZone};
 use rune::{El, Tx, row, text};
@@ -18,47 +15,30 @@ use crate::state::SettingsState;
 mod options;
 mod zones;
 
-/// Minimum pointer travel in logical pixels before a bar widget press activates dragging.
 pub const BAR_DRAG_ACTIVATE_THRESHOLD_PX: f32 = 4.0;
 const ZONE_HIT_PAD_Y: f32 = 4.0;
 
-/// Insertion target resolved under the pointer during a bar widget drag gesture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BarDropTarget {
-    /// Destination bar zone receiving the dropped widget.
     pub zone: BarZone,
-    /// Pre-move insertion slot index (`0..=zone.len()`) in the destination zone.
     pub slot: usize,
 }
 
-/// Active pointer drag session for rearranging a bar widget across the 5-zone builder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveBarWidgetDrag {
-    /// Extension ID of the widget being dragged.
     pub widget_id: String,
-    /// Human-readable label rendered inside the floating drag preview card.
     pub widget_label: String,
-    /// Zone where the drag originated.
     pub source_zone: BarZone,
-    /// Original index of the widget inside [`Self::source_zone`].
     pub source_index: usize,
-    /// Pointer coordinates in window points where the press began.
     pub start_window: [f32; 2],
-    /// Latest pointer coordinates in window points.
     pub pointer_window: [f32; 2],
-    /// Pointer grab offset from the dragged item's top-left corner.
     pub grab_offset: [f32; 2],
-    /// Width of the floating preview card in logical pixels.
     pub ghost_width: f32,
-    /// Becomes `true` once pointer travel crosses [`BAR_DRAG_ACTIVATE_THRESHOLD_PX`].
     pub dragging: bool,
-    /// Currently hovered valid drop destination, or `None` when outside all valid zone drop areas.
     pub drop_target: Option<BarDropTarget>,
 }
 
 impl ActiveBarWidgetDrag {
-    /// Returns `true` when the drag is active and hovering a drop slot that will actually move the
-    /// widget (suppressing same-zone no-op slots `source_index` and `source_index + 1`).
     #[must_use]
     pub fn is_effective_drop(&self) -> bool {
         self.dragging
@@ -69,22 +49,15 @@ impl ActiveBarWidgetDrag {
     }
 }
 
-/// Transient layout geometry and active drag session owned by [`SettingsState`] for the
-/// Settings → Bar 5-zone widget drag-and-drop builder.
 #[derive(Clone, Debug, Default)]
 pub struct BarWidgetDragState {
-    /// Measured window-point rects `[x, y, w, h]` for each rendered zone card.
     pub zone_rects: [Option<[f32; 4]>; 5],
-    /// Measured window-point rects `[x, y, w, h]` for each widget row per zone.
     pub row_rects: [Vec<(String, [f32; 4])>; 5],
-    /// Measured window-point rect of the scrollable Settings page viewport (`settings-page-scroll`).
     pub viewport_rect: Option<[f32; 4]>,
-    /// Active drag gesture, if any.
     pub active: Option<ActiveBarWidgetDrag>,
 }
 
 impl BarWidgetDragState {
-    /// Canonical `0..5` array index for `zone`.
     #[must_use]
     pub const fn zone_index(zone: BarZone) -> usize {
         match zone {
@@ -96,30 +69,25 @@ impl BarWidgetDragState {
         }
     }
 
-    /// Returns `true` if a pointer press or active drag session is in progress.
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.active.is_some()
     }
 
-    /// Returns `true` once pointer travel has crossed [`BAR_DRAG_ACTIVATE_THRESHOLD_PX`].
     #[must_use]
     pub fn is_dragging(&self) -> bool {
         self.active.as_ref().is_some_and(|a| a.dragging)
     }
 
-    /// Returns the widget ID currently owned by the active drag session, if any.
     #[must_use]
     pub fn active_widget_id(&self) -> Option<&str> {
         self.active.as_ref().map(|a| a.widget_id.as_str())
     }
 
-    /// Cancels any active drag session, returning `true` if a session was cleared.
     pub fn cancel(&mut self) -> bool {
         self.active.take().is_some()
     }
 
-    /// Clears cached zone/row geometry rects (e.g. on page navigation or layout reset).
     pub fn clear_geometry(&mut self) {
         self.zone_rects = [None; 5];
         for rows in &mut self.row_rects {
@@ -127,22 +95,18 @@ impl BarWidgetDragState {
         }
     }
 
-    /// Records the measured window-point rect of the scrollable Settings page viewport.
     pub fn set_viewport_rect(&mut self, rect: [f32; 4]) {
         if rect_is_valid(rect) {
             self.viewport_rect = Some(rect);
         }
     }
 
-    /// Records the measured window-point rect of a rendered bar zone card.
     pub fn record_zone_rect(&mut self, zone: BarZone, rect: [f32; 4]) {
         if rect_is_valid(rect) {
             self.zone_rects[Self::zone_index(zone)] = Some(rect);
         }
     }
 
-    /// Records the measured window-point rect of a widget row inside `zone`, removing stale
-    /// records for `widget_id` from other zones.
     pub fn record_row_rect(&mut self, zone: BarZone, widget_id: &str, rect: [f32; 4]) {
         if !rect_is_valid(rect) {
             return;
@@ -161,7 +125,6 @@ impl BarWidgetDragState {
         }
     }
 
-    /// Returns the last measured window-point rect for `widget_id` in `zone`, if known.
     #[must_use]
     pub fn row_rect(&self, zone: BarZone, widget_id: &str) -> Option<[f32; 4]> {
         self.row_rects[Self::zone_index(zone)]
@@ -170,10 +133,6 @@ impl BarWidgetDragState {
             .map(|(_, rect)| *rect)
     }
 
-    /// Resolves which visible bar zone and insertion slot lies under window-point `pointer`.
-    ///
-    /// Returns `None` when `pointer` is non-finite, outside [`Self::viewport_rect`] (if known),
-    /// or outside every visible zone card.
     #[must_use]
     pub fn resolve_drop_target(
         &self,
@@ -280,7 +239,6 @@ pub(crate) fn zone_visible_for_query(
         || entries.iter().any(|id| query.matches_text(id))
 }
 
-/// Searchable keywords for global settings search across the Bar page.
 pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border decoration shadow glow inherit show status bar monitors monitor display displays single primary specific output target screen multi-monitor clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset defaults restore confirm cancel";
 
 #[must_use]
@@ -327,7 +285,6 @@ fn output_matches(state: &SettingsState, query: &SearchQuery) -> bool {
             .is_some_and(|name| query.matches_text(name))
 }
 
-/// Applies `[bar] bar_height_scale` (`0.50..=2.00×`) to `shell.toml`.
 pub fn apply_bar_height_scale(state: &mut SettingsState, scale: f64, _tx: &mut Tx) {
     let clamped = scale.clamp(0.5, 2.0) as f32;
     state.update_shell_config(|cfg| cfg.bar.bar_height_scale = clamped);

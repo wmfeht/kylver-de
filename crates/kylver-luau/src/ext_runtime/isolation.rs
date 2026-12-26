@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-extension handle, single in-flight guard, bounded event coalescing, panic containment, and
-//! stale last-good render tracking so one stalled widget can never block the shell or sibling
-//! widgets.
-
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -24,28 +20,19 @@ use super::{
 
 mod hooks;
 
-/// Upper bound on coalesced pending event topics retained while an extension is in-flight.
 const MAX_PENDING_EVENTS_PER_EXT: usize = 32;
 
-/// Default maximum wait for a dirty bar widget render before returning stale data and letting the
-/// background worker finish.
 pub const DEFAULT_BAR_RENDER_WAIT: Duration = Duration::from_millis(200);
 
-/// Default timeout threshold after which an in-flight widget job is surfaced as stale.
 pub const DEFAULT_WIDGET_STALE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Result of attempting to render a bar widget without blocking on a stalled VM.
 #[derive(Debug, Clone)]
 pub enum BarRenderOutcome {
-    /// Widget produced a fresh or clean cached view node (or `None` when disabled/empty).
     Ready(Option<ViewNode>),
-    /// Widget is currently busy or timed out; carries the last good view node annotated as stale
-    /// (or a compact stale badge when no prior good frame exists).
     Stale(Option<ViewNode>),
 }
 
 impl BarRenderOutcome {
-    /// Extracts the underlying [`ViewNode`], regardless of freshness.
     #[must_use]
     pub fn into_node(self) -> Option<ViewNode> {
         match self {
@@ -53,15 +40,12 @@ impl BarRenderOutcome {
         }
     }
 
-    /// Returns `true` when the widget fell back to stale/last-good output.
     #[must_use]
     pub const fn is_stale(&self) -> bool {
         matches!(self, Self::Stale(_))
     }
 }
 
-/// Shared lock-free/tiny-lock health snapshot readable without touching the extension's Luau VM
-/// mutex.
 #[derive(Debug)]
 pub(super) struct ExtensionHealth {
     pub(super) status: ExtensionStatus,
@@ -110,7 +94,6 @@ impl ExtensionHealth {
     }
 }
 
-/// RAII guard marking an extension's single in-flight execution slot as occupied until dropped.
 pub struct InFlightGuard {
     in_flight: Arc<AtomicBool>,
     started_at: Arc<Mutex<Option<Instant>>>,
@@ -126,11 +109,6 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Cloneable, thread-safe handle to a single sandboxed extension instance.
-///
-/// Operations on [`ExtensionHandle`] acquire only that extension's private VM mutex (never the
-/// global [`super::ExtensionManager`] lock), catch unexpected panics, enforce CPU and wall-clock
-/// budgets, and preserve the last good bar render on transient stalls/timeouts.
 #[derive(Clone)]
 pub struct ExtensionHandle {
     id: Arc<str>,
@@ -194,56 +172,47 @@ impl ExtensionHandle {
         }
     }
 
-    /// Returns the extension's unique identifier.
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
     }
 
-    /// Returns the parsed manifest metadata.
     #[must_use]
     pub fn manifest(&self) -> &ExtensionManifest {
         &self.manifest
     }
 
-    /// Returns the discovery source (`Bundled` or `User`).
     #[must_use]
     pub const fn source(&self) -> ManifestSource {
         self.source
     }
 
-    /// Returns the directory containing this extension on disk.
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// Returns `true` if this extension declares `kind`.
     #[must_use]
     pub fn has_kind(&self, kind: ExtensionKind) -> bool {
         self.manifest.has_kind(kind)
     }
 
-    /// Returns the effective [`ModalSpec`] if declared.
     #[must_use]
     pub fn modal_spec(&self) -> Option<ModalSpec> {
         self.manifest.effective_modal_spec()
     }
 
-    /// Returns the live [`ExtensionStatus`] without blocking on the VM mutex.
     #[must_use]
     pub fn status(&self) -> ExtensionStatus {
         self.lock_health().status.clone()
     }
 
-    /// Returns live [`ExtensionDiagnostics`] without blocking on the VM mutex.
     #[must_use]
     pub fn diagnostics(&self) -> ExtensionDiagnostics {
         let health = self.lock_health();
         self.live_diagnostics(&health)
     }
 
-    /// Returns a complete [`ExtensionSummary`] without blocking on the VM mutex.
     #[must_use]
     pub fn summary(&self) -> ExtensionSummary {
         let health = self.lock_health();
@@ -257,13 +226,11 @@ impl ExtensionHandle {
         }
     }
 
-    /// Returns `true` when an isolated job is currently executing for this extension.
     #[must_use]
     pub fn is_in_flight(&self) -> bool {
         self.in_flight.load(Ordering::Acquire)
     }
 
-    /// Attempts to claim the single in-flight execution slot for this extension.
     #[must_use]
     pub fn try_acquire_in_flight(&self) -> Option<InFlightGuard> {
         self.in_flight
@@ -279,13 +246,11 @@ impl ExtensionHandle {
         })
     }
 
-    /// Returns `true` when this extension is marked stale or has been in-flight past its timeout.
     #[must_use]
     pub fn is_stale(&self) -> bool {
         self.lock_health().diagnostics.stale || self.in_flight_timed_out()
     }
 
-    /// Returns the most recent stale/timeout reason, if any.
     #[must_use]
     pub fn stale_reason(&self) -> Option<String> {
         let reason = self.lock_health().stale_reason.clone();
@@ -296,23 +261,19 @@ impl ExtensionHandle {
         })
     }
 
-    /// Records a timeout/stall without wiping the last good rendered bar value.
     pub fn mark_stale(&self, reason: impl Into<String>) {
         self.lock_health().mark_stale(reason.into());
     }
 
-    /// Clears stale state after a healthy update/render completes.
     pub fn clear_stale(&self) {
         self.lock_health().clear_stale();
     }
 
-    /// Returns the last successfully rendered bar node for `monitor_name`, if any.
     #[must_use]
     pub fn last_good_bar(&self, monitor_name: &str) -> Option<ViewNode> {
         self.lock_health().last_good_bar.get(monitor_name).cloned()
     }
 
-    /// Returns the last good bar node annotated as stale (or a compact stale badge if none exists).
     #[must_use]
     pub fn stale_bar_fallback(&self, monitor_name: &str, reason: &str) -> ViewNode {
         match self.last_good_bar(monitor_name) {
@@ -321,7 +282,6 @@ impl ExtensionHandle {
         }
     }
 
-    /// Marks the extension's bar cache dirty without blocking if its VM is currently busy.
     pub fn mark_dirty_nonblocking(&self) {
         self.dirty_pending.store(true, Ordering::Release);
         if let Ok(mut ext) = self.instance.try_lock() {
@@ -329,7 +289,6 @@ impl ExtensionHandle {
         }
     }
 
-    /// Returns `true` if this extension is permitted to receive `topic` and subscribed to it.
     #[must_use]
     pub fn subscribes_to(&self, topic: &str) -> bool {
         if check_topic_capability(topic, |cap| self.manifest.has_capability(cap)).is_err() {
@@ -345,7 +304,6 @@ impl ExtensionHandle {
             .unwrap_or(false)
     }
 
-    /// Returns `true` if this extension owns IPC `target` (either explicitly registered or by ID).
     #[must_use]
     pub fn owns_ipc_target(&self, target: &str) -> bool {
         if self.id.as_ref() == target {
@@ -357,7 +315,6 @@ impl ExtensionHandle {
             .unwrap_or(false)
     }
 
-    /// Coalesces `payload` under `topic` while an update for this extension is already in-flight.
     pub fn enqueue_pending_event(&self, topic: String, payload: serde_json::Value) {
         let mut queue = self
             .pending_events
@@ -368,7 +325,6 @@ impl ExtensionHandle {
         }
     }
 
-    /// Drains any coalesced pending events accumulated while this extension was busy.
     #[must_use]
     pub fn take_pending_events(&self) -> Vec<(String, serde_json::Value)> {
         let mut queue = self
@@ -380,8 +336,6 @@ impl ExtensionHandle {
         items
     }
 
-    /// Re-inserts drained pending events after a thread spawn failure without overwriting newer
-    /// keys already queued.
     pub(super) fn requeue_pending_events(&self, items: Vec<(String, serde_json::Value)>) {
         let mut queue = self
             .pending_events
@@ -394,7 +348,6 @@ impl ExtensionHandle {
         }
     }
 
-    /// Returns `true` when coalesced events are waiting to be drained.
     #[must_use]
     pub fn has_pending_events(&self) -> bool {
         !self
@@ -404,7 +357,6 @@ impl ExtensionHandle {
             .is_empty()
     }
 
-    /// Stores the latest configuration update while this extension is busy (latest-wins).
     pub fn enqueue_pending_config(&self, config: serde_json::Value) {
         *self
             .pending_config
@@ -412,7 +364,6 @@ impl ExtensionHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(config);
     }
 
-    /// Takes the queued latest configuration update, if any.
     #[must_use]
     pub fn take_pending_config(&self) -> Option<serde_json::Value> {
         self.pending_config
@@ -421,7 +372,6 @@ impl ExtensionHandle {
             .take()
     }
 
-    /// Re-inserts a drained configuration update only if no newer update has arrived.
     pub(super) fn requeue_pending_config(&self, config: serde_json::Value) {
         let mut slot = self
             .pending_config
@@ -432,7 +382,6 @@ impl ExtensionHandle {
         }
     }
 
-    /// Returns `true` when a pending configuration update is waiting to be drained.
     #[must_use]
     pub fn has_pending_config(&self) -> bool {
         self.pending_config
@@ -441,19 +390,16 @@ impl ExtensionHandle {
             .is_some()
     }
 
-    /// Returns `true` when either pending events or a pending config update are queued.
     pub(super) fn has_pending_work(&self) -> bool {
         self.has_pending_events() || self.has_pending_config()
     }
 
-    /// Overrides the stale detection threshold for in-flight updates (primarily for tests).
     #[must_use]
     pub const fn with_stale_after(mut self, stale_after: Duration) -> Self {
         self.stale_after = stale_after;
         self
     }
 
-    /// Evaluates `render_bar` synchronously on this extension's private mutex (panic-contained).
     pub fn render_bar(&self, monitor_ctx: &MonitorCtx) -> Option<ViewNode> {
         self.render_bar_inner(monitor_ctx).0
     }
@@ -483,8 +429,6 @@ impl ExtensionHandle {
         }
     }
 
-    /// Non-blocking bar render: returns immediately with stale last-good output if this extension's
-    /// VM is currently busy.
     pub fn try_render_bar(&self, monitor_ctx: &MonitorCtx) -> BarRenderOutcome {
         if self.is_in_flight() {
             return self.stale_outcome(&monitor_ctx.monitor_name, "update in progress");
@@ -514,13 +458,6 @@ impl ExtensionHandle {
         BarRenderOutcome::Ready(out)
     }
 
-    /// Renders a bar widget without letting slow I/O or scripts block the caller past
-    /// `wait_budget`.
-    ///
-    /// Clean cached renders return synchronously with zero thread overhead. Dirty renders run on
-    /// an isolated worker protected by the extension's single in-flight guard; if `wait_budget`
-    /// elapses, this marks the widget stale, returns its last good bar node, and invokes
-    /// `on_complete` once the worker eventually finishes.
     pub fn render_bar_with_timeout(
         &self,
         monitor_ctx: &MonitorCtx,

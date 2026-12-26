@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! CPU Rune producer and readback checks for the shared panel ring.
 use crate::{ATLAS_START_ROWS, MemfdPanelHost, PanelId, PanelRenderOutput};
 use kylver_protocol::shm_ring::{FrameCommitMeta, PanelGlassSpec, ShmRingWriter};
 use rune::text::ATLAS_SIZE;
@@ -216,7 +215,6 @@ pub(super) fn check_duplicate(
     panel_id: PanelId,
     commit_1: &FrameCommitMeta,
 ) {
-    // --- Unchanged frame_seq: must skip ALL GPU work ---
     let rendered_dup = host
         .ingest_commit(panel_id, commit_1)
         .expect("duplicate frame_seq must succeed");

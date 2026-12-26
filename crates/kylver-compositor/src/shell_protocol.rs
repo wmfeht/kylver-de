@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Server-side `kylver_shell_v1` Wayland protocol implementation for privileged out-of-process
-//! `kylver-shell` panels, compositor control actions, and state/theme broadcasts.
-
 mod create;
 mod events;
 mod frames;
@@ -57,18 +54,13 @@ pub enum LaunchDesktopAppDispatch {
     Disconnected,
 }
 
-/// Relayed shell command reply received via `kylver_shell_manager_v1.shell_reply`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellCommandReply {
-    /// Correlation sequence number from the originating `shell_command`.
     pub seq: u32,
-    /// Whether the shell command succeeded.
     pub ok: bool,
-    /// JSON-encoded response payload or human-readable error message.
     pub json_payload: String,
 }
 
-/// Compositor-side state for the privileged `kylver_shell_v1` protocol.
 pub struct ShellProtocolState {
     next_panel_id: u64,
     next_command_seq: u32,
@@ -92,7 +84,6 @@ impl Default for ShellProtocolState {
 }
 
 impl ShellProtocolState {
-    /// Creates an empty `kylver_shell_v1` state tracker.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -112,8 +103,6 @@ impl ShellProtocolState {
         }
     }
 
-    /// Returns the most recently synced Start Menu application catalog JSON payload received via
-    /// `kylver_shell_manager_v1.sync_app_catalog_fd` (protocol v6), if any.
     #[must_use]
     pub fn app_catalog_json(&self) -> Option<&str> {
         self.last_app_catalog_json.as_deref()
@@ -123,7 +112,6 @@ impl ShellProtocolState {
         self.last_app_catalog_json = Some(json);
     }
 
-    /// Returns `true` when at least one trusted `kylver-shell` manager is bound and alive.
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.managers.iter().any(|(_, mgr)| mgr.is_alive())
@@ -156,43 +144,36 @@ impl ShellProtocolState {
             .any(|(cid, mgr)| *cid == id && mgr.is_alive())
     }
 
-    /// Returns `true` when a connected `kylver-shell` client has mounted at least one panel.
     #[must_use]
     pub fn has_mounted_panels(&self) -> bool {
         self.is_connected() && !self.panels.is_empty()
     }
 
-    /// Allocates the next monotonic [`PanelId`].
     pub fn allocate_panel_id(&mut self) -> PanelId {
         let id = PanelId(self.next_panel_id);
         self.next_panel_id = self.next_panel_id.saturating_add(1);
         id
     }
 
-    /// Allocates the next monotonic non-zero `shell_command` sequence number.
     pub fn next_command_seq(&mut self) -> u32 {
         let seq = self.next_command_seq;
         self.next_command_seq = self.next_command_seq.wrapping_add(1).max(1);
         seq
     }
 
-    /// Returns an iterator over all registered shell panels.
     pub fn panels(&self) -> impl Iterator<Item = &ShellPanelRecord> {
         self.panels.values()
     }
 
-    /// Returns a mutable iterator over all registered shell panels.
     pub fn panels_mut(&mut self) -> impl Iterator<Item = &mut ShellPanelRecord> {
         self.panels.values_mut()
     }
 
-    /// Looks up a shell panel by numeric [`PanelId`].
     #[must_use]
     pub fn panel(&self, id: PanelId) -> Option<&ShellPanelRecord> {
         self.panels.get(&id)
     }
 
-    /// Looks up a mutable shell panel by numeric [`PanelId`].
     #[must_use]
     pub fn panel_mut(&mut self, id: PanelId) -> Option<&mut ShellPanelRecord> {
         self.panels.get_mut(&id)
@@ -204,7 +185,6 @@ impl ShellProtocolState {
             .any(|panel| panel.visible && panel.protection.blocked())
     }
 
-    /// Returns summaries of public panels in deterministic ID order.
     #[must_use]
     pub fn panel_summaries(&self) -> Vec<PanelSummary> {
         self.panels
@@ -214,12 +194,10 @@ impl ShellProtocolState {
             .collect()
     }
 
-    /// Drains panel IDs that were destroyed or pruned since the previous GPU host sync.
     pub fn take_removed_panel_ids(&mut self) -> Vec<PanelId> {
         std::mem::take(&mut self.removed_panel_ids)
     }
 
-    /// Drains completed `shell_reply` payloads received from `kylver-shell`.
     pub fn take_shell_replies(&mut self) -> Vec<ShellCommandReply> {
         std::mem::take(&mut self.completed_replies)
     }
@@ -289,7 +267,6 @@ impl ShellProtocolState {
 // Keep the public calling convention at the protocol boundary. Internally,
 // pass the command, output configuration or identity as a single value.
 impl ShellProtocolState {
-    /// Sends `shell_command(seq, target, action, args_json)` to all live shell managers.
     pub fn send_shell_command(
         &mut self,
         seq: u32,
@@ -305,20 +282,12 @@ impl ShellProtocolState {
         })
     }
 
-    /// Sends a fire-and-forget hardware or shell-modal command (`seq = 0`) to all live shell
-    /// managers over `kylver_shell_manager_v1.shell_command`.
-    ///
-    /// Using `seq = 0` instructs `kylver-shell` to execute the action natively without emitting a
-    /// `shell_reply` round-trip.
     pub fn send_hardware_command(&mut self, target: &str, action: &str, args_json: &str) {
         if let Err(error) = self.send_shell_command(0, target, action, args_json) {
             tracing::debug!(error, "shell hardware command not sent");
         }
     }
 
-    /// Sends updated `configure(width, height, scale_120, output_name)` events to all panels
-    /// pinned to `output_id` (and optionally to unpinned `output_id == None` panels when
-    /// `include_unpinned` is `true`, e.g. when the focused output is resized or re-scaled).
     pub fn configure_panels_for_output(
         &mut self,
         output_id: OutputId,
@@ -339,10 +308,6 @@ impl ShellProtocolState {
         }
     }
 
-    /// Re-anchors all unpinned (`output_id == None`, unless actively pinned via
-    /// `pinned_output_override` with an unexpired deadline or while visible) panels onto
-    /// `target_output`, updating `wl_surface` enter/leave membership and emitting a fresh
-    /// `configure` event with `target_output`'s logical dimensions and `scale_120`.
     pub fn reanchor_unpinned_panels(
         &mut self,
         target_output: &Output,
@@ -386,12 +351,6 @@ impl ShellProtocolState {
     }
 }
 
-/// Pure identity verification helper comparing a peer's `SO_PEERCRED` UID and `/proc/<pid>/exe`
-/// symlink target against the canonical expected `kylver-shell` binary path.
-///
-/// Rejects UID mismatches, unlinked/upgraded binaries whose `/proc/<pid>/exe` target ends with
-/// `" (deleted)"`, unreadable/dangling paths, and any executable whose canonical path differs from
-/// `expected_exe_canon`.
 #[must_use]
 pub fn verify_peer_identity(
     pid: i32,
@@ -411,18 +370,6 @@ pub fn verify_peer_identity(
     )
 }
 
-/// Spawns the trusted out-of-process `kylver-shell` binary with explicit CLI arguments and
-/// additional session environment variables, connected via a pre-authenticated
-/// `UnixStream::pair()` (`WAYLAND_SOCKET`) with `ClientState::is_trusted_shell = true`.
-///
-/// Entries in `extra_env` (such as `KYLVER_SOCKET`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`,
-/// `XCURSOR_THEME`, `XCURSOR_SIZE`, or keyring variables) are passed directly to `Command::env`
-/// without mutating process-wide environment state. `WAYLAND_SOCKET` is always pinned to the newly
-/// created socket-pair descriptor and cannot be overridden by `extra_env`.
-///
-/// # Errors
-/// Returns an error if creating the socket pair, clearing `FD_CLOEXEC`, spawning `kylver-shell`,
-/// or inserting the trusted client into `display_handle` fails.
 pub fn spawn_trusted_shell_with_args(
     display_handle: &DisplayHandle,
     binary_hint: Option<&Path>,
@@ -544,9 +491,7 @@ pub(crate) mod test_client {
         }
     }
 
-    /// Test clients that answer XDG pings and acknowledge surface configurations.
     pub trait XdgTestClient {
-        /// Called after acknowledging each configure event.
         fn configured(&mut self) {}
     }
 

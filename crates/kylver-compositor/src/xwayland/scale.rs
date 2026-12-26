@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Client scale, output geometry and XSETTINGS synchronization.
-
 use kylver_core::WindowId;
 use smithay::xwayland::{XWaylandClientData, xwm::settings::Value as XSettingsValue};
 use tracing::debug;
@@ -9,47 +7,23 @@ use tracing::debug;
 use super::{XWaylandOutputSpace, cursor::apply_scaled_x11_cursor, xrdb::publish_xft_dpi_async};
 use crate::state::KylverState;
 
-/// Standard XSETTINGS unscaled DPI value (`96 DPI * 1024 = 98_304`).
 pub const XSETTINGS_UNSCALED_DPI: i32 = 98_304;
 
-/// Policy controlling how the compositor maps XWayland output dimensions, window coordinates,
-/// pointer coordinates, and XSETTINGS DPI hints from active Wayland outputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum XWaylandScaleMode {
-    /// Gives every independent output its exact native oriented physical pixel resolution in
-    /// XWayland (`zxdg_output_v1`) with per-output non-overlapping X11 pixel coordinates and 1:1
-    /// per-output X11 ↔ logical mapping for windows, override-redirect popups, pointer input, and
-    /// scene rendering (matching Hyprland's `force_zero_scaling`).
-    ///
-    /// On a mixed-scale setup (e.g. `1600×900 @ 1.0×` + `3840×2160 @ 1.5×`), X11 fullscreen games
-    /// see `1600×900` on the first display and `3840×2160` on the second display — never inflated
-    /// (`5120×2880`) and never downscaled (`2560×1440`).
     #[default]
     Native,
-    /// Legacy uniform integer-ceil client scale (`ceil(max_scale_120 / 120.0)` clamped to
-    /// `1.0..=4.0`) applied uniformly across all outputs via Smithay's `client_scale`.
     Auto,
-    /// Forces legacy `1.0x` unscaled logical XWayland coordinates (outputs report logical size).
     Unscaled,
 }
 
 impl XWaylandScaleMode {
-    /// Returns `true` when this mode exposes each independent output at its exact native physical
-    /// pixel dimensions in a dedicated per-output [`XWaylandOutputSpace`] (keeping Smithay's
-    /// uniform `client_scale` at `1.0`).
     #[must_use]
     pub const fn uses_per_output_native_space(self) -> bool {
         matches!(self, Self::Native)
     }
 }
 
-/// Computes the scalar XWayland scale factor from the maximum active output `max_scale_120`
-/// (in 1/120th units) and the configured [`XWaylandScaleMode`].
-///
-/// Under [`XWaylandScaleMode::Auto`] and [`XWaylandScaleMode::Unscaled`], this value is applied
-/// as Smithay's uniform `client_scale`. Under [`XWaylandScaleMode::Native`], per-output scaling is
-/// handled by [`XWaylandOutputSpace`] while this helper still computes the exact fractional scale
-/// (`max_scale_120 / 120.0`, clamped to `1.0..=4.0`) for fallback XSETTINGS DPI hints.
 #[must_use]
 pub fn compute_xwayland_scale(max_scale_120: u32, mode: XWaylandScaleMode) -> f64 {
     match mode {
@@ -61,8 +35,6 @@ pub fn compute_xwayland_scale(max_scale_120: u32, mode: XWaylandScaleMode) -> f6
     }
 }
 
-/// Computes XSETTINGS DPI hints `(xft_dpi, gdk_window_scaling_factor, gdk_unscaled_dpi)` for an
-/// effective XWayland `scale` factor (clamped to `1.0..=4.0`; non-finite values default to `1.0`).
 #[must_use]
 pub fn xft_dpi_for_scale(scale: f64) -> (i32, i32, i32) {
     let sanitized = if scale.is_finite() {
@@ -106,11 +78,6 @@ fn target_xwayland_dpi_scale(state: &KylverState) -> f64 {
 }
 
 impl KylverState {
-    /// Synchronizes XWayland per-output native coordinate space ([`XWaylandOutputSpace`]),
-    /// `zxdg_output_v1` geometry, Smithay client scaling (`CompositorClientState::set_client_scale`),
-    /// XRandR primary output, `XSETTINGS` (`Xft/DPI`, `Gdk/WindowScalingFactor`,
-    /// `Gdk/UnscaledDPI`), scaled X11 root cursor, and (when non-headless) X11 `RESOURCE_MANAGER`
-    /// `Xft.dpi` from the active non-mirrored enabled outputs and [`Self::xwayland_scale_mode`].
     pub fn sync_xwayland_scale(&mut self) {
         let layout_changed = self.refresh_xwayland_layout();
         let client_scale = target_xwayland_client_scale(self);
@@ -207,8 +174,6 @@ impl KylverState {
         }
     }
 
-    /// Updates the live XWayland root cursor bitmap using the active `(cursor_theme, cursor_size)`
-    /// matched to XWayland's active Wayland `client_scale`.
     pub fn sync_xwayland_cursor(&mut self) {
         let scale_120 = cursor_scale_120(target_xwayland_client_scale(self));
         let (cursor_theme, cursor_size) = self.effective_cursor_config();

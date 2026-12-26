@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Exercise the bundled indicators through the actual Luau bar layout and input path.
-
 use std::time::Duration;
 
 use kylver_services::BarBackgroundMode;

@@ -2,7 +2,6 @@
 
 use super::{AnimatedWindow, Rect, SpringConfig, SpringScalar, StepStatus, WindowPose};
 
-/// Frequencies and thresholds shared by all windows in a frame.
 #[derive(Clone, Copy)]
 pub(super) struct Motion {
     pub(super) cfg: SpringConfig,
@@ -43,8 +42,6 @@ fn target_inv_perspective(pose: &WindowPose) -> f32 {
 }
 
 impl AnimatedWindow {
-    /// Initializes a newly opened window at its target rect with a subtle pop-in spring
-    /// (scale `0.94 -> target`, opacity `0.0 -> target`) so it never flies in from `(0, 0)`.
     pub(super) fn spawn(workspace: u32, target: &WindowPose) -> Self {
         let mut initial_pose = target.clone();
         initial_pose.scale = (target.scale * 0.94).max(0.1);
@@ -54,14 +51,10 @@ impl AnimatedWindow {
         window
     }
 
-    /// Initializes a window already snapped to `target` at full target scale and opacity (used
-    /// for incoming workspaces sliding in as a rigid plane and reduced-motion mode).
     pub(super) fn snapped(workspace: u32, target: &WindowPose) -> Self {
         Self::from_pose(workspace, target.clone())
     }
 
-    /// Initializes an off-workspace or stashed window directly at its target overview square
-    /// `(rect, scale)` with `opacity = 0.0` so it fades in smoothly without flying across screen.
     pub(super) fn spawn_fade_in(workspace: u32, target: &WindowPose) -> Self {
         let mut initial_pose = target.clone();
         initial_pose.opacity = 0.0;

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Real Rune frames submitted to the shell protocol through a memfd ring.
-
 use std::os::fd::AsFd;
 
 use kylver_compositor::state::ClientState;
@@ -216,7 +214,6 @@ enum AtlasUpload {
 }
 
 impl MountedPanel {
-    /// Simulate the shell re-uploading all glyphs after `gpu_reset`.
     pub fn commit_full_atlas_frame(&mut self, slot_idx: u32) {
         let _ = self.runtime.frame(0.0);
         let frame = self.write_frame(slot_idx, AtlasUpload::Full);

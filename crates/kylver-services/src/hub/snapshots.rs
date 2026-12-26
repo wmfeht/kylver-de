@@ -15,56 +15,31 @@ use crate::{
     PortalPickerSnapshot, PowerSnapshot, ShellConfig, ThemeSnapshot, TraySnapshot,
 };
 
-/// Immutable reactive state snapshot shared across all mounted `kylver-shell` surfaces.
 #[derive(Clone, Debug)]
 pub struct ShellSnapshot {
-    /// Live compositor workspaces, active layout, open windows, and outputs.
     pub compositor: KylverCompositorSnapshot,
-    /// Active compositor keybind summaries from `kylver_shell_v1.keybinds_snapshot`.
     pub keybinds: Arc<Vec<KeybindSummary>>,
-    /// Formatted local wall-clock time and date.
     pub clock: ClockSnapshot,
-    /// Resolved semantic theme tokens and active preset metadata.
     pub theme: ThemeSnapshot,
-    /// Resolved active window decoration pack specification for shell surfaces.
     pub decoration: ShellDecorationSnapshot,
-    /// User shell configuration (`shell.toml`).
     pub config: ShellConfig,
-    /// Launcher providers snapshot (apps, open windows, recent files, pins, menu tree).
     pub launcher: Arc<LauncherSnapshot>,
-    /// SNI / DBusMenu system tray snapshot.
     pub tray: TraySnapshot,
-    /// MPRIS2 media playback snapshot.
     pub media: MediaSnapshot,
-    /// NetworkManager connectivity and Wi-Fi snapshot.
     pub network: NetworkSnapshot,
-    /// UPower battery and PowerProfilesDaemon snapshot.
     pub power: PowerSnapshot,
-    /// PipeWire / WirePlumber audio snapshot.
     pub pipewire: PipeWireSnapshot,
-    /// Idle inhibitor / stay-awake snapshot.
     pub idle: IdleSnapshot,
-    /// Fcitx5 input method indicator snapshot.
     pub fcitx5: Fcitx5Snapshot,
-    /// BlueZ Bluetooth adapter and device snapshot.
     pub bluetooth: BluetoothSnapshot,
-    /// Clipboard history entries (most recent first).
     pub clipboard: Arc<Vec<ClipboardEntry>>,
-    /// Desktop notification center, active toast deck, and DND snapshot.
     pub notifications: Arc<NotificationSnapshot>,
-    /// Native compositor screen & video capture status and recent captures.
     pub capture: CaptureServiceSnapshot,
-    /// Per-connector display brightness state (sysfs backlights and external DDC/CI displays).
     pub brightness_by_connector: BTreeMap<String, DisplayBrightnessInfo>,
-    /// Reactive display/keyboard backlight and Night Light state.
     pub monitor: MonitorSnapshot,
-    /// Native PolicyKit1 authentication agent registration status and active/queued prompts.
     pub polkit: PolkitSnapshot,
-    /// Session D-Bus ScreenCast source picker active request and queue depth.
     pub portal_picker: PortalPickerSnapshot,
-    /// Per-slice monotonic revision counters.
     pub slices: SliceRevisions,
-    /// Global monotonically increasing snapshot revision.
     pub revision: u64,
 }
 
@@ -210,19 +185,16 @@ impl ServiceHubInner {
 }
 
 impl ServiceHub {
-    /// Returns a cloned copy of the latest [`ShellSnapshot`].
     #[must_use]
     pub fn snapshot(&self) -> ShellSnapshot {
         self.inner.snapshot()
     }
 
-    /// Returns a shared handle to the latest [`ShellSnapshot`] without cloning snapshot fields.
     #[must_use]
     pub fn snapshot_arc(&self) -> Arc<ShellSnapshot> {
         self.inner.snapshot_arc()
     }
 
-    /// Registers a reactive listener invoked whenever any [`ServiceSlice`] updates.
     pub fn subscribe(&self, listener: impl Fn(&ShellSnapshot) + Send + Sync + 'static) {
         self.add_subscriber(
             None,
@@ -230,8 +202,6 @@ impl ServiceHub {
         );
     }
 
-    /// Registers a selective reactive listener invoked only when one of the specified
-    /// [`ServiceSlice`] domains changes.
     pub fn subscribe_slices(
         &self,
         interest: &'static [ServiceSlice],
@@ -243,13 +213,10 @@ impl ServiceHub {
         );
     }
 
-    /// Registers a reactive listener receiving a shared `Arc<ShellSnapshot>` on any slice update.
     pub fn subscribe_arc(&self, listener: impl Fn(&Arc<ShellSnapshot>) + Send + Sync + 'static) {
         self.add_subscriber(None, Arc::new(listener));
     }
 
-    /// Registers a selective reactive listener receiving a shared `Arc<ShellSnapshot>` when any of
-    /// `interest` changes.
     pub fn subscribe_slices_arc(
         &self,
         interest: &'static [ServiceSlice],
@@ -266,11 +233,6 @@ impl ServiceHub {
             .push(SubscriberEntry { interest, listener });
     }
 
-    /// Updates compositor state from a `kylver_shell_v1.state_snapshot` payload, bumping
-    /// [`ServiceSlice::Compositor`] when compositor state changes, bumping
-    /// [`ServiceSlice::Launcher`] when open windows change, and triggering per-connector
-    /// brightness discovery when `outputs` changes (notifying each matching subscriber at most
-    /// once).
     pub fn update_compositor_snapshot(&self, snapshot: CompositorSnapshot) {
         let next_capture = snapshot.capture.clone();
         let next_outputs = snapshot.outputs.clone();
@@ -317,22 +279,15 @@ impl ServiceHub {
         (*self.inner.snapshot_arc().keybinds).clone()
     }
 
-    /// Refreshes the wall-clock snapshot immediately and wakes [`ServiceSlice::Clock`]
-    /// subscribers if the formatted time changed.
     pub fn refresh_clock(&self) {
         self.inner.refresh_clock();
     }
 
-    /// Replaces the in-memory [`ClockSnapshot`] directly (ideal for deterministic headless runs
-    /// and tests) and wakes [`ServiceSlice::Clock`] subscribers when values change.
     pub fn set_clock_snapshot(&self, clock: ClockSnapshot) {
         self.inner
             .set_slice(ServiceSlice::Clock, |snap| &mut snap.clock, clock);
     }
 
-    /// Synchronizes the aggregated [`ShellSnapshot`] from every underlying service's current
-    /// in-memory snapshot (useful in offline mode where background D-Bus loops are not started)
-    /// and notifies subscribers for any slices whose values changed.
     pub fn sync_service_snapshots(&self) {
         // Read each service before acquiring the shared state lock. Publish once.
         let clipboard = self.inner.clipboard.list();

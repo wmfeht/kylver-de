@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Page 5: Keybinds — declarative chord rebinding (`keybinds.toml`), live conflict badges,
-//! window resize step stepper, `keybinds.luau` editor handoff & reload, and reset-all action.
-
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -29,7 +26,6 @@ use crate::shortcut_conflicts::{
 };
 use crate::state::{KeybindFilter, PageTarget, SettingsPage, SettingsState};
 
-/// Searchable keywords for global settings search across the Keybinds page.
 pub const SEARCH_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind resize step pixels keybinds.toml keybinds.luau workflow shell apps windows layout workspaces session conflict reset reload hardware media audio volume mute mic brightness keyboard backlight system overlays lock lockscreen clipboard emoji theme power menu bar toggle notifications dnd cheatsheet universal copy paste cut super terminal layout switch";
 
 const PAGE_WIDE_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind conflict";

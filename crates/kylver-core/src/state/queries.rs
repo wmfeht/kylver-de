@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Window rendering order, pointer hit-testing, layout input snapshots, and tiled slot queries
-//! on [`CompositorState`].
-
 use std::collections::BTreeMap;
 
 use crate::geometry::{Rect, WindowId};

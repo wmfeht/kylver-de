@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Session actions, settings and workflow management.
-
 use kylver_core::{Action, DpmsMode};
 use kylver_protocol::ipc::{CaptureAction, ControlResponse, DpmsAction, LockAction};
 use serde_json::json;

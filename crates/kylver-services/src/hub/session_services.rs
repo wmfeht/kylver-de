@@ -9,22 +9,6 @@ use super::{ServiceHub, ServiceHubInner, ServiceSlice, ShellSnapshot};
 use crate::{PipeWireSnapshot, read_backlight_status_in, read_kbd_backlight_status_in};
 
 impl ServiceHub {
-    /// Starts live Slice 2 desktop session services on the shared background Tokio runtime:
-    /// - SNI / DBusMenu tray (`ServiceSlice::Tray`)
-    /// - MPRIS2 media players (`ServiceSlice::Media`)
-    /// - NetworkManager (`ServiceSlice::Network`)
-    /// - UPower + PowerProfilesDaemon (`ServiceSlice::Power`)
-    /// - PipeWire / WirePlumber audio (`ServiceSlice::PipeWire`, feeding active audio playback
-    ///   apps into [`crate::MediaService::set_active_audio_apps`])
-    /// - BlueZ Bluetooth (`ServiceSlice::Bluetooth`)
-    /// - `org.freedesktop.Notifications` daemon (`ServiceSlice::Notifications`)
-    /// - Fcitx5 input method indicator (`ServiceSlice::Fcitx5`)
-    /// - Idle / stay-awake watcher + `org.freedesktop.ScreenSaver` (`ServiceSlice::Idle`)
-    /// - Wayland clipboard history watchers (`ServiceSlice::Clipboard`)
-    ///
-    /// Never blocks the caller and degrades gracefully when D-Bus, PipeWire, or Wayland services
-    /// are unavailable. Safe to call more than once; subsequent calls are no-ops until
-    /// [`Self::stop`] is called.
     pub fn start_session_services(&self) {
         if self.inner.session_running.swap(true, Ordering::AcqRel) {
             return;

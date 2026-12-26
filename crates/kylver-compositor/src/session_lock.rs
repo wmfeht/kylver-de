@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Compositor `ext-session-lock-v1` server runtime, direct protocol dispatch, per-output lock
-//! surface tracking, commit-readiness evaluation, dead-man crash detection, and exclusive lock
-//! input routing.
-//!
-//! We implement `ext-session-lock-v1` directly on [`KylverState`] rather than delegating through
-//! Smithay 0.7.0's `SessionLockManagerState`, because Smithay 0.7.0's `UnlockAndDestroy` handler
-//! omits `return;` after posting `Error::InvalidUnlock` and its `GetLockSurface` handler does not
-//! validate active lock ownership or prune dead outputs across crashes.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Mutex,
@@ -57,13 +48,10 @@ pub use policy::{LockPolicy, LockedMediaKey, classify_locked_media_key};
 pub use runtime::{ActiveLockSession, LockSurfaceEntry, SessionLockRuntime};
 pub use surface::{LockSurface, LockSurfaceConfigure, LockSurfaceState};
 
-/// Wayland surface role name assigned to `ext_session_lock_surface_v1` surfaces.
 pub const LOCK_SURFACE_ROLE: &str = "ext_session_lock_surface_v1";
 
-/// Protocol version advertised for `ext_session_lock_manager_v1`.
 const SESSION_LOCK_MANAGER_VERSION: u32 = 1;
 
-/// Registers the `ext_session_lock_manager_v1` Wayland global on `display_handle`.
 pub fn register_session_lock_global(display_handle: &DisplayHandle) {
     display_handle.create_global::<KylverState, ExtSessionLockManagerV1, ()>(
         SESSION_LOCK_MANAGER_VERSION,
@@ -71,13 +59,9 @@ pub fn register_session_lock_global(display_handle: &DisplayHandle) {
     );
 }
 
-/// User data attached to each `ext_session_lock_v1` Wayland resource.
 #[derive(Debug)]
 pub struct SessionLockUserData {
-    /// Whether this lock object was accepted as the active session lock (as opposed to a
-    /// competing lock rejected with `finished()` or an unlocked/crashed lock).
     active: AtomicBool,
-    /// Whether `ext_session_lock_v1::locked` has been emitted for this resource.
     locked: AtomicBool,
 }
 
@@ -97,7 +81,6 @@ impl SessionLockUserData {
     }
 }
 
-/// User data attached to each `ext_session_lock_surface_v1` Wayland resource.
 #[derive(Debug)]
 pub struct LockSurfaceUserData {
     surface: Weak<WlSurface>,

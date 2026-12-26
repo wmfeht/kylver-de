@@ -13,15 +13,6 @@ use super::{
 };
 
 impl PolkitAgent {
-    /// Connects to the system D-Bus, exports `org.freedesktop.PolicyKit1.AuthenticationAgent` at
-    /// `/org/freedesktop/PolicyKit1/AuthenticationAgent`, and registers with
-    /// `org.freedesktop.PolicyKit1.Authority` for the active logind session.
-    ///
-    /// Calling `register` when already registered is a no-op returning `Ok(())`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Dbus`] if the system bus, session ID lookup, or authority
-    /// registration fails.
     pub async fn register(&self, rt: &tokio::runtime::Handle) -> Result<(), ServiceError> {
         if self
             .inner
@@ -125,8 +116,6 @@ impl PolkitAgent {
         (conn, session_id)
     }
 
-    /// Unregisters the PolicyKit1 authentication agent cleanly from
-    /// `org.freedesktop.PolicyKit1.Authority`.
     pub async fn unregister(&self) {
         let _ = self.inner.cancel_all();
         let (conn, session_id) = self.take_registration();

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pin and unpin menu targets must still be visible at the anchor after a rebuild.
-
 use kylver_services::launcher::{DisplayRow, LauncherSnapshot, MenuKind};
 use kylver_shell_core::ShellAction;
 use rune::{PointerPress, Tx};
@@ -62,7 +60,6 @@ impl StartMenuState {
             && self.status_hint.is_some()
     }
 
-    /// Returns `true` when `ctx` still refers to a valid, matching item in the current state.
     #[must_use]
     pub fn is_context_menu_valid(&self, ctx: &ContextMenuState) -> bool {
         match ctx.origin {
@@ -273,7 +270,6 @@ impl StartMenuState {
         self.set_status_hint(message);
     }
 
-    /// Unpins `item_id` locally and emits [`ShellAction::UnpinItem`]. Returns `true` if removed.
     pub fn unpin_item(&mut self, item_id: &str) -> bool {
         let label = self.resolve_pin_label(item_id);
         self.unpin_item_inner(item_id, label, false)

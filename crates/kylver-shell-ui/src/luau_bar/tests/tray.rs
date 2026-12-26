@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Exercise the bundled drawer through the same pointer and frame path as the shell.
 use super::*;
 use crate::bar::status_bar::embedded_shell_fonts;
 use kylver_services::KylverCompositorSnapshot;

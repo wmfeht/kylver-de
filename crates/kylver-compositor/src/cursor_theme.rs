@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! System XCursor theme loader and per-[`CursorIcon`] sprite cache (100% safe Rust, zero
-//! external cursor-parsing dependencies).
-//!
-//! Resolves the user's XCursor theme (`$XCURSOR_THEME`, falling back through `default` / `Adwaita`
-//! / `breeze` / `breeze-dark` and `index.theme` `Inherits=` chains) at `$XCURSOR_SIZE` (default
-//! `24` logical pixels so Wayland and XWayland cursors stay identically sized on HiDPI outputs),
-//! with built-in crisp fallback sprites for common shapes when no system icon theme is installed.
-
 mod patterns;
 
 use std::{
@@ -23,33 +15,22 @@ use smithay::input::pointer::CursorIcon;
 use self::patterns::rasterize_ascii_sprite;
 use crate::ssd_input::SsdCursorIcon;
 
-/// Default logical cursor size in pixels when `XCURSOR_SIZE` is unset (matches standard desktop
-/// `24px` XCursor nominal size and prevents `libXcursor` from inflating to `height / 48` on 4K).
 pub const DEFAULT_CURSOR_SIZE: u32 = kylver_tokens::DEFAULT_CURSOR_SIZE;
 
-/// Minimum supported fractional scale numerator in 1/120th units (`0.5x`).
 const MIN_SCALE_120: u32 = 60;
 
-/// Maximum supported fractional scale numerator in 1/120th units (`4.0x`).
 const MAX_SCALE_120: u32 = 480;
 
-/// Hard safety ceiling on parsed XCursor image dimensions to reject malformed files.
 const MAX_XCURSOR_IMAGE_DIM: u32 = 256;
 
-/// Maximum `index.theme` inheritance depth to guard against cyclic theme definitions.
 const MAX_THEME_INHERIT_DEPTH: usize = 8;
 
-/// XCursor TOC chunk type for 32-bit premultiplied ARGB image frames (`XCURSOR_IMAGE_TYPE`).
 const XCURSOR_IMAGE_TYPE: u32 = 0xfffd_0002;
 
-/// Built-in default pointer fallback width.
 pub const FALLBACK_CURSOR_WIDTH: i32 = 16;
 
-/// Built-in default pointer fallback height.
 pub const FALLBACK_CURSOR_HEIGHT: i32 = 22;
 
-/// Computes the physical target cursor pixel size for a logical `base_size` on an output with
-/// fractional scale `scale_120` (in 1/120th units), clamped to `16..=256`.
 #[must_use]
 pub fn scaled_cursor_size_px(base_size: u32, scale_120: u32) -> u32 {
     ((f64::from(base_size) * f64::from(scale_120)) / 120.0)
@@ -57,33 +38,18 @@ pub fn scaled_cursor_size_px(base_size: u32, scale_120: u32) -> u32 {
         .clamp(f64::from(MIN_CURSOR_SIZE), f64::from(MAX_XCURSOR_IMAGE_DIM)) as u32
 }
 
-/// Resolved cursor sprite ready for both KMS hardware cursor upload (premultiplied LE ARGB8888 /
-/// BGRA bytes) and `StageBSceneHost` software cursor compositing (premultiplied RGBA8 bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorSprite {
-    /// Physical pixel width (`>= 1`).
     pub width: u32,
-    /// Physical pixel height (`>= 1`).
     pub height: u32,
-    /// Horizontal hotspot offset from the top-left corner in physical pixels.
     pub hotspot_x: i32,
-    /// Vertical hotspot offset from the top-left corner in physical pixels.
     pub hotspot_y: i32,
-    /// Logical width in compositor coordinate space (`>= 1`).
     pub logical_width: u32,
-    /// Logical height in compositor coordinate space (`>= 1`).
     pub logical_height: u32,
-    /// Horizontal hotspot offset from the top-left corner in logical pixels.
     pub logical_hotspot_x: i32,
-    /// Vertical hotspot offset from the top-left corner in logical pixels.
     pub logical_hotspot_y: i32,
-    /// Effective pixel density scale of this sprite buffer in 1/120th units (`120` = `1.0x`,
-    /// `180` = `1.5x`, `240` = `2.0x`), matching `width / logical_width`.
     pub scale_120: u32,
-    /// Premultiplied `RGBA8` pixels (`[R, G, B, A]` per pixel) for `wgpu` `ShmTextureCache`.
     pub rgba8_premul: Vec<u8>,
-    /// Premultiplied little-endian `ARGB8888` pixels (`[B, G, R, A]` per pixel) for DRM KMS
-    /// cursor dumb buffers and X11 `X11Wm::set_cursor`.
     pub argb8888_premul: Vec<u8>,
 }
 
@@ -143,8 +109,6 @@ impl CursorSprite {
         }
     }
 
-    /// Annotates this sprite with explicit logical dimensions and hotspots derived from its
-    /// physical pixel extents and fractional scale `scale_120` (clamped to `60..=480`).
     #[must_use]
     pub fn with_scale_120(mut self, scale_120: u32) -> Self {
         let clamped_scale = scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
@@ -165,9 +129,6 @@ impl CursorSprite {
         self
     }
 
-    /// Crisp nearest-neighbor integer upscaling (`1x..=4x`) that duplicates each pixel into an
-    /// exact `factor × factor` block while preserving logical dimensions and scaling physical
-    /// hotspots proportionally.
     #[must_use]
     pub fn scaled_nearest_integer(&self, factor: u32) -> Self {
         let src_w = self.width.max(1);
@@ -213,9 +174,6 @@ impl CursorSprite {
         }
     }
 
-    /// Bilinearly resamples this sprite (in premultiplied alpha space so transparent edges never
-    /// bleed dark fringes) to `(target_width, target_height)` (clamped to `1..=256`) and scales
-    /// `(hotspot_x, hotspot_y)` proportionally.
     #[must_use]
     pub fn scaled_bilinear(&self, target_width: u32, target_height: u32) -> Self {
         let src_w = self.width.max(1);
@@ -322,9 +280,6 @@ impl CursorSprite {
         }
     }
 
-    /// Rotates and/or flips this cursor sprite and remaps its physical and logical hotspots
-    /// according to the Wayland counter-clockwise [`OutputTransform`] convention, for KMS hardware
-    /// cursor planes that lack native rotation support.
     #[must_use]
     pub fn transformed(&self, transform: OutputTransform) -> Self {
         if transform == OutputTransform::Normal {
@@ -434,8 +389,6 @@ fn transformed_hotspot(
     map_pixel_coord((clamp(x, size.0), clamp(y, size.1)), size, transform)
 }
 
-/// Maps logical pixel coordinate `(x, y)` inside a `(w, h)` sprite into physical buffer
-/// coordinates under Wayland counter-clockwise [`OutputTransform`].
 const fn map_pixel_coord(
     (x, y): (u32, u32),
     (w, h): (u32, u32),
@@ -462,8 +415,6 @@ fn normalize_theme_name(raw: &str) -> String {
     }
 }
 
-/// Returns the effective cursor nominal size from `$XCURSOR_SIZE` (clamped to `16..=64`),
-/// defaulting to [`DEFAULT_CURSOR_SIZE`] (`24`).
 #[must_use]
 pub fn effective_cursor_size() -> u32 {
     std::env::var("XCURSOR_SIZE")
@@ -474,7 +425,6 @@ pub fn effective_cursor_size() -> u32 {
         })
 }
 
-/// Returns the effective XCursor theme name from `$XCURSOR_THEME`, falling back to `"default"`.
 #[must_use]
 pub fn effective_cursor_theme_name() -> String {
     std::env::var("XCURSOR_THEME")
@@ -484,14 +434,6 @@ pub fn effective_cursor_theme_name() -> String {
         .unwrap_or_else(|| "default".to_owned())
 }
 
-/// Resolves the effective `(theme_name, logical_size)` cursor configuration from explicit
-/// `input.toml` `[cursor]` settings with deterministic `$XCURSOR_THEME` / `$XCURSOR_SIZE`
-/// environment fallbacks and `16..=64` size clamping.
-///
-/// Precedence:
-/// 1. Non-empty `cfg.theme` / explicit `cfg.size` from `input.toml`
-/// 2. Non-empty `env_theme` / valid numeric `env_size` from the environment
-/// 3. Built-in defaults (`"default"`, [`DEFAULT_CURSOR_SIZE`] = `24`)
 #[must_use]
 pub fn effective_cursor_config_with_env(
     cfg: &CursorConfig,
@@ -517,10 +459,6 @@ pub fn effective_cursor_config_with_env(
     (theme, size)
 }
 
-/// Resolves the effective `(theme_name, logical_size)` cursor configuration from explicit
-/// `input.toml` `[cursor]` settings, falling back to `$XCURSOR_THEME` / `$XCURSOR_SIZE`
-/// environment variables and finally `"default"` / [`DEFAULT_CURSOR_SIZE`] (`24`), with size
-/// clamped to `16..=64`.
 #[must_use]
 pub fn effective_cursor_config(cfg: &CursorConfig) -> (String, u32) {
     let env_theme = std::env::var("XCURSOR_THEME").ok();
@@ -528,7 +466,6 @@ pub fn effective_cursor_config(cfg: &CursorConfig) -> (String, u32) {
     effective_cursor_config_with_env(cfg, env_theme.as_deref(), env_size.as_deref())
 }
 
-/// Maps an [`SsdCursorIcon`] (window titlebar / border hover) to its Wayland [`CursorIcon`].
 #[must_use]
 pub const fn ssd_cursor_to_cursor_icon(icon: SsdCursorIcon) -> CursorIcon {
     match icon {
@@ -546,8 +483,6 @@ pub const fn ssd_cursor_to_cursor_icon(icon: SsdCursorIcon) -> CursorIcon {
     }
 }
 
-/// Lazy in-memory cache resolving Wayland [`CursorIcon`]s to scale-aware system XCursor
-/// [`CursorSprite`]s with built-in crisp vector/pixel fallbacks and live hot-reload support.
 #[derive(Debug)]
 pub struct CursorThemeCache {
     theme_name: String,
@@ -565,7 +500,6 @@ impl Default for CursorThemeCache {
 }
 
 impl CursorThemeCache {
-    /// Creates a new [`CursorThemeCache`] configured from `$XCURSOR_THEME` and `$XCURSOR_SIZE`.
     #[must_use]
     pub fn from_env() -> Self {
         Self::new(
@@ -575,8 +509,6 @@ impl CursorThemeCache {
         )
     }
 
-    /// Creates a [`CursorThemeCache`] with explicit theme name, nominal logical pixel size, and
-    /// icon search directories (deterministic for tests).
     #[must_use]
     pub fn new(theme_name: String, base_size: u32, search_dirs: Vec<PathBuf>) -> Self {
         let normalized_theme = normalize_theme_name(&theme_name);
@@ -592,37 +524,26 @@ impl CursorThemeCache {
         }
     }
 
-    /// Returns the monotonically increasing reload generation counter (starts at `0` and
-    /// increments every time [`Self::reload`] updates the active theme or logical size).
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// Returns the resolved nominal logical cursor size in pixels (`base_size`).
     #[must_use]
     pub const fn target_size(&self) -> u32 {
         self.base_size
     }
 
-    /// Returns the configured base logical cursor size in pixels (at `1.0x` scale).
     #[must_use]
     pub const fn base_size(&self) -> u32 {
         self.base_size
     }
 
-    /// Returns the configured theme name.
     #[must_use]
     pub fn theme_name(&self) -> &str {
         &self.theme_name
     }
 
-    /// Reloads the cache for a new `(theme_name, target_size)` pair (`target_size` clamped to
-    /// `16..=64` and empty/whitespace `theme_name` normalized to `"default"`).
-    ///
-    /// Returns `false` if `(normalized_theme, clamped_size)` matches the active configuration;
-    /// otherwise updates the theme chain, clears all cached sprites, bumps [`Self::generation`],
-    /// and returns `true`.
     pub fn reload(&mut self, theme_name: String, target_size: u32) -> bool {
         let normalized_theme = normalize_theme_name(&theme_name);
         let clamped_size = target_size.clamp(MIN_CURSOR_SIZE, MAX_CURSOR_SIZE);
@@ -637,23 +558,10 @@ impl CursorThemeCache {
         true
     }
 
-    /// Looks up (or lazily loads and caches) the `1.0x` [`CursorSprite`] for `icon`.
     pub fn get(&mut self, icon: CursorIcon) -> &CursorSprite {
         self.get_for_scale(icon, 120)
     }
 
-    /// Looks up (or lazily loads and caches) the [`CursorSprite`] for `icon` at fractional output
-    /// scale `scale_120` (in 1/120th units, clamped to `60..=480`, e.g. `120` = `1.0x`,
-    /// `150` = `1.25x`, `180` = `1.5x`, `240` = `2.0x`).
-    ///
-    /// - For system XCursor themes, picks the closest native XCursor frame at
-    ///   `physical_nominal_px = ((target_size * clamped_scale_120) / 120.0).round()` (and only
-    ///   bilinearly resamples when the theme lacks an exact native frame for that physical size).
-    /// - For built-in fallback ASCII sprites, applies crisp nearest-neighbor integer upscaling
-    ///   (`((clamped_scale_120 + 119) / 120).clamp(1, 4)`) with proportionally scaled hotspots.
-    ///
-    /// Cache entries are keyed by `(icon, clamped_scale_120)` so distinct output scales never
-    /// collide on logical vs. physical metadata.
     pub fn get_for_scale(&mut self, icon: CursorIcon, scale_120: u32) -> &CursorSprite {
         let clamped_scale_120 = scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
         let key = (icon, clamped_scale_120);
@@ -668,7 +576,6 @@ impl CursorThemeCache {
             .or_insert_with(|| fallback_sprite_for_scale(icon, clamped_scale_120))
     }
 
-    /// Alias for [`Self::get_for_scale`] preserved for existing DRM and XWayland callers.
     pub fn get_scaled(&mut self, icon: CursorIcon, scale_120: u32) -> &CursorSprite {
         self.get_for_scale(icon, scale_120)
     }
@@ -815,8 +722,6 @@ fn read_theme_inherits(path: &Path) -> Option<Vec<String>> {
     None
 }
 
-/// Parses an XCursor binary file (`"Xcur"`) and returns the first image frame whose nominal size
-/// is closest to `target_size` (preferring sizes `<= target_size` on exact distance ties).
 #[must_use]
 pub fn parse_xcursor_best_frame(data: &[u8], target_size: u32) -> Option<CursorSprite> {
     parse_xcursor_best_frame_with_nominal(data, target_size).map(|(sprite, _)| sprite)
@@ -907,8 +812,6 @@ fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
-/// Generates a crisp built-in fallback [`CursorSprite`] for `icon` when no system XCursor theme
-/// file is available.
 #[must_use]
 pub fn fallback_cursor_sprite(icon: CursorIcon) -> CursorSprite {
     match icon {

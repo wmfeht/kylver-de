@@ -1,56 +1,28 @@
 // SPDX-License-Identifier: MIT
 
-//! Niri-style tabbed-column indicator strip compiler and pointer hit-tester.
-//!
-//! Compiles a [`kylver_core::TabStripSpec`] into sleek rounded capsule [`rune::render::Instance`]
-//! segments (`KIND_RECT`) positioned along the configured window edge (`Left`, `Right`, `Top`, or
-//! `Bottom`, inside or outside the column rect) alongside window-relative [`kylver_core::Rect`]
-//! hit-test regions so clicks switch tabs directly.
-
 use kylver_core::{Rect, TabEntrySpec, TabPosition, TabStripSpec, WindowId};
 use kylver_kit::KylverLook;
 use rune::render::{Instance, KIND_RECT, NO_CLIP};
 
-/// Cross-axis capsule thickness in logical pixels.
 pub const TAB_BAR_THICKNESS_PX: u32 = 4;
-/// Spacing between adjacent tab capsules in logical pixels.
 pub const TAB_SEGMENT_GAP_PX: f32 = 4.0;
-/// Distance between the window edge and the tab indicator bar in logical pixels.
 pub const TAB_EDGE_OFFSET_PX: i32 = 5;
-/// Default fraction of the window edge spanned by the centered tab indicator strip.
 pub const TAB_TOTAL_PROPORTION: f32 = 0.5;
-/// Anti-aliasing surface padding in logical pixels on every side of the capsule strip.
 const AA_PAD_PX: u32 = 1;
-/// Minimum per-segment main-axis length before clamping to the available window edge.
 const MIN_SEGMENT_LEN_PX: f32 = 12.0;
-/// Opacity applied to inactive non-urgent tab capsules.
 const INACTIVE_TAB_OPACITY: f32 = 0.50;
 
-/// Compiled Rune GPU payload and click hit-test geometry for a tabbed column's indicator strip.
 #[derive(Debug, Clone)]
 pub struct CompiledTabIndicator {
-    /// Target decoration texture width in logical pixels.
     pub width: u32,
-    /// Target decoration texture height in logical pixels.
     pub height: u32,
-    /// Horizontal offset relative to the window's `clip_rect` top-left (may be negative when
-    /// rendered outside the left edge).
     pub offset_x: i32,
-    /// Vertical offset relative to the window's `clip_rect` top-left (may be negative when
-    /// rendered outside the top edge).
     pub offset_y: i32,
-    /// Deterministic 64-bit content hash for zero-redraw GPU surface caching.
     pub cache_key: u64,
-    /// Direct 128-byte Rune `KIND_RECT` capsule instances ready for `DecorationRenderHost`.
     pub instances: Vec<Instance>,
-    /// Per-tab hit-test rectangles relative to the window's `clip_rect` top-left.
     pub segments: Vec<(WindowId, Rect)>,
 }
 
-/// Compiles a [`TabStripSpec`] for a window of pixel size `(window_w, window_h)` using `look` at
-/// `theme_revision`.
-///
-/// Returns `None` if `spec.tabs` is empty or either window dimension is zero.
 #[must_use]
 pub fn compile_tab_indicator(
     spec: &TabStripSpec,
@@ -234,8 +206,6 @@ impl SegmentLayout {
     }
 }
 
-/// Hit-tests a window-local pointer coordinate `(local_x, local_y)` (relative to the window's
-/// `clip_rect` top-left) against `compiled.segments`, returning the clicked tab's [`WindowId`].
 #[must_use]
 pub fn hit_test_tab_segment(
     compiled: &CompiledTabIndicator,

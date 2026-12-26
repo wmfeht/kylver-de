@@ -1,59 +1,29 @@
 // SPDX-License-Identifier: MIT
 
-//! Hardware DRM/KMS CRTC Color Transformation Matrix (CTM) offload for Night Light.
-//!
-//! Linux DRM/KMS CRTCs expose an optional `"CTM"` blob property accepting a 3×3 RGB color
-//! conversion matrix (`struct drm_color_ctm { __u64 matrix[9]; }`) encoded in **S31.32
-//! sign-magnitude** fixed-point format. Offloading color-temperature / Night Light transforms to
-//! CRTC hardware keeps zero-copy fullscreen Direct Scanout active (`0` GPU compositing passes)
-//! while Night Light is enabled.
-//!
-//! This module is 100% safe Rust (zero `unsafe`).
-
 use anyhow::{Context, bail};
 use smithay::reexports::drm::control::{Device as ControlDevice, crtc, property};
 use tracing::{debug, warn};
 
-/// Neutral D65 daylight color temperature in Kelvin (`6500 K`), corresponding to the exact
-/// identity [`ColorTransformMatrix::IDENTITY`].
 pub const NEUTRAL_TEMPERATURE_K: u32 = 6500;
 
-/// Minimum supported color temperature in Kelvin (`1500 K`, deep candlelight).
 pub const MIN_TEMPERATURE_K: u32 = 1500;
 
-/// Maximum supported color temperature in Kelvin (`10000 K`, cool overcast sky).
 pub const MAX_TEMPERATURE_K: u32 = 10_000;
 
-/// Exact byte size of Linux KMS `struct drm_color_ctm { __u64 matrix[9]; }`.
 pub const DRM_CTM_BLOB_BYTE_LEN: usize = 72;
 
-/// Sign bit (bit 63) in Linux DRM S31.32 sign-magnitude fixed-point encoding.
 const DRM_S31_32_SIGN_BIT: u64 = 1_u64 << 63;
 
-/// Maximum representable unsigned magnitude (`2^63 - 1`) in Linux DRM S31.32 fixed-point encoding.
 const DRM_S31_32_MAX_MAGNITUDE: u64 = DRM_S31_32_SIGN_BIT - 1;
 
-/// Fixed-point fractional scale (`2^32`, exact in IEEE 754 `f64`).
 const DRM_S31_32_FRAC_SCALE: f64 = 4_294_967_296.0;
 
-/// Exact IEEE 754 `f64` value of `2^63` used to clamp rounded magnitudes before integer conversion.
 const TWO_POW_63_F64: f64 = 9_223_372_036_854_775_808.0;
 
-/// Tolerance used by [`ColorTransformMatrix::is_identity`] (~4× S31.32 LSB `2^-32 ≈ 2.33e-10`).
 const IDENTITY_EPSILON: f64 = 1e-9;
 
-/// Row-major 3×3 RGB color transformation matrix for Linux DRM CRTC `CTM` hardware offload.
-///
-/// The matrix maps linear input RGB to output RGB according to the Linux KMS UAPI convention:
-///
-/// ```text
-/// | R_out |   | m[0]  m[1]  m[2] |   | R_in |
-/// | G_out | = | m[3]  m[4]  m[5] | * | G_in |
-/// | B_out |   | m[6]  m[7]  m[8] |   | B_in |
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorTransformMatrix {
-    /// Row-major 3×3 matrix entries `[r_r, r_g, r_b, g_r, g_g, g_b, b_r, b_g, b_b]`.
     pub matrix: [f64; 9],
 }
 
@@ -64,12 +34,10 @@ impl Default for ColorTransformMatrix {
 }
 
 impl ColorTransformMatrix {
-    /// Exact 3×3 identity matrix (no color modification).
     pub const IDENTITY: Self = Self {
         matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
     };
 
-    /// Constructs a diagonal color transformation matrix applying per-channel RGB gains.
     #[must_use]
     pub const fn from_rgb_gains(r: f64, g: f64, b: f64) -> Self {
         Self {
@@ -77,16 +45,6 @@ impl ColorTransformMatrix {
         }
     }
 
-    /// Computes a diagonal RGB color-temperature matrix for `kelvin` using Tanner Helland's
-    /// blackbody RGB approximation normalized to neutral white at [`NEUTRAL_TEMPERATURE_K`]
-    /// (`6500 K`).
-    ///
-    /// - Inputs outside [`MIN_TEMPERATURE_K`]..=[`MAX_TEMPERATURE_K`] are clamped cleanly.
-    /// - `from_kelvin(6500)` returns exact [`Self::IDENTITY`].
-    /// - Warmer temperatures (`< 6500 K`) preserve full red (`1.0`) and smoothly attenuate green
-    ///   and blue without ever clipping any gain above `1.0`.
-    /// - Cooler temperatures (`> 6500 K`) normalize against the maximum relative channel so all
-    ///   gains remain strictly bounded within `[0.0, 1.0]`.
     #[must_use]
     pub fn from_kelvin(kelvin: u32) -> Self {
         let clamped = kelvin.clamp(MIN_TEMPERATURE_K, MAX_TEMPERATURE_K);
@@ -111,8 +69,6 @@ impl ColorTransformMatrix {
         Self::from_rgb_gains(r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
     }
 
-    /// Returns `true` if every entry matches [`Self::IDENTITY`] within fixed-point precision
-    /// (`1e-9`). Returns `false` if any entry is `NaN` or non-finite.
     #[must_use]
     pub fn is_identity(&self) -> bool {
         self.matrix
@@ -121,21 +77,16 @@ impl ColorTransformMatrix {
             .all(|(val, id)| (val - id).abs() <= IDENTITY_EPSILON)
     }
 
-    /// Encodes all 9 matrix entries as Linux DRM S31.32 sign-magnitude `u64` words.
     #[must_use]
     pub fn to_drm_ctm_words(&self) -> [u64; 9] {
         self.matrix.map(encode_drm_s31_32)
     }
 
-    /// Serializes this matrix into the exact 72-byte little-endian payload expected by Linux KMS
-    /// `DRM_IOCTL_MODE_CREATEPROPBLOB` (`struct drm_color_ctm { __u64 matrix[9]; }`).
     #[must_use]
     pub fn to_drm_ctm_blob(&self) -> [u8; DRM_CTM_BLOB_BYTE_LEN] {
         drm_ctm_words_to_blob(self.to_drm_ctm_words())
     }
 
-    /// Converts this 3×3 matrix into row-major `f32` entries for GPU shader CTM fallback
-    /// (`kylver_gpu::SceneFrame::color_matrix` / `OutputRenderTargetSpec::color_matrix`).
     #[must_use]
     pub fn to_f32_array(&self) -> [f32; 9] {
         #[expect(
@@ -146,7 +97,6 @@ impl ColorTransformMatrix {
     }
 }
 
-/// Serializes 9 encoded Linux DRM S31.32 words into the 72-byte little-endian kernel blob payload.
 fn drm_ctm_words_to_blob(words: [u64; 9]) -> [u8; DRM_CTM_BLOB_BYTE_LEN] {
     let mut blob = [0_u8; DRM_CTM_BLOB_BYTE_LEN];
     for (idx, word) in words.into_iter().enumerate() {
@@ -156,8 +106,6 @@ fn drm_ctm_words_to_blob(words: [u64; 9]) -> [u8; DRM_CTM_BLOB_BYTE_LEN] {
     blob
 }
 
-/// Tanner Helland's empirical blackbody RGB approximation returning unnormalized `[0.0, 255.0]`
-/// channels for a clamped color temperature in Kelvin.
 fn blackbody_rgb_255(kelvin: u32) -> (f64, f64, f64) {
     let temp = f64::from(kelvin) / 100.0;
 
@@ -188,21 +136,6 @@ fn blackbody_rgb_255(kelvin: u32) -> (f64, f64, f64) {
     )
 }
 
-/// Encodes an `f64` into Linux KMS DRM `drm_color_ctm` **S31.32 sign-magnitude** fixed-point
-/// format.
-///
-/// # Format Details
-/// Linux DRM `CTM` uses **sign-magnitude** encoding, **not** two's complement:
-/// - Bit 63 (`1 << 63`): sign bit (`1` for negative, `0` for non-negative).
-/// - Bits `62..0`: unsigned magnitude `round(|value| * 2^32)` clamped to `(1 << 63) - 1`.
-///
-/// For example, `-1.0` encodes as `(1u64 << 63) | (1u64 << 32)` (`0x8000_0001_0000_0000`).
-///
-/// # Edge Cases
-/// - `NaN`, `+0.0`, `-0.0`, and values whose magnitude rounds to `0` encode as `0` (never negative
-///   zero).
-/// - `+Inf` / `-Inf` and out-of-range finite magnitudes clamp safely to `(1 << 63) - 1` with the
-///   appropriate sign bit.
 #[must_use]
 pub fn encode_drm_s31_32(value: f64) -> u64 {
     if value.is_nan() || value == 0.0 {
@@ -238,7 +171,6 @@ pub fn encode_drm_s31_32(value: f64) -> u64 {
     }
 }
 
-/// Decodes a Linux KMS DRM S31.32 sign-magnitude fixed-point `u64` back into `f64`.
 #[must_use]
 pub fn decode_drm_s31_32(raw: u64) -> f64 {
     let negative = (raw & DRM_S31_32_SIGN_BIT) != 0;
@@ -254,12 +186,6 @@ pub fn decode_drm_s31_32(raw: u64) -> f64 {
     if negative { -value } else { value }
 }
 
-/// Safe controller managing the DRM/KMS CRTC `"CTM"` property and its property blob lifecycle.
-///
-/// Deduplicates unchanged matrices (issuing zero ioctls on steady frames), cleans up newly created
-/// blobs on `set_property` errors so kernel blobs never leak, and releases superseded blobs only
-/// after the replacement commit succeeds. Intentionally does not implement `Clone` so ownership of
-/// the active kernel property blob ID (`active_blob`) remains unique.
 #[derive(Debug)]
 pub struct DrmCtmController {
     ctm_property: Option<property::Handle>,
@@ -274,7 +200,6 @@ impl Default for DrmCtmController {
 }
 
 impl DrmCtmController {
-    /// Returns a no-op controller representing a CRTC without hardware `"CTM"` support.
     #[must_use]
     pub const fn unsupported() -> Self {
         Self {
@@ -284,10 +209,6 @@ impl DrmCtmController {
         }
     }
 
-    /// Probes `crtc` on `drm` for a mutable blob `"CTM"` property.
-    ///
-    /// Returns [`Self::unsupported`] if the CRTC does not expose a writable `"CTM"` blob property
-    /// or if querying CRTC properties fails.
     #[must_use]
     pub fn probe(drm: &impl ControlDevice, crtc: crtc::Handle) -> Self {
         let Ok(props) = drm.get_properties(crtc) else {
@@ -338,40 +259,26 @@ impl DrmCtmController {
         Self::unsupported()
     }
 
-    /// Returns `true` if this CRTC supports hardware CTM offload.
     #[must_use]
     pub const fn supported(&self) -> bool {
         self.ctm_property.is_some()
     }
 
-    /// Returns the probed `"CTM"` property handle, if hardware CTM is supported.
     #[must_use]
     pub const fn ctm_property(&self) -> Option<property::Handle> {
         self.ctm_property
     }
 
-    /// Returns the currently active kernel property blob ID created by this controller, if any.
     #[must_use]
     pub const fn active_blob_id(&self) -> Option<u64> {
         self.active_blob
     }
 
-    /// Returns `true` if a non-identity hardware CTM blob is currently active on the CRTC.
     #[must_use]
     pub const fn is_active(&self) -> bool {
         self.active_blob.is_some()
     }
 
-    /// Applies the color-temperature matrix for `kelvin` to `crtc` via its hardware `"CTM"`
-    /// property.
-    ///
-    /// Returns `Ok(true)` if hardware CTM was applied (or was already up to date with zero
-    /// ioctls), keeping fullscreen Direct Scanout eligible (`has_ctm_color_override = false`).
-    /// Returns `Ok(false)` if this CRTC does not support hardware CTM.
-    ///
-    /// # Errors
-    /// Returns an error if creating the DRM property blob or setting the CRTC `"CTM"` property
-    /// fails. Any newly created blob is destroyed before returning the error.
     pub fn apply_kelvin(
         &mut self,
         drm: &impl ControlDevice,
@@ -381,19 +288,6 @@ impl DrmCtmController {
         self.apply_matrix(drm, crtc, ColorTransformMatrix::from_kelvin(kelvin))
     }
 
-    /// Applies `ctm` to `crtc` via its hardware `"CTM"` property.
-    ///
-    /// - Returns `Ok(false)` immediately (0 ioctls) when hardware CTM is unsupported.
-    /// - Returns `Ok(true)` immediately (0 ioctls) when `ctm` encodes to the same S31.32 matrix
-    ///   currently active on the CRTC.
-    /// - When `ctm.is_identity()`, sets the `"CTM"` property to `0` (null blob bypass) and
-    ///   destroys any prior owned blob.
-    /// - Otherwise creates a new property blob, commits it via `set_property`, and destroys the
-    ///   previous owned blob only after `set_property` succeeds (cleaning up the new blob on error
-    ///   so kernel blobs never leak).
-    ///
-    /// # Errors
-    /// Returns an error if creating the property blob or applying the `"CTM"` property fails.
     pub fn apply_matrix(
         &mut self,
         drm: &impl ControlDevice,
@@ -507,11 +401,6 @@ impl DrmCtmController {
         }
     }
 
-    /// Clears any active CTM property on `crtc` back to bypass identity (`0`) and destroys any
-    /// owned kernel blob (intended for VT switch pause and compositor shutdown).
-    ///
-    /// Invalidates cached deduplication state so a subsequent [`Self::apply_kelvin`] or
-    /// [`Self::apply_matrix`] after VT resume re-programs the CRTC hardware cleanly.
     pub fn reset(&mut self, drm: &impl ControlDevice, crtc: crtc::Handle) {
         let Some(prop) = self.ctm_property else {
             return;
@@ -537,9 +426,6 @@ impl DrmCtmController {
         self.applied_words = None;
     }
 
-    /// Records that an atomic modeset commit cleared `"CTM"` to bypass identity (`0`), destroying
-    /// any owned kernel blob and priming the deduplication cache so steady-state HDR ticks issue
-    /// zero legacy `set_property` ioctls.
     pub fn mark_cleared_atomically(&mut self, drm: &impl ControlDevice) {
         if self.ctm_property.is_none() {
             return;

@@ -207,8 +207,6 @@ impl RuneSurfaceHarness {
         self.pump();
     }
 
-    /// Commits one full-surface rect rendered at `scale_120` (physical-pixel instances),
-    /// declaring that scale first.
     fn commit_solid_rect_at_scale(&mut self, fill: [f32; 4], scale_120: u32) {
         let scale = scale_120 as f32 / 120.0;
         let inst = Instance {

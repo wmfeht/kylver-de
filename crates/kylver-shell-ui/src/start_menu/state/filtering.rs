@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Query editing, command completion and ranked provider results.
-
 use kylver_services::launcher::{
     DisplayRow, ProviderRegistry, RowSection, parse_command_runner_query,
 };
@@ -23,14 +21,12 @@ pub struct ProviderResultBatch<'a> {
 }
 
 impl StartMenuState {
-    /// Replaces the search [`ProviderRegistry`] on this state and rebuilds ranked search rows.
     #[must_use]
     pub fn with_provider_registry(mut self, registry: ProviderRegistry) -> Self {
         self.set_provider_registry(registry);
         self
     }
 
-    /// Replaces the active search [`ProviderRegistry`] in place and rebuilds ranked search rows.
     pub fn set_provider_registry(&mut self, registry: ProviderRegistry) {
         let saved = self.capture_pane_selection(Pane::Search);
         let active_search = self.active_pane() == Pane::Search;
@@ -110,13 +106,11 @@ impl StartMenuState {
         self.runtime_extras.provider_diagnostics = diagnostics;
     }
 
-    /// Returns `true` when the live search query is non-empty (activating full-width ranked search).
     #[must_use]
     pub fn is_searching(&self) -> bool {
         !self.query.text.trim().is_empty()
     }
 
-    /// Returns `true` when the `>` command runner mode is enabled and active for the current query.
     #[must_use]
     pub fn is_command_mode(&self) -> bool {
         self.config.enable_command_runner && parse_command_runner_query(&self.query.text).is_some()
@@ -201,7 +195,6 @@ impl StartMenuState {
         true
     }
 
-    /// Returns the currently highlighted [`SearchRow`] when search mode is active.
     #[must_use]
     pub fn selected_search_row(&self) -> Option<&SearchRow> {
         if self.is_searching() {
@@ -212,13 +205,11 @@ impl StartMenuState {
         }
     }
 
-    /// Replaces the live search query text programmatically and rebuilds ranked search results.
     pub fn set_query(&mut self, query: &str) {
         self.query = TextEdit::new(query);
         self.on_query_changed();
     }
 
-    /// Clears the active search query and returns focus to the underlying Home or Browse view.
     pub fn clear_query(&mut self, tx: Option<&mut Tx>) {
         if self.query.text.is_empty() {
             return;
@@ -238,7 +229,6 @@ impl StartMenuState {
         }
     }
 
-    /// Deletes the trailing word from the search query (`Ctrl+W`).
     pub fn delete_query_word(&mut self, mut tx: Option<&mut Tx>) {
         if self.query.text.is_empty() {
             return;
@@ -257,7 +247,6 @@ impl StartMenuState {
         }
     }
 
-    /// Appends text into [`Self::query`] (used when keys arrive before `text_input` gains focus).
     pub fn append_query_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -267,7 +256,6 @@ impl StartMenuState {
         self.set_query(&next);
     }
 
-    /// Removes the last Unicode scalar value from [`Self::query`].
     pub fn pop_query_char(&mut self) -> bool {
         self.pop_query_char_with_tx(None)
     }
@@ -283,7 +271,6 @@ impl StartMenuState {
         true
     }
 
-    /// Called whenever [`Self::query`] changes to update ranked search results and reset selection.
     pub fn on_query_changed(&mut self) {
         self.on_query_changed_with_tx(None);
     }
@@ -469,9 +456,6 @@ impl StartMenuState {
         });
     }
 
-    /// Completes the highlighted `$PATH` executable or history item (or the top-ranked completion
-    /// when the primary `cmd.run` row is highlighted) into [`Self::query`] as `"> <command> "`
-    /// while in `>` command runner mode. Returns `true` when the query was updated.
     pub fn complete_command_runner(&mut self, tx: Option<&mut Tx>) -> bool {
         let Some(command) = self.command_completion_target() else {
             return false;

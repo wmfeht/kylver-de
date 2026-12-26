@@ -3,8 +3,6 @@
 use super::*;
 
 const LOADED_MODULES_KEY: &str = "__kylver_ext_loaded_modules";
-/// Registers a sandboxed `require(module_name)` that strictly resolves `.luau` files inside
-/// `ext_root`.
 pub(super) fn register_sandboxed_require(lua: &Lua, ext_root: &Path) -> mlua::Result<Function> {
     lua.set_named_registry_value(LOADED_MODULES_KEY, lua.create_table()?)?;
     let canonical_root = std::fs::canonicalize(ext_root).map_err(|e| {

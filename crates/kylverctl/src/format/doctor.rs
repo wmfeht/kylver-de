@@ -1,17 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! Group diagnostic checks in report order.
-
 use std::fmt::Write as _;
 
 use anyhow::Result;
 
 use crate::doctor::{CheckStatus, DoctorCheck, DoctorReport};
 
-/// Formats a [`DoctorReport`] for stdout as either pretty-printed JSON or grouped human diagnostics.
-///
-/// # Errors
-/// Returns an error if JSON serialization fails.
 pub fn format_doctor_report(report: &DoctorReport, json: bool) -> Result<String> {
     if json {
         return report.to_json_pretty();

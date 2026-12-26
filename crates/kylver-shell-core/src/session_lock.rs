@@ -1,20 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! GPU-free native Wayland `ext-session-lock-v1` + Linux-PAM session locker runtime.
-//!
-//! Provides:
-//! - [`LockStateMachine`]: Pure, headless-testable state machine enforcing the strict
-//!   `is_secure()` invariant (`ext_session_lock_v1::Event::Locked` AND every connected output has
-//!   committed at least one rendered lock surface frame).
-//! - [`WallpaperBackdrop`]: Bounded still-image wallpaper loader and multi-pass box blur cache
-//!   (`MAX_WALLPAPER_FILE_BYTES = 64 MiB`, `MAX_WALLPAPER_DIM = 16384`,
-//!   `MAX_WALLPAPER_DECODE_ALLOC = 256 MiB`, video extension guard, LRU eviction).
-//! - [`LockShakeAnimation`] and [`PowerConfirmState`]: Pure state helpers for the 320 ms damped
-//!   error shake animation and 4-second double-tap confirmation on Reboot/Shutdown pills.
-//! - [`NativeSessionLocker`]: Self-contained `calloop` + `WaylandSource` client running on an
-//!   isolated `wayland_client::Connection` with `CpuPanelRuntime` (`FontSmoothing::Off`) over
-//!   `kylver_rune_surface_v1` `memfd` rings (0 MiB GPU) and an automatic `wl_shm` fallback.
-
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::os::fd::AsFd;
@@ -94,81 +79,49 @@ pub use media::*;
 pub use state::*;
 pub use view::*;
 
-/// Maximum target output render dimension accepted for blurred wallpaper preparation and lock
-/// surface configures.
 pub const MAX_TARGET_RENDER_DIM: u32 = 16_384;
 
-/// Default deadline waiting for `kylver_rune_surface_v1.frame_done` before assuming a rejected
-/// ring/commit and recovering via gradient-only Rune or `wl_shm` fallback.
 pub const DEFAULT_RUNE_FRAME_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Returns `true` if `ext_session_lock_surface_v1::Event::Configure` dimensions are non-zero and
-/// within [`MAX_TARGET_RENDER_DIM`].
 #[must_use]
 pub const fn is_valid_lock_configure_dimensions(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && width <= MAX_TARGET_RENDER_DIM && height <= MAX_TARGET_RENDER_DIM
 }
 
-/// Maximum XKB keymap payload size read safely from a compositor-provided keymap FD (16 MiB).
 const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default keyboard repeat rate in characters per second before `wl_keyboard.repeat_info`.
 const DEFAULT_KEY_REPEAT_RATE: i32 = 25;
 
-/// Default keyboard repeat initial delay in milliseconds before `wl_keyboard.repeat_info`.
 const DEFAULT_KEY_REPEAT_DELAY_MS: i32 = 400;
 
-/// Frame pacing tick (~60 Hz) active ONLY while error shake or power confirmation countdown runs.
 const ANIMATION_TICK: Duration = Duration::from_millis(16);
 
-/// Bounded deadline waiting for `wl_display.sync` completion after `unlock_and_destroy`.
 const UNLOCK_SYNC_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Errors returned by [`NativeSessionLocker::run`] and [`NativeSessionLocker::run_with_connection`].
 #[derive(Debug, Error)]
 pub enum SessionLockError {
-    /// PAM authentication service is not configured on this host.
     #[error("PAM authentication service is not configured")]
     MissingPam,
-    /// Failed to connect to the Wayland display.
     #[error("failed to connect to Wayland display: {0}")]
     Connect(#[from] wayland_client::ConnectError),
-    /// Dispatching or roundtripping the Wayland event queue failed.
     #[error("Wayland dispatch error: {0}")]
     Dispatch(#[from] wayland_client::DispatchError),
-    /// Wayland socket I/O error.
     #[error("Wayland backend error: {0}")]
     Backend(#[from] wayland_client::backend::WaylandError),
-    /// Required Wayland global was not advertised by the compositor.
     #[error("Wayland compositor does not advertise `{global}`")]
-    MissingGlobal {
-        /// Name of the missing Wayland global interface.
-        global: &'static str,
-    },
-    /// `calloop` event loop initialization or dispatch error.
+    MissingGlobal { global: &'static str },
     #[error("session lock event loop error: {0}")]
     EventLoop(#[from] calloop::Error),
-    /// Failed to spawn the dedicated PAM worker thread.
     #[error("failed to spawn PAM worker thread: {0}")]
     PamWorker(std::io::Error),
-    /// Creating or stepping a CPU-only Rune panel runtime failed.
     #[error("lock screen panel runtime error: {0}")]
     PanelRuntime(#[from] PanelRuntimeError),
-    /// Compositor emitted `ext_session_lock_v1::Event::Finished` before confirming `Locked`.
     #[error("compositor rejected or finished session lock before locking")]
     CompositorFinishedBeforeLock,
 }
 
-// ================================================================================================
 // NativeSessionLocker Wayland Client (kylver_rune_surface_v1 + wl_shm fallback)
-// ================================================================================================
 
-/// Self-contained GPU-free native Wayland `ext-session-lock-v1` + Linux-PAM session locker.
-///
-/// Opens an isolated `wayland_client::Connection`, binds `ext_session_lock_manager_v1` and
-/// `kylver_rune_surface_manager_v1` (falling back automatically to `wl_shm` when running on a
-/// third-party compositor), drives CPU-only [`CpuPanelRuntime`] (`FontSmoothing::Off`) per output,
-/// and dispatches submitted credentials off-thread through [`PamAuthWorker`].
 #[derive(Clone)]
 pub struct NativeSessionLocker {
     state: Arc<Mutex<LockStateMachine>>,
@@ -188,16 +141,12 @@ impl Default for NativeSessionLocker {
 }
 
 impl NativeSessionLocker {
-    /// Creates a [`NativeSessionLocker`] using the default system PAM service (`kylver-lock` ->
-    /// `login`) and [`LockRuntimeConfig::default`].
     #[must_use]
     pub fn new() -> Self {
         let auth = Arc::new(SystemPamAuthenticator::with_default_service());
         Self::with_authenticator(auth, LockRuntimeConfig::default())
     }
 
-    /// Creates a [`NativeSessionLocker`] with an explicit [`PamAuthenticator`] (for example
-    /// [`kylver_services::MockPamAuthenticator`] in headless tests) and [`LockRuntimeConfig`].
     #[must_use]
     pub fn with_authenticator(
         authenticator: Arc<dyn PamAuthenticator>,
@@ -218,43 +167,35 @@ impl NativeSessionLocker {
         }
     }
 
-    /// Overrides the Rune view function rendered onto each lock surface (e.g.
-    /// `kylver_shell_ui::lock_screen::lock_screen_view`).
     #[must_use]
     pub const fn with_view(mut self, view_fn: LockViewFn) -> Self {
         self.view_fn = view_fn;
         self
     }
 
-    /// Installs a font-registration callback applied to every per-output [`CpuPanelRuntime`].
     #[must_use]
     pub fn with_font_setup(mut self, font_setup: LockFontSetupFn) -> Self {
         self.font_setup = Some(font_setup);
         self
     }
 
-    /// Overrides the executor invoked when a quick power pill triggers (useful for tests).
     #[must_use]
     pub fn with_power_executor(mut self, power_executor: LockPowerExecutor) -> Self {
         self.power_executor = power_executor;
         self
     }
 
-    /// Overrides the timeout waiting for `kylver_rune_surface_v1.frame_done` before triggering
-    /// automatic gradient-only / `wl_shm` fallback recovery (useful for deterministic tests).
     #[must_use]
     pub const fn with_frame_ack_timeout(mut self, timeout: Duration) -> Self {
         self.frame_ack_timeout = timeout;
         self
     }
 
-    /// Returns a shared handle to the underlying [`LockStateMachine`].
     #[must_use]
     pub fn state(&self) -> Arc<Mutex<LockStateMachine>> {
         Arc::clone(&self.state)
     }
 
-    /// Returns a snapshot of current lock status.
     #[must_use]
     pub fn status(&self) -> LockStatusSnapshot {
         self.state
@@ -263,7 +204,6 @@ impl NativeSessionLocker {
             .status_snapshot()
     }
 
-    /// Returns the JSON status payload for IPC / Luau `shell.lock.status()`.
     #[must_use]
     pub fn status_json(&self) -> String {
         self.state
@@ -272,7 +212,6 @@ impl NativeSessionLocker {
             .status_json()
     }
 
-    /// Returns `"true"` if locked or locking, `"false"` otherwise.
     #[must_use]
     pub fn is_locked_reply(&self) -> &'static str {
         self.state
@@ -281,24 +220,12 @@ impl NativeSessionLocker {
             .is_locked_reply()
     }
 
-    /// Connects to the active Wayland display (`WAYLAND_SOCKET` / `WAYLAND_DISPLAY`) on a fresh
-    /// isolated [`Connection`] and runs the session lock until authenticated unlock or error.
-    ///
-    /// # Errors
-    /// Returns [`SessionLockError`] if PAM is unconfigured, Wayland connection/globals fail, or
-    /// the compositor rejects the session lock before confirming `Locked`.
     pub fn run(&self) -> Result<(), SessionLockError> {
         let conn = Connection::connect_to_env()?;
         let _ = fcntl_setfd(conn.as_fd(), FdFlags::CLOEXEC);
         self.run_with_connection(conn)
     }
 
-    /// Runs the native session locker on an explicit [`wayland_client::Connection`] (enabling
-    /// deterministic headless socketpair tests with [`kylver_services::MockPamAuthenticator`]).
-    ///
-    /// # Errors
-    /// Returns [`SessionLockError`] if PAM is unconfigured, required globals are missing, or the
-    /// compositor finishes the lock before confirming `Locked`.
     pub fn run_with_connection(&self, conn: Connection) -> Result<(), SessionLockError> {
         self.begin_lock()?;
         let (wake_tx, wake_rx) = channel::channel::<LockerEvent>();
@@ -383,7 +310,6 @@ struct OutputInfo {
 }
 
 impl LockStateMachine {
-    /// Registers or updates a connected `wl_output`.
     pub fn on_output_added(&mut self, output_id: u32, name: String, width: u32, height: u32) {
         self.register_output(OutputInfo {
             output_id,
@@ -395,7 +321,6 @@ impl LockStateMachine {
 }
 
 impl LockSurfaceState {
-    /// Creates a new [`LockSurfaceState`] for a lock output.
     #[must_use]
     pub fn new(
         output_id: u32,

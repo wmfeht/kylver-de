@@ -1,20 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Standard `zwlr_gamma_control_v1` (v1) protocol server and pure Gamma ↔ Night Light
-//! [`ColorControlArbiter`].
-//!
-//! This module implements:
-//! - Safe [`GammaLut`] storage with identity ramp construction and Linux DRM/KMS
-//!   `struct drm_color_lut` blob serialization (`8` bytes/entry).
-//! - Exclusive per-[`OutputId`] `zwlr_gamma_control_v1` ownership, bounded non-blocking `set_gamma`
-//!   file-descriptor validation (`MAX_GAMMA_LUT_SIZE = 4096`), and automatic reset/Night Light
-//!   resume notifications on destroy, client disconnect, or output disable/removal.
-//! - Pure [`resolve_output_color_policy`] / [`ColorControlArbiter`] arbitrating between external
-//!   gamma clients (`wlsunset`, `gammastep`, `colord`) and built-in Night Light (`CTM` hardware
-//!   offload vs GPU shader fallback).
-//!
-//! This module is 100% safe Rust (zero `unsafe`).
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
@@ -44,54 +29,29 @@ use crate::{
     state::KylverState,
 };
 
-/// Upper safety bound on the number of entries per RGB channel ramp accepted by `set_gamma`.
 pub const MAX_GAMMA_LUT_SIZE: usize = 4096;
 
-/// Default gamma LUT ramp length advertised when an output has not had a hardware CRTC
-/// `"GAMMA_LUT_SIZE"` explicitly reported (e.g. headless/nested backends).
 pub const DEFAULT_GAMMA_LUT_SIZE: u32 = 256;
 
-/// Byte size of a single Linux KMS `struct drm_color_lut { __u16 red, green, blue, reserved; }`.
 pub const DRM_COLOR_LUT_ENTRY_BYTES: usize = 8;
 
-/// Monotonic identifier assigned to each `zwlr_gamma_control_v1` protocol resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GammaControlId(u64);
 
-/// 16-bit per-channel RGB gamma lookup table (`red`, `green`, `blue` ramps of equal length `size`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GammaLut {
-    /// Number of entries in each channel ramp (`1..=MAX_GAMMA_LUT_SIZE`).
     pub size: usize,
-    /// Red channel 16-bit ramp values.
     pub red: Vec<u16>,
-    /// Green channel 16-bit ramp values.
     pub green: Vec<u16>,
-    /// Blue channel 16-bit ramp values.
     pub blue: Vec<u16>,
 }
 
-/// Validation or I/O error returned while decoding a `zwlr_gamma_control_v1::set_gamma` payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GammaLutError {
-    /// Ramp size is zero or exceeds [`MAX_GAMMA_LUT_SIZE`].
-    InvalidSize {
-        /// Requested ramp size.
-        size: usize,
-    },
-    /// Supplied byte buffer or file descriptor length did not equal `3 * size * 2` bytes.
-    InvalidByteLength {
-        /// Expected exact payload length in bytes.
-        expected: usize,
-        /// Observed byte length.
-        actual: usize,
-    },
-    /// Non-regular file descriptor would block before supplying all required gamma bytes.
+    InvalidSize { size: usize },
+    InvalidByteLength { expected: usize, actual: usize },
     WouldBlock,
-    /// File descriptor refers to an unsupported file type (e.g. character/block device, directory,
-    /// or symlink) rather than a regular file, `memfd`, pipe, or socket.
     UnsupportedFileType,
-    /// Underlying OS error while inspecting or reading the gamma table file descriptor.
     Io(String),
 }
 
@@ -120,11 +80,6 @@ impl fmt::Display for GammaLutError {
 impl std::error::Error for GammaLutError {}
 
 impl GammaLut {
-    /// Builds a linear identity gamma lookup table of length `size` spanning `0..=65535`.
-    ///
-    /// For `size == 0`, returns an empty LUT. For `size == 1`, returns `[u16::MAX]` per channel.
-    /// For `size >= 2`, linearly interpolates from `0` at index `0` to `u16::MAX` at index
-    /// `size - 1` with nearest-integer rounding (exact `i * 257` for `size == 256`).
     #[must_use]
     pub fn identity(size: usize) -> Self {
         if size == 0 {
@@ -157,12 +112,6 @@ impl GammaLut {
         }
     }
 
-    /// Parses a raw `zwlr_gamma_control_v1` byte payload (`red`, `green`, `blue` contiguous native
-    /// `u16` arrays totaling exactly `3 * size * 2` bytes) into a [`GammaLut`].
-    ///
-    /// # Errors
-    /// Returns [`GammaLutError::InvalidSize`] if `size == 0` or `size > MAX_GAMMA_LUT_SIZE`, or
-    /// [`GammaLutError::InvalidByteLength`] if `bytes.len() != 3 * size * 2`.
     pub fn from_bytes(size: usize, bytes: &[u8]) -> Result<Self, GammaLutError> {
         let expected = expected_gamma_byte_len(size)?;
         if bytes.len() != expected {
@@ -185,9 +134,6 @@ impl GammaLut {
         })
     }
 
-    /// Serializes this lookup table into the exact Linux KMS `GAMMA_LUT` property blob payload
-    /// (`struct drm_color_lut { __u16 red, green, blue, reserved; }`, 8 little-endian bytes per
-    /// entry with `reserved = 0`).
     #[must_use]
     pub fn to_drm_lut_blob(&self) -> Vec<u8> {
         let count = self
@@ -206,8 +152,6 @@ impl GammaLut {
     }
 }
 
-/// Computes the exact required wire byte length (`3 * size * 2`) for a gamma table of `size`
-/// entries, enforcing `1 <= size <= MAX_GAMMA_LUT_SIZE`.
 fn expected_gamma_byte_len(size: usize) -> Result<usize, GammaLutError> {
     if size == 0 || size > MAX_GAMMA_LUT_SIZE {
         return Err(GammaLutError::InvalidSize { size });
@@ -224,22 +168,6 @@ fn decode_u16_channel(bytes: &[u8], count: usize) -> Vec<u16> {
     out
 }
 
-/// Safely reads and validates a `zwlr_gamma_control_v1::set_gamma` file descriptor without ever
-/// blocking the compositor main loop or allocating beyond [`MAX_GAMMA_LUT_SIZE`].
-///
-/// Only the following descriptor types are accepted:
-/// - `FileType::RegularFile` (`memfd` / regular files): checked via `fstat` for exact byte length
-///   `3 * size * 2` and read starting at offset `0` via `FileExt::read_at` (independent of the
-///   caller's seek cursor), plus a trailing 1-byte probe to reject concurrent growth.
-/// - `FileType::Fifo | FileType::Socket` (pipes / Unix sockets): switched to `O_NONBLOCK` and read
-///   with a strict `expected + 1` byte bound.
-/// - All other file types (`CharacterDevice`, `BlockDevice`, `Directory`, `Symlink`, `Unknown`)
-///   are rejected immediately with [`GammaLutError::UnsupportedFileType`] before any `fcntl` or
-///   `read` syscall.
-///
-/// # Errors
-/// Returns a [`GammaLutError`] if `size` is invalid, the descriptor has an unsupported file type,
-/// is short/oversized/blocking, or reading fails.
 pub fn read_gamma_lut_from_fd(fd: OwnedFd, size: usize) -> Result<GammaLut, GammaLutError> {
     let expected = expected_gamma_byte_len(size)?;
     let stat = fstat(&fd).map_err(|err| GammaLutError::Io(err.to_string()))?;
@@ -345,45 +273,31 @@ fn read_stream_lut(fd: OwnedFd, size: usize, expected: usize) -> Result<GammaLut
     GammaLut::from_bytes(size, &buf[..expected])
 }
 
-/// Hardware gamma LUT update queued on [`GammaControlState`] for the active backend to apply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingGammaUpdate {
-    /// Apply a client-uploaded RGB gamma lookup table to the output's CRTC.
     Set(GammaLut),
-    /// Restore the output's CRTC gamma table back to identity (and allow Night Light to resume).
     Reset,
 }
 
-/// Hardware gamma LUT ownership policy selected by [`resolve_output_color_policy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GammaLutPolicy {
-    /// Keep/reset the CRTC gamma LUT at identity.
     Identity,
-    /// Program the active `zwlr_gamma_control_v1` client's custom gamma LUT.
     ClientLut,
 }
 
-/// Deterministic per-output color pipeline plan produced by [`resolve_output_color_policy`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OutputColorPlan {
-    /// Target output identifier.
     pub output_id: OutputId,
-    /// Hardware CRTC gamma LUT ownership policy.
     pub gamma_lut: GammaLutPolicy,
-    /// Hardware DRM CRTC `"CTM"` matrix (`IDENTITY` when yielded, unsupported, or neutral).
     pub ctm_matrix: ColorTransformMatrix,
-    /// Optional GPU fragment-shader CTM matrix when Night Light is active without hardware CTM.
     pub shader_ctm: Option<ColorTransformMatrix>,
-    /// `true` when GPU shader CTM fallback is active and fullscreen Direct Scanout must bypass.
     pub has_ctm_color_override: bool,
 }
 
-/// Pure arbiter coordinating exclusive `zwlr_gamma_control_v1` ownership and built-in Night Light.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ColorControlArbiter;
 
 impl ColorControlArbiter {
-    /// Resolves the per-output color pipeline plan for `output_id` (SDR convenience wrapper).
     #[must_use]
     pub fn resolve(
         &self,
@@ -400,8 +314,6 @@ impl ColorControlArbiter {
         )
     }
 
-    /// Resolves the per-output color pipeline plan for `output_id`, disabling CRTC CTM and
-    /// `GAMMA_LUT` when `hdr_enabled` is `true` so linear BT.2020 Night Light runs in GPU encode.
     #[must_use]
     pub fn resolve_with_hdr(
         &self,
@@ -421,8 +333,6 @@ impl ColorControlArbiter {
     }
 }
 
-/// Pure arbitration function between external `zwlr_gamma_control_v1` clients and built-in Night
-/// Light (SDR path forwarding `hdr_enabled = false`).
 #[must_use]
 pub fn resolve_output_color_policy(
     output_id: OutputId,
@@ -439,18 +349,6 @@ pub fn resolve_output_color_policy(
     )
 }
 
-/// Pure arbitration function between external `zwlr_gamma_control_v1` clients, built-in Night
-/// Light, and binary per-output HDR mode.
-///
-/// Policy contract:
-/// - When `hdr_enabled == true`: CRTC `GAMMA_LUT` and `CTM` are strictly disabled (`Identity` /
-///   `IDENTITY`) because raw KMS CTM/gamma operate on nonlinear ST 2084 PQ pixels; when Night Light
-///   is non-neutral, `shader_ctm = Some(ctm)` and `has_ctm_color_override = true` so Night Light
-///   runs in linear BT.2020 inside `HdrOutputEncodePass` and Direct Scanout yields cleanly.
-/// - When `gamma_owner_active == true` (and SDR): `gamma_lut = ClientLut`, `ctm_matrix = IDENTITY`,
-///   `shader_ctm = None`, `has_ctm_color_override = false`.
-/// - When SDR with no gamma owner and non-neutral Kelvin: hardware CTM when supported, else shader
-///   fallback.
 #[must_use]
 pub fn resolve_output_color_policy_with_hdr(
     output_id: OutputId,
@@ -533,7 +431,6 @@ struct GammaControlRecord {
     inert: bool,
 }
 
-/// Compositor-side server state for `zwlr_gamma_control_v1`.
 #[derive(Debug)]
 pub struct GammaControlState {
     next_id: u64,
@@ -553,8 +450,6 @@ impl Default for GammaControlState {
 }
 
 impl GammaControlState {
-    /// Creates a new [`GammaControlState`] advertising [`DEFAULT_GAMMA_LUT_SIZE`] (`256`) for
-    /// outputs without an explicit hardware CRTC `GAMMA_LUT_SIZE` override.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -569,11 +464,6 @@ impl GammaControlState {
         }
     }
 
-    /// Marks whether output `output_id` is currently running in binary HDR mode.
-    ///
-    /// When `active` is `true`, revokes any active `zwlr_gamma_control_v1` owner (emitting
-    /// `failed`, queueing [`PendingGammaUpdate::Reset`], and preserving hardware `gamma_size`).
-    /// Returns `true` if an active owner was revoked.
     pub fn set_output_hdr_active(&mut self, output_id: OutputId, active: bool) -> bool {
         if active {
             self.output_hdr_active.insert(output_id);
@@ -584,19 +474,11 @@ impl GammaControlState {
         }
     }
 
-    /// Returns `true` when `output_id` currently runs in binary HDR mode (gamma control disabled).
     #[must_use]
     pub fn is_output_hdr_active(&self, output_id: OutputId) -> bool {
         self.output_hdr_active.contains(&output_id)
     }
 
-    /// Sets the hardware gamma LUT ramp length for `output_id` (`0` marks gamma control as
-    /// unsupported on that output, causing `get_gamma_control` to immediately emit `failed`).
-    ///
-    /// Revokes the active `zwlr_gamma_control_v1` owner (sending `failed`, queueing
-    /// [`PendingGammaUpdate::Reset`], and marking Night Light resume needed) whenever `gamma_size`
-    /// is unsupported (`0` or `> MAX_GAMMA_LUT_SIZE`) or differs from the ramp size previously
-    /// advertised to that owner. Returns `true` if an active owner was revoked.
     pub fn set_output_gamma_size(&mut self, output_id: OutputId, gamma_size: u32) -> bool {
         self.output_gamma_sizes.insert(output_id, gamma_size);
         let new_size = usize::try_from(gamma_size).unwrap_or(usize::MAX);
@@ -612,7 +494,6 @@ impl GammaControlState {
         false
     }
 
-    /// Returns the advertised gamma ramp length for `output_id`.
     #[must_use]
     pub fn gamma_size_for(&self, output_id: OutputId) -> u32 {
         self.output_gamma_sizes
@@ -621,15 +502,11 @@ impl GammaControlState {
             .unwrap_or(self.default_gamma_size)
     }
 
-    /// Returns `true` if a live `zwlr_gamma_control_v1` client currently holds exclusive gamma
-    /// ownership on `output_id`.
     #[must_use]
     pub fn has_owner(&self, output_id: OutputId) -> bool {
         self.active_owners.contains_key(&output_id)
     }
 
-    /// Returns `true` if an active `zwlr_gamma_control_v1` owner has uploaded a custom gamma LUT
-    /// on `output_id`.
     #[must_use]
     pub fn has_active_lut(&self, output_id: OutputId) -> bool {
         self.active_owners
@@ -637,7 +514,6 @@ impl GammaControlState {
             .is_some_and(|owner| owner.applied_lut.is_some())
     }
 
-    /// Returns the most recently uploaded client [`GammaLut`] for `output_id`, if any.
     #[must_use]
     pub fn active_lut(&self, output_id: OutputId) -> Option<&GammaLut> {
         self.active_owners
@@ -645,26 +521,21 @@ impl GammaControlState {
             .and_then(|owner| owner.applied_lut.as_ref())
     }
 
-    /// Drains all queued [`PendingGammaUpdate`]s across all outputs.
     #[must_use]
     pub fn take_pending_updates(&mut self) -> BTreeMap<OutputId, PendingGammaUpdate> {
         std::mem::take(&mut self.pending_updates)
     }
 
-    /// Drains the queued [`PendingGammaUpdate`] for a single `output_id`, if any.
     #[must_use]
     pub fn take_pending_update_for(&mut self, output_id: OutputId) -> Option<PendingGammaUpdate> {
         self.pending_updates.remove(&output_id)
     }
 
-    /// Returns `true` if any output released gamma ownership and requires Night Light re-evaluation.
     #[must_use]
     pub fn is_night_light_resume_needed(&self) -> bool {
         !self.night_light_resume_needed.is_empty()
     }
 
-    /// Drains the ordered list of [`OutputId`]s whose Night Light policy should be re-evaluated
-    /// after releasing `zwlr_gamma_control_v1` control.
     #[must_use]
     pub fn take_night_light_resume_needed(&mut self) -> Vec<OutputId> {
         std::mem::take(&mut self.night_light_resume_needed)
@@ -672,19 +543,11 @@ impl GammaControlState {
             .collect()
     }
 
-    /// Handles an output being disabled: revokes any active exclusive gamma owner (sending
-    /// `failed`), queues [`PendingGammaUpdate::Reset`], and marks Night Light resume needed.
-    ///
-    /// Returns `true` if an active owner was revoked.
     pub fn handle_output_disabled(&mut self, output_id: OutputId) -> bool {
         self.output_hdr_active.remove(&output_id);
         self.revoke_owner(output_id)
     }
 
-    /// Handles an output being removed/unplugged: revokes any active owner and forgets its
-    /// configured hardware gamma size and HDR active state.
-    ///
-    /// Returns `true` if an active owner was revoked.
     pub fn handle_output_removed(&mut self, output_id: OutputId) -> bool {
         self.output_hdr_active.remove(&output_id);
         self.output_gamma_sizes.remove(&output_id);
@@ -753,9 +616,7 @@ fn release_gamma_control(state: &mut KylverState, control_id: GammaControlId) {
     );
 }
 
-// ============================================================================
 // Standard `zwlr_gamma_control_manager_v1` (v1) Wayland Global & Dispatch
-// ============================================================================
 
 impl GlobalDispatch<ZwlrGammaControlManagerV1, ()> for KylverState {
     fn bind(

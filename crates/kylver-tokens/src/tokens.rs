@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Semantic design token structures (`surface.*`, `border.*`, `text.*`, `space.*`,
-//! `typography.*`, `motion.*`, `transparency.*`, `effects.*`), parametric roundness, and
-//! concentric inner-radius math.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -12,42 +8,24 @@ use crate::ansi::AnsiPalette;
 use crate::color::Rgba;
 use crate::wallpaper::WallpaperFit;
 
-/// Minimum allowed parametric roundness multiplier (`0%`, square corners).
 pub const MIN_ROUNDNESS: f32 = 0.0;
-/// Maximum allowed parametric roundness multiplier (`200%`, double base radius).
 pub const MAX_ROUNDNESS: f32 = 2.0;
-/// Default bundled window decoration pack identifier.
 pub const DEFAULT_DECORATION_ID: &str = "kylver.default";
-/// Default vertical gap in logical pixels between adjacent workspaces during vertical slide
-/// transitions.
 pub const DEFAULT_WORKSPACE_SLIDE_GAP: f32 = 24.0;
-/// Maximum allowed vertical gap in logical pixels between adjacent workspaces during vertical
-/// slide transitions.
 pub const MAX_WORKSPACE_SLIDE_GAP: f32 = 256.0;
-/// Default inner spacing in logical pixels between adjacent tiled windows.
 pub const DEFAULT_WINDOW_INNER_GAP: f32 = 10.0;
-/// Default outer spacing in logical pixels between tiled windows and screen edges.
 pub const DEFAULT_WINDOW_OUTER_GAP: f32 = 12.0;
-/// Maximum allowed inner or outer tiled window spacing in logical pixels (`0..=64`).
 pub const MAX_WINDOW_GAP: f32 = 64.0;
 
-/// Surface background tokens (`surface.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SurfaceTokens {
-    /// Compositor canvas backdrop (`surface.base`).
     pub base: Rgba,
-    /// Slightly lifted chrome container (`surface.raised`).
     pub raised: Rgba,
-    /// Top bar & docked chrome surface (`surface.bar`).
     pub bar: Rgba,
-    /// Elevated pill/card surface (`surface.elevated`).
     pub elevated: Rgba,
-    /// Floating popover, menu, or overlay surface (`surface.overlay`).
     pub overlay: Rgba,
-    /// Accent fill (`surface.accent`).
     pub accent: Rgba,
-    /// Translucent backdrop dim behind modals (`surface.scrim`).
     pub scrim: Rgba,
 }
 
@@ -58,7 +36,6 @@ impl Default for SurfaceTokens {
 }
 
 impl SurfaceTokens {
-    /// Canonical dark surface tokens for `kylver-dark`.
     #[must_use]
     pub const fn dark_default() -> Self {
         Self {
@@ -73,17 +50,12 @@ impl SurfaceTokens {
     }
 }
 
-/// Border & hairline tokens (`border.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BorderTokens {
-    /// Subtle structural hairline (`border.subtle`).
     pub subtle: Rgba,
-    /// Standard structural border (`border.base`).
     pub base: Rgba,
-    /// Focused/active accent border (`border.accent`).
     pub accent: Rgba,
-    /// Destructive/error border (`border.danger`).
     pub danger: Rgba,
 }
 
@@ -94,7 +66,6 @@ impl Default for BorderTokens {
 }
 
 impl BorderTokens {
-    /// Canonical dark border tokens for `kylver-dark`.
     #[must_use]
     pub const fn dark_default() -> Self {
         Self {
@@ -106,23 +77,15 @@ impl BorderTokens {
     }
 }
 
-/// Text foreground tokens (`text.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TextTokens {
-    /// Primary high-contrast ink (`text.strong`).
     pub strong: Rgba,
-    /// Standard body ink (`text.base`).
     pub base: Rgba,
-    /// Secondary muted ink (`text.muted`).
     pub muted: Rgba,
-    /// Accent ink (`text.accent`).
     pub accent: Rgba,
-    /// Error / destructive status ink (`text.danger`).
     pub danger: Rgba,
-    /// Warning status ink (`text.warning`).
     pub warning: Rgba,
-    /// Success status ink (`text.success`).
     pub success: Rgba,
 }
 
@@ -133,7 +96,6 @@ impl Default for TextTokens {
 }
 
 impl TextTokens {
-    /// Canonical dark text tokens for `kylver-dark`.
     #[must_use]
     pub const fn dark_default() -> Self {
         Self {
@@ -148,26 +110,16 @@ impl TextTokens {
     }
 }
 
-/// Spacing & chrome sizing tokens (`space.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpaceTokens {
-    /// Extra-small spacing (`4.0`).
     pub xs: f32,
-    /// Small spacing (`8.0`).
     pub sm: f32,
-    /// Medium spacing (`12.0`).
     pub md: f32,
-    /// Large spacing (`16.0`).
     pub lg: f32,
-    /// Extra-large spacing (`24.0`).
     pub xl: f32,
-    /// Default horizontal top-bar height (`30.0`).
     pub bar_height: f32,
-    /// Inner spacing in logical pixels between adjacent tiled windows (`0..=64`, default `10.0`).
     pub inner_gap: f32,
-    /// Outer spacing in logical pixels between tiled windows and screen edges (`0..=64`, default
-    /// `12.0`).
     pub outer_gap: f32,
 }
 
@@ -178,7 +130,6 @@ impl Default for SpaceTokens {
 }
 
 impl SpaceTokens {
-    /// Canonical spacing tokens.
     #[must_use]
     pub const fn dark_default() -> Self {
         Self {
@@ -193,7 +144,6 @@ impl SpaceTokens {
         }
     }
 
-    /// Clamps spacing values into safe non-negative bounds.
     #[must_use]
     pub fn normalized(self) -> Self {
         let defaults = Self::dark_default();
@@ -211,7 +161,6 @@ impl SpaceTokens {
         }
     }
 
-    /// Returns the normalized integer inner gap between tiled windows (`0..=64` px).
     #[must_use]
     pub fn inner_gap_px(self) -> i32 {
         clamp_finite(
@@ -223,8 +172,6 @@ impl SpaceTokens {
         .round() as i32
     }
 
-    /// Returns the normalized integer outer gap between tiled windows and screen edges (`0..=64`
-    /// px).
     #[must_use]
     pub fn outer_gap_px(self) -> i32 {
         clamp_finite(
@@ -237,15 +184,11 @@ impl SpaceTokens {
     }
 }
 
-/// Typography tokens (`typography.*`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TypeTokens {
-    /// Primary proportional UI sans-serif family.
     pub sans: String,
-    /// Monospace family for code, badges, and numeric readouts.
     pub mono: String,
-    /// Base UI font size in logical pixels (`12.0`).
     pub base_size: f32,
 }
 
@@ -260,7 +203,6 @@ impl Default for TypeTokens {
 }
 
 impl TypeTokens {
-    /// Normalizes font names (falling back to defaults when blank) and clamps `base_size`.
     #[must_use]
     pub fn normalized(self) -> Self {
         let defaults = Self::default();
@@ -282,18 +224,12 @@ impl TypeTokens {
     }
 }
 
-/// Motion & spring physics tokens (`motion.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MotionTokens {
-    /// Spring stiffness constant for interactive UI transitions.
     pub spring_stiffness: f32,
-    /// Spring damping coefficient for interactive UI transitions.
     pub spring_damping: f32,
-    /// Master switch enabling or disabling UI animations.
     pub animations_enabled: bool,
-    /// Vertical gap in logical pixels between adjacent workspaces during vertical slide
-    /// transitions.
     pub workspace_slide_gap: f32,
 }
 
@@ -304,7 +240,6 @@ impl Default for MotionTokens {
 }
 
 impl MotionTokens {
-    /// Canonical snappy spring motion defaults.
     #[must_use]
     pub const fn dark_default() -> Self {
         Self {
@@ -315,7 +250,6 @@ impl MotionTokens {
         }
     }
 
-    /// Clamps spring constants and workspace slide gap into stable bounds.
     #[must_use]
     pub fn normalized(self) -> Self {
         let defaults = Self::dark_default();
@@ -338,23 +272,15 @@ impl MotionTokens {
     }
 }
 
-/// Surface transparency & frosted-glass tokens (`transparency.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransparencyTokens {
-    /// Explicit transparency toggle (`None` derives from opacities and `frosted_glass`;
-    /// `Some(false)` disables transparency without erasing saved values).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    /// Opacity for primary shell surfaces in `[0.0, 1.0]`.
     pub surface_opacity: f32,
-    /// Opacity for raised cards, inputs, and chrome in `[0.0, 1.0]`.
     pub raised_opacity: f32,
-    /// Enables frosted-glass backdrop blur and subtle rim highlights.
     pub frosted_glass: bool,
-    /// Backdrop blur radius in logical pixels (`0.0..=64.0`).
     pub backdrop_blur: f32,
-    /// Transparency multiplier applied when a surface is unfocused (`0.0..=2.0`).
     pub unfocused_multiplier: f32,
 }
 
@@ -365,7 +291,6 @@ impl Default for TransparencyTokens {
 }
 
 impl TransparencyTokens {
-    /// Canonical transparency and frosted-glass defaults.
     #[must_use]
     pub const fn dark_default() -> Self {
         Self {
@@ -378,7 +303,6 @@ impl TransparencyTokens {
         }
     }
 
-    /// Returns whether transparency effects are active.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         if self.enabled == Some(false) {
@@ -387,7 +311,6 @@ impl TransparencyTokens {
         self.surface_opacity < 0.999 || self.raised_opacity < 0.999 || self.frosted_glass
     }
 
-    /// Returns `surface_opacity` when transparency is enabled, otherwise `1.0`.
     #[must_use]
     pub fn effective_surface_opacity(&self) -> f32 {
         if self.is_enabled() {
@@ -397,7 +320,6 @@ impl TransparencyTokens {
         }
     }
 
-    /// Clamps opacities, blur radius, and unfocused multiplier into valid ranges.
     #[must_use]
     pub fn normalized(self) -> Self {
         let defaults = Self::dark_default();
@@ -417,47 +339,28 @@ impl TransparencyTokens {
     }
 }
 
-/// Drop-shadow and accent-glow surface effect tokens (`effects.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SurfaceEffectsTokens {
-    /// Drop-shadow blur radius in logical pixels (`0.0..=48.0`).
     pub shadow_blur: f32,
-    /// Drop-shadow spread radius in logical pixels (`-12.0..=24.0`).
     pub shadow_spread: f32,
-    /// Drop-shadow vertical offset in logical pixels (`-24.0..=24.0`).
     pub shadow_offset_y: f32,
-    /// Accent glow blur radius in logical pixels (`0.0..=48.0`).
     pub glow_blur: f32,
-    /// Accent glow spread radius in logical pixels (`-12.0..=24.0`).
     pub glow_spread: f32,
-    /// Explicit accent glow toggle (`None` derives `!is_light && glow_blur > 0.0`, while
-    /// `Some(bool)` toggles glow on/off without erasing [`Self::glow_blur`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glow_enabled: Option<bool>,
-    /// Whether docked status bars also inherit ambient accent glow.
     #[serde(default)]
     pub bar_glow: bool,
-    /// Explicit drop-shadow toggle (`None` derives `shadow_blur > 0.0`, while `Some(bool)` toggles
-    /// drop shadows on/off without erasing [`Self::shadow_blur`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_enabled: Option<bool>,
-    /// Whether docked status bars also inherit drop shadows.
     #[serde(default)]
     pub bar_shadow: bool,
-    /// Whether floating panels and popovers render a structural border.
     #[serde(default = "default_true")]
     pub panel_border: bool,
-    /// Whether docked status bars render a structural border.
     #[serde(default = "default_true")]
     pub bar_border: bool,
-    /// Whether the status bar inherits drop shadow and glow effects from the active window
-    /// decoration pack (`decorations/*/decoration.luau`) in both docked and floating modes.
     #[serde(default)]
     pub bar_decoration_effects: bool,
-    /// Whether shell surfaces (Start Menu, Luau widget popups/modals/HUDs, notification toasts,
-    /// and floating status bars) inherit borders, glow, and drop shadow styling from the active
-    /// window decoration pack.
     #[serde(default)]
     pub shell_inherit_decorations: bool,
 }
@@ -469,7 +372,6 @@ impl Default for SurfaceEffectsTokens {
 }
 
 impl SurfaceEffectsTokens {
-    /// Canonical drop-shadow and glow effect defaults.
     #[must_use]
     pub const fn dark_default() -> Self {
         Self {
@@ -489,7 +391,6 @@ impl SurfaceEffectsTokens {
         }
     }
 
-    /// Clamps blur, spread, and offset fields into valid bounds.
     #[must_use]
     pub fn normalized(self) -> Self {
         let defaults = Self::dark_default();
@@ -520,53 +421,28 @@ const fn default_true() -> bool {
     true
 }
 
-/// Dark-first semantic token set driving compositor chrome, `kylver-kit`, and the shell.
-///
-/// Scalar fields are ordered ahead of nested tables so TOML serialization succeeds directly via
-/// `toml::to_string` without encountering `ValueAfterTable` errors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SemanticTokens {
-    /// Theme slug or display identifier (e.g. `"kylver-dark"`).
     pub name: String,
-    /// Whether this theme is authored for light surfaces (`false` for dark-first themes).
     pub is_light: bool,
-    /// Base pill/chrome corner radius before parametric roundness scaling.
     pub base_radius: f32,
-    /// Parametric roundness multiplier in `[0.0, 2.0]` (`0–200%`).
     pub roundness: f32,
-    /// Active window decoration pack ID (e.g. `"kylver.default"`, `"kylver.neon"`,
-    /// `"kylver.minimal"`).
     pub decoration: String,
-    /// Optional active desktop wallpaper image path associated with this theme.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallpaper: Option<String>,
-    /// Scaling and alignment mode applied to [`Self::wallpaper`].
     #[serde(default)]
     pub wallpaper_fit: WallpaperFit,
-    /// Surface backgrounds.
     pub surface: SurfaceTokens,
-    /// Hairline and focus borders.
     pub border: BorderTokens,
-    /// Text foregrounds.
     pub text: TextTokens,
-    /// Spacing and bar dimensions.
     pub space: SpaceTokens,
-    /// Typography families and base scale.
     pub typography: TypeTokens,
-    /// Motion and spring physics settings.
     pub motion: MotionTokens,
-    /// Surface opacity and frosted-glass backdrop settings.
     pub transparency: TransparencyTokens,
-    /// Drop-shadow and accent-glow parameters.
     pub effects: SurfaceEffectsTokens,
-    /// Optional explicit 16-color ANSI terminal palette (`[ansi]`). When `None`,
-    /// [`Self::resolved_ansi`] deterministically derives a WCAG-legible palette from semantic
-    /// tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ansi: Option<AnsiPalette>,
-    /// Optional per-target native external theme hints (`[external.<target>]`, e.g. `neovim`,
-    /// `zed`, `vscode`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub external: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -578,7 +454,6 @@ impl Default for SemanticTokens {
 }
 
 impl SemanticTokens {
-    /// Canonical dark-first semantic palette for `kylver-de` (`kylver-dark`).
     #[must_use]
     pub fn dark_default() -> Self {
         Self {
@@ -635,14 +510,11 @@ impl SemanticTokens {
         }
     }
 
-    /// Returns the explicit [`Self::ansi`] palette when present, or deterministically derives a
-    /// WCAG-legible 16-color palette via [`AnsiPalette::derive_from`].
     #[must_use]
     pub fn resolved_ansi(&self) -> AnsiPalette {
         self.ansi.unwrap_or_else(|| AnsiPalette::derive_from(self))
     }
 
-    /// Returns a normalized copy with all numeric fields safely clamped within valid bounds.
     #[must_use]
     pub fn normalized(self) -> Self {
         let name = self.name.trim();
@@ -680,14 +552,11 @@ impl SemanticTokens {
         }
     }
 
-    /// Converts a `0..=200` percentage into a clamped `[0.0, 2.0]` roundness multiplier.
     #[must_use]
     pub fn roundness_from_percent(percent: u16) -> f32 {
         f32::from(percent.min(200)) / 100.0
     }
 
-    /// Returns the effective corner radius after applying the `0–200%` parametric roundness
-    /// multiplier.
     #[must_use]
     pub fn scaled_radius(&self, base: f32) -> f32 {
         if !base.is_finite() {
@@ -696,7 +565,6 @@ impl SemanticTokens {
         (base * clamp_roundness(self.roundness)).max(0.0)
     }
 
-    /// Computes concentric inner corner radius: `max(0, outer_radius - padding)`.
     #[must_use]
     pub fn concentric_inner_radius(&self, outer_base: f32, padding: f32) -> f32 {
         let pad = if padding.is_finite() {
@@ -734,7 +602,6 @@ fn normalize_hint((key, value): (String, String)) -> Option<(String, String)> {
     (!key.is_empty() && !value.is_empty()).then(|| (key.to_owned(), value.to_owned()))
 }
 
-/// Clamps a roundness multiplier into `[MIN_ROUNDNESS, MAX_ROUNDNESS]` (`0.0..=2.0`).
 #[must_use]
 pub fn clamp_roundness(value: f32) -> f32 {
     if value.is_finite() {

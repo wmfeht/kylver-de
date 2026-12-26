@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Drive both ends of a socket-backed client without running a separate event loop.
-
 use super::*;
 
 fn flush_and_dispatch(display: &mut Display<KylverState>, state: &mut KylverState) {

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Direct Scanout candidate and overlay blocker evaluation for per-output Stage B frames.
-
 use std::time::Instant;
 
 use kylver_core::{DecorationStyle, OutputCoreState, OutputId, Rect, WindowId, WindowPose};
@@ -39,19 +37,14 @@ use super::{
     types::{CURSOR_HEIGHT, CURSOR_WIDTH},
 };
 
-/// Output geometry and plane capabilities for one direct scanout decision.
 #[derive(Clone, Copy)]
 pub struct ScanoutRequest<'a> {
-    /// Output whose workspace and fullscreen state should be evaluated.
     pub output_id: OutputId,
-    /// Position and extent of the output in global logical coordinates.
     pub logical_rect: Rect,
-    /// Hardware capabilities, scale, transform, and color overrides for this output.
     pub caps: &'a OutputScanoutCaps,
 }
 
 impl<'a> ScanoutRequest<'a> {
-    /// Fall back to the physical mode and scale when the focused output is not registered.
     #[must_use]
     pub fn focused(state: &KylverState, caps: &'a OutputScanoutCaps) -> Self {
         let output_id = state.core.focused_output();
@@ -68,7 +61,6 @@ impl<'a> ScanoutRequest<'a> {
     }
 }
 
-/// Context shared across blocker and candidate collection passes during Direct Scanout evaluation.
 struct ScanoutEvalContext<'a> {
     state: &'a KylverState,
     output_id: OutputId,
@@ -373,8 +365,6 @@ fn collect_ordered_scanout_windows(
 }
 
 impl StageBSceneHost {
-    /// Evaluates whether the active output can engage zero-copy Direct Scanout on this frame,
-    /// updating [`Self::scanout_stats`] with the resulting [`DirectScanoutDecision`].
     pub fn evaluate_output_scanout(
         &mut self,
         state: &KylverState,
@@ -427,10 +417,6 @@ impl StageBSceneHost {
         self.scanout_ordered_scratch = ordered;
     }
 
-    /// Evaluates whether output `output_id` (occupying global logical rectangle `logical_rect`)
-    /// can engage zero-copy Direct Scanout on this frame, mapping output-local candidates and
-    /// overlay blockers through `caps.scale` and `caps.transform` and honoring
-    /// `caps.has_ctm_color_override`.
     pub fn evaluate_output_scanout_for_output(
         &mut self,
         state: &KylverState,
@@ -448,7 +434,6 @@ impl StageBSceneHost {
         )
     }
 
-    /// Evaluate direct scanout and record exactly one decision for the requested output.
     pub fn evaluate_scanout(
         &mut self,
         state: &KylverState,
@@ -522,9 +507,6 @@ pub(super) const fn scale_rect(rect: Rect, scale: f32) -> Rect {
     )
 }
 
-/// Maps an output-local logical rectangle into physical output pixels according to `caps.scale`
-/// and `caps.transform` while preserving exact `logical * scale` extents for fractional-scale
-/// Direct Scanout tolerance verification.
 pub(super) fn logical_to_physical_scanout_rect(local_rect: Rect, caps: &OutputScanoutCaps) -> Rect {
     let scale = if caps.scale.is_finite() && caps.scale > 0.0 {
         caps.scale

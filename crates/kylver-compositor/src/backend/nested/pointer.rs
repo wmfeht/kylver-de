@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Host button mappings and Smithay pointer events.
-
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Event,
     PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent,
@@ -10,23 +8,16 @@ use winit::event::{MouseButton, MouseScrollDelta};
 
 use super::adapter::{NestedInputBackend, NestedInputDevice};
 
-/// Linux input event code for the primary (left) mouse button (`BTN_LEFT`).
 pub const BTN_LEFT: u32 = 0x110;
 
-/// Linux input event code for the secondary (right) mouse button (`BTN_RIGHT`).
 pub const BTN_RIGHT: u32 = 0x111;
 
-/// Linux input event code for the middle mouse button (`BTN_MIDDLE`).
 pub const BTN_MIDDLE: u32 = 0x112;
 
-/// Linux input event code for the forward side mouse button (`BTN_FORWARD`).
 pub const BTN_FORWARD: u32 = 0x115;
 
-/// Linux input event code for the back side mouse button (`BTN_BACK`).
 pub const BTN_BACK: u32 = 0x116;
 
-/// Converts an Xorg button number (`1=Left`, `2=Middle`, `3=Right`, `8+=BTN_SIDE..`) to the
-/// corresponding Linux evdev/libinput button code (matching `xf86-input-libinput`).
 #[must_use]
 pub const fn xorg_mouse_to_libinput(xorg: u32) -> u32 {
     match xorg {
@@ -38,8 +29,6 @@ pub const fn xorg_mouse_to_libinput(xorg: u32) -> u32 {
     }
 }
 
-/// Maps a `winit` [`MouseButton`] to its Linux evdev button code (`BTN_LEFT`, `BTN_RIGHT`,
-/// `BTN_MIDDLE`, etc.), applying Xorg-to-libinput translation for `MouseButton::Other` on X11.
 #[must_use]
 pub const fn map_mouse_button(button: MouseButton, is_x11: bool) -> u32 {
     match button {
@@ -58,7 +47,6 @@ pub const fn map_mouse_button(button: MouseButton, is_x11: bool) -> u32 {
     }
 }
 
-/// Translated absolute pointer motion event for [`NestedInputBackend`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NestedPointerMotionAbsoluteEvent {
     pub(super) time_us: u64,
@@ -98,7 +86,6 @@ impl AbsolutePositionEvent<NestedInputBackend> for NestedPointerMotionAbsoluteEv
     }
 }
 
-/// Translated pointer button event for [`NestedInputBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NestedPointerButtonEvent {
     pub(super) time_us: u64,
@@ -126,7 +113,6 @@ impl PointerButtonEvent<NestedInputBackend> for NestedPointerButtonEvent {
     }
 }
 
-/// Translated pointer scroll axis event for [`NestedInputBackend`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NestedPointerAxisEvent {
     pub(super) time_us: u64,

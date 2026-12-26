@@ -182,9 +182,6 @@ fn install_dbus_service(data_home: &Path) -> PathBuf {
     dbus_dir
 }
 
-/// Populates a complete, healthy `TempDir`-isolated [`DoctorContext`] with every binary,
-/// directory, Vulkan ICD, seat provider, bundled asset, config file, systemd unit, and D-Bus
-/// activation file present and valid.
 fn build_healthy_fixture() -> (TempDir, DoctorContext) {
     let root = TempDir::new().expect("create doctor tempdir");
     let base = root.path();

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Offline policy and bounded service translation for process and HTTP requests.
-
 use std::time::Duration;
 
 use kylver_luau::{

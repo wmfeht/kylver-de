@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! HDR Capture & Streaming configuration section on the Displays & Color page.
-
 use std::rc::Rc;
 
 use kylver_tokens::hdr::{

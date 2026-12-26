@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure HDR rule matching, 3-tier per-`(window, output)` profile resolution, and colorimetric
-//! math (CIE xy -> BT.2020, white-normalized Bradford Night Light, ST 2084 PQ, BT.2390-10, and
-//! SDR EOTF/OETF helpers). Re-exports all schema types from [`kylver_tokens::hdr`].
-
 mod color;
 #[cfg(feature = "icc")]
 pub mod icc;

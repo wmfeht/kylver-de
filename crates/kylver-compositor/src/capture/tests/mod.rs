@@ -7,7 +7,6 @@ use super::*;
 use smithay::reexports::wayland_server::Display;
 use wayland_client::{Connection, EventQueue, Proxy, QueueHandle, protocol::wl_registry};
 
-/// Event and source information used by the in-process Wayland probes.
 struct ProbeEvent<'a, T, P: Proxy, D = ()> {
     proxy: &'a P,
     event: P::Event,

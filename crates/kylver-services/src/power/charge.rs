@@ -7,31 +7,19 @@ pub(super) const SYSFS_POWER_SUPPLY_ROOT: &str = "/sys/class/power_supply";
 const CHARGE_CONTROL_END_THRESHOLD: &str = "charge_control_end_threshold";
 const CHARGE_STOP_THRESHOLD: &str = "charge_stop_threshold";
 
-/// Snapshot of Linux sysfs battery charge-threshold capability and state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChargeLimitSnapshot {
-    /// Whether a supported sysfs battery charge-threshold control file was discovered.
     pub supported: bool,
-    /// Whether the current user has write permission to the sysfs threshold control file.
     pub writable: bool,
-    /// Whether a charge limit below 100% is currently active (or armed while top-up is active).
     pub enabled: bool,
-    /// Configured charge limit percentage (`50..=95`, default `80`).
     pub percent: u8,
-    /// Minimum allowed charge limit percentage (`50`).
     pub min_percent: u8,
-    /// Maximum allowed charge limit percentage (`95`).
     pub max_percent: u8,
-    /// Whether a one-shot 100% top-up override is currently active.
     pub top_up_active: bool,
-    /// Sysfs power-supply battery device directory name (e.g. `"BAT0"`), if discovered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
 }
 
-/// Resolves the default Kylver battery charge-limit persistence path
-/// (`$XDG_STATE_HOME/kylver/battery/charge-limit.json` or
-/// `~/.local/state/kylver/battery/charge-limit.json`).
 #[must_use]
 pub fn default_charge_limit_state_path() -> PathBuf {
     kylver_state_dir()
@@ -209,17 +197,12 @@ fn write_sysfs_threshold_value(
     Ok(())
 }
 
-/// Reads the current battery charge-threshold state from the live Linux sysfs root
-/// (`/sys/class/power_supply`) and default persisted state file.
 #[must_use]
 pub fn read_charge_limit() -> ChargeLimitSnapshot {
     let state_path = default_charge_limit_state_path();
     read_charge_limit_in(Path::new(SYSFS_POWER_SUPPLY_ROOT), Some(&state_path))
 }
 
-/// Deterministic helper reading battery charge-threshold state from `power_supply_root`
-/// (`BAT*/charge_control_end_threshold`, falling back to `BAT*/charge_stop_threshold`) and
-/// optional persisted `state_file` (`charge-limit.json`).
 #[must_use]
 pub fn read_charge_limit_in(
     power_supply_root: &Path,
@@ -287,17 +270,6 @@ fn read_charge_limit_with_state(
     }
 }
 
-/// Deterministic helper writing a battery charge threshold to the first supported `BAT*` device
-/// under `power_supply_root` (`charge_control_end_threshold`, falling back to
-/// `charge_stop_threshold`).
-///
-/// When `enabled` is `true`, writes `percent.clamp(50, 95)`. When `enabled` is `false`, writes
-/// `100` to lift the threshold while returning `percent.clamp(50, 95)` in the snapshot.
-///
-/// # Errors
-/// Returns [`ServiceError::PermissionDenied`] when sysfs denies write access,
-/// [`ServiceError::Config`] when no supported battery threshold device exists, or
-/// [`ServiceError::Io`] on other I/O errors.
 pub fn write_charge_limit_in(
     power_supply_root: &Path,
     enabled: bool,
@@ -412,9 +384,6 @@ impl PowerService {
         }
     }
 
-    /// Reconfigures the sysfs `power_supply_root` and optional `charge_limit_state_path` on an
-    /// existing service (useful for hermetic integration tests) and refreshes the cached
-    /// [`ChargeLimitSnapshot`].
     pub fn set_charge_limit_paths(
         &self,
         power_supply_root: PathBuf,
@@ -435,8 +404,6 @@ impl PowerService {
         limit
     }
 
-    /// Re-reads the configured sysfs power-supply root and updates the cached
-    /// [`ChargeLimitSnapshot`].
     #[must_use]
     pub fn refresh_charge_limit(&self) -> ChargeLimitSnapshot {
         let probed = {
@@ -456,18 +423,6 @@ impl PowerService {
         }
     }
 
-    /// Enables or disables the battery charge threshold in sysfs and persists the saved limit
-    /// atomically (`0600`).
-    ///
-    /// - When `enabled` is `false`, writes `100` to sysfs while preserving `saved_limit_percent`
-    ///   and clearing `top_up_active`.
-    /// - When `enabled` is `true`, restores `saved_limit_percent` (or writes `percent.clamp(50, 95)`
-    ///   when `Some`) and clears `top_up_active`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::PermissionDenied`] when sysfs denies write access,
-    /// [`ServiceError::Config`] when charge limiting is unsupported or offline, or
-    /// [`ServiceError::Io`] / [`ServiceError::Json`] on persistence failure.
     pub fn set_charge_limit(
         &self,
         enabled: bool,
@@ -498,14 +453,6 @@ impl PowerService {
         Ok(updated)
     }
 
-    /// Temporarily lifts the battery charge threshold to `100%` for one charge cycle, persists
-    /// `top_up_active = true`, and automatically re-arms `saved_limit_percent` once UPower
-    /// transitions to [`BatteryState::FullyCharged`] or [`BatteryState::Discharging`].
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::PermissionDenied`] when sysfs denies write access,
-    /// [`ServiceError::Config`] when charge limiting is unsupported or offline, or
-    /// [`ServiceError::Io`] / [`ServiceError::Json`] on persistence failure.
     pub fn top_up_once(&self) -> Result<ChargeLimitSnapshot, ServiceError> {
         let current_state = self.snapshot().battery.state;
         let updated = {
@@ -540,13 +487,6 @@ impl PowerService {
         Ok(updated)
     }
 
-    /// Cancels an active one-shot top-up, immediately re-arming `saved_limit_percent` in sysfs and
-    /// clearing `top_up_active`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::PermissionDenied`] when sysfs denies write access,
-    /// [`ServiceError::Config`] when charge limiting is unsupported or offline, or
-    /// [`ServiceError::Io`] / [`ServiceError::Json`] on persistence failure.
     pub fn cancel_top_up(&self) -> Result<ChargeLimitSnapshot, ServiceError> {
         let updated = {
             let mut guard = self
@@ -567,20 +507,6 @@ impl PowerService {
         Ok(updated)
     }
 
-    /// Processes a UPower battery charge-state update and automatically re-arms the saved battery
-    /// charge limit when `top_up_active` is set and `state` transitions to
-    /// [`BatteryState::FullyCharged`] or [`BatteryState::Discharging`].
-    ///
-    /// Does not prematurely re-arm while [`BatteryState::Charging`],
-    /// [`BatteryState::PendingCharge`], or [`BatteryState::Unknown`], nor while the EC has not yet
-    /// exited the initial [`BatteryState::FullyCharged`] or [`BatteryState::Discharging`] state
-    /// that was already present when [`Self::top_up_once`] was triggered.
-    ///
-    /// Returns `Ok(Some(snapshot))` when auto-rearm fired, or `Ok(None)` when no transition was
-    /// required.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if re-arming the sysfs threshold or persisting state fails.
     pub fn on_battery_state_update(
         &self,
         state: BatteryState,

@@ -24,9 +24,6 @@ fn image_extension_for_mime(mime: &str) -> Option<&'static str> {
     }
 }
 
-/// Stably partitions entries so pinned items precede unpinned items while preserving relative
-/// recency within each partition, capping pinned entries at `MAX_PINNED_ENTRIES.min(max_entries)`
-/// and evicting oldest unpinned entries first to stay within `max_entries`.
 pub(super) fn partition_and_trim(
     entries: Vec<ClipboardEntry>,
     max_entries: usize,

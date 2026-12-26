@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Async-signal-safe POSIX termination signal watcher (`SIGTERM`, `SIGINT`, `SIGHUP`) for
-//! `kylver-shell`.
-//!
-//! Uses `signal-hook`'s safe atomic flag + self-pipe registration over a non-blocking, `CLOEXEC`
-//! `UnixStream::pair()` so [`crate::ShellHost`] can register the read descriptor directly on its
-//! `calloop::EventLoop` via `calloop::generic::Generic` with zero polling overhead and zero
-//! `unsafe` code.
-
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -18,19 +10,14 @@ use rustix::io::{FdFlags, fcntl_setfd};
 use signal_hook::SigId;
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 
-/// POSIX termination signal recognized by [`ShutdownSignalWatcher`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReceivedSignal {
-    /// `SIGTERM` — standard graceful termination request (e.g. from `systemd` or compositor).
     Term,
-    /// `SIGINT` — interactive interrupt signal (`Ctrl+C`).
     Int,
-    /// `SIGHUP` — controlling terminal / session hangup.
     Hup,
 }
 
 impl ReceivedSignal {
-    /// Returns the canonical POSIX signal name (e.g. `"SIGTERM"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -41,8 +28,6 @@ impl ReceivedSignal {
     }
 }
 
-/// Self-pipe handle allowing tests to inject synthetic [`ReceivedSignal`] wakeups into a
-/// [`ShutdownSignalWatcher`] without sending process-wide POSIX signals.
 #[derive(Debug)]
 pub struct SignalTrigger {
     write_end: UnixStream,
@@ -52,11 +37,6 @@ pub struct SignalTrigger {
 }
 
 impl SignalTrigger {
-    /// Marks `signal` as pending and writes a wakeup byte to the paired watcher's pipe.
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if writing the wakeup byte fails with an error other than
-    /// [`ErrorKind::WouldBlock`].
     pub fn trigger(&self, signal: ReceivedSignal) -> io::Result<()> {
         match signal {
             ReceivedSignal::Term => self.term.store(true, Ordering::Release),
@@ -71,9 +51,6 @@ impl SignalTrigger {
     }
 }
 
-/// Safe `signal-hook` self-pipe watcher for `SIGTERM`, `SIGINT`, and `SIGHUP`.
-///
-/// Dropping this watcher automatically unregisters every installed `signal-hook` handler.
 #[derive(Debug)]
 pub struct ShutdownSignalWatcher {
     read_end: UnixStream,
@@ -84,13 +61,6 @@ pub struct ShutdownSignalWatcher {
 }
 
 impl ShutdownSignalWatcher {
-    /// Installs async-signal-safe handlers for `SIGTERM`, `SIGINT`, and `SIGHUP` backed by a
-    /// non-blocking `CLOEXEC` Unix socketpair.
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if creating the socketpair, configuring flags, or registering
-    /// any `signal-hook` handler fails. Any handlers installed prior to a failure are
-    /// automatically unregistered via [`Drop`].
     pub fn install() -> io::Result<Self> {
         let (read_end, write_end) = create_nonblocking_cloexec_pair()?;
         let mut watcher = Self {
@@ -121,11 +91,6 @@ impl ShutdownSignalWatcher {
         Ok(watcher)
     }
 
-    /// Creates a self-pipe [`ShutdownSignalWatcher`] and paired [`SignalTrigger`] without
-    /// modifying process-wide POSIX signal handlers (ideal for deterministic parallel tests).
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if creating or configuring the Unix socketpair fails.
     pub fn new_pipe_only() -> io::Result<(Self, SignalTrigger)> {
         let (read_end, write_end) = create_nonblocking_cloexec_pair()?;
         let term = Arc::new(AtomicBool::new(false));
@@ -148,29 +113,17 @@ impl ShutdownSignalWatcher {
         Ok((watcher, trigger))
     }
 
-    /// Duplicates the non-blocking read descriptor for registration with
-    /// `calloop::generic::Generic`.
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if duplicating the descriptor fails.
     pub fn poll_fd(&self) -> io::Result<OwnedFd> {
         let dup = self.read_end.as_fd().try_clone_to_owned()?;
         let _ = fcntl_setfd(&dup, FdFlags::CLOEXEC);
         Ok(dup)
     }
 
-    /// Drains all queued wakeup bytes from the self-pipe and returns the highest-priority
-    /// pending [`ReceivedSignal`], if any.
     #[must_use]
     pub fn drain_signal(&self) -> Option<ReceivedSignal> {
         self.drain_signal_status().0
     }
 
-    /// Drains all queued wakeup bytes from the self-pipe and returns `(signal, eof)`.
-    ///
-    /// `eof` is `true` when the write end of the pipe has been closed (`read` returned `0`),
-    /// allowing level-triggered `calloop` sources to return `PostAction::Remove` instead of
-    /// busy-spinning.
     #[must_use]
     pub fn drain_signal_status(&self) -> (Option<ReceivedSignal>, bool) {
         let mut drained_any = false;

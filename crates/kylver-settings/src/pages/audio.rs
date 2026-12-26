@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Audio Mixer page — output & input devices, live microphone level meter, per-application
-//! PipeWire mixer, and system/notification sounds.
-
 use std::borrow::Cow;
 use std::rc::Rc;
 
@@ -23,7 +20,6 @@ use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, SearchResult};
 use crate::state::{SettingRowLink, SettingsPage, SettingsState};
 
-/// Searchable keywords for global settings search across the Audio page.
 pub const SEARCH_KEYWORDS: &str = "audio sound volume mute unmute speaker headphones output sink microphone mic input source gain meter level dbfs pipewire wireplumber mixer stream streams playback recording test chime notification notifications system bell visual both off";
 
 const UNAVAILABLE_META: SearchMeta = SearchMeta::new(
@@ -185,8 +181,6 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     hits
 }
 
-/// Returns `true` if `needle` (already lowercased) matches any setting, audio device, stream, or
-/// active microphone recorder on this page.
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))

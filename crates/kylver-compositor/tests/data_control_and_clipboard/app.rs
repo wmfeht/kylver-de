@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Standard `wl_data_device` + `xdg_toplevel` Wayland application client
-
 use super::*;
 
 #[derive(Default)]

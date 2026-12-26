@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Unified seat focus target covering native Wayland surfaces ([`WlSurface`], `xdg_popup`s) and
-//! XWayland windows ([`X11Surface`]) so X11 clients properly receive X11 `SetInputFocus` and
-//! `WM_TAKE_FOCUS` alongside Wayland `wl_keyboard::enter`.
-
 use std::borrow::Cow;
 
 use smithay::{
@@ -35,21 +31,11 @@ use smithay::{
 
 use crate::state::KylverState;
 
-/// Unified keyboard, pointer, and touch focus target for native Wayland windows, privileged
-/// out-of-process `kylver-shell` panels, `ext-session-lock-v1` lock surfaces, and XWayland
-/// surfaces.
-///
-/// Delegating [`KeyboardTarget`] directly to [`X11Surface`] is required so Smithay sends X11
-/// `SetInputFocus` and ICCCM `WM_TAKE_FOCUS` when focusing Steam, Proton, or legacy X11 games.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FocusTarget {
-    /// Native Wayland `wl_surface` (toplevels, popups, subsurfaces).
     Wayland(WlSurface),
-    /// Privileged out-of-process `kylver-shell` panel `wl_surface`.
     ShellPanel(WlSurface),
-    /// Active `ext-session-lock-v1` lock screen `wl_surface` (exclusive input target while locked).
     LockSurface(WlSurface),
-    /// XWayland `X11Surface` (managed X11 windows and override-redirect windows).
     X11(X11Surface),
 }
 

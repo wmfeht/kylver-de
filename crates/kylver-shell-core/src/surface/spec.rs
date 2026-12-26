@@ -8,23 +8,16 @@ use super::{
     positive_or,
 };
 
-/// Canonical `panel_id` used for the interactive full-screen capture selection overlay.
 pub const CAPTURE_OVERLAY_SURFACE_ID: &str = "capture-overlay";
-/// Canonical `panel_id` used for the click-through active-recording border HUD.
 pub const CAPTURE_HUD_SURFACE_ID: &str = "capture-hud";
-/// Canonical `panel_id` used for the click-through floating bar/panel tooltip surface.
 pub const TOOLTIP_SURFACE_ID: &str = "bar-tooltip";
-/// Canonical `panel_id` used for the live HDR controls overlay popover (`HdrPopoverSurface`).
 pub const HDR_POPOVER_SURFACE_ID: &str = "hdr-popover";
 
-/// Unscaled chrome thickness shared by the renderer and pre-layout popup anchors.
 #[must_use]
 pub const fn base_bar_thickness(edge: BarEdge) -> f32 {
     if edge.is_horizontal() { 30.0 } else { 32.0 }
 }
 
-/// Distance from the output edge to the inner edge of the visible bar. Apply any
-/// cutout floor to `thickness` first and round only the final span for the protocol.
 #[must_use]
 pub fn bar_edge_span(edge: BarEdge, thickness: f32, margins: Option<(f32, f32)>) -> f32 {
     let (x, y) = margins.unwrap_or_default();
@@ -80,34 +73,24 @@ fn bar_rect(
     }
 }
 
-/// Declarative screen placement for a `kylver_shell_panel_v1` surface.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SurfacePlacement {
-    /// Edge-anchored horizontal or vertical bar spanning the output edge.
     Bar {
-        /// Screen edge where the bar is attached.
         edge: BarEdge,
-        /// Bar thickness in logical pixels (height for top/bottom, width for left/right).
         thickness: f32,
-        /// Horizontal inset applied on both ends when floating bar mode is active.
         floating_margin_x: f32,
-        /// Vertical inset applied when floating bar mode is active.
         floating_margin_y: f32,
     },
-    /// Explicitly positioned output-local logical rectangle.
     Rect(LogicalRect),
-    /// Full-output overlay covering `(0, 0, output_width, output_height)`.
     FullScreen,
 }
 
 impl SurfacePlacement {
-    /// Returns `true` if this placement describes a screen-edge bar.
     #[must_use]
     pub const fn is_bar(&self) -> bool {
         matches!(self, Self::Bar { .. })
     }
 
-    /// Returns the anchored [`BarEdge`] for bar placements, or `None` otherwise.
     #[must_use]
     pub const fn bar_edge(&self) -> Option<BarEdge> {
         match *self {
@@ -116,7 +99,6 @@ impl SurfacePlacement {
         }
     }
 
-    /// Resolves this placement into an output-local [`LogicalRect`] for `output_size`.
     #[must_use]
     pub fn resolve_rect(&self, output_size: (f32, f32), floating: bool) -> LogicalRect {
         let (mon_w, mon_h) = output_dimensions(output_size);
@@ -155,32 +137,20 @@ impl SurfacePlacement {
     }
 }
 
-/// Declarative metadata describing a managed `kylver_shell_panel_v1` surface.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SurfaceSpec {
-    /// Stable shell panel identifier (e.g. `"bar:DP-1"`, `"launcher"`).
     pub panel_id: String,
-    /// Semantic role of the panel.
     pub role: PanelRole,
-    /// Compositor Z-ordering layer.
     pub layer: SurfaceLayer,
-    /// Edge or geometric placement strategy on its assigned output.
     pub placement: SurfacePlacement,
-    /// Optional docked reservation `(edge, thickness_px)`. Floating bars reserve
-    /// their placement's full edge span; `None` opts out in both modes.
     pub exclusive_zone: Option<(BarEdge, u32)>,
-    /// Keyboard focus policy while the panel is visible.
     pub keyboard_mode: KeyboardMode,
-    /// Whether the panel starts visible immediately upon mounting.
     pub initially_visible: bool,
-    /// Frosted-glass backdrop blur radius in logical pixels (`0` disables blur).
     pub glass_blur_px: u32,
-    /// Surface opacity in `0..=255` (`255` = fully opaque).
     pub glass_opacity_u8: u8,
 }
 
 impl SurfaceSpec {
-    /// Builds a default docked status bar specification for `panel_id`, `edge`, and `thickness`.
     #[must_use]
     pub fn bar(panel_id: impl Into<String>, edge: BarEdge, thickness: f32) -> Self {
         let zone_px = if thickness.is_finite() && thickness > 0.0 {
@@ -206,8 +176,6 @@ impl SurfaceSpec {
         }
     }
 
-    /// Builds a default fullscreen interactive launcher specification (hidden on start,
-    /// `Overlay` layer, `Exclusive` keyboard grab while visible).
     #[must_use]
     pub fn launcher(panel_id: impl Into<String>) -> Self {
         Self {
@@ -221,8 +189,6 @@ impl SurfaceSpec {
         }
     }
 
-    /// Builds a fullscreen interactive screen/video capture overlay specification (hidden on start,
-    /// `Overlay` layer, `Exclusive` keyboard grab while visible).
     #[must_use]
     pub fn capture_overlay() -> Self {
         Self::fullscreen(
@@ -232,8 +198,6 @@ impl SurfaceSpec {
         )
     }
 
-    /// Builds a click-through fullscreen recording border HUD specification (hidden when idle,
-    /// `PanelRole::Hud`, `Overlay` layer, zero keyboard focus).
     #[must_use]
     pub fn capture_hud() -> Self {
         Self::fullscreen(
@@ -243,9 +207,6 @@ impl SurfaceSpec {
         )
     }
 
-    /// Builds the fullscreen live HDR controls popover specification (hidden on start,
-    /// `PanelRole::Panel`, `Overlay` layer, `Exclusive` keyboard grab while visible, with
-    /// frosted glass scoped dynamically via `set_blur_rect`).
     #[must_use]
     pub fn hdr_popover() -> Self {
         Self {
@@ -273,8 +234,6 @@ impl SurfaceSpec {
         }
     }
 
-    /// Builds a click-through floating bar/panel tooltip surface specification (hidden when idle,
-    /// [`PanelRole::Hud`], [`SurfaceLayer::Overlay`], [`KeyboardMode::None`], zero backdrop blur).
     #[must_use]
     pub fn tooltip() -> Self {
         Self {
@@ -295,7 +254,6 @@ impl SurfaceSpec {
         }
     }
 
-    /// Builds a fixed-rectangle panel specification.
     #[must_use]
     pub fn rect(
         panel_id: impl Into<String>,
@@ -316,7 +274,6 @@ impl SurfaceSpec {
         }
     }
 
-    /// Returns the default [`PanelGlassSpec`] declared by this surface spec.
     #[must_use]
     pub const fn glass_spec(&self) -> PanelGlassSpec {
         PanelGlassSpec {
@@ -325,13 +282,11 @@ impl SurfaceSpec {
         }
     }
 
-    /// Resolves this panel's output-local logical rectangle for `output_size` and floating mode.
     #[must_use]
     pub fn resolve_geometry(&self, output_size: (f32, f32), floating: bool) -> LogicalRect {
         self.placement.resolve_rect(output_size, floating)
     }
 
-    /// Resolves the default reservation without including transparent shadow bleed.
     #[must_use]
     pub fn resolve_exclusive_zone(&self, visible: bool, floating: bool) -> Option<(BarEdge, u32)> {
         if !visible {

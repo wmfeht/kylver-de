@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Luau status bar extension composer ([`LuauBarExtensions`]) and standalone 5-zone
-//! [`LuauStatusBar`] component.
-//!
-//! - [`LuauBarExtensions::right_indicators_hook`] mounts active [`ExtensionKind::Bar`] Luau
-//!   extensions seamlessly into the right zone of [`crate::bar::StatusBar`] (capturing widget
-//!   bounds into [`BarAnchorRegistry`] for anchored popup panels), and returns an empty `Vec`
-//!   when no extensions are loaded so built-in Rust bar chrome works unchanged.
-//! - [`LuauStatusBar`] provides a standalone [`ShellComponent`] that composes Luau bar
-//!   extensions across all 5 bar zones (`left`, `center-begin`, `center`, `center-end`, `right`),
-//!   falling back gracefully to [`crate::bar::StatusBar`] when no bar extensions are active.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,7 +32,6 @@ mod surface;
 
 use layout_plan::{LayoutPlanState, ZoneBatchParams};
 
-/// Slices subscribed to by [`LuauStatusBar`] so bar extensions refresh on any relevant state update.
 pub const LUAU_BAR_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 
 #[derive(Debug, Clone)]
@@ -54,8 +42,6 @@ struct CachedBarExtMeta {
     priority: i64,
 }
 
-/// Composes active [`ExtensionKind::Bar`] Luau extensions into either [`crate::bar::StatusBar`]
-/// via [`Self::right_indicators_hook`] or a standalone [`LuauStatusBar`].
 #[derive(Clone)]
 pub struct LuauBarExtensions {
     bar_key: Arc<str>,
@@ -82,8 +68,6 @@ impl std::fmt::Debug for LuauBarExtensions {
 }
 
 impl LuauBarExtensions {
-    /// Creates a new [`LuauBarExtensions`] composer wired to `extensions`, `bar_anchors`, and
-    /// `dispatcher`.
     #[must_use]
     pub fn new(
         extensions: Arc<Mutex<ExtensionManager>>,
@@ -123,8 +107,6 @@ impl LuauBarExtensions {
         self.overflow.clone()
     }
 
-    /// Overrides the maximum time the UI thread waits for a dirty bar widget render before
-    /// falling back to stale/last-good output while the worker completes in the background.
     #[must_use]
     pub const fn with_render_wait(mut self, wait: Duration) -> Self {
         self.render_wait = wait;
@@ -168,27 +150,16 @@ impl LuauBarExtensions {
         meta
     }
 
-    /// Returns `true` if at least one active [`ExtensionKind::Bar`] extension is currently loaded.
     #[must_use]
     pub fn has_bar_extensions(&self) -> bool {
         !self.active_bar_meta().is_empty()
     }
 
-    /// Returns active [`ExtensionKind::Bar`] extension IDs assigned to `section`, ordered by
-    /// manifest priority and ID.
     #[must_use]
     pub fn extension_ids_for_section(&self, section: BarSection) -> Vec<String> {
         self.extension_ids_for_section_with_layout(section, None)
     }
 
-    /// Returns active [`ExtensionKind::Bar`] extension IDs assigned to `section`, honoring an
-    /// explicit [`BarLayoutConfig`] when provided (filtering out unlisted widgets and preserving
-    /// configured zone order).
-    ///
-    /// When `layout` is `None`, bundled `kylver.*` widgets are placed using
-    /// [`BarLayoutConfig::default_bundled`] (excluding opt-in bundled widgets by default), while
-    /// any user-installed or non-bundled custom bar extensions not listed in `default_bundled()`
-    /// are appended in their manifest-declared `section` ordered by `(priority, id)`.
     #[must_use]
     pub fn extension_ids_for_section_with_layout(
         &self,
@@ -238,15 +209,11 @@ impl LuauBarExtensions {
         resolved
     }
 
-    /// Returns all active [`ExtensionKind::Bar`] extension IDs across every section.
     #[must_use]
     pub fn all_bar_extension_ids(&self) -> Vec<String> {
         self.all_bar_extension_ids_with_layout(None)
     }
 
-    /// Returns all active [`ExtensionKind::Bar`] extension IDs across every zone, honoring an
-    /// explicit [`BarLayoutConfig`] when provided or [`BarLayoutConfig::default_bundled`] plus
-    /// non-bundled/user custom extensions when `layout` is `None`.
     #[must_use]
     pub fn all_bar_extension_ids_with_layout(
         &self,
@@ -260,25 +227,17 @@ impl LuauBarExtensions {
         ordered
     }
 
-    /// Use when the bar shares a full-output Rune tree with the overlays.
-    /// Its layout callbacks already include the bar surface origin.
     #[must_use]
     pub const fn with_output_local_layout(mut self) -> Self {
         self.output_local_layout = true;
         self
     }
 
-    /// Builds a [`RightIndicatorsHook`] that renders active `right`-section Luau bar extensions
-    /// inside [`crate::bar::StatusBar`]'s right zone (falling back to an empty `Vec` when no
-    /// right-section extensions are loaded).
     #[must_use]
     pub fn right_indicators_hook(&self) -> RightIndicatorsHook {
         self.right_indicators_hook_for::<StatusBarState>()
     }
 
-    /// Builds a [`RightIndicatorsHook`] targeting an arbitrary [`LuauHostTarget`] runtime state `S`
-    /// (for example [`ComponentHost`](kylver_shell_core::ComponentHost) when hosting [`crate::bar::StatusBar`] via
-    /// [`ShellComponent`]).
     #[must_use]
     pub fn right_indicators_hook_for<S: LuauHostTarget>(&self) -> RightIndicatorsHook {
         let composer = self.clone();
@@ -289,11 +248,6 @@ impl LuauBarExtensions {
         )
     }
 
-    /// Builds a [`ZoneIndicatorsHook`] that renders active Luau bar extensions across all 5 zones
-    /// (`Left`, `CenterBegin`, `Center`, `CenterEnd`, `Right`) inside [`crate::bar::StatusBar`],
-    /// honoring `ShellConfig.bar.layout` when present and falling back to
-    /// [`BarLayoutConfig::default_bundled`] (plus user/non-bundled custom extensions) when
-    /// `bar.layout` is `None`.
     #[must_use]
     pub fn zone_indicators_hook(&self) -> ZoneIndicatorsHook {
         let composer = self.clone();
@@ -357,8 +311,6 @@ impl LuauBarExtensions {
         }
     }
 
-    /// Renders active bar extensions (either all sections when `filter_section == None` or a
-    /// specific [`BarSection`]) targeting runtime state `S`.
     #[must_use]
     pub fn render_section_for<S: LuauHostTarget>(
         &self,
@@ -562,8 +514,6 @@ impl SectionRender<'_> {
     }
 }
 
-/// Standalone 5-zone status bar [`ShellComponent`] powered by [`LuauBarExtensions`], falling back
-/// cleanly to the built-in Rust [`StatusBar`] whenever no Luau bar extensions are loaded.
 pub struct LuauStatusBar {
     panel_id: String,
     composer: LuauBarExtensions,
@@ -580,13 +530,11 @@ impl std::fmt::Debug for LuauStatusBar {
 }
 
 impl LuauStatusBar {
-    /// Creates a new [`LuauStatusBar`] for `output`.
     #[must_use]
     pub fn for_output(output: &OutputInfo, composer: LuauBarExtensions) -> Self {
         Self::new(bar_panel_id(&output.connector_name), composer)
     }
 
-    /// Creates a new [`LuauStatusBar`] with an explicit `panel_id`.
     #[must_use]
     pub fn new(panel_id: impl Into<String>, mut composer: LuauBarExtensions) -> Self {
         let id = panel_id.into();

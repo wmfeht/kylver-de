@@ -186,8 +186,6 @@ fn check_right(host: &TestHost, dp1: &OutputInfo) {
     );
 }
 
-/// What `wl_output` alone implies for a 3840x2160 output at 1.5x: Smithay advertises the scale
-/// rounded up to `2`, so the registry derives 1920x1080.
 fn integer_scale_estimate() -> OutputInfo {
     OutputInfo::new(7, "HDMI-A-1", 1920.0, 1080.0, 2.0, 120_000)
 }

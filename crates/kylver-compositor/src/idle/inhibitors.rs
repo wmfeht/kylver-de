@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Surface inhibitor lifetimes and reference counts.
 use super::{IdleTracker, KylverState};
 use smithay::{
     reexports::wayland_server::{
@@ -12,15 +11,11 @@ use smithay::{
 use std::time::Instant;
 
 impl IdleTracker {
-    /// Returns the number of distinct surfaces currently holding at least one
-    /// `zwp_idle_inhibitor_v1`.
     #[must_use]
     pub fn inhibitor_surface_count(&self) -> usize {
         self.inhibiting_surfaces.len()
     }
 
-    /// Returns the total reference-counted number of active `zwp_idle_inhibitor_v1` locks across
-    /// all surfaces.
     #[must_use]
     pub fn total_inhibitor_count(&self) -> usize {
         self.inhibiting_surfaces
@@ -29,14 +24,12 @@ impl IdleTracker {
             .sum()
     }
 
-    /// Iterates over all tracked `WlSurface`s currently holding an idle inhibitor.
     pub fn inhibiting_surfaces(&self) -> impl Iterator<Item = &WlSurface> {
         self.inhibiting_surfaces
             .values()
             .map(|(surface, _)| surface)
     }
 
-    /// Returns `true` when `surface` itself holds at least one active `zwp_idle_inhibitor_v1`.
     #[must_use]
     pub fn surface_has_inhibitor(&self, surface: &WlSurface) -> bool {
         self.inhibiting_surfaces
@@ -44,8 +37,6 @@ impl IdleTracker {
             .is_some_and(|(surf, count)| *count > 0 && surf.is_alive() && surf.alive())
     }
 
-    /// Returns `true` when any live surface owned by `client_id` holds an active
-    /// `zwp_idle_inhibitor_v1`.
     #[must_use]
     pub fn client_has_inhibitor(&self, display: &DisplayHandle, client_id: &ClientId) -> bool {
         self.inhibiting_surfaces.values().any(|(surf, count)| {
@@ -58,7 +49,6 @@ impl IdleTracker {
         })
     }
 
-    /// Increments the reference-counted idle inhibitor lock on `surface`.
     pub fn add_inhibitor(&mut self, surface: WlSurface) {
         let id = surface.id();
         self.inhibiting_surfaces
@@ -67,8 +57,6 @@ impl IdleTracker {
             .or_insert((surface, 1));
     }
 
-    /// Decrements the reference-counted idle inhibitor lock on `surface`, removing the entry when
-    /// the count reaches zero.
     pub fn remove_inhibitor(&mut self, surface: &WlSurface) {
         let id = surface.id();
         if let Some((_, count)) = self.inhibiting_surfaces.get_mut(&id) {
@@ -79,13 +67,10 @@ impl IdleTracker {
         }
     }
 
-    /// Removes all inhibitor entries associated with a destroyed `wl_surface`, returning `true`
-    /// if the surface had any active inhibitors.
     pub fn remove_surface(&mut self, surface: &WlSurface) -> bool {
         self.inhibiting_surfaces.remove(&surface.id()).is_some()
     }
 
-    /// Prunes any inhibiting surfaces whose underlying `wl_surface` is no longer alive.
     pub fn prune_dead_inhibitors(&mut self) -> usize {
         let before = self.inhibiting_surfaces.len();
         self.inhibiting_surfaces

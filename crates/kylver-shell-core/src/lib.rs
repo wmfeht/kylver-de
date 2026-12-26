@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! GPU-free Rune client runtime (`FontSmoothing::Off`), double-buffered `memfd` `Instance` and
-//! incremental `R8` glyph atlas writer, `kylver_shell_v1` Wayland client loop, multi-monitor
-//! panel coordinator, display cutout handling, tooltip/popup orchestration, and [`ShellHost`].
-
 pub mod a11y;
 pub mod cutout;
 pub mod hardware_dispatch;

@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sandboxed `.luau` declarative window decoration plugin runtime and multi-root registry.
-//!
-//! Supports two authoring tiers under one `manifest.toml` (`kind = "decoration"`):
-//! 1. **Pure declarative cascade (`base` + ordered `rules`)**: lowered once at load/hot-reload
-//!    time into a pure-Rust [`CompiledDecorationSet`]. Pure declarative packs drop their Luau VM
-//!    immediately after loading and evaluate with zero per-frame scripting overhead.
-//! 2. **Optional `resolve(ctx)` escape hatch**: evaluated inside a sandboxed, time-budgeted Luau
-//!    VM and memoized per `(window_id, state_fingerprint, theme_revision)`.
-
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -37,9 +28,7 @@ use crate::{
 mod parse;
 use parse::{parse_compiled_set, parse_decoration_patch};
 
-/// Default bundled neon gradient/glow decoration pack identifier.
 pub const NEON_DECORATION_ID: &str = "kylver.neon";
-/// Default bundled minimal 1px hairline decoration pack identifier.
 pub const MINIMAL_DECORATION_ID: &str = "kylver.minimal";
 
 const CANONICAL_DECORATION_ORDER: [&str; 3] = [
@@ -51,7 +40,6 @@ const CANONICAL_DECORATION_ORDER: [&str; 3] = [
 const MODULE_KEY: &str = "__kylver_decoration_module";
 const MAX_RESOLVE_CACHE_ENTRIES: usize = 256;
 
-/// A loaded, sandboxed `.luau` window decoration pack.
 pub struct LuauDecorationPlugin {
     manifest: PluginManifest,
     plugin_dir: PathBuf,
@@ -62,20 +50,10 @@ pub struct LuauDecorationPlugin {
 }
 
 impl LuauDecorationPlugin {
-    /// Loads and lowers a decoration plugin from a directory containing `manifest.toml` and its
-    /// entry `.luau` script.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if the manifest is invalid, the `.luau` script fails to compile or
-    /// exceeds the execution budget, or any declarative field is malformed.
     pub fn load_dir(plugin_dir: &Path) -> Result<Self, LuauError> {
         Self::load_dir_with_budget(plugin_dir, DEFAULT_DECORATION_BUDGET)
     }
 
-    /// Loads a decoration plugin with a custom per-invocation execution budget.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] on manifest, compilation, sandbox, or schema errors.
     pub fn load_dir_with_budget(plugin_dir: &Path, budget: Duration) -> Result<Self, LuauError> {
         let manifest_path = plugin_dir.join("manifest.toml");
         let manifest = PluginManifest::from_file(&manifest_path)?;
@@ -121,41 +99,30 @@ impl LuauDecorationPlugin {
         })
     }
 
-    /// Returns the plugin's parsed manifest.
     #[must_use]
     pub const fn manifest(&self) -> &PluginManifest {
         &self.manifest
     }
 
-    /// Returns the directory this plugin was loaded from.
     #[must_use]
     pub fn plugin_dir(&self) -> &Path {
         &self.plugin_dir
     }
 
-    /// Returns `true` if this pack exports a dynamic `resolve(ctx)` Luau function in addition to
-    /// its compiled static `base` + `rules` cascade.
     #[must_use]
     pub const fn has_dynamic_resolver(&self) -> bool {
         self.dynamic_vm.is_some()
     }
 
-    /// Returns the pure-Rust compiled `base` + `rules` cascade.
     #[must_use]
     pub const fn compiled_set(&self) -> &CompiledDecorationSet {
         &self.compiled
     }
 
-    /// Clears the per-window dynamic `resolve(ctx)` memoization cache.
     pub fn clear_cache(&mut self) {
         self.resolve_cache.clear();
     }
 
-    /// Resolves the [`DecorationSpec`] for `ctx` at `theme_revision`, running the pure-Rust
-    /// cascade and (when present) the memoized, sandboxed `resolve(ctx)` override.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if an exported `resolve(ctx)` hook fails or exceeds the budget.
     pub fn resolve_spec(
         &mut self,
         ctx: &WindowDecorationContext<'_>,
@@ -227,8 +194,6 @@ impl DecorationProvider for LuauDecorationPlugin {
     }
 }
 
-/// Multi-root discovery registry for `.luau` window decoration packs with last-known-good
-/// hot-reload preservation and safe built-in Rust fallback.
 pub struct DecorationPluginRegistry {
     roots: Vec<PathBuf>,
     discovered: BTreeMap<String, PathBuf>,
@@ -239,9 +204,6 @@ pub struct DecorationPluginRegistry {
 }
 
 impl DecorationPluginRegistry {
-    /// Discovers decoration packs across `roots` in increasing precedence order (later roots
-    /// shadow earlier roots by `manifest.id`), preloads every valid pack, and activates
-    /// `preferred_id` (defaulting to `"kylver.default"`).
     #[must_use]
     pub fn discover(roots: Vec<PathBuf>, preferred_id: Option<&str>) -> Self {
         let active_id = preferred_id.unwrap_or(DEFAULT_DECORATION_ID).to_owned();
@@ -257,15 +219,6 @@ impl DecorationPluginRegistry {
         registry
     }
 
-    /// Returns the standard decoration search roots in ascending precedence order:
-    /// 1. `$XDG_DATA_DIRS` entries (reversed, e.g. `/usr/share/kylver/decorations`,
-    ///    `/usr/local/share/kylver/decorations`)
-    /// 2. `<exe_dir>/../share/kylver/decorations` (relocatable prefix installs)
-    /// 3. `$XDG_DATA_HOME/kylver/decorations` (fallback `~/.local/share/kylver/decorations`)
-    /// 4. In-repo development tree (`<exe_dir>/../../decorations`, `./decorations`)
-    /// 5. `$KYLVER_DECORATIONS_DIR` (if set and non-empty)
-    /// 6. Explicit CLI/caller override (`explicit_dir`, if provided)
-    /// 7. `$XDG_CONFIG_HOME/kylver/decorations` (fallback `~/.config/kylver/decorations`)
     #[must_use]
     pub fn default_roots(explicit_dir: Option<&Path>) -> Vec<PathBuf> {
         let env = kylver_tokens::XdgEnv::from_env();
@@ -275,7 +228,6 @@ impl DecorationPluginRegistry {
         Self::default_roots_with(&env, env_dir.as_deref(), explicit_dir)
     }
 
-    /// Deterministic helper backing [`Self::default_roots`] for isolated unit tests.
     #[must_use]
     pub fn default_roots_with(
         env: &kylver_tokens::XdgEnv,
@@ -285,33 +237,26 @@ impl DecorationPluginRegistry {
         kylver_tokens::kylver_layered_asset_dirs(env, "decorations", env_dir, explicit_dir, true)
     }
 
-    /// Returns all configured search roots (for attaching a [`crate::PluginWatcher`]).
     #[must_use]
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
     }
 
-    /// Returns the currently active decoration pack ID.
     #[must_use]
     pub fn active_id(&self) -> &str {
         &self.active_id
     }
 
-    /// Returns the monotonic registry revision (bumped on reload or active pack change).
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// Returns `true` if the active decoration pack is backed by a loaded `.luau` plugin rather
-    /// than the built-in Rust fallback.
     #[must_use]
     pub fn is_plugin_loaded(&self) -> bool {
         self.loaded.contains_key(&self.active_id)
     }
 
-    /// Lists all loaded decoration pack IDs in canonical order (`kylver.default`, `kylver.neon`,
-    /// `kylver.minimal`, followed by user packs sorted alphabetically).
     #[must_use]
     pub fn ordered_decoration_ids(&self) -> Vec<String> {
         let mut out = Vec::with_capacity(self.loaded.len());
@@ -333,8 +278,6 @@ impl DecorationPluginRegistry {
         out
     }
 
-    /// Resolves a short alias (such as `"neon"` -> `"kylver.neon"`) or exact pack ID against
-    /// discovered/loaded packs.
     #[must_use]
     pub fn resolve_id(&self, raw: &str) -> Option<String> {
         let trimmed = raw.trim();
@@ -351,10 +294,6 @@ impl DecorationPluginRegistry {
         None
     }
 
-    /// Switches the active decoration pack by exact ID or short alias.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if no matching pack exists or loading fails.
     pub fn set_active(&mut self, raw_id: &str) -> Result<String, LuauError> {
         let canonical = self
             .resolve_id(raw_id)
@@ -378,8 +317,6 @@ impl DecorationPluginRegistry {
         Ok(canonical)
     }
 
-    /// Synchronizes the active pack to a theme-requested `decoration_id` without failing if the
-    /// requested pack is not installed (logs a warning and keeps the current/fallback pack).
     pub fn sync_from_theme(&mut self, decoration_id: &str) -> bool {
         let Some(canonical) = self.resolve_id(decoration_id) else {
             if decoration_id != self.active_id {
@@ -412,10 +349,6 @@ impl DecorationPluginRegistry {
         }
     }
 
-    /// Rescans all search roots and reloads every discovered decoration pack.
-    ///
-    /// Preserves the last-known-good plugin for any pack whose edited `.luau` or `manifest.toml`
-    /// fails to compile/validate during a live edit.
     pub fn rescan_and_reload(&mut self) {
         self.discover_packs();
         let mut next_loaded = BTreeMap::new();

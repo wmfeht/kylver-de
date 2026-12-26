@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-output workspace summaries, layout selection, master ratio bounds, and size-hint clamping
-//! on [`CompositorState`].
-
 use std::collections::BTreeMap;
 
 use crate::geometry::{DecorationStyle, clamp_workspace_count};

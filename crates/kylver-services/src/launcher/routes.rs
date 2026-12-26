@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Built-in Kylver launcher menu tree (`root`, `apps`, `windows`, `recent`, `appearance`,
-//! `utilities`, `session` / `power`) and pure-Rust route resolution.
-
 use serde_json::Value;
 
 use crate::launcher::model::{
@@ -11,36 +8,22 @@ use crate::launcher::model::{
 use crate::launcher::search::leaf_id_for;
 use crate::launcher::settings_pages::direct_launcher_settings_destinations;
 
-/// Outcome of resolving a launcher route string or JSON payload against a [`MenuTree`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedRoute {
-    /// Built-in top-level route (`root`, `apps`, `windows`, `recent`, `themes`, `power`).
     BuiltInRoute(BuiltInMenuRoute),
-    /// Resolved submenu container plus its ancestor breadcrumb chain below `root`
-    /// (e.g. `["appearance", "appearance.themes"]`).
     Submenu(Vec<String>),
-    /// Resolved leaf action item together with its parent submenu breadcrumb chain.
     Action {
-        /// Matched [`MenuItem::id`].
         item_id: String,
-        /// Ancestor submenu chain from below `root` to the item's parent.
         parent_path: Vec<String>,
-        /// Typed action to invoke.
         action_kind: LauncherActionKind,
     },
-    /// Direct redirect to a standalone shell modal (e.g. clipboard history, emoji picker,
-    /// theme picker, wallpaper picker) with optional JSON arguments.
     ModalRedirect {
-        /// Target modal extension identifier (e.g. `"kylver.clipboard"`).
         modal_id: String,
-        /// Optional JSON arguments forwarded to the modal (defaults to `{}`).
         args: Value,
     },
 }
 
 impl ResolvedRoute {
-    /// Canonical route identity key used to compare whether two route requests target the same
-    /// destination.
     #[must_use]
     pub fn canonical_route_key(&self) -> String {
         match self {
@@ -53,7 +36,6 @@ impl ResolvedRoute {
         }
     }
 
-    /// Target submenu ID if this resolved route is a [`Self::Submenu`].
     #[must_use]
     pub fn submenu_id(&self) -> Option<&str> {
         match self {
@@ -62,7 +44,6 @@ impl ResolvedRoute {
         }
     }
 
-    /// Target modal ID if this resolved route is a [`Self::ModalRedirect`].
     #[must_use]
     pub fn modal_id(&self) -> Option<&str> {
         match self {
@@ -74,7 +55,6 @@ impl ResolvedRoute {
 
 pub const RELOAD_THEME_ITEM_ID: &str = "appearance.reload-theme";
 
-/// Ensures the built-in `"appearance.reload-theme"` action is present under `"appearance"`.
 pub fn ensure_reload_theme_item(tree: &mut MenuTree) {
     if tree.get("appearance").is_none() || tree.get(RELOAD_THEME_ITEM_ID).is_some() {
         return;
@@ -101,8 +81,6 @@ pub fn ensure_reload_theme_item(tree: &mut MenuTree) {
     });
 }
 
-/// Builds the canonical Kylver launcher [`MenuTree`] populated with installed `apps` and available
-/// theme `preset_names` (built-in presets plus user custom themes).
 #[must_use]
 pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], _preset_names: &[S]) -> MenuTree {
     let mut tree = MenuTree::new();
@@ -447,8 +425,6 @@ fn add_power_actions(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize
     }
 }
 
-/// Extracts a route token from a plain route string (`"apps"`, `"utilities"`), quoted
-/// string, or JSON payload (`{"route":"apps"}`, `{"menu":"power"}`, `{"mode":"recent"}`).
 #[must_use]
 pub fn parse_route_input(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -480,19 +456,6 @@ fn route_from_object(parsed: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Resolves a route string or JSON payload against `tree`.
-///
-/// Resolution order:
-/// 1. Built-in top-level routes (`root`, `apps`, `windows`, `recent`, `themes`, `power`).
-/// 2. Direct modal redirects (`clipboard`, `clipboard-history`, `kylver.clipboard`, `emoji`,
-///    `emojis`, `kylver.emojis`, `theme-picker`, `kylver.theme-picker`, `wallpaper`, `wallpapers`,
-///    `kylver.wallpaper-picker`).
-/// 3. Exact non-app item ID in `tree` (e.g. `"appearance.themes"`, `"session.lock"`).
-/// 4. Explicit alias match on non-app items.
-/// 5. Dotted submenu traversal (`"appearance.themes"`, `"style.themes"`, `"power.reboot"`).
-/// 6. Short leaf-ID or label match across non-app items (preferring containers and shallower
-///    depth).
-/// 7. Safe fallback to [`ResolvedRoute::BuiltInRoute`]`(`[`BuiltInMenuRoute::Root`]`)`.
 #[must_use]
 pub fn resolve_route(tree: &MenuTree, route: &str) -> ResolvedRoute {
     let Some(extracted) = parse_route_input(route) else {

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sandboxed read-only Luau helper modules (`kylver.color` and `kylver.template`) exposed to
-//! external theme & settings sync reducers.
-
 use kylver_tokens::Rgba;
 use mlua::{Lua, Table, Value};
 
@@ -11,23 +8,14 @@ use crate::sync::MAX_TEMPLATE_BYTES;
 const DEFAULT_DARK_FG: &str = "#000000";
 const DEFAULT_LIGHT_FG: &str = "#ffffff";
 
-/// Maximum rendered output byte length produced by `kylver.template.render` (1 MiB).
 pub const MAX_TEMPLATE_OUTPUT_BYTES: usize = 1024 * 1024;
 
-/// Maximum number of `{{ ... }}` placeholders evaluated in a single `kylver.template.render` call.
 pub const MAX_TEMPLATE_PLACEHOLDERS: usize = 4096;
 
-/// Maximum number of pipe filters permitted inside a single `{{ path | ... }}` expression.
 pub const MAX_TEMPLATE_FILTERS: usize = 8;
 
-/// Maximum number of `.`-separated path segments permitted in a template variable lookup.
 pub const MAX_TEMPLATE_PATH_SEGMENTS: usize = 16;
 
-/// Installs the read-only global `kylver` helper table (`kylver.color` and `kylver.template`)
-/// inside a sandboxed Luau VM.
-///
-/// # Errors
-/// Returns an [`mlua::Error`] if Lua table or closure creation fails.
 pub fn register_sync_helpers(lua: &Lua) -> mlua::Result<()> {
     let color_tbl = build_color_table(lua)?;
     let template_tbl = build_template_table(lua)?;
@@ -274,16 +262,6 @@ fn push_bounded(output: &mut String, chunk: &str) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Deterministically renders a `{{ path }}` / `{{ path | filter }}` template against `vars`.
-///
-/// Enforces strict resource bounds (`template.len() <= MAX_TEMPLATE_BYTES`,
-/// `output.len() <= MAX_TEMPLATE_OUTPUT_BYTES`, at most [`MAX_TEMPLATE_PLACEHOLDERS`]
-/// placeholders, [`MAX_TEMPLATE_FILTERS`] filters per expression, and
-/// [`MAX_TEMPLATE_PATH_SEGMENTS`] dot-path segments).
-///
-/// # Errors
-/// Returns [`mlua::Error::RuntimeError`] on bound violations, unclosed `{{`, nested `{{`, empty
-/// expressions, missing variables, non-scalar variable values, or unknown/malformed filters.
 pub(crate) fn render_template(template: &str, vars: &Table) -> mlua::Result<String> {
     if template.len() > MAX_TEMPLATE_BYTES {
         return Err(mlua::Error::RuntimeError(format!(
