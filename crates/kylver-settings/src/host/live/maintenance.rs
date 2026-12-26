@@ -416,19 +416,7 @@ fn with_backup_hint(err: String, backup_dir: Option<&Path>) -> String {
     }
 }
 
-pub(in crate::host) fn focus_settings_window(host: &LiveSettingsHost) -> HostResult {
-    let Some(status) = host.query_compositor_status() else {
-        return Ok(());
-    };
-    if let Some(win) = status
-        .windows
-        .iter()
-        .find(|w| !w.stashed && w.app_id == crate::APP_ID)
-    {
-        let _ = host.send_ipc(&ControlRequest::WindowFocus { id: win.id });
-    }
-    Ok(())
-}
+pub(in crate::host) use super::focus::focus_settings_window;
 
 pub(in crate::host) fn resolve_font_families(
     host: &LiveSettingsHost,

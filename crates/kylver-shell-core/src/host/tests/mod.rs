@@ -605,6 +605,7 @@ mod regions;
 mod semantic_actions;
 mod session;
 mod settings;
+mod settings_app;
 mod sync;
 mod tooltips;
 

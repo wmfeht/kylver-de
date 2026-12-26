@@ -23,20 +23,49 @@ use super::{
 };
 
 impl KylverState {
-    /// Focuses an already-open `org.kylver.Settings` window (notifying its single-instance socket
-    /// asynchronously so the compositor loop never blocks) or spawns `kylver-settings` via
-    /// [`Action::Spawn`].
+    fn notify_existing_settings(
+        &self,
+        window_id: kylver_core::WindowId,
+        normalized_page: Option<String>,
+    ) -> SettingsLaunchOutcome {
+        let socket_path = self
+            .settings_socket_override
+            .clone()
+            .unwrap_or_else(settings_socket_path);
+        send_settings_focus_async(socket_path, normalized_page);
+        SettingsLaunchOutcome::Focused { window_id }
+    }
+
+    /// Focuses an already-open `org.kylver.Settings` window (preferring visible over stashed,
+    /// restoring a stashed-only match to the invoking workspace), notifies its single-instance
+    /// socket asynchronously, or spawns `kylver-settings` via [`Action::Spawn`].
     pub fn open_settings(&mut self, page: Option<String>) -> SettingsLaunchOutcome {
         let normalized_page = page.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
 
-        if let Some(window_id) = self.find_window_by_app_id(SETTINGS_APP_ID) {
-            self.focus_window(window_id);
-            let socket_path = self
-                .settings_socket_override
-                .clone()
-                .unwrap_or_else(settings_socket_path);
-            send_settings_focus_async(socket_path, normalized_page);
-            return SettingsLaunchOutcome::Focused { window_id };
+        if let Some(window_id) = self.find_window_by_app_id(SETTINGS_APP_ID)
+            && self.focus_window(window_id)
+        {
+            return self.notify_existing_settings(window_id, normalized_page);
+        }
+
+        if let Some(window_id) = self.find_stashed_window_by_app_id(SETTINGS_APP_ID) {
+            let target_workspace = self.core.active_workspace();
+            self.dispatch(Action::UnstashWindow {
+                id: window_id,
+                target_workspace,
+            });
+            if self.core.window(window_id).is_some_and(|w| !w.stashed) {
+                if self.core.focused_window() != Some(window_id) && !self.core.overview().active {
+                    let _ = self.focus_window(window_id);
+                }
+                return self.notify_existing_settings(window_id, normalized_page);
+            }
+            let reason = format!(
+                "Failed to restore stashed Kylver Settings window {}; run `kylverctl window unstash {}` or close it and try again",
+                window_id.0, window_id.0
+            );
+            warn!(window_id = window_id.0, "{reason}");
+            return SettingsLaunchOutcome::Failed { reason };
         }
 
         #[cfg(test)]

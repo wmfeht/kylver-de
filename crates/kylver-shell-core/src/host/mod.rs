@@ -124,7 +124,7 @@ const SETTINGS_BIN_NAME: &str = "kylver-settings";
 const SETTINGS_SOCKET_NAME: &str = "kylver-settings.sock";
 
 /// Bounded timeout when pinging a running `kylver-settings` single-instance socket.
-const SETTINGS_SOCKET_TIMEOUT: Duration = Duration::from_millis(250);
+const SETTINGS_SOCKET_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// Bounded timeout for synchronous `"settings"` IPC calls bridged onto [`ServiceHub`]'s Tokio
 /// runtime so the `calloop` event loop never stalls indefinitely.

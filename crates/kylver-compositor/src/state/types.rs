@@ -162,7 +162,7 @@ pub const SETTINGS_BIN_NAME: &str = "kylver-settings";
 pub(super) const SETTINGS_SOCKET_NAME: &str = "kylver-settings.sock";
 
 /// Bounded timeout for non-blocking background focus pings to `kylver-settings.sock`.
-const SETTINGS_SOCKET_TIMEOUT: Duration = Duration::from_millis(250);
+const SETTINGS_SOCKET_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// Outcome of handling a settings launch/focus request in the compositor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +179,11 @@ pub enum SettingsLaunchOutcome {
         program: String,
         /// Positional CLI arguments forwarded to `kylver-settings`.
         args: Vec<String>,
+    },
+    /// Failed to restore or focus an existing `org.kylver.Settings` window.
+    Failed {
+        /// Actionable failure reason for callers and logs.
+        reason: String,
     },
 }
 
@@ -292,7 +297,32 @@ pub(super) fn send_settings_focus_async(socket_path: PathBuf, page: Option<Strin
             }
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
-            let _ = reader.read_line(&mut line);
+            match reader.read_line(&mut line) {
+                Ok(0) => tracing::warn!(
+                    path = %socket_path.display(),
+                    "kylver-settings closed focus socket without acknowledging activation"
+                ),
+                Ok(_) => {
+                    if let Ok(resp) = serde_json::from_str::<serde_json::Value>(line.trim())
+                        && resp.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+                    {
+                        let err = resp
+                            .get("error")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("unknown activation error");
+                        tracing::warn!(
+                            path = %socket_path.display(),
+                            error = err,
+                            "kylver-settings reported activation failure"
+                        );
+                    }
+                }
+                Err(err) => tracing::warn!(
+                    path = %socket_path.display(),
+                    error = %err,
+                    "kylver-settings focus ping did not receive acknowledgement"
+                ),
+            }
         });
 }
 

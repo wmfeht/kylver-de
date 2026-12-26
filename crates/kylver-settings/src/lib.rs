@@ -52,7 +52,8 @@ pub use host::{
     resolve_keybind_entries,
 };
 pub use instance::{
-    FocusRequest, SOCKET_NAME, SingleInstanceServer, default_socket_path, try_focus_existing,
+    FocusAttempt, FocusRequest, PendingFocusRequest, SOCKET_NAME, SingleInstanceServer,
+    default_socket_path, focus_existing, focus_existing_at, try_focus_existing,
     try_focus_existing_at,
 };
 pub use observation::SettingsObservation;
