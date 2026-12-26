@@ -14,11 +14,10 @@ use super::{
     render_resolved_app_icon, scaled_font,
 };
 use crate::start_menu::state::{
-    ActiveShelfDrag, ContextMenuOrigin, ContextMenuState, EDIT_PINS_BUTTON_KEY, MAX_SHELF_SLOTS,
-    PinnedTile, QUERY_FIELD_KEY, SHELF_BOTTOM_INSET, SHELF_COLUMNS, SHELF_CONTAINER_KEY, SHELF_GAP,
-    SHELF_HEADING_HEIGHT, SHELF_INSET_X, StartMenuState, format_pin_shortcut, pin_grip_key,
-    pin_move_earlier_key, pin_move_later_key, pin_remove_key, pinned_tile_key,
-    shelf_tile_height_for_scale,
+    ActiveShelfDrag, ContextMenuOrigin, ContextMenuState, PinnedTile, QUERY_FIELD_KEY,
+    SHELF_BOTTOM_INSET, SHELF_COLUMNS, SHELF_CONTAINER_KEY, SHELF_GAP, SHELF_INSET_X,
+    SHELF_TOP_INSET, StartMenuState, format_pin_shortcut, pin_grip_key, pin_move_earlier_key,
+    pin_move_later_key, pin_remove_key, pinned_tile_key, shelf_tile_height_for_scale,
 };
 
 pub(super) fn shelf_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
@@ -36,104 +35,9 @@ pub(super) fn shelf_body(state: &StartMenuState, look: &KylverLook, mode: Render
         .min_w(0.0)
         .min_h(0.0)
         .px(SHELF_INSET_X)
+        .pt(SHELF_TOP_INSET)
         .pb(SHELF_BOTTOM_INSET)
-        .child(shelf_heading(state, look, interactive))
         .child(body_content)
-}
-
-fn shelf_heading(state: &StartMenuState, look: &KylverLook, interactive: bool) -> El {
-    let kit = &look.kit;
-    let count = state.pinned_tiles.len();
-    let count_label = if count >= MAX_SHELF_SLOTS {
-        format!("{count}/{MAX_SHELF_SLOTS} · Full")
-    } else if count == 0 {
-        "0 pinned".to_owned()
-    } else {
-        format!("{count}/{MAX_SHELF_SLOTS}")
-    };
-
-    let mut header = row()
-        .key("startmenu-shelf-heading")
-        .w_full()
-        .h((SHELF_HEADING_HEIGHT * look.font_scale().max(1.0)).round())
-        .items_center()
-        .gap(8.0)
-        .child(
-            text("PINNED")
-                .key("startmenu-pinned-heading")
-                .font(scaled_font(look, look.ty.heading))
-                .color(kit.c.text_weak),
-        )
-        .child(
-            text(count_label.clone())
-                .key("startmenu-pinned-meta")
-                .label(count_label)
-                .font(scaled_font(look, kit.ty.small))
-                .color(if count >= MAX_SHELF_SLOTS {
-                    kit.c.text_accent
-                } else {
-                    kit.c.text_weak
-                }),
-        )
-        .child(spacer());
-
-    if count > 0 {
-        header = header.child(edit_pins_button(state.edit_pins, look, interactive));
-    }
-    header
-}
-
-fn edit_pins_button(editing: bool, look: &KylverLook, interactive: bool) -> El {
-    let kit = &look.kit;
-    let label = if editing { "Done" } else { "Edit pins" };
-    let (fill, border, fg) = if editing {
-        (
-            kit.alpha(look.accent, 0.18),
-            kit.alpha(look.border_accent, 0.55),
-            kit.c.text_accent,
-        )
-    } else {
-        (
-            control_surface_fill(look),
-            kit.c.border_muted,
-            kit.c.text_muted,
-        )
-    };
-    let mut btn = row()
-        .key(EDIT_PINS_BUTTON_KEY)
-        .role("button")
-        .label(label)
-        .help(if editing {
-            "Finish editing pins (Esc)"
-        } else {
-            "Reorder or unpin shelf items"
-        })
-        .px(8.0)
-        .py(3.0)
-        .gap(4.0)
-        .items_center()
-        .radius(radius_px(look, 4.0))
-        .fill(fill)
-        .border(1.0, border)
-        .child(
-            text(label)
-                .font(scaled_font(look, kit.ty.small_medium))
-                .color(fg),
-        );
-    if interactive {
-        btn = btn
-            .hover(kit.c.hover)
-            .press_fill(kit.c.pressed)
-            .focusable(true)
-            .tab_always(true)
-            .press_on_return()
-            .focus_ring(2.0, -2.0, kit.c.border_focus)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
-                s.toggle_edit_pins(Some(tx));
-            });
-    }
-    btn
 }
 
 fn empty_shelf(look: &KylverLook, interactive: bool) -> El {
@@ -544,7 +448,7 @@ fn tile_icon_center(
             icon_override: tile.icon_override.as_deref(),
             color_override: tile.color_override.as_deref(),
         },
-        IconTileSpec::new(28.0, 18.0, selected),
+        IconTileSpec::new(30.0, 24.0, selected).unboxed(),
     );
     row().w_full().grow(1.0).center().a11y_hidden().child(inner)
 }

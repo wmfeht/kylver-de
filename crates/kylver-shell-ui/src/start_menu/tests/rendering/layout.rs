@@ -45,35 +45,42 @@ fn check_footer<S>(rt: &CpuPanelRuntime<S>, footer: f32, footer_h: f32, scale: f
     let [hint_x, hint, hint_w, hint_h] = presented(rt, "startmenu-footer-hint");
     assert!(hint >= footer && hint_h > 0.0 && hint + hint_h <= footer + footer_h);
     let footer_mid = footer + footer_h * 0.5;
-    let [x, y, w, h] = presented(rt, LOCK_BUTTON_KEY);
-    assert!(w >= 28.0 && h >= 28.0, "{LOCK_BUTTON_KEY} size [{w}, {h}]");
-    assert!(
-        y >= footer && y + h <= footer + footer_h,
-        "{LOCK_BUTTON_KEY}"
-    );
-    let mid = y + h * 0.5;
-    assert!(
-        (mid - footer_mid).abs() <= 1.0,
-        "{LOCK_BUTTON_KEY} center {mid} not aligned with footer center {footer_mid}"
-    );
-    let scaled = [x * scale, y * scale, w * scale, h * scale];
-    let icon = rt
-        .instances()
-        .iter()
-        .rfind(|inst| is_icon_inside(inst, scaled))
-        .expect("lock button renders an icon");
-    let icon_mid = (icon.rect[1] + icon.rect[3] * 0.5) / scale;
-    assert!(
-        (icon_mid - footer_mid).abs() <= 1.0,
-        "{LOCK_BUTTON_KEY} icon center {icon_mid} not aligned with footer center {footer_mid}"
-    );
+    for key in [
+        SETTINGS_BUTTON_KEY,
+        LOCK_BUTTON_KEY,
+        SUSPEND_BUTTON_KEY,
+        LOGOUT_BUTTON_KEY,
+        REBOOT_BUTTON_KEY,
+        SHUTDOWN_BUTTON_KEY,
+    ] {
+        let [x, y, w, h] = presented(rt, key);
+        assert!(w >= 28.0 && h >= 28.0, "{key} size [{w}, {h}]");
+        assert!(y >= footer && y + h <= footer + footer_h, "{key}");
+        let mid = y + h * 0.5;
+        assert!(
+            (mid - footer_mid).abs() <= 1.0,
+            "{key} center {mid} not aligned with footer center {footer_mid}"
+        );
+        let scaled = [x * scale, y * scale, w * scale, h * scale];
+        let icon = rt
+            .instances()
+            .iter()
+            .rfind(|inst| is_icon_inside(inst, scaled))
+            .unwrap_or_else(|| panic!("{key} renders an icon"));
+        let icon_mid = (icon.rect[1] + icon.rect[3] * 0.5) / scale;
+        assert!(
+            (icon_mid - footer_mid).abs() <= 1.0,
+            "{key} icon center {icon_mid} not aligned with footer center {footer_mid}"
+        );
+    }
     let actions = presented(rt, "startmenu-footer-actions");
     assert!(hint_x + hint_w <= actions[0] + 1.0);
 }
 
 fn check_shelf_grid<S>(rt: &CpuPanelRuntime<S>, state: &StartMenuState) {
-    let [_, heading_y, _, heading_h] = presented(rt, "startmenu-pinned-heading");
-    assert!(heading_h > 0.0 && heading_y > 0.0);
+    assert!(rt.runtime().presented("startmenu-pinned-heading").is_none());
+    assert!(rt.runtime().presented("startmenu-pinned-meta").is_none());
+    assert!(rt.runtime().presented("startmenu-edit-pins-btn").is_none());
     assert!(state.pinned_tiles.len() <= MAX_SHELF_SLOTS);
     let item = |i: usize| presented(rt, &pinned_tile_key(&state.pinned_tiles[i].item_id));
     if state.pinned_tiles.len() >= 2 {

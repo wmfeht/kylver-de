@@ -93,23 +93,30 @@ fn assert_shell_bounds<S>(rt: &CpuPanelRuntime<S>, (vw, vh): (f32, f32), label: 
         "{label}: footer hint {hint:?} overlaps actions {actions:?}"
     );
 
-    let lock_rect = presented(rt, LOCK_BUTTON_KEY);
-    assert!(
-        lock_rect[2] >= 28.0 && lock_rect[3] >= 28.0,
-        "{label} {LOCK_BUTTON_KEY} size {lock_rect:?}"
-    );
-    assert_inside(
-        lock_rect,
-        [0.0, 30.0, vw, vh - 30.0],
-        &format!("{label} {LOCK_BUTTON_KEY}"),
-    );
-    assert!(rt.runtime().presented("startmenu-settings-btn").is_none());
-    for idx in 0..5 {
+    let all_keys = [
+        SETTINGS_BUTTON_KEY,
+        LOCK_BUTTON_KEY,
+        SUSPEND_BUTTON_KEY,
+        LOGOUT_BUTTON_KEY,
+        REBOOT_BUTTON_KEY,
+        SHUTDOWN_BUTTON_KEY,
+    ];
+    let mut prev_right: Option<f32> = None;
+    for key in all_keys {
+        let rect = presented(rt, key);
         assert!(
-            rt.runtime()
-                .presented(&format!("startmenu-power-{idx}"))
-                .is_none()
+            rect[2] >= 28.0 && rect[3] >= 28.0,
+            "{label} {key} size {rect:?}"
         );
+        assert_inside(rect, actions, &format!("{label} {key} in actions"));
+        assert_inside(rect, [0.0, 30.0, vw, vh - 30.0], &format!("{label} {key}"));
+        if let Some(pr) = prev_right {
+            assert!(
+                rect[0] >= pr - 0.5,
+                "{label} {key} overlaps previous footer button"
+            );
+        }
+        prev_right = Some(rect[0] + rect[2]);
     }
 }
 

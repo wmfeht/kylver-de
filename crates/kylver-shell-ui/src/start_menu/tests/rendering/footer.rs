@@ -18,64 +18,167 @@ fn component_host_runtime() -> (
     (rt, rx, look)
 }
 
-fn assert_footer_controls<S>(rt: &CpuPanelRuntime<S>) {
+fn assert_footer_icon_aligned<S>(
+    rt: &CpuPanelRuntime<S>,
+    key: &str,
+    footer: [f32; 4],
+    scale: f32,
+) -> Instance {
+    let footer_mid = footer[1] + footer[3] * 0.5;
+    let rect = presented(rt, key);
+    assert!(rect[2] >= 28.0 && rect[3] >= 28.0, "{key} size {rect:?}");
+    assert!(rect[1] >= footer[1] && rect[1] + rect[3] <= footer[1] + footer[3]);
+    let scaled = rect.map(|v| v * scale);
+    let inst = rt
+        .instances()
+        .iter()
+        .copied()
+        .rfind(|inst| is_icon_inside(inst, scaled))
+        .unwrap_or_else(|| panic!("{key} must render an icon"));
+    let icon_mid = (inst.rect[1] + inst.rect[3] * 0.5) / scale;
+    assert!(
+        (icon_mid - footer_mid).abs() <= 1.0,
+        "{key} icon center {icon_mid} != footer center {footer_mid}"
+    );
+    inst
+}
+
+fn is_small_logo_box(inst: &Instance, logo: [f32; 4], scale: f32) -> bool {
+    let [x, y, w, h] = inst.rect.map(|v| v / scale);
+    inst.params[1] == 0.0
+        && inst.fill[3] > 0.01
+        && x <= logo[0] + 1.0
+        && y <= logo[1] + 1.0
+        && x + w >= logo[0] + logo[2] - 1.0
+        && y + h >= logo[1] + logo[3] - 1.0
+        && w < 40.0
+        && h < 40.0
+}
+
+fn assert_footer_logo_unboxed<S>(rt: &CpuPanelRuntime<S>, scale: f32) {
+    let logo = presented(rt, "startmenu-footer-logo");
+    assert!(
+        logo[2] >= 22.0 && logo[3] >= 22.0,
+        "footer logo must be larger than old 15px badge mark: {logo:?}"
+    );
+    let logo_bg = rt
+        .instances()
+        .iter()
+        .find(|inst| is_small_logo_box(inst, logo, scale));
+    assert!(
+        logo_bg.is_none(),
+        "footer logo must not sit inside a square background box: {logo_bg:?}"
+    );
+}
+
+fn assert_footer_controls<S>(rt: &CpuPanelRuntime<S>, scale: f32) {
     assert!(rt.runtime().find("startmenu-reload-theme-btn").is_none());
-    assert!(rt.runtime().find("startmenu-settings-btn").is_none());
     let footer = presented(rt, "startmenu-footer");
     if let Some((all_apps, _)) = rt.runtime().presented("startmenu-all-apps-btn") {
         let header = presented(rt, "startmenu-header");
         assert!(
             all_apps[1] >= header[1] - 0.5
-                && all_apps[1] + all_apps[3] <= header[1] + header[3] + 0.5,
-            "All apps button must live in header, not footer"
+                && all_apps[1] + all_apps[3] <= header[1] + header[3] + 0.5
         );
-        assert!(
-            all_apps[1] + all_apps[3] <= footer[1] + 0.5,
-            "All apps button must not overlap footer"
+        assert!(all_apps[1] + all_apps[3] <= footer[1] + 0.5);
+    }
+    let settings_icon = assert_footer_icon_aligned(rt, SETTINGS_BUTTON_KEY, footer, scale);
+    let reboot_icon = assert_footer_icon_aligned(rt, REBOOT_BUTTON_KEY, footer, scale);
+    assert_ne!(
+        settings_icon.uv, reboot_icon.uv,
+        "Settings gear icon must not reuse Reboot icon glyph"
+    );
+    for action in FOOTER_POWER_ACTIONS {
+        let _ = assert_footer_icon_aligned(rt, action.key, footer, scale);
+    }
+    assert_footer_logo_unboxed(rt, scale);
+    assert!(
+        rt.runtime().find("startmenu-result-count").is_none(),
+        "footer must omit redundant item count badge on Home"
+    );
+}
+
+fn assert_footer_icon_mappings() {
+    use kylver_kit::icons::IconName;
+
+    assert_eq!(view::FOOTER_SETTINGS_ICON, IconName::Settings);
+    assert_eq!(
+        view::footer_power_icon(PowerActionKind::Lock),
+        IconName::Lock
+    );
+    assert_eq!(
+        view::footer_power_icon(PowerActionKind::Suspend),
+        IconName::Moon
+    );
+    assert_eq!(
+        view::footer_power_icon(PowerActionKind::Logout),
+        IconName::LogOut
+    );
+    assert_eq!(
+        view::footer_power_icon(PowerActionKind::Reboot),
+        IconName::RotateCcw
+    );
+    assert_eq!(
+        view::footer_power_icon(PowerActionKind::Shutdown),
+        IconName::Power
+    );
+}
+
+fn click_component_button(rt: &mut CpuPanelRuntime<ComponentHost>, key: &str) {
+    let (cx, cy) = rt.runtime().find(key).expect("component footer button");
+    rt.pointer_move(cx, cy);
+    rt.pointer_button(cx, cy, PointerButton::Primary, true);
+    rt.pointer_button(cx, cy, PointerButton::Primary, false);
+    let _ = rt
+        .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+        .expect("after component click");
+}
+
+fn assert_component_footer_actions() {
+    let (mut comp_rt, comp_rx, _look) = component_host_runtime();
+    assert_footer_controls(&comp_rt, 1.0);
+    click_component_button(&mut comp_rt, SETTINGS_BUTTON_KEY);
+    assert_eq!(
+        drain_rx(&comp_rx),
+        vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
+    );
+    for action in FOOTER_POWER_ACTIONS {
+        click_component_button(&mut comp_rt, action.key);
+        assert_eq!(
+            drain_rx(&comp_rx),
+            vec![
+                ShellAction::HideLauncher,
+                ShellAction::RequestSessionAction {
+                    action: session_power_action_for(action.kind),
+                    skip_confirm: matches!(action.kind, PowerActionKind::Lock),
+                },
+            ],
+            "component footer click for {}",
+            action.label
         );
     }
-    for idx in 0..5 {
-        assert!(
-            rt.runtime()
-                .find(&format!("startmenu-power-{idx}"))
-                .is_none(),
-            "persistent footer power button startmenu-power-{idx} must be consolidated"
-        );
-    }
-    let lock = presented(rt, LOCK_BUTTON_KEY);
-    let lock_icon = rt
-        .instances()
-        .iter()
-        .rfind(|inst| is_icon_inside(inst, lock))
-        .expect("Lock shortcut renders an icon");
-    assert!(lock_icon.rect[2] > 0.0 && lock_icon.rect[3] > 0.0);
 }
 
 #[test]
-fn footer_consolidates_duplicate_actions_and_retains_labeled_lock_shortcut() {
-    use kylver_kit::icons::IconName;
-    use kylver_protocol::shm_ring::PanelGlassSpec;
-
-    assert_eq!(view::FOOTER_LOCK_ICON, IconName::Lock);
+fn footer_restores_all_six_action_icons_and_removes_logo_box_and_count_pill() {
+    assert_footer_icon_mappings();
 
     let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
-    assert_footer_controls(menu.panel.cpu_runtime());
+    assert_footer_controls(menu.panel.cpu_runtime(), 1.0);
     let a11y_json = menu.panel.cpu_runtime().runtime().a11y_json();
-    assert!(
-        a11y_json.contains("Lock"),
-        "footer Lock shortcut accessibility label must identify Lock"
-    );
-    assert!(
-        !a11y_json.contains("Reload Theme (Ctrl+R)"),
-        "footer must not contain removed Reload Theme button label"
-    );
-    assert!(
-        !a11y_json.contains("Settings (Ctrl+,)"),
-        "footer must not duplicate the Browse Settings entry"
-    );
+    for label in [
+        "Settings",
+        "Lock",
+        "Suspend",
+        "Log Out",
+        "Reboot",
+        "Shut Down",
+    ] {
+        assert!(a11y_json.contains(label), "missing a11y label {label}");
+    }
+    assert!(!a11y_json.contains("Reload Theme (Ctrl+R)"));
 
-    // Ctrl+R and Ctrl+, continue working without duplicate footer buttons.
     let ctrl = Mods {
         ctrl: true,
         ..Mods::default()
@@ -90,44 +193,33 @@ fn footer_consolidates_duplicate_actions_and_retains_labeled_lock_shortcut() {
     );
     assert!(!menu.state().visible);
 
-    // Clicking the retained Lock shortcut emits HideLauncher + immediate Lock request.
     menu.show();
-    menu.click(LOCK_BUTTON_KEY, FRAME);
+    menu.click(SETTINGS_BUTTON_KEY, FRAME);
     assert_eq!(
         menu.actions(),
-        vec![
-            ShellAction::HideLauncher,
-            ShellAction::RequestSessionAction {
-                action: SessionPowerAction::Lock,
-                skip_confirm: true,
-            },
-        ]
+        vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
     );
     assert!(!menu.state().visible);
 
-    // component_footer_bar mirrors the same consolidated footer with Lock shortcut.
-    let (mut comp_rt, comp_rx, _look) = component_host_runtime();
-    assert_footer_controls(&comp_rt);
-    let (cx, cy) = comp_rt
-        .runtime()
-        .find(LOCK_BUTTON_KEY)
-        .expect("component Lock shortcut center");
-    comp_rt.pointer_move(cx, cy);
-    comp_rt.pointer_button(cx, cy, PointerButton::Primary, true);
-    comp_rt.pointer_button(cx, cy, PointerButton::Primary, false);
-    let _ = comp_rt
-        .step_frame(1.0 / 60.0, PanelGlassSpec::default())
-        .expect("after component Lock click");
-    assert_eq!(
-        drain_rx(&comp_rx),
-        vec![
-            ShellAction::HideLauncher,
-            ShellAction::RequestSessionAction {
-                action: SessionPowerAction::Lock,
-                skip_confirm: true,
-            },
-        ]
-    );
+    for action in FOOTER_POWER_ACTIONS {
+        menu.show();
+        menu.click(action.key, FRAME);
+        assert_eq!(
+            menu.actions(),
+            vec![
+                ShellAction::HideLauncher,
+                ShellAction::RequestSessionAction {
+                    action: session_power_action_for(action.kind),
+                    skip_confirm: matches!(action.kind, PowerActionKind::Lock),
+                },
+            ],
+            "interactive footer click for {}",
+            action.label
+        );
+        assert!(!menu.state().visible);
+    }
+
+    assert_component_footer_actions();
 }
 
 fn assert_distinct_browse_icons(menu: &MenuPanel, ordered: &[(String, String)]) {
@@ -251,9 +343,17 @@ fn footer_button_hover_and_press_highlighting_matches_menu_items_and_distinguish
     }
 }
 
-fn footer_buttons(look: &KylverLook) -> [(&'static str, FooterButtonStyle); 1] {
+fn footer_buttons(look: &KylverLook) -> [(&'static str, FooterButtonStyle); 6] {
     let normal = view::footer_button_style(look, false);
-    [(LOCK_BUTTON_KEY, normal)]
+    let danger = view::footer_button_style(look, true);
+    [
+        (SETTINGS_BUTTON_KEY, normal),
+        (LOCK_BUTTON_KEY, normal),
+        (SUSPEND_BUTTON_KEY, normal),
+        (LOGOUT_BUTTON_KEY, normal),
+        (REBOOT_BUTTON_KEY, normal),
+        (SHUTDOWN_BUTTON_KEY, danger),
+    ]
 }
 
 fn check_footer_style(look: &KylverLook) {

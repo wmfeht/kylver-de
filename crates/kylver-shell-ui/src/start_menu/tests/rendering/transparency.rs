@@ -145,11 +145,13 @@ fn check_translucent_controls(rt: &CpuPanelRuntime<StartMenuState>, _look: &Kylv
         panel_inst.fill[3]
     );
 
-    let lock_inst = filled_rect(rt, LOCK_BUTTON_KEY);
+    let lock_rect = presented(rt, LOCK_BUTTON_KEY);
     assert!(
-        lock_inst.fill[3] < 0.30,
-        "Lock shortcut button must stay translucent, got {}",
-        lock_inst.fill[3]
+        rt.instances()
+            .iter()
+            .filter(|inst| inst.params[1] == 0.0 && same_rect(inst.rect, lock_rect))
+            .all(|inst| inst.fill[3] < 0.30),
+        "Lock footer button must stay transparent or translucent at rest"
     );
 }
 

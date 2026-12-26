@@ -33,7 +33,9 @@ use context::attach_context_menu;
 #[cfg(test)]
 pub(crate) use customize::swatch_check_ink;
 #[cfg(test)]
-pub(crate) use footer::{FOOTER_LOCK_ICON, FooterButtonStyle, footer_button_style};
+pub(crate) use footer::{
+    FOOTER_SETTINGS_ICON, FooterButtonStyle, footer_button_style, footer_power_icon,
+};
 use footer::{component_footer_bar, footer_bar};
 use header::header_bar;
 #[cfg(test)]

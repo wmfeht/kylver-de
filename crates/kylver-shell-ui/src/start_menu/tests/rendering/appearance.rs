@@ -276,3 +276,77 @@ fn start_menu_tooltips_use_active_kylver_theme_tokens() {
         );
     }
 }
+
+fn is_icon_box_inside(inst: &Instance, tile: [f32; 4]) -> bool {
+    inst.params[1] == 0.0
+        && inst.fill[3] > 0.01
+        && (inst.rect[2] - 30.0).abs() <= 4.0
+        && (inst.rect[3] - 30.0).abs() <= 4.0
+        && inst.rect[0] >= tile[0]
+        && inst.rect[1] >= tile[1]
+        && inst.rect[0] + inst.rect[2] <= tile[0] + tile[2]
+        && inst.rect[1] + inst.rect[3] <= tile[1] + tile[3]
+}
+
+fn assert_unboxed_shelf_icon(
+    rt: &CpuPanelRuntime<StartMenuState>,
+    item_id: &str,
+    expected_fg: rune::Color,
+) {
+    let srgb = rt.runtime().srgb_blend();
+    let tile = presented(rt, &pinned_tile_key(item_id));
+    let icon = rt
+        .instances()
+        .iter()
+        .find(|inst| is_icon_inside(inst, tile) && inst.rect[2] >= 22.0 && inst.rect[3] >= 22.0)
+        .unwrap_or_else(|| panic!("{item_id} must render a larger unboxed icon glyph"));
+    let expected = expected_premul(expected_fg, srgb);
+    assert!(
+        approx_rgba(icon.fill, expected, 0.03),
+        "{item_id} icon tint {:?} != expected {expected:?}",
+        icon.fill
+    );
+    let box_bg = rt
+        .instances()
+        .iter()
+        .find(|inst| is_icon_box_inside(inst, tile));
+    assert!(
+        box_bg.is_none(),
+        "{item_id} must not render a colored rounded box behind its icon: {box_bg:?}"
+    );
+}
+
+#[test]
+fn pinned_shelf_icons_render_unboxed_larger_and_preserve_custom_symbolic_tint() {
+    use kylver_services::AppOverride;
+
+    let look = KylverLook::from_tokens(&SemanticTokens::dark_default());
+    let mut launcher = fixture_launcher();
+    launcher.pins = PinStore::from_ids(["apps.foot".to_owned(), "apps.firefox".to_owned()]);
+    assert!(launcher.app_overrides.set(
+        "firefox",
+        AppOverride {
+            icon: None,
+            color: Some("#12ab34".to_owned()),
+            display_name: None,
+        },
+    ));
+    launcher.apply_app_overrides();
+
+    let state = StartMenuState::new(look.clone(), launcher, LauncherConfig::default());
+    let mut panel = StartMenu::from_state(state)
+        .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
+        .into_rune_panel()
+        .expect("create start menu panel");
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    panel.set_viewport(VIEWPORT, 1.0);
+    panel.set_visible(true);
+    panel.cpu_runtime_mut().runtime_mut().settle_all();
+    let _ = panel.step_frame(0.0, &dispatcher).expect("render home");
+    let rt = panel.cpu_runtime();
+
+    assert_unboxed_shelf_icon(rt, "apps.foot", look.kit.c.icon_accent);
+    let custom = view::override_accent_color(&look, Some("#12ab34")).expect("custom color");
+    assert_unboxed_shelf_icon(rt, "apps.firefox", custom);
+}

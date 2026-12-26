@@ -89,7 +89,7 @@ fn customize_command_focuses_name_field_and_isolates_typing_from_query() {
 }
 
 fn assert_customize_focus(menu: &MenuPanel, step: usize, direction: &str) {
-    let background_keys = [QUERY_FIELD_KEY, ALL_APPS_BUTTON_KEY, EDIT_PINS_BUTTON_KEY];
+    let background_keys = [QUERY_FIELD_KEY, ALL_APPS_BUTTON_KEY];
     let focused = menu.panel.cpu_runtime().runtime().presented_focus_key();
     assert!(
         focused.is_some_and(|k| !background_keys.contains(&k) && k.starts_with("startmenu-customize-")),

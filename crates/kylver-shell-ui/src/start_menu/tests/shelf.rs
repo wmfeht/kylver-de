@@ -269,7 +269,15 @@ fn shelf_ten_slots_ctrl_0_reorder_across_rows_and_full_rejection() {
 #[test]
 fn edit_pins_mode_escape_returns_and_ctrl_p_toggles_pin_from_search() {
     let mut menu = visible_shelf(n_pins_launcher(3, 8), KylverLook::default());
-    menu.click(EDIT_PINS_BUTTON_KEY, FRAME);
+    assert!(
+        menu.panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-edit-pins-btn")
+            .is_none()
+    );
+    menu.update(|s| s.toggle_edit_pins(None));
+    menu.frame(FRAME);
     assert!(menu.state().edit_pins);
     assert!(
         menu.panel
@@ -638,8 +646,7 @@ fn keyboard_tab_reaches_all_apps_on_empty_shelf_and_edit_pins_controls() {
     ));
 
     let mut menu = visible_shelf(n_pins_launcher(3, 6), KylverLook::default());
-    tab_until_focused(&mut menu, EDIT_PINS_BUTTON_KEY);
-    menu.press(Key::Enter);
+    menu.update(|s| s.toggle_edit_pins(None));
     menu.frame(FRAME);
     assert!(menu.state().edit_pins);
 
@@ -657,7 +664,8 @@ fn keyboard_tab_reaches_all_apps_on_empty_shelf_and_edit_pins_controls() {
 #[test]
 fn typing_from_edit_pins_clears_query_on_first_escape() {
     let mut menu = visible_shelf(n_pins_launcher(3, 6), KylverLook::default());
-    menu.click(EDIT_PINS_BUTTON_KEY, FRAME);
+    menu.update(|s| s.toggle_edit_pins(None));
+    menu.frame(FRAME);
     assert!(menu.state().edit_pins);
 
     menu.type_text("App 2");

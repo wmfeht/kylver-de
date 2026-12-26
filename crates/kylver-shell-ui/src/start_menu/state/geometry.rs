@@ -2,8 +2,8 @@
 
 use super::{
     BROWSE_TARGET_HEIGHT, COMPACT_WIDTH_THRESHOLD, SHELF_BOTTOM_INSET, SHELF_COLUMNS,
-    SHELF_FOOTER_HEIGHT, SHELF_GAP, SHELF_HEADER_HEIGHT, SHELF_HEADING_HEIGHT,
-    SHELF_ONE_ROW_HEIGHT, SHELF_TILE_HEIGHT, SHELF_TWO_ROW_HEIGHT, SHELF_WIDTH,
+    SHELF_FOOTER_HEIGHT, SHELF_GAP, SHELF_HEADER_HEIGHT, SHELF_ONE_ROW_HEIGHT, SHELF_TILE_HEIGHT,
+    SHELF_TOP_INSET, SHELF_TWO_ROW_HEIGHT, SHELF_WIDTH,
 };
 
 pub const PANEL_BOTTOM_MARGIN: f32 = 8.0;
@@ -110,11 +110,10 @@ impl ShelfMetrics {
     pub fn panel_height(self) -> f32 {
         let rows = self.row_count();
         let header_h = (SHELF_HEADER_HEIGHT * self.font_scale).round();
-        let heading_h = (SHELF_HEADING_HEIGHT * self.font_scale).round();
         let footer_h = (SHELF_FOOTER_HEIGHT * self.font_scale).round();
         let tile_h = self.tile_height();
         let grid_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * SHELF_GAP;
-        4.0 + header_h + heading_h + grid_h + SHELF_BOTTOM_INSET + footer_h
+        4.0 + header_h + SHELF_TOP_INSET + grid_h + SHELF_BOTTOM_INSET + footer_h
     }
 }
 
