@@ -107,6 +107,7 @@ impl KylverState {
         self.needs_redraw |= !ssd_anim && self.ssd_engine.revision() != previous_ssd_revision;
         self.sync_after_reconcile(geom_changed, slide_state_changed);
         self.flush_preferred_scale_sync(pose_anim, geom_changed);
+        self.poll_overview_a11y();
         let bell_anim = self.visual_bell_alpha(now) > 0.0;
         pose_anim || ssd_anim || bell_anim
     }

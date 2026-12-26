@@ -195,7 +195,7 @@ fn named_catalog_entry(
         .find_map(|entry| non_empty_trimmed(&entry.name))
 }
 
-fn catalog_name_for_window(state: &KylverState, app_id: &str) -> Option<String> {
+pub(super) fn catalog_name_for_window(state: &KylverState, app_id: &str) -> Option<String> {
     let trimmed_app = non_empty_trimmed(app_id)?;
     let leaf = trimmed_app
         .rsplit(['.', '/'])
@@ -213,7 +213,7 @@ fn catalog_name_for_window(state: &KylverState, app_id: &str) -> Option<String> 
     .map(str::to_owned)
 }
 
-fn resolve_window_action_target(state: &KylverState, win_id: WindowId) -> String {
+pub(super) fn resolve_window_action_target(state: &KylverState, win_id: WindowId) -> String {
     let (app_id, title) = state.windows.get(&win_id).map_or_else(
         || {
             state.core.window(win_id).map_or_else(
@@ -233,7 +233,7 @@ fn resolve_window_action_target(state: &KylverState, win_id: WindowId) -> String
     non_empty_trimmed(leaf).unwrap_or("window").to_owned()
 }
 
-fn resolve_ghost_action_target(state: &KylverState, desktop_id: &str) -> String {
+pub(super) fn resolve_ghost_action_target(state: &KylverState, desktop_id: &str) -> String {
     let meta = state.ghost_app_meta(desktop_id);
     if let Some(name) = meta
         .as_ref()

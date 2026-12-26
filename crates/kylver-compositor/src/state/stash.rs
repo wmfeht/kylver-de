@@ -335,6 +335,7 @@ impl KylverState {
             Action::WindowSuspendStateChanged { id, state },
             None,
         );
+        self.sync_overview_a11y();
         self.needs_redraw = true;
         self.decorations_dirty = true;
     }
