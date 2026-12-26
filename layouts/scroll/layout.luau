@@ -3968,7 +3968,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 				rotation = 0.0,
 				z_index = if is_focused then float_base_z + float_count + 10 else float_base_z + idx - 1,
 				opacity = 1.0,
-				decorations = "floating_titlebar",
+				decorations = "tiling_border",
 				hidden = false,
 				hover_focusable = true,
 			}

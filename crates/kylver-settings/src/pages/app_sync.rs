@@ -21,7 +21,8 @@ use crate::controls::{
 };
 use crate::schema_form::{SchemaFormTarget, schema_matches_query};
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::{SettingsState, is_safe_sync_target_id};
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+use crate::state::{SettingsPage, SettingsState, is_safe_sync_target_id};
 
 mod detail;
 mod preview;
@@ -112,6 +113,47 @@ pub fn summarize_sync_targets(targets: &[SyncPluginDescriptor]) -> (usize, usize
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    if SYNC_ENABLED_META.matches(query) {
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: SYNC_ENABLED_META.id.to_owned(),
+            page: SettingsPage::AppSync,
+            destination: "App Sync".into(),
+            title: SYNC_ENABLED_META.label.to_owned(),
+            current_value: on_off(state.sync_enabled).to_owned(),
+            scroll_key: "settings-row-app-sync-enabled".to_owned(),
+            focus_key: "settings-switch-app-sync-enabled".to_owned(),
+        }));
+    }
+    if SYNC_AUTO_META.matches(query) {
+        hits.push(
+            SearchResult::from_spec(HitSpec {
+                id: SYNC_AUTO_META.id.to_owned(),
+                page: SettingsPage::AppSync,
+                destination: "App Sync".into(),
+                title: SYNC_AUTO_META.label.to_owned(),
+                current_value: on_off(state.sync_auto).to_owned(),
+                scroll_key: "settings-row-app-sync-auto".to_owned(),
+                focus_key: "settings-switch-app-sync-auto".to_owned(),
+            })
+            .with_parent(ParentDependency {
+                label: SYNC_ENABLED_META.label,
+                satisfied: state.sync_enabled,
+                state_label: on_off(state.sync_enabled).into(),
+                reason: "Turn on external app sync to enable automatic syncing.".into(),
+                scroll_key: "settings-row-app-sync-enabled".to_owned(),
+                focus_key: "settings-switch-app-sync-enabled".to_owned(),
+            }),
+        );
+    }
+    hits
 }
 
 #[must_use]
@@ -279,8 +321,11 @@ impl Sections<'_> {
                 .copied()
                 .filter(|target| target.category == category)
                 .map(|target| {
-                    let open = expanded == Some(target.id.as_str());
-                    Some(sync_target_row(self.look, target, open, || {
+                    let flags = TargetRowFlags {
+                        sync_enabled: state.sync_enabled,
+                        open: expanded == Some(target.id.as_str()),
+                    };
+                    Some(sync_target_row(self.look, target, flags, || {
                         settings(target)
                     }))
                 })
@@ -361,7 +406,7 @@ fn feedback_banner(look: &KylverLook, message: &str) -> El {
 fn top_controls_card(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let mut rows = Vec::new();
 
-    if SYNC_ENABLED_META.matches(query) {
+    if SYNC_ENABLED_META.matches(query) || SYNC_AUTO_META.matches(query) {
         rows.push(Some(switch_row(
             look,
             SYNC_ENABLED_META.row_spec(),
@@ -418,16 +463,30 @@ fn sync_summary_row(state: &SettingsState, look: &KylverLook) -> El {
     let (active_count, not_detected_count, conflict_count) =
         summarize_sync_targets(&state.sync_targets);
 
-    let summary = format!(
-        "{active_count} active \u{00B7} {not_detected_count} not detected \u{00B7} {conflict_count} conflicts"
-    );
+    let summary = if state.sync_enabled {
+        format!(
+            "{active_count} active \u{00B7} {not_detected_count} not detected \u{00B7} {conflict_count} conflicts"
+        )
+    } else {
+        format!(
+            "Global sync paused \u{00B7} {active_count} active \u{00B7} {not_detected_count} not detected \u{00B7} {conflict_count} conflicts"
+        )
+    };
 
-    let controls = row()
+    let mut controls = row()
         .gaps(6.0, 8.0)
         .flex_wrap()
         .min_w(0.0)
         .max_w_full()
-        .items_center()
+        .items_center();
+
+    if !state.sync_enabled {
+        controls = controls.child(
+            badge_pill(look, "Paused", BadgeTone::Warning).key("app-sync-global-paused-badge"),
+        );
+    }
+
+    let controls = controls
         .child(action_button(
             look,
             "app-sync-run-all".to_owned(),
@@ -509,7 +568,13 @@ fn tone_swatch_strip(look: &KylverLook, tokens: &SemanticTokens, tone: ThemeTone
     strip
 }
 
-fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, is_selected: bool) -> El {
+#[derive(Clone, Copy)]
+struct TargetRowFlags {
+    sync_enabled: bool,
+    open: bool,
+}
+
+fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, flags: TargetRowFlags) -> El {
     let c = &look.kit.c;
     let (source_label, source_tone) = match target.source {
         ManifestSource::Bundled => ("Bundled", BadgeTone::Muted),
@@ -525,7 +590,7 @@ fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, is_selected: 
             text(target.name.clone())
                 .truncate()
                 .font(row_title_font(look))
-                .color(if is_selected {
+                .color(if flags.open {
                     c.text_accent
                 } else {
                     c.text_base
@@ -534,6 +599,9 @@ fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, is_selected: 
         .child(badge_pill(look, source_label, source_tone))
         .child(badge_pill(look, status_label, status_tone));
 
+    if !flags.sync_enabled {
+        header = header.child(badge_pill(look, "Sync paused", BadgeTone::Warning));
+    }
     if target.detected {
         header = header.child(badge_pill(look, "Detected", BadgeTone::Accent));
     }
@@ -551,17 +619,17 @@ fn target_header(look: &KylverLook, target: &SyncPluginDescriptor, is_selected: 
 fn sync_target_row(
     look: &KylverLook,
     target: &SyncPluginDescriptor,
-    open: bool,
+    flags: TargetRowFlags,
     settings: impl FnOnce() -> Option<El>,
 ) -> El {
     let (trigger, drawer) = PluginRow {
         target: SchemaFormTarget::SyncTarget(target.id.clone()),
         name: &target.name,
         description: &target.description,
-        expanded: open,
+        expanded: flags.open,
     }
-    .parts(look, target_header(look, target, open), settings);
-    PluginRow::container(look, open)
+    .parts(look, target_header(look, target, flags), settings);
+    PluginRow::container(look, flags.open)
         .key(format!("app-sync-target-{}", target.id))
         .child(trigger.w_full())
         .children(drawer)

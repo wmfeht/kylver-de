@@ -9,6 +9,20 @@ local FRAME_INSET = 15 -- 14px card padding plus a pixel for the border.
 local GRID_COLUMNS = 2
 local GRID_GAP = 12
 local SECTION_GAP = 12
+local SUMMARY_PAD_V = 6
+local SUMMARY_PAD_H = 8
+local SUMMARY_BORDER = 1
+local SUMMARY_ROW_GAP = 4
+local SUMMARY_ROW_PAD_V = 2
+local SUMMARY_ROW_PAD_H = 6
+local SUMMARY_ROW_BORDER = 1
+local SUMMARY_ITEM_GAP = 6
+local SUMMARY_ICON_SIZE = 13
+local SUMMARY_REMOVE_SIZE = 20
+local SUMMARY_CHROME_V = 2 * SUMMARY_PAD_V + 2 * SUMMARY_BORDER
+local SUMMARY_CHROME_H = 2 * SUMMARY_PAD_H + 2 * SUMMARY_BORDER
+local SUMMARY_ROW_CHROME_V = 2 * SUMMARY_ROW_PAD_V + 2 * SUMMARY_ROW_BORDER
+local SUMMARY_ROW_CHROME_H = 2 * SUMMARY_ROW_PAD_H + 2 * SUMMARY_ROW_BORDER
 
 export type PortalCandidateItem = {
 	id: string,
@@ -122,18 +136,28 @@ local function is_selected(state: PortalPickerState, id: string): boolean
 	return false
 end
 
+local function remove_selection(state: PortalPickerState, id: string)
+	if id == "" then
+		return
+	end
+	for i, sid in ipairs(state.selected_ids) do
+		if sid == id then
+			table.remove(state.selected_ids, i)
+			return
+		end
+	end
+end
+
 local function toggle_selection(state: PortalPickerState, id: string)
 	if id == "" then
 		return
 	end
 	if state.multiple then
-		for i, sid in ipairs(state.selected_ids) do
-			if sid == id then
-				table.remove(state.selected_ids, i)
-				return
-			end
+		if is_selected(state, id) then
+			remove_selection(state, id)
+		else
+			table.insert(state.selected_ids, id)
 		end
-		table.insert(state.selected_ids, id)
 	else
 		if #state.selected_ids == 1 and state.selected_ids[1] == id then
 			state.selected_ids = {}
@@ -511,6 +535,18 @@ function M.on_action(state: PortalPickerState, action_id: string, payload: any)
 				return
 			end
 		end
+	elseif action_id == "remove_selection" then
+		if type(payload) ~= "table" or payload.request_id ~= state.request_id or state.request_id == "" then
+			return
+		end
+		if type(payload.id) == "string" then
+			remove_selection(state, payload.id)
+		end
+	elseif action_id == "clear_selection" then
+		if type(payload) ~= "table" or payload.request_id ~= state.request_id or state.request_id == "" then
+			return
+		end
+		state.selected_ids = {}
 	elseif action_id == "toggle_persist" then
 		if state.allow_persist then
 			if type(payload) == "table" and type(payload.checked) == "boolean" then
@@ -547,17 +583,263 @@ local function format_candidate_labels(cand: PortalCandidateItem): (string, stri
 	end
 end
 
--- Keep a single choice visible even when navigating or scrolling away from it.
-local function selection_subtitle(state: PortalPickerState): string
-	if #state.selected_ids == 1 then
-		for _, cand in ipairs(state.candidates) do
-			if cand.id == state.selected_ids[1] then
-				local prefix = if cand.kind == "monitor" then "Selected monitor: " else "Selected window: "
-				return prefix .. cand.title
+local function selected_by_kind(state: PortalPickerState): ({ PortalCandidateItem }, { PortalCandidateItem })
+	local by_id: { [string]: PortalCandidateItem } = {}
+	for _, cand in ipairs(state.candidates) do
+		by_id[cand.id] = cand
+	end
+	local monitors: { PortalCandidateItem } = {}
+	local windows: { PortalCandidateItem } = {}
+	for _, id in ipairs(state.selected_ids) do
+		local cand = by_id[id]
+		if cand ~= nil then
+			if cand.kind == "monitor" then
+				table.insert(monitors, cand)
+			else
+				table.insert(windows, cand)
 			end
 		end
 	end
+	return monitors, windows
+end
+
+local function pluralize(count: number, singular: string, plural: string): string
+	return tostring(count) .. " " .. (if count == 1 then singular else plural)
+end
+
+-- Keep active choices visible even when navigating or scrolling away from them.
+local function selection_subtitle(state: PortalPickerState): string
+	local monitors, windows = selected_by_kind(state)
+	local total = #monitors + #windows
+	if total == 1 then
+		local only = if #monitors == 1 then monitors[1] else windows[1]
+		local prefix = if only.kind == "monitor" then "Selected monitor: " else "Selected window: "
+		return prefix .. only.title
+	end
+	if total > 1 then
+		local parts: { string } = {}
+		if #monitors > 0 then
+			table.insert(parts, pluralize(#monitors, "display", "displays"))
+		end
+		if #windows > 0 then
+			table.insert(parts, pluralize(#windows, "window", "windows"))
+		end
+		return "Selected: " .. table.concat(parts, ", ")
+	end
 	return if state.multiple then "Choose one or more sources to share" else "Choose a screen or window to share"
+end
+
+local function estimate_monitor_row_height(
+	cand: PortalCandidateItem,
+	inner_width: number,
+	row_h: number,
+	scale: number
+): number
+	local dims_w = 0
+	if cand.width > 0 and cand.height > 0 then
+		local dims_chars = #tostring(cand.width) + #tostring(cand.height) + 1
+		dims_w = math.ceil(dims_chars * 6.5 * scale) + SUMMARY_ITEM_GAP
+	end
+	local fixed_w = SUMMARY_ROW_CHROME_H
+		+ (SUMMARY_ICON_SIZE + SUMMARY_ITEM_GAP)
+		+ (SUMMARY_REMOVE_SIZE + SUMMARY_ITEM_GAP)
+		+ dims_w
+	local title_w = math.max(24, inner_width - fixed_w)
+	local chars_per_line = math.max(1, math.floor(title_w / (7 * scale)))
+	local title_len = utf8.len(cand.title) or #cand.title
+	local lines = math.max(1, math.ceil(title_len / chars_per_line))
+	local line_h = math.ceil(16 * scale)
+	return math.max(row_h, lines * line_h + SUMMARY_ROW_CHROME_V)
+end
+
+local function selection_summary_metrics(
+	monitors: { PortalCandidateItem },
+	windows: { PortalCandidateItem },
+	inner_width: number,
+	scale: number
+): (number, number, number, number)
+	local header_h = math.max(20, math.ceil(16 * scale) + 4)
+	local row_h = math.max(
+		SUMMARY_REMOVE_SIZE + SUMMARY_ROW_CHROME_V,
+		math.ceil(16 * scale) + SUMMARY_ROW_CHROME_V
+	)
+	local visible_windows = math.min(#windows, 2)
+	local monitors_h = 0
+	for i, cand in ipairs(monitors) do
+		if i > 1 then
+			monitors_h = monitors_h + SUMMARY_ROW_GAP
+		end
+		monitors_h = monitors_h + estimate_monitor_row_height(cand, inner_width, row_h, scale)
+	end
+	local windows_h = if visible_windows > 0
+		then visible_windows * row_h + (visible_windows - 1) * SUMMARY_ROW_GAP
+		else 0
+	local total_h = SUMMARY_CHROME_V + header_h
+		+ (if monitors_h > 0 then SUMMARY_ROW_GAP + monitors_h else 0)
+		+ (if windows_h > 0 then SUMMARY_ROW_GAP + windows_h else 0)
+	return header_h, row_h, windows_h, total_h
+end
+
+local function render_selection_row(
+	state: PortalPickerState,
+	cand: PortalCandidateItem,
+	row_width: number,
+	row_h: number,
+	card_radius: number
+): ViewNode
+	local is_monitor = cand.kind == "monitor"
+	local name_props: TextProps = {
+		key = "portal-selection-name:" .. cand.id,
+		color = "text.strong",
+		font_size = 11,
+		font_weight = if is_monitor then "semibold" else "medium",
+		flex = 1,
+		min_width = 0,
+		wrap = is_monitor,
+		ellipsize = not is_monitor,
+	}
+	local row_children: { ViewNode } = {
+		ui.icon({
+			key = "portal-selection-icon:" .. cand.id,
+			glyph = if is_monitor then "󰍹" else "󰖯",
+			size = SUMMARY_ICON_SIZE,
+			color = if is_monitor then "accent" else "text.muted",
+		}),
+		ui.text(cand.title, name_props),
+	}
+	if is_monitor and cand.width > 0 and cand.height > 0 then
+		table.insert(
+			row_children,
+			ui.text(tostring(cand.width) .. "×" .. tostring(cand.height), {
+				key = "portal-selection-dims:" .. cand.id,
+				color = "text.strong",
+				font_size = 10,
+			})
+		)
+	end
+	table.insert(
+		row_children,
+		ui.button({
+			key = "portal-selection-remove:" .. cand.id,
+			label = "×",
+			variant = "ghost",
+			width = SUMMARY_REMOVE_SIZE,
+			height = SUMMARY_REMOVE_SIZE,
+			padding = 0,
+			font_size = 12,
+			tooltip = "Remove " .. cand.title,
+			a11y_label = "Remove " .. cand.title,
+			on_press = ui.action("remove_selection", {
+				id = cand.id,
+				request_id = state.request_id,
+			}),
+		})
+	)
+	local container_props: ContainerProps = {
+		key = "portal-selection-item:" .. cand.id,
+		width = row_width,
+		height = if is_monitor then nil else row_h,
+		min_height = if is_monitor then row_h else nil,
+		padding = { v = SUMMARY_ROW_PAD_V, h = SUMMARY_ROW_PAD_H },
+		gap = SUMMARY_ITEM_GAP,
+		radius = math.max(0, card_radius - 2),
+		bg = if is_monitor then "accent.bg" else "surface.opaque",
+		border_color = if is_monitor then "accent" else "border.subtle",
+		border_width = SUMMARY_ROW_BORDER,
+		align = "center",
+	}
+	return ui.row(container_props, row_children)
+end
+
+local function render_selection_summary(
+	state: PortalPickerState,
+	monitors: { PortalCandidateItem },
+	windows: { PortalCandidateItem },
+	width: number,
+	scale: number,
+	card_radius: number
+): (ViewNode, number)
+	local inner_width = math.max(80, width - SUMMARY_CHROME_H)
+	local header_h, row_h, windows_h, total_h = selection_summary_metrics(monitors, windows, inner_width, scale)
+	local total = #monitors + #windows
+	local children: { ViewNode } = {
+		ui.row({
+			key = "portal-selection-summary-header",
+			width = inner_width,
+			height = header_h,
+			align = "center",
+			justify = "space-between",
+			gap = 8,
+		}, {
+			ui.text("Selected (" .. tostring(total) .. ")", {
+				key = "portal-selection-summary-title",
+				color = "text.strong",
+				font_size = 11,
+				font_weight = "semibold",
+				flex = 1,
+				min_width = 0,
+				ellipsize = true,
+			}),
+			ui.button({
+				key = "portal-selection-clear-btn",
+				label = "Clear",
+				variant = "ghost",
+				height = header_h,
+				padding = { v = 0, h = 6 },
+				font_size = 10,
+				tooltip = "Clear selected sources",
+				a11y_label = "Clear selected sources",
+				on_press = ui.action("clear_selection", {
+					request_id = state.request_id,
+				}),
+			}),
+		}),
+	}
+	if #monitors > 0 then
+		local mon_rows: { ViewNode } = {}
+		for _, cand in ipairs(monitors) do
+			table.insert(mon_rows, render_selection_row(state, cand, inner_width, row_h, card_radius))
+		end
+		table.insert(
+			children,
+			ui.col({
+				key = "portal-selection-monitors",
+				width = inner_width,
+				gap = SUMMARY_ROW_GAP,
+			}, mon_rows)
+		)
+	end
+	if #windows > 0 then
+		local win_rows: { ViewNode } = {}
+		for _, cand in ipairs(windows) do
+			table.insert(win_rows, render_selection_row(state, cand, inner_width, row_h, card_radius))
+		end
+		table.insert(
+			children,
+			ui.scroll({
+				key = "portal-selection-windows-scroll",
+				width = inner_width,
+				max_height = windows_h,
+				axis = "vertical",
+			}, {
+				ui.col({
+					key = "portal-selection-windows",
+					width = inner_width,
+					gap = SUMMARY_ROW_GAP,
+				}, win_rows),
+			})
+		)
+	end
+	return ui.col({
+		key = "portal-selection-summary",
+		width = width,
+		padding = { v = SUMMARY_PAD_V, h = SUMMARY_PAD_H },
+		gap = SUMMARY_ROW_GAP,
+		radius = card_radius,
+		bg = "surface.raised",
+		border_color = "border",
+		border_width = SUMMARY_BORDER,
+	}, children), total_h
 end
 
 function M.render_modal(state: PortalPickerState, modal_ctx: any): any
@@ -573,9 +855,17 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	local scale = math.max(1, ctx.font_scale or 1)
 	local tabs = state.allow_monitors and state.allow_windows
 	local header_height = math.max(40, math.ceil(33 * scale) + 2)
-	-- Header, divider and footer plus optional tab and persistence rows.
+	local monitors, windows = selected_by_kind(state)
+	local show_summary = state.multiple and (#monitors + #windows > 0)
+	local summary_node: ViewNode? = nil
+	local summary_height = 0
+	if show_summary then
+		summary_node, summary_height = render_selection_summary(state, monitors, windows, width, scale, card_radius)
+	end
+	-- Header, divider and footer plus optional tab, selection summary and persistence rows.
 	local fixed = header_height + 1 + 32 + 3 * SECTION_GAP
 		+ (if tabs then 30 + SECTION_GAP else 0)
+		+ (if show_summary then summary_height + SECTION_GAP else 0)
 		+ (if state.allow_persist then 30 + SECTION_GAP else 0)
 	local grid_height = math.clamp(height - fixed, 48, 420)
 	local card_width = math.floor((width - GRID_GAP) / GRID_COLUMNS)
@@ -749,14 +1039,14 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 						height = 20,
 						radius = 6,
 						bg = "surface.opaque",
-						border_color = if selected then "accent" else "border",
-						border_width = 1,
+						border_color = if selected then "accent" elseif focused then "border.strong" else "border",
+						border_width = if selected then 2 else 1,
 						align = "center",
 						justify = "center",
 					}, {
 						ui.text(if selected then "✓" else "", {
 							key = "portal-card-check-glyph:" .. cand.id,
-							color = "text.strong",
+							color = if selected then "accent.fg" else "text.strong",
 							font_size = 11,
 							font_weight = "bold",
 						}),
@@ -772,9 +1062,9 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 				gap = 8,
 				radius = card_radius,
 				bg = if selected then "accent.bg" elseif focused then "surface.raised" else "surface.opaque",
-				border_color = if selected or focused then "accent" else "border",
-				border_width = if focused then 2 else 1,
-				hover_border = "accent",
+				border_color = if focused then "border.strong" elseif selected then "accent" else "border",
+				border_width = if focused or selected then 2 else 1,
+				hover_border = if selected then "accent" else "border.strong",
 				on_press = ui.action("select_candidate", source),
 				on_double_press = ui.action("confirm_candidate", source),
 			}, {
@@ -806,6 +1096,11 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 				}, cards),
 			})
 		)
+	end
+
+	-- Selection summary above Share
+	if summary_node ~= nil then
+		table.insert(body_children, summary_node)
 	end
 
 	-- Optional persistence toggle

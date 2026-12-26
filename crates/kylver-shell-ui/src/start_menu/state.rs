@@ -11,7 +11,7 @@ use kylver_kit::scrollbar::ScrollBar;
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::launcher::{
     AppBadge, BuiltInMenuRoute, DisplayRow, LauncherActionKind, LauncherSnapshot, MenuKind,
-    PowerActionKind, ProviderRegistry, RecentFile, ResolvedRoute,
+    PowerActionKind, ProviderRegistry, RecentFile, RecentFilesStatus, RemovedPin, ResolvedRoute,
 };
 use kylver_services::{
     LauncherConfig, PowerConfirmPolicy, ServiceSlice, SessionPowerAction, SliceRevisions,
@@ -28,13 +28,27 @@ mod commands;
 mod context_menu;
 mod context_sync;
 mod filtering;
+mod guidance;
+mod history;
 mod home;
 mod key_nav;
+mod launch_recovery;
+mod paging;
 mod routes;
 mod selection;
 mod shortcuts;
 
+pub(crate) use actions::RowActionVerb;
+pub(crate) use context_menu::is_pinnable_kind;
+pub(crate) use guidance::{
+    DisabledProvider, NoticeCopy, recent_notice_copy, recent_scoped_empty_copy,
+    windows_disabled_copy,
+};
 use home::augment_menu_tree;
+pub use launch_recovery::{LaunchAttempt, LaunchRecoveryState, LaunchTarget};
+pub(crate) use paging::PINNED_LIST_GAP;
+#[cfg(test)]
+pub(crate) use paging::{ListMetrics, PageDirection, PageQuery, PageRequest, visible_page_step};
 pub(crate) use shortcuts::{
     PIN_SHORTCUT_MODIFIER, PinShortcutRange, default_launcher_shortcut, format_pin_shortcut,
     pin_shortcut_range, resolve_launcher_shortcut,
@@ -69,13 +83,15 @@ pub const MENU_VIEWPORT_KEY: &str = "startmenu-menu-list";
 pub const PINNED_VIEWPORT_KEY: &str = "startmenu-pinned-grid";
 /// Stable Rune element key for the Browse / Search full-width scrollable list viewport.
 pub const LIST_VIEWPORT_KEY: &str = "startmenu-list";
-/// Stable Rune element key for the footer Settings button.
-pub const SETTINGS_BUTTON_KEY: &str = "startmenu-settings-btn";
+/// Stable Rune element key for the footer Lock shortcut button.
+pub const LOCK_BUTTON_KEY: &str = "startmenu-lock-btn";
 
 /// Synthetic collapsible folder identifier for Recent Files in the Home left column.
 pub const RECENT_FOLDER_ID: &str = "__recent__";
+/// Synthetic guidance row identifier shown when expanded Recent Files has no entries.
+pub const RECENT_NOTICE_ID: &str = "__recent_notice__";
 /// Synthetic menu item identifier for the `Reload Theme` action under `appearance`.
-pub const RELOAD_THEME_ITEM_ID: &str = "appearance.reload-theme";
+pub use kylver_services::launcher::RELOAD_THEME_ITEM_ID;
 
 /// Number of rows stepped by `PageUp` / `PageDown`.
 pub const PAGE_STEP: isize = 6;
@@ -135,6 +151,8 @@ pub enum TreeRowKind {
     RecentFolder,
     /// Expanded recent file leaf rendered inside the collapsible `Recent` folder.
     RecentFile(RecentFile),
+    /// Guidance row shown inside the expanded `Recent` folder when no entries are available.
+    RecentNotice(RecentFilesStatus),
 }
 
 /// View-ready row displayed in the Home left-column menu tree.
@@ -152,6 +170,8 @@ pub struct TreeRow {
     pub kind: MenuKind,
     /// Optional runtime badge (`TUI` / `WEB`).
     pub badge: AppBadge,
+    /// Semantic icon identifier from the menu tree.
+    pub icon: String,
     /// Desktop application ID (when applicable).
     pub app_id: String,
     /// Primary display label.
@@ -183,6 +203,8 @@ pub struct PinnedTile {
     pub kind: MenuKind,
     /// Optional runtime badge (`TUI` / `WEB`).
     pub badge: AppBadge,
+    /// Semantic icon identifier from the menu tree.
+    pub icon: String,
     /// Desktop application ID.
     pub app_id: String,
     /// Submenu target ID when `kind` is a container.
@@ -202,6 +224,8 @@ pub enum SearchSection {
     Calculator,
     /// Exclusive `>` command runner entry, history item, or `$PATH` completion.
     Command,
+    /// Top globally ranked matches promoted ahead of grouped remainder sections.
+    BestMatches,
     /// Pinned favorite matching the active query.
     Pinned,
     /// Open compositor window matching the active query.
@@ -220,7 +244,8 @@ impl SearchSection {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Calculator => "CALCULATOR",
-            Self::Command => "RUN COMMAND",
+            Self::Command => "RUN A PROGRAM",
+            Self::BestMatches => "BEST MATCHES",
             Self::Pinned => "PINNED",
             Self::Windows => "OPEN WINDOWS",
             Self::Apps => "APPLICATIONS",
@@ -266,46 +291,6 @@ pub struct ContextMenuState {
     pub point: PointerPress,
 }
 
-/// Descriptor for a compact footer power/session icon button.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FooterPowerAction {
-    /// Human-readable accessibility label and tooltip.
-    pub label: &'static str,
-    /// Typed power action emitted on click.
-    pub kind: PowerActionKind,
-    /// `true` for destructive actions (e.g. Shut Down).
-    pub danger: bool,
-}
-
-/// Canonical footer power/session actions shown on the right side of the Start Menu footer.
-pub const FOOTER_POWER_ACTIONS: &[FooterPowerAction] = &[
-    FooterPowerAction {
-        label: "Lock",
-        kind: PowerActionKind::Lock,
-        danger: false,
-    },
-    FooterPowerAction {
-        label: "Suspend",
-        kind: PowerActionKind::Suspend,
-        danger: false,
-    },
-    FooterPowerAction {
-        label: "Log Out",
-        kind: PowerActionKind::Logout,
-        danger: false,
-    },
-    FooterPowerAction {
-        label: "Reboot",
-        kind: PowerActionKind::Reboot,
-        danger: false,
-    },
-    FooterPowerAction {
-        label: "Shut Down",
-        kind: PowerActionKind::Shutdown,
-        danger: true,
-    },
-];
-
 /// Converts a launcher [`PowerActionKind`] into the canonical [`SessionPowerAction`].
 #[must_use]
 pub const fn session_power_action_for(action: PowerActionKind) -> SessionPowerAction {
@@ -319,6 +304,17 @@ pub const fn session_power_action_for(action: PowerActionKind) -> SessionPowerAc
 }
 
 pub const COPY_RETRY_BUTTON_KEY: &str = "startmenu-copy-retry";
+pub const LAUNCH_EDIT_BUTTON_KEY: &str = "startmenu-launch-edit";
+pub const LAUNCH_RETRY_BUTTON_KEY: &str = "startmenu-launch-retry";
+pub const LAUNCH_REMOVE_RECENT_BUTTON_KEY: &str = "startmenu-launch-remove-recent";
+pub const UNPIN_UNDO_BUTTON_KEY: &str = "startmenu-unpin-undo";
+pub const BROWSE_APPS_EMPTY_KEY: &str = "startmenu-browse-apps-btn";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndoablePin {
+    pub removed: RemovedPin,
+    pub label: String,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ClipboardCopyState {
@@ -399,6 +395,8 @@ pub struct StartMenuState {
     /// Transient footer feedback message (e.g. `"Pinned Foot"`, `"Applied theme tokyo-night"`).
     pub status_hint: Option<String>,
     pub copy_state: ClipboardCopyState,
+    pub launch_state: LaunchRecoveryState,
+    pub last_removed_pin: Option<UndoablePin>,
     /// Canonical route key of the active route (used by `toggle` to decide close vs switch).
     pub active_route_key: Option<String>,
 
@@ -408,9 +406,15 @@ pub struct StartMenuState {
     pub pinned_bar: ScrollBar,
     /// Scrollbar handle for the Browse and Search full-width lists.
     pub list_bar: ScrollBar,
+    pub(crate) pinned_metrics: paging::ListMetrics,
 
     pending_actions: Vec<ShellAction>,
+    pending_reveal_pin: Option<String>,
     selection_missing: selection::PaneInvalidation,
+    return_stack: Vec<history::NavOrigin>,
+    menu_scroll_stack: Vec<f32>,
+    recent_origin_scroll_y: Option<f32>,
+    context_menu_origin: Option<history::ContextReturnOrigin>,
     last_pointer_pos: Option<(f32, f32)>,
     keyboard_selection: bool,
     last_slices: Option<SliceRevisions>,
@@ -465,14 +469,22 @@ impl StartMenuState {
             context_menu: None,
             status_hint: None,
             copy_state: ClipboardCopyState::Idle,
+            launch_state: LaunchRecoveryState::Idle,
+            last_removed_pin: None,
             active_route_key: Some(
                 ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root).canonical_route_key(),
             ),
             menu_bar: ScrollBar::always(),
             pinned_bar: ScrollBar::always(),
             list_bar: ScrollBar::always(),
+            pinned_metrics: paging::ListMetrics::default(),
             pending_actions: Vec::new(),
+            pending_reveal_pin: None,
             selection_missing: selection::PaneInvalidation::default(),
+            return_stack: Vec::new(),
+            menu_scroll_stack: Vec::new(),
+            recent_origin_scroll_y: None,
+            context_menu_origin: None,
             last_pointer_pos: None,
             keyboard_selection: false,
             last_slices: None,
@@ -575,8 +587,11 @@ impl StartMenuState {
         self.visible = true;
         self.has_rendered_since_show.store(false, Ordering::Release);
         self.query.focused = true;
-        self.context_menu = None;
-        self.clear_status_hint();
+        self.clear_context_menu_raw();
+        if !matches!(self.launch_state, LaunchRecoveryState::Failed { .. }) {
+            self.clear_status_hint_preserving_pending_launch();
+        }
+        self.pending_reveal_pin = None;
         self.selection_missing.clear_all();
         self.reset_pointer_tracking();
         self.rebuild_all();
@@ -591,23 +606,37 @@ impl StartMenuState {
     }
 
     fn reset_hidden_state(&mut self) {
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         self.reset_pointer_tracking();
         self.query.clear();
-        self.clear_status_hint();
+        self.clear_status_hint_preserving_pending_launch();
+        self.pending_reveal_pin = None;
         self.selection_missing.clear_all();
         self.release_scrollbars();
         self.rebuild_all();
     }
 
+    fn clear_status_hint_preserving_pending_launch(&mut self) {
+        self.status_hint = None;
+        self.copy_state = ClipboardCopyState::Idle;
+        if !matches!(self.launch_state, LaunchRecoveryState::Pending(_)) {
+            self.launch_state = LaunchRecoveryState::Idle;
+        }
+        self.last_removed_pin = None;
+    }
+
     pub(crate) fn clear_status_hint(&mut self) {
         self.status_hint = None;
         self.copy_state = ClipboardCopyState::Idle;
+        self.launch_state = LaunchRecoveryState::Idle;
+        self.last_removed_pin = None;
     }
 
     pub(crate) fn set_status_hint(&mut self, hint: impl Into<String>) {
         self.status_hint = Some(hint.into());
         self.copy_state = ClipboardCopyState::Idle;
+        self.launch_state = LaunchRecoveryState::Idle;
+        self.last_removed_pin = None;
     }
 
     /// Releases scrollbar hover/drag state when hiding or switching modes.
@@ -617,9 +646,21 @@ impl StartMenuState {
         self.list_bar.release();
     }
 
-    /// Closes any open right-click context menu.
+    /// Closes any open right-click context menu and restores the item that opened it.
     pub fn close_context_menu(&mut self) {
+        self.close_context_menu_with_tx(None);
+    }
+
+    pub fn close_context_menu_with_tx(&mut self, tx: Option<&mut Tx>) {
         self.context_menu = None;
+        if let Some(origin) = self.context_menu_origin.take() {
+            self.restore_context_menu_origin(origin, tx);
+        }
+    }
+
+    pub(super) fn clear_context_menu_raw(&mut self) {
+        self.context_menu = None;
+        self.context_menu_origin = None;
     }
 
     /// Opens the right-click context menu (`Pin to Start` / `Unpin from Start`) for `item_id`.
@@ -631,6 +672,7 @@ impl StartMenuState {
         origin: ContextMenuOrigin,
         point: PointerPress,
     ) {
+        self.context_menu_origin = Some(self.capture_context_menu_origin(&item_id, origin));
         self.context_menu = Some(ContextMenuState {
             item_id,
             label,

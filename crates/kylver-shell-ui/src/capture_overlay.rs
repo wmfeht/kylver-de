@@ -41,6 +41,8 @@ pub const CAPTURE_OVERLAY_SLICES: &[ServiceSlice] = &[
 
 /// Minimum selection edge length (logical pixels) treated as an intentional region drag.
 const MIN_REGION_EXTENT_PX: f32 = 8.0;
+pub(super) const HANDLE_SIZE: f32 = 8.0;
+const HANDLE_HIT_HALF: f32 = 6.0;
 /// Bottom margin above the screen edge for the floating capture toolbar.
 const TOOLBAR_BOTTOM_MARGIN: f32 = 28.0;
 /// Toolbar height in logical pixels (used as fallback hit-box before first layout pass).
@@ -60,6 +62,72 @@ pub enum CaptureTargetKind {
     FullScreen,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CornerHandle {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl CornerHandle {
+    pub(super) const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    pub(super) const fn tag(self) -> &'static str {
+        match self {
+            Self::TopLeft => "tl",
+            Self::TopRight => "tr",
+            Self::BottomLeft => "bl",
+            Self::BottomRight => "br",
+        }
+    }
+
+    pub(super) const fn cursor(self) -> rune::Cursor {
+        match self {
+            Self::TopLeft | Self::BottomRight => rune::Cursor::ResizeNwse,
+            Self::TopRight | Self::BottomLeft => rune::Cursor::ResizeNesw,
+        }
+    }
+
+    pub(super) const fn point(self, [rx, ry, rw, rh]: [f32; 4]) -> (f32, f32) {
+        match self {
+            Self::TopLeft => (rx, ry),
+            Self::TopRight => (rx + rw, ry),
+            Self::BottomLeft => (rx, ry + rh),
+            Self::BottomRight => (rx + rw, ry + rh),
+        }
+    }
+
+    const fn opposite(self, [rx, ry, rw, rh]: [f32; 4]) -> (f32, f32) {
+        match self {
+            Self::TopLeft => (rx + rw, ry + rh),
+            Self::TopRight => (rx, ry + rh),
+            Self::BottomLeft => (rx + rw, ry),
+            Self::BottomRight => (rx, ry),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RegionDrag {
+    Create {
+        anchor: (f32, f32),
+    },
+    Resize {
+        corner: CornerHandle,
+        anchor: (f32, f32),
+        offset: (f32, f32),
+    },
+    Move {
+        offset: (f32, f32),
+    },
+}
+
 /// Interactive state backing [`CaptureOverlay`].
 #[derive(Clone, Debug)]
 pub struct CaptureOverlayState {
@@ -77,10 +145,9 @@ pub struct CaptureOverlayState {
     pub fps: u32,
     /// Active dragged region `[x, y, width, height]` in logical pixels.
     pub selection: Option<[f32; 4]>,
-    /// Pointer start coordinate while actively dragging a new selection box.
-    drag_start: Option<(f32, f32)>,
-    /// Pointer offset from selection top-left while dragging an existing selection box.
-    move_offset: Option<(f32, f32)>,
+    region_too_small: bool,
+    drag: Option<RegionDrag>,
+    badge_height: Option<f32>,
     /// Current logical pointer coordinates on the overlay surface.
     pub pointer_pos: (f32, f32),
     /// Logical viewport dimensions `(width, height)`.
@@ -111,8 +178,9 @@ impl Default for CaptureOverlayState {
             audio: CaptureAudioMode::None,
             fps: 60,
             selection: None,
-            drag_start: None,
-            move_offset: None,
+            region_too_small: false,
+            drag: None,
+            badge_height: None,
             pointer_pos: (0.0, 0.0),
             viewport: (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
             toolbar_rect: None,
@@ -132,6 +200,32 @@ fn valid_dimension(value: f32) -> bool {
 
 fn contains_point([x, y, w, h]: [f32; 4], (px, py): (f32, f32)) -> bool {
     px >= x && px <= x + w && py >= y && py <= y + h
+}
+
+fn rect_from_corners((ax, ay): (f32, f32), (bx, by): (f32, f32)) -> [f32; 4] {
+    [ax.min(bx), ay.min(by), (bx - ax).abs(), (by - ay).abs()]
+}
+
+pub(super) fn handle_hit_half([_, _, rw, rh]: [f32; 4]) -> (f32, f32) {
+    let min_half = HANDLE_SIZE * 0.5;
+    (
+        HANDLE_HIT_HALF.min(rw * 0.5).max(min_half),
+        HANDLE_HIT_HALF.min(rh * 0.5).max(min_half),
+    )
+}
+
+fn hit_corner_handle(rect: [f32; 4], (px, py): (f32, f32)) -> Option<CornerHandle> {
+    let (hw, hh) = handle_hit_half(rect);
+    CornerHandle::ALL
+        .into_iter()
+        .filter_map(|corner| {
+            let (cx, cy) = corner.point(rect);
+            let dx = px - cx;
+            let dy = py - cy;
+            (dx.abs() <= hw && dy.abs() <= hh).then_some((corner, dx * dx + dy * dy))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(corner, _)| corner)
 }
 
 impl CaptureOverlayState {
@@ -187,8 +281,8 @@ impl CaptureOverlayState {
             self.target_kind = CaptureTargetKind::Region;
         }
         self.selection = None;
-        self.drag_start = None;
-        self.move_offset = None;
+        self.region_too_small = false;
+        self.drag = None;
         self.refresh_hovered_window();
         self.push_overlay_mode(mode);
     }
@@ -213,10 +307,10 @@ impl CaptureOverlayState {
             kind
         };
         self.target_kind = kind;
-        self.drag_start = None;
-        self.move_offset = None;
+        self.drag = None;
         if kind != CaptureTargetKind::Region {
             self.selection = None;
+            self.region_too_small = false;
         }
         self.refresh_hovered_window();
     }
@@ -298,8 +392,9 @@ impl CaptureOverlayState {
     fn over_fallback_toolbar(&self, (x, y): (f32, f32)) -> bool {
         let (vw, vh) = self.viewport;
         let bar_w = TOOLBAR_FALLBACK_HIT_WIDTH.min((vw - 24.0).max(200.0));
+        let bar_h = toolbar::toolbar_height(vw);
         let left = (vw - bar_w) * 0.5;
-        let top = vh - TOOLBAR_BOTTOM_MARGIN - TOOLBAR_HEIGHT - 8.0;
+        let top = vh - TOOLBAR_BOTTOM_MARGIN - bar_h - 8.0;
         let bottom = vh - TOOLBAR_BOTTOM_MARGIN + 8.0;
         x >= left && x <= left + bar_w && y >= top && y <= bottom
     }
@@ -312,28 +407,42 @@ impl CaptureOverlayState {
         let cy = y.clamp(0.0, vh);
         self.pointer_pos = (cx, cy);
 
-        if let Some((sx, sy)) = self.drag_start {
-            let x0 = sx.min(cx);
-            let y0 = sy.min(cy);
-            let w = (cx - sx).abs();
-            let h = (cy - sy).abs();
-            self.selection = Some([x0, y0, w, h]);
-            return true;
-        }
-
-        if let Some((ox, oy)) = self.move_offset
-            && let Some([_, _, w, h]) = self.selection
-        {
-            let nx = (cx - ox).clamp(0.0, (vw - w).max(0.0));
-            let ny = (cy - oy).clamp(0.0, (vh - h).max(0.0));
-            self.selection = Some([nx, ny, w, h]);
-            return true;
+        if let Some(drag) = self.drag {
+            return self.update_region_drag(drag, (cx, cy));
         }
 
         if self.target_kind == CaptureTargetKind::Window {
             return self.refresh_hovered_window();
         }
         false
+    }
+
+    fn update_region_drag(&mut self, drag: RegionDrag, (cx, cy): (f32, f32)) -> bool {
+        let (vw, vh) = self.viewport;
+        match drag {
+            RegionDrag::Create { anchor } => {
+                self.selection = Some(rect_from_corners(anchor, (cx, cy)));
+                true
+            }
+            RegionDrag::Resize {
+                anchor,
+                offset: (ox, oy),
+                ..
+            } => {
+                let corner = ((cx - ox).clamp(0.0, vw), (cy - oy).clamp(0.0, vh));
+                self.selection = Some(rect_from_corners(anchor, corner));
+                true
+            }
+            RegionDrag::Move { offset: (ox, oy) } => {
+                let Some([_, _, w, h]) = self.selection else {
+                    return false;
+                };
+                let nx = (cx - ox).clamp(0.0, (vw - w).max(0.0));
+                let ny = (cy - oy).clamp(0.0, (vh - h).max(0.0));
+                self.selection = Some([nx, ny, w, h]);
+                true
+            }
+        }
     }
 
     /// Handles raw pointer button press/release on the overlay canvas (outside the toolbar).
@@ -387,28 +496,56 @@ impl CaptureOverlayState {
             .filter(|&[_, _, w, h]| w >= MIN_REGION_EXTENT_PX && h >= MIN_REGION_EXTENT_PX)
     }
 
+    pub(super) const fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub(super) const fn root_cursor(&self) -> rune::Cursor {
+        match self.target_kind {
+            CaptureTargetKind::Region => match self.drag {
+                Some(RegionDrag::Resize { corner, .. }) => corner.cursor(),
+                Some(RegionDrag::Move { .. }) => rune::Cursor::Grabbing,
+                Some(RegionDrag::Create { .. }) | None => rune::Cursor::Crosshair,
+            },
+            CaptureTargetKind::Window | CaptureTargetKind::FullScreen => rune::Cursor::Pointer,
+        }
+    }
+
     fn begin_region_drag(&mut self) {
         let (cx, cy) = self.pointer_pos;
-        if let Some([rx, ry, _, _]) = self
-            .capture_region()
-            .filter(|rect| contains_point(*rect, self.pointer_pos))
-        {
-            self.move_offset = Some((cx - rx, cy - ry));
-            self.drag_start = None;
-            return;
+        if let Some(rect) = self.capture_region() {
+            if let Some(corner) = hit_corner_handle(rect, (cx, cy)) {
+                let (hx, hy) = corner.point(rect);
+                self.drag = Some(RegionDrag::Resize {
+                    corner,
+                    anchor: corner.opposite(rect),
+                    offset: (cx - hx, cy - hy),
+                });
+                return;
+            }
+            if contains_point(rect, (cx, cy)) {
+                self.drag = Some(RegionDrag::Move {
+                    offset: (cx - rect[0], cy - rect[1]),
+                });
+                return;
+            }
         }
-        self.move_offset = None;
-        self.drag_start = Some((cx, cy));
+        self.drag = Some(RegionDrag::Create { anchor: (cx, cy) });
         self.selection = Some([cx, cy, 0.0, 0.0]);
     }
 
     fn finish_region_drag(&mut self) -> bool {
-        let was_dragging = self.drag_start.take().is_some();
-        let was_moving = self.move_offset.take().is_some();
-        if was_dragging && self.selection_is_too_small() {
-            self.selection = None;
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        if matches!(drag, RegionDrag::Create { .. } | RegionDrag::Resize { .. }) {
+            let too_small = self.selection_is_too_small();
+            if too_small {
+                self.selection = None;
+            }
+            self.region_too_small = too_small;
         }
-        was_dragging || was_moving
+        true
     }
 
     fn selection_is_too_small(&self) -> bool {
@@ -502,7 +639,9 @@ impl CaptureOverlayState {
     /// Resolves the active [`CaptureTarget`], closes the overlay, and queues the compositor
     /// [`ShellAction::CaptureRequest`].
     pub fn commit_capture(&mut self) {
-        let target = self.resolved_target();
+        let Some(target) = self.resolved_target() else {
+            return;
+        };
         let (action_tag, capture_action) = match self.mode {
             CaptureOverlayMode::Screenshot => (
                 "screenshot",
@@ -534,33 +673,45 @@ impl CaptureOverlayState {
         }
     }
 
-    /// Resolves the concrete [`CaptureTarget`] for the current selection or hover state.
     #[must_use]
-    pub fn resolved_target(&self) -> CaptureTarget {
+    pub const fn region_too_small(&self) -> bool {
+        self.region_too_small
+    }
+
+    #[must_use]
+    pub fn can_commit(&self) -> bool {
+        self.resolved_target().is_some()
+    }
+
+    #[must_use]
+    pub fn resolved_target(&self) -> Option<CaptureTarget> {
         match self.target_kind {
-            CaptureTargetKind::Region => {
-                if let Some([x, y, w, h]) = self.capture_region() {
-                    CaptureTarget::Region {
-                        x: x.round() as i32,
-                        y: y.round() as i32,
-                        width: (w.round() as u32).max(1),
-                        height: (h.round() as u32).max(1),
-                    }
-                } else {
-                    CaptureTarget::FullScreen
-                }
-            }
-            CaptureTargetKind::Window => {
-                if let Some(id) = self.hovered_window_id {
-                    CaptureTarget::Window { id }
-                } else if let Some(focused) = self.active_windows.iter().find(|w| w.focused) {
-                    CaptureTarget::Window { id: focused.id }
-                } else {
-                    CaptureTarget::FullScreen
-                }
-            }
-            CaptureTargetKind::FullScreen => CaptureTarget::FullScreen,
+            CaptureTargetKind::Region => self.resolved_region_target(),
+            CaptureTargetKind::Window => Some(self.resolved_window_target()),
+            CaptureTargetKind::FullScreen => Some(CaptureTarget::FullScreen),
         }
+    }
+
+    fn resolved_region_target(&self) -> Option<CaptureTarget> {
+        if let Some([x, y, w, h]) = self.capture_region() {
+            return Some(CaptureTarget::Region {
+                x: x.round() as i32,
+                y: y.round() as i32,
+                width: (w.round() as u32).max(1),
+                height: (h.round() as u32).max(1),
+            });
+        }
+        if self.selection.is_some() || self.region_too_small {
+            None
+        } else {
+            Some(CaptureTarget::FullScreen)
+        }
+    }
+
+    fn resolved_window_target(&self) -> CaptureTarget {
+        self.hovered_window_id
+            .or_else(|| self.active_windows.iter().find(|w| w.focused).map(|w| w.id))
+            .map_or(CaptureTarget::FullScreen, |id| CaptureTarget::Window { id })
     }
 
     fn refresh_hovered_window(&mut self) -> bool {
@@ -642,8 +793,7 @@ impl CaptureOverlay {
                         Ok(serde_json::json!({ "ok": true, "mode": mode.as_str() }))
                     }
                     "close" | "hide" => {
-                        state.drag_start = None;
-                        state.move_offset = None;
+                        state.drag = None;
                         state.drain_actions(disp);
                         Ok(serde_json::json!({ "ok": true }))
                     }
@@ -717,22 +867,23 @@ impl PanelDriver for CaptureOverlay {
     }
 
     fn on_pointer_move(&mut self, x: f32, y: f32) {
-        let mut over_toolbar = false;
+        let mut sync_rune_pointer = false;
         let _ = self.inner.cpu_runtime_mut().update_state(|state, _tx| {
-            over_toolbar = !self.canvas_drag_active && state.is_over_toolbar(x, y);
-            if over_toolbar {
+            sync_rune_pointer = !self.canvas_drag_active;
+            if !self.canvas_drag_active && state.is_over_toolbar(x, y) {
                 state.pointer_pos = (x, y);
                 false
             } else {
                 state.on_canvas_pointer_move(x, y)
             }
         });
-        if over_toolbar {
+        if sync_rune_pointer {
             self.inner.on_pointer_move(x, y);
         }
     }
 
     fn on_pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) {
+        let was_canvas_drag = self.canvas_drag_active;
         let mut route_to_toolbar = false;
         let _ = self.inner.cpu_runtime_mut().update_state(|state, _tx| {
             if !self.canvas_drag_active && state.is_over_toolbar(x, y) {
@@ -755,6 +906,9 @@ impl PanelDriver for CaptureOverlay {
             self.inner
                 .cpu_runtime_mut()
                 .inspect_state(|state| state.drain_actions(&disp));
+            if was_canvas_drag && !self.canvas_drag_active {
+                self.inner.on_pointer_move(x, y);
+            }
         }
     }
 
@@ -847,12 +1001,12 @@ mod tests {
 
         assert_eq!(
             st.resolved_target(),
-            CaptureTarget::Region {
+            Some(CaptureTarget::Region {
                 x: 100,
                 y: 120,
                 width: 320,
                 height: 240,
-            }
+            })
         );
 
         // Shift+ArrowRight nudges selection by +10px horizontally.
@@ -866,12 +1020,12 @@ mod tests {
         assert!(st.handle_key(&ev));
         assert_eq!(
             st.resolved_target(),
-            CaptureTarget::Region {
+            Some(CaptureTarget::Region {
                 x: 110,
                 y: 120,
                 width: 320,
                 height: 240,
-            }
+            })
         );
     }
 
@@ -911,10 +1065,10 @@ mod tests {
         };
         st.set_target_kind(CaptureTargetKind::Window);
         st.on_canvas_pointer_move(200.0, 200.0);
-        assert_eq!(st.resolved_target(), CaptureTarget::Window { id: 10 });
+        assert_eq!(st.resolved_target(), Some(CaptureTarget::Window { id: 10 }));
 
         st.on_canvas_pointer_move(1100.0, 200.0);
-        assert_eq!(st.resolved_target(), CaptureTarget::Window { id: 20 });
+        assert_eq!(st.resolved_target(), Some(CaptureTarget::Window { id: 20 }));
     }
 
     #[test]
@@ -1070,5 +1224,534 @@ mod tests {
         assert!(overlay.compact_when_hidden());
         assert!(overlay.take_ring_reattach());
         assert!(overlay.ring_byte_size() < before);
+    }
+
+    fn drag_region(overlay: &mut CaptureOverlay, (x0, y0): (f32, f32), (x1, y1): (f32, f32)) {
+        overlay.on_pointer_button(x0, y0, PointerButton::Primary, true);
+        overlay.on_pointer_move(x1, y1);
+        overlay.on_pointer_button(x1, y1, PointerButton::Primary, false);
+        step_overlay(overlay);
+    }
+
+    fn step_overlay(overlay: &mut CaptureOverlay) {
+        let disp = overlay.dispatcher.clone();
+        if let Some(meta) = overlay.step_frame(0.016, &disp).expect("step overlay") {
+            overlay.on_frame_done(meta.slot_idx, meta.frame_seq);
+        }
+    }
+
+    fn overlay_texts(overlay: &CaptureOverlay) -> Vec<String> {
+        overlay
+            .inner
+            .cpu_runtime()
+            .runtime()
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect()
+    }
+
+    fn cta_disabled(overlay: &CaptureOverlay) -> bool {
+        overlay
+            .inner
+            .cpu_runtime()
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cap-cta-go"))
+            .expect("cap-cta-go present")
+            .disabled
+    }
+
+    fn click_overlay_key(overlay: &mut CaptureOverlay, key: &str) {
+        let rect = overlay
+            .inner
+            .cpu_runtime()
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("element `{key}` not found"))
+            .rect;
+        let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        overlay.on_pointer_move(x, y);
+        overlay.on_pointer_button(x, y, PointerButton::Primary, true);
+        overlay.on_pointer_button(x, y, PointerButton::Primary, false);
+        step_overlay(overlay);
+    }
+
+    fn press_overlay_key(overlay: &mut CaptureOverlay, key: Key) {
+        let disp = overlay.dispatcher.clone();
+        let ev = KeyEvent {
+            key,
+            mods: Mods::default(),
+        };
+        let _ = overlay.on_key(ev.clone(), true, false, &disp);
+        let _ = overlay.on_key(ev, false, false, &disp);
+        step_overlay(overlay);
+    }
+
+    fn region_snapshot(
+        overlay: &mut CaptureOverlay,
+    ) -> (CaptureTargetKind, bool, bool, Option<CaptureTarget>, bool) {
+        let mut snap = (CaptureTargetKind::Region, false, false, None, false);
+        overlay.inner.cpu_runtime_mut().inspect_state(|st| {
+            snap = (
+                st.target_kind,
+                st.selection.is_none(),
+                st.region_too_small(),
+                st.resolved_target(),
+                st.can_commit(),
+            );
+        });
+        snap
+    }
+
+    fn assert_undersized_region_blocked(
+        overlay: &mut CaptureOverlay,
+        rx: &std::sync::mpsc::Receiver<ShellAction>,
+    ) {
+        assert_eq!(
+            region_snapshot(overlay),
+            (CaptureTargetKind::Region, true, true, None, false)
+        );
+        let texts = overlay_texts(overlay);
+        let has_min_hint = texts.iter().any(|t| t.contains("Select at least 8 × 8"));
+        let has_fs_hint = texts.iter().any(|t| t.contains("Enter for full screen"));
+        assert_eq!(
+            (has_min_hint, has_fs_hint, cta_disabled(overlay)),
+            (true, false, true)
+        );
+
+        click_overlay_key(overlay, "cap-cta-go");
+        press_overlay_key(overlay, Key::Enter);
+        press_overlay_key(overlay, Key::Text(" ".to_owned()));
+        assert!(rx.try_iter().next().is_none());
+    }
+
+    fn decode_record_target(rx: &std::sync::mpsc::Receiver<ShellAction>) -> CaptureTarget {
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        assert_eq!(actions.len(), 2);
+        let ShellAction::CaptureRequest { action, args_json } = &actions[1] else {
+            panic!("expected CaptureRequest, got {:?}", actions[1]);
+        };
+        assert_eq!(action, "record-start");
+        let parsed: CaptureAction = serde_json::from_str(args_json).expect("decode CaptureAction");
+        let CaptureAction::RecordStart { target, .. } = parsed else {
+            panic!("expected RecordStart, got {parsed:?}");
+        };
+        target
+    }
+
+    fn new_video_overlay() -> (CaptureOverlay, std::sync::mpsc::Receiver<ShellAction>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let disp = ShellDispatcher::from_mpsc(tx);
+        let mut overlay = CaptureOverlay::new(disp).expect("create CaptureOverlay");
+        overlay.set_visible(true);
+        overlay.set_viewport((1920.0, 1080.0), 1.0);
+        let _ = overlay.inner.cpu_runtime_mut().update_state(|st, _tx| {
+            st.open_with_mode(CaptureOverlayMode::Video);
+            true
+        });
+        step_overlay(&mut overlay);
+        let disp2 = overlay.dispatcher.clone();
+        overlay
+            .inner
+            .cpu_runtime_mut()
+            .inspect_state(|st| st.drain_actions(&disp2));
+        let _ = rx.try_iter().count();
+        (overlay, rx)
+    }
+
+    #[test]
+    fn initial_region_mode_preserves_full_screen_shortcut() {
+        let (mut overlay, rx) = new_video_overlay();
+        assert_eq!(
+            region_snapshot(&mut overlay),
+            (
+                CaptureTargetKind::Region,
+                true,
+                false,
+                Some(CaptureTarget::FullScreen),
+                true,
+            )
+        );
+        assert!(
+            overlay_texts(&overlay)
+                .iter()
+                .any(|t| t.contains("Enter for full screen"))
+        );
+        press_overlay_key(&mut overlay, Key::Enter);
+        assert_eq!(decode_record_target(&rx), CaptureTarget::FullScreen);
+    }
+
+    #[test]
+    fn undersized_region_drag_blocks_video_and_screenshot_commit() {
+        let (mut overlay, rx) = new_video_overlay();
+        drag_region(&mut overlay, (100.0, 100.0), (107.0, 200.0));
+        assert_undersized_region_blocked(&mut overlay, &rx);
+
+        press_overlay_key(&mut overlay, Key::Text("1".to_owned()));
+        assert_undersized_region_blocked(&mut overlay, &rx);
+
+        let _ = overlay.inner.cpu_runtime_mut().update_state(|st, _tx| {
+            st.set_mode(CaptureOverlayMode::Screenshot);
+            assert_eq!((st.resolved_target(), st.can_commit()), (None, false));
+            st.set_mode(CaptureOverlayMode::Video);
+            true
+        });
+        step_overlay(&mut overlay);
+        let _ = rx.try_iter().count();
+
+        drag_region(&mut overlay, (200.0, 200.0), (300.0, 207.0));
+        assert_undersized_region_blocked(&mut overlay, &rx);
+    }
+
+    #[test]
+    fn valid_8x8_region_and_screen_choice_recover_after_undersized_drag() {
+        let (mut overlay, rx) = new_video_overlay();
+        drag_region(&mut overlay, (100.0, 100.0), (107.0, 200.0));
+        assert_undersized_region_blocked(&mut overlay, &rx);
+
+        drag_region(&mut overlay, (300.0, 300.0), (308.0, 308.0));
+        let expected_8x8 = CaptureTarget::Region {
+            x: 300,
+            y: 300,
+            width: 8,
+            height: 8,
+        };
+        assert_eq!(
+            region_snapshot(&mut overlay),
+            (
+                CaptureTargetKind::Region,
+                false,
+                false,
+                Some(expected_8x8),
+                true,
+            )
+        );
+        press_overlay_key(&mut overlay, Key::Enter);
+        assert_eq!(decode_record_target(&rx), expected_8x8);
+    }
+
+    #[test]
+    fn undersized_drag_after_valid_region_disables_record_until_screen_selected() {
+        let (mut overlay, rx) = new_video_overlay();
+        drag_region(&mut overlay, (400.0, 400.0), (408.0, 408.0));
+        drag_region(&mut overlay, (500.0, 500.0), (507.0, 600.0));
+        assert_undersized_region_blocked(&mut overlay, &rx);
+
+        drag_region(&mut overlay, (400.0, 400.0), (408.0, 408.0));
+        click_overlay_key(&mut overlay, "cap-cta-go");
+        assert_eq!(
+            decode_record_target(&rx),
+            CaptureTarget::Region {
+                x: 400,
+                y: 400,
+                width: 8,
+                height: 8,
+            }
+        );
+
+        drag_region(&mut overlay, (100.0, 100.0), (107.0, 200.0));
+        assert_undersized_region_blocked(&mut overlay, &rx);
+        click_overlay_key(&mut overlay, "cap-target-screen");
+        assert_eq!(
+            region_snapshot(&mut overlay),
+            (
+                CaptureTargetKind::FullScreen,
+                true,
+                false,
+                Some(CaptureTarget::FullScreen),
+                true,
+            )
+        );
+    }
+
+    #[test]
+    fn active_undersized_drag_and_reopen_state_transitions() {
+        let mut st = CaptureOverlayState {
+            viewport: (1920.0, 1080.0),
+            ..CaptureOverlayState::default()
+        };
+        st.on_canvas_pointer_button(100.0, 100.0, PointerButton::Primary, true);
+        st.on_canvas_pointer_move(107.0, 200.0);
+        let handled = st.handle_key(&KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        assert_eq!(
+            (handled, st.resolved_target(), st.can_commit()),
+            (true, None, false)
+        );
+        assert!(st.pending_actions.lock().expect("actions").is_empty());
+
+        st.on_canvas_pointer_button(107.0, 200.0, PointerButton::Primary, false);
+        assert_eq!((st.region_too_small(), st.resolved_target()), (true, None));
+        st.open_with_mode(CaptureOverlayMode::Screenshot);
+        assert_eq!(
+            (st.region_too_small(), st.resolved_target(), st.can_commit()),
+            (false, Some(CaptureTarget::FullScreen), true)
+        );
+    }
+
+    fn element_rect(overlay: &CaptureOverlay, key: &str) -> [f32; 4] {
+        overlay
+            .inner
+            .cpu_runtime()
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("element `{key}` not found"))
+            .rect
+    }
+
+    fn runtime_cursor(overlay: &CaptureOverlay) -> rune::Cursor {
+        overlay.inner.cpu_runtime().runtime().cursor()
+    }
+
+    fn assert_badge_in_viewport(overlay: &CaptureOverlay, (vw, vh): (f32, f32), label: &str) {
+        let rect @ [bx, by, bw, bh] = element_rect(overlay, "capture-dim-badge");
+        assert!(
+            bw > 1.0 && bh > 1.0,
+            "{label}: badge has empty rect {rect:?}"
+        );
+        assert!(
+            bx >= 0.0 && by >= 0.0 && bx + bw <= vw + 0.5 && by + bh <= vh + 0.5,
+            "{label}: badge {rect:?} leaves viewport ({vw}, {vh})"
+        );
+    }
+
+    fn drag_pointer(
+        overlay: &mut CaptureOverlay,
+        (x0, y0): (f32, f32),
+        (x1, y1): (f32, f32),
+    ) -> Option<CaptureTarget> {
+        overlay.on_pointer_move(x0, y0);
+        overlay.on_pointer_button(x0, y0, PointerButton::Primary, true);
+        overlay.on_pointer_move(x1, y1);
+        overlay.on_pointer_button(x1, y1, PointerButton::Primary, false);
+        step_overlay(overlay);
+        region_snapshot(overlay).3
+    }
+
+    #[test]
+    fn corner_handles_resize_with_stationary_opposite_corner_and_interior_moves() {
+        let (mut overlay, _rx) = new_video_overlay();
+        drag_region(&mut overlay, (100.0, 100.0), (310.0, 230.0));
+
+        // Issue #396 repro: 1px inside upper-left handle dragged by (20, 20).
+        let target = drag_pointer(&mut overlay, (101.0, 101.0), (121.0, 121.0));
+        assert_eq!(
+            target,
+            Some(CaptureTarget::Region {
+                x: 120,
+                y: 120,
+                width: 190,
+                height: 110,
+            })
+        );
+
+        // Top-right corner keeps bottom-left (120, 230) stationary.
+        let target = drag_pointer(&mut overlay, (310.0, 120.0), (340.0, 100.0));
+        assert_eq!(
+            target,
+            Some(CaptureTarget::Region {
+                x: 120,
+                y: 100,
+                width: 220,
+                height: 130,
+            })
+        );
+
+        // Bottom-left corner keeps top-right (340, 100) stationary.
+        let target = drag_pointer(&mut overlay, (120.0, 230.0), (100.0, 260.0));
+        assert_eq!(
+            target,
+            Some(CaptureTarget::Region {
+                x: 100,
+                y: 100,
+                width: 240,
+                height: 160,
+            })
+        );
+
+        // Bottom-right corner keeps top-left (100, 100) stationary.
+        let target = drag_pointer(&mut overlay, (340.0, 260.0), (320.0, 240.0));
+        assert_eq!(
+            target,
+            Some(CaptureTarget::Region {
+                x: 100,
+                y: 100,
+                width: 220,
+                height: 140,
+            })
+        );
+
+        // Interior drag moves the region while preserving size.
+        let target = drag_pointer(&mut overlay, (210.0, 170.0), (240.0, 190.0));
+        assert_eq!(
+            target,
+            Some(CaptureTarget::Region {
+                x: 130,
+                y: 120,
+                width: 220,
+                height: 140,
+            })
+        );
+
+        // Handle grab slightly outside the rect edge resizes instead of creating a new selection.
+        let target = drag_pointer(&mut overlay, (128.0, 118.0), (108.0, 98.0));
+        assert_eq!(
+            target,
+            Some(CaptureTarget::Region {
+                x: 110,
+                y: 100,
+                width: 240,
+                height: 160,
+            })
+        );
+    }
+
+    #[test]
+    fn corner_resize_handles_expose_directional_cursors() {
+        let (mut overlay, _rx) = new_video_overlay();
+        drag_region(&mut overlay, (100.0, 100.0), (310.0, 230.0));
+
+        for (x, y, expected) in [
+            (100.0, 100.0, rune::Cursor::ResizeNwse),
+            (310.0, 100.0, rune::Cursor::ResizeNesw),
+            (100.0, 230.0, rune::Cursor::ResizeNesw),
+            (310.0, 230.0, rune::Cursor::ResizeNwse),
+            (200.0, 165.0, rune::Cursor::Move),
+            (40.0, 40.0, rune::Cursor::Crosshair),
+        ] {
+            overlay.on_pointer_move(x, y);
+            assert_eq!(runtime_cursor(&overlay), expected, "cursor at ({x}, {y})");
+        }
+
+        // Active resize holds the diagonal cursor across the interior.
+        overlay.on_pointer_move(101.0, 101.0);
+        overlay.on_pointer_button(101.0, 101.0, PointerButton::Primary, true);
+        overlay.on_pointer_move(180.0, 160.0);
+        step_overlay(&mut overlay);
+        assert_eq!(runtime_cursor(&overlay), rune::Cursor::ResizeNwse);
+        overlay.on_pointer_button(180.0, 160.0, PointerButton::Primary, false);
+        step_overlay(&mut overlay);
+        assert_eq!(runtime_cursor(&overlay), rune::Cursor::ResizeNwse);
+
+        // Active interior move holds the grabbing cursor and keeps Move after release
+        // even when the pre-drag coordinate is outside the moved selection.
+        overlay.on_pointer_move(240.0, 195.0);
+        overlay.on_pointer_button(240.0, 195.0, PointerButton::Primary, true);
+        overlay.on_pointer_move(400.0, 355.0);
+        step_overlay(&mut overlay);
+        assert_eq!(runtime_cursor(&overlay), rune::Cursor::Grabbing);
+        overlay.on_pointer_button(400.0, 355.0, PointerButton::Primary, false);
+        step_overlay(&mut overlay);
+        assert_eq!(runtime_cursor(&overlay), rune::Cursor::Move);
+    }
+
+    #[test]
+    fn corner_resize_flip_and_undersized_reject() {
+        let mut st = CaptureOverlayState {
+            viewport: (1920.0, 1080.0),
+            ..CaptureOverlayState::default()
+        };
+        st.on_canvas_pointer_button(100.0, 100.0, PointerButton::Primary, true);
+        st.on_canvas_pointer_move(200.0, 200.0);
+        st.on_canvas_pointer_button(200.0, 200.0, PointerButton::Primary, false);
+
+        // Dragging TL past BR keeps (200, 200) stationary and flips cleanly.
+        st.on_canvas_pointer_button(100.0, 100.0, PointerButton::Primary, true);
+        st.on_canvas_pointer_move(250.0, 260.0);
+        st.on_canvas_pointer_button(250.0, 260.0, PointerButton::Primary, false);
+        assert_eq!(
+            st.resolved_target(),
+            Some(CaptureTarget::Region {
+                x: 200,
+                y: 200,
+                width: 50,
+                height: 60,
+            })
+        );
+
+        // Shrinking below 8x8 marks region_too_small and blocks commit.
+        st.on_canvas_pointer_button(250.0, 260.0, PointerButton::Primary, true);
+        st.on_canvas_pointer_move(204.0, 204.0);
+        st.on_canvas_pointer_button(204.0, 204.0, PointerButton::Primary, false);
+        assert_eq!((st.region_too_small(), st.resolved_target()), (true, None));
+    }
+
+    #[test]
+    fn minimum_8x8_selection_in_every_corner_keeps_badge_onscreen_and_handles_resizable() {
+        let (mut overlay, _rx) = new_video_overlay();
+        let vp @ (vw, vh) = (1920.0, 1080.0);
+
+        for (label, x, y) in [
+            ("right-edge", vw - 10.0, 100.0),
+            ("top-left", 2.0, 2.0),
+            ("top-right", vw - 10.0, 2.0),
+            ("bottom-left", 2.0, vh - 10.0),
+            ("bottom-right", vw - 10.0, vh - 10.0),
+        ] {
+            drag_region(&mut overlay, (x, y), (x + 8.0, y + 8.0));
+            step_overlay(&mut overlay);
+            assert_badge_in_viewport(&overlay, vp, label);
+        }
+
+        // Verify all four corner handles on a centered 8x8 region resize independently.
+        for (corner, end, expected) in [
+            ((500.0, 500.0), (490.0, 490.0), (490, 490, 18, 18)),
+            ((508.0, 500.0), (518.0, 490.0), (500, 490, 18, 18)),
+            ((500.0, 508.0), (490.0, 518.0), (490, 500, 18, 18)),
+            ((508.0, 508.0), (518.0, 518.0), (500, 500, 18, 18)),
+        ] {
+            let _ = overlay.inner.cpu_runtime_mut().update_state(|st, _tx| {
+                st.selection = None;
+                st.region_too_small = false;
+                true
+            });
+            drag_region(&mut overlay, (500.0, 500.0), (508.0, 508.0));
+            assert_eq!(
+                drag_pointer(&mut overlay, corner, end),
+                Some(CaptureTarget::Region {
+                    x: expected.0,
+                    y: expected.1,
+                    width: expected.2,
+                    height: expected.3,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn long_window_title_on_right_stays_inside_viewport() {
+        let (mut overlay, _rx) = new_video_overlay();
+        for (label, vp, geom) in [
+            ("right-window", (1920.0, 1080.0), [1400, 40, 520, 1000]),
+            ("full-height-right", (1920.0, 1080.0), [1600, 0, 320, 1080]),
+            ("narrow-viewport", (480.0, 320.0), [240, 20, 240, 280]),
+        ] {
+            overlay.set_viewport(vp, 1.0);
+            let _ = overlay.inner.cpu_runtime_mut().update_state(|st, _tx| {
+                st.set_target_kind(CaptureTargetKind::Window);
+                st.active_windows = vec![WindowSummary {
+                    id: 7,
+                    app_id: "firefox".to_owned(),
+                    title: "LongTitle ".repeat(28),
+                    workspace_id: 1,
+                    focused: true,
+                    geometry: geom,
+                    ..WindowSummary::default()
+                }];
+                st.hovered_window_id = Some(7);
+                true
+            });
+            step_overlay(&mut overlay);
+            step_overlay(&mut overlay);
+            assert_badge_in_viewport(&overlay, vp, label);
+        }
     }
 }

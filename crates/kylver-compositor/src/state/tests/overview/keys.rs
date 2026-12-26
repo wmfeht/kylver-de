@@ -266,11 +266,25 @@ fn filter_out_selected_ghost(state: &mut KylverState) {
     assert_eq!(overview.selected_item, None);
 }
 
+fn assert_chord_actions(state: &KylverState, cases: &[(&str, KeyModifiers, Action)]) {
+    for &(key, modifiers, ref expected) in cases {
+        let OverviewKeyOutcome::Actions(actions) = chord_outcome(state, modifiers, key) else {
+            panic!("expected {expected:?} for {modifiers:?} + {key}");
+        };
+        assert_eq!(
+            actions,
+            std::slice::from_ref(expected),
+            "{modifiers:?} + {key}"
+        );
+    }
+}
+
 #[test]
 fn overview_commands_confirm_windows_and_ghosts_but_cannot_close_ghosts() {
     let (_display, mut state, _, _) = keymap_scene();
     assert_confirm_keys(&state);
-    assert_actions(
+    assert_swallowed(&state, &[("o", MOD), ("s", MOD)]);
+    assert_chord_actions(
         &state,
         &[
             (
@@ -281,14 +295,17 @@ fn overview_commands_confirm_windows_and_ghosts_but_cannot_close_ghosts() {
                 },
             ),
             ("s", MOD, Action::ToggleStashSelectedInOverview),
-            (
-                "KP_Enter",
-                SHIFT,
-                Action::CloseOverview {
-                    mode: CloseOverviewMode::PullToCurrent,
-                },
-            ),
         ],
+    );
+    assert_actions(
+        &state,
+        &[(
+            "KP_Enter",
+            SHIFT,
+            Action::CloseOverview {
+                mode: CloseOverviewMode::PullToCurrent,
+            },
+        )],
     );
     // Ghost app items: Return/Shift+Return/Home/End operate on `filtered_items` /
     // `selected_item` even when `selected` (window-only) is None, while Mod+W/Delete swallow.
@@ -621,4 +638,477 @@ fn overview_preserves_defined_system_controls_and_blocks_desk_actions() {
     );
     state.handle_key_event(Keycode::new(EV_VOLUP + 8), KeyState::Released, 11);
     assert!(state.active_key_repeat.is_none());
+}
+
+#[test]
+fn enter_after_selected_window_closes_swallows_until_explicit_launch_selection() {
+    let (_display, mut state) = test_state("kylver-overview-closed-launch", Size::new(1280, 720));
+    let w_browser = add_window(&mut state, "org.mozilla.firefox", "Firefox");
+    let w_gimp = add_window(&mut state, "gimp", "GIMP");
+    state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
+        desktop_id: "org.gimp.GIMP".to_owned(),
+        name: "GIMP".to_owned(),
+        app_id: "gimp".to_owned(),
+        exec_basename: "gimp".to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert_eq!(
+        state.core.overview().selected_item,
+        Some(OverviewItemId::Window(w_gimp))
+    );
+
+    state.dispatch(Action::WindowRemoved { id: w_gimp });
+    assert_eq!(state.core.overview().selected_item, None);
+    assert_eq!(
+        state
+            .core
+            .overview()
+            .selection_notice
+            .as_ref()
+            .map(|n| n.kind),
+        Some(kylver_core::OverviewSelectionNoticeKind::WindowClosed)
+    );
+    assert_swallowed(&state, &[("Return", PLAIN), ("KP_Enter", PLAIN)]);
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Return")));
+    assert!(state.core.is_overview_active());
+
+    // Explicitly selecting the ghost app card clears the notice and arms Return.
+    let _ = state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Down"));
+    assert_eq!(
+        state.core.overview().selected_item,
+        Some(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))
+    );
+    assert_eq!(state.core.overview().selection_notice, None);
+    assert_confirm_keys(&state);
+
+    // Unrelated removal retains browser selection.
+    let w_other = add_window(&mut state, "foot", "Terminal");
+    state.dispatch(Action::OverviewSetFilter("firefox".to_owned()));
+    assert_eq!(
+        state.core.overview().selected_item,
+        Some(OverviewItemId::Window(w_browser))
+    );
+    state.dispatch(Action::WindowRemoved { id: w_other });
+    assert_eq!(
+        state.core.overview().selected_item,
+        Some(OverviewItemId::Window(w_browser))
+    );
+    assert_eq!(state.core.overview().selection_notice, None);
+}
+
+#[test]
+fn overview_mod_return_restores_stashed_window_to_origin_and_swallows_otherwise() {
+    let (_display, mut state) = test_state("kylver-overview-origin-key", Size::new(1280, 720));
+    let w1 = add_window(&mut state, "foot", "Terminal");
+    let w2 = add_window(&mut state, "org.example.doc", "Document");
+    state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
+        desktop_id: "org.gimp.GIMP".to_owned(),
+        name: "GIMP".to_owned(),
+        exec_basename: "gimp".to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }]));
+
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSelectWindow(w2));
+    assert_swallowed(&state, &[("Return", MOD), ("KP_Enter", MOD)]);
+
+    state.dispatch(Action::ToggleStashSelectedInOverview);
+    assert!(state.core.is_window_stashed(w2));
+    assert_chord_actions(&state, &[("s", MOD, Action::ToggleStashSelectedInOverview)]);
+    assert_actions(
+        &state,
+        &[
+            (
+                "Return",
+                MOD,
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::RestoreToOrigin,
+                },
+            ),
+            (
+                "KP_Enter",
+                MOD,
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::RestoreToOrigin,
+                },
+            ),
+            (
+                "Return",
+                PLAIN,
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::Confirm,
+                },
+            ),
+        ],
+    );
+
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert!(matches!(
+        state.core.overview().selected_item,
+        Some(OverviewItemId::GhostApp(_))
+    ));
+    assert_swallowed(&state, &[("Return", MOD)]);
+
+    state.dispatch(Action::OverviewFilterClear);
+    state.dispatch(Action::OverviewSelectWindow(w2));
+    state.dispatch(Action::OutputRemoved {
+        id: kylver_core::OutputId::DEFAULT,
+    });
+    assert!(
+        state
+            .core
+            .stash_restore_plan(w2)
+            .is_some_and(|p| p.destination_missing())
+    );
+    assert_swallowed(&state, &[("Return", MOD), ("KP_Enter", MOD)]);
+    let _ = w1;
+}
+
+fn mixed_gimp_browser_state() -> (Display<KylverState>, KylverState, WindowId) {
+    let (display, mut state) = test_state("kylver-overview-mixed-448", Size::new(1280, 720));
+    let w_browser = add_window(&mut state, "org.mozilla.firefox", "GitHub - issue merge pr");
+    state.dispatch(Action::SyncAppCatalog(vec![
+        kylver_core::AppCatalogEntry {
+            desktop_id: "org.gimp.GIMP".to_owned(),
+            name: "GIMP".to_owned(),
+            app_id: "gimp".to_owned(),
+            exec_basename: "gimp".to_owned(),
+            ..kylver_core::AppCatalogEntry::default()
+        },
+        kylver_core::AppCatalogEntry {
+            desktop_id: "firefox".to_owned(),
+            name: "Firefox".to_owned(),
+            app_id: "org.mozilla.firefox".to_owned(),
+            exec_basename: "firefox".to_owned(),
+            ..kylver_core::AppCatalogEntry::default()
+        },
+    ]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    (display, state, w_browser)
+}
+
+fn assert_filter_bar_labels(state: &KylverState, count: &str, action: &str) {
+    let spec = crate::state::overview::build_overview_filter_bar_spec(state, 480);
+    assert_eq!(
+        (
+            kylver_ssd::filter_bar_match_count_label(&spec),
+            kylver_ssd::filter_bar_action_label(&spec),
+        ),
+        (count.to_owned(), Some(action.to_owned()))
+    );
+}
+
+fn assert_enter_switches_to(state: &mut KylverState, window: WindowId) {
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Return")));
+    assert_eq!(
+        (state.core.is_overview_active(), state.core.focused_window()),
+        (false, Some(window))
+    );
+}
+
+#[test]
+fn mixed_results_filter_bar_counts_both_types_and_preserves_browser_on_space() {
+    let (_display, mut state, w_browser) = mixed_gimp_browser_state();
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Launch GIMP");
+
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Right")));
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Switch to Firefox");
+
+    // Space keeps the browser selected and Enter switches to it.
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "space")));
+    assert_eq!(
+        (
+            state.core.overview().filter_query.as_str(),
+            state.core.overview().selected_item.as_ref(),
+        ),
+        ("gimp ", Some(&OverviewItemId::Window(w_browser)))
+    );
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Switch to Firefox");
+    assert_enter_switches_to(&mut state, w_browser);
+
+    // Removing the trailing space keeps the browser selected and Enter switches to it.
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Right")));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "space")));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "BackSpace")));
+    assert_eq!(
+        (
+            state.core.overview().filter_query.as_str(),
+            state.core.overview().selected_item.as_ref(),
+        ),
+        ("gimp", Some(&OverviewItemId::Window(w_browser)))
+    );
+    assert_enter_switches_to(&mut state, w_browser);
+
+    // Substantive edit re-ranks normally and selects the top ghost item.
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Right")));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "BackSpace")));
+    assert_eq!(
+        (
+            state.core.overview().filter_query.as_str(),
+            state.core.overview().selected_item.as_ref(),
+        ),
+        (
+            "gim",
+            Some(&OverviewItemId::GhostApp("org.gimp.GIMP".to_owned())),
+        )
+    );
+}
+
+fn catalog_entry(
+    desktop_id: &str,
+    name: &str,
+    app_id: &str,
+    exec_basename: &str,
+) -> kylver_core::AppCatalogEntry {
+    kylver_core::AppCatalogEntry {
+        desktop_id: desktop_id.to_owned(),
+        name: name.to_owned(),
+        app_id: app_id.to_owned(),
+        exec_basename: exec_basename.to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }
+}
+
+#[test]
+fn catalog_name_ignores_empty_leaf_and_blank_name_entries() {
+    let (_display, mut state) = test_state("kylver-overview-catalog-edge", Size::new(1280, 720));
+    let w_dot = add_window(&mut state, "org.example.", "GitHub - issue merge pr dot");
+    let w_slash = add_window(&mut state, "org.example/", "GitHub - issue merge pr slash");
+    let w_shadowed = add_window(
+        &mut state,
+        "org.shadow.App",
+        "GitHub - issue merge pr shadow",
+    );
+    state.dispatch(Action::SyncAppCatalog(vec![
+        catalog_entry("org.gimp.GIMP", "GIMP", "gimp", "gimp"),
+        catalog_entry("unrelated.empty-exec", "Unrelated App", "", ""),
+        catalog_entry("shadow.blank-exact", "   ", "org.shadow.App", ""),
+        catalog_entry("shadow.blank-fallback", "", "", "app"),
+        catalog_entry("org.shadow.App", "Shadow Real App", "", "app"),
+    ]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+
+    for (window, expected) in [
+        (w_dot, "Switch to GitHub - issue merge pr dot"),
+        (w_slash, "Switch to GitHub - issue merge pr slash"),
+        (w_shadowed, "Switch to Shadow Real App"),
+    ] {
+        state.dispatch(Action::OverviewSelectWindow(window));
+        assert_filter_bar_labels(&state, "1 app · 3 windows", expected);
+    }
+
+    state.dispatch(Action::SyncAppCatalog(vec![
+        catalog_entry("org.gimp.GIMP", "GIMP", "gimp", "gimp"),
+        catalog_entry("unrelated.empty-exec", "Unrelated App", "", ""),
+        catalog_entry("org.example.", "Dot Desktop App", "", ""),
+    ]));
+    state.dispatch(Action::OverviewSelectWindow(w_dot));
+    assert_filter_bar_labels(&state, "1 app · 3 windows", "Switch to Dot Desktop App");
+}
+
+#[test]
+fn stashed_tutorial_labels_restore_destination_and_keeps_secondary_gimp_launch() {
+    let (_display, mut state) = test_state("kylver-overview-449-labels", Size::new(1280, 720));
+    let w_browser = add_window(&mut state, "org.mozilla.firefox", "GIMP Tutorial");
+    let _w_term = add_window(&mut state, "foot", "Terminal");
+    state.dispatch(Action::StashWindow(w_browser));
+    state.dispatch(Action::SyncAppCatalog(vec![
+        catalog_entry("org.gimp.GIMP", "GIMP", "gimp", "gimp"),
+        catalog_entry("firefox", "Firefox", "org.mozilla.firefox", "firefox"),
+    ]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+
+    assert_eq!(
+        state.core.overview().filtered_items,
+        vec![
+            OverviewItemId::Window(w_browser),
+            OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()),
+        ]
+    );
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Restore Firefox to WS 1");
+
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Right")));
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Launch GIMP");
+
+    // Back to browser, Enter restores it to WS 1.
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Left")));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Return")));
+    assert!(!state.core.is_overview_active());
+    assert!(!state.core.is_window_stashed(w_browser));
+    assert_eq!(state.core.focused_window(), Some(w_browser));
+
+    // Zero-launch-card preference suppresses secondary exact ghost card.
+    state.dispatch(Action::StashWindow(w_browser));
+    state.core.set_overview_config(260.0, 0);
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert_eq!(
+        state.core.overview().filtered_items,
+        vec![OverviewItemId::Window(w_browser)]
+    );
+    let spec = crate::state::overview::build_overview_filter_bar_spec(&state, 480);
+    assert_eq!(kylver_ssd::filter_bar_action_label(&spec), None);
+}
+
+#[test]
+fn stashed_tutorial_multimonitor_destination_and_missing_output_label() {
+    let (_display, mut state) = test_state("kylver-overview-449-multi", Size::new(1280, 720));
+    state.dispatch(Action::OutputAdded(kylver_core::OutputCoreState {
+        id: kylver_core::OutputId(2),
+        name: "DP-2".to_owned(),
+        logical_rect: kylver_core::Rect::new(1280.0, 0.0, 1280.0, 720.0),
+        scale_120: 120,
+        transform: 0,
+        insets: kylver_core::OutputInsets::default(),
+        active_workspace: 2,
+        prev_workspace: 2,
+        mirror_of: None,
+        enabled: true,
+    }));
+    let w_browser = add_window(&mut state, "org.mozilla.firefox", "GIMP Tutorial");
+    state.dispatch(Action::StashWindow(w_browser));
+    state.dispatch(Action::SyncAppCatalog(vec![
+        catalog_entry("org.gimp.GIMP", "GIMP", "gimp", "gimp"),
+        catalog_entry("firefox", "Firefox", "org.mozilla.firefox", "firefox"),
+    ]));
+    state.dispatch(Action::FocusOutput {
+        id: kylver_core::OutputId(2),
+    });
+    state.dispatch(Action::SwitchWorkspace(2));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert_filter_bar_labels(&state, "1 app · 1 window", "Restore Firefox to DP-2 · WS 2");
+
+    state.dispatch(Action::OutputRemoved {
+        id: kylver_core::OutputId::DEFAULT,
+    });
+    state.dispatch(Action::OutputRemoved {
+        id: kylver_core::OutputId(2),
+    });
+    let spec = crate::state::overview::build_overview_filter_bar_spec(&state, 480);
+    assert_eq!(kylver_ssd::filter_bar_action_label(&spec), None);
+}
+
+const MOD_CTRL: KeyModifiers = KeyModifiers {
+    ctrl: true,
+    mod_key: true,
+    shift: false,
+};
+
+fn empty_preview_fixture() -> (Display<KylverState>, KylverState, WindowId) {
+    let (display, mut state) = test_state("kylver-overview-empty-preview", Size::new(1280, 720));
+    state.dispatch(Action::SwitchWorkspace(3));
+    let _w3 = add_window(&mut state, "firefox", "Browser");
+    state.dispatch(Action::SwitchWorkspace(1));
+    let w1 = add_window(&mut state, "foot", "Terminal");
+    state.dispatch(Action::OpenOverview);
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(MOD, "2")));
+    (display, state, w1)
+}
+
+fn assert_ws_snapshot(state: &KylverState, active: u32, prev: u32, focused: Option<WindowId>) {
+    assert_eq!(
+        (
+            state.core.is_overview_active(),
+            state.core.active_workspace(),
+            state.core.prev_workspace(),
+            state.core.focused_window(),
+        ),
+        (false, active, prev, focused)
+    );
+}
+
+#[test]
+fn empty_preview_cancels_preserving_previous_workspace() {
+    let (_display, mut state, w1) = empty_preview_fixture();
+    let sections = &state.core.overview().sections;
+    assert_eq!(
+        (
+            state.core.overview().selected_item.is_none(),
+            state.core.prev_workspace(),
+            sections[0].badge.as_deref(),
+            sections[0].is_preview,
+            sections[1].badge.as_deref(),
+            sections[1].is_preview,
+            sections[1].is_empty_placeholder,
+        ),
+        (true, 3, Some("ORIGIN"), false, Some("PREVIEW"), true, true)
+    );
+    assert_swallowed(&state, &[("Return", SHIFT)]);
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Escape")));
+    assert_ws_snapshot(&state, 1, 3, Some(w1));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(MOD_CTRL, "Tab")));
+    assert_eq!(state.core.active_workspace(), 3);
+}
+
+#[test]
+fn empty_preview_confirms_with_enter_and_empty_origin_swallows() {
+    let (_display, mut state, _) = empty_preview_fixture();
+    let confirm = Action::CloseOverview {
+        mode: CloseOverviewMode::Confirm,
+    };
+    assert_actions(
+        &state,
+        &[
+            ("Return", PLAIN, confirm.clone()),
+            ("KP_Enter", PLAIN, confirm),
+        ],
+    );
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Return")));
+    assert_ws_snapshot(&state, 2, 1, None);
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(MOD_CTRL, "Tab")));
+    assert_eq!(state.core.active_workspace(), 1);
+
+    state.dispatch(Action::SwitchWorkspace(2));
+    state.dispatch(Action::OpenOverview);
+    assert_swallowed(&state, &[("Return", PLAIN), ("KP_Enter", PLAIN)]);
+}
+
+#[test]
+fn empty_preview_confirmability_rejects_selection_filter_and_notice() {
+    use crate::state::overview_can_confirm_empty_preview;
+
+    let (_display, mut state, w1) = empty_preview_fixture();
+    assert!(overview_can_confirm_empty_preview(state.core.overview()));
+
+    state.dispatch(Action::OverviewSelectWindow(w1));
+    assert!(!overview_can_confirm_empty_preview(state.core.overview()));
+    assert_actions(
+        &state,
+        &[(
+            "Return",
+            PLAIN,
+            Action::CloseOverview {
+                mode: CloseOverviewMode::Confirm,
+            },
+        )],
+    );
+
+    let (_display, mut state, _) = empty_preview_fixture();
+    state.dispatch(Action::OverviewSetFilter("foot".to_owned()));
+    assert!(!overview_can_confirm_empty_preview(state.core.overview()));
+
+    let (_display, mut state, w1) = empty_preview_fixture();
+    state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
+        desktop_id: "org.example.foot".to_owned(),
+        name: "Foot".to_owned(),
+        app_id: "foot".to_owned(),
+        exec_basename: "foot".to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }]));
+    state.dispatch(Action::OverviewSetFilter("foot".to_owned()));
+    state.dispatch(Action::WindowRemoved { id: w1 });
+    assert_eq!(state.core.overview().selected_item, None);
+    assert!(state.core.overview().selection_notice.is_some());
+    assert!(!overview_can_confirm_empty_preview(state.core.overview()));
+    assert_swallowed(&state, &[("Return", PLAIN)]);
 }

@@ -167,6 +167,9 @@ impl Transparency {
     #[must_use]
     pub fn from_tokens(tokens: &TransparencyTokens, is_light: bool, focused: bool) -> Self {
         let norm = tokens.normalized();
+        if norm.enabled == Some(false) {
+            return Self::disabled();
+        }
         let focus_mult = if focused {
             1.0
         } else {

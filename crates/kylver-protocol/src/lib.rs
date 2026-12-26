@@ -5,6 +5,7 @@
 //! ring-buffer layout, JSON-line control IPC schemas, and `sd_notify` readiness helpers.
 
 pub mod automation;
+pub mod exec;
 pub mod ipc;
 pub mod shm_ring;
 pub mod wayland;

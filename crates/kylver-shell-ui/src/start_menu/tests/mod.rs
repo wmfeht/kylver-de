@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: MIT
 
+mod accessibility;
+mod action_verbs;
+mod back_and_hints;
+mod calculator;
 mod clipboard_copy;
+mod command_runner;
 mod context_menu;
+mod guidance;
+mod launch_recovery;
 mod navigation;
 mod panel;
+mod pin_discoverability;
 mod pointer_guard;
 mod power;
+mod ranking;
 mod rendering;
 mod routes;
 mod search;
+mod search_scope;
 mod selection_refresh;
 
 use std::path::PathBuf;

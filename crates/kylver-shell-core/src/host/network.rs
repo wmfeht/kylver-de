@@ -68,6 +68,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.hub.sync_service_snapshots();
                 Ok(serde_json::json!({ "ok": true }))
             }
+            "network-connect-device" => self.connect_device(request),
 
             "network-forget" => self.forget_network(request),
             "network-set-autoconnect" => self.set_autoconnect(request),
@@ -75,6 +76,17 @@ impl<T: HostTransport> HostRuntime<T> {
 
             other => Err(format!("unknown settings command `{other}`")),
         }
+    }
+
+    fn connect_device(&self, request: SettingsRequest<'_>) -> CommandResult {
+        let iface = request.required("iface")?;
+        self.block_on_settings_future(
+            "network-connect-device",
+            self.hub.network().connect_device(iface),
+        )?
+        .map_err(|err| err.to_string())?;
+        self.hub.sync_service_snapshots();
+        Ok(serde_json::json!({ "ok": true, "iface": iface }))
     }
 
     fn network_status(&self) -> CommandResult {

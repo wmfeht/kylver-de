@@ -18,7 +18,7 @@ fn observe_step(obs: &mut SettingsObservation, rt: &mut Panel, surface_id: u32) 
 
 #[test]
 fn settings_observation_tracks_revisions_and_clears_on_revoke_or_protection() {
-    let (_host, mut rt) = open_page(SettingsPage::About);
+    let (_host, mut rt) = open_page(SettingsPage::System);
     let mut obs = SettingsObservation::new();
     let seq1 = observe_step(&mut obs, &mut rt, 11);
     let tree1 = obs.panel_tree(&rt, 11, seq1).expect("first tree");
@@ -33,10 +33,15 @@ fn settings_observation_tracks_revisions_and_clears_on_revoke_or_protection() {
     let rev1 = tree1.semantic_revision;
     assert!(obs.panel_tree(&rt, 12, seq1).is_none());
 
-    // Unchanged frame keeps semantic_revision stable.
+    // Wait for the initial rail reveal so subsequent unchanged frames share a revision.
+    let seq_settled = observe_step(&mut obs, &mut rt, 11);
+    let settled_rev = obs
+        .panel_tree(&rt, 11, seq_settled)
+        .expect("settled tree")
+        .semantic_revision;
     let seq2 = observe_step(&mut obs, &mut rt, 11);
     let tree2 = obs.panel_tree(&rt, 11, seq2).expect("unchanged tree");
-    assert_eq!(tree2.semantic_revision, rev1);
+    assert_eq!(tree2.semantic_revision, settled_rev);
 
     // Content change advances semantic_revision.
     let _ = rt.update_state(|state, _| {

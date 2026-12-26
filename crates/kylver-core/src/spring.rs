@@ -486,6 +486,17 @@ impl SpringReconciler {
         self.advance_frame(state, dt_secs, animations_enabled)
     }
 
+    pub fn snap_window_rect(&mut self, id: WindowId, target: &WindowPose) -> bool {
+        let Some(anim) = self.windows.get_mut(&id) else {
+            return false;
+        };
+        let changed = anim.snap_rect_to(target);
+        if changed {
+            self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        }
+        changed
+    }
+
     /// Hit-tests reconciled visual poses front-to-back against a logical pointer coordinate,
     /// strictly ignoring outgoing workspace windows, hidden windows (e.g. inactive tabs), and
     /// faded-out windows (`opacity <= 0.01`).

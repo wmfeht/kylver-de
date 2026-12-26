@@ -58,7 +58,7 @@ impl HdrPopoverSurface {
             RunePanelComponent::new(spec, HdrPopoverState::default(), view::render_popover)?
                 .with_interested_slices(HDR_POPOVER_SLICES)
                 .with_on_snapshot_tx(|s, ctx, tx| s.apply_context(ctx, Some(tx)))
-                .with_on_key(|s, event, _tx| s.handle_key(event))
+                .with_on_key(|s, event, tx| s.handle_key(event, tx))
                 .with_on_action_drain(|s, disp| s.drain_actions(disp))
                 .with_on_command(|s, action, args, disp| {
                     let res = s.handle_command(action, args);

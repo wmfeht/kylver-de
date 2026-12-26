@@ -286,6 +286,10 @@ pub enum OverviewAction {
         #[serde(default)]
         query: String,
     },
+    SetStashFilter {
+        #[serde(default)]
+        enabled: bool,
+    },
 }
 
 /// Live global window overview state embedded in [`CompositorSnapshot`].
@@ -324,6 +328,8 @@ pub struct OverviewSnapshot {
     /// Number of stashed windows currently residing in the hidden Window Stash.
     #[serde(default)]
     pub stashed_window_count: usize,
+    #[serde(default)]
+    pub stash_only: bool,
 }
 
 /// Screen and video capture control actions dispatched via IPC or `kylver_shell_v1`.
@@ -1901,6 +1907,8 @@ pub struct OutputSummary {
     pub wallpaper: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallpaper_fit: Option<WallpaperFit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper_source: Option<String>,
     /// Whether an external `zwlr_gamma_control_v1` client currently owns this output's gamma LUT.
     #[serde(default)]
     pub gamma_controlled: bool,
@@ -1981,6 +1989,7 @@ impl Default for OutputSummary {
             workspaces: Vec::new(),
             wallpaper: None,
             wallpaper_fit: None,
+            wallpaper_source: None,
             gamma_controlled: false,
             vrr: VrrMode::Off,
             vrr_capable: false,

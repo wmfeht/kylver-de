@@ -7,7 +7,9 @@ use kylver_core::{
     MIN_OVERVIEW_CELL_SIZE,
 };
 
-use crate::stash::{OverviewConfig, StashConfig, WorkspaceConfig};
+use kylver_tokens::SystemBellMode;
+
+use crate::stash::{OverviewConfig, StashConfig, SystemBellConfig, WorkspaceConfig};
 
 #[test]
 fn overview_config_toml_loads_layered_and_clamps_bounds() {
@@ -161,5 +163,50 @@ fn assert_workspace_clamps() {
             .expect("high clamp")
             .workspace_count,
         10
+    );
+}
+
+#[test]
+fn system_bell_config_loads_layered_and_skips_invalid_values() {
+    assert_eq!(
+        SystemBellConfig::default().system_bell_mode,
+        SystemBellMode::Sound
+    );
+    assert_eq!(
+        SystemBellConfig::from_toml_str("")
+            .expect("empty")
+            .system_bell_mode,
+        SystemBellMode::Sound
+    );
+
+    for (raw, expected) in [
+        ("sound", SystemBellMode::Sound),
+        ("visual", SystemBellMode::Visual),
+        ("both", SystemBellMode::Both),
+        ("off", SystemBellMode::Off),
+    ] {
+        let toml = format!("[audio]\nsystem_bell_mode = \"{raw}\"\n");
+        assert_eq!(
+            SystemBellConfig::from_toml_str(&toml)
+                .expect(raw)
+                .system_bell_mode,
+            expected
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sys = dir.path().join("sys.toml");
+    let user = dir.path().join("user.toml");
+    fs::write(&sys, "[audio]\nsystem_bell_mode = \"visual\"\n").expect("write sys");
+    fs::write(&user, "[audio]\nsystem_bell_mode = \"off\"\n").expect("write user");
+    assert_eq!(
+        SystemBellConfig::load_layered(&[sys.clone(), user.clone()]).system_bell_mode,
+        SystemBellMode::Off
+    );
+
+    fs::write(&user, "[audio]\nsystem_bell_mode = \"invalid\"\n").expect("write invalid user");
+    assert_eq!(
+        SystemBellConfig::load_layered(&[sys, user]).system_bell_mode,
+        SystemBellMode::Visual
     );
 }

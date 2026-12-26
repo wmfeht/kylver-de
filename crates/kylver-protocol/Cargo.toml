@@ -17,7 +17,7 @@ client = ["dep:wayland-client", "dep:wayland-backend", "dep:wayland-scanner"]
 
 [dependencies]
 kylver-tokens.workspace = true
-rustix = { workspace = true, features = ["net", "process", "std"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

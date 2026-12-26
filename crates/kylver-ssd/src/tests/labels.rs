@@ -217,3 +217,100 @@ fn assert_eviction(engine: &mut SsdEngine, tokens: &SemanticTokens) {
     assert_eq!(recompiled.cache_key, first_key);
     assert!(!recompiled.instances.is_empty());
 }
+
+#[test]
+fn overview_label_keeps_brand_mark_exclusive_to_kylver_and_uses_readable_names() {
+    let tokens = SemanticTokens::dark_default();
+    let look = KylverLook::from_tokens(&tokens);
+    let mut engine = SsdEngine::new(&tokens, 1);
+    let brand_fill = look.accent.premul_srgb(1.0);
+
+    for (window_id, app_id, title, expect_brand) in [
+        (WindowId(201), "dev.zed.Zed", "kylver-de — README.md", false),
+        (WindowId(202), "dev.zed.Zed", "Kylver Settings", false),
+        (WindowId(203), "foot", "agy ~/d/kylver-de", false),
+        (WindowId(204), "foot", "Kylver Settings", false),
+        (
+            WindowId(205),
+            "org.kylver.Settings",
+            "Kylver Settings",
+            true,
+        ),
+        (WindowId(206), "org.kylver.Settings", "Terminal", true),
+    ] {
+        let compiled = engine.compile_window_label(
+            &WindowLabelSpec {
+                window_id,
+                title: title.to_owned(),
+                app_id: app_id.to_owned(),
+                max_width: 280,
+                ..WindowLabelSpec::default()
+            },
+            &tokens,
+            1,
+        );
+        assert_eq!(
+            has_color(&compiled.instances, brand_fill),
+            expect_brand,
+            "unexpected brand tile for ({app_id:?}, {title:?})"
+        );
+    }
+
+    assert_readable_reverse_domain_labels(&mut engine, &tokens);
+}
+
+fn assert_readable_reverse_domain_labels(engine: &mut SsdEngine, tokens: &SemanticTokens) {
+    let zed_empty = engine.compile_window_label(
+        &WindowLabelSpec {
+            window_id: WindowId(210),
+            title: String::new(),
+            app_id: "dev.zed.Zed".to_owned(),
+            max_width: 240,
+            ..WindowLabelSpec::default()
+        },
+        tokens,
+        1,
+    );
+    let zed_named = engine.compile_window_label(
+        &WindowLabelSpec {
+            window_id: WindowId(211),
+            title: "Zed".to_owned(),
+            app_id: "dev.zed.Zed".to_owned(),
+            max_width: 240,
+            ..WindowLabelSpec::default()
+        },
+        tokens,
+        1,
+    );
+    assert_eq!(zed_empty.instances.len(), zed_named.instances.len());
+
+    let plain = engine.compile_window_label(
+        &WindowLabelSpec {
+            window_id: WindowId(212),
+            title: "OpenCode Dev".to_owned(),
+            app_id: "ai.opencode.desktop.dev".to_owned(),
+            max_width: 240,
+            ..WindowLabelSpec::default()
+        },
+        tokens,
+        1,
+    );
+    let with_origin = engine.compile_window_label(
+        &WindowLabelSpec {
+            window_id: WindowId(212),
+            title: "OpenCode Dev".to_owned(),
+            app_id: "ai.opencode.desktop.dev".to_owned(),
+            origin_badge: Some("WS 2".to_owned()),
+            max_width: 240,
+            ..WindowLabelSpec::default()
+        },
+        tokens,
+        1,
+    );
+    assert!(with_origin.instances.len() > plain.instances.len());
+    assert_clipped(
+        &with_origin.instances,
+        (with_origin.width, with_origin.height),
+        "reverse-domain label with origin badge",
+    );
+}

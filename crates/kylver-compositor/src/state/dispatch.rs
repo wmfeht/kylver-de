@@ -5,7 +5,10 @@
 
 use std::{collections::BTreeMap, time::Instant};
 
-use kylver_core::{Action, GesturePhase, OutputId, Size, WindowId, WindowSizeHints, WorkspaceKey};
+use kylver_core::{
+    Action, ActiveGrab, CloseOverviewMode, Effect, GesturePhase, OutputId, OverviewItemId,
+    OverviewTargetAction, Size, WindowId, WindowSizeHints, WorkspaceKey,
+};
 
 use crate::xwayland::ManagedWindow;
 
@@ -33,6 +36,7 @@ struct DispatchContext {
     prev_focus: Option<WindowId>,
     focus_cycle_action: Option<Action>,
     was_overview: bool,
+    is_explicit_overview_hover: bool,
     skip_tab_badge_refresh: bool,
     should_broadcast: bool,
     post_sync_size_hints: bool,
@@ -41,6 +45,7 @@ struct DispatchContext {
     post_sync_key: WorkspaceKey,
     added_window_id: Option<WindowId>,
     metadata_app_id: Option<(WindowId, String)>,
+    prune_stashed_unrouted: bool,
     ending_resize_grab: Option<(WindowId, ContentResizeAnchor)>,
     clear_anchor: ClearResizeAnchor,
     removed_window_id: Option<WindowId>,
@@ -79,6 +84,7 @@ fn action_skips_tab_badge_refresh(action: &Action) -> bool {
             | Action::SetWindowSizeHints { .. }
             | Action::OverviewHoverItem(_)
             | Action::OverviewHoverWindow(_)
+            | Action::OverviewRevealSelected(_)
             | Action::OverviewPanCamera(_)
             | Action::OverviewScrollY(_)
             | Action::OverviewFilterAppend(_)
@@ -86,6 +92,8 @@ fn action_skips_tab_badge_refresh(action: &Action) -> bool {
             | Action::OverviewFilterPopWord
             | Action::OverviewFilterClear
             | Action::OverviewSetFilter(_)
+            | Action::OverviewToggleStashFilter
+            | Action::OverviewSetStashFilter(_)
             | Action::LayoutGesture {
                 phase: GesturePhase::Update,
                 ..
@@ -101,6 +109,7 @@ fn action_should_broadcast(action: &Action) -> bool {
             | Action::SetWindowSizeHints { .. }
             | Action::OverviewHoverItem(_)
             | Action::OverviewHoverWindow(_)
+            | Action::OverviewRevealSelected(_)
             | Action::OverviewPanCamera(_)
             | Action::OverviewScrollY(_)
             | Action::LayoutGesture {
@@ -160,6 +169,55 @@ impl KylverState {
         self.execute_effects(cancel_effects);
     }
 
+    fn clear_pending_initial_routing(&mut self, id: WindowId) {
+        self.pending_toplevel_placement.remove(&id);
+        self.unrouted_new_windows.remove(&id);
+    }
+
+    fn clear_pending_pulled_overview_window(&mut self) {
+        if !self.core.is_overview_active() {
+            return;
+        }
+        let pulled = self
+            .core
+            .overview()
+            .selected_item
+            .as_ref()
+            .and_then(OverviewItemId::window_id)
+            .filter(|&id| !self.core.is_window_stashed(id) && self.core.window(id).is_some());
+        if let Some(id) = pulled {
+            self.clear_pending_initial_routing(id);
+        }
+    }
+
+    fn can_clear_pending_for_output_move(&self, window: WindowId, output: OutputId) -> bool {
+        self.core.output(output).is_some_and(|o| o.is_independent())
+            && self.core.window(window).is_some_and(|w| !w.stashed)
+    }
+
+    fn clear_pending_if_unstashed(&mut self, id: WindowId) {
+        if self.core.window(id).is_some_and(|w| !w.stashed) {
+            self.clear_pending_initial_routing(id);
+        }
+    }
+
+    fn clear_pending_ended_move_grab(&mut self) {
+        let Some(ActiveGrab::Move {
+            window,
+            origin_output,
+            hovered_output: Some(target_out),
+            ..
+        }) = self.core.active_grab()
+        else {
+            return;
+        };
+        let (window, origin_output, target_out) = (*window, *origin_output, *target_out);
+        if target_out != origin_output && self.can_clear_pending_for_output_move(window, target_out)
+        {
+            self.clear_pending_initial_routing(window);
+        }
+    }
+
     fn update_pending_placement(&mut self, action: &Action) {
         if self.core.is_locked() {
             return;
@@ -173,17 +231,23 @@ impl KylverState {
             }
             Action::MoveFocusedToWorkspace(_) => {
                 if let Some(focused) = self.core.focused_window() {
-                    self.pending_toplevel_placement.remove(&focused);
+                    self.clear_pending_if_unstashed(focused);
                 }
             }
             Action::MoveWindowsToWorkspace { windows, .. } => {
                 for id in windows {
-                    self.pending_toplevel_placement.remove(id);
+                    self.clear_pending_if_unstashed(*id);
                 }
             }
-            Action::MoveWindowToOutput { window, .. } => {
-                self.pending_toplevel_placement.remove(window);
+            Action::MoveWindowToOutput { window, output } => {
+                if self.can_clear_pending_for_output_move(*window, *output) {
+                    self.clear_pending_initial_routing(*window);
+                }
             }
+            Action::EndGrab => self.clear_pending_ended_move_grab(),
+            Action::CloseOverview {
+                mode: CloseOverviewMode::PullToCurrent,
+            } => self.clear_pending_pulled_overview_window(),
             _ => {}
         }
     }
@@ -270,16 +334,88 @@ impl KylverState {
         }
     }
 
+    pub(crate) fn should_restore_stashed_modal(
+        &self,
+        parent_id: WindowId,
+        modal_id: WindowId,
+    ) -> bool {
+        self.core.is_window_stashed(modal_id)
+            && !self.core.is_overview_active()
+            && self.core.is_window_visible(parent_id)
+    }
+
+    pub(super) fn unstash_action_for_modal(&mut self, modal_id: WindowId) -> Action {
+        self.bump_structure();
+        let key = self
+            .core
+            .window(modal_id)
+            .map_or_else(|| self.core.focused_workspace_key(), |w| w.workspace_key());
+        if self.core.focused_output() != key.output {
+            let fx = kylver_core::reduce_with_layout(
+                &mut self.core,
+                Action::FocusOutput { id: key.output },
+                Some(&mut self.layout_registry),
+            );
+            let filtered = fx
+                .into_iter()
+                .filter_map(suppress_intermediate_focus_effect)
+                .collect();
+            self.execute_effects(filtered);
+        }
+        Action::UnstashWindow {
+            id: modal_id,
+            target_workspace: key.index,
+        }
+    }
+
+    pub(super) fn modal_redirect_action(
+        &mut self,
+        parent_id: WindowId,
+        modal_id: WindowId,
+    ) -> Action {
+        if self.should_restore_stashed_modal(parent_id, modal_id) {
+            self.unstash_action_for_modal(modal_id)
+        } else {
+            Action::FocusWindow { id: modal_id }
+        }
+    }
+
+    pub(crate) fn apply_ssd_chrome_action(
+        &mut self,
+        window_id: WindowId,
+        close_window: bool,
+        action: Option<Action>,
+    ) {
+        if close_window {
+            let _ = self.close_window(window_id);
+            return;
+        }
+        let Some(act) = action else {
+            return;
+        };
+        let resolved = match act {
+            Action::UnstashWindow { id, .. }
+                if self.core.is_window_stashed(id) && self.modal_windows.contains(&id) =>
+            {
+                self.unstash_action_for_modal(id)
+            }
+            other => other,
+        };
+        self.dispatch(resolved);
+    }
+
     fn redirect_focus_action_to_modal(&mut self, action: &mut Action) {
         if self.core.is_locked() {
             return;
         }
-        if let Action::FocusWindow { id } = *action
-            && let Some(modal_id) = self.topmost_modal_descendant(id)
-        {
-            *action = Action::FocusWindow { id: modal_id };
-            self.record_visual_bell_pulse(Instant::now());
-        }
+        let Action::FocusWindow { id } = *action else {
+            return;
+        };
+        let Some(modal_id) = self.topmost_modal_descendant(id) else {
+            return;
+        };
+        *action = self.modal_redirect_action(id, modal_id);
+        self.record_visual_bell_pulse(Instant::now());
     }
 
     fn ending_resize_grab_for_action(
@@ -340,6 +476,10 @@ impl KylverState {
             prev_focus: snap.prev_focus,
             focus_cycle_action: snap.focus_cycle_action,
             was_overview: snap.was_overview,
+            is_explicit_overview_hover: matches!(
+                action,
+                Action::OverviewHoverItem(_) | Action::OverviewHoverWindow(_)
+            ),
             skip_tab_badge_refresh: action_skips_tab_badge_refresh(action),
             should_broadcast: action_should_broadcast(action),
             post_sync_size_hints: action_needs_post_size_hints_sync(action),
@@ -377,6 +517,12 @@ impl KylverState {
                 }
                 _ => None,
             },
+            prune_stashed_unrouted: matches!(
+                action,
+                Action::StashFocused
+                    | Action::StashWindow(_)
+                    | Action::ToggleStashSelectedInOverview
+            ),
             ending_resize_grab: self.ending_resize_grab_for_action(action),
             clear_anchor: self.classify_clear_resize_anchor(action),
             removed_window_id: match *action {
@@ -455,6 +601,7 @@ impl KylverState {
                 cycle_action.clone(),
                 Some(&mut self.layout_registry),
             );
+            let step_effects = self.filter_effects_before_modal_redirect(step_effects);
             self.execute_effects(step_effects);
             let cur = self.core.focused_window()?;
             let next_modal = self.topmost_modal_descendant(cur)?;
@@ -465,7 +612,20 @@ impl KylverState {
         Some(modal_id)
     }
 
+    fn needs_modal_focus_redirect(&self) -> bool {
+        !self.core.is_locked()
+            && !self.core.is_overview_active()
+            && self
+                .core
+                .focused_window()
+                .and_then(|focused| self.topmost_modal_descendant(focused))
+                .is_some()
+    }
+
     fn enforce_modal_focus_redirect(&mut self, ctx: &DispatchContext) {
+        if self.suppress_focus_effects {
+            return;
+        }
         if self.core.is_locked() || self.core.is_overview_active() {
             return;
         }
@@ -480,12 +640,33 @@ impl KylverState {
             _ => Some(modal_id),
         };
         if let Some(target_modal) = resolved {
+            let parent_id = self.core.focused_window().unwrap_or(focused);
+            let redirect_action = self.modal_redirect_action(parent_id, target_modal);
             let modal_effects = kylver_core::reduce_with_layout(
                 &mut self.core,
-                Action::FocusWindow { id: target_modal },
+                redirect_action,
                 Some(&mut self.layout_registry),
             );
             self.execute_effects(modal_effects);
+        }
+    }
+
+    fn handle_post_dispatch_window_removed(&mut self, removed_id: WindowId) {
+        self.unrouted_new_windows.remove(&removed_id);
+        self.pending_compositor_resize_serial.remove(&removed_id);
+        self.pending_resize_anchors.remove(&removed_id);
+        self.image_capture.handle_window_removed(removed_id);
+        if let Some(ev) = self.capture.stop_recording_for_removed_window(removed_id) {
+            self.shell.send_capture_event(&ev);
+            self.needs_redraw = true;
+        }
+        self.hdr_store.remove_window_state(removed_id);
+        if let Some((Some(target_win), out_id)) = self.active_hdr_popover_target
+            && target_win == removed_id
+        {
+            self.clear_hdr_ab_compare_and_notify();
+            self.active_hdr_popover_target = Some((None, out_id));
+            self.hdr_state_dirty_for_popover = true;
         }
     }
 
@@ -493,32 +674,27 @@ impl KylverState {
         if let Some(added_id) = ctx.added_window_id {
             self.unrouted_new_windows.insert(added_id);
         }
+        if ctx.prune_stashed_unrouted {
+            self.unrouted_new_windows
+                .retain(|&id| !self.core.is_window_stashed(id));
+        }
         if let Some((meta_id, ref app_id)) = ctx.metadata_app_id
             && self.unrouted_new_windows.remove(&meta_id)
         {
             self.try_apply_ghost_launch_affinity(meta_id, app_id, Instant::now());
         }
         if let Some(removed_id) = ctx.removed_window_id {
-            self.unrouted_new_windows.remove(&removed_id);
-            self.pending_compositor_resize_serial.remove(&removed_id);
-            self.pending_resize_anchors.remove(&removed_id);
-            self.image_capture.handle_window_removed(removed_id);
-            if let Some(ev) = self.capture.stop_recording_for_removed_window(removed_id) {
-                self.shell.send_capture_event(&ev);
-                self.needs_redraw = true;
-            }
-            self.hdr_store.remove_window_state(removed_id);
-            if let Some((Some(target_win), out_id)) = self.active_hdr_popover_target
-                && target_win == removed_id
-            {
-                self.clear_hdr_ab_compare_and_notify();
-                self.active_hdr_popover_target = Some((None, out_id));
-                self.hdr_state_dirty_for_popover = true;
-            }
+            self.handle_post_dispatch_window_removed(removed_id);
         }
         if !self.core.is_locked() && self.image_capture.has_damage_tracking_sessions() {
             self.image_capture.mark_all_content_dirty();
             self.sync_image_copy_constraints();
+        }
+    }
+
+    fn refresh_overview_hover_after_dispatch(&mut self, ctx: &DispatchContext) {
+        if !ctx.is_explicit_overview_hover {
+            self.refresh_overview_hover_from_pointer();
         }
     }
 
@@ -536,6 +712,8 @@ impl KylverState {
             self.deactivate_pointer_constraint();
         } else {
             self.overview_pan_drag = false;
+            self.overview_stash_hovered = false;
+            self.overview_launch_button_hovered = None;
             if !ctx.skip_tab_badge_refresh {
                 self.refresh_tab_badge_cache();
             }
@@ -544,6 +722,8 @@ impl KylverState {
         let _ = self
             .reconciler
             .reconcile_with_animations(&self.core, 0.0, animations_enabled);
+        self.snap_pending_toplevel_rects();
+        self.refresh_overview_hover_after_dispatch(ctx);
         self.sync_x11_geometries();
         self.sync_pointer_focus_if_changed(self.elapsed_ms());
         if ctx.should_broadcast {
@@ -552,13 +732,28 @@ impl KylverState {
         }
         self.sync_lock_state_broadcast();
         self.recompute_idle_inhibition(Instant::now());
+        self.sync_overview_a11y();
         self.decorations_dirty = true;
         self.needs_redraw = true;
+    }
+
+    fn guard_overview_stash_action(&self, action: &mut Action) {
+        if !matches!(action, Action::ToggleStashSelectedInOverview) {
+            return;
+        }
+        let selected_window = matches!(
+            self.core.overview().selected_item,
+            Some(OverviewItemId::Window(_))
+        );
+        if selected_window && !self.is_overview_selected_target_ready() {
+            *action = Action::OverviewRevealSelected(OverviewTargetAction::Stash);
+        }
     }
 
     /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
     /// layout plugin and executes emitted `Effect`s.
     pub fn dispatch(&mut self, mut action: Action) {
+        self.guard_overview_stash_action(&mut action);
         self.track_structural_action(&action);
         self.normalize_terminal_spawn(&mut action);
         let ctx = self.prepare_dispatch_context(&mut action);
@@ -575,6 +770,7 @@ impl KylverState {
         {
             self.persist_workspace_layouts(prev_layouts, ctx.persist_target_output);
         }
+        let effects = self.filter_effects_before_modal_redirect(effects);
         self.execute_effects(effects);
         self.apply_clear_resize_anchor(ctx.clear_anchor);
         if let Some((win_id, anchor)) = ctx.ending_resize_grab {
@@ -598,6 +794,34 @@ impl KylverState {
         self.finalize_dispatch_overview_and_sync(&ctx);
     }
 
+    fn filter_effects_before_modal_redirect(&self, effects: Vec<Effect>) -> Vec<Effect> {
+        if !self.needs_modal_focus_redirect() {
+            return effects;
+        }
+        effects
+            .into_iter()
+            .filter_map(suppress_intermediate_focus_effect)
+            .collect()
+    }
+
+    fn record_window_tab_badges(&mut self, key: WorkspaceKey, id: WindowId) {
+        let Some(win) = self.core.window(id) else {
+            return;
+        };
+        if win.output != key.output || win.workspace != key.index {
+            return;
+        }
+        if let Some(ref strip) = win.desired_pose.tab_strip
+            && strip.tabs.len() > 1
+        {
+            let total = strip.tabs.len();
+            for (idx, entry) in strip.tabs.iter().enumerate() {
+                self.tab_badge_cache
+                    .insert((key, entry.id), (idx + 1, total));
+            }
+        }
+    }
+
     fn refresh_tab_badge_cache(&mut self) {
         #[cfg(test)]
         {
@@ -611,22 +835,9 @@ impl KylverState {
                     .window(id)
                     .is_some_and(|w| WorkspaceKey::new(w.output, w.workspace) == cached_key)
         });
-        for &id in self.core.window_order() {
-            let Some(win) = self.core.window(id) else {
-                continue;
-            };
-            if win.output != key.output || win.workspace != key.index {
-                continue;
-            }
-            if let Some(ref strip) = win.desired_pose.tab_strip
-                && strip.tabs.len() > 1
-            {
-                let total = strip.tabs.len();
-                for (idx, entry) in strip.tabs.iter().enumerate() {
-                    self.tab_badge_cache
-                        .insert((key, entry.id), (idx + 1, total));
-                }
-            }
+        let ids: Vec<WindowId> = self.core.window_order().to_vec();
+        for id in ids {
+            self.record_window_tab_badges(key, id);
         }
     }
 
@@ -786,5 +997,29 @@ impl KylverState {
             }
         }
         any_changed
+    }
+}
+
+pub(super) fn suppress_intermediate_focus_effect(effect: Effect) -> Option<Effect> {
+    match effect {
+        Effect::SetKeyboardFocus { .. } => None,
+        Effect::ConfigureWindow {
+            id,
+            size,
+            activated: true,
+            tiled,
+            fullscreen,
+            maximized,
+            suspended,
+        } => Some(Effect::ConfigureWindow {
+            id,
+            size,
+            activated: false,
+            tiled,
+            fullscreen,
+            maximized,
+            suspended,
+        }),
+        other => Some(other),
     }
 }

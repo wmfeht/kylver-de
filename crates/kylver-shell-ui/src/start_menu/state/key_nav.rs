@@ -7,12 +7,13 @@ use kylver_services::launcher::MenuKind;
 use rune::{Key, KeyEvent, Tx};
 
 use super::selection::Pane;
-use super::{HomeFocus, PAGE_STEP, QUERY_FIELD_KEY, StartMenuState, TreeRowKind};
+use super::{HomeFocus, QUERY_FIELD_KEY, StartMenuState, TreeRowKind};
 
 #[derive(PartialEq, Eq)]
 enum Chord {
     PlainOrShift,
     Ctrl,
+    Alt,
     Other,
 }
 
@@ -22,6 +23,7 @@ fn chord(ev: &KeyEvent) -> Chord {
         (false, false, false, false) => Chord::PlainOrShift,
         // On Wayland Rune mirrors Ctrl into cmd.
         (true, false, _, false) => Chord::Ctrl,
+        (false, true, false, false) => Chord::Alt,
         _ => Chord::Other,
     }
 }
@@ -39,11 +41,20 @@ impl StartMenuState {
         }
         match chord(ev) {
             Chord::PlainOrShift => self.handle_navigation_key(ev, tx),
-            Chord::Ctrl => {
-                self.handle_pin_shortcut(&ev.key, tx) || self.handle_ctrl_key(&ev.key, tx)
-            }
+            Chord::Ctrl => self.handle_pin_shortcut(&ev.key, tx) || self.handle_ctrl_key(ev, tx),
+            Chord::Alt => self.handle_alt_key(&ev.key, tx),
             Chord::Other => false,
         }
+    }
+
+    fn handle_alt_key(&mut self, key: &Key, tx: &mut Tx) -> bool {
+        if *key == Key::Home && self.is_nested_view() {
+            if !tx.key_repeat() {
+                self.return_home(Some(tx));
+            }
+            return true;
+        }
+        false
     }
 
     fn escape(&mut self, tx: &mut Tx) {
@@ -51,7 +62,7 @@ impl StartMenuState {
             return;
         }
         if self.context_menu.is_some() {
-            self.close_context_menu();
+            self.close_context_menu_with_tx(Some(tx));
             tx.focus(QUERY_FIELD_KEY, true);
         } else if !self.query.text.is_empty() {
             self.clear_query(Some(tx));
@@ -65,13 +76,15 @@ impl StartMenuState {
             Key::Tab => self.handle_tab(ev.mods.shift, tx),
             Key::Down => self.step_selection(1, Some(tx)),
             Key::Up => self.step_selection(-1, Some(tx)),
-            Key::PageDown => self.step_selection(PAGE_STEP, Some(tx)),
-            Key::PageUp => self.step_selection(-PAGE_STEP, Some(tx)),
+            Key::PageDown => self.page_selection(true, Some(tx)),
+            Key::PageUp => self.page_selection(false, Some(tx)),
             Key::Enter => {
                 if !tx.key_repeat() {
-                    self.activate_selected_with_shift(ev.mods.shift, Some(tx));
+                    self.confirm_enter(ev.mods.shift, tx);
                 }
             }
+            Key::ContextMenu => return self.handle_context_menu_key(tx),
+            Key::Function(10) if ev.mods.shift => return self.handle_context_menu_key(tx),
             _ if self.query.text.is_empty() => return self.handle_empty_query_key(&ev.key, tx),
             _ => return false,
         }
@@ -81,6 +94,23 @@ impl StartMenuState {
     fn focus_home_by_key(&mut self, focus: HomeFocus, tx: &mut Tx) {
         self.switch_home_focus(focus, Some(tx));
         self.keyboard_selection = true;
+    }
+
+    fn handle_context_menu_key(&mut self, tx: &mut Tx) -> bool {
+        if tx.key_repeat() {
+            return true;
+        }
+        self.toggle_context_menu_for_selection(tx)
+    }
+
+    fn confirm_enter(&mut self, shift: bool, tx: &mut Tx) {
+        if self.is_empty_disabled_provider_search() {
+            self.open_launcher_settings(Some(tx));
+        } else if self.is_empty_scoped_search() {
+            self.search_everywhere(Some(tx));
+        } else {
+            self.activate_selected_with_shift(shift, Some(tx));
+        }
     }
 
     fn handle_tab(&mut self, shift: bool, tx: &mut Tx) {
@@ -125,7 +155,7 @@ impl StartMenuState {
                 self.append_query_text(ch);
                 true
             }
-            (Chord::PlainOrShift, Key::Backspace) => self.pop_query_char(),
+            (Chord::PlainOrShift, Key::Backspace) => self.pop_query_char_with_tx(Some(tx)),
             _ => false,
         }
     }
@@ -158,7 +188,7 @@ impl StartMenuState {
             .is_some_and(|row| match row.row_kind {
                 TreeRowKind::RecentFolder => !self.recent_expanded,
                 TreeRowKind::Menu => row.is_folder,
-                TreeRowKind::RecentFile(_) => false,
+                TreeRowKind::RecentFile(_) | TreeRowKind::RecentNotice(_) => false,
             });
         if can_enter {
             self.activate_tree_row(selected, Some(tx));

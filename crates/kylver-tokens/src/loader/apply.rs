@@ -179,6 +179,7 @@ impl MotionOverride {
 
 impl TransparencyOverride {
     fn apply(&self, target: &mut TransparencyTokens) {
+        replace_if_set(&mut target.enabled, self.enabled.map(Some));
         replace_if_set(&mut target.surface_opacity, self.surface_opacity);
         replace_if_set(&mut target.raised_opacity, self.raised_opacity);
         replace_if_set(&mut target.frosted_glass, self.frosted_glass);

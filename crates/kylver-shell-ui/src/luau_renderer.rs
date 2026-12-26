@@ -105,6 +105,7 @@ pub struct RenderViewCtx<'a> {
     /// Optional bounded LRU cache of raw panel-local tooltip anchor rectangles persisting across
     /// frame rebuilds.
     pub tooltip_anchors: Option<Arc<TooltipAnchorCache>>,
+    pub scroll_gutter_px: f32,
     /// Suppresses springs/loops when `true`.
     pub reduce_motion: bool,
     /// Stable prefix prepended to generated element keys.
@@ -171,6 +172,7 @@ impl<'a> RenderViewCtx<'a> {
             wheel_state: None,
             image_pool: None,
             tooltip_anchors: None,
+            scroll_gutter_px: 0.0,
             reduce_motion: !look.animations,
         }
     }
@@ -241,6 +243,12 @@ impl<'a> RenderViewCtx<'a> {
     #[must_use]
     pub fn with_tooltip_anchors(mut self, anchors: Arc<TooltipAnchorCache>) -> Self {
         self.tooltip_anchors = Some(anchors);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_scroll_gutter(mut self, gutter_px: f32) -> Self {
+        self.scroll_gutter_px = gutter_px;
         self
     }
 }

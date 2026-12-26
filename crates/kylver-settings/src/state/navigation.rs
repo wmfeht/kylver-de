@@ -2,6 +2,8 @@
 
 use kylver_kit::IconName;
 
+use rune::Tx;
+
 use super::SettingsState;
 use crate::host::ConfigFileKind;
 use crate::pages;
@@ -16,7 +18,7 @@ pub enum NavSection {
     Workspace,
     /// Displays, input hardware, audio, network, and Bluetooth.
     Devices,
-    /// Power/lock, startup apps, system integrations, and about/diagnostics.
+    /// Power/lock, startup apps, and system diagnostics/maintenance.
     System,
 }
 
@@ -26,7 +28,7 @@ impl NavSection {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Personalization => "PERSONALIZATION",
-            Self::Workspace => "WORKSPACE",
+            Self::Workspace => "DESKTOP",
             Self::Devices => "DEVICES & CONNECTIVITY",
             Self::System => "SYSTEM",
         }
@@ -37,7 +39,7 @@ impl NavSection {
     pub const fn key(self) -> &'static str {
         match self {
             Self::Personalization => "personalization",
-            Self::Workspace => "workspace",
+            Self::Workspace => "desktop",
             Self::Devices => "devices",
             Self::System => "system",
         }
@@ -60,6 +62,7 @@ pub enum SettingsPage {
     Launcher,
     /// Live D-Bus notification daemon status, DND, test toast, anchor, decks, timeouts, muted apps.
     Notifications,
+    Windows,
     /// Declarative keybind chord rebinding (`keybinds.toml`) + `keybinds.luau` editor handoff.
     Keybinds,
     /// Programmatic Luau scripts (layouts, decorations) + installed shell extensions & settings.
@@ -78,10 +81,8 @@ pub enum SettingsPage {
     PowerLock,
     /// XDG autostart `.desktop` applications launched at session login.
     Startup,
-    /// Preferred editor, compositor IPC socket, XDG Desktop Portal & session integrations.
+    /// Health summary, preferred editor, reload, configuration paths, environment details, and reset.
     System,
-    /// Identity card, extension health summary, configuration paths, reload & reset maintenance.
-    About,
 }
 
 impl SettingsPage {
@@ -92,6 +93,7 @@ impl SettingsPage {
         Self::Bar,
         Self::Launcher,
         Self::Notifications,
+        Self::Windows,
         Self::Keybinds,
         Self::Extensions,
         Self::Displays,
@@ -102,40 +104,40 @@ impl SettingsPage {
         Self::PowerLock,
         Self::Startup,
         Self::System,
-        Self::About,
     ];
 
     /// Parses a case-insensitive page slug or alias (used by CLI, single-instance socket, and
     /// `kylverctl settings [page]`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "appearance" | "theme" | "style" | "themes" => Some(Self::Appearance),
-            "app-sync" | "appsync" | "sync" | "theme-sync" | "tone" => Some(Self::AppSync),
-            "bar" | "panel" | "zones" => Some(Self::Bar),
-            "launcher" | "startmenu" | "menu" | "pins" => Some(Self::Launcher),
-            "notifications" | "notification" | "notif" | "toasts" | "dnd" => {
-                Some(Self::Notifications)
-            }
-            "keybinds" | "keybind" | "keys" | "shortcuts" | "hotkeys" => Some(Self::Keybinds),
-            "extensions" | "extension" | "widgets" | "plugins" | "scripts" | "luau" => {
-                Some(Self::Extensions)
-            }
-            "displays" | "display" | "monitors" | "monitor" | "night-light" | "nightlight"
-            | "color" => Some(Self::Displays),
-            "input" | "keyboard" | "mouse" | "touchpad" | "cursor" => Some(Self::Input),
-            "audio" | "sound" | "volume" | "mic" | "pipewire" => Some(Self::Audio),
-            "network" | "wifi" | "wi-fi" | "ethernet" | "vpn" => Some(Self::Network),
-            "bluetooth" | "bt" => Some(Self::Bluetooth),
-            "power-lock" | "powerlock" | "power" | "battery" | "idle" | "lock" | "lockscreen" => {
-                Some(Self::PowerLock)
-            }
-            "startup" | "autostart" | "startup-apps" => Some(Self::Startup),
-            "system" | "integrations" | "editor" | "ipc" => Some(Self::System),
-            "about" | "diagnostics" | "info" => Some(Self::About),
+        let slug = kylver_services::launcher::resolve_settings_page_slug(raw)?;
+        match slug {
+            "appearance" => Some(Self::Appearance),
+            "app-sync" => Some(Self::AppSync),
+            "bar" => Some(Self::Bar),
+            "launcher" => Some(Self::Launcher),
+            "notifications" => Some(Self::Notifications),
+            "windows" => Some(Self::Windows),
+            "keybinds" => Some(Self::Keybinds),
+            "extensions" => Some(Self::Extensions),
+            "displays" => Some(Self::Displays),
+            "input" => Some(Self::Input),
+            "audio" => Some(Self::Audio),
+            "network" => Some(Self::Network),
+            "bluetooth" => Some(Self::Bluetooth),
+            "power-lock" => Some(Self::PowerLock),
+            "startup" => Some(Self::Startup),
+            "system" => Some(Self::System),
             _ => None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingRowLink {
+    pub page: SettingsPage,
+    pub scroll_key: &'static str,
+    pub focus_key: &'static str,
 }
 
 /// Parsed cold- or hot-launch deep-link target supporting `page#section[:connector]`.
@@ -216,6 +218,10 @@ pub fn parse_page_target(raw: &str) -> Option<PageTarget> {
 pub(crate) fn scroll_key_for_section(section: &str) -> Option<String> {
     match section.trim().to_ascii_lowercase().as_str() {
         "hdr" => Some("displays-hdr-section".to_owned()),
+        "lock-keys" | "lockscreen-keys" => Some("power-lock-keys-section".to_owned()),
+        "workspaces" | "workspace" => Some("windows-workspaces-section".to_owned()),
+        "spacing" | "gaps" => Some("windows-spacing-section".to_owned()),
+        "layout" | "tiling" => Some("windows-layout-section".to_owned()),
         _ => None,
     }
 }
@@ -228,11 +234,11 @@ impl SettingsPage {
             Self::Appearance | Self::AppSync | Self::Bar | Self::Launcher | Self::Notifications => {
                 NavSection::Personalization
             }
-            Self::Keybinds | Self::Extensions => NavSection::Workspace,
+            Self::Windows | Self::Keybinds | Self::Extensions => NavSection::Workspace,
             Self::Displays | Self::Input | Self::Audio | Self::Network | Self::Bluetooth => {
                 NavSection::Devices
             }
-            Self::PowerLock | Self::Startup | Self::System | Self::About => NavSection::System,
+            Self::PowerLock | Self::Startup | Self::System => NavSection::System,
         }
     }
 
@@ -249,13 +255,13 @@ impl SettingsPage {
             | Self::Bar
             | Self::Launcher
             | Self::Notifications
+            | Self::Windows
             | Self::Extensions
-            | Self::Audio
-            | Self::PowerLock => &[ConfigFileKind::Shell],
+            | Self::Audio => &[ConfigFileKind::Shell],
+            Self::PowerLock | Self::System => &[ConfigFileKind::Shell, ConfigFileKind::Keybinds],
             Self::Keybinds => &[ConfigFileKind::Keybinds],
             Self::Input => &[ConfigFileKind::Input],
             Self::AppSync => &[ConfigFileKind::Sync],
-            Self::System | Self::About => &[ConfigFileKind::Shell, ConfigFileKind::Keybinds],
             Self::Displays | Self::Network | Self::Bluetooth | Self::Startup => &[],
         }
     }
@@ -273,6 +279,7 @@ impl SettingsPage {
             Self::Bar => ("Bar", "bar"),
             Self::Launcher => ("Launcher", "launcher"),
             Self::Notifications => ("Notifications", "notifications"),
+            Self::Windows => ("Windows & Workspaces", "windows"),
             Self::Keybinds => ("Keybinds", "keybinds"),
             Self::Extensions => ("Extensions & Scripts", "extensions"),
             Self::Displays => ("Displays & Color", "displays"),
@@ -282,8 +289,7 @@ impl SettingsPage {
             Self::Bluetooth => ("Bluetooth", "bluetooth"),
             Self::PowerLock => ("Power & Lock", "power-lock"),
             Self::Startup => ("Startup Apps", "startup"),
-            Self::System => ("System & Integrations", "system"),
-            Self::About => ("About & Diagnostics", "about"),
+            Self::System => ("System & Diagnostics", "system"),
         }
     }
 }
@@ -345,7 +351,13 @@ const PERSONALIZATION_ENTRIES: [NavEntry; 5] = [
     },
 ];
 
-const WORKSPACE_ENTRIES: [NavEntry; 2] = [
+const WORKSPACE_ENTRIES: [NavEntry; 3] = [
+    NavEntry {
+        page: SettingsPage::Windows,
+        label: "Windows & Workspaces",
+        subtitle: "Layout, gaps, workspace behavior",
+        icon: IconName::LayoutMaster,
+    },
     NavEntry {
         page: SettingsPage::Keybinds,
         label: "Keybinds",
@@ -393,7 +405,7 @@ const DEVICES_ENTRIES: [NavEntry; 5] = [
     },
 ];
 
-const SYSTEM_ENTRIES: [NavEntry; 4] = [
+const SYSTEM_ENTRIES: [NavEntry; 3] = [
     NavEntry {
         page: SettingsPage::PowerLock,
         label: "Power & Lock",
@@ -408,15 +420,9 @@ const SYSTEM_ENTRIES: [NavEntry; 4] = [
     },
     NavEntry {
         page: SettingsPage::System,
-        label: "System",
-        subtitle: "Editor, IPC socket, portal",
+        label: "System & Diagnostics",
+        subtitle: "Health, editor, reload, paths",
         icon: IconName::Sliders,
-    },
-    NavEntry {
-        page: SettingsPage::About,
-        label: "About",
-        subtitle: "Versions, paths, diagnostics",
-        icon: IconName::Info,
     },
 ];
 
@@ -453,6 +459,7 @@ pub const NAV_ENTRIES: [NavEntry; 16] = [
     PERSONALIZATION_ENTRIES[4],
     WORKSPACE_ENTRIES[0],
     WORKSPACE_ENTRIES[1],
+    WORKSPACE_ENTRIES[2],
     DEVICES_ENTRIES[0],
     DEVICES_ENTRIES[1],
     DEVICES_ENTRIES[2],
@@ -461,7 +468,6 @@ pub const NAV_ENTRIES: [NavEntry; 16] = [
     SYSTEM_ENTRIES[0],
     SYSTEM_ENTRIES[1],
     SYSTEM_ENTRIES[2],
-    SYSTEM_ENTRIES[3],
 ];
 
 impl SettingsState {
@@ -478,6 +484,7 @@ impl SettingsState {
             SettingsPage::Bar => pages::bar::matches_query(self, &query),
             SettingsPage::Launcher => pages::launcher::matches_query(self, &query),
             SettingsPage::Notifications => pages::notifications::matches_query(self, &query),
+            SettingsPage::Windows => pages::windows::matches_query(self, &query),
             SettingsPage::Keybinds => pages::keybinds::matches_query(self, &query),
             SettingsPage::Extensions => pages::extensions::matches_query(self, &query),
             SettingsPage::Displays => pages::displays::matches_query(self, &query),
@@ -488,7 +495,6 @@ impl SettingsState {
             SettingsPage::PowerLock => pages::power_lock::matches_query(self, &query),
             SettingsPage::Startup => pages::startup::matches_query(self, &query),
             SettingsPage::System => pages::system::matches_query(self, &query),
-            SettingsPage::About => pages::about::matches_query(self, &query),
         }
     }
 
@@ -499,5 +505,222 @@ impl SettingsState {
             .into_iter()
             .filter(|&p| self.page_matches_search(p))
             .collect()
+    }
+
+    pub(super) fn save_current_page_scroll(&mut self) {
+        if self.pending_scroll_target.is_some() {
+            return;
+        }
+        if self.nav.page_scroll.pending_offset.is_some() {
+            return;
+        }
+        if self.nav.page_scroll.is_awaiting_sync() {
+            return;
+        }
+        self.nav
+            .page_scroll
+            .save(self.page, self.page_bar.pos().offset[1]);
+    }
+
+    pub(crate) fn flush_pending_page_scroll(&mut self, tx: &mut Tx) -> bool {
+        if let Some(target_key) = self.pending_scroll_target.take() {
+            self.nav.page_scroll.pending_offset = None;
+            self.nav.page_scroll.mark_awaiting_sync();
+            tx.scroll_into_view_in("settings-page-scroll", &target_key);
+            return true;
+        }
+        if let Some(offset) = self.nav.page_scroll.pending_offset.take() {
+            self.nav.page_scroll.mark_awaiting_sync();
+            tx.scroll_to_y("settings-page-scroll", offset);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn flush_pending_rail_scroll(&mut self, tx: &mut Tx) -> bool {
+        if !self.nav.rail.pending_scroll {
+            return false;
+        }
+        self.nav.rail.pending_scroll = false;
+        tx.scroll_into_view_in(
+            "settings-rail-scroll",
+            format!("settings-nav-{}", self.page.key()),
+        );
+        true
+    }
+
+    #[must_use]
+    pub fn search_return(&self) -> Option<&crate::search_results::SearchReturnState> {
+        self.nav.search_return.as_ref()
+    }
+
+    pub fn clear_search_return(&mut self) {
+        self.nav.search_return = None;
+    }
+
+    pub fn is_disclosure_open(&self, id: &str, query_matches_child: bool) -> bool {
+        if self.nav.expanded_disclosures.contains(id) {
+            return true;
+        }
+        let searching = !self.search_query.text.trim().is_empty();
+        searching
+            && query_matches_child
+            && self.nav.collapsed_search_disclosures.get(id)
+                != Some(&self.search_query.content_revision())
+    }
+
+    pub fn toggle_disclosure(&mut self, id: &str, currently_open: bool) {
+        if currently_open {
+            self.nav.expanded_disclosures.remove(id);
+            if !self.search_query.text.trim().is_empty() {
+                self.nav
+                    .collapsed_search_disclosures
+                    .insert(id.to_owned(), self.search_query.content_revision());
+            }
+        } else {
+            self.nav.expanded_disclosures.insert(id.to_owned());
+            self.nav.collapsed_search_disclosures.remove(id);
+        }
+    }
+
+    fn expand_disclosure_for_focus(&mut self, focus_key: &str) {
+        if let Some(disc_id) = disclosure_for_focus_key(focus_key) {
+            self.nav.expanded_disclosures.insert(disc_id.to_owned());
+            self.nav.collapsed_search_disclosures.remove(disc_id);
+        }
+    }
+
+    pub(crate) fn is_row_revealed(&self, key: &str) -> bool {
+        self.nav.revealed_row_key.as_deref() == Some(key)
+    }
+
+    pub(crate) fn flush_pending_focus(&mut self, tx: &mut Tx) -> bool {
+        let Some(focus_key) = self.nav.pending_focus_target.take() else {
+            return false;
+        };
+        tx.focus_when_shown(focus_key, true);
+        true
+    }
+
+    pub fn open_search_result(
+        &mut self,
+        target: crate::search_results::SearchResultTarget,
+        tx: &mut Tx,
+    ) {
+        let query = self.search_query.text.clone();
+        let origin_page = self.page;
+        let return_focus = Some(format!("settings-search-result-{}", target.id));
+        self.nav.search_return =
+            (!query.trim().is_empty()).then_some(crate::search_results::SearchReturnState {
+                page: origin_page,
+                query,
+                focus_key: return_focus,
+            });
+        self.search_query.clear();
+        self.navigate_to(target.page);
+        self.nav.rail.pending_scroll = true;
+        self.nav.page_scroll.pending_offset = None;
+        self.nav.page_scroll.mark_awaiting_sync();
+        if let Some(conn) = target.connector.as_deref() {
+            self.select_display(conn);
+        }
+        if let Some(ext_id) = target.extension_id.as_deref() {
+            self.select_extension(ext_id);
+        }
+        if let Some(layout_id) = target.layout_id.as_deref() {
+            self.select_layout_plugin(layout_id);
+        }
+        self.expand_disclosure_for_focus(&target.focus_key);
+        self.focus_revealed_row(target.scroll_key, target.focus_key, tx);
+    }
+
+    pub fn open_setting_row(&mut self, link: SettingRowLink, tx: &mut Tx) {
+        self.navigate_to(link.page);
+        self.focus_revealed_row(link.scroll_key.to_owned(), link.focus_key.to_owned(), tx);
+    }
+
+    fn focus_revealed_row(&mut self, scroll_key: String, focus_key: String, tx: &mut Tx) {
+        self.nav.rail.pending_scroll = true;
+        self.nav.page_scroll.pending_offset = None;
+        self.nav.page_scroll.mark_awaiting_sync();
+        self.nav.revealed_row_key = Some(scroll_key.clone());
+        self.pending_scroll_target = Some(scroll_key);
+        self.nav.pending_focus_target = (!focus_key.is_empty()).then_some(focus_key);
+        self.flush_pending_page_scroll(tx);
+        self.flush_pending_rail_scroll(tx);
+        self.flush_pending_focus(tx);
+    }
+
+    pub fn open_workspace_behavior(&mut self, tx: &mut Tx) {
+        let count = kylver_services::clamp_workspace_count(self.shell_config.workspace_count);
+        let focus = crate::search_results::stepper_focus_key(
+            "windows-workspace-count",
+            f64::from(count),
+            f64::from(kylver_services::MAX_WORKSPACE_COUNT),
+        );
+        let target = PageTarget {
+            page: SettingsPage::Windows,
+            section: Some("workspaces".to_owned()),
+            connector: None,
+        };
+        self.apply_page_target(&target);
+        self.nav.page_scroll.pending_offset = None;
+        self.nav.page_scroll.mark_awaiting_sync();
+        self.nav.revealed_row_key = Some("settings-row-windows-workspace-count".to_owned());
+        self.nav.pending_focus_target = Some(focus);
+        self.flush_pending_page_scroll(tx);
+        self.flush_pending_rail_scroll(tx);
+        self.flush_pending_focus(tx);
+    }
+
+    pub fn return_to_search(&mut self, tx: &mut Tx) -> bool {
+        let Some(ret) = self.nav.search_return.take() else {
+            return false;
+        };
+        self.search_query.replace_text(ret.query);
+        self.navigate_to(ret.page);
+        self.nav.rail.pending_scroll = true;
+        let focus = ret
+            .focus_key
+            .unwrap_or_else(|| "settings-search".to_owned());
+        self.nav.pending_focus_target = Some(focus);
+        self.flush_pending_rail_scroll(tx);
+        self.flush_pending_focus(tx);
+        true
+    }
+}
+
+fn disclosure_for_focus_key(focus_key: &str) -> Option<&'static str> {
+    match focus_key {
+        "appearance-backdrop-blur" | "appearance-unfocused-mult" => {
+            Some("appearance-transparency-tuning")
+        }
+        "appearance-glow-blur" | "appearance-glow-spread" => Some("appearance-glow-tuning"),
+        "appearance-shadow-blur" | "appearance-shadow-spread" | "appearance-shadow-offset-y" => {
+            Some("appearance-shadow-tuning")
+        }
+        "appearance-trans-rule-add-toggle" => Some("appearance-per-app-transparency"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsPage;
+
+    #[test]
+    fn shared_settings_destinations_round_trip_through_page_parse() {
+        assert_eq!(
+            SettingsPage::parse("keyboard-shortcuts"),
+            Some(SettingsPage::Keybinds)
+        );
+        for dest in kylver_services::launcher::SETTINGS_DESTINATIONS {
+            assert_eq!(
+                SettingsPage::parse(dest.slug).map(SettingsPage::key),
+                Some(dest.slug),
+                "shared destination `{}` must round-trip",
+                dest.slug
+            );
+        }
     }
 }

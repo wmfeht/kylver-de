@@ -62,7 +62,53 @@ pub(super) fn container<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &Vie
         container = container.child(render_node_inner::<S>(child, ctx, &child_path));
     }
 
-    render.apply::<S>(label_container(container, render, children))
+    let rendered = render.apply::<S>(label_container(container, render, children));
+    wrap_if_vertical_scroll::<S>(rendered, render, node)
+}
+
+fn wrap_if_vertical_scroll<S: LuauHostTarget>(
+    rendered: El,
+    render: NodeRenderCtx<'_>,
+    node: &ViewNode,
+) -> El {
+    if !matches!(
+        node,
+        ViewNode::Scroll {
+            axis: ScrollAxis::Vertical,
+            ..
+        }
+    ) {
+        return rendered;
+    }
+    let scroll_key = render.key();
+    let has_reserved_right = render
+        .props
+        .style
+        .padding
+        .is_some_and(|p| p.right.is_finite() && p.right >= 8.0);
+    let placement = if !has_reserved_right && render.ctx.scroll_gutter_px > 0.0 {
+        crate::luau_scroll::ScrollBarPlacement::gutter(render.ctx.scroll_gutter_px)
+    } else {
+        crate::luau_scroll::ScrollBarPlacement::INSIDE
+    };
+    let mut wrapped = crate::luau_scroll::wrap_vertical_scroll::<S>(
+        rendered,
+        &scroll_key,
+        render.ctx.look,
+        placement,
+    );
+    if render.props.style.width.is_none() {
+        wrapped = wrapped.w_full();
+    }
+    if let Some(flex) = render
+        .props
+        .style
+        .flex
+        .filter(|f| f.is_finite() && *f >= 0.0)
+    {
+        wrapped = wrapped.grow(flex);
+    }
+    wrapped
 }
 
 pub(super) fn stack<S: LuauHostTarget>(render: NodeRenderCtx<'_>, children: &[ViewNode]) -> El {

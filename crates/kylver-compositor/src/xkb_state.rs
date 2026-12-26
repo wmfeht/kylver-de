@@ -2018,4 +2018,61 @@ mod tests {
             session.client.key_events
         );
     }
+
+    #[test]
+    fn grp_win_space_toggle_and_mod_space_launcher_both_fire_on_press_release() {
+        const EV_LEFTMETA: u32 = 125;
+        const EV_SPACE: u32 = 57;
+
+        let (mut session, mut state) = FocusedClient::for_pause();
+        session.client.key_events.clear();
+        state
+            .update_input_override(|cfg| {
+                let kb = cfg.keyboard.get_or_insert_with(Default::default);
+                kb.layout = Some("us,de".to_owned());
+                kb.variant = Some(",".to_owned());
+                kb.options = Some("grp:win_space_toggle".to_owned());
+            })
+            .expect("apply two-layout win_space config");
+        assert_eq!(state.xkb_runtime.active_layout_index(), 0);
+
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 10);
+        state.handle_key_event(Keycode::new(EV_SPACE + 8), KeyState::Pressed, 11);
+        state.handle_key_event(Keycode::new(EV_SPACE + 8), KeyState::Released, 12);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 13);
+        session.pump(&mut state);
+
+        // XKB evaluates grp:win_space_toggle inside keyboard.input() alongside workflow keybind
+        // interception, so Space is consumed from the client AND the XKB group switches.
+        let space_sent_to_client = session
+            .client
+            .key_events
+            .iter()
+            .any(|&(k, _)| k == EV_SPACE);
+        let layout_after = state.xkb_runtime.active_layout_index();
+        let ctx = kylver_luau::WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: None,
+            window_count: 0,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: "kylver.master".to_owned(),
+            overview_active: false,
+        };
+        let launcher_bound = state
+            .workflow_registry
+            .dispatch_key(
+                &kylver_core::KeyChord::parse("Mod+Space").expect("parse"),
+                &ctx,
+            )
+            .is_some_and(|actions| actions.contains(&kylver_core::Action::ToggleLauncher));
+        assert!(
+            launcher_bound && !space_sent_to_client,
+            "Mod+Space workflow binding should intercept Space from client (launcher_bound={launcher_bound}, space_sent_to_client={space_sent_to_client}, layout_after={layout_after})"
+        );
+        assert_eq!(
+            layout_after, 1,
+            "grp:win_space_toggle also switched XKB group on the same Super+Space chord"
+        );
+    }
 }

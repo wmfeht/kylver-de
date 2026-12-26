@@ -7,27 +7,28 @@
 use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_tokens::{
-    MAX_WINDOW_GAP, MotionOverride, SpaceOverride, SurfaceEffectsOverride, ThemeOverride,
-    TransparencyOverride,
-};
+use kylver_tokens::{MotionOverride, SurfaceEffectsOverride, ThemeOverride, TransparencyOverride};
 use rune::{El, Tx, row};
 
 use crate::controls::{
-    OwnedSegmentChoice, PickHandler, action_button, group_card, number_field_el, option_row,
-    section_heading, segmented_toggles_owned, slider_field_el, switch_row,
+    OwnedSegmentChoice, PickHandler, action_button, focus_parent_if_collapsed, group_card,
+    number_field_el, option_row, section_heading, segmented_toggles_owned, slider_field_el,
+    switch_row,
 };
 use crate::font_picker::{self, FontSlot};
 use crate::host::BASE_FONT_SIZE_STOPS;
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+use crate::state::{SettingsPage, SettingsState};
 
 mod effects;
 mod theme;
 mod transparency_rules;
 
+pub(crate) use theme::{active_wallpaper_fit, active_wallpaper_path};
+
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale window spacing gaps inner gap outer gap gapless tiling margin padding shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset backdrop dim darken scrim animations motion workspace slide gap reset theme overrides";
+pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset animations motion workspace slide gap reset theme overrides";
 
 const INTERFACE_FONT_META: SearchMeta = SearchMeta::new(
     "interface-font",
@@ -46,18 +47,6 @@ const BASE_FONT_SIZE_META: SearchMeta = SearchMeta::new(
     "Base text size",
     "Global UI typography base size in pixels (scales all headings, rows, and controls).",
     "text base size scale font typography pixels",
-);
-const INNER_GAP_META: SearchMeta = SearchMeta::new(
-    "window-inner-gap",
-    "Inner gap",
-    "Spacing between adjacent tiled windows in pixels (0\u{2013}64 px; 0 px for gapless tiling).",
-    "window spacing gaps inner gap gapless tiling padding pixels layout",
-);
-const OUTER_GAP_META: SearchMeta = SearchMeta::new(
-    "window-outer-gap",
-    "Outer gap",
-    "Spacing between tiled windows and screen edges in pixels (0\u{2013}64 px; 0 px for edge-to-edge tiling).",
-    "window spacing gaps outer gap gapless tiling margin edges pixels layout",
 );
 const ROUNDNESS_META: SearchMeta = SearchMeta::new(
     "corner-roundness",
@@ -100,8 +89,6 @@ const APPEARANCE_METAS: &[SearchMeta] = &[
     INTERFACE_FONT_META,
     MONO_FONT_META,
     BASE_FONT_SIZE_META,
-    INNER_GAP_META,
-    OUTER_GAP_META,
     ROUNDNESS_META,
     BASE_RADIUS_META,
     PANEL_BORDER_META,
@@ -116,30 +103,50 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
 }
 
 #[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = theme::search_hits(state, query);
+    hits.extend(scrollbars_search_hits(state, query));
+    hits.extend(effects::search_hits(state, query));
+    hits
+}
+
+fn scrollbars_search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    let mut hits = Vec::new();
+    let expand = state.shell_config.scrollbars.expand_on_hover;
+    if SCROLLBARS_WIDTH_META.matches(query) {
+        hits.push(
+            SearchResult::from_spec(HitSpec {
+                id: SCROLLBARS_WIDTH_META.id.to_owned(),
+                page: SettingsPage::Appearance,
+                destination: "Appearance \u{00B7} Scrollbars".into(),
+                title: SCROLLBARS_WIDTH_META.label.to_owned(),
+                current_value: format!("{} px", state.shell_config.scrollbars.hover_width),
+                scroll_key: format!("settings-row-{}", SCROLLBARS_WIDTH_META.id),
+                focus_key: "appearance-scrollbar-width".to_owned(),
+            })
+            .with_parent(ParentDependency {
+                label: SCROLLBARS_EXPAND_META.label,
+                satisfied: expand,
+                state_label: on_off(expand).into(),
+                reason: "Turn on Expand scrollbars on hover to adjust expanded width.".into(),
+                scroll_key: format!("settings-row-{}", SCROLLBARS_EXPAND_META.id),
+                focus_key: format!("settings-switch-{}", SCROLLBARS_EXPAND_META.id),
+            }),
+        );
+    }
+    hits
+}
+
+#[must_use]
 pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     query.is_empty()
         || theme::matches_query(state, query)
         || APPEARANCE_METAS.iter().any(|meta| meta.matches(query))
         || effects::matches_query(query)
         || transparency_rules::matches_query(query)
-}
-
-/// Applies inner spacing between adjacent tiled windows (`0..=64 px`) to `theme.toml`.
-pub fn apply_window_inner_gap(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
-    let clamped = px.clamp(0.0, f64::from(MAX_WINDOW_GAP)).round() as f32;
-    state.patch_space(SpaceOverride {
-        inner_gap: Some(clamped),
-        ..SpaceOverride::default()
-    });
-}
-
-/// Applies outer spacing between tiled windows and screen edges (`0..=64 px`) to `theme.toml`.
-pub fn apply_window_outer_gap(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
-    let clamped = px.clamp(0.0, f64::from(MAX_WINDOW_GAP)).round() as f32;
-    state.patch_space(SpaceOverride {
-        outer_gap: Some(clamped),
-        ..SpaceOverride::default()
-    });
 }
 
 /// Applies corner roundness (`0..=200%`) to `theme.toml`.
@@ -240,12 +247,6 @@ pub fn apply_shadow_offset_y(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     });
 }
 
-/// Applies launcher menu backdrop dimming (`0..=100%`) to `shell.toml`.
-pub fn apply_menu_backdrop_dim(state: &mut SettingsState, percent: f64, _tx: &mut Tx) {
-    let dim = (percent.round().clamp(0.0, 100.0)) as u8;
-    state.update_shell_config(|cfg| cfg.launcher.backdrop_dim = dim);
-}
-
 /// Applies workspace slide gap (`0..=128 px`) to `theme.toml`.
 pub fn apply_workspace_slide_gap(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
     state.patch_motion(MotionOverride {
@@ -275,10 +276,6 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         }
     };
     section("TEXT", text_section(state, look, &query, menu_layer));
-    section(
-        "WINDOW SPACING",
-        window_spacing_section(state, look, &query),
-    );
     section("SHAPE", shape_section(state, look, &query));
     section("SCROLLBARS", scrollbars_section(state, look, &query));
     section(
@@ -367,46 +364,6 @@ fn text_section(
     group_card(look, rows)
 }
 
-fn window_spacing_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    query: &SearchQuery,
-) -> Option<El> {
-    let mut rows = Vec::new();
-
-    if INNER_GAP_META.matches(query) {
-        let slider = slider_field_el(
-            state,
-            look,
-            "appearance-window-inner-gap",
-            "Inner gap",
-            |s| &s.window_inner_gap,
-            |s| &mut s.window_inner_gap,
-            &[],
-            false,
-            apply_window_inner_gap,
-        );
-        rows.push(Some(option_row(look, INNER_GAP_META.row_spec(), slider)));
-    }
-
-    if OUTER_GAP_META.matches(query) {
-        let slider = slider_field_el(
-            state,
-            look,
-            "appearance-window-outer-gap",
-            "Outer gap",
-            |s| &s.window_outer_gap,
-            |s| &mut s.window_outer_gap,
-            &[],
-            false,
-            apply_window_outer_gap,
-        );
-        rows.push(Some(option_row(look, OUTER_GAP_META.row_spec(), slider)));
-    }
-
-    group_card(look, rows)
-}
-
 fn shape_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let mut rows = Vec::new();
 
@@ -461,18 +418,25 @@ fn scrollbars_section(state: &SettingsState, look: &KylverLook, query: &SearchQu
     let mut rows = Vec::new();
     let expand = state.shell_config.scrollbars.expand_on_hover;
 
-    if SCROLLBARS_EXPAND_META.matches(query) {
+    if SCROLLBARS_EXPAND_META.matches(query) || SCROLLBARS_WIDTH_META.matches(query) {
         rows.push(Some(switch_row(
             look,
             SCROLLBARS_EXPAND_META.row_spec(),
             expand,
-            |s, on, _| {
+            |s, on, tx| {
                 s.update_shell_config(|cfg| cfg.scrollbars.expand_on_hover = on);
+                if !on {
+                    let _ = focus_parent_if_collapsed(
+                        tx,
+                        "settings-switch-scrollbars-expand",
+                        &["appearance-scrollbar-width"],
+                    );
+                }
             },
         )));
     }
 
-    if SCROLLBARS_WIDTH_META.matches(query) {
+    if expand && SCROLLBARS_WIDTH_META.matches(query) {
         let slider = slider_field_el(
             state,
             look,
@@ -481,15 +445,12 @@ fn scrollbars_section(state: &SettingsState, look: &KylverLook, query: &SearchQu
             |s| &s.scrollbar_hover_width,
             |s| &mut s.scrollbar_hover_width,
             &[],
-            !expand,
+            false,
             apply_scrollbar_hover_width,
         );
         rows.push(Some(option_row(
             look,
-            SCROLLBARS_WIDTH_META
-                .row_spec()
-                .indented()
-                .disabled(!expand),
+            SCROLLBARS_WIDTH_META.row_spec().indented(),
             slider,
         )));
     }

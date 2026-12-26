@@ -7,6 +7,7 @@ use tempfile::TempDir;
 
 use super::*;
 
+mod layout_plan;
 mod tray;
 
 #[test]

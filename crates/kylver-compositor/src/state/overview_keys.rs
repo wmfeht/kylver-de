@@ -4,9 +4,9 @@
 
 use kylver_core::{
     Action, CloseOverviewMode, KeyChord, KeyModifiers, OverviewDirection, OverviewItemId,
-    OverviewState,
+    OverviewState, OverviewTargetAction,
 };
-use kylver_luau::WorkflowContext;
+use kylver_luau::{WorkflowContext, builtin_keybind_by_id, format_key_chord};
 use smithay::input::keyboard::xkb;
 
 use super::{KylverState, OverviewKeyOutcome};
@@ -84,26 +84,29 @@ fn overview_mod_digit_outcome(key: &str) -> Option<OverviewKeyOutcome> {
     )]))
 }
 
+fn overview_restore_origin_outcome(can_restore_to_origin: bool) -> OverviewKeyOutcome {
+    if can_restore_to_origin {
+        OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
+            mode: CloseOverviewMode::RestoreToOrigin,
+        }])
+    } else {
+        OverviewKeyOutcome::Swallow
+    }
+}
+
 fn overview_mod_chord_outcome(
     key: &str,
     modifiers: KeyModifiers,
     overview: &OverviewState,
+    can_restore_to_origin: bool,
 ) -> Option<OverviewKeyOutcome> {
-    if !modifiers.mod_key {
-        return None;
-    }
-    if key == "o" {
-        return Some(OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
-            mode: CloseOverviewMode::Cancel,
-        }]));
-    }
-    if modifiers.ctrl {
+    if !modifiers.mod_key || modifiers.ctrl {
         return None;
     }
     match key {
-        "s" if !modifiers.shift => Some(OverviewKeyOutcome::Actions(vec![
-            Action::ToggleStashSelectedInOverview,
-        ])),
+        "return" | "enter" | "kp_enter" if !modifiers.shift => {
+            Some(overview_restore_origin_outcome(can_restore_to_origin))
+        }
         "page_up" | "prior" | "u" => Some(overview_jump_or_swallow(overview, -1)),
         "page_down" | "next" | "i" => Some(overview_jump_or_swallow(overview, 1)),
         _ => overview_mod_digit_outcome(key),
@@ -186,11 +189,26 @@ fn overview_close_selected_if_unfiltered(overview: &OverviewState) -> OverviewKe
     }
 }
 
+pub(crate) fn overview_can_confirm_empty_preview(overview: &OverviewState) -> bool {
+    !overview.is_filtered()
+        && overview.selected_item.is_none()
+        && overview.selection_notice.is_none()
+        && overview.workspace != overview.origin_workspace
+}
+
 fn overview_confirm_outcome(
     modifiers: KeyModifiers,
     overview: &OverviewState,
 ) -> OverviewKeyOutcome {
+    if !modifiers.shift && overview.launch_failure.is_some() {
+        return OverviewKeyOutcome::Actions(vec![Action::OverviewRetryFailedLaunch]);
+    }
     if overview.selected_item.is_none() {
+        if !modifiers.shift && overview_can_confirm_empty_preview(overview) {
+            return OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
+                mode: CloseOverviewMode::Confirm,
+            }]);
+        }
         return OverviewKeyOutcome::Swallow;
     }
     let mode = if modifiers.shift {
@@ -202,12 +220,16 @@ fn overview_confirm_outcome(
 }
 
 fn overview_escape_outcome(overview: &OverviewState) -> OverviewKeyOutcome {
-    let action = if overview.filter_query.is_empty() {
+    let action = if overview.launch_failure.is_some() {
+        Action::OverviewDismissLaunchFailure
+    } else if !overview.filter_query.is_empty() {
+        Action::OverviewFilterClear
+    } else if overview.stash_only {
+        Action::OverviewSetStashFilter(false)
+    } else {
         Action::CloseOverview {
             mode: CloseOverviewMode::Cancel,
         }
-    } else {
-        Action::OverviewFilterClear
     };
     OverviewKeyOutcome::Actions(vec![action])
 }
@@ -261,6 +283,35 @@ fn overview_printable_outcome(
     OverviewKeyOutcome::Actions(vec![Action::OverviewFilterAppend(ch.to_string())])
 }
 
+enum GuardedOverviewOutcome {
+    PassThrough,
+    RevealOnly,
+    Action(OverviewTargetAction),
+}
+
+fn classify_guarded_overview_outcome(outcome: &OverviewKeyOutcome) -> GuardedOverviewOutcome {
+    match outcome {
+        OverviewKeyOutcome::CloseWindow(_) => {
+            GuardedOverviewOutcome::Action(OverviewTargetAction::Close)
+        }
+        OverviewKeyOutcome::Actions(actions)
+            if actions
+                .iter()
+                .any(|a| matches!(a, Action::ToggleStashSelectedInOverview)) =>
+        {
+            GuardedOverviewOutcome::Action(OverviewTargetAction::Stash)
+        }
+        OverviewKeyOutcome::Actions(actions)
+            if actions
+                .iter()
+                .any(|a| matches!(a, Action::OverviewRevealSelected(_))) =>
+        {
+            GuardedOverviewOutcome::RevealOnly
+        }
+        _ => GuardedOverviewOutcome::PassThrough,
+    }
+}
+
 impl KylverState {
     fn dispatch_workflow_chord(&mut self, chord: &KeyChord, locked_media_only: bool) -> bool {
         let ctx = self.workflow_context();
@@ -276,6 +327,53 @@ impl KylverState {
         true
     }
 
+    pub(crate) fn is_overview_selected_target_ready(&self) -> bool {
+        let overview = self.core.overview();
+        if !overview.active {
+            return true;
+        }
+        if !matches!(overview.selected_item, Some(OverviewItemId::Window(_))) {
+            return true;
+        }
+        let scroll = self.reconciler.overview_scroll_offset();
+        if !self.core.is_overview_selected_window_in_viewport(scroll) {
+            return false;
+        }
+        if overview.reveal_action.is_some() {
+            const SETTLE_EPS: f32 = 0.5;
+            return (scroll.0 - overview.camera_x).abs() <= SETTLE_EPS
+                && (scroll.1 - overview.camera_y).abs() <= SETTLE_EPS;
+        }
+        true
+    }
+
+    pub(super) fn guard_overview_target_outcome(
+        &self,
+        outcome: OverviewKeyOutcome,
+        is_repeat: bool,
+    ) -> OverviewKeyOutcome {
+        let target_action = match classify_guarded_overview_outcome(&outcome) {
+            GuardedOverviewOutcome::PassThrough => return outcome,
+            GuardedOverviewOutcome::RevealOnly => {
+                return if is_repeat {
+                    OverviewKeyOutcome::Swallow
+                } else {
+                    outcome
+                };
+            }
+            GuardedOverviewOutcome::Action(action) => action,
+        };
+        if is_repeat {
+            return OverviewKeyOutcome::Swallow;
+        }
+        if !self.is_overview_selected_target_ready() {
+            return OverviewKeyOutcome::Actions(vec![Action::OverviewRevealSelected(
+                target_action,
+            )]);
+        }
+        outcome
+    }
+
     fn apply_overview_key_outcome(&mut self, outcome: OverviewKeyOutcome) {
         match outcome {
             OverviewKeyOutcome::Actions(actions) => {
@@ -284,6 +382,7 @@ impl KylverState {
                 }
             }
             OverviewKeyOutcome::CloseWindow(win_id) => {
+                self.core.clear_overview_reveal_action();
                 let _ = self.close_window(win_id);
             }
             OverviewKeyOutcome::Swallow => {}
@@ -299,7 +398,8 @@ impl KylverState {
                 && self.dispatch_workflow_chord(chord, true);
         }
         if self.core.is_overview_active() {
-            let outcome = self.overview_chord_outcome(chord);
+            let raw = self.overview_chord_outcome(chord);
+            let outcome = self.guard_overview_target_outcome(raw, false);
             self.apply_overview_key_outcome(outcome);
             return true;
         }
@@ -329,17 +429,117 @@ impl KylverState {
         if is_overview_passthrough_action_set(&actions) {
             return Some(OverviewKeyOutcome::Actions(actions));
         }
-        self.overview_close_binding(chord, &actions)
+        self.overview_local_workflow_binding(chord, &actions)
     }
 
-    // Retarget the active close binding to the selected card, not the focused client.
-    pub(super) fn overview_close_binding(
+    fn chord_dispatches_overview_action(
+        &self,
+        chord: &KeyChord,
+        ctx: &WorkflowContext,
+        matches_action: &impl Fn(&[Action]) -> bool,
+    ) -> bool {
+        overview_command_chord(chord)
+            && self
+                .workflow_registry
+                .dispatch_key(chord, ctx)
+                .is_some_and(|actions| matches_action(&actions))
+    }
+
+    fn resolve_overview_action_chord(
+        &self,
+        action_id: &str,
+        matches_action: impl Fn(&[Action]) -> bool,
+    ) -> Option<String> {
+        let ctx = self.workflow_context();
+        if let Some(spec) = builtin_keybind_by_id(action_id) {
+            let override_chord = self.workflow_registry.overrides().valid_override(action_id);
+            let preferred = override_chord.into_iter().chain([spec.default_chord]);
+            for raw in preferred {
+                if let Ok(chord) = KeyChord::parse(raw)
+                    && self.chord_dispatches_overview_action(&chord, &ctx, &matches_action)
+                {
+                    return Some(format_key_chord(&chord));
+                }
+            }
+        }
+        self.workflow_registry
+            .bound_chords()
+            .into_iter()
+            .find(|chord| self.chord_dispatches_overview_action(chord, &ctx, &matches_action))
+            .map(|chord| format_key_chord(&chord))
+    }
+
+    pub(crate) fn overview_target_shortcuts(&self) -> kylver_ssd::OverviewTargetShortcuts {
+        kylver_ssd::OverviewTargetShortcuts {
+            stash: self.resolve_overview_action_chord("window_stash_toggle", |actions| {
+                matches!(actions, [Action::StashFocused])
+            }),
+            close: self.resolve_overview_action_chord("window_close", |actions| {
+                matches!(actions, [Action::CloseFocused])
+            }),
+        }
+    }
+
+    fn overview_shortcuts_cache_key(&self) -> (u64, bool) {
+        (
+            self.workflow_registry.revision(),
+            self.core.is_overview_active(),
+        )
+    }
+
+    pub(crate) fn cached_overview_target_shortcuts(
+        &self,
+    ) -> Option<&kylver_ssd::OverviewTargetShortcuts> {
+        let key = self.overview_shortcuts_cache_key();
+        self.overview_shortcuts_cache
+            .as_ref()
+            .filter(|(cached_key, _)| *cached_key == key)
+            .map(|(_, shortcuts)| shortcuts)
+    }
+
+    pub(crate) fn refresh_overview_target_shortcuts(
+        &mut self,
+    ) -> &kylver_ssd::OverviewTargetShortcuts {
+        let key = self.overview_shortcuts_cache_key();
+        let stale = self
+            .overview_shortcuts_cache
+            .as_ref()
+            .is_none_or(|(cached_key, _)| *cached_key != key);
+        if stale {
+            #[cfg(test)]
+            {
+                self.overview_shortcut_resolve_count += 1;
+            }
+            let shortcuts = self.overview_target_shortcuts();
+            self.overview_shortcuts_cache = Some((key, shortcuts));
+        }
+        match self.overview_shortcuts_cache.as_ref() {
+            Some((_, shortcuts)) => shortcuts,
+            None => unreachable!("overview shortcuts cache populated above"),
+        }
+    }
+
+    // Retarget close, overview toggle, and stash bindings to the active overview state/card.
+    pub(super) fn overview_local_workflow_binding(
         &self,
         chord: &KeyChord,
         actions: &[Action],
     ) -> Option<OverviewKeyOutcome> {
-        (matches!(actions, [Action::CloseFocused]) && overview_command_chord(chord))
-            .then(|| overview_close_selected_window(self.core.overview()))
+        if !overview_command_chord(chord) {
+            return None;
+        }
+        match actions {
+            [Action::CloseFocused] => Some(overview_close_selected_window(self.core.overview())),
+            [Action::ToggleOverview] => {
+                Some(OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
+                    mode: CloseOverviewMode::Cancel,
+                }]))
+            }
+            [Action::StashFocused] => Some(OverviewKeyOutcome::Actions(vec![
+                Action::ToggleStashSelectedInOverview,
+            ])),
+            _ => None,
+        }
     }
 
     pub(super) fn overview_key_outcome(
@@ -350,8 +550,14 @@ impl KylverState {
     ) -> OverviewKeyOutcome {
         let key = raw_key_name.trim().to_ascii_lowercase();
         let overview = self.core.overview();
+        let can_restore_to_origin = overview
+            .selected_item
+            .as_ref()
+            .and_then(OverviewItemId::window_id)
+            .and_then(|id| self.core.stash_restore_plan(id))
+            .is_some_and(|plan| !plan.destination_missing());
 
-        overview_mod_chord_outcome(&key, modifiers, overview)
+        overview_mod_chord_outcome(&key, modifiers, overview, can_restore_to_origin)
             .or_else(|| overview_ctrl_chord_outcome(&key, modifiers))
             .or_else(|| overview_navigation_outcome(&key, modifiers, overview))
             .or_else(|| overview_action_or_edit_outcome(&key, modifiers, typed_char, overview))

@@ -14,6 +14,7 @@ pub mod provider;
 pub mod recent;
 pub mod routes;
 pub mod search;
+pub mod settings_pages;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,8 +35,9 @@ pub use apps::{
     strip_desktop_field_codes, xdg_application_dirs,
 };
 pub use calculator::{
-    CALCULATOR_PROVIDER_ID, CALCULATOR_PROVIDER_PRIORITY, CALCULATOR_RESULT_SCORE, CalcResult,
-    CalculatorProvider, MAX_EXPRESSION_BYTES, MAX_RECURSION_DEPTH, evaluate_expression,
+    CALCULATOR_PROVIDER_ID, CALCULATOR_PROVIDER_PRIORITY, CALCULATOR_RESULT_SCORE, CalcDiagnostic,
+    CalcError, CalcResult, CalculatorProvider, MAX_EXPRESSION_BYTES, MAX_RECURSION_DEPTH,
+    evaluate_expression, evaluate_query,
 };
 pub use command_runner::{
     COMMAND_RUNNER_PROVIDER_ID, COMMAND_RUNNER_PROVIDER_PRIORITY, CommandHistoryEntry,
@@ -48,19 +50,30 @@ pub use model::{
     LauncherActionKind, MenuItem, MenuKind, MenuTree, OpenWindowEntry, PowerActionKind, RecentFile,
     RowSection,
 };
-pub use pins::{PinEntry, PinStore, PinTarget, PinnedChild, default_pins_path};
+pub use pins::{
+    MAX_PIN_SHORTCUT_SLOTS, PinEntry, PinStore, PinTarget, PinnedChild, RemovedPin, ResolvedPin,
+    assign_pin_shortcut_slots, default_pins_path,
+};
 pub use provider::{DEFAULT_PROVIDER_PRIORITY, ProviderRegistry, SearchContext, SearchProvider};
 pub use recent::{
-    default_recent_xbel_path, format_relative_time, load_recent_files, parse_iso8601_unix,
-    parse_recent_xbel,
+    RecentFilesStatus, default_recent_xbel_path, format_relative_time, load_recent_files,
+    load_recent_files_with_status, parse_iso8601_unix, parse_recent_xbel, remove_recent_file,
+    remove_recent_xbel_entry,
 };
-pub use routes::{ResolvedRoute, build_kylver_menu_tree, parse_route_input, resolve_route};
+pub use routes::{
+    RELOAD_THEME_ITEM_ID, ResolvedRoute, build_kylver_menu_tree, ensure_reload_theme_item,
+    parse_route_input, resolve_route,
+};
 pub use search::{
     MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuTreeProvider, OPEN_WINDOW_PROVIDER_ID,
     OPEN_WINDOW_PROVIDER_PRIORITY, OpenWindowProvider, RECENT_FILE_PROVIDER_ID,
     RECENT_FILE_PROVIDER_PRIORITY, RecentFileProvider, build_display_rows, built_in_registry,
     fuzzy_subsequence_score, leaf_id_for, matches_query, name_search_text, search_launcher,
     search_score, searchable_token,
+};
+pub use settings_pages::{
+    SETTINGS_DESTINATIONS, SettingsDestination, direct_launcher_settings_destinations,
+    resolve_settings_page_slug,
 };
 
 fn bundled_theme_palettes() -> BTreeMap<String, ThemePaletteSummary> {
@@ -73,6 +86,16 @@ fn bundled_theme_palettes() -> BTreeMap<String, ThemePaletteSummary> {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LauncherRefreshReport {
+    pub completed: bool,
+    pub apps: usize,
+    pub windows: usize,
+    pub recent: usize,
+    pub recent_status: RecentFilesStatus,
+    pub errors: Vec<String>,
+}
+
 /// Immutable reactive snapshot of launcher data maintained inside [`crate::ShellSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherSnapshot {
@@ -82,6 +105,7 @@ pub struct LauncherSnapshot {
     pub open_windows: Vec<OpenWindowEntry>,
     /// Recently opened local files loaded from XDG `recently-used.xbel`.
     pub recent_files: Vec<RecentFile>,
+    pub recent_files_status: RecentFilesStatus,
     /// Persistent user pins (seeded with sensible defaults when `pins.toml` does not exist).
     pub pins: PinStore,
     /// Built-in Kylver menu tree populated with apps and bundled theme presets.
@@ -93,6 +117,16 @@ pub struct LauncherSnapshot {
     pub command_history: CommandHistoryStore,
     /// Cached deduplicated sorted `$PATH` executable basenames for `>` command completion.
     pub path_executables: Vec<String>,
+}
+
+pub(crate) struct LoadFromParams<'a, S: AsRef<str>> {
+    pub(crate) app_dirs: &'a [PathBuf],
+    pub(crate) pins: Option<PinStore>,
+    pub(crate) recent_xbel_path: Option<&'a Path>,
+    pub(crate) max_recent: usize,
+    pub(crate) windows: &'a [WindowSummary],
+    pub(crate) icon_cache: Option<&'a XdgIconCache>,
+    pub(crate) theme_names: &'a [S],
 }
 
 impl Default for LauncherSnapshot {
@@ -110,6 +144,7 @@ impl LauncherSnapshot {
             apps: Vec::new(),
             open_windows: Vec::new(),
             recent_files: Vec::new(),
+            recent_files_status: RecentFilesStatus::Empty,
             pins: PinStore::default(),
             menu_tree,
             theme_palettes: bundled_theme_palettes(),
@@ -152,20 +187,41 @@ impl LauncherSnapshot {
         icon_cache: Option<&XdgIconCache>,
         theme_names: &[S],
     ) -> Self {
-        let apps = load_desktop_apps_from(app_dirs, icon_cache);
-        let open_windows: Vec<OpenWindowEntry> = windows
+        let pins = pins_path.map(PinStore::load_or_default).unwrap_or_default();
+        Self::load_from_with_loaded_pins(LoadFromParams {
+            app_dirs,
+            pins: Some(pins),
+            recent_xbel_path,
+            max_recent,
+            windows,
+            icon_cache,
+            theme_names,
+        })
+    }
+
+    pub(crate) fn load_from_with_loaded_pins<S: AsRef<str>>(params: LoadFromParams<'_, S>) -> Self {
+        let apps = load_desktop_apps_from(params.app_dirs, params.icon_cache);
+        let open_windows: Vec<OpenWindowEntry> = params
+            .windows
             .iter()
             .filter(|w| !w.stashed)
             .map(OpenWindowEntry::from)
             .collect();
-        let recent_files = recent_xbel_path
-            .map(|p| load_recent_files(p, max_recent))
-            .unwrap_or_default();
-        let mut pins = pins_path.map(PinStore::load_or_default).unwrap_or_default();
-        pins.seed_defaults_from_apps(&apps);
-        let menu_tree = build_kylver_menu_tree(&apps, theme_names);
+        let (recent_files, recent_files_status) = match params.recent_xbel_path {
+            _ if params.max_recent == 0 => (Vec::new(), RecentFilesStatus::Disabled),
+            Some(p) => load_recent_files_with_status(p, params.max_recent),
+            None => (Vec::new(), RecentFilesStatus::Empty),
+        };
+        let pins = match params.pins {
+            Some(mut pins) => {
+                pins.seed_defaults_from_apps(&apps);
+                pins
+            }
+            None => PinStore::default(),
+        };
+        let menu_tree = build_kylver_menu_tree(&apps, params.theme_names);
         let mut theme_palettes = BTreeMap::new();
-        for name in theme_names {
+        for name in params.theme_names {
             let slug = name.as_ref();
             if let Some(tokens) = preset_by_name(slug) {
                 theme_palettes.insert(slug.to_owned(), ThemePaletteSummary::from_tokens(&tokens));
@@ -175,6 +231,7 @@ impl LauncherSnapshot {
             apps,
             open_windows,
             recent_files,
+            recent_files_status,
             pins,
             menu_tree,
             theme_palettes,

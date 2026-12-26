@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use kylver_core::{StashSuspendState, WindowId};
+use kylver_core::{Rect, StashSuspendState, WindowId};
 use kylver_kit::KylverLook;
 use kylver_kit::fonts::register_shell_fonts_on_runtime;
 use kylver_kit::icons::{self, IconName};
@@ -25,10 +25,10 @@ use crate::overview_card::{
     normalize_card_frame_size, overview_card_frame_cache_key,
 };
 use crate::overview_filter::{
-    CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_FILTER_BAR_HEIGHT,
+    CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_STASH_FILTER_KEY,
     OverviewEmptyStateSpec, OverviewFilterBarSpec, build_empty_state_el, build_filter_bar_el,
-    overview_empty_state_cache_key, overview_filter_bar_cache_key, quantize_empty_state_width,
-    quantize_filter_bar_width,
+    filter_bar_height, overview_empty_state_cache_key, overview_filter_bar_cache_key,
+    quantize_empty_state_width, quantize_filter_bar_width,
 };
 use crate::overview_ghost::{
     CompiledOverviewGhostCard, OverviewGhostCardSpec, build_ghost_card_el,
@@ -36,9 +36,14 @@ use crate::overview_ghost::{
 };
 use crate::overview_section::{
     CompiledOverviewSectionHeader, OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
-    OVERVIEW_SECTION_HEADER_HEIGHT, OverviewSectionHeaderSpec, build_empty_workspace_hint_el,
-    build_section_header_el, overview_empty_workspace_hint_cache_key,
+    OVERVIEW_SECTION_HEADER_HEIGHT, OverviewEmptyHintKind, OverviewSectionHeaderSpec,
+    build_empty_workspace_hint_el, build_section_header_el, overview_empty_hint_cache_key,
     overview_section_header_cache_key, quantize_section_header_width,
+};
+use crate::overview_target::{
+    OVERVIEW_LAUNCH_EDIT_KEY, OVERVIEW_LAUNCH_RETRY_KEY, OverviewTargetStripSpec,
+    build_target_strip_el, overview_target_strip_cache_key, target_strip_height,
+    target_strip_width,
 };
 
 /// Default logical height of an overview window label pill in pixels.
@@ -238,8 +243,11 @@ enum LabelViewKind {
         height: u32,
     },
     OverviewEmptyState {
-        query: String,
-        workspace: u32,
+        spec: OverviewEmptyStateSpec,
+        height: u32,
+    },
+    OverviewTargetStrip {
+        spec: OverviewTargetStripSpec,
         height: u32,
     },
     OverviewSectionHeader {
@@ -248,6 +256,7 @@ enum LabelViewKind {
     },
     OverviewEmptyWorkspaceHint {
         height: u32,
+        kind: OverviewEmptyHintKind,
     },
     OverviewCardFrame {
         spec: OverviewCardFrameSpec,
@@ -288,8 +297,12 @@ impl Default for LabelViewState {
 enum OverviewView<'a> {
     FilterBar(&'a OverviewFilterBarSpec),
     EmptyState(&'a OverviewEmptyStateSpec),
+    TargetStrip(&'a OverviewTargetStripSpec),
     SectionHeader(&'a OverviewSectionHeaderSpec),
-    EmptyWorkspaceHint(u32),
+    EmptyWorkspaceHint {
+        width: u32,
+        kind: OverviewEmptyHintKind,
+    },
     CardFrame(&'a OverviewCardFrameSpec),
     GhostCard(&'a OverviewGhostCardSpec),
 }
@@ -299,7 +312,7 @@ impl OverviewView<'_> {
         match self {
             Self::FilterBar(spec) => ViewKey {
                 width: quantize_filter_bar_width(spec.max_width),
-                height: OVERVIEW_FILTER_BAR_HEIGHT,
+                height: filter_bar_height(spec),
                 cache_key: overview_filter_bar_cache_key(spec, theme_revision),
             },
             Self::EmptyState(spec) => ViewKey {
@@ -307,15 +320,20 @@ impl OverviewView<'_> {
                 height: OVERVIEW_EMPTY_STATE_HEIGHT,
                 cache_key: overview_empty_state_cache_key(spec, theme_revision),
             },
+            Self::TargetStrip(spec) => ViewKey {
+                width: target_strip_width(spec),
+                height: target_strip_height(spec),
+                cache_key: overview_target_strip_cache_key(spec, theme_revision),
+            },
             Self::SectionHeader(spec) => ViewKey {
                 width: quantize_section_header_width(spec.width),
                 height: OVERVIEW_SECTION_HEADER_HEIGHT,
                 cache_key: overview_section_header_cache_key(spec, theme_revision),
             },
-            Self::EmptyWorkspaceHint(width) => ViewKey {
+            Self::EmptyWorkspaceHint { width, kind } => ViewKey {
                 width: quantize_section_header_width(width),
                 height: OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
-                cache_key: overview_empty_workspace_hint_cache_key(width, theme_revision),
+                cache_key: overview_empty_hint_cache_key(width, kind, theme_revision),
             },
             Self::CardFrame(spec) => ViewKey::square(
                 normalize_card_frame_size(spec.cell_size),
@@ -335,15 +353,20 @@ impl OverviewView<'_> {
                 height,
             },
             Self::EmptyState(spec) => LabelViewKind::OverviewEmptyState {
-                query: spec.query.clone(),
-                workspace: spec.workspace,
+                spec: spec.clone(),
+                height,
+            },
+            Self::TargetStrip(spec) => LabelViewKind::OverviewTargetStrip {
+                spec: spec.clone(),
                 height,
             },
             Self::SectionHeader(spec) => LabelViewKind::OverviewSectionHeader {
                 spec: spec.clone(),
                 height,
             },
-            Self::EmptyWorkspaceHint(_) => LabelViewKind::OverviewEmptyWorkspaceHint { height },
+            Self::EmptyWorkspaceHint { kind, .. } => {
+                LabelViewKind::OverviewEmptyWorkspaceHint { height, kind }
+            }
             Self::CardFrame(spec) => LabelViewKind::OverviewCardFrame {
                 spec: *spec,
                 size: height,
@@ -409,6 +432,9 @@ impl CompiledView for CompiledOverviewHud {
             height: key.height,
             cache_key: key.cache_key,
             instances,
+            stash_button_rect: None,
+            retry_button_rect: None,
+            edit_search_button_rect: None,
         }
     }
 }
@@ -692,7 +718,34 @@ impl LabelCompiler {
         look: &KylverLook,
         theme_revision: u64,
     ) -> CompiledOverviewHud {
-        self.compile_overview(OverviewView::FilterBar(spec), look, theme_revision)
+        self.prepare_runtime(look, theme_revision);
+        let key = OverviewView::FilterBar(spec).key(theme_revision);
+        let cache_key = key.cache_key;
+        if let Some(cached) = self.hud_cache.get(&cache_key) {
+            return cached.clone();
+        }
+        let kind = OverviewView::FilterBar(spec).into_kind(key.height);
+        let instances = self.render_view((key.width, key.height), kind, look);
+        let stash_button_rect = self
+            .runtime
+            .elements()
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some(OVERVIEW_STASH_FILTER_KEY))
+            .map(|el| Rect::new(el.rect[0], el.rect[1], el.rect[2], el.rect[3]));
+        let compiled = CompiledOverviewHud {
+            width: key.width,
+            height: key.height,
+            cache_key,
+            instances,
+            stash_button_rect,
+            retry_button_rect: None,
+            edit_search_button_rect: None,
+        };
+        if self.hud_cache.len() >= MAX_COMPILED_HUD_CACHE {
+            self.hud_cache.clear();
+        }
+        self.hud_cache.insert(cache_key, compiled.clone());
+        compiled
     }
 
     /// Compiles an overview empty-state HUD pill on the shared Rune runtime and glyph atlas.
@@ -703,6 +756,52 @@ impl LabelCompiler {
         theme_revision: u64,
     ) -> CompiledOverviewHud {
         self.compile_overview(OverviewView::EmptyState(spec), look, theme_revision)
+    }
+
+    fn element_rect(&self, key: &str) -> Option<Rect> {
+        self.runtime
+            .elements()
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+            .map(|el| Rect::new(el.rect[0], el.rect[1], el.rect[2], el.rect[3]))
+    }
+
+    pub(crate) fn compile_overview_target_strip(
+        &mut self,
+        spec: &OverviewTargetStripSpec,
+        look: &KylverLook,
+        theme_revision: u64,
+    ) -> CompiledOverviewHud {
+        self.prepare_runtime(look, theme_revision);
+        let key = OverviewView::TargetStrip(spec).key(theme_revision);
+        let cache_key = key.cache_key;
+        if let Some(cached) = self.hud_cache.get(&cache_key) {
+            return cached.clone();
+        }
+        let kind = OverviewView::TargetStrip(spec).into_kind(key.height);
+        let instances = self.render_view((key.width, key.height), kind, look);
+        let (retry_button_rect, edit_search_button_rect) = if spec.launch_failure.is_some() {
+            (
+                self.element_rect(OVERVIEW_LAUNCH_RETRY_KEY),
+                self.element_rect(OVERVIEW_LAUNCH_EDIT_KEY),
+            )
+        } else {
+            (None, None)
+        };
+        let compiled = CompiledOverviewHud {
+            width: key.width,
+            height: key.height,
+            cache_key,
+            instances,
+            stash_button_rect: None,
+            retry_button_rect,
+            edit_search_button_rect,
+        };
+        if self.hud_cache.len() >= MAX_COMPILED_HUD_CACHE {
+            self.hud_cache.clear();
+        }
+        self.hud_cache.insert(cache_key, compiled.clone());
+        compiled
     }
 
     /// Compiles an overview section divider header on the shared Rune runtime and glyph atlas.
@@ -717,14 +816,14 @@ impl LabelCompiler {
 
     /// Compiles the compact inline empty-workspace hint strip on the shared Rune runtime and
     /// glyph atlas.
-    pub(crate) fn compile_overview_empty_workspace_hint(
+    pub(crate) fn compile_overview_empty_hint(
         &mut self,
-        width: u32,
+        (width, kind): (u32, OverviewEmptyHintKind),
         look: &KylverLook,
         theme_revision: u64,
     ) -> CompiledOverviewSectionHeader {
         self.compile_overview(
-            OverviewView::EmptyWorkspaceHint(width),
+            OverviewView::EmptyWorkspaceHint { width, kind },
             look,
             theme_revision,
         )
@@ -759,16 +858,17 @@ fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El
         LabelViewKind::OverviewFilterBar { spec, height } => {
             build_filter_bar_el(&state.look, spec, *height)
         }
-        LabelViewKind::OverviewEmptyState {
-            query,
-            workspace,
-            height,
-        } => build_empty_state_el(&state.look, query, *workspace, *height),
+        LabelViewKind::OverviewEmptyState { spec, height } => {
+            build_empty_state_el(&state.look, spec, *height)
+        }
+        LabelViewKind::OverviewTargetStrip { spec, height } => {
+            build_target_strip_el(&state.look, spec, *height)
+        }
         LabelViewKind::OverviewSectionHeader { spec, height } => {
             build_section_header_el(&state.look, spec, *height)
         }
-        LabelViewKind::OverviewEmptyWorkspaceHint { height } => {
-            build_empty_workspace_hint_el(&state.look, *height)
+        LabelViewKind::OverviewEmptyWorkspaceHint { height, kind } => {
+            build_empty_workspace_hint_el(&state.look, *height, *kind)
         }
         LabelViewKind::OverviewCardFrame { spec, size } => {
             build_card_frame_el(&state.look, spec, *size)
@@ -803,15 +903,16 @@ fn render_window_label_el(look: &KylverLook, label: &WindowLabelView) -> El {
         )
     };
 
+    let readable_app = icons::readable_app_name(&label.app_id);
     let primary_title = if !label.title.trim().is_empty() {
         label.title.trim().to_owned()
-    } else if !label.app_id.trim().is_empty() {
-        label.app_id.trim().to_owned()
+    } else if !readable_app.is_empty() {
+        readable_app.to_owned()
     } else {
         "Window".to_owned()
     };
-    let subtitle = label.app_id.trim();
-    let show_app_subtitle = !subtitle.is_empty() && !subtitle.eq_ignore_ascii_case(&primary_title);
+    let show_app_subtitle =
+        !readable_app.is_empty() && !readable_app.eq_ignore_ascii_case(&primary_title);
 
     let icon_tile = build_icon_badge(look, &label.app_id, &primary_title, label.selected);
 
@@ -819,7 +920,7 @@ fn render_window_label_el(look: &KylverLook, label: &WindowLabelView) -> El {
         look,
         label,
         primary_title,
-        show_app_subtitle.then_some(subtitle),
+        show_app_subtitle.then_some(readable_app),
     );
 
     let mut pill = row()
@@ -869,32 +970,73 @@ fn build_label_text(
             .truncate(),
     );
 
-    let subtitle_text = match (subtitle, label.origin_badge.as_deref()) {
-        (Some(subtitle), Some(origin)) => Some(format!("{subtitle} · {origin}")),
-        (Some(subtitle), None) => Some(subtitle.to_owned()),
-        (None, Some(origin)) => Some(origin.to_owned()),
-        (None, None) => None,
-    };
-
-    if label.stash_status.is_some() || subtitle_text.is_some() {
-        let mut sub_row = row().w_full().min_w(0.0).items_center().gap(6.0);
-        if let Some(st) = label.stash_status {
-            sub_row = sub_row.child(build_stash_status_chip(look, st));
-        }
-        if let Some(sub) = subtitle_text {
-            sub_row = sub_row.child(
-                text(sub)
-                    .font(subtitle_style)
-                    .color(look.text_muted)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            );
-        }
+    if let Some(sub_row) = build_label_sub_row(look, label, subtitle_style, subtitle) {
         text_col = text_col.child(sub_row);
     }
 
     text_col
+}
+
+fn build_label_sub_row(
+    look: &KylverLook,
+    label: &WindowLabelView,
+    subtitle_style: TextStyle,
+    subtitle: Option<&str>,
+) -> Option<El> {
+    let meta_row = build_label_meta_row(
+        look,
+        subtitle_style,
+        subtitle,
+        label.origin_badge.as_deref(),
+    );
+    if label.stash_status.is_none() && meta_row.is_none() {
+        return None;
+    }
+    let mut sub_row = row().w_full().min_w(0.0).items_center().gap(6.0);
+    if let Some(st) = label.stash_status {
+        sub_row = sub_row.child(build_stash_status_chip(look, st));
+    }
+    if let Some(meta) = meta_row {
+        sub_row = sub_row.child(meta);
+    }
+    Some(sub_row)
+}
+
+fn build_label_meta_row(
+    look: &KylverLook,
+    subtitle_style: TextStyle,
+    subtitle: Option<&str>,
+    origin: Option<&str>,
+) -> Option<El> {
+    if subtitle.is_none() && origin.is_none() {
+        return None;
+    }
+    let mut meta_row = row().grow(1.0).shrink().min_w(0.0).items_center().gap(4.0);
+    if let Some(sub) = subtitle {
+        meta_row = meta_row.child(
+            text(sub.to_owned())
+                .font(subtitle_style)
+                .color(look.text_muted)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    if let Some(origin_text) = origin {
+        if subtitle.is_some() {
+            meta_row = meta_row.child(
+                text("·".to_owned())
+                    .font(subtitle_style)
+                    .color(look.text_muted),
+            );
+        }
+        meta_row = meta_row.child(
+            text(origin_text.to_owned())
+                .font(subtitle_style)
+                .color(look.text_muted),
+        );
+    }
+    Some(meta_row)
 }
 
 fn build_stash_status_chip(look: &KylverLook, suspend_state: StashSuspendState) -> El {

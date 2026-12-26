@@ -276,6 +276,7 @@ pub struct WorkflowRegistry {
     keybinds_path: Option<PathBuf>,
     overrides: KeybindOverrides,
     plugins: Vec<LuauWorkflowPlugin>,
+    revision: u64,
 }
 
 impl WorkflowRegistry {
@@ -328,6 +329,22 @@ impl WorkflowRegistry {
     ) -> Option<Vec<Action>> {
         let actions = self.dispatch_key(chord, ctx)?;
         filter_actions(actions, &self.overrides.lockscreen, locked, is_repeat)
+    }
+
+    /// Returns all unique key chords bound by loaded workflow plugins, ordered from highest to
+    /// lowest dispatch precedence.
+    #[must_use]
+    pub fn bound_chords(&self) -> Vec<KeyChord> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut chords = Vec::new();
+        for plugin in self.plugins.iter().rev() {
+            for chord in plugin.bound_chords() {
+                if seen.insert(chord.clone()) {
+                    chords.push(chord.clone());
+                }
+            }
+        }
+        chords
     }
 
     #[must_use]

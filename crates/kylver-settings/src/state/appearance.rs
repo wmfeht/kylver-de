@@ -2,7 +2,7 @@
 
 use kylver_tokens::{
     MotionOverride, SpaceOverride, SurfaceEffectsOverride, ThemeOverride, ThemeTone,
-    TransparencyOverride, TypeOverride, WallpaperFit, WallpaperMode,
+    TransparencyOverride, TransparencyTokens, TypeOverride, WallpaperFit, WallpaperMode,
 };
 use rune::Tx;
 
@@ -93,30 +93,27 @@ impl SettingsState {
         });
     }
 
-    /// Toggles transparency effects on or off cleanly.
+    /// Toggles transparency effects on or off cleanly while preserving saved values.
     pub fn set_transparency_enabled(&mut self, enabled: bool) {
-        let patch = if enabled {
-            ThemeOverride {
-                transparency: Some(TransparencyOverride {
-                    surface_opacity: Some(0.92),
-                    raised_opacity: Some(0.95),
-                    frosted_glass: Some(true),
-                    ..TransparencyOverride::default()
-                }),
-                ..ThemeOverride::default()
+        let t = &self.theme_snapshot.tokens.transparency;
+        let has_active_value =
+            t.surface_opacity < 0.999 || t.raised_opacity < 0.999 || t.frosted_glass;
+        let transparency = if enabled && !has_active_value {
+            let defaults = TransparencyTokens::dark_default();
+            TransparencyOverride {
+                enabled: Some(true),
+                surface_opacity: Some(defaults.surface_opacity),
+                raised_opacity: Some(defaults.raised_opacity),
+                frosted_glass: Some(defaults.frosted_glass),
+                ..TransparencyOverride::default()
             }
         } else {
-            ThemeOverride {
-                transparency: Some(TransparencyOverride {
-                    surface_opacity: Some(1.0),
-                    raised_opacity: Some(1.0),
-                    frosted_glass: Some(false),
-                    ..TransparencyOverride::default()
-                }),
-                ..ThemeOverride::default()
+            TransparencyOverride {
+                enabled: Some(enabled),
+                ..TransparencyOverride::default()
             }
         };
-        self.patch_theme(patch);
+        self.patch_transparency(transparency);
     }
 
     /// Updates `[effects]` overrides atomically.
@@ -176,6 +173,22 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
+    pub fn customize_wallpaper_output(&mut self) {
+        if self.theme_snapshot.wallpaper_config.mode != WallpaperMode::PerMonitor {
+            return;
+        }
+        let Some(output) = self.wallpaper_target_output.clone() else {
+            return;
+        };
+        let fit = crate::pages::appearance::active_wallpaper_fit(self, &self.theme_snapshot.tokens);
+        self.record_host_result(
+            self.host
+                .set_wallpaper_fit(WallpaperMode::PerMonitor, Some(&output), fit),
+            Some(format!("Customized wallpaper fit for {output}")),
+        );
+        self.refresh_from_host();
+    }
+
     pub fn set_wallpaper_mode(&mut self, mode: WallpaperMode) {
         self.record_host_result(self.host.set_wallpaper_mode(mode), None);
         self.refresh_from_host();
@@ -183,6 +196,24 @@ impl SettingsState {
 
     pub fn set_wallpaper_target_output(&mut self, output: Option<String>) {
         self.wallpaper_target_output = output;
+        self.refresh_wallpaper_hdr_cache();
+    }
+
+    pub(crate) fn refresh_wallpaper_hdr_cache(&mut self) {
+        let next_path =
+            crate::pages::appearance::active_wallpaper_path(self, &self.theme_snapshot.tokens)
+                .map(str::to_owned);
+        if self.wallpaper_hdr_cache.0 == next_path {
+            return;
+        }
+        let is_hdr = next_path
+            .as_deref()
+            .is_some_and(|p| kylver_tokens::is_hdr_wallpaper_path(std::path::Path::new(p)));
+        self.wallpaper_hdr_cache = (next_path, is_hdr);
+    }
+
+    pub(crate) fn is_cached_wallpaper_hdr(&self, path: &str) -> bool {
+        self.wallpaper_hdr_cache.0.as_deref() == Some(path) && self.wallpaper_hdr_cache.1
     }
 
     /// Clears the active theme's wallpaper (or the selected output's override in per-monitor mode).
@@ -193,7 +224,7 @@ impl SettingsState {
         {
             self.record_host_result(
                 self.host.clear_output_wallpaper(&output),
-                Some(format!("Reverted {output} to fallback wallpaper")),
+                Some(format!("Reverted {output} to default wallpaper")),
             );
         } else {
             self.record_host_result(

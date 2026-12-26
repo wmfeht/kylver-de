@@ -5,8 +5,9 @@
 use kylver_services::launcher::{BuiltInMenuRoute, DisplayRow, LauncherActionKind, MenuKind};
 use rune::Tx;
 
+use super::actions::LaunchContext;
 use super::selection::{Pane, missing_selection_announcement};
-use super::{QUERY_FIELD_KEY, RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind};
+use super::{RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind, recent_notice_copy};
 
 struct ListTarget {
     pane: Pane,
@@ -71,20 +72,40 @@ impl StartMenuState {
             return;
         };
         self.clear_selection_missing(Pane::Menu);
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         match row.row_kind {
             TreeRowKind::RecentFolder => {
-                self.recent_expanded = !self.recent_expanded;
-                self.rebuild_tree_rows();
-                self.clamp_selections();
-                self.guard_resting_pointer();
+                if self.recent_expanded {
+                    self.collapse_recent(tx);
+                } else {
+                    self.expand_recent();
+                }
             }
             TreeRowKind::RecentFile(file) => {
-                self.open_file_path(&file.path, tx);
+                let ctx = LaunchContext {
+                    item_id: Some(&row.item_id),
+                    label: &file.name,
+                    is_recent: true,
+                    shift_held,
+                };
+                self.open_file_path(&file.path, ctx, tx);
+            }
+            TreeRowKind::RecentNotice(status) => {
+                if recent_notice_copy(status).opens_settings {
+                    self.open_launcher_settings(tx);
+                }
             }
             TreeRowKind::Menu if row.item_id == RELOAD_THEME_ITEM_ID => self.trigger_reload_theme(),
             TreeRowKind::Menu if row.is_folder => self.open_tree_folder(&row, tx),
-            TreeRowKind::Menu => self.execute_launcher_action(row.action_kind, shift_held, tx),
+            TreeRowKind::Menu => {
+                let ctx = LaunchContext {
+                    item_id: Some(&row.item_id),
+                    label: &row.label,
+                    is_recent: row.kind == MenuKind::RecentFile,
+                    shift_held,
+                };
+                self.execute_launcher_action(row.action_kind, ctx, tx);
+            }
         }
     }
 
@@ -95,7 +116,7 @@ impl StartMenuState {
                     route @ (BuiltInMenuRoute::Apps
                     | BuiltInMenuRoute::Windows
                     | BuiltInMenuRoute::Recent),
-            } => self.open_route(route.as_str(), tx),
+            } => self.open_route_from_current(route.as_str(), Some(&row.item_id), tx),
             _ => self.enter_menu_folder(&row.target, &row.item_id, tx),
         }
     }
@@ -126,7 +147,7 @@ impl StartMenuState {
         shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         if item_id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
             return;
@@ -136,13 +157,19 @@ impl StartMenuState {
         };
         if entry.is_container() {
             let target = entry.open_target().to_owned();
-            self.open_route(&target, tx);
+            self.open_route_from_current(&target, Some(item_id), tx);
             return;
         }
         if entry.id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
         } else {
-            self.execute_launcher_action(entry.action_kind, shift_held, tx);
+            let ctx = LaunchContext {
+                item_id: Some(&entry.id),
+                label: &entry.label,
+                is_recent: entry.kind == MenuKind::RecentFile,
+                shift_held,
+            };
+            self.execute_launcher_action(entry.action_kind, ctx, tx);
         }
     }
 
@@ -194,35 +221,27 @@ impl StartMenuState {
         let Some(row) = row else {
             return;
         };
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         if row.item_id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
             return;
         }
         if matches!(row.kind, MenuKind::Menu | MenuKind::Link) {
+            let origin_item_id = row.item_id;
             let target = if row.target.is_empty() {
-                row.item_id
+                origin_item_id.clone()
             } else {
                 row.target
             };
-            let prev = self.active_menu.clone();
-            let mut stack = std::mem::take(&mut self.nav_stack);
-            if stack.last().map(String::as_str) != Some(prev.as_str()) {
-                stack.push(prev);
-            }
-            self.query.clear();
-            self.clear_selection_missing(Pane::Search);
-            self.clear_selection_missing(Pane::Browse);
-            self.enter_browse_route(&target, stack);
-            self.browse_selected = 0;
-            self.guard_resting_pointer();
-            self.active_route_key = Some(self.current_route_key());
-            self.rebuild_all();
-            if let Some(tx) = tx {
-                tx.focus(QUERY_FIELD_KEY, true);
-            }
+            self.push_browse_from_row(&target, &origin_item_id, tx);
             return;
         }
-        self.execute_launcher_action(row.action_kind, shift_held, tx);
+        let ctx = LaunchContext {
+            item_id: Some(&row.item_id),
+            label: &row.label,
+            is_recent: row.kind == MenuKind::RecentFile,
+            shift_held,
+        };
+        self.execute_launcher_action(row.action_kind, ctx, tx);
     }
 }

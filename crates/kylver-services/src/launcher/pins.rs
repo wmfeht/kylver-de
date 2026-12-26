@@ -64,6 +64,14 @@ pub enum PinEntry {
 }
 
 /// Address of a specific row inside [`PinStore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedPin {
+    pub id: String,
+    pub label: Option<String>,
+    pub folder_id: Option<String>,
+    pub index: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PinTarget {
     /// Top-level entry at `entries[idx]`.
@@ -75,6 +83,34 @@ pub enum PinTarget {
         /// Index of the child inside the folder's `items`.
         child_idx: usize,
     },
+}
+
+pub const MAX_PIN_SHORTCUT_SLOTS: usize = 9;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedPin {
+    pub id: String,
+    pub label: String,
+    pub folder_id: Option<String>,
+    pub folder_name: Option<String>,
+    pub available: bool,
+    pub shortcut_slot: Option<u8>,
+}
+
+#[must_use]
+pub fn assign_pin_shortcut_slots(availability: impl IntoIterator<Item = bool>) -> Vec<Option<u8>> {
+    let mut next_slot = 1usize;
+    availability
+        .into_iter()
+        .map(|available| {
+            if !available {
+                return None;
+            }
+            let slot = (next_slot <= MAX_PIN_SHORTCUT_SLOTS).then_some(next_slot as u8);
+            next_slot += 1;
+            slot
+        })
+        .collect()
 }
 
 /// Resolves the default user pins path (`$XDG_CONFIG_HOME/kylver/pins.toml` or
@@ -216,6 +252,54 @@ impl PinStore {
         }
     }
 
+    #[must_use]
+    pub fn load_effective(path: Option<&Path>, apps: &[DesktopApp]) -> Self {
+        let mut store = path.map(Self::load_or_default).unwrap_or_default();
+        store.seed_defaults_from_apps(apps);
+        store
+    }
+
+    #[must_use]
+    pub fn resolve_entries(&self, tree: &MenuTree) -> Vec<ResolvedPin> {
+        let mut next_slot = 1usize;
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            match entry {
+                PinEntry::Item { id, label } => {
+                    out.push(resolve_pin_item(
+                        tree,
+                        PinRef {
+                            id,
+                            custom_label: label.as_deref(),
+                            folder: None,
+                        },
+                        &mut next_slot,
+                    ));
+                }
+                PinEntry::Folder {
+                    id: folder_id,
+                    name,
+                    items,
+                    ..
+                } => {
+                    let folder = Some((folder_id.as_str(), name.as_str()));
+                    for child in items {
+                        out.push(resolve_pin_item(
+                            tree,
+                            PinRef {
+                                id: &child.id,
+                                custom_label: child.label.as_deref(),
+                                folder,
+                            },
+                            &mut next_slot,
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Saves pinned entries atomically to `path` in v2 TOML format.
     ///
     /// # Errors
@@ -312,10 +396,87 @@ impl PinStore {
 
     /// Unpins `id` from top-level or any folder. Returns `true` if it was present.
     pub fn unpin(&mut self, id: &str) -> bool {
-        let Some(target) = self.find_item(id) else {
+        self.take_item(id).is_some()
+    }
+
+    pub fn take_item(&mut self, id: &str) -> Option<RemovedPin> {
+        let target = self.find_item(id)?;
+        match target {
+            PinTarget::TopLevel(idx) => {
+                let PinEntry::Item { id, label } = self.entries.remove(idx) else {
+                    return None;
+                };
+                Some(RemovedPin {
+                    id,
+                    label,
+                    folder_id: None,
+                    index: idx,
+                })
+            }
+            PinTarget::FolderChild {
+                folder_idx,
+                child_idx,
+            } => {
+                let Some(PinEntry::Folder { id: fid, items, .. }) =
+                    self.entries.get_mut(folder_idx)
+                else {
+                    return None;
+                };
+                let child = items.remove(child_idx);
+                Some(RemovedPin {
+                    id: child.id,
+                    label: child.label,
+                    folder_id: Some(fid.clone()),
+                    index: child_idx,
+                })
+            }
+        }
+    }
+
+    pub fn restore_item(&mut self, removed: &RemovedPin) -> bool {
+        let trimmed = removed.id.trim();
+        if !valid_item_id(trimmed) || self.is_pinned(trimmed) {
+            return false;
+        }
+        let label = normalize_optional_label(removed.label.clone());
+        if self.restore_into_folder(removed, trimmed, label.clone()) {
+            return true;
+        }
+        let pos = removed.index.min(self.entries.len());
+        self.entries.insert(
+            pos,
+            PinEntry::Item {
+                id: trimmed.to_owned(),
+                label,
+            },
+        );
+        true
+    }
+
+    fn restore_into_folder(
+        &mut self,
+        removed: &RemovedPin,
+        id: &str,
+        label: Option<String>,
+    ) -> bool {
+        let Some(folder_id) = removed.folder_id.as_deref() else {
             return false;
         };
-        self.remove_target(target)
+        let Some(folder_idx) = self.find_folder(folder_id) else {
+            return false;
+        };
+        let Some(PinEntry::Folder { items, .. }) = self.entries.get_mut(folder_idx) else {
+            return false;
+        };
+        let pos = removed.index.min(items.len());
+        items.insert(
+            pos,
+            PinnedChild {
+                id: id.to_owned(),
+                label,
+            },
+        );
+        true
     }
 
     /// Toggles pin state for `id`. Returns `true` when `id` is now pinned, `false` when unpinned.
@@ -796,6 +957,64 @@ fn normalize_optional_label(label: Option<String>) -> Option<String> {
     })
 }
 
+struct PinRef<'a> {
+    id: &'a str,
+    custom_label: Option<&'a str>,
+    folder: Option<(&'a str, &'a str)>,
+}
+
+fn resolve_pin_item(tree: &MenuTree, pin: PinRef<'_>, next_slot: &mut usize) -> ResolvedPin {
+    let menu_entry = tree.get(pin.id);
+    let available = menu_entry.is_some();
+    let label = pin
+        .custom_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| menu_entry.map(|entry| entry.label.clone()))
+        .unwrap_or_else(|| format_unresolved_pin_label(pin.id));
+    let shortcut_slot = if available {
+        let slot = (*next_slot <= MAX_PIN_SHORTCUT_SLOTS).then_some(*next_slot as u8);
+        *next_slot += 1;
+        slot
+    } else {
+        None
+    };
+    ResolvedPin {
+        id: pin.id.to_owned(),
+        label,
+        folder_id: pin.folder.map(|(fid, _)| fid.to_owned()),
+        folder_name: pin.folder.map(|(_, fname)| fname.to_owned()),
+        available,
+        shortcut_slot,
+    }
+}
+
+fn format_unresolved_pin_label(id: &str) -> String {
+    let tail = id.rsplit('.').next().unwrap_or(id);
+    let formatted = tail
+        .split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out = first.to_uppercase().to_string();
+                    out.push_str(chars.as_str());
+                    out
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if formatted.is_empty() {
+        id.to_owned()
+    } else {
+        formatted
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,5 +1127,245 @@ mod tests {
             }
             other => panic!("expected folder preserved, got {other:?}"),
         }
+    }
+
+    fn make_app(id: &str, name: &str) -> DesktopApp {
+        DesktopApp {
+            id: format!("apps.{id}"),
+            desktop_id: id.to_owned(),
+            name: name.to_owned(),
+            generic_name: String::new(),
+            comment: String::new(),
+            exec: id.to_owned(),
+            raw_exec: id.to_owned(),
+            icon_name: String::new(),
+            icon_path: None,
+            keywords: Vec::new(),
+            categories: Vec::new(),
+            terminal: false,
+            startup_wm_class: None,
+            badge: crate::launcher::AppBadge::None,
+            desktop_file: PathBuf::new(),
+        }
+    }
+
+    fn sample_pin_store_with_unavailable_and_folder() -> PinStore {
+        let mut entries = vec![
+            PinEntry::Item {
+                id: "apps.missing-app".to_owned(),
+                label: None,
+            },
+            PinEntry::Item {
+                id: "apps.app-1".to_owned(),
+                label: Some("Custom One".to_owned()),
+            },
+            PinEntry::Folder {
+                id: "folder.work".to_owned(),
+                name: "Work".to_owned(),
+                expanded: true,
+                items: vec![
+                    PinnedChild {
+                        id: "apps.gone-in-folder".to_owned(),
+                        label: Some("Old Tool".to_owned()),
+                    },
+                    PinnedChild {
+                        id: "apps.app-2".to_owned(),
+                        label: None,
+                    },
+                ],
+            },
+        ];
+        entries.extend((3..=10).map(|n| PinEntry::Item {
+            id: format!("apps.app-{n}"),
+            label: None,
+        }));
+        entries.push(PinEntry::Item {
+            id: crate::launcher::RELOAD_THEME_ITEM_ID.to_owned(),
+            label: None,
+        });
+        PinStore::from_entries(entries)
+    }
+
+    #[test]
+    fn resolve_entries_and_slots_handle_unavailable_folders_custom_labels_and_cap_at_nine() {
+        let apps: Vec<DesktopApp> = (1..=10)
+            .map(|n| make_app(&format!("app-{n}"), &format!("App {n}")))
+            .collect();
+        let mut tree = crate::launcher::build_kylver_menu_tree(&apps, &[] as &[&str]);
+        crate::launcher::ensure_reload_theme_item(&mut tree);
+
+        let resolved = sample_pin_store_with_unavailable_and_folder().resolve_entries(&tree);
+        let expected_head = vec![
+            ResolvedPin {
+                id: "apps.missing-app".to_owned(),
+                label: "Missing App".to_owned(),
+                folder_id: None,
+                folder_name: None,
+                available: false,
+                shortcut_slot: None,
+            },
+            ResolvedPin {
+                id: "apps.app-1".to_owned(),
+                label: "Custom One".to_owned(),
+                folder_id: None,
+                folder_name: None,
+                available: true,
+                shortcut_slot: Some(1),
+            },
+            ResolvedPin {
+                id: "apps.gone-in-folder".to_owned(),
+                label: "Old Tool".to_owned(),
+                folder_id: Some("folder.work".to_owned()),
+                folder_name: Some("Work".to_owned()),
+                available: false,
+                shortcut_slot: None,
+            },
+            ResolvedPin {
+                id: "apps.app-2".to_owned(),
+                label: "App 2".to_owned(),
+                folder_id: Some("folder.work".to_owned()),
+                folder_name: Some("Work".to_owned()),
+                available: true,
+                shortcut_slot: Some(2),
+            },
+        ];
+        assert_eq!(&resolved[..4], expected_head.as_slice());
+        assert_eq!(
+            (
+                resolved[10].shortcut_slot,
+                resolved[11].shortcut_slot,
+                resolved[12].available,
+                resolved[12].shortcut_slot,
+            ),
+            (Some(9), None, true, None)
+        );
+        assert_eq!(
+            assign_pin_shortcut_slots(resolved.iter().map(|r| r.available)),
+            resolved.iter().map(|r| r.shortcut_slot).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn load_effective_distinguishes_missing_empty_and_unavailable_pins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_path = dir.path().join("missing.toml");
+        let empty_path = dir.path().join("empty.toml");
+        let empty_v2_path = dir.path().join("empty_v2.toml");
+        let unavailable_path = dir.path().join("unavailable.toml");
+
+        let apps = vec![
+            make_app("foot", "Foot Terminal"),
+            make_app("firefox", "Firefox"),
+            make_app("neovim", "Neovim"),
+        ];
+
+        let missing = PinStore::load_effective(Some(&missing_path), &apps);
+        assert!(!missing.was_loaded_from_disk());
+        assert_eq!(
+            missing.ids(),
+            vec!["apps.foot", "apps.firefox", "apps.neovim"]
+        );
+
+        fs::write(&empty_path, "").expect("write empty");
+        let empty = PinStore::load_effective(Some(&empty_path), &apps);
+        assert!(empty.was_loaded_from_disk());
+        assert!(empty.entries().is_empty());
+
+        fs::write(&empty_v2_path, "version = 2\nentries = []\n").expect("write empty v2");
+        let empty_v2 = PinStore::load_effective(Some(&empty_v2_path), &apps);
+        assert!(empty_v2.was_loaded_from_disk());
+        assert!(empty_v2.entries().is_empty());
+
+        PinStore::from_ids(["apps.removed".to_owned()])
+            .save(&unavailable_path)
+            .expect("save unavailable");
+        let unavailable = PinStore::load_effective(Some(&unavailable_path), &apps);
+        assert!(unavailable.was_loaded_from_disk());
+        assert_eq!(unavailable.ids(), vec!["apps.removed"]);
+    }
+
+    fn sample_undo_store() -> PinStore {
+        PinStore::from_entries(vec![
+            PinEntry::Item {
+                id: "apps.foot".to_owned(),
+                label: None,
+            },
+            PinEntry::Item {
+                id: "apps.firefox".to_owned(),
+                label: Some("Browser".to_owned()),
+            },
+            PinEntry::Folder {
+                id: "folder.work".to_owned(),
+                name: "Work".to_owned(),
+                expanded: true,
+                items: vec![
+                    PinnedChild {
+                        id: "apps.neovim".to_owned(),
+                        label: Some("Editor".to_owned()),
+                    },
+                    PinnedChild {
+                        id: "apps.btop".to_owned(),
+                        label: None,
+                    },
+                ],
+            },
+        ])
+    }
+
+    #[test]
+    fn take_and_restore_top_level_preserves_label_and_order() {
+        let mut store = sample_undo_store();
+        let removed_top = store.take_item("apps.firefox").expect("take firefox");
+        assert_eq!(
+            (
+                removed_top.index,
+                removed_top.label.as_deref(),
+                removed_top.folder_id.as_deref(),
+            ),
+            (1, Some("Browser"), None)
+        );
+        assert_eq!(
+            (
+                store.restore_item(&removed_top),
+                store.restore_item(&removed_top),
+            ),
+            (true, false)
+        );
+        assert_eq!(store.entries()[1], sample_undo_store().entries()[1]);
+    }
+
+    #[test]
+    fn restore_item_with_missing_folder_falls_back_to_top_level_with_label() {
+        let mut store = sample_undo_store();
+        let orphan = RemovedPin {
+            id: "apps.lazygit".to_owned(),
+            label: Some("Git".to_owned()),
+            folder_id: Some("folder.gone".to_owned()),
+            index: 99,
+        };
+        assert!(store.restore_item(&orphan));
+        assert_eq!(
+            store.entries().last(),
+            Some(&PinEntry::Item {
+                id: "apps.lazygit".to_owned(),
+                label: Some("Git".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn take_and_restore_folder_child_preserves_folder_and_label() {
+        let mut store = sample_undo_store();
+        let removed_child = store.take_item("apps.neovim").expect("take neovim");
+        assert_eq!(
+            (
+                removed_child.folder_id.as_deref(),
+                removed_child.index,
+                removed_child.label.as_deref()
+            ),
+            (Some("folder.work"), 0, Some("Editor"))
+        );
+        assert!(store.restore_item(&removed_child));
+        assert_eq!(store.entries()[2], sample_undo_store().entries()[2]);
     }
 }

@@ -104,6 +104,7 @@ use smithay::wayland::selection::SelectionTarget;
 mod activation;
 mod animations;
 mod bell;
+use bell::SystemBellPlayer;
 mod broker_badge;
 mod capture_actions;
 mod config_input;
@@ -134,8 +135,10 @@ mod monitor_config;
 mod monitor_layout;
 mod output_color;
 mod outputs;
-mod overview;
+pub(crate) mod overview;
+pub(crate) mod overview_a11y;
 mod overview_keys;
+pub(crate) use overview_keys::overview_can_confirm_empty_preview;
 mod overview_rescue;
 mod placement;
 mod scene;
@@ -159,6 +162,7 @@ mod xdg_output;
 
 pub use crate::syncobj::{SurfaceSyncPoints, vulkan_dmabuf_formats};
 use config_input::build_input_watcher;
+pub(crate) use ghost_catalog::ShellLaunchResult;
 use init::build_kylver_state;
 #[cfg(test)]
 use modals::resolve_acyclic_modal_parent;
@@ -222,6 +226,9 @@ pub struct KylverState {
     /// Monotonic revision bumped whenever managed window membership, metadata (`app_id`/`title`),
     /// or floating state changes (used by the O(1) `sync_window_decorations` fast-path skip key).
     metadata_revision: u64,
+    overview_shortcuts_cache: Option<((u64, bool), kylver_ssd::OverviewTargetShortcuts)>,
+    #[cfg(test)]
+    overview_shortcut_resolve_count: usize,
     /// Counts `sync_window_decorations_state` invocations in unit tests.
     #[cfg(test)]
     decoration_sync_count: usize,
@@ -421,14 +428,15 @@ pub struct KylverState {
     /// Retained bottom/right resize anchors for windows whose top/left edge was resized and whose
     /// client has not yet committed a buffer matching the new configure size.
     pending_resize_anchors: HashMap<WindowId, PendingResizeAnchor>,
-    /// Timestamp of the most recent visual bell pulse (for scene flash and shell hooks).
+    system_bell_mode: kylver_tokens::SystemBellMode,
     pub last_visual_bell: Option<Instant>,
+    last_audible_bell: Option<Instant>,
     pub(crate) broker_activity: bool,
     broker_badge: broker_badge::Presentation,
-    /// Cumulative number of accepted `xdg_system_bell_v1::ring` requests.
     system_bell_count: u64,
-    /// Latest pending system bell notification `(Option<WindowId>)` awaiting shell/audio pickup.
+    system_bell_sound_count: u64,
     pending_bell_event: Option<Option<WindowId>>,
+    system_bell_player: SystemBellPlayer,
     /// Bounded per-client timestamps enforcing [`BELL_MIN_INTERVAL`] rate-limiting.
     bell_last_ring_by_client: HashMap<ClientId, Instant>,
     /// Timestamp of the most recent unattributed (`surface: None`) system bell ring.
@@ -475,6 +483,7 @@ pub struct KylverState {
     app_catalog_cache: HashMap<String, CachedGhostAppMeta>,
     /// Short-lived workspace affinities for recently launched overview ghost apps (`15 s` TTL).
     pending_ghost_launches: Vec<PendingGhostLaunchAffinity>,
+    pending_ghost_shell_requests: HashMap<u64, ClientId>,
     /// Newly mapped windows that have not yet received their first non-empty `app_id` (or an
     /// explicit `xdg_activation_v1` routing), eligible once for ghost-launch workspace affinity.
     unrouted_new_windows: HashSet<WindowId>,
@@ -500,6 +509,8 @@ pub struct KylverState {
     )>,
     /// Recent overview `xdg_toplevel::close` requests tracked for `"Save changes?"` modal rescue.
     pub(crate) recent_overview_close_requests: HashMap<WindowId, Instant>,
+    /// Suppresses intermediate focus/activation effects during multi-step rescue transfers.
+    suppress_focus_effects: bool,
     /// Test-only set of windows simulated to have unsignaled `linux-drm-syncobj-v1` acquire points.
     #[cfg(test)]
     pub test_unsignaled_sync_windows: HashSet<WindowId>,
@@ -693,6 +704,9 @@ pub struct KylverState {
     pub terminal_cmd: String,
     /// Whether a right-button drag pan is currently active inside overview mode.
     overview_pan_drag: bool,
+    pub(crate) overview_stash_hovered: bool,
+    pub(crate) overview_launch_button_hovered: Option<kylver_ssd::OverviewLaunchFailureAction>,
+    pub(crate) overview_a11y: overview_a11y::OverviewA11yBridge,
     /// Active libinput multi-finger touchpad swipe gesture state.
     active_swipe: Option<ActiveSwipeGesture>,
     /// Cached `(1-based tab index, total tabs)` per `(workspace, window_id)` snapshotted before

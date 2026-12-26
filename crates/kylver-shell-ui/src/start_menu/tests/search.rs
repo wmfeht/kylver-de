@@ -109,7 +109,7 @@ fn assert_command_suggestions(s: &StartMenuState) {
         "command mode must exclusively emit SearchSection::Command rows"
     );
     let suggestions = &s.search_rows;
-    assert_eq!(SearchSection::Command.title(), "RUN COMMAND");
+    assert_eq!(SearchSection::Command.title(), "RUN A PROGRAM");
     assert_eq!(suggestions[0].row.item_id, "cmd.run");
     assert!(
         suggestions

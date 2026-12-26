@@ -75,7 +75,7 @@ pub(super) fn attach_context_menu(
         .min_width(184.0)
         .modal_secondary_repost(true)
         .on_close_tx(|s: &mut StartMenuState, tx: &mut Tx| {
-            s.close_context_menu();
+            s.close_context_menu_with_tx(Some(tx));
             tx.focus(QUERY_FIELD_KEY, true);
         });
 
@@ -107,10 +107,8 @@ fn pin_action(item_id: String, label: String, pinned: bool) -> KitMenuItem {
             .icon(icons::icon(IconName::PinOff))
             .danger(true)
             .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
-                s.close_context_menu();
-                if s.unpin_item(&item_id) {
-                    s.set_status_hint(format!("Unpinned {label}"));
-                }
+                s.close_context_menu_with_tx(Some(tx));
+                s.unpin_item_with_feedback(&item_id, &label);
                 tx.focus(QUERY_FIELD_KEY, true);
             })
     } else {
@@ -118,10 +116,8 @@ fn pin_action(item_id: String, label: String, pinned: bool) -> KitMenuItem {
             .key("ctx-pin")
             .icon(icons::icon(IconName::Pin))
             .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
-                s.close_context_menu();
-                if s.pin_item(&item_id) {
-                    s.set_status_hint(format!("Pinned {label}"));
-                }
+                s.close_context_menu_with_tx(Some(tx));
+                s.pin_item_with_feedback(&item_id, &label);
                 tx.focus(QUERY_FIELD_KEY, true);
             })
     }
@@ -133,7 +129,7 @@ fn launch_action(launch_id: String, open_label: &'static str) -> KitMenuItem {
         .icon(icons::icon(IconName::ChevronRight))
         .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
             let shift_held = tx.mods().shift;
-            s.close_context_menu();
+            s.close_context_menu_with_tx(Some(tx));
             s.activate_item_by_id_with_shift(&launch_id, shift_held, Some(tx));
         })
 }

@@ -697,23 +697,43 @@ impl KylverState {
         true
     }
 
-    /// Finds the first managed window matching `app_id` (checking live Wayland/X11 surface
-    /// metadata first and falling back to `kylver_core::WindowState::app_id`).
+    fn window_matches_app_id(&self, id: WindowId, needle: &str) -> bool {
+        if let Some(managed) = self.windows.get(&id) {
+            let (live_app_id, _) = managed_window_metadata(managed);
+            if live_app_id == needle {
+                return true;
+            }
+        }
+        self.core.window(id).is_some_and(|win| win.app_id == needle)
+    }
+
+    /// Finds the first visible (non-stashed) managed window matching `app_id` (checking live
+    /// Wayland/X11 surface metadata first and falling back to `kylver_core::WindowState::app_id`).
     #[must_use]
     pub fn find_window_by_app_id(&self, app_id: &str) -> Option<WindowId> {
         let needle = app_id.trim();
         if needle.is_empty() {
             return None;
         }
-        self.core.window_order().iter().copied().find(|&id| {
-            if let Some(managed) = self.windows.get(&id) {
-                let (live_app_id, _) = managed_window_metadata(managed);
-                if live_app_id == needle {
-                    return true;
-                }
-            }
-            self.core.window(id).is_some_and(|win| win.app_id == needle)
-        })
+        self.core
+            .window_order()
+            .iter()
+            .copied()
+            .find(|&id| self.window_matches_app_id(id, needle))
+    }
+
+    /// Finds the first stashed managed window matching `app_id`.
+    #[must_use]
+    pub fn find_stashed_window_by_app_id(&self, app_id: &str) -> Option<WindowId> {
+        let needle = app_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.core
+            .stashed_window_order()
+            .iter()
+            .copied()
+            .find(|&id| self.window_matches_app_id(id, needle))
     }
 
     fn saved_monitor_id(&self, name: &str, ident: &MonitorIdentity) -> Option<String> {

@@ -63,15 +63,24 @@ impl BarRenderCtx<'_> {
         )
     }
 
-    pub(super) fn active_window_chip<S: StatusBarActionSink>(&self, compact: bool) -> Option<El> {
+    pub(super) fn active_window_max_width(&self, title: super::style::TitleMode) -> f32 {
+        if title == super::style::TitleMode::Hidden
+            || focused_window_title(&self.ctx.snapshot.compositor).is_none()
+        {
+            return 0.0;
+        }
+        let scale = self.params.metrics.font_scale;
+        if title == super::style::TitleMode::Compact {
+            140.0 * scale
+        } else {
+            240.0 * scale
+        }
+    }
+
+    pub(super) fn active_window_chip<S: StatusBarActionSink>(&self, max_width: f32) -> Option<El> {
         let (ctx, look, metrics) = (self.ctx, self.look, self.params.metrics);
         let title = focused_window_title(&ctx.snapshot.compositor)?;
         let font_title = TextStyle::new(11.0 * metrics.font_scale, 400.0);
-        let max_width = if compact {
-            140.0 * metrics.font_scale
-        } else {
-            240.0 * metrics.font_scale
-        };
 
         let chip = row()
             .key("bar-active-window")

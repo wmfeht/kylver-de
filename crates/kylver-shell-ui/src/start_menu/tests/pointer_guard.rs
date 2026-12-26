@@ -109,15 +109,17 @@ enum PaneCase {
 }
 
 impl PaneCase {
-    fn open(self, menu: &mut MenuPanel) -> (String, Vec<ShellAction>, Vec<ShellAction>) {
+    fn open(self, menu: &mut MenuPanel) -> (String, String, Vec<ShellAction>, Vec<ShellAction>) {
         match self {
             Self::HomeMenu => {
                 menu.update(|state| state.enter_menu_folder("apps", "apps", None));
                 menu.frame(FRAME);
                 let first = &menu.state().tree_rows[0];
                 let second = &menu.state().tree_rows[1];
+                let third = &menu.state().tree_rows[2];
                 (
                     tree_row_key(&first.item_id),
+                    tree_row_key(&third.item_id),
                     action_for_kind(&first.action_kind),
                     action_for_kind(&second.action_kind),
                 )
@@ -127,8 +129,10 @@ impl PaneCase {
                 assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
                 let first = &menu.state().pinned_tiles[0];
                 let second = &menu.state().pinned_tiles[1];
+                let third = &menu.state().pinned_tiles[2];
                 (
                     pinned_tile_key(&first.item_id),
+                    pinned_tile_key(&third.item_id),
                     action_for_kind(&first.action_kind),
                     action_for_kind(&second.action_kind),
                 )
@@ -140,6 +144,7 @@ impl PaneCase {
                 let second = &menu.state().browse_rows[1];
                 (
                     row_element_key(0),
+                    row_element_key(2),
                     action_for_kind(&first.action_kind),
                     action_for_kind(&second.action_kind),
                 )
@@ -151,6 +156,7 @@ impl PaneCase {
                 let second = &menu.state().search_rows[1].row;
                 (
                     row_element_key(0),
+                    row_element_key(2),
                     action_for_kind(&first.action_kind),
                     action_for_kind(&second.action_kind),
                 )
@@ -201,8 +207,7 @@ impl PaneCase {
     }
 }
 
-const POST_SCROLL_DELTA: f32 = -136.0;
-const SCROLL_BACK_DELTA: f32 = 200.0;
+const SCROLL_BACK_DELTA: f32 = 300.0;
 
 fn settle_scroll(menu: &mut MenuPanel, at: (f32, f32), delta_y: f32) {
     menu.panel.on_pointer_scroll(at.0, at.1, 0.0, delta_y);
@@ -216,8 +221,15 @@ fn prepare_jittered_pane(
     scale: f32,
 ) -> (MenuPanel, (f32, f32), Vec<ShellAction>, Vec<ShellAction>) {
     let mut menu = menu_at_scale(scale);
-    let (row0_key, first_action, second_action) = pane.open(&mut menu);
+    let (row0_key, target_key, first_action, second_action) = pane.open(&mut menu);
     let row0 = menu.center(&row0_key);
+    // Scroll far enough that a row past index 1 (or the next row in a grid) lands under row0.
+    let target_y = if matches!(pane, PaneCase::HomePinned) {
+        row0.1 + 136.0
+    } else {
+        menu.center(&target_key).1
+    };
+    let post_scroll_delta = row0.1 - target_y;
     menu.panel.on_pointer_move(row0.0, row0.1);
     menu.frame(FRAME);
     pane.assert_single_selected(menu.state(), 0);
@@ -238,7 +250,7 @@ fn prepare_jittered_pane(
         "{pane:?} @ {scale}x must overflow so scroll test is meaningful"
     );
     let scroll_before = pane.scrollbar(menu.state()).pos().offset[1];
-    settle_scroll(&mut menu, row0, POST_SCROLL_DELTA);
+    settle_scroll(&mut menu, row0, post_scroll_delta);
     assert!(
         pane.scrollbar(menu.state()).pos().offset[1] > scroll_before,
         "{pane:?} @ {scale}x scroll offset must advance"

@@ -327,6 +327,7 @@ mod tests {
             label: id.to_owned(),
             folder_id: folder.map(str::to_owned),
             folder_name: folder.map(str::to_owned),
+            available: true,
         }
     }
 

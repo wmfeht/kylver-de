@@ -234,7 +234,7 @@ fn build_overview_emit_ctx<'a>(
         .as_ref()
         .map_or_else(|| state.core.top_inset(), |o| o.insets.top)
         .max(0);
-    let has_filter_bar = prepared.overview_active && !state.core.overview().filter_query.is_empty();
+    let has_filter_bar = prepared.overview_active;
     let avail_top = top_inset as f32
         + if has_filter_bar {
             OVERVIEW_FILTER_HUD_INSET
@@ -264,6 +264,7 @@ fn build_overview_emit_ctx<'a>(
         card_plans: &host.overview_card_plans,
         filter_bar: host.overview_filter_bar,
         empty_state: host.overview_empty_state,
+        target_strip: host.overview_target_strip,
         overview_active: prepared.overview_active,
         isolating_window,
         has_filter_bar,
@@ -279,7 +280,7 @@ fn build_window_emit_ctx<'a, 's>(
     state_and_panels: (&'s KylverState, &'s MemfdPanelHost),
     prepared: &'a PreparedFrameScene,
     ov_ctx: &OverviewEmitCtx<'_>,
-    wallpaper_blur_layers: &'s [(u64, f32)],
+    wallpaper_blur_layers: &'s [super::wallpaper_blur::BlurredWallpaperLayer],
 ) -> WindowEmitCtx<'a, 's>
 where
     'a: 's,
@@ -349,8 +350,7 @@ impl StageBSceneHost {
         );
         emit_ime_popups_layer(
             pending_items,
-            state,
-            &prepared.viewport,
+            (state, &prepared.viewport),
             &prepared.hdr_ctx,
             (&prepared.synced, isolating_window),
         );
@@ -396,6 +396,32 @@ impl StageBSceneHost {
         }
     }
 
+    fn emit_background_layers(
+        panel_ctx: &PanelLayerPlanCtx<'_>,
+        prepared: &PreparedFrameScene,
+        pending_items: &mut Vec<SceneItem<'_>>,
+        planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
+    ) {
+        emit_wallpaper_layer(
+            pending_items,
+            &prepared.wallpaper_draws,
+            prepared.viewport.src_logical_size,
+            &prepared.hdr_ctx,
+        );
+        emit_panel_layer_items(
+            panel_ctx,
+            PanelLayer::Background,
+            pending_items,
+            planned_backdrops,
+        );
+        emit_panel_layer_items(
+            panel_ctx,
+            PanelLayer::Bottom,
+            pending_items,
+            planned_backdrops,
+        );
+    }
+
     fn collect_stage1_items<'a>(
         &self,
         mut contents: Option<&mut crate::presentation::FrameContents>,
@@ -405,7 +431,7 @@ impl StageBSceneHost {
             &'a PreparedFrameScene,
             wgpu::TextureFormat,
             StageBRenderOptions,
-            &'a [(u64, f32)],
+            &'a [super::wallpaper_blur::BlurredWallpaperLayer],
         ),
     ) -> (Vec<SceneItem<'a>>, Vec<PlannedPanelBackdrop>) {
         let (prepared, target_format, options, wallpaper_blur_layers) = prepared_and_fmt;
@@ -426,21 +452,9 @@ impl StageBSceneHost {
             prepared,
             (target_format, &deco_external_gens),
         );
-
-        emit_wallpaper_layer(
-            &mut pending_items,
-            &prepared.wallpaper_draws,
-            prepared.viewport.src_logical_size,
-        );
-        emit_panel_layer_items(
+        Self::emit_background_layers(
             &panel_ctx,
-            PanelLayer::Background,
-            &mut pending_items,
-            &mut planned_backdrops,
-        );
-        emit_panel_layer_items(
-            &panel_ctx,
-            PanelLayer::Bottom,
+            prepared,
             &mut pending_items,
             &mut planned_backdrops,
         );
@@ -695,6 +709,45 @@ impl StageBSceneHost {
         )
     }
 
+    fn ensure_wallpaper_blurs_for_frame(
+        &mut self,
+        ctx_and_enc: (&VulkanHostContext, &mut wgpu::CommandEncoder),
+        prepared: &PreparedFrameScene,
+        (target_format, only_window): (wgpu::TextureFormat, bool),
+    ) -> Result<super::wallpaper_blur::WallpaperBlurFrameResult, GpuError> {
+        let (ctx, encoder) = ctx_and_enc;
+        let res = if !only_window {
+            let blur_req = super::wallpaper_blur::WallpaperBlurRequest {
+                render_output_id: prepared.viewport.spec.output_id,
+                ordered_windows: &prepared.ordered_windows,
+                wallpaper_draws: &prepared.wallpaper_draws,
+                wallpaper_slots: self.wallpapers.slots(prepared.viewport.scene_output_id),
+                target_format,
+                output_size: prepared.viewport.scene_phys_size,
+                color_target: prepared.hdr_ctx.blur_color_target(),
+                hdr_ctx: &prepared.hdr_ctx,
+            };
+            self.wallpaper_blurs.ensure_for_output(
+                &blur_req,
+                &mut super::wallpaper_blur::WallpaperBlurGpu {
+                    shm_cache: &self.shm_cache,
+                    backdrop_blur: &mut self.backdrop_blur,
+                    compositor: &mut self.compositor,
+                    ctx,
+                    encoder,
+                },
+            )?
+        } else {
+            super::wallpaper_blur::WallpaperBlurFrameResult::default()
+        };
+        for view_id in &res.evicted_view_ids {
+            let _ = self
+                .compositor
+                .evict_texture(kylver_gpu::SceneTextureKey::ExternalView(*view_id));
+        }
+        Ok(res)
+    }
+
     fn encode_stage2_and_resolve(
         &mut self,
         state_and_panels: (&KylverState, &MemfdPanelHost),
@@ -709,31 +762,11 @@ impl StageBSceneHost {
         } else {
             req.target.format
         };
-        let wallpaper_blur_res = if req.options.only_window.is_none() {
-            let blur_req = super::wallpaper_blur::WallpaperBlurRequest {
-                render_output_id: prepared.viewport.spec.output_id,
-                ordered_windows: &prepared.ordered_windows,
-                wallpaper_draws: &prepared.wallpaper_draws,
-                wallpaper_slots: self.wallpapers.slots(prepared.viewport.scene_output_id),
-                target_format: scene_target_format,
-                output_size: prepared.viewport.scene_phys_size,
-                color_target: prepared.hdr_ctx.blur_color_target(),
-            };
-            self.wallpaper_blurs.ensure_for_output(
-                &blur_req,
-                &self.shm_cache,
-                &mut self.backdrop_blur,
-                ctx,
-                encoder,
-            )?
-        } else {
-            super::wallpaper_blur::WallpaperBlurFrameResult::default()
-        };
-        for view_id in &wallpaper_blur_res.evicted_view_ids {
-            let _ = self
-                .compositor
-                .evict_texture(kylver_gpu::SceneTextureKey::ExternalView(*view_id));
-        }
+        let wallpaper_blur_res = self.ensure_wallpaper_blurs_for_frame(
+            (ctx, encoder),
+            &prepared,
+            (scene_target_format, req.options.only_window.is_some()),
+        )?;
         let wallpaper_blur_stats = wallpaper_blur_res.stats;
         let contents = match &mut req.hooks {
             StageBSubmitHooks::Scanout(scanout) => scanout.contents.as_deref_mut(),

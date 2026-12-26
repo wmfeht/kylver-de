@@ -99,6 +99,7 @@ impl KylverState {
         self.sync_shell_keyboard_focus();
         let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
         self.refresh_pointer_focus(time_ms);
+        self.refresh_overview_hover_from_pointer();
         self.recompute_idle_inhibition(Instant::now());
         self.push_shell_state_snapshot();
         self.needs_redraw = true;

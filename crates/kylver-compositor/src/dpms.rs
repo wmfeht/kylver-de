@@ -16,6 +16,7 @@ use std::{
 
 use anyhow::Context;
 use kylver_core::{DpmsMode, LidCloseAction};
+pub use kylver_core::{LidCloseOutcome, evaluate_lid_close_policy};
 use serde::Deserialize;
 use smithay::reexports::drm::control::{Device as ControlDevice, connector, property};
 use tracing::{debug, warn};
@@ -178,56 +179,6 @@ pub const fn classify_evdev_key_wake(
         InputWakeKind::Keyboard,
         !non_shift_modifier_held && is_printable_scancode,
     )
-}
-
-/// Action outcome computed by [`evaluate_lid_close_policy`] when a laptop lid closes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LidCloseOutcome {
-    /// Lock the session and request system suspend (single-panel default).
-    LockAndSuspend,
-    /// Power off only internal laptop panel connector(s) via DPMS while leaving external monitors
-    /// active (clamshell mode).
-    DisableInternalPanel,
-    /// Lock the session and power off internal panel connector(s) without suspending.
-    LockOnly,
-    /// Ignore the lid-close switch event.
-    Ignore,
-}
-
-/// Evaluates the configured [`LidCloseAction`] against whether at least one enabled external
-/// display is currently connected (`has_external_display`).
-///
-/// - [`LidCloseAction::LockAndSuspend`] automatically switches to clamshell
-///   [`LidCloseOutcome::DisableInternalPanel`] when an external display is connected, and returns
-///   [`LidCloseOutcome::LockAndSuspend`] on single-panel laptops.
-/// - [`LidCloseAction::DisableInternalPanel`] returns [`LidCloseOutcome::DisableInternalPanel`]
-///   when an external display is connected, or [`LidCloseOutcome::LockOnly`] when no external
-///   display is present so closing an undocked laptop never leaves an unlocked session.
-/// - [`LidCloseAction::LockOnly`] always returns [`LidCloseOutcome::LockOnly`].
-/// - [`LidCloseAction::Ignore`] always returns [`LidCloseOutcome::Ignore`].
-#[must_use]
-pub const fn evaluate_lid_close_policy(
-    action: LidCloseAction,
-    has_external_display: bool,
-) -> LidCloseOutcome {
-    match action {
-        LidCloseAction::LockAndSuspend => {
-            if has_external_display {
-                LidCloseOutcome::DisableInternalPanel
-            } else {
-                LidCloseOutcome::LockAndSuspend
-            }
-        }
-        LidCloseAction::DisableInternalPanel => {
-            if has_external_display {
-                LidCloseOutcome::DisableInternalPanel
-            } else {
-                LidCloseOutcome::LockOnly
-            }
-        }
-        LidCloseAction::LockOnly => LidCloseOutcome::LockOnly,
-        LidCloseAction::Ignore => LidCloseOutcome::Ignore,
-    }
 }
 
 /// Returns `true` if any connector name in `connector_names` is an external (non-internal) display
@@ -1512,6 +1463,17 @@ lid_close_action = "disable_internal_panel"
             custom.lid_close_action,
             LidCloseAction::DisableInternalPanel
         );
+
+        for action in [
+            LidCloseAction::LockAndSuspend,
+            LidCloseAction::DisableInternalPanel,
+            LidCloseAction::LockOnly,
+            LidCloseAction::Ignore,
+        ] {
+            let raw = format!("[lock]\nlid_close_action = \"{}\"\n", action.as_str());
+            let parsed = DrmLockPowerPolicy::from_toml_str(&raw).expect("parse lid_close_action");
+            assert_eq!(parsed.lid_close_action, action);
+        }
     }
 
     #[test]

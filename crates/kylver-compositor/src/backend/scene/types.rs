@@ -75,9 +75,6 @@ pub(super) const MODAL_PARENT_SCRIM_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.25];
 /// Peak alpha for the brief compositor visual bell flash overlay.
 pub(super) const VISUAL_BELL_FLASH_MAX_ALPHA: f32 = 0.08;
 
-/// Vertical top margin (px) below the top bar for the overview live-filter bar pill.
-pub(super) const OVERVIEW_FILTER_BAR_TOP_MARGIN: i32 = 16;
-
 /// Alpha for scroll-drag drop-zone preview highlights.
 pub(super) const DROP_PREVIEW_ALPHA: f32 = 0.22;
 
@@ -502,12 +499,18 @@ pub(super) struct DecorationSyncKey {
     pub(super) overview_active: bool,
     pub(super) overview_selected_hash: u64,
     pub(super) overview_hovered_hash: u64,
+    pub(super) overview_reveal_action: u8,
+    pub(super) overview_selection_notice_hash: u64,
+    pub(super) overview_stash_restore_hash: u64,
+    pub(super) overview_shortcuts_hash: u64,
     pub(super) overview_workspace: u32,
     pub(super) overview_origin_workspace: u32,
     pub(super) overview_filter_hash: u64,
     pub(super) overview_matched_count: usize,
     pub(super) overview_ghost_count: usize,
     pub(super) overview_total_count: usize,
+    pub(super) overview_stash_count: usize,
+    pub(super) overview_stash_flags: u8,
     pub(super) overview_sections_hash: u64,
     pub(super) overview_cards_hash: u64,
     pub(super) overview_scroll_x_bits: u32,

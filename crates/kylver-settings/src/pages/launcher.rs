@@ -5,16 +5,18 @@
 //! provider reload.
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_services::MAX_RECENT_LIMIT;
+use kylver_services::{MAX_RECENT_LIMIT, assign_pin_shortcut_slots};
 use rune::{Color, Cursor, Drag, El, Phase, Tx, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, Range, action_button, badge_pill, body_font, group_card, icon_button,
-    keyed_number_stepper, option_row, row_desc_font, section_heading, switch_row,
+    BadgeTone, Range, action_button, badge_pill, body_font, focus_parent_if_collapsed, group_card,
+    icon_button, keyed_number_stepper, option_row, row_desc_font, section_heading, slider_field_el,
+    switch_row,
 };
 use crate::host::PinnedItemSummary;
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, stepper_focus_key};
+use crate::state::{SettingsPage, SettingsState};
 
 mod drag;
 
@@ -23,7 +25,7 @@ pub use drag::{
 };
 
 /// Searchable keywords for global settings search across the Launcher page.
-pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels calculator math command runner prefix confirm power safety history clear pins.toml pin unpin reorder move drag reload providers apps desktop";
+pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels backdrop dim dimming scrim darken calculator math run program direct arguments command runner prefix confirm power safety history clear command-history.json pins.toml pin unpin reorder move drag reload providers apps desktop";
 
 const OPEN_WINDOWS_META: SearchMeta = SearchMeta::new(
     "launcher-show-open-windows",
@@ -49,6 +51,12 @@ const CUSTOM_INSET_META: SearchMeta = SearchMeta::new(
     "Manual vertical clearance below the top monitor edge when Auto inset is off (0\u{2013}120 px).",
     "launcher custom top inset pixels offset margin",
 );
+const MENU_DIM_META: SearchMeta = SearchMeta::new(
+    "menu-backdrop-dim",
+    "Menu backdrop dimming",
+    "Dimming scrim intensity behind the launcher overlay (0\u{2013}100%).",
+    "launcher menu backdrop dimming scrim darken overlay",
+);
 const CALCULATOR_META: SearchMeta = SearchMeta::new(
     "launcher-enable-calculator",
     "Inline Calculator",
@@ -57,9 +65,9 @@ const CALCULATOR_META: SearchMeta = SearchMeta::new(
 );
 const COMMAND_RUNNER_META: SearchMeta = SearchMeta::new(
     "launcher-enable-command-runner",
-    "Command Runner (> prefix)",
-    "Enable executing shell commands and PATH completions by prefixing queries with `>`.",
-    "launcher command runner prefix shell execute providers",
+    "Run a program (> prefix)",
+    "Directly launch a program with parsed arguments by prefixing queries with `>`. No shell is used, so pipes, redirection, and shell expansion are not applied automatically.",
+    "launcher run program command runner prefix execute arguments direct path completions providers",
 );
 const CONFIRM_POWER_META: SearchMeta = SearchMeta::new(
     "launcher-confirm-power-actions",
@@ -69,9 +77,9 @@ const CONFIRM_POWER_META: SearchMeta = SearchMeta::new(
 );
 const CLEAR_HISTORY_META: SearchMeta = SearchMeta::new(
     "launcher-clear-command-history",
-    "Command runner history",
-    "Remove all saved `>` command runner history entries immediately.",
-    "launcher clear command runner history reset",
+    "Saved run history",
+    "Stores up to 100 recently run program lines (arguments, terminal mode, run count, and last-run time) in command-history.json. Clearing removes all entries immediately.",
+    "launcher clear saved run command runner history reset command-history.json",
 );
 const PINNED_ITEMS_META: SearchMeta = SearchMeta::new(
     "launcher-pinned-items",
@@ -91,6 +99,7 @@ const STATIC_METAS: &[SearchMeta] = &[
     RECENT_FILES_META,
     AUTO_INSET_META,
     CUSTOM_INSET_META,
+    MENU_DIM_META,
     CALCULATOR_META,
     COMMAND_RUNNER_META,
     CONFIRM_POWER_META,
@@ -116,7 +125,17 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
 }
 
 fn pinned_item_matches(item: &PinnedItemSummary, query: &SearchQuery) -> bool {
-    query.matches_fields(&[&item.id, &item.label])
+    let status = if item.available {
+        ""
+    } else {
+        "unavailable unresolved"
+    };
+    query.matches_fields(&[&item.id, &item.label, status])
+}
+
+#[must_use]
+pub fn pin_shortcut_slots(items: &[PinnedItemSummary]) -> Vec<Option<u8>> {
+    assign_pin_shortcut_slots(items.iter().map(|item| item.available))
 }
 
 #[must_use]
@@ -157,6 +176,136 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     out
 }
 
+fn launcher_hit(meta: SearchMeta, dest: &'static str, value: String, focus: &str) -> SearchResult {
+    SearchResult::from_spec(HitSpec {
+        id: meta.id.to_owned(),
+        page: SettingsPage::Launcher,
+        destination: dest.into(),
+        title: meta.label.to_owned(),
+        current_value: value,
+        scroll_key: format!("settings-row-{}", meta.id),
+        focus_key: focus.to_owned(),
+    })
+}
+
+const CUSTOM_INSET_MAX_PX: f64 = 120.0;
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    push_layout_hits(state, query, &mut hits);
+    push_provider_hits(state, query, &mut hits);
+    hits
+}
+
+fn push_layout_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    let cfg = &state.shell_config.launcher;
+    if OPEN_WINDOWS_META.matches(query) {
+        hits.push(launcher_hit(
+            OPEN_WINDOWS_META,
+            "Launcher \u{00B7} Layout",
+            on_off(cfg.show_open_windows).to_owned(),
+            "settings-switch-launcher-show-open-windows",
+        ));
+    }
+    if RECENT_FILES_META.matches(query) {
+        hits.push(launcher_hit(
+            RECENT_FILES_META,
+            "Launcher \u{00B7} Layout",
+            cfg.max_recent.to_string(),
+            &stepper_focus_key(
+                "launcher-max-recent",
+                cfg.max_recent as f64,
+                MAX_RECENT_LIMIT as f64,
+            ),
+        ));
+    }
+    if AUTO_INSET_META.matches(query) {
+        hits.push(launcher_hit(
+            AUTO_INSET_META,
+            "Launcher \u{00B7} Layout",
+            on_off(cfg.top_inset_auto).to_owned(),
+            "settings-switch-launcher-top-inset-auto",
+        ));
+    }
+    if CUSTOM_INSET_META.matches(query) {
+        let value = if cfg.top_inset_auto {
+            format!("{:.0} px (Auto on)", cfg.top_inset_px)
+        } else {
+            format!("{:.0} px", cfg.top_inset_px)
+        };
+        hits.push(
+            launcher_hit(
+                CUSTOM_INSET_META,
+                "Launcher \u{00B7} Layout",
+                value,
+                &stepper_focus_key(
+                    "launcher-top-inset-px",
+                    f64::from(cfg.top_inset_px),
+                    CUSTOM_INSET_MAX_PX,
+                ),
+            )
+            .with_parent(ParentDependency {
+                label: "Automatic top inset from bar",
+                satisfied: !cfg.top_inset_auto,
+                state_label: crate::search_results::on_off(cfg.top_inset_auto).into(),
+                reason: "Turn off Automatic top inset from bar to edit the manual inset.".into(),
+                scroll_key: "settings-row-launcher-top-inset-auto".to_owned(),
+                focus_key: "settings-switch-launcher-top-inset-auto".to_owned(),
+            }),
+        );
+    }
+    if MENU_DIM_META.matches(query) {
+        hits.push(launcher_hit(
+            MENU_DIM_META,
+            "Launcher \u{00B7} Layout",
+            format!("{}%", cfg.backdrop_dim),
+            "launcher-menu-backdrop-dim",
+        ));
+    }
+}
+
+fn push_provider_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    let cfg = &state.shell_config.launcher;
+    let switches = [
+        (CALCULATOR_META, cfg.enable_calculator),
+        (COMMAND_RUNNER_META, cfg.enable_command_runner),
+        (
+            CONFIRM_POWER_META,
+            state.shell_config.power_confirm_policy().enabled,
+        ),
+    ];
+    for (meta, enabled) in switches {
+        if meta.matches(query) {
+            hits.push(launcher_hit(
+                meta,
+                "Launcher \u{00B7} Providers",
+                on_off(enabled).to_owned(),
+                &format!("settings-switch-{}", meta.id),
+            ));
+        }
+    }
+    if CLEAR_HISTORY_META.matches(query) {
+        hits.push(launcher_hit(
+            CLEAR_HISTORY_META,
+            "Launcher \u{00B7} Providers",
+            "Action".to_owned(),
+            "launcher-clear-command-history-btn",
+        ));
+    }
+    if RELOAD_PROVIDERS_META.matches(query) {
+        hits.push(launcher_hit(
+            RELOAD_PROVIDERS_META,
+            "Launcher \u{00B7} Sources",
+            "Action".to_owned(),
+            "launcher-reload-providers",
+        ));
+    }
+}
+
 fn layout_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let mut rows = Vec::new();
     let cfg = &state.shell_config.launcher;
@@ -167,13 +316,37 @@ fn layout_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery)
     if RECENT_FILES_META.matches(query) {
         rows.push(Some(recent_files_row(look, cfg.max_recent)));
     }
-    if AUTO_INSET_META.matches(query) {
+    if AUTO_INSET_META.matches(query) || CUSTOM_INSET_META.matches(query) {
         rows.push(Some(auto_inset_row(look, cfg.top_inset_auto)));
     }
-    if CUSTOM_INSET_META.matches(query) {
+    if !cfg.top_inset_auto && CUSTOM_INSET_META.matches(query) {
         rows.push(Some(custom_inset_row(state)));
     }
+    if MENU_DIM_META.matches(query) {
+        rows.push(Some(menu_dimming_row(state)));
+    }
     group_card(look, rows)
+}
+
+pub fn apply_menu_backdrop_dim(state: &mut SettingsState, percent: f64, _tx: &mut Tx) {
+    let dim = (percent.round().clamp(0.0, 100.0)) as u8;
+    state.update_shell_config(|cfg| cfg.launcher.backdrop_dim = dim);
+}
+
+fn menu_dimming_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let slider = slider_field_el(
+        state,
+        look,
+        "launcher-menu-backdrop-dim",
+        MENU_DIM_META.label,
+        |s| &s.menu_backdrop_dim,
+        |s| &mut s.menu_backdrop_dim,
+        &[],
+        false,
+        apply_menu_backdrop_dim,
+    );
+    option_row(look, MENU_DIM_META.row_spec(), slider)
 }
 
 fn open_windows_row(look: &KylverLook, show_open_windows: bool) -> El {
@@ -209,8 +382,15 @@ fn auto_inset_row(look: &KylverLook, top_inset_auto: bool) -> El {
         look,
         AUTO_INSET_META.row_spec(),
         top_inset_auto,
-        |s, auto, _| {
+        |s, auto, tx| {
             s.update_shell_config(|shell| shell.launcher.top_inset_auto = auto);
+            if auto {
+                let _ = focus_parent_if_collapsed(
+                    tx,
+                    "settings-switch-launcher-top-inset-auto",
+                    &["launcher-top-inset-px"],
+                );
+            }
         },
     )
 }
@@ -224,21 +404,24 @@ fn custom_inset_row(state: &SettingsState) -> El {
         "launcher-top-inset-px".to_owned(),
         "Custom top inset".to_owned(),
         f64::from(cfg.top_inset_px),
-        Range::new(0.0, 120.0, 1.0),
+        Range::new(0.0, CUSTOM_INSET_MAX_PX, 1.0),
         "px",
         disabled,
         |s, v, _| {
             s.update_shell_config(|shell| {
                 shell.launcher.top_inset_auto = false;
-                shell.launcher.top_inset_px = v.clamp(0.0, 120.0) as f32;
+                shell.launcher.top_inset_px = v.clamp(0.0, CUSTOM_INSET_MAX_PX) as f32;
             });
         },
     );
-    option_row(
-        look,
-        CUSTOM_INSET_META.row_spec().indented().disabled(disabled),
-        control,
-    )
+    let description = if disabled {
+        "Requires Automatic top inset from bar to be turned off (0\u{2013}120 px)."
+    } else {
+        CUSTOM_INSET_META.description
+    };
+    let mut spec = CUSTOM_INSET_META.row_spec().indented().disabled(disabled);
+    spec.description = description;
+    option_row(look, spec, control)
 }
 
 fn pinned_items_section(
@@ -248,11 +431,14 @@ fn pinned_items_section(
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let generic_match = PINNED_ITEMS_META.matches(query);
-    let matching: Vec<(usize, &PinnedItemSummary)> = state
+    let slots = pin_shortcut_slots(&state.pinned_items);
+    let matching: Vec<(usize, &PinnedItemSummary, Option<u8>)> = state
         .pinned_items
         .iter()
+        .zip(slots)
         .enumerate()
-        .filter(|(_, item)| generic_match || pinned_item_matches(item, query))
+        .filter(|(_, (item, _))| generic_match || pinned_item_matches(item, query))
+        .map(|(idx, (item, slot))| (idx, item, slot))
         .collect();
 
     if !generic_match && matching.is_empty() {
@@ -276,7 +462,7 @@ fn pinned_items_section(
 
 fn empty_pins_row(look: &KylverLook) -> El {
     row().w_full().px(18.0).py(14.0).child(
-        text("No pinned items yet. Right-click any app in Start Menu to pin it.")
+        text("No pinned items yet. Use Pin, right-click, or Menu / Shift+F10 in Start Menu to pin an app.")
             .font(row_desc_font(look))
             .color(look.kit.c.text_muted),
     )
@@ -285,7 +471,7 @@ fn empty_pins_row(look: &KylverLook) -> El {
 fn pinned_item_rows(
     state: &SettingsState,
     look: &KylverLook,
-    matching: &[(usize, &PinnedItemSummary)],
+    matching: &[(usize, &PinnedItemSummary, Option<u8>)],
     drag_enabled: bool,
 ) -> Vec<Option<El>> {
     let active_drag = state.pinned_item_drag.active.as_ref();
@@ -295,7 +481,7 @@ fn pinned_item_rows(
 
     matching
         .iter()
-        .map(|&(idx, item)| {
+        .map(|&(idx, item, shortcut_slot)| {
             let (can_up, can_down) = pinned_move_bounds(&state.pinned_items, idx);
             let is_this_dragging =
                 is_any_dragging && active_drag.is_some_and(|a| a.item_id == item.id);
@@ -304,8 +490,8 @@ fn pinned_item_rows(
             Some(pinned_item_row(
                 look,
                 PinRowSpec {
-                    idx,
                     item,
+                    shortcut_slot,
                     can_up,
                     can_down,
                     drag_enabled,
@@ -343,8 +529,8 @@ pub fn pin_move_down_key(id: &str) -> String {
 }
 
 struct PinRowSpec<'a> {
-    idx: usize,
     item: &'a PinnedItemSummary,
+    shortcut_slot: Option<u8>,
     can_up: bool,
     can_down: bool,
     drag_enabled: bool,
@@ -398,12 +584,10 @@ fn append_pin_badges(mut item_row: El, look: &KylverLook, spec: &PinRowSpec<'_>)
     if let Some(folder_name) = &spec.item.folder_name {
         item_row = item_row.child(badge_pill(look, folder_name.clone(), BadgeTone::Muted));
     }
-    if spec.idx < 9 {
-        item_row = item_row.child(badge_pill(
-            look,
-            format!("Ctrl+{}", spec.idx + 1),
-            BadgeTone::Muted,
-        ));
+    if !spec.item.available {
+        item_row = item_row.child(badge_pill(look, "Unavailable", BadgeTone::Warning));
+    } else if let Some(slot) = spec.shortcut_slot {
+        item_row = item_row.child(badge_pill(look, format!("Ctrl+{slot}"), BadgeTone::Muted));
     }
     item_row
 }
@@ -546,6 +730,16 @@ fn pin_drag_handle(look: &KylverLook, spec: &PinRowSpec<'_>) -> El {
 
 fn pin_handle_caption(look: &KylverLook, item: &PinnedItemSummary) -> El {
     let c = &look.kit.c;
+    let label_color = if item.available {
+        c.text_base
+    } else {
+        c.text_muted
+    };
+    let subtitle = if item.available {
+        item.id.clone()
+    } else {
+        format!("{} · Unavailable", item.id)
+    };
     col()
         .grow(1.0)
         .min_w(0.0)
@@ -553,11 +747,11 @@ fn pin_handle_caption(look: &KylverLook, item: &PinnedItemSummary) -> El {
         .child(
             text(item.label.clone())
                 .font(body_font(look))
-                .color(c.text_base)
+                .color(label_color)
                 .truncate(),
         )
         .child(
-            text(item.id.clone())
+            text(subtitle)
                 .font(row_desc_font(look))
                 .color(c.text_muted)
                 .truncate(),
@@ -594,12 +788,12 @@ fn providers_safety_section(
         )));
     }
 
-    if CONFIRM_POWER_META.matches(query) {
-        rows.push(Some(confirm_power_row(state, look)));
-    }
-
     if CLEAR_HISTORY_META.matches(query) {
         rows.push(Some(clear_history_row(look)));
+    }
+
+    if CONFIRM_POWER_META.matches(query) {
+        rows.push(Some(confirm_power_row(state, look)));
     }
     group_card(look, rows)
 }
@@ -641,13 +835,13 @@ fn clear_history_row(look: &KylverLook) -> El {
     let btn = action_button(
         look,
         "launcher-clear-command-history-btn".to_owned(),
-        "Clear Command History",
+        "Clear Run History",
         Some(IconName::Trash),
         false,
         false,
         |s, _| s.clear_command_history(),
     );
-    option_row(look, CLEAR_HISTORY_META.row_spec(), btn)
+    option_row(look, CLEAR_HISTORY_META.row_spec().indented(), btn)
 }
 
 fn sources_section(look: &KylverLook, query: &SearchQuery) -> Option<El> {
@@ -815,6 +1009,91 @@ mod tests {
             .expect("step Launcher page frame")
             .expect("Launcher page frame commit");
         assert!(commit.instance_count > 10);
+        rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    }
+
+    #[test]
+    fn stepper_hits_target_dec_button_at_max_value() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Launcher);
+        state.shell_config.launcher.top_inset_auto = false;
+        state.shell_config.launcher.max_recent = MAX_RECENT_LIMIT - 1;
+        state.shell_config.launcher.top_inset_px = CUSTOM_INSET_MAX_PX as f32 - 1.0;
+
+        let recent_below = search_hits(&state, &SearchQuery::parse("recent"))
+            .into_iter()
+            .find(|r| r.id == RECENT_FILES_META.id)
+            .expect("missing recent hit");
+        let inset_below = search_hits(&state, &SearchQuery::parse("custom"))
+            .into_iter()
+            .find(|r| r.id == CUSTOM_INSET_META.id)
+            .expect("missing custom inset hit");
+        assert_eq!(recent_below.focus_key, "launcher-max-recent-inc");
+        assert_eq!(inset_below.focus_key, "launcher-top-inset-px-inc");
+
+        state.shell_config.launcher.max_recent = MAX_RECENT_LIMIT;
+        state.shell_config.launcher.top_inset_px = CUSTOM_INSET_MAX_PX as f32;
+        let recent_max = search_hits(&state, &SearchQuery::parse("recent"))
+            .into_iter()
+            .find(|r| r.id == RECENT_FILES_META.id)
+            .expect("missing max recent hit");
+        let inset_max = search_hits(&state, &SearchQuery::parse("custom"))
+            .into_iter()
+            .find(|r| r.id == CUSTOM_INSET_META.id)
+            .expect("missing max custom inset hit");
+        assert_eq!(recent_max.focus_key, "launcher-max-recent-dec");
+        assert_eq!(inset_max.focus_key, "launcher-top-inset-px-dec");
+    }
+
+    #[test]
+    fn run_a_program_description_explains_direct_exec_and_keeps_history_adjacent() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Launcher);
+        state.shell_config.launcher.enable_command_runner = false;
+
+        assert_eq!(COMMAND_RUNNER_META.label, "Run a program (> prefix)");
+        assert!(
+            COMMAND_RUNNER_META
+                .description
+                .contains("Directly launch a program with parsed arguments")
+        );
+        assert!(COMMAND_RUNNER_META.description.contains("No shell"));
+        assert!(COMMAND_RUNNER_META.description.contains("pipes"));
+        assert!(COMMAND_RUNNER_META.description.contains("redirection"));
+        assert!(COMMAND_RUNNER_META.description.contains("shell expansion"));
+
+        assert!(CLEAR_HISTORY_META.description.contains("100"));
+        assert!(
+            CLEAR_HISTORY_META
+                .description
+                .contains("command-history.json")
+        );
+        assert!(CLEAR_HISTORY_META.description.contains("arguments"));
+        assert!(CLEAR_HISTORY_META.description.contains("terminal mode"));
+        assert!(CLEAR_HISTORY_META.description.contains("run count"));
+        assert!(CLEAR_HISTORY_META.description.contains("last-run time"));
+
+        let mut rt =
+            CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+                .expect("create CpuPanelRuntime for Launcher");
+        let commit = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("step Launcher page frame")
+            .expect("Launcher page frame commit");
+        let layout = rt.runtime();
+        let runner_pos = layout
+            .find("settings-row-launcher-enable-command-runner")
+            .expect("run a program row");
+        let history_pos = layout
+            .find("settings-row-launcher-clear-command-history")
+            .expect("saved run history row must stay visible when disabled");
+        let confirm_pos = layout
+            .find("settings-row-launcher-confirm-power-actions")
+            .expect("confirm power row");
+        assert!(
+            runner_pos.1 < history_pos.1 && history_pos.1 < confirm_pos.1,
+            "history row ({history_pos:?}) must sit directly below Run a program ({runner_pos:?}) and above confirm power ({confirm_pos:?})"
+        );
         rt.on_frame_done(commit.slot_idx, commit.frame_seq);
     }
 }

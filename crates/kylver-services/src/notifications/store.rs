@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::images::{NotificationImageData, RawImageData};
 use super::markup::MarkupSpan;
+use super::rules::SuppressionReason;
 use super::{NotificationUrgency, NotificationsConfig};
 
 mod history;
@@ -318,6 +319,7 @@ pub struct NotifyOutcome {
     pub ignored: bool,
     /// `true` if a live toast card was added/updated.
     pub shown_toast: bool,
+    pub suppression: Option<SuppressionReason>,
     /// `true` if an alert chime should be triggered.
     pub should_play_sound: bool,
     /// Requested sound event name, if any.

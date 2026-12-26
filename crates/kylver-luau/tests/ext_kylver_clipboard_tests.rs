@@ -329,6 +329,13 @@ fn button_label_at_key<'a>(node: &'a ViewNode, key: &str) -> Option<&'a str> {
     }
 }
 
+fn button_variant_at_key(node: &ViewNode, key: &str) -> Option<kylver_luau::ButtonVariant> {
+    match find_node_by_key(node, key) {
+        Some(ViewNode::Button { variant, .. }) => Some(*variant),
+        _ => None,
+    }
+}
+
 fn rendered_row_ids(node: &ViewNode) -> Vec<String> {
     let mut keys = Vec::new();
     collect_keys_with_prefix(node, "clipboard-row:", &mut keys);

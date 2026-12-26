@@ -5,7 +5,7 @@
 use crate::geometry::WindowId;
 use crate::overview::{
     MAX_OVERVIEW_FILTER_CHARS, OverviewCardGeometry, OverviewDirection, OverviewItemId,
-    OverviewSectionKind,
+    OverviewSectionKind, OverviewTargetAction,
 };
 use crate::state::CompositorState;
 
@@ -28,6 +28,9 @@ pub(crate) fn select_overview_item(
     state.overview.selected_item = Some(item);
     state.overview.manual_pan = false;
     state.overview.manual_scroll = false;
+    state.overview.reveal_action = None;
+    state.overview.selection_notice = None;
+    state.overview.launch_failure = None;
     state.overview.sync_window_mirrors();
 }
 
@@ -98,6 +101,25 @@ pub(crate) fn handle_hover_window(ctx: &mut ReduceCtx<'_, '_>, hovered: Option<W
     handle_hover_item(ctx, hovered.map(OverviewItemId::Window));
 }
 
+pub(crate) fn reveal_selected_overview_item(
+    ctx: &mut ReduceCtx<'_, '_>,
+    action: OverviewTargetAction,
+) {
+    if !ctx.state.overview.active {
+        return;
+    }
+    if !matches!(
+        ctx.state.overview.selected_item,
+        Some(OverviewItemId::Window(_))
+    ) {
+        return;
+    }
+    ctx.state.overview.manual_pan = false;
+    ctx.state.overview.manual_scroll = false;
+    ctx.state.overview.reveal_action = Some(action);
+    ctx.layout_dirty = true;
+}
+
 pub(crate) fn handle_pan_camera(ctx: &mut ReduceCtx<'_, '_>, dx: f32) {
     if !ctx.state.overview.active || !ctx.state.overview.is_filtered() {
         return;
@@ -105,6 +127,7 @@ pub(crate) fn handle_pan_camera(ctx: &mut ReduceCtx<'_, '_>, dx: f32) {
     if dx.is_finite() {
         ctx.state.overview.camera_x += dx;
         ctx.state.overview.manual_pan = true;
+        ctx.state.overview.reveal_action = None;
         ctx.layout_dirty = true;
     }
 }
@@ -116,6 +139,7 @@ pub(crate) fn handle_scroll_y(ctx: &mut ReduceCtx<'_, '_>, dy: f32) {
     if dy.is_finite() {
         ctx.state.overview.camera_y += dy;
         ctx.state.overview.manual_scroll = true;
+        ctx.state.overview.reveal_action = None;
         ctx.layout_dirty = true;
     }
 }
@@ -135,14 +159,24 @@ pub(crate) fn handle_switch_workspace_delta(ctx: &mut ReduceCtx<'_, '_>, delta: 
 fn finish_filter_mutation(ctx: &mut ReduceCtx<'_, '_>) {
     ctx.state.overview.manual_pan = false;
     ctx.state.overview.manual_scroll = false;
+    ctx.state.overview.reveal_action = None;
+    ctx.state.overview.selection_notice = None;
     overview::apply_overview_filter(ctx.state, ctx.layout, true);
     ctx.layout_dirty = true;
+}
+
+fn finish_query_edit(ctx: &mut ReduceCtx<'_, '_>, prev_trimmed: &str) {
+    let query_unchanged = prev_trimmed == ctx.state.overview.filter_query.trim();
+    if overview::apply_overview_filter_for_query_edit(ctx.state, ctx.layout, query_unchanged) {
+        ctx.layout_dirty = true;
+    }
 }
 
 pub(crate) fn handle_filter_append(ctx: &mut ReduceCtx<'_, '_>, text: String) {
     if !ctx.state.overview.active {
         return;
     }
+    let prev_trimmed = ctx.state.overview.filter_query.trim().to_owned();
     let mut count = ctx.state.overview.filter_query.chars().count();
     let mut appended = false;
     for ch in text.chars().filter(|c| !c.is_control()) {
@@ -157,13 +191,17 @@ pub(crate) fn handle_filter_append(ctx: &mut ReduceCtx<'_, '_>, text: String) {
         appended = true;
     }
     if appended {
-        finish_filter_mutation(ctx);
+        finish_query_edit(ctx, &prev_trimmed);
     }
 }
 
 pub(crate) fn handle_filter_pop(ctx: &mut ReduceCtx<'_, '_>) {
-    if ctx.state.overview.active && ctx.state.overview.filter_query.pop().is_some() {
-        finish_filter_mutation(ctx);
+    if !ctx.state.overview.active {
+        return;
+    }
+    let prev_trimmed = ctx.state.overview.filter_query.trim().to_owned();
+    if ctx.state.overview.filter_query.pop().is_some() {
+        finish_query_edit(ctx, &prev_trimmed);
     }
 }
 
@@ -171,11 +209,12 @@ pub(crate) fn handle_filter_pop_word(ctx: &mut ReduceCtx<'_, '_>) {
     if !ctx.state.overview.active || ctx.state.overview.filter_query.is_empty() {
         return;
     }
+    let prev_trimmed = ctx.state.overview.filter_query.trim().to_owned();
     let prev_len = ctx.state.overview.filter_query.len();
     pop_trailing_while(&mut ctx.state.overview.filter_query, char::is_whitespace);
     pop_trailing_while(&mut ctx.state.overview.filter_query, |c| !c.is_whitespace());
     if ctx.state.overview.filter_query.len() != prev_len {
-        finish_filter_mutation(ctx);
+        finish_query_edit(ctx, &prev_trimmed);
     }
 }
 
@@ -196,6 +235,7 @@ pub(crate) fn handle_set_filter(ctx: &mut ReduceCtx<'_, '_>, query: String) {
     if !ctx.state.overview.active {
         return;
     }
+    let prev_trimmed = ctx.state.overview.filter_query.trim().to_owned();
     let sanitized: String = query
         .chars()
         .filter(|c| !c.is_control())
@@ -204,6 +244,20 @@ pub(crate) fn handle_set_filter(ctx: &mut ReduceCtx<'_, '_>, query: String) {
         .collect();
     if ctx.state.overview.filter_query != sanitized {
         ctx.state.overview.filter_query = sanitized;
+        finish_query_edit(ctx, &prev_trimmed);
+    }
+}
+
+pub(crate) fn handle_toggle_stash_filter(ctx: &mut ReduceCtx<'_, '_>) {
+    if ctx.state.overview.active {
+        ctx.state.overview.stash_only = !ctx.state.overview.stash_only;
+        finish_filter_mutation(ctx);
+    }
+}
+
+pub(crate) fn handle_set_stash_filter(ctx: &mut ReduceCtx<'_, '_>, enabled: bool) {
+    if ctx.state.overview.active && ctx.state.overview.stash_only != enabled {
+        ctx.state.overview.stash_only = enabled;
         finish_filter_mutation(ctx);
     }
 }

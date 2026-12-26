@@ -44,6 +44,26 @@ fn candidate_overlaps_peers(
     peers.iter().any(|peer| rects_overlap_logical(&probe, peer))
 }
 
+#[must_use]
+pub fn reference_output<'a>(
+    outputs: &'a [OutputSummary],
+    selected_name: &str,
+) -> Option<&'a OutputSummary> {
+    let selected_out = outputs.iter().find(|o| o.name == selected_name)?;
+    if !is_independent_output(selected_out) {
+        return None;
+    }
+    let indep_peers: Vec<&OutputSummary> = outputs
+        .iter()
+        .filter(|o| o.name != selected_name && is_independent_output(o))
+        .collect();
+    indep_peers
+        .iter()
+        .copied()
+        .find(|o| o.focused)
+        .or_else(|| indep_peers.first().copied())
+}
+
 /// Computes a non-overlapping logical `(x, y)` coordinate for `selected_name` using a
 /// [`QuickAlign`] operation relative to the primary/reference display in `outputs`.
 #[must_use]
@@ -53,18 +73,14 @@ pub fn compute_quick_align(
     align: QuickAlign,
 ) -> Option<(i32, i32)> {
     let selected_out = outputs.iter().find(|o| o.name == selected_name)?;
-    let peers_out: Vec<&OutputSummary> =
-        outputs.iter().filter(|o| o.name != selected_name).collect();
+    let anchor_out = reference_output(outputs, selected_name)?;
+    let peers_out: Vec<&OutputSummary> = outputs
+        .iter()
+        .filter(|o| o.name != selected_name && is_independent_output(o))
+        .collect();
     if peers_out.is_empty() {
         return None;
     }
-
-    let anchor_out = peers_out
-        .iter()
-        .copied()
-        .find(|o| o.focused && is_independent_output(o))
-        .or_else(|| peers_out.iter().copied().find(|o| is_independent_output(o)))
-        .unwrap_or(peers_out[0]);
 
     let sel = LogicalMonitorRect::from_output(selected_out);
     let anchor = LogicalMonitorRect::from_output(anchor_out);
@@ -220,11 +236,22 @@ const POSITION_Y_META: SearchMeta = SearchMeta::new(
     "displays arrangement position y vertical coordinates keyboard",
 );
 
+fn independent_outputs(state: &SettingsState) -> Vec<OutputSummary> {
+    state
+        .display_draft_outputs
+        .iter()
+        .filter(|o| is_independent_output(o))
+        .cloned()
+        .collect()
+}
+
 fn canvas_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     if state.display_draft_outputs.is_empty() {
         CANVAS_META.matches_with(query, &[EMPTY_CANVAS_DESC])
-    } else {
+    } else if independent_outputs(state).len() >= 2 {
         CANVAS_META.matches(query)
+    } else {
+        false
     }
 }
 
@@ -236,32 +263,64 @@ pub(super) fn matches_query(
     if canvas_matches(state, query) {
         return true;
     }
-    if selected.is_none() {
+    let Some(sel) = selected else {
+        return false;
+    };
+    let has_multi_indep = independent_outputs(state).len() >= 2;
+    if !has_multi_indep || !is_independent_output(sel) {
         return false;
     }
-    if state.display_draft_outputs.len() >= 2 && QUICK_ALIGN_META.matches(query) {
+    if reference_output(&state.display_draft_outputs, &sel.name).is_some()
+        && QUICK_ALIGN_META.matches(query)
+    {
         return true;
     }
     POSITION_X_META.matches(query) || POSITION_Y_META.matches(query)
 }
 
+fn append_arrangement_controls(
+    ctx: &SectionContext<'_>,
+    sel: &OutputSummary,
+    rows: &mut Vec<Option<El>>,
+) {
+    let look = &ctx.state.look;
+    if !is_independent_output(sel) {
+        return;
+    }
+    if let Some(anchor) = reference_output(&ctx.state.display_draft_outputs, &sel.name) {
+        let show_align = ctx.matches(QUICK_ALIGN_META);
+        ctx.push_if(rows, show_align, || {
+            let anchor_label = crate::display_identity::format_display_label(
+                &ctx.state.display_draft_outputs,
+                &anchor.name,
+            );
+            let align_desc = format!("Align relative to {anchor_label} without overlap.");
+            quick_align_toolbar(look, sel, &align_desc)
+        });
+    }
+    ctx.push_if(rows, ctx.matches(POSITION_X_META), || {
+        position_row(look, sel, POSITION_X_META, true)
+    });
+    ctx.push_if(rows, ctx.matches(POSITION_Y_META), || {
+        position_row(look, sel, POSITION_Y_META, false)
+    });
+}
+
 pub(super) fn arrangement_section(ctx: &SectionContext<'_>) -> Option<El> {
     let look = &ctx.state.look;
     let mut rows = Vec::new();
+    let indep = independent_outputs(ctx.state);
+    let show_empty = ctx.state.display_draft_outputs.is_empty();
+    let show_map = indep.len() >= 2;
+    if !show_empty && !show_map {
+        return None;
+    }
     let show_canvas = ctx.output_hit || canvas_matches(ctx.state, ctx.query);
     ctx.push_if(&mut rows, show_canvas, || {
-        canvas_row(ctx.state, ctx.selected)
+        canvas_row(ctx.state, &indep, ctx.selected)
     });
-    if let Some(sel) = ctx.selected {
-        let show_align =
-            ctx.state.display_draft_outputs.len() >= 2 && ctx.matches(QUICK_ALIGN_META);
-        ctx.push_if(&mut rows, show_align, || quick_align_toolbar(look, sel));
-        ctx.push_if(&mut rows, ctx.matches(POSITION_X_META), || {
-            position_row(look, sel, POSITION_X_META, true)
-        });
-        ctx.push_if(&mut rows, ctx.matches(POSITION_Y_META), || {
-            position_row(look, sel, POSITION_Y_META, false)
-        });
+    if show_map && let Some(sel) = ctx.selected {
+        append_arrangement_controls(ctx, sel, &mut rows);
     }
     group_card(look, rows)
 }
@@ -302,17 +361,50 @@ fn empty_canvas_row(state: &SettingsState) -> El {
         )
 }
 
-fn canvas_row(state: &SettingsState, selected: Option<&OutputSummary>) -> El {
+fn canvas_caption(all_outputs: &[OutputSummary], selected: Option<&OutputSummary>) -> String {
+    let Some(sel) = selected else {
+        return "Select a monitor tile to edit its geometry and display mode.".to_owned();
+    };
+    let sel_label = crate::display_identity::format_display_label(all_outputs, &sel.name);
+    if !sel.enabled {
+        return format!(
+            "{sel_label} is disabled. Enable it above to include it in the arrangement."
+        );
+    }
+    if let Some(target) = sel
+        .mirror_of
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let target_label = crate::display_identity::format_display_label(all_outputs, target);
+        return format!(
+            "{sel_label} mirrors {target_label}. Turn off mirroring above to arrange it independently."
+        );
+    }
+    let rect = LogicalMonitorRect::from_output(sel);
+    format!(
+        "{sel_label} \u{00B7} {}\u{00D7}{} logical at ({}, {}) \u{00B7} Drag monitors to arrange or use alignment below.",
+        rect.width, rect.height, rect.x, rect.y
+    )
+}
+
+fn canvas_row(
+    state: &SettingsState,
+    independent: &[OutputSummary],
+    selected: Option<&OutputSummary>,
+) -> El {
     let look = &state.look;
-    let outputs = &state.display_draft_outputs;
-    if outputs.is_empty() {
+    if state.display_draft_outputs.is_empty() {
         return empty_canvas_row(state);
     }
-    let selected_name = selected.map(|o| o.name.as_str());
+    let selected_name = selected
+        .filter(|o| is_independent_output(o))
+        .map(|o| o.name.as_str());
     let canvas = monitor_arrangement_canvas(
         state,
         look,
-        outputs,
+        independent,
         selected_name,
         |s, connector, _| {
             s.select_display(&connector);
@@ -329,7 +421,7 @@ fn canvas_row(state: &SettingsState, selected: Option<&OutputSummary>) -> El {
                 let peers: Vec<LogicalMonitorRect> = s
                     .display_draft_outputs
                     .iter()
-                    .filter(|o| o.name != connector)
+                    .filter(|o| o.name != connector && is_independent_output(o))
                     .map(LogicalMonitorRect::from_output)
                     .collect();
                 snap_monitor_position(&dragged, &peers)
@@ -341,23 +433,14 @@ fn canvas_row(state: &SettingsState, selected: Option<&OutputSummary>) -> El {
         },
     );
 
-    let caption = selected.map_or_else(
-                || "Select a monitor tile to edit its geometry and display mode.".to_owned(),
-                |sel| {
-                    let rect = LogicalMonitorRect::from_output(sel);
-                    format!(
-                        "{} \u{00B7} {}\u{00D7}{} logical at ({}, {}) \u{00B7} Drag monitors to arrange or use keyboard controls below.",
-                        sel.name, rect.width, rect.height, rect.x, rect.y
-                    )
-                },
-            );
+    let caption = canvas_caption(&state.display_draft_outputs, selected);
 
     col()
         .key("displays-arrangement-canvas-row")
         .w_full()
         .px(18.0)
-        .py(16.0)
-        .gap(10.0)
+        .py(14.0)
+        .gap(8.0)
         .child(canvas)
         .child(
             text(caption)
@@ -390,7 +473,7 @@ fn align_button(look: &KylverLook, conn: &str, spec: (&str, &str, QuickAlign)) -
     )
 }
 
-fn quick_align_toolbar(look: &KylverLook, sel: &OutputSummary) -> El {
+fn quick_align_toolbar(look: &KylverLook, sel: &OutputSummary, description: &str) -> El {
     let buttons = [
         ("snap-left", "Snap Left", QuickAlign::SnapLeft),
         ("snap-right", "Snap Right", QuickAlign::SnapRight),
@@ -409,7 +492,7 @@ fn quick_align_toolbar(look: &KylverLook, sel: &OutputSummary) -> El {
                 .color(look.kit.c.text_base),
         )
         .child(
-            text(QUICK_ALIGN_META.description)
+            text(description.to_owned())
                 .font(row_desc_font(look))
                 .color(look.kit.c.text_muted)
                 .wrap(),

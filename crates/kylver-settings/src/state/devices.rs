@@ -11,16 +11,23 @@ impl SettingsState {
     pub fn refresh_input(&mut self) {
         self.input_config = self.host.load_input_config();
         self.config_health = self.host.config_health();
+        self.sync_shortcut_conflicts();
     }
 
     /// Refreshes [`Self::network`] from [`Self::host`].
     pub fn refresh_network(&mut self) {
         self.network = self.host.load_network();
+        self.hardware_ops
+            .network
+            .clear_resolved_failures(&self.network);
     }
 
     /// Refreshes [`Self::bluetooth`] from [`Self::host`].
     pub fn refresh_bluetooth(&mut self) {
         self.bluetooth = self.host.load_bluetooth();
+        self.hardware_ops
+            .bluetooth
+            .clear_resolved_discovery_failure(&self.bluetooth);
     }
 
     /// Refreshes [`Self::audio`] from [`Self::host`].
@@ -43,7 +50,15 @@ impl SettingsState {
             SettingsPage::Bluetooth => {
                 replace_changed(&mut self.bluetooth, self.host.load_bluetooth())
             }
-            SettingsPage::Network => replace_changed(&mut self.network, self.host.load_network()),
+            SettingsPage::Network => {
+                let changed = replace_changed(&mut self.network, self.host.load_network());
+                if changed {
+                    self.hardware_ops
+                        .network
+                        .clear_resolved_failures(&self.network);
+                }
+                changed
+            }
             SettingsPage::PowerLock => self.poll_power_lock(),
             SettingsPage::Displays => self.poll_displays(),
             SettingsPage::Appearance
@@ -51,12 +66,12 @@ impl SettingsState {
             | SettingsPage::Bar
             | SettingsPage::Launcher
             | SettingsPage::Notifications
+            | SettingsPage::Windows
             | SettingsPage::Keybinds
             | SettingsPage::Extensions
             | SettingsPage::Input
             | SettingsPage::Startup
-            | SettingsPage::System
-            | SettingsPage::About => false,
+            | SettingsPage::System => false,
         }
     }
 
@@ -166,7 +181,11 @@ impl SettingsState {
 
     /// Disconnects `iface` (or the active primary network interface when `None`).
     pub fn network_disconnect(&mut self, iface: Option<&str>) {
-        self.record_host_result(self.host.network_disconnect(iface), None);
+        if let Some(target) = iface.map(str::trim).filter(|s| !s.is_empty()) {
+            self.network_disconnect_device(target);
+            return;
+        }
+        self.record_host_result(self.host.network_disconnect(None), None);
         self.refresh_network();
     }
 
@@ -239,9 +258,12 @@ impl SettingsState {
 
     /// Starts or stops active Bluetooth device discovery scanning.
     pub fn bluetooth_set_discovery(&mut self, discovering: bool) {
-        self.run_bluetooth_adapter_op(BluetoothAdapterPendingOp::Discovery, move |host| {
-            host.bluetooth_set_discovery(discovering)
-        });
+        self.run_bluetooth_discovery_op(discovering);
+    }
+
+    /// Retries the most recently failed Bluetooth discovery action.
+    pub fn bluetooth_retry_discovery(&mut self) {
+        self.retry_bluetooth_discovery(false);
     }
 
     /// Connects to paired Bluetooth device `address`.

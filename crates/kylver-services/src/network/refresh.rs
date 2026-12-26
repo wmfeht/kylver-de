@@ -5,10 +5,11 @@
 use super::{
     ActiveConnectionInfo, ConnectivityState, NM_ACTIVE_CONNECTION_INTERFACE,
     NM_ACTIVE_CONNECTION_STATE_UNKNOWN, NM_AP_INTERFACE, NM_BUS_NAME, NM_DEVICE_INTERFACE,
-    NM_INTERFACE, NM_IP4CONFIG_INTERFACE, NM_OBJECT_PATH, NM_SETTINGS_CONNECTION_INTERFACE,
-    NM_SETTINGS_INTERFACE, NM_SETTINGS_PATH, NM_WIRED_INTERFACE, NM_WIRELESS_INTERFACE,
-    NetworkDeviceInfo, NetworkKind, NetworkService, NetworkSnapshot, SavedConnectionInfo,
-    WifiAccessPoint, frequency_to_band, normalize_object_path, reconcile_vpn_connections,
+    NM_DEVICE_STATE_ACTIVATED, NM_INTERFACE, NM_IP4CONFIG_INTERFACE, NM_OBJECT_PATH,
+    NM_SETTINGS_CONNECTION_INTERFACE, NM_SETTINGS_INTERFACE, NM_SETTINGS_PATH, NM_WIRED_INTERFACE,
+    NM_WIRELESS_INTERFACE, NetworkDeviceInfo, NetworkKind, NetworkService, NetworkSnapshot,
+    SavedConnectionInfo, WifiAccessPoint, frequency_to_band, normalize_object_path,
+    reconcile_vpn_connections,
 };
 use std::collections::HashMap;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
@@ -16,7 +17,6 @@ use zbus::{Connection, Proxy};
 
 const NM_DEVICE_TYPE_ETHERNET: u32 = 1;
 const NM_DEVICE_TYPE_WIFI: u32 = 2;
-const NM_DEVICE_STATE_ACTIVATED: u32 = 100;
 
 impl NetworkService {
     pub(super) async fn refresh_from_dbus(&self, conn: &Connection) {
@@ -148,10 +148,10 @@ impl NetworkSnapshot {
                 _ => (None, None),
             };
 
-        let speed_mbps = if kind == NetworkKind::Ethernet {
-            wired_speed(conn, &path_str).await
+        let (speed_mbps, carrier) = if kind == NetworkKind::Ethernet {
+            wired_info(conn, &path_str).await
         } else {
-            None
+            (None, None)
         };
         if kind == NetworkKind::Wifi {
             self.read_wifi(conn, &path_str).await;
@@ -165,6 +165,7 @@ impl NetworkSnapshot {
             ipv4_address,
             gateway,
             speed_mbps,
+            carrier,
         });
     }
 
@@ -224,15 +225,17 @@ fn preferred_access_point(candidate: &WifiAccessPoint, current: &WifiAccessPoint
     candidate.active || (!current.active && candidate.strength > current.strength)
 }
 
-async fn wired_speed(conn: &Connection, path: &str) -> Option<u32> {
-    let wired = Proxy::new(conn, NM_BUS_NAME, path, NM_WIRED_INTERFACE)
-        .await
-        .ok()?;
-    wired
+async fn wired_info(conn: &Connection, path: &str) -> (Option<u32>, Option<bool>) {
+    let Ok(wired) = Proxy::new(conn, NM_BUS_NAME, path, NM_WIRED_INTERFACE).await else {
+        return (None, None);
+    };
+    let speed = wired
         .get_property::<u32>("Speed")
         .await
         .ok()
-        .filter(|s| *s > 0)
+        .filter(|s| *s > 0);
+    let carrier = wired.get_property::<bool>("Carrier").await.ok();
+    (speed, carrier)
 }
 
 fn extract_string_value(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {

@@ -4,8 +4,31 @@
 
 use kylver_services::launcher::{DisplayRow, LauncherSnapshot, MenuKind};
 use kylver_shell_core::ShellAction;
+use rune::{PointerPress, Tx};
 
-use super::{ContextMenuOrigin, ContextMenuState, StartMenuState, TreeRow, TreeRowKind, ViewMode};
+use super::selection::Pane;
+use super::{
+    ContextMenuOrigin, ContextMenuState, HomeFocus, PIN_SHORTCUT_MODIFIER, QUERY_FIELD_KEY,
+    StartMenuState, TreeRow, TreeRowKind, UndoablePin, ViewMode, pinned_tile_key, row_element_key,
+    tree_row_key,
+};
+
+const CONTEXT_MENU_SURFACE_KEY: &str = "startmenu-ctx-menu";
+
+pub(crate) const fn is_pinnable_kind(kind: MenuKind) -> bool {
+    !matches!(
+        kind,
+        MenuKind::Window | MenuKind::RecentFile | MenuKind::Calculator | MenuKind::Command
+    )
+}
+
+struct ContextMenuTarget {
+    item_id: String,
+    label: String,
+    is_container: bool,
+    origin: ContextMenuOrigin,
+    row_key: String,
+}
 
 impl ContextMenuState {
     fn matches_display_row(&self, row: &DisplayRow) -> bool {
@@ -25,6 +48,20 @@ impl ContextMenuState {
 }
 
 impl StartMenuState {
+    #[must_use]
+    pub fn has_valid_context_menu(&self) -> bool {
+        self.context_menu
+            .as_ref()
+            .is_some_and(|ctx| self.is_context_menu_valid(ctx))
+    }
+
+    #[must_use]
+    pub fn can_undo_unpin(&self) -> bool {
+        self.last_removed_pin.is_some()
+            && !self.has_valid_context_menu()
+            && self.status_hint.is_some()
+    }
+
     /// Returns `true` when `ctx` still refers to a valid, matching item in the current state.
     #[must_use]
     pub fn is_context_menu_valid(&self, ctx: &ContextMenuState) -> bool {
@@ -90,36 +127,233 @@ impl StartMenuState {
         self.recent_expanded
             && matches!(self.mode, ViewMode::Home)
             && !self.is_in_subfolder()
-            && self.launcher.recent_files != next.recent_files
+            && (self.launcher.recent_files != next.recent_files
+                || self.launcher.recent_files_status != next.recent_files_status)
     }
 
     pub(super) fn reconcile_context_menu(&mut self) {
         if let Some(ctx) = &self.context_menu
             && !self.is_context_menu_valid(ctx)
         {
-            self.context_menu = None;
+            self.clear_context_menu_raw();
         }
     }
 
     /// Pins `item_id` locally and emits [`ShellAction::PinItem`]. Returns `true` if newly pinned.
     pub fn pin_item(&mut self, item_id: &str) -> bool {
         let changed = self.launcher.pins.pin(item_id);
-        self.finish_pin_change(changed, ShellAction::PinItem(item_id.to_owned()))
+        if changed {
+            if self.is_searching() || !matches!(self.mode, ViewMode::Home) {
+                self.pending_reveal_pin = Some(item_id.to_owned());
+            }
+            self.clear_context_menu_raw();
+            let saved = self.capture_selections();
+            self.rebuild_and_restore(saved);
+            self.queue_action(ShellAction::PinItem(item_id.to_owned()));
+        }
+        changed
+    }
+
+    pub fn pin_item_with_feedback(&mut self, item_id: &str, label: &str) -> bool {
+        let changed = self.pin_item(item_id);
+        if changed {
+            self.set_status_hint(self.slot_feedback("Pinned", item_id, label));
+        }
+        changed
     }
 
     /// Unpins `item_id` locally and emits [`ShellAction::UnpinItem`]. Returns `true` if removed.
     pub fn unpin_item(&mut self, item_id: &str) -> bool {
-        let changed = self.launcher.pins.unpin(item_id);
-        self.finish_pin_change(changed, ShellAction::UnpinItem(item_id.to_owned()))
+        let label = self.resolve_pin_label(item_id);
+        self.unpin_item_inner(item_id, label, false)
     }
 
-    fn finish_pin_change(&mut self, changed: bool, action: ShellAction) -> bool {
-        if changed {
-            self.context_menu = None;
-            let saved = self.capture_selections();
-            self.rebuild_and_restore(saved);
-            self.queue_action(action);
-        }
-        changed
+    pub fn unpin_item_with_feedback(&mut self, item_id: &str, label: &str) -> bool {
+        self.unpin_item_inner(item_id, label.to_owned(), true)
     }
+
+    fn unpin_item_inner(&mut self, item_id: &str, label: String, with_feedback: bool) -> bool {
+        let prev_pinned_idx = self.pinned_selected;
+        let selected_removed = self.active_pane() == Pane::Pinned
+            && self
+                .pane_selection(Pane::Pinned)
+                .and_then(|idx| self.pinned_tiles.get(idx))
+                .is_some_and(|tile| tile.item_id == item_id);
+        let Some(removed) = self.launcher.pins.take_item(item_id) else {
+            return false;
+        };
+        if self.pending_reveal_pin.as_deref() == Some(item_id) {
+            self.pending_reveal_pin = None;
+        }
+        self.clear_context_menu_raw();
+        let saved = self.capture_selections();
+        if selected_removed {
+            self.rebuild_after_selected_unpin(prev_pinned_idx);
+        } else {
+            self.rebuild_and_restore(saved);
+        }
+        if with_feedback {
+            self.set_status_hint(format!("Unpinned {label}"));
+            self.last_removed_pin = Some(UndoablePin { removed, label });
+        }
+        self.queue_action(ShellAction::UnpinItem(item_id.to_owned()));
+        true
+    }
+
+    fn rebuild_after_selected_unpin(&mut self, prev_pinned_idx: usize) {
+        self.rebuild_all();
+        self.clear_selection_missing(Pane::Pinned);
+        self.clear_selection_missing(Pane::Menu);
+        if !self.pinned_tiles.is_empty() {
+            self.home_focus = HomeFocus::Pinned;
+            self.pinned_selected = prev_pinned_idx.min(self.pinned_tiles.len() - 1);
+        } else {
+            self.home_focus = HomeFocus::Menu;
+        }
+    }
+
+    pub fn undo_last_unpin(&mut self, tx: Option<&mut Tx>) -> bool {
+        let Some(entry) = self.last_removed_pin.take() else {
+            return false;
+        };
+        if !self.launcher.pins.restore_item(&entry.removed) {
+            self.clear_status_hint();
+            return false;
+        }
+        let from_pinned = self.active_pane() == Pane::Pinned;
+        let saved = self.capture_selections();
+        self.rebuild_and_restore(saved);
+        if from_pinned
+            && let Some(pos) = self
+                .pinned_tiles
+                .iter()
+                .position(|tile| tile.item_id == entry.removed.id)
+        {
+            self.clear_selection_missing(Pane::Pinned);
+            self.home_focus = HomeFocus::Pinned;
+            self.pinned_selected = pos;
+        }
+        self.set_status_hint(self.slot_feedback("Restored", &entry.removed.id, &entry.label));
+        self.queue_action(ShellAction::RestorePin(entry.removed));
+        if let Some(tx) = tx {
+            if self.home_focus == HomeFocus::Pinned && !self.is_searching() {
+                self.scroll_pin_selection(tx);
+            }
+            tx.focus(QUERY_FIELD_KEY, true);
+        }
+        true
+    }
+
+    fn resolve_pin_label(&self, item_id: &str) -> String {
+        if let Some(tile) = self.pinned_tiles.iter().find(|t| t.item_id == item_id) {
+            return tile.label.clone();
+        }
+        if let Some(entry) = self.launcher.menu_tree.get(item_id) {
+            return entry.label.clone();
+        }
+        item_id.to_owned()
+    }
+
+    fn slot_feedback(&self, verb: &str, item_id: &str, label: &str) -> String {
+        let Some(pos) = self
+            .pinned_tiles
+            .iter()
+            .position(|tile| tile.item_id == item_id)
+        else {
+            return format!("{verb} {label}");
+        };
+        let slot = pos + 1;
+        match self.pinned_tiles[pos].shortcut {
+            Some(digit) => {
+                format!("{verb} {label} to slot {slot} ({PIN_SHORTCUT_MODIFIER}+{digit})")
+            }
+            None => format!("{verb} {label} to slot {slot}"),
+        }
+    }
+
+    pub fn toggle_context_menu_for_selection(&mut self, tx: &mut Tx) -> bool {
+        if self.context_menu.is_some() {
+            self.close_context_menu_with_tx(Some(tx));
+            tx.focus(QUERY_FIELD_KEY, true);
+            return true;
+        }
+        let Some(target) = self.selected_context_menu_target() else {
+            return false;
+        };
+        let row_key = target.row_key.clone();
+        tx.read_layout(row_key, move |s: &mut StartMenuState, rect, tx| {
+            let point = match rect {
+                Some([x, y, w, h]) => PointerPress {
+                    x: (x + w - 28.0).max(x + 24.0),
+                    y: y + h * 0.5,
+                },
+                None => PointerPress { x: 480.0, y: 260.0 },
+            };
+            s.open_context_menu(
+                target.item_id,
+                target.label,
+                target.is_container,
+                target.origin,
+                point,
+            );
+            s.reconcile_context_menu();
+            if s.has_valid_context_menu() {
+                tx.focus_when_shown(CONTEXT_MENU_SURFACE_KEY, true);
+            }
+        });
+        true
+    }
+
+    fn selected_context_menu_target(&self) -> Option<ContextMenuTarget> {
+        match self.active_pane() {
+            Pane::Pinned => {
+                let idx = self.pane_selection(Pane::Pinned)?;
+                let tile = self.pinned_tiles.get(idx)?;
+                Some(ContextMenuTarget {
+                    item_id: tile.item_id.clone(),
+                    label: tile.label.clone(),
+                    is_container: matches!(tile.kind, MenuKind::Menu | MenuKind::Link),
+                    origin: ContextMenuOrigin::PinnedTile { index: idx },
+                    row_key: pinned_tile_key(&tile.item_id),
+                })
+            }
+            Pane::Menu => {
+                let idx = self.pane_selection(Pane::Menu)?;
+                let row = self.tree_rows.get(idx)?;
+                if !matches!(row.row_kind, TreeRowKind::Menu) {
+                    return None;
+                }
+                Some(ContextMenuTarget {
+                    item_id: row.item_id.clone(),
+                    label: row.label.clone(),
+                    is_container: row.is_folder,
+                    origin: ContextMenuOrigin::MenuItem,
+                    row_key: tree_row_key(&row.item_id),
+                })
+            }
+            Pane::Browse => {
+                let idx = self.pane_selection(Pane::Browse)?;
+                let row = self.browse_rows.get(idx)?;
+                display_row_context_target(row, idx)
+            }
+            Pane::Search => {
+                let idx = self.pane_selection(Pane::Search)?;
+                let entry = self.search_rows.get(idx)?;
+                display_row_context_target(&entry.row, idx)
+            }
+        }
+    }
+}
+
+fn display_row_context_target(row: &DisplayRow, idx: usize) -> Option<ContextMenuTarget> {
+    if !is_pinnable_kind(row.kind) {
+        return None;
+    }
+    Some(ContextMenuTarget {
+        item_id: row.item_id.clone(),
+        label: row.label.clone(),
+        is_container: matches!(row.kind, MenuKind::Menu | MenuKind::Link),
+        origin: ContextMenuOrigin::MenuItem,
+        row_key: row_element_key(idx),
+    })
 }

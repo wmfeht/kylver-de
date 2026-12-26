@@ -228,3 +228,258 @@ fn select_delta_from_empty_origin_picks_ends_and_wraps() {
         assert_eq!(state.overview().selected, Some(expected));
     }
 }
+
+fn section_for_workspace(
+    state: &CompositorState,
+    ws: u32,
+) -> &crate::overview::OverviewSectionHeaderGeometry {
+    state
+        .overview()
+        .sections
+        .iter()
+        .find(|s| {
+            matches!(
+                s.kind,
+                crate::overview::OverviewSectionKind::Workspace { workspace, .. } if workspace == ws
+            )
+        })
+        .expect("workspace section")
+}
+
+fn visit_3_then_1(state: &mut CompositorState) -> (WindowId, WindowId) {
+    let w1 = add(state, 1, "WS1");
+    let w3 = add(state, 3, "WS3");
+    let _ = reduce(state, Action::SwitchWorkspace(1));
+    assert_eq!(state.active_workspace(), 1);
+    assert_eq!(state.prev_workspace(), 3);
+    assert_eq!(state.focused_window(), Some(w1));
+    (w1, w3)
+}
+
+fn assert_ws_history(state: &CompositorState, active: u32, prev: u32, focused: Option<WindowId>) {
+    assert_eq!(
+        (
+            state.active_workspace(),
+            state.prev_workspace(),
+            state.focused_window()
+        ),
+        (active, prev, focused)
+    );
+}
+
+fn assert_output_ws(state: &CompositorState, out: OutputId, active: u32, prev: u32) {
+    assert_eq!(
+        (
+            state.active_workspace_on(out),
+            state.output(out).expect("output").prev_workspace
+        ),
+        (active, prev)
+    );
+}
+
+fn preview_and_close(state: &mut CompositorState, previews: &[u32], mode: CloseOverviewMode) {
+    let _ = reduce(state, Action::OpenOverview);
+    for &ws in previews {
+        let _ = reduce(state, Action::SwitchWorkspace(ws));
+    }
+    let _ = reduce(state, Action::CloseOverview { mode });
+}
+
+fn reset_history_3_then_1(state: &mut CompositorState) {
+    let _ = reduce(state, Action::SwitchWorkspace(3));
+    let _ = reduce(state, Action::SwitchWorkspace(1));
+}
+
+#[test]
+fn cancelling_empty_or_populated_preview_preserves_history_and_marks_sections() {
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let (w1, _w3) = visit_3_then_1(&mut state);
+
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+    let origin = section_for_workspace(&state, 1);
+    let preview = section_for_workspace(&state, 2);
+    assert_eq!(
+        (
+            state.prev_workspace(),
+            origin.badge.as_deref(),
+            origin.is_preview,
+            preview.badge.as_deref(),
+            preview.is_preview,
+            preview.is_empty_placeholder,
+        ),
+        (3, Some("ORIGIN"), false, Some("PREVIEW"), true, true)
+    );
+
+    let _ = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Cancel,
+        },
+    );
+    assert_eq!(state.focused_output(), OutputId::DEFAULT);
+    assert_ws_history(&state, 1, 3, Some(w1));
+    let _ = reduce(&mut state, Action::FocusWorkspacePrevious);
+    assert_eq!(state.active_workspace(), 3);
+
+    reset_history_3_then_1(&mut state);
+    preview_and_close(&mut state, &[3], CloseOverviewMode::Cancel);
+    assert_ws_history(&state, 1, 3, Some(w1));
+}
+
+#[test]
+fn confirming_preview_updates_history_once_and_origin_or_pull_keeps_history() {
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let (w1, w3) = visit_3_then_1(&mut state);
+
+    preview_and_close(&mut state, &[4, 2], CloseOverviewMode::Confirm);
+    assert_ws_history(&state, 2, 1, None);
+    let _ = reduce(&mut state, Action::FocusWorkspacePrevious);
+    assert_eq!(state.active_workspace(), 1);
+
+    reset_history_3_then_1(&mut state);
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(w1));
+    let _ = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    assert_ws_history(&state, 1, 3, Some(w1));
+
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(w3));
+    let _ = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::PullToCurrent,
+        },
+    );
+    assert_ws_history(&state, 1, 3, Some(w3));
+}
+
+fn two_output_preview_fixture() -> (CompositorState, OutputId, OutputId, WindowId, WindowId) {
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let out1 = OutputId::DEFAULT;
+    let out2 = OutputId(2);
+    let _ = reduce(
+        &mut state,
+        Action::OutputAdded(make_output(
+            2,
+            "DP-2",
+            Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+            2,
+        )),
+    );
+    let (w1, _) = visit_3_then_1(&mut state);
+    let _ = reduce(&mut state, Action::FocusOutput { id: out2 });
+    let _ = reduce(&mut state, Action::SwitchWorkspace(5));
+    let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+    let w_remote = add(&mut state, 6, "Remote");
+    let _ = reduce(&mut state, Action::SwitchWorkspace(5));
+    let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+    let _ = reduce(&mut state, Action::FocusOutput { id: out1 });
+    (state, out1, out2, w1, w_remote)
+}
+
+#[test]
+fn stash_restore_after_preview_tracks_history_from_origin() {
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let _ = visit_3_then_1(&mut state);
+    let w_here = add(&mut state, 4, "StashedHere");
+    let w_origin = add(&mut state, 4, "StashedOrigin");
+    let _ = reduce(&mut state, Action::StashWindow(w_here));
+    let _ = reduce(&mut state, Action::StashWindow(w_origin));
+    reset_history_3_then_1(&mut state);
+
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(w_here));
+    let _ = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    assert_output_ws(&state, OutputId::DEFAULT, 1, 3);
+
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(w_origin));
+    let _ = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::RestoreToOrigin,
+        },
+    );
+    assert_output_ws(&state, OutputId::DEFAULT, 4, 1);
+}
+
+#[test]
+fn independent_multi_output_preview_preserves_origin_output_history() {
+    let (mut state, out1, out2, w1, w_remote) = two_output_preview_fixture();
+
+    preview_and_close(&mut state, &[2], CloseOverviewMode::Cancel);
+    assert_eq!(
+        (state.focused_output(), state.focused_window()),
+        (out1, Some(w1))
+    );
+    assert_output_ws(&state, out1, 1, 3);
+    assert_output_ws(&state, out2, 2, 5);
+
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(w_remote));
+    let _ = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    assert_eq!(
+        (state.focused_output(), state.focused_window()),
+        (out2, Some(w_remote))
+    );
+    assert_output_ws(&state, out1, 1, 3);
+    assert_output_ws(&state, out2, 6, 2);
+}
+
+#[test]
+fn overview_preview_history_works_with_linked_outputs() {
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let out1 = OutputId::DEFAULT;
+    let out2 = OutputId(2);
+    let _ = reduce(
+        &mut state,
+        Action::OutputAdded(make_output(
+            2,
+            "DP-2",
+            Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+            1,
+        )),
+    );
+    let _ = reduce(
+        &mut state,
+        Action::SetWorkspaceSwitching(kylver_tokens::WorkspaceSwitchingMode::Linked),
+    );
+    let (w1, _) = visit_3_then_1(&mut state);
+
+    preview_and_close(&mut state, &[2], CloseOverviewMode::Cancel);
+    assert_eq!(
+        (state.focused_output(), state.focused_window()),
+        (out1, Some(w1))
+    );
+    assert_output_ws(&state, out1, 1, 3);
+    assert_output_ws(&state, out2, 1, 3);
+
+    preview_and_close(&mut state, &[4, 2], CloseOverviewMode::Confirm);
+    assert_eq!(state.focused_window(), None);
+    assert_output_ws(&state, out1, 2, 1);
+    assert_output_ws(&state, out2, 2, 1);
+    let _ = reduce(&mut state, Action::FocusWorkspacePrevious);
+    assert_output_ws(&state, out1, 1, 2);
+    assert_output_ws(&state, out2, 1, 2);
+}

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::shortcut_conflicts::{
+    LAYOUT_SWITCH_CONFLICT_ID, LAYOUT_SWITCH_OPTIONS, LAYOUT_SWITCH_TOKENS,
+    active_layout_switch_option, layout_switch_conflicts, layout_switch_label, xkb_layout_count,
+};
 
 const REPEAT_DELAY_MIN_MS: i32 = 150;
 const REPEAT_DELAY_MAX_MS: i32 = 1000;
@@ -44,19 +48,6 @@ const CAPS_LOCK_OPTIONS: &[(&str, Option<&str>)] = &[
 
 pub(super) const CAPS_LOCK_TOKENS: &[&str] = &["caps:escape", "ctrl:nocaps", "ctrl:swapcaps"];
 
-const LAYOUT_SWITCH_OPTIONS: &[(&str, Option<&str>)] = &[
-    ("None", None),
-    ("Alt+Shift", Some("grp:alt_shift_toggle")),
-    ("Super+Space", Some("grp:win_space_toggle")),
-    ("Caps Lock", Some("grp:caps_toggle")),
-];
-
-const LAYOUT_SWITCH_TOKENS: &[&str] = &[
-    "grp:alt_shift_toggle",
-    "grp:win_space_toggle",
-    "grp:caps_toggle",
-];
-
 const COMPOSE_KEY_OPTIONS: &[(&str, Option<&str>)] = &[
     ("None", None),
     ("Right Alt", Some("compose:ralt")),
@@ -93,13 +84,20 @@ const REPEAT_RATE_META: SearchMeta = SearchMeta::new(
 );
 
 pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    let kb = &state.input_config.config.keyboard;
+    let show_layout_switch = layout_switch_row_visible(kb);
     layout_matches(query, false)
         || GROUPS
             .iter()
+            .filter(|g| g.id != LAYOUT_SWITCH_CONFLICT_ID || show_layout_switch)
             .any(|g| query.matches_fields(&[g.title, g.description, g.keywords]))
         || REPEAT_DELAY_META.matches(query)
         || REPEAT_RATE_META.matches(query)
         || keyboard_dynamic_matches(state, query)
+}
+
+fn layout_switch_row_visible(kb: &KeyboardConfig) -> bool {
+    xkb_layout_count(&kb.layout) > 1 || active_layout_switch_option(&kb.options).is_some()
 }
 
 pub(super) fn keyboard_dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -395,10 +393,10 @@ const GROUPS: &[OptionGroup] = &[
         choices: CAPS_LOCK_OPTIONS,
     },
     OptionGroup {
-        id: "input-xkb-layout-switch",
+        id: LAYOUT_SWITCH_CONFLICT_ID,
         title: "Layout Switch Shortcut",
-        description: "Key combination used to cycle between configured keyboard layouts.",
-        keywords: "input keyboard xkb options layout switch shortcut toggle alt+shift super+space caps lock",
+        description: "Key combination to cycle between keyboard layouts. Mod matches Super in desktop shortcuts.",
+        keywords: "input keyboard xkb options layout switch shortcut toggle alt+shift alt + shift mod+space mod + space super+space caps lock",
         tokens: LAYOUT_SWITCH_TOKENS,
         choices: LAYOUT_SWITCH_OPTIONS,
     },
@@ -411,17 +409,36 @@ const GROUPS: &[OptionGroup] = &[
         choices: COMPOSE_KEY_OPTIONS,
     },
 ];
+fn group_visible(
+    group: &OptionGroup,
+    show_layout_switch: bool,
+    kb_device_match: bool,
+    query: &SearchQuery,
+) -> bool {
+    if group.id == LAYOUT_SWITCH_CONFLICT_ID && !show_layout_switch {
+        return false;
+    }
+    kb_device_match || query.matches_fields(&[group.title, group.description, group.keywords])
+}
+
 fn xkb_options_and_repeat_card(
     state: &SettingsState,
     query: &SearchQuery,
     kb_device_match: bool,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
+    let show_layout_switch = layout_switch_row_visible(&state.input_config.config.keyboard);
     let mut rows = Vec::new();
-    for group in GROUPS.iter().filter(|group| {
-        kb_device_match || query.matches_fields(&[group.title, group.description, group.keywords])
-    }) {
-        rows.push(Some(option_picker(state, group, menu_layer)));
+    for group in GROUPS
+        .iter()
+        .filter(|g| group_visible(g, show_layout_switch, kb_device_match, query))
+    {
+        let row = if group.id == LAYOUT_SWITCH_CONFLICT_ID {
+            layout_switch_row(state, group, menu_layer)
+        } else {
+            option_picker(state, group, menu_layer)
+        };
+        rows.push(Some(row));
     }
     if kb_device_match || REPEAT_DELAY_META.matches(query) {
         rows.push(Some(repeat_delay(state)));
@@ -432,14 +449,104 @@ fn xkb_options_and_repeat_card(
     group_card(&state.look, rows)
 }
 
-fn option_picker(
+fn layout_switch_row(
     state: &SettingsState,
     group: &'static OptionGroup,
     menu_layer: &mut Vec<El>,
 ) -> El {
+    let kb = &state.input_config.config.keyboard;
+    if xkb_layout_count(&kb.layout) <= 1 {
+        return inactive_layout_switch_row(state, group);
+    }
+    let look = &state.look;
+    let current_tok = active_layout_switch_option(&kb.options);
+    let picker = build_option_choice_menu(state, group, current_tok, menu_layer);
+    let conflicts = layout_switch_conflicts(&state.keybinds, kb);
+    let row_el = option_row(
+        look,
+        RowSpec::new(group.id, group.title, group.description).overridden(current_tok.is_some()),
+        picker,
+    );
+    if conflicts.is_empty() {
+        return row_el;
+    }
+    col()
+        .key("input-xkb-layout-switch-wrap")
+        .w_full()
+        .min_w(0.0)
+        .child(row_el)
+        .child(layout_switch_conflict_strip(look, &conflicts))
+}
+
+fn inactive_layout_switch_row(state: &SettingsState, group: &'static OptionGroup) -> El {
     let look = &state.look;
     let kb = &state.input_config.config.keyboard;
-    let current_tok = active_xkb_option(&kb.options, group.tokens);
+    let saved_label = layout_switch_label(active_layout_switch_option(&kb.options));
+    let desc = format!(
+        "Saved shortcut {saved_label} is inactive with only one keyboard layout. Add another layout to enable switching, or clear it."
+    );
+    let controls = row()
+        .gap(8.0)
+        .flex_wrap()
+        .items_center()
+        .child(
+            badge_pill(look, "Inactive (1 layout)", BadgeTone::Warning)
+                .key("input-xkb-layout-switch-inactive-badge"),
+        )
+        .child(action_button(
+            look,
+            "input-xkb-layout-switch-clear".to_owned(),
+            "Clear",
+            Some(IconName::Close),
+            false,
+            false,
+            |s, _| s.clear_layout_switch_shortcut(),
+        ));
+    option_row(
+        look,
+        RowSpec::new(group.id, group.title, &desc).overridden(true),
+        controls,
+    )
+}
+
+fn layout_switch_conflict_strip(
+    look: &KylverLook,
+    conflicts: &[crate::shortcut_conflicts::LayoutSwitchConflict],
+) -> El {
+    let mut strip = row()
+        .key("input-xkb-layout-switch-conflicts")
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .pb(12.0)
+        .flex_wrap()
+        .gaps(6.0, 8.0)
+        .items_center()
+        .child(badge_pill(look, "Conflicts with", BadgeTone::Danger));
+    for conflict in conflicts {
+        let target_id = conflict.id.clone();
+        let link_label = if conflict.via_alias {
+            format!("{} (alias)", conflict.label)
+        } else {
+            conflict.label.clone()
+        };
+        strip = strip.child(crate::controls::conflict_link_pill(
+            look,
+            format!("input-layout-switch-conflict-{}", conflict.id),
+            link_label,
+            move |s, tx| s.open_keybind_action(&target_id, tx),
+        ));
+    }
+    strip
+}
+
+fn build_option_choice_menu(
+    state: &SettingsState,
+    group: &'static OptionGroup,
+    current_tok: Option<&str>,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let look = &state.look;
     let current_label = option_label_for_token(group.choices, current_tok);
     let options = group
         .choices
@@ -453,7 +560,7 @@ fn option_picker(
             })
         })
         .collect();
-    let picker = choice_menu(
+    choice_menu(
         state,
         look,
         ChoiceSpec {
@@ -464,9 +571,19 @@ fn option_picker(
             options,
         },
         menu_layer,
-    );
+    )
+}
+
+fn option_picker(
+    state: &SettingsState,
+    group: &'static OptionGroup,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let kb = &state.input_config.config.keyboard;
+    let current_tok = active_xkb_option(&kb.options, group.tokens);
+    let picker = build_option_choice_menu(state, group, current_tok, menu_layer);
     option_row(
-        look,
+        &state.look,
         RowSpec::new(group.id, group.title, group.description).overridden(current_tok.is_some()),
         picker,
     )
@@ -891,7 +1008,7 @@ fn option_label_for_token<'a>(
         .unwrap_or("Default")
 }
 
-pub(super) fn replace_xkb_option_group(
+pub(crate) fn replace_xkb_option_group(
     raw: &str,
     group_tokens: &[&str],
     selected: Option<&str>,

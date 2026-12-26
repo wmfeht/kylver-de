@@ -75,6 +75,10 @@ pub fn format_theme_display_name(slug: &str) -> String {
         .join(" ")
 }
 
+fn default_pin_available() -> bool {
+    true
+}
+
 /// Summary of a single pinned launcher item from `pins.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedItemSummary {
@@ -88,6 +92,8 @@ pub struct PinnedItemSummary {
     /// Enclosing folder display name when this item belongs to a pinned folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_name: Option<String>,
+    #[serde(default = "default_pin_available")]
+    pub available: bool,
 }
 
 /// Summary of a discovered `.luau` window decoration pack.
@@ -145,12 +151,75 @@ pub struct NotificationsRuntimeStatus {
     /// Whether Do Not Disturb mode is currently active.
     #[serde(default)]
     pub dnd: bool,
+    /// Whether fullscreen quiet mode is currently active.
+    #[serde(default)]
+    pub fullscreen_quiet_active: bool,
     /// Count of currently visible toast cards.
     #[serde(default)]
     pub active_count: usize,
     /// Count of retained Notification Center history records.
     #[serde(default)]
     pub history_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TestNotificationOutcome {
+    Queued {
+        id: Option<u32>,
+    },
+    Suppressed {
+        id: Option<u32>,
+        reason: Option<kylver_services::SuppressionReason>,
+    },
+    SubmittedUnknownVisibility {
+        id: Option<u32>,
+    },
+}
+
+impl TestNotificationOutcome {
+    #[must_use]
+    pub fn status_message(&self) -> String {
+        let id_suffix = |id: Option<u32>| match id {
+            Some(v) if v > 0 => format!(" (ID {v})"),
+            _ => String::new(),
+        };
+        match self {
+            Self::Queued { id } => format!(
+                "Test notification queued for toast display{}; on-screen visibility is not confirmed.",
+                id_suffix(*id)
+            ),
+            Self::Suppressed { id, reason } => suppression_message(*reason, &id_suffix(*id)),
+            Self::SubmittedUnknownVisibility { id } => format!(
+                "Test notification request submitted{}; toast visibility is unknown.",
+                id_suffix(*id)
+            ),
+        }
+    }
+}
+
+fn suppression_message(
+    reason: Option<kylver_services::SuppressionReason>,
+    id_suffix: &str,
+) -> String {
+    use kylver_services::SuppressionReason;
+    match reason {
+        Some(SuppressionReason::DoNotDisturb) => format!(
+            "Test notification silenced by Do Not Disturb{id_suffix}; saved to history, no toast shown."
+        ),
+        Some(SuppressionReason::FullscreenQuiet) => format!(
+            "Test notification silenced by fullscreen quiet mode{id_suffix}; saved to history, no toast shown."
+        ),
+        Some(SuppressionReason::AppMuted) => format!(
+            "Test notification muted because Kylver is in muted apps{id_suffix}; no toast shown."
+        ),
+        Some(SuppressionReason::RuleMuted) => {
+            format!("Test notification muted by a notification rule{id_suffix}; no toast shown.")
+        }
+        Some(SuppressionReason::RuleIgnored) => {
+            format!("Test notification ignored by a notification rule{id_suffix}; no toast shown.")
+        }
+        None => format!("Test notification suppressed{id_suffix}; no toast shown."),
+    }
 }
 
 /// Resolved declarative keybind row combining built-in catalog metadata with `keybinds.toml`.
@@ -345,7 +414,9 @@ impl ResetGroup {
                 "Clear sparse visual overrides in theme.toml while keeping the active preset."
             }
             Self::Shell => "Restore bar, launcher, notifications, idle, lock, and editor defaults.",
-            Self::Keybinds => "Restore default keybind chords, resize step, and lockscreen policy.",
+            Self::Keybinds => {
+                "Restore default keybind chords, resize step, and lock-screen Volume & mute, Playback, and Brightness key permissions (all allowed)."
+            }
             Self::Layouts => "Clear saved per-workspace and per-output layout assignments.",
         }
     }

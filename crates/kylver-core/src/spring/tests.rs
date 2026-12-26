@@ -311,3 +311,49 @@ fn is_window_geometry_animating_tracks_geometry_separately_from_opacity_and_rest
         "pure opacity fade without motion must keep geometry_animating == false"
     );
 }
+
+#[test]
+fn snap_window_rect_snaps_geometry_and_preserves_pop_in_transition() {
+    let mut state = CompositorState::new(Size::new(1600, 900));
+    let id = state.allocate_window_id();
+    let _ = reduce(&mut state, Action::WindowAdded { id });
+    let initial = Rect::new(480.0, 230.0, 640.0, 440.0);
+    let _ = reduce(&mut state, Action::SetFloatingRect { id, rect: initial });
+
+    let mut reconciler = SpringReconciler::new(SpringConfig::default());
+    reconciler.reconcile(&state, 0.0);
+    let spawn_scale = reconciler.visual_pose(id).expect("spawn pose").scale;
+    let spawn_opacity = reconciler.visual_pose(id).expect("spawn pose").opacity;
+    assert!(spawn_scale < 1.0);
+    assert_eq!(spawn_opacity, 0.0);
+
+    let target_rect = Rect::new(80.0, 120.0, 720.0, 500.0);
+    let _ = reduce(
+        &mut state,
+        Action::SetFloatingRect {
+            id,
+            rect: target_rect,
+        },
+    );
+    let target_pose = state.window(id).expect("target").desired_pose.clone();
+    let rev_before = reconciler.geometry_revision();
+    assert!(reconciler.snap_window_rect(id, &target_pose));
+    assert!(reconciler.geometry_revision() > rev_before);
+
+    let snapped = reconciler.visual_pose(id).expect("snapped pose");
+    assert_eq!(snapped.rect, target_rect);
+    assert_eq!(snapped.scale, spawn_scale);
+    assert_eq!(snapped.opacity, spawn_opacity);
+    assert!(!reconciler.snap_window_rect(id, &target_pose));
+
+    for _ in 0..10 {
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        assert_eq!(
+            reconciler.visual_pose(id).expect("tick pose").rect,
+            target_rect
+        );
+    }
+
+    settle(&mut reconciler, &state);
+    assert!(!reconciler.is_window_geometry_animating(id));
+}

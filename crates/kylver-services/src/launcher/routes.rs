@@ -9,6 +9,7 @@ use crate::launcher::model::{
     BuiltInMenuRoute, DesktopApp, LauncherActionKind, MenuItem, MenuKind, MenuTree, PowerActionKind,
 };
 use crate::launcher::search::leaf_id_for;
+use crate::launcher::settings_pages::direct_launcher_settings_destinations;
 
 /// Outcome of resolving a launcher route string or JSON payload against a [`MenuTree`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +70,35 @@ impl ResolvedRoute {
             _ => None,
         }
     }
+}
+
+pub const RELOAD_THEME_ITEM_ID: &str = "appearance.reload-theme";
+
+/// Ensures the built-in `"appearance.reload-theme"` action is present under `"appearance"`.
+pub fn ensure_reload_theme_item(tree: &mut MenuTree) {
+    if tree.get("appearance").is_none() || tree.get(RELOAD_THEME_ITEM_ID).is_some() {
+        return;
+    }
+    let next_order = tree.order.len();
+    tree.insert(MenuItem {
+        id: RELOAD_THEME_ITEM_ID.to_owned(),
+        parent: "appearance".to_owned(),
+        kind: MenuKind::Action,
+        icon: "refresh".to_owned(),
+        label: "Reload Theme".to_owned(),
+        title: "Reload Theme".to_owned(),
+        description: "Reload Kylver theme TOML files from disk".to_owned(),
+        action_kind: LauncherActionKind::BuiltInRoute {
+            route: BuiltInMenuRoute::Root,
+        },
+        aliases: vec![
+            "reload".to_owned(),
+            "refresh-theme".to_owned(),
+            "theme-reload".to_owned(),
+        ],
+        order: next_order,
+        ..MenuItem::default()
+    });
 }
 
 /// Builds the canonical Kylver launcher [`MenuTree`] populated with installed `apps` and available
@@ -149,13 +179,17 @@ fn add_navigation(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize) {
         parent: "root".to_owned(),
         kind: MenuKind::Menu,
         icon: "clock".to_owned(),
-        label: "Recent".to_owned(),
+        label: "Recent Files".to_owned(),
         title: "Recent Files".to_owned(),
         description: "Recently opened files and folders".to_owned(),
         action_kind: LauncherActionKind::BuiltInRoute {
             route: BuiltInMenuRoute::Recent,
         },
-        aliases: vec!["recents".to_owned(), "recent-files".to_owned()],
+        aliases: vec![
+            "recent".to_owned(),
+            "recents".to_owned(),
+            "recent-files".to_owned(),
+        ],
         order: next_order(),
         ..MenuItem::default()
     });
@@ -303,6 +337,23 @@ fn add_system_menus(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize)
         order: next_order(),
         ..MenuItem::default()
     });
+    for dest in direct_launcher_settings_destinations() {
+        tree.insert(MenuItem {
+            id: format!("settings.{}", dest.slug),
+            parent: "settings".to_owned(),
+            kind: MenuKind::Action,
+            icon: dest.icon.to_owned(),
+            label: dest.title.to_owned(),
+            title: dest.title.to_owned(),
+            description: dest.description.to_owned(),
+            action_kind: LauncherActionKind::OpenSettings {
+                page: Some(dest.slug.to_owned()),
+            },
+            aliases: dest.aliases.iter().map(|s| (*s).to_owned()).collect(),
+            order: next_order(),
+            ..MenuItem::default()
+        });
+    }
 
     // Top-level: Session / Power
     tree.insert(MenuItem {
@@ -310,13 +361,14 @@ fn add_system_menus(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize)
         parent: "root".to_owned(),
         kind: MenuKind::Menu,
         icon: "power".to_owned(),
-        label: "Session".to_owned(),
+        label: "Session & Power".to_owned(),
         title: "Session & Power".to_owned(),
         description: "Lock, suspend, log out, reboot, or shut down".to_owned(),
         action_kind: LauncherActionKind::Submenu {
             target: "session".to_owned(),
         },
         aliases: vec![
+            "session".to_owned(),
             "power".to_owned(),
             "power-menu".to_owned(),
             "system".to_owned(),
@@ -843,6 +895,44 @@ mod tests {
         assert_eq!(
             resolve_route(&tree, "utilities"),
             ResolvedRoute::Submenu(vec!["utilities".to_owned()])
+        );
+    }
+
+    #[test]
+    fn resolves_direct_settings_destinations_and_keeps_top_level_submenus() {
+        let tree = build_kylver_menu_tree(&[], kylver_tokens::bundled_preset_names());
+
+        assert_eq!(
+            resolve_route(&tree, "notifications"),
+            ResolvedRoute::Action {
+                item_id: "settings.notifications".to_owned(),
+                parent_path: vec!["settings".to_owned()],
+                action_kind: LauncherActionKind::OpenSettings {
+                    page: Some("notifications".to_owned()),
+                },
+            }
+        );
+        assert_eq!(
+            resolve_route(&tree, "settings.keybinds"),
+            ResolvedRoute::Action {
+                item_id: "settings.keybinds".to_owned(),
+                parent_path: vec!["settings".to_owned()],
+                action_kind: LauncherActionKind::OpenSettings {
+                    page: Some("keybinds".to_owned()),
+                },
+            }
+        );
+        assert_eq!(
+            resolve_route(&tree, "preferences"),
+            ResolvedRoute::Action {
+                item_id: "settings".to_owned(),
+                parent_path: Vec::new(),
+                action_kind: LauncherActionKind::OpenSettings { page: None },
+            }
+        );
+        assert_eq!(
+            resolve_route(&tree, "appearance"),
+            ResolvedRoute::Submenu(vec!["appearance".to_owned()])
         );
     }
 }

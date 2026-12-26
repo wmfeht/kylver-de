@@ -49,6 +49,7 @@ fn assert_no_overview_gpu_surfaces(host: &StageBSceneHost) {
                 | DecorationSurfaceId::OverviewSectionHeader(_)
                 | DecorationSurfaceId::OverviewFilterBar
                 | DecorationSurfaceId::OverviewEmptyState
+                | DecorationSurfaceId::OverviewTargetStrip
         )),
         "all overview GPU surfaces must be evicted when overview closes"
     );
@@ -487,4 +488,263 @@ fn decode_png_icon_file_rejects_oversized_ihdr_png_bomb_before_pixel_allocation(
         decode_png_icon_file(&bomb_path).is_none(),
         "decode_png_icon_file must reject 4096x4096 PNG via image::Limits before pixel allocation"
     );
+}
+
+fn sync_snapped_decos(
+    host: &mut StageBSceneHost,
+    panel_host: &MemfdPanelHost,
+    state: &mut KylverState,
+) {
+    let _ = state
+        .reconciler
+        .reconcile_with_animations(&state.core, 0.016, false);
+    sync_decos(host, panel_host, state);
+}
+
+fn strip_test_state(name: &str) -> (Display<KylverState>, KylverState) {
+    let display = Display::<KylverState>::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        name.to_owned(),
+        Size::new(1280, 720),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+    state.dispatch(Action::SetTopInset(32));
+    (display, state)
+}
+
+fn add_titled_window(state: &mut KylverState, app: &str, title: &str) -> WindowId {
+    let id = state.core.allocate_window_id();
+    state.dispatch(Action::WindowAdded { id });
+    state.dispatch(Action::WindowMetadataChanged {
+        id,
+        app_id: app.to_owned(),
+        title: title.to_owned(),
+    });
+    id
+}
+
+fn assert_strip_toggles_across_scroll(
+    scene: (&mut StageBSceneHost, &MemfdPanelHost, &mut KylverState),
+    step: (Action, WindowId, kylver_core::OverviewTargetAction),
+) {
+    let (host, panel_host, state) = scene;
+    let (scroll_action, hovered, reveal) = step;
+    sync_snapped_decos(host, panel_host, state);
+    assert!(host.overview_target_strip.is_none());
+
+    state.dispatch(scroll_action);
+    state.dispatch(Action::OverviewHoverWindow(Some(hovered)));
+    sync_snapped_decos(host, panel_host, state);
+    assert!(matches!(
+        host.overview_target_strip,
+        Some((DecorationSurfaceId::OverviewTargetStrip, ..))
+    ));
+
+    state.dispatch(Action::OverviewRevealSelected(reveal));
+    sync_snapped_decos(host, panel_host, state);
+    assert!(host.overview_target_strip.is_none());
+    assert_overview_closed_cleanly(host, panel_host, state);
+}
+
+#[test]
+fn overview_target_strip_syncs_only_when_selected_window_leaves_viewport() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, mut host)) = init_overview_host_pair() else {
+        return;
+    };
+    let (_display, mut state) = strip_test_state("kylver-overview-strip-test");
+    let browser = add_titled_window(&mut state, "firefox", "Browser");
+    state.dispatch(Action::SwitchWorkspace(2));
+    let _ws2 = add_titled_window(&mut state, "foot", "Notes");
+    state.dispatch(Action::SwitchWorkspace(1));
+    let music = add_titled_window(&mut state, "music", "Music queue");
+    state.dispatch(Action::StashWindow(music));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSelectWindow(browser));
+    assert_strip_toggles_across_scroll(
+        (&mut host, &panel_host, &mut state),
+        (
+            Action::OverviewScrollY(1200.0),
+            music,
+            kylver_core::OverviewTargetAction::Stash,
+        ),
+    );
+}
+
+#[test]
+fn overview_target_strip_syncs_when_filtered_selection_is_panned_out_of_view() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, mut host)) = init_overview_host_pair() else {
+        return;
+    };
+    let (_display, mut state) = strip_test_state("kylver-overview-strip-filt");
+    let terms: Vec<WindowId> = (1..=12)
+        .map(|i| add_titled_window(&mut state, "foot", &format!("Project {i}")))
+        .collect();
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("foot".to_owned()));
+    state.dispatch(Action::OverviewSelectWindow(terms[0]));
+    assert_strip_toggles_across_scroll(
+        (&mut host, &panel_host, &mut state),
+        (
+            Action::OverviewPanCamera(4000.0),
+            terms[11],
+            kylver_core::OverviewTargetAction::Close,
+        ),
+    );
+}
+
+#[test]
+fn overview_target_strip_shows_closed_window_notice_until_fresh_selection() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, mut host)) = init_overview_host_pair() else {
+        return;
+    };
+    let (_display, mut state) = strip_test_state("kylver-overview-closed-notice");
+    let gimp = add_titled_window(&mut state, "gimp", "GIMP");
+    state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
+        desktop_id: "org.gimp.GIMP".to_owned(),
+        name: "GIMP".to_owned(),
+        app_id: "gimp".to_owned(),
+        exec_basename: "gimp".to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(host.overview_target_strip.is_none());
+
+    state.dispatch(Action::WindowRemoved { id: gimp });
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(matches!(
+        host.overview_target_strip,
+        Some((DecorationSurfaceId::OverviewTargetStrip, ..))
+    ));
+
+    state.dispatch(Action::OverviewMoveSelection(
+        kylver_core::OverviewDirection::Down,
+    ));
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(host.overview_target_strip.is_none());
+    assert_overview_closed_cleanly(&mut host, &panel_host, &mut state);
+}
+
+#[test]
+fn overview_target_strip_syncs_for_onscreen_selected_stash_window_only() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, mut host)) = init_overview_host_pair() else {
+        return;
+    };
+    let (_display, mut state) = strip_test_state("kylver-overview-stash-strip");
+    let term = add_titled_window(&mut state, "foot", "Terminal");
+    let doc = add_titled_window(&mut state, "org.example.doc", "Report");
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSelectWindow(term));
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(host.overview_target_strip.is_none());
+
+    state.dispatch(Action::OverviewSelectWindow(doc));
+    state.dispatch(Action::ToggleStashSelectedInOverview);
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(matches!(
+        host.overview_target_strip,
+        Some((
+            DecorationSurfaceId::OverviewTargetStrip,
+            _,
+            kylver_ssd::OVERVIEW_STASH_TARGET_STRIP_HEIGHT,
+            _,
+            _,
+        ))
+    ));
+
+    state.dispatch(Action::OverviewSelectWindow(term));
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(host.overview_target_strip.is_none());
+    assert_overview_closed_cleanly(&mut host, &panel_host, &mut state);
+}
+
+#[test]
+fn empty_preview_hint_kind_and_section_hash_track_confirmability() {
+    use super::super::decorations::compute_overview_sections_hash;
+    use super::super::decorations_overview::overview_empty_hint_kind;
+    use kylver_ssd::OverviewEmptyHintKind;
+
+    assert_eq!(
+        (
+            overview_empty_hint_kind(true, true),
+            overview_empty_hint_kind(true, false),
+            overview_empty_hint_kind(false, true),
+            overview_empty_hint_kind(false, false),
+        ),
+        (
+            OverviewEmptyHintKind::Preview,
+            OverviewEmptyHintKind::Workspace,
+            OverviewEmptyHintKind::Workspace,
+            OverviewEmptyHintKind::Workspace,
+        )
+    );
+
+    let (_display, mut state) = strip_test_state("kylver-overview-preview-hash");
+    let _w1 = add_titled_window(&mut state, "foot", "Origin");
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::SwitchWorkspace(2));
+    let sections = &state.core.overview().sections;
+    assert_ne!(
+        compute_overview_sections_hash(true, sections, true),
+        compute_overview_sections_hash(true, sections, false),
+    );
+}
+
+#[test]
+fn empty_preview_hint_redraws_when_selection_blocks_confirm() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, mut host)) = init_overview_host_pair() else {
+        return;
+    };
+    let (_display, mut state) = strip_test_state("kylver-overview-preview-hint");
+    let w1 = add_titled_window(&mut state, "foot", "Origin");
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::SwitchWorkspace(2));
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+
+    let snap = state.theme_store.snapshot();
+    let theme_rev = snap.revision ^ state.decoration_registry.revision().rotate_left(32);
+    let hint_key = |host: &StageBSceneHost| {
+        let Some((DecorationSurfaceId::OverviewSectionHeader(key), width, ..)) =
+            host.overview_section_plans[1].empty_hint
+        else {
+            panic!("expected empty preview hint surface on previewed section");
+        };
+        (key, width)
+    };
+    let (preview_key, width) = hint_key(&host);
+    assert_eq!(
+        preview_key,
+        kylver_ssd::overview_empty_hint_cache_key(
+            width,
+            kylver_ssd::OverviewEmptyHintKind::Preview,
+            theme_rev,
+        )
+    );
+
+    let runs_before = host.deco_sync_full_runs;
+    state.dispatch(Action::OverviewSelectWindow(w1));
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(host.deco_sync_full_runs > runs_before);
+    let (blocked_key, blocked_width) = hint_key(&host);
+    assert_eq!(
+        blocked_key,
+        kylver_ssd::overview_empty_hint_cache_key(
+            blocked_width,
+            kylver_ssd::OverviewEmptyHintKind::Workspace,
+            theme_rev,
+        )
+    );
+    assert_ne!(blocked_key, preview_key);
+    assert_overview_closed_cleanly(&mut host, &panel_host, &mut state);
 }

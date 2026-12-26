@@ -65,12 +65,11 @@ impl HdrPopoverState {
         use HdrControlRow::*;
         match self.active_tab {
             HdrPopoverTab::Output => {
-                let mut rows = vec![OutputHdrEnabled, OutputDimmer];
+                let mut rows = vec![OutputHdrEnabled, OutputDimmer, LinkDesktopWhite];
                 if !self.snapshot.output_config.link_desktop_to_sdr_default {
                     rows.push(DesktopWhite);
                 }
                 rows.extend([
-                    LinkDesktopWhite,
                     PeakLuminance,
                     MaxFall,
                     MinLuminance,
@@ -381,6 +380,47 @@ impl HdrPopoverState {
                 true
             }
             _ => false,
+        }
+    }
+}
+
+impl HdrControlRow {
+    pub(super) const fn element_key(self) -> &'static str {
+        use HdrControlRow::*;
+        match self {
+            ExposureEv => "hdr-exposure-ev-row",
+            TargetPeakNits => "hdr-target-peak-row",
+            ToneMap => "hdr-tone-map-row",
+            RolloffKnee => "hdr-rolloff-knee-row",
+            MidtoneGamma => "hdr-midtone-gamma-row",
+            HdrBlackLevel => "hdr-black-floor-row",
+            HdrSaturation => "hdr-saturation-row",
+            AdvancedToggle => "hdr-advanced-toggle",
+            SourceMaxNitsOverride => "hdr-source-max-nits-row",
+            ColorOverride => "hdr-color-override-row",
+            SdrWhiteNits => "sdr-white-nits-row",
+            SdrEotf => "sdr-eotf-row",
+            SdrCustomGamma => "sdr-custom-gamma-row",
+            SdrContrast => "sdr-contrast-row",
+            SdrBlackLevel => "sdr-black-level-row",
+            SdrSaturation => "sdr-saturation-row",
+            GamutMapping => "sdr-gamut-row",
+            GamutExpansion => "sdr-gamut-expansion-row",
+            InverseToneMap => "sdr-itm-row",
+            ItmPeakNits => "sdr-itm-peak-row",
+            ItmKnee => "sdr-itm-knee-row",
+            ItmStrength => "sdr-itm-strength-row",
+            OutputHdrEnabled => "hdr-output-enabled-row",
+            OutputDimmer => "hdr-output-dimmer-row",
+            LinkDesktopWhite => "hdr-link-desktop-row",
+            DesktopWhite => "hdr-desktop-white-row",
+            PeakLuminance => "hdr-cal-peak-row",
+            MaxFall => "hdr-cal-maxfall-row",
+            MinLuminance => "hdr-cal-min-row",
+            OutputPeakCap => "hdr-output-peak-cap-row",
+            MetadataMode => "hdr-metadata-mode-row",
+            OutputBpc => "hdr-output-bpc-row",
+            ForceHdrCapable => "hdr-force-capable-row",
         }
     }
 }

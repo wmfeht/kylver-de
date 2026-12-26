@@ -35,7 +35,7 @@ use crate::host::{
     InputConfigSnapshot, KeybindEntry, LayoutPluginSummary, LuauConfigEntry,
     NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus,
     OutputCalibrationStatusSnapshot, PinnedItemSummary, PowerLockSnapshot, ReloadAllReport,
-    ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
+    ResetSelection, SettingsDiagnostics, TestNotificationOutcome, ThemeCatalogEntry,
 };
 
 // Rust requires a single impl per trait and type. Declare the contract once, grouped by
@@ -180,8 +180,8 @@ settings_host! {
         /// Requests `kylver-shell` to refresh launcher `.desktop` apps, pins, and recent files.
         ///
         /// # Errors
-        /// Returns a human-readable error string if IPC fails.
-        fn reload_launcher(&self) -> Result<(), String>;
+        /// Returns a human-readable error string if IPC or provider rescan fails.
+        fn reload_launcher(&self) -> Result<super::LauncherReloadStatus, String>;
 
         /// Shows or hides the status bar via compositor IPC.
         ///
@@ -317,7 +317,7 @@ settings_host! {
         ///
         /// # Errors
         /// Returns a human-readable error string if IPC fails.
-        fn send_test_notification(&self) -> Result<(), String>;
+        fn send_test_notification(&self) -> Result<TestNotificationOutcome, String>;
 
         /// Toggles stay-awake idle inhibition.
         ///
@@ -620,6 +620,10 @@ settings_host! {
         /// # Errors
         /// Returns a human-readable error string if IPC or NetworkManager fails.
         fn network_disconnect(&self, iface: Option<&str>) -> Result<(), String>;
+
+        fn network_connect_device(&self, iface: &str) -> Result<(), String>;
+
+        fn network_mutations_async(&self) -> bool;
 
         /// Forgets a saved network connection profile matching `uuid`.
         ///

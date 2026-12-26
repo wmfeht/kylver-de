@@ -73,9 +73,8 @@ impl TestPopover {
             .collect()
     }
 
-    fn click_key(&mut self, key: &str) {
-        let rect = self
-            .surface
+    fn element_rect(&self, key: &str) -> [f32; 4] {
+        self.surface
             .inner
             .cpu_runtime()
             .runtime()
@@ -83,7 +82,32 @@ impl TestPopover {
             .into_iter()
             .find(|e| e.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("element `{key}` not found"))
-            .rect;
+            .rect
+    }
+
+    fn state(&self) -> &HdrPopoverState {
+        &self.surface.inner.cpu_runtime().runtime().state
+    }
+
+    fn drag_slider_endpoint(&mut self, key: &str, right: bool) {
+        let rect = self.element_rect(key);
+        let y = rect[1] + rect[3] * 0.5;
+        let x = if right {
+            rect[0] + rect[2] - 0.5
+        } else {
+            rect[0] + 0.5
+        };
+        self.surface.on_pointer_move(x, y);
+        self.surface
+            .on_pointer_button(x, y, PointerButton::Primary, true);
+        self.surface.on_pointer_move(x, y);
+        self.surface
+            .on_pointer_button(x, y, PointerButton::Primary, false);
+        self.step();
+    }
+
+    fn click_key(&mut self, key: &str) {
+        let rect = self.element_rect(key);
         let x = rect[0] + rect[2] * 0.5;
         let y = rect[1] + rect[3] * 0.5;
         self.surface.on_pointer_move(x, y);
@@ -698,4 +722,236 @@ fn hdr_popover_forwards_compact_when_hidden() {
     assert!(p.surface.compact_when_hidden());
     assert!(p.surface.take_ring_reattach());
     assert!(p.surface.ring_byte_size() < before);
+}
+
+fn assert_rows_ordered_by_y(p: &TestPopover, rows: &[HdrControlRow], context: &str) {
+    let ys: Vec<f32> = rows
+        .iter()
+        .map(|r| p.element_rect(r.element_key())[1])
+        .collect();
+    assert!(
+        ys.windows(2).all(|w| w[0] < w[1]),
+        "{context}: expected strictly increasing screen y order, got {ys:?}"
+    );
+}
+
+fn assert_output_tab_traversal(p: &mut TestPopover, linked: bool) {
+    let mut snap = sdr_snapshot(true);
+    snap.output_config.link_desktop_to_sdr_default = linked;
+    let disp = p.surface.dispatcher.clone();
+    p.surface
+        .on_command("open", &["0".to_owned(), "DP-1".to_owned()], &disp)
+        .expect("open output tab");
+    p.send_snapshot(&snap);
+
+    let expected = p.state().visible_rows();
+    assert_rows_ordered_by_y(p, &expected, &format!("output linked={linked}"));
+
+    let mut forward = vec![p.state().focused_row.expect("initial focus")];
+    for _ in 0..expected.len() {
+        p.press_key(Key::Down, Mods::default());
+        forward.push(p.state().focused_row.expect("down focus"));
+    }
+    assert_eq!(&forward[..expected.len()], expected.as_slice());
+    assert_eq!(forward[expected.len()], expected[0]);
+
+    let mut backward = Vec::new();
+    for _ in 0..expected.len() {
+        p.press_key(Key::Up, Mods::default());
+        backward.push(p.state().focused_row.expect("up focus"));
+    }
+    let expected_rev: Vec<HdrControlRow> = expected.iter().copied().rev().collect();
+    assert_eq!(backward, expected_rev);
+}
+
+#[test]
+fn output_tab_keyboard_order_matches_screen_order_with_link_on_and_off() {
+    let mut p = TestPopover::new();
+    p.surface.set_viewport((800.0, 600.0), 1.0);
+    assert_output_tab_traversal(&mut p, true);
+    assert_output_tab_traversal(&mut p, false);
+
+    // Reproduce #392: OutputDimmer -> Down -> LinkDesktopWhite -> Down -> DesktopWhite.
+    let expected = p.state().visible_rows();
+    let dimmer_idx = expected
+        .iter()
+        .position(|&r| r == HdrControlRow::OutputDimmer)
+        .expect("OutputDimmer row");
+    for _ in 0..dimmer_idx {
+        p.press_key(Key::Down, Mods::default());
+    }
+    assert_eq!(p.state().focused_row, Some(HdrControlRow::OutputDimmer));
+    p.press_key(Key::Down, Mods::default());
+    assert_eq!(p.state().focused_row, Some(HdrControlRow::LinkDesktopWhite));
+    p.press_key(Key::Down, Mods::default());
+    assert_eq!(p.state().focused_row, Some(HdrControlRow::DesktopWhite));
+}
+
+#[test]
+fn window_tabs_keyboard_order_matches_screen_order() {
+    use kylver_tokens::hdr::{SdrEotfMode, SdrGamutMapping, ToneMapOperator};
+
+    let mut p = TestPopover::new();
+    p.surface.set_viewport((800.0, 600.0), 1.0);
+    let disp = p.surface.dispatcher.clone();
+
+    let mut hdr = hdr_snapshot(true);
+    hdr.resolved_window.hdr.tone_map = ToneMapOperator::SplineRolloff;
+    p.surface
+        .on_command("open", &["202".to_owned(), "DP-1".to_owned()], &disp)
+        .expect("open hdr tab");
+    p.send_snapshot(&hdr);
+    p.click_key("hdr-advanced-toggle");
+    assert_rows_ordered_by_y(&p, &p.state().visible_rows(), "native hdr");
+
+    let mut sdr = sdr_snapshot(true);
+    sdr.resolved_window.sdr.eotf = SdrEotfMode::Custom { gamma: 2.3 };
+    sdr.resolved_window.sdr.gamut_mapping = SdrGamutMapping::ExpandedP3;
+    sdr.resolved_window.sdr.inverse_tone_map = InverseToneMapMode::AutoHdr;
+    p.surface
+        .on_command("open", &["101".to_owned(), "DP-1".to_owned()], &disp)
+        .expect("open sdr tab");
+    p.send_snapshot(&sdr);
+    assert_rows_ordered_by_y(&p, &p.state().visible_rows(), "sdr");
+}
+
+#[test]
+fn output_tab_focus_scrolls_allow_unverified_hdr_into_view_at_800x600() {
+    let mut p = TestPopover::new();
+    p.surface.set_viewport((800.0, 600.0), 1.0);
+    let mut snap = sdr_snapshot(true);
+    snap.output_config.link_desktop_to_sdr_default = false;
+    let disp = p.surface.dispatcher.clone();
+    p.surface
+        .on_command("open", &["0".to_owned(), "DP-1".to_owned()], &disp)
+        .expect("open output tab");
+    p.send_snapshot(&snap);
+
+    let rows = p.state().visible_rows();
+    let target_idx = rows
+        .iter()
+        .position(|&r| r == HdrControlRow::ForceHdrCapable)
+        .expect("ForceHdrCapable row");
+    for _ in 0..target_idx {
+        p.press_key(Key::Down, Mods::default());
+    }
+    assert_eq!(p.state().focused_row, Some(HdrControlRow::ForceHdrCapable));
+    for _ in 0..20 {
+        p.step();
+    }
+
+    let scroll = p.element_rect("hdr-popover-body-scroll");
+    let target = p.element_rect(HdrControlRow::ForceHdrCapable.element_key());
+    assert!(
+        target[1] >= scroll[1] - 1.0 && target[1] + target[3] <= scroll[1] + scroll[3] + 1.0,
+        "ForceHdrCapable {target:?} must be fully inside scroll viewport {scroll:?}"
+    );
+    assert!(
+        target[1] + target[3] <= 600.0,
+        "ForceHdrCapable {target:?} must fit inside 800x600 viewport"
+    );
+
+    // Wrap back to the top row and verify it scrolls back into view.
+    p.press_key(Key::Down, Mods::default());
+    assert_eq!(p.state().focused_row, Some(HdrControlRow::OutputHdrEnabled));
+    for _ in 0..20 {
+        p.step();
+    }
+    let first = p.element_rect(HdrControlRow::OutputHdrEnabled.element_key());
+    let scroll = p.element_rect("hdr-popover-body-scroll");
+    assert!(
+        first[1] >= scroll[1] - 1.0 && first[1] + first[3] <= scroll[1] + scroll[3] + 1.0,
+        "OutputHdrEnabled {first:?} must be inside scroll viewport {scroll:?}"
+    );
+}
+
+#[test]
+fn output_dimmer_slider_fits_and_reaches_both_endpoints_on_360px_viewport() {
+    use kylver_tokens::hdr::{MAX_GLOBAL_HDR_SCALE, MIN_GLOBAL_HDR_SCALE};
+
+    let mut p = TestPopover::new();
+    p.surface.set_viewport((360.0, 640.0), 1.0);
+    let mut snap = sdr_snapshot(true);
+    snap.output_config.global_hdr_luminance_scale = MAX_GLOBAL_HDR_SCALE;
+    let disp = p.surface.dispatcher.clone();
+    p.surface
+        .on_command("open", &["0".to_owned(), "DP-1".to_owned()], &disp)
+        .expect("open output tab");
+    p.send_snapshot(&snap);
+
+    // Focus the dimmer row so its focus border is active too.
+    p.press_key(Key::Down, Mods::default());
+    assert_eq!(p.state().focused_row, Some(HdrControlRow::OutputDimmer));
+
+    let card = p.element_rect("hdr-popover-card");
+    let row = p.element_rect("hdr-output-dimmer-row");
+    let track = p.element_rect("hdr-output-dimmer-track");
+    let thumb_max = p.element_rect("hdr-output-dimmer-thumb");
+    assert!(
+        track[0] >= row[0] - 0.5 && track[0] + track[2] <= row[0] + row[2] + 0.5,
+        "track {track:?} must fit inside row {row:?}"
+    );
+    assert!(
+        thumb_max[0] >= track[0] - 0.5 && thumb_max[0] + thumb_max[2] <= track[0] + track[2] + 0.5,
+        "max thumb {thumb_max:?} must fit inside track {track:?}"
+    );
+    assert!(
+        thumb_max[0] + thumb_max[2] <= card[0] + card[2] + 0.5
+            && thumb_max[0] + thumb_max[2] <= 360.0,
+        "max thumb {thumb_max:?} must stay visible inside card {card:?} and 360px viewport"
+    );
+
+    // Drag to left endpoint (min) and verify value + thumb visibility.
+    p.drag_slider_endpoint("hdr-output-dimmer-track", false);
+    assert!(
+        (p.state().snapshot.output_config.global_hdr_luminance_scale - MIN_GLOBAL_HDR_SCALE).abs()
+            < 0.02
+    );
+    let thumb_min = p.element_rect("hdr-output-dimmer-thumb");
+    assert!(
+        thumb_min[0] >= track[0] - 0.5 && thumb_min[0] >= card[0] - 0.5,
+        "min thumb {thumb_min:?} must stay visible inside track {track:?} and card {card:?}"
+    );
+
+    // Drag back to right endpoint (max) and verify value.
+    p.drag_slider_endpoint("hdr-output-dimmer-track", true);
+    assert!(
+        (p.state().snapshot.output_config.global_hdr_luminance_scale - MAX_GLOBAL_HDR_SCALE).abs()
+            < 0.02
+    );
+}
+
+#[test]
+fn reopening_hdr_popover_on_another_monitor_snaps_card_on_first_frame() {
+    let mut p = TestPopover::new();
+    let snap = sdr_snapshot(true);
+    let disp = p.surface.dispatcher.clone();
+    p.surface.set_visible(false);
+
+    for (out_name, size, scale) in [
+        ("DP-1", (1920.0, 1080.0), 1.0),
+        ("DP-2", (2560.0, 1440.0), 1.0),
+        ("eDP-1", (1280.0, 720.0), 1.5),
+    ] {
+        p.surface.set_viewport(size, scale);
+        p.surface
+            .on_command("open", &["0".to_owned(), out_name.to_owned()], &disp)
+            .expect("open hdr popover");
+        p.surface.set_visible(true);
+        p.send_snapshot(&snap);
+
+        let expected = p.state().card_rect();
+        for key in ["hdr-popover-card-slot", "hdr-popover-card"] {
+            let actual = p.element_rect(key);
+            assert!(
+                (actual[0] - expected.x).abs() <= 1.0
+                    && (actual[1] - super::state::HDR_POPOVER_TOP_OFFSET_PX).abs() <= 1.0,
+                "viewport {out_name} {size:?}@{scale}: {key} {actual:?} must open at ({}, {}) on frame 0",
+                expected.x,
+                super::state::HDR_POPOVER_TOP_OFFSET_PX
+            );
+        }
+
+        p.surface.set_visible(false);
+    }
 }

@@ -13,7 +13,7 @@ use kylver_services::launcher::actions::{detect_terminal_command, parse_exec_arg
 use kylver_services::launcher::{LauncherActionKind, MenuKind};
 
 use super::transport::HostTransport;
-use super::{Displays, HostRuntime};
+use super::{DesktopAppLaunchResult, Displays, HostRuntime, LaunchOutcome};
 
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn displays(&self) -> Displays {
@@ -27,32 +27,15 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
-    pub(super) fn handle_launch_desktop_app(&mut self, desktop_id: &str, target_workspace: u32) {
-        let Some((resolved_id, program, args, terminal)) =
-            resolve_desktop_app_launch(&self.latest_snapshot, desktop_id)
-        else {
-            tracing::warn!(
-                target: super::LOG_TARGET,
-                %desktop_id,
-                target_workspace,
-                "cannot launch desktop app requested by compositor: no matching entry in launcher catalog"
-            );
-            return;
-        };
-
-        #[cfg(test)]
-        if let Some(ref recorder) = self.launched_desktop_apps {
-            recorder.lock().expect("launched_desktop_apps lock").push((
-                resolved_id,
-                target_workspace,
-                program,
-                args,
-                terminal,
-            ));
-            return;
-        }
-
+    fn spawn_desktop_app_async(
+        &self,
+        request_id: Option<u64>,
+        target_workspace: u32,
+        resolved: (String, String, Vec<String>, bool),
+    ) {
+        let (resolved_id, program, args, terminal) = resolved;
         let displays = self.displays();
+        let reply_tx = self.launch_reply_tx.clone();
         tracing::info!(
             target: super::LOG_TARGET,
             desktop_id = %resolved_id,
@@ -67,16 +50,68 @@ impl<T: HostTransport> HostRuntime<T> {
                 args: &args,
                 terminal,
             };
-            if let Err(err) = spawn_desktop_app_scoped(&resolved_id, app, &displays) {
-                tracing::warn!(
-                    target: super::LOG_TARGET,
-                    desktop_id = %resolved_id,
-                    program = %program,
-                    error = %err,
-                    "failed to launch desktop app from overview ghost card"
-                );
+            let error = match spawn_desktop_app_scoped(&resolved_id, app, &displays) {
+                Ok(()) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        target: super::LOG_TARGET,
+                        desktop_id = %resolved_id,
+                        program = %program,
+                        error = %err,
+                        "failed to launch desktop app from overview ghost card"
+                    );
+                    Some(err)
+                }
+            };
+            if let (Some(req_id), Some(tx)) = (request_id, reply_tx) {
+                let _ = tx.send(LaunchOutcome::DesktopApp(DesktopAppLaunchResult {
+                    request_id: req_id,
+                    error,
+                }));
             }
         });
+    }
+
+    pub(super) fn handle_launch_desktop_app(
+        &mut self,
+        request_id: Option<u64>,
+        desktop_id: &str,
+        target_workspace: u32,
+    ) {
+        let Some(resolved) = resolve_desktop_app_launch(&self.latest_snapshot, desktop_id) else {
+            tracing::warn!(
+                target: super::LOG_TARGET,
+                %desktop_id,
+                target_workspace,
+                "cannot launch desktop app requested by compositor: no matching entry in launcher catalog"
+            );
+            if let Some(req_id) = request_id {
+                let _ = self.wayland.launch_desktop_app_result(
+                    req_id,
+                    false,
+                    &format!("No matching launcher entry for `{desktop_id}`"),
+                );
+            }
+            return;
+        };
+
+        #[cfg(test)]
+        if let Some(ref recorder) = self.launched_desktop_apps {
+            let (resolved_id, program, args, terminal) = resolved;
+            recorder.lock().expect("launched_desktop_apps lock").push((
+                resolved_id,
+                target_workspace,
+                program,
+                args,
+                terminal,
+            ));
+            if let Some(req_id) = request_id {
+                let _ = self.wayland.launch_desktop_app_result(req_id, true, "");
+            }
+            return;
+        }
+
+        self.spawn_desktop_app_async(request_id, target_workspace, resolved);
     }
 }
 
@@ -285,7 +320,7 @@ pub(super) fn build_scoped_desktop_app_command(
     Ok(configure_command(cmd, displays))
 }
 
-fn spawn_desktop_app_scoped(
+pub(super) fn spawn_desktop_app_scoped(
     desktop_id: &str,
     app: AppCommand<'_>,
     displays: &Displays,
@@ -295,6 +330,8 @@ fn spawn_desktop_app_scoped(
         args,
         terminal,
     } = app;
+    // Validate before invoking systemd-run so missing targets report failure instead of succeeding via the wrapper.
+    kylver_protocol::exec::validate_executable(program)?;
     if is_systemd_user_active()
         && let Ok(mut scoped_cmd) =
             build_scoped_desktop_app_command(desktop_id, app, displays, true)

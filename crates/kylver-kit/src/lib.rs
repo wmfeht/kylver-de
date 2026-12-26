@@ -24,8 +24,8 @@ pub use fonts::{
     rank_nerd_font_candidates, register_shell_fonts_on_runtime, select_best_nerd_font, shell_fonts,
 };
 pub use icons::{
-    AppIconSpec, IconName, IconStrokeContext, icon, icon_el, lucide, render_icon, resolve_app_icon,
-    resolve_layout_icon, stroke_scale,
+    AppIconSpec, IconName, IconStrokeContext, icon, icon_el, lucide, readable_app_name,
+    render_icon, resolve_app_icon, resolve_layout_icon, stroke_scale,
 };
 pub use look::{
     BASE_RADIUS, Families, Fills, KylverLook, Ramp, ShellBorderDash, ShellBorderPaint,

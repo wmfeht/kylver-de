@@ -8,8 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use kylver_core::{
-    DEFAULT_WORKSPACE_COUNT, LidCloseAction, MAX_WORKSPACE_COUNT, MIN_WORKSPACE_COUNT,
-    PowerButtonAction, WorkspaceSwitchingMode, clamp_workspace_count,
+    DEFAULT_WORKSPACE_COUNT, LidCloseAction, LidCloseOutcome, MAX_WORKSPACE_COUNT,
+    MIN_WORKSPACE_COUNT, PowerButtonAction, WorkspaceSwitchingMode, clamp_workspace_count,
+    evaluate_lid_close_policy,
 };
 use kylver_tokens::{ThemeSnapshot, ThemeTone, XdgEnv, kylver_data_file_candidates};
 use serde::{Deserialize, Serialize};
@@ -184,33 +185,7 @@ impl ScrollbarsConfig {
     }
 }
 
-/// Feedback mode for terminal/system bell alerts (`audio.system_bell_mode`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SystemBellMode {
-    /// Play an audible system bell sound.
-    #[default]
-    Sound,
-    /// Flash a visual bell indicator without audio.
-    Visual,
-    /// Trigger both audible and visual bell feedback.
-    Both,
-    /// Disable system bell feedback completely.
-    Off,
-}
-
-impl SystemBellMode {
-    /// Returns the canonical kebab-case config/wire representation.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Sound => "sound",
-            Self::Visual => "visual",
-            Self::Both => "both",
-            Self::Off => "off",
-        }
-    }
-}
+pub use kylver_tokens::SystemBellMode;
 
 /// `[audio]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

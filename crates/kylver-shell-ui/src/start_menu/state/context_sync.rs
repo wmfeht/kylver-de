@@ -170,6 +170,13 @@ impl StartMenuState {
         let next = launcher_from_snapshot(snap);
         if self.launcher != next {
             changes.dismiss_menu |= self.context_target_shifted(&next);
+            if self
+                .last_removed_pin
+                .as_ref()
+                .is_some_and(|undo| next.pins.is_pinned(&undo.removed.id))
+            {
+                self.clear_status_hint();
+            }
             self.launcher = next;
             changes.redraw = true;
         }
@@ -186,7 +193,7 @@ impl StartMenuState {
             self.scroll_active_selection(tx);
         }
         if prev_search_rows.is_some_and(|prev| prev != self.search_rows) {
-            self.context_menu = None;
+            self.clear_context_menu_raw();
         }
     }
 
@@ -194,7 +201,8 @@ impl StartMenuState {
         if self.menu_folder != "root" && self.launcher.menu_tree.get(&self.menu_folder).is_none() {
             self.menu_folder = "root".to_owned();
             self.menu_stack.clear();
-            self.context_menu = None;
+            self.menu_scroll_stack.clear();
+            self.clear_context_menu_raw();
         }
     }
 
