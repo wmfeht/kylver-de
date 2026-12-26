@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use super::{ServiceHub, ServiceHubInner, ServiceSlice};
 use crate::launcher::{LoadFromParams, remove_recent_file};
@@ -39,8 +40,9 @@ impl ServiceHubInner {
             .map(CommandHistoryStore::load_from_path);
         let path_executables = scan_path_executables_from(&self.paths.path_dirs);
         let mut errors = self.collect_app_dir_errors();
+        let pins_rev_before = self.pins_write_rev.load(Ordering::Acquire);
         let loaded_pins = self.load_pins_checked(&mut errors);
-        let pins_failed = loaded_pins.is_none();
+        let pins_rev = loaded_pins.is_some().then_some(pins_rev_before);
         let mut next = LauncherSnapshot::load_from_with_loaded_pins(LoadFromParams {
             app_dirs: &self.paths.app_dirs,
             pins: loaded_pins,
@@ -59,6 +61,23 @@ impl ServiceHubInner {
         if next.recent_files_status == RecentFilesStatus::Unavailable {
             errors.push("could not read recently-used.xbel".to_owned());
         }
+        self.apply_launcher_refresh(&mut next, disk_command_history.is_none(), pins_rev);
+        LauncherRefreshReport {
+            completed: true,
+            apps: next.apps.len(),
+            windows: next.open_windows.len(),
+            recent: next.recent_files.len(),
+            recent_status: next.recent_files_status,
+            errors,
+        }
+    }
+
+    pub(super) fn apply_launcher_refresh(
+        &self,
+        next: &mut LauncherSnapshot,
+        keep_command_history: bool,
+        pins_rev: Option<u64>,
+    ) {
         self.mutate_slice(ServiceSlice::Launcher, |snap| {
             // Sync open_windows from the live compositor snapshot under the write lock so
             // concurrent compositor updates during disk scanning are never clobbered.
@@ -68,27 +87,19 @@ impl ServiceHubInner {
                 .into_iter()
                 .map(OpenWindowEntry::from)
                 .collect();
-            if disk_command_history.is_none() {
+            if keep_command_history {
                 next.command_history = snap.launcher.command_history.clone();
             }
-            if pins_failed {
+            if pins_rev != Some(self.pins_write_rev.load(Ordering::Acquire)) {
                 next.pins = snap.launcher.pins.clone();
             }
-            if *snap.launcher == next {
+            if *snap.launcher == *next {
                 false
             } else {
                 snap.launcher = Arc::new(next.clone());
                 true
             }
         });
-        LauncherRefreshReport {
-            completed: true,
-            apps: next.apps.len(),
-            windows: next.open_windows.len(),
-            recent: next.recent_files.len(),
-            recent_status: next.recent_files_status,
-            errors,
-        }
     }
 
     fn collect_app_dir_errors(&self) -> Vec<String> {
@@ -260,6 +271,7 @@ impl ServiceHub {
             }
             let committed = std::mem::take(&mut next_pins);
             self.inner.apply_slice_update(|snap| {
+                self.inner.pins_write_rev.fetch_add(1, Ordering::Release);
                 if snap.launcher.pins == committed {
                     Vec::new()
                 } else {
@@ -274,11 +286,6 @@ impl ServiceHub {
         Ok(true)
     }
 
-    /// Toggles pin state for `item_id`, persists `pins.toml` when configured, and returns whether
-    /// `item_id` is now pinned. Invalid IDs (empty or `"root"`) are ignored as no-ops.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if saving `pins.toml` fails.
     fn update_pin_respecting_shelf(
         &self,
         trimmed_id: &str,
@@ -303,6 +310,11 @@ impl ServiceHub {
         Ok(changed)
     }
 
+    /// Toggles pin state for `item_id`, persists `pins.toml` when configured, and returns whether
+    /// `item_id` is now pinned. Invalid IDs (empty or `"root"`) are ignored as no-ops.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if saving `pins.toml` fails.
     pub fn toggle_pin(&self, item_id: &str) -> Result<bool, ServiceError> {
         let trimmed = item_id.trim();
         if trimmed.is_empty() || trimmed == "root" {

@@ -478,7 +478,7 @@ fn whitespace_padded_pin_and_restore_respect_shelf_cap_and_trim_id() {
     menu.frame(FRAME);
     let mut actions = Vec::new();
     menu.update(|state| {
-        assert!(state.pin_item(" apps.tool-11 "));
+        assert!(state.pin_item_with_feedback(" apps.tool-11 ", "Tool 11"));
         actions = state.take_actions();
     });
     assert_eq!(
@@ -486,6 +486,10 @@ fn whitespace_padded_pin_and_restore_respect_shelf_cap_and_trim_id() {
         vec![kylver_shell_core::ShellAction::PinItem(
             "apps.tool-11".to_owned()
         )]
+    );
+    assert_eq!(
+        menu.state().status_hint.as_deref(),
+        Some("Pinned Tool 11 to slot 10 (Ctrl+0)")
     );
     menu.press(Key::Escape);
     menu.frame(FRAME);

@@ -210,3 +210,55 @@ fn pin_and_restore_reject_whitespace_padded_and_empty_ids_when_shelf_full() {
     assert!(!persisted.is_pinned("apps.app-11"));
     assert_eq!(persisted.entries().len(), 10);
 }
+
+#[test]
+fn refresh_preserves_pins_when_write_commits_after_disk_read() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let paths = ServicePaths::in_dir(tmp.path());
+    let app_dir = paths.app_dirs[0].clone();
+    let pins_path = paths.pins.clone().expect("pins path");
+    fs::create_dir_all(&app_dir).expect("mkdir apps");
+    fs::create_dir_all(pins_path.parent().expect("pins parent")).expect("mkdir pins parent");
+    fs::write(&pins_path, "version = 2\nentries = []\n").expect("write empty pins");
+    for n in 1..=2 {
+        fs::write(
+            app_dir.join(format!("app-{n}.desktop")),
+            format!("[Desktop Entry]\nType=Application\nName=App {n}\nExec=app-{n}\n"),
+        )
+        .expect("write desktop entry");
+    }
+
+    let hub = ServiceHub::with_paths(paths);
+    let initial = hub.refresh_launcher_with_report();
+    assert!(initial.errors.is_empty(), "errors: {:?}", initial.errors);
+    assert!(hub.pin_item("apps.app-1").expect("pin app-1"));
+
+    let rev_before = hub
+        .inner
+        .pins_write_rev
+        .load(std::sync::atomic::Ordering::Acquire);
+    let mut stale_snapshot = (*hub.snapshot().launcher).clone();
+    assert!(stale_snapshot.pins.is_pinned("apps.app-1"));
+    assert!(!stale_snapshot.pins.is_pinned("apps.app-2"));
+
+    assert!(hub.pin_item("apps.app-2").expect("pin app-2"));
+    let rev_after = hub
+        .inner
+        .pins_write_rev
+        .load(std::sync::atomic::Ordering::Acquire);
+    assert!(rev_after > rev_before);
+
+    hub.inner
+        .apply_launcher_refresh(&mut stale_snapshot, true, Some(rev_before));
+    let current = hub.snapshot().launcher.pins.clone();
+    assert!(current.is_pinned("apps.app-1"));
+    assert!(current.is_pinned("apps.app-2"));
+
+    let mut fresh_snapshot = (*hub.snapshot().launcher).clone();
+    assert!(fresh_snapshot.pins.unpin("apps.app-1"));
+    hub.inner
+        .apply_launcher_refresh(&mut fresh_snapshot, true, Some(rev_after));
+    let after_fresh = hub.snapshot().launcher.pins.clone();
+    assert!(!after_fresh.is_pinned("apps.app-1"));
+    assert!(after_fresh.is_pinned("apps.app-2"));
+}

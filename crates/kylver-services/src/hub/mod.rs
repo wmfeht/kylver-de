@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
@@ -138,6 +138,7 @@ struct ServiceHubInner {
     sync_trigger_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
     launcher_history: crate::LauncherHistoryStore,
     pins_write_lock: Mutex<()>,
+    pins_write_rev: AtomicU64,
     paths: ServicePaths,
     running: Arc<AtomicBool>,
     session_running: Arc<AtomicBool>,

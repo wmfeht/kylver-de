@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::{
@@ -95,6 +95,7 @@ impl ServiceHub {
             sync_trigger_tx: Mutex::new(None),
             launcher_history,
             pins_write_lock: Mutex::new(()),
+            pins_write_rev: AtomicU64::new(0),
             paths,
             running: Arc::new(AtomicBool::new(false)),
             session_running: Arc::new(AtomicBool::new(false)),

@@ -173,9 +173,10 @@ impl StartMenuState {
     }
 
     pub fn pin_item_with_feedback(&mut self, item_id: &str, label: &str) -> bool {
-        let changed = self.pin_item(item_id);
+        let trimmed = item_id.trim();
+        let changed = self.pin_item(trimmed);
         if changed {
-            self.set_status_hint(self.slot_feedback("Pinned", item_id, label));
+            self.set_status_hint(self.slot_feedback("Pinned", trimmed, label));
         }
         changed
     }
