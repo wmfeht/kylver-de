@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-#[cfg(debug_assertions)]
-#[path = "socket/panel.rs"]
-mod panel;
-#[cfg(debug_assertions)]
-#[path = "socket/scene.rs"]
-mod scene;
-#[cfg(debug_assertions)]
-#[path = "socket/window.rs"]
-mod window;
-
 use std::fs::{self, Permissions};
 use std::io::{BufReader, Write};
 use std::net::Shutdown;

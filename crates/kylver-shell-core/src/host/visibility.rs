@@ -94,10 +94,6 @@ impl<T: HostTransport> HostRuntime<T> {
 
     fn reset_panel_transition(&mut self, panel: &mut MountedPanel) {
         self.revoke_observation_if_targeting(panel);
-        let key = panel.wayland.surface_key();
-        if self.panel_consent.as_ref().is_some_and(|r| r.targets(&key)) {
-            self.cancel_panel_consent();
-        }
         // Clear any in-flight frame wait across visibility transitions so hiding while a frame
         // is pending cannot deadlock subsequent commits when re-shown.
         panel.in_flight_seq = None;

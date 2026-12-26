@@ -9,15 +9,11 @@ use kylver_protocol::{
     wayland::{
         command::seal_args,
         server::kylver_shell_manager_v1::{
-            EVT_OBSERVE_PANEL_SINCE, EVT_REQUEST_PANEL_UPDATES_CONSENT_SINCE,
-            EVT_SHELL_COMMAND_FD_SINCE, Event, KylverShellManagerV1, PanelRole,
+            EVT_OBSERVE_PANEL_SINCE, EVT_SHELL_COMMAND_FD_SINCE, Event, KylverShellManagerV1,
         },
     },
 };
 use smithay::reexports::wayland_server::Resource;
-
-#[cfg(debug_assertions)]
-use crate::state::window_scene::WindowKind;
 
 use super::{
     LaunchDesktopAppDispatch, ShellPanelRecord, ShellProtocolState,
@@ -66,132 +62,6 @@ impl ShellProtocolState {
             return None;
         }
         Some(manager)
-    }
-
-    pub(crate) fn panel_consent_manager(
-        &self,
-        panel: &ShellPanelRecord,
-    ) -> Option<&KylverShellManagerV1> {
-        self.panel_manager(panel, EVT_REQUEST_PANEL_UPDATES_CONSENT_SINCE)
-            .filter(|_| panel.role == PanelRole::Bar)
-    }
-
-    pub fn request_panel_consent(
-        &self,
-        panel: &ShellPanelRecord,
-        client: BorrowedFd<'_>,
-        decision: BorrowedFd<'_>,
-    ) -> bool {
-        let Some(manager) = self.panel_consent_manager(panel) else {
-            return false;
-        };
-        manager
-            .send_event(Event::RequestPanelUpdatesConsent {
-                wl_surface_id: panel.surface.id().protocol_id(),
-                client,
-                decision,
-            })
-            .is_ok()
-    }
-
-    #[cfg(debug_assertions)]
-    pub(crate) fn window_consent_manager(
-        &self,
-        panel: &ShellPanelRecord,
-        kind: WindowKind,
-    ) -> Option<&KylverShellManagerV1> {
-        use kylver_protocol::wayland::server::kylver_shell_manager_v1::{
-            EVT_REQUEST_WINDOW_CONSENT_SINCE, EVT_REQUEST_XWAYLAND_WINDOW_CONSENT_SINCE,
-        };
-
-        let since = match kind {
-            WindowKind::Native => EVT_REQUEST_WINDOW_CONSENT_SINCE,
-            WindowKind::Xwayland => EVT_REQUEST_XWAYLAND_WINDOW_CONSENT_SINCE,
-        };
-        self.panel_manager(panel, since)
-            .filter(|_| panel.role == PanelRole::Bar)
-    }
-
-    #[cfg(debug_assertions)]
-    pub(crate) fn request_window_consent(
-        &self,
-        panel: &ShellPanelRecord,
-        client: BorrowedFd<'_>,
-        decision: BorrowedFd<'_>,
-        kind: WindowKind,
-        updates: bool,
-    ) -> bool {
-        use kylver_protocol::wayland::server::kylver_shell_manager_v1::{
-            EVT_REQUEST_WINDOW_UPDATES_CONSENT_SINCE,
-            EVT_REQUEST_XWAYLAND_WINDOW_UPDATES_CONSENT_SINCE,
-        };
-
-        let Some(manager) = self.window_consent_manager(panel, kind) else {
-            return false;
-        };
-        let wl_surface_id = panel.surface.id().protocol_id();
-        let event = match (kind, updates) {
-            (WindowKind::Native, false) => Event::RequestWindowConsent {
-                wl_surface_id,
-                client,
-                decision,
-            },
-            (WindowKind::Native, true)
-                if manager.version() >= EVT_REQUEST_WINDOW_UPDATES_CONSENT_SINCE =>
-            {
-                Event::RequestWindowUpdatesConsent {
-                    wl_surface_id,
-                    client,
-                    decision,
-                }
-            }
-            (WindowKind::Xwayland, false) => Event::RequestXwaylandWindowConsent {
-                wl_surface_id,
-                client,
-                decision,
-            },
-            (WindowKind::Xwayland, true)
-                if manager.version() >= EVT_REQUEST_XWAYLAND_WINDOW_UPDATES_CONSENT_SINCE =>
-            {
-                Event::RequestXwaylandWindowUpdatesConsent {
-                    wl_surface_id,
-                    client,
-                    decision,
-                }
-            }
-            _ => return false,
-        };
-        manager.send_event(event).is_ok()
-    }
-
-    #[cfg(debug_assertions)]
-    pub(crate) fn launcher_consent_manager(
-        &self,
-        bar: &ShellPanelRecord,
-    ) -> Option<&KylverShellManagerV1> {
-        use kylver_protocol::wayland::server::kylver_shell_manager_v1::EVT_REQUEST_LAUNCHER_CONSENT_SINCE;
-
-        self.panel_manager(bar, EVT_REQUEST_LAUNCHER_CONSENT_SINCE)
-            .filter(|_| bar.role == PanelRole::Bar)
-    }
-
-    #[cfg(debug_assertions)]
-    pub(crate) fn request_launcher_consent(
-        &self,
-        bar: &ShellPanelRecord,
-        client: BorrowedFd<'_>,
-        decision: BorrowedFd<'_>,
-    ) -> bool {
-        let Some(manager) = self.launcher_consent_manager(bar) else {
-            return false;
-        };
-        manager
-            .send_event(Event::RequestLauncherConsent {
-                wl_surface_id: bar.surface.id().protocol_id(),
-                client,
-                decision,
-            })
-            .is_ok()
     }
 
     pub fn request_panel_observation(

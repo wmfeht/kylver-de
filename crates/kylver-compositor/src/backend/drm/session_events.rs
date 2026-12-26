@@ -207,7 +207,6 @@ fn pause_output_slot(
 }
 
 fn handle_session_pause(rt: &mut DrmRuntime) {
-    rt.state.invalidate_broker_badge();
     info!(
         outputs = rt.outputs.len(),
         "libseat session paused; releasing cursors, resetting input/CTM/gamma, and suspending libinput + DRM"
@@ -695,6 +694,29 @@ pub(super) fn sync_locked_frame_and_notify_logind(rt: &mut DrmRuntime) {
     }
 }
 
+fn record_vblank_contents(rt: &mut DrmRuntime, result: &mut VBlankPromotionResult) {
+    let Some(contents) = result.contents.take() else {
+        return;
+    };
+    rt.state.record_presented_frame();
+    if result
+        .evidence
+        .take()
+        .is_some_and(|ev| rt.state.record_presentation_evidence(ev))
+    {
+        let sample = LastVBlankSample {
+            timestamp: result.vblank_ts,
+            sequence: result.vblank_seq,
+        };
+        let previous = rt
+            .state
+            .record_output_frame(result.output_id, sample, contents);
+        if let Some(slot) = rt.outputs.get_mut(&result.output_id) {
+            slot.rendered = previous;
+        }
+    }
+}
+
 fn handle_drm_vblank(rt: &mut DrmRuntime, crtc: crtc::Handle, meta: Option<DrmEventMetadata>) {
     let mut session_lock_presented_output: Option<OutputId> = None;
     let clk_id = rt.state.presentation_clock_id();
@@ -712,31 +734,7 @@ fn handle_drm_vblank(rt: &mut DrmRuntime, crtc: crtc::Handle, meta: Option<DrmEv
         if result.session_lock_presented {
             session_lock_presented_output = Some(output_id);
         }
-        if let Some(contents) = result.contents.take() {
-            #[cfg(debug_assertions)]
-            rt.state.record_drm_badge_clear(|id| {
-                rt.outputs
-                    .get(&id)?
-                    .active_frame(rt.session_active)?
-                    .receipts
-                    .cleared_badge
-            });
-            rt.state.record_presented_frame();
-            if result
-                .evidence
-                .take()
-                .is_some_and(|ev| rt.state.record_presentation_evidence(ev))
-            {
-                let sample = LastVBlankSample {
-                    timestamp: result.vblank_ts,
-                    sequence: result.vblank_seq,
-                };
-                let previous = rt.state.record_output_frame(output_id, sample, contents);
-                if let Some(slot) = rt.outputs.get_mut(&output_id) {
-                    slot.rendered = previous;
-                }
-            }
-        }
+        record_vblank_contents(rt, &mut result);
         let overlay_dones = result.overlay_dones;
         deliver_vblank_presentation_feedback(
             &rt.state,

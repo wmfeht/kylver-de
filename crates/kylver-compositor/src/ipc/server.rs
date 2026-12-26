@@ -16,8 +16,7 @@ use anyhow::Context;
 
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, bind_listener};
 use smithay::backend::input::{
-    ButtonState, Device, DeviceCapability, Event, InputBackend, InputEvent, KeyState,
-    KeyboardKeyEvent, Keycode, PointerButtonEvent,
+    Device, DeviceCapability, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, Keycode,
 };
 use tracing::{debug, info, warn};
 
@@ -130,27 +129,16 @@ impl IpcServer {
         })
     }
 
-    #[cfg(debug_assertions)]
-    pub(crate) fn enable_nested_stop_escape(&mut self) {
-        if let Some(broker) = &mut self.broker {
-            broker.nested_stop_escape = true;
-        }
-    }
-
     pub(crate) fn intercept_broker_stop<B: InputBackend>(
         &mut self,
         state: &KylverState,
         input: &InputEvent<B>,
     ) -> bool {
-        const BTN_LEFT: u32 = 0x110;
         match input {
             InputEvent::Keyboard { event } => {
                 self.intercept_broker_key(state, event.key_code(), event.state(), || {
                     event.device().id()
                 })
-            }
-            InputEvent::PointerButton { event } if event.button_code() == BTN_LEFT => {
-                self.intercept_broker_primary(state, event.state(), || event.device().id())
             }
             InputEvent::DeviceRemoved { device }
                 if device.has_capability(DeviceCapability::Keyboard)
@@ -163,17 +151,6 @@ impl IpcServer {
             }
             _ => false,
         }
-    }
-
-    pub(crate) fn intercept_broker_primary(
-        &mut self,
-        state: &KylverState,
-        transition: ButtonState,
-        device: impl FnOnce() -> String,
-    ) -> bool {
-        self.broker
-            .as_mut()
-            .is_some_and(|broker| broker.primary_button(state, transition, device))
     }
 
     pub(crate) fn intercept_broker_key(
@@ -198,40 +175,6 @@ impl IpcServer {
         if let Some(broker) = &mut self.broker {
             broker.flush_pending_release(state);
         }
-    }
-
-    #[cfg(all(test, debug_assertions))]
-    pub(crate) fn enable_audio_demo_for_test(&mut self) {
-        self.broker.as_mut().expect("broker").enable_audio_demo();
-    }
-
-    #[cfg(all(test, debug_assertions))]
-    pub(crate) fn enable_panel_consent_for_test(&mut self) {
-        self.broker.as_mut().expect("broker").enable_panel_consent();
-    }
-
-    #[cfg(all(test, debug_assertions))]
-    pub(crate) fn enable_window_consent_for_test(&mut self) {
-        self.broker
-            .as_mut()
-            .expect("broker")
-            .enable_window_consent(super::WindowKind::Native);
-    }
-
-    #[cfg(all(test, debug_assertions))]
-    pub(crate) fn enable_xwayland_window_consent_for_test(&mut self) {
-        self.broker
-            .as_mut()
-            .expect("broker")
-            .enable_window_consent(super::WindowKind::Xwayland);
-    }
-
-    #[cfg(all(test, debug_assertions))]
-    pub(crate) fn enable_launcher_consent_for_test(&mut self) {
-        self.broker
-            .as_mut()
-            .expect("broker")
-            .enable_launcher_consent();
     }
 
     #[cfg(test)]
@@ -312,11 +255,8 @@ impl IpcServer {
             || !self.writers.is_empty()
     }
 
-    pub(crate) fn needs_poll(&self, state: &KylverState) -> bool {
-        // Stop can revoke the last watch between polls, leaving only the badge to clear.
-        state.broker_activity
-            || self.has_active_io()
-            || self.broker.as_ref().is_some_and(BrokerProbe::needs_poll)
+    pub(crate) fn needs_poll(&self, _state: &KylverState) -> bool {
+        self.has_active_io() || self.broker.as_ref().is_some_and(BrokerProbe::needs_poll)
     }
 
     fn inflight_count(&self) -> usize {
@@ -339,14 +279,10 @@ impl IpcServer {
     pub(crate) fn poll_with_accept_limit(&mut self, state: &mut KylverState, limit: usize) -> bool {
         let now = Instant::now();
         let _ = state.poll_session_lock();
-        let was_active = state.broker_activity;
-        let mut broker_changed = false;
-        let active = self.broker.as_mut().is_some_and(|broker| {
-            broker_changed = broker.poll(state);
-            broker.shows_badge()
-        });
-        let mut handled_any = broker_changed || active != was_active;
-        state.set_broker_activity(active);
+        let mut handled_any = self
+            .broker
+            .as_mut()
+            .is_some_and(|broker| broker.poll(state));
         handled_any |= self.complete_replies(state, now);
         handled_any |= self.expire_replies(state, now);
         handled_any |= self.complete_restarts_at(state, now);

@@ -105,7 +105,6 @@ mod activation;
 mod animations;
 mod bell;
 use bell::SystemBellPlayer;
-mod broker_badge;
 mod capture_actions;
 mod config_input;
 mod config_reloads;
@@ -432,8 +431,7 @@ pub struct KylverState {
     system_bell_mode: kylver_tokens::SystemBellMode,
     pub last_visual_bell: Option<Instant>,
     last_audible_bell: Option<Instant>,
-    pub(crate) broker_activity: bool,
-    broker_badge: broker_badge::Presentation,
+    focus_epoch: u64,
     system_bell_count: u64,
     system_bell_sound_count: u64,
     pending_bell_event: Option<Option<WindowId>>,

@@ -1332,23 +1332,19 @@ fn cursor_overlay_reuse_checks_texture_binding_for_srgb_and_handles_cropped_hidp
         &rgba8_bg,
         out_w * 4,
     );
-    for active in [false, true, false] {
-        state.broker_activity = active;
-        assert_eq!(
-            can_reuse_rendered_output_with_cursor_overlay(&CaptureReuseQuery {
-                state: &state,
-                rendered_output: Some((
-                    &srgb_with_bind,
-                    wgpu::TextureFormat::Bgra8UnormSrgb,
-                    (out_w, out_h),
-                )),
-                output_size: (out_w, out_h),
-                options: opts,
-                rendered_has_cursor: false,
-            }),
-            !active
-        );
-    }
+    assert!(can_reuse_rendered_output_with_cursor_overlay(
+        &CaptureReuseQuery {
+            state: &state,
+            rendered_output: Some((
+                &srgb_with_bind,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                (out_w, out_h),
+            )),
+            output_size: (out_w, out_h),
+            options: opts,
+            rendered_has_cursor: false,
+        }
+    ));
 
     let hidpi_bg: Vec<u8> = [200_u8, 40, 20, 255].repeat((out_w * out_h) as usize);
     let bgra_tex = create_solid_texture(

@@ -341,7 +341,6 @@ fn open_test_live_session(
     let exe = std::env::current_exe().expect("exe");
     let endpoints = LiveEndpoints {
         dbus_address: harness.session_bus.address.clone(),
-        shell_exe: exe.clone(),
         compositor_socket: comp_path,
         compositor_exe: Some(exe),
     };
@@ -354,6 +353,7 @@ fn open_test_live_session(
             isolation: "local-unconfined",
             capabilities: &caps,
             deadline: Instant::now() + Duration::from_secs(10),
+            audio: None,
         },
     )
     .expect("live session");

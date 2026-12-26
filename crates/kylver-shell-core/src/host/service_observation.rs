@@ -11,7 +11,6 @@ use super::{HostRuntime, HostTransport};
 pub enum ObservationBlocker {
     Locked,
     ProtectedModal,
-    PanelConsent,
     PanelProtected,
     Revoked,
 }
@@ -20,7 +19,6 @@ pub enum ObservationBlocker {
 pub struct ObservationGate {
     pub locked: bool,
     pub protected_modal: bool,
-    pub panel_consent: bool,
     pub panel_protected: bool,
     pub allowed: bool,
 }
@@ -32,8 +30,6 @@ impl ObservationGate {
             Some(ObservationBlocker::Locked)
         } else if self.protected_modal {
             Some(ObservationBlocker::ProtectedModal)
-        } else if self.panel_consent {
-            Some(ObservationBlocker::PanelConsent)
         } else if self.panel_protected {
             Some(ObservationBlocker::PanelProtected)
         } else if !self.allowed {
@@ -134,7 +130,6 @@ impl<T: HostTransport> HostRuntime<T> {
         ObservationGate {
             locked: self.idle_daemon.lock_status().locked,
             protected_modal: self.active_modal.is_protected(),
-            panel_consent: self.panel_consent.is_some(),
             panel_protected,
             allowed,
         }

@@ -7,7 +7,9 @@ use kylver_protocol::automation::{Capability, ErrorCode, Status};
 use kylver_services::{AudioDevice, PipeWireService, PipeWireSnapshot};
 
 use super::*;
-use crate::host::semantic_actions::{ActionAuthority, AudioMuteRequest, map_settings_future_error};
+use crate::host::semantic_actions::{
+    ActionAuthority, AudioMuteRequest, SemanticActionError, map_settings_future_error,
+};
 use crate::host::settings::SettingsFutureError;
 
 mod controls;
@@ -288,4 +290,11 @@ fn block_on_settings_future_typed_maps_panic_to_internal() {
     let mapped = map_settings_future_error(err);
     assert_eq!(mapped.code, ErrorCode::Internal);
     assert!(mapped.message.contains("panic-op"));
+}
+
+#[test]
+fn semantic_action_error_from_blocked_reports_target_is_blocked() {
+    let err = SemanticActionError::from_code(ErrorCode::Blocked);
+    assert_eq!(err.code, ErrorCode::Blocked);
+    assert_eq!(err.message, "target is blocked");
 }

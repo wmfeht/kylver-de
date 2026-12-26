@@ -102,7 +102,6 @@ fn broker_readiness_withholds_signal_during_protection_and_lock() {
     assert!(probe(&mut server, &mut state).is_empty());
 }
 
-mod live_e2e;
 mod process;
 mod scene;
 mod session;

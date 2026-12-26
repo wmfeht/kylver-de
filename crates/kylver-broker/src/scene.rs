@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kylver_protocol::automation::{ErrorCode, Limits, read_frame, write_frame};
@@ -12,7 +10,7 @@ use kylver_protocol::ipc::{
         panel::{OBSERVATION_BYTES, ObservePanel, ObservedPanel, PanelTree},
         scene::{
             Event, FRAME_BYTES, HANDSHAKE, InspectOutput, InspectPanel, InspectWindow, OutputScene,
-            PanelScene, ShowActivity, VERSION, WindowScene, path,
+            PanelScene, VERSION, WindowScene, path,
         },
     },
     default_socket_path,
@@ -27,11 +25,6 @@ use crate::grants::Cancellation;
 
 pub mod output;
 pub use output::OutputWatch;
-
-#[cfg(debug_assertions)]
-mod updates;
-#[cfg(debug_assertions)]
-mod window;
 
 pub async fn readiness(
     socket: &Path,
@@ -118,18 +111,11 @@ impl Channel {
 pub struct SceneWatch {
     scene: PanelScene,
     channel: Channel,
-    #[cfg(debug_assertions)]
-    updates: Option<updates::Updates>,
 }
 
 impl SceneWatch {
     fn fixed(scene: PanelScene, channel: Channel) -> Self {
-        Self {
-            scene,
-            channel,
-            #[cfg(debug_assertions)]
-            updates: None,
-        }
+        Self { scene, channel }
     }
 
     pub async fn inspect(scope: InspectPanel, deadline: Instant) -> Option<Self> {
@@ -170,10 +156,6 @@ impl SceneWatch {
     }
 
     pub fn current(&self) -> Option<&PanelScene> {
-        #[cfg(debug_assertions)]
-        if self.updates.as_ref().is_some_and(updates::Updates::pending) {
-            return None;
-        }
         self.channel.current().then_some(&self.scene)
     }
 
@@ -384,53 +366,6 @@ impl WatchedScene {
     }
 }
 
-pub struct ActivityWatch(Option<Channel>);
-
-impl ActivityWatch {
-    pub async fn start(deadline: Instant) -> Option<Self> {
-        let compositor = TrustedExecutable::sibling("kylver", None)?;
-        Self::open(&path(&default_socket_path()), compositor, deadline).await
-    }
-
-    #[cfg(debug_assertions)]
-    pub(crate) fn compositor_pid(&self) -> Option<rustix::process::Pid> {
-        Some(
-            rustix::net::sockopt::socket_peercred(&self.0.as_ref()?.peer)
-                .ok()?
-                .pid,
-        )
-    }
-
-    pub(crate) async fn open(
-        socket: &Path,
-        compositor: TrustedExecutable,
-        deadline: Instant,
-    ) -> Option<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let request = ShowActivity {
-            version: VERSION,
-            activity: NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed))?,
-        };
-        let (channel, Event::Presented { activity }) =
-            Channel::open(socket, compositor, &request, deadline, FRAME_BYTES).await?
-        else {
-            return None;
-        };
-        (activity == request.activity).then_some(Self(Some(channel)))
-    }
-
-    pub fn current(&self) -> bool {
-        self.0.as_ref().is_some_and(Channel::current)
-    }
-
-    pub async fn revoked(&mut self) {
-        if let Some(channel) = &mut self.0 {
-            channel.revoked().await;
-            self.0 = None;
-        }
-    }
-}
-
 async fn receive<T: DeserializeOwned>(peer: &mut UnixStream, limit: usize) -> Option<T> {
     let mut bytes = vec![0; limit];
     let mut len = 0;
@@ -514,9 +449,6 @@ mod tests {
         assert!(bytes.is_empty());
     }
 }
-
-#[cfg(test)]
-mod activity_tests;
 
 #[cfg(test)]
 mod stability_tests;

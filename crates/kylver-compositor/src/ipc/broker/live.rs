@@ -191,39 +191,18 @@ fn validate_client_fd(client_fd: Option<OwnedFd>) -> Result<OwnedFd, (ErrorCode,
 
 fn validate_session_state(
     state: &KylverState,
-    badge_in_use: bool,
+    session_in_use: bool,
 ) -> Result<(), (ErrorCode, &'static str)> {
     if state.core.is_locked() {
         return Err((ErrorCode::SessionLocked, "session is locked"));
     }
-    if badge_in_use || state.broker_activity {
-        return Err((
-            ErrorCode::Blocked,
-            "a live session or STOP badge is already active",
-        ));
+    if state.capture_blocked() {
+        return Err((ErrorCode::ProtectedSurface, "protected surface is visible"));
+    }
+    if session_in_use {
+        return Err((ErrorCode::Blocked, "a live session is already active"));
     }
     Ok(())
-}
-
-fn begin_badge_wait(
-    state: &mut KylverState,
-    other_badge_active: bool,
-) -> Result<NonZeroU64, (ErrorCode, &'static str)> {
-    if other_badge_active || state.broker_activity {
-        return Err((
-            ErrorCode::Blocked,
-            "a live session or STOP badge is already active",
-        ));
-    }
-    state.set_broker_activity(true);
-    let Some(badge_epoch) = state.broker_badge_epoch() else {
-        state.set_broker_activity(false);
-        return Err((
-            ErrorCode::Blocked,
-            "STOP badge cannot be presented on this backend or output configuration",
-        ));
-    };
-    Ok(badge_epoch)
 }
 
 struct ReadyCapture {
@@ -240,40 +219,11 @@ struct PendingConn {
     deadline: Instant,
 }
 
-enum SessionPhase {
-    AwaitingClear {
-        deadline: Instant,
-    },
-    AwaitingBadge {
-        badge_epoch: NonZeroU64,
-        deadline: Instant,
-    },
-    Active {
-        badge_epoch: NonZeroU64,
-    },
-}
-
-impl SessionPhase {
-    fn shows_badge(&self) -> bool {
-        !matches!(self, Self::AwaitingClear { .. })
-    }
-
-    fn badge_epoch(&self) -> Option<NonZeroU64> {
-        match self {
-            Self::AwaitingClear { .. } => None,
-            Self::AwaitingBadge { badge_epoch, .. } | Self::Active { badge_epoch } => {
-                Some(*badge_epoch)
-            }
-        }
-    }
-}
-
 pub(super) struct LivePollCtx<'a> {
     pub(super) listener: &'a UnixListener,
     pub(super) executable: &'a TrustedExecutable,
     pub(super) actions: &'a mut ActionChannel,
     pub(super) state: &'a mut KylverState,
-    pub(super) other_badge_active: bool,
 }
 
 struct RequestEnv<'a> {
@@ -289,7 +239,6 @@ struct LiveSession {
     grant: NonZeroU64,
     capabilities: Vec<String>,
     deadline: Instant,
-    phase: SessionPhase,
     pending_capture: Option<PendingCapture>,
     pending_wait: Option<PendingWait>,
 }
@@ -302,19 +251,11 @@ impl LiveSession {
         if state.capture_blocked() {
             return Some("protected_surface");
         }
-        let expected = self.phase.badge_epoch()?;
-        if state.broker_badge_epoch() != Some(expected) {
-            return Some("badge_lost");
-        }
         None
     }
 
     fn deadline_revoke_reason(&self) -> Option<&'static str> {
-        let now = Instant::now();
-        if matches!(self.phase, SessionPhase::AwaitingBadge { deadline, .. } if now >= deadline) {
-            return Some("badge_presentation_timeout");
-        }
-        (now >= self.deadline).then_some("duration_expired")
+        (Instant::now() >= self.deadline).then_some("duration_expired")
     }
 
     fn revoke_reason(
@@ -330,31 +271,6 @@ impl LiveSession {
         }
         self.environment_revoke_reason(state)
             .or_else(|| self.deadline_revoke_reason())
-    }
-
-    fn is_presented(&self, state: &KylverState) -> bool {
-        matches!(self.phase, SessionPhase::Active { badge_epoch }
-            if state.broker_badge_epoch() == Some(badge_epoch) && state.broker_badge_presented())
-    }
-
-    fn promote_if_presented(&mut self, state: &KylverState) -> Result<bool, ()> {
-        let SessionPhase::AwaitingBadge { badge_epoch, .. } = self.phase else {
-            return Ok(false);
-        };
-        if !state.broker_badge_presented() || state.broker_badge_epoch() != Some(badge_epoch) {
-            return Ok(false);
-        }
-        let output_count =
-            u32::try_from(enabled_independent_output_ids(state).len()).unwrap_or(u32::MAX);
-        let event = LiveEvent::Presented {
-            activity: self.grant,
-            output_count,
-        };
-        if !send_event(&mut self.peer, &event) {
-            return Err(());
-        }
-        self.phase = SessionPhase::Active { badge_epoch };
-        Ok(true)
     }
 
     fn send_capture_ready(&mut self, capture: ReadyCapture) -> bool {
@@ -393,7 +309,7 @@ impl LiveSession {
                 frame_seq,
                 structural_revision,
             }) => {
-                if state.capture_blocked() || !self.is_presented(state) {
+                if state.capture_blocked() {
                     let msg = "capture blocked before delivery";
                     let _ = send_event(
                         &mut self.peer,
@@ -635,19 +551,6 @@ fn dispatch_session_request(
     if matches!(request, LiveRequest::RevokeSession { .. }) {
         return Some("revoked_by_broker");
     }
-    if matches!(session.phase, SessionPhase::AwaitingClear { .. }) {
-        let err = error_event(
-            ErrorCode::ProtectedSurface,
-            "protected surface is still visible",
-        );
-        let _ = send_event(&mut session.peer, &err);
-        return None;
-    }
-    if !session.is_presented(env.state) {
-        let err = error_event(ErrorCode::Blocked, "STOP badge is not yet presented");
-        let _ = send_event(&mut session.peer, &err);
-        return None;
-    }
     if let Some(event) = dispatch_active_op(session, request, env) {
         let _ = send_event(&mut session.peer, &event);
     }
@@ -661,12 +564,6 @@ pub(super) struct LiveChannel {
 }
 
 impl LiveChannel {
-    pub(super) fn shows_badge(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|session| session.phase.shows_badge())
-    }
-
     pub(super) fn needs_poll(&self) -> bool {
         self.session.is_some()
     }
@@ -694,9 +591,9 @@ impl LiveChannel {
             actions: ctx.actions,
             state: ctx.state,
         };
-        let mut changed = self.poll_active_session(&mut env, ctx.other_badge_active);
+        let mut changed = self.poll_active_session(&mut env);
         self.accept(ctx.listener, env.executable);
-        changed |= self.poll_pending(env.executable, env.state, ctx.other_badge_active);
+        changed |= self.poll_pending(env.executable, env.state);
         changed
     }
 
@@ -718,19 +615,14 @@ impl LiveChannel {
         }
     }
 
-    fn poll_pending(
-        &mut self,
-        executable: &TrustedExecutable,
-        state: &mut KylverState,
-        other_badge_active: bool,
-    ) -> bool {
+    fn poll_pending(&mut self, executable: &TrustedExecutable, state: &mut KylverState) -> bool {
         let mut changed = false;
         for idx in (0..self.pending.len()).rev() {
             if !self.pending_ready_to_read(idx, executable) {
                 continue;
             }
             let conn = self.pending.swap_remove(idx);
-            changed |= self.handle_pending_conn(conn, state, other_badge_active);
+            changed |= self.handle_pending_conn(conn, state);
         }
         changed
     }
@@ -755,12 +647,7 @@ impl LiveChannel {
         }
     }
 
-    fn handle_pending_conn(
-        &mut self,
-        mut conn: PendingConn,
-        state: &mut KylverState,
-        other_badge_active: bool,
-    ) -> bool {
+    fn handle_pending_conn(&mut self, mut conn: PendingConn, state: &mut KylverState) -> bool {
         let (request, client_fd) = match conn.reader.next_request() {
             Ok(Some(pair)) => pair,
             Ok(None) => return false,
@@ -790,21 +677,21 @@ impl LiveChannel {
             capabilities,
             duration_s,
         };
-        self.activate_session(state, conn, (spec, client_fd, other_badge_active))
+        self.activate_session(state, conn, (spec, client_fd))
     }
 
     fn activate_session(
         &mut self,
         state: &mut KylverState,
         mut conn: PendingConn,
-        (spec, client_fd, other_badge_active): (ActivationSpec, Option<OwnedFd>, bool),
+        (spec, client_fd): (ActivationSpec, Option<OwnedFd>),
     ) -> bool {
-        let badge_in_use = self.session.is_some() || other_badge_active;
+        let session_in_use = self.session.is_some();
         let checked = spec
             .validate()
             .and_then(|duration| Ok((duration, validate_client_fd(client_fd)?)))
             .and_then(|pair| {
-                validate_session_state(state, badge_in_use)?;
+                validate_session_state(state, session_in_use)?;
                 Ok(pair)
             });
         let (duration, client_fd) = match checked {
@@ -814,27 +701,16 @@ impl LiveChannel {
                 return false;
             }
         };
-        let now = Instant::now();
-        let deadline = now + duration;
-        // Wait briefly for the consent modal hide over Wayland to follow the D-Bus reply.
-        let phase = if state.capture_blocked() {
-            SessionPhase::AwaitingClear {
-                deadline: (now + HANDSHAKE).min(deadline),
-            }
-        } else {
-            let badge_epoch = match begin_badge_wait(state, other_badge_active) {
-                Ok(epoch) => epoch,
-                Err((code, msg)) => {
-                    let _ = send_event(&mut conn.peer, &error_event(code, msg));
-                    return false;
-                }
-            };
-            state.needs_redraw = true;
-            SessionPhase::AwaitingBadge {
-                badge_epoch,
-                deadline: now + HANDSHAKE,
-            }
+        let output_count =
+            u32::try_from(enabled_independent_output_ids(state).len()).unwrap_or(u32::MAX);
+        let event = LiveEvent::Presented {
+            activity: spec.grant,
+            output_count,
         };
+        if !send_event(&mut conn.peer, &event) {
+            return false;
+        }
+        let deadline = Instant::now() + duration;
         self.session = Some(LiveSession {
             peer: conn.peer,
             reader: conn.reader,
@@ -842,96 +718,13 @@ impl LiveChannel {
             grant: spec.grant,
             capabilities: spec.capabilities,
             deadline,
-            phase,
             pending_capture: None,
             pending_wait: None,
         });
         true
     }
 
-    fn fail_pending_session(&mut self, code: ErrorCode, message: &str) {
-        if let Some(mut session) = self.session.take() {
-            let _ = send_event(&mut session.peer, &error_event(code, message));
-        }
-    }
-
-    fn awaiting_clear_failure(
-        &self,
-        executable: &TrustedExecutable,
-        state: &KylverState,
-        deadline: Instant,
-    ) -> Option<(ErrorCode, &'static str)> {
-        let session = self.session.as_ref()?;
-        if !peer_authenticated(&session.peer, executable) {
-            return Some((ErrorCode::Denied, "broker disconnected"));
-        }
-        if !client_socket_alive(&session.client_fd) {
-            return Some((ErrorCode::Denied, "client socket disconnected"));
-        }
-        if state.core.is_locked() {
-            return Some((ErrorCode::SessionLocked, "session is locked"));
-        }
-        let now = Instant::now();
-        if now >= session.deadline {
-            return Some((ErrorCode::Denied, "session duration expired"));
-        }
-        if now >= deadline && state.capture_blocked() {
-            return Some((ErrorCode::ProtectedSurface, "protected surface is visible"));
-        }
-        None
-    }
-
-    fn promote_awaiting_clear(
-        &mut self,
-        state: &mut KylverState,
-        other_badge_active: bool,
-    ) -> bool {
-        let badge_epoch = match begin_badge_wait(state, other_badge_active) {
-            Ok(epoch) => epoch,
-            Err((code, msg)) => {
-                self.fail_pending_session(code, msg);
-                return true;
-            }
-        };
-        if let Some(session) = self.session.as_mut() {
-            session.phase = SessionPhase::AwaitingBadge {
-                badge_epoch,
-                deadline: Instant::now() + HANDSHAKE,
-            };
-        }
-        state.needs_redraw = true;
-        true
-    }
-
-    fn poll_awaiting_clear(
-        &mut self,
-        env: &mut RequestEnv<'_>,
-        other_badge_active: bool,
-    ) -> Option<bool> {
-        let SessionPhase::AwaitingClear { deadline } = self.session.as_ref()?.phase else {
-            return None;
-        };
-        if let Some((code, msg)) = self.awaiting_clear_failure(env.executable, env.state, deadline)
-        {
-            self.fail_pending_session(code, msg);
-            return Some(true);
-        }
-        let drained = self.session.as_mut()?.drain_requests(env);
-        match drained {
-            Ok(changed) if env.state.capture_blocked() => Some(changed),
-            Ok(_) => Some(self.promote_awaiting_clear(env.state, other_badge_active)),
-            Err(reason) => {
-                env.actions.revoke_and_release(env.state);
-                self.revoke(reason);
-                Some(true)
-            }
-        }
-    }
-
-    fn poll_active_session(&mut self, env: &mut RequestEnv<'_>, other_badge_active: bool) -> bool {
-        if let Some(changed) = self.poll_awaiting_clear(env, other_badge_active) {
-            return changed;
-        }
+    fn poll_active_session(&mut self, env: &mut RequestEnv<'_>) -> bool {
         let reason = self
             .session
             .as_ref()
@@ -939,7 +732,6 @@ impl LiveChannel {
         if let Some(reason) = reason {
             env.actions.revoke_and_release(env.state);
             self.revoke(reason);
-            env.state.needs_redraw = true;
             return true;
         }
         self.advance_active_session(env)
@@ -949,21 +741,12 @@ impl LiveChannel {
         let Some(session) = self.session.as_mut() else {
             return false;
         };
-        let mut changed = match session.promote_if_presented(env.state) {
-            Ok(promoted) => promoted,
-            Err(()) => {
-                env.actions.revoke_and_release(env.state);
-                self.session = None;
-                env.state.needs_redraw = true;
-                return true;
-            }
-        };
+        let mut changed = false;
         match session.poll_capture(env.state) {
             Ok(cap_changed) => changed |= cap_changed,
             Err(reason) => {
                 env.actions.revoke_and_release(env.state);
                 self.revoke(reason);
-                env.state.needs_redraw = true;
                 return true;
             }
         }
@@ -972,7 +755,6 @@ impl LiveChannel {
             Ok(drained) => changed || drained,
             Err(reason) => {
                 env.actions.revoke_and_release(env.state);
-                env.state.needs_redraw = true;
                 self.revoke(reason);
                 true
             }

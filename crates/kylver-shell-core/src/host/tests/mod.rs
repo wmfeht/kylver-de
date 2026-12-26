@@ -534,7 +534,6 @@ fn new_test_host_with_hub(
     let (transport, records) = MockHostTransport::new();
     let runtime = HostRuntime {
         observation: None,
-        panel_consent: None,
         a11y_wake: None,
         hub,
         wayland: transport,
@@ -603,7 +602,6 @@ mod lifecycle;
 mod modals;
 mod monitors;
 mod observation;
-mod panel_consent;
 mod panic;
 mod regions;
 mod semantic_actions;

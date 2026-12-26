@@ -66,7 +66,7 @@ impl SemanticActionError {
             ErrorCode::InvalidArgument => "invalid action argument or value out of range",
             ErrorCode::Denied => "action is not permitted",
             ErrorCode::Revoked => "automation access is revoked",
-            ErrorCode::Blocked => "consent prompt is active",
+            ErrorCode::Blocked => "target is blocked",
             ErrorCode::NotFound => "target panel is not mounted",
             ErrorCode::Unsupported => "target control does not support action",
             ErrorCode::Unavailable => "target service is unavailable",
@@ -219,7 +219,6 @@ pub fn map_observation_blocker(blocker: ObservationBlocker) -> SemanticActionErr
         ObservationBlocker::ProtectedModal => {
             (ErrorCode::ProtectedSurface, "protected modal is visible")
         }
-        ObservationBlocker::PanelConsent => (ErrorCode::Blocked, "consent prompt is active"),
         ObservationBlocker::PanelProtected => {
             (ErrorCode::ProtectedSurface, "protected panel is visible")
         }

@@ -27,7 +27,6 @@ use crate::luau_renderer::{
 pub const LUAU_MODAL_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 
 mod command;
-mod consent;
 mod layout;
 pub use layout::resolve_modal_rect;
 use layout::{dock_bounds, frame_modal, position_modal, resolve_modal_constraints};
@@ -72,8 +71,6 @@ pub struct LuauModalSurface {
     last_context: Mutex<CachedModalContext>,
     has_rendered_modal: AtomicBool,
     rendered_protected: std::cell::Cell<bool>,
-    rendered_consent: std::cell::Cell<Option<u64>>,
-    pressed_consent: Option<(u64, bool)>,
 }
 
 impl std::fmt::Debug for LuauModalSurface {
@@ -103,8 +100,6 @@ impl LuauModalSurface {
             last_context: Mutex::new(CachedModalContext::default()),
             has_rendered_modal: AtomicBool::new(false),
             rendered_protected: std::cell::Cell::new(false),
-            rendered_consent: std::cell::Cell::new(None),
-            pressed_consent: None,
         }
     }
 
@@ -251,34 +246,6 @@ impl LuauModalSurface {
 }
 
 impl ShellComponent for LuauModalSurface {
-    fn protected_primary_button(&mut self, key: Option<&str>, pressed: bool) {
-        let hit = self.rendered_consent.get().and_then(|id| {
-            let key = key?;
-            if key == format!("agent-consent-{id}-true") {
-                return Some((id, true));
-            }
-            (self.audio_rehearsal() && key == format!("agent-consent-{id}-false"))
-                .then_some((id, false))
-        });
-        if pressed {
-            self.pressed_consent = hit;
-        } else if let Some((id, allow)) = self.pressed_consent.take()
-            && hit == Some((id, allow))
-        {
-            let answered = if allow {
-                self.active_modal.answer_agent_consent(id, true)
-            } else {
-                self.active_modal.deny_agent_consent_by_user(id)
-            };
-            if !answered {
-                return;
-            }
-            self.dispatcher
-                .dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
-            self.dispatcher.dispatch(ShellAction::RequestRedraw);
-        }
-    }
-
     fn is_protected(&self) -> bool {
         self.rendered_protected.get() || self.active_modal.is_protected()
     }
@@ -317,10 +284,6 @@ impl ShellComponent for LuauModalSurface {
     }
 
     fn on_hide(&mut self) {
-        if let Some(id) = self.rendered_consent.take() {
-            self.active_modal.answer_agent_consent(id, false);
-        }
-        self.pressed_consent = None;
         self.rendered_protected.set(false);
         self.has_rendered_modal.store(false, Ordering::Release);
         self.sync_image_pool_for_modal(None);
@@ -362,14 +325,6 @@ impl ShellComponent for LuauModalSurface {
         };
         self.sync_image_pool_for_modal(Some(&modal.ext_id));
 
-        if modal.ext_id == "kylver.agent-consent" {
-            if matches!(key.key, Key::Escape | Key::Enter) && self.deny_by_key() {
-                dispatcher.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
-                dispatcher.dispatch(ShellAction::RequestRedraw);
-            }
-            return true;
-        }
-
         let (handled, reveal) =
             crate::luau_renderer::try_extension_handle_for_input(&self.extensions, &modal.ext_id)
                 .ok()
@@ -396,7 +351,6 @@ impl ShellComponent for LuauModalSurface {
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
         self.record_context(ctx);
-        self.rendered_consent.set(None);
         let active = self.active_modal.get();
         // The service may cancel or replace this modal between rendering and commit.
         self.rendered_protected.set(
@@ -443,12 +397,9 @@ impl ShellComponent for LuauModalSurface {
             .with_panel_style(panel_style);
         render_ctx.wheel_state = Some(&self.wheel_state);
 
-        let body = if modal.ext_id == "kylver.agent-consent" {
-            self.consent_body(&look, panel_style)
-        } else {
-            self.modal_node(&modal.ext_id, &modal_ctx)
-                .map(|node| render_view_node(&node, &render_ctx))
-        };
+        let body = self
+            .modal_node(&modal.ext_id, &modal_ctx)
+            .map(|node| render_view_node(&node, &render_ctx));
 
         let Some(body) = body else {
             self.has_rendered_modal.store(false, Ordering::Release);
@@ -513,7 +464,6 @@ impl ShellComponent for LuauModalSurface {
 
 impl Drop for LuauModalSurface {
     fn drop(&mut self) {
-        self.active_modal.deny_agent_consent();
         self.image_pool.clear();
     }
 }

@@ -9,12 +9,9 @@ use std::time::{Duration, Instant};
 use kylver_core::{Action, Size};
 use kylver_protocol::automation::{ErrorCode, write_frame};
 use kylver_protocol::ipc::ControlResponse;
-use kylver_protocol::ipc::broker::{
-    live::{
-        LIVE_FRAME_BYTES, LIVE_PROTOCOL_VERSION, LiveEvent, LiveRequest, path as live_path,
-        send_frame_with_fd, send_live_request_with_fd,
-    },
-    scene::HANDSHAKE,
+use kylver_protocol::ipc::broker::live::{
+    LIVE_FRAME_BYTES, LIVE_PROTOCOL_VERSION, LiveEvent, LiveRequest, path as live_path,
+    send_frame_with_fd, send_live_request_with_fd,
 };
 use smithay::reexports::wayland_server::Display;
 
@@ -51,10 +48,7 @@ fn send_raw_activate(peer: &UnixStream, req: &LiveRequest) -> UnixStream {
     client_keepalive
 }
 
-fn present_and_assert(h: &mut LiveHarness, peer: &UnixStream, grant: u64) {
-    let epoch = h.state.broker_badge_epoch().expect("epoch");
-    h.state.record_broker_badge_frames(|_| Some(epoch));
-    h.server.poll(&mut h.state);
+fn assert_presented(peer: &UnixStream, grant: u64) {
     assert_eq!(
         recv_event(peer),
         LiveEvent::Presented {
@@ -65,7 +59,7 @@ fn present_and_assert(h: &mut LiveHarness, peer: &UnixStream, grant: u64) {
 }
 
 #[test]
-fn activation_waits_for_badge_presentation_and_blocks_concurrent_session() {
+fn activation_blocks_concurrent_session_and_revokes_on_client_disconnect() {
     let mut h = LiveHarness::new("live-activate");
     let peer = h.connect_live();
     let client_a = send_activate(
@@ -78,17 +72,12 @@ fn activation_waits_for_badge_presentation_and_blocks_concurrent_session() {
         },
     );
     h.server.poll(&mut h.state);
-    assert!(h.state.broker_activity && !h.state.broker_badge_presented());
+    assert_presented(&peer, 1);
 
     let snap_req = LiveRequest::DesktopSnapshot {
         version: LIVE_PROTOCOL_VERSION,
         grant: grant_id(1),
     };
-    send_req(&peer, &snap_req);
-    h.server.poll(&mut h.state);
-    assert_error_code(&peer, ErrorCode::Blocked);
-
-    present_and_assert(&mut h, &peer, 1);
 
     let second = h.connect_live();
     let _c2 = send_activate(
@@ -109,7 +98,6 @@ fn activation_waits_for_badge_presentation_and_blocks_concurrent_session() {
     drop(client_a);
     h.server.poll(&mut h.state);
     assert!(matches!(recv_event(&peer), LiveEvent::Revoked { .. }));
-    assert_badge_state(&mut h, false);
 }
 
 fn invalid_activation_cases() -> [(u32, &'static str, &'static [&'static str], u64, ErrorCode); 6] {
@@ -221,7 +209,6 @@ fn live_channel_rejects_unauthenticated_peer() {
         },
     );
     server.poll(&mut state);
-    assert!(!state.broker_activity);
     let res = peer.read(&mut [0]);
     assert!(
         matches!(res, Ok(0))
@@ -234,19 +221,19 @@ fn live_channel_rejects_unauthenticated_peer() {
 fn capture_fails_closed_on_headless_protected_and_lock() {
     let mut h_headless = LiveHarness::new("live-headless");
     h_headless.state.headless_mode = true;
-    let p = h_headless.connect_live();
-    let _keep = send_activate(
+    let h_win = h_headless.map_window("org.kylver.headless-cap", 640, 480);
+    let (p, _keep) = h_headless.activate(20, &["capture"], 30);
+    send_req(
         &p,
-        ActivateMsg {
-            grant: 20,
-            session_id: "headless",
-            caps: &["capture"],
-            duration_s: 30,
+        &LiveRequest::CaptureWindow {
+            version: LIVE_PROTOCOL_VERSION,
+            grant: grant_id(20),
+            window_id: h_win.id.0,
+            region_px: None,
         },
     );
     h_headless.server.poll(&mut h_headless.state);
     assert_error_code(&p, ErrorCode::Blocked);
-    assert_badge_state(&mut h_headless, false);
 
     let mut h = LiveHarness::new("live-capture-prot");
     let win = h.map_window("org.kylver.cap", 640, 480);
@@ -331,7 +318,6 @@ fn wait_settled_returns_settled_or_revoked_on_stop() {
     assert!(h.server.broker_for_test().live.revoke("click"));
     h.server.poll(&mut h.state);
     assert!(matches!(recv_event(&peer), LiveEvent::Revoked { .. }));
-    assert_badge_state(&mut h, false);
 }
 
 #[test]
@@ -351,7 +337,6 @@ fn ordinary_control_socket_rejects_live_broker_requests() {
     BufReader::new(&stream).read_line(&mut line).expect("read");
     let resp: ControlResponse = serde_json::from_str(line.trim()).expect("parse");
     assert!(!resp.is_ok());
-    assert_badge_state(&mut h, false);
 }
 
 fn recv_from(reader: &mut BufReader<&UnixStream>) -> LiveEvent {
@@ -376,7 +361,6 @@ fn malformed_and_oversized_frames_drain_and_revoke_without_looping() {
         }
     ));
     assert!(matches!(recv_from(&mut reader), LiveEvent::Revoked { .. }));
-    assert_badge_state(&mut h, false);
 
     let (peer2, _client2) = h.activate(41, &["inspect"], 60);
     let oversized = format!("{{\"op\":\"{}\"}}\n", "a".repeat(LIVE_FRAME_BYTES + 128));
@@ -384,7 +368,6 @@ fn malformed_and_oversized_frames_drain_and_revoke_without_looping() {
     let _ = writer2.write_all(oversized.as_bytes());
     h.server.poll(&mut h.state);
     assert!(matches!(recv_event(&peer2), LiveEvent::Revoked { .. }));
-    assert_badge_state(&mut h, false);
 }
 
 #[test]
@@ -412,7 +395,7 @@ fn snapshot_and_wait_settled_require_inspect_capability() {
 }
 
 #[test]
-fn revoke_and_reactivate_in_same_poll_rejects_stale_badge_epoch() {
+fn revoke_and_reactivate_in_same_poll_succeeds_cleanly() {
     let mut h = LiveHarness::new("live-same-poll-reactivate");
     let (peer_a, _client_a) = h.activate(43, &["inspect"], 60);
     let peer_b = h.connect_live();
@@ -434,7 +417,7 @@ fn revoke_and_reactivate_in_same_poll_rejects_stale_badge_epoch() {
     );
     h.server.poll(&mut h.state);
     assert!(matches!(recv_event(&peer_a), LiveEvent::Revoked { .. }));
-    assert_error_code(&peer_b, ErrorCode::Blocked);
+    assert_presented(&peer_b, 44);
 }
 
 #[test]
@@ -475,11 +458,6 @@ fn queued_frame_executes_even_if_broker_closes_immediately() {
     assert!(matches!(recv_from(&mut reader), LiveEvent::Revoked { .. }));
 }
 
-fn assert_badge_state(h: &mut LiveHarness, shown: bool) {
-    assert_eq!(h.state.broker_activity, shown);
-    assert_eq!(h.server.broker_for_test().shows_badge_for_test(), shown);
-}
-
 fn assert_error_code(peer: &UnixStream, expected: ErrorCode) {
     assert!(
         matches!(recv_event(peer), LiveEvent::Error { code, .. } if code == expected),
@@ -488,8 +466,8 @@ fn assert_error_code(peer: &UnixStream, expected: ErrorCode) {
 }
 
 #[test]
-fn activation_waits_for_protected_modal_hide_before_showing_badge() {
-    let mut h = LiveHarness::new("live-await-clear");
+fn activation_rejects_when_protected_modal_is_visible() {
+    let mut h = LiveHarness::new("live-protected-reject");
     let panel = h.mount_protected_panel();
     assert!(h.state.capture_blocked());
 
@@ -504,54 +482,14 @@ fn activation_waits_for_protected_modal_hide_before_showing_badge() {
         },
     );
     h.server.poll(&mut h.state);
-    assert_badge_state(&mut h, false);
-    assert!(h.server.needs_poll(&h.state));
-
-    send_req(
-        &peer,
-        &LiveRequest::DesktopSnapshot {
-            version: LIVE_PROTOCOL_VERSION,
-            grant: grant_id(50),
-        },
-    );
-    h.server.poll(&mut h.state);
     assert_error_code(&peer, ErrorCode::ProtectedSurface);
-    assert_badge_state(&mut h, false);
+    assert!(!h.server.has_active_io());
 
     panel.set_visible(0);
     h.pump(4);
     assert!(!h.state.capture_blocked());
-    h.server.poll(&mut h.state);
-    assert_badge_state(&mut h, true);
-    assert!(!h.state.broker_badge_presented());
-
-    present_and_assert(&mut h, &peer, 50);
-}
-
-#[test]
-fn activation_fails_closed_when_protected_modal_exceeds_handshake() {
-    let mut h = LiveHarness::new("live-clear-timeout");
-    let _panel = h.mount_protected_panel();
-    assert!(h.state.capture_blocked());
-
-    let peer = h.connect_live();
-    let _client = send_activate(
-        &peer,
-        ActivateMsg {
-            grant: 51,
-            session_id: "sess-timeout",
-            caps: &["inspect"],
-            duration_s: 30,
-        },
-    );
-    h.server.poll(&mut h.state);
-    assert_badge_state(&mut h, false);
-
-    std::thread::sleep(HANDSHAKE + Duration::from_millis(20));
-    h.server.poll(&mut h.state);
-    assert_error_code(&peer, ErrorCode::ProtectedSurface);
-    assert_badge_state(&mut h, false);
-    assert!(!h.server.has_active_io());
+    let (peer2, _client2) = h.activate(51, &["inspect"], 30);
+    drop(peer2);
 }
 
 #[test]
@@ -573,15 +511,13 @@ fn activation_rejects_locked_session_immediately_even_with_protected_modal() {
     );
     h.server.poll(&mut h.state);
     assert_error_code(&peer, ErrorCode::SessionLocked);
-    assert_badge_state(&mut h, false);
     assert!(!h.server.has_active_io());
 }
 
 #[test]
-fn active_session_revokes_and_clears_badge_on_new_protected_surface() {
+fn active_session_revokes_on_new_protected_surface() {
     let mut h = LiveHarness::new("live-revoke-protected");
     let (peer, _client) = h.activate(53, &["inspect"], 60);
-    assert_badge_state(&mut h, true);
 
     let _panel = h.mount_protected_panel();
     assert!(h.state.capture_blocked());
@@ -592,5 +528,4 @@ fn active_session_revokes_and_clears_badge_on_new_protected_surface() {
             reason: "protected_surface".to_owned(),
         }
     );
-    assert_badge_state(&mut h, false);
 }

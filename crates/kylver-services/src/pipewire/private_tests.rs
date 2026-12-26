@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
-use super::*;
+use super::PipeWireService;
+use crate::hub::ServiceHub;
 
 fn command(dir: &Path, program: &str) -> Command {
     let mut cmd = Command::new(program);
@@ -69,33 +72,25 @@ exec /usr/bin/env -i HOME="$dir" XDG_RUNTIME_DIR="$dir" PIPEWIRE_RUNTIME_DIR="$d
     PipeWireService::offline_with_programs(script.to_string_lossy(), "/nonexistent")
 }
 
-async fn read_once(service: &AgentConsentService, pw: &PipeWireService) -> Option<(bool, u32)> {
-    let (ticket, _peer) = begin(service).await;
-    assert_ne!(ticket, 0);
-    let result = service.read_audio(OWNER, ticket, pw).await;
-    assert!(service.read_audio(OWNER, ticket, pw).await.is_err());
-    result.ok()
-}
-
 #[test]
 #[ignore = "requires pipewire, pw-metadata and pw-dump"]
 fn inspect_private_pipewire_default() {
     let dir = tempfile::tempdir_in("/tmp").expect("private runtime");
     let pw = reader(dir.path());
-    let (hub, service) = fixture(approve);
+    let hub = ServiceHub::new();
     hub.runtime_handle().block_on(async {
         timeout(Duration::from_secs(10), async {
             let mut server = start_server(dir.path()).await;
-            assert_eq!(read_once(&service, &pw).await, None);
+            assert_eq!(pw.inspect_default_output().await, None);
             select_sink(dir.path(), "speaker").await;
-            assert_eq!(read_once(&service, &pw).await, Some((true, 50)));
+            assert_eq!(pw.inspect_default_output().await, Some((true, 50)));
             let cached = pw.refresh_now().await.expect("seed cached default");
             assert_eq!(cached.default_sink().expect("speaker").volume_pct, 50);
             select_sink(dir.path(), "headphones").await;
-            assert_eq!(read_once(&service, &pw).await, Some((false, 80)));
+            assert_eq!(pw.inspect_default_output().await, Some((false, 80)));
             assert_eq!(pw.snapshot(), cached);
             server.kill().await.expect("stop private PipeWire");
-            assert_eq!(read_once(&service, &pw).await, None);
+            assert_eq!(pw.inspect_default_output().await, None);
         })
         .await
         .expect("private PipeWire deadline");

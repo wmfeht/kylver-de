@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use kylver_broker::images;
 use kylver_broker::journal;
-use kylver_broker::live_session::{LiveEndpoints, LiveSession};
+use kylver_broker::live_session::LiveSession;
 use kylver_broker::mutations::{self, Lookup};
 use kylver_protocol::automation::{
     Environment, ErrorCode, Hello, HelloRequest, Isolation, Limits, Operation, OutcomeStrength,
@@ -19,37 +18,14 @@ use serde_json::{Value, json};
 use crate::readiness;
 
 mod live;
-#[cfg(debug_assertions)]
-mod panel;
-#[cfg(debug_assertions)]
-use kylver_broker::consent::panel::PanelMode;
-#[cfg(debug_assertions)]
-mod window;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 const MAX_STRENGTH: OutcomeStrength = OutcomeStrength::Accepted;
 const HARNESS_KEYS: &[&str] = &["scenario", "fixture", "fault", "tick", "host"];
 
-#[cfg(debug_assertions)]
-enum Demo {
-    Disabled,
-    Offered,
-    Requested(String),
-    PanelOffered(PanelMode),
-    PanelRequested(String, PanelMode),
-    PanelActive(Box<panel::Active>),
-    WindowOffered,
-    WindowRequested(String),
-    WindowActive(Box<window::Active>),
-}
-
 pub struct Session {
-    #[cfg(debug_assertions)]
-    demo: Demo,
     reserved: Option<String>,
     proof: Option<crate::sandbox::Proof>,
-    client: Option<UnixStream>,
-    live_endpoints: Option<LiveEndpoints>,
     live: Option<LiveSession>,
     deadline: Instant,
     opened: bool,
@@ -62,12 +38,8 @@ pub struct Session {
 impl Session {
     pub fn new(deadline: Instant) -> Self {
         Self {
-            #[cfg(debug_assertions)]
-            demo: Demo::Disabled,
             reserved: None,
             proof: None,
-            client: None,
-            live_endpoints: None,
             live: None,
             deadline,
             opened: false,
@@ -76,50 +48,6 @@ impl Session {
             history: mutations::History::new(),
             images: images::ImageStore::new(),
         }
-    }
-
-    pub fn set_client(&mut self, client: Option<UnixStream>) {
-        self.client = client;
-    }
-
-    #[cfg(debug_assertions)]
-    fn is_demo_active(&self) -> bool {
-        !matches!(self.demo, Demo::Disabled)
-    }
-
-    #[cfg(debug_assertions)]
-    pub fn audio_demo(deadline: Instant) -> Self {
-        Self {
-            demo: Demo::Offered,
-            ..Self::new(deadline)
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    pub fn take_audio_request(&mut self, value: &Value) -> Option<(Value, String)> {
-        use kylver_protocol::automation::command::{AudioScope, Scope, Subject};
-
-        if !matches!(self.demo, Demo::Requested(_)) || self.expired() {
-            return None;
-        }
-        let request = Request::deserialize(value).ok()?;
-        if request.args.len() != 1 {
-            return None;
-        }
-        let typed = request.decode(Environment::Live, MAX_STRENGTH).ok()?;
-        let Command::UiInspect(inspect) = typed.command else {
-            return None;
-        };
-        let Subject::Scope {
-            scope: Scope::Audio(AudioScope::DefaultOutput),
-        } = inspect.subject
-        else {
-            return None;
-        };
-        let Demo::Requested(name) = std::mem::replace(&mut self.demo, Demo::Disabled) else {
-            return None;
-        };
-        Some((typed.id, name))
     }
 
     pub fn reserved(deadline: Instant, id: String, proof: Option<crate::sandbox::Proof>) -> Self {
@@ -205,9 +133,7 @@ impl Session {
         self.dry_run = hello.dry_run;
         self.journal = hello.journal;
         let session = self.next_session_id();
-        #[cfg(debug_assertions)]
-        self.maybe_arm_demo(&hello, &session);
-        let (granted, delivery_modes) = self.try_open_live(&hello, &session);
+        let (granted, delivery_modes) = self.open_live_capabilities();
         success(
             id,
             Hello {
@@ -233,29 +159,6 @@ impl Session {
                 NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
             )
         })
-    }
-
-    #[cfg(debug_assertions)]
-    fn maybe_arm_demo(&mut self, hello: &HelloRequest, session: &str) {
-        if self.reserved.is_some() || hello.journal {
-            return;
-        }
-        if hello.dry_run {
-            return;
-        }
-        let requested = hello.request.as_slice();
-        match self.demo {
-            Demo::Offered if requested == ["audio.inspect"] => {
-                self.demo = Demo::Requested(session.to_owned());
-            }
-            Demo::PanelOffered(mode) if requested == ["inspect"] => {
-                self.demo = Demo::PanelRequested(session.to_owned(), mode);
-            }
-            Demo::WindowOffered if requested == ["inspect"] => {
-                self.demo = Demo::WindowRequested(session.to_owned());
-            }
-            _ => {}
-        }
     }
 
     fn check_route_guard(&self, request: &Request, id: &Value) -> Option<Reply> {
@@ -485,51 +388,6 @@ mod tests {
         let conflict_err = conflict.error.expect("conflict");
         assert_eq!(conflict_err.code, ErrorCode::RequestConflict);
         assert_eq!(conflict_err.message, "mutation request conflict");
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn audio_demo_arms_one_exact_request_only_after_opt_in() {
-        let deadline = Instant::now() + crate::SESSION_LIFETIME;
-        let hello = json!({"id":1,"op":"hello","version":1,"request":["audio.inspect"]});
-        let inspect = json!({"id":2,"op":"ui.inspect","scope":"audio.default_output"});
-        for mut session in [
-            Session::new(deadline),
-            Session::reserved(deadline, "s".into(), None),
-        ] {
-            assert!(session.dispatch(hello.clone()).ok);
-            assert!(session.take_audio_request(&inspect).is_none());
-        }
-        for (key, value) in [
-            ("journal", json!(true)),
-            ("dry_run", json!(true)),
-            ("request", json!(["audio.inspect", "inspect"])),
-            ("request", json!([])),
-        ] {
-            let mut session = Session::audio_demo(deadline);
-            let mut request = hello.clone();
-            request[key] = value;
-            assert!(session.dispatch(request).ok);
-            assert!(session.take_audio_request(&inspect).is_none());
-        }
-        let mut session = Session::audio_demo(deadline);
-        assert!(session.take_audio_request(&inspect).is_none());
-        let reply = session.dispatch(hello);
-        assert_eq!(reply.fields["granted"], json!([]));
-        for invalid in [
-            json!({"id":2,"op":"ui.inspect","scope":"audio.default_output","depth":1}),
-            json!({"id":2,"op":"ui.inspect","scope":"bar"}),
-            json!({"id":2,"op":"desktop.snapshot","scope":"audio.default_output"}),
-            json!({"id":null,"op":"ui.inspect","scope":"audio.default_output"}),
-        ] {
-            assert!(session.take_audio_request(&invalid).is_none());
-            assert!(!session.dispatch(invalid).ok);
-        }
-        let (id, name) = session.take_audio_request(&inspect).expect("one attempt");
-        assert_eq!(id, 2);
-        assert_eq!(reply.fields["session"], name);
-        assert!(session.take_audio_request(&inspect).is_none());
-        assert!(!session.dispatch(inspect).ok);
     }
 
     fn stage_session_export(

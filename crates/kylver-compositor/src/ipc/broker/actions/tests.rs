@@ -559,7 +559,6 @@ fn default_channel_is_zero_grant_and_never_on_control_socket() {
     let mut f = Fixture::new("broker-actions-zero-grant");
     let win = f.map_window("zero.app", 640, 480);
     assert!(!f.channels.has_grants());
-    assert!(!f.channels.shows_badge());
     assert!(!f.channels.needs_poll());
     assert!(!f.channels.active());
 

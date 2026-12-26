@@ -6,8 +6,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(debug_assertions)]
-mod consent;
 pub use super::live::{
     LIVE_ALLOWED_CAPABILITIES, LIVE_DEFAULT_DURATION_S, LIVE_FRAME_BYTES, LIVE_MAX_CAPABILITIES,
     LIVE_MAX_CAPTURE_BYTES, LIVE_MAX_DURATION_S, LIVE_PROTOCOL_VERSION, LiveActionResult,
@@ -18,42 +16,16 @@ pub use super::live::{
     receive_live_frame, send_frame_with_fd, send_live_event_with_fd, send_live_request_with_fd,
     validate_capabilities, validate_duration_s,
 };
-#[cfg(debug_assertions)]
-pub use consent::{
-    ConsentBar, ConsentLauncher, ConsentWindow, ConsentWindowUpdates, receive_request,
-    send_consent, send_launcher_consent, send_window_consent, send_window_updates_consent,
-};
 
-pub const WINDOW_REFRESH: u8 = 1;
 pub const VERSION: u32 = 1;
 pub const FRAME_BYTES: usize = 512;
 pub const HANDSHAKE: Duration = Duration::from_secs(1);
-pub const PANEL_PROMPT_SECONDS: u64 = 15;
-pub const PANEL_READ_SECONDS: u64 = 10;
-pub const PANEL_READ_LIMIT: u16 = 8;
-#[cfg(debug_assertions)]
-pub const AUDIO_DEMO_TICKET_SECONDS: u64 = 8;
-#[cfg(debug_assertions)]
-pub const AUDIO_DEMO_STOP_SECONDS: u64 = 5;
-
-#[cfg(debug_assertions)]
-#[must_use]
-pub fn audio_demo_requested() -> bool {
-    std::env::var_os("KYLVER_TEST_AUDIO_INSPECTION").is_some_and(|v| v == "1")
-}
 
 #[must_use]
 pub fn path(control: &Path) -> PathBuf {
     let mut name = super::readiness_path(control).into_os_string();
     name.push(".scene");
     name.into()
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShowActivity {
-    pub version: u32,
-    pub activity: NonZeroU64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -141,7 +113,6 @@ pub enum Event {
     Window(WindowScene),
     WindowUpdate { scene: WindowScene, revision: u64 },
     Output(OutputScene),
-    Presented { activity: NonZeroU64 },
     Refreshing,
     Revoked,
 }
@@ -259,30 +230,5 @@ mod tests {
         assert!(serde_json::from_slice::<InspectOutput>(mixed).is_err());
         let zero = br#"{"version":1,"grant":1,"output":0}"#;
         assert!(serde_json::from_slice::<InspectOutput>(zero).is_err());
-    }
-
-    #[test]
-    fn scene_activity_is_distinct_from_panel_inspection() {
-        let request = ShowActivity {
-            version: VERSION,
-            activity: NonZeroU64::MIN,
-        };
-        let mut frame = Vec::new();
-        write_frame(&mut frame, &request, FRAME_BYTES).expect("activity");
-        assert_eq!(frame, b"{\"version\":1,\"activity\":1}\n");
-        assert!(read_frame::<InspectPanel>(&mut frame.as_slice(), FRAME_BYTES).is_err());
-        for bytes in [
-            "{\"version\":1,\"activity\":0}\n",
-            "{\"version\":1,\"activity\":2,\"grant\":1,\"panel\":2}\n",
-            "{\"version\":1,\"activity\":2,\"activity\":2}\n",
-        ] {
-            assert!(read_frame::<ShowActivity>(&mut bytes.as_bytes(), FRAME_BYTES).is_err());
-        }
-        frame.clear();
-        let receipt = Event::Presented {
-            activity: request.activity,
-        };
-        write_frame(&mut frame, &receipt, FRAME_BYTES).expect("receipt");
-        assert_eq!(frame, b"{\"event\":\"presented\",\"activity\":1}\n");
     }
 }

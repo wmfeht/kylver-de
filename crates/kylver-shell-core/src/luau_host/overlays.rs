@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kylver_luau::{HostResult, ModalCtx, ModalSpec, UiCommand};
-use kylver_services::{BarConfig, ConsentPrompt, ConsentPurpose, ShellSnapshot};
+use kylver_services::{BarConfig, ShellSnapshot};
 use serde_json::{Value, json};
 
 use super::{
@@ -51,9 +51,7 @@ impl ActiveModal {
     pub fn is_protected(&self) -> bool {
         matches!(
             self.ext_id.as_str(),
-            crate::host::POLKIT_MODAL_EXTENSION_ID
-                | crate::host::PORTAL_PICKER_MODAL_EXTENSION_ID
-                | "kylver.agent-consent"
+            crate::host::POLKIT_MODAL_EXTENSION_ID | crate::host::PORTAL_PICKER_MODAL_EXTENSION_ID
         )
     }
 }
@@ -61,96 +59,10 @@ impl ActiveModal {
 /// Thread-safe handle storing the single currently active Luau modal (if any).
 #[derive(Clone, Debug, Default)]
 pub struct ActiveModalState {
-    inner: Arc<Mutex<Option<ModalSlot>>>,
-}
-
-#[derive(Debug)]
-struct ModalSlot {
-    modal: ActiveModal,
-    prompt: Option<ConsentPrompt>,
+    inner: Arc<Mutex<Option<ActiveModal>>>,
 }
 
 impl ActiveModalState {
-    pub fn open_agent_consent(&self, prompt: ConsentPrompt) -> bool {
-        let mut slot = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_some() {
-            return false;
-        }
-        *slot = Some(ModalSlot {
-            modal: ActiveModal {
-                ext_id: "kylver.agent-consent".into(),
-                args: Value::Null,
-                monitor: None,
-                spec: ModalSpec {
-                    width: Some(500.0),
-                    chrome: kylver_luau::ModalChrome::Card,
-                    dismiss_on_outside_click: false,
-                    ..Default::default()
-                },
-            },
-            prompt: Some(prompt),
-        });
-        true
-    }
-
-    pub fn agent_consent(&self) -> Option<(u64, String, ConsentPurpose)> {
-        let slot = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prompt = slot.as_ref()?.prompt.as_ref()?;
-        Some((prompt.id(), prompt.caller().to_owned(), prompt.purpose()))
-    }
-
-    pub fn agent_consent_current(&self, id: u64) -> bool {
-        let slot = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let check = slot
-            .as_ref()
-            .and_then(|s| s.prompt.as_ref())
-            .filter(|prompt| prompt.id() == id)
-            .map(ConsentPrompt::current_check);
-        drop(slot);
-        check.is_some_and(|current| current())
-    }
-
-    fn take_consent(&self, id: u64) -> Option<ConsentPrompt> {
-        let mut slot = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.as_ref()?.prompt.as_ref()?.id() != id {
-            return None;
-        }
-        slot.take()?.prompt
-    }
-
-    pub fn answer_agent_consent(&self, id: u64, allow: bool) -> bool {
-        let Some(prompt) = self.take_consent(id) else {
-            return false;
-        };
-        prompt.answer(allow);
-        true
-    }
-
-    pub fn deny_agent_consent_by_user(&self, id: u64) -> bool {
-        let Some(prompt) = self.take_consent(id) else {
-            return false;
-        };
-        prompt.deny_by_user();
-        true
-    }
-
-    pub fn deny_agent_consent(&self) -> bool {
-        self.agent_consent()
-            .is_some_and(|(id, ..)| self.answer_agent_consent(id, false))
-    }
-
     /// Creates an empty [`ActiveModalState`].
     #[must_use]
     pub fn new() -> Self {
@@ -162,7 +74,7 @@ impl ActiveModalState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .is_some_and(|s| s.modal.is_protected())
+            .is_some_and(ActiveModal::is_protected)
     }
 
     /// Returns a clone of the currently active modal, if any.
@@ -171,8 +83,7 @@ impl ActiveModalState {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|s| s.modal.clone())
+            .clone()
     }
 
     /// Sets the currently active modal, returning the previously active one if replaced.
@@ -180,11 +91,7 @@ impl ActiveModalState {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(ModalSlot {
-                modal,
-                prompt: None,
-            })
-            .map(|s| s.modal)
+            .replace(modal)
     }
 
     /// Clears the active modal, returning it if one was open.
@@ -193,7 +100,6 @@ impl ActiveModalState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-            .map(|s| s.modal)
     }
 
     /// Clears the active modal only when owned by `ext_id`, returning `true` if cleared.
@@ -202,7 +108,7 @@ impl ActiveModalState {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.as_ref().is_some_and(|s| s.modal.ext_id == ext_id) {
+        if guard.as_ref().is_some_and(|m| m.ext_id == ext_id) {
             *guard = None;
             true
         } else {
@@ -226,7 +132,7 @@ impl ActiveModalState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .is_some_and(|s| s.modal.ext_id == ext_id)
+            .is_some_and(|m| m.ext_id == ext_id)
     }
 }
 

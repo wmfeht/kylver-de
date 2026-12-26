@@ -114,7 +114,7 @@ Package `/tmp/kylver-stage` with your distro's package manager and install that 
 
 When `systemd --user` is available, Kylver starts `kylver-session.target` (`kylver.service`, `kylver-shell.service`, `kylver-broker.service`, and `xdg-desktop-portal-kylver.service`). Otherwise it uses standalone supervision (`--no-systemd`).
 
-The automation broker listens on `$XDG_RUNTIME_DIR/kylver-broker.sock` for the current user. Sessions expire after two minutes. Readiness checks are available with zero grants. Live inspection, capture and actions remain denied until trusted consent is available. Opt-in journals store timestamps, broker call numbers, operations, rehearsal flags and outcomes under `$XDG_STATE_HOME/kylver-broker` (default `~/.local/state/kylver-broker`). At 1 MiB the broker stops appending and reports `journal_error`. Run `kylver-broker --clear-journal` to delete the journal.
+The automation broker listens on `$XDG_RUNTIME_DIR/kylver-broker.sock` for the current user. Sessions expire after two minutes. Readiness checks (`doctor.automation`) are available with zero grants. Kylver ships no built-in consent modal or approval service; unconfigured clients receive `granted: []` immediately, and live inspection, capture and actions return structured `denied` refusals without prompting. Opt-in journals store timestamps, broker call numbers, operations, rehearsal flags and outcomes under `$XDG_STATE_HOME/kylver-broker` (default `~/.local/state/kylver-broker`). At 1 MiB the broker stops appending and reports `journal_error`. Run `kylver-broker --clear-journal` to delete the journal.
 
 ```bash
 # Verify binaries, Vulkan/seat readiness, systemd/D-Bus units, assets, and live IPC

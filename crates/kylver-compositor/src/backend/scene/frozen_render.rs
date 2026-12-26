@@ -418,12 +418,6 @@ impl StageBSceneHost {
             quad: backdrop_quad,
         });
         push_live_capture_panels(&mut pending_items, state, panel_host_ref, viewport);
-        super::broker_badge::emit(
-            &mut pending_items,
-            state,
-            viewport.scene_output_id,
-            viewport.src_logical_size,
-        );
 
         let local_pointer = viewport.local_pointer(state.pointer_location);
         if viewport.pointer_on_output(local_pointer)
@@ -466,7 +460,7 @@ impl StageBSceneHost {
         let ctx = panel_host_ref.context();
         let software_cursor_metrics = if target.options.include_cursor {
             let icon = match state.cursor_status {
-                CursorImageStatus::Named(named) if !state.broker_activity => named,
+                CursorImageStatus::Named(named) => named,
                 _ => CursorIcon::Default,
             };
             let scale_120 = scale_to_scale_120(viewport.scene_scale);

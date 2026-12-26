@@ -152,11 +152,11 @@ pub fn parse_pw_dump_audio(raw: &str) -> Result<ParsedPwDump, ServiceError> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DefaultOutputInfo {
-    pub(crate) node_id: u32,
-    pub(crate) device_id: String,
-    pub(crate) muted: bool,
-    pub(crate) volume_pct: u32,
+pub struct DefaultOutputInfo {
+    pub node_id: u32,
+    pub device_id: String,
+    pub muted: bool,
+    pub volume_pct: u32,
 }
 
 pub(super) fn inspect_default_output_detail(raw: &str) -> Option<DefaultOutputInfo> {

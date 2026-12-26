@@ -2,66 +2,31 @@
 
 use std::time::Instant;
 
-use kylver_broker::images::{self, ImageStore};
-use kylver_broker::live_session::{LiveEndpoints, LiveError, LiveOpenRequest, LiveSession};
+use kylver_broker::images;
+use kylver_broker::live_session::{LiveError, LiveSession};
 use kylver_broker::mutations::{self, Lookup, MutationKey};
 use kylver_protocol::automation::command::{After, Command, TypedRequest};
-use kylver_protocol::automation::{
-    ErrorCode, HelloRequest, ObservationPhase, Reply, Status, TargetRef,
-};
+use kylver_protocol::automation::{ErrorCode, ObservationPhase, Reply, Status, TargetRef};
 use serde_json::{Map, Value, json};
 
 use super::{Session, denied, revoked, success};
 use crate::readiness;
 
 impl Session {
-    pub(super) fn try_open_live(
+    pub(super) fn open_live_capabilities(
         &mut self,
-        hello: &HelloRequest,
-        session_id: &str,
     ) -> (Vec<String>, Vec<kylver_protocol::automation::Delivery>) {
-        if hello.request.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
-        #[cfg(debug_assertions)]
-        if self.is_demo_active() {
-            return (Vec::new(), Vec::new());
-        }
-        let Some(client) = self.client.as_ref() else {
-            return (Vec::new(), Vec::new());
-        };
-        let endpoints = self
-            .live_endpoints
-            .clone()
-            .or_else(LiveEndpoints::from_environment);
-        let Some(endpoints) = endpoints else {
-            return (Vec::new(), Vec::new());
-        };
-        let isolation = match self.isolation() {
-            kylver_protocol::automation::Isolation::Sandboxed => "sandboxed",
-            kylver_protocol::automation::Isolation::LocalUnconfined => "local-unconfined",
-            kylver_protocol::automation::Isolation::Offline
-            | kylver_protocol::automation::Isolation::Isolated => {
-                return (Vec::new(), Vec::new());
-            }
-        };
-        let open_req = LiveOpenRequest {
-            client,
-            session_id,
-            isolation,
-            capabilities: &hello.request,
-            deadline: self.deadline,
-        };
-        let Some(live) = LiveSession::open(&endpoints, open_req) else {
+        // Without a pre-authorized live session attached, the broker never activates unattended
+        // live access or prompts for consent; callers receive zero grants immediately.
+        let Some(live) = self.live.as_ref() else {
             return (Vec::new(), Vec::new());
         };
         let granted = live.granted().to_vec();
         let delivery_modes = live.delivery_modes();
         self.deadline = self.deadline.min(live.deadline());
         if let Some(export_dir) = live.export_dir_path() {
-            self.images = ImageStore::with_export_dir(export_dir.to_path_buf());
+            self.images = images::ImageStore::with_export_dir(export_dir.to_path_buf());
         }
-        self.live = Some(live);
         (granted, delivery_modes)
     }
 

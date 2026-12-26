@@ -241,10 +241,9 @@ pub use tz::{
 };
 
 pub use hub::{
-    CaptureServiceSnapshot, ConsentPrompt, ConsentPurpose, RecentCaptureEntry,
-    SCREENSHOT_ANNOTATE_ACTION_KEY, ServiceHub, ServicePaths, ServiceSlice,
-    ShellDecorationSnapshot, ShellSnapshot, SliceRevisions, annotated_output_path,
-    build_annotate_command, resolve_shell_decoration_from_roots,
+    CaptureServiceSnapshot, RecentCaptureEntry, SCREENSHOT_ANNOTATE_ACTION_KEY, ServiceHub,
+    ServicePaths, ServiceSlice, ShellDecorationSnapshot, ShellSnapshot, SliceRevisions,
+    annotated_output_path, build_annotate_command, resolve_shell_decoration_from_roots,
 };
 
 /// Errors returned by `kylver-services` operations.

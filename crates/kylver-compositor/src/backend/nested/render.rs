@@ -15,7 +15,6 @@ use crate::{
         FrameContents, LastVBlankSample, PendingPresentationFeedbacks,
         compute_presentation_refresh, current_clock_duration, mode_frame_interval,
     },
-    state::KylverState,
 };
 use kylver_gpu::GpuError;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
@@ -40,7 +39,6 @@ struct ScenePresentMeta {
     target_spec: OutputRenderTargetSpec,
     is_hdr: bool,
     rendered_locked_frame: bool,
-    badge: Option<std::num::NonZeroU64>,
     suboptimal: bool,
     contents: FrameContents,
 }
@@ -61,9 +59,6 @@ impl NestedBackend {
         } else {
             self.draw(action)
         };
-        if should_render && !matches!(result, FrameResult::PresentedScene(_)) {
-            self.state.invalidate_broker_badge();
-        }
         if result == FrameResult::GpuLost || self.graphics.panel_host.gpu_lost() {
             self.recover_gpu()?;
         } else if result == FrameResult::Offscreen {
@@ -89,7 +84,6 @@ impl NestedBackend {
     }
 
     fn recover_gpu(&mut self) -> anyhow::Result<()> {
-        self.state.invalidate_broker_badge();
         self.graphics
             .recover(&mut self.state, &mut self.input_adapter, &self.window)?;
         self.needs_redraw = true;
@@ -325,7 +319,6 @@ impl NestedBackend {
             target_spec,
             is_hdr,
             rendered_locked_frame: self.state.core.is_locked(),
-            badge: self.state.broker_badge_epoch(),
             suboptimal,
             contents: FrameContents::default(),
         };
@@ -377,16 +370,6 @@ impl NestedBackend {
             return FrameResult::GpuLost;
         }
         let swap = self.present(frame);
-        if self.state.broker_activity {
-            record_badge_on_present(
-                &mut self.state,
-                &meta.target_spec,
-                meta.badge,
-                !meta.suboptimal
-                    && self.window.has_focus()
-                    && self.window.is_minimized() != Some(true),
-            );
-        }
         let confirmed = self.deliver_feedback(
             presentation_feedbacks,
             meta.rendered_locked_frame,
@@ -490,21 +473,7 @@ fn classify_nested_render_error(err: &GpuError, gpu_lost: bool) -> FrameResult {
     }
 }
 
-pub(super) fn record_badge_on_present(
-    state: &mut KylverState,
-    target: &OutputRenderTargetSpec,
-    badge: Option<std::num::NonZeroU64>,
-    visible: bool,
-) {
-    let matches_output = state
-        .primary_output_info()
-        .is_some_and(|out| (out.width, out.height) == target.physical_size);
-    state.record_broker_badge_frames(|id| {
-        badge.filter(|_| visible && matches_output && id == target.output_id)
-    });
-}
-
-fn surface_issue(other: wgpu::CurrentSurfaceTexture) -> SurfaceAcquireIssue {
+pub(super) fn surface_issue(other: wgpu::CurrentSurfaceTexture) -> SurfaceAcquireIssue {
     match other {
         wgpu::CurrentSurfaceTexture::Outdated => SurfaceAcquireIssue::Outdated,
         wgpu::CurrentSurfaceTexture::Lost => SurfaceAcquireIssue::Lost,

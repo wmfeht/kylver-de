@@ -370,30 +370,6 @@ pub(super) fn mount_protected_modal(host: &mut TestHost) -> std::rc::Rc<std::cel
 }
 
 #[test]
-fn agent_consent_queued_hide_preserves_replacement_prompt() {
-    let (mut host, _) = new_test_host(DisplayCutouts::empty());
-    mount_protected_modal(&mut host);
-    let (prompt, _) = kylver_services::ConsentPrompt::channel("test client".into());
-    assert!(host.active_modal.open_agent_consent(prompt));
-    host.set_panel_visibility(LUAU_MODAL_SURFACE_ID, true);
-    assert!(host.active_modal.deny_agent_consent());
-    let queued = ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned());
-    host.active_modal.set(crate::ActiveModal {
-        ext_id: POLKIT_MODAL_EXTENSION_ID.to_owned(),
-        args: serde_json::Value::Null,
-        monitor: None,
-        spec: kylver_luau::ModalSpec::default(),
-    });
-    host.handle_action(queued);
-    assert!(host.active_modal.is_active(POLKIT_MODAL_EXTENSION_ID));
-    assert!(host.panels[LUAU_MODAL_SURFACE_ID].driver.is_visible());
-
-    host.active_modal.clear();
-    host.handle_action(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
-    assert!(!host.panels[LUAU_MODAL_SURFACE_ID].driver.is_visible());
-}
-
-#[test]
 fn protected_modal_requires_support_before_show_and_commit() {
     for legacy in [false, true] {
         let (mut host, records) = new_test_host(DisplayCutouts::empty());

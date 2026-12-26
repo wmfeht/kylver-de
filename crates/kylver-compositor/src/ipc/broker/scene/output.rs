@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::{num::NonZeroU64, os::unix::net::UnixStream, time::Instant};
+use std::{os::unix::net::UnixStream, time::Instant};
 
 use kylver_core::{OutputCoreState, OutputId};
 use kylver_protocol::ipc::broker::scene::{InspectOutput, OutputScene};
@@ -73,7 +73,6 @@ pub(super) struct Lease {
     shell_generation: u64,
     deadline: Instant,
     peer: Option<UnixStream>,
-    badge_epoch: NonZeroU64,
 }
 
 impl Lease {
@@ -81,18 +80,11 @@ impl Lease {
         self.peer.is_some()
     }
 
-    fn badge_valid(&self, state: &KylverState) -> bool {
-        state.broker_badge_epoch() == Some(self.badge_epoch) && state.broker_badge_presented()
-    }
-
     fn validate(&self, state: &KylverState) -> Option<()> {
         if Instant::now() >= self.deadline {
             return None;
         }
         if state.shell.manager_connect_seq() != self.shell_generation {
-            return None;
-        }
-        if !self.badge_valid(state) {
             return None;
         }
         (project_output(state, self.scene.scope) == Some(self.scene)).then_some(())
@@ -134,7 +126,6 @@ impl Lease {
             shell_generation: 0,
             deadline,
             peer: Some(peer),
-            badge_epoch: NonZeroU64::MIN,
         }
     }
 }
@@ -155,7 +146,7 @@ impl Channel {
     }
 
     #[cfg(test)]
-    pub(in crate::ipc::broker) fn grant_output_with_badge(
+    pub(in crate::ipc::broker) fn grant_output(
         &mut self,
         state: &KylverState,
         scope: InspectOutput,
@@ -165,12 +156,6 @@ impl Channel {
         if scope.version != VERSION || Instant::now() >= deadline {
             return false;
         }
-        let Some(badge_epoch) = state
-            .broker_badge_epoch()
-            .filter(|_| state.broker_badge_presented())
-        else {
-            return false;
-        };
         let Some(scene) = project_output(state, scope) else {
             return false;
         };
@@ -179,7 +164,6 @@ impl Channel {
             shell_generation: state.shell.manager_connect_seq(),
             deadline,
             peer: None,
-            badge_epoch,
         });
         true
     }

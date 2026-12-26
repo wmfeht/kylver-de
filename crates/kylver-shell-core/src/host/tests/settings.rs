@@ -136,7 +136,6 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
     let (transport, records) = MockHostTransport::new();
     let host = HostRuntime {
         observation: None,
-        panel_consent: None,
         a11y_wake: None,
         hub: hub.clone(),
         wayland: transport,

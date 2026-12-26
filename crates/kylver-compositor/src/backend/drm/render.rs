@@ -31,7 +31,6 @@ use super::{
 /// Shared per-output rendering inputs passed to composited DMA-BUF and CPU fallback paths.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CompositedRenderContext {
-    pub(super) broker_badge: Option<std::num::NonZeroU64>,
     pub(super) logical_rect: Rect,
     pub(super) pointer_on_this_output: bool,
     pub(super) desired_vrr: bool,
@@ -148,7 +147,6 @@ pub(super) fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) 
 
     let desired_vrr = slot.desired_vrr(&rt.state);
     let render_ctx = CompositedRenderContext {
-        broker_badge: rt.state.broker_badge_epoch(),
         logical_rect,
         pointer_on_this_output,
         desired_vrr,
@@ -422,7 +420,6 @@ fn reinsert_slot_and_sync_vrr(rt: &mut DrmRuntime, output_id: OutputId, slot: Dr
 /// re-advertises Vulkan DMA-BUF formats, resets GBM buffers, and notifies `kylver-shell` to
 /// re-upload full `R8` glyph atlases.
 pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
-    rt.state.invalidate_broker_badge();
     warn!(
         "GPU_LOST detected on DRM backend; running full Stage B Vulkan recovery across all outputs"
     );
