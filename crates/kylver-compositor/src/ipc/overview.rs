@@ -61,6 +61,14 @@ pub(super) fn handle(state: &mut KylverState, action: OverviewAction) -> Control
                 "Overview filter updated"
             }
         }
+        OverviewAction::SetStashFilter { enabled } => {
+            state.dispatch(Action::OverviewSetStashFilter(enabled));
+            if enabled {
+                "Filtered overview to stashed windows"
+            } else {
+                "Cleared overview stash filter"
+            }
+        }
     };
     snapshot(state, message)
 }
@@ -133,6 +141,7 @@ fn snapshot(state: &KylverState, msg: &str) -> ControlResponse {
             "scroll_x": scroll_x,
             "scroll_y": scroll_y,
             "stashed_window_count": stashed_window_count,
+            "stash_only": ov.active && ov.stash_only,
         }),
     )
 }

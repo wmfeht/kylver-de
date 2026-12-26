@@ -247,6 +247,8 @@ pub enum ShmPixelFormat {
     Abgr8888,
     /// Little-endian `[R, G, B, X]` (`XB24`, opaque).
     Xbgr8888,
+    /// Little-endian `R16G16B16A16F` (`AB4H`, 64-bit half-float RGBA).
+    Rgba16Float,
 }
 
 impl ShmPixelFormat {
@@ -271,6 +273,7 @@ impl ShmPixelFormat {
             DRM_FORMAT_XRGB8888 => Some(Self::Xrgb8888),
             DRM_FORMAT_ABGR8888 => Some(Self::Abgr8888),
             DRM_FORMAT_XBGR8888 => Some(Self::Xbgr8888),
+            DRM_FORMAT_ABGR16161616F => Some(Self::Rgba16Float),
             _ => None,
         }
     }
@@ -283,6 +286,7 @@ impl ShmPixelFormat {
             Self::Xrgb8888 => DRM_FORMAT_XRGB8888,
             Self::Abgr8888 => DRM_FORMAT_ABGR8888,
             Self::Xbgr8888 => DRM_FORMAT_XBGR8888,
+            Self::Rgba16Float => DRM_FORMAT_ABGR16161616F,
         }
     }
 
@@ -318,6 +322,13 @@ impl ShmPixelFormat {
                 is_opaque: true,
                 bytes_per_pixel: 4,
             },
+            Self::Rgba16Float => ClientFormatInfo {
+                fourcc: DRM_FORMAT_ABGR16161616F,
+                vk_format: vk::Format::R16G16B16A16_SFLOAT,
+                wgpu_format: wgpu::TextureFormat::Rgba16Float,
+                is_opaque: false,
+                bytes_per_pixel: 8,
+            },
         }
     }
 
@@ -327,10 +338,13 @@ impl ShmPixelFormat {
         matches!(self, Self::Xrgb8888 | Self::Xbgr8888)
     }
 
-    /// Returns the byte width of one pixel (`4` for all supported 32-bit SHM formats).
+    /// Returns the byte width of one pixel.
     #[must_use]
     pub const fn bytes_per_pixel(self) -> u32 {
-        4
+        match self {
+            Self::Rgba16Float => 8,
+            Self::Argb8888 | Self::Xrgb8888 | Self::Abgr8888 | Self::Xbgr8888 => 4,
+        }
     }
 }
 
@@ -527,6 +541,7 @@ mod tests {
             ShmPixelFormat::Xrgb8888,
             ShmPixelFormat::Abgr8888,
             ShmPixelFormat::Xbgr8888,
+            ShmPixelFormat::Rgba16Float,
         ] {
             assert_eq!(ShmPixelFormat::from_fourcc(fmt.to_fourcc()), Some(fmt));
             let info = fmt.to_client_format();

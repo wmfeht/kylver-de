@@ -401,6 +401,7 @@ fn provider_registry_ranks_calculator_first_without_suppressing_app_matches() {
 
         fn query(&self, _ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
             vec![DisplayRow {
+                provider_id: String::new(),
                 item_id: "apps.sample".to_owned(),
                 kind: MenuKind::App,
                 badge: AppBadge::None,

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 mod config_banner;
+mod lockscreen_keys;
+mod page_scroll;
 
 use std::sync::Arc;
 
@@ -51,21 +53,18 @@ fn system_idle_and_lock_setters_clamp_persist_and_round_trip_shell_toml() {
 
     assert_shell_round_trip(&state);
 
-    // System page builds cleanly both unfiltered and for targeted search queries.
+    // System & Diagnostics builds cleanly both unfiltered and for targeted search queries.
     let full_sections = pages::system::build(&state);
-    assert!(
-        full_sections.len() >= 4,
-        "expected idle/lock/power and editor/integrations sections"
-    );
+    assert_eq!(full_sections.len(), 9);
     for needle in [
-        "dpms",
-        "suspend",
-        "battery",
-        "brightness",
-        "vt",
-        "media keys",
-        "lid",
-        "power button",
+        "extensions",
+        "editor",
+        "reload",
+        "ipc",
+        "portal",
+        "wayland",
+        "hdr.toml",
+        "reset",
     ] {
         assert!(
             pages::system::matches_search(&state, needle),
@@ -76,6 +75,19 @@ fn system_idle_and_lock_setters_clamp_persist_and_round_trip_shell_toml() {
         assert!(
             !filtered.is_empty(),
             "System page filtered build for `{needle}` must produce visible controls"
+        );
+    }
+    for power_needle in [
+        "dpms",
+        "suspend",
+        "battery",
+        "brightness",
+        "lid",
+        "power button",
+    ] {
+        assert!(
+            pages::power_lock::matches_search(&state, power_needle),
+            "Power & Lock page search must match `{power_needle}`"
         );
     }
 }
@@ -97,8 +109,10 @@ fn keybinds_page_renders_hardware_overlays_and_persists_lockscreen_policy() {
         );
     }
 
-    // Toggle off lock-screen hardware keys -> updates all 3 flags and resets back to default.
-    state.set_lockscreen_hardware_keys_allowed(false);
+    // Toggle off each lock-screen hardware key group independently.
+    state.set_lockscreen_audio_keys_allowed(false);
+    state.set_lockscreen_media_keys_allowed(false);
+    state.set_lockscreen_brightness_keys_allowed(false);
     assert_eq!(
         state.lockscreen_keybind_policy,
         LockscreenKeybindPolicy {
@@ -359,7 +373,7 @@ fn switching_wifi_ssid_and_navigating_away_clears_all_plaintext_drafts_and_drag_
         rune::TextEdit::new("super-secret-b"),
     );
     state.open_startup_add_form();
-    state.startup_draft_name = "MyApp".to_owned();
+    state.startup.draft_name = "MyApp".to_owned();
     state
         .draft_edits
         .insert("startup-name".to_owned(), rune::TextEdit::new("MyApp"));
@@ -373,7 +387,7 @@ fn switching_wifi_ssid_and_navigating_away_clears_all_plaintext_drafts_and_drag_
     state.display_canvas_state.dragging_name = Some("DP-1".to_owned());
     state.display_canvas_state.drag_preview_logical = Some((1920, 0));
 
-    // Navigating away must leave zero wifi-passphrase-* or startup-* entries and clear drag.
+    // Navigating away clears wifi plaintext drafts and drag state while preserving startup drafts.
     state.navigate_to(SettingsPage::Appearance);
     assert_forms_closed(&state);
     assert!(state.display_canvas_state.dragging_name.is_none());
@@ -382,9 +396,10 @@ fn switching_wifi_ssid_and_navigating_away_clears_all_plaintext_drafts_and_drag_
         !state
             .draft_edits
             .keys()
-            .any(|k| k.starts_with("wifi-passphrase-") || k.starts_with("startup-")),
-        "navigate_to must purge all wifi-passphrase-* and startup-* entries from draft_edits"
+            .any(|k| k.starts_with("wifi-passphrase-")),
+        "navigate_to must purge all wifi-passphrase-* entries from draft_edits"
     );
+    assert!(state.startup.add_open && state.startup.draft_name == "MyApp");
 }
 
 fn assert_idle_display(state: &SettingsState) {
@@ -479,8 +494,6 @@ fn assert_section_order() {
 fn assert_forms_closed(state: &SettingsState) {
     assert!(state.wifi_passphrase_target_ssid.is_none());
     assert!(state.wifi_passphrase_draft.is_empty());
-    assert!(!state.startup_add_open);
-    assert!(state.startup_draft_name.is_empty());
 }
 
 const PAGE_ALIASES: &[(&str, SettingsPage)] = &[
@@ -504,6 +517,13 @@ const PAGE_ALIASES: &[(&str, SettingsPage)] = &[
     ("notif", SettingsPage::Notifications),
     ("toasts", SettingsPage::Notifications),
     ("dnd", SettingsPage::Notifications),
+    ("windows", SettingsPage::Windows),
+    ("windows-workspaces", SettingsPage::Windows),
+    ("workspaces", SettingsPage::Windows),
+    ("tiling", SettingsPage::Windows),
+    ("layouts", SettingsPage::Windows),
+    ("layout", SettingsPage::Windows),
+    ("gaps", SettingsPage::Windows),
     ("keybinds", SettingsPage::Keybinds),
     ("shortcuts", SettingsPage::Keybinds),
     ("hotkeys", SettingsPage::Keybinds),
@@ -543,9 +563,9 @@ const PAGE_ALIASES: &[(&str, SettingsPage)] = &[
     ("integrations", SettingsPage::System),
     ("editor", SettingsPage::System),
     ("ipc", SettingsPage::System),
-    ("about", SettingsPage::About),
-    ("diagnostics", SettingsPage::About),
-    ("info", SettingsPage::About),
+    ("about", SettingsPage::System),
+    ("diagnostics", SettingsPage::System),
+    ("info", SettingsPage::System),
 ];
 
 fn display_scale(state: &SettingsState, connector: &str, context: &str) -> u32 {

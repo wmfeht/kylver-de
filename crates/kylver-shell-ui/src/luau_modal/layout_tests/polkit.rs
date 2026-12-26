@@ -119,6 +119,55 @@ fn multi_user_shortcuts_and_actions_fit_the_password_field() {
     }
 }
 
+fn assert_identity_selector_cycle(size: (f32, f32), scale: f32) {
+    let identities = [
+        "administration",
+        "helpdesk-team",
+        "operations-user",
+        "service-manager",
+    ];
+    let args = json!({
+        "cookie": "mock",
+        "identities": identities,
+        "action_id": "org.example.authenticate"
+    });
+    let mut h = prompt(size, scale, args);
+    let [field_x, _, field_w, _] = rect(&h, "password-field");
+    for expected in identities {
+        assert_layout(
+            &h,
+            "Authenticate",
+            "Enter submit · Tab switch user · Esc cancel",
+        );
+        let selector = rect(&h, "identity-dropdown");
+        let hint = rect(&h, "identity-tab-hint");
+        assert!(
+            (selector[0] - field_x).abs() < 1.0 && (selector[2] - field_w).abs() < 1.0,
+            "selector not full width at {size:?} scale {scale}: {selector:?} vs field [{field_x}, {field_w}]"
+        );
+        assert!(
+            hint[1] >= selector[1] + selector[3],
+            "hint {hint:?} overlaps selector {selector:?} at {size:?} scale {scale}"
+        );
+        assert_eq!(texts_in(&h, "identity-dropdown"), [expected]);
+        assert_eq!(
+            texts_in(&h, "identity-selector"),
+            ["Account", expected, "Tab / Shift+Tab switch account"]
+        );
+        click(&mut h, "identity-dropdown");
+    }
+    assert_eq!(texts_in(&h, "identity-dropdown"), [identities[0]]);
+}
+
+#[test]
+fn four_identities_stay_inside_card_and_cycle_without_overlapping_hint() {
+    for size in [(1280.0, 720.0), (400.0, 800.0)] {
+        for scale in [1.0, 2.0] {
+            assert_identity_selector_cycle(size, scale);
+        }
+    }
+}
+
 #[test]
 fn unlock_fits_and_only_lists_the_device_once() {
     for size in [(1440.0, 900.0), (400.0, 800.0)] {

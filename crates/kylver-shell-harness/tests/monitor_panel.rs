@@ -88,7 +88,7 @@ fn scroll_to_arrangement_and_open_rotation_on_either_edge() {
     for edge in [BarEdge::Top, BarEdge::Bottom] {
         for (profile, size) in [
             (FixtureProfile::Stress, (1280.0, 720.0)),
-            (FixtureProfile::Rich, (1440.0, 900.0)),
+            (FixtureProfile::Rich, (1366.0, 768.0)),
         ] {
             check_scroll(popup(profile, edge, size), edge, size.1);
         }
@@ -156,15 +156,16 @@ fn dragging_the_second_display_in_the_scrolled_canvas_selects_and_moves_it() {
 fn named_tracks_have_one_readout_no_blank_header_and_balanced_insets() {
     let harness = popup(FixtureProfile::Stress, BarEdge::Top, (1280.0, 720.0));
     let [x, _, w, _] = card(&harness);
+    assert!(
+        harness
+            .element_rect("luau:kylver.monitor:multi_brightness_slider:DP-1")
+            .is_none()
+    );
     for (key, name) in [
         ("brightness_slider:DP-1", "Brightness for DP-1"),
         (
-            "multi_brightness_slider:DP-1",
-            "All Displays: Brightness for DP-1",
-        ),
-        (
             "multi_brightness_slider:eDP-1",
-            "All Displays: Brightness for eDP-1",
+            "Other Displays: Brightness for eDP-1",
         ),
         ("night_light_temp_slider", "Night Light temperature"),
         ("text_size_slider", "Text Size"),

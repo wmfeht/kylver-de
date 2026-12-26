@@ -451,14 +451,17 @@ fn dispatch_launches(host: &mut TestHost) {
     let launched = Arc::new(Mutex::new(Vec::new()));
     host.launched_desktop_apps = Some(Arc::clone(&launched));
     host.wayland.push_event(WaylandEvent::LaunchDesktopApp {
+        request_id: None,
         desktop_id: "org.mozilla.firefox".to_owned(),
         target_workspace: 3,
     });
     host.wayland.push_event(WaylandEvent::LaunchDesktopApp {
+        request_id: None,
         desktop_id: "htop".to_owned(),
         target_workspace: 2,
     });
     host.wayland.push_event(WaylandEvent::LaunchDesktopApp {
+        request_id: None,
         desktop_id: "nonexistent.app".to_owned(),
         target_workspace: 1,
     });

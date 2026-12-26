@@ -31,6 +31,37 @@ pub const OVERVIEW_SECTION_WIDTH_BUCKET_PX: u32 = 16;
 /// Default inline hint text shown beneath an empty active workspace section in unfiltered overview.
 pub const OVERVIEW_EMPTY_WORKSPACE_HINT_TEXT: &str =
     "Empty workspace — type to search windows or launch an app";
+pub const OVERVIEW_EMPTY_PREVIEW_HINT_TEXT: &str =
+    "Empty preview — press Enter to switch here or Esc to cancel";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverviewEmptyHintKind {
+    Workspace,
+    Preview,
+}
+
+impl OverviewEmptyHintKind {
+    const fn cache_domain(self) -> &'static [u8] {
+        match self {
+            Self::Workspace => b"kylver:overview-empty-workspace-hint:v1",
+            Self::Preview => b"kylver:overview-empty-preview-hint:v1",
+        }
+    }
+
+    const fn text(self) -> &'static str {
+        match self {
+            Self::Workspace => OVERVIEW_EMPTY_WORKSPACE_HINT_TEXT,
+            Self::Preview => OVERVIEW_EMPTY_PREVIEW_HINT_TEXT,
+        }
+    }
+
+    fn border_color(self, look: &KylverLook) -> rune::Color {
+        match self {
+            Self::Preview => look.kit.alpha(look.border_accent, 0.55),
+            Self::Workspace => look.border_subtle.alpha(0.5),
+        }
+    }
+}
 
 /// Declarative specification of a labeled overview section divider header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,8 +145,17 @@ pub fn overview_section_header_cache_key(
 /// quantized `width` and `theme_revision`.
 #[must_use]
 pub fn overview_empty_workspace_hint_cache_key(width: u32, theme_revision: u64) -> u64 {
+    overview_empty_hint_cache_key(width, OverviewEmptyHintKind::Workspace, theme_revision)
+}
+
+#[must_use]
+pub fn overview_empty_hint_cache_key(
+    width: u32,
+    kind: OverviewEmptyHintKind,
+    theme_revision: u64,
+) -> u64 {
     let q_width = quantize_section_header_width(width);
-    let mut hasher = Fnv1a::new(b"kylver:overview-empty-workspace-hint:v1");
+    let mut hasher = Fnv1a::new(kind.cache_domain());
     hasher.mix_u32(q_width);
     hasher.mix_u32(OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT);
     hasher.mix_u64(theme_revision);
@@ -255,10 +295,16 @@ fn workspace_hint_style(look: &KylverLook) -> TextStyle {
 
 /// Builds the Rune [`El`] tree for the compact inline empty-workspace hint strip rendered beneath
 /// an empty active workspace section header.
-pub(crate) fn build_empty_workspace_hint_el(look: &KylverLook, height: u32) -> El {
+pub(crate) fn build_empty_workspace_hint_el(
+    look: &KylverLook,
+    height: u32,
+    kind: OverviewEmptyHintKind,
+) -> El {
     let strip_h = height as f32;
     let radius = look.round(10.0).min(strip_h * 0.5);
     let fill = panel_translucent(look.bg_raised, 0.48);
+    let border = kind.border_color(look);
+    let hint_text = kind.text();
 
     let hint_style = workspace_hint_style(look);
 
@@ -269,9 +315,9 @@ pub(crate) fn build_empty_workspace_hint_el(look: &KylverLook, height: u32) -> E
         .items_center()
         .radius(radius)
         .fill(fill)
-        .border(1.0, look.border_subtle.alpha(0.5))
+        .border(1.0, border)
         .child(
-            text(OVERVIEW_EMPTY_WORKSPACE_HINT_TEXT)
+            text(hint_text)
                 .font(hint_style)
                 .color(look.text_muted)
                 .shrink()

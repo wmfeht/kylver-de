@@ -66,6 +66,15 @@ impl KylverState {
         }
     }
 
+    fn sync_after_reconcile(&mut self, geom_changed: bool, slide_state_changed: bool) {
+        if slide_state_changed {
+            self.sync_x11_hidden_states();
+        }
+        if geom_changed {
+            self.sync_pointer_focus_if_changed(self.elapsed_ms());
+        }
+    }
+
     pub(crate) fn tick_animations_at(&mut self, now: Instant) -> bool {
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
@@ -78,6 +87,10 @@ impl KylverState {
             dt,
             snap.tokens.motion.animations_enabled,
         );
+        let geom_changed = self.reconciler.geometry_revision() != prev_geom_rev;
+        if geom_changed && self.core.is_overview_active() {
+            self.refresh_overview_hover_from_pointer();
+        }
         let slide_state_changed = slide_was_active != self.reconciler.is_workspace_sliding();
         // The elapsed interval belongs to the previous scene. A new focus fade must
         // start on this frame, even when the previous frame was before a long idle.
@@ -92,14 +105,9 @@ impl KylverState {
         // Settling can switch back to a cached decoration without a GPU upload.
         // Present that last frame even though no further tick is needed.
         self.needs_redraw |= !ssd_anim && self.ssd_engine.revision() != previous_ssd_revision;
-        if slide_state_changed {
-            self.sync_x11_hidden_states();
-        }
-        let geom_changed = self.reconciler.geometry_revision() != prev_geom_rev;
-        if geom_changed {
-            self.sync_pointer_focus_if_changed(self.elapsed_ms());
-        }
+        self.sync_after_reconcile(geom_changed, slide_state_changed);
         self.flush_preferred_scale_sync(pose_anim, geom_changed);
+        self.poll_overview_a11y();
         let bell_anim = self.visual_bell_alpha(now) > 0.0;
         pose_anim || ssd_anim || bell_anim
     }

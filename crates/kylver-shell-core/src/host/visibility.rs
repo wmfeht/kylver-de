@@ -128,6 +128,9 @@ impl<T: HostTransport> HostRuntime<T> {
         let was_visible = panel.driver.is_visible();
         if was_visible != visible {
             self.reset_panel_transition(&mut panel);
+            if panel_id == LUAU_PANEL_SURFACE_ID {
+                panel.awaiting_first_commit = visible;
+            }
         }
 
         let dismiss_tooltip = !visible && self.prepare_hide(panel_id, &panel);

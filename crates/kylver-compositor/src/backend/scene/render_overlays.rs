@@ -6,24 +6,30 @@
 use std::{collections::HashMap, time::Instant};
 
 use kylver_core::{OverviewCardGeometry, Rect, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT};
-use kylver_gpu::{ClientBufferId, DecorationSurfaceId, SceneItem, SceneQuad, SceneTextureKey};
+use kylver_gpu::{DecorationSurfaceId, SceneItem, SceneQuad, SceneTextureKey};
+use kylver_tokens::hdr::{HdrContentConfig, SurfaceColorOverride};
 use smithay::{
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     utils::{IsAlive, Logical, Point},
     wayland::compositor::with_states,
 };
 
-use crate::{ssd_input::SsdCursorIcon, state::KylverState};
+use crate::{
+    color_management::{SurfaceAlphaMode, SurfaceColorRepresentation},
+    ssd_input::SsdCursorIcon,
+    state::KylverState,
+};
 
 use super::{
     cursor::push_software_cursor_item,
     decorations_quads::{DecorationSubquadSpec, push_decoration_subquad_item},
     hdr_resolve::{OutputHdrFrameState, resolve_ime_parent_window_id},
     output_viewport::OutputSceneViewport,
+    output_wallpapers::WallpaperDrawLayer,
     quads::{clip_rect_with_uv, push_surface_tree_items_with_hdr, screen_pose},
     types::{
-        OVERVIEW_FILTER_BAR_TOP_MARGIN, OVERVIEW_SCRIM_COLOR, OverviewCardRenderPlan,
-        OverviewSectionRenderPlan, SyncedSurfaceBuffers, VISUAL_BELL_FLASH_MAX_ALPHA,
+        OVERVIEW_SCRIM_COLOR, OverviewCardRenderPlan, OverviewSectionRenderPlan,
+        SyncedSurfaceBuffers, VISUAL_BELL_FLASH_MAX_ALPHA,
     },
     window_layout::OrderedVisibleWindow,
 };
@@ -37,6 +43,7 @@ pub(super) struct OverviewEmitCtx<'a> {
     pub(super) card_plans: &'a [OverviewCardRenderPlan],
     pub(super) filter_bar: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     pub(super) empty_state: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
+    pub(super) target_strip: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     pub(super) overview_active: bool,
     pub(super) isolating_window: bool,
     pub(super) has_filter_bar: bool,
@@ -49,15 +56,32 @@ pub(super) struct OverviewEmitCtx<'a> {
 /// Emits Layer 0 compositor-native desktop wallpaper crossfade quads.
 pub(super) fn emit_wallpaper_layer(
     items: &mut Vec<SceneItem<'_>>,
-    wallpaper_draws: &[(ClientBufferId, f32)],
+    wallpaper_draws: &[WallpaperDrawLayer],
     src_logical_size: [f32; 2],
+    hdr_ctx: &OutputHdrFrameState,
 ) {
     let rect = Rect::new(0.0, 0.0, src_logical_size[0], src_logical_size[1]);
-    for &(buf_id, alpha) in wallpaper_draws {
-        let mut quad = SceneQuad::new(screen_pose(rect, alpha));
+    let straight_repr = SurfaceColorRepresentation {
+        alpha_mode: SurfaceAlphaMode::Straight,
+        ..SurfaceColorRepresentation::default()
+    };
+    let auto_cfg = Some((
+        hdr_ctx.default_sdr,
+        HdrContentConfig {
+            color_override: SurfaceColorOverride::Auto,
+            ..hdr_ctx.default_hdr
+        },
+    ));
+    for layer in wallpaper_draws {
+        let mut quad = SceneQuad::new(screen_pose(rect, layer.alpha));
         quad.flags.straight_alpha = true;
+        if let Some(desc) = layer.hdr_color_desc {
+            quad.color_uniforms = hdr_ctx
+                .resolve_color_and_icc_from_meta(auto_cfg, Some(desc), straight_repr, false)
+                .uniforms;
+        }
         items.push(SceneItem::TexturedQuad {
-            texture: SceneTextureKey::ShmBuffer(buf_id),
+            texture: SceneTextureKey::ShmBuffer(layer.buffer_id),
             quad,
         });
     }
@@ -300,33 +324,72 @@ fn emit_overview_filter_bar_hud(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewEm
     };
     let bw = bar_w.max(1) as f32;
     let bh = bar_h.max(1) as f32;
-    let bar_rect = Rect::new(
-        (ctx.viewport.src_logical_size[0] - bw) * 0.5,
-        (ctx.top_inset + OVERVIEW_FILTER_BAR_TOP_MARGIN) as f32,
-        bw,
-        bh,
+    let bar_rect = crate::state::overview::overview_filter_bar_rect(
+        crate::state::overview::OverviewBarPlacement {
+            viewport_w: ctx.viewport.src_logical_size[0],
+            top_inset: ctx.top_inset,
+            bar_w: bw,
+            bar_h: bh,
+        },
     );
     push_overview_deco_quad(items, ctx, ctx.filter_bar, (bar_rect, 1.0, None));
 }
 
 fn emit_overview_empty_state_hud(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewEmitCtx<'_>) {
-    if !ctx.state.core.overview().filtered_items.is_empty() {
+    let ov = ctx.state.core.overview();
+    if !ov.is_filtered() || !ov.filtered_items.is_empty() {
         return;
     }
     let Some((_, empty_w, empty_h, _, _)) = ctx.empty_state else {
         return;
     };
-    let ew = empty_w.max(1) as f32;
-    let eh = empty_h.max(1) as f32;
     let [src_logical_w, src_logical_h] = ctx.viewport.src_logical_size;
-    let stage_h = (src_logical_h - ctx.avail_top).max(eh);
-    let empty_rect = Rect::new(
-        (src_logical_w - ew) * 0.5,
-        ctx.avail_top + (stage_h - eh) * 0.5,
-        ew,
-        eh,
+    let empty_rect = crate::state::overview::overview_empty_state_rect(
+        crate::state::overview::OverviewEmptyStatePlacement {
+            viewport_w: src_logical_w,
+            viewport_h: src_logical_h,
+            avail_top: ctx.avail_top,
+            empty_w: empty_w.max(1) as f32,
+            empty_h: empty_h.max(1) as f32,
+        },
     );
     push_overview_deco_quad(items, ctx, ctx.empty_state, (empty_rect, 1.0, None));
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OverviewStripPlacement {
+    pub(crate) viewport_w: f32,
+    pub(crate) viewport_h: f32,
+    pub(crate) avail_top: f32,
+    pub(crate) strip_w: f32,
+    pub(crate) strip_h: f32,
+}
+
+pub(crate) fn overview_target_strip_rect(placement: OverviewStripPlacement) -> Rect {
+    Rect::new(
+        (placement.viewport_w - placement.strip_w) * 0.5,
+        (placement.viewport_h
+            - placement.strip_h
+            - kylver_core::OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN as f32)
+            .max(placement.avail_top),
+        placement.strip_w,
+        placement.strip_h,
+    )
+}
+
+fn emit_overview_target_strip_hud(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewEmitCtx<'_>) {
+    let Some((_, strip_w, strip_h, _, _)) = ctx.target_strip else {
+        return;
+    };
+    let [src_logical_w, src_logical_h] = ctx.viewport.src_logical_size;
+    let strip_rect = overview_target_strip_rect(OverviewStripPlacement {
+        viewport_w: src_logical_w,
+        viewport_h: src_logical_h,
+        avail_top: ctx.avail_top,
+        strip_w: strip_w.max(1) as f32,
+        strip_h: strip_h.max(1) as f32,
+    });
+    push_overview_deco_quad(items, ctx, ctx.target_strip, (strip_rect, 1.0, None));
 }
 
 /// Emits Layer 3e-3 visual bell pulse flash and Layer 3f top-layer overview HUD pills.
@@ -336,22 +399,24 @@ pub(super) fn emit_bell_and_overview_huds(
 ) {
     emit_visual_bell_flash(items, ctx);
 
-    let show_huds = ctx.overview_active && !ctx.isolating_window && ctx.has_filter_bar;
-    if !show_huds {
+    if !ctx.overview_active || ctx.isolating_window {
         return;
     }
-    emit_overview_filter_bar_hud(items, ctx);
-    emit_overview_empty_state_hud(items, ctx);
+    if ctx.has_filter_bar {
+        emit_overview_filter_bar_hud(items, ctx);
+        emit_overview_empty_state_hud(items, ctx);
+    }
+    emit_overview_target_strip_hud(items, ctx);
 }
 
 /// Emits Layer 8.5 IME candidate popups above Overlay panels.
 pub(super) fn emit_ime_popups_layer(
     items: &mut Vec<SceneItem<'_>>,
-    state: &KylverState,
-    viewport: &OutputSceneViewport,
+    state_and_vp: (&KylverState, &OutputSceneViewport),
     hdr_ctx: &OutputHdrFrameState,
     synced_and_isolated: (&SyncedSurfaceBuffers, bool),
 ) {
+    let (state, viewport) = state_and_vp;
     let (synced, isolating_window) = synced_and_isolated;
     if state.core.is_locked() || isolating_window {
         return;
@@ -456,6 +521,25 @@ fn is_cursor_hidden_on_frame(ctx: &CursorAndDndEmitCtx<'_>, force_default: bool)
     ctx.state.is_pointer_locked() || matches!(ctx.state.cursor_status, CursorImageStatus::Hidden)
 }
 
+fn emit_pointer_cursor(
+    items: &mut Vec<SceneItem<'_>>,
+    ctx: &CursorAndDndEmitCtx<'_>,
+    local_pointer: Point<f64, Logical>,
+) {
+    let Some((cw, ch, hx, hy)) = ctx.software_cursor_metrics else {
+        return;
+    };
+    let force_default = ctx.broker_badge
+        || ctx.state.shell.has_visible_overlay_or_launcher()
+        || ctx.overview_active;
+    if is_cursor_hidden_on_frame(ctx, force_default) {
+        return;
+    }
+    if !try_emit_client_cursor(items, ctx, local_pointer, force_default) {
+        push_software_cursor_item(items, local_pointer, (cw, ch), (hx, hy));
+    }
+}
+
 /// Emits Layer 9 DnD preview icon and Layer 10 pointer cursor.
 pub(super) fn emit_dnd_and_cursor_layers(
     items: &mut Vec<SceneItem<'_>>,
@@ -474,20 +558,7 @@ pub(super) fn emit_dnd_and_cursor_layers(
             ctx.viewport.src_logical_size,
         );
     }
-    if !on_output {
-        return;
-    }
-
-    let Some((cw, ch, hx, hy)) = ctx.software_cursor_metrics else {
-        return;
-    };
-    let force_default = ctx.broker_badge
-        || ctx.state.shell.has_visible_overlay_or_launcher()
-        || ctx.overview_active;
-    if is_cursor_hidden_on_frame(ctx, force_default) {
-        return;
-    }
-    if !try_emit_client_cursor(items, ctx, local_pointer, force_default) {
-        push_software_cursor_item(items, local_pointer, (cw, ch), (hx, hy));
+    if on_output {
+        emit_pointer_cursor(items, ctx, local_pointer);
     }
 }

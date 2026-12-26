@@ -1,36 +1,48 @@
 // SPDX-License-Identifier: MIT
 
-//! System & Integrations page — quick jumps to Power & Lock and Startup Apps, preferred text
-//! editor with live auto-detection badge, compositor IPC socket status, XDG Desktop Portal
-//! color-scheme sync, and read-only session environment diagnostics.
-//!
-//! Display and monitor arrangement settings live on the dedicated Displays & Color page.
+mod diagnostics;
+mod reset;
 
 use kylver_kit::{IconName, KylverLook};
 use rune::{El, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, RowSpec, action_button, badge_pill, control_border, group_card, icon_button,
-    keyed_apply_text_field, middle_truncate, mono_font, option_row, panel_border, section_heading,
-    small_medium_font,
+    BadgeTone, RowSpec, action_button, badge_pill, conflict_link_pill, group_card, icon_button,
+    keyed_apply_text_field, option_row, page_title_font, row_desc_font, section_heading,
 };
+use crate::host::{ExtensionHealth, ReloadAllReport, ReloadStatus};
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::{SettingsPage, SettingsState};
+use crate::state::SettingsState;
 
-/// Searchable keywords for global settings search across the System & Integrations page.
-pub const SEARCH_KEYWORDS: &str = "system integrations quick jump power button lock startup autostart battery idle screensaver dim brightness dpms suspend sleep lid vt media keys editor visual xdg-open compositor ipc socket connected offline portal xdg desktop dark light accent session wayland env";
+pub use diagnostics::{format_session_env_value, read_session_environment};
+pub(crate) use reset::reset_confirmation_modal;
 
-const JUMP_POWER_LOCK_META: SearchMeta = SearchMeta::new(
-    "system-quick-jump-power-lock",
-    "Power & Lock",
-    "Configure power profiles, battery health, lid and power button actions, idle timeouts, and lock screen.",
-    "system integrations quick jump power button lock battery idle screensaver dim brightness dpms suspend sleep lid vt media keys",
+pub const SEARCH_KEYWORDS: &str = "system diagnostics about integrations editor visual xdg-open compositor ipc socket connected offline portal desktop dark light accent session wayland env advanced environment version kylver smithay vulkan wgpu rune memfd luau extensions active configured unavailable disabled error errors paths theme.toml themes shell.toml input.toml keybinds.toml layouts.toml pins.toml hdr.toml workflows layouts decorations shortcut kylverctl reload all retry reset defaults maintenance";
+
+const IDENTITY_META: SearchMeta = SearchMeta::new(
+    "about-identity-card",
+    "Kylver \u{00B7} Desktop Settings",
+    "kylver-de \u{00B7} Smithay \u{00B7} Vulkan/wgpu \u{00B7} Rune memfd Bridge \u{00B7} Luau VM",
+    concat!(
+        "about diagnostics kylver desktop settings version ",
+        env!("CARGO_PKG_VERSION"),
+        " smithay vulkan wgpu rune memfd bridge luau vm"
+    ),
 );
-const JUMP_STARTUP_META: SearchMeta = SearchMeta::new(
-    "system-quick-jump-startup",
-    "Startup Apps",
-    "Manage XDG autostart applications launched automatically when you sign in.",
-    "system integrations quick jump startup autostart apps login xdg",
+const EXT_DIAG_DEFAULT_DESC: &str =
+    "Live health summary across all discovered bundled and user shell extensions.";
+const EXT_DIAG_UNAVAILABLE_DESC: &str = "Shell IPC is unavailable; showing widgets from bar configuration instead of running extensions.";
+const EXT_DIAG_META: SearchMeta = SearchMeta::new(
+    "about-extension-health",
+    "Installed Luau extensions",
+    EXT_DIAG_DEFAULT_DESC,
+    "extension diagnostics active configured unavailable disabled error errors health",
+);
+const RUNTIME_DIAG_META: SearchMeta = SearchMeta::new(
+    "about-runtime-services",
+    "Desktop services",
+    "Connection state for the kylver compositor IPC and org.freedesktop.Notifications daemon.",
+    "runtime diagnostics compositor ipc notification daemon dbus status active offline standby dnd",
 );
 const PREFERRED_EDITOR_META: SearchMeta = SearchMeta::new(
     "system-preferred-editor",
@@ -38,24 +50,35 @@ const PREFERRED_EDITOR_META: SearchMeta = SearchMeta::new(
     "Command used when opening .toml or .luau files from Settings. Leave blank for automatic detection.",
     "system integrations preferred text editor visual xdg-open code nvim zed detected",
 );
-const IPC_META: SearchMeta = SearchMeta::new(
-    "system-compositor-ipc",
-    "Compositor IPC socket",
-    "Live control socket used for theme, layout, decoration, workflow, and shell synchronization.",
-    "compositor ipc socket path connected offline kylver",
+const RELOAD_ALL_META: SearchMeta = SearchMeta::new(
+    "about-reload-all",
+    "Reload desktop configuration",
+    "Reload compositor, shell, workflows, input.toml, and theme.toml.",
+    "maintenance reload all retry theme shell input.toml keybinds extensions decorations workflows unreachable failed",
 );
-const PORTAL_META: SearchMeta = SearchMeta::new(
-    "system-portal-sync",
-    "XDG Desktop Portal sync",
-    "Mirrors Kylver's active polarity and accent color to org.freedesktop.portal.Settings.",
-    "xdg desktop portal sync polarity dark light accent color scheme",
-);
-const SESSION_ENV_META: SearchMeta = SearchMeta::new(
-    "system-session-env",
-    "Session environment",
-    "Read-only desktop session variables exported to portals and Wayland clients.",
-    "system integrations session environment wayland desktop xdg env",
-);
+
+fn ext_diag_meta(counts: &ExtensionHealthCounts) -> SearchMeta {
+    let description = if counts.configured > 0 {
+        EXT_DIAG_UNAVAILABLE_DESC
+    } else {
+        EXT_DIAG_DEFAULT_DESC
+    };
+    SearchMeta::new(
+        EXT_DIAG_META.id,
+        EXT_DIAG_META.label,
+        description,
+        EXT_DIAG_META.aliases,
+    )
+}
+
+#[must_use]
+pub fn error_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 error".to_owned()
+    } else {
+        format!("{count} errors")
+    }
+}
 
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
@@ -67,35 +90,15 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     if query.is_empty() {
         return true;
     }
+    let ext_meta = ext_diag_meta(&ExtensionHealthCounts::from_extensions(&state.extensions));
     let diag = &state.diagnostics;
-    JUMP_POWER_LOCK_META.matches(query)
-        || JUMP_STARTUP_META.matches(query)
+    IDENTITY_META.matches(query)
+        || ext_meta.matches(query)
+        || RUNTIME_DIAG_META.matches(query)
         || PREFERRED_EDITOR_META.matches_with(query, &[&diag.detected_editor])
-        || IPC_META.matches_with(query, &[&diag.socket_path])
-        || PORTAL_META.matches_with(query, &[&diag.portal_accent_hex])
-        || SESSION_ENV_META.matches(query)
-}
-
-/// Formats an optional session environment variable value, returning `"Not set"` when absent or
-/// blank.
-#[must_use]
-pub fn format_session_env_value(raw: Option<&str>) -> String {
-    match raw.map(str::trim).filter(|val| !val.is_empty()) {
-        Some(val) => val.to_owned(),
-        None => "Not set".to_owned(),
-    }
-}
-
-/// Reads the live `(XDG_CURRENT_DESKTOP, WAYLAND_DISPLAY)` session environment diagnostic values,
-/// falling back safely to `"Not set"`.
-#[must_use]
-pub fn read_session_environment() -> (String, String) {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
-    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
-    (
-        format_session_env_value(desktop.as_deref()),
-        format_session_env_value(wayland.as_deref()),
-    )
+        || RELOAD_ALL_META.matches(query)
+        || reset::RESET_DEFAULTS_META.matches(query)
+        || diagnostics::matches_query(state, query)
 }
 
 #[must_use]
@@ -106,53 +109,220 @@ pub fn build(state: &SettingsState) -> Vec<El> {
     let mut out = Vec::new();
     let mut first = true;
 
-    if let Some(card) = quick_jump_section(look, &query) {
-        out.push(section_heading(look, "QUICK JUMP", first));
+    if let Some(card) = identity_card(look, &query) {
+        out.push(card);
+        first = false;
+    }
+    if let Some(card) = health_section(state, look, &query) {
+        out.push(section_heading(look, "HEALTH & SERVICES", first));
         first = false;
         out.push(card);
     }
-
-    if let Some(card) = editor_integrations_section(state, look, &query) {
-        out.push(section_heading(look, "EDITOR & INTEGRATIONS", first));
+    if let Some(card) = editor_reload_section(state, look, &query) {
+        out.push(section_heading(look, "EDITOR & RELOAD", first));
+        first = false;
+        out.push(card);
+    }
+    if let Some(card) = diagnostics::diagnostics_paths_section(state, look, &query) {
+        out.push(section_heading(look, "DIAGNOSTICS & PATHS", first));
+        first = false;
+        out.push(card);
+    }
+    if let Some(card) = reset::reset_section(look, &query) {
+        out.push(section_heading(look, "RESET", first));
         out.push(card);
     }
 
     out
 }
 
-fn quick_jump_section(look: &KylverLook, query: &SearchQuery) -> Option<El> {
+fn identity_card(look: &KylverLook, query: &SearchQuery) -> Option<El> {
+    if !IDENTITY_META.matches(query) {
+        return None;
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    let kit = &look.kit;
+    let c = &kit.c;
+
+    let badge = el()
+        .key("about-identity-logo")
+        .size(54.0, 54.0)
+        .center()
+        .radius(look.round(12.0))
+        .fill(kit.alpha(c.bg_accent, 0.16))
+        .border(1.0, kit.alpha(c.bg_accent, 0.45))
+        .child(look.icon_el(IconName::KylverLogo, 30.0, c.icon_accent));
+
+    let title_row = row()
+        .gap(10.0)
+        .items_center()
+        .child(
+            text("Kylver \u{00B7} Desktop Settings")
+                .key("about-identity-title")
+                .font(page_title_font(look))
+                .color(c.text_base),
+        )
+        .child(badge_pill(look, format!("v{version}"), BadgeTone::Accent));
+
+    let stack_subtitle = text(
+        "kylver-de \u{00B7} Smithay \u{00B7} Vulkan/wgpu \u{00B7} Rune memfd Bridge \u{00B7} Luau VM",
+    )
+    .key("about-identity-stack")
+    .font(row_desc_font(look))
+    .color(c.text_muted)
+    .wrap();
+
+    let card_row = row()
+        .key("about-identity-card")
+        .w_full()
+        .min_w(0.0)
+        .px(20.0)
+        .py(18.0)
+        .gap(16.0)
+        .items_center()
+        .child(badge)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(title_row)
+                .child(stack_subtitle),
+        );
+
+    group_card(look, vec![Some(card_row)])
+}
+
+fn health_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let mut rows = Vec::new();
+    let counts = ExtensionHealthCounts::from_extensions(&state.extensions);
+    let ext_meta = ext_diag_meta(&counts);
 
-    if JUMP_POWER_LOCK_META.matches(query) {
-        let btn = action_button(
-            look,
-            "system-jump-power-lock".to_owned(),
-            "Open Power & Lock",
-            Some(IconName::ArrowRight),
-            false,
-            false,
-            |s, _| s.navigate_to(SettingsPage::PowerLock),
-        );
-        rows.push(Some(option_row(look, JUMP_POWER_LOCK_META.row_spec(), btn)));
+    if ext_meta.matches(query) {
+        rows.push(Some(extension_health_row(look, &counts, ext_meta)));
     }
-
-    if JUMP_STARTUP_META.matches(query) {
-        let btn = action_button(
-            look,
-            "system-jump-startup".to_owned(),
-            "Manage Startup Apps",
-            Some(IconName::ArrowRight),
-            false,
-            false,
-            |s, _| s.navigate_to(SettingsPage::Startup),
-        );
-        rows.push(Some(option_row(look, JUMP_STARTUP_META.row_spec(), btn)));
+    if RUNTIME_DIAG_META.matches(query) {
+        rows.push(Some(runtime_services_row(state)));
     }
-
     group_card(look, rows)
 }
 
-fn editor_integrations_section(
+#[derive(Default)]
+struct ExtensionHealthCounts {
+    active: usize,
+    configured: usize,
+    disabled: usize,
+    errors: usize,
+}
+
+impl ExtensionHealthCounts {
+    fn from_extensions(extensions: &[crate::host::ExtensionSettingsDescriptor]) -> Self {
+        let mut counts = Self::default();
+        for ext in extensions {
+            match &ext.health {
+                ExtensionHealth::Active => counts.active += 1,
+                ExtensionHealth::Configured => counts.configured += 1,
+                ExtensionHealth::Disabled => counts.disabled += 1,
+                ExtensionHealth::Error(_) => counts.errors += 1,
+            }
+        }
+        counts
+    }
+}
+
+fn extension_health_row(look: &KylverLook, counts: &ExtensionHealthCounts, meta: SearchMeta) -> El {
+    option_row(look, meta.row_spec(), extension_health_pills(look, counts))
+}
+
+fn extension_health_pills(look: &KylverLook, counts: &ExtensionHealthCounts) -> El {
+    let mut pills = row().gap(8.0).flex_wrap().items_center();
+    pills = push_availability_pills(pills, look, counts);
+    pills
+        .child(badge_pill(
+            look,
+            format!("{} disabled", counts.disabled),
+            BadgeTone::Muted,
+        ))
+        .child(error_health_control(look, counts.errors))
+}
+
+fn push_availability_pills(mut pills: El, look: &KylverLook, counts: &ExtensionHealthCounts) -> El {
+    if counts.configured > 0 {
+        pills = pills
+            .child(badge_pill(look, "Shell unavailable", BadgeTone::Warning))
+            .child(badge_pill(
+                look,
+                format!("{} configured", counts.configured),
+                BadgeTone::Muted,
+            ));
+    }
+    if counts.configured == 0 || counts.active > 0 {
+        pills = pills.child(badge_pill(
+            look,
+            format!("{} active", counts.active),
+            BadgeTone::Accent,
+        ));
+    }
+    pills
+}
+
+fn error_health_control(look: &KylverLook, errors: usize) -> El {
+    let label = error_count_label(errors);
+    if errors == 0 {
+        return badge_pill(look, label, BadgeTone::Muted);
+    }
+    conflict_link_pill(
+        look,
+        "about-extension-errors-link".to_owned(),
+        label,
+        |s, tx| {
+            if let Some(ext_id) = s.open_extension_errors() {
+                crate::pages::plugin_drawer::reveal_extension(&ext_id, tx);
+            }
+        },
+    )
+}
+
+fn runtime_services_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let diag = &state.diagnostics;
+    let (comp_label, comp_tone) = if diag.compositor_connected {
+        ("Compositor: Connected", BadgeTone::Accent)
+    } else {
+        ("Compositor: Offline", BadgeTone::Danger)
+    };
+
+    let nstat = &diag.notifications_status;
+    let (notif_label, notif_tone) = if nstat.dbus_owned {
+        if nstat.dnd {
+            ("Notifications: Active (DND)", BadgeTone::Accent)
+        } else {
+            ("Notifications: Active", BadgeTone::Accent)
+        }
+    } else {
+        ("Notifications: Standby", BadgeTone::Muted)
+    };
+
+    let shell_offline = state
+        .extensions
+        .iter()
+        .any(|ext| matches!(ext.health, ExtensionHealth::Configured));
+
+    let mut pills = row()
+        .gap(8.0)
+        .flex_wrap()
+        .items_center()
+        .child(badge_pill(look, comp_label, comp_tone));
+    if shell_offline {
+        pills = pills.child(badge_pill(look, "Shell: Unavailable", BadgeTone::Warning));
+    }
+    pills = pills.child(badge_pill(look, notif_label, notif_tone));
+
+    option_row(look, RUNTIME_DIAG_META.row_spec(), pills)
+}
+
+fn editor_reload_section(
     state: &SettingsState,
     look: &KylverLook,
     query: &SearchQuery,
@@ -162,14 +332,13 @@ fn editor_integrations_section(
     if PREFERRED_EDITOR_META.matches_with(query, &[&diag.detected_editor]) {
         rows.push(Some(preferred_editor_row(state)));
     }
-    if IPC_META.matches_with(query, &[&diag.socket_path]) {
-        rows.push(Some(ipc_row(state)));
-    }
-    if PORTAL_META.matches_with(query, &[&diag.portal_accent_hex]) {
-        rows.push(Some(portal_row(state)));
-    }
-    if SESSION_ENV_META.matches(query) {
-        rows.push(Some(session_environment_row(look)));
+    if RELOAD_ALL_META.matches(query) {
+        rows.push(Some(reload_row(look)));
+        if let Some(report) = &state.last_reload_report
+            && report.has_failures()
+        {
+            rows.push(Some(reload_status_row(look, report)));
+        }
     }
     group_card(look, rows)
 }
@@ -240,142 +409,71 @@ fn preferred_editor_row(state: &SettingsState) -> El {
         )
 }
 
-fn ipc_row(state: &SettingsState) -> El {
-    let look = &state.look;
-    let diag = &state.diagnostics;
+fn reload_row(look: &KylverLook) -> El {
+    let reload_btn = action_button(
+        look,
+        "about-reload-all".to_owned(),
+        "Reload All",
+        Some(IconName::Refresh),
+        true,
+        false,
+        |s, _| s.reload_all(),
+    );
+    option_row(look, RELOAD_ALL_META.row_spec(), reload_btn)
+}
+
+fn reload_status_row(look: &KylverLook, report: &ReloadAllReport) -> El {
     let c = &look.kit.c;
-    let (status_label, status_tone) = if diag.compositor_connected {
-        ("Connected", BadgeTone::Accent)
-    } else {
-        ("Offline", BadgeTone::Danger)
-    };
-    let truncated = middle_truncate(&diag.socket_path, 38);
-    let controls = row()
-        .gaps(6.0, 10.0)
+    let retry_btn = action_button(
+        look,
+        "about-reload-retry".to_owned(),
+        "Retry",
+        Some(IconName::Refresh),
+        false,
+        false,
+        |s, _| s.reload_all(),
+    );
+    let pills = row()
+        .key("about-reload-subsystem-pills")
+        .gap(6.0)
         .flex_wrap()
+        .items_center()
+        .children(report.outcomes.iter().map(|outcome| {
+            let (status_label, tone) = match &outcome.status {
+                ReloadStatus::Ok => ("OK", BadgeTone::Success),
+                ReloadStatus::Unreachable(_) => ("Unreachable", BadgeTone::Warning),
+                ReloadStatus::Failed(_) => ("Failed", BadgeTone::Danger),
+            };
+            badge_pill(
+                look,
+                format!("{}: {status_label}", outcome.subsystem.display_name()),
+                tone,
+            )
+        }));
+
+    row()
+        .key("about-reload-report")
+        .w_full()
         .min_w(0.0)
-        .max_w_full()
+        .px(18.0)
+        .py(12.0)
+        .gap(12.0)
         .items_center()
         .child(
-            text(truncated)
-                .key("system-ipc-socket-path")
-                .font(mono_font(look))
-                .color(c.text_muted)
+            col()
+                .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .truncate(),
+                .gap(8.0)
+                .child(pills)
+                .child(
+                    text(report.summary_message())
+                        .font(row_desc_font(look))
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
         )
-        .child(badge_pill(look, status_label, status_tone));
-
-    option_row(
-        look,
-        RowSpec::new(
-            "system-compositor-ipc",
-            "Compositor IPC socket",
-            "Live control socket used for theme, layout, decoration, workflow, and shell synchronization.",
-        ),
-        controls,
-    )
-}
-
-fn portal_row(state: &SettingsState) -> El {
-    let look = &state.look;
-    let diag = &state.diagnostics;
-    let c = &look.kit.c;
-    let polarity = if diag.portal_is_light {
-        "Light"
-    } else {
-        "Dark"
-    };
-    let swatch = el()
-        .key("system-portal-accent-swatch")
-        .size(14.0, 14.0)
-        .radius(look.round(999.0).min(7.0))
-        .fill(c.bg_accent)
-        .border(1.0, control_border(look))
-        .a11y_hidden();
-
-    let controls = row()
-        .gaps(6.0, 8.0)
-        .flex_wrap()
-        .min_w(0.0)
-        .max_w_full()
-        .items_center()
-        .child(badge_pill(look, polarity, BadgeTone::Muted))
-        .child(swatch)
-        .child(
-            text(diag.portal_accent_hex.clone())
-                .key("system-portal-accent-hex")
-                .font(mono_font(look))
-                .color(c.text_base),
-        );
-
-    option_row(
-        look,
-        RowSpec::new(
-            "system-portal-sync",
-            "XDG Desktop Portal sync",
-            "Mirrors Kylver's active polarity and accent color to org.freedesktop.portal.Settings.",
-        ),
-        controls,
-    )
-}
-
-fn session_environment_row(look: &KylverLook) -> El {
-    let (xdg_desktop, wayland_socket) = read_session_environment();
-    let controls = col()
-        .key("system-session-env-values")
-        .gap(6.0)
-        .min_w(0.0)
-        .max_w_full()
-        .items_end()
-        .child(env_diag_chip(
-            look,
-            "system-env-xdg-desktop",
-            "XDG_CURRENT_DESKTOP",
-            &xdg_desktop,
-        ))
-        .child(env_diag_chip(
-            look,
-            "system-env-wayland",
-            "WAYLAND_DISPLAY",
-            &wayland_socket,
-        ));
-
-    option_row(
-        look,
-        RowSpec::new(
-            "system-session-env",
-            "Session environment",
-            "Read-only desktop session variables exported to portals and Wayland clients.",
-        ),
-        controls,
-    )
-}
-
-fn env_diag_chip(look: &KylverLook, key: &str, var_name: &str, value: &str) -> El {
-    let c = &look.kit.c;
-    row()
-        .key(key)
-        .px(8.0)
-        .py(3.0)
-        .gaps(4.0, 6.0)
-        .flex_wrap()
-        .max_w_full()
-        .items_center()
-        .radius(look.round(6.0))
-        .fill(look.fill.muted)
-        .border(1.0, panel_border(look))
-        .child(
-            text(format!("{var_name}:"))
-                .font(small_medium_font(look))
-                .color(c.text_muted),
-        )
-        .child(
-            text(middle_truncate(value, 24))
-                .font(mono_font(look))
-                .color(c.text_base),
-        )
+        .child(retry_btn)
 }
 
 #[cfg(test)]
@@ -392,7 +490,10 @@ mod tests {
     use crate::{APP_ID, SETTINGS_HEIGHT, SETTINGS_WIDTH, view};
 
     #[test]
-    fn quick_jump_and_session_environment_diagnostics() {
+    fn merged_system_page_sections_pluralization_and_env_formatting() {
+        assert_eq!(error_count_label(0), "0 errors");
+        assert_eq!(error_count_label(1), "1 error");
+        assert_eq!(error_count_label(3), "3 errors");
         assert_eq!(format_session_env_value(Some("Kylver")), "Kylver");
         assert_eq!(format_session_env_value(Some("  wayland-1  ")), "wayland-1");
         assert_eq!(format_session_env_value(Some("   ")), "Not set");
@@ -401,20 +502,13 @@ mod tests {
         let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
         let mut state = SettingsState::new(host, SettingsPage::System);
 
-        // Quick Jump + Editor & Integrations render 2 sections (4 top-level elements).
+        // Identity card + 4 sections (Health & Services, Editor & Reload, Diagnostics & Paths, Reset).
         let els = build(&state);
-        assert_eq!(els.len(), 4);
+        assert_eq!(els.len(), 9);
 
-        // Quick-jump navigation targets work cleanly.
-        state.navigate_to(SettingsPage::PowerLock);
-        assert_eq!(state.page, SettingsPage::PowerLock);
-        state.navigate_to(SettingsPage::Startup);
-        assert_eq!(state.page, SettingsPage::Startup);
-        state.navigate_to(SettingsPage::System);
-        assert_eq!(state.page, SettingsPage::System);
-
-        // New keywords match and produce non-empty builds while display/monitor stay excluded.
-        for word in ["session", "wayland", "desktop", "startup", "power"] {
+        for word in [
+            "session", "wayland", "desktop", "hdr.toml", "reload", "reset",
+        ] {
             assert!(matches_search(&state, word), "must match `{word}`");
             state.search_query.replace_text(word.to_owned());
             assert!(!build(&state).is_empty(), "must render for `{word}`");
@@ -432,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_cpu_panel_runtime_renders_refined_system_page() {
+    fn headless_cpu_panel_runtime_renders_merged_system_page() {
         let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
         let state = SettingsState::new(host, SettingsPage::System);
 

@@ -187,11 +187,15 @@ fn decoration_inheritance_toggles_persist_and_sync_across_appearance_and_bar_pag
     let (host, mut rt) = open_page(SettingsPage::Appearance);
     let _ = step_expect_frame(&mut rt, "initial appearance frame");
 
-    // Defaults are opt-in (`false`) for backwards compatibility.
     assert!(!rt.inspect_state(|s| s.theme_snapshot.tokens.effects.shell_inherit_decorations));
     assert!(!rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects));
+    assert!(
+        rt.runtime()
+            .find("settings-switch-appearance-bar-decoration-effects")
+            .is_none(),
+        "duplicate bar decoration switch must not appear on Appearance"
+    );
 
-    // 1. Toggle "Apply decorations to shell surfaces" (#92) on Appearance page.
     click_control(
         &mut rt,
         "settings-switch-shell-inherit-decorations",
@@ -208,34 +212,30 @@ fn decoration_inheritance_toggles_persist_and_sync_across_appearance_and_bar_pag
             .shell_inherit_decorations
     );
 
-    // 2. Toggle "Apply decoration shadow & glow to bar" (#63) on Appearance page.
     click_control(
         &mut rt,
-        "settings-switch-appearance-bar-decoration-effects",
-        "appearance bar deco",
+        "appearance-open-bar-decoration",
+        "jump from Appearance bar decoration summary to Bar",
     );
-    assert!(
-        rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects),
-        "toggling appearance-bar-decoration-effects must persist and update state live"
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Bar);
+    click_control(
+        &mut rt,
+        "settings-switch-bar-decoration-effects",
+        "enable bar decoration effects on Bar",
     );
-    assert!(host.theme_snapshot().tokens.effects.bar_decoration_effects);
-
-    // 3. Switch to Bar page and verify "Inherit decoration shadow & glow" reflects the same state
-    //    and toggles back to false cleanly.
-    click_control(&mut rt, "settings-nav-bar", "bar nav");
     assert!(rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects));
+    assert!(host.theme_snapshot().tokens.effects.bar_decoration_effects);
 
     click_control(
         &mut rt,
         "settings-switch-bar-decoration-effects",
-        "bar deco",
+        "disable bar decoration effects on Bar",
     );
     assert!(
         !rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects),
         "toggling bar-decoration-effects on Bar page must persist false"
     );
     assert!(!host.theme_snapshot().tokens.effects.bar_decoration_effects);
-    // Shell surface inheritance (#92) remains independently enabled!
     assert!(
         host.theme_snapshot()
             .tokens
@@ -245,9 +245,9 @@ fn decoration_inheritance_toggles_persist_and_sync_across_appearance_and_bar_pag
 }
 
 #[test]
-fn appearance_window_spacing_controls_update_persist_search_and_render_cleanly() {
-    let (host, mut rt) = open_page(SettingsPage::Appearance);
-    let _ = step_expect_frame(&mut rt, "appearance initial window spacing");
+fn windows_spacing_controls_update_persist_search_and_render_cleanly() {
+    let (host, mut rt) = open_page(SettingsPage::Windows);
+    let _ = step_expect_frame(&mut rt, "windows initial window spacing");
 
     // 1. Default values match core defaults (inner=10 px, outer=12 px).
     rt.inspect_state(|s| {
@@ -314,8 +314,8 @@ fn assert_gap_control(control: &kylver_settings::controls::SliderFieldState, exp
 }
 
 fn apply_gaps(state: &mut SettingsState, inner: f64, outer: f64, tx: &mut rune::Tx) {
-    pages::appearance::apply_window_inner_gap(state, inner, tx);
-    pages::appearance::apply_window_outer_gap(state, outer, tx);
+    pages::windows::apply_window_inner_gap(state, inner, tx);
+    pages::windows::apply_window_outer_gap(state, outer, tx);
 }
 
 fn assert_gap_sliders(rt: &mut Panel, inner: i32, outer: i32) {
@@ -336,17 +336,17 @@ fn search_window_gaps(rt: &mut Panel) {
             true
         });
         assert!(
-            rt.inspect_state(|s| s.page_matches_search(SettingsPage::Appearance)),
-            "Appearance page must match search query `{query}`"
+            rt.inspect_state(|s| s.page_matches_search(SettingsPage::Windows)),
+            "Windows & Workspaces page must match search query `{query}`"
         );
         step_expect_frame(rt, &format!("search `{query}`"));
         assert!(
-            rt.runtime().find("appearance-window-inner-gap").is_some(),
-            "search `{query}` must render appearance-window-inner-gap"
+            rt.runtime().find("windows-window-inner-gap").is_some(),
+            "search `{query}` must render windows-window-inner-gap"
         );
         assert!(
-            rt.runtime().find("appearance-window-outer-gap").is_some(),
-            "search `{query}` must render appearance-window-outer-gap"
+            rt.runtime().find("windows-window-outer-gap").is_some(),
+            "search `{query}` must render windows-window-outer-gap"
         );
     }
 }
@@ -397,170 +397,4 @@ fn appearance_wallpaper_mode_and_target_selector_switch_modes() {
         rt.inspect_state(|s| s.theme_snapshot.wallpaper_config.mode),
         kylver_tokens::WallpaperMode::Span
     );
-}
-
-#[test]
-fn live_settings_host_wallpaper_fit_and_clear_target_span_and_per_monitor_entries() {
-    use kylver_services::ServicePaths;
-    use kylver_settings::host::{KylverSettingsHost, LiveSettingsHost};
-    use kylver_tokens::{MonitorSelector, ThemeStore, WallpaperMode, WallpaperState};
-
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let theme_path = tmp.path().join("theme.toml");
-    let state_path = tmp.path().join("wallpapers.toml");
-    std::fs::write(&theme_path, "preset = \"nord\"\n").expect("write theme.toml");
-
-    let store = ThemeStore::load_from_paths_full(
-        None,
-        Some(theme_path.clone()),
-        Vec::new(),
-        Some(state_path.clone()),
-        Vec::new(),
-    );
-    store
-        .persist_user_wallpaper_mode("nord", WallpaperMode::PerMonitor)
-        .expect("mode");
-    store
-        .persist_user_wallpaper("nord", Some("/wp/default.png"), Some(WallpaperFit::Cover))
-        .expect("default");
-    store
-        .persist_user_span_wallpaper("nord", Some("/wp/span.png"), Some(WallpaperFit::Cover))
-        .expect("span");
-    store
-        .persist_user_output_wallpaper(
-            "nord",
-            MonitorSelector::by_connector("DP-1"),
-            Some("/wp/dp1.png"),
-            Some(WallpaperFit::Cover),
-        )
-        .expect("dp1");
-
-    let paths = ServicePaths {
-        user_theme: Some(theme_path),
-        state_dir: Some(tmp.path().to_path_buf()),
-        ..ServicePaths::offline()
-    };
-    let host = LiveSettingsHost::with_service_paths(
-        paths,
-        None,
-        tmp.path().join("nonexistent.sock"),
-        None,
-    );
-
-    host.set_wallpaper_fit(WallpaperMode::Span, None, WallpaperFit::Stretch)
-        .expect("span fit");
-    let after_span = WallpaperState::load_from_file(&state_path);
-    let entry = after_span.get("nord").expect("entry");
-    assert_eq!(entry.path, "/wp/default.png");
-    assert_eq!(entry.fit, WallpaperFit::Cover);
-    assert_eq!(
-        entry.span_image(),
-        Some(("/wp/span.png", WallpaperFit::Stretch))
-    );
-
-    host.set_wallpaper_fit(
-        WallpaperMode::PerMonitor,
-        Some("DP-1"),
-        WallpaperFit::Contain,
-    )
-    .expect("dp1 fit");
-    let after_dp1 = WallpaperState::load_from_file(&state_path);
-    let entry = after_dp1.get("nord").expect("entry");
-    assert_eq!(entry.path, "/wp/default.png");
-    assert_eq!(entry.outputs[0].path, "/wp/dp1.png");
-    assert_eq!(entry.outputs[0].fit, WallpaperFit::Contain);
-
-    host.set_wallpaper_fit(
-        WallpaperMode::PerMonitor,
-        Some("DP-2"),
-        WallpaperFit::Center,
-    )
-    .expect("dp2 fallback fit");
-    let after_dp2 = WallpaperState::load_from_file(&state_path);
-    let entry = after_dp2.get("nord").expect("entry");
-    assert_eq!(entry.outputs.len(), 1);
-    assert_eq!(entry.fit, WallpaperFit::Center);
-
-    host.clear_wallpaper().expect("clear default");
-    let after_clear = WallpaperState::load_from_file(&state_path);
-    let entry = after_clear.get("nord").expect("entry preserved");
-    assert_eq!(entry.mode, WallpaperMode::PerMonitor);
-    assert!(entry.path.is_empty());
-    assert_eq!(entry.outputs.len(), 1);
-    assert_eq!(
-        entry.span_image(),
-        Some(("/wp/span.png", WallpaperFit::Stretch))
-    );
-}
-
-#[test]
-fn live_settings_host_span_fit_inheriting_default_reloads_theme_without_materializing_span() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-
-    use kylver_protocol::ipc::{ControlRequest, ControlResponse, ThemeCommand};
-    use kylver_services::ServicePaths;
-    use kylver_settings::host::{KylverSettingsHost, LiveSettingsHost};
-    use kylver_tokens::{ThemeStore, WallpaperMode, WallpaperState};
-
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let theme_path = tmp.path().join("theme.toml");
-    let state_path = tmp.path().join("wallpapers.toml");
-    let sock_path = tmp.path().join("control.sock");
-    std::fs::write(&theme_path, "preset = \"nord\"\n").expect("write theme.toml");
-
-    let store = ThemeStore::load_from_paths_full(
-        None,
-        Some(theme_path.clone()),
-        Vec::new(),
-        Some(state_path.clone()),
-        Vec::new(),
-    );
-    store
-        .persist_user_wallpaper_mode("nord", WallpaperMode::Span)
-        .expect("mode");
-    store
-        .persist_user_wallpaper("nord", Some("/wp/default.png"), Some(WallpaperFit::Cover))
-        .expect("default");
-
-    let listener = UnixListener::bind(&sock_path).expect("bind mock ipc socket");
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept client");
-        let mut line = String::new();
-        BufReader::new(stream.try_clone().expect("clone"))
-            .read_line(&mut line)
-            .expect("read request");
-        let req: ControlRequest = serde_json::from_str(line.trim()).expect("parse request");
-        let resp = serde_json::to_string(&ControlResponse::ok("reloaded")).expect("serialize");
-        stream.write_all(resp.as_bytes()).expect("write resp");
-        stream.write_all(b"\n").expect("write newline");
-        req
-    });
-
-    let paths = ServicePaths {
-        user_theme: Some(theme_path),
-        state_dir: Some(tmp.path().to_path_buf()),
-        ..ServicePaths::offline()
-    };
-    let host = LiveSettingsHost::with_service_paths(paths, None, sock_path, None);
-
-    host.set_wallpaper_fit(WallpaperMode::Span, None, WallpaperFit::Contain)
-        .expect("span fit inheriting default");
-
-    let received = server.join().expect("ipc server thread");
-    assert!(
-        matches!(
-            received,
-            ControlRequest::Theme {
-                command: ThemeCommand::Reload
-            }
-        ),
-        "expected ThemeCommand::Reload, got {received:?}"
-    );
-
-    let after = WallpaperState::load_from_file(&state_path);
-    let entry = after.get("nord").expect("entry");
-    assert_eq!(entry.path, "/wp/default.png");
-    assert_eq!(entry.fit, WallpaperFit::Contain);
-    assert!(entry.span.is_none());
 }

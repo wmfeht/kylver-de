@@ -74,19 +74,25 @@ pub use overview::{
     DEFAULT_OVERVIEW_ZOOM, EMPTY_SECTION_PLACEHOLDER_HEIGHT, GOOD_APP_MATCH_THRESHOLD,
     GOOD_WINDOW_MATCH_THRESHOLD, GlobalOverviewLayout, GlobalOverviewLayoutInput,
     GlobalOverviewSectionInput, GlobalOverviewWindow, MAX_GHOST_CARDS_HARD_CAP,
-    MAX_OVERVIEW_CELL_SIZE, MAX_OVERVIEW_FILTER_CHARS, MIN_OVERVIEW_CELL_SIZE,
-    OVERVIEW_BOTTOM_MARGIN, OVERVIEW_FILTER_HUD_INSET, OVERVIEW_MAX_CONTAINER_WIDTH,
-    OVERVIEW_SIDE_MARGIN, OVERVIEW_TOP_MARGIN, OverviewCardGeometry, OverviewDirection,
-    OverviewFilterResult, OverviewItemId, OverviewLayout, OverviewLayoutInput,
-    OverviewSectionHeaderGeometry, OverviewSectionKind, OverviewState, OverviewWindow, ROW_GAP,
-    SECTION_GAP, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT, compute_global_overview_layout,
+    MAX_OVERVIEW_CELL_SIZE, MAX_OVERVIEW_FILTER_CHARS, MAX_PENDING_OVERVIEW_LAUNCHES,
+    MIN_OVERVIEW_CELL_SIZE, OVERVIEW_BOTTOM_MARGIN, OVERVIEW_FILTER_BAR_TOP_MARGIN,
+    OVERVIEW_FILTER_HUD_INSET, OVERVIEW_MAX_CONTAINER_WIDTH, OVERVIEW_SIDE_MARGIN,
+    OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN, OVERVIEW_TOP_MARGIN, OverviewCardGeometry,
+    OverviewDirection, OverviewFilterResult, OverviewItemId, OverviewLaunchAttempt,
+    OverviewLaunchFailure, OverviewLayout, OverviewLayoutInput, OverviewSectionHeaderGeometry,
+    OverviewSectionKind, OverviewSelectionNotice, OverviewSelectionNoticeKind, OverviewState,
+    OverviewTargetAction, OverviewWindow, ROW_GAP, SECTION_GAP, SECTION_HEADER_GAP,
+    SECTION_HEADER_HEIGHT, StashRestorePlan, compute_global_overview_layout,
     compute_overview_poses, derive_overview_cards, filter_overview_items, fuzzy_subsequence_score,
-    hit_test_card_or_label, hit_test_card_or_label_scrolled, match_overview_window,
-    rank_global_overview_items, score_app_catalog_entry, score_fuzzy_candidate,
-    score_overview_window_fuzzy,
+    hit_test_card_or_label, hit_test_card_or_label_scrolled, is_overview_card_in_viewport,
+    match_overview_window, rank_global_overview_items, score_app_catalog_entry,
+    score_fuzzy_candidate, score_overview_window_fuzzy,
 };
 pub use reducer::{reduce, reduce_with_layout};
-pub use session_lock::{DpmsMode, LidCloseAction, PowerButtonAction, SessionLockPhase};
+pub use session_lock::{
+    DpmsMode, LidCloseAction, LidCloseOutcome, PowerButtonAction, SessionLockPhase,
+    evaluate_lid_close_policy,
+};
 pub use spring::{ReconciledWindow, SpringConfig, SpringReconciler, SpringScalar};
 pub use state::{
     ActiveGrab, CloseOverviewMode, CompositorState, DEFAULT_INNER_GAP, DEFAULT_LAYOUT_ID,

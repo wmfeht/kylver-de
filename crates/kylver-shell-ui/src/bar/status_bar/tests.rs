@@ -658,7 +658,7 @@ fn status_bar_skips_clock_only_redraw_when_clock_extension_owns_slot() {
         1.0,
         true,
     );
-    let hook: ZoneIndicatorsHook = Arc::new(|_, _, _, _, _| Vec::new());
+    let hook: ZoneIndicatorsHook = Arc::new(|_, _, _, _, _| ZoneIndicatorsBatch::default());
     let mut state = StatusBarState::new(init_ctx.clone()).with_zone_indicators(Some(hook));
 
     let mut next_snap = (*base).clone();

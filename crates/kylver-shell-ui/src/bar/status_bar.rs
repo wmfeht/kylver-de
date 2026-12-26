@@ -32,12 +32,12 @@ use kylver_kit::fonts::{
 use kylver_kit::look::KylverLook;
 use kylver_services::{ServiceHub, ServiceSlice, ShellSnapshot};
 use kylver_shell_core::{
-    BarAnchorRegistry, BarEdge, BarSection, ComponentHost, DisplayCutouts, LogicalRect, NotchSpec,
-    OutputInfo, PanelDriver, PanelRuntimeError, ShellAction, ShellDispatcher, SurfaceContext,
+    BarAnchorRegistry, BarEdge, ComponentHost, DisplayCutouts, LogicalRect, NotchSpec, OutputInfo,
+    PanelDriver, PanelRuntimeError, ShellAction, ShellDispatcher, SurfaceContext,
 };
 use rune::El;
 
-use crate::bar::chrome::{BarBackgroundMode, BarMetrics};
+use crate::bar::chrome::{BarBackgroundMode, BarMetrics, FiveZoneSlots};
 use driver::Indicators;
 
 pub use component::StatusBar;
@@ -68,10 +68,18 @@ pub const STATUS_BAR_SLICES: [ServiceSlice; 5] = [
 pub type RightIndicatorsHook =
     Arc<dyn Fn(&SurfaceContext, &KylverLook, BarEdge, BarMetrics) -> Vec<El> + Send + Sync>;
 
-/// Extension hook producing zone-scoped bar widget elements for any of the 5 bar zones
-/// (`Left`, `CenterBegin`, `Center`, `CenterEnd`, `Right`).
+#[derive(Default)]
+pub struct ZoneIndicatorsBatch {
+    pub slots: FiveZoneSlots,
+    pub hide_active_window: bool,
+}
+
+/// Extension hook producing zone-scoped bar widget elements for all 5 bar zones
+/// (`Left`, `CenterBegin`, `Center`, `CenterEnd`, `Right`) in one layout-planned pass.
 pub type ZoneIndicatorsHook = Arc<
-    dyn Fn(&SurfaceContext, &KylverLook, BarEdge, BarMetrics, BarSection) -> Vec<El> + Send + Sync,
+    dyn Fn(&SurfaceContext, &KylverLook, BarEdge, BarMetrics, f32) -> ZoneIndicatorsBatch
+        + Send
+        + Sync,
 >;
 
 /// Returns the canonical per-output status bar panel identifier (`format!("bar:{connector}")`),

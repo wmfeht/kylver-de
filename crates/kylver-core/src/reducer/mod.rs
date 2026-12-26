@@ -11,6 +11,7 @@ pub(crate) mod layout_apply;
 mod lock_policy;
 mod monitor;
 pub(crate) mod overview;
+mod overview_launch;
 mod overview_nav;
 pub(crate) mod resize;
 pub(crate) mod spatial;
@@ -376,6 +377,9 @@ fn try_dispatch_stash_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Res
         Action::ToggleStashSelectedInOverview => {
             stash::handle_toggle_stash_selected_in_overview(ctx);
         }
+        Action::OverviewRevealSelected(action) => {
+            overview_nav::reveal_selected_overview_item(ctx, action);
+        }
         Action::WindowSuspendStateChanged { id, state } => {
             stash::handle_window_suspend_state_changed(ctx, id, state);
         }
@@ -393,6 +397,13 @@ fn try_dispatch_overview_lifecycle(
         Action::OpenOverview => overview::handle_open_overview(ctx),
         Action::CloseOverview { mode } => overview::handle_close_overview(ctx, mode),
         Action::SyncAppCatalog(entries) => overview::handle_sync_app_catalog(ctx, entries),
+        Action::OverviewLaunchFinished {
+            request_id,
+            ok,
+            error,
+        } => overview_launch::handle_launch_finished(ctx, request_id, ok, error),
+        Action::OverviewRetryFailedLaunch => overview_launch::handle_retry_failed_launch(ctx),
+        Action::OverviewDismissLaunchFailure => overview_launch::handle_dismiss_launch_failure(ctx),
         other => return Err(other),
     }
     Ok(())
@@ -427,6 +438,10 @@ fn try_dispatch_overview_filter(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> 
         Action::OverviewFilterPopWord => overview_nav::handle_filter_pop_word(ctx),
         Action::OverviewFilterClear => overview_nav::handle_filter_clear(ctx),
         Action::OverviewSetFilter(query) => overview_nav::handle_set_filter(ctx, query),
+        Action::OverviewToggleStashFilter => overview_nav::handle_toggle_stash_filter(ctx),
+        Action::OverviewSetStashFilter(enabled) => {
+            overview_nav::handle_set_stash_filter(ctx, enabled);
+        }
         other => return Err(other),
     }
     Ok(())
@@ -738,7 +753,7 @@ impl CompositorState {
             return DecorationStyle::None;
         }
         if !next.tiled {
-            return DecorationStyle::FloatingTitlebar;
+            return self.floating_decoration_style_for_key(win.workspace_key());
         }
         if next.maximized {
             return DecorationStyle::TilingBorder;

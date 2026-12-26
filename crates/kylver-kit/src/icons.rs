@@ -152,8 +152,10 @@ define_icons! {
     Moon = "moon" => lucide_svg!(r#"<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>"#),
     /// Session logout.
     LogOut = "log-out" => lucide_svg!(r#"<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>"#),
-    /// Refresh / reboot / reload.
+    /// Refresh / reload.
     Refresh = "refresh" => lucide_svg!(r#"<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>"#),
+    /// Counter-clockwise restart / reboot arrow.
+    RotateCcw = "rotate-ccw" => lucide_svg!(r#"<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>"#),
 
     // Audio
     /// Full / medium speaker volume.
@@ -420,24 +422,22 @@ pub fn resolve_app_icon(
     is_tui: bool,
     is_web_app: bool,
 ) -> AppIconSpec {
-    let haystack = format!("{item_id} {app_id} {label}").to_ascii_lowercase();
-
-    if haystack.contains("kylver") {
+    // Only trusted Kylver IDs may claim the branded mark; titles never do.
+    if is_trusted_kylver_identity(item_id) || is_trusted_kylver_identity(app_id) {
         return AppIconSpec::branded(IconName::KylverLogo);
     }
 
-    if let Some(name) = APP_ICON_RULES
-        .iter()
-        .find_map(|rule| rule.match_icon(&haystack, is_container))
-    {
+    let identity = format!("{item_id} {app_id}").to_ascii_lowercase();
+    if let Some(name) = match_icon_for_text(&identity, is_container) {
         return AppIconSpec::new(name);
     }
 
-    let name = if is_container
-        || contains_any(
-            &haystack,
-            &["files", "strata", "nautilus", "dolphin", "thunar"],
-        ) {
+    let label_lower = label.to_ascii_lowercase();
+    if let Some(name) = match_icon_for_text(&label_lower, is_container) {
+        return AppIconSpec::new(name);
+    }
+
+    let fallback = if is_container {
         IconName::Folder
     } else if is_web_app {
         IconName::Globe
@@ -447,7 +447,73 @@ pub fn resolve_app_icon(
         IconName::AppWindow
     };
 
-    AppIconSpec::new(name)
+    AppIconSpec::new(fallback)
+}
+
+#[must_use]
+pub fn readable_app_name(app_id: &str) -> &str {
+    let trimmed = app_id.trim();
+    let trimmed = trimmed.strip_suffix(".desktop").unwrap_or(trimmed);
+    if trimmed.is_empty() || !trimmed.contains(['.', '/']) {
+        return trimmed;
+    }
+    let mut parts = trimmed
+        .rsplit(['.', '/'])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty());
+    let Some(last) = parts.next() else {
+        return "";
+    };
+    let mut candidate = last;
+    for prev in parts {
+        if !is_generic_app_id_segment(candidate) {
+            return candidate;
+        }
+        candidate = prev;
+    }
+    // Avoid falling back to a reverse-domain prefix like "com" or "org".
+    last
+}
+
+const FILE_MANAGER_KEYWORDS: &[&str] = &["files", "strata", "nautilus", "dolphin", "thunar"];
+
+const GENERIC_APP_ID_SEGMENTS: &[&str] = &[
+    "desktop", "dev", "app", "beta", "nightly", "canary", "preview", "bin",
+];
+
+const KYLVER_EXACT_IDS: &[&str] = &["kylver", "kylver-settings", "kylver-shell"];
+
+const KYLVER_ID_PREFIXES: &[&str] = &["org.kylver.", "com.kylver.", "io.kylver.", "kylver."];
+
+fn is_trusted_kylver_identity(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let without_desktop = lower.strip_suffix(".desktop").unwrap_or(&lower);
+    let id = without_desktop
+        .strip_prefix("apps.")
+        .unwrap_or(without_desktop);
+    if id.is_empty() {
+        return false;
+    }
+    KYLVER_EXACT_IDS.contains(&id)
+        || KYLVER_ID_PREFIXES
+            .iter()
+            .any(|prefix| id.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()))
+}
+
+fn is_generic_app_id_segment(segment: &str) -> bool {
+    GENERIC_APP_ID_SEGMENTS
+        .iter()
+        .any(|generic| segment.eq_ignore_ascii_case(generic))
+}
+
+fn match_icon_for_text(haystack: &str, is_container: bool) -> Option<IconName> {
+    if haystack.trim().is_empty() {
+        return None;
+    }
+    APP_ICON_RULES
+        .iter()
+        .find_map(|rule| rule.match_icon(haystack, is_container))
+        .or_else(|| contains_any(haystack, FILE_MANAGER_KEYWORDS).then_some(IconName::Folder))
 }
 
 enum KeywordRule {
@@ -554,7 +620,8 @@ const APP_ICON_RULES: &[KeywordRule] = {
         Any(IconName::Lock, &["lock"]),
         Any(IconName::Moon, &["suspend", "sleep", "hibernate"]),
         Any(IconName::LogOut, &["logout", "log out"]),
-        Any(IconName::Refresh, &["reboot", "restart", "reload"]),
+        Any(IconName::RotateCcw, &["reboot", "restart"]),
+        Any(IconName::Refresh, &["reload"]),
         Any(IconName::Power, &["shutdown", "power"]),
         Any(IconName::Palette, &["appearance", "theme", "style"]),
         Any(IconName::Settings, &["setup", "config", "settings"]),
@@ -651,6 +718,25 @@ mod tests {
         assert!(!term.branded_tile);
         assert_eq!(term.name, IconName::Terminal);
 
+        assert_eq!(
+            resolve_app_icon("session.reboot", "", "Reboot", false, false, false).name,
+            IconName::RotateCcw
+        );
+        assert_eq!(
+            resolve_app_icon(
+                "appearance.reload-theme",
+                "",
+                "Reload Theme",
+                false,
+                false,
+                false
+            )
+            .name,
+            IconName::Refresh
+        );
+        assert_eq!(IconName::from_id("rotate-ccw"), Some(IconName::RotateCcw));
+        assert_eq!(IconName::RotateCcw.id(), "rotate-ccw");
+
         let web = resolve_app_icon("apps.portal", "portal", "Custom Portal", false, false, true);
         assert_eq!(web.name, IconName::Globe);
     }
@@ -669,6 +755,114 @@ mod tests {
         ] {
             let spec = resolve_app_icon("", "", label, container, true, true);
             assert_eq!(spec.name, expected, "{label}, container={container}");
+        }
+    }
+
+    #[test]
+    fn known_app_ids_and_untrusted_titles_never_claim_kylver_brand() {
+        for (item_id, app_id, label, expected) in [
+            ("", "foot", "agy ~/d/kylver-de", IconName::Terminal),
+            ("", "foot", "Kylver Settings", IconName::Terminal),
+            ("apps.foot", "foot", "Kylver Terminal", IconName::Terminal),
+            ("", "dev.zed.Zed", "kylver-de — README.md", IconName::Code),
+            (
+                "",
+                "dev.zed.Zed",
+                "Kylver Settings — lib.rs",
+                IconName::Code,
+            ),
+            (
+                "",
+                "org.mozilla.firefox",
+                "wmfeht/kylver-de: Wayland DE",
+                IconName::Globe,
+            ),
+            (
+                "",
+                "org.gnome.Nautilus",
+                "kylver-de — music",
+                IconName::Folder,
+            ),
+            ("", "com.example.unknown", "kylver-de", IconName::AppWindow),
+            ("", "", "kylver-de", IconName::AppWindow),
+            (
+                "",
+                "com.example.unknown",
+                "Kylver Settings",
+                IconName::Settings,
+            ),
+            (
+                "apps.kylver-de",
+                "kylver-de",
+                "Repository Viewer",
+                IconName::AppWindow,
+            ),
+            ("", "com.example.kylver-notes", "Notes", IconName::FileText),
+            ("", "dev.example.kylver", "Editor", IconName::AppWindow),
+            ("", "05-not-kylver.desktop", "Tool", IconName::AppWindow),
+            ("", "org.kylver.", "Broken ID", IconName::AppWindow),
+        ] {
+            let spec = resolve_app_icon(item_id, app_id, label, false, false, false);
+            assert!(
+                !spec.branded_tile,
+                "({item_id:?}, {app_id:?}, {label:?}) must not use branded tile"
+            );
+            assert_eq!(spec.name, expected, "({item_id:?}, {app_id:?}, {label:?})");
+        }
+    }
+
+    #[test]
+    fn trusted_kylver_identities_keep_brand_mark_across_title_changes() {
+        for (item_id, app_id, label) in [
+            ("", "org.kylver.Settings", "Kylver Settings"),
+            ("", "org.kylver.Settings", "Appearance"),
+            ("", "org.kylver.Settings", "Terminal"),
+            ("", "org.kylver.Settings.desktop", "Settings"),
+            ("apps.kylver", "kylver", "Kylver Settings"),
+            ("preferences-system", "kylver-settings", "Kylver Settings"),
+            ("kylver-settings.desktop", "preferences-system", "Settings"),
+            ("apps.kylver-settings", "kylver-settings", "Settings"),
+            ("kylver.settings", "kylver", "Kylver"),
+            ("", "kylver-shell", "Shell"),
+            ("", "com.kylver.strata", "Files"),
+            ("", "io.kylver.strata", "Files"),
+        ] {
+            let spec = resolve_app_icon(item_id, app_id, label, false, false, false);
+            assert!(
+                spec.branded_tile,
+                "({item_id:?}, {app_id:?}, {label:?}) must use branded tile"
+            );
+            assert_eq!(
+                spec.name,
+                IconName::KylverLogo,
+                "({item_id:?}, {app_id:?}, {label:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn readable_app_name_prefers_product_segment_over_reverse_domain() {
+        for (raw, expected) in [
+            ("dev.zed.Zed", "Zed"),
+            ("org.kylver.Settings", "Settings"),
+            ("org.kylver.Settings.desktop", "Settings"),
+            ("ai.opencode.desktop.dev", "opencode"),
+            ("org.mozilla.firefox", "firefox"),
+            ("com.mitchellh.ghostty", "ghostty"),
+            ("com.discord.libdiscord", "libdiscord"),
+            ("foot", "foot"),
+            ("brave-browser", "brave-browser"),
+            ("foo.bar/", "bar"),
+            ("foo.", "foo"),
+            ("org.app.dev", "dev"),
+            ("org.dev", "dev"),
+            ("org.desktop", "org"),
+            ("   dev.zed.Zed   ", "Zed"),
+            ("", ""),
+            ("   ", ""),
+            ("...", ""),
+        ] {
+            assert_eq!(readable_app_name(raw), expected, "raw={raw:?}");
         }
     }
 

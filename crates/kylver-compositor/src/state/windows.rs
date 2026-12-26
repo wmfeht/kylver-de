@@ -6,8 +6,8 @@
 use std::time::Instant;
 
 use kylver_core::{
-    Action, DecorationStyle, InitialWindowPlacement, Rect, StashSuspendState, WindowId,
-    WindowSizeHints, WorkspaceKey, rules::InitialPlacement,
+    Action, InitialWindowPlacement, Rect, StashSuspendState, WindowId, WindowSizeHints,
+    WorkspaceKey, rules::InitialPlacement,
 };
 use smithay::{
     desktop::{PopupManager, find_popup_root_surface},
@@ -355,19 +355,16 @@ impl KylverState {
             return (parent_key, Some(parent_id));
         }
         if let Some(affinity) = self.take_matching_ghost_launch_affinity(app_id, Instant::now()) {
-            let output = self
-                .core
-                .output(affinity.target_output)
-                .map_or_else(|| self.core.focused_output(), |o| o.id);
+            let target_key = self.resolve_ghost_launch_target_key(&affinity);
             info!(
                 ?id,
                 app_id,
                 desktop_id = %affinity.desktop_id,
-                target_workspace = affinity.target_workspace,
-                target_output = ?output,
+                target_workspace = target_key.index,
+                target_output = ?target_key.output,
                 "routing newly mapped ghost-launched window to launch affinity workspace"
             );
-            return (WorkspaceKey::new(output, affinity.target_workspace), None);
+            return (target_key, None);
         }
         (
             WorkspaceKey::new(self.core.focused_output(), fallback_ws),
@@ -379,18 +376,13 @@ impl KylverState {
         &self,
         managed: &ManagedWindow,
         raw_hints: WindowSizeHints,
-        floating_initial: bool,
         key: WorkspaceKey,
         is_focused: bool,
     ) -> WindowSizeHints {
         if raw_hints == WindowSizeHints::UNCONSTRAINED {
             return WindowSizeHints::UNCONSTRAINED;
         }
-        let style = if floating_initial || self.core.is_workspace_key_floating_layout(key) {
-            DecorationStyle::FloatingTitlebar
-        } else {
-            DecorationStyle::TilingBorder
-        };
+        let style = self.core.floating_decoration_style_for_key(key);
         let insets = crate::ssd_input::ssd_insets_for_managed(
             self,
             managed,
@@ -451,13 +443,8 @@ impl KylverState {
             raw_hints,
             should_focus,
         );
-        let size_hints = self.initial_wayland_size_hints(
-            &managed,
-            raw_hints,
-            floating_rect.is_some(),
-            target_key,
-            should_focus,
-        );
+        let size_hints =
+            self.initial_wayland_size_hints(&managed, raw_hints, target_key, should_focus);
 
         self.enter_surface_on_focused_output(&wl_surface);
         self.windows.insert(id, managed);

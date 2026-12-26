@@ -137,7 +137,7 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_manager_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 19);
+        assert_eq!(iface.version, 20);
         for (opcode, name, since) in [
             (12, "quit_session", 2),
             (13, "set_night_light", 3),
@@ -158,7 +158,8 @@ mod tests {
             (28, "switch_workspace_on_output", 9),
             (29, "cycle_layout_on_output", 9),
             (30, "set_layout_on_output", 9),
-            (31, "retry_resume_window", 19),
+            (31, "launch_desktop_app_result", 19),
+            (32, "retry_resume_window", 20),
         ] {
             assert_eq!(iface.requests[opcode].name, name);
             assert_eq!(iface.requests[opcode].since, since);
@@ -182,6 +183,7 @@ mod tests {
             (25, "request_launcher_consent", 17),
             (26, "request_xwayland_window_consent", 18),
             (27, "request_xwayland_window_updates_consent", 18),
+            (28, "launch_desktop_app_tracked", 19),
         ] {
             assert_eq!(iface.events[opcode].name, name);
             assert_eq!(iface.events[opcode].since, since);
@@ -385,11 +387,31 @@ mod tests {
             ManagerEvent::LockStateChanged { locked, secure } => {
                 let _ = (locked, secure);
             }
+            other => assert_client_manager_events_v6_plus(other),
+        };
+    }
+
+    #[cfg(feature = "client")]
+    fn assert_client_manager_events_v6_plus(ev: super::client::kylver_shell_manager_v1::Event) {
+        use super::client::kylver_shell_manager_v1::Event as ManagerEvent;
+        match ev {
             ManagerEvent::LaunchDesktopApp {
                 desktop_id,
                 target_workspace,
             } => {
                 let _ = (desktop_id, target_workspace);
+            }
+            ManagerEvent::LaunchDesktopAppTracked {
+                request_id_lo,
+                request_id_hi,
+                desktop_id,
+                target_workspace,
+            } => {
+                let _ = (
+                    unpack_u64(request_id_lo, request_id_hi),
+                    desktop_id,
+                    target_workspace,
+                );
             }
             ManagerEvent::HdrPopoverCommand {
                 action,
@@ -422,7 +444,8 @@ mod tests {
             ManagerEvent::KeybindsSnapshotFd { memfd, byte_size } => {
                 let _ = (memfd, byte_size);
             }
-        };
+            _ => {}
+        }
     }
 
     #[cfg(feature = "client")]
@@ -574,7 +597,8 @@ mod tests {
             | ManagerRequest::SetOutputHdrFd { .. }
             | ManagerRequest::SetOutputHdrEnabled { .. }
             | ManagerRequest::ConfirmOutputHdr { .. }
-            | ManagerRequest::SetHdrAbCompare { .. } => assert_server_hdr_requests(req),
+            | ManagerRequest::SetHdrAbCompare { .. }
+            | ManagerRequest::LaunchDesktopAppResult { .. } => assert_server_hdr_requests(req),
             ManagerRequest::SwitchWorkspaceOnOutput {
                 output_name,
                 workspace_id,
@@ -635,6 +659,16 @@ mod tests {
             } => {
                 let _ = (output_name, patch_json);
             }
+            other => assert_server_manager_requests_output_and_launch(other),
+        };
+    }
+
+    #[cfg(feature = "server")]
+    fn assert_server_manager_requests_output_and_launch(
+        req: super::server::kylver_shell_manager_v1::Request,
+    ) {
+        use super::server::kylver_shell_manager_v1::Request as ManagerRequest;
+        match req {
             ManagerRequest::SetOutputHdrFd {
                 output_name,
                 memfd,
@@ -657,6 +691,14 @@ mod tests {
                 bypass,
             } => {
                 let _ = (unpack_u64(window_id_lo, window_id_hi), bypass);
+            }
+            ManagerRequest::LaunchDesktopAppResult {
+                request_id_lo,
+                request_id_hi,
+                ok,
+                error_message,
+            } => {
+                let _ = (unpack_u64(request_id_lo, request_id_hi), ok, error_message);
             }
             _ => {}
         }

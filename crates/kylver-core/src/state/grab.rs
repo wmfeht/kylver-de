@@ -222,4 +222,5 @@ pub enum CloseOverviewMode {
     /// Pull the selected window (normal or stashed) into `origin_workspace` on `origin_output`,
     /// unstashing if needed, and promote/focus it.
     PullToCurrent,
+    RestoreToOrigin,
 }

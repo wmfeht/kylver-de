@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::{
     frame_scheduling::FrameSchedulingConfig,
-    stash::{OverviewConfig, StashConfig, WorkspaceConfig},
+    stash::{OverviewConfig, StashConfig, SystemBellConfig, WorkspaceConfig},
     theme_watch::ThemeWatcher,
 };
 
@@ -23,20 +23,49 @@ use super::{
 };
 
 impl KylverState {
-    /// Focuses an already-open `org.kylver.Settings` window (notifying its single-instance socket
-    /// asynchronously so the compositor loop never blocks) or spawns `kylver-settings` via
-    /// [`Action::Spawn`].
+    fn notify_existing_settings(
+        &self,
+        window_id: kylver_core::WindowId,
+        normalized_page: Option<String>,
+    ) -> SettingsLaunchOutcome {
+        let socket_path = self
+            .settings_socket_override
+            .clone()
+            .unwrap_or_else(settings_socket_path);
+        send_settings_focus_async(socket_path, normalized_page);
+        SettingsLaunchOutcome::Focused { window_id }
+    }
+
+    /// Focuses an already-open `org.kylver.Settings` window (preferring visible over stashed,
+    /// restoring a stashed-only match to the invoking workspace), notifies its single-instance
+    /// socket asynchronously, or spawns `kylver-settings` via [`Action::Spawn`].
     pub fn open_settings(&mut self, page: Option<String>) -> SettingsLaunchOutcome {
         let normalized_page = page.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
 
-        if let Some(window_id) = self.find_window_by_app_id(SETTINGS_APP_ID) {
-            self.focus_window(window_id);
-            let socket_path = self
-                .settings_socket_override
-                .clone()
-                .unwrap_or_else(settings_socket_path);
-            send_settings_focus_async(socket_path, normalized_page);
-            return SettingsLaunchOutcome::Focused { window_id };
+        if let Some(window_id) = self.find_window_by_app_id(SETTINGS_APP_ID)
+            && self.focus_window(window_id)
+        {
+            return self.notify_existing_settings(window_id, normalized_page);
+        }
+
+        if let Some(window_id) = self.find_stashed_window_by_app_id(SETTINGS_APP_ID) {
+            let target_workspace = self.core.active_workspace();
+            self.dispatch(Action::UnstashWindow {
+                id: window_id,
+                target_workspace,
+            });
+            if self.core.window(window_id).is_some_and(|w| !w.stashed) {
+                if self.core.focused_window() != Some(window_id) && !self.core.overview().active {
+                    let _ = self.focus_window(window_id);
+                }
+                return self.notify_existing_settings(window_id, normalized_page);
+            }
+            let reason = format!(
+                "Failed to restore stashed Kylver Settings window {}; run `kylverctl window unstash {}` or close it and try again",
+                window_id.0, window_id.0
+            );
+            warn!(window_id = window_id.0, "{reason}");
+            return SettingsLaunchOutcome::Failed { reason };
         }
 
         #[cfg(test)]
@@ -111,13 +140,7 @@ impl KylverState {
     /// Reloads layered `workspace_count`, `[stash]`, `[overview]`, and `[compositor]` settings
     /// from `shell.toml` / `kylver.toml` default paths and applies them live.
     pub fn reload_shell_toml_config(&mut self) {
-        let ws_cfg = WorkspaceConfig::load_default();
-        self.set_stash_config(StashConfig::load_default());
-        self.set_overview_config(OverviewConfig::load_default());
-        self.set_workspace_count(ws_cfg.workspace_count);
-        self.set_workspace_switching(ws_cfg.workspace_switching);
-        self.set_frame_scheduling_config(FrameSchedulingConfig::load_default());
-        self.perf_telemetry_enabled = crate::stash::PerfTelemetryConfig::load_default().enabled;
+        self.reload_shell_toml_from_paths(&FrameSchedulingConfig::default_config_paths());
     }
 
     /// Reloads layered `workspace_count`, `[stash]`, `[overview]`, and `[compositor]` settings
@@ -129,6 +152,7 @@ impl KylverState {
         self.set_workspace_count(ws_cfg.workspace_count);
         self.set_workspace_switching(ws_cfg.workspace_switching);
         self.set_frame_scheduling_config(FrameSchedulingConfig::load_layered(paths));
+        self.set_system_bell_mode(SystemBellConfig::load_layered(paths).system_bell_mode);
         self.perf_telemetry_enabled =
             crate::stash::PerfTelemetryConfig::load_layered(paths).enabled;
     }
@@ -191,9 +215,8 @@ impl KylverState {
         }
         let prev = self.theme_store.snapshot();
         let next = self.theme_store.reload();
-        if prev.tokens == next.tokens
-            && prev.active_preset == next.active_preset
-            && prev.wallpaper_config == next.wallpaper_config
+        if (&prev.tokens, &prev.active_preset, &prev.wallpaper_config)
+            == (&next.tokens, &next.active_preset, &next.wallpaper_config)
         {
             return;
         }
@@ -285,6 +308,8 @@ impl KylverState {
         {
             info!("detected keybinds.toml change; reloading workflows");
             self.workflow_registry.rescan_and_reload();
+            self.decorations_dirty = true;
+            self.needs_redraw = true;
             self.push_shell_keybinds_snapshot();
         }
 

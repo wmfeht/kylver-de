@@ -18,30 +18,58 @@ use serde_json::json;
 
 #[path = "headless_settings_ui/app_sync.rs"]
 mod app_sync;
+#[path = "headless_settings_ui/app_sync_pause.rs"]
+mod app_sync_pause;
 #[path = "headless_settings_ui/appearance.rs"]
 mod appearance;
+#[path = "headless_settings_ui/appearance_wallpaper.rs"]
+mod appearance_wallpaper;
 #[path = "headless_settings_ui/bar.rs"]
 mod bar;
 #[path = "headless_settings_ui/bar_reset.rs"]
 mod bar_reset;
+#[path = "headless_settings_ui/bluetooth.rs"]
+mod bluetooth;
 #[path = "headless_settings_ui/compact_layout.rs"]
 mod compact_layout;
 #[path = "headless_settings_ui/connectivity.rs"]
 mod connectivity;
+#[path = "headless_settings_ui/consolidation.rs"]
+mod consolidation;
 #[path = "headless_settings_ui/displays.rs"]
 mod displays;
+#[path = "headless_settings_ui/displays_target.rs"]
+mod displays_target;
 #[path = "headless_settings_ui/extensions.rs"]
 mod extensions;
+#[path = "headless_settings_ui/inactive_controls.rs"]
+mod inactive_controls;
 #[path = "headless_settings_ui/input_audio.rs"]
 mod input_audio;
 #[path = "headless_settings_ui/keybinds.rs"]
 mod keybinds;
+#[path = "headless_settings_ui/keybinds_conflicts.rs"]
+mod keybinds_conflicts;
+#[path = "headless_settings_ui/notifications.rs"]
+mod notifications;
 #[path = "headless_settings_ui/observation.rs"]
 mod observation;
+#[path = "headless_settings_ui/page_scroll.rs"]
+mod page_scroll;
+#[path = "headless_settings_ui/search_actions.rs"]
+mod search_actions;
+#[path = "headless_settings_ui/search_banners.rs"]
+mod search_banners;
 #[path = "headless_settings_ui/shell.rs"]
 mod shell;
+#[path = "headless_settings_ui/startup.rs"]
+mod startup;
 #[path = "headless_settings_ui/system.rs"]
 mod system;
+#[path = "headless_settings_ui/system_diagnostics.rs"]
+mod system_diagnostics;
+#[path = "headless_settings_ui/windows.rs"]
+mod windows;
 
 type Panel = CpuPanelRuntime<SettingsState>;
 
@@ -220,8 +248,8 @@ fn cross_page_search_filtering_and_match_detection() {
         ),
         ("keybinds.luau", &[SettingsPage::Keybinds]),
         ("world clocks", &[SettingsPage::Extensions]),
-        ("screensaver", &[SettingsPage::System]),
-        ("smithay", &[SettingsPage::About]),
+        ("screensaver", &[SettingsPage::PowerLock]),
+        ("smithay", &[SettingsPage::System]),
     ];
     for &(query, pages) in cases {
         let _ = rt.update_state(|state, _| {
@@ -241,12 +269,12 @@ fn cross_page_search_filtering_and_match_detection() {
 fn pages_five_through_eight_search_keywords_always_render_matching_sections() {
     let (_host, mut state) = page_state(SettingsPage::Keybinds);
 
-    // Every keyword in SEARCH_KEYWORDS for Pages 5-8 must produce non-empty build() output.
+    // Every keyword in SEARCH_KEYWORDS must produce non-empty build() output.
     let cases: &[(SettingsPage, &str)] = &[
+        (SettingsPage::Windows, pages::windows::SEARCH_KEYWORDS),
         (SettingsPage::Keybinds, pages::keybinds::SEARCH_KEYWORDS),
         (SettingsPage::Extensions, pages::extensions::SEARCH_KEYWORDS),
         (SettingsPage::System, pages::system::SEARCH_KEYWORDS),
-        (SettingsPage::About, pages::about::SEARCH_KEYWORDS),
     ];
 
     for &(page, keywords) in cases {
@@ -259,10 +287,10 @@ fn pages_five_through_eight_search_keywords_always_render_matching_sections() {
             );
             let mut menu_layer = Vec::new();
             let built = match page {
+                SettingsPage::Windows => pages::windows::build(&state, &mut menu_layer),
                 SettingsPage::Keybinds => pages::keybinds::build(&state),
                 SettingsPage::Extensions => pages::extensions::build(&state, &mut menu_layer),
                 SettingsPage::System => pages::system::build(&state),
-                SettingsPage::About => pages::about::build(&state),
                 _ => unreachable!(),
             };
             assert!(
@@ -343,9 +371,9 @@ fn exact_label_cases() -> Vec<(&'static str, SettingsPage, SettingsPage, &'stati
         ),
         (
             "Link workspaces across monitors",
-            SettingsPage::Bar,
+            SettingsPage::Windows,
             SettingsPage::Appearance,
-            "settings-row-title-bar-workspace-switching",
+            "settings-row-title-windows-workspace-switching",
         ),
         (
             "vertical clearance 120 px",
@@ -369,27 +397,21 @@ fn about_and_displays_exact_label_cases()
     vec![
         (
             "Reset settings to defaults",
-            SettingsPage::About,
+            SettingsPage::System,
             SettingsPage::Appearance,
             "settings-row-title-about-reset-defaults",
         ),
         (
             "Desktop services",
-            SettingsPage::About,
+            SettingsPage::System,
             SettingsPage::Appearance,
             "settings-row-title-about-runtime-services",
         ),
         (
-            "Exposure trim",
+            "Allow unverified HDR",
             SettingsPage::Displays,
             SettingsPage::Appearance,
-            "settings-row-title-hdr-exposure-eDP-1",
-        ),
-        (
-            "Gamut expansion",
-            SettingsPage::Displays,
-            SettingsPage::Appearance,
-            "settings-row-title-hdr-gamut-eDP-1",
+            "settings-row-title-hdr-force-capable-eDP-1",
         ),
         (
             "Logical X offset",
@@ -417,33 +439,39 @@ fn issue_351_cases(active_layout_name: &str) -> Vec<(&str, SettingsPage, Setting
     cases.extend([
         (
             "tiling",
-            SettingsPage::Extensions,
+            SettingsPage::Windows,
             SettingsPage::Appearance,
-            "settings-row-title-extensions-window-layouts",
+            "settings-row-title-windows-window-layout",
         ),
         (
             "Window layout",
-            SettingsPage::Extensions,
+            SettingsPage::Windows,
             SettingsPage::Appearance,
-            "settings-row-title-extensions-window-layouts",
+            "settings-row-title-windows-window-layout",
         ),
         (
             "layout window",
-            SettingsPage::Extensions,
+            SettingsPage::Windows,
             SettingsPage::Audio,
-            "settings-row-title-extensions-window-layouts",
+            "settings-row-title-windows-window-layout",
         ),
         (
             active_layout_name,
-            SettingsPage::Extensions,
+            SettingsPage::Windows,
             SettingsPage::Appearance,
-            "settings-row-title-extensions-window-layouts",
+            "settings-row-title-windows-window-layout",
+        ),
+        (
+            "Dwindle",
+            SettingsPage::Windows,
+            SettingsPage::Appearance,
+            "settings-row-title-windows-window-layout",
         ),
         (
             "layouts",
-            SettingsPage::Extensions,
+            SettingsPage::Windows,
             SettingsPage::Appearance,
-            "settings-row-title-extensions-window-layouts",
+            "settings-row-title-windows-window-layout",
         ),
     ]);
     cases
@@ -457,6 +485,7 @@ fn build_page_elements(probe: &SettingsState, page: SettingsPage) -> Vec<rune::E
         SettingsPage::Bar => pages::bar::build(probe, &mut menu_layer),
         SettingsPage::Launcher => pages::launcher::build(probe, &mut menu_layer),
         SettingsPage::Notifications => pages::notifications::build(probe, &mut menu_layer),
+        SettingsPage::Windows => pages::windows::build(probe, &mut menu_layer),
         SettingsPage::Keybinds => pages::keybinds::build(probe),
         SettingsPage::Extensions => pages::extensions::build(probe, &mut menu_layer),
         SettingsPage::Displays => pages::displays::build(probe, &mut menu_layer),
@@ -467,7 +496,6 @@ fn build_page_elements(probe: &SettingsState, page: SettingsPage) -> Vec<rune::E
         SettingsPage::PowerLock => pages::power_lock::build(probe, &mut menu_layer),
         SettingsPage::Startup => pages::startup::build(probe, &mut menu_layer),
         SettingsPage::System => pages::system::build(probe),
-        SettingsPage::About => pages::about::build(probe),
     }
 }
 
@@ -519,16 +547,23 @@ fn issue_351_exact_labels_and_tiling_layout_match_in_page_and_sidebar() {
             "query `{query}` on {target_page:?} must not render empty search state"
         );
         assert!(
-            rt.runtime().find(expected_key).is_some(),
+            rt.runtime().find(expected_key).is_some()
+                || (query == "vertical clearance 120 px"
+                    && rt
+                        .runtime()
+                        .find("settings-switch-launcher-top-inset-auto")
+                        .is_some()
+                    && rt
+                        .runtime()
+                        .find("settings-search-result-launcher-top-inset-custom")
+                        .is_some()),
             "query `{query}` on {target_page:?} must render `{expected_key}`"
         );
         assert_sidebar_matches_render_for_all_pages(query);
     }
 }
 
-#[test]
-fn issue_351_power_and_startup_dynamic_search_gates() {
-    let (_host, mut rt) = open_page(SettingsPage::PowerLock);
+fn assert_power_battery_suspend_search(rt: &mut Panel) {
     let _ = rt.update_state(|state, _| {
         state.power_lock.power.battery.is_present = false;
         state
@@ -548,12 +583,38 @@ fn issue_351_power_and_startup_dynamic_search_gates() {
         rt.inspect_state(|s| s.page_matches_search(SettingsPage::PowerLock)),
         "battery-only suspend row must match when a battery is present"
     );
-    let _ = step_expect_frame(&mut rt, "power battery-only suspend search");
+    let _ = step_expect_frame(rt, "power battery-only suspend search while off");
+    assert!(
+        rt.runtime()
+            .find("settings-search-result-power-idle-suspend-battery-only")
+            .is_some()
+    );
+    assert!(
+        rt.runtime()
+            .find("power-idle-suspend-secs-slider")
+            .is_some()
+    );
+    assert!(
+        rt.runtime()
+            .find("settings-row-title-power-idle-suspend-battery-only")
+            .is_none()
+    );
+    let _ = rt.update_state(|state, _| {
+        state.set_suspend_timeout_secs(900);
+        true
+    });
+    let _ = step_expect_frame(rt, "power battery-only suspend search while active");
     assert!(
         rt.runtime()
             .find("settings-row-title-power-idle-suspend-battery-only")
             .is_some()
     );
+}
+
+#[test]
+fn issue_351_power_and_startup_dynamic_search_gates() {
+    let (_host, mut rt) = open_page(SettingsPage::PowerLock);
+    assert_power_battery_suspend_search(&mut rt);
 
     let _ = rt.update_state(|state, _| {
         state.navigate_to(SettingsPage::Startup);
@@ -583,13 +644,13 @@ fn issue_351_power_and_startup_dynamic_search_gates() {
 
 #[test]
 fn issue_351_about_and_displays_dynamic_search_gates() {
-    let (_host, mut rt) = open_page(SettingsPage::About);
+    let (_host, mut rt) = open_page(SettingsPage::System);
     let _ = rt.update_state(|state, _| {
         state.search_query.replace_text("Live health summary");
         true
     });
     assert!(
-        rt.inspect_state(|s| s.page_matches_search(SettingsPage::About)),
+        rt.inspect_state(|s| s.page_matches_search(SettingsPage::System)),
         "default extension health description must match when shell is active"
     );
     let _ = step_expect_frame(&mut rt, "about extension health default description");
@@ -602,29 +663,42 @@ fn issue_351_about_and_displays_dynamic_search_gates() {
     let _ = rt.update_state(|state, _| {
         state.navigate_to(SettingsPage::Appearance);
         state.select_display("eDP-1");
-        state.search_query.replace_text("Sustained luminance");
+        state.search_query.replace_text("SDR content brightness");
         true
     });
     assert!(
         rt.inspect_state(|s| !s.page_matches_search(SettingsPage::Displays)),
-        "Sustained luminance must not match when selected display lacks HDR capability"
+        "SDR content brightness must not match when selected display lacks active HDR"
     );
     let _ = rt.update_state(|state, _| {
         state.select_display("DP-1");
         true
     });
     assert!(
+        rt.inspect_state(|s| !s.page_matches_search(SettingsPage::Displays)),
+        "SDR content brightness must not match while DP-1 HDR is off"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.update_display_draft("DP-1", |o| o.hdr_enabled = true);
+        state.apply_display_draft();
+        state.keep_display_changes();
+        true
+    });
+    assert!(
         rt.inspect_state(|s| s.page_matches_search(SettingsPage::Displays)),
-        "Sustained luminance must match when selected display is HDR-capable"
+        "SDR content brightness must match once DP-1 HDR is confirmed active"
     );
     let _ = rt.update_state(|state, _| {
         state.navigate_to(SettingsPage::Displays);
         true
     });
-    let _ = step_expect_frame(&mut rt, "displays sustained luminance search on DP-1");
+    let _ = step_expect_frame(
+        &mut rt,
+        "displays SDR content brightness search on active DP-1",
+    );
     assert!(
         rt.runtime()
-            .find("settings-row-title-hdr-maxfall-DP-1")
+            .find("settings-row-title-hdr-sdr-white-DP-1")
             .is_some()
     );
 }

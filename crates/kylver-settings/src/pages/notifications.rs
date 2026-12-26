@@ -19,14 +19,18 @@ use rune::{Cursor, El, Tx, col, row, text};
 
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, Range, RowSpec, action_button, badge_pill,
-    choice_menu, group_card, keyed_number_stepper, option_row, row_desc_font, section_heading,
-    segmented_toggles, small_medium_font, switch_control, switch_row,
+    choice_menu, focus_parent_if_collapsed, group_card, keyed_number_stepper, option_row,
+    row_desc_font, section_heading, segmented_toggles, small_medium_font, switch_control,
+    switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off, stepper_focus_key};
+use crate::state::{SettingsPage, SettingsState};
+
+mod preview;
 
 /// Searchable keywords for global settings search across the Notifications page.
-pub const SEARCH_KEYWORDS: &str = "notifications toasts dbus org.freedesktop.notifications test anchor corner top-right top-center top-left bottom-right bottom-center bottom-left stack layout decks per-app flat max visible card width timeout normal low urgency hover pause fullscreen quiet critical dnd do not disturb sound chime audio history persist limit muted apps reset";
+pub const SEARCH_KEYWORDS: &str = "notifications toasts dbus org.freedesktop.notifications test preview inline anchor corner top-right top-center top-left bottom-right bottom-center bottom-left stack layout decks per-app flat max visible card width timeout normal low urgency hover pause fullscreen quiet critical dnd do not disturb sound chime audio history persist limit muted apps reset";
 
 const SERVICE_STATUS_META: SearchMeta = SearchMeta::new(
     "notifications-service-status",
@@ -36,9 +40,15 @@ const SERVICE_STATUS_META: SearchMeta = SearchMeta::new(
 );
 const SEND_TEST_META: SearchMeta = SearchMeta::new(
     "notifications-send-test",
-    "Test notification toast",
-    "Emit a sample Kylver notification toast to preview position, width, and theme.",
-    "send test notification preview toast card",
+    "Test notification delivery",
+    "Submit a normal-urgency test request through the notification service and report whether a toast was queued or silenced.",
+    "send test notification delivery request toast",
+);
+const PREVIEW_META: SearchMeta = SearchMeta::new(
+    "notifications-toast-preview",
+    "Toast preview",
+    "Inline appearance preview reflecting position, width, and active theme even when delivery is silenced.",
+    "preview inline sample toast appearance position size width theme anchor",
 );
 const ANCHOR_META: SearchMeta = SearchMeta::new(
     "notifications-anchor",
@@ -128,6 +138,7 @@ const RESET_META: SearchMeta = SearchMeta::new(
 const STATIC_METAS: &[SearchMeta] = &[
     SERVICE_STATUS_META,
     SEND_TEST_META,
+    PREVIEW_META,
     ANCHOR_META,
     STACK_LAYOUT_META,
     MAX_VISIBLE_META,
@@ -147,6 +158,63 @@ const STATIC_METAS: &[SearchMeta] = &[
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let cfg = &state.shell_config.notifications;
+    let mut hits = Vec::new();
+    if SOUND_ENABLED_META.matches(query) {
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: SOUND_ENABLED_META.id.to_owned(),
+            page: SettingsPage::Notifications,
+            destination: "Notifications \u{00B7} Behavior".into(),
+            title: SOUND_ENABLED_META.label.to_owned(),
+            current_value: on_off(cfg.sound_enabled).to_owned(),
+            scroll_key: "settings-row-notifications-sound-enabled".to_owned(),
+            focus_key: "settings-switch-notifications-sound-enabled".to_owned(),
+        }));
+    }
+    if PERSIST_HISTORY_META.matches(query) {
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: PERSIST_HISTORY_META.id.to_owned(),
+            page: SettingsPage::Notifications,
+            destination: "Notifications \u{00B7} History".into(),
+            title: PERSIST_HISTORY_META.label.to_owned(),
+            current_value: on_off(cfg.persist_history).to_owned(),
+            scroll_key: "settings-row-notifications-persist-history".to_owned(),
+            focus_key: "settings-switch-notifications-persist-history".to_owned(),
+        }));
+    }
+    if HISTORY_LIMIT_META.matches(query) {
+        hits.push(
+            SearchResult::from_spec(HitSpec {
+                id: HISTORY_LIMIT_META.id.to_owned(),
+                page: SettingsPage::Notifications,
+                destination: "Notifications \u{00B7} History".into(),
+                title: HISTORY_LIMIT_META.label.to_owned(),
+                current_value: cfg.history_limit.to_string(),
+                scroll_key: "settings-row-notifications-history-limit".to_owned(),
+                focus_key: stepper_focus_key(
+                    "notifications-history-limit",
+                    cfg.history_limit as f64,
+                    MAX_NOTIFICATION_HISTORY_LIMIT as f64,
+                ),
+            })
+            .with_parent(ParentDependency {
+                label: PERSIST_HISTORY_META.label,
+                satisfied: cfg.persist_history,
+                state_label: on_off(cfg.persist_history).into(),
+                reason: "Turn on notification history persistence to edit the limit.".into(),
+                scroll_key: "settings-row-notifications-persist-history".to_owned(),
+                focus_key: "settings-switch-notifications-persist-history".to_owned(),
+            }),
+        );
+    }
+    hits
 }
 
 #[must_use]
@@ -324,6 +392,10 @@ fn service_status_row(state: &SettingsState, look: &KylverLook) -> El {
     )
 }
 
+fn matches_preview(query: &SearchQuery) -> bool {
+    PREVIEW_META.matches(query) || ANCHOR_META.matches(query) || CARD_WIDTH_META.matches(query)
+}
+
 fn layout_section(
     state: &SettingsState,
     look: &KylverLook,
@@ -332,6 +404,9 @@ fn layout_section(
 ) -> Option<El> {
     let mut rows = Vec::new();
 
+    if matches_preview(query) {
+        rows.push(Some(preview::toast_preview_row(state, look)));
+    }
     if ANCHOR_META.matches(query) {
         rows.push(Some(anchor_row(state, look, menu_layer)));
     }
@@ -594,15 +669,26 @@ fn behavior_section(state: &SettingsState, look: &KylverLook, query: &SearchQuer
 fn history_rows(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Vec<Option<El>> {
     let cfg = &state.shell_config.notifications;
     let mut rows = Vec::new();
-    if PERSIST_HISTORY_META.matches(query) {
-        rows.push(Some(behavior_switch(
+    if PERSIST_HISTORY_META.matches(query) || HISTORY_LIMIT_META.matches(query) {
+        rows.push(Some(switch_row(
             look,
             PERSIST_HISTORY_META.row_spec(),
             cfg.persist_history,
-            |next, on| next.persist_history = on,
+            |s, on, tx| {
+                let mut next = s.shell_config.notifications.clone();
+                next.persist_history = on;
+                s.set_notifications_config(next);
+                if !on {
+                    let _ = focus_parent_if_collapsed(
+                        tx,
+                        "settings-switch-notifications-persist-history",
+                        &["notifications-history-limit"],
+                    );
+                }
+            },
         )));
     }
-    if HISTORY_LIMIT_META.matches(query) {
+    if cfg.persist_history && HISTORY_LIMIT_META.matches(query) {
         rows.push(Some(history_limit_row(state, look)));
     }
     rows
@@ -758,4 +844,32 @@ fn unmute_pill(look: &KylverLook, app: &str) -> El {
                 .color(c.text_base),
         )
         .child(look.icon_el(IconName::Close, 12.0, c.text_muted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::InMemorySettingsHost;
+    use std::sync::Arc;
+
+    #[test]
+    fn history_limit_hit_targets_dec_button_at_max_value() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Notifications);
+        state.shell_config.notifications.persist_history = true;
+        state.shell_config.notifications.history_limit = MAX_NOTIFICATION_HISTORY_LIMIT - 20;
+
+        let below = search_hits(&state, &SearchQuery::parse("history limit"))
+            .into_iter()
+            .find(|r| r.id == HISTORY_LIMIT_META.id)
+            .expect("missing history limit hit");
+        assert_eq!(below.focus_key, "notifications-history-limit-inc");
+
+        state.shell_config.notifications.history_limit = MAX_NOTIFICATION_HISTORY_LIMIT;
+        let at_max = search_hits(&state, &SearchQuery::parse("history limit"))
+            .into_iter()
+            .find(|r| r.id == HISTORY_LIMIT_META.id)
+            .expect("missing max history limit hit");
+        assert_eq!(at_max.focus_key, "notifications-history-limit-dec");
+    }
 }

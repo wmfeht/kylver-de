@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="19">
+  <interface name="kylver_shell_manager_v1" version="20">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -353,7 +353,18 @@
       <arg name="layout_id" type="string" summary="registered layout plugin identifier"/>
     </request>
 
-    <request name="retry_resume_window" since="19">
+    <request name="launch_desktop_app_result" since="19">
+      <description summary="report completion of a tracked launch_desktop_app_tracked request">
+        Sent by `kylver-shell` once a `launch_desktop_app_tracked` request has
+        been dispatched or failed to resolve or spawn.
+      </description>
+      <arg name="request_id_lo" type="uint" summary="low 32 bits of the launch request ID"/>
+      <arg name="request_id_hi" type="uint" summary="high 32 bits of the launch request ID"/>
+      <arg name="ok" type="uint" summary="non-zero on success, zero on failure"/>
+      <arg name="error_message" type="string" summary="failure detail (up to 1024 bytes, empty on success)"/>
+    </request>
+
+    <request name="retry_resume_window" since="20">
       <description summary="retry thawing a window whose stash resume failed">
         Asks the compositor to retry thawing the frozen systemd unit retained
         for `(window_id_lo, window_id_hi)` and finish its pending resume or
@@ -645,6 +656,18 @@
       <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
       <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
       <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+    </event>
+
+    <event name="launch_desktop_app_tracked" since="19">
+      <description summary="request the shell to launch a desktop application and report result">
+        Instructs `kylver-shell` to launch the `.desktop` entry identified by
+        `desktop_id` targeting `target_workspace` (1-based) and acknowledge
+        completion via `launch_desktop_app_result` using the same request ID.
+      </description>
+      <arg name="request_id_lo" type="uint" summary="low 32 bits of the launch request ID"/>
+      <arg name="request_id_hi" type="uint" summary="high 32 bits of the launch request ID"/>
+      <arg name="desktop_id" type="string" summary="Desktop entry ID from AppCatalogEntry"/>
+      <arg name="target_workspace" type="uint" summary="1-based workspace where the newly mapped window should open"/>
     </event>
   </interface>
 

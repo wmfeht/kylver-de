@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::geometry::clamp_workspace_count;
+use crate::geometry::{DecorationStyle, clamp_workspace_count};
 use crate::layout_engine::WorkspaceSummary;
 use crate::output::{OutputId, WorkspaceKey};
 
@@ -145,6 +145,15 @@ impl CompositorState {
     #[must_use]
     pub fn is_workspace_floating_layout(&self, workspace: u32) -> bool {
         self.is_workspace_key_floating_layout(WorkspaceKey::new(self.focused_output, workspace))
+    }
+
+    #[must_use]
+    pub fn floating_decoration_style_for_key(&self, key: WorkspaceKey) -> DecorationStyle {
+        if self.is_workspace_key_floating_layout(key) {
+            DecorationStyle::FloatingTitlebar
+        } else {
+            DecorationStyle::TilingBorder
+        }
     }
 
     #[must_use]

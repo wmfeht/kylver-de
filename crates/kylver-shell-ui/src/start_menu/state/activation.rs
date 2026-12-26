@@ -5,61 +5,107 @@
 use kylver_services::launcher::{BuiltInMenuRoute, DisplayRow, LauncherActionKind, MenuKind};
 use rune::Tx;
 
-use super::selection::Pane;
-use super::{QUERY_FIELD_KEY, RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind};
+use super::actions::LaunchContext;
+use super::selection::{Pane, missing_selection_announcement};
+use super::{RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind, recent_notice_copy};
 
-impl StartMenuState {
-    /// Activates the currently selected item in Search, Home, or Browse mode.
-    pub fn activate_selected(&mut self, tx: Option<&mut Tx>) {
-        self.activate_selected_with_confirm(false, tx);
+struct ListTarget {
+    pane: Pane,
+    idx: usize,
+    shift_held: bool,
+}
+
+impl ListTarget {
+    const fn browse(idx: usize, shift_held: bool) -> Self {
+        Self {
+            pane: Pane::Browse,
+            idx,
+            shift_held,
+        }
     }
 
-    /// Activates the currently selected item in Search, Home, or Browse mode, forwarding
-    /// `skip_confirm` (`true` for `Shift+Enter`) to any triggered session/power action.
-    pub fn activate_selected_with_confirm(&mut self, skip_confirm: bool, tx: Option<&mut Tx>) {
-        match self.active_pane() {
+    const fn search(idx: usize, shift_held: bool) -> Self {
+        Self {
+            pane: Pane::Search,
+            idx,
+            shift_held,
+        }
+    }
+}
+
+impl StartMenuState {
+    pub fn activate_selected(&mut self, tx: Option<&mut Tx>) {
+        self.activate_selected_with_shift(false, tx);
+    }
+
+    pub fn activate_selected_with_shift(&mut self, shift_held: bool, tx: Option<&mut Tx>) {
+        let pane = self.active_pane();
+        if let Some(label) = self.missing_selection_label(pane).map(str::to_owned) {
+            self.set_status_hint(missing_selection_announcement(&label));
+            return;
+        }
+        match pane {
             Pane::Search => {
-                self.activate_search_index_with_confirm(self.search_selected, skip_confirm, tx)
+                self.activate_search_index_with_shift(self.search_selected, shift_held, tx)
             }
             Pane::Browse => {
-                self.activate_browse_index_with_confirm(self.browse_selected, skip_confirm, tx)
+                self.activate_browse_index_with_shift(self.browse_selected, shift_held, tx)
             }
-            Pane::Menu => self.activate_tree_row_with_confirm(self.tree_selected, skip_confirm, tx),
+            Pane::Menu => self.activate_tree_row_with_shift(self.tree_selected, shift_held, tx),
             Pane::Pinned => {
-                self.activate_pinned_tile_with_confirm(self.pinned_selected, skip_confirm, tx)
+                self.activate_pinned_tile_with_shift(self.pinned_selected, shift_held, tx)
             }
         }
     }
 
-    /// Activates a row in the Home left-column menu tree.
     pub fn activate_tree_row(&mut self, idx: usize, tx: Option<&mut Tx>) {
-        self.activate_tree_row_with_confirm(idx, false, tx);
+        self.activate_tree_row_with_shift(idx, false, tx);
     }
 
-    /// Activates a row in the Home left-column menu tree, forwarding `skip_confirm` to any
-    /// triggered session/power action.
-    pub fn activate_tree_row_with_confirm(
+    pub fn activate_tree_row_with_shift(
         &mut self,
         idx: usize,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
         let Some(row) = self.tree_rows.get(idx).cloned() else {
             return;
         };
-        self.context_menu = None;
+        self.clear_selection_missing(Pane::Menu);
+        self.clear_context_menu_raw();
         match row.row_kind {
             TreeRowKind::RecentFolder => {
-                self.recent_expanded = !self.recent_expanded;
-                self.rebuild_tree_rows();
-                self.clamp_selections();
+                if self.recent_expanded {
+                    self.collapse_recent(tx);
+                } else {
+                    self.expand_recent();
+                }
             }
             TreeRowKind::RecentFile(file) => {
-                self.open_file_path(&file.path, tx);
+                let ctx = LaunchContext {
+                    item_id: Some(&row.item_id),
+                    label: &file.name,
+                    is_recent: true,
+                    shift_held,
+                };
+                self.open_file_path(&file.path, ctx, tx);
+            }
+            TreeRowKind::RecentNotice(status) => {
+                if recent_notice_copy(status).opens_settings {
+                    self.open_launcher_settings(tx);
+                }
             }
             TreeRowKind::Menu if row.item_id == RELOAD_THEME_ITEM_ID => self.trigger_reload_theme(),
             TreeRowKind::Menu if row.is_folder => self.open_tree_folder(&row, tx),
-            TreeRowKind::Menu => self.execute_launcher_action(row.action_kind, skip_confirm, tx),
+            TreeRowKind::Menu => {
+                let ctx = LaunchContext {
+                    item_id: Some(&row.item_id),
+                    label: &row.label,
+                    is_recent: row.kind == MenuKind::RecentFile,
+                    shift_held,
+                };
+                self.execute_launcher_action(row.action_kind, ctx, tx);
+            }
         }
     }
 
@@ -70,44 +116,38 @@ impl StartMenuState {
                     route @ (BuiltInMenuRoute::Apps
                     | BuiltInMenuRoute::Windows
                     | BuiltInMenuRoute::Recent),
-            } => self.open_route(route.as_str(), tx),
+            } => self.open_route_from_current(route.as_str(), Some(&row.item_id), tx),
             _ => self.enter_menu_folder(&row.target, &row.item_id, tx),
         }
     }
 
-    /// Activates the pinned quick-launch tile at `idx` (`0..=8` correspond to `Ctrl+1..9`).
     pub fn activate_pinned_tile(&mut self, idx: usize, tx: Option<&mut Tx>) {
-        self.activate_pinned_tile_with_confirm(idx, false, tx);
+        self.activate_pinned_tile_with_shift(idx, false, tx);
     }
 
-    /// Activates the pinned quick-launch tile at `idx`, forwarding `skip_confirm` to any
-    /// triggered session/power action.
-    pub fn activate_pinned_tile_with_confirm(
+    pub fn activate_pinned_tile_with_shift(
         &mut self,
         idx: usize,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
-        if let Some(tile) = self.pinned_tiles.get(idx) {
-            let item_id = tile.item_id.clone();
-            self.activate_item_by_id_with_confirm(&item_id, skip_confirm, tx);
+        if let Some(item_id) = self.pinned_tiles.get(idx).map(|tile| tile.item_id.clone()) {
+            self.clear_selection_missing(Pane::Pinned);
+            self.activate_item_by_id_with_shift(&item_id, shift_held, tx);
         }
     }
 
-    /// Activates any item in [`kylver_services::launcher::MenuTree`] by its `item_id`.
     pub fn activate_item_by_id(&mut self, item_id: &str, tx: Option<&mut Tx>) {
-        self.activate_item_by_id_with_confirm(item_id, false, tx);
+        self.activate_item_by_id_with_shift(item_id, false, tx);
     }
 
-    /// Activates any item in [`kylver_services::launcher::MenuTree`] by its `item_id`, forwarding `skip_confirm` to any
-    /// triggered session/power action.
-    pub fn activate_item_by_id_with_confirm(
+    pub fn activate_item_by_id_with_shift(
         &mut self,
         item_id: &str,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         if item_id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
             return;
@@ -117,85 +157,91 @@ impl StartMenuState {
         };
         if entry.is_container() {
             let target = entry.open_target().to_owned();
-            self.open_route(&target, tx);
+            self.open_route_from_current(&target, Some(item_id), tx);
             return;
         }
         if entry.id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
         } else {
-            self.execute_launcher_action(entry.action_kind, skip_confirm, tx);
+            let ctx = LaunchContext {
+                item_id: Some(&entry.id),
+                label: &entry.label,
+                is_recent: entry.kind == MenuKind::RecentFile,
+                shift_held,
+            };
+            self.execute_launcher_action(entry.action_kind, ctx, tx);
         }
     }
 
-    /// Activates a row in the [`super::ViewMode::Browse`] list.
     pub fn activate_browse_index(&mut self, idx: usize, tx: Option<&mut Tx>) {
-        self.activate_browse_index_with_confirm(idx, false, tx);
+        self.activate_browse_index_with_shift(idx, false, tx);
     }
 
-    /// Activates a row in the [`super::ViewMode::Browse`] list, forwarding `skip_confirm` to any
-    /// triggered session/power action.
-    pub fn activate_browse_index_with_confirm(
+    pub fn activate_browse_index_with_shift(
         &mut self,
         idx: usize,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
-        let row = self.browse_rows.get(idx).cloned();
-        self.activate_display_row(row, skip_confirm, tx);
+        self.activate_list_row(ListTarget::browse(idx, shift_held), tx);
     }
 
-    /// Activates a row in the full-width ranked search list.
     pub fn activate_search_index(&mut self, idx: usize, tx: Option<&mut Tx>) {
-        self.activate_search_index_with_confirm(idx, false, tx);
+        self.activate_search_index_with_shift(idx, false, tx);
     }
 
-    /// Activates a row in the full-width ranked search list, forwarding `skip_confirm` to any
-    /// triggered session/power action.
-    pub fn activate_search_index_with_confirm(
+    pub fn activate_search_index_with_shift(
         &mut self,
         idx: usize,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
-        let row = self.search_rows.get(idx).map(|entry| entry.row.clone());
-        self.activate_display_row(row, skip_confirm, tx);
+        self.activate_list_row(ListTarget::search(idx, shift_held), tx);
+    }
+
+    fn activate_list_row(&mut self, target: ListTarget, tx: Option<&mut Tx>) {
+        let row = match target.pane {
+            Pane::Browse => self.browse_rows.get(target.idx).cloned(),
+            Pane::Search => self.search_rows.get(target.idx).map(|e| e.row.clone()),
+            Pane::Menu | Pane::Pinned => None,
+        };
+        let Some(row) = row else {
+            return;
+        };
+        self.clear_selection_missing(target.pane);
+        self.activate_display_row(Some(row), target.shift_held, tx);
     }
 
     fn activate_display_row(
         &mut self,
         row: Option<DisplayRow>,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
         let Some(row) = row else {
             return;
         };
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         if row.item_id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
             return;
         }
         if matches!(row.kind, MenuKind::Menu | MenuKind::Link) {
+            let origin_item_id = row.item_id;
             let target = if row.target.is_empty() {
-                row.item_id
+                origin_item_id.clone()
             } else {
                 row.target
             };
-            let prev = self.active_menu.clone();
-            let mut stack = std::mem::take(&mut self.nav_stack);
-            if stack.last().map(String::as_str) != Some(prev.as_str()) {
-                stack.push(prev);
-            }
-            self.query.clear();
-            self.enter_browse_route(&target, stack);
-            self.browse_selected = 0;
-            self.active_route_key = Some(self.current_route_key());
-            self.rebuild_all();
-            if let Some(tx) = tx {
-                tx.focus(QUERY_FIELD_KEY, true);
-            }
+            self.push_browse_from_row(&target, &origin_item_id, tx);
             return;
         }
-        self.execute_launcher_action(row.action_kind, skip_confirm, tx);
+        let ctx = LaunchContext {
+            item_id: Some(&row.item_id),
+            label: &row.label,
+            is_recent: row.kind == MenuKind::RecentFile,
+            shift_held,
+        };
+        self.execute_launcher_action(row.action_kind, ctx, tx);
     }
 }

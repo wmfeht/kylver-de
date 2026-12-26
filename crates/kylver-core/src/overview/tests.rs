@@ -3,6 +3,7 @@
 use super::*;
 
 mod matching;
+mod viewport_fit;
 
 fn sample_window(
     id: u64,
@@ -14,6 +15,7 @@ fn sample_window(
         id: WindowId(id),
         workspace: ws,
         output_name: Some("DP-1".to_owned()),
+        stash_origin_output_missing: false,
         width: w,
         height: h,
         title: title.to_owned(),
@@ -34,12 +36,14 @@ fn layout_input(sections: Vec<GlobalOverviewSectionInput>) -> GlobalOverviewLayo
         sections,
         app_catalog: &[],
         filter_query: "",
+        stash_only: false,
         selected: None,
         hovered: None,
         output_size: Size::new(1280, 720),
         top_inset: 32,
         output_count: 1,
         origin_workspace: 1,
+        preview_workspace: None,
         camera_x: 0.0,
         camera_y: 0.0,
         manual_pan: false,
@@ -172,7 +176,7 @@ fn global_layout_enforces_uniform_square_aspect_fit_vertical_centering_and_zero_
     assert_section_headers(&layout);
     assert_square_previews(&layout);
     // Active section (WORKSPACE 2) must be vertically centered in viewport!
-    let avail_top = 32.0 + OVERVIEW_TOP_MARGIN;
+    let avail_top = 32.0 + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
     let avail_h = 1080.0 - OVERVIEW_BOTTOM_MARGIN - avail_top;
     let viewport_mid = avail_top + avail_h * 0.5;
     let ws2_top = layout.sections[1].rect.y;
@@ -290,7 +294,57 @@ fn filtered_row_hides_sections_ranks_descending_and_triggers_ghost_apps_on_weak_
     );
     let cards = &strong_layout.cards;
     assert_eq!(cards[0].origin_badge.as_deref(), Some("WS 1"));
-    assert_eq!(cards[1].origin_badge.as_deref(), Some("STASH"));
+    assert_eq!(cards[1].origin_badge.as_deref(), Some("From WS 2"));
+}
+
+#[test]
+fn stashed_origin_badges_preserve_display_and_workspace_across_modes() {
+    let mut win_dp2 = stashed(sample_window(
+        2,
+        2,
+        (1280.0, 720.0),
+        ("Design Doc", "org.example.doc"),
+    ));
+    win_dp2.output_name = Some("DP-2".to_owned());
+
+    let sections = vec![GlobalOverviewSectionInput {
+        kind: OverviewSectionKind::Stash,
+        windows: vec![win_dp2.clone()],
+    }];
+    let multi_grid = compute_global_overview_layout(&GlobalOverviewLayoutInput {
+        output_count: 2,
+        ..layout_input(sections.clone())
+    });
+    assert_eq!(
+        multi_grid.cards[0].origin_badge.as_deref(),
+        Some("From DP-2 · WS 2")
+    );
+    let multi_filt = compute_global_overview_layout(&GlobalOverviewLayoutInput {
+        output_count: 2,
+        filter_query: "design",
+        ..layout_input(sections.clone())
+    });
+    assert_eq!(
+        multi_filt.cards[0].origin_badge.as_deref(),
+        Some("From DP-2 · WS 2")
+    );
+
+    let single_grid = compute_global_overview_layout(&layout_input(sections));
+    assert_eq!(
+        single_grid.cards[0].origin_badge.as_deref(),
+        Some("From WS 2")
+    );
+
+    win_dp2.stash_origin_output_missing = true;
+    let missing_sections = vec![GlobalOverviewSectionInput {
+        kind: OverviewSectionKind::Stash,
+        windows: vec![win_dp2],
+    }];
+    let missing_grid = compute_global_overview_layout(&layout_input(missing_sections));
+    assert_eq!(
+        missing_grid.cards[0].origin_badge.as_deref(),
+        Some("From DP-2 · WS 2")
+    );
 }
 
 #[test]
@@ -361,7 +415,7 @@ fn tall_section_centers_selected_row_and_manual_scroll_clamps_to_overscroll_boun
     );
 
     // Verify selected row 2 is vertically centered in `[avail_top, out_h - bottom_margin]`.
-    let avail_top = 32.0 + OVERVIEW_TOP_MARGIN;
+    let avail_top = 32.0 + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
     let avail_h = 720.0 - OVERVIEW_BOTTOM_MARGIN - avail_top;
     let viewport_mid = avail_top + avail_h * 0.5;
     let row2_top = lay_r2.cards[9].cell_rect.y;
@@ -525,4 +579,202 @@ fn global_layout_sanitizes_non_finite_inputs_and_deduplicates_ghost_desktop_ids(
         ],
         "duplicate desktop_id must be deduplicated without wasting ghost card slots"
     );
+}
+
+fn rect_center(rect: Rect) -> (f32, f32) {
+    (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5)
+}
+
+fn four_blank_margin_points(card: &OverviewCardGeometry) -> [(&'static str, f32, f32); 4] {
+    let cell = card.cell_rect;
+    let vis = card.visual_rect;
+    let (vis_cx, vis_cy) = rect_center(vis);
+    [
+        ("top", vis_cx, (cell.y + vis.y) * 0.5),
+        (
+            "bottom",
+            vis_cx,
+            (vis.y + vis.height + cell.y + cell.height) * 0.5,
+        ),
+        ("left", (cell.x + vis.x) * 0.5, vis_cy),
+        (
+            "right",
+            (vis.x + vis.width + cell.x + cell.width) * 0.5,
+            vis_cy,
+        ),
+    ]
+}
+
+fn assert_window_card_margins(
+    layout: &GlobalOverviewLayout,
+    card: &OverviewCardGeometry,
+    scroll: (f32, f32),
+) {
+    let (sx, sy) = scroll;
+    let expected = Some(card.item.clone());
+    for (side, cx, cy) in four_blank_margin_points(card) {
+        assert!(card.cell_rect.contains(cx, cy), "{side} inside cell");
+        assert!(!card.visual_rect.contains(cx, cy), "{side} outside visual");
+        assert!(!card.label_rect.contains(cx, cy), "{side} outside label");
+        assert_eq!(
+            layout.hit_test_card_or_label_scrolled(sx, sy, cx - sx, cy - sy),
+            None,
+            "{:?} {side} margin must not hit",
+            card.item
+        );
+    }
+    let (vx, vy) = rect_center(card.visual_rect);
+    let (lx, ly) = rect_center(card.label_rect);
+    assert_eq!(
+        layout.hit_test_card_or_label_scrolled(sx, sy, vx - sx, vy - sy),
+        expected
+    );
+    assert_eq!(
+        layout.hit_test_card_or_label_scrolled(sx, sy, lx - sx, ly - sy),
+        expected
+    );
+}
+
+fn assert_ghost_card_target(
+    layout: &GlobalOverviewLayout,
+    card: &OverviewCardGeometry,
+    scroll: (f32, f32),
+) {
+    let (sx, sy) = scroll;
+    let expected = Some(card.item.clone());
+    for (side, cx, cy) in four_blank_margin_points(card) {
+        assert!(card.cell_rect.contains(cx, cy), "{side} inside cell");
+        assert!(!card.visual_rect.contains(cx, cy), "{side} outside icon");
+        assert_eq!(
+            layout.hit_test_card_or_label_scrolled(sx, sy, cx - sx, cy - sy),
+            expected,
+            "ghost card {side} margin must stay clickable"
+        );
+    }
+    let (vx, vy) = rect_center(card.visual_rect);
+    let (lx, ly) = rect_center(card.label_rect);
+    assert_eq!(
+        layout.hit_test_card_or_label_scrolled(sx, sy, vx - sx, vy - sy),
+        expected
+    );
+    assert_eq!(
+        layout.hit_test_card_or_label_scrolled(sx, sy, lx - sx, ly - sy),
+        expected
+    );
+}
+
+#[test]
+fn blank_margins_exclude_window_cards_and_preserve_ghost_launch_targets() {
+    let sections = vec![
+        GlobalOverviewSectionInput {
+            kind: OverviewSectionKind::Workspace {
+                workspace: 1,
+                output_name: Some("DP-1".to_owned()),
+                is_active: true,
+            },
+            windows: vec![
+                sample_window(1, 1, (1280.0, 720.0), ("Documentation", "docs")),
+                sample_window(2, 1, (600.0, 1080.0), ("Portrait Tool", "tool")),
+            ],
+        },
+        GlobalOverviewSectionInput {
+            kind: OverviewSectionKind::Stash,
+            windows: vec![
+                stashed(sample_window(3, 1, (1280.0, 720.0), ("Music", "music"))),
+                stashed(sample_window(4, 1, (600.0, 1080.0), ("Notes", "notes"))),
+            ],
+        },
+    ];
+    let selected = OverviewItemId::Window(WindowId(1));
+    let layout = compute_global_overview_layout(&GlobalOverviewLayoutInput {
+        selected: Some(&selected),
+        ..layout_input(sections.clone())
+    });
+    for scroll in [
+        (layout.camera_x, layout.camera_y),
+        (layout.camera_x, layout.camera_y + 120.0),
+    ] {
+        for card in &layout.cards {
+            assert_window_card_margins(&layout, card, scroll);
+        }
+    }
+
+    let catalog = vec![sample_app("gimp", "GIMP", "gimp", &["image"])];
+    let filtered = compute_global_overview_layout(&GlobalOverviewLayoutInput {
+        app_catalog: &catalog,
+        filter_query: "gi",
+        ..layout_input(sections)
+    });
+    let ghost = filtered
+        .cards
+        .iter()
+        .find(|c| matches!(c.item, OverviewItemId::GhostApp(_)))
+        .expect("ghost launch card");
+    for scroll in [
+        (filtered.camera_x, filtered.camera_y),
+        (filtered.camera_x + 80.0, filtered.camera_y),
+    ] {
+        assert_ghost_card_target(&filtered, ghost, scroll);
+    }
+}
+
+#[test]
+fn previewing_empty_workspace_distinguishes_origin_and_centers_preview() {
+    let sections = vec![
+        GlobalOverviewSectionInput {
+            kind: OverviewSectionKind::Workspace {
+                workspace: 1,
+                output_name: Some("DP-1".to_owned()),
+                is_active: true,
+            },
+            windows: vec![sample_window(1, 1, (1280.0, 720.0), ("Origin", "foot"))],
+        },
+        GlobalOverviewSectionInput {
+            kind: OverviewSectionKind::Workspace {
+                workspace: 2,
+                output_name: Some("DP-1".to_owned()),
+                is_active: false,
+            },
+            windows: Vec::new(),
+        },
+        GlobalOverviewSectionInput {
+            kind: OverviewSectionKind::Workspace {
+                workspace: 3,
+                output_name: Some("DP-1".to_owned()),
+                is_active: false,
+            },
+            windows: vec![sample_window(3, 3, (1280.0, 720.0), ("Other", "firefox"))],
+        },
+    ];
+    let preview = compute_global_overview_layout(&GlobalOverviewLayoutInput {
+        output_size: Size::new(1920, 1080),
+        origin_workspace: 1,
+        preview_workspace: Some(2),
+        ..layout_input(sections.clone())
+    });
+    assert_eq!(preview.sections[0].badge.as_deref(), Some("ORIGIN"));
+    assert!(!preview.sections[0].is_preview);
+    assert_eq!(preview.sections[1].badge.as_deref(), Some("PREVIEW"));
+    assert!(preview.sections[1].is_preview);
+    assert!(preview.sections[1].is_empty_placeholder);
+    assert_eq!(preview.sections[2].badge, None);
+    assert!(!preview.sections[2].is_preview);
+
+    let avail_top = 32.0 + OVERVIEW_FILTER_HUD_INSET + OVERVIEW_TOP_MARGIN;
+    let avail_h = 1080.0 - OVERVIEW_BOTTOM_MARGIN - avail_top;
+    let viewport_mid = avail_top + avail_h * 0.5;
+    let ws2_top = preview.sections[1].rect.y;
+    let ws2_bottom =
+        ws2_top + SECTION_HEADER_HEIGHT + SECTION_HEADER_GAP + EMPTY_SECTION_PLACEHOLDER_HEIGHT;
+    let ws2_mid_screen = (ws2_top + ws2_bottom) * 0.5 - preview.camera_y;
+    assert!((ws2_mid_screen - viewport_mid).abs() < 0.5);
+
+    let same_origin = compute_global_overview_layout(&GlobalOverviewLayoutInput {
+        output_size: Size::new(1920, 1080),
+        origin_workspace: 1,
+        preview_workspace: Some(1),
+        ..layout_input(sections)
+    });
+    assert_eq!(same_origin.sections[0].badge.as_deref(), Some("ACTIVE"));
+    assert!(!same_origin.sections[0].is_preview);
 }

@@ -709,10 +709,6 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 		hero_subtitle = "Unavailable"
 	elseif not powered then
 		hero_subtitle = "Off"
-	elseif discovering and #connected > 0 then
-		hero_subtitle = string.format("%d connected · Scanning…", #connected)
-	elseif discovering then
-		hero_subtitle = "Scanning…"
 	elseif #connected > 0 then
 		hero_subtitle = string.format("%d connected", #connected)
 	else
@@ -965,9 +961,9 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 			ui.section_header({
 				width = row_width,
 				title = "Available",
-				trailing = ui.text(if discovering then "Scanning…" else tostring(#available), {
+				trailing = ui.text(tostring(#available), {
 					font_size = 11,
-					color = if discovering then "accent" else "text.muted",
+					color = "text.muted",
 				}),
 			})
 		)
@@ -978,7 +974,7 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 		else
 			table.insert(
 				sec,
-				ui.text("Searching for nearby Bluetooth devices…", {
+				ui.text("No nearby devices yet", {
 					key = "bt_scanning_hint",
 					font_size = 11,
 					color = "text.muted",

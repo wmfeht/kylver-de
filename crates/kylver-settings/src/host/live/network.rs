@@ -58,6 +58,18 @@ pub(in crate::host) fn network_disconnect(
     host.shell_action("network-disconnect", args)
 }
 
+pub(in crate::host) fn network_connect_device(host: &LiveSettingsHost, iface: &str) -> HostResult {
+    let trimmed = iface.trim();
+    if trimmed.is_empty() {
+        return Err("Network interface name must not be empty".to_owned());
+    }
+    host.shell_action("network-connect-device", vec![trimmed.to_owned()])
+}
+
+pub(in crate::host) const fn network_mutations_async(_host: &LiveSettingsHost) -> bool {
+    true
+}
+
 pub(in crate::host) fn network_forget(host: &LiveSettingsHost, uuid: &str) -> HostResult {
     let trimmed = uuid.trim();
     if trimmed.is_empty() {

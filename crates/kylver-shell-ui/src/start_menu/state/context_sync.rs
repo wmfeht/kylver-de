@@ -4,7 +4,9 @@
 
 use kylver_kit::fonts::{ShellFonts, shell_fonts};
 use kylver_services::launcher::{LauncherSnapshot, OpenWindowEntry};
-use kylver_services::{BarPosition, LauncherConfig, ServiceSlice, ShellSnapshot};
+use kylver_services::{
+    BarPosition, LauncherConfig, ServiceSlice, ShellSnapshot, power_confirm_extension_overrides,
+};
 use kylver_shell_core::SurfaceContext;
 use rune::Tx;
 
@@ -56,6 +58,8 @@ impl StartMenuState {
             snapshot.config.launcher.clone(),
         );
         state.active_theme_name = active_theme_slug_from_snapshot(snapshot);
+        state.power_confirm_overrides =
+            power_confirm_extension_overrides(&snapshot.config.extensions);
         state.bar_top_inset = compute_bar_top_inset(snapshot);
         state.launcher_shortcut = resolve_launcher_shortcut(&snapshot.keybinds);
         state.last_slices = Some(snapshot.slices);
@@ -72,7 +76,7 @@ impl StartMenuState {
     /// Synchronizes theme, launcher config, apps, open windows, recent files, pins, visibility,
     /// and Rune typography font families from an updated [`SurfaceContext`]. Returns `true` when
     /// state changed and requires redraw.
-    pub fn apply_context_with_tx(&mut self, ctx: &SurfaceContext, tx: Option<&mut Tx>) -> bool {
+    pub fn apply_context_with_tx(&mut self, ctx: &SurfaceContext, mut tx: Option<&mut Tx>) -> bool {
         let mut changes = Changes {
             redraw: self.visible != ctx.visible,
             dismiss_menu: self.visible && !ctx.visible,
@@ -95,7 +99,7 @@ impl StartMenuState {
         let prev_top_inset = self.effective_top_inset();
 
         if theme_changed || config_changed {
-            changes.redraw |= self.sync_appearance(snap, prev.is_none(), tx);
+            changes.redraw |= self.sync_appearance(snap, prev.is_none(), tx.as_deref_mut());
             changes.redraw |= theme_changed;
         }
         if config_changed {
@@ -109,7 +113,7 @@ impl StartMenuState {
             self.close_context_menu();
         }
         if changes.redraw {
-            self.rebuild_after_sync();
+            self.rebuild_after_sync(launcher_changed, tx);
         }
         changes.redraw
     }
@@ -145,6 +149,11 @@ impl StartMenuState {
             self.config = next;
             changes.redraw = true;
         }
+        let next_overrides = power_confirm_extension_overrides(&snap.config.extensions);
+        if self.power_confirm_overrides != next_overrides {
+            self.power_confirm_overrides = next_overrides;
+            changes.redraw = true;
+        }
     }
 
     fn layout_changed(&self, next: &LauncherConfig) -> bool {
@@ -161,34 +170,48 @@ impl StartMenuState {
         let next = launcher_from_snapshot(snap);
         if self.launcher != next {
             changes.dismiss_menu |= self.context_target_shifted(&next);
+            if self
+                .last_removed_pin
+                .as_ref()
+                .is_some_and(|undo| next.pins.is_pinned(&undo.removed.id))
+            {
+                self.clear_status_hint();
+            }
             self.launcher = next;
             changes.redraw = true;
         }
     }
 
-    fn rebuild_after_sync(&mut self) {
+    fn rebuild_after_sync(&mut self, launcher_changed: bool, tx: Option<&mut Tx>) {
         let prev_search_rows =
             (self.is_searching() && self.context_menu.is_some()).then(|| self.search_rows.clone());
+        let saved = self.capture_selections();
+        self.reset_missing_menu_folder();
+        let outcome = self.rebuild_and_restore(saved);
+        let should_scroll = self.should_scroll_after_sync(launcher_changed, outcome);
+        if let Some(tx) = tx.filter(|_| should_scroll) {
+            self.scroll_active_selection(tx);
+        }
+        if prev_search_rows.is_some_and(|prev| prev != self.search_rows) {
+            self.clear_context_menu_raw();
+        }
+    }
+
+    fn reset_missing_menu_folder(&mut self) {
         if self.menu_folder != "root" && self.launcher.menu_tree.get(&self.menu_folder).is_none() {
             self.menu_folder = "root".to_owned();
             self.menu_stack.clear();
-            self.context_menu = None;
+            self.menu_scroll_stack.clear();
+            self.clear_context_menu_raw();
         }
-        let selected = self
-            .selected_search_row()
-            .map(|entry| entry.row.item_id.clone());
-        self.rebuild_all();
-        if let Some(id) = selected
-            && let Some(index) = self
-                .search_rows
-                .iter()
-                .position(|entry| entry.row.item_id == id)
-        {
-            self.search_selected = index;
-        }
-        if prev_search_rows.is_some_and(|prev| prev != self.search_rows) {
-            self.context_menu = None;
-        }
+    }
+
+    fn should_scroll_after_sync(
+        &self,
+        launcher_changed: bool,
+        outcome: super::selection::ReconcileOutcome,
+    ) -> bool {
+        self.visible && outcome.active_survived && (launcher_changed || outcome.active_moved)
     }
 
     /// Returns the effective top padding inset in logical pixels applied above the launcher panel,

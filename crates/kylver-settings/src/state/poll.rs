@@ -88,13 +88,14 @@ impl SettingsState {
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let mut changed = font_picker::drain_loaded(self, tx);
         changed |= self.drain_bluetooth_completions();
+        changed |= self.drain_network_device_completions();
 
         if self.tick_display_revert_countdown(Instant::now()) {
             changed = true;
         }
 
-        if self.recording_keybind.is_some() && self.has_focused_text_input() {
-            self.recording_keybind = None;
+        if self.is_recording_shortcut() && self.has_focused_text_input() {
+            self.cancel_recording_keybind();
             changed = true;
         }
 
@@ -104,8 +105,7 @@ impl SettingsState {
             changed = true;
         }
 
-        if let Some(target_key) = self.pending_scroll_target.take() {
-            tx.scroll_into_view_in("settings-page-scroll", &target_key);
+        if self.flush_pending_page_scroll(tx) {
             changed = true;
         }
 
@@ -136,12 +136,12 @@ impl SettingsState {
         changed |= self.poll_field(
             tx,
             |s| &mut s.window_inner_gap,
-            appearance::apply_window_inner_gap,
+            pages::windows::apply_window_inner_gap,
         );
         changed |= self.poll_field(
             tx,
             |s| &mut s.window_outer_gap,
-            appearance::apply_window_outer_gap,
+            pages::windows::apply_window_outer_gap,
         );
         changed |= self.poll_field(tx, |s| &mut s.roundness_field, appearance::apply_roundness);
         changed |= self.poll_field(
@@ -200,7 +200,7 @@ impl SettingsState {
         changed |= self.poll_field(
             tx,
             |s| &mut s.menu_backdrop_dim,
-            appearance::apply_menu_backdrop_dim,
+            pages::launcher::apply_menu_backdrop_dim,
         );
         changed |= self.poll_field(
             tx,

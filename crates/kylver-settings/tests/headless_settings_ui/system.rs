@@ -11,9 +11,34 @@ use kylver_settings::{
 fn single_instance_socket_round_trip_in_tempdir() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let sock = dir.path().join("kylver-settings.sock");
-    let (server, _rx) = SingleInstanceServer::bind_at(sock.clone()).expect("bind");
+    let (server, rx) = SingleInstanceServer::bind_at(sock.clone()).expect("bind");
+    let worker = std::thread::spawn(move || {
+        let mut pages = Vec::new();
+        let mut ev_loop: calloop::EventLoop<Vec<Option<String>>> =
+            calloop::EventLoop::try_new().expect("event loop");
+        ev_loop
+            .handle()
+            .insert_source(rx, |ev, _, out| {
+                if let calloop::channel::Event::Msg(pending) = ev {
+                    out.push(pending.request.page.clone());
+                    pending.acknowledge(Ok(()));
+                }
+            })
+            .expect("insert channel");
+        for _ in 0..20 {
+            let _ = ev_loop.dispatch(std::time::Duration::from_millis(15), &mut pages);
+            if pages.len() >= 2 {
+                break;
+            }
+        }
+        pages
+    });
     assert!(try_focus_existing_at(&sock, Some("appearance")));
     assert!(try_focus_existing_at(&sock, None));
+    assert_eq!(
+        worker.join().expect("ack worker"),
+        vec![Some("appearance".to_owned()), None]
+    );
     drop(server);
     assert!(!try_focus_existing_at(&sock, Some("appearance")));
 }
@@ -99,7 +124,7 @@ fn check_editor_fallback(state: &mut SettingsState) {
 
 #[test]
 fn about_page_diagnostics_paths_reload_all_and_two_step_reset_confirmation() {
-    let (host, mut rt) = open_page(SettingsPage::About);
+    let (host, mut rt) = open_page(SettingsPage::System);
 
     // 1. Extension health counts & path editor handoff.
     let (active, disabled, errors) = rt.inspect_state(|s| {
@@ -137,7 +162,7 @@ fn about_page_diagnostics_paths_reload_all_and_two_step_reset_confirmation() {
 
 #[test]
 fn about_page_offline_extensions_and_partial_reload_retry() {
-    let (host, mut rt) = open_page(SettingsPage::About);
+    let (host, mut rt) = open_page(SettingsPage::System);
 
     verify_offline_configured_badges(&mut rt);
     verify_partial_reload_report_and_retry(&host, &mut rt);
@@ -466,7 +491,7 @@ fn startup_page_system_override_reenable_add_custom_and_delete_user_app() {
         state.open_startup_add_form();
         true
     });
-    assert!(rt.inspect_state(|s| s.startup_add_open));
+    assert!(rt.inspect_state(|s| s.startup.add_open));
     let _ = step_expect_frame(&mut rt, "startup add form open");
 
     let mut created = false;
@@ -481,7 +506,7 @@ fn startup_page_system_override_reenable_add_custom_and_delete_user_app() {
         true
     });
     assert!(created);
-    assert!(!rt.inspect_state(|s| s.startup_add_open));
+    assert!(!rt.inspect_state(|s| s.startup.add_open));
     let user_entry = host
         .list_autostart()
         .into_iter()

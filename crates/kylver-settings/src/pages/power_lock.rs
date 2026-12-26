@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use kylver_kit::KylverLook;
 use kylver_services::{BatteryState, IdleConfig};
-use rune::{El, Tx};
+use rune::{El, Tx, col};
 
 use crate::controls::{
     BadgeTone, OwnedSegmentChoice, PickHandler, RowSpec, badge_pill, group_card, option_row,
@@ -15,14 +15,16 @@ use crate::controls::{
 };
 
 use crate::search::{SearchMeta, SearchQuery};
+use crate::search_results::SearchResult;
 use crate::state::SettingsState;
 
 mod actions;
 mod battery;
 mod idle;
+mod lock_keys;
 
 /// Searchable keywords for global settings search across the Power & Lock page.
-pub const SEARCH_KEYWORDS: &str = "power lock lock screen profile balanced performance saver battery health charge limit threshold lid close clamshell ac power button idle pipeline dim screensaver dpms display off suspend sleep stay awake inhibitor lockscreen clock media blur";
+pub const SEARCH_KEYWORDS: &str = "power lock lock screen profile balanced performance saver battery health charge limit threshold lid close clamshell ac power button idle pipeline dim screensaver dpms display off suspend sleep stay awake inhibitor lockscreen clock media blur volume mute playback brightness keybinds";
 
 const POWER_PROFILE_META: SearchMeta = SearchMeta::new(
     "power-profile",
@@ -68,6 +70,16 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
 }
 
 #[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = battery::search_hits(state, query);
+    hits.extend(idle::search_hits(state, query));
+    hits
+}
+
+#[must_use]
 pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     query.is_empty()
         || POWER_PROFILE_META.matches(query)
@@ -76,6 +88,7 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
         || actions::matches_query(query)
         || idle::matches_query(state, query)
         || LOCK_METAS.iter().any(|meta| meta.matches(query))
+        || lock_keys::matches_query(query)
 }
 
 fn profile_matches(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -136,6 +149,19 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         "power-lock-card",
         lock_appearance_section(state, look, &query),
     );
+    if let Some(card) = lock_keys::section(state, look, &query) {
+        out.push(
+            col()
+                .key("power-lock-keys-section")
+                .w_full()
+                .min_w(0.0)
+                .child(
+                    section_heading(look, "LOCK SCREEN KEY PERMISSIONS", out.is_empty())
+                        .key("power-lock-keys-heading"),
+                )
+                .child(card.key("power-lock-keys-card")),
+        );
+    }
     out
 }
 
@@ -426,23 +452,24 @@ mod tests {
             Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
         let mut state = SettingsState::new(trait_host, SettingsPage::PowerLock);
 
-        // Laptop fixture has battery + charge limit -> renders all 5 sections (10 elements).
+        // Laptop fixture has battery + charge limit -> renders all 6 sections
+        // (5 heading+card pairs + 1 grouped lock-keys section).
         assert!(state.power_lock.power.battery.is_present);
         assert!(state.power_lock.charge_limit_supported);
         let mut menu_layer = Vec::new();
         let laptop_els = build(&state, &mut menu_layer);
         assert_eq!(
             laptop_els.len(),
-            10,
-            "laptop Power & Lock page must render 5 heading+card sections"
+            11,
+            "laptop Power & Lock page must render all 6 sections"
         );
 
-        // Desktop without battery omits BATTERY & HEALTH cleanly -> 4 sections (8 elements).
+        // Desktop without battery omits BATTERY & HEALTH cleanly -> 5 sections.
         state.power_lock.power.battery.is_present = false;
         let desktop_els = build(&state, &mut menu_layer);
         assert_eq!(
             desktop_els.len(),
-            8,
+            9,
             "desktop without battery must omit BATTERY & HEALTH cleanly"
         );
 

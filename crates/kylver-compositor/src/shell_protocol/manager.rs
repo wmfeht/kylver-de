@@ -30,7 +30,7 @@ pub(super) fn bound(state: &mut KylverState, client: &Client, manager: KylverShe
     );
     state.shell.register_manager(client_id, manager.clone());
 
-    let snapshot = state.compositor_snapshot();
+    let snapshot = state.shell_compositor_snapshot();
     if let Ok(json) = serde_json::to_string(&snapshot) {
         state.shell.broadcast_state_snapshot(json);
     }
@@ -92,7 +92,7 @@ pub(super) fn destroyed(
     client_id: ClientId,
     resource: &KylverShellManagerV1,
 ) {
-    disconnect(state, resource);
+    disconnect(state, &client_id, resource);
     let pruned = state.shell.remove_panels_for_client(&client_id);
     if !pruned.is_empty() {
         let removed_hdr_popover = pruned.iter().any(|p| p.panel_key == HDR_POPOVER_PANEL_KEY);
@@ -112,12 +112,18 @@ pub(super) fn destroyed(
     state.sync_shell_exclusive_zone();
     state.sync_shell_keyboard_focus();
     state.refresh_pointer_focus(state.elapsed_ms());
+    state.refresh_overview_hover_from_pointer();
     state.recompute_idle_inhibition(Instant::now());
     state.needs_redraw = true;
 }
 
-pub(super) fn disconnect(state: &mut KylverState, resource: &KylverShellManagerV1) {
+pub(super) fn disconnect(
+    state: &mut KylverState,
+    client_id: &ClientId,
+    resource: &KylverShellManagerV1,
+) {
     state.shell.remove_manager(resource);
+    state.on_shell_launch_client_disconnected(client_id);
     if !state.shell.is_connected() {
         state.on_shell_activity_disconnected();
     }
@@ -135,7 +141,11 @@ fn toggle_float(state: &mut KylverState, id: WindowId) {
     }
 }
 
-fn handle_hdr_command(state: &mut KylverState, request: kylver_shell_manager_v1::Request) {
+fn handle_hdr_or_launch_command(
+    state: &mut KylverState,
+    client: &Client,
+    request: kylver_shell_manager_v1::Request,
+) {
     use kylver_shell_manager_v1::Request::*;
     match request {
         SetWindowHdr {
@@ -182,6 +192,19 @@ fn handle_hdr_command(state: &mut KylverState, request: kylver_shell_manager_v1:
             window_id_hi,
             bypass,
         } => hdr::set_hdr_ab_compare(state, (window_id_lo, window_id_hi), bypass != 0),
+        LaunchDesktopAppResult {
+            request_id_lo,
+            request_id_hi,
+            ok,
+            error_message,
+        } => state.on_shell_launch_desktop_app_result(
+            &client.id(),
+            crate::state::ShellLaunchResult {
+                request_id: unpack_u64(request_id_lo, request_id_hi),
+                ok: ok != 0,
+                error_message: &error_message,
+            },
+        ),
         _ => {}
     }
 }
@@ -257,7 +280,7 @@ fn handle_command(
         SyncActivitySnapshot { json_payload } => {
             payloads::sync_activity(state, client, &json_payload)
         }
-        other => handle_hdr_command(state, other),
+        other => handle_hdr_or_launch_command(state, client, other),
     }
 }
 

@@ -36,6 +36,7 @@ mod layouts;
 mod overview;
 mod rules;
 mod session;
+mod settings_stash;
 mod sync;
 mod workflows;
 

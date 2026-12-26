@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, mpsc};
 
-use kylver_services::SessionPowerAction;
+use kylver_services::{RemovedPin, SessionPowerAction};
 
 use super::{DpmsMode, KeyboardMode, LogicalRect};
 
@@ -78,10 +78,12 @@ pub enum ShellAction {
     },
     /// Open a local file or directory path via `xdg-open`.
     OpenFile(String),
+    RemoveRecentFile(String),
     /// Pin a launcher item identifier in `pins.toml`.
     PinItem(String),
     /// Unpin a launcher item identifier in `pins.toml`.
     UnpinItem(String),
+    RestorePin(RemovedPin),
     /// Apply a named bundled theme preset locally in `ServiceHub`.
     ApplyThemePreset(String),
     /// Open a standalone Luau modal extension by ID or command alias (e.g.

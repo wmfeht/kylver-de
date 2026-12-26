@@ -31,8 +31,9 @@ impl ServiceHubInner {
         // A committed change can match an active preview or be hidden by the shell tone.
         let previous = self.theme.committed_snapshot();
         let base = self.theme.reload();
-        let committed_changed =
-            previous.active_preset != base.active_preset || previous.tokens != base.tokens;
+        let committed_changed = previous.active_preset != base.active_preset
+            || previous.tokens != base.tokens
+            || previous.wallpaper_config != base.wallpaper_config;
         let (next, theme_changed) = self.publish_shell_theme(base, false);
         if theme_changed {
             self.icon_cache.invalidate();
@@ -54,6 +55,7 @@ impl ServiceHubInner {
             changed = force
                 || snap.theme.tokens != next.tokens
                 || snap.theme.active_preset != next.active_preset
+                || snap.theme.wallpaper_config != next.wallpaper_config
                 || decoration_content_changed(&snap.decoration, &decoration);
             if changed {
                 snap.theme = next.clone();
@@ -281,6 +283,12 @@ impl ServiceHub {
 
     pub fn wallpaper_mode(&self) -> kylver_tokens::WallpaperMode {
         self.inner.theme.snapshot().wallpaper_config.mode
+    }
+
+    #[must_use]
+    pub fn wallpaper_outputs(&self) -> crate::WallpaperOutputsInfo {
+        let snap = self.snapshot();
+        crate::resolve_wallpaper_outputs(snap.compositor.outputs(), &snap.theme)
     }
 
     pub fn set_wallpaper_mode(

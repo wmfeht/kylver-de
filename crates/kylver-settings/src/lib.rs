@@ -7,6 +7,7 @@
 //! `ash` / `smithay` / `winit`), deriving live theme tokens directly from [`kylver_kit::KylverLook`].
 
 pub mod controls;
+pub mod display_identity;
 pub mod font_picker;
 pub mod host;
 pub mod instance;
@@ -15,6 +16,8 @@ pub mod pages;
 mod pointer;
 pub mod schema_form;
 pub mod search;
+pub mod search_results;
+pub mod shortcut_conflicts;
 pub mod state;
 pub mod view;
 pub mod watcher;
@@ -43,12 +46,14 @@ pub use host::{
     KeybindEntry, KylverSettingsHost, LayoutPluginSummary, LiveSettingsHost, LuauConfigEntry,
     NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus, PinnedItemSummary,
     PowerLockSnapshot, ReloadAllReport, ReloadStatus, ReloadSubsystem, ResetGroup, ResetSelection,
-    SavedNetworkProfile, SettingsDiagnostics, SubsystemReloadOutcome, ThemeCatalogEntry,
-    copy_theme_file_on_edit, default_bar_layout, discover_cursor_themes, discover_cursor_themes_in,
-    format_theme_display_name, parse_shell_extensions_payload, resolve_keybind_entries,
+    SavedNetworkProfile, SettingsDiagnostics, SubsystemReloadOutcome, TestNotificationOutcome,
+    ThemeCatalogEntry, copy_theme_file_on_edit, default_bar_layout, discover_cursor_themes,
+    discover_cursor_themes_in, format_theme_display_name, parse_shell_extensions_payload,
+    resolve_keybind_entries,
 };
 pub use instance::{
-    FocusRequest, SOCKET_NAME, SingleInstanceServer, default_socket_path, try_focus_existing,
+    FocusAttempt, FocusRequest, PendingFocusRequest, SOCKET_NAME, SingleInstanceServer,
+    default_socket_path, focus_existing, focus_existing_at, try_focus_existing,
     try_focus_existing_at,
 };
 pub use observation::SettingsObservation;
@@ -58,9 +63,9 @@ pub use pages::bar::{
 pub use pointer::{dispatch_pointer_button, reconcile_post_frame_recording};
 pub use schema_form::SchemaFormTarget;
 pub use state::{
-    DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup,
-    NavSection, PageTarget, SettingsPage, SettingsState, ThemeFilter, key_event_to_chord,
-    parse_page_target,
+    DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, KeybindFilter, NAV_ENTRIES, NAV_GROUPS,
+    NavEntry, NavGroup, NavSection, PageTarget, SettingsPage, SettingsState, ThemeFilter,
+    key_event_to_chord, parse_page_target,
 };
 pub use view::view;
 pub use watcher::{ConfigChange, ConfigWatcher, classify_path};

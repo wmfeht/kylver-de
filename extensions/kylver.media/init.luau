@@ -690,7 +690,15 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 	end
 
 	local glyph = if playing then "󰏤" else "󰐊"
-	if is_vertical then
+	local font_scale = if type(raw_ctx) == "table"
+			and type(raw_ctx.font_scale) == "number"
+			and raw_ctx.font_scale > 0
+		then raw_ctx.font_scale
+		else 1.0
+	local avail_span = if type(raw_ctx) == "table" then raw_ctx.available_bar_span else nil
+	local icon_only = is_vertical
+		or (type(avail_span) == "number" and avail_span < 48 * font_scale)
+	if icon_only then
 		local props: BarIconButtonProps = {
 			glyph = glyph,
 			active = mon_open,
@@ -699,6 +707,11 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 		set_bar_props(props, player, mon)
 		return ui.bar_icon_button(props)
 	end
+
+	local chrome_width = 30 * font_scale
+	local effective_max_width = if type(avail_span) == "number"
+		then math.min(state.max_label_width, math.max(0, avail_span - chrome_width))
+		else state.max_label_width
 
 	local running = state.marquee_enabled
 		and playing
@@ -724,7 +737,7 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 			key = "media-marquee",
 			margin = { right = 6 },
 			text = format_bar_label(player),
-			max_width = state.max_label_width,
+			max_width = effective_max_width,
 			speed_px_per_sec = 28,
 			paused = not running,
 			gap = 28,

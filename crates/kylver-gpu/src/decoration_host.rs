@@ -70,6 +70,8 @@ pub enum DecorationSurfaceId {
     OverviewFilterBar,
     /// Singleton in-compositor overview empty-state HUD pill surface.
     OverviewEmptyState,
+    /// Singleton in-compositor overview off-screen target strip HUD pill surface.
+    OverviewTargetStrip,
     /// Cached in-compositor overview section divider header (or inline empty-workspace hint)
     /// keyed by its deterministic 64-bit content cache key.
     OverviewSectionHeader(u64),
@@ -80,6 +82,14 @@ pub enum DecorationSurfaceId {
     /// Cached in-compositor overview ghost launcher card (or ghost card label) keyed by its
     /// deterministic 64-bit cache key.
     OverviewGhostCard(u64),
+}
+
+/// Borrowed payload for rendering an overview HUD text surface on the shared glyph atlas.
+pub struct OverviewTextSurface<'a> {
+    pub cache_key: u64,
+    pub size: (u32, u32),
+    pub instances: &'a [Instance],
+    pub atlas: &'a Atlas,
 }
 
 /// Metadata returned after syncing a single decoration pass onto the GPU.
@@ -386,6 +396,7 @@ impl DecorationRenderHost {
         for key in [
             WindowSurfaceKey::OverviewFilterBar,
             WindowSurfaceKey::OverviewEmptyState,
+            WindowSurfaceKey::OverviewTargetStrip,
         ] {
             if self.window_surfaces.remove(&key).is_some() {
                 removed.push(key.to_surface_id());
@@ -642,6 +653,24 @@ impl DecorationRenderHost {
     ) -> Result<DecorationDrawOutput, GpuError> {
         let draw = Draw::text(ctx, (width, height), instances, atlas);
         self.render_bucket(WindowSurfaceKey::OverviewEmptyState, cache_key, &draw)
+    }
+
+    /// Renders a singleton overview text HUD surface using the shared [`rune::text::Atlas`],
+    /// skipping GPU work on `cache_key` hits.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] on device loss, invalid dimensions, or DMA-BUF export/poll failure.
+    pub fn render_overview_target_strip(
+        &mut self,
+        ctx: &VulkanHostContext,
+        draw: OverviewTextSurface<'_>,
+    ) -> Result<DecorationDrawOutput, GpuError> {
+        let payload = Draw::text(ctx, draw.size, draw.instances, draw.atlas);
+        self.render_bucket(
+            WindowSurfaceKey::OverviewTargetStrip,
+            draw.cache_key,
+            &payload,
+        )
     }
 
     /// Renders a cached overview section divider header (or inline empty-workspace hint) into a

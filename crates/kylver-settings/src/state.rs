@@ -3,7 +3,9 @@
 //! Core state model (`SettingsState`), navigation (`SettingsPage`), live [`KylverLook`]
 //! synchronization, and mutation helpers for Kylver Desktop Settings.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -43,20 +45,27 @@ mod hdr;
 mod keyboard;
 mod launcher;
 mod navigation;
+mod network;
 mod poll;
 mod rules;
 mod sync;
 mod system;
 
-pub use bluetooth::{BluetoothAdapterPendingOp, BluetoothDevicePendingOp};
+pub use bluetooth::{
+    BluetoothAdapterPendingOp, BluetoothDevicePendingOp, BluetoothDiscoveryFailure,
+};
+pub use network::{NetworkDeviceFailure, NetworkDevicePendingOp};
 pub use rules::TransparencyRuleDraft;
 
-pub use keyboard::key_event_to_chord;
+pub use keyboard::{KeybindFilter, KeybindSearchState, key_event_to_chord};
 pub use navigation::{
-    NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup, NavSection, PageTarget, SettingsPage,
-    parse_page_target,
+    NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup, NavSection, PageTarget, SettingRowLink,
+    SettingsPage, parse_page_target,
 };
-pub use sync::{SyncRevertConflict, is_safe_sync_target_id};
+pub use sync::{
+    SyncPauseScope, SyncRevertConflict, SyncWriteConfirm, is_safe_sync_target_id,
+    target_has_conflict,
+};
 
 /// Duration in seconds before unconfirmed display configuration changes automatically revert.
 pub const DISPLAY_REVERT_TIMEOUT_SECS: u8 = 15;
@@ -97,6 +106,76 @@ pub enum ThemeFilter {
 pub(crate) struct RailState {
     pub(crate) collapsed: bool,
     pub(crate) pending_scroll: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PageScrollState {
+    offsets: HashMap<SettingsPage, f32>,
+    pub(crate) pending_offset: Option<f32>,
+    awaiting_sync: Rc<Cell<bool>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct NavState {
+    pub(crate) rail: RailState,
+    pub(crate) page_scroll: PageScrollState,
+    pub(crate) status_banner_page: Option<SettingsPage>,
+    pub(crate) pending_focus_target: Option<String>,
+    pub(crate) search_return: Option<crate::search_results::SearchReturnState>,
+    pub(crate) revealed_row_key: Option<String>,
+    pub(crate) expanded_disclosures: BTreeSet<String>,
+    pub(crate) collapsed_search_disclosures: BTreeMap<String, u64>,
+    pub(crate) keybind_search: KeybindSearchState,
+}
+
+impl PageScrollState {
+    pub(crate) fn save(&mut self, page: SettingsPage, offset: f32) {
+        if !offset.is_finite() {
+            return;
+        }
+        let clamped = offset.max(0.0);
+        if clamped > 0.0 {
+            self.offsets.insert(page, clamped);
+        } else {
+            self.offsets.remove(&page);
+        }
+    }
+
+    pub(crate) fn saved_offset(&self, page: SettingsPage) -> f32 {
+        self.offsets.get(&page).copied().unwrap_or(0.0)
+    }
+
+    pub(crate) fn mark_awaiting_sync(&self) {
+        self.awaiting_sync.set(true);
+    }
+
+    pub(crate) fn clear_awaiting_sync(&self) {
+        self.awaiting_sync.set(false);
+    }
+
+    pub(crate) fn is_awaiting_sync(&self) -> bool {
+        self.awaiting_sync.get()
+    }
+
+    pub(crate) fn sync_handle(&self) -> Rc<Cell<bool>> {
+        Rc::clone(&self.awaiting_sync)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartupUiState {
+    pub add_open: bool,
+    pub draft_name: String,
+    pub draft_exec: String,
+    pub draft_comment: String,
+    pub draft_terminal: bool,
+    pub remove_confirm_id: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct HardwareOps {
+    pub(crate) bluetooth: bluetooth::BluetoothOpsState,
+    pub(crate) network: network::NetworkDeviceOpsState,
 }
 
 /// Complete application state owned by `CpuPanelRuntime<SettingsState>`.
@@ -186,6 +265,7 @@ pub struct SettingsState {
     /// Status toast / banner message shown after Sync Now, Revert, Reset, or Reducer edits.
     pub sync_feedback: Option<String>,
     pub sync_revert_conflict: Option<SyncRevertConflict>,
+    pub sync_write_confirm: Option<SyncWriteConfirm>,
 
     /// Whether the `xdg_toplevel` window currently has compositor activation.
     pub window_active: bool,
@@ -198,6 +278,7 @@ pub struct SettingsState {
     /// Theme Library light/dark filter.
     pub theme_filter: ThemeFilter,
     pub wallpaper_target_output: Option<String>,
+    pub(crate) wallpaper_hdr_cache: (Option<String>, bool),
     /// Identifier of any currently open `choice_menu` popover.
     pub open_choice: Option<String>,
     /// Action ID currently recording a new keybind chord (used by Page 5).
@@ -242,17 +323,8 @@ pub struct SettingsState {
     /// Paired Bluetooth device MAC address awaiting two-step removal confirmation.
     pub bluetooth_remove_confirm_addr: Option<String>,
     pub network_forget_confirm_uuid: Option<String>,
-    pub(crate) bluetooth_ops: bluetooth::BluetoothOpsState,
-    /// Whether the inline `"+ Add Startup App"` creation form is expanded.
-    pub startup_add_open: bool,
-    /// Draft application display name for the Startup Apps creation form.
-    pub startup_draft_name: String,
-    /// Draft `Exec=` command line for the Startup Apps creation form.
-    pub startup_draft_exec: String,
-    /// Draft optional comment for the Startup Apps creation form.
-    pub startup_draft_comment: String,
-    /// Draft `Terminal=` flag for the Startup Apps creation form.
-    pub startup_draft_terminal: bool,
+    pub(crate) hardware_ops: HardwareOps,
+    pub startup: StartupUiState,
     pub startup_app_picker: StartupAppPickerState,
 
     /// Searchable Interface (`sans`) font picker state.
@@ -295,7 +367,7 @@ pub struct SettingsState {
     /// Bar height scale (`0.50–2.00×`) slider + field.
     pub bar_height_scale: SliderFieldState,
 
-    pub(crate) rail: RailState,
+    pub(crate) nav: NavState,
     /// Left-rail navigation viewport scrollbar.
     pub rail_bar: ScrollBar,
     /// Main page viewport scrollbar.
@@ -329,9 +401,7 @@ impl SettingsState {
     /// Creates a new [`SettingsState`] populated from `host` and opened on `initial_target`.
     #[must_use]
     pub fn new(host: Arc<dyn KylverSettingsHost>, initial_target: impl Into<PageTarget>) -> Self {
-        let theme_snapshot = host.theme_snapshot();
-        let shell_config = host.shell_config();
-        let sync_status = host.sync_status();
+        let (theme_snapshot, shell_config) = (host.theme_snapshot(), host.shell_config());
         let t = &theme_snapshot.tokens;
 
         let mut state = Self {
@@ -386,10 +456,10 @@ impl SettingsState {
             power_lock: host.load_power_lock(),
             power_inhibitors_expanded: false,
             autostart_entries: host.list_autostart(),
-            sync_enabled: sync_status.enabled,
-            sync_auto: sync_status.auto_sync_on_change,
-            sync_global_tone: sync_status.global_tone,
-            sync_targets: host.sync_plugin_descriptors(),
+            sync_enabled: false,
+            sync_auto: false,
+            sync_global_tone: ThemeTone::Default,
+            sync_targets: Vec::new(),
             selected_sync_target: None,
             collapsed_sync_search: None,
             sync_preview: None,
@@ -397,12 +467,14 @@ impl SettingsState {
             expanded_sync_diffs: BTreeSet::new(),
             sync_feedback: None,
             sync_revert_conflict: None,
+            sync_write_confirm: None,
             window_active: true,
             page: SettingsPage::default(),
             search_query: TextEdit::new(""),
             theme_query: TextEdit::new(""),
             theme_filter: ThemeFilter::All,
             wallpaper_target_output: None,
+            wallpaper_hdr_cache: (None, false),
             open_choice: None,
             recording_keybind: None,
             recording_generation: 0,
@@ -426,16 +498,12 @@ impl SettingsState {
             wifi_passphrase_draft: String::new(),
             bluetooth_remove_confirm_addr: None,
             network_forget_confirm_uuid: None,
-            bluetooth_ops: Default::default(),
-            startup_add_open: false,
-            startup_draft_name: String::new(),
-            startup_draft_exec: String::new(),
-            startup_draft_comment: String::new(),
-            startup_draft_terminal: false,
+            hardware_ops: HardwareOps::default(),
+            startup: StartupUiState::default(),
             startup_app_picker: StartupAppPickerState::new(),
             font_picker_sans: FontPickerState::new(FontSlot::Sans),
             font_picker_mono: FontPickerState::new(FontSlot::Mono),
-            rail: RailState::default(),
+            nav: NavState::default(),
             rail_bar: settings_bar(),
             page_bar: settings_bar(),
             theme_bar: settings_bar(),
@@ -461,16 +529,20 @@ impl SettingsState {
         self.resize_step_px = self.host.resize_step_px();
         self.lockscreen_keybind_policy = self.host.lockscreen_keybind_policy();
         self.universal_copy_paste_policy = self.host.universal_copy_paste_policy();
+        self.sync_shortcut_conflicts();
     }
 
     fn finalize_init(&mut self, target: &PageTarget) {
         self.refresh_keybinds();
+        self.refresh_sync();
+        self.refresh_wallpaper_hdr_cache();
         self.selected_display_connector = default_selected_display(&self.displays.outputs);
         self.display_draft_outputs
             .clone_from(&self.displays.outputs);
-        self.config_health = self.host.config_health();
         let _ = self.sync_compositor_hdr_revert_state(&[]);
         self.apply_page_target(target);
+        self.nav.page_scroll.pending_offset = None;
+        self.nav.page_scroll.clear_awaiting_sync();
     }
 
     /// Applies a cold- or hot-launch [`PageTarget`], clearing global search whenever `section` is
@@ -481,6 +553,7 @@ impl SettingsState {
             self.search_query.clear();
         }
         self.navigate_to(target.page);
+        self.nav.rail.pending_scroll = true;
         if target.page == SettingsPage::Displays {
             if let Some(conn) = target.connector.as_deref()
                 && self.displays.outputs.iter().any(|o| o.name == conn)
@@ -501,6 +574,9 @@ impl SettingsState {
             .section
             .as_deref()
             .and_then(navigation::scroll_key_for_section);
+        if self.pending_scroll_target.is_some() {
+            self.nav.page_scroll.pending_offset = None;
+        }
     }
 
     /// Computes the live [`PanelGlassSpec`] emitted on `kylver_rune_surface_v1.commit_frame` so
@@ -530,15 +606,15 @@ impl SettingsState {
     }
 
     pub fn set_rail_collapsed(&mut self, collapsed: bool) {
-        if self.rail.collapsed == collapsed {
+        if self.nav.rail.collapsed == collapsed {
             return;
         }
-        self.rail.collapsed = collapsed;
-        self.rail.pending_scroll = true;
+        self.nav.rail.collapsed = collapsed;
+        self.nav.rail.pending_scroll = true;
     }
 
     pub fn toggle_rail(&mut self) {
-        self.set_rail_collapsed(!self.rail.collapsed);
+        self.set_rail_collapsed(!self.nav.rail.collapsed);
     }
 
     /// Starts a bar widget pointer drag session for `widget_id` originating at `(zone, index)`.
@@ -576,27 +652,47 @@ impl SettingsState {
     /// Switches active page and dismisses open popovers, inline forms, and keybind recording.
     pub fn navigate_to(&mut self, page: SettingsPage) {
         let page_changed = self.page != page;
+        if page_changed {
+            self.save_current_page_scroll();
+        }
         self.page = page;
+        self.pending_scroll_target = None;
+        self.nav.pending_focus_target = None;
+        self.nav.revealed_row_key = None;
+        if page_changed {
+            self.nav.page_scroll.pending_offset = Some(self.nav.page_scroll.saved_offset(page));
+            self.nav.page_scroll.mark_awaiting_sync();
+            self.nav.rail.pending_scroll = true;
+        }
         self.open_choice = None;
         self.recording_keybind = None;
+        self.nav.keybind_search.recording = false;
         self.confirm_reset_all = false;
         self.confirm_reset_bar = false;
         self.sync_preview_modal_open = false;
         self.expanded_sync_diffs.clear();
         self.sync_revert_conflict = None;
+        self.sync_write_confirm = None;
         self.cancel_wifi_passphrase();
-        self.cancel_startup_add_form();
         self.bluetooth_remove_confirm_addr = None;
         self.network_forget_confirm_uuid = None;
         self.display_canvas_state.dragging_name = None;
         self.display_canvas_state.drag_preview_logical = None;
         let _ = self.cancel_active_drag();
         if page_changed {
+            self.startup.remove_confirm_id = None;
+            self.startup_app_picker.close();
             self.bar_widget_drag.clear_geometry();
             self.pinned_item_drag.clear_geometry();
+            if self
+                .nav
+                .status_banner_page
+                .is_some_and(|origin| origin != page)
+            {
+                self.clear_status_banner();
+            }
         }
         self.close_font_pickers();
-        self.startup_app_picker.close();
         self.page_bar.release();
         self.theme_bar.release();
         self.sync_preview_bar.release();
@@ -607,6 +703,21 @@ impl SettingsState {
         self.search_query.clear();
         self.select_extension(ext_id);
         self.navigate_to(SettingsPage::Extensions);
+        self.nav.page_scroll.pending_offset = None;
+        self.nav.page_scroll.mark_awaiting_sync();
+    }
+
+    pub fn open_extension_errors(&mut self) -> Option<String> {
+        let first_id = self
+            .extensions
+            .iter()
+            .find(|ext| matches!(ext.health, crate::host::ExtensionHealth::Error(_)))
+            .map(|ext| ext.id.clone())?;
+        self.clear_search_return();
+        self.open_extension_settings(&first_id);
+        self.search_query.replace_text("error");
+        self.expanded_tracebacks.insert(first_id.clone());
+        Some(first_id)
     }
 
     /// Updates compositor window activation state so the unfocused transparency multiplier applies
@@ -666,6 +777,7 @@ impl SettingsState {
 
         self.reconcile_extension_selection();
         self.reconcile_layout_selection();
+        self.refresh_wallpaper_hdr_cache();
         self.rebuild_look();
         if self.look.families != prev_families {
             self.pending_font_sync = true;
@@ -736,8 +848,14 @@ impl SettingsState {
 
     /// Clears unfocused dynamic text/draft/slider caches after resets or reloads.
     pub fn clear_cached_editors(&mut self) {
+        let keep_startup_draft = self.has_startup_draft();
         self.text_edits.retain(|_, ed| ed.focused);
-        self.draft_edits.clear();
+        self.draft_edits.retain(|key, ed| {
+            ed.focused || (keep_startup_draft && crate::pages::startup::is_draft_key(key))
+        });
+        if !keep_startup_draft {
+            self.clear_startup_draft_fallbacks();
+        }
         self.slider_fields.retain(|_, sf| sf.slider.dragging());
     }
 
@@ -752,6 +870,7 @@ impl SettingsState {
     pub fn close(&mut self, tx: &mut Tx) {
         self.open_choice = None;
         self.recording_keybind = None;
+        self.nav.keybind_search.recording = false;
         let _ = self.cancel_active_drag();
         self.close_font_pickers();
         self.startup_app_picker.close();
@@ -762,16 +881,58 @@ impl SettingsState {
 
     // ── Host Mutation Helpers ─────────────────────────────────────────────────
 
+    pub(crate) fn set_status_banner(&mut self, msg: String) {
+        self.set_status_banner_for_page(msg, self.page);
+    }
+
+    pub(crate) fn set_status_banner_for_page(&mut self, msg: String, page: SettingsPage) {
+        if page != self.page && self.visible_status_banner().is_some() {
+            return;
+        }
+        self.status_banner = Some(msg);
+        self.nav.status_banner_page = Some(page);
+    }
+
+    pub(crate) fn clear_status_banner(&mut self) {
+        self.status_banner = None;
+        self.nav.status_banner_page = None;
+    }
+
+    #[must_use]
+    pub fn visible_status_banner(&self) -> Option<&str> {
+        match self.nav.status_banner_page {
+            Some(origin) if origin != self.page => None,
+            _ => self.status_banner.as_deref(),
+        }
+    }
+
     fn record_host_result(&mut self, result: Result<(), String>, ok_banner: Option<String>) {
+        self.record_host_result_for_page(result, ok_banner, self.page);
+    }
+
+    pub(crate) fn record_host_result_for_page(
+        &mut self,
+        result: Result<(), String>,
+        ok_banner: Option<String>,
+        origin_page: SettingsPage,
+    ) {
         match result {
             Ok(()) => {
                 self.save_error = None;
-                self.status_banner = ok_banner;
+                match ok_banner {
+                    Some(msg) => self.set_status_banner_for_page(msg, origin_page),
+                    None if origin_page == self.page
+                        || self.nav.status_banner_page == Some(origin_page) =>
+                    {
+                        self.clear_status_banner();
+                    }
+                    None => {}
+                }
             }
             Err(err) => {
                 tracing::warn!(error = %err, "kylver-settings host mutation failed");
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
             }
         }
     }
@@ -779,7 +940,7 @@ impl SettingsState {
     pub(crate) fn guard_config_write(&mut self, kind: ConfigFileKind) -> bool {
         if let Some(msg) = self.config_health.write_guard_error(kind) {
             self.save_error = Some(msg);
-            self.status_banner = None;
+            self.clear_status_banner();
             return false;
         }
         true
@@ -798,10 +959,10 @@ impl SettingsState {
         self.refresh_from_host();
         if !self.config_health.status(kind).is_error() {
             self.save_error = None;
-            self.status_banner = Some(format!("Reloaded {}", kind.file_name()));
+            self.set_status_banner(format!("Reloaded {}", kind.file_name()));
         } else {
             self.save_error = None;
-            self.status_banner = None;
+            self.clear_status_banner();
         }
     }
 
@@ -809,13 +970,13 @@ impl SettingsState {
         match self.host.backup_and_reset_config(kind) {
             Ok(msg) => {
                 self.save_error = None;
-                self.status_banner = Some(msg);
+                self.set_status_banner(msg);
                 self.clear_cached_editors();
                 self.refresh_from_host();
             }
             Err(err) => {
                 self.save_error = Some(err);
-                self.status_banner = None;
+                self.clear_status_banner();
             }
         }
     }
@@ -845,10 +1006,16 @@ impl SettingsState {
 
     /// Reloads launcher providers (`.desktop` apps, `pins.toml`, recents).
     pub fn reload_launcher(&mut self) {
-        self.record_host_result(
-            self.host.reload_launcher(),
-            Some("Reloaded launcher providers".to_owned()),
-        );
+        match self.host.reload_launcher() {
+            Ok(status) => {
+                self.save_error = None;
+                self.set_status_banner(status.banner_message());
+            }
+            Err(err) => {
+                self.save_error = Some(err);
+                self.clear_status_banner();
+            }
+        }
         self.refresh_from_host();
     }
 
@@ -864,12 +1031,11 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Sends a test notification toast via `kylver-shell`.
     pub fn send_test_notification(&mut self) {
-        self.record_host_result(
-            self.host.send_test_notification(),
-            Some("Sent test notification toast".to_owned()),
-        );
+        match self.host.send_test_notification() {
+            Ok(outcome) => self.record_host_result(Ok(()), Some(outcome.status_message())),
+            Err(err) => self.record_host_result(Err(err), None),
+        }
     }
 
     /// Removes `app_name` (case-insensitively) from `[notifications] muted_apps`.

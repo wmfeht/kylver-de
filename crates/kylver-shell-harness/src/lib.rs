@@ -913,6 +913,7 @@ pub fn render_runtime<S: 'static>(
 mod tests {
     mod accessibility;
     mod bar_layout;
+    mod bar_overflow;
     mod portal_picker;
     mod tray;
 

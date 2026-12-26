@@ -56,6 +56,7 @@ impl RealHostBridge {
             "choose_wallpaper_image" => self.choose_wallpaper_image(),
             "open_wallpaper_folder" => self.open_wallpaper_folder(),
             "wallpaper_mode" => Ok(json!(self.hub.wallpaper_mode().as_str())),
+            "wallpaper_outputs" => serialize_json(&self.hub.wallpaper_outputs()),
             "set_wallpaper_mode" => self.set_wallpaper_mode(&params),
             "set_background" => self.set_background(&params),
             "clear_background" => self.clear_background(&params),

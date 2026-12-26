@@ -113,7 +113,11 @@ fn dispatch_launcher(
     route: Option<&str>,
     item_id: Option<&str>,
 ) -> ControlResponse {
-    let msg = format!("Dispatched launcher {action}");
+    let msg = if action == "refresh" {
+        "Reload requested".to_owned()
+    } else {
+        format!("Dispatched launcher {action}")
+    };
     shell::dispatch_panel(state, msg, |s| {
         s.send_launcher_command(action, route.or(item_id).unwrap_or(""));
     })

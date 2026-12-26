@@ -164,10 +164,12 @@ fn reorder_summary_item(items: &mut [PinnedItemSummary], id: &str, target_id: &s
     apply_group_order(items, groups, src_g, target_insert(src_g, dst_g, after));
 }
 
-pub(in crate::host) fn reload_launcher(host: &InMemorySettingsHost) -> HostResult {
+pub(in crate::host) fn reload_launcher(
+    host: &InMemorySettingsHost,
+) -> HostResult<crate::host::LauncherReloadStatus> {
     let mut g = host.lock();
-    g.launcher_reloads = g.launcher_reloads.saturating_add(1);
-    Ok(())
+    g.launcher_mock.reloads = g.launcher_mock.reloads.saturating_add(1);
+    g.launcher_mock.reload_result.clone()
 }
 
 pub(in crate::host) fn set_bar_visible(host: &InMemorySettingsHost, visible: bool) -> HostResult {

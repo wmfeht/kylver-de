@@ -9,7 +9,7 @@ use std::{
     path::Path,
 };
 
-use kylver_core::OverviewItemId;
+use kylver_core::{OverviewItemId, OverviewSelectionNotice, OverviewSelectionNoticeKind};
 use kylver_gpu::{ExternalTextureRef, VulkanHostContext};
 
 use super::types::FROZEN_CAPTURE_VIEW_ID;
@@ -325,6 +325,22 @@ pub(super) fn hash_overview_item(item: Option<&OverviewItemId>) -> u64 {
             fnv1a_mix_str(&mut hash, id);
         }
     }
+    hash
+}
+
+pub(super) fn hash_overview_selection_notice(notice: Option<&OverviewSelectionNotice>) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let Some(notice) = notice else {
+        fnv1a_mix_u64(&mut hash, 0);
+        return hash;
+    };
+    let tag = match notice.kind {
+        OverviewSelectionNoticeKind::WindowClosed => 1,
+        OverviewSelectionNoticeKind::SelectionChanged => 2,
+    };
+    fnv1a_mix_u64(&mut hash, tag);
+    fnv1a_mix_str(&mut hash, &notice.title);
+    fnv1a_mix_str(&mut hash, &notice.app_id);
     hash
 }
 

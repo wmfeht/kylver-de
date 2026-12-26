@@ -37,7 +37,17 @@ pub use images::{
 pub use markup::{
     MarkupSpan, ParsedBody, decode_entities_bounded, is_known_browser, parse_body, validate_url,
 };
-pub use rules::{RuleDecision, RuleMatchContext, evaluate_rules, glob_matches_ci, is_app_muted};
+pub use rules::{
+    RuleDecision, RuleMatchContext, SuppressionReason, evaluate_rules, glob_matches_ci,
+    is_app_muted,
+};
+
+pub const TEST_NOTIFICATION_APP_NAME: &str = "Kylver";
+pub const TEST_NOTIFICATION_DESKTOP_ENTRY: &str = "kylver";
+pub const TEST_NOTIFICATION_SUMMARY: &str = "Kylver Notification Test";
+pub const TEST_NOTIFICATION_BODY: &str = "Native <b>Kylver</b> notifications are active.";
+pub const TEST_NOTIFICATION_BODY_PLAIN: &str = "Native Kylver notifications are active.";
+pub const TEST_NOTIFICATION_ACTION_LABEL: &str = "Open";
 pub use sound::{
     DEFAULT_SOUND_COOLDOWN, DEFAULT_SOUND_NAME, SoundPlayer, SoundRequest,
     resolve_freedesktop_sound_file, validate_sound_file, validate_sound_name,
@@ -387,20 +397,25 @@ impl NotificationService {
         self.inner.resolver.invalidate_icon_cache();
     }
 
-    /// Injects a sample test notification into the service (works both online and offline).
     pub fn send_test(&self) -> u32 {
-        let outcome = self.ingest(IncomingNotification {
-            app_name: "Kylver".to_owned(),
+        self.send_test_with_outcome().id
+    }
+
+    pub fn send_test_with_outcome(&self) -> NotifyOutcome {
+        self.ingest(IncomingNotification {
+            app_name: TEST_NOTIFICATION_APP_NAME.to_owned(),
             app_icon: "preferences-desktop-notification-bell".to_owned(),
-            summary: "Kylver Notification Test".to_owned(),
-            body: "Native <b>Kylver</b> notifications are active.".to_owned(),
-            actions: vec!["default".to_owned(), "Open".to_owned()],
+            summary: TEST_NOTIFICATION_SUMMARY.to_owned(),
+            body: TEST_NOTIFICATION_BODY.to_owned(),
+            actions: vec![
+                "default".to_owned(),
+                TEST_NOTIFICATION_ACTION_LABEL.to_owned(),
+            ],
             expire_timeout: -1,
             urgency: NotificationUrgency::Normal,
-            desktop_entry: Some("kylver".to_owned()),
+            desktop_entry: Some(TEST_NOTIFICATION_DESKTOP_ENTRY.to_owned()),
             ..IncomingNotification::default()
-        });
-        outcome.id
+        })
     }
 }
 

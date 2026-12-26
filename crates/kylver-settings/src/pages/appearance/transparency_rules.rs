@@ -8,10 +8,10 @@ use kylver_tokens::{RuleSourceLayer, TransparencyMode, hdr::MatchPattern};
 use rune::{El, Tx, col, row, text};
 
 use crate::controls::{
-    BadgeTone, OwnedSegmentChoice, PickHandler, Range, action_button, badge_pill,
-    danger_action_button, group_card, keyed_draft_text_field, keyed_slider_commit_control,
-    keyed_slider_control, option_row, row_desc_font, row_title_font, segmented_toggles_owned,
-    switch_control,
+    BadgeTone, DisclosureSpec, OwnedSegmentChoice, PickHandler, Range, action_button, badge_pill,
+    danger_action_button, disclosure_row, group_card, keyed_draft_text_field,
+    keyed_slider_commit_control, keyed_slider_control, option_row, row_desc_font, row_title_font,
+    segmented_toggles_owned, switch_control,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
@@ -51,6 +51,8 @@ fn match_summary(rule: &WindowRuleSummary) -> String {
     }
 }
 
+const PER_APP_DISCLOSURE_ID: &str = "appearance-per-app-transparency";
+
 pub(super) fn per_app_rules_section(
     state: &SettingsState,
     look: &KylverLook,
@@ -60,20 +62,36 @@ pub(super) fn per_app_rules_section(
         return None;
     }
 
-    let mut rows: Vec<Option<El>> = vec![Some(toolbar_row(state, look))];
-    if state.transparency_add_open {
-        rows.push(Some(add_rule_form(state, look)));
-    }
-
     let rules = state.transparency_rules();
-    if rules.is_empty() {
-        rows.push(Some(empty_row(look)));
-    } else {
-        for rule in rules {
-            rows.push(Some(rule_row(state, look, rule)));
+    let count = rules.len();
+    let summary = match count {
+        0 => "No rules".to_owned(),
+        1 => "1 rule".to_owned(),
+        n => format!("{n} rules"),
+    };
+    let expanded = state.is_disclosure_open(PER_APP_DISCLOSURE_ID, !query.is_empty());
+    let spec = DisclosureSpec::new(
+        PER_APP_DISCLOSURE_ID,
+        PER_APP_RULES_META.label,
+        PER_APP_RULES_META.description,
+        expanded,
+    )
+    .summary(summary);
+    let disclosure = disclosure_row(look, spec, || {
+        let mut rows: Vec<Option<El>> = vec![Some(toolbar_row(state, look))];
+        if state.transparency_add_open {
+            rows.push(Some(add_rule_form(state, look)));
         }
-    }
-    group_card(look, rows)
+        if rules.is_empty() {
+            rows.push(Some(empty_row(look)));
+        } else {
+            for rule in rules {
+                rows.push(Some(rule_row(state, look, rule)));
+            }
+        }
+        group_card(look, rows)
+    });
+    group_card(look, vec![Some(disclosure)])
 }
 
 fn toolbar_row(state: &SettingsState, look: &KylverLook) -> El {

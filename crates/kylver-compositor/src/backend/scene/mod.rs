@@ -54,6 +54,8 @@ mod window_layout;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(crate) use self::decorations_overview::window_target_strip_spec;
+#[cfg(test)]
 pub(crate) use self::hdr_resolve::{
     IccProbeInputs, probe_calibration_frame_state, probe_icc_uniforms_and_hashes,
 };
@@ -61,8 +63,11 @@ pub(crate) use self::hdr_resolve::{
 pub(crate) use self::lock_render::collect_lock_icc_digests;
 #[cfg(test)]
 pub(crate) use self::render_frame_prep::visible_surface_icc_digests;
+pub(crate) use self::render_overlays::{OverviewStripPlacement, overview_target_strip_rect};
 #[cfg(test)]
 pub(crate) use self::tests::scene_gpu_guard;
+#[cfg(test)]
+pub(crate) use self::window_layout::visible_window_ids_on_output;
 
 use std::collections::{HashMap, HashSet};
 
@@ -165,6 +170,7 @@ pub struct StageBSceneHost {
     overview_card_plans: Vec<OverviewCardRenderPlan>,
     overview_filter_bar: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     overview_empty_state: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
+    overview_target_strip: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     deco_view_ids: HashMap<DecorationSurfaceId, (u64, u64)>,
     deco_content_revs: HashMap<u64, u64>,
     next_deco_content_rev: u64,
@@ -239,6 +245,7 @@ impl StageBSceneHost {
             overview_card_plans: Vec::new(),
             overview_filter_bar: None,
             overview_empty_state: None,
+            overview_target_strip: None,
             deco_view_ids: HashMap::new(),
             deco_content_revs: HashMap::new(),
             next_deco_content_rev: 1,
@@ -334,6 +341,7 @@ impl StageBSceneHost {
         self.overview_card_plans.clear();
         self.overview_filter_bar = None;
         self.overview_empty_state = None;
+        self.overview_target_strip = None;
         for &(view_id, _) in self.deco_view_ids.values() {
             let _ = self
                 .compositor
@@ -373,12 +381,12 @@ impl StageBSceneHost {
         self.deco_view_ids.contains_key(&id) && self.decoration_host.sampleable_view(id).is_some()
     }
 
-    pub(super) fn upload_active_wallpaper_layers(
+    fn upload_active_wallpaper_layers(
         &mut self,
         ctx: &VulkanHostContext,
         state: &KylverState,
         output: OutputId,
-    ) -> Vec<(ClientBufferId, f32)> {
+    ) -> Vec<output_wallpapers::WallpaperDrawLayer> {
         let _ = self.sync_wallpaper(state);
         self.wallpapers
             .upload_layers(output, &mut self.shm_cache, ctx)

@@ -4,12 +4,14 @@
 
 use kylver_services::ThemePaletteSummary;
 use kylver_services::launcher::{
-    AppBadge, BuiltInMenuRoute, LauncherActionKind, MenuItem, MenuKind, MenuTree, PinEntry,
-    RecentFile,
+    AppBadge, BuiltInMenuRoute, LauncherActionKind, MenuItem, MenuKind, MenuTree, RecentFile,
+    RecentFilesStatus, ensure_reload_theme_item,
 };
 
+use super::guidance::{recent_folder_description, recent_notice_copy};
+use super::selection::Pane;
 use super::{
-    HomeFocus, PinnedTile, RECENT_FOLDER_ID, RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow,
+    HomeFocus, PinnedTile, RECENT_FOLDER_ID, RECENT_NOTICE_ID, StartMenuState, TreeRow,
     TreeRowKind, ViewMode,
 };
 
@@ -44,7 +46,7 @@ impl StartMenuState {
     #[must_use]
     pub fn menu_folder_title(&self) -> String {
         if self.menu_folder == "root" {
-            "Kylver".to_owned()
+            "Browse".to_owned()
         } else if let Some(entry) = self.launcher.menu_tree.get(&self.menu_folder) {
             entry.header_title().to_owned()
         } else {
@@ -56,7 +58,8 @@ impl StartMenuState {
     #[must_use]
     pub fn previewed_pin(&self) -> Option<&PinnedTile> {
         if matches!(self.mode, ViewMode::Home) && self.home_focus == HomeFocus::Pinned {
-            self.pinned_tiles.get(self.pinned_selected)
+            let idx = self.pane_selection(Pane::Pinned)?;
+            self.pinned_tiles.get(idx)
         } else {
             None
         }
@@ -80,8 +83,23 @@ impl StartMenuState {
         self.tree_rows = rows;
     }
 
+    #[must_use]
+    pub fn effective_recent_status(&self) -> RecentFilesStatus {
+        if self.config.max_recent == 0 {
+            return RecentFilesStatus::Disabled;
+        }
+        if !self.visible_recent_files().is_empty() {
+            return RecentFilesStatus::Loaded;
+        }
+        match self.launcher.recent_files_status {
+            RecentFilesStatus::Disabled | RecentFilesStatus::Loaded => RecentFilesStatus::Empty,
+            status => status,
+        }
+    }
+
     fn append_recent_rows(&self, rows: &mut Vec<TreeRow>) {
         let visible_recent = self.visible_recent_files();
+        let status = self.effective_recent_status();
         rows.push(TreeRow {
             item_id: RECENT_FOLDER_ID.to_owned(),
             parent_id: "root".to_owned(),
@@ -89,9 +107,10 @@ impl StartMenuState {
             row_kind: TreeRowKind::RecentFolder,
             kind: MenuKind::Menu,
             badge: AppBadge::None,
+            icon: "clock".to_owned(),
             app_id: String::new(),
-            label: "Recent".to_owned(),
-            description: "Recently opened files and folders".to_owned(),
+            label: "Recent Files".to_owned(),
+            description: recent_folder_description(status).to_owned(),
             action_kind: LauncherActionKind::BuiltInRoute {
                 route: BuiltInMenuRoute::Recent,
             },
@@ -102,7 +121,11 @@ impl StartMenuState {
             theme_palette: None,
         });
         if self.recent_expanded {
-            rows.extend(visible_recent.iter().map(recent_file_row));
+            if visible_recent.is_empty() {
+                rows.push(recent_notice_row(status));
+            } else {
+                rows.extend(visible_recent.iter().map(recent_file_row));
+            }
         }
     }
 
@@ -135,6 +158,7 @@ impl StartMenuState {
             row_kind: TreeRowKind::Menu,
             kind: entry.kind,
             badge: entry.badge,
+            icon: entry.icon.clone(),
             app_id: entry.app_id.clone(),
             label: entry.label.clone(),
             description: entry.description.clone(),
@@ -149,40 +173,68 @@ impl StartMenuState {
 
     pub(super) fn rebuild_pinned_tiles(&mut self) {
         let mut tiles = Vec::new();
-        let mut push_tile = |id: &str, custom_label: Option<&str>| {
-            let Some(entry) = self.launcher.menu_tree.get(id) else {
-                return;
+        for resolved in self.launcher.pins.resolve_entries(&self.launcher.menu_tree) {
+            if !resolved.available {
+                continue;
+            }
+            let Some(entry) = self.launcher.menu_tree.get(&resolved.id) else {
+                continue;
             };
-            let label = custom_label
-                .map(str::to_owned)
-                .unwrap_or_else(|| entry.label.clone());
-            let detail = tile_detail(&self.launcher.menu_tree, id, entry);
-            let shortcut = PIN_SLOT_LABELS.get(tiles.len()).copied();
+            let detail = tile_detail(&self.launcher.menu_tree, &resolved.id, entry);
+            let shortcut = resolved
+                .shortcut_slot
+                .and_then(|slot| PIN_SLOT_LABELS.get(usize::from(slot - 1)).copied());
             tiles.push(PinnedTile {
                 item_id: entry.id.clone(),
-                label,
+                label: resolved.label,
                 kind: entry.kind,
                 badge: entry.badge,
+                icon: entry.icon.clone(),
                 app_id: entry.app_id.clone(),
                 target: entry.open_target().to_owned(),
                 detail,
                 action_kind: entry.action_kind.clone(),
                 shortcut,
             });
-        };
-
-        for entry in self.launcher.pins.entries() {
-            match entry {
-                PinEntry::Item { id, label } => push_tile(id, label.as_deref()),
-                PinEntry::Folder { items, .. } => {
-                    for child in items {
-                        push_tile(&child.id, child.label.as_deref());
-                    }
-                }
-            }
         }
 
         self.pinned_tiles = tiles;
+        self.pinned_metrics
+            .retain_ids(self.pinned_tiles.iter().map(|tile| tile.item_id.as_str()));
+    }
+}
+
+fn recent_notice_row(status: RecentFilesStatus) -> TreeRow {
+    let copy = recent_notice_copy(status);
+    let action_kind = if copy.opens_settings {
+        LauncherActionKind::OpenSettings {
+            page: Some("launcher".to_owned()),
+        }
+    } else {
+        LauncherActionKind::None
+    };
+    TreeRow {
+        item_id: RECENT_NOTICE_ID.to_owned(),
+        parent_id: RECENT_FOLDER_ID.to_owned(),
+        target: String::new(),
+        row_kind: TreeRowKind::RecentNotice(status),
+        kind: MenuKind::RecentFile,
+        badge: AppBadge::None,
+        icon: if status == RecentFilesStatus::Unavailable {
+            "warning"
+        } else {
+            "clock"
+        }
+        .to_owned(),
+        app_id: String::new(),
+        label: copy.heading.to_owned(),
+        description: copy.detail.to_owned(),
+        action_kind,
+        is_folder: false,
+        child_count: 0,
+        pinned: false,
+        active_theme: false,
+        theme_palette: None,
     }
 }
 
@@ -194,6 +246,7 @@ fn recent_file_row(file: &RecentFile) -> TreeRow {
         row_kind: TreeRowKind::RecentFile(file.clone()),
         kind: MenuKind::RecentFile,
         badge: AppBadge::None,
+        icon: if file.is_dir { "folder" } else { "file" }.to_owned(),
         app_id: String::new(),
         label: file.name.clone(),
         description: file.subtitle(),
@@ -219,29 +272,6 @@ fn tile_detail(tree: &MenuTree, id: &str, entry: &MenuItem) -> String {
     path
 }
 
-/// Ensures the built-in `"appearance.reload-theme"` action is present under `"appearance"`.
 pub(super) fn augment_menu_tree(tree: &mut MenuTree) {
-    if tree.get("appearance").is_none() || tree.get(RELOAD_THEME_ITEM_ID).is_some() {
-        return;
-    }
-    let next_order = tree.order.len();
-    tree.insert(MenuItem {
-        id: RELOAD_THEME_ITEM_ID.to_owned(),
-        parent: "appearance".to_owned(),
-        kind: MenuKind::Action,
-        icon: "refresh".to_owned(),
-        label: "Reload Theme".to_owned(),
-        title: "Reload Theme".to_owned(),
-        description: "Reload Kylver theme TOML files from disk".to_owned(),
-        action_kind: LauncherActionKind::BuiltInRoute {
-            route: BuiltInMenuRoute::Root,
-        },
-        aliases: vec![
-            "reload".to_owned(),
-            "refresh-theme".to_owned(),
-            "theme-reload".to_owned(),
-        ],
-        order: next_order,
-        ..MenuItem::default()
-    });
+    ensure_reload_theme_item(tree);
 }

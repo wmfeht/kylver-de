@@ -40,14 +40,20 @@ use outputs::PanelOutput;
 
 pub(crate) use panels::physical_panel_size;
 pub use panels::{
-    HDR_POPOVER_PANEL_KEY, PanelBlurRect, PanelGeometry, ShellPanelRecord, panel_layer_name,
-    panel_layer_rank, panel_role_name,
+    HDR_POPOVER_PANEL_KEY, LUAU_PANEL_KEY, PanelBlurRect, PanelGeometry, ShellPanelRecord,
+    panel_layer_name, panel_layer_rank, panel_role_name,
 };
 pub use peer::{
     ExternalShellTrustConfig, TrustDecision, TrustRejectionReason, classify_accepted_client,
     verify_external_shell_peer,
 };
 pub use spawn::{resolve_shell_binary, spawn_trusted_shell, spawn_trusted_shell_for_state};
+
+pub enum LaunchDesktopAppDispatch {
+    Tracked(ClientId),
+    Legacy,
+    Disconnected,
+}
 
 /// Relayed shell command reply received via `kylver_shell_manager_v1.shell_reply`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -464,7 +470,9 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
-            kylver_shell_manager_v1::Request::Destroy => manager::disconnect(state, resource),
+            kylver_shell_manager_v1::Request::Destroy => {
+                manager::disconnect(state, &client.id(), resource);
+            }
             command => manager::request(state, client, resource, command, data_init),
         }
     }

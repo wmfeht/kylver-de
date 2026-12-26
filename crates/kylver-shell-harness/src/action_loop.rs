@@ -223,12 +223,6 @@ impl HarnessActionLoop {
 
     fn apply_action(&mut self, action: ShellAction, hub: &ServiceHub, modal: &ModalServices<'_>) {
         use ShellAction::*;
-        if is_compositor_action(&action) {
-            if let Some(comp) = &mut self.compositor_state {
-                compositor::apply(comp, action, hub);
-            }
-            return;
-        }
         match action {
             ReloadTheme => {
                 let _ = hub.reload_theme();
@@ -255,15 +249,34 @@ impl HarnessActionLoop {
             ShowTooltip { owner, text, .. } => self.active_tooltip = Some((owner, text)),
             SyncBarTooltip { owner, text, .. } => self.sync_bar_tooltip(&owner, text),
             HideTooltip { owner } => self.hide_tooltip(owner.as_deref()),
-            PinItem(item_id) => {
-                let _ = hub.pin_item(&item_id);
-            }
-            UnpinItem(item_id) => {
-                let _ = hub.unpin_item(&item_id);
+            pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_)) => apply_pin_action(hub, pin),
+            other => self.apply_compositor_or_noop(other, hub),
+        }
+    }
+
+    fn apply_compositor_or_noop(&mut self, action: ShellAction, hub: &ServiceHub) {
+        use ShellAction::*;
+        match action {
+            SwitchWorkspace(_)
+            | SwitchWorkspaceOnOutput { .. }
+            | CycleLayout
+            | CycleLayoutOnOutput(_)
+            | SetLayout(_)
+            | SetLayoutOnOutput { .. }
+            | FocusWindow(_)
+            | RetryResumeWindow(_)
+            | CloseWindow(_)
+            | ToggleFloat(_)
+            | SwitchKeyboardLayout(_)
+            | SetKeyboardLayoutIndex(_) => {
+                if let Some(comp) = &mut self.compositor_state {
+                    compositor::apply(comp, action, hub);
+                }
             }
             SetKeyboardMode { .. }
             | LaunchApp { .. }
             | OpenFile(_)
+            | RemoveRecentFile(_)
             | AnnotateScreenshot(_)
             | OpenCaptureOverlay(_)
             | CloseCaptureOverlay
@@ -287,7 +300,7 @@ impl HarnessActionLoop {
             | SetOutputHdrEnabled { .. }
             | ConfirmOutputHdr { .. }
             | SetHdrAbCompare { .. } => {}
-            _ => unreachable!("compositor actions are handled above"),
+            _ => unreachable!("handled actions are routed in apply_action"),
         }
     }
 
@@ -346,19 +359,12 @@ fn action_to_json(action: &ShellAction) -> Value {
         | FocusWindow(_)
         | RetryResumeWindow(_)
         | CloseWindow(_)
-        | ToggleFloat(_) => compositor_action_json(action),
+        | ToggleFloat(_) => workspace_action_json(action),
         ReloadTheme => json!({ "kind": "ReloadTheme" }),
-        LaunchApp {
-            program,
-            args,
-            terminal,
-        } => {
-            json!({ "kind": "LaunchApp", "program": program, "args": args, "terminal": terminal })
+        launch @ (LaunchApp { .. } | OpenFile(_) | RemoveRecentFile(_) | AnnotateScreenshot(_)) => {
+            file_action_json(launch)
         }
-        OpenFile(path) => json!({ "kind": "OpenFile", "path": path }),
-        AnnotateScreenshot(path) => json!({ "kind": "AnnotateScreenshot", "path": path }),
-        PinItem(id) => json!({ "kind": "PinItem", "id": id }),
-        UnpinItem(id) => json!({ "kind": "UnpinItem", "id": id }),
+        pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_)) => pin_action_json(pin),
         ApplyThemePreset(name) => {
             json!({ "kind": "ApplyThemePreset", "name": name })
         }
@@ -408,26 +414,7 @@ fn action_to_json(action: &ShellAction) -> Value {
     }
 }
 
-fn is_compositor_action(action: &ShellAction) -> bool {
-    use ShellAction::*;
-    matches!(
-        action,
-        SwitchWorkspace(_)
-            | SwitchWorkspaceOnOutput { .. }
-            | CycleLayout
-            | CycleLayoutOnOutput(_)
-            | SetLayout(_)
-            | SetLayoutOnOutput { .. }
-            | FocusWindow(_)
-            | RetryResumeWindow(_)
-            | CloseWindow(_)
-            | ToggleFloat(_)
-            | SwitchKeyboardLayout(_)
-            | SetKeyboardLayoutIndex(_)
-    )
-}
-
-fn compositor_action_json(action: &ShellAction) -> Value {
+fn workspace_action_json(action: &ShellAction) -> Value {
     use ShellAction::*;
     match action {
         SwitchWorkspace(id) => json!({ "kind": "SwitchWorkspace", "id": id }),
@@ -450,7 +437,7 @@ fn compositor_action_json(action: &ShellAction) -> Value {
         RetryResumeWindow(id) => json!({ "kind": "RetryResumeWindow", "id": id }),
         CloseWindow(id) => json!({ "kind": "CloseWindow", "id": id }),
         ToggleFloat(id) => json!({ "kind": "ToggleFloat", "id": id }),
-        _ => unreachable!("only compositor actions are routed here"),
+        _ => unreachable!("only workspace actions are routed here"),
     }
 }
 
@@ -602,5 +589,51 @@ fn system_action_json(action: &ShellAction) -> Value {
             json!({ "kind": "ExecuteSessionAction", "action": action })
         }
         _ => unreachable!("only system actions are routed here"),
+    }
+}
+
+fn apply_pin_action(hub: &ServiceHub, action: ShellAction) {
+    match action {
+        ShellAction::PinItem(item_id) => {
+            let _ = hub.pin_item(&item_id);
+        }
+        ShellAction::UnpinItem(item_id) => {
+            let _ = hub.unpin_item(&item_id);
+        }
+        ShellAction::RestorePin(removed) => {
+            let _ = hub.restore_pin(&removed);
+        }
+        _ => unreachable!("only pin actions are routed here"),
+    }
+}
+
+fn pin_action_json(action: &ShellAction) -> Value {
+    match action {
+        ShellAction::PinItem(id) => json!({ "kind": "PinItem", "id": id }),
+        ShellAction::UnpinItem(id) => json!({ "kind": "UnpinItem", "id": id }),
+        ShellAction::RestorePin(removed) => json!({
+            "kind": "RestorePin",
+            "id": removed.id,
+            "label": removed.label,
+            "folder_id": removed.folder_id,
+            "index": removed.index,
+        }),
+        _ => unreachable!("only pin actions are routed here"),
+    }
+}
+
+fn file_action_json(action: &ShellAction) -> Value {
+    match action {
+        ShellAction::LaunchApp {
+            program,
+            args,
+            terminal,
+        } => json!({ "kind": "LaunchApp", "program": program, "args": args, "terminal": terminal }),
+        ShellAction::OpenFile(path) => json!({ "kind": "OpenFile", "path": path }),
+        ShellAction::RemoveRecentFile(path) => json!({ "kind": "RemoveRecentFile", "path": path }),
+        ShellAction::AnnotateScreenshot(path) => {
+            json!({ "kind": "AnnotateScreenshot", "path": path })
+        }
+        _ => unreachable!("only file actions are routed here"),
     }
 }

@@ -17,9 +17,9 @@ use std::sync::Mutex;
 
 use crate::host::{
     ConfigFileKind, ConfigFileStatus, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
-    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, LayoutPluginSummary,
-    NetworkSettingsSnapshot, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
-    ReloadAllReport, ResetSelection, ThemeCatalogEntry,
+    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, LauncherReloadStatus,
+    LayoutPluginSummary, NetworkSettingsSnapshot, NotificationsRuntimeStatus, PinnedItemSummary,
+    PowerLockSnapshot, ReloadAllReport, ResetSelection, TestNotificationOutcome, ThemeCatalogEntry,
 };
 
 pub(super) mod audio;
@@ -42,6 +42,33 @@ pub(super) mod rules;
 pub(super) mod shell;
 pub(super) mod sync;
 pub(super) mod themes;
+
+#[derive(Clone, Debug, Default)]
+struct NetworkMockState {
+    scans: u32,
+    connect_calls: Vec<(String, Option<String>, bool)>,
+    device_connect_calls: Vec<String>,
+    device_disconnect_calls: Vec<Option<String>>,
+    forget_calls: Vec<String>,
+    fail_wifi_connect_for: BTreeMap<String, String>,
+    fail_device_connect_for: BTreeMap<String, String>,
+    fail_device_disconnect_for: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+struct LauncherMockState {
+    reloads: u32,
+    reload_result: Result<LauncherReloadStatus, String>,
+}
+
+impl Default for LauncherMockState {
+    fn default() -> Self {
+        Self {
+            reloads: 0,
+            reload_result: Ok(LauncherReloadStatus::Requested),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct InMemoryInner {
@@ -73,17 +100,15 @@ struct InMemoryInner {
     sync_global_tone: ThemeTone,
     sync_targets: Vec<SyncPluginDescriptor>,
     test_notifications_sent: u32,
+    test_notification_override: Option<Result<TestNotificationOutcome, String>>,
     wallpaper_picker_opened: u32,
-    launcher_reloads: u32,
+    launcher_mock: LauncherMockState,
     workflow_reloads: u32,
     decoration_reloads: u32,
     layout_reloads: u32,
     reload_all_calls: u32,
     reload_all_report_override: Option<ReloadAllReport>,
-    network_scans: u32,
-    network_connect_calls: Vec<(String, Option<String>, bool)>,
-    network_forget_calls: Vec<String>,
-    fail_wifi_connect_for: BTreeMap<String, String>,
+    network_mock: NetworkMockState,
     audio_test_sounds: u32,
     command_history_clears: u32,
     sync_reload_calls: u32,
@@ -107,6 +132,7 @@ struct InMemoryInner {
     async_brightness_errors: Vec<(Option<String>, String)>,
     held_brightness_targets: BTreeSet<Option<String>>,
     bluetooth_cancel_pairing_calls: Vec<String>,
+    fail_bluetooth_discovery: Option<String>,
     config_health: ConfigHealth,
     backup_reset_calls: Vec<ConfigFileKind>,
 }
@@ -139,10 +165,24 @@ impl InMemorySettingsHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Returns how many times `send_test_notification` was called in tests.
     #[must_use]
     pub fn test_notifications_sent(&self) -> u32 {
         self.lock().test_notifications_sent
+    }
+
+    pub fn set_notifications_fullscreen_quiet(&self, active: bool) {
+        self.lock().notifications_status.fullscreen_quiet_active = active;
+    }
+
+    pub fn set_notifications_status(&self, status: NotificationsRuntimeStatus) {
+        self.lock().notifications_status = status;
+    }
+
+    pub fn set_test_notification_override(
+        &self,
+        result: Option<Result<TestNotificationOutcome, String>>,
+    ) {
+        self.lock().test_notification_override = result;
     }
 
     /// Returns how many times `open_wallpaper_picker` was called in tests.
@@ -154,7 +194,11 @@ impl InMemorySettingsHost {
     /// Returns how many times `reload_launcher` was called in tests.
     #[must_use]
     pub fn launcher_reloads(&self) -> u32 {
-        self.lock().launcher_reloads
+        self.lock().launcher_mock.reloads
+    }
+
+    pub fn set_launcher_reload_result(&self, result: Result<LauncherReloadStatus, String>) {
+        self.lock().launcher_mock.reload_result = result;
     }
 
     /// Returns how many times `reload_workflows` was called in tests.
@@ -194,17 +238,27 @@ impl InMemorySettingsHost {
     /// Returns how many times `network_scan` was called in tests.
     #[must_use]
     pub fn network_scans(&self) -> u32 {
-        self.lock().network_scans
+        self.lock().network_mock.scans
     }
 
     #[must_use]
     pub fn recorded_network_connects(&self) -> Vec<(String, Option<String>, bool)> {
-        self.lock().network_connect_calls.clone()
+        self.lock().network_mock.connect_calls.clone()
+    }
+
+    #[must_use]
+    pub fn recorded_device_connects(&self) -> Vec<String> {
+        self.lock().network_mock.device_connect_calls.clone()
+    }
+
+    #[must_use]
+    pub fn recorded_device_disconnects(&self) -> Vec<Option<String>> {
+        self.lock().network_mock.device_disconnect_calls.clone()
     }
 
     #[must_use]
     pub fn recorded_network_forgets(&self) -> Vec<String> {
-        self.lock().network_forget_calls.clone()
+        self.lock().network_mock.forget_calls.clone()
     }
 
     pub fn set_saved_network_profiles(&self, profiles: Vec<super::SavedNetworkProfile>) {
@@ -214,9 +268,33 @@ impl InMemorySettingsHost {
     pub fn set_wifi_connect_error(&self, uuid: &str, message: Option<String>) {
         let mut g = self.lock();
         if let Some(msg) = message {
-            g.fail_wifi_connect_for.insert(uuid.to_owned(), msg);
+            g.network_mock
+                .fail_wifi_connect_for
+                .insert(uuid.to_owned(), msg);
         } else {
-            g.fail_wifi_connect_for.remove(uuid);
+            g.network_mock.fail_wifi_connect_for.remove(uuid);
+        }
+    }
+
+    pub fn set_device_connect_error(&self, iface: &str, message: Option<String>) {
+        let mut g = self.lock();
+        if let Some(msg) = message {
+            g.network_mock
+                .fail_device_connect_for
+                .insert(iface.to_owned(), msg);
+        } else {
+            g.network_mock.fail_device_connect_for.remove(iface);
+        }
+    }
+
+    pub fn set_device_disconnect_error(&self, iface: &str, message: Option<String>) {
+        let mut g = self.lock();
+        if let Some(msg) = message {
+            g.network_mock
+                .fail_device_disconnect_for
+                .insert(iface.to_owned(), msg);
+        } else {
+            g.network_mock.fail_device_disconnect_for.remove(iface);
         }
     }
 
@@ -312,9 +390,25 @@ impl InMemorySettingsHost {
         mutate(&mut self.lock().displays);
     }
 
+    pub fn mutate_sync_target(&self, id: &str, mutate: impl FnOnce(&mut SyncPluginDescriptor)) {
+        let mut g = self.lock();
+        if let Some(target) = g.sync_targets.iter_mut().find(|t| t.id == id) {
+            mutate(target);
+        }
+    }
+
     /// Replaces open windows exposed via [`HdrSettingsSnapshot::open_windows`].
     pub fn set_hdr_open_windows(&self, windows: Vec<WindowSummary>) {
         self.lock().hdr.open_windows = windows;
+    }
+
+    /// Replaces the in-memory wallpaper selection and syncs default token fields.
+    pub fn set_wallpaper_config(&self, config: kylver_tokens::ThemeWallpaperSelection) {
+        let mut g = self.lock();
+        g.theme_snapshot.tokens.wallpaper = config.default_image().map(|(p, _)| p.to_owned());
+        g.theme_snapshot.tokens.wallpaper_fit = config.fit;
+        g.theme_snapshot.wallpaper_config = config;
+        g.advance_theme_revision();
     }
 
     /// Replaces an output entry in the in-memory displays fixture (or appends it if absent).
@@ -405,6 +499,10 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn bluetooth_cancel_pairing_calls(&self) -> Vec<String> {
         self.lock().bluetooth_cancel_pairing_calls.clone()
+    }
+
+    pub fn set_bluetooth_discovery_error(&self, message: Option<String>) {
+        self.lock().fail_bluetooth_discovery = message;
     }
 }
 

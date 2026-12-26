@@ -33,7 +33,7 @@ pub fn dispatch_pointer_button(
         });
     } else {
         let _ = runtime.update_state(|state, _| {
-            if state.recording_keybind.is_some() {
+            if state.is_recording_shortcut() {
                 state.pending_recording_cancel = Some(state.recording_generation);
             }
             false
@@ -42,7 +42,7 @@ pub fn dispatch_pointer_button(
 }
 
 fn recording_conflicts_with_text_input(state: &SettingsState) -> bool {
-    state.recording_keybind.is_some() && state.has_focused_text_input()
+    state.is_recording_shortcut() && state.has_focused_text_input()
 }
 
 /// Reconciles keybind recording state immediately after `CpuPanelRuntime::step_frame` drains
@@ -56,7 +56,7 @@ pub fn reconcile_post_frame_recording(runtime: &mut CpuPanelRuntime<SettingsStat
                 .pending_recording_cancel
                 .take()
                 .is_some_and(|armed_gen| {
-                    state.recording_keybind.is_some() && state.recording_generation == armed_gen
+                    state.is_recording_shortcut() && state.recording_generation == armed_gen
                 });
         if cancel_for_focus || cancel_for_outside_click {
             state.cancel_recording_keybind();

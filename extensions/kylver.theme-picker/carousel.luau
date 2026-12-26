@@ -14,8 +14,14 @@ local Carousel = {}
 
 local VISIBLE_RADIUS = 4
 local MAX_DOTS = 15
+local DOT_TARGET_SIZE = 24
+local DOT_MARK_SIZE = 6
+local ACTIVE_DOT_W = 22
+local ACTIVE_DOT_H = 6
+local DOT_GAP = 2
+local RAIL_PAD_H = 4
 local LAYOUT_GAP = 12
-local RAIL_HEIGHT = 14
+local RAIL_HEIGHT = DOT_TARGET_SIZE
 
 local function resolve_radius(corner_radius: number, max_radius: number): number
 	if corner_radius <= 0 then
@@ -187,25 +193,31 @@ local function render_filter_pill(state: ThemePickerState, metrics: Metrics, mod
 	})
 end
 
-local function render_dot_rail(state: ThemePickerState, modal_ctx: any): ViewNode?
+local function dot_window(count: number, selected: number, max_width: number): (number, number)
+	local avail = max_width - 2 * RAIL_PAD_H
+	local fit = math.max(1, math.floor((avail + DOT_GAP) / (DOT_TARGET_SIZE + DOT_GAP)))
+	local limit = math.min(MAX_DOTS, fit)
+	if count <= limit then
+		return 1, count
+	end
+	local half = math.floor(limit / 2)
+	local win_start = math.clamp(selected - half, 1, count - limit + 1)
+	return win_start, win_start + limit - 1
+end
+
+local function render_dot_rail(state: ThemePickerState, metrics: Metrics, modal_ctx: any): ViewNode?
 	local count = #state.filtered
-	local selected = state.selected
 	if count <= 1 then
 		return nil
 	end
+	local selected = math.clamp(state.selected, 1, count)
 	local corner_radius: number = if type(modal_ctx) == "table" and type(modal_ctx.corner_radius) == "number"
 		then modal_ctx.corner_radius
 		else 12
 	local reduce_motion: boolean = type(modal_ctx) == "table" and modal_ctx.reduce_motion == true
 	local dot_radius = if corner_radius <= 0 then 0 else 999
 
-	local win_start = 1
-	local win_end = count
-	if count > MAX_DOTS then
-		local half = math.floor(MAX_DOTS / 2)
-		win_start = math.clamp(selected - half, 1, count - MAX_DOTS + 1)
-		win_end = win_start + MAX_DOTS - 1
-	end
+	local win_start, win_end = dot_window(count, selected, metrics.stage_w)
 
 	local dot_motion: SpringSpec = if reduce_motion then "none" else "reflow"
 	local dots: { ViewNode } = {}
@@ -214,15 +226,23 @@ local function render_dot_rail(state: ThemePickerState, modal_ctx: any): ViewNod
 			table.insert(
 				dots,
 				ui.box({
-					key = "theme-dot-active",
-					tooltip = state.filtered[i].name .. ", selected",
-					width = 22,
-					height = 6,
-					radius = dot_radius,
-					bg = "surface.accent",
-					matched_id = "theme-carousel-dot",
-					matched_in_place = true,
-					motion = dot_motion,
+					key = "theme-dot-active-slot",
+					width = DOT_TARGET_SIZE,
+					height = DOT_TARGET_SIZE,
+					align = "center",
+					justify = "center",
+				}, {
+					ui.box({
+						key = "theme-dot-active",
+						tooltip = state.filtered[i].name .. ", selected",
+						width = ACTIVE_DOT_W,
+						height = ACTIVE_DOT_H,
+						radius = dot_radius,
+						bg = "surface.accent",
+						matched_id = "theme-carousel-dot",
+						matched_in_place = true,
+						motion = dot_motion,
+					}),
 				})
 			)
 		else
@@ -231,12 +251,20 @@ local function render_dot_rail(state: ThemePickerState, modal_ctx: any): ViewNod
 				ui.box({
 					key = "theme-dot:" .. tostring(i),
 					tooltip = "Go to " .. state.filtered[i].name .. ", not selected",
-					width = 6,
-					height = 6,
-					radius = dot_radius,
-					bg = "text.muted",
-					opacity = 0.45,
+					width = DOT_TARGET_SIZE,
+					height = DOT_TARGET_SIZE,
+					align = "center",
+					justify = "center",
 					on_press = ui.action("select_dot", { index = i }),
+				}, {
+					ui.box({
+						key = "theme-dot-mark:" .. tostring(i),
+						width = DOT_MARK_SIZE,
+						height = DOT_MARK_SIZE,
+						radius = dot_radius,
+						bg = "text.muted",
+						opacity = 0.45,
+					}),
 				})
 			)
 		end
@@ -245,10 +273,10 @@ local function render_dot_rail(state: ThemePickerState, modal_ctx: any): ViewNod
 	return ui.row({
 		key = "theme-dot-rail",
 		height = RAIL_HEIGHT,
-		gap = 6,
+		gap = DOT_GAP,
 		align = "center",
 		justify = "center",
-		padding = { v = 4, h = 8 },
+		padding = { v = 0, h = RAIL_PAD_H },
 	}, dots)
 end
 
@@ -344,7 +372,7 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 		table.insert(column_children, stage_el)
 	end
 
-	local dot_rail = render_dot_rail(state, modal_ctx)
+	local dot_rail = render_dot_rail(state, metrics, modal_ctx)
 	if dot_rail ~= nil then
 		table.insert(column_children, dot_rail)
 	end

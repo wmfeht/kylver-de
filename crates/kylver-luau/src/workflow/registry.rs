@@ -5,7 +5,14 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static NEXT_WORKFLOW_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_workflow_revision() -> u64 {
+    NEXT_WORKFLOW_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 use kylver_core::{Action, AudioAction, BrightnessAction};
 use tracing::{info, warn};
@@ -52,6 +59,7 @@ impl WorkflowRegistry {
             keybinds_path,
             overrides,
             plugins: Vec::new(),
+            revision: 0,
         };
         registry.rescan_and_reload();
         registry
@@ -112,6 +120,11 @@ impl WorkflowRegistry {
         &self.overrides
     }
 
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Replaces the active [`KeybindOverrides`] (clearing any attached `keybinds_path`) and
     /// immediately reloads all workflow plugins so new chords take effect.
     pub fn set_overrides(&mut self, overrides: KeybindOverrides) {
@@ -149,6 +162,7 @@ impl WorkflowRegistry {
                 }
             }
         }
+        self.revision = next_workflow_revision();
     }
 
     fn reload_overrides(&mut self) {

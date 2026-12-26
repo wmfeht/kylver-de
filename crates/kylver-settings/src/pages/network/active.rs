@@ -2,14 +2,19 @@
 
 use super::{device_matches, format_band_label, keyed_group_card, mono_pill};
 use crate::controls::{
-    BadgeTone, action_button, badge_pill, card_surface, mono_font, panel_border,
-    readable_accent_ink, row_desc_font, row_title_font, small_medium_font,
+    action_button, card_surface, mono_font, panel_border, readable_accent_ink, row_desc_font,
+    row_title_font, small_medium_font,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::state::{NetworkDeviceFailure, NetworkDevicePendingOp, SettingsState};
 use kylver_kit::{IconName, KylverLook};
-use kylver_services::ConnectivityState;
-use kylver_services::{NetworkDeviceInfo, NetworkKind, NetworkSnapshot};
+use kylver_services::network::{
+    NM_DEVICE_STATE_ACTIVATED, NM_DEVICE_STATE_CONFIG, NM_DEVICE_STATE_DEACTIVATING,
+    NM_DEVICE_STATE_FAILED, NM_DEVICE_STATE_IP_CHECK, NM_DEVICE_STATE_IP_CONFIG,
+    NM_DEVICE_STATE_NEED_AUTH, NM_DEVICE_STATE_PREPARE, NM_DEVICE_STATE_SECONDARIES,
+    NM_DEVICE_STATE_UNAVAILABLE, NM_DEVICE_STATE_UNMANAGED,
+};
+use kylver_services::{ConnectivityState, NetworkDeviceInfo, NetworkKind, NetworkSnapshot};
 use rune::{El, col, el, row, text};
 
 const HERO_META: SearchMeta = SearchMeta::new(
@@ -21,12 +26,19 @@ const HERO_META: SearchMeta = SearchMeta::new(
 const ETHERNET_META: SearchMeta = SearchMeta::new(
     "network-ethernet",
     "Ethernet",
-    "Wired cable LAN interface link speed connect disconnect.",
-    "ethernet wired cable lan interface link speed connect disconnect",
+    "Wired cable LAN interface link speed connect disconnect retry details.",
+    "ethernet wired cable lan interface link speed connect disconnect retry carrier unmanaged unavailable",
 );
 
+fn hero_matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    HERO_META.matches(query)
+        || matches_link_details(state, query)
+        || (state.network.snapshot.active_kind == NetworkKind::Ethernet
+            && ETHERNET_META.matches(query))
+}
+
 pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
-    if HERO_META.matches(query) || matches_link_details(state, query) {
+    if hero_matches_query(state, query) {
         return true;
     }
     state
@@ -57,31 +69,91 @@ pub(super) fn active_connection_section(
     look: &KylverLook,
     query: &SearchQuery,
 ) -> Option<El> {
-    let net = &state.network;
-    let snap = &net.snapshot;
     let mut rows: Vec<(String, El)> = Vec::new();
+    let hero_match = hero_matches_query(state, query);
 
-    if HERO_META.matches(query) || matches_link_details(state, query) {
-        rows.push(("hero".to_owned(), hero_row(snap, look)));
+    append_non_ethernet_hero(state, look, hero_match, &mut rows);
+    append_ethernet_rows(state, look, query, &mut rows);
+
+    keyed_group_card(look, "network-card-active", rows)
+}
+
+fn append_non_ethernet_hero(
+    state: &SettingsState,
+    look: &KylverLook,
+    hero_match: bool,
+    rows: &mut Vec<(String, El)>,
+) {
+    let snap = &state.network.snapshot;
+    if has_primary_ethernet_device(snap) || !hero_match {
+        return;
+    }
+    rows.push(("hero".to_owned(), hero_row(snap, look)));
+    if matches!(snap.active_kind, NetworkKind::Wifi | NetworkKind::Ethernet) {
         rows.push(("details".to_owned(), link_details(state, look)));
     }
+}
 
-    let eth_section_match = ETHERNET_META.matches(query);
+fn has_primary_ethernet_device(snap: &NetworkSnapshot) -> bool {
+    let Some(primary) = primary_ethernet_iface(snap) else {
+        return false;
+    };
+    snap.devices
+        .iter()
+        .any(|d| d.kind == NetworkKind::Ethernet && d.iface == primary)
+}
+
+fn matches_ethernet_row(
+    dev: &NetworkDeviceInfo,
+    query: &SearchQuery,
+    eth_match: bool,
+    primary_hero_match: bool,
+) -> bool {
+    eth_match || primary_hero_match || device_matches(dev, query)
+}
+
+fn append_ethernet_rows(
+    state: &SettingsState,
+    look: &KylverLook,
+    query: &SearchQuery,
+    rows: &mut Vec<(String, El)>,
+) {
+    let snap = &state.network.snapshot;
+    let hero_match = HERO_META.matches(query) || matches_link_details(state, query);
+    let eth_match = ETHERNET_META.matches(query);
+    let primary_eth_iface = primary_ethernet_iface(snap);
     for (idx, dev) in snap
         .devices
         .iter()
         .filter(|d| d.kind == NetworkKind::Ethernet)
         .enumerate()
     {
-        if !eth_section_match && !device_matches(dev, query) {
+        let is_primary = primary_eth_iface == Some(dev.iface.as_str());
+        if !matches_ethernet_row(dev, query, eth_match, is_primary && hero_match) {
             continue;
         }
-
-        let eth_row = ethernet_row(look, idx, dev);
-        rows.push((format!("eth-{idx}-{}", dev.iface), eth_row));
+        let ctx = EthernetItemCtx {
+            idx,
+            dev,
+            is_primary,
+        };
+        rows.push((
+            format!("eth-{idx}-{}", dev.iface),
+            ethernet_item(state, look, &ctx, query),
+        ));
     }
+}
 
-    keyed_group_card(look, "network-card-active", rows)
+fn primary_ethernet_iface(snap: &NetworkSnapshot) -> Option<&str> {
+    if snap.active_kind != NetworkKind::Ethernet {
+        return None;
+    }
+    snap.active_iface.as_deref().or_else(|| {
+        snap.devices
+            .iter()
+            .find(|d| d.kind == NetworkKind::Ethernet && d.connected)
+            .map(|d| d.iface.as_str())
+    })
 }
 
 fn matches_link_details(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -200,9 +272,29 @@ fn transport_tile(look: &KylverLook, transport_icon: IconName, connected: bool) 
         .child(look.icon_el(transport_icon, 18.0, tile_ink))
 }
 
-fn connection_badges(snap: &NetworkSnapshot, look: &KylverLook, connected: bool) -> El {
+fn vpn_pill(look: &KylverLook, key: &str, vpn_name: &str) -> El {
     let kit = &look.kit;
     let c = &kit.c;
+    let vpn_fill = kit.alpha(c.bg_accent, 0.14);
+    let vpn_ink = readable_accent_ink(look, card_surface(look), vpn_fill, c.text_accent);
+    row()
+        .key(key.to_owned())
+        .px(8.0)
+        .py(2.0)
+        .gap(5.0)
+        .items_center()
+        .radius(look.round(999.0).min(10.0))
+        .fill(vpn_fill)
+        .border(1.0, kit.alpha(c.bg_accent, 0.42))
+        .child(look.icon_el(IconName::Shield, 11.0, vpn_ink))
+        .child(
+            text(vpn_name.to_owned())
+                .font(small_medium_font(look))
+                .color(vpn_ink),
+        )
+}
+
+fn connection_badges(snap: &NetworkSnapshot, look: &KylverLook, connected: bool) -> El {
     let mut right_cluster = row()
         .gaps(6.0, 8.0)
         .flex_wrap()
@@ -211,50 +303,32 @@ fn connection_badges(snap: &NetworkSnapshot, look: &KylverLook, connected: bool)
         .items_center();
 
     if let Some(vpn_name) = snap.active_vpn.as_deref().filter(|s| !s.trim().is_empty()) {
-        let vpn_fill = kit.alpha(c.bg_accent, 0.14);
-        let vpn_ink = readable_accent_ink(look, card_surface(look), vpn_fill, c.text_accent);
-        right_cluster = right_cluster.child(
-            row()
-                .key("network-hero-vpn-pill")
-                .px(8.0)
-                .py(2.0)
-                .gap(5.0)
-                .items_center()
-                .radius(look.round(999.0).min(10.0))
-                .fill(vpn_fill)
-                .border(1.0, kit.alpha(c.bg_accent, 0.42))
-                .child(look.icon_el(IconName::Shield, 11.0, vpn_ink))
-                .child(
-                    text(vpn_name.to_owned())
-                        .font(small_medium_font(look))
-                        .color(vpn_ink),
-                ),
-        );
+        right_cluster = right_cluster.child(vpn_pill(look, "network-hero-vpn-pill", vpn_name));
     }
 
+    if let Some(text_rate) = throughput_label(snap, connected) {
+        right_cluster = right_cluster.child(mono_pill(
+            look,
+            "network-hero-throughput".to_owned(),
+            text_rate,
+            false,
+        ));
+    }
+
+    let (label, tone) = connectivity_badge_spec(snap.connectivity, snap.active_kind);
+    right_cluster.child(tone_badge(look, "network-connectivity-badge", label, tone))
+}
+
+fn throughput_label(snap: &NetworkSnapshot, connected: bool) -> Option<String> {
     if let Some(stats) = &snap.stats {
         let rx = format_throughput_rate(stats.rx_bytes_per_sec);
         let tx = format_throughput_rate(stats.tx_bytes_per_sec);
-        right_cluster = right_cluster.child(mono_pill(
-            look,
-            "network-hero-throughput".to_owned(),
-            format!("\u{2193} {rx}  \u{2191} {tx}"),
-            false,
-        ));
+        Some(format!("\u{2193} {rx}  \u{2191} {tx}"))
     } else if connected {
-        right_cluster = right_cluster.child(mono_pill(
-            look,
-            "network-hero-throughput".to_owned(),
-            "\u{2193} 0 B/s  \u{2191} 0 B/s",
-            false,
-        ));
+        Some("\u{2193} 0 B/s  \u{2191} 0 B/s".to_owned())
+    } else {
+        None
     }
-
-    right_cluster.child(connectivity_badge(
-        look,
-        snap.connectivity,
-        snap.active_kind,
-    ))
 }
 
 fn link_details(state: &SettingsState, look: &KylverLook) -> El {
@@ -302,30 +376,281 @@ fn link_details(state: &SettingsState, look: &KylverLook) -> El {
         .child(detail_cell(look, "link", "Link", link))
 }
 
-fn ethernet_row(look: &KylverLook, idx: usize, dev: &NetworkDeviceInfo) -> El {
-    let c = &look.kit.c;
-    let controls = ethernet_controls(look, idx, dev);
-    let desc = if dev.connected {
-        "Wired Ethernet interface (active)"
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EthernetAction {
+    None,
+    Connect,
+    Disconnect,
+    RetryConnect,
+    RetryDisconnect,
+    Pending(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EthernetRowSpec {
+    pub(super) subtitle: String,
+    pub(super) badge_label: &'static str,
+    pub(super) badge_tone: ConnectivityTone,
+    pub(super) action: EthernetAction,
+}
+
+fn is_nm_connecting(state: u32) -> bool {
+    matches!(
+        state,
+        NM_DEVICE_STATE_PREPARE
+            | NM_DEVICE_STATE_CONFIG
+            | NM_DEVICE_STATE_IP_CONFIG
+            | NM_DEVICE_STATE_IP_CHECK
+            | NM_DEVICE_STATE_SECONDARIES
+    )
+}
+
+fn has_no_cable(dev: &NetworkDeviceInfo) -> bool {
+    dev.state == NM_DEVICE_STATE_UNAVAILABLE || dev.carrier == Some(false)
+}
+
+fn pending_ethernet_spec(
+    dev: &NetworkDeviceInfo,
+    pending: Option<NetworkDevicePendingOp>,
+) -> Option<EthernetRowSpec> {
+    if pending == Some(NetworkDevicePendingOp::Connecting) || is_nm_connecting(dev.state) {
+        return Some(EthernetRowSpec {
+            subtitle: "Establishing wired Ethernet connection\u{2026}".to_owned(),
+            badge_label: "Connecting\u{2026}",
+            badge_tone: ConnectivityTone::Accent,
+            action: EthernetAction::Pending("Connecting\u{2026}"),
+        });
+    }
+    if pending == Some(NetworkDevicePendingOp::Disconnecting)
+        || dev.state == NM_DEVICE_STATE_DEACTIVATING
+    {
+        return Some(EthernetRowSpec {
+            subtitle: "Disconnecting wired Ethernet interface\u{2026}".to_owned(),
+            badge_label: "Disconnecting\u{2026}",
+            badge_tone: ConnectivityTone::Muted,
+            action: EthernetAction::Pending("Disconnecting\u{2026}"),
+        });
+    }
+    None
+}
+
+fn connected_ethernet_spec(
+    is_primary: bool,
+    connectivity: ConnectivityState,
+    failure: Option<&NetworkDeviceFailure>,
+) -> EthernetRowSpec {
+    if let Some(err) = failure.filter(|f| f.op == NetworkDevicePendingOp::Disconnecting) {
+        return EthernetRowSpec {
+            subtitle: err.message.clone(),
+            badge_label: "Connected",
+            badge_tone: ConnectivityTone::Warning,
+            action: EthernetAction::RetryDisconnect,
+        };
+    }
+    let (badge_label, badge_tone) = if is_primary {
+        connectivity_badge_spec(connectivity, NetworkKind::Ethernet)
     } else {
-        "Wired Ethernet interface (disconnected)"
+        ("Connected", ConnectivityTone::Accent)
+    };
+    let subtitle = if is_primary {
+        "Active wired Ethernet connection"
+    } else {
+        "Wired Ethernet connected"
+    };
+    EthernetRowSpec {
+        subtitle: subtitle.to_owned(),
+        badge_label,
+        badge_tone,
+        action: EthernetAction::Disconnect,
+    }
+}
+
+pub(super) struct EthernetSpecInput<'a> {
+    pub(super) dev: &'a NetworkDeviceInfo,
+    pub(super) is_primary: bool,
+    pub(super) connectivity: ConnectivityState,
+    pub(super) pending: Option<NetworkDevicePendingOp>,
+    pub(super) failure: Option<&'a NetworkDeviceFailure>,
+}
+
+struct EthernetItemCtx<'a> {
+    idx: usize,
+    dev: &'a NetworkDeviceInfo,
+    is_primary: bool,
+}
+
+struct EthernetRowView<'a> {
+    ctx: &'a EthernetItemCtx<'a>,
+    spec: &'a EthernetRowSpec,
+    disclosure_id: &'a str,
+    expanded: bool,
+}
+
+fn failed_ethernet_spec(failure: Option<&NetworkDeviceFailure>) -> EthernetRowSpec {
+    let subtitle = failure
+        .map(|f| f.message.trim())
+        .filter(|m| !m.is_empty())
+        .map_or_else(
+            || "Connection failed. Check the cable and profile settings, then retry.".to_owned(),
+            str::to_owned,
+        );
+    EthernetRowSpec {
+        subtitle,
+        badge_label: "Failed",
+        badge_tone: ConnectivityTone::Warning,
+        action: EthernetAction::RetryConnect,
+    }
+}
+
+fn disconnected_ethernet_spec(
+    dev: &NetworkDeviceInfo,
+    failure: Option<&NetworkDeviceFailure>,
+) -> EthernetRowSpec {
+    if dev.state == NM_DEVICE_STATE_UNMANAGED {
+        return EthernetRowSpec {
+            subtitle:
+                "Managed outside NetworkManager. Enable management in NetworkManager to connect."
+                    .to_owned(),
+            badge_label: "Unmanaged",
+            badge_tone: ConnectivityTone::Muted,
+            action: EthernetAction::None,
+        };
+    }
+    if has_no_cable(dev) {
+        return EthernetRowSpec {
+            subtitle: "No Ethernet cable detected. Plug in a cable to connect.".to_owned(),
+            badge_label: "No cable",
+            badge_tone: ConnectivityTone::Warning,
+            action: EthernetAction::None,
+        };
+    }
+    if dev.state == NM_DEVICE_STATE_NEED_AUTH {
+        return EthernetRowSpec {
+            subtitle:
+                "Authentication required (such as 802.1X). Check your wired profile and retry."
+                    .to_owned(),
+            badge_label: "Auth required",
+            badge_tone: ConnectivityTone::Warning,
+            action: EthernetAction::RetryConnect,
+        };
+    }
+    if dev.state == NM_DEVICE_STATE_FAILED || failure.is_some() {
+        return failed_ethernet_spec(failure);
+    }
+    EthernetRowSpec {
+        subtitle: "Ready to connect".to_owned(),
+        badge_label: "Disconnected",
+        badge_tone: ConnectivityTone::Muted,
+        action: EthernetAction::Connect,
+    }
+}
+
+pub(super) fn ethernet_row_spec(input: &EthernetSpecInput<'_>) -> EthernetRowSpec {
+    if let Some(spec) = pending_ethernet_spec(input.dev, input.pending) {
+        return spec;
+    }
+    if input.dev.connected || input.dev.state == NM_DEVICE_STATE_ACTIVATED {
+        return connected_ethernet_spec(input.is_primary, input.connectivity, input.failure);
+    }
+    disconnected_ethernet_spec(input.dev, input.failure)
+}
+
+pub(super) fn ethernet_details_disclosure_id(iface: &str) -> String {
+    format!("network-eth-details-{iface}")
+}
+
+fn ethernet_details_match_query(
+    state: &SettingsState,
+    ctx: &EthernetItemCtx<'_>,
+    query: &SearchQuery,
+) -> bool {
+    if query.is_empty() {
+        return false;
+    }
+    let speed = ctx
+        .dev
+        .speed_mbps
+        .filter(|&mbps| mbps > 0)
+        .map(|mbps| format!("{mbps} Mbps"))
+        .unwrap_or_default();
+    let mut fields: Vec<&str> = vec![&speed];
+    if let Some(ip) = ctx.dev.ipv4_address.as_deref() {
+        fields.push(ip);
+    }
+    if let Some(gw) = ctx.dev.gateway.as_deref() {
+        fields.push(gw);
+    }
+    if ctx.is_primary {
+        if let Some(mac) = state.network.mac_address.as_deref() {
+            fields.push(mac);
+        }
+        if let Some(vpn) = state
+            .network
+            .snapshot
+            .active_vpn
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            fields.push(vpn);
+        }
+        for dns in &state.network.dns_servers {
+            fields.push(dns.as_str());
+        }
+    }
+    query.matches_fields(&fields)
+}
+
+fn ethernet_item(
+    state: &SettingsState,
+    look: &KylverLook,
+    ctx: &EthernetItemCtx<'_>,
+    query: &SearchQuery,
+) -> El {
+    let snap = &state.network.snapshot;
+    let spec_input = EthernetSpecInput {
+        dev: ctx.dev,
+        is_primary: ctx.is_primary,
+        connectivity: snap.connectivity,
+        pending: state.network_device_pending_op(&ctx.dev.iface),
+        failure: state.network_device_failure(&ctx.dev.iface),
+    };
+    let spec = ethernet_row_spec(&spec_input);
+    let disclosure_id = ethernet_details_disclosure_id(&ctx.dev.iface);
+    let expanded = state.is_disclosure_open(
+        &disclosure_id,
+        ethernet_details_match_query(state, ctx, query),
+    );
+    let view = EthernetRowView {
+        ctx,
+        spec: &spec,
+        disclosure_id: &disclosure_id,
+        expanded,
     };
 
+    let main_row = ethernet_row(look, &view);
+    let mut wrapper = col().w_full().min_w(0.0).child(main_row);
+    if expanded {
+        wrapper = wrapper.child(ethernet_details_panel(state, look, ctx));
+    }
+    wrapper
+}
+
+fn ethernet_row(look: &KylverLook, view: &EthernetRowView<'_>) -> El {
+    let c = &look.kit.c;
+    let dev = view.ctx.dev;
+    let idx = view.ctx.idx;
+    let icon_ink = if dev.connected {
+        c.icon_accent
+    } else {
+        c.text_muted
+    };
     let header = row()
         .grow(1.0)
         .shrink()
         .min_w(210.0)
         .gap(12.0)
         .items_center()
-        .child(look.icon_el(
-            IconName::Ethernet,
-            16.0,
-            if dev.connected {
-                c.icon_accent
-            } else {
-                c.text_muted
-            },
-        ))
+        .child(look.icon_el(IconName::Ethernet, 16.0, icon_ink))
         .child(
             col()
                 .grow(1.0)
@@ -339,12 +664,13 @@ fn ethernet_row(look: &KylverLook, idx: usize, dev: &NetworkDeviceInfo) -> El {
                         .truncate(),
                 )
                 .child(
-                    text(desc)
+                    text(view.spec.subtitle.clone())
                         .font(row_desc_font(look))
                         .color(c.text_muted)
-                        .truncate(),
+                        .wrap(),
                 ),
         );
+    let controls = ethernet_controls(look, view);
 
     row()
         .key(format!("network-eth-row-{idx}-{}", dev.iface))
@@ -359,68 +685,175 @@ fn ethernet_row(look: &KylverLook, idx: usize, dev: &NetworkDeviceInfo) -> El {
         .child(controls)
 }
 
-fn ethernet_controls(look: &KylverLook, idx: usize, dev: &NetworkDeviceInfo) -> El {
+fn ethernet_controls(look: &KylverLook, view: &EthernetRowView<'_>) -> El {
+    let dev = view.ctx.dev;
+    let idx = view.ctx.idx;
+    let status_key = format!("network-eth-status-{idx}-{}", dev.iface);
     let mut controls = row()
         .key(format!("network-eth-controls-{idx}-{}", dev.iface))
         .gaps(6.0, 8.0)
         .flex_wrap()
         .min_w(0.0)
         .max_w_full()
-        .items_center();
-
-    if let Some(mbps) = dev.speed_mbps.filter(|&speed| speed > 0) {
-        controls = controls.child(
-            badge_pill(look, format!("{mbps} Mbps"), BadgeTone::Muted)
-                .key(format!("network-eth-speed-{idx}-{}", dev.iface)),
-        );
-    }
-
-    if let Some(ip) = dev.ipv4_address.as_deref().filter(|s| !s.trim().is_empty()) {
-        controls = controls.child(mono_pill(
+        .items_center()
+        .child(tone_badge(
             look,
-            format!("network-eth-ip-{idx}-{}", dev.iface),
-            ip,
-            false,
+            &status_key,
+            view.spec.badge_label,
+            view.spec.badge_tone,
         ));
+
+    if let Some(btn) = ethernet_action_button(look, idx, &dev.iface, view.spec.action) {
+        controls = controls.child(btn);
     }
 
-    if dev.connected {
-        let iface = dev.iface.clone();
-        controls = controls
-            .child(
-                badge_pill(look, "Connected", BadgeTone::Accent)
-                    .key(format!("network-eth-status-{idx}-{}", dev.iface)),
-            )
-            .child(action_button(
-                look,
-                format!("network-eth-disconnect-{idx}-{}", dev.iface),
-                "Disconnect",
-                None,
-                false,
-                false,
-                move |s, _| s.network_disconnect(Some(&iface)),
-            ));
+    let disc_owned = view.disclosure_id.to_owned();
+    let expanded = view.expanded;
+    let chevron = if expanded {
+        IconName::ChevronDown
     } else {
-        controls = controls
-            .child(
-                badge_pill(look, "Disconnected", BadgeTone::Muted)
-                    .key(format!("network-eth-status-{idx}-{}", dev.iface)),
-            )
-            .child(action_button(
-                look,
-                format!("network-eth-connect-{idx}-{}", dev.iface),
-                "Connect",
-                None,
-                false,
-                true,
-                |_, _| {},
-            ));
+        IconName::ChevronRight
+    };
+    controls.child(action_button(
+        look,
+        format!("network-eth-details-toggle-{idx}-{}", dev.iface),
+        "Details",
+        Some(chevron),
+        false,
+        false,
+        move |s, _| s.toggle_disclosure(&disc_owned, expanded),
+    ))
+}
+
+fn ethernet_action_button(
+    look: &KylverLook,
+    idx: usize,
+    iface: &str,
+    action: EthernetAction,
+) -> Option<El> {
+    let target = iface.to_owned();
+    match action {
+        EthernetAction::None => None,
+        EthernetAction::Disconnect => Some(action_button(
+            look,
+            format!("network-eth-disconnect-{idx}-{iface}"),
+            "Disconnect",
+            None,
+            false,
+            false,
+            move |s, _| s.network_disconnect(Some(&target)),
+        )),
+        EthernetAction::Connect => Some(action_button(
+            look,
+            format!("network-eth-connect-{idx}-{iface}"),
+            "Connect",
+            None,
+            true,
+            false,
+            move |s, _| s.network_connect_device(&target),
+        )),
+        EthernetAction::RetryConnect => Some(action_button(
+            look,
+            format!("network-eth-retry-{idx}-{iface}"),
+            "Retry",
+            Some(IconName::Refresh),
+            false,
+            false,
+            move |s, _| s.network_connect_device(&target),
+        )),
+        EthernetAction::RetryDisconnect => Some(action_button(
+            look,
+            format!("network-eth-retry-{idx}-{iface}"),
+            "Retry",
+            Some(IconName::Refresh),
+            false,
+            false,
+            move |s, _| s.network_disconnect(Some(&target)),
+        )),
+        EthernetAction::Pending(label) => Some(action_button(
+            look,
+            format!("network-eth-pending-{idx}-{iface}"),
+            label,
+            None,
+            false,
+            true,
+            |_, _| {},
+        )),
     }
-    controls
+}
+
+fn ethernet_details_panel(
+    state: &SettingsState,
+    look: &KylverLook,
+    ctx: &EthernetItemCtx<'_>,
+) -> El {
+    let net = &state.network;
+    let snap = &net.snapshot;
+    let dev = ctx.dev;
+    let idx = ctx.idx;
+    let is_primary = ctx.is_primary;
+    let ipv4 = dev
+        .ipv4_address
+        .clone()
+        .or_else(|| is_primary.then(|| snap.ipv4_address.clone()).flatten())
+        .unwrap_or_else(|| "\u{2014}".to_owned());
+    let gateway = dev
+        .gateway
+        .clone()
+        .or_else(|| is_primary.then(|| snap.gateway.clone()).flatten())
+        .unwrap_or_else(|| "\u{2014}".to_owned());
+    let link = dev
+        .speed_mbps
+        .filter(|&mbps| mbps > 0)
+        .map(|mbps| format!("{mbps} Mbps"))
+        .or_else(|| has_no_cable(dev).then(|| "No cable".to_owned()))
+        .unwrap_or_else(|| "\u{2014}".to_owned());
+
+    let mut panel = row()
+        .key(format!("network-eth-details-{idx}-{}", dev.iface))
+        .w_full()
+        .min_w(0.0)
+        .pl(46.0)
+        .pr(18.0)
+        .py(12.0)
+        .flex_wrap()
+        .gap(18.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], panel_border(look))
+        .fill(look.kit.alpha(look.kit.c.bg_accent, 0.04))
+        .child(detail_cell(look, &format!("{idx}-ipv4"), "IPv4", ipv4))
+        .child(detail_cell(
+            look,
+            &format!("{idx}-gateway"),
+            "Gateway",
+            gateway,
+        ))
+        .child(detail_cell(look, &format!("{idx}-link"), "Link", link));
+
+    if is_primary {
+        let dns = if net.dns_servers.is_empty() {
+            "\u{2014}".to_owned()
+        } else {
+            net.dns_servers.join(", ")
+        };
+        let mac = net
+            .mac_address
+            .clone()
+            .unwrap_or_else(|| "\u{2014}".to_owned());
+        panel = panel
+            .child(detail_cell(look, "dns", "DNS", dns))
+            .child(detail_cell(look, "mac", "MAC", mac));
+        if let Some(rate) = throughput_label(snap, dev.connected) {
+            panel = panel.child(detail_cell(look, "throughput", "Throughput", rate));
+        }
+        if let Some(vpn_name) = snap.active_vpn.as_deref().filter(|s| !s.trim().is_empty()) {
+            panel = panel.child(vpn_pill(look, "network-hero-vpn-pill", vpn_name));
+        }
+    }
+    panel
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ConnectivityTone {
+pub(super) enum ConnectivityTone {
     Success,
     Accent,
     Warning,
@@ -446,14 +879,9 @@ fn connectivity_badge_spec(
     }
 }
 
-fn connectivity_badge(
-    look: &KylverLook,
-    connectivity: ConnectivityState,
-    active_kind: NetworkKind,
-) -> El {
+fn tone_badge(look: &KylverLook, key: &str, label: &str, tone: ConnectivityTone) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-    let (label, tone) = connectivity_badge_spec(connectivity, active_kind);
     let (fill, border, preferred_ink) = match tone {
         ConnectivityTone::Success => (c.success.bg, c.success.border, c.success.fg),
         ConnectivityTone::Accent => (
@@ -467,14 +895,18 @@ fn connectivity_badge(
     let ink = readable_accent_ink(look, card_surface(look), fill, preferred_ink);
 
     row()
-        .key("network-connectivity-badge")
+        .key(key.to_owned())
         .px(8.0)
         .py(2.0)
         .items_center()
         .radius(look.round(999.0).min(10.0))
         .fill(fill)
         .border(1.0, border)
-        .child(text(label).font(small_medium_font(look)).color(ink))
+        .child(
+            text(label.to_owned())
+                .font(small_medium_font(look))
+                .color(ink),
+        )
 }
 
 pub(super) fn format_throughput_rate(bytes_per_sec: f64) -> String {

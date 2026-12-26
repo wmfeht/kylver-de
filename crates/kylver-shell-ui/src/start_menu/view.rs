@@ -8,31 +8,35 @@ use kylver_kit::look::{KylverLook, ShellBorderSpec};
 use kylver_kit::panel_ui::scale_text_style;
 use kylver_kit::scrollbar::ScrollBarLook;
 use kylver_services::ThemePaletteSummary;
-use kylver_services::launcher::AppBadge;
+use kylver_services::launcher::{AppBadge, MenuKind};
 use kylver_shell_core::{ComponentHost, ShellAction, SurfaceContext};
 use rune::{Color, Cx, El, HelpLook, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::{TableStyle, TooltipAppearance, TooltipStyle, root};
 
 use crate::luau_renderer::parse_hex_color;
 use crate::start_menu::state::{
-    StartMenuState, ViewMode, monogram_for, panel_size, theme_swatch_key,
+    OMACAST_HEIGHT, StartMenuState, ViewMode, effective_panel_width, is_compact_width,
+    monogram_for, theme_swatch_key,
 };
 
+mod compact;
 mod context;
+mod empty;
 mod footer;
 mod header;
 mod lists;
+mod pin_action;
 mod pinned;
 mod tree;
 
+use compact::compact_home_body;
 use context::attach_context_menu;
 #[cfg(test)]
-pub(crate) use footer::{
-    FOOTER_SETTINGS_ICON, FooterButtonStyle, footer_button_style, footer_power_icon,
-};
+pub(crate) use footer::{FOOTER_LOCK_ICON, FooterButtonStyle, footer_button_style};
 use footer::{component_footer_bar, footer_bar};
 use header::header_bar;
 use lists::Lists;
+use pin_action::{PinActionButton, attach_pin_a11y_action, inline_pin_button};
 use pinned::pinned_column;
 use tree::menu_column;
 
@@ -103,17 +107,19 @@ pub(crate) fn omacast_footer_fill(look: &KylverLook) -> Color {
 pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     state.mark_frame_rendered();
     let look = &state.look;
+    let viewport_w = state.viewport_width();
+    let compact = is_compact_width(viewport_w);
     cx.help_look(startmenu_help_look(look));
-    let body = menu_body(state, look, RenderMode::Interactive);
+    let body = menu_body(state, look, RenderMode::Interactive, compact);
 
-    let frame = PanelFrame::new(look);
+    let frame = PanelFrame::new(look, viewport_w);
     let panel = frame
         .panel()
-        .child(header_bar(state, look, RenderMode::Interactive))
+        .child(header_bar(state, look, RenderMode::Interactive, compact))
         .child(hairline(look.border_subtle))
         .child(body)
         .child(hairline(look.border_subtle))
-        .child(footer_bar(state, look));
+        .child(footer_bar(state, look, compact));
 
     let panel = frame
         .finish(panel, look)
@@ -147,10 +153,12 @@ pub fn component_view(
         &state.look
     };
     cx.help_look(startmenu_help_look(look));
-    let frame = PanelFrame::new(look);
-    let header = header_bar(state, look, RenderMode::Component);
-    let body = menu_body(state, look, RenderMode::Component);
-    let footer = component_footer_bar(state, look);
+    let viewport_w = ctx.logical_size.0;
+    let compact = is_compact_width(viewport_w);
+    let frame = PanelFrame::new(look, viewport_w);
+    let header = header_bar(state, look, RenderMode::Component, compact);
+    let body = menu_body(state, look, RenderMode::Component, compact);
+    let footer = component_footer_bar(state, look, compact);
     let panel = frame
         .panel()
         .child(header)
@@ -172,6 +180,7 @@ fn stage(state: &StartMenuState, backdrop: El, panel: El) -> El {
     let top_inset = state.effective_top_inset().max(0.0);
     col()
         .key("startmenu-stage")
+        .motion(rune::Spring::NONE)
         .w_full()
         .h_full()
         .pt(top_inset)
@@ -183,6 +192,7 @@ fn stage(state: &StartMenuState, backdrop: El, panel: El) -> El {
 fn scrim(state: &StartMenuState, look: &KylverLook) -> El {
     let backdrop_color = launcher_scrim_color(look, state.config.backdrop_dim);
     el().key("startmenu-scrim")
+        .motion(rune::Spring::NONE)
         .label("Dismiss launcher")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(backdrop_color)
@@ -201,9 +211,10 @@ struct PanelFrame {
 }
 
 impl PanelFrame {
-    fn new(look: &KylverLook) -> Self {
+    fn new(look: &KylverLook, viewport_w: f32) -> Self {
         let kit = &look.kit;
-        let (panel_w, panel_h) = panel_size();
+        let panel_w = effective_panel_width(viewport_w);
+        let panel_h = OMACAST_HEIGHT;
         let panel_radius = look.panel_corner_radius(radius_px(look, PANEL_RADIUS_BASE));
         let card_fill = look.transparency.panel_fill(look.bg_overlay);
         let border_color = look
@@ -221,12 +232,14 @@ impl PanelFrame {
     fn panel(&self) -> El {
         col()
             .key("startmenu-panel")
+            .motion(rune::Spring::NONE)
             .role("dialog")
             .label("Kylver Start Menu")
             .w(self.size.0)
             // The stage reserves the bar inset; let the body absorb any shortfall.
             .h(self.size.1)
             .shrink()
+            .min_w(0.0)
             .min_h(0.0)
             .radius(self.radius)
             .fill(self.fill)
@@ -301,13 +314,14 @@ fn content_viewport(key: &'static str, content: El) -> El {
         .child(content)
 }
 
-fn menu_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
+fn menu_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode, compact: bool) -> El {
     let lists = Lists { state, look, mode };
     if state.is_searching() {
         return lists.search();
     }
     match &state.mode {
         ViewMode::Browse { breadcrumbs, .. } => lists.browse(breadcrumbs),
+        ViewMode::Home if compact => compact_home_body(state, look, mode),
         ViewMode::Home => home_body(state, look, mode),
     }
 }
@@ -318,13 +332,14 @@ fn home_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El 
         .w_full()
         .grow(1.0)
         .shrink()
+        .min_w(0.0)
         .min_h(0.0)
-        .child(menu_column(state, look, mode))
+        .child(menu_column(state, look, mode, false))
         .child(v_hairline(look.border_subtle))
-        .child(pinned_column(state, look, mode))
+        .child(pinned_column(state, look, mode, false))
 }
 
-// Reserve the same line for both columns, independent of the All apps button's padding.
+// Keep both column headers aligned to the same baseline height.
 fn column_header(look: &KylverLook) -> El {
     row()
         .w_full()
@@ -392,9 +407,79 @@ fn theme_palette_swatch_el(
         .children(dots)
 }
 
-fn app_icon_tile(look: &KylverLook, spec: AppIconSpec, label: &str, selected: bool) -> El {
+struct ItemIconQuery<'a> {
+    kind: MenuKind,
+    icon_id: &'a str,
+    item_id: &'a str,
+    app_id: &'a str,
+    label: &'a str,
+    is_container: bool,
+    badge: AppBadge,
+}
+
+#[derive(Clone, Copy)]
+struct MenuItemIcon {
+    spec: AppIconSpec,
+    explicit: bool,
+}
+
+fn resolve_menu_item_icon(query: ItemIconQuery<'_>) -> MenuItemIcon {
+    if query.kind != MenuKind::App
+        && let Some(explicit) = IconName::from_id(query.icon_id)
+    {
+        return MenuItemIcon {
+            spec: AppIconSpec::new(explicit),
+            explicit: true,
+        };
+    }
+    let spec = icons::resolve_app_icon(
+        query.item_id,
+        query.app_id,
+        query.label,
+        query.is_container,
+        query.badge == AppBadge::Tui,
+        query.badge == AppBadge::WebApp,
+    );
+    MenuItemIcon {
+        spec,
+        explicit: false,
+    }
+}
+
+fn monogram_tile(look: &KylverLook, label: &str, selected: bool) -> El {
     let kit = &look.kit;
-    if spec.branded_tile {
+    let mut tile = row()
+        .w(26.0)
+        .h(26.0)
+        .center()
+        .radius(radius_px(look, 4.0))
+        .fill(kit.alpha(look.accent, if selected { 0.24 } else { 0.14 }))
+        .a11y_hidden()
+        .child(
+            text(monogram_for(label))
+                .font(scaled_font(
+                    look,
+                    TextStyle {
+                        size: 10.5,
+                        weight: 700.0,
+                        ..kit.ty.small_medium
+                    },
+                ))
+                .color(if selected {
+                    look.text_accent
+                } else {
+                    look.text_strong
+                }),
+        );
+    if selected {
+        tile = tile.border(1.0, kit.c.border_focus);
+    }
+    tile
+}
+
+fn app_icon_tile(look: &KylverLook, icon: MenuItemIcon, label: &str, selected: bool) -> El {
+    let kit = &look.kit;
+    if icon.spec.branded_tile {
         return row()
             .w(26.0)
             .h(26.0)
@@ -403,40 +488,14 @@ fn app_icon_tile(look: &KylverLook, spec: AppIconSpec, label: &str, selected: bo
             .fill(kit.c.text_base)
             .a11y_hidden()
             .child(icons::render_icon(
-                spec.art,
+                icon.spec.art,
                 16.0,
                 look.transparency.opaque(look.bg_base),
             ));
     }
 
-    if spec.name == IconName::AppWindow {
-        let mut tile = row()
-            .w(26.0)
-            .h(26.0)
-            .center()
-            .radius(radius_px(look, 4.0))
-            .fill(kit.alpha(look.accent, if selected { 0.24 } else { 0.14 }))
-            .a11y_hidden()
-            .child(
-                text(monogram_for(label))
-                    .font(scaled_font(
-                        look,
-                        TextStyle {
-                            size: 10.5,
-                            weight: 700.0,
-                            ..kit.ty.small_medium
-                        },
-                    ))
-                    .color(if selected {
-                        look.text_accent
-                    } else {
-                        look.text_strong
-                    }),
-            );
-        if selected {
-            tile = tile.border(1.0, kit.c.border_focus);
-        }
-        return tile;
+    if icon.spec.name == IconName::AppWindow && !icon.explicit {
+        return monogram_tile(look, label, selected);
     }
 
     let icon_color = if selected {
@@ -451,23 +510,19 @@ fn app_icon_tile(look: &KylverLook, spec: AppIconSpec, label: &str, selected: bo
         .radius(radius_px(look, 4.0))
         .fill(look.fill.tile)
         .a11y_hidden()
-        .child(icons::render_icon(spec.art, 15.0, icon_color));
+        .child(icons::render_icon(icon.spec.art, 15.0, icon_color));
     if selected {
         tile = tile.border(1.0, kit.c.border_focus);
     }
     tile
 }
 
-fn badge_pill(label: &str, look: &KylverLook, accent: bool) -> El {
+fn pill_container(look: &KylverLook, accent: bool) -> El {
     let kit = &look.kit;
-    let (fill, border, fg) = if accent {
-        (
-            kit.alpha(look.accent, 0.16),
-            kit.alpha(look.accent, 0.36),
-            look.text_accent,
-        )
+    let (fill, border) = if accent {
+        (kit.alpha(look.accent, 0.16), kit.alpha(look.accent, 0.36))
     } else {
-        (muted_pill_fill(look), look.border_subtle, look.text_muted)
+        (muted_pill_fill(look), look.border_subtle)
     };
     row()
         .min_h((18.0 * look.font_scale().max(1.0)).round())
@@ -476,19 +531,40 @@ fn badge_pill(label: &str, look: &KylverLook, accent: bool) -> El {
         .radius(radius_px(look, 3.0))
         .fill(fill)
         .border(1.0, border)
+}
+
+fn pill_text(label: &str, look: &KylverLook, accent: bool) -> El {
+    let kit = &look.kit;
+    let fg = if accent {
+        look.text_accent
+    } else {
+        look.text_muted
+    };
+    text(label.to_owned())
+        .font(scaled_font(
+            look,
+            TextStyle {
+                size: 9.5,
+                weight: 600.0,
+                ..kit.ty.small_medium
+            },
+        ))
+        .color(fg)
+}
+
+fn badge_pill(label: &str, look: &KylverLook, accent: bool) -> El {
+    pill_container(look, accent)
         .a11y_hidden()
-        .child(
-            text(label.to_owned())
-                .font(scaled_font(
-                    look,
-                    TextStyle {
-                        size: 9.5,
-                        weight: 600.0,
-                        ..kit.ty.small_medium
-                    },
-                ))
-                .color(fg),
-        )
+        .child(pill_text(label, look, accent))
+}
+
+fn count_status_pill(label: &str, look: &KylverLook) -> El {
+    pill_container(look, false)
+        .key("startmenu-result-count")
+        .role("status")
+        .live_region(rune::LiveRegion::Polite)
+        .label(label.to_owned())
+        .child(pill_text(label, look, false).a11y_hidden())
 }
 
 fn apply_row_selection(mut row_el: El, selected: bool, look: &KylverLook) -> El {

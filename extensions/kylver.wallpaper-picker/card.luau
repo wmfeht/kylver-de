@@ -11,11 +11,18 @@ export type WallpaperEntry = {
 	theme_slug: string,
 	is_user: boolean,
 	is_video: boolean,
+	is_hdr: boolean?,
 	is_active: boolean,
 	thumbnail_path: string?,
 	width: number?,
 	height: number?,
 	file_size: number?,
+}
+
+export type WallpaperOutputTarget = {
+	name: string,
+	wallpaper: string?,
+	source: string?,
 }
 
 export type WallpaperPickerState = {
@@ -29,7 +36,12 @@ export type WallpaperPickerState = {
 	fallback_timer_id: string?,
 	opened: boolean,
 	mode: string,
-	outputs: { string },
+	outputs: { WallpaperOutputTarget },
+	outputs_available: boolean,
+	mirrored_outputs: { [string]: string },
+	default_wallpaper: string?,
+	span_wallpaper: string?,
+	fallback_output: string?,
 	target_output: string?,
 	wallpaper_dirs: { string },
 	user_wallpaper_dirs: { string },
@@ -61,13 +73,56 @@ local function resolve_radius(corner_radius: number, max_radius: number): number
 	return math.min(corner_radius, max_radius)
 end
 
-function Card.description(entry: WallpaperEntry, index: number, count: number, selected: boolean): string
+function Card.target_wallpaper(state: WallpaperPickerState): (boolean, string?)
+	if state.mode == "span" then
+		if state.outputs_available or state.span_wallpaper ~= nil or state.default_wallpaper ~= nil then
+			return true, state.span_wallpaper or state.default_wallpaper
+		end
+		return false, nil
+	end
+	if state.mode == "per-monitor" then
+		local target = state.target_output
+		if type(target) == "string" and target ~= "" and target ~= "all" then
+			for _, out in ipairs(state.outputs) do
+				if out.name == target then
+					return true, out.wallpaper
+				end
+			end
+			return true, nil
+		end
+		if state.outputs_available or state.default_wallpaper ~= nil then
+			return true, state.default_wallpaper
+		end
+		return false, nil
+	end
+	if state.outputs_available or state.default_wallpaper ~= nil then
+		return true, state.default_wallpaper
+	end
+	return false, nil
+end
+
+function Card.is_applied(state: WallpaperPickerState, entry: WallpaperEntry): boolean
+	local known, target_path = Card.target_wallpaper(state)
+	if known then
+		return type(target_path) == "string" and target_path ~= "" and entry.path == target_path
+	end
+	return entry.is_active == true
+end
+
+function Card.description(
+	entry: WallpaperEntry,
+	index: number,
+	count: number,
+	selected: boolean,
+	applied: boolean
+): string
 	local name = if entry.label ~= "" then entry.label
 		elseif entry.filename ~= "" then entry.filename
 		else string.match(entry.path, "[^/]+$") or entry.path
 	local selection = if selected then "selected" else "not selected"
-	local applied = if entry.is_active then ", applied" else ""
-	return string.format("%s, %d of %d, %s%s", name, index, count, selection, applied)
+	local applied_label = if applied then ", applied" else ""
+	local hdr_label = if entry.is_hdr == true then ", HDR" else ""
+	return string.format("%s, %d of %d, %s%s%s", name, index, count, selection, applied_label, hdr_label)
 end
 
 function Card.render(
@@ -133,7 +188,32 @@ function Card.render(
 		)
 	end
 
-	if entry.is_active == true then
+	if entry.is_hdr == true then
+		table.insert(
+			children,
+			ui.box({
+				key = "wp-hdr-badge:" .. entry.path,
+				x = 12,
+				y = 12,
+				padding = { v = 4, h = 8 },
+				radius = badge_radius,
+				bg = "surface.base",
+				border = { width = 1, color = "border.subtle" },
+				align = "center",
+				justify = "center",
+			}, {
+				ui.text("HDR", {
+					font_size = 10,
+					font_weight = "bold",
+					color = "text.strong",
+					align = "center",
+				}),
+			})
+		)
+	end
+
+	local applied = Card.is_applied(state, entry)
+	if applied then
 		table.insert(
 			children,
 			ui.box({
@@ -186,7 +266,7 @@ function Card.render(
 	local card_props: { [string]: any } = {
 		key = "wp-card:" .. entry.path,
 		tooltip = (if transform.is_active then "Apply " else "Select ")
-			.. Card.description(entry, index, #state.wallpapers, transform.is_active),
+			.. Card.description(entry, index, #state.wallpapers, transform.is_active, applied),
 		x = transform.x,
 		y = transform.y,
 		width = hero_w,

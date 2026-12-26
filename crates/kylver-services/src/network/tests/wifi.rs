@@ -312,6 +312,7 @@ async fn offline_wifi_connect_profile_validates_inputs_before_dbus() {
             ipv4_address: None,
             gateway: None,
             speed_mbps: None,
+            carrier: None,
         }],
         ..NetworkSnapshot::default()
     });

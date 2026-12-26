@@ -38,7 +38,7 @@ pub(super) fn pq_test_desc(max_cll: u32) -> SurfaceColorDescription {
     }
 }
 
-pub(super) fn make_output_spec(
+pub(in crate::backend::scene) fn make_output_spec(
     output_id: kylver_core::OutputId,
     encoding: OutputTargetEncoding,
 ) -> OutputRenderTargetSpec {
@@ -55,7 +55,10 @@ pub(super) fn make_output_spec(
     }
 }
 
-pub(super) fn make_hdr_test_state(width: i32, height: i32) -> (Display<KylverState>, KylverState) {
+pub(in crate::backend::scene) fn make_hdr_test_state(
+    width: i32,
+    height: i32,
+) -> (Display<KylverState>, KylverState) {
     let display: Display<KylverState> = Display::new().expect("create Display");
     let mut state = KylverState::new(
         display.handle(),

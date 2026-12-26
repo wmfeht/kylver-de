@@ -3,6 +3,10 @@
 use crate::host::{
     HostResult, InMemorySettingsHost, NetworkSettingsSnapshot, SavedNetworkProfile, trait_def,
 };
+use kylver_services::network::{
+    NM_DEVICE_STATE_ACTIVATED, NM_DEVICE_STATE_DISCONNECTED, NM_DEVICE_STATE_FAILED,
+    classify_wired_connect_error, validate_iface_name,
+};
 use kylver_services::{ConnectivityState, NetworkKind, NetworkSnapshot};
 
 pub(in crate::host) fn load_network(host: &InMemorySettingsHost) -> NetworkSettingsSnapshot {
@@ -20,7 +24,7 @@ pub(in crate::host) fn network_set_wifi(host: &InMemorySettingsHost, enabled: bo
 
 pub(in crate::host) fn network_scan(host: &InMemorySettingsHost) -> HostResult {
     let mut g = host.lock();
-    g.network_scans = g.network_scans.saturating_add(1);
+    g.network_mock.scans = g.network_mock.scans.saturating_add(1);
     Ok(())
 }
 
@@ -32,7 +36,8 @@ pub(in crate::host) fn network_connect(
     let trimmed = trait_def::ssid(ssid)?;
     let has_passphrase = passphrase.is_some_and(|s| !s.is_empty());
     let mut g = host.lock();
-    g.network_connect_calls
+    g.network_mock
+        .connect_calls
         .push((trimmed.to_owned(), None, has_passphrase));
     activate_wifi(&mut g.network.snapshot, trimmed);
     if !g.network.saved_profiles.iter().any(|p| p.name == trimmed) {
@@ -59,12 +64,12 @@ pub(in crate::host) fn network_connect_profile(
     }
     let has_passphrase = passphrase.is_some_and(|s| !s.is_empty());
     let mut g = host.lock();
-    g.network_connect_calls.push((
+    g.network_mock.connect_calls.push((
         trimmed.to_owned(),
         Some(trimmed_uuid.to_owned()),
         has_passphrase,
     ));
-    if let Some(err) = g.fail_wifi_connect_for.get(trimmed_uuid) {
+    if let Some(err) = g.network_mock.fail_wifi_connect_for.get(trimmed_uuid) {
         return Err(err.clone());
     }
     if !g
@@ -97,16 +102,65 @@ pub(in crate::host) fn network_disconnect(
     iface: Option<&str>,
 ) -> HostResult {
     let mut g = host.lock();
-    let target = iface
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let trimmed = iface.map(str::trim).filter(|s| !s.is_empty());
+    g.network_mock
+        .device_disconnect_calls
+        .push(trimmed.map(str::to_owned));
+    let target = trimmed
         .map(str::to_owned)
         .or_else(|| g.network.snapshot.active_iface.clone());
 
     if let Some(target) = target {
+        if let Some(err) = g.network_mock.fail_device_disconnect_for.get(&target) {
+            return Err(err.clone());
+        }
         disconnect(&mut g.network.snapshot, &target);
     }
     Ok(())
+}
+
+pub(in crate::host) fn network_connect_device(
+    host: &InMemorySettingsHost,
+    iface: &str,
+) -> HostResult {
+    let target = validate_iface_name(iface).map_err(|err| err.to_string())?;
+    let mut g = host.lock();
+    g.network_mock.device_connect_calls.push(target.to_owned());
+    let Some(idx) = g
+        .network
+        .snapshot
+        .devices
+        .iter()
+        .position(|dev| dev.iface == target)
+    else {
+        return Err(format!("unknown network interface: {target}"));
+    };
+    if let Some(reason) = classify_wired_connect_error(&g.network.snapshot.devices[idx]) {
+        return Err(reason);
+    }
+    if let Some(err) = g.network_mock.fail_device_connect_for.get(target).cloned() {
+        g.network.snapshot.devices[idx].connected = false;
+        g.network.snapshot.devices[idx].state = NM_DEVICE_STATE_FAILED;
+        return Err(err);
+    }
+    let dev = &mut g.network.snapshot.devices[idx];
+    dev.connected = true;
+    dev.state = NM_DEVICE_STATE_ACTIVATED;
+    if dev.speed_mbps.is_none() {
+        dev.speed_mbps = Some(1000);
+    }
+    if dev.ipv4_address.is_none() {
+        dev.ipv4_address = Some("192.168.1.42".to_owned());
+    }
+    if dev.gateway.is_none() {
+        dev.gateway = Some("192.168.1.1".to_owned());
+    }
+    sync_primary_device(&mut g.network.snapshot);
+    Ok(())
+}
+
+pub(in crate::host) const fn network_mutations_async(_host: &InMemorySettingsHost) -> bool {
+    false
 }
 
 pub(in crate::host) fn network_forget(host: &InMemorySettingsHost, uuid: &str) -> HostResult {
@@ -115,7 +169,7 @@ pub(in crate::host) fn network_forget(host: &InMemorySettingsHost, uuid: &str) -
         return Err("Network profile UUID must not be empty".to_owned());
     }
     let mut g = host.lock();
-    g.network_forget_calls.push(trimmed.to_owned());
+    g.network_mock.forget_calls.push(trimmed.to_owned());
     let Some(idx) = g
         .network
         .saved_profiles
@@ -210,7 +264,9 @@ fn disconnect(snapshot: &mut NetworkSnapshot, target: &str) {
         .filter(|dev| dev.iface == target)
     {
         device.connected = false;
-        device.state = 30;
+        device.state = NM_DEVICE_STATE_DISCONNECTED;
+        device.ipv4_address = None;
+        device.gateway = None;
         wifi |= device.kind == NetworkKind::Wifi;
     }
     if wifi {
@@ -219,12 +275,43 @@ fn disconnect(snapshot: &mut NetworkSnapshot, target: &str) {
     if snapshot.active_iface.as_deref() != Some(target) {
         return;
     }
-    if let Some(dev) = snapshot.devices.iter().find(|dev| dev.connected) {
+    sync_primary_device(snapshot);
+}
+
+fn sync_primary_device(snapshot: &mut NetworkSnapshot) {
+    let primary = snapshot
+        .devices
+        .iter()
+        .find(|dev| dev.connected && dev.kind == NetworkKind::Ethernet)
+        .or_else(|| {
+            snapshot
+                .devices
+                .iter()
+                .find(|dev| dev.connected && dev.kind == NetworkKind::Wifi)
+        });
+    if let Some(dev) = primary {
         snapshot.active_kind = dev.kind;
         snapshot.active_iface = Some(dev.iface.clone());
+        snapshot.ipv4_address.clone_from(&dev.ipv4_address);
+        snapshot.gateway.clone_from(&dev.gateway);
+        snapshot.ethernet_speed_mbps = if dev.kind == NetworkKind::Ethernet {
+            dev.speed_mbps
+        } else {
+            None
+        };
+        if matches!(
+            snapshot.connectivity,
+            ConnectivityState::None | ConnectivityState::Unknown
+        ) {
+            snapshot.connectivity = ConnectivityState::Full;
+        }
     } else {
         snapshot.active_kind = NetworkKind::Disconnected;
         snapshot.active_iface = None;
+        snapshot.ipv4_address = None;
+        snapshot.gateway = None;
+        snapshot.ethernet_speed_mbps = None;
+        snapshot.stats = None;
         snapshot.connectivity = ConnectivityState::None;
     }
 }

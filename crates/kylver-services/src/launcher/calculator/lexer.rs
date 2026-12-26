@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use super::BaseKind;
+use super::{BaseKind, CalcNumber};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NumberBase {
@@ -10,7 +10,7 @@ pub(super) enum NumberBase {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum TokenKind {
-    Number(f64, NumberBase),
+    Number(CalcNumber, NumberBase),
     Ident(String),
     Plus,
     Minus,
@@ -158,20 +158,41 @@ fn scan_number(chars: &[char]) -> Option<(TokenKind, usize)> {
     }
     let mut buf = String::new();
     let mut idx = 0;
-    if chars[0] != '.' {
+    let has_int_part = chars[0] != '.';
+    if has_int_part {
         idx = digits(chars, BaseKind::Dec, &mut buf)?;
     }
-    if chars.get(idx) == Some(&'.') {
+    let has_dot = chars.get(idx) == Some(&'.');
+    if has_dot {
         buf.push('.');
         idx += 1;
         idx += digits(&chars[idx..], BaseKind::Dec, &mut buf)?;
     }
-    idx += scan_exponent(&chars[idx..], &mut buf)?;
+    let exp_len = scan_exponent(&chars[idx..], &mut buf)?;
+    idx += exp_len;
     if chars.get(idx) == Some(&'.') {
         return None;
     }
+    let number = if has_int_part && !has_dot {
+        parse_int_or_float(&buf, exp_len)?
+    } else {
+        finite_float(&buf)?
+    };
+    Some((TokenKind::Number(number, NumberBase::Decimal), idx))
+}
+
+fn parse_int_or_float(buf: &str, exp_len: usize) -> Option<CalcNumber> {
+    if exp_len == 0
+        && let Ok(val) = buf.parse::<i128>()
+    {
+        return Some(CalcNumber::Int(val));
+    }
+    finite_float(buf)
+}
+
+fn finite_float(buf: &str) -> Option<CalcNumber> {
     let value: f64 = buf.parse().ok()?;
-    number_token(value, NumberBase::Decimal, idx)
+    value.is_finite().then_some(CalcNumber::Float(value))
 }
 
 // Without exponent digits, leave `e` for implicit multiplication by Euler's constant.
@@ -202,11 +223,8 @@ fn scan_radix_literal(chars: &[char], radix: BaseKind) -> Option<(TokenKind, usi
         return None;
     }
     let parsed = u64::from_str_radix(&buf, radix as u32).ok()?;
-    number_token(parsed as f64, NumberBase::Radix, idx)
-}
-
-fn number_token(value: f64, base: NumberBase, consumed: usize) -> Option<(TokenKind, usize)> {
-    value
-        .is_finite()
-        .then_some((TokenKind::Number(value, base), consumed))
+    Some((
+        TokenKind::Number(CalcNumber::Int(i128::from(parsed)), NumberBase::Radix),
+        idx,
+    ))
 }

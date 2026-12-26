@@ -112,6 +112,9 @@ fn append_overview(out: &mut String, ov: &OverviewSnapshot) {
     if ov.stashed_window_count > 0 {
         details.push(format!("{} stashed", ov.stashed_window_count));
     }
+    if ov.stash_only {
+        details.push("stash only".to_owned());
+    }
     details.push(format!("selected: {selected}"));
     if !ov.filter_query.is_empty() {
         let total = ov.total_window_count.max(ov.window_ids.len());

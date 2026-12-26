@@ -3,13 +3,16 @@
 //! Compose built-in and extension controls in the five ordered bar zones.
 
 use kylver_kit::look::KylverLook;
-use kylver_shell_core::{BarSection, SurfaceContext};
+use kylver_shell_core::SurfaceContext;
 use rune::El;
 
 use super::anchors::BarAnchorTransform;
 use super::layout::BarLayout;
 use super::style::TitleMode;
-use super::{RenderBarParams, StatusBarActionSink, WorkspacePillItem, build_workspace_slots};
+use super::{
+    RenderBarParams, StatusBarActionSink, WorkspacePillItem, ZoneIndicatorsBatch,
+    build_workspace_slots,
+};
 use crate::bar::chrome::{BarBackgroundMode, FiveZoneSlots, compose_five_zone_bar};
 
 pub(super) struct BarRenderCtx<'a> {
@@ -49,40 +52,34 @@ pub(super) fn render_status_bar<S: StatusBarActionSink>(
         ctx.output_name(),
         params.min_workspaces,
     );
-    let title = bar.title_mode(slots.len());
-    let extensions = bar.extensions();
-    let zones = bar.zones::<S>(extensions, slots, title);
+    let initial_title = bar.title_mode(slots.len());
+    let active_window_width = bar.active_window_max_width(initial_title);
+    let extensions = bar.extensions(active_window_width);
+    let active_window = (!extensions.hide_active_window && initial_title != TitleMode::Hidden)
+        .then_some(active_window_width);
+    let zones = bar.zones::<S>(extensions.slots, slots, active_window);
     compose_five_zone_bar(bar.options(), zones, look)
 }
 
 impl BarRenderCtx<'_> {
-    fn extensions(&self) -> FiveZoneSlots {
+    fn extensions(&self, active_window_width: f32) -> ZoneIndicatorsBatch {
         let Some(hook) = self.params.zone_indicators else {
-            return FiveZoneSlots::default();
+            return ZoneIndicatorsBatch::default();
         };
-        let section = |zone| {
-            hook(
-                self.ctx,
-                self.look,
-                self.params.edge,
-                self.params.metrics,
-                zone,
-            )
-        };
-        FiveZoneSlots {
-            left: section(BarSection::Left),
-            center_begin: section(BarSection::CenterBegin),
-            center: section(BarSection::Center),
-            center_end: section(BarSection::CenterEnd),
-            right: section(BarSection::Right),
-        }
+        hook(
+            self.ctx,
+            self.look,
+            self.params.edge,
+            self.params.metrics,
+            active_window_width,
+        )
     }
 
     fn zones<S: StatusBarActionSink>(
         &self,
         ext: FiveZoneSlots,
         slots: Vec<WorkspacePillItem>,
-        title: TitleMode,
+        active_window_max_width: Option<f32>,
     ) -> FiveZoneSlots {
         let bar_cfg = &self.ctx.snapshot.config.bar;
         let provided = |widget: &str, zone: &[El]| match bar_cfg.layout.as_ref() {
@@ -97,8 +94,8 @@ impl BarRenderCtx<'_> {
         }
         left.extend(ext.left);
         let mut center_begin = Vec::new();
-        if title != TitleMode::Hidden {
-            center_begin.extend(self.active_window_chip::<S>(title == TitleMode::Compact));
+        if let Some(max_width) = active_window_max_width {
+            center_begin.extend(self.active_window_chip::<S>(max_width));
         }
         center_begin.extend(ext.center_begin);
         let mut center = Vec::new();

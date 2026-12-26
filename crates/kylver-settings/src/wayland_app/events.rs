@@ -11,7 +11,7 @@ use super::{
     HeldKey, LoopData, MAX_SURFACE_DIMENSION, dispatch_pointer_button,
     reconcile_post_frame_recording,
 };
-use crate::instance::FocusRequest;
+use crate::instance::PendingFocusRequest;
 use crate::state::SettingsState;
 use crate::watcher::ConfigChange;
 
@@ -222,7 +222,7 @@ impl LoopData {
     fn handle_key(&mut self, key: KeyboardKey) {
         let is_recording = self
             .runtime
-            .inspect_state(|s| s.recording_keybind.is_some() && !s.has_focused_text_input());
+            .inspect_state(|s| s.is_recording_shortcut() && !s.has_focused_text_input());
         if is_recording {
             if key.pressed {
                 let _ = self
@@ -402,21 +402,30 @@ impl LoopData {
         }
     }
 
-    pub(super) fn handle_focus_request(&mut self, req: FocusRequest) {
-        let target = req.target();
+    pub(super) fn handle_focus_request(&mut self, pending: PendingFocusRequest) {
+        let target = pending.target();
+        let mut focus_result = Ok(());
+        let _ = self.runtime.update_state(|state, _| {
+            if let Some(target) = target.as_ref() {
+                state.apply_page_target(target);
+            }
+            focus_result = state.host.focus_settings_window();
+            true
+        });
+        if let Err(ref err) = focus_result {
+            tracing::warn!(error = %err, "failed to activate kylver-settings window");
+        }
+        pending.acknowledge(focus_result);
         let _ = self.runtime.update_state(|state, tx| {
             state.refresh_from_host();
             if let Some(target) = target.as_ref() {
                 state.apply_page_target(target);
             }
-            if let Some(scroll_key) = state.pending_scroll_target.take() {
-                tx.scroll_into_view_in("settings-page-scroll", &scroll_key);
-            }
+            state.flush_pending_page_scroll(tx);
             if state.pending_font_sync {
                 state.pending_font_sync = false;
                 state.sync_font_families(tx);
             }
-            let _ = state.host.focus_settings_window();
             true
         });
         self.poll_and_render();

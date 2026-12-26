@@ -28,8 +28,10 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let target_page = cli.page_flag.as_deref().or(cli.page.as_deref());
 
-    if kylver_settings::try_focus_existing(target_page) {
-        return Ok(());
+    match kylver_settings::focus_existing(target_page) {
+        kylver_settings::FocusAttempt::Focused => return Ok(()),
+        kylver_settings::FocusAttempt::NotRunning => {}
+        kylver_settings::FocusAttempt::Failed(reason) => anyhow::bail!("{reason}"),
     }
 
     kylver_settings::run_settings(target_page)

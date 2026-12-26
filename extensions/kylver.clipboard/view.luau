@@ -150,6 +150,202 @@ local function count_pinned(entries: { ClipboardItem }): number
 	return n
 end
 
+local function pin_noun(count: number): string
+	return if count == 1 then "pin" else "pins"
+end
+
+local function entry_noun(count: number): string
+	return if count == 1 then "entry" else "entries"
+end
+
+local function clear_unpinned_label(unpinned_count: number): string
+	return string.format("Clear %d unpinned", unpinned_count)
+end
+
+local function delete_all_label(total_entries: number, pinned_count: number): string
+	if total_entries == 1 then
+		return if pinned_count > 0 then "Delete 1 pinned entry" else "Delete 1 entry"
+	end
+	if pinned_count > 0 then
+		return string.format(
+			"Delete all %d, including %d %s",
+			total_entries,
+			pinned_count,
+			pin_noun(pinned_count)
+		)
+	end
+	return string.format("Delete all %d", total_entries)
+end
+
+local function clear_confirm_footer_hint(
+	total_entries: number,
+	pinned_count: number,
+	clear_include_pinned: boolean
+): string
+	if clear_include_pinned or pinned_count == 0 then
+		return string.format("Enter: %s · Esc: Cancel", delete_all_label(total_entries, pinned_count))
+	end
+	local unpinned_count = total_entries - pinned_count
+	if unpinned_count == 0 then
+		if total_entries == 1 then
+			return "No unpinned items · Red deletes 1 pinned entry · Esc: Cancel"
+		end
+		return string.format(
+			"No unpinned items · Red deletes all %d (%d %s) · Esc: Cancel",
+			total_entries,
+			pinned_count,
+			pin_noun(pinned_count)
+		)
+	end
+	return string.format(
+		"Enter: Clear %d unpinned · Red deletes all %d (%d %s) · Esc: Cancel",
+		unpinned_count,
+		total_entries,
+		pinned_count,
+		pin_noun(pinned_count)
+	)
+end
+
+local function build_clear_confirm_bar(
+	width: number,
+	stacked: boolean,
+	item_radius: number,
+	total_entries: number,
+	pinned_count: number,
+	clear_include_pinned: boolean
+): ViewNode
+	local unpinned_count = total_entries - pinned_count
+	local wipe_mode = clear_include_pinned or pinned_count == 0
+	local buttons: { ViewNode } = {
+		ui.button({
+			key = "clipboard-clear-cancel-btn",
+			motion = "none",
+			label = "Cancel",
+			variant = "ghost",
+			padding = { v = 6, h = if stacked then 8 else 10 },
+			font_size = 12,
+			tooltip = "Cancel clear (Esc)",
+			on_press = ui.action("cancel_clear"),
+		}),
+	}
+	if wipe_mode then
+		local tooltip = if pinned_count > 0
+			then string.format(
+				"Permanently delete all %d %s including %d %s (Enter)",
+				total_entries,
+				entry_noun(total_entries),
+				pinned_count,
+				pin_noun(pinned_count)
+			)
+			else string.format(
+				"Permanently delete %s (Enter)",
+				if total_entries == 1
+					then "1 entry"
+					else ("all " .. tostring(total_entries) .. " entries")
+			)
+		local action = if clear_include_pinned
+			then ui.action("clear_all")
+			else ui.action("clear", { include_pinned = false })
+		table.insert(
+			buttons,
+			ui.button({
+				key = "clipboard-clear-btn",
+				motion = "none",
+				label = delete_all_label(total_entries, pinned_count),
+				variant = "danger",
+				padding = { v = 6, h = 12 },
+				font_size = 12,
+				tooltip = tooltip,
+				on_press = action,
+			})
+		)
+	else
+		if unpinned_count > 0 then
+			table.insert(
+				buttons,
+				ui.button({
+					key = "clipboard-clear-btn",
+					motion = "none",
+					label = clear_unpinned_label(unpinned_count),
+					variant = "default",
+					padding = { v = 6, h = 12 },
+					font_size = 12,
+					tooltip = string.format(
+						"Clear %d unpinned %s and keep %d %s (Enter)",
+						unpinned_count,
+						entry_noun(unpinned_count),
+						pinned_count,
+						pin_noun(pinned_count)
+					),
+					on_press = ui.action("clear", { include_pinned = false }),
+				})
+			)
+		end
+		table.insert(
+			buttons,
+			ui.button({
+				key = "clipboard-clear-all-btn",
+				motion = "none",
+				label = delete_all_label(total_entries, pinned_count),
+				variant = "danger",
+				padding = { v = 6, h = 12 },
+				font_size = 12,
+				tooltip = string.format(
+					"Permanently delete all %d %s including %d %s",
+					total_entries,
+					entry_noun(total_entries),
+					pinned_count,
+					pin_noun(pinned_count)
+				),
+				on_press = ui.action("clear_all"),
+			})
+		)
+	end
+
+	local border_color = if wipe_mode then "danger" else "border"
+	if stacked and pinned_count > 0 then
+		local top_row: { ViewNode } = {}
+		for i = 1, #buttons - 1 do
+			table.insert(top_row, buttons[i])
+		end
+		return ui.col({
+			key = "clipboard-clear-confirm-bar",
+			motion = "none",
+			width = width,
+			padding = { v = 5, h = 8 },
+			radius = item_radius,
+			bg = "surface.raised",
+			border_color = border_color,
+			border_width = 1,
+			gap = 6,
+			align = "end",
+		}, {
+			ui.row({
+				key = "clipboard-clear-confirm-actions",
+				width = width - 16,
+				align = "center",
+				justify = "end",
+				gap = 8,
+			}, top_row),
+			buttons[#buttons],
+		})
+	end
+
+	return ui.row({
+		key = "clipboard-clear-confirm-bar",
+		motion = "none",
+		width = width,
+		padding = { v = 5, h = 8 },
+		radius = item_radius,
+		bg = "surface.raised",
+		border_color = border_color,
+		border_width = 1,
+		align = "center",
+		justify = "end",
+		gap = 8,
+	}, buttons)
+end
+
 local function build_detail_meta(entry: ClipboardItem): string
 	local parts: { string } = {}
 	if entry.pinned then
@@ -213,8 +409,14 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 	local width = math.min(680, math.max(320, ctx.monitor_width or 1920) * 0.90) - 30
 	local height = math.max(240, ctx.monitor_height or 1080) * 0.85 - 30
 	local stacked = width < 490
-	-- Reserve the search row, footer, separator and gaps above/below the panes.
-	local pane_height = math.clamp(height - 100, 160, 380)
+	local total_entries = #state.entries
+	local pinned_count = count_pinned(state.entries)
+	local show_clear_confirm = state.clear_confirm and total_entries > 0
+	-- Reserve the search row, optional confirmation bar, footer, separator and gaps.
+	local confirm_reserve = if show_clear_confirm
+		then (if stacked and pinned_count > 0 then 86 else 52)
+		else 0
+	local pane_height = math.clamp(height - 100 - confirm_reserve, 120, 380)
 	local preview_width = if stacked then width else 264
 	local content_width = preview_width - 24
 	local list_width = if stacked then width else width - preview_width - 12
@@ -224,8 +426,6 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 	local decode_px = state.config.decode_max_px
 	local has_query = state.query ~= ""
 	local total_filtered = #state.filtered
-	local total_entries = #state.entries
-	local pinned_count = count_pinned(state.entries)
 
 	-- Header: Search bar with live filter query, N / Total counter, and 2-click Clear controls
 	local search_children: { ViewNode } = {
@@ -271,13 +471,10 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		})
 	)
 
-	local separate_search = stacked and state.clear_confirm
 	local search = ui.row({
 		key = "clipboard-search-bar",
-		-- Resize together with the confirmation buttons, never through them.
 		motion = "none",
-		flex = if separate_search then nil else 1,
-		width = if separate_search then width else nil,
+		flex = 1,
 		min_width = 0,
 		bg = "surface.raised",
 		border_color = if has_query then "accent" else "border",
@@ -287,83 +484,24 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		gap = 8,
 		align = "center",
 	}, search_children)
-	local header_children: { ViewNode } = if separate_search then {} else { search }
+	local header_children: { ViewNode } = { search }
 
-	if total_entries > 0 then
-		if state.clear_confirm then
-			table.insert(
-				header_children,
-				ui.button({
-					key = "clipboard-clear-cancel-btn",
-					label = "Cancel",
-					variant = "ghost",
-					padding = { v = 7, h = if stacked then 6 else 10 },
-					font_size = 12,
-					tooltip = "Cancel clear (Esc)",
-					on_press = ui.action("cancel_clear"),
-				})
-			)
-			if state.clear_include_pinned then
-				table.insert(
-					header_children,
-					ui.button({
-						key = "clipboard-clear-btn",
-						motion = "none",
-						label = "Confirm Clear All?",
-						variant = "danger",
-						padding = { v = 7, h = 12 },
-						font_size = 12,
-						tooltip = "Delete all entries including pinned",
-						on_press = ui.action("clear_all"),
-					})
-				)
-			else
-				table.insert(
-					header_children,
-					ui.button({
-						key = "clipboard-clear-btn",
-						motion = "none",
-						label = "Confirm Clear?",
-						variant = "danger",
-						padding = { v = 7, h = 12 },
-						font_size = 12,
-						tooltip = "Clear unpinned entries",
-						on_press = ui.action("clear", { include_pinned = false }),
-					})
-				)
-				if pinned_count > 0 then
-					table.insert(
-						header_children,
-						ui.button({
-							key = "clipboard-clear-all-btn",
-							label = "Clear All",
-							variant = "ghost",
-							color = "danger",
-							padding = { v = 7, h = if stacked then 6 else 10 },
-							font_size = 12,
-							tooltip = "Clear all entries including pinned",
-							on_press = ui.action("clear_all"),
-						})
-					)
-				end
-			end
-		else
-			table.insert(
-				header_children,
-				ui.button({
-					key = "clipboard-clear-btn",
-					motion = "none",
-					label = if pinned_count > 0 then "Clear" else "Clear All",
-					variant = "ghost",
-					padding = { v = 7, h = 12 },
-					font_size = 12,
-					tooltip = if pinned_count > 0
-						then "Clear unpinned entries (Shift+Delete to clear all)"
-						else "Clear clipboard history",
-					on_press = ui.action("clear", { include_pinned = false }),
-				})
-			)
-		end
+	if total_entries > 0 and not show_clear_confirm then
+		table.insert(
+			header_children,
+			ui.button({
+				key = "clipboard-clear-btn",
+				motion = "none",
+				label = if pinned_count > 0 then "Clear" else "Clear All",
+				variant = "ghost",
+				padding = { v = 7, h = 12 },
+				font_size = 12,
+				tooltip = if pinned_count > 0
+					then "Clear unpinned entries (Shift+Delete to clear all including pinned)"
+					else "Clear clipboard history",
+				on_press = ui.action("clear", { include_pinned = false }),
+			})
+		)
 	end
 
 	local header = ui.row({
@@ -373,9 +511,6 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		align = "center",
 		gap = 8,
 	}, header_children)
-	if separate_search then
-		header = ui.col({ width = width, gap = 8 }, { search, header })
-	end
 
 	-- Two-pane body (or empty state)
 	local body: ViewNode
@@ -634,7 +769,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 					key = "clipboard-preview-text-scroll:" .. active.id,
 					width = content_width,
 					axis = "vertical",
-					max_height = pane_height - 114,
+					max_height = math.max(24, pane_height - 114),
 					clip = true,
 					padding = { right = 12, bottom = 4 },
 				}, {
@@ -728,12 +863,12 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 
 	-- Action footer
 	local footer_hint: string
-	if state.clear_confirm then
-		if state.clear_include_pinned then
-			footer_hint = "Click Confirm Clear All? or press Enter to wipe all · Esc Cancel"
-		else
-			footer_hint = "Click Confirm Clear? or press Enter to clear unpinned · Esc Cancel"
-		end
+	local footer_hint_color = "text.muted"
+	if show_clear_confirm then
+		footer_hint = clear_confirm_footer_hint(total_entries, pinned_count, state.clear_include_pinned)
+		footer_hint_color = if state.clear_include_pinned or pinned_count == 0
+			then "danger"
+			else "text.strong"
 	else
 		footer_hint = "Enter Copy · Ctrl+P Pin/Unpin · Delete Remove · Esc Close"
 	end
@@ -755,7 +890,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 	}, {
 		ui.text(footer_hint, {
 			key = "clipboard-footer-hint",
-			color = if state.clear_confirm then "danger" else "text.muted",
+			color = footer_hint_color,
 			font_size = 11,
 			flex = 1,
 			min_width = 0,
@@ -768,19 +903,36 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		}),
 	})
 
-	local container: typeof(ui.scroll) = if stacked or height < 260 then ui.scroll else ui.col
+	local modal_children: { ViewNode } = { header }
+	if show_clear_confirm then
+		table.insert(
+			modal_children,
+			build_clear_confirm_bar(
+				width,
+				stacked,
+				item_radius,
+				total_entries,
+				pinned_count,
+				state.clear_include_pinned
+			)
+		)
+	end
+	table.insert(modal_children, body)
+	table.insert(modal_children, ui.separator({ key = "clipboard-footer-sep", width = width }))
+	table.insert(modal_children, footer)
+
+	local container: typeof(ui.scroll) = if stacked
+			or height < 260
+			or (show_clear_confirm and height < 320)
+		then ui.scroll
+		else ui.col
 	return container({
 		key = "kylver-clipboard-modal",
 		width = width,
 		max_height = height,
 		clip = true,
 		gap = 10,
-	}, {
-		header,
-		body,
-		ui.separator({ key = "clipboard-footer-sep", width = width }),
-		footer,
-	})
+	}, modal_children)
 end
 
 return View

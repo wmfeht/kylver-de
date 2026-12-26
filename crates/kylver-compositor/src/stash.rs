@@ -32,7 +32,7 @@ use tracing::{debug, info, warn};
 
 pub use config::{
     DEFAULT_FREEZE_GRACE_MS, DEFAULT_NEVER_FREEZE_APPS, OverviewConfig, PerfTelemetryConfig,
-    StashConfig, WorkspaceConfig, matches_app_id_pattern,
+    StashConfig, SystemBellConfig, WorkspaceConfig, matches_app_id_pattern,
 };
 pub use freezer::{NoopUnitFreezer, SystemdUnitFreezer, UnitFreezer};
 pub use process::{

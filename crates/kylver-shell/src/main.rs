@@ -240,17 +240,22 @@ impl PanelMounts<'_> {
             Arc::clone(ext_mgr),
             Arc::clone(&bar_anchors),
             self.dispatcher.clone(),
-        );
+        )
+        .with_popups(Arc::clone(&popups));
+        let overflow = bar_exts.overflow_registry();
         runtime.zone_indicators = Some(bar_exts.zone_indicators_hook());
 
         self.mount(
             LUAU_PANEL_SURFACE_ID,
-            Box::new(LuauPanelSurface::new(
-                Arc::clone(ext_mgr),
-                popups,
-                bar_anchors,
-                self.dispatcher.clone(),
-            )),
+            Box::new(
+                LuauPanelSurface::new(
+                    Arc::clone(ext_mgr),
+                    popups,
+                    bar_anchors,
+                    self.dispatcher.clone(),
+                )
+                .with_overflow(overflow),
+            ),
         )?;
         self.mount(
             LUAU_MODAL_SURFACE_ID,

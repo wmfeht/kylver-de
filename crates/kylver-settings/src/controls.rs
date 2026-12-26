@@ -12,6 +12,7 @@ use rune::{Color, Cursor, El, TextEdit, Tx, el};
 mod buttons;
 mod canvas;
 mod choices;
+mod disclosure;
 mod fields;
 mod fonts;
 mod indicators;
@@ -21,12 +22,17 @@ mod rows;
 mod snapping;
 
 use buttons::{Action, ActionTone};
-pub use buttons::{BadgeTone, badge_pill};
+pub use buttons::{BadgeTone, KeycapSpec, badge_pill, conflict_link_pill, keybind_capture_keycap};
 pub use canvas::MonitorCanvasState;
 pub use choices::{
     ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, SegmentChoice, choice_menu,
     segmented_toggles, segmented_toggles_owned,
 };
+pub use disclosure::{
+    DisclosureSpec, disclosure_content_key, disclosure_row, disclosure_trigger_key,
+    focus_parent_if_collapsed,
+};
+pub use fields::global_search_field;
 pub use fonts::{
     body_font, compact_font, mono_font, page_title_font, row_desc_font, row_title_font,
     scaled_font, section_heading_font, small_medium_font,
@@ -431,6 +437,7 @@ pub fn keybind_capture_button(
             action_label,
             chord,
             recording,
+            conflicted: conflict_label.is_some(),
             conflict_label,
         },
         on_press,
@@ -700,7 +707,9 @@ pub fn monitor_arrangement_canvas(
             state: &state.display_canvas_state,
             look,
             outputs,
+            all_outputs: &state.display_draft_outputs,
             selected_name,
+            identify_target: state.display_canvas_state.identify_target.as_deref(),
         },
         on_select,
         on_drag_end,

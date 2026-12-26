@@ -234,7 +234,7 @@ impl NotificationStore {
             &incoming.rule_context(),
         );
         if decision.ignore {
-            return self.ignored_outcome(incoming.replaces_id);
+            return self.ignored_outcome(incoming.replaces_id, decision.suppression);
         }
 
         let prepared = PreparedNotification::new(incoming, resolver, decision);
@@ -246,6 +246,7 @@ impl NotificationStore {
         let expires_at = timeout_ms
             .filter(|_| !self.timers_paused)
             .map(|ms| now + Duration::from_millis(u64::from(ms)));
+        let suppression = decision.suppression;
         let existing_idx = self
             .active
             .iter()
@@ -262,6 +263,7 @@ impl NotificationStore {
             id,
             ignored: false,
             shown_toast: decision.show_toast,
+            suppression,
             should_play_sound,
             sound_name: overlay.sound_name,
             sound_file: overlay.sound_file,
@@ -269,7 +271,11 @@ impl NotificationStore {
         }
     }
 
-    fn ignored_outcome(&mut self, replaces_id: u32) -> NotifyOutcome {
+    fn ignored_outcome(
+        &mut self,
+        replaces_id: u32,
+        suppression: Option<crate::notifications::rules::SuppressionReason>,
+    ) -> NotifyOutcome {
         let id = if replaces_id > 0 {
             replaces_id
         } else {
@@ -279,6 +285,7 @@ impl NotificationStore {
             id,
             ignored: true,
             shown_toast: false,
+            suppression,
             should_play_sound: false,
             sound_name: None,
             sound_file: None,

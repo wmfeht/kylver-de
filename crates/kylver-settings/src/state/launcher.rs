@@ -4,7 +4,7 @@ use rune::Tx;
 
 use crate::pages::launcher::{
     ActivePinnedItemDrag, PIN_DRAG_ACTIVATE_THRESHOLD_PX, pin_move_down_key, pin_move_up_key,
-    pinned_move_bounds,
+    pin_shortcut_slots, pinned_move_bounds,
 };
 use crate::state::{SettingsPage, SettingsState};
 
@@ -56,15 +56,29 @@ impl SettingsState {
         let Some(idx) = self.pinned_items.iter().position(|item| item.id == id) else {
             return;
         };
-        let label = &self.pinned_items[idx].label;
+        let item = &self.pinned_items[idx];
+        let shortcut_slot = pin_shortcut_slots(&self.pinned_items)
+            .get(idx)
+            .copied()
+            .flatten();
         let total = self.pinned_items.len();
-        let slot = idx + 1;
-        let message = if idx < 9 {
-            format!("Moved {label} to slot {slot} of {total} (Ctrl+{slot})")
-        } else {
-            format!("Moved {label} to slot {slot} of {total}")
+        let pos = idx + 1;
+        let message = match shortcut_slot {
+            Some(ctrl_slot) => {
+                format!(
+                    "Moved {} to slot {pos} of {total} (Ctrl+{ctrl_slot})",
+                    item.label
+                )
+            }
+            None if !item.available => {
+                format!(
+                    "Moved {} to position {pos} of {total} (unavailable)",
+                    item.label
+                )
+            }
+            None => format!("Moved {} to slot {pos} of {total}", item.label),
         };
-        self.status_banner = Some(message);
+        self.set_status_banner(message);
     }
 
     fn focus_moved_pin_control(&self, id: &str, delta: isize, tx: &mut Tx) {
@@ -189,6 +203,7 @@ mod tests {
             label: label.to_owned(),
             folder_id: folder.map(str::to_owned),
             folder_name: folder.map(str::to_owned),
+            available: true,
         }
     }
 

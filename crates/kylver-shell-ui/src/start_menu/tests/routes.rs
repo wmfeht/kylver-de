@@ -8,25 +8,28 @@ fn route_navigation_toggles_switches_closes_and_applies_themes_and_power() {
     let mut menu = MenuPanel::new(state);
     menu.panel.set_viewport((1440.0, 900.0), 1.0);
 
-    // Initially hidden -> toggle("apps") opens Apps browse mode.
     let opened = menu.command("toggle", "apps");
-    assert_eq!(opened["visible"], true);
-    assert_eq!(opened["action"], "opened");
-    assert!(matches!(
-        &menu.state().mode,
-        ViewMode::Browse { route, breadcrumbs }
-            if route == "apps" && breadcrumbs == &["Apps".to_owned()]
-    ));
     assert_eq!(
-        menu.actions(),
-        vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())]
+        (
+            opened["visible"].clone(),
+            opened["action"].clone(),
+            matches!(
+                &menu.state().mode,
+                ViewMode::Browse { route, breadcrumbs }
+                    if route == "apps" && breadcrumbs == &["Apps".to_owned()]
+            ),
+            menu.actions(),
+        ),
+        (
+            serde_json::json!(true),
+            serde_json::json!("opened"),
+            true,
+            vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())],
+        )
     );
 
-    // Different route while visible -> toggle("themes") redirects to kylver.theme-picker modal.
     let switched_themes = menu.command("toggle", "themes");
-    assert_eq!(switched_themes["visible"], false);
-    assert_eq!(switched_themes["action"], "modal_redirect");
-    assert_eq!(switched_themes["modal_id"], "kylver.theme-picker");
+    assert_redirect(&switched_themes, "kylver.theme-picker");
     assert_eq!(
         menu.actions(),
         vec![
@@ -35,26 +38,40 @@ fn route_navigation_toggles_switches_closes_and_applies_themes_and_power() {
         ]
     );
 
-    // Re-open and switch to Open Windows.
     let switched_win = menu.command("toggle", "windows");
-    assert_eq!(switched_win["visible"], true);
-    assert_eq!(switched_win["action"], "opened");
-    assert_eq!(menu.state().browse_rows.len(), 2);
     assert_eq!(
-        menu.actions(),
-        vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())]
+        (
+            switched_win["visible"].clone(),
+            switched_win["action"].clone(),
+            menu.state().browse_rows.len(),
+            menu.actions(),
+        ),
+        (
+            serde_json::json!(true),
+            serde_json::json!("opened"),
+            2,
+            vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())],
+        )
     );
 
-    // Same route -> toggle("windows") closes cleanly.
     let closed = menu.command("toggle", "windows");
-    assert_eq!(closed["visible"], false);
-    assert_eq!(closed["action"], "closed");
     assert_eq!(
-        menu.actions(),
-        vec![ShellAction::HidePanel(START_MENU_ID.to_owned())]
+        (
+            closed["visible"].clone(),
+            closed["action"].clone(),
+            menu.actions(),
+        ),
+        (
+            serde_json::json!(false),
+            serde_json::json!("closed"),
+            vec![ShellAction::HidePanel(START_MENU_ID.to_owned())],
+        )
     );
 
-    // Power route & Logout action dispatches RequestSessionAction (confirm required).
+    assert_power_logout(&mut menu);
+}
+
+fn assert_power_logout(menu: &mut MenuPanel) {
     let _ = menu.command("show", "power");
     let _ = menu.actions();
     let logout_idx = menu
@@ -92,29 +109,78 @@ fn toggle_route_identity_is_symmetric_across_builtin_aliases_and_submenu_ids() {
         ("session", "power", "builtin:power"),
     ] {
         let opened = menu.command("toggle", open_arg);
-        assert_eq!(opened["visible"], true);
-        assert_eq!(opened["action"], "opened");
-        assert_eq!(opened["route_key"], route_key);
         assert_eq!(
-            menu.actions(),
-            vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())]
+            (
+                opened["visible"].clone(),
+                opened["action"].clone(),
+                opened["route_key"].clone(),
+                menu.actions(),
+            ),
+            (
+                serde_json::json!(true),
+                serde_json::json!("opened"),
+                serde_json::json!(route_key),
+                vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())],
+            )
         );
 
         let closed = menu.command("toggle", close_arg);
-        assert_eq!(closed["visible"], false);
-        assert_eq!(closed["action"], "closed");
-        assert_eq!(closed["route_key"], route_key);
         assert_eq!(
-            menu.actions(),
-            vec![ShellAction::HidePanel(START_MENU_ID.to_owned())]
+            (
+                closed["visible"].clone(),
+                closed["action"].clone(),
+                closed["route_key"].clone(),
+                menu.actions(),
+            ),
+            (
+                serde_json::json!(false),
+                serde_json::json!("closed"),
+                serde_json::json!(route_key),
+                vec![ShellAction::HidePanel(START_MENU_ID.to_owned())],
+            )
         );
     }
 }
 
 fn assert_redirect(reply: &serde_json::Value, modal_id: &str) {
-    assert_eq!(reply["visible"], false);
-    assert_eq!(reply["action"], "modal_redirect");
-    assert_eq!(reply["modal_id"], modal_id);
+    assert_eq!(
+        (
+            reply["visible"].clone(),
+            reply["action"].clone(),
+            reply["modal_id"].clone()
+        ),
+        (
+            serde_json::json!(false),
+            serde_json::json!("modal_redirect"),
+            serde_json::json!(modal_id),
+        )
+    );
+}
+
+fn assert_redirect_state(
+    menu: &MenuPanel,
+    reply: &serde_json::Value,
+    modal_id: &str,
+    actions: Vec<ShellAction>,
+) {
+    assert_eq!(
+        (
+            reply["visible"].clone(),
+            reply["action"].clone(),
+            reply["modal_id"].clone(),
+            menu.state().visible,
+            menu.state().active_route_key.as_deref(),
+            menu.actions(),
+        ),
+        (
+            serde_json::json!(false),
+            serde_json::json!("modal_redirect"),
+            serde_json::json!(modal_id),
+            false,
+            Some("builtin:root"),
+            actions,
+        )
+    );
 }
 
 #[test]
@@ -123,79 +189,66 @@ fn modal_redirect_commands_open_modal_without_flashing_start_menu() {
     menu.panel.set_visible(false);
     let _ = menu.actions();
 
-    // 1. From hidden state: `toggle clipboard` opens the modal without showing StartMenu,
-    //    and repeated `toggle clipboard` behaves identically without stale route_key state.
     for _ in 0..2 {
         let reply = menu.command("toggle", "clipboard");
-        assert_redirect(&reply, "kylver.clipboard");
         assert_eq!(reply["route_key"], "modal:kylver.clipboard");
-        assert!(!menu.state().visible);
-        assert_eq!(
-            menu.state().active_route_key.as_deref(),
-            Some("builtin:root")
-        );
-        assert_eq!(
-            menu.actions(),
+        assert_redirect_state(
+            &menu,
+            &reply,
+            "kylver.clipboard",
             vec![ShellAction::open_modal_with_args(
                 "kylver.clipboard",
-                serde_json::json!({})
-            )]
+                serde_json::json!({}),
+            )],
         );
     }
 
-    // 2. From hidden state: `show theme-picker` redirects directly with visible=false.
     let show_reply = menu.command("show", "theme-picker");
-    assert_redirect(&show_reply, "kylver.theme-picker");
-    assert!(!menu.state().visible);
-    assert_eq!(
-        menu.actions(),
+    assert_redirect_state(
+        &menu,
+        &show_reply,
+        "kylver.theme-picker",
         vec![ShellAction::open_modal_with_args(
             "kylver.theme-picker",
-            serde_json::json!({})
-        )]
+            serde_json::json!({}),
+        )],
     );
 
-    // 3. From visible state: open StartMenu first, then `toggle emojis` hides StartMenu
-    //    cleanly and opens `kylver.emojis` without emitting ShowPanel.
     let opened = menu.command("show", "apps");
-    assert_eq!(opened["visible"], true);
     assert_eq!(
-        menu.actions(),
-        vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())]
+        (opened["visible"].clone(), menu.actions()),
+        (
+            serde_json::json!(true),
+            vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())],
+        )
     );
 
     let emoji_reply = menu.command("toggle", "emojis");
-    assert_redirect(&emoji_reply, "kylver.emojis");
-    assert!(!menu.state().visible);
-    assert_eq!(
-        menu.state().active_route_key.as_deref(),
-        Some("builtin:root")
-    );
-    assert_eq!(
-        menu.actions(),
+    assert_redirect_state(
+        &menu,
+        &emoji_reply,
+        "kylver.emojis",
         vec![
             ShellAction::HidePanel(START_MENU_ID.to_owned()),
             ShellAction::open_modal_with_args("kylver.emojis", serde_json::json!({})),
-        ]
+        ],
     );
 
-    // 4. From visible state: `show clipboard` with JSON args forwards args and hides StartMenu.
     let _ = menu.command("show", "root");
     let _ = menu.actions();
     let clip_args = r#"{"route":"clipboard","args":{"filter":"pinned"}}"#.to_owned();
     let clip_reply = menu.command("show", &clip_args);
-    assert_eq!(clip_reply["visible"], false);
-    assert_eq!(clip_reply["modal_id"], "kylver.clipboard");
-    assert!(!menu.state().visible);
-    assert_eq!(
-        menu.actions(),
+    assert_redirect_state(
+        &menu,
+        &clip_reply,
+        "kylver.clipboard",
         vec![
             ShellAction::HidePanel(START_MENU_ID.to_owned()),
             ShellAction::open_modal_with_args(
                 "kylver.clipboard",
-                serde_json::json!({"filter": "pinned"})
+                serde_json::json!({"filter": "pinned"}),
             ),
-        ]
+        ],
     );
 }
 
@@ -264,4 +317,83 @@ fn modal_routes_and_menu_tree_modal_items_emit_open_modal_cleanly() {
             "unexpected actions for menu-tree modal item {item_id}"
         );
     }
+}
+
+fn walk_tree_ids(menu: &mut MenuPanel) -> Vec<String> {
+    let mut visited = Vec::new();
+    let count = menu.state().tree_rows.len();
+    for idx in 0..count {
+        let sel = menu.state().tree_selected;
+        visited.push(menu.state().tree_rows[sel].item_id.clone());
+        if idx + 1 < count {
+            menu.press(Key::Down);
+        }
+    }
+    visited
+}
+
+fn assert_route_aliases(cases: &[(&str, &str)]) {
+    for &(alias, expected_key) in cases {
+        let mut state = fixture_state();
+        state.open_route(alias, None);
+        assert_eq!(
+            state.active_route_key.as_deref(),
+            Some(expected_key),
+            "alias `{alias}` must preserve route key"
+        );
+    }
+}
+
+#[test]
+fn keyboard_reaches_every_retained_home_and_session_action_and_aliases_resolve() {
+    let mut menu = MenuPanel::default_visible();
+    menu.panel.on_keyboard_enter();
+    assert_eq!(
+        walk_tree_ids(&mut menu),
+        vec![
+            "apps",
+            "windows",
+            RECENT_FOLDER_ID,
+            "appearance",
+            "utilities",
+            "settings",
+            "session",
+        ]
+    );
+
+    menu.press(Key::Enter);
+    assert_eq!(
+        walk_tree_ids(&mut menu),
+        vec![
+            "session.lock",
+            "session.suspend",
+            "session.logout",
+            "session.reboot",
+            "session.shutdown",
+        ]
+    );
+
+    menu.press(Key::Backspace);
+    assert_eq!(menu.state().menu_folder, "root");
+    assert_eq!(
+        menu.state().tree_rows[menu.state().tree_selected].item_id,
+        "session"
+    );
+
+    assert_route_aliases(&[
+        ("apps", "builtin:apps"),
+        ("applications", "builtin:apps"),
+        ("windows", "builtin:windows"),
+        ("open-windows", "builtin:windows"),
+        ("recent", "builtin:recent"),
+        ("recent-files", "builtin:recent"),
+        ("appearance", "submenu:appearance"),
+        ("utilities", "submenu:utilities"),
+        ("utils", "submenu:utilities"),
+        ("settings", "action:settings"),
+        ("preferences", "action:settings"),
+        ("session", "builtin:power"),
+        ("power", "builtin:power"),
+        ("power.reboot", "action:session.reboot"),
+    ]);
 }

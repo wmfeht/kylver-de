@@ -2,9 +2,7 @@
 
 //! Standalone bar rendering, hit testing and output placement.
 use super::*;
-use crate::bar::chrome::{
-    FiveZoneBarOptions, FiveZoneSlots, bar_glass_spec, compose_five_zone_bar,
-};
+use crate::bar::chrome::{FiveZoneBarOptions, bar_glass_spec, compose_five_zone_bar};
 use kylver_shell_core::{
     ComponentHost, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, SurfacePlacement, SurfaceSpec,
     bar_chrome_local_rect, compute_bar_bleed_insets,
@@ -48,22 +46,17 @@ impl ShellComponent for LuauStatusBar {
         let bar_cfg = &ctx.snapshot.config.bar;
         let edge = bar_cfg.position;
         let metrics = BarMetrics::from_look(&look).with_height_scale(bar_cfg.bar_height_scale);
-        let render = |section| {
-            self.composer.render_section_for::<ComponentHost>(
+        let zones = self
+            .composer
+            .render_all_zones_for::<ComponentHost>(super::layout_plan::ZoneBatchParams {
                 ctx,
-                &look,
+                look: &look,
                 edge,
                 metrics,
-                Some(section),
-            )
-        };
-        let zones = FiveZoneSlots {
-            left: render(BarSection::Left),
-            center_begin: render(BarSection::CenterBegin),
-            center: render(BarSection::Center),
-            center_end: render(BarSection::CenterEnd),
-            right: render(BarSection::Right),
-        };
+                has_builtin_launcher: false,
+                active_window_width: 0.0,
+            })
+            .slots;
 
         let bar_fx = look.effects.for_bar();
         let shadow_bleed = look.bar_shadow_bleed_px(

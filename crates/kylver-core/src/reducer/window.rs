@@ -106,7 +106,7 @@ pub(crate) fn handle_window_removed(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
         );
     }
     if ctx.state.overview.active {
-        remove_window_from_overview(ctx, id);
+        remove_window_from_overview(ctx, id, &removed.title, &removed.app_id);
     }
     ctx.layout_dirty = true;
 }
@@ -137,9 +137,25 @@ fn purge_removed_window_records(state: &mut CompositorState, id: WindowId, was_f
     }
 }
 
-fn remove_window_from_overview(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
+fn remove_window_from_overview(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: WindowId,
+    title: &str,
+    app_id: &str,
+) {
     let removed_item = OverviewItemId::Window(id);
     ctx.state.overview.all_items.retain(|w| *w != id);
+    if ctx.state.overview.hovered_item.as_ref() == Some(&removed_item) {
+        ctx.state.overview.hovered_item = None;
+    }
+    if ctx.state.overview.is_filtered() {
+        overview::apply_overview_filter_for_window_change(
+            ctx.state,
+            ctx.layout,
+            overview::OverviewWindowChange::Removed { id, title, app_id },
+        );
+        return;
+    }
     if let Some(pos) = ctx
         .state
         .overview
@@ -152,16 +168,10 @@ fn remove_window_from_overview(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
             let len = ctx.state.overview.filtered_items.len();
             ctx.state.overview.selected_item =
                 (len > 0).then(|| ctx.state.overview.filtered_items[pos.min(len - 1)].clone());
+            ctx.state.overview.reveal_action = None;
         }
     }
-    if ctx.state.overview.hovered_item.as_ref() == Some(&removed_item) {
-        ctx.state.overview.hovered_item = None;
-    }
-    if ctx.state.overview.is_filtered() {
-        overview::apply_overview_filter(ctx.state, ctx.layout, false);
-    } else {
-        ctx.state.overview.sync_window_mirrors();
-    }
+    ctx.state.overview.sync_window_mirrors();
 }
 
 pub(crate) fn handle_window_committed_size(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, size: Size) {
@@ -190,10 +200,11 @@ pub(crate) fn handle_window_metadata_changed(
     app_id: String,
     title: String,
 ) {
-    if !update_window_metadata(ctx.state, id, app_id, title) {
+    let Some((prev_title, prev_app_id)) = update_window_metadata(ctx.state, id, app_id, title)
+    else {
         return;
-    }
-    refilter_overview_after_metadata_change(ctx);
+    };
+    refilter_overview_after_metadata_change(ctx, id, &prev_title, &prev_app_id);
 }
 
 fn update_window_metadata(
@@ -201,29 +212,42 @@ fn update_window_metadata(
     id: WindowId,
     app_id: String,
     title: String,
-) -> bool {
-    let Some(win) = state.windows.get_mut(&id) else {
-        return false;
-    };
+) -> Option<(String, String)> {
+    let win = state.windows.get_mut(&id)?;
     if win.app_id == app_id && win.title == title {
-        return false;
+        return None;
     }
-    win.app_id = app_id;
-    win.title = title;
-    true
+    let prev_title = std::mem::replace(&mut win.title, title);
+    let prev_app_id = std::mem::replace(&mut win.app_id, app_id);
+    Some((prev_title, prev_app_id))
 }
 
-fn refilter_overview_after_metadata_change(ctx: &mut ReduceCtx<'_, '_>) {
+fn refilter_overview_after_metadata_change(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: WindowId,
+    prev_title: &str,
+    prev_app_id: &str,
+) {
     if !ctx.state.overview.active || !ctx.state.overview.is_filtered() {
         return;
     }
     let prev_items = ctx.state.overview.filtered_items.clone();
     let prev_selected = ctx.state.overview.selected_item.clone();
     let prev_hovered = ctx.state.overview.hovered_item.clone();
-    overview::apply_overview_filter(ctx.state, ctx.layout, false);
+    let prev_notice = ctx.state.overview.selection_notice.clone();
+    overview::apply_overview_filter_for_window_change(
+        ctx.state,
+        ctx.layout,
+        overview::OverviewWindowChange::MetadataChanged {
+            id,
+            title: prev_title,
+            app_id: prev_app_id,
+        },
+    );
     let items_changed = ctx.state.overview.filtered_items != prev_items;
     let focus_changed = ctx.state.overview.selected_item != prev_selected
-        || ctx.state.overview.hovered_item != prev_hovered;
+        || ctx.state.overview.hovered_item != prev_hovered
+        || ctx.state.overview.selection_notice != prev_notice;
     if items_changed || focus_changed {
         ctx.layout_dirty = true;
     }
@@ -310,6 +334,8 @@ fn new_window_state(id: WindowId, output: OutputId, workspace: u32) -> WindowSta
         stashed: false,
         stash_origin_workspace: None,
         stash_origin_output: None,
+        stash_origin_output_name: None,
+        stash_origin_output_missing: false,
         stash_suspend_state: StashSuspendState::Active,
         urgent: false,
         app_id: String::new(),

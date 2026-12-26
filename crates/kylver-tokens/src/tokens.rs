@@ -342,6 +342,10 @@ impl MotionTokens {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransparencyTokens {
+    /// Explicit transparency toggle (`None` derives from opacities and `frosted_glass`;
+    /// `Some(false)` disables transparency without erasing saved values).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     /// Opacity for primary shell surfaces in `[0.0, 1.0]`.
     pub surface_opacity: f32,
     /// Opacity for raised cards, inputs, and chrome in `[0.0, 1.0]`.
@@ -365,6 +369,7 @@ impl TransparencyTokens {
     #[must_use]
     pub const fn dark_default() -> Self {
         Self {
+            enabled: None,
             surface_opacity: 0.94,
             raised_opacity: 0.96,
             frosted_glass: true,
@@ -373,11 +378,31 @@ impl TransparencyTokens {
         }
     }
 
+    /// Returns whether transparency effects are active.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        if self.enabled == Some(false) {
+            return false;
+        }
+        self.surface_opacity < 0.999 || self.raised_opacity < 0.999 || self.frosted_glass
+    }
+
+    /// Returns `surface_opacity` when transparency is enabled, otherwise `1.0`.
+    #[must_use]
+    pub fn effective_surface_opacity(&self) -> f32 {
+        if self.is_enabled() {
+            self.surface_opacity
+        } else {
+            1.0
+        }
+    }
+
     /// Clamps opacities, blur radius, and unfocused multiplier into valid ranges.
     #[must_use]
     pub fn normalized(self) -> Self {
         let defaults = Self::dark_default();
         Self {
+            enabled: self.enabled,
             surface_opacity: clamp_finite(self.surface_opacity, 0.0, 1.0, defaults.surface_opacity),
             raised_opacity: clamp_finite(self.raised_opacity, 0.0, 1.0, defaults.raised_opacity),
             frosted_glass: self.frosted_glass,

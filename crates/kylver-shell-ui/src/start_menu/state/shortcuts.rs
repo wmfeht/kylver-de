@@ -6,7 +6,7 @@ use kylver_luau::builtin_keybind_by_id;
 use kylver_protocol::ipc::KeybindSummary;
 use kylver_services::launcher::{LauncherActionKind, MenuKind};
 use kylver_shell_core::ShellAction;
-use rune::{Key, PhysicalKeyCode, Tx};
+use rune::{Key, KeyEvent, PhysicalKeyCode, Tx};
 
 use super::{ClipboardCopyState, PinnedTile, QUERY_FIELD_KEY, StartMenuState};
 
@@ -83,7 +83,11 @@ impl StartMenuState {
         false
     }
 
-    pub(super) fn handle_ctrl_key(&mut self, key: &Key, tx: &mut Tx) -> bool {
+    pub(super) fn handle_ctrl_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let key = &ev.key;
+        if *key == Key::Enter {
+            return self.handle_ctrl_enter(tx);
+        }
         match ctrl_shortcut(key, tx) {
             Some('c') => {
                 return self.query.anchor == self.query.focus && self.try_copy_calculator_row(tx);
@@ -95,29 +99,41 @@ impl StartMenuState {
             Some('r' | ',') if tx.key_repeat() => {}
             Some('r') => self.trigger_reload_theme(),
             Some(',') => self.trigger_open_settings(Some(tx)),
+            Some('z') => return self.try_undo_last_unpin(ev.mods.shift, tx),
             _ => return false,
         }
         true
     }
 
+    fn handle_ctrl_enter(&mut self, tx: &mut Tx) -> bool {
+        if !self.is_searching() || self.search_scope_route().is_none() {
+            return false;
+        }
+        if !tx.key_repeat() {
+            self.search_everywhere(Some(tx));
+        }
+        true
+    }
+
+    fn try_undo_last_unpin(&mut self, shift: bool, tx: &mut Tx) -> bool {
+        if shift || !self.can_undo_unpin() {
+            return false;
+        }
+        if !tx.key_repeat() {
+            self.undo_last_unpin(Some(tx));
+        }
+        true
+    }
+
     fn try_copy_calculator_row(&mut self, tx: &Tx) -> bool {
-        let Some(entry) = self
+        let Some(LauncherActionKind::CopyText { value, feedback }) = self
             .selected_search_row()
             .filter(|entry| entry.row.kind == MenuKind::Calculator)
-            .cloned()
+            .map(|entry| entry.row.action_kind.clone())
         else {
             return false;
         };
         if !tx.key_repeat() {
-            let (value, feedback) = match &entry.row.action_kind {
-                LauncherActionKind::CopyText { value, feedback } => {
-                    (value.clone(), feedback.clone())
-                }
-                _ => (
-                    entry.row.label.clone(),
-                    format!("Copied {}", entry.row.label),
-                ),
-            };
             self.begin_clipboard_copy(value, feedback);
         }
         true
@@ -186,15 +202,24 @@ fn ctrl_shortcut(key: &Key, tx: &Tx) -> Option<char> {
     {
         match char::from(byte.to_ascii_lowercase()) {
             '\u{3}' => return Some('c'),
-            ch @ ('c' | 'n' | 'j' | 'p' | 'k' | 'u' | 'w' | 'r' | ',') => return Some(ch),
+            '\u{1a}' => return Some('z'),
+            ch @ ('c' | 'n' | 'j' | 'p' | 'k' | 'u' | 'w' | 'r' | ',' | 'z') => return Some(ch),
             _ => {}
         }
     }
-    if matches!(tx.key_base(), Some('c' | 'C')) || tx.physical_key() == Some(PhysicalKeyCode::KeyC)
-    {
-        return Some('c');
-    }
-    (tx.key_base() == Some(',') || tx.physical_key() == Some(PhysicalKeyCode::Comma)).then_some(',')
+    ctrl_shortcut_fallback(tx)
+}
+
+fn ctrl_shortcut_fallback(tx: &Tx) -> Option<char> {
+    let key_base = tx.key_base().map(|ch| ch.to_ascii_lowercase());
+    let physical = tx.physical_key();
+    [
+        ('c', PhysicalKeyCode::KeyC),
+        ('z', PhysicalKeyCode::KeyZ),
+        (',', PhysicalKeyCode::Comma),
+    ]
+    .into_iter()
+    .find_map(|(ch, code)| (key_base == Some(ch) || physical == Some(code)).then_some(ch))
 }
 
 /// Maps `Ctrl+1`..`Ctrl+9` characters to pinned tile indices `0..=8`.
