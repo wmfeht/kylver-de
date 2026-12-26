@@ -267,6 +267,83 @@ fn live_settings_host_loads_layered_shell_config_and_saves_only_user_path() {
 }
 
 #[test]
+fn save_shell_config_preserves_stash_overview_comments_and_inherited_system_values() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let paths = ServicePaths::in_dir(tmp.path());
+    let sys_cfg = tmp.path().join("system/shell.toml");
+    let user_cfg = tmp.path().join("config/shell.toml");
+    fs::create_dir_all(sys_cfg.parent().expect("sys parent")).expect("mkdir sys");
+    fs::create_dir_all(user_cfg.parent().expect("user parent")).expect("mkdir user");
+
+    fs::write(
+        &sys_cfg,
+        "[bar]\nfloating = true\n\n[idle]\nlock_secs = 600\n\n[launcher]\nmax_recent = 20\n",
+    )
+    .expect("write sys shell.toml");
+    let user_initial = "# user note\n[stash]\nenable_freeze = false\nfreeze_grace_ms = 1200\nnever_suspend = [\"example.player\"]\nnever_freeze = [\"example.editor\"]\n[overview]\ncell_size = 190.0\nmax_ghost_cards = 0\n[launcher]\nbackdrop_dim = 36\nfuture_key = \"keep\"\n";
+    fs::write(&user_cfg, user_initial).expect("write user shell.toml");
+
+    let host = LiveSettingsHost::with_service_paths(
+        paths,
+        Some(tmp.path().join("config/keybinds.toml")),
+        tmp.path().join("missing.sock"),
+        None,
+    );
+
+    let mut updated = host.shell_config();
+    assert!(updated.bar.floating);
+    assert_eq!(updated.launcher.max_recent, 20);
+    updated.launcher.backdrop_dim = 45;
+
+    // Concurrent valid edit to an unrelated key must survive the save.
+    let concurrent = user_initial.replace("freeze_grace_ms = 1200", "freeze_grace_ms = 1800");
+    fs::write(&user_cfg, concurrent).expect("write concurrent edit");
+
+    host.save_shell_config(&updated)
+        .expect("save_shell_config must succeed");
+
+    let written = fs::read_to_string(&user_cfg).expect("read user shell.toml");
+    for expected in [
+        "# user note",
+        "enable_freeze = false",
+        "freeze_grace_ms = 1800",
+        "never_suspend = [\"example.player\"]",
+        "never_freeze = [\"example.editor\"]",
+        "cell_size = 190.0",
+        "max_ghost_cards = 0",
+        "backdrop_dim = 45",
+        "future_key = \"keep\"",
+    ] {
+        assert!(
+            written.contains(expected),
+            "missing `{expected}`:\n{written}"
+        );
+    }
+    for omitted in ["[bar]", "[idle]", "max_recent"] {
+        assert!(
+            !written.contains(omitted),
+            "unexpected `{omitted}`:\n{written}"
+        );
+    }
+
+    fs::write(
+        &sys_cfg,
+        "[bar]\nfloating = false\n\n[idle]\nlock_secs = 900\n\n[launcher]\nmax_recent = 11\n",
+    )
+    .expect("update sys shell.toml");
+    let reloaded = host.shell_config();
+    assert_eq!(
+        (
+            reloaded.bar.floating,
+            reloaded.idle.lock_secs,
+            reloaded.launcher.max_recent,
+            reloaded.launcher.backdrop_dim,
+        ),
+        (false, 900, 11, 45)
+    );
+}
+
+#[test]
 fn find_bundled_subdir_with_resolves_xdg_data_home_xdg_data_dirs_and_dev_fallbacks() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let home = tmp.path().join("home/alice");

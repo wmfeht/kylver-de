@@ -73,6 +73,14 @@ impl LiveSettingsHost {
         cache.health.set(kind, ConfigFileStatus::Ok);
     }
 
+    pub(super) fn last_good_shell_config(&self) -> Option<ShellConfig> {
+        self.config_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_good_shell
+            .clone()
+    }
+
     pub(super) fn config_file_path(&self, kind: ConfigFileKind) -> Option<PathBuf> {
         match kind {
             ConfigFileKind::Shell => self.service_paths.shell_config.clone(),

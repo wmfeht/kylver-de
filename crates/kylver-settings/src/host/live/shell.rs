@@ -18,9 +18,19 @@ pub(in crate::host) fn save_shell_config(host: &LiveSettingsHost, cfg: &ShellCon
         return Err("Could not determine shell.toml path".to_owned());
     };
     host.guard_config_write(ConfigFileKind::Shell)?;
-    cfg.save_atomic(path)
-        .map_err(|err| format!("Failed to save shell.toml: {err}"))?;
-    host.record_saved(crate::host::live::config_guard::SavedConfig::Shell(cfg));
+    let base = host.last_good_shell_config().or_else(|| {
+        let layers = host.service_paths.shell_config_layers();
+        if layers.is_empty() {
+            return None;
+        }
+        ShellConfig::load_layered(&layers).ok()
+    });
+    let write_res = match base {
+        Some(base) => ShellConfig::save_diff_atomic(path, &base, cfg),
+        None => cfg.save_atomic(path),
+    };
+    write_res.map_err(|err| format!("Failed to save shell.toml: {err}"))?;
+    let _ = host.load_shell_config_tracked();
     let _ = host.send_ipc(&ControlRequest::ShellReload);
     Ok(())
 }
