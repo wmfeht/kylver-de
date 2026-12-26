@@ -4,7 +4,7 @@
 
 **Start with the task.** Keep navigation stable, put the current value beside its label, reserve accent for the active choice or next action, and keep recovery in the same place as the error. Change the width, theme or corner setting and the user should still know where to look and which key will work.
 
-- [Shape and spacing](#shape-and-spacing) · [Type and icons](#type-and-icons) · [Color and contrast](#color-and-contrast)
+- [Shape and spacing](#shape-and-spacing) · [Alignment](#horizontal-and-vertical-alignment) · [Type and icons](#type-and-icons) · [Color and contrast](#color-and-contrast)
 - [Settings](#settings) · [Collections and search](#collections-and-search) · [Menus and dialogs](#menus-and-dialogs)
 - [Feedback and motion](#feedback-and-motion) · [Kylver surfaces](#kylver-surfaces) · [Review checklist](#review-checklist)
 
@@ -51,6 +51,34 @@ The two kits assign different names to equal gaps. With the default [Kylver mapp
 Kylver `xxl` resolves to 36 by default. Copying the Strata token name would add 12 px at each outer edge. Use the Kylver tokens so spacing overrides still propagate. A 1 px rule belongs to the boundary; include it when aligning adjacent controls. Prefer a single division between navigation and content and group related rows on one quiet surface.
 
 **Density.** Strata distinguishes frame inset (Compact 0, Airy 4) from content padding (4, 8). Keep these axes separate from text size, roundness and display scale. At 1200 × 760 the compact frame has a 36 px header, a 24 × 24 Settings button at y=6, a 202 px sidebar, and a 32 px footer. In the [860 × 580 List probe](./images/rune-tokyo-night-60-list-large.webp), 18 px text plus Airy settings produced 49 px header, 33 px button and 44 px rows, up from 28. This combined probe cannot attribute the difference to density alone. The sidebar stayed at 202 and the footer at 32. The list extends beyond the narrow viewport: preserve horizontal access to trailing fields.
+
+## Horizontal and vertical alignment
+
+**Every visual must align with its peers on both axes.** Give each group shared edges, centerlines or text baselines. Define them once in the parent layout. Use the same guides for the resting, focused, selected and disabled states, with square or rounded corners.
+
+![Measured General rows: all labels and descriptions start at x 305, all switches end at x 1145, and each switch shares its row’s vertical center with its text block.](./alignment.webp)
+
+*Annotated crop of [General, Tokyo Night at 60%](./images/general-tokyo-night-60.webp). The green lines mark shared column edges. Each dashed line passes through the center of a text block and its switch. All three rows matched these guides in all eight theme and corner combinations.*
+
+### Horizontal placement: align columns
+
+- **Labels and descriptions:** Start each title, supporting line and inline error on the same leading edge. Reserve the same icon slot in every peer row, even when a row has no icon. Indent only to express a parent–child relationship. Mirror leading and trailing edges for right-to-left layouts.
+- **Values and actions:** Align comparable numbers by the trailing digit and reserve a consistent unit column. Align trailing switches and buttons to one end edge. Center small icons in equal-width slots. Keep the space for an optional checkmark, shortcut or submenu arrow so nearby labels stay put.
+- **Grids and panels:** Line up the heading, content and footer with the same inner gutters. Give each grid column a shared width and thumbnail frame; center the artwork inside it without changing its aspect ratio. Start captions at the same height across each grid row. If a long label collides with a control, stack it at the label edge or reflow the group.
+
+### Vertical placement: align what people see
+
+| Peers | Alignment rule |
+| --- | --- |
+| Text on one line | Share the typographic baseline, including mixed sizes, weights, values and units. Use the font's baseline metrics. |
+| Icon and label in a button, bar or menu | Center the icon slot and the label's line box on the same horizontal axis. Center the combined icon–gap–label group within a centered button. |
+| Icon or switch beside a title and description | Center the visual on the whole text block, including its line gap. When the title wraps, grow the row and recalculate the midpoint. If a control belongs only to the title, use the title line as its anchor consistently throughout that group. |
+| Toolbar and dialog actions | Give peer controls equal heights and a shared centerline. Keep glyphs centered inside their hit areas. Place badges in a consistent corner without shifting the base icon. |
+| Vertical bar or icon rail | Center every icon on the same x coordinate. Use equal slot heights and regular gaps. Keep active indicators, focus rings and dividers outside the content measurement. |
+
+**Worked check.** In the first row above, the 37 px text block starts at y=410 and the 24 px switch starts at y=416.5. Both centers are **428.5**. The next two rows repeat at a 58 px interval. In the [delete dialog](./images/delete-tokyo-night-60.webp), Cancel and the wider destructive action both center at y=472.5. These coordinates describe the reference fixture; derive the guides from the available space in Kylver.
+
+**Review gate.** Compare leading/trailing edges, text baselines and centers (`start + size / 2`) in logical coordinates before rounding. Exclude shadows, focus halos and separator strokes. At 1×, fractional scale and 2×, overlay guides on the rendered result. Expect equal layout positions and allow **at most one physical pixel** of rasterization difference. Inspect the visible ink too: if a glyph looks off-center in an aligned slot, correct its artwork or shared icon metrics once. Keep the hit area and neighboring items fixed. Repeat with both proposal fonts, a wrapped label, a missing icon and each corner style.
 
 ## Type and icons
 
@@ -255,4 +283,5 @@ For implementation, resolve common tokens in [kylver-kit](../../../../crates/kyl
 4. **Stress layout.** Exercise the four Settings sizes above, a short panel, 1× and 2× output, fractional scaling, larger text and both Kylver proposal fonts. Verify that every required action and the final row can be reached without clipping or overlap.
 5. **Drive the keyboard.** Enter by shortcut, tab into and out of controls, navigate by arrow, filter, activate, cancel a child, cancel the parent and verify focus return. Check roles, names, pressed/selected values and disabled states in the accessibility tree.
 6. **Exercise interruptions.** Disconnect the selected device, remove the active item, fail a permission, move the output, and disable transparency and animation. Stale selection must never authorize or apply an action to a different object.
-7. **Attach evidence.** Pair screenshots with the same payload. Record the build, expected bounds, observed deltas and unresolved exceptions. Keep the original UI, proposed designs and reference application in separate directories. Use the [capture index](./captures.md) for Strata comparisons and [proposal index](../README.md) for issue-specific checks.
+7. **Verify [alignment](#horizontal-and-vertical-alignment).** Overlay column edges, baselines and row centers. Check for drift when content wraps, icons disappear or focus moves. Allow at most one physical pixel of rasterization difference.
+8. **Attach evidence.** Pair screenshots with the same payload. Record the build, expected bounds, observed deltas and unresolved exceptions. Keep the original UI, proposed designs and reference application in separate directories. Use the [capture index](./captures.md) for Strata comparisons and [proposal index](../README.md) for issue-specific checks.
