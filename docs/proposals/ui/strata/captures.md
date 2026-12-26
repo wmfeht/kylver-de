@@ -4,6 +4,8 @@
 
 **714 lossless captures.** Each row offers the same view at **60% rounded** and **0% square** in four themes. Select a percentage to open the full-size WebP. There are 89 comparison rows (712 files), plus two Rune display probes. Rows include different states and sizes of the same screen. They are not a count of unique application windows.
 
+For the separate 64-file experiment, see [information density measurements and 64 additional captures](./density.md).
+
 ## Browser layouts
 
 The native Rune CLI rendered each layout from a fresh canonical fixture. The two extra checks are [18 px text and Airy density at 860 × 580](./images/rune-tokyo-night-60-list-large.webp) and [2× output at 800 × 600](./images/rune-tokyo-night-0-icons-2x.webp).

@@ -4,7 +4,7 @@
 
 **Start with the task.** Keep navigation stable, put the current value beside its label, reserve accent for the active choice or next action, and keep recovery in the same place as the error. Change the width, theme or corner setting and the user should still know where to look and which key will work.
 
-- [Shape and spacing](#shape-and-spacing) · [Alignment](#horizontal-and-vertical-alignment) · [Type and icons](#type-and-icons) · [Color and contrast](#color-and-contrast)
+- [Shape and spacing](#shape-and-spacing) · [Information density](#information-density) · [Alignment](#horizontal-and-vertical-alignment) · [Type and icons](#type-and-icons) · [Color and contrast](#color-and-contrast)
 - [Settings](#settings) · [Collections and search](#collections-and-search) · [Menus and dialogs](#menus-and-dialogs)
 - [Feedback and motion](#feedback-and-motion) · [Kylver surfaces](#kylver-surfaces) · [Review checklist](#review-checklist)
 
@@ -51,6 +51,51 @@ The two kits assign different names to equal gaps. With the default [Kylver mapp
 Kylver `xxl` resolves to 36 by default. Copying the Strata token name would add 12 px at each outer edge. Use the Kylver tokens so spacing overrides still propagate. A 1 px rule belongs to the boundary; include it when aligning adjacent controls. Prefer a single division between navigation and content and group related rows on one quiet surface.
 
 **Density.** Strata distinguishes frame inset (Compact 0, Airy 4) from content padding (4, 8). Keep these axes separate from text size, roundness and display scale. At 1200 × 760 the compact frame has a 36 px header, a 24 × 24 Settings button at y=6, a 202 px sidebar, and a 32 px footer. In the [860 × 580 List probe](./images/rune-tokyo-night-60-list-large.webp), 18 px text plus Airy settings produced 49 px header, 33 px button and 44 px rows, up from 28. This combined probe cannot attribute the difference to density alone. The sidebar stayed at 202 and the footer at 32. The list extends beyond the narrow viewport: preserve horizontal access to trailing fields.
+
+## Information density
+
+**Start with the decision the user needs to make.** Count how many choices they can compare before scrolling, and which facts they can read about each choice. In Strata, Columns shows 23 complete rows but only one file size. List shows 22 names **and 22 sizes**. For choosing the largest file, List gives much more information in almost the same number of rows.
+
+### How much fits before scrolling
+
+![Equal 308 px crops of Strata Columns. Compact fits eleven 28 px rows and Airy fits seven 44 px rows. The selected file alone shows its size.](./density/example-rows.webp)
+
+These are crops of the same 64-file folder. The table counts the **full window** at 1200 × 760, with 13 px JetBrains Mono and Compact frame spacing. Only browser content density changes between the two columns. The counts held across four themes at both corner settings. [Inspect the captures and method](./density.md).
+
+| View | Compact | Airy | What the user can compare |
+| --- | --- | --- | --- |
+| [Columns](./density/columns-compact-tokyo-night-60.webp) | 23 rows × 28 px | 14 rows × 44 px | Names and file icons; size appears on the selected row. Adjacent space stays available for hierarchy or preview. |
+| [List](./density/list-compact-tokyo-night-60.webp) | 22 rows × 28 px | 14 rows × 44 px | Name, permissions, size, type and modified date in stable columns. The heading costs 32 px of row space relative to Columns. |
+| [Icons](./density/icons-compact-tokyo-night-60.webp) | 8 × 4 full tiles, 138 px high | 8 × 4 full tiles, 148 px high | Larger visual identities, filenames and sizes. The final partial row differs substantially. |
+
+**Count complete choices and readable fields separately.** In List, the first row starts at y=108 and the footer at y=728. That leaves 620 px: 22 Compact rows or 14 Airy rows, with 4 px left over in either case. Yet 12 of the 22 Compact rows shorten the type label. Name and size remain readable. A review that reports only “22 rows fit” misses that loss.
+
+![Four representative List rows. All filenames fit; Markdown and plain-text type labels are shortened while CSV and JSON fit.](./density/example-fields.webp)
+
+### Where density changes abruptly
+
+![The fifth Compact grid row at two heights. At 760 px the sizes are cut off. At 800 px all eight additional tiles fit.](./density/example-grid.webp)
+
+In Compact Icons, six more filename boxes fit above the footer at 760 px, but **none of their sizes** do. Raising the window by 40 px makes the whole fifth row usable: 32 → 40 complete tiles. Airy stays at 32. Check a grid just above and below the point where another row fits. A clipped thumbnail can suggest more content; it should never be the only way to identify the current selection.
+
+![Bottom of the Strata search palette. At 13 px both lines of the seventh result fit, but its row is clipped. At 18 px the sixth path crosses the footer boundary.](./density/example-palette.webp)
+
+Search needs enough context to distinguish similar names. In the 360 px results area, 13 px type gives six complete 53 px rows and 42 px of a seventh. Its name and path are readable, but the target is incomplete. At 18 px, five complete 62 px rows fit and the sixth path’s line box extends 1 px past the results area. The text still looks readable in this capture. **Scroll the entire active row into view**, including its path, focus outline and action area.
+
+Settings makes a different trade. At 760 px window height, General shows seven complete settings at widths of 1440, 1200 and 860 px. At [620 px wide](./density/settings-13-620.webp), descriptions wrap and the video stepper moves below its label, leaving five complete settings. Preserve the explanation and let the page scroll. A smaller font would defeat the user's size preference.
+
+### Applying this to Kylver
+
+| Task | Keep visible for every choice | Show on selection or request |
+| --- | --- | --- |
+| Pick a network, output or device | Identity, active state and the fact that distinguishes similar entries, such as port or address suffix | Detailed properties, troubleshooting and infrequent actions |
+| Launch an app or open a result | Name, icon and the path or source needed to distinguish duplicates | Long descriptions, secondary commands and uncommon shortcuts |
+| Change a setting | Label, effective value and any prerequisite or consequence needed to decide | Extended examples and advanced options |
+| Scan the bar | Current state and urgent conditions in stable slots | Descriptive text in the panel or tooltip; keep essential status available without hover |
+
+**Example review: audio outputs.** Suppose eight output rows fit in a panel, including two devices called “USB Audio”. If the port appears only after opening a details view, six of the eight choices can be identified immediately. Keep the port beside each duplicate name. Even if the labels wrap and only seven rows fit, the user can now identify seven choices without opening another view. Check that the active output stays visible when its label wraps.
+
+**Review gate.** For a fixed viewport, subtract the header, footer, pinned controls and insets. Count full rows within the remaining area. For variable heights, measure each row after wrapping. Record the number of readable names, distinguishing values, clipped rows and extra actions needed to compare two choices. If a shorter layout hides a necessary fact, remove repeated decoration or secondary copy first. Preserve the user's font, hit targets, alignment and keyboard focus.
 
 ## Horizontal and vertical alignment
 
@@ -319,4 +364,5 @@ For implementation, resolve common tokens in [kylver-kit](../../../../crates/kyl
 5. **Drive the keyboard.** Enter by shortcut, tab into and out of controls, navigate by arrow, filter, activate, cancel a child, cancel the parent and verify focus return. Check roles, names, pressed/selected values and disabled states in the accessibility tree.
 6. **Exercise interruptions.** Disconnect the selected device, remove the active item, fail a permission, move the output, and disable transparency and animation. Stale selection must never authorize or apply an action to a different object.
 7. **Verify [alignment](#horizontal-and-vertical-alignment).** Overlay column edges, baselines and row centers. Check for drift when content wraps, icons disappear or focus moves. Allow at most one physical pixel of rasterization difference.
-8. **Attach evidence.** Pair screenshots with the same payload. Record the build, expected bounds, observed deltas and unresolved exceptions. Keep the original UI, proposed designs and reference application in separate directories. Use the [capture index](./captures.md) for Strata comparisons and [proposal index](../README.md) for issue-specific checks.
+8. **Measure [information density](#information-density).** Report complete choices and how many show the values needed for comparison. Test long names, a partial final row and larger text.
+9. **Attach evidence.** Pair screenshots with the same payload. Record the build, expected bounds, observed deltas and unresolved exceptions. Keep the original UI, proposed designs and reference application in separate directories. Use the [capture index](./captures.md) for Strata comparisons and [proposal index](../README.md) for issue-specific checks.
