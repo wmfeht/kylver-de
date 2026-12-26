@@ -164,6 +164,30 @@ impl KylverState {
         close_after_thaw
     }
 
+    fn try_promote_stashed_exempt(&mut self, id: WindowId) -> bool {
+        let Some(ctx) = self.build_stash_window_context(id) else {
+            return false;
+        };
+        let Some(decision) = self.stash.promote_if_exempt(&ctx) else {
+            return false;
+        };
+        self.apply_stash_eval_decision(id, decision);
+        true
+    }
+
+    fn finish_stashed_retry(&mut self, id: WindowId, was_thawed: bool, close_after_thaw: bool) {
+        if !close_after_thaw && self.try_promote_stashed_exempt(id) {
+            return;
+        }
+        let was_process_frozen = self
+            .core
+            .window(id)
+            .is_some_and(|w| w.stash_suspend_state == StashSuspendState::ProcessFrozen);
+        if was_thawed || was_process_frozen {
+            self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
+        }
+    }
+
     pub fn retry_stash_resume(&mut self, id: WindowId) -> ThawOutcome {
         if self.core.window(id).is_none() {
             let _ = self.clear_stash_resume_failure(id);
@@ -175,13 +199,7 @@ impl KylverState {
             ThawOutcome::Thawed | ThawOutcome::NotFrozen => {
                 let close_after_thaw = self.clear_stash_resume_failure(id);
                 if is_stashed {
-                    let was_process_frozen = self
-                        .core
-                        .window(id)
-                        .is_some_and(|w| w.stash_suspend_state == StashSuspendState::ProcessFrozen);
-                    if outcome.was_thawed() || was_process_frozen {
-                        self.mirror_window_suspend_state(id, StashSuspendState::WaylandSuspended);
-                    }
+                    self.finish_stashed_retry(id, outcome.was_thawed(), close_after_thaw);
                 } else {
                     unset_wayland_suspended_if_set(self.windows.get(&id));
                     self.mirror_window_suspend_state(id, StashSuspendState::Active);

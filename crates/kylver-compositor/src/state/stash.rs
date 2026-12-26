@@ -327,7 +327,10 @@ impl KylverState {
     }
 
     /// Builds the full safety evaluation context for a managed or core-only stashed window `id`.
-    fn build_stash_window_context(&mut self, id: WindowId) -> Option<StashWindowContext> {
+    pub(super) fn build_stash_window_context(
+        &mut self,
+        id: WindowId,
+    ) -> Option<StashWindowContext> {
         let app_id = self.core.window(id)?.app_id.clone();
         match self.windows.get(&id) {
             Some(ManagedWindow::Wayland(tl)) => {
@@ -341,7 +344,7 @@ impl KylverState {
         }
     }
 
-    fn apply_stash_eval_decision(&mut self, id: WindowId, decision: StashEvalDecision) {
+    pub(super) fn apply_stash_eval_decision(&mut self, id: WindowId, decision: StashEvalDecision) {
         match self.windows.get(&id) {
             Some(ManagedWindow::Wayland(toplevel)) => {
                 let needs_configure = toplevel.with_pending_state(|pending| {

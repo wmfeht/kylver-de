@@ -222,6 +222,48 @@ fn handle_command(
         | CycleLayoutOnOutput { .. }
         | SetLayout { .. }
         | SetLayoutOnOutput { .. } => handle_workspace_layout_command(state, request),
+        FocusWindow { .. } | RetryResumeWindow { .. } | CloseWindow { .. } | ToggleFloat { .. } => {
+            handle_window_command(state, request)
+        }
+        ReloadTheme => {
+            let _ = state.reload_theme();
+        }
+        ShellReply {
+            seq,
+            ok,
+            json_payload,
+        } => state.shell.record_shell_reply(seq, ok != 0, json_payload),
+        ShellReplyFd {
+            seq,
+            ok,
+            memfd,
+            byte_size,
+        } => {
+            let payload = payloads::read_reply(seq, memfd, byte_size);
+            payloads::shell_reply(&mut state.shell, seq, ok, payload);
+        }
+        CaptureRequest { action, args_json } => {
+            state.execute_capture_wire_request(&action, &args_json);
+        }
+        QuitSession
+        | SetNightLight { .. }
+        | SetDpms { .. }
+        | RequestLock
+        | SwitchKeyboardLayout { .. }
+        | SetKeyboardLayoutIndex { .. } => handle_session_command(state, client, request),
+        SyncAppCatalogFd { memfd, byte_size } => {
+            payloads::sync_catalog(state, client, memfd, byte_size)
+        }
+        SyncActivitySnapshot { json_payload } => {
+            payloads::sync_activity(state, client, &json_payload)
+        }
+        other => handle_hdr_or_launch_command(state, client, other),
+    }
+}
+
+fn handle_window_command(state: &mut KylverState, request: kylver_shell_manager_v1::Request) {
+    use kylver_shell_manager_v1::Request::*;
+    match request {
         FocusWindow {
             window_id_lo,
             window_id_hi,
@@ -244,26 +286,17 @@ fn handle_command(
             window_id_lo,
             window_id_hi,
         } => toggle_float(state, WindowId(unpack_u64(window_id_lo, window_id_hi))),
-        ReloadTheme => {
-            let _ = state.reload_theme();
-        }
-        ShellReply {
-            seq,
-            ok,
-            json_payload,
-        } => state.shell.record_shell_reply(seq, ok != 0, json_payload),
-        ShellReplyFd {
-            seq,
-            ok,
-            memfd,
-            byte_size,
-        } => {
-            let payload = payloads::read_reply(seq, memfd, byte_size);
-            payloads::shell_reply(&mut state.shell, seq, ok, payload);
-        }
-        CaptureRequest { action, args_json } => {
-            state.execute_capture_wire_request(&action, &args_json);
-        }
+        _ => {}
+    }
+}
+
+fn handle_session_command(
+    state: &mut KylverState,
+    client: &Client,
+    request: kylver_shell_manager_v1::Request,
+) {
+    use kylver_shell_manager_v1::Request::*;
+    match request {
         QuitSession => session::quit(state, client),
         SetNightLight {
             enabled,
@@ -274,13 +307,7 @@ fn handle_command(
         RequestLock => session::lock(state, client),
         SwitchKeyboardLayout { delta } => session::cycle_layout(state, client, delta),
         SetKeyboardLayoutIndex { index } => session::set_layout_index(state, client, index),
-        SyncAppCatalogFd { memfd, byte_size } => {
-            payloads::sync_catalog(state, client, memfd, byte_size)
-        }
-        SyncActivitySnapshot { json_payload } => {
-            payloads::sync_activity(state, client, &json_payload)
-        }
-        other => handle_hdr_or_launch_command(state, client, other),
+        _ => {}
     }
 }
 

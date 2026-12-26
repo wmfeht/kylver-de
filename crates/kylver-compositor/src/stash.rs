@@ -450,6 +450,21 @@ impl StashSuspendManager {
         }
     }
 
+    pub(crate) fn promote_if_exempt(
+        &mut self,
+        ctx: &StashWindowContext,
+    ) -> Option<StashEvalDecision> {
+        if ctx.is_wayland && !self.is_keep_active_exempt(ctx) {
+            return None;
+        }
+        let previous = self.tracked.get(&ctx.id).cloned();
+        let prev_state = previous.as_ref().map(|entry| entry.state);
+        let prev_unit = previous
+            .as_ref()
+            .and_then(|entry| entry.unit_name.as_deref());
+        Some(self.track_exempt(ctx, prev_state, prev_unit))
+    }
+
     fn track_exempt(
         &mut self,
         ctx: &StashWindowContext,

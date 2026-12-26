@@ -460,10 +460,58 @@ fn backpressure_and_exempt_eval_failures_notify_retry_and_recover() {
     );
 
     fx.shell.client.events.shell_commands.clear();
-    fx.state
-        .evaluate_stash_suspend_for_window(fx.w1, after_grace());
-    fx.pump();
+    let (lo, hi) = kylver_protocol::wayland::pack_u64(fx.w1.0);
+    fx.shell.manager.retry_resume_window(lo, hi);
+    fx.shell.client.pump(&mut fx.display, &mut fx.state);
+    fx.app.pump(&mut fx.display, &mut fx.state);
     assert_suspend(&fx.state, fx.w1, StashSuspendState::StashedExempt);
     assert!(!fx.state.pending_stash_resumes.contains_key(&fx.w1));
     assert_retry_cleared(&fx.shell, fx.w1, &fx.state, &fx.app);
+}
+
+#[test]
+fn retry_stashed_exempt_not_frozen_and_non_exempt_does_not_rearm_timer() {
+    let mut fx = FrozenResumeFixture::new("kylver-retry-exempt-nf", "app-enf.scope", "notes");
+    fx.freezer.log.lock().expect("log").fail_next_thaws = 1;
+    fx.shell.sync(
+        &mut fx.display,
+        &mut fx.state,
+        ActivitySnapshot {
+            active_media_pids: vec![std::process::id()],
+            ..ActivitySnapshot::default()
+        },
+    );
+    fx.pump();
+    let suspended_code = u32::from(xdg_toplevel::State::Suspended);
+    assert!(fx.app.events.last_states.contains(&suspended_code));
+    assert!(
+        fx.state
+            .stash
+            .thaw_unit_if_frozen("app-enf.scope")
+            .outcome
+            .was_thawed()
+    );
+    fx.shell.client.events.shell_commands.clear();
+
+    let outcome = fx.state.retry_stash_resume(fx.w1);
+    fx.pump();
+    assert_eq!(outcome, crate::stash::ThawOutcome::NotFrozen);
+    assert_suspend(&fx.state, fx.w1, StashSuspendState::StashedExempt);
+    assert!(!fx.state.pending_stash_resumes.contains_key(&fx.w1));
+    assert_retry_cleared(&fx.shell, fx.w1, &fx.state, &fx.app);
+
+    let mut fx = FrozenResumeFixture::new("kylver-retry-no-rearm", "app-nr.scope", "notes");
+    fx.state
+        .stash
+        .on_activity_snapshot(ActivitySnapshot::default());
+    fx.state
+        .record_stash_resume_failure(fx.w1, "D-Bus ThawUnit failed", None);
+    fx.pump();
+    fx.shell.client.events.shell_commands.clear();
+
+    let outcome = fx.state.retry_stash_resume(fx.w1);
+    fx.pump();
+    assert_eq!(outcome, crate::stash::ThawOutcome::Thawed);
+    assert_suspend(&fx.state, fx.w1, StashSuspendState::WaylandSuspended);
+    assert_eq!(fx.state.next_stash_freeze_deadline(Instant::now()), None);
 }
