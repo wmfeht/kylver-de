@@ -34,6 +34,7 @@ mod home;
 mod key_nav;
 mod launch_recovery;
 mod paging;
+mod pointer;
 mod routes;
 mod selection;
 mod shortcuts;
