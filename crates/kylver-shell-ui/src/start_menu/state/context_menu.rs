@@ -239,6 +239,7 @@ impl StartMenuState {
             return;
         }
         self.launcher.pins = pins;
+        self.launcher.apply_app_overrides();
         let saved = self.capture_selections();
         self.rebuild_and_restore(saved);
     }
@@ -259,6 +260,7 @@ impl StartMenuState {
             && self.launcher.pins.entries() != prev.entries()
         {
             self.launcher.pins = prev;
+            self.launcher.apply_app_overrides();
             let saved = self.capture_selections();
             self.rebuild_and_restore(saved);
         }
@@ -292,6 +294,7 @@ impl StartMenuState {
         let Some(removed) = self.launcher.pins.take_item(item_id) else {
             return false;
         };
+        self.launcher.apply_app_overrides();
         self.record_pending_pin_mutation(prev);
         if self.pending_reveal_pin.as_deref() == Some(item_id) {
             self.pending_reveal_pin = None;
@@ -367,6 +370,7 @@ impl StartMenuState {
             self.clear_status_hint();
             return false;
         }
+        self.launcher.apply_app_overrides();
         self.record_pending_pin_mutation(prev);
         let from_pinned = self.active_pane() == Pane::Pinned;
         let saved = self.capture_selections();

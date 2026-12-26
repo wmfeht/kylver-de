@@ -14,6 +14,7 @@ mod launch_recovery;
 mod navigation;
 mod panel;
 mod pin_discoverability;
+mod pin_label_sync;
 mod pointer_guard;
 mod power;
 mod ranking;

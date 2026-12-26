@@ -305,3 +305,26 @@ fn customize_reset_color_and_icon_restore_focus_to_surviving_controls() {
         Some(CUSTOMIZE_EMOJI_BUTTON_KEY)
     );
 }
+
+#[test]
+fn customize_clear_restores_focus_to_enabled_name_field() {
+    let mut menu = new_menu();
+    menu.frame(0.0);
+    assert_eq!(menu.command("customize", "apps.strata")["opened"], true);
+    menu.update(|s| {
+        let d = s.customize.as_mut().expect("dialog open");
+        d.display_name = rune::TextEdit::new("Projects");
+        d.select_preset_color(Some(AppColorPreset::Blue));
+        d.select_glyph(CUSTOMIZE_ICON_CHOICES[2].0);
+    });
+    menu.frame(FRAME);
+
+    menu.click(CUSTOMIZE_CLEAR_BUTTON_KEY, FRAME);
+    menu.frame(FRAME);
+    let d = menu.state().customize.as_ref().expect("dialog open");
+    assert!(!d.has_any_override());
+    assert_eq!(
+        menu.panel.cpu_runtime().runtime().presented_focus_key(),
+        Some(CUSTOMIZE_NAME_FIELD_KEY)
+    );
+}

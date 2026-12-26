@@ -926,10 +926,11 @@ fn dialog_footer(dialog: &CustomizeDialogState, look: &KylverLook) -> El {
     let clear_btn = small_btn(
         look,
         BtnSpec::secondary(CUSTOMIZE_CLEAR_BUTTON_KEY, "Clear"),
-        |s, _tx| {
+        |s, tx| {
             if let Some(d) = s.customize.as_mut() {
                 d.clear_draft();
             }
+            tx.focus(CUSTOMIZE_NAME_FIELD_KEY, true);
         },
     )
     .disabled(!dialog.has_any_override());
