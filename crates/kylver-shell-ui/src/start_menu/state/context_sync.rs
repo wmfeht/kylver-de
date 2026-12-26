@@ -168,7 +168,9 @@ impl StartMenuState {
             changes.redraw = true;
         }
         let next = launcher_from_snapshot(snap);
-        if self.launcher != next {
+        let next_history_rev = next.launcher_history.revision();
+        let history_changed = self.last_history_rev != next_history_rev;
+        if self.launcher != next || history_changed {
             if self.launcher.pins.entries() != next.pins.entries() {
                 self.clear_pending_pin_mutations();
             }
@@ -181,6 +183,7 @@ impl StartMenuState {
                 self.clear_status_hint();
             }
             self.launcher = next;
+            self.last_history_rev = next_history_rev;
             changes.redraw = true;
         }
     }

@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -79,13 +80,27 @@ fn unix_now() -> u64 {
 }
 
 fn age_entries(entries: &mut Vec<LauncherHistoryEntry>) {
+    entries.retain(|entry| entry.rank.is_finite() && entry.rank > 0.0);
     let total_rank: f64 = entries.iter().map(|entry| entry.rank).sum();
-    if !total_rank.is_finite() || total_rank <= LAUNCHER_HISTORY_MAX_TOTAL_RANK {
+    if total_rank <= LAUNCHER_HISTORY_MAX_TOTAL_RANK {
         return;
     }
-    let factor = AGING_TARGET_RATIO * LAUNCHER_HISTORY_MAX_TOTAL_RANK / total_rank;
-    for entry in entries.iter_mut() {
-        entry.rank *= factor;
+    let target = AGING_TARGET_RATIO * LAUNCHER_HISTORY_MAX_TOTAL_RANK;
+    if total_rank.is_finite() {
+        let factor = target / total_rank;
+        for entry in entries.iter_mut() {
+            entry.rank *= factor;
+        }
+    } else {
+        let max_rank = entries
+            .iter()
+            .map(|entry| entry.rank)
+            .fold(0.0_f64, f64::max);
+        let scaled_total: f64 = entries.iter().map(|entry| entry.rank / max_rank).sum();
+        let scale = target / scaled_total;
+        for entry in entries.iter_mut() {
+            entry.rank = (entry.rank / max_rank) * scale;
+        }
     }
     entries.retain(|entry| entry.rank >= 1.0 && entry.rank.is_finite());
 }
@@ -105,6 +120,36 @@ fn prune_entries(entries: &mut Vec<LauncherHistoryEntry>, now: u64) {
     entries.truncate(LAUNCHER_HISTORY_MAX_ENTRIES);
 }
 
+fn saturating_rank_add(left: f64, right: f64) -> f64 {
+    let merged = left + right;
+    if merged.is_finite() { merged } else { f64::MAX }
+}
+
+fn merge_history_entry(
+    entries: &mut Vec<LauncherHistoryEntry>,
+    by_id: &mut HashMap<String, usize>,
+    raw: LauncherHistoryEntry,
+) {
+    if !raw.rank.is_finite() || raw.rank <= 0.0 {
+        return;
+    }
+    let Some(id) = normalize_desktop_id(&raw.desktop_id) else {
+        return;
+    };
+    if let Some(&idx) = by_id.get(&id) {
+        let existing = &mut entries[idx];
+        existing.rank = saturating_rank_add(existing.rank, raw.rank);
+        existing.last_accessed = existing.last_accessed.max(raw.last_accessed);
+    } else {
+        by_id.insert(id.clone(), entries.len());
+        entries.push(LauncherHistoryEntry {
+            desktop_id: id,
+            rank: raw.rank,
+            last_accessed: raw.last_accessed,
+        });
+    }
+}
+
 impl LauncherHistoryData {
     #[must_use]
     pub fn from_json_bytes(contents: &[u8], now: u64) -> Self {
@@ -117,24 +162,7 @@ impl LauncherHistoryData {
         let mut by_id: HashMap<String, usize> = HashMap::new();
         let mut entries: Vec<LauncherHistoryEntry> = Vec::new();
         for raw in stored.entries {
-            if !raw.rank.is_finite() || raw.rank <= 0.0 {
-                continue;
-            }
-            let Some(id) = normalize_desktop_id(&raw.desktop_id) else {
-                continue;
-            };
-            if let Some(&idx) = by_id.get(&id) {
-                let existing = &mut entries[idx];
-                existing.rank += raw.rank;
-                existing.last_accessed = existing.last_accessed.max(raw.last_accessed);
-            } else {
-                by_id.insert(id.clone(), entries.len());
-                entries.push(LauncherHistoryEntry {
-                    desktop_id: id,
-                    rank: raw.rank,
-                    last_accessed: raw.last_accessed,
-                });
-            }
+            merge_history_entry(&mut entries, &mut by_id, raw);
         }
         age_entries(&mut entries);
         prune_entries(&mut entries, now);
@@ -431,6 +459,7 @@ fn shared_writer() -> &'static HistoryWriter {
 pub struct LauncherHistoryStore {
     path: Option<PathBuf>,
     data: Arc<RwLock<LauncherHistoryData>>,
+    revision: Arc<AtomicU64>,
 }
 
 impl Default for LauncherHistoryStore {
@@ -441,7 +470,8 @@ impl Default for LauncherHistoryStore {
 
 impl PartialEq for LauncherHistoryStore {
     fn eq(&self, other: &Self) -> bool {
-        self.path == other.path && self.snapshot() == other.snapshot()
+        self.path == other.path
+            && (Arc::ptr_eq(&self.data, &other.data) || self.snapshot() == other.snapshot())
     }
 }
 
@@ -453,6 +483,7 @@ impl LauncherHistoryStore {
         Self {
             path: None,
             data: Arc::new(RwLock::new(LauncherHistoryData::default())),
+            revision: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -478,12 +509,18 @@ impl LauncherHistoryStore {
         Self {
             path: Some(path),
             data: Arc::new(RwLock::new(data)),
+            revision: Arc::new(AtomicU64::new(0)),
         }
     }
 
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -521,6 +558,7 @@ impl LauncherHistoryStore {
         if !guard.record_at(desktop_id, now) {
             return false;
         }
+        self.revision.fetch_add(1, Ordering::Release);
         if let Some(path) = self.path.clone() {
             let snapshot = guard.clone();
             shared_writer().enqueue(path, Box::new(move || snapshot.to_json_bytes()));
@@ -530,7 +568,11 @@ impl LauncherHistoryStore {
 
     pub fn clear(&self) {
         let mut guard = self.data.write().unwrap_or_else(PoisonError::into_inner);
+        let had_entries = !guard.is_empty();
         guard.clear();
+        if had_entries {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
         if let Some(path) = self.path.clone() {
             let empty_bytes = LauncherHistoryData::default()
                 .to_json_bytes()

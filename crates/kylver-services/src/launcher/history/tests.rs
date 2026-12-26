@@ -200,3 +200,54 @@ fn record_at_and_clear_linearize_under_data_lock() {
     assert!(reloaded.entry("old-app").is_none());
     assert!(reloaded.entry("fresh-app").is_some());
 }
+
+#[test]
+fn overflowing_duplicate_and_distinct_ranks_age_to_finite_values() {
+    let now = 2_000_000;
+    let payload = br#"{
+        "version": 1,
+        "entries": [
+            {"desktop_id": "dup", "rank": 1e308, "last_accessed": 1999000},
+            {"desktop_id": "dup", "rank": 1e308, "last_accessed": 2000000},
+            {"desktop_id": "other", "rank": 1e308, "last_accessed": 2000000},
+            {"desktop_id": "tiny", "rank": 1.0, "last_accessed": 2000000}
+        ]
+    }"#;
+    let parsed = LauncherHistoryData::from_json_bytes(payload, now);
+    assert!(!parsed.is_empty());
+    let total: f64 = parsed.entries().iter().map(|entry| entry.rank).sum();
+    assert!(total.is_finite());
+    assert!(total <= LAUNCHER_HISTORY_MAX_TOTAL_RANK);
+    assert!(parsed.entry("tiny").is_none());
+    for entry in parsed.entries() {
+        assert!(entry.rank.is_finite() && entry.rank >= 1.0);
+        assert!(frecency_boost(entry.rank, entry.last_accessed, now).is_finite());
+    }
+    let dup = parsed.entry("dup").expect("dup retained");
+    let other = parsed.entry("other").expect("other retained");
+    assert!(dup.rank > other.rank);
+    assert_eq!(dup.last_accessed, 2_000_000);
+}
+
+#[test]
+fn revision_increments_on_record_and_non_empty_clear() {
+    let store = LauncherHistoryStore::in_memory();
+    let rev0 = store.revision();
+    store.clear();
+    assert_eq!(store.revision(), rev0);
+
+    assert!(store.record_at("foot", 1_000));
+    let rev1 = store.revision();
+    assert!(rev1 > rev0);
+
+    assert!(!store.record_at("", 1_001));
+    assert_eq!(store.revision(), rev1);
+
+    let clone = store.clone();
+    assert_eq!(clone, store);
+
+    store.clear();
+    let rev2 = store.revision();
+    assert!(rev2 > rev1);
+    assert_eq!(clone.revision(), rev2);
+}

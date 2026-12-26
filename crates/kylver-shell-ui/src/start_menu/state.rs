@@ -210,8 +210,7 @@ pub fn is_compact_width(viewport_w: f32) -> bool {
 /// Active Start Menu body mode when the search query is empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewMode {
-    /// Two-column Start Menu: left Menu/Apps tree (with collapsible Recent folder) + right
-    /// 3×3 or 4×4 Pinned quick-launch tile grid with `Ctrl+1..9` shortcuts.
+    /// Five-column pin shelf with up to ten `Ctrl+1..0` quick-launch slots.
     Home,
     /// Full-width submenu / category browser with clickable breadcrumb navigation.
     Browse {
@@ -304,7 +303,7 @@ pub struct PinnedTile {
     pub detail: String,
     /// Typed action triggered on activation.
     pub action_kind: LauncherActionKind,
-    /// Single-digit `Ctrl+1..9` shortcut badge for the first 9 pinned tiles.
+    /// Single-digit `Ctrl+1..0` shortcut badge for the ten active shelf slots.
     pub shortcut: Option<&'static str>,
 }
 
@@ -522,6 +521,7 @@ pub struct StartMenuState {
     last_pointer_pos: Option<(f32, f32)>,
     keyboard_selection: bool,
     last_slices: Option<SliceRevisions>,
+    last_history_rev: u64,
     shell_fonts: Option<ShellFonts>,
     has_rendered_since_show: AtomicBool,
 }
@@ -543,6 +543,7 @@ impl StartMenuState {
     pub fn new(look: KylverLook, mut launcher: LauncherSnapshot, config: LauncherConfig) -> Self {
         let active_theme_name = look.name.clone();
         augment_menu_tree(&mut launcher.menu_tree);
+        let last_history_rev = launcher.launcher_history.revision();
         let mut state = Self {
             look,
             active_theme_name,
@@ -599,6 +600,7 @@ impl StartMenuState {
             last_pointer_pos: None,
             keyboard_selection: false,
             last_slices: None,
+            last_history_rev,
             shell_fonts: None,
             has_rendered_since_show: AtomicBool::new(false),
         };

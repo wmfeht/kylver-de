@@ -463,3 +463,57 @@ fn start_menu_blur_rect_tracks_launcher_card_when_visible_and_clears_when_hidden
     assert!(reshown.width > 0 && reshown.width < 1920);
     assert!(reshown.height > 0 && reshown.height < 1080);
 }
+
+#[test]
+fn sync_launcher_redraws_and_updates_last_launched_on_history_record_and_clear() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let paths = kylver_services::ServicePaths::in_dir(tmp.path());
+    let app_dir = paths.app_dirs[0].clone();
+    std::fs::create_dir_all(&app_dir).expect("mkdir apps");
+    std::fs::write(
+        app_dir.join("foot.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Foot\nExec=foot\n",
+    )
+    .expect("write foot desktop");
+
+    let hub = ServiceHub::with_paths(paths);
+    let _ = hub.refresh_launcher_with_report();
+    assert!(hub.record_launcher_activation("foot"));
+
+    let mut state = StartMenuState::from_snapshot(&hub.snapshot());
+    state.visible = true;
+    state.set_query("foot");
+    let initial_ts = state
+        .search_rows
+        .iter()
+        .find(|row| row.row.app_id == "foot")
+        .and_then(|row| row.row.last_launched);
+    assert!(initial_ts.is_some());
+
+    hub.clear_launcher_history();
+    assert!(
+        state.apply_context(&context(hub.snapshot(), true)),
+        "clearing history must trigger redraw while launcher is open"
+    );
+    let cleared_ts = state
+        .search_rows
+        .iter()
+        .find(|row| row.row.app_id == "foot")
+        .and_then(|row| row.row.last_launched);
+    assert_eq!(cleared_ts, None);
+
+    assert!(hub.record_launcher_activation("foot"));
+    assert!(
+        state.apply_context(&context(hub.snapshot(), true)),
+        "recording activation must trigger redraw while launcher is open"
+    );
+    let recorded_ts = state
+        .search_rows
+        .iter()
+        .find(|row| row.row.app_id == "foot")
+        .and_then(|row| row.row.last_launched);
+    assert!(recorded_ts.is_some());
+
+    assert!(!state.apply_context(&context(hub.snapshot(), true)));
+    let _ = hub.launcher_history().flush_default();
+}

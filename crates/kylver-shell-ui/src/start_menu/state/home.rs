@@ -40,7 +40,7 @@ impl StartMenuState {
         preset == self.active_theme_name || preset == self.look.name
     }
 
-    /// Returns the number of columns in the right-column pinned list (`1`).
+    /// Returns the number of columns in the pinned shelf (`5`).
     #[must_use]
     pub const fn pinned_cols(&self) -> usize {
         SHELF_COLUMNS
