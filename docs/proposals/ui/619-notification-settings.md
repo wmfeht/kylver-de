@@ -1,0 +1,38 @@
+# Notifications settings: clarify test delivery, history limits and muted apps
+
+[Issue #619 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/619) · [All UI proposals](./README.md)
+
+The fixture distinguishes a queued test from one suppressed by Do Not Disturb. Preserve this feedback as the page is simplified. This covers the settings UI; upgrade persistence is tracked in [#611](https://github.com/wmfeht/kylver-de/issues/611).
+
+## Design comparison
+
+### Test notification suppressed by Do Not Disturb, with a separate preview
+
+| Rounded corners · Inter | Square corners · FiraCode Nerd Font |
+| :---: | :---: |
+| [![Test notification suppressed by Do Not Disturb, with a separate preview — rounded corners, Inter](./images/619-notification-settings-rounded.webp)](./images/619-notification-settings-rounded.webp) | [![Test notification suppressed by Do Not Disturb, with a separate preview — square corners, FiraCode Nerd Font](./images/619-notification-settings-square.webp)](./images/619-notification-settings-square.webp) |
+
+## Walkthrough and verification
+
+Start with Send Test Notification and DND on, then repeat with it off. Keep the preview independent of delivery. Compare the history limit while persistence is off and on; try navigating to muted-app controls from an empty list. The last review capture shows the corresponding shell panel ([#635](./635-notification-panel.md)).
+
+Settings walkthrough with disposable data. Verify at 1440×900 and below the 880 px compact breakpoint.
+
+<details>
+<summary>Review captures (3)</summary>
+
+**Timeouts, persistence and muted apps**
+
+![Timeouts, persistence and muted apps](./images/review/619-notification-settings.webp)
+
+**DND suppression feedback**
+
+![DND suppression feedback](./images/review/619-notification-settings-dnd.webp)
+
+**Compact notification header, filter and grouped cards**
+
+![Compact notification header, filter and grouped cards](./images/review/635-notification-panel.webp)
+
+</details>
+
+[Source at review time](https://github.com/wmfeht/kylver-de/blob/fa68d5b9678caffd6a813f913c136cb96f9593c2/crates/kylver-settings/src/pages/notifications.rs) · [Kylver verification guide](../../architecture/computer-use.md)
