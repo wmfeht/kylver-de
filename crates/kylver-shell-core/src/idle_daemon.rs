@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Live idle automation pipeline (`ext-idle-notify-v1` timer coordination, non-blocking backlight
-//! dimming/restore, DPMS/lock orchestration, and `org.freedesktop.login1` suspend) for
-//! `kylver-shell`.
-//!
-//! [`IdleDaemon`] bridges:
-//! - [`IdleStateMachine`] (4-stage `Dim -> Dpms -> Lock -> Suspend` transitions),
-//! - `ext-idle-notify-v1` timer registration and config hot-reload re-arming ([`IdleTimerSink`]),
-//! - non-blocking sysfs backlight dimming and safe pre-dim restoration ([`BacklightDimmer`]),
-//! - `kylver_shell_manager_v1` v4 `set_dpms` / `request_lock` commands ([`IdleCommandSink`]), and
-//! - asynchronous `org.freedesktop.login1.Manager.Suspend(true)` calls over system D-Bus.
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,20 +15,13 @@ use kylver_services::{
 
 use crate::surface::DpmsMode;
 
-/// System D-Bus well-known name for `systemd-logind`.
 pub const LOGIND_BUS_NAME: &str = "org.freedesktop.login1";
-/// System D-Bus object path for `systemd-logind`'s manager interface.
 pub const LOGIND_OBJECT_PATH: &str = "/org/freedesktop/login1";
-/// System D-Bus interface name for `systemd-logind`'s manager interface.
 pub const LOGIND_MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
-/// Bounded timeout for connecting to system D-Bus and invoking `login1.Manager.Suspend(true)`.
 pub const LOGIND_SUSPEND_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Tolerance (in percentage points) when comparing current sysfs brightness against our written
-/// dimmed percentage to absorb integer rounding on coarse backlight controllers.
 const BRIGHTNESS_ROUNDING_TOLERANCE: u32 = 1;
 
-/// Returns `true` when `power` indicates the machine is currently running on battery power.
 #[must_use]
 pub fn is_power_on_battery(power: &PowerSnapshot) -> bool {
     power.on_battery
@@ -50,15 +32,6 @@ pub fn is_power_on_battery(power: &PowerSnapshot) -> bool {
             ))
 }
 
-/// Requests system suspend via `org.freedesktop.login1.Manager.Suspend(true)` on system D-Bus
-/// within a bounded [`LOGIND_SUSPEND_TIMEOUT`].
-///
-/// The compositor's `PrepareForSleep` handler locks the session before suspend completes when
-/// `lock.lock_on_sleep` is enabled.
-///
-/// # Errors
-/// Returns a human-readable error if connecting to system D-Bus, creating the proxy, or calling
-/// `Suspend(true)` fails or times out.
 pub async fn suspend_via_logind() -> Result<(), String> {
     tokio::time::timeout(LOGIND_SUSPEND_TIMEOUT, async {
         let conn = zbus::Connection::system()
@@ -87,20 +60,12 @@ pub async fn suspend_via_logind() -> Result<(), String> {
     })?
 }
 
-/// Abstraction over primary display backlight reads and writes for [`BacklightDimmer`].
 pub trait BacklightController: Send + Sync {
-    /// Reads current display backlight availability and brightness percentage (`1..=100`).
     fn read_status(&self) -> BacklightStatus;
 
-    /// Sets primary display backlight brightness percentage (`1..=100`).
-    ///
-    /// # Errors
-    /// Returns an error string if writing brightness fails or no backlight exists.
     fn set_percent(&self, percent: u32) -> Result<BacklightStatus, String>;
 }
 
-/// Production [`BacklightController`] delegating to Linux `/sys/class/backlight/*` (with
-/// `brightnessctl` fallback via `kylver-services`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SysfsBacklightController;
 
@@ -120,13 +85,6 @@ struct DimRestoreState {
     dimmed_to_percent: Option<u32>,
 }
 
-/// Thread-safe, epoch-serialized backlight dimming helper that saves `pre_dim_percent` before
-/// dimming and restores it on user activity unless the user manually raised brightness higher in
-/// the meantime.
-///
-/// An [`AtomicU64`] epoch plus an internal I/O serialization mutex guarantee that a delayed
-/// background `dim_to` task spawned on the blocking pool can never race ahead of or overwrite a
-/// newer `restore` (or vice versa).
 #[derive(Clone)]
 pub struct BacklightDimmer {
     controller: Arc<dyn BacklightController>,
@@ -150,13 +108,11 @@ impl std::fmt::Debug for BacklightDimmer {
 }
 
 impl BacklightDimmer {
-    /// Creates a [`BacklightDimmer`] backed by Linux sysfs (`/sys/class/backlight/*`).
     #[must_use]
     pub fn sysfs() -> Self {
         Self::new(Arc::new(SysfsBacklightController))
     }
 
-    /// Creates a [`BacklightDimmer`] backed by an explicit [`BacklightController`].
     #[must_use]
     pub fn new(controller: Arc<dyn BacklightController>) -> Self {
         Self {
@@ -167,19 +123,15 @@ impl BacklightDimmer {
         }
     }
 
-    /// Advances the operation epoch synchronously (called on the event-loop thread before
-    /// spawning a blocking backlight task) and returns the new epoch token.
     pub fn advance_epoch(&self) -> u64 {
         self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
     }
 
-    /// Returns the current operation epoch token.
     #[must_use]
     pub fn current_epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// Returns the currently saved `pre_dim_percent`, if dimmed.
     #[must_use]
     pub fn saved_pre_dim_percent(&self) -> Option<u32> {
         self.state
@@ -188,21 +140,11 @@ impl BacklightDimmer {
             .pre_dim_percent
     }
 
-    /// Reads current brightness, saves `pre_dim_percent` (if not already saved), and dims to
-    /// `min(current, target_percent)`.
-    ///
-    /// No-ops cleanly when `!backlight.available`. Returns `Some(written_percent)` if brightness
-    /// was lowered.
     pub fn dim_to(&self, target_percent: u32) -> Option<u32> {
         let expected_epoch = self.advance_epoch();
         self.dim_to_if_epoch(target_percent, expected_epoch)
     }
 
-    /// Epoch-guarded, I/O-serialized dim operation executed on a blocking worker thread.
-    ///
-    /// Returns `None` immediately if a newer dim/restore superseded `expected_epoch`, if no
-    /// backlight is available, if brightness is already at or below `target_percent`, or if
-    /// writing brightness fails (without recording `pre_dim_percent` on failure).
     pub fn dim_to_if_epoch(&self, target_percent: u32, expected_epoch: u64) -> Option<u32> {
         let _io_guard = self
             .io_lock
@@ -244,19 +186,11 @@ impl BacklightDimmer {
         }
     }
 
-    /// Restores the saved `pre_dim_percent` on user activity unless the backlight is unavailable
-    /// or the user manually raised brightness higher in the meantime.
-    ///
-    /// Returns `Some(restored_percent)` when brightness was restored.
     pub fn restore(&self) -> Option<u32> {
         let expected_epoch = self.advance_epoch();
         self.restore_if_epoch(expected_epoch)
     }
 
-    /// Epoch-guarded, I/O-serialized restore operation executed on a blocking worker thread.
-    ///
-    /// Serializes strictly after any in-flight `dim_to_if_epoch` and skips execution if a newer
-    /// dim/restore superseded `expected_epoch`.
     pub fn restore_if_epoch(&self, expected_epoch: u64) -> Option<u32> {
         let _io_guard = self
             .io_lock
@@ -306,31 +240,20 @@ impl BacklightDimmer {
     }
 }
 
-/// Sink for arming or clearing `ext-idle-notify-v1` idle timeout objects on the Wayland client.
 pub trait IdleTimerSink {
-    /// Registers (or re-arms) an idle timeout for `kind` at `timeout_ms`, destroying any prior
-    /// notification object cleanly first.
     fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool;
 
-    /// Destroys and clears any active idle notification object for `kind`.
     fn clear_idle_timeout(&mut self, kind: IdleNotificationKind);
 }
 
-/// Sink executing compositor and OS side-effects emitted by [`IdleDaemon`].
 pub trait IdleCommandSink {
-    /// Requests display output DPMS power change (`DpmsMode::Off` / `DpmsMode::On`).
     fn set_dpms(&mut self, mode: DpmsMode, output_name: Option<&str>);
 
-    /// Requests compositor-supervised session lock.
     fn request_lock(&mut self);
 
-    /// Requests system suspend (`org.freedesktop.login1.Manager.Suspend(true)`).
     fn request_suspend(&mut self);
 }
 
-/// Coordinates 4-stage idle transitions (`Dim -> Dpms -> Lock -> Suspend`), `ext-idle-notify-v1`
-/// timer arming on startup and config hot-reload, non-blocking backlight dim/restore, DPMS/lock
-/// synchronization, and logind suspend.
 #[derive(Debug)]
 pub struct IdleDaemon {
     state_machine: IdleStateMachine,
@@ -342,13 +265,11 @@ pub struct IdleDaemon {
 }
 
 impl IdleDaemon {
-    /// Creates an [`IdleDaemon`] initialized from `config` using Linux sysfs backlight control.
     #[must_use]
     pub fn new(config: &IdleConfig, stay_awake_path: PathBuf) -> Self {
         Self::with_backlight(config, stay_awake_path, Arc::new(SysfsBacklightController))
     }
 
-    /// Creates an [`IdleDaemon`] with an explicit [`BacklightController`] (ideal for unit tests).
     #[must_use]
     pub fn with_backlight(
         config: &IdleConfig,
@@ -366,38 +287,31 @@ impl IdleDaemon {
         }
     }
 
-    /// Returns a reference to the underlying [`IdleStateMachine`].
     #[must_use]
     pub const fn state_machine(&self) -> &IdleStateMachine {
         &self.state_machine
     }
 
-    /// Returns the shared [`BacklightDimmer`].
     #[must_use]
     pub const fn dimmer(&self) -> &BacklightDimmer {
         &self.dimmer
     }
 
-    /// Returns the live [`IdleMonitorStatus`] snapshot.
     #[must_use]
     pub fn status(&self) -> IdleMonitorStatus {
         self.state_machine.status()
     }
 
-    /// Returns the live compositor [`LockStatusSnapshot`].
     #[must_use]
     pub const fn lock_status(&self) -> LockStatusSnapshot {
         self.lock_status
     }
 
-    /// Returns the currently armed `ext-idle-notify-v1` timeout (in ms) for `kind`, if any.
     #[must_use]
     pub const fn armed_timeout_ms(&self, kind: IdleNotificationKind) -> Option<u32> {
         self.armed_timeouts[stage_index(kind)]
     }
 
-    /// Arms or clears all 4 `ext-idle-notify-v1` stages according to the active
-    /// [`IdleMonitorConfig`].
     pub fn arm_timers(&mut self, sink: &mut impl IdleTimerSink) {
         let cfg = self.state_machine.config();
         for kind in IdleNotificationKind::ALL {
@@ -413,9 +327,6 @@ impl IdleDaemon {
         self.timers_armed = true;
     }
 
-    /// Applies an updated [`IdleConfig`] from `shell.toml` hot-reload, re-arming
-    /// `ext-idle-notify-v1` timers whenever any timeout changes and returning any immediate wake
-    /// actions.
     pub fn on_config_changed(
         &mut self,
         next: &IdleConfig,
@@ -430,11 +341,6 @@ impl IdleDaemon {
         actions
     }
 
-    /// Synchronizes `stay_awake`, `active_inhibitors`, and `app_inhibitors` from [`IdleSnapshot`],
-    /// returning `(actions, needs_rearm)`.
-    ///
-    /// `needs_rearm` is `true` whenever idle monitoring transitions from inhibited to uninhibited
-    /// so the caller immediately re-arms all `ext-idle-notify-v1` timers for a fresh idle period.
     pub fn on_idle_snapshot(&mut self, snapshot: &IdleSnapshot) -> (Vec<IdleAction>, bool) {
         let was_inhibited = self.state_machine.is_inhibited();
         let mut actions = Vec::new();
@@ -450,12 +356,6 @@ impl IdleDaemon {
         (actions, needs_rearm)
     }
 
-    /// Synchronizes live AC vs battery status from [`PowerSnapshot`] for
-    /// `suspend_on_battery_only`, returning `(changed, needs_rearm)`.
-    ///
-    /// `needs_rearm` is `true` when unplugging AC (`false -> true`) while the suspend stage was
-    /// already `idled` on AC power so re-arming `ext-idle-notify-v1` timers gives a fresh suspend
-    /// countdown on battery.
     pub fn on_power_snapshot(&mut self, power: &PowerSnapshot) -> (bool, bool) {
         let was_on_battery = self.state_machine.is_on_battery();
         let was_suspend_idle = self.state_machine.is_suspend_idle();
@@ -470,7 +370,6 @@ impl IdleDaemon {
         (changed, needs_rearm)
     }
 
-    /// Handles an `ext-idle-notify-v1` `idled` or `resumed` event for `kind`.
     pub fn on_idle_notification(
         &mut self,
         kind: IdleNotificationKind,
@@ -479,12 +378,10 @@ impl IdleDaemon {
         self.state_machine.handle_notification(kind, idled)
     }
 
-    /// Handles `org.freedesktop.ScreenSaver.SimulateUserActivity()`.
     pub fn on_simulate_user_activity(&mut self) -> Vec<IdleAction> {
         self.state_machine.simulate_user_activity()
     }
 
-    /// Updates tracked DPMS state when `kylver_shell_manager_v1.dpms_changed` arrives.
     pub fn on_dpms_changed(&mut self, output_name: &str, powered: bool) -> LockStatusSnapshot {
         if !output_name.trim().is_empty() {
             self.output_dpms.insert(output_name.to_owned(), powered);
@@ -499,8 +396,6 @@ impl IdleDaemon {
         self.lock_status
     }
 
-    /// Updates tracked lock and security readiness when `kylver_shell_manager_v1.lock_state_changed`
-    /// arrives.
     pub fn on_lock_state_changed(&mut self, locked: bool, secure: bool) -> LockStatusSnapshot {
         self.lock_status.locked = locked;
         self.lock_status.secure = locked && secure;
@@ -508,7 +403,6 @@ impl IdleDaemon {
         self.lock_status
     }
 
-    /// Synchronizes coarse lock/DPMS state from a `kylver_shell_v1.state_snapshot`.
     pub fn sync_from_compositor_snapshot(
         &mut self,
         locked: bool,
@@ -524,9 +418,6 @@ impl IdleDaemon {
         self.lock_status
     }
 
-    /// Executes `actions` without blocking the Wayland loop: backlight dimming/restoration runs on
-    /// `hub`'s blocking thread pool with epoch-ordered serialization while DPMS, lock, and async
-    /// suspend dispatch through `sink`.
     pub fn execute_actions_async(
         &self,
         actions: &[IdleAction],
@@ -557,7 +448,6 @@ impl IdleDaemon {
         }
     }
 
-    /// Executes `actions` synchronously (used in deterministic unit tests).
     pub fn execute_actions_sync(&self, actions: &[IdleAction], sink: &mut impl IdleCommandSink) {
         for &action in actions {
             match action {
@@ -575,9 +465,6 @@ impl IdleDaemon {
         }
     }
 
-    /// Publishes the latest [`IdleMonitorStatus`] and [`LockStatusSnapshot`] to `idle_service` so
-    /// Luau extensions (`ServiceDomain::Idle` and `ServiceDomain::Lock`) and
-    /// `org.freedesktop.ScreenSaver.GetActive()` stay up to date.
     pub fn sync_to_service(&self, idle_service: &IdleService) {
         idle_service.update_monitor_status(self.status());
         idle_service.update_lock_status(self.lock_status);

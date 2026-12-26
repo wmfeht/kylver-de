@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Headless Wayland integration tests for WP-B7:
-//! - Vulkan-driven `zwp_linux_dmabuf_v1` format & `SCANOUT` feedback advertisement
-//! - `wl_buffer` stable `ClientBufferId` assignment & destruction eviction queue
-//! - `wp_linux_drm_syncobj_manager_v1` graceful fallback, live protocol dispatch, and commit
-//!   validation rules
-
 mod common;
 #[path = "syncobj_and_dmabuf/release.rs"]
 mod release;
@@ -69,7 +63,6 @@ use wayland_protocols::{
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 
-/// Single-threaded deterministic Wayland display + client harness (zero sleeps, zero host sockets).
 struct InProcessServer {
     display: Display<KylverState>,
     state: KylverState,

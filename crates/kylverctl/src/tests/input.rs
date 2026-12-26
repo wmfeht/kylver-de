@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Input state, expected IPC requests, and configuration transitions.
-
 use std::path::Path;
 
 use kylver_protocol::ipc::{

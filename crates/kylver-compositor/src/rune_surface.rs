@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Server-side `kylver_rune_surface_v1` Wayland protocol implementation for unprivileged
-//! GPU-free standalone Wayland `xdg_toplevel` applications rendering via double-buffered
-//! `memfd` Rune rings.
-
 mod commits;
 mod registry;
 
@@ -34,29 +30,16 @@ use tracing::{debug, warn};
 
 use crate::state::{KylverState, resolve_committed_surface_size};
 
-/// High-bit tag applied to [`PanelId`]s allocated for `kylver_rune_surface_v1` attachments so
-/// they live in a disjoint namespace from `kylver_shell_panel_v1` [`PanelId`]s inside
-/// `MemfdPanelHost` and `SceneRenderState`.
 pub const RUNE_SURFACE_PANEL_ID_BIT: u64 = 1_u64 << 63;
 
-/// Maximum logical width or height (in pixels) accepted by `kylver_rune_surface_v1.commit_frame`
-/// (within GPU texture limits and `i32::MAX`).
 pub const MAX_RUNE_SURFACE_DIMENSION: u32 = 8192;
 
-/// Maximum Rune instance slots per ring buffer accepted from unprivileged
-/// `kylver_rune_surface_v1` clients.
 pub const MAX_RUNE_RING_INSTANCES: u32 = 65_536;
 
-/// Maximum R8 glyph atlas width (in texels) accepted from unprivileged
-/// `kylver_rune_surface_v1` clients.
 pub const MAX_RUNE_ATLAS_WIDTH: u32 = 4096;
 
-/// Maximum R8 glyph atlas height (in texels) accepted from unprivileged
-/// `kylver_rune_surface_v1` clients.
 pub const MAX_RUNE_ATLAS_HEIGHT: u32 = 4096;
 
-/// Maximum aligned per-slot byte stride for a valid v2 `ShmRing` under the unprivileged
-/// instance, `R8` glyph atlas, and RGBA8 image region caps.
 const MAX_RUNE_SLOT_RAW_BYTES: usize = (MAX_RUNE_RING_INSTANCES as usize) * INSTANCE_BYTE_SIZE
     + (MAX_RUNE_ATLAS_WIDTH as usize) * (MAX_RUNE_ATLAS_HEIGHT as usize)
     + (MAX_IMAGE_REGION_BYTES as usize);
@@ -64,57 +47,30 @@ const MAX_RUNE_SLOT_RAW_BYTES: usize = (MAX_RUNE_RING_INSTANCES as usize) * INST
 const MAX_RUNE_SLOT_STRIDE_BYTES: usize =
     MAX_RUNE_SLOT_RAW_BYTES.div_ceil(SLOT_ALIGNMENT) * SLOT_ALIGNMENT;
 
-/// Maximum `memfd` ring backing store size accepted from unprivileged `kylver_rune_surface_v1`
-/// clients, aligned with `kylver-protocol` v2 `ShmRing` maximums (`RingHeader` + `RING_SLOTS` ×
-/// aligned `(instances + R8 glyph atlas + MAX_IMAGE_REGION_BYTES)`).
 pub const MAX_RUNE_RING_BYTE_SIZE: usize =
     RING_HEADER_SIZE + RING_SLOTS * MAX_RUNE_SLOT_STRIDE_BYTES;
 
-/// Server-side state tracked for a single `kylver_rune_surface_v1` attachment bound to a
-/// `wl_surface`.
 pub struct RuneSurfaceRecord {
-    /// Disjoint compositor-assigned numeric identifier (used as `MemfdPanelHost` key).
     pub id: PanelId,
-    /// Stable unique host key passed to `MemfdPanelHost::register_panel`.
     pub panel_key: String,
-    /// Target Wayland `wl_surface` (typically owned by an `xdg_toplevel` window).
     pub surface: WlSurface,
-    /// Object ID of [`Self::surface`].
     pub surface_id: ObjectId,
-    /// Protocol resource handle for emitting `frame_done`.
     pub resource: KylverRuneSurfaceV1,
-    /// Owning Wayland client ID.
     pub client_id: ClientId,
-    /// Latest logical width in pixels reported via `commit_frame`.
     pub logical_width: u32,
-    /// Latest logical height in pixels reported via `commit_frame`.
     pub logical_height: u32,
-    /// Validated ring layout of the currently attached `memfd` ring, if any.
     pub ring_layout: Option<RingLayout>,
-    /// Duplicated `memfd` handle + byte length retained so `MemfdPanelHost` can cleanly fall back
-    /// from DMA-BUF to `Offscreen` pixel rendering and re-attach rings at runtime.
     pub ring_fd: Option<(OwnedFd, usize)>,
-    /// Newly attached `ShmRingReader` awaiting handoff to `MemfdPanelHost`.
     pub pending_ring: Option<ShmRingReader>,
-    /// Latest `commit_frame` awaiting consumption by `MemfdPanelHost` in GPU-backed backends.
     pub pending_commit: Option<FrameCommitMeta>,
-    /// Superseded unconsumed commits whose incremental dirty `R8` glyph atlas rows still reside in
-    /// untouched ring slots and must be synced into `MemfdPanelHost`'s `MirrorAtlas` ahead of
-    /// [`Self::pending_commit`].
     pub superseded_atlas_commits: Vec<FrameCommitMeta>,
-    /// Frosted-glass backdrop blur and opacity metadata from the latest commit.
     pub last_glass: PanelGlassSpec,
-    /// Whether the surface requested another animation frame on its latest commit.
     pub wants_next_frame: bool,
-    /// Sequence number of the last acknowledged frame.
     pub last_frame_seq: Option<u32>,
-    /// Render scale (1/120ths) declared by `set_render_scale`, if the client sent one.
     pub render_scale_120: Option<u32>,
 }
 
 impl RuneSurfaceRecord {
-    /// Returns the logical surface size reported by the latest valid `commit_frame`, if both
-    /// dimensions are positive and fit within `i32`.
     #[must_use]
     pub fn logical_size(&self) -> Option<Size> {
         if self.logical_width == 0 || self.logical_height == 0 {
@@ -125,9 +81,6 @@ impl RuneSurfaceRecord {
         Some(Size::new(width, height))
     }
 
-    /// The scale (in 1/120ths) the client renders its Rune instances at: the one it declared
-    /// with `set_render_scale`, else the `wp_fractional_scale_v1` preferred scale last sent for
-    /// the surface, else `120`.
     #[must_use]
     pub fn render_scale_120(&self) -> u32 {
         if let Some(scale) = self.render_scale_120 {
@@ -146,9 +99,6 @@ impl RuneSurfaceRecord {
             .map_or(120, |s| (s * 120.0).round().clamp(60.0, 1200.0) as u32)
     }
 
-    /// Re-opens a fresh [`ShmRingReader`] from the retained `memfd` descriptor (used when
-    /// `MemfdPanelHost` switches to `Offscreen` RGBA8 fallback after a runtime DMA-BUF import
-    /// failure).
     #[must_use]
     pub fn reopen_ring_reader(&self) -> Option<ShmRingReader> {
         let (fd, byte_size) = self.ring_fd.as_ref()?;
@@ -157,7 +107,6 @@ impl RuneSurfaceRecord {
     }
 }
 
-/// Compositor-side state for the unprivileged `kylver_rune_surface_v1` protocol.
 pub struct RuneSurfaceState {
     next_seq: u64,
     managers: Vec<(ClientId, KylverRuneSurfaceManagerV1)>,
@@ -168,7 +117,6 @@ pub struct RuneSurfaceState {
     atlas_resync_needed: bool,
 }
 
-/// Per-resource user data attached to each `kylver_rune_surface_v1` protocol object.
 #[derive(Debug, Clone)]
 pub struct RuneSurfaceResourceData {
     surface_id: ObjectId,

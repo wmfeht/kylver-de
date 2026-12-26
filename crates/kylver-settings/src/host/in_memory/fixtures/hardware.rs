@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Input, monitors, power and autostart fixtures.
-
 use kylver_protocol::ipc::{InputDeviceSummary, OutputModeSummary, OutputSummary, VrrMode};
 use kylver_services::{
     AppInhibitor, AutostartEntry, AutostartSource, BacklightStatus, BatterySnapshot, BatteryState,

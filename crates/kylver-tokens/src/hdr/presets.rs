@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Built-in HDR preset definitions shared by compositor, popover, settings, and CLI.
-
 use serde::{Deserialize, Serialize};
 
 use super::patches::{HdrContentPatch, SdrToHdrPatch};
@@ -10,24 +8,17 @@ use super::types::{
     DEFAULT_SDR_WHITE_NITS, InverseToneMapMode, SdrEotfMode, SdrGamutMapping, ToneMapOperator,
 };
 
-/// Named HDR preset bundle combining sparse SDR -> HDR and native HDR overrides.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HdrPreset {
-    /// Stable lowercase slug (e.g. `"default"`, `"reference"`, `"vivid"`, `"cinema"`, `"night"`).
     pub slug: String,
-    /// Short display title shown on preset pills.
     pub label: String,
-    /// Concise description of the preset's intent.
     pub description: String,
-    /// Sparse SDR -> HDR mapping patch applied by this preset.
     #[serde(default)]
     pub sdr: SdrToHdrPatch,
-    /// Sparse native HDR content patch applied by this preset.
     #[serde(default)]
     pub hdr: HdrContentPatch,
 }
 
-/// Returns all five built-in HDR presets in canonical UI order.
 #[must_use]
 pub fn builtin_hdr_presets() -> Vec<HdrPreset> {
     vec![
@@ -39,7 +30,6 @@ pub fn builtin_hdr_presets() -> Vec<HdrPreset> {
     ]
 }
 
-/// Looks up a built-in HDR preset by case-insensitive slug.
 #[must_use]
 pub fn hdr_preset_by_slug(slug: &str) -> Option<HdrPreset> {
     let target = slug.trim().to_ascii_lowercase();

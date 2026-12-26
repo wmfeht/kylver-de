@@ -11,18 +11,13 @@ fn nonnegative(value: f32) -> f32 {
     }
 }
 
-/// Outward shadow/glow bleed padding (in logical pixels) around a bar strip.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BarBleedInsets {
-    /// Bleed facing inward toward the desktop workspace.
     pub inward: f32,
-    /// Bleed facing outward toward the screen edge.
     pub outer: f32,
-    /// Symmetric bleed along both ends of the bar's main axis.
     pub side: f32,
 }
 
-/// Computes `(inward, outer, side)` shadow/glow bleed padding for a bar on `edge`.
 #[must_use]
 pub fn compute_bar_bleed_insets(
     edge: BarEdge,
@@ -76,8 +71,6 @@ pub fn compute_bar_bleed_insets(
     }
 }
 
-/// Expands a bar's visible output-local [`LogicalRect`] (`base_rect`) to include transparent
-/// shadow/glow bleed margins (`insets`) clamped within `output_size`.
 #[must_use]
 pub fn expand_bar_rect_with_bleed(
     edge: BarEdge,
@@ -130,9 +123,6 @@ pub fn expand_bar_rect_with_bleed(
     }
 }
 
-/// Computes the surface-local [`LogicalRect`] of the visible bar chrome inside a surface expanded
-/// via [`expand_bar_rect_with_bleed`] so `wl_surface.set_input_region` restricts pointer input
-/// strictly to the bar pill while transparent shadow/glow bleed remains click-through.
 #[must_use]
 pub fn bar_chrome_local_rect(
     edge: BarEdge,

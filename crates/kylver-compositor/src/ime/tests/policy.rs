@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Popup placement and keyboard routing policy without a Wayland connection.
 use crate::ime::{
     IME_POPUP_CARET_GAP_PX, ImeState, compute_ime_popup_position, should_bypass_ime_grab,
 };
@@ -86,9 +85,7 @@ fn popup_position_accounts_for_ssd_inset_offset() {
     assert_eq!(pos, Point::from((122, 114)));
 }
 
-// -----------------------------------------------------------------------
 // Pure unit tests: `should_bypass_ime_grab`
-// -----------------------------------------------------------------------
 
 #[test]
 fn ime_grab_bypass_enforces_lock_vt_overview_dnd_super_and_alt_tab() {

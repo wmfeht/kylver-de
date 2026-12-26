@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! Readback ring fixtures and state assertions.
 use super::super::{CaptureReadbackResult, CaptureSlotTicket};
 use super::{AsyncCaptureReadback, CaptureCropRect, GpuError, VulkanHostContext};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Uploads a deterministic per-pixel pattern into a GPU texture with the requested `format`.
-/// Each pixel `(x, y)` encodes `(r, g, b, a)` with deliberately non-opaque alpha `(x ^ y) & 0x7F`
-/// so tests prove alpha is normalized to `255` and BGRA→RGBA channel swizzling is exact.
 pub(super) fn upload_pattern_texture(
     ctx: &VulkanHostContext,
     (width, height): (u32, u32),

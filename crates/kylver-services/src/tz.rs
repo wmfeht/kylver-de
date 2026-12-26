@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! IANA timezone lookups (`chrono-tz`) and pure-Rust solar/lunar ephemeris for world-clock
-//! and calendar services.
-
 use std::fmt::Write as _;
 
 use chrono::{DateTime, Offset, TimeZone, Utc};
@@ -17,24 +14,16 @@ const J2000_JD: f64 = 2_451_545.0;
 const UNIX_EPOCH_JD: f64 = 2_440_587.5;
 const SYNODIC_MONTH_DAYS: f64 = 29.530_588_853;
 
-/// Resolved metadata and UTC offset for an IANA timezone at a specific instant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimezoneInfo {
-    /// Canonical IANA timezone identifier (e.g. `"America/Chicago"`).
     pub name: String,
-    /// Total UTC offset in seconds (positive east of Greenwich).
     pub utc_offset_secs: i32,
-    /// Standard (non-DST) UTC offset in seconds.
     pub base_offset_secs: i32,
-    /// Additional DST offset in seconds (`0` when standard time is active).
     pub dst_offset_secs: i32,
-    /// Whether daylight saving time is active at the queried instant.
     pub is_dst: bool,
-    /// Short zone abbreviation (e.g. `"CDT"`, `"JST"`, `"UTC"`).
     pub abbreviation: String,
 }
 
-/// Parses an IANA timezone identifier (exact match first, then ASCII case-insensitive fallback).
 #[must_use]
 pub fn parse_zone(iana: &str) -> Option<Tz> {
     let trimmed = iana.trim();
@@ -50,13 +39,11 @@ pub fn parse_zone(iana: &str) -> Option<Tz> {
         .find(|tz| tz.name().eq_ignore_ascii_case(trimmed))
 }
 
-/// Returns all known IANA timezone identifiers from `chrono-tz`.
 #[must_use]
 pub fn list_zones() -> Vec<&'static str> {
     TZ_VARIANTS.iter().map(|tz| tz.name()).collect()
 }
 
-/// Looks up timezone offset and DST metadata for `iana` at UTC timestamp `unix_secs`.
 #[must_use]
 pub fn zone_info_at(iana: &str, unix_secs: i64) -> Option<TimezoneInfo> {
     let tz = parse_zone(iana)?;
@@ -82,13 +69,11 @@ fn timezone_info(tz: Tz, utc: DateTime<Utc>) -> TimezoneInfo {
     }
 }
 
-/// Returns the UTC offset in seconds for `iana` at `unix_secs`.
 #[must_use]
 pub fn zone_offset_secs(iana: &str, unix_secs: i64) -> Option<i32> {
     zone_info_at(iana, unix_secs).map(|info| info.utc_offset_secs)
 }
 
-/// Returns `target_offset - reference_offset` in seconds at `unix_secs`.
 #[must_use]
 pub fn relative_offset_secs(
     target_iana: &str,
@@ -100,10 +85,6 @@ pub fn relative_offset_secs(
     Some(target - reference)
 }
 
-/// Formats `unix_secs` in `iana` using a `chrono::strftime` format string.
-///
-/// Returns `None` if `iana` is unknown, `unix_secs` is out of range, or `fmt` contains invalid
-/// strftime specifiers.
 #[must_use]
 pub fn format_in_zone(iana: &str, unix_secs: i64, fmt: &str) -> Option<String> {
     let tz = parse_zone(iana)?;
@@ -114,42 +95,27 @@ pub fn format_in_zone(iana: &str, unix_secs: i64, fmt: &str) -> Option<String> {
     Some(out)
 }
 
-/// Canonical eight-phase lunar classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LunarPhaseName {
-    /// New moon (phase ≈ 0.0).
     NewMoon,
-    /// Waxing crescent (phase ≈ 0.125).
     WaxingCrescent,
-    /// First quarter (phase ≈ 0.25).
     FirstQuarter,
-    /// Waxing gibbous (phase ≈ 0.375).
     WaxingGibbous,
-    /// Full moon (phase ≈ 0.5).
     FullMoon,
-    /// Waning gibbous (phase ≈ 0.625).
     WaningGibbous,
-    /// Last quarter (phase ≈ 0.75).
     LastQuarter,
-    /// Waning crescent (phase ≈ 0.875).
     WaningCrescent,
 }
 
-/// Lunar phase, illumination, and cycle age at a UTC instant.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LunarPhase {
-    /// Normalized synodic cycle fraction in `[0.0, 1.0)` (`0.0` = new moon, `0.5` = full moon).
     pub phase: f64,
-    /// Illuminated fraction of the lunar disc in `[0.0, 1.0]`.
     pub illumination: f64,
-    /// Age of the lunar cycle in days `[0.0, 29.5306)`.
     pub age_days: f64,
-    /// Named phase bucket.
     pub name: LunarPhaseName,
 }
 
-/// Computes the lunar phase, illuminated fraction, age, and named bucket at `unix_secs`.
 #[must_use]
 pub fn lunar_phase(unix_secs: i64) -> LunarPhase {
     let solar_ecliptic_lon_deg = kylver_core::astronomy::solar_ecliptic_longitude_deg(unix_secs);

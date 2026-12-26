@@ -8,7 +8,6 @@ use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
 use rune::{Cursor, El, Tx, col, el, row, text};
 
-/// Uppercase section heading above a settings card (`THEME`, `SHAPE`, `TRANSPARENCY`, etc.).
 #[must_use]
 pub fn section_heading(look: &KylverLook, title: &str, first: bool) -> El {
     text(title.to_owned())
@@ -19,7 +18,6 @@ pub fn section_heading(look: &KylverLook, title: &str, first: bool) -> El {
         .pb(10.0)
 }
 
-/// Rounded settings card grouping related rows with 1px horizontal dividers.
 #[must_use]
 pub fn group_card(look: &KylverLook, rows: Vec<Option<El>>) -> Option<El> {
     let visible: Vec<El> = rows.into_iter().flatten().collect();
@@ -54,25 +52,17 @@ pub fn group_card(look: &KylverLook, rows: Vec<Option<El>>) -> Option<El> {
     Some(card)
 }
 
-/// Descriptor for a single row inside a settings card.
 #[derive(Clone, Copy)]
 pub struct RowSpec<'a> {
-    /// Stable suffix used for Rune element keys.
     pub key: &'a str,
-    /// Primary setting label.
     pub title: &'a str,
-    /// Secondary muted explanation wrapping cleanly below the title.
     pub description: &'a str,
-    /// `true` for dependent sub-rows prefixed with `CornerDownRight`.
     pub indented: bool,
-    /// `true` when the setting is currently inactive (renders at `0.45` opacity).
     pub disabled: bool,
-    /// `true` to show the `6×6` accent override dot next to the title.
     pub overridden: bool,
 }
 
 impl<'a> RowSpec<'a> {
-    /// Creates a standard top-level enabled row specification.
     #[must_use]
     pub const fn new(key: &'a str, title: &'a str, description: &'a str) -> Self {
         Self {
@@ -85,21 +75,18 @@ impl<'a> RowSpec<'a> {
         }
     }
 
-    /// Marks this row as an indented sub-setting.
     #[must_use]
     pub const fn indented(mut self) -> Self {
         self.indented = true;
         self
     }
 
-    /// Sets disabled visual state (`0.45` opacity).
     #[must_use]
     pub const fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
 
-    /// Sets the `6×6` accent override indicator dot.
     #[must_use]
     pub const fn overridden(mut self, overridden: bool) -> Self {
         self.overridden = overridden;
@@ -107,7 +94,6 @@ impl<'a> RowSpec<'a> {
     }
 }
 
-/// Horizontal settings row with title + description on the left and a control on the right.
 #[must_use]
 pub fn option_row(look: &KylverLook, spec: RowSpec<'_>, control: El) -> El {
     let c = &look.kit.c;
@@ -251,7 +237,6 @@ pub(super) fn toggle(
     track
 }
 
-/// Settings row containing a Strata [`switch_control`].
 #[must_use]
 pub fn switch_row(
     look: &KylverLook,

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! DRM format advertisement for the selected Vulkan device.
 use super::{DrmFormatModifier, VulkanHostCapabilities, VulkanInteropHandles};
 use crate::dmabuf_bridge::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
@@ -101,8 +100,6 @@ pub fn describe_drm_modifier(modifier: u64) -> String {
     format!("vendor={vendor:#04x} val={value:#x} (raw={modifier:#x})")
 }
 
-/// Core compositor Vulkan formats and their corresponding Linux DRM FourCC codes queried at
-/// device initialization for `zwp_linux_dmabuf_v1` advertisement and DRM scanout swapchains.
 const PROBED_DRM_FORMATS: &[(vk::Format, &[u32])] = &[
     (
         vk::Format::B8G8R8A8_UNORM,
@@ -132,8 +129,6 @@ fn is_sampleable_with_linear_filter(features: vk::FormatFeatureFlags) -> bool {
     )
 }
 
-/// Converts raw Vulkan `VkDrmFormatModifierPropertiesEXT` entries into usable
-/// [`DrmFormatModifier`] descriptors for all `fourccs` backed by the queried `vk::Format`.
 fn drm_format_modifiers_from_vk_props(
     fourccs: &[u32],
     raw_props: &[vk::DrmFormatModifierPropertiesEXT],
@@ -158,9 +153,6 @@ fn drm_format_modifiers_from_vk_props(
     out
 }
 
-/// Builds linear-only [`DrmFormatModifier`] descriptors from Vulkan linear tiling features when a
-/// hardware driver exposes `VK_EXT_external_memory_dma_buf` without
-/// `VK_EXT_image_drm_format_modifier`.
 fn linear_drm_format_modifiers_from_features(
     fourccs: &[u32],
     linear_features: vk::FormatFeatureFlags,
@@ -181,10 +173,6 @@ fn linear_drm_format_modifiers_from_features(
         .collect()
 }
 
-/// Queries driver-supported Linux DRM `(fourcc, modifier)` pairs on `physical_device`.
-///
-/// Returns an empty list gracefully on software rasterizers (`llvmpipe`) or drivers lacking Linux
-/// DMA-BUF external memory support.
 #[expect(
     unsafe_code,
     reason = "querying Vulkan DRM format modifier properties requires unsafe vkGetPhysicalDeviceFormatProperties2 / vkGetPhysicalDeviceFormatProperties"

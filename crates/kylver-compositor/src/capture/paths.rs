@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Capture destinations, including the XDG defaults.
-
 use chrono::Local;
 use std::{fs, path::PathBuf};
 

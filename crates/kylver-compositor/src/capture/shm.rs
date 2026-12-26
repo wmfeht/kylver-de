@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Validate shared-memory layouts before writing screencopy and image-copy rows.
-
 use kylver_gpu::{CapturePixelFormat, MappedCaptureFrame};
 use smithay::{
     reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm},

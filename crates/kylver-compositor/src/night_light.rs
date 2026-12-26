@@ -1,23 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Compositor Night Light scheduler, persisted `night_light.toml` configuration store, smooth
-//! toggle ramp, and hardware DRM CRTC CTM -> GPU shader failover arbiter.
-//!
-//! This module wraps the pure schedule & solar ephemeris evaluator in
-//! [`kylver_core::night_light`] with:
-//! - Atomic persistence to `$XDG_CONFIG_HOME/kylver/night_light.toml` (or
-//!   `~/.config/kylver/night_light.toml`) plus an isolated [`NightLightManager::in_memory`] mode.
-//! - Smooth half-cosine ease-in/out toggle ramping (`6500K <-> target_k` over `1200 ms`) so
-//!   toggling Night Light warms or cools the screen smoothly without a single-frame snap.
-//! - Adaptive tick cadence (`1 s` during active twilight transitions, `30 s` idle cadence outside
-//!   transitions, and `None` when disabled or settled in manual mode — zero busy polling).
-//! - Local UTC offset resolution via [`chrono::Local::now`].
-//! - [`apply_output_color_plan`] bridging [`crate::gamma_control::ColorControlArbiter`] and
-//!   [`crate::ctm::DrmCtmController`] with seamless one-time-logged failover to GPU shader CTM on
-//!   runtime DRM driver rejection.
-//!
-//! This module is 100% safe Rust (zero `unsafe`).
-
 mod options;
 
 use std::{
@@ -42,45 +24,32 @@ use crate::{
     gamma_control::{OutputColorPlan, resolve_output_color_policy},
 };
 
-/// Default relative path under `$XDG_CONFIG_HOME` / `~/.config`.
 const NIGHT_LIGHT_CONFIG_REL: &str = "kylver/night_light.toml";
 
-/// Duration of the smooth ease-in/out color temperature ramp when toggling or changing Night Light.
 pub const TOGGLE_RAMP_DURATION: Duration = Duration::from_millis(1200);
 
-/// Schedule evaluation cadence during active sunrise/sunset twilight transitions (`1 s`).
 pub const ACTIVE_TRANSITION_CADENCE: Duration = Duration::from_secs(1);
 
-/// Schedule evaluation cadence outside active transitions (`30 s` — zero busy polling).
 pub const IDLE_CADENCE: Duration = Duration::from_secs(30);
 
-/// Frame wakeup interval while a short `1200 ms` interactive toggle ramp is animating (~60 Hz).
 pub const TOGGLE_RAMP_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
-/// Maximum supported twilight transition duration in minutes (12 hours).
 pub const MAX_TRANSITION_MINS: u16 = 720;
 
-/// Default schedule start time when switching to `schedule` mode without an explicit `--start`
-/// (`21:00` = 1260 minutes since local midnight).
 const DEFAULT_SCHEDULE_START_MINUTE: u16 = 21 * 60;
 
-/// Default schedule end time when switching to `schedule` mode without an explicit `--end`
-/// (`07:00` = 420 minutes since local midnight).
 const DEFAULT_SCHEDULE_END_MINUTE: u16 = 7 * 60;
 
-/// Returns the current local timezone offset from UTC in seconds (positive east of Greenwich).
 #[must_use]
 pub fn local_utc_offset_secs() -> i32 {
     Local::now().offset().local_minus_utc()
 }
 
-/// Returns the current UTC Unix timestamp in seconds.
 #[must_use]
 pub fn current_unix_secs() -> i64 {
     Utc::now().timestamp()
 }
 
-/// Smooth half-cosine ease-in/out curve mapping `[0.0, 1.0] -> [0.0, 1.0]`.
 #[must_use]
 fn ease_in_out_cosine(t: f64) -> f64 {
     let u = t.clamp(0.0, 1.0);
@@ -125,38 +94,13 @@ impl ToggleRamp {
     }
 }
 
-/// Effective result of executing an [`OutputColorPlan`] against a DRM CRTC's
-/// [`DrmCtmController`], including seamless runtime failover to GPU shader CTM on driver
-/// rejection.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AppliedOutputColorPlan {
-    /// Final per-output color pipeline plan (updating `shader_ctm` and `has_ctm_color_override` if
-    /// hardware CTM was unsupported or rejected at runtime).
     pub plan: OutputColorPlan,
-    /// `true` if a non-identity hardware DRM CRTC `"CTM"` blob is currently active on the CRTC.
     pub hardware_ctm_active: bool,
-    /// `true` if hardware CTM was attempted and rejected (or unavailable at apply time), causing
-    /// seamless fallback to GPU shader CTM.
     pub failed_over_to_shader: bool,
 }
 
-/// Arbitrates Gamma ↔ Night Light color policy for a DRM output and applies it to `ctm_ctrl`,
-/// seamlessly failing over to GPU shader CTM if the DRM driver rejects the CTM blob at runtime.
-///
-/// Contract:
-/// - When `gamma_owner_active == true`: clears hardware CRTC `"CTM"` back to bypass identity (`0`),
-///   keeps `shader_ctm = None` and `has_ctm_color_override = false` so external
-///   `zwlr_gamma_control_v1` clients (`wlsunset`, `gammastep`, `colord`) have uncorrupted control.
-/// - When neutral (`6500 K`): clears hardware `"CTM"` to identity, `shader_ctm = None`,
-///   `has_ctm_color_override = false`.
-/// - When Night Light is active and `ctm_ctrl.supported()` is `true`: calls
-///   [`DrmCtmController::apply_kelvin`].
-///   - `Ok(true)`: keeps `shader_ctm = None` and `has_ctm_color_override = false` (preserving
-///     zero-copy fullscreen Direct Scanout!).
-///   - `Ok(false)` or `Err(err)`: logs once via `hw_ctm_failure_logged` and seamlessly falls back
-///     to `shader_ctm = Some(ColorTransformMatrix::from_kelvin(night_light_kelvin))` with
-///     `has_ctm_color_override = true`.
-/// - When `ctm_ctrl.supported()` is `false`: selects GPU shader CTM directly with zero DRM ioctls.
 pub fn apply_output_color_plan(
     drm: &impl ControlDevice,
     crtc: crtc::Handle,
@@ -271,8 +215,6 @@ impl CtmStatus<'_> {
     }
 }
 
-/// Compositor Night Light manager owning persisted `night_light.toml` configuration, cached
-/// [`NightLightEvaluation`], smooth `1200 ms` ease-in/out toggle ramp, and adaptive tick cadence.
 #[derive(Debug, Clone)]
 pub struct NightLightManager {
     path: Option<PathBuf>,
@@ -299,8 +241,6 @@ impl Default for NightLightManager {
 }
 
 impl NightLightManager {
-    /// Resolves the canonical user config path (`$XDG_CONFIG_HOME/kylver/night_light.toml` or
-    /// `~/.config/kylver/night_light.toml`).
     #[must_use]
     pub fn default_config_path() -> Option<PathBuf> {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
@@ -315,8 +255,6 @@ impl NightLightManager {
         })
     }
 
-    /// Loads Night Light configuration from [`Self::default_config_path`], tolerating a missing or
-    /// malformed file cleanly.
     #[must_use]
     pub fn load_default() -> Self {
         match Self::default_config_path() {
@@ -325,8 +263,6 @@ impl NightLightManager {
         }
     }
 
-    /// Loads Night Light configuration from an explicit file path (enabling atomic persistence on
-    /// future mutations).
     #[must_use]
     pub fn load_from_path(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
@@ -361,8 +297,6 @@ impl NightLightManager {
         )
     }
 
-    /// Creates an in-memory-only manager with default disabled configuration (used in isolated
-    /// tests so host `~/.config/kylver/night_light.toml` is never read or modified).
     #[must_use]
     pub fn in_memory() -> Self {
         Self::from_config_at(
@@ -374,8 +308,6 @@ impl NightLightManager {
         )
     }
 
-    /// Creates a [`NightLightManager`] from an explicit configuration, optional persistence path,
-    /// and deterministic clock inputs (without starting an initial toggle ramp).
     #[must_use]
     pub fn from_config_at(
         config: NightLightConfig,
@@ -413,46 +345,36 @@ impl NightLightManager {
         }
     }
 
-    /// Returns the backing `night_light.toml` file path, if configured.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
-    /// Returns the current sanitized [`NightLightConfig`].
     #[must_use]
     pub const fn config(&self) -> NightLightConfig {
         self.config
     }
 
-    /// Returns the latest cached [`NightLightEvaluation`].
     #[must_use]
     pub const fn evaluation(&self) -> NightLightEvaluation {
         self.evaluation
     }
 
-    /// Returns the live effective color temperature in Kelvin, including any active smooth toggle
-    /// ease-in/out ramp (`1700..=6500`).
     #[must_use]
     pub const fn effective_kelvin(&self) -> u32 {
         self.effective_kelvin
     }
 
-    /// Returns `true` if a `1200 ms` smooth toggle ramp is currently animating.
     #[must_use]
     pub const fn is_toggle_ramping(&self) -> bool {
         self.toggle_ramp.is_some()
     }
 
-    /// Returns `true` if the current schedule/solar evaluation is mid-twilight transition
-    /// (`0.0 < progress < 1.0`).
     #[must_use]
     pub fn is_in_schedule_transition(&self) -> bool {
         self.evaluation.progress > 0.0 && self.evaluation.progress < 1.0
     }
 
-    /// Returns the adaptive schedule tick cadence (`1 s` during active transition or toggle ramp,
-    /// `30 s` idle cadence outside transitions).
     #[must_use]
     pub fn tick_cadence(&self) -> Duration {
         if self.is_toggle_ramping() || self.is_in_schedule_transition() {
@@ -462,8 +384,6 @@ impl NightLightManager {
         }
     }
 
-    /// Computes the next wakeup delay for event loops (`None` when Night Light is disabled or
-    /// settled in constant `Manual` mode — zero busy polling).
     #[must_use]
     pub fn next_wakeup(&self, now: Instant) -> Option<Duration> {
         if let Some(ramp) = self.toggle_ramp {
@@ -485,9 +405,6 @@ impl NightLightManager {
         Some(cadence.saturating_sub(elapsed))
     }
 
-    /// Records whether hardware DRM CRTC CTM offload is currently active on at least one output.
-    ///
-    /// Returns `true` if the reported flag changed.
     pub fn set_hardware_ctm_active(&mut self, active: bool) -> bool {
         if self.hardware_ctm_active == active {
             return false;
@@ -496,13 +413,11 @@ impl NightLightManager {
         true
     }
 
-    /// Returns `true` if hardware DRM CRTC CTM offload is currently reported active.
     #[must_use]
     pub const fn hardware_ctm_active(&self) -> bool {
         self.hardware_ctm_active
     }
 
-    /// Builds a serializable [`NightLightSnapshot`] for `CompositorSnapshot` and `kylverctl`.
     #[must_use]
     pub fn snapshot(&self, yielded_outputs: Vec<String>) -> NightLightSnapshot {
         NightLightSnapshot {
@@ -517,12 +432,6 @@ impl NightLightManager {
         }
     }
 
-    /// Atomically persists [`Self::config`] to disk using a temporary sibling file + `rename` when
-    /// a backing path is configured.
-    ///
-    /// # Errors
-    /// Returns an I/O or TOML serialization error if creating parent directories, serializing,
-    /// writing the temp file, or renaming fails.
     pub fn save(&self) -> anyhow::Result<()> {
         let Some(ref path) = self.path else {
             return Ok(());
@@ -549,17 +458,10 @@ impl NightLightManager {
         Ok(())
     }
 
-    /// Advances the active toggle ramp and adaptive schedule evaluator using the system clock.
-    ///
-    /// Returns `true` if the live effective Kelvin or evaluation metadata changed.
     pub fn tick(&mut self) -> bool {
         self.tick_at(Instant::now(), current_unix_secs(), local_utc_offset_secs())
     }
 
-    /// Deterministic clock-injected variant of [`Self::tick`].
-    ///
-    /// Returns `true` if `effective_kelvin`, `evaluation.active`, or
-    /// `evaluation.next_transition_unix` changed.
     pub fn tick_at(&mut self, now: Instant, unix_secs: i64, utc_offset_secs: i32) -> bool {
         let prev_kelvin = self.effective_kelvin;
         let prev_active = self.evaluation.active;
@@ -590,14 +492,6 @@ impl NightLightManager {
             || self.evaluation.next_transition_unix != prev_next
     }
 
-    /// Executes a [`NightLightCommand`] received over control IPC (`kylverctl night-light ...`),
-    /// starting a smooth `1200 ms` toggle ramp and atomically persisting `night_light.toml` on
-    /// mutations.
-    ///
-    /// Returns `Ok(true)` if state mutated, `Ok(false)` for read-only [`NightLightCommand::Get`].
-    ///
-    /// # Errors
-    /// Returns a human-readable validation error if parameters are out of range or incomplete.
     pub fn apply_command(&mut self, command: NightLightCommand) -> Result<bool, String> {
         self.apply_command_at(
             command,
@@ -607,10 +501,6 @@ impl NightLightManager {
         )
     }
 
-    /// Deterministic clock-injected variant of [`Self::apply_command`].
-    ///
-    /// # Errors
-    /// Returns a human-readable validation error if parameters are out of range or incomplete.
     pub fn apply_command_at(
         &mut self,
         command: NightLightCommand,
@@ -679,9 +569,6 @@ impl NightLightManager {
         done
     }
 
-    /// Applies a `kylver_shell_manager_v1.set_night_light(enabled, temperature_k, mode)` protocol
-    /// update from `kylver-shell`, starting a smooth `1200 ms` toggle ramp and atomically
-    /// persisting `night_light.toml`.
     pub fn apply_shell_set(&mut self, enabled: bool, temperature_k: u32, mode: &str) {
         self.apply_shell_set_at(
             enabled,
@@ -693,7 +580,6 @@ impl NightLightManager {
         );
     }
 
-    /// Deterministic clock-injected variant of [`Self::apply_shell_set`].
     pub fn apply_shell_set_at(
         &mut self,
         enabled: bool,
@@ -822,7 +708,6 @@ impl NightLightManager {
     }
 }
 
-/// Ensures default daytime temperature matches neutral D65 white point (`6500K`).
 const _: () = assert!(DEFAULT_DAY_TEMP_K == crate::ctm::NEUTRAL_TEMPERATURE_K);
 
 #[cfg(test)]

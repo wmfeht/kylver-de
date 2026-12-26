@@ -1,32 +1,22 @@
 // SPDX-License-Identifier: MIT
 
-//! Night Light commands and schedule, temperature and coordinate parsing.
-
 use clap::{Subcommand, ValueEnum};
 use kylver_protocol::ipc::{ControlRequest, NightLightCommand};
 
-/// Minimum supported Night Light color temperature in Kelvin.
 pub const MIN_NIGHT_LIGHT_TEMP_K: u32 = 1700;
 
-/// Maximum supported Night Light color temperature in Kelvin.
 pub const MAX_NIGHT_LIGHT_TEMP_K: u32 = 6500;
 
-/// Scheduling mode CLI argument for `kylverctl night-light set --mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum NightLightModeArg {
-    /// Disable Night Light.
     Off,
-    /// Constant nighttime temperature whenever enabled.
     Manual,
-    /// Fixed daily local-time window (`--start HH:MM --end HH:MM`).
     Schedule,
-    /// Automatic sunrise/sunset solar ephemeris (`--lat <DEG> --lon <DEG>`).
     #[value(name = "solar", alias = "auto-solar")]
     Solar,
 }
 
 impl NightLightModeArg {
-    /// Returns the canonical wire mode string understood by `kylver` IPC.
     #[must_use]
     pub const fn as_wire_str(self) -> &'static str {
         match self {
@@ -38,57 +28,43 @@ impl NightLightModeArg {
     }
 }
 
-/// Subcommands under `kylverctl night-light`.
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum NightLightSubcommand {
-    /// Show current Night Light state, active color temperature, mode, and yielded outputs.
     #[command(alias = "get")]
     Status,
 
-    /// Enable Night Light (activating manual mode if previously off).
     On,
 
-    /// Disable Night Light and smoothly return to neutral 6500K daylight.
     Off,
 
-    /// Toggle Night Light on or off with a smooth color-temperature ramp.
     Toggle,
 
-    /// Configure Night Light target color temperature, scheduling mode, times, or coordinates.
     #[command(arg_required_else_help = true)]
     Set {
-        /// Nighttime target color temperature in Kelvin (`1700..=6500`, optional trailing `K`).
         #[arg(long, alias = "temperature", value_name = "KELVIN", value_parser = parse_night_light_temp)]
         temp: Option<u32>,
 
-        /// Scheduling mode (`manual`, `schedule`, `solar`, or `off`).
         #[arg(long, value_enum)]
         mode: Option<NightLightModeArg>,
 
-        /// Schedule start time in 24-hour local `HH:MM` format (e.g. `21:00`).
         #[arg(long, value_name = "HH:MM", value_parser = parse_hhmm_minute)]
         start: Option<u16>,
 
-        /// Schedule end time in 24-hour local `HH:MM` format (e.g. `07:00`).
         #[arg(long, value_name = "HH:MM", value_parser = parse_hhmm_minute)]
         end: Option<u16>,
 
-        /// Observer latitude in degrees (`-90.0..=90.0`) for `solar` mode.
         #[arg(long, value_name = "DEG", allow_hyphen_values = true, value_parser = parse_latitude)]
         lat: Option<f64>,
 
-        /// Observer longitude in degrees (`-180.0..=180.0`) for `solar` mode.
         #[arg(long, value_name = "DEG", allow_hyphen_values = true, value_parser = parse_longitude)]
         lon: Option<f64>,
 
-        /// Smooth twilight transition duration in minutes (`0..=720`).
         #[arg(long, value_name = "MINS", value_parser = clap::value_parser!(u16).range(0..=720))]
         transition: Option<u16>,
     },
 }
 
 impl NightLightSubcommand {
-    /// Converts this Night Light subcommand into a [`ControlRequest`].
     #[must_use]
     pub fn to_request(&self) -> ControlRequest {
         let command = match self {
@@ -118,10 +94,6 @@ impl NightLightSubcommand {
     }
 }
 
-/// Parses a Night Light temperature in Kelvin (`1700..=6500`, accepting an optional trailing `K`).
-///
-/// # Errors
-/// Returns a human-readable validation error if `raw` is not an integer within `1700..=6500`.
 pub fn parse_night_light_temp(raw: &str) -> Result<u32, String> {
     let trimmed = raw.trim();
     let numeric = trimmed
@@ -147,10 +119,6 @@ pub fn parse_night_light_temp(raw: &str) -> Result<u32, String> {
     Ok(kelvin)
 }
 
-/// Parses a 24-hour local clock time `HH:MM` into minutes since local midnight (`0..1440`).
-///
-/// # Errors
-/// Returns a human-readable validation error if `raw` is not valid `HH:MM` (`00:00..=23:59`).
 pub fn parse_hhmm_minute(raw: &str) -> Result<u16, String> {
     let (hh_str, mm_str) = raw
         .trim()

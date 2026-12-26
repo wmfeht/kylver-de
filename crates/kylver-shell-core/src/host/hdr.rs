@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Live HDR popover lifecycle, mutual exclusion, blur/A-B cleanup, and v7 request dispatch.
-
 use kylver_protocol::ipc::HdrPopoverStateSnapshot;
 
 use crate::luau_host::{LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID};

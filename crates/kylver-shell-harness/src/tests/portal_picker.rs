@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Measure the inactive source tab while the pointer is still down, before selection changes.
-
 use std::time::Duration;
 
 use kylver_tokens::Rgba;

@@ -1,11 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.theme-picker/init.luau
--- Frameless 3D depth-cascade Theme Picker modal with live color preview,
--- on-demand type-to-filter, inline custom-theme delete confirmation, compact
--- bar icon button, and IPC control.
-
 local Card = require("./card")
 local Carousel = require("./carousel")
 

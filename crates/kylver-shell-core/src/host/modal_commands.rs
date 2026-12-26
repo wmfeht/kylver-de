@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Polkit, drive unlock and portal picker IPC.
-
 use kylver_services::polkit::PolkitPromptKind;
 
 use super::transport::HostTransport;

@@ -2,12 +2,6 @@
 
 use super::*;
 
-/// Session D-Bus `org.freedesktop.ScreenSaver` object server interface backed by a shared
-/// [`ScreenSaverInhibitRegistry`].
-///
-/// Exported at both `/org/freedesktop/ScreenSaver` and `/ScreenSaver` on the session bus so
-/// desktop media players, browsers, and power tools can inhibit idle dimming, DPMS, lock, and
-/// auto-suspend cleanly.
 #[derive(Clone)]
 pub struct ScreenSaverDbusInterface {
     registry: Arc<Mutex<ScreenSaverInhibitRegistry>>,
@@ -25,8 +19,6 @@ impl std::fmt::Debug for ScreenSaverDbusInterface {
 }
 
 impl ScreenSaverDbusInterface {
-    /// Creates a new [`ScreenSaverDbusInterface`] backed by shared `registry` and `active_flag`
-    /// state plus change/activity notification hooks.
     #[must_use]
     pub fn new(
         registry: Arc<Mutex<ScreenSaverInhibitRegistry>>,
@@ -42,12 +34,6 @@ impl ScreenSaverDbusInterface {
         }
     }
 
-    /// Registers an inhibit cookie for `owner` (`app`, `reason`) and triggers the inhibitor change
-    /// callback.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if the maximum number of concurrent inhibits is
-    /// reached.
     pub fn inhibit_for_owner(
         &self,
         owner: &str,
@@ -63,13 +49,10 @@ impl ScreenSaverDbusInterface {
         Ok(cookie)
     }
 
-    /// Releases `cookie` only if it is owned by `owner`. Returns `true` if removed.
     pub fn uninhibit_for_owner(&self, owner: &str, cookie: u32) -> bool {
         self.release_inhibitors(|registry| registry.uninhibit(owner, cookie))
     }
 
-    /// Removes all inhibit cookies held by a disconnected D-Bus unique `owner`. Returns `true` if
-    /// any cookies were purged.
     pub fn remove_owner(&self, owner: &str) -> bool {
         self.release_inhibitors(|registry| registry.remove_owner(owner))
     }
@@ -91,13 +74,11 @@ impl ScreenSaverDbusInterface {
         removed
     }
 
-    /// Returns `true` when dimming, DPMS-off, or session lock is currently active.
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.active_flag.load(Ordering::Acquire)
     }
 
-    /// Emits a simulated user activity wake signal.
     pub fn trigger_user_activity(&self) {
         (self.on_user_activity)();
     }
@@ -112,7 +93,6 @@ fn unique_sender(header: &zbus::message::Header<'_>) -> zbus::fdo::Result<String
 
 #[zbus::interface(name = "org.freedesktop.ScreenSaver")]
 impl ScreenSaverDbusInterface {
-    /// Registers an idle/screensaver inhibit cookie for the calling D-Bus client.
     #[zbus(name = "Inhibit")]
     fn inhibit(
         &self,
@@ -125,7 +105,6 @@ impl ScreenSaverDbusInterface {
             .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
     }
 
-    /// Releases an inhibit cookie previously returned by `Inhibit` (enforcing owner isolation).
     #[zbus(name = "UnInhibit")]
     fn un_inhibit(
         &self,
@@ -137,20 +116,17 @@ impl ScreenSaverDbusInterface {
         Ok(())
     }
 
-    /// Returns `true` when dimming, DPMS-off, or session lock is currently active.
     #[zbus(name = "GetActive")]
     fn get_active(&self) -> bool {
         self.is_active()
     }
 
-    /// Simulates user activity to wake a dimmed or DPMS-off display.
     #[zbus(name = "SimulateUserActivity")]
     fn simulate_user_activity(&self) {
         self.trigger_user_activity();
     }
 }
 
-/// In-memory cookie registry backing `org.freedesktop.ScreenSaver` `Inhibit` / `UnInhibit`.
 #[derive(Clone, Debug)]
 pub struct ScreenSaverInhibitRegistry {
     entries: HashMap<u32, StoredInhibitor>,
@@ -171,7 +147,6 @@ impl Default for ScreenSaverInhibitRegistry {
 }
 
 impl ScreenSaverInhibitRegistry {
-    /// Creates a new registry starting cookie allocation at `initial_cookie` (clamped non-zero).
     #[must_use]
     pub fn new(initial_cookie: u32) -> Self {
         Self {
@@ -184,11 +159,6 @@ impl ScreenSaverInhibitRegistry {
         }
     }
 
-    /// Allocates a non-zero inhibit cookie owned by `owner`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] when the global 256-inhibitor cap or per-owner
-    /// 32-inhibitor cap is reached.
     pub fn inhibit(
         &mut self,
         owner: impl Into<String>,
@@ -223,7 +193,6 @@ impl ScreenSaverInhibitRegistry {
         Ok(cookie)
     }
 
-    /// Releases `cookie` only if it is owned by `owner`. Returns `true` if removed.
     pub fn uninhibit(&mut self, owner: &str, cookie: u32) -> bool {
         if self
             .entries
@@ -237,14 +206,12 @@ impl ScreenSaverInhibitRegistry {
         }
     }
 
-    /// Releases every inhibit cookie held by a disconnected D-Bus unique `owner`.
     pub fn remove_owner(&mut self, owner: &str) -> bool {
         let before = self.entries.len();
         self.entries.retain(|_, entry| entry.owner != owner);
         self.entries.len() != before
     }
 
-    /// Clears all outstanding inhibits (e.g. when the bus name is lost).
     pub fn clear(&mut self) -> bool {
         if self.entries.is_empty() {
             false
@@ -254,19 +221,16 @@ impl ScreenSaverInhibitRegistry {
         }
     }
 
-    /// Returns the number of active inhibits.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` if no inhibits are active.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Returns a deterministically ordered list of active [`AppInhibitor`]s.
     #[must_use]
     pub fn list(&self) -> Vec<AppInhibitor> {
         let mut pairs: Vec<(u32, &StoredInhibitor)> =

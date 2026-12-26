@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Page 6: Extensions & Scripts — programmatic Luau layout & decoration script selectors with
-//! 1-click editor handoff, installed shell extensions list with health badges & collapsible error
-//! tracebacks, and schema-driven native settings controls in each extension's drawer.
-
 mod layouts;
 
 use kylver_kit::{IconName, KylverLook};
@@ -24,7 +20,6 @@ use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, SearchResult};
 use crate::state::{SettingRowLink, SettingsPage, SettingsState};
 
-/// Searchable keywords for global settings search across the Extensions & Scripts page.
 pub const SEARCH_KEYWORDS: &str = "extensions scripts luau plugins layouts decorations master dwindle scroll floating reload edit schema settings error traceback bundled user override focus policy hover click workspace layouts.toml manifest.toml";
 
 const WINDOW_DECORATIONS_META: SearchMeta = SearchMeta::new(
@@ -179,7 +174,6 @@ fn extension_matches(ext: &ExtensionSettingsDescriptor, query: &SearchQuery) -> 
     extension_summary_matches(ext, query) || schema_matches_query(&ext.settings_schema, query)
 }
 
-/// Resolves the safe copy-on-edit [`EditorTarget`] for a shell extension's entry `.luau` script.
 #[must_use]
 pub fn extension_editor_target(
     state: &SettingsState,

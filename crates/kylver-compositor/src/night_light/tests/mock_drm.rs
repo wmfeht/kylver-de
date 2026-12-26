@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Simulated CTM property writes and blob ownership for failover tests.
-
 use std::{
     cell::RefCell,
     collections::HashSet,

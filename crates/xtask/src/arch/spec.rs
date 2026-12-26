@@ -1,38 +1,27 @@
 // SPDX-License-Identifier: MIT
 
-//! Canonical Arch metadata and deterministic PKGBUILD and .SRCINFO rendering.
-
 use anyhow::{Result, bail};
 
 use super::validate_arch_pkgver;
 use crate::verify::{ARCH_PAM_BACKUP_PATH, ARCH_PKGNAME};
 
-/// Canonical package description for `kylver-de`.
 pub const ARCH_PKGDESC: &str =
     "Kylver Wayland Desktop Environment (compositor, portal, out-of-process shell, settings, CLI)";
 
-/// Upstream repository URL for `kylver-de`.
 pub const ARCH_URL: &str = "https://github.com/wmfeht/kylver-de";
 
-/// Pacman install scriptlet filename referenced by `PKGBUILD` and `.SRCINFO`.
 pub const ARCH_INSTALL_SCRIPTLET: &str = "kylver-de.install";
 
-/// Canonical workspace release version used in checked-in `packaging/arch/PKGBUILD` and `.SRCINFO`.
 pub const ARCH_CANONICAL_PKGVER: &str = "0.1.0";
 
-/// Default Arch package release number.
 pub const ARCH_CANONICAL_PKGREL: u32 = 1;
 
-/// Supported CPU architectures for the Arch Linux package.
 pub const ARCH_SUPPORTED_ARCHES: &[&str] = &["x86_64", "aarch64"];
 
-/// SPDX license identifiers declared in `PKGBUILD` and `.SRCINFO`.
 pub const ARCH_LICENSES: &[&str] = &["MIT"];
 
-/// `makepkg` options declared in `PKGBUILD` and `.SRCINFO`.
 pub const ARCH_OPTIONS: &[&str] = &["!lto"];
 
-/// Virtual packages and binaries provided by `kylver-de`.
 pub const ARCH_PROVIDES: &[&str] = &[
     "kylver",
     "kylver-broker",
@@ -43,10 +32,8 @@ pub const ARCH_PROVIDES: &[&str] = &[
     "xdg-desktop-portal-impl",
 ];
 
-/// Conflicting Arch packages.
 pub const ARCH_CONFLICTS: &[&str] = &["kylver-de-git"];
 
-/// Complete ELF-verified runtime `depends` list for `kylver-de`.
 pub const ARCH_DEPENDS: &[&str] = &[
     "glibc",
     "gcc-libs",
@@ -69,7 +56,6 @@ pub const ARCH_DEPENDS: &[&str] = &[
     "dbus",
 ];
 
-/// Complete build-time `makedepends` list for `kylver-de`.
 pub const ARCH_MAKEDEPENDS: &[&str] = &[
     "rust",
     "cargo",
@@ -80,7 +66,6 @@ pub const ARCH_MAKEDEPENDS: &[&str] = &[
     "systemd",
 ];
 
-/// Optional runtime integrations (`optdepends`) for `kylver-de`.
 pub const ARCH_OPTDEPENDS: &[&str] = &[
     "bubblewrap: isolated client launcher for kylverctl drive --sandbox",
     "xdg-desktop-portal-gtk: FileChooser, OpenURI, Access, Background, and Notification portal fallback",
@@ -107,51 +92,29 @@ struct PackageSource {
     sha256sum: String,
 }
 
-/// Canonical Arch Linux package metadata used to render both `PKGBUILD` and `.SRCINFO`
-/// deterministically from a single source of truth.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchPackageSpec {
-    /// Arch package name (`kylver-de`).
     pub pkgname: String,
-    /// Arch-valid package version matching `[A-Za-z0-9._+]+` with no `-` or leading `.`.
     pub pkgver: String,
-    /// Arch package release number (`>= 1`).
     pub pkgrel: u32,
-    /// Single-line package summary.
     pub pkgdesc: String,
-    /// Target CPU architectures (`x86_64`, `aarch64`).
     pub arch: Vec<String>,
-    /// Upstream project URL.
     pub url: String,
-    /// SPDX license list.
     pub license: Vec<String>,
-    /// Pacman scriptlet filename (`kylver-de.install`).
     pub install: String,
-    /// Backup files preserved across upgrades (relative to `/`, no leading `/`).
     pub backup: Vec<String>,
-    /// `makepkg` build options (`!lto`).
     pub options: Vec<String>,
-    /// Provided commands and virtual packages.
     pub provides: Vec<String>,
-    /// Conflicting packages.
     pub conflicts: Vec<String>,
-    /// ELF-verified runtime dependencies.
     pub depends: Vec<String>,
-    /// Build-time dependencies.
     pub makedepends: Vec<String>,
-    /// Optional runtime integrations (`pkg: description`).
     pub optdepends: Vec<String>,
-    /// `source=(...)` entry written into `PKGBUILD` (may reference `$pkgname`, `$pkgver`, `$url`).
     pub pkgbuild_source: String,
-    /// Fully expanded `source = ...` entry written into `.SRCINFO`.
     pub srcinfo_source: String,
-    /// SHA-256 checksum (64 lowercase hex characters or `SKIP`).
     pub sha256sum: String,
 }
 
 impl ArchPackageSpec {
-    /// Returns the canonical checked-in Arch package specification for `packaging/arch/PKGBUILD`
-    /// and `packaging/arch/.SRCINFO`.
     #[must_use]
     pub fn canonical() -> Self {
         Self::from_source(PackageSource {
@@ -165,8 +128,6 @@ impl ArchPackageSpec {
         })
     }
 
-    /// Creates a validated specification for a locally staged source snapshot tarball
-    /// (`<pkgname>-<pkgver>.tar.gz`) with its computed SHA-256 digest.
     pub fn for_local_snapshot(pkgver: String, pkgrel: u32, sha256sum: String) -> Result<Self> {
         validate_arch_pkgver(&pkgver)?;
         if pkgrel == 0 {
@@ -207,7 +168,6 @@ impl ArchPackageSpec {
         }
     }
 
-    /// Renders a complete, deterministic Arch Linux `PKGBUILD` for this specification.
     #[must_use]
     pub fn render_pkgbuild(&self) -> String {
         let mut out = String::with_capacity(3072);
@@ -234,7 +194,6 @@ impl ArchPackageSpec {
         out
     }
 
-    /// Renders a complete, deterministic Arch Linux `.SRCINFO` matching `makepkg --printsrcinfo`.
     #[must_use]
     pub fn render_srcinfo(&self) -> String {
         let mut out = String::with_capacity(2048);

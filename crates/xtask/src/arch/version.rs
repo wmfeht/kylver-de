@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! Arch version validation and snapshot version derivation.
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// Validates that `pkgver` conforms to Arch Linux `makepkg` rules (`[A-Za-z0-9._+]+`, starting
-/// with an ASCII alphanumeric character, with zero `-`, `:`, `/`, or whitespace).
 pub fn validate_arch_pkgver(pkgver: &str) -> Result<()> {
     if pkgver.is_empty() {
         bail!("invalid Arch pkgver: must not be empty");
@@ -29,8 +26,6 @@ pub fn validate_arch_pkgver(pkgver: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sanitizes a Cargo semver string (for example `0.1.0-rc.1`) into an Arch-compliant version
-/// component containing only `[A-Za-z0-9._+]` and zero `-`.
 pub fn sanitize_cargo_version_for_arch(raw: &str) -> Result<String> {
     let mut sanitized = String::with_capacity(raw.len());
     for ch in raw.trim().chars().filter_map(arch_version_char) {
@@ -52,8 +47,6 @@ fn arch_version_char(ch: char) -> Option<char> {
     }
 }
 
-/// Reads the workspace version from `<repo_root>/Cargo.toml` (`[workspace.package].version`, with
-/// fallback to `[package].version`).
 pub fn read_workspace_version(repo_root: &Path) -> Result<String> {
     let cargo_toml_path = repo_root.join("Cargo.toml");
     let content = fs::read_to_string(&cargo_toml_path)
@@ -112,8 +105,6 @@ fn parse_toml_string_literal(raw: &str) -> Option<String> {
     }
 }
 
-/// Derives an Arch-compliant snapshot version `<ver>.r<revcount>.g<shortsha>` from the workspace
-/// `Cargo.toml` and `git` history at `repo_root`.
 pub fn derive_arch_pkgver(repo_root: &Path) -> Result<String> {
     let raw_version = read_workspace_version(repo_root)?;
     let base_ver = sanitize_cargo_version_for_arch(&raw_version)?;

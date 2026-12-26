@@ -144,13 +144,6 @@ fn ranked_apps<'a>(
     deduped_apps
 }
 
-/// Ranks matching overview items (ghost apps + open windows) for a non-empty filter query.
-///
-/// When `filter_query.trim().is_empty()`, returns all windows across `sections` in canonical
-/// section order. When `best_window_score < GOOD_WINDOW_MATCH_THRESHOLD`, returns up to
-/// `max_ghost_cards` strong matching desktop apps first followed by matched windows. Otherwise
-/// returns matched windows first, followed by exact catalog matches from other applications
-/// (capped by `max_ghost_cards`).
 #[must_use]
 pub fn rank_global_overview_items(
     sections: &[GlobalOverviewSectionInput],

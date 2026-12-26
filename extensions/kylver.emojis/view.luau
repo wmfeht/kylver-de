@@ -1,10 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.emojis/view.luau
--- Pure declarative ViewNode builders for the 480px framed-card Emoji Picker modal
--- and optional compact bar icon button.
-
 export type EmojiEntry = {
 	glyph: string,
 	name: string,

@@ -1,20 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end headless Wayland compositor + `kylver-shell` integration suite for Component 07:
-//! 1. Hardware keys (`XF86AudioRaiseVolume`, `XF86AudioMute`, `XF86AudioMicMute`,
-//!    `XF86AudioPlay`, `XF86MonBrightnessUp`), workspace bindings (`Mod+6`, `Mod+Shift+9`),
-//!    modal/bar bindings (`Mod+Shift+P`, `Mod+Slash`, `Mod+Shift+B`), zero process spawns, and
-//!    `ext-session-lock-v1` lock-screen allowlist gating (`XF86AudioRaiseVolume` allowed while
-//!    `Mod+Return`, `Mod+Shift+V`, and `Mod+Shift+P` are strictly blocked).
-//! 2. Compositor pointer hit-testing skipping `bar-tooltip` (`PanelRole::Hud`,
-//!    `PanelLayer::Overlay`, `KeyboardInteractivity::None`) positioned overlapping a bar surface,
-//!    preventing hover-oscillation flicker.
-//! 3. Live two-process `kylver-compositor` (`spawn_headless`) + GPU-free `kylver-shell` verifying
-//!    unconditional `bar-tooltip` mounting in both default and `--no-extensions` modes, startup
-//!    OSD suppression (`luau-hud` initially hidden), `Mod+6` workspace switch, `Mod+Shift+B` bar
-//!    toggle, and `Mod+Shift+P` / `Mod+Slash` opening `kylver.menu-dialog` in `power` and
-//!    `keybindings` modes.
-
 mod common;
 #[path = "hardware_keys_and_tooltips_e2e/two_process.rs"]
 mod two_process;
@@ -214,9 +199,7 @@ where
     (file, pool, buffer)
 }
 
-// ---------------------------------------------------------------------------
 // Trusted Shell Wayland Test Client (kylver_shell_manager_v1 + wl_pointer)
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct TrustedShellTestClient {
@@ -326,9 +309,7 @@ impl Dispatch<KylverShellManagerV1, ()> for TrustedShellTestClient {
 
 delegate_noop!(TrustedShellTestClient: ignore KylverShellPanelV1);
 
-// ---------------------------------------------------------------------------
 // ext-session-lock-v1 Client
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct LockTestClient {
@@ -418,9 +399,7 @@ impl Dispatch<ExtSessionLockSurfaceV1, ()> for LockTestClient {
     }
 }
 
-// ============================================================================
 // Test 1: Hardware keys, workspaces, modals & ext-session-lock-v1 gating
-// ============================================================================
 
 #[test]
 fn hardware_keys_workspaces_modals_and_lockscreen_gating_e2e() {
@@ -667,9 +646,7 @@ fn present_lock_frame(
     );
 }
 
-// ============================================================================
 // Test 2: Compositor pointer hit-testing skips `bar-tooltip` (`PanelRole::Hud`)
-// ============================================================================
 
 #[test]
 fn compositor_pointer_hit_testing_skips_bar_tooltip_hud_overlay() {
@@ -787,9 +764,7 @@ fn assert_tooltip_click_through(
     );
 }
 
-// ============================================================================
 // Test 3: Real two-process `kylver-compositor` + `kylver-shell` E2E
-// ============================================================================
 
 #[test]
 fn two_process_kylver_shell_mounts_bar_tooltip_and_dispatches_modals_workspaces_and_bar_toggle() {

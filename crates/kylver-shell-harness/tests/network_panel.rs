@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Offline network popup: scroll reachability, credential entry and VPN badges.
-
 use kylver_shell_core::BarEdge;
 use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness};

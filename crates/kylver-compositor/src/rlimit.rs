@@ -1,32 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-//! Startup `RLIMIT_NOFILE` elevation and child-process restoration.
-//!
-//! Wayland compositors hold file descriptors for every connected client socket, imported DMA-BUF,
-//! `linux-drm-syncobj` timeline, XWayland server, and out-of-process shell/Rune `memfd` ring.
-//! Under `systemd` the default soft limit is `1024`, which fd-heavy sessions can exhaust.
-//!
-//! At startup [`raise_nofile_rlimit`] raises the compositor's soft `RLIMIT_NOFILE` up to its hard
-//! limit and records the original [`Rlimit`]. Every child process spawned by the compositor should
-//! be constructed with [`command`] (or passed through [`configure_child_command`]) so a `pre_exec`
-//! hook restores the original limit before `exec`—preventing legacy `select(2)`/`FD_SETSIZE`
-//! applications or close-all-fds loops from inheriting an unusually large soft limit.
-
 use std::{ffi::OsStr, os::unix::process::CommandExt, process::Command, sync::OnceLock};
 
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use tracing::{debug, info, warn};
 
-/// Original `RLIMIT_NOFILE` recorded when [`raise_nofile_rlimit`] raised the soft limit.
-///
-/// Read in the parent thread prior to `fork` so `pre_exec` closures capture a plain `Copy`
-/// [`Rlimit`] value without touching global state or locks after `fork`.
 static ORIGINAL_NOFILE_RLIMIT: OnceLock<Rlimit> = OnceLock::new();
 
-/// Computes the raised `RLIMIT_NOFILE` target from `original`.
-///
-/// Returns `Some(raised)` with `current == maximum` when the soft limit is strictly below the hard
-/// limit, or `None` when the soft limit already matches (or exceeds) the hard limit.
 #[must_use]
 pub const fn compute_raised_nofile_limit(original: Rlimit) -> Option<Rlimit> {
     match (original.current, original.maximum) {
@@ -39,14 +19,6 @@ pub const fn compute_raised_nofile_limit(original: Rlimit) -> Option<Rlimit> {
     }
 }
 
-/// Raises the current process's soft `RLIMIT_NOFILE` to match its hard limit and remembers the
-/// pre-raise limit for child processes spawned via [`command`] or [`configure_child_command`].
-///
-/// Calling this function more than once is idempotent: once the original limit has been recorded,
-/// subsequent calls return the previously recorded [`Rlimit`] without overwriting it.
-///
-/// Returns `Some(original)` when the soft limit was raised (now or on an earlier call), or `None`
-/// if the soft limit was already at the hard limit or the kernel rejected `setrlimit`.
 pub fn raise_nofile_rlimit() -> Option<Rlimit> {
     raise_nofile_rlimit_with(&ORIGINAL_NOFILE_RLIMIT)
 }
@@ -90,15 +62,11 @@ fn raise_nofile_rlimit_with(slot: &OnceLock<Rlimit>) -> Option<Rlimit> {
     }
 }
 
-/// Returns the original `RLIMIT_NOFILE` recorded by [`raise_nofile_rlimit`], if the soft limit was
-/// raised.
 #[must_use]
 pub fn original_nofile_rlimit() -> Option<Rlimit> {
     ORIGINAL_NOFILE_RLIMIT.get().copied()
 }
 
-/// Creates a [`Command`] for `program` pre-configured via [`configure_child_command`] to restore
-/// the compositor's original `RLIMIT_NOFILE` in the child process.
 #[must_use]
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
@@ -106,8 +74,6 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     cmd
 }
 
-/// Configures `cmd` to restore the compositor's original `RLIMIT_NOFILE` in `pre_exec` if
-/// [`raise_nofile_rlimit`] previously raised the soft limit.
 pub fn configure_child_command(cmd: &mut Command) -> &mut Command {
     if let Some(original) = original_nofile_rlimit() {
         restore_nofile_rlimit_on_command(cmd, original);
@@ -115,11 +81,6 @@ pub fn configure_child_command(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// Attaches a Unix `pre_exec` hook to `cmd` that restores `RLIMIT_NOFILE` to `limit` in the child
-/// process immediately before `exec`.
-///
-/// Restoration is best-effort so a restrictive seccomp filter or externally lowered hard limit
-/// never prevents launching applications.
 #[expect(
     unsafe_code,
     reason = "std::os::unix::process::CommandExt::pre_exec is unsafe because the closure runs after fork in a potentially multi-threaded process and must be async-signal-safe"

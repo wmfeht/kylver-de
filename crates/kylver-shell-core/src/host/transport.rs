@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Adapter between the host loop and the compositor protocol.
-
 use std::os::fd::BorrowedFd;
 
 use kylver_protocol::shm_ring::FrameCommitMeta;
@@ -20,7 +18,6 @@ pub(super) struct PanelRequest {
     pub(super) layer: SurfaceLayer,
 }
 
-/// Internal transport-agnostic panel surface identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SurfaceKey {
     Wayland(ObjectId),
@@ -38,8 +35,6 @@ impl SurfaceKey {
     }
 }
 
-/// Internal abstraction over a per-panel protocol handle (`WaylandPanelHandle` in production,
-/// mock recorder in isolated unit tests).
 pub(super) trait PanelTransport {
     fn surface_key(&self) -> SurfaceKey;
     fn attach_ring(&self, memfd: BorrowedFd<'_>, byte_size: u32);
@@ -103,8 +98,6 @@ impl PanelTransport for WaylandPanelHandle {
     }
 }
 
-/// Internal abstraction over compositor protocol state (`WaylandShellState` in production,
-/// mock transport in isolated unit tests).
 pub(super) trait HostTransport {
     fn drain_events(&mut self) -> Vec<WaylandEvent>;
     fn panel_id_for_surface(&self, surface_key: &SurfaceKey) -> Option<&str>;

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Window lifecycle (add, remove, commit, hints, metadata, urgent, close) and workspace slot
-//! ordering helpers.
-
 use crate::action::InitialWindowPlacement;
 use crate::effect::Effect;
 use crate::geometry::{Rect, Size, WindowId, WindowPose, WindowSizeHints};
@@ -344,7 +341,6 @@ fn new_window_state(id: WindowId, output: OutputId, workspace: u32) -> WindowSta
     }
 }
 
-/// Promotes `id` on its destination workspace according to per-layout semantics.
 pub(crate) fn promote_window_to_primary_slot(state: &mut CompositorState, id: WindowId) {
     let Some((key, is_floating)) = state
         .windows

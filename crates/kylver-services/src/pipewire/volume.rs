@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Optimistic volume holds and coalesced wpctl writes.
 use super::{PipeWireService, PipeWireSnapshot, clamp_volume, run_wpctl, volume_to_percent};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -53,8 +52,6 @@ impl PipeWireService {
         }
     }
 
-    /// Immediately updates `node_id`'s volume in the cached snapshot (non-blocking) and coalesces
-    /// `wpctl set-volume` execution onto a single background Tokio task.
     pub fn set_volume_optimistic(
         &self,
         rt: &tokio::runtime::Handle,

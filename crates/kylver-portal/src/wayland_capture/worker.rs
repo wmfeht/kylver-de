@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Worker command and socket polling. Only this thread dispatches Wayland events.
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::{Errno, read as rustix_read, write as rustix_write},
@@ -45,7 +44,6 @@ fn duration_to_timespec(dur: Duration) -> Timespec {
     })
 }
 
-/// Drains all queued commands from `cmd_rx`. Returns `false` when the worker should shut down.
 fn drain_worker_commands(
     cmd_rx: &mut mpsc::UnboundedReceiver<WorkerCommand>,
     state: &mut CaptureClientState,
@@ -99,11 +97,6 @@ where
     ))))
 }
 
-/// Dispatches all pending Wayland events, flushes outgoing requests, and acquires a
-/// [`ReadEventsGuard`] for the next `poll()` wait.
-///
-/// Boundedly loops if `prepare_read()` returns `None` (indicating events are already buffered in
-/// `event_queue`) so the caller never enters a tight busy-spin.
 pub(super) fn prepare_read_after_dispatch<D>(
     conn: &Connection,
     event_queue: &mut EventQueue<D>,

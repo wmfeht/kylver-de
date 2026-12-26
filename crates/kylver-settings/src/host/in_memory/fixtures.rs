@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Assemble the initial desktop and device state for a headless session.
-
 use kylver_luau::{KeybindOverrides, WorkspaceLayoutConfig};
 use kylver_services::ShellConfig;
 use kylver_tokens::{SemanticTokens, ThemeSnapshot, ThemeTone, ThemeWallpaperSelection};

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Integration tests for the bundled Niri-parity `kylver.scroll` stateful Luau layout plugin
-//! driven end-to-end through [`LayoutPluginRegistry`] and [`kylver_core::reduce_with_layout`].
-
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -193,7 +190,6 @@ fn assert_tabs(strip: &TabStripSpec, ids: &[u64], active: WindowId) {
     }
 }
 
-/// Keep the temporary plugin on disk across discovery and live reloads.
 struct ScrollOverride(tempfile::TempDir);
 
 impl ScrollOverride {

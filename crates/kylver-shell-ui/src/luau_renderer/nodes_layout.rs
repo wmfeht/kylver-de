@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Recursive containers and panel headings with stable child paths.
-
 use kylver_kit::panel_ui::{
     PanelGlyph, panel_hero_styled, panel_section_header_styled, panel_separator,
 };

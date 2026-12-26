@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Settings page views for all sixteen Kylver configuration domains.
-
 pub mod app_sync;
 pub mod appearance;
 pub mod audio;

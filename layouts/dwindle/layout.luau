@@ -1,11 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
-
--- Bundled `kylver.dwindle` layout plugin.
--- Recursively splits the remaining workspace region along its longer axis (BSP / Fibonacci spiral)
--- for tiled windows, and layers pinned floating windows cleanly above the tiled layer.
-
 type Rect = {
 	x: number,
 	y: number,

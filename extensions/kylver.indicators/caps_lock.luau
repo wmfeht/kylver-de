@@ -1,10 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.indicators/caps_lock.luau
--- Transient Caps Lock alert pill wired to `shell.compositor` `keyboard_locks.caps_lock`
--- (with `xkb.caps_lock` fallback). Never revealable when inactive; non-clickable.
-
 export type RenderCtx = {
 	vertical: boolean,
 	reduce_motion: boolean,

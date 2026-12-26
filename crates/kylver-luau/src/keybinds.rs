@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Declarative keybind chord overrides (`~/.config/kylver/keybinds.toml`), validation, conflict
-//! detection, and canonical built-in keybind catalog matching `workflows/keybinds/keybinds.luau`.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -16,31 +13,21 @@ use tracing::warn;
 use crate::error::LuauError;
 use crate::universal_copy_paste::UniversalCopyPastePolicy;
 
-/// Default window resize step in logical pixels when not overridden in `keybinds.toml`.
 pub const DEFAULT_RESIZE_STEP_PX: i32 = 64;
-/// Minimum allowed window resize step in logical pixels.
 pub const MIN_RESIZE_STEP_PX: i32 = 16;
-/// Maximum allowed window resize step in logical pixels.
 pub const MAX_RESIZE_STEP_PX: i32 = 160;
 
-/// Settings UI grouping category for standard declarative keybind actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KeybindCategory {
-    /// Desktop shell surfaces, launcher, wallpaper, capture, and core apps.
     ShellApps,
-    /// Window lifecycle, overview, floating/fullscreen, focus, and tiling controls.
     WindowsLayout,
-    /// Workspace switching and session exit.
     WorkspacesSession,
-    /// Audio volume/mute, MPRIS2 media transport, and display/keyboard brightness keys.
     HardwareMedia,
-    /// System utility modals, notifications, bar visibility, and keybind cheatsheet.
     SystemOverlays,
 }
 
 impl KeybindCategory {
-    /// All keybind categories in canonical display order.
     pub const ALL: [Self; 5] = [
         Self::ShellApps,
         Self::WindowsLayout,
@@ -49,7 +36,6 @@ impl KeybindCategory {
         Self::SystemOverlays,
     ];
 
-    /// Human-readable section title for this category.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -62,25 +48,15 @@ impl KeybindCategory {
     }
 }
 
-/// Metadata descriptor for a canonical built-in declarative keybind action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeybindSpec {
-    /// Stable action identifier passed to `kylver.chord(id, default_chord)` in `keybinds.luau`.
     pub id: &'static str,
-    /// Settings UI grouping category.
     pub category: KeybindCategory,
-    /// Short human-readable title shown in Settings.
     pub label: &'static str,
-    /// Concise secondary description of the action.
     pub description: &'static str,
-    /// Default key chord string matching `workflows/keybinds/keybinds.luau`.
     pub default_chord: &'static str,
-    /// Additional default alias chords bound in `workflows/keybinds/keybinds.luau`.
     pub default_aliases: &'static [&'static str],
-    /// Whether this binding may fire while `ext-session-lock-v1` is active (subject to user
-    /// `[lockscreen]` configuration in `keybinds.toml`).
     pub allow_when_locked: bool,
-    /// Whether holding the key repeats this action continuously.
     pub repeatable: bool,
 }
 
@@ -120,9 +96,6 @@ const fn resize_key(
     }
 }
 
-/// Canonical catalog of standard built-in keybinds exposed for declarative chord rebinding.
-///
-/// Each primary chord mirrors the bundled workflow across all layouts.
 pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
     // Shell & Apps
     KeybindSpec {
@@ -699,22 +672,16 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
     },
 ];
 
-/// Looks up a built-in [`KeybindSpec`] by canonical action ID.
 #[must_use]
 pub fn builtin_keybind_by_id(id: &str) -> Option<&'static KeybindSpec> {
     BUILTIN_KEYBINDS.iter().find(|spec| spec.id == id)
 }
 
-/// User policy controlling which hardware keybind groups remain active while `ext-session-lock-v1`
-/// is engaged (`[lockscreen]` in `~/.config/kylver/keybinds.toml`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LockscreenKeybindPolicy {
-    /// Permit audio volume and mute keys while locked (default: `true`).
     pub allow_audio_keys: bool,
-    /// Permit MPRIS2 media transport keys while locked (default: `true`).
     pub allow_media_keys: bool,
-    /// Permit display and keyboard brightness keys while locked (default: `true`).
     pub allow_brightness_keys: bool,
 }
 
@@ -729,7 +696,6 @@ impl Default for LockscreenKeybindPolicy {
 }
 
 impl LockscreenKeybindPolicy {
-    /// Returns `true` when all lock-screen keybind policy flags match their defaults.
     #[must_use]
     pub const fn is_default(&self) -> bool {
         self.allow_audio_keys && self.allow_media_keys && self.allow_brightness_keys
@@ -743,36 +709,25 @@ impl LockscreenKeybindPolicy {
     }
 }
 
-/// Sparse declarative keybind chord overrides loaded from `~/.config/kylver/keybinds.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeybindOverrides {
-    /// Optional override for the incremental window resize step in logical pixels (`16..=160`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resize_step_px: Option<i32>,
-    /// Lock-screen hardware keybind allowlist policy (`[lockscreen]`).
     #[serde(default, skip_serializing_if = "LockscreenKeybindPolicy::is_default")]
     pub lockscreen: LockscreenKeybindPolicy,
     #[serde(default, skip_serializing_if = "UniversalCopyPastePolicy::is_default")]
     pub universal_copy_paste: UniversalCopyPastePolicy,
-    /// Map of canonical action ID (e.g. `"launcher_toggle"`) to overridden chord string
-    /// (e.g. `"Mod+D"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bindings: BTreeMap<String, String>,
 }
 
 impl KeybindOverrides {
-    /// Resolves the default user path (`$XDG_CONFIG_HOME/kylver/keybinds.toml` or
-    /// `~/.config/kylver/keybinds.toml`).
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
         default_keybinds_path()
     }
 
-    /// Parses [`KeybindOverrides`] from a TOML string and normalizes fields.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::KeybindsParse`] if the TOML syntax or types are invalid.
     pub fn from_toml_str(raw: &str) -> Result<Self, LuauError> {
         let parsed: Self = toml::from_str(raw).map_err(|source| LuauError::KeybindsParse {
             path: PathBuf::from("<inline>"),
@@ -781,10 +736,6 @@ impl KeybindOverrides {
         Ok(parsed.normalized())
     }
 
-    /// Serializes these overrides to pretty-printed TOML with a trailing newline.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::KeybindsSerialize`] if TOML serialization fails.
     pub fn to_toml_string_pretty(&self) -> Result<String, LuauError> {
         let mut text = toml::to_string_pretty(self)?;
         if !text.is_empty() && !text.ends_with('\n') {
@@ -793,12 +744,6 @@ impl KeybindOverrides {
         Ok(text)
     }
 
-    /// Loads `keybinds.toml` from `path`, returning `Ok(KeybindOverrides::default())` when the
-    /// file does not exist yet.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::Io`] or [`LuauError::KeybindsParse`] if reading or parsing an
-    /// existing file fails.
     pub fn load_from_path(path: &Path) -> Result<Self, LuauError> {
         if !path.is_file() {
             return Ok(Self::default());
@@ -814,8 +759,6 @@ impl KeybindOverrides {
         Ok(parsed.normalized())
     }
 
-    /// Loads `keybinds.toml` from [`default_keybinds_path`], falling back to defaults if absent
-    /// or malformed.
     #[must_use]
     pub fn load_default() -> Self {
         let Some(path) = default_keybinds_path() else {
@@ -834,20 +777,12 @@ impl KeybindOverrides {
         }
     }
 
-    /// Persists a normalized copy of `self` atomically to `path` via a unique sibling temporary
-    /// file + `sync_all` + POSIX rename so live watchers never see partial writes.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::KeybindsSerialize`] or [`LuauError::Io`] if serialization or atomic
-    /// disk persistence fails.
     pub fn save_atomic(&self, path: &Path) -> Result<(), LuauError> {
         let normalized = self.clone().normalized();
         let text = normalized.to_toml_string_pretty()?;
         write_file_atomic(path, text.as_bytes())
     }
 
-    /// Returns a normalized copy with `resize_step_px` clamped into `16..=160` and all
-    /// `bindings` keys/values trimmed (dropping empty keys or values).
     #[must_use]
     pub fn normalized(mut self) -> Self {
         self.resize_step_px = self
@@ -866,8 +801,6 @@ impl KeybindOverrides {
         self
     }
 
-    /// Returns `true` when no resize step override, lockscreen override, or chord overrides are
-    /// present.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.resize_step_px.is_none()
@@ -883,8 +816,6 @@ impl KeybindOverrides {
         (!trimmed.is_empty() && validate_chord(trimmed).is_ok()).then_some(trimmed)
     }
 
-    /// Returns the effective chord string for `action_id`: the trimmed user override when present
-    /// and valid under [`validate_chord`], or `default_chord` otherwise.
     #[must_use]
     pub fn effective_chord<'a>(&'a self, action_id: &str, default_chord: &'a str) -> &'a str {
         self.valid_override(action_id).unwrap_or(default_chord)
@@ -928,8 +859,6 @@ impl KeybindOverrides {
     }
 }
 
-/// Resolves the default user `keybinds.toml` path (`$XDG_CONFIG_HOME/kylver/keybinds.toml` or
-/// `~/.config/kylver/keybinds.toml`).
 #[must_use]
 pub fn default_keybinds_path() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -939,11 +868,6 @@ pub fn default_keybinds_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".config/kylver/keybinds.toml"))
 }
 
-/// Validates and parses a keybind chord string via [`KeyChord::parse`].
-///
-/// # Errors
-/// Returns [`LuauError::InvalidKeyChord`] if `chord` is empty, omits a key name, or contains
-/// malformed tokens.
 pub fn validate_chord(chord: &str) -> Result<KeyChord, LuauError> {
     let trimmed = chord.trim();
     if trimmed.is_empty() {
@@ -958,8 +882,6 @@ pub fn validate_chord(chord: &str) -> Result<KeyChord, LuauError> {
     })
 }
 
-/// Formats a normalized [`KeyChord`] into a deterministic human-readable canonical string
-/// (e.g. `"Mod+Shift+W"`, `"Print"`).
 #[must_use]
 pub fn format_key_chord(chord: &KeyChord) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(4);
@@ -1036,12 +958,6 @@ fn is_function_key(name: &str) -> bool {
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Detects colliding effective chords across `catalog` when `overrides` are applied.
-///
-/// Chords are compared after canonical [`KeyChord::parse`] normalization (so `"Mod+Enter"` and
-/// `"Mod+Return"` or `"mod+d"` and `"Mod+D"` are detected as collisions). Returns a map from the
-/// canonical formatted chord string to the list of colliding action IDs (only chords bound to 2 or
-/// more actions are included).
 #[must_use]
 pub fn detect_conflicts(
     catalog: &[KeybindSpec],

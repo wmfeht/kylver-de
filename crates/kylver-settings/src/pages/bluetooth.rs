@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bluetooth page — BlueZ adapter power & discoverability, device discovery scan, paired devices
-//! with battery pills, trust toggles & two-step removal, and nearby device pairing.
-
 use std::cmp::Ordering;
 
 use kylver_kit::{IconName, KylverLook};
@@ -23,7 +20,6 @@ use crate::state::{
 mod nearby;
 use nearby::{discovery_toggle_button, empty_row_with_action, nearby_heading, nearby_section};
 
-/// Searchable keywords for global settings search across the Bluetooth page.
 pub const SEARCH_KEYWORDS: &str = "bluetooth bt bluez adapter powered discoverable scan discovery paired nearby devices connect disconnect pair trust trusted remove headset headphones audio speaker keyboard mouse battery rssi signal";
 
 const ADAPTER_SUMMARY_META: SearchMeta = SearchMeta::new(
@@ -129,8 +125,6 @@ fn adapter_or_device_matches(
             .any(|dev| device_matches_query(dev, query))
 }
 
-/// Resolves a BlueZ freedesktop device icon hint (e.g. `"audio-headphones"`, `"input-keyboard"`,
-/// `"input-mouse"`) to a Lucide [`IconName`].
 #[must_use]
 pub fn device_icon(icon: Option<&str>) -> IconName {
     match icon.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -141,8 +135,6 @@ pub fn device_icon(icon: Option<&str>) -> IconName {
     }
 }
 
-/// Filters paired or trusted Bluetooth devices sorted connected-first, then alphabetically by
-/// display name.
 #[must_use]
 pub fn paired_devices(devices: &[BluetoothDevice]) -> Vec<&BluetoothDevice> {
     let mut paired: Vec<&BluetoothDevice> =
@@ -155,8 +147,6 @@ pub fn paired_devices(devices: &[BluetoothDevice]) -> Vec<&BluetoothDevice> {
     paired
 }
 
-/// Filters nearby discoverable Bluetooth devices (excluding paired, trusted, and blocked devices)
-/// sorted by RSSI descending (strongest signal first), then alphabetically by display name.
 #[must_use]
 pub fn nearby_devices(devices: &[BluetoothDevice]) -> Vec<&BluetoothDevice> {
     let mut nearby: Vec<&BluetoothDevice> = devices

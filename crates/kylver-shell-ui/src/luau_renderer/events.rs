@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Input and layout event bindings and their Luau payloads.
-
 use kylver_luau::{ActionBinding, ActionRef};
 use rune::el::PointerPress;
 use rune::{Cursor, Drag, El, Key, KeyEvent, Phase, Tx, WheelEvent};
@@ -11,7 +9,6 @@ use std::sync::{Arc, Mutex};
 
 use super::{LuauHostTarget, RenderViewCtx, finite_or, tooltip::attach_hover_and_tooltip};
 
-/// Control press handlers own the action and dispatch target across view rebuilds.
 pub(super) struct ControlPress {
     action: Option<ActionRef>,
     sink: Arc<dyn super::LuauActionSink>,
@@ -45,15 +42,8 @@ impl ControlPress {
     }
 }
 
-/// Default pixel threshold per discrete wheel step in [`WheelAccumulator`].
-///
-/// A single standard Wayland mouse wheel detent delivers `15.0` logical pixels (`v120 = 120`),
-/// so `12.0` ensures every single click emits one immediate step while keeping high-resolution
-/// touchpads responsive without over-stepping.
 pub const DEFAULT_WHEEL_STEP_PX: f32 = 12.0;
 
-/// Accumulates smooth touchpad/wheel pixel deltas into discrete integer ticks for Luau
-/// `on_wheel` handlers.
 #[derive(Clone, Debug)]
 pub struct WheelAccumulator {
     accum_x: f32,
@@ -68,7 +58,6 @@ impl Default for WheelAccumulator {
 }
 
 impl WheelAccumulator {
-    /// Creates a new [`WheelAccumulator`] emitting one step per `step_px` logical pixels.
     #[must_use]
     pub fn new(step_px: f32) -> Self {
         Self {
@@ -82,7 +71,6 @@ impl WheelAccumulator {
         }
     }
 
-    /// Feeds `(dx, dy)` pixel deltas and returns `(steps_x, steps_y)` discrete ticks.
     pub fn accumulate(&mut self, dx: f32, dy: f32) -> (i32, i32) {
         if dx.is_finite() {
             self.accum_x += dx;
@@ -112,14 +100,12 @@ impl WheelAccumulator {
         self.accumulate(finite_or(ev.dx, 0.0), finite_or(ev.dy, 0.0))
     }
 
-    /// Resets any fractional remainder back to zero.
     pub const fn reset(&mut self) {
         self.accum_x = 0.0;
         self.accum_y = 0.0;
     }
 }
 
-/// Fractional wheel motion for one surface, keyed by the rendered element identity.
 #[derive(Default)]
 pub struct WheelState {
     slots: Mutex<HashMap<String, WheelSlot>>,
@@ -132,7 +118,6 @@ struct WheelSlot {
 }
 
 impl WheelState {
-    /// Forget motion from a dismissed modal even if the next one reuses the same keys.
     pub(crate) fn clear(&self) {
         self.slots
             .lock()
@@ -150,7 +135,6 @@ impl WheelState {
         Arc::clone(&slot.accumulator)
     }
 
-    /// Drop remainders for handlers that disappeared, including previous modal generations.
     pub fn finish_frame(&self) {
         self.slots
             .lock()
@@ -369,8 +353,6 @@ fn wheel_direction(sx: i32, sy: i32) -> &'static str {
     }
 }
 
-/// Merges a static [`kylver_luau::ActionRef::payload`] with dynamic runtime event fields (runtime keys override
-/// colliding keys when both are JSON objects).
 #[must_use]
 pub fn merge_event_payload(base: Option<&Value>, event: Value) -> Value {
     match (base, event) {
@@ -385,7 +367,6 @@ pub fn merge_event_payload(base: Option<&Value>, event: Value) -> Value {
     }
 }
 
-/// Converts a [`rune::KeyEvent`] into a human-readable key name string for Luau key handlers.
 #[must_use]
 pub fn describe_key(ev: &KeyEvent) -> String {
     match &ev.key {
@@ -408,13 +389,11 @@ pub fn describe_key(ev: &KeyEvent) -> String {
     }
 }
 
-/// Serializes a [`rune::KeyEvent`] into the JSON payload expected by Luau `on_key` / `on_modal_key`.
 #[must_use]
 pub fn key_event_to_json(ev: &KeyEvent) -> Value {
     key_event_to_json_with_repeat(ev, false)
 }
 
-/// Serializes a [`rune::KeyEvent`] plus explicit `repeat` flag into JSON.
 #[must_use]
 pub fn key_event_to_json_with_repeat(ev: &KeyEvent, repeat: bool) -> Value {
     let text_val = match &ev.key {

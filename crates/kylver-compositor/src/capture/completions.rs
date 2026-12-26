@@ -1,27 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-//! Worker completions and compositor-thread clipboard publication.
-
 use super::{AsyncCaptureCompletion, CaptureManager, KylverState};
 use kylver_protocol::ipc::CaptureEventPayload;
 use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
 
 impl CaptureManager {
-    /// Drains async completion messages from PNG encoder and `ffmpeg` writer threads without
-    /// publishing clipboard payloads (reporting `copied_to_clipboard = false` for standalone
-    /// manager callers).
-    ///
-    /// Compositor threads should call [`KylverState::poll_capture_completions`] (which delegates
-    /// to [`KylverState::drain_capture_completions`] and publishes PNG screenshots natively via
-    /// [`KylverState::publish_compositor_clipboard`]).
     pub fn poll_completions(&mut self) -> Vec<CaptureEventPayload> {
         self.poll_completions_with_clipboard(|_| false)
     }
 
-    /// Drains async completion messages from PNG encoder and `ffmpeg` writer threads, invoking
-    /// `publish_clipboard` for any screenshot requesting clipboard publication and reporting the
-    /// exact boolean result in [`CaptureEventPayload::ScreenshotSaved::copied_to_clipboard`].
     pub fn poll_completions_with_clipboard<F>(
         &mut self,
         mut publish_clipboard: F,
@@ -122,9 +110,6 @@ impl CaptureManager {
 }
 
 impl KylverState {
-    /// Drains async capture completions on the compositor thread, publishing screenshot PNG bytes
-    /// natively via [`Self::publish_compositor_clipboard`] before returning [`CaptureEventPayload`]
-    /// notifications for `kylver-shell`.
     pub fn drain_capture_completions(&mut self) -> Vec<CaptureEventPayload> {
         let raw = self.capture.drain_raw_completions();
         let mut events = Vec::with_capacity(raw.len());

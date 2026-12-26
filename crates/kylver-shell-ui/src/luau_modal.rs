@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Standalone Luau modal overlay surface ([`LuauModalSurface`]) with [`KeyboardMode::Exclusive`],
-//! dimmed backdrop scrim, outside-click and Escape dismissal, [`kylver_luau::ModalPlacement`] geometry, and
-//! [`kylver_luau::ModalChrome`] framing.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -23,7 +19,6 @@ use crate::luau_renderer::{
     default_image_cache, key_event_to_json, render_view_node,
 };
 
-/// Slices subscribed to by [`LuauModalSurface`].
 pub const LUAU_MODAL_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 
 mod command;
@@ -58,8 +53,6 @@ impl Default for CachedModalContext {
     }
 }
 
-/// Exclusive-keyboard modal overlay surface (`panel_id = "luau-modal"`) rendering the currently
-/// active [`kylver_luau::ExtensionKind::Modal`] extension.
 pub struct LuauModalSurface {
     extensions: Arc<Mutex<ExtensionManager>>,
     active_modal: ActiveModalState,
@@ -82,7 +75,6 @@ impl std::fmt::Debug for LuauModalSurface {
 }
 
 impl LuauModalSurface {
-    /// Creates a new [`LuauModalSurface`] wired to shared extension and modal state.
     #[must_use]
     pub fn new(
         extensions: Arc<Mutex<ExtensionManager>>,
@@ -103,9 +95,6 @@ impl LuauModalSurface {
         }
     }
 
-    /// Synchronizes `last_active_ext` against `next_ext`, deterministically clearing
-    /// [`Self::image_pool`] and wheel motion whenever an active modal closes or switches to a
-    /// different modal (`Some(a) -> Some(b)`).
     fn sync_image_pool_for_modal(&self, next_ext: Option<&str>) {
         let mut last = self
             .last_active_ext

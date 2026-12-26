@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Core state model (`SettingsState`), navigation (`SettingsPage`), live [`KylverLook`]
-//! synchronization, and mutation helpers for Kylver Desktop Settings.
-
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -67,38 +64,23 @@ pub use sync::{
     target_has_conflict,
 };
 
-/// Duration in seconds before unconfirmed display configuration changes automatically revert.
 pub const DISPLAY_REVERT_TIMEOUT_SECS: u8 = 15;
 
-/// Active 15-second safety countdown after applying display changes so an unsupported mode or
-/// layout automatically reverts if unconfirmed.
 #[derive(Clone, Debug)]
 pub struct DisplayRevertPending {
-    /// Output layout snapshot captured immediately before applying the staged draft.
     pub previous_outputs: Vec<OutputSummary>,
-    /// Whole seconds remaining before automatic revert triggers (`0..=15`).
     pub remaining_secs: u8,
-    /// Timestamp of the last countdown tick (or initial apply).
     pub last_tick: Instant,
-    /// Connectors currently awaiting compositor-authoritative HDR confirmation.
     pub compositor_hdr_outputs: BTreeSet<String>,
-    /// Outputs whose non-HDR editable fields already differed from `previous_outputs` during an
-    /// active unconfirmed countdown before entering `compositor_hdr_outputs`.
     pub pre_hdr_local_revert_outputs: BTreeSet<String>,
-    /// Whether unconfirmed local non-HDR display edits remain pending (`false` when mirroring a
-    /// purely compositor-initiated HDR confirmation).
     pub has_local_non_hdr_changes: bool,
 }
 
-/// Polarity filter for the Appearance Theme Library.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeFilter {
-    /// Show both light and dark themes.
     #[default]
     All,
-    /// Show only light themes.
     Light,
-    /// Show only dark themes.
     Dark,
 }
 
@@ -178,227 +160,131 @@ pub(crate) struct HardwareOps {
     pub(crate) network: network::NetworkDeviceOpsState,
 }
 
-/// Complete application state owned by `CpuPanelRuntime<SettingsState>`.
 pub struct SettingsState {
-    /// Decoupled host bridge (`LiveSettingsHost` in production, `InMemorySettingsHost` in tests).
     pub host: Arc<dyn KylverSettingsHost>,
-    /// Live derived visual look bundle (`KylverLook::from_tokens_with_focus`).
     pub look: KylverLook,
-    /// Unmodified active palette, also used as the starting point for App Sync previews.
     pub theme_snapshot: ThemeSnapshot,
-    /// Cached Theme Library entries (built-in + custom `.toml` themes).
     pub theme_catalog: Vec<ThemeCatalogEntry>,
-    /// Cached `shell.toml` configuration.
     pub shell_config: ShellConfig,
-    /// Cached `pins.toml` entries.
     pub pinned_items: Vec<PinnedItemSummary>,
-    /// Cached window decoration packs.
     pub decorations: Vec<DecorationPackSummary>,
     pub layouts: Vec<LayoutPluginSummary>,
     pub workspace_layouts: WorkspaceLayoutConfig,
-    /// Cached declarative keybind entries with conflict markers.
     pub keybinds: Vec<KeybindEntry>,
-    /// Cached window resize step in logical pixels.
     pub resize_step_px: i32,
-    /// Cached lock-screen hardware keybind allowlist policy (`[lockscreen]` in `keybinds.toml`).
     pub lockscreen_keybind_policy: LockscreenKeybindPolicy,
     pub universal_copy_paste_policy: UniversalCopyPastePolicy,
-    /// Cached shell extension descriptors.
     pub extensions: Vec<ExtensionSettingsDescriptor>,
-    /// Cached programmatic `.luau` config entries.
     pub luau_configs: Vec<LuauConfigEntry>,
-    /// Cached runtime and filesystem diagnostics.
     pub diagnostics: SettingsDiagnostics,
     pub config_health: ConfigHealth,
-    /// Cached `input.toml` config, discovered cursor themes, and live compositor input devices.
     pub input_config: InputConfigSnapshot,
-    /// Cached display outputs, Night Light settings, backlight, and DDC/CI brightness.
     pub displays: DisplaysSnapshot,
-    /// Active optimistic brightness holds preventing stale readbacks from snapping sliders back.
     pub(crate) brightness_holds: BTreeMap<displays::BrightnessHoldKey, displays::BrightnessHold>,
-    /// Cached HDR defaults, calibration, capture settings, window rules, and presets.
     pub hdr: HdrSettingsSnapshot,
     pub(crate) calibration_owns_stay_awake: bool,
-    /// Search filter input for the Per-Window HDR Profiles accordion.
     pub hdr_windows_query: TextEdit,
-    /// Currently expanded row key in the Per-Window HDR Profiles accordion (`rule:<id>` or `win:<id>`).
     pub selected_hdr_rule_id: Option<String>,
-    /// Whether the inline `"+ Add Window Profile"` creator form is expanded.
     pub hdr_add_profile_open: bool,
     pub hdr_installed_apps: Vec<DesktopApp>,
-    /// Whether a newly created custom HDR profile scopes to the selected output.
     pub hdr_draft_output_scoped: bool,
     pub window_rules: Vec<WindowRuleSummary>,
     pub transparency_add_open: bool,
     pub transparency_draft: TransparencyRuleDraft,
-    /// Post-layout scroll anchor key drained in [`Self::poll`] / focus handling.
     pub pending_scroll_target: Option<String>,
-    /// Cached NetworkManager devices, Wi-Fi networks, saved profiles, VPNs, and link metadata.
     pub network: NetworkSettingsSnapshot,
-    /// Cached BlueZ adapter and paired/nearby Bluetooth devices.
     pub bluetooth: BluetoothSnapshot,
-    /// Cached PipeWire sinks, sources, application streams, and live microphone peak meter.
     pub audio: PipeWireSnapshot,
-    /// Cached UPower battery, power profiles, charge-limit, stay-awake, and idle monitor state.
     pub power_lock: PowerLockSnapshot,
-    /// Whether the Power & Lock active sleep-inhibitor list is expanded beyond its preview limit.
     pub power_inhibitors_expanded: bool,
-    /// Cached XDG autostart `.desktop` applications.
     pub autostart_entries: Vec<AutostartEntry>,
-    /// Master toggle controlling whether external theme/settings sync is enabled.
     pub sync_enabled: bool,
-    /// Whether changes to theme, input, wallpaper, or sync config automatically run sync.
     pub sync_auto: bool,
-    /// Global Strata-style [`ThemeTone`] applied to external sync targets without an override.
     pub sync_global_tone: ThemeTone,
-    /// Discovered external sync plugin descriptors with RuneShell schemas and live statuses.
     pub sync_targets: Vec<SyncPluginDescriptor>,
-    /// Explicitly opened App Sync drawer, if any.
     pub selected_sync_target: Option<String>,
-    /// Search revision for which the user closed the automatic App Sync result.
     pub(crate) collapsed_sync_search: Option<u64>,
-    /// Most recent dry-run preview report containing unified diffs, GSettings, and reload hooks.
     pub sync_preview: Option<SyncPreviewReport>,
-    /// Whether the inline/modal dry-run diff preview panel is currently open.
     pub sync_preview_modal_open: bool,
     pub expanded_sync_diffs: BTreeSet<(String, usize)>,
-    /// Status toast / banner message shown after Sync Now, Revert, Reset, or Reducer edits.
     pub sync_feedback: Option<String>,
     pub sync_revert_conflict: Option<SyncRevertConflict>,
     pub sync_write_confirm: Option<SyncWriteConfirm>,
 
-    /// Whether the `xdg_toplevel` window currently has compositor activation.
     pub window_active: bool,
-    /// Active left-rail settings page.
     pub page: SettingsPage,
-    /// Global cross-page search query input.
     pub search_query: TextEdit,
-    /// Theme Library search filter input.
     pub theme_query: TextEdit,
-    /// Theme Library light/dark filter.
     pub theme_filter: ThemeFilter,
     pub wallpaper_target_output: Option<String>,
     pub(crate) wallpaper_hdr_cache: (Option<String>, bool),
-    /// Identifier of any currently open `choice_menu` popover.
     pub open_choice: Option<String>,
-    /// Action ID currently recording a new keybind chord (used by Page 5).
     pub recording_keybind: Option<String>,
-    /// Monotonic counter incremented whenever a keybind capture button is pressed so pointer
-    /// releases outside any capture button can cancel recording cleanly.
     pub(crate) recording_generation: u64,
-    /// Armed on pointer release while recording; cleared if a capture button handles the click
-    /// during Rune's frame step, otherwise cancels recording immediately afterward.
     pub(crate) pending_recording_cancel: Option<u64>,
-    /// Explicitly opened extension drawer, including jumps from the Bar page.
     pub selected_extension_id: Option<String>,
-    /// Search revision for which the user closed the automatic extension result.
     pub(crate) collapsed_extension_search: Option<u64>,
     pub selected_layout_id: Option<String>,
     pub(crate) collapsed_layout_search: Option<u64>,
-    /// Expanded Luau traceback panels keyed by extension ID.
     pub expanded_tracebacks: BTreeSet<String>,
-    /// Two-step reset-all confirmation state (used by Page 8).
     pub confirm_reset_all: bool,
     pub reset_selection: ResetSelection,
     pub confirm_reset_bar: bool,
 
-    /// Connector name currently selected on the Displays & Color page.
     pub selected_display_connector: Option<String>,
-    /// Staged multi-monitor layout & mode draft edited before clicking `"Apply Display Changes"`.
     pub display_draft_outputs: Vec<OutputSummary>,
-    /// Active 15-second revert countdown after applying display changes.
     pub display_revert_pending: Option<DisplayRevertPending>,
-    /// Transient layout and drag state for the Displays arrangement canvas.
     pub display_canvas_state: MonitorCanvasState,
-    /// Transient layout geometry and active drag session for the Bar 5-zone widget builder.
     pub bar_widget_drag: BarWidgetDragState,
-    /// Transient layout geometry and active drag session for Launcher pinned-item reordering.
     pub pinned_item_drag: PinnedItemDragState,
-    /// Selected XKB layout code staged in the Input page's layout-picker menu.
     pub selected_xkb_layout_add: Option<String>,
-    /// Secured Wi-Fi SSID whose inline passphrase prompt is currently expanded.
     pub wifi_passphrase_target_ssid: Option<String>,
-    /// Draft passphrase string for [`Self::wifi_passphrase_target_ssid`].
     pub wifi_passphrase_draft: String,
-    /// Paired Bluetooth device MAC address awaiting two-step removal confirmation.
     pub bluetooth_remove_confirm_addr: Option<String>,
     pub network_forget_confirm_uuid: Option<String>,
     pub(crate) hardware_ops: HardwareOps,
     pub startup: StartupUiState,
     pub startup_app_picker: StartupAppPickerState,
 
-    /// Searchable Interface (`sans`) font picker state.
     pub font_picker_sans: FontPickerState,
-    /// Searchable Monospace (`mono`) font picker state.
     pub font_picker_mono: FontPickerState,
 
-    /// Inner spacing between adjacent tiled windows (`0–64 px`) slider + field.
     pub window_inner_gap: SliderFieldState,
-    /// Outer spacing between tiled windows and screen edges (`0–64 px`) slider + field.
     pub window_outer_gap: SliderFieldState,
-    /// Corner roundness (`0–200%`) numeric stepper.
     pub roundness_field: NumberFieldState,
-    /// Base corner radius (`0–16 px`) numeric stepper.
     pub base_radius_field: NumberFieldState,
-    /// Expanded scrollbar hover width (`6–24 px`) slider + field.
     pub scrollbar_hover_width: SliderFieldState,
-    /// Background transparency (`0–100%`) slider + field.
     pub bg_transparency: SliderFieldState,
-    /// Raised surface transparency (`0–100%`) slider + field.
     pub raised_transparency: SliderFieldState,
-    /// Frosted backdrop blur (`0–64 px`) slider + field.
     pub backdrop_blur: SliderFieldState,
-    /// Unfocused transparency multiplier (`0.00–2.00×`) slider + field.
     pub unfocused_multiplier: SliderFieldState,
-    /// Accent glow blur (`0–48 px`) slider + field.
     pub glow_blur: SliderFieldState,
-    /// Accent glow spread (`-12..24 px`) slider + field.
     pub glow_spread: SliderFieldState,
-    /// Drop shadow blur (`0–48 px`) slider + field.
     pub shadow_blur: SliderFieldState,
-    /// Drop shadow spread (`-12..24 px`) slider + field.
     pub shadow_spread: SliderFieldState,
-    /// Drop shadow vertical offset (`-24..24 px`) slider + field.
     pub shadow_offset_y: SliderFieldState,
-    /// Menu backdrop dimming (`0–100%`) slider + field.
     pub menu_backdrop_dim: SliderFieldState,
-    /// Workspace slide gap (`0–128 px`) slider + field.
     pub workspace_slide_gap: SliderFieldState,
-    /// Bar height scale (`0.50–2.00×`) slider + field.
     pub bar_height_scale: SliderFieldState,
 
     pub(crate) nav: NavState,
-    /// Left-rail navigation viewport scrollbar.
     pub rail_bar: ScrollBar,
-    /// Main page viewport scrollbar.
     pub page_bar: ScrollBar,
-    /// Theme Library inner viewport scrollbar.
     pub theme_bar: ScrollBar,
-    /// App Sync dry-run diff preview inner viewport scrollbar.
     pub sync_preview_bar: ScrollBar,
 
-    /// Keyed text input state map for dynamic settings rows.
     pub text_edits: HashMap<String, TextEdit>,
-    /// Keyed transient draft text inputs.
     pub draft_edits: HashMap<String, TextEdit>,
-    /// Keyed dynamic slider states for schema controls.
     pub slider_fields: HashMap<String, SliderFieldState>,
 
-    /// Error banner shown at the top of the page when persistence or IPC fails.
     pub save_error: Option<String>,
-    /// Informational banner shown after editor launches, reloads, or resets.
     pub status_banner: Option<String>,
-    /// Last per-subsystem outcome from [`Self::reload_all`].
     pub last_reload_report: Option<ReloadAllReport>,
-    /// Set to `true` when the user closes the window (`Esc` or close button) so the Wayland
-    /// `calloop` event loop exits cleanly.
     pub should_close: bool,
-    /// Set to `true` when typography families changed externally and need `Tx::set_font_families`.
     pub pending_font_sync: bool,
 }
 
 impl SettingsState {
-    /// Creates a new [`SettingsState`] populated from `host` and opened on `initial_target`.
     #[must_use]
     pub fn new(host: Arc<dyn KylverSettingsHost>, initial_target: impl Into<PageTarget>) -> Self {
         let (theme_snapshot, shell_config) = (host.theme_snapshot(), host.shell_config());
@@ -545,9 +431,6 @@ impl SettingsState {
         self.nav.page_scroll.clear_awaiting_sync();
     }
 
-    /// Applies a cold- or hot-launch [`PageTarget`], clearing global search whenever `section` is
-    /// specified, pre-selecting the requested (or first HDR-capable) display connector, and arming
-    /// [`Self::pending_scroll_target`].
     pub fn apply_page_target(&mut self, target: &PageTarget) {
         if target.section.is_some() {
             self.search_query.clear();
@@ -579,8 +462,6 @@ impl SettingsState {
         }
     }
 
-    /// Computes the live [`PanelGlassSpec`] emitted on `kylver_rune_surface_v1.commit_frame` so
-    /// the compositor applies frosted-glass backdrop blur and opacity behind the settings window.
     #[must_use]
     pub fn glass_spec(&self) -> PanelGlassSpec {
         let t = &self.look.transparency;
@@ -599,7 +480,6 @@ impl SettingsState {
         }
     }
 
-    /// Closes both Interface and Monospace font picker popovers.
     pub fn close_font_pickers(&mut self) {
         self.font_picker_sans.close();
         self.font_picker_mono.close();
@@ -617,7 +497,6 @@ impl SettingsState {
         self.set_rail_collapsed(!self.nav.rail.collapsed);
     }
 
-    /// Starts a bar widget pointer drag session for `widget_id` originating at `(zone, index)`.
     #[expect(
         clippy::too_many_arguments,
         reason = "drag press captures source identity, window coordinates, and preview width"
@@ -649,7 +528,6 @@ impl SettingsState {
         });
     }
 
-    /// Switches active page and dismisses open popovers, inline forms, and keybind recording.
     pub fn navigate_to(&mut self, page: SettingsPage) {
         let page_changed = self.page != page;
         if page_changed {
@@ -698,7 +576,6 @@ impl SettingsState {
         self.sync_preview_bar.release();
     }
 
-    /// Jumps directly to the Extensions page with `ext_id` selected (used by Bar zone gear icons).
     pub fn open_extension_settings(&mut self, ext_id: &str) {
         self.search_query.clear();
         self.select_extension(ext_id);
@@ -720,8 +597,6 @@ impl SettingsState {
         Some(first_id)
     }
 
-    /// Updates compositor window activation state so the unfocused transparency multiplier applies
-    /// live.
     pub fn set_window_active(&mut self, active: bool) {
         if self.window_active == active {
             return;
@@ -735,8 +610,6 @@ impl SettingsState {
         self.rebuild_look();
     }
 
-    /// Applies the active typography families to Rune via `Tx::set_font_families`, preserving
-    /// registered Nerd Font fallbacks when supplied by the host.
     pub fn sync_font_families(&self, tx: &mut Tx) {
         let sans = self.theme_snapshot.tokens.typography.sans.as_str();
         let mono = self.theme_snapshot.tokens.typography.mono.as_str();
@@ -750,7 +623,6 @@ impl SettingsState {
         }
     }
 
-    /// Refreshes all host snapshots, rebuilds [`Self::look`], and syncs numeric/slider controls.
     pub fn refresh_from_host(&mut self) {
         let prev_families = self.look.families.clone();
         self.theme_snapshot = self.host.theme_snapshot();
@@ -785,7 +657,6 @@ impl SettingsState {
         self.sync_controls();
     }
 
-    /// Selectively reloads state affected by a filesystem watcher [`ConfigChange`].
     pub fn reload_for_change(&mut self, change: ConfigChange) {
         self.refresh_unfocused_editors();
         match change {
@@ -805,14 +676,10 @@ impl SettingsState {
         }
     }
 
-    /// Rebuilds [`Self::look`] from [`Self::theme_snapshot`], [`Self::shell_config`], and
-    /// [`Self::window_active`].
     pub fn rebuild_look(&mut self) {
         self.look = build_look(&self.theme_snapshot, &self.shell_config, self.window_active);
     }
 
-    /// Syncs all slider and numeric field states from [`Self::theme_snapshot`] and
-    /// [`Self::shell_config`] without clobbering focused inputs or actively dragged sliders.
     pub fn sync_controls(&mut self) {
         let t = &self.theme_snapshot.tokens;
         self.window_inner_gap.sync(f64::from(t.space.inner_gap));
@@ -846,7 +713,6 @@ impl SettingsState {
             .sync(f64::from(self.shell_config.bar.bar_height_scale));
     }
 
-    /// Clears unfocused dynamic text/draft/slider caches after resets or reloads.
     pub fn clear_cached_editors(&mut self) {
         let keep_startup_draft = self.has_startup_draft();
         self.text_edits.retain(|_, ed| ed.focused);
@@ -859,14 +725,11 @@ impl SettingsState {
         self.slider_fields.retain(|_, sf| sf.slider.dragging());
     }
 
-    /// Clears unfocused dynamic text & slider caches on external config reloads without clobbering
-    /// any currently focused text box, draft input, or actively dragged slider.
     pub fn refresh_unfocused_editors(&mut self) {
         self.text_edits.retain(|_, ed| ed.focused);
         self.slider_fields.retain(|_, sf| sf.slider.dragging());
     }
 
-    /// Requests closing the Settings window.
     pub fn close(&mut self, tx: &mut Tx) {
         self.open_choice = None;
         self.recording_keybind = None;
@@ -981,7 +844,6 @@ impl SettingsState {
         }
     }
 
-    /// Persists an updated [`ShellConfig`] and rebuilds [`Self::look`] + controls.
     pub fn commit_shell_config(&mut self, next: ShellConfig) {
         if !self.guard_config_write(ConfigFileKind::Shell) {
             return;
@@ -991,20 +853,17 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Mutates a cloned [`ShellConfig`] via `mutate` and commits it atomically.
     pub fn update_shell_config(&mut self, mutate: impl FnOnce(&mut ShellConfig)) {
         let mut next = self.shell_config.clone();
         mutate(&mut next);
         self.commit_shell_config(next);
     }
 
-    /// Removes a pinned item from `pins.toml`.
     pub fn unpin_launcher_item(&mut self, id: &str) {
         self.record_host_result(self.host.unpin_item(id), None);
         self.refresh_from_host();
     }
 
-    /// Reloads launcher providers (`.desktop` apps, `pins.toml`, recents).
     pub fn reload_launcher(&mut self) {
         match self.host.reload_launcher() {
             Ok(status) => {
@@ -1019,13 +878,11 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Updates `[notifications]` configuration in `shell.toml` with bounds clamping.
     pub fn set_notifications_config(&mut self, cfg: NotificationsConfig) {
         let clamped = cfg.clamped();
         self.update_shell_config(|shell| shell.notifications = clamped);
     }
 
-    /// Toggles Do Not Disturb mode on the live notification daemon.
     pub fn set_dnd(&mut self, enabled: bool) {
         self.record_host_result(self.host.set_dnd(enabled), None);
         self.refresh_from_host();
@@ -1038,7 +895,6 @@ impl SettingsState {
         }
     }
 
-    /// Removes `app_name` (case-insensitively) from `[notifications] muted_apps`.
     pub fn remove_muted_notification_app(&mut self, app_name: &str) {
         let needle = app_name.trim().to_ascii_lowercase();
         let mut next = self.shell_config.notifications.clone();

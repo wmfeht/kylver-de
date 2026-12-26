@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust non-destructive file patchers (`managed_block`, JSON/JSONC deep merge,
-//! format-preserving `toml_edit` merge with `append_arrays`, section-aware INI merge) and unified
-//! diff generator.
-
 mod diff;
 mod ini;
 mod json;
@@ -229,20 +225,6 @@ fn managed_block_delimiters(marker: &str, comment: &str) -> Delimiters {
     }
 }
 
-/// Inserts or replaces a delimited Kylver sync block inside `existing`, preserving 100% of user
-/// content outside the managed delimiters.
-///
-/// - When `comment == "/*"`, emits valid CSS/C block comments (`/* BEGIN KYLVER SYNC <marker> */`
-///   and `/* END KYLVER SYNC <marker> */`).
-/// - When inserting a new block, respects `placement` ([`ManagedBlockPlacement::Top`] prepends at
-///   line 0; [`ManagedBlockPlacement::Bottom`] appends at EOF). When updating an existing block,
-///   replaces it in place.
-/// - Repeated invocations with identical inputs are strictly idempotent.
-///
-/// # Errors
-/// Returns [`ServiceError::InvalidArgs`] if `existing` contains orphaned `BEGIN` markers, stray
-/// `END` markers without a preceding `BEGIN`, or duplicate `BEGIN`/`END` markers for `marker`
-/// (refusing to corrupt user content).
 pub fn apply_managed_block(
     existing: &str,
     marker: &str,
@@ -268,12 +250,6 @@ pub fn apply_managed_block(
     Ok(document.render())
 }
 
-/// Removes the delimited Kylver sync block matching `marker` and `comment` from `existing` while
-/// leaving all surrounding user content intact.
-///
-/// # Errors
-/// Returns [`ServiceError::InvalidArgs`] if `existing` contains malformed, orphaned, reversed, or
-/// duplicate markers for `marker`.
 pub fn strip_managed_block(
     existing: &str,
     marker: &str,

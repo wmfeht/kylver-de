@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Display ordering and night-light schedules.
-
 use kylver_protocol::ipc::{MonitorCommand, NightLightCommand, OutputSummary, VrrMode};
 use kylver_services::ServicePaths;
 use std::fs;

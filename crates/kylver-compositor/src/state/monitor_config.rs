@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Monitor configuration validation, `monitors.toml` persistence, pending hardware output change
-//! queuing, per-output 15-second HDR revert confirmations, and VRR/HDR state updates on
-//! [`KylverState`].
-
 use std::time::{Duration, Instant};
 
 use kylver_core::OutputId;
@@ -21,25 +17,16 @@ use crate::{
 
 use super::KylverState;
 
-/// Compositor-authoritative confirmation timeout after toggling HDR from OFF to ON.
 pub const DISPLAY_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Optional backend callback recomputing effective `hdr_capable` for an output given its
-/// [`OutputSummary`] and persisted `force_hdr_capable` override.
 pub type HdrCapabilityResolver = Box<dyn Fn(OutputId, &OutputSummary, bool) -> bool>;
 
-/// Active per-output 15-second revert guard armed strictly on `prev_hdr == false && next_hdr == true`.
 #[derive(Clone, Debug)]
 pub struct PendingDisplayConfirmation {
-    /// Connector name awaiting confirmation.
     pub output_name: String,
-    /// Original confirmed configuration restored on revert/timeout (preserved across re-applies).
     pub previous: SavedMonitorConfig,
-    /// Monotonic deadline when the output automatically reverts to `previous` (or safe SDR).
     pub deadline: Instant,
-    /// Last integer seconds countdown broadcast to shell v7 (`15..=1`).
     pub last_broadcast_secs: u8,
-    /// Whether popover auto-open was suppressed (e.g. `kylver-settings` displays its own banner).
     pub suppress_popover: bool,
 }
 
@@ -337,10 +324,6 @@ impl KylverState {
         }
     }
 
-    /// Applies a `MonitorCommand::Set` update (without HDR changes) to any connected output.
-    ///
-    /// # Errors
-    /// Returns an error string if validation fails.
     #[expect(
         clippy::too_many_arguments,
         reason = "preserves existing 12-argument public signature while delegating to apply_monitor_set_with_hdr"
@@ -379,12 +362,6 @@ impl KylverState {
         )
     }
 
-    /// Applies a `MonitorCommand::Set` update including binary `hdr`, `confirm`, and
-    /// `suppress_confirm_popover` semantics.
-    ///
-    /// # Errors
-    /// Returns an error if the connector is unknown, parameters are invalid, HDR is requested on a
-    /// disabled or non-HDR-capable output, or the backend `OutputConfigValidator` rejects the plan.
     #[expect(
         clippy::too_many_arguments,
         reason = "maps MonitorCommand::Set fields directly without intermediate wrapper boilerplate"
@@ -478,9 +455,6 @@ impl KylverState {
         Ok(updated)
     }
 
-    /// Moves the other independent outputs that lay past `target_id`'s old right or bottom edge
-    /// by its logical size change, so a monitor that sat flush against it stays flush (a scale,
-    /// mode or rotation change otherwise resizes it from its top-left corner and leaves a gap).
     fn reflow_neighbours(
         &mut self,
         target_id: OutputId,
@@ -616,11 +590,6 @@ impl KylverState {
         updated.hdr_enabled
     }
 
-    /// Toggles binary HDR on `name` via [`Self::apply_monitor_set_with_hdr`].
-    ///
-    /// # Errors
-    /// Returns an error if the output is unknown, disabled, non-HDR-capable, or rejected by the
-    /// backend validator.
     pub fn set_output_hdr_enabled(
         &mut self,
         name: &str,
@@ -645,11 +614,6 @@ impl KylverState {
         )
     }
 
-    /// Confirms a pending 15-second HDR display confirmation on `name`, persisting `hdr = true`
-    /// to `monitors.toml`.
-    ///
-    /// # Errors
-    /// Returns an error if `name` is unknown or has no pending confirmation.
     pub fn confirm_output_hdr(&mut self, name: &str) -> Result<OutputSummary, String> {
         let target_id = self.resolve_monitor_set_target(name)?;
         let Some(conf) = self.pending_display_confirmations.remove(&target_id) else {
@@ -670,11 +634,6 @@ impl KylverState {
         Ok(updated)
     }
 
-    /// Immediately reverts a pending 15-second HDR display confirmation on `name` (bypassing
-    /// `OutputConfigValidator`, falling back to independent SDR if restoring `previous` fails).
-    ///
-    /// # Errors
-    /// Returns an error if `name` is unknown or has no pending confirmation.
     pub fn revert_output_hdr(&mut self, name: &str) -> Result<OutputSummary, String> {
         let target_id = self.resolve_monitor_set_target(name)?;
         let Some(conf) = self.pending_display_confirmations.remove(&target_id) else {
@@ -726,8 +685,6 @@ impl KylverState {
         Ok(updated)
     }
 
-    /// Ticks all active 15-second HDR display confirmation guards, emitting 1 Hz countdown events
-    /// and reverting expired outputs automatically.
     pub fn tick_display_confirmations(&mut self, now: Instant) -> Vec<(OutputId, String)> {
         let ids: Vec<OutputId> = self.pending_display_confirmations.keys().copied().collect();
         let mut expired = Vec::new();
@@ -759,8 +716,6 @@ impl KylverState {
         reverted
     }
 
-    /// Polls compositor HDR runtime events: 15-second confirmation countdowns/reverts, debounced
-    /// `hdr.toml` writes, and `kylver_shell_v1` v7 revert/popover/snapshot broadcasts.
     pub fn poll_hdr_runtime_events(&mut self) {
         let now = Instant::now();
         let _ = self.tick_display_confirmations(now);
@@ -768,7 +723,6 @@ impl KylverState {
         self.flush_hdr_popover_runtime_events();
     }
 
-    /// Reverts all unconfirmed HDR outputs synchronously (called during compositor shutdown).
     pub fn revert_all_pending_display_confirmations(&mut self) {
         let pending: Vec<(OutputId, PendingDisplayConfirmation)> =
             self.pending_display_confirmations.drain().collect();
@@ -777,8 +731,6 @@ impl KylverState {
         }
     }
 
-    /// Runs unified HDR shutdown cleanup across all backends: reverts unconfirmed HDR outputs
-    /// and synchronously flushes any pending debounced `hdr.toml` write.
     pub fn shutdown_hdr_state(&mut self) {
         self.revert_all_pending_display_confirmations();
         if let Err(err) = self.hdr_store.flush_pending_write() {
@@ -786,14 +738,10 @@ impl KylverState {
         }
     }
 
-    /// Installs or clears the optional backend HDR capability resolver (e.g. DRM/EDID
-    /// `hdr_caps.is_hdr_capable() || force_hdr_capable` recomputation wired by WI-3B).
     pub fn set_hdr_capability_resolver(&mut self, resolver: Option<HdrCapabilityResolver>) {
         self.hdr_capability_resolver = resolver;
     }
 
-    /// Snapshots each connected output's current persisted `force_hdr_capable` flag prior to a
-    /// `hdr.toml` mutation or reload so unseeded `true -> false` transitions tear down HDR.
     #[must_use]
     pub fn capture_force_hdr_capable_flags(&self) -> std::collections::HashMap<OutputId, bool> {
         self.outputs
@@ -809,8 +757,6 @@ impl KylverState {
             .collect()
     }
 
-    /// Recomputes effective `hdr_capable` for `id` after a `force_hdr_capable` change or
-    /// `hdr.toml` reload, tearing down HDR immediately if capability is lost.
     pub fn recompute_output_hdr_capability(
         &mut self,
         id: OutputId,
@@ -846,8 +792,6 @@ impl KylverState {
         false
     }
 
-    /// Recomputes effective `hdr_capable` for every connected output, using optional pre-reload
-    /// `prev_force_hints` captured via [`Self::capture_force_hdr_capable_flags`].
     pub fn recompute_all_output_hdr_capabilities(
         &mut self,
         prev_force_hints: Option<&std::collections::HashMap<OutputId, bool>>,
@@ -859,8 +803,6 @@ impl KylverState {
         }
     }
 
-    /// Updates `hdr_capable` for `id`, tearing down HDR immediately if capability is lost while
-    /// `hdr_enabled` is `true` (e.g. EDID swap or `force_hdr_capable` toggled `true -> false`).
     pub fn set_output_hdr_capable(&mut self, id: OutputId, capable: bool) -> bool {
         let Some((name, was_capable, was_enabled, summary_snapshot)) =
             self.outputs.get(id).map(|m| {
@@ -901,7 +843,6 @@ impl KylverState {
         true
     }
 
-    /// Prunes any pending display confirmation on `id`, clearing unconfirmed `hdr_enabled`.
     pub(super) fn prune_pending_confirmation_for(&mut self, id: OutputId, output_name: &str) {
         if self.pending_display_confirmations.remove(&id).is_some() {
             if let Some(managed) = self.outputs.get_mut(id) {
@@ -913,14 +854,12 @@ impl KylverState {
         }
     }
 
-    /// Returns remaining confirmation countdown seconds on `output_id`, if pending.
     #[must_use]
     pub fn hdr_revert_remaining_secs(&self, output_id: OutputId, now: Instant) -> Option<u8> {
         let conf = self.pending_display_confirmations.get(&output_id)?;
         Some(remaining_secs_ceil(conf.deadline, now))
     }
 
-    /// Queues a `hdr_revert_pending(output_name, remaining_secs, error_message)` event for shell v7.
     pub(crate) fn queue_hdr_revert_event(
         &mut self,
         output_name: String,
@@ -932,12 +871,10 @@ impl KylverState {
             .push((output_name, remaining_secs, truncated));
     }
 
-    /// Drains queued `hdr_revert_pending` events (for `kylver_shell_v1` v7 forwarding).
     pub fn drain_hdr_revert_events(&mut self) -> Vec<(String, u8, String)> {
         std::mem::take(&mut self.pending_hdr_revert_events)
     }
 
-    /// Queues a `hdr_popover_command(action, window_id, output_name)` event for shell v7.
     pub(crate) fn queue_hdr_popover_command(
         &mut self,
         action: &str,
@@ -948,12 +885,10 @@ impl KylverState {
             .push((action.to_owned(), window_id, output_name));
     }
 
-    /// Drains queued `hdr_popover_command` events (for `kylver_shell_v1` v7 forwarding).
     pub fn drain_hdr_popover_commands(&mut self) -> Vec<(String, Option<u64>, String)> {
         std::mem::take(&mut self.pending_hdr_popover_commands)
     }
 
-    /// Builds a complete [`HdrPopoverStateSnapshot`] for `(target_window_id, output_name)`.
     #[must_use]
     pub fn build_hdr_popover_snapshot(
         &self,
@@ -1036,10 +971,6 @@ impl KylverState {
         Some(snap)
     }
 
-    /// Updates the read-only hardware VRR capability (`vrr_capable`) and live CRTC `VRR_ENABLED`
-    /// status (`vrr_active`) reported for `output_id` in [`OutputSummary`] snapshots.
-    ///
-    /// Returns `true` if either field changed.
     pub fn set_output_vrr_state(
         &mut self,
         output_id: OutputId,
@@ -1063,7 +994,6 @@ impl KylverState {
         true
     }
 
-    /// Consumes a queued live output reconfiguration request for the active backend.
     #[must_use]
     pub fn take_pending_output_change(&mut self) -> Option<PendingOutputChange> {
         self.outputs.take_pending_change()

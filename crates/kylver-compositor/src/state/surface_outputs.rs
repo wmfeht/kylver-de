@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-surface `wl_output` enter/leave membership, preferred scale/transform propagation, and
-//! cursor/pointer output tracking on [`KylverState`].
-
 use std::sync::Mutex;
 
 use kylver_core::{Action, OutputId, Rect, WindowId};
@@ -183,9 +180,6 @@ fn leave_window_surfaces_on_output(
 }
 
 impl KylverState {
-    /// Computes the preferred fractional scale (`scale_120`, in 1/120th units) and quarter-turn
-    /// transform (`0..=3`) for a surface whose entered outputs are `entered`, falling back to the
-    /// focused or primary output when not yet entered.
     pub(super) fn resolve_preferred_scale_and_transform(&self, entered: &[OutputId]) -> (u32, u8) {
         let focused_id = self.core.focused_output();
         let mut best: Option<(u32, bool, u8)> = None;
@@ -238,10 +232,6 @@ impl KylverState {
         }
     }
 
-    /// Synchronizes `wp_fractional_scale_v1::preferred_scale` and (for `wl_surface` v6+)
-    /// `wl_surface::preferred_buffer_scale` / `wl_surface::preferred_buffer_transform` for
-    /// `surface` using its tracked [`SurfaceOutputState`] entered outputs (falling back to the
-    /// focused/primary output if not yet entered).
     pub fn sync_surface_preferred_scale(&self, surface: &WlSurface) {
         let pose_scale = self
             .window_id_for_surface(surface)
@@ -291,10 +281,6 @@ impl KylverState {
         });
     }
 
-    /// Updates `wl_output::enter` / `wl_output::leave` membership and preferred fractional scale /
-    /// buffer scale / buffer transform recursively across `surface` and its subsurface tree based
-    /// on global logical `bounds` (used for surfaces rendered across every overlapping output, such
-    /// as XWayland override-redirect windows and drag-and-drop icons).
     pub fn update_surface_outputs(&mut self, surface: &WlSurface, bounds: Rect) {
         self.sync_surface_outputs_by_bounds(surface, bounds, None);
     }
@@ -393,21 +379,12 @@ impl KylverState {
         );
     }
 
-    /// Sends `wl_output::enter` and syncs preferred fractional scale for `surface` (and its
-    /// subsurfaces) on the currently focused (or primary) output.
     pub(crate) fn enter_surface_on_focused_output(&self, surface: &WlSurface) {
         if let Some(target) = self.focused_output() {
             self.sync_surface_outputs_exact(surface, &[target.id]);
         }
     }
 
-    /// Synchronizes `wl_output::enter` / `wl_output::leave` events and preferred fractional scale
-    /// for window `id`, its subsurfaces, and its `xdg_popup` children based on its owning output.
-    ///
-    /// Managed windows and their popups are rendered strictly per output workspace (never drawn on
-    /// neighbouring outputs), so membership follows the owning independent output rather than raw
-    /// logical rectangle overlap — preventing off-screen scroll columns or overhanging floating
-    /// windows from entering an adjacent output and adopting its preferred scale.
     pub fn sync_window_output_membership(&self, id: WindowId) {
         let Some(window) = self.windows.get(&id) else {
             return;
@@ -440,9 +417,6 @@ impl KylverState {
         }
     }
 
-    /// Synchronizes `wl_output::enter` / `wl_output::leave` membership and preferred fractional
-    /// scale for every managed window, its subsurfaces, popups, override-redirect X11 windows,
-    /// `kylver_shell_v1` panels, active client cursor surface, and any active DnD preview icon.
     pub fn sync_all_window_output_memberships(&self) {
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
         for id in ids {
@@ -459,9 +433,6 @@ impl KylverState {
         self.sync_panel_output_memberships();
     }
 
-    /// Synchronizes `wl_output::enter` / `wl_output::leave` membership and preferred fractional
-    /// scale / buffer scale / buffer transform for the active client cursor surface (and any
-    /// subsurfaces) based on the output under [`Self::pointer_location`].
     pub fn sync_cursor_output_membership(&self) {
         let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status else {
             return;
@@ -494,9 +465,6 @@ impl KylverState {
         }
     }
 
-    /// Updates [`Self::cursor_status`], leaving all entered outputs on any replaced client cursor
-    /// surface and synchronizing output membership and preferred scale for a newly active cursor
-    /// surface.
     pub(crate) fn set_cursor_status(&mut self, image: CursorImageStatus) {
         let image = match image {
             CursorImageStatus::Surface(surf) if !surf.is_alive() => {

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Recording controls with synthetic capture and PipeWire snapshots.
-
 use kylver_services::BarLayoutConfig;
 use kylver_shell_core::BarEdge;
 use kylver_shell_harness::fixtures::FixtureProfile;

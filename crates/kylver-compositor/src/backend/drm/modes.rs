@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! DRM display mode timing, selection, `monitors.toml` matching, and summary builders.
-
 use std::{cmp::Ordering, collections::HashSet};
 
 use kylver_gpu::TearingPolicy;
@@ -11,8 +9,6 @@ use smithay::reexports::drm::control::{Mode, ModeFlags, ModeTypeFlags};
 use super::connectors::DiscoveredConnector;
 use crate::monitors::{SavedMonitorConfig, is_internal_connector};
 
-/// Pure DRM display mode descriptor consumed by default mode selection, `monitors.toml`
-/// matching, and deduplicated `OutputModeSummary` generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DrmModeCandidate {
     pub(super) width: u16,
@@ -39,7 +35,6 @@ impl DrmModeCandidate {
     }
 }
 
-/// Raw DRM timing fields used to derive a millihertz vertical refresh rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ModeTimingSpec {
     pub(super) clock_khz: u32,
@@ -51,7 +46,6 @@ pub(super) struct ModeTimingSpec {
     pub(super) doublescan: bool,
 }
 
-/// Resolution and optional refresh target for matching a DRM connector mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ModeMatchQuery {
     pub(super) width: u32,
@@ -59,7 +53,6 @@ pub(super) struct ModeMatchQuery {
     pub(super) refresh_mhz: Option<u32>,
 }
 
-/// Resolved layout, mode, VRR, and tearing attributes used to assemble an [`OutputSummary`].
 #[derive(Debug, Clone)]
 pub(super) struct OutputSummarySpec {
     pub(super) mode: Mode,
@@ -414,8 +407,6 @@ fn fallback_match_saved_mode(
     )
 }
 
-/// Converts parsed EDID HDR static luminance fields to `OutputSummary` values:
-/// `(edid_max_luminance_nits, edid_max_fall_nits, edid_min_luminance_10000th_nits)`.
 #[must_use]
 pub(super) fn edid_hdr_luminance_summary(
     caps: &crate::edid::EdidHdrCapabilities,

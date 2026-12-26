@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Overview actions and their post-dispatch selection snapshot.
-
 use kylver_core::{Action, CloseOverviewMode, OverviewDirection};
 use kylver_protocol::ipc::{ControlResponse, Direction, OverviewAction};
 use serde_json::json;

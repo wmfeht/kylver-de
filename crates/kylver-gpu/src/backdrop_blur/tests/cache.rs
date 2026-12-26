@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Reuse, generation changes and eviction for source bindings and panel textures.
 use super::super::{MAX_CACHED_SOURCE_BIND_GROUPS, backdrop_blur_halo_px};
 use super::*;
 

@@ -2,14 +2,11 @@
 
 use super::*;
 
-/// Reads the current keyboard LED backlight status from `/sys/class/leds/*kbd_backlight`.
 #[must_use]
 pub fn read_kbd_backlight_status() -> KbdBacklightStatus {
     read_kbd_backlight_status_in(Path::new(SYSFS_LEDS_ROOT))
 }
 
-/// Deterministic helper reading keyboard LED backlight status from `root`
-/// (`<root>/*kbd_backlight/{brightness,max_brightness}`).
 #[must_use]
 pub fn read_kbd_backlight_status_in(root: &Path) -> KbdBacklightStatus {
     let Some((name, dev_dir)) = find_primary_kbd_backlight_device(root) else {
@@ -35,27 +32,10 @@ pub fn read_kbd_backlight_status_in(root: &Path) -> KbdBacklightStatus {
     }
 }
 
-/// Sets keyboard LED backlight brightness to `percent` (clamped to `0..=100`).
-///
-/// Writes directly to `/sys/class/leds/*kbd_backlight/brightness` first; if sysfs denies access
-/// (`EACCES`/`EPERM`), falls back to native `zbus` `org.freedesktop.UPower.KbdBacklight` D-Bus
-/// calls without spawning external binaries.
-///
-/// # Errors
-/// Returns an error message if no keyboard backlight device exists or both sysfs and UPower D-Bus
-/// writes fail.
 pub fn set_kbd_backlight_percent(percent: u32) -> Result<KbdBacklightStatus, String> {
     set_kbd_backlight_percent_in(Path::new(SYSFS_LEDS_ROOT), percent)
 }
 
-/// Deterministic helper setting the primary keyboard LED backlight inside `root` to `percent`
-/// (`0..=100`).
-///
-/// Falls back to `org.freedesktop.UPower.KbdBacklight` over system D-Bus only when `root` is the
-/// live `/sys/class/leds` directory and the sysfs write fails with `PermissionDenied`.
-///
-/// # Errors
-/// Returns an error message if no `*kbd_backlight` device exists in `root` or writing fails.
 pub fn set_kbd_backlight_percent_in(
     root: &Path,
     percent: u32,
@@ -127,24 +107,10 @@ impl<'a> KeyboardLed<'a> {
     }
 }
 
-/// Adjusts keyboard LED backlight brightness relatively by `delta_percent` (clamped to `0..=100`).
-///
-/// # Errors
-/// Returns an error if no keyboard backlight device is available or updating brightness fails.
 pub fn adjust_kbd_backlight_percent(delta_percent: i32) -> Result<KbdBacklightStatus, String> {
     adjust_kbd_backlight_percent_in(Path::new(SYSFS_LEDS_ROOT), delta_percent)
 }
 
-/// Deterministic helper adjusting the primary keyboard LED backlight inside `root` relatively by
-/// `delta_percent` (clamped to `0..=100`).
-///
-/// Guarantees at least one discrete hardware step when `delta_percent` is non-zero and the device
-/// is not already at `0` or `max_brightness` (preventing stalls on 2-step or 3-step laptop
-/// keyboard backlights).
-///
-/// # Errors
-/// Returns an error if no `*kbd_backlight` device is available in `root` or updating brightness
-/// fails.
 pub fn adjust_kbd_backlight_percent_in(
     root: &Path,
     delta_percent: i32,

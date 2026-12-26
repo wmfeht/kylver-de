@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! `notify` (`inotify`) file & directory watcher with ancestor fallback and async debouncing.
-//!
-//! Watching parent directories (or nearest existing ancestors) rather than individual inodes ensures
-//! atomic temp-file + rename saves (like [`crate::config::ShellConfig::save_atomic`]) and symlink
-//! swaps are detected reliably with minimal idle CPU.
-
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -20,20 +14,15 @@ use tokio::sync::mpsc;
 
 use crate::ServiceError;
 
-/// Default quiet-window debounce applied to filesystem event bursts.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
 
-/// Describes a target path to watch for modifications, creations, removals, or atomic renames.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchTarget {
-    /// Target file or directory path.
     pub path: PathBuf,
-    /// Whether `path` refers to a directory (`true`) or a regular file (`false`).
     pub is_dir: bool,
 }
 
 impl WatchTarget {
-    /// Creates a watch target for a single file (survives atomic rename via parent dir watch).
     #[must_use]
     pub fn file(path: impl Into<PathBuf>) -> Self {
         Self {
@@ -42,7 +31,6 @@ impl WatchTarget {
         }
     }
 
-    /// Creates a watch target for a directory and its immediate children.
     #[must_use]
     pub fn dir(path: impl Into<PathBuf>) -> Self {
         Self {
@@ -51,8 +39,6 @@ impl WatchTarget {
         }
     }
 
-    /// Returns the directory that should be registered with `inotify`, falling back to the nearest
-    /// existing ancestor if the target does not exist yet.
     #[must_use]
     pub fn watch_dir(&self) -> Option<PathBuf> {
         let preferred = if self.is_dir {
@@ -63,8 +49,6 @@ impl WatchTarget {
         nearest_existing_dir(preferred)
     }
 
-    /// Returns `true` if `event_path` could affect this target (including symlink/parent creation
-    /// when the target does not exist yet).
     #[must_use]
     pub fn matches_path(&self, event_path: &Path) -> bool {
         if event_path == self.path {
@@ -100,8 +84,6 @@ struct WatchState {
     sub_dirs: HashMap<u64, (Vec<WatchTarget>, HashSet<PathBuf>)>,
 }
 
-/// Process-wide shared `notify` multiplexer holding a single OS watcher thread and ref-counted
-/// directory watches across all active [`WatchGuard`] subscriptions.
 struct SharedNotifyMux {
     next_sub_id: AtomicU64,
     subscribers: Arc<Mutex<HashMap<u64, DispatchEntry>>>,
@@ -303,7 +285,6 @@ impl Drop for SubscriptionRegistration {
     }
 }
 
-/// Handle keeping an active `notify` watcher alive until dropped.
 pub struct WatchGuard {
     registration: Arc<SubscriptionRegistration>,
     task: tokio::task::JoinHandle<()>,
@@ -316,17 +297,6 @@ impl Drop for WatchGuard {
     }
 }
 
-/// Spawns a debounced `notify` watcher on `runtime` for `targets`.
-///
-/// Whenever any relevant path changes (file write, atomic rename, symlink swap, or directory
-/// creation), `on_change` is invoked once after `debounce` quiet time on a blocking pool thread
-/// so callers can perform synchronous file reads without blocking Tokio worker threads.
-///
-/// Missing target paths gracefully fall back to watching their nearest existing ancestor
-/// directory, automatically promoting watches as missing subdirectories appear.
-///
-/// # Errors
-/// Returns [`ServiceError::Watch`] if the OS watcher cannot be initialized.
 pub fn spawn_debounced_watcher(
     runtime: &tokio::runtime::Handle,
     targets: Vec<WatchTarget>,
@@ -375,13 +345,11 @@ pub fn spawn_debounced_watcher(
     Ok(WatchGuard { registration, task })
 }
 
-/// Converts file paths (such as `shell.toml` or `theme.toml`) into [`WatchTarget`] entries.
 #[must_use]
 pub fn file_watch_targets(paths: &[PathBuf]) -> Vec<WatchTarget> {
     paths.iter().cloned().map(WatchTarget::file).collect()
 }
 
-/// Converts directory paths into [`WatchTarget`] entries.
 #[must_use]
 pub fn dir_watch_targets(paths: &[PathBuf]) -> Vec<WatchTarget> {
     paths.iter().cloned().map(WatchTarget::dir).collect()

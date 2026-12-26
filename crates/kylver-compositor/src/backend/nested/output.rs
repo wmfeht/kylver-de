@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Host DPI, logical geometry and color policy for the nested output.
-
 use crate::{
     backend::scene::OutputRenderTargetSpec, monitors::logical_output_size, state::KylverState,
 };
@@ -9,9 +7,6 @@ use kylver_core::Rect;
 use kylver_gpu::OutputTransform;
 use tracing::warn;
 
-/// Converts a `winit` host window `scale_factor` (`f64`) into a sanitized compositor fractional
-/// `scale_120` numerator in `60..=480` (`0.5x..=4.0x`), defaulting to `120` (`1.0x`) for
-/// non-finite or non-positive values.
 #[must_use]
 pub fn scale_factor_to_scale_120(scale_factor: f64) -> u32 {
     if !scale_factor.is_finite() || scale_factor <= 0.0 {
@@ -20,9 +15,6 @@ pub fn scale_factor_to_scale_120(scale_factor: f64) -> u32 {
     (scale_factor * 120.0).round().clamp(60.0, 480.0) as u32
 }
 
-/// Applies a fractional `scale_120` numerator (`60..=480`) to the nested primary output in
-/// [`KylverState`], updating Wayland `wl_output`, `wp_fractional_scale_v1`, XWayland DPI, shell
-/// panel configure events, and logical output geometry when the scale changed.
 pub(super) fn apply_nested_scale_120(state: &mut KylverState, scale_120: u32) -> bool {
     let clamped = scale_120.clamp(60, 480);
     let Some(primary_id) = state.primary_output().map(|o| o.id) else {
@@ -42,13 +34,6 @@ pub(super) fn apply_nested_scale_120(state: &mut KylverState, scale_120: u32) ->
     true
 }
 
-/// Builds the live Stage B [`OutputRenderTargetSpec`] for the nested `wgpu::Surface` frame pass,
-/// propagating the primary output's real fractional `scale_120`, quarter-turn `transform`,
-/// logical bounding rectangle, mirror source, and shader Night Light `color_matrix`.
-///
-/// If the host `winit` swapchain's `physical_size` momentarily differs from the output's stored
-/// mode dimensions (e.g. during an asynchronous WM resize), the logical size is derived from
-/// `physical_size`, `scale_120`, and `transform` so rendering never mismatches the surface target.
 #[must_use]
 pub fn build_nested_output_render_spec(
     state: &KylverState,

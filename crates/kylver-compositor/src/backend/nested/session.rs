@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Nested IPC, shell supervision, environment publication and session services.
-
 use super::gpu::Graphics;
 use crate::{
     CompositorConfig, LockerSupervisor, ShellOwnershipMode, ShellSupervisor,

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Resolve a complete configuration before touching compositor or backend state.
 use super::{
     AdaptiveSyncState, ConfigError, ConfiguredHead, HeadConfigEdits, KylverState, ModeSpec,
     OutputRegistry, OutputSummary, PendingConfiguration, PendingOutputChange, PlannedHeadUpdate,

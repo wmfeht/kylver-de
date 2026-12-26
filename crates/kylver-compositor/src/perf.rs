@@ -1,35 +1,20 @@
 // SPDX-License-Identifier: MIT
 
-//! Live compositor frame rate (FPS) and `kylver` process CPU load sampler.
-//!
-//! Pure Rust with zero `unsafe_code`:
-//! - Presented frame rate is computed over a rolling 1-second window from calls to
-//!   [`PerfMonitor::record_frame`].
-//! - Compositor process CPU usage is computed from `/proc/self/stat` (`utime` + `stime`
-//!   clock ticks) over elapsed wall-clock time, reported in tenths of a percent (`34` = `3.4%`).
-
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
 
-/// Standard Linux `USER_HZ` (`sysconf(_SC_CLK_TCK)`) used by `/proc/<pid>/stat` on x86_64/arm64.
 const LINUX_USER_HZ: f64 = 100.0;
-/// Rolling window for presented compositor FPS calculation.
 const FPS_WINDOW: Duration = Duration::from_secs(1);
-/// Minimum interval between `/proc/self/stat` CPU samples and snapshot updates.
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Snapshot of compositor telemetry published in [`kylver_protocol::ipc::CompositorSnapshot`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PerfSnapshot {
-    /// Presented compositor frames per second over the last 1-second window.
     pub fps: u32,
-    /// `kylver` compositor process CPU load in tenths of a percent (`34` = `3.4%`).
     pub cpu_tenths: u32,
 }
 
-/// Tracks live compositor presented FPS and `kylver` process CPU load.
 #[derive(Debug)]
 pub struct PerfMonitor {
     frame_times: VecDeque<Instant>,
@@ -45,7 +30,6 @@ impl Default for PerfMonitor {
 }
 
 impl PerfMonitor {
-    /// Creates a new [`PerfMonitor`] anchored at `Instant::now()`.
     #[must_use]
     pub fn new() -> Self {
         let now = Instant::now();
@@ -57,25 +41,20 @@ impl PerfMonitor {
         }
     }
 
-    /// Returns the most recently sampled [`PerfSnapshot`].
     #[must_use]
     pub const fn snapshot(&self) -> PerfSnapshot {
         self.current
     }
 
-    /// Records a presented compositor frame at `Instant::now()`.
     pub fn record_frame(&mut self) {
         self.record_frame_at(Instant::now());
     }
 
-    /// Records a presented compositor frame at an explicit `now` timestamp (for deterministic tests).
     pub fn record_frame_at(&mut self, now: Instant) {
         self.frame_times.push_back(now);
         self.prune_frames(now);
     }
 
-    /// Refreshes FPS and process CPU load if at least 1 second has elapsed since the previous
-    /// sample. Returns `true` if [`PerfMonitor::snapshot`] changed.
     pub fn poll(&mut self) -> bool {
         let now = Instant::now();
         if now.saturating_duration_since(self.last_sample_at) < SAMPLE_INTERVAL {
@@ -85,7 +64,6 @@ impl PerfMonitor {
         self.sample_with(now, ticks)
     }
 
-    /// Deterministic sampling helper used by [`Self::poll`] and unit tests.
     pub fn sample_with(&mut self, now: Instant, cpu_ticks: Option<u64>) -> bool {
         self.prune_frames(now);
         let elapsed_secs = now
@@ -128,18 +106,12 @@ impl PerfMonitor {
     }
 }
 
-/// Reads total user + kernel CPU clock ticks (`utime + stime`) of the current process from
-/// `/proc/self/stat`.
 #[must_use]
 pub fn read_self_cpu_ticks() -> Option<u64> {
     let raw = std::fs::read_to_string("/proc/self/stat").ok()?;
     parse_proc_stat_cpu_ticks(&raw)
 }
 
-/// Parses `utime + stime` (fields 14 and 15, 1-indexed) from a Linux `/proc/<pid>/stat` line.
-///
-/// Correctly handles arbitrary spaces or parentheses inside the `(comm)` field by anchoring on
-/// the final `')'`.
 #[must_use]
 pub fn parse_proc_stat_cpu_ticks(stat_line: &str) -> Option<u64> {
     let rparen = stat_line.rfind(')')?;

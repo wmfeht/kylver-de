@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Wayland client surface buffer synchronization (DMA-BUF, `wl_shm`, and single-pixel buffers).
-
 use std::collections::HashSet;
 
 use kylver_core::{Rect, WindowId};
@@ -158,17 +156,6 @@ fn apply_xwayland_surface_scale(
 }
 
 impl StageBSceneHost {
-    /// Synchronizes committed Wayland client buffers (DMA-BUF, `wl_shm`, and
-    /// `wp_single_pixel_buffer_v1`) across all live managed windows, subsurfaces, `xdg_popup`s,
-    /// XWayland override-redirect windows, drag-and-drop icons, and client cursor surfaces.
-    ///
-    /// Uses [`KylverState`]'s unified [`ClientBufferId`] namespace so destroyed `wl_buffer` IDs
-    /// drained from [`KylverState::take_evicted_client_buffers`] can be passed directly into
-    /// [`Self::evict_client_buffers`].
-    ///
-    /// Returns a [`SyncedSurfaceBuffers`] map of resolved [`SceneTextureKey`]s plus the
-    /// deduplicated list of active DMA-BUF [`ClientBufferId`]s requiring Vulkan foreign-queue
-    /// acquire/release barriers around the scene pass.
     pub fn sync_surface_buffers(
         &mut self,
         ctx: &VulkanHostContext,
@@ -270,11 +257,6 @@ impl StageBSceneHost {
             .retain(|surf_id, _| visited_surfaces.contains(surf_id));
     }
 
-    /// Uploads active `zwp_input_method_v2` candidate popup surfaces (and their subsurface trees)
-    /// into [`Self::shm_cache`], [`Self::dmabuf_cache`], or [`Self::single_pixel_cache`].
-    ///
-    /// Strictly skipped while `state.core.is_locked()` is `true` so pre-lock IME candidate buffers
-    /// are never uploaded or exposed on locked frames.
     fn sync_ime_popup_surfaces(
         &mut self,
         ctx: &VulkanHostContext,
@@ -318,8 +300,6 @@ impl StageBSceneHost {
         batch.synced
     }
 
-    /// Synchronizes GPU buffers **only** for the committed lock surface (if standard Wayland
-    /// `wl_shm`/DMA-BUF/single-pixel) and optional lock-client cursor surface.
     pub(super) fn sync_lock_surface_buffers(
         &mut self,
         ctx: &VulkanHostContext,

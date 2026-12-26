@@ -1,35 +1,22 @@
 // SPDX-License-Identifier: MIT
 
-//! Unicode-aware, non-recursive O(N×M) window rule matcher and 6-tier specificity ranking.
-
 use kylver_tokens::hdr::{MatchPattern, WindowHdrMatcher, WindowHdrRule};
 
-/// Target window and output identity evaluated against a [`WindowHdrRule`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WindowMatchInput<'a> {
-    /// Wayland `app_id` or X11 class.
     pub app_id: &'a str,
-    /// Window title.
     pub title: &'a str,
-    /// Wayland connector name of the rendering output (e.g. `"DP-1"`).
     pub output_name: &'a str,
-    /// EDID monitor serial string of the rendering output (empty when unknown).
     pub output_serial: &'a str,
 }
 
-/// Specificity ranking tuple for a matching Tier 2 rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RuleMatchRank {
-    /// Tier 1..=6 matching specificity (6 = `Exact(app_id) + Exact(title)`).
     pub tier: u8,
-    /// Whether the rule matched via explicit `output_serial` or `output_name` scope.
     pub output_scoped: bool,
-    /// Rule index in `hdr.toml` order (later index breaks ties).
     pub index: usize,
 }
 
-/// Evaluates whether an enabled [`WindowHdrRule`] matches `input`, returning its specificity rank
-/// (with `index = 0` when invoked standalone).
 #[must_use]
 pub fn match_rule(rule: &WindowHdrRule, input: WindowMatchInput<'_>) -> Option<RuleMatchRank> {
     if !rule.enabled {
@@ -38,7 +25,6 @@ pub fn match_rule(rule: &WindowHdrRule, input: WindowMatchInput<'_>) -> Option<R
     match_matcher(&rule.matcher, input)
 }
 
-/// Evaluates a [`WindowHdrMatcher`] against `input` regardless of a rule's `enabled` flag.
 #[must_use]
 pub fn match_matcher(
     matcher: &WindowHdrMatcher,
@@ -60,7 +46,6 @@ pub fn match_matcher(
     })
 }
 
-/// Selects the single highest-specificity enabled rule matching `input`.
 #[must_use]
 pub fn find_winning_rule<'a>(
     rules: &'a [WindowHdrRule],
@@ -79,11 +64,6 @@ pub fn find_winning_rule<'a>(
     best
 }
 
-/// Serial-first output matching helper shared by rules and output stores.
-///
-/// When `output_serial` is present and non-empty, matches strictly by trimmed serial (rejecting
-/// empty or conflicting display serials). Falls back to `output_name` only when `output_serial`
-/// is `None` or empty/whitespace.
 #[must_use]
 pub fn output_scope_matches(
     rule_serial: Option<&str>,
@@ -127,7 +107,6 @@ fn match_output_scope(
     )
 }
 
-/// Matches a [`MatchPattern`] case-insensitively (Unicode `to_lowercase()`) against `candidate`.
 #[must_use]
 pub fn match_pattern(pattern: &MatchPattern, candidate: &str) -> bool {
     let lowered_pattern = pattern.as_str().to_lowercase();
@@ -167,8 +146,6 @@ fn parse_glob_tokens(pattern: &str) -> Vec<GlobToken> {
     tokens
 }
 
-/// Anchored, non-recursive O(N×M) DP glob matcher over Unicode scalar values supporting `*`, `?`,
-/// and backslash escapes (`\*`, `\?`, `\\`).
 #[must_use]
 pub fn glob_match_unicode(pattern: &str, text: &str) -> bool {
     let tokens = parse_glob_tokens(pattern);

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Session-locked Stage B frame rendering (zero desktop leakage: only lock surface and lock cursor).
-
 use kylver_core::{Rect, SessionLockPhase};
 use kylver_gpu::{
     BlurPassStats, GpuError, ImportedClientTexture, MemfdPanelHost, PanelId, SceneFrame, SceneItem,
@@ -42,7 +40,6 @@ use super::{
 
 const LOCK_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
-/// Target view, format, render options, and submission hooks for a locked or frozen output frame.
 pub(super) struct SpecialFrameTarget<'a> {
     pub(super) view: &'a wgpu::TextureView,
     pub(super) texture: Option<&'a wgpu::Texture>,

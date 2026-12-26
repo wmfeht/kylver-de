@@ -7,10 +7,6 @@ use kylver_tokens::ThemeTone;
 use super::{SyncConfig, SyncService, TargetUserConfig, validation};
 
 impl SyncService {
-    /// Updates the master `enabled` toggle in `sync.toml` and persists atomically.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if persisting `sync.toml` fails.
     pub fn set_enabled(&self, enabled: bool) -> Result<SyncConfig, ServiceError> {
         self.mutate_config(|cfg| {
             cfg.enabled = enabled;
@@ -18,10 +14,6 @@ impl SyncService {
         })
     }
 
-    /// Updates the `auto_sync_on_change` toggle in `sync.toml` and persists atomically.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if persisting `sync.toml` fails.
     pub fn set_auto_sync(&self, auto_sync_on_change: bool) -> Result<SyncConfig, ServiceError> {
         self.mutate_config(|cfg| {
             cfg.auto_sync_on_change = auto_sync_on_change;
@@ -29,10 +21,6 @@ impl SyncService {
         })
     }
 
-    /// Updates the global Strata-style [`ThemeTone`] in `sync.toml` and persists atomically.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if persisting `sync.toml` fails.
     pub fn set_global_tone(&self, tone: ThemeTone) -> Result<SyncConfig, ServiceError> {
         self.mutate_config(|cfg| {
             cfg.tone = tone;
@@ -40,12 +28,6 @@ impl SyncService {
         })
     }
 
-    /// Updates a target's activation mode (`auto`, `enabled`, or `disabled`) in `sync.toml` and
-    /// persists atomically.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Config`] if `target` is empty or unknown, or [`ServiceError`] if
-    /// persisting `sync.toml` fails.
     pub fn set_target_mode(
         &self,
         target: &str,
@@ -54,12 +36,6 @@ impl SyncService {
         self.update_target(target, |entry| entry.mode = Some(mode))
     }
 
-    /// Updates or clears (`SyncToneOverride::Inherit`) a per-target [`ThemeTone`] override in
-    /// `sync.toml` and persists atomically.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Config`] if `target` is unknown, or [`ServiceError`] if persisting
-    /// `sync.toml` fails.
     pub fn set_target_tone(
         &self,
         target: &str,
@@ -80,13 +56,6 @@ impl SyncService {
         })
     }
 
-    /// Updates a single RuneShell-style setting key for `target` after validating against the
-    /// target manifest's `[[settings_schema]]`, and persists `sync.toml` atomically.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Config`] if `target` is unknown, [`ServiceError::InvalidArgs`] if
-    /// `key` or `value` violates the plugin's `settings_schema`, or [`ServiceError::Io`] if
-    /// persisting `sync.toml` fails.
     pub fn set_target_setting(
         &self,
         target: &str,
@@ -123,12 +92,6 @@ impl SyncService {
         })
     }
 
-    /// Resets all per-target user setting overrides back to manifest `[defaults]` while preserving
-    /// the target's `mode` and `tone` overrides, persisting `sync.toml` atomically.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Config`] if `target` is unknown, or [`ServiceError`] if persisting
-    /// `sync.toml` fails.
     pub fn reset_target_settings(&self, target: &str) -> Result<SyncConfig, ServiceError> {
         self.ensure_known_target(target)?;
         self.mutate_config(|cfg| {

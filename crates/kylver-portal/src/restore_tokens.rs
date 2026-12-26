@@ -1,24 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Persistent ScreenCast restore-token store with strict `app_id` isolation and atomic `0o600`
-//! disk persistence.
-//!
-//! Stores granted XDG Desktop Portal ScreenCast v5 restore tokens in
-//! `$XDG_STATE_HOME/kylver/portal-restore-tokens.json` (falling back to
-//! `$HOME/.local/state/kylver/portal-restore-tokens.json`), bounded to [`MAX_RESTORE_TOKENS`]
-//! (`128`) entries with LRU eviction by `updated_unix_ms` and automatic expiration after
-//! [`RESTORE_TOKEN_TTL_MS`] (`90` days).
-//!
-//! Security invariants:
-//! - Entries are strictly keyed by `(app_id, token)`. Attempting to redeem another application's
-//!   token always returns `None` without leaking existence or modifying the rightful owner's entry.
-//! - Tokens are generated from `/dev/urandom` (OS CSPRNG) and formatted as RFC 4122 UUIDv4.
-//! - Parent directories are created with mode `0o700`, temporary files with `O_CREAT | O_EXCL`
-//!   (`create_new(true)`) and mode `0o600`, `sync_all()`ed, and atomically renamed into place,
-//!   refusing symlink targets.
-//!
-//! This module is 100% safe Rust (zero `unsafe`).
-
 use std::{
     collections::HashMap,
     fs::{self, DirBuilder, File, OpenOptions},
@@ -36,41 +17,29 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, warn};
 
-/// Schema version serialized into `portal-restore-tokens.json`.
 pub const RESTORE_TOKEN_SCHEMA_VERSION: u32 = 1;
 
-/// Maximum number of restore tokens retained simultaneously (LRU evicted by `updated_unix_ms`).
 pub const MAX_RESTORE_TOKENS: usize = 128;
 
-/// Maximum accepted byte size when reading `portal-restore-tokens.json` from disk (`512 KiB`).
 pub const MAX_STORE_FILE_BYTES: u64 = 512 * 1024;
 
-/// Default restore-token lifetime (`90` days in milliseconds).
 pub const RESTORE_TOKEN_TTL_MS: u64 = 90 * 24 * 60 * 60 * 1_000;
 
-/// XDG Desktop Portal `persist_mode` value: do not persist (`0`).
 pub const PERSIST_MODE_NONE: u32 = 0;
 
-/// XDG Desktop Portal `persist_mode` value: persist in memory for the portal process lifetime (`1`).
 pub const PERSIST_MODE_APPLICATION: u32 = 1;
 
-/// XDG Desktop Portal `persist_mode` value: persist on disk until explicitly revoked (`2`).
 pub const PERSIST_MODE_PERSISTENT: u32 = 2;
 
-/// Validated ScreenCast `persist_mode` policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum PersistMode {
-    /// Never save a restore token (`0`).
     DoNotPersist = PERSIST_MODE_NONE,
-    /// Keep the restore token in memory for the lifetime of `kylver-portal` (`1`).
     Application = PERSIST_MODE_APPLICATION,
-    /// Persist the restore token atomically on disk until revoked or expired (`2`).
     Persistent = PERSIST_MODE_PERSISTENT,
 }
 
 impl PersistMode {
-    /// Parses an XDG Desktop Portal `persist_mode` integer (`0`, `1`, or `2`).
     #[must_use]
     pub const fn from_portal_u32(raw: u32) -> Option<Self> {
         match raw {
@@ -81,67 +50,47 @@ impl PersistMode {
         }
     }
 
-    /// Converts this mode back into its XDG Desktop Portal wire integer (`0`, `1`, or `2`).
     #[must_use]
     pub const fn as_u32(self) -> u32 {
         self as u32
     }
 }
 
-/// Kind of capture source saved in a [`RestoreTokenRecord`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RestoreTargetKind {
-    /// Connected monitor/output matched by `connector_name`.
     Monitor,
-    /// Open application window matched by `target_app_id` and optional `window_title_hint`.
     Window,
 }
 
-/// Additional target entry stored when a ScreenCast session selected multiple sources (`multiple == true`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreTargetSpec {
-    /// Monitor or window category.
     pub target_kind: RestoreTargetKind,
-    /// Monitor connector name (e.g. `"DP-1"`) when `target_kind == Monitor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connector_name: Option<String>,
-    /// Target window `app_id` when `target_kind == Window`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_app_id: Option<String>,
-    /// Best-effort window title disambiguator when `target_kind == Window`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_title_hint: Option<String>,
 }
 
-/// Stored metadata for a single ScreenCast restore grant owned by an `app_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreTokenRecord {
-    /// Primary target category (`monitor` or `window`).
     pub target_kind: RestoreTargetKind,
-    /// Primary monitor connector name (for `Monitor` targets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connector_name: Option<String>,
-    /// Primary target window `app_id` (for `Window` targets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_app_id: Option<String>,
-    /// Primary target window title hint (for `Window` targets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_title_hint: Option<String>,
-    /// Optional additional targets captured when `multiple == true`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_targets: Vec<RestoreTargetSpec>,
-    /// Portal cursor mode bit (`1` Hidden, `2` Embedded, `4` Metadata).
     pub cursor_mode: u32,
-    /// Portal `persist_mode` (`1` in-memory or `2` persistent on disk).
     pub persist_mode: u32,
-    /// Last-used or creation timestamp in Unix epoch milliseconds (used for LRU and TTL).
     pub updated_unix_ms: u64,
 }
 
 impl RestoreTokenRecord {
-    /// Returns the ordered list of all targets represented by this grant (primary followed by any
-    /// `extra_targets`).
     #[must_use]
     pub fn all_targets(&self) -> Vec<RestoreTargetSpec> {
         let mut out = Vec::with_capacity(1 + self.extra_targets.len());
@@ -155,7 +104,6 @@ impl RestoreTokenRecord {
         out
     }
 
-    /// Constructs a [`RestoreTokenRecord`] from a non-empty list of [`RestoreTargetSpec`] entries.
     #[must_use]
     pub fn from_targets(
         targets: &[RestoreTargetSpec],
@@ -182,22 +130,16 @@ impl RestoreTokenRecord {
     }
 }
 
-/// Errors returned by [`RestoreTokenStore`] persistence and token generation operations.
 #[derive(Debug, Error)]
 pub enum RestoreTokenError {
-    /// Caller supplied an invalid `persist_mode` outside `0..=2`.
     #[error("invalid ScreenCast persist_mode: {0}")]
     InvalidPersistMode(u32),
-    /// Failed to obtain CSPRNG entropy from `/dev/urandom`.
     #[error("failed to read CSPRNG bytes from /dev/urandom: {0}")]
     Rng(#[source] io::Error),
-    /// Target store path or its parent directory is a symlink (refused for security).
     #[error("refusing symlink path for restore token store: {0}")]
     SymlinkRefused(PathBuf),
-    /// Filesystem I/O error while reading or atomically writing the store.
     #[error("restore token store I/O error: {0}")]
     Io(#[from] io::Error),
-    /// JSON serialization error.
     #[error("restore token store JSON error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -215,7 +157,6 @@ struct PersistedStoreFile {
     entries: Vec<PersistedEntry>,
 }
 
-/// Returns the current wall-clock Unix epoch time in milliseconds.
 #[must_use]
 pub fn current_unix_ms() -> u64 {
     SystemTime::now()
@@ -225,9 +166,6 @@ pub fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Resolves the default on-disk restore-token store path:
-/// `$XDG_STATE_HOME/kylver/portal-restore-tokens.json`, falling back to
-/// `$HOME/.local/state/kylver/portal-restore-tokens.json`.
 #[must_use]
 pub fn default_restore_tokens_path() -> Option<PathBuf> {
     if let Some(state_home) = std::env::var_os("XDG_STATE_HOME")
@@ -250,10 +188,6 @@ pub fn default_restore_tokens_path() -> Option<PathBuf> {
         })
 }
 
-/// Generates a cryptographically unpredictable RFC 4122 UUIDv4 token using `/dev/urandom`.
-///
-/// # Errors
-/// Returns [`RestoreTokenError::Rng`] if `/dev/urandom` cannot be opened or read.
 pub fn generate_restore_token() -> Result<String, RestoreTokenError> {
     let mut bytes = [0_u8; 16];
     let mut rng = File::open("/dev/urandom").map_err(RestoreTokenError::Rng)?;
@@ -284,8 +218,6 @@ pub fn generate_restore_token() -> Result<String, RestoreTokenError> {
     ))
 }
 
-/// ScreenCast restore-token store supporting both `persist_mode = 1` (in-memory) and
-/// `persist_mode = 2` (atomic `0o600` JSON file) with strict `(app_id, token)` isolation.
 #[derive(Debug, Clone)]
 pub struct RestoreTokenStore {
     path: Option<PathBuf>,
@@ -295,7 +227,6 @@ pub struct RestoreTokenStore {
 }
 
 impl RestoreTokenStore {
-    /// Creates an in-memory-only [`RestoreTokenStore`] (does not touch the filesystem).
     #[must_use]
     pub fn in_memory() -> Self {
         Self {
@@ -306,8 +237,6 @@ impl RestoreTokenStore {
         }
     }
 
-    /// Loads the restore-token store from [`default_restore_tokens_path`], gracefully starting
-    /// empty when the file does not exist or cannot be parsed.
     #[must_use]
     pub fn load_default() -> Self {
         let Some(path) = default_restore_tokens_path() else {
@@ -316,8 +245,6 @@ impl RestoreTokenStore {
         Self::load_from_path(path, current_unix_ms())
     }
 
-    /// Loads a [`RestoreTokenStore`] backed by `path`, pruning any expired or corrupt entries and
-    /// enforcing [`MAX_RESTORE_TOKENS`] LRU capacity.
     #[must_use]
     pub fn load_from_path(path: PathBuf, now_unix_ms: u64) -> Self {
         let mut store = Self {
@@ -443,36 +370,21 @@ impl PersistedStoreFile {
 }
 
 impl RestoreTokenStore {
-    /// Returns the backing disk path if this store persists `persist_mode = 2` entries to disk.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
-    /// Returns the total number of entries currently held in memory (both `persist_mode = 1` and
-    /// `persist_mode = 2`).
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` when no restore tokens are stored.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Issues and stores a new restore token for `app_id` according to `record.persist_mode`.
-    ///
-    /// - `persist_mode == 0`: validates and returns `Ok(None)` without storing anything.
-    /// - `persist_mode == 1`: stores in memory only (never written to disk, unless LRU eviction
-    ///   dropped an older persistent entry that must be flushed from disk).
-    /// - `persist_mode == 2`: stores in memory and atomically persists all `persist_mode == 2`
-    ///   entries to disk with mode `0o600`.
-    ///
-    /// # Errors
-    /// Returns [`RestoreTokenError`] if `persist_mode` is invalid, `/dev/urandom` fails, or disk
-    /// persistence fails.
     pub fn issue(
         &mut self,
         app_id: &str,
@@ -482,15 +394,6 @@ impl RestoreTokenStore {
         self.rotate(app_id, None, record, now_unix_ms)
     }
 
-    /// Atomically rotates an optional previously redeemed `old_token` owned by `app_id` into a
-    /// fresh CSPRNG token carrying `new_record`.
-    ///
-    /// When `old_token` is `Some(tok)`, `(app_id, tok)` is revoked so redeemed tokens never
-    /// accumulate indefinitely across repeated restores and cannot be replayed after rotation.
-    ///
-    /// # Errors
-    /// Returns [`RestoreTokenError`] if `persist_mode` is invalid, `/dev/urandom` fails, or disk
-    /// persistence fails.
     pub fn rotate(
         &mut self,
         app_id: &str,
@@ -528,15 +431,6 @@ impl RestoreTokenStore {
         Ok(Some(token))
     }
 
-    /// Redeems `token` exclusively for `app_id`.
-    ///
-    /// Strict application isolation:
-    /// - If `token` belongs to a different `app_id`, returns `None` immediately without revealing
-    ///   existence or altering the rightful owner's entry.
-    /// - If `(app_id, token)` exists but has expired (`> ttl_ms`), drops the entry cleanly
-    ///   (updating disk if it was persistent) and returns `None`.
-    /// - Otherwise refreshes `updated_unix_ms` to `now_unix_ms` (LRU touch) and returns a copy of
-    ///   the [`RestoreTokenRecord`].
     pub fn redeem(
         &mut self,
         app_id: &str,
@@ -577,12 +471,6 @@ impl RestoreTokenStore {
         }
     }
 
-    /// Revokes a specific `(app_id, token)` grant.
-    ///
-    /// Returns `true` if a matching grant existed and was removed.
-    ///
-    /// # Errors
-    /// Returns [`RestoreTokenError`] if persisting the updated disk store fails.
     pub fn revoke(&mut self, app_id: &str, token: &str) -> Result<bool, RestoreTokenError> {
         let key = (app_id.to_owned(), token.to_owned());
         let removed = self.entries.remove(&key);
@@ -596,7 +484,6 @@ impl RestoreTokenStore {
         }
     }
 
-    /// Removes all expired entries relative to `now_unix_ms`, returning the count removed.
     pub fn prune_expired(&mut self, now_unix_ms: u64) -> usize {
         let before = self.entries.len();
         let ttl_ms = self.ttl_ms;
@@ -618,8 +505,6 @@ impl RestoreTokenStore {
         removed_persistent
     }
 
-    /// Evicts oldest entries until `len <= max_entries`, returning `true` if any evicted entry was
-    /// persistent (`persist_mode == 2`).
     fn evict_lru_if_needed(&mut self) -> bool {
         let mut evicted_persistent = false;
         while self.entries.len() > self.max_entries {
@@ -720,7 +605,6 @@ const fn is_expired(updated_unix_ms: u64, now_unix_ms: u64, ttl_ms: u64) -> bool
     now_unix_ms.saturating_sub(updated_unix_ms) > ttl_ms
 }
 
-/// Internal error returned by [`ensure_private_dir_strict`].
 #[derive(Debug)]
 pub(crate) enum PrivateDirError {
     Symlink(PathBuf),
@@ -736,7 +620,6 @@ impl From<PrivateDirError> for RestoreTokenError {
     }
 }
 
-/// Checks whether any existing component of `path` is a symlink, returning the symlink path if so.
 pub(crate) fn has_symlink_component(path: &Path) -> Option<PathBuf> {
     let mut cur = PathBuf::new();
     for comp in path.components() {
@@ -783,9 +666,6 @@ fn ensure_directory_component(path: &Path) -> Result<(), PrivateDirError> {
     Ok(())
 }
 
-/// Creates `dir` component-by-component without following any symlink, opens the target directory
-/// via `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, and enforces mode `0o700` via `fchmod` propagating
-/// all errors cleanly.
 pub(crate) fn ensure_private_dir_strict(dir: &Path) -> Result<(), PrivateDirError> {
     let mut cur = PathBuf::new();
     for comp in dir.components() {

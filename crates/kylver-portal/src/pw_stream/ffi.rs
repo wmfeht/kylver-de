@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Access to mapped planes and metadata while a PipeWire buffer is dequeued.
 use super::*;
 
 fn valid_array<T>(ptr: *mut T, count: usize) -> bool {
@@ -11,18 +10,12 @@ fn fits_meta<T>(ptr: *mut T, size: usize) -> bool {
     !ptr.is_null() && size >= size_of::<T>() && ptr.is_aligned()
 }
 
-/// Lifetime-tied RAII wrapper around a dequeued PipeWire `pw_buffer`.
-///
-/// Borrows `&'a Stream` exclusively for the duration between `pw_stream_dequeue_buffer`
-/// and `pw_stream_queue_buffer`, guaranteeing the buffer is returned to PipeWire on [`Self::queue`]
-/// or [`Drop`] without exposing raw pointers or unbounded lifetimes to callers.
 pub(super) struct DequeuedBuffer<'a> {
     stream: &'a Stream,
     raw: NonNull<pw_sys::pw_buffer>,
 }
 
 impl<'a> DequeuedBuffer<'a> {
-    /// Dequeues the next available PipeWire buffer from `stream`.
     pub(super) fn dequeue(stream: &'a Stream) -> Option<Self> {
         #[expect(
             unsafe_code,
@@ -35,8 +28,6 @@ impl<'a> DequeuedBuffer<'a> {
         NonNull::new(raw).map(|raw| Self { stream, raw })
     }
 
-    /// Copies packed frame bytes into PipeWire's mapped primary plane (`spa_data[0].data`)
-    /// without modifying `spa_data[0].fd` or `spa_data[0].type_`, and updates `spa_chunk`.
     pub(super) fn populate_primary_plane_from_bytes(&mut self, bytes: &[u8], stride: i32) -> bool {
         let Some(spa_buf) = self.spa_buffer() else {
             return false;
@@ -95,8 +86,6 @@ impl<'a> DequeuedBuffer<'a> {
         true
     }
 
-    /// Marks the primary plane's `spa_chunk` as empty and corrupted (`SPA_CHUNK_FLAG_CORRUPTED`)
-    /// when frame population fails so consumers discard the recycled buffer cleanly.
     pub(super) fn mark_primary_plane_corrupted(&mut self) {
         let Some(spa_buf) = self.spa_buffer() else {
             return;
@@ -144,9 +133,6 @@ impl<'a> DequeuedBuffer<'a> {
         }
     }
 
-    /// Populates `SPA_META_Header`, `SPA_META_VideoDamage`, and `SPA_META_Cursor` entries on
-    /// the dequeued buffer (explicitly invalidating stale `SPA_META_Cursor` metadata with
-    /// `id = 0` when `cursor` is `None`).
     pub(super) fn write_metas(&mut self, frame: &PwVideoFrame, seq: u64, damage: &[DamageRect]) {
         let Some(metas) = self.metas() else {
             return;
@@ -210,7 +196,6 @@ impl<'a> DequeuedBuffer<'a> {
         }
     }
 
-    /// Returns this buffer to its owning PipeWire stream.
     pub(super) fn queue(self) {
         drop(self);
     }
@@ -244,7 +229,6 @@ impl Drop for DequeuedBuffer<'_> {
     }
 }
 
-/// Returns `true` when `stream` is currently driving the PipeWire graph (`PW_STREAM_FLAG_DRIVER`).
 pub(super) fn stream_is_driving(stream: &Stream) -> bool {
     #[expect(
         unsafe_code,
@@ -257,7 +241,6 @@ pub(super) fn stream_is_driving(stream: &Stream) -> bool {
     }
 }
 
-/// Triggers a PipeWire graph processing cycle on a driving output stream after queueing a frame.
 pub(super) fn stream_trigger_process(stream: &Stream) {
     #[expect(
         unsafe_code,
@@ -274,8 +257,6 @@ pub(super) fn stream_trigger_process(stream: &Stream) {
     }
 }
 
-/// Borrows `spa_buffer.datas` as a mutable slice tied to the lifetime of the caller's borrow.
-///
 /// # Safety
 /// `spa_buf` must point to a valid, aligned `spa_buffer` uniquely owned by the current thread
 /// for the entire duration of lifetime `'a`, and `datas` must point to `n_datas` valid
@@ -299,8 +280,6 @@ unsafe fn spa_buffer_datas_mut<'a>(
     Some(slice)
 }
 
-/// Borrows `spa_buffer.metas` as a shared slice tied to the lifetime of the caller's borrow.
-///
 /// # Safety
 /// `spa_buf` must point to a valid, aligned `spa_buffer` owned by the current thread for `'a`,
 /// and `metas` must point to `n_metas` valid contiguous `spa_meta` entries.
@@ -323,8 +302,6 @@ unsafe fn spa_buffer_metas<'a>(
     Some(slice)
 }
 
-/// Borrows a `spa_chunk` pointer mutably after verifying non-null and alignment.
-///
 /// # Safety
 /// If non-null, `chunk_ptr` must point to a valid, uniquely owned `spa_chunk` for `'a`.
 #[expect(
@@ -342,8 +319,6 @@ unsafe fn spa_data_chunk_mut<'a>(
     unsafe { chunk_ptr.as_mut() }
 }
 
-/// Copies `src` (clamped to `maxsize`) into a writable non-overlapping destination pointer.
-///
 /// # Safety
 /// If `dst` is non-null and `src` is non-empty, `dst` must point to at least `maxsize`
 /// writable bytes that do not overlap `src`.
@@ -363,8 +338,6 @@ unsafe fn copy_to_mem_ptr(dst: *mut c_void, maxsize: usize, src: &[u8]) {
     }
 }
 
-/// Writes `header` into a PipeWire `SPA_META_Header` slot.
-///
 /// # Safety
 /// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
 /// owned by the current thread for the duration of this call.
@@ -389,8 +362,6 @@ pub(super) unsafe fn write_meta_header(
     true
 }
 
-/// Writes a single `spa_meta_region` at `base.add(index)`.
-///
 /// # Safety
 /// `base` must be non-null, aligned for `spa_meta_region`, and valid for writes at offset
 /// `index`.
@@ -412,9 +383,6 @@ unsafe fn write_single_region(
     }
 }
 
-/// Writes up to [`MAX_DAMAGE_RECTS`] clamped damage regions (plus a terminating `0×0` sentinel
-/// when capacity permits) into a `SPA_META_VideoDamage` metadata slot.
-///
 /// # Safety
 /// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
 /// owned by the current thread for the duration of this call.
@@ -477,9 +445,6 @@ pub(super) unsafe fn write_meta_damage_regions(
     count
 }
 
-/// Writes an invalid (`id = 0`) `SPA_META_Cursor` header to clear stale cursor metadata on a
-/// recycled PipeWire buffer when no cursor update is attached.
-///
 /// # Safety
 /// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
 /// owned by the current thread for the duration of this call.
@@ -506,9 +471,6 @@ pub(super) unsafe fn write_meta_cursor_invalid(meta_data: *mut c_void, meta_size
     true
 }
 
-/// Writes `SPA_META_Cursor` (position, hotspot, and optional embedded `spa_meta_bitmap` +
-/// sprite pixels) into a PipeWire metadata slot with strict checked geometry validation.
-///
 /// # Safety
 /// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
 /// owned by the current thread for the duration of this call.
@@ -639,8 +601,6 @@ fn cursor_pixels(cursor: &CursorState) -> Option<&[u8]> {
     Some(&bytes[..required_bytes])
 }
 
-/// Writes `val` to `dst`.
-///
 /// # Safety
 /// `dst` must be non-null, aligned for `spa_meta_cursor`, and valid for writes.
 #[expect(
@@ -654,8 +614,6 @@ unsafe fn write_cursor_struct(dst: *mut spa_sys::spa_meta_cursor, val: spa_sys::
     }
 }
 
-/// Writes `val` at `base.add(byte_offset)`.
-///
 /// # Safety
 /// `base.add(byte_offset)` must be in-bounds of the caller's writable metadata allocation and
 /// aligned for `spa_meta_bitmap`.
@@ -676,8 +634,6 @@ unsafe fn write_bitmap_struct_at(base: *mut u8, byte_offset: usize, val: spa_sys
     }
 }
 
-/// Copies `pixels` at `base.add(byte_offset)`.
-///
 /// # Safety
 /// `base.add(byte_offset)` must point to at least `pixels.len()` writable bytes non-overlapping
 /// with `pixels`.

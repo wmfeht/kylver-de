@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Window visibility, active toplevel capture pacing, redraw flags, and `wl_surface.frame`
-//! callback querying and emission on [`KylverState`].
-
 use kylver_core::{StashSuspendState, WindowId};
 use smithay::{
     desktop::PopupManager,
@@ -92,34 +89,26 @@ fn send_window_tree_frame_callbacks(window: &ManagedWindow, time_ms: u32) {
 }
 
 impl KylverState {
-    /// Returns elapsed compositor uptime in milliseconds (clamped to `u32::MAX` for Wayland
-    /// input timestamps).
     #[must_use]
     pub fn elapsed_ms(&self) -> u32 {
         u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX)
     }
 
-    /// Consumes the pending redraw flag set by Wayland surface commits or reducer actions.
     #[must_use]
     pub fn take_needs_redraw(&mut self) -> bool {
         std::mem::replace(&mut self.needs_redraw, false)
     }
 
-    /// Returns `true` if an inactive-workspace surface has a pending explicit-sync commit waiting
-    /// to be signaled.
     #[must_use]
     pub const fn has_inactive_sync_commit(&self) -> bool {
         self.inactive_sync_commit
     }
 
-    /// Consumes the pending inactive-workspace explicit-sync commit flag.
     #[must_use]
     pub fn take_inactive_sync_commit(&mut self) -> bool {
         std::mem::replace(&mut self.inactive_sync_commit, false)
     }
 
-    /// Returns `true` if `win_id` is currently visible on any enabled output (on an active
-    /// workspace, in overview mode, or during a workspace slide transition).
     #[must_use]
     pub fn is_window_visible(&self, win_id: WindowId) -> bool {
         if self.core.is_overview_active() || self.reconciler.is_workspace_sliding() {
@@ -130,9 +119,6 @@ impl KylverState {
             .is_some_and(|w| self.core.is_workspace_key_visible(w.workspace_key()))
     }
 
-    /// Returns `true` if at least one window is currently targeted by an active toplevel capture
-    /// session (`ext-image-copy-capture-v1` content session or native single-window screen
-    /// recording) while the session is unlocked.
     #[must_use]
     pub fn has_active_toplevel_captures(&self) -> bool {
         !self.core.is_locked()
@@ -140,9 +126,6 @@ impl KylverState {
                 || self.capture.active_recording_window().is_some())
     }
 
-    /// Returns `true` if `win_id` is currently targeted by an active toplevel capture session
-    /// (`ext-image-copy-capture-v1` content session or native single-window screen recording)
-    /// while the session is unlocked.
     #[must_use]
     pub fn is_window_actively_captured(&self, win_id: WindowId) -> bool {
         !self.core.is_locked()
@@ -150,11 +133,6 @@ impl KylverState {
                 || self.capture.active_recording_window() == Some(win_id))
     }
 
-    /// Returns `true` if `win_id` should receive `wl_surface.frame` callbacks at full active
-    /// display cadence rather than the throttled `INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL`.
-    ///
-    /// True whenever `win_id` is visible on an active output OR is actively being captured as a
-    /// toplevel screencast / single-window recording while unlocked.
     #[must_use]
     pub fn should_pace_window_actively(&self, win_id: WindowId) -> bool {
         self.is_window_visible(win_id) || self.is_window_actively_captured(win_id)
@@ -202,9 +180,6 @@ impl KylverState {
             .is_some_and(|icon| surface_tree_has_frame_callbacks(&icon.surface))
     }
 
-    /// Returns `true` if any **visible** or **actively captured** mapped window, popup,
-    /// override-redirect surface, cursor, or DnD icon (or live lock surface while locked)
-    /// currently has pending `wl_surface.frame` callbacks waiting to be signaled.
     #[must_use]
     pub fn has_visible_pending_frame_callbacks(&self) -> bool {
         if self.core.is_locked() {
@@ -216,8 +191,6 @@ impl KylverState {
         window_pending || self.has_unlocked_auxiliary_frame_callbacks()
     }
 
-    /// Returns `true` if any uncaptured **inactive-workspace** window or popup currently has
-    /// pending `wl_surface.frame` callbacks waiting to be signaled at the throttled cadence.
     #[must_use]
     pub fn has_inactive_pending_frame_callbacks(&self) -> bool {
         self.windows.iter().any(|(&win_id, window)| {
@@ -225,8 +198,6 @@ impl KylverState {
         })
     }
 
-    /// Returns `true` if any mapped window, popup, override-redirect surface, cursor, or DnD icon
-    /// currently has pending `wl_surface.frame` callbacks waiting to be signaled.
     #[must_use]
     pub fn has_pending_frame_callbacks(&self) -> bool {
         self.has_visible_pending_frame_callbacks() || self.has_inactive_pending_frame_callbacks()
@@ -241,9 +212,6 @@ impl KylverState {
         }
     }
 
-    /// Sends Wayland frame-done callbacks to every **visible** or **actively captured** mapped
-    /// toplevel, X11 surface, override-redirect window, active popup surface tree, cursor, and DnD
-    /// icon (or exclusively live lock surfaces while locked).
     pub fn send_visible_frame_callbacks(&self) {
         let time_ms = self.elapsed_ms();
         if self.core.is_locked() {
@@ -283,9 +251,6 @@ impl KylverState {
         )
     }
 
-    /// Sends Wayland frame-done callbacks to uncaptured **inactive-workspace** windows and their
-    /// popups (called at `INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL` so hidden apps do not
-    /// render at display refresh rate while still avoiding swapchain stalls).
     pub fn send_inactive_frame_callbacks(&self) {
         let time_ms = self.elapsed_ms();
         for (&win_id, window) in &self.windows {
@@ -297,8 +262,6 @@ impl KylverState {
         }
     }
 
-    /// Sends Wayland frame-done callbacks to every mapped toplevel, X11 surface, override-redirect
-    /// window, and active popup surface tree.
     pub fn send_frame_callbacks(&self) {
         self.send_visible_frame_callbacks();
         self.send_inactive_frame_callbacks();

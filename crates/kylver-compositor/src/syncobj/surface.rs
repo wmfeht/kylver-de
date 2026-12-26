@@ -11,9 +11,6 @@ use smithay::{
 use std::{os::fd::AsFd, sync::Mutex};
 use tracing::warn;
 
-/// Per-surface `data_map` entry storing the most recent committed [`SurfaceSyncPoints`] and
-/// tracking whether this slot owns responsibility for signaling `release_point` if overwritten,
-/// cleared, or dropped before a Stage B renderer calls [`take_surface_sync_points`].
 #[derive(Debug, Default)]
 struct StoredSurfaceSyncPoints {
     points: SurfaceSyncPoints,
@@ -54,18 +51,6 @@ impl Drop for StoredSurfaceSyncPoints {
     }
 }
 
-/// Snapshots the committed [`DrmSyncobjCachedState`] of `surface` into per-surface user data so
-/// Stage B renderers can inspect [`SurfaceSyncPoints`] even after Smithay's
-/// `on_commit_buffer_handler` runs.
-///
-/// When `take_from_cached` is `true` (used when `on_commit_buffer_handler` is disabled), the points
-/// are moved out of the committed [`DrmSyncobjCachedState`] so they never bleed into subsequent
-/// implicit commits, and ownership of signaling any un-taken `release_point` is tracked so
-/// overwriting, clearing, or dropping the surface never deadlocks the client.
-///
-/// When `take_from_cached` is `false` (Stage B DRM/nested backends with
-/// `track_renderer_buffers == true`, where Smithay's `on_commit_buffer_handler` is active),
-/// Smithay's renderer buffer wrapper remains the sole release signaler unless explicitly taken.
 pub fn snapshot_surface_sync_points(
     surface: &WlSurface,
     take_from_cached: bool,
@@ -101,9 +86,6 @@ pub fn snapshot_surface_sync_points(
     })
 }
 
-/// Clears any snapshotted explicit sync points stored on `surface` (for example when a client
-/// attaches a `NULL` buffer), signaling any un-taken owned release timeline point so the client
-/// never deadlocks.
 pub fn clear_surface_sync_points(surface: &WlSurface) {
     with_states(surface, |states| {
         {
@@ -128,9 +110,6 @@ pub fn clear_surface_sync_points(surface: &WlSurface) {
     });
 }
 
-/// Returns the committed [`SurfaceSyncPoints`] for `surface`, or an empty [`SurfaceSyncPoints`]
-/// when the surface uses implicit synchronization or `wp_linux_drm_syncobj_manager_v1` is not
-/// advertised.
 #[must_use]
 pub fn surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
     with_states(surface, |states| {
@@ -155,11 +134,6 @@ pub fn surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
     })
 }
 
-/// Returns `true` when `surface` or any descendant subsurface in its tree has a committed
-/// `linux-drm-syncobj-v1` explicit-sync acquire timeline point that has **not yet signaled** (or
-/// cannot be proven signaled).
-///
-/// Surfaces using implicit synchronization (no acquire timeline point) return `false`.
 #[must_use]
 pub fn surface_has_unsignaled_acquire_point(surface: &WlSurface) -> bool {
     let unsignaled = std::cell::Cell::new(false);
@@ -209,13 +183,6 @@ pub fn surface_has_unsignaled_acquire_point(surface: &WlSurface) -> bool {
     unsignaled.get()
 }
 
-/// Takes only the committed explicit-sync release timeline point from an already-locked
-/// [`SurfaceData`] while **preserving** the committed `acquire_point` inside the surface's
-/// snapshotted sync-point slot.
-///
-/// Used when signaling release points for stashed windows on DRM so the hybrid stash freeze guard
-/// can still accurately detect an unsignaled explicit-sync acquire fence before calling
-/// `FreezeUnit`.
 #[must_use]
 pub fn take_release_point_preserving_acquire_from_states(
     states: &SurfaceData,
@@ -259,16 +226,6 @@ pub fn take_release_point_preserving_acquire_from_states(
     }
 }
 
-/// Takes and clears the committed [`SurfaceSyncPoints`] directly from an already-locked
-/// [`SurfaceData`] reference, transferring ownership of the acquire and release timeline points to
-/// the caller without re-acquiring Smithay's per-surface mutex.
-///
-/// Use this inside Smithay surface-tree traversal callbacks (such as
-/// [`smithay::wayland::compositor::with_surface_tree_downward`]) that already hold the surface
-/// lock, where calling [`take_surface_sync_points`] (`with_states`) would self-deadlock.
-///
-/// If a newer cached point set supersedes an older owned snapshot, the superseded snapshot's
-/// release point is signaled automatically before returning the newer points.
 #[must_use]
 pub fn take_surface_sync_points_from_states(states: &SurfaceData) -> SurfaceSyncPoints {
     let from_cached = {
@@ -303,11 +260,6 @@ pub fn take_surface_sync_points_from_states(states: &SurfaceData) -> SurfaceSync
     }
 }
 
-/// Takes and clears the committed [`SurfaceSyncPoints`] from `surface`, transferring ownership of
-/// the acquire and release timeline points to the caller.
-///
-/// If a newer cached point set supersedes an older owned snapshot, the superseded snapshot's
-/// release point is signaled automatically before returning the newer points.
 #[must_use]
 pub fn take_surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
     with_states(surface, take_surface_sync_points_from_states)

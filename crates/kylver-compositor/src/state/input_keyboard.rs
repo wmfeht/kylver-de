@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Hardware keyboard event routing through IME grab arbitration, VT switching, overview
-//! keyboard interception, and Luau workflow keybinds on [`KylverState`].
-
 use std::sync::PoisonError;
 use std::time::Instant;
 
@@ -171,9 +168,6 @@ fn compute_copy_paste_modifiers(
 }
 
 impl KylverState {
-    /// Processes a raw XKB keycode press or release through held-key tracking, the Wayland IME
-    /// grab arbitration layer, VT switcher, overview keyboard interceptor, and Luau workflow
-    /// keybind registry.
     pub fn handle_key_event(&mut self, keycode: Keycode, key_state: KeyState, time: u32) {
         self.handle_key_event_at(keycode, key_state, time, Instant::now());
     }
@@ -694,8 +688,6 @@ impl KylverState {
         }
     }
 
-    /// Clock-injected implementation of [`Self::handle_key_event`] used by production input
-    /// dispatch and deterministic key-repeat unit tests.
     pub fn handle_key_event_at(
         &mut self,
         keycode: Keycode,

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Scene transitions run against the current component, including its pending actions.
 use super::{BarMode, HarnessMode, ShellHarnessComponent};
 use crate::fixtures::{FixtureProfile, apply_fixture, build_compositor_snapshot};
 use kylver_services::ShellConfig;

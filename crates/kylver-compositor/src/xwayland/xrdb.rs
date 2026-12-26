@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Best-effort publication of Xft.dpi without blocking the compositor.
-
 use std::{
     io::Write,
     process::{Child, Stdio},
@@ -9,10 +7,8 @@ use std::{
 };
 use tracing::{debug, warn};
 
-/// Maximum duration allowed for a best-effort `xrdb -nocpp -merge` helper before terminating it.
 const XRDB_MERGE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Poll interval used while waiting for `xrdb -nocpp -merge` to exit within [`XRDB_MERGE_TIMEOUT`].
 const XRDB_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub(super) fn publish_xft_dpi_async(x_display: String, dpi: i32) {

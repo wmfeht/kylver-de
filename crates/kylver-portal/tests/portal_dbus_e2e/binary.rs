@@ -2,9 +2,7 @@
 
 use super::*;
 
-// ---------------------------------------------------------------------------
 // Mock org.kylver.Compositor (matching crates/kylver-compositor/src/dbus.rs)
-// ---------------------------------------------------------------------------
 
 mod mock_compositor {
     use std::sync::{Arc, Mutex};

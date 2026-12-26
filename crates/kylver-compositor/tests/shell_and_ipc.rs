@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Headless integration tests covering:
-//! 1. `kylverctl`-compatible control IPC (`kylver_protocol::ipc::send_request`) against `spawn_headless`.
-//! 2. `kylver_shell_v1` security (`can_view` blocks untrusted clients), lifecycle (`configure`,
-//!    `attach_ring`, `commit_frame` -> `frame_done`, `state_snapshot`, `theme_changed`,
-//!    `switch_workspace`, exclusive zones, native seat pointer & exclusive keyboard focus,
-//!    seq-matched `shell_command`/`shell_reply` relay, and crash/disconnect cleanup).
-
 mod common;
 
 use std::{

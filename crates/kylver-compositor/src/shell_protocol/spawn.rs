@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Launch a compositor-owned shell on a private socket pair.
-
 use std::{
     os::{fd::AsRawFd, unix::net::UnixStream},
     path::{Path, PathBuf},
@@ -19,15 +17,6 @@ use tracing::info;
 use super::spawn_trusted_shell_with_args;
 use crate::state::{ClientState, KylverState};
 
-/// Spawns the trusted out-of-process `kylver-shell` binary connected via a pre-authenticated
-/// `UnixStream::pair()` (`WAYLAND_SOCKET`) with `ClientState::is_trusted_shell = true`.
-///
-/// Clears `FD_CLOEXEC` on the child socket descriptor using safe `rustix::io::fcntl_setfd` so the
-/// child inherits the pre-connected Wayland descriptor without any `unsafe` code.
-///
-/// # Errors
-/// Returns an error if creating the socket pair, clearing `FD_CLOEXEC`, spawning `kylver-shell`,
-/// or inserting the trusted client into `display_handle` fails.
 pub fn spawn_trusted_shell(
     display_handle: &DisplayHandle,
     binary_hint: Option<&Path>,
@@ -36,13 +25,6 @@ pub fn spawn_trusted_shell(
     spawn_trusted_shell_with_args(display_handle, binary_hint, &[], socket_name, &[])
 }
 
-/// Spawns the trusted out-of-process `kylver-shell` binary for a live [`KylverState`], inheriting
-/// the compositor's live effective `(XCURSOR_THEME, XCURSOR_SIZE)` configuration from
-/// [`KylverState::effective_cursor_config`] alongside any `extra_env` session overrides.
-///
-/// # Errors
-/// Returns an error if creating the socket pair, clearing `FD_CLOEXEC`, spawning `kylver-shell`,
-/// or inserting the trusted client into `state.display_handle` fails.
 pub fn spawn_trusted_shell_for_state(
     state: &KylverState,
     binary_hint: Option<&Path>,
@@ -152,12 +134,6 @@ pub(super) fn launch(
     Ok((client, child))
 }
 
-/// Resolves the `kylver-shell` executable path in priority order:
-/// 1. Explicit `binary_hint` if provided.
-/// 2. Non-empty `KYLVER_SHELL_BIN` environment variable override (useful in dev scripts and tests).
-/// 3. Sibling `kylver-shell` next to `std::env::current_exe()` (including `../kylver-shell` when
-///    invoked from a Cargo integration test binary under `target/<profile>/deps/`).
-/// 4. Fallback bare `"kylver-shell"` resolved via `$PATH`.
 #[must_use]
 pub fn resolve_shell_binary(binary_hint: Option<&Path>) -> PathBuf {
     if let Some(hint) = binary_hint {

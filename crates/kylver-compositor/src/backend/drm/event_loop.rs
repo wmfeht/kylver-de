@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Main DRM `calloop` event loop: wait-timeout / late-latch scheduling, ready-subsystem dispatch,
-//! multi-output render tick, post-render captures, explicit-sync signaling, and idle frame
-//! callback pacing.
-
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -837,8 +833,6 @@ fn flush_paused_or_headless_outputs(rt: &mut DrmRuntime) {
     rt.state.rune_surfaces.flush_frame_dones();
 }
 
-/// Runs the DRM backend's main `calloop` event loop until `rt.state.should_quit` is set or a
-/// fatal dispatch/socket error occurs.
 pub(super) fn run_drm_event_loop(bundle: &mut DrmSessionBundle) -> anyhow::Result<()> {
     let mut clients: Vec<Client> = Vec::new();
     let mut animating = false;

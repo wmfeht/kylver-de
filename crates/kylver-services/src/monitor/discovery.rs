@@ -210,12 +210,6 @@ impl MonitorBrightnessService {
             && self.inner.discovery_gen.load(Ordering::Acquire) == expected_gen
     }
 
-    /// Notifies the service that `CompositorSnapshot.outputs` changed.
-    ///
-    /// When connectors are added or removed (and the service is active and not offline), triggers
-    /// non-blocking asynchronous re-discovery on the attached Tokio runtime, aborting any stale
-    /// in-flight discovery task so out-of-order completions can never overwrite newer topology.
-    /// Returns `true` if connector membership changed and re-discovery was scheduled.
     pub fn on_outputs_changed(&self, outputs: &[OutputSummary]) -> bool {
         if !self.inner.active.load(Ordering::Acquire) {
             return false;
@@ -267,9 +261,6 @@ impl MonitorBrightnessService {
         true
     }
 
-    /// Discovers sysfs backlight and DDC/CI I2C bus bindings for `outputs` and refreshes any
-    /// connectors whose cached value is missing or past TTL (while respecting the post-write
-    /// holdoff window).
     pub async fn discover_and_refresh(
         &self,
         outputs: &[OutputSummary],
@@ -282,7 +273,6 @@ impl MonitorBrightnessService {
         self.discover_and_refresh_descriptors(&descriptors).await
     }
 
-    /// Descriptor-level helper backing [`Self::discover_and_refresh`].
     pub async fn discover_and_refresh_descriptors(
         &self,
         descriptors: &[OutputDescriptor],

@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Async-signal-safe POSIX shutdown signal watcher (`SIGTERM`, `SIGINT`, `SIGHUP`) backed by a
-//! non-blocking `UnixStream::pair()` self-pipe and `signal-hook` (100% safe Rust, zero `unsafe`).
-//!
-//! Using a self-pipe via [`signal_hook::low_level::pipe::register`] guarantees reliable signal
-//! delivery even when background `tokio`, Vulkan, or PipeWire worker threads are running and
-//! might mask `signalfd`.
-
 use std::{
     fmt,
     io::{ErrorKind, Read},
@@ -28,19 +21,14 @@ use signal_hook::{
     flag, low_level,
 };
 
-/// POSIX termination signal received by [`ShutdownSignalWatcher`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReceivedSignal {
-    /// `SIGTERM`: graceful shutdown requested by `systemd`, a display manager, or `kill`.
     Term,
-    /// `SIGINT`: interactive interrupt (for example `Ctrl+C` in a nested dev session or TTY).
     Int,
-    /// `SIGHUP`: controlling terminal or display manager hangup.
     Hup,
 }
 
 impl ReceivedSignal {
-    /// Returns the canonical POSIX signal name (`"SIGTERM"`, `"SIGINT"`, or `"SIGHUP"`).
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -57,12 +45,6 @@ impl fmt::Display for ReceivedSignal {
     }
 }
 
-/// Async-signal-safe watcher for `SIGTERM`, `SIGINT`, and `SIGHUP`.
-///
-/// Signal handlers set an atomic flag and write a wakeup byte into an internal non-blocking,
-/// `FD_CLOEXEC` [`UnixStream`] pair. Callers can either poll [`Self::poll_fd`] in `calloop` /
-/// `epoll` with zero CPU wakeups, or poll [`Self::drain_signal`] directly in frame loops (such as
-/// `winit`). All signal handlers are automatically unregistered on [`Drop`].
 pub struct ShutdownSignalWatcher {
     read_end: UnixStream,
     term_flag: Arc<AtomicBool>,
@@ -83,23 +65,15 @@ impl fmt::Debug for ShutdownSignalWatcher {
 }
 
 impl ShutdownSignalWatcher {
-    /// Registers async-signal-safe handlers for `SIGTERM`, `SIGINT`, and `SIGHUP`.
-    ///
-    /// # Errors
-    /// Returns an error if creating or configuring the self-pipe fails, or if `signal-hook` fails
-    /// to register any of the three POSIX signals.
     pub fn new() -> anyhow::Result<Self> {
         Self::with_signals(Some(SIGTERM), Some(SIGINT), Some(SIGHUP))
     }
 
-    /// Registers a single custom signal as `ReceivedSignal::Term` for hermetic cross-module tests.
     #[cfg(test)]
     pub(crate) fn for_test_signal(sig: i32) -> anyhow::Result<Self> {
         Self::with_signals(Some(sig), None, None)
     }
 
-    /// Registers handlers for optional custom signal numbers (used by [`Self::new`] for
-    /// `SIGTERM`/`SIGINT`/`SIGHUP` and by hermetic unit tests with `SIGUSR1`/`SIGUSR2`).
     fn with_signals(
         term_sig: Option<i32>,
         int_sig: Option<i32>,
@@ -165,11 +139,6 @@ impl ShutdownSignalWatcher {
         Ok(())
     }
 
-    /// Clones the read-end file descriptor for zero-CPU `calloop::generic::Generic` / `epoll`
-    /// readiness registration.
-    ///
-    /// # Errors
-    /// Returns an error if duplicating the underlying file descriptor fails.
     pub fn poll_fd(&self) -> anyhow::Result<OwnedFd> {
         self.read_end
             .as_fd()
@@ -177,10 +146,6 @@ impl ShutdownSignalWatcher {
             .context("failed to clone shutdown signal poll fd")
     }
 
-    /// Drains pending wakeup bytes from the self-pipe without blocking and returns the next
-    /// received shutdown signal, if any.
-    ///
-    /// Safe to invoke from both `calloop` readiness callbacks and `winit` frame loops.
     #[must_use]
     pub fn drain_signal(&self) -> Option<ReceivedSignal> {
         // Always drain the pipe FIRST so level-triggered `epoll` / `calloop` sources clear
@@ -226,7 +191,6 @@ fn configure_pipe_end(stream: &UnixStream, role: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Serializes unit tests across modules that send real process-wide `SIGUSR1` / `SIGUSR2` signals.
 #[cfg(test)]
 pub(crate) static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

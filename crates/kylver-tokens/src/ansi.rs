@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! 16-color ANSI terminal palette ([`AnsiPalette`]), deterministic WCAG-legible fallback
-//! derivation from [`SemanticTokens`], and [`ThemeTone`] adaptation.
-
 use serde::{Deserialize, Serialize};
 
 use crate::color::Rgba;
@@ -11,45 +8,24 @@ use crate::tone::{Oklab, ThemeTone, ensure_contrast, oklab_to_srgb, srgb_to_okla
 
 const CHROMATIC_SLOTS: [usize; 12] = [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14];
 
-/// Standard 16-color ANSI terminal palette (`color0`–`color15`).
-///
-/// Embedded optionally on [`SemanticTokens::ansi`]. When a theme omits `[ansi]`,
-/// [`SemanticTokens::resolved_ansi`] deterministically derives a balanced, WCAG-legible palette
-/// via [`AnsiPalette::derive_from`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnsiPalette {
-    /// ANSI color 0: normal black.
     pub black: Rgba,
-    /// ANSI color 1: normal red.
     pub red: Rgba,
-    /// ANSI color 2: normal green.
     pub green: Rgba,
-    /// ANSI color 3: normal yellow.
     pub yellow: Rgba,
-    /// ANSI color 4: normal blue.
     pub blue: Rgba,
-    /// ANSI color 5: normal magenta.
     pub magenta: Rgba,
-    /// ANSI color 6: normal cyan.
     pub cyan: Rgba,
-    /// ANSI color 7: normal white.
     pub white: Rgba,
-    /// ANSI color 8: bright black (dimmed / comment neutral).
     pub bright_black: Rgba,
-    /// ANSI color 9: bright red.
     pub bright_red: Rgba,
-    /// ANSI color 10: bright green.
     pub bright_green: Rgba,
-    /// ANSI color 11: bright yellow.
     pub bright_yellow: Rgba,
-    /// ANSI color 12: bright blue.
     pub bright_blue: Rgba,
-    /// ANSI color 13: bright magenta.
     pub bright_magenta: Rgba,
-    /// ANSI color 14: bright cyan.
     pub bright_cyan: Rgba,
-    /// ANSI color 15: bright white.
     pub bright_white: Rgba,
 }
 
@@ -60,7 +36,6 @@ impl Default for AnsiPalette {
 }
 
 impl AnsiPalette {
-    /// Curated Arctic Dusk ANSI 16 palette for the canonical `kylver` preset.
     #[must_use]
     pub const fn kylver_default() -> Self {
         Self {
@@ -83,7 +58,6 @@ impl AnsiPalette {
         }
     }
 
-    /// Returns all 16 colors ordered by ANSI index `0..=15`.
     #[must_use]
     pub const fn as_array(&self) -> [Rgba; 16] {
         [
@@ -106,7 +80,6 @@ impl AnsiPalette {
         ]
     }
 
-    /// Constructs an [`AnsiPalette`] from an array ordered by ANSI index `0..=15`.
     #[must_use]
     pub const fn from_array(colors: [Rgba; 16]) -> Self {
         Self {
@@ -172,14 +145,6 @@ impl AnsiPalette {
         ]
     }
 
-    /// Deterministically derives a balanced, WCAG-legible 16-color ANSI palette from `tokens`.
-    ///
-    /// - Seeds `red`, `green`, `yellow`, and (when hue-compatible) `blue`/`magenta`/`cyan` from
-    ///   `tokens.text.*`, synthesizing any missing hues in perceptual OKLab matching the theme's
-    ///   chromatic lightness and saturation.
-    /// - Guarantees ANSI chromatic slots `1..=6` and `9..=14` meet at least `3.0:1` WCAG contrast
-    ///   against `tokens.surface.base`, `white` (`7`) meets `>= 4.5:1`, and `bright_white` (`15`)
-    ///   meets `>= 7.0:1` on both dark and light themes.
     #[must_use]
     pub fn derive_from(tokens: &SemanticTokens) -> Self {
         let bg = tokens.surface.base.with_alpha(1.0);
@@ -256,15 +221,6 @@ impl AnsiPalette {
         (black, bright_black)
     }
 
-    /// Transforms this ANSI 16 palette for `tone` against the tone-adjusted `base_surface`.
-    ///
-    /// - [`ThemeTone::Default`] returns `*self` unmodified.
-    /// - [`ThemeTone::Darker`] and [`ThemeTone::Lighter`] apply subtle OKLab lightness shifts and
-    ///   preserve WCAG legibility against `base_surface` (`>= 3.0:1` for chromatic colors,
-    ///   `>= 4.5:1` for `white`, `>= 7.0:1` for `bright_white`).
-    /// - [`ThemeTone::Contrast`] boosts chromatic separation and enforces stricter floors
-    ///   (`>= 4.5:1` for all chromatic slots `1..=6` and `9..=14`, `>= 3.5:1` for `bright_black`,
-    ///   `>= 7.0:1` for `white`, and `>= 10.0:1` for `bright_white`).
     #[must_use]
     pub fn with_tone(&self, base_surface: Rgba, is_light: bool, tone: ThemeTone) -> Self {
         let (shift, black_shift) = match (tone, is_light) {

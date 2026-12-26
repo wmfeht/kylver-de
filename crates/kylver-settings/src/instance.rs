@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Single-instance Unix domain socket coordination for `kylver-settings`.
-//!
-//! Ensures all launch vectors (`kylver-settings [page]`, `kylverctl settings`, `Mod+Comma`,
-//! Start Menu, and shell extensions) converge on a single `org.kylver.Settings` window.
-//!
-//! Wire format (JSON line):
-//! - Request:  `{"op":"focus","page":<string|null>}\n`
-//! - Response: `{"ok":true}\n` or `{"ok":false,"error":"..."}\n`
-
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -23,29 +14,20 @@ use std::time::Duration;
 use calloop::channel;
 use serde::{Deserialize, Serialize};
 
-/// Default single-instance socket filename under `$XDG_RUNTIME_DIR` (or `/tmp`).
 pub const SOCKET_NAME: &str = "kylver-settings.sock";
 
-/// Client/server socket read & write timeout.
 const IO_TIMEOUT: Duration = Duration::from_millis(1000);
 
-/// Maximum time the socket listener waits for the UI event loop to acknowledge activation.
-/// Kept strictly below [`IO_TIMEOUT`] so an event-loop stall returns an explicit error reply
-/// before the client read times out.
 const ACTIVATION_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Maximum accepted single JSON line size (64 KiB).
 const MAX_LINE_BYTES: u64 = 64 * 1024;
 
-/// Inbound focus/navigation command delivered to the running settings event loop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FocusRequest {
-    /// Optional target page or deep-link string (e.g. `"appearance"`, `"displays#hdr:DP-1"`).
     pub page: Option<String>,
 }
 
 impl FocusRequest {
-    /// Parses [`Self::page`] into a structured [`crate::state::PageTarget`] if present and valid.
     #[must_use]
     pub fn target(&self) -> Option<crate::state::PageTarget> {
         self.page
@@ -54,7 +36,6 @@ impl FocusRequest {
     }
 }
 
-/// Pending focus request paired with a one-shot acknowledgement channel back to the socket server.
 #[derive(Debug)]
 pub struct PendingFocusRequest {
     pub request: FocusRequest,
@@ -62,13 +43,11 @@ pub struct PendingFocusRequest {
 }
 
 impl PendingFocusRequest {
-    /// Parses the requested target page if present and valid.
     #[must_use]
     pub fn target(&self) -> Option<crate::state::PageTarget> {
         self.request.target()
     }
 
-    /// Reports the activation outcome back to the waiting caller.
     pub fn acknowledge(mut self, result: Result<(), String>) {
         if let Some(tx) = self.reply.take() {
             let _ = tx.send(result);
@@ -86,14 +65,10 @@ impl Drop for PendingFocusRequest {
     }
 }
 
-/// Outcome of contacting an already-running `kylver-settings` instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FocusAttempt {
-    /// No running instance is listening on the socket.
     NotRunning,
-    /// An existing instance acknowledged activation on the requested page.
     Focused,
-    /// An existing instance is present, but activation failed or timed out.
     Failed(String),
 }
 
@@ -133,8 +108,6 @@ fn recovery_message(detail: &str) -> String {
     )
 }
 
-/// Resolves the default single-instance socket path (`$XDG_RUNTIME_DIR/kylver-settings.sock`,
-/// falling back to `/tmp/kylver-settings.sock`).
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
     if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
@@ -143,33 +116,21 @@ pub fn default_socket_path() -> PathBuf {
     PathBuf::from("/tmp").join(SOCKET_NAME)
 }
 
-/// Attempts to focus an already-running `kylver-settings` instance via [`default_socket_path`],
-/// optionally navigating it to `page`.
-///
-/// Returns `true` when an existing instance acknowledged activation.
 #[must_use]
 pub fn try_focus_existing(page: Option<&str>) -> bool {
     matches!(focus_existing(page), FocusAttempt::Focused)
 }
 
-/// Attempts to focus an already-running `kylver-settings` instance listening at `socket_path`,
-/// optionally navigating it to `page`.
-///
-/// Returns `true` when an existing instance accepted the connection and replied `{"ok":true}`.
 #[must_use]
 pub fn try_focus_existing_at(socket_path: &Path, page: Option<&str>) -> bool {
     matches!(focus_existing_at(socket_path, page), FocusAttempt::Focused)
 }
 
-/// Attempts to activate an already-running `kylver-settings` instance via [`default_socket_path`],
-/// distinguishing between no running instance, confirmed activation, and actionable failure.
 #[must_use]
 pub fn focus_existing(page: Option<&str>) -> FocusAttempt {
     focus_existing_at(&default_socket_path(), page)
 }
 
-/// Attempts to activate an already-running `kylver-settings` instance listening at `socket_path`,
-/// distinguishing between no running instance, confirmed activation, and actionable failure.
 #[must_use]
 pub fn focus_existing_at(socket_path: &Path, page: Option<&str>) -> FocusAttempt {
     focus_existing_at_with_timeout(socket_path, page, IO_TIMEOUT)
@@ -271,8 +232,6 @@ fn parse_wire_response(line: &str) -> FocusAttempt {
     }
 }
 
-/// Active single-instance Unix socket server forwarding [`PendingFocusRequest`]s to a `calloop`
-/// channel and waiting for activation acknowledgement.
 pub struct SingleInstanceServer {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
@@ -280,21 +239,10 @@ pub struct SingleInstanceServer {
 }
 
 impl SingleInstanceServer {
-    /// Binds the single-instance Unix socket at [`default_socket_path`] and returns both the
-    /// server guard and the `calloop` receiver channel.
-    ///
-    /// # Errors
-    /// Returns an `std::io::Error` if binding the listener fails.
     pub fn bind_default() -> std::io::Result<(Self, channel::Channel<PendingFocusRequest>)> {
         Self::bind_at(default_socket_path())
     }
 
-    /// Binds a single-instance Unix socket at `socket_path` (cleaning up any stale dead socket
-    /// file first) and spawns a lightweight listener thread pushing [`PendingFocusRequest`]s to
-    /// `calloop`.
-    ///
-    /// # Errors
-    /// Returns an `std::io::Error` if creating parent directories or binding the socket fails.
     pub fn bind_at(
         socket_path: PathBuf,
     ) -> std::io::Result<(Self, channel::Channel<PendingFocusRequest>)> {
@@ -337,7 +285,6 @@ impl SingleInstanceServer {
         ))
     }
 
-    /// Returns the filesystem path of the bound Unix socket.
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path

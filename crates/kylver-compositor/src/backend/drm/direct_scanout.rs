@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Zero-copy Direct Scanout fast path, multi-plane overlay panel promotion, and asynchronous
-//! tearing page-flip submission.
-
 use std::{
     os::fd::{AsFd, OwnedFd},
     sync::Arc,
@@ -50,8 +47,6 @@ use crate::{
     syncobj::{surface_sync_points, take_surface_sync_points},
 };
 
-/// Independent KMS runtime conditions governing whether a Direct Scanout frame may attempt a
-/// primary-plane-only asynchronous tearing page flip (`DRM_MODE_PAGE_FLIP_ASYNC`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DrmAsyncFlipAttemptArgs {
     pub(super) allow_async_flip: bool,
@@ -96,12 +91,6 @@ impl DrmAsyncFlipAttemptArgs {
     }
 }
 
-/// Evaluates all runtime DRM/KMS safety guards before attempting a primary-plane-only asynchronous
-/// tearing page flip.
-///
-/// Requires steady-state Direct Scanout (`last_frame_direct_scanout` with matching `(fourcc,
-/// modifier)` and cleared `FB_DAMAGE_CLIPS`) because KMS atomic async commits reject format,
-/// modifier, plane-property, or overlay transitions.
 #[must_use]
 pub(super) fn can_attempt_drm_async_flip(args: DrmAsyncFlipAttemptArgs) -> bool {
     args.surface_is_steady_for_async()
@@ -109,14 +98,11 @@ pub(super) fn can_attempt_drm_async_flip(args: DrmAsyncFlipAttemptArgs) -> bool 
         && args.format_is_steady_for_async()
 }
 
-/// Returns `true` when an async page-flip rejection error indicates a persistent driver/modifier
-/// incompatibility (such as `EINVAL` or `EOPNOTSUPP`) rather than a transient `EBUSY` timing race.
 #[must_use]
 pub(super) fn should_blacklist_async_flip_format(err: &std::io::Error) -> bool {
     !is_io_error_busy(err) && err.kind() != std::io::ErrorKind::WouldBlock
 }
 
-/// Complete Direct Scanout submission request for one output slot.
 pub(super) struct DirectScanoutRequest<'a> {
     pub(super) window_id: WindowId,
     pub(super) buffer_id: ClientBufferId,

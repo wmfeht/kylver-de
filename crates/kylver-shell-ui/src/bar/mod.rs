@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Real 5-zone Rune status bar chrome and Kylver-native [`StatusBar`] component.
-//!
-//! - [`chrome`]: Token-scaled [`BarMetrics`], [`BarBackgroundMode`], [`BarChromePalette`],
-//!   5-zone layout geometry and display-cutout/notch avoidance (`compute_five_zone_geometry`,
-//!   `compose_five_zone_bar`), and optical bar icon buttons (`bar_icon_button`).
-//! - [`status_bar`]: [`StatusBar`] (`ShellComponent`), [`StatusBarState`], and
-//!   [`status_bar_driver`] / [`status_bar_factory`] for `kylver_shell_core::ShellHost`.
-
 pub mod chrome;
 pub mod overflow;
 pub mod status_bar;

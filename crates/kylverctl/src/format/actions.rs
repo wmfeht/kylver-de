@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Default action confirmations when the server omits a message.
-
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, ControlRequest, DecorationCommand, DpmsAction, InputCommand,
     LauncherAction, LockAction, MonitorCommand, NightLightCommand, OverviewAction, ThemeCommand,

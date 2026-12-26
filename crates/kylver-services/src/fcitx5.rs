@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Fcitx5 input method profile parser (`~/.config/fcitx5/profile`) and `org.fcitx.Fcitx5`
-//! D-Bus controller client.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,68 +18,44 @@ use crate::ServiceError;
 use crate::fs_watch::{self, WatchGuard, WatchTarget};
 use crate::tray::{SNI_DEFAULT_PATH, SNI_INTERFACE};
 
-/// Fcitx5 well-known D-Bus service name.
 pub const FCITX5_BUS_NAME: &str = "org.fcitx.Fcitx5";
-/// Fcitx5 controller D-Bus object path.
 pub const FCITX5_CONTROLLER_PATH: &str = "/controller";
-/// Fcitx5 controller D-Bus interface name.
 pub const FCITX5_CONTROLLER_INTERFACE: &str = "org.fcitx.Fcitx.Controller1";
 
 type Fcitx5Subscriber = Arc<dyn Fn(&Fcitx5Snapshot) + Send + Sync>;
 
-/// Single input method entry inside a Fcitx5 profile group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fcitx5InputMethod {
-    /// Fcitx5 input method identifier (e.g. `"keyboard-us"`, `"mozc"`).
     pub name: String,
-    /// Optional explicit XKB layout override.
     pub layout: String,
-    /// Compact indicator glyph or 2-3 character layout code.
     pub short_label: String,
-    /// `true` for raw keyboard layouts (`keyboard-*`), `false` for IMEs.
     pub is_keyboard: bool,
 }
 
-/// Input method group parsed from `~/.config/fcitx5/profile`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fcitx5Group {
-    /// Group display name (e.g. `"Default"`).
     pub name: String,
-    /// Default XKB keyboard layout for the group.
     pub default_layout: String,
-    /// Default input method identifier for the group.
     pub default_im: String,
-    /// Ordered input methods configured in this group.
     pub items: Vec<Fcitx5InputMethod>,
 }
 
-/// Complete parsed Fcitx5 profile configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fcitx5Profile {
-    /// Configured input method groups ordered by `group_order`.
     pub groups: Vec<Fcitx5Group>,
-    /// Explicit `[GroupOrder]` sequence.
     pub group_order: Vec<String>,
 }
 
-/// Reactive Fcitx5 state exposed through [`crate::ShellSnapshot`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fcitx5Snapshot {
-    /// Whether Fcitx5 D-Bus or a configured profile is available.
     pub available: bool,
-    /// Currently active input method identifier.
     pub active_im: String,
-    /// Compact bar glyph or layout label derived from `active_im`.
     pub short_label: String,
-    /// `true` when an IME (non-raw-keyboard) is currently active.
     pub is_ime_active: bool,
-    /// All parsed Fcitx5 profile groups.
     pub groups: Vec<Fcitx5Group>,
-    /// Input methods in the primary group.
     pub input_methods: Vec<Fcitx5InputMethod>,
 }
 
-/// Maps a Fcitx5 input method identifier to a compact bar glyph or 2-3 character layout code.
 #[must_use]
 pub fn ime_short_label(im_name: &str) -> String {
     let trimmed = im_name.trim();
@@ -114,14 +87,12 @@ pub fn ime_short_label(im_name: &str) -> String {
         .to_ascii_uppercase()
 }
 
-/// Returns `true` when `im_name` represents a non-raw-keyboard IME (such as `mozc` or `pinyin`).
 #[must_use]
 pub fn is_ime_name(im_name: &str) -> bool {
     let trimmed = im_name.trim();
     !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("keyboard-")
 }
 
-/// Parses the INI-like `~/.config/fcitx5/profile` file into structured groups and input methods.
 #[must_use]
 pub fn parse_fcitx5_profile(raw: &str) -> Fcitx5Profile {
     let mut profile = ProfileBuilder::default();
@@ -239,8 +210,6 @@ impl ProfileBuilder {
     }
 }
 
-/// Resolves the default Fcitx5 profile file path (`$XDG_CONFIG_HOME/fcitx5/profile` or
-/// `~/.config/fcitx5/profile`).
 #[must_use]
 pub fn default_profile_path() -> PathBuf {
     if let Ok(xdg_cfg) = std::env::var("XDG_CONFIG_HOME")
@@ -302,14 +271,12 @@ struct Fcitx5ServiceInner {
     watcher: Mutex<Option<WatchGuard>>,
 }
 
-/// Reactive Fcitx5 profile & `org.fcitx.Fcitx5` D-Bus service.
 #[derive(Clone)]
 pub struct Fcitx5Service {
     inner: Arc<Fcitx5ServiceInner>,
 }
 
 impl Fcitx5Service {
-    /// Creates a [`Fcitx5Service`] pinned to an explicit profile path (offline-safe).
     #[must_use]
     pub fn with_profile_path(profile_path: PathBuf) -> Self {
         let profile = fs::read_to_string(&profile_path)
@@ -329,7 +296,6 @@ impl Fcitx5Service {
         }
     }
 
-    /// Creates an isolated offline [`Fcitx5Service`] that never reads host Fcitx5 config or D-Bus.
     #[must_use]
     pub fn offline() -> Self {
         Self {
@@ -344,15 +310,11 @@ impl Fcitx5Service {
         }
     }
 
-    /// Creates a live-configured [`Fcitx5Service`] pointing at `~/.config/fcitx5/profile`
-    /// (offline until [`Self::start`] is called).
     #[must_use]
     pub fn live() -> Self {
         Self::with_profile_path(default_profile_path())
     }
 
-    /// Registers a subscriber notified whenever the [`Fcitx5Snapshot`] changes due to profile
-    /// reloads, local/offline state transitions, or live D-Bus updates.
     pub fn subscribe(&self, callback: impl Fn(&Fcitx5Snapshot) + Send + Sync + 'static) {
         self.inner
             .subscribers
@@ -361,13 +323,11 @@ impl Fcitx5Service {
             .push(Arc::new(callback));
     }
 
-    /// Returns the configured Fcitx5 profile path, if any.
     #[must_use]
     pub fn profile_path(&self) -> Option<&Path> {
         self.inner.profile_path.as_deref()
     }
 
-    /// Returns a cloned copy of the latest [`Fcitx5Snapshot`].
     #[must_use]
     pub fn snapshot(&self) -> Fcitx5Snapshot {
         self.inner
@@ -377,8 +337,6 @@ impl Fcitx5Service {
             .clone()
     }
 
-    /// Replaces the in-memory [`Fcitx5Snapshot`] directly (useful for headless tests and harness
-    /// fixtures) and notifies registered subscribers.
     pub fn set_snapshot(&self, snapshot: Fcitx5Snapshot) {
         if snapshot.is_ime_active {
             *self
@@ -396,7 +354,6 @@ impl Fcitx5Service {
         self.notify_subscribers(&snapshot);
     }
 
-    /// Reloads `~/.config/fcitx5/profile` from disk, returning `Some(snapshot)` if state changed.
     pub fn reload_profile(&self) -> Option<Fcitx5Snapshot> {
         let path = self.inner.profile_path.as_deref()?;
         let profile = fs::read_to_string(path)
@@ -431,8 +388,6 @@ impl Fcitx5Service {
         updated
     }
 
-    /// Queries the current input method over `org.fcitx.Fcitx5` D-Bus (or returns the cached value
-    /// offline).
     pub async fn current_input_method(&self) -> String {
         self.query_current_im()
             .await
@@ -455,12 +410,6 @@ impl Fcitx5Service {
             .clone()
     }
 
-    /// Invokes `org.fcitx.Fcitx.Controller1.Toggle`, falling back to deterministic offline IME
-    /// toggling (switching between the active/remembered IME and primary keyboard layout, or
-    /// cycling when only keyboard layouts are configured).
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if neither D-Bus nor profile input methods are available.
     pub async fn toggle(&self) -> Result<Fcitx5Snapshot, ServiceError> {
         if let Some(snapshot) = self.toggle_remote().await {
             return Ok(snapshot);
@@ -476,11 +425,6 @@ impl Fcitx5Service {
         Some(self.snapshot())
     }
 
-    /// Invokes `NextInputMethod` (falling back to `SetCurrentIM` on the next profile entry or
-    /// `Toggle` when D-Bus controller doesn't expose `NextInputMethod`).
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if cycling fails and no profile input methods exist.
     pub async fn next_input_method(&self) -> Result<Fcitx5Snapshot, ServiceError> {
         if let Some(conn) = self.connection()
             && let Some(proxy) = build_fcitx5_proxy(&conn).await
@@ -506,12 +450,6 @@ impl Fcitx5Service {
         self.cycle_local()
     }
 
-    /// Sets the active input method explicitly via `SetCurrentIM` (or locally against the loaded
-    /// profile when offline).
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if `im_name` is empty or (when offline) not present
-    /// in the configured profile, or [`ServiceError::Dbus`] if the live D-Bus call fails.
     pub async fn set_current_im(&self, im_name: &str) -> Result<Fcitx5Snapshot, ServiceError> {
         let trimmed = im_name.trim();
         if trimmed.is_empty() {
@@ -545,7 +483,6 @@ impl Fcitx5Service {
         Ok(self.snapshot())
     }
 
-    /// Stops the profile filesystem watcher and clears any cached session D-Bus connection.
     pub fn stop(&self) {
         self.inner
             .watcher
@@ -555,9 +492,6 @@ impl Fcitx5Service {
         self.disconnect();
     }
 
-    /// Starts the Fcitx5 profile `inotify` watcher and (optionally) reactive session D-Bus signal
-    /// listeners (`PropertiesChanged` on `/controller`, `org.fcitx.Fcitx.Controller1` signals, and
-    /// `NameOwnerChanged` for `org.fcitx.Fcitx5`) with automatic 2-second polling fallback.
     pub fn start(
         &self,
         rt: &tokio::runtime::Handle,

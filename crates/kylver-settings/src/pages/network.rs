@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Network & VPN page — active connection telemetry, wired Ethernet links, Wi-Fi radio &
-//! access points with inline masked passphrase entry, saved NetworkManager profiles, and VPN /
-//! WireGuard connection toggles.
-
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::network::frequency_to_band;
 use kylver_services::{NetworkDeviceInfo, WifiAccessPoint};
@@ -24,7 +20,6 @@ use active::active_connection_section;
 use profiles::{saved_networks_section, vpn_section};
 use wifi::wifi_section;
 
-/// Searchable keywords for global settings search across the Network page.
 pub const SEARCH_KEYWORDS: &str = "network ethernet wired wifi wi-fi wireless ssid passphrase password signal saved profiles autoconnect auto-connect forget vpn wireguard openvpn dns ipv4 ip gateway mac scan throughput rx tx band frequency connectivity captive portal offline";
 
 const UNAVAILABLE_META: SearchMeta = SearchMeta::new(

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Initial floating size, position and maximization policy for a newly mapped X11 window.
-
 use kylver_core::{Action, OutputId, Rect, WindowId};
 use smithay::{
     utils::{Logical, Rectangle},
@@ -13,7 +11,6 @@ use crate::state::KylverState;
 
 type Geometry = Rectangle<i32, Logical>;
 
-/// Adding a floating dialog can temporarily unmaximize windows on its workspace.
 pub(super) struct FloatingPlacement {
     initial_geo: Geometry,
     transient_parent: Option<WindowId>,
@@ -200,9 +197,6 @@ fn position_or_center(
     })
 }
 
-/// Returns `true` for secondary X11 dialogs, splashes, utilities, or fixed-size windows (such as
-/// Steam's updater/sign-in/notification dialogs) that should float at their requested size instead
-/// of being stretched into a full tiled slot.
 #[must_use]
 pub fn should_auto_float_x11(window: &X11Surface) -> bool {
     if window.is_popup() {

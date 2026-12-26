@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Wayland surface buffer extraction, `wl_shm` bounds validation, and Smithay format/transform mapping.
-
 use kylver_core::Rect;
 use kylver_gpu::{OutputTransform, ShmPixelFormat};
 use smithay::{
@@ -182,8 +180,6 @@ pub(super) fn validate_shm_copy_params(
     })
 }
 
-/// Borrows a validated client `wl_shm` pixel slice directly from Smithay's SIGBUS-guarded
-/// `with_buffer_contents` mapping without allocating or copying into an intermediate `Vec<u8>`.
 #[expect(
     unsafe_code,
     reason = "Smithay 0.7's wl_shm::with_buffer_contents exposes a raw *const u8 into the SIGBUS-guarded shm pool mapping; constructing a tightly scoped &[u8] inside the closure enables zero-copy wgpu::Queue::write_texture uploads"

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! sRGB [`Rgba`] color representation, hex parsing/formatting, blending, and WCAG 2.1 contrast
-//! utilities.
-
 use std::fmt;
 use std::str::FromStr;
 
@@ -11,32 +8,22 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::TokenError;
 
-/// WCAG 2.1 relative luminance threshold separating light and dark colors.
-///
-/// At `0.179`, a color achieves equal contrast (`~4.58:1`) against pure black and pure white.
 pub const LIGHT_LUMINANCE_THRESHOLD: f32 = 0.179;
 
-/// sRGB RGBA color with normalized channels in `[0.0, 1.0]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgba {
-    /// Red channel in `[0.0, 1.0]`.
     pub r: f32,
-    /// Green channel in `[0.0, 1.0]`.
     pub g: f32,
-    /// Blue channel in `[0.0, 1.0]`.
     pub b: f32,
-    /// Alpha channel in `[0.0, 1.0]`.
     pub a: f32,
 }
 
 impl Rgba {
-    /// Creates an opaque RGBA color from `0..=255` sRGB byte channels.
     #[must_use]
     pub const fn from_rgb8(r: u8, g: u8, b: u8) -> Self {
         Self::from_rgba8(r, g, b, 255)
     }
 
-    /// Creates an RGBA color from `0..=255` sRGB byte channels with alpha.
     #[must_use]
     pub const fn from_rgba8(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self {
@@ -47,7 +34,6 @@ impl Rgba {
         }
     }
 
-    /// Returns a copy of this color with its alpha replaced by `alpha`.
     #[must_use]
     pub const fn with_alpha(self, alpha: f32) -> Self {
         Self {
@@ -58,14 +44,6 @@ impl Rgba {
         }
     }
 
-    /// Parses a `#RGB`, `#RRGGBB`, or `#RRGGBBAA` hexadecimal color string.
-    ///
-    /// Leading and trailing ASCII whitespace is ignored.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TokenError::InvalidHexColor`] if the string does not start with `#`, contains
-    /// non-hex characters, or has a digit length other than 3, 6, or 8.
     pub fn from_hex(raw: &str) -> Result<Self, TokenError> {
         let trimmed = raw.trim();
         let Some(hex) = trimmed.strip_prefix('#') else {
@@ -124,14 +102,12 @@ impl Rgba {
         }
     }
 
-    /// Formats the RGB channels as lowercase `#rrggbb`.
     #[must_use]
     pub fn to_hex_rgb(self) -> String {
         let [r, g, b] = self.rgb_bytes();
         format!("#{r:02x}{g:02x}{b:02x}")
     }
 
-    /// Formats all four RGBA channels as lowercase `#rrggbbaa`.
     #[must_use]
     pub fn to_hex_rgba(self) -> String {
         let [r, g, b] = self.rgb_bytes();
@@ -139,10 +115,6 @@ impl Rgba {
         format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
     }
 
-    /// Linearly blends `over` on top of `self` by `alpha` (clamped to `[0.0, 1.0]`).
-    ///
-    /// `alpha == 0.0` returns `self`; `alpha == 1.0` returns `over`. Non-finite `alpha` values
-    /// are treated as `0.0`.
     #[must_use]
     pub fn blend(self, over: Self, alpha: f32) -> Self {
         let t = alpha.unit_or_zero();
@@ -165,20 +137,17 @@ impl Rgba {
         })
     }
 
-    /// Computes the WCAG 2.1 relative luminance of the sRGB channels in `[0.0, 1.0]`.
     #[must_use]
     pub fn luminance(self) -> f32 {
         let [r, g, b] = self.linear_rgb();
         0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
-    /// Returns `true` when this color's relative luminance exceeds [`LIGHT_LUMINANCE_THRESHOLD`].
     #[must_use]
     pub fn is_light(self) -> bool {
         self.luminance() > LIGHT_LUMINANCE_THRESHOLD
     }
 
-    /// Computes the WCAG 2.1 contrast ratio between `self` and `other` in `[1.0, 21.0]`.
     #[must_use]
     pub fn contrast_ratio(self, other: Self) -> f32 {
         let l1 = self.luminance();

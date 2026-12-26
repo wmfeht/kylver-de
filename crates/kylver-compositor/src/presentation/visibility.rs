@@ -14,8 +14,6 @@ use smithay::{
 };
 
 impl PendingPresentationFeedbacks {
-    /// Drains all committed `PresentationFeedbackCachedState` callbacks from `surface` and its
-    /// entire subsurface tree into this batch.
     pub fn take_from_surface(&mut self, surface: &WlSurface) {
         with_surface_tree_downward(
             surface,

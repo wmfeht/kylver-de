@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Compositor state snapshots, window summaries, and shell supervisor telemetry on
-//! [`KylverState`].
-
 use kylver_protocol::ipc::{
     CompositorSnapshot, CursorSnapshot, InputSnapshot, KeybindSummary, OverviewSnapshot,
     WindowSummary,
@@ -55,8 +52,6 @@ impl KylverState {
         }
     }
 
-    /// Returns [`kylver_protocol::ipc::OutputSummary`] entries enriched with live calibrated
-    /// `effective_peak_nits` and active `hdr_revert_remaining_secs` countdowns.
     #[must_use]
     pub fn enriched_output_summaries(&self) -> Vec<kylver_protocol::ipc::OutputSummary> {
         let mut outputs = self.ordered_output_summaries();
@@ -114,8 +109,6 @@ impl KylverState {
             .collect()
     }
 
-    /// Builds a structured [`CompositorSnapshot`] reflecting live workspaces, layouts, open
-    /// windows, outputs, theme metadata, and mounted `kylver-shell` panels.
     #[must_use]
     pub fn compositor_snapshot(&self) -> CompositorSnapshot {
         let theme = self.theme_store.snapshot();
@@ -162,20 +155,11 @@ impl KylverState {
         }
     }
 
-    /// Returns `true` while the compositor session is in any locked phase (`Locking`, `Locked`, or
-    /// `LockedCrashed`).
     #[must_use]
     pub const fn is_session_locked(&self) -> bool {
         self.core.is_locked()
     }
 
-    /// Builds a security-redacted [`CompositorSnapshot`] suitable for external control IPC and
-    /// session D-Bus consumers.
-    ///
-    /// While the session is locked (`Locking`, `Locked`, or `LockedCrashed`), open window titles,
-    /// app IDs, focused window ID, overview state, and connected input devices are redacted so
-    /// background processes cannot enumerate desktop contents or attached hardware (keyboard layout
-    /// state remains available for lock-screen indicators).
     #[must_use]
     pub fn public_compositor_snapshot(&self) -> CompositorSnapshot {
         let mut snapshot = self.compositor_snapshot();
@@ -190,8 +174,6 @@ impl KylverState {
         snapshot
     }
 
-    /// Synchronizes live [`crate::shell_supervisor::ShellSupervisor`] ownership mode, status, and
-    /// restart count into [`KylverState`] telemetry fields exposed by [`Self::compositor_snapshot`].
     pub fn sync_shell_supervisor_telemetry(
         &mut self,
         mode: ShellOwnershipMode,
@@ -208,7 +190,6 @@ impl KylverState {
         self.shell_restart_phase = super::ShellRestartPhase::Idle;
     }
 
-    /// Consumes and returns any queued `ControlRequest::ShellRestart` request.
     #[must_use]
     pub fn take_pending_shell_restart(&mut self) -> bool {
         std::mem::take(&mut self.pending_shell_restart)
@@ -241,7 +222,6 @@ impl KylverState {
         }
     }
 
-    /// Records a presented compositor frame for live FPS telemetry.
     pub fn record_presented_frame(&mut self) {
         self.perf.record_frame();
     }
@@ -344,7 +324,6 @@ impl KylverState {
         }
     }
 
-    /// Returns structured summaries of all managed top-level windows across all workspaces.
     #[must_use]
     pub fn window_summaries(&self) -> Vec<WindowSummary> {
         let focused = self.core.focused_window();
@@ -366,8 +345,6 @@ impl KylverState {
         snapshot
     }
 
-    /// Pushes an updated JSON [`CompositorSnapshot`] over `kylver_shell_v1` if any trusted shell
-    /// client is connected and the snapshot changed.
     pub fn push_shell_state_snapshot(&mut self) {
         self.state_revision = self.state_revision.wrapping_add(1);
         if !self.shell.is_connected() {

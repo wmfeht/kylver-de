@@ -1,9 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.menu-dialog/confirm.luau
--- Compact framed confirmation dialog for destructive session actions and generic confirmations.
-
 export type ConfirmFocus = "confirm" | "cancel"
 export type ConfirmKeyOutcome = "handled" | "confirm" | "cancel" | "unhandled"
 export type ConfirmSessionAction = "" | "lock" | "logout" | "suspend" | "reboot" | "shutdown"

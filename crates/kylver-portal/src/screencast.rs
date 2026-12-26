@@ -1,25 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! `org.freedesktop.impl.portal.ScreenCast` (v5) D-Bus backend for `kylver-portal`.
-//!
-//! Implements the full XDG Desktop Portal ScreenCast v5 lifecycle:
-//! `CreateSession` → `SelectSources` → `Start` → `Session.Close()` / target-closed `Session.Closed`.
-//!
-//! - Advertises `AvailableSourceTypes = 3` (`Monitor | Window`), `AvailableCursorModes = 7`
-//!   (`Hidden | Embedded | Metadata`), and `version = 5`.
-//! - Enforces strict per-session state transitions (`Created → SourcesSelected → Starting →
-//!   Started → Closed`) and `app_id` + D-Bus sender ownership checks.
-//! - Supports automatic restore-token redemption when a matching output/window still exists in
-//!   [`CaptureCatalog`], falling back to the `org.kylver.Shell.PortalPicker` modal with `320×180`
-//!   thumbnails (250 ms budget) raced against `org.freedesktop.impl.portal.Request.Close()`.
-//! - Bridges live PipeWire streams ([`crate::pw_stream::PwStreamEngine`]) with Wayland `ext-image-copy-capture-v1`
-//!   sessions ([`crate::wayland_capture::WaylandCaptureClient`]): `CapturePacing::{Active, Paused}` ↔ `Resume`/`Pause`,
-//!   `CapturedFrame` → `PwCommand::PushFrame`, `FrameConsumed` → `ReleaseSlot`,
-//!   `FormatNegotiated` → `UpdateFormat`, `ConstraintsChanged` → `UpdateParams`, and target
-//!   destruction (`StopReason::CompositorStopped`) → deterministic teardown + `Session.Closed`.
-//!
-//! This module is 100% safe Rust (zero `unsafe`).
-
 use std::{
     collections::HashMap,
     future::Future,
@@ -62,81 +42,53 @@ pub use selection::{
 use start::StartRequest;
 pub use stream::{ScreenCastStreamInfo, StartedMediaStream, encode_streams_owned_value};
 
-/// Interface version advertised on `org.freedesktop.impl.portal.ScreenCast`.
 pub const SCREENCAST_VERSION: u32 = 5;
 
-/// ScreenCast source type bit for monitors/displays (`1`).
 pub const SOURCE_TYPE_MONITOR: u32 = 1;
 
-/// ScreenCast source type bit for application windows (`2`).
 pub const SOURCE_TYPE_WINDOW: u32 = 2;
 
-/// Bitmask of supported ScreenCast source types (`1 | 2 = 3`: Monitor | Window).
 pub const AVAILABLE_SOURCE_TYPES: u32 = SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW;
 
-/// ScreenCast cursor mode bit: cursor hidden (`1`).
 pub const CURSOR_MODE_HIDDEN: u32 = 1;
 
-/// ScreenCast cursor mode bit: cursor embedded into frames (`2`).
 pub const CURSOR_MODE_EMBEDDED: u32 = 2;
 
-/// ScreenCast cursor mode bit: cursor delivered as `SPA_META_Cursor` metadata (`4`).
 pub const CURSOR_MODE_METADATA: u32 = 4;
 
-/// Bitmask of supported ScreenCast cursor modes (`1 | 2 | 4 = 7`).
 pub const AVAILABLE_CURSOR_MODES: u32 =
     CURSOR_MODE_HIDDEN | CURSOR_MODE_EMBEDDED | CURSOR_MODE_METADATA;
 
-/// Upper bound on awaiting a PipeWire graph `node_id` assignment during `ScreenCast.Start`.
 pub const NODE_ID_ASSIGN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Upper bound on awaiting initial Wayland `ConstraintsChanged` dimensions/formats before creating
-/// the PipeWire stream (`500 ms`).
 pub const INITIAL_CONSTRAINTS_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Lifecycle state of a single `org.freedesktop.impl.portal.ScreenCast` session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenCastPhase {
-    /// Session created via `CreateSession`; awaiting `SelectSources`.
     Created,
-    /// Sources parameters validated via `SelectSources`; awaiting `Start`.
     SourcesSelected,
-    /// `Start` is currently executing (picking sources or creating PipeWire streams).
     Starting,
-    /// PipeWire streams and Wayland capture sessions are running.
     Started,
-    /// Session has been closed and all media resources have been torn down.
     Closed,
 }
 
-/// Errors produced by ScreenCast option validation or stream startup.
 #[derive(Debug, Error)]
 pub enum ScreenCastError {
-    /// Invalid option value passed in `SelectSources`.
     #[error("invalid ScreenCast option: {0}")]
     InvalidOption(String),
-    /// Media pipeline (Wayland capture or PipeWire stream engine) failed to start a stream.
     #[error("ScreenCast media backend error: {0}")]
     Media(String),
-    /// Stream startup was cancelled by `Request.Close()`.
     #[error("ScreenCast start cancelled")]
     Cancelled,
-    /// PipeWire did not assign a `node_id` within [`NODE_ID_ASSIGN_TIMEOUT`].
     #[error("timed out waiting for PipeWire stream node_id after {0:?}")]
     NodeIdTimeout(Duration),
 }
 
-/// Boxed future alias returned by [`ScreenCastMediaBackend`] methods.
 pub type MediaFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ScreenCastError>> + Send + 'a>>;
 
-/// Media pipeline abstraction backing `org.freedesktop.impl.portal.ScreenCast` (live Wayland +
-/// PipeWire in production; deterministic mock in unit tests).
 pub trait ScreenCastMediaBackend: Send + Sync {
-    /// Returns a snapshot of the live output and toplevel catalog.
     fn catalog(&self) -> Result<CaptureCatalog, ScreenCastError>;
 
-    /// Optionally populates ephemeral `320×180` thumbnails for offered picker candidates within the
-    /// 250 ms budget, raced against `cancel_token`.
     fn populate_thumbnails<'a>(
         &'a self,
         offered: &'a mut [OfferedCandidate],
@@ -144,11 +96,6 @@ pub trait ScreenCastMediaBackend: Send + Sync {
         cancel_token: &'a RequestCancelToken,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
-    /// Starts a single PipeWire + Wayland capture stream for `source`, awaiting `node_id`
-    /// assignment bounded by [`NODE_ID_ASSIGN_TIMEOUT`] and `cancel_token`.
-    ///
-    /// When the target closes or errors, invokes `on_target_closed` so the ScreenCast backend
-    /// tears down the session and emits `Session.Closed`.
     fn start_stream<'a>(
         &'a self,
         session_label: String,
@@ -225,7 +172,6 @@ struct ScreenCastSessionRecord {
     state: SessionState,
 }
 
-/// Shared state controller and D-Bus registrar for `org.freedesktop.impl.portal.ScreenCast` v5.
 #[derive(Clone)]
 pub struct ScreenCastBackend {
     requests: RequestRegistry,
@@ -239,8 +185,6 @@ pub struct ScreenCastBackend {
 }
 
 impl ScreenCastBackend {
-    /// Creates a production [`ScreenCastBackend`] wired to the live D-Bus `PortalPicker` client,
-    /// on-disk restore-token store, and lazy Wayland + PipeWire media backend.
     #[must_use]
     pub fn live(
         connection: Connection,
@@ -263,8 +207,6 @@ impl ScreenCastBackend {
         }
     }
 
-    /// Creates a custom [`ScreenCastBackend`] with injectable media backend, picker transport, and
-    /// restore-token store (ideal for deterministic offline tests).
     #[must_use]
     pub fn with_components(
         requests: RequestRegistry,
@@ -285,14 +227,12 @@ impl ScreenCastBackend {
         }
     }
 
-    /// Overrides the ephemeral thumbnail root directory (useful in isolated tests).
     #[must_use]
     pub fn with_thumbnail_root(mut self, root: std::path::PathBuf) -> Self {
         self.thumb_root_override = Some(root);
         self
     }
 
-    /// Returns the current [`ScreenCastPhase`] of `session_handle`, if registered.
     #[must_use]
     pub fn session_phase(&self, session_handle: &str) -> Option<ScreenCastPhase> {
         self.sessions
@@ -302,11 +242,6 @@ impl ScreenCastBackend {
             .map(|rec| rec.state.phase())
     }
 
-    /// Registers `org.freedesktop.impl.portal.ScreenCast` at [`PORTAL_OBJECT_PATH`] on
-    /// `connection`.
-    ///
-    /// # Errors
-    /// Returns [`zbus::Error`] if exporting the interface on the object server fails.
     pub async fn register(&self, connection: &Connection) -> zbus::Result<()> {
         let iface = ScreenCastDbusInterface {
             backend: self.clone(),
@@ -319,14 +254,12 @@ impl ScreenCastBackend {
         Ok(())
     }
 
-    /// Shuts down any lazily initialized live Wayland/PipeWire workers.
     pub fn shutdown_media(&self) {
         if let Some(live) = &self.live_media {
             live.shutdown();
         }
     }
 
-    /// Handles `org.freedesktop.impl.portal.ScreenCast.CreateSession`.
     pub async fn create_session(
         &self,
         connection: Option<&Connection>,
@@ -408,7 +341,6 @@ impl ScreenCastBackend {
         })
     }
 
-    /// Handles `org.freedesktop.impl.portal.ScreenCast.SelectSources`.
     pub fn select_sources(
         &self,
         caller_bus_name: Option<&str>,
@@ -452,7 +384,6 @@ impl ScreenCastBackend {
         (PORTAL_RESPONSE_SUCCESS, HashMap::new())
     }
 
-    /// Handles `org.freedesktop.impl.portal.ScreenCast.Start`.
     pub async fn start(
         &self,
         ctx: PortalCallContext<'_>,

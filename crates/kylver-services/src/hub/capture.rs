@@ -15,38 +15,24 @@ use crate::{IncomingNotification, NotificationSnapshot, NotificationUrgency};
 pub const SCREENSHOT_ANNOTATE_ACTION_KEY: &str = "annotate";
 const MAX_NOTIFICATION_PATHS: usize = MAX_NOTIFICATION_HISTORY_LIMIT;
 
-/// Single completed screenshot or video recording tracked in [`CaptureServiceSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentCaptureEntry {
-    /// `"screenshot"` or `"recording"`.
     pub kind: String,
-    /// Full filesystem path to the saved PNG or MP4 file.
     pub path: String,
-    /// Optional companion 16-bit ST 2084 PQ HDR PNG path when `screenshot_mode = "both"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr_path: Option<String>,
-    /// Display filename basename.
     pub filename: String,
-    /// Captured width in pixels.
     pub width: u32,
-    /// Captured height in pixels.
     pub height: u32,
-    /// Optional duration in milliseconds (for video recordings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
-    /// Unix epoch timestamp in milliseconds when the capture completed.
     pub timestamp_unix_ms: u64,
 }
 
-/// Reactive shell-side screen/video capture snapshot combining live compositor recording state
-/// with recent captures and the latest lifecycle event.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureServiceSnapshot {
-    /// Live capture/recording state reported by the compositor.
     pub status: CaptureStatusSnapshot,
-    /// Newest-first bounded history of screenshots and recordings saved during this session.
     pub recent: Vec<RecentCaptureEntry>,
-    /// Most recent capture lifecycle event received from the compositor, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event: Option<CaptureEventPayload>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -292,9 +278,6 @@ impl CaptureServiceSnapshot {
 }
 
 impl ServiceHub {
-    /// Records a [`CaptureEventPayload`] received from the compositor, updates recent capture
-    /// history, wakes [`ServiceSlice::Capture`] subscribers, and posts a desktop notification
-    /// toast summarizing the capture result.
     pub fn record_capture_event(&self, event: CaptureEventPayload) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

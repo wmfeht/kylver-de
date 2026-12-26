@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Primary Stage B per-output frame rendering orchestrator.
-
 use std::{collections::HashSet, time::Instant};
 
 use kylver_core::{OVERVIEW_FILTER_HUD_INSET, Rect};
@@ -902,11 +900,6 @@ impl StageBSceneHost {
         ))
     }
 
-    /// Renders one output, submitting its scene and synchronization commands in one batch.
-    ///
-    /// # Errors
-    /// Returns a [`GpuError`] for invalid dimensions, device loss, or failures during
-    /// renderer initialization, encoding, or synchronization.
     pub fn render_frame(
         &mut self,
         state: &mut KylverState,

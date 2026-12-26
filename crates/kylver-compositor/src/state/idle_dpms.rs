@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Idle inhibition (`zwp_idle_inhibit_manager_v1`), user activity notifications
-//! (`ext-idle-notify-v1`), DPMS power requests, and lock-state shell broadcasts on
-//! [`KylverState`].
-
 use std::time::{Duration, Instant};
 
 use kylver_core::{Action, DpmsMode, WindowId};
@@ -62,17 +58,6 @@ impl KylverState {
         get_role(surface).is_none() && get_role(root).is_none()
     }
 
-    /// Evaluates whether `surface` is currently visible on an active output for
-    /// `zwp_idle_inhibit_manager_v1` purposes.
-    ///
-    /// While the session is locked, background windows, desktop shell panels, and role-less
-    /// surfaces are censored and never inhibit idle; only a committed, live
-    /// `ext_session_lock_surface_v1` that explicitly created an inhibitor counts as visible.
-    ///
-    /// While unlocked, plain role-less `wl_surface`s (with no window, panel, lock surface,
-    /// subsurface, popup, or other Wayland role — e.g. `sway-audio-idle-inhibit`) are treated as
-    /// visible, matching Sway and Hyprland. Unmapped `xdg_toplevel` surfaces retain the
-    /// `"xdg_toplevel"` role and therefore do not inhibit idle while unmapped.
     #[must_use]
     pub fn is_surface_visible_for_idle_inhibit(&self, surface: &WlSurface) -> bool {
         self.visible_inhibitor_root(surface).is_some()
@@ -151,9 +136,6 @@ impl KylverState {
         (!name.is_empty()).then(|| name.to_owned())
     }
 
-    /// Prunes dead `zwp_idle_inhibit_manager_v1` surfaces, recomputes effective visibility across
-    /// active workspaces, visible shell panels, and active lock surfaces, and updates
-    /// [`Self::idle_tracker`] inhibition state at `now`.
     pub fn recompute_idle_inhibition(&mut self, now: Instant) {
         let _ = self.idle_tracker.prune_dead_inhibitors();
         if self.idle_tracker.inhibitor_surface_count() == 0 && !self.idle_tracker.is_inhibited() {
@@ -177,36 +159,26 @@ impl KylverState {
         }
     }
 
-    /// Records user input activity at `now`, resetting all `ext-idle-notify-v1` timers and
-    /// emitting `resumed` for any currently idled notifications.
     pub fn notify_user_activity(&mut self, now: Instant) {
         self.idle_tracker.notify_activity(now);
     }
 
-    /// Returns the shortest remaining [`Duration`] until the next `ext-idle-notify-v1` deadline
-    /// at `now`, or `None` when no non-idled, uninhibited notifications are pending.
     #[must_use]
     pub fn next_idle_deadline(&self, now: Instant) -> Option<Duration> {
         self.idle_tracker.next_deadline(now)
     }
 
-    /// Reconciles `zwp_idle_inhibit_manager_v1` surface liveness/visibility and polls all
-    /// `ext-idle-notify-v1` timers at `now`, emitting `idled` events for expired deadlines.
     pub fn poll_idle_notifications(&mut self, now: Instant) {
         self.recompute_idle_inhibition(now);
         let _ = self.idle_tracker.poll(now);
     }
 
-    /// Dispatches a DPMS power request (from `kylver_shell_manager_v1.set_dpms` or control IPC)
-    /// targeting an optional connector name (`None` targets all connected outputs).
     pub fn request_dpms(&mut self, mode: DpmsMode, target_output: Option<String>) {
         self.pending_dpms_target_output = target_output;
         self.dispatch(Action::SetDpms(mode));
         self.pending_dpms_target_output = None;
     }
 
-    /// Broadcasts `kylver_shell_manager_v1.dpms_changed(output_name, powered)` to v4+ shell
-    /// managers only when the effective power state for `output_name` changed.
     pub(super) fn broadcast_dpms_if_changed(&mut self, output_name: &str, powered: bool) {
         if self.last_broadcast_dpms.get(output_name) == Some(&powered) {
             return;
@@ -216,15 +188,11 @@ impl KylverState {
         self.shell.broadcast_dpms_changed(output_name, powered);
     }
 
-    /// Takes the latest pending `(powered, optional_output_name)` DPMS power state transition
-    /// emitted by `Effect::ApplyDpms` for hardware/nested backends to execute.
     #[must_use]
     pub fn take_pending_dpms_apply(&mut self) -> Option<(bool, Option<String>)> {
         self.pending_dpms_apply.take()
     }
 
-    /// Broadcasts `kylver_shell_manager_v1.lock_state_changed(locked, secure)` to v4+ shell
-    /// managers whenever `(self.core.is_locked(), self.is_session_lock_secure())` transitions.
     pub(crate) fn sync_lock_state_broadcast(&mut self) {
         let prev = self.last_broadcast_lock_state;
         let current = (self.core.is_locked(), self.is_session_lock_secure());

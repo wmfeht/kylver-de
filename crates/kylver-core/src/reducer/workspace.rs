@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-monitor workspace switching (independent or linked) and per-`(OutputId, index)` layout
-//! plugin assignments.
-
 use std::collections::BTreeMap;
 
 use kylver_tokens::WorkspaceSwitchingMode;

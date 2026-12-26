@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Kylver visual look bundle (`KylverLook`) mapping [`kylver_tokens::SemanticTokens`] onto
-//! `rune_kit::Kit`, linear-light [`rune::Color`] tokens, font [`Families`], [`Transparency`], and
-//! [`SurfaceEffects`].
-
 use kylver_tokens::{SemanticTokens, SurfaceEffectsTokens, TransparencyTokens, clamp_roundness};
 use rune::{Color, El, Shadow, TextStyle};
 use rune_kit::{Kit, Radius};
@@ -27,7 +23,6 @@ const fn finite_non_neg(value: f32) -> f32 {
     }
 }
 
-/// Base corner radius scale at `100%` roundness (`roundness == 1.0`).
 pub const BASE_RADIUS: Radius = Radius {
     xs: 3.0,
     sm: 5.0,
@@ -36,20 +31,13 @@ pub const BASE_RADIUS: Radius = Radius {
     xl: 14.0,
 };
 
-/// Minimum overlay opacity floor when frosted glass blur is enabled (`0.0` honors user opacity
-/// down to fully transparent while keeping foreground text and icons opaque).
 pub const OVERLAY_ALPHA_FLOOR_FROSTED: f32 = 0.0;
 
-/// Minimum overlay opacity floor when transparency is active without frosted blur (`0.0` honors
-/// user opacity down to fully transparent while keeping foreground text and icons opaque).
 pub const OVERLAY_ALPHA_FLOOR_PLAIN: f32 = 0.0;
 
-/// Primary proportional UI (`sans`) and monospace (`mono`) font family names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Families {
-    /// Proportional UI sans-serif family or CSS family list.
     pub sans: String,
-    /// Monospace family or CSS family list for badges, code, and numeric readouts.
     pub mono: String,
 }
 
@@ -64,7 +52,6 @@ impl Default for Families {
 }
 
 impl Families {
-    /// Creates a new `(sans, mono)` font family pair.
     #[must_use]
     pub fn new(sans: impl Into<String>, mono: impl Into<String>) -> Self {
         Self {
@@ -74,70 +61,41 @@ impl Families {
     }
 }
 
-/// Spacing ramp in logical points derived from [`kylver_tokens::SpaceTokens`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Space {
-    /// Micro spacing (`2.0`).
     pub xxs: f32,
-    /// Extra-small spacing (`space.xs`).
     pub xs: f32,
-    /// Small spacing (`space.sm`).
     pub sm: f32,
-    /// Medium spacing (`space.md`).
     pub md: f32,
-    /// Large spacing (`space.lg`).
     pub lg: f32,
-    /// Extra-large spacing (`space.xl`).
     pub xl: f32,
-    /// Double extra-large spacing (`space.xl * 1.5`).
     pub xxl: f32,
-    /// Default horizontal top-bar height (`space.bar_height`).
     pub bar_height: f32,
 }
 
-/// Extra typographic styles layered on top of `rune_kit::Kit::ty`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ramp {
-    /// Panel and dialog titles.
     pub title: TextStyle,
-    /// Uppercase section headings and group dividers.
     pub heading: TextStyle,
 }
 
-/// Derived surface fills for cards, selected rows, tiles, and modal backdrops.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fills {
-    /// Muted interactive control backdrop (unselected switches, segmented rails, neutral buttons).
     pub muted: Color,
-    /// Subtle accent selection wash.
     pub highlight: Color,
-    /// Modal backdrop scrim behind floating panels and menus.
     pub panel_scrim: Color,
-    /// Pinned-grid / card tile fill.
     pub tile: Color,
-    /// Soft tinted group header fill.
     pub folder_header: Color,
 }
 
-/// Resolved surface transparency and frosted-glass parameters derived from
-/// [`kylver_tokens::TransparencyTokens`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transparency {
-    /// `true` when surface transparency or frosted glass is active (`surface_opacity < 1.0`,
-    /// `raised_opacity < 1.0`, or `frosted_glass == true`).
     pub enabled: bool,
-    /// Effective opacity (`0.0..=1.0`) for primary shell surfaces.
     pub surface_opacity: f32,
-    /// Effective opacity (`0.0..=1.0`) for raised chrome and cards.
     pub raised_opacity: f32,
-    /// Effective opacity (`0.0..=1.0`) for floating overlays, tracking the active surface/raised
-    /// transparency tokens cleanly.
     pub overlay_opacity: f32,
-    /// `true` when frosted-glass backdrop blur and rim highlight are active.
     pub frosted_glass: bool,
-    /// Backdrop blur sigma in logical pixels (`0.0` when `!frosted_glass`).
     pub backdrop_blur: f32,
-    /// Subtle frosted rim highlight color (`Color::TRANSPARENT` when `!frosted_glass`).
     pub frost_border: Color,
 }
 
@@ -148,7 +106,6 @@ impl Default for Transparency {
 }
 
 impl Transparency {
-    /// Completely opaque surfaces with frosted glass disabled.
     #[must_use]
     pub const fn disabled() -> Self {
         Self {
@@ -162,8 +119,6 @@ impl Transparency {
         }
     }
 
-    /// Resolves transparency parameters from [`TransparencyTokens`], theme polarity (`is_light`),
-    /// and window focus state (`focused`).
     #[must_use]
     pub fn from_tokens(tokens: &TransparencyTokens, is_light: bool, focused: bool) -> Self {
         let norm = tokens.normalized();
@@ -218,8 +173,6 @@ impl Transparency {
         }
     }
 
-    /// Lifts `border` slightly in OKLab lightness and ensures its alpha meets the frosted rim
-    /// minimum when [`Self::frosted_glass`] is enabled.
     #[must_use]
     pub fn frosted_border(self, border: Color) -> Color {
         let base_a = clamp_unit(border.a, 1.0);
@@ -241,8 +194,6 @@ impl Transparency {
         Color::from_oklab([lifted_l, safe_a, safe_b, base_a.max(rim_a)])
     }
 
-    /// Returns the panel surface fill for `base`, applying [`Self::overlay_opacity`] when
-    /// transparency is enabled or keeping a fully opaque (`a = 1.0`) surface fill when disabled.
     #[must_use]
     pub fn panel_fill(self, base: Color) -> Color {
         if !self.enabled {
@@ -256,7 +207,6 @@ impl Transparency {
         }
     }
 
-    /// Replaces `color`'s alpha with [`Self::overlay_opacity`] when transparency is active.
     #[must_use]
     pub const fn overlay_color(self, color: Color) -> Color {
         if self.enabled {
@@ -272,8 +222,6 @@ impl Transparency {
         }
     }
 
-    /// Forces `color` to full opacity (`a = 1.0`) when transparency is active (e.g. for slider
-    /// knobs and solid contrast pills).
     #[must_use]
     pub const fn opaque(self, color: Color) -> Color {
         if self.enabled {
@@ -286,8 +234,6 @@ impl Transparency {
         }
     }
 
-    /// Applies [`El::backdrop_blur`] to `el` when frosted glass and a finite positive blur radius
-    /// are configured.
     #[must_use]
     pub fn apply_backdrop(self, el: El) -> El {
         if self.frosted_glass && finite_non_neg(self.backdrop_blur) > 0.0 {
@@ -298,96 +244,53 @@ impl Transparency {
     }
 }
 
-/// Resolved drop-shadow, accent-glow, and panel border effects applied to floating shell surfaces.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceEffects {
-    /// Enables the ambient accent glow shadow.
     pub glow_on: bool,
-    /// Accent glow color (full opacity; multiplied by [`Self::glow_opacity`]).
     pub glow_color: Color,
-    /// Accent glow opacity in `[0.0, 1.0]`.
     pub glow_opacity: f32,
-    /// Accent glow blur radius in logical pixels.
     pub glow_blur: f32,
-    /// Accent glow spread radius in logical pixels.
     pub glow_spread: f32,
-    /// Accent glow horizontal offset in logical pixels.
     pub glow_offset_x: f32,
-    /// Accent glow vertical offset in logical pixels.
     pub glow_offset_y: f32,
-    /// Whether status bars also inherit [`Self::glow_on`].
     pub bar_glow: bool,
-    /// Enables the dark elevation drop shadow.
     pub shadow_on: bool,
-    /// Drop shadow color (full opacity; multiplied by [`Self::shadow_opacity`]).
     pub shadow_color: Color,
-    /// Drop shadow opacity in `[0.0, 1.0]`.
     pub shadow_opacity: f32,
-    /// Drop shadow blur radius in logical pixels.
     pub shadow_blur: f32,
-    /// Drop shadow spread radius in logical pixels.
     pub shadow_spread: f32,
-    /// Drop shadow horizontal offset in logical pixels.
     pub shadow_offset_x: f32,
-    /// Drop shadow vertical offset in logical pixels.
     pub shadow_offset_y: f32,
-    /// Whether status bars also inherit [`Self::shadow_on`].
     pub bar_shadow: bool,
-    /// Whether status bars render an inner-edge structural border.
     pub bar_border: bool,
-    /// Whether floating panels render a structural border.
     pub panel_border: bool,
-    /// Optional explicit override color for floating panel borders.
     pub panel_border_color: Option<Color>,
-    /// Optional explicit override width for floating panel borders.
     pub panel_border_width: Option<f32>,
-    /// Whether status bars inherit drop shadow and glow effects from the active window decoration
-    /// pack (#63).
     pub bar_decoration_effects: bool,
-    /// Whether shell panels, popups, modals, HUDs, notification toasts, Start Menu, and floating
-    /// status bars inherit borders, glow, and drop shadow styling from the active window
-    /// decoration pack (#92).
     pub shell_inherit_decorations: bool,
 }
 
-/// Resolved border paint for a shell chrome surface inheriting window decorations.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ShellBorderPaint {
-    /// Single solid linear color (with border opacity already applied).
     Solid(Color),
-    /// Two-stop vertical gradient (top edge to bottom edge) mapped onto `El::border_gradient`.
-    Gradient {
-        /// Top edge border color.
-        top: Color,
-        /// Bottom edge border color.
-        bottom: Color,
-    },
+    Gradient { top: Color, bottom: Color },
 }
 
-/// Optional dashed stroke parameters for an inherited shell chrome border.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellBorderDash {
-    /// Dash length along the perimeter in logical pixels.
     pub dash: f32,
-    /// Gap length along the perimeter in logical pixels.
     pub gap: f32,
-    /// Initial phase offset along the perimeter in logical pixels.
     pub phase: f32,
 }
 
-/// Resolved primary border ring inherited from the active window decoration pack.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellBorderSpec {
-    /// Per-side `[top, right, bottom, left]` widths in logical pixels.
     pub widths: [f32; 4],
-    /// Solid or vertical-gradient border paint.
     pub paint: ShellBorderPaint,
-    /// Optional dashed stroke parameters.
     pub dash: Option<ShellBorderDash>,
 }
 
 impl ShellBorderSpec {
-    /// Returns the widest positive finite edge stroke width.
     #[must_use]
     pub fn max_width(&self) -> f32 {
         self.widths
@@ -396,7 +299,6 @@ impl ShellBorderSpec {
             .fold(0.0_f32, f32::max)
     }
 
-    /// Returns `true` when all four sides share the same border width.
     #[must_use]
     pub fn is_uniform(&self) -> bool {
         let w = finite_non_neg(self.widths[0]);
@@ -405,8 +307,6 @@ impl ShellBorderSpec {
             && (finite_non_neg(self.widths[3]) - w).abs() < 1e-3
     }
 
-    /// Applies this resolved border ring onto `el`, preserving solid/gradient paint, per-side
-    /// widths, and optional dash pattern.
     #[must_use]
     pub fn apply_to(&self, mut el: El) -> El {
         let max_w = self.max_width();
@@ -440,25 +340,17 @@ impl ShellBorderDash {
     }
 }
 
-/// Resolved drop-shadow or glow layer mapped onto [`rune::Shadow`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellShadowSpec {
-    /// Horizontal offset in logical pixels.
     pub x: f32,
-    /// Vertical offset in logical pixels.
     pub y: f32,
-    /// Gaussian blur radius in logical pixels.
     pub blur: f32,
-    /// Spread expansion/contraction in logical pixels.
     pub spread: f32,
-    /// Linear color with effective opacity already applied to `color.a`.
     pub color: Color,
-    /// `false` for outer drop shadows / outer halo glows; `true` for inner rim glows.
     pub inset: bool,
 }
 
 impl ShellShadowSpec {
-    /// Converts this resolved layer into a sanitized [`rune::Shadow`].
     #[must_use]
     pub fn to_rune_shadow(self) -> Shadow {
         Shadow {
@@ -474,7 +366,6 @@ impl ShellShadowSpec {
         }
     }
 
-    /// Computes outward bleed distance in logical pixels (`0.0` for inner/inset or invisible layers).
     #[must_use]
     pub fn outward_bleed_px(self) -> f32 {
         if self.inset || clamp_unit(self.color.a, 0.0) <= 1e-4 {
@@ -490,27 +381,17 @@ fn shadow_extent(blur: f32, spread: f32, x: f32, y: f32) -> f32 {
     finite_non_neg(blur) * 1.5 + finite_non_neg(spread) + ox.max(oy)
 }
 
-/// Resolved window-decoration chrome spec attached to [`KylverLook`] for shell surfaces
-/// inheriting active window decoration packs (`decorations/*/decoration.luau`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShellDecorationChrome {
-    /// Active window decoration pack ID (e.g. `"kylver.default"`, `"kylver.neon"`,
-    /// `"kylver.minimal"`).
     pub pack_id: String,
-    /// Resolved corner radius in logical pixels (already scaled by theme roundness), if any.
     pub corner_radius: Option<f32>,
-    /// Primary resolved border ring, if the active pack defines an enabled border.
     pub border: Option<ShellBorderSpec>,
-    /// Resolved outer drop-shadow layers from the active decoration pack.
     pub shadows: Vec<ShellShadowSpec>,
-    /// Resolved outer halo (`inset = false`) and inner rim (`inset = true`) glow layers.
     pub glows: Vec<ShellShadowSpec>,
-    /// `true` when reduced motion (`animations_enabled == false`) settled dynamic glow pulses.
     pub reduced_motion: bool,
 }
 
 impl ShellDecorationChrome {
-    /// Returns `true` when at least one visible shadow or glow layer is active.
     #[must_use]
     pub fn has_visible_effects(&self) -> bool {
         self.shadows
@@ -519,8 +400,6 @@ impl ShellDecorationChrome {
             .any(|layer| clamp_unit(layer.color.a, 0.0) > 1e-4)
     }
 
-    /// Computes the maximum outward bleed distance (in logical pixels, clamped to `0.0..=64.0`)
-    /// needed so outer shadows and outer glows render unclipped inside a surface.
     #[must_use]
     pub fn max_bleed_px(&self) -> f32 {
         let mut max_ext = 0.0_f32;
@@ -530,7 +409,6 @@ impl ShellDecorationChrome {
         max_ext.ceil().clamp(0.0, 64.0)
     }
 
-    /// Applies all visible drop-shadow and outer/inner glow layers onto `el`.
     #[must_use]
     pub fn apply_effects_to(&self, mut el: El) -> El {
         for layer in self.shadows.iter().chain(self.glows.iter()) {
@@ -543,10 +421,8 @@ impl ShellDecorationChrome {
 }
 
 impl SurfaceEffects {
-    /// Default accent glow opacity on dark themes.
     pub const DEFAULT_GLOW_OPACITY: f32 = 0.20;
 
-    /// Builds [`SurfaceEffects`] from [`SurfaceEffectsTokens`], accent color, and theme polarity.
     #[must_use]
     pub fn from_tokens(tokens: &SurfaceEffectsTokens, accent: Color, is_light: bool) -> Self {
         let norm = tokens.normalized();
@@ -584,7 +460,6 @@ impl SurfaceEffects {
         }
     }
 
-    /// Attaches an explicit border color and width override when [`Self::panel_border`] is enabled.
     #[must_use]
     pub const fn with_panel_border(mut self, color: Option<Color>, width: Option<f32>) -> Self {
         if self.panel_border {
@@ -597,7 +472,6 @@ impl SurfaceEffects {
         self
     }
 
-    /// Returns a copy gated for docked status bars (`bar_glow` and `bar_shadow`).
     #[must_use]
     pub const fn for_bar(&self) -> Self {
         Self {
@@ -607,8 +481,6 @@ impl SurfaceEffects {
         }
     }
 
-    /// Computes the maximum outward bleed distance (in logical pixels, clamped to `0.0..=64.0`)
-    /// needed so active glow and drop-shadow effects render unclipped inside a surface.
     #[must_use]
     pub fn max_bleed_px(&self) -> f32 {
         if !self.glow_on && !self.shadow_on {
@@ -635,8 +507,6 @@ impl SurfaceEffects {
         max_ext.ceil().clamp(0.0, 64.0)
     }
 
-    /// Applies configured drop shadow and accent glow box-shadows onto `el`, sanitizing any
-    /// non-finite offsets, blur, spread, or opacity values.
     #[must_use]
     pub fn apply_to(&self, mut el: El) -> El {
         if self.shadow_on {
@@ -665,74 +535,40 @@ impl SurfaceEffects {
     }
 }
 
-/// Complete Kylver visual token bundle derived directly from [`SemanticTokens`].
 #[derive(Clone, Debug)]
 pub struct KylverLook {
-    /// Active theme name/slug (e.g. `"kylver-dark"`).
     pub name: String,
-    /// `true` when authored for light surfaces.
     pub is_light: bool,
-    /// Fully populated [`rune_kit::Kit`] for Rune Kit controls, menus, and popovers.
     pub kit: Kit,
-    /// Compositor canvas / root backdrop (`surface.base`).
     pub bg_base: Color,
-    /// Slightly lifted chrome container (`surface.raised`).
     pub bg_raised: Color,
-    /// Top bar & docked chrome surface (`surface.bar`).
     pub bg_bar: Color,
-    /// Elevated pill / card surface (`surface.elevated`).
     pub bg_elevated: Color,
-    /// Floating popover, menu, or overlay surface (`surface.overlay`).
     pub bg_overlay: Color,
-    /// Translucent backdrop dim behind modals (`surface.scrim`).
     pub bg_scrim: Color,
-    /// Primary brand/focus accent fill (`surface.accent`).
     pub accent: Color,
-    /// Subtle structural hairline (`border.subtle`).
     pub border_subtle: Color,
-    /// Standard structural border (`border.base`).
     pub border_base: Color,
-    /// Focused/active accent border (`border.accent`).
     pub border_accent: Color,
-    /// Destructive/error border (`border.danger`).
     pub border_danger: Color,
-    /// High-contrast primary ink (`text.strong`).
     pub text_strong: Color,
-    /// Standard body ink (`text.base`).
     pub text_base: Color,
-    /// Secondary muted ink (`text.muted`).
     pub text_muted: Color,
-    /// Accent foreground ink (`text.accent`).
     pub text_accent: Color,
-    /// Error/destructive ink (`text.danger`).
     pub text_danger: Color,
-    /// Warning status ink (`text.warning`).
     pub text_warning: Color,
-    /// Success status ink (`text.success`).
     pub text_success: Color,
-    /// Resolved UI sans-serif and monospace font families.
     pub families: Families,
-    /// Base UI font size in logical pixels (`typography.base_size`).
     pub base_font_size: f32,
-    /// Base chrome corner radius before roundness scaling.
     pub base_radius: f32,
-    /// Clamped parametric roundness multiplier in `[0.0, 2.0]`.
     pub roundness: f32,
-    /// Master toggle for spring and transition animations.
     pub animations: bool,
-    /// Spacing ramp in logical pixels.
     pub space: Space,
-    /// Extra title/heading typography ramp.
     pub ty: Ramp,
-    /// Derived control & overlay fills.
     pub fill: Fills,
-    /// Drop-shadow and accent-glow surface effects.
     pub effects: SurfaceEffects,
-    /// Surface opacity and frosted-glass parameters.
     pub transparency: Transparency,
-    /// Expanded scrollbar width on pointer hover (`Some(8.0)` by default).
     pub scrollbar_hover_width: Option<f32>,
-    /// Optional resolved window decoration chrome inherited from the active decoration pack.
     pub decoration: Option<ShellDecorationChrome>,
 }
 
@@ -743,20 +579,16 @@ impl Default for KylverLook {
 }
 
 impl KylverLook {
-    /// Derives a complete [`KylverLook`] from [`SemanticTokens`] assuming an active/focused surface.
     #[must_use]
     pub fn from_tokens(tokens: &SemanticTokens) -> Self {
         Self::from_tokens_with_focus(tokens, true)
     }
 
-    /// Scales a base corner radius by [`Self::roundness`] (`0–200%`), clamping negative or
-    /// non-finite values to `0.0`.
     #[must_use]
     pub fn round(&self, base: f32) -> f32 {
         scale_radius(base, self.roundness)
     }
 
-    /// Computes a concentric inner corner radius: `max(0.0, self.round(outer_base) - padding)`.
     #[must_use]
     pub fn concentric_round(&self, outer_base: f32, padding: f32) -> f32 {
         let pad = if padding.is_finite() {
@@ -767,7 +599,6 @@ impl KylverLook {
         (self.round(outer_base) - pad).max(0.0)
     }
 
-    /// Returns the typography scale factor relative to the canonical `12.0pt` base size.
     #[must_use]
     pub fn font_scale(&self) -> f32 {
         if self.base_font_size.is_finite() && self.base_font_size > 0.0 {
@@ -777,14 +608,11 @@ impl KylverLook {
         }
     }
 
-    /// Returns `(sans, mono)` font family strings for Rune's font stack configuration.
     #[must_use]
     pub fn font_families(&self) -> (&str, &str) {
         (self.families.sans.as_str(), self.families.mono.as_str())
     }
 
-    /// Sets the expanded scrollbar width on pointer hover (`6.0..=24.0` logical px), or `None`
-    /// when hover expansion is disabled. Non-finite or non-positive values normalize to `None`.
     #[must_use]
     pub fn with_scrollbar_hover_width(mut self, width: Option<f32>) -> Self {
         self.scrollbar_hover_width = width
@@ -793,15 +621,12 @@ impl KylverLook {
         self
     }
 
-    /// Attaches resolved window-decoration chrome from the active window decoration pack.
     #[must_use]
     pub fn with_decoration(mut self, decoration: Option<ShellDecorationChrome>) -> Self {
         self.decoration = decoration;
         self
     }
 
-    /// Returns the inherited [`ShellDecorationChrome`] for shell panels, popups, modals, HUDs,
-    /// notification toasts, and Start Menu when `effects.shell_inherit_decorations` is enabled.
     #[must_use]
     pub fn active_panel_decoration(&self) -> Option<&ShellDecorationChrome> {
         if self.effects.shell_inherit_decorations {
@@ -811,13 +636,6 @@ impl KylverLook {
         }
     }
 
-    /// Returns the inherited [`ShellDecorationChrome`] driving drop shadow and glow effects on
-    /// the status bar.
-    ///
-    /// - Docked bar (`floating == false`): active only when `effects.bar_decoration_effects` is
-    ///   enabled (#63).
-    /// - Floating bar (`floating == true`): active when either `effects.bar_decoration_effects`
-    ///   (#63) or `effects.shell_inherit_decorations` (#92) is enabled.
     #[must_use]
     pub fn active_bar_decoration_effects(&self, floating: bool) -> Option<&ShellDecorationChrome> {
         if self.effects.bar_decoration_effects {
@@ -827,11 +645,6 @@ impl KylverLook {
         }
     }
 
-    /// Returns the inherited [`ShellDecorationChrome`] driving full 4-sided window borders and
-    /// corner radius on the status bar.
-    ///
-    /// Strictly gated to `floating == true` so docked bars remain flush against the screen edge
-    /// without 4-sided window borders (#92).
     #[must_use]
     pub fn active_bar_decoration_border(&self, floating: bool) -> Option<&ShellDecorationChrome> {
         if floating && self.effects.shell_inherit_decorations {
@@ -841,9 +654,6 @@ impl KylverLook {
         }
     }
 
-    /// Computes the effective outward shadow/glow bleed (in logical pixels) required for a status
-    /// bar surface. Returns `0.0` whenever `transparent == true` (`BarBackgroundMode::Transparent`
-    /// hides bar chrome and effects).
     #[must_use]
     pub fn bar_shadow_bleed_px(&self, floating: bool, transparent: bool) -> f32 {
         if transparent {
@@ -856,9 +666,6 @@ impl KylverLook {
         }
     }
 
-    /// Applies either inherited decoration drop shadows/glows (when
-    /// `effects.shell_inherit_decorations` is enabled) or theme [`SurfaceEffects`] to a floating
-    /// shell panel element.
     #[must_use]
     pub fn apply_panel_effects(&self, el: El) -> El {
         if let Some(dec) = self.active_panel_decoration() {
@@ -868,9 +675,6 @@ impl KylverLook {
         }
     }
 
-    /// Resolves a shell panel's effective corner radius, preferring the active window decoration
-    /// pack's resolved radius when `effects.shell_inherit_decorations` is enabled (preserving
-    /// square corners when `default_radius <= 0.0` or theme `roundness <= 0.0`).
     #[must_use]
     pub fn panel_corner_radius(&self, default_radius: f32) -> f32 {
         let fallback = finite_non_neg(default_radius);
@@ -885,7 +689,6 @@ impl KylverLook {
         fallback
     }
 
-    /// Renders a semantic Lucide [`IconName`] with optical stroke-weight scaling.
     #[must_use]
     pub fn icon_el(&self, name: IconName, size: f32, color: Color) -> El {
         icons::icon_el(name, size, color)

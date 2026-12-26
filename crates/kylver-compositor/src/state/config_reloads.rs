@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shell/compositor TOML config setters, settings launcher, and 4 Hz hot-reload polling for
-//! Luau plugins, `keybinds.toml`, `layouts.toml`, `theme.toml`, `input.toml`, and `shell.toml`.
-
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -36,9 +33,6 @@ impl KylverState {
         SettingsLaunchOutcome::Focused { window_id }
     }
 
-    /// Focuses an already-open `org.kylver.Settings` window (preferring visible over stashed,
-    /// restoring a stashed-only match to the invoking workspace), notifies its single-instance
-    /// socket asynchronously, or spawns `kylver-settings` via [`Action::Spawn`].
     pub fn open_settings(&mut self, page: Option<String>) -> SettingsLaunchOutcome {
         let normalized_page = page.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
 
@@ -83,15 +77,11 @@ impl KylverState {
         SettingsLaunchOutcome::Spawned { program, args }
     }
 
-    /// Updates the compositor's `[stash]` configuration and immediately re-evaluates all stashed
-    /// windows.
     pub fn set_stash_config(&mut self, config: StashConfig) {
         self.stash.set_config(config);
         self.reevaluate_stashed_windows();
     }
 
-    /// Updates the compositor's `[overview]` configuration (`cell_size`, `max_ghost_cards`) and
-    /// syncs it into `kylver_core::CompositorState`.
     pub fn set_overview_config(&mut self, config: OverviewConfig) {
         let sanitized = config.sanitized();
         self.core
@@ -99,15 +89,11 @@ impl KylverState {
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
     }
 
-    /// Returns the configured minimum number of persistent workspace slots (`1..=10`).
     #[must_use]
     pub const fn workspace_count(&self) -> u32 {
         self.core.workspace_count()
     }
 
-    /// Updates the configured minimum number of persistent workspace slots (`1..=10`) live,
-    /// broadcasting an updated `CompositorSnapshot` to `kylver-shell` whenever the count
-    /// changes.
     pub fn set_workspace_count(&mut self, count: u32) {
         if self.core.set_workspace_count(count) {
             self.metadata_revision = self.metadata_revision.wrapping_add(1);
@@ -125,26 +111,19 @@ impl KylverState {
         }
     }
 
-    /// Returns the active DRM late-latching [`FrameSchedulingConfig`].
     #[must_use]
     pub const fn frame_scheduling_config(&self) -> FrameSchedulingConfig {
         self.frame_scheduling
     }
 
-    /// Updates the compositor's DRM [`FrameSchedulingConfig`] (clamping any out-of-range
-    /// `render_margin_us` into valid bounds).
     pub fn set_frame_scheduling_config(&mut self, config: FrameSchedulingConfig) {
         self.frame_scheduling = config.sanitized();
     }
 
-    /// Reloads layered `workspace_count`, `[stash]`, `[overview]`, and `[compositor]` settings
-    /// from `shell.toml` / `kylver.toml` default paths and applies them live.
     pub fn reload_shell_toml_config(&mut self) {
         self.reload_shell_toml_from_paths(&FrameSchedulingConfig::default_config_paths());
     }
 
-    /// Reloads layered `workspace_count`, `[stash]`, `[overview]`, and `[compositor]` settings
-    /// from explicit `paths` in ascending precedence order and applies them live.
     pub fn reload_shell_toml_from_paths(&mut self, paths: &[PathBuf]) {
         let ws_cfg = WorkspaceConfig::load_layered(paths);
         self.set_stash_config(StashConfig::load_layered(paths));
@@ -157,8 +136,6 @@ impl KylverState {
             crate::stash::PerfTelemetryConfig::load_layered(paths).enabled;
     }
 
-    /// Rescans and reloads all `.luau` layout plugins from disk, preserving per-workspace state
-    /// snapshots and synchronizing available layouts with `kylver_core`.
     pub fn reload_layouts(&mut self) {
         if let Some(watcher) = &mut self.plugin_watcher {
             watcher.refresh_watches();
@@ -290,8 +267,6 @@ impl KylverState {
         let _ = self.tick_display_confirmations(now);
     }
 
-    /// Polls the filesystem watcher (throttled to ~4 Hz) and live-reloads `.luau` layout and
-    /// workflow plugins when edited on disk.
     pub fn poll_plugin_reloads(&mut self) {
         let now = Instant::now();
         if now.saturating_duration_since(self.last_plugin_poll) < Duration::from_millis(250) {
@@ -346,8 +321,6 @@ impl KylverState {
         }
     }
 
-    /// Alias for [`Self::poll_plugin_reloads`] that polls Luau plugins, `keybinds.toml`,
-    /// `theme.toml`, and `input.toml` watchers at ~4 Hz.
     pub fn poll_config_reloads(&mut self) {
         self.poll_plugin_reloads();
     }

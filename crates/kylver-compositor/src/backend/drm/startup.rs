@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! DRM backend startup initialization (libseat, DRM/GBM/Vulkan devices, initial output slots,
-//! Wayland/IPC/XWayland, session environment, shell/locker supervisors) and deterministic teardown.
-
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
@@ -166,7 +163,6 @@ struct StartupServices {
     syncobj_status: crate::syncobj::SyncobjInitStatus,
 }
 
-/// Complete initialized DRM session ready to execute the event loop and then tear down cleanly.
 pub(super) struct DrmSessionBundle {
     // Drop order is defensive for panic unwinds: supervisors, sockets, and `event_loop` (holding
     // `drm_notifier`/`session_notifier`/`libinput_backend`) drop before `rt`, and `rt` before `display`.
@@ -1150,8 +1146,6 @@ fn assemble_drm_session_bundle(i: SessionBundleInputs) -> DrmSessionBundle {
     }
 }
 
-/// Initializes DRM/GBM/Vulkan hardware, Wayland/IPC/XWayland sockets, `calloop` sources, session
-/// environment, and shell/locker supervisors.
 pub(super) fn initialize_drm_session(config: CompositorConfig) -> anyhow::Result<DrmSessionBundle> {
     let signal_watcher = Arc::new(
         ShutdownSignalWatcher::new().context("failed to register POSIX shutdown signal watcher")?,
@@ -1223,8 +1217,6 @@ pub(super) fn initialize_drm_session(config: CompositorConfig) -> anyhow::Result
     }))
 }
 
-/// Executes the deterministic DRM teardown sequence (XWayland, supervisors, hardware cursor/CTM/
-/// gamma reset, pending explicit syncs, sockets, systemd env unset, and `STOPPING=1`).
 pub(super) fn teardown_drm_session(mut bundle: DrmSessionBundle) {
     // 1. Stop XWayland first (suppresses automatic restarts during shutdown).
     if let Some(ref mut xw) = bundle.xwayland {

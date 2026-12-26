@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Hermetic `TempDir` integration tests for `crates/xtask` installation, packaging, and
-//! uninstallation workflows.
-//!
-//! Every test runs inside an isolated [`tempfile::TempDir`] with overridden `HOME`, `BIN_DIR`,
-//! `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `CARGO_TARGET_DIR`, and an injectable [`xtask::runner::SystemctlRunner`]
-//! (or hermetic `PATH` stub for CLI end-to-end tests) so the host filesystem and user systemd
-//! session are never touched.
-
 mod install_checks;
 
 use fixture::{RecordingBuilder, RecordingSystemctl, Sandbox, write_executable, write_file};

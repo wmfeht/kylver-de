@@ -2,9 +2,7 @@
 
 use super::*;
 
-// ============================================================================
 // Suite 3: `SceneCompositor` Steady-State CPU Prepare + Encode (1920×1080)
-// ============================================================================
 
 pub(super) fn bench_suite_3_scene_compositor(rows: &mut Vec<BenchRow>) {
     let out_w = 1920_u32;

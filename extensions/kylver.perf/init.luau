@@ -1,9 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.perf
--- Live compositor frame rate (FPS) and kylver process CPU load bar readout.
-
 type PerfConfig = {
 	show_fps: boolean,
 	show_cpu: boolean,

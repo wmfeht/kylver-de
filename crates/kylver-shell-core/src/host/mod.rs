@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Multi-monitor GPU-free `calloop` event loop host for `kylver-shell`.
-//!
-//! [`ShellHost`] mounts per-output status bars (via a bar factory) and global overlay panels
-//! (such as the Start Menu launcher), routes `kylver_shell_v1` events, `wl_seat` input,
-//! [`ServiceHub`] reactive snapshots, and [`ShellAction`]s on a single `calloop` loop, and
-//! signals readiness/shutdown via `sd_notify`.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -89,63 +82,41 @@ pub use service_observation::{
 // Keep existing tracing filters stable across host submodules.
 const LOG_TARGET: &str = module_path!();
 
-/// Canonical `panel_id` used for the built-in launcher panel (`StartMenu`).
 pub const DEFAULT_LAUNCHER_PANEL_ID: &str = "launcher";
 
-/// Canonical extension ID for Kylver's native PolicyKit1 and LUKS drive-unlock modal.
 pub const POLKIT_MODAL_EXTENSION_ID: &str = "kylver.polkit";
 
-/// Canonical extension ID for Kylver's XDG Desktop Portal ScreenCast source picker modal.
 pub const PORTAL_PICKER_MODAL_EXTENSION_ID: &str = "kylver.portal-picker";
 
-/// Canonical modal command alias for Kylver's unified session confirmation dialog
-/// (`kylver.menu-dialog`).
 pub const MENU_CONFIRM_MODAL_ID: &str = "menu.confirm";
 
-/// Reserved internal `kylver_shell_v1.shell_command` target used by `kylver` to relay
-/// `ControlRequest::Sync` operations to [`ServiceHub::sync`].
 pub const SYNC_SHELL_COMMAND_TARGET: &str = "__kylver_sync__";
 
-/// Action name paired with [`SYNC_SHELL_COMMAND_TARGET`] on `kylver_shell_v1.shell_command`.
 pub const SYNC_SHELL_COMMAND_ACTION: &str = "sync";
 
-/// Default countdown duration in seconds for destructive session confirmations (`0` disables
-/// automatic countdown).
 const DEFAULT_SESSION_CONFIRM_COUNTDOWN_SECS: u64 = 0;
 
-/// Upper bound on configurable session confirmation countdown durations in seconds.
 const MAX_SESSION_CONFIRM_COUNTDOWN_SECS: u64 = 300;
 
-/// Canonical executable name for the standalone Kylver Desktop Settings application.
 const SETTINGS_BIN_NAME: &str = "kylver-settings";
 
-/// Single-instance Unix socket filename for `kylver-settings`.
 const SETTINGS_SOCKET_NAME: &str = "kylver-settings.sock";
 
-/// Bounded timeout when pinging a running `kylver-settings` single-instance socket.
 const SETTINGS_SOCKET_TIMEOUT: Duration = Duration::from_millis(1000);
 
-/// Bounded timeout for synchronous `"settings"` IPC calls bridged onto [`ServiceHub`]'s Tokio
-/// runtime so the `calloop` event loop never stalls indefinitely.
 const SETTINGS_IPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Factory producing a per-output status bar [`PanelDriver`] whenever a `wl_output` connects.
 pub type BarDriverFactory =
     Box<dyn Fn(&OutputInfo, ShellDispatcher) -> Result<Box<dyn PanelDriver>, PanelRuntimeError>>;
 
-/// Errors returned by [`ShellHost::run`] and [`ShellHost::run_with_connection`].
 #[derive(Debug, Error)]
 pub enum ShellHostError {
-    /// Connecting to or communicating with the Wayland compositor failed.
     #[error("Wayland client error: {0}")]
     Wayland(#[from] WaylandClientError),
-    /// Creating or stepping a panel's CPU-only Rune runtime or `memfd` ring failed.
     #[error("panel runtime error: {0}")]
     PanelRuntime(#[from] PanelRuntimeError),
-    /// Initializing or dispatching the `calloop` event loop failed.
     #[error("event loop error: {0}")]
     EventLoop(#[from] calloop::Error),
-    /// Installing or polling the POSIX shutdown signal watcher failed.
     #[error("POSIX signal watcher error: {0}")]
     Signal(std::io::Error),
 }
@@ -179,7 +150,6 @@ struct HeldRepeatKey {
     next_fire: Instant,
 }
 
-/// Out-of-process GPU-free Kylver shell daemon host.
 pub struct ShellHost {
     hub: ServiceHub,
     bar_factory: Option<BarDriverFactory>,
@@ -197,7 +167,6 @@ pub struct ShellHost {
 }
 
 impl ShellHost {
-    /// Creates a new [`ShellHost`] wired to `hub`.
     #[must_use]
     pub fn new(hub: ServiceHub) -> Self {
         let (action_tx, action_rx) = channel::channel();
@@ -218,50 +187,41 @@ impl ShellHost {
         }
     }
 
-    /// Returns a cloneable, thread-safe [`ShellDispatcher`] targeting this host's `calloop` loop.
     #[must_use]
     pub fn dispatcher(&self) -> ShellDispatcher {
         ShellDispatcher::from_calloop(self.action_tx.clone())
     }
 
-    /// Returns the shared [`ServiceHub`] handle.
     #[must_use]
     pub fn service_hub(&self) -> &ServiceHub {
         &self.hub
     }
 
-    /// Returns the shared [`BarAnchorRegistry`] for widget layout anchor capture.
     #[must_use]
     pub fn bar_anchors(&self) -> Arc<BarAnchorRegistry> {
         Arc::clone(&self.bar_anchors)
     }
 
-    /// Returns the shared [`PopupCoordinator`] for anchored popup panels.
     #[must_use]
     pub fn popups(&self) -> Arc<Mutex<PopupCoordinator>> {
         Arc::clone(&self.popups)
     }
 
-    /// Returns the shared [`TooltipManager`] coordinating floating bar and panel tooltips.
     #[must_use]
     pub fn tooltips(&self) -> Arc<TooltipManager> {
         Arc::clone(&self.tooltips)
     }
 
-    /// Returns the shared [`ActiveModalState`] for standalone Luau modal overlays.
     #[must_use]
     pub fn active_modal(&self) -> ActiveModalState {
         self.active_modal.clone()
     }
 
-    /// Returns the shared runtime extension config overrides map.
     #[must_use]
     pub fn ext_configs(&self) -> RuntimeExtensionConfigs {
         Arc::clone(&self.ext_configs)
     }
 
-    /// Configures the per-output bar factory invoked for every connected (and hotplugged) Wayland
-    /// output.
     #[must_use]
     pub fn with_bar_factory(
         mut self,
@@ -275,42 +235,34 @@ impl ShellHost {
         self
     }
 
-    /// Registers a global overlay panel (such as `StartMenu`) mounted once across the session.
     #[must_use]
     pub fn with_panel(mut self, panel: Box<dyn PanelDriver>) -> Self {
         self.global_panels.push(panel);
         self
     }
 
-    /// Registers a global overlay panel mutably before [`Self::run`].
     pub fn register_panel(&mut self, panel: Box<dyn PanelDriver>) {
         self.global_panels.push(panel);
     }
 
-    /// Overrides the hardware [`DisplayCutouts`] table (useful in tests).
     #[must_use]
     pub fn with_cutouts(mut self, cutouts: DisplayCutouts) -> Self {
         self.cutouts = cutouts;
         self
     }
 
-    /// Overrides the panel ID targeted by `launcher_command` and launcher [`ShellAction`]s
-    /// (defaults to [`DEFAULT_LAUNCHER_PANEL_ID`]).
     #[must_use]
     pub fn with_launcher_panel_id(mut self, panel_id: impl Into<String>) -> Self {
         self.launcher_panel_id = panel_id.into();
         self
     }
 
-    /// Attaches the shared Luau [`ExtensionManager`] so `kylver-shell` can serve `"settings"`
-    /// IPC extension inspection, enable/disable, reload, and config update commands.
     #[must_use]
     pub fn with_extensions(mut self, extensions: Arc<Mutex<ExtensionManager>>) -> Self {
         self.extensions = Some(extensions);
         self
     }
 
-    /// Attaches the shared Luau [`ExtensionManager`] mutably before [`Self::run`].
     pub fn set_extensions(&mut self, extensions: Arc<Mutex<ExtensionManager>>) {
         self.extensions = Some(extensions);
     }
@@ -384,7 +336,6 @@ struct HostRuntime<T: HostTransport> {
     launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics,
     notified_launcher_conflict_keys: BTreeSet<String>,
     outputs: BTreeMap<u32, OutputInfo>,
-    /// Exact output geometry from panel `configure` events, keyed by connector name.
     configured_geometry: BTreeMap<String, outputs::ConfiguredGeometry>,
     panels: BTreeMap<String, MountedPanel>,
     latest_snapshot: Arc<ShellSnapshot>,

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Size hints must constrain both the frame and every wire configure.
 use super::fixture::{Desktop, Toplevel};
 use kylver_core::{Action, Rect, ResizeEdges, WindowId};
 use kylver_ssd::SsdInsets;

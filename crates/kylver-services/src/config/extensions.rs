@@ -6,27 +6,22 @@ use serde::{Deserialize, Serialize};
 
 use super::normalize_ids;
 
-/// `[extensions]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExtensionsConfig {
-    /// Extension IDs explicitly disabled by the user.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled: Vec<String>,
-    /// Per-extension TOML setting overrides (`[extensions.settings."<ext-id>"]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, toml::Table>,
 }
 
 impl ExtensionsConfig {
-    /// Returns `true` if `id` is listed in [`Self::disabled`].
     #[must_use]
     pub fn is_disabled(&self, id: &str) -> bool {
         let needle = id.trim();
         !needle.is_empty() && self.disabled.iter().any(|entry| entry == needle)
     }
 
-    /// Enables or disables `id`, maintaining a trimmed, deduplicated [`Self::disabled`] list.
     pub fn set_disabled(&mut self, id: &str, disabled: bool) {
         let needle = id.trim();
         if needle.is_empty() {
@@ -41,7 +36,6 @@ impl ExtensionsConfig {
         }
     }
 
-    /// Returns the persisted TOML settings table for extension `id`, if any.
     #[must_use]
     pub fn extension_settings(&self, id: &str) -> Option<&toml::Table> {
         let needle = id.trim();
@@ -51,8 +45,6 @@ impl ExtensionsConfig {
         self.settings.get(needle)
     }
 
-    /// Returns the persisted settings for extension `id` converted into a JSON object
-    /// (empty `{}` when no overrides are stored).
     #[must_use]
     pub fn extension_settings_json(&self, id: &str) -> serde_json::Value {
         let Some(table) = self.extension_settings(id) else {
@@ -61,11 +53,6 @@ impl ExtensionsConfig {
         toml_table_to_json(table)
     }
 
-    /// Updates a single setting `key` for extension `id` from a JSON value.
-    ///
-    /// Passing [`serde_json::Value::Null`] removes `key` (cleaning up empty extension tables)
-    /// because TOML cannot represent `null`. Non-finite numbers or empty `id`/`key` are ignored
-    /// and return `false`.
     pub fn set_extension_setting(&mut self, id: &str, key: &str, val: serde_json::Value) -> bool {
         let ext_id = id.trim();
         let setting_key = key.trim();
@@ -94,8 +81,6 @@ impl ExtensionsConfig {
         true
     }
 
-    /// Returns a normalized copy with `disabled` trimmed & deduplicated and empty extension
-    /// setting tables pruned.
     #[must_use]
     pub fn normalized(mut self) -> Self {
         normalize_ids(&mut self.disabled, &mut HashSet::new());

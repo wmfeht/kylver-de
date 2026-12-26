@@ -1,22 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! PipeWire video stream engine and SPA pod/metadata plumbing for `kylver-portal`.
-//!
-//! Runs a dedicated `pw-screencast` OS thread hosting `pipewire::main_loop::MainLoop`,
-//! `pipewire::context::Context`, and `pipewire::core::Core`, controlled asynchronously over
-//! [`pipewire::channel::channel`] via [`PwCommand`].
-//!
-//! Pure stream lifecycle state transitions ([`StreamStateMachine`]), damage-rectangle clamping
-//! ([`clamp_damage_rects`]), `SPA_TYPE_OBJECT_Format` / `SPA_PARAM_Buffers` / `SPA_PARAM_Meta`
-//! pod serialization, and negotiated format parsing are all 100% safe Rust and unit-tested
-//! without requiring a live PipeWire daemon.
-//!
-//! The only `unsafe` blocks in the entire `kylver-portal` crate are tightly quarantined inside
-//! small single-operation FFI helper functions in this module where `pipewire` 0.8 / `libspa` 0.8
-//! do not expose safe wrappers for `pw_stream_dequeue_buffer`/`pw_stream_queue_buffer`,
-//! `pw_stream_is_driving`/`pw_stream_trigger_process`, mapped `spa_data.data`, and
-//! `spa_buffer.metas` (`SPA_META_Header`, `SPA_META_VideoDamage`, `SPA_META_Cursor`).
-
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -66,88 +49,47 @@ use crate::{
     wayland_capture::{CursorMode, CursorState, DamageRect},
 };
 
-/// Maximum number of `SPA_META_VideoDamage` rectangles advertised and written per PipeWire frame.
 pub const MAX_DAMAGE_RECTS: usize = 16;
 
-/// Required byte alignment advertised in `SPA_PARAM_Buffers` (`SPA_PARAM_BUFFERS_align`).
 pub const BUFFER_ALIGN_BYTES: i32 = 16;
 
-/// Maximum cursor bitmap width in pixels reserved in `SPA_META_Cursor`.
 pub const CURSOR_MAX_WIDTH: u32 = 128;
 
-/// Maximum cursor bitmap height in pixels reserved in `SPA_META_Cursor`.
 pub const CURSOR_MAX_HEIGHT: u32 = 128;
 
-/// PipeWire sentinel node ID returned before a stream has been assigned a real graph node ID.
 pub const PW_ID_INVALID: u32 = u32::MAX;
 
-/// PipeWire [`StreamFlags`] used when connecting ScreenCast output streams.
-///
-/// `DRIVER | MAP_BUFFERS` delegates buffer allocation to PipeWire's built-in SHM (`MemFd` /
-/// `MemPtr`) allocator and maps `spa_data[0].data` for zero-FD-churn frame writes. Because
-/// PipeWire's built-in allocator cannot allocate `SPA_DATA_DmaBuf` buffers, streams connected with
-/// these flags advertise and negotiate SHM/MemFd formats only until explicit GPU DMA-BUF capture
-/// and `StreamFlags::ALLOC_BUFFERS` export are wired end-to-end.
 pub const STREAM_CONNECT_FLAGS: StreamFlags =
     StreamFlags::from_bits_truncate(StreamFlags::DRIVER.bits() | StreamFlags::MAP_BUFFERS.bits());
 
-/// Returns `true` only when `flags` enable explicit application-side buffer allocation
-/// (`ALLOC_BUFFERS` without `MAP_BUFFERS`), which is required before a stream can advertise or
-/// negotiate `SPA_DATA_DmaBuf`.
 #[must_use]
 pub const fn stream_flags_support_dmabuf(flags: StreamFlags) -> bool {
     flags.contains(StreamFlags::ALLOC_BUFFERS) && !flags.contains(StreamFlags::MAP_BUFFERS)
 }
 
-/// PipeWire stream capture pacing signal driven by consumer state transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapturePacing {
-    /// Stream is in `StreamState::Streaming`; Wayland capture should actively request frames.
     Active,
-    /// Stream is paused, unconnected, errored, or destroyed; capture must pause (`0%` idle GPU).
     Paused,
 }
 
-/// Deterministic lifecycle state of a single PipeWire ScreenCast video stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamLifecycle {
-    /// Stream object has been created locally and not yet connected.
     Created,
-    /// Stream is connecting to the PipeWire daemon.
     Connecting,
-    /// Stream is paused with its assigned PipeWire graph `node_id`.
-    Paused {
-        /// PipeWire node ID published in `ScreenCast.Start` results.
-        node_id: u32,
-    },
-    /// Stream is actively streaming frames to one or more PipeWire consumers.
-    Streaming {
-        /// PipeWire node ID of the active stream.
-        node_id: u32,
-    },
-    /// Stream entered an error state reported by PipeWire.
-    Error {
-        /// Human-readable error message from PipeWire.
-        message: String,
-    },
-    /// Stream has been disconnected and destroyed.
+    Paused { node_id: u32 },
+    Streaming { node_id: u32 },
+    Error { message: String },
     Destroyed,
 }
 
-/// Transition output produced by [`StreamStateMachine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LifecycleTransition {
-    /// Resulting lifecycle state after applying the event.
     pub state: StreamLifecycle,
-    /// Newly assigned `node_id` emitted once when the stream first reaches `Paused` (or
-    /// `Streaming`) with a valid node ID.
     pub assigned_node_id: Option<u32>,
-    /// Capture pacing transition emitted only when active/paused capture pacing actually changes.
     pub pacing_change: Option<CapturePacing>,
 }
 
-/// Pure, daemon-free state machine governing a PipeWire stream's lifecycle, `node_id` assignment,
-/// and capture pacing.
 #[derive(Debug, Clone)]
 pub struct StreamStateMachine {
     state: StreamLifecycle,
@@ -162,8 +104,6 @@ impl Default for StreamStateMachine {
 }
 
 impl StreamStateMachine {
-    /// Creates a new state machine initialized in [`StreamLifecycle::Created`] and
-    /// [`CapturePacing::Paused`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -173,25 +113,21 @@ impl StreamStateMachine {
         }
     }
 
-    /// Returns the current [`StreamLifecycle`].
     #[must_use]
     pub const fn state(&self) -> &StreamLifecycle {
         &self.state
     }
 
-    /// Returns the assigned PipeWire node ID once known.
     #[must_use]
     pub const fn node_id(&self) -> Option<u32> {
         self.reported_node_id
     }
 
-    /// Returns the current [`CapturePacing`].
     #[must_use]
     pub const fn pacing(&self) -> CapturePacing {
         self.pacing
     }
 
-    /// Advances the state machine on a PipeWire `state_changed` callback.
     pub fn on_pw_state_changed(
         &mut self,
         new_state: &StreamState,
@@ -261,7 +197,6 @@ impl StreamStateMachine {
         }
     }
 
-    /// Transitions the stream to [`StreamLifecycle::Destroyed`] and pauses capture if active.
     pub fn mark_destroyed(&mut self) -> LifecycleTransition {
         self.state = StreamLifecycle::Destroyed;
         let pacing_change = if self.pacing != CapturePacing::Paused {
@@ -278,33 +213,21 @@ impl StreamStateMachine {
     }
 }
 
-/// Configuration describing a PipeWire ScreenCast video stream to create or update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamConfig {
-    /// Caller-assigned unique stream identifier.
     pub stream_id: u64,
-    /// Short session identifier embedded in `node.name` (`kylver-screencast-<session>-<idx>`).
     pub session_label: String,
-    /// Zero-based stream index within the ScreenCast session.
     pub stream_index: usize,
-    /// Human-readable target label embedded in `node.description` (`Kylver ScreenCast (<label>)`).
     pub target_label: String,
-    /// Frame width in pixels.
     pub width: u32,
-    /// Frame height in pixels.
     pub height: u32,
-    /// Maximum frame rate in Hz advertised in `SPA_FORMAT_VIDEO_maxFramerate` (defaults to `60`).
     pub max_refresh_hz: u32,
-    /// Portal cursor mode controlling whether `SPA_META_Cursor` is advertised.
     pub cursor_mode: CursorMode,
-    /// Optional compositor DMA-BUF offers advertised ahead of SHM fallback.
     pub dmabuf_formats: Vec<DmabufFormatOffer>,
-    /// Supported SHM pixel formats (defaults to `[Xrgb8888, Argb8888, Abgr8888]` when empty).
     pub shm_formats: Vec<PixelFormat>,
 }
 
 impl StreamConfig {
-    /// Builds the standardized PipeWire `node.name` (`kylver-screencast-<session>-<idx>`).
     #[must_use]
     pub fn node_name(&self) -> String {
         format!(
@@ -313,13 +236,11 @@ impl StreamConfig {
         )
     }
 
-    /// Builds the standardized PipeWire `node.description` (`Kylver ScreenCast (<target_label>)`).
     #[must_use]
     pub fn node_description(&self) -> String {
         format!("Kylver ScreenCast ({})", self.target_label)
     }
 
-    /// Returns the effective maximum refresh rate in Hz (always `>= 1`).
     #[must_use]
     pub const fn effective_max_refresh_hz(&self) -> u32 {
         if self.max_refresh_hz == 0 {
@@ -330,7 +251,6 @@ impl StreamConfig {
     }
 }
 
-/// Builds the PipeWire stream property map required for XDG Desktop Portal ScreenCast nodes.
 #[must_use]
 pub fn build_stream_properties(cfg: &StreamConfig) -> PropertiesBox {
     let mut props = PropertiesBox::new();
@@ -342,51 +262,32 @@ pub fn build_stream_properties(cfg: &StreamConfig) -> PropertiesBox {
     props
 }
 
-/// Parsed fields extracted from a PipeWire `SPA_TYPE_OBJECT_Format` video pod.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedVideoFormat {
-    /// Negotiated pixel format.
     pub format: PixelFormat,
-    /// Negotiated frame width in pixels.
     pub width: u32,
-    /// Negotiated frame height in pixels.
     pub height: u32,
-    /// Negotiated framerate numerator.
     pub framerate_num: u32,
-    /// Negotiated framerate denominator.
     pub framerate_denom: u32,
-    /// Primary (or fixated) 64-bit DRM format modifier when DMA-BUF was chosen (`None` for SHM).
     pub modifier: Option<u64>,
-    /// All intersected 64-bit DRM format modifiers carried on `SPA_FORMAT_VIDEO_modifier`.
     pub modifiers: Vec<u64>,
-    /// Whether `SPA_POD_PROP_FLAG_DONT_FIXATE` (or `SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED`)
-    /// requires a follow-up fixated `EnumFormat` update before announcing buffers.
     pub modifier_fixation_required: bool,
 }
 
-/// Errors produced by PipeWire stream configuration, pod serialization, or engine lifecycle.
 #[derive(Debug, Error)]
 pub enum PwError {
-    /// Failed to serialize a SPA parameter pod.
     #[error("failed to serialize SPA pod: {0}")]
     PodSerialize(String),
-    /// Failed to parse or validate a SPA format pod.
     #[error("failed to parse SPA format pod: {0}")]
     PodParse(String),
-    /// Frame geometry or stride validation failed.
     #[error("buffer geometry error: {0}")]
     Pool(#[from] PoolError),
-    /// Failed to start or connect the `pw-screencast` PipeWire engine thread.
     #[error("PipeWire engine initialization failed: {0}")]
     EngineInit(String),
-    /// Failed to send a command to the `pw-screencast` thread.
     #[error("pw-screencast worker thread is not running")]
     EngineStopped,
 }
 
-/// Clamps raw compositor damage rectangles to `[0, frame_width] × [0, frame_height]`, drops empty
-/// or out-of-bounds rectangles, and merges any overflow beyond [`MAX_DAMAGE_RECTS`] (`16`) into a
-/// single bounding box so 100% of the damaged area is always preserved.
 #[must_use]
 pub fn clamp_damage_rects(
     rects: &[DamageRect],
@@ -457,10 +358,6 @@ fn damage_bounds(overflow: &[DamageRect]) -> Option<DamageRect> {
     damage_from_edges(min_x, min_y, max_rx, max_ry)
 }
 
-/// Computes effective `SPA_META_VideoDamage` rectangles for a valid frame: clamps supplied damage
-/// rectangles via [`clamp_damage_rects`], and falls back to full-frame damage
-/// `(0, 0, frame_width, frame_height)` when `rects` is empty so consumers never misinterpret an
-/// empty damage list as a zero-change frame.
 #[must_use]
 pub fn effective_damage_rects(
     rects: &[DamageRect],
@@ -639,17 +536,6 @@ impl VideoOffer {
     }
 }
 
-/// Builds serialized `SPA_TYPE_OBJECT_Format` (`ParamType::EnumFormat`) pods for a ScreenCast
-/// stream:
-///
-/// 1. Preferred DMA-BUF format pods (one per supported [`DmabufFormatOffer`]) carrying
-///    `SPA_FORMAT_VIDEO_modifier` with `SPA_POD_PROP_FLAG_MANDATORY` (and
-///    `SPA_POD_PROP_FLAG_DONT_FIXATE` only when advertising multiple candidate modifiers).
-///    Callers should populate [`StreamConfig::dmabuf_formats`] only when DMA-BUF capture buffers
-///    will actually be produced by the stream.
-/// 2. An SHM (`SPA_DATA_MemFd` / `SPA_DATA_MemPtr`) fallback format pod advertising `BGRx`,
-///    `BGRA`, and `RGBA` without `SPA_FORMAT_VIDEO_modifier`, with optional (non-mandatory)
-///    full-range BT.709 / sRGB colorimetry hints.
 pub fn build_video_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwError> {
     if cfg.width == 0 || cfg.height == 0 {
         return Err(PwError::Pool(PoolError::InvalidGeometry {
@@ -681,13 +567,6 @@ pub fn build_video_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwErr
     Ok(pods)
 }
 
-/// Builds the serialized `SPA_TYPE_OBJECT_Format` (`ParamType::EnumFormat`) pods advertised by
-/// [`PwStreamEngine`] streams connected with [`STREAM_CONNECT_FLAGS`].
-///
-/// When [`stream_flags_support_dmabuf`] is `false` (the `DRIVER | MAP_BUFFERS` SHM allocator
-/// path), modifier-bearing [`StreamConfig::dmabuf_formats`] entries are omitted so PipeWire
-/// consumers negotiate `MemFd`/`MemPtr` SHM formats rather than DMA-BUF formats that PipeWire's
-/// built-in allocator cannot allocate.
 pub fn build_stream_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwError> {
     if stream_flags_support_dmabuf(STREAM_CONNECT_FLAGS) {
         return build_video_format_pods(cfg);
@@ -697,33 +576,18 @@ pub fn build_stream_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwEr
     build_video_format_pods(&shm_only)
 }
 
-/// Action returned by [`resolve_format_negotiation`] for a PipeWire `param_changed(Format)` event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormatNegotiationAction {
-    /// Two-step modifier negotiation requires re-advertising `EnumFormat` pods via
-    /// `pw_stream_update_params` before announcing `ParamBuffers`.
     UpdateEnumFormat {
-        /// Fixated DRM modifier when DMA-BUF is supported, or `None` when falling back to SHM.
         chosen_modifier: Option<u64>,
-        /// Serialized `ParamType::EnumFormat` pods to pass to `pw_stream_update_params`.
         format_pods: Vec<Vec<u8>>,
     },
-    /// Format negotiation settled; announce `ParamBuffers` + `ParamMeta` pods and notify the
-    /// capture backend.
     AnnounceBuffers {
-        /// Settled buffer allocation kind consistent with the stream's [`StreamFlags`].
         allocation: BufferAllocationKind,
-        /// Serialized `ParamType::Buffers` and `ParamType::Meta` pods to pass to
-        /// `pw_stream_update_params`.
         param_pods: Vec<Vec<u8>>,
     },
 }
 
-/// Resolves a parsed `SPA_PARAM_Format` pod against `cfg` and `stream_flags`.
-///
-/// Guarantees that streams connected with `MAP_BUFFERS` (where [`stream_flags_support_dmabuf`] is
-/// `false`) never fixate a DMA-BUF modifier and never request `SPA_DATA_DmaBuf` in
-/// `SPA_PARAM_Buffers`, even defensively if a consumer offers a modifier-bearing format pod.
 pub fn resolve_format_negotiation(
     cfg: &StreamConfig,
     parsed: &ParsedVideoFormat,
@@ -791,13 +655,6 @@ fn fixate_offer(
     })
 }
 
-/// Builds step-2 fixated `SPA_TYPE_OBJECT_Format` (`ParamType::EnumFormat`) pods after PipeWire
-/// delivers an unfixated (`SPA_POD_PROP_FLAG_DONT_FIXATE`) format in `param_changed`.
-///
-/// Intersects `negotiated.modifiers` against `cfg.dmabuf_formats` for `negotiated.format`; if a
-/// compatible modifier exists, returns `(Some(chosen_modifier), [fixated_dmabuf_pod, shm_pod])`
-/// with `DONT_FIXATE` omitted on the fixated pod. Otherwise returns `(None, [shm_pod])` so
-/// PipeWire cleanly falls back to SHM.
 pub fn build_fixated_format_pods(
     cfg: &StreamConfig,
     negotiated: &ParsedVideoFormat,
@@ -842,7 +699,6 @@ pub fn build_fixated_format_pods(
 mod parse;
 pub use parse::parse_video_format_pod;
 
-/// Builds a `SPA_TYPE_OBJECT_ParamBuffers` (`ParamType::Buffers`) pod for `param_changed`.
 pub fn build_param_buffers_pod(
     width: u32,
     height: u32,
@@ -896,9 +752,6 @@ pub fn build_param_buffers_pod(
     serialize_pod_object(&obj)
 }
 
-/// Builds `SPA_TYPE_OBJECT_ParamMeta` (`ParamType::Meta`) pods advertising `SPA_META_Header`,
-/// `SPA_META_VideoDamage` (up to 16 rects), and — when `cursor_mode == CursorMode::Metadata` —
-/// `SPA_META_Cursor`.
 pub fn build_param_meta_pods(cursor_mode: CursorMode) -> Result<Vec<Vec<u8>>, PwError> {
     let mut pods = Vec::with_capacity(3);
 
@@ -967,140 +820,83 @@ pub fn build_param_meta_pods(cursor_mode: CursorMode) -> Result<Vec<Vec<u8>>, Pw
     Ok(pods)
 }
 
-/// Frame memory payload delivered to [`PwCommand::PushFrame`].
 #[derive(Debug)]
 pub enum PwFramePayload {
-    /// Zero-copy `memfd` file descriptor exported as `SPA_DATA_MemFd` (or read on demand when
-    /// PipeWire negotiated `SPA_DATA_MemPtr`).
     MemFd {
-        /// `CLOEXEC` `memfd` file descriptor.
         fd: OwnedFd,
-        /// Valid frame size in bytes.
         byte_size: usize,
     },
-    /// Zero-copy DMA-BUF prime file descriptor exported as `SPA_DATA_DmaBuf`.
     DmaBuf {
-        /// Prime DMA-BUF file descriptor (`CLOEXEC`).
         fd: OwnedFd,
-        /// Plane 0 byte offset within the DMA-BUF.
         offset: u32,
-        /// Plane 0 size in bytes.
         byte_size: usize,
     },
-    /// CPU-owned packed pixel bytes copied directly into a `SPA_DATA_MemPtr` buffer.
     Pixels(Vec<u8>),
 }
 
-/// Complete captured video frame submitted to the PipeWire stream engine.
 #[derive(Debug)]
 pub struct PwVideoFrame {
-    /// Frame width in pixels.
     pub width: u32,
-    /// Frame height in pixels.
     pub height: u32,
-    /// Row stride in bytes.
     pub stride: u32,
-    /// Pixel format of the frame memory.
     pub format: PixelFormat,
-    /// Backing pixel payload (`MemFd`, `DmaBuf`, or CPU `Pixels`).
     pub payload: PwFramePayload,
-    /// Capture buffer pool generation counter for slot-release tracking.
     pub pool_generation: u64,
-    /// Capture buffer slot index to release once PipeWire recycles the buffer.
     pub slot_index: usize,
-    /// Monotonic presentation timestamp in nanoseconds (`SPA_META_Header::pts`).
     pub pts_ns: i64,
-    /// Damage rectangles reported by the compositor (clamped to `<= 16` before writing).
     pub damage: Vec<DamageRect>,
-    /// Optional cursor metadata snapshot written to `SPA_META_Cursor` when enabled.
     pub cursor: Option<CursorState>,
 }
 
-/// Typed control commands sent to the `pw-screencast` PipeWire thread over
-/// [`pipewire::channel::channel`].
 #[derive(Debug)]
 pub enum PwCommand {
-    /// Creates and connects a new PipeWire ScreenCast video stream.
     CreateStream {
-        /// Initial stream configuration and advertised formats.
         config: StreamConfig,
-        /// Channel receiving `node_id`, pacing, format negotiation, and slot release events.
         event_tx: mpsc::UnboundedSender<PwStreamEvent>,
     },
-    /// Re-advertises updated `EnumFormat` pods (e.g. after monitor/window resize).
     UpdateParams {
-        /// Stream identifier to update.
         stream_id: u64,
-        /// Updated stream configuration.
         config: StreamConfig,
     },
-    /// Dequeues a PipeWire buffer, populates plane/metadata fields, and queues the frame.
     PushFrame {
-        /// Target stream identifier.
         stream_id: u64,
-        /// Captured frame payload and metadata.
         frame: PwVideoFrame,
     },
-    /// Disconnects and destroys an active stream, releasing all in-flight FDs and slots.
     DestroyStream {
-        /// Stream identifier to destroy.
         stream_id: u64,
     },
-    /// Destroys all streams and exits the `pw-screencast` main loop cleanly.
     Shutdown,
 }
 
-/// Asynchronous events emitted by the `pw-screencast` engine back to the portal controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PwStreamEvent {
-    /// Emitted once when the stream reaches `StreamState::Paused` and receives its graph `node_id`.
     NodeIdAssigned {
-        /// Stream identifier.
         stream_id: u64,
-        /// Assigned PipeWire node ID.
         node_id: u32,
     },
-    /// Emitted whenever capture pacing toggles between [`CapturePacing::Active`] and
-    /// [`CapturePacing::Paused`].
     PacingChanged {
-        /// Stream identifier.
         stream_id: u64,
-        /// New capture pacing state.
         pacing: CapturePacing,
     },
-    /// Emitted when `param_changed(SPA_PARAM_Format)` settles on a concrete format and transport.
     FormatNegotiated {
-        /// Stream identifier.
         stream_id: u64,
-        /// Parsed negotiated format.
         format: ParsedVideoFormat,
-        /// Negotiated buffer allocation kind (`Dmabuf` or `MemFd`).
         allocation: BufferAllocationKind,
     },
-    /// Emitted when PipeWire recycles a buffer slot so the capture pool can return it to `Free`.
     FrameConsumed {
-        /// Stream identifier.
         stream_id: u64,
-        /// Pool generation counter from [`PwVideoFrame::pool_generation`].
         pool_generation: u64,
-        /// Slot index from [`PwVideoFrame::slot_index`].
         slot_index: usize,
     },
-    /// Emitted when PipeWire reports a stream error.
     Error {
-        /// Stream identifier.
         stream_id: u64,
-        /// Error message from PipeWire.
         message: String,
     },
-    /// Emitted after the stream has been destroyed and all resources released.
     Destroyed {
-        /// Stream identifier.
         stream_id: u64,
     },
 }
 
-/// Thread-safe handle to the dedicated `pw-screencast` PipeWire video stream engine thread.
 pub struct PwStreamEngine {
     cmd_tx: pw_channel::Sender<PwCommand>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -1113,8 +909,6 @@ impl std::fmt::Debug for PwStreamEngine {
 }
 
 impl PwStreamEngine {
-    /// Initializes `libpipewire` and spawns the dedicated `pw-screencast` OS thread hosting
-    /// `MainLoop`, `Context`, and `Core`.
     pub fn start() -> Result<Self, PwError> {
         pipewire::init();
         let (cmd_tx, cmd_rx) = pw_channel::channel::<PwCommand>();
@@ -1143,12 +937,10 @@ impl PwStreamEngine {
         }
     }
 
-    /// Sends a typed [`PwCommand`] to the `pw-screencast` thread.
     pub fn send(&self, cmd: PwCommand) -> Result<(), PwError> {
         self.cmd_tx.send(cmd).map_err(|_| PwError::EngineStopped)
     }
 
-    /// Signals the `pw-screencast` thread to destroy all streams and join cleanly.
     pub fn shutdown(&self) {
         let _ = self.cmd_tx.send(PwCommand::Shutdown);
         if let Some(handle) = self
@@ -1604,11 +1396,6 @@ fn handle_push_frame(
     }
 }
 
-/// Strictly quarantined single-operation FFI helpers for PipeWire/libspa raw buffers and metadata.
-///
-/// Every `unsafe` block in this module is restricted to a single unsafe operation
-/// (`multiple_unsafe_ops_per_block = "deny"`) with an explicit `// SAFETY:` proof, and all
-/// raw-pointer helpers are marked `unsafe fn` with explicit `# Safety` contracts.
 mod ffi;
 
 #[cfg(test)]

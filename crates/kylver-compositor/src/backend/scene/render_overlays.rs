@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Wallpaper, Overview v2 chrome/cards/HUDs, visual bell, IME popups, DnD icon, and pointer cursor
-//! scene item emitters for Stage B frame composition.
-
 use std::{collections::HashMap, time::Instant};
 
 use kylver_core::{OverviewCardGeometry, Rect, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT};
@@ -34,7 +31,6 @@ use super::{
     window_layout::OrderedVisibleWindow,
 };
 
-/// Borrowed overview geometry and decoration caches for emitting overview layers.
 pub(super) struct OverviewEmitCtx<'a> {
     pub(super) state: &'a KylverState,
     pub(super) viewport: &'a OutputSceneViewport,
@@ -53,7 +49,6 @@ pub(super) struct OverviewEmitCtx<'a> {
     pub(super) viewport_clip: Option<Rect>,
 }
 
-/// Emits Layer 0 compositor-native desktop wallpaper crossfade quads.
 pub(super) fn emit_wallpaper_layer(
     items: &mut Vec<SceneItem<'_>>,
     wallpaper_draws: &[WallpaperDrawLayer],
@@ -223,8 +218,6 @@ fn emit_overview_card_frames(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewEmitC
     }
 }
 
-/// Emits Layer 2b (overview backdrop scrim), Layer 2c (section headers), and Layer 2d (card frames
-/// and ghost PNG icons).
 pub(super) fn emit_overview_backdrop_and_stage(
     items: &mut Vec<SceneItem<'_>>,
     ctx: &OverviewEmitCtx<'_>,
@@ -281,7 +274,6 @@ fn emit_single_overview_card_label(
     );
 }
 
-/// Emits Layer 3e-1 underneath overview label pills aligned beneath each card's cell rect.
 pub(super) fn emit_overview_card_labels(
     items: &mut Vec<SceneItem<'_>>,
     ctx: &OverviewEmitCtx<'_>,
@@ -392,7 +384,6 @@ fn emit_overview_target_strip_hud(items: &mut Vec<SceneItem<'_>>, ctx: &Overview
     push_overview_deco_quad(items, ctx, ctx.target_strip, (strip_rect, 1.0, None));
 }
 
-/// Emits Layer 3e-3 visual bell pulse flash and Layer 3f top-layer overview HUD pills.
 pub(super) fn emit_bell_and_overview_huds(
     items: &mut Vec<SceneItem<'_>>,
     ctx: &OverviewEmitCtx<'_>,
@@ -409,7 +400,6 @@ pub(super) fn emit_bell_and_overview_huds(
     emit_overview_target_strip_hud(items, ctx);
 }
 
-/// Emits Layer 8.5 IME candidate popups above Overlay panels.
 pub(super) fn emit_ime_popups_layer(
     items: &mut Vec<SceneItem<'_>>,
     state_and_vp: (&KylverState, &OutputSceneViewport),
@@ -440,7 +430,6 @@ pub(super) fn emit_ime_popups_layer(
     }
 }
 
-/// Borrowed pointer, DnD, and cursor parameters for Layer 9 and Layer 10 emission.
 pub(super) struct CursorAndDndEmitCtx<'a> {
     pub(super) state: &'a KylverState,
     pub(super) synced: &'a SyncedSurfaceBuffers,
@@ -537,7 +526,6 @@ fn emit_pointer_cursor(
     }
 }
 
-/// Emits Layer 9 DnD preview icon and Layer 10 pointer cursor.
 pub(super) fn emit_dnd_and_cursor_layers(
     items: &mut Vec<SceneItem<'_>>,
     ctx: &CursorAndDndEmitCtx<'_>,

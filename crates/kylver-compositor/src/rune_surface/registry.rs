@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Surface and panel lookup, lifetime tracking, and deferred notifications.
-
 use super::*;
 
 impl Default for RuneSurfaceState {
@@ -11,7 +9,6 @@ impl Default for RuneSurfaceState {
 }
 
 impl RuneSurfaceState {
-    /// Creates an empty `kylver_rune_surface_v1` state tracker.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -25,28 +22,22 @@ impl RuneSurfaceState {
         }
     }
 
-    /// Allocates the next monotonic [`PanelId`] in the disjoint `kylver_rune_surface_v1` space
-    /// (with [`RUNE_SURFACE_PANEL_ID_BIT`] set).
     pub fn allocate_panel_id(&mut self) -> PanelId {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         PanelId(RUNE_SURFACE_PANEL_ID_BIT | seq)
     }
 
-    /// Returns the number of currently attached `kylver_rune_surface_v1` surfaces.
     #[must_use]
     pub fn len(&self) -> usize {
         self.surfaces.len()
     }
 
-    /// Returns `true` when no `kylver_rune_surface_v1` surfaces are currently attached.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.surfaces.is_empty()
     }
 
-    /// Returns `true` if any live attached Rune surface requested another animation frame on its
-    /// latest commit.
     #[must_use]
     pub fn any_wants_next_frame(&self) -> bool {
         self.surfaces
@@ -54,8 +45,6 @@ impl RuneSurfaceState {
             .any(|record| record.wants_next_frame && record.surface.is_alive())
     }
 
-    /// Returns `true` if any live attached Rune surface has an unconsumed `commit_frame` waiting
-    /// for GPU synchronization.
     #[must_use]
     pub fn has_pending_commits(&self) -> bool {
         self.surfaces
@@ -63,8 +52,6 @@ impl RuneSurfaceState {
             .any(|record| record.pending_commit.is_some() && record.surface.is_alive())
     }
 
-    /// Removes any attached `kylver_rune_surface_v1` records whose target `wl_surface` is no
-    /// longer alive and queues their [`PanelId`]s for GPU cleanup.
     pub fn prune_dead_surfaces(&mut self) -> Vec<PanelId> {
         let dead: Vec<(ObjectId, PanelId)> = self
             .surfaces
@@ -83,21 +70,16 @@ impl RuneSurfaceState {
         pruned
     }
 
-    /// Returns `true` if any deferred `frame_done` acknowledgements are awaiting emission.
     #[must_use]
     pub fn has_pending_frame_dones(&self) -> bool {
         !self.pending_frame_dones.is_empty()
     }
 
-    /// Queues a `kylver_rune_surface_v1.frame_done(slot_idx, frame_seq)` acknowledgement to be
-    /// emitted once the compositor presents the current frame (VBlank on DRM / submit on nested).
     pub fn queue_frame_done(&mut self, panel_id: PanelId, slot_idx: u32, frame_seq: u32) {
         self.pending_frame_dones
             .push((panel_id, slot_idx, frame_seq));
     }
 
-    /// Emits all deferred `kylver_rune_surface_v1.frame_done` acknowledgements for still-alive
-    /// surfaces and clears the queue.
     pub fn flush_frame_dones(&mut self) {
         for (panel_id, slot_idx, frame_seq) in std::mem::take(&mut self.pending_frame_dones) {
             if let Some(record) = self.by_panel_id(panel_id)
@@ -108,8 +90,6 @@ impl RuneSurfaceState {
         }
     }
 
-    /// Drains [`PanelId`]s of surfaces that were destroyed or replaced since the previous GPU host
-    /// sync.
     pub fn take_removed_panel_ids(&mut self) -> Vec<PanelId> {
         std::mem::take(&mut self.removed_panel_ids)
     }
@@ -126,8 +106,6 @@ impl RuneSurfaceState {
         true
     }
 
-    /// Broadcasts `gpu_reset()` to all live `kylver_rune_surface_manager_v1` globals after host
-    /// GPU recovery.
     pub fn send_gpu_reset(&mut self) {
         self.atlas_resync_needed = false;
         self.managers.retain(|(_, mgr)| mgr.is_alive());
@@ -136,38 +114,32 @@ impl RuneSurfaceState {
         }
     }
 
-    /// Looks up a Rune surface attachment by its target `wl_surface`'s [`ObjectId`].
     #[must_use]
     pub fn surface(&self, surface_id: &ObjectId) -> Option<&RuneSurfaceRecord> {
         self.surfaces.get(surface_id)
     }
 
-    /// Looks up a mutable Rune surface attachment by its target `wl_surface`'s [`ObjectId`].
     #[must_use]
     pub fn surface_mut(&mut self, surface_id: &ObjectId) -> Option<&mut RuneSurfaceRecord> {
         self.surfaces.get_mut(surface_id)
     }
 
-    /// Looks up a Rune surface attachment by its internal [`PanelId`].
     #[must_use]
     pub fn by_panel_id(&self, panel_id: PanelId) -> Option<&RuneSurfaceRecord> {
         let surface_id = self.panel_to_surface.get(&panel_id)?;
         self.surfaces.get(surface_id)
     }
 
-    /// Looks up a mutable Rune surface attachment by its internal [`PanelId`].
     #[must_use]
     pub fn by_panel_id_mut(&mut self, panel_id: PanelId) -> Option<&mut RuneSurfaceRecord> {
         let surface_id = self.panel_to_surface.get(&panel_id)?.clone();
         self.surfaces.get_mut(&surface_id)
     }
 
-    /// Returns an iterator over all attached Rune surfaces.
     pub fn surfaces(&self) -> impl Iterator<Item = &RuneSurfaceRecord> {
         self.surfaces.values()
     }
 
-    /// Returns a mutable iterator over all attached Rune surfaces.
     pub fn surfaces_mut(&mut self) -> impl Iterator<Item = &mut RuneSurfaceRecord> {
         self.surfaces.values_mut()
     }

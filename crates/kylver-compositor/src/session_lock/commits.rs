@@ -3,9 +3,6 @@
 use super::*;
 
 impl KylverState {
-    /// Returns `true` when the active session lock is confirmed, the owning locker is alive, at
-    /// least one independent output is enabled, and every independent enabled output has a live
-    /// committed lock surface (`wl_buffer` or matching `kylver_rune_surface_v1` frame).
     #[must_use]
     pub fn is_session_lock_secure(&self) -> bool {
         if self.core.session_lock_phase() != SessionLockPhase::Locked {
@@ -37,8 +34,6 @@ impl KylverState {
         })
     }
 
-    /// Checks whether a live `kylver_rune_surface_v1` lock surface has committed a valid frame
-    /// matching `entry.configured_size`.
     fn rune_lock_surface_matches_configured(&self, entry: &LockSurfaceEntry) -> bool {
         let surf_id = entry.lock_surface.wl_surface().id();
         self.rune_surfaces.surface(&surf_id).is_some_and(|record| {
@@ -49,11 +44,6 @@ impl KylverState {
         })
     }
 
-    /// Synchronizes `committed_frame = true` for any active lock surface backed by
-    /// `kylver_rune_surface_v1` whose latest valid `commit_frame` matches its configured logical
-    /// size.
-    ///
-    /// Returns `true` if any lock surface newly transitioned to `committed_frame == true`.
     pub fn sync_rune_lock_surface_commits(&mut self) -> bool {
         let Some(active) = self
             .session_lock
@@ -80,9 +70,6 @@ impl KylverState {
         true
     }
 
-    /// Handles a `wl_surface.commit` for a tracked `ext_session_lock_surface_v1`, marking
-    /// `committed_frame = true` when either a valid `wl_buffer` is attached or a matching
-    /// `kylver_rune_surface_v1` frame has been committed.
     pub(crate) fn on_lock_surface_commit(
         &mut self,
         surface: &WlSurface,

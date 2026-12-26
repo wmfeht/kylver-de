@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sandboxed shell extension runtime ([`ExtensionManager`]), per-turn CPU interrupt budgets,
-//! render caching, error isolation, and deterministic timer ticking.
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Component, Path, PathBuf},
@@ -49,40 +46,24 @@ pub use isolation::{
 
 type CallResult<T> = Result<T, (bool, String, String)>;
 
-/// Default per-callback Luau instruction interrupt budget (50 ms).
 pub const DEFAULT_INTERRUPT_BUDGET: Duration = Duration::from_millis(50);
 
-/// Default total per-turn wall-clock budget (6 s) capping repeated or stalled host calls even
-/// though CPU accounting pauses during each `HostBridge` invocation.
 pub const DEFAULT_WALL_BUDGET: Duration = Duration::from_secs(6);
 
-/// Per-monitor bar rendering context passed to `render_bar(state, monitor_ctx)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonitorCtx {
-    /// Wayland output name (e.g. `"DP-1"`, `"eDP-1"`).
     pub monitor_name: String,
-    /// Monitor width in logical pixels.
     pub width: u32,
-    /// Monitor height in logical pixels.
     pub height: u32,
-    /// Monitor scale factor.
     pub scale: f64,
-    /// Bar edge placement (`"top"`, `"bottom"`, `"left"`, `"right"`).
     pub bar_position: String,
-    /// Bar thickness along its exclusive axis in logical pixels.
     pub bar_thickness: f32,
-    /// Main-axis space for a resizable widget, including its current allocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_bar_span: Option<f32>,
-    /// Active UI font scale multiplier.
     pub font_scale: f32,
-    /// `true` when the bar is oriented vertically.
     pub vertical: bool,
-    /// `true` when this extension's anchored panel is currently open on this monitor.
     pub panel_open: bool,
-    /// `true` when a fullscreen client covers this monitor.
     pub fullscreen: bool,
-    /// `true` when reduced-motion accessibility mode is enabled.
     pub reduce_motion: bool,
 }
 
@@ -105,21 +86,14 @@ impl Default for MonitorCtx {
     }
 }
 
-/// Panel rendering context passed to `render_panel(state, panel_ctx)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PanelCtx {
-    /// Monitor name hosting this anchored panel.
     pub monitor_name: String,
-    /// Optional explicit sub-panel identifier.
     #[serde(default)]
     pub panel_id: Option<String>,
-    /// Available panel width in logical pixels.
     pub width: f32,
-    /// Maximum panel height in logical pixels.
     pub max_height: f32,
-    /// Active UI font scale multiplier.
     pub font_scale: f32,
-    /// `true` when reduced-motion accessibility mode is enabled.
     pub reduce_motion: bool,
 }
 
@@ -136,21 +110,13 @@ impl Default for PanelCtx {
     }
 }
 
-/// Fullscreen HUD overlay context passed to `render_hud(state, overlay_ctx)` or
-/// `render_overlay(state, overlay_ctx)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverlayCtx {
-    /// Monitor name hosting this HUD overlay.
     pub monitor_name: String,
-    /// Overlay width in logical pixels.
     pub width: u32,
-    /// Overlay height in logical pixels.
     pub height: u32,
-    /// Monitor scale factor.
     pub scale: f64,
-    /// Active UI font scale multiplier.
     pub font_scale: f32,
-    /// `true` when reduced-motion accessibility mode is enabled.
     pub reduce_motion: bool,
 }
 
@@ -168,31 +134,19 @@ impl Default for OverlayCtx {
     }
 }
 
-/// Standalone modal surface context passed to `on_open(state, args, modal_ctx)`
-/// and `render_modal(state, modal_ctx)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModalCtx {
-    /// Active monitor name hosting this modal.
     pub monitor_name: String,
-    /// Monitor width in logical pixels.
     pub monitor_width: u32,
-    /// Monitor height in logical pixels.
     pub monitor_height: u32,
-    /// Monitor scale factor.
     pub scale: f64,
-    /// Active UI font scale multiplier.
     pub font_scale: f32,
-    /// Resolved theme corner radius in logical pixels.
     pub corner_radius: f32,
-    /// `true` when reduced-motion accessibility mode is enabled.
     pub reduce_motion: bool,
-    /// `true` when the active theme is a light theme.
     pub is_light: bool,
     #[serde(default = "ModalCtx::default_emoji_font")]
     pub emoji_font: bool,
-    /// Monotonic counter incremented each time this modal opens.
     pub open_generation: u64,
-    /// Structured JSON arguments passed when opening the modal.
     #[serde(default)]
     pub args: serde_json::Value,
 }
@@ -221,79 +175,48 @@ impl Default for ModalCtx {
     }
 }
 
-/// Outcome returned by a modal extension's optional `on_open(state, args, modal_ctx)` hook.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModalOpenOutcome {
-    /// Cancels opening the modal when `true`.
     #[serde(default)]
     pub cancel: bool,
-    /// Optional status/notification message displayed by the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<String>,
 }
 
-/// Health status of a loaded `.luau` shell extension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum ExtensionStatus {
-    /// Extension is loaded and running normally.
     Active,
-    /// Extension is explicitly disabled.
     Disabled,
-    /// Extension encountered a load or runtime error and is isolated into an error badge.
-    Error {
-        /// Human-readable error message.
-        message: String,
-        /// Optional Luau stack traceback.
-        traceback: String,
-    },
+    Error { message: String, traceback: String },
 }
 
-/// Per-extension performance and lifecycle telemetry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionDiagnostics {
-    /// Total number of `render_bar` invocations evaluated in Luau.
     pub bar_renders: u64,
-    /// Number of `render_bar` calls served from cache without entering Luau.
     pub bar_cache_hits: u64,
-    /// Total number of `render_panel` evaluations.
     pub panel_renders: u64,
-    /// Total number of `render_hud` / `render_overlay` evaluations.
     pub hud_renders: u64,
-    /// Total number of `render_modal` evaluations.
     #[serde(default)]
     pub modal_renders: u64,
-    /// Duration of the most recent render call in microseconds.
     pub last_render_us: u64,
-    /// Number of times this extension has been hot-reloaded.
     pub reloads: u64,
-    /// Cumulative count of isolated runtime or load errors.
     pub errors: u64,
-    /// `true` when the widget is currently displaying stale data after a timeout or stalled job.
     #[serde(default)]
     pub stale: bool,
-    /// Cumulative count of worker/render/callback timeouts recorded for this extension.
     #[serde(default)]
     pub timeouts: u64,
-    /// Most recent timeout or isolated runtime error message, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
 
-/// Read-only snapshot of an extension for Settings UI and CLI/IPC introspection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionSummary {
-    /// Unique extension ID.
     pub id: String,
-    /// Parsed `manifest.toml`.
     pub manifest: ExtensionManifest,
-    /// Discovery origin (`Bundled` or `User`).
     pub source: ManifestSource,
-    /// Directory containing this extension on disk.
     pub dir: PathBuf,
-    /// Current runtime health status.
     pub status: ExtensionStatus,
-    /// Lifecycle and render performance metrics.
     pub diagnostics: ExtensionDiagnostics,
 }
 
@@ -362,8 +285,6 @@ impl ManagedExtension {
     }
 }
 
-/// Manages discovery, sandboxed execution, caching, error isolation, timers, and hot-reloading
-/// of `.luau` shell extensions.
 pub struct ExtensionManager {
     host: Arc<dyn HostBridge>,
     bundled_dir: Option<PathBuf>,
@@ -377,16 +298,11 @@ pub struct ExtensionManager {
 }
 
 impl ExtensionManager {
-    /// Creates an empty [`ExtensionManager`] with no discovery directories configured.
     #[must_use]
     pub fn new(host: Arc<dyn HostBridge>) -> Self {
         Self::with_dirs(host, None, None)
     }
 
-    /// Creates an [`ExtensionManager`] configured with optional bundled and user extension
-    /// directories.
-    ///
-    /// Extensions in `user_dir` override bundled extensions with the same `manifest.id`.
     #[must_use]
     pub fn with_dirs(
         host: Arc<dyn HostBridge>,
@@ -406,15 +322,11 @@ impl ExtensionManager {
         }
     }
 
-    /// Returns a monotonic revision bumped whenever extension state, config, enablement, or
-    /// bar render caches change.
     #[must_use]
     pub const fn state_revision(&self) -> u64 {
         self.state_revision
     }
 
-    /// Returns the IDs of all loaded extensions declaring [`ExtensionKind::Panel`] without cloning
-    /// full manifests or diagnostics.
     #[must_use]
     pub fn panel_owner_ids(&self) -> BTreeSet<String> {
         self.extensions
@@ -424,14 +336,11 @@ impl ExtensionManager {
             .collect()
     }
 
-    /// Returns a cloneable per-extension [`ExtensionHandle`] so callers can run callbacks and
-    /// renders outside the global [`ExtensionManager`] mutex.
     #[must_use]
     pub fn extension_handle(&self, ext_id: &str) -> Option<ExtensionHandle> {
         self.extensions.get(ext_id).map(|ext| ext.handle.clone())
     }
 
-    /// Returns cloneable [`ExtensionHandle`]s for every loaded extension.
     #[must_use]
     pub fn extension_handles(&self) -> Vec<ExtensionHandle> {
         self.extensions
@@ -444,35 +353,28 @@ impl ExtensionManager {
         self.state_revision = self.state_revision.wrapping_add(1);
     }
 
-    /// Configures the per-turn Luau instruction interrupt budget (default: 50 ms).
     #[must_use]
     pub fn with_interrupt_budget(mut self, budget: Duration) -> Self {
         self.interrupt_budget = budget;
         self
     }
 
-    /// Configures the per-turn total wall-clock budget (default: 6 s) across both Luau and
-    /// paused `HostBridge` calls.
     #[must_use]
     pub fn with_wall_budget(mut self, budget: Duration) -> Self {
         self.wall_budget = budget;
         self
     }
 
-    /// Returns the configured bundled extensions directory, if any.
     #[must_use]
     pub fn bundled_dir(&self) -> Option<&Path> {
         self.bundled_dir.as_deref()
     }
 
-    /// Returns the configured user extensions directory, if any.
     #[must_use]
     pub fn user_dir(&self) -> Option<&Path> {
         self.user_dir.as_deref()
     }
 
-    /// Replaces the configured disabled extension ID set reused by subsequent
-    /// [`Self::discover_and_load`] calls.
     pub fn set_disabled_ids(&mut self, disabled: &BTreeSet<String>) {
         self.disabled = disabled
             .iter()
@@ -482,18 +384,10 @@ impl ExtensionManager {
             .collect();
     }
 
-    /// Discovers extensions in `bundled_dir` and `user_dir`, loading user overrides by
-    /// `manifest.id` while honoring the configured disabled extension IDs.
-    ///
-    /// Faulty extensions are isolated into [`ExtensionStatus::Error`] and reported in the returned
-    /// list of non-fatal load errors while valid extensions continue loading normally.
     pub fn discover_and_load(&mut self) -> Vec<LuauError> {
         self.discover_candidates_and_load()
     }
 
-    /// Discovers extensions in `bundled_dir` and `user_dir`, recording `disabled` as the
-    /// configured disabled set and registering any ID present in it as
-    /// [`ExtensionStatus::Disabled`] without allocating a Luau VM or running `init()`.
     pub fn discover_and_load_with_disabled(
         &mut self,
         disabled: &BTreeSet<String>,
@@ -574,11 +468,6 @@ impl ExtensionManager {
         Ok(ext_id)
     }
 
-    /// Loads (or replaces) a single extension from `dir` containing `manifest.toml`.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if the manifest is invalid, collides with an existing modal command,
-    /// or the extension script fails during initialization.
     pub fn load_extension_dir(
         &mut self,
         dir: &Path,
@@ -615,14 +504,6 @@ impl ExtensionManager {
         }
     }
 
-    /// Reloads an already-known extension from disk (re-evaluating user-over-bundled precedence).
-    ///
-    /// Extensions currently in [`ExtensionStatus::Disabled`] refresh their manifest, directory,
-    /// and source metadata without instantiating a Luau VM or flipping back to
-    /// [`ExtensionStatus::Active`].
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if the extension is unknown or fails to reload cleanly.
     pub fn reload_extension(&mut self, ext_id: &str) -> Result<(), LuauError> {
         let was_disabled = matches!(
             self.extensions.get(ext_id).map(|e| &e.status),
@@ -714,7 +595,6 @@ impl ExtensionManager {
         self.bump_state_revision();
     }
 
-    /// Reloads all loaded extensions. Returns any per-extension errors without aborting others.
     pub fn reload_all(&mut self) -> Vec<LuauError> {
         let ids: Vec<String> = self.extensions.keys().cloned().collect();
         let mut errors = Vec::new();
@@ -726,15 +606,6 @@ impl ExtensionManager {
         errors
     }
 
-    /// Enables or disables an extension by ID.
-    ///
-    /// Disabling tears down the extension (invoking `M.destroy` and cancelling all timers owned
-    /// by `ext_id`). Re-enabling cleanly re-instantiates the extension so `M.init` re-registers
-    /// recurring timers, IPC handlers, and subscriptions.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::ExtensionNotFound`] if `ext_id` is unknown, or any initialization
-    /// error when re-enabling.
     pub fn set_enabled(&mut self, ext_id: &str, enabled: bool) -> Result<(), LuauError> {
         let current_disabled = {
             let ext = self
@@ -794,14 +665,10 @@ impl ExtensionManager {
         Ok(())
     }
 
-    /// Marks an extension's bar render cache dirty so the next [`Self::render_bar`] re-evaluates
-    /// Luau.
     pub fn invalidate_render_cache(&mut self, ext_id: &str) {
         self.invalidate_bar_cache(ext_id);
     }
 
-    /// Invalidates the cached bar [`ViewNode`]s for a single extension without blocking if its VM
-    /// is currently executing a slow call.
     pub fn invalidate_bar_cache(&mut self, ext_id: &str) {
         if let Some(ext) = self.extensions.get_mut(ext_id) {
             ext.handle.mark_dirty_nonblocking();
@@ -810,8 +677,6 @@ impl ExtensionManager {
         }
     }
 
-    /// Invalidates cached bar [`ViewNode`]s across all loaded extensions without blocking on any
-    /// stalled widget VM.
     pub fn invalidate_all_bar_caches(&mut self) {
         for ext in self.extensions.values_mut() {
             ext.handle.mark_dirty_nonblocking();
@@ -820,8 +685,6 @@ impl ExtensionManager {
         self.bump_state_revision();
     }
 
-    /// Returns a live summary of all loaded extensions for Settings and IPC introspection without
-    /// blocking on any stalled extension VM.
     #[must_use]
     pub fn list_extensions(&self) -> Vec<ExtensionSummary> {
         self.extensions
@@ -830,50 +693,41 @@ impl ExtensionManager {
             .collect()
     }
 
-    /// Returns the status of a loaded extension (cached from the last manager-driven operation;
-    /// use [`Self::extension_status_live`] or [`ExtensionHandle::status`] for out-of-band updates).
     #[must_use]
     pub fn extension_status(&self, ext_id: &str) -> Option<&ExtensionStatus> {
         self.extensions.get(ext_id).map(|e| &e.status)
     }
 
-    /// Returns the live status of a loaded extension without blocking on its VM mutex.
     #[must_use]
     pub fn extension_status_live(&self, ext_id: &str) -> Option<ExtensionStatus> {
         self.extensions.get(ext_id).map(|e| e.handle.status())
     }
 
-    /// Returns the parsed manifest of a loaded extension.
     #[must_use]
     pub fn extension_manifest(&self, ext_id: &str) -> Option<&ExtensionManifest> {
         self.extensions.get(ext_id).map(|e| e.handle.manifest())
     }
 
-    /// Returns diagnostics for a loaded extension.
     #[must_use]
     pub fn diagnostics(&self, ext_id: &str) -> Option<&ExtensionDiagnostics> {
         self.extensions.get(ext_id).map(|e| &e.diagnostics)
     }
 
-    /// Alias for [`Self::diagnostics`].
     #[must_use]
     pub fn extension_diagnostics(&self, ext_id: &str) -> Option<&ExtensionDiagnostics> {
         self.diagnostics(ext_id)
     }
 
-    /// Returns live diagnostics for a loaded extension without blocking on its VM mutex.
     #[must_use]
     pub fn diagnostics_live(&self, ext_id: &str) -> Option<ExtensionDiagnostics> {
         self.extensions.get(ext_id).map(|e| e.handle.diagnostics())
     }
 
-    /// Returns the source (`Bundled` or `User`) of a loaded extension.
     #[must_use]
     pub fn extension_source(&self, ext_id: &str) -> Option<ManifestSource> {
         self.extensions.get(ext_id).map(|e| e.handle.source())
     }
 
-    /// Finds the extension ID owning a filesystem path (for hot-reload mapping).
     #[must_use]
     pub fn extension_id_for_path(&self, path: &Path) -> Option<String> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());

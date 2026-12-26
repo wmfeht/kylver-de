@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Apply layout, paint, transforms and motion in declaration order.
-
 use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::resolve_panel_radius;
 use kylver_luau::{
@@ -329,8 +327,6 @@ fn apply_effect_sequence(node_el: El, spec: EffectSequenceSpec) -> El {
     node_el.sequence(seq)
 }
 
-/// Resolves a declarative [`SpringSpec`] into a [`rune::Spring`], collapsing to [`Spring::NONE`]
-/// when `reduce_motion` is `true`.
 #[must_use]
 pub fn resolve_spring_spec(spec: &SpringSpec, reduce_motion: bool) -> Spring {
     if reduce_motion {

@@ -31,9 +31,6 @@ pub struct KeybindSearchState {
 }
 
 impl SettingsState {
-    /// Window-level fallback keyboard handler (`Esc` cancels recording, dismisses popovers, disarms
-    /// confirmations / inline forms, or closes the Settings window; when keybind recording is
-    /// active, captures the next non-modifier key chord cleanly).
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if let Some(active_id) = self.recording_keybind.clone() {
             return self.handle_recorded_key(Some(&active_id), ev, tx);
@@ -190,7 +187,6 @@ impl SettingsState {
         &self.nav.keybind_search
     }
 
-    /// Begins or toggles interactive key chord capture for action `id`.
     pub fn start_recording_keybind(&mut self, id: &str) {
         self.open_choice = None;
         self.close_font_pickers();
@@ -289,14 +285,12 @@ impl SettingsState {
         self.flush_pending_focus(tx);
     }
 
-    /// Cancels any active keybind chord capture without mutating `keybinds.toml`.
     pub fn cancel_recording_keybind(&mut self) {
         self.recording_keybind = None;
         self.nav.keybind_search.recording = false;
         self.pending_recording_cancel = None;
     }
 
-    /// Validates and persists a chord override for action `id`, refreshing conflicts immediately.
     pub fn set_keybind(&mut self, id: &str, chord: &str) {
         self.recording_keybind = None;
         if !self.guard_config_write(ConfigFileKind::Keybinds) {
@@ -337,7 +331,6 @@ impl SettingsState {
         }
     }
 
-    /// Restores keybind `id` back to its built-in default chord.
     pub fn reset_keybind(&mut self, id: &str) {
         if self.recording_keybind.as_deref() == Some(id) {
             self.recording_keybind = None;
@@ -349,7 +342,6 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Updates window resize step (`16..=160 px`) in `keybinds.toml`.
     pub fn set_resize_step_px(&mut self, px: i32) {
         if !self.guard_config_write(ConfigFileKind::Keybinds) {
             return;
@@ -359,7 +351,6 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Updates the `[lockscreen]` hardware keybind allowlist policy in `keybinds.toml`.
     pub fn set_lockscreen_keybind_policy(&mut self, policy: LockscreenKeybindPolicy) {
         if !self.guard_config_write(ConfigFileKind::Keybinds) {
             return;
@@ -400,7 +391,6 @@ impl SettingsState {
         self.set_universal_copy_paste_policy(policy);
     }
 
-    /// Resets all keybinds and resize step back to built-in defaults.
     pub fn reset_all_keybinds(&mut self) {
         self.recording_keybind = None;
         if !self.guard_config_write(ConfigFileKind::Keybinds) {
@@ -413,7 +403,6 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Triggers compositor workflow reload for `keybinds.luau` and `keybinds.toml`.
     pub fn reload_workflows(&mut self) {
         self.record_host_result(
             self.host.reload_workflows(),
@@ -501,8 +490,6 @@ fn canonical_chord(key_name: &str, has_mod: bool, has_ctrl: bool, shift: bool) -
     RecordedKey::Chord(format_key_chord(&parsed))
 }
 
-/// Converts a Rune [`KeyEvent`] into a canonical keybind chord string (e.g. `"Mod+Shift+D"`),
-/// returning `None` for modifier-only / lock keys or bare printable characters without `Mod`/`Ctrl`.
 #[must_use]
 pub fn key_event_to_chord(ev: &KeyEvent) -> Option<String> {
     match classify_key_event(ev) {

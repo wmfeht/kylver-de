@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Hit testing and symmetric press/release routing for server-side decorations.
-
 use super::{BTN_LEFT, NestedEventOutcome};
 use crate::{
     ssd_input::{
@@ -15,16 +13,12 @@ use kylver_core::{Action, WindowId};
 use kylver_ssd::SsdNegotiationPolicy;
 use smithay::desktop::PopupManager;
 
-/// Tracks pointer button codes consumed on press by in-compositor SSD chrome so their matching
-/// releases are also consumed (ending any active SSD grab and refreshing hover) instead of leaking
-/// unmatched `wl_pointer::button(Released)` events to Wayland clients.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SsdButtonTracker {
     consumed_buttons: Vec<u32>,
 }
 
 impl SsdButtonTracker {
-    /// Creates an empty [`SsdButtonTracker`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -32,14 +26,12 @@ impl SsdButtonTracker {
         }
     }
 
-    /// Records `button_code` as consumed by SSD chrome on press.
     pub fn record_consumed(&mut self, button_code: u32) {
         if !self.consumed_buttons.contains(&button_code) {
             self.consumed_buttons.push(button_code);
         }
     }
 
-    /// Removes and returns `true` if `button_code` was previously consumed on press by SSD chrome.
     pub fn take_consumed(&mut self, button_code: u32) -> bool {
         if let Some(pos) = self
             .consumed_buttons
@@ -53,12 +45,10 @@ impl SsdButtonTracker {
         }
     }
 
-    /// Clears all tracked SSD-consumed button codes (e.g. when the host window loses focus).
     pub fn clear(&mut self) {
         self.consumed_buttons.clear();
     }
 
-    /// Returns `true` when no SSD-consumed buttons are currently held.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.consumed_buttons.is_empty()
@@ -147,9 +137,6 @@ fn pointer_reserved(state: &KylverState) -> bool {
     state.has_popup_grab() || state.dnd_active || state.has_active_pointer_constraint()
 }
 
-/// Returns `true` when pointer interactions at `state.pointer_location` must bypass in-compositor
-/// SSD chrome (active window grab, popup/DnD grab, obstructing above-window shell panel, active
-/// `xdg_popup`, or X11 override-redirect popup).
 pub(super) fn is_ssd_pointer_obstructed(state: &KylverState) -> bool {
     if pointer_reserved(state) {
         return true;

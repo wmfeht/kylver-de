@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Classify Wayland clients when the shell is supervised externally.
-
 use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
@@ -16,27 +14,14 @@ use tracing::{debug, info, warn};
 use super::resolve_shell_binary;
 use crate::{shell_supervisor::ShellOwnershipMode, state::ClientState};
 
-/// Verification policy used to authenticate an externally supervised `kylver-shell.service`
-/// connection accepted on `WAYLAND_DISPLAY` in [`ShellOwnershipMode::ExternalSystemd`] mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalShellTrustConfig {
-    /// Required Linux peer UID (must equal the compositor's own UID).
     pub expected_uid: Uid,
-    /// Expected `kylver-shell` binary path (resolved & canonicalized for comparison against
-    /// `/proc/<pid>/exe`).
     pub expected_exe: PathBuf,
-    /// Optional systemd user unit name (e.g. `"kylver-shell.service"`) checked in
-    /// `/proc/<pid>/cgroup`. Mismatches log a warning while UID + canonical executable equality
-    /// remains mandatory.
     pub require_systemd_unit: Option<String>,
 }
 
 impl ExternalShellTrustConfig {
-    /// Builds an [`ExternalShellTrustConfig`] for the current user's UID and resolved
-    /// `kylver-shell` executable path.
-    ///
-    /// When `INVOCATION_ID` is present in the environment (running under `systemd --user`),
-    /// enables advisory `/proc/<pid>/cgroup` checking for `"kylver-shell.service"`.
     #[must_use]
     pub fn for_current_user(binary_hint: Option<&Path>) -> Self {
         let require_systemd_unit = std::env::var_os("INVOCATION_ID")
@@ -50,60 +35,21 @@ impl ExternalShellTrustConfig {
     }
 }
 
-/// Structured reason an incoming Wayland peer was not granted trusted `kylver-shell` privileges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustRejectionReason {
-    /// Failed to query `SO_PEERCRED` on the accepted Unix domain socket.
     PeerCredUnavailable,
-    /// Kernel reported a non-positive peer PID in `SO_PEERCRED`.
     MissingPeerPid,
-    /// Peer UID did not match the compositor's expected UID.
-    UidMismatch {
-        /// Peer UID reported by `SO_PEERCRED`.
-        actual: u32,
-        /// Required UID configured on the compositor.
-        expected: u32,
-    },
-    /// Failed to read `/proc/<pid>/exe` for the connecting peer process.
-    ProcExeUnavailable {
-        /// Peer PID whose `/proc/<pid>/exe` symlink could not be read.
-        pid: i32,
-    },
-    /// Peer executable was replaced or unlinked on disk (`/proc/<pid>/exe` ends with ` (deleted)`).
-    DeletedExecutable {
-        /// Raw symlink target read from `/proc/<pid>/exe`.
-        exe: PathBuf,
-    },
-    /// Canonicalizing either the peer executable or expected `kylver-shell` path failed.
-    CanonicalizationFailed {
-        /// Path that failed canonicalization.
-        path: PathBuf,
-    },
-    /// Canonical peer executable did not match the canonical expected `kylver-shell` binary.
-    ExecutableMismatch {
-        /// Canonical peer executable path.
-        actual: PathBuf,
-        /// Canonical expected `kylver-shell` path.
-        expected: PathBuf,
-    },
+    UidMismatch { actual: u32, expected: u32 },
+    ProcExeUnavailable { pid: i32 },
+    DeletedExecutable { exe: PathBuf },
+    CanonicalizationFailed { path: PathBuf },
+    ExecutableMismatch { actual: PathBuf, expected: PathBuf },
 }
 
-/// Result of authenticating an externally connecting Wayland client against
-/// [`ExternalShellTrustConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustDecision {
-    /// Client matched peer UID and canonical `kylver-shell` executable identity.
-    TrustedShell {
-        /// Verified OS process ID from `SO_PEERCRED`.
-        pid: i32,
-        /// Canonical executable path verified against `expected_exe`.
-        exe: PathBuf,
-    },
-    /// Client did not satisfy external trusted-shell verification and remains unprivileged.
-    Untrusted {
-        /// Structured reason explaining why trust was not granted.
-        reason: TrustRejectionReason,
-    },
+    TrustedShell { pid: i32, exe: PathBuf },
+    Untrusted { reason: TrustRejectionReason },
 }
 
 pub(super) struct PeerIdentity<'a> {
@@ -162,9 +108,6 @@ pub(super) fn verify(
     }
 }
 
-/// Verifies whether an accepted Unix domain socket peer is the expected external
-/// `kylver-shell.service` process using safe `rustix::net::sockopt::socket_peercred`,
-/// `/proc/<pid>/exe` canonical path equality, and an advisory `/proc/<pid>/cgroup` unit check.
 #[must_use]
 pub fn verify_external_shell_peer(
     stream: &UnixStream,
@@ -247,15 +190,6 @@ fn check_unit(pid: i32, expected_unit: &str) {
     }
 }
 
-/// Classifies an incoming Wayland client accepted on `WAYLAND_DISPLAY` according to the active
-/// [`ShellOwnershipMode`] and optional [`ExternalShellTrustConfig`].
-///
-/// - In [`ShellOwnershipMode::CompositorOwned`] and [`ShellOwnershipMode::Disabled`], regular
-///   `ListeningSocket` connections ALWAYS receive `ClientState::default()` (`is_trusted_shell =
-///   false`).
-/// - In [`ShellOwnershipMode::ExternalSystemd`], peers authenticated by
-///   [`verify_external_shell_peer`] receive [`ClientState::trusted_external_shell`]; all other
-///   clients receive `ClientState::default()`.
 #[must_use]
 pub fn classify_accepted_client(
     stream: &UnixStream,

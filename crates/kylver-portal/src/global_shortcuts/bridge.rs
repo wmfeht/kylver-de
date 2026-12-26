@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Forward shortcut registration changes to the compositor.
-
 use std::path::PathBuf;
 
 use kylver_protocol::ipc::{ControlRequest, default_socket_path, send_request};
@@ -9,10 +7,7 @@ use tracing::debug;
 
 use super::ShortcutDescriptor;
 
-/// Bridge hook notifying the `kylver` compositor whenever a GlobalShortcuts session binds
-/// shortcuts or closes.
 pub trait GlobalShortcutsBridge: Send + Sync {
-    /// Called when `session_handle` (belonging to `app_id`) binds a validated shortcut list.
     fn on_shortcuts_bound(
         &self,
         session_handle: &str,
@@ -20,12 +15,9 @@ pub trait GlobalShortcutsBridge: Send + Sync {
         shortcuts: &[ShortcutDescriptor],
     );
 
-    /// Called when `session_handle` closes so all compositor-side registrations are released.
     fn on_session_closed(&self, session_handle: &str, app_id: &str);
 }
 
-/// Default [`GlobalShortcutsBridge`] forwarding bind/unbind updates to `kylver` over
-/// `kylver-protocol` Unix control IPC without blocking the D-Bus event loop.
 #[derive(Debug, Clone)]
 pub struct CompositorGlobalShortcutsBridge {
     socket_path: PathBuf,
@@ -38,7 +30,6 @@ impl Default for CompositorGlobalShortcutsBridge {
 }
 
 impl CompositorGlobalShortcutsBridge {
-    /// Creates a bridge targeting `kylver`'s default control IPC socket path.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -46,7 +37,6 @@ impl CompositorGlobalShortcutsBridge {
         }
     }
 
-    /// Creates a bridge targeting an explicit compositor control socket path.
     #[must_use]
     pub fn with_socket_path(socket_path: PathBuf) -> Self {
         Self { socket_path }

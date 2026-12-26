@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Staged FHS tree and Arch Linux `.pkg.tar.*` archive manifest verification.
-//!
-//! Implements:
-//! - [`run_verify_staging`] (`xtask verify-staging`): validates a staged `--destdir` tree
-//!   produced by `xtask install --destdir` before packaging.
-//! - [`run_verify_arch_pkg`] (`xtask verify-arch-pkg`): validates a built Arch Linux
-//!   `.pkg.tar.zst` / `.pkg.tar.xz` / `.pkg.tar.gz` / `.pkg.tar` archive's `.PKGINFO`,
-//!   `.INSTALL`, permissions, and FHS payload using the system `tar` binary with zero extra
-//!   crate dependencies.
-
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,7 +10,6 @@ use clap::Args;
 use crate::fs_ops::{MODE_DATA_FILE, MODE_EXECUTABLE, join_destdir};
 use crate::{BINARIES, BUNDLED_ASSET_DIRS, DBUS_TEMPLATES, SYSTEMD_UNITS};
 
-/// Required Arch Linux `depend` package names verified inside `.PKGINFO`.
 pub const REQUIRED_ARCH_DEPENDS: &[&str] = &[
     "libinput",
     "mesa",
@@ -35,10 +24,8 @@ pub const REQUIRED_ARCH_DEPENDS: &[&str] = &[
     "dbus",
 ];
 
-/// Expected Arch package name in `.PKGINFO`.
 pub const ARCH_PKGNAME: &str = "kylver-de";
 
-/// Expected PAM backup entry in `.PKGINFO` (relative to package root, without leading `/`).
 pub const ARCH_PAM_BACKUP_PATH: &str = "etc/pam.d/kylver-lock";
 
 const FORBIDDEN_BUILD_PATH_FRAGMENTS: &[&str] = &["/pkg/", "pkgdir", "srcdir", "/home/", "/tmp/"];
@@ -64,43 +51,27 @@ use staged::{
     check_staged_file, check_staged_non_empty_dir, check_staged_plugins, read_staged_text_file,
 };
 
-/// CLI arguments for `xtask verify-staging`.
 #[derive(Debug, Clone, Args)]
 pub struct VerifyStagingArgs {
-    /// Staging root directory populated by `xtask install --destdir <DIR>`.
     #[arg(long, value_name = "DIR")]
     pub destdir: PathBuf,
 
-    /// FHS install prefix inside `--destdir` (defaults to `/usr`).
     #[arg(long, value_name = "PATH", default_value = "/usr")]
     pub prefix: PathBuf,
 
-    /// Optional workspace root used to cross-check every bundled `extensions/kylver.*` directory.
-    ///
-    /// When omitted, `xtask` attempts to auto-detect the workspace root and falls back to
-    /// validating the staged `extensions/` tree directly when run outside a checkout.
     #[arg(long, value_name = "DIR")]
     pub repo_root: Option<PathBuf>,
 }
 
-/// CLI arguments for `xtask verify-arch-pkg`.
 #[derive(Debug, Clone, Args)]
 pub struct VerifyArchPkgArgs {
-    /// Path to the Arch Linux package archive (`.pkg.tar.zst`, `.pkg.tar.xz`, `.pkg.tar.gz`,
-    /// or `.pkg.tar`).
     #[arg(value_name = "PACKAGE")]
     pub package: PathBuf,
 
-    /// Optional workspace root used to cross-check every bundled `extensions/kylver.*` directory.
-    ///
-    /// When omitted, `xtask` attempts to auto-detect the workspace root and falls back to
-    /// validating the packaged `usr/share/kylver/extensions/` entries directly.
     #[arg(long, value_name = "DIR")]
     pub repo_root: Option<PathBuf>,
 }
 
-/// Executes `xtask verify-staging`, accumulating every staging defect found and returning an
-/// error listing all failures if any check fails.
 pub fn run_verify_staging(args: &VerifyStagingArgs, out: &mut dyn Write) -> Result<()> {
     if !args.destdir.is_dir() {
         bail!(
@@ -197,8 +168,6 @@ fn verify_staged_kind(
     )
 }
 
-/// Executes `xtask verify-arch-pkg`, inspecting a built Arch Linux `.pkg.tar.*` archive via `tar`
-/// and returning an error listing all accumulated defects if any check fails.
 pub fn run_verify_arch_pkg(args: &VerifyArchPkgArgs, out: &mut dyn Write) -> Result<()> {
     let meta = fs::metadata(&args.package).with_context(|| {
         format!(
@@ -349,9 +318,6 @@ fn right_boundary(next: Option<&u8>) -> bool {
     matches!(next, None | Some(b'/' | b' ' | b'\t' | b'"' | b'\''))
 }
 
-/// Returns `true` iff `haystack` contains `needle` aligned on valid path/argument boundaries
-/// (preventing `/opt` from falsely matching `/opt-kylver`, while still matching `/opt/bin/...`,
-/// `"/opt/bin/..."`, `-/opt/bin/...`, `kylver/usr/...`, or `./kylver/usr/...`).
 fn contains_path_needle(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;

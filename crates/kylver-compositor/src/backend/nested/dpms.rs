@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Input wake classification, lock-screen key suppression and standby rendering.
-
 use super::NestedInputBackend;
 use crate::dpms::OutputPowerState;
 use crate::{
@@ -14,22 +12,13 @@ use smithay::backend::input::{
 };
 use std::time::Instant;
 
-/// Pure render plan for simulated DPMS parity in the nested `winit` backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NestedDpmsRenderAction {
-    /// DPMS is powered on: run normal Stage B scene compositing when dirty.
     RenderScene,
-    /// DPMS is powered off and the solid-black standby frame has not yet been presented (or needs
-    /// repaint after resize/expose): clear the swapchain to opaque black without compositing.
     RenderBlackClear,
-    /// DPMS is powered off and the solid-black frame is already displayed: pause all scene
-    /// redraws until wake-on-input or a forced resize/expose repaint.
     PauseRedraw,
 }
 
-/// Computes the deterministic nested backend render action from `dpms_on`, whether the solid-black
-/// DPMS standby frame has already been presented (`black_presented`), and whether a resize/expose
-/// requires repainting the black standby surface (`force_repaint`).
 #[must_use]
 pub const fn plan_nested_dpms_render(
     dpms_on: bool,
@@ -119,7 +108,6 @@ impl WakeInput {
     }
 }
 
-/// Tracks the core power transition separately from what reached the swapchain.
 pub(super) struct Standby {
     pub(super) controller: DpmsController,
     last_core_on: bool,

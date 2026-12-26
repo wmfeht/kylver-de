@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Live `notify` filesystem watcher for layered config files (`theme.toml`, `input.toml`,
-//! `keybinds.toml`, `layouts.toml`, `shell.toml`) and `themes/*.toml` hot-reloads in
-//! `kylver-compositor`.
-//!
-//! All `inotify` watches are strictly **`RecursiveMode::NonRecursive`** on each target's
-//! immediate parent directory (or nearest existing ancestor when a target layer such as
-//! `~/.local/share/kylver` does not yet exist on disk). Shared XDG roots like `~/.local/share`,
-//! `/usr/local/share`, or `/etc` are NEVER walked recursively; watches are dynamically promoted
-//! to newly created intermediate/target subdirectories as they appear.
-
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -27,10 +17,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchEvent {
-    /// A watched target file or `themes/*.toml` file was created, modified, renamed, or removed.
     ContentChanged,
-    /// A missing intermediate or target directory was created, renamed, or removed; watches must
-    /// be resynchronized on the polling thread (never inside the `notify` callback thread).
     TopologyChanged,
 }
 
@@ -54,8 +41,6 @@ struct WatcherInner {
     last_snapshot: BTreeMap<PathBuf, FileFingerprint>,
 }
 
-/// Watches layered config files and `themes/` directories non-recursively for live compositor
-/// hot-reloads, dynamically promoting ancestor fallback watches as missing directories appear.
 pub struct ThemeWatcher {
     inner: Mutex<WatcherInner>,
     match_targets: Arc<RwLock<MatchTargets>>,
@@ -65,12 +50,6 @@ pub struct ThemeWatcher {
 }
 
 impl ThemeWatcher {
-    /// Starts watching `theme_files` and `themes_dirs` (`themes/*.toml`) using strictly
-    /// non-recursive directory watches, falling back to the nearest existing ancestor directory
-    /// when a target does not yet exist on disk.
-    ///
-    /// # Errors
-    /// Returns an error string if the OS filesystem watcher fails to initialize.
     pub fn new(theme_files: Vec<PathBuf>, themes_dirs: Vec<PathBuf>) -> Result<Self, String> {
         let norm_files: Vec<PathBuf> = theme_files
             .iter()
@@ -130,8 +109,6 @@ impl ThemeWatcher {
         })
     }
 
-    /// Returns the canonical directories currently registered with `notify` (all watched with
-    /// [`RecursiveMode::NonRecursive`]).
     #[must_use]
     pub fn watched_roots(&self) -> Vec<PathBuf> {
         let guard = self
@@ -154,9 +131,6 @@ impl ThemeWatcher {
         (saw_content, saw_topology)
     }
 
-    /// Drains all pending events without blocking; promotes/demotes non-recursive ancestor watches
-    /// if directory topology changed and returns `true` if at least one watched target file or
-    /// `themes/*.toml` entry changed since the last poll.
     #[must_use]
     pub fn poll_changed(&self) -> bool {
         let (mut saw_content, saw_topology) = self.pending_changes();
@@ -187,8 +161,6 @@ impl ThemeWatcher {
         saw_content
     }
 
-    /// Discards all currently queued change notifications (e.g. after self-initiated persistence)
-    /// while still synchronizing any directory watch promotions.
     pub fn drain(&self) {
         let (_, saw_topology) = self.pending_changes();
         let mut guard = self
@@ -321,9 +293,6 @@ fn nearest_existing_dir(start: &Path) -> Option<PathBuf> {
     start.ancestors().find(|p| p.is_dir()).map(Path::to_owned)
 }
 
-/// Canonicalizes the deepest existing ancestor of `path` while preserving the leaf/missing tail
-/// components so symlinked config files and non-existent nested XDG paths match `notify` event
-/// paths consistently.
 fn normalize_target_path(path: &Path) -> PathBuf {
     let mut missing_tail = Vec::new();
     let mut cursor = Some(path);
@@ -363,10 +332,6 @@ fn is_actionable_event_kind(kind: &EventKind) -> bool {
     )
 }
 
-/// Returns `true` when `normalized` is a target directory itself or an ancestor directory along
-/// the path to a watched file or `themes/` directory (including hidden XDG components such as
-/// `.local` or `.config`). Unrelated siblings (such as `~/.local/share/containers`) return
-/// `false`.
 fn is_target_ancestor(normalized: &Path, theme_files: &[PathBuf], themes_dirs: &[PathBuf]) -> bool {
     if theme_files.iter().any(|file| {
         file.parent()

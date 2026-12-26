@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Theme presets, decoration packs, wallpapers, roundness, workspace layouts, and workflow
-//! reloading on [`KylverState`].
-
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use kylver_core::{
@@ -50,15 +47,11 @@ impl KylverState {
         self.broadcast_theme_snapshot(snap);
     }
 
-    /// Serializes the active `kylver_tokens::SemanticTokens` snapshot to TOML for
-    /// `kylver_shell_manager_v1.theme_changed`.
     #[must_use]
     pub fn theme_toml_payload(&self) -> String {
         shell_theme_payload(&self.theme_store.snapshot())
     }
 
-    /// Synchronizes motion tokens (such as `motion.workspace_slide_gap`) from the active theme
-    /// snapshot into [`Self::reconciler`]'s `SpringConfig`.
     pub fn sync_motion_config(&mut self) {
         let gap = self
             .theme_store
@@ -73,8 +66,6 @@ impl KylverState {
         }
     }
 
-    /// Synchronizes tiled window spacing (`space.inner_gap`, `space.outer_gap`) from the active
-    /// theme snapshot into [`Self::core`], re-laying out active workspaces live when changed.
     pub fn sync_window_gaps_from_theme(&mut self) {
         let space = self.theme_store.snapshot().tokens.space;
         let inner_gap = space.inner_gap_px();
@@ -87,8 +78,6 @@ impl KylverState {
         }
     }
 
-    /// Reloads layered system/user theme TOML files and broadcasts `theme_changed` +
-    /// `state_snapshot` to any connected `kylver-shell`.
     pub fn reload_theme(&mut self) -> Arc<ThemeSnapshot> {
         let snap = self.theme_store.reload();
         self.apply_reloaded_theme_snapshot(&snap);
@@ -117,12 +106,6 @@ impl KylverState {
         }
     }
 
-    /// Switches the active theme to a recognized custom theme (`~/.config/kylver/themes/*.toml`)
-    /// or bundled preset (e.g. `"everforest"`, `"nord"`, `"tokyo-night"`), persists `preset` into
-    /// the configured user `theme.toml`, and broadcasts `theme_changed` + `state_snapshot`.
-    ///
-    /// # Errors
-    /// Returns an error string if `name` does not match any custom or built-in theme.
     pub fn set_theme_preset(&mut self, name: &str) -> Result<Arc<ThemeSnapshot>, String> {
         let Some((slug, _)) = self.theme_store.resolve_theme(name) else {
             return Err(format!("unknown theme preset `{name}`"));
@@ -138,12 +121,6 @@ impl KylverState {
         Ok(snap)
     }
 
-    /// Switches the active `.luau` window decoration pack by ID or short alias (e.g. `"neon"` ->
-    /// `"kylver.neon"`), persists `decoration` into user `theme.toml`, synchronizes the active
-    /// theme token snapshot, and triggers a redraw.
-    ///
-    /// # Errors
-    /// Returns an error message if no matching decoration pack exists or loading fails.
     pub fn set_decoration_pack(&mut self, requested: &str) -> Result<String, String> {
         let canonical = self
             .decoration_registry
@@ -166,7 +143,6 @@ impl KylverState {
         Ok(canonical)
     }
 
-    /// Rescans and reloads all `.luau` window decoration packs from disk.
     pub fn reload_decorations(&mut self) {
         if let Some(watcher) = &mut self.plugin_watcher {
             watcher.refresh_watches();
@@ -176,7 +152,6 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
-    /// Lists discovered Kylver wallpapers for the active theme and global wallpaper folders.
     #[must_use]
     pub fn list_wallpapers(&self, include_all_themes: bool) -> Vec<WallpaperEntry> {
         let active_theme = self.theme_store.snapshot().active_preset.clone();
@@ -584,7 +559,6 @@ impl KylverState {
         })
     }
 
-    /// Requests `kylver-shell` to toggle the interactive `kylver.wallpaper-picker` modal.
     pub fn open_wallpaper_picker(&mut self) -> bool {
         if !self.shell.is_connected() {
             debug!("ignoring OpenWallpaperPicker while kylver-shell is not connected");
@@ -597,8 +571,6 @@ impl KylverState {
             .is_ok()
     }
 
-    /// Updates the `0-200%` parametric roundness multiplier, persists it to user `theme.toml`,
-    /// and broadcasts `theme_changed` + `state_snapshot`.
     pub fn set_theme_roundness(&mut self, percent: u16) -> Arc<ThemeSnapshot> {
         let clamped_pct = percent.min(200);
         let roundness = f32::from(clamped_pct) / 100.0;
@@ -619,11 +591,6 @@ impl KylverState {
         snap
     }
 
-    /// Activates a named layout plugin on the active workspace (accepting either full plugin IDs
-    /// such as `"kylver.dwindle"` or short suffixes like `"dwindle"`).
-    ///
-    /// # Errors
-    /// Returns an error message if no registered layout plugin matches `requested`.
     pub fn set_layout(&mut self, requested: &str) -> Result<String, String> {
         let needle = requested.trim();
         let available = self.core.available_layouts();
@@ -676,8 +643,6 @@ impl KylverState {
         Ok(resolved)
     }
 
-    /// Focuses window `id`, switching to its output and workspace first if needed. Returns `true`
-    /// if the window exists and is not stashed.
     pub fn focus_window(&mut self, id: WindowId) -> bool {
         let Some((output, workspace)) = self
             .core
@@ -707,8 +672,6 @@ impl KylverState {
         self.core.window(id).is_some_and(|win| win.app_id == needle)
     }
 
-    /// Finds the first visible (non-stashed) managed window matching `app_id` (checking live
-    /// Wayland/X11 surface metadata first and falling back to `kylver_core::WindowState::app_id`).
     #[must_use]
     pub fn find_window_by_app_id(&self, app_id: &str) -> Option<WindowId> {
         let needle = app_id.trim();
@@ -722,7 +685,6 @@ impl KylverState {
             .find(|&id| self.window_matches_app_id(id, needle))
     }
 
-    /// Finds the first stashed managed window matching `app_id`.
     #[must_use]
     pub fn find_stashed_window_by_app_id(&self, app_id: &str) -> Option<WindowId> {
         let needle = app_id.trim();
@@ -919,7 +881,6 @@ impl KylverState {
         }
     }
 
-    /// Reloads `.luau` keybind/workflow plugins and `keybinds.toml` overrides from disk.
     pub fn reload_workflows(&mut self) {
         if let Some(watcher) = &mut self.plugin_watcher {
             watcher.refresh_watches();

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bidirectional clipboard and primary selection ownership, forwarding and focus changes.
-
 use std::os::fd::OwnedFd;
 
 use smithay::{
@@ -35,13 +33,6 @@ struct TrackedWaylandSelection {
     advertised_while_xwayland_focused: bool,
 }
 
-/// Tracks the latest Wayland-side (live Wayland client or compositor-persisted) clipboard and
-/// primary selection MIME types so that when keyboard focus transitions to an XWayland surface,
-/// selections originally copied while a non-XWayland surface was focused can be re-advertised to
-/// `X11Wm::new_selection` while `allow_selection_access` permits reading.
-///
-/// Guards against X11 ping-pong loops by clearing tracked MIME types whenever XWayland itself owns
-/// a selection and deduplicating re-advertisements once already sent while XWayland holds focus.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct XWaylandSelectionBridge {
     clipboard: TrackedWaylandSelection,
@@ -49,7 +40,6 @@ pub struct XWaylandSelectionBridge {
 }
 
 impl XWaylandSelectionBridge {
-    /// Creates an empty [`XWaylandSelectionBridge`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -69,11 +59,6 @@ impl XWaylandSelectionBridge {
         }
     }
 
-    /// Records a Wayland-owned or compositor-persisted selection update for `target`.
-    ///
-    /// Empty or `None` MIME lists clear the slot so cleared selections are never re-advertised.
-    /// `advertised_while_xwayland_focused` should be `true` only if `X11Wm::new_selection` already
-    /// succeeded while keyboard focus belonged to the XWayland client.
     pub fn record_wayland_selection(
         &mut self,
         target: SelectionTarget,
@@ -93,48 +78,36 @@ impl XWaylandSelectionBridge {
         }
     }
 
-    /// Clears tracked Wayland MIME types for `target` because an X11 client now owns `target`,
-    /// preventing any re-advertisement ping-pong loop back into XWayland.
     pub fn record_x11_selection(&mut self, target: SelectionTarget) {
         self.clear_selection(target);
     }
 
-    /// Clears tracked Wayland MIME types for `target`.
     pub fn clear_selection(&mut self, target: SelectionTarget) {
         let slot = self.slot_mut(target);
         slot.mimes = None;
         slot.advertised_while_xwayland_focused = false;
     }
 
-    /// Clears both clipboard and primary tracked selections (e.g. on session lock).
     pub fn clear_all(&mut self) {
         self.clear_selection(SelectionTarget::Clipboard);
         self.clear_selection(SelectionTarget::Primary);
     }
 
-    /// Resets the `advertised_while_xwayland_focused` flags when `Xwayland` disconnects while
-    /// preserving any surviving Wayland-side MIME lists so a respawned `Xwayland` receives them on
-    /// focus.
     pub fn on_xwayland_disconnected(&mut self) {
         self.clipboard.advertised_while_xwayland_focused = false;
         self.primary.advertised_while_xwayland_focused = false;
     }
 
-    /// Returns the currently tracked non-empty Wayland MIME list for `target`, if any.
     #[must_use]
     pub fn tracked_mimes(&self, target: SelectionTarget) -> Option<&[String]> {
         self.slot(target).mimes.as_deref()
     }
 
-    /// Returns `true` if `target`'s current tracked Wayland selection has already been advertised
-    /// while keyboard focus belonged to XWayland.
     #[must_use]
     pub const fn is_advertised_while_xwayland_focused(&self, target: SelectionTarget) -> bool {
         self.slot(target).advertised_while_xwayland_focused
     }
 
-    /// Returns all `(SelectionTarget, Vec<String>)` pairs that must be re-advertised to XWayland
-    /// when keyboard focus enters an XWayland surface.
     #[must_use]
     pub fn pending_readvertisements(
         &self,
@@ -162,8 +135,6 @@ impl XWaylandSelectionBridge {
         out
     }
 
-    /// Marks `target` as having been successfully advertised to XWayland while XWayland holds
-    /// keyboard focus.
     pub fn mark_advertised_while_xwayland_focused(&mut self, target: SelectionTarget) {
         let slot = self.slot_mut(target);
         if slot.mimes.is_some() {
@@ -292,10 +263,6 @@ impl KylverState {
         self.xwayland_selection_bridge.on_xwayland_disconnected();
     }
 
-    /// Forwards the active Wayland clipboard selection into an XWayland `send_selection` pipe,
-    /// serving [`SelectionOrigin::CompositorPersisted`] payloads directly from
-    /// [`Self::clipboard_persistence`] and falling back to [`request_data_device_client_selection`]
-    /// for live Wayland client selections. Blocked unconditionally while the session is locked.
     pub(crate) fn forward_wayland_clipboard_to_x11(&mut self, mime_type: String, fd: OwnedFd) {
         if self.core.is_locked() {
             debug!(target: super::LOG_TARGET, %mime_type, "blocked X11 clipboard read while session is locked");
@@ -322,8 +289,6 @@ impl KylverState {
         }
     }
 
-    /// Returns `true` when `focused` resolves to a `wl_surface` owned by the live `Xwayland`
-    /// client (covering both managed X11 windows and X11 override-redirect surfaces).
     #[must_use]
     pub(crate) fn focus_belongs_to_xwayland(&self, focused: Option<&FocusTarget>) -> bool {
         let Some(ref xwayland_client) = self.xwayland_client else {
@@ -341,16 +306,12 @@ impl KylverState {
             .is_some_and(|client| client == *xwayland_client)
     }
 
-    /// Returns `true` when the primary seat's current keyboard focus belongs to the live
-    /// `Xwayland` client.
     #[must_use]
     pub(crate) fn is_keyboard_focused_on_xwayland(&self) -> bool {
         let focused = self.keyboard.current_focus();
         self.focus_belongs_to_xwayland(focused.as_ref())
     }
 
-    /// Computes any Wayland/compositor-persisted clipboard or primary selections that must be
-    /// re-advertised to XWayland when keyboard focus transitions to `focused`.
     #[must_use]
     pub(crate) fn collect_xwayland_selection_readvertisements(
         &mut self,
@@ -375,10 +336,6 @@ impl KylverState {
             .pending_readvertisements(x11_owns_clipboard, x11_owns_primary)
     }
 
-    /// Re-advertises pending non-X11 clipboard and primary selections to `X11Wm::new_selection`
-    /// when keyboard focus enters an XWayland surface so X11 clients that eagerly import on
-    /// `XFixesSelectionNotify` (such as Wine/Proton and WPS Office) can read while
-    /// `allow_selection_access` permits access.
     pub(crate) fn sync_xwayland_selections_on_focus_change(
         &mut self,
         focused: Option<&FocusTarget>,

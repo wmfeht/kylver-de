@@ -1,61 +1,43 @@
 // SPDX-License-Identifier: MIT
 
-//! Inverse-transformed [`WindowPose`] coordinate mapping, titlebar/tab-strip local layout math,
-//! and pure server-side decoration hit-testing.
-
 use kylver_core::{DecorationStyle, Rect, WindowPose};
 use kylver_tokens::SemanticTokens;
 
 use crate::policy::{SsdMetrics, SsdWindowSpec, SsdWindowState};
 
-/// Edge or corner targeted by a server-side border resize hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResizeEdge {
-    /// Top horizontal edge.
     Top,
-    /// Bottom horizontal edge.
     Bottom,
-    /// Left vertical edge.
     Left,
-    /// Right vertical edge.
     Right,
-    /// Top-left corner.
     TopLeft,
-    /// Top-right corner.
     TopRight,
-    /// Bottom-left corner.
     BottomLeft,
-    /// Bottom-right corner.
     BottomRight,
 }
 
 impl ResizeEdge {
-    /// Returns `true` if this edge includes the top side.
     #[must_use]
     pub const fn is_top(self) -> bool {
         matches!(self, Self::Top | Self::TopLeft | Self::TopRight)
     }
 
-    /// Returns `true` if this edge includes the bottom side.
     #[must_use]
     pub const fn is_bottom(self) -> bool {
         matches!(self, Self::Bottom | Self::BottomLeft | Self::BottomRight)
     }
 
-    /// Returns `true` if this edge includes the left side.
     #[must_use]
     pub const fn is_left(self) -> bool {
         matches!(self, Self::Left | Self::TopLeft | Self::BottomLeft)
     }
 
-    /// Returns `true` if this edge includes the right side.
     #[must_use]
     pub const fn is_right(self) -> bool {
         matches!(self, Self::Right | Self::TopRight | Self::BottomRight)
     }
 
-    /// Combines orthogonal side flags into a [`ResizeEdge`], returning `None` when no side is set
-    /// or contradictory opposing sides are set simultaneously.
     #[must_use]
     pub const fn from_sides(top: bool, bottom: bool, left: bool, right: bool) -> Option<Self> {
         match (top, bottom, left, right) {
@@ -72,79 +54,45 @@ impl ResizeEdge {
     }
 }
 
-/// Interactive region hit by a pointer coordinate on a decorated window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SsdHitZone {
-    /// Outer border or corner resize handle.
     BorderResize(ResizeEdge),
-    /// Draggable titlebar or tab-strip background region.
     TitlebarDrag,
-    /// Floating titlebar close button (`IconName::Close`).
     ButtonClose,
-    /// Floating titlebar float/tile toggle button.
     ButtonFloat,
-    /// Floating titlebar maximize/restore button.
     ButtonMaximize,
-    /// Clickable tab pill at index `usize` inside [`SsdWindowSpec::tabs`].
     TabSelect(usize),
-    /// Close button inside tab pill at index `usize` inside [`SsdWindowSpec::tabs`].
     TabClose(usize),
-    /// Inner Wayland/X11 client content region.
     ClientArea,
 }
 
-/// Pre-computed window-local rectangles for [`DecorationStyle::FloatingTitlebar`] elements.
-///
-/// Shared by both [`hit_test_window`] and [`crate::renderer::SsdSceneBuilder`] so pointer
-/// hit-testing and rendered Rune visuals stay pixel-aligned.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TitlebarLayout {
-    /// Full titlebar strip rectangle inside the outer border.
     pub bar_rect: Rect,
-    /// Remaining title text & app-icon region to the left of the action buttons.
     pub title_rect: Rect,
-    /// Float/tile toggle button rectangle, when wide enough to fit.
     pub float_button: Option<Rect>,
-    /// Maximize/restore button rectangle, when wide enough to fit.
     pub maximize_button: Option<Rect>,
-    /// Close button rectangle, when wide enough to fit.
     pub close_button: Option<Rect>,
 }
 
-/// Pre-computed window-local rectangles for a single tab pill inside [`DecorationStyle::TabStrip`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TabSlotLayout {
-    /// Zero-based index into [`SsdWindowSpec::tabs`].
     pub index: usize,
-    /// Outer clickable tab pill rectangle.
     pub rect: Rect,
-    /// Optional embedded tab close button rectangle, when the tab pill is wide enough.
     pub close_button: Option<Rect>,
 }
 
-/// Lightweight, allocation-free window decoration geometry required for SSD hit-testing.
-///
-/// Mirrors the geometry fields of [`SsdWindowSpec`] without owning `title`, `app_id`, or
-/// `Vec<SsdTabItem>`, enabling zero-allocation hit-testing and pointer-motion fast paths.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SsdHitGeometry {
-    /// Effective decoration style (post-negotiation).
     pub style: DecorationStyle,
-    /// Active focus / grab / drop-target state.
     pub state: SsdWindowState,
-    /// Whether the window is currently floating rather than tiled.
     pub is_floating: bool,
-    /// Whether the window is currently maximized.
     pub is_maximized: bool,
-    /// Outer window logical width.
     pub width: f32,
-    /// Outer window logical height.
     pub height: f32,
 }
 
 impl SsdHitGeometry {
-    /// Extracts the hit-testing geometry fields from an [`SsdWindowSpec`] without cloning any
-    /// owned metadata.
     #[must_use]
     pub const fn from_spec(spec: &SsdWindowSpec) -> Self {
         Self {
@@ -158,7 +106,6 @@ impl SsdHitGeometry {
     }
 }
 
-/// Computes window-local rectangles for a [`DecorationStyle::FloatingTitlebar`] of outer `width`.
 #[must_use]
 pub fn compute_titlebar_layout(
     width: f32,
@@ -219,8 +166,6 @@ pub fn compute_titlebar_layout(
     }
 }
 
-/// Computes window-local rectangles for `tab_count` evenly distributed tabs inside a
-/// [`DecorationStyle::TabStrip`] of outer `width`.
 #[must_use]
 pub fn compute_tab_strip_layout(
     width: f32,
@@ -282,12 +227,6 @@ pub fn compute_tab_strip_layout(
     slots
 }
 
-/// Maps a compositor logical point `(point_x, point_y)` into window-local
-/// `[0..pose.rect.width, 0..pose.rect.height]` coordinates using the inverse [`WindowPose`]
-/// transform (`rect`, `anchor`, `scale`, and `-pose.rotation` 2D rotation around the anchor).
-///
-/// Returns `None` if the pose is invisible/degenerate, any coordinate is non-finite, or the
-/// inverse-transformed point falls outside `[0, pose.rect.width) × [0, pose.rect.height)`.
 #[must_use]
 pub fn inverse_transform_point(
     pose: &WindowPose,
@@ -297,12 +236,6 @@ pub fn inverse_transform_point(
     inverse_transform_point_with_y_offset(pose, 0.0, point_x, point_y)
 }
 
-/// Maps a compositor logical point `(point_x, point_y)` into window-local coordinates using `pose`
-/// shifted vertically by `offset_y` (e.g. an active workspace-slide offset), without cloning
-/// [`WindowPose`].
-///
-/// Produces bit-for-bit identical results to cloning `pose`, adding `offset_y` to `pose.rect.y`,
-/// and calling [`inverse_transform_point`].
 fn pose_is_opaque(pose: &WindowPose) -> bool {
     pose.opacity.is_finite() && pose.opacity > 0.0
 }
@@ -375,9 +308,6 @@ impl LocalPoint {
     }
 }
 
-/// Hit-tests compositor logical pointer `(point_x, point_y)` against `spec`, applying
-/// [`inverse_transform_point`] so interactive chrome zones stay accurate under scaling, arbitrary
-/// anchors, and rotation.
 #[must_use]
 pub fn hit_test_window(
     spec: &SsdWindowSpec,
@@ -390,13 +320,6 @@ pub fn hit_test_window(
     hit_test_window_local(spec, &metrics, local_x, local_y)
 }
 
-/// Returns `true` when window-local coordinates `(local_x, local_y)` lie strictly inside the inner
-/// client content region of `geom` (outside all border resize handles, floating titlebar chrome,
-/// and tab-strip chrome).
-///
-/// Guaranteed to agree identically with [`hit_test_window_local`] returning
-/// `Some(SsdHitZone::ClientArea)`, while requiring zero [`SsdWindowSpec`] construction or heap
-/// allocation.
 #[must_use]
 pub fn is_local_point_in_client_area(
     geom: &SsdHitGeometry,
@@ -429,8 +352,6 @@ pub fn is_local_point_in_client_area(
     }
 }
 
-/// Hit-tests already inverse-transformed window-local coordinates `(local_x, local_y)` against
-/// `spec` using pre-computed [`SsdMetrics`].
 #[must_use]
 pub fn hit_test_window_local(
     spec: &SsdWindowSpec,
@@ -442,9 +363,6 @@ pub fn hit_test_window_local(
     hit_test_window_geometry_local(&geom, spec.tabs.len(), metrics, local_x, local_y)
 }
 
-/// Hit-tests already inverse-transformed window-local coordinates `(local_x, local_y)` against
-/// lightweight [`SsdHitGeometry`] and `tab_count` using pre-computed [`SsdMetrics`], without
-/// requiring an owned [`SsdWindowSpec`].
 #[must_use]
 pub fn hit_test_window_geometry_local(
     geom: &SsdHitGeometry,
@@ -583,7 +501,6 @@ mod tests {
     use super::*;
     use crate::policy::SsdTabItem;
 
-    /// Forward 2D affine transform matching `WindowPose` (scale + clockwise rotation around anchor).
     fn forward_transform(pose: &WindowPose, local_x: f32, local_y: f32) -> (f32, f32) {
         let anchor_x = pose.rect.width * pose.anchor.x;
         let anchor_y = pose.rect.height * pose.anchor.y;

@@ -2,14 +2,9 @@
 
 use smithay::input::keyboard::xkb;
 
-/// Runtime compositor policy controlling which hardware keys remain active while locked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockPolicy {
-    /// Whether `Ctrl+Alt+F1..F12` virtual terminal switching is allowed while the session is
-    /// locked.
     pub allow_vt_switch_while_locked: bool,
-    /// Whether hardware media and brightness keys (`XF86Audio*`, `XF86MonBrightness*`) are
-    /// intercepted and dispatched while locked instead of being forwarded to clients.
     pub allow_media_keys: bool,
 }
 
@@ -22,34 +17,20 @@ impl Default for LockPolicy {
     }
 }
 
-/// Hardware media or backlight key intercepted while the session is locked (when
-/// [`LockPolicy::allow_media_keys`] is enabled).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LockedMediaKey {
-    /// `XF86AudioRaiseVolume`.
     AudioRaiseVolume,
-    /// `XF86AudioLowerVolume`.
     AudioLowerVolume,
-    /// `XF86AudioMute`.
     AudioMute,
-    /// `XF86AudioMicMute`.
     AudioMicMute,
-    /// `XF86AudioPlay`.
     AudioPlay,
-    /// `XF86AudioPause`.
     AudioPause,
-    /// `XF86AudioNext`.
     AudioNext,
-    /// `XF86AudioPrev`.
     AudioPrev,
-    /// `XF86MonBrightnessUp`.
     MonBrightnessUp,
-    /// `XF86MonBrightnessDown`.
     MonBrightnessDown,
 }
 
-/// Classifies an XKB raw keysym into an opted-in [`LockedMediaKey`] when it belongs to the
-/// allowlisted hardware media/brightness keysym set.
 #[must_use]
 pub const fn classify_locked_media_key(raw_keysym: u32) -> Option<LockedMediaKey> {
     match raw_keysym {

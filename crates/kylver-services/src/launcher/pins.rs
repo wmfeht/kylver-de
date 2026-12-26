@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Persistent launcher pins (`~/.config/kylver/pins.toml`) supporting flat items, collapsible
-//! folders, atomic saves, and fallback default seeding.
-
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,52 +16,37 @@ use crate::launcher::model::{DesktopApp, MenuKind, MenuTree};
 struct PinsFile {
     #[serde(default)]
     version: u32,
-    /// Legacy v1 flat list of pinned item IDs (migrated automatically into `entries`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pinned: Vec<String>,
-    /// Structured v2 list of top-level pinned items and collapsible folders.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     entries: Vec<PinEntry>,
 }
 
-/// Child application or action filed inside a [`PinEntry::Folder`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedChild {
-    /// Target launcher item ID (e.g. `"apps.foot"`).
     pub id: String,
-    /// Optional custom display label override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
-/// Top-level entry inside the launcher's pinned section.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PinEntry {
-    /// Single pinned launcher item.
     Item {
-        /// Target launcher item ID (e.g. `"apps.firefox"`).
         id: String,
-        /// Optional custom display label override.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
-    /// Named collapsible folder grouping multiple pinned items.
     Folder {
-        /// Stable folder identifier (e.g. `"folder.infra"`).
         id: String,
-        /// Human-readable folder title.
         name: String,
-        /// Whether the folder is currently expanded.
         #[serde(default)]
         expanded: bool,
-        /// Ordered child items stored inside this folder.
         #[serde(default)]
         items: Vec<PinnedChild>,
     },
 }
 
-/// Address of a specific row inside [`PinStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemovedPin {
     pub id: String,
@@ -75,15 +57,8 @@ pub struct RemovedPin {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PinTarget {
-    /// Top-level entry at `entries[idx]`.
     TopLevel(usize),
-    /// Child inside a top-level folder.
-    FolderChild {
-        /// Top-level index of the enclosing folder.
-        folder_idx: usize,
-        /// Index of the child inside the folder's `items`.
-        child_idx: usize,
-    },
+    FolderChild { folder_idx: usize, child_idx: usize },
 }
 
 pub use super::pin_slots::{
@@ -104,14 +79,11 @@ pub struct ResolvedPin {
     pub shortcut_slot: Option<u8>,
 }
 
-/// Resolves the default user pins path (`$XDG_CONFIG_HOME/kylver/pins.toml` or
-/// `~/.config/kylver/pins.toml`).
 #[must_use]
 pub fn default_pins_path() -> Option<PathBuf> {
     kylver_config_dir().map(|dir| dir.join("pins.toml"))
 }
 
-/// Persistent ordered store of pinned launcher items and collapsible folders.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PinStore {
     entries: Vec<PinEntry>,
@@ -182,7 +154,6 @@ impl PinIds {
 }
 
 impl PinStore {
-    /// Creates a store from a flat list of item IDs, preserving order and deduplicating.
     #[must_use]
     pub fn from_ids(ids: impl IntoIterator<Item = String>) -> Self {
         let mut store = Self::default();
@@ -192,7 +163,6 @@ impl PinStore {
         store
     }
 
-    /// Creates a store directly from structured entries, deduplicating item IDs and folder IDs.
     #[must_use]
     pub fn from_entries(entries: Vec<PinEntry>) -> Self {
         let mut ids = PinIds::default();
@@ -205,11 +175,6 @@ impl PinStore {
         }
     }
 
-    /// Loads pinned entries from `path`, supporting both v1 (`pinned = [...]`) and v2 (`entries`).
-    /// Returns an empty store with `was_loaded_from_disk() == false` when the file does not exist.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Io`] or [`ServiceError::Toml`] if reading or parsing fails.
     pub fn load(path: &Path) -> Result<Self, ServiceError> {
         let raw = match fs::read_to_string(path) {
             Ok(raw) => raw,
@@ -226,8 +191,6 @@ impl PinStore {
         Ok(store)
     }
 
-    /// Loads pinned entries from `path`, falling back to an empty store if the file is missing or
-    /// malformed.
     #[must_use]
     pub fn load_or_default(path: &Path) -> Self {
         match Self::load(path) {
@@ -336,10 +299,6 @@ impl PinStore {
         self.available_count(tree) < MAX_PIN_SHORTCUT_SLOTS
     }
 
-    /// Saves pinned entries atomically to `path` in v2 TOML format.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if serialization or atomic file replacement fails.
     pub fn save(&self, path: &Path) -> Result<(), ServiceError> {
         let mut body = toml::to_string_pretty(&PinsFile {
             version: 2,
@@ -352,19 +311,16 @@ impl PinStore {
         write_file_atomic(path, body.as_bytes())
     }
 
-    /// Returns `true` if this store was loaded from an existing `pins.toml` on disk.
     #[must_use]
     pub const fn was_loaded_from_disk(&self) -> bool {
         self.loaded_from_disk
     }
 
-    /// Structured top-level pinned items and collapsible folders.
     #[must_use]
     pub fn entries(&self) -> &[PinEntry] {
         &self.entries
     }
 
-    /// Flattened ordered list of all pinned item IDs (including items inside folders).
     #[must_use]
     pub fn ids(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -381,13 +337,11 @@ impl PinStore {
         out
     }
 
-    /// Returns `true` if `id` is currently pinned (at top level or inside any folder).
     #[must_use]
     pub fn is_pinned(&self, id: &str) -> bool {
         self.find_item(id).is_some()
     }
 
-    /// Finds the [`PinTarget`] of an item ID anywhere in the store.
     #[must_use]
     pub fn find_item(&self, id: &str) -> Option<PinTarget> {
         for (idx, entry) in self.entries.iter().enumerate() {
@@ -409,7 +363,6 @@ impl PinStore {
         None
     }
 
-    /// Finds the top-level index of a folder by its `folder_id`.
     #[must_use]
     pub fn find_folder(&self, folder_id: &str) -> Option<usize> {
         self.entries
@@ -417,7 +370,6 @@ impl PinStore {
             .position(|entry| matches!(entry, PinEntry::Folder { id, .. } if id == folder_id))
     }
 
-    /// Pins `id` at the end of the top-level pinned list. Returns `true` if the store changed.
     pub fn pin(&mut self, id: &str) -> bool {
         let trimmed = id.trim();
         if !valid_item_id(trimmed) || self.is_pinned(trimmed) {
@@ -430,7 +382,6 @@ impl PinStore {
         true
     }
 
-    /// Unpins `id` from top-level or any folder. Returns `true` if it was present.
     pub fn unpin(&mut self, id: &str) -> bool {
         self.take_item(id).is_some()
     }
@@ -515,7 +466,6 @@ impl PinStore {
         true
     }
 
-    /// Toggles pin state for `id`. Returns `true` when `id` is now pinned, `false` when unpinned.
     pub fn toggle(&mut self, id: &str) -> bool {
         if self.is_pinned(id) {
             self.unpin(id);
@@ -525,7 +475,6 @@ impl PinStore {
         }
     }
 
-    /// Toggles the expanded/collapsed state of a folder by `folder_id`.
     pub fn toggle_folder(&mut self, folder_id: &str) -> bool {
         let Some(idx) = self.find_folder(folder_id) else {
             return false;
@@ -537,7 +486,6 @@ impl PinStore {
         false
     }
 
-    /// Creates a new expanded folder and returns its stable `folder_id`.
     pub fn create_folder(&mut self, name: &str) -> String {
         let trimmed = name.trim();
         let display_name = if trimmed.is_empty() {
@@ -561,7 +509,6 @@ impl PinStore {
         id
     }
 
-    /// Renames a folder or assigns a custom display alias to a pinned item.
     pub fn rename_target(&mut self, target: PinTarget, new_name: &str) -> bool {
         let trimmed = new_name.trim();
         match target {
@@ -591,8 +538,6 @@ impl PinStore {
         }
     }
 
-    /// Removes the item at `target` (or unwraps a folder's children back to top-level when
-    /// deleting a folder).
     pub fn remove_target(&mut self, target: PinTarget) -> bool {
         match target {
             PinTarget::TopLevel(idx) => {
@@ -631,7 +576,6 @@ impl PinStore {
         }
     }
 
-    /// Moves a pinned item by ID one slot earlier.
     pub fn move_up(&mut self, id: &str) -> bool {
         let Some(target) = self.find_item(id) else {
             return false;
@@ -639,7 +583,6 @@ impl PinStore {
         self.move_target_up(target).is_some()
     }
 
-    /// Moves a pinned item by ID one slot later.
     pub fn move_down(&mut self, id: &str) -> bool {
         let Some(target) = self.find_item(id) else {
             return false;
@@ -647,8 +590,6 @@ impl PinStore {
         self.move_target_down(target).is_some()
     }
 
-    /// Moves `id` by `delta` slots within its own container (top-level or enclosing folder),
-    /// preserving custom display names and folder membership.
     pub fn move_within_container(&mut self, id: &str, delta: isize) -> bool {
         let Some(target) = self.find_item(id) else {
             return false;
@@ -670,9 +611,6 @@ impl PinStore {
         }
     }
 
-    /// Reorders `id` before or after `target_id` while preserving custom names and folder
-    /// membership. Top-level items dropped onto a folder child snap outside that folder;
-    /// folder children reorder strictly within their enclosing folder.
     pub fn place_relative_to_item(&mut self, id: &str, target_id: &str, after: bool) -> bool {
         if id == target_id {
             return false;
@@ -708,7 +646,6 @@ impl PinStore {
         }
     }
 
-    /// Moves `target` one slot earlier. Returns its new [`PinTarget`] if moved.
     pub fn move_target_up(&mut self, target: PinTarget) -> Option<PinTarget> {
         match target {
             PinTarget::TopLevel(idx) => {
@@ -749,7 +686,6 @@ impl PinStore {
         }
     }
 
-    /// Moves `target` one slot later. Returns its new [`PinTarget`] if moved.
     pub fn move_target_down(&mut self, target: PinTarget) -> Option<PinTarget> {
         match target {
             PinTarget::TopLevel(idx) => {
@@ -791,8 +727,6 @@ impl PinStore {
         }
     }
 
-    /// Files an item (`source`) into the folder `folder_id` (opening the folder).
-    /// Folders cannot be nested inside folders.
     pub fn file_into_folder(&mut self, source: PinTarget, folder_id: &str) -> bool {
         let Some(dest_folder_idx) = self.find_folder(folder_id) else {
             return false;
@@ -853,8 +787,6 @@ impl PinStore {
         !self.loaded_from_disk && self.entries.is_empty()
     }
 
-    /// Seeds sensible starter pins from installed [`DesktopApp`] entries when no `pins.toml`
-    /// exists yet on disk so the pinned section is immediately populated.
     pub fn seed_defaults_from_apps(&mut self, apps: &[DesktopApp]) -> bool {
         if !self.needs_defaults() || apps.is_empty() {
             return false;
@@ -871,7 +803,6 @@ impl PinStore {
         self.seed_from_candidates(&candidates)
     }
 
-    /// Seeds sensible starter pins from app entries inside `tree` when no `pins.toml` exists yet.
     pub fn seed_defaults_from_tree(&mut self, tree: &MenuTree) -> bool {
         if !self.needs_defaults() {
             return false;

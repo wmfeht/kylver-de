@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! CPU-side Rune overview filter bar and empty-state HUD pill compiler helpers.
-//!
-//! Builds declarative Rune [`El`] trees styled from [`kylver_kit::KylverLook`] tokens and
-//! computes deterministic 64-bit FNV-1a cache keys with 16px width quantization. Compilation
-//! executes on the shared [`rune::Runtime`] owned by [`crate::SsdEngine`] so overview
-//! window labels, the live filter bar, and the empty-state prompt share a single CPU-rasterized
-//! [`rune::text::Atlas`] with zero duplicate texture atlases.
-
 use kylver_core::Rect;
 use kylver_kit::KylverLook;
 use kylver_kit::icons::IconName;
@@ -16,23 +8,16 @@ use rune::{El, TextStyle, col, el, row, text};
 
 use crate::label::panel_translucent;
 
-/// Logical height of the in-compositor overview live-filter pill in pixels.
 pub const OVERVIEW_FILTER_BAR_HEIGHT: u32 = 40;
 pub const OVERVIEW_FILTER_BAR_ACTION_HEIGHT: u32 = 64;
-/// Minimum quantized logical width of the overview live-filter pill in pixels.
 pub const OVERVIEW_FILTER_BAR_MIN_WIDTH: u32 = 320;
-/// Maximum quantized logical width of the overview live-filter pill in pixels.
 pub const OVERVIEW_FILTER_BAR_MAX_WIDTH: u32 = 560;
 pub const OVERVIEW_STASH_FILTER_KEY: &str = "overview-stash-filter";
 
-/// Logical height of the centered overview empty-state HUD pill in pixels.
 pub const OVERVIEW_EMPTY_STATE_HEIGHT: u32 = 64;
-/// Minimum quantized logical width of the centered overview empty-state HUD pill in pixels.
 pub const OVERVIEW_EMPTY_STATE_MIN_WIDTH: u32 = 280;
-/// Maximum quantized logical width of the centered overview empty-state HUD pill in pixels.
 pub const OVERVIEW_EMPTY_STATE_MAX_WIDTH: u32 = 460;
 
-/// Width quantization bucket step in logical pixels for overview HUD pills.
 pub const OVERVIEW_HUD_WIDTH_BUCKET_PX: u32 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,27 +30,17 @@ pub enum OverviewSelectedAction {
     },
 }
 
-/// Declarative specification of the in-compositor overview live-filter HUD pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewFilterBarSpec {
-    /// Current user-typed snippet filter query string.
     pub query: String,
-    /// Number of windows matching [`Self::query`].
     pub matched_count: usize,
-    /// Total number of open windows before filtering.
     pub total_count: usize,
-    /// Number of ghost launcher app cards currently active when no strong window matches (`0`
-    /// when normal windows are shown).
     pub ghost_count: usize,
     pub stash_count: usize,
     pub stash_only: bool,
     pub stash_hovered: bool,
     pub selected_action: Option<OverviewSelectedAction>,
-    /// Active 1-based workspace number being filtered.
     pub workspace: u32,
-    /// Available logical width in pixels (clamped to
-    /// [`OVERVIEW_FILTER_BAR_MIN_WIDTH`]..=[`OVERVIEW_FILTER_BAR_MAX_WIDTH`] and quantized to
-    /// 16px buckets).
     pub max_width: u32,
 }
 
@@ -86,20 +61,11 @@ impl Default for OverviewFilterBarSpec {
     }
 }
 
-/// Declarative specification of the centered overview empty-state HUD pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewEmptyStateSpec {
-    /// Active filter query string.
-    ///
-    /// An empty string renders `"Workspace N — Empty"`; a non-empty string renders
-    /// `"No windows or apps matching \"<query>\""` with a `"Press Esc to clear filter"` subtitle.
     pub query: String,
     pub stash_only: bool,
-    /// Active 1-based workspace number shown when the workspace has no windows.
     pub workspace: u32,
-    /// Available logical width in pixels (clamped to
-    /// [`OVERVIEW_EMPTY_STATE_MIN_WIDTH`]..=[`OVERVIEW_EMPTY_STATE_MAX_WIDTH`] and quantized to
-    /// 16px buckets).
     pub max_width: u32,
 }
 
@@ -114,26 +80,17 @@ impl Default for OverviewEmptyStateSpec {
     }
 }
 
-/// Compiled Rune GPU instance payload for an overview HUD pill (filter bar or empty-state prompt).
 #[derive(Debug, Clone)]
 pub struct CompiledOverviewHud {
-    /// Quantized logical pill width in pixels.
     pub width: u32,
-    /// Effective logical pill height in pixels.
     pub height: u32,
-    /// Deterministic 64-bit content hash for skipping redundant GPU redraws.
     pub cache_key: u64,
-    /// Direct 128-byte Rune GPU instances referencing the engine's shared glyph
-    /// [`rune::text::Atlas`].
     pub instances: Vec<Instance>,
     pub stash_button_rect: Option<Rect>,
     pub retry_button_rect: Option<Rect>,
     pub edit_search_button_rect: Option<Rect>,
 }
 
-/// Quantizes `max_width` into `[OVERVIEW_FILTER_BAR_MIN_WIDTH, OVERVIEW_FILTER_BAR_MAX_WIDTH]`
-/// using [`OVERVIEW_HUD_WIDTH_BUCKET_PX`] steps without exceeding `max_width` when
-/// `max_width >= OVERVIEW_FILTER_BAR_MIN_WIDTH`.
 #[must_use]
 pub const fn quantize_filter_bar_width(max_width: u32) -> u32 {
     quantize_width_in_range(
@@ -142,9 +99,6 @@ pub const fn quantize_filter_bar_width(max_width: u32) -> u32 {
     )
 }
 
-/// Quantizes `max_width` into `[OVERVIEW_EMPTY_STATE_MIN_WIDTH, OVERVIEW_EMPTY_STATE_MAX_WIDTH]`
-/// using [`OVERVIEW_HUD_WIDTH_BUCKET_PX`] steps without exceeding `max_width` when
-/// `max_width >= OVERVIEW_EMPTY_STATE_MIN_WIDTH`.
 #[must_use]
 pub const fn quantize_empty_state_width(max_width: u32) -> u32 {
     quantize_width_in_range(
@@ -215,8 +169,6 @@ pub fn filter_bar_action_label(spec: &OverviewFilterBarSpec) -> Option<String> {
     }
 }
 
-/// Computes the deterministic 64-bit FNV-1a cache key for an [`OverviewFilterBarSpec`] at
-/// `theme_revision`, using its 16px-quantized width bucket.
 #[must_use]
 pub fn overview_filter_bar_cache_key(spec: &OverviewFilterBarSpec, theme_revision: u64) -> u64 {
     let width = quantize_filter_bar_width(spec.max_width);
@@ -286,8 +238,6 @@ impl OverviewFilterBarSpec {
     }
 }
 
-/// Computes the deterministic 64-bit FNV-1a cache key for an [`OverviewEmptyStateSpec`] at
-/// `theme_revision`, using its 16px-quantized width bucket.
 #[must_use]
 pub fn overview_empty_state_cache_key(spec: &OverviewEmptyStateSpec, theme_revision: u64) -> u64 {
     let width = quantize_empty_state_width(spec.max_width);
@@ -301,7 +251,6 @@ pub fn overview_empty_state_cache_key(spec: &OverviewEmptyStateSpec, theme_revis
     hasher.finish()
 }
 
-/// Builds the Rune [`El`] tree for the overview live-filter bar pill.
 pub(crate) fn build_filter_bar_el(
     look: &KylverLook,
     spec: &OverviewFilterBarSpec,
@@ -620,7 +569,6 @@ fn build_match_count_badge(look: &KylverLook, count: MatchCount) -> El {
         )
 }
 
-/// Builds the Rune [`El`] tree for the centered overview empty-state HUD pill.
 pub(crate) fn build_empty_state_el(
     look: &KylverLook,
     spec: &OverviewEmptyStateSpec,

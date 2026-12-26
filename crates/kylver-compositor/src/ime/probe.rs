@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Wayland probes for global visibility, text-input focus and shell commands.
 use super::KylverState;
 use crate::shell_protocol::test_client::{HandleEvent, TestDispatch};
 use kylver_protocol::wayland::client::{

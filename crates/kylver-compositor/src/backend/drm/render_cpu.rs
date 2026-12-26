@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Software-Vulkan (`llvmpipe`) and DMA-BUF-rejection CPU dumb-buffer scanout fallback path.
-
 use std::{sync::Arc, time::Instant};
 
 use kylver_gpu::{

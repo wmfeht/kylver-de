@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Validate Night Light IPC patches before changing live or persisted state.
-
 use kylver_core::{
     MAX_NIGHT_LIGHT_TEMP_K, MIN_NIGHT_LIGHT_TEMP_K, NightLightConfig, NightLightMode,
 };

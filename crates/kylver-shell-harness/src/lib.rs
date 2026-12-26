@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Headless Rune test and visual development harness for Kylver's status bar, built-in shell
-//! overlays, and bundled Luau widgets.
-//!
-//! Mounts a composite [`ShellHarnessComponent`] inside [`rune::App<ComponentHost>`] so the exact
-//! production [`kylver_shell_ui`] surfaces and [`kylver_luau::ExtensionManager`] run without a
-//! Wayland compositor or display server. Supports Rune's built-in headless CLI tooling (`--snap`,
-//! `--tree`, `--script`, `--crop`, `--strip`, `--video`, `--trace`, `--settle`, `--scene`) as well
-//! as fast CPU-only in-process integration tests via [`HeadlessHarness`].
-
 pub mod action_loop;
 pub mod fixtures;
 mod host;
@@ -45,12 +36,9 @@ use crate::fixtures::FixtureProfile;
 use crate::host::{build_host_with_hub, service_hub};
 use crate::scenes::SCENES;
 
-/// Runtime mode for the shell harness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HarnessMode {
-    /// Completely isolated offline mode backed by deterministic [`FixtureProfile`] data.
     Offline(FixtureProfile),
-    /// Opt-in live session mode backed by real D-Bus / XDG / session services.
     Live,
 }
 
@@ -60,62 +48,36 @@ impl Default for HarnessMode {
     }
 }
 
-/// Which bar implementation to mount in Layer 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BarMode {
-    /// Production built-in 5-zone [`StatusBar`] with Luau right-zone indicators.
     #[default]
     StatusBar,
-    /// Standalone 5-zone [`LuauStatusBar`] composing Luau bar extensions across all zones.
     LuauStatusBar,
 }
 
-/// Configuration for building a headless Kylver shell harness [`App`] or [`HeadlessHarness`].
 #[derive(Clone, Debug)]
 pub struct HarnessConfig {
-    /// Offline fixture profile (default) or opt-in live session services.
     pub mode: HarnessMode,
-    /// Built-in [`StatusBar`] with Luau right indicators vs. standalone [`LuauStatusBar`].
     pub bar_mode: BarMode,
-    /// Initial logical viewport `(width, height)` in points.
     pub viewport_size: (f32, f32),
-    /// Initial display scale factor.
     pub scale: f32,
-    /// Optional status bar edge override (`top`, `bottom`, `left`, `right`).
     pub edge: Option<BarEdge>,
-    /// Optional floating bar override.
     pub floating: Option<bool>,
-    /// Optional bar background mode override (`opaque`, `glassy`, `transparent`).
     pub bar_background: Option<BarBackgroundMode>,
-    /// Optional bar height scale multiplier (`0.5..=2.0`).
     pub bar_height_scale: Option<f32>,
-    /// Optional synthetic top display notch `(width, height)`.
     pub notch: Option<(f32, f32)>,
-    /// Optional Kylver theme preset name (e.g. `"default"`).
     pub theme_preset: Option<String>,
-    /// Optional explicit directory containing bundled Luau extensions.
     pub extensions_dir: Option<PathBuf>,
-    /// Optional allowlist of extension IDs to keep active (others unloaded).
     pub only_extensions: Option<Vec<String>>,
-    /// Disable Luau extensions completely and render only built-in Rust chrome.
     pub no_extensions: bool,
-    /// Extension ID whose anchored popup panel should be opened after initial anchor layout.
     pub open_panel: Option<String>,
-    /// Modal extension ID or command alias to open on startup.
     pub open_modal: Option<String>,
-    /// Synthetic extension events `(topic, json_payload)` delivered at startup.
     pub trigger_events: Vec<(String, Value)>,
-    /// Open the built-in Start Menu launcher on startup.
     pub show_launcher: bool,
-    /// Enable live notification toast rendering on startup.
     pub show_toasts: bool,
-    /// Enable the active-recording border HUD on startup.
     pub show_capture_hud: bool,
-    /// Optional wallpaper image path rendered behind the shell chrome.
     pub wallpaper_path: Option<PathBuf>,
-    /// Skip host fontconfig Nerd Font discovery and use Rune's embedded fonts only.
     pub embedded_fonts: bool,
-    /// Register `rune::tooling::set_tree_hook` to attach Kylver telemetry to `--tree` JSON.
     pub install_tree_hook: bool,
 }
 
@@ -148,8 +110,6 @@ impl Default for HarnessConfig {
     }
 }
 
-/// Composite [`ShellComponent`] mounting the Kylver bar, anchored Luau popups, modals, HUD/OSD,
-/// notification toasts, capture HUD, and Start Menu inside a single Rune [`ComponentHost`].
 pub struct ShellHarnessComponent {
     hub: ServiceHub,
     config: HarnessConfig,
@@ -178,8 +138,6 @@ pub struct ShellHarnessComponent {
     _ext_event_guard: Option<ExtensionEventGuard>,
 }
 
-/// Shared live handles read by `rune::tooling::set_tree_hook` so `--tree` always reflects
-/// post-layout `on_layout` anchors even after zero-`dt` `--settle` passes.
 struct LiveTreeState {
     hub: ServiceHub,
     bar_anchors: Arc<BarAnchorRegistry>,
@@ -241,10 +199,6 @@ impl LiveTreeState {
 }
 
 impl ShellHarnessComponent {
-    /// Builds a ready-to-mount [`ComponentHost`] and shared telemetry handle from `config`.
-    ///
-    /// # Errors
-    /// Returns an error if an explicitly requested wallpaper image fails to load.
     pub fn build_host(config: HarnessConfig) -> Result<(ComponentHost, Arc<Mutex<Value>>)> {
         let hub = service_hub(config.mode);
         let (host, live) = build_host_with_hub(config, hub)?;
@@ -513,11 +467,6 @@ fn harness_on_key(host: &mut ComponentHost, key: &KeyEvent, tx: &mut Tx) -> bool
     host.component.on_key(&host.ctx, key, tx, &host.dispatcher)
 }
 
-/// Builds a configured [`rune::App<ComponentHost>`] ready to run headlessly (or interactively) with
-/// all Rune tooling flags (`--snap`, `--tree`, `--script`, `--crop`, `--strip`, `--video`, etc.).
-///
-/// # Errors
-/// Returns an error if initializing the harness host or loading a custom wallpaper fails.
 pub fn build_app(
     config: HarnessConfig,
     rune_args: Option<Vec<String>>,
@@ -566,10 +515,6 @@ pub fn build_app(
     Ok(app)
 }
 
-/// Companion wrapper state keeping [`ComponentHost`] and [`ServiceHub`] snapshot sync automatic
-/// during `poll` without requiring downcasting `Box<dyn ShellComponent>`.
-///
-/// Exposed primarily for in-process CPU-only integration tests via [`HeadlessHarness`].
 pub struct HeadlessHarness {
     runtime: Runtime<ComponentHost>,
     live_state: LiveTreeState,
@@ -579,11 +524,6 @@ pub struct HeadlessHarness {
 }
 
 impl HeadlessHarness {
-    /// Launches a deterministic CPU-only headless runtime directly in process (zero GPU, zero
-    /// display server, zero subprocesses) ideal for `cargo test`.
-    ///
-    /// # Errors
-    /// Returns an error if building the harness host fails.
     pub fn new(mut config: HarnessConfig) -> Result<Self> {
         config.install_tree_hook = false;
         let size = config.viewport_size;
@@ -629,7 +569,6 @@ impl HeadlessHarness {
         Ok(harness)
     }
 
-    /// Runs a named scene (matching `--scene <name>`) and settles layout + actions.
     pub fn set_scene(&mut self, scene_name: &str) {
         let name = scene_name.to_owned();
         let _ = self.runtime.update_if(|host, _| {
@@ -641,7 +580,6 @@ impl HeadlessHarness {
         self.settle();
     }
 
-    /// Triggers a synthetic extension event `(topic, payload)` and settles.
     pub fn trigger_event(&mut self, topic: &str, payload: Value) {
         let t = topic.to_owned();
         let p = payload.to_string();
@@ -654,8 +592,6 @@ impl HeadlessHarness {
         self.settle();
     }
 
-    /// Steps the virtual clock forward by `dt` seconds, running `poll`, syncing [`ServiceHub`]
-    /// snapshots, and executing one Rune layout/draw frame.
     pub fn step(&mut self, dt: f64) {
         self.virtual_time_s += dt.max(0.0);
         let t = self.virtual_time_s;
@@ -672,7 +608,6 @@ impl HeadlessHarness {
         let _ = self.runtime.frame(dt);
     }
 
-    /// Advances virtual time by `duration` in deterministic 16ms frames.
     pub fn advance(&mut self, duration: Duration) {
         let total_ms = duration.as_millis() as u64;
         let step_ms = 50u64;
@@ -685,14 +620,12 @@ impl HeadlessHarness {
         self.settle();
     }
 
-    /// Runs several short settle frames so `on_layout` anchor callbacks and queued actions finish.
     pub fn settle(&mut self) {
         for _ in 0..4 {
             self.step(0.016);
         }
     }
 
-    /// Clicks logical viewport point `(x, y)` with the primary pointer button and settles.
     pub fn click_point(&mut self, x: f32, y: f32) {
         self.runtime.pointer_move(x, y);
         self.step(0.016);
@@ -702,7 +635,6 @@ impl HeadlessHarness {
         self.settle();
     }
 
-    /// Clicks logical viewport point `(x, y)` with the secondary (right) pointer button and settles.
     pub fn secondary_click_point(&mut self, x: f32, y: f32) {
         self.runtime.pointer_move(x, y);
         self.step(0.016);
@@ -712,7 +644,6 @@ impl HeadlessHarness {
         self.settle();
     }
 
-    /// Right-clicks the center of the laid-out element with Rune `.key(key)`.
     pub fn secondary_click_key(&mut self, key: &str) -> bool {
         let Some([x, y, w, h]) = self.element_rect(key) else {
             return false;
@@ -721,13 +652,11 @@ impl HeadlessHarness {
         true
     }
 
-    /// Returns all currently laid-out Rune elements in the headless runtime.
     #[must_use]
     pub fn elements(&self) -> Vec<rune::ElementInfo> {
         self.runtime.elements()
     }
 
-    /// Finds the laid-out rect `[x, y, width, height]` of an element by Rune `.key(...)`.
     #[must_use]
     pub fn element_rect(&self, key: &str) -> Option<[f32; 4]> {
         self.runtime
@@ -737,9 +666,6 @@ impl HeadlessHarness {
             .map(|el| el.rect)
     }
 
-    /// Clicks the center of the laid-out element with Rune `.key(key)`.
-    ///
-    /// Returns `true` if the element was found and clicked.
     pub fn click_key(&mut self, key: &str) -> bool {
         let Some([x, y, w, h]) = self.element_rect(key) else {
             return false;
@@ -748,7 +674,6 @@ impl HeadlessHarness {
         true
     }
 
-    /// Clicks the center of a Luau bar extension's recorded anchor (`luau-bar-anchor:<ext_id>`).
     pub fn click_extension(&mut self, ext_id: &str) -> bool {
         let key = format!("luau-bar-anchor:{ext_id}");
         if self.click_key(&key) {
@@ -761,8 +686,6 @@ impl HeadlessHarness {
         false
     }
 
-    /// Sends a mouse wheel event at logical viewport point `(x, y)` with Rune-signed deltas
-    /// `(dx, dy)` (`dy > 0` = scroll up, `dy < 0` = scroll down) and settles.
     pub fn scroll_point(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
         self.runtime.pointer_move(x, y);
         self.step(0.016);
@@ -770,7 +693,6 @@ impl HeadlessHarness {
         self.settle();
     }
 
-    /// Sends a mouse wheel event over a Luau bar extension's recorded anchor and settles.
     pub fn scroll_extension(&mut self, ext_id: &str, dx: f32, dy: f32) -> bool {
         let key = format!("luau-bar-anchor:{ext_id}");
         if let Some([x, y, w, h]) = self.element_rect(&key) {
@@ -789,7 +711,6 @@ impl HeadlessHarness {
         false
     }
 
-    /// Drags the primary pointer button from `(x0, y0)` to `(x1, y1)` and settles.
     pub fn drag_points(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
         self.runtime.pointer_move(x0, y0);
         self.step(0.016);
@@ -801,7 +722,6 @@ impl HeadlessHarness {
         self.settle();
     }
 
-    /// Sends a single keyboard key press + release and settles.
     pub fn press_key(&mut self, key: Key) {
         let event = KeyEvent {
             key,
@@ -813,7 +733,6 @@ impl HeadlessHarness {
         self.settle();
     }
 
-    /// Returns the recorded [`LogicalRect`] for a bar extension from `BarAnchorRegistry`.
     #[must_use]
     pub fn anchor_rect(&self, ext_id: &str) -> Option<LogicalRect> {
         let telem = self.telemetry();
@@ -826,37 +745,26 @@ impl HeadlessHarness {
         })
     }
 
-    /// Returns the latest Kylver harness telemetry JSON snapshot (including live post-layout
-    /// `bar_anchors`, `active_popout`, `active_modal`, and `dispatched_actions`).
     #[must_use]
     pub fn telemetry(&self) -> Value {
         self.live_state.snapshot_json()
     }
 
-    /// Returns a reference to the underlying [`ServiceHub`] for mid-test fixture mutations.
     #[must_use]
     pub const fn hub(&self) -> &ServiceHub {
         &self.live_state.hub
     }
 
-    /// Returns the number of Rune draw instances emitted on the latest frame.
     #[must_use]
     pub fn instance_count(&self) -> usize {
         self.runtime.instances.len()
     }
 
-    /// Returns the Rune draw [`rune::render::Instance`] stream emitted on the latest frame.
     #[must_use]
     pub fn instances(&self) -> &[rune::render::Instance] {
         &self.runtime.instances
     }
 
-    /// Rasterizes the current Rune [`rune::render::Instance`] stream, glyph atlas, and image atlas
-    /// into a pure-software RGBA image via [`rune::render::cpu_boot`] and encodes it as PNG bytes
-    /// (zero GPU dependencies, exact Rune shader/instance ABI).
-    ///
-    /// # Errors
-    /// Returns an error if CPU rasterization or PNG encoding fails.
     pub fn render_software_png(&self) -> Result<Vec<u8>> {
         let (canvas, _report) = self.render_software_rgba()?;
         let mut png_bytes = Vec::new();

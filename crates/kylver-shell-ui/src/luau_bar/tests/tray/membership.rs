@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Membership changes must not leave live targets behind a moving clip.
 use super::*;
 
 const NETWORK: &str = "luau-bar:kylver.tray:tray-item:network";

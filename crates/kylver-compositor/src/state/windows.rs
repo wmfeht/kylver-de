@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Wayland `xdg_toplevel` lifecycle (register, unmanage, null-buffer unmap), surface-root
-//! resolution, and window focus/usable-rect helpers on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{
@@ -59,8 +56,6 @@ fn is_surface_modal(wl_surface: &WlSurface) -> bool {
 }
 
 impl KylverState {
-    /// Maximum parent-chain traversal depth when resolving a surface's root across alternating
-    /// `wl_subsurface` and `xdg_popup` ancestors.
     pub(super) const MAX_SURFACE_PARENT_DEPTH: usize = 64;
 
     pub(super) fn focused_window_target(&self) -> Option<FocusTarget> {
@@ -75,9 +70,6 @@ impl KylverState {
             })
     }
 
-    /// Walks alternating `wl_subsurface` parents and `xdg_popup` roots up to
-    /// [`Self::MAX_SURFACE_PARENT_DEPTH`] steps, returning `None` if the parent chain exceeds the
-    /// safety bound.
     #[must_use]
     pub(crate) fn resolve_surface_root(&self, surface: &WlSurface) -> Option<WlSurface> {
         let mut cur = surface.clone();
@@ -99,8 +91,6 @@ impl KylverState {
         None
     }
 
-    /// Resolves the managed [`WindowId`] owning `surface`, walking subsurface parents and
-    /// `xdg_popup` chains up to [`Self::MAX_SURFACE_PARENT_DEPTH`] steps.
     #[must_use]
     pub(crate) fn window_id_for_surface(&self, surface: &WlSurface) -> Option<WindowId> {
         let root = self.resolve_surface_root(surface)?;
@@ -285,8 +275,6 @@ impl KylverState {
                 .is_workspace_key_floating_layout(window.workspace_key())
     }
 
-    /// Only client requests are constrained by tiling. User actions and modal restoration
-    /// dispatch directly, and a client can always undo a user-initiated maximize.
     pub(crate) fn request_client_maximized(&mut self, id: WindowId, maximized: bool) {
         let Some(window) = self.core.window(id) else {
             return;
@@ -393,11 +381,6 @@ impl KylverState {
         expand_size_hints_with_insets(raw_hints, insets)
     }
 
-    /// Registers a native Wayland `xdg_toplevel` as a managed window in `core`, `self.windows`,
-    /// `self.surface_to_window`, and `self.foreign_toplevels`.
-    ///
-    /// Shared by initial-commit registration and the null-buffer remap path so dialog/rule
-    /// classification happens before inserting into `kylver-core` (no transient tiled reflow).
     pub(super) fn register_wayland_toplevel(
         &mut self,
         surface: ToplevelSurface,
@@ -538,13 +521,6 @@ impl KylverState {
         }
     }
 
-    /// Removes a managed Wayland `xdg_toplevel` from `core`, `self.windows`,
-    /// `self.surface_to_window`, foreign toplevel tracking, modal tracking, active popups, pointer
-    /// constraints, stash state, and focus.
-    ///
-    /// Shared by `toplevel_destroyed` and [`Self::unmap_wayland_toplevel`]; returns the removed
-    /// [`ToplevelSurface`] if `wl_id` was currently managed as a Wayland window, or `None` if it
-    /// was already unmanaged.
     pub(super) fn unmanage_wayland_toplevel(
         &mut self,
         wl_id: &ObjectId,
@@ -597,9 +573,6 @@ impl KylverState {
         }
     }
 
-    /// Unmanages a mapped Wayland `xdg_toplevel` after a null-buffer commit
-    /// (`wl_surface.attach(NULL)` + `commit`) while retaining its role object in
-    /// `unmapped_wayland_toplevels` for a future `xdg-shell` remap sequence.
     pub(super) fn unmap_wayland_toplevel(&mut self, surface: &WlSurface) {
         let Some(toplevel) =
             self.unmanage_wayland_toplevel(&surface.id(), "xdg_toplevel unmapped via null buffer")

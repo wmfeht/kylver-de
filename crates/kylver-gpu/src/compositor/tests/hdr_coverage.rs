@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Additional HDR branch coverage tests: HLG `source_max_nits` derivation, non-finite config
-//! sanitization, `PremultipliedOptical` + deferred black trim, signed `set_tf_power` mirroring,
-//! Display-P3 primaries, 10-bit limited range, and Stage 6b `*Srgb` + `Gamma22` targets.
-
 use super::hdr::{create_rgba16f_texture, encode_scene_to_f16};
 use super::*;
 use crate::compositor::{

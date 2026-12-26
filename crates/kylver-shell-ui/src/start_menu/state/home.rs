@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Project the launcher tree, inline Recent folder, and pinned entries onto Home.
-
 use kylver_services::ThemePaletteSummary;
 use kylver_services::launcher::{
     AppBadge, BuiltInMenuRoute, LauncherActionKind, MAX_PIN_SHORTCUT_SLOTS, MenuItem, MenuKind,
@@ -28,19 +26,16 @@ pub struct ShelfDragFinish<'a> {
 }
 
 impl StartMenuState {
-    /// Returns the [`ThemePaletteSummary`] for a theme `preset` slug when available.
     #[must_use]
     pub fn theme_palette_for(&self, preset: &str) -> Option<&ThemePaletteSummary> {
         self.launcher.theme_palettes.get(preset)
     }
 
-    /// Returns `true` when `preset` matches the currently active theme slug or name.
     #[must_use]
     pub fn is_active_theme(&self, preset: &str) -> bool {
         preset == self.active_theme_name || preset == self.look.name
     }
 
-    /// Returns the number of columns in the pinned shelf (`5`).
     #[must_use]
     pub const fn pinned_cols(&self) -> usize {
         SHELF_COLUMNS
@@ -248,13 +243,11 @@ impl StartMenuState {
         )
     }
 
-    /// Returns `true` when the Home left column is currently drilled into a submenu folder.
     #[must_use]
     pub fn is_in_subfolder(&self) -> bool {
         self.menu_folder != "root"
     }
 
-    /// Display heading for the active Home left-column folder.
     #[must_use]
     pub fn menu_folder_title(&self) -> String {
         if self.menu_folder == "root" {
@@ -266,7 +259,6 @@ impl StartMenuState {
         }
     }
 
-    /// Returns the currently highlighted pinned tile when [`HomeFocus::Pinned`] is active.
     #[must_use]
     pub fn previewed_pin(&self) -> Option<&PinnedTile> {
         if matches!(self.mode, ViewMode::Home) && self.home_focus == HomeFocus::Pinned {

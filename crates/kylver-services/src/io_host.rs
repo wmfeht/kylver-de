@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Reusable bounded async/non-blocking I/O helpers for `kylver-shell` and Luau extensions:
-//! HTTP (`ureq` on `spawn_blocking` with TTL disk caching and size bounds), child processes
-//! (stdin + timeout + detached spawn), binary-safe TCP & Unix socket pools with background
-//! readers, and Wayland clipboard (`wl-copy` / `wl-paste`).
-
 mod process;
 mod sockets;
 pub use process::{
@@ -30,12 +25,10 @@ use crate::config::write_file_atomic;
 
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 15_000;
 const MIN_HTTP_TIMEOUT_MS: u64 = 100;
-/// Maximum permitted HTTP request timeout in milliseconds (60 seconds).
 pub const MAX_HTTP_TIMEOUT_MS: u64 = 60_000;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 
-/// Clamps an optional HTTP timeout into `100ms..=MAX_HTTP_TIMEOUT_MS`.
 #[must_use]
 fn clamped_http_timeout(timeout_ms: Option<u64>) -> Duration {
     Duration::from_millis(
@@ -45,37 +38,23 @@ fn clamped_http_timeout(timeout_ms: Option<u64>) -> Duration {
     )
 }
 
-/// Request specification for [`http_get`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpHostRequest {
-    /// Target HTTP or HTTPS URL.
     pub url: String,
-    /// Optional request headers (`name -> value`).
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    /// Optional total request timeout in milliseconds (clamped to `100ms..=MAX_HTTP_TIMEOUT_MS`).
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
 
-/// Response returned by [`http_get`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpHostResponse {
-    /// HTTP numeric status code (e.g. `200`, `404`).
     pub status: u16,
-    /// Decoded UTF-8 response body.
     pub body: String,
-    /// Response headers (`name -> value`).
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
 }
 
-/// Performs an HTTP GET request via `ureq` on `rt`'s blocking thread pool so callers never stall
-/// async workers or the UI thread, enforcing an 8 MiB response body cap.
-///
-/// # Errors
-/// Returns [`ServiceError::Http`] if the transport fails, the response exceeds the size limit,
-/// or the body cannot be read.
 pub async fn http_get(
     rt: &tokio::runtime::Handle,
     req: HttpHostRequest,
@@ -134,7 +113,6 @@ fn http_get_blocking(req: HttpHostRequest) -> Result<HttpHostResponse, ServiceEr
     })
 }
 
-/// Computes a deterministic, filesystem-safe cache key for `url` using 128-bit FNV-1a.
 #[must_use]
 pub fn cache_key_for_url(url: &str) -> String {
     let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
@@ -145,12 +123,6 @@ pub fn cache_key_for_url(url: &str) -> String {
     format!("{hash:032x}")
 }
 
-/// Downloads `url` into `cache_dir` with a `ttl_secs` freshness window, returning the local cached
-/// file path. Uses atomic temp-file + rename writes so concurrent readers never observe partial
-/// downloads, and rejects responses larger than 32 MiB without caching truncated files.
-///
-/// # Errors
-/// Returns [`ServiceError::Http`] or [`ServiceError::Io`] on network, size-limit, or disk errors.
 pub async fn http_download_cached(
     rt: &tokio::runtime::Handle,
     cache_dir: &Path,
@@ -160,10 +132,6 @@ pub async fn http_download_cached(
     http_download_cached_with_limit(rt, cache_dir, url, ttl_secs, MAX_DOWNLOAD_BYTES).await
 }
 
-/// Downloads `url` into `cache_dir` enforcing an explicit maximum response byte limit.
-///
-/// # Errors
-/// Returns [`ServiceError::Http`] if the response exceeds `max_bytes` or the request fails.
 pub async fn http_download_cached_with_limit(
     rt: &tokio::runtime::Handle,
     cache_dir: &Path,

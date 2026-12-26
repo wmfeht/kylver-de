@@ -7,7 +7,6 @@ use kylver_protocol::ipc::{
     OutputSummary, WindowSummary, WorkspaceSnapshot, XkbLayoutEntry,
 };
 
-/// Builds a deterministic [`CompositorSnapshot`] for `profile`.
 #[must_use]
 pub fn build_compositor_snapshot(
     profile: FixtureProfile,

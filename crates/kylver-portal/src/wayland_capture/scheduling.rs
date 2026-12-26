@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! SHM format selection, pool reuse and submission of one in-flight frame per capture.
 use tracing::warn;
 
 use super::*;

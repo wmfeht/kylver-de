@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Anchor the measured stack inside the output's bar-free rectangle.
-
 use kylver_services::{BarDisplayMode, notifications::NotificationAnchor};
 use kylver_shell_core::{BarEdge, LogicalRect, SurfaceContext, surface::bar_edge_span};
 use rune::{El, col};

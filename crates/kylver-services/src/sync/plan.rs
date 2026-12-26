@@ -6,7 +6,6 @@ use kylver_tokens::ThemeTone;
 
 use super::{SyncConfig, SyncRuntimeInputs, SyncService, detect_target, read_allowed_sync_files};
 
-/// One selected target, evaluated against the same configuration in dry runs and live runs.
 pub(super) struct Target<'a> {
     pub id: &'a str,
     pub detected: bool,

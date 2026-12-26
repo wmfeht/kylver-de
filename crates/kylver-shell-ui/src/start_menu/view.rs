@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Kylver-styled Rune Start Menu view built on [`KylverLook`], [`kylver_kit::icons`],
-//! [`kylver_kit::scrollbar::bounded_scroll_with_bar`], and `rune_kit::context_menu`.
-
 use kylver_kit::icons::IconName;
 use kylver_kit::look::{KylverLook, ShellBorderSpec};
 use kylver_kit::panel_ui::scale_text_style;
@@ -62,7 +59,6 @@ pub(crate) fn view_motion(look: &KylverLook) -> rune::Spring {
     }
 }
 
-/// The component host dispatches shell actions but only previews launcher content.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RenderMode {
     Interactive,
@@ -123,7 +119,6 @@ pub(crate) fn omacast_footer_fill(look: &KylverLook) -> Color {
     surface_fill(look, look.bg_raised, look.bg_raised, 0.32)
 }
 
-/// Renders the interactive Kylver Start Menu view for a [`StartMenuState`] Rune runtime.
 pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     state.mark_frame_rendered();
     let look = &state.look;
@@ -170,11 +165,6 @@ pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     root(wrapped, layer)
 }
 
-/// Renders a read/dispatch Start Menu view suitable for [`kylver_shell_core::ShellComponent::view`].
-///
-/// Mirrors the visual layout of [`view`] (search header, five-column Home pin shelf,
-/// Browse/Search lists, and Kylver footer with session controls) while binding interactive
-/// chrome to [`ComponentHost`] and [`ShellAction`].
 pub fn component_view(
     state: &StartMenuState,
     ctx: &SurfaceContext,

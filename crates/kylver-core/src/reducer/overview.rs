@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Global `Mod+O` overview lifecycle (open, close, abrupt close), section collection, filtering,
-//! and application catalog synchronization.
-
 use std::collections::BTreeSet;
 
 use crate::geometry::WindowId;

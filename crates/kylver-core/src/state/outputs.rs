@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Multi-output topology, monitor identity, zero-output limbo, and output geometry helpers on
-//! [`CompositorState`].
-
 use std::collections::BTreeMap;
 
 use kylver_tokens::{MonitorIdentity, MonitorKey, WorkspaceSwitchingMode};

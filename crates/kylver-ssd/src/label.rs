@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! CPU-side Rune overview window label pill compiler and glyph atlas owner.
-//!
-//! Compiles an overview window card's caption pill (app icon badge, semibold ellipsized title,
-//! muted `app_id` subtitle, and optional status badge such as `"Tab 2/3"` or `"Float"`) into
-//! 128-byte [`rune::render::Instance`] records backed by an in-compositor [`rune::text::Atlas`].
-//!
-//! Widths are clamped to [`MIN_LABEL_WIDTH`]..=[`MAX_LABEL_WIDTH`] and quantized to
-//! [`LABEL_WIDTH_BUCKET_PX`] buckets so zoom animations maximize GPU surface and CPU layout cache
-//! hits.
-
 use std::collections::HashMap;
 
 use kylver_core::{Rect, StashSuspendState, WindowId};
@@ -46,58 +36,30 @@ use crate::overview_target::{
     target_strip_width,
 };
 
-/// Default logical height of an overview window label pill in pixels.
 pub const DEFAULT_LABEL_HEIGHT: u32 = 56;
-/// Minimum allowed logical height of an overview window label pill in pixels.
 pub const MIN_LABEL_HEIGHT: u32 = 36;
-/// Maximum allowed logical height of an overview window label pill in pixels.
 pub const MAX_LABEL_HEIGHT: u32 = 96;
-/// Minimum quantized logical width of an overview window label pill in pixels.
 pub const MIN_LABEL_WIDTH: u32 = 120;
-/// Maximum quantized logical width of an overview window label pill in pixels.
 pub const MAX_LABEL_WIDTH: u32 = 420;
-/// Width bucket step in logical pixels for maximizing cache hits during zoom transitions.
 pub const LABEL_WIDTH_BUCKET_PX: u32 = 16;
 
-/// Maximum number of compiled label pills retained in the CPU-side instance cache.
 const MAX_COMPILED_LABEL_CACHE: usize = 128;
-/// Maximum number of compiled overview HUD pills (filter bar + empty state) retained in the
-/// CPU-side instance cache.
 const MAX_COMPILED_HUD_CACHE: usize = 32;
-/// Maximum number of compiled overview section divider headers / empty-workspace hints retained in
-/// the CPU-side instance cache.
 const MAX_COMPILED_SECTION_CACHE: usize = 64;
-/// Maximum number of compiled overview square card frame variants retained in the CPU-side
-/// instance cache.
 const MAX_COMPILED_CARD_FRAME_CACHE: usize = 32;
-/// Maximum number of compiled overview ghost launcher cards retained in the CPU-side instance
-/// cache.
 const MAX_COMPILED_GHOST_CARD_CACHE: usize = 64;
 
-/// Declarative specification of an overview window label pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowLabelSpec {
-    /// Compositor window identifier associated with this label pill.
     pub window_id: WindowId,
-    /// Primary window title text (ellipsized cleanly when wider than the pill).
     pub title: String,
-    /// Secondary Wayland `app_id` or X11 class subtitle.
     pub app_id: String,
-    /// Optional compact right-aligned badge pill (e.g. `"Tab 2/3"` or `"Float"`).
     pub badge: Option<String>,
-    /// Optional compact muted origin tag shown in filtered row mode (e.g. `"WS 2"`,
-    /// `"WS 2 · DP-2"`, `"STASH"`), rendered cleanly in the subtitle row.
     pub origin_badge: Option<String>,
-    /// Optional stash suspension status badge (`Frozen` / `Suspended` / `Active`) rendered
-    /// unoccluded inside the underneath label pill for stashed windows.
     pub stash_status: Option<StashSuspendState>,
-    /// Available logical width in pixels (clamped to `120..=420` and quantized to 16px buckets).
     pub max_width: u32,
-    /// Desired logical pill height in pixels (`0` falls back to [`DEFAULT_LABEL_HEIGHT`]).
     pub height: u32,
-    /// Whether this window card is the active keyboard/overview selection.
     pub selected: bool,
-    /// Whether the pointer is currently hovering this window card.
     pub hovered: bool,
 }
 
@@ -118,21 +80,14 @@ impl Default for WindowLabelSpec {
     }
 }
 
-/// Compiled Rune GPU instance payload for an overview window label pill.
 #[derive(Debug, Clone)]
 pub struct CompiledWindowLabel {
-    /// Quantized logical pill width in pixels.
     pub width: u32,
-    /// Effective logical pill height in pixels.
     pub height: u32,
-    /// Deterministic 64-bit content hash for skipping redundant GPU redraws.
     pub cache_key: u64,
-    /// Direct 128-byte Rune GPU instances referencing the engine's shared glyph [`Atlas`].
     pub instances: Vec<Instance>,
 }
 
-/// Quantizes `max_width` into `[MIN_LABEL_WIDTH, MAX_LABEL_WIDTH]` using [`LABEL_WIDTH_BUCKET_PX`]
-/// steps without exceeding `max_width` when `max_width >= MIN_LABEL_WIDTH`.
 #[must_use]
 pub const fn quantize_label_width(max_width: u32) -> u32 {
     let clamped = if max_width < MIN_LABEL_WIDTH {
@@ -147,8 +102,6 @@ pub const fn quantize_label_width(max_width: u32) -> u32 {
     MIN_LABEL_WIDTH + bucket_offset
 }
 
-/// Normalizes a requested label height into `[MIN_LABEL_HEIGHT, MAX_LABEL_HEIGHT]`, mapping `0`
-/// to [`DEFAULT_LABEL_HEIGHT`].
 #[must_use]
 pub const fn normalize_label_height(height: u32) -> u32 {
     if height == 0 {
@@ -162,7 +115,6 @@ pub const fn normalize_label_height(height: u32) -> u32 {
     }
 }
 
-/// Computes the deterministic 64-bit FNV-1a cache key for a label pill's visual content and styling.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -292,7 +244,6 @@ impl Default for LabelViewState {
     }
 }
 
-/// Borrow the input until a cache miss requires an owned Rune view.
 #[derive(Clone, Copy)]
 enum OverviewView<'a> {
     FilterBar(&'a OverviewFilterBarSpec),
@@ -395,7 +346,6 @@ impl ViewKey {
     }
 }
 
-/// Each payload type owns a separate cache budget on the shared atlas.
 trait CompiledView: Clone {
     const LIMIT: usize;
     fn cache(compiler: &mut LabelCompiler) -> &mut HashMap<u64, Self>;
@@ -490,9 +440,6 @@ impl CompiledView for CompiledOverviewGhostCard {
     }
 }
 
-/// CPU-only Rune overview chrome compiler owning the shared in-compositor glyph [`Atlas`] and
-/// bounded compiled-instance caches for window label pills, section headers, square card frames,
-/// and overview HUD surfaces.
 pub(crate) struct LabelCompiler {
     // Keep the large Rune runtime off the stack when moving compositor startup state.
     runtime: Box<Runtime<LabelViewState>>,
@@ -536,7 +483,6 @@ impl LabelCompiler {
         }
     }
 
-    /// Returns a shared reference to the CPU-rasterized Rune glyph and icon [`Atlas`].
     pub(crate) fn glyph_atlas(&self) -> &Atlas {
         &self.runtime.text.atlas
     }
@@ -653,8 +599,6 @@ impl LabelCompiler {
         self.runtime.instances.clone()
     }
 
-    /// Compiles `spec` against `look` at `theme_revision`, reusing cached instances whenever the
-    /// content hash and atlas epoch match.
     pub(crate) fn compile(
         &mut self,
         spec: &WindowLabelSpec,
@@ -711,7 +655,6 @@ impl LabelCompiler {
         )
     }
 
-    /// Compiles an overview live-filter bar pill on the shared Rune runtime and glyph atlas.
     pub(crate) fn compile_overview_filter_bar(
         &mut self,
         spec: &OverviewFilterBarSpec,
@@ -748,7 +691,6 @@ impl LabelCompiler {
         compiled
     }
 
-    /// Compiles an overview empty-state HUD pill on the shared Rune runtime and glyph atlas.
     pub(crate) fn compile_overview_empty_state(
         &mut self,
         spec: &OverviewEmptyStateSpec,
@@ -804,7 +746,6 @@ impl LabelCompiler {
         compiled
     }
 
-    /// Compiles an overview section divider header on the shared Rune runtime and glyph atlas.
     pub(crate) fn compile_overview_section_header(
         &mut self,
         spec: &OverviewSectionHeaderSpec,
@@ -814,8 +755,6 @@ impl LabelCompiler {
         self.compile_overview(OverviewView::SectionHeader(spec), look, theme_revision)
     }
 
-    /// Compiles the compact inline empty-workspace hint strip on the shared Rune runtime and
-    /// glyph atlas.
     pub(crate) fn compile_overview_empty_hint(
         &mut self,
         (width, kind): (u32, OverviewEmptyHintKind),
@@ -829,8 +768,6 @@ impl LabelCompiler {
         )
     }
 
-    /// Compiles a uniform square overview card frame variant on the shared Rune runtime and
-    /// glyph atlas.
     pub(crate) fn compile_overview_card_frame(
         &mut self,
         spec: &OverviewCardFrameSpec,
@@ -840,8 +777,6 @@ impl LabelCompiler {
         self.compile_overview(OverviewView::CardFrame(spec), look, theme_revision)
     }
 
-    /// Compiles a uniform square overview ghost launcher card on the shared Rune runtime and
-    /// glyph atlas.
     pub(crate) fn compile_overview_ghost_card(
         &mut self,
         spec: &OverviewGhostCardSpec,

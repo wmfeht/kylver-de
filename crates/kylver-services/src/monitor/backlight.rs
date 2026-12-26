@@ -2,13 +2,11 @@
 
 use super::*;
 
-/// Reads the current primary backlight status from `/sys/class/backlight`.
 #[must_use]
 pub fn read_backlight_status() -> BacklightStatus {
     read_backlight_status_in(Path::new(SYSFS_BACKLIGHT_ROOT))
 }
 
-/// Deterministic helper reading backlight status from `root`.
 #[must_use]
 pub fn read_backlight_status_in(root: &Path) -> BacklightStatus {
     let Some((name, dev_dir)) = find_primary_backlight_device(root) else {
@@ -35,24 +33,10 @@ pub fn read_backlight_status_in(root: &Path) -> BacklightStatus {
     }
 }
 
-/// Sets backlight brightness to `percent` (clamped to `1..=100`).
-///
-/// Tries direct sysfs write first and falls back to `brightnessctl set <pct>%` if sysfs is
-/// root-owned. Returns the resulting [`BacklightStatus`].
-///
-/// # Errors
-/// Returns an error message if no backlight device exists or neither sysfs nor `brightnessctl`
-/// succeeded.
 pub fn set_backlight_percent(percent: u32) -> Result<BacklightStatus, String> {
     set_backlight_percent_in(Path::new(SYSFS_BACKLIGHT_ROOT), percent)
 }
 
-/// Deterministic helper setting the primary backlight inside `root` to `percent` (`1..=100`).
-///
-/// Falls back to `brightnessctl` only when `root` is the live `/sys/class/backlight` directory.
-///
-/// # Errors
-/// Returns an error message if no backlight device exists in `root` or writing fails.
 pub fn set_backlight_percent_in(root: &Path, percent: u32) -> Result<BacklightStatus, String> {
     let clamped = percent.clamp(1, 100);
     let Some((name, dev_dir)) = find_primary_backlight_device(root) else {
@@ -102,19 +86,10 @@ pub(super) fn set_backlight_device_percent_in(
     })
 }
 
-/// Adjusts backlight brightness relatively by `delta_percent` (clamped to `1..=100`).
-///
-/// # Errors
-/// Returns an error if no backlight device is available or updating brightness fails.
 pub fn adjust_backlight_percent(delta_percent: i32) -> Result<BacklightStatus, String> {
     adjust_backlight_percent_in(Path::new(SYSFS_BACKLIGHT_ROOT), delta_percent)
 }
 
-/// Deterministic helper adjusting the primary backlight inside `root` relatively by
-/// `delta_percent` (clamped to `1..=100`).
-///
-/// # Errors
-/// Returns an error if no backlight device is available in `root` or updating brightness fails.
 pub fn adjust_backlight_percent_in(
     root: &Path,
     delta_percent: i32,

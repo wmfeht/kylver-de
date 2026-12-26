@@ -1,10 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.clipboard/view.luau
--- Pure declarative ViewNode builders for the 680px framed-card Clipboard History
--- modal and optional compact bar icon button.
-
 export type ClipboardItem = {
 	id: string,
 	entry_type: "text" | "image",
@@ -52,9 +48,7 @@ local SEARCH_GLYPH = ""
 local PIN_GLYPH = "󰐃"
 local IMAGE_FALLBACK_GLYPH = "󰋩"
 
---------------------------------------------------------------------------------
 -- Shared Pure UTF-8, Path Sanitization & Formatting Helpers
---------------------------------------------------------------------------------
 
 function View.sanitize_image_path(raw: string): string?
 	local leading = string.gsub(raw, "^%s+", "")
@@ -377,9 +371,7 @@ local function build_detail_meta(entry: ClipboardItem): string
 	return table.concat(parts, " · ")
 end
 
---------------------------------------------------------------------------------
 -- Optional Bar Widget Renderer (Horizontal & Vertical Bars)
---------------------------------------------------------------------------------
 
 function View.render_bar(state: ClipboardState, monitor_ctx: any): ViewNode
 	local is_vertical = type(monitor_ctx) == "table" and monitor_ctx.vertical == true
@@ -395,9 +387,7 @@ function View.render_bar(state: ClipboardState, monitor_ctx: any): ViewNode
 	})
 end
 
---------------------------------------------------------------------------------
 -- 680px Framed-Card Modal Renderer
---------------------------------------------------------------------------------
 
 function View.row_key(index: number, id: string): string
 	return "clipboard-row:" .. tostring(index) .. ":" .. id

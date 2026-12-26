@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end Wayland `zwp_text_input_v3` and `wl_touch` integration tests for
-//! `kylver-shell-core` (`WaylandShellClient` / `WaylandShellState` + `CpuPanelRuntime`).
-//!
-//! Uses a lightweight in-process Wayland binary wire server over `UnixStream::pair()` so every
-//! test exercises real `wayland-client` socket framing, double-buffered `zwp_text_input_v3`
-//! `preedit_string`/`commit_string`/`delete_surrounding_text`/`done` delivery, `set_content_type`
-//! transitions for secure password fields (`has_secure_focus()`), and `wl_touch` tap/scroll/cancel
-//! forwarding into `CpuPanelRuntime` with zero extra crate dependencies and zero host env access.
-
 use std::os::unix::net::UnixStream;
 
 use kylver_protocol::shm_ring::PanelGlassSpec;
@@ -140,9 +131,7 @@ impl ShellHarness {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Realistic StartMenu-style search box + secure password + touch panel model
-// ---------------------------------------------------------------------------
 
 type LauncherRuntime = CpuPanelRuntime<LauncherInputState>;
 
@@ -270,10 +259,8 @@ fn route_wayland_events_to_runtime(
         .expect("step launcher frame");
 }
 
-// ===========================================================================
 // Test 1: Double-buffered `zwp_text_input_v3` Japanese Preedit & Commit into
 //         StartMenu Search Box (`TextEdit`)
-// ===========================================================================
 
 #[test]
 fn wayland_text_input_v3_delivers_japanese_preedit_and_commit_into_search_box() {
@@ -386,9 +373,7 @@ fn check_buffered_preedit(harness: &mut ShellHarness, rt: &mut LauncherRuntime) 
     );
 }
 
-// ===========================================================================
 // Test 2: `delete_surrounding_text` -> `done` UTF-8 Boundary Safety & Order
-// ===========================================================================
 
 #[test]
 fn wayland_text_input_v3_delete_surrounding_text_is_utf8_safe_and_preserves_password() {
@@ -493,10 +478,8 @@ fn check_password_delete(harness: &mut ShellHarness, rt: &mut LauncherRuntime) {
     );
 }
 
-// ===========================================================================
 // Test 3: Secure Password Focus (`has_secure_focus() == true`) Emits
 //         `ContentHint::SensitiveData` + `ContentPurpose::Password` & Restores
-// ===========================================================================
 
 #[test]
 fn wayland_text_input_v3_emits_password_content_type_when_secure_field_focused_and_restores_normal()
@@ -624,10 +607,8 @@ fn restore_search_focus(harness: &mut ShellHarness, rt: &mut LauncherRuntime) {
     );
 }
 
-// ===========================================================================
 // Test 4: `wl_touch` Tap, Scroll Drag, and Cancel Forwarding into
 //         `CpuPanelRuntime`
-// ===========================================================================
 
 #[test]
 fn wayland_wl_touch_tap_motion_and_cancel_forward_into_cpu_panel_runtime() {

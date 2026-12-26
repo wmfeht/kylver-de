@@ -109,13 +109,10 @@ pub(super) fn cleanup<'a>(
     }
 }
 
-/// Maximum image width or height accepted when probing header dimensions.
 const MAX_PROBED_IMAGE_DIMENSION: u32 = 65_536;
 
-/// Maximum allocation budget for header-only image dimension probing (4 MiB).
 const MAX_HEADER_PROBE_ALLOC_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Maximum header prefix bytes read from disk when backfilling missing image metadata (256 KiB).
 const MAX_DISK_HEADER_PROBE_BYTES: usize = 256 * 1024;
 
 fn image_format_for_mime(mime: &str) -> Option<image::ImageFormat> {
@@ -130,8 +127,6 @@ fn image_format_for_mime(mime: &str) -> Option<image::ImageFormat> {
     }
 }
 
-/// Extracts image dimensions from header bytes only (without full pixel decode) under strict
-/// [`image::Limits`], returning `None` for unrecognized, truncated, corrupt, or zero-sized inputs.
 pub(super) fn extract_image_dimensions(bytes: &[u8], mime: Option<&str>) -> Option<(u32, u32)> {
     if bytes.is_empty() {
         return None;
@@ -158,8 +153,6 @@ pub(super) fn extract_image_dimensions(bytes: &[u8], mime: Option<&str>) -> Opti
     Some((width, height))
 }
 
-/// Backfills missing `size_bytes` and header-only `width`/`height` for existing regular image
-/// blobs stored directly inside `image_dir`.
 pub(super) fn backfill_image_metadata(entries: &mut [ClipboardEntry], image_dir: &Path) {
     let canonical_dir = image_dir
         .canonicalize()

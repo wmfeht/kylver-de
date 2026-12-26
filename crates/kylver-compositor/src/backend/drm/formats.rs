@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! DRM/GBM scanout format & modifier negotiation, plane capability queries, and dmabuf helpers.
-
 use kylver_gpu::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ARGB8888,
     DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
@@ -35,7 +33,6 @@ use tracing::{debug, info, warn};
 
 use super::{PREFERRED_HDR_SCANOUT_FOURCCS, PREFERRED_SCANOUT_FOURCCS};
 
-/// Negotiated GBM swapchain pixel format and modifier list for a KMS primary plane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ScanoutFormatSelection {
     pub(super) fourcc: Fourcc,
@@ -130,7 +127,6 @@ pub(super) fn collect_primary_plane_formats(plane_info: &PlaneInfo) -> Vec<Scano
         .collect()
 }
 
-/// Returns `true` if `fourcc` carries an alpha channel suitable for KMS overlay blending.
 const fn fourcc_has_alpha(fourcc: u32) -> bool {
     matches!(
         fourcc,
@@ -159,7 +155,6 @@ fn format_supports_overlay_alpha(fmt: &ScanoutFormatModifier) -> bool {
     })
 }
 
-/// Builds an [`OverlayPlaneCaps`] descriptor from a plane's index and supported DRM formats.
 pub(super) fn build_overlay_plane_caps(
     plane_index: usize,
     formats: Vec<ScanoutFormatModifier>,
@@ -172,7 +167,6 @@ pub(super) fn build_overlay_plane_caps(
     }
 }
 
-/// Extracts hardware overlay plane handles and [`OverlayPlaneCaps`] from `DrmSurface::planes().overlay`.
 pub(super) fn extract_overlay_planes(
     planes: &[PlaneInfo],
 ) -> (Vec<plane::Handle>, Vec<OverlayPlaneCaps>) {
@@ -209,14 +203,6 @@ pub(super) fn query_primary_plane_in_fence_support(drm_surface: &DrmSurface) -> 
     })
 }
 
-/// Probes whether `plane` exposes a mutable DRM `"rotation"` bitmask property for hardware KMS
-/// plane rotation.
-///
-/// Legacy KMS surfaces and planes lacking a mutable `"rotation"` bitmask property return only
-/// `[OutputTransform::Normal]` so callers fall back to pre-rotating in
-/// [`crate::backend::scene::StageBSceneHost`] or
-/// [`crate::cursor_theme::CursorSprite::transformed`] instead of triggering Smithay's
-/// `Error::UnknownProperty`.
 pub(super) fn query_plane_supported_transforms(
     drm_surface: &DrmSurface,
     plane: plane::Handle,
@@ -247,12 +233,10 @@ pub(super) fn query_plane_supported_transforms(
     }
 }
 
-/// Extracts a Smithay-free [`DrmNodeId`] (`major`, `minor`) from a Smithay [`DrmNode`].
 pub(super) fn drm_node_id_from_drm_node(node: DrmNode) -> DrmNodeId {
     DrmNodeId::new(i64::from(node.major()), i64::from(node.minor()))
 }
 
-/// Extracts a Smithay-free [`DrmNodeId`] (`major`, `minor`) from a raw Linux `dev_t` (`st_rdev`).
 #[cfg_attr(
     not(test),
     expect(
@@ -264,8 +248,6 @@ pub(super) fn drm_node_id_from_rdev(dev_id: u64) -> DrmNodeId {
     DrmNodeId::new(i64::from(dev_major(dev_id)), i64::from(dev_minor(dev_id)))
 }
 
-/// Returns the opaque counterpart of an alpha DRM FourCC (e.g. `AR24 -> XR24`, `AB30 -> XB30`,
-/// `AR30 -> XR30`, `AB4H -> XB4H`).
 pub(super) const fn opaque_fourcc(fourcc: Fourcc) -> Fourcc {
     match fourcc {
         Fourcc::Argb8888 => Fourcc::Xrgb8888,
@@ -277,7 +259,6 @@ pub(super) const fn opaque_fourcc(fourcc: Fourcc) -> Fourcc {
     }
 }
 
-/// Returns the pair of DRM FourCCs sharing the same underlying Vulkan format.
 pub(super) const fn fourcc_family_codes(fourcc: Fourcc) -> [u32; 2] {
     match fourcc {
         Fourcc::Argb8888 | Fourcc::Xrgb8888 => [DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888],
@@ -295,10 +276,8 @@ pub(super) const fn fourcc_family_codes(fourcc: Fourcc) -> [u32; 2] {
     }
 }
 
-/// Linux DRM format modifier vendor prefix for Intel (`DRM_FORMAT_MOD_VENDOR_INTEL`).
 const DRM_FORMAT_MOD_VENDOR_INTEL: u64 = 0x01;
 
-/// Encodes an Intel DRM format modifier (`fourcc_mod_code(INTEL, val)` from `drm_fourcc.h`).
 pub(super) const fn intel_drm_modifier(val: u64) -> u64 {
     (DRM_FORMAT_MOD_VENDOR_INTEL << 56) | (val & 0x00ff_ffff_ffff_ffff)
 }
@@ -317,18 +296,6 @@ pub(super) const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC: u64 = intel_drm_modifier
 pub(super) const I915_FORMAT_MOD_4_TILED_LNL_CCS: u64 = intel_drm_modifier(16);
 pub(super) const I915_FORMAT_MOD_4_TILED_BMG_CCS: u64 = intel_drm_modifier(17);
 
-/// Returns `true` if `modifier` is an Intel i915/Xe Color Control Surface (CCS) compressed DRM
-/// format modifier.
-///
-/// Intel CCS modifiers consume extra display-engine bandwidth and DDB blocks; allocating
-/// compositor scanout swapchains with CCS can starve multi-monitor setups and leave a third
-/// monitor black on Intel iGPUs (matching upstream niri `e261b641`).
-///
-/// `drm-fourcc 2.2.0` only defines named `Modifier` variants for `I915_y_tiled_ccs`,
-/// `I915_y_tiled_gen12_rc_ccs`, and `I915_y_tiled_gen12_mc_ccs`, mapping newer Gen12+/DG2/MTL/
-/// LNL/BMG CCS codes to `Modifier::Unrecognized(u64)`. Matching the canonical `drm_fourcc.h`
-/// `u64` codes covers every Intel CCS modifier while preserving non-CCS Intel tiling modifiers
-/// (`X_TILED`, `Y_TILED`, `Yf_TILED`, `4_TILED`), other vendors (AMD/NVIDIA/etc.), and `LINEAR`.
 pub(super) const fn is_intel_ccs_modifier(modifier: u64) -> bool {
     matches!(
         modifier,
@@ -348,10 +315,6 @@ pub(super) const fn is_intel_ccs_modifier(modifier: u64) -> bool {
     )
 }
 
-/// Negotiates scanout format & modifiers for either SDR (`hdr_enabled == false`, falling back to
-/// linear `XR24` on software rasterizers) or strict 10-bit PQ HDR (`hdr_enabled == true`,
-/// requiring `supports_dmabuf_export` and returning `None` if no 10-bit PQ format overlaps — never
-/// degrading HDR to 8-bit `XR24`).
 pub(super) fn negotiate_scanout_format_for_hdr(
     primary_plane_formats: &[ScanoutFormatModifier],
     vulkan_modifiers: &[DrmFormatModifier],
@@ -382,12 +345,6 @@ pub(super) fn negotiate_scanout_format_for_hdr(
     ccs_only_fallback
 }
 
-/// Pure DRM/GBM scanout swapchain format and modifier negotiation across KMS primary plane
-/// capabilities and Vulkan renderable `(fourcc, modifier)` pairs.
-///
-/// Excludes Intel i915/Xe CCS compressed modifiers from the preferred scanout swapchain set so
-/// multi-monitor Intel iGPU setups do not exhaust display-engine bandwidth; falls back to CCS
-/// modifiers only in the degenerate case where no preferred FourCC shares any non-CCS modifier.
 pub(super) fn negotiate_scanout_format(
     primary_plane_formats: &[ScanoutFormatModifier],
     vulkan_modifiers: &[DrmFormatModifier],

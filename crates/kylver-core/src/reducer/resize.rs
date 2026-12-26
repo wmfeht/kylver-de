@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded interval clamping, stack-divider sizing math, and keyboard resize actions.
-
 use crate::geometry::{Rect, WindowId, WindowSizeHints};
 use crate::layout_contract::LayoutEvent;
 use crate::layout_engine::LayoutWindow;
@@ -14,14 +12,12 @@ use crate::state::{
 use super::ctx::ReduceCtx;
 use super::layout_apply;
 
-/// Current and target scalar values for bounded interval clamping.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScalarStep {
     pub(crate) current: f32,
     pub(crate) target: f32,
 }
 
-/// Hard, minimum-hint, and optional maximum-hint interval bounds for scalar clamping.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BoundedInterval {
     pub(crate) hard_lo: f32,
@@ -32,7 +28,6 @@ pub(crate) struct BoundedInterval {
     pub(crate) soft_max_hi: Option<f32>,
 }
 
-/// Parameters for clamping a stack divider's upper window weight against both neighbors' size hints.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StackDividerClamp {
     pub(crate) upper_hints: WindowSizeHints,
@@ -60,8 +55,6 @@ struct TiledResizeRequest {
     delta: (f32, f32),
 }
 
-/// Clamps `target` within `bounds` (`hard_lo..=hard_hi`) while honoring higher-priority minimum
-/// bounds and optional maximum bounds without ever panicking on inverted bounds (`lo > hi`).
 pub(crate) fn clamp_bounded_value(step: ScalarStep, bounds: BoundedInterval) -> f32 {
     if bounds.hard_lo >= bounds.hard_hi {
         return bounds.hard_lo;

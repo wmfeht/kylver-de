@@ -1,18 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Reactive background `tokio` + `notify` + `zbus` service bus, D-Bus desktop services, and
-//! pure-Rust launcher providers for `kylver-shell`.
-//!
-//! Coordinates live compositor state snapshots (pushed from `kylver_shell_v1.state_snapshot`),
-//! layered TOML themes (`kylver-tokens`), wall-clock ticks, `shell.toml` hot-reload, XDG icon
-//! lookup caching, native launcher providers (`.desktop` apps, open windows,
-//! `recently-used.xbel`, `pins.toml`, built-in menu tree, and ranked search), and Slice 2 D-Bus &
-//! desktop services (SNI/DBusMenu tray, PipeWire/WirePlumber audio, NetworkManager, UPower +
-//! PowerProfilesDaemon, BlueZ, MPRIS2 media, `org.freedesktop.Notifications` daemon, Fcitx5,
-//! clipboard history, idle inhibition, IANA timezone/solar/lunar helpers, bounded HTTP/process
-//! I/O, bounded image thumbnails, and sandboxed external theme & settings sync) without linking
-//! GPU, Smithay, or Rune crates.
-
 pub mod autostart;
 pub mod bluetooth;
 pub mod calibration;
@@ -254,61 +241,42 @@ pub use hub::{
     annotated_output_path, build_annotate_command, resolve_shell_decoration_from_roots,
 };
 
-/// Errors returned by `kylver-services` operations.
 #[derive(Debug, Error)]
 pub enum ServiceError {
-    /// Underlying filesystem or OS I/O error.
     #[error("service I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// JSON serialization or deserialization failure.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
-    /// TOML deserialization failure.
     #[error("TOML parse error: {0}")]
     Toml(#[from] toml::de::Error),
-    /// TOML serialization failure.
     #[error("TOML serialize error: {0}")]
     TomlSerialize(#[from] toml::ser::Error),
-    /// Theme token parsing or validation error.
     #[error("theme token error: {0}")]
     Token(#[from] kylver_tokens::TokenError),
-    /// Filesystem watcher initialization error.
     #[error("filesystem watcher error: {0}")]
     Watch(String),
-    /// Configuration validation or lookup error.
     #[error("configuration error: {0}")]
     Config(String),
-    /// Launcher provider or action error.
     #[error("launcher error: {0}")]
     Launcher(String),
-    /// Subprocess spawn failure.
     #[error("failed to spawn `{command}`: {source}")]
     Spawn {
-        /// Command line that failed to spawn.
         command: String,
-        /// Underlying OS spawn error.
         #[source]
         source: std::io::Error,
     },
-    /// Raster icon decoding error.
     #[error("image decode error: {0}")]
     Image(String),
-    /// D-Bus connection, proxy, or method call failure.
     #[error("D-Bus error: {0}")]
     Dbus(String),
-    /// HTTP request or download failure.
     #[error("HTTP error: {0}")]
     Http(String),
-    /// Invalid arguments passed to a service action or host helper.
     #[error("invalid arguments: {0}")]
     InvalidArgs(String),
-    /// Operation failed due to missing OS or sysfs permissions.
     #[error("permission denied: {0}")]
     PermissionDenied(String),
 }
 
-/// Discovers `.luau` window decoration packs from the standard XDG / install search roots and
-/// evaluates the focused [`ShellDecorationSnapshot`] matching `tokens`.
 #[must_use]
 pub fn resolve_default_shell_decoration(tokens: &SemanticTokens) -> ShellDecorationSnapshot {
     resolve_shell_decoration_from_roots(

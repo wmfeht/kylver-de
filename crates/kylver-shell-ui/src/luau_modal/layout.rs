@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Modal geometry, chrome and positioning.
 use crate::luau_renderer::RenderViewCtx;
 use kylver_kit::panel_ui::panel_card_frame_with_effects;
 use kylver_luau::{ModalChrome, ModalPlacement, ModalSpec};
@@ -62,11 +61,6 @@ pub(super) fn resolve_modal_constraints(
     }
 }
 
-/// Computes the output-local modal frame rectangle for `spec` on `output_size`.
-///
-/// When `spec.width` or `spec.height` is omitted, that dimension resolves to the maximum allowed
-/// envelope from `max_width_fraction` / `max_height_fraction` so unsized modals (such as frameless
-/// carousels) are not constrained to an undersized fixed fallback.
 #[must_use]
 pub fn resolve_modal_rect(spec: &ModalSpec, output_size: (f32, f32)) -> LogicalRect {
     let c = resolve_modal_constraints(spec, output_size);

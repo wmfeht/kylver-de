@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Keyboard backlight reads and bounded adjustments.
-
 use kylver_luau::{HostError, HostResult};
 use kylver_services::ShellSnapshot;
 use serde_json::Value;

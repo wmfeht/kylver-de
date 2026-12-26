@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Smithay touch contacts, frames and pinch gestures.
-
 use smithay::backend::input::{
     AbsolutePositionEvent, Event, GestureBeginEvent, GestureEndEvent, GesturePinchBeginEvent,
     GesturePinchEndEvent, GesturePinchUpdateEvent, InputEvent, TouchCancelEvent, TouchDownEvent,
@@ -11,13 +9,11 @@ use winit::event::TouchPhase;
 
 use super::adapter::{NestedEvent, NestedInputBackend, NestedInputDevice};
 
-/// Maps a `winit` touch finger identifier (`u64`) to a Smithay [`TouchSlot`].
 #[must_use]
 pub fn winit_touch_id_to_slot(id: u64) -> TouchSlot {
     TouchSlot::from(Some((id & (u32::MAX as u64)) as u32))
 }
 
-/// Translated touch down or touch motion event for [`NestedInputBackend`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NestedTouchPositionEvent {
     pub(super) time_us: u64,
@@ -65,7 +61,6 @@ impl AbsolutePositionEvent<NestedInputBackend> for NestedTouchPositionEvent {
 impl TouchDownEvent<NestedInputBackend> for NestedTouchPositionEvent {}
 impl TouchMotionEvent<NestedInputBackend> for NestedTouchPositionEvent {}
 
-/// Translated touch contact release event for [`NestedInputBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NestedTouchUpEvent {
     pub(super) time_us: u64,
@@ -90,7 +85,6 @@ impl TouchEvent<NestedInputBackend> for NestedTouchUpEvent {
 
 impl TouchUpEvent<NestedInputBackend> for NestedTouchUpEvent {}
 
-/// Translated touch cancellation event for [`NestedInputBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NestedTouchCancelEvent {
     pub(super) time_us: u64,
@@ -115,7 +109,6 @@ impl TouchEvent<NestedInputBackend> for NestedTouchCancelEvent {
 
 impl TouchCancelEvent<NestedInputBackend> for NestedTouchCancelEvent {}
 
-/// Translated touch frame terminator event for [`NestedInputBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NestedTouchFrameEvent {
     pub(super) time_us: u64,
@@ -133,7 +126,6 @@ impl Event<NestedInputBackend> for NestedTouchFrameEvent {
 
 impl TouchFrameEvent<NestedInputBackend> for NestedTouchFrameEvent {}
 
-/// Translated pinch-gesture begin event for [`NestedInputBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NestedGesturePinchBeginEvent {
     pub(super) time_us: u64,
@@ -158,7 +150,6 @@ impl GestureBeginEvent<NestedInputBackend> for NestedGesturePinchBeginEvent {
 
 impl GesturePinchBeginEvent<NestedInputBackend> for NestedGesturePinchBeginEvent {}
 
-/// Translated pinch-gesture update event for [`NestedInputBackend`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NestedGesturePinchUpdateEvent {
     pub(super) time_us: u64,
@@ -193,7 +184,6 @@ impl GesturePinchUpdateEvent<NestedInputBackend> for NestedGesturePinchUpdateEve
     }
 }
 
-/// Translated pinch-gesture end/cancel event for [`NestedInputBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NestedGesturePinchEndEvent {
     pub(super) time_us: u64,

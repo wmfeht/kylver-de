@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Explicit sync (`wp_linux_drm_syncobj_v1`) timeline point collection, acquire waits, release
-//! fence attachment, and calloop blocker/security-context source registration.
-
 use std::{collections::HashSet, os::fd::OwnedFd};
 
 use kylver_core::OutputId;
@@ -144,9 +141,6 @@ fn push_windows_for_output_roots(
     }
 }
 
-/// Collects and consumes committed [`SurfaceSyncPoints`] across live client surfaces sampled
-/// during a composited DRM frame for `output_id` (windows on that output, subsurfaces,
-/// `xdg_popup`s, override-redirect windows, and cursor/DnD icon when the pointer is on it).
 pub(super) fn collect_composited_explicit_sync_points_for_output(
     state: &KylverState,
     output_id: OutputId,
@@ -165,8 +159,6 @@ pub(super) fn collect_composited_explicit_sync_points_for_output(
     collect_sync_points_from_roots(&root_surfaces, &mut visited)
 }
 
-/// Collects and consumes committed [`SurfaceSyncPoints`] across all live client surfaces sampled
-/// during a composited DRM frame (retained for unit tests).
 #[cfg(test)]
 pub(super) fn collect_composited_explicit_sync_points(
     state: &KylverState,
@@ -209,12 +201,6 @@ fn collect_sync_points_from_roots(
     sync_points
 }
 
-/// Collects root surfaces (and popups) for inactive-workspace windows partitioned into
-/// `(regular_inactive_roots, stashed_roots)`.
-///
-/// When `include_actively_captured` is `false`, actively captured off-workspace windows are
-/// skipped so their release timeline points remain unsignaled until offscreen capture has sampled
-/// their committed buffers.
 pub(super) fn collect_inactive_workspace_explicit_sync_roots_partitioned(
     state: &KylverState,
     include_actively_captured: bool,
@@ -240,8 +226,6 @@ pub(super) fn collect_inactive_workspace_explicit_sync_roots_partitioned(
     (regular_roots, stashed_roots)
 }
 
-/// Collects root surfaces (and popups) for inactive-workspace windows whose explicit-sync
-/// release points should be signaled.
 #[cfg(test)]
 pub(super) fn collect_inactive_workspace_explicit_sync_roots(
     state: &KylverState,
@@ -256,10 +240,6 @@ pub(super) fn collect_inactive_workspace_explicit_sync_roots(
     regular_roots
 }
 
-/// Immediately drains and signals explicit-sync release points committed by windows on inactive
-/// workspaces across all outputs (which are not composited this frame but still receive
-/// `wl_surface.frame` callbacks and present Vulkan swapchain images), preventing off-screen
-/// Vulkan/GPUI clients from stalling or timing out on `vkAcquireNextImageKHR`.
 pub(super) fn signal_inactive_workspace_explicit_sync_points(
     state: &KylverState,
     include_actively_captured: bool,
@@ -311,8 +291,6 @@ fn collect_release_points_preserving_acquire(
     release_points
 }
 
-/// Immediately drains and signals all committed explicit-sync release points across all windows
-/// while the DRM session is paused on another VT so background Vulkan clients never stall.
 pub(super) fn signal_all_surface_explicit_sync_points(state: &KylverState) {
     let mut roots = Vec::new();
     for managed in state.windows.values() {
@@ -346,8 +324,6 @@ fn signal_surface_tree_explicit_sync_points(roots: &[WlSurface]) {
     signal_all_client_releases(&pending);
 }
 
-/// Imports every client acquire timeline point's `SYNC_FD` into pooled `explicit_sync` semaphores
-/// ready to be staged directly onto the frame's `wgpu::Queue::submit` call.
 pub(super) fn prepare_composited_acquire_waits(
     explicit_sync: &mut ExplicitSyncPool,
     client_syncs: &[SurfaceSyncPoints],
@@ -394,9 +370,6 @@ fn import_single_acquire_wait(
     Ok((!handle.is_noop()).then_some(handle))
 }
 
-/// Duplicates `master_fd` and attaches it to every client surface's explicit-sync release timeline
-/// point via `PendingReleaseSyncQueue` (non-blocking), falling back to immediate signaling per
-/// surface if `dup` or syncobj import fails.
 pub(super) fn attach_release_sync_fd_to_clients(
     pending_release_syncs: &mut PendingReleaseSyncQueue,
     client_syncs: Vec<SurfaceSyncPoints>,
@@ -429,8 +402,6 @@ pub(super) fn attach_release_sync_fd_to_clients(
     }
 }
 
-/// Signals a compositor release semaphore after compositing and attaches the resulting `SYNC_FD` to
-/// every client surface's release timeline point via `PendingReleaseSyncQueue` (never blocking).
 pub(super) fn attach_composited_release_syncs(
     ctx: &VulkanHostContext,
     explicit_sync: &mut ExplicitSyncPool,

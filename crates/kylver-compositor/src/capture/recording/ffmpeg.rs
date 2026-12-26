@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Build the ffmpeg command in input, filter, codec and output order for SDR BT.709 and verbatim
-//! 4-bpp `x2bgr10le` HDR10 BT.2020 recordings.
-
 use kylver_core::hdr::{BT2020_PRIMARIES, D65_WHITE};
 use kylver_protocol::ipc::CaptureAudioMode;
 use std::{
@@ -11,7 +8,6 @@ use std::{
 };
 use tracing::warn;
 
-/// Pure recording parameters used to build `ffmpeg` CLI arguments (also testable directly).
 #[derive(Debug, Clone)]
 pub(in crate::capture) struct FfmpegArgsSpec<'a> {
     pub(in crate::capture) width: u32,
@@ -45,8 +41,6 @@ pub(super) fn probe_ffmpeg_encoder() -> String {
     "libx264".to_owned()
 }
 
-/// Selects the best available 10-bit HDR10 encoder (`hevc_nvenc`, `hevc_vaapi`, `av1_nvenc`,
-/// `av1_vaapi`, `libx265`), returning `None` when none are installed or probing fails.
 pub(super) fn probe_ffmpeg_hdr10_encoder() -> Option<String> {
     let output = crate::rlimit::command("ffmpeg")
         .args(["-hide_banner", "-encoders"])
@@ -138,7 +132,6 @@ pub(super) fn spawn_ffmpeg_recorder(recording: &super::ActiveRecording) -> Resul
         .map_err(|err| format!("failed to spawn ffmpeg ({}): {err}", spec.encoder))
 }
 
-/// Builds the exact `ffmpeg` argument vector for SDR BT.709 or HDR10 `x2bgr10le` BT.2020.
 #[must_use]
 pub(in crate::capture) fn build_ffmpeg_args(
     spec: &FfmpegArgsSpec<'_>,

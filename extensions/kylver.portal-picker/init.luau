@@ -1,9 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.portal-picker/init.luau
--- Interactive XDG Desktop Portal ScreenCast monitor and window source picker modal.
-
 local MODAL_ID = "kylver.portal-picker"
 local FRAME_INSET = 15 -- 14px card padding plus a pixel for the border.
 local GRID_COLUMNS = 2
@@ -54,9 +51,7 @@ export type PortalPickerState = {
 
 local M = {}
 
---------------------------------------------------------------------------------
 -- Parsing & Selection Helpers
---------------------------------------------------------------------------------
 
 local function trim(s: string): string
 	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
@@ -338,9 +333,7 @@ local function confirm_and_close(state: PortalPickerState)
 	pcall(shell.ui.close_modal, MODAL_ID, "apply")
 end
 
---------------------------------------------------------------------------------
 -- Lifecycle Hooks
---------------------------------------------------------------------------------
 
 function M.init(_ctx: any): PortalPickerState
 	pcall(shell.portal.on_change, nil)
@@ -562,9 +555,7 @@ function M.on_action(state: PortalPickerState, action_id: string, payload: any)
 	end
 end
 
---------------------------------------------------------------------------------
 -- Declarative Modal Renderer
---------------------------------------------------------------------------------
 
 local function format_candidate_labels(cand: PortalCandidateItem): (string, string)
 	if cand.kind == "monitor" then

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! In-process Wayland server and independently pumped app and trusted shell connections.
-
 use std::{
     fs::File,
     io::Write,

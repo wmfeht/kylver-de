@@ -26,7 +26,6 @@ impl SettingsState {
         }
     }
 
-    /// Updates a single extension setting value via the host.
     pub fn update_extension_setting(&mut self, id: &str, key: &str, value: Value) {
         if !self.guard_config_write(ConfigFileKind::Shell) {
             return;
@@ -35,7 +34,6 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Activates workspace layout plugin `id` on the compositor.
     pub fn set_layout(&mut self, id: &str) {
         self.record_host_result(self.host.set_layout(id), None);
         self.refresh_from_host();
@@ -75,7 +73,6 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Reloads `.luau` window decoration packs on the compositor.
     pub fn reload_decorations(&mut self) {
         self.record_host_result(
             self.host.reload_decorations(),
@@ -84,20 +81,17 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Selects extension `id` to show its declarative settings schema panel.
     pub fn select_extension(&mut self, id: &str) {
         self.collapsed_extension_search = None;
         self.selected_extension_id = Some(id.to_owned());
     }
 
-    /// Toggles visibility of the Luau error traceback box for extension `id`.
     pub fn toggle_extension_traceback(&mut self, id: &str) {
         if !self.expanded_tracebacks.remove(id) {
             self.expanded_tracebacks.insert(id.to_owned());
         }
     }
 
-    /// Enables or disables shell extension `id`.
     pub fn set_extension_enabled(&mut self, id: &str, enabled: bool) {
         if !self.guard_config_write(ConfigFileKind::Shell) {
             return;
@@ -106,7 +100,6 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Hot-reloads shell extension `id`.
     pub fn reload_extension(&mut self, id: &str) {
         self.record_host_result(
             self.host.reload_extension(id),
@@ -115,7 +108,6 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Appends a non-empty string item to a `StringList` extension setting.
     pub fn add_extension_string_list_item(&mut self, ext_id: &str, key: &str, raw_item: &str) {
         let Some(edit) = StringListEdit::append(raw_item) else {
             return;
@@ -123,7 +115,6 @@ impl SettingsState {
         self.edit_plugin_strings(PluginSetting::Extension { ext_id, key }, edit);
     }
 
-    /// Removes the element at `index` from a `StringList` extension setting.
     pub fn remove_extension_string_list_item(&mut self, ext_id: &str, key: &str, index: usize) {
         self.edit_plugin_strings(
             PluginSetting::Extension { ext_id, key },

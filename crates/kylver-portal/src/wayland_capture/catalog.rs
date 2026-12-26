@@ -1,42 +1,25 @@
 // SPDX-License-Identifier: MIT
 
-//! Public catalog of live Wayland outputs and foreign toplevels.
 use super::*;
 
-/// Live snapshot of a connected Wayland output maintained by [`CaptureCatalog`].
 #[derive(Debug, Clone)]
 pub struct OutputCatalogEntry {
-    /// Registry global ID of this `wl_output`.
     pub global_id: u32,
-    /// Connector/output name reported by `wl_output::name` or `zxdg_output_v1::name`.
     pub connector_name: String,
-    /// Human-readable output description reported by `wl_output::description`.
     pub description: String,
-    /// Logical X coordinate in compositor desktop space.
     pub logical_x: i32,
-    /// Logical Y coordinate in compositor desktop space.
     pub logical_y: i32,
-    /// Logical width in compositor desktop space.
     pub logical_width: i32,
-    /// Logical height in compositor desktop space.
     pub logical_height: i32,
-    /// Active physical mode width in pixels.
     pub mode_width: i32,
-    /// Active physical mode height in pixels.
     pub mode_height: i32,
-    /// Active physical mode refresh rate in millihertz (e.g. `60000` for 60 Hz).
     pub refresh_mhz: i32,
-    /// Integer scale factor reported by `wl_output::scale`.
     pub scale: i32,
-    /// Output buffer transform reported by `wl_output::geometry`.
     pub transform: wl_output::Transform,
-    /// Live `wl_output` proxy when populated from a Wayland connection.
     pub wl_output: Option<WlOutput>,
 }
 
 impl OutputCatalogEntry {
-    /// Returns the active refresh rate rounded to the nearest whole hertz, defaulting to `60`
-    /// when unreported.
     #[must_use]
     pub fn refresh_hz(&self) -> u32 {
         if self.refresh_mhz <= 0 {
@@ -49,20 +32,14 @@ impl OutputCatalogEntry {
     }
 }
 
-/// Live snapshot of an open toplevel window maintained by [`CaptureCatalog`].
 #[derive(Debug, Clone)]
 pub struct ToplevelCatalogEntry {
-    /// Stable compositor-assigned identifier from `ext_foreign_toplevel_handle_v1::identifier`.
     pub identifier: String,
-    /// Application ID (`app_id`) from `ext_foreign_toplevel_handle_v1::app_id`.
     pub app_id: String,
-    /// Window title from `ext_foreign_toplevel_handle_v1::title`.
     pub title: String,
-    /// Live `ext_foreign_toplevel_handle_v1` proxy when populated from a Wayland connection.
     pub handle: Option<ExtForeignToplevelHandleV1>,
 }
 
-/// Thread-safe snapshot catalog of connected outputs and open toplevel windows.
 #[derive(Debug, Default, Clone)]
 pub struct CaptureCatalog {
     outputs: HashMap<u32, OutputCatalogEntry>,
@@ -70,24 +47,19 @@ pub struct CaptureCatalog {
 }
 
 impl CaptureCatalog {
-    /// Creates an empty [`CaptureCatalog`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Inserts or updates a connected output entry keyed by its registry `global_id`.
     pub fn upsert_output(&mut self, entry: OutputCatalogEntry) {
         self.outputs.insert(entry.global_id, entry);
     }
 
-    /// Removes an output entry when `wl_registry::global_remove` fires.
     pub fn remove_output_by_global(&mut self, global_id: u32) -> Option<OutputCatalogEntry> {
         self.outputs.remove(&global_id)
     }
 
-    /// Returns all currently connected outputs sorted deterministically by `connector_name` then
-    /// `global_id`.
     #[must_use]
     pub fn outputs(&self) -> Vec<OutputCatalogEntry> {
         let mut list: Vec<OutputCatalogEntry> = self.outputs.values().cloned().collect();
@@ -99,7 +71,6 @@ impl CaptureCatalog {
         list
     }
 
-    /// Finds a connected output by its `connector_name`.
     #[must_use]
     pub fn output_by_name(&self, name: &str) -> Option<OutputCatalogEntry> {
         self.outputs
@@ -108,18 +79,14 @@ impl CaptureCatalog {
             .cloned()
     }
 
-    /// Inserts or updates an open toplevel window keyed by its `identifier`.
     pub fn upsert_toplevel(&mut self, entry: ToplevelCatalogEntry) {
         self.toplevels.insert(entry.identifier.clone(), entry);
     }
 
-    /// Removes an open toplevel window when `ext_foreign_toplevel_handle_v1::closed` fires.
     pub fn remove_toplevel(&mut self, identifier: &str) -> Option<ToplevelCatalogEntry> {
         self.toplevels.remove(identifier)
     }
 
-    /// Returns all currently open toplevel windows sorted deterministically by `app_id`, `title`,
-    /// then `identifier`.
     #[must_use]
     pub fn toplevels(&self) -> Vec<ToplevelCatalogEntry> {
         let mut list: Vec<ToplevelCatalogEntry> = self.toplevels.values().cloned().collect();
@@ -132,7 +99,6 @@ impl CaptureCatalog {
         list
     }
 
-    /// Finds an open toplevel window by its stable `identifier`.
     #[must_use]
     pub fn toplevel_by_identifier(&self, identifier: &str) -> Option<ToplevelCatalogEntry> {
         self.toplevels.get(identifier).cloned()

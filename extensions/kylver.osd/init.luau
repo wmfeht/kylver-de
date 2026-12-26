@@ -1,13 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.osd
--- Transient bottom-center floating HUD pill for multi-domain reactive OSD
--- feedback (speaker volume, microphone, display & keyboard brightness, XKB
--- keyboard layout, Caps/Num Lock, power profile, and Night Light) plus
--- imperative OSD topics and IPC actions.
--- Returns `nil` from `render_hud` while inactive for zero idle HUD overhead.
-
 local TOPIC_SHOW = "osd.show"
 local TOPIC_VOLUME = "osd.volume"
 local TOPIC_BRIGHTNESS = "osd.brightness"

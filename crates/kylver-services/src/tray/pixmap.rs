@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! ARGB pixmap selection, PNG encoding and private disk cache.
 use super::*;
 const MAX_PIXMAP_DIMENSION: u32 = 4096;
 
@@ -105,7 +104,6 @@ impl ArgbPixmap<'_> {
     }
 }
 
-/// Converts network-byte-order ARGB32 (as transmitted by SNI `IconPixmap`) to RGBA8888.
 #[must_use]
 pub fn argb32_to_rgba8888(argb: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(argb.len());
@@ -120,7 +118,6 @@ pub fn argb32_to_rgba8888(argb: &[u8]) -> Vec<u8> {
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// PNG rows prefixed with their filter byte, including those bytes in the checksum.
 struct Scanlines(Vec<u8>);
 
 impl Scanlines {
@@ -189,8 +186,6 @@ impl PngChunk<'_> {
     }
 }
 
-/// Encodes straight RGBA8888 pixel data into a standards-compliant 8-bit RGBA PNG using
-/// uncompressed DEFLATE stored blocks inside a zlib stream.
 #[must_use]
 pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let size = Dimensions::checked(width, height)?;
@@ -220,8 +215,6 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> 
 
 const MAX_CACHED_TRAY_ICONS: usize = 256;
 
-/// Default cache directory for PNG files synthesized from SNI `IconPixmap` / `AttentionIconPixmap`
-/// buffers (`$XDG_CACHE_HOME/kylver/tray-icons` or `~/.cache/kylver/tray-icons`).
 #[must_use]
 pub fn default_tray_icon_cache_dir() -> PathBuf {
     kylver_cache_dir()
@@ -283,12 +276,6 @@ impl CompletePixmap<'_> {
     }
 }
 
-/// Converts a big-endian ARGB32 SNI pixmap into an RGBA8 PNG and caches it atomically under
-/// `cache_dir/<hash>.png`.
-///
-/// # Errors
-/// Returns [`ServiceError`] if the pixmap dimensions or byte length are invalid, or if disk I/O
-/// fails.
 pub fn cache_pixmap_png(
     cache_dir: &Path,
     width: i32,

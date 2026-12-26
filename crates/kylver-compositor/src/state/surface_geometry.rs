@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure surface geometry, bounding box, `xdg_surface::set_window_geometry` clamping, window
-//! metadata, and size-hints helpers.
-
 use kylver_core::{Size, WindowSizeHints};
 use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
@@ -122,11 +119,6 @@ fn surface_local_logical_size(
     })
 }
 
-/// Computes the logical bounding box of `root` and all mapped descendant subsurfaces in `root`'s
-/// surface-local coordinate space (`(0, 0)` = root surface top-left).
-///
-/// Returns `None` when neither the root surface nor any mapped subsurface has a known positive
-/// logical size.
 #[must_use]
 pub fn surface_tree_bounding_box(
     root: &WlSurface,
@@ -202,15 +194,6 @@ fn intersect_geometry_with_bbox(
     }
 }
 
-/// Computes the effective `xdg-shell` window geometry for `surface` in surface-local logical
-/// coordinates by clamping/intersecting any positive `xdg_surface::set_window_geometry` with the
-/// bounding box of `surface` and its mapped subsurfaces.
-///
-/// Per `xdg-shell`:
-/// - When `set_window_geometry` is unset, defaults to the surface-tree bounding box.
-/// - When `set_window_geometry` is set and the surface tree has a known bounding box, clamps the
-///   geometry to their intersection (falling back to the bounding box if disjoint).
-/// - Before any buffer is attached (`bbox == None`), returns the positive declared geometry if any.
 #[must_use]
 pub fn effective_window_geometry(
     surface: &WlSurface,
@@ -234,10 +217,6 @@ pub fn effective_window_geometry(
     }
 }
 
-/// Resolves a committed surface's logical size, preferring `xdg_surface::set_window_geometry`
-/// clamped to the surface-tree bounding box (per `xdg-shell`), then `wp_viewporter`-adjusted
-/// `RendererSurfaceState::surface_size` (or `ViewportCachedState::size` in headless mode), and
-/// finally raw buffer dimensions divided by `buffer_scale`.
 #[must_use]
 pub fn resolve_committed_surface_size(
     surface: &WlSurface,
@@ -248,10 +227,6 @@ pub fn resolve_committed_surface_size(
         .map(|geo| Size::new(geo.size.w, geo.size.h))
 }
 
-/// Returns the effective `xdg_surface::set_window_geometry` top-left offset clamped to the
-/// bounding box of `surface` and its mapped subsurfaces (used to align CSD-shadowed clients like
-/// Chromium/GTK4 flush against compositor borders and popups while preventing out-of-bounds
-/// negative geometry offsets from creating empty bands).
 #[must_use]
 pub fn window_geometry_offset(surface: &WlSurface) -> Point<i32, Logical> {
     effective_window_geometry(surface, None)

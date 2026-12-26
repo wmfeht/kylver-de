@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pooled offscreen render targets, Stage B command submission, and capture target reuse checks.
-
 use kylver_gpu::{
     CapturePixelFormat, GpuError, ImportedClientTexture, VulkanHostContext,
     encode_composited_acquire_barriers, encode_composited_release_barriers,
@@ -21,7 +19,6 @@ use super::{
     },
 };
 
-/// Descriptor for creating or reusing a pooled offscreen render target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RenderTargetDesc {
     pub(super) label: &'static str,
@@ -77,15 +74,9 @@ impl PooledRenderTarget {
 }
 
 pub(super) struct FrozenOutputFrame {
-    /// Frozen output snapshot without cursor (used as display backdrop beneath `capture-overlay`
-    /// and for screenshots with `include_cursor == false`).
     pub(super) base: PooledRenderTarget,
-    /// Optional frozen output snapshot with the freeze-time cursor baked in (used when the user
-    /// toggles cursor inclusion ON while in frozen screenshot mode).
     pub(super) with_cursor: Option<PooledRenderTarget>,
-    /// Output scale factor used when rasterizing `base` / `with_cursor`.
     pub(super) scale: f32,
-    /// Freeze-time scene peak luminance (cd/m²) used for `SdrSrgb` resolve.
     pub(super) source_max_nits: f32,
 }
 
@@ -198,7 +189,6 @@ pub(super) fn take_or_create_intermediate_target_fields(
     )
 }
 
-/// Result of selecting the Stage 2 render target for an HDR or SDR pass.
 pub(super) struct Stage2HdrTargetSelection {
     pub(super) scene_format: wgpu::TextureFormat,
     pub(super) use_intermediate: bool,
@@ -207,9 +197,6 @@ pub(super) struct Stage2HdrTargetSelection {
     pub(super) taken: Option<PooledRenderTarget>,
 }
 
-/// Shared 3-way HDR Stage 2 target selection used by `render_frame`, `lock_render`, and
-/// `frozen_render`: direct `HdrLinearBt2020`, persistent `slot.hdr_scene_target`, or shared
-/// `Rgba16Float` `intermediate_target`.
 pub(super) fn select_stage2_hdr_target(
     shared_intermediate: &mut Option<PooledRenderTarget>,
     slot_target: Option<&mut Option<PooledRenderTarget>>,
@@ -272,7 +259,6 @@ pub(super) fn select_stage2_hdr_target(
     }
 }
 
-/// Returns a Stage 2 HDR target back to either the persistent per-output slot or shared pool.
 pub(super) fn return_stage2_hdr_target(
     shared_intermediate: &mut Option<PooledRenderTarget>,
     slot_target: Option<&mut Option<PooledRenderTarget>>,
@@ -315,8 +301,6 @@ fn sync_output_lut_to_pass(
     Ok(())
 }
 
-/// Shared final `HdrOutputEncodePass` resolve helper across `render_frame`, `lock_render`, and
-/// `frozen_render`.
 pub(super) fn encode_hdr_resolve_pass_inner(
     hdr_output_pass: &mut Option<kylver_gpu::HdrOutputEncodePass>,
     ctx_and_enc: (&VulkanHostContext, &mut wgpu::CommandEncoder),
@@ -391,9 +375,6 @@ fn submit_with_explicit_sync(
     Ok(())
 }
 
-/// Submits a finished Stage B scene `CommandBuffer` bracketed by pre/post acquire/release barrier
-/// command buffers (merged into at most `3` command buffers total on the [`StageBSubmitHooks::Scanout`]
-/// path) and optional staged explicit-sync wait/signal semaphores in **one** `wgpu::Queue::submit`.
 pub(super) fn submit_stage_b_commands(
     ctx: &VulkanHostContext,
     scene_cmd: wgpu::CommandBuffer,
@@ -444,7 +425,6 @@ pub(super) fn submit_stage_b_commands(
     }
 }
 
-/// Borrowed inputs for deciding whether an already-rendered output texture can be reused for capture.
 pub(super) struct CaptureReuseQuery<'a> {
     pub(super) state: &'a KylverState,
     pub(super) rendered_output: Option<(&'a wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
@@ -520,7 +500,6 @@ pub(super) fn can_reuse_rendered_output_for_dmabuf(
     select_capture_blit_plan(fmt, tex.usage(), dst_format, true, true).is_ok()
 }
 
-/// Returns `true` if either `capture-overlay` or `capture-hud` is currently visible.
 #[must_use]
 pub(crate) fn has_visible_capture_ui(state: &KylverState) -> bool {
     state.shell.panels().any(|panel| {

@@ -5,9 +5,6 @@ use rune::PointerButton;
 
 use crate::SettingsState;
 
-/// Dispatches a pointer button event to `runtime`, arming post-frame outside-click cancellation
-/// on pointer release (so Rune's `on_press` handlers run first during `step_frame`) and
-/// cancelling immediately on press if a text input already holds focus.
 pub fn dispatch_pointer_button(
     runtime: &mut CpuPanelRuntime<SettingsState>,
     x: f32,
@@ -45,9 +42,6 @@ fn recording_conflicts_with_text_input(state: &SettingsState) -> bool {
     state.is_recording_shortcut() && state.has_focused_text_input()
 }
 
-/// Reconciles keybind recording state immediately after `CpuPanelRuntime::step_frame` drains
-/// queued pointer events: cancels recording if a text input gained focus or if a pointer release
-/// completed without hitting any keybind capture button.
 pub fn reconcile_post_frame_recording(runtime: &mut CpuPanelRuntime<SettingsState>) -> bool {
     runtime.update_state(|state, _| {
         let cancel_for_focus = recording_conflicts_with_text_input(state);

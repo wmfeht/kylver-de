@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! HDR configuration state, sparse patch helpers, and per-window accordion mutations.
-
 use kylver_protocol::ipc::{HdrPresetTarget, HdrSaveScope, WindowSummary};
 use kylver_services::EditorTarget;
 use kylver_tokens::hdr::{
@@ -15,7 +13,6 @@ use super::SettingsState;
 mod calibration;
 
 impl SettingsState {
-    /// Refreshes [`Self::hdr`] from [`Self::host`] while preserving any open drawer selection.
     pub fn refresh_hdr(&mut self) {
         let wizard = self.hdr.calibration_wizard.clone();
         let mut calibration_status = std::mem::take(&mut self.hdr.calibration_status);
@@ -31,8 +28,6 @@ impl SettingsState {
         }
     }
 
-    /// Returns the persisted [`OutputHdrConfig`] for `output`, falling back to defaults populated
-    /// with `output` and its EDID serial string.
     #[must_use]
     pub fn hdr_output_config(&self, output: &str) -> OutputHdrConfig {
         if let Some(cfg) = self.hdr.outputs.get(output) {
@@ -52,7 +47,6 @@ impl SettingsState {
         }
     }
 
-    /// Applies a sparse [`OutputHdrPatch`] on `output` and refreshes HDR/display snapshots.
     pub fn update_hdr_output(&mut self, output: &str, patch: OutputHdrPatch) {
         if !self.guard_calibration_unlocked(Some(output)) {
             return;
@@ -66,7 +60,6 @@ impl SettingsState {
         }
     }
 
-    /// Updates global `[defaults.sdr]` via compositor IPC.
     pub fn update_hdr_defaults_sdr(&mut self, patch: SdrToHdrPatch) {
         if !self.guard_calibration_unlocked(None) {
             return;
@@ -75,7 +68,6 @@ impl SettingsState {
         self.refresh_hdr();
     }
 
-    /// Updates global `[defaults.hdr]` via compositor IPC.
     pub fn update_hdr_defaults_hdr(&mut self, patch: HdrContentPatch) {
         if !self.guard_calibration_unlocked(None) {
             return;
@@ -84,13 +76,11 @@ impl SettingsState {
         self.refresh_hdr();
     }
 
-    /// Updates `[capture]` HDR screenshot and recording/streaming configuration via IPC.
     pub fn update_hdr_capture(&mut self, patch: CaptureHdrPatch) {
         self.record_host_result(self.host.hdr_capture_set(&patch), None);
         self.refresh_hdr();
     }
 
-    /// Applies built-in HDR preset `slug` onto `target`.
     pub fn apply_hdr_preset(&mut self, target: HdrPresetTarget, slug: &str) {
         let lock_output = match &target {
             HdrPresetTarget::Output { name } => Some(name.as_str()),
@@ -105,13 +95,11 @@ impl SettingsState {
         self.refresh_hdr();
     }
 
-    /// Inserts or updates a persisted [`WindowHdrRule`] via compositor IPC.
     pub fn upsert_hdr_rule(&mut self, rule: WindowHdrRule) {
         self.record_host_result(self.host.hdr_rule_upsert(&rule), None);
         self.refresh_hdr();
     }
 
-    /// Enables or disables persisted window rule `id`.
     pub fn toggle_hdr_rule_enabled(&mut self, id: &str, enabled: bool) {
         let Some(mut rule) = self.hdr.window_rules.iter().find(|r| r.id == id).cloned() else {
             return;
@@ -120,7 +108,6 @@ impl SettingsState {
         self.upsert_hdr_rule(rule);
     }
 
-    /// Deletes persisted window rule `id`.
     pub fn delete_hdr_rule(&mut self, id: &str) {
         if self.selected_hdr_rule_id.as_deref() == Some(&format!("rule:{id}")) {
             self.selected_hdr_rule_id = None;
@@ -132,7 +119,6 @@ impl SettingsState {
         self.refresh_hdr();
     }
 
-    /// Clears a single SDR field from persisted window rule `rule_id`.
     pub fn clear_hdr_rule_sdr_field(&mut self, rule_id: &str, field: SdrPatchField) {
         let Some(mut rule) = self
             .hdr
@@ -147,7 +133,6 @@ impl SettingsState {
         self.upsert_hdr_rule(rule);
     }
 
-    /// Clears a single native HDR field from persisted window rule `rule_id`.
     pub fn clear_hdr_rule_hdr_field(&mut self, rule_id: &str, field: HdrPatchField) {
         let Some(mut rule) = self
             .hdr
@@ -162,7 +147,6 @@ impl SettingsState {
         self.upsert_hdr_rule(rule);
     }
 
-    /// Applies a sparse live session override onto `window_id`.
     pub fn update_hdr_window_override(
         &mut self,
         window_id: u64,
@@ -181,7 +165,6 @@ impl SettingsState {
         }
     }
 
-    /// Clears a single SDR field on live session window `window_id` using `clear_fields`.
     pub fn clear_hdr_window_sdr_field(&mut self, window_id: u64, field: SdrPatchField) {
         self.update_hdr_window_override(
             window_id,
@@ -193,7 +176,6 @@ impl SettingsState {
         );
     }
 
-    /// Clears a single native HDR field on live session window `window_id` using `clear_fields`.
     pub fn clear_hdr_window_hdr_field(&mut self, window_id: u64, field: HdrPatchField) {
         self.update_hdr_window_override(
             window_id,
@@ -205,7 +187,6 @@ impl SettingsState {
         );
     }
 
-    /// Persists a live session window's HDR overrides as an `app` or `window` rule in `hdr.toml`.
     pub fn save_hdr_window(
         &mut self,
         window_id: u64,
@@ -220,7 +201,6 @@ impl SettingsState {
         self.refresh_hdr();
     }
 
-    /// Resets a live window's session override (and optionally deletes its saved rule).
     pub fn reset_hdr_window(&mut self, window_id: u64, delete_saved: bool) {
         self.record_host_result(
             self.host.hdr_window_reset(Some(window_id), delete_saved),
@@ -229,7 +209,6 @@ impl SettingsState {
         self.refresh_hdr();
     }
 
-    /// Expands or collapses a row in the per-window HDR accordion (`rule:<id>` or `win:<id>`).
     pub fn toggle_hdr_accordion_row(&mut self, row_key: &str) {
         if self.selected_hdr_rule_id.as_deref() == Some(row_key) {
             self.selected_hdr_rule_id = None;
@@ -245,7 +224,6 @@ impl SettingsState {
         }
     }
 
-    /// Creates a new persisted HDR profile targeting open window `win`.
     pub fn add_hdr_profile_from_window(&mut self, win: &WindowSummary, output_scoped: bool) {
         let base_app = if win.app_id.trim().is_empty() {
             "*"
@@ -302,7 +280,6 @@ impl SettingsState {
         }
     }
 
-    /// Creates a new persisted HDR profile from the inline custom-matcher draft fields.
     pub fn add_custom_hdr_profile(&mut self) {
         let raw_app = self
             .draft_edits
@@ -382,7 +359,6 @@ impl SettingsState {
         self.upsert_hdr_rule(rule);
     }
 
-    /// Prefills the custom HDR window profile draft inputs from an installed desktop application.
     pub fn prefill_hdr_draft(&mut self, app_id: &str, label: &str) {
         self.draft_edits
             .entry("hdr-draft-app-id".to_owned())
@@ -394,13 +370,11 @@ impl SettingsState {
             .replace_text(label.trim());
     }
 
-    /// Opens `~/.config/kylver/hdr.toml` in the resolved native text editor.
     pub fn open_hdr_config_in_editor(&mut self) {
         let path = self.diagnostics.hdr_config_path.clone();
         self.open_in_editor(&EditorTarget::File(path));
     }
 
-    /// Reloads `hdr.toml` on the compositor and refreshes local HDR state.
     pub fn reload_hdr_config(&mut self) {
         if !self.guard_calibration_unlocked(None) {
             return;

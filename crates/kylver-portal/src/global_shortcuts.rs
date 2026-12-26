@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! `org.freedesktop.impl.portal.GlobalShortcuts` (v1) D-Bus backend for `kylver-portal`.
-//!
-//! Allows sandboxed and native desktop applications (such as OBS push-to-talk or Discord mute) to
-//! create a portal GlobalShortcuts session, bind validated shortcut descriptors, query currently
-//! bound shortcuts, and receive `Activated`, `Deactivated`, and `ShortcutsChanged` signals while
-//! bridging registrations cleanly to the `kylver` compositor via `kylver-protocol` IPC.
-//!
-//! This module is 100% safe Rust (zero `unsafe`).
-
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -30,64 +21,35 @@ use crate::{
     },
 };
 
-/// Interface version advertised on `org.freedesktop.impl.portal.GlobalShortcuts`.
 pub const GLOBAL_SHORTCUTS_VERSION: u32 = 1;
 
-/// Maximum number of global shortcuts permitted within a single portal session.
 pub const MAX_SHORTCUTS_PER_SESSION: usize = 64;
 
-/// Maximum byte length for a shortcut identifier.
 pub const MAX_SHORTCUT_ID_LEN: usize = 128;
 
-/// Maximum byte length for a shortcut human-readable description.
 pub const MAX_SHORTCUT_DESCRIPTION_LEN: usize = 256;
 
-/// Maximum byte length for a preferred trigger specification.
 pub const MAX_SHORTCUT_TRIGGER_LEN: usize = 128;
 
-/// Errors returned while validating shortcut descriptors for `BindShortcuts`.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GlobalShortcutsError {
-    /// Caller supplied more than [`MAX_SHORTCUTS_PER_SESSION`] shortcuts.
     #[error("too many shortcuts ({count} > {MAX_SHORTCUTS_PER_SESSION})")]
-    TooManyShortcuts {
-        /// Number of shortcuts supplied by the caller.
-        count: usize,
-    },
-    /// Shortcut identifier was empty, oversized, or contained control/whitespace-only characters.
+    TooManyShortcuts { count: usize },
     #[error("invalid shortcut id: {0}")]
     InvalidId(String),
-    /// Two descriptors in the same `BindShortcuts` call reused the same shortcut identifier.
     #[error("duplicate shortcut id: {0}")]
     DuplicateId(String),
-    /// Shortcut `description` exceeded length limits or had an invalid D-Bus variant type.
     #[error("invalid shortcut description for `{id}`: {reason}")]
-    InvalidDescription {
-        /// Shortcut identifier whose description failed validation.
-        id: String,
-        /// Validation failure explanation.
-        reason: String,
-    },
-    /// Shortcut `preferred_trigger` exceeded length limits or contained invalid characters.
+    InvalidDescription { id: String, reason: String },
     #[error("invalid preferred_trigger for `{id}`: {reason}")]
-    InvalidTrigger {
-        /// Shortcut identifier whose trigger failed validation.
-        id: String,
-        /// Validation failure explanation.
-        reason: String,
-    },
+    InvalidTrigger { id: String, reason: String },
 }
 
-/// Validated global shortcut entry bound within a portal session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortcutDescriptor {
-    /// Application-defined unique shortcut identifier within the session (e.g. `"push-to-talk"`).
     pub id: String,
-    /// Human-readable description shown in system settings (e.g. `"Push to Talk"`).
     pub description: String,
-    /// Optional preferred trigger requested by the application (e.g. `"CTRL+SHIFT+m"`).
     pub preferred_trigger: Option<String>,
-    /// Active human-readable trigger description returned by `BindShortcuts` / `ListShortcuts`.
     pub trigger_description: String,
 }
 
@@ -106,8 +68,6 @@ struct GlobalShortcutsSession {
     shortcuts: Vec<ShortcutDescriptor>,
 }
 
-/// Shared state controller and D-Bus registrar for `org.freedesktop.impl.portal.GlobalShortcuts`
-/// (v1).
 #[derive(Clone)]
 pub struct GlobalShortcutsBackend {
     requests: RequestRegistry,
@@ -117,7 +77,6 @@ pub struct GlobalShortcutsBackend {
 }
 
 impl GlobalShortcutsBackend {
-    /// Creates a production [`GlobalShortcutsBackend`] wired to [`CompositorGlobalShortcutsBridge`].
     #[must_use]
     pub fn live(requests: RequestRegistry, sessions_registry: SessionRegistry) -> Self {
         Self::with_bridge(
@@ -127,7 +86,6 @@ impl GlobalShortcutsBackend {
         )
     }
 
-    /// Creates a [`GlobalShortcutsBackend`] with an explicit [`GlobalShortcutsBridge`].
     #[must_use]
     pub fn with_bridge(
         requests: RequestRegistry,
@@ -142,7 +100,6 @@ impl GlobalShortcutsBackend {
         }
     }
 
-    /// Returns a snapshot of the shortcuts currently bound to `session_handle`, if active.
     #[must_use]
     pub fn shortcuts_for_session(&self, session_handle: &str) -> Option<Vec<ShortcutDescriptor>> {
         self.sessions
@@ -152,7 +109,6 @@ impl GlobalShortcutsBackend {
             .map(|s| s.shortcuts.clone())
     }
 
-    /// Returns the count of currently active GlobalShortcuts sessions.
     #[must_use]
     pub fn active_session_count(&self) -> usize {
         self.sessions
@@ -161,11 +117,6 @@ impl GlobalShortcutsBackend {
             .len()
     }
 
-    /// Registers `org.freedesktop.impl.portal.GlobalShortcuts` at [`PORTAL_OBJECT_PATH`] on
-    /// `connection`.
-    ///
-    /// # Errors
-    /// Returns [`zbus::Error`] if exporting the interface fails.
     pub async fn register(&self, connection: &Connection) -> zbus::Result<()> {
         let iface = GlobalShortcutsDbusInterface {
             backend: self.clone(),
@@ -178,7 +129,6 @@ impl GlobalShortcutsBackend {
         Ok(())
     }
 
-    /// Handles `org.freedesktop.impl.portal.GlobalShortcuts.CreateSession`.
     pub async fn create_session(
         &self,
         connection: Option<&Connection>,
@@ -251,7 +201,6 @@ impl GlobalShortcutsBackend {
         (PORTAL_RESPONSE_SUCCESS, HashMap::new())
     }
 
-    /// Handles `org.freedesktop.impl.portal.GlobalShortcuts.ListShortcuts`.
     pub fn list_shortcuts(
         &self,
         caller_bus_name: Option<&str>,
@@ -318,7 +267,6 @@ impl GlobalShortcutsBackend {
         Ok((guard, session))
     }
 
-    /// Handles `org.freedesktop.impl.portal.GlobalShortcuts.BindShortcuts`.
     pub async fn bind_shortcuts(
         &self,
         ctx: PortalCallContext<'_>,
@@ -369,10 +317,6 @@ impl GlobalShortcutsBackend {
         payload::shortcuts_response(&parsed)
     }
 
-    /// Emits `org.freedesktop.impl.portal.GlobalShortcuts.Activated` on `connection`.
-    ///
-    /// # Errors
-    /// Returns [`zbus::Error`] if the interface is not registered or signal emission fails.
     pub async fn emit_activated(
         &self,
         connection: &Connection,
@@ -392,10 +336,6 @@ impl GlobalShortcutsBackend {
         .await
     }
 
-    /// Emits `org.freedesktop.impl.portal.GlobalShortcuts.Deactivated` on `connection`.
-    ///
-    /// # Errors
-    /// Returns [`zbus::Error`] if the interface is not registered or signal emission fails.
     pub async fn emit_deactivated(
         &self,
         connection: &Connection,
@@ -415,10 +355,6 @@ impl GlobalShortcutsBackend {
         .await
     }
 
-    /// Emits `org.freedesktop.impl.portal.GlobalShortcuts.ShortcutsChanged` on `connection`.
-    ///
-    /// # Errors
-    /// Returns [`zbus::Error`] if the interface is not registered or signal emission fails.
     pub async fn emit_shortcuts_changed(
         &self,
         connection: &Connection,

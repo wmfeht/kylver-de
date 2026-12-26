@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Theme presets, typography, wallpaper selection and thumbnail events.
-
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

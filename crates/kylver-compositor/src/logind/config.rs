@@ -8,17 +8,10 @@ use tracing::warn;
 
 use crate::dpms::DrmLockPowerPolicy;
 
-/// Configuration controlling `systemd-logind` pre-suspend locking and hardware switch block
-/// inhibitors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogindConfig {
-    /// Automatically lock the session before system suspend on `PrepareForSleep(true)`.
     pub lock_on_sleep: bool,
-    /// Hold a `"handle-lid-switch"` `"block"` inhibitor so `systemd-logind` does not race
-    /// Kylver's laptop lid-close / clamshell policy.
     pub inhibit_lid_switch: bool,
-    /// Hold a `"handle-power-key"` `"block"` inhibitor so `systemd-logind` does not race
-    /// Kylver's hardware power button policy.
     pub inhibit_power_key: bool,
 }
 
@@ -57,8 +50,6 @@ impl Default for PartialLogindLockTable {
 }
 
 impl LogindConfig {
-    /// Derives [`LogindConfig`] from lock-on-sleep and hardware switch action settings (mirroring
-    /// `LockConfig` in `kylver-services`).
     #[must_use]
     pub const fn from_actions(
         lock_on_sleep: bool,
@@ -72,12 +63,6 @@ impl LogindConfig {
         }
     }
 
-    /// Parses `[lock]` fields (`lock_on_sleep`, `lid_close_action`, `power_button_action`) from a
-    /// `shell.toml` string, returning defaults for any omitted fields.
-    ///
-    /// # Errors
-    /// Returns an error if `raw` is not valid TOML or contains incompatible field types under
-    /// `[lock]`.
     pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
         let parsed: ShellConfigLogindEnvelope = toml::from_str(raw)?;
         Ok(Self::from_actions(
@@ -87,8 +72,6 @@ impl LogindConfig {
         ))
     }
 
-    /// Loads [`LogindConfig`] from `path`, falling back to [`Self::default`] when the file is
-    /// absent or cannot be parsed.
     #[must_use]
     pub fn load_from_path(path: &Path) -> Self {
         if !path.is_file() {
@@ -118,8 +101,6 @@ impl LogindConfig {
         }
     }
 
-    /// Loads [`LogindConfig`] from [`DrmLockPowerPolicy::default_config_path`], falling back to
-    /// defaults when absent.
     #[must_use]
     pub fn load_default() -> Self {
         match DrmLockPowerPolicy::default_config_path() {
@@ -128,20 +109,12 @@ impl LogindConfig {
         }
     }
 
-    /// Returns the colon-separated `what` string for the hardware switch `"block"` inhibitor, or
-    /// `None` when both lid-switch and power-key inhibition are disabled.
     #[must_use]
     pub const fn hardware_inhibit_what(&self) -> Option<&'static str> {
         inhibit_what_string(self.inhibit_lid_switch, self.inhibit_power_key)
     }
 }
 
-/// Builds the `systemd-logind` `Inhibit` `what` string for hardware switch block inhibition.
-///
-/// - `(true, true)` → `Some("handle-lid-switch:handle-power-key")`
-/// - `(true, false)` → `Some("handle-lid-switch")`
-/// - `(false, true)` → `Some("handle-power-key")`
-/// - `(false, false)` → `None`
 #[must_use]
 pub const fn inhibit_what_string(
     inhibit_lid_switch: bool,

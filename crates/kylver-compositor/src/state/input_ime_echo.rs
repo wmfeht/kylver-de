@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Delivery and compositor-shortcut interception for `zwp_virtual_keyboard_v1` keystrokes echoed
-//! back from an active `zwp_input_method_keyboard_grab_v2` (e.g. `fcitx5`) on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::Action;
@@ -117,8 +114,6 @@ impl KylverState {
         true
     }
 
-    /// Evaluate shortcuts from the physical press, then forward unconsumed presses without
-    /// updating seat XKB twice. A held key can predate the grab and have no snapshot.
     pub(crate) fn handle_ime_echoed_press(
         &mut self,
         keycode: Keycode,
@@ -146,7 +141,6 @@ impl KylverState {
         }
     }
 
-    /// Pair an echo with its press even after the physical snapshot has been removed.
     pub(crate) fn handle_ime_echoed_release(
         &mut self,
         keycode: Keycode,

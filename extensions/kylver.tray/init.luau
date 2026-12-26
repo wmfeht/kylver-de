@@ -1,9 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.tray
--- StatusNotifierItem system tray bar strip and DBusMenu / Manage Tray dropdown panel.
-
 local Panel = require("panel")
 
 type TrayItemEntry = Panel.TrayItemEntry

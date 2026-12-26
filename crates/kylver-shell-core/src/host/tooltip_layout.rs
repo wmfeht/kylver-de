@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Resolve tooltip outputs, bar thickness, anchors and owners.
-
 use std::time::Instant;
 
 use kylver_services::{BarLayoutConfig, BarZone};

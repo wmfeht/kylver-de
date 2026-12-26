@@ -5,19 +5,14 @@ use crate::search::SearchMeta;
 
 const NIGHT_LIGHT_MIN_KELVIN: u32 = 2500;
 const NIGHT_LIGHT_MAX_KELVIN: u32 = 6500;
-/// Scheduling mode exposed by the Night Light segmented selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NightLightSchedule {
-    /// Always warm while Night Light is enabled (`"manual"`).
     Manual,
-    /// Follow local sunset and sunrise transitions (`"auto-solar"`).
     AutoSolar,
-    /// Fixed daily start and end schedule (`"schedule"`).
     Custom,
 }
 
 impl NightLightSchedule {
-    /// Canonical protocol/config mode string accepted by `NightLightCommand::Set`.
     #[must_use]
     pub const fn as_mode_str(self) -> &'static str {
         match self {
@@ -27,7 +22,6 @@ impl NightLightSchedule {
         }
     }
 
-    /// Parses a protocol/config Night Light mode string into a [`NightLightSchedule`].
     #[must_use]
     pub fn from_mode_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -38,7 +32,6 @@ impl NightLightSchedule {
         }
     }
 
-    /// Human-readable label shown in the Night Light schedule segmented control.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -49,7 +42,6 @@ impl NightLightSchedule {
     }
 }
 
-/// Toggles Night Light on or off while preserving a configured schedule/solar mode cleanly.
 #[must_use]
 pub fn toggle_night_light(current: &NightLightSettings, enabled: bool) -> NightLightSettings {
     let mut next = current.clone();
@@ -67,11 +59,6 @@ pub fn toggle_night_light(current: &NightLightSettings, enabled: bool) -> NightL
     next
 }
 
-/// Approximates a blackbody color swatch in linear [`rune::Color`] space for a Kelvin color
-/// temperature (`2500 K` warm amber → `4500 K` soft neutral → `6500 K` daylight white).
-///
-/// Red stays saturated (`1.0`) while green and blue increase monotonically across
-/// `2500..=6500 K`, with all channels guaranteed finite in `[0.0, 1.0]`.
 #[must_use]
 pub fn kelvin_to_rune_color(kelvin: u32) -> Color {
     let k = f64::from(kelvin.clamp(1700, 6600));

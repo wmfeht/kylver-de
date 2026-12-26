@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Recursive filesystem watcher (`notify`) for live `.luau` plugin hot-reload.
-
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -15,15 +13,11 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::error::LuauError;
 
-/// Notification emitted by [`PluginWatcher`] when a `.luau` script or `manifest.toml` changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReloadEvent {
-    /// Changed file path.
     pub path: PathBuf,
 }
 
-/// Watches plugin search roots recursively for `.luau` and `manifest.toml` edits, and watches
-/// existing ancestors of missing roots so newly created plugin directories attach automatically.
 pub struct PluginWatcher {
     watcher: RecommendedWatcher,
     rx: Receiver<ReloadEvent>,
@@ -33,11 +27,6 @@ pub struct PluginWatcher {
 }
 
 impl PluginWatcher {
-    /// Starts watching every existing directory in `roots` recursively and tracks missing roots
-    /// via non-recursive parent watches.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::Watcher`] if OS filesystem watcher initialization fails.
     pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Result<Self, LuauError> {
         let (tx, rx) = mpsc::channel();
         let (watched_roots, pending) = classify_roots(roots);
@@ -66,16 +55,11 @@ impl PluginWatcher {
         Ok(this)
     }
 
-    /// Returns the canonical root directories currently being watched.
     #[must_use]
     pub fn watched_roots(&self) -> &[PathBuf] {
         &self.watched_roots
     }
 
-    /// Re-checks missing plugin roots, attaching recursive watches for any directory created
-    /// since initialization and updating non-recursive parent watches for remaining roots.
-    ///
-    /// Returns `true` when at least one newly created plugin root directory was attached.
     pub fn refresh_watches(&mut self) -> bool {
         let (newly_present, still_pending) = self.partition_pending_roots();
         let mut attached = false;
@@ -100,8 +84,6 @@ impl PluginWatcher {
         attached
     }
 
-    /// Drains all pending reload events without blocking; returns `true` if at least one plugin
-    /// file changed since the last poll.
     #[must_use]
     pub fn poll_changed(&self) -> bool {
         let mut changed = false;

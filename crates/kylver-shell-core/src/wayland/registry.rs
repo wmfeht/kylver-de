@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Global discovery, removal, and output topology.
-
 use std::collections::BTreeMap;
 
 use wayland_client::protocol::{wl_compositor, wl_output, wl_registry, wl_seat};
@@ -64,22 +62,16 @@ impl OutputRecord {
 }
 
 impl WaylandShellState {
-    /// Returns `true` once both `wl_compositor` and `kylver_shell_manager_v1` have been bound.
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.compositor.is_some() && self.manager.is_some()
     }
 
-    /// Returns the negotiated `kylver_shell_manager_v1` protocol version, or `0` if unbound.
     #[must_use]
     pub const fn manager_version(&self) -> u32 {
         self.manager_version
     }
 
-    /// Verifies that required globals (`wl_compositor`, `kylver_shell_manager_v1`) are bound.
-    ///
-    /// # Errors
-    /// Returns [`WaylandClientError::MissingGlobal`] if a required global is absent.
     pub fn require_globals(&self) -> Result<(), WaylandClientError> {
         if self.compositor.is_none() {
             return Err(WaylandClientError::MissingGlobal {
@@ -94,7 +86,6 @@ impl WaylandShellState {
         Ok(())
     }
 
-    /// Returns snapshots of all announced [`OutputInfo`]s keyed by Wayland global name.
     #[must_use]
     pub fn outputs(&self) -> BTreeMap<u32, OutputInfo> {
         self.outputs

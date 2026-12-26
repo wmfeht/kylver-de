@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Local environment, asset, packaging, hardware, and live compositor diagnostics for
-//! `kylverctl doctor`.
-//!
-//! Every check operates solely through an injectable [`DoctorContext`] so all 6 diagnostic groups
-//! are 100% hermetic in `TempDir`-backed unit tests without probing the host operating system.
-
 mod assets_config;
 pub mod automation;
 mod binaries;
@@ -29,19 +23,14 @@ use hardware_seat::check_hardware_seat;
 use runtime_env::check_runtime_env;
 use systemd_dbus::check_systemd_dbus;
 
-/// Outcome severity for a single [`DoctorCheck`] or an aggregate [`DoctorReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CheckStatus {
-    /// Check succeeded with no issues detected.
     Pass,
-    /// Non-fatal issue, offline session, or optional component absent.
     Warn,
-    /// Critical misconfiguration, invalid syntax, or missing required dependency.
     Fail,
 }
 
 impl CheckStatus {
-    /// Returns the kebab-case JSON string representation (`"pass"`, `"warn"`, or `"fail"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -51,7 +40,6 @@ impl CheckStatus {
         }
     }
 
-    /// Returns the uppercase fixed-width human-readable badge (`"PASS"`, `"WARN"`, or `"FAIL"`).
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -62,26 +50,17 @@ impl CheckStatus {
     }
 }
 
-/// Result of a single diagnostic check emitted by `kylverctl doctor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorCheck {
-    /// Stable dotted check identifier (for example: `"binaries.required"`).
     pub id: &'static str,
-    /// Diagnostic group name (`"binaries"`, `"runtime_env"`, `"compositor_ipc"`,
-    /// `"hardware_seat"`, `"assets_config"`, or `"systemd_dbus"`).
     pub category: &'static str,
-    /// Outcome severity for this check.
     pub status: CheckStatus,
-    /// Concise single-line human summary.
     pub summary: String,
-    /// Optional supplementary diagnostic details.
     pub detail: Option<String>,
-    /// Optional actionable remediation hint for warnings and failures.
     pub remediation: Option<String>,
 }
 
 impl DoctorCheck {
-    /// Serializes this check into the structured JSON schema expected by `kylverctl doctor --json`.
     #[must_use]
     pub fn to_json_value(&self) -> Value {
         let mut obj = Map::new();
@@ -105,19 +84,14 @@ impl DoctorCheck {
     }
 }
 
-/// Aggregate diagnostic report returned by [`run_doctor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorReport {
     automation: Option<Box<kylver_protocol::automation::DoctorAutomationReport>>,
-    /// Worst [`CheckStatus`] across all checks (`Fail` > `Warn` > `Pass`).
     pub overall: CheckStatus,
-    /// Ordered list of individual diagnostic check outcomes.
     pub checks: Vec<DoctorCheck>,
 }
 
 impl DoctorReport {
-    /// Builds a [`DoctorReport`] from an ordered check list, computing [`Self::overall`] as the
-    /// highest severity present (defaulting to [`CheckStatus::Pass`] when empty).
     #[must_use]
     pub fn from_checks(checks: Vec<DoctorCheck>) -> Self {
         let overall = checks
@@ -132,12 +106,6 @@ impl DoctorReport {
         }
     }
 
-    /// Computes the process [`ExitCode`] according to the strictness policy:
-    ///
-    /// - `Pass` -> `ExitCode::SUCCESS`
-    /// - `Warn` with `strict == false` -> `ExitCode::SUCCESS`
-    /// - `Warn` with `strict == true` -> `ExitCode::FAILURE`
-    /// - `Fail` -> `ExitCode::FAILURE`
     #[must_use = "propagate the doctor exit code to the process"]
     pub const fn exit_code(&self, strict: bool) -> ExitCode {
         match self.overall {
@@ -147,7 +115,6 @@ impl DoctorReport {
         }
     }
 
-    /// Serializes this report into the structured JSON object `{ "overall": ..., "checks": [...] }`.
     #[must_use]
     pub fn to_json_value(&self) -> Value {
         let mut obj = Map::new();
@@ -165,69 +132,38 @@ impl DoctorReport {
         Value::Object(obj)
     }
 
-    /// Pretty-prints this report as formatted JSON.
-    ///
-    /// # Errors
-    /// Returns an error if `serde_json` serialization fails.
     pub fn to_json_pretty(&self) -> Result<String> {
         serde_json::to_string_pretty(&self.to_json_value())
             .context("failed to serialize doctor report as JSON")
     }
 }
 
-/// Injectable environment and filesystem context for [`run_doctor`].
-///
-/// Production code constructs this via [`DoctorContext::from_env`]; unit tests populate every path
-/// and variable inside a `TempDir` so diagnostic logic never inspects the host OS.
 #[derive(Debug, Clone)]
 pub struct DoctorContext {
     pub broker_path: Option<PathBuf>,
-    /// Directories searched for required and optional executables (typically `$PATH`).
     pub path_dirs: Vec<PathBuf>,
-    /// Value of `$XDG_RUNTIME_DIR`, if set and non-empty.
     pub xdg_runtime_dir: Option<PathBuf>,
-    /// Value of `$WAYLAND_DISPLAY`, if set and non-empty.
     pub wayland_display: Option<String>,
-    /// Value of `$DISPLAY`, if set and non-empty.
     pub display: Option<String>,
-    /// Value of `$KYLVER_SOCKET`, if set and non-empty.
     pub kylver_socket_env: Option<PathBuf>,
-    /// Resolved compositor Unix control socket path to probe.
     pub socket_path: PathBuf,
-    /// Value of `$XDG_CURRENT_DESKTOP`, if set and non-empty.
     pub xdg_current_desktop: Option<String>,
-    /// Value of `$XDG_SESSION_TYPE`, if set and non-empty.
     pub xdg_session_type: Option<String>,
-    /// Value of `$DBUS_SESSION_BUS_ADDRESS`, if set and non-empty.
     pub dbus_session_bus_address: Option<String>,
-    /// Directory containing DRM device nodes (defaults to `/dev/dri`).
     pub dri_dir: PathBuf,
-    /// Directories searched for Vulkan ICD JSON manifests (defaults to `/etc/vulkan/icd.d` and
-    /// `/usr/share/vulkan/icd.d`).
     pub vulkan_icd_dirs: Vec<PathBuf>,
-    /// Value of `$VK_ICD_FILENAMES`, if set and non-empty.
     pub vk_icd_filenames: Option<String>,
-    /// Path to `systemd-logind` seats directory (defaults to `/run/systemd/seats`).
     pub systemd_seats_dir: PathBuf,
-    /// Path to the `seatd` Unix socket (defaults to `/run/seatd.sock`).
     pub seatd_socket_path: PathBuf,
-    /// Value of `$LIBSEAT_BACKEND`, if set and non-empty.
     pub libseat_backend: Option<String>,
-    /// XDG Base Directory snapshot used for bundled asset and user config discovery.
     pub xdg_env: XdgEnv,
-    /// Directories searched for `kylver.desktop` Wayland session entries.
     pub wayland_sessions_dirs: Vec<PathBuf>,
-    /// Directories searched for systemd user units in descending precedence.
     pub systemd_user_dirs: Vec<PathBuf>,
-    /// Directories searched for D-Bus session activation `.service` files in descending precedence.
     pub dbus_service_dirs: Vec<PathBuf>,
-    /// Whether to include development checkout directories (`<exe_dir>/../..` and `<cwd>`) when
-    /// searching for bundled assets via [`kylver_tokens::paths::kylver_layered_asset_dirs`].
     pub include_dev_tree: bool,
 }
 
 impl DoctorContext {
-    /// Captures the live process environment and standard Linux system paths.
     #[must_use]
     pub fn from_env(socket_override: Option<PathBuf>) -> Self {
         let xdg_env = XdgEnv::from_env();
@@ -314,7 +250,6 @@ fn dbus_service_dirs(env: &XdgEnv) -> Vec<PathBuf> {
     dirs
 }
 
-/// Runs all 6 diagnostic groups against `ctx` and returns a structured [`DoctorReport`].
 #[must_use]
 pub fn run_doctor(ctx: &DoctorContext) -> DoctorReport {
     let mut checks = Vec::new();

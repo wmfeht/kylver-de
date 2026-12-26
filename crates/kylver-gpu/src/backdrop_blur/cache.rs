@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Panel backing textures, signature matching and miss handling.
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::passes::Destination;

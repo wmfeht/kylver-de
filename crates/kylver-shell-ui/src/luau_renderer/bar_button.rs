@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Labelled bar pills and compact icon slots.
-
 use crate::bar::chrome::{
     BarGlyph, BarIconButtonSpec, BarSlotKind, bar_icon_button_el, bar_status_icon_el,
 };

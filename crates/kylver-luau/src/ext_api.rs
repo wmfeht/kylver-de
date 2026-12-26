@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Capability-checked Luau `shell.*` API module exposed to sandboxed shell extensions.
-
 use std::{
     collections::{BTreeSet, HashSet},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -36,31 +34,20 @@ use arguments::{from_lua_json, multi_args_to_json, to_lua_json};
 pub(crate) const TOPIC_HANDLERS_KEY: &str = "__kylver_ext_topic_handlers";
 pub(crate) const IPC_HANDLERS_KEY: &str = "__kylver_ext_ipc_handlers";
 
-/// Maximum permitted `timeout_ms` for widget `shell.process.run` calls (15 s).
 pub const MAX_WIDGET_PROCESS_TIMEOUT_MS: u64 = 15_000;
-/// Grace window added to `process.run` outer waits for process-group termination (750 ms).
 pub const PROCESS_REAP_GRACE_MS: u64 = 750;
-/// Minimum permitted `timeout_ms` for widget `shell.http.get` calls (100 ms).
 pub const MIN_WIDGET_HTTP_TIMEOUT_MS: u64 = 100;
-/// Maximum permitted `timeout_ms` for widget `shell.http.get` calls (15 s).
 pub const MAX_WIDGET_HTTP_TIMEOUT_MS: u64 = 15_000;
-/// Grace window added to `http.get` outer waits (500 ms).
 pub const HTTP_TIMEOUT_GRACE_MS: u64 = 500;
-/// Explicit upper bound for interactive PolicyKit/PAM submission waits (60 s).
 pub const POLKIT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
 const POLKIT_SUBMIT_WALL_GRACE: Duration = Duration::from_secs(1);
 
-/// Per-extension subscription and IPC registration metadata populated from Luau calls.
 #[derive(Debug, Default)]
 pub struct ExtensionBindings {
-    /// Event topic names or wildcard patterns registered via `shell.on` / `shell.*.on_change`.
     pub subscribed_topics: BTreeSet<String>,
-    /// IPC target identifiers registered via `shell.ipc.register`.
     pub ipc_targets: BTreeSet<String>,
 }
 
-/// Entry tracked inside [`LocalTimerQueue`] when the host bridge delegates timer ticking to
-/// [`crate::ExtensionManager::tick_timers`].
 #[derive(Debug, Clone)]
 pub(crate) struct ScheduledLocalTimer {
     pub(crate) id: String,
@@ -69,16 +56,12 @@ pub(crate) struct ScheduledLocalTimer {
     pub(crate) next_fire: Instant,
 }
 
-/// In-process timer queue used as a fallback when [`HostBridge::timer_schedule`] returns
-/// [`HostError::Unsupported`], enabling deterministic ticking via
-/// [`crate::ExtensionManager::tick_timers`].
 #[derive(Debug, Default)]
 pub(crate) struct LocalTimerQueue {
     next_id: u64,
     timers: Vec<ScheduledLocalTimer>,
 }
 
-/// Immutable per-extension context captured by `shell.*` closures.
 #[derive(Clone)]
 struct ApiContext {
     ext_id: Arc<str>,
@@ -184,7 +167,6 @@ fn host_err(err: HostError) -> mlua::Error {
     mlua::Error::RuntimeError(err.to_string())
 }
 
-/// Merges manifest `defaults` under runtime configuration `overrides`.
 pub(crate) fn merge_config(
     defaults: &serde_json::Map<String, serde_json::Value>,
     overrides: serde_json::Value,
@@ -198,8 +180,6 @@ pub(crate) fn merge_config(
     serde_json::Value::Object(merged)
 }
 
-/// Returns the [`ExtensionCapability`] required to subscribe to or receive events on `topic`, if
-/// any.
 pub(crate) fn required_capability_for_topic(topic: &str) -> Option<ExtensionCapability> {
     const TOPICS: &[(&str, ExtensionCapability)] = &[
         ("compositor", ExtensionCapability::Compositor),
@@ -233,8 +213,6 @@ pub(crate) fn required_capability_for_topic(topic: &str) -> Option<ExtensionCapa
         .find_map(|&(name, cap)| (namespace == name).then_some(cap))
 }
 
-/// Checks whether an extension with capability predicate `has_cap` is permitted to subscribe to or
-/// receive events for `topic`.
 pub(crate) fn check_topic_capability(
     topic: &str,
     has_cap: impl Fn(ExtensionCapability) -> bool,
@@ -248,10 +226,6 @@ pub(crate) fn check_topic_capability(
     Err(primary)
 }
 
-/// Builds and returns the `shell` Luau API table for a single extension VM.
-///
-/// # Errors
-/// Returns an [`mlua::Error`] if registering registry tables or closures fails.
 pub fn register_shell_module(
     lua: &Lua,
     ext_id: &str,
@@ -276,14 +250,12 @@ pub fn register_shell_module(
     )
 }
 
-/// Manifest fields borrowed while registering the `shell` API.
 pub(crate) struct ShellMetadata<'a> {
     pub(crate) ext_id: &'a str,
     pub(crate) capabilities: &'a [ExtensionCapability],
     pub(crate) defaults: &'a serde_json::Map<String, serde_json::Value>,
 }
 
-/// Runtime handles shared with the extension's `shell` closures.
 pub(crate) struct ShellRuntimeHandles {
     pub(crate) host: Arc<dyn HostBridge>,
     pub(crate) bindings: Arc<Mutex<ExtensionBindings>>,

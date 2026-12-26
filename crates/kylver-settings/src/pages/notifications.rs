@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Page 4: Notifications — live `org.freedesktop.Notifications` D-Bus status badge & DND toggle,
-//! test notification trigger, toast anchor/decks/limits/width, expiry timeouts, behavior toggles,
-//! history limit, and clickable muted-app unmute pills.
-
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -29,7 +25,6 @@ use crate::state::{SettingsPage, SettingsState};
 
 mod preview;
 
-/// Searchable keywords for global settings search across the Notifications page.
 pub const SEARCH_KEYWORDS: &str = "notifications toasts dbus org.freedesktop.notifications test preview inline anchor corner top-right top-center top-left bottom-right bottom-center bottom-left stack layout decks per-app flat max visible card width timeout normal low urgency hover pause fullscreen quiet critical dnd do not disturb sound chime audio history persist limit muted apps reset";
 
 const SERVICE_STATUS_META: SearchMeta = SearchMeta::new(

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Build the uniform batch and retain transient scene bindings through pass encoding.
 use bytemuck::{Pod, Zeroable};
 use kylver_core::hdr::{decode_sdr_eotf_rgb, mul_mat3_vec3, rec709_to_bt2020_matrix};
 
@@ -28,11 +27,6 @@ const _: () = {
     assert!(size_of::<BlurUniforms>() <= 256);
 };
 
-/// Precomputes normalized linear-filter paired Gaussian tap offsets and weights on CPU so
-/// `fs_blur` executes zero `exp()` or division instructions per fragment.
-///
-/// Supports `radius` in `1..=32` (up to `16` paired taps packed 2 per `vec4<f32>`).
-/// Returns `(center_weight, tap_count, packed_taps)`.
 pub(super) fn compute_gaussian_taps(radius: u32, sigma: f32) -> (f32, u32, [[f32; 4]; 8]) {
     let clamped_radius = radius.clamp(1, 32);
     let safe_sigma = f64::from(sigma.max(0.5));

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Plugin settings and representative sync outcomes.
-
 use kylver_luau::{
     EnumOption, ManifestSource, SettingFieldKind, SettingFieldSchema, SyncCategory, SyncDefaultMode,
 };

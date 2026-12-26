@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust XDG `.desktop` application scanner with field-code stripping, TUI/web-app badge
-//! classification, and optional XDG icon resolution.
-
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,17 +7,12 @@ use std::path::{Path, PathBuf};
 use crate::icon_lookup::XdgIconCache;
 use crate::launcher::model::{AppBadge, DesktopApp};
 
-/// Scans standard XDG application directories for launchable `.desktop` entries.
 #[must_use]
 pub fn load_desktop_apps(icon_cache: Option<&XdgIconCache>) -> Vec<DesktopApp> {
     let dirs = xdg_application_dirs();
     load_desktop_apps_from(&dirs, icon_cache)
 }
 
-/// Scans `.desktop` entries from explicit directories (higher-priority directories first).
-///
-/// Duplicate desktop IDs (matching file stems) are resolved in favor of the earlier directory,
-/// matching the Freedesktop Desktop Entry specification.
 #[must_use]
 pub fn load_desktop_apps_from(
     dirs: &[PathBuf],
@@ -62,8 +54,6 @@ pub fn load_desktop_apps_from(
     apps
 }
 
-/// Parses a single `.desktop` file into a [`DesktopApp`], returning `None` if the entry is
-/// hidden, `NoDisplay=true`, non-application, or missing required `Name`/`Exec` keys.
 #[must_use]
 pub fn parse_desktop_file(
     desktop_id: &str,
@@ -184,7 +174,6 @@ fn split_semicolon_list(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// Classifies an application entry as a TUI app, browser web app, or standard desktop app.
 #[must_use]
 pub fn classify_app_badge(
     exec: &str,
@@ -220,7 +209,6 @@ fn is_web_app_class(wm: &str) -> bool {
         .any(|prefix| lower.starts_with(prefix))
 }
 
-/// Returns `true` when `code` is a Freedesktop Desktop Entry `Exec=` field code letter.
 const fn is_desktop_field_code(code: char) -> bool {
     matches!(
         code,
@@ -228,10 +216,6 @@ const fn is_desktop_field_code(code: char) -> bool {
     )
 }
 
-/// Strips Freedesktop `Exec=` field codes (`%f`, `%F`, `%u`, `%U`, `%d`, `%D`, `%n`, `%N`, `%i`,
-/// `%c`, `%k`, `%v`, `%m`), unescapes literal `%%` into `%`, preserves unrelated percent
-/// sequences (such as `%20` in URLs) and internal spaces inside quoted arguments, and drops
-/// tokens that consisted solely of stripped field codes (such as `"%u"` or `'%F'`).
 #[must_use]
 pub fn strip_desktop_field_codes(exec: &str) -> String {
     let mut tokens = Vec::new();
@@ -297,7 +281,6 @@ impl ExecToken {
     }
 }
 
-/// Returns the standard XDG application directories ordered from highest to lowest priority.
 #[must_use]
 pub fn xdg_application_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -316,7 +299,6 @@ pub fn xdg_application_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Converts an arbitrary label into a lowercase ASCII hyphenated slug.
 #[must_use]
 pub fn slugify(value: &str) -> String {
     let mut out = String::with_capacity(value.len());

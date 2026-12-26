@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Dropdown triggers and segmented choice controls.
-
 use kylver_kit::icons::{IconName, icon_el};
 use kylver_kit::panel_ui::{
     SegmentOption, resolve_panel_radius, scale_text_style, segmented_control_styled,

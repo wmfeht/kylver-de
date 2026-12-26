@@ -29,8 +29,6 @@ pub(super) fn discard_backup(backup: Option<PathBuf>) {
     }
 }
 
-/// Revert rechecks symlink status after reading the backup; remove uses the metadata
-/// it already inspected when checking ownership.
 pub(super) fn restore_backup(
     path: &Path,
     backup: &Path,

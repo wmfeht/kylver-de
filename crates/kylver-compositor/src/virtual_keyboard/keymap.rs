@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Read client keymaps and switch between virtual and physical seat keymaps.
-
 use std::{
     fs::File,
     io::{self, Read},
@@ -16,10 +14,6 @@ use super::{
 };
 use crate::{focus::FocusTarget, state::KylverState};
 
-/// Safely reads up to `size` bytes from a Wayland keymap `OwnedFd` without `unsafe`, reading
-/// from offset 0 via `pread` (`FileExt::read_at`) so un-rewound memfds work and the client's
-/// shared file offset is untouched, and truncating at the first NUL byte so
-/// `xkb::Keymap::new_from_string` cannot panic in `CString::new`.
 pub(crate) fn read_keymap_from_fd(fd: OwnedFd, size: u32) -> Option<String> {
     let size_usize = usize::try_from(size).ok()?;
     if size_usize == 0 || size_usize > MAX_VIRTUAL_KEYMAP_BYTES {
@@ -65,7 +59,6 @@ fn read_keymap_bytes(file: File, bytes: &mut Vec<u8>, size: u32) -> Option<()> {
     Some(())
 }
 
-/// Ensures the cached physical keymap string is populated in [`super::VirtualKeyboardRegistry`].
 fn ensure_physical_keymap_cached(state: &mut KylverState) {
     if state.virtual_keyboards.physical_keymap_cache.is_none()
         && let Some((text, keymap)) = state.xkb_runtime.compile_physical_keymap()
@@ -74,9 +67,6 @@ fn ensure_physical_keymap_cached(state: &mut KylverState) {
     }
 }
 
-/// Restores the physical seat XKB keymap onto `state.keyboard` if a custom virtual keyboard keymap
-/// is currently installed, re-applying physical locks (`CapsLock` / `NumLock`) and any live
-/// virtual-keyboard modifiers while respecting lock-screen focus isolation.
 pub(crate) fn restore_physical_keymap_if_virtual_active(state: &mut KylverState) -> bool {
     if !state.virtual_keyboards.has_active_virtual_keymap() {
         return false;
@@ -108,12 +98,6 @@ pub(crate) fn restore_physical_keymap_if_virtual_active(state: &mut KylverState)
     restored
 }
 
-/// Ensures `state.keyboard` has the appropriate keymap installed for `vk_id` before dispatching a
-/// virtual keyboard `key` or `modifiers` request.
-///
-/// When the virtual keyboard uploaded a keymap identical to the seat's physical keymap, the
-/// physical keymap is kept in place (or restored if another virtual keyboard had installed a
-/// custom keymap), avoiding redundant `wl_keyboard::keymap` broadcasts.
 pub(super) fn ensure_virtual_keymap_active(state: &mut KylverState, vk_id: VirtualKeyboardId) {
     ensure_physical_keymap_cached(state);
 

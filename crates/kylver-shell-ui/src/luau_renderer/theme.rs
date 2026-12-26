@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Semantic colors, icon aliases and font families.
-
 use kylver_kit::fonts::active_nerd_font_family;
 use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
@@ -9,8 +7,6 @@ use rune::{Color, Family};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-/// Resolves a semantic color token (e.g. `"accent"`, `"bar.bg"`, `"text.muted"`) or `#rrggbb[aa]`
-/// hex string into a linear-light [`rune::Color`].
 #[must_use]
 pub fn resolve_color(token: &str, look: &KylverLook) -> Color {
     let trimmed = token.trim();
@@ -74,7 +70,6 @@ pub fn resolve_color(token: &str, look: &KylverLook) -> Color {
     }
 }
 
-/// Parses `#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa` hex strings into a [`rune::Color`].
 #[must_use]
 pub fn parse_hex_color(raw: &str) -> Option<Color> {
     let hex = raw.trim().strip_prefix('#')?;
@@ -118,8 +113,6 @@ pub fn parse_hex_color(raw: &str) -> Option<Color> {
     })
 }
 
-/// Resolves a named icon string (canonical [`IconName`] IDs plus common Lucide/shell aliases) to
-/// a bundled [`IconName`].
 #[must_use]
 pub fn resolve_named_icon(name: &str) -> Option<IconName> {
     if let Some(exact) = IconName::from_id(name) {
@@ -162,7 +155,6 @@ pub fn resolve_named_icon(name: &str) -> Option<IconName> {
     }
 }
 
-/// Upper bound on distinct custom font-family names interned by [`resolve_font_family`].
 const MAX_INTERNED_FONT_FAMILIES: usize = 128;
 
 fn intern_font_family(name: &str, fallback: &'static str) -> &'static str {
@@ -196,9 +188,6 @@ fn intern_font_family(name: &str, fallback: &'static str) -> &'static str {
     leaked
 }
 
-/// Resolves an optional font family hint (`"mono"`, `"sans"`, `"nerd"`, or explicit family name)
-/// into a static family string suitable for [`rune::Family::Named`], inheriting the user's
-/// configured [`kylver_kit::look::Families`] from `look`.
 #[must_use]
 pub fn resolve_font_family(hint: Option<&str>, look: &KylverLook) -> &'static str {
     let trimmed = hint.map(str::trim).filter(|s| !s.is_empty());
@@ -223,9 +212,6 @@ pub fn resolve_font_family(hint: Option<&str>, look: &KylverLook) -> &'static st
     }
 }
 
-/// Resolves an optional font family hint into a [`rune::Family`], using [`Family::Sans`] and
-/// [`Family::Mono`] for semantic UI/mono text so Rune's runtime family stacks (configured from
-/// `look.families` plus Nerd Font PUA fallback) apply and live-update seamlessly.
 #[must_use]
 pub(super) fn resolve_rune_family(hint: Option<&str>, look: &KylverLook) -> Family {
     let trimmed = hint.map(str::trim).filter(|s| !s.is_empty());

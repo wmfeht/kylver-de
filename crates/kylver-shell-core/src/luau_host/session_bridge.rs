@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Live idle and lock status and session controls.
-
 use kylver_luau::{HostError, HostResult};
 use kylver_services::idle::LockStatusSnapshot;
 use serde_json::{Value, json};

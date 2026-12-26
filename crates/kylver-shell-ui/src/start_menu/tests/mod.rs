@@ -228,7 +228,6 @@ impl MenuPanel {
             .unwrap_or_else(|err| panic!("{action} {arg}: {err}"))
     }
 
-    /// Drain only the actions emitted since the last check on this panel.
     fn actions(&self) -> Vec<ShellAction> {
         drain_rx(&self.rx)
     }

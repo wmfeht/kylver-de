@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! DRM connector discovery, EDID/property probing, and bipartite CRTC allocation.
-
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -20,7 +18,6 @@ use tracing::{debug, warn};
 use super::modes::{DrmModeCandidate, build_mode_summaries, select_best_mode};
 use crate::edid::{EdidHdrCapabilities, ParsedEdid, parse_edid};
 
-/// Pure connector candidate descriptor consumed by [`allocate_connector_crtcs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ConnectorCrtcCandidate {
     pub(super) connector: connector::Handle,
@@ -28,8 +25,6 @@ pub(super) struct ConnectorCrtcCandidate {
     pub(super) possible_crtcs: Vec<crtc::Handle>,
 }
 
-/// Discovered connected DRM connector with parsed EDID metadata, available modes, and eligible
-/// CRTC handles.
 #[derive(Debug, Clone)]
 pub(super) struct DiscoveredConnector {
     pub(super) connector: connector::Handle,
@@ -168,18 +163,6 @@ impl<'a> CrtcAllocator<'a> {
     }
 }
 
-/// Deterministic augmenting-path (Kuhn) bipartite matcher allocating distinct physical CRTCs to
-/// connected DRM connectors.
-///
-/// Guarantees:
-/// 1. Every active `(connector, crtc)` pair in `existing` whose `connector` is still connected and
-///    whose `crtc` remains eligible in `possible_crtcs` is preserved and locked first (preventing
-///    flicker or unnecessary modesets on already-active displays during hotplug).
-/// 2. Remaining unmatched connectors are matched in deterministic input order via Kuhn augmenting
-///    paths over non-locked CRTCs so overlapping `possible_crtcs` masks (e.g. DisplayPort MST
-///    docks) achieve maximum cardinality without disturbing active outputs.
-/// 3. If more connectors are connected than physical CRTCs permit, overflow connectors are omitted
-///    from the returned bindings so the caller can log CRTC starvation and register them disabled.
 pub(super) fn allocate_connector_crtcs(
     connectors: &[ConnectorCrtcCandidate],
     existing: &[(connector::Handle, crtc::Handle)],
@@ -214,8 +197,6 @@ fn is_dri_card_path(path: &Path) -> bool {
         .is_some_and(|name| name.starts_with("card"))
 }
 
-/// Reads and decodes the `"EDID"` property blob on `connector`, returning `None` when the blob is
-/// absent, empty, or fails EDID v1.3/v1.4 validation.
 pub(super) fn read_connector_edid(
     drm: &impl ControlDevice,
     connector: connector::Handle,
@@ -287,8 +268,6 @@ fn decode_connector_edid_blob(
     }
 }
 
-/// Collects every CRTC handle eligible to drive `conn` across its encoders, placing the currently
-/// active encoder's CRTC first when present so initial allocation avoids unnecessary modesets.
 pub(super) fn collect_connector_possible_crtcs(
     drm: &DrmDevice,
     resources: &ResourceHandles,
@@ -326,9 +305,6 @@ fn append_encoder_possible_crtcs(
     }
 }
 
-/// Returns `true` if a connector's `(property_name, raw_value)` pairs include the DRM
-/// `"non-desktop"` property with a non-zero value (such as VR headsets intended for DRM leasing
-/// rather than desktop compositing).
 pub(super) fn is_non_desktop_connector_props<'a>(
     props: impl IntoIterator<Item = (&'a [u8], u64)>,
 ) -> bool {
@@ -337,8 +313,6 @@ pub(super) fn is_non_desktop_connector_props<'a>(
         .any(|(name, value)| name == b"non-desktop" && value != 0)
 }
 
-/// Probes `connector` for the DRM `"non-desktop"` property and returns `true` when its value is
-/// non-zero (e.g. VR headsets that must not be configured as desktop monitors).
 pub(super) fn connector_is_non_desktop(
     drm: &impl ControlDevice,
     connector: connector::Handle,
@@ -346,8 +320,6 @@ pub(super) fn connector_is_non_desktop(
     connector_has_matching_prop(drm, connector, |pair| is_non_desktop_connector_props(pair))
 }
 
-/// Returns `true` if a connector's `(property_name, raw_value)` pairs include the DRM
-/// `"vrr_capable"` property with a non-zero value.
 pub(super) fn is_vrr_capable_connector_props<'a>(
     props: impl IntoIterator<Item = (&'a [u8], u64)>,
 ) -> bool {
@@ -356,8 +328,6 @@ pub(super) fn is_vrr_capable_connector_props<'a>(
         .any(|(name, value)| name == b"vrr_capable" && value != 0)
 }
 
-/// Probes `connector` for the read-only DRM `"vrr_capable"` property, returning `false` cleanly
-/// when the driver or connector does not expose it.
 pub(super) fn connector_is_vrr_capable(
     drm: &impl ControlDevice,
     connector: connector::Handle,
@@ -382,8 +352,6 @@ where
     })
 }
 
-/// Probes `crtc` for a mutable `"VRR_ENABLED"` KMS property handle, returning `None` cleanly on
-/// drivers or CRTCs that do not expose it.
 pub(super) fn probe_crtc_vrr_enabled_prop(
     drm: &impl ControlDevice,
     crtc: crtc::Handle,
@@ -400,9 +368,6 @@ pub(super) fn probe_crtc_vrr_enabled_prop(
     None
 }
 
-/// Discovers all currently connected desktop DRM connectors with at least one valid mode,
-/// skipping `"non-desktop"` connectors (e.g. VR headsets), decoding EDID metadata, and
-/// enumerating each connector's eligible CRTC handles.
 pub(super) fn discover_connected_outputs(
     drm: &DrmDevice,
     probe: bool,

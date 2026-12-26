@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! Match notification invocation targets to compositor windows.
-
 use kylver_protocol::ipc::WindowSummary;
 
-/// Resolves the best matching compositor window ID for a notification invoke target using
-/// Kylver's native [`WindowSummary`] list (matching `desktop_entry` then `app_name` against
-/// `app_id`, including reverse-DNS last-segment matching).
 #[must_use]
 pub fn match_notification_window_id(
     windows: &[WindowSummary],

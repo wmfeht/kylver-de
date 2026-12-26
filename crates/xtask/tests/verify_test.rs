@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Hermetic integration tests for `xtask verify-staging` and `xtask verify-arch-pkg`.
-//!
-//! Every test runs inside an isolated [`tempfile::TempDir`] without modifying any host paths.
-
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};

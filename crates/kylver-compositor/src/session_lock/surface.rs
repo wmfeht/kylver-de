@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: MIT
 
-//! Configure tracking and commit validation for a single lock surface.
 use super::*;
 use smithay::wayland::compositor::SurfaceData;
 
-/// Configure state sent to an `ext_session_lock_surface_v1`.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub struct LockSurfaceState {
-    /// Configured logical `(width, height)` for the lock surface.
     pub size: Option<Size<u32, Logical>>,
 }
 
-/// A pending configure event tracked for `ext_session_lock_surface_v1.ack_configure` validation.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct LockSurfaceConfigure {
-    /// Logical size communicated by the configure event.
     pub state: LockSurfaceState,
-    /// Protocol serial sent in `ext_session_lock_surface_v1.configure`.
     pub serial: Serial,
 }
 
@@ -29,7 +23,6 @@ impl LockSurfaceConfigure {
     }
 }
 
-/// Per-`wl_surface` `ext_session_lock_surface_v1` state stored in Smithay's `SurfaceData::data_map`.
 #[derive(Debug)]
 struct LockSurfaceAttributes {
     surface: ExtSessionLockSurfaceV1,
@@ -63,7 +56,6 @@ impl LockSurfaceAttributes {
     }
 }
 
-/// Handle wrapping an active `ext_session_lock_surface_v1` resource and its underlying `wl_surface`.
 #[derive(Clone, Debug)]
 pub struct LockSurface {
     shell_surface: ExtSessionLockSurfaceV1,
@@ -85,30 +77,24 @@ impl LockSurface {
         }
     }
 
-    /// Returns `true` while both the `wl_surface` and its `ext_session_lock_surface_v1` role
-    /// resource are alive.
     #[inline]
     #[must_use]
     pub fn alive(&self) -> bool {
         self.surface.alive() && self.shell_surface.is_alive()
     }
 
-    /// Accesses the underlying [`WlSurface`].
     #[inline]
     #[must_use]
     pub fn wl_surface(&self) -> &WlSurface {
         &self.surface
     }
 
-    /// Accesses the underlying [`ExtSessionLockSurfaceV1`] role resource.
     #[inline]
     #[must_use]
     pub fn shell_surface(&self) -> &ExtSessionLockSurfaceV1 {
         &self.shell_surface
     }
 
-    /// Records a pending configure for `(width, height)` and sends
-    /// `ext_session_lock_surface_v1.configure`.
     pub fn send_configure_size(&self, width: u32, height: u32) {
         let next_state = LockSurfaceState {
             size: Some(Size::from((width, height))),

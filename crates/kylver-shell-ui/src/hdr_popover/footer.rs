@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Footer Reset/Delete/Save bar, shadowed-scope menu, shared button, and backdrop helpers.
-
 use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::{PanelStyle, resolve_panel_radius, scale_text_style};
 use rune::{Color, Cursor, El, Tx, col, el, row, spacer, text};

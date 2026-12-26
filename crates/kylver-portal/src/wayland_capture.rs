@@ -1,22 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Wayland `ext-image-copy-capture-v1` capture client and live output/toplevel catalog.
-//!
-//! Runs a dedicated `kylver-pw-wl` OS worker thread that owns the `wayland-client` connection,
-//! tracks live `wl_output` (plus optional `zxdg_output_v1`) and `ext_foreign_toplevel_list_v1`
-//! catalogs in a thread-safe [`CaptureCatalog`], and drives both:
-//!
-//! - **One-shot snapshot captures** ([`WaylandCaptureClient::capture_snapshot`]) returning
-//!   [`CapturedImage`] buffers convertible to [`image::RgbaImage`], PNG bytes, or aspect-preserving
-//!   `320×180` ScreenCast source-picker thumbnails.
-//! - **Continuous capture sessions** ([`CaptureSessionCommand`]) backed by `ext-image-copy-capture-v1`
-//!   and reusable 3-slot `memfd` buffer pools ([`ShmBufferPool`]), with immediate pause gating
-//!   (`0%` idle compositor GPU overhead), cursor mode handling (`Hidden` / `Embedded` / `Metadata`),
-//!   resize renegotiation on `FailureReason::BufferConstraints`, and target-closed notification on
-//!   `session.stopped`.
-//!
-//! This module is 100% safe Rust (zero `unsafe`).
-
 use std::{
     collections::HashMap,
     os::fd::OwnedFd,
@@ -95,7 +78,6 @@ pub use snapshot::{CapturedImage, compute_aspect_fit_dimensions};
 #[cfg(test)]
 use worker::{MAX_PREPARE_READ_ATTEMPTS, prepare_read_after_dispatch, prepare_read_with};
 
-/// Maximum consecutive `BufferConstraints` retries allowed for a one-shot snapshot capture.
 const MAX_SNAPSHOT_RETRIES: u8 = 2;
 
 struct SnapshotRequest {

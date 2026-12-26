@@ -1,23 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! `org.freedesktop.impl.portal.Screenshot` (v2) D-Bus backend for `kylver-portal`.
-//!
-//! Implements both `Screenshot` (non-interactive one-shot Wayland capture + interactive compositor
-//! capture overlay via `kylver-protocol` IPC) and `PickColor` (1×1 pixel sRGB sampling normalized
-//! to `(f64, f64, f64)` in `[0.0, 1.0]`).
-//!
-//! Security & durability invariants:
-//! - Every interactive and non-interactive call exports a transient
-//!   `org.freedesktop.impl.portal.Request` at `handle` so `Request.Close()` cancels cleanly with
-//!   portal response code `1`.
-//! - Screenshots are written atomically via `O_CREAT | O_EXCL` (`create_new(true)`, mode `0o600`)
-//!   temporary file + `sync_all()` + `rename` inside a `0o700` directory
-//!   (`$XDG_CACHE_HOME/kylver/portal-screenshots`, refusing symlinks).
-//! - Returned URIs follow RFC 8089 / RFC 3986 percent-encoding (`file://...`) so paths with
-//!   spaces, UTF-8 characters, `#`, or `%` are always valid URIs.
-//!
-//! This module is 100% safe Rust (zero `unsafe`).
-
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
@@ -50,40 +32,28 @@ use crate::{
     wayland_capture::CapturedImage,
 };
 
-/// Interface version advertised on `org.freedesktop.impl.portal.Screenshot`.
 pub const SCREENSHOT_VERSION: u32 = 2;
 
-/// Maximum wait duration for an interactive compositor screenshot overlay capture (`120 s`).
 pub const INTERACTIVE_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Polling interval while waiting for the compositor capture overlay to save a new screenshot.
 const INTERACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
-/// Errors returned by screenshot capture, atomic PNG storage, URI formatting, or color picking.
 #[derive(Debug, Error)]
 pub enum ScreenshotError {
-    /// Target screenshot path must be absolute to form a valid RFC 8089 `file://` URI.
     #[error("screenshot path is not absolute: {0}")]
     RelativePath(PathBuf),
-    /// Refused to write through a symlinked screenshot directory or file.
     #[error("refusing symlink path for portal screenshot: {0}")]
     SymlinkRefused(PathBuf),
-    /// Filesystem I/O error while creating the cache directory or writing PNG bytes.
     #[error("screenshot filesystem I/O error: {0}")]
     Io(#[from] io::Error),
-    /// Underlying Wayland capture or PNG encoding failed.
     #[error("screenshot capture failed: {0}")]
     Capture(String),
-    /// Compositor IPC request failed or timed out.
     #[error("compositor IPC screenshot request failed: {0}")]
     Ipc(String),
-    /// Operation was cancelled by `org.freedesktop.impl.portal.Request.Close()`.
     #[error("screenshot request cancelled")]
     Cancelled,
 }
 
-/// Converts an 8-bit per-channel sRGB triple `(r, g, b)` into normalized portal `(f64, f64, f64)`
-/// coordinates in `[0.0, 1.0]`.
 #[must_use]
 pub fn rgb8_to_portal_srgb(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
     (
@@ -93,8 +63,6 @@ pub fn rgb8_to_portal_srgb(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
     )
 }
 
-/// Samples a single 1×1 pixel `(r, g, b)` at `(x, y)` from a tightly-packed `RGBA8`
-/// [`CapturedImage`], returning `None` when coordinates fall outside image bounds.
 #[must_use]
 pub fn sample_pixel_rgb8(image: &CapturedImage, x: u32, y: u32) -> Option<(u8, u8, u8)> {
     if x >= image.width || y >= image.height {
@@ -110,15 +78,6 @@ pub fn sample_pixel_rgb8(image: &CapturedImage, x: u32, y: u32) -> Option<(u8, u
     Some((r, g, b))
 }
 
-/// Formats an absolute Unix filesystem path into an RFC 8089 / RFC 3986 percent-encoded
-/// `file://` URI.
-///
-/// Preserves RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) and `/` path
-/// separators while percent-encoding spaces (`%20`), `#` (`%23`), `%` (`%25`), `?` (`%3F`), and
-/// raw UTF-8 / non-ASCII bytes.
-///
-/// # Errors
-/// Returns [`ScreenshotError::RelativePath`] if `path` is not absolute.
 pub fn path_to_file_uri(path: &Path) -> Result<String, ScreenshotError> {
     if !path.is_absolute() {
         return Err(ScreenshotError::RelativePath(path.to_path_buf()));
@@ -140,9 +99,6 @@ pub fn path_to_file_uri(path: &Path) -> Result<String, ScreenshotError> {
     Ok(uri)
 }
 
-/// Resolves the default portal screenshot cache directory:
-/// `$XDG_CACHE_HOME/kylver/portal-screenshots`, falling back to
-/// `$HOME/.cache/kylver/portal-screenshots`.
 #[must_use]
 pub fn default_screenshots_dir() -> Option<PathBuf> {
     if let Some(cache_home) = std::env::var_os("XDG_CACHE_HOME")
@@ -164,14 +120,6 @@ pub fn default_screenshots_dir() -> Option<PathBuf> {
         })
 }
 
-/// Atomically writes `png_bytes` to a newly created `0o600` file inside `dir` (creating `dir`
-/// with mode `0o700` and refusing symlinks).
-///
-/// Uses `OpenOptions::new().write(true).create_new(true).mode(0o600)` on a temporary file, calls
-/// `sync_all()`, and atomically renames to `screenshot-<unix_ms>-<rand8>.png`.
-///
-/// # Errors
-/// Returns [`ScreenshotError::SymlinkRefused`] or [`ScreenshotError::Io`] on failure.
 pub fn write_png_atomic(dir: &Path, png_bytes: &[u8]) -> Result<PathBuf, ScreenshotError> {
     ensure_private_dir_no_symlink(dir)?;
 
@@ -219,27 +167,20 @@ fn ensure_private_dir_no_symlink(dir: &Path) -> Result<(), ScreenshotError> {
     })
 }
 
-/// Boxed future alias returned by [`ScreenshotProvider`] implementations.
 pub type ScreenshotFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, ScreenshotError>> + Send + 'a>>;
 
-/// Backend provider executing non-interactive snapshots, interactive compositor captures, and
-/// 1×1 color sampling for [`ScreenshotBackend`].
 pub trait ScreenshotProvider: Send + Sync {
-    /// Captures a full-output one-shot snapshot when `interactive == false`.
     fn capture_noninteractive<'a>(
         &'a self,
         cancel_token: RequestCancelToken,
     ) -> ScreenshotFuture<'a, CapturedImage>;
 
-    /// Triggers the interactive compositor capture overlay (`CaptureAction::Overlay { mode:
-    /// Some(Screenshot) }`) and awaits the resulting saved PNG path or cancellation.
     fn capture_interactive<'a>(
         &'a self,
         cancel_token: RequestCancelToken,
     ) -> ScreenshotFuture<'a, PathBuf>;
 
-    /// Samples a single 8-bit sRGB pixel `(r, g, b)` for `Screenshot.PickColor`.
     fn pick_color_rgb8<'a>(
         &'a self,
         cancel_token: RequestCancelToken,
@@ -249,7 +190,6 @@ pub trait ScreenshotProvider: Send + Sync {
 mod live;
 pub use live::{LiveScreenshotProvider, extract_focused_output_name};
 
-/// Shared state controller and D-Bus registrar for `org.freedesktop.impl.portal.Screenshot` v2.
 #[derive(Clone)]
 pub struct ScreenshotBackend {
     requests: RequestRegistry,
@@ -258,7 +198,6 @@ pub struct ScreenshotBackend {
 }
 
 impl ScreenshotBackend {
-    /// Creates a production [`ScreenshotBackend`] backed by Wayland capture and compositor IPC.
     #[must_use]
     pub fn live(requests: RequestRegistry, media: Arc<LiveScreenCastMediaBackend>) -> Self {
         Self {
@@ -268,7 +207,6 @@ impl ScreenshotBackend {
         }
     }
 
-    /// Creates a [`ScreenshotBackend`] with an injected [`ScreenshotProvider`] (for offline tests).
     #[must_use]
     pub fn with_provider(requests: RequestRegistry, provider: Arc<dyn ScreenshotProvider>) -> Self {
         Self {
@@ -278,18 +216,12 @@ impl ScreenshotBackend {
         }
     }
 
-    /// Overrides the output directory used for non-interactive PNG screenshots.
     #[must_use]
     pub fn with_screenshots_dir(mut self, dir: PathBuf) -> Self {
         self.screenshots_dir_override = Some(dir);
         self
     }
 
-    /// Registers `org.freedesktop.impl.portal.Screenshot` at [`PORTAL_OBJECT_PATH`] on
-    /// `connection`.
-    ///
-    /// # Errors
-    /// Returns [`zbus::Error`] if exporting the interface fails.
     pub async fn register(&self, connection: &Connection) -> zbus::Result<()> {
         let iface = ScreenshotDbusInterface {
             backend: self.clone(),
@@ -321,7 +253,6 @@ impl ScreenshotBackend {
         }
     }
 
-    /// Handles `org.freedesktop.impl.portal.Screenshot.Screenshot`.
     pub async fn screenshot(
         &self,
         connection: Option<&Connection>,
@@ -381,7 +312,6 @@ impl ScreenshotBackend {
         }
     }
 
-    /// Handles `org.freedesktop.impl.portal.Screenshot.PickColor`.
     pub async fn pick_color(
         &self,
         connection: Option<&Connection>,

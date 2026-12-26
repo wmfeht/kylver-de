@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! XKB interpretation, repeat pacing and lock surface focus.
-
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 

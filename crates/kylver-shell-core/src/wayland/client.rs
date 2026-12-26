@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Connection setup and handling the shell client before event-loop insertion.
-
 use kylver_services::IdleNotificationKind;
 use rustix::io::{FdFlags, fcntl_setfd};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -15,27 +13,18 @@ use super::{
 };
 use crate::surface::DpmsMode;
 
-/// Errors returned by [`WaylandShellClient`] connection, binding, or protocol operations.
 #[derive(Debug, Error)]
 pub enum WaylandClientError {
-    /// Connecting to the Wayland compositor via `WAYLAND_SOCKET` or `WAYLAND_DISPLAY` failed.
     #[error("failed to connect to Wayland display: {0}")]
     Connect(#[from] wayland_client::ConnectError),
-    /// Dispatching or roundtripping the Wayland event queue failed.
     #[error("Wayland dispatch error: {0}")]
     Dispatch(#[from] wayland_client::DispatchError),
-    /// Flushing requests to the Wayland socket failed.
     #[error("Wayland backend I/O error: {0}")]
     Backend(#[from] wayland_client::backend::WaylandError),
-    /// Required Wayland global was not advertised by the compositor.
     #[error("required Wayland global `{global}` is not available on this compositor")]
-    MissingGlobal {
-        /// Missing interface name.
-        global: &'static str,
-    },
+    MissingGlobal { global: &'static str },
 }
 
-/// Connected `kylver_shell_v1` Wayland client ready to be inserted into a `calloop` event loop.
 pub struct WaylandShellClient {
     connection: Connection,
     event_queue: EventQueue<WaylandShellState>,
@@ -43,13 +32,6 @@ pub struct WaylandShellClient {
 }
 
 impl WaylandShellClient {
-    /// Connects to the compositor automatically via `WAYLAND_SOCKET` (trusted FD passed by
-    /// `kylver`) or `WAYLAND_DISPLAY`, discovers initial globals, and roundtrips once to populate
-    /// outputs and seat capabilities.
-    ///
-    /// # Errors
-    /// Returns [`WaylandClientError`] if connecting, roundtripping, or binding required globals
-    /// fails.
     pub fn connect_to_env() -> Result<Self, WaylandClientError> {
         let connection = Connection::connect_to_env()?;
         // `kylver` clears `FD_CLOEXEC` on the pre-authenticated `WAYLAND_SOCKET` descriptor so
@@ -60,11 +42,6 @@ impl WaylandShellClient {
         Self::from_connection(connection)
     }
 
-    /// Wraps an already-connected Wayland [`Connection`] (useful for socketpair integration tests),
-    /// binds globals, and performs the initial roundtrip handshake.
-    ///
-    /// # Errors
-    /// Returns [`WaylandClientError`] if roundtripping or binding required globals fails.
     pub fn from_connection(connection: Connection) -> Result<Self, WaylandClientError> {
         let mut event_queue: EventQueue<WaylandShellState> = connection.new_event_queue();
         let qh = event_queue.handle();
@@ -87,58 +64,44 @@ impl WaylandShellClient {
         })
     }
 
-    /// Registers (or re-arms) an `ext-idle-notify-v1` idle timeout for `kind` at `timeout_ms`.
     pub fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
         self.state.register_idle_timeout(kind, timeout_ms)
     }
 
-    /// Destroys and clears any active `ext-idle-notify-v1` notification for `kind`.
     pub fn clear_idle_timeout(&mut self, kind: IdleNotificationKind) {
         self.state.clear_idle_timeout(kind);
     }
 
-    /// Requests display output DPMS power state via `kylver_shell_manager_v1.set_dpms` (v4).
     #[must_use]
     pub fn set_dpms(&self, mode: DpmsMode, output_name: Option<&str>) -> bool {
         self.state.set_dpms(mode, output_name)
     }
 
-    /// Requests compositor-supervised session lock via `kylver_shell_manager_v1.request_lock` (v4).
     #[must_use]
     pub fn request_lock(&self) -> bool {
         self.state.request_lock()
     }
 
-    /// Cycles the active XKB keyboard layout by signed `delta` via
-    /// `kylver_shell_manager_v1.switch_keyboard_layout` (v5).
     #[must_use]
     pub fn switch_keyboard_layout(&self, delta: i32) -> bool {
         self.state.switch_keyboard_layout(delta)
     }
 
-    /// Activates a zero-based XKB keyboard layout group via
-    /// `kylver_shell_manager_v1.set_keyboard_layout_index` (v5).
     #[must_use]
     pub fn set_keyboard_layout_index(&self, index: u32) -> bool {
         self.state.set_keyboard_layout_index(index)
     }
 
-    /// Pushes a JSON-encoded `ActivitySnapshot` via
-    /// `kylver_shell_manager_v1.sync_activity_snapshot` (v6).
     #[must_use]
     pub fn sync_activity_snapshot(&self, json_payload: &str) -> bool {
         self.state.sync_activity_snapshot(json_payload)
     }
 
-    /// Pushes the Start Menu application catalog via
-    /// `kylver_shell_manager_v1.sync_app_catalog_fd` (v6).
     #[must_use]
     pub fn sync_app_catalog_fd(&self, memfd: BorrowedFd<'_>, byte_size: u32) -> bool {
         self.state.sync_app_catalog_fd(memfd, byte_size)
     }
 
-    /// Splits this client into its `(Connection, EventQueue, WaylandShellState)` components so
-    /// [`calloop_wayland_source::WaylandSource`] can be inserted into a `calloop::EventLoop`.
     #[must_use]
     pub fn into_parts(self) -> (Connection, EventQueue<WaylandShellState>, WaylandShellState) {
         (self.connection, self.event_queue, self.state)
@@ -158,7 +121,6 @@ impl Drop for WaylandShellState {
 }
 
 impl WaylandShellState {
-    /// Creates an empty [`WaylandShellState`] bound to `qh`.
     #[must_use]
     pub fn new(qh: QueueHandle<Self>) -> Self {
         Self {
@@ -192,7 +154,6 @@ impl WaylandShellState {
         }
     }
 
-    /// Drains all queued [`WaylandEvent`]s collected during Wayland queue dispatch.
     pub fn drain_events(&mut self) -> Vec<WaylandEvent> {
         self.events.drain(..).collect()
     }

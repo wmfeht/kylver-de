@@ -1,8 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- Media Player `320px` PopupCard builder (`kylver.media`, `WP-08-08`).
-
 export type MediaPlayer = {
 	key: string,
 	bus_name: string?,
@@ -66,7 +64,6 @@ function Panel.has_valid_length(player: MediaPlayer?): boolean
 	return len ~= nil and is_finite_number(len) and len > 0
 end
 
---- Formats a non-negative duration in seconds as `mm:ss`, or `h:mm:ss` when `>= 3600s`.
 function Panel.format_duration(seconds: number): string
 	if not is_finite_number(seconds) or seconds < 0 then
 		return "00:00"
@@ -83,8 +80,6 @@ function Panel.format_duration(seconds: number): string
 	return string.format("%02d:%02d", mins, secs)
 end
 
---- Estimates the active player's current playback position in microseconds at `now_ms`,
---- advancing linearly while playing and clamping strictly to `0..=length_us`.
 function Panel.estimate_position_us(player: MediaPlayer, now_ms: number?): number
 	local raw_len = player.length_us
 	local len_us: number? = if raw_len ~= nil and is_finite_number(raw_len) and raw_len > 0 then raw_len else nil
@@ -146,10 +141,6 @@ local function is_safe_local_art_path(path: string): boolean
 	return true
 end
 
---- Sanitizes an MPRIS `art_url` into a safe local filesystem path suitable for `ui.image`.
---- Accepts ONLY `file://localhost/...`, `file:///...`, or bare absolute paths starting with `/`,
---- rejecting all remote/non-file schemes, non-localhost file hosts, relative paths, control
---- characters, backslashes, and any `..` traversal segments (literal or percent-encoded).
 function Panel.sanitize_art_source(art_url: string?): string?
 	local cleaned = Panel.trim(art_url)
 	if cleaned == "" then
@@ -274,8 +265,6 @@ local function render_seek_section(active: MediaPlayer, inner_w: number, opts: P
 	})
 end
 
---- Renders the Media PopupCard body (`64x64` album art, metadata, interactive seek slider,
---- LTR transport controls, and multi-player source switcher).
 function Panel.render(
 	active: MediaPlayer?,
 	players: { MediaPlayer },

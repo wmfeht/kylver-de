@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Isolated compositor and client connections shared by the input scenarios.
 use std::fs;
 
 use kylver_compositor::state::KylverState;

@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Unified first-frame `PAGE_FLIP_EVENT | ALLOW_MODESET` HDR/SDR commit helper, steady-state
-//! direct `rt.drm.atomic_commit` HDR flip/VRR path, order-safe `HDR -> SDR` convergence with
-//! `Option<DrmSurface>` escape hatch, and fail-closed `HDR -> SDR` revert helper.
-
 use std::time::Instant;
 
 use kylver_core::Size;
@@ -35,8 +31,6 @@ use crate::backend::drm::{
     vrr::{DrmVrrController, PreparedVrrCommit},
 };
 
-/// Errors produced by steady-state direct `atomic_commit` HDR submissions without referencing
-/// Smithay's private `AccessError` type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::backend::drm) enum HdrPlaneCommitError {
     Busy,
@@ -54,11 +48,6 @@ impl std::fmt::Display for HdrPlaneCommitError {
     }
 }
 
-/// Parameters for the unified first-frame `PAGE_FLIP_EVENT | ALLOW_MODESET` modeset commit.
-///
-/// Callers must wait for GPU completion in userspace before calling
-/// [`submit_unified_modeset_commit`]; the blocking `ALLOW_MODESET` commit always submits
-/// `IN_FENCE_FD = -1` so the kernel never stalls on a sync_file inside the modeset path.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::backend::drm) struct UnifiedModesetCommitParams {
     pub(in crate::backend::drm) fb: framebuffer::Handle,
@@ -66,33 +55,19 @@ pub(in crate::backend::drm) struct UnifiedModesetCommitParams {
     pub(in crate::backend::drm) primary_transform: Transform,
 }
 
-/// Outcome returned by [`submit_unified_modeset_commit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::backend::drm) struct UnifiedModesetOutcome {
-    /// True when the `Option<DrmSurface>` escape hatch re-created the surface and cleared CRTC;
-    /// caller MUST set `slot.needs_redraw = true` and `slot.first_frame = true` post-submit.
     pub(in crate::backend::drm) rearmed_recovery: bool,
-    /// True when the hardware cursor plane was detached during the modeset while still active so
-    /// Frame 2 re-attaches it via `queue_composited_planes`.
     pub(in crate::backend::drm) cursor_failed: bool,
 }
 
-/// Errors produced by [`submit_unified_modeset_commit`].
 pub(in crate::backend::drm) enum UnifiedModesetError {
-    /// Pre-commit escape hatch failed to recreate `DrmSurface`, leaving `slot.drm_surface = None`
-    /// so the caller should skip fail-closed SDR revert and let `render_drm_output_frame` tear the
-    /// detached slot down cleanly.
     Detached,
     Busy,
     Inactive,
     Failed(String),
 }
 
-/// Performs pre-commit SDR sync & the `Option<DrmSurface>` deadlock escape hatch strictly at
-/// `!slot.vblank_pending` before issuing a unified HDR modeset commit.
-///
-/// Returns `true` if the surface is ready to commit, or `false` if `create_surface` failed and
-/// left `slot.drm_surface = None`.
 pub(super) fn pre_commit_hdr_sdr_sync_and_escape(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
@@ -153,8 +128,6 @@ pub(super) fn pre_commit_hdr_sdr_sync_and_escape(
     }
 }
 
-/// Executes the unified first-frame `PAGE_FLIP_EVENT | ALLOW_MODESET` atomic commit shared by
-/// both `submit_and_finalize_dmabuf_slot` and `submit_cpu_fallback_to_kms`.
 pub(in crate::backend::drm) fn submit_unified_modeset_commit(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
@@ -327,11 +300,6 @@ fn create_hdr_metadata_blob(
     })
 }
 
-/// Order-safe `HDR -> SDR` VRR and mode convergence with the `Option<DrmSurface>` escape hatch.
-///
-/// Always checks `pending_mode != current_mode || vrr_enabled()` (never `commit_pending()`) to
-/// avoid Smithay 0.7's `State::current_state` bug. Returns `true` when recovery recreated the
-/// surface and powered the CRTC off so the caller re-arms `needs_redraw = true; first_frame = true`.
 fn post_commit_hdr_to_sdr_convergence(rt: &mut DrmRuntime, slot: &mut DrmOutputSlot) -> bool {
     if let Some(surface) = slot.drm_surface.as_ref() {
         if surface.vrr_enabled() {
@@ -381,24 +349,13 @@ fn post_commit_hdr_to_sdr_convergence(rt: &mut DrmRuntime, slot: &mut DrmOutputS
     }
 }
 
-/// Action decided when a unified `ALLOW_MODESET` commit returns [`UnifiedModesetError::Failed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::backend::drm) enum UnifiedModesetFailureAction {
-    /// Session is inactive; skip escalation and SDR revert.
     Inactive,
-    /// A bounded `ALLOW_MODESET` retry was armed (or an SDR slot exhausted its budget).
     RetryLater,
-    /// HDR recovery was not pending or its bounded retry budget was exhausted; revert HDR to SDR.
     RevertHdrToSdr,
 }
 
-/// Resolves the [`UnifiedModesetError::Failed`] policy for a slot.
-///
-/// While `hdr_enabled && hdr_recovery_pending`, invokes `escalate` to consume one bounded retry
-/// attempt and returns [`UnifiedModesetFailureAction::RetryLater`] while retries remain; when
-/// `escalate` returns `false` (budget exhausted), falls through to
-/// [`UnifiedModesetFailureAction::RevertHdrToSdr`]. Non-HDR slots invoke `escalate` and return
-/// [`UnifiedModesetFailureAction::RetryLater`].
 pub(in crate::backend::drm) fn decide_unified_modeset_failure(
     session_active: bool,
     hdr_enabled: bool,
@@ -418,8 +375,6 @@ pub(in crate::backend::drm) fn decide_unified_modeset_failure(
     UnifiedModesetFailureAction::RetryLater
 }
 
-/// Applies the shared [`UnifiedModesetError::Failed`] policy to `slot`, executing fail-closed
-/// `HDR -> SDR` revert when HDR recovery is not pending or its bounded retry budget is exhausted.
 pub(in crate::backend::drm) fn handle_unified_modeset_failure(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
@@ -437,7 +392,6 @@ pub(in crate::backend::drm) fn handle_unified_modeset_failure(
     action
 }
 
-/// Mutable modeset and escalation fields reset on fail-closed `HDR -> SDR` revert.
 pub(in crate::backend::drm) struct SdrRevertRetryState<'a> {
     pub(in crate::backend::drm) hdr_enabled: &'a mut bool,
     pub(in crate::backend::drm) hdr_needs_modeset_commit: &'a mut bool,
@@ -446,9 +400,6 @@ pub(in crate::backend::drm) struct SdrRevertRetryState<'a> {
     pub(in crate::backend::drm) escalation: &'a mut KmsErrorEscalationState,
 }
 
-/// Clears HDR polarity, arms the fail-closed SDR modeset redraw, and resets KMS error escalation
-/// so the SDR revert gets a fresh bounded retry budget (bounded because this only runs on
-/// `hdr_enabled: true -> false`).
 pub(in crate::backend::drm) fn arm_sdr_revert_retry_state(state: SdrRevertRetryState<'_>) {
     *state.hdr_enabled = false;
     *state.hdr_needs_modeset_commit = true;
@@ -457,8 +408,6 @@ pub(in crate::backend::drm) fn arm_sdr_revert_retry_state(state: SdrRevertRetryS
     state.escalation.reset();
 }
 
-/// Executes fail-closed `HDR -> SDR` revert when `FallbackToCpu` or a non-`EBUSY` modeset commit
-/// error occurs on an active HDR slot.
 pub(in crate::backend::drm) fn revert_slot_hdr_to_sdr_fail_closed(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
@@ -520,8 +469,6 @@ pub(in crate::backend::drm) fn revert_slot_hdr_to_sdr_fail_closed(
     rt.state.notify_color_management_output_changed(output_id);
 }
 
-/// Rebuilds a slot's `scanout_config` and `gbm_swapchain` for `desired_hdr`, falling back cleanly
-/// to SDR (`false`) when 10-bit PQ format negotiation fails. Returns the effective `hdr_enabled`.
 pub(in crate::backend::drm) fn rebuild_slot_swapchain_with_sdr_fallback(
     slot: &mut DrmOutputSlot,
     gbm: &smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>,
@@ -550,8 +497,6 @@ pub(in crate::backend::drm) fn rebuild_slot_swapchain_with_sdr_fallback(
     false
 }
 
-/// Rebuilds a slot's `scanout_config` and `gbm_swapchain` for `hdr_enabled` polarity at its
-/// current mode dimensions. Returns `true` if a matching format was negotiated.
 pub(in crate::backend::drm) fn rebuild_slot_swapchain_for_polarity(
     slot: &mut DrmOutputSlot,
     gbm: &smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>,
@@ -585,15 +530,6 @@ pub(in crate::backend::drm) fn rebuild_slot_swapchain_for_polarity(
     true
 }
 
-/// Steady-state HDR Frame 2+ direct `rt.drm.atomic_commit` submission (never calls `use_vrr()`,
-/// `page_flip()`, `commit()`, or `reset_state()` on `DrmSurface`).
-///
-/// Preserves `vrr.rs` fallback invariants:
-/// - Honors `require_modeset` immediately on HDMI 2.1 (`VrrSupport::RequiresModeset`).
-/// - Otherwise tries `PAGE_FLIP_EVENT | NONBLOCK` first, falling back to `ALLOW_MODESET` (and
-///   calling `vrr.mark_requires_modeset()`) on non-`EBUSY` toggle rejections.
-/// - When `VRR_ENABLED = 1` fails even with `ALLOW_MODESET` (non-`EBUSY`), retries with
-///   `VRR_ENABLED = 0` and calls `vrr.mark_enable_failed()` ONLY if that retry succeeds.
 pub(in crate::backend::drm) fn submit_steady_state_hdr_planes<'a>(
     drm: &impl ControlDevice,
     crtc: crtc::Handle,
@@ -689,9 +625,6 @@ fn retry_hdr_vrr_off(
     res
 }
 
-/// Attempts a non-`ALLOW_MODESET` `TEST_ONLY` metadata update when a still-HDR output's EDID
-/// luminances changed while `!slot.vblank_pending`. Falls back to arming
-/// `slot.hdr_needs_modeset_commit = true; slot.needs_redraw = true` when rejected or busy.
 pub(in crate::backend::drm) fn refresh_hdr_metadata_after_edid_change(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Unit tests for the Stage B scene host, organized by subsystem.
-
 mod backdrop_blur;
 mod buffer_caches;
 mod capture;
@@ -98,9 +96,6 @@ use crate::{
     xwayland::ManagedWindow,
 };
 
-/// NVIDIA 620 can hang when one device is destroyed while another builds a pipeline.
-/// Bind this first in each GPU test so it drops after all scene resources. The
-/// equivalent guard in `kylver_gpu` only applies to that crate's own unit tests.
 pub(crate) fn scene_gpu_guard() -> MutexGuard<'static, ()> {
     static GPU: Mutex<()> = Mutex::new(());
     GPU.lock()
@@ -180,8 +175,6 @@ impl HandleEvent<KylverShellPanelV1> for MockShellClient {
     }
 }
 
-/// Reusable Wayland client binding `wl_compositor`, `wl_subcompositor`, `wl_shm`, and
-/// `xdg_wm_base` for headless SHM + XDG toplevel scene tests.
 #[derive(Default)]
 struct BasicXdgShmClient {
     compositor: Option<WlCompositor>,

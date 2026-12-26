@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-output HDR scene context and per-surface/SSD `QuadColorUniforms` resolution for Stage B.
-
 use std::sync::Arc;
 
 use kylver_core::{
@@ -41,8 +39,6 @@ pub(super) use super::hdr_helpers::{
 };
 use super::types::OutputRenderTargetSpec;
 
-/// Resolves effective calibration, Tier 1 output defaults, and capture SDR white level for
-/// `output_id` (shared between `OutputHdrFrameState::resolve` and `capture/wgpu_readback.rs`).
 #[must_use]
 pub(crate) fn resolve_output_hdr_calibration(
     state: &KylverState,
@@ -82,8 +78,6 @@ pub(crate) fn resolve_output_hdr_calibration(
     )
 }
 
-/// Returns `true` when rendering `spec` on `state` should route through the linear optical
-/// BT.2020 `Rgba16Float` scene pipeline (`hdr_scene_target`).
 #[cfg(test)]
 #[must_use]
 pub(super) fn output_uses_hdr_scene(state: &KylverState, spec: OutputRenderTargetSpec) -> bool {
@@ -112,7 +106,6 @@ pub(super) fn output_uses_hdr_scene_for_mode(
     }
 }
 
-/// Returns `true` when `output_id` is currently operating in HDR mode (or simulated nested HDR).
 #[must_use]
 pub(crate) fn output_id_is_hdr(state: &KylverState, output_id: OutputId) -> bool {
     let out_hdr = state
@@ -164,7 +157,6 @@ pub(super) struct ResolvedSurfaceColor {
     pub(super) icc_digest: Option<[u8; 32]>,
 }
 
-/// Resolved per-output HDR calibration, defaults, Night Light matrix, and scene chrome uniforms.
 #[derive(Debug, Clone)]
 pub(super) struct OutputHdrFrameState {
     pub(super) uses_hdr_scene: bool,
@@ -187,11 +179,6 @@ pub(super) struct OutputHdrFrameState {
 }
 
 impl OutputHdrFrameState {
-    /// Resolves HDR frame state for `spec` on `state`.
-    ///
-    /// When `is_offscreen_capture` is `true`, forces `global_hdr_luminance_scale = 1.0`,
-    /// identity Night Light, and `None` calibration LUT/patch so screenshots, recordings, and
-    /// screencopy streams stay monitor-independent.
     #[must_use]
     pub(super) fn resolve(
         state: &KylverState,
@@ -280,7 +267,6 @@ impl OutputHdrFrameState {
         })
     }
 
-    /// Returns `Some(chrome_premul)` when rendering into an `Rgba16Float` HDR scene target.
     #[must_use]
     pub(super) const fn frame_hdr_chrome(&self) -> Option<QuadColorUniforms> {
         if self.uses_hdr_scene {
@@ -290,7 +276,6 @@ impl OutputHdrFrameState {
         }
     }
 
-    /// Returns the `BackdropBlurPipeline` color target mode matching this output frame.
     #[must_use]
     pub(super) const fn blur_color_target(&self) -> BlurColorTarget {
         if self.uses_hdr_scene {
@@ -303,7 +288,6 @@ impl OutputHdrFrameState {
         }
     }
 
-    /// Builds [`HdrOutputEncodeParams`] for resolving `hdr_scene_target` into `spec`.
     #[must_use]
     pub(super) fn encode_params(
         &self,
@@ -335,8 +319,6 @@ impl OutputHdrFrameState {
         }
     }
 
-    /// Resolves `(sdr, hdr)` for `win_id` on this output, honoring transient parent lineage and
-    /// falling back to Tier 1 output defaults when live A/B comparison bypass is active.
     #[must_use]
     pub(super) fn window_configs(
         &self,
@@ -432,8 +414,6 @@ impl OutputHdrFrameState {
         }
     }
 
-    /// Resolves Rune SSD decoration uniforms matching the owning window's resolved SDR EOTF and
-    /// white level (or chrome white + output default EOTF for native HDR windows).
     #[must_use]
     pub(super) fn ssd_color_uniforms(
         &self,

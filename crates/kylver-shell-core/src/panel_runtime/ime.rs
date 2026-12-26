@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! Wayland text input events and Rune caret state.
-
 use rune::Ime;
 
 use super::{CpuPanelRuntime, PanelImeState};
 
 impl<S: 'static> CpuPanelRuntime<S> {
-    /// Notifies Rune that Wayland `zwp_text_input_v3` IME focus entered (`true`) or left (`false`).
-    ///
-    /// Leaving IME focus cleanly commits/closes any active composition via
-    /// [`rune::Runtime::finish_composition`] before notifying [`Ime::Disabled`].
     pub fn ime_focus(&mut self, entered: bool) {
         if entered {
             self.runtime.ime(Ime::Enabled);
@@ -21,10 +15,6 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.dirty = true;
     }
 
-    /// Forwards a committed `zwp_text_input_v3` preedit string and byte cursor range into Rune.
-    ///
-    /// Negative `cursor_begin` or `cursor_end` hides the preedit cursor (`None`); non-negative
-    /// offsets are clamped onto valid UTF-8 character boundaries before calling [`rune::Runtime::ime`].
     pub fn ime_preedit(&mut self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
         let preedit = text.unwrap_or_default();
         let cursor = if cursor_begin < 0 || cursor_end < 0 {
@@ -38,19 +28,11 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.dirty = true;
     }
 
-    /// Forwards committed `zwp_text_input_v3` text into Rune's focused text input.
     pub fn ime_commit(&mut self, text: String) {
         self.runtime.ime(Ime::Commit(text));
         self.dirty = true;
     }
 
-    /// Handles a `zwp_text_input_v3` `delete_surrounding_text` request.
-    ///
-    /// Because `kylver-shell` and `kylver-settings` do not advertise `set_surrounding_text`,
-    /// byte-based surrounding-text deletion is unsupported; this method safely clears any active
-    /// preedit per `text-input-unstable-v3` `done` step 1 when an editable non-secure input holds
-    /// focus, and is a strict no-op when `before_length == 0 && after_length == 0`, when a secure
-    /// password field holds focus, or when no editable text input is focused.
     pub fn ime_delete_surrounding(&mut self, before_length: u32, after_length: u32) {
         if before_length == 0 && after_length == 0 {
             return;
@@ -69,8 +51,6 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.dirty = true;
     }
 
-    /// Computes this panel's active [`PanelImeState`] from Rune's live focus, secure-input flag,
-    /// and painted caret rectangle (`runtime.ime_area`).
     #[must_use]
     pub fn ime_state(&self) -> PanelImeState {
         let secure = self.runtime.has_secure_focus();

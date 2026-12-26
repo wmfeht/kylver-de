@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Theme, extension and decoration catalogs for the virtual desktop.
-
 use kylver_luau::{DefaultValue, EnumOption, FocusPolicy, SettingFieldKind, SettingFieldSchema};
 use kylver_services::EditorTarget;
 use kylver_tokens::{DEFAULT_DECORATION_ID, SemanticTokens, bundled_presets};

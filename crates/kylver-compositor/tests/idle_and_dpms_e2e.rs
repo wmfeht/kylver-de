@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end integration test suite for `ext-idle-notify-v1` (v2), `zwp_idle_inhibit_manager_v1`
-//! workspace-scoped inhibition, DPMS off/on + wake-on-input, and `SleepInhibitCoordinator` /
-//! `LogindBridge` pre-suspend lock readiness gating.
-
 mod common;
 #[path = "lifecycle/dispatch.rs"]
 mod dispatch;
@@ -276,9 +272,7 @@ fn spawn_test_compositor(tmp: &TempDir, name: &str) -> kylver_compositor::Headle
     spawn_headless(cfg.compositor_config(Size::new(1280, 720))).expect("spawn headless compositor")
 }
 
-// ---------------------------------------------------------------------------
 // Test 1: ext-idle-notify-v1 fires `idled` after timeout and `resumed` on input
-// ---------------------------------------------------------------------------
 
 #[test]
 fn ext_idle_notify_fires_idled_after_timeout_and_resumed_on_keyboard_and_pointer_input() {
@@ -339,10 +333,8 @@ fn ext_idle_notify_fires_idled_after_timeout_and_resumed_on_keyboard_and_pointer
     );
 }
 
-// ---------------------------------------------------------------------------
 // Test 2: zwp_idle_inhibit_manager_v1 suppresses standard idle, not input idle,
 //         and workspace switching un-inhibits immediately
-// ---------------------------------------------------------------------------
 
 #[test]
 fn idle_inhibit_suppresses_standard_idle_not_input_idle_and_uninhibits_on_workspace_switch() {
@@ -438,10 +430,8 @@ fn idle_inhibit_suppresses_standard_idle_not_input_idle_and_uninhibits_on_worksp
     );
 }
 
-// ---------------------------------------------------------------------------
 // Test 3: ControlRequest::Dpms { Off } -> dpms_on == false, pauses redraws,
 //         and incoming pointer/key input restores dpms_on == true
-// ---------------------------------------------------------------------------
 
 #[test]
 fn dpms_off_via_ipc_pauses_redraws_and_wakes_on_input() {
@@ -580,9 +570,7 @@ fn check_nested_input_wake() {
     assert!(state.core.is_dpms_on());
 }
 
-// ---------------------------------------------------------------------------
 // Test 4: SleepInhibitCoordinator + LogindBridge pre-suspend lock readiness
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct SleepLockClient {

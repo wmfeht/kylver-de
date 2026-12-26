@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Handle output hotplug and configure panel viewports.
-
 use std::time::Instant;
 
 use crate::surface::{
@@ -13,12 +11,6 @@ use super::panels::guard_panel_call;
 use super::transport::HostTransport;
 use super::{HostRuntime, MountedPanel, PanelConfigure, PanelLayout};
 
-/// An output's logical size and fractional scale as the compositor last configured them for a
-/// panel on it (`kylver_shell_panel_v1.configure`).
-///
-/// `wl_output` only carries an integer scale, which Smithay rounds up (1.25x and 1.5x both
-/// advertise `2`), so a logical size derived from it is wrong for fractional scales. The
-/// configured geometry is exact and takes precedence for that connector.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ConfiguredGeometry {
     logical_width: f32,
@@ -72,8 +64,6 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
-    /// Replaces `info`'s integer-scale estimate with the compositor-configured logical size and
-    /// fractional scale for its connector, when one is known.
     fn with_configured_geometry(&self, mut info: OutputInfo) -> OutputInfo {
         if let Some(geometry) = self.configured_geometry.get(&info.connector_name) {
             geometry.apply_to(&mut info);
@@ -81,8 +71,6 @@ impl<T: HostTransport> HostRuntime<T> {
         info
     }
 
-    /// Records the configured geometry for `connector` and corrects the host's output table, so
-    /// bars mounted later, popups, and tooltips use the exact logical size.
     fn record_configured_geometry(&mut self, connector: &str, configure: &PanelConfigure<'_>) {
         let Some(geometry) = ConfiguredGeometry::from_configure(configure) else {
             return;

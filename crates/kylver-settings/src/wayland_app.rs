@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! GPU-free Wayland `xdg_toplevel` host backed by `kylver_rune_surface_v1`,
-//! [`kylver_shell_core::CpuPanelRuntime`], `calloop`, and `xkbcommon`.
-//!
-//! Renders 100% CPU-side (`FontSmoothing::Off` + double-buffered `memfd` ring) with zero Vulkan,
-//! `wgpu`, `ash`, `smithay`, or `winit` dependencies.
-
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -55,35 +49,16 @@ use keyboard::{ModifierMask, XkbState};
 pub(crate) use polling::should_poll_hdr_revert;
 pub use startup::run_wayland_settings;
 
-/// Maximum logical width or height accepted from compositor configures (matches server cap).
 const MAX_SURFACE_DIMENSION: u32 = 8192;
-/// Preferred UTF-8 clipboard MIME type.
 const MIME_UTF8: &str = "text/plain;charset=utf-8";
-/// Fallback legacy UTF-8 clipboard MIME type.
 const MIME_UTF8_LEGACY: &str = "UTF8_STRING";
-/// Safety cap on tracked unconsumed `wl_data_offer` MIME entries.
 const MAX_TRACKED_OFFERS: usize = 64;
-/// Active frame/poll pacing interval (~60 Hz while animating or polling async inputs).
 const ACTIVE_TICK: Duration = Duration::from_millis(16);
-/// Idle poll interval when checking background font discovery / focus blur commits.
 const IDLE_POLL_TICK: Duration = Duration::from_millis(120);
 
-/// Error message surfaced when launching `kylver-settings` outside the `kylver` compositor.
 pub const MISSING_COMPOSITOR_ERROR: &str =
     "kylver-settings requires the kylver compositor (kylver_rune_surface_v1)";
 
-/// Selects the adaptive hardware-polling cadence for the active Settings page and focus state.
-///
-/// - When `display_revert_pending` is `true`, returns `Some(100ms)` if focused on
-///   [`SettingsPage::Audio`] (keeping the live mic meter responsive while the 15-second revert
-///   countdown ticks strictly at 1s granularity), and `Some(1s)` otherwise (including when
-///   unfocused) so the safety countdown always auto-reverts at `0s`.
-/// - When `!focused` (and no display revert is pending), returns `None` (`0` hardware polls).
-/// - On [`SettingsPage::Audio`], returns `Some(100ms)` to drive the live microphone peak meter.
-/// - On [`SettingsPage::Bluetooth`], returns `Some(1s)` while actively discovering, else `None`.
-/// - On [`SettingsPage::Network`], [`SettingsPage::PowerLock`], and [`SettingsPage::Displays`],
-///   returns `Some(1500ms)`.
-/// - On all other pages, returns `None` (`0` hardware polls).
 #[must_use]
 pub(crate) const fn adaptive_poll_interval(
     page: SettingsPage,

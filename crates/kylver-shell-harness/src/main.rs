@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! CLI entrypoint for the headless Kylver shell/bar/widget development harness.
-//!
-//! Strips Kylver-specific harness flags (`--live`, `--fixture`, `--preset`, `--edge`,
-//! `--floating`, `--open-panel`, `--open-modal`, `--trigger-event`, `--only-ext`, etc.) and
-//! forwards all remaining Rune tooling flags (`--snap`, `--tree`, `--script`, `--crop`, `--strip`,
-//! `--video`, `--trace`, `--settle`, `--scene`, `--list-scenes`, `--size`, `--scale`, `--at`, ...)
-//! straight to [`rune::App`].
-
 use std::path::PathBuf;
 use std::str::FromStr;
 

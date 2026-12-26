@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Single-pass Vulkan/`wgpu` composited rendering into pre-imported GBM DMA-BUF scanout slots,
-//! explicit-sync staging, post-capture release barriers, and atomic `FB_DAMAGE_CLIPS` KMS flip.
-
 use std::{
     os::fd::{AsFd, OwnedFd},
     time::Instant,
@@ -588,8 +585,6 @@ fn resolve_dmabuf_in_fence(
     }
 }
 
-/// Maximum time to wait in userspace for the GPU render-complete sync_file before falling back
-/// to `wait_wgpu_idle` prior to a blocking `ALLOW_MODESET` atomic commit.
 const MODESET_IN_FENCE_WAIT_MS: u32 = 500;
 
 fn wait_wgpu_idle(rt: &DrmRuntime) {

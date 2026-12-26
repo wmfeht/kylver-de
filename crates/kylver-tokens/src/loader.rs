@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sparse TOML theme overrides, layered system/user config loading, and atomic [`ThemeStore`]
-//! reloads.
-
 mod apply;
 mod catalog;
 mod layers;
@@ -43,18 +40,10 @@ pub use schema::{
 };
 
 impl ThemeOverride {
-    /// Applies this sparse override onto `tokens`, optionally resetting to a bundled preset first
-    /// if [`Self::preset`] names a recognized built-in theme.
-    ///
-    /// Returns the canonical preset slug when [`Self::preset`] resolved to a known preset.
     pub fn apply_to(&self, tokens: &mut SemanticTokens) -> Option<String> {
         self.apply_to_with_dirs(tokens, &[])
     }
 
-    /// Applies this sparse override onto `tokens`, resolving [`Self::preset`] against custom
-    /// `.toml` themes in `themes_dirs` before falling back to built-in presets.
-    ///
-    /// Returns the canonical theme/preset slug when [`Self::preset`] resolved.
     pub fn apply_to_with_dirs(
         &self,
         tokens: &mut SemanticTokens,
@@ -114,8 +103,6 @@ pub struct ThemeSnapshot {
     pub wallpaper_config: ThemeWallpaperSelection,
 }
 
-/// Thread-safe, atomic theme store supporting lock-light reads, named personal themes, live TOML
-/// reloads, per-theme wallpapers, and atomic user override persistence.
 #[derive(Debug, Clone)]
 pub struct ThemeStore {
     snapshot: Arc<RwLock<Arc<ThemeSnapshot>>>,
@@ -133,7 +120,6 @@ impl Default for ThemeStore {
 }
 
 impl ThemeStore {
-    /// Creates a store seeded with `tokens` at revision `1` using the default system/user paths.
     #[must_use]
     pub fn new(tokens: SemanticTokens) -> Self {
         let normalized = tokens.normalized();
@@ -159,8 +145,6 @@ impl ThemeStore {
         }
     }
 
-    /// Loads the layered theme from ascending `$XDG_DATA_DIRS` / `$XDG_DATA_HOME` `theme.toml`
-    /// candidates, [`user_theme_path`], and [`user_wallpaper_state_path`].
     #[must_use]
     pub fn load_default() -> Self {
         let env = XdgEnv::from_env();
@@ -170,7 +154,6 @@ impl ThemeStore {
         Self::load_default_with_env_and_pictures(&env, xdg_pictures.as_deref())
     }
 
-    /// Deterministic helper backing [`Self::load_default`] for isolated unit tests.
     #[must_use]
     pub fn load_default_with_env(env: &XdgEnv) -> Self {
         Self::load_default_with_env_and_pictures(env, None)
@@ -193,9 +176,6 @@ impl ThemeStore {
         )
     }
 
-    /// Loads the layered theme from explicit system and user override paths, automatically
-    /// searching sibling `themes/` and `wallpapers/` directories and a sibling `wallpapers.toml`
-    /// state file alongside `user_path` (hermetic for isolated tests).
     #[must_use]
     pub fn load_from_paths(system_path: Option<PathBuf>, user_path: Option<PathBuf>) -> Self {
         let themes_dirs = themes_dirs_for_paths(system_path.as_deref(), user_path.as_deref());
@@ -224,7 +204,6 @@ impl ThemeStore {
         )
     }
 
-    /// Loads the layered theme from explicit system/user paths and named-theme directories.
     #[must_use]
     pub fn load_from_paths_with_dirs(
         system_path: Option<PathBuf>,
@@ -244,7 +223,6 @@ impl ThemeStore {
         )
     }
 
-    /// Loads the layered theme with explicit theme, wallpaper-state, and wallpaper-search paths.
     #[must_use]
     pub fn load_from_paths_full(
         system_path: Option<PathBuf>,
@@ -262,8 +240,6 @@ impl ThemeStore {
         )
     }
 
-    /// Loads the layered theme with ascending system/data `theme.toml` layers, optional user
-    /// override path, named-theme directories, wallpaper state path, and wallpaper search dirs.
     #[must_use]
     pub fn load_from_layers_full(
         system_paths: Vec<PathBuf>,
@@ -288,63 +264,51 @@ impl ThemeStore {
         }
     }
 
-    /// Returns the primary configured system override path, if any.
     #[must_use]
     pub fn system_path(&self) -> Option<&Path> {
         self.system_paths.first().map(PathBuf::as_path)
     }
 
-    /// Returns all configured ascending system/data `theme.toml` override paths.
     #[must_use]
     pub fn system_paths(&self) -> &[PathBuf] {
         &self.system_paths
     }
 
-    /// Returns the configured per-user override path, if any.
     #[must_use]
     pub fn user_path(&self) -> Option<&Path> {
         self.user_path.as_deref()
     }
 
-    /// Returns the configured named-theme directories in ascending precedence order.
     #[must_use]
     pub fn themes_dirs(&self) -> &[PathBuf] {
         &self.themes_dirs
     }
 
-    /// Returns the configured per-theme wallpaper state path (`wallpapers.toml`), if any.
     #[must_use]
     pub fn wallpaper_state_path(&self) -> Option<&Path> {
         self.wallpaper_state_path.as_deref()
     }
 
-    /// Returns the configured wallpaper discovery roots.
     #[must_use]
     pub fn wallpaper_dirs(&self) -> &[PathBuf] {
         &self.wallpaper_dirs
     }
 
-    /// Returns all available theme slugs (built-in presets plus discovered `.toml` themes in
-    /// [`Self::themes_dirs`]).
     #[must_use]
     pub fn available_themes(&self) -> Vec<String> {
         available_theme_names_in_dirs(&self.themes_dirs)
     }
 
-    /// Returns catalog metadata and resolved [`SemanticTokens`] for every available built-in
-    /// preset and discovered custom `.toml` theme in [`Self::themes_dirs`].
     #[must_use]
     pub fn available_theme_catalog(&self) -> Vec<ThemeCatalogInfo> {
         available_theme_catalog_in_dirs(&self.themes_dirs)
     }
 
-    /// Resolves a named theme (checking [`Self::themes_dirs`] before built-in presets).
     #[must_use]
     pub fn resolve_theme(&self, name: &str) -> Option<(String, SemanticTokens)> {
         resolve_theme_in_dirs(name, &self.themes_dirs)
     }
 
-    /// Returns a cheap cloned handle to the current immutable [`ThemeSnapshot`].
     #[must_use]
     pub fn snapshot(&self) -> Arc<ThemeSnapshot> {
         let guard = self
@@ -354,14 +318,11 @@ impl ThemeStore {
         Arc::clone(&guard)
     }
 
-    /// Returns the current monotonic theme revision counter.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.snapshot().revision
     }
 
-    /// Reloads the configured system and user TOML paths (and per-theme wallpaper state),
-    /// atomically swaps the active snapshot, and bumps [`ThemeSnapshot::revision`].
     #[must_use]
     pub fn reload(&self) -> Arc<ThemeSnapshot> {
         let loaded = load_merged_from_layers_with_state(
@@ -384,8 +345,6 @@ impl ThemeStore {
         next
     }
 
-    /// Applies an in-memory [`ThemeOverride`] onto the current snapshot, atomically swapping and
-    /// bumping [`ThemeSnapshot::revision`].
     #[must_use]
     pub fn apply_override(&self, ov: &ThemeOverride) -> Arc<ThemeSnapshot> {
         let mut guard = self
@@ -413,11 +372,6 @@ impl ThemeStore {
         next
     }
 
-    /// Resolves and activates a named theme (custom `.toml` in [`Self::themes_dirs`] or built-in
-    /// preset) in memory without writing to disk, applying any remembered per-theme wallpaper.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::UnknownPreset`] if `name` does not match any custom or built-in theme.
     pub fn set_theme(&self, name: &str) -> Result<Arc<ThemeSnapshot>, TokenError> {
         let Some((slug, mut tokens)) = self.resolve_theme(name) else {
             return Err(TokenError::UnknownPreset(name.to_owned()));
@@ -447,8 +401,6 @@ impl ThemeStore {
         Ok(next)
     }
 
-    /// Replaces the stored tokens directly, atomically swapping and bumping
-    /// [`ThemeSnapshot::revision`].
     #[must_use]
     pub fn replace(&self, tokens: SemanticTokens) -> Arc<ThemeSnapshot> {
         let normalized = tokens.normalized();

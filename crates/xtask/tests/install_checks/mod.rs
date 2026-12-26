@@ -81,8 +81,6 @@ fn sorted_entries(dir: &Path) -> Vec<fs::DirEntry> {
     entries
 }
 
-/// Captures a deterministic snapshot of every entry under `root` so `--dry-run` and pre-flight
-/// failure tests can prove zero filesystem mutations occurred.
 pub(super) fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, String> {
     fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, String>) {
         for entry in sorted_entries(dir) {

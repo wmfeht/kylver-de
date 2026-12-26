@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Notification actions, filtering and sender focus.
-
 use kylver_luau::{HostBridge, HostError, HostResult, ServiceDomain};
 use kylver_protocol::ipc::CaptureEventPayload;
 use kylver_services::notifications::{InvokeTarget, match_notification_window_id};

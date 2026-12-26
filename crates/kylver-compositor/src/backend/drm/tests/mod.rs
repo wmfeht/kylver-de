@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Unit tests for the DRM backend modules, organized by domain.
-
 use std::{
     fs::File,
     num::NonZeroU32,
@@ -149,7 +147,6 @@ fn test_crtc(id: u32) -> crtc::Handle {
     crtc::Handle::from(NonZeroU32::new(id).expect("non-zero crtc"))
 }
 
-/// A valid descriptor on which all DRM property probes fail.
 struct UnsupportedDrmDevice(File);
 
 impl UnsupportedDrmDevice {

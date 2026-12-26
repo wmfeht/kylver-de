@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! External theme & settings sync service (`kylver-sync`).
-//!
-//! Coordinates layered discovery of sandboxed `.luau` sync plugins (`manifest.toml`, `sync.luau`,
-//! and `templates/*`), host target detection, Strata-style [`ThemeTone`] token transforms,
-//! manifest- and execution-time filesystem sandboxing, non-destructive structured patchers
-//! (`managed_block`, JSON/JSONC, `toml_edit`, INI), SHA-256 content-hashed ledger & backups,
-//! zero-shell reload hooks, dry-run unified diff previews, and clean target revert.
-
 pub mod config;
 pub mod detect;
 pub mod ledger;
@@ -76,18 +68,12 @@ pub use status::SyncPluginDescriptor;
 
 const DEFAULT_SYNC_FILE_MODE: u32 = 0o644;
 
-/// Canonical desktop state inputs used to construct per-target [`SyncContextInput`] instances.
 #[derive(Clone, Debug)]
 pub struct SyncRuntimeInputs {
-    /// Unshifted base semantic tokens from the active committed theme.
     pub tokens: SemanticTokens,
-    /// Active theme slug (e.g. `"kylver"`, `"tokyo-night"`).
     pub theme_slug: String,
-    /// Active input & cursor configuration (`input.toml`).
     pub input: InputConfig,
-    /// Optional freedesktop icon theme name (`ctx.appearance.icon_theme`).
     pub icon_theme: Option<String>,
-    /// Logical font DPI (typically `96.0`).
     pub font_dpi: f64,
 }
 
@@ -104,7 +90,6 @@ impl Default for SyncRuntimeInputs {
 }
 
 impl SyncRuntimeInputs {
-    /// Constructs [`SyncRuntimeInputs`] from a [`ThemeSnapshot`] and [`InputConfig`].
     #[must_use]
     pub fn from_theme_and_input(theme: &ThemeSnapshot, input: InputConfig) -> Self {
         Self {
@@ -116,8 +101,6 @@ impl SyncRuntimeInputs {
         }
     }
 
-    /// Builds a [`SyncContextInput`] applying `tone` to [`Self::tokens`], populating XDG paths,
-    /// preloaded read files, and per-target user setting overrides.
     #[must_use]
     pub fn to_context_input(
         &self,
@@ -138,7 +121,6 @@ impl SyncRuntimeInputs {
         ctx
     }
 
-    /// Computes a deterministic SHA-256 content digest representing these inputs plus `global_tone`.
     #[must_use]
     pub fn context_hash(&self, global_tone: ThemeTone) -> String {
         let payload = serde_json::json!({
@@ -177,7 +159,6 @@ struct SyncServiceInner {
     offline: bool,
 }
 
-/// Thread-safe external theme & settings sync service hosted by [`crate::ServiceHub`].
 #[derive(Clone)]
 pub struct SyncService {
     inner: Arc<SyncServiceInner>,
@@ -195,8 +176,6 @@ impl std::fmt::Debug for SyncService {
 }
 
 impl SyncService {
-    /// Creates a live [`SyncService`] rooted in `xdg` and discovering sync plugins across
-    /// ascending-precedence `sync_dirs` using [`HostDetectEnv`] and [`HostReloadRunner`].
     #[must_use]
     pub fn new(xdg: XdgEnv, sync_dirs: Vec<PathBuf>) -> Self {
         let tagged: Vec<(PathBuf, ManifestSource)> = sync_dirs
@@ -219,9 +198,6 @@ impl SyncService {
         )
     }
 
-    /// Creates a [`SyncService`] with injectable [`DetectEnv`], [`ReloadRunner`], explicit
-    /// source-tagged plugin roots, and explicit config/ledger/backup paths (ideal for deterministic
-    /// `TempDir` integration tests).
     #[must_use]
     pub fn with_env_and_runners(
         xdg: XdgEnv,
@@ -274,8 +250,6 @@ impl SyncService {
         }
     }
 
-    /// Creates an isolated offline [`SyncService`] that never reads or writes the host filesystem
-    /// or signals host processes.
     #[must_use]
     pub fn offline() -> Self {
         Self {
@@ -295,13 +269,11 @@ impl SyncService {
         }
     }
 
-    /// Returns `true` when constructed in isolated [`Self::offline`] mode.
     #[must_use]
     pub fn is_offline(&self) -> bool {
         self.inner.offline
     }
 
-    /// Returns a cloned snapshot of the active [`SyncConfig`].
     #[must_use]
     pub fn config(&self) -> SyncConfig {
         self.inner
@@ -330,7 +302,6 @@ impl SyncService {
             .config_error = Some((path.to_path_buf(), err.to_string()));
     }
 
-    /// Returns the configured `sync.toml` path and watched sync plugin directories.
     #[must_use]
     pub fn watched_paths(&self) -> (Option<PathBuf>, Vec<PathBuf>) {
         (
@@ -343,7 +314,6 @@ impl SyncService {
         )
     }
 
-    /// Returns plugin load errors captured during the most recent discovery pass.
     #[must_use]
     pub fn load_errors(&self) -> Vec<(PathBuf, String)> {
         self.inner
@@ -354,8 +324,6 @@ impl SyncService {
             .clone()
     }
 
-    /// Re-discovers sync manifests, reducers, and templates from the configured layered
-    /// directories.
     pub fn reload_plugins(&self) {
         if self.inner.offline {
             return;
@@ -370,15 +338,6 @@ impl SyncService {
         state.load_errors = load_errors;
     }
 
-    /// Reloads `sync-state.json` from disk into memory when a ledger path is configured and the
-    /// ledger file exists on disk.
-    ///
-    /// Safe to call across processes (for example between `kylver-shell-core`, `kylver-settings`,
-    /// and `kylverctl`): serialized under `exec_lock` and never holds the in-memory `RwLock`
-    /// across disk I/O. No-op in offline mode or before `sync-state.json` has been created.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if an existing `sync-state.json` cannot be read or parsed.
     pub fn reload_ledger(&self) -> Result<(), ServiceError> {
         let _exec_guard = self
             .inner
@@ -418,11 +377,6 @@ impl SyncService {
         }
     }
 
-    /// Reloads `sync.toml` and `sync-state.json` from disk when configured.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if an existing `sync.toml` or `sync-state.json` cannot be read or
-    /// parsed.
     pub fn reload_config(&self) -> Result<SyncConfig, ServiceError> {
         let loaded = {
             let _cfg_guard = self

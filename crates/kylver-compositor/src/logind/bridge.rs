@@ -2,9 +2,6 @@
 
 use super::*;
 
-/// Non-blocking `systemd-logind` system D-Bus bridge managing session `Lock`/`Unlock` signals,
-/// pre-suspend `"delay"` sleep inhibition, hardware lid/power `"block"` inhibitors, authoritative
-/// `LidClosed` state monitoring, and system power RPCs (`Suspend`, `Reboot`, `PowerOff`).
 pub struct LogindBridge {
     runtime: Option<tokio::runtime::Runtime>,
     shutdown_tx: watch::Sender<bool>,
@@ -19,9 +16,6 @@ pub struct LogindBridge {
 }
 
 impl LogindBridge {
-    /// Starts the background `systemd-logind` bridge against the system D-Bus (`DBUS_SYSTEM_BUS_ADDRESS`
-    /// if set, otherwise `/run/dbus/system_bus_socket`), degrading silently to
-    /// [`SleepInhibitState::Offline`] when the system bus socket is absent.
     #[must_use]
     pub fn try_start(config: LogindConfig, waker: Option<WakeCallback>) -> Self {
         let env_addr = std::env::var("DBUS_SYSTEM_BUS_ADDRESS")
@@ -45,8 +39,6 @@ impl LogindBridge {
         Self::try_start_with_address(Some(default_addr.as_str()), config, waker)
     }
 
-    /// Starts the background `systemd-logind` bridge against an explicit D-Bus address (or `None`
-    /// for immediate offline no-op mode without spawning a background runtime).
     #[must_use]
     pub fn try_start_with_address(
         address: Option<&str>,
@@ -120,8 +112,6 @@ impl LogindBridge {
         }
     }
 
-    /// Creates an immediate offline [`LogindBridge`] that performs no D-Bus I/O and spawns no
-    /// background runtime.
     #[must_use]
     pub fn offline(config: LogindConfig) -> Self {
         let (_event_tx, event_rx) = mpsc::channel();
@@ -140,38 +130,31 @@ impl LogindBridge {
         }
     }
 
-    /// Returns `true` when the background `org.freedesktop.login1` connection is active.
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
     }
 
-    /// Returns `true` once the initial connection attempt has either connected or settled offline.
     #[must_use]
     pub fn is_startup_settled(&self) -> bool {
         self.startup_settled.load(Ordering::Acquire)
     }
 
-    /// Returns the current [`SleepInhibitState`] tracked by [`SleepInhibitCoordinator`].
     #[must_use]
     pub const fn sleep_state(&self) -> SleepInhibitState {
         self.coordinator.state()
     }
 
-    /// Returns the resolved `org.freedesktop.login1.Session` object path once connected.
     #[must_use]
     pub fn session_path(&self) -> Option<&str> {
         self.session_path.as_deref()
     }
 
-    /// Returns the active [`LogindConfig`].
     #[must_use]
     pub const fn config(&self) -> LogindConfig {
         self.config
     }
 
-    /// Updates [`LogindConfig`] dynamically and refreshes the hardware switch `"block"` inhibitor
-    /// on the background task if lid/power inhibition changed.
     pub fn set_config(&mut self, config: LogindConfig) {
         let prev_hw = self.config.hardware_inhibit_what();
         let next_hw = config.hardware_inhibit_what();
@@ -181,56 +164,32 @@ impl LogindBridge {
         }
     }
 
-    /// Returns the remaining duration until the 4 s pre-suspend lock safety deadline if waiting to
-    /// release the sleep delay inhibitor, so backend event loops can sleep without busy-polling.
     #[must_use]
     pub fn next_deadline(&self, now: Instant) -> Option<Duration> {
         self.coordinator.next_deadline(now)
     }
 
-    /// Queues a non-blocking `org.freedesktop.login1.Manager.Suspend(true)` RPC on the background
-    /// task.
-    ///
-    /// Returns `true` if queued, or `false` when offline.
     pub fn suspend(&self) -> bool {
         self.send_control(LogindControl::Suspend)
     }
 
-    /// Queues a non-blocking `org.freedesktop.login1.Manager.Reboot(true)` RPC on the background
-    /// task.
-    ///
-    /// Returns `true` if queued, or `false` when offline.
     pub fn reboot(&self) -> bool {
         self.send_control(LogindControl::Reboot)
     }
 
-    /// Returns the last authoritative `org.freedesktop.login1.Manager.LidClosed` state reported
-    /// by `systemd-logind`, or `None` when offline or unavailable.
     #[must_use]
     pub const fn lid_closed(&self) -> Option<bool> {
         self.lid_closed
     }
 
-    /// Queues a non-blocking re-query of `org.freedesktop.login1.Manager.LidClosed` on the
-    /// background task (e.g. after VT reactivation).
-    ///
-    /// Returns `true` if queued, or `false` when offline.
     pub fn request_lid_state_refresh(&self) -> bool {
         self.send_control(LogindControl::QueryLidClosed)
     }
 
-    /// Queues a non-blocking `org.freedesktop.login1.Manager.PowerOff(true)` RPC on the background
-    /// task.
-    ///
-    /// Returns `true` if queued, or `false` when offline.
     pub fn power_off(&self) -> bool {
         self.send_control(LogindControl::PowerOff)
     }
 
-    /// Drains queued `systemd-logind` events, drives [`SleepInhibitCoordinator`] using
-    /// `state.is_session_lock_secure() && frame_submitted_while_locked`, handles trusted `Lock` /
-    /// admin `Unlock` / `PrepareForSleep` / resume DPMS wake / authoritative `LidClosed` updates,
-    /// and ticks the 4 s safety deadline.
     pub fn poll(
         &mut self,
         state: &mut KylverState,

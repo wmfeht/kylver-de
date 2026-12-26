@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Luau setup bindings and per-call workflow context.
-
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     sync::{Arc, Mutex},

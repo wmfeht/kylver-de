@@ -149,15 +149,6 @@ pub(crate) fn score_path_executable(needle: &str, exe_lower: &str) -> Option<i64
     )
 }
 
-/// Builds ranked command-runner [`DisplayRow`] items for a stripped command `body` using
-/// `history` and `$PATH` `executables`.
-///
-/// - When `body` is empty (after trimming), returns up to 15 most-recently-used entries from
-///   `history`.
-/// - When `body` is non-empty, always emits the primary direct-run row (`item_id: "cmd.run"`,
-///   `score: -90_000`), followed by matching history entries boosted by recency and `run_count`,
-///   and (when `body` is a single token containing no whitespace) up to 12 deduplicated `$PATH`
-///   executable completions (prefix matches first, then fuzzy subsequence matches).
 #[must_use]
 pub fn build_command_runner_rows(
     body: &str,

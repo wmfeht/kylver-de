@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Compose built-in and extension controls in the five ordered bar zones.
-
 use kylver_kit::look::KylverLook;
 use kylver_shell_core::SurfaceContext;
 use rune::El;

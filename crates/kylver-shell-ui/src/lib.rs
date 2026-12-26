@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Concrete Rune UI chrome for `kylver-shell`: 5-zone status bar, declarative `ViewNode` renderer,
-//! centered launcher, quick settings / control center, dock, notifications/OSD, and Unified
-//! Interactive Settings.
-
 pub mod bar;
 pub mod capture_hud;
 pub mod capture_overlay;
@@ -19,9 +15,6 @@ pub mod notifications_overlay;
 pub mod start_menu;
 pub mod tooltip;
 
-/// Builds a [`kylver_kit::look::KylverLook`] from a reactive [`kylver_services::ShellSnapshot`],
-/// applying active semantic theme tokens, `[scrollbars]` hover expansion settings, and inherited
-/// window decoration chrome when enabled.
 pub(crate) fn look_from_snapshot(
     snapshot: &kylver_services::ShellSnapshot,
 ) -> kylver_kit::look::KylverLook {
@@ -46,13 +39,6 @@ pub(crate) fn look_from_snapshot(
     }
 }
 
-/// Computes the dynamic compositor [`kylver_protocol::shm_ring::PanelGlassSpec`] for floating
-/// panels, modals, toasts, tooltips, and HUD/OSD overlays from `look.transparency`.
-///
-/// - When `look.transparency.enabled == false`, returns opaque zero-blur metadata
-///   (`blur_px = 0`, `opacity_u8 = 255`).
-/// - When `look.transparency.enabled == true`, emits `backdrop_blur` when `frosted_glass` is
-///   enabled (`0` otherwise) and maps `overlay_opacity` into `opacity_u8`.
 #[must_use]
 pub(crate) fn panel_glass_spec_from_look(
     look: &kylver_kit::look::KylverLook,
@@ -108,8 +94,6 @@ pub(crate) fn blur_rect_from_element(
     panel_blur_rect_from_f32(el.rect, corner_radius)
 }
 
-/// Resolves the `(sans, mono)` CSS font-family stacks for a shell panel runtime from `look`,
-/// preserving discovered Nerd Font PUA fallback and any explicit [`kylver_kit::fonts::ShellFonts`].
 #[must_use]
 pub(crate) fn shell_font_families_for_look(
     look: &kylver_kit::look::KylverLook,

@@ -2,28 +2,18 @@
 
 use kylver_protocol::ipc::OutputSummary;
 
-/// Logical pixel snap threshold for [`snap_monitor_position`].
 pub const MONITOR_SNAP_THRESHOLD_PX: i32 = 24;
 
-/// Logical monitor rectangle in multi-monitor compositor desktop coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogicalMonitorRect {
-    /// Output connector name (e.g. `"eDP-1"`, `"DP-1"`).
     pub name: String,
-    /// Logical X coordinate.
     pub x: i32,
-    /// Logical Y coordinate.
     pub y: i32,
-    /// Logical width in pixels (`>= 1`).
     pub width: i32,
-    /// Logical height in pixels (`>= 1`).
     pub height: i32,
 }
 
 impl LogicalMonitorRect {
-    /// Computes the logical monitor rectangle from an [`OutputSummary`], accounting for
-    /// fractional scale (`scale_120`) and quarter-turn rotation (`transform % 2 == 1` swaps
-    /// width and height).
     #[must_use]
     pub fn from_output(output: &OutputSummary) -> Self {
         let scale = (f64::from(output.scale_120.max(1)) / 120.0).max(0.25);
@@ -108,13 +98,6 @@ fn nearest_free(
         .min_by_key(|&(x, y)| (dist_sq_i128(x, y, dragged.x, dragged.y), x, y))
 }
 
-/// Computes a snapped, non-overlapping logical `(x, y)` position for `dragged` relative to
-/// `others`.
-///
-/// - Snaps left/right/top/bottom edges (alignment and adjacency) within
-///   [`MONITOR_SNAP_THRESHOLD_PX`] (`24` logical px).
-/// - Guarantees the returned rectangle does not overlap any rectangle in `others`, pushing to
-///   the nearest non-overlapping edge when an overlap would otherwise occur.
 #[must_use]
 pub fn snap_monitor_position(
     dragged: &LogicalMonitorRect,

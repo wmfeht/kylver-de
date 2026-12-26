@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Integration tests for the bundled `kylver.indicators` `--!strict` Luau status pills extension.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! KMS hardware cursor controller (`DrmHardwareCursor`), dumb buffer lifecycle, and legacy cursor
-//! ioctl wrappers.
-
 use kylver_core::Rect;
 use kylver_gpu::{
     HardwareCursorCandidate, HardwareCursorCaps, OutputTransform, evaluate_hardware_cursor,
@@ -49,7 +46,6 @@ use crate::{
     state::KylverState,
 };
 
-/// Owned KMS dumb buffer + DRM `ARGB8888` framebuffer handle backing [`DrmHardwareCursor`].
 struct CursorDumbBuffer {
     buffer: DumbBuffer,
     fb: framebuffer::Handle,
@@ -69,7 +65,6 @@ impl Drop for CursorDumbBuffer {
     }
 }
 
-/// Construction parameters for [`DrmHardwareCursor`].
 pub(super) struct DrmHardwareCursorConfig<'a> {
     pub(super) drm_fd: DrmDeviceFd,
     pub(super) crtc: crtc::Handle,
@@ -80,7 +75,6 @@ pub(super) struct DrmHardwareCursorConfig<'a> {
     pub(super) is_legacy: bool,
 }
 
-/// Per-output geometry and state passed to [`DrmHardwareCursor::sync_for_output`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OutputCursorSyncSpec {
     pub(super) ssd_cursor: SsdCursorIcon,
@@ -100,9 +94,6 @@ struct CursorUploadKey {
     hdr: CursorHdrUploadKey,
 }
 
-/// KMS hardware cursor plane (`DRM_PLANE_TYPE_CURSOR`) controller with 100% safe double-buffered
-/// `DumbBuffer` uploads, scale/rotation-aware `CursorIcon` theme support, per-output activation
-/// gating, and transparent software-cursor fallback.
 pub(super) struct DrmHardwareCursor {
     drm_fd: DrmDeviceFd,
     crtc: crtc::Handle,
@@ -111,8 +102,6 @@ pub(super) struct DrmHardwareCursor {
     supported_transforms: Vec<OutputTransform>,
     is_legacy: bool,
     caps: HardwareCursorCaps,
-    /// Double-buffered cursor dumb buffers so every cursor shape change swaps to a fresh DRM
-    /// `FB_ID` (required for atomic KMS drivers like NVIDIA to notice cursor image updates).
     storage: [Option<CursorDumbBuffer>; 2],
     active_slot: usize,
     cursor_theme: CursorThemeCache,
@@ -318,10 +307,6 @@ impl DrmHardwareCursor {
         true
     }
 
-    /// Invalidates cached sprite upload and applied KMS cursor state without destroying or
-    /// `RMFB`-ing dumb buffers that may still be attached to the cursor plane on a live CRTC.
-    ///
-    /// When no dumb buffers are allocated yet, falls back to [`Self::reinitialize`].
     pub(super) fn invalidate_for_live_modeset(&mut self) {
         if self.storage[0].is_none() && self.storage[1].is_none() {
             self.reinitialize();
@@ -420,14 +405,10 @@ impl DrmHardwareCursor {
             && self.uploaded_key.is_some()
     }
 
-    /// Returns `true` when the KMS hardware cursor plane is actively presenting the pointer so
-    /// Direct Scanout remains engaged and software cursor compositing is skipped.
     pub(super) fn is_active(&self) -> bool {
         self.is_available() && self.tracker.is_active()
     }
 
-    /// Hides the hardware cursor plane cleanly on this output (used on every output that does not
-    /// currently contain `state.pointer_location`).
     pub(super) fn hide(&mut self) {
         self.tracker.set_active(false);
         self.target_transform = Transform::Normal;
@@ -636,9 +617,6 @@ impl DrmHardwareCursor {
         }
     }
 
-    /// Marks the hardware cursor plane explicitly detached after a unified modeset commit sent
-    /// `FB_ID = 0, CRTC_ID = 0`, ensuring Frame 2 re-attaches it cleanly instead of sending only
-    /// `CRTC_X`/`CRTC_Y`.
     pub(super) fn mark_atomic_cursor_detached(&mut self) {
         if !self.is_legacy {
             self.tracker.plane_attached = false;
@@ -663,9 +641,6 @@ impl DrmHardwareCursor {
         self.atomic_move_props
     }
 
-    /// Submits a cursor-plane-only atomic `CRTC_X`/`CRTC_Y` update and records it as applied on
-    /// success. On failure (including `EBUSY`), leaves `last_applied_atomic` untouched so the
-    /// updated cursor position is preserved and committed on the next full frame.
     pub(super) fn apply_atomic_cursor_plane_move(
         &mut self,
         drm: &impl ControlDevice,
@@ -682,13 +657,6 @@ impl DrmHardwareCursor {
         Ok(())
     }
 
-    /// Handles an atomic commit failure while the hardware cursor plane was active.
-    ///
-    /// When the failing commit used a non-`Normal` hardware plane rotation, downgrades
-    /// `supported_transforms` to `[OutputTransform::Normal]` while preserving `tracker.available`
-    /// so the next redraw pre-rotates the sprite via `CursorSprite::transformed` and keeps HW
-    /// cursor + Direct Scanout alive. Returns `true` if downgraded to pre-rotated HW cursor, or
-    /// `false` if hardware cursor was permanently disabled via [`Self::disable_after_error`].
     pub(super) fn handle_atomic_commit_error(&mut self) -> bool {
         if !self.is_legacy
             && downgrade_cursor_transform_support(

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Integration tests for the bundled `kylver.portal-picker` `--!strict` Luau ScreenCast picker.
-
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

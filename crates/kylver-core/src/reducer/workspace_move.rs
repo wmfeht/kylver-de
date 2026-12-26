@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Batch window migration between `(OutputId, workspace)` slots and unmapped child window
-//! relocation.
-
 use std::collections::BTreeSet;
 
 use crate::geometry::{Rect, WindowId};

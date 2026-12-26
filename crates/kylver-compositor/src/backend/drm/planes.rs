@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Atomic KMS plane assembly, `FB_DAMAGE_CLIPS` probing/blob construction, and multi-plane
-//! submission helpers.
-
 use std::os::fd::BorrowedFd;
 
 use kylver_gpu::PhysicalRect;
@@ -23,7 +20,6 @@ use super::{
     },
 };
 
-/// Surface/plane metadata required to build a primary plane `FB_DAMAGE_CLIPS` blob.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PrimaryDamageClipTarget {
     pub(super) is_legacy: bool,
@@ -31,7 +27,6 @@ pub(super) struct PrimaryDamageClipTarget {
     pub(super) output_size: (u32, u32),
 }
 
-/// Complete plane submission parameters for a direct-scanout or multi-plane atomic KMS frame.
 pub(super) struct DirectScanoutPlanesSpec<'a> {
     pub(super) vrr_commit: PreparedVrrCommit,
     pub(super) output_size: (u32, u32),
@@ -46,7 +41,6 @@ pub(super) struct DirectScanoutPlanesSpec<'a> {
     pub(super) first_frame: bool,
 }
 
-/// Parameters for queuing a composited primary plane frame with hardware cursor fallback.
 pub(super) struct CompositedPlanesSpec<'a> {
     pub(super) connector_name: &'a str,
     pub(super) desired_vrr: bool,
@@ -59,9 +53,6 @@ pub(super) struct CompositedPlanesSpec<'a> {
     pub(super) first_frame: bool,
 }
 
-/// Probes whether `plane` advertises the atomic KMS `"FB_DAMAGE_CLIPS"` property handle.
-///
-/// Falls back cleanly to `None` when the DRM driver or plane does not expose `"FB_DAMAGE_CLIPS"`.
 #[must_use]
 pub(super) fn probe_plane_fb_damage_clips_prop(
     drm: &impl ControlDevice,
@@ -79,11 +70,6 @@ pub(super) fn probe_plane_fb_damage_clips_prop(
     None
 }
 
-/// Builds a kernel `FB_DAMAGE_CLIPS` property blob wrapped in RAII [`PlaneDamageClips`] when
-/// `target.supports_fb_damage_clips` is `true` and `clips` contains non-empty physical rectangles.
-///
-/// Returns `None` on legacy KMS, unsupported planes, empty/full-frame updates, or kernel blob
-/// allocation errors so the commit cleanly resets `FB_DAMAGE_CLIPS` to `0` without failing.
 pub(super) fn build_primary_plane_damage_clips(
     drm_fd: &DrmDeviceFd,
     target: PrimaryDamageClipTarget,
@@ -136,8 +122,6 @@ pub(super) fn queue_direct_scanout_planes<'a>(
     submit_planes_with_vrr_fallback(drm_surface, vrr, opts, build_planes)
 }
 
-/// Steady-state HDR direct-scanout submission via `drm.atomic_commit` (never calls `use_vrr()`,
-/// `page_flip()`, `commit()`, or `reset_state()` on `DrmSurface`).
 pub(super) fn queue_hdr_direct_scanout_planes<'a>(
     drm: &impl ControlDevice,
     crtc: smithay::reexports::drm::control::crtc::Handle,
@@ -201,14 +185,6 @@ fn append_atomic_secondary_planes<'a>(
     }
 }
 
-/// Queues a composited primary plane framebuffer together with optional atomic `FB_DAMAGE_CLIPS`,
-/// disables for any previously active overlay planes, and the current hardware cursor plane state.
-///
-/// Re-prepares VRR from `spec.desired_vrr` prior to any cursor-disabled retry so an unrelated
-/// cursor atomic-commit rejection never reuses a stale `PreparedVrrCommit` or loses `VRR_ENABLED`.
-///
-/// Returns `Ok(true)` if the atomic cursor plane rejected the commit and was disabled (caller
-/// should schedule a redraw so the software cursor appears immediately on the next frame).
 pub(super) fn queue_composited_planes<'a>(
     drm_surface: &DrmSurface,
     vrr: &mut DrmVrrController,
@@ -234,8 +210,6 @@ pub(super) fn queue_composited_planes<'a>(
     }
 }
 
-/// Steady-state HDR composited frame submission directly via `drm.atomic_commit` with cursor
-/// fallback retry (bypassing `DrmSurface::use_vrr()`, `page_flip()`, and `commit()`).
 pub(super) fn queue_hdr_composited_planes<'a>(
     drm: &impl ControlDevice,
     crtc: smithay::reexports::drm::control::crtc::Handle,

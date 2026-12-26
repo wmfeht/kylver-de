@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Commit ready frames and recover failed panels after the frame pass.
-
 use std::time::Instant;
 
 use crate::surface::ShellDispatcher;

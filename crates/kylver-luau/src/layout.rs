@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sandboxed Luau compositor layout plugin runtime and multi-root registry.
-//!
-//! Supports both stateless `compute(ctx)` plugins and stateful per-workspace plugins exporting
-//! optional `init_workspace(ctx)`, `migrate_workspace(saved, ctx)`, `on_event(state, event, ctx)`,
-//! `on_command(state, command, args, ctx)`, `overview_order(state, ctx)`, and
-//! `compute_overview(state, overview_ctx)` hooks with live hot-reload state preservation.
-
 use std::{
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
@@ -44,13 +37,9 @@ pub(crate) use values::{layout_value_to_lua, lua_to_layout_value};
 
 const LOG_TARGET: &str = module_path!();
 
-/// Default bundled master layout plugin identifier.
 pub const DEFAULT_MASTER_LAYOUT_ID: &str = "kylver.master";
-/// Default bundled dwindle (BSP) layout plugin identifier.
 pub const DEFAULT_DWINDLE_LAYOUT_ID: &str = "kylver.dwindle";
-/// Default bundled scrolling strip layout plugin identifier.
 pub const DEFAULT_SCROLL_LAYOUT_ID: &str = "kylver.scroll";
-/// Default bundled free-floating layout plugin identifier.
 pub const DEFAULT_FLOATING_LAYOUT_ID: &str = "kylver.floating";
 
 const CANONICAL_LAYOUT_ORDER: [&str; 4] = [
@@ -60,13 +49,10 @@ const CANONICAL_LAYOUT_ORDER: [&str; 4] = [
     DEFAULT_FLOATING_LAYOUT_ID,
 ];
 
-/// Tighter per-invocation CPU budget (4 ms) for high-frequency pointer/gesture events.
 const HIGH_FREQ_LAYOUT_BUDGET: Duration = Duration::from_millis(4);
-/// Maximum serialized JSON snapshot size per workspace preserved across hot-reloads (256 KiB).
 const MAX_WORKSPACE_SNAPSHOT_BYTES: usize = 256 * 1024;
 const MAX_VALUE_DEPTH: usize = 32;
 
-/// Pre-resolved Luau module hook functions stored in the Lua registry at plugin load time.
 struct LayoutHooks {
     compute: RegistryKey,
     on_event: Option<RegistryKey>,
@@ -77,7 +63,6 @@ struct LayoutHooks {
     migrate_workspace: Option<RegistryKey>,
 }
 
-/// A loaded, sandboxed `.luau` compositor layout plugin with optional per-workspace state.
 pub struct LuauLayoutPlugin {
     manifest: PluginManifest,
     plugin_dir: PathBuf,
@@ -91,20 +76,10 @@ pub struct LuauLayoutPlugin {
 }
 
 impl LuauLayoutPlugin {
-    /// Loads and compiles a layout plugin from a directory containing `manifest.toml` and its
-    /// entry `.luau` module.
-    ///
-    /// # Errors
-    /// Returns a [`LuauError`] if the manifest is invalid, the `.luau` script fails to compile or
-    /// run within budget, or the module does not export a `compute(ctx)` function.
     pub fn load_dir(plugin_dir: &Path) -> Result<Self, LuauError> {
         Self::load_dir_with_budget(plugin_dir, DEFAULT_LAYOUT_BUDGET)
     }
 
-    /// Loads a layout plugin with a custom per-invocation execution budget.
-    ///
-    /// # Errors
-    /// Returns a [`LuauError`] on manifest, compilation, sandbox, or contract errors.
     pub fn load_dir_with_budget(plugin_dir: &Path, budget: Duration) -> Result<Self, LuauError> {
         let manifest_path = plugin_dir.join("manifest.toml");
         let manifest = PluginManifest::from_file(&manifest_path)?;
@@ -170,20 +145,16 @@ impl LuauLayoutPlugin {
         })
     }
 
-    /// Returns the plugin's parsed manifest.
     #[must_use]
     pub const fn manifest(&self) -> &PluginManifest {
         &self.manifest
     }
 
-    /// Returns the directory this plugin was loaded from.
     #[must_use]
     pub fn plugin_dir(&self) -> &Path {
         &self.plugin_dir
     }
 
-    /// Exports serializable JSON snapshots of every live (or pending) per-workspace Luau state
-    /// table for hot-reload preservation, enforcing a 256 KiB per-workspace safety cap.
     #[must_use]
     pub fn export_workspace_snapshots(&self) -> BTreeMap<u32, serde_json::Value> {
         let mut out = BTreeMap::new();
@@ -220,8 +191,6 @@ impl LuauLayoutPlugin {
         out
     }
 
-    /// Seeds pending workspace snapshots (typically captured before a live `.luau` hot-reload)
-    /// that will be hydrated lazily via `migrate_workspace(saved, ctx)` or direct reuse.
     pub fn import_workspace_snapshots(&mut self, snapshots: BTreeMap<u32, serde_json::Value>) {
         for (ws, snap) in snapshots {
             if is_within_snapshot_limit(&snap) {
@@ -230,11 +199,6 @@ impl LuauLayoutPlugin {
         }
     }
 
-    /// Evaluates `module.compute(ctx, state)` inside the sandbox and converts the result into
-    /// [`LayoutOutput`].
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if execution fails, times out, or returns malformed pose data.
     pub fn compute_poses(&mut self, input: &LayoutInput) -> Result<LayoutOutput, LuauError> {
         let plugin_id = self.manifest.id.as_str();
         let default_hover_focusable = self.manifest.focus_policy == FocusPolicy::Hover;
@@ -261,12 +225,6 @@ impl LuauLayoutPlugin {
         })
     }
 
-    /// Forwards a [`LayoutEvent`] to `module.on_event(state, event, ctx)` if exported.
-    ///
-    /// High-frequency events (`DragUpdate` and `GestureSwipe`) run under a tighter 4 ms budget.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if execution fails, times out, or returns malformed [`LayoutEffects`].
     pub fn handle_event(
         &mut self,
         workspace: u32,
@@ -276,10 +234,6 @@ impl LuauLayoutPlugin {
         self.dispatch(workspace, HookCall::Event(event), input)
     }
 
-    /// Forwards a named command to `module.on_command(state, command, args, ctx)` if exported.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if execution fails, times out, or returns malformed [`LayoutEffects`].
     pub fn handle_command(
         &mut self,
         workspace: u32,
@@ -346,11 +300,6 @@ impl LuauLayoutPlugin {
         })
     }
 
-    /// Queries `module.overview_order(state, ctx)` if exported, returning the plugin's canonical
-    /// horizontal window ordering for `Mod+O` overview mode.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if execution fails, times out, or returns malformed IDs.
     pub fn query_overview_order(
         &mut self,
         workspace: u32,
@@ -397,12 +346,6 @@ impl LuauLayoutPlugin {
         })
     }
 
-    /// Evaluates optional `module.compute_overview(state, overview_ctx)` inside the sandbox budget
-    /// and parses the returned `{ poses = { [id] = WindowPose }, camera_x = number? }` table or
-    /// `nil`.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] if execution fails, times out, or returns malformed overview poses.
     pub fn compute_overview_layout(
         &mut self,
         workspace: u32,
@@ -449,7 +392,6 @@ impl LuauLayoutPlugin {
         })
     }
 
-    /// Drops any live or pending state associated with `workspace`.
     pub fn drop_workspace(&mut self, workspace: u32) {
         let normalized = workspace.max(1);
         if let Some(key) = self.workspace_states.remove(&normalized) {
@@ -526,8 +468,6 @@ impl LayoutEngine for LuauLayoutPlugin {
     }
 }
 
-/// Discovered layout plugin metadata and cached Luau runtimes with safe Rust fallback and
-/// hot-reload workspace state preservation.
 pub struct LayoutPluginRegistry {
     roots: Vec<PathBuf>,
     discovered: BTreeMap<String, PathBuf>,

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Child process, calloop source and Smithay window manager lifetime.
-
 use anyhow::Context;
 use smithay::{
     reexports::{
@@ -23,9 +21,6 @@ use super::{
 };
 use crate::{session::SessionEnvSync, state::KylverState};
 
-/// Hosts the `Xwayland` child process, its Smithay [`X11Wm`], and bounded crash-recovery
-/// supervision on a dedicated `calloop` event loop whose readiness fd can be embedded cleanly
-/// into both `drm` (`epoll_wait`) and `nested` (`winit`) backends.
 pub struct XWaylandHost {
     event_loop: EventLoop<'static, KylverState>,
     source_token: Option<RegistrationToken>,
@@ -33,20 +28,10 @@ pub struct XWaylandHost {
 }
 
 impl XWaylandHost {
-    /// Spawns `Xwayland` with the default [`XWaylandRestartPolicy`] and registers its readiness
-    /// handler to bring up [`X11Wm`] automatically.
-    ///
-    /// # Errors
-    /// Returns an error if `Xwayland` is not installed/executable or the calloop registration fails.
     pub fn start(state: &mut KylverState) -> anyhow::Result<Self> {
         Self::start_with_policy(state, XWaylandRestartPolicy::default())
     }
 
-    /// Spawns `Xwayland` with an explicit [`XWaylandRestartPolicy`] and registers its readiness
-    /// handler to bring up [`X11Wm`] automatically.
-    ///
-    /// # Errors
-    /// Returns an error if `Xwayland` is not installed/executable or the calloop registration fails.
     pub fn start_with_policy(
         state: &mut KylverState,
         policy: XWaylandRestartPolicy,
@@ -65,10 +50,6 @@ impl XWaylandHost {
         })
     }
 
-    /// Clones the underlying `epoll` file descriptor for zero-CPU readiness polling in `drm.rs`.
-    ///
-    /// # Errors
-    /// Returns an error if duplicating the poll fd fails.
     pub fn poll_fd(&self) -> anyhow::Result<OwnedFd> {
         self.event_loop
             .as_fd()
@@ -76,21 +57,16 @@ impl XWaylandHost {
             .context("failed to clone XWayland calloop poll fd")
     }
 
-    /// Returns a read-only view of the bounded [`XWaylandSupervisor`] state machine.
     #[must_use]
     pub const fn supervisor(&self) -> &XWaylandSupervisor {
         &self.supervisor
     }
 
-    /// Returns the remaining duration until the next scheduled XWayland restart attempt, or `None`
-    /// when no restart backoff is pending.
     #[must_use]
     pub fn next_wakeup(&self, now: Instant) -> Option<Duration> {
         self.supervisor.next_wakeup(now)
     }
 
-    /// Marks the XWayland host as shutting down so intentional teardown never schedules a restart,
-    /// and detaches the active XWayland event source.
     pub fn shutdown(&mut self, state: &mut KylverState) {
         self.supervisor.shutdown();
         state.xwayland_needs_restart = false;
@@ -101,8 +77,6 @@ impl XWaylandHost {
         state.xwayland_needs_restart = false;
     }
 
-    /// Drains all pending XWayland / X11WM events without blocking and drives bounded crash
-    /// recovery whenever a scheduled restart becomes due.
     pub fn dispatch(&mut self, state: &mut KylverState) {
         if let Err(err) = self.event_loop.dispatch(Some(Duration::ZERO), state) {
             warn!(target: super::LOG_TARGET, error = %err, "XWayland event loop dispatch error");

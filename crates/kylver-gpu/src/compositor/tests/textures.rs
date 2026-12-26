@@ -303,7 +303,7 @@ fn indexed_bind_group_cache_eviction_and_retention_stay_consistent() {
         make_quad(c1, 0.0),
         make_quad(c2, 16.0),
         make_quad(c3, 32.0),
-        // Consecutive same-texture draw exercises bind-group deduplication in Phase 3.
+        // Consecutive same-texture draw exercises bind-group deduplication during draw encoding.
         make_quad(c3, 48.0),
     ];
     let frame_all = unscaled((64, 16), [0.0, 0.0, 0.0, 1.0], &items_all);

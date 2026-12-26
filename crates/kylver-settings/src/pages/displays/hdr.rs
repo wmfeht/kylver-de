@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Trimmed per-monitor HDR controls and section re-exports on the Displays & Color page.
-
 use kylver_kit::{IconName, KylverLook};
 use kylver_protocol::ipc::OutputSummary;
 use kylver_tokens::hdr::{
@@ -102,8 +100,6 @@ pub(super) fn calibration_matches_query(
     selected.enabled && peak_luminance_query(query)
 }
 
-/// Resolves the effective SDR -> HDR defaults for `output` by overlaying its sparse
-/// `sdr_defaults` onto global `[defaults.sdr]`.
 #[must_use]
 pub(super) fn effective_output_sdr(state: &SettingsState, cfg: &OutputHdrConfig) -> SdrToHdrConfig {
     let base = state.hdr.defaults.sdr;

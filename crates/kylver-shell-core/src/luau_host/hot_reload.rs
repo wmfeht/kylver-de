@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Watch extension roots and refresh modal registrations after a successful reload.
-
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +14,6 @@ use super::runtime::panic_payload_message;
 use super::{LOG_TARGET, RealHostBridge};
 use crate::surface::{ShellAction, ShellDispatcher};
 
-/// RAII guard owning the background [`ExtensionWatcher`] hot-reload thread.
 pub struct ExtensionHotReloadGuard {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -39,11 +36,6 @@ impl Drop for ExtensionHotReloadGuard {
     }
 }
 
-/// Spawns a lightweight background thread watching `roots` with [`ExtensionWatcher`] and applying
-/// hot-reloads into `extensions`, requesting a shell redraw whenever an extension reloads.
-///
-/// # Errors
-/// Returns [`LuauError`] if initializing [`ExtensionWatcher`] fails.
 pub fn spawn_extension_hot_reload(
     extensions: Arc<Mutex<ExtensionManager>>,
     roots: Vec<PathBuf>,
@@ -52,11 +44,6 @@ pub fn spawn_extension_hot_reload(
     spawn_extension_hot_reload_with_bridge(extensions, roots, dispatcher, None)
 }
 
-/// Spawns the [`ExtensionWatcher`] hot-reload thread and refreshes `bridge`'s cached modal specs
-/// whenever an extension reloads or is newly discovered.
-///
-/// # Errors
-/// Returns [`LuauError`] if initializing [`ExtensionWatcher`] fails.
 pub fn spawn_extension_hot_reload_with_bridge(
     extensions: Arc<Mutex<ExtensionManager>>,
     roots: Vec<PathBuf>,

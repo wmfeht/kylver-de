@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Layout engine event/command dispatch, declarative `LayoutEffects` application, and
-//! full pose recomputation (`apply_layout`) for normal workspaces and global overview.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::action::KeyModifiers;

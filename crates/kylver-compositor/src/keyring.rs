@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Optional `gnome-keyring-daemon` startup unlock and whitelisted environment bridge.
-//!
-//! Only `GNOME_KEYRING_CONTROL`, `GNOME_KEYRING_PID`, and `SSH_AUTH_SOCK` are ever accepted from
-//! `gnome-keyring-daemon --start` stdout; all other keys and malformed lines are ignored. When
-//! `gnome-keyring-daemon` is not installed or fails to respond within [`KEYRING_UNLOCK_TIMEOUT`],
-//! session startup degrades silently with an empty export list.
-
 use std::{
     collections::BTreeMap, ffi::OsStr, fs, os::unix::fs::PermissionsExt, path::Path, time::Duration,
 };
@@ -15,25 +8,16 @@ use tracing::{debug, warn};
 
 use crate::session::{CommandRunner, SystemCommandRunner};
 
-/// Executable name probed on `$PATH` before attempting keyring startup.
 pub const KEYRING_DAEMON_BINARY: &str = "gnome-keyring-daemon";
 
-/// Hard timeout enforced when invoking `gnome-keyring-daemon --start` (`2 s`).
 pub const KEYRING_UNLOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Strict whitelist of environment variable names accepted from `gnome-keyring-daemon --start`.
 pub const ALLOWED_KEYRING_ENV_KEYS: &[&str] = &[
     "GNOME_KEYRING_CONTROL",
     "GNOME_KEYRING_PID",
     "SSH_AUTH_SOCK",
 ];
 
-/// Parses `KEY=VALUE` lines emitted by `gnome-keyring-daemon --start`, whitelisting only
-/// `GNOME_KEYRING_CONTROL`, `GNOME_KEYRING_PID`, and `SSH_AUTH_SOCK`.
-///
-/// Malformed lines, comments, empty values, values containing control characters, and arbitrary
-/// non-whitelisted environment variables are silently ignored. If a whitelisted key appears
-/// multiple times, the last valid value wins while preserving first-seen key order.
 #[must_use]
 pub fn parse_keyring_env_output(stdout: &str) -> Vec<(String, String)> {
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -66,9 +50,6 @@ fn parse_keyring_env_line(raw_line: &str) -> Option<(&str, &str)> {
     Some((key, value))
 }
 
-/// Returns the `--components=...` argument passed to `gnome-keyring-daemon --start`.
-///
-/// Includes `ssh` only when the session does not already provide an `SSH_AUTH_SOCK`.
 #[must_use]
 pub const fn keyring_components_arg(existing_ssh_auth_sock: bool) -> &'static str {
     if existing_ssh_auth_sock {
@@ -78,12 +59,6 @@ pub const fn keyring_components_arg(existing_ssh_auth_sock: bool) -> &'static st
     }
 }
 
-/// Attempts to unlock/start `gnome-keyring-daemon` using the host's `$PATH` and a bounded
-/// [`KEYRING_UNLOCK_TIMEOUT`] (`2 s`), returning whitelisted `(KEY, VALUE)` pairs ready to merge
-/// into [`crate::session::SessionEnv`].
-///
-/// Degrades silently (returning an empty `Vec`) when `gnome-keyring-daemon` is not installed,
-/// exits non-zero, or times out.
 #[must_use]
 pub fn try_unlock_keyring(existing_ssh_auth_sock: bool) -> Vec<(String, String)> {
     let path_env = std::env::var_os("PATH");
@@ -94,15 +69,12 @@ pub fn try_unlock_keyring(existing_ssh_auth_sock: bool) -> Vec<(String, String)>
     )
 }
 
-/// Convenience wrapper around [`try_unlock_keyring`] that checks whether `SSH_AUTH_SOCK` is
-/// already set and non-empty in the current process environment.
 #[must_use]
 pub fn try_unlock_keyring_from_env() -> Vec<(String, String)> {
     let has_ssh_sock = std::env::var_os("SSH_AUTH_SOCK").is_some_and(|v| !v.is_empty());
     try_unlock_keyring(has_ssh_sock)
 }
 
-/// Pure, runner- and `$PATH`-injectable implementation backing [`try_unlock_keyring`].
 #[must_use]
 pub fn try_unlock_keyring_with<R: CommandRunner>(
     runner: &R,
@@ -160,7 +132,6 @@ pub fn try_unlock_keyring_with<R: CommandRunner>(
     }
 }
 
-/// Returns `true` if `binary_name` resolves to an executable regular file in `path_env`.
 pub(crate) fn binary_exists_on_path(binary_name: &str, path_env: Option<&OsStr>) -> bool {
     if binary_name.is_empty() {
         return false;
@@ -176,8 +147,6 @@ pub(crate) fn binary_exists_on_path(binary_name: &str, path_env: Option<&OsStr>)
         .any(|dir| !dir.as_os_str().is_empty() && is_executable_file(&dir.join(binary_name)))
 }
 
-/// Returns `true` if `path` exists (following symlinks), is a regular file, and has any POSIX
-/// execute bit set.
 pub(crate) fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
 }

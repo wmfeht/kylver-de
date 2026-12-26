@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Drive snapshot completion, restoration, and owner loss in event-loop order.
 use super::*;
 
 enum DeadOwnerAction {
@@ -40,16 +39,6 @@ impl ClipboardPersistenceStore {
 }
 
 impl KylverState {
-    /// Publishes compositor-owned clipboard payloads directly (e.g. native screenshot `image/png`)
-    /// without spawning an external `wl-copy` subprocess.
-    ///
-    /// Returns `true` when the payloads were validated, stored in [`ClipboardPersistenceStore`],
-    /// advertised to `wl_data_device` / `ext-data-control-v1` / `zwlr_data_control_v1`, and
-    /// bridged to `X11Wm` (when active). Returns `false` while the session is locked or if
-    /// `payloads` is empty, contains any empty MIME name or empty payload buffer, contains any
-    /// duplicate MIME, contains any single MIME exceeding [`MAX_PERSISTED_MIME_BYTES`] (`8 MiB`),
-    /// exceeds [`MAX_PERSISTED_CLIPBOARD_BYTES`] (`16 MiB`) total, exceeds [`MAX_PERSISTED_MIMES`],
-    /// or advertises [`PASSWORD_MANAGER_HINT_MIME`].
     pub fn publish_compositor_clipboard(&mut self, mut payloads: Vec<(String, Vec<u8>)>) -> bool {
         if self.core.is_locked() {
             zero_payload_vec(&mut payloads);
@@ -68,14 +57,6 @@ impl KylverState {
         true
     }
 
-    /// Drives eager clipboard snapshotting, snapshot completion ingestion, lock-screen selection
-    /// enforcement, post-unlock restoration, and owning-client-disconnect clipboard promotion.
-    ///
-    /// Performs zero syscalls in the idle/steady state (owning-client liveness is a single
-    /// `AtomicBool` acquire load). Called on every compositor event-loop iteration (`drm`,
-    /// `nested`, `headless`) right after `display.dispatch_clients(&mut state)`.
-    ///
-    /// Returns `true` if the active clipboard selection changed (promoted, restored, or cleared).
     pub fn poll_clipboard_persistence(&mut self) -> bool {
         // Enforce lock-screen isolation: never snapshot or promote while locked, and clear any
         // unauthorized selection set via a non-data-control path while locked.

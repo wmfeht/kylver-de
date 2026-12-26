@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Inactive-workspace callback and damage checks on the same pair of windows.
 use super::*;
 use kylver_core::WindowId;
 
@@ -71,7 +70,7 @@ impl Windows<'_> {
         assert_eq!(cap.state.sessions[sess_slot].sizes, vec![(width, height)]);
 
         self.check_exemption(display, state);
-        // 3. Deliver continuous frames through Stage B wgpu offscreen capture while on workspace 2.
+        // 3. Deliver continuous frames through wgpu offscreen capture while on workspace 2.
         let ctx = VulkanHostContext::new().expect("init VulkanHostContext (llvmpipe)");
         let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
         let mut scene_host =

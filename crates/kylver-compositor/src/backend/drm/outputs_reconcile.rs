@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! DRM output slot creation and runtime hotplug/post-resume CRTC reconciliation.
-
 use std::{
     collections::{HashMap, HashSet},
     time::Instant,
@@ -74,7 +72,6 @@ use crate::{
     presentation::{DrmContentTypeController, DrmPrimaryPlaneAsyncProps},
 };
 
-/// Shared DRM/GBM/Vulkan device handles required to initialize a new [`DrmOutputSlot`].
 pub(super) struct OutputSlotDevices<'a> {
     pub(super) drm: &'a mut DrmDevice,
     pub(super) drm_fd: &'a DrmDeviceFd,
@@ -82,7 +79,6 @@ pub(super) struct OutputSlotDevices<'a> {
     pub(super) vulkan_ctx: &'a VulkanHostContext,
 }
 
-/// Connector, CRTC, mode, layout, and policy configuration for creating a [`DrmOutputSlot`].
 pub(super) struct OutputSlotBuildSpec<'a> {
     pub(super) output_id: OutputId,
     pub(super) disc: &'a DiscoveredConnector,
@@ -97,7 +93,6 @@ pub(super) struct OutputSlotBuildSpec<'a> {
     pub(super) force_hdr_capable: bool,
 }
 
-/// Evaluates the 5-part HDR capability contract for an active/allocated [`DrmOutputSlot`].
 pub(super) fn slot_is_hdr_capable(
     slot: &DrmOutputSlot,
     is_atomic: bool,
@@ -123,7 +118,6 @@ pub(super) fn slot_is_hdr_capable(
     .is_hdr_capable()
 }
 
-/// Evaluates the 5-part HDR capability check directly from raw probed slot fields.
 pub(super) fn raw_hdr_capable(
     is_atomic: bool,
     supports_dmabuf_export: bool,
@@ -151,9 +145,6 @@ pub(super) fn raw_hdr_capable(
     .is_hdr_capable()
 }
 
-/// Returns `true` when a connected DRM head is eligible for CRTC allocation during
-/// startup/reconciliation, preserving live-enabled overflow connectors even if `monitors.toml`
-/// still carries a stale `enabled = false` entry.
 pub(super) fn is_crtc_candidate_eligible(
     connector: connector::Handle,
     name: &str,
@@ -490,21 +481,13 @@ fn assemble_drm_output_slot(
     }
 }
 
-/// Reconciliation action for an existing disabled [`DrmOutputSlot`] after CRTC re-allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DisabledSlotReconcileAction {
-    /// Demote the disabled slot into `overflow_connectors` and drop its `DrmSurface` because
-    /// another connector claimed its CRTC or this connector was rescued onto a different CRTC.
     DemoteToOverflow,
-    /// Re-enable the disabled slot in-place because it was rescued (e.g. last active output
-    /// disconnected) and allocated its existing CRTC.
     RescueInPlace,
-    /// Keep the disabled slot untouched.
     KeepDisabled,
 }
 
-/// Classifies how a disabled [`DrmOutputSlot`] (`connector`, `crtc`) must be reconciled against
-/// `allocated_map` produced by [`allocate_connector_crtcs`].
 pub(super) fn classify_disabled_slot_reconcile_action(
     connector: connector::Handle,
     crtc: crtc::Handle,
@@ -525,16 +508,6 @@ pub(super) fn classify_disabled_slot_reconcile_action(
     }
 }
 
-/// Runtime hotplug & post-resume DRM output reconciliation:
-/// 1. Probes all connectors via `discover_connected_outputs(&rt.drm, force_probe)` and recomputes
-///    CRTC assignments via [`allocate_connector_crtcs`] while preserving active CRTC bindings.
-/// 2. Tears down disconnected [`DrmOutputSlot`]s and overflow connectors cleanly.
-/// 3. Refreshes mode lists & EDID metadata on existing connected outputs (e.g. KVM/AVR changes)
-///    and promotes previously CRTC-starved overflow connectors when CRTCs free up.
-/// 4. Initializes newly connected displays using `MonitorConfigStore::get_for_output` (with EDID
-///    serial fallback) and `auto_place_origin()`.
-/// 5. Syncs `zwlr_output_management_v1`, XWayland scale, pointer clamping, cursors, gamma/Night
-///    Light, and shell state snapshots.
 pub(super) fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
     reconcile_drm_outputs_inner(rt, force_probe, false);
 }
@@ -646,8 +619,6 @@ fn teardown_disconnected_slot(rt: &mut DrmRuntime, output_id: OutputId) {
     teardown_detached_slot_after_escape_failure(rt, output_id, slot);
 }
 
-/// Executes the full disconnected-slot teardown sequence for an already removed [`DrmOutputSlot`]
-/// (also called when the `Option<DrmSurface>` escape hatch fails to recreate a surface).
 pub(super) fn teardown_detached_slot_after_escape_failure(
     rt: &mut DrmRuntime,
     output_id: OutputId,

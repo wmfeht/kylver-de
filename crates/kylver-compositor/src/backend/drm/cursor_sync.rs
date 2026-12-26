@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Cursor buffer packing, client cursor surface inspection, pointer obstruction hit-testing, and
-//! multi-output hardware cursor synchronization.
-
 use kylver_core::{
     OutputId, WindowId,
     hdr::{
@@ -31,8 +28,6 @@ use super::{
 };
 use crate::{state::KylverState, xwayland::ManagedWindow};
 
-/// Parameters controlling CPU ST 2084 PQ BT.2020 pre-encoding of an 8-bit `ARGB8888` hardware
-/// cursor sprite on HDR outputs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct CursorHdrEncoding {
     pub(super) hdr_enabled: bool,
@@ -56,7 +51,6 @@ impl Default for CursorHdrEncoding {
     }
 }
 
-/// Stable equality/cache key identifying a [`CursorHdrEncoding`] configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CursorHdrUploadKey {
     hdr_enabled: bool,
@@ -102,7 +96,6 @@ impl CursorHdrEncoding {
     }
 }
 
-/// Source sprite dimensions and destination KMS dumb buffer geometry for cursor pixel packing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CursorPackSpec {
     pub(super) src_w: u32,
@@ -145,7 +138,6 @@ fn validate_cursor_pack_dimensions(spec: CursorPackSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates source/destination dimensions and buffer lengths, returning `(src_stride, dst_stride, dst_len)`.
 fn validate_cursor_pack_spec(
     src_len_actual: usize,
     dst_len_actual: usize,
@@ -195,11 +187,6 @@ where
     Ok(())
 }
 
-/// Packs an already premultiplied little-endian `ARGB8888` (`[B, G, R, A]`) cursor sprite into a
-/// zero-cleared KMS cursor dumb buffer.
-///
-/// Pixels outside the bounded sprite area `(0..src_w, 0..src_h)` are guaranteed transparent
-/// (`[0, 0, 0, 0]`).
 pub(super) fn pack_argb8888_premul_cursor(
     src_bgra: &[u8],
     dst: &mut [u8],
@@ -210,10 +197,6 @@ pub(super) fn pack_argb8888_premul_cursor(
     })
 }
 
-/// Pre-encodes a premultiplied electrical sRGB `ARGB8888` (`[B, G, R, A]`) cursor sprite on CPU
-/// into ST 2084 PQ BT.2020 (electrically un-premultiply -> output SDR EOTF -> Rec.709->BT.2020 ->
-/// scale by `desktop_sdr_white_nits * dimmer` -> linear Night Light -> clamp `[0, effective_peak]`
-/// -> ST 2084 PQ -> re-premultiply) for zero-compositing hardware cursor scanout on HDR outputs.
 pub(super) fn pack_argb8888_premul_cursor_hdr(
     src_bgra: &[u8],
     dst: &mut [u8],
@@ -278,8 +261,6 @@ fn encode_hdr_cursor_row(
     }
 }
 
-/// Packs straight-alpha `RGBA8` pixels into a zero-cleared premultiplied `ARGB8888` cursor buffer
-/// (retained for unit tests).
 #[cfg(test)]
 pub(super) fn pack_rgba_to_argb8888_cursor(
     src_rgba: &[u8],
@@ -414,8 +395,6 @@ fn window_content_origin(
     (content_rect.x.round() as i32, content_rect.y.round() as i32)
 }
 
-/// Returns the enabled, powered-on independent [`OutputId`] currently containing
-/// `rt.state.pointer_location`, without allocating.
 pub(super) fn current_cursor_owner_output(rt: &DrmRuntime) -> Option<OutputId> {
     select_cursor_owner_output_iter(
         rt.outputs.values().map(|slot| {
@@ -438,11 +417,6 @@ pub(super) fn should_suppress_hw_cursor_for_calibration(
     super::runtime::has_calibration_shader_override(state, output_id, hdr_enabled)
 }
 
-/// Synchronizes hardware cursor planes across all DRM output slots so ONLY the single enabled,
-/// powered-on independent output containing `rt.state.pointer_location` activates its hardware
-/// cursor plane while every other output cleanly hides its cursor plane.
-///
-/// Returns the resolved cursor owner [`OutputId`] (if any).
 pub(super) fn sync_all_hw_cursors(rt: &mut DrmRuntime) -> Option<OutputId> {
     let ssd_cursor = rt.scene.ssd_hover.cursor_icon();
     let owner_id = current_cursor_owner_output(rt);
@@ -485,7 +459,6 @@ pub(super) fn sync_all_hw_cursors(rt: &mut DrmRuntime) -> Option<OutputId> {
     owner_id
 }
 
-/// Cursor ownership snapshot across a pointer motion event for cursor-plane-only commit planning.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PointerMotionTransition {
     pub(super) owner_output: Option<OutputId>,
@@ -494,10 +467,6 @@ pub(super) struct PointerMotionTransition {
     pub(super) prev_other_hw_cursor_active: bool,
 }
 
-/// Applies cursor-plane-only DRM updates across output slots for a pure pointer motion event,
-/// falling back to `slot.needs_redraw = true` on any slot whose cursor plane cannot be updated
-/// independently (sprite `FB_ID` swap, rotation change, software cursor, mirrored output, active
-/// `vblank_pending`, or atomic commit `EBUSY`/error).
 pub(super) fn apply_cursor_plane_only_pointer_motion(
     rt: &mut DrmRuntime,
     transition: PointerMotionTransition,

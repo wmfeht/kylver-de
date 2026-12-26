@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Logical projection, conservative damage bounds, and physical scissor regions.
-
 use kylver_core::{Rect, WindowPose};
 
 use super::{SceneFrame, SceneItem, SceneLoadOp, SsdDrawItem};
@@ -67,7 +65,6 @@ impl SceneFrame<'_> {
     }
 }
 
-/// Validated output scale shared by scene projection and SSD allocation.
 #[derive(Clone, Copy)]
 pub(super) struct OutputScale(f32);
 
@@ -81,28 +78,16 @@ impl From<f32> for OutputScale {
     }
 }
 
-/// Precomputed logical-to-physical NDC projection basis for [`super::SceneCompositor`].
-///
-/// Maps any output-local logical coordinate `(lx, ly)` into physical `wgpu` NDC via two fused
-/// multiply-adds: `ndc = ndc_origin + lx * ndc_x_axis + ly * ndc_y_axis`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputNdcBasis {
-    /// NDC delta per +1 logical X unit.
     pub ndc_x_axis: [f32; 2],
-    /// NDC delta per +1 logical Y unit.
     pub ndc_y_axis: [f32; 2],
-    /// Physical NDC coordinate corresponding to logical origin `(0, 0)`.
     pub ndc_origin: [f32; 2],
-    /// Sanitized logical output dimensions `[width, height]` used to construct this basis.
     pub effective_logical_size: [f32; 2],
-    /// Sanitized fractional output scale factor clamped to `[0.5, 4.0]` (or `1.0` when the
-    /// supplied scale is non-finite or non-positive).
     pub effective_output_scale: f32,
 }
 
 impl OutputNdcBasis {
-    /// Evaluates the physical `wgpu` NDC coordinate `[ndc_x, ndc_y]` for output-local logical
-    /// point `(lx, ly)`.
     #[must_use]
     pub fn project_logical_point(&self, lx: f32, ly: f32) -> [f32; 2] {
         [
@@ -146,17 +131,11 @@ impl OutputNdcBasis {
     }
 }
 
-/// Axis-aligned integer rectangle in physical framebuffer pixel coordinates
-/// (`[x, x + width) × [y, y + height)`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct PhysicalRect {
-    /// Left edge X coordinate in physical framebuffer pixels.
     pub x: u32,
-    /// Top edge Y coordinate in physical framebuffer pixels.
     pub y: u32,
-    /// Width in physical framebuffer pixels (`0` represents an empty rectangle).
     pub width: u32,
-    /// Height in physical framebuffer pixels (`0` represents an empty rectangle).
     pub height: u32,
 }
 
@@ -165,7 +144,6 @@ impl PhysicalRect {
         Self::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
     }
 
-    /// Creates a new [`PhysicalRect`] from origin `(x, y)` and extent `(width, height)`.
     #[must_use]
     pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
         Self {
@@ -176,7 +154,6 @@ impl PhysicalRect {
         }
     }
 
-    /// Creates a full-output [`PhysicalRect`] covering `(0, 0, width, height)`.
     #[must_use]
     pub const fn full(width: u32, height: u32) -> Self {
         Self {
@@ -187,39 +164,31 @@ impl PhysicalRect {
         }
     }
 
-    /// Returns `true` when either dimension is zero.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.width == 0 || self.height == 0
     }
 
-    /// Returns the exclusive right edge `x + width` (saturating on overflow).
     #[must_use]
     pub const fn right(self) -> u32 {
         self.x.saturating_add(self.width)
     }
 
-    /// Returns the exclusive bottom edge `y + height` (saturating on overflow).
     #[must_use]
     pub const fn bottom(self) -> u32 {
         self.y.saturating_add(self.height)
     }
 
-    /// Returns the pixel area `width * height` in `u64` without overflow.
     #[must_use]
     pub const fn area(self) -> u64 {
         (self.width as u64) * (self.height as u64)
     }
 
-    /// Clamps this rectangle strictly inside `[0..max_width) × [0..max_height)`.
-    ///
-    /// Returns `None` if the clamped rectangle has zero width or zero height.
     #[must_use]
     pub fn clamp_to(self, max_width: u32, max_height: u32) -> Option<Self> {
         self.inflate(0, max_width, max_height)
     }
 
-    /// Returns the intersection of `self` and `other`, or `None` when empty.
     #[must_use]
     pub(super) fn intersect(self, other: Self) -> Option<Self> {
         let x0 = self.x.max(other.x);
@@ -229,7 +198,6 @@ impl PhysicalRect {
         (x1 > x0 && y1 > y0).then(|| Self::from_edges([x0, y0], [x1, y1]))
     }
 
-    /// Returns `true` when `self` and `other` share at least one physical pixel.
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {
         if self.is_empty() || other.is_empty() {
@@ -241,7 +209,6 @@ impl PhysicalRect {
             && other.y < self.bottom()
     }
 
-    /// Returns `true` when `self` completely contains `other`.
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         if other.is_empty() {
@@ -256,7 +223,6 @@ impl PhysicalRect {
             && self.bottom() >= other.bottom()
     }
 
-    /// Returns the smallest bounding [`PhysicalRect`] enclosing both `self` and `other`.
     #[must_use]
     pub fn union(self, other: Self) -> Self {
         if self.is_empty() {
@@ -272,8 +238,6 @@ impl PhysicalRect {
         Self::from_edges([x0, y0], [x1, y1])
     }
 
-    /// Returns `true` when this rectangle covers the entire `[0..output_width) × [0..output_height)`
-    /// framebuffer.
     #[must_use]
     pub const fn covers_output(self, output_width: u32, output_height: u32) -> bool {
         output_width > 0
@@ -284,8 +248,6 @@ impl PhysicalRect {
             && self.height >= output_height
     }
 
-    /// Expands this rectangle outward by `pad` pixels on all four sides and clamps it to
-    /// `[0..max_width) × [0..max_height)`.
     #[must_use]
     pub fn inflate(self, pad: u32, max_width: u32, max_height: u32) -> Option<Self> {
         if self.is_empty() {
@@ -312,9 +274,6 @@ impl PhysicalRect {
     }
 }
 
-/// Sanitizes physical scissor rectangles into pairwise-disjoint, non-empty rectangles strictly
-/// clamped inside `[0..output_width) × [0..output_height)` so `wgpu::RenderPass::set_scissor_rect`
-/// never panics and semi-transparent draws are never double-blended in overlapping regions.
 #[must_use]
 pub fn sanitize_scissor_rects(
     rects: &[PhysicalRect],
@@ -342,8 +301,6 @@ pub fn sanitize_scissor_rects(
     out
 }
 
-/// Iteratively merges any overlapping (or edge-adjacent matching-span) rectangles in `rects`
-/// until all remaining entries are pairwise disjoint.
 fn merge_overlapping_physical_rects(rects: &mut Vec<PhysicalRect>, size: PhysicalSize) {
     while let Some((i, j)) = first_mergeable_pair(rects) {
         let combined = rects[i].union(rects[j]);
@@ -366,7 +323,6 @@ fn first_mergeable_pair(rects: &[PhysicalRect]) -> Option<(usize, usize)> {
     None
 }
 
-/// Floating-point extent of projected corners, before rasterizer padding.
 struct ProjectedBounds {
     min: [f32; 2],
     max: [f32; 2],
@@ -385,7 +341,6 @@ impl ProjectedBounds {
         self.max = [self.max[0].max(x), self.max[1].max(y)];
     }
 
-    /// Inflate by one physical pixel for anti-aliasing and clamp to the framebuffer.
     fn rasterized(self, size: PhysicalSize) -> Option<PhysicalRect> {
         let pw = size.width as f32;
         let ph = size.height as f32;
@@ -398,8 +353,6 @@ impl ProjectedBounds {
     }
 }
 
-/// Computes the HiDPI physical pixel dimensions `ceil(logical_dim * output_scale)` for an
-/// offscreen SSD or decoration texture, clamped cleanly to `1..=max_texture_dim`.
 #[must_use]
 pub fn hidpi_ssd_surface_size(
     logical_width: f32,
@@ -461,7 +414,6 @@ impl SceneItem<'_> {
     }
 }
 
-/// `None` damage means full output; `Some([])` preserves all framebuffer pixels.
 pub(super) struct PassGeometry {
     pub(super) basis: OutputNdcBasis,
     pub(super) size: PhysicalSize,

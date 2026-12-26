@@ -1,15 +1,7 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- Strict Luau type definitions for `kylver-de` external theme & settings sync plugins.
--- Place plugins in `~/.config/kylver/sync/<name>/` with a `manifest.toml` (`kind = "sync"`).
---
--- Used by `luau-lsp analyze --definitions=types/kylver-sync.d.luau` for all
--- bundled and user sync reducers under `sync/**/*.luau` and `~/.config/kylver/sync/**/*.luau`.
-
---------------------------------------------------------------------------------
 -- Theme Tone & Token Context Types
---------------------------------------------------------------------------------
 
 --- Global or per-target tone/contrast adjustment applied to resolved theme tokens.
 export type ThemeTone = "default" | "darker" | "lighter" | "contrast"
@@ -137,9 +129,7 @@ export type SyncThemeContext = {
 	raw: SyncThemeRawTokens,
 }
 
---------------------------------------------------------------------------------
 -- Sync Context Types
---------------------------------------------------------------------------------
 
 export type SyncWallpaperFit = "cover" | "contain" | "stretch" | "center"
 
@@ -185,9 +175,7 @@ export type SyncContext = {
 	templates: { [string]: string },
 }
 
---------------------------------------------------------------------------------
 -- Declarative Sync Plan IR (`SyncOp` & `ReloadAction`)
---------------------------------------------------------------------------------
 
 --- Atomically writes a complete Kylver-owned file.
 export type WriteOp = {
@@ -304,9 +292,7 @@ export type SyncPlugin = {
 	reduce: (ctx: SyncContext) -> SyncPlan,
 }
 
---------------------------------------------------------------------------------
 -- Sandboxed Host Helper Namespace (`kylver`)
---------------------------------------------------------------------------------
 
 export type RgbColor = {
 	r: number,

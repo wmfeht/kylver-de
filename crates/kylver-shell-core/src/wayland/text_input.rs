@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Double-buffered text input and compositor request planning.
-
 use wayland_client::backend::ObjectId;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     ContentHint, ContentPurpose, ZwpTextInputV3,
@@ -11,78 +9,47 @@ use super::WaylandShellState;
 use crate::surface::PanelImeState;
 use wayland_client::QueueHandle;
 
-/// Committed event produced by [`TextInputV3State`] after `enter`, `leave`, or double-buffered
-/// `done` application.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextInputEvent {
-    /// `zwp_text_input_v3.enter` (`entered = true`) or `leave` (`entered = false`).
     Focus {
-        /// Target `wl_surface` object ID.
         surface_id: ObjectId,
-        /// `true` on `enter`, `false` on `leave`.
         entered: bool,
     },
-    /// Committed `delete_surrounding_text` applied first on `done`.
     DeleteSurrounding {
-        /// Target `wl_surface` object ID.
         surface_id: ObjectId,
-        /// Number of bytes to delete before the caret.
         before_length: u32,
-        /// Number of bytes to delete after the caret.
         after_length: u32,
     },
-    /// Committed `commit_string` applied second on `done`.
     Commit {
-        /// Target `wl_surface` object ID.
         surface_id: ObjectId,
-        /// Committed UTF-8 text.
         text: String,
     },
-    /// Committed `preedit_string` applied third on `done`.
     Preedit {
-        /// Target `wl_surface` object ID.
         surface_id: ObjectId,
-        /// Active preedit UTF-8 string (`None` or empty clears composition).
         text: Option<String>,
-        /// Byte offset of preedit cursor start (negative hides the cursor).
         cursor_begin: i32,
-        /// Byte offset of preedit cursor end (negative hides the cursor).
         cursor_end: i32,
     },
 }
 
-/// Outgoing `zwp_text_input_v3` protocol request planned by [`TextInputV3State::plan_sync`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextInputRequest {
-    /// `zwp_text_input_v3.enable`.
     Enable,
-    /// `zwp_text_input_v3.disable`.
     Disable,
-    /// `zwp_text_input_v3.set_content_type(hint, purpose)`.
     SetContentType {
-        /// When `true`, sends `(ContentHint::SensitiveData, ContentPurpose::Password)`; otherwise
-        /// sends `(ContentHint::None, ContentPurpose::Normal)`.
         secure: bool,
     },
-    /// `zwp_text_input_v3.set_cursor_rectangle(x, y, width, height)` with non-negative dimensions.
     SetCursorRectangle {
-        /// Surface-local logical X coordinate.
         x: i32,
-        /// Surface-local logical Y coordinate.
         y: i32,
-        /// Non-negative logical width.
         width: i32,
-        /// Non-negative logical height.
         height: i32,
     },
-    /// `zwp_text_input_v3.commit` carrying the incremented client commit serial.
     Commit {
-        /// Client commit counter corresponding to future `done(serial)` events.
         serial: u32,
     },
 }
 
-/// Executes a planned batch of [`TextInputRequest`]s against a live `zwp_text_input_v3` proxy.
 pub fn apply_text_input_requests(proxy: &ZwpTextInputV3, requests: &[TextInputRequest]) {
     for &req in requests {
         match req {
@@ -116,12 +83,6 @@ struct PendingPreedit {
     cursor_end: i32,
 }
 
-/// Pure `zwp_text_input_v3` client double-buffered state machine shared by `kylver-shell-core`
-/// and `kylver-settings`.
-///
-/// Incoming `preedit_string`, `commit_string`, and `delete_surrounding_text` events are buffered
-/// without side effects until `done(serial)` arrives, then applied in exact protocol order
-/// (`delete_surrounding_text` -> `commit_string` -> `preedit_string`) and cleared.
 #[derive(Clone, Debug, Default)]
 pub struct TextInputV3State {
     focused_surface: Option<ObjectId>,
@@ -135,39 +96,30 @@ pub struct TextInputV3State {
 }
 
 impl TextInputV3State {
-    /// Creates an empty, unfocused [`TextInputV3State`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns the `wl_surface` [`ObjectId`] that currently holds `zwp_text_input_v3` focus.
     #[must_use]
     pub const fn focused_surface(&self) -> Option<&ObjectId> {
         self.focused_surface.as_ref()
     }
 
-    /// Returns the number of `zwp_text_input_v3.commit` requests issued by this client so far.
     #[must_use]
     pub const fn commit_serial(&self) -> u32 {
         self.commit_serial
     }
 
-    /// Returns the most recent `serial` observed in a `zwp_text_input_v3.done` event, if any.
     #[must_use]
     pub const fn last_done_serial(&self) -> Option<u32> {
         self.last_done_serial
     }
 
-    /// Handles `zwp_text_input_v3.enter(surface)`, clearing stale buffers and last-sent state so
-    /// the next [`Self::plan_sync`] cleanly establishes the focused surface's input state.
     pub fn on_enter(&mut self, surface_id: ObjectId) -> TextInputEvent {
         self.update_focus(surface_id, true)
     }
 
-    /// Handles `zwp_text_input_v3.leave(surface)`, clearing pending state and resetting last-sent
-    /// sync tracking when `surface_id` matches the currently focused surface so subsequent
-    /// re-entry re-enables cleanly while stale leaves cannot clobber a newly entered surface.
     pub fn on_leave(&mut self, surface_id: ObjectId) -> TextInputEvent {
         self.update_focus(surface_id, false)
     }
@@ -183,8 +135,6 @@ impl TextInputV3State {
         }
     }
 
-    /// Clears state when `zwp_text_input_manager_v3` is removed from the registry, returning a
-    /// synthetic leave [`TextInputEvent::Focus`] if a surface was entered.
     pub fn on_global_removed(&mut self) -> Option<TextInputEvent> {
         self.reset_composition();
         self.focused_surface
@@ -195,7 +145,6 @@ impl TextInputV3State {
             })
     }
 
-    /// Buffers a double-buffered `zwp_text_input_v3.preedit_string` event without emitting yet.
     pub fn on_preedit_string(&mut self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
         self.pending_preedit = Some(PendingPreedit {
             text,
@@ -204,23 +153,14 @@ impl TextInputV3State {
         });
     }
 
-    /// Buffers a double-buffered `zwp_text_input_v3.commit_string` event without emitting yet.
     pub fn on_commit_string(&mut self, text: Option<String>) {
         self.pending_commit = Some(text);
     }
 
-    /// Buffers a double-buffered `zwp_text_input_v3.delete_surrounding_text` event without
-    /// emitting yet.
     pub fn on_delete_surrounding_text(&mut self, before_length: u32, after_length: u32) {
         self.pending_delete = Some((before_length, after_length));
     }
 
-    /// Applies buffered `delete_surrounding_text` -> `commit_string` -> `preedit_string` events in
-    /// exact `text-input-unstable-v3` order on `done(serial)` and clears all pending buffers.
-    ///
-    /// Per the `text-input-unstable-v3` specification, a `done` event whose `serial` differs from
-    /// [`Self::commit_serial`] still evaluates and applies its pending edits normally so committed
-    /// text is never lost.
     pub fn on_done(&mut self, serial: u32) -> Vec<TextInputEvent> {
         let delete = self.pending_delete.take();
         let commit = self.pending_commit.take();
@@ -298,13 +238,6 @@ impl TextInputV3State {
         })
     }
 
-    /// Computes the minimal change-detected batch of [`TextInputRequest`]s required to bring the
-    /// compositor's `zwp_text_input_v3` state in sync with `state`.
-    ///
-    /// Returns an empty `Vec` when no surface is focused or when state is unchanged. Moving the
-    /// cursor rectangle within an already-enabled field with unchanged `secure` flag emits only
-    /// `SetCursorRectangle` + `Commit` (without re-sending `Enable`, which would reset active CJK
-    /// preedit composition).
     pub fn plan_sync(&mut self, state: PanelImeState) -> Vec<TextInputRequest> {
         if self.focused_surface.is_none() {
             return Vec::new();
@@ -380,18 +313,11 @@ fn normalize_ime_state(state: PanelImeState) -> PanelImeState {
 }
 
 impl WaylandShellState {
-    /// Returns `true` when `zwp_text_input_v3` has been created for the active `wl_seat`.
     #[must_use]
     pub const fn has_text_input(&self) -> bool {
         self.text_input.is_some()
     }
 
-    /// Synchronizes `zwp_text_input_v3` enabled status, password/sensitive content hints, and
-    /// surface-local caret rectangle for the currently entered surface.
-    ///
-    /// Returns `true` when protocol requests (ending in `commit`) were sent, or `false` when
-    /// `zwp_text_input_v3` is unbound, no surface holds IME focus, or state is unchanged since
-    /// the last commit.
     pub fn sync_text_input(
         &mut self,
         enabled: bool,

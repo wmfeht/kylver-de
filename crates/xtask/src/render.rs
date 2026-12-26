@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Template rendering and quoting/escaping helpers for systemd units, D-Bus activation files,
-//! and Freedesktop `.desktop` entries.
-
 use std::path::Path;
 
 use crate::fs_ops::MANAGED_MARKER;
@@ -27,9 +24,6 @@ fn safe_path_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b'-')
 }
 
-/// POSIX shell-quotes a path only when it contains whitespace or shell metacharacters.
-///
-/// Used for D-Bus `.service` `Exec=` lines parsed by GLib/POSIX shell word splitting.
 #[must_use]
 pub fn shell_quote_if_needed(raw: &str) -> String {
     if safe_unquoted(raw) {
@@ -55,10 +49,6 @@ fn rewrite_exec(line: String, directive: &str, paths: &[(&str, &str)]) -> String
     line
 }
 
-/// Renders a D-Bus `.service` / `.service.in` activation template, replacing `@SHELL_BIN@`,
-/// `@KYLVER_BIN@`, `@PORTAL_BIN@`, and `@BIN_DIR@` with POSIX-quoted paths, rewriting
-/// `Exec=/usr/bin/kylver-portal` to the configured runtime portal binary, preserving exact
-/// `[D-BUS Service]` casing, and guaranteeing the `# managed-by: kylver` header.
 #[must_use]
 pub fn render_dbus_service(template: &str, bin_dir: &Path) -> String {
     let shell_bin = shell_quote_if_needed(&bin_dir.join("kylver-shell").to_string_lossy());
@@ -96,9 +86,6 @@ fn terminated_lines(lines: &[String]) -> String {
     rendered
 }
 
-/// Renders a Kylver-managed INI/key-file configuration asset (such as `kylver.portal` or
-/// `kylver-portals.conf`), prepending `# managed-by: kylver` when absent and normalizing the
-/// trailing newline.
 #[must_use]
 pub fn render_managed_config_file(template: &str) -> String {
     managed_lines(template.lines().map(str::to_owned).collect())
@@ -108,7 +95,6 @@ pub fn render_managed_config_file(template: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Layer-1 Freedesktop `.desktop` key-file `string` unescaper (`\s`, `\n`, `\t`, `\r`, `\\`).
     fn unescape_desktop_string(raw: &str) -> String {
         let mut out = String::with_capacity(raw.len());
         let mut chars = raw.chars();
@@ -140,8 +126,6 @@ mod tests {
         }
     }
 
-    /// Layer-2 Freedesktop `Exec=` argument unescaper (splits argv, handles `"..."` quoting,
-    /// `\"`, `` \` ``, `\$`, `\\`, and `%%` field-code unescaping).
     fn unescape_desktop_exec_args(layer1_decoded: &str) -> Vec<String> {
         let mut args = Vec::new();
         let mut current: Option<String> = None;

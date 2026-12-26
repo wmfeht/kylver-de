@@ -2,9 +2,7 @@
 
 use super::*;
 
-// ============================================================================
 // Suite 4: `BackdropBlurPipeline` Scissor-Clipped Frosted Glass (1920×1080)
-// ============================================================================
 
 pub(super) fn bench_suite_4_backdrop_blur(rows: &mut Vec<BenchRow>) {
     let out_w = 1920_u32;

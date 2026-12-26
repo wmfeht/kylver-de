@@ -1,60 +1,35 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure, environment-injectable XDG Base Directory path resolution for Kylver data, config,
-//! state, cache, and layered asset discovery across all workspace layers.
-
 use std::path::{Component, Path, PathBuf};
 
-/// Subdirectory name used beneath XDG data, config, state, and cache roots (`"kylver"`).
 pub const SYSTEM_DATA_SUBDIR: &str = "kylver";
 
-/// Default colon-separated `$XDG_DATA_DIRS` search path per the XDG Base Directory Specification.
 pub const DEFAULT_XDG_DATA_DIRS: &str = "/usr/local/share:/usr/share";
 
-/// Default colon-separated `$XDG_CONFIG_DIRS` search path per the XDG Base Directory
-/// Specification.
 pub const DEFAULT_XDG_CONFIG_DIRS: &str = "/etc/xdg";
 
-/// Immutable distribution-level directory containing bundled external sync plugins.
 pub const SYSTEM_SYNC_DIR: &str = "/usr/share/kylver/sync";
 
-/// Environment variable specifying an extra external sync plugin directory override.
 pub const SYNC_DIR_ENV_VAR: &str = "KYLVER_SYNC_DIR";
 
-/// Immutable distribution-level directory containing bundled window rule TOML files.
 pub const SYSTEM_RULES_DIR: &str = "/usr/share/kylver/rules";
 
-/// Environment variable specifying an extra window rule directory override.
 pub const RULES_DIR_ENV_VAR: &str = "KYLVER_RULES_DIR";
 
-/// Environment-injectable snapshot of XDG Base Directory variables and process paths.
-///
-/// Construct via [`XdgEnv::from_env`] in production code or populate fields directly in hermetic
-/// unit tests without mutating process environment variables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct XdgEnv {
-    /// User home directory (`$HOME`).
     pub home: Option<PathBuf>,
-    /// User configuration root (`$XDG_CONFIG_HOME`).
     pub xdg_config_home: Option<PathBuf>,
-    /// Colon-separated system configuration search directories (`$XDG_CONFIG_DIRS`).
     pub xdg_config_dirs: Option<String>,
-    /// User data root (`$XDG_DATA_HOME`).
     pub xdg_data_home: Option<PathBuf>,
-    /// Colon-separated system data search directories (`$XDG_DATA_DIRS`).
     pub xdg_data_dirs: Option<String>,
-    /// User state root (`$XDG_STATE_HOME`).
     pub xdg_state_home: Option<PathBuf>,
-    /// User cache root (`$XDG_CACHE_HOME`).
     pub xdg_cache_home: Option<PathBuf>,
-    /// Directory containing the currently running executable.
     pub exe_dir: Option<PathBuf>,
-    /// Current working directory of the process.
     pub cwd: Option<PathBuf>,
 }
 
 impl XdgEnv {
-    /// Captures the current process environment, executable directory, and working directory.
     #[must_use]
     pub fn from_env() -> Self {
         Self {
@@ -72,7 +47,6 @@ impl XdgEnv {
         }
     }
 
-    /// Resolves `$XDG_CONFIG_HOME`, falling back to `$HOME/.config`.
     #[must_use]
     pub fn config_home(&self) -> Option<PathBuf> {
         resolve_xdg_home(
@@ -82,7 +56,6 @@ impl XdgEnv {
         )
     }
 
-    /// Resolves `$XDG_DATA_HOME`, falling back to `$HOME/.local/share`.
     #[must_use]
     pub fn data_home(&self) -> Option<PathBuf> {
         resolve_xdg_home(
@@ -92,7 +65,6 @@ impl XdgEnv {
         )
     }
 
-    /// Resolves `$XDG_STATE_HOME`, falling back to `$HOME/.local/state`.
     #[must_use]
     pub fn state_home(&self) -> Option<PathBuf> {
         resolve_xdg_home(
@@ -102,7 +74,6 @@ impl XdgEnv {
         )
     }
 
-    /// Resolves `$XDG_CACHE_HOME`, falling back to `$HOME/.cache`.
     #[must_use]
     pub fn cache_home(&self) -> Option<PathBuf> {
         resolve_xdg_home(
@@ -112,57 +83,37 @@ impl XdgEnv {
         )
     }
 
-    /// Resolves deduplicated `$XDG_DATA_DIRS` entries in descending XDG priority order (highest
-    /// priority first), falling back to [`DEFAULT_XDG_DATA_DIRS`] when unset or empty.
     #[must_use]
     pub fn data_dirs(&self) -> Vec<PathBuf> {
         parse_xdg_dir_list(self.xdg_data_dirs.as_deref(), DEFAULT_XDG_DATA_DIRS)
     }
 
-    /// Resolves deduplicated `$XDG_CONFIG_DIRS` entries in descending XDG priority order (highest
-    /// priority first), falling back to [`DEFAULT_XDG_CONFIG_DIRS`] when unset or empty.
     #[must_use]
     pub fn config_dirs(&self) -> Vec<PathBuf> {
         parse_xdg_dir_list(self.xdg_config_dirs.as_deref(), DEFAULT_XDG_CONFIG_DIRS)
     }
 
-    /// Resolves the per-user Kylver configuration root (`$XDG_CONFIG_HOME/kylver` or
-    /// `~/.config/kylver`).
     #[must_use]
     pub fn kylver_config_dir(&self) -> Option<PathBuf> {
         self.config_home().map(|dir| dir.join(SYSTEM_DATA_SUBDIR))
     }
 
-    /// Resolves the per-user Kylver data root (`$XDG_DATA_HOME/kylver` or
-    /// `~/.local/share/kylver`).
     #[must_use]
     pub fn kylver_data_home_dir(&self) -> Option<PathBuf> {
         self.data_home().map(|dir| dir.join(SYSTEM_DATA_SUBDIR))
     }
 
-    /// Resolves the per-user Kylver state root (`$XDG_STATE_HOME/kylver` or
-    /// `~/.local/state/kylver`).
     #[must_use]
     pub fn kylver_state_dir(&self) -> Option<PathBuf> {
         self.state_home().map(|dir| dir.join(SYSTEM_DATA_SUBDIR))
     }
 
-    /// Resolves the per-user Kylver cache root (`$XDG_CACHE_HOME/kylver` or
-    /// `~/.cache/kylver`).
     #[must_use]
     pub fn kylver_cache_dir(&self) -> Option<PathBuf> {
         self.cache_home().map(|dir| dir.join(SYSTEM_DATA_SUBDIR))
     }
 }
 
-/// Returns deduplicated data roots for `kylver/<subdir>` in ascending precedence:
-///
-/// 1. `$XDG_DATA_DIRS` entries (reversed, so `/usr/share/kylver/<subdir>` is lowest and
-///    `/usr/local/share/kylver/<subdir>` overrides it)
-/// 2. `<exe_dir>/../share/kylver/<subdir>` (relocatable prefix installs)
-/// 3. `$XDG_DATA_HOME/kylver/<subdir>` (fallback `~/.local/share/kylver/<subdir>`)
-///
-/// When `subdir` is empty, returns the `.../kylver` root directories themselves.
 #[must_use]
 pub fn kylver_data_dirs(env: &XdgEnv, subdir: &str) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -186,16 +137,6 @@ pub fn kylver_data_dirs(env: &XdgEnv, subdir: &str) -> Vec<PathBuf> {
     dirs
 }
 
-/// Returns deduplicated layered asset roots for `<subdir>` in ascending precedence:
-///
-/// 1. [`kylver_data_dirs`] (`$XDG_DATA_DIRS` reversed, `<exe_dir>/../share/kylver/<subdir>`,
-///    `$XDG_DATA_HOME/kylver/<subdir>`)
-/// 2. Optional development checkout directories when `include_dev_tree` is `true`
-///    (`<exe_dir>/../../<subdir>`, then `<cwd>/<subdir>`)
-/// 3. Optional environment override (`env_override`, e.g. `$KYLVER_LAYOUTS_DIR`)
-/// 4. Optional explicit CLI/caller override (`explicit_override`)
-/// 5. `$XDG_CONFIG_HOME/kylver/<subdir>` (fallback `~/.config/kylver/<subdir>`) as highest
-///    precedence
 #[must_use]
 pub fn kylver_layered_asset_dirs(
     env: &XdgEnv,
@@ -229,11 +170,6 @@ pub fn kylver_layered_asset_dirs(
     dirs
 }
 
-/// Returns ascending-precedence file candidates for system/data defaults such as `shell.toml` or
-/// `theme.toml` (e.g. `/usr/share/kylver/shell.toml` -> `/usr/local/share/kylver/shell.toml` ->
-/// `~/.local/share/kylver/shell.toml`).
-///
-/// Returns an empty list if `rel_file` is empty or an absolute path.
 #[must_use]
 pub fn kylver_data_file_candidates(env: &XdgEnv, rel_file: &str) -> Vec<PathBuf> {
     if rel_file.is_empty() || Path::new(rel_file).is_absolute() {
@@ -245,8 +181,6 @@ pub fn kylver_data_file_candidates(env: &XdgEnv, rel_file: &str) -> Vec<PathBuf>
         .collect()
 }
 
-/// Resolves the per-user external sync plugins directory: `$XDG_CONFIG_HOME/kylver/sync` or
-/// `~/.config/kylver/sync`.
 #[must_use]
 pub fn user_sync_dir() -> Option<PathBuf> {
     XdgEnv::from_env()
@@ -254,16 +188,6 @@ pub fn user_sync_dir() -> Option<PathBuf> {
         .map(|dir| dir.join("sync"))
 }
 
-/// Returns layered external sync plugin search directories in ascending precedence order using
-/// the current process environment and [`SYNC_DIR_ENV_VAR`] (`$KYLVER_SYNC_DIR`) when set:
-///
-/// 1. `$XDG_DATA_DIRS` entries (reversed, e.g. `/usr/share/kylver/sync` ->
-///    `/usr/local/share/kylver/sync`)
-/// 2. `<exe_dir>/../share/kylver/sync` (relocatable prefix installs)
-/// 3. `$XDG_DATA_HOME/kylver/sync` (`~/.local/share/kylver/sync`)
-/// 4. Development checkout directories (`<exe_dir>/../../sync`, `<cwd>/sync`) when present
-/// 5. `$KYLVER_SYNC_DIR` (if set and non-empty)
-/// 6. `$XDG_CONFIG_HOME/kylver/sync` (`~/.config/kylver/sync`) as highest precedence
 #[must_use]
 pub fn default_sync_dirs() -> Vec<PathBuf> {
     let env = XdgEnv::from_env();
@@ -271,11 +195,6 @@ pub fn default_sync_dirs() -> Vec<PathBuf> {
     default_sync_dirs_with_env(&env, env_override.as_deref(), None)
 }
 
-/// Deterministic helper backing [`default_sync_dirs`] for isolated unit tests and explicit CLI
-/// overrides.
-///
-/// Passes `env_override` (e.g. `$KYLVER_SYNC_DIR`) and `explicit_override` through to
-/// [`kylver_layered_asset_dirs`] (`"sync"`).
 #[must_use]
 pub fn default_sync_dirs_with_env(
     env: &XdgEnv,
@@ -285,8 +204,6 @@ pub fn default_sync_dirs_with_env(
     kylver_layered_asset_dirs(env, "sync", env_override, explicit_override, true)
 }
 
-/// Resolves the per-user window rules directory: `$XDG_CONFIG_HOME/kylver/rules` or
-/// `~/.config/kylver/rules`.
 #[must_use]
 pub fn user_rules_dir() -> Option<PathBuf> {
     XdgEnv::from_env()
@@ -294,8 +211,6 @@ pub fn user_rules_dir() -> Option<PathBuf> {
         .map(|dir| dir.join("rules"))
 }
 
-/// Returns layered window rule search directories in ascending precedence order using the current
-/// process environment and [`RULES_DIR_ENV_VAR`] (`$KYLVER_RULES_DIR`) when set.
 #[must_use]
 pub fn default_rules_dirs() -> Vec<PathBuf> {
     let env = XdgEnv::from_env();
@@ -303,7 +218,6 @@ pub fn default_rules_dirs() -> Vec<PathBuf> {
     default_rules_dirs_with_env(&env, env_override.as_deref(), None)
 }
 
-/// Deterministic helper backing [`default_rules_dirs`] for isolated tests and explicit overrides.
 #[must_use]
 pub fn default_rules_dirs_with_env(
     env: &XdgEnv,

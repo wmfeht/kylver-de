@@ -35,14 +35,6 @@ impl CompositorDbusInterface {
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_owned())
     }
 
-    /// Returns the active appearance settings `(color_scheme, accent_color, contrast)`
-    /// consumed by the out-of-process `kylver-portal`
-    /// (`org.freedesktop.impl.portal.Settings`) backend.
-    ///
-    /// Deliberately remains readable while the session is locked because polarity, accent
-    /// color, and contrast preference are non-secret theme metadata (matching `theme_name` in
-    /// `GetStatusJson`), while all mutating commands remain blocked in
-    /// [`super::apply_dbus_command`].
     #[zbus(name = "GetAppearanceSettings")]
     pub(super) fn get_appearance_settings(&self) -> (u32, (f64, f64, f64), u32) {
         self.portal_settings
@@ -81,8 +73,6 @@ impl CompositorDbusInterface {
         self.send_cmd(DbusCommand::LockSession);
     }
 
-    /// Emitted whenever the active theme changes one or more appearance settings
-    /// (`color-scheme`, `accent-color`, or `contrast`).
     #[zbus(signal, name = "AppearanceChanged")]
     pub(super) async fn appearance_changed(
         emitter: &SignalEmitter<'_>,

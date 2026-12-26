@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sandbox isolation (`wp_security_context_v1`) and centralized fail-closed Wayland global
-//! visibility gates.
-//!
-//! Clients accepted over a `wp_security_context_v1` listener socket are tagged with
-//! [`ClientState::sandboxed`] and denied access to privileged desktop protocols (including nested
-//! `wp_security_context_manager_v1`, `kylver_shell_manager_v1`, screen capture, output
-//! management, gamma control, and session lock).
-
 use std::{
     collections::HashMap,
     convert::Infallible,
@@ -31,17 +23,10 @@ use tracing::{debug, warn};
 
 use crate::state::{ClientState, KylverState, client_is_sandboxed};
 
-/// Maximum total number of concurrent `wp_security_context_v1` listeners (pending + active)
-/// permitted compositor-wide so a misbehaving client cannot exhaust file descriptors or epoll
-/// registrations.
 pub const MAX_SECURITY_CONTEXT_LISTENERS: usize = 64;
 
-/// Maximum number of concurrent `wp_security_context_v1` listeners (pending + active) permitted
-/// for a single creating Wayland client.
 pub const MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT: usize = 16;
 
-/// Returns `true` only when `client` is an authenticated, non-sandboxed `kylver-shell` peer
-/// allowed to see and bind `kylver_shell_manager_v1`.
 #[must_use]
 pub fn can_view_trusted_shell(client: &Client) -> bool {
     client
@@ -49,10 +34,6 @@ pub fn can_view_trusted_shell(client: &Client) -> bool {
         .is_some_and(|data| data.is_trusted_shell && !data.is_sandboxed())
 }
 
-/// Returns `true` only when `client` is a non-sandboxed native Wayland client.
-///
-/// Fail-closed: clients connected through `wp_security_context_v1` or lacking a [`ClientState`]
-/// attachment (such as XWayland clients) are excluded from privileged desktop globals.
 #[must_use]
 pub fn can_view_privileged_desktop(client: &Client) -> bool {
     !client_is_sandboxed(client)
@@ -64,23 +45,17 @@ struct SecurityContextAccounting {
     per_client: HashMap<ClientId, usize>,
 }
 
-/// Shared RAII accounting registry bounding total and per-client live `wp_security_context_v1`
-/// listeners across pending queues and registered `calloop` sources.
 #[derive(Debug, Default, Clone)]
 pub struct SecurityContextRegistry {
     accounting: Arc<Mutex<SecurityContextAccounting>>,
 }
 
 impl SecurityContextRegistry {
-    /// Creates an empty listener accounting registry.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Reserves a listener slot for `creator_client_id`, returning an RAII guard on success or
-    /// `None` if either [`MAX_SECURITY_CONTEXT_LISTENERS`] or
-    /// [`MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT`] would be exceeded.
     pub(crate) fn try_acquire(
         &self,
         creator_client_id: ClientId,
@@ -110,7 +85,6 @@ impl SecurityContextRegistry {
         })
     }
 
-    /// Returns the total number of live (pending + active) security-context listeners.
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.accounting
@@ -119,8 +93,6 @@ impl SecurityContextRegistry {
             .total
     }
 
-    /// Returns the number of live (pending + active) security-context listeners created by
-    /// `client_id`.
     #[must_use]
     pub fn client_count(&self, client_id: &ClientId) -> usize {
         self.accounting
@@ -133,8 +105,6 @@ impl SecurityContextRegistry {
     }
 }
 
-/// RAII listener slot guard that automatically decrements global and per-client counters on drop
-/// (cap rejection, `insert_source` failure, `close_fd` HUP, listener I/O error, or shutdown).
 #[derive(Debug)]
 pub(crate) struct SecurityContextSlotGuard {
     accounting: Arc<Mutex<SecurityContextAccounting>>,
@@ -157,10 +127,6 @@ impl Drop for SecurityContextSlotGuard {
     }
 }
 
-/// Error-isolated `calloop::EventSource` wrapper around [`SecurityContextListenerSource`] that
-/// holds an RAII slot reservation and converts any `accept()` / `close_fd` I/O error into
-/// `Ok(PostAction::Remove)` so a malformed or non-listening client FD can never crash or wedge
-/// any backend event loop (`drm`, `headless`, or `nested`).
 #[derive(Debug)]
 pub struct GuardedSecurityContextSource {
     inner: SecurityContextListenerSource,
@@ -181,7 +147,6 @@ impl GuardedSecurityContextSource {
         }
     }
 
-    /// Returns the [`SecurityContext`] metadata associated with this listener source.
     #[must_use]
     pub const fn context(&self) -> &SecurityContext {
         &self.context
@@ -240,8 +205,6 @@ impl EventSource for GuardedSecurityContextSource {
     }
 }
 
-/// Inserts an accepted `wp_security_context_v1` peer socket into `display_handle` tagged with
-/// [`ClientState::sandboxed`] and logs its sandbox identity at `debug!` level.
 pub fn accept_sandboxed_client(
     display_handle: &DisplayHandle,
     stream: UnixStream,
@@ -272,31 +235,22 @@ pub fn accept_sandboxed_client(
     }
 }
 
-/// Lightweight non-blocking `calloop` host driving [`GuardedSecurityContextSource`] instances in
-/// backends whose main loop is not `calloop`-based (such as the `winit`-driven nested backend).
 pub struct SecurityContextHost {
     event_loop: EventLoop<'static, DisplayHandle>,
 }
 
 impl SecurityContextHost {
-    /// Wake the outer loop for listener activity, including listeners added after startup.
     pub(crate) fn poll_fd(&self) -> std::io::Result<std::os::fd::OwnedFd> {
         use std::os::fd::AsFd;
         self.event_loop.as_fd().try_clone_to_owned()
     }
 
-    /// Creates a new internal `calloop` event loop dedicated to security-context listeners.
-    ///
-    /// # Errors
-    /// Returns an error if creating the underlying `calloop` event loop fails.
     pub fn new() -> anyhow::Result<Self> {
         let event_loop =
             EventLoop::try_new().context("failed to create security-context calloop EventLoop")?;
         Ok(Self { event_loop })
     }
 
-    /// Drains any queued `wp_security_context_v1` listener sources from `state` and registers
-    /// them into this host's `calloop` loop.
     pub fn register_pending(&mut self, state: &mut KylverState) {
         for source in state.take_pending_security_contexts() {
             let context = source.context().clone();
@@ -319,8 +273,6 @@ impl SecurityContextHost {
         }
     }
 
-    /// Polls all registered `wp_security_context_v1` listeners without blocking, inserting any
-    /// newly accepted sandboxed clients into `display_handle`.
     pub fn dispatch(&mut self, display_handle: &mut DisplayHandle) {
         if let Err(err) = self
             .event_loop
@@ -330,8 +282,6 @@ impl SecurityContextHost {
         }
     }
 
-    /// Registers any newly queued security-context listeners from `state` and immediately polls
-    /// all registered listeners without blocking.
     pub fn poll(&mut self, state: &mut KylverState, display_handle: &DisplayHandle) {
         self.register_pending(state);
         let mut dh = display_handle.clone();

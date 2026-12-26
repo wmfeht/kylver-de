@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! PipeWire devices, streams and microphone activity.
-
 use kylver_services::{
     AudioDevice, AudioStream, AudioStreamDirection, MicPeakSnapshot, PipeWireSnapshot,
 };

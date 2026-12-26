@@ -12,14 +12,6 @@ use crate::{
 };
 
 impl ServiceHub {
-    /// Starts background service workers:
-    /// - Second-aligned wall-clock ticker (`ServiceSlice::Clock`)
-    /// - `notify` watcher on `shell.toml` (`ServiceSlice::Config`)
-    /// - `notify` watcher on system/user `theme.toml` (`ServiceSlice::Theme`)
-    /// - `notify` watcher on `pins.toml`, `recently-used.xbel`, and `.desktop` dirs
-    ///   (`ServiceSlice::Launcher`)
-    ///
-    /// Safe to call more than once; subsequent calls are no-ops until [`Self::stop`] is called.
     pub fn start_background_watchers(&self) {
         if self.inner.running.swap(true, Ordering::AcqRel) {
             return;

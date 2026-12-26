@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust FIPS 180-4 SHA-256.
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::Read;
@@ -84,7 +83,6 @@ const SHA256_K: [u32; 64] = [
     0xc671_78f2,
 ];
 
-/// Streaming FIPS 180-4 SHA-256 hasher implemented in pure safe Rust.
 #[derive(Debug, Clone)]
 pub struct Sha256 {
     state: [u32; 8],
@@ -100,7 +98,6 @@ impl Default for Sha256 {
 }
 
 impl Sha256 {
-    /// Creates a new SHA-256 hasher initialized to the FIPS 180-4 IV.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -111,13 +108,11 @@ impl Sha256 {
         }
     }
 
-    /// Feeds `data` into the SHA-256 state.
     pub fn update(&mut self, data: &[u8]) {
         self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
         self.update_without_len(data);
     }
 
-    /// Consumes the hasher and returns the 32-byte SHA-256 digest.
     #[must_use]
     pub fn finalize(mut self) -> [u8; 32] {
         let total_bits = self.total_bytes.wrapping_mul(8);
@@ -146,7 +141,6 @@ impl Sha256 {
         digest
     }
 
-    /// Consumes the hasher and returns the 64-character lowercase hex SHA-256 digest.
     #[must_use]
     pub fn finalize_hex(self) -> String {
         let digest = self.finalize();
@@ -241,7 +235,6 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Computes the lowercase hexadecimal SHA-256 digest of `data`.
 #[must_use]
 pub fn sha256_bytes(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -249,7 +242,6 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     hasher.finalize_hex()
 }
 
-/// Streams a file from disk in 64 KiB chunks and returns its lowercase hexadecimal SHA-256 digest.
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file =
         File::open(path).with_context(|| format!("open {} for SHA-256", path.display()))?;

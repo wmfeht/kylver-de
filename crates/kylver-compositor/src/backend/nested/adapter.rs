@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Translate winit input without requiring a display or a running compositor.
-
 use smithay::backend::input::{
     ButtonState, Device, DeviceCapability, Event, InputBackend, InputEvent, KeyState,
     KeyboardKeyEvent, Keycode, TouchSlot, UnusedEvent,
@@ -18,12 +16,9 @@ use winit::{
 use super::{pointer::*, touch::*};
 use crate::ssd_input::SsdCursorIcon;
 
-/// Marker type implementing [`smithay::backend::input::InputBackend`] for translated nested
-/// `winit` input events fed into [`crate::state::KylverState::handle_input_event`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NestedInputBackend;
 
-/// Virtual input device descriptor attached to translated nested `winit` events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NestedInputDevice;
 
@@ -55,7 +50,6 @@ impl Device for NestedInputDevice {
     }
 }
 
-/// Translated keyboard key event for [`NestedInputBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NestedKeyboardEvent {
     pub(super) time_us: u64,
@@ -65,7 +59,6 @@ pub struct NestedKeyboardEvent {
 }
 
 impl NestedKeyboardEvent {
-    /// Returns the raw Linux evdev scancode (before the `+ 8` XKB offset).
     #[must_use]
     pub const fn scancode(&self) -> u32 {
         self.scancode
@@ -128,36 +121,17 @@ impl InputBackend for NestedInputBackend {
     type SpecialEvent = UnusedEvent;
 }
 
-/// High-level event translated from a `winit::event::WindowEvent` for the nested backend.
 #[derive(Debug)]
 pub enum NestedEvent {
-    /// Host window physical dimensions changed.
-    Resized {
-        /// New physical width in pixels.
-        width: u32,
-        /// New physical height in pixels.
-        height: u32,
-    },
-    /// Host window DPI scale factor changed (`WindowEvent::ScaleFactorChanged`).
-    ScaleFactorChanged {
-        /// New host scale factor reported by `winit` (e.g. `1.0`, `1.25`, `1.5`, `2.0`).
-        scale_factor: f64,
-    },
-    /// Host window close button or WM close signal was triggered.
+    Resized { width: u32, height: u32 },
+    ScaleFactorChanged { scale_factor: f64 },
     CloseRequested,
-    /// Host requested a repaint.
     RedrawRequested,
-    /// Host window keyboard focus changed.
     FocusChanged(bool),
     Occluded(bool),
-    /// Translated input event ready for [`crate::state::KylverState::handle_input_event`].
     Input(InputEvent<NestedInputBackend>),
 }
 
-/// Maps a `winit` [`PhysicalKey`] to its Linux evdev scancode (before the `+ 8` XKB offset).
-///
-/// Returns `None` for [`NativeKeyCode::Unidentified`] or non-Linux native keycodes that have no
-/// evdev mapping.
 #[must_use]
 pub fn map_physical_key_scancode(key: PhysicalKey) -> Option<u32> {
     if matches!(key, PhysicalKey::Unidentified(NativeKeyCode::Unidentified)) {
@@ -166,7 +140,6 @@ pub fn map_physical_key_scancode(key: PhysicalKey) -> Option<u32> {
     key.to_scancode()
 }
 
-/// Maps an [`SsdCursorIcon`] to the corresponding host `winit` [`CursorIcon`].
 #[must_use]
 pub const fn map_ssd_cursor_icon(icon: SsdCursorIcon) -> CursorIcon {
     match icon {
@@ -198,8 +171,6 @@ const fn map_element_state_to_button(state: ElementState) -> ButtonState {
     }
 }
 
-/// Stateful, display-independent adapter translating `winit::event::WindowEvent`s into
-/// [`NestedEvent`]s suitable for [`crate::state::KylverState::handle_input_event`].
 #[derive(Debug, Clone)]
 pub struct NestedInputAdapter {
     window_width: u32,
@@ -211,8 +182,6 @@ pub struct NestedInputAdapter {
 }
 
 impl NestedInputAdapter {
-    /// Creates a new [`NestedInputAdapter`] initialized with the window's physical `(width,
-    /// height)` and host windowing protocol flag (`is_x11`).
     #[must_use]
     pub const fn new(width: u32, height: u32, is_x11: bool) -> Self {
         Self {
@@ -225,26 +194,21 @@ impl NestedInputAdapter {
         }
     }
 
-    /// Updates the tracked physical window dimensions used to normalize pointer coordinates.
     pub const fn set_window_size(&mut self, width: u32, height: u32) {
         self.window_width = width;
         self.window_height = height;
     }
 
-    /// Returns the currently tracked `(width, height)` in physical pixels.
     #[must_use]
     pub const fn window_size(&self) -> (u32, u32) {
         (self.window_width, self.window_height)
     }
 
-    /// Returns the number of currently held physical keys tracked by this adapter.
     #[must_use]
     pub const fn pressed_key_count(&self) -> u32 {
         self.key_counter
     }
 
-    /// Translates a live `winit` [`WindowEvent`] into a [`NestedEvent`] at microsecond timestamp
-    /// `time_us`.
     pub fn translate_window_event(
         &mut self,
         event: &WindowEvent,
@@ -292,15 +256,12 @@ impl NestedInputAdapter {
         }
     }
 
-    /// Translates a host window resize into [`NestedEvent::Resized`], updating tracked window
-    /// dimensions.
     pub const fn translate_resize(&mut self, width: u32, height: u32) -> NestedEvent {
         self.window_width = width;
         self.window_height = height;
         NestedEvent::Resized { width, height }
     }
 
-    /// Translates a host DPI scale factor change into [`NestedEvent::ScaleFactorChanged`].
     #[must_use]
     pub const fn translate_scale_factor_changed(&self, scale_factor: f64) -> NestedEvent {
         NestedEvent::ScaleFactorChanged { scale_factor }
@@ -331,7 +292,6 @@ impl NestedInputAdapter {
         }))
     }
 
-    /// Translates a `winit` cursor position into [`InputEvent::PointerMotionAbsolute`].
     #[must_use]
     pub fn translate_cursor_moved(
         &self,
@@ -364,7 +324,6 @@ impl NestedInputAdapter {
         (normalized_x, normalized_y)
     }
 
-    /// Translates a `winit` mouse button event into [`InputEvent::PointerButton`].
     #[must_use]
     pub fn translate_mouse_button(
         &self,
@@ -381,7 +340,6 @@ impl NestedInputAdapter {
         })
     }
 
-    /// Translates a `winit` scroll wheel / touchpad delta into [`InputEvent::PointerAxis`].
     #[must_use]
     pub const fn translate_mouse_wheel(
         &self,
@@ -393,9 +351,6 @@ impl NestedInputAdapter {
         })
     }
 
-    /// Translates a `winit` [`Touch`] event (`Started`, `Moved`, `Ended`, `Cancelled`) into the
-    /// corresponding [`InputEvent::TouchDown`] / [`InputEvent::TouchMotion`] /
-    /// [`InputEvent::TouchUp`] / [`InputEvent::TouchCancel`] event.
     #[must_use]
     pub fn translate_touch(&self, touch: Touch, time_us: u64) -> NestedEvent {
         self.translate_touch_parts(touch.id, touch.phase, touch.location, time_us)
@@ -421,10 +376,6 @@ impl NestedInputAdapter {
         }
     }
 
-    /// Translates a `winit` `WindowEvent::PinchGesture` (`delta`, `phase`) into the corresponding
-    /// [`InputEvent::GesturePinchBegin`] / [`InputEvent::GesturePinchUpdate`] /
-    /// [`InputEvent::GesturePinchEnd`] event, accumulating `delta` into a strictly positive
-    /// Wayland pinch scale factor (`0.01..=100.0`) and guarding against `NaN`/infinite deltas.
     #[must_use]
     pub fn translate_pinch_gesture(
         &mut self,

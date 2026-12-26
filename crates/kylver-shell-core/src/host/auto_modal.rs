@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Drive Polkit and portal modals from service subscriptions without blocking on reentrant callbacks.
-
 use std::sync::{Arc, Mutex};
 
 use kylver_luau::{ExtensionManager, ModalCtx, ModalSpec};
@@ -15,12 +13,6 @@ use super::transport::HostTransport;
 use super::{HostRuntime, POLKIT_MODAL_EXTENSION_ID, PORTAL_PICKER_MODAL_EXTENSION_ID, ShellHost};
 
 impl ShellHost {
-    /// Subscribes to [`ServiceSlice::Polkit`] on [`ServiceHub`] so incoming PolicyKit1 and LUKS
-    /// encrypted drive-unlock prompts automatically open the `kylver.polkit` modal and close it
-    /// with reason `"polkit-cleared"` once the prompt queue empties.
-    ///
-    /// Uses `try_lock()` + `hub.spawn_blocking(...)` around [`ExtensionManager`] so re-entrant
-    /// cancellation or prompt transitions triggered from inside a Luau turn never self-deadlock.
     pub fn attach_polkit_auto_modal(&self) {
         let modal = AutoModal::new(self);
 
@@ -54,12 +46,6 @@ impl ShellHost {
             });
     }
 
-    /// Subscribes to [`ServiceSlice::PortalPicker`] on [`ServiceHub`] so incoming XDG Desktop
-    /// Portal `PickSources` requests automatically open the `kylver.portal-picker` modal and
-    /// close it with reason `"portal-cancelled"` when `CancelPick` or completion clears the queue.
-    ///
-    /// Uses `try_lock()` + `hub.spawn_blocking(...)` around [`ExtensionManager`] so re-entrant
-    /// confirmation or cancellation triggered from inside a Luau turn never self-deadlock.
     pub fn attach_portal_picker_auto_modal(&self) {
         let modal = AutoModal::new(self);
 

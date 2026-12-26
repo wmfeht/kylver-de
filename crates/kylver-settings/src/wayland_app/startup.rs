@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Window creation, service lifetimes and calloop source registration.
-
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -29,11 +27,6 @@ use crate::view::view;
 use crate::watcher::{ConfigChange, ConfigWatcher};
 use crate::{APP_ID, MIN_HEIGHT, MIN_WIDTH};
 
-/// Runs the standalone GPU-free Wayland `kylver-settings` application on `calloop`.
-///
-/// # Errors
-/// Returns an actionable error if connecting to Wayland fails or if the running compositor does
-/// not advertise `kylver_rune_surface_manager_v1`.
 pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
     let conn = Connection::connect_to_env()
         .context("failed to connect to Wayland display (is WAYLAND_DISPLAY set?)")?;

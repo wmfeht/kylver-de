@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Keyboard stepping and optimistic state setters for [`HdrPopoverState`].
-
 use kylver_tokens::hdr::{
     ClearableF32, DEFAULT_DISPLAY_MAX_FALL_NITS, DEFAULT_DISPLAY_MIN_NITS,
     DEFAULT_DISPLAY_PEAK_NITS, HdrContentPatch, HdrMetadataMode, HdrPatchField, InverseToneMapMode,

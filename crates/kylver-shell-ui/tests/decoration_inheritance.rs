@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end headless UI tests verifying window decoration inheritance across all shell chrome
-//! surfaces for Issues #63 (top bar drop shadow & glow with unclipped bleed + click-through input
-//! region) and #92 (Start Menu, Luau popups/modals/HUD, notification toasts, and floating bar).
-
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;

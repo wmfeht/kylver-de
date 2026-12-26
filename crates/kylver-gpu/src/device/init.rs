@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Open the selected HAL adapter and hand its device to wgpu and Rune.
 use std::ffi::CStr;
 use std::future::Future;
 use std::pin::pin;
@@ -13,7 +12,6 @@ use super::modifiers::query_drm_format_modifiers;
 use super::{DrmNodeId, GpuError, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles};
 use rune::render::Gpu;
 use tracing::debug;
-/// Maximum `max_non_sampler_bindings` requested on the Vulkan device (matches Rune's baseline).
 const MAX_VIEWS: u32 = 16_384;
 
 impl VulkanHostContext {
@@ -189,8 +187,6 @@ fn needs_downlevel_limits(adapter_limits: &wgpu::Limits, defaults: &wgpu::Limits
         || adapter_limits.max_uniform_buffer_binding_size < defaults.max_uniform_buffer_binding_size
 }
 
-/// Computes `wgpu::Limits` compatible with `rune::render::Gpu::try_from_wgpu` and clamped to
-/// `adapter_limits`.
 fn rune_compatible_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
     let defaults = wgpu::Limits::default();
     let base = if needs_downlevel_limits(adapter_limits, &defaults) {
@@ -209,8 +205,6 @@ fn rune_compatible_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
     }
 }
 
-/// Synchronously drives a local `wgpu` initialization future (which completes immediately on
-/// `wgpu-core`) to completion without pulling in an async runtime.
 fn block_on_ready<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
     let waker = Waker::noop();

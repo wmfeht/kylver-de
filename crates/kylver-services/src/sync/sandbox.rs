@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Execution-time filesystem sandbox, anchored XDG path expansion, symlink escape prevention,
-//! and bounded non-blocking regular-file reads for external sync plugins.
-
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -15,14 +12,10 @@ use kylver_tokens::XdgEnv;
 
 use crate::ServiceError;
 
-/// Maximum UTF-8 byte size permitted when preloading a single `permissions.reads` file (512 KiB).
 pub const MAX_SYNC_READ_BYTES: usize = 512 * 1024;
 
-/// Maximum byte size permitted when reading a target config or backup file during sync/revert
-/// (4 MiB).
 pub const MAX_SYNC_TARGET_READ_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum number of files expanded from a single glob pattern in `permissions.reads`.
 pub const MAX_SYNC_READ_FILES_PER_PATTERN: usize = 32;
 
 const ANCHOR_CONFIG: &str = "$XDG_CONFIG_HOME/";
@@ -31,15 +24,6 @@ const ANCHOR_CACHE: &str = "$XDG_CACHE_HOME/";
 const ANCHOR_STATE: &str = "$XDG_STATE_HOME/";
 const ANCHOR_HOME: &str = "$HOME/";
 
-/// Expands an anchored logical sync path (`$XDG_CONFIG_HOME/...`, `$XDG_DATA_HOME/...`,
-/// `$XDG_CACHE_HOME/...`, `$XDG_STATE_HOME/...`, or `$HOME/.<dotfile>`) into a host [`PathBuf`]
-/// after strictly normalizing via [`normalize_sync_logical_path`] and rejecting forbidden
-/// sensitive subpaths via [`is_forbidden_sync_path`].
-///
-/// # Errors
-/// Returns [`ServiceError::PermissionDenied`] if the path is malformed, unanchored, traverses
-/// upward, contains globs, or targets a forbidden sensitive location, or [`ServiceError::Config`]
-/// if the required XDG/home directory is not configured in `xdg`.
 pub fn expand_sync_path(logical: &str, xdg: &XdgEnv) -> Result<PathBuf, ServiceError> {
     let normalized = normalize_sync_logical_path(logical, false)
         .map_err(|reason| ServiceError::PermissionDenied(format!("unsafe sync path: {reason}")))?;
@@ -89,16 +73,6 @@ fn expand_normalized_anchor(normalized: &str, xdg: &XdgEnv) -> Result<PathBuf, S
     Ok(out)
 }
 
-/// Opens `path` non-blockingly (`O_NONBLOCK | O_NOFOLLOW` on Unix), verifies the opened
-/// descriptor is a regular file (rejecting FIFOs, sockets, devices, directories, and symlinks),
-/// and reads at most `max_bytes`.
-///
-/// Returns `Ok(None)` when `path` does not exist.
-///
-/// # Errors
-/// Returns [`ServiceError::PermissionDenied`] if `path` is a symlink or non-regular file (such as
-/// a FIFO), [`ServiceError::Config`] if the file exceeds `max_bytes`, or [`ServiceError::Io`] on
-/// other OS errors.
 pub fn read_regular_file_bounded_optional(
     path: &Path,
     max_bytes: usize,
@@ -143,12 +117,6 @@ pub fn read_regular_file_bounded_optional(
     Ok(Some(buf))
 }
 
-/// Non-blocking, non-symlink, regular-file bounded read (identical to
-/// [`read_regular_file_bounded_optional`] except missing files return an I/O `NotFound` error).
-///
-/// # Errors
-/// Returns [`ServiceError::Io`] (`NotFound`), [`ServiceError::PermissionDenied`], or
-/// [`ServiceError::Config`] on failure.
 pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ServiceError> {
     read_regular_file_bounded_optional(path, max_bytes)?.ok_or_else(|| {
         ServiceError::Io(std::io::Error::new(
@@ -158,19 +126,6 @@ pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8
     })
 }
 
-/// Verifies at execution time that `real_path` is safe to write, patch, remove, or symlink:
-///
-/// 1. Canonicalizes `$HOME` (`xdg.home`) and the nearest existing ancestor of `real_path`.
-/// 2. Rejects any path whose canonical ancestor escapes canonical `$HOME`.
-/// 3. Rejects writing directly to `$HOME` or inside any forbidden sensitive subpath (`.ssh`,
-///    `.gnupg`, `.config/kylver`, `.config/systemd`, `.local/bin`, etc.) or inside
-///    `$XDG_CONFIG_HOME/kylver`, `$XDG_DATA_HOME/kylver`, or `$XDG_STATE_HOME/kylver`.
-/// 4. If `real_path` itself exists and is a symlink (including dangling symlinks), rejects unless
-///    `allow_owned_symlink` is `true` so symlink-following attacks cannot redirect writes.
-///
-/// # Errors
-/// Returns [`ServiceError::PermissionDenied`] on any containment, symlink, or denylist violation,
-/// or [`ServiceError::Config`] / [`ServiceError::Io`] if `$HOME` is unset or cannot be resolved.
 pub fn verify_safe_write_target(
     real_path: &Path,
     xdg: &XdgEnv,
@@ -393,14 +348,6 @@ fn exclude_kylver_dirs(effective_canon: &Path, xdg: &XdgEnv) -> Result<(), Servi
     Ok(())
 }
 
-/// Resolves and verifies the destination target of a [`kylver_luau::SyncOp::Symlink`] operation.
-///
-/// Accepts either an anchored path (`$XDG_*_HOME/...` or `$HOME/.<dotfile>`) or a safe relative
-/// path (no leading `/`, no `..`) resolved against `link_real_path.parent()`.
-///
-/// # Errors
-/// Returns [`ServiceError::PermissionDenied`] if the symlink destination escapes `$HOME` or
-/// targets a forbidden sensitive subpath.
 pub fn resolve_safe_symlink_destination(
     link_real_path: &Path,
     raw_target: &str,
@@ -445,14 +392,6 @@ pub fn resolve_safe_symlink_destination(
     Ok(PathBuf::from(raw_target))
 }
 
-/// Safely reads all existing files matching `read_patterns` (`manifest.permissions.reads`) into a
-/// map keyed by normalized logical anchored path.
-///
-/// Supports both exact paths and bounded globs within declared non-forbidden subdirectories,
-/// re-verifies every expanded real path against `$HOME` containment and the sensitive denylist,
-/// opens files non-blockingly to avoid FIFO hangs, verifies regular-file descriptors, and bounds
-/// each read strictly to [`MAX_SYNC_READ_BYTES`] (512 KiB). Missing, non-regular, oversized, or
-/// forbidden files are omitted cleanly without failing sync execution.
 #[must_use]
 pub fn read_allowed_sync_files(read_patterns: &[String], xdg: &XdgEnv) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -643,7 +582,6 @@ fn contains_glob_meta(s: &str) -> bool {
     s.contains(['*', '?', '[', ']'])
 }
 
-/// Pure-Rust single-segment glob matcher supporting `*`, `?`, and `[...]` character classes.
 fn glob_segment_matches(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();

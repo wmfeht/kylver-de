@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Native zero-bash text editor resolution, detached launching, and safe copy-on-edit for
-//! immutable bundled `.luau` plugins.
-
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -12,14 +9,10 @@ use crate::ServiceError;
 use crate::config::write_file_atomic;
 use crate::launcher::actions::{detect_terminal_command, parse_exec_argv, spawn_detached_tracked};
 
-/// Known terminal-based text editors that must be wrapped in a terminal emulator when launched
-/// from a graphical desktop session.
 const TUI_EDITORS: &[&str] = &[
     "nvim", "vim", "vi", "nano", "hx", "helix", "micro", "kak", "joe", "jed",
 ];
 
-/// Fallback GUI editors probed in `$PATH` when no explicit editor (`shell.toml`, `$VISUAL`, or
-/// `$EDITOR`) is configured.
 const FALLBACK_GUI_EDITORS: &[&str] = &[
     "zed",
     "code",
@@ -30,65 +23,32 @@ const FALLBACK_GUI_EDITORS: &[&str] = &[
     "mousepad",
 ];
 
-/// Target file, configuration directory, or bundled Luau plugin to open in a text editor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditorTarget {
-    /// Opens an existing or new user configuration file directly, creating parent directories if
-    /// needed.
     File(PathBuf),
-    /// Opens a configuration directory in the resolved editor or `xdg-open`, creating the
-    /// directory if it does not exist yet.
     Directory(PathBuf),
-    /// Safe copy-on-edit target for a bundled plugin (workflow, layout, decoration, or shell
-    /// extension) stored in an immutable system or repo directory.
-    ///
-    /// If `user_dir.join(&entry_file)` already exists, opens it directly without modifying any
-    /// files; otherwise copies bundled files into `user_dir` without overwriting any existing
-    /// user files and opens `user_dir.join(&entry_file)`.
     BundledPlugin {
-        /// Immutable source directory containing bundled plugin files (`manifest.toml`, `*.luau`).
         bundled_dir: PathBuf,
-        /// Per-user override directory under `~/.config/kylver/...`.
         user_dir: PathBuf,
-        /// Safe relative entry filename inside the plugin directory (e.g. `"keybinds.luau"`).
         entry_file: String,
     },
 }
 
-/// Concrete resolved text editor command ready to execute.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedEditor {
-    /// Executable program name or path (the terminal emulator when `via_terminal == true`).
     pub program: String,
-    /// Arguments passed to [`Self::program`], ending with the target path.
     pub args: Vec<String>,
-    /// Short human-readable label suitable for UI status badges (e.g. `"nvim (foot)"`, `"zed"`).
     pub display_name: String,
-    /// `true` when a TUI editor was automatically wrapped in a detected terminal emulator.
     pub via_terminal: bool,
 }
 
-/// Outcome metadata returned after launching a target in the resolved text editor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenEditorOutcome {
-    /// Concrete filesystem path opened in the editor.
     pub path: PathBuf,
-    /// Resolved editor command that was spawned.
     pub editor: ResolvedEditor,
-    /// `true` when copy-on-edit materialized a new user override from a bundled plugin.
     pub created_user_copy: bool,
 }
 
-/// Resolves the best native editor command for `target_path` using the live process environment:
-/// 1. `configured_editor` (`shell.toml` `[general] editor`, parsed via [`parse_exec_argv`])
-/// 2. `$VISUAL`
-/// 3. `$EDITOR`
-/// 4. TUI editors automatically wrapped with [`detect_terminal_command`]
-/// 5. Common GUI editors found on `$PATH` (`zed`, `code`, `codium`, `kate`, `gnome-text-editor`,
-///    `subl`, `mousepad`)
-/// 6. Final fallback: `xdg-open <target_path>`
-///
-/// Returns `None` only when `target_path` is empty.
 #[must_use]
 pub fn resolve_editor_command(
     configured_editor: Option<&str>,
@@ -112,8 +72,6 @@ pub fn resolve_editor_command(
     )
 }
 
-/// Pure, deterministic variant of [`resolve_editor_command`] accepting explicit environment inputs
-/// so unit tests never mutate process environment variables.
 #[must_use]
 pub fn resolve_editor_command_with_env(
     configured_editor: Option<&str>,
@@ -200,27 +158,12 @@ fn editor_candidate(
     })
 }
 
-/// Returns a short display name for the currently active/detected text editor (e.g. `"zed"`,
-/// `"nvim (foot)"`, or `"xdg-open"`).
 #[must_use]
 pub fn detect_editor_display_name(configured_editor: Option<&str>) -> String {
     resolve_editor_command(configured_editor, Path::new("."))
         .map_or_else(|| "xdg-open".to_owned(), |resolved| resolved.display_name)
 }
 
-/// Prepares `target` on disk and returns `(resolved_path, created_user_copy)`.
-///
-/// - [`EditorTarget::File`]: ensures parent directories exist.
-/// - [`EditorTarget::Directory`]: ensures the directory exists.
-/// - [`EditorTarget::BundledPlugin`]: if `user_dir.join(&entry_file)` already exists, returns it
-///   directly with `created_user_copy == false` without touching any existing files; otherwise
-///   copies bundled files from `bundled_dir` into `user_dir` without overwriting any existing
-///   files, returning `(user_dir.join(&entry_file), true)`.
-///
-/// # Errors
-/// Returns [`ServiceError::InvalidArgs`], [`ServiceError::Config`], or [`ServiceError::Io`] if
-/// the target path is empty, `entry_file` contains unsafe path traversal components, `bundled_dir`
-/// does not exist, or filesystem operations fail.
 pub fn prepare_editor_target(target: &EditorTarget) -> Result<(PathBuf, bool), ServiceError> {
     match target {
         EditorTarget::File(path) => {
@@ -296,12 +239,6 @@ fn prepare_plugin_entry(
     Ok((user_entry, true))
 }
 
-/// Prepares `target` (performing safe copy-on-edit when needed), resolves the native text editor
-/// command, spawns it detached with stdio silenced and `WAYLAND_SOCKET` stripped, and tracks the
-/// child process for non-blocking zombie reaping.
-///
-/// # Errors
-/// Returns [`ServiceError`] if target preparation, editor resolution, or process spawning fails.
 pub fn open_in_editor(
     target: &EditorTarget,
     configured_editor: Option<&str>,

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared status-bar IPC commands. The Rune host mirrors visibility in its surface context.
-
 use crate::bar::chrome::{BarBackgroundMode, cycle_bar_background_mode};
 use kylver_shell_core::{BarEdge, ShellAction, ShellDispatcher};
 use serde_json::json;

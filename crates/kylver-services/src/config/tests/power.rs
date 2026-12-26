@@ -151,7 +151,7 @@ lock_secs = 420
 
 #[test]
 fn round_trips_aliases_and_clamps_charging_limits() {
-    // Component 09 aliases (`dim_secs`, `dpms_off_secs`, `show_media`,
+    // Aliases (`dim_secs`, `dpms_off_secs`, `show_media`,
     //    `lock_before_suspend`) and charge_limit_pct clamping (`50..=100`).
     let low_clamped = ShellConfig::from_toml_str(
         r#"

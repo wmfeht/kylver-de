@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Page 3: Launcher — open windows, max recent files, automatic/custom top inset, enhanced
-//! providers & safety controls, `pins.toml` management (drag-and-drop and keyboard reorder), and
-//! provider reload.
-
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::{MAX_RECENT_LIMIT, assign_pin_shortcut_slots, pin_slot_shortcut};
 use rune::{Color, Cursor, Drag, El, Phase, Tx, col, el, row, text};
@@ -24,7 +20,6 @@ pub use drag::{
     ActivePinnedItemDrag, PIN_DRAG_ACTIVATE_THRESHOLD_PX, PinDropTarget, PinnedItemDragState,
 };
 
-/// Searchable keywords for global settings search across the Launcher page.
 pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels backdrop dim dimming scrim darken calculator math run program direct arguments command runner prefix confirm power safety history clear command-history.json pins.toml pin unpin reorder move drag reload providers apps desktop";
 
 const OPEN_WINDOWS_META: SearchMeta = SearchMeta::new(

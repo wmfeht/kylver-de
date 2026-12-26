@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure, Smithay-free Direct Scanout & KMS primary-plane eligibility evaluator.
-//!
-//! Determines on a per-output basis whether the compositor can bypass GPU compositing and
-//! frosted-glass backdrop blur entirely (0 `wgpu` passes) by presenting a fullscreen client's
-//! DMA-BUF directly on the DRM CRTC primary plane, or whether it must fall back to GPU
-//! compositing with an explicit [`DirectScanoutFallbackReason`] for telemetry and diagnostics.
-
 mod cursor;
 mod decision;
 mod planes;
@@ -26,34 +19,21 @@ pub use surface::{
 };
 use surface::{fully_opaque, transform_matches};
 
-/// Maximum positional or dimensional deviation (in physical pixels) still considered exact
-/// fullscreen output coverage.
 const FULLSCREEN_TOLERANCE_PX: f32 = 0.5;
 
-/// Tolerance for identity scale (`1.0`) and zero rotation (`0.0` rad) checks.
 const TRANSFORM_EPSILON: f32 = 1e-4;
 
-/// Minimum surface opacity considered fully opaque for Direct Scanout.
 const OPACITY_OPAQUE_THRESHOLD: f32 = 0.999;
 
-/// Classification of an overlay or compositor state that can obstruct Direct Scanout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OverlayBlockerKind {
-    /// Out-of-process shell panel (top bar, dock, quick settings, launcher).
     ShellPanel,
-    /// Transient notification toast popup.
     NotificationToast,
-    /// Volume, brightness, or system HUD/OSD overlay.
     HudOrOsd,
-    /// Interactive screenshot/recording selection overlay or HUD.
     CaptureOverlay,
-    /// Modal backdrop dimming scrim.
     BackdropScrim,
-    /// Software-composited pointer cursor (ignored when hardware cursor plane is active).
     SoftwareCursor,
-    /// Active screenshot, screen recording, or `zwlr_screencopy` capture frame.
     CaptureInProgress,
-    /// Active interactive window drag or crossfade transition overlay.
     ActiveDragOrCrossfade,
 }
 
@@ -72,96 +52,48 @@ impl fmt::Display for OverlayBlockerKind {
     }
 }
 
-/// An overlay surface or global compositor blocker evaluated against an output's bounds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OverlayBlocker {
-    /// Semantic kind of blocker.
     pub kind: OverlayBlockerKind,
-    /// Bounding rectangle in physical output pixels.
     pub rect: Rect,
-    /// Whether this overlay or state is currently visible/active.
     pub visible: bool,
-    /// Requested frosted-glass backdrop blur radius in pixels (retained for P2 overlay promotion).
     pub blur_px: u32,
-    /// Effective alpha opacity in `0..=255` (`0` is non-obstructing unless `blur_px > 0` or the
-    /// blocker is [`OverlayBlockerKind::CaptureInProgress`] /
-    /// [`OverlayBlockerKind::ActiveDragOrCrossfade`]).
     pub opacity_u8: u8,
 }
 
-/// Hardware capabilities of a single KMS overlay plane (`DRM_PLANE_TYPE_OVERLAY`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayPlaneCaps {
-    /// Zero-based index identifying this hardware overlay plane within the output's overlay list.
     pub plane_index: usize,
-    /// DRM `(fourcc, modifier)` format pairs accepted by this overlay plane.
     pub formats: Vec<ScanoutFormatModifier>,
-    /// Whether this overlay plane supports alpha-blended composition over the primary plane.
     pub supports_alpha: bool,
 }
 
 impl OverlayPlaneCaps {
-    /// Returns `true` if this overlay plane supports `format`.
     #[must_use]
     pub fn supports_format(&self, format: ScanoutFormatModifier) -> bool {
         self.formats.contains(&format)
     }
 }
 
-/// Pure description of a visible shell overlay panel eligible for KMS hardware overlay promotion.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OverlayPromotionCandidate {
-    /// Stable compositor panel identifier (`PanelId::0`).
     pub panel_id: u64,
-    /// Semantic overlay classification (only [`OverlayBlockerKind::HudOrOsd`] and
-    /// [`OverlayBlockerKind::NotificationToast`] are promotable).
     pub kind: OverlayBlockerKind,
-    /// Destination rectangle in physical output pixels.
     pub rect: Rect,
-    /// Requested frosted-glass backdrop blur radius in pixels (must be `0` for KMS promotion).
     pub blur_px: u32,
-    /// Effective alpha opacity in `0..=255` (must be `> 0` for active promotion).
     pub opacity_u8: u8,
-    /// Exported DMA-BUF `(fourcc, modifier)` format pair for this panel.
     pub format: ScanoutFormatModifier,
-    /// Whether this panel currently has an exported scanout-capable Linux DMA-BUF backing it.
     pub has_dmabuf: bool,
 }
 
-/// Assignment of a promoted shell overlay panel to a specific KMS hardware overlay plane.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OverlayPlaneAssignment {
-    /// Matched [`OverlayPlaneCaps::plane_index`].
     pub plane_index: usize,
-    /// Promoted [`OverlayPromotionCandidate::panel_id`].
     pub panel_id: u64,
-    /// Destination rectangle on the CRTC in physical output pixels.
     pub dst_rect: Rect,
-    /// Matched DRM `(fourcc, modifier)` format pair.
     pub format: ScanoutFormatModifier,
 }
 
-/// Evaluates whether an output can bypass GPU compositing via zero-copy KMS Direct Scanout.
-///
-/// `candidates` are ordered back-to-front (painter's order), matching compositor stacking order so
-/// `candidates.last()` is the top-most client surface.
-///
-/// Evaluation order:
-/// 1. Global blockers (`CaptureInProgress`, `ColorTransformRequiresComposite`, and
-///    `SoftwareCursorActive` when `!caps.has_hardware_cursor`).
-/// 2. Visible overlapping overlay blockers:
-///    - [`OverlayBlockerKind::ActiveDragOrCrossfade`] blocks regardless of `opacity_u8` whenever
-///      the output has valid positive dimensions and `rect` is zero-sized (`0×0`), non-finite, or
-///      intersects the output.
-///    - Other visual overlays block when `opacity_u8 > 0 || blur_px > 0` (since a `blur_px > 0`
-///      frosted-glass region still blurs the backdrop even at `opacity_u8 == 0`) and `rect`
-///      intersects the output or has any non-finite component on a valid output.
-/// 3. Top-most candidate eligibility: exact fullscreen coverage (`< 0.5px` tolerance on all four
-///    edges), valid positive output `scale`, identity candidate `scale` (`|scale - 1.0| < 1e-4`),
-///    zero `rotation` (`|rotation| < 1e-4`), matching `buffer_transform`, full finite opaqueness
-///    (`0.999 <= opacity <= 1.0 + 1e-4 && is_opaque`), no SSD, no subsurfaces or popups, no active
-///    animation/crossfade, explicit sync availability, and KMS primary plane `(fourcc, modifier)`
-///    support.
 #[must_use]
 pub fn evaluate_direct_scanout(
     caps: &OutputScanoutCaps,
@@ -190,27 +122,6 @@ pub fn evaluate_direct_scanout(
     }
 }
 
-/// Evaluates whether an output can engage zero-copy KMS Direct Scanout while promoting eligible
-/// unblurred overlays ([`OverlayBlockerKind::HudOrOsd`] and
-/// [`OverlayBlockerKind::NotificationToast`]) onto distinct hardware KMS overlay planes.
-///
-/// An overlay is eligible for KMS hardware plane promotion only when all of the following hold:
-/// - Its kind is [`OverlayBlockerKind::HudOrOsd`] or [`OverlayBlockerKind::NotificationToast`].
-/// - `blur_px == 0` (frosted-glass blur always requires GPU compositing).
-/// - `opacity_u8 == u8::MAX` (per-pixel ARGB8888 alpha blends directly at plane alpha `1.0`,
-///   whereas whole-panel global opacity modulation `< 255` fails closed to GPU compositing for
-///   portability across KMS drivers without plane-level alpha properties).
-/// - `has_dmabuf == true`.
-/// - `rect` is finite, non-empty, and strictly within the output bounds `[0..width, 0..height]`.
-/// - Each promoted overlay has a distinct `panel_id` (duplicate `panel_id` entries fail closed).
-/// - A distinct unused [`OverlayPlaneCaps`] exists with `supports_alpha == true` and
-///   `formats.contains(&candidate.format)`.
-///
-/// If **all** active visible `HudOrOsd` / `NotificationToast` overlays match distinct hardware
-/// overlay planes and no non-promotable blocker obstructs the output, returns
-/// [`MultiPlaneScanoutDecision::DirectScanout`] with the primary plane surface and overlay plane
-/// assignments (keeping GPU composite passes at `0`). Otherwise fails closed to
-/// [`MultiPlaneScanoutDecision::Composite`].
 #[must_use]
 pub fn evaluate_multi_plane_scanout(
     caps: &OutputScanoutCaps,
@@ -342,14 +253,6 @@ fn append_unmatched(
     Ok(())
 }
 
-/// Determines whether a primary-plane Direct Scanout frame may use an asynchronous tearing flip.
-///
-/// Async flips are only permitted when:
-/// - the output driver advertises async page-flip support (`caps.supports_async_flip`),
-/// - no hardware overlay planes are promoted on the same commit (which conflict with KMS
-///   `DRM_MODE_PAGE_FLIP_ASYNC`), and
-/// - `caps.tearing_policy` is [`TearingPolicy::Always`], or [`TearingPolicy::Fullscreen`] while
-///   the client surface committed `wp_tearing_control_v1::PresentationHint::Async`.
 #[must_use]
 const fn should_allow_async_flip(
     caps: &OutputScanoutCaps,
@@ -366,7 +269,6 @@ const fn should_allow_async_flip(
     }
 }
 
-/// Evaluates global Direct Scanout blockers shared by single-plane and multi-plane evaluators.
 fn evaluate_global_blockers(
     caps: &OutputScanoutCaps,
     blockers: &[OverlayBlocker],
@@ -434,7 +336,6 @@ impl PrimaryScanout {
     }
 }
 
-/// Evaluates top-most client surface eligibility for KMS primary-plane Direct Scanout.
 fn evaluate_primary_candidate(
     caps: &OutputScanoutCaps,
     candidates: &[ScanoutCandidateSurface],
@@ -540,16 +441,6 @@ fn find_matching_promotion_candidate(
     })
 }
 
-/// Returns the maximum positional/dimensional deviation (in physical pixels) tolerated for exact
-/// fullscreen output coverage at `output_scale`.
-///
-/// For integer scales (`1.0`, `2.0`, `3.0`, …) or invalid scales, returns the strict half-pixel
-/// tolerance (`0.5 px`). For fractional scales (e.g. `1.25`, `1.5`, `1.75`), integer logical
-/// window dimensions (`round(physical / scale)`) mapped back into physical space via
-/// `logical * scale` can legitimately differ from the physical mode by up to `0.5 * scale` px
-/// while a `wp_viewport` client presents a native physical buffer; expanding the dimension
-/// tolerance to `max(0.5, 0.5 * scale + 1e-3)` accepts exact rounded fullscreen geometries while
-/// still rejecting surfaces that are at least 1 logical pixel short.
 #[must_use]
 pub fn fullscreen_tolerance_for_scale(output_scale: f32) -> f32 {
     if !output_scale.is_finite() || output_scale <= 0.0 {
@@ -571,12 +462,6 @@ fn empty_rect(rect: Rect) -> bool {
     rect.width <= 0.0 || rect.height <= 0.0
 }
 
-/// Returns `true` if `rect` matches `(0, 0, output_size.width, output_size.height)` within
-/// [`FULLSCREEN_TOLERANCE_PX`] at origin for [`OutputTransform::Normal`] (or
-/// [`fullscreen_tolerance_for_scale`] at origin for rotated/flipped transforms, where `pw - scaled`
-/// can shift origin by up to `0.5 * scale` px on rounded fractional modes) and
-/// [`fullscreen_tolerance_for_scale`] across dimensions and right/bottom edges. Non-finite
-/// coordinates or non-positive outputs always return `false`.
 fn covers_output_exact_for_scale(
     rect: Rect,
     output_size: Size,
@@ -612,13 +497,10 @@ fn origin_within(rect: Rect, tolerance: f32) -> bool {
     rect.x.abs() < tolerance && rect.y.abs() < tolerance
 }
 
-/// Returns `true` if all four components of `rect` are finite.
 const fn rect_is_finite(rect: Rect) -> bool {
     rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
 }
 
-/// Returns `true` if `rect` is finite, has positive width/height, and lies completely within
-/// `[0..output_size.width, 0..output_size.height]`.
 fn rect_in_bounds_non_empty(rect: Rect, output_size: Size) -> bool {
     if !valid_output(output_size) || !rect_is_finite(rect) {
         return false;
@@ -631,7 +513,6 @@ fn rect_in_bounds_non_empty(rect: Rect, output_size: Size) -> bool {
     rect.x >= 0.0 && rect.y >= 0.0 && rect.x + rect.width <= out_w && rect.y + rect.height <= out_h
 }
 
-/// Returns `true` if two finite rectangles match within [`FULLSCREEN_TOLERANCE_PX`] on all edges.
 fn rects_approx_equal(a: Rect, b: Rect) -> bool {
     rect_is_finite(a)
         && rect_is_finite(b)
@@ -640,10 +521,6 @@ fn rects_approx_equal(a: Rect, b: Rect) -> bool {
         && dimensions_match(a, b.width, b.height, FULLSCREEN_TOLERANCE_PX)
 }
 
-/// Returns `true` if a blocker rectangle obstructs an output of `output_size`.
-///
-/// When `output_size` has valid positive dimensions, any non-finite blocker coordinate is treated
-/// conservatively as obstructing so invalid bounds fail closed to GPU compositing.
 fn blocker_obstructs_output(blocker_rect: Rect, output_size: Size) -> bool {
     if !valid_output(output_size) {
         return false;
@@ -660,7 +537,6 @@ fn blocker_obstructs_output(blocker_rect: Rect, output_size: Size) -> bool {
     rects_intersect(blocker_rect, output_rect)
 }
 
-/// Returns `true` if two finite axis-aligned half-open rectangles have non-empty area overlap.
 fn rects_intersect(a: Rect, b: Rect) -> bool {
     if !rect_is_finite(a) || !rect_is_finite(b) {
         return false;

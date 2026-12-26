@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Standard `zwlr_output_management_v1` (v4) protocol server for runtime multi-monitor discovery,
-//! validation (`test`), and atomic reconfiguration (`apply`) by tools such as `wlr-randr`,
-//! `kanshi`, and `nwg-displays`.
-//!
-//! This module is 100% safe Rust (zero `unsafe`).
-
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
@@ -34,74 +28,45 @@ use smithay::reexports::{
 
 use crate::{monitors::PendingOutputChange, output_registry::OutputRegistry, state::KylverState};
 
-/// Optional backend dry-run validator callback invoked during `zwlr_output_configuration_v1::test`
-/// and prior to committing `apply` (e.g. DRM atomic `TEST_ONLY` verification on bare metal).
 pub type OutputConfigValidator = Box<dyn Fn(&[PendingOutputChange]) -> Result<(), String>>;
 
-/// Monotonic identifier for a bound `zwlr_output_manager_v1` client instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OutputManagerId(u64);
 
-/// Monotonic identifier for an active `zwlr_output_configuration_v1` transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OutputConfigId(u64);
 
-/// Wayland resource user data attached to each `zwlr_output_head_v1`.
 #[derive(Clone, Debug)]
 pub struct OutputHeadData {
-    /// Owning manager instance.
     pub manager_id: OutputManagerId,
-    /// Stable compositor output identifier represented by this head.
     pub output_id: OutputId,
-    /// Monotonic generation uniquely identifying this head instance even if `output_id` is
-    /// recreated after an identity change.
     pub head_generation: u64,
-    /// Set to `true` once `zwlr_output_head_v1::finished` has been emitted for this head.
     finished: Arc<AtomicBool>,
 }
 
-/// Canonical `(width, height, refresh_mhz)` tuple identifying a single `zwlr_output_mode_v1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ModeSpec {
-    /// Physical mode width in pixels.
     pub width: u32,
-    /// Physical mode height in pixels.
     pub height: u32,
-    /// Refresh rate in millihertz.
     pub refresh_mhz: u32,
 }
 
-/// Wayland resource user data attached to each `zwlr_output_mode_v1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputModeData {
-    /// Owning manager instance.
     pub manager_id: OutputManagerId,
-    /// Stable compositor output identifier owning this mode.
     pub output_id: OutputId,
-    /// Head generation owning this mode resource.
     pub head_generation: u64,
-    /// Physical mode dimensions and refresh rate.
     pub spec: ModeSpec,
 }
 
-/// Wayland resource user data attached to each `zwlr_output_configuration_head_v1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputConfigHeadData {
-    /// Owning configuration transaction identifier.
     pub config_id: OutputConfigId,
-    /// Owning manager identifier (for validating `set_mode` ownership).
     pub manager_id: OutputManagerId,
-    /// Target compositor output identifier.
     pub output_id: OutputId,
-    /// Target head generation (for validating `set_mode` ownership).
     pub head_generation: u64,
 }
 
-/// Converts a positive Wayland fixed-point output scale into Kylver's 1/120th `scale_120` unit
-/// (`scale_120 = (scale * 120.0).round().clamp(60.0, 480.0) as u32`).
-///
-/// Returns `None` for non-finite, zero, or negative scales (which trigger protocol error
-/// `invalid_scale`).
 #[must_use]
 pub fn scale_to_scale_120(scale: f64) -> Option<u32> {
     if !scale.is_finite() || scale <= 0.0 {
@@ -117,7 +82,6 @@ pub fn scale_to_scale_120(scale: f64) -> Option<u32> {
     Some(value)
 }
 
-/// Converts Kylver's quarter-turn rotation (`0..=3`) to `wl_output::Transform`.
 #[must_use]
 pub const fn quarter_turns_to_wl_transform(turns: u8) -> wl_output::Transform {
     match turns % 4 {
@@ -128,11 +92,6 @@ pub const fn quarter_turns_to_wl_transform(turns: u8) -> wl_output::Transform {
     }
 }
 
-/// Converts a supported `wl_output::Transform` into Kylver's quarter-turn rotation (`0..=3`).
-///
-/// Returns `None` for flipped transforms, which are valid `wl_output::Transform` enum members but
-/// not currently supported by Kylver's scanout pipeline (causing `test`/`apply` to emit `failed`
-/// rather than disconnecting the client with a protocol error).
 #[must_use]
 pub const fn wl_transform_to_quarter_turns(transform: wl_output::Transform) -> Option<u8> {
     match transform {
@@ -144,8 +103,6 @@ pub const fn wl_transform_to_quarter_turns(transform: wl_output::Transform) -> O
     }
 }
 
-/// Immutable per-head identity fields that per `zwlr_output_head_v1` spec are sent once at head
-/// creation and never mutated over a head object's lifetime.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HeadIdentity {
     name: String,
@@ -157,7 +114,6 @@ struct HeadIdentity {
     serial: String,
 }
 
-/// Complete observable state snapshot of one head for diffing against bound clients.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OutputHeadSnapshot {
     identity: HeadIdentity,
@@ -225,7 +181,6 @@ struct PendingConfiguration {
     heads: BTreeMap<OutputId, ConfiguredHead>,
 }
 
-/// Compositor-side server state for `zwlr_output_management_v1` (v4).
 pub struct OutputManagementState {
     serial: u32,
     next_manager_id: u64,
@@ -245,7 +200,6 @@ impl Default for OutputManagementState {
 }
 
 impl OutputManagementState {
-    /// Creates an empty [`OutputManagementState`] starting at serial `1`.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -261,8 +215,6 @@ impl OutputManagementState {
         }
     }
 
-    /// Creates an [`OutputManagementState`] pre-seeded with the initial [`OutputRegistry`]
-    /// snapshot so the initial topology starts cleanly at serial `1`.
     #[must_use]
     pub fn from_registry(outputs: &OutputRegistry) -> Self {
         Self {
@@ -271,23 +223,15 @@ impl OutputManagementState {
         }
     }
 
-    /// Returns the current monotonic configuration serial advertised via `done(serial)`.
     #[must_use]
     pub const fn serial(&self) -> u32 {
         self.serial
     }
 
-    /// Installs or clears the optional backend dry-run validator callback consulted on
-    /// `zwlr_output_configuration_v1::test` and before committing `apply`.
     pub fn set_validator(&mut self, validator: Option<OutputConfigValidator>) {
         self.validator = validator;
     }
 
-    /// Runs the installed backend dry-run validator against `changes`, returning `Ok(())` when no
-    /// validator is registered.
-    ///
-    /// # Errors
-    /// Propagates the backend validator's error message when the proposed configuration fails.
     pub(crate) fn validate_changes(&self, changes: &[PendingOutputChange]) -> Result<(), String> {
         match self.validator.as_ref() {
             Some(validator) => validator(changes),
@@ -295,13 +239,11 @@ impl OutputManagementState {
         }
     }
 
-    /// Returns the number of currently bound live `zwlr_output_manager_v1` clients.
     #[must_use]
     pub fn bound_manager_count(&self) -> usize {
         self.managers.len()
     }
 
-    /// Returns the number of currently tracked live `zwlr_output_configuration_v1` objects.
     #[must_use]
     pub fn active_config_count(&self) -> usize {
         self.configs.len()
@@ -332,11 +274,6 @@ impl OutputManagementState {
     }
 }
 
-/// Synchronizes `zwlr_output_management_v1` clients with the current [`OutputRegistry`].
-///
-/// If any head was added, removed, or modified since the last sync, increments the monotonic
-/// configuration serial and broadcasts exact head/mode updates plus `done(serial)` to every live
-/// bound `zwlr_output_manager_v1`.
 pub fn sync_outputs(state: &mut KylverState) {
     if state.output_management.suppress_sync {
         return;
@@ -397,9 +334,7 @@ mod validation;
 use application::apply_planned_outputs;
 use application::handle_config_commit;
 pub(crate) use application::restoration_order_rank;
-// ============================================================================
 // Standard `zwlr_output_management_v1` (v4) Wayland Global & Dispatch
-// ============================================================================
 
 impl GlobalDispatch<ZwlrOutputManagerV1, ()> for KylverState {
     fn bind(

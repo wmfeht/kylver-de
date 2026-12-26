@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Headless Luau integration tests for the bundled `kylver.osd` `--!strict` multi-domain
-//! reactive OSD extension (`extensions/kylver.osd`).
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

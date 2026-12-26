@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end tests that combine real Wayland clients and raw protocol requests.
 use super::wire::{
     ImeGlobals, assert_locked_ime, assert_locked_virtual_keyboard, bind_test_ime, create_ime_popup,
     drain_raw_events, install_ime_grab, parse_registry_globals, raw_write_and_dispatch,

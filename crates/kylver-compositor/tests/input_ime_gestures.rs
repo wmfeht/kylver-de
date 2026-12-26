@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end headless Wayland integration test suite for Component 04:
-//! Input, IME (`zwp_text_input_v3` / `zwp_input_method_v2` / `zwp_virtual_keyboard_v1`),
-//! runtime XKB layout switching over IPC, VT-switch modifier hygiene, touchpad gesture
-//! arbitration (`zwp_pointer_gestures_v1`), `wl_touch` surface-local delivery, and dynamic
-//! `input.toml` cursor hot-reload.
-//!
-//! Every test runs 100% hermetically against temporary directories cleaned up via RAII `Drop`
-//! guards (`TempDir`) with `headless_mode = true`, never touching host `XDG_RUNTIME_DIR`,
-//! `XDG_CONFIG_HOME`, or `DBUS_SESSION_BUS_ADDRESS`.
-
 mod common;
 
 use harness::{InputSetup, Server};

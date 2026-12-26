@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pixel fixtures for direct, swizzled and sRGB blits.
 use super::{CaptureCropRect, VulkanHostContext, aligned_bytes_per_row};
 
 pub(super) fn destination(

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Strata-modeled reusable native Rune controls and layout primitives styled from
-//! [`kylver_kit::KylverLook`].
-
 use crate::state::SettingsState;
 use kylver_kit::IconName;
 use kylver_kit::{KylverLook, ScrollBar, ScrollBarLook};
@@ -43,20 +40,15 @@ pub(crate) use reflow::reflow_outputs_after_resize;
 pub use rows::{RowSpec, group_card, option_row, section_heading, switch_row};
 pub use snapping::{LogicalMonitorRect, MONITOR_SNAP_THRESHOLD_PX, snap_monitor_position};
 
-/// Standard opacity applied to disabled rows and controls.
 pub const DISABLED_OPACITY: f32 = 0.45;
-/// Edge inset for Settings scrollbars.
 pub const SCROLLBAR_EDGE_INSET: f32 = 2.0;
-/// End inset for Settings scrollbars.
 pub const SCROLLBAR_END_INSET: f32 = 4.0;
 
-/// Creates a Settings scrollbar shown whenever its viewport overflows and hidden when it fits.
 #[must_use]
 pub fn settings_bar() -> ScrollBar {
     ScrollBar::always()
 }
 
-/// Builds a [`ScrollBarLook`] for Settings scroll viewports with explicit edge/end insets.
 #[must_use]
 pub fn settings_bar_look(look: &KylverLook, edge: f32, ends: f32) -> ScrollBarLook {
     ScrollBarLook::from_look(look).with_insets(edge, ends)
@@ -64,8 +56,6 @@ pub fn settings_bar_look(look: &KylverLook, edge: f32, ends: f32) -> ScrollBarLo
 
 const EPSILON: f64 = 1e-9;
 
-/// Bounded numeric range with step and display precision, matching Strata's slider/number-field
-/// `Range`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Range {
     min: f64,
@@ -76,10 +66,6 @@ pub struct Range {
 }
 
 impl Range {
-    /// Creates a new bounded numeric range `[min, max]` with increment `step`.
-    ///
-    /// Defensively sanitizes non-finite bounds, enforces `min <= max`, and ensures `step` is a
-    /// positive finite increment so downstream clamping can never panic.
     #[must_use]
     pub fn new(min: f64, max: f64, step: f64) -> Self {
         let lo = if min.is_finite() { min } else { 0.0 };
@@ -104,7 +90,6 @@ impl Range {
         }
     }
 
-    /// Configures the PageUp / PageDown step size.
     #[must_use]
     pub fn page(mut self, page: f64) -> Self {
         if page.is_finite() && page > 0.0 {
@@ -113,37 +98,31 @@ impl Range {
         self
     }
 
-    /// Lower bound.
     #[must_use]
     pub const fn min(self) -> f64 {
         self.min
     }
 
-    /// Upper bound.
     #[must_use]
     pub const fn max(self) -> f64 {
         self.max
     }
 
-    /// Single-step increment.
     #[must_use]
     pub const fn step(self) -> f64 {
         self.step
     }
 
-    /// Number of single steps per PageUp / PageDown jump.
     #[must_use]
     pub fn page_steps(self) -> i32 {
         ((self.page / self.step).round() as i32).max(1)
     }
 
-    /// Display decimal places inferred from [`Self::step`].
     #[must_use]
     pub const fn decimal_places(self) -> u8 {
         self.decimals
     }
 
-    /// Clamps `value` into `[min, max]` and rounds to [`Self::decimal_places`].
     #[must_use]
     pub fn clamp(self, value: f64) -> f64 {
         if !value.is_finite() {
@@ -152,7 +131,6 @@ impl Range {
         self.round(value.clamp(self.min, self.max))
     }
 
-    /// Rounds `value` to [`Self::decimal_places`], normalizing `-0.0` to `0.0`.
     #[must_use]
     pub fn round(self, value: f64) -> f64 {
         let factor = 10_f64.powi(i32::from(self.decimals));
@@ -160,7 +138,6 @@ impl Range {
         if rounded == 0.0 { 0.0 } else { rounded }
     }
 
-    /// Snaps `value` to the nearest step multiple inside `[min, max]`.
     #[must_use]
     pub fn snap_to_grid(self, value: f64) -> f64 {
         if !value.is_finite() {
@@ -177,7 +154,6 @@ impl Range {
         self.clamp(on)
     }
 
-    /// Moves `value` by `steps` increments along the range grid.
     #[must_use]
     pub fn stepped(self, value: f64, steps: i32) -> f64 {
         let clamped = self.clamp(value);
@@ -193,7 +169,6 @@ impl Range {
         self.clamp(self.min + (base + f64::from(steps)) * self.step)
     }
 
-    /// Normalizes `value` into `[0.0, 1.0]`.
     #[must_use]
     pub fn fraction(self, value: f64) -> f64 {
         if !value.is_finite() || self.max <= self.min {
@@ -202,7 +177,6 @@ impl Range {
         ((value - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
     }
 
-    /// Maps normalized fraction `[0.0, 1.0]` back into `[min, max]`.
     #[must_use]
     pub fn at(self, frac: f64) -> f64 {
         if !frac.is_finite() {
@@ -211,7 +185,6 @@ impl Range {
         self.min + frac.clamp(0.0, 1.0) * (self.max - self.min)
     }
 
-    /// Formats `value` with [`Self::decimal_places`] precision.
     #[must_use]
     pub fn format(self, value: f64) -> String {
         format!("{:.*}", usize::from(self.decimals), self.clamp(value))
@@ -227,7 +200,6 @@ fn decimals_of(step: f64) -> u8 {
         .map_or(0, |(_, frac)| frac.len().min(6) as u8)
 }
 
-/// Mixes two linear Rune colors in sRGB space (matching Strata's `controls::mix_srgb`).
 #[must_use]
 pub fn mix_srgb(base: Color, other: Color, t: f32) -> Color {
     let ch = |a: f32, b: f32| {
@@ -243,8 +215,6 @@ pub fn mix_srgb(base: Color, other: Color, t: f32) -> Color {
     }
 }
 
-/// Elevated card fill matching Strata's translucent surface formula when transparency is enabled,
-/// and preserving rich dark-theme contrast when opaque.
 #[must_use]
 pub fn card_surface(look: &KylverLook) -> Color {
     let bg = look.transparency.opaque(look.kit.c.bg_base);
@@ -265,21 +235,18 @@ pub fn card_surface(look: &KylverLook) -> Color {
     mix_srgb(bg, look.fill.muted, 0.25)
 }
 
-/// Subtle panel and divider border (`alpha(border.subtle, 0.55)`).
 #[must_use]
 pub fn panel_border(look: &KylverLook) -> Color {
     let border = look.border_subtle;
     look.kit.alpha(border, border.a * 0.55)
 }
 
-/// Control outline border (`alpha(border.base, 0.90)`).
 #[must_use]
 pub fn control_border(look: &KylverLook) -> Color {
     let border = look.border_base;
     look.kit.alpha(border, border.a * 0.90)
 }
 
-/// Middle-truncates a long path or string to at most `max_chars` characters using an ellipsis.
 #[must_use]
 pub fn middle_truncate(raw: &str, max_chars: usize) -> String {
     let chars: Vec<char> = raw.chars().collect();
@@ -300,7 +267,6 @@ pub fn middle_truncate(raw: &str, max_chars: usize) -> String {
     out
 }
 
-/// Strata toggle switch (`46×24` track, `20×20` sliding thumb).
 #[must_use]
 pub fn switch_control(
     look: &KylverLook,
@@ -322,7 +288,6 @@ pub fn switch_control(
     )
 }
 
-/// Compact Strata action button (optionally accented).
 #[must_use]
 pub fn action_button(
     look: &KylverLook,
@@ -348,8 +313,6 @@ pub fn action_button(
     .button(look, on_press)
 }
 
-/// Compact Strata danger-toned action button (used for destructive confirmation actions such as
-/// `"Confirm Reset"`).
 #[must_use]
 pub fn danger_action_button(
     look: &KylverLook,
@@ -369,8 +332,6 @@ pub fn danger_action_button(
     .button(look, on_press)
 }
 
-/// Compact square Strata icon-only button for inline list actions (reorder, remove, settings,
-/// edit).
 #[must_use]
 pub fn icon_button(
     look: &KylverLook,
@@ -415,11 +376,6 @@ pub fn icon_button(
     }
 }
 
-/// Styled keycap button for declarative keybind capture on Page 5 (`Keybinds`).
-///
-/// Displays the current chord (e.g. `Mod + Space`), or `"Press keys…"` with an accent focus ring
-/// while `recording == true`. Optionally displays an inline conflict badge when `conflict_label`
-/// is `Some`.
 #[must_use]
 pub fn keybind_capture_button(
     look: &KylverLook,
@@ -444,7 +400,6 @@ pub fn keybind_capture_button(
     )
 }
 
-/// Compact Strata-styled search field with clear button.
 #[must_use]
 pub fn search_field(
     state: &SettingsState,
@@ -478,9 +433,6 @@ impl FieldLabel {
     }
 }
 
-/// Dynamic single-line text input backed by `SettingsState::text_edits` that commits only on
-/// `Enter` or when the companion `"Apply"` button is pressed (avoiding per-keystroke disk/IPC
-/// writes).
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -502,8 +454,6 @@ pub fn keyed_apply_text_field(
     fields::TextField::new(look, field, placeholder, width).apply(edit, current_value, on_commit)
 }
 
-/// Dynamic single-line text input backed by `SettingsState::text_edits` for schema-driven string
-/// fields and system settings.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -528,8 +478,6 @@ pub fn keyed_text_field(
     fields::TextField::new(look, field, placeholder, width).live(edit, current_value, on_commit)
 }
 
-/// Transient draft text input backed by `SettingsState::draft_edits` that also invokes
-/// `on_submit` when the user presses `Enter`.
 #[must_use]
 pub fn keyed_draft_text_field_submit(
     state: &SettingsState,
@@ -544,8 +492,6 @@ pub fn keyed_draft_text_field_submit(
         .submit(state, on_submit)
 }
 
-/// Transient draft text input backed by `SettingsState::draft_edits` (retains typed text across
-/// blur until explicitly committed by an adjacent "Add" button or cleared on reload/reset).
 #[must_use]
 pub fn keyed_draft_text_field(
     state: &SettingsState,
@@ -558,7 +504,6 @@ pub fn keyed_draft_text_field(
     fields::TextField::new(look, FieldLabel::new(draft_key, label), placeholder, width).draft(state)
 }
 
-/// Renders a Strata numeric input with optional `-` / `+` stepper buttons.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -579,7 +524,6 @@ pub fn number_field_el(
     numeric::Field::new(key, label, disabled, binding).spin(look, state, steppers)
 }
 
-/// Renders a paired Strata slider + inline numeric text box.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -604,8 +548,6 @@ pub fn slider_field_el(
     numeric::slider_row(look, slider, input)
 }
 
-/// Dynamic numeric `- value +` stepper control (used for margins, timeouts, insets, and schema
-/// fields without requiring static function pointers).
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -625,8 +567,6 @@ pub fn keyed_number_stepper(
         .stepper(look, disabled, on_change)
 }
 
-/// Dynamic slider + value readout backed by `SettingsState::slider_fields` for bounded schema
-/// `Int`/`Float` controls.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -691,8 +631,6 @@ fn keyed_slider_with_mode(
     field.slider(current, look, commit_on_release, on_change)
 }
 
-/// Interactive multi-monitor arrangement canvas (`w_full`, `h: 210px`) scaling logical monitor
-/// rectangles into draggable tiles with click-to-select and [`snap_monitor_position`] snapping.
 #[must_use]
 pub fn monitor_arrangement_canvas(
     state: &SettingsState,

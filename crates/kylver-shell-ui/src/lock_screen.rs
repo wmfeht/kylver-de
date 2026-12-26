@@ -1,22 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! GPU-free Rune lock screen UI built strictly with [`rune::El`], [`kylver_kit::KylverLook`],
-//! and [`kylver_kit::panel_ui`].
-//!
-//! Renders:
-//! - Blurred/dimmed active wallpaper backdrop (with theme-polarity scrim) or subtle vertical theme
-//!   gradient when wallpaper is unset or video.
-//! - Top status strip (active XKB layout badge, battery pill hidden when `!battery.is_present`,
-//!   and optional compact MPRIS media indicator).
-//! - Hero Clock (`72 px` tabular) & Date (`16 px`).
-//! - Primary output interactive auth card (`420 px`, `panel_card_frame_with_effects`): circular
-//!   avatar/initials + display name & `username@hostname`, masked password input field (`44 px`,
-//!   max 32 dots + caret + inline submit button + verifying indicator), Caps Lock warning pill,
-//!   and error/faillock banner with damped horizontal shake offset.
-//! - Bottom Quick Power Action Pills (Suspend, Reboot, Shutdown — Reboot & Shutdown require a
-//!   second confirmation tap within 4 seconds via inline `"Click again to reboot/shut down"`).
-//! - Secondary outputs showing backdrop + top strip + centered Hero Clock & Date.
-
 use std::f32::consts::PI;
 use std::sync::Arc;
 
@@ -34,29 +17,20 @@ use kylver_shell_core::{
 use kylver_tokens::SemanticTokens;
 use rune::{Color, Cursor, Cx, El, Family, SurfaceFit, TextStyle, col, el, row, spacer, text};
 
-/// Canonical width of the primary output authentication card in logical pixels.
 pub const AUTH_CARD_WIDTH: f32 = 420.0;
 
-/// Canonical height of the masked password input field in logical pixels.
 pub const PASSWORD_FIELD_HEIGHT: f32 = 44.0;
 
-/// Canonical diameter of the circular user avatar or initials badge in logical pixels.
 pub const AVATAR_SIZE_PX: f32 = 56.0;
 
-/// Minimum WCAG non-text / interactive component contrast ratio enforced on dark and light themes.
 pub const MIN_LOCK_CONTRAST_RATIO: f32 = 3.0;
 
-/// Diameter of each masked password dot in logical pixels (sized so 32 dots + caret fit inside
-/// the password field without colliding with the submit button).
 const PASSWORD_DOT_SIZE_PX: f32 = 6.0;
 
-/// Horizontal spacing between masked password dots in logical pixels.
 const PASSWORD_DOT_GAP_PX: f32 = 3.5;
 
-/// Width of the password input caret bar in logical pixels.
 const PASSWORD_CARET_WIDTH_PX: f32 = 2.0;
 
-/// Maximum displayed characters for the compact media track pill before ellipsizing.
 const MAX_MEDIA_LABEL_CHARS: usize = 40;
 
 fn unit_channel(c: f32) -> f32 {
@@ -67,7 +41,6 @@ fn unit_channel(c: f32) -> f32 {
     }
 }
 
-/// Converts a linear light channel in `[0.0, 1.0]` to sRGB.
 fn linear_to_srgb(c: f32) -> f32 {
     let clamped = unit_channel(c);
     if clamped <= 0.003_130_8 {
@@ -77,7 +50,6 @@ fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
-/// Converts an sRGB channel in `[0.0, 1.0]` to linear light.
 fn srgb_to_linear(c: f32) -> f32 {
     let clamped = unit_channel(c);
     if clamped <= 0.04045 {
@@ -87,8 +59,6 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
-/// Composites `fg` over opaque linear `bg` using sRGB alpha blending (matching Rune's render
-/// target compositing) and returns the resulting opaque linear [`Color`].
 #[must_use]
 pub fn composite_srgb_over(fg: Color, bg: Color) -> Color {
     let a = if fg.a.is_finite() {
@@ -108,7 +78,6 @@ pub fn composite_srgb_over(fg: Color, bg: Color) -> Color {
     }
 }
 
-/// Computes the WCAG 2.1 contrast ratio between two opaque linear RGB colors.
 #[must_use]
 pub fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
     let lum = |c: Color| {
@@ -121,9 +90,6 @@ pub fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// Picks a readable foreground ink for an accent-tinted surface that guarantees at least
-/// [`MIN_LOCK_CONTRAST_RATIO`] (`3.0:1`) WCAG contrast across `rest_fill`, `hover_fill`, and
-/// `press_fill` composited over `backdrop`.
 #[must_use]
 pub fn readable_accent_ink(
     look: &KylverLook,
@@ -142,8 +108,6 @@ pub fn readable_accent_ink(
     )
 }
 
-/// Picks a readable foreground ink starting from `preferred` and falling back to theme inks or
-/// black/white to guarantee at least [`MIN_LOCK_CONTRAST_RATIO`] (`3.0:1`) across all states.
 #[must_use]
 pub fn readable_ink_for_preferred(
     look: &KylverLook,
@@ -201,80 +165,43 @@ pub fn readable_ink_for_preferred(
     }
 }
 
-/// Contrast-verified semantic color palette derived from [`KylverLook`] for [`LockScreenView`].
 #[derive(Clone, Copy, Debug)]
 pub struct LockScreenPalette {
-    /// Gradient top stop when no wallpaper image is active.
     pub gradient_top: Color,
-    /// Gradient bottom stop (accent-tinted `bg_base`) when no wallpaper image is active.
     pub gradient_bottom: Color,
-    /// Translucent scrim composited over blurred wallpapers to protect clock & pill contrast.
     pub wallpaper_scrim: Color,
-    /// Effective opaque backdrop reference color used for contrast computation.
     pub effective_backdrop: Color,
-    /// Hero clock primary ink (verified >= 3.0:1 against backdrop).
     pub hero_clock_ink: Color,
-    /// Hero date subtitle ink (verified >= 3.0:1 against backdrop).
     pub hero_date_ink: Color,
-    /// Translucent pill fill for top status strip and bottom quick power pills.
     pub pill_bg: Color,
-    /// Hover fill for interactive pills.
     pub pill_hover: Color,
-    /// Press fill for interactive pills.
     pub pill_press: Color,
-    /// Border hairline for status and power pills.
     pub pill_border: Color,
-    /// Primary foreground ink on pills (verified >= 3.0:1).
     pub pill_ink: Color,
-    /// Muted foreground ink on pills (verified >= 3.0:1).
     pub pill_muted_ink: Color,
-    /// Card surface backdrop reference color.
     pub card_bg: Color,
-    /// Password input field fill (`layer_01`).
     pub field_bg: Color,
-    /// Focused password field border.
     pub field_border: Color,
-    /// Error password field border.
     pub field_error_border: Color,
-    /// Masked password dot & text ink (verified >= 3.0:1 against `field_bg`).
     pub field_ink: Color,
-    /// Placeholder ink in password input field (verified >= 3.0:1 against `field_bg`).
     pub field_placeholder_ink: Color,
-    /// Avatar initials tile fill (accent-tinted).
     pub avatar_bg: Color,
-    /// Avatar initials ink (verified >= 3.0:1 against `avatar_bg`).
     pub avatar_ink: Color,
-    /// Inline submit button rest fill.
     pub submit_bg: Color,
-    /// Inline submit button hover fill.
     pub submit_hover: Color,
-    /// Inline submit button press fill.
     pub submit_press: Color,
-    /// Inline submit button border.
     pub submit_border: Color,
-    /// Inline submit button arrow ink (verified >= 3.0:1).
     pub submit_ink: Color,
-    /// Caps Lock warning pill fill.
     pub warning_bg: Color,
-    /// Caps Lock warning pill border.
     pub warning_border: Color,
-    /// Caps Lock warning pill ink (verified >= 3.0:1).
     pub warning_ink: Color,
-    /// Error / lockout banner fill.
     pub error_bg: Color,
-    /// Error / lockout banner border.
     pub error_border: Color,
-    /// Error / lockout banner ink (verified >= 3.0:1).
     pub error_ink: Color,
-    /// Armed destructive power pill fill (second tap confirmation).
     pub confirm_bg: Color,
-    /// Armed destructive power pill hover fill.
     pub confirm_hover: Color,
-    /// Armed destructive power pill press fill.
     pub confirm_press: Color,
-    /// Armed destructive power pill border.
     pub confirm_border: Color,
-    /// Armed destructive power pill ink (verified >= 3.0:1).
     pub confirm_ink: Color,
 }
 
@@ -388,7 +315,6 @@ fn alert_colors(
 }
 
 impl LockScreenPalette {
-    /// Derives a contrast-checked [`LockScreenPalette`] from `look`.
     #[must_use]
     pub fn from_look(look: &KylverLook) -> Self {
         let kit = &look.kit;
@@ -462,8 +388,6 @@ impl LockScreenPalette {
     }
 }
 
-/// Returns a [`LockFontSetupFn`] that registers Kylver's discovered UI, mono, and Nerd fonts on
-/// each per-output lock screen [`rune::Runtime`].
 #[must_use]
 pub fn lock_screen_font_setup() -> LockFontSetupFn {
     Arc::new(|runtime, tokens: &SemanticTokens| {
@@ -472,13 +396,11 @@ pub fn lock_screen_font_setup() -> LockFontSetupFn {
     })
 }
 
-/// Top-level Rune view function passed to [`kylver_shell_core::NativeSessionLocker::with_view`].
 #[must_use]
 pub fn lock_screen_view(state: &LockSurfaceState, _cx: &mut Cx<LockSurfaceState>) -> El {
     LockScreenView::render(state)
 }
 
-/// Stateless Rune builder for Kylver's native GPU-free lock screen UI.
 pub struct LockScreenView;
 
 struct AuthCardStyle<'a> {
@@ -496,9 +418,6 @@ struct MediaControlSpec {
 }
 
 impl LockScreenView {
-    /// Builds the complete lock screen [`El`] tree for `state` using [`KylverLook`] derived from
-    /// `state.tokens` (and optional inherited `state.decoration` when
-    /// `state.tokens.effects.shell_inherit_decorations` is enabled).
     #[must_use]
     pub fn render(state: &LockSurfaceState) -> El {
         let mut look = KylverLook::from_tokens(&state.tokens);
@@ -516,7 +435,6 @@ impl LockScreenView {
         Self::render_with_look(state, &look)
     }
 
-    /// Builds the complete lock screen [`El`] tree for `state` using an explicit [`KylverLook`].
     #[must_use]
     pub fn render_with_look(state: &LockSurfaceState, look: &KylverLook) -> El {
         let pal = LockScreenPalette::from_look(look);

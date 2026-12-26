@@ -1,12 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
-
--- Default `kylver.master` layout plugin.
--- Places the primary tiled window in the left master column (`ctx.master_ratio`), stacks remaining
--- tiled windows vertically on the right according to each window's relative `weight`, and layers
--- pinned floating windows cleanly above the tiled layer.
-
 type Rect = {
 	x: number,
 	y: number,

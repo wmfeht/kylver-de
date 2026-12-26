@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! MPRIS2 media player service (`org.mpris.MediaPlayer2.*`) over `zbus` with bounded remote
-//! album-art caching.
-
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,33 +21,22 @@ pub use artwork::{is_remote_art_url, remote_art_cache_path};
 
 type MediaChangeCallback = Arc<dyn Fn(MediaSnapshot) + Send + Sync>;
 
-/// Well-known D-Bus name prefix for MPRIS2 media players.
 pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
-/// Standard MPRIS2 D-Bus object path.
 pub const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
-/// Root MPRIS2 D-Bus interface name.
 pub const MPRIS_ROOT_INTERFACE: &str = "org.mpris.MediaPlayer2";
-/// MPRIS2 Player D-Bus interface name.
 pub const MPRIS_PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
-/// Sentinel `mpris:trackid` object path defined by the MPRIS2 specification when no track is
-/// active.
 pub const MPRIS_NO_TRACK_ID: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
 
-/// Canonical MPRIS2 `PlaybackStatus`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PlaybackStatus {
-    /// Player is actively playing media.
     Playing,
-    /// Player is paused.
     Paused,
-    /// Player is stopped or idle.
     #[default]
     Stopped,
 }
 
 impl PlaybackStatus {
-    /// Parses an MPRIS `PlaybackStatus` string.
     #[must_use]
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -69,60 +55,37 @@ impl PlaybackStatus {
     }
 }
 
-/// Snapshot of a single discovered MPRIS2 media player.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MprisPlayer {
-    /// Full D-Bus name (e.g. `org.mpris.MediaPlayer2.spotify`).
     pub bus_name: String,
-    /// Short stable identifier derived from `bus_name` (e.g. `spotify`).
     pub key: String,
-    /// Human-readable `Identity` property (e.g. `"Spotify"`).
     pub identity: String,
-    /// Optional `.desktop` basename (`org.mpris.MediaPlayer2.DesktopEntry`, e.g. `"spotify"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_entry: Option<String>,
-    /// D-Bus connection owner Unix PID resolved via `org.freedesktop.DBus.GetConnectionUnixProcessID`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_pid: Option<u32>,
-    /// Current playback state.
     pub playback_status: PlaybackStatus,
-    /// Current track title (`xesam:title`).
     pub title: String,
-    /// Current track artist(s) (`xesam:artist`).
     pub artist: String,
-    /// Current album name (`xesam:album`).
     pub album: String,
-    /// Resolved local artwork URI (`file://...`) or `None` while pending/absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub art_url: Option<String>,
-    /// Current track D-Bus object path (`mpris:trackid`), if advertised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_id: Option<String>,
-    /// Track duration in microseconds (`mpris:length`), if known and positive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_us: Option<u64>,
-    /// Cached playback position in microseconds (`org.mpris.MediaPlayer2.Player.Position`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_us: Option<u64>,
-    /// Unix epoch timestamp in milliseconds when `position_us` was last observed or updated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_updated_at_ms: Option<u64>,
-    /// Whether the player accepts `Play`.
     pub can_play: bool,
-    /// Whether the player accepts `Pause`.
     pub can_pause: bool,
-    /// Whether the player accepts `Next`.
     pub can_go_next: bool,
-    /// Whether the player accepts `Previous`.
     pub can_go_previous: bool,
-    /// Whether the player accepts `Seek` and `SetPosition` (`CanSeek`).
     #[serde(default)]
     pub can_seek: bool,
-    /// Whether the player accepts transport controls.
     pub can_control: bool,
-    /// `true` for multiplexer/proxy players such as `playerctld`.
     pub is_proxy: bool,
-    /// `true` when matched against a running PipeWire audio playback stream.
     pub has_active_audio_stream: bool,
 }
 
@@ -131,15 +94,12 @@ impl MprisPlayer {
         self.key == key || self.bus_name == key
     }
 
-    /// Returns `true` if the player exposes at least a non-empty track title or artist.
     #[must_use]
     pub fn has_metadata(&self) -> bool {
         !self.title.trim().is_empty() || !self.artist.trim().is_empty()
     }
 }
 
-/// Clamps a signed MPRIS2 microsecond position to `0..=length_us` when `length_us` is known,
-/// or `>= 0` otherwise.
 #[must_use]
 pub fn clamp_position_us(position_us: i64, length_us: Option<u64>) -> u64 {
     let non_neg = u64::try_from(position_us).unwrap_or(0);
@@ -149,8 +109,6 @@ pub fn clamp_position_us(position_us: i64, length_us: Option<u64>) -> u64 {
     }
 }
 
-/// Computes the signed microsecond delta (`clamped_target_us - current_position_us`) for falling
-/// back from absolute `SetPosition` to relative `Seek`.
 #[must_use]
 pub fn compute_seek_offset_us(clamped_target_us: u64, current_position_us: Option<u64>) -> i64 {
     let current = current_position_us.unwrap_or(0);
@@ -162,8 +120,6 @@ pub fn compute_seek_offset_us(clamped_target_us: u64, current_position_us: Optio
     }
 }
 
-/// Applies a signed microsecond `offset_us` to `current_position_us` (treating `None` as `0`)
-/// and clamps the result to `0..=length_us` when duration is known (or `>= 0` otherwise).
 #[must_use]
 pub fn apply_relative_seek_us(
     current_position_us: Option<u64>,
@@ -182,9 +138,6 @@ pub fn apply_relative_seek_us(
     }
 }
 
-/// Estimates a player's current playback position at `now_ms`, advancing `position_us` by
-/// elapsed milliseconds while `playback_status == PlaybackStatus::Playing` and clamping to
-/// `0..=length_us` when duration is known.
 #[must_use]
 pub fn estimate_current_position_us(
     position_us: Option<u64>,
@@ -216,22 +169,16 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Aggregated MPRIS2 media state exposed through [`crate::ShellSnapshot`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaSnapshot {
-    /// Whether the session D-Bus MPRIS watcher is active.
     pub available: bool,
-    /// Key of the active/selected player, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_key: Option<String>,
-    /// Currently active/selected player snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<MprisPlayer>,
-    /// All discovered players in priority order.
     pub players: Vec<MprisPlayer>,
 }
 
-/// Derives the short player key from an `org.mpris.MediaPlayer2.*` bus name.
 #[must_use]
 pub fn player_key_from_bus_name(bus_name: &str) -> String {
     bus_name
@@ -240,15 +187,12 @@ pub fn player_key_from_bus_name(bus_name: &str) -> String {
         .to_owned()
 }
 
-/// Returns `true` if `bus_name` belongs to an MPRIS proxy/multiplexer that should be deprioritized
-/// behind real players (e.g. `playerctld`).
 #[must_use]
 pub fn is_proxy_player(bus_name: &str) -> bool {
     let lower = bus_name.to_ascii_lowercase();
     lower.contains("playerctld") || lower.contains("plasma-browser-integration")
 }
 
-/// Returns `true` when `player` matches any active PipeWire playback application name.
 #[must_use]
 pub fn matches_active_audio_stream(player: &MprisPlayer, active_audio_apps: &[String]) -> bool {
     if active_audio_apps.is_empty() {
@@ -275,12 +219,6 @@ fn overlaps(app: &str, player: &str) -> bool {
     app.contains(player) || player.contains(app)
 }
 
-/// Sorts MPRIS players by priority:
-/// 1. Real players ahead of proxies (`playerctld`).
-/// 2. Active `Playing` > `Paused` > `Stopped`.
-/// 3. Players with an active PipeWire playback stream ahead of silent ones.
-/// 4. Players with non-empty metadata (`title` or `artist`).
-/// 5. Deterministic tie-breaker by `key`.
 #[must_use]
 pub fn rank_players(players: &[MprisPlayer], active_audio_apps: &[String]) -> Vec<MprisPlayer> {
     let mut ranked: Vec<MprisPlayer> = players
@@ -315,7 +253,6 @@ pub fn rank_players(players: &[MprisPlayer], active_audio_apps: &[String]) -> Ve
     ranked
 }
 
-/// Selects the active player from a ranked list, honoring manual `selected_key` when still present.
 #[must_use]
 pub fn choose_active_player(
     ranked: &[MprisPlayer],
@@ -438,20 +375,17 @@ struct MediaServiceInner {
     on_change: Mutex<Option<MediaChangeCallback>>,
 }
 
-/// Reactive MPRIS2 service tracking all desktop media players and routing transport commands.
 #[derive(Clone)]
 pub struct MediaService {
     inner: Arc<MediaServiceInner>,
 }
 
 impl MediaService {
-    /// Creates an offline [`MediaService`] without connecting to D-Bus.
     #[must_use]
     pub fn offline() -> Self {
         Self::offline_with_cache_dir(default_art_cache_dir())
     }
 
-    /// Creates an offline [`MediaService`] backed by an explicit album art cache directory.
     #[must_use]
     pub fn offline_with_cache_dir(art_cache_dir: PathBuf) -> Self {
         Self {
@@ -542,10 +476,6 @@ impl MediaService {
         }
     }
 
-    /// Applies an incoming MPRIS2 `Seeked(position_us)` signal from D-Bus `sender` (either a
-    /// tracked unique bus name such as `:1.42` or a well-known `org.mpris.MediaPlayer2.*` bus
-    /// name), clamping to `0..=length_us`, updating `position_updated_at_ms`, and notifying any
-    /// registered change listener when the snapshot changes.
     pub fn apply_seeked_signal(
         &self,
         sender: &str,
@@ -566,7 +496,6 @@ impl MediaService {
         updated
     }
 
-    /// Returns a cloned copy of the latest [`MediaSnapshot`].
     #[must_use]
     pub fn snapshot(&self) -> MediaSnapshot {
         self.inner
@@ -577,7 +506,6 @@ impl MediaService {
             .clone()
     }
 
-    /// Replaces the tracked players directly (useful for headless tests).
     pub fn set_players(&self, players: Vec<MprisPlayer>, available: bool) -> MediaSnapshot {
         let mut guard = self
             .inner
@@ -594,8 +522,6 @@ impl MediaService {
         guard.snapshot.clone()
     }
 
-    /// Updates active PipeWire playback app names used to boost actively outputting MPRIS players.
-    /// Returns `Some(MediaSnapshot)` if the ranking or active player changed.
     pub fn set_active_audio_apps(&self, apps: Vec<String>) -> Option<MediaSnapshot> {
         let mut guard = self
             .inner
@@ -613,10 +539,6 @@ impl MediaService {
         }
     }
 
-    /// Manually selects a player by `key` or `bus_name`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if no matching player exists.
     pub fn select_player(&self, key: &str) -> Result<MediaSnapshot, ServiceError> {
         let (snapshot, changed) = {
             let mut guard = self
@@ -641,13 +563,11 @@ impl MediaService {
         Ok(snapshot)
     }
 
-    /// Cycles the manually selected player forward through the ranked player list.
     #[must_use]
     pub fn source_next(&self) -> MediaSnapshot {
         self.cycle_source(1)
     }
 
-    /// Cycles the manually selected player backward through the ranked player list.
     #[must_use]
     pub fn source_previous(&self) -> MediaSnapshot {
         self.cycle_source(-1)
@@ -712,94 +632,45 @@ impl MediaService {
         Ok(())
     }
 
-    /// Toggles playback (`PlayPause`) on the active player.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if no player is active or D-Bus rejects the call.
     pub async fn play_pause(&self) -> Result<(), ServiceError> {
         self.invoke_player_method("PlayPause").await
     }
 
-    /// Toggles playback (`PlayPause`) on a specific player bus name.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if D-Bus is disconnected or rejects the call.
     pub async fn play_pause_on(&self, bus_name: &str) -> Result<(), ServiceError> {
         self.invoke_player_method_on(bus_name.to_owned(), "PlayPause")
             .await
     }
 
-    /// Starts playback (`Play`) on the active player.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if no player is active or D-Bus rejects the call.
     pub async fn play(&self) -> Result<(), ServiceError> {
         self.invoke_player_method("Play").await
     }
 
-    /// Pauses playback (`Pause`) on the active player.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if no player is active or D-Bus rejects the call.
     pub async fn pause(&self) -> Result<(), ServiceError> {
         self.invoke_player_method("Pause").await
     }
 
-    /// Stops playback (`Stop`) on the active player.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if no player is active or D-Bus rejects the call.
     pub async fn stop(&self) -> Result<(), ServiceError> {
         self.invoke_player_method("Stop").await
     }
 
-    /// Skips to the next track (`Next`) on the active player.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if no player is active or D-Bus rejects the call.
     pub async fn next(&self) -> Result<(), ServiceError> {
         self.invoke_player_method("Next").await
     }
 
-    /// Skips to the next track (`Next`) on a specific player bus name.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if D-Bus is disconnected or rejects the call.
     pub async fn next_on(&self, bus_name: &str) -> Result<(), ServiceError> {
         self.invoke_player_method_on(bus_name.to_owned(), "Next")
             .await
     }
 
-    /// Skips to the previous track (`Previous`) on the active player.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if no player is active or D-Bus rejects the call.
     pub async fn previous(&self) -> Result<(), ServiceError> {
         self.invoke_player_method("Previous").await
     }
 
-    /// Skips to the previous track (`Previous`) on a specific player bus name.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if D-Bus is disconnected or rejects the call.
     pub async fn previous_on(&self, bus_name: &str) -> Result<(), ServiceError> {
         self.invoke_player_method_on(bus_name.to_owned(), "Previous")
             .await
     }
 
-    /// Seeks the active player to an absolute playback position in microseconds.
-    ///
-    /// Clamps `position_us` to `0..=length_us` when track duration is known (or `>= 0` otherwise).
-    /// When `track_id` is a valid D-Bus object path, invokes
-    /// `org.mpris.MediaPlayer2.Player.SetPosition(track_id, clamped_position_us)`; if `track_id`
-    /// is absent/invalid or the player rejects `SetPosition`, falls back to relative
-    /// `Seek(clamped_target - current_position_us)`. Updates cached `position_us` and
-    /// `position_updated_at_ms` and notifies registered change listeners on success.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Dbus`] if no player is active, the service is offline, or D-Bus
-    /// rejects the call; returns [`ServiceError::InvalidArgs`] if the active player reports
-    /// `can_seek == false`.
     pub async fn set_position(&self, position_us: i64) -> Result<(), ServiceError> {
         let active = self
             .snapshot()
@@ -874,17 +745,6 @@ impl MediaService {
         Ok(())
     }
 
-    /// Seeks the active player by a relative signed offset in microseconds (`Seek(offset_us)`).
-    ///
-    /// After `Seek` succeeds, queries the authoritative `Position` property when supported; if
-    /// reading `Position` fails and no concurrent `Seeked` signal updated the player in the
-    /// meantime, writes an elapsed-time-adjusted estimate clamped to `0..=length_us` (or `>= 0`)
-    /// and notifies registered change listeners.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Dbus`] if no player is active, the service is offline, or D-Bus
-    /// rejects the call; returns [`ServiceError::InvalidArgs`] if the active player reports
-    /// `can_seek == false`.
     pub async fn seek(&self, offset_us: i64) -> Result<(), ServiceError> {
         let active = self
             .snapshot()
@@ -930,15 +790,6 @@ impl MediaService {
         Ok(())
     }
 
-    /// Performs a lightweight on-demand `org.mpris.MediaPlayer2.Player.Position` property read for
-    /// the active player, updating cached `position_us` and `position_updated_at_ms` and notifying
-    /// listeners on change.
-    ///
-    /// In offline mode (no active session D-Bus connection), returns the cached `position_us`
-    /// without performing any D-Bus I/O. Returns `Ok(None)` when no player is active.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Dbus`] if reading `Position` over D-Bus fails.
     pub async fn refresh_position(&self) -> Result<Option<u64>, ServiceError> {
         let Some(active) = self.snapshot().active else {
             return Ok(None);

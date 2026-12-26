@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Dispatch on readiness or service deadlines, independently of the nested frame clock.
-
 mod schedule;
 
 use super::{
@@ -29,12 +27,9 @@ use winit::{
     window::WindowId as WinitWindowId,
 };
 
-/// Target frame pacing interval for the nested development event loop (~60 Hz).
 const NESTED_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const ACCEPTS_PER_LISTENER: usize = 32;
 
-/// Per-turn `winit` [`ApplicationHandler`] collecting translated [`NestedEvent`]s via
-/// [`EventLoopExtPumpEvents::pump_app_events`].
 struct FrameEventCollector<'a> {
     adapter: &'a mut NestedInputAdapter,
     start_time: Instant,
@@ -409,9 +404,6 @@ impl NestedBackend {
     }
 }
 
-/// Computes the earliest wakeup interval for the nested event loop across the base frame pace
-/// and all optional subsystem deadlines (capture, shell supervisor, XWayland, Night Light,
-/// `ext-idle-notify-v1`, `logind`, and locker backoff).
 #[must_use]
 pub(super) fn compute_nested_wait_interval(
     base: Duration,

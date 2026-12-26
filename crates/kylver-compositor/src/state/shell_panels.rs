@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shell panel lifecycle, exclusive zones, capture-overlay seat prep, keyboard focus handoff,
-//! headless frame acknowledgements, and panel hit testing on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{Action, OutputId, OutputInsets};
@@ -26,9 +23,6 @@ use crate::{
 
 use super::KylverState;
 
-/// Hit-tests `panel` in output-local logical coordinates against both its geometry and `wl_region`
-/// input region (in surface-local logical coordinates), so an empty `wl_region` makes the panel
-/// click-through.
 #[must_use]
 pub(crate) fn shell_panel_contains_input_point(
     panel: &ShellPanelRecord,
@@ -83,8 +77,6 @@ fn ack_frame_if_alive(
 }
 
 impl KylverState {
-    /// Removes a destroyed or disconnected shell panel and synchronizes exclusive zones, keyboard
-    /// focus, and state snapshots.
     pub fn remove_shell_panel(&mut self, id: PanelId) {
         let Some(removed) = self.shell.remove_panel(id) else {
             return;
@@ -128,9 +120,6 @@ impl KylverState {
         }
     }
 
-    /// Recomputes per-output exclusive zone insets from visible `kylver-shell` panels (or restores
-    /// [`Self::default_top_inset`] when no shell panels are mounted) and dispatches
-    /// [`Action::SetOutputInsets`] for every output whose insets changed.
     pub fn sync_shell_exclusive_zone(&mut self) {
         let output_ids: Vec<OutputId> = self.core.outputs().keys().copied().collect();
         if output_ids.is_empty() {
@@ -172,9 +161,6 @@ impl KylverState {
         self.popups.cleanup();
     }
 
-    /// Releases any active compositor window grab, client pointer/popup/DnD grab, pointer
-    /// constraint, overview pan drag, or multi-finger gesture right before an exclusive overlay
-    /// panel (`capture-overlay`, `hdr-popover`, `launcher`, `luau-modal`) takes interactive focus.
     pub(crate) fn prepare_seat_for_exclusive_overlay(&mut self, time_ms: u32) {
         let serial = SERIAL_COUNTER.next_serial();
         self.overview_pan_drag = false;
@@ -220,9 +206,6 @@ impl KylverState {
         }
     }
 
-    /// Synchronizes seat keyboard focus with active `ext-session-lock-v1` lock surfaces while
-    /// locked, or visible `kylver-shell` panels requesting [`KeyboardInteractivity::Exclusive`],
-    /// restoring managed window focus when none are visible.
     pub fn sync_shell_keyboard_focus(&mut self) {
         if self.core.is_locked() {
             self.sync_lock_keyboard_focus();
@@ -244,9 +227,6 @@ impl KylverState {
         keyboard.set_focus(self, target, serial);
     }
 
-    /// Immediately acknowledges any pending `commit_frame`s with `frame_done` for both
-    /// `kylver_shell_panel_v1` and `kylver_rune_surface_v1` when no GPU `MemfdPanelHost` is
-    /// available (headless or fallback mode).
     pub fn ack_headless_shell_frames(&mut self) {
         let mut shell_acked = false;
         for panel in self.shell.panels_mut() {
@@ -303,8 +283,6 @@ impl KylverState {
         any
     }
 
-    /// Resolves the [`ManagedOutput`] hosting `panel` (its permanent or transient pinned output
-    /// if set, otherwise the currently focused or primary output).
     #[must_use]
     pub fn panel_output(&self, panel: &ShellPanelRecord) -> Option<&ManagedOutput> {
         panel
@@ -314,8 +292,6 @@ impl KylverState {
             .or_else(|| self.primary_output())
     }
 
-    /// Hit-tests visible `kylver-shell` panels front-to-back (`Overlay` -> `Top` -> `Bar` ->
-    /// `Bottom` -> `Background`) at the current global logical pointer position.
     #[must_use]
     pub fn shell_panel_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
         self.shell_panel_under_pointer_in_layers(0, 4)

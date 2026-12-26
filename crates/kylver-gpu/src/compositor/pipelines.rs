@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared scene and color-matrix pipeline layouts, samplers and dynamic uniform slabs.
-
 use std::num::NonZeroU64;
 
 use super::hdr_output::HDR_OUTPUT_WGSL;

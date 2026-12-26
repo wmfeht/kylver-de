@@ -32,8 +32,6 @@ impl BlurCommit for SliderFieldState {
 }
 
 impl SettingsState {
-    /// Returns `true` when any text or numeric input inside Settings currently holds keyboard
-    /// focus.
     #[must_use]
     pub fn has_focused_text_input(&self) -> bool {
         self.query_focused()
@@ -83,8 +81,6 @@ impl SettingsState {
             || self.shadow_offset_y.focused()
     }
 
-    /// Commits numeric inputs when they lose focus, ticks any active display-revert countdown,
-    /// drains async font discovery, and pushes pending font-family updates.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let mut changed = font_picker::drain_loaded(self, tx);
         changed |= self.drain_bluetooth_completions();

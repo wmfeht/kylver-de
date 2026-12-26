@@ -16,15 +16,6 @@ enum AutoSyncDecision {
 }
 
 impl SyncService {
-    /// Dispatches a protocol [`SyncCommand`] (from `ControlRequest::Sync`) and serializes the
-    /// structured response DTO to [`serde_json::Value`].
-    ///
-    /// Validates semantic invariants via [`SyncCommand::validate`] first (for example rejecting
-    /// global `SetTone { target: None, tone: SyncToneOverride::Inherit }`).
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] on invalid command arguments or semantic invariant
-    /// violations, [`ServiceError::Config`] for unknown targets, or underlying execution errors.
     pub fn handle_ipc_command(
         &self,
         cmd: &SyncCommand,

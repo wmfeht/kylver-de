@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Convert semantic channels once for both the public look and Rune's widget palette.
 use super::{
     BASE_RADIUS, Families, Fills, KylverLook, Ramp, Space, SurfaceEffects, Transparency,
     scale_radii,
@@ -189,7 +188,6 @@ impl LookColors {
 }
 
 impl KylverLook {
-    /// Derives a complete [`KylverLook`] from [`SemanticTokens`] and explicit window focus state.
     #[must_use]
     pub fn from_tokens_with_focus(tokens: &SemanticTokens, focused: bool) -> Self {
         let norm = tokens.clone().normalized();

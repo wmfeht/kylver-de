@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Notification hyperlink validation.
-
 use super::MAX_URL_LEN;
 
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &[u8]) -> Option<&'a str> {
@@ -10,9 +8,6 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &[u8]) -> Option<&'a s
         .then(|| &s[prefix.len()..])
 }
 
-/// Validates a notification hyperlink URL against a strict ASCII allowlist (`http`, `https`,
-/// `mailto` only), rejecting userinfo `@` on HTTP(S), control characters, whitespace, backslashes,
-/// encoded traversal segments, and obfuscated numeric IPv4 hosts.
 #[must_use]
 pub fn validate_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();

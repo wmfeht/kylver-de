@@ -3,11 +3,6 @@
 use super::*;
 
 impl ExtensionManager {
-    /// Fans out a topic event only to extensions subscribed to `topic`, returning notified
-    /// extension IDs.
-    ///
-    /// A module-level `on_event(state, topic, payload)` hook may explicitly return `false` when
-    /// the event produced no visual/state change, suppressing redundant bar cache invalidation.
     pub fn deliver_event(&mut self, topic: &str, payload: serde_json::Value) -> Vec<String> {
         let mut notified = Vec::new();
 
@@ -25,16 +20,10 @@ impl ExtensionManager {
         notified
     }
 
-    /// Alias for [`Self::deliver_event`].
     pub fn on_event(&mut self, topic: &str, payload: serde_json::Value) -> Vec<String> {
         self.deliver_event(topic, payload)
     }
 
-    /// Fires any due local timers scheduled through `shell.timer.*` (when the active
-    /// [`HostBridge`] delegates timer scheduling to [`ExtensionManager`]) whose deadline is at or
-    /// before `now`.
-    ///
-    /// Returns the deduplicated list of extension IDs whose handlers ran.
     pub fn tick_timers(&mut self, now: Instant) -> Vec<String> {
         let due = {
             let mut queue = self
@@ -74,7 +63,6 @@ impl ExtensionManager {
     }
 }
 
-/// Delivers `topic`/`payload` to `ext`, returning `(cache_changed, timed_out)`.
 pub(super) fn deliver_event_to_instance(
     ext: &mut ExtensionInstance,
     topic: &str,

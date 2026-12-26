@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust XDG recently-used files parser (`~/.local/share/recently-used.xbel`).
-//!
-//! Reads the standard Freedesktop XBEL bookmark file written by desktop applications, verifying
-//! local paths exist on disk and formatting relative timestamps + `~/` parent paths.
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,7 +33,6 @@ impl RecentFilesStatus {
     }
 }
 
-/// Discovers the standard XDG `recently-used.xbel` location.
 #[must_use]
 pub fn default_recent_xbel_path() -> PathBuf {
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
@@ -50,7 +44,6 @@ pub fn default_recent_xbel_path() -> PathBuf {
     home.join(".local/share/recently-used.xbel")
 }
 
-/// Loads up to `limit` newest existing local recent files from `xbel_path`.
 #[must_use]
 pub fn load_recent_files(xbel_path: &Path, limit: usize) -> Vec<RecentFile> {
     load_recent_files_with_status(xbel_path, limit).0
@@ -150,9 +143,6 @@ fn strip_leading_newline(suffix: &str) -> &str {
         .unwrap_or(suffix)
 }
 
-/// Parses raw XBEL XML content into up to `limit` newest [`RecentFile`] entries.
-///
-/// When `check_exists` is `true`, entries whose paths do not currently exist on disk are skipped.
 #[must_use]
 pub fn parse_recent_xbel(
     raw: &str,
@@ -282,8 +272,6 @@ impl Bookmark<'_> {
     }
 }
 
-/// Single-pass XML entity decoder supporting standard named entities and decimal/hex numeric
-/// character references without double-unescaping (e.g. `&amp;lt;` decodes to literal `&lt;`).
 fn unescape_xml(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -397,8 +385,6 @@ fn now_unix_seconds() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Parses an RFC-3339 / ISO-8601 timestamp (`YYYY-MM-DD[Tt ]HH:MM:SS(.frac)?(Z|z|±HH:MM)`) into
-/// Unix seconds.
 #[must_use]
 pub fn parse_iso8601_unix(input: &str) -> Option<i64> {
     let bytes = input.trim().as_bytes();
@@ -498,7 +484,6 @@ impl CivilDate {
         }
     }
 
-    /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
     fn days_since_epoch(self) -> i64 {
         let Self { year, month, day } = self;
         let y = if month <= 2 { year - 1 } else { year };
@@ -539,8 +524,6 @@ impl CivilDate {
     }
 }
 
-/// Formats a compact relative timestamp (`just now`, `12 min ago`, `1h ago`, `yesterday`, `Mon`,
-/// `Oct 13`).
 #[must_use]
 pub fn format_relative_time(timestamp: i64, now: i64) -> String {
     if timestamp <= 0 || now <= 0 {

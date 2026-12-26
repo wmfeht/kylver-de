@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared disclosure behavior for the Extensions and App Sync plugin lists.
-
 use kylver_kit::{IconName, KylverLook};
 use rune::{Color, Cursor, El, TextEdit, Tx, col, row, text};
 use rune_kit::headless::Disclosure;
@@ -10,7 +8,6 @@ use crate::controls::row_desc_font;
 use crate::schema_form::SchemaFormTarget;
 use crate::state::SettingsState;
 
-/// Search can reveal a field without replacing the user's unfiltered selection.
 pub(super) fn expanded_id<'a>(
     visible: impl Iterator<Item = &'a str>,
     selected: Option<&str>,
@@ -35,7 +32,6 @@ pub(super) struct PluginRow<'a> {
 }
 
 impl PluginRow<'_> {
-    /// Clip new controls as the row grows so they cannot overlap the next plugin.
     pub fn container(look: &KylverLook, expanded: bool) -> El {
         col()
             .w_full()

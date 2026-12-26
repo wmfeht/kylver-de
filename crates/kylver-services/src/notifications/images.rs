@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Strict memory-safe notification image & icon resolution.
-//!
-//! Enforces Freedesktop `image-data` bounds before allocation, immediately downsamples inline RGBA
-//! buffers to bounded `<= 128px` thumbnails (`<= 64 KiB`), validates `image-path` / `file://`
-//! paths against traversal and sensitive system trees, snapshots ephemeral `/tmp` files on
-//! arrival, and shares [`XdgIconCache`] with the tray service.
-
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
@@ -21,62 +14,38 @@ use crate::icon_lookup::{
     parse_icon_file_uri,
 };
 
-/// Maximum accepted width or height (in pixels) for D-Bus `image-data` hints.
 pub const MAX_IMAGE_DATA_DIM: u32 = 2048;
-/// Maximum accepted raw byte payload (16 MiB) for D-Bus `image-data` hints or local image files.
 pub const MAX_IMAGE_DATA_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum edge length (in pixels) for downsampled in-memory toast thumbnails (`<= 64 KiB` RGBA).
 pub const MAX_THUMBNAIL_DIM: u32 = 128;
 const MAX_EPHEMERAL_COPY_BYTES: usize = 512 * 1024;
 const MAX_EPHEMERAL_CACHE_FILES: usize = 64;
 
-/// Bounded downsampled RGBA8888 thumbnail carried by live [`super::ActiveToast`] cards.
-///
-/// Never stored inside persistent notification history entries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationImageData {
-    /// Thumbnail width in pixels (`<= MAX_THUMBNAIL_DIM`).
     pub width: u32,
-    /// Thumbnail height in pixels (`<= MAX_THUMBNAIL_DIM`).
     pub height: u32,
-    /// Tightly packed RGBA8888 pixel buffer (`width * height * 4` bytes).
     pub rgba: Arc<[u8]>,
 }
 
-/// Raw Freedesktop `image-data` / `image_data` / `icon_data` D-Bus tuple `(iiibiiay)`.
 #[derive(Clone, Debug)]
 pub struct RawImageData {
-    /// Image width in pixels.
     pub width: i32,
-    /// Image height in pixels.
     pub height: i32,
-    /// Byte stride between consecutive scanlines.
     pub rowstride: i32,
-    /// Whether an alpha channel is present.
     pub has_alpha: bool,
-    /// Bits per color sample (must be `8`).
     pub bits_per_sample: i32,
-    /// Number of channels (`3` for RGB, `4` for RGBA).
     pub channels: i32,
-    /// Raw pixel payload bytes.
     pub data: Vec<u8>,
 }
 
-/// Resolved visual assets for an incoming notification.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedNotificationImages {
-    /// Bounded `<= 128px` RGBA thumbnail (from `image-data` or snapshotted ephemeral `/tmp` image).
     pub image_data: Option<NotificationImageData>,
-    /// Validated persistent local path for `image-path` (omitted for ephemeral `/tmp` files already
-    /// snapshotted into `image_data`).
     pub image_path: Option<String>,
-    /// Resolved on-disk path for the app header badge (`app_icon` or `desktop-entry`).
     pub app_icon_path: Option<String>,
-    /// `true` when the resolved app icon follows the freedesktop `*-symbolic` convention.
     pub app_icon_symbolic: bool,
 }
 
-/// Computes target thumbnail dimensions capped at `max_dim` while preserving aspect ratio.
 #[must_use]
 pub fn fit_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
     if [width, height, max_dim].contains(&0) {
@@ -109,7 +78,6 @@ pub(crate) struct ValidatedImageHeader {
 }
 
 impl RawImageData {
-    /// Accept a separate length so D-Bus can validate before copying the payload.
     #[must_use]
     pub(super) fn validate_header(&self, data_len: usize) -> Option<ValidatedImageHeader> {
         if data_len > MAX_IMAGE_DATA_BYTES {
@@ -200,9 +168,6 @@ fn source_range(index: usize, src: usize, dst: usize) -> std::ops::Range<usize> 
     start..end
 }
 
-/// Validates a Freedesktop `image-data` payload against strict dimension, channel, stride, and
-/// byte-length bounds before any allocation, then immediately downsamples it into a bounded
-/// `<= 128px` RGBA8888 [`NotificationImageData`].
 #[must_use]
 pub fn validate_and_downsample_image_data(raw: &RawImageData) -> Option<NotificationImageData> {
     let hdr = raw.validate_header(raw.data.len())?;
@@ -238,8 +203,6 @@ pub fn validate_and_downsample_image_data(raw: &RawImageData) -> Option<Notifica
     })
 }
 
-/// Returns `true` if `path` is outside forbidden system paths (`/proc`, `/sys`, `/dev`, `/etc`,
-/// `/boot`, `/root`, and non-user `/run`) and contains no parent-directory (`..`) components.
 #[must_use]
 pub fn is_safe_local_file_path(path: &Path) -> bool {
     if !path.is_absolute() {
@@ -289,8 +252,6 @@ fn local_path_candidate(raw: &str) -> Option<PathBuf> {
     path.is_absolute().then(|| path.to_path_buf())
 }
 
-/// Validates a local `image-path` or `file://` URI, verifying path hygiene, symlink canonical
-/// target safety, regular-file type, and `<= 16 MiB` size bound.
 #[must_use]
 pub fn validate_local_image_path(raw: &str) -> Option<PathBuf> {
     let candidate = local_path_candidate(raw)?;
@@ -332,8 +293,6 @@ pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>
     Some(buf)
 }
 
-/// Decodes a validated raster image file under strict `image::Limits` and downsamples directly to
-/// a bounded `<= 128px` [`NotificationImageData`].
 #[must_use]
 pub fn decode_and_downsample_file(path: &Path) -> Option<NotificationImageData> {
     let bytes = read_bounded_file(path, MAX_IMAGE_DATA_BYTES)?;
@@ -436,7 +395,6 @@ fn prune_ephemeral_cache(cache_dir: &Path, max_files: usize, keep: &Path) {
     }
 }
 
-/// Bounded notification icon & thumbnail resolver sharing [`XdgIconCache`] (128 entries).
 pub struct NotificationImageResolver {
     icon_cache: XdgIconCache,
     ephemeral_cache_dir: PathBuf,
@@ -452,7 +410,6 @@ fn is_local_reference(candidate: &str) -> bool {
 }
 
 impl NotificationImageResolver {
-    /// Creates a resolver backed by live XDG icon directories and the default cache directory.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -461,8 +418,6 @@ impl NotificationImageResolver {
         }
     }
 
-    /// Creates an isolated resolver with explicit XDG icon roots and ephemeral snapshot cache dir
-    /// (for deterministic offline tests).
     #[must_use]
     pub fn with_roots_and_cache(
         icon_roots: Vec<PathBuf>,
@@ -479,19 +434,15 @@ impl NotificationImageResolver {
         }
     }
 
-    /// Clears the bounded 128-entry XDG icon cache (e.g. after theme reload).
     pub fn invalidate_icon_cache(&self) {
         self.icon_cache.invalidate();
     }
 
-    /// Returns the number of cached icon lookups.
     #[must_use]
     pub fn icon_cache_len(&self) -> usize {
         self.icon_cache.len()
     }
 
-    /// Resolves thumbnail media (`image-data` > `image-path`) and header badge icon
-    /// (`app_icon` > `desktop-entry`) for a single notification.
     #[must_use]
     pub fn resolve(
         &self,

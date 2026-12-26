@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Capability-gated `.luau` keybind & workflow plugin runtime.
-//!
-//! Workflow plugins register keybind handlers via `kylver.bind(chord, handler)` (or
-//! `kylver.bind_if_unbound(chord, handler)` for fallback aliases) during `setup(kylver)`.
-//! When a bound chord fires, the sandboxed handler returns declarative
-//! `kylver.action.*` descriptors which are capability-checked and translated into pure
-//! [`kylver_core::Action`] values for the compositor reducer.
-
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -45,25 +37,16 @@ pub use registry::{
 
 const LOG_TARGET: &str = module_path!();
 
-/// Default bundled keybinds workflow plugin ID.
 pub const DEFAULT_KEYBINDS_WORKFLOW_ID: &str = "kylver.keybinds";
 
-/// Read-only compositor state snapshot passed to Luau keybind callbacks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkflowContext {
-    /// Configured terminal command (e.g. `"foot"`).
     pub terminal: String,
-    /// Currently focused window ID, if any.
     pub focused_id: Option<WindowId>,
-    /// Total number of managed windows.
     pub window_count: usize,
-    /// Current master column split ratio.
     pub master_ratio: f32,
-    /// Whether the currently focused window is floating.
     pub focused_floating: bool,
-    /// Active workspace's layout plugin ID (e.g. `"kylver.master"`, `"kylver.scroll"`).
     pub active_layout: String,
-    /// Whether the global `Mod+O` horizontal window overview is currently active.
     pub overview_active: bool,
 }
 
@@ -79,7 +62,6 @@ pub struct ActiveKeybind {
     pub layout: Option<String>,
 }
 
-/// A loaded, sandboxed `.luau` keybind/workflow plugin.
 pub struct LuauWorkflowPlugin {
     manifest: PluginManifest,
     effective_defaults: BTreeMap<String, DefaultValue>,
@@ -91,11 +73,6 @@ pub struct LuauWorkflowPlugin {
 }
 
 impl LuauWorkflowPlugin {
-    /// Loads and initializes a workflow plugin from a directory containing `manifest.toml` and
-    /// its entry `.luau` script using default keybind settings (no `keybinds.toml` overrides).
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] on manifest, compilation, sandbox, or `setup(kylver)` errors.
     pub fn load_dir(plugin_dir: &Path) -> Result<Self, LuauError> {
         Self::load_dir_with_budget_and_overrides(
             plugin_dir,
@@ -104,11 +81,6 @@ impl LuauWorkflowPlugin {
         )
     }
 
-    /// Loads and initializes a workflow plugin applying declarative [`KeybindOverrides`] (exposed
-    /// via `kylver.chord(action_id, default_chord)` and `kylver.defaults.resize_step_px`).
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] on manifest, compilation, sandbox, or `setup(kylver)` errors.
     pub fn load_dir_with_overrides(
         plugin_dir: &Path,
         overrides: &KeybindOverrides,
@@ -116,19 +88,10 @@ impl LuauWorkflowPlugin {
         Self::load_dir_with_budget_and_overrides(plugin_dir, DEFAULT_LAYOUT_BUDGET, overrides)
     }
 
-    /// Loads a workflow plugin with a custom per-invocation execution budget.
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] on manifest, compilation, sandbox, or `setup(kylver)` errors.
     pub fn load_dir_with_budget(plugin_dir: &Path, budget: Duration) -> Result<Self, LuauError> {
         Self::load_dir_with_budget_and_overrides(plugin_dir, budget, &KeybindOverrides::default())
     }
 
-    /// Loads a workflow plugin with a custom per-invocation execution budget and declarative
-    /// [`KeybindOverrides`].
-    ///
-    /// # Errors
-    /// Returns [`LuauError`] on manifest, compilation, sandbox, or `setup(kylver)` errors.
     pub fn load_dir_with_budget_and_overrides(
         plugin_dir: &Path,
         budget: Duration,
@@ -201,19 +164,16 @@ impl LuauWorkflowPlugin {
         })
     }
 
-    /// Returns the plugin's parsed manifest.
     #[must_use]
     pub const fn manifest(&self) -> &PluginManifest {
         &self.manifest
     }
 
-    /// Returns the directory this plugin was loaded from.
     #[must_use]
     pub fn plugin_dir(&self) -> &Path {
         &self.plugin_dir
     }
 
-    /// Returns all key chords registered by this plugin.
     #[must_use]
     pub fn bound_chords(&self) -> Vec<&KeyChord> {
         self.bindings.keys().collect()
@@ -223,17 +183,6 @@ impl LuauWorkflowPlugin {
         self.binding_meta.iter()
     }
 
-    /// Invokes the handler registered for `chord`, if any, enforcing declared capabilities on
-    /// every returned [`Action`].
-    ///
-    /// Returns `Ok(None)` when `chord` is unbound or the handler returns `nil` (indicating the
-    /// key should pass through to clients), and `Ok(Some(actions))` when the handler returns an
-    /// action table or list (including `{}` to explicitly intercept with no actions).
-    ///
-    /// # Errors
-    /// Returns [`LuauError::CapabilityDenied`], [`LuauError::BudgetExceeded`],
-    /// [`LuauError::InvalidOutput`], or [`LuauError::Runtime`] if the callback fails or violates
-    /// capability/contract rules.
     pub fn trigger(
         &self,
         chord: &KeyChord,
@@ -269,8 +218,6 @@ impl LuauWorkflowPlugin {
     }
 }
 
-/// Discovers, loads, and dispatches capability-gated `.luau` workflow/keybind plugins with
-/// immutable-defaults + user-override precedence and safe built-in fallback bindings.
 pub struct WorkflowRegistry {
     roots: Vec<PathBuf>,
     keybinds_path: Option<PathBuf>,
@@ -280,9 +227,6 @@ pub struct WorkflowRegistry {
 }
 
 impl WorkflowRegistry {
-    /// Resolves `chord` against loaded workflow plugins (or built-in fallback keybinds when no
-    /// workflow plugins are loaded). Returns `Some(actions)` when the key was handled and should
-    /// be intercepted rather than forwarded to Wayland clients.
     #[must_use]
     pub fn dispatch_key(&self, chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Action>> {
         if self.plugins.is_empty() {
@@ -308,17 +252,6 @@ impl WorkflowRegistry {
         None
     }
 
-    /// Resolves `chord` against loaded workflow plugins (or built-in fallback keybinds when no
-    /// workflow plugins are loaded), enforcing lock-screen allowlist filtering and key-repeat
-    /// policy.
-    ///
-    /// - When `locked` is `true`, only hardware actions permitted by
-    ///   [`action_allowed_when_locked`] and [`Self::overrides`]'s `lockscreen` policy survive; if
-    ///   no allowlisted actions remain, returns `None` so non-allowlisted chords are strictly
-    ///   suppressed while the session is locked.
-    /// - When `is_repeat` is `true`, non-repeatable actions (mute toggles, media transport,
-    ///   session lock, modals, spawns, etc.) are filtered out while continuous step actions
-    ///   (volume/brightness steps and window resizes) continue repeating.
     #[must_use]
     pub fn dispatch_key_with_policy(
         &self,
@@ -331,8 +264,6 @@ impl WorkflowRegistry {
         filter_actions(actions, &self.overrides.lockscreen, locked, is_repeat)
     }
 
-    /// Returns all unique key chords bound by loaded workflow plugins, ordered from highest to
-    /// lowest dispatch precedence.
     #[must_use]
     pub fn bound_chords(&self) -> Vec<KeyChord> {
         let mut seen = std::collections::BTreeSet::new();

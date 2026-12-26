@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Plugin manifest schema (`manifest.toml`) shared by layouts, shell extensions, and workflows.
-
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
@@ -14,47 +12,33 @@ use crate::{
     ext_manifest::{SettingFieldKind, SettingFieldSchema, validate_settings_schema},
 };
 
-/// Category of `.luau` plugin loaded by `kylver-de`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginKind {
-    /// Compositor layout engine returning transform-rich `WindowPose` maps.
     Layout,
-    /// Out-of-process shell bar/panel/HUD extension.
     Extension,
-    /// Capability-gated user workflow / keybind script.
     Workflow,
-    /// Declarative in-compositor window decoration pack (borders, shadows, glow).
     Decoration,
-    /// Sandboxed external application theme and settings sync reducer.
     Sync,
 }
 
-/// Fine-grained capability declared in `manifest.toml` and enforced at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Capability {
-    /// Manage window lifecycle, focus, ordering, and floating state.
     #[serde(rename = "window.manage")]
     WindowManage,
-    /// Resize focused windows and adjust tiled master/stack split ratios.
     #[serde(rename = "window.resize")]
     WindowResize,
-    /// Spawn child processes inside the Wayland session.
     #[serde(rename = "process.spawn")]
     ProcessSpawn,
-    /// Control compositor session lifecycle (e.g. quit/reload/lock).
     #[serde(rename = "session.control")]
     SessionControl,
-    /// Control desktop audio volume, mute, MPRIS2 media transport, and backlight brightness.
     #[serde(rename = "hardware.control")]
     HardwareControl,
-    /// Toggle shell surfaces, modals, and notification controls.
     #[serde(rename = "shell.control")]
     ShellControl,
 }
 
 impl Capability {
-    /// Returns the canonical string identifier used in `manifest.toml`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -68,65 +52,44 @@ impl Capability {
     }
 }
 
-/// Pointer focus policy declared by a layout plugin in `manifest.toml`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FocusPolicy {
-    /// Focus follows mouseover (default for tiling layouts such as `master`, `dwindle`, `scroll`).
     #[default]
     #[serde(alias = "sloppy", alias = "mouseover", alias = "focus-follows-mouse")]
     Hover,
-    /// Focus changes only on pointer click (used by floating layouts such as `kylver.floating`).
     #[serde(alias = "click-to-focus")]
     Click,
 }
 
-/// Optional numeric/boolean defaults declared in `[defaults]` inside `manifest.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DefaultValue {
-    /// Boolean default.
     Bool(bool),
-    /// Signed integer default.
     Int(i64),
-    /// Floating-point default.
     Float(f64),
-    /// String default.
     String(String),
 }
 
-/// Parsed `manifest.toml` describing a `.luau` plugin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginManifest {
-    /// Reverse-DNS style unique identifier (e.g. `"kylver.master"`).
     pub id: String,
-    /// Human-readable display name.
     pub name: String,
-    /// Semantic version string.
     #[serde(default = "default_version")]
     pub version: String,
-    /// Plugin category.
     pub kind: PluginKind,
-    /// Relative path to the entry `.luau` module inside the plugin directory.
     #[serde(default = "default_entry")]
     pub entry: String,
-    /// Optional description shown in tooling and settings.
     #[serde(default)]
     pub description: String,
-    /// Optional icon identifier or glyph shown in the top bar workspace switcher when this layout
-    /// is active (e.g. `"layout-master"`, `"layout-dwindle"`, `"layout-scroll"`, or a custom glyph).
     #[serde(default)]
     pub icon: Option<String>,
-    /// Pointer focus policy for layout plugins (`"hover"` for tiling, `"click"` for floating).
     #[serde(default)]
     pub focus_policy: FocusPolicy,
-    /// Capabilities granted to this plugin (checked before executing emitted actions).
     #[serde(default)]
     pub capabilities: Vec<Capability>,
-    /// Optional default parameters passed to the plugin as `ctx.defaults`.
     #[serde(default)]
     pub defaults: BTreeMap<String, DefaultValue>,
-    /// Optional declarative settings schema for Settings UI forms.
     #[serde(default)]
     pub settings_schema: Vec<SettingFieldSchema>,
 }
@@ -140,10 +103,6 @@ fn default_entry() -> String {
 }
 
 impl PluginManifest {
-    /// Loads and validates a `manifest.toml` from disk.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::Io`], [`LuauError::ManifestParse`], or [`LuauError::InvalidManifest`].
     pub fn from_file(path: &Path) -> Result<Self, LuauError> {
         let raw = std::fs::read_to_string(path).map_err(|source| LuauError::Io {
             path: path.to_path_buf(),
@@ -157,10 +116,6 @@ impl PluginManifest {
         Ok(manifest)
     }
 
-    /// Validates manifest fields and ensures `entry` cannot escape the plugin directory.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::InvalidManifest`] if `id` is empty or `entry` is unsafe.
     pub fn validate(&self) -> Result<(), LuauError> {
         if self.id.trim().is_empty() {
             return Err(LuauError::InvalidManifest {
@@ -205,13 +160,11 @@ impl PluginManifest {
         Ok(())
     }
 
-    /// Returns `true` if `cap` is declared in this plugin's `capabilities` list.
     #[must_use]
     pub fn has_capability(&self, cap: Capability) -> bool {
         self.capabilities.contains(&cap)
     }
 
-    /// Resolves the full path to the plugin's entry `.luau` file inside `plugin_dir`.
     #[must_use]
     pub fn entry_path(&self, plugin_dir: &Path) -> PathBuf {
         plugin_dir.join(&self.entry)

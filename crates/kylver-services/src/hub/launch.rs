@@ -194,8 +194,6 @@ impl ServiceHubInner {
 }
 
 impl ServiceHub {
-    /// Rescans desktop applications, `pins.toml`, and `recently-used.xbel`, waking
-    /// [`ServiceSlice::Launcher`] subscribers if anything changed.
     pub fn refresh_launcher(&self) {
         self.inner.refresh_launcher();
     }
@@ -252,8 +250,6 @@ impl ServiceHub {
         Ok(removed_disk || removed_mem)
     }
 
-    /// Replaces the in-memory [`LauncherSnapshot`] directly (ideal for deterministic offline
-    /// previews and tests) and wakes [`ServiceSlice::Launcher`] subscribers.
     pub fn set_launcher_snapshot(&self, launcher: LauncherSnapshot) {
         self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
             if *snap.launcher == launcher {
@@ -264,11 +260,6 @@ impl ServiceHub {
         });
     }
 
-    /// Pins `item_id`, persists `pins.toml` when a pins path is configured, and wakes
-    /// [`ServiceSlice::Launcher`] subscribers.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if saving `pins.toml` fails.
     pub fn pin_item(&self, item_id: &str) -> Result<bool, ServiceError> {
         let trimmed = item_id.trim();
         if trimmed.is_empty() {
@@ -277,11 +268,6 @@ impl ServiceHub {
         self.update_pin_respecting_shelf(trimmed, "add", |pins| pins.pin(trimmed))
     }
 
-    /// Unpins `item_id`, persists `pins.toml` when a pins path is configured, and wakes
-    /// [`ServiceSlice::Launcher`] subscribers.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if saving `pins.toml` fails.
     pub fn unpin_item(&self, item_id: &str) -> Result<bool, ServiceError> {
         self.update_pins(|pins| pins.unpin(item_id))
     }
@@ -294,18 +280,10 @@ impl ServiceHub {
         self.update_pin_respecting_shelf(trimmed, "restore", |pins| pins.restore_item(removed))
     }
 
-    /// Moves `id` by `delta` within its container and persists atomically to `pins.toml`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if saving `pins.toml` fails.
     pub fn move_pin(&self, id: &str, delta: isize) -> Result<bool, ServiceError> {
         self.update_pins(|pins| pins.move_within_container(id, delta))
     }
 
-    /// Places `id` before or after `target_id` and persists atomically to `pins.toml`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if saving `pins.toml` fails.
     pub fn reorder_pin(
         &self,
         id: &str,
@@ -451,11 +429,6 @@ impl ServiceHub {
         Ok(changed)
     }
 
-    /// Toggles pin state for `item_id`, persists `pins.toml` when configured, and returns whether
-    /// `item_id` is now pinned. Invalid IDs (empty or `"root"`) are ignored as no-ops.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if saving `pins.toml` fails.
     pub fn toggle_pin(&self, item_id: &str) -> Result<bool, ServiceError> {
         let trimmed = item_id.trim();
         if trimmed.is_empty() || trimmed == "root" {
@@ -470,15 +443,6 @@ impl ServiceHub {
         Ok(now_pinned)
     }
 
-    /// Records a command executed via the `>` command runner into
-    /// [`LauncherSnapshot::command_history`], wakes [`ServiceSlice::Launcher`] subscribers, and
-    /// persists `command-history.json` atomically when a path is configured (remaining purely
-    /// in-memory in [`ServiceHub::offline`] mode).
-    ///
-    /// Returns `Ok(false)` without mutating or writing when `command` is empty after trimming.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if persisting `command-history.json` fails.
     pub fn record_command_history(
         &self,
         command: &str,
@@ -508,15 +472,6 @@ impl ServiceHub {
         Ok(recorded)
     }
 
-    /// Clears all entries from [`LauncherSnapshot::command_history`], wakes
-    /// [`ServiceSlice::Launcher`] subscribers if any entries were removed, and persists the empty
-    /// store to `command-history.json` when a path is configured (remaining purely in-memory in
-    /// [`ServiceHub::offline`] mode).
-    ///
-    /// Returns the number of cleared entries.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if persisting `command-history.json` fails.
     pub fn clear_command_history(&self) -> Result<usize, ServiceError> {
         let mut removed = 0;
         let mut store_to_save = None;

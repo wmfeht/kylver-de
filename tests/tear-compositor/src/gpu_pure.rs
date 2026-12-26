@@ -16,14 +16,12 @@ use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GpuPureAction {
-    /// Writes a tagged pattern into rows `y0..y1` of the SHM ring and syncs MirrorAtlas.
     SyncAtlas {
         y0: u32,
         y1: u32,
         declared_height: u32,
         tag: u8,
     },
-    /// Simulates Rune Renderer::prepare consuming dirty rows (clears `atlas.dirty`).
     ConsumeDirty,
     InvalidateAtlas,
     ResetAtlas,
@@ -61,9 +59,7 @@ pub struct GpuPureApp {
     pub reader: ShmRingReader,
     pub mirror: MirrorAtlas,
     pub ring_width: u32,
-    /// Ground truth row bytes: `row_tags[y]` holds the expected byte written across `0..ring_width` on row `y`.
     pub row_tags: Vec<u8>,
-    /// Ground truth of what the simulated GPU texture currently holds per row (cleared on growth/invalidate).
     pub gpu_tex_height: u32,
     pub gpu_row_tags: Vec<u8>,
     pub frame_seq: u32,

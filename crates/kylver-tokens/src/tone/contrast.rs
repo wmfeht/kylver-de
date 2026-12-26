@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! WCAG contrast search and foreground adjustments for a tone-adjusted surface.
 use super::{Oklab, Rgba, ThemeTone, oklab_to_srgb, srgb_to_oklab};
 use crate::tokens::{BorderTokens, TextTokens};
 
-/// Adjusts `fg` along perceptual OKLab lightness (preserving hue and alpha) until its WCAG 2.1
-/// contrast ratio against `bg` meets `min_ratio` (or reaches the highest achievable contrast).
-///
-/// When `prefer_lighter` is `true`, lightness is raised toward white; when `false`, lightness is
-/// lowered toward black.
 #[must_use]
 pub(crate) fn ensure_contrast(fg: Rgba, bg: Rgba, min_ratio: f32, prefer_lighter: bool) -> Rgba {
     let fg = fg.sanitized();

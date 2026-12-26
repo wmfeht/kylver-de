@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Gaming & media presentation protocols (`wp_presentation_time`, `wp_tearing_control_v1`,
-//! `wp_content_type_v1`), DRM asynchronous page-flip helpers, and safe KMS connector content-type
-//! control.
-//!
-//! This module is 100% safe Rust (zero `unsafe`).
-
 mod async_flip;
 mod content_type;
 mod contents;
@@ -60,11 +54,6 @@ use smithay::{
 
 use crate::state::KylverState;
 
-/// Composes accurate `wp_presentation_feedback::Kind` flags for a presented DRM frame.
-///
-/// - Sets `HwClock | HwCompletion` when kernel VBlank event metadata is available.
-/// - Sets `Vsync` when the flip was synchronized (`!was_async_flip`).
-/// - Sets `ZeroCopy` when the frame bypassed GPU compositing via KMS Direct Scanout.
 #[must_use]
 pub fn compose_presentation_flags(
     has_hw_metadata: bool,
@@ -85,11 +74,6 @@ pub fn compose_presentation_flags(
     flags
 }
 
-/// Batch of drained `wp_presentation_feedback` callbacks bound to a single queued output frame.
-///
-/// Any undelivered callbacks remaining when this value is dropped (for example if a queued frame
-/// is superseded before VBlank, fails to flip, or is torn down during `PauseSession` / `GPU_LOST`
-/// / output disconnect) are automatically notified via `wp_presentation_feedback::discarded`.
 #[derive(Debug, Default)]
 pub struct PendingPresentationFeedbacks {
     callbacks: Vec<PresentationFeedbackCallback>,
@@ -98,7 +82,6 @@ pub struct PendingPresentationFeedbacks {
 }
 
 impl PendingPresentationFeedbacks {
-    /// Creates an empty batch tagged with its frame presentation mode.
     #[must_use]
     pub const fn new(was_direct_scanout: bool, was_async_flip: bool) -> Self {
         Self {
@@ -108,46 +91,31 @@ impl PendingPresentationFeedbacks {
         }
     }
 
-    /// Returns the number of queued callbacks in this batch.
     #[must_use]
     pub fn len(&self) -> usize {
         self.callbacks.len()
     }
 
-    /// Returns `true` when no presentation feedback callbacks are queued.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.callbacks.is_empty()
     }
 
-    /// Returns `true` if the associated frame used zero-copy KMS Direct Scanout.
     #[must_use]
     pub const fn was_direct_scanout(&self) -> bool {
         self.was_direct_scanout
     }
 
-    /// Returns `true` if the associated frame was presented with an asynchronous tearing page flip.
     #[must_use]
     pub const fn was_async_flip(&self) -> bool {
         self.was_async_flip
     }
 
-    /// Updates whether the associated frame engaged Direct Scanout and/or an async tearing flip.
     pub const fn set_presentation_mode(&mut self, was_direct_scanout: bool, was_async_flip: bool) {
         self.was_direct_scanout = was_direct_scanout;
         self.was_async_flip = was_async_flip;
     }
 
-    /// Collects committed presentation feedback callbacks from all surfaces visible on `output_id`
-    /// (windows, popups, subsurfaces, override-redirect windows, visible shell panels, rune
-    /// surfaces, cursor, and DnD icon).
-    ///
-    /// **Lockscreen censoring:** While [`kylver_core::CompositorState::is_locked`] is `true`, only
-    /// live `ext-session-lock-v1` lock surfaces on `output_id` and the lock client's cursor
-    /// surface are drained — hidden pre-lock client surfaces are never drained or presented.
-    ///
-    /// **Mirrored outputs:** When `mirror_source` points to an enabled independent source output,
-    /// returns an empty batch so the source output owns presentation feedback delivery.
     #[must_use]
     pub fn collect_for_output(
         state: &KylverState,
@@ -182,8 +150,6 @@ impl PendingPresentationFeedbacks {
         batch
     }
 
-    /// Collects committed presentation feedback callbacks from all currently visible surfaces
-    /// across the single-output nested backend (strictly honoring lockscreen censoring).
     #[must_use]
     pub fn collect_visible(
         state: &KylverState,
@@ -206,10 +172,6 @@ impl PendingPresentationFeedbacks {
         batch
     }
 
-    /// Delivers all queued callbacks as `presented` using DRM flags derived from
-    /// `has_hw_metadata`, `was_direct_scanout`, and `was_async_flip`.
-    ///
-    /// Returns the number of callbacks delivered.
     pub fn deliver(
         self,
         output: &Output,
@@ -226,10 +188,6 @@ impl PendingPresentationFeedbacks {
         self.deliver_with_flags(output, timestamp, refresh, seq, flags)
     }
 
-    /// Delivers all queued callbacks as `presented` with explicit `wp_presentation_feedback::Kind`
-    /// flags (e.g. `Kind::empty()` on the nested backend).
-    ///
-    /// Returns the number of callbacks delivered.
     pub fn deliver_with_flags(
         mut self,
         output: &Output,
@@ -245,8 +203,6 @@ impl PendingPresentationFeedbacks {
         count
     }
 
-    /// Discards all queued callbacks in-place via `wp_presentation_feedback::discarded`, returning
-    /// the number of callbacks discarded.
     pub fn discard_in_place(&mut self) -> usize {
         let count = self.callbacks.len();
         for cb in self.callbacks.drain(..) {
@@ -255,8 +211,6 @@ impl PendingPresentationFeedbacks {
         count
     }
 
-    /// Consumes this batch and discards all queued callbacks via
-    /// `wp_presentation_feedback::discarded`, returning the number of callbacks discarded.
     pub fn discard(mut self) -> usize {
         self.discard_in_place()
     }
@@ -268,9 +222,7 @@ impl Drop for PendingPresentationFeedbacks {
     }
 }
 
-// ============================================================================
 // wp_tearing_control_v1
-// ============================================================================
 
 impl GlobalDispatch<WpTearingControlManagerV1, ()> for KylverState {
     fn bind(
@@ -339,14 +291,6 @@ impl Dispatch<WpTearingControlV1, Weak<WlSurface>> for KylverState {
     }
 }
 
-/// Submits an asynchronous tearing primary-plane page flip via atomic KMS
-/// (`AtomicCommitFlags::NONBLOCK | PAGE_FLIP_EVENT | PAGE_FLIP_ASYNC`) or legacy KMS
-/// (`PageFlipFlags::EVENT | PageFlipFlags::ASYNC`).
-///
-/// # Errors
-/// Returns an `io::Error` if the driver lacks the required plane properties or if the kernel
-/// rejects the async flip (e.g. `EINVAL` on modifier transition or `EBUSY`). Callers should fall
-/// back transparently to synchronized `page_flip` on the same frame.
 pub fn submit_drm_async_page_flip(
     drm: &impl ControlDevice,
     is_legacy: bool,
@@ -415,9 +359,7 @@ mod tests {
 
     use crate::shell_protocol::test_client::{HandleEvent, TestDispatch, XdgTestClient};
 
-    // ------------------------------------------------------------------------
     // Mock DRM device for safe unit testing of DrmContentTypeController & async flip
-    // ------------------------------------------------------------------------
 
     #[derive(Default)]
     struct MockDrmState {
@@ -492,9 +434,7 @@ mod tests {
         }
     }
 
-    // ------------------------------------------------------------------------
     // Headless Wayland wire tests for wp_presentation, wp_tearing_control_v1, wp_content_type_v1
-    // ------------------------------------------------------------------------
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct PresentedEvent {

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Assemble the service hub, extension bridge and Rune host in startup order.
 use anyhow::{Context, Result};
 use kylver_luau::{ExtensionManager, HostBridge};
 use std::path::{Path, PathBuf};
@@ -66,7 +65,6 @@ struct Extensions {
     hud: Option<LuauHudSurface>,
 }
 
-/// Builds a [`ComponentHost`] backed by an explicit caller-provided [`ServiceHub`].
 pub(super) fn build_host_with_hub(
     config: HarnessConfig,
     hub: ServiceHub,

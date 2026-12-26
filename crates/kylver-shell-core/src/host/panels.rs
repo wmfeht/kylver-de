@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Mount panel drivers and isolate failures at the host boundary.
-
 use std::sync::Arc;
 use std::time::Instant;
 

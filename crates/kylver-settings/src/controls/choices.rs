@@ -10,27 +10,19 @@ use rune_kit::{Placement, popover};
 
 use crate::state::SettingsState;
 
-/// Callback executed when a dropdown choice or segmented toggle is picked.
 pub type PickHandler = Rc<dyn Fn(&mut SettingsState, &mut Tx)>;
 
-/// Segment label, active flag, and click handler.
 pub type SegmentChoice = (&'static str, bool, PickHandler);
 
-/// Owned segment choice entry for dynamic segmented toggle strips.
 pub type OwnedSegmentChoice = (String, bool, PickHandler);
 
-/// Option inside a Strata dropdown choice menu.
 pub struct ChoiceOption {
-    /// Display label rendered in the menu row.
     pub label: String,
-    /// `true` to show the accent checkmark icon.
     pub selected: bool,
-    /// Action executed when this option is clicked.
     pub on_pick: PickHandler,
 }
 
 impl ChoiceOption {
-    /// Creates a new [`ChoiceOption`].
     pub fn new(
         label: impl Into<String>,
         selected: bool,
@@ -44,17 +36,11 @@ impl ChoiceOption {
     }
 }
 
-/// Configuration for a Strata-modeled dropdown choice menu.
 pub struct ChoiceSpec {
-    /// Unique identifier for open-popover tracking and element keys.
     pub id: Cow<'static, str>,
-    /// Accessible title for the menu trigger and popup.
     pub title: Cow<'static, str>,
-    /// Label displayed inside the closed trigger button.
     pub current: String,
-    /// Disables opening the menu when `true`.
     pub disabled: bool,
-    /// Choices shown inside the dropdown popover.
     pub options: Vec<ChoiceOption>,
 }
 
@@ -220,7 +206,6 @@ impl Menu<'_> {
     }
 }
 
-/// Strata-modeled choice menu trigger button + anchored popover list.
 #[must_use]
 pub fn choice_menu(
     state: &SettingsState,
@@ -254,7 +239,6 @@ pub fn choice_menu(
     toggle
 }
 
-/// Strata-modeled segmented toggle strip (`All` | `Light` | `Dark`).
 #[must_use]
 pub fn segmented_toggles(
     look: &KylverLook,
@@ -268,7 +252,6 @@ pub fn segmented_toggles(
     segmented_toggles_owned(look, key_prefix, owned)
 }
 
-/// Strata-modeled segmented toggle strip supporting dynamic labels and keys.
 #[must_use]
 pub fn segmented_toggles_owned(
     look: &KylverLook,

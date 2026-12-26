@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end picker checks with synthetic sources and the offline portal reply channel.
-
 use kylver_services::portal_picker::PortalPickerRequest;
 use kylver_shell_harness::{HarnessConfig, HeadlessHarness};
 use kylver_tokens::Rgba;

@@ -1,39 +1,23 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure session lock phase, display power management (DPMS), and hardware switch policy types.
-
 use serde::{Deserialize, Serialize};
 
-/// Pure lifecycle phase of the compositor's `ext-session-lock-v1` session lock.
-///
-/// Once locked (`Locking`, `Locked`, or `LockedCrashed`), the compositor enforces scene censoring,
-/// exclusive lock-surface input routing, and reducer mutation lockdown until an explicit unlock
-/// transition (`Action::SessionUnlocked`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionLockPhase {
-    /// Session is unlocked and normal desktop compositing & input routing are active.
     #[default]
     Unlocked,
-    /// Lock requested (built-in locker spawning or external client locking); scene is already
-    /// censored.
     Locking,
-    /// Compositor has confirmed `ext_session_lock_v1::Locked` and the active locker owns lock
-    /// surfaces.
     Locked,
-    /// Owning locker died without `unlock_and_destroy`; scene stays censored solid black while the
-    /// supervisor respawns the built-in locker.
     LockedCrashed,
 }
 
 impl SessionLockPhase {
-    /// Returns `true` for any locked phase (`Locking`, `Locked`, or `LockedCrashed`).
     #[must_use]
     pub const fn is_locked(self) -> bool {
         !matches!(self, Self::Unlocked)
     }
 
-    /// Returns the canonical wire/diagnostic string representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -45,20 +29,15 @@ impl SessionLockPhase {
     }
 }
 
-/// Requested Display Power Management Signaling (DPMS) power transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DpmsMode {
-    /// Power display outputs on.
     On,
-    /// Power display outputs off (DPMS standby/off).
     Off,
-    /// Invert the current display output power state.
     Toggle,
 }
 
 impl DpmsMode {
-    /// Resolves the target powered state given the current `currently_on` power state.
     #[must_use]
     pub const fn resolve(self, currently_on: bool) -> bool {
         match self {
@@ -68,7 +47,6 @@ impl DpmsMode {
         }
     }
 
-    /// Returns the canonical wire/diagnostic string representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -79,27 +57,20 @@ impl DpmsMode {
     }
 }
 
-/// Policy executed when a laptop lid-close hardware switch event is received (`lock.lid_close_action`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LidCloseAction {
-    /// Lock the session and suspend the system (switches to disabling the internal panel when
-    /// docked with an external monitor unless explicitly overridden).
     #[default]
     #[serde(alias = "lock_and_suspend")]
     LockAndSuspend,
-    /// Disable only the internal laptop panel (clamshell mode) while keeping external outputs live.
     #[serde(alias = "disable_internal_panel")]
     DisableInternalPanel,
-    /// Lock the session without suspending.
     #[serde(alias = "lock_only")]
     LockOnly,
-    /// Ignore lid-close events.
     Ignore,
 }
 
 impl LidCloseAction {
-    /// Returns the canonical kebab-case config/wire representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -144,26 +115,19 @@ pub const fn evaluate_lid_close_policy(
     }
 }
 
-/// Policy executed when the hardware power button (`XF86PowerOff`) is pressed (`lock.power_button_action`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PowerButtonAction {
-    /// Open the interactive shell power menu.
     #[default]
     #[serde(alias = "show_power_menu")]
     ShowPowerMenu,
-    /// Suspend the system immediately.
     Suspend,
-    /// Lock the session immediately.
     Lock,
-    /// Shut down the system cleanly.
     Shutdown,
-    /// Ignore hardware power button presses.
     Ignore,
 }
 
 impl PowerButtonAction {
-    /// Returns the canonical kebab-case config/wire representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {

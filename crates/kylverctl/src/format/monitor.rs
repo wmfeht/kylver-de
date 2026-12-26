@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Monitor configuration and capabilities.
-
 use kylver_protocol::ipc::OutputSummary;
 use serde_json::Value;
 

@@ -1,17 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust installer, uninstaller, and packaging tool (`xtask`) for `kylver-de`.
-//!
-//! Replaces brittle shell scripts with a single safe-Rust binary that supports:
-//! - Per-user local installation (`xtask install --local`) into `~/.local` and `~/.config/systemd/user`
-//! - Distribution/FHS staged packaging (`xtask install --destdir <DIR> --prefix <PATH>`)
-//! - Safe reversible uninstallation (`xtask uninstall --local [--purge-config]`)
-//! - Staged FHS verification (`xtask verify-staging`) and Arch Linux package verification
-//!   (`xtask verify-arch-pkg`)
-//! - Strict `--dry-run` simulation with zero filesystem mutations or `systemctl` calls
-//! - Atomic directory swaps (with backup/rollback) for bundled assets and `# managed-by: kylver`
-//!   protection against overwriting or deleting unmanaged user unit and D-Bus files.
-
 pub mod arch;
 mod dry_run;
 pub mod fs_ops;
@@ -49,7 +37,6 @@ use crate::render::{
 };
 use crate::runner::{BuildRunner, CargoBuildRunner, ProcessSystemctlRunner, SystemctlRunner};
 
-/// Workspace binaries installed by `xtask`.
 pub const BINARIES: &[&str] = &[
     "kylver",
     "kylver-broker",
@@ -59,9 +46,6 @@ pub const BINARIES: &[&str] = &[
     "kylverctl",
 ];
 
-/// Bundled asset directories synced atomically into `<data_dir>/kylver/<dest>`.
-///
-/// Each tuple is `(repo_relative_src, dest_subdir_under_kylver_data)`.
 pub const BUNDLED_ASSET_DIRS: &[(&str, &str)] = &[
     ("extensions", "extensions"),
     ("layouts", "layouts"),
@@ -78,9 +62,6 @@ const LICENSE_DOCS: [&str; 2] = ["LICENSE", "THIRD_PARTY_LICENSES.md"];
 const LICENSE_TEXTS: &str = "data/licenses";
 const PACKAGE_LICENSE_DIR: &str = "share/licenses/kylver-de";
 
-/// Systemd user units rendered and installed by `xtask`.
-///
-/// Each tuple is `(repo_relative_src, installed_filename, ensure_malloc_tuning)`.
 pub const SYSTEMD_UNITS: &[(&str, &str, bool)] = &[
     (
         "systemd/kylver-session.target",
@@ -101,9 +82,6 @@ pub const SYSTEMD_UNITS: &[(&str, &str, bool)] = &[
     ),
 ];
 
-/// D-Bus activation templates rendered and installed by `xtask`.
-///
-/// Each tuple is `(repo_relative_src, installed_filename)`.
 pub const DBUS_TEMPLATES: &[(&str, &str)] = &[
     (
         "data/dbus/org.kylver.Notifications.service.in",
@@ -119,116 +97,80 @@ pub const DBUS_TEMPLATES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Top-level CLI for `kylver-de` workspace installation and packaging tasks.
 #[derive(Debug, Parser)]
 #[command(
     name = "xtask",
     about = "Native Rust installer, uninstaller, and packaging tool for kylver-de"
 )]
 pub struct Cli {
-    /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Command,
 }
 
-/// Supported `xtask` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Install Kylver binaries, bundled data, desktop entries, systemd user units, and D-Bus files.
     Install(InstallArgs),
-    /// Remove a local Kylver installation while preserving user configuration unless purged.
     Uninstall(UninstallArgs),
-    /// Verify a staged FHS installation tree produced by `xtask install --destdir`.
     VerifyStaging(VerifyStagingArgs),
-    /// Verify a built Arch Linux `.pkg.tar.*` archive's metadata and FHS payload.
     VerifyArchPkg(VerifyArchPkgArgs),
-    /// Stage or build an Arch Linux `kylver-de` package (`PKGBUILD`, `.SRCINFO`, deterministic
-    /// source tarball, optional `makepkg` + `verify-arch-pkg` + `repo-add`).
     PkgArch(PkgArchArgs),
 }
 
-/// CLI arguments for `xtask install`.
 #[derive(Debug, Clone, Args)]
 pub struct InstallArgs {
-    /// Install for the current user into `~/.local` and `~/.config/systemd/user` (default when
-    /// `--destdir` is not provided).
     #[arg(long, conflicts_with_all = ["destdir", "prefix"])]
     pub local: bool,
 
-    /// Staging root directory for system/distribution packaging (for example Arch `$pkgdir`).
     #[arg(long, value_name = "DIR", conflicts_with_all = ["local", "bin_dir", "enable_systemd"])]
     pub destdir: Option<PathBuf>,
 
-    /// FHS install prefix used together with `--destdir` (defaults to `/usr`).
     #[arg(long, value_name = "PATH", requires = "destdir")]
     pub prefix: Option<PathBuf>,
 
-    /// Print every planned action without modifying disk, building, or invoking `systemctl`.
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Skip `cargo build --release` and install pre-built binaries from the release output directory.
     #[arg(long)]
     pub skip_build: bool,
 
-    /// Override target binary directory in `--local` mode (defaults to `$BIN_DIR` or `~/.local/bin`).
     #[arg(long, value_name = "DIR")]
     pub bin_dir: Option<PathBuf>,
 
-    /// Enable `kylver.service` and `kylver-shell.service` via `systemctl --user enable` after a
-    /// local install.
     #[arg(long)]
     pub enable_systemd: bool,
 
-    /// Override directory containing pre-built release binaries (defaults to
-    /// `${CARGO_TARGET_DIR:-<repo>/target}/release`).
     #[arg(long, value_name = "DIR")]
     pub source_bin_dir: Option<PathBuf>,
 
-    /// Override workspace root containing `data/`, `systemd/`, `extensions/`, `layouts/`, etc.
     #[arg(long, value_name = "DIR")]
     pub repo_root: Option<PathBuf>,
 }
 
-/// CLI arguments for `xtask uninstall`.
 #[derive(Debug, Clone, Args)]
 pub struct UninstallArgs {
-    /// Uninstall the per-user local installation (default).
     #[arg(long)]
     pub local: bool,
 
-    /// Print every planned action without modifying disk or invoking `systemctl`.
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Also remove user configuration under `$XDG_CONFIG_HOME/kylver` (preserved by default).
     #[arg(long)]
     pub purge_config: bool,
 
-    /// Override target binary directory (defaults to `$BIN_DIR` or `~/.local/bin`).
     #[arg(long, value_name = "DIR")]
     pub bin_dir: Option<PathBuf>,
 }
 
-/// Process environment paths consulted when resolving local install/uninstall destinations.
 #[derive(Debug, Clone, Default)]
 pub struct EnvPaths {
-    /// Optional user home directory (`$HOME`); required only for `--local` operations when the
-    /// corresponding `XDG_*` or `BIN_DIR` overrides are unset.
     pub home: Option<PathBuf>,
-    /// Optional binary directory override (`$BIN_DIR`).
     pub bin_dir: Option<PathBuf>,
-    /// Optional XDG config root (`$XDG_CONFIG_HOME`).
     pub xdg_config_home: Option<PathBuf>,
-    /// Optional XDG data root (`$XDG_DATA_HOME`).
     pub xdg_data_home: Option<PathBuf>,
-    /// Optional Cargo target directory (`$CARGO_TARGET_DIR`).
     pub cargo_target_dir: Option<PathBuf>,
 }
 
 impl EnvPaths {
-    /// Reads environment variables from the current process without requiring `$HOME` to be set
-    /// (allowing clean-chroot `--destdir` builds where `$HOME` is unset).
     #[must_use]
     pub fn from_env() -> Self {
         Self {
@@ -246,7 +188,6 @@ impl EnvPaths {
             .ok_or_else(|| anyhow::anyhow!("`HOME` environment variable is not set or empty"))
     }
 
-    /// Resolves `$XDG_CONFIG_HOME` or `$HOME/.config`.
     pub fn config_home(&self) -> Result<PathBuf> {
         if let Some(dir) = &self.xdg_config_home {
             return Ok(dir.clone());
@@ -254,7 +195,6 @@ impl EnvPaths {
         Ok(self.require_home()?.join(".config"))
     }
 
-    /// Resolves `$XDG_DATA_HOME` or `$HOME/.local/share`.
     pub fn data_home(&self) -> Result<PathBuf> {
         if let Some(dir) = &self.xdg_data_home {
             return Ok(dir.clone());
@@ -262,7 +202,6 @@ impl EnvPaths {
         Ok(self.require_home()?.join(".local/share"))
     }
 
-    /// Resolves `$BIN_DIR` or `$HOME/.local/bin`.
     pub fn default_bin_dir(&self) -> Result<PathBuf> {
         if let Some(dir) = &self.bin_dir {
             return Ok(dir.clone());
@@ -277,7 +216,6 @@ fn read_non_empty_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Resolves the workspace root directory from an explicit override, `CARGO_MANIFEST_DIR`, or CWD.
 pub fn resolve_repo_root(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(root) = explicit {
         return Ok(root.to_path_buf());
@@ -300,7 +238,6 @@ pub fn resolve_repo_root(explicit: Option<&Path>) -> Result<PathBuf> {
     );
 }
 
-/// Fully resolved installation paths for either `--local` or `--destdir` mode.
 #[derive(Debug, Clone)]
 struct InstallLayout {
     is_local: bool,
@@ -374,21 +311,14 @@ impl InstallLayout {
     }
 }
 
-/// Injectable execution context (environment, runners, and stdout/stderr streams).
 pub struct TaskContext<'a> {
-    /// Environment paths (`HOME`, `BIN_DIR`, `XDG_*`, `CARGO_TARGET_DIR`).
     pub env_paths: &'a EnvPaths,
-    /// Runner for `systemctl --user` invocations.
     pub systemctl: &'a mut dyn SystemctlRunner,
-    /// Runner for `cargo build --release` invocations.
     pub builder: &'a mut dyn BuildRunner,
-    /// Writer receiving informational and `[dry-run]` output.
     pub stdout: &'a mut dyn Write,
-    /// Writer receiving warnings (such as skipped unmanaged user files).
     pub stderr: &'a mut dyn Write,
 }
 
-/// Parses process arguments and executes the selected `xtask` subcommand.
 pub fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let env_paths = EnvPaths::from_env();
@@ -480,7 +410,6 @@ fn validate_templates(repo_root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Executes `xtask install` using the supplied [`InstallArgs`] and [`TaskContext`].
 pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> {
     let repo_root = resolve_repo_root(args.repo_root.as_deref())?;
     let source_bin_dir = resolve_source_bin_dir(args, &repo_root, ctx.env_paths);
@@ -754,7 +683,6 @@ fn install_managed_with_warning(
     Ok(())
 }
 
-/// Executes `xtask uninstall` using the supplied [`UninstallArgs`] and [`TaskContext`].
 pub fn run_uninstall(args: &UninstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> {
     let bin_dir = match &args.bin_dir {
         Some(dir) => dir.clone(),

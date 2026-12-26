@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Exercise the bundled tray with real Rune hover, clipping and popup actions.
 use super::*;
 
 const CHEVRON: &str = "luau-bar:kylver.tray:tray-chevron";

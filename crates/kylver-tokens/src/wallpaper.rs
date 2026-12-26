@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Kylver-native wallpaper discovery, fit modes, and per-theme persistent selection state.
-
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -15,32 +13,22 @@ use crate::loader::normalize_theme_slug;
 use crate::monitor::{MonitorSelector, NormalizedRect};
 use crate::paths::{XdgEnv, kylver_data_dirs};
 
-/// Immutable distribution-level wallpaper directory.
 pub const SYSTEM_WALLPAPERS_DIR: &str = "/usr/share/kylver/wallpapers";
 
-/// Supported still-image wallpaper file extensions (lowercase, without leading dot).
 pub const SUPPORTED_WALLPAPER_EXTENSIONS: &[&str] =
     &["png", "jpg", "jpeg", "webp", "bmp", "gif", "exr", "avif"];
 
-/// Scaling & alignment mode applied when fitting a wallpaper to an output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WallpaperFit {
-    /// Scale preserving aspect ratio to completely fill the output, cropping overflow centered.
     #[default]
     Cover,
-    /// Scale preserving aspect ratio so the entire image fits inside the output (`surface.base`
-    /// fills any letterbox bars).
     Contain,
-    /// Stretch non-uniformly to fill the exact output dimensions.
     Stretch,
-    /// Display at 1:1 native pixel size centered on the output (`surface.base` fills margins).
     Center,
 }
 
 impl WallpaperFit {
-    /// Parses a fit mode string (`"cover"`, `"contain"`, `"stretch"`, `"center"`, with `"fill"`
-    /// accepted as an alias for `"cover"` and `"fit"` for `"contain"`).
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -52,7 +40,6 @@ impl WallpaperFit {
         }
     }
 
-    /// Returns the canonical wire/TOML string representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -64,7 +51,6 @@ impl WallpaperFit {
     }
 }
 
-/// Returns `true` if `path` has a supported still-image wallpaper extension.
 #[must_use]
 pub fn is_supported_wallpaper_path(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -75,8 +61,6 @@ pub fn is_supported_wallpaper_path(path: &Path) -> bool {
         .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
-/// Resolves Kylver's per-user wallpaper directory: `$XDG_CONFIG_HOME/kylver/wallpapers` or
-/// `~/.config/kylver/wallpapers`.
 #[must_use]
 pub fn user_wallpapers_dir() -> Option<PathBuf> {
     XdgEnv::from_env()
@@ -84,8 +68,6 @@ pub fn user_wallpapers_dir() -> Option<PathBuf> {
         .map(|dir| dir.join("wallpapers"))
 }
 
-/// Resolves the user's Pictures wallpaper directory: `$XDG_PICTURES_DIR/Wallpapers` or
-/// `~/Pictures/Wallpapers`.
 #[must_use]
 pub fn pictures_wallpapers_dir() -> Option<PathBuf> {
     let xdg_pictures = std::env::var_os("XDG_PICTURES_DIR")
@@ -108,15 +90,6 @@ fn pictures_wallpapers_dir_with(
         .map(|h| h.join("Pictures/Wallpapers"))
 }
 
-/// Deterministic helper backing [`default_wallpaper_dirs`] for isolated unit tests.
-///
-/// Preserves descending priority order:
-/// 1. `$XDG_CONFIG_HOME/kylver/wallpapers` (`~/.config/kylver/wallpapers`)
-/// 2. `$XDG_PICTURES_DIR/Wallpapers` (`~/Pictures/Wallpapers`)
-/// 3. `$XDG_DATA_HOME/kylver/wallpapers` (`~/.local/share/kylver/wallpapers`)
-/// 4. `<exe_dir>/../share/kylver/wallpapers` (relocatable prefix installs)
-/// 5. `$XDG_DATA_DIRS` `kylver/wallpapers` entries in XDG priority order (e.g.
-///    `/usr/local/share/kylver/wallpapers`, `/usr/share/kylver/wallpapers`)
 #[must_use]
 pub fn default_wallpaper_dirs_with_env(
     env: &XdgEnv,
@@ -139,12 +112,6 @@ pub fn default_wallpaper_dirs_with_env(
     dirs
 }
 
-/// Returns the default Kylver-only wallpaper search directories in priority order:
-/// 1. `~/.config/kylver/wallpapers`
-/// 2. `~/Pictures/Wallpapers`
-/// 3. `~/.local/share/kylver/wallpapers`
-/// 4. `$XDG_DATA_DIRS` `kylver/wallpapers` (including `/usr/local/share/kylver/wallpapers` and
-///    `/usr/share/kylver/wallpapers`)
 #[must_use]
 pub fn default_wallpaper_dirs() -> Vec<PathBuf> {
     let env = XdgEnv::from_env();
@@ -154,8 +121,6 @@ pub fn default_wallpaper_dirs() -> Vec<PathBuf> {
     default_wallpaper_dirs_with_env(&env, xdg_pictures.as_deref())
 }
 
-/// Resolves the per-user wallpaper state file (`$XDG_STATE_HOME/kylver/wallpapers.toml` or
-/// `~/.local/state/kylver/wallpapers.toml`) remembering the chosen wallpaper per theme.
 #[must_use]
 pub fn user_wallpaper_state_path() -> Option<PathBuf> {
     XdgEnv::from_env()
@@ -163,31 +128,17 @@ pub fn user_wallpaper_state_path() -> Option<PathBuf> {
         .map(|dir| dir.join("wallpapers.toml"))
 }
 
-/// Discovered wallpaper image metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallpaperEntry {
-    /// Absolute or canonical path to the wallpaper image file.
     pub path: PathBuf,
-    /// File name including extension.
     pub filename: String,
-    /// Human-friendly display label derived from the file stem.
     pub label: String,
-    /// Theme slug when discovered under `<root>/<theme_slug>/`, or empty string for global roots.
     pub theme_slug: String,
-    /// `true` when discovered in a user-owned wallpaper directory rather than `/usr/share/kylver`.
     pub is_user: bool,
     #[serde(default)]
     pub is_hdr: bool,
 }
 
-/// Discovers still-image wallpapers across `roots` (Kylver-only).
-///
-/// Ordering:
-/// 1. Per-theme subdirectories `<root>/<active_theme>/` matching `active_theme` (if provided).
-/// 2. Top-level image files directly inside each `root`.
-/// 3. When `include_all_themes` is `true`, all other single-level subdirectories `<root>/<other>/`.
-///
-/// Entries are deduplicated by canonical path and sorted cleanly within each group.
 #[must_use]
 pub fn discover_wallpapers_in_dirs(
     roots: &[PathBuf],
@@ -312,7 +263,6 @@ fn list_images(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Formats a wallpaper file stem into a clean human-readable display label.
 #[must_use]
 pub fn format_wallpaper_label(path: &Path) -> String {
     let raw = path
@@ -558,16 +508,13 @@ impl ThemeWallpaperSelection {
     }
 }
 
-/// Per-theme remembered wallpaper selections persisted in `~/.local/state/kylver/wallpapers.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WallpaperState {
-    /// Map from normalized theme slug (e.g. `"everforest"`) to its remembered wallpaper selection.
     pub themes: BTreeMap<String, ThemeWallpaperSelection>,
 }
 
 impl WallpaperState {
-    /// Loads [`WallpaperState`] from `path`, returning an empty state if missing or malformed.
     #[must_use]
     pub fn load_from_file(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
@@ -576,10 +523,6 @@ impl WallpaperState {
         toml::from_str(&raw).unwrap_or_default()
     }
 
-    /// Saves [`WallpaperState`] atomically to `path` via sibling temporary file + rename.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on serialization or I/O failure.
     pub fn save_to_file(&self, path: &Path) -> Result<(), TokenError> {
         let serialized =
             toml::to_string_pretty(self).map_err(|err| TokenError::InvalidToml(err.to_string()))?;
@@ -605,7 +548,6 @@ impl WallpaperState {
         Ok(())
     }
 
-    /// Looks up the remembered selection for `theme_slug`.
     #[must_use]
     pub fn get(&self, theme_slug: &str) -> Option<&ThemeWallpaperSelection> {
         let slug = normalize_theme_slug(theme_slug);
@@ -618,8 +560,6 @@ impl WallpaperState {
             .map_or(WallpaperMode::Same, |entry| entry.mode)
     }
 
-    /// Sets or updates the default wallpaper for `theme_slug` while preserving mode, span, and
-    /// per-output entries.
     pub fn set(&mut self, theme_slug: &str, path: String, fit: WallpaperFit) {
         let slug = normalize_theme_slug(theme_slug);
         if !slug.is_empty() && !path.trim().is_empty() {
@@ -692,7 +632,6 @@ impl WallpaperState {
         removed
     }
 
-    /// Clears any remembered wallpaper for `theme_slug`.
     pub fn clear(&mut self, theme_slug: &str) -> bool {
         let slug = normalize_theme_slug(theme_slug);
         self.themes.remove(&slug).is_some()

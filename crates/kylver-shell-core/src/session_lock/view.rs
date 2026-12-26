@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Rune view state, callbacks and the default lock screen.
-
 use std::sync::Arc;
 
 use chrono::Local;
@@ -16,17 +14,12 @@ use super::{NativeSessionLocker, dispatch_logind_power_action};
 #[cfg(doc)]
 use crate::panel_runtime::CpuPanelRuntime;
 
-/// Maximum masked password dots rendered in the auth card before capping display count.
 pub const MAX_DISPLAYED_PASSWORD_DOTS: usize = 32;
 
-/// Compact now-playing media track summary shown in the lock screen top status strip.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockMediaInfo {
-    /// Track title (`xesam:title`).
     pub title: String,
-    /// Track artist (`xesam:artist`).
     pub artist: String,
-    /// `true` if actively playing (controls play/pause indicator).
     pub playing: bool,
     #[serde(default)]
     pub can_go_previous: bool,
@@ -93,7 +86,6 @@ impl LockMediaInfo {
         }
     }
 
-    /// Formats a compact `"Title — Artist"` (or `"Title"`) status string.
     #[must_use]
     pub fn compact_label(&self) -> String {
         let title = self.title.trim();
@@ -115,80 +107,43 @@ pub enum LockMediaCommand {
     Next,
 }
 
-/// UI interaction actions emitted by Rune lock screen elements (`on_press`) and drained by
-/// [`NativeSessionLocker`] immediately after each frame step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockUiAction {
-    /// User clicked the inline submit button on the password input field.
     SubmitPassword,
-    /// User tapped one of the bottom quick power pills (Suspend / Reboot / Shutdown).
     PowerTap(LockPowerAction),
-    /// User clicked outside the power pills, cancelling any armed Reboot/Shutdown confirmation.
     DismissPowerConfirm,
     MediaCommand(LockMediaCommand),
 }
 
-/// Complete per-output reactive view state rendered by a [`LockViewFn`] inside
-/// [`CpuPanelRuntime<LockSurfaceState>`].
 #[derive(Clone)]
 pub struct LockSurfaceState {
-    /// Wayland `wl_output` global ID.
     pub output_id: u32,
-    /// Output connector name (e.g. `"eDP-1"`).
     pub output_name: String,
-    /// Logical surface width in pixels.
     pub width: u32,
-    /// Logical surface height in pixels.
     pub height: u32,
-    /// `true` if this output displays the interactive password auth card and power pills.
     pub is_primary: bool,
-    /// Formatted local wall-clock time string (e.g. `"09:42"`).
     pub time_text: String,
-    /// Formatted local date subtitle (e.g. `"Saturday, December 12"`).
     pub date_text: String,
-    /// Login username (`user` in `user@host`).
     pub username: String,
-    /// Full display name (GECOS full name, falling back to `username`).
     pub display_name: String,
-    /// Local system hostname (`host` in `user@host`).
     pub hostname: String,
-    /// Optional decoded square user avatar RGBA8 pixels.
     pub avatar: Option<Arc<RgbaImageBuffer>>,
-    /// Cached Rune [`Pixels`] handle for [`Self::avatar`].
     pub avatar_pixels: Option<Pixels>,
-    /// Optional pre-blurred wallpaper RGBA8 pixels sized to `(width, height)`.
     pub wallpaper: Option<Arc<RgbaImageBuffer>>,
-    /// Cached Rune [`Pixels`] handle for [`Self::wallpaper`].
     pub wallpaper_pixels: Option<Pixels>,
-    /// Raw entered password character count (displayed dots clamp to
-    /// [`MAX_DISPLAYED_PASSWORD_DOTS`]).
     pub password_dot_count: usize,
-    /// `true` when Caps Lock is active.
     pub caps_lock: bool,
-    /// `true` while PAM verification is in flight.
     pub verifying: bool,
-    /// Current authentication error or `pam_faillock` lockout message, if any.
     pub error_message: Option<String>,
-    /// Number of consecutive failed auth attempts.
     pub failed_attempts: u32,
-    /// Current damped horizontal shake offset in logical pixels (`0.0` when idle).
     pub shake_offset_x: f32,
-    /// Short active XKB keyboard layout badge (e.g. `"US"`, `"DE"`).
     pub xkb_layout: String,
-    /// Live or cached battery snapshot (`!battery.is_present` hides battery pill on desktops).
     pub battery: BatterySnapshot,
-    /// Optional compact media indicator (`None` when hidden or nothing playing).
     pub media: Option<LockMediaInfo>,
-    /// Whether bottom Quick Power Action Pills (Suspend/Reboot/Shutdown) are shown.
     pub show_power_pills: bool,
-    /// Currently armed destructive power pill awaiting a second tap within 4 seconds.
     pub pending_power_confirm: Option<LockPowerAction>,
-    /// Active semantic theme tokens (used by `kylver-shell-ui` to derive `KylverLook`).
     pub tokens: SemanticTokens,
-    /// Optional resolved active window decoration pack snapshot (used by `kylver-shell-ui` when
-    /// `tokens.effects.shell_inherit_decorations` is enabled).
     pub decoration: Option<kylver_services::ShellDecorationSnapshot>,
-    /// Pending UI actions queued by `on_press` handlers for [`NativeSessionLocker`].
     pending_actions: Vec<LockUiAction>,
 }
 
@@ -243,14 +198,11 @@ impl LockSurfaceState {
         }
     }
 
-    /// Returns the number of masked password dots to render, clamped to
-    /// [`MAX_DISPLAYED_PASSWORD_DOTS`].
     #[must_use]
     pub fn displayed_dot_count(&self) -> usize {
         self.password_dot_count.min(MAX_DISPLAYED_PASSWORD_DOTS)
     }
 
-    /// Derives 1–2 uppercase avatar initials from [`Self::display_name`] or [`Self::username`].
     #[must_use]
     pub fn user_initials(&self) -> String {
         let source = if self.display_name.trim().is_empty() {
@@ -275,8 +227,6 @@ impl LockSurfaceState {
         }
     }
 
-    /// Updates the cached blurred wallpaper buffer and Rune [`Pixels`] handle if the underlying
-    /// buffer pointer changed.
     pub fn set_wallpaper(&mut self, buf: Option<Arc<RgbaImageBuffer>>) {
         let same = match (&self.wallpaper, &buf) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -290,32 +240,24 @@ impl LockSurfaceState {
         self.wallpaper = buf;
     }
 
-    /// Queues a [`LockUiAction`] from a Rune interaction callback.
     pub fn push_action(&mut self, action: LockUiAction) {
         self.pending_actions.push(action);
     }
 
-    /// Drains all pending [`LockUiAction`]s queued during the latest Rune frame.
     pub fn drain_actions(&mut self) -> Vec<LockUiAction> {
         std::mem::take(&mut self.pending_actions)
     }
 }
 
-/// Function pointer signature for rendering a lock screen surface into a Rune [`El`] tree.
 pub type LockViewFn = fn(&LockSurfaceState, &mut Cx<LockSurfaceState>) -> El;
 
-/// Optional callback invoked when a per-output [`CpuPanelRuntime<LockSurfaceState>`] is created
-/// so `kylver-shell-ui` / `kylver-kit` can register discovered Nerd/UI fonts on the runtime.
 pub type LockFontSetupFn =
     Arc<dyn Fn(&mut rune::Runtime<LockSurfaceState>, &SemanticTokens) + Send + Sync>;
 
-/// Power action execution callback (defaults to [`dispatch_logind_power_action`]).
 pub type LockPowerExecutor = Arc<dyn Fn(LockPowerAction) + Send + Sync>;
 
 pub type LockMediaExecutor = Arc<dyn Fn(LockMediaCommand) + Send + Sync>;
 
-/// Minimal fallback Rune view used when [`NativeSessionLocker`] runs without an injected
-/// `kylver-shell-ui::lock_screen::lock_screen_view`.
 #[must_use]
 pub fn default_lock_view(state: &LockSurfaceState, _cx: &mut Cx<LockSurfaceState>) -> El {
     let bg = rgba_to_linear_color(state.tokens.surface.base);

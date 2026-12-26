@@ -27,16 +27,12 @@ use super::{
 };
 use crate::state::KylverState;
 
-/// Maximum JSON-line request frame size (4 MiB, matching `kylver-protocol::ipc`).
 const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum total concurrent in-flight IPC client connections across read, relay, and write phases.
 const MAX_INFLIGHT_CONNECTIONS: usize = 64;
 
-/// Maximum time an accepted client has to finish transmitting a newline-terminated JSON request.
 const IPC_READ_DEADLINE: Duration = Duration::from_secs(2);
 
-/// Maximum time allowed to drain a queued non-blocking JSON response back to a client.
 const IPC_WRITE_DEADLINE: Duration = Duration::from_secs(2);
 
 struct PendingReader {
@@ -87,7 +83,6 @@ pub(super) fn accept_peer_if_authorized(
     }
 }
 
-/// Non-blocking Unix domain socket server implementing the `kylverctl` JSON-line control plane.
 pub struct IpcServer {
     listener: UnixListener,
     broker: Option<BrokerProbe>,
@@ -99,11 +94,6 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Binds a non-blocking control socket at `socket_path`, replacing stale unowned socket files
-    /// while refusing to clobber an active compositor instance.
-    ///
-    /// # Errors
-    /// Returns an error if binding the Unix socket or switching it to non-blocking mode fails.
     pub fn bind(socket_path: PathBuf) -> anyhow::Result<Self> {
         Self::bind_with_broker(socket_path, None)
     }
@@ -208,16 +198,11 @@ impl IpcServer {
         self.broker.as_mut().expect("broker")
     }
 
-    /// Returns the filesystem path of the bound control socket.
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 
-    /// Clones the listener file descriptor for zero-CPU `calloop` readiness wakeups.
-    ///
-    /// # Errors
-    /// Returns an error if duplicating the file descriptor fails.
     pub fn poll_fd(&self) -> anyhow::Result<OwnedFd> {
         self.listener
             .as_fd()
@@ -233,7 +218,6 @@ impl IpcServer {
         Ok(fds)
     }
 
-    /// Returns `true` when one or more relayed `shell_command` clients are awaiting `shell_reply`.
     #[must_use]
     pub fn has_pending_replies(&self) -> bool {
         !self.pending_replies.is_empty()
@@ -244,8 +228,6 @@ impl IpcServer {
         !self.pending_restarts.is_empty()
     }
 
-    /// Returns `true` when any non-blocking IPC client is currently in-flight (reading a request,
-    /// waiting for a relayed `shell_reply` or shell restart, or draining a response).
     #[must_use]
     pub fn has_active_io(&self) -> bool {
         self.broker.as_ref().is_some_and(BrokerProbe::has_active_io)
@@ -266,16 +248,10 @@ impl IpcServer {
             + self.writers.len()
     }
 
-    /// Completes any received/timed-out relayed `shell_reply` entries, accepts new non-blocking
-    /// connections, advances incremental request readers, and flushes queued response writers
-    /// without ever blocking the compositor loop.
-    ///
-    /// Returns `true` if any control request or shell reply was processed.
     pub fn poll(&mut self, state: &mut KylverState) -> bool {
         self.poll_with_accept_limit(state, usize::MAX)
     }
 
-    /// Level-triggered callers can defer excess accepts without delaying existing streams.
     pub(crate) fn poll_with_accept_limit(&mut self, state: &mut KylverState, limit: usize) -> bool {
         let now = Instant::now();
         let _ = state.poll_session_lock();
@@ -615,8 +591,6 @@ fn poll_reader(reader: &mut PendingReader) -> ReadProgress {
     }
 }
 
-/// Attempts to write as many remaining response bytes as possible without blocking.
-/// Returns `true` when finished (or on fatal write error so the writer is dropped).
 fn flush_writer_once(writer: &mut PendingWriter) -> bool {
     while writer.written < writer.bytes.len() {
         match writer.stream.write(&writer.bytes[writer.written..]) {

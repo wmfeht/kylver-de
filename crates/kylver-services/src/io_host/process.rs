@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded child processes, detached child tracking, and clipboard commands.
-
 use std::collections::BTreeMap;
 use std::process::{Child, Stdio};
 use std::sync::Mutex;
@@ -13,15 +11,12 @@ use tokio::process::Command;
 
 use crate::ServiceError;
 
-/// Default timeout applied to [`process_run`] when `timeout_ms` is omitted (5 seconds).
 pub const DEFAULT_PROCESS_TIMEOUT_MS: u64 = 5_000;
-/// Maximum permitted timeout for [`process_run`] (30 seconds).
 pub const MAX_PROCESS_TIMEOUT_MS: u64 = 30_000;
 const MAX_PROCESS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 const POST_KILL_WAIT_GRACE: Duration = Duration::from_millis(500);
 
-/// Clamps an optional process timeout into `1ms..=MAX_PROCESS_TIMEOUT_MS`.
 #[must_use]
 pub(super) fn clamped_process_timeout(timeout_ms: Option<u64>) -> Duration {
     Duration::from_millis(
@@ -67,62 +62,40 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-/// Request specification for [`process_run`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessRunSpec {
-    /// Executable program name or path (never invoked through a shell).
     pub program: String,
-    /// Positional arguments passed directly to `program`.
     #[serde(default)]
     pub args: Vec<String>,
-    /// Optional UTF-8 stdin payload written to the child process.
     #[serde(default)]
     pub stdin: Option<String>,
-    /// Optional execution timeout in milliseconds.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
-    /// Optional working directory for the child process.
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Optional environment variable overrides.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
 
-/// Output returned by [`process_run`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessRunResult {
-    /// Process exit status code (`-1` when killed by signal or timed out).
     pub exit_code: i32,
-    /// Captured UTF-8 (lossy) standard output.
     pub stdout: String,
-    /// Captured UTF-8 (lossy) standard error.
     pub stderr: String,
-    /// `true` when the child exceeded `timeout_ms` and was terminated.
     pub timed_out: bool,
 }
 
-/// Request specification for [`process_spawn_detached`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessSpawnSpec {
-    /// Executable program name or path.
     pub program: String,
-    /// Positional arguments passed directly to `program`.
     #[serde(default)]
     pub args: Vec<String>,
-    /// Optional working directory.
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Optional environment variable overrides.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
 
-/// Runs a child process asynchronously with optional `stdin` and `timeout_ms` and bounded stdout /
-/// stderr capture.
-///
-/// # Errors
-/// Returns [`ServiceError::Io`] if spawning or writing stdin fails.
 pub async fn process_run(spec: ProcessRunSpec) -> Result<ProcessRunResult, ServiceError> {
     let mut child = spawn_piped(&spec)?;
     let mut pg_guard = ProcessGroupGuard::new(&child);
@@ -265,8 +238,6 @@ async fn finish_capture(
 
 static DETACHED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 
-/// Non-blockingly reaps any previously spawned detached child processes from
-/// [`process_spawn_detached`] that have already exited, returning the number of reaped children.
 pub fn reap_detached_children() -> usize {
     let mut guard = DETACHED_CHILDREN
         .lock()
@@ -284,11 +255,6 @@ fn track_detached_child(child: Child) {
     guard.push(child);
 }
 
-/// Spawns a detached child process with null stdio, tracks it in the non-blocking child reaper
-/// so short-lived processes never linger as zombies, and returns its OS PID.
-///
-/// # Errors
-/// Returns [`ServiceError::Io`] if spawning fails.
 pub fn process_spawn_detached(spec: &ProcessSpawnSpec) -> Result<u32, ServiceError> {
     let mut cmd = std::process::Command::new(&spec.program);
     cmd.args(&spec.args)
@@ -310,19 +276,11 @@ pub fn process_spawn_detached(spec: &ProcessSpawnSpec) -> Result<u32, ServiceErr
     Ok(pid)
 }
 
-/// Copies `text` to the Wayland clipboard using `wl-copy` via stdin (never argv).
-///
-/// # Errors
-/// Returns [`ServiceError`] if `wl-copy` fails or times out.
 pub async fn clipboard_copy(text: &str) -> Result<(), ServiceError> {
     run_clipboard("wl-copy", Vec::new(), Some(text.to_owned())).await?;
     Ok(())
 }
 
-/// Reads the current Wayland clipboard text using `wl-paste --no-newline`.
-///
-/// # Errors
-/// Returns [`ServiceError`] if `wl-paste` fails or times out.
 pub async fn clipboard_read() -> Result<String, ServiceError> {
     run_clipboard("wl-paste", vec!["--no-newline".to_owned()], None).await
 }

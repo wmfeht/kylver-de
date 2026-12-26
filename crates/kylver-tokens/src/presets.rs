@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Curated built-in semantic theme presets shipped with `kylver-de`.
-
 use std::collections::BTreeMap;
 
 use crate::ansi::AnsiPalette;
@@ -12,10 +10,8 @@ use crate::tokens::{
 };
 use crate::wallpaper::WallpaperFit;
 
-/// Canonical slug of the default built-in Kylver theme (Arctic Dusk).
 pub const DEFAULT_PRESET_NAME: &str = "kylver";
 
-/// Ordered list of all bundled preset slugs.
 pub const BUNDLED_PRESET_NAMES: &[&str] = &[
     "kylver",
     "kylver-dark",
@@ -26,13 +22,11 @@ pub const BUNDLED_PRESET_NAMES: &[&str] = &[
     "gruvbox-dark",
 ];
 
-/// Returns the canonical list of bundled preset names.
 #[must_use]
 pub const fn bundled_preset_names() -> &'static [&'static str] {
     BUNDLED_PRESET_NAMES
 }
 
-/// Returns all built-in semantic theme presets in canonical order.
 #[must_use]
 pub fn bundled_presets() -> Vec<SemanticTokens> {
     vec![
@@ -46,7 +40,6 @@ pub fn bundled_presets() -> Vec<SemanticTokens> {
     ]
 }
 
-/// Looks up a built-in theme preset by slug (case-insensitive, tolerating `_` for `-`).
 #[must_use]
 pub fn preset_by_name(name: &str) -> Option<SemanticTokens> {
     let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
@@ -96,10 +89,6 @@ impl Preset {
     }
 }
 
-/// Canonical default Kylver preset (`kylver` — Arctic Dusk).
-///
-/// Modeled on Everforest Dark Medium's low-glare luminosity and contrast ramp,
-/// hue-shifted into calm maritime blue-slate tones with arctic twilight accents.
 #[must_use]
 pub fn kylver() -> SemanticTokens {
     KYLVER.tokens(external_hints(
@@ -148,13 +137,11 @@ const KYLVER: Preset = Preset {
     ansi: AnsiPalette::kylver_default(),
 };
 
-/// High-contrast dark Kylver variant (`kylver-dark`).
 #[must_use]
 pub fn kylver_dark() -> SemanticTokens {
     SemanticTokens::dark_default()
 }
 
-/// Tokyo Night dark preset (`tokyo-night`).
 #[must_use]
 pub fn tokyo_night() -> SemanticTokens {
     TOKYO_NIGHT.tokens(external_hints(
@@ -220,7 +207,6 @@ const TOKYO_NIGHT: Preset = Preset {
     },
 };
 
-/// Catppuccin Mocha dark preset (`catppuccin-mocha`).
 #[must_use]
 pub fn catppuccin_mocha() -> SemanticTokens {
     CATPPUCCIN_MOCHA.tokens(external_hints(
@@ -286,7 +272,6 @@ const CATPPUCCIN_MOCHA: Preset = Preset {
     },
 };
 
-/// Nord arctic dark preset (`nord`).
 #[must_use]
 pub fn nord() -> SemanticTokens {
     NORD.tokens(external_hints("nord", "dark", "Nord", "Nord"))
@@ -347,7 +332,6 @@ const NORD: Preset = Preset {
     },
 };
 
-/// Gruvbox Dark warm retro preset (`gruvbox-dark`).
 #[must_use]
 pub fn gruvbox_dark() -> SemanticTokens {
     GRUVBOX_DARK.tokens(external_hints(
@@ -413,7 +397,6 @@ const GRUVBOX_DARK: Preset = Preset {
     },
 };
 
-/// Daylight counterpart to `kylver-dark` (`kylver-light`).
 #[must_use]
 pub fn kylver_light() -> SemanticTokens {
     KYLVER_LIGHT.tokens(external_hints(

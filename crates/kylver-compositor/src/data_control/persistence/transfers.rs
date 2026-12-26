@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! Clipboard transfer jobs and worker lifetimes.
 use super::bounded_io::{SnapshotControl, read_snapshot_pipes_bounded};
 use super::*;
 
-/// Maximum number of concurrent background paste-writer threads serving
-/// [`SelectionOrigin::CompositorPersisted`] transfers.
 const MAX_CONCURRENT_PASTE_WRITERS: usize = 8;
 
-/// Bounded RAII guard decrementing an active-writer counter when a paste-writer thread finishes.
 struct WriterSlotGuard {
     active_writers: Arc<AtomicUsize>,
 }
@@ -19,7 +15,6 @@ impl Drop for WriterSlotGuard {
     }
 }
 
-/// Work item dispatched to the single background snapshot worker thread.
 pub(in crate::data_control) struct SnapshotWorkerJob {
     pub generation: u64,
     pub pipes: Vec<(String, OwnedFd)>,
@@ -28,14 +23,12 @@ pub(in crate::data_control) struct SnapshotWorkerJob {
     pub max_total_bytes: usize,
 }
 
-/// Completed eager snapshot delivered from the background worker back to [`ClipboardPersistenceStore`].
 pub(super) struct CompletedSnapshot {
     pub generation: u64,
     pub payloads: Vec<(String, Vec<u8>)>,
 }
 
 impl ClipboardPersistenceStore {
-    /// Ensures the single background snapshot worker thread is spawned and returns its job sender.
     pub(super) fn ensure_worker(&mut self) -> Option<&mpsc::Sender<SnapshotWorkerJob>> {
         if self.worker_tx.is_none() {
             let (job_tx, job_rx) = mpsc::channel::<SnapshotWorkerJob>();
@@ -59,10 +52,6 @@ impl ClipboardPersistenceStore {
         self.worker_tx.as_ref()
     }
 
-    /// Dispatches a non-blocking bounded paste writer for `(generation, mime_type)` into `fd`
-    /// using O(1) `Arc` sharing (zero payload copy on the compositor thread).
-    ///
-    /// Returns `true` if a matching cached payload was handed off to a background writer thread.
     pub fn spawn_paste_writer(&self, generation: u64, mime_type: &str, fd: OwnedFd) -> bool {
         let Some(bytes) = self.payload_for(generation, mime_type) else {
             return false;
@@ -120,8 +109,6 @@ impl ClipboardPersistenceStore {
     }
 }
 
-/// Background worker loop streaming clipboard snapshot pipes with bounded concurrency (1 thread),
-/// generation cancellation, and strict per-MIME / total live-buffer byte caps.
 fn snapshot_worker_main(
     job_rx: mpsc::Receiver<SnapshotWorkerJob>,
     completed_tx: mpsc::Sender<CompletedSnapshot>,

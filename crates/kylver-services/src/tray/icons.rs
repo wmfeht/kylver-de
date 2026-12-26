@@ -1,39 +1,24 @@
 // SPDX-License-Identifier: MIT
 
-//! SNI icon precedence and pixmap fallback.
 use super::*;
 
-/// Inputs extracted from `org.kde.StatusNotifierItem` properties for icon resolution.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SniIconInput<'a> {
-    /// Current item status (`NeedsAttention` prefers attention icon properties).
     pub status: TrayStatus,
-    /// Optional `IconName` property.
     pub icon_name: Option<&'a str>,
-    /// Optional `AttentionIconName` property.
     pub attention_icon_name: Option<&'a str>,
-    /// Optional app-supplied `IconThemePath`.
     pub icon_theme_path: Option<&'a str>,
-    /// Optional `IconPixmap` array.
     pub icon_pixmaps: Option<&'a [(i32, i32, Vec<u8>)]>,
-    /// Optional `AttentionIconPixmap` array.
     pub attention_icon_pixmaps: Option<&'a [(i32, i32, Vec<u8>)]>,
 }
 
-/// Resolved icon metadata produced from SNI icon names and/or ARGB32 pixmap fallbacks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedTrayIcon {
-    /// Resolved on-disk SVG/PNG path, if available.
     pub icon_path: Option<String>,
-    /// `true` when the icon follows freedesktop `*-symbolic` naming.
     pub is_symbolic: bool,
-    /// Best pixmap metadata, if any pixmap was supplied.
     pub pixmap: Option<TrayPixmapMeta>,
 }
 
-/// Resolves the effective on-disk `icon_path` for an SNI item, honoring `NeedsAttention` icons
-/// and falling back to caching `AttentionIconPixmap` / `IconPixmap` as an atomic PNG under
-/// `cache_dir`.
 #[must_use]
 pub fn resolve_sni_icon(
     input: &SniIconInput<'_>,
@@ -123,9 +108,6 @@ impl ResolvedTrayIcon {
     }
 }
 
-/// Selects the best ARGB32 pixmap entry from `IconPixmap` / `AttentionIconPixmap`, preferring
-/// complete pixel buffers with the smallest dimension `>= 48px` (crisp at 2x HiDPI) or otherwise
-/// the largest available positive-dimension pixmap.
 #[must_use]
 pub fn select_best_pixmap_entry(pixmaps: &[(i32, i32, Vec<u8>)]) -> Option<&(i32, i32, Vec<u8>)> {
     pixmaps
@@ -134,7 +116,6 @@ pub fn select_best_pixmap_entry(pixmaps: &[(i32, i32, Vec<u8>)]) -> Option<&(i32
         .min_by_key(|entry| pixmap::ArgbPixmap::from(*entry).selection_rank())
 }
 
-/// Selects the best ARGB32 pixmap metadata from `IconPixmap`.
 #[must_use]
 pub fn select_best_pixmap(pixmaps: &[(i32, i32, Vec<u8>)]) -> Option<TrayPixmapMeta> {
     let best = select_best_pixmap_entry(pixmaps)?;

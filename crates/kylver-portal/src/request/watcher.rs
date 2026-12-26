@@ -9,13 +9,9 @@ use zbus::{Connection, fdo::DBusProxy};
 
 use super::{SessionRegistry, is_unique_name_disconnect};
 
-/// Upper bound on awaiting clean exit of the `NameOwnerChanged` session watcher during shutdown.
 const WATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 impl SessionRegistry {
-    /// Spawns a background task monitoring `org.freedesktop.DBus.NameOwnerChanged` so any session
-    /// whose client disconnects from session D-Bus without calling `Session.Close()` is torn down
-    /// automatically.
     #[must_use]
     pub fn spawn_owner_disconnect_watcher(&self, connection: Connection) -> SessionWatcherHandle {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -30,14 +26,12 @@ impl SessionRegistry {
     }
 }
 
-/// Lifecycle handle for the background `NameOwnerChanged` session disconnect watcher.
 pub struct SessionWatcherHandle {
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
 
 impl SessionWatcherHandle {
-    /// Stops the background disconnect watcher cleanly within a bounded timeout.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(mut handle) = self.task.take()

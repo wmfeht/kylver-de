@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! MPRIS discovery and signal handling on a single session connection.
 use super::*;
 use futures_util::{Stream, StreamExt};
 use zbus::{MatchRule, MessageStream};
@@ -83,8 +82,6 @@ impl MediaService {
         }
     }
 
-    /// Starts the async MPRIS2 discovery, `PropertiesChanged`, and `Seeked` watcher on the session
-    /// bus.
     pub fn start(
         &self,
         rt: &tokio::runtime::Handle,

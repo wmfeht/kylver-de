@@ -4,80 +4,47 @@ use std::time::{Duration, Instant};
 
 use super::{BarEdge, LogicalRect, normalize_tooltip_text};
 
-/// Initial hover delay before a bar tooltip opens (400 ms).
 pub const TOOLTIP_INITIAL_DELAY: Duration = Duration::from_millis(400);
-/// Warm-handoff window after a tooltip hides during which hovering a neighbor opens immediately.
 pub const TOOLTIP_WARM_WINDOW: Duration = Duration::from_millis(400);
-/// Watchdog interval for detecting stale hover state on bar tooltips (100 ms).
 pub const TOOLTIP_WATCHDOG_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Tooltip display request captured from a widget's hover and `El::on_layout` rectangle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TooltipRequest {
-    /// Widget or extension identifier that owns this tooltip.
     pub owner_id: String,
-    /// Tooltip label text.
     pub text: String,
-    /// Output-local anchor rectangle of the hovered widget.
     pub anchor_rect: LogicalRect,
-    /// Edge where the host bar is attached.
     pub bar_edge: BarEdge,
-    /// When `true`, `anchor_rect` belongs to a panel control (placed below, flipping above near
-    /// the bottom edge) rather than the bar strip.
     pub is_panel: bool,
-    /// Logical `(width, height)` of the host output.
     pub monitor_size: (f32, f32),
-    /// Optional Wayland `wl_output` global name.
     pub monitor_global_id: Option<u32>,
 }
 
-/// Lifecycle phase of [`TooltipStateMachine`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum TooltipPhase {
-    /// No tooltip pending or visible.
     Idle,
-    /// Waiting out [`TOOLTIP_INITIAL_DELAY`] before revealing `request`.
     Pending {
-        /// Request waiting to be revealed.
         request: TooltipRequest,
-        /// Timestamp when the tooltip becomes visible.
         show_at: Instant,
-        /// Last hover heartbeat timestamp.
         last_seen: Instant,
     },
-    /// Tooltip is currently shown.
     Visible {
-        /// Currently visible request.
         request: TooltipRequest,
-        /// Timestamp when the tooltip was revealed.
         shown_at: Instant,
-        /// Last hover heartbeat timestamp.
         last_seen: Instant,
     },
-    /// Recently hidden tooltip within the warm-handoff window.
     Cooldown {
-        /// Timestamp when warm handoff expires back to [`Self::Idle`].
         warm_until: Instant,
     },
 }
 
-/// Side-effect instruction returned by [`TooltipStateMachine`] transitions.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TooltipCommand {
-    /// No panel update required.
     Noop,
-    /// Schedule a timer tick at the given [`Instant`].
     ScheduleTick(Instant),
-    /// Reveal or update the floating tooltip panel for this request.
     Show(TooltipRequest),
-    /// Hide the floating tooltip panel.
     Hide,
 }
 
-/// Pure, deterministic state machine implementing bar tooltip timing:
-/// - **400 ms** initial hover delay
-/// - **400 ms** warm-handoff window (hovering a neighbor opens at **0 ms**)
-/// - **100 ms** stale-hover watchdog
 #[derive(Clone, Debug)]
 pub struct TooltipStateMachine {
     phase: TooltipPhase,
@@ -93,7 +60,6 @@ impl Default for TooltipStateMachine {
 }
 
 impl TooltipStateMachine {
-    /// Creates a new [`TooltipStateMachine`] with default desktop timings.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -104,13 +70,11 @@ impl TooltipStateMachine {
         }
     }
 
-    /// Returns the current [`TooltipPhase`].
     #[must_use]
     pub const fn phase(&self) -> &TooltipPhase {
         &self.phase
     }
 
-    /// Returns the currently visible tooltip request, if any.
     #[must_use]
     pub fn visible_request(&self) -> Option<&TooltipRequest> {
         match &self.phase {
@@ -119,13 +83,11 @@ impl TooltipStateMachine {
         }
     }
 
-    /// Returns `true` when the tooltip is actively visible.
     #[must_use]
     pub const fn is_visible(&self) -> bool {
         matches!(self.phase, TooltipPhase::Visible { .. })
     }
 
-    /// Returns `true` when within the warm-handoff window (visible or inside post-hide cooldown).
     #[must_use]
     pub fn is_warm(&self, now: Instant) -> bool {
         match &self.phase {
@@ -135,7 +97,6 @@ impl TooltipStateMachine {
         }
     }
 
-    /// Handles pointer hover entering a widget.
     pub fn on_hover_enter(&mut self, mut request: TooltipRequest, now: Instant) -> TooltipCommand {
         let normalized = normalize_tooltip_text(&request.text);
         if normalized.is_empty() {
@@ -161,7 +122,6 @@ impl TooltipStateMachine {
         TooltipCommand::ScheduleTick(show_at)
     }
 
-    /// Refreshes hover liveness for `owner_id` so the 100 ms watchdog keeps the tooltip open.
     pub fn on_hover_heartbeat(&mut self, owner_id: &str, now: Instant) {
         match &mut self.phase {
             TooltipPhase::Pending {
@@ -176,7 +136,6 @@ impl TooltipStateMachine {
         }
     }
 
-    /// Handles pointer leaving `owner_id`, starting warm-handoff cooldown if visible.
     pub fn on_hover_leave(&mut self, owner_id: &str, now: Instant) -> TooltipCommand {
         match &self.phase {
             TooltipPhase::Visible { request, .. } if request.owner_id == owner_id => {
@@ -193,8 +152,6 @@ impl TooltipStateMachine {
         }
     }
 
-    /// Synchronizes an active pending or visible tooltip's text against freshly rendered
-    /// `(owner_id, tooltip_text)` updates.
     pub fn sync_owner_texts(
         &mut self,
         updates: &[(String, String)],
@@ -245,7 +202,6 @@ impl TooltipStateMachine {
         }
     }
 
-    /// Immediately dismisses any pending or visible tooltip.
     pub fn dismiss(&mut self, now: Instant, preserve_warm: bool) -> TooltipCommand {
         let was_visible = self.is_visible();
         self.phase = if was_visible && preserve_warm {
@@ -262,7 +218,6 @@ impl TooltipStateMachine {
         }
     }
 
-    /// Advances scheduled reveal and cooldown timers to `now`.
     pub fn tick(&mut self, now: Instant) -> TooltipCommand {
         match &self.phase {
             TooltipPhase::Pending {
@@ -284,7 +239,6 @@ impl TooltipStateMachine {
         }
     }
 
-    /// Runs the 100 ms stale-hover watchdog check.
     pub fn watchdog_tick(&mut self, now: Instant, hover_alive: bool) -> TooltipCommand {
         match &self.phase {
             TooltipPhase::Visible { last_seen, .. } => {
@@ -310,7 +264,6 @@ impl TooltipStateMachine {
         }
     }
 
-    /// Returns the next deadline at which [`Self::tick`] or [`Self::watchdog_tick`] should run.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
         match &self.phase {

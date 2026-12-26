@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Socket-backed clients for the manually driven display and the headless backend.
-
 use std::{
     fs::File,
     io::Write,

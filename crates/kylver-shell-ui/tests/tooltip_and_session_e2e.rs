@@ -1,22 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Full-stack end-to-end integration tests for Component 07 UI & shell orchestration:
-//! 1. Real floating tooltips (`StatusBar` + `LuauBarExtensions` + `BarAnchorRegistry` +
-//!    `TooltipManager` + `TooltipSurface`): real `El::on_layout` anchor capture (never dummy
-//!    `[0, 0, 1, 1]`), 400ms initial delay (hidden at 399ms, revealed at 400ms with 6px offset
-//!    and non-zero Rune render output), 0ms warm-handoff switching across workspace pills and
-//!    Luau bar extension icons, stationary stability (+500ms), and dismissal via `PointerLeave`,
-//!    `PointerButton`, and 100ms stale-hover watchdog expiry.
-//! 2. Session confirmation flow (`StartMenu` + real bundled `extensions/kylver.menu-dialog` +
-//!    `LuauModalSurface` + `RealHostBridge`): `PowerActionKind::Logout` opens `kylver.menu-dialog`
-//!    in `confirm` mode, `Escape` cancels without emitting `QuitSession`, default `Enter` cancels
-//!    because Cancel starts focused, and explicit `Tab` + `Enter` confirms and emits `QuitSession`.
-//! 3. Multi-domain OSD startup suppression & reactive pills (`ServiceHub::offline()` +
-//!    `RealHostBridge` + real bundled `extensions/kylver.osd` + `LuauHudSurface`): stays hidden
-//!    through all initial async hydrations across PipeWire, Monitor, Compositor, and Power, then
-//!    renders and auto-dismisses (via virtual timers) for mic mute, display brightness, keyboard
-//!    brightness, Caps Lock, XKB layout, power profile, and Night Light changes.
-
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -79,18 +62,14 @@ fn sample_hud_ctx() -> OverlayCtx {
     }
 }
 
-// ============================================================================
 // 1. Full-Stack Floating Tooltip E2E (StatusBar + LuauBarExtensions + TooltipSurface)
-// ============================================================================
 
 #[test]
 fn tooltip_full_stack_status_bar_luau_widget_and_tooltip_surface_e2e() {
     tooltip::exercise_hover_transitions();
 }
 
-// ============================================================================
 // 2. Session Confirmation E2E (StartMenu -> kylver.menu-dialog confirm -> Escape / Enter)
-// ============================================================================
 
 type Extensions = Arc<Mutex<ExtensionManager>>;
 
@@ -360,9 +339,7 @@ fn session_confirmation_start_menu_to_kylver_menu_dialog_escape_and_enter_e2e() 
     dialog.reopen_and_confirm();
 }
 
-// ============================================================================
 // 3. Multi-Domain OSD Startup Suppression & Reactive Pills E2E
-// ============================================================================
 
 fn mock_display(tmp: &TempDir) -> std::path::PathBuf {
     let backlight_root = tmp.path().join("backlight");
@@ -572,7 +549,6 @@ impl<'a> Osd<'a> {
         mut power_snap: PowerSnapshot,
     ) {
         let hub = self.hub;
-        // --- Phase B: Trigger all 7 reactive domains and verify OSD pill + auto-dismiss ---
 
         // 1. Mic mute change.
         pw_snap.sources[0].muted = true;
@@ -643,7 +619,6 @@ fn multi_domain_osd_startup_suppression_and_reactive_pills_e2e() {
         wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), dispatcher.clone());
 
     let mut osd = Osd::mount(&hub, &ext_mgr, &bridge, &dispatcher);
-    // --- Phase A: Async initial hydration across PipeWire, Monitor, Compositor, and Power ---
     // PipeWire initial hydration (default sink 60% unmuted + default source 80% unmuted).
     let pw_snap = audio_snapshot(0.60, 60);
     hub.pipewire().set_snapshot(pw_snap.clone());
@@ -666,9 +641,7 @@ fn multi_domain_osd_startup_suppression_and_reactive_pills_e2e() {
     osd.exercise_changes(pw_snap, comp_snap, power_snap);
 }
 
-// ============================================================================
 // 4. Hardware Command Dispatch -> ServiceHub + kylver.osd + kylver.menu-dialog
-// ============================================================================
 
 fn hydrate_hardware(hub: &ServiceHub, backlight_root: std::path::PathBuf) {
     // Hydrate initial PipeWire, Monitor, and MPRIS baselines silently (startup suppression).

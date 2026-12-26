@@ -1,15 +1,7 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- Kylver Shell Luau Extension API Type Definitions
---
--- Used by `luau-lsp analyze --definitions=types/kylver-shell.d.luau` for all
--- bundled and user shell extensions under `extensions/**/*.luau` and
--- `~/.config/kylver/extensions/**/*.luau`.
-
---------------------------------------------------------------------------------
 -- Common JSON & Action Types
---------------------------------------------------------------------------------
 
 export type JsonValue = nil | boolean | number | string | { JsonValue } | { [string]: JsonValue }
 export type JsonObject = { [string]: JsonValue }
@@ -214,9 +206,7 @@ export type EventProps = {
 	style: NodeStyle?,
 }
 
---------------------------------------------------------------------------------
 -- Declarative ViewNode IR & 2D Canvas Primitives
---------------------------------------------------------------------------------
 
 export type CanvasPoint = { x: number, y: number } | { number }
 
@@ -620,9 +610,7 @@ export type UiModule = {
 	draw: UiDrawModule,
 }
 
---------------------------------------------------------------------------------
 -- Extension Lifecycle Contexts & Module Interface
---------------------------------------------------------------------------------
 
 export type InitCtx = {
 	id: string,
@@ -715,9 +703,7 @@ export type ExtensionModule<State = any> = {
 	destroy: ((state: State) -> ())?,
 }
 
---------------------------------------------------------------------------------
 -- Host Capability Modules (`shell.*`)
---------------------------------------------------------------------------------
 
 export type TopicCallback = (payload: JsonValue, topic: string, state: any) -> ()
 export type IpcCallback = (action: string, args: { JsonValue }, state: any) -> JsonValue
@@ -1025,9 +1011,7 @@ export type ShellTzModule = {
 	local_zone: () -> string,
 }
 
---------------------------------------------------------------------------------
 -- Kylver-Native Desktop & System Service Modules
---------------------------------------------------------------------------------
 
 export type WorkspaceSnapshot = {
 	id: number,

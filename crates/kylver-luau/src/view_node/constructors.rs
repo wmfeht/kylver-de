@@ -2,10 +2,6 @@
 
 use mlua::{Lua, Table, Value};
 
-/// Registers the ergonomic `ui` table of declarative node constructors in a Luau VM.
-///
-/// # Errors
-/// Returns an [`mlua::Error`] if creating Luau tables or functions fails.
 pub fn register_ui_module(lua: &Lua) -> mlua::Result<Table> {
     let ui = lua.create_table()?;
 

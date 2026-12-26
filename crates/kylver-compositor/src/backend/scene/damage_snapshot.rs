@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-output Stage B scene damage snapshot builder summarizing every composited layer for
-//! incremental KMS `FB_DAMAGE_CLIPS` and GPU scissor-clipped partial compositing.
-
 use std::collections::HashMap;
 
 use kylver_core::{OutputId, Rect, WindowId, WindowPose};
@@ -49,7 +46,6 @@ use super::{
     window_layout::OrderedVisibleWindow,
 };
 
-/// Borrowed per-frame scene snapshot inputs passed to [`build_output_damage_snapshot`].
 pub(super) struct DamageSnapshotInput<'a> {
     pub(super) tracker: &'a OutputDamageTracker,
     pub(super) state: &'a KylverState,

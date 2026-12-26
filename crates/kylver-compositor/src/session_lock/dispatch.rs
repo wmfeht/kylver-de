@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Session and per-output role requests from the Wayland dispatch callbacks.
 use super::*;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 

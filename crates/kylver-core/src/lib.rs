@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure Elm-style `(State, Action) -> (DesiredState, Effects[])` compositor core, three-geometry
-//! window model (configured, committed, visual [`WindowPose`]), critically damped spring
-//! reconciliation ([`SpringReconciler`]), inverse hit-testing, interactive move/resize grab state
-//! machines, and pluggable [`LayoutEngine`] support.
-
 mod action;
 pub mod astronomy;
 pub mod decoration;

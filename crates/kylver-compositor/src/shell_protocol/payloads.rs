@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded transfer of snapshots, catalogs and shell replies across Wayland.
-
 use std::{
     ffi::CStr,
     fs::File,
@@ -23,17 +21,9 @@ use tracing::{debug, warn};
 use super::ShellProtocolState;
 use crate::state::KylverState;
 
-/// Maximum byte length accepted for a `kylver_shell_manager_v1.shell_reply_fd` payload (4 MiB).
 const MAX_SHELL_REPLY_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum byte length accepted for a `kylver_shell_manager_v1.sync_app_catalog_fd` payload (2 MiB).
 pub(super) const MAX_APP_CATALOG_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum byte length accepted for a `kylver_shell_manager_v1.set_output_hdr_fd` payload (256 KiB).
 const MAX_HDR_PATCH_FD_BYTES: usize = 256 * 1024;
-/// Conservative byte ceiling for inline Wayland string messages (`state_snapshot`, `theme_changed`,
-/// `hdr_state_snapshot`, `set_window_hdr`, `set_output_hdr`).
-/// `wayland-backend`'s server socket uses a fixed 4096-byte outgoing buffer (`DEFAULT_MAX_BUFFER_SIZE`)
-/// and silently disconnects the client (`DisconnectReason::ConnectionClosed`) on any message that
-/// exceeds it. Larger payloads automatically stream over a `memfd` via `*_fd` events.
 pub(super) const MAX_INLINE_SHELL_REPLY_BYTES: usize = 3072;
 
 fn write_shell_event_memfd(name: &CStr, bytes: &[u8]) -> std::io::Result<(File, u32)> {

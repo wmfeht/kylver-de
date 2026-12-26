@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Modal, popout, tooltip and capture actions.
-
 use std::time::Instant;
 
 use crate::luau_host::{LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID};

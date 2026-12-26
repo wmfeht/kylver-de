@@ -1,11 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.emojis/init.luau
--- 480px framed-card Emoji Picker modal with live cross-category search,
--- canonical CLDR category tabs, atomic recents persistence, 2D grid navigation,
--- and instant clipboard copy via shell.clipboard.copy.
-
 local View = require("./view")
 
 type EmojiEntry = View.EmojiEntry
@@ -32,9 +27,7 @@ local CANONICAL_CATEGORIES: { string } = {
 
 local M = {}
 
---------------------------------------------------------------------------------
 -- Built-in Fallback Dataset (36 common emojis across all 8 canonical categories)
---------------------------------------------------------------------------------
 
 type RawFallbackEmoji = {
 	glyph: string,
@@ -97,9 +90,7 @@ local BUILTIN_FALLBACK: { RawFallbackEmoji } = {
 	{ glyph = "🏳️‍🌈", name = "rainbow flag", keywords = { "rainbow", "pride", "flag" }, category = "Symbols & Flags" },
 }
 
---------------------------------------------------------------------------------
 -- Pure-Luau RFC 8259 JSON Codec (UTF-16 surrogate pair decoding + fast path)
---------------------------------------------------------------------------------
 
 local function skip_ws(s: string, i: number): number
 	local n = #s
@@ -353,9 +344,7 @@ local function json_encode_string_array(items: { string }): string
 	return "[" .. table.concat(parts, ",") .. "]"
 end
 
---------------------------------------------------------------------------------
 -- Helpers
---------------------------------------------------------------------------------
 
 local function trim(s: string): string
 	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
@@ -520,9 +509,7 @@ local function build_fallback_catalog(): ({ EmojiEntry }, { [string]: EmojiEntry
 	return out, by_glyph
 end
 
---------------------------------------------------------------------------------
 -- Dataset Resolution & Atomic Recents Persistence
---------------------------------------------------------------------------------
 
 local function normalize_path(path: string): string
 	if path == "" then
@@ -833,9 +820,7 @@ local function record_recent(state: EmojiState, glyph: string)
 	save_recents(state)
 end
 
---------------------------------------------------------------------------------
 -- Filtering, Categories, and Grid Navigation
---------------------------------------------------------------------------------
 
 local function rebuild_categories(state: EmojiState)
 	local cats: { string } = { "Recent", "All" }
@@ -1034,9 +1019,7 @@ local function move_grid(state: EmojiState, dir: string)
 	end
 end
 
---------------------------------------------------------------------------------
 -- Extension Lifecycle Hooks
---------------------------------------------------------------------------------
 
 function M.init(ctx: any): EmojiState
 	pcall(shell.ipc.register, "emojis", nil)

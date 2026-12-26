@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Reactive state, navigation, keyboard handling, command routing, and action dispatch for
-//! Kylver's native Rune Start Menu launcher.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use kylver_kit::fonts::ShellFonts;
@@ -80,12 +77,8 @@ pub(crate) use shortcuts::{
 };
 pub use shortcuts::{digit_to_pin_index, physical_digit_to_pin_index};
 
-/// Canonical `kylver_shell_panel_v1` panel identifier for the Start Menu launcher.
 pub const START_MENU_ID: &str = DEFAULT_LAUNCHER_PANEL_ID;
 
-/// Reactive [`ServiceSlice`] subscriptions for the Start Menu.
-///
-/// Explicitly excludes [`ServiceSlice::Clock`] so a hidden launcher never wakes on clock ticks.
 pub const START_MENU_SLICES: &[ServiceSlice] = &[
     ServiceSlice::Launcher,
     ServiceSlice::Compositor,
@@ -111,40 +104,28 @@ pub const SEARCH_MIN_VISIBLE_ROWS: usize = 4;
 pub const SEARCH_MAX_VISIBLE_ROWS: usize = 8;
 pub const BROWSE_TARGET_HEIGHT: f32 = 460.0;
 
-/// Logical width of the centered launcher panel.
 pub const OMACAST_WIDTH: f32 = SHELF_WIDTH;
-/// Logical height of the two-row launcher shelf panel.
 pub const OMACAST_HEIGHT: f32 = SHELF_TWO_ROW_HEIGHT;
-/// Minimum logical panel width required for standard layout.
 pub const COMPACT_WIDTH_THRESHOLD: f32 = 520.0;
 
 pub const ALL_APPS_BUTTON_KEY: &str = "startmenu-all-apps-btn";
 pub const SHELF_CONTAINER_KEY: &str = "startmenu-pin-shelf";
 
-/// Stable Rune element key for the search query input field.
 pub const QUERY_FIELD_KEY: &str = "startmenu-query";
-/// Stable Rune element key for the Home left-column scrollable menu viewport.
 pub const MENU_VIEWPORT_KEY: &str = "startmenu-menu-list";
-/// Stable Rune element key for the Home right-column scrollable pinned list viewport.
 pub const PINNED_VIEWPORT_KEY: &str = "startmenu-pinned-grid";
-/// Stable Rune element key for the Browse / Search full-width scrollable list viewport.
 pub const LIST_VIEWPORT_KEY: &str = "startmenu-list";
 pub const SETTINGS_BUTTON_KEY: &str = "startmenu-settings-btn";
-/// Stable Rune element key for the footer Lock shortcut button.
 pub const LOCK_BUTTON_KEY: &str = "startmenu-lock-btn";
 pub const SUSPEND_BUTTON_KEY: &str = "startmenu-suspend-btn";
 pub const LOGOUT_BUTTON_KEY: &str = "startmenu-logout-btn";
 pub const REBOOT_BUTTON_KEY: &str = "startmenu-reboot-btn";
 pub const SHUTDOWN_BUTTON_KEY: &str = "startmenu-shutdown-btn";
 
-/// Synthetic collapsible folder identifier for Recent Files in the Home left column.
 pub const RECENT_FOLDER_ID: &str = "__recent__";
-/// Synthetic guidance row identifier shown when expanded Recent Files has no entries.
 pub const RECENT_NOTICE_ID: &str = "__recent_notice__";
-/// Synthetic menu item identifier for the `Reload Theme` action under `appearance`.
 pub use kylver_services::launcher::RELOAD_THEME_ITEM_ID;
 
-/// Number of rows stepped by `PageUp` / `PageDown`.
 pub const PAGE_STEP: isize = 6;
 
 #[must_use]
@@ -192,132 +173,80 @@ pub fn is_compact_width(viewport_w: f32) -> bool {
     PanelWidth(viewport_w).is_compact()
 }
 
-/// Active Start Menu body mode when the search query is empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewMode {
-    /// Five-column pin shelf with up to ten `Ctrl+1..0` quick-launch slots.
     Home,
-    /// Full-width submenu / category browser with clickable breadcrumb navigation.
     Browse {
-        /// Active route identifier (`"apps"`, `"windows"`, `"recent"`, `"appearance.themes"`,
-        /// `"session"`, etc.).
         route: String,
-        /// Human-readable breadcrumb trail below Home (e.g. `["Appearance", "Themes"]`).
         breadcrumbs: Vec<String>,
     },
 }
 
-/// Which column holds keyboard focus inside [`ViewMode::Home`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HomeFocus {
-    /// Left Menu/Apps/Recent tree column.
     #[default]
     Menu,
-    /// Right Pinned quick-launch grid column.
     Pinned,
 }
 
-/// Discriminates native menu tree entries from the inline collapsible Recent folder rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TreeRowKind {
-    /// Standard [`kylver_services::launcher::MenuTree`] item or submenu container.
     Menu,
-    /// Collapsible `Recent` folder header row in the Home left column.
     RecentFolder,
-    /// Expanded recent file leaf rendered inside the collapsible `Recent` folder.
     RecentFile(RecentFile),
-    /// Guidance row shown inside the expanded `Recent` folder when no entries are available.
     RecentNotice(RecentFilesStatus),
 }
 
-/// View-ready row displayed in the Home left-column menu tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeRow {
-    /// Stable item identifier.
     pub item_id: String,
-    /// Parent container ID.
     pub parent_id: String,
-    /// Submenu target ID when `is_folder == true`.
     pub target: String,
-    /// Structural row flavor (menu node, collapsible Recent folder, or Recent file).
     pub row_kind: TreeRowKind,
-    /// Launcher item kind.
     pub kind: MenuKind,
-    /// Optional runtime badge (`TUI` / `WEB`).
     pub badge: AppBadge,
-    /// Semantic icon identifier from the menu tree.
     pub icon: String,
-    /// Desktop application ID (when applicable).
     pub app_id: String,
-    /// Primary display label.
     pub label: String,
-    /// Secondary subtitle/description.
     pub description: String,
-    /// Typed action triggered on activation.
     pub action_kind: LauncherActionKind,
-    /// `true` when this row drills into a folder/submenu.
     pub is_folder: bool,
-    /// Number of direct children shown as a subtle count indicator.
     pub child_count: usize,
-    /// `true` when this item is currently pinned.
     pub pinned: bool,
-    /// `true` when this row represents the currently active theme preset.
     pub active_theme: bool,
-    /// Optional 15-color palette preview for `SwitchTheme` rows.
     pub theme_palette: Option<ThemePaletteSummary>,
 }
 
-/// View-ready tile displayed in the Home right-column pinned quick-launch grid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedTile {
-    /// Stable item identifier (e.g. `"apps.foot"`).
     pub item_id: String,
-    /// Primary tile label.
     pub label: String,
     pub original_label: String,
     pub icon_override: Option<String>,
     pub color_override: Option<String>,
-    /// Launcher item kind.
     pub kind: MenuKind,
-    /// Optional runtime badge (`TUI` / `WEB`).
     pub badge: AppBadge,
-    /// Semantic icon identifier from the menu tree.
     pub icon: String,
-    /// Desktop application ID.
     pub app_id: String,
-    /// Submenu target ID when `kind` is a container.
     pub target: String,
-    /// Secondary detail shown in the pinned preview strip.
     pub detail: String,
-    /// Typed action triggered on activation.
     pub action_kind: LauncherActionKind,
-    /// Single-digit `Ctrl+1..0` shortcut badge for the ten active shelf slots.
     pub shortcut: Option<&'static str>,
 }
 
-/// Section grouping for full-width ranked search results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SearchSection {
-    /// Inline calculator evaluation result.
     Calculator,
-    /// Exclusive `>` command runner entry, history item, or `$PATH` completion.
     Command,
-    /// Top globally ranked matches promoted ahead of grouped remainder sections.
     BestMatches,
-    /// Pinned favorite matching the active query.
     Pinned,
-    /// Open compositor window matching the active query.
     Windows,
-    /// Installed desktop application matching the active query.
     Apps,
-    /// Recently opened file or folder matching the active query.
     Recent,
-    /// Built-in Kylver system menu action, submenu, or theme preset.
     System,
 }
 
 impl SearchSection {
-    /// Uppercase section heading rendered above each search group.
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
@@ -333,39 +262,24 @@ impl SearchSection {
     }
 }
 
-/// Ranked search result paired with its visual [`SearchSection`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchRow {
-    /// Section header group this row belongs to.
     pub section: SearchSection,
-    /// Underlying [`DisplayRow`] from `kylver-services::launcher`.
     pub row: DisplayRow,
 }
 
-/// Origin of an open right-click context menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextMenuOrigin {
-    /// Triggered on a row in the Home left tree, Browse list, or Search list.
     MenuItem,
-    /// Triggered on a tile inside the Home right-column Pinned grid.
-    PinnedTile {
-        /// Zero-based tile index inside [`StartMenuState::pinned_tiles`].
-        index: usize,
-    },
+    PinnedTile { index: usize },
 }
 
-/// Active right-click context menu state (`Pin to Start` / `Unpin from Start`).
 #[derive(Clone, Debug)]
 pub struct ContextMenuState {
-    /// Target launcher item ID.
     pub item_id: String,
-    /// Human-readable item label.
     pub label: String,
-    /// Whether the target is a submenu container.
     pub is_container: bool,
-    /// Where the context menu was opened.
     pub origin: ContextMenuOrigin,
-    /// Pointer press anchor used by `rune_kit::context_menu`.
     pub point: PointerPress,
 }
 
@@ -415,7 +329,6 @@ pub const FOOTER_POWER_ACTIONS: &[FooterPowerAction] = &[
     },
 ];
 
-/// Converts a launcher [`PowerActionKind`] into the canonical [`SessionPowerAction`].
 #[must_use]
 pub const fn session_power_action_for(action: PowerActionKind) -> SessionPowerAction {
     match action {
@@ -461,83 +374,51 @@ pub enum ClipboardCopyState {
     },
 }
 
-/// Complete reactive state owned by Kylver's Rune Start Menu runtime.
 pub struct StartMenuState {
-    /// Resolved Kylver visual tokens and `rune_kit::Kit`.
     pub look: KylverLook,
-    /// Active theme slug (highlighted with a checkmark inside the Themes browser).
     pub active_theme_name: String,
-    /// Snapshot of installed apps, open windows, recent files, pins, and menu tree.
     pub launcher: LauncherSnapshot,
-    /// Ordered pluggable search provider registry (calculator, `>` command runner, apps, windows,
-    /// recent files, and future extensions).
     pub provider_registry: ProviderRegistry,
-    /// Launcher layout and provider preferences (`StartMenu` vs `Omacast`, `max_recent`, etc.).
     pub config: LauncherConfig,
     power_confirm_overrides: Vec<(String, bool)>,
-    /// Automatically computed top inset derived from a top-docked status bar (`0.0` otherwise).
     pub bar_top_inset: f32,
     viewport_size: Option<(f32, f32)>,
     runtime_extras: LauncherRuntimeExtras,
-    /// Whether the Start Menu panel is currently visible.
     pub visible: bool,
 
-    /// Current primary body mode when the search query is empty.
     pub mode: ViewMode,
-    /// Focused column when in [`ViewMode::Home`].
     pub home_focus: HomeFocus,
-    /// Active menu ID (`"root"`, `"apps"`, `"windows"`, `"recent"`, `"appearance.themes"`, etc.).
     pub active_menu: String,
-    /// Parent route stack for `Browse` breadcrumb back-navigation.
     pub nav_stack: Vec<String>,
-    /// Live Rune text-input model driving automatic full-width ranked search.
     pub query: TextEdit,
 
-    /// Current folder displayed in the Home left column (`"root"` or a submenu ID).
     pub menu_folder: String,
-    /// Folder navigation stack `(parent_folder, entered_item_id)` inside the Home left column.
     pub menu_stack: Vec<(String, String)>,
-    /// Whether the inline `Recent` folder is expanded inside the Home left column.
     pub recent_expanded: bool,
-    /// Rendered rows in the Home left column.
     pub tree_rows: Vec<TreeRow>,
-    /// Selected row index in [`Self::tree_rows`].
     pub tree_selected: usize,
 
-    /// Rendered tiles in the Home right-column pinned grid.
     pub pinned_tiles: Vec<PinnedTile>,
-    /// Selected tile index in [`Self::pinned_tiles`].
     pub pinned_selected: usize,
-    /// Effective global chord label for toggling the launcher (`launcher_toggle`).
     pub launcher_shortcut: Option<String>,
 
-    /// Rendered rows when in [`ViewMode::Browse`].
     pub browse_rows: Vec<DisplayRow>,
-    /// Selected row index in [`Self::browse_rows`].
     pub browse_selected: usize,
 
-    /// Rendered sectioned rows when [`Self::is_searching`] is `true`.
     pub search_rows: Vec<SearchRow>,
-    /// Selected row index in [`Self::search_rows`].
     pub search_selected: usize,
 
-    /// Active right-click context menu, if any.
     pub context_menu: Option<ContextMenuState>,
     pub customize: Option<CustomizeDialogState>,
     customize_generation: u64,
-    /// Transient footer feedback message (e.g. `"Pinned Foot"`, `"Applied theme tokyo-night"`).
     pub status_hint: Option<String>,
     pub copy_state: ClipboardCopyState,
     pub launch_state: LaunchRecoveryState,
     pub last_removed_pin: Option<UndoablePin>,
-    /// Canonical route key of the active route (used by `toggle` to decide close vs switch).
     pub active_route_key: Option<String>,
 
-    /// Scrollbar handle for the Home left menu tree.
     pub menu_bar: ScrollBar,
-    /// Scrollbar handle for the Home right pinned grid.
     pub pinned_bar: ScrollBar,
-    /// Scrollbar handle for the Browse and Search full-width lists.
     pub list_bar: ScrollBar,
     pub(crate) pinned_metrics: paging::ListMetrics,
     pub edit_pins: bool,
@@ -591,8 +472,6 @@ fn initial_route_key() -> String {
 }
 
 impl StartMenuState {
-    /// Creates a new [`StartMenuState`] from explicit [`KylverLook`], [`LauncherSnapshot`], and
-    /// [`LauncherConfig`] values.
     #[must_use]
     pub fn new(look: KylverLook, mut launcher: LauncherSnapshot, config: LauncherConfig) -> Self {
         let active_theme_name = look.name.clone();
@@ -842,8 +721,6 @@ impl StartMenuState {
         is_compact_width(self.viewport_width())
     }
 
-    /// Returns the dynamic [`KeyboardMode`] policy: [`KeyboardMode::Exclusive`] while visible and
-    /// [`KeyboardMode::None`] while hidden.
     #[must_use]
     pub const fn keyboard_mode(&self) -> KeyboardMode {
         if self.visible {
@@ -853,11 +730,6 @@ impl StartMenuState {
         }
     }
 
-    /// Computes the dynamic [`PanelGlassSpec`] emitted on `commit_frame` from [`Self::look`].
-    ///
-    /// When transparency is disabled (`!t.enabled`), returns an opaque, zero-blur spec
-    /// (`blur_px = 0`, `opacity_u8 = 255`) instead of falling back to hardcoded [`SurfaceSpec`]
-    /// defaults.
     #[must_use]
     pub fn glass_spec(&self, _fallback: &SurfaceSpec) -> PanelGlassSpec {
         crate::panel_glass_spec_from_look(&self.look)
@@ -894,7 +766,6 @@ impl StartMenuState {
         self.blur_rect_for_look(&self.look, elements)
     }
 
-    /// Lifecycle hook invoked when the panel transitions from hidden to visible.
     pub fn on_show(&mut self) {
         self.visible = true;
         let vh = self.viewport_height();
@@ -913,7 +784,6 @@ impl StartMenuState {
         self.rebuild_all();
     }
 
-    /// Lifecycle hook invoked when the panel transitions from visible to hidden.
     pub fn on_hide(&mut self) {
         self.visible = false;
         self.runtime_extras.anchored_top = None;
@@ -960,14 +830,12 @@ impl StartMenuState {
         self.last_removed_pin = None;
     }
 
-    /// Releases scrollbar hover/drag state when hiding or switching modes.
     pub fn release_scrollbars(&self) {
         self.menu_bar.release();
         self.pinned_bar.release();
         self.list_bar.release();
     }
 
-    /// Closes any open right-click context menu and restores the item that opened it.
     pub fn close_context_menu(&mut self) {
         self.close_context_menu_with_tx(None);
     }
@@ -984,14 +852,12 @@ impl StartMenuState {
         self.context_menu_origin = None;
     }
 
-    /// Opens the right-click context menu (`Pin to Start` / `Unpin from Start`) for `menu.item_id`.
     pub fn open_context_menu(&mut self, menu: ContextMenuState) {
         self.context_menu_origin =
             Some(self.capture_context_menu_origin(&menu.item_id, menu.origin));
         self.context_menu = Some(menu);
     }
 
-    /// Dismisses the launcher, resets transient state, and emits [`ShellAction::HideLauncher`].
     pub fn dismiss(&mut self, tx: Option<&mut Tx>) {
         let _ = tx;
         self.visible = false;
@@ -1003,7 +869,6 @@ impl StartMenuState {
         pin_shortcut_range(&self.pinned_tiles)
     }
 
-    /// Recomputes the Home tree rows, pinned grid tiles, browse rows, and search rows.
     pub fn rebuild_all(&mut self) {
         self.rebuild_tree_rows();
         self.rebuild_pinned_tiles();
@@ -1014,7 +879,6 @@ impl StartMenuState {
     }
 }
 
-/// Computes a 2-letter uppercase monogram for an application or item label.
 #[must_use]
 pub fn monogram_for(label: &str) -> String {
     let mut words = label
@@ -1031,13 +895,11 @@ pub fn monogram_for(label: &str) -> String {
     }
 }
 
-/// Stable Rune element key for a Home left-column tree row.
 #[must_use]
 pub fn tree_row_key(item_id: &str) -> String {
     format!("startmenu-tree-{item_id}")
 }
 
-/// Stable Rune element key for a Home right-column pinned tile.
 #[must_use]
 pub fn pinned_tile_key(item_id: &str) -> String {
     format!("startmenu-pin-{item_id}")
@@ -1063,13 +925,11 @@ pub fn pin_remove_key(item_id: &str) -> String {
     format!("startmenu-pin-remove-{item_id}")
 }
 
-/// Stable Rune element key for a Browse or Search list row at `index`.
 #[must_use]
 pub fn row_element_key(index: usize) -> String {
     format!("startmenu-row-{index}")
 }
 
-/// Stable Rune element key for an inline theme palette swatch preview container.
 #[must_use]
 pub fn theme_swatch_key(preset: &str) -> String {
     format!("startmenu-theme-swatch-{preset}")

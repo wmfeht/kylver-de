@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Compositor-managed `zxdg_output_manager_v1` / `zxdg_output_v1` geometry resolution and
-//! Wayland protocol dispatch on [`KylverState`].
-
 use smithay::{
     output::Output,
     reexports::{
@@ -130,9 +127,6 @@ impl KylverState {
         true
     }
 
-    /// Synchronizes all live `zxdg_output_v1` resources with the latest output geometry and
-    /// XWayland scale mode, emitting updated `logical_size` / `logical_position` and terminating
-    /// `done` events only for instances whose reported geometry actually changed.
     pub fn sync_xdg_outputs(&mut self) {
         let mut instances = std::mem::take(&mut self.xdg_output_manager.instances);
         instances.retain_mut(|inst| self.sync_xdg_output_instance(inst));

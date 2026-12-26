@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Socket-backed Wayland fixtures shared by the input scenarios.
-
 use super::*;
 use rustix::fs::{MemfdFlags, memfd_create};
 use smithay::reexports::wayland_server::Client;

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Acquire, composite, capture and present one nested frame.
-
 use super::{
     NestedDpmsRenderAction, SurfaceAcquireAction, SurfaceAcquireIssue, bootstrap::NestedBackend,
     build_nested_output_render_spec,
@@ -23,9 +21,7 @@ use tracing::{debug, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FrameResult {
-    /// Swapchain captures and visible callbacks were both serviced.
     PresentedScene(Duration),
-    /// No scene reached the swapchain; captures still need an offscreen pass.
     Offscreen,
     GpuLost,
 }
@@ -67,7 +63,6 @@ impl NestedBackend {
         Ok(result)
     }
 
-    /// A recording deadline may fall between two swapchain frames.
     pub(super) fn capture_offscreen(&mut self) -> anyhow::Result<()> {
         if !self.graphics.panel_host.gpu_lost() {
             self.state.process_wgpu_captures(

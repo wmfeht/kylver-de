@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Translate local Rune layout into monitor coordinates and resolve hover anchors.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -105,8 +103,6 @@ fn cached_rect(cache: Option<&LocalRects>, key: &str) -> Option<LogicalRect> {
         .copied()
 }
 
-/// Layout and hover callbacks share the last valid rect. ComponentHost also
-/// needs the persistent cache when Rune rebuilds without firing on_layout.
 #[derive(Clone)]
 struct ControlAnchor {
     key: String,

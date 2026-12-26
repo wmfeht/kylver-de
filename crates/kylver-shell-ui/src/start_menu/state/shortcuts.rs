@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Ctrl shortcuts for pinned slots and menu commands, including physical-key fallbacks.
-
 use kylver_luau::builtin_keybind_by_id;
 use kylver_protocol::ipc::KeybindSummary;
 pub use kylver_services::launcher::digit_to_pin_index;
@@ -229,7 +227,6 @@ fn ctrl_shortcut_fallback(tx: &Tx) -> Option<char> {
     .find_map(|(ch, code)| (key_base == Some(ch) || physical == Some(code)).then_some(ch))
 }
 
-/// Maps physical top-row digit keys `Digit1`..`Digit9` and `Digit0` to pinned tile indices `0..=9`.
 #[must_use]
 pub const fn physical_digit_to_pin_index(code: PhysicalKeyCode) -> Option<usize> {
     match code {

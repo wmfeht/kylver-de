@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Ghost-card launch workspace affinity and synced Start Menu app catalog metadata on
-//! [`KylverState`].
-
 use std::{collections::HashMap, time::Instant};
 
 use kylver_core::{Action, OutputId, WindowId, WorkspaceKey};
@@ -205,9 +202,6 @@ impl KylverState {
         }
     }
 
-    /// Ingests a synced Start Menu application catalog from `kylver-shell` (`sync_app_catalog_fd`
-    /// v6), caches display metadata & fallback `exec_argv` keyed by `desktop_id`, and dispatches
-    /// [`Action::SyncAppCatalog`] so `Mod+O` ghost cards evaluate synchronously at 0 ms latency.
     pub fn on_shell_app_catalog_sync(&mut self, wire_entries: Vec<AppCatalogWireEntry>) {
         let mut next_cache = HashMap::with_capacity(wire_entries.len());
         let mut core_entries = Vec::with_capacity(wire_entries.len());
@@ -258,8 +252,6 @@ impl KylverState {
         self.dispatch(Action::SyncAppCatalog(core_entries));
     }
 
-    /// Looks up cached ghost launcher metadata for `desktop_id` (falling back to any entry synced
-    /// directly via [`Action::SyncAppCatalog`]).
     #[must_use]
     pub fn ghost_app_meta(&self, desktop_id: &str) -> Option<CachedGhostAppMeta> {
         if let Some(meta) = self.app_catalog_cache.get(desktop_id) {

@@ -7,72 +7,35 @@ use crate::{
     fcitx5, kylver_cache_dir, kylver_state_dir, launcher, sync, user_theme_path,
 };
 
-/// Explicit filesystem paths used by [`crate::ServiceHub::with_paths`] for deterministic testing or
-/// custom environments.
 #[derive(Clone, Debug, Default)]
 pub struct ServicePaths {
-    /// Ascending-precedence system/data `shell.toml` layers loaded before [`Self::shell_config`]
-    /// (e.g. `/usr/share/kylver/shell.toml`, `/usr/local/share/kylver/shell.toml`,
-    /// `~/.local/share/kylver/shell.toml` in live mode).
     pub system_shell_configs: Vec<PathBuf>,
-    /// Optional per-user `shell.toml` configuration path (`~/.config/kylver/shell.toml` in live
-    /// mode). Writes always target only this path.
     pub shell_config: Option<PathBuf>,
-    /// Optional immutable primary system `theme.toml` path.
     pub system_theme: Option<PathBuf>,
-    /// Ascending-precedence system/data `theme.toml` layers loaded before [`Self::user_theme`].
     pub system_themes: Vec<PathBuf>,
-    /// Ascending-precedence named `themes/` search directories.
     pub themes_dirs: Vec<PathBuf>,
-    /// Optional per-user `theme.toml` path.
     pub user_theme: Option<PathBuf>,
-    /// Optional per-user `pins.toml` path.
     pub pins: Option<PathBuf>,
     pub app_overrides: Option<PathBuf>,
-    /// Optional XDG `recently-used.xbel` path.
     pub recent_xbel: Option<PathBuf>,
-    /// Application `.desktop` search directories (highest priority first).
     pub app_dirs: Vec<PathBuf>,
-    /// XDG icon theme search directories.
     pub icon_dirs: Vec<PathBuf>,
-    /// Optional pinned icon theme names (`None` auto-detects from XDG config).
     pub icon_themes: Option<Vec<String>>,
-    /// Optional Kylver state directory (`~/.local/state/kylver` in live mode).
     pub state_dir: Option<PathBuf>,
-    /// Optional Kylver cache directory (`~/.cache/kylver` in live mode).
     pub cache_dir: Option<PathBuf>,
-    /// Wallpaper search directories (Kylver-only: `~/.config/kylver/wallpapers`,
-    /// `~/Pictures/Wallpapers`, `~/.local/share/kylver/wallpapers`, and `$XDG_DATA_DIRS`
-    /// `kylver/wallpapers` in live mode).
     pub wallpaper_dirs: Vec<PathBuf>,
-    /// Optional Fcitx5 profile path (`~/.config/fcitx5/profile` in live mode).
     pub fcitx5_profile: Option<PathBuf>,
-    /// Optional command-runner history file (`~/.local/state/kylver/command-history.json` in live
-    /// mode).
     pub command_history: Option<PathBuf>,
     pub launcher_history: Option<PathBuf>,
-    /// Directories scanned for `$PATH` executable completions in the `>` command runner.
     pub path_dirs: Vec<PathBuf>,
-    /// Optional per-user `sync.toml` configuration path (`~/.config/kylver/sync.toml` in live
-    /// mode).
     pub sync_config: Option<PathBuf>,
-    /// Ascending-precedence external sync plugin search directories (`sync/`).
     pub sync_dirs: Vec<PathBuf>,
-    /// Ascending-precedence `.luau` window decoration pack search directories (`decorations/`).
     pub decoration_dirs: Vec<PathBuf>,
-    /// Optional per-user `input.toml` configuration path (`~/.config/kylver/input.toml` in live
-    /// mode).
     pub input_config: Option<PathBuf>,
-    /// Optional XDG environment snapshot used by [`crate::SyncService`] to expand anchored paths
-    /// hermetically without touching the host environment in tests.
     pub xdg_env: Option<kylver_tokens::XdgEnv>,
 }
 
 impl ServicePaths {
-    /// Builds paths pointing at the live Linux desktop environment (`~/.config/kylver/*`,
-    /// `~/.local/state/kylver`, `~/.cache/kylver`, `$XDG_DATA_DIRS` / `$XDG_DATA_HOME`
-    /// `kylver/{shell.toml,theme.toml,themes,wallpapers,sync,decorations}`, and standard XDG
-    /// application/icon/recent locations).
     #[must_use]
     pub fn live() -> Self {
         let env = kylver_tokens::XdgEnv::from_env();
@@ -118,7 +81,6 @@ impl ServicePaths {
         }
     }
 
-    /// Builds completely isolated paths rooted inside `root` (ideal for `TempDir` unit tests).
     #[must_use]
     pub fn in_dir(root: &Path) -> Self {
         let xdg = kylver_tokens::XdgEnv {
@@ -160,7 +122,6 @@ impl ServicePaths {
         }
     }
 
-    /// Builds an empty offline path set that never touches the host filesystem.
     #[must_use]
     pub fn offline() -> Self {
         Self {
@@ -191,8 +152,6 @@ impl ServicePaths {
         }
     }
 
-    /// Returns all `shell.toml` layer paths in ascending precedence order
-    /// ([`Self::system_shell_configs`] followed by [`Self::shell_config`], deduplicated).
     #[must_use]
     pub fn shell_config_layers(&self) -> Vec<PathBuf> {
         let mut layers = self.system_shell_configs.clone();

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Apply sparse token fields after resolving the base preset.
 use super::*;
 use crate::{
     AnsiPalette, BorderTokens, MotionTokens, SpaceTokens, SurfaceEffectsTokens, SurfaceTokens,

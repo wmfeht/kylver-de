@@ -1,26 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Layout-aware in-compositor Server-Side Decorations (SSD) compiled to CPU-only Rune GPU
-//! primitives.
-//!
-//! `kylver-ssd` is 100% safe Rust (`unsafe_code = "deny"`) with zero Smithay, Vulkan, or `wgpu`
-//! dependencies. It provides:
-//!
-//! - [`policy`]: CSD/SSD negotiation ([`SsdNegotiationMode`], [`SsdNegotiationPolicy`],
-//!   [`negotiate_decoration_style`]), semantic chrome sizing ([`SsdMetrics`], [`SsdInsets`]), and
-//!   per-window decoration descriptors ([`SsdWindowSpec`], [`SsdWindowState`], [`SsdTabItem`]).
-//! - [`hit_test`]: Inverse-transformed [`kylver_core::WindowPose`] coordinate mapping
-//!   ([`inverse_transform_point`]), shared titlebar/tab-strip local layout math, and pure
-//!   hit-testing ([`hit_test_window`], [`SsdHitZone`], [`ResizeEdge`]).
-//! - [`renderer`]: CPU-only Rune instance builder ([`SsdSceneBuilder`], [`SsdFrameOutput`]) using
-//!   `rune::Runtime` with `FontSmoothing::Off`, `kylver_kit::KylverLook`, and Lucide `IconName`
-//!   vectors, with per-window dirty-signature caching so idle windows incur zero Rune relayout.
-//! - [`animator`], [`compiler`], [`label`], [`overview_filter`], [`resolve`], [`tab_strip`], and
-//!   [`SsdEngine`]: Luau-driven borders (solid, per-side, vertical/angled/conic gradients, dashed),
-//!   analytic Gaussian drop shadows with interior hole punch-out for translucent windows,
-//!   outer/inner glow, spring transitions, 9-slice / full-frame render planning, overview window
-//!   label pills, overview live-filter / empty-state HUDs, and Niri-style tab strip indicators.
-
 pub mod animator;
 pub mod compiler;
 pub mod hit_test;
@@ -135,9 +114,6 @@ pub enum OverviewSectionSpec<'a> {
     },
 }
 
-/// Stateful compositor-side SSD engine coordinating token look caching, per-window decoration
-/// interpolation, Rune decoration compilation, overview label pills, and Niri-style tab strip
-/// indicators.
 pub struct SsdEngine {
     look: KylverLook,
     look_theme_revision: u64,
@@ -154,7 +130,6 @@ impl Default for SsdEngine {
 }
 
 impl SsdEngine {
-    /// Creates a new [`SsdEngine`] initialized with `tokens` at `theme_revision`.
     #[must_use]
     pub fn new(tokens: &SemanticTokens, theme_revision: u64) -> Self {
         let look = KylverLook::from_tokens(tokens);
@@ -173,15 +148,11 @@ impl SsdEngine {
         self.revision = self.revision.saturating_add(1);
     }
 
-    /// Returns a monotonic revision counter that advances whenever theme tokens, tracked window
-    /// targets, pruned windows, or active decoration animations change (including the final
-    /// settling frame of a transition).
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// Synchronizes the cached [`KylverLook`] whenever `theme_revision` advances.
     pub fn sync_theme(&mut self, tokens: &SemanticTokens, theme_revision: u64) {
         if self.look_theme_revision != theme_revision {
             self.look = KylverLook::from_tokens(tokens);
@@ -191,8 +162,6 @@ impl SsdEngine {
         }
     }
 
-    /// Removes animation and fingerprint cache state for closed windows using a caller-supplied
-    /// liveness predicate.
     pub fn prune_closed_with(&mut self, mut is_live: impl FnMut(WindowId) -> bool) {
         let anim_removed = self.animator.prune_closed_with(&mut is_live);
         let before_fp = self.resolved_fingerprints.len();
@@ -202,13 +171,10 @@ impl SsdEngine {
         }
     }
 
-    /// Removes animation and fingerprint cache state for closed windows.
     pub fn prune_closed(&mut self, live: &HashSet<WindowId>) {
         self.prune_closed_with(|id| live.contains(&id));
     }
 
-    /// Evaluates `provider` when the decoration context, theme or motion setting changes.
-    /// Ordinary focus changes switch the border immediately and fade the glow over 90 ms.
     pub fn update_window(
         &mut self,
         provider: &mut impl DecorationProvider,
@@ -237,8 +203,6 @@ impl SsdEngine {
             .insert(ctx.window_id, (fp, theme_revision, animations_enabled));
     }
 
-    /// Advances active window decoration transitions and continuous animation timers by `dt_secs`.
-    /// Returns `true` if another animation frame is needed.
     pub fn tick(&mut self, dt_secs: f32, animations_enabled: bool) -> bool {
         let outcome = self.animator.step_with_change(dt_secs, animations_enabled);
         if outcome.changed {
@@ -247,22 +211,17 @@ impl SsdEngine {
         outcome.animating
     }
 
-    /// Returns `true` when `window_id` has an active transition or, when
-    /// `animations_enabled` is `true`, a continuous decoration effect.
     #[must_use]
     pub fn is_window_transitioning(&self, window_id: WindowId, animations_enabled: bool) -> bool {
         self.animator
             .is_window_transitioning(window_id, animations_enabled)
     }
 
-    /// Returns `true` while any window decoration is transitioning or running a continuous effect.
     #[must_use]
     pub fn is_animating(&self) -> bool {
         self.animator.is_animating()
     }
 
-    /// Compiles the current interpolated decoration for `window_id` at pixel dimensions
-    /// `(window_w, window_h)`.
     #[must_use]
     pub fn compile_window(
         &self,
@@ -293,8 +252,6 @@ impl SsdEngine {
         compile(&mut self.label_compiler, spec, &self.look, theme.revision)
     }
 
-    /// Compiles an overview window label pill into Rune GPU instances backed by this engine's
-    /// shared CPU-rasterized glyph [`Atlas`].
     #[must_use]
     pub fn compile_window_label(
         &mut self,
@@ -338,8 +295,6 @@ impl SsdEngine {
         })
     }
 
-    /// Compiles a uniform square overview card frame variant into Rune GPU instances backed by
-    /// this engine's shared CPU-rasterized glyph [`Atlas`].
     #[must_use]
     pub fn compile_overview_card_frame(
         &mut self,
@@ -353,8 +308,6 @@ impl SsdEngine {
         )
     }
 
-    /// Compiles a uniform square overview ghost launcher card into Rune GPU instances backed by
-    /// this engine's shared CPU-rasterized glyph [`Atlas`].
     #[must_use]
     pub fn compile_overview_ghost_card(
         &mut self,
@@ -368,15 +321,11 @@ impl SsdEngine {
         )
     }
 
-    /// Returns a shared reference to the engine's CPU-rasterized Rune glyph and SVG icon [`Atlas`]
-    /// for uploading into `kylver_gpu::DecorationRenderHost`.
     #[must_use]
     pub fn glyph_atlas(&self) -> &Atlas {
         self.label_compiler.glyph_atlas()
     }
 
-    /// Compiles a Niri-style tabbed column indicator strip and its window-relative click hit-test
-    /// segments for a window of pixel size `(window_w, window_h)`.
     #[must_use]
     pub fn compile_tab_indicator(
         &self,

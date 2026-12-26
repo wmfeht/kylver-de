@@ -2,12 +2,6 @@
 
 use super::*;
 
-/// Sets keyboard backlight brightness (`0..=100`) natively over system D-Bus via
-/// `org.freedesktop.UPower.KbdBacklight`.
-///
-/// # Errors
-/// Returns an error string if system D-Bus or UPower is unreachable, `GetMaxBrightness()` returns
-/// a non-positive value, or `SetBrightness()` fails/times out.
 pub async fn set_kbd_backlight_via_upower(percent: u32) -> Result<(), String> {
     let clamped = percent.min(100);
     tokio::time::timeout(UPOWER_KBD_BACKLIGHT_TIMEOUT, async {

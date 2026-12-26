@@ -3,10 +3,7 @@
 use super::{BarEdge, LogicalRect, TooltipRequest, compute_tooltip_rect};
 use crate::surface::{DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH};
 
-/// Gap between a hovered bar element's rect and the floating tooltip panel.
 pub const TOOLTIP_OFFSET_PX: f32 = 6.0;
-/// Maximum finite coordinate/dimension accepted by tooltip geometry math so additions and
-/// subtractions can never overflow to `f32::INFINITY` or `NaN`.
 const MAX_SAFE_TOOLTIP_COORD: f32 = 1_000_000.0;
 
 fn bounded(value: f32, min: f32, fallback: f32) -> f32 {
@@ -113,8 +110,6 @@ fn clamp_finite_coord(raw: f32, max_bound: f32) -> f32 {
     }
 }
 
-/// Computes the clamped floating tooltip rectangle for a panel control (below by default, flipping
-/// above near the bottom edge of `monitor_size`).
 #[must_use]
 pub fn compute_panel_tooltip_rect(
     anchor_rect: LogicalRect,
@@ -125,7 +120,6 @@ pub fn compute_panel_tooltip_rect(
     TooltipBounds::new(anchor_rect, tooltip_size, monitor_size, offset).for_panel()
 }
 
-/// Computes the output-local tooltip rectangle for a [`TooltipRequest`].
 #[must_use]
 pub fn compute_request_tooltip_rect(
     req: &TooltipRequest,

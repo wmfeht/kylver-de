@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Schedule key repeat, tooltip reveal and hover watchdog deadlines.
-
 use std::time::{Duration, Instant};
 
 use rune::KeyEvent;

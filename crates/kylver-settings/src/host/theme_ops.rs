@@ -1,25 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! Non-destructive theme editing and atomic config writes.
-
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Performs non-destructive copy-on-edit for a theme `.toml` file.
-///
-/// - If `source_path` is already located inside `user_themes_dir`, returns `(source_path, false)`
-///   without touching disk.
-/// - Otherwise (for example a system theme under `/usr/share/kylver/themes/<name>.toml`), ensures
-///   `user_themes_dir` exists and copies `source_path` to `user_themes_dir/<filename>` **only** if
-///   the user copy does not already exist, returning `(dest, true)` when a new copy was created or
-///   `(dest, false)` when an existing user file was preserved untouched.
-///
-/// # Errors
-/// Returns a human-readable error if `source_path` is not a regular `.toml` file, `user_themes_dir`
-/// is invalid or a symlink, or filesystem I/O fails.
 pub fn copy_theme_file_on_edit(
     source_path: &Path,
     user_themes_dir: &Path,

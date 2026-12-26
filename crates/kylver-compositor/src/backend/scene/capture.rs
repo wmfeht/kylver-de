@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Synchronous CPU readback, asynchronous staging-ring recording, and zero-copy DMA-BUF capture.
-
 use kylver_core::OutputId;
 use kylver_gpu::{
     CaptureBlitReport, CaptureCropRect, CaptureReadbackF16Result, CaptureReadbackResult,
@@ -96,7 +94,6 @@ fn classify_cursor_reuse_action(
     CursorReuseAction::OverlaySoftwareCursor
 }
 
-/// A capture-filtered output and the region to copy from it.
 #[derive(Clone, Copy)]
 pub(crate) struct CaptureTarget {
     pub spec: OutputRenderTargetSpec,
@@ -104,7 +101,6 @@ pub(crate) struct CaptureTarget {
     pub options: StageBRenderOptions,
 }
 
-/// Inputs for one readback or blit, including the presentation texture eligible for reuse.
 pub(crate) struct CaptureRequest<'a> {
     pub state: &'a mut KylverState,
     pub panel_host: &'a mut MemfdPanelHost,
@@ -193,7 +189,6 @@ impl CaptureRequest<'_> {
 }
 
 impl StageBSceneHost {
-    /// Return the pooled texture even if the render or the subsequent copy fails.
     fn with_offscreen_capture<T>(
         &mut self,
         mut request: CaptureRequest<'_>,
@@ -229,8 +224,6 @@ impl StageBSceneHost {
         result
     }
 
-    /// Read an 8-bit SDR region from the matching presentation texture (tone-mapping via
-    /// `capture_target` when reusing an `Rgba16Float` HDR master) or a filtered offscreen render.
     pub(crate) fn capture_region_sync_for_output(
         &mut self,
         request: CaptureRequest<'_>,
@@ -271,7 +264,6 @@ impl StageBSceneHost {
         )
     }
 
-    /// Read an isolated SDR window directly bypassing HDR scaling/tone-mapping (`SdrDirectBypass`).
     pub(crate) fn capture_sdr_bypass_window_sync(
         &mut self,
         request: CaptureRequest<'_>,
@@ -291,7 +283,6 @@ impl StageBSceneHost {
         )
     }
 
-    /// Read a linear optical BT.2020 `Rgba16Float` region for dual HDR+SDR native screenshots.
     pub(crate) fn capture_region_f16_sync_for_output(
         &mut self,
         request: CaptureRequest<'_>,
@@ -360,8 +351,6 @@ impl StageBSceneHost {
         res
     }
 
-    /// Blit to a client DMA-BUF without CPU readback. A non-sampleable source can require a
-    /// second attempt from the pooled target, but device loss must always propagate.
     pub(crate) fn capture_dmabuf_for_output(
         &mut self,
         request: CaptureRequest<'_>,
@@ -418,9 +407,6 @@ impl StageBSceneHost {
         )
     }
 
-    /// Queue an 8-bit SDR recording frame, returning `Ok(None)` without rendering when the ring
-    /// is full. When reusing an `Rgba16Float` HDR master, encodes `HdrToSdrTonemap` + async copy
-    /// into one non-blocking `CommandEncoder` submit.
     pub(crate) fn start_capture_region_async_for_state(
         &mut self,
         request: CaptureRequest<'_>,
@@ -474,8 +460,6 @@ impl StageBSceneHost {
         .map(Some)
     }
 
-    /// Queue a verbatim 10-bit PQ (`Rgb10a2Unorm`) HDR10 recording frame, returning `Ok(None)`
-    /// without rendering when the ring is full.
     pub(crate) fn start_capture_region_hdr10_async_for_state(
         &mut self,
         request: CaptureRequest<'_>,

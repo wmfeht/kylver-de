@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Two-stage HDR `f32` sanitization: strict IPC validation and lenient disk load clamping.
-
 use std::fmt;
 
 use super::HdrConfigFile;
@@ -20,14 +18,9 @@ use super::types::{
     SdrEotfMode, SdrToHdrConfig,
 };
 
-/// Warning emitted by lenient disk sanitization when `hdr.toml` contains non-finite or
-/// out-of-range values. Callers with `tracing` (e.g. `kylver-compositor`) should log each entry
-/// with `tracing::warn!`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HdrSanitizeWarning {
-    /// Dotted field path inside `hdr.toml` (e.g. `"outputs[DP-1].global_hdr_luminance_scale"`).
     pub field: String,
-    /// Human-readable description of the repair performed.
     pub message: String,
 }
 
@@ -172,12 +165,6 @@ macro_rules! sanitize_opt_clearable_step {
     };
 }
 
-/// Validates an [`SdrToHdrPatch`] received over IPC or CLI, rejecting non-finite or out-of-range
-/// floats immediately.
-///
-/// # Errors
-/// Returns a human-readable validation error string if any supplied float is `NaN`, `±Inf`, or
-/// outside its allowed range.
 pub fn validate_sdr_patch(patch: &SdrToHdrPatch) -> Result<(), String> {
     if let Some(eotf) = patch.eotf {
         validate_sdr_eotf(eotf)?;
@@ -215,22 +202,12 @@ fn validate_sdr_eotf(eotf: SdrEotfMode) -> Result<(), String> {
     }
 }
 
-/// Validates an [`HdrContentPatch`] received over IPC or CLI.
-///
-/// # Errors
-/// Returns a human-readable validation error string if any supplied float is `NaN`, `±Inf`, or
-/// outside its allowed range.
 pub fn validate_hdr_patch(patch: &HdrContentPatch) -> Result<(), String> {
     for_hdr_f32_fields!(check_opt_f32_step, patch);
     for_hdr_clearable_fields!(check_opt_clearable_step, patch);
     Ok(())
 }
 
-/// Validates an [`OutputHdrPatch`] received over IPC or CLI.
-///
-/// # Errors
-/// Returns a human-readable validation error string if any supplied float or nested patch is
-/// invalid.
 pub fn validate_output_patch(patch: &OutputHdrPatch) -> Result<(), String> {
     for_output_clearable_fields!(check_opt_clearable_step, patch);
     for_output_f32_fields!(check_opt_f32_step, patch);
@@ -249,11 +226,6 @@ pub fn validate_output_patch(patch: &OutputHdrPatch) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates a [`CaptureHdrPatch`] received over IPC or CLI.
-///
-/// # Errors
-/// Returns a human-readable validation error string if `sdr_tonemap_white_nits` is non-finite or
-/// outside `80.0..=600.0`.
 pub fn validate_capture_patch(patch: &CaptureHdrPatch) -> Result<(), String> {
     check_opt_clearable(
         "sdr_tonemap_white_nits",
@@ -263,11 +235,6 @@ pub fn validate_capture_patch(patch: &CaptureHdrPatch) -> Result<(), String> {
     )
 }
 
-/// Validates a [`WindowHdrRule`] received over IPC or CLI.
-///
-/// # Errors
-/// Returns a human-readable error if `id` is empty, both `app_id` and `title` patterns are
-/// empty/whitespace, or any patch float is invalid.
 pub fn validate_window_rule(rule: &WindowHdrRule) -> Result<(), String> {
     if rule.id.trim().is_empty() {
         return Err("rule `id` must not be empty".to_owned());
@@ -286,8 +253,6 @@ pub fn validate_window_rule(rule: &WindowHdrRule) -> Result<(), String> {
     Ok(())
 }
 
-/// Leniently sanitizes an entire [`HdrConfigFile`] loaded from disk, replacing non-finite values
-/// with safe defaults, clamping out-of-range values, and returning warnings describing repairs.
 pub fn sanitize_config_file(cfg: &mut HdrConfigFile) -> Vec<HdrSanitizeWarning> {
     let mut warnings = Vec::new();
     sanitize_capture_config(&mut cfg.capture, "capture", &mut warnings);
@@ -313,7 +278,6 @@ pub fn sanitize_config_file(cfg: &mut HdrConfigFile) -> Vec<HdrSanitizeWarning> 
     warnings
 }
 
-/// Leniently sanitizes a resolved [`SdrToHdrConfig`] in place.
 pub fn sanitize_sdr_config(
     cfg: &mut SdrToHdrConfig,
     prefix: &str,
@@ -323,7 +287,6 @@ pub fn sanitize_sdr_config(
     for_sdr_f32_fields!(sanitize_f32_step, cfg, prefix, warnings);
 }
 
-/// Leniently sanitizes a resolved [`HdrContentConfig`] in place.
 pub fn sanitize_hdr_config(
     cfg: &mut HdrContentConfig,
     prefix: &str,
@@ -333,7 +296,6 @@ pub fn sanitize_hdr_config(
     for_hdr_clearable_fields!(sanitize_clearable_step, cfg, prefix, warnings);
 }
 
-/// Leniently sanitizes an [`OutputHdrConfig`] in place.
 pub fn sanitize_output_config(
     cfg: &mut OutputHdrConfig,
     prefix: &str,
@@ -355,7 +317,6 @@ pub fn sanitize_output_config(
     cfg.hdr_defaults.clear_fields.clear();
 }
 
-/// Leniently sanitizes a [`CaptureHdrConfig`] in place.
 pub fn sanitize_capture_config(
     cfg: &mut CaptureHdrConfig,
     prefix: &str,
@@ -372,7 +333,6 @@ pub fn sanitize_capture_config(
     );
 }
 
-/// Leniently sanitizes an [`SdrToHdrPatch`] in place.
 pub fn sanitize_sdr_patch(
     patch: &mut SdrToHdrPatch,
     prefix: &str,
@@ -473,7 +433,6 @@ fn clamp_warn(
     }
 }
 
-/// Leniently sanitizes an [`HdrContentPatch`] in place.
 pub fn sanitize_hdr_patch(
     patch: &mut HdrContentPatch,
     prefix: &str,

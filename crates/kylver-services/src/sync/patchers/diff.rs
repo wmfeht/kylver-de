@@ -12,8 +12,6 @@ enum DiffEdit<'a> {
     Add(&'a str),
 }
 
-/// Generates a clean pure-Rust unified diff (`--- a/<path>` / `+++ b/<path>`) between `old` and
-/// `new`. Returns an empty string when `old == new`.
 #[must_use]
 pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
     if old == new {

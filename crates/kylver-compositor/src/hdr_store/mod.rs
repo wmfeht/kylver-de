@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Persistent `~/.config/kylver/hdr.toml` configuration store with atomic hidden-temp writes,
-//! byte-exact self-write guarding, 250 ms debounced output edits, live external reload with
-//! `session_gen` preservation, Tier 3 in-memory session overrides, and shadow-safe save/reset.
-
 mod calibration;
 mod calibration_files;
 mod save;
@@ -56,16 +52,12 @@ pub use save::{
     MAX_HDR_LINEAGE_DEPTH,
 };
 
-/// Default relative path under `$XDG_CONFIG_HOME` / `~/.config`.
 const HDR_CONFIG_REL: &str = "kylver/hdr.toml";
 
-/// Debounce interval for high-frequency `set_output_hdr` slider drags.
 pub const HDR_OUTPUT_WRITE_DEBOUNCE: Duration = Duration::from_millis(250);
 
-/// Monotonic counter keeping atomic temporary filenames unique within this process.
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Lightweight filesystem fingerprint for fast self-write detection without hashing crates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileFingerprint {
     len: u64,
@@ -86,20 +78,14 @@ impl FileFingerprint {
     }
 }
 
-/// Outcome returned when polling or forcing a reload of `hdr.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HdrReloadOutcome {
-    /// On-disk file matches the compositor's own last write; pending debounced writes were kept.
     IgnoredSelfWrite,
-    /// No external change was detected (e.g. file absent and never existed).
     Unchanged,
-    /// External change was loaded and sanitized; any stale pending debounced write was discarded.
     Reloaded,
-    /// External file existed but failed to parse; previous in-memory config was preserved.
     ReloadFailed,
 }
 
-/// Manages `~/.config/kylver/hdr.toml` plus live Tier 3 per-window session state.
 #[derive(Debug)]
 pub struct HdrConfigStore {
     path: Option<PathBuf>,
@@ -120,8 +106,6 @@ impl Default for HdrConfigStore {
 }
 
 impl HdrConfigStore {
-    /// Resolves the canonical user config path (`$XDG_CONFIG_HOME/kylver/hdr.toml` or
-    /// `~/.config/kylver/hdr.toml`).
     #[must_use]
     pub fn default_config_path() -> Option<PathBuf> {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
@@ -134,7 +118,6 @@ impl HdrConfigStore {
             .map(|h| PathBuf::from(h).join(".config").join(HDR_CONFIG_REL))
     }
 
-    /// Creates an in-memory-only store (zero disk I/O; used in headless/isolated tests).
     #[must_use]
     pub fn in_memory() -> Self {
         Self {
@@ -150,8 +133,6 @@ impl HdrConfigStore {
         }
     }
 
-    /// Loads persisted HDR configuration from [`Self::default_config_path`], tolerating a
-    /// missing file cleanly.
     #[must_use]
     pub fn load_default() -> Self {
         match Self::default_config_path() {
@@ -160,7 +141,6 @@ impl HdrConfigStore {
         }
     }
 
-    /// Loads persisted HDR configuration from an explicit path.
     #[must_use]
     pub fn load_from_path(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
@@ -178,7 +158,6 @@ impl HdrConfigStore {
         }
     }
 
-    /// Returns the backing file path, if configured.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -234,66 +213,52 @@ impl HdrConfigStore {
         self.calibration.remove_output(output_id)
     }
 
-    /// Returns the complete in-memory [`HdrConfigFile`].
     #[must_use]
     pub const fn config(&self) -> &HdrConfigFile {
         &self.config
     }
 
-    /// Returns global `[defaults]`.
     #[must_use]
     pub const fn defaults(&self) -> &HdrDefaultsConfig {
         &self.config.defaults
     }
 
-    /// Returns `[capture]` settings.
     #[must_use]
     pub const fn capture(&self) -> &CaptureHdrConfig {
         &self.config.capture
     }
 
-    /// Returns persisted `[[outputs]]` entries in serial-first order.
     #[must_use]
     pub fn outputs(&self) -> &[OutputHdrConfig] {
         &self.config.outputs
     }
 
-    /// Returns ordered `[[window_rules]]` entries.
     #[must_use]
     pub fn window_rules(&self) -> &[WindowHdrRule] {
         &self.config.window_rules
     }
 
-    /// Returns the current monotonic in-memory mutation generation counter.
     #[must_use]
     pub const fn mutation_gen(&self) -> u64 {
         self.hdr_mutation_gen
     }
 
-    /// Advances and returns the next monotonic in-memory mutation generation.
     pub const fn next_mutation_gen(&mut self) -> u64 {
         self.hdr_mutation_gen = self.hdr_mutation_gen.saturating_add(1);
         self.hdr_mutation_gen
     }
 
-    /// Returns `true` when a debounced `hdr.toml` write is queued.
     #[must_use]
     pub const fn has_pending_write(&self) -> bool {
         self.pending_write_deadline.is_some()
     }
 
-    /// Serial-first read lookup into `[[outputs]]`.
-    ///
-    /// When `serial` is non-empty, matches trimmed `cfg.serial == serial` first, falling back to
-    /// an entry matching `name` with no serial (never returning an entry with a conflicting
-    /// non-empty serial). When `serial` is empty/absent, matches by trimmed `name`.
     #[must_use]
     pub fn output_config_for(&self, name: &str, serial: Option<&str>) -> Option<&OutputHdrConfig> {
         find_output_index_for_read(&self.config.outputs, name, serial)
             .map(|idx| &self.config.outputs[idx])
     }
 
-    /// Computes post-invariant [`EffectiveOutputCalibration`] for an output.
     #[must_use]
     pub fn effective_calibration(
         &self,
@@ -308,25 +273,21 @@ impl HdrConfigStore {
         )
     }
 
-    /// Returns the live Tier 3 [`SessionHdrOverride`] for `win_id`, if any.
     #[must_use]
     pub fn session_override(&self, win_id: WindowId) -> Option<&SessionHdrOverride> {
         self.session_overrides.get(&win_id)
     }
 
-    /// Returns whether live A/B comparison bypass is directly toggled for `win_id`.
     #[must_use]
     pub fn is_ab_compare_bypassed(&self, win_id: WindowId) -> bool {
         self.ab_compare_bypass.contains(&win_id)
     }
 
-    /// Computes effective A/B comparison bypass combining an inherited base state with `win_id`.
     #[must_use]
     pub fn effective_ab_bypass(&self, win_id: WindowId, base_bypass: bool) -> bool {
         base_bypass || self.ab_compare_bypass.contains(&win_id)
     }
 
-    /// Toggles live A/B comparison bypass on `win_id`. Returns `true` if state changed.
     pub fn set_hdr_ab_compare(&mut self, win_id: WindowId, bypass: bool) -> bool {
         if bypass {
             self.ab_compare_bypass.insert(win_id)
@@ -335,24 +296,16 @@ impl HdrConfigStore {
         }
     }
 
-    /// Clears all active A/B comparison bypasses and returns the affected window IDs.
     pub fn clear_all_ab_compare(&mut self) -> Vec<WindowId> {
         self.ab_compare_bypass.drain().collect()
     }
 
-    /// Removes all Tier 3 in-memory session state associated with a closed window.
     pub fn remove_window_state(&mut self, win_id: WindowId) -> bool {
         let removed_override = self.session_overrides.remove(&win_id).is_some();
         let removed_ab = self.ab_compare_bypass.remove(&win_id);
         removed_override || removed_ab
     }
 
-    /// Applies a sparse live Tier 3 session override patch to `win_id` (zero disk I/O),
-    /// preserving `clear_fields` tombstones and stamping a fresh monotonic `session_gen`.
-    ///
-    /// # Errors
-    /// Returns a validation error if any numeric field in `sdr` or `hdr` is non-finite or out of
-    /// range.
     pub fn set_window_session_override(
         &mut self,
         win_id: WindowId,
@@ -380,15 +333,10 @@ impl HdrConfigStore {
         Ok(())
     }
 
-    /// Clears any live Tier 3 session override for `win_id`.
     pub fn clear_window_session_override(&mut self, win_id: WindowId) -> bool {
         self.session_overrides.remove(&win_id).is_some()
     }
 
-    /// Updates global `[defaults.sdr]` and/or `[defaults.hdr]` strictly and saves atomically.
-    ///
-    /// # Errors
-    /// Returns an error if validation fails or writing `hdr.toml` fails.
     pub fn update_defaults(
         &mut self,
         sdr: Option<&SdrToHdrPatch>,
@@ -418,10 +366,6 @@ impl HdrConfigStore {
         Ok(self.config.defaults.clone())
     }
 
-    /// Updates `[capture]` strictly and saves atomically.
-    ///
-    /// # Errors
-    /// Returns an error if validation fails or writing `hdr.toml` fails.
     pub fn update_capture(&mut self, patch: &CaptureHdrPatch) -> Result<CaptureHdrConfig, String> {
         validate_capture_patch(patch)?;
         let mut next = self.config.clone();
@@ -430,14 +374,6 @@ impl HdrConfigStore {
         Ok(self.config.capture)
     }
 
-    /// Applies a sparse [`OutputHdrPatch`] using serial-first upsert (refreshing `name` on serial
-    /// match and never clobbering a conflicting non-empty serial).
-    ///
-    /// When `debounced` is `true`, updates memory immediately and schedules an atomic disk write
-    /// after [`HDR_OUTPUT_WRITE_DEBOUNCE`]; otherwise writes atomically right away.
-    ///
-    /// # Errors
-    /// Returns an error if validation fails, `name` is blank, or an immediate disk write fails.
     pub fn upsert_output_patch(
         &mut self,
         name: &str,
@@ -490,12 +426,6 @@ impl HdrConfigStore {
         Ok(updated)
     }
 
-    /// Inserts a new rule at the end of `[[window_rules]]` or updates an existing rule with the
-    /// same `id` in place (preserving precedence order), strips any `clear_fields`, stamps
-    /// `session_gen`, and writes atomically.
-    ///
-    /// # Errors
-    /// Returns an error if validation fails or writing `hdr.toml` fails.
     pub fn upsert_rule(&mut self, mut rule: WindowHdrRule) -> Result<WindowHdrRule, String> {
         rule.id = rule.id.trim().to_owned();
         if rule.id.is_empty() {
@@ -519,10 +449,6 @@ impl HdrConfigStore {
         Ok(rule)
     }
 
-    /// Deletes a persisted `[[window_rules]]` entry by `id` and writes atomically if removed.
-    ///
-    /// # Errors
-    /// Returns an error if writing `hdr.toml` fails.
     pub fn delete_rule(&mut self, id: &str) -> Result<bool, String> {
         let trimmed = id.trim();
         let mut next = self.config.clone();
@@ -535,8 +461,6 @@ impl HdrConfigStore {
         Ok(true)
     }
 
-    /// Checks whether `hdr.toml` changed on disk outside this process, ignoring delayed self-write
-    /// events without cancelling pending debounced output writes.
     pub fn reload_if_external_change(&mut self) -> HdrReloadOutcome {
         let Some(ref path) = self.path else {
             return HdrReloadOutcome::Unchanged;
@@ -564,10 +488,6 @@ impl HdrConfigStore {
         self.apply_external_bytes(raw_bytes, fp)
     }
 
-    /// Unconditionally reloads `hdr.toml` from disk (discarding any pending debounced write).
-    ///
-    /// # Errors
-    /// Returns an error if the backing file exists and fails UTF-8 or TOML parsing.
     pub fn reload_force(&mut self) -> Result<HdrReloadOutcome, String> {
         let Some(ref path) = self.path else {
             return Ok(HdrReloadOutcome::Unchanged);
@@ -594,7 +514,6 @@ impl HdrConfigStore {
         Ok(HdrReloadOutcome::Reloaded)
     }
 
-    /// Writes any pending debounced output patch once its deadline has elapsed.
     pub fn poll_debounced_write(&mut self, now: Instant) -> bool {
         let Some(deadline) = self.pending_write_deadline else {
             return false;
@@ -611,10 +530,6 @@ impl HdrConfigStore {
         }
     }
 
-    /// Synchronously flushes any pending debounced write (invoked on shutdown / `SIGTERM`).
-    ///
-    /// # Errors
-    /// Returns an error if serializing or atomically replacing `hdr.toml` fails.
     pub fn flush_pending_write(&mut self) -> anyhow::Result<bool> {
         if self.pending_write_deadline.is_none() {
             return Ok(false);
@@ -631,7 +546,6 @@ impl HdrConfigStore {
         Ok(true)
     }
 
-    /// Resolves effective window HDR settings across a transient ancestor lineage slice.
     #[must_use]
     pub fn resolve_effective_window_hdr(
         &self,
@@ -642,7 +556,6 @@ impl HdrConfigStore {
         save::resolve_effective_window_hdr(self, lineage, output_cfg, calibration)
     }
 
-    /// Computes unified target-dominance availability flags for the four save scopes.
     #[must_use]
     pub fn save_scope_availability(
         &self,
@@ -653,11 +566,6 @@ impl HdrConfigStore {
         save::save_scope_availability(self, lineage, output_cfg, calibration)
     }
 
-    /// Shadow-safe persistence of a window's effective HDR overrides into `hdr.toml`.
-    ///
-    /// # Errors
-    /// Returns an error if the target scope is invalid/shadowed, lineage is empty, or disk write
-    /// fails.
     pub fn save_window_hdr(
         &mut self,
         lineage: &[HdrLineageNode<'_>],
@@ -678,11 +586,6 @@ impl HdrConfigStore {
         )
     }
 
-    /// Clears `win_id`'s live session override and, when `delete_saved` is `true` and the window
-    /// is not inheriting from an ancestor, deletes its own active persisted rule by `id`.
-    ///
-    /// # Errors
-    /// Returns an error if deleting the persisted rule fails to write `hdr.toml`.
     pub fn reset_window_hdr(
         &mut self,
         lineage: &[HdrLineageNode<'_>],
@@ -925,7 +828,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<Option<FileFingerpr
     Ok(FileFingerprint::from_path(path))
 }
 
-/// Truncates `s` on a UTF-8 character boundary to at most `max_bytes`.
 #[must_use]
 pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {

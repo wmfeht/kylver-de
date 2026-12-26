@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Candidate popup placement, surface geometry and Wayland lifecycle.
 use super::{
     IME_POPUP_CARET_GAP_PX, ImeState, KylverState, MAX_IME_POPUPS, MAX_SURFACE_PARENT_DEPTH,
     clear_ime_popups,
@@ -18,25 +17,13 @@ use smithay::{
 };
 use tracing::debug;
 
-/// Active `zwp_input_popup_surface_v2` candidate window tracked for compositing and layout.
 #[derive(Debug, Clone)]
 pub struct ImePopupEntry {
-    /// Underlying Smithay IME popup surface handle.
     pub surface: PopupSurface,
-    /// Computed output-local logical top-left origin clamped within the target output bounds.
     pub origin: Point<i32, Logical>,
-    /// Compositor output on which the popup's parent surface resides.
     pub output_id: OutputId,
 }
 
-/// Computes the clamped output-local logical top-left origin for an IME candidate popup.
-///
-/// Anchors below the caret at
-/// `(parent_rect.loc.x + cursor_rect.loc.x, parent_rect.loc.y + cursor_rect.loc.y + cursor_rect.size.h + 4)`.
-/// If placing the popup below the caret would overflow the bottom edge of `output_size`, flips
-/// above the caret to `(parent_rect.loc.y + cursor_rect.loc.y - popup_size.h - 4).max(0)`.
-/// Clamps `x` to `[0, (output_size.w - popup_size.w).max(0)]` and `y` to
-/// `[0, (output_size.h - popup_size.h).max(0)]`.
 #[must_use]
 pub fn compute_ime_popup_position(
     parent_rect: Rectangle<i32, Logical>,
@@ -73,8 +60,6 @@ pub fn compute_ime_popup_position(
     Point::from((clamped_x, clamped_y))
 }
 
-/// Recomputes clamped placement for a tracked `zwp_input_popup_surface_v2` when its `wl_surface`
-/// commits a new buffer size. Returns `true` if `surface` was a tracked IME popup.
 pub fn on_ime_popup_commit(
     state: &mut KylverState,
     surface: &WlSurface,
@@ -102,15 +87,6 @@ pub fn on_ime_popup_commit(
     true
 }
 
-/// Resolves the output-local logical geometry and owning [`OutputId`] for any IME parent surface
-/// across all Kylver surface families:
-/// 1. Managed Wayland `xdg_toplevel` windows (accounting for SSD [`kylver_ssd::SsdInsets`] and
-///    client `xdg_surface::set_window_geometry` offsets).
-/// 2. `kylver_shell_panel_v1` panels (Launcher, Wi-Fi popover, Search, Bar, etc.).
-/// 3. `kylver_rune_surface_v1` windows (`kylver-settings`) and `xdg_popup`s.
-///
-/// Subsurface parent chains are traversed up to [`MAX_SURFACE_PARENT_DEPTH`] while accumulating
-/// subsurface logical offsets.
 #[must_use]
 pub fn resolve_parent_geometry(
     state: &KylverState,
@@ -366,13 +342,11 @@ impl InputMethodHandler for KylverState {
 }
 
 impl ImeState {
-    /// Returns all tracked IME popup entries (including any not yet pruned).
     #[must_use]
     pub fn popups(&self) -> &[ImePopupEntry] {
         &self.popups
     }
 
-    /// Returns all currently alive IME popup entries ready for scene compositing.
     #[must_use]
     pub fn visible_popups(&self) -> Vec<&ImePopupEntry> {
         self.popups
@@ -381,7 +355,6 @@ impl ImeState {
             .collect()
     }
 
-    /// Returns all currently alive IME popup entries anchored on `output_id`.
     #[must_use]
     pub fn visible_popups_for_output(&self, output_id: OutputId) -> Vec<&ImePopupEntry> {
         self.popups
@@ -390,13 +363,11 @@ impl ImeState {
             .collect()
     }
 
-    /// Returns `true` when at least one alive IME popup surface is currently visible.
     #[must_use]
     pub fn has_visible_popups(&self) -> bool {
         self.popups.iter().any(|entry| entry.surface.alive())
     }
 
-    /// Returns `true` if `surface` belongs to a currently tracked IME popup.
     #[must_use]
     pub fn is_ime_popup_surface(&self, surface: &WlSurface) -> bool {
         let target_id = surface.id();
@@ -405,19 +376,15 @@ impl ImeState {
             .any(|entry| entry.surface.wl_surface().id() == target_id)
     }
 
-    /// Returns the most recently committed `zwp_text_input_v3` cursor rectangle, if any.
     #[must_use]
     pub const fn last_cursor_rectangle(&self) -> Option<Rectangle<i32, Logical>> {
         self.last_cursor_rectangle
     }
 
-    /// Updates the cached committed cursor rectangle.
     pub fn set_last_cursor_rectangle(&mut self, rect: Option<Rectangle<i32, Logical>>) {
         self.last_cursor_rectangle = rect;
     }
 
-    /// Inserts or updates a tracked IME popup entry, deduplicating by surface ID and bounding the
-    /// popup list to [`MAX_IME_POPUPS`].
     pub fn upsert_popup(
         &mut self,
         surface: PopupSurface,
@@ -446,7 +413,6 @@ impl ImeState {
         });
     }
 
-    /// Removes a tracked IME popup matching `surface`, returning `true` if an entry was removed.
     pub fn remove_popup(&mut self, surface: &PopupSurface) -> bool {
         let before = self.popups.len();
         let target_id = surface.wl_surface().id();
@@ -456,15 +422,12 @@ impl ImeState {
         self.popups.len() != before
     }
 
-    /// Drops any tracked IME popups whose underlying Wayland resources are no longer alive.
-    /// Returns `true` if at least one dead popup was removed.
     pub fn prune_dead_popups(&mut self) -> bool {
         let before = self.popups.len();
         self.popups.retain(|entry| entry.surface.alive());
         self.popups.len() != before
     }
 
-    /// Clears all tracked IME popups, returning `true` if the list was previously non-empty.
     pub fn clear_popups(&mut self) -> bool {
         if self.popups.is_empty() {
             return false;

@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-//! Discover named themes and resolve custom presets before bundled fallbacks.
 use super::*;
 
-/// Normalizes a theme slug (trimmed, lowercase, `_` replaced with `-`).
 #[must_use]
 pub fn normalize_theme_slug(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('_', "-")
 }
 
-/// Discovers named `.toml` themes across `dirs` (ascending precedence: later directories override
-/// earlier directories on slug collision).
 pub(super) fn discover_themes_map_in_dirs(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
     let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
     for dir in dirs {
@@ -37,30 +33,19 @@ pub(super) fn discover_themes_map_in_dirs(dirs: &[PathBuf]) -> BTreeMap<String, 
     discovered
 }
 
-/// Discovers custom `.toml` theme files across `dirs` in ascending precedence order (later dirs win
-/// over earlier directories on slug collision).
 #[must_use]
 pub fn discover_themes_in_dirs(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
     discover_themes_map_in_dirs(dirs).into_iter().collect()
 }
 
-/// Metadata and resolved tokens for a single theme entry in the Theme Library catalog.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThemeCatalogInfo {
-    /// Canonical normalized theme slug (e.g. `"kylver-dark"`, `"tokyo-night"`, `"everforest"`).
     pub slug: String,
-    /// Resolved semantic tokens for palette swatches and light/dark polarity inspection.
     pub tokens: SemanticTokens,
-    /// `true` when backed by a discovered `.toml` theme file on disk (custom theme or custom
-    /// override of a built-in preset slug).
     pub is_custom: bool,
-    /// Path to the backing `.toml` theme file when [`Self::is_custom`] is `true`, or `None` for
-    /// pure built-in presets.
     pub path: Option<PathBuf>,
 }
 
-/// Returns all available theme slugs (built-in presets in canonical order followed by discovered
-/// custom `.toml` themes from `dirs`, deduplicated).
 #[must_use]
 pub fn available_theme_names_in_dirs(dirs: &[PathBuf]) -> Vec<String> {
     available_theme_names_from_discovered(&discover_themes_map_in_dirs(dirs))
@@ -79,8 +64,6 @@ fn available_theme_names_from_discovered(discovered: &BTreeMap<String, PathBuf>)
     names
 }
 
-/// Returns catalog metadata and resolved tokens for every available theme (built-in presets in
-/// canonical order followed by discovered custom `.toml` themes from `dirs`, deduplicated).
 #[must_use]
 pub fn available_theme_catalog_in_dirs(dirs: &[PathBuf]) -> Vec<ThemeCatalogInfo> {
     let discovered = discover_themes_map_in_dirs(dirs);
@@ -118,8 +101,6 @@ pub fn available_theme_catalog_in_dirs(dirs: &[PathBuf]) -> Vec<ThemeCatalogInfo
     catalog
 }
 
-/// Resolves a theme by slug against custom `.toml` files in `dirs` (highest precedence wins)
-/// before falling back to built-in presets.
 #[must_use]
 pub fn resolve_theme_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<(String, SemanticTokens)> {
     let discovered = discover_themes_map_in_dirs(dirs);
@@ -127,8 +108,6 @@ pub fn resolve_theme_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<(String, Se
     resolve_theme_recursive(name, &discovered, &mut visited)
 }
 
-/// Resolves a theme by slug against the default system and user `themes/` directories and
-/// built-in presets.
 #[must_use]
 pub fn resolve_theme_default(name: &str) -> Option<(String, SemanticTokens)> {
     resolve_theme_in_dirs(name, &default_themes_dirs())

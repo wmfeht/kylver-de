@@ -6,19 +6,6 @@ use super::{KeyRevertOutcome, has_non_null_patch_entry};
 use crate::ServiceError;
 use crate::sync::OwnedKeyRecord;
 
-/// Format-preserving, comment-preserving deep TOML merge backed by [`toml_edit::DocumentMut`].
-///
-/// - `null` values in `patch` remove the corresponding key (without creating empty tables when a
-///   nested patch contains only `null` removals for a table that does not yet exist).
-/// - Nested JSON objects merge recursively into existing TOML tables (or inline tables).
-/// - Dot-separated key paths listed in `append_arrays` (e.g. `"general.import"`) preserve all
-///   existing array elements in order and append only elements from the patch array not already
-///   present.
-/// - Unrelated user tables, keys, whitespace, and comments survive intact.
-///
-/// # Errors
-/// Returns [`ServiceError::Config`] if `existing` is invalid TOML or `patch` contains values that
-/// cannot be represented in TOML (such as `null` inside an array or non-finite floats).
 pub fn apply_toml_merge(
     existing: Option<&str>,
     patch: &serde_json::Map<String, serde_json::Value>,

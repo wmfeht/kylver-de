@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Checks for the container and guest scripts and their configuration.
-
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

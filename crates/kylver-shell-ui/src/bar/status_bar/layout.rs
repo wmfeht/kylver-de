@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared placement, input and reservation rules for both status bar hosts.
-
 use kylver_services::BarConfig;
 use kylver_shell_core::{
     BarBleedInsets, BarEdge, LogicalRect, NotchSpec, SurfacePlacement, bar_chrome_local_rect,

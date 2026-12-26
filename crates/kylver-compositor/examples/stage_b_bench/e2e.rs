@@ -5,9 +5,7 @@ use super::*;
 mod clients;
 use clients::{Peer, WindowGlobals};
 
-// ============================================================================
 // Suite 5: Full `StageBSceneHost` End-to-End Frame (1280×720 & 1920×1080)
-// ============================================================================
 
 pub(super) fn bench_suite_5_stage_b_e2e_for_resolution(
     out_w: u32,

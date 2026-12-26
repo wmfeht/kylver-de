@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Notification delivery policy evaluation: Do Not Disturb, fullscreen quiet, critical bypass,
-//! per-app mute lists, and ordered [`NotificationRule`] matching.
-
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -19,18 +16,12 @@ pub enum SuppressionReason {
     RuleIgnored,
 }
 
-/// Metadata extracted from an incoming notification for rule evaluation.
 #[derive(Clone, Copy, Debug)]
 pub struct RuleMatchContext<'a> {
-    /// Sender application name.
     pub app_name: &'a str,
-    /// Optional `desktop-entry` hint.
     pub desktop_entry: Option<&'a str>,
-    /// Optional Freedesktop `category` hint.
     pub category: Option<&'a str>,
-    /// Incoming notification urgency.
     pub urgency: NotificationUrgency,
-    /// Notification summary headline.
     pub summary: &'a str,
 }
 
@@ -43,23 +34,17 @@ impl RuleMatchContext<'_> {
     }
 }
 
-/// Outcome of evaluating delivery rules, DND, fullscreen quiet, and per-app mute lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleDecision {
-    /// Drop the notification completely (neither show toast nor append to history).
     pub ignore: bool,
     pub show_toast: bool,
     pub silenced: bool,
     pub suppression: Option<SuppressionReason>,
     pub effective_urgency: NotificationUrgency,
-    /// Optional explicit timeout override from a matching rule (`Some(0)` = never expire).
     pub timeout_override_ms: Option<u32>,
-    /// True when alert chime playback should be suppressed.
     pub suppress_sound: bool,
 }
 
-/// Case-insensitive wildcard matcher supporting `*` (zero or more chars) and `?` (single char)
-/// in linear worst-case time without recursion or regex backtracking.
 #[must_use]
 pub fn glob_matches_ci(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.trim().to_ascii_lowercase().chars().collect();
@@ -88,8 +73,6 @@ pub fn glob_matches_ci(pattern: &str, text: &str) -> bool {
     p[pi..].iter().all(|&ch| ch == '*')
 }
 
-/// Trims surrounding whitespace and strips a single trailing `.desktop` suffix
-/// (ASCII case-insensitively), trimming any residual whitespace on the stem.
 #[must_use]
 pub(super) fn strip_desktop_suffix(raw: &str) -> &str {
     let trimmed = raw.trim();
@@ -140,7 +123,6 @@ fn pattern(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// Returns `true` if every non-`None` condition on `rule` matches `ctx`.
 #[must_use]
 pub fn rule_matches(rule: &NotificationRule, ctx: &RuleMatchContext<'_>) -> bool {
     pattern(rule.app_name.as_deref()).is_none_or(|pat| glob_matches_ci(pat, ctx.app_name))
@@ -158,8 +140,6 @@ pub fn rule_matches(rule: &NotificationRule, ctx: &RuleMatchContext<'_>) -> bool
         })
 }
 
-/// Configured mute patterns support globs. Runtime names come from senders
-/// and match literally after the same case and `.desktop` normalization.
 #[must_use]
 pub fn is_app_muted(
     config: &NotificationsConfig,

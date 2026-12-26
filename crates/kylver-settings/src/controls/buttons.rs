@@ -100,22 +100,15 @@ impl Action {
     }
 }
 
-/// Visual tone for [`badge_pill`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadgeTone {
-    /// Highlighted accent tint.
     Accent,
-    /// Neutral muted pill.
     Muted,
-    /// Positive / synced success pill.
     Success,
-    /// Attention / conflict warning pill.
     Warning,
-    /// Error / danger pill.
     Danger,
 }
 
-/// Compact status pill badge (`Active`, `Synced`, `Conflict`, `Disabled`, `Error`, `Match`, `Custom`).
 #[must_use]
 pub fn badge_pill(look: &KylverLook, label: impl Into<String>, tone: BadgeTone) -> El {
     let kit = &look.kit;

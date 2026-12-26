@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! MIME priority, validation, and payload scrubbing.
 use super::*;
 use std::collections::HashSet;
-/// Prioritized text and image MIME types aligned with `kylver-services::clipboard_history` and
-/// RuneShell.
 const PRIORITIZED_MIMES: &[&str] = &[
     "text/plain;charset=utf-8",
     "text/plain",
@@ -20,7 +17,6 @@ const PRIORITIZED_MIMES: &[&str] = &[
     "image/tiff",
 ];
 
-/// X11/internal meta-targets that carry no pasteable payload and should not consume MIME budget.
 const IGNORED_META_MIMES: &[&str] = &[
     "TARGETS",
     "MULTIPLE",
@@ -32,9 +28,6 @@ const IGNORED_META_MIMES: &[&str] = &[
     "INSERT_PROPERTY",
 ];
 
-/// Returns `true` when any offered MIME type matches [`PASSWORD_MANAGER_HINT_MIME`]
-/// (`x-kde-passwordManagerHint`), matched case-insensitively after trimming whitespace and
-/// stripping any optional MIME parameters (e.g. `;charset=...`).
 #[must_use]
 pub fn offers_sensitive_mime<S: AsRef<str>>(mime_types: &[S]) -> bool {
     mime_types.iter().any(|mime| {
@@ -45,8 +38,6 @@ pub fn offers_sensitive_mime<S: AsRef<str>>(mime_types: &[S]) -> bool {
     })
 }
 
-/// Selects and orders up to [`MAX_PERSISTED_MIMES`] non-internal MIME types from `offered`,
-/// preferring text and image MIME types aligned with `kylver-services::clipboard_history`.
 #[must_use]
 pub fn prioritize_clipboard_mimes<S: AsRef<str>>(offered: &[S]) -> Vec<String> {
     if offers_sensitive_mime(offered) {
@@ -96,16 +87,11 @@ fn collect_preferred<'a, S: AsRef<str>>(
     false
 }
 
-/// Overwrites `buf` with zeroes and issues a compiler memory fence so dead-store elimination cannot
-/// elide secret scrubbing.
 pub(crate) fn zero_bytes(buf: &mut [u8]) {
     buf.fill(0);
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Shared byte buffer that zeroes its underlying memory in place upon drop, enabling O(1)
-/// zero-copy `Arc` handoff to background paste writers without copying megabyte payloads on the
-/// compositor thread.
 #[derive(Debug)]
 pub struct ZeroingBytes {
     bytes: Vec<u8>,
@@ -153,8 +139,6 @@ pub(super) fn zero_payload_vec(payloads: &mut Vec<(String, Vec<u8>)>) {
     payloads.clear();
 }
 
-/// Filters and enforces per-MIME, MIME-count, and total-byte caps on a snapshot payload list,
-/// zeroing every dropped buffer.
 pub(super) fn enforce_snapshot_bounds(
     payloads: Vec<(String, Vec<u8>)>,
     max_mimes: usize,

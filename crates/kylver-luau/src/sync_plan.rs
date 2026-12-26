@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure Rust intermediate representation (`SyncContextInput`, `SyncPlan`, `SyncOp`, `ReloadAction`)
-//! and manifest-capability validation for sandboxed `.luau` external sync reducers.
-
 mod json_budget;
 
 use std::{
@@ -28,40 +25,29 @@ use crate::{
     },
 };
 
-/// Maximum total JSON/TOML/D-Bus value nodes permitted within a single patch or argument list.
 pub const MAX_JSON_NODES: usize = 4096;
 
-/// Maximum number of operations permitted in a single [`SyncPlan`].
 pub const MAX_SYNC_OPS: usize = 64;
 
-/// Maximum number of reload actions permitted in a single [`SyncPlan`].
 pub const MAX_RELOAD_ACTIONS: usize = 16;
 
-/// Maximum byte size permitted for a single file operation payload (1 MiB).
 pub const MAX_CONTENT_BYTES: usize = 1024 * 1024;
 
-/// Maximum cumulative payload bytes across an entire [`SyncPlan`] (4 MiB).
 pub const MAX_TOTAL_PLAN_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum total key-value entries permitted across all sections of a single [`SyncOp::MergeIni`].
 pub const MAX_INI_ENTRIES: usize = 1024;
 
-/// Maximum number of dot-separated key paths permitted in [`SyncOp::MergeToml::append_arrays`].
 pub const MAX_APPEND_ARRAYS: usize = 32;
 
-/// Desktop color-scheme preference exposed as `ctx.appearance.color_scheme`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ColorSchemePreference {
-    /// Prefer dark application appearance (`"prefer-dark"`).
     #[default]
     PreferDark,
-    /// Prefer light application appearance (`"prefer-light"`).
     PreferLight,
 }
 
 impl ColorSchemePreference {
-    /// Returns the canonical kebab-case wire/Luau representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -77,28 +63,20 @@ impl fmt::Display for ColorSchemePreference {
     }
 }
 
-/// Wallpaper metadata exposed as `ctx.wallpaper`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncWallpaperInput {
-    /// Active wallpaper image path, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Wallpaper fit mode (`"cover"`, `"contain"`, `"stretch"`, or `"center"`).
     pub fit: WallpaperFit,
 }
 
-/// Cursor and keyboard repeat settings exposed as `ctx.input`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncInputSettings {
-    /// Active XCursor theme name (empty when system default).
     pub cursor_theme: String,
-    /// Cursor logical size in pixels.
     pub cursor_size: u32,
-    /// Keyboard repeat delay in milliseconds.
     pub repeat_delay_ms: i32,
-    /// Keyboard repeat rate in characters per second.
     pub repeat_rate: i32,
 }
 
@@ -119,22 +97,15 @@ impl From<&InputConfig> for SyncInputSettings {
     }
 }
 
-/// Desktop appearance preferences exposed as `ctx.appearance`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncAppearanceInput {
-    /// Portal color-scheme preference (`"prefer-dark"` or `"prefer-light"`).
     pub color_scheme: ColorSchemePreference,
-    /// Primary accent hex color (`#rrggbb`).
     pub accent: String,
-    /// Whether high-contrast appearance is active.
     pub high_contrast: bool,
-    /// Whether reduced-motion preference is active.
     pub reduce_motion: bool,
-    /// Optional freedesktop icon theme name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_theme: Option<String>,
-    /// Logical font DPI (typically `96.0`).
     pub font_dpi: f64,
 }
 
@@ -146,7 +117,6 @@ impl Default for SyncAppearanceInput {
 }
 
 impl SyncAppearanceInput {
-    /// Derives default appearance preferences from tone-adjusted `tokens` and `tone`.
     #[must_use]
     pub fn from_tokens(tokens: &SemanticTokens, tone: ThemeTone) -> Self {
         Self {
@@ -164,19 +134,13 @@ impl SyncAppearanceInput {
     }
 }
 
-/// Resolved user XDG directory paths exposed as `ctx.paths`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncPathsInput {
-    /// User home directory (`$HOME`).
     pub home: String,
-    /// User config directory (`$XDG_CONFIG_HOME`).
     pub config_home: String,
-    /// User data directory (`$XDG_DATA_HOME`).
     pub data_home: String,
-    /// User cache directory (`$XDG_CACHE_HOME`).
     pub cache_home: String,
-    /// User state directory (`$XDG_STATE_HOME`).
     pub state_home: String,
 }
 
@@ -192,38 +156,24 @@ impl From<&XdgPaths> for SyncPathsInput {
     }
 }
 
-/// Immutable host state passed into `SyncPlugin::reduce` to build the Luau `SyncContext`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncContextInput {
-    /// Tone-adjusted semantic tokens exposed as `ctx.theme.*`.
     pub theme: SemanticTokens,
-    /// Canonical theme slug exposed as `ctx.theme.slug`.
     pub theme_slug: String,
-    /// Active Strata-style tone/contrast modifier exposed as `ctx.theme.tone`.
     pub tone: ThemeTone,
-    /// Unshifted base semantic tokens before `tone` transformation (`ctx.theme.raw`).
     pub raw: SemanticTokens,
-    /// 15-color semantic palette summary (`ctx.theme.palette`).
     pub palette: BTreeMap<String, String>,
-    /// Active wallpaper selection (`ctx.wallpaper`).
     pub wallpaper: SyncWallpaperInput,
-    /// Cursor and keyboard repeat settings (`ctx.input`).
     pub input: SyncInputSettings,
-    /// Desktop appearance preferences (`ctx.appearance`).
     pub appearance: SyncAppearanceInput,
-    /// Resolved user XDG directory paths (`ctx.paths`).
     pub paths: SyncPathsInput,
-    /// Read-only contents of manifest-declared `permissions.reads` files (`ctx.files`).
     #[serde(default)]
     pub files: BTreeMap<String, String>,
-    /// Per-target user setting overrides merged over manifest `[defaults]` (`ctx.settings`).
     #[serde(default)]
     pub settings: serde_json::Map<String, serde_json::Value>,
 }
 
 impl SyncContextInput {
-    /// Constructs a [`SyncContextInput`] from unshifted `raw_tokens`, applying `tone` and deriving
-    /// `theme_slug`, `palette`, `wallpaper`, and `appearance` deterministically.
     #[must_use]
     pub fn from_tokens(
         raw_tokens: SemanticTokens,
@@ -255,8 +205,6 @@ impl SyncContextInput {
     }
 }
 
-/// Derives the 15-color semantic palette summary (`ctx.theme.palette`) from resolved tokens,
-/// matching `ThemePaletteSummary` in `kylver-services`.
 #[must_use]
 pub fn derive_palette_summary(tokens: &SemanticTokens) -> BTreeMap<String, String> {
     let base = tokens.surface.base;
@@ -302,22 +250,16 @@ pub fn derive_palette_summary(tokens: &SemanticTokens) -> BTreeMap<String, Strin
     ])
 }
 
-/// Scalar value permitted in INI entries (`MergeIni`) and GSettings mutations (`GSettings`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SyncScalar {
-    /// Boolean scalar.
     Bool(bool),
-    /// Signed 64-bit integer scalar.
     Int(i64),
-    /// Finite floating-point scalar.
     Float(f64),
-    /// UTF-8 string scalar.
     String(String),
 }
 
 impl SyncScalar {
-    /// Formats this scalar as a plain INI / CLI string representation.
     #[must_use]
     pub fn to_plain_string(&self) -> String {
         match self {
@@ -338,112 +280,69 @@ impl SyncScalar {
     }
 }
 
-/// Insertion position when a [`SyncOp::ManagedBlock`] inserts a new delimited block into an
-/// existing file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManagedBlockPlacement {
-    /// Append the managed block at the end of the file (default).
     #[default]
     Bottom,
-    /// Prepend the managed block at the top of the file (e.g. CSS `@import` directives).
     Top,
 }
 
-/// Single declarative mutation emitted by a sync reducer inside [`SyncPlan::ops`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SyncOp {
-    /// Atomically writes a complete Kylver-owned file.
     Write {
-        /// Anchored logical destination path (must appear in `manifest.permissions.writes`).
         path: String,
-        /// Complete UTF-8 file contents.
         content: String,
-        /// Optional POSIX file permission bits (must satisfy `0o600 <= mode <= 0o644` with no
-        /// execute or group/world write bits).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
     },
-    /// Inserts or updates a delimited managed block inside a user-owned config file.
     ManagedBlock {
-        /// Anchored logical destination path (must appear in `manifest.permissions.writes`).
         path: String,
-        /// Stable marker identifier placed in `BEGIN/END KYLVER SYNC <marker>` comments.
         marker: String,
-        /// Comment prefix (e.g. `"#"`, `"//"`, `"--"`, or `"/*"` for CSS block comments).
         comment: String,
-        /// Body lines placed inside the delimited managed block.
         content: String,
-        /// When `true`, creates the file if it does not yet exist (defaults to `false`).
         #[serde(default)]
         create_if_missing: bool,
-        /// Insertion position when creating a new managed block (defaults to [`ManagedBlockPlacement::Bottom`]).
         #[serde(default)]
         placement: ManagedBlockPlacement,
     },
-    /// Deep-merges keys into a JSON or JSONC file while preserving unrelated user keys.
     MergeJson {
-        /// Anchored logical destination path (must appear in `manifest.permissions.writes`).
         path: String,
-        /// JSON object patch merged into the target file.
         patch: serde_json::Map<String, serde_json::Value>,
-        /// When `true`, creates the file if it does not yet exist (defaults to `false`).
         #[serde(default)]
         create_if_missing: bool,
     },
-    /// Deep-merges keys and tables into a TOML file while preserving unrelated user sections.
     MergeToml {
-        /// Anchored logical destination path (must appear in `manifest.permissions.writes`).
         path: String,
-        /// Structured table patch merged into the target TOML file.
         patch: serde_json::Map<String, serde_json::Value>,
-        /// When `true`, creates the file if it does not yet exist (defaults to `false`).
         #[serde(default)]
         create_if_missing: bool,
-        /// Optional dot-separated TOML key paths (e.g. `"general.import"`) whose array values
-        /// should union-append unique items into existing user arrays instead of replacing them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         append_arrays: Vec<String>,
     },
-    /// Updates `[section] key = value` entries in an INI/desktop file while preserving comments.
     MergeIni {
-        /// Anchored logical destination path (must appear in `manifest.permissions.writes`).
         path: String,
-        /// Map of INI section names to key-value updates.
         sections: BTreeMap<String, BTreeMap<String, SyncScalar>>,
-        /// When `true`, creates the file if it does not yet exist (defaults to `false`).
         #[serde(default)]
         create_if_missing: bool,
     },
-    /// Creates or updates a symlink at `path` pointing to `target`.
     Symlink {
-        /// Anchored logical symlink location (must appear in `manifest.permissions.writes`).
         path: String,
-        /// Safe symlink destination (relative within the same app config directory or a declared
-        /// `permissions.writes` anchored path; never absolute `/` or `..`).
         target: String,
     },
-    /// Removes a previously Kylver-owned file recorded in the sync state ledger.
     Remove {
-        /// Anchored logical file path to remove (must appear in `manifest.permissions.writes`).
         path: String,
     },
-    /// Sets a GSettings key under a manifest-allowlisted schema.
     #[serde(rename = "gsettings")]
     GSettings {
-        /// GSettings schema ID (must appear in `manifest.permissions.gsettings_schemas`).
         schema: String,
-        /// GSettings key name within `schema` (matching `[a-z0-9][a-z0-9-]*`).
         key: String,
-        /// Typed scalar value to apply.
         value: SyncScalar,
     },
 }
 
 impl SyncOp {
-    /// Returns the anchored target file path for filesystem operations, or `None` for non-file
-    /// operations such as [`SyncOp::GSettings`].
     #[must_use]
     pub fn file_path(&self) -> Option<&str> {
         match self {
@@ -472,70 +371,42 @@ impl SyncOp {
     }
 }
 
-/// Declarative post-write reload action emitted inside [`SyncPlan::reload`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReloadAction {
-    /// Sends an allowlisted POSIX signal to matching same-UID processes via `/proc`.
     Signal {
-        /// Exact `/proc/<pid>/comm` process name.
         process: String,
-        /// Allowlisted signal kind (`USR1`, `USR2`, or `HUP`).
         signal: SyncSignalKind,
     },
-    /// Executes an allowlisted non-shell reload command directly via argv (no `sh -c`).
     Command {
-        /// Bare executable name (must match an entry in `manifest.permissions.commands`).
         program: String,
-        /// Positional CLI arguments (must start with the matched rule's `args_prefix`).
         #[serde(default)]
         args: Vec<String>,
     },
-    /// Invokes a manifest-allowlisted session D-Bus reload method.
     Dbus {
-        /// D-Bus destination bus name (must match `manifest.permissions.dbus` and not be
-        /// denylisted).
         destination: String,
-        /// D-Bus object path (must start with `/` and match `manifest.permissions.dbus`).
         path: String,
-        /// D-Bus interface name (must match `manifest.permissions.dbus`).
         interface: String,
-        /// D-Bus method name (must match `manifest.permissions.dbus`).
         method: String,
-        /// Positional D-Bus arguments.
         #[serde(default)]
         args: Vec<serde_json::Value>,
     },
 }
 
-/// Pure declarative output returned by a sandboxed sync reducer.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SyncPlan {
-    /// Ordered list of file and GSettings mutations to apply.
     #[serde(default)]
     pub ops: Vec<SyncOp>,
-    /// Optional reload notifications triggered only when at least one op mutated state.
     #[serde(default)]
     pub reload: Vec<ReloadAction>,
 }
 
 impl SyncPlan {
-    /// Validates every operation, resource bound, and reload action in this plan against the
-    /// static capabilities declared in `manifest.permissions`.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::InvalidOutput`] (or [`LuauError::InvalidManifest`] if the supplied
-    /// manifest contains invalid paths) on any capability, injection, or resource-limit violation.
     pub fn validate_against(&self, manifest: &SyncManifest) -> Result<(), LuauError> {
         let _normalized = validate_plan_impl(self, manifest)?;
         Ok(())
     }
 
-    /// Validates this plan against `manifest` (identical to [`Self::validate_against`]) and
-    /// rewrites every filesystem op's `path` to its canonical normalized logical anchor form.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::InvalidOutput`] or [`LuauError::InvalidManifest`] on violation.
     pub fn validate_and_normalize_against(
         &mut self,
         manifest: &SyncManifest,
@@ -1103,11 +974,6 @@ fn logical_parent_dir(normalized_path: &str) -> Option<&str> {
     Some(&normalized_path[..slash_idx])
 }
 
-/// Extracts the `$ANCHOR/<top-dir>/` app-directory scope prefix when `normalized_path` resides
-/// inside a subdirectory beneath its anchor (e.g. `$XDG_CONFIG_HOME/kitty/current` ->
-/// `Some("$XDG_CONFIG_HOME/kitty/")`). Returns `None` for top-level dotfiles directly under
-/// `$HOME/.foo` so they cannot symlink to arbitrary sibling dotfiles without an explicit
-/// `permissions.writes` entry.
 fn logical_app_dir_prefix(normalized_path: &str) -> Option<String> {
     let first_slash = normalized_path.find('/')?;
     let anchor = &normalized_path[..first_slash];

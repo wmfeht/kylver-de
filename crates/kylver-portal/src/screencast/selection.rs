@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Validate SelectSources options and resolve saved targets against the current catalog.
-
 use super::{
     AVAILABLE_SOURCE_TYPES, CURSOR_MODE_HIDDEN, SOURCE_TYPE_MONITOR, SOURCE_TYPE_WINDOW,
     ScreenCastError,
@@ -15,60 +13,40 @@ use crate::{
 use std::collections::HashMap;
 use zbus::zvariant::OwnedValue;
 
-/// Maximum accepted byte length for a `restore_token` supplied in `SelectSources`.
 const MAX_RESTORE_TOKEN_LEN: usize = 256;
 
-/// Validated `SelectSources` options saved on a ScreenCast session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectSourcesParams {
-    /// Allowed source type bitmask (`1..=3`).
     pub types: u32,
-    /// Whether multiple sources may be selected simultaneously.
     pub multiple: bool,
-    /// Selected cursor rendering mode (`Hidden`, `Embedded`, or `Metadata`).
     pub cursor_mode: CursorMode,
-    /// Optional restore token provided by the caller to skip interactive picking.
     pub restore_token: Option<String>,
-    /// Requested persistence policy (`0`, `1`, or `2`).
     pub persist_mode: PersistMode,
 }
 
 impl SelectSourcesParams {
-    /// Returns `true` when monitor sources are enabled in `types`.
     #[must_use]
     pub const fn allow_monitors(&self) -> bool {
         (self.types & SOURCE_TYPE_MONITOR) != 0
     }
 
-    /// Returns `true` when window sources are enabled in `types`.
     #[must_use]
     pub const fn allow_windows(&self) -> bool {
         (self.types & SOURCE_TYPE_WINDOW) != 0
     }
 }
 
-/// Target specification resolved from the live catalog for stream startup.
 #[derive(Debug, Clone)]
 pub struct ResolvedCaptureSource {
-    /// Stable stream ID (e.g. `"monitor:DP-1"` or `"window:<id>"`).
     pub id: String,
-    /// Underlying Wayland capture target.
     pub target: CaptureTarget,
-    /// Restore-token target descriptor for persisting this selection.
     pub restore_spec: RestoreTargetSpec,
-    /// Portal source type (`1` Monitor or `2` Window).
     pub source_type: u32,
-    /// Stable mapping ID (connector name or toplevel identifier).
     pub mapping_id: String,
-    /// Human-readable target label used in PipeWire `node.description`.
     pub target_label: String,
-    /// Logical `(x, y)` desktop position.
     pub position: (i32, i32),
-    /// Initial width in pixels (`>= 1` fallback if unknown until capture constraints arrive).
     pub width: u32,
-    /// Initial height in pixels (`>= 1` fallback if unknown until capture constraints arrive).
     pub height: u32,
-    /// Maximum refresh rate in Hz.
     pub max_refresh_hz: u32,
 }
 
@@ -139,11 +117,6 @@ impl ResolvedCaptureSource {
     }
 }
 
-/// Parses and validates the `options` dictionary passed to `ScreenCast.SelectSources`.
-///
-/// # Errors
-/// Returns [`ScreenCastError::InvalidOption`] when `types`, `multiple`, `cursor_mode`,
-/// `restore_token`, or `persist_mode` have invalid types or out-of-range values.
 pub fn parse_select_sources_options(
     options: &HashMap<String, OwnedValue>,
 ) -> Result<SelectSourcesParams, ScreenCastError> {
@@ -216,8 +189,6 @@ fn invalid_token_character(c: char) -> bool {
     c == '\0' || c.is_control()
 }
 
-/// Attempts to resolve all targets from a redeemed [`RestoreTokenRecord`] against the live
-/// `catalog`, respecting the current `params.types` and `params.multiple` policy.
 #[must_use]
 pub fn match_restore_record_to_catalog(
     record: &RestoreTokenRecord,

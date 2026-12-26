@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! In-process `zbus` D-Bus server implementing `org.freedesktop.Notifications` (spec v1.2).
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,16 +18,11 @@ use super::store::{IncomingNotification, NotificationCloseReason};
 mod hints;
 pub use hints::{ParsedDbusHints, parse_dbus_hints, parse_image_data_value};
 
-/// Freedesktop Notifications well-known D-Bus name.
 pub const NOTIFICATIONS_BUS_NAME: &str = "org.freedesktop.Notifications";
-/// Freedesktop Notifications D-Bus object path.
 pub const NOTIFICATIONS_OBJECT_PATH: &str = "/org/freedesktop/Notifications";
-/// Freedesktop Notifications D-Bus interface name.
 pub const NOTIFICATIONS_INTERFACE: &str = "org.freedesktop.Notifications";
-/// Implemented Desktop Notifications Specification version.
 pub const SPEC_VERSION: &str = "1.2";
 
-/// Advertised Freedesktop v1.2 server capabilities (`GetCapabilities`).
 pub const SERVER_CAPABILITIES: &[&str] = &[
     "actions",
     "action-icons",
@@ -219,8 +212,6 @@ pub(crate) async fn emit_action_invoked(
     }
 }
 
-/// Returns `true` when `KYLVER_DISABLE_NOTIFICATIONS` explicitly opts out of claiming
-/// `org.freedesktop.Notifications`.
 #[must_use]
 pub fn notifications_dbus_disabled_by_env() -> bool {
     std::env::var("KYLVER_DISABLE_NOTIFICATIONS")

@@ -3,7 +3,6 @@
 use super::GpuError;
 use std::collections::VecDeque;
 
-/// Generational slot token identifying a semaphore slot inside a specific [`SemaphorePoolTracker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct SlotToken {
     pub(super) pool_id: u64,
@@ -11,24 +10,14 @@ pub(super) struct SlotToken {
     pub(super) generation: u64,
 }
 
-/// Lifecycle state of a single semaphore slot in [`SemaphorePoolTracker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotState {
-    /// Sitting in the idle FIFO ring ready for reuse.
     Idle,
-    /// Checked out via [`super::AcquireSyncHandle`] or [`super::ReleaseSyncHandle`], awaiting submission or
-    /// cancellation.
     Acquired,
-    /// Submitted to the GPU and awaiting completion before returning to [`Self::Idle`] (or
-    /// [`Self::Vacant`] if flagged for destruction on reclaim).
     InFlight,
-    /// Destroyed/vacated slot whose `VkSemaphore` was discarded (for example after cancelling an
-    /// unwaited imported `SYNC_FD` semaphore or after a failed `vkGetSemaphoreFdKHR`) and may be
-    /// recreated on future acquisition.
     Vacant,
 }
 
-/// Metadata tracked per slot in [`SemaphorePoolTracker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SlotMeta {
     generation: u64,
@@ -40,53 +29,34 @@ impl SlotMeta {
     }
 }
 
-/// Outcome of requesting a semaphore slot from [`SemaphorePoolTracker::acquire`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AcquireOutcome {
-    /// Reused an existing allocated `VkSemaphore` from the idle ring.
     Reused(SlotToken),
-    /// Reserved a brand-new or vacated slot; caller must allocate a fresh `VkSemaphore` for
-    /// `token.index` (and roll back via [`SemaphorePoolTracker::rollback_new`] on failure).
     AllocateNew {
         token: SlotToken,
         reused_vacant_index: bool,
     },
 }
 
-/// Entry tracked inside an [`InFlightBatch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct InFlightSlot {
     pub(super) token: SlotToken,
-    /// When `true`, the semaphore cannot be returned to `idle` upon completion (for example
-    /// because `vkGetSemaphoreFdKHR` failed after signaling it) and must be destroyed and vacated
-    /// once its GPU submission finishes.
     destroy_on_reclaim: bool,
 }
 
-/// In-flight submission batch associating zero or more semaphore slots with a completion marker.
 #[derive(Debug)]
 pub(super) struct InFlightBatch<C> {
     pub(super) slots: Vec<InFlightSlot>,
     pub(super) completion: C,
 }
 
-/// Result returned by [`SemaphorePoolTracker::reclaim_where`].
 #[derive(Debug)]
 pub(super) struct ReclaimOutcome<C> {
-    /// Number of healthy semaphores returned to the `idle` ring.
     pub(super) reclaimed_to_idle: usize,
-    /// Slot indices whose semaphores were flagged `destroy_on_reclaim` and transitioned to
-    /// `Vacant`; caller must call `vkDestroySemaphore` for each index.
     pub(super) vacated_slot_indices: Vec<usize>,
-    /// Completion markers belonging to the finished batches.
     pub(super) completions: Vec<C>,
 }
 
-/// Pure, zero-`unsafe` bounded ring and state-machine tracker for pooled semaphore slots.
-///
-/// Enforces strict state transitions (`Idle` → `Acquired` → `InFlight` → `Idle` / `Vacant`, plus
-/// `Acquired` → `Idle` / `Vacant` on cancellation), cross-pool handle isolation via `pool_id`,
-/// and a hard `max_pool_size` allocation cap.
 #[derive(Debug)]
 pub(super) struct SemaphorePoolTracker<C> {
     pool_id: u64,
@@ -237,11 +207,6 @@ impl<C> SemaphorePoolTracker<C> {
         true
     }
 
-    /// Transitions all `tokens` currently in [`SlotState::Acquired`] to [`SlotState::InFlight`]
-    /// and records an in-flight batch tagged with `completion`.
-    ///
-    /// Stale, cross-pool, or already-in-flight tokens are ignored. If no tokens transitioned, no
-    /// batch is enqueued and `0` is returned.
     pub(super) fn mark_in_flight(&mut self, tokens: &[SlotToken], completion: C) -> usize {
         let mut accepted = Vec::with_capacity(tokens.len());
         for &token in tokens {
@@ -271,11 +236,6 @@ impl<C> SemaphorePoolTracker<C> {
         count
     }
 
-    /// Flags an already in-flight semaphore slot to be destroyed and vacated (rather than
-    /// returned to `idle`) once its submission finishes.
-    ///
-    /// Used when `vkGetSemaphoreFdKHR` fails after `vkQueueSubmit` already signaled the semaphore,
-    /// preventing a permanently signaled binary semaphore from poisoning the idle pool.
     pub(super) fn mark_in_flight_slot_for_destruction(&mut self, target: SlotToken) -> bool {
         if target.pool_id != self.pool_id {
             return false;
@@ -291,8 +251,6 @@ impl<C> SemaphorePoolTracker<C> {
         false
     }
 
-    /// Tracks an auxiliary completion item (such as an exported fence pair) with zero associated
-    /// semaphores.
     pub(super) fn push_auxiliary_batch(&mut self, completion: C) {
         self.in_flight_batches.push_back(InFlightBatch {
             slots: Vec::new(),
@@ -300,8 +258,6 @@ impl<C> SemaphorePoolTracker<C> {
         });
     }
 
-    /// Reclaims every in-flight batch for which `is_complete` returns `true`, moving healthy
-    /// semaphores back to [`SlotState::Idle`] and vacating any slots flagged `destroy_on_reclaim`.
     pub(super) fn reclaim_where(
         &mut self,
         mut is_complete: impl FnMut(&mut C) -> bool,
@@ -355,8 +311,6 @@ impl<C> SemaphorePoolTracker<C> {
         }
     }
 
-    /// Extracts all non-in-flight (`Idle` / `Acquired`) slot indices and all in-flight batches
-    /// for teardown, then clears the tracker.
     pub(super) fn drain_for_teardown(&mut self) -> (Vec<usize>, Vec<InFlightBatch<C>>) {
         let non_in_flight_slots: Vec<usize> = self
             .slots

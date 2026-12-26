@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Human-readable table/summary and structured JSON formatters for `kylverctl` responses.
-
 mod actions;
 mod doctor;
 mod hdr;
@@ -26,13 +24,6 @@ use serde_json::Value;
 use actions::format_action_confirmation;
 pub use doctor::format_doctor_report;
 
-/// Formats a [`ControlResponse`] for stdout according to the requested output mode.
-///
-/// When `json` is `true`, the full [`ControlResponse`] is pretty-printed as JSON. Otherwise a
-/// concise human-readable table, summary, or single-line confirmation is produced.
-///
-/// # Errors
-/// Returns an error if JSON serialization fails.
 pub fn format_response(
     request: &ControlRequest,
     response: &ControlResponse,
@@ -114,7 +105,6 @@ fn format_human(request: &ControlRequest, message: Option<&str>, data: Option<&V
     }
 }
 
-/// Formats an error [`ControlResponse`] for stderr.
 #[must_use]
 pub fn format_error_response(response: &ControlResponse, json: bool) -> String {
     if json {
@@ -132,7 +122,6 @@ pub fn format_error_response(response: &ControlResponse, json: bool) -> String {
     }
 }
 
-/// Formats a socket transport or framing [`IpcError`] for stderr.
 #[must_use]
 pub fn format_transport_error(err: &IpcError, json: bool) -> String {
     if json {

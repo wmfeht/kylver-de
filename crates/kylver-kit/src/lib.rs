@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Self-contained Kylver UI kit on Rune and `kylver-tokens`:
-//!
-//! - [`look`]: [`KylverLook`], [`Families`], [`Transparency`], and [`SurfaceEffects`] mapping
-//!   [`kylver_tokens::SemanticTokens`] onto `rune_kit::Kit` and linear-light [`rune::Color`].
-//! - [`icons`]: Self-contained Lucide SVG vector catalog ([`IconName`], [`lucide`], [`icon_el`],
-//!   [`AppIconSpec`]).
-//! - [`scrollbar`]: Thin hover-expanding Rune [`ScrollBar`] primitives.
-//! - [`panel_ui`]: Reusable WCAG-contrast-checked panel cards, heroes, rows, toggles, sliders,
-//!   segmented controls, and action buttons.
-//! - [`fonts`]: Dynamic system Nerd Font discovery and Rune runtime font registration.
-
 pub mod fonts;
 pub mod icons;
 pub mod look;
@@ -47,9 +36,6 @@ pub use scrollbar::{
 use kylver_tokens::Rgba;
 use rune::Color;
 
-/// Converts an sRGB [`Rgba`] token into Rune's linear-light [`Color`].
-///
-/// Non-finite RGB channels clamp to `0.0`; non-finite alpha clamps to `1.0`.
 #[must_use]
 pub fn to_rune_color(c: Rgba) -> Color {
     Color {
@@ -60,7 +46,6 @@ pub fn to_rune_color(c: Rgba) -> Color {
     }
 }
 
-/// Clamps `value` into `[0.0, 1.0]`, returning `fallback` when `value` is `NaN` or infinite.
 #[inline]
 #[must_use]
 pub(crate) const fn clamp_unit(value: f32, fallback: f32) -> f32 {
@@ -75,7 +60,6 @@ pub(crate) const fn clamp_unit(value: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Converts a single sRGB channel into linear light, clamping out-of-range or non-finite inputs.
 #[must_use]
 pub(crate) fn srgb_to_linear(channel: f32) -> f32 {
     let c = clamp_unit(channel, 0.0);

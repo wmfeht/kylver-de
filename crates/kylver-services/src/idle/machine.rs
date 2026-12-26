@@ -2,32 +2,24 @@
 
 use super::*;
 
-/// Identifies which of the 4 ordered idle timer stages fired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IdleNotificationKind {
-    /// Stage 1: backlight dimming / screensaver idle threshold.
     #[serde(alias = "screensaver")]
     Dim,
-    /// Stage 2: display power-off (DPMS) idle threshold.
     Dpms,
-    /// Stage 3: session lock idle threshold.
     Lock,
-    /// Stage 4: automatic system suspend idle threshold.
     Suspend,
 }
 
 impl IdleNotificationKind {
-    /// All 4 ordered idle stages.
     pub const ALL: [Self; 4] = [Self::Dim, Self::Dpms, Self::Lock, Self::Suspend];
 
-    /// Legacy screensaver constructor alias mapping to [`Self::Dim`].
     #[must_use]
     pub const fn screensaver() -> Self {
         Self::Dim
     }
 
-    /// Returns the canonical lowercase stage identifier.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -39,28 +31,16 @@ impl IdleNotificationKind {
     }
 }
 
-/// Side-effect emitted by [`IdleStateMachine`] transitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdleAction {
-    /// Dim the display backlight to `target_percent` (`1..=100`).
-    DimBacklight {
-        /// Target brightness percentage (`1..=100`).
-        target_percent: u32,
-    },
-    /// Restore display backlight brightness after dimming ends.
+    DimBacklight { target_percent: u32 },
     RestoreBacklight,
-    /// Power display outputs off via compositor DPMS.
     DpmsOff,
-    /// Power display outputs back on via compositor DPMS.
     DpmsOn,
-    /// Lock the active session.
     Lock,
-    /// Suspend the system via `org.freedesktop.login1.Manager.Suspend(true)`.
     Suspend,
 }
 
-/// Pure, deterministic 4-stage state machine for idle dim/DPMS/lock/suspend transitions and
-/// inhibit suppression.
 #[derive(Clone, Debug)]
 pub struct IdleStateMachine {
     config: IdleMonitorConfig,
@@ -83,13 +63,11 @@ pub struct IdleStateMachine {
 }
 
 impl IdleStateMachine {
-    /// Creates a new state machine initialized with `config`.
     #[must_use]
     pub fn new(config: IdleMonitorConfig) -> Self {
         Self::with_stay_awake_path(config, default_stay_awake_path())
     }
 
-    /// Creates a new state machine recording an explicit `stay_awake_path` in status output.
     #[must_use]
     pub fn with_stay_awake_path(config: IdleMonitorConfig, stay_awake_path: PathBuf) -> Self {
         Self {
@@ -113,44 +91,36 @@ impl IdleStateMachine {
         }
     }
 
-    /// Returns the active [`IdleMonitorConfig`].
     #[must_use]
     pub const fn config(&self) -> IdleMonitorConfig {
         self.config
     }
 
-    /// Returns `true` when locked.
     #[must_use]
     pub const fn is_locked(&self) -> bool {
         self.locked
     }
 
-    /// Returns `true` when backlight dimming is active.
     #[must_use]
     pub const fn is_dimmed(&self) -> bool {
         self.dimmed
     }
 
-    /// Returns `true` when displays are powered off via DPMS.
     #[must_use]
     pub const fn is_dpms_off(&self) -> bool {
         self.dpms_off
     }
 
-    /// Returns `true` when the system is currently running on battery power.
     #[must_use]
     pub const fn is_on_battery(&self) -> bool {
         self.on_battery
     }
 
-    /// Returns `true` when dimming, DPMS-off, or the lock screen is active.
     #[must_use]
     pub const fn is_screensaver_or_lock_active(&self) -> bool {
         self.dimmed || self.dpms_off || self.locked
     }
 
-    /// Returns `true` when idle actions must be suppressed (`stay_awake` OR active inhibitors OR
-    /// `!config.enabled`).
     #[must_use]
     pub fn is_inhibited(&self) -> bool {
         self.stay_awake
@@ -159,7 +129,6 @@ impl IdleStateMachine {
             || !self.config.enabled
     }
 
-    /// Builds the current [`IdleMonitorStatus`] snapshot.
     #[must_use]
     pub fn status(&self) -> IdleMonitorStatus {
         self.status_with_overrides(
@@ -169,8 +138,6 @@ impl IdleStateMachine {
         )
     }
 
-    /// Builds [`IdleMonitorStatus`] using explicit effective `stay_awake`/`active_inhibitors` and
-    /// live process flags without mutating state.
     #[must_use]
     pub fn status_with_overrides(
         &self,
@@ -275,8 +242,6 @@ impl IdleStateMachine {
         actions
     }
 
-    /// Updates the configuration, returning any immediate wake actions (e.g. waking DPMS or
-    /// restoring dimmed backlight when disabled) and whether any timer deadlines changed.
     pub fn set_config(&mut self, next: IdleMonitorConfig) -> (Vec<IdleAction>, bool) {
         let timers_changed = self.config.timers_changed(&next);
         let policy_changed = self.config.dim_percent != next.dim_percent
@@ -304,7 +269,6 @@ impl IdleStateMachine {
         (actions, timers_changed)
     }
 
-    /// Returns `true` when the suspend idle stage has already fired `idled` in the current cycle.
     #[must_use]
     pub const fn is_suspend_idle(&self) -> bool {
         self.suspend_idle
@@ -318,8 +282,6 @@ impl IdleStateMachine {
         self.suspend_triggered = false;
     }
 
-    /// Updates `stay_awake` and `active_inhibitors` from [`IdleSnapshot`]. Returns
-    /// `(actions, changed)`.
     pub fn set_inhibit_state(
         &mut self,
         stay_awake: bool,
@@ -347,8 +309,6 @@ impl IdleStateMachine {
         (actions, any)
     }
 
-    /// Updates the list of active D-Bus `org.freedesktop.ScreenSaver` app inhibitors. Returns
-    /// `(actions, changed)`.
     pub fn set_app_inhibitors(&mut self, inhibitors: Vec<AppInhibitor>) -> (Vec<IdleAction>, bool) {
         let changed = self.app_inhibitors != inhibitors;
         if !changed {
@@ -377,8 +337,6 @@ impl IdleStateMachine {
         (actions, true)
     }
 
-    /// Updates live AC vs battery state (controlling `suspend_on_battery_only`). Returns `true`
-    /// when power source changed.
     pub fn set_on_battery(&mut self, on_battery: bool) -> bool {
         if self.on_battery == on_battery {
             return false;
@@ -400,8 +358,6 @@ impl IdleStateMachine {
         self.on_battery && self.config.suspend_on_battery_only && self.suspend_idle
     }
 
-    /// Updates external lock state (e.g. cleared when the lock screen unlocks). Returns whether
-    /// state changed.
     pub fn set_locked(&mut self, locked: bool) -> bool {
         let changed = self.locked != locked;
         self.locked = locked;
@@ -414,8 +370,6 @@ impl IdleStateMachine {
         changed
     }
 
-    /// Updates external compositor DPMS power state (`dpms_off == true` when all displays are off).
-    /// Returns whether state changed.
     pub fn set_dpms_off(&mut self, dpms_off: bool) -> bool {
         if self.dpms_off == dpms_off {
             return false;
@@ -432,9 +386,6 @@ impl IdleStateMachine {
         true
     }
 
-    /// Handles an explicit `org.freedesktop.ScreenSaver.SimulateUserActivity()` wake request,
-    /// resetting idle cycle flags and waking DPMS/dimming if active (without unlocking a locked
-    /// session).
     pub fn simulate_user_activity(&mut self) -> Vec<IdleAction> {
         self.dim_idle = false;
         self.dpms_idle = false;
@@ -448,11 +399,6 @@ impl IdleStateMachine {
         actions
     }
 
-    /// Handles an idle/resume timer transition for `kind`.
-    ///
-    /// When multiple stages share the exact same non-zero timeout (for example
-    /// `dpms_secs == lock_secs == 300`), tied stages execute in deterministic safety order:
-    /// `Dim` -> `Lock` -> `DpmsOff` -> `Suspend`.
     pub fn handle_notification(
         &mut self,
         kind: IdleNotificationKind,

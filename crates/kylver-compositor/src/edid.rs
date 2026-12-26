@@ -1,62 +1,28 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure safe-Rust EDID v1.3 / v1.4 base-block and CTA-861 extension parser.
-//!
-//! Extracts manufacturer PNP ID, product name (`0xFC`), serial string (`0xFF`), alphanumeric ASCII
-//! fallback (`0xFE`), physical panel dimensions in millimeters, EDID 1.4 digital color bit depth,
-//! base-block CIE 1931 chromaticity coordinates (`25..=34`), and CTA-861 Colorimetry (`0x05`) /
-//! HDR Static Metadata (`0x06`) extension data blocks from raw EDID blobs read from DRM connector
-//! `"EDID"` properties or `/sys/class/drm/*/edid`.
-
 use std::fmt;
 
-/// Required minimum byte length of a VESA EDID base block.
 pub const EDID_BASE_BLOCK_LEN: usize = 128;
 
-/// Fixed 8-byte VESA EDID base-block header magic.
 const EDID_HEADER: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
 
-/// Byte offsets of the four 18-byte Detailed Timing / Display Descriptor slots in the base block.
 const DESCRIPTOR_OFFSETS: [usize; 4] = [54, 72, 90, 108];
 
-/// Display descriptor tag for Display Product Name (`0xFC`).
 const TAG_PRODUCT_NAME: u8 = 0xFC;
-/// Display descriptor tag for Alphanumeric Data String (`0xFE`).
 const TAG_ASCII_STRING: u8 = 0xFE;
-/// Display descriptor tag for Display Product Serial Number (`0xFF`).
 const TAG_SERIAL_NUMBER: u8 = 0xFF;
 
-/// Extension block tag for CTA-861 / CEA-861 timing and metadata extensions.
 const EXT_TAG_CTA861: u8 = 0x02;
-/// CTA-861 Data Block tag code for extended tag data blocks (`7`).
 const CTA_TAG_EXTENDED: u8 = 0x07;
-/// CTA-861 extended tag code for the Colorimetry Data Block (`0x05`).
 const CTA_EXT_TAG_COLORIMETRY: u8 = 0x05;
-/// CTA-861 extended tag code for the HDR Static Metadata Data Block (`0x06`).
 const CTA_EXT_TAG_HDR_STATIC_METADATA: u8 = 0x06;
 
-/// Errors returned when validating or parsing a raw EDID base block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EdidError {
-    /// Input buffer contained fewer than [`EDID_BASE_BLOCK_LEN`] bytes.
-    TooShort {
-        /// Actual byte length provided.
-        len: usize,
-    },
-    /// Bytes `0..8` did not match the VESA EDID fixed header pattern.
+    TooShort { len: usize },
     InvalidHeader,
-    /// The 8-bit modular sum of the 128-byte base block was non-zero.
-    InvalidChecksum {
-        /// Wrapping sum of bytes `0..128`.
-        sum: u8,
-    },
-    /// Base block structure version byte `18` was not EDID `1.x`.
-    UnsupportedVersion {
-        /// EDID major version byte (`bytes[18]`).
-        major: u8,
-        /// EDID minor revision byte (`bytes[19]`).
-        minor: u8,
-    },
+    InvalidChecksum { sum: u8 },
+    UnsupportedVersion { major: u8, minor: u8 },
 }
 
 impl fmt::Display for EdidError {
@@ -81,17 +47,13 @@ impl fmt::Display for EdidError {
 
 impl std::error::Error for EdidError {}
 
-/// 10-bit CIE 1931 xy chromaticity coordinates from EDID base block bytes `25..=34` (`0..=1023`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EdidCieXy10 {
-    /// Horizontal CIE 1931 chromaticity coordinate scaled by `1024` (`0..=1023`).
     pub x_1024: u16,
-    /// Vertical CIE 1931 chromaticity coordinate scaled by `1024` (`0..=1023`).
     pub y_1024: u16,
 }
 
 impl EdidCieXy10 {
-    /// Converts fixed-point 10-bit coordinates to floating-point `(x, y)` in `[0.0, 1.0)`.
     #[must_use]
     pub fn to_f32(self) -> (f32, f32) {
         (
@@ -101,69 +63,43 @@ impl EdidCieXy10 {
     }
 }
 
-/// Display panel primaries and white point extracted from EDID base block bytes `25..=34`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EdidChromaticity {
-    /// Red primary chromaticity coordinate.
     pub red: EdidCieXy10,
-    /// Green primary chromaticity coordinate.
     pub green: EdidCieXy10,
-    /// Blue primary chromaticity coordinate.
     pub blue: EdidCieXy10,
-    /// Reference white point chromaticity coordinate.
     pub white: EdidCieXy10,
 }
 
-/// HDR static capabilities decoded from EDID 1.4 base block + CTA-861 extension blocks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EdidHdrCapabilities {
-    /// Digital color bit depth (`6`, `8`, `10`, `12`, `14`, `16`), decoded ONLY when
-    /// `version == 1 && minor >= 4 && (block[20] & 0x80) != 0`.
     pub color_bit_depth: Option<u8>,
-    /// Base-block panel chromaticity (`block[25..=34]`); `None` when all ten bytes are zero.
     pub chromaticity: Option<EdidChromaticity>,
-    /// CTA-861 Colorimetry Data Block (ext tag `0x05`): BT.2020 RGB support (`byte[2] & 0x80`).
     pub supports_bt2020_rgb: bool,
-    /// CTA-861 Colorimetry Data Block (ext tag `0x05`): BT.2020 YCC support (`byte[2] & 0x40`).
     pub supports_bt2020_ycc: bool,
-    /// CTA-861 Colorimetry Data Block (ext tag `0x05`): BT.2020 cYCC support (`byte[2] & 0x20`).
     pub supports_bt2020_cycc: bool,
-    /// CTA-861 Colorimetry Data Block (ext tag `0x05`): DCI-P3 support (`len >= 3 && byte[3] & 0x80`).
     pub supports_dci_p3: bool,
-    /// CTA-861 HDR Static Metadata Data Block (ext tag `0x06`, `byte[2] & 0x04`): ST 2084 PQ EOTF.
     pub supports_pq_st2084: bool,
-    /// CTA-861 HDR Static Metadata Data Block (ext tag `0x06`, `byte[2] & 0x08`): HLG EOTF.
     pub supports_hlg: bool,
-    /// CTA-861 HDR Static Metadata Data Block (ext tag `0x06`, `byte[3] & 0x01`): Static Metadata Type 1.
     pub supports_static_metadata_type1: bool,
-    /// Raw non-zero CTA-861 desired content max luminance code value (`byte[4]`).
-    /// Per CTA-861-G §7.5.13, `CV == 0` means "unspecified" and MUST decode to `None` (NOT 50 nits).
     pub max_luminance_cv: Option<u8>,
-    /// Raw non-zero CTA-861 desired content max frame-average luminance code value (`byte[5]`).
-    /// Per CTA-861-G §7.5.13, `CV == 0` means "unspecified" and MUST decode to `None` (NOT 50 nits).
     pub max_frame_avg_luminance_cv: Option<u8>,
-    /// Raw non-zero CTA-861 desired content min luminance code value (`byte[6]`).
-    /// Per CTA-861-G §7.5.13, `CV == 0` means "unspecified" and MUST decode to `None`.
     pub min_luminance_cv: Option<u8>,
 }
 
 impl EdidHdrCapabilities {
-    /// Decodes [`Self::max_luminance_cv`] to cd/m² (nits) using `50 * 2^(CV / 32)`.
     #[must_use]
     pub fn max_luminance_nits(&self) -> Option<f32> {
         self.max_luminance_cv
             .map(|cv| 50.0 * 2.0_f32.powf(f32::from(cv) / 32.0))
     }
 
-    /// Decodes [`Self::max_frame_avg_luminance_cv`] to cd/m² (nits) using `50 * 2^(CV / 32)`.
     #[must_use]
     pub fn max_frame_avg_luminance_nits(&self) -> Option<f32> {
         self.max_frame_avg_luminance_cv
             .map(|cv| 50.0 * 2.0_f32.powf(f32::from(cv) / 32.0))
     }
 
-    /// Decodes [`Self::min_luminance_cv`] to cd/m² (nits) using
-    /// `max_lum * (CV / 255)^2 / 100`.
     #[must_use]
     pub fn min_luminance_nits(&self) -> Option<f32> {
         let max_lum = self.max_luminance_nits()?;
@@ -171,45 +107,27 @@ impl EdidHdrCapabilities {
         Some(max_lum * (f32::from(cv) / 255.0).powi(2) / 100.0)
     }
 
-    /// True when EDID advertises SMPTE ST 2084 PQ and Static Metadata Type 1.
-    /// Does NOT hard-require HDMI Colorimetry DB (`0x05`) so DP/eDP HDR panels negotiating BT.2020
-    /// via DP VSC SDP / KMS `"Colorspace"` are not falsely rejected.
     #[must_use]
     pub fn is_hdr_capable(&self) -> bool {
         self.supports_pq_st2084 && self.supports_static_metadata_type1
     }
 }
 
-/// Parsed monitor identification, physical size, and HDR static metadata from an EDID v1.3/v1.4
-/// base block and any valid CTA-861 extension blocks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedEdid {
-    /// Three-character PNP/ISA manufacturer ID decoded from bytes `8..10` (e.g. `"DEL"`, `"SAM"`).
     pub make: String,
-    /// EDID product code (`bytes[10..12]` little-endian).
     pub product_code: Option<u16>,
-    /// EDID manufacture week (`bytes[16]`, excluding `0`/`0xFF` sentinel values).
     pub manufacture_week: Option<u8>,
-    /// EDID manufacture year (`1990 + bytes[17]`, excluding model-year sentinel when `week == 0xFF`).
     pub manufacture_year: Option<u16>,
-    /// Deterministic 64-bit FNV-1a hash of the raw EDID bytes.
     pub edid_hash: Option<u64>,
-    /// Monitor product name from descriptor `0xFC` (or fallback ASCII descriptor `0xFE`).
     pub model: String,
-    /// Monitor serial string from descriptor `0xFF` (or non-zero numeric serial bytes `12..16`).
     pub serial: String,
-    /// Human-readable display description combining [`Self::make`] and [`Self::model`].
     pub description: String,
-    /// Physical panel dimensions `(width_mm, height_mm)`, preferring Detailed Timing Descriptor
-    /// millimeter values over the base-block centimeter (`* 10`) fallback.
     pub physical_mm: (u32, u32),
-    /// HDR static capabilities decoded from the base block and CTA-861 extension blocks.
     pub hdr_caps: EdidHdrCapabilities,
 }
 
 impl ParsedEdid {
-    /// Formats a human-readable output description annotated with `connector` (e.g.
-    /// `"DEL U2723QE (DP-1)"`), falling back to `connector` when both make and model are empty.
     #[must_use]
     pub fn description_with_connector(&self, connector: &str) -> String {
         if self.description.is_empty() {
@@ -222,15 +140,6 @@ impl ParsedEdid {
     }
 }
 
-/// Parses a VESA EDID v1.3/v1.4 base block plus any valid CTA-861 Colorimetry / HDR Static
-/// Metadata extension blocks.
-///
-/// Bad extension checksums, DisplayID (`0x70`), Block Map (`0xF0`), and truncated extension blocks
-/// are skipped cleanly without failing base-block parsing.
-///
-/// # Errors
-/// Returns [`EdidError`] if `bytes` is shorter than 128 bytes, lacks the EDID magic header,
-/// fails the 8-bit wrapping checksum, or reports a non-`1.x` structure version.
 pub fn parse_edid(bytes: &[u8]) -> Result<ParsedEdid, EdidError> {
     let block = validated_base_block(bytes)?;
     let make = decode_pnp_manufacturer(block[8], block[9]);

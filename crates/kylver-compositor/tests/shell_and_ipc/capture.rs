@@ -60,9 +60,7 @@ impl Capture {
     }
 
     fn open_over_overview(&self, harness: &Harness, shell: &mut Shell, sock: &Path) {
-        // -------------------------------------------------------------------------
         // Part 1: Global Overview is active.
-        // -------------------------------------------------------------------------
         let resp = send_request(
             sock,
             &ControlRequest::Overview {
@@ -311,9 +309,7 @@ fn capture_overlay_works_over_overview_and_grabbed_xdg_popup() {
     capture.open_over_overview(&harness, &mut shell, sock);
     Capture::check_overview_keys(&harness, &mut shell, sock);
     capture.click_then_close_overview(&harness, &mut shell, sock);
-    // -------------------------------------------------------------------------
     // Part 2: Client `xdg_popup` holds explicit `PopupPointerGrab` + `PopupKeyboardGrab`.
-    // -------------------------------------------------------------------------
     let grab_serial = grab_serial(&harness, &mut app);
     let wm_base = app.state.wm_base.as_ref().expect("wm_base").clone();
     let positioner = wm_base.create_positioner(&app.qh, ());

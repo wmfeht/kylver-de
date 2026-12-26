@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Immutable session environment construction, synchronous/asynchronous activation environment
-//! propagation (`systemd --user` and D-Bus), and zero-bash `kylver --session` login supervision.
-//!
-//! Rust 2024 marks `std::env::set_var` / `std::env::remove_var` as `unsafe`. Every helper in this
-//! module keeps the compositor's own process environment immutable and passes [`SessionEnv`]
-//! explicitly to child processes and external commands via `Command::envs(...)`.
-
 use std::{collections::BTreeMap, io::ErrorKind, path::Path, process::Stdio, time::Duration};
 
 use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll as rustix_poll};
@@ -19,17 +12,12 @@ mod snapshot;
 
 pub use snapshot::SessionEnvSnapshot;
 
-/// Canonical desktop identifier exported in `XDG_CURRENT_DESKTOP` and `XDG_SESSION_DESKTOP`.
 pub const KYLVER_DESKTOP_NAME: &str = "kylver";
 
-/// Session protocol type exported in `XDG_SESSION_TYPE`.
 pub const KYLVER_SESSION_TYPE: &str = "wayland";
 
-/// Hard timeout enforced per synchronous `systemctl` / `dbus-update-activation-environment` call
-/// (`3 s`).
 pub const SESSION_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Environment variable keys synchronized at compositor startup and unset on clean session exit.
 pub const SESSION_ENV_KEYS: &[&str] = &[
     "WAYLAND_DISPLAY",
     "DISPLAY",
@@ -41,8 +29,6 @@ pub const SESSION_ENV_KEYS: &[&str] = &[
     "XCURSOR_SIZE",
 ];
 
-/// PAM / display-manager / TTY environment variables imported into `systemd --user` when
-/// `kylver --session` delegates supervision to `kylver-session.target`.
 pub const BOOTSTRAP_IMPORT_KEYS: &[&str] = &[
     "XDG_SEAT",
     "XDG_VTNR",
@@ -52,47 +38,28 @@ pub const BOOTSTRAP_IMPORT_KEYS: &[&str] = &[
     "PATH",
 ];
 
-/// Primary systemd user target started by `kylver --session`.
 pub const KYLVER_SESSION_TARGET: &str = "kylver-session.target";
 
-/// Systemd user service unit for the `kylver` compositor.
 pub const KYLVER_COMPOSITOR_SERVICE: &str = "kylver.service";
 
-/// Systemd user service unit for the out-of-process `kylver-shell`.
 pub const KYLVER_SHELL_SERVICE: &str = "kylver-shell.service";
 
-/// Systemd user target managing XDG desktop autostart entries.
 pub const XDG_DESKTOP_AUTOSTART_TARGET: &str = "xdg-desktop-autostart.target";
 
-/// Systemd user targets stopped during `kylver --session` teardown.
 pub const SESSION_TEARDOWN_TARGETS: &[&str] = &[
     KYLVER_SESSION_TARGET,
     "graphical-session.target",
     XDG_DESKTOP_AUTOSTART_TARGET,
 ];
 
-/// Number of initial polls tolerated while waiting for `kylver.service` to transition out of
-/// `inactive` after `systemctl --user start --no-block kylver-session.target`.
 const STARTUP_TRANSITION_GRACE_POLLS: u32 = 20;
 
-/// Immutable, deterministically ordered set of session environment variables passed explicitly to
-/// children (`kylver-shell`, XDG autostart apps) and activation helpers (`systemctl --user`,
-/// `dbus-update-activation-environment`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionEnv {
     vars: BTreeMap<String, String>,
 }
 
 impl SessionEnv {
-    /// Builds the authoritative startup environment for a running `kylver` compositor instance.
-    ///
-    /// Sets `XDG_CURRENT_DESKTOP="kylver"`, `XDG_SESSION_DESKTOP="kylver"`,
-    /// `XDG_SESSION_TYPE="wayland"`, `WAYLAND_DISPLAY`, `KYLVER_SOCKET` (when provided),
-    /// `XCURSOR_THEME`, and `XCURSOR_SIZE`, plus any validated `extra_env` pairs (such as
-    /// `GNOME_KEYRING_CONTROL`, `GNOME_KEYRING_PID`, and `SSH_AUTH_SOCK`).
-    ///
-    /// Empty keys/values and `WAYLAND_SOCKET` are filtered out from `extra_env`, and core
-    /// compositor keys always take precedence over `extra_env`.
     #[must_use]
     pub fn for_compositor(
         wayland_display: impl Into<String>,
@@ -140,8 +107,6 @@ impl SessionEnv {
         Self { vars }
     }
 
-    /// Constructs a [`SessionEnv`] directly from key/value pairs (filtering out empty keys,
-    /// empty values, keys containing `=`, and `WAYLAND_SOCKET`).
     #[must_use]
     pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
         let mut env = Self {
@@ -153,7 +118,6 @@ impl SessionEnv {
         env
     }
 
-    /// Returns a cloned [`SessionEnv`] with one additional or replaced variable (immutable update).
     #[must_use]
     pub fn with_var(&self, key: impl Into<String>, value: impl Into<String>) -> Self {
         let mut next = self.clone();
@@ -171,13 +135,11 @@ impl SessionEnv {
         }
     }
 
-    /// Returns the underlying ordered environment map for `Command::envs(...)`.
     #[must_use]
     pub const fn as_map(&self) -> &BTreeMap<String, String> {
         &self.vars
     }
 
-    /// Returns owned `(KEY, VALUE)` pairs in deterministic sorted key order.
     #[must_use]
     pub fn as_pairs(&self) -> Vec<(String, String)> {
         self.vars
@@ -186,60 +148,43 @@ impl SessionEnv {
             .collect()
     }
 
-    /// Looks up a single variable value by key.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&str> {
         self.vars.get(key).map(String::as_str)
     }
 
-    /// Returns `true` if `key` is present in this environment.
     #[must_use]
     pub fn contains_key(&self, key: &str) -> bool {
         self.vars.contains_key(key)
     }
 
-    /// Returns `true` when no environment variables are populated.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.vars.is_empty()
     }
 
-    /// Returns the number of populated environment variables.
     #[must_use]
     pub fn len(&self) -> usize {
         self.vars.len()
     }
 }
 
-/// Result returned by [`CommandRunner::run_with_timeout`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
-    /// Exit status code (`0` on success), or `None` if terminated by signal / timeout.
     pub status_code: Option<i32>,
-    /// Captured UTF-8 stdout (bounded to `64 KiB`).
     pub stdout: String,
-    /// Captured UTF-8 stderr (bounded to `64 KiB`).
     pub stderr: String,
-    /// `true` if the command exceeded its timeout and was terminated.
     pub timed_out: bool,
 }
 
 impl CommandOutput {
-    /// Returns `true` if the command finished within the timeout with exit code `0`.
     #[must_use]
     pub const fn success(&self) -> bool {
         !self.timed_out && matches!(self.status_code, Some(0))
     }
 }
 
-/// Injectable subprocess runner for session helper binaries (`systemctl`,
-/// `dbus-update-activation-environment`, `gnome-keyring-daemon`).
 pub trait CommandRunner: Send + Sync {
-    /// Runs `program` synchronously with `args` and `envs`, terminating and reaping it if it does
-    /// not finish within `timeout`.
-    ///
-    /// # Errors
-    /// Returns an `io::Error` if spawning `program` fails (for example `ErrorKind::NotFound`).
     fn run_with_timeout(
         &self,
         program: &str,
@@ -248,10 +193,6 @@ pub trait CommandRunner: Send + Sync {
         timeout: Duration,
     ) -> std::io::Result<CommandOutput>;
 
-    /// Spawns `program` with `args` and `envs` without blocking the caller.
-    ///
-    /// # Errors
-    /// Returns an `io::Error` if spawning `program` fails.
     fn spawn_detached(
         &self,
         program: &str,
@@ -260,11 +201,6 @@ pub trait CommandRunner: Send + Sync {
     ) -> std::io::Result<()>;
 }
 
-/// Production [`CommandRunner`] backed by `std::process::Command`.
-///
-/// Explicitly strips `WAYLAND_SOCKET` from child environments, drains stdout/stderr concurrently
-/// to avoid pipe deadlocks, enforces hard timeouts, and reaps terminated processes so no zombies
-/// accumulate.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemCommandRunner;
 
@@ -312,16 +248,12 @@ impl CommandRunner for SystemCommandRunner {
     }
 }
 
-/// Summary returned by [`SessionEnvSync::publish_startup`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SessionPublishReport {
-    /// Whether `systemctl --user set-environment` succeeded.
     pub systemd_updated: bool,
-    /// Whether `dbus-update-activation-environment` succeeded.
     pub dbus_updated: bool,
 }
 
-/// Synchronizes Kylver's session variables with `systemd --user` and D-Bus activation.
 #[derive(Debug, Clone)]
 pub struct SessionEnvSync<R = SystemCommandRunner> {
     runner: R,
@@ -335,7 +267,6 @@ impl Default for SessionEnvSync<SystemCommandRunner> {
 }
 
 impl SessionEnvSync<SystemCommandRunner> {
-    /// Creates a [`SessionEnvSync`] using [`SystemCommandRunner`] and [`SESSION_COMMAND_TIMEOUT`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -346,7 +277,6 @@ impl SessionEnvSync<SystemCommandRunner> {
 }
 
 impl<R: CommandRunner> SessionEnvSync<R> {
-    /// Creates a [`SessionEnvSync`] backed by a custom [`CommandRunner`] (for hermetic tests).
     #[must_use]
     pub const fn with_runner(runner: R) -> Self {
         Self {
@@ -355,25 +285,17 @@ impl<R: CommandRunner> SessionEnvSync<R> {
         }
     }
 
-    /// Overrides the per-command timeout used by synchronous sync calls.
     #[must_use]
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// Returns a reference to the underlying [`CommandRunner`].
     #[must_use]
     pub const fn runner(&self) -> &R {
         &self.runner
     }
 
-    /// Synchronously publishes `env` to `systemd --user` and D-Bus activation with a bounded
-    /// per-command timeout (`3 s` by default).
-    ///
-    /// MUST be called **before** `SdNotifyGuard::notify_ready` so dependent units such as
-    /// `kylver-shell.service` (`ConditionEnvironment=WAYLAND_DISPLAY`) observe `WAYLAND_DISPLAY`,
-    /// `KYLVER_SOCKET`, and `XDG_CURRENT_DESKTOP` immediately.
     pub fn publish_startup(&self, env: &SessionEnv) -> SessionPublishReport {
         if env.is_empty() {
             return SessionPublishReport::default();
@@ -469,8 +391,6 @@ impl<R: CommandRunner> SessionEnvSync<R> {
         }
     }
 
-    /// Asynchronously publishes `DISPLAY=<display>` to `systemd --user` and D-Bus activation once
-    /// `XWaylandEvent::Ready` fires, without blocking the compositor event loop.
     pub fn publish_xwayland_display(&self, display: &str) {
         let trimmed = display.trim();
         if trimmed.is_empty() {
@@ -506,9 +426,6 @@ impl<R: CommandRunner> SessionEnvSync<R> {
         }
     }
 
-    /// Unsets all [`SESSION_ENV_KEYS`] in `systemd --user` on clean compositor or session exit.
-    ///
-    /// Returns `true` if `systemctl --user unset-environment` succeeded.
     pub fn unset_session_env(&self) -> bool {
         let mut args = Vec::with_capacity(2 + SESSION_ENV_KEYS.len());
         args.push("--user");
@@ -542,8 +459,6 @@ impl<R: CommandRunner> SessionEnvSync<R> {
         }
     }
 
-    /// Returns `true` when `xdg-desktop-autostart.target` is active, activating, or reloading
-    /// under `systemd --user` (indicating systemd is already managing XDG autostart entries).
     #[must_use]
     pub fn is_systemd_autostart_active(&self) -> bool {
         match self.runner.run_with_timeout(
@@ -575,8 +490,6 @@ fn set_environment_args(assignments: &[String]) -> Vec<&str> {
     args
 }
 
-/// Returns keys from `env` in stable publish order: [`SESSION_ENV_KEYS`] present in `env` first,
-/// followed by any extra keys (e.g. keyring exports) in sorted `BTreeMap` order.
 fn ordered_publish_keys(env: &SessionEnv) -> Vec<String> {
     let mut keys = Vec::with_capacity(env.len());
     for &core_key in SESSION_ENV_KEYS {
@@ -593,26 +506,16 @@ fn ordered_publish_keys(env: &SessionEnv) -> Vec<String> {
     keys
 }
 
-/// Result of running `kylver --session` bootstrap via [`run_session_entry`] or
-/// [`SessionSupervisorBootstrap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEntryAction {
-    /// `systemd --user` supervised `kylver-session.target` to completion and teardown has finished;
-    /// the `kylver --session` launcher process should exit with status `0`.
     ManagedSessionCompleted,
-    /// `systemd --user` supervision is disabled (`--no-systemd`) or `kylver.service` is not
-    /// available; `kylver` should run the compositor directly in-process in standalone mode.
     RunInProcess,
 }
 
-/// Configuration for [`SessionSupervisorBootstrap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionBootstrapConfig {
-    /// Whether `systemd --user` supervision may be used (`false` when `--no-systemd` is passed).
     pub allow_systemd: bool,
-    /// Interval between `systemctl --user show kylver.service` liveness polls.
     pub poll_interval: Duration,
-    /// Hard per-command timeout for `systemctl` calls.
     pub command_timeout: Duration,
 }
 
@@ -626,13 +529,6 @@ impl Default for SessionBootstrapConfig {
     }
 }
 
-/// Zero-bash `kylver --session` login entrypoint supervisor.
-///
-/// When `systemd --user` is reachable and `kylver.service` is installed (and `--no-systemd` was
-/// not passed), imports PAM/TTY session variables, resets failed state, starts
-/// `kylver-session.target`, monitors `kylver.service` while watching POSIX shutdown signals, and
-/// guarantees session target teardown + environment cleanup on exit. Otherwise returns
-/// [`SessionEntryAction::RunInProcess`] so `kylver` runs standalone in-process.
 #[derive(Debug, Clone)]
 pub struct SessionSupervisorBootstrap<R = SystemCommandRunner> {
     config: SessionBootstrapConfig,
@@ -640,7 +536,6 @@ pub struct SessionSupervisorBootstrap<R = SystemCommandRunner> {
 }
 
 impl SessionSupervisorBootstrap<SystemCommandRunner> {
-    /// Creates a [`SessionSupervisorBootstrap`] backed by [`SystemCommandRunner`].
     #[must_use]
     pub const fn new(config: SessionBootstrapConfig) -> Self {
         Self {
@@ -651,14 +546,11 @@ impl SessionSupervisorBootstrap<SystemCommandRunner> {
 }
 
 impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
-    /// Creates a [`SessionSupervisorBootstrap`] with an injected [`CommandRunner`].
     #[must_use]
     pub const fn with_runner(config: SessionBootstrapConfig, runner: R) -> Self {
         Self { config, runner }
     }
 
-    /// Returns `true` if `systemd --user` is active/reachable AND `kylver.service` is installed
-    /// (`systemctl --user cat kylver.service` exits `0`).
     #[must_use]
     pub fn is_systemd_session_available(&self) -> bool {
         match self.runner.run_with_timeout(
@@ -678,14 +570,6 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
         }
     }
 
-    /// Executes the `kylver --session` bootstrap decision and supervision loop using the supplied
-    /// `inherited_env` snapshot (typically captured from PAM/DM/TTY environment variables) and
-    /// optional [`ShutdownSignalWatcher`].
-    ///
-    /// # Errors
-    /// Returns an error if `kylver-session.target` is selected for systemd supervision but
-    /// `systemctl --user start` fails to enqueue the target, or if `kylver.service` enters the
-    /// `failed` state (teardown is still performed before returning the error).
     pub fn run_with_env_and_signals(
         &self,
         inherited_env: &BTreeMap<String, String>,
@@ -973,7 +857,6 @@ fn poll_signal_fd(fd: &std::os::fd::OwnedFd, interval: Duration) -> bool {
     }
 }
 
-/// Captures [`BOOTSTRAP_IMPORT_KEYS`] from the current process environment without mutating it.
 #[must_use]
 pub fn capture_bootstrap_env_from_process() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -987,15 +870,6 @@ pub fn capture_bootstrap_env_from_process() -> BTreeMap<String, String> {
     env
 }
 
-/// Top-level entrypoint backing `kylver --session`.
-///
-/// Inspects whether `systemd --user` and `kylver.service` are available (unless `allow_systemd`
-/// is `false`), supervises `kylver-session.target` if available, or returns
-/// [`SessionEntryAction::RunInProcess`] for standalone in-process execution.
-///
-/// # Errors
-/// Returns an error if `kylver-session.target` is selected for systemd supervision but cannot be
-/// started, or if `kylver.service` enters the `failed` state.
 pub fn run_session_entry(
     allow_systemd: bool,
     signals: Option<&ShutdownSignalWatcher>,

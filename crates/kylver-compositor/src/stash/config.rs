@@ -13,11 +13,8 @@ use std::{
 };
 use tracing::warn;
 
-/// Default grace period (ms) between advertising `xdg_toplevel::State::Suspended` and invoking
-/// `systemd --user` `FreezeUnit`.
 pub const DEFAULT_FREEZE_GRACE_MS: u64 = 250;
 
-/// Default `[stash].never_freeze` terminal emulator `app_id` allowlist.
 pub const DEFAULT_NEVER_FREEZE_APPS: &[&str] = &[
     "foot",
     "footclient",
@@ -32,28 +29,16 @@ pub const DEFAULT_NEVER_FREEZE_APPS: &[&str] = &[
     "st",
 ];
 
-/// System-wide layered `shell.toml` path searched first for `[stash]` defaults.
 const SYSTEM_SHELL_CONFIG_PATH: &str = "/usr/share/kylver/shell.toml";
-/// Per-user `shell.toml` relative path under `$XDG_CONFIG_HOME` / `~/.config`.
 const USER_SHELL_CONFIG_REL: &str = "kylver/shell.toml";
-/// Optional fallback compositor TOML path under `$XDG_CONFIG_HOME` / `~/.config`.
 const FALLBACK_COMPOSITOR_CONFIG_REL: &str = "kylver/kylver.toml";
 
-/// Configuration under `[stash]` controlling hybrid Window Stash suspension behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StashConfig {
-    /// Enable atomic OS-level freezing via `systemd --user` `FreezeUnit`/`ThawUnit` for isolated
-    /// native Wayland `app-*.scope` / `app-*.service` units (zero raw `SIGSTOP` fallback).
     pub enable_freeze: bool,
-    /// Grace delay in milliseconds between sending `xdg_toplevel::State::Suspended` and calling
-    /// `FreezeUnit`.
     pub freeze_grace_ms: u64,
-    /// `app_id` patterns (exact or `*` glob, case-insensitive) that are exempt from both
-    /// `Suspended` and `FreezeUnit` (`StashedExempt`).
     pub never_suspend: Vec<String>,
-    /// `app_id` patterns (exact or `*` glob, case-insensitive) that still receive
-    /// `WaylandSuspended` but are never OS-frozen via `FreezeUnit`.
     pub never_freeze: Vec<String>,
 }
 
@@ -104,12 +89,6 @@ impl PartialStashConfig {
 }
 
 impl StashConfig {
-    /// Parses a `[stash]` TOML table from a full TOML configuration document.
-    ///
-    /// Missing keys fall back to [`StashConfig::default`].
-    ///
-    /// # Errors
-    /// Returns [`toml::de::Error`] if `raw` is not valid TOML or has mistyped `[stash]` fields.
     pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
         let env: StashConfigEnvelope = toml::from_str(raw)?;
         let mut cfg = Self::default();
@@ -119,15 +98,11 @@ impl StashConfig {
         Ok(cfg)
     }
 
-    /// Loads `[stash]` configuration from `path`, falling back to [`StashConfig::default`] when
-    /// the file does not exist or cannot be parsed.
     #[must_use]
     pub fn load_from_path(path: &Path) -> Self {
         Self::load_layered(&[path.to_path_buf()])
     }
 
-    /// Loads `[stash]` configuration by merging each existing TOML layer in ascending precedence
-    /// order (later layers override individual fields from earlier layers).
     #[must_use]
     pub fn load_layered(paths: &[PathBuf]) -> Self {
         let mut cfg = Self::default();
@@ -139,21 +114,16 @@ impl StashConfig {
         cfg
     }
 
-    /// Loads layered `[stash]` configuration from `/usr/share/kylver/shell.toml`,
-    /// `$XDG_CONFIG_HOME/kylver/shell.toml` (falling back to `~/.config/kylver/shell.toml`), and
-    /// optional fallback `kylver.toml`.
     #[must_use]
     pub fn load_default() -> Self {
         Self::load_layered(&default_layers())
     }
 
-    /// Returns the grace delay as a [`Duration`].
     #[must_use]
     pub const fn freeze_grace_duration(&self) -> Duration {
         Duration::from_millis(self.freeze_grace_ms)
     }
 
-    /// Returns `true` if `app_id` matches any pattern in [`Self::never_suspend`].
     #[must_use]
     pub fn is_never_suspend(&self, app_id: &str) -> bool {
         self.never_suspend
@@ -161,7 +131,6 @@ impl StashConfig {
             .any(|pat| matches_app_id_pattern(pat, app_id))
     }
 
-    /// Returns `true` if `app_id` matches any pattern in [`Self::never_freeze`].
     #[must_use]
     pub fn is_never_freeze(&self, app_id: &str) -> bool {
         self.never_freeze
@@ -170,14 +139,10 @@ impl StashConfig {
     }
 }
 
-/// Configuration under `[overview]` controlling uniform square preview cell sizing and ghost
-/// launcher card limits in global `Mod+O` overview.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverviewConfig {
-    /// Target logical side length (px) of each uniform square preview cell (`160.0..=400.0`).
     pub cell_size: f32,
-    /// Maximum number of ghost launcher cards prepended when no window matches well (`0..=8`).
     pub max_ghost_cards: usize,
 }
 
@@ -219,8 +184,6 @@ impl PartialOverviewConfig {
 }
 
 impl OverviewConfig {
-    /// Returns a copy with `cell_size` clamped to `160.0..=400.0` and `max_ghost_cards` clamped to
-    /// `0..=8`.
     #[must_use]
     pub fn sanitized(self) -> Self {
         Self {
@@ -234,12 +197,6 @@ impl OverviewConfig {
         }
     }
 
-    /// Parses an `[overview]` TOML table from a full TOML configuration document.
-    ///
-    /// Missing keys fall back to [`OverviewConfig::default`]; out-of-range values are clamped.
-    ///
-    /// # Errors
-    /// Returns [`toml::de::Error`] if `raw` is not valid TOML or has mistyped `[overview]` fields.
     pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
         let env: OverviewConfigEnvelope = toml::from_str(raw)?;
         let mut cfg = Self::default();
@@ -249,8 +206,6 @@ impl OverviewConfig {
         Ok(cfg.sanitized())
     }
 
-    /// Loads `[overview]` configuration by merging each existing TOML layer in ascending
-    /// precedence order (later layers override individual fields from earlier layers).
     #[must_use]
     pub fn load_layered(paths: &[PathBuf]) -> Self {
         let mut cfg = Self::default();
@@ -262,22 +217,16 @@ impl OverviewConfig {
         cfg.sanitized()
     }
 
-    /// Loads layered `[overview]` configuration from `/usr/share/kylver/shell.toml`,
-    /// `$XDG_CONFIG_HOME/kylver/shell.toml` (falling back to `~/.config/kylver/shell.toml`), and
-    /// optional fallback `kylver.toml`.
     #[must_use]
     pub fn load_default() -> Self {
         Self::load_layered(&default_layers())
     }
 }
 
-/// Top-level workspace count and switching configuration parsed from `shell.toml` / `kylver.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceConfig {
-    /// Configured minimum number of workspace slots (`1..=10`, default `5`).
     pub workspace_count: u32,
-    /// Per-monitor workspace switching mode (`"independent"` or `"linked"`).
     pub workspace_switching: kylver_core::WorkspaceSwitchingMode,
 }
 
@@ -298,7 +247,6 @@ struct WorkspaceConfigEnvelope {
 }
 
 impl WorkspaceConfig {
-    /// Returns a copy with `workspace_count` clamped to `1..=10`.
     #[must_use]
     pub const fn sanitized(self) -> Self {
         Self {
@@ -307,10 +255,6 @@ impl WorkspaceConfig {
         }
     }
 
-    /// Parses top-level `workspace_count` and `workspace_switching` from TOML.
-    ///
-    /// # Errors
-    /// Returns [`toml::de::Error`] if `raw` is not valid TOML or has mistyped fields.
     pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
         let env: WorkspaceConfigEnvelope = toml::from_str(raw)?;
         let mut cfg = Self::default();
@@ -337,9 +281,6 @@ impl WorkspaceConfig {
         cfg.sanitized()
     }
 
-    /// Loads layered workspace count configuration from `/usr/share/kylver/shell.toml`,
-    /// `$XDG_CONFIG_HOME/kylver/shell.toml` (falling back to `~/.config/kylver/shell.toml`), and
-    /// optional fallback `kylver.toml`.
     #[must_use]
     pub fn load_default() -> Self {
         Self::load_layered(&default_layers())
@@ -553,8 +494,6 @@ fn user_config_root() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".config"))
 }
 
-/// Case-insensitive exact or `*` wildcard glob match used by `stash.never_suspend` and
-/// `stash.never_freeze`.
 #[must_use]
 pub fn matches_app_id_pattern(pattern: &str, app_id: &str) -> bool {
     let pat = pattern.trim().to_ascii_lowercase();

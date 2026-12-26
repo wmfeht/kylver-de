@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Persist panel-local anchors and translate them using current surface geometry.
-
 use kylver_luau::ActionBinding;
 use kylver_shell_core::{
     BarEdge, LogicalRect, ShellAction, ShellDispatcher, translate_bar_rect_to_monitor_with_bleed,
@@ -13,8 +11,6 @@ use std::sync::{Arc, Mutex};
 
 use super::{LuauHostTarget, RenderViewCtx, finite_or, merge_event_payload};
 
-/// Default maximum number of panel-local widget rectangles retained in a [`TooltipAnchorCache`]
-/// before evicting the least-recently-touched entry.
 pub const DEFAULT_TOOLTIP_ANCHOR_CAPACITY: usize = 512;
 
 #[derive(Debug)]
@@ -33,9 +29,6 @@ struct BarHover {
     updates: ShellDispatcher,
 }
 
-/// Bounded LRU cache storing raw panel-local [`LogicalRect`]s for tooltip-bearing Luau widgets so
-/// hover tooltips survive Rune view rebuilds and immediately reflect dynamic bar-edge, floating,
-/// monitor-resize, or panel-origin changes without waiting for `El::on_layout` to re-fire.
 #[derive(Debug)]
 pub struct TooltipAnchorCache {
     inner: Mutex<TooltipAnchorCacheInner>,
@@ -49,7 +42,6 @@ impl Default for TooltipAnchorCache {
 }
 
 impl TooltipAnchorCache {
-    /// Creates a new bounded [`TooltipAnchorCache`] holding at most `capacity` entries (`>= 1`).
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -90,8 +82,6 @@ impl TooltipAnchorCache {
         }
     }
 
-    /// Looks up the cached panel-local rectangle for `key` and refreshes its recency stamp so
-    /// actively mounted widgets are never evicted under capacity pressure.
     #[must_use]
     pub fn get_and_touch(&self, key: &str) -> Option<LogicalRect> {
         self.lookup(key, None).0
@@ -123,7 +113,6 @@ impl TooltipAnchorCache {
         (rect, Some(hover.updates.clone()))
     }
 
-    /// Looks up the cached panel-local rectangle for `key` without modifying recency stamps.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<LogicalRect> {
         self.inner
@@ -134,8 +123,6 @@ impl TooltipAnchorCache {
             .map(|(rect, _)| *rect)
     }
 
-    /// Stores or updates the raw panel-local `rect` for `key`, evicting only the single
-    /// least-recently-touched entry when inserting a new key at capacity.
     pub fn insert(&self, key: String, rect: LogicalRect) {
         let mut inner = self
             .inner
@@ -159,7 +146,6 @@ impl TooltipAnchorCache {
         inner.entries.insert(key, (rect, stamp));
     }
 
-    /// Removes all cached panel-local anchor entries.
     pub fn clear(&self) {
         let mut inner = self
             .inner
@@ -169,7 +155,6 @@ impl TooltipAnchorCache {
         inner.hovered = None;
     }
 
-    /// Returns the number of cached entries currently held.
     #[must_use]
     pub fn len(&self) -> usize {
         self.inner
@@ -179,7 +164,6 @@ impl TooltipAnchorCache {
             .len()
     }
 
-    /// Returns `true` when the cache holds no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0

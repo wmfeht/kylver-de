@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Click-through floating bar/panel tooltip overlay (`panel_id = "bar-tooltip"`).
-//!
-//! Backed by a shared [`Arc<TooltipManager>`] synchronized with `ShellHost`, mounted on
-//! `SurfaceLayer::Overlay` with `PanelRole::Hud` (click-through pointer pass-through in
-//! `kylver-compositor`) and `KeyboardMode::None`.
-
 use std::sync::Arc;
 
 use kylver_kit::look::KylverLook;
@@ -20,30 +14,17 @@ use rune::{Color, Cx, El, el, text};
 
 use crate::lock_screen::{composite_srgb_over, linear_contrast_ratio};
 
-/// Reactive [`ServiceSlice`] domains subscribed to by [`TooltipSurface`].
 pub const TOOLTIP_SLICES: [ServiceSlice; 2] = [ServiceSlice::Theme, ServiceSlice::Config];
 
-/// Minimum WCAG 2.1 AA normal-text contrast ratio enforced on tooltip labels (`4.5:1`).
 pub const MIN_TOOLTIP_CONTRAST_RATIO: f32 = 4.5;
 
-/// Contrast-verified surface, border, and label ink colors for [`TooltipSurface`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TooltipPalette {
-    /// Translucent popover background fill (`bg_overlay` at 96% alpha).
     pub bg: Color,
-    /// Hairline border stroke (`border_base`).
     pub border: Color,
-    /// Foreground label ink guaranteed `>= 4.5:1` WCAG contrast against `bg`.
     pub fg: Color,
 }
 
-/// Resolves WCAG-compliant `(bg, border, fg)` colors for a floating tooltip from `look`.
-///
-/// Uses `bg = look.transparency.panel_fill(look.bg_overlay)`,
-/// `border = look.transparency.frosted_border(look.border_base)`, and `fg = look.text_strong`
-/// when it satisfies [`MIN_TOOLTIP_CONTRAST_RATIO`] (`>= 4.5:1`) against `bg` composited over
-/// `look.bg_base`, falling back to high-contrast theme or black/white ink when a custom theme
-/// produces low contrast.
 #[must_use]
 pub fn resolve_tooltip_palette(look: &KylverLook) -> TooltipPalette {
     let bg = look.transparency.panel_fill(look.bg_overlay);
@@ -84,7 +65,6 @@ pub fn resolve_tooltip_palette(look: &KylverLook) -> TooltipPalette {
     TooltipPalette { bg, border, fg }
 }
 
-/// Click-through floating bar/panel tooltip [`ShellComponent`] (`panel_id = "bar-tooltip"`).
 pub struct TooltipSurface {
     tooltips: Arc<TooltipManager>,
 }
@@ -98,25 +78,21 @@ impl std::fmt::Debug for TooltipSurface {
 }
 
 impl TooltipSurface {
-    /// Creates a new [`TooltipSurface`] synchronized with `tooltips`.
     #[must_use]
     pub fn new(tooltips: Arc<TooltipManager>) -> Self {
         Self { tooltips }
     }
 
-    /// Returns the canonical panel identifier (`"bar-tooltip"`).
     #[must_use]
     pub const fn panel_id() -> &'static str {
         TOOLTIP_SURFACE_ID
     }
 
-    /// Returns a reference to the shared [`TooltipManager`].
     #[must_use]
     pub const fn tooltips(&self) -> &Arc<TooltipManager> {
         &self.tooltips
     }
 
-    /// Returns the active clamped output-local tooltip rectangle, or a 1×1 sentinel when idle.
     #[must_use]
     pub fn desired_geometry(&self, _output_size: (f32, f32), _floating: bool) -> LogicalRect {
         self.tooltips.active_rect().unwrap_or(LogicalRect {

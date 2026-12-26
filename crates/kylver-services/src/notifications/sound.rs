@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Optional non-blocking notification alert chime playback with rate-limiting and hint validation.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,23 +8,17 @@ use std::time::{Duration, Instant};
 
 use super::images::is_safe_local_file_path;
 
-/// Default freedesktop sound theme event name used when no `sound-name` hint is supplied.
 pub const DEFAULT_SOUND_NAME: &str = "message-new-instant";
-/// Minimum interval between consecutive alert chimes to prevent burst spam.
 pub const DEFAULT_SOUND_COOLDOWN: Duration = Duration::from_millis(500);
 const MAX_SOUND_NAME_LEN: usize = 64;
 const MAX_SOUND_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Validated sound playback request emitted by [`SoundPlayer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SoundRequest {
-    /// Validated freedesktop sound theme event name.
     pub sound_name: Option<String>,
-    /// Validated local audio file path.
     pub sound_file: Option<PathBuf>,
 }
 
-/// Validates a freedesktop sound theme event name (`[a-zA-Z0-9_-]`, 1..=64 bytes, no leading `-`).
 #[must_use]
 pub fn validate_sound_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -51,7 +43,6 @@ fn local_sound_path(raw: &str) -> Option<&Path> {
     is_safe_local_file_path(path).then_some(path)
 }
 
-/// Validates a local audio file path from a `sound-file` hint against traversal and system paths.
 #[must_use]
 pub fn validate_sound_file(raw: &str) -> Option<PathBuf> {
     let canonical = fs::canonicalize(local_sound_path(raw)?).ok()?;
@@ -65,8 +56,6 @@ pub fn validate_sound_file(raw: &str) -> Option<PathBuf> {
     Some(canonical)
 }
 
-/// Resolves a freedesktop theme sound file (e.g. `/usr/share/sounds/freedesktop/stereo/<name>.oga`)
-/// as a fallback for `pw-play` when `canberra-gtk-play` is absent.
 #[must_use]
 pub fn resolve_freedesktop_sound_file(sound_name: &str) -> Option<PathBuf> {
     let valid_name = validate_sound_name(sound_name)?;
@@ -91,7 +80,6 @@ enum SoundBackend {
     Mock(MockSoundHook),
 }
 
-/// Rate-limited, non-blocking notification alert chime controller.
 #[derive(Clone)]
 pub struct SoundPlayer {
     backend: SoundBackend,
@@ -100,8 +88,6 @@ pub struct SoundPlayer {
 }
 
 impl SoundPlayer {
-    /// Creates a system sound player spawning `canberra-gtk-play` or `pw-play` in detached
-    /// background helpers without blocking D-Bus or UI threads.
     #[must_use]
     pub fn system() -> Self {
         Self {
@@ -111,7 +97,6 @@ impl SoundPlayer {
         }
     }
 
-    /// Creates a disabled sound player that never spawns subprocesses (used by offline services).
     #[must_use]
     pub fn disabled() -> Self {
         Self {
@@ -121,8 +106,6 @@ impl SoundPlayer {
         }
     }
 
-    /// Creates a mock sound player invoking `hook` whenever a chime passes suppression and
-    /// cooldown checks (for deterministic offline tests).
     #[must_use]
     pub fn mock(cooldown: Duration, hook: impl Fn(&SoundRequest) + Send + Sync + 'static) -> Self {
         Self {
@@ -132,8 +115,6 @@ impl SoundPlayer {
         }
     }
 
-    /// Plays an alert chime if `sound_enabled` is true, `suppressed` is false, and the cooldown
-    /// window has elapsed since the previous chime. Returns `true` when playback was dispatched.
     pub fn maybe_play(
         &self,
         sound_enabled: bool,

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Client-side capture event records and bindings for the headless protocol tests.
 use crate::shell_protocol::test_client::{HandleEvent, TestDispatch};
 use kylver_protocol::wayland::client::{kylver_shell_manager_v1, kylver_shell_panel_v1};
 use wayland_client::{

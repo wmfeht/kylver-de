@@ -126,19 +126,6 @@ impl PolkitAgent {
         }
     }
 
-    /// Submits credentials for `cookie`.
-    ///
-    /// - For Polkit prompts: spawns `polkit-agent-helper-1 <username>`, writes
-    ///   `<cookie>\n<password>\n` to stdin, zeroizes password bytes immediately, and parses the
-    ///   PAM line protocol (`PAM_PROMPT_ECHO_OFF` / `PAM_ERROR_MSG` / `SUCCESS` / `FAILURE`).
-    ///   On `FAILURE`, keeps the prompt active in `Error(...)` state so the user can retry.
-    /// - For `DriveUnlock` prompts: spawns
-    ///   `udisksctl unlock --no-user-interaction --block-device=<device> --key-file /dev/stdin`,
-    ///   writes passphrase ONLY on stdin (never argv), and zeroizes password bytes immediately.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `cookie` or `username` is invalid, `cookie` is unknown, or
-    /// spawning/reading the helper fails.
     pub async fn submit(
         &self,
         cookie: &str,

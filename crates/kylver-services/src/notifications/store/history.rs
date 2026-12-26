@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 use super::NotificationStore;
 
 impl NotificationStore {
-    /// Clears all Notification Center history and resets `unread_count` to `0`.
     pub fn clear_history(&mut self) -> bool {
         if self.history.is_empty() && self.unread_count == 0 {
             return false;
@@ -16,7 +15,6 @@ impl NotificationStore {
         true
     }
 
-    /// Removes a single history entry by `id`.
     pub fn remove_history(&mut self, id: u32) -> bool {
         if let Some(pos) = self.history.iter().position(|r| r.id == id) {
             if let Some(removed) = self.history.remove(pos)
@@ -63,7 +61,6 @@ impl NotificationStore {
         marked
     }
 
-    /// Marks every history entry as read and resets `unread_count` to `0`.
     pub fn mark_all_read(&mut self) -> bool {
         if self.unread_count == 0 && self.history.iter().all(|r| r.read) {
             return false;

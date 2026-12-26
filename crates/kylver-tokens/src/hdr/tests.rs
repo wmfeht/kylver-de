@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Unit tests for `kylver-tokens::hdr` schema, serde, patches, presets, and sanitization.
-
 use super::*;
 
 #[test]

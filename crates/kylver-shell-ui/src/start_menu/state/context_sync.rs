@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Apply changed shell slices in order, then rebuild the view once.
-
 use kylver_kit::fonts::{ShellFonts, shell_fonts};
 use kylver_services::launcher::{LauncherSnapshot, OpenWindowEntry};
 use kylver_services::{
@@ -18,21 +16,16 @@ struct Changes {
 }
 
 impl StartMenuState {
-    /// Configures explicit [`ShellFonts`] used when resolving `(sans, mono)` font stacks for Rune
-    /// instead of probing host fonts (useful for deterministic headless tests).
     #[must_use]
     pub fn with_shell_fonts(mut self, fonts: ShellFonts) -> Self {
         self.shell_fonts = Some(fonts);
         self
     }
 
-    /// Replaces the optional explicit [`ShellFonts`] used when syncing Rune font families.
     pub fn set_shell_fonts(&mut self, fonts: Option<ShellFonts>) {
         self.shell_fonts = fonts;
     }
 
-    /// Returns the resolved CSS `(sans, mono)` font family lists for [`Self::look`], preserving
-    /// any registered Nerd Font fallback.
     #[must_use]
     pub fn resolved_font_families(&self) -> (String, String) {
         match &self.shell_fonts {
@@ -41,14 +34,11 @@ impl StartMenuState {
         }
     }
 
-    /// Applies the active `(sans, mono)` typography families from [`Self::look`] onto Rune via
-    /// [`Tx::set_font_families`].
     pub fn sync_font_families(&self, tx: &mut Tx) {
         let (sans, mono) = self.resolved_font_families();
         tx.set_font_families(sans, mono);
     }
 
-    /// Creates a [`StartMenuState`] initialized directly from a reactive [`ShellSnapshot`].
     #[must_use]
     pub fn from_snapshot(snapshot: &ShellSnapshot) -> Self {
         let look = crate::look_from_snapshot(snapshot);
@@ -67,15 +57,10 @@ impl StartMenuState {
         state
     }
 
-    /// Synchronizes theme, launcher config, apps, open windows, recent files, pins, and visibility
-    /// from an updated [`SurfaceContext`]. Returns `true` when state changed and requires redraw.
     pub fn apply_context(&mut self, ctx: &SurfaceContext) -> bool {
         self.apply_context_with_tx(ctx, None)
     }
 
-    /// Synchronizes theme, launcher config, apps, open windows, recent files, pins, visibility,
-    /// and Rune typography font families from an updated [`SurfaceContext`]. Returns `true` when
-    /// state changed and requires redraw.
     pub fn apply_context_with_tx(&mut self, ctx: &SurfaceContext, mut tx: Option<&mut Tx>) -> bool {
         let mut changes = Changes {
             redraw: self.visible != ctx.visible,
@@ -246,8 +231,6 @@ impl StartMenuState {
         self.visible && outcome.active_survived && (launcher_changed || outcome.active_moved)
     }
 
-    /// Returns the effective top padding inset in logical pixels applied above the launcher panel,
-    /// honoring `config.top_inset_auto` vs `config.top_inset_px`.
     #[must_use]
     pub const fn effective_top_inset(&self) -> f32 {
         if self.config.top_inset_auto {
@@ -291,8 +274,6 @@ const fn search_config_changed(prev: &LauncherConfig, next: &LauncherConfig) -> 
         || prev.max_recent != next.max_recent
 }
 
-/// Computes the automatic top inset for the launcher from a top-docked status bar (`0.0` when
-/// the bar is positioned on any other edge).
 fn compute_bar_top_inset(snapshot: &ShellSnapshot) -> f32 {
     if snapshot.config.bar.position != BarPosition::Top {
         return 0.0;

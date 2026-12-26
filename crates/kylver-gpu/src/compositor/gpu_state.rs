@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Device resources, indexed texture bindings and per-format scene pipeline caches.
-
 use std::collections::HashMap;
 
 use kylver_core::WindowId;
@@ -12,7 +10,6 @@ use super::pipelines::{PipelineBindings, PipelineKind, SCENE};
 use super::{SCENE_HDR_WGSL, SceneTextureKey};
 use crate::{GpuError, VulkanHostContext};
 
-/// Initial number of draw slots pre-allocated in the dynamic uniform slab buffer.
 const INITIAL_UNIFORM_SLAB_CAPACITY: usize = 64;
 
 pub(super) struct TextureBinding<'a> {
@@ -34,8 +31,6 @@ pub(super) struct CachedBindGroupEntry {
     pub(super) last_used_frame: u64,
 }
 
-/// Indexed texture bind-group cache enabling O(1) slice indexing during Phase 3 draw encoding
-/// with zero `HashMap` lookups inside the render-pass loop.
 pub(super) struct BindGroupCache {
     entries: Vec<CachedBindGroupEntry>,
     index_by_key: HashMap<BindGroupKey, usize>,
@@ -92,7 +87,6 @@ impl BindGroupCache {
     }
 }
 
-/// Owned GPU state rebuilt cleanly on initialization and `GPU_LOST` recovery.
 pub(super) struct GpuState {
     // Field order keeps views/bind groups/pipelines dropped ahead of underlying textures/buffers.
     pub(super) pipelines: HashMap<(wgpu::TextureFormat, ScenePipelineMode), wgpu::RenderPipeline>,
@@ -193,8 +187,6 @@ impl GpuState {
         self.bindings.stride
     }
 
-    /// Lazily compiles and caches the scene (and optional scissored-clear `REPLACE`) pipeline
-    /// for `(format, mode)`.
     pub(super) fn ensure_pipeline_mode(
         &mut self,
         device: &wgpu::Device,
@@ -251,8 +243,6 @@ impl GpuState {
         }
     }
 
-    /// Ensures the uniform slab holds at least `required_slots`. Returns `true` if the slab buffer
-    /// was reallocated (grown).
     pub(super) fn ensure_uniform_capacity(
         &mut self,
         device: &wgpu::Device,
@@ -272,8 +262,6 @@ impl GpuState {
         true
     }
 
-    /// Ensures a cached `wgpu::BindGroup` exists for `(key, generation)`, returning
-    /// `(slot_index, created)` so Phase 3 can index directly into `entries` with zero hashing.
     pub(super) fn ensure_texture_bind_group(
         &mut self,
         device: &wgpu::Device,

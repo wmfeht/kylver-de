@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Peak-luminance estimation, surface classification, HDR single-pixel bypass, and color-uniform
-//! hashing helpers for Stage B HDR rendering and capture.
-
 use kylver_core::{
     OutputId, WindowId, WindowPose,
     hdr::{
@@ -44,10 +41,8 @@ use super::{
     types::{OutputRenderTargetSpec, ResolvedSurfaceBuffer},
 };
 
-/// Default ST 2084 PQ source peak fallback when a surface carries no `MaxCLL` or target max lum.
 const DEFAULT_PQ_SOURCE_MAX_NITS: f32 = 1000.0;
 
-/// Computes `HdrCaptureTonemapParams` for GPU capture tone-mapping of `output_id` on `state`.
 #[must_use]
 pub(crate) fn compute_output_capture_tonemap_params(
     state: &KylverState,
@@ -70,11 +65,6 @@ pub(crate) fn compute_output_capture_tonemap_params(
     ))
 }
 
-/// Computes the deterministic CPU `scene_hdr_peak_nits` estimate for visible contributing surfaces.
-///
-/// Returns `capture_sdr_white_nits` on pure-SDR scenes (enabling 1:1 BT.2390 auto-bypass), or
-/// `max_visible_surface_peak_nits.min(effective_peak_nits)` when any visible surface emits above
-/// `capture_sdr_white_nits`.
 #[must_use]
 pub(super) fn compute_scene_hdr_peak_nits(
     state: &KylverState,
@@ -192,7 +182,6 @@ fn accumulate_surface_tree_peak(
     );
 }
 
-/// Returns `true` when `window_id`'s root surface is effectively native HDR under its profile.
 #[must_use]
 pub(crate) fn window_is_native_hdr(
     state: &KylverState,
@@ -218,8 +207,6 @@ pub(crate) fn window_is_native_hdr(
     classify_hdr_input(color_override, desc).is_some()
 }
 
-/// Resolves the owning managed window ID for an IME candidate popup's parent surface, walking
-/// `wl_subsurface` and `xdg_popup` chains before falling back to `None` (`DesktopChromeSdr`).
 #[must_use]
 pub(super) fn resolve_ime_parent_window_id(
     state: &KylverState,
@@ -240,13 +227,11 @@ pub(super) fn resolve_ime_parent_window_id(
     state.window_id_for_surface(&root)
 }
 
-/// Returns `true` when a surface carries a native HDR color description (`PQ` / `HLG` / `scRGB`).
 #[must_use]
 pub(super) fn surface_desc_is_hdr(surface: &WlSurface) -> bool {
     surface_color_description(surface).is_some_and(|d| d.is_hdr())
 }
 
-/// Builds a full-precision `SceneItem::SolidRect` for an HDR `wp_single_pixel_buffer_v1` surface.
 #[must_use]
 pub(super) fn hdr_single_pixel_solid_item(
     pose: WindowPose,
@@ -270,7 +255,6 @@ pub(super) fn hdr_single_pixel_solid_item(
     }
 }
 
-/// Returns `true` when `resolved` is a 10-bit integer DRM DMA-BUF format (`AR30`/`AB30`/`XR30`/`XB30`).
 #[must_use]
 pub(super) const fn is_10bit_resolved_buffer(resolved: &ResolvedSurfaceBuffer) -> bool {
     let Some((fourcc, _)) = resolved.dmabuf_format else {
@@ -285,7 +269,6 @@ pub(super) const fn is_10bit_resolved_buffer(resolved: &ResolvedSurfaceBuffer) -
     )
 }
 
-/// Mixes an optional [`QuadColorUniforms`] block into an FNV-1a damage hash.
 pub(super) fn hash_quad_color_uniforms(hash: &mut u64, uniforms: Option<QuadColorUniforms>) {
     let Some(c) = uniforms else {
         fnv1a_mix_u64(hash, 0);
@@ -315,7 +298,6 @@ pub(super) fn hash_quad_color_uniforms(hash: &mut u64, uniforms: Option<QuadColo
     }
 }
 
-/// Mixes an optional [`QuadColorUniforms`] block into a `BackdropFingerprintHasher`.
 pub(super) fn mix_backdrop_color_uniforms(
     h: &mut BackdropFingerprintHasher,
     uniforms: Option<QuadColorUniforms>,
@@ -338,8 +320,6 @@ pub(super) fn mix_backdrop_color_uniforms(
     h.mix_f32_slice(&c.black_params);
 }
 
-/// Builds a `SceneItem` for a resolved surface buffer, bypassing the 8-bit `SinglePixelTextureCache`
-/// whenever an HDR single-pixel buffer is routed through `scene_hdr.wgsl`.
 #[must_use]
 pub(super) fn build_surface_scene_item(
     resolved: &ResolvedSurfaceBuffer,
@@ -378,7 +358,6 @@ pub(super) fn build_surface_scene_item(
     }
 }
 
-/// Maps `surface_color_description` + `SurfaceColorOverride` to Path B `(input_kind, primaries, ext_linear_max_nits)`.
 pub(super) fn classify_hdr_input(
     color_override: SurfaceColorOverride,
     desc: Option<SurfaceColorDescription>,

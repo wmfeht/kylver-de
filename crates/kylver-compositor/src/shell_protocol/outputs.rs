@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-output insets, configuration and membership of pinned and floating panels.
-
 use std::time::Instant;
 
 use kylver_core::{OutputId, OutputInsets};
@@ -43,7 +41,6 @@ impl<'a> PanelOutput<'a> {
 }
 
 impl ShellProtocolState {
-    /// Computes the top-edge exclusive zone thickness across all currently visible panels.
     #[must_use]
     pub fn top_exclusive_inset(&self) -> i32 {
         self.panels
@@ -54,9 +51,6 @@ impl ShellProtocolState {
             .unwrap_or(0)
     }
 
-    /// Computes the per-edge exclusive zone [`OutputInsets`] contributed by visible panels bound
-    /// to `output_id` (plus unpinned panels without a transient override when
-    /// `output_id == focused_output`).
     #[must_use]
     pub fn exclusive_insets_for_output(
         &self,
@@ -89,10 +83,6 @@ impl ShellProtocolState {
         OutputInsets::new(top, bottom, left, right)
     }
 
-    /// Closes and removes all panels explicitly pinned to `output_id` (emitting
-    /// `kylver_shell_panel_v1.closed` for every live panel resource), returning the removed
-    /// [`PanelId`]s. Unpinned panels (`output_id == None`, including transiently pinned overlays)
-    /// are left untouched so callers can close/re-anchor them cleanly.
     pub fn close_panels_for_output(&mut self, output_id: OutputId) -> Vec<PanelId> {
         let doomed: Vec<PanelId> = self
             .panels

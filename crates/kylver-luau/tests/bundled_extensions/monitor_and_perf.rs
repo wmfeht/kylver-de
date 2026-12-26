@@ -52,7 +52,6 @@ impl PanelDisplays {
     }
 
     fn check_tray_menu(&self, mgr: &mut ExtensionManager) {
-        // --- 1. kylver.tray: rendering DP-2 (panel_open = false) must NOT wipe DP-1's open DBusMenu ---
         mgr.dispatch_action(
             "kylver.tray",
             "item_context_menu",
@@ -96,7 +95,6 @@ impl PanelDisplays {
     }
 
     fn check_network_timer(&self, mgr: &mut ExtensionManager, host: &RealisticMockHostBridge) {
-        // --- 2. kylver.network: rendering DP-2 (panel_open = false) must NOT cancel DP-1's live stats timer ---
         let _ = mgr
             .render_bar("kylver.network", &self.dp1_open)
             .expect("network bar DP-1 open");
@@ -131,7 +129,6 @@ impl PanelDisplays {
     }
 
     fn check_power_toggle(&self, mgr: &mut ExtensionManager) {
-        // --- 3. kylver.power: per-monitor panel_open tracking preserves open state across monitors ---
         let power_dp1 = mgr
             .render_bar("kylver.power", &self.dp1_open)
             .expect("power bar DP-1 open");

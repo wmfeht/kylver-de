@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Multi-tier fuzzy, prefix, word, and keyword ranked search across desktop applications, open
-//! compositor windows, recent files, and Kylver system menu items, exposed both via legacy
-//! helpers and pluggable [`crate::launcher::SearchProvider`] implementations registered in
-//! [`crate::launcher::ProviderRegistry`].
-
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -24,7 +19,6 @@ pub use crate::launcher::search_providers::{
     RECENT_FILE_PROVIDER_ID, RECENT_FILE_PROVIDER_PRIORITY, RecentFileProvider, built_in_registry,
 };
 
-/// Normalizes a dotted/slugged identifier into space-separated search tokens.
 #[must_use]
 pub fn searchable_token(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -43,13 +37,11 @@ pub fn searchable_token(value: &str) -> String {
     out
 }
 
-/// Returns the final `.`-separated segment of a launcher item ID.
 #[must_use]
 pub fn leaf_id_for(id: &str) -> &str {
     id.rsplit('.').next().unwrap_or(id)
 }
 
-/// Builds the lowercase search haystack for a [`MenuItem`] (label, leaf ID, aliases, search terms).
 #[must_use]
 pub fn name_search_text(entry: &MenuItem) -> String {
     let mut parts = Vec::with_capacity(3 + entry.aliases.len() + entry.search_terms.len());
@@ -64,10 +56,6 @@ pub fn name_search_text(entry: &MenuItem) -> String {
     parts.join(" ").to_lowercase()
 }
 
-/// Computes a fuzzy subsequence penalty score when every non-whitespace character in `needle`
-/// appears in order within `haystack`. Returns `None` if `needle` is not a subsequence.
-///
-/// Lower scores indicate tighter, earlier, and more word-boundary-aligned matches.
 #[must_use]
 pub fn fuzzy_subsequence_score(needle: &str, haystack: &str) -> Option<i64> {
     let needle_chars: Vec<char> = needle.chars().filter(|c| !c.is_whitespace()).collect();
@@ -148,8 +136,6 @@ fn all_search_terms_match(query: &str, mut predicate: impl FnMut(&str) -> bool) 
     saw_term && all_match
 }
 
-/// Checks whether a [`MenuItem`] matches `query` (exact, prefix, word, keyword, description, or
-/// fuzzy subsequence).
 #[must_use]
 pub fn matches_query(entry: &MenuItem, query: &str) -> bool {
     if entry.id == "root" {
@@ -580,7 +566,6 @@ fn browse_menu_rows(tree: &MenuTree, pins: &PinStore, active: &str) -> Vec<Displ
     rows
 }
 
-/// Convenience entry point searching an entire [`LauncherSnapshot`].
 #[must_use]
 pub fn search_launcher(
     snapshot: &LauncherSnapshot,

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Partition canvas operations in painter order and lower vector, text and pixel layers.
-
 use kylver_kit::look::KylverLook;
 use kylver_luau::{CanvasOp, CanvasPoint};
 use rune::{El, LineCap, Pixels, Shape, SurfaceFit, TextStyle, canvas, el, text};
@@ -9,19 +7,13 @@ use std::f32::consts::TAU;
 
 use super::{finite_clamped, finite_non_neg, finite_or, resolve_color, resolve_rune_family};
 
-/// Partitioned layer element produced from a [`kylver_luau::ViewNode::Canvas`] op list.
 #[derive(Debug)]
 pub enum CanvasLayer<'a> {
-    /// Contiguous slice of vector drawing operations lowered into a single [`rune::Shape`].
     Vector(&'a [CanvasOp]),
-    /// Positioned text overlay op.
     Text(&'a CanvasOp),
-    /// Positioned RGBA8 pixel buffer op.
     Pixels(&'a CanvasOp),
 }
 
-/// Partitions a slice of [`CanvasOp`]s into contiguous vector runs, text ops, and pixel blits
-/// preserving painter's order.
 #[must_use]
 pub fn partition_canvas_layers(ops: &[CanvasOp]) -> Vec<CanvasLayer<'_>> {
     let mut layers = Vec::new();
@@ -47,7 +39,6 @@ pub fn partition_canvas_layers(ops: &[CanvasOp]) -> Vec<CanvasLayer<'_>> {
     layers
 }
 
-/// Builds a [`rune::Shape`] sized to `(width, height)` from a slice of vector [`CanvasOp`]s.
 #[must_use]
 pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &KylverLook) -> Shape {
     let mut shape = Shape::new().view_box(

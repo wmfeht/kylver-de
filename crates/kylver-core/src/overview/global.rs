@@ -187,12 +187,6 @@ struct Slot {
     index: usize,
 }
 
-/// Computes the global multi-workspace uniform-square wrapping overview grid (unfiltered mode)
-/// or single vertically centered fuzzy-ranked horizontal row with optional ghost launcher cards
-/// (filtered mode).
-///
-/// All card, header, and window pose coordinates are returned in **content space**; live scroll
-/// offset `(-scroll_x, -scroll_y)` is applied centrally by [`crate::SpringReconciler`].
 #[must_use]
 pub fn compute_global_overview_layout(
     input: &GlobalOverviewLayoutInput<'_>,

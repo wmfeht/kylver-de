@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Menu row selection, trailing labels and press handling.
-
 use kylver_kit::icons::{IconName, icon_el};
 use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::{

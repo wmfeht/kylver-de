@@ -273,8 +273,6 @@ fn collect_sorted_rule_entries(dir: &Path) -> Vec<(String, PathBuf)> {
     entries
 }
 
-/// Loads layered `rules/*.toml` files in ascending directory precedence, where a later directory
-/// with the same filename replaces the earlier rule (e.g. `enabled = false` disables a default).
 #[must_use]
 pub fn discover_rules_in_dirs(
     dirs: &[PathBuf],

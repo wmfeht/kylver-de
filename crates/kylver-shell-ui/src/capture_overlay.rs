@@ -1,18 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Interactive fullscreen Rune screen & video capture overlay (`panel_id = "capture-overlay"`).
-//!
-//! Renders over the active output (`SurfaceLayer::Overlay`, `KeyboardMode::Exclusive` while
-//! visible) and supports:
-//! - **Region** click-and-drag selection with 4 dark surround scrim rects framing a crystal-clear
-//!   cutout, corner drag handles, live monospace `W × H` badge, drag-to-reposition inside an
-//!   existing selection, and arrow / `Shift+Arrow` keyboard nudging.
-//! - **Window** hover-picking driven by live compositor [`WindowSummary::geometry`] rectangles on
-//!   the active workspace, displaying an app/title badge and capturing on click.
-//! - **Full Screen** capture mode with perimeter highlight and one-click / `Enter` confirmation.
-//! - Floating bottom-center frosted toolbar switching Screenshot / Video, target mode, cursor
-//!   inclusion, audio source (`Off` / `System` / `Mic` / `Both`), and recording FPS (`60` / `30`).
-
 mod canvas;
 mod toolbar;
 
@@ -32,33 +19,24 @@ use kylver_shell_core::{
 };
 use rune::{Key, KeyEvent, KeyModifierState, Mods, PointerButton, Tx};
 
-/// Slices subscribed to by [`CaptureOverlay`].
 pub const CAPTURE_OVERLAY_SLICES: &[ServiceSlice] = &[
     ServiceSlice::Compositor,
     ServiceSlice::Capture,
     ServiceSlice::Theme,
 ];
 
-/// Minimum selection edge length (logical pixels) treated as an intentional region drag.
 const MIN_REGION_EXTENT_PX: f32 = 8.0;
 pub(super) const HANDLE_SIZE: f32 = 8.0;
 const HANDLE_HIT_HALF: f32 = 6.0;
-/// Bottom margin above the screen edge for the floating capture toolbar.
 const TOOLBAR_BOTTOM_MARGIN: f32 = 28.0;
-/// Toolbar height in logical pixels (used as fallback hit-box before first layout pass).
 const TOOLBAR_HEIGHT: f32 = 48.0;
-/// Fallback hit-box width before the first Rune layout pass records `toolbar_rect`.
 const TOOLBAR_FALLBACK_HIT_WIDTH: f32 = 960.0;
 
-/// Interactive capture target selection mode in [`CaptureOverlay`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureTargetKind {
-    /// Drag a rectangular region on screen.
     #[default]
     Region,
-    /// Hover and click a managed window on the active workspace.
     Window,
-    /// Capture the full active output.
     FullScreen,
 }
 
@@ -128,43 +106,26 @@ enum RegionDrag {
     },
 }
 
-/// Interactive state backing [`CaptureOverlay`].
 #[derive(Clone, Debug)]
 pub struct CaptureOverlayState {
-    /// Screenshot vs Video recording mode.
     pub mode: CaptureOverlayMode,
-    /// Region vs Window vs FullScreen target selection mode.
     pub target_kind: CaptureTargetKind,
-    /// Whether to include the compositor cursor in the capture.
     pub include_cursor: bool,
-    /// Whether screenshots should be copied to the Wayland clipboard.
     pub copy_to_clipboard: bool,
-    /// Audio capture source for Video recordings.
     pub audio: CaptureAudioMode,
-    /// Target FPS for Video recordings (`30` or `60`).
     pub fps: u32,
-    /// Active dragged region `[x, y, width, height]` in logical pixels.
     pub selection: Option<[f32; 4]>,
     region_too_small: bool,
     drag: Option<RegionDrag>,
     badge_height: Option<f32>,
-    /// Current logical pointer coordinates on the overlay surface.
     pub pointer_pos: (f32, f32),
-    /// Logical viewport dimensions `(width, height)`.
     pub viewport: (f32, f32),
-    /// Exact layout rectangle `[x, y, width, height]` of the floating toolbar pill recorded by Rune.
     pub toolbar_rect: Option<[f32; 4]>,
-    /// Currently active workspace ID from the latest compositor snapshot.
     pub active_workspace: u32,
-    /// Whether global compositor overview is currently active behind the overlay.
     pub overview_active: bool,
-    /// Open windows on the active workspace (with live compositor geometries).
     pub active_windows: Vec<WindowSummary>,
-    /// Currently hovered window ID when in [`CaptureTargetKind::Window`] mode.
     pub hovered_window_id: Option<u64>,
-    /// Resolved semantic theme look.
     pub look: KylverLook,
-    /// Pending [`ShellAction`] queue drained into [`ShellDispatcher`].
     pending_actions: Arc<Mutex<Vec<ShellAction>>>,
 }
 
@@ -229,13 +190,10 @@ fn hit_corner_handle(rect: [f32; 4], (px, py): (f32, f32)) -> Option<CornerHandl
 }
 
 impl CaptureOverlayState {
-    /// Applies a reactive [`SurfaceContext`] snapshot to this overlay state.
     pub fn apply_context(&mut self, ctx: &SurfaceContext) -> bool {
         self.apply_context_with_tx(ctx, None)
     }
 
-    /// Applies a reactive [`SurfaceContext`] snapshot and live-syncs Rune font families via `tx`
-    /// whenever theme typography families change.
     pub fn apply_context_with_tx(&mut self, ctx: &SurfaceContext, tx: Option<&mut Tx>) -> bool {
         let prev_families = self.look.families.clone();
         self.look = crate::look_from_snapshot(&ctx.snapshot);
@@ -273,7 +231,6 @@ impl CaptureOverlayState {
         self.refresh_hovered_window();
     }
 
-    /// Resets transient selection drag state when the overlay opens with `mode`.
     pub fn open_with_mode(&mut self, mode: CaptureOverlayMode) {
         self.mode = mode;
         self.include_cursor = matches!(mode, CaptureOverlayMode::Video);
@@ -287,7 +244,6 @@ impl CaptureOverlayState {
         self.push_overlay_mode(mode);
     }
 
-    /// Switches between Screenshot and Video capture modes.
     pub fn set_mode(&mut self, mode: CaptureOverlayMode) {
         let changed = self.mode != mode;
         self.mode = mode;
@@ -299,7 +255,6 @@ impl CaptureOverlayState {
         }
     }
 
-    /// Switches target selection mode (`Region`, `Window`, `FullScreen`).
     pub fn set_target_kind(&mut self, kind: CaptureTargetKind) {
         let kind = if self.overview_active && kind == CaptureTargetKind::Window {
             CaptureTargetKind::Region
@@ -323,7 +278,6 @@ impl CaptureOverlayState {
         });
     }
 
-    /// Cycles audio mode (`None` -> `System` -> `Mic` -> `Both` -> `None`).
     pub fn cycle_audio(&mut self) {
         self.audio = match self.audio {
             CaptureAudioMode::None => CaptureAudioMode::System,
@@ -333,7 +287,6 @@ impl CaptureOverlayState {
         };
     }
 
-    /// Returns `true` if system/desktop audio is enabled for recordings.
     #[must_use]
     pub const fn system_audio_enabled(&self) -> bool {
         matches!(
@@ -342,13 +295,11 @@ impl CaptureOverlayState {
         )
     }
 
-    /// Returns `true` if microphone audio is enabled for recordings.
     #[must_use]
     pub const fn mic_audio_enabled(&self) -> bool {
         matches!(self.audio, CaptureAudioMode::Mic | CaptureAudioMode::Both)
     }
 
-    /// Independently toggles system/desktop audio while preserving microphone toggle state.
     pub fn toggle_system_audio(&mut self) {
         self.audio = match self.audio {
             CaptureAudioMode::None => CaptureAudioMode::System,
@@ -358,7 +309,6 @@ impl CaptureOverlayState {
         };
     }
 
-    /// Independently toggles microphone audio while preserving system audio toggle state.
     pub fn toggle_mic_audio(&mut self) {
         self.audio = match self.audio {
             CaptureAudioMode::None => CaptureAudioMode::Mic,
@@ -368,17 +318,14 @@ impl CaptureOverlayState {
         };
     }
 
-    /// Toggles copying captured screenshots to the Wayland clipboard.
     pub fn toggle_clipboard(&mut self) {
         self.copy_to_clipboard = !self.copy_to_clipboard;
     }
 
-    /// Toggles recording frame rate between 60 FPS and 30 FPS.
     pub fn toggle_fps(&mut self) {
         self.fps = if self.fps >= 60 { 30 } else { 60 };
     }
 
-    /// Returns `true` if logical point `(x, y)` lies over the floating bottom toolbar.
     #[must_use]
     pub fn is_over_toolbar(&self, x: f32, y: f32) -> bool {
         if let Some([tx, ty, tw, th]) = self.toolbar_rect.filter(|&[_, _, w, h]| w > 1.0 && h > 1.0)
@@ -399,8 +346,6 @@ impl CaptureOverlayState {
         x >= left && x <= left + bar_w && y >= top && y <= bottom
     }
 
-    /// Handles raw pointer movement across the fullscreen overlay canvas. Returns `true` if state
-    /// changed and requires redraw.
     pub fn on_canvas_pointer_move(&mut self, x: f32, y: f32) -> bool {
         let (vw, vh) = self.viewport;
         let cx = x.clamp(0.0, vw);
@@ -445,8 +390,6 @@ impl CaptureOverlayState {
         }
     }
 
-    /// Handles raw pointer button press/release on the overlay canvas (outside the toolbar).
-    /// Returns `true` if visual state changed.
     pub fn on_canvas_pointer_button(
         &mut self,
         x: f32,
@@ -553,8 +496,6 @@ impl CaptureOverlayState {
             .is_some_and(|[_, _, w, h]| w < MIN_REGION_EXTENT_PX || h < MIN_REGION_EXTENT_PX)
     }
 
-    /// Handles overlay keyboard shortcuts (`Escape`, `Enter`, `1`/`2`/`3`, `s`/`v`, `c`, `a`, arrow
-    /// nudging).
     pub fn handle_key(&mut self, event: &KeyEvent) -> bool {
         match event.key {
             Key::Escape => {
@@ -636,8 +577,6 @@ impl CaptureOverlayState {
         false
     }
 
-    /// Resolves the active [`CaptureTarget`], closes the overlay, and queues the compositor
-    /// [`ShellAction::CaptureRequest`].
     pub fn commit_capture(&mut self) {
         let Some(target) = self.resolved_target() else {
             return;
@@ -761,8 +700,6 @@ impl CaptureOverlayState {
     }
 }
 
-/// Interactive capture overlay panel driver wrapping [`RunePanelComponent<CaptureOverlayState>`]
-/// with direct canvas pointer drag & window-hover routing.
 pub struct CaptureOverlay {
     inner: RunePanelComponent<CaptureOverlayState>,
     dispatcher: ShellDispatcher,
@@ -770,10 +707,6 @@ pub struct CaptureOverlay {
 }
 
 impl CaptureOverlay {
-    /// Creates a new hidden [`CaptureOverlay`] panel driver ready to mount on `ShellHost`.
-    ///
-    /// # Errors
-    /// Returns [`PanelRuntimeError`] if creating the backing `memfd` ring fails.
     pub fn new(dispatcher: ShellDispatcher) -> Result<Self, PanelRuntimeError> {
         let spec = SurfaceSpec::capture_overlay();
         let mut inner =
@@ -811,7 +744,6 @@ impl CaptureOverlay {
         })
     }
 
-    /// Returns the canonical panel identifier (`"capture-overlay"`).
     #[must_use]
     pub const fn panel_id() -> &'static str {
         CAPTURE_OVERLAY_SURFACE_ID

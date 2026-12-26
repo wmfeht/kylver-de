@@ -1,23 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! Keeps a monitor arrangement intact when one output's logical size changes.
-//!
-//! Changing an output's scale, mode, or rotation changes its logical size while its top-left
-//! corner stays put. Without adjusting the others, a monitor that sat flush against its right or
-//! bottom edge is left behind with a gap (or now overlaps it). [`reflow_after_resize`] moves every
-//! output that lies past the resized output's old right edge by the width delta, and every output
-//! past its old bottom edge by the height delta, so neighbours stay contiguous.
-
 use kylver_core::Size;
 
-/// An output's logical rectangle in global compositor space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogicalOutputRect {
-    /// Left edge in logical pixels.
     pub x: i32,
-    /// Top edge in logical pixels.
     pub y: i32,
-    /// Logical size.
     pub size: Size,
 }
 
@@ -51,8 +39,6 @@ impl LogicalOutputRect {
     }
 }
 
-/// Returns the new `(x, y)` for an output at `(x, y)` after another output's logical rectangle
-/// changed from `old` to `new_size` (top-left fixed), or `None` when it does not move.
 #[must_use]
 pub fn reflow_after_resize(
     old: LogicalOutputRect,
@@ -75,13 +61,6 @@ pub fn reflow_after_resize(
     ((nx, ny) != other).then_some((nx, ny))
 }
 
-/// Plans non-overlapping new `(x, y)` origins for all `others` after an output resized from `old`
-/// to `new_size` (top-left fixed).
-///
-/// Resolves horizontal then vertical shifts in sweep order (closest-first when shrinking,
-/// farthest-first when growing) and skips any individual axis shift that would introduce a new
-/// overlap with the resized output or another neighbour (e.g. pulling a monitor stacked below a
-/// right-hand neighbour up into it).
 #[must_use]
 pub fn resolve_reflow_positions(
     old: LogicalOutputRect,

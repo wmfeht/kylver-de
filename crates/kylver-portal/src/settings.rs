@@ -1,18 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Standards-compliant `org.freedesktop.impl.portal.Settings` (v1) backend for `kylver-portal`.
-//!
-//! Serves XDG Desktop Portal appearance settings (`org.freedesktop.appearance`: `color-scheme`,
-//! `accent-color`, `contrast`) at `/org/freedesktop/portal/desktop` under
-//! `org.freedesktop.impl.portal.desktop.kylver`.
-//!
-//! Initial values are seeded from [`kylver_tokens::ThemeStore::load_default`] so early-boot apps
-//! never see missing settings before the compositor finishes D-Bus startup. A cancellable
-//! background Tokio task then keeps the cached snapshot synchronized with live
-//! `org.kylver.Compositor.GetAppearanceSettings` queries, `AppearanceChanged` signals, and
-//! `org.freedesktop.DBus.NameOwnerChanged` restarts, emitting `SettingChanged` strictly for keys
-//! whose value actually changed.
-
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
@@ -32,85 +19,55 @@ use zbus::{
 
 use crate::PORTAL_OBJECT_PATH;
 
-/// XDG Desktop Portal appearance namespace (`org.freedesktop.appearance`).
 pub const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
 
-/// Appearance key for light/dark preference (`0` = no preference, `1` = prefer dark,
-/// `2` = prefer light).
 pub const COLOR_SCHEME_KEY: &str = "color-scheme";
 
-/// Appearance key for accent color (`(ddd)` sRGB triple in `[0.0, 1.0]`).
 pub const ACCENT_COLOR_KEY: &str = "accent-color";
 
-/// Appearance key for contrast preference (`0` = no preference, `1` = higher contrast).
 pub const CONTRAST_KEY: &str = "contrast";
 
-/// XDG Desktop Portal `color-scheme` value indicating no preference (`0`).
 pub const COLOR_SCHEME_NO_PREFERENCE: u32 = 0;
 
-/// XDG Desktop Portal `color-scheme` value indicating dark preference (`1`).
 pub const COLOR_SCHEME_PREFER_DARK: u32 = 1;
 
-/// XDG Desktop Portal `color-scheme` value indicating light preference (`2`).
 pub const COLOR_SCHEME_PREFER_LIGHT: u32 = 2;
 
-/// XDG Desktop Portal `contrast` value indicating no elevated-contrast preference (`0`).
 pub const CONTRAST_NO_PREFERENCE: u32 = 0;
 
-/// XDG Desktop Portal `contrast` value indicating higher contrast preference (`1`).
 pub const CONTRAST_HIGHER: u32 = 1;
 
-/// XDG Desktop Portal backend `org.freedesktop.impl.portal.Settings` interface version (`1`).
 pub const PORTAL_SETTINGS_VERSION: u32 = 1;
 
-/// Well-known session D-Bus name owned by the `kylver` compositor.
 pub const COMPOSITOR_BUS_NAME: &str = "org.kylver.Compositor";
 
-/// D-Bus object path exposing `org.kylver.Compositor`.
 pub const COMPOSITOR_OBJECT_PATH: &str = "/org/kylver/Compositor";
 
-/// D-Bus interface name on [`COMPOSITOR_BUS_NAME`] queried for live appearance settings.
 pub const COMPOSITOR_INTERFACE_NAME: &str = "org.kylver.Compositor";
 
-/// Method on `org.kylver.Compositor` returning `(color_scheme, accent_color, contrast)`.
 const COMPOSITOR_APPEARANCE_METHOD: &str = "GetAppearanceSettings";
 
-/// Signal on `org.kylver.Compositor` emitted when appearance settings change.
 const COMPOSITOR_APPEARANCE_SIGNAL: &str = "AppearanceChanged";
 
-/// Upper bound on waiting for a `GetAppearanceSettings` RPC reply from the compositor.
 const COMPOSITOR_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Upper bound on awaiting clean exit of the background sync task during shutdown.
 const SYNC_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// D-Bus errors returned by `org.freedesktop.impl.portal.Settings`.
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.freedesktop.portal.Error")]
 pub enum PortalSettingsError {
-    /// Underlying `zbus` transport error.
     #[zbus(error)]
     ZBus(zbus::Error),
-    /// Requested `(namespace, key)` setting does not exist (`org.freedesktop.portal.Error.NotFound`).
     NotFound(String),
 }
 
-/// Strongly typed setting value served by `org.freedesktop.impl.portal.Settings`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PortalSettingValue {
-    /// Unsigned 32-bit enum setting (`color-scheme`, `contrast`).
     U32(u32),
-    /// Normalized sRGB `(r, g, b)` color triple in `[0.0, 1.0]` (`accent-color`).
     Rgb(f64, f64, f64),
 }
 
 impl PortalSettingValue {
-    /// Converts this typed setting into a single-variant D-Bus [`struct@OwnedValue`] (`u` or
-    /// `(ddd)`).
-    ///
-    /// Per the `org.freedesktop.impl.portal.Settings` v1 wire specification, the returned
-    /// [`struct@OwnedValue`] directly wraps the typed payload (never double-wrapped inside a
-    /// nested `Value::Value`).
     #[must_use]
     pub fn to_owned_value(&self) -> OwnedValue {
         match *self {
@@ -122,7 +79,6 @@ impl PortalSettingValue {
         }
     }
 
-    /// Converts this typed setting into a borrowed [`enum@Value`] (`u` or `(ddd)`).
     #[must_use]
     pub fn to_value(&self) -> Value<'static> {
         match *self {
@@ -132,18 +88,13 @@ impl PortalSettingValue {
     }
 }
 
-/// A single key change produced when comparing two [`PortalSettings`] snapshots.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PortalSettingChange {
-    /// Setting namespace (e.g. `"org.freedesktop.appearance"`).
     pub namespace: &'static str,
-    /// Setting key (e.g. `"color-scheme"`).
     pub key: &'static str,
-    /// New typed setting value.
     pub value: PortalSettingValue,
 }
 
-/// Snapshot of XDG Desktop Portal `org.freedesktop.appearance` settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PortalSettings {
     color_scheme: u32,
@@ -158,14 +109,6 @@ impl Default for PortalSettings {
 }
 
 impl PortalSettings {
-    /// Builds a sanitized [`PortalSettings`] snapshot from raw wire values.
-    ///
-    /// Defensively constrains all fields to the XDG `org.freedesktop.appearance` specification:
-    /// - `color_scheme`: values in `0..=2` are preserved; out-of-range values fall back to
-    ///   [`COLOR_SCHEME_NO_PREFERENCE`] (`0`).
-    /// - `accent_color`: each channel is clamped to `[0.0, 1.0]`, replacing non-finite (`NaN`,
-    ///   `±inf`) channels with `0.0`.
-    /// - `contrast`: clamped into `0..=1` (`0` = no preference, `1` = higher contrast).
     #[must_use]
     pub fn from_raw(color_scheme: u32, accent_color: (f64, f64, f64), contrast: u32) -> Self {
         Self {
@@ -179,54 +122,43 @@ impl PortalSettings {
         }
     }
 
-    /// Derives [`PortalSettings`] from [`SemanticTokens`].
     #[must_use]
     pub fn from_tokens(tokens: &SemanticTokens) -> Self {
         portal_settings_from_tokens(tokens)
     }
 
-    /// Derives [`PortalSettings`] from the active snapshot of a [`ThemeStore`].
     #[must_use]
     pub fn from_theme_store(store: &ThemeStore) -> Self {
         let snap = store.snapshot();
         portal_settings_from_tokens(&snap.tokens)
     }
 
-    /// Seeds initial [`PortalSettings`] from [`ThemeStore::load_default`], gracefully falling back
-    /// to built-in defaults when disk theme files are absent or unreadable.
     #[must_use]
     pub fn load_initial() -> Self {
         let store = ThemeStore::load_default();
         Self::from_theme_store(&store)
     }
 
-    /// Returns the `org.freedesktop.appearance` / `color-scheme` value (`0..=2`).
     #[must_use]
     pub const fn color_scheme(&self) -> u32 {
         self.color_scheme
     }
 
-    /// Returns the `org.freedesktop.appearance` / `accent-color` sRGB triple in `[0.0, 1.0]`.
     #[must_use]
     pub const fn accent_color(&self) -> (f64, f64, f64) {
         self.accent_color
     }
 
-    /// Returns the `org.freedesktop.appearance` / `contrast` preference (`0` = no preference,
-    /// `1` = higher contrast).
     #[must_use]
     pub const fn contrast(&self) -> u32 {
         self.contrast
     }
 
-    /// Returns the `(color_scheme, accent_color, contrast)` tuple matching
-    /// `org.kylver.Compositor.GetAppearanceSettings`.
     #[must_use]
     pub const fn as_dbus_tuple(&self) -> (u32, (f64, f64, f64), u32) {
         (self.color_scheme, self.accent_color, self.contrast)
     }
 
-    /// Looks up a single `(namespace, key)` setting as a typed [`PortalSettingValue`].
     #[must_use]
     pub fn get(&self, namespace: &str, key: &str) -> Option<PortalSettingValue> {
         if namespace != APPEARANCE_NAMESPACE {
@@ -244,14 +176,6 @@ impl PortalSettings {
         }
     }
 
-    /// Evaluates `org.freedesktop.impl.portal.Settings.Read(namespace, key)`.
-    ///
-    /// Returns the single-variant D-Bus [`struct@OwnedValue`] (`u` for `color-scheme`/`contrast`,
-    /// `(ddd)` for `accent-color`) without legacy v1 double-wrapping.
-    ///
-    /// # Errors
-    /// Returns [`PortalSettingsError::NotFound`] (`org.freedesktop.portal.Error.NotFound`) when
-    /// `(namespace, key)` is unknown.
     pub fn read(&self, namespace: &str, key: &str) -> Result<OwnedValue, PortalSettingsError> {
         self.get(namespace, key)
             .map(|value| value.to_owned_value())
@@ -260,8 +184,6 @@ impl PortalSettings {
             })
     }
 
-    /// Evaluates `org.freedesktop.impl.portal.Settings.ReadAll(namespaces)` using XDG namespace
-    /// globbing semantics (`[]`, `[""]`, `["*"]`, exact match, and `"prefix.*"`).
     #[must_use]
     pub fn read_all(&self, namespaces: &[String]) -> HashMap<String, HashMap<String, OwnedValue>> {
         let mut out = HashMap::new();
@@ -289,7 +211,6 @@ impl PortalSettings {
         out
     }
 
-    /// Computes the minimal list of changed settings between `self` (previous) and `updated`.
     #[must_use]
     pub fn diff(&self, updated: &Self) -> Vec<PortalSettingChange> {
         let mut changes = Vec::new();
@@ -322,14 +243,6 @@ impl PortalSettings {
     }
 }
 
-/// Pure mapper deriving XDG Desktop Portal appearance settings from [`SemanticTokens`].
-///
-/// - `org.freedesktop.appearance` / `color-scheme`: `1` (prefer dark) when `!tokens.is_light`,
-///   `2` (prefer light) when `tokens.is_light`.
-/// - `org.freedesktop.appearance` / `accent-color`: clamped finite `(r, g, b)` `f64` triple from
-///   `tokens.surface.accent`.
-/// - `org.freedesktop.appearance` / `contrast`: `1` (higher contrast) when `tokens.name`
-///   explicitly identifies a high-contrast theme preset, otherwise `0` (no preference).
 #[must_use]
 pub fn portal_settings_from_tokens(tokens: &SemanticTokens) -> PortalSettings {
     let color_scheme = if tokens.is_light {
@@ -355,8 +268,6 @@ pub fn portal_settings_from_tokens(tokens: &SemanticTokens) -> PortalSettings {
     }
 }
 
-/// Returns `true` when `name` explicitly denotes a high-contrast theme preset (e.g.
-/// `"high-contrast"`, `"kylver-high-contrast"`, `"High Contrast"`, `"kylver_hc"`).
 #[must_use]
 pub fn is_high_contrast_theme_name(name: &str) -> bool {
     let normalized = name.trim().to_ascii_lowercase().replace(['_', ' '], "-");
@@ -365,15 +276,6 @@ pub fn is_high_contrast_theme_name(name: &str) -> bool {
         || normalized.split('-').any(|segment| segment == "hc")
 }
 
-/// Returns `true` when `namespace` matches the XDG Desktop Portal `ReadAll` pattern list.
-///
-/// Implements the `org.freedesktop.impl.portal.Settings.ReadAll` glob rules:
-/// - An empty pattern list `[]` matches all namespaces.
-/// - `""` and `"*"` match all namespaces.
-/// - Exact matches (`pattern == namespace`) match.
-/// - Component-boundary suffix globs `"prefix.*"` match namespaces starting with `"prefix."`
-///   (e.g. `"org.freedesktop.*"` matches `"org.freedesktop.appearance"`, while
-///   `"org.freedesktop.appearance.*"` does not).
 #[must_use]
 pub fn namespace_matches_any(namespace: &str, patterns: &[String]) -> bool {
     if patterns.is_empty() {
@@ -480,14 +382,12 @@ mod dbus_interface {
 
 use dbus_interface::PortalSettingsInterface;
 
-/// Shared state handle and registration controller for `org.freedesktop.impl.portal.Settings`.
 #[derive(Debug, Clone)]
 pub struct PortalSettingsBackend {
     settings: Arc<RwLock<PortalSettings>>,
 }
 
 impl PortalSettingsBackend {
-    /// Creates a new backend initialized with `initial` settings.
     #[must_use]
     pub fn new(initial: PortalSettings) -> Self {
         Self {
@@ -495,19 +395,16 @@ impl PortalSettingsBackend {
         }
     }
 
-    /// Creates a new backend seeded from [`ThemeStore::load_default`].
     #[must_use]
     pub fn from_default_theme_store() -> Self {
         Self::new(PortalSettings::load_initial())
     }
 
-    /// Creates a new backend seeded from an explicit [`ThemeStore`].
     #[must_use]
     pub fn from_theme_store(store: &ThemeStore) -> Self {
         Self::new(PortalSettings::from_theme_store(store))
     }
 
-    /// Returns a cloned snapshot of the currently cached [`PortalSettings`].
     #[must_use]
     pub fn snapshot(&self) -> PortalSettings {
         self.settings
@@ -516,8 +413,6 @@ impl PortalSettingsBackend {
             .clone()
     }
 
-    /// Atomically replaces the cached snapshot with `next` when any setting differs, returning
-    /// the minimal list of [`PortalSettingChange`] entries to broadcast via `SettingChanged`.
     #[must_use]
     pub fn update(&self, next: PortalSettings) -> Vec<PortalSettingChange> {
         let mut guard = self
@@ -531,13 +426,6 @@ impl PortalSettingsBackend {
         changes
     }
 
-    /// Registers `org.freedesktop.impl.portal.Settings` at [`PORTAL_OBJECT_PATH`] on `connection`.
-    ///
-    /// Callers MUST invoke this **before** claiming `org.freedesktop.impl.portal.desktop.kylver`
-    /// so early `xdg-desktop-portal` requests never race a missing object.
-    ///
-    /// # Errors
-    /// Returns a [`zbus::Error`] if the interface cannot be mounted on the object server.
     pub async fn register(&self, connection: &Connection) -> zbus::Result<()> {
         let iface = PortalSettingsInterface {
             settings: Arc::clone(&self.settings),
@@ -549,9 +437,6 @@ impl PortalSettingsBackend {
         Ok(())
     }
 
-    /// Spawns a cancellable background Tokio task that synchronizes appearance settings from
-    /// `org.kylver.Compositor` (`GetAppearanceSettings`, `AppearanceChanged`, and
-    /// `NameOwnerChanged` restarts) and emits `SettingChanged` for any changed keys.
     #[must_use]
     pub fn spawn_sync_task(&self, connection: Connection) -> SettingsSyncHandle {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -566,18 +451,12 @@ impl PortalSettingsBackend {
     }
 }
 
-/// Lifecycle handle for the background compositor appearance sync task.
-///
-/// Call [`Self::shutdown`] to stop the task gracefully during daemon exit. Dropping the handle
-/// without awaiting [`Self::shutdown`] still cancels and aborts the task so it never leaks.
 pub struct SettingsSyncHandle {
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
 
 impl SettingsSyncHandle {
-    /// Signals cancellation and awaits termination of the background sync task within a bounded
-    /// timeout, aborting if an underlying D-Bus call does not unwind promptly.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(mut handle) = self.task.take() {

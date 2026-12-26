@@ -24,7 +24,6 @@ struct UnitFile {
 }
 
 impl UnitFile {
-    /// Read only the first matching file, even when a lower-priority copy is readable.
     fn read(&self, dirs: &[PathBuf]) -> Result<(PathBuf, String), DoctorCheck> {
         let path = dirs
             .iter()
@@ -247,8 +246,6 @@ fn check_notifications_dbus(dbus_service_dirs: &[PathBuf]) -> DoctorCheck {
     }
 }
 
-/// Iterates active (non-empty, non-comment) `(section, key, value)` directives in a systemd or
-/// D-Bus INI unit file.
 fn active_unit_directives(contents: &str) -> Vec<(&str, &str, &str)> {
     let mut section = "";
     let mut out = Vec::new();

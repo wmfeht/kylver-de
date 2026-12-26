@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Root cursor scaling and cursor theme activation environment.
-
 use crate::{
     cursor_theme::CursorThemeCache,
     session::{CommandRunner, SystemCommandRunner},
@@ -27,12 +25,8 @@ pub(super) fn apply_scaled_x11_cursor(wm: &mut X11Wm, scale_120: u32, theme: &st
     }
 }
 
-/// Maximum accepted byte length for a cursor theme identifier.
 pub const MAX_CURSOR_THEME_BYTES: usize = 128;
 
-/// Returns `true` if `theme` (after trimming surrounding whitespace) is a safe, valid XCursor
-/// theme identifier: non-empty, at most [`MAX_CURSOR_THEME_BYTES`] bytes, containing no control
-/// characters, `'='`, `'/'`, or `'\\'`, and not `"."` or `".."`.
 #[must_use]
 pub fn is_valid_cursor_theme(theme: &str) -> bool {
     let trimmed = theme.trim();
@@ -44,8 +38,6 @@ pub fn is_valid_cursor_theme(theme: &str) -> bool {
         .any(|c| c.is_control() || matches!(c, '=' | '/' | '\\'))
 }
 
-/// Sanitizes a cursor theme identifier, returning the trimmed value when valid under
-/// [`is_valid_cursor_theme`] or `"default"` otherwise.
 #[must_use]
 pub fn sanitize_cursor_theme(theme: &str) -> &str {
     let trimmed = theme.trim();
@@ -56,8 +48,6 @@ pub fn sanitize_cursor_theme(theme: &str) -> &str {
     }
 }
 
-/// Asynchronously updates `XCURSOR_THEME` and `XCURSOR_SIZE` in the D-Bus and `systemd --user`
-/// activation environments without blocking the compositor event loop.
 pub fn sync_cursor_activation_environment(theme: &str, size: u32) {
     let effective_theme = sanitize_cursor_theme(theme);
     let size_str = size.to_string();

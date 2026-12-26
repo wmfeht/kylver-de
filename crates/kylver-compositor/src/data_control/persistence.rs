@@ -1,46 +1,31 @@
 // SPDX-License-Identifier: MIT
 
-//! Selection generations, ownership, and in-memory clipboard cache.
 use super::*;
 use transfers::CompletedSnapshot;
 mod polling;
 pub(super) mod transfers;
 
-/// Active ownership state tracked by [`ClipboardPersistenceStore`].
 #[derive(Debug, Clone)]
 enum ActiveClipboardOwner {
-    /// Clipboard is empty or was explicitly cleared by a live client (`set_selection(None)`).
     None,
-    /// Clipboard is currently owned by a live Wayland client (non-sensitive).
     ClientLive {
         generation: u64,
         owner: ClipboardOwnerLiveness,
         snapshot_in_flight: bool,
     },
-    /// Clipboard is currently owned by a Wayland client advertising `x-kde-passwordManagerHint`.
-    ClientSensitive { owner: ClipboardOwnerLiveness },
-    /// Clipboard is currently served directly by [`ClipboardPersistenceStore`] via
-    /// [`SelectionOrigin::CompositorPersisted`].
+    ClientSensitive {
+        owner: ClipboardOwnerLiveness,
+    },
     CompositorPersisted,
-    /// Clipboard was taken over by an external bridge (e.g. XWayland).
     External,
 }
 
-/// Pending snapshot request queued during `SelectionHandler::new_selection` and started in
-/// `KylverState::poll_clipboard_persistence` once Smithay has installed the new selection into
-/// `SeatData`.
 #[derive(Debug, Clone)]
 struct PendingSnapshotRequest {
     generation: u64,
     mimes: Vec<String>,
 }
 
-/// Bounded, race-free, secret-safe compositor-side clipboard persistence store.
-///
-/// Preserves copied clipboard payloads in memory after the owning Wayland client disconnects
-/// (capped at [`MAX_PERSISTED_CLIPBOARD_BYTES`] total / [`MAX_PERSISTED_MIME_BYTES`] per MIME /
-/// [`MAX_PERSISTED_MIMES`] variants), while strictly never reading, caching, or re-publishing any
-/// selection advertising [`PASSWORD_MANAGER_HINT_MIME`].
 pub struct ClipboardPersistenceStore {
     generation: u64,
     active_generation: Arc<AtomicU64>,
@@ -90,7 +75,6 @@ impl std::fmt::Debug for ClipboardPersistenceStore {
 }
 
 impl ClipboardPersistenceStore {
-    /// Creates an empty [`ClipboardPersistenceStore`] with lazy single-worker initialization.
     #[must_use]
     pub fn new() -> Self {
         let (completed_tx_template, completed_rx) = mpsc::channel();
@@ -122,38 +106,31 @@ impl ClipboardPersistenceStore {
         }
     }
 
-    /// Returns the current monotonic selection generation counter.
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// Returns `true` when the active clipboard source advertised [`PASSWORD_MANAGER_HINT_MIME`].
     #[must_use]
     pub const fn is_active_source_sensitive(&self) -> bool {
         self.active_source_sensitive
     }
 
-    /// Returns the total number of bytes currently held in the persistence cache.
     #[must_use]
     pub const fn cached_bytes(&self) -> usize {
         self.cached_total_bytes
     }
 
-    /// Returns the ordered list of MIME types currently cached in memory.
     #[must_use]
     pub fn cached_mimes(&self) -> &[String] {
         &self.cached_mimes
     }
 
-    /// Returns the generation counter associated with the currently cached payloads, if any.
     #[must_use]
     pub const fn cached_generation(&self) -> Option<u64> {
         self.cached_generation
     }
 
-    /// Looks up cached payload bytes for `(generation, mime_type)` with O(1) `Arc` clone (zero
-    /// payload copy on the compositor thread).
     #[must_use]
     pub fn payload_for(&self, generation: u64, mime_type: &str) -> Option<Arc<ZeroingBytes>> {
         if self.active_source_sensitive || self.cached_generation != Some(generation) {
@@ -170,7 +147,6 @@ impl ClipboardPersistenceStore {
         ))
     }
 
-    /// Bumps the monotonic generation and synchronizes the shared worker cancellation atomic.
     fn bump_generation(&mut self) -> u64 {
         self.generation = self.generation.saturating_add(1);
         self.active_generation
@@ -178,9 +154,6 @@ impl ClipboardPersistenceStore {
         self.generation
     }
 
-    /// Drops all cached [`ZeroingBytes`] handles (zeroing every unshared buffer immediately in
-    /// place via [`ZeroingBytes::drop`], and any in-flight writer handle as soon as its write
-    /// finishes) and clears all cached MIME entries.
     pub fn clear_and_zero(&mut self) {
         self.cached_payloads.clear();
         self.cached_mimes.clear();
@@ -208,8 +181,6 @@ impl ClipboardPersistenceStore {
         self.active_primary_owner = owner;
     }
 
-    /// Returns `true` when an async snapshot, pending dead-owner promotion/clear, or post-unlock
-    /// clipboard action is in flight and event-loop backends should poll promptly.
     #[must_use]
     pub fn has_pending_async_work(&self) -> bool {
         self.pending_snapshot.is_some()
@@ -236,8 +207,6 @@ impl ClipboardPersistenceStore {
         }
     }
 
-    /// Handles a new client-owned Wayland clipboard selection (`Some(mimes)`) or an explicit
-    /// client clear (`None`) while unlocked.
     pub fn on_client_clipboard_selection(&mut self, offered_mimes: Option<&[String]>) {
         self.on_client_clipboard_selection_with_owner(
             offered_mimes,
@@ -295,8 +264,6 @@ impl ClipboardPersistenceStore {
         };
     }
 
-    /// Notifies the store that an external selection bridge (such as XWayland) took over the
-    /// clipboard selection.
     pub fn on_external_selection_taken_over(&mut self, sensitive: bool) {
         let _ = self.bump_generation();
         self.pending_snapshot = None;
@@ -307,8 +274,6 @@ impl ClipboardPersistenceStore {
         self.active_owner = ActiveClipboardOwner::External;
     }
 
-    /// Notifies the store that an external selection bridge (such as XWayland) cleared its own
-    /// clipboard selection or disconnected while owning it.
     pub fn on_external_selection_cleared(&mut self) {
         if matches!(self.active_owner, ActiveClipboardOwner::External) {
             self.active_source_sensitive = false;
@@ -316,19 +281,10 @@ impl ClipboardPersistenceStore {
         }
     }
 
-    /// Notifies the store that an external selection bridge (such as XWayland) took over the
-    /// primary selection so a previously owning Wayland client disconnecting cannot clear it.
     pub fn on_external_primary_selection_taken_over(&mut self) {
         self.active_primary_owner = None;
     }
 
-    /// Stores validated compositor-published payloads under a fresh generation.
-    ///
-    /// Returns `Some((generation, mimes))` on success, or `None` (zeroing rejected buffers) if
-    /// `payloads` is empty, contains [`PASSWORD_MANAGER_HINT_MIME`], exceeds
-    /// [`MAX_PERSISTED_MIMES`], contains any empty or duplicate MIME name, contains any empty
-    /// payload entry, contains any single MIME exceeding [`MAX_PERSISTED_MIME_BYTES`] (`8 MiB`),
-    /// or exceeds [`MAX_PERSISTED_CLIPBOARD_BYTES`] (`16 MiB`) total.
     pub fn store_compositor_payloads(
         &mut self,
         mut payloads: Vec<(String, Vec<u8>)>,
@@ -358,10 +314,6 @@ impl ClipboardPersistenceStore {
         Some((generation, mimes))
     }
 
-    /// Applies bounded size and count limits (`<= MAX_PERSISTED_MIMES`, `<= MAX_PERSISTED_MIME_BYTES`,
-    /// `<= MAX_PERSISTED_CLIPBOARD_BYTES`) and ingests a completed snapshot for `generation`.
-    ///
-    /// Returns `true` when the snapshot matched the active generation and was stored.
     pub fn ingest_bounded_snapshot(
         &mut self,
         generation: u64,
@@ -415,10 +367,6 @@ impl ClipboardPersistenceStore {
         true
     }
 
-    /// Suspends clipboard persistence state on entering a locked session: cancels any in-flight
-    /// snapshot, preserves `active_source_sensitive = true` across lock/unlock when tainted
-    /// (wiping cache and disabling restore), and retains any non-sensitive cached snapshot solely
-    /// in memory for post-unlock restoration.
     pub fn on_session_locked(&mut self) {
         self.pending_snapshot = None;
         self.pending_promotion_generation = None;
@@ -453,9 +401,6 @@ impl ClipboardPersistenceStore {
         }
     }
 
-    /// Marks that a selection was attempted via a non-data-control path (e.g. `wl_data_device`)
-    /// while the session was locked and must be cleared from Smithay's `SeatData` before flushing
-    /// clients.
     pub fn note_locked_selection_attempt(&mut self, target: SelectionTarget, sensitive: bool) {
         if sensitive {
             let _ = self.bump_generation();

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! IME activation, popup placement, overlay compositing and hotkey priority.
 use crate::harness::*;
 use kylver_compositor::{
     backend::scene::{StageBRenderOptions, StageBSceneHost},
@@ -43,7 +42,7 @@ pub(super) fn check_popup_and_key_routing(mut server: Server) {
     let (content, origin) = check_position(&server, editor.id);
     check_edge_clamping(&mut server, &mut editor, &mut im_cli, content);
     // 6. Verify Layer 8.5 IME popup composites ABOVE `PanelLayer::Overlay` (and drops out of
-    //    Direct Scanout) using the live Stage B Vulkan/`wgpu` (`llvmpipe`) scene compositor.
+    //    Direct Scanout) using the live Vulkan/`wgpu` (`llvmpipe`) scene compositor.
     let vk_ctx =
         VulkanHostContext::new_headless_fallback().expect("headless llvmpipe VulkanHostContext");
     let mut panel_host = MemfdPanelHost::new_internal_texture(vk_ctx);

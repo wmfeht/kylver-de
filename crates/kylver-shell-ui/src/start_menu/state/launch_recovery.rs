@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Capture, restore, and recover failed program, terminal, and file launches.
-
 use std::path::PathBuf;
 
 use kylver_services::launcher::RecentFilesStatus;

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Launcher commands, app and file actions, clipboard and command history.
-
 use std::path::Path;
 
 use kylver_protocol::ipc::CaptureEventPayload;

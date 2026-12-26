@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! `wp_image_description_creator_params_v1`, `wp_image_description_creator_icc_v1`,
-//! `wp_image_description_v1`, `wp_image_description_info_v1`, and
-//! `wp_image_description_reference_v1` dispatch handlers.
-
 use std::fs::File;
 use std::io::Seek;
 use std::os::unix::fs::FileExt;
@@ -41,32 +37,22 @@ use super::types::{
     desc_id_v1, nits_to_u32, nits_to_u32_10000, split_desc_id, xy_to_i32_million,
 };
 
-/// Lifecycle state stored inside each `wp_image_description_v1` object.
 #[derive(Clone, Debug)]
 pub enum ImageDescState {
-    /// Not yet ready (no `ready`/`ready2` delivered yet).
     NotReady,
-    /// Creation failed with `failed(cause, msg)`; only `destroy` is permitted.
     Failed,
-    /// Ready immutable image description carrying its monotonic ID and info-permission flag.
     Ready {
-        /// Monotonic non-zero 64-bit identity.
         id: u64,
-        /// Full color description payload (copy semantics on destroy).
         desc: SurfaceColorDescription,
-        /// Whether `get_information` is allowed (true only for output/preferred descriptions).
         allow_info: bool,
     },
 }
 
-/// User data attached to each `wp_image_description_v1`.
 #[derive(Debug)]
 pub struct ImageDescData {
-    /// Current state of this description handle.
     pub state: ImageDescState,
 }
 
-/// Mutable builder state attached to each `wp_image_description_creator_params_v1`.
 #[derive(Debug, Default)]
 pub struct ParamsBuilder {
     version: u32,
@@ -79,14 +65,12 @@ pub struct ParamsBuilder {
     max_fall: Option<u32>,
 }
 
-/// User data attached to each `wp_image_description_creator_params_v1`.
 #[derive(Debug)]
 pub struct ImageDescCreatorData {
     builder: Mutex<ParamsBuilder>,
 }
 
 impl ImageDescCreatorData {
-    /// Creates a new parametric image description builder scoped to bound protocol `version`.
     #[must_use]
     pub fn new(version: u32) -> Self {
         Self {
@@ -808,7 +792,6 @@ fn send_description_info(info: &WpImageDescriptionInfoV1, desc: &SurfaceColorDes
     }
 }
 
-/// Ensures Windows-scRGB default description matches `color-management-v1.xml:481-505`.
 pub(super) const fn windows_scrgb_desc() -> SurfaceColorDescription {
     SurfaceColorDescription {
         transfer: SurfaceTransferFunction::ExtLinear,
@@ -829,7 +812,6 @@ pub(super) const fn windows_scrgb_desc() -> SurfaceColorDescription {
     }
 }
 
-/// Ensures Windows-BT.2100 default description matches `color-management-v1.xml:608-619`.
 pub(super) const fn windows_bt2100_desc() -> SurfaceColorDescription {
     SurfaceColorDescription {
         transfer: SurfaceTransferFunction::St2084Pq,

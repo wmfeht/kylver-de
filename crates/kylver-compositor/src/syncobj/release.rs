@@ -16,12 +16,8 @@ use tracing::warn;
 
 type ReleaseSignalFn = Box<dyn FnOnce() -> io::Result<()> + Send + 'static>;
 
-/// Release-point signaling target stored inline for [`DrmSyncPoint`] (zero heap allocations)
-/// or boxed for custom test/callback callers.
 enum ReleaseSignaler {
-    /// Direct DRM syncobj timeline point signaled via ioctl with zero heap allocation.
     DrmPoint(DrmSyncPoint),
-    /// Custom callback invoked once when the release fence completes or on fail-safe drop.
     Callback(ReleaseSignalFn),
 }
 
@@ -34,15 +30,6 @@ impl ReleaseSignaler {
     }
 }
 
-/// Non-blocking watcher that signals a client's [`DrmSyncPoint`] release timeline point as soon as
-/// an in-flight compositor `SYNC_FD` becomes readable (`POLLIN`).
-///
-/// Implements [`calloop::EventSource`] for zero-latency event-driven signaling, and also exposes
-/// [`Self::poll_and_signal`] for frame-start polling in non-calloop backends.
-///
-/// Dropping a [`PendingReleaseSync`] before its `SYNC_FD` becomes ready automatically invokes the
-/// release signaler as a fail-safe so waiting Wayland clients never deadlock on shutdown, unwind,
-/// or removal from an event loop.
 pub struct PendingReleaseSync {
     signaler: Option<ReleaseSignaler>,
     source: Option<Generic<OwnedFd>>,
@@ -59,8 +46,6 @@ impl fmt::Debug for PendingReleaseSync {
 }
 
 impl PendingReleaseSync {
-    /// Creates a new [`PendingReleaseSync`] watching `sync_fd` for `release_point` with zero heap
-    /// allocations.
     #[must_use]
     pub fn new(release_point: DrmSyncPoint, sync_fd: OwnedFd) -> Self {
         Self {
@@ -70,8 +55,6 @@ impl PendingReleaseSync {
         }
     }
 
-    /// Creates a new [`PendingReleaseSync`] watching `sync_fd` and invoking `on_signal` once when
-    /// the fence becomes ready (or on [`Drop`] / [`Self::signal_now`] as a deadlock fail-safe).
     #[must_use]
     pub fn with_callback<F>(sync_fd: OwnedFd, on_signal: F) -> Self
     where
@@ -84,29 +67,15 @@ impl PendingReleaseSync {
         }
     }
 
-    /// Returns `true` once the release point has been signaled.
     #[must_use]
     pub const fn is_signaled(&self) -> bool {
         self.signaled
     }
 
-    /// Performs a non-blocking poll on the underlying `SYNC_FD`, signaling the release point if the
-    /// GPU fence has completed.
-    ///
-    /// Returns `Ok(true)` if the release point is now signaled (either previously or on this call),
-    /// or `Ok(false)` if the fence is still pending.
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if `poll(2)` or signaling the release point fails.
     pub fn poll_and_signal(&mut self) -> io::Result<bool> {
         self.wait_and_signal(0)
     }
 
-    /// Waits up to `timeout_ms` milliseconds for the `SYNC_FD` to become ready and signals the
-    /// release point if it completes within the timeout.
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if `poll(2)` or signaling the release point fails.
     pub fn wait_and_signal(&mut self, timeout_ms: u32) -> io::Result<bool> {
         if self.signaled {
             return Ok(true);
@@ -121,11 +90,6 @@ impl PendingReleaseSync {
         Ok(false)
     }
 
-    /// Immediately signals the release point regardless of `SYNC_FD` readiness (for teardown or
-    /// `GPU_LOST` recovery so waiting clients never deadlock).
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if signaling the release point fails.
     pub fn signal_now(&mut self) -> io::Result<()> {
         if !self.signaled {
             self.signaled = true;
@@ -136,8 +100,6 @@ impl PendingReleaseSync {
         Ok(())
     }
 
-    /// Converts an unsignaled [`PendingReleaseSync`] into a flat [`QueuedReleaseSync`] entry
-    /// without heap allocation, disarming `self`'s fail-safe [`Drop`].
     fn into_queued(mut self) -> Option<QueuedReleaseSync> {
         if self.signaled {
             return None;
@@ -231,8 +193,6 @@ impl EventSource for PendingReleaseSync {
     }
 }
 
-/// Flat queue entry stored inline inside [`PendingReleaseSyncQueue`] without `calloop::Generic`,
-/// `Arc`, or `Box` overhead on the DRM explicit-sync hot path.
 struct QueuedReleaseSync {
     sync_fd: OwnedFd,
     signaler: Option<ReleaseSignaler>,
@@ -277,18 +237,12 @@ impl Drop for QueuedReleaseSync {
     }
 }
 
-/// Non-blocking queue of in-flight explicit-sync release entries polled at frame start.
-///
-/// Stores flat `(DrmSyncPoint, OwnedFd)` entries directly inside a reusable [`Vec`] so steady-state
-/// composited frames incur zero per-frame heap allocations. Dropping the queue fail-safe signals
-/// any remaining un-signaled release points so clients never deadlock.
 #[derive(Debug, Default)]
 pub struct PendingReleaseSyncQueue {
     pending: Vec<QueuedReleaseSync>,
 }
 
 impl PendingReleaseSyncQueue {
-    /// Creates an empty [`PendingReleaseSyncQueue`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -296,16 +250,12 @@ impl PendingReleaseSyncQueue {
         }
     }
 
-    /// Enqueues a [`PendingReleaseSync`] watcher by moving its `SYNC_FD` and signaler into a flat
-    /// queue entry (no-op if already signaled).
     pub fn push(&mut self, pending: PendingReleaseSync) {
         if let Some(entry) = pending.into_queued() {
             self.pending.push(entry);
         }
     }
 
-    /// Directly enqueues a flat `(release_point, sync_fd)` entry with zero per-frame heap
-    /// allocations (once the backing [`Vec`] reaches steady-state capacity).
     pub fn push_sync_point(&mut self, release_point: DrmSyncPoint, sync_fd: OwnedFd) {
         self.pending.push(QueuedReleaseSync {
             sync_fd,
@@ -313,15 +263,6 @@ impl PendingReleaseSyncQueue {
         });
     }
 
-    /// Bridges a compositor release `SYNC_FD` into `release_point` without blocking or allocating.
-    ///
-    /// If `sync_fd` is already signaled, `release_point` is signaled immediately and `Ok(true)` is
-    /// returned. Otherwise `(release_point, sync_fd)` is pushed directly onto this queue as a flat
-    /// entry and `Ok(false)` is returned.
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if polling `sync_fd` or immediately signaling `release_point`
-    /// fails.
     pub fn enqueue_release_sync_file(
         &mut self,
         release_point: DrmSyncPoint,
@@ -335,8 +276,6 @@ impl PendingReleaseSyncQueue {
         Ok(false)
     }
 
-    /// Non-blockingly polls all queued watchers, signaling any completed release timeline points
-    /// and removing them from the queue. Returns the number of release points retired.
     pub fn poll_completed(&mut self) -> usize {
         if self.pending.is_empty() {
             return 0;
@@ -361,8 +300,6 @@ impl PendingReleaseSyncQueue {
         retired
     }
 
-    /// Immediately signals all remaining release points and clears the queue (used on compositor
-    /// shutdown or `GPU_LOST` recovery).
     pub fn signal_all_and_clear(&mut self) {
         for mut item in self.pending.drain(..) {
             if let Err(err) = item.signal_now() {
@@ -371,13 +308,11 @@ impl PendingReleaseSyncQueue {
         }
     }
 
-    /// Returns the number of in-flight release fences awaiting GPU completion.
     #[must_use]
     pub fn len(&self) -> usize {
         self.pending.len()
     }
 
-    /// Returns `true` if no release fences are pending.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()

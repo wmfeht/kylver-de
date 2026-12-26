@@ -78,9 +78,6 @@ impl Drop for ConvData {
     }
 }
 
-/// Zeroizes `ConvData::password` strictly through `UnsafeCell::get` while `PamHandle` is still
-/// live so `appdata_ptr` provenance stays valid for subsequent PAM calls (`pam_acct_mgmt`,
-/// `pam_end`).
 #[expect(
     unsafe_code,
     reason = "mutating UnsafeCell<ConvData> between synchronous libpam calls preserves appdata_ptr provenance"
@@ -113,11 +110,6 @@ impl Drop for PamHandleGuard {
     }
 }
 
-/// RAII guard for the `libc::calloc`-allocated `PamResponse` array inside `pam_conv_callback`.
-///
-/// Zeroizes and frees any allocated response strings on both early error returns and panic
-/// unwinds unless explicitly disarmed via [`Self::into_raw`] right before handing ownership to
-/// Linux-PAM.
 struct RespArrayGuard {
     ptr: *mut PamResponse,
     count: usize,
@@ -146,8 +138,6 @@ impl Drop for RespArrayGuard {
     }
 }
 
-/// Allocates a NUL-terminated C string via `libc::malloc` because Linux-PAM frees
-/// `pam_response.resp` with C `free()`.
 #[expect(
     unsafe_code,
     reason = "PAM contract requires response strings to be heap-allocated with C malloc/calloc"
@@ -172,7 +162,6 @@ fn alloc_c_bytes(bytes: &[u8]) -> Option<*mut c_char> {
     Some(raw.cast::<c_char>())
 }
 
-/// Zeroizes and frees any partially constructed `PamResponse` array on conversation failure.
 #[expect(
     unsafe_code,
     reason = "cleaning up C malloc/calloc buffers allocated inside pam_conv on error"

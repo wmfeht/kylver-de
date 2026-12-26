@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Touchscreen event handling (`wl_touch`), direct-contact & DnD-drop focus arbitration, and
-//! absolute output coordinate mapping on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{Action, CloseOverviewMode, Rect, WindowId};
@@ -37,7 +34,6 @@ impl KylverState {
         self.active_touch_locations.get(&slot).copied()
     }
 
-    /// Resolves an optional Wayland output connector mapping for a touchscreen or tablet device.
     pub(super) fn resolve_mapped_output<'a>(
         &'a self,
         device_ctx: Option<&'a InputDeviceContext>,
@@ -56,10 +52,6 @@ impl KylverState {
             })
     }
 
-    /// Maps a normalized `[0.0..=1.0]` absolute input coordinate `(norm_x, norm_y)` (in physical
-    /// panel axes) into global logical compositor coordinates for an output with `logical_rect`
-    /// and `transform` (`Normal`, `_90`, `_180`, `_270`, `Flipped`, `Flipped90`, `Flipped180`,
-    /// `Flipped270`).
     #[must_use]
     pub(crate) fn map_normalized_point_to_output(
         norm_x: f64,
@@ -83,9 +75,6 @@ impl KylverState {
             .into()
     }
 
-    /// Maps an [`AbsolutePositionEvent`] into global logical compositor coordinates, honoring an
-    /// optional `mapped_output` connector name and the target output's [`Transform`] (rotation /
-    /// flip), otherwise targeting the focused or primary independent output.
     pub(super) fn map_absolute_event_to_logical<B: InputBackend, E: AbsolutePositionEvent<B>>(
         &self,
         event: &E,
@@ -144,8 +133,6 @@ impl KylverState {
         }
     }
 
-    /// Focuses the touched or stylus-tapped managed window or `OnDemand` shell panel during an
-    /// unlocked interaction, honoring modal redirects and exclusive shell keyboard panels.
     pub(super) fn focus_surface_on_direct_contact(
         &mut self,
         pos: Point<f64, Logical>,
@@ -164,8 +151,6 @@ impl KylverState {
         }
     }
 
-    /// Synchronizes focused output and managed window focus after a completed drag-and-drop drop
-    /// at `pos` (once the DnD grab has unwound so pointer/touch handle locks are no longer held).
     pub(super) fn focus_after_dnd_drop(&mut self, pos: Point<f64, Logical>, serial: Serial) {
         let blocked = self.core.is_locked()
             || self.core.is_overview_active()
@@ -303,9 +288,6 @@ impl KylverState {
         self.sync_pointer_focus_if_changed(delivery.time_msec);
     }
 
-    /// Delivers a logical `wl_touch` contact-down event at `pos`, enforcing lock-screen isolation,
-    /// overview isolation, multi-finger grab attribution, focus updates, slot tracking, and
-    /// `xdg_activation_v1` input serial recording strictly for the actual receiving client.
     pub fn handle_touch_down(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, time_msec: u32) {
         self.notify_user_activity(Instant::now());
         let delivery = TouchDownDelivery {
@@ -344,8 +326,6 @@ impl KylverState {
         self.deliver_touch_down_to_target(target, origin, delivery);
     }
 
-    /// Delivers a logical `wl_touch` motion event at `pos` for `slot`, enforcing lock-screen
-    /// isolation so pre-lock contacts can never leak motion to background windows.
     pub fn handle_touch_motion(
         &mut self,
         slot: TouchSlot,
@@ -382,8 +362,6 @@ impl KylverState {
         );
     }
 
-    /// Delivers a `wl_touch` contact-up event for `slot`, dropping non-lock-surface slots safely
-    /// while locked.
     pub fn handle_touch_up(&mut self, slot: TouchSlot, time_msec: u32) {
         self.notify_user_activity(Instant::now());
         let prev = self.active_touch_points.remove(&slot);
@@ -416,13 +394,10 @@ impl KylverState {
         }
     }
 
-    /// Cancels active `wl_touch` sessions and clears tracked contact slots.
     pub fn handle_touch_cancel(&mut self, _slot: TouchSlot) {
         self.cancel_active_touches();
     }
 
-    /// Emits `wl_touch::frame` to finalize the current batch of touch events, suppressing frames
-    /// while locked unless a lock-surface touch event occurred since lock entry.
     pub fn handle_touch_frame(&mut self) {
         if self.core.is_locked() && !std::mem::take(&mut self.lock_touch_frame_pending) {
             return;

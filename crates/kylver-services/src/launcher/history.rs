@@ -169,10 +169,6 @@ impl LauncherHistoryData {
         Self { entries }
     }
 
-    /// Serializes history state into the versioned JSON payload.
-    ///
-    /// # Errors
-    /// Returns [`io::Error`] if JSON serialization fails.
     pub fn to_json_bytes(&self) -> io::Result<Vec<u8>> {
         serde_json::to_vec(&StoredHistory {
             version: LAUNCHER_HISTORY_VERSION,

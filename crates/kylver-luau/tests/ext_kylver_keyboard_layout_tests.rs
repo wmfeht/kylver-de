@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Integration tests for the bundled `kylver.keyboard-layout` `--!strict` Luau extension
-//! (`WP-08-10`): manifest & capability validation, single-layout auto-hide & `always_show`,
-//! multi-layout XKB display & live `compositor.keyboard_layout_changed` updates, Fcitx5 IME
-//! precedence (`あ`/`한`/`拼`/`注`) with `accent` tint, horizontal & vertical bar rendering,
-//! left/secondary click routing for both `click_action = "cycle"` and `"panel"`, `toggle_panel`
-//! `res.visible` sync & multi-monitor tracking without synthetic `"primary"` keys, quick-switcher
-//! popup card selection (`set_xkb_layout(0-based idx)` and `set_im(name)`), and IPC commands.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

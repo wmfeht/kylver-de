@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Integration tests validating all 23 bundled `--!strict` `.luau` shell extensions under
-//! `extensions/` against a realistic Kylver mock [`HostBridge`].
-
 use std::{
     path::{Component, Path, PathBuf},
     sync::Arc,

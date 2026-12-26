@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Internal staging slot state and ring allocation policy.
 use super::{AsyncCaptureReadback, CapturePixelFormat, VulkanHostContext, create_staging_buffer};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};

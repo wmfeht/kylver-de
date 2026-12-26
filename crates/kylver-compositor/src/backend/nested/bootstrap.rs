@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Start the host window, GPU and session, with ordered cleanup on startup and loop failure.
-
 use super::{
     NestedEvent, NestedInputAdapter, SsdButtonTracker,
     dpms::Standby,
@@ -33,8 +31,6 @@ use winit::{
     window::{Window, WindowAttributes, WindowId as WinitWindowId},
 };
 
-/// One-shot `winit` [`ApplicationHandler`] used during startup to create the nested window inside
-/// [`ApplicationHandler::resumed`] without deprecated `EventLoop::create_window`.
 struct WindowBootstrap {
     attrs: Option<WindowAttributes>,
     window: Option<Result<Arc<Window>, String>>,
@@ -250,11 +246,6 @@ impl NestedBackend {
     }
 }
 
-/// Runs the nested `winit` + `wgpu::Surface` Stage B development compositor on the current thread.
-///
-/// # Errors
-/// Returns an error if the `winit` event loop/window, [`kylver_gpu::VulkanHostContext`], `wgpu::Surface`,
-/// [`crate::backend::scene::StageBSceneHost`], Wayland display/socket, or `GPU_LOST` recovery fails.
 pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut backend = NestedBackend::start(&config)?;
     let result = backend.run_loop();

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Create and tear down per-output surfaces and their backends.
-
 use super::*;
 
 pub(super) struct RuneTarget {

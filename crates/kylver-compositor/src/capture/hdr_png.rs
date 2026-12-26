@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Dual HDR10 (16-bit PQ BT.2020 PNG 3 with `cICP`/`mDCV`/`cLLI`) and P99.9 outlier-immune
-//! tone-mapped SDR companion PNG encoding.
-
 use std::path::{Path, PathBuf};
 
 use kylver_core::hdr::{
@@ -12,14 +9,10 @@ use kylver_core::hdr::{
 use kylver_gpu::{CaptureReadbackF16Result, CaptureReadbackResult, f16_to_f32};
 use kylver_tokens::hdr::{ScreenshotColorMode, SdrEotfMode};
 
-/// Number of logarithmic luminance histogram bins covering `1.0..=10_000.0` cd/m².
 const HISTOGRAM_BINS: usize = 256;
-/// Upper luminance bound encoded by ST 2084 PQ (cd/m²).
 const PQ_MAX_NITS: f32 = 10_000.0;
-/// BT.2020 relative luminance weights.
 const BT2020_LUMA: [f32; 3] = [0.262_700_2, 0.677_998_1, 0.059_301_7];
 
-/// Metadata driving dual HDR+SDR screenshot PNG encoding on a background worker thread.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct HdrScreenshotParams {
     pub(super) mode: ScreenshotColorMode,
@@ -29,15 +22,12 @@ pub(super) struct HdrScreenshotParams {
     pub(super) display_min_nits: f32,
 }
 
-/// Output paths and optional clipboard PNG bytes produced by [`encode_hdr_screenshot_pair`].
 pub(super) struct EncodedHdrScreenshot {
     pub(super) path: PathBuf,
     pub(super) hdr_path: Option<PathBuf>,
     pub(super) clipboard_png: Option<Vec<u8>>,
 }
 
-/// Derives the `<stem>-hdr.<ext>` companion path, appending `-hdr` unconditionally so stems
-/// already ending in `-hdr` never collide with the SDR path in `ScreenshotColorMode::Both`.
 #[must_use]
 pub(super) fn hdr_companion_path(save_path: &Path) -> PathBuf {
     let parent = save_path.parent().unwrap_or_else(|| Path::new(""));
@@ -52,7 +42,6 @@ pub(super) fn hdr_companion_path(save_path: &Path) -> PathBuf {
     parent.join(format!("{stem}-hdr.{ext}"))
 }
 
-/// Encodes HDR (and/or SDR companion) PNG byte buffers and writes them to disk.
 pub(super) fn encode_hdr_screenshot_pair(
     save_path: PathBuf,
     f16_frame: &CaptureReadbackF16Result,
@@ -226,9 +215,6 @@ fn analyze_f16_luminance(
     }
 }
 
-/// Encodes linear optical BT.2020 `f16` pixels into a 16-bit RGBA ST 2084 PQ BT.2020 PNG 3
-/// carrying `cICP` (`[9, 16, 0, 1]`), `mDCV` (BT.2020 primaries + display peak/min), and `cLLI`
-/// (`MaxCLL`/`MaxFALL` in `0.0001 cd/m²` units per PNG 3 spec).
 fn encode_hdr_pq16_png(
     frame: &CaptureReadbackF16Result,
     params: HdrScreenshotParams,
@@ -319,8 +305,6 @@ fn nits_to_png_u32(nits: f32) -> u32 {
         .clamp(0.0, f64::from(u32::MAX)) as u32
 }
 
-/// Luminance-preserving BT.2020 -> Rec.709 gamut compression matching
-/// `kylver-gpu/src/shaders/hdr_common.wgsl:131-154`.
 fn bt2020_to_rec709_clamped(rgb_2020: [f32; 3], to_709: [[f32; 3]; 3]) -> [f32; 3] {
     let y = (rgb_2020[0] * BT2020_LUMA[0]
         + rgb_2020[1] * BT2020_LUMA[1]
@@ -356,8 +340,6 @@ fn bt2020_to_rec709_clamped(rgb_2020: [f32; 3], to_709: [[f32; 3]; 3]) -> [f32; 
     ]
 }
 
-/// Tone-maps linear optical BT.2020 `f16` pixels into 8-bit Rec.709 RGBA using P99.9-driven
-/// BT.2390 EETF, luminance-preserving gamut compression, and inverse-matched `sdr_oetf`.
 #[must_use]
 pub(super) fn tonemap_f16_to_sdr_rgba8(
     frame: &CaptureReadbackF16Result,

@@ -9,7 +9,6 @@ use std::os::fd::OwnedFd;
 
 type Signal = (SlotToken, vk::Semaphore);
 
-/// Tokens follow wait order, with the optional signal token last.
 pub(super) struct SyncBatch {
     pub(super) tokens: Vec<SlotToken>,
     pub(super) wait_sems: Vec<vk::Semaphore>,
@@ -159,8 +158,6 @@ impl ExplicitSyncPool {
         }
     }
 
-    /// Remove unconsumed semaphores before another submit. On unwind there is no submission
-    /// index, so consumed handles must remain unfenced until device teardown.
     fn finish_staged(
         &mut self,
         queue: &wgpu::Queue,
@@ -229,9 +226,6 @@ pub(super) fn submit_plain(
     }
 }
 
-/// RAII guard that removes any unconsumed staged semaphores from `wgpu_hal::vulkan::Queue` (and
-/// cleans up their tracker state) if `wgpu::Queue::submit` or its `command_buffers` iterator
-/// unwinds before normal post-submit cleanup runs.
 pub(super) struct StagedQueueSemaphoresGuard<'a> {
     pool: &'a mut ExplicitSyncPool,
     queue: &'a wgpu::Queue,
@@ -268,8 +262,6 @@ impl Drop for StagedQueueSemaphoresGuard<'_> {
     }
 }
 
-/// Stages binary Vulkan wait and optional signal semaphores directly onto `wgpu_hal::vulkan::Queue`
-/// so the immediately following `wgpu::Queue::submit` executes them in the same `vkQueueSubmit`.
 #[expect(
     unsafe_code,
     reason = "staging explicit-sync wait/signal semaphores onto wgpu_hal::vulkan::Queue requires unsafe wgpu::Queue::as_hal"
@@ -293,9 +285,6 @@ pub(super) fn stage_wgpu_queue_semaphores(
     true
 }
 
-/// Removes any staged semaphores that were NOT consumed by the preceding `wgpu::Queue::submit`,
-/// returning `(removed_waits, removed_signal)` where `true` indicates a semaphore remained queued
-/// and was removed cleanly.
 #[expect(
     unsafe_code,
     reason = "checking and removing unconsumed explicit-sync semaphores from wgpu_hal::vulkan::Queue requires unsafe wgpu::Queue::as_hal"

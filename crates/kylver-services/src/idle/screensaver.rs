@@ -2,12 +2,6 @@
 
 use super::*;
 
-/// Returns the vanishing D-Bus unique bus name (`Some(":1.42")`) when a
-/// `org.freedesktop.DBus.NameOwnerChanged` signal reports that a client connection exited.
-///
-/// Well-known bus name releases (such as `org.mpris.MediaPlayer2.firefox` transitioning to an
-/// empty new owner while `:1.42` remains connected) return `None` so live application inhibit
-/// leases are never spuriously purged.
 #[must_use]
 pub fn disconnected_unique_owner<'a>(
     name: &'a str,
@@ -163,8 +157,6 @@ impl IdleService {
         true
     }
 
-    /// Exports `org.freedesktop.ScreenSaver` on an explicit D-Bus [`Connection`] and monitors
-    /// `org.freedesktop.DBus.NameOwnerChanged` until `running` turns `false` or the stream closes.
     pub async fn run_screensaver_dbus_loop(
         &self,
         conn: Connection,

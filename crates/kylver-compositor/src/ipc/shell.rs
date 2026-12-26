@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shell relay, timeouts and decoding of reply envelopes.
-
 use std::time::Duration;
 
 use kylver_protocol::ipc::{ControlResponse, SyncCommand, is_long_running_bluetooth_dispatch};
@@ -11,23 +9,16 @@ use crate::{
     shell_protocol::ShellCommandReply, shell_supervisor::ShellOwnershipMode, state::KylverState,
 };
 
-/// Bounded server-side timeout waiting for `kylver_shell_manager_v1.shell_reply` so `kylverctl`
-/// receives a clean JSON error before its client socket read timeout expires.
 pub(super) const SHELL_REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// Extended server-side reply timeout for relayed `ControlRequest::Sync` passes, which may
-/// evaluate multiple `.luau` reducers, write config files, and run `gsettings`/reload hooks.
 pub(super) const SYNC_SHELL_REPLY_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(super) const BLUETOOTH_SHELL_REPLY_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(super) const SHELL_RESTART_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// Reserved internal `kylver_shell_v1.shell_command` target used to relay `ControlRequest::Sync`
-/// commands to `kylver-shell`'s `SyncService`.
 pub(super) const SYNC_SHELL_COMMAND_TARGET: &str = "__kylver_sync__";
 
-/// Action string paired with [`SYNC_SHELL_COMMAND_TARGET`] on `kylver_shell_v1.shell_command`.
 pub(super) const SYNC_SHELL_COMMAND_ACTION: &str = "sync";
 
 fn is_control_response_envelope(obj: &serde_json::Map<String, serde_json::Value>) -> bool {

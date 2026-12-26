@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Native monitor configuration persistence (`~/.config/kylver/monitors.toml`) and live output
-//! reconfiguration descriptors for `kylver-compositor`.
-
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -16,91 +13,57 @@ use tracing::warn;
 
 pub mod reflow;
 
-/// Default relative path under `$XDG_CONFIG_HOME` / `~/.config`.
 const MONITORS_CONFIG_REL: &str = "kylver/monitors.toml";
 
 static NEXT_MONITORS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Persisted display configuration for a single Wayland/DRM output connector.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedMonitorConfig {
-    /// Connector name (e.g. `"DP-1"`, `"HDMI-A-1"`, `"eDP-1"`).
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// Physical mode width in pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
-    /// Physical mode height in pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
-    /// Refresh rate in millihertz (e.g. `144_000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_mhz: Option<u32>,
-    /// Fractional scale numerator in 1/120th units (`120` = 1.0x, `150` = 1.25x, `240` = 2.0x).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_120: Option<u32>,
-    /// Quarter-turn rotation (`0` = 0°, `1` = 90°, `2` = 180°, `3` = 270°).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<u8>,
-    /// Logical X layout position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<i32>,
-    /// Logical Y layout position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
-    /// Optional mirrored target connector name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_of: Option<String>,
-    /// Optional enabled flag (`Some(false)` keeps the connected output disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    /// Optional EDID serial fingerprint used as a fallback lookup key when connector numbering
-    /// changes across dock/MST reconnects (e.g. `DP-3` vs `DP-5`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
-    /// Asynchronous page-flip (tearing) policy for this output (`"off"`, `"fullscreen"`, or
-    /// `"always"`; defaults to `"off"`).
     #[serde(default)]
     pub tearing: TearingPolicy,
-    /// Variable Refresh Rate (VRR / Adaptive Sync) mode for this output (`"off"`,
-    /// `"fullscreen_only"`, or `"on"`; defaults to `"off"`).
     #[serde(default)]
     pub vrr: VrrMode,
-    /// Whether binary per-output 10-bit PQ HDR mode is confirmed enabled (defaults to `false`).
     #[serde(default)]
     pub hdr: bool,
 }
 
-/// Live output reconfiguration request queued on [`crate::state::KylverState`] for the active
-/// backend (`drm` or `nested`) to apply atomically.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingOutputChange {
-    /// Target connector name.
     pub name: String,
-    /// Target physical width in pixels.
     pub width: u32,
-    /// Target physical height in pixels.
     pub height: u32,
-    /// Target refresh rate in millihertz.
     pub refresh_mhz: u32,
-    /// Target fractional scale in 1/120th units.
     pub scale_120: u32,
-    /// Target quarter-turn rotation (`0..=3`).
     pub transform: u8,
-    /// Target logical X coordinate.
     pub x: i32,
-    /// Target logical Y coordinate.
     pub y: i32,
-    /// Whether this output head should be enabled (`false` disables CRTC/scanout).
     pub enabled: bool,
-    /// Optional mirrored target connector name (`None` clears mirroring).
     pub mirror_of: Option<String>,
-    /// Target Variable Refresh Rate (VRR / Adaptive Sync) mode.
     pub vrr: VrrMode,
-    /// Target asynchronous page-flip (tearing) policy for this output.
     pub tearing: TearingPolicy,
-    /// Target binary HDR mode for this output.
     pub hdr: bool,
 }
 
@@ -147,8 +110,6 @@ struct MonitorsFile {
     monitors: Vec<SavedMonitorConfig>,
 }
 
-/// Manages reading and writing `~/.config/kylver/monitors.toml` using serial-first in-memory
-/// `Vec` entries (100% backward-compatible with existing `[[monitors]]` files on disk).
 #[derive(Clone, Debug)]
 pub struct MonitorConfigStore {
     path: Option<PathBuf>,
@@ -223,8 +184,6 @@ fn upsert_entry(entries: &mut Vec<SavedMonitorConfig>, mut cfg: SavedMonitorConf
 }
 
 impl MonitorConfigStore {
-    /// Resolves the canonical user config path (`$XDG_CONFIG_HOME/kylver/monitors.toml` or
-    /// `~/.config/kylver/monitors.toml`).
     #[must_use]
     pub fn default_config_path() -> Option<PathBuf> {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
@@ -237,8 +196,6 @@ impl MonitorConfigStore {
             .map(|h| PathBuf::from(h).join(".config").join(MONITORS_CONFIG_REL))
     }
 
-    /// Loads persisted monitor settings from [`Self::default_config_path`], tolerating a missing
-    /// or unreadable file cleanly.
     #[must_use]
     pub fn load_default() -> Self {
         match Self::default_config_path() {
@@ -250,7 +207,6 @@ impl MonitorConfigStore {
         }
     }
 
-    /// Loads persisted monitor settings from an explicit path.
     #[must_use]
     pub fn load_from_path(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
@@ -291,7 +247,6 @@ impl MonitorConfigStore {
         entries
     }
 
-    /// Creates an in-memory-only store (used in headless/isolated tests).
     #[must_use]
     pub const fn in_memory() -> Self {
         Self {
@@ -300,39 +255,27 @@ impl MonitorConfigStore {
         }
     }
 
-    /// Returns the backing file path, if configured.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
-    /// Returns all persisted monitor entries.
     #[must_use]
     pub fn entries(&self) -> &[SavedMonitorConfig] {
         &self.entries
     }
 
-    /// Looks up the saved monitor configuration for connector `name`.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&SavedMonitorConfig> {
         let trimmed = name.trim();
         self.entries.iter().find(|cfg| cfg.name.trim() == trimmed)
     }
 
-    /// Looks up a saved monitor configuration serial-first, falling back to connector `name` only
-    /// when `serial` is absent/empty or the matching name entry has no conflicting non-empty serial.
     #[must_use]
     pub fn get_for_output(&self, name: &str, serial: Option<&str>) -> Option<&SavedMonitorConfig> {
         find_monitor_read_index(&self.entries, name, serial).map(|idx| &self.entries[idx])
     }
 
-    /// Inserts or updates the saved configuration using serial-first in-place upsert (refreshing
-    /// `name` on serial match, never clobbering conflicting non-empty serials) and atomically
-    /// writes `monitors.toml` when a backing path is configured.
-    ///
-    /// # Errors
-    /// Returns an error if `cfg.name` is empty or whitespace-only, if `cfg.mirror_of` targets
-    /// `cfg.name` itself, or if serializing or writing `monitors.toml` fails.
     pub fn upsert_and_save(&mut self, mut cfg: SavedMonitorConfig) -> anyhow::Result<()> {
         match cfg.normalize_connectors() {
             Ok(()) => {}
@@ -374,8 +317,6 @@ impl MonitorConfigStore {
     }
 }
 
-/// Computes the logical output size from physical pixels, fractional `scale_120`, and quarter-turn
-/// `transform` (`0` = 0°, `1` = 90°, `2` = 180°, `3` = 270°).
 #[must_use]
 pub fn logical_output_size(
     width: u32,
@@ -392,7 +333,6 @@ pub fn logical_output_size(
     }
 }
 
-/// Converts a quarter-turn integer (`0..=3`) to a Smithay [`smithay::utils::Transform`].
 #[must_use]
 pub const fn transform_from_quarter_turns(turns: u8) -> smithay::utils::Transform {
     match turns % 4 {
@@ -403,7 +343,6 @@ pub const fn transform_from_quarter_turns(turns: u8) -> smithay::utils::Transfor
     }
 }
 
-/// Returns `true` when `connector_name` looks like an integrated/internal laptop panel.
 #[must_use]
 pub fn is_internal_connector(connector_name: &str) -> bool {
     let upper = connector_name.to_ascii_uppercase();

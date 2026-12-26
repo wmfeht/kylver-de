@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! 5-zone status bar layout composer, token-scaled [`BarMetrics`], optical icon/glyph helpers,
-//! display cutout / notch avoidance, and background material styling for `kylver-shell-ui`.
-
 use kylver_kit::fonts::{DEFAULT_NERD_FONT_FAMILY, active_nerd_font_family};
 use kylver_kit::icons::{IconName, icon_el, render_icon};
 use kylver_kit::look::{KylverLook, SurfaceEffects};
@@ -21,25 +18,17 @@ pub use pressure::{
     compute_pressure_plan, estimate_widget_width,
 };
 
-/// Default fallback Nerd Font family name for Private-Use-Area bar icon glyphs.
 pub const NERD_FONT_FAMILY: &str = DEFAULT_NERD_FONT_FAMILY;
 
-/// Default backdrop blur radius (in logical pixels) emitted when [`BarBackgroundMode::Glassy`] is
-/// active and the active theme does not specify a larger blur sigma.
 pub const DEFAULT_GLASS_BLUR_PX: u32 = 14;
 
-/// Default glass opacity byte (`0..=255`, ~72% alpha) emitted when [`BarBackgroundMode::Glassy`]
-/// is active.
 pub const DEFAULT_GLASS_OPACITY_U8: u8 = 184;
 
-/// Returns the active registered system Nerd Font family name discovered via
-/// [`kylver_kit::fonts::active_nerd_font_family`].
 #[must_use]
 pub fn nerd_font_family() -> &'static str {
     active_nerd_font_family()
 }
 
-/// Parses a bar background mode string (`"opaque"`, `"glassy"`, `"none"`, or `"transparent"`).
 #[must_use]
 pub fn parse_bar_background_mode(raw: &str) -> Option<BarBackgroundMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -50,7 +39,6 @@ pub fn parse_bar_background_mode(raw: &str) -> Option<BarBackgroundMode> {
     }
 }
 
-/// Cycles bar background mode: `Opaque -> Glassy -> Transparent -> Opaque`.
 #[must_use]
 pub const fn cycle_bar_background_mode(mode: BarBackgroundMode) -> BarBackgroundMode {
     match mode {
@@ -60,7 +48,6 @@ pub const fn cycle_bar_background_mode(mode: BarBackgroundMode) -> BarBackground
     }
 }
 
-/// Resolves compositor [`PanelGlassSpec`] metadata for a status bar in `mode` using `look`.
 #[must_use]
 pub fn bar_glass_spec(mode: BarBackgroundMode, look: &KylverLook) -> PanelGlassSpec {
     match mode {
@@ -92,35 +79,20 @@ fn glass_opacity_u8(look: &KylverLook) -> u8 {
     (alpha * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
-/// Token-scaled bar geometry metrics derived from `tokens.typography.base_size`
-/// (`font_scale = base_size / 12.0`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BarMetrics {
-    /// Base UI font size in points (`12.0` canonical baseline).
     pub base_size: f32,
-    /// Scale factor relative to the `12.0pt` baseline (`base_size / 12.0`).
     pub font_scale: f32,
-    /// Bar height when docked horizontally (`Top` / `Bottom`): `30.0 * font_scale`.
     pub size_horizontal: f32,
-    /// Bar width when docked vertically (`Left` / `Right`): `32.0 * font_scale`.
     pub size_vertical: f32,
-    /// Standard interactive icon button slot length: `30.0 * font_scale`.
     pub icon_slot: f32,
-    /// Compact status indicator slot length: `24.0 * font_scale`.
     pub status_slot: f32,
-    /// Square optical ink box inside each icon slot: `18.0 * font_scale`.
     pub icon_canvas: f32,
-    /// Vector SVG icon point size: `14.0 * font_scale`.
     pub icon_size: f32,
-    /// Font-based glyph point size: `14.5 * font_scale`.
     pub icon_font: f32,
-    /// Outer margin at start/end edges of the bar: `8.0 * font_scale`.
     pub edge_margin: f32,
-    /// Bar inner-edge structural border width (default `1.0`).
     pub border_width: f32,
-    /// Corner radius applied to bar controls and docked chrome (default `0.0`).
     pub corner_radius: f32,
-    /// Inner-edge accent indicator thickness for active workspace/popup slots (default `2.0`).
     pub active_indicator_thickness: f32,
 }
 
@@ -131,7 +103,6 @@ impl Default for BarMetrics {
 }
 
 impl BarMetrics {
-    /// Computes bar metrics scaled from `base_size` (`font_scale = base_size / 12.0`).
     #[must_use]
     pub fn from_base_size(base_size: f32) -> Self {
         let base = if base_size.is_finite() && base_size > 0.0 {
@@ -157,20 +128,16 @@ impl BarMetrics {
         }
     }
 
-    /// Derives [`BarMetrics`] directly from [`SemanticTokens::typography`].
     #[must_use]
     pub fn from_tokens(tokens: &SemanticTokens) -> Self {
         Self::from_base_size(tokens.typography.base_size)
     }
 
-    /// Derives [`BarMetrics`] from a resolved [`KylverLook`].
     #[must_use]
     pub fn from_look(look: &KylverLook) -> Self {
         Self::from_base_size(look.base_font_size)
     }
 
-    /// Applies an explicit `bar_height_scale` multiplier (clamped to `0.5..=2.0`) to horizontal
-    /// and vertical bar thickness.
     #[must_use]
     pub fn with_height_scale(mut self, height_scale: f32) -> Self {
         let mult = if height_scale.is_finite() {
@@ -183,7 +150,6 @@ impl BarMetrics {
         self
     }
 
-    /// Overrides the bar structural border width.
     #[must_use]
     pub const fn with_border_width(mut self, width: f32) -> Self {
         self.border_width = if width.is_finite() && width >= 0.0 {
@@ -194,7 +160,6 @@ impl BarMetrics {
         self
     }
 
-    /// Overrides the bar chrome corner radius.
     #[must_use]
     pub const fn with_corner_radius(mut self, radius: f32) -> Self {
         self.corner_radius = if radius.is_finite() && radius >= 0.0 {
@@ -205,7 +170,6 @@ impl BarMetrics {
         self
     }
 
-    /// Overrides the active inner-edge indicator thickness.
     #[must_use]
     pub const fn with_active_indicator_thickness(mut self, thickness: f32) -> Self {
         self.active_indicator_thickness = if thickness.is_finite() && thickness >= 0.0 {
@@ -216,7 +180,6 @@ impl BarMetrics {
         self
     }
 
-    /// Returns the bar thickness (height for horizontal edges, width for vertical edges).
     #[must_use]
     pub const fn bar_thickness(&self, edge: BarEdge) -> f32 {
         if edge.is_horizontal() {
@@ -227,31 +190,20 @@ impl BarMetrics {
     }
 }
 
-/// Resolved bar chrome colors derived from a [`KylverLook`] and [`BarBackgroundMode`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BarChromePalette {
-    /// Bar backdrop fill color.
     pub bg: Color,
-    /// Bar structural border color.
     pub border: Color,
-    /// Primary high-contrast foreground ink.
     pub fg: Color,
-    /// Muted secondary foreground ink.
     pub fg_muted: Color,
-    /// Brand / active accent color.
     pub accent: Color,
-    /// Subtle active-state surface wash (`4%` foreground alpha).
     pub hover_subtle: Color,
-    /// Pointer hover wash (`8%` foreground alpha).
     pub hover_fill: Color,
-    /// Pointer press wash (`18%` foreground alpha).
     pub press_fill: Color,
-    /// Strong pointer press wash (`22%` foreground alpha).
     pub press_strong: Color,
 }
 
 impl BarChromePalette {
-    /// Computes bar surface and interactive state colors from `look` and `mode`.
     #[must_use]
     pub fn from_look(look: &KylverLook, mode: BarBackgroundMode) -> Self {
         let kit = &look.kit;
@@ -304,27 +256,20 @@ impl BarChromePalette {
     }
 }
 
-// ============================================================================
 // Pure 5-Zone Layout Geometry Math & Rune El Composer
-// ============================================================================
 
-/// 1D span `[start, start + length)` along the bar's main axis.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ZoneSpan {
-    /// Starting coordinate along the bar's main axis in logical pixels.
     pub start: f32,
-    /// Main-axis length in logical pixels (`>= 0.0`).
     pub length: f32,
 }
 
 impl ZoneSpan {
-    /// Returns the exclusive end coordinate (`start + length`).
     #[must_use]
     pub fn end(self) -> f32 {
         self.start + self.length
     }
 
-    /// Returns `true` if `self` and `other` have non-empty overlapping open intervals.
     #[must_use]
     pub fn overlaps(self, other: Self) -> bool {
         self.length > 0.0
@@ -334,38 +279,25 @@ impl ZoneSpan {
     }
 }
 
-/// Measured main-axis lengths of the five status bar zones.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FiveZoneSizes {
-    /// Main-axis length of the leading (`left` / `top`) zone.
     pub left: f32,
-    /// Main-axis length of the cluster immediately preceding `center`.
     pub center_begin: f32,
-    /// Main-axis length of the dead-centered `center` zone.
     pub center: f32,
-    /// Main-axis length of the cluster immediately following `center`.
     pub center_end: f32,
-    /// Main-axis length of the trailing (`right` / `bottom`) zone.
     pub right: f32,
 }
 
-/// Resolved main-axis spans for all five status bar zones.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FiveZoneGeometry {
-    /// Leading (`left` / `top`) zone span.
     pub left: ZoneSpan,
-    /// Zone span immediately before `center`.
     pub center_begin: ZoneSpan,
-    /// Primary centered zone span (shifted beside `right` on notched top displays).
     pub center: ZoneSpan,
-    /// Zone span immediately after `center`.
     pub center_end: ZoneSpan,
-    /// Trailing (`right` / `bottom`) zone span.
     pub right: ZoneSpan,
 }
 
 impl FiveZoneGeometry {
-    /// Returns the combined bounding span covering `[center_begin, center, center_end]`.
     #[must_use]
     pub fn center_cluster_span(self) -> ZoneSpan {
         let start = self.center_begin.start;
@@ -377,16 +309,6 @@ impl FiveZoneGeometry {
     }
 }
 
-/// Computes exact 5-zone main-axis coordinates:
-/// - `left` starts at `edge_margin`
-/// - `right` ends at `bar_span - edge_margin`
-/// - When `center_beside_right == false`:
-///   - `center` is mathematically dead-centered at `round((bar_span - center) / 2)`
-///   - `center_begin` sits flush before `center`
-///   - `center_end` sits flush after `center`
-/// - When `center_beside_right == true` (display notch avoidance):
-///   - `[center_begin][center][center_end]` shifts immediately before `right`, separated by
-///     `cluster_gap`, cleanly clearing a centered hardware camera notch.
 #[must_use]
 pub fn compute_five_zone_geometry(
     bar_span: f32,
@@ -443,10 +365,6 @@ pub fn compute_five_zone_geometry(
     }
 }
 
-/// Computes 5-zone main-axis coordinates while consulting an optional hardware [`NotchSpec`].
-///
-/// When `notch` reports [`NotchSpec::center_beside_right`] for `(edge, bar_thickness)`, the
-/// `[center_begin, center, center_end]` cluster automatically shifts beside `right`.
 #[must_use]
 pub fn compute_five_zone_geometry_with_notch(
     bar_span: f32,
@@ -462,49 +380,29 @@ pub fn compute_five_zone_geometry_with_notch(
     compute_five_zone_geometry(bar_span, edge_margin, cluster_gap, beside_right, sizes)
 }
 
-/// Rune elements populating each of the five status bar zones.
 #[derive(Default)]
 pub struct FiveZoneSlots {
-    /// Leading zone elements (`left` for horizontal bars, `top` for vertical bars).
     pub left: Vec<El>,
-    /// Elements anchored immediately before `center`.
     pub center_begin: Vec<El>,
-    /// Primary dead-centered elements.
     pub center: Vec<El>,
-    /// Elements anchored immediately after `center`.
     pub center_end: Vec<El>,
-    /// Trailing zone elements (`right` for horizontal bars, `bottom` for vertical bars).
     pub right: Vec<El>,
 }
 
-/// Layout and visual options for [`compose_five_zone_bar`].
 #[derive(Clone, Copy, Debug)]
 pub struct FiveZoneBarOptions<'a> {
-    /// Stable Rune key prefix for the bar root and zone containers.
     pub key: &'a str,
-    /// Screen edge where the bar is anchored (`Top`, `Bottom`, `Left`, `Right`).
     pub edge: BarEdge,
-    /// Token-scaled bar metrics.
     pub metrics: BarMetrics,
-    /// Bar backdrop material (`Opaque`, `Glassy`, `Transparent`).
     pub background: BarBackgroundMode,
-    /// Whether the bar floats inset from screen edges with rounded 4-side borders.
     pub floating: bool,
-    /// Shifts the `[center_begin, center, center_end]` cluster beside `right` to clear a notch.
     pub center_beside_right: bool,
-    /// Optional notch-adjusted minimum bar thickness (`max(bar_thickness, notch_floor)`).
     pub notch_floor: Option<f32>,
-    /// Spacing between adjacent items inside each zone.
     pub item_gap: f32,
-    /// Optional bar-gated glow and drop-shadow effects.
     pub effects: Option<SurfaceEffects>,
-    /// Transparent inward bleed reserved for unclipped shadows/glows (`0.0` when disabled).
     pub shadow_bleed: f32,
-    /// Transparent outer-edge bleed for floating bars (`0.0` when docked).
     pub shadow_bleed_outer: f32,
-    /// Transparent symmetric main-axis side bleed for floating bars (`0.0` when docked).
     pub shadow_bleed_side: f32,
-    /// Whether to render the structural bar border.
     pub show_border: bool,
 }
 
@@ -529,8 +427,6 @@ impl Default for FiveZoneBarOptions<'_> {
 }
 
 impl FiveZoneBarOptions<'_> {
-    /// Applies a hardware [`NotchSpec`] (if present), raising `notch_floor` and enabling
-    /// `center_beside_right` whenever the cutout occupies this bar's edge.
     #[must_use]
     pub fn with_notch(mut self, notch: Option<&NotchSpec>) -> Self {
         if let Some(spec) = notch {
@@ -547,7 +443,6 @@ impl FiveZoneBarOptions<'_> {
         self
     }
 
-    /// Computes the effective rendered bar thickness taking [`Self::notch_floor`] into account.
     #[must_use]
     pub fn effective_thickness(&self) -> f32 {
         let base = self.metrics.bar_thickness(self.edge);
@@ -561,12 +456,6 @@ impl FiveZoneBarOptions<'_> {
     }
 }
 
-/// Resolves the `[top, right, bottom, left]` border widths for a status bar given its screen edge,
-/// docked/floating mode, configured border width, and `show_border` toggle.
-///
-/// - When `show_border == false` or `border_width <= 0.0`: returns `None`.
-/// - When `floating == true`: returns `Some([bw, bw, bw, bw])` (all 4 sides).
-/// - When `floating == false` (docked): returns only the single inner edge facing the workspace.
 #[must_use]
 pub const fn bar_border_sides(
     edge: BarEdge,
@@ -589,8 +478,6 @@ pub const fn bar_border_sides(
     }
 }
 
-/// Resolves the `[top, right, bottom, left]` inner-edge accent indicator widths for an active bar
-/// button or workspace pill docked on `edge`.
 #[must_use]
 pub const fn active_indicator_sides(edge: BarEdge, thickness: f32) -> [f32; 4] {
     let ind = finite_non_neg(thickness);
@@ -602,20 +489,13 @@ pub const fn active_indicator_sides(edge: BarEdge, thickness: f32) -> [f32; 4] {
     }
 }
 
-// ============================================================================
 // Optical Icon / Text Glyph & Bar Icon Button Helpers
-// ============================================================================
 
-/// Source for an optically centered bar glyph or vector icon.
 #[derive(Clone, Copy, Debug)]
 pub enum BarGlyph<'a> {
-    /// Named Lucide SVG icon bundled in [`kylver_kit::icons`].
     Lucide(IconName),
-    /// Arbitrary crisp SVG icon rendered via [`kylver_kit::icons::render_icon`].
     Svg(&'static Icon),
-    /// Text or Unicode symbol rendered with the active UI font stack.
     Text(&'a str),
-    /// Private-Use-Area Nerd Font glyph rendered with the registered Nerd Font family.
     NerdFont(&'a str),
 }
 
@@ -631,20 +511,14 @@ impl From<&'static Icon> for BarGlyph<'_> {
     }
 }
 
-/// Slot sizing mode for [`bar_icon_button`] and [`bar_icon_button_el`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BarSlotKind {
-    /// Standard `30px * font_scale` interactive icon slot.
     #[default]
     Icon,
-    /// Compact `24px * font_scale` status indicator slot.
     Status,
-    /// Intrinsic width/height with scaled edge padding.
     Auto,
 }
 
-/// Renders a Lucide SVG, custom SVG, text symbol, or Nerd Font glyph inside a uniform
-/// `icon_canvas × icon_canvas` (`18px * font_scale`) optical alignment box.
 #[must_use]
 pub fn optical_glyph(glyph: BarGlyph<'_>, metrics: &BarMetrics, color: Color) -> El {
     let inner = match glyph {
@@ -667,26 +541,16 @@ pub fn optical_glyph(glyph: BarGlyph<'_>, metrics: &BarMetrics, color: Color) ->
         .child(inner)
 }
 
-/// Configuration for [`bar_icon_button`] and [`bar_icon_button_el`].
 #[derive(Clone, Copy, Debug)]
 pub struct BarIconButtonSpec<'a> {
-    /// Stable Rune element key.
     pub key: &'a str,
-    /// Accessibility label announced for this button.
     pub a11y_label: &'a str,
-    /// Optically centered vector icon or text glyph.
     pub glyph: BarGlyph<'a>,
-    /// Slot sizing class along the bar's main axis.
     pub slot: BarSlotKind,
-    /// Screen edge of the parent bar (controls cross-axis size and active indicator edge).
     pub bar_edge: BarEdge,
-    /// Draws an inner-edge accent indicator when this button owns an active popup/surface.
     pub active: bool,
-    /// Optional explicit foreground icon color (defaults to accent when active, `fg` otherwise).
     pub icon_color: Option<Color>,
-    /// Optional explicit active indicator color (defaults to `look.accent`).
     pub accent_color: Option<Color>,
-    /// Scaled bar layout metrics.
     pub metrics: BarMetrics,
 }
 
@@ -708,8 +572,6 @@ impl BarIconButtonSpec<'_> {
     }
 }
 
-/// Builds a bar icon button element (without an attached click handler so callers can chain
-/// `.on_press`, `.on_secondary_press`, `.on_hover_change`, or `.on_layout`).
 #[must_use]
 pub fn bar_icon_button_el(spec: BarIconButtonSpec<'_>, look: &KylverLook) -> El {
     let palette = BarChromePalette::from_look(look, BarBackgroundMode::Opaque);
@@ -721,7 +583,6 @@ pub fn bar_icon_button_el(spec: BarIconButtonSpec<'_>, look: &KylverLook) -> El 
         .cursor(Cursor::Pointer)
 }
 
-/// A named read-only indicator with the same optical alignment and bounds as a button.
 pub(crate) fn bar_status_icon_el(spec: BarIconButtonSpec<'_>, look: &KylverLook) -> El {
     let palette = BarChromePalette::from_look(look, BarBackgroundMode::Opaque);
     bar_icon_slot(spec, palette).role("status")
@@ -765,7 +626,6 @@ fn bar_icon_slot(spec: BarIconButtonSpec<'_>, palette: BarChromePalette) -> El {
     button
 }
 
-/// Builds a complete interactive bar icon button wired to `on_press`.
 #[must_use]
 pub fn bar_icon_button<S: 'static>(
     spec: BarIconButtonSpec<'_>,

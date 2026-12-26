@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Resolve the active pane and translate rows or tiles into navigation and actions.
-
 use kylver_services::launcher::{BuiltInMenuRoute, DisplayRow, LauncherActionKind, MenuKind};
 use rune::Tx;
 

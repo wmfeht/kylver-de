@@ -83,9 +83,6 @@ pub(super) fn check_live_barriers(
         .expect("poll live barrier submission");
 }
 
-/// Creates a synthetic test `ImportedClientTexture` wrapping a real Vulkan `wgpu::Texture` and
-/// exposing its live `vk::Image` handle so `llvmpipe` CI can exercise `CommandEncoder::as_hal_mut`
-/// and batched barrier recording/deduplication end-to-end.
 #[expect(
     unsafe_code,
     reason = "extracting a real non-owning vk::Image handle from a wgpu::Texture for live Vulkan barrier testing requires unsafe as_hal and raw_handle"

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Recursive filesystem watcher (`notify`) for live `.luau` shell extension hot-reload.
-
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -13,20 +11,13 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::{error::LuauError, ext_manifest::ExtensionManifest, ext_runtime::ExtensionManager};
 
-/// Notification emitted by [`ExtensionWatcher`] when a `.luau` script or `manifest.toml` inside
-/// a watched extension root changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionReloadEvent {
-    /// Specific `.luau` or `manifest.toml` file path that changed.
     pub path: PathBuf,
-    /// Ancestor extension directory containing `manifest.toml`, if discoverable.
     pub extension_dir: Option<PathBuf>,
-    /// Extension ID parsed from the owning `manifest.toml`, if readable.
     pub extension_id: Option<String>,
 }
 
-/// Recursive `inotify` watcher monitoring bundled and user extension directories for live
-/// `.luau` hot-reload.
 pub struct ExtensionWatcher {
     _watcher: RecommendedWatcher,
     rx: Receiver<ExtensionReloadEvent>,
@@ -34,11 +25,6 @@ pub struct ExtensionWatcher {
 }
 
 impl ExtensionWatcher {
-    /// Starts watching all existing directories in `roots` recursively for `.luau` and
-    /// `manifest.toml` changes.
-    ///
-    /// # Errors
-    /// Returns [`LuauError::Watcher`] if OS watcher setup fails.
     pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Result<Self, LuauError> {
         let (tx, rx) = mpsc::channel();
         let watched_roots: Vec<_> = roots
@@ -86,25 +72,21 @@ impl ExtensionWatcher {
         })
     }
 
-    /// Returns the list of canonical root directories currently being watched.
     #[must_use]
     pub fn watched_roots(&self) -> &[PathBuf] {
         &self.watched_roots
     }
 
-    /// Non-blocking poll for the next pending reload event.
     #[must_use]
     pub fn try_recv(&self) -> Option<ExtensionReloadEvent> {
         self.rx.try_recv().ok()
     }
 
-    /// Waits up to `timeout` for a reload event.
     #[must_use]
     pub fn recv_timeout(&self, timeout: Duration) -> Option<ExtensionReloadEvent> {
         self.rx.recv_timeout(timeout).ok()
     }
 
-    /// Drains all currently queued reload events, deduplicating rapid write bursts per extension.
     #[must_use]
     pub fn drain_events(&self) -> Vec<ExtensionReloadEvent> {
         let mut events = Vec::new();
@@ -121,7 +103,6 @@ impl ExtensionWatcher {
         events
     }
 
-    /// Drains pending reload events and hot-reloads each affected extension inside `manager`.
     pub fn apply_pending_reloads(
         &self,
         manager: &mut ExtensionManager,

@@ -2,21 +2,9 @@
 
 use super::*;
 
-/// Injectable external-monitor DDC/CI brightness provider used by
-/// [`read_all_monitor_brightness_in`] and [`set_monitor_brightness_in`] so unit tests can verify
-/// per-monitor dispatch deterministically without spawning `ddcutil` or touching `/sys`.
 pub trait DdcBrightnessProvider {
-    /// Queries current DDC/CI brightness (`VCP 0x10`) for an external output hint.
-    ///
-    /// Returns `Some((bus, percent))` when the monitor supports DDC/CI, or `None` when
-    /// unavailable.
     fn read_external(&self, output: &OutputBrightnessHint) -> Option<(u32, u32)>;
 
-    /// Sets DDC/CI brightness (`0..=100`, `VCP 0x10`) for the external monitor identified by
-    /// `output_name`, returning the bound Linux I2C bus index on success.
-    ///
-    /// # Errors
-    /// Returns an error message if no DDC/CI display matches `output_name` or the write fails.
     fn write_external(&self, output_name: &str, percent: u32) -> Result<u32, String>;
 }
 
@@ -68,8 +56,6 @@ struct DebounceSlot {
     pending_percent: Option<u32>,
 }
 
-/// Per-output write debouncer coalescing rapid brightness slider drags into bounded hardware
-/// writes (default window: [`DEFAULT_MONITOR_WRITE_DEBOUNCE`] = `250 ms`).
 #[derive(Debug)]
 pub struct DdcWriteDebouncer {
     window: Duration,
@@ -83,7 +69,6 @@ impl Default for DdcWriteDebouncer {
 }
 
 impl DdcWriteDebouncer {
-    /// Creates a [`DdcWriteDebouncer`] with an explicit coalescing `window`.
     #[must_use]
     pub fn new(window: Duration) -> Self {
         Self {
@@ -92,17 +77,11 @@ impl DdcWriteDebouncer {
         }
     }
 
-    /// Creates a [`DdcWriteDebouncer`] using [`DEFAULT_MONITOR_WRITE_DEBOUNCE`] (`250 ms`).
     #[must_use]
     pub fn with_default_window() -> Self {
         Self::new(DEFAULT_MONITOR_WRITE_DEBOUNCE)
     }
 
-    /// Records a slider update for `output` at timestamp `now` (clamped to `1..=100`).
-    ///
-    /// Returns `Some(clamped)` immediately when no write occurred within the debounce window;
-    /// otherwise stores `clamped` as the latest pending value and returns `None` until the window
-    /// expires.
     #[must_use]
     pub fn record_at(&self, output: &str, percent: u32, now: Instant) -> Option<u32> {
         let clamped = percent.clamp(1, 100);
@@ -124,8 +103,6 @@ impl DdcWriteDebouncer {
         }
     }
 
-    /// Flushes and returns the latest coalesced target for `output` once `now` has passed the
-    /// debounce window since the previous dispatch.
     #[must_use]
     pub fn take_pending_ready_at(&self, output: &str, now: Instant) -> Option<u32> {
         let mut guard = self
@@ -146,7 +123,6 @@ impl DdcWriteDebouncer {
         }
     }
 
-    /// Returns the currently buffered pending brightness value for `output`, if any.
     #[must_use]
     pub fn pending_value(&self, output: &str) -> Option<u32> {
         self.slots
@@ -156,7 +132,6 @@ impl DdcWriteDebouncer {
             .and_then(|slot| slot.pending_percent)
     }
 
-    /// Returns the configured debounce window duration.
     #[must_use]
     pub const fn window(&self) -> Duration {
         self.window
@@ -259,9 +234,6 @@ pub(super) fn backlight_status_to_entry(
     }
 }
 
-/// Reads per-monitor brightness across all supplied `outputs`, mapping internal panels
-/// (`eDP-*`/`LVDS-*`/`DSI-*` or `is_internal == true`) to `/sys/class/backlight/*` and external
-/// outputs to the DDC/CI backend.
 #[must_use]
 pub fn read_all_monitor_brightness(
     outputs: &[OutputBrightnessHint],
@@ -270,8 +242,6 @@ pub fn read_all_monitor_brightness(
     read_all_monitor_brightness_in(outputs, Path::new(SYSFS_BACKLIGHT_ROOT), &provider)
 }
 
-/// Deterministic helper reading per-monitor brightness across `outputs` using an explicit
-/// `backlight_root` and injectable [`DdcBrightnessProvider`].
 #[must_use]
 pub fn read_all_monitor_brightness_in(
     outputs: &[OutputBrightnessHint],
@@ -325,13 +295,6 @@ pub fn read_all_monitor_brightness_in(
     entries
 }
 
-/// Sets brightness (`1..=100`) for `output_name`, preserving [`set_backlight_percent`] behavior
-/// when `output_name` is `None` or matches an internal panel (`eDP-*`/`LVDS-*`/`DSI-*`), and
-/// dispatching external outputs through DDC/CI.
-///
-/// # Errors
-/// Returns an error message if no backlight or DDC/CI device is available for `output_name` or
-/// writing fails.
 pub fn set_monitor_brightness(
     output_name: Option<&str>,
     percent: u32,
@@ -345,12 +308,6 @@ pub fn set_monitor_brightness(
     )
 }
 
-/// Deterministic helper setting brightness (`1..=100`) for `output_name` against an explicit
-/// `backlight_root` and injectable [`DdcBrightnessProvider`].
-///
-/// # Errors
-/// Returns an error message if no backlight or DDC/CI device matches `output_name` or writing
-/// fails.
 pub fn set_monitor_brightness_in(
     backlight_root: &Path,
     ddc_provider: &dyn DdcBrightnessProvider,

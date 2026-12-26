@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Page: App Sync — external theme & settings synchronization via sandboxed Luau reducers,
-//! Strata-style global & per-target [`ThemeTone`] transforms with live 5-swatch preview,
-//! category-grouped targets, dry-run unified diff preview, conflict/revert actions, and shared
-//! RuneShell `[[settings_schema]]` controls.
-
 use kylver_kit::{IconName, KylverLook, to_rune_color};
 use kylver_luau::{ManifestSource, SyncCategory};
 use kylver_protocol::ipc::SyncTargetState;
@@ -27,7 +22,6 @@ use crate::state::{SettingsPage, SettingsState, is_safe_sync_target_id};
 mod detail;
 mod preview;
 
-/// Searchable keywords for global settings search across the App Sync page.
 pub const SEARCH_KEYWORDS: &str = "app sync external theme tone darker lighter contrast default auto sync preview diff revert overwrite conflict reducer luau toolkits terminals editors cli browsers desktop gsettings gtk qt kitty ghostty alacritty foot neovim zed vscode btop tmux";
 
 const SYNC_ENABLED_META: SearchMeta = SearchMeta::new(
@@ -68,7 +62,6 @@ const OVERVIEW_METAS: &[SearchMeta] = &[
     SYNC_SUMMARY_META,
 ];
 
-/// Canonical display order for sync target categories.
 const CATEGORY_ORDER: [SyncCategory; 6] = [
     SyncCategory::Toolkit,
     SyncCategory::Terminal,
@@ -78,8 +71,6 @@ const CATEGORY_ORDER: [SyncCategory; 6] = [
     SyncCategory::Desktop,
 ];
 
-/// Computes the 5 live preview swatches (`surface.base`, `surface.raised`, `border.base`,
-/// `text.base`, `surface.accent`) after applying `tone` to `tokens`.
 #[must_use]
 pub fn tone_preview_swatches(tokens: &SemanticTokens, tone: ThemeTone) -> [Rgba; 5] {
     let toned = tokens.with_tone(tone);
@@ -92,11 +83,6 @@ pub fn tone_preview_swatches(tokens: &SemanticTokens, tone: ThemeTone) -> [Rgba;
     ]
 }
 
-/// Computes non-overlapping `(active, not_detected, conflicts)` summary counts for the App Sync
-/// header row.
-///
-/// Force-enabled targets that are not detected on disk are counted under `active` only and are
-/// never double-counted in `not_detected`.
 #[must_use]
 pub fn summarize_sync_targets(targets: &[SyncPluginDescriptor]) -> (usize, usize, usize) {
     let active = targets.iter().filter(|t| t.active).count();
@@ -108,8 +94,6 @@ pub fn summarize_sync_targets(targets: &[SyncPluginDescriptor]) -> (usize, usize
     (active, not_detected, conflicts)
 }
 
-/// Returns `true` if `needle` (already lowercased) matches global App Sync controls or any
-/// discovered sync target or schema field.
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))

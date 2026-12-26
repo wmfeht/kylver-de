@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! DRM modifier advertisement and validation of capture destination descriptors.
 use super::{CaptureCropRect, CaptureDmabufFormat};
 use crate::client_import::MAX_DMABUF_PLANES;
 use crate::device::DrmFormatModifier;
@@ -14,9 +13,6 @@ use crate::format_table::{
 };
 use crate::scanout_target::ScanoutDmabufDesc;
 
-/// Supported Linux DRM FourCC codes for zero-copy GPU-to-DMA-BUF capture blits in canonical
-/// advertisement order (8-bit SDR first so legacy clients default to SDR, followed by native
-/// 10-bit PQ `XB30`/`AB30` and FP16 `AB4H`/`XB4H`; strictly excludes `XR30`/`AR30`).
 const CAPTURE_DMABUF_FOURCCS: [u32; 8] = [
     DRM_FORMAT_ARGB8888,
     DRM_FORMAT_XRGB8888,
@@ -28,13 +24,6 @@ const CAPTURE_DMABUF_FOURCCS: [u32; 8] = [
     DRM_FORMAT_XBGR16161616F,
 ];
 
-/// Filters probed Vulkan [`DrmFormatModifier`] entries into the renderable capture formats
-/// (`ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888`, `XB30`, `AB30`, `AB4H`, `XB4H`) suitable for
-/// [`super::DmabufCaptureBlitter`].
-///
-/// Returns an empty list whenever `supports_dmabuf_export` is `false` (for example on `llvmpipe`
-/// software Vulkan or headless fallback contexts), allowing callers to cleanly advertise `wl_shm`
-/// only.
 #[must_use]
 pub fn capture_dmabuf_formats_from_modifiers(
     modifiers: &[DrmFormatModifier],
@@ -76,8 +65,6 @@ fn renderable_modifiers(fourcc: u32, modifiers: &[DrmFormatModifier]) -> Vec<u64
     supported_mods
 }
 
-/// Returns `true` if `fourcc` is one of the HDR capture DMA-BUF formats (`XB30`, `AB30`, `AB4H`,
-/// or `XB4H`). Strictly excludes `XR30` and `AR30`.
 #[must_use]
 pub const fn is_hdr_capture_dmabuf_fourcc(fourcc: u32) -> bool {
     matches!(
@@ -89,8 +76,6 @@ pub const fn is_hdr_capture_dmabuf_fourcc(fourcc: u32) -> bool {
     )
 }
 
-/// Returns `true` if `fourcc` is supported by [`super::DmabufCaptureBlitter`] (8-bit SDR
-/// `AR24`/`XR24`/`AB24`/`XB24` or HDR `XB30`/`AB30`/`AB4H`/`XB4H`; strictly excludes `XR30`/`AR30`).
 #[must_use]
 pub const fn is_supported_capture_dmabuf_fourcc(fourcc: u32) -> bool {
     matches!(
@@ -99,16 +84,6 @@ pub const fn is_supported_capture_dmabuf_fourcc(fourcc: u32) -> bool {
     ) || is_hdr_capture_dmabuf_fourcc(fourcc)
 }
 
-/// Validates a client-supplied destination [`ScanoutDmabufDesc`] against `crop` and
-/// `max_texture_dimension_2d` purely on the CPU before touching Vulkan.
-///
-/// # Errors
-/// - Returns [`GpuError::InvalidDimensions`] if `desc.width == 0 || desc.height == 0`, if
-///   dimensions exceed `max_texture_dimension_2d`, or if `(desc.width, desc.height)` does not
-///   match `(crop.width, crop.height)`.
-/// - Returns [`GpuError::DmabufImport`] if the FourCC is unsupported for 8-bit capture blits, if
-///   the plane count is not in `1..=MAX_DMABUF_PLANES`, if any plane has zero stride, or if a
-///   linear/implicit modifier buffer has `planes[0].stride < width * 4`.
 pub fn validate_capture_dmabuf_desc(
     desc: &ScanoutDmabufDesc<'_>,
     crop: CaptureCropRect,

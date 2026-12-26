@@ -1,15 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-//! Native Kylver compositor state snapshot adapted from `kylver_protocol::ipc::CompositorSnapshot`.
-
 use kylver_protocol::ipc::{
     CompositorSnapshot, OutputSummary, PanelSummary, WindowSummary, WorkspaceSnapshot,
 };
 
-/// Live compositor state maintained inside [`crate::ShellSnapshot`].
-///
-/// Updated directly when `kylver-shell-core` receives a `kylver_shell_v1.state_snapshot` event
-/// from the compositor.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KylverCompositorSnapshot {
     raw: CompositorSnapshot,
@@ -17,8 +11,6 @@ pub struct KylverCompositorSnapshot {
 }
 
 impl KylverCompositorSnapshot {
-    /// Creates a disconnected empty snapshot (used before the first compositor push or in
-    /// offline mode).
     #[must_use]
     pub fn disconnected() -> Self {
         Self {
@@ -27,7 +19,6 @@ impl KylverCompositorSnapshot {
         }
     }
 
-    /// Builds a snapshot directly from a protocol [`CompositorSnapshot`] payload.
     #[must_use]
     pub fn from_protocol(snapshot: CompositorSnapshot) -> Self {
         Self {
@@ -36,8 +27,6 @@ impl KylverCompositorSnapshot {
         }
     }
 
-    /// Returns a deterministic preview snapshot with sample workspaces, windows, and an output
-    /// for offline UI demos and tests.
     #[must_use]
     pub fn preview_demo() -> Self {
         Self {
@@ -107,19 +96,16 @@ impl KylverCompositorSnapshot {
         }
     }
 
-    /// Returns `true` if a live compositor snapshot has been received.
     #[must_use]
     pub const fn is_connected(&self) -> bool {
         self.connected
     }
 
-    /// Returns the underlying wire [`CompositorSnapshot`].
     #[must_use]
     pub const fn raw(&self) -> &CompositorSnapshot {
         &self.raw
     }
 
-    /// Returns the active Wayland display socket name (e.g. `"wayland-1"`).
     #[must_use]
     pub fn wayland_display(&self) -> &str {
         &self.raw.wayland_display
@@ -183,19 +169,16 @@ impl KylverCompositorSnapshot {
             .map_or(&[], |out| out.workspaces.as_slice())
     }
 
-    /// Returns all currently open top-level windows.
     #[must_use]
     pub fn open_windows(&self) -> &[WindowSummary] {
         &self.raw.windows
     }
 
-    /// Returns all non-stashed top-level windows currently participating in regular workspaces.
     #[must_use]
     pub fn visible_windows(&self) -> Vec<&WindowSummary> {
         self.raw.windows.iter().filter(|w| !w.stashed).collect()
     }
 
-    /// Returns the currently focused non-stashed top-level window, if any.
     #[must_use]
     pub fn focused_window(&self) -> Option<&WindowSummary> {
         let windows = &self.raw.windows;
@@ -216,25 +199,21 @@ impl KylverCompositorSnapshot {
             .map_or("", |ws| ws.layout_id.as_str())
     }
 
-    /// Returns a canonical vector icon slug for the active layout plugin.
     #[must_use]
     pub fn active_layout_icon(&self) -> &'static str {
         layout_icon_for(self.active_layout())
     }
 
-    /// Returns all registered layout plugin IDs reported by the compositor.
     #[must_use]
     pub fn available_layouts(&self) -> &[String] {
         &self.raw.available_layouts
     }
 
-    /// Returns all connected display outputs.
     #[must_use]
     pub fn outputs(&self) -> &[OutputSummary] {
         &self.raw.outputs
     }
 
-    /// Returns the currently focused display output, if any.
     #[must_use]
     pub fn focused_output(&self) -> Option<&OutputSummary> {
         self.raw
@@ -244,39 +223,31 @@ impl KylverCompositorSnapshot {
             .or_else(|| self.raw.outputs.first())
     }
 
-    /// Returns the primary display output (independent of transient pointer/window focus): the
-    /// enabled, non-mirrored output anchored at `(0, 0)`, falling back to the first enabled
-    /// non-mirrored output, first enabled output, or first output in compositor order.
     #[must_use]
     pub fn primary_output(&self) -> Option<&OutputSummary> {
         primary_output_summary(&self.raw.outputs)
     }
 
-    /// Returns all registered `kylver_shell_panel_v1` surfaces.
     #[must_use]
     pub fn panels(&self) -> &[PanelSummary] {
         &self.raw.panels
     }
 
-    /// Returns the active theme name reported by the compositor.
     #[must_use]
     pub fn theme_name(&self) -> &str {
         &self.raw.theme_name
     }
 
-    /// Returns the active parametric roundness percentage (`0..=200`).
     #[must_use]
     pub const fn roundness_percent(&self) -> u16 {
         self.raw.roundness_percent
     }
 
-    /// Returns the compositor's recent presented frame rate (frames per second).
     #[must_use]
     pub const fn compositor_fps(&self) -> u32 {
         self.raw.compositor_fps
     }
 
-    /// Returns the `kylver` compositor process CPU load in tenths of a percent (`34` = `3.4%`).
     #[must_use]
     pub const fn compositor_cpu_tenths(&self) -> u32 {
         self.raw.compositor_cpu_tenths
@@ -289,11 +260,6 @@ impl From<CompositorSnapshot> for KylverCompositorSnapshot {
     }
 }
 
-/// Resolves the primary [`OutputSummary`] from an ordered slice of compositor outputs,
-/// independent of transient pointer/window focus.
-///
-/// Prefers the first enabled, non-mirrored output positioned at `(0, 0)`, then the first enabled
-/// non-mirrored output, then the first enabled output, and finally the first output in slice order.
 #[must_use]
 pub fn primary_output_summary(outputs: &[OutputSummary]) -> Option<&OutputSummary> {
     outputs
@@ -308,8 +274,6 @@ pub fn primary_output_summary(outputs: &[OutputSummary]) -> Option<&OutputSummar
         .or_else(|| outputs.first())
 }
 
-/// Maps a Kylver layout plugin ID (e.g. `"master"`, `"dwindle"`, `"scroll"`, `"floating"`) to a
-/// canonical vector icon identifier.
 #[must_use]
 pub fn layout_icon_for(layout_id: &str) -> &'static str {
     match layout_id.trim().to_ascii_lowercase().as_str() {

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Declarative `input.toml` schema, layered system/user loading, range clamping, wildcard device
-//! matching, and atomic [`InputConfigStore`] persistence.
-
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -16,79 +13,52 @@ use serde::{Deserialize, Serialize};
 use crate::error::TokenError;
 use crate::paths::{XdgEnv, kylver_data_file_candidates};
 
-/// Immutable distribution-level input defaults file path.
 pub const SYSTEM_INPUT_PATH: &str = "/usr/share/kylver/input.toml";
 
-/// Minimum allowed keyboard repeat delay in milliseconds.
 pub const MIN_REPEAT_DELAY_MS: i32 = 100;
-/// Maximum allowed keyboard repeat delay in milliseconds.
 pub const MAX_REPEAT_DELAY_MS: i32 = 2000;
-/// Default keyboard repeat delay in milliseconds.
 pub const DEFAULT_REPEAT_DELAY_MS: i32 = 250;
 
-/// Minimum allowed keyboard repeat rate in characters per second (`0` disables repeat).
 pub const MIN_REPEAT_RATE: i32 = 0;
-/// Maximum allowed keyboard repeat rate in characters per second.
 pub const MAX_REPEAT_RATE: i32 = 200;
-/// Default keyboard repeat rate in characters per second.
 pub const DEFAULT_REPEAT_RATE: i32 = 35;
 
-/// Minimum allowed pointer/touchpad acceleration speed (`libinput` range).
 pub const MIN_ACCEL_SPEED: f64 = -1.0;
-/// Maximum allowed pointer/touchpad acceleration speed (`libinput` range).
 pub const MAX_ACCEL_SPEED: f64 = 1.0;
-/// Default pointer/touchpad acceleration speed.
 pub const DEFAULT_ACCEL_SPEED: f64 = 0.0;
 
-/// Minimum allowed scroll speed multiplier.
 pub const MIN_SCROLL_FACTOR: f64 = 0.1;
-/// Maximum allowed scroll speed multiplier.
 pub const MAX_SCROLL_FACTOR: f64 = 10.0;
-/// Default scroll speed multiplier.
 pub const DEFAULT_SCROLL_FACTOR: f64 = 1.0;
 
-/// Minimum allowed cursor logical size in pixels.
 pub const MIN_CURSOR_SIZE: u32 = 16;
-/// Maximum allowed cursor logical size in pixels.
 pub const MAX_CURSOR_SIZE: u32 = 64;
-/// Default cursor logical size in pixels when neither `input.toml` nor `$XCURSOR_SIZE` specifies
-/// one.
 pub const DEFAULT_CURSOR_SIZE: u32 = 24;
 
-/// Default multi-finger swipe count for compositor workspace switching.
 pub const DEFAULT_WORKSPACE_SWIPE_FINGERS: u32 = 3;
-/// Default multi-finger swipe count for compositor overview toggling.
 pub const DEFAULT_OVERVIEW_SWIPE_FINGERS: u32 = 4;
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Resolves the per-user input override path using the provided [`XdgEnv`]
-/// (`$XDG_CONFIG_HOME/kylver/input.toml` or `~/.config/kylver/input.toml`).
 #[must_use]
 pub fn user_input_path_with_env(env: &XdgEnv) -> Option<PathBuf> {
     env.kylver_config_dir().map(|dir| dir.join("input.toml"))
 }
 
-/// Resolves the per-user input override path from the current process environment
-/// (`$XDG_CONFIG_HOME/kylver/input.toml` or `~/.config/kylver/input.toml`).
 #[must_use]
 pub fn user_input_path() -> Option<PathBuf> {
     user_input_path_with_env(&XdgEnv::from_env())
 }
 
-/// Touchpad multi-finger tap button mapping (`libinput` tap button map).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TapButtonMap {
-    /// 1 finger = left, 2 fingers = right, 3 fingers = middle (default).
     #[default]
     Lrm,
-    /// 1 finger = left, 2 fingers = middle, 3 fingers = right.
     Lmr,
 }
 
 impl TapButtonMap {
-    /// Returns the canonical kebab-case TOML/wire representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -97,7 +67,6 @@ impl TapButtonMap {
         }
     }
 
-    /// Parses a tap button map string (`"lrm"` or `"lmr"`, case-insensitive).
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -123,21 +92,16 @@ impl FromStr for TapButtonMap {
     }
 }
 
-/// Touchpad physical click method (`libinput` click method).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ClickMethod {
-    /// Software button areas along the bottom edge of the clickpad.
     ButtonAreas,
-    /// Multi-finger click detection (1 = left, 2 = right, 3 = middle).
     #[default]
     Clickfinger,
-    /// Disable software click methods.
     None,
 }
 
 impl ClickMethod {
-    /// Returns the canonical kebab-case TOML/wire representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -147,7 +111,6 @@ impl ClickMethod {
         }
     }
 
-    /// Parses a click method string (`"button-areas"`, `"clickfinger"`, or `"none"`).
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
@@ -177,23 +140,17 @@ impl FromStr for ClickMethod {
     }
 }
 
-/// Touchpad or pointer scroll trigger method (`libinput` scroll method).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ScrollMethod {
-    /// Two-finger touchpad scrolling (default).
     #[default]
     TwoFinger,
-    /// Single-finger edge scrolling along the touchpad border.
     Edge,
-    /// Hold a designated button and move the pointer to scroll.
     OnButtonDown,
-    /// Disable virtual scrolling.
     NoScroll,
 }
 
 impl ScrollMethod {
-    /// Returns the canonical kebab-case TOML/wire representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -204,8 +161,6 @@ impl ScrollMethod {
         }
     }
 
-    /// Parses a scroll method string (`"two-finger"`, `"edge"`, `"on-button-down"`, or
-    /// `"no-scroll"`).
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
@@ -236,19 +191,15 @@ impl FromStr for ScrollMethod {
     }
 }
 
-/// Pointer/touchpad motion acceleration profile (`libinput` acceleration profile).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AccelProfile {
-    /// Velocity-dependent pointer acceleration (default).
     #[default]
     Adaptive,
-    /// Linear 1:1 unaccelerated pointer motion.
     Flat,
 }
 
 impl AccelProfile {
-    /// Returns the canonical kebab-case TOML/wire representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -257,7 +208,6 @@ impl AccelProfile {
         }
     }
 
-    /// Parses an acceleration profile string (`"adaptive"` or `"flat"`).
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -283,25 +233,16 @@ impl FromStr for AccelProfile {
     }
 }
 
-/// Resolved keyboard XKB and key-repeat configuration (`[keyboard]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeyboardConfig {
-    /// XKB rules name (empty uses `xkbcommon` system default, typically `"evdev"`).
     pub rules: String,
-    /// XKB keyboard model (e.g. `"pc105"`, empty for default).
     pub model: String,
-    /// Comma-separated XKB layout codes (e.g. `"us"`, `"us,de,jp"`).
     pub layout: String,
-    /// Comma-separated XKB layout variants matching layout slots (e.g. `",nodeadkeys,"`).
     pub variant: String,
-    /// Comma-separated XKB options (e.g. `"grp:win_space_toggle,caps:escape"`).
     pub options: String,
-    /// Delay before key repeat starts in milliseconds (clamped to `100..=2000`).
     pub repeat_delay: i32,
-    /// Key repeat rate in characters per second (clamped to `0..=200`; `0` disables repeat).
     pub repeat_rate: i32,
-    /// Whether NumLock should be enabled automatically when the session starts.
     pub numlock_by_default: bool,
 }
 
@@ -321,7 +262,6 @@ impl Default for KeyboardConfig {
 }
 
 impl KeyboardConfig {
-    /// Returns a normalized copy with trimmed strings and numeric ranges clamped safely.
     #[must_use]
     pub fn normalized(self) -> Self {
         Self {
@@ -339,37 +279,22 @@ impl KeyboardConfig {
     }
 }
 
-/// Resolved touchpad configuration (`[touchpad]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TouchpadConfig {
-    /// Enable tap-to-click.
     pub tap: bool,
-    /// Multi-finger tap button mapping (`lrm` or `lmr`).
     pub tap_button_map: TapButtonMap,
-    /// Enable tap-and-drag gestures.
     pub tap_and_drag: bool,
-    /// Keep drag locked briefly between consecutive finger lifts.
     pub tap_drag_lock: bool,
-    /// Invert scroll direction to match touch content movement.
     pub natural_scroll: bool,
-    /// Clickpad physical click method (`button-areas`, `clickfinger`, or `none`).
     pub click_method: ClickMethod,
-    /// Touchpad scroll method (`two-finger`, `edge`, `on-button-down`, or `no-scroll`).
     pub scroll_method: ScrollMethod,
-    /// Disable touchpad while typing on an internal keyboard.
     pub dwt: bool,
-    /// Disable touchpad while using a trackpoint.
     pub dwtp: bool,
-    /// Pointer acceleration speed (clamped to `-1.0..=1.0`).
     pub accel_speed: f64,
-    /// Pointer acceleration profile (`adaptive` or `flat`).
     pub accel_profile: AccelProfile,
-    /// Emulate middle click via simultaneous left+right click.
     pub middle_emulation: bool,
-    /// Swap left and right primary mouse buttons.
     pub left_handed: bool,
-    /// Scroll delta multiplier (clamped to `0.1..=10.0`).
     pub scroll_factor: f64,
 }
 
@@ -395,7 +320,6 @@ impl Default for TouchpadConfig {
 }
 
 impl TouchpadConfig {
-    /// Returns a normalized copy with non-finite floats sanitized and ranges clamped safely.
     #[must_use]
     pub fn normalized(self) -> Self {
         Self {
@@ -416,21 +340,14 @@ impl TouchpadConfig {
     }
 }
 
-/// Resolved mouse / trackball / external pointer configuration (`[pointer]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PointerConfig {
-    /// Pointer acceleration speed (clamped to `-1.0..=1.0`).
     pub accel_speed: f64,
-    /// Pointer acceleration profile (`adaptive` or `flat`).
     pub accel_profile: AccelProfile,
-    /// Invert vertical/horizontal scroll direction.
     pub natural_scroll: bool,
-    /// Swap primary left and right buttons.
     pub left_handed: bool,
-    /// Emulate middle click via simultaneous left+right click.
     pub middle_emulation: bool,
-    /// Scroll delta multiplier (clamped to `0.1..=10.0`).
     pub scroll_factor: f64,
 }
 
@@ -448,7 +365,6 @@ impl Default for PointerConfig {
 }
 
 impl PointerConfig {
-    /// Returns a normalized copy with non-finite floats sanitized and ranges clamped safely.
     #[must_use]
     pub fn normalized(self) -> Self {
         Self {
@@ -469,26 +385,18 @@ impl PointerConfig {
     }
 }
 
-/// Resolved cursor theme, size, and auto-hide configuration (`[cursor]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CursorConfig {
-    /// Explicit XCursor theme name (`None` lets `$XCURSOR_THEME` apply).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
-    /// Explicit cursor logical size in pixels clamped to `16..=64` (`None` lets `$XCURSOR_SIZE`
-    /// apply).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u32>,
-    /// Hide the pointer cursor while typing on a keyboard.
     pub hide_when_typing: bool,
-    /// Auto-hide cursor after inactivity in milliseconds (`0` disables auto-hide).
     pub inactive_timeout_ms: u64,
 }
 
 impl CursorConfig {
-    /// Returns a normalized copy with trimmed theme name (empty becomes `None`) and size clamped
-    /// into `16..=64`.
     #[must_use]
     pub fn normalized(self) -> Self {
         Self {
@@ -500,17 +408,12 @@ impl CursorConfig {
     }
 }
 
-/// Resolved compositor multi-touch / trackpad gesture configuration (`[gestures]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GesturesConfig {
-    /// Finger count for compositor workspace swipe (`0` disables compositor workspace swipe).
     pub workspace_swipe_fingers: u32,
-    /// Finger count for compositor overview swipe (`0` disables compositor overview swipe).
     pub overview_swipe_fingers: u32,
-    /// Invert horizontal direction of workspace swipe gestures.
     pub workspace_swipe_invert: bool,
-    /// Forward pinch gestures directly to the focused Wayland client.
     pub pinch_to_client: bool,
 }
 
@@ -526,83 +429,58 @@ impl Default for GesturesConfig {
 }
 
 impl GesturesConfig {
-    /// Returns a normalized copy of the gesture configuration.
     #[must_use]
     pub const fn normalized(self) -> Self {
         self
     }
 }
 
-/// Per-device configuration override block (`[[device]]`), evaluated in declaration order where
-/// later matching blocks override earlier blocks.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceOverrideConfig {
-    /// Exact device name or case-insensitive wildcard pattern (`*` / `?`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub match_name: Option<String>,
-    /// Exact kernel sysfs name (e.g. `"event4"`) or wildcard pattern.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sysname: Option<String>,
-    /// Optional USB/PCI vendor identifier (e.g. `1133` / `0x046d`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vendor_id: Option<u32>,
-    /// Optional USB/PCI product identifier (e.g. `16514` / `0x4082`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub product_id: Option<u32>,
-    /// Optional tap-to-click override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tap: Option<bool>,
-    /// Optional multi-finger tap button map override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tap_button_map: Option<TapButtonMap>,
-    /// Optional tap-and-drag override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tap_and_drag: Option<bool>,
-    /// Optional tap-drag-lock override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tap_drag_lock: Option<bool>,
-    /// Optional natural scrolling override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub natural_scroll: Option<bool>,
-    /// Optional clickpad click method override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub click_method: Option<ClickMethod>,
-    /// Optional scroll method override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scroll_method: Option<ScrollMethod>,
-    /// Optional disable-while-typing override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dwt: Option<bool>,
-    /// Optional disable-while-trackpointing override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dwtp: Option<bool>,
-    /// Optional acceleration speed override (clamped to `-1.0..=1.0`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accel_speed: Option<f64>,
-    /// Optional acceleration profile override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accel_profile: Option<AccelProfile>,
-    /// Optional middle-button emulation override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub middle_emulation: Option<bool>,
-    /// Optional left-handed button swap override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub left_handed: Option<bool>,
-    /// Optional scroll delta multiplier override (clamped to `0.1..=10.0`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scroll_factor: Option<f64>,
-    /// Optional Wayland output connector name mapped to this touchscreen or graphics tablet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mapped_output: Option<String>,
-    /// Optional 2×3 affine touch calibration matrix `[a, b, c, d, e, f]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calibration_matrix: Option<[f32; 6]>,
 }
 
 impl DeviceOverrideConfig {
-    /// Returns a normalized copy with strings trimmed, numeric knobs clamped, and non-finite
-    /// calibration matrices rejected cleanly.
     #[must_use]
     pub fn normalized(self) -> Self {
         Self {
@@ -641,21 +519,14 @@ impl DeviceOverrideConfig {
     }
 }
 
-/// Complete resolved Kylver input configuration loaded from `input.toml` layers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputConfig {
-    /// XKB keyboard layout and repeat configuration.
     pub keyboard: KeyboardConfig,
-    /// Touchpad settings.
     pub touchpad: TouchpadConfig,
-    /// External pointer / mouse settings.
     pub pointer: PointerConfig,
-    /// Cursor theme, size, and auto-hide settings.
     pub cursor: CursorConfig,
-    /// Compositor multi-finger gesture settings.
     pub gestures: GesturesConfig,
-    /// Per-device override blocks (`[[device]]`), evaluated in declaration order.
     #[serde(
         default,
         rename = "device",
@@ -666,8 +537,6 @@ pub struct InputConfig {
 }
 
 impl InputConfig {
-    /// Returns a normalized copy with all strings trimmed and numeric fields clamped into safe
-    /// compositor ranges.
     #[must_use]
     pub fn normalized(self) -> Self {
         Self {
@@ -684,22 +553,12 @@ impl InputConfig {
         }
     }
 
-    /// Parses a complete (or partially defaulted) [`InputConfig`] from a TOML string and
-    /// normalizes all fields.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidToml`] if the TOML syntax or field types are invalid.
     pub fn from_toml_str(raw: &str) -> Result<Self, TokenError> {
         let parsed: Self =
             toml::from_str(raw).map_err(|err| TokenError::InvalidToml(err.to_string()))?;
         Ok(parsed.normalized())
     }
 
-    /// Reads, parses, and normalizes an [`InputConfig`] from disk.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::Io`] if reading fails, or [`TokenError::InvalidToml`] if parsing
-    /// fails.
     pub fn from_toml_file(path: &Path) -> Result<Self, TokenError> {
         let raw = fs::read_to_string(path).map_err(|err| TokenError::Io {
             path: path.display().to_string(),
@@ -708,173 +567,121 @@ impl InputConfig {
         Self::from_toml_str(&raw)
     }
 
-    /// Serializes this [`InputConfig`] to a human-readable TOML document.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidToml`] if TOML serialization fails.
     pub fn to_toml_string_pretty(&self) -> Result<String, TokenError> {
         toml::to_string_pretty(self).map_err(|err| TokenError::InvalidToml(err.to_string()))
     }
 }
 
-/// Sparse `[keyboard]` override table.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeyboardConfigOverride {
-    /// Optional override for `keyboard.rules`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules: Option<String>,
-    /// Optional override for `keyboard.model`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Optional override for `keyboard.layout`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
-    /// Optional override for `keyboard.variant`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
-    /// Optional override for `keyboard.options`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<String>,
-    /// Optional override for `keyboard.repeat_delay`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repeat_delay: Option<i32>,
-    /// Optional override for `keyboard.repeat_rate`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repeat_rate: Option<i32>,
-    /// Optional override for `keyboard.numlock_by_default`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub numlock_by_default: Option<bool>,
 }
 
-/// Sparse `[touchpad]` override table.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TouchpadConfigOverride {
-    /// Optional override for `touchpad.tap`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tap: Option<bool>,
-    /// Optional override for `touchpad.tap_button_map`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tap_button_map: Option<TapButtonMap>,
-    /// Optional override for `touchpad.tap_and_drag`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tap_and_drag: Option<bool>,
-    /// Optional override for `touchpad.tap_drag_lock`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tap_drag_lock: Option<bool>,
-    /// Optional override for `touchpad.natural_scroll`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub natural_scroll: Option<bool>,
-    /// Optional override for `touchpad.click_method`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub click_method: Option<ClickMethod>,
-    /// Optional override for `touchpad.scroll_method`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scroll_method: Option<ScrollMethod>,
-    /// Optional override for `touchpad.dwt`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dwt: Option<bool>,
-    /// Optional override for `touchpad.dwtp`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dwtp: Option<bool>,
-    /// Optional override for `touchpad.accel_speed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accel_speed: Option<f64>,
-    /// Optional override for `touchpad.accel_profile`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accel_profile: Option<AccelProfile>,
-    /// Optional override for `touchpad.middle_emulation`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub middle_emulation: Option<bool>,
-    /// Optional override for `touchpad.left_handed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub left_handed: Option<bool>,
-    /// Optional override for `touchpad.scroll_factor`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scroll_factor: Option<f64>,
 }
 
-/// Sparse `[pointer]` override table.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PointerConfigOverride {
-    /// Optional override for `pointer.accel_speed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accel_speed: Option<f64>,
-    /// Optional override for `pointer.accel_profile`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accel_profile: Option<AccelProfile>,
-    /// Optional override for `pointer.natural_scroll`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub natural_scroll: Option<bool>,
-    /// Optional override for `pointer.left_handed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub left_handed: Option<bool>,
-    /// Optional override for `pointer.middle_emulation`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub middle_emulation: Option<bool>,
-    /// Optional override for `pointer.scroll_factor`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scroll_factor: Option<f64>,
 }
 
-/// Sparse `[cursor]` override table.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CursorConfigOverride {
-    /// Optional override for `cursor.theme` (an empty string clears a lower-layer theme override).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
-    /// Optional override for `cursor.size` (clamped to `16..=64`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u32>,
-    /// Optional override for `cursor.hide_when_typing`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hide_when_typing: Option<bool>,
-    /// Optional override for `cursor.inactive_timeout_ms`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inactive_timeout_ms: Option<u64>,
 }
 
-/// Sparse `[gestures]` override table.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GesturesConfigOverride {
-    /// Optional override for `gestures.workspace_swipe_fingers`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_swipe_fingers: Option<u32>,
-    /// Optional override for `gestures.overview_swipe_fingers`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overview_swipe_fingers: Option<u32>,
-    /// Optional override for `gestures.workspace_swipe_invert`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_swipe_invert: Option<bool>,
-    /// Optional override for `gestures.pinch_to_client`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinch_to_client: Option<bool>,
 }
 
-/// Sparse TOML input override document layered on top of system defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputConfigOverride {
-    /// Sparse keyboard overrides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<KeyboardConfigOverride>,
-    /// Sparse touchpad overrides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub touchpad: Option<TouchpadConfigOverride>,
-    /// Sparse pointer overrides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pointer: Option<PointerConfigOverride>,
-    /// Sparse cursor overrides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<CursorConfigOverride>,
-    /// Sparse gesture overrides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gestures: Option<GesturesConfigOverride>,
-    /// Per-device override blocks (`[[device]]`) appended in precedence order.
     #[serde(
         default,
         rename = "device",
@@ -885,19 +692,10 @@ pub struct InputConfigOverride {
 }
 
 impl InputConfigOverride {
-    /// Parses a sparse [`InputConfigOverride`] from a TOML string.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidToml`] if the TOML syntax or field types are invalid.
     pub fn from_toml_str(raw: &str) -> Result<Self, TokenError> {
         toml::from_str(raw).map_err(|err| TokenError::InvalidToml(err.to_string()))
     }
 
-    /// Reads and parses a sparse [`InputConfigOverride`] from disk.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::Io`] if reading fails, or [`TokenError::InvalidToml`] if parsing
-    /// fails.
     pub fn from_toml_file(path: &Path) -> Result<Self, TokenError> {
         let raw = fs::read_to_string(path).map_err(|err| TokenError::Io {
             path: path.display().to_string(),
@@ -906,11 +704,6 @@ impl InputConfigOverride {
         Self::from_toml_str(&raw)
     }
 
-    /// Returns a normalized copy with strings trimmed, numeric ranges clamped, non-finite floats
-    /// sanitized, and per-device overrides normalized.
-    ///
-    /// An explicit empty or whitespace-only `cursor.theme` is preserved as `Some(String::new())`
-    /// so user overrides can intentionally clear a lower-layer theme setting.
     #[must_use]
     pub fn normalized(self) -> Self {
         Self {
@@ -971,16 +764,10 @@ impl InputConfigOverride {
         }
     }
 
-    /// Serializes this sparse [`InputConfigOverride`] to a human-readable TOML document.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidToml`] if TOML serialization fails.
     pub fn to_toml_string_pretty(&self) -> Result<String, TokenError> {
         toml::to_string_pretty(self).map_err(|err| TokenError::InvalidToml(err.to_string()))
     }
 
-    /// Applies all present (`Some`) override fields onto `target`, appends any `[[device]]`
-    /// blocks, and normalizes `target` in place.
     pub fn apply_to(&self, target: &mut InputConfig) {
         if let Some(kb) = &self.keyboard {
             kb.apply_to(&mut target.keyboard);
@@ -1087,17 +874,12 @@ impl GesturesConfigOverride {
     }
 }
 
-/// Immutable snapshot of the resolved input configuration published by [`InputConfigStore`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputConfigSnapshot {
-    /// Normalized, merged input configuration.
     pub config: InputConfig,
-    /// Monotonically increasing revision counter bumped on changes or user override updates.
     pub revision: u64,
 }
 
-/// Thread-safe layered `input.toml` store supporting XDG system/user layering, live reload, and
-/// atomic write-temp-rename user override persistence.
 #[derive(Debug, Clone)]
 pub struct InputConfigStore {
     snapshot: Arc<RwLock<InputConfigSnapshot>>,
@@ -1113,17 +895,11 @@ impl Default for InputConfigStore {
 }
 
 impl InputConfigStore {
-    /// Loads the layered input configuration from ascending `$XDG_DATA_DIRS` / `$XDG_DATA_HOME`
-    /// `input.toml` candidates and [`user_input_path`].
-    ///
-    /// Missing or malformed files at startup are skipped gracefully so the compositor always boots
-    /// with a valid normalized configuration.
     #[must_use]
     pub fn load_default() -> Self {
         Self::load_default_with_env(&XdgEnv::from_env())
     }
 
-    /// Deterministic helper backing [`Self::load_default`] for isolated unit tests.
     #[must_use]
     pub fn load_default_with_env(env: &XdgEnv) -> Self {
         let system_paths = kylver_data_file_candidates(env, "input.toml");
@@ -1131,19 +907,12 @@ impl InputConfigStore {
         Self::load_from_layers(system_paths, user_path)
     }
 
-    /// Loads the layered input configuration from explicit optional system and user paths.
-    ///
-    /// Missing or malformed files at startup are skipped gracefully.
     #[must_use]
     pub fn load_from_paths(system_path: Option<PathBuf>, user_path: Option<PathBuf>) -> Self {
         let system_paths: Vec<PathBuf> = system_path.into_iter().collect();
         Self::load_from_layers(system_paths, user_path)
     }
 
-    /// Loads the layered input configuration from ascending system/data `input.toml` layers and an
-    /// optional user override path.
-    ///
-    /// Missing or malformed files at startup are skipped gracefully.
     #[must_use]
     pub fn load_from_layers(system_paths: Vec<PathBuf>, user_path: Option<PathBuf>) -> Self {
         let config = load_merged_input_config_graceful(&system_paths, user_path.as_deref());
@@ -1158,7 +927,6 @@ impl InputConfigStore {
         }
     }
 
-    /// Creates an in-memory store seeded with `config` and no backing filesystem paths.
     #[must_use]
     pub fn in_memory(config: InputConfig) -> Self {
         Self {
@@ -1172,35 +940,25 @@ impl InputConfigStore {
         }
     }
 
-    /// Loads and validates a single user `input.toml` override file without ignoring errors.
-    ///
-    /// Returns `Ok(None)` when `path` does not exist.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::Io`] or [`TokenError::InvalidToml`] if reading or parsing fails.
     pub fn load_user_override(path: &Path) -> Result<Option<InputConfigOverride>, TokenError> {
         read_override_if_exists(path)
     }
 
-    /// Returns the primary configured system defaults path, if any.
     #[must_use]
     pub fn system_path(&self) -> Option<&Path> {
         self.system_paths.first().map(PathBuf::as_path)
     }
 
-    /// Returns all ascending-precedence system/data `input.toml` paths.
     #[must_use]
     pub fn system_paths(&self) -> &[PathBuf] {
         &self.system_paths
     }
 
-    /// Returns the configured per-user `input.toml` override path, if any.
     #[must_use]
     pub fn user_path(&self) -> Option<&Path> {
         self.user_path.as_deref()
     }
 
-    /// Returns a cloned copy of the current [`InputConfigSnapshot`].
     #[must_use]
     pub fn snapshot(&self) -> InputConfigSnapshot {
         let guard = self
@@ -1210,21 +968,11 @@ impl InputConfigStore {
         guard.clone()
     }
 
-    /// Returns the current monotonic revision counter.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.snapshot().revision
     }
 
-    /// Reloads all configured system and user `input.toml` layers from disk.
-    ///
-    /// Missing files are ignored; existing files that fail to read or parse return `Err` while
-    /// preserving the last known-good snapshot. Returns `Ok(true)` when the effective normalized
-    /// [`InputConfig`] changed (bumping `revision`), or `Ok(false)` when unchanged.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::Io`] or [`TokenError::InvalidToml`] if an existing `input.toml` file
-    /// cannot be read or parsed.
     pub fn reload(&self) -> Result<bool, TokenError> {
         let _write_guard = self
             .write_lock
@@ -1247,17 +995,6 @@ impl InputConfigStore {
         Ok(true)
     }
 
-    /// Atomically reads, mutates, persists (via temp file + rename), and re-merges the per-user
-    /// `input.toml` override, bumping [`InputConfigSnapshot::revision`] and returning the updated
-    /// snapshot.
-    ///
-    /// For [`Self::in_memory`] stores where [`Self::user_path`] is `None`, mutates a fresh
-    /// [`InputConfigOverride`], applies it in memory onto the current configuration, bumps
-    /// `revision`, and returns the updated snapshot without touching the filesystem.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::Io`] or [`TokenError::InvalidToml`] if reading the existing user
-    /// file, serializing the updated override, or atomically writing the file fails.
     pub fn update_user_override(
         &self,
         mutate: impl FnOnce(&mut InputConfigOverride),
@@ -1301,8 +1038,6 @@ impl InputConfigStore {
     }
 }
 
-/// Pure case-insensitive wildcard matcher supporting `*` (zero or more characters) and `?` (any
-/// single character) in guaranteed `O(n * m)` worst-case time with zero regex dependencies.
 #[must_use]
 pub fn device_pattern_matches(pattern: &str, device_name: &str) -> bool {
     let pat: Vec<char> = pattern.to_lowercase().chars().collect();

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! In-process wire client and event records for output-management protocol tests.
 use std::{
     collections::HashMap,
     ffi::CString,

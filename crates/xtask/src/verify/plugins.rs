@@ -214,8 +214,6 @@ impl<'a> Manifest<'a> {
     }
 }
 
-/// Extracts and validates root-level `entry` (defaulting to `"sync.luau"`) and `templates = [...]`
-/// paths from a sync plugin `manifest.toml`.
 pub(super) fn parse_sync_manifest_assets(
     label: &str,
     manifest_content: &str,

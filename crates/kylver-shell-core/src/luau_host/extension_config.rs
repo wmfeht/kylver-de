@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Synchronize enabled extensions before delivering their settings.
-
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -99,10 +97,6 @@ fn notify_settings(mgr: &mut ExtensionManager, id: &str, settings: Value, source
     false
 }
 
-/// Applies persisted `shell.toml` `[extensions]` enable/disable state and per-extension setting
-/// overrides to `mgr` (used on startup and full shell reload).
-///
-/// Returns `true` if any extension state or config changed.
 pub fn sync_extensions_config(mgr: &mut ExtensionManager, ext_cfg: &ExtensionsConfig) -> bool {
     let mut changed = sync_enabled(mgr, ext_cfg, Source::Startup);
 
@@ -118,15 +112,8 @@ pub fn sync_extensions_config(mgr: &mut ExtensionManager, ext_cfg: &ExtensionsCo
     changed
 }
 
-/// Extension ID of the bundled native workspace strip widget.
 pub const WORKSPACES_EXTENSION_ID: &str = "kylver.workspaces";
 
-/// Builds the effective JSON config payload delivered to extension `ext_id` on startup, reload,
-/// or `shell.toml` updates.
-///
-/// For [`WORKSPACES_EXTENSION_ID`], injects top-level `workspace_count` from [`ShellConfig`] so
-/// the unified workspace count setting drives the bar strip live alongside extension-local
-/// preferences (such as `show_layout_badge`).
 #[must_use]
 pub fn extension_effective_config_json(shell_cfg: &ShellConfig, ext_id: &str) -> Value {
     let mut val = shell_cfg.extensions.extension_settings_json(ext_id);
@@ -143,8 +130,6 @@ pub fn extension_effective_config_json(shell_cfg: &ShellConfig, ext_id: &str) ->
     val
 }
 
-/// Applies full [`ShellConfig`] extension enablement, per-extension overrides, and top-level
-/// `workspace_count` synchronization to `mgr`.
 pub fn sync_shell_config_to_extensions(
     mgr: &mut ExtensionManager,
     shell_cfg: &ShellConfig,

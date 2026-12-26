@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Atomic KMS CRTC/plane/connector property helpers, RAII property blob guard,
-//! [`DrmHdrController`], and legacy-guarded atomic CRTC/plane teardown.
-
 use std::os::fd::AsRawFd;
 
 use kylver_tokens::hdr::OutputBpc;
@@ -19,20 +16,16 @@ use tracing::{debug, warn};
 use super::super::runtime::DrmOutputSlot;
 use super::metadata::HDR_OUTPUT_METADATA_LEN;
 
-/// Required connector `"Colorspace"` enum value for RGB HDR10 scanout (never `"BT2020_YCC"`).
 const COLORSPACE_BT2020_RGB: &[u8] = b"BT2020_RGB";
 
-/// Default connector `"Colorspace"` enum value when resetting back to SDR.
 const COLORSPACE_DEFAULT: &[u8] = b"Default";
 
-/// DRM plane `"rotation"` bitmask constants (`drm_mode.h`).
 const DRM_MODE_ROTATE_0: u64 = 1 << 0;
 const DRM_MODE_ROTATE_90: u64 = 1 << 1;
 const DRM_MODE_ROTATE_180: u64 = 1 << 2;
 const DRM_MODE_ROTATE_270: u64 = 1 << 3;
 const DRM_MODE_REFLECT_X: u64 = 1 << 4;
 
-/// Converts a Smithay [`Transform`] into its DRM plane `"rotation"` bitmask value.
 #[must_use]
 pub(in crate::backend::drm) const fn drm_transform_rotation_bits(transform: Transform) -> u64 {
     match transform {
@@ -47,8 +40,6 @@ pub(in crate::backend::drm) const fn drm_transform_rotation_bits(transform: Tran
     }
 }
 
-/// Checks whether a connector `"Colorspace"` enum property supports both `"BT2020_RGB"` and
-/// `"Default"`, rejecting `"BT2020_YCC"`-only or `"BT2020_CYCC"`-only connectors.
 pub(in crate::backend::drm) fn resolve_colorspace_enum_values(
     entries: &[(&[u8], u64)],
 ) -> (Option<u64>, Option<u64>) {
@@ -64,7 +55,6 @@ pub(in crate::backend::drm) fn resolve_colorspace_enum_values(
     (bt2020_rgb, default_val)
 }
 
-/// RAII wrapper destroying a temporary DRM property blob on drop.
 pub(in crate::backend::drm) struct ScopedPropertyBlob<'a, D: ControlDevice> {
     drm: &'a D,
     id: u64,
@@ -101,7 +91,6 @@ impl<D: ControlDevice> Drop for ScopedPropertyBlob<'_, D> {
     }
 }
 
-/// Cached atomic CRTC property handles used by unified HDR modeset and steady-state HDR commits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::backend::drm) struct CrtcAtomicProps {
     pub(in crate::backend::drm) active: Option<property::Handle>,
@@ -167,7 +156,6 @@ impl CrtcAtomicProps {
     }
 }
 
-/// Cached atomic plane property handles used for detaching and configuring KMS planes directly.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::backend::drm) struct PlaneAtomicProps {
     pub(in crate::backend::drm) crtc_id: Option<property::Handle>,
@@ -394,7 +382,6 @@ impl PlaneAtomicProps {
     }
 }
 
-/// Probed connector HDR handles and cached static metadata blob ownership.
 #[derive(Debug, Clone, Default)]
 pub(in crate::backend::drm) struct ProbedHdrProps {
     pub(in crate::backend::drm) crtc_id_prop: Option<property::Handle>,
@@ -462,8 +449,6 @@ impl ProbedHdrProps {
     }
 }
 
-/// Per-output DRM connector HDR controller owning probed properties and any active kernel
-/// `HDR_OUTPUT_METADATA` blob handle.
 #[derive(Debug, Default)]
 pub(in crate::backend::drm) struct DrmHdrController {
     props: ProbedHdrProps,
@@ -580,9 +565,6 @@ impl DrmHdrController {
         self.applied_metadata_bytes = None;
     }
 
-    /// Resets `HDR_OUTPUT_METADATA = 0`, `Colorspace = "Default"`, and restored initial `"max bpc"`
-    /// in a single `ALLOW_MODESET` `AtomicModeReq`, unconditionally destroying any owned metadata
-    /// blob afterward.
     pub(in crate::backend::drm) fn reset(
         &mut self,
         drm: &impl ControlDevice,
@@ -644,7 +626,6 @@ fn destroy_metadata_blob_with_warn(drm: &impl ControlDevice, blob_id: u64) {
     }
 }
 
-/// Returns only overlay plane handles currently attached to `target_crtc` in kernel KMS state.
 pub(in crate::backend::drm) fn overlay_planes_attached_to_crtc(
     drm: &impl ControlDevice,
     overlay_handles: &[plane::Handle],
@@ -657,13 +638,6 @@ pub(in crate::backend::drm) fn overlay_planes_attached_to_crtc(
         .collect()
 }
 
-/// Legacy-guarded single-`AtomicModeReq` CRTC/plane teardown and optional HDR property reset.
-///
-/// Purges CRTC-attached overlay planes from Smithay's `AtomicDrmSurface::used_planes` first via
-/// `clear_plane(p)` so `Drop` never disturbs sibling CRTCs, disables VRR while active, submits
-/// one `ALLOW_MODESET` commit detaching primary + cursor + attached overlays + connector (+ HDR
-/// reset when `reset_hdr == true`) + CRTC (`ACTIVE=0, MODE_ID=0`), calls `reset_state()`, and
-/// retries `use_vrr(false)` after HDR reset if `vrr_enabled()` remained `true`.
 pub(in crate::backend::drm) fn clear_slot_crtc_atomic(
     drm: &DrmDevice,
     slot: &mut DrmOutputSlot,

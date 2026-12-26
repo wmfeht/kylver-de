@@ -1,19 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure, deterministic per-output damage accumulation, swapchain buffer-age ring history,
-//! output-transform projection, and Linux DRM `drm_mode_rect` serialization.
-//!
-//! Computes both:
-//! - **`scanout_damage_clips`** (for atomic KMS `FB_DAMAGE_CLIPS`, enabling Panel Self-Refresh
-//!   / PSR power savings by forwarding only the current frame's physical framebuffer damage
-//!   relative to what is currently displayed on screen), and
-//! - **`render_damage_rects`** (for GPU scissor-clipped partial compositing, accounting for each
-//!   swapchain slot's exact `buffer_age` by unioning the last `buffer_age` frames' damage so no
-//!   stale pixels or ghosting artifacts can ever appear).
-//!
-//! All logic in this module is 100% safe, Smithay-free Rust (zero `unsafe`) so it can be
-//! exhaustively verified without physical DRM/KMS hardware.
-
 mod scene;
 
 use std::collections::{HashMap, VecDeque};
@@ -21,32 +7,19 @@ use std::collections::{HashMap, VecDeque};
 use kylver_core::Rect;
 use kylver_gpu::{OutputTransform, PhysicalRect, logical_rect_to_physical_transformed};
 
-/// Default bounded ring-buffer depth for past per-frame damage sets (covers up to 8-buffered
-/// swapchains while keeping memory and union work strictly `O(1)`).
 pub const MAX_DAMAGE_HISTORY: usize = 8;
 
-/// Maximum number of pairwise-disjoint physical rectangles emitted per frame for KMS
-/// `FB_DAMAGE_CLIPS` and GPU scissor-clipped partial compositing.
 pub const MAX_DAMAGE_CLIPS: usize = 16;
 
-/// Linux DRM/KMS `drm_mode_rect` UAPI layout (`<drm/drm_mode.h>`): inclusive top-left `(x1, y1)`
-/// and exclusive bottom-right `(x2, y2)` in framebuffer pixel coordinates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct DrmModeRect {
-    /// Inclusive left X coordinate in framebuffer pixels.
     pub x1: i32,
-    /// Inclusive top Y coordinate in framebuffer pixels.
     pub y1: i32,
-    /// Exclusive right X coordinate in framebuffer pixels (`x2 > x1`).
     pub x2: i32,
-    /// Exclusive bottom Y coordinate in framebuffer pixels (`y2 > y1`).
     pub y2: i32,
 }
 
 impl DrmModeRect {
-    /// Converts a non-empty [`PhysicalRect`] into a kernel-valid [`DrmModeRect`].
-    ///
-    /// Returns `None` if `rect` is empty or its edges exceed `i32::MAX`.
     #[must_use]
     pub fn from_physical_rect(rect: PhysicalRect) -> Option<Self> {
         if rect.is_empty() {
@@ -59,8 +32,6 @@ impl DrmModeRect {
         (x2 > x1 && y2 > y1).then_some(Self { x1, y1, x2, y2 })
     }
 
-    /// Serializes this rectangle into its exact 16-byte native-endian kernel `drm_mode_rect`
-    /// binary representation without `unsafe`.
     #[must_use]
     pub fn to_ne_bytes(self) -> [u8; 16] {
         let mut out = [0_u8; 16];
@@ -72,8 +43,6 @@ impl DrmModeRect {
     }
 }
 
-/// Converts a slice of physical damage rectangles into kernel [`DrmModeRect`] values, skipping
-/// empty or out-of-range entries.
 #[must_use]
 pub fn drm_mode_rects_from_physical(rects: &[PhysicalRect]) -> Vec<DrmModeRect> {
     rects
@@ -82,8 +51,6 @@ pub fn drm_mode_rects_from_physical(rects: &[PhysicalRect]) -> Vec<DrmModeRect> 
         .collect()
 }
 
-/// Encodes physical damage rectangles into a contiguous native-endian `drm_mode_rect[]` byte
-/// buffer suitable for a KMS `FB_DAMAGE_CLIPS` property blob (`16 * N` bytes, zero `unsafe`).
 #[must_use]
 pub fn encode_drm_mode_rects(rects: &[PhysicalRect]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(rects.len().saturating_mul(16));
@@ -95,12 +62,6 @@ pub fn encode_drm_mode_rects(rects: &[PhysicalRect]) -> Vec<u8> {
     bytes
 }
 
-/// Projects an output-local logical rectangle into a clamped physical framebuffer [`PhysicalRect`]
-/// across all 8 Wayland `wl_output::Transform` orientations and arbitrary fractional scales.
-///
-/// Rounds outward (`floor` on min edges, `ceil` on max edges) and optionally expands by
-/// `expand_px` physical pixels on each side (e.g. `1` pixel for bilinear/AA boundary safety under
-/// fractional scaling) before clamping strictly to `[0..phys_size.0) × [0..phys_size.1)`.
 #[must_use]
 pub fn project_logical_rect_to_physical(
     rect: Rect,
@@ -165,13 +126,6 @@ fn clipped_pixels(phys: Rect, phys_size: (u32, u32)) -> Option<PhysicalRect> {
     Some(PhysicalRect::new(x0, y0, w, h))
 }
 
-/// Projects a buffer-coordinate client damage rectangle `(bx, by, bw, bh)` (as returned by
-/// `wl_surface.damage_buffer` / Smithay's `RendererSurfaceState::damage_since`) through the
-/// surface's `buffer_transform` and normalized `wp_viewport` `src_uv` crop into output-local
-/// logical coordinates inside `dst_rect`.
-///
-/// Returns `None` when the damage rectangle falls completely outside `src_uv` or when any input
-/// dimension is degenerate.
 #[must_use]
 pub fn project_buffer_damage_to_logical(
     damage_rect: (u32, u32, u32, u32),
@@ -252,31 +206,23 @@ fn crop_to_viewport(
     (lw > 0.0 && lh > 0.0).then_some(Rect::new(lx0, ly0, lw, lh))
 }
 
-/// Accumulated damage for a single frame (either full output or a bounded list of pairwise-disjoint
-/// physical rectangles).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameDamage {
-    /// Entire output framebuffer is damaged.
     Full,
-    /// Pairwise-disjoint physical rectangles clamped inside `[0..output_width) × [0..output_height)`.
-    /// An empty `Vec` represents zero damaged pixels.
     Rects(Vec<PhysicalRect>),
 }
 
 impl FrameDamage {
-    /// Returns `true` when this damage represents a full-output invalidation.
     #[must_use]
     pub const fn is_full(&self) -> bool {
         matches!(self, Self::Full)
     }
 
-    /// Returns `true` when this damage contains zero damaged pixels.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         matches!(self, Self::Rects(rects) if rects.is_empty())
     }
 
-    /// Returns the slice of physical rectangles when partial, or `None` when [`Self::Full`].
     #[must_use]
     pub fn as_rects(&self) -> Option<&[PhysicalRect]> {
         match self {
@@ -285,7 +231,6 @@ impl FrameDamage {
         }
     }
 
-    /// Returns `true` if this damage intersects `rect`.
     #[must_use]
     pub fn intersects(&self, rect: PhysicalRect) -> bool {
         if rect.is_empty() {
@@ -298,10 +243,6 @@ impl FrameDamage {
     }
 }
 
-/// Clamps `rects` to `[0..output_width) × [0..output_height)`, merges overlapping/adjacent
-/// rectangles into pairwise-disjoint regions, greedily caps the list to `<= max_clips` by merging
-/// minimum-area-overhead pairs, and collapses to [`FrameDamage::Full`] if the full output is
-/// covered.
 #[must_use]
 pub fn coalesce_damage_rects(
     rects: &[PhysicalRect],
@@ -385,7 +326,6 @@ fn mergeable(a: PhysicalRect, b: PhysicalRect) -> bool {
     a.intersects(b) || touching_x || touching_y
 }
 
-/// Returns true instead of mutating the list when the union covers the output.
 fn merge_pair(rects: &mut Vec<PhysicalRect>, (i, j): (usize, usize), size: (u32, u32)) -> bool {
     let combined = rects[i].union(rects[j]);
     if combined.covers_output(size.0, size.1) {
@@ -405,103 +345,50 @@ fn merge_overlaps_in_place(rects: &mut Vec<PhysicalRect>, size: (u32, u32)) -> b
     false
 }
 
-/// Stable identifier distinguishing visual elements inside an [`OutputSceneSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DamageElementKey {
-    /// Window chrome/container (SSD, Luau decorations, grow-pads, modal scrim).
     WindowChrome(u64),
-    /// A mapped client `wl_surface` (toplevel or subsurface) belonging to a window.
-    WindowSurface {
-        /// Owning managed `WindowId` raw value.
-        window_id: u64,
-        /// Stable hash identifying the `wl_surface` object ID.
-        surface_hash: u64,
-    },
-    /// An `xdg_popup` surface tree node.
+    WindowSurface { window_id: u64, surface_hash: u64 },
     PopupSurface(u64),
-    /// An XWayland override-redirect surface tree node.
     OverrideRedirectSurface(u64),
-    /// An input-method (`zwp_input_method_v2`) candidate popup surface node.
     ImePopupSurface(u64),
-    /// A `kylver-shell` panel (`PanelId` raw value).
     ShellPanel(u64),
-    /// A drag-and-drop preview icon surface node.
     DndIconSurface(u64),
-    /// A client-provided pointer cursor `wl_surface` (or subsurface) node.
     ClientCursorSurface(u64),
-    /// Compositor-drawn software pointer cursor.
     SoftwareCursor,
 }
 
-/// One visible element captured in z-order for per-output frame-to-frame damage differencing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackedDamageElement {
-    /// Stable element identity used to detect additions, removals, moves, and z-order changes.
     pub key: DamageElementKey,
-    /// Full visual bounding box in physical pixels (including SSD chrome, decorations, shadows).
     pub visual_bounds: PhysicalRect,
-    /// Optional client content bounding box in physical pixels (for clamping sub-surface damage).
     pub content_bounds: Option<PhysicalRect>,
-    /// Optional frosted-glass backdrop blur/shadow halo bounds in physical pixels.
-    ///
-    /// Whenever frame damage intersects `blur_halo_bounds`, the panel's full `visual_bounds` is
-    /// added to scanout damage and GPU rendering conservatively falls back to a full-frame pass
-    /// so `BackdropBlurPipeline` never suffers partial-blur edge halos or double-blending.
     pub blur_halo_bounds: Option<PhysicalRect>,
-    /// Fingerprint of non-content visual attributes (opacity, scale, rotation, corner radius,
-    /// SSD/decoration revision, panel frame sequence, texture key/generation, modal scrim, etc.).
     pub state_hash: u64,
-    /// Optional monotonic Wayland surface commit counter (`CommitCounter`) for client surfaces.
     pub surface_commit: Option<u64>,
-    /// Optional projected physical-space sub-surface damage rectangles since the previous frame's
-    /// `surface_commit`. When `None` and `surface_commit` changed, `visual_bounds` is damaged.
     pub committed_damage: Option<Vec<PhysicalRect>>,
 }
 
-/// Global per-output visual state compared across consecutive frames.
-///
-/// Any change to these fields (or `force_full_frame == true`) conservatively invalidates the
-/// entire output for that frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputSceneGlobalState {
-    /// Physical output framebuffer dimensions `(width, height)`.
     pub physical_size: (u32, u32),
-    /// Output scale in 1/120th units (`scale_120`).
     pub scale_120: u32,
-    /// Active output transform (`OutputTransform` quarter-turns / flip bits).
     pub transform: u8,
-    /// Optional mirrored source output raw ID.
     pub mirror_of: Option<u64>,
-    /// Active theme + decoration registry revision.
     pub theme_revision: u64,
-    /// Active decoded wallpaper slot generations (`[slot0, slot1]`).
     pub wallpaper_generations: [Option<u64>; 2],
-    /// Active workspace number displayed on this output.
     pub active_workspace: u32,
-    /// Whether fullscreen mode is active on this output.
     pub has_fullscreen: bool,
-    /// Bit-exact software CTM matrix when active (`None` when hardware CTM or identity).
     pub shader_ctm_bits: Option<[u32; 9]>,
-    /// Conservative full-frame override set whenever overview, workspace slide, spring animations,
-    /// resize crossfades, wallpaper animation, drop preview, visual bell, session lock, capture
-    /// freeze, intermediate render target, or single-window isolation is active.
     pub force_full_frame: bool,
 }
 
-/// Complete z-ordered visual snapshot of one output for one frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputSceneSnapshot {
-    /// Global output and scene-level state.
     pub global: OutputSceneGlobalState,
-    /// Visible elements in back-to-front z-order.
     pub elements: Vec<TrackedDamageElement>,
 }
 
-/// Uncommitted per-frame damage update returned by [`OutputDamageTracker::plan_frame`].
-///
-/// Callers MUST pass this token to [`OutputDamageTracker::commit`] only after both GPU rendering
-/// and KMS presentation succeed, ensuring failed commits or `EBUSY` retries never corrupt swapchain
-/// buffer ages or scanout history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDamageCommit {
     slot_key: u64,
@@ -509,26 +396,15 @@ pub struct PendingDamageCommit {
     snapshot: OutputSceneSnapshot,
 }
 
-/// Computed damage plan for one composited output frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputFrameDamagePlan {
-    /// Age of the acquired swapchain buffer slot (`0` = unknown/new, `1` = previous frame,
-    /// `2` = double-buffered, `3` = triple-buffered, etc.).
     pub buffer_age: u32,
-    /// Current frame's damage relative to the immediately preceding frame.
     pub current_frame_damage: FrameDamage,
-    /// Physical rectangles to attach to atomic KMS `FB_DAMAGE_CLIPS`, or `None` to signal a
-    /// full-framebuffer KMS update (`FB_DAMAGE_CLIPS = 0`).
     pub scanout_damage_clips: Option<Vec<PhysicalRect>>,
-    /// Physical scissor rectangles for GPU partial compositing (`LoadOp::Load` +
-    /// `set_scissor_rect`), or `None` when a full-frame `LoadOp::Clear` redraw is required.
     pub render_damage_rects: Option<Vec<PhysicalRect>>,
-    /// Deferred commit token to apply via [`OutputDamageTracker::commit`] once presentation
-    /// succeeds.
     pub pending_commit: PendingDamageCommit,
 }
 
-/// Pure per-output damage accumulator and swapchain buffer-age ring tracker.
 #[derive(Debug, Clone)]
 pub struct OutputDamageTracker {
     max_history: usize,
@@ -546,15 +422,11 @@ impl Default for OutputDamageTracker {
 }
 
 impl OutputDamageTracker {
-    /// Creates a new [`OutputDamageTracker`] with [`MAX_DAMAGE_HISTORY`] ring depth and
-    /// [`MAX_DAMAGE_CLIPS`] maximum disjoint clips.
     #[must_use]
     pub fn new() -> Self {
         Self::with_limits(MAX_DAMAGE_HISTORY, MAX_DAMAGE_CLIPS)
     }
 
-    /// Creates a new [`OutputDamageTracker`] with explicit history ring capacity and maximum clip
-    /// count (both clamped to at least `1`).
     #[must_use]
     pub fn with_limits(max_history: usize, max_clips: usize) -> Self {
         let cap = max_history.max(1);
@@ -568,14 +440,11 @@ impl OutputDamageTracker {
         }
     }
 
-    /// Returns the current buffer age of `slot_key` (`0` when unknown/new/invalidated).
     #[must_use]
     pub fn buffer_age(&self, slot_key: u64) -> u32 {
         self.slot_ages.get(&slot_key).copied().unwrap_or(0)
     }
 
-    /// Returns the surface commit counter recorded on the previous committed frame for `key`,
-    /// allowing callers to query incremental surface damage since that exact commit on this output.
     #[must_use]
     pub fn prev_surface_commit(&self, key: DamageElementKey) -> Option<u64> {
         let prev = self.prev_snapshot.as_ref()?;
@@ -585,26 +454,16 @@ impl OutputDamageTracker {
             .and_then(|e| e.surface_commit)
     }
 
-    /// Returns `true` once at least one composited frame has been committed since initialization
-    /// or the last [`Self::invalidate_full`].
     #[must_use]
     pub const fn is_scanout_synced(&self) -> bool {
         self.scanout_synced
     }
 
-    /// Returns the number of past per-frame damage entries currently stored in the ring buffer.
     #[must_use]
     pub fn history_len(&self) -> usize {
         self.history.len()
     }
 
-    /// Resets all swapchain slot buffer ages, damage history, previous scene snapshot, and scanout
-    /// sync state so the next frame performs a full-output redraw and clears KMS `FB_DAMAGE_CLIPS`
-    /// to `0`.
-    ///
-    /// Must be called on modeset, resolution/scale/transform/mirror change, DPMS off/on, VT
-    /// `PauseSession`/`ActivateSession`, `GPU_LOST`, Direct Scanout transitions, CPU fallback,
-    /// and unrecovered commit errors.
     pub fn invalidate_full(&mut self) {
         self.history.clear();
         self.slot_ages.clear();
@@ -612,20 +471,14 @@ impl OutputDamageTracker {
         self.scanout_synced = false;
     }
 
-    /// Invalidates the buffer age of a single swapchain slot (e.g. when a slot is re-imported or
-    /// its GPU render failed).
     pub fn invalidate_slot(&mut self, slot_key: u64) {
         let _ = self.slot_ages.remove(&slot_key);
     }
 
-    /// Resets all tracked swapchain slot ages without dropping the scanout snapshot (e.g. when
-    /// swapchain buffers are reallocated while keeping output geometry unchanged).
     pub fn reset_buffer_ages(&mut self) {
         self.slot_ages.clear();
     }
 
-    /// Computes the [`OutputFrameDamagePlan`] for `snapshot` rendered into `slot_key` without
-    /// mutating committed tracker state.
     #[must_use]
     pub fn plan_frame(
         &self,
@@ -685,11 +538,6 @@ impl OutputDamageTracker {
         }
     }
 
-    /// Commits a previously planned frame after both GPU rendering and KMS submission succeeded.
-    ///
-    /// Advances the bounded damage history ring, increments the age of all other swapchain slots,
-    /// sets `pending.slot_key`'s age to `1`, records `pending.snapshot` as the new baseline, and
-    /// marks scanout as synchronized.
     pub fn commit(&mut self, pending: PendingDamageCommit) {
         if self.history.len() == self.max_history {
             let _ = self.history.pop_front();

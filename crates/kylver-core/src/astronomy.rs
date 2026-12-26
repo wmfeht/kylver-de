@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust solar ephemeris calculations (declination, subsolar coordinates, topocentric
-//! altitude/azimuth, sunrise/sunset, civil twilight, and polar day/night classification) with
-//! zero timezone-database dependencies so both `kylver-compositor` (Night Light) and
-//! `kylver-services` (world clock / calendar) share one authoritative math implementation.
-
 use serde::{Deserialize, Serialize};
 
 const SECS_PER_DAY: f64 = 86_400.0;
@@ -26,49 +21,31 @@ impl Zenith {
     }
 }
 
-/// Instantaneous solar coordinates and topocentric elevation/azimuth for an observer.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SolarPosition {
-    /// Solar declination (subsolar latitude) in degrees `[-23.44, +23.44]`.
     pub declination_deg: f64,
-    /// Subsolar longitude in degrees `[-180.0, 180.0]` for global day/night terminator rendering.
     pub subsolar_lon_deg: f64,
-    /// Equation of time in minutes (`apparent_solar_time - mean_solar_time`).
     pub equation_of_time_min: f64,
-    /// Solar elevation above the horizon in degrees `[-90.0, +90.0]`.
     pub altitude_deg: f64,
-    /// Solar azimuth in degrees `[0.0, 360.0)` clockwise from true North.
     pub azimuth_deg: f64,
 }
 
-/// Classification of the 24-hour daylight regime at a latitude/date.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DaylightKind {
-    /// Standard day with both sunrise and sunset crossings.
     Normal,
-    /// Sun remains above the horizon for the entire 24-hour period (midnight sun).
     PolarDay,
-    /// Sun remains below the horizon for the entire 24-hour period.
     PolarNight,
 }
 
-/// Daily solar noon, sunrise/sunset, and civil twilight timestamps for an observer location.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaylightTimes {
-    /// Daylight regime classification for the observer's local solar day.
     pub kind: DaylightKind,
-    /// UTC unix timestamp of solar noon for the observer's local solar day.
     pub solar_noon_unix: i64,
-    /// UTC unix timestamp of sunrise (`None` during polar day or polar night).
     pub sunrise_unix: Option<i64>,
-    /// UTC unix timestamp of sunset (`None` during polar day or polar night).
     pub sunset_unix: Option<i64>,
-    /// UTC unix timestamp of civil dawn (sun 6° below horizon).
     pub civil_dawn_unix: Option<i64>,
-    /// UTC unix timestamp of civil dusk (sun 6° below horizon).
     pub civil_dusk_unix: Option<i64>,
-    /// Duration of daylight in seconds (`0` for polar night, `86_400` for polar day).
     pub daylight_secs: u32,
 }
 
@@ -80,7 +57,6 @@ struct SolarEphemeris {
     gmst_deg: f64,
 }
 
-/// Keep fractional seconds through solar noon and crossing refinement.
 #[derive(Clone, Copy)]
 struct SolarInstant(f64);
 
@@ -126,13 +102,11 @@ fn solar_ephemeris(SolarInstant(unix_secs): SolarInstant) -> SolarEphemeris {
     }
 }
 
-/// Returns the apparent geocentric ecliptic longitude of the Sun in degrees `[0.0, 360.0)`.
 #[must_use]
 pub fn solar_ecliptic_longitude_deg(unix_secs: i64) -> f64 {
     solar_ephemeris(SolarInstant(unix_secs as f64)).ecliptic_lon_deg
 }
 
-/// Returns the Earth subsolar `(latitude_deg, longitude_deg)` at `unix_secs`.
 #[must_use]
 pub fn subsolar_point(unix_secs: i64) -> (f64, f64) {
     let eph = solar_ephemeris(SolarInstant(unix_secs as f64));
@@ -164,7 +138,6 @@ impl Observer {
     }
 }
 
-/// Computes instantaneous solar coordinates and observer elevation/azimuth at `(lat_deg, lon_deg)`.
 #[must_use]
 pub fn solar_position(unix_secs: i64, lat_deg: f64, lon_deg: f64) -> SolarPosition {
     let eph = solar_ephemeris(SolarInstant(unix_secs as f64));
@@ -196,8 +169,6 @@ fn observer_position(eph: &SolarEphemeris, observer: Observer) -> SolarPosition 
     }
 }
 
-/// Computes sunrise, sunset, solar noon, civil twilight, and daylight duration for the local
-/// solar day containing `unix_secs` at `(lat_deg, lon_deg)`.
 #[must_use]
 pub fn daylight_times(unix_secs: i64, lat_deg: f64, lon_deg: f64) -> DaylightTimes {
     let observer = Observer::new(Degrees(lat_deg), Degrees(lon_deg));
@@ -289,7 +260,6 @@ impl SolarDay {
     }
 }
 
-/// Solar hour angle expressed as a time offset from noon.
 #[derive(Clone, Copy)]
 struct HourAngle {
     seconds: f64,

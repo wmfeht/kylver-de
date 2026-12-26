@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! In-process compositor for the text-input and touch wire tests.
-
 use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
@@ -32,7 +30,6 @@ pub(super) struct TouchSample {
     pub(super) time_ms: u32,
 }
 
-/// Object IDs on the mock connection are distinct from registry names and serials.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct WireId(u32);
 

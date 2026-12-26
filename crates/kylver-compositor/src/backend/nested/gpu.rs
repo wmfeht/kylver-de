@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Vulkan protocol advertisement and Stage B GPU lifetime and reset.
-
 use super::{NestedInputAdapter, SurfaceRecoveryState, surface::NestedSurfaceHost};
 use crate::{
     backend::scene::{PooledRenderTarget, StageBSceneHost},
@@ -18,8 +16,6 @@ use std::{
 use tracing::{info, warn};
 use winit::window::Window;
 
-/// Probes a Linux DRM render node (`/dev/dri/renderD*`) matching `ctx` when running on hardware
-/// Vulkan, returning `(path, st_rdev)` or `None` on software Vulkan / containers without DRM.
 fn probe_nested_drm_render_node(ctx: &VulkanHostContext) -> Option<(PathBuf, u64)> {
     if ctx.capabilities().is_software_rasterizer {
         return None;
@@ -69,21 +65,12 @@ fn find_render_node_in_dir(dir: &Path, predicate: impl Fn(u64) -> bool) -> Optio
     None
 }
 
-/// Synchronizes Vulkan-driven `zwp_linux_dmabuf_v1` against the active [`VulkanHostContext`]
-/// (used on startup and after `GPU_LOST` recovery).
-///
-/// `wp_linux_drm_syncobj_manager_v1` is intentionally left unadvertised in the nested `winit`
-/// backend because nested dev mode runs a `winit` event loop without DRM `calloop` acquire-point
-/// blocker sources or `ExplicitSyncPool`.
 pub(super) fn sync_vulkan_protocols(state: &mut KylverState, ctx: &VulkanHostContext) -> bool {
     let render_node = probe_nested_drm_render_node(ctx);
     let render_node_rdev = render_node.as_ref().map(|(_, rdev)| *rdev);
     state.init_dmabuf_from_vulkan(ctx.drm_format_modifiers(), None, render_node_rdev)
 }
 
-/// Synchronizes [`KylverState`] output geometry and [`NestedInputAdapter`] physical window
-/// dimensions against `window.inner_size()`, returning clamped `(width, height)` suitable for
-/// `wgpu::Surface` configuration or recreation.
 pub(super) fn sync_nested_window_dimensions(
     window: &Window,
     state: &mut KylverState,
@@ -138,10 +125,6 @@ impl Graphics {
         })
     }
 
-    /// Recovers the nested Stage B GPU stack after `GPU_LOST`: drops the old `wgpu::Surface`, resets
-    /// `StageBSceneHost` + `MemfdPanelHost`, recreates and reconfigures `wgpu::Surface`, re-syncs
-    /// Vulkan `zwp_linux_dmabuf_v1` / `linux-drm-syncobj-v1`, flushes deferred shell `frame_done`s,
-    /// and broadcasts `gpu_reset` to `kylver-shell`.
     pub(super) fn recover(
         &mut self,
         state: &mut KylverState,

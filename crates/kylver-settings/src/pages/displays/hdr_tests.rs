@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Comprehensive `InMemorySettingsHost` tests for HDR controls, compositor-synchronized
-//! multi-output revert, draft telemetry isolation, deep-links, capture/streaming, and accordion
-//! `clear_fields` resets (§7.3 #4).
-
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;

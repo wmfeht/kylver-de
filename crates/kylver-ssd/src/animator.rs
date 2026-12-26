@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Per-window focus fades, spring transitions and continuous animation clock for resolved
-//! decorations.
-
 use std::collections::{HashMap, HashSet};
 
 use kylver_core::{SpringScalar, WindowDecorationContext, WindowId};
@@ -177,7 +174,6 @@ impl WindowAnimState {
     }
 }
 
-/// Tracks transitions and continuous effect clocks for every managed window.
 #[derive(Default)]
 pub struct DecorationAnimator {
     windows: HashMap<WindowId, WindowAnimState>,
@@ -186,7 +182,6 @@ pub struct DecorationAnimator {
 }
 
 impl DecorationAnimator {
-    /// Creates an empty decoration animator.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -200,8 +195,6 @@ impl DecorationAnimator {
                 .any(|w| w.last_resolved.has_continuous_animation());
     }
 
-    /// Removes animation state for closed windows using a caller-supplied liveness predicate.
-    /// Returns `true` if at least one window was removed.
     pub fn prune_closed_with(&mut self, mut is_live: impl FnMut(WindowId) -> bool) -> bool {
         let before = self.windows.len();
         self.windows.retain(|&id, _| is_live(id));
@@ -212,15 +205,10 @@ impl DecorationAnimator {
         removed
     }
 
-    /// Removes animation state for closed windows. Returns `true` if at least one window was
-    /// removed.
     pub fn prune_closed(&mut self, live: &HashSet<WindowId>) -> bool {
         self.prune_closed_with(|id| live.contains(&id))
     }
 
-    /// Updates a window's target [`ResolvedDecoration`], starting or snapping its spring
-    /// transition as appropriate. Returns `true` if the window's target, settled state, or active
-    /// continuous animation state changed.
     pub fn set_target(
         &mut self,
         window_id: WindowId,
@@ -259,9 +247,6 @@ impl DecorationAnimator {
         changed || self.any_continuous != prev_any_continuous
     }
 
-    /// Advances all active decoration transitions and the continuous animation clock by
-    /// `dt_secs`, reporting both whether another frame is needed and whether any tracked window's
-    /// resolved state or continuous clock changed (including the final settling frame).
     pub(crate) fn step_with_change(
         &mut self,
         dt_secs: f32,
@@ -297,27 +282,20 @@ impl DecorationAnimator {
         }
     }
 
-    /// Advances all active decoration transitions and the continuous animation clock by
-    /// `dt_secs`. Returns `true` if any window is currently animating.
     pub fn step(&mut self, dt_secs: f32, animations_enabled: bool) -> bool {
         self.step_with_change(dt_secs, animations_enabled).animating
     }
 
-    /// Returns the current interpolated [`ResolvedDecoration`] for `window_id`, if tracked.
     #[must_use]
     pub fn current(&self, window_id: WindowId) -> Option<&ResolvedDecoration> {
         self.windows.get(&window_id).map(|w| &w.last_resolved)
     }
 
-    /// Returns the current continuous animation clock in seconds (wraps cleanly at 3600s).
     #[must_use]
     pub const fn elapsed_secs(&self) -> f32 {
         self.elapsed_secs
     }
 
-    /// Returns `true` when `window_id` has an active transition or, when
-    /// `animations_enabled` is `true`, a continuous decoration effect (marching dashed border,
-    /// rotating gradient, or breathing glow).
     #[must_use]
     pub fn is_window_transitioning(&self, window_id: WindowId, animations_enabled: bool) -> bool {
         self.windows.get(&window_id).is_some_and(|entry| {
@@ -326,8 +304,6 @@ impl DecorationAnimator {
         })
     }
 
-    /// Returns `true` while any window has an in-flight transition or an active continuous
-    /// effect (marching dashed border, rotating gradient, or breathing glow).
     #[must_use]
     pub fn is_animating(&self) -> bool {
         self.any_continuous || self.windows.values().any(WindowAnimState::is_transitioning)

@@ -148,9 +148,6 @@ fn check_wallpaper_pixels(
     assert!(green[0] < green[1] && green[1] < green[2], "{green:?}");
 }
 
-/// Rasterizes the live `CpuPanelRuntime` scene through Rune's CPU reference painter
-/// (`rune::render::cpu_boot::paint`, which samples `runtime.images`) and returns tightly
-/// packed RGBA8 pixels `(width * height * 4)`.
 fn rasterize_modal_rgba(harness: &ModalLayoutHarness, width: u32, height: u32) -> Vec<u8> {
     let rt = harness.runtime.runtime();
     let scene = rune::render::cpu_boot::Scene::new(

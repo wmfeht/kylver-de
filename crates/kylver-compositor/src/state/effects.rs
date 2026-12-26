@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure reducer [`Effect`] execution and external process spawning on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{
@@ -253,8 +251,6 @@ impl KylverState {
         }
     }
 
-    /// Every size-changing configure protects the frame from older buffer commits until
-    /// the client acknowledges it, including replies sent outside the reducer.
     fn send_xdg_configure(
         &mut self,
         id: WindowId,

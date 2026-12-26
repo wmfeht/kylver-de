@@ -1,34 +1,24 @@
 // SPDX-License-Identifier: MIT
 
-//! 32-byte native-endian Linux UAPI `struct hdr_output_metadata` packing, 5-part HDR capability
-//! evaluation, and 10-bit PQ scanout polarity/format helpers.
-
 use kylver_core::hdr::EffectiveOutputCalibration;
 use kylver_tokens::hdr::HdrMetadataMode;
 use smithay::backend::allocator::Fourcc;
 
 use crate::edid::EdidHdrCapabilities;
 
-/// Exact byte length of Linux UAPI `struct hdr_output_metadata` (30 payload + 2 trailing pad).
 pub(in crate::backend::drm) const HDR_OUTPUT_METADATA_LEN: usize = 32;
 
-/// `HDMI_STATIC_METADATA_TYPE1` (`drm_mode.h`).
 const HDMI_STATIC_METADATA_TYPE1: u32 = 0;
 
-/// `HDMI_EOTF_SMPTE_ST2084` (`drm_mode.h`).
 const HDMI_EOTF_SMPTE_ST2084: u8 = 2;
 
-/// Maximum encoded CIE 1931 chromaticity value (`50000` == `0xC350`, representing `1.0`).
 pub(in crate::backend::drm) const CIE_XY_MAX_ENCODED: u16 = 0xC350;
 
-/// Standard BT.2020 RGB CIE 1931 xy primaries `[R, G, B]`.
 pub(in crate::backend::drm) const BT2020_RGB_XY: [[f32; 2]; 3] =
     [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]];
 
-/// Standard CIE D65 white point `(x, y)`.
 pub(in crate::backend::drm) const D65_WHITE_XY: [f32; 2] = [0.3127, 0.3290];
 
-/// Input parameters for packing a 32-byte native-endian Linux UAPI `struct hdr_output_metadata`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::backend::drm) struct HdrOutputMetadataInput {
     pub(in crate::backend::drm) primaries_xy: [[f32; 2]; 3],
@@ -40,7 +30,6 @@ pub(in crate::backend::drm) struct HdrOutputMetadataInput {
 }
 
 impl HdrOutputMetadataInput {
-    /// Builds static metadata bytes from effective display calibration and optional EDID primaries.
     pub(in crate::backend::drm) fn from_calibration(
         cal: EffectiveOutputCalibration,
         edid_hdr_caps: &EdidHdrCapabilities,
@@ -67,7 +56,6 @@ impl HdrOutputMetadataInput {
     }
 }
 
-/// Encodes one CIE 1931 chromaticity coordinate scaled by `50000`, clamped to `0..=0xC350`.
 fn encode_cie_xy_u16(value: f32) -> u16 {
     if !value.is_finite() {
         return 0;
@@ -95,8 +83,6 @@ fn write_u16_ne(buf: &mut [u8; HDR_OUTPUT_METADATA_LEN], offset: usize, value: u
     buf[offset..offset + 2].copy_from_slice(&value.to_ne_bytes());
 }
 
-/// Packs Linux UAPI `struct hdr_output_metadata` Type 1 ST 2084 PQ into an exact 32-byte
-/// native-endian buffer (30 payload bytes + 2 trailing zero alignment bytes).
 #[must_use]
 pub(in crate::backend::drm) fn pack_hdr_output_metadata(
     input: HdrOutputMetadataInput,
@@ -130,7 +116,6 @@ pub(in crate::backend::drm) fn pack_hdr_output_metadata(
     out
 }
 
-/// Evaluates the 5-part HDR capability contract for an output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::backend::drm) struct HdrCapabilityInputs {
     pub(in crate::backend::drm) is_atomic: bool,
@@ -152,7 +137,6 @@ impl HdrCapabilityInputs {
     }
 }
 
-/// Returns `true` if `fourcc` is one of the 10-bit HDR scanout FourCCs (`XB30`/`AB30`/`XR30`/`AR30`).
 #[must_use]
 pub(in crate::backend::drm) const fn is_hdr_scanout_fourcc(fourcc: Fourcc) -> bool {
     matches!(
@@ -161,7 +145,6 @@ pub(in crate::backend::drm) const fn is_hdr_scanout_fourcc(fourcc: Fourcc) -> bo
     )
 }
 
-/// Returns the `wgpu::TextureFormat` expected for a DRM output slot's negotiated scanout config.
 #[must_use]
 pub(in crate::backend::drm) const fn expected_scanout_wgpu_format(
     hdr_enabled: bool,
@@ -173,7 +156,6 @@ pub(in crate::backend::drm) const fn expected_scanout_wgpu_format(
     }
 }
 
-/// Helper checking whether a live slot's `swapchain` FourCC matches `hdr_enabled` polarity.
 #[must_use]
 pub(in crate::backend::drm) const fn scanout_polarity_matches(
     fourcc: Fourcc,

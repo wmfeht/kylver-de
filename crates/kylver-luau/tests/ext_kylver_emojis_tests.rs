@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Headless integration tests for the bundled `kylver.emojis` `--!strict` Luau
-//! 480px framed-card Emoji Picker extension and its bundled Unicode CLDR dataset.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Human-readable formatting and default confirmations for `kylverctl hdr`.
-
 use std::fmt::Write as _;
 
 use kylver_protocol::ipc::{HdrCommand, HdrPresetTarget};

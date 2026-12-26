@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Wayland `XdgShellHandler`, `XdgDialogHandler`, `XdgSystemBellHandler`,
-//! `ForeignToplevelListHandler`, `XdgDecorationHandler`, `FractionalScaleHandler`, and
-//! `OutputHandler` implementations on [`KylverState`].
-
 use std::time::Instant;
 
 use kylver_core::{Action, DecorationStyle, ResizeEdges, Size, WindowId};

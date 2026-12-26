@@ -2,54 +2,35 @@
 
 use super::*;
 
-/// Boxed asynchronous future returned by [`DdcTransport`] operations.
 pub type DdcFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Errors returned by [`DdcTransport`] implementations.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum DdcError {
-    /// `ddcutil` is not installed or unavailable in this environment.
     #[error("ddcutil unavailable: {0}")]
     ToolUnavailable(String),
-    /// Current user lacks read/write permissions on `/dev/i2c-*` (e.g. not in `i2c` group).
     #[error("i2c permission denied: {0}")]
     PermissionDenied(String),
-    /// Subprocess exceeded its bounded timeout.
     #[error("ddcutil timed out after {timeout_ms}ms on i2c bus {bus}")]
-    Timeout {
-        /// I2C bus index (`0` for `detect`).
-        bus: u32,
-        /// Configured timeout in milliseconds.
-        timeout_ms: u64,
-    },
-    /// `ddcutil` exited with an error or returned unparseable output.
+    Timeout { bus: u32, timeout_ms: u64 },
     #[error("ddcutil command failed: {0}")]
     CommandFailed(String),
 }
 
 impl DdcError {
-    /// Returns `true` when this error indicates persistent host unavailability (missing `ddcutil`
-    /// binary or missing `/dev/i2c-*` group permissions) rather than a transient bus error.
     #[must_use]
     pub const fn is_unavailable(&self) -> bool {
         matches!(self, Self::ToolUnavailable(_) | Self::PermissionDenied(_))
     }
 }
 
-/// Asynchronous DDC/CI brightness transport abstraction.
 pub trait DdcTransport: Send + Sync {
-    /// Reads current brightness percentage (`0..=100`, VCP `0x10`) from I2C `bus`.
     fn get_brightness(&self, bus: u32) -> DdcFuture<'_, Result<u32, DdcError>>;
 
-    /// Sets brightness percentage (`1..=100`, VCP `0x10`) on I2C `bus`.
     fn set_brightness(&self, bus: u32, percent: u32) -> DdcFuture<'_, Result<(), DdcError>>;
 
-    /// Discovers DDC/CI-capable displays via `ddcutil detect --terse`.
     fn detect_displays(&self) -> DdcFuture<'_, Result<Vec<DdcDetectedDisplay>, DdcError>>;
 }
 
-/// Production [`DdcTransport`] backed by asynchronous `ddcutil` invocations with bounded timeouts
-/// and single-shot actionable diagnostics on missing binary or `i2c` group permissions.
 #[derive(Debug)]
 pub struct DdcutilTransport {
     program: OsString,
@@ -64,8 +45,6 @@ impl Default for DdcutilTransport {
 }
 
 impl DdcutilTransport {
-    /// Creates a [`DdcutilTransport`] invoking `ddcutil` from `PATH` with
-    /// [`DEFAULT_DDCUTIL_TIMEOUT`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -75,7 +54,6 @@ impl DdcutilTransport {
         }
     }
 
-    /// Creates a [`DdcutilTransport`] with an explicit executable path and bounded timeout.
     #[must_use]
     pub fn with_program(program: impl Into<OsString>, timeout: Duration) -> Self {
         Self {
@@ -246,7 +224,6 @@ impl DdcTransport for DdcutilTransport {
     }
 }
 
-/// Offline no-op transport that never spawns subprocesses.
 #[derive(Debug, Default)]
 pub(super) struct OfflineDdcTransport;
 

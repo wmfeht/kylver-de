@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Native PolicyKit1 Authentication Agent (`org.freedesktop.PolicyKit1.AuthenticationAgent`)
-//! and LUKS encrypted drive unlock helper (`udisksctl` over stdin).
-//!
-//! This module is 100% safe Rust (`unsafe_code = "deny"`), verifies `uid == 0` callers via
-//! `org.freedesktop.DBus.GetConnectionUnixUser` on both `BeginAuthentication` and
-//! `CancelAuthentication`, discovers `polkit-agent-helper-1` across Linux distributions, pipes
-//! credentials strictly over stdin, and overwrites all in-memory credential buffers with
-//! [`zeroize::Zeroize`] immediately after writing.
-
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -23,28 +14,17 @@ use zbus::zvariant::OwnedValue;
 
 use crate::ServiceError;
 
-/// Well-known PolicyKit1 authority D-Bus service name on the system bus.
 pub const POLKIT_BUS_NAME: &str = "org.freedesktop.PolicyKit1";
-/// PolicyKit1 authority D-Bus object path.
 pub const POLKIT_AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
-/// PolicyKit1 authority D-Bus interface name.
 pub const POLKIT_AUTHORITY_INTERFACE: &str = "org.freedesktop.PolicyKit1.Authority";
-/// Object path exported by Kylver's native PolicyKit1 authentication agent.
 pub const POLKIT_AGENT_PATH: &str = "/org/freedesktop/PolicyKit1/AuthenticationAgent";
-/// D-Bus interface implemented by PolicyKit1 authentication agents.
 pub const POLKIT_AGENT_INTERFACE: &str = "org.freedesktop.PolicyKit1.AuthenticationAgent";
-/// Default fallback path for `polkit-agent-helper-1` when none of the candidate paths exist.
 pub const DEFAULT_POLKIT_HELPER_PATH: &str = "/usr/lib/polkit-1/polkit-agent-helper-1";
-/// Default systemd socket-activated helper endpoint introduced in polkit 127.
 pub const DEFAULT_POLKIT_HELPER_SOCKET: &str = "/run/polkit/agent-helper.socket";
-/// Default `udisksctl` program name used for LUKS drive unlock prompts.
 pub const DEFAULT_UDISKSCTL_PROGRAM: &str = "udisksctl";
-/// Environment variable overriding `polkit-agent-helper-1` discovery with an explicit absolute path.
 pub const POLKIT_HELPER_ENV_VAR: &str = "KYLVER_POLKIT_HELPER";
-/// Synthetic action identifier attached to LUKS encrypted drive unlock prompts.
 pub const DRIVE_UNLOCK_ACTION_ID: &str = "org.kylver.drive-unlock";
 
-/// Multi-distro search paths for `polkit-agent-helper-1` in priority order.
 pub const POLKIT_HELPER_CANDIDATE_PATHS: &[&str] = &[
     "/usr/lib/polkit-1/polkit-agent-helper-1",
     "/usr/libexec/polkit-agent-helper-1",
@@ -58,110 +38,69 @@ const LOGIND_MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
 const LOGIND_SESSION_INTERFACE: &str = "org.freedesktop.login1.Session";
 const LOGIND_USER_INTERFACE: &str = "org.freedesktop.login1.User";
 
-/// D-Bus error returned from `BeginAuthentication` or `CancelAuthentication`.
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
 pub enum PolkitDbusError {
-    /// Underlying `zbus` transport or wire error.
     #[zbus(error)]
     ZBus(zbus::Error),
-    /// Authentication was cancelled by the user, authority, or agent shutdown.
     Cancelled(String),
-    /// Authentication failed or caller authorization was rejected.
     Failed(String),
 }
 
-/// Distinguishes standard PolicyKit1 authorization prompts from LUKS drive unlock prompts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum PolkitPromptKind {
-    /// Standard `org.freedesktop.PolicyKit1.AuthenticationAgent` prompt.
     Polkit,
-    /// Encrypted block device unlock prompt executed via `udisksctl unlock`.
-    DriveUnlock {
-        /// Validated `/dev/...` block device path.
-        device: String,
-        /// Human-readable drive label shown in the modal.
-        label: String,
-    },
+    DriveUnlock { device: String, label: String },
 }
 
-/// Resolved Unix user identity eligible to authenticate a PolicyKit1 request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolkitIdentity {
-    /// PolicyKit1 identity kind (typically `"unix-user"`).
     pub kind: String,
-    /// Numeric Unix user ID, when supplied by PolicyKit1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
-    /// Resolved Unix login name.
     pub username: String,
 }
 
-/// Lifecycle state of an active [`PolkitPrompt`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "message", rename_all = "kebab-case")]
 pub enum PolkitPromptStatus {
-    /// Waiting for user credentials.
     #[default]
     AwaitingInput,
-    /// Helper subprocess is verifying the submitted credentials.
     Authenticating,
-    /// Most recent authentication attempt failed; prompt remains active for retry.
     Error(String),
 }
 
-/// Active or queued authentication prompt displayed to the user.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolkitPrompt {
-    /// Unique PolicyKit1 authentication cookie (or synthetic `drive-unlock:<dev>` cookie).
     pub cookie: String,
-    /// Whether this prompt is a PolicyKit1 request or a LUKS drive unlock request.
     pub kind: PolkitPromptKind,
-    /// PolicyKit1 action identifier (e.g. `"org.freedesktop.policykit.exec"`).
     pub action_id: String,
-    /// Localized prompt message supplied by the authority.
     pub message: String,
-    /// Optional Freedesktop icon name for the action.
     pub icon_name: String,
-    /// Technical and vendor metadata preserved from `BeginAuthentication`'s `details` map
-    /// (`polkit.message`, `program`, `command_line`, vendor metadata, etc.).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, String>,
-    /// Eligible user identities allowed to authorize this prompt.
     pub identities: Vec<PolkitIdentity>,
-    /// Currently selected identity username.
     pub selected_identity: String,
-    /// Current authentication lifecycle status.
     pub status: PolkitPromptStatus,
-    /// Optional PAM or passphrase input prompt label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_text: Option<String>,
-    /// Whether typed input should be echoed (`true`) or masked (`false`).
     #[serde(default)]
     pub echo_on: bool,
 }
 
-/// Reactive snapshot of the PolicyKit1 agent registration status and pending prompt queue.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolkitSnapshot {
-    /// Whether the agent is currently registered with `org.freedesktop.PolicyKit1.Authority`.
     pub registered: bool,
-    /// Currently active prompt at the front of the queue, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<PolkitPrompt>,
-    /// All pending prompts in display priority order (including `active`).
     pub queue: Vec<PolkitPrompt>,
 }
 
-/// Configurable helper binary and socket paths (overridable for deterministic offline unit tests).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolkitHelperConfig {
-    /// Path to `polkit-agent-helper-1` (or a mock script in tests).
     pub polkit_helper_program: PathBuf,
-    /// Optional systemd socket-activated helper endpoint (`/run/polkit/agent-helper.socket`).
     pub polkit_helper_socket: Option<PathBuf>,
-    /// Program name or path for `udisksctl` (or a mock script in tests).
     pub udisksctl_program: PathBuf,
 }
 
@@ -494,21 +433,16 @@ impl PolkitDbusInterface {
     }
 }
 
-/// Native PolicyKit1 Authentication Agent and encrypted drive-unlock coordinator.
 pub struct PolkitAgent {
     inner: Arc<PolkitAgentInner>,
 }
 
 impl PolkitAgent {
-    /// Creates an offline [`PolkitAgent`] without connecting to the system D-Bus (ideal for
-    /// unit tests and headless execution).
     #[must_use]
     pub fn offline() -> Self {
         Self::offline_with_helpers(PolkitHelperConfig::default())
     }
 
-    /// Creates an offline [`PolkitAgent`] with custom helper binary paths (for deterministic
-    /// mock-script tests).
     #[must_use]
     pub fn offline_with_helpers(helpers: PolkitHelperConfig) -> Self {
         Self {
@@ -528,13 +462,11 @@ impl PolkitAgent {
         }
     }
 
-    /// Returns the configured helper binary paths.
     #[must_use]
     pub fn helper_config(&self) -> &PolkitHelperConfig {
         &self.inner.helpers
     }
 
-    /// Returns a cloned snapshot of registration status and queued prompts.
     #[must_use]
     pub fn snapshot(&self) -> PolkitSnapshot {
         self.inner
@@ -544,7 +476,6 @@ impl PolkitAgent {
             .snapshot()
     }
 
-    /// Registers a reactive listener notified whenever the prompt queue or status changes.
     pub fn subscribe(&self, callback: impl Fn(&PolkitSnapshot) + Send + Sync + 'static) {
         self.inner
             .subscribers
@@ -553,14 +484,12 @@ impl PolkitAgent {
             .push(Arc::new(callback));
     }
 
-    /// Immediately cancels all active and queued authentication prompts without performing D-Bus I/O.
     pub fn cancel_all(&self) {
         if self.inner.cancel_all() {
             self.inner.notify();
         }
     }
 
-    /// Enqueues a synthetic PolicyKit1 prompt directly (useful for deterministic offline testing).
     #[must_use]
     pub fn enqueue_test_prompt(
         &self,
@@ -580,8 +509,6 @@ impl PolkitAgent {
         )
     }
 
-    /// Enqueues a synthetic PolicyKit1 prompt with explicit `details` metadata (useful for
-    /// deterministic offline testing of vendor/technical detail disclosures).
     #[must_use]
     pub fn enqueue_test_prompt_with_details(
         &self,
@@ -607,11 +534,6 @@ impl PolkitAgent {
         rx
     }
 
-    /// Queues an encrypted drive unlock prompt returning its cookie. Duplicate requests for the
-    /// same `device` reuse the existing cookie.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if `device` fails strict `/dev/...` path validation.
     pub fn unlock_drive(
         &self,
         device: impl Into<String>,
@@ -658,7 +580,6 @@ impl PolkitAgent {
         Ok(cookie)
     }
 
-    /// Selects a different eligible user identity for the prompt identified by `cookie`.
     pub fn select_identity(&self, cookie: &str, username: &str) -> bool {
         let updated = {
             let mut st = self
@@ -685,8 +606,6 @@ impl PolkitAgent {
         updated
     }
 
-    /// Cancels an active or queued prompt, killing any in-flight helper process and replying
-    /// cleanly to `BeginAuthentication`.
     pub fn cancel(&self, cookie: &str) -> bool {
         self.inner
             .cancel_prompt(cookie, "Authentication cancelled by user")

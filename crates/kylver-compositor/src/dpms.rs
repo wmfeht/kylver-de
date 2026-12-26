@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Display Power Management Signaling (DPMS) state machine, safe DRM connector `"DPMS"`
-//! property helpers, wake-on-input keystroke hygiene, and laptop lid-close switch policies.
-//!
-//! This module is 100% safe Rust (zero `unsafe`) and supports multi-output DRM/KMS configurations
-//! (both global DPMS power-off/on across all connectors and per-connector clamshell power-off of
-//! internal laptop panels while external monitors stay active).
-
 use std::{
     collections::BTreeMap,
     fs,
@@ -23,60 +16,43 @@ use tracing::{debug, warn};
 
 pub use crate::monitors::is_internal_connector;
 
-/// Linux DRM/KMS connector `"DPMS"` property value for powered-on display output
-/// (`DRM_MODE_DPMS_ON`).
 pub const DRM_MODE_DPMS_ON: u64 = 0;
 
-/// Linux DRM/KMS connector `"DPMS"` property value for powered-off display output
-/// (`DRM_MODE_DPMS_OFF`).
 pub const DRM_MODE_DPMS_OFF: u64 = 3;
 
-/// Default grace window after waking a locked session from DPMS off during which the first wake
-/// keystroke is swallowed so accidental wake keys do not leak into the lock-screen password input.
 pub const DEFAULT_DPMS_WAKE_GRACE: Duration = Duration::from_millis(150);
 
-/// Linux evdev keycode for hardware power button (`KEY_POWER`).
 const EVDEV_KEY_POWER: u32 = 116;
 
-/// Linux evdev keycode for hardware sleep button (`KEY_SLEEP`).
 const EVDEV_KEY_SLEEP: u32 = 142;
 
-/// Linux evdev keycode for hardware suspend button (`KEY_SUSPEND`).
 const EVDEV_KEY_SUSPEND: u32 = 205;
 
-/// Default relative path for user shell/lock configuration under `$XDG_CONFIG_HOME` / `~/.config`.
 const SHELL_CONFIG_REL: &str = "kylver/shell.toml";
 
-/// Power state of a display output managed via DRM/KMS DPMS.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum OutputPowerState {
-    /// Output is powered on and eligible for VBlank-paced scanout.
     #[default]
     On,
-    /// Output is powered off (CRTC cleared / connector `"DPMS"` off) with zero GPU submissions.
     Off,
 }
 
 impl OutputPowerState {
-    /// Returns `true` if the output is powered on.
     #[must_use]
     pub const fn is_on(self) -> bool {
         matches!(self, Self::On)
     }
 
-    /// Returns `true` if the output is powered off.
     #[must_use]
     pub const fn is_off(self) -> bool {
         matches!(self, Self::Off)
     }
 
-    /// Converts a boolean powered flag (`true` = on, `false` = off) into [`Self`].
     #[must_use]
     pub const fn from_powered(powered: bool) -> Self {
         if powered { Self::On } else { Self::Off }
     }
 
-    /// Returns the Linux DRM/KMS connector `"DPMS"` property value (`0` = On, `3` = Off).
     #[must_use]
     pub const fn to_drm_dpms_value(self) -> u64 {
         match self {
@@ -86,34 +62,18 @@ impl OutputPowerState {
     }
 }
 
-/// High-level classification of an input event used to decide whether sleeping displays should
-/// wake from DPMS off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InputWakeKind {
-    /// Standard keyboard key event (excluding hardware power/sleep keys).
     Keyboard,
-    /// Pointer motion, button, scroll axis, or touchpad gesture.
     Pointer,
-    /// Touchscreen contact event.
     Touch,
-    /// Drawing tablet tool event.
     Tablet,
-    /// Laptop lid opened (`Switch::Lid` transitioning to `SwitchState::Off`).
     LidOpen,
-    /// Laptop lid closed (`Switch::Lid` transitioning to `SwitchState::On`); never wakes displays.
     LidClose,
-    /// Hardware power-off or sleep key (`KEY_POWER`, `KEY_SLEEP`, `KEY_SUSPEND`); never wakes
-    /// displays.
     PowerOffKey,
-    /// Non-wake administrative or device hotplug event.
     Other,
 }
 
-/// Pure predicate returning `true` when `event_kind` represents active user input that should
-/// wake sleeping displays out of DPMS off.
-///
-/// Keyboard, pointer, touch, tablet, and lid-open events wake displays; lid-close, hardware
-/// power-off/sleep keys, and non-user events never wake displays.
 #[must_use]
 pub const fn should_wake_on_input(event_kind: InputWakeKind) -> bool {
     matches!(
@@ -126,13 +86,6 @@ pub const fn should_wake_on_input(event_kind: InputWakeKind) -> bool {
     )
 }
 
-/// Pure decision helper returning `true` when the first wake keystroke after waking displays from
-/// DPMS off should be swallowed instead of forwarded to the focused surface.
-///
-/// - When unlocked (`!is_locked`), keystrokes are never swallowed (`false`).
-/// - When locked (`is_locked`), the first wake keystroke is swallowed **unless** the user
-///   explicitly pressed a printable character (`is_printable`) at or after `grace`
-///   ([`DEFAULT_DPMS_WAKE_GRACE`], `150 ms`) following the DPMS wake transition.
 #[must_use]
 pub const fn should_swallow_wake_key(
     is_locked: bool,
@@ -149,9 +102,6 @@ pub const fn should_swallow_wake_key(
     true
 }
 
-/// Classifies a Linux evdev keycode (before the `+ 8` XKB offset) into its [`InputWakeKind`] and
-/// whether it corresponds to a printable character key when no non-Shift modifier (`Ctrl`, `Alt`,
-/// `Logo`) is held.
 #[must_use]
 pub const fn classify_evdev_key_wake(
     evdev_code: u32,
@@ -181,8 +131,6 @@ pub const fn classify_evdev_key_wake(
     )
 }
 
-/// Returns `true` if any connector name in `connector_names` is an external (non-internal) display
-/// according to [`is_internal_connector`].
 #[must_use]
 pub fn has_external_connected_display<'a>(
     connector_names: impl IntoIterator<Item = &'a str>,
@@ -192,8 +140,6 @@ pub fn has_external_connected_display<'a>(
         .any(|name| !is_internal_connector(name))
 }
 
-/// Returns `true` when clamshell policy should keep internal laptop panel(s) powered off for the
-/// given `lid_closed` state, configured [`LidCloseAction`], and external display presence.
 #[must_use]
 pub const fn should_keep_internal_clamshell_off(
     lid_closed: bool,
@@ -203,41 +149,21 @@ pub const fn should_keep_internal_clamshell_off(
     lid_closed && has_external_display && !matches!(lid_close_action, LidCloseAction::Ignore)
 }
 
-/// Origin of a laptop lid-state observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LidStateSource {
-    /// Authoritative live `org.freedesktop.login1.Manager.LidClosed` property change
-    /// (`PropertiesChanged` signal).
     LogindSignal,
-    /// Authoritative `org.freedesktop.login1.Manager.LidClosed` property snapshot read on
-    /// startup, system resume (`PrepareForSleep(false)`), or VT reactivation.
     LogindSync,
-    /// Fallback `libinput` `Switch::Lid` toggle event (active only when `systemd-logind` lid
-    /// state monitoring is unavailable).
     LibinputFallback,
 }
 
-/// Actionable lid-state transition computed by [`DpmsController::apply_lid_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LidStateTransition {
-    /// No transition occurred (superseded fallback toggle while `logind` is authoritative, or
-    /// redundant duplicate state matching the current `lid_closed` value).
     Unchanged,
-    /// Lid transitioned from closed to open (`true -> false`): wake sleeping outputs including
-    /// internal panels.
     Opened,
-    /// Lid transitioned live from open to closed (`false -> true`): execute the full configured
-    /// [`LidCloseAction`] policy.
     Closed,
-    /// Authoritative `logind` sync reported the lid is closed (startup, system resume, or VT
-    /// reactivation): reconcile clamshell internal panel power-off without triggering a spurious
-    /// suspend loop or forced lock.
     SyncedClosed,
 }
 
-/// Multi-output DPMS power controller tracking per-connector [`OutputPowerState`], pending KMS
-/// transitions, last transition timestamps, clamshell lid state, and first-wake keystroke
-/// swallowing while locked.
 #[derive(Debug, Clone)]
 pub struct DpmsController {
     outputs: BTreeMap<String, OutputPowerState>,
@@ -261,14 +187,11 @@ impl Default for DpmsController {
 }
 
 impl DpmsController {
-    /// Creates a new [`DpmsController`] initialized with [`OutputPowerState::On`] and
-    /// [`DEFAULT_DPMS_WAKE_GRACE`] (`150 ms`).
     #[must_use]
     pub const fn new() -> Self {
         Self::with_wake_grace(DEFAULT_DPMS_WAKE_GRACE)
     }
 
-    /// Creates a new [`DpmsController`] with a custom locked wake-keystroke `grace` duration.
     #[must_use]
     pub const fn with_wake_grace(grace: Duration) -> Self {
         Self {
@@ -287,7 +210,6 @@ impl DpmsController {
         }
     }
 
-    /// Registers a connector with its initial [`OutputPowerState`].
     pub fn register_output(
         &mut self,
         connector_name: impl Into<String>,
@@ -297,15 +219,12 @@ impl DpmsController {
         self.recompute_global_state();
     }
 
-    /// Removes a disconnected connector from DPMS tracking.
     pub fn unregister_output(&mut self, connector_name: &str) {
         self.outputs.remove(connector_name);
         self.pending_outputs.remove(connector_name);
         self.recompute_global_state();
     }
 
-    /// Returns the tracked [`OutputPowerState`] for `connector_name` (falling back to
-    /// [`Self::global_state`] if the connector is not yet registered).
     #[must_use]
     pub fn output_state(&self, connector_name: &str) -> OutputPowerState {
         self.outputs
@@ -314,21 +233,16 @@ impl DpmsController {
             .unwrap_or(self.global_state)
     }
 
-    /// Returns all registered per-connector power states.
     #[must_use]
     pub const fn outputs(&self) -> &BTreeMap<String, OutputPowerState> {
         &self.outputs
     }
 
-    /// Returns the aggregate global power state (`On` if at least one registered output is on, or
-    /// `Off` when all outputs are off).
     #[must_use]
     pub const fn global_state(&self) -> OutputPowerState {
         self.global_state
     }
 
-    /// Returns `true` if any registered output is currently powered on (or if no outputs are
-    /// registered and `global_state` is `On`).
     #[must_use]
     pub fn any_on(&self) -> bool {
         if self.outputs.is_empty() {
@@ -338,8 +252,6 @@ impl DpmsController {
         }
     }
 
-    /// Returns `true` if any registered output is currently powered off (or if no outputs are
-    /// registered and `global_state` is `Off`).
     #[must_use]
     pub fn any_off(&self) -> bool {
         if self.outputs.is_empty() {
@@ -349,100 +261,66 @@ impl DpmsController {
         }
     }
 
-    /// Returns `true` if all registered outputs are powered off (or if no outputs are registered
-    /// and `global_state` is `Off`).
     #[must_use]
     pub fn all_off(&self) -> bool {
         !self.any_on()
     }
 
-    /// Returns the pending global DPMS power transition, if one has not yet been consumed.
     #[must_use]
     pub const fn pending_change(&self) -> Option<OutputPowerState> {
         self.pending_change
     }
 
-    /// Takes and clears any pending global DPMS power transition.
     pub const fn take_pending_change(&mut self) -> Option<OutputPowerState> {
         self.pending_change.take()
     }
 
-    /// Drains all pending per-connector DPMS transitions.
     pub fn take_pending_output_changes(&mut self) -> BTreeMap<String, OutputPowerState> {
         std::mem::take(&mut self.pending_outputs)
     }
 
-    /// Returns the monotonic timestamp of the last DPMS power transition, if any.
     #[must_use]
     pub const fn last_transition(&self) -> Option<Instant> {
         self.last_transition
     }
 
-    /// Returns the monotonic timestamp of the last DPMS wake (`Off -> On`) transition, if any.
     #[must_use]
     pub const fn last_wake(&self) -> Option<Instant> {
         self.last_wake
     }
 
-    /// Returns the configured locked wake-keystroke grace window.
     #[must_use]
     pub const fn wake_grace(&self) -> Duration {
         self.wake_grace
     }
 
-    /// Updates whether the laptop lid is currently closed (used to keep internal panels asleep in
-    /// clamshell mode when external keyboard/pointer events arrive).
     pub const fn set_lid_closed(&mut self, closed: bool) {
         self.lid_closed = closed;
     }
 
-    /// Returns `true` if the laptop lid is currently recorded as closed.
     #[must_use]
     pub const fn is_lid_closed(&self) -> bool {
         self.lid_closed
     }
 
-    /// Updates the configured [`LidCloseAction`] used to determine whether clamshell mode
-    /// suppresses waking internal laptop panels on non-lid input.
     pub const fn set_lid_close_action(&mut self, action: LidCloseAction) {
         self.lid_close_action = action;
     }
 
-    /// Returns the configured [`LidCloseAction`] used for clamshell wake suppression.
     #[must_use]
     pub const fn lid_close_action(&self) -> LidCloseAction {
         self.lid_close_action
     }
 
-    /// Returns `true` when `org.freedesktop.login1.Manager.LidClosed` is currently authoritative
-    /// over `libinput` `Switch::Lid` fallback events.
     #[must_use]
     pub const fn is_logind_lid_authoritative(&self) -> bool {
         self.logind_lid_authoritative
     }
 
-    /// Clears `systemd-logind` lid-state authority (for example when `LogindBridge` disconnects or
-    /// `PropertiesChanged` monitoring stops), re-enabling `libinput` `Switch::Lid` fallback while
-    /// preserving the last known `lid_closed` state.
     pub const fn clear_logind_lid_authority(&mut self) {
         self.logind_lid_authoritative = false;
     }
 
-    /// Reconciles an incoming lid-state observation from `source` against the current lid state
-    /// and authority, returning the resulting [`LidStateTransition`].
-    ///
-    /// - When `systemd-logind` is authoritative, [`LidStateSource::LibinputFallback`] events are
-    ///   ignored ([`LidStateTransition::Unchanged`]) so stale or delayed `libinput` switch toggles
-    ///   cannot override `org.freedesktop.login1.Manager.LidClosed`.
-    /// - When `systemd-logind` is unavailable, [`LidStateSource::LibinputFallback`] updates
-    ///   `lid_closed` while deduplicating redundant transitions.
-    /// - [`LidStateSource::LogindSignal`] marks `logind` authoritative and emits
-    ///   [`LidStateTransition::Closed`] / [`LidStateTransition::Opened`] only when `lid_closed`
-    ///   actually changes.
-    /// - [`LidStateSource::LogindSync`] marks `logind` authoritative, emits
-    ///   [`LidStateTransition::Opened`] if a previously closed lid is now open (e.g. opened while
-    ///   suspended or on another VT), and emits [`LidStateTransition::SyncedClosed`] when closed
-    ///   so clamshell mode can be reconciled without triggering a spurious suspend loop.
     pub const fn apply_lid_state(
         &mut self,
         source: LidStateSource,
@@ -482,8 +360,6 @@ impl DpmsController {
         }
     }
 
-    /// Applies a global [`DpmsMode`] across all tracked outputs, returning `true` when at least
-    /// one output (or the global state when no outputs are registered) requires a KMS commit.
     pub fn apply_mode(&mut self, mode: DpmsMode, now: Instant) -> bool {
         let currently_on = self.any_on();
         let target = OutputPowerState::from_powered(mode.resolve(currently_on));
@@ -509,8 +385,6 @@ impl DpmsController {
         true
     }
 
-    /// Applies a [`DpmsMode`] transition to a single connector (e.g. powering off only an internal
-    /// panel in clamshell mode), returning `true` if a KMS commit is required.
     pub fn apply_output_mode(
         &mut self,
         connector_name: &str,
@@ -533,8 +407,6 @@ impl DpmsController {
         true
     }
 
-    /// Records the live applied [`OutputPowerState`] for `connector_name` without enqueuing a
-    /// duplicate pending transition.
     pub fn mark_output_state(
         &mut self,
         connector_name: &str,
@@ -552,14 +424,6 @@ impl DpmsController {
         self.recompute_global_state();
     }
 
-    /// Returns `true` if `event_kind` should wake at least one currently sleeping wake-eligible
-    /// output.
-    ///
-    /// While `self.lid_closed` is `true`, `self.lid_close_action` is not
-    /// [`LidCloseAction::Ignore`], and an external display is connected, non-lid-open input
-    /// (keyboard/pointer/touch/tablet) wakes sleeping external displays without waking the closed
-    /// internal laptop panel. [`InputWakeKind::LidOpen`] wakes all sleeping outputs including
-    /// internal panels.
     #[must_use]
     pub fn should_wake_on_input(&self, event_kind: InputWakeKind) -> bool {
         if !should_wake_on_input(event_kind) {
@@ -573,7 +437,6 @@ impl DpmsController {
         })
     }
 
-    /// Returns `true` if `connector_name` should be woken when `event_kind` triggers a DPMS wake.
     #[must_use]
     pub fn connector_eligible_for_wake(
         &self,
@@ -600,9 +463,6 @@ impl DpmsController {
         true
     }
 
-    /// Arms first-wake keystroke swallowing after waking sleeping displays at `now`.
-    ///
-    /// When `is_locked` is `false`, any armed wake-keystroke swallow state is cleared immediately.
     pub const fn record_wake(&mut self, now: Instant, is_locked: bool) {
         self.last_wake = Some(now);
         self.pending_first_wake_key = is_locked;
@@ -611,12 +471,6 @@ impl DpmsController {
         }
     }
 
-    /// Evaluates whether a key press (`keycode`) following a DPMS wake should be swallowed when
-    /// the session is locked.
-    ///
-    /// Consumes the pending first-wake-key latch on evaluation so at most one wake keystroke is
-    /// swallowed per DPMS wake cycle, and records `keycode` when swallowed so its matching key
-    /// release can also be suppressed via [`Self::take_swallowed_wake_keycode`].
     pub fn evaluate_wake_key_press(
         &mut self,
         is_locked: bool,
@@ -639,8 +493,6 @@ impl DpmsController {
         swallow
     }
 
-    /// Returns `true` and clears the tracked keycode if `keycode` matches the previously swallowed
-    /// wake key press (so the matching `KeyState::Released` event is also suppressed).
     pub const fn take_swallowed_wake_keycode(&mut self, keycode: u32) -> bool {
         match self.swallowed_wake_keycode {
             Some(swallowed) if swallowed == keycode => {
@@ -651,13 +503,11 @@ impl DpmsController {
         }
     }
 
-    /// Returns `true` if a first-wake keystroke evaluation is currently armed.
     #[must_use]
     pub const fn has_pending_wake_key_swallow(&self) -> bool {
         self.pending_first_wake_key
     }
 
-    /// Clears any armed wake-keystroke swallow state (e.g. on VT pause or unlock).
     pub const fn clear_wake_key_swallow(&mut self) {
         self.pending_first_wake_key = false;
         self.swallowed_wake_keycode = None;
@@ -675,8 +525,6 @@ impl DpmsController {
     }
 }
 
-/// Finds a mutable DRM connector `"DPMS"` property handle on `connector` via safe
-/// [`ControlDevice::get_properties`] / [`ControlDevice::get_property`] calls.
 #[must_use]
 pub fn find_connector_dpms_property(
     drm: &impl ControlDevice,
@@ -709,11 +557,6 @@ pub fn find_connector_dpms_property(
     None
 }
 
-/// Sets a DRM connector's `"DPMS"` property (`prop`) to [`DRM_MODE_DPMS_ON`] (`0`) or
-/// [`DRM_MODE_DPMS_OFF`] (`3`) using safe [`ControlDevice::set_property`].
-///
-/// # Errors
-/// Returns an error if the underlying DRM `set_property` ioctl fails.
 pub fn set_connector_dpms_property(
     drm: &impl ControlDevice,
     conn: connector::Handle,
@@ -726,13 +569,6 @@ pub fn set_connector_dpms_property(
     })
 }
 
-/// Probes `conn` for its `"DPMS"` property and sets it to `state`.
-///
-/// Returns `Ok(true)` if the connector exposed a mutable `"DPMS"` property and the ioctl
-/// succeeded, or `Ok(false)` if the connector does not expose `"DPMS"`.
-///
-/// # Errors
-/// Returns an error if the connector exposes `"DPMS"` but `set_property` fails.
 pub fn apply_connector_dpms(
     drm: &impl ControlDevice,
     conn: connector::Handle,
@@ -745,14 +581,12 @@ pub fn apply_connector_dpms(
     Ok(true)
 }
 
-/// Cached DRM connector `"DPMS"` property handle mirroring [`crate::ctm::DrmCtmController`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DrmConnectorDpms {
     dpms_property: Option<property::Handle>,
 }
 
 impl DrmConnectorDpms {
-    /// Returns a no-op helper for connectors that do not expose a mutable `"DPMS"` property.
     #[must_use]
     pub const fn unsupported() -> Self {
         Self {
@@ -760,7 +594,6 @@ impl DrmConnectorDpms {
         }
     }
 
-    /// Probes `conn` on `drm` for a mutable `"DPMS"` property handle.
     #[must_use]
     pub fn probe(drm: &impl ControlDevice, conn: connector::Handle) -> Self {
         Self {
@@ -768,24 +601,16 @@ impl DrmConnectorDpms {
         }
     }
 
-    /// Returns `true` if this connector exposes a mutable `"DPMS"` property.
     #[must_use]
     pub const fn supported(&self) -> bool {
         self.dpms_property.is_some()
     }
 
-    /// Returns the cached `"DPMS"` property handle, if available.
     #[must_use]
     pub const fn property(&self) -> Option<property::Handle> {
         self.dpms_property
     }
 
-    /// Applies `state` (`On` = `0`, `Off` = `3`) to `conn` if a `"DPMS"` property was probed.
-    ///
-    /// Returns `Ok(false)` (0 ioctls) when `"DPMS"` is unsupported on this connector.
-    ///
-    /// # Errors
-    /// Returns an error if the DRM `set_property` ioctl fails.
     pub fn set_power(
         &self,
         drm: &impl ControlDevice,
@@ -807,16 +632,10 @@ impl DrmConnectorDpms {
     }
 }
 
-/// Lightweight DRM lock & hardware switch policy loaded from `~/.config/kylver/shell.toml`
-/// (`[lock]` section) without coupling `kylver-compositor` to `kylver-services`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrmLockPowerPolicy {
-    /// Whether returning to the compositor's VT (`SessionEvent::ActivateSession`) locks the
-    /// session before presenting an unlocked frame.
     pub lock_on_vt_return: bool,
-    /// Policy evaluated on laptop lid-close switch events.
     pub lid_close_action: LidCloseAction,
-    /// Grace window after DPMS wake for swallowing the first locked keystroke.
     pub wake_grace: Duration,
 }
 
@@ -853,8 +672,6 @@ impl Default for PartialLockTable {
 }
 
 impl DrmLockPowerPolicy {
-    /// Resolves the canonical user `shell.toml` path (`$XDG_CONFIG_HOME/kylver/shell.toml` or
-    /// `~/.config/kylver/shell.toml`).
     #[must_use]
     pub fn default_config_path() -> Option<PathBuf> {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -865,11 +682,6 @@ impl DrmLockPowerPolicy {
             .map(|home| PathBuf::from(home).join(".config").join(SHELL_CONFIG_REL))
     }
 
-    /// Parses lock/switch policy fields from a `shell.toml` string, returning defaults for any
-    /// omitted fields.
-    ///
-    /// # Errors
-    /// Returns an error if `raw` is not valid TOML or contains incompatible types under `[lock]`.
     pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
         let parsed: ShellConfigLockEnvelope = toml::from_str(raw)?;
         Ok(Self {
@@ -879,8 +691,6 @@ impl DrmLockPowerPolicy {
         })
     }
 
-    /// Loads policy from `path`, falling back to [`Self::default`] when the file does not exist or
-    /// cannot be parsed.
     #[must_use]
     pub fn load_from_path(path: &Path) -> Self {
         if !path.is_file() {
@@ -910,8 +720,6 @@ impl DrmLockPowerPolicy {
         }
     }
 
-    /// Loads policy from [`Self::default_config_path`], silently falling back to defaults when
-    /// absent.
     #[must_use]
     pub fn load_default() -> Self {
         match Self::default_config_path() {

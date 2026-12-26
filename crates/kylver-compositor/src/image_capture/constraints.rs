@@ -3,10 +3,6 @@
 use super::*;
 
 impl KylverState {
-    /// Re-evaluates live dimensions for all active `ext_image_copy_capture_session_v1` sessions,
-    /// stopping sessions whose target disappeared, emitting updated `buffer_size` + constraint
-    /// batches + `done` when a target resized, and failing any incompatible parked frame with
-    /// [`FailureReason::BufferConstraints`].
     pub fn sync_image_copy_constraints(&mut self) {
         if self.image_capture.sessions.is_empty() {
             return;

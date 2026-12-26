@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end integration tests for `wp_security_context_v1` sandbox global isolation,
-//! `xdg_activation_v1` focus-stealing prevention & urgency semantics, and hardened `IpcServer`
-//! Unix domain socket permissions, symlink refusal, and `SO_PEERCRED` peer UID verification.
-
 mod common;
 
 use std::{
@@ -84,9 +80,7 @@ impl<I: Proxy, C: Dispatch<I, ()> + HandleEvent<I>> Dispatch<I, (), C> for TestD
     }
 }
 
-// ---------------------------------------------------------------------------
 // Registry enumeration & `wp_security_context_v1` host client
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct RegistryClient {
@@ -411,9 +405,7 @@ fn xdg_activation_v1_external_token_focuses_and_stale_token_over_10s_is_rejected
     pump_act_pair(&mut display, &mut state, &mut [&mut b]);
     assert_stale_rejected(&state, w1, w2);
 }
-// ---------------------------------------------------------------------------
 // Hardened `IpcServer` socket permissions, symlink refusal, and `SO_PEERCRED`
-// ---------------------------------------------------------------------------
 
 fn check_private_socket(dir: &tempfile::TempDir) {
     // 1. Fresh private parent directory created by `IpcServer::bind` must have mode 0o700,

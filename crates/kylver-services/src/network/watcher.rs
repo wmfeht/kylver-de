@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! NetworkManager signal subscriptions and periodic refresh fallback.
-
 use super::{
     NM_ACTIVE_CONNECTION_INTERFACE, NM_BUS_NAME, NM_INTERFACE, NM_OBJECT_PATH,
     NM_SETTINGS_INTERFACE, NM_SETTINGS_PATH, NetworkChangeCallback, NetworkService,
@@ -18,12 +16,6 @@ use zbus::proxy::SignalStream;
 use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
 impl NetworkService {
-    /// Starts the async system D-Bus NetworkManager watcher on `rt`.
-    ///
-    /// Subscribes to NetworkManager `PropertiesChanged` (including `ActiveConnections`),
-    /// `StateChanged`, `Settings.NewConnection`, `Settings.ConnectionRemoved`, and
-    /// `Connection.Active.StateChanged` signals so Wi-Fi, Ethernet, and VPN state update
-    /// reactively without polling loops.
     pub fn start(
         &self,
         rt: &tokio::runtime::Handle,

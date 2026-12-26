@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Isolated headless unit & rendering tests for `kylver-settings` driven by
-//! [`InMemorySettingsHost`] and GPU-free [`CpuPanelRuntime`].
-
 use std::sync::Arc;
 
 use kylver_protocol::shm_ring::PanelGlassSpec;

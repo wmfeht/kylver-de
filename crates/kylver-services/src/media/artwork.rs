@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Bounded artwork downloads, validation and cache resolution.
 use super::{MediaService, MediaState};
 use crate::config::{kylver_cache_dir, write_file_atomic};
 use std::io::{Cursor, Read};
@@ -25,8 +24,6 @@ pub(super) enum ArtCacheEntry {
     Failed(Instant),
 }
 
-/// Returns `true` if `url` is a remote HTTP/HTTPS artwork URL that needs local caching before
-/// native UI image rendering.
 #[must_use]
 pub fn is_remote_art_url(url: &str) -> bool {
     let trimmed = url.trim();
@@ -39,7 +36,6 @@ pub(super) fn default_art_cache_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("kylver-mpris-art"))
 }
 
-/// Deterministic, path-traversal-safe cache path for a remote album art URL.
 #[must_use]
 pub fn remote_art_cache_path(cache_dir: &Path, url: &str) -> PathBuf {
     const FNV_OFFSET_A: u64 = 0xcbf2_9ce4_8422_2325;

@@ -140,7 +140,6 @@ fn internal_texture_panel_host_composites_in_single_encoder_and_reuses_bind_grou
     );
     let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
-    // --- Frame 1: dirty panel + scene composite in ONE CommandEncoder / ONE queue.submit ---
     let commit_1 = write_panel_to_ring(&mut rt, &writer, 0, 1);
     panel_host
         .queue_commit(panel_id, commit_1)
@@ -168,7 +167,6 @@ fn internal_texture_panel_host_composites_in_single_encoder_and_reuses_bind_grou
         .expect("readback frame 1");
 
     check_panel_pixels(&rgba_1, out_w, panel_w);
-    // --- Frame 2: unchanged frame_seq -> 0 panel GPU work AND 0 bind-group allocations ---
     panel_host
         .queue_commit(panel_id, commit_1)
         .expect("queue duplicate commit");

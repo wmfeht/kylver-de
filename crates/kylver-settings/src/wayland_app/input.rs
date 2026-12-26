@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Seat capabilities, pointer frames, text input and clipboard transfers.
-
 use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::mpsc;
@@ -15,12 +13,9 @@ use wayland_client::{Connection, Proxy, QueueHandle};
 
 use super::{WaylandAppState, WindowEvent};
 
-/// Maximum clipboard paste payload read from a `wl_data_offer` pipe (256 KiB).
 const MAX_CLIPBOARD_BYTES: u64 = 256 * 1024;
-/// Upper bound waiting for a clipboard owner to stream paste bytes before giving up cleanly.
 const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Bind a newly available device, or return true when an existing device was lost.
 fn sync_device<P: Proxy>(
     device: &mut Option<P>,
     available: bool,

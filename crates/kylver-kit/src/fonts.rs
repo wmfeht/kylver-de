@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Dynamic system Nerd Font discovery, Rune font registration, and CSS font-family stack helpers.
-//!
-//! Rune intentionally skips Private Use Area (`U+E000..=U+F8FF`, `U+F0000..=U+10FFFF`) codepoints
-//! during automatic system fallback lookup, so Nerd Font glyphs only render when a Nerd Font is
-//! explicitly registered and appended to the active `(sans, mono)` family stacks. This module
-//! discovers the best installed Nerd Font (preferring a proportional `Propo` sibling of
-//! fontconfig's active `monospace` face or `Symbols Nerd Font` so icon advance widths match their
-//! visual ink), registers its bytes directly via [`rune::text::add_font`], and builds clean
-//! deduplicated family lists for Rune runtimes.
-
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -24,58 +14,39 @@ use rune::Runtime;
 
 use crate::look::Families;
 
-/// Default UI sans-serif family name bundled with Rune (`embedded-fonts`).
 pub const DEFAULT_UI_FONT_FAMILY: &str = "Inter";
 
-/// Default monospace family name used as the fallback monospace slot.
 pub const DEFAULT_MONO_FONT_FAMILY: &str = "JetBrainsMono Nerd Font";
 
-/// Default fallback Nerd Font family name used when no system Nerd Font can be discovered.
 pub const DEFAULT_NERD_FONT_FAMILY: &str = "JetBrainsMono Nerd Font";
 
-/// Maximum directories visited during fallback filesystem font directory scans.
 const MAX_FONT_SCAN_DIRS: usize = 512;
 
-/// Upper bound for waiting on `fc-match` / `fc-list` subprocesses before falling back.
 const FC_COMMAND_TIMEOUT: Duration = Duration::from_millis(1800);
 
-/// Maximum stdout bytes accepted from a single fontconfig query subprocess (4 MiB).
 const MAX_FC_STDOUT_BYTES: u64 = 4 * 1024 * 1024;
 
-/// A candidate font face discovered via fontconfig or filesystem font directories.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontCandidate {
-    /// Family name(s) reported by fontconfig (possibly comma-separated) or inferred from filename.
     pub family: String,
-    /// Style name(s) reported by fontconfig (e.g. `"Regular"`, `"Retina,Regular"`, `"Bold"`).
     pub style: String,
-    /// Path to the font file on disk.
     pub path: PathBuf,
 }
 
-/// Process-wide resolved shell font configuration registered into Rune.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellFonts {
-    /// Canonical family name registered for Nerd Font glyphs (e.g. `"FiraCode Nerd Font Propo"` or
-    /// `"JetBrainsMono Nerd Font Propo"`).
     pub nerd_family: &'static str,
-    /// Path on disk loaded for [`Self::nerd_family`], when a system Nerd Font was discovered.
     pub nerd_font_path: Option<PathBuf>,
-    /// CSS font family list for Rune's `Family::Sans` slot (primary UI font + Nerd Font fallback).
     pub sans: &'static str,
-    /// CSS font family list for Rune's `Family::Mono` slot (primary mono font + Nerd Font fallback).
     pub mono: &'static str,
 }
 
 impl ShellFonts {
-    /// Returns the `(sans, mono)` CSS family lists suitable for configuring Rune.
     #[must_use]
     pub const fn app_families(&self) -> (&'static str, &'static str) {
         (self.sans, self.mono)
     }
 
-    /// Builds `(sans, mono)` CSS family lists with an optional custom UI font, preserving the
-    /// default sans and monospace fallbacks and any discovered Nerd Font.
     #[must_use]
     pub fn families_with_custom_ui(&self, custom_ui: Option<&str>) -> (String, String) {
         let nerd = self.nerd_font_path.as_ref().map(|_| self.nerd_family);
@@ -87,8 +58,6 @@ impl ShellFonts {
         )
     }
 
-    /// Builds `(sans, mono)` CSS family lists from a [`Families`] token specification while
-    /// preserving the discovered Nerd Font fallback for Private Use Area glyphs.
     #[must_use]
     pub fn families_for_look(&self, families: &Families) -> (String, String) {
         let nerd = self.nerd_font_path.as_ref().map(|_| self.nerd_family);
@@ -106,22 +75,17 @@ impl ShellFonts {
     }
 }
 
-/// Returns the process-wide [`ShellFonts`] configuration, discovering and registering the best
-/// installed Nerd Font into Rune on first call.
 #[must_use]
 pub fn shell_fonts() -> &'static ShellFonts {
     static SHELL_FONTS: OnceLock<ShellFonts> = OnceLock::new();
     SHELL_FONTS.get_or_init(discover_and_register_shell_fonts)
 }
 
-/// Returns the active registered Nerd Font family name for explicit glyph elements.
 #[must_use]
 pub fn active_nerd_font_family() -> &'static str {
     shell_fonts().nerd_family
 }
 
-/// Applies an explicit [`ShellFonts`] configuration (and optional [`Families`] overrides) onto
-/// `runtime` without triggering host font discovery.
 pub fn apply_shell_fonts_to_runtime<S>(
     runtime: &mut Runtime<S>,
     fonts: &ShellFonts,
@@ -138,11 +102,6 @@ pub fn apply_shell_fonts_to_runtime<S>(
     }
 }
 
-/// Ensures discovered shell fonts are registered in Rune and applies the resolved `(sans, mono)`
-/// family lists onto `runtime`.
-///
-/// When `families` is `Some`, its `sans` and `mono` entries take priority ahead of the default
-/// fallbacks while preserving any discovered system Nerd Font for PUA glyphs.
 pub fn register_shell_fonts_on_runtime<S>(
     runtime: &mut Runtime<S>,
     families: Option<&Families>,
@@ -152,8 +111,6 @@ pub fn register_shell_fonts_on_runtime<S>(
     fonts
 }
 
-/// Quotes a single CSS font-family name safely, returning `None` for empty strings, control
-/// characters, or names containing both single and double quotes.
 #[must_use]
 pub fn quote_family(name: &str) -> Option<String> {
     let name = name.trim();
@@ -167,7 +124,6 @@ pub fn quote_family(name: &str) -> Option<String> {
     }
 }
 
-/// Returns `true` if `path` has a font file extension Rune's text engine can register.
 #[must_use]
 pub fn is_supported_font_path(path: &Path) -> bool {
     path.extension()
@@ -180,7 +136,6 @@ pub fn is_supported_font_path(path: &Path) -> bool {
         })
 }
 
-/// Returns `true` when `family` names a Nerd Font patched family or Symbols Nerd Font.
 #[must_use]
 pub fn is_nerd_family_name(family: &str) -> bool {
     family.split(',').any(|part| {
@@ -192,7 +147,6 @@ pub fn is_nerd_family_name(family: &str) -> bool {
     })
 }
 
-/// Returns `true` when `family` or `path` identifies a Nerd Font patched face or Symbols Nerd Font.
 #[must_use]
 pub fn is_nerd_font_candidate(family: &str, path: &Path) -> bool {
     if !is_supported_font_path(path) {
@@ -210,7 +164,6 @@ pub fn is_nerd_font_candidate(family: &str, path: &Path) -> bool {
         || stem_lower.contains("nerd_font")
 }
 
-/// Parses tab-separated `%{family}\t%{style}\t%{file}` lines emitted by `fc-match` or `fc-list`.
 #[must_use]
 pub fn parse_fc_output(output: &str) -> Vec<FontCandidate> {
     let mut out = Vec::new();
@@ -238,10 +191,6 @@ pub fn parse_fc_output(output: &str) -> Vec<FontCandidate> {
     out
 }
 
-/// Selects the best Nerd Font candidate, preferring a proportional `Propo` variant (starting with
-/// `preferred_mono` itself if already proportional, then a matching Regular `Propo` sibling of
-/// `preferred_mono`, then any other Regular proportional Nerd Font such as `Symbols Nerd Font`,
-/// before falling back to `preferred_mono` or the highest-ranked installed Nerd Font).
 #[must_use]
 pub fn select_best_nerd_font(
     preferred_mono: Option<&FontCandidate>,
@@ -252,8 +201,6 @@ pub fn select_best_nerd_font(
         .next()
 }
 
-/// Orders all eligible Nerd Font candidates from most preferred to least preferred (deduplicated by
-/// file path).
 #[must_use]
 pub fn rank_nerd_font_candidates(
     preferred_mono: Option<&FontCandidate>,
@@ -313,7 +260,6 @@ impl CandidateOrder {
     }
 }
 
-/// Scans `dirs` recursively (bounded) for supported Nerd Font files without invoking external tools.
 #[must_use]
 pub fn scan_nerd_font_dirs(dirs: &[PathBuf]) -> Vec<FontCandidate> {
     let mut found = Vec::new();
@@ -356,9 +302,6 @@ fn font_dir_entries(dir: &Path, visited: &mut HashSet<PathBuf>) -> Option<fs::Re
     fs::read_dir(dir).ok()
 }
 
-/// Builds deduplicated, CSS-quoted `(sans, mono)` font family lists from an optional custom UI
-/// family, the primary sans family (`base_sans`), the primary monospace family (`base_mono`), and
-/// an optional discovered Nerd Font family.
 #[must_use]
 pub fn build_shell_family_lists(
     custom_ui: Option<&str>,
@@ -371,7 +314,6 @@ pub fn build_shell_family_lists(
     (sans, mono)
 }
 
-/// Selects the first CSS-quotable family name from `families` satisfying `predicate`.
 #[must_use]
 pub fn select_registered_family(
     families: &[String],

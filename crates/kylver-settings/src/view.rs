@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Root two-pane Strata-modeled Settings window view (`250px` left rail + scrollable page body +
-//! top-level `menu_layer` for dropdown & font picker popovers).
-
 use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar};
 use rune::{Color, Cursor, Cx, DragAutoScroll, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 
@@ -26,7 +23,6 @@ struct ChromeMode {
     show_rail: bool,
 }
 
-/// Renders the complete Kylver Desktop Settings window view.
 #[must_use]
 pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     let look = &state.look;

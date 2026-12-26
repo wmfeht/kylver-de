@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Thin binary entrypoint for `kylverctl`, the native Rust control CLI for `kylver-de`.
-
 mod cli;
 mod doctor;
 mod drive;
@@ -31,8 +29,6 @@ fn main() -> ExitCode {
     execute(&cli, &mut stdout, &mut stderr)
 }
 
-/// Executes a parsed [`Cli`] invocation (locally for `doctor`, or over the resolved compositor
-/// Unix socket for IPC subcommands) and writes formatted output to `out` or error details to `err`.
 fn execute(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
     if let Command::Drive(options) = &cli.command {
         return drive::execute(options, cli.socket.clone(), out, err);
@@ -139,8 +135,6 @@ struct DoctorOptions {
     json: bool,
 }
 
-/// Runs `kylverctl doctor` against an injected [`DoctorContext`], writes formatted output to `out`,
-/// and enforces the strict exit-code policy.
 fn execute_doctor(
     ctx: &DoctorContext,
     options: DoctorOptions,

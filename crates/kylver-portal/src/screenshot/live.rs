@@ -8,16 +8,12 @@ use kylver_protocol::ipc::{
 };
 use tokio::time::{Instant, sleep};
 
-/// Live [`ScreenshotProvider`] backed by [`LiveScreenCastMediaBackend`]'s `WaylandCaptureClient`
-/// and `kylver-protocol` compositor control IPC.
 pub struct LiveScreenshotProvider {
     media: Arc<LiveScreenCastMediaBackend>,
     socket_path: PathBuf,
 }
 
 impl LiveScreenshotProvider {
-    /// Creates a live provider using `media` for Wayland snapshots and `kylver`'s default Unix
-    /// control socket path for interactive overlay requests.
     #[must_use]
     pub fn new(media: Arc<LiveScreenCastMediaBackend>) -> Self {
         Self {
@@ -26,7 +22,6 @@ impl LiveScreenshotProvider {
         }
     }
 
-    /// Creates a live provider targeting an explicit compositor control socket path.
     #[must_use]
     pub fn with_socket_path(media: Arc<LiveScreenCastMediaBackend>, socket_path: PathBuf) -> Self {
         Self { media, socket_path }
@@ -215,9 +210,6 @@ async fn query_compositor_pick_point(socket_path: &Path) -> Option<(u32, u32)> {
     Some((x, y))
 }
 
-/// Extracts the focused output connector name from a compositor `ControlRequest::Status` JSON
-/// payload, checking the canonical `CompositorSnapshot.outputs` array (`item["focused"] == true`
-/// → `item["name"]`) first and falling back to a flat `"focused_output"` string field.
 #[must_use]
 pub fn extract_focused_output_name(data: &serde_json::Value) -> Option<&str> {
     if let Some(outputs) = data.get("outputs").and_then(serde_json::Value::as_array)

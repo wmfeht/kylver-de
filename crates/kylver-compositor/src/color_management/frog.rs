@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Server-only `frog_color_management_factory_v1` compatibility adapter feeding the shared
-//! [`ColorManagementSurfaceCachedState`] on `wl_surface`.
-
 use kylver_protocol::wayland::frog_color_management::{
     frog_color_managed_surface::{
         self, FrogColorManagedSurface, Primaries, RenderIntent, TransferFunction,
@@ -27,12 +24,9 @@ use super::{
     },
 };
 
-/// User data attached to each `frog_color_managed_surface` resource.
 #[derive(Clone, Debug)]
 pub struct FrogSurfaceData {
-    /// Backing `wl_surface` object ID.
     pub surface_id: ObjectId,
-    /// Backing `wl_surface` handle.
     pub surface: WlSurface,
 }
 

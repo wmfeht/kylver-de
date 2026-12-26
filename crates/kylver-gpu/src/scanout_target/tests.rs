@@ -743,7 +743,6 @@ fn assert_image_layout(
     assert_eq!(barrier.new_layout, layout);
 }
 
-/// The layout a scanout release barrier leaves the image in for KMS.
 fn rel_layout_after_release() -> vk::ImageLayout {
     scanout_release_barrier(vk::Image::null(), 2).new_layout
 }

@@ -2,8 +2,6 @@
 
 use super::SyncDbusRule;
 
-/// Dangerous session D-Bus destinations unconditionally forbidden in `permissions.dbus` and
-/// `ReloadAction::Dbus`.
 const FORBIDDEN_DBUS_DESTINATIONS: &[&str] = &[
     "org.freedesktop.systemd1",
     "org.freedesktop.secrets",
@@ -14,8 +12,6 @@ const FORBIDDEN_DBUS_DESTINATIONS: &[&str] = &[
     "org.kylver.Compositor",
 ];
 
-/// Returns `true` if `destination` is a denylisted session/system D-Bus bus name or unique `:`
-/// bus connection name.
 #[must_use]
 pub fn is_forbidden_dbus_destination(destination: &str) -> bool {
     let trimmed = destination.trim();

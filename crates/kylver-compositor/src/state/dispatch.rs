@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure Elm reducer dispatch orchestration, tab/overview badge caching, and window metadata &
-//! size-hints synchronization on [`KylverState`].
-
 use std::{collections::BTreeMap, time::Instant};
 
 use kylver_core::{
@@ -140,8 +137,6 @@ fn action_needs_post_size_hints_sync(action: &Action) -> bool {
 }
 
 impl KylverState {
-    /// Returns a monotonic revision counter bumped whenever managed window membership,
-    /// `app_id`/`title` metadata, or floating state changes.
     #[must_use]
     pub(crate) const fn metadata_revision(&self) -> u64 {
         self.metadata_revision
@@ -750,8 +745,6 @@ impl KylverState {
         }
     }
 
-    /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
-    /// layout plugin and executes emitted `Effect`s.
     pub fn dispatch(&mut self, mut action: Action) {
         self.guard_overview_stash_action(&mut action);
         self.track_structural_action(&action);
@@ -841,7 +834,6 @@ impl KylverState {
         }
     }
 
-    /// Computes the optional overview label badge text (`"Float"` or `"Tab N/M"`) for `id`.
     #[must_use]
     pub(crate) fn overview_badge_for_window(&self, id: WindowId) -> Option<String> {
         let win = self.core.window(id)?;
@@ -862,8 +854,6 @@ impl KylverState {
             .map(|&(idx, total)| format!("Tab {idx}/{total}"))
     }
 
-    /// Synchronizes Wayland `app_id`/`title` or X11 `class`/`title` into [`Self::core`] whenever
-    /// it differs from the cached `kylver_core::WindowState` metadata.
     pub(crate) fn sync_window_metadata(&mut self, id: WindowId) -> bool {
         let Some(managed) = self.windows.get(&id) else {
             return false;
@@ -931,8 +921,6 @@ impl KylverState {
         }
     }
 
-    /// Computes outer-frame [`WindowSizeHints`] for `id` by expanding its client-declared content
-    /// `min_size` / `max_size` with the active SSD chrome insets.
     fn compute_window_size_hints(
         &self,
         id: WindowId,
@@ -953,8 +941,6 @@ impl KylverState {
         expand_size_hints_with_insets(raw, insets)
     }
 
-    /// Synchronizes client `min_size` / `max_size` (expanded by active SSD insets) into
-    /// [`Self::core`] via [`Action::SetWindowSizeHints`] whenever they differ from cached hints.
     pub(crate) fn sync_window_size_hints(&mut self, id: WindowId) -> bool {
         let hints = self.compute_window_size_hints(id, None);
         let changed = self.core.window(id).is_some_and(|w| w.size_hints != hints);
@@ -969,9 +955,6 @@ impl KylverState {
         }
     }
 
-    /// Refreshes outer-frame [`WindowSizeHints`] directly in [`Self::core`] for all non-stashed
-    /// windows on `workspace` before or after layout/resize actions. Returns `true` if any window's
-    /// hints changed.
     fn sync_workspace_size_hints_into_core(
         &mut self,
         key: WorkspaceKey,

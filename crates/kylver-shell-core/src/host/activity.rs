@@ -1,19 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! Publish normalized media activity once all three services have reported.
-
 use kylver_protocol::ipc::ActivitySnapshot;
 use kylver_services::{PlaybackStatus, ShellSnapshot, SliceRevisions};
 
 use super::HostRuntime;
 use super::transport::HostTransport;
 
-/// Computes initial `(pipewire_ready, media_ready, tray_ready)` flags for gating the first
-/// `sync_activity_snapshot` push to the compositor.
-///
-/// Compares slice revisions against [`SliceRevisions::initial`] (which starts at `1`, not `0`) so
-/// live session services never push a premature empty snapshot before initial PipeWire, MPRIS2,
-/// and SNI tray discovery completes.
 pub(super) fn initial_activity_service_readiness(
     live_session_services: bool,
     snapshot: &ShellSnapshot,
@@ -27,8 +19,6 @@ pub(super) fn initial_activity_service_readiness(
     (pipewire, media, tray)
 }
 
-/// Builds a normalized [`ActivitySnapshot`] from live PipeWire, MPRIS2, and StatusNotifierItem
-/// snapshots for `kylver_shell_manager_v1.sync_activity_snapshot` (protocol v6).
 #[must_use]
 pub fn build_activity_snapshot(snapshot: &ShellSnapshot) -> ActivitySnapshot {
     let mut activity = ActivitySnapshot::default();

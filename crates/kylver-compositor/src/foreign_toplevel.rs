@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Server-side `ext_foreign_toplevel_list_v1` toplevel registry and handle lookup helpers.
-//!
-//! Tracks one Smithay [`ForeignToplevelHandle`] per managed compositor window (both native Wayland
-//! `xdg_toplevel` surfaces and XWayland managed windows), attaches the compositor [`WindowId`] into
-//! each handle's [`smithay::utils::user_data::UserDataMap`] for downstream protocols such as
-//! `ext_foreign_toplevel_image_capture_source_manager_v1`, deduplicates metadata broadcasts, and
-//! emits `closed` automatically when windows disappear.
-
 use std::collections::HashMap;
 
 use kylver_core::WindowId;
@@ -18,15 +10,12 @@ use smithay::{
     },
 };
 
-/// Registry mapping live compositor [`WindowId`]s to their advertised
-/// `ext_foreign_toplevel_handle_v1` [`ForeignToplevelHandle`]s.
 #[derive(Debug, Default)]
 pub struct ForeignToplevelRegistry {
     handles: HashMap<WindowId, ForeignToplevelHandle>,
 }
 
 impl ForeignToplevelRegistry {
-    /// Creates an empty [`ForeignToplevelRegistry`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -34,10 +23,6 @@ impl ForeignToplevelRegistry {
         }
     }
 
-    /// Advertises a newly managed window to all bound `ext_foreign_toplevel_list_v1` clients,
-    /// stores its [`WindowId`] in the handle's `user_data()`, and tracks the handle until removal.
-    ///
-    /// If `id` was already registered, its previous handle is closed and removed first.
     pub fn register<D: ForeignToplevelListHandler>(
         &mut self,
         list_state: &mut ForeignToplevelListState,
@@ -53,10 +38,6 @@ impl ForeignToplevelRegistry {
         self.handles.entry(id).or_insert(handle)
     }
 
-    /// Updates the advertised `title` and `app_id` for `id`, emitting `title`, `app_id`, and
-    /// `done` events only when at least one field actually changed.
-    ///
-    /// Returns `true` if an update was broadcast to bound clients.
     pub fn update_metadata(&self, id: WindowId, title: &str, app_id: &str) -> bool {
         let Some(handle) = self.handles.get(&id) else {
             return false;
@@ -76,10 +57,6 @@ impl ForeignToplevelRegistry {
         true
     }
 
-    /// Removes `id` from the registry and calls [`ForeignToplevelListState::remove_toplevel`],
-    /// sending `ext_foreign_toplevel_handle_v1::closed` to all bound clients.
-    ///
-    /// Returns `true` if a tracked handle existed for `id`.
     pub fn remove(&mut self, list_state: &mut ForeignToplevelListState, id: WindowId) -> bool {
         if let Some(handle) = self.handles.remove(&id) {
             list_state.remove_toplevel(&handle);
@@ -89,36 +66,27 @@ impl ForeignToplevelRegistry {
         }
     }
 
-    /// Returns the live [`ForeignToplevelHandle`] tracked for `id`, if any.
     #[must_use]
     pub fn handle(&self, id: WindowId) -> Option<&ForeignToplevelHandle> {
         self.handles.get(&id)
     }
 
-    /// Returns `true` if `id` currently has an active foreign toplevel handle.
     #[must_use]
     pub fn contains(&self, id: WindowId) -> bool {
         self.handles.contains_key(&id)
     }
 
-    /// Returns the number of tracked foreign toplevel handles.
     #[must_use]
     pub fn len(&self) -> usize {
         self.handles.len()
     }
 
-    /// Returns `true` when no foreign toplevel handles are currently registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.handles.is_empty()
     }
 }
 
-/// Resolves the compositor [`WindowId`] attached to a client's [`ExtForeignToplevelHandleV1`]
-/// resource via its [`ForeignToplevelHandle`] user data.
-///
-/// Returns `None` if `resource` is not backed by a compositor-tracked [`ForeignToplevelHandle`] or
-/// has no [`WindowId`] stored in `user_data()`.
 #[must_use]
 pub fn resolve_foreign_toplevel_window_id(
     resource: &ExtForeignToplevelHandleV1,

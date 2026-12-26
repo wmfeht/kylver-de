@@ -2,10 +2,6 @@
 
 use super::{CaptureTargetAccessMode, ImportedCaptureTarget, VulkanHostContext, vk};
 
-/// Builds a `VkImageMemoryBarrier` acquiring queue-family ownership of a capture destination
-/// `VkImage` from `VK_QUEUE_FAMILY_FOREIGN_EXT` into `queue_family_index` and transitioning its
-/// layout from `UNDEFINED` to either `TRANSFER_DST_OPTIMAL` (`for_copy_dst == true`) or
-/// `COLOR_ATTACHMENT_OPTIMAL` (`for_copy_dst == false`).
 pub fn capture_dst_acquire_barrier(
     image: vk::Image,
     queue_family_index: u32,
@@ -14,10 +10,6 @@ pub fn capture_dst_acquire_barrier(
     CaptureBarrier::foreign(queue_family_index, for_copy_dst).acquire(image)
 }
 
-/// Builds a `VkImageMemoryBarrier` releasing queue-family ownership of a capture destination
-/// `VkImage` from `queue_family_index` back to `VK_QUEUE_FAMILY_FOREIGN_EXT` and transitioning its
-/// layout from either `TRANSFER_DST_OPTIMAL` (`from_copy_dst == true`) or
-/// `COLOR_ATTACHMENT_OPTIMAL` (`from_copy_dst == false`) to `GENERAL` for client DMA-BUF reading.
 pub fn capture_dst_release_barrier(
     image: vk::Image,
     queue_family_index: u32,
@@ -112,8 +104,6 @@ fn select_capture_external_queue_family(ctx: &VulkanHostContext) -> u32 {
     }
 }
 
-/// Encodes a standalone `wgpu::CommandBuffer` containing the foreign-queue acquire barrier for
-/// `target`, ready to submit immediately before the capture copy or blit pass.
 #[must_use]
 pub(crate) fn encode_capture_target_acquire(
     ctx: &VulkanHostContext,
@@ -122,8 +112,6 @@ pub(crate) fn encode_capture_target_acquire(
     encode_capture_barrier(ctx, target, Transfer::Acquire)
 }
 
-/// Encodes a standalone `wgpu::CommandBuffer` containing the foreign-queue release barrier for
-/// `target`, ready to submit immediately after the capture copy or blit pass.
 #[must_use]
 pub(crate) fn encode_capture_target_release(
     ctx: &VulkanHostContext,

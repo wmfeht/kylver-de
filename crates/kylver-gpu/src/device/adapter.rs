@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-//! Vulkan adapter preference and DRM node probing.
 use super::DrmNodeId;
 use ash::vk;
 use tracing::warn;
 
-/// Primary and render DRM nodes reported for a Vulkan physical device via
-/// `VK_EXT_physical_device_drm`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AdapterDrmNodes {
     primary: Option<DrmNodeId>,
@@ -50,8 +47,6 @@ pub(super) fn drm_support(adapter: &wgpu_hal::vulkan::Adapter) -> (bool, bool) {
 }
 
 impl DrmNodeId {
-    /// Returns `true` if this node matches either the primary or render DRM node reported by
-    /// `VK_EXT_physical_device_drm`.
     #[must_use]
     pub const fn matches_vulkan_properties(
         &self,
@@ -60,7 +55,6 @@ impl DrmNodeId {
         AdapterDrmNodes::from_vk_properties(props).matches(*self)
     }
 }
-/// Returns the adapter selection priority key: Discrete > Integrated > Virtual > Other > Cpu.
 const fn adapter_device_type_priority(device_type: wgpu::DeviceType) -> u8 {
     match device_type {
         wgpu::DeviceType::DiscreteGpu => 0,
@@ -71,8 +65,6 @@ const fn adapter_device_type_priority(device_type: wgpu::DeviceType) -> u8 {
     }
 }
 
-/// Pure selection helper returning `(selected_index, matched_drm_node)` from candidate adapter
-/// device types and probed `VK_EXT_physical_device_drm` nodes.
 fn select_vulkan_adapter_index(
     candidates: &[(wgpu::DeviceType, Option<AdapterDrmNodes>)],
     target_node: Option<DrmNodeId>,
@@ -94,7 +86,6 @@ fn select_vulkan_adapter_index(
         .map(|(idx, _)| (idx, false))
 }
 
-/// Probes `VK_EXT_physical_device_drm` primary/render node IDs for `adapter` when supported.
 #[expect(
     unsafe_code,
     reason = "probing VK_EXT_physical_device_drm requires unsafe adapter.as_hal and vkGetPhysicalDeviceProperties2"
@@ -122,9 +113,6 @@ fn probe_adapter_drm_nodes(adapter: &wgpu::Adapter) -> Option<AdapterDrmNodes> {
     Some(AdapterDrmNodes::from_vk_properties(&drm_props))
 }
 
-/// Picks the best Vulkan adapter, preferring one matching `target_node` via
-/// `VK_EXT_physical_device_drm` when `target_node` is `Some`, and falling back to
-/// [`pick_best_vulkan_adapter`] priority otherwise.
 pub(super) fn pick_vulkan_adapter_for_drm_node(
     adapters: &mut Vec<wgpu::Adapter>,
     target_node: Option<DrmNodeId>,
@@ -153,7 +141,6 @@ pub(super) fn pick_vulkan_adapter_for_drm_node(
     Some(adapters.swap_remove(idx))
 }
 
-/// Picks the highest-priority Vulkan adapter: Discrete > Integrated > Virtual > Other > Cpu.
 fn pick_best_vulkan_adapter(adapters: Vec<wgpu::Adapter>) -> Option<wgpu::Adapter> {
     adapters
         .into_iter()

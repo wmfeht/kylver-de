@@ -2,7 +2,6 @@
 
 use super::{LuauError, Table, Value, err};
 
-/// A named Luau field and the parent path used in schema diagnostics.
 #[derive(Clone, Copy)]
 pub(super) struct Field<'a> {
     table: &'a Table,

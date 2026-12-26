@@ -1,29 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust inline calculator expression evaluator and launcher [`SearchProvider`].
-//!
-//! Evaluates arithmetic, scientific functions, radix literals (`0x`, `0b`, `0o`), percentage
-//! expressions (`25% of 400`, `200 + 15%`, `50%`), and lightweight base/unit conversions
-//! (`<expr> in <target>` / `<expr> to <target>`) with zero external dependencies, zero `unsafe`,
-//! and bounded execution (`MAX_EXPRESSION_BYTES = 256`, `MAX_RECURSION_DEPTH = 64`).
-//!
-//! ## Operator Precedence (Lowest to Highest)
-//! 1. `+`, `-` (left-associative; supports additive percentage `200 + 15% == 230`)
-//! 2. `*`, `/`, `%` (left-associative; plus safe implicit multiplication such as `2pi`,
-//!    `2(3+4)`, `(1+2)(3+4)`, `2sin(0)`)
-//! 3. Unary `+`, `-` (binds looser than `^`, matching standard mathematical notation:
-//!    `-2^2 == -(2^2) == -4` and `2^-3 == 0.125`)
-//! 4. `^` / `**` (right-associative exponentiation: `2^3^2 == 512`)
-//! 5. Postfix `%` and `% of <expr>`
-//! 6. Primary: literals, constants (`pi` / `π`, `e`, `tau`), function calls, and `(...)`
-//!
-//! ## Activation Guard
-//! To avoid false positives during normal application or file search, evaluation requires a clear
-//! math signal: at least one binary operator (including implicit multiplication), function call,
-//! radix prefix (`0x`/`0b`/`0o`), postfix `%` / `% of`, base/unit conversion clause, or leading
-//! `=`. Bare numbers (`"2025"`), version strings (`"1.2.3"`), app names (`"1password"`,
-//! `"firefox"`, `"3d"`), and bare constants (`"e"`, `"pi"` without `=`) return `None`.
-
 mod lexer;
 mod parser;
 
@@ -34,22 +10,16 @@ use crate::launcher::model::{
 };
 use crate::launcher::provider::{SearchContext, SearchProvider};
 
-/// Stable provider identifier for [`CalculatorProvider`].
 pub const CALCULATOR_PROVIDER_ID: &str = "kylver.calculator";
 
-/// Built-in [`SearchProvider::priority`] for [`CalculatorProvider`] (highest built-in tier).
 pub const CALCULATOR_PROVIDER_PRIORITY: u16 = 10;
 
-/// Pinned [`DisplayRow::score`] keeping inline calculator results above fuzzy matches.
 pub const CALCULATOR_RESULT_SCORE: i64 = -100_000;
 
-/// Maximum accepted query length in bytes to guarantee sub-millisecond evaluation per keystroke.
 pub const MAX_EXPRESSION_BYTES: usize = 256;
 
-/// Maximum recursive descent nesting depth (guards against pathological `((((...))))` input).
 pub const MAX_RECURSION_DEPTH: usize = 64;
 
-/// Largest magnitude integer representable with exact unit precision in IEEE 754 `f64` (`2^53`).
 const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
 
 const MAX_EXACT_F64_INT_U128: u128 = 9_007_199_254_740_992;
@@ -153,29 +123,18 @@ pub struct CalcDiagnostic {
     pub expression: String,
 }
 
-/// Evaluated result returned by [`evaluate_expression`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalcResult {
-    /// Numeric result value (in target units when a unit conversion was requested).
     pub value: f64,
-    /// Primary formatted answer string suitable for display and clipboard copy.
     pub formatted: String,
-    /// Normalized expression echo displayed as the row subtitle (e.g. `"6 * 7 ="`).
     pub expression: String,
-    /// Optional alternate base encodings (e.g. `"HEX 0x2A · BIN 0b101010"`) or unit conversion
-    /// summary shown in [`DisplayRow::path`].
     pub alternate: Option<String>,
 }
 
-/// Built-in inline calculator [`SearchProvider`].
-///
-/// Non-exclusive so matching desktop apps, windows, and files remain visible below the top-ranked
-/// calculator card.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CalculatorProvider;
 
 impl CalculatorProvider {
-    /// Creates a new [`CalculatorProvider`].
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -292,11 +251,6 @@ fn error_row(diag: CalcDiagnostic) -> DisplayRow {
     }
 }
 
-/// Evaluates `query` as a mathematical expression or base/unit conversion.
-///
-/// Returns `None` when `query` is empty, exceeds [`MAX_EXPRESSION_BYTES`], lacks a valid math
-/// activation signal, contains invalid syntax or unknown identifiers, exceeds
-/// [`MAX_RECURSION_DEPTH`], or produces a non-finite (`NaN`/`±Infinity`) or out-of-range result.
 #[must_use]
 pub fn evaluate_expression(query: &str) -> Option<CalcResult> {
     evaluate_query(query)?.ok()
@@ -589,7 +543,6 @@ impl UnitKind {
         }
     }
 
-    /// Linear scale factor to the dimension's SI base unit (meters, grams, or bytes).
     const fn linear_factor(self) -> Option<f64> {
         match self {
             // Length -> meters
@@ -689,8 +642,6 @@ fn extract_conversion_clause(
     Ok((expr, Some(ConversionClause::Unit { src, dst })))
 }
 
-/// Formats `raw` cleanly by preserving exact integers within `-2^53..=2^53` and normalizing
-/// floating-point noise via 12-significant-digit rounding.
 fn normalize_and_format_number(raw: f64) -> Option<(f64, String)> {
     if !raw.is_finite() {
         return None;

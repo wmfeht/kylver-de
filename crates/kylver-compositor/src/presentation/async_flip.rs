@@ -9,17 +9,13 @@ use std::{
     os::fd::{AsRawFd, BorrowedFd},
 };
 
-/// Probed DRM driver asynchronous page-flip (tearing) capabilities.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DrmAsyncFlipCaps {
-    /// Driver advertises `DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP` (`!= 0`).
     pub atomic_async_flip: bool,
-    /// Driver advertises legacy `DRM_CAP_ASYNC_PAGE_FLIP` (`!= 0`).
     pub legacy_async_flip: bool,
 }
 
 impl DrmAsyncFlipCaps {
-    /// Probes `drm` for atomic and legacy asynchronous page-flip driver capabilities.
     #[must_use]
     pub fn probe(drm: &impl BasicDrmDevice) -> Self {
         let atomic_async_flip = drm
@@ -34,7 +30,6 @@ impl DrmAsyncFlipCaps {
         }
     }
 
-    /// Returns `true` if async page flips are supported for a surface with legacy flag `is_legacy`.
     #[must_use]
     pub const fn supports_for_surface(self, is_legacy: bool) -> bool {
         if is_legacy {
@@ -45,18 +40,13 @@ impl DrmAsyncFlipCaps {
     }
 }
 
-/// Cached KMS property handles on a CRTC primary plane required for atomic asynchronous page
-/// flips (`FB_ID` and optional `IN_FENCE_FD`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DrmPrimaryPlaneAsyncProps {
-    /// Handle of the primary plane's `"FB_ID"` property.
     pub fb_id: Option<property::Handle>,
-    /// Handle of the primary plane's `"IN_FENCE_FD"` property, if supported.
     pub in_fence_fd: Option<property::Handle>,
 }
 
 impl DrmPrimaryPlaneAsyncProps {
-    /// Probes `plane` on `drm` for `"FB_ID"` and `"IN_FENCE_FD"` property handles.
     #[must_use]
     pub fn probe(drm: &impl ControlDevice, plane: plane::Handle) -> Self {
         let Ok(props) = drm.get_properties(plane) else {

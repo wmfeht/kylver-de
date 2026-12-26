@@ -16,30 +16,15 @@ use zbus::{
 
 use super::{is_isolated_app_systemd_unit, is_pidfd_alive, parse_systemd_unit_from_cgroup};
 
-/// D-Bus destination for `systemd --user`.
 const SYSTEMD_BUS_NAME: &str = "org.freedesktop.systemd1";
-/// D-Bus object path for `org.freedesktop.systemd1.Manager`.
 const SYSTEMD_OBJECT_PATH: &str = "/org/freedesktop/systemd1";
-/// D-Bus interface for `org.freedesktop.systemd1.Manager`.
 const SYSTEMD_MANAGER_INTERFACE: &str = "org.freedesktop.systemd1.Manager";
-/// Bounded RPC timeout for `systemd --user` D-Bus calls so the compositor loop never stalls.
 const SYSTEMD_RPC_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Negative-cache backoff duration after session D-Bus connection failure so missing D-Bus
-/// environments never stall the compositor loop repeatedly.
 const SYSTEMD_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Abstract backend for resolving isolated `systemd --user` units from a `pidfd` and issuing
-/// `FreezeUnit` / `ThawUnit` transitions.
-///
-/// Production uses [`SystemdUnitFreezer`]; hermetic tests inject a mock implementation with zero
-/// host systemd/D-Bus side effects.
 pub trait UnitFreezer: Send {
-    /// Resolves the systemd user unit name for a live process identified by `pidfd` and `pid`.
     fn resolve_unit_for_pidfd(&self, pidfd: BorrowedFd<'_>, pid: u32) -> Option<String>;
 
-    /// Resolves the systemd user unit name for an external activity PID (PipeWire `sec_pid`,
-    /// MPRIS2 player PID, or SNI tray owner PID) to catch multi-process helper subprocesses inside
-    /// the same isolated `app-*.scope`.
     fn resolve_unit_for_activity_pid(&self, pid: u32) -> Option<String> {
         if pid == 0 {
             return None;
@@ -48,21 +33,11 @@ pub trait UnitFreezer: Send {
         parse_systemd_unit_from_cgroup(&cgroup)
     }
 
-    /// Freezes the isolated systemd user unit `unit`.
-    ///
-    /// # Errors
-    /// Returns a human-readable error message if `FreezeUnit` fails or is unavailable.
     fn freeze_unit(&mut self, unit: &str) -> Result<(), String>;
 
-    /// Thaws the systemd user unit `unit`.
-    ///
-    /// # Errors
-    /// Returns a human-readable error message if `ThawUnit` fails or is unavailable.
     fn thaw_unit(&mut self, unit: &str) -> Result<(), String>;
 }
 
-/// Offline no-op [`UnitFreezer`] that never contacts D-Bus, `/proc`, or `systemd` (used in
-/// headless tests).
 #[derive(Debug, Default)]
 pub struct NoopUnitFreezer;
 
@@ -117,9 +92,6 @@ impl SystemdDbusClient {
     }
 }
 
-/// Production [`UnitFreezer`] talking to `systemd --user` (`org.freedesktop.systemd1.Manager`)
-/// over the session D-Bus via a persistent `CacheProperties::No` `zbus::Proxy` with bounded RPC
-/// timeouts and negative-cache backoff when D-Bus is unavailable.
 pub struct SystemdUnitFreezer {
     runtime: Option<tokio::runtime::Runtime>,
     client: Mutex<Option<SystemdDbusClient>>,
@@ -133,7 +105,6 @@ impl Default for SystemdUnitFreezer {
 }
 
 impl SystemdUnitFreezer {
-    /// Creates a new [`SystemdUnitFreezer`] backed by a lightweight single-threaded Tokio runtime.
     #[must_use]
     pub fn new() -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()

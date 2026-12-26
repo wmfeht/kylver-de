@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-//! Panel membership and modal aliases for re-entrant callbacks.
-
 use std::collections::{HashMap, HashSet};
 
 use kylver_luau::{ExtensionKind, ExtensionManager, ModalSpec};
 
-/// Cached modal extension specs and command aliases allowing [`super::RealHostBridge`] to resolve modal
-/// commands without ever locking [`ExtensionManager`] synchronously during a re-entrant callback.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ModalRegistryCache {
     specs: HashMap<String, ModalSpec>,

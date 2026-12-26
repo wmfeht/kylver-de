@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Screenshot and recording requests and recent file actions.
-
 use std::path::Path;
 
 use kylver_luau::{HostError, HostResult};

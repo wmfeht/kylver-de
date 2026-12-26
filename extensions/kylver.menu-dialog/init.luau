@@ -1,17 +1,6 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
--- kylver.menu-dialog/init.luau
--- Multi-mode framed utility modal supporting:
---   1. mode = "select"      (single & multi-select, <glyph>\t<label>\t<subtext>, fuzzy filter, onChange, selectionFile/doneFile)
---   2. mode = "input"       (prompted single-line input with initial/placeholder/password masking, selectionFile/doneFile)
---   3. mode = "keybindings" (searchable keybindings cheatsheet backed natively by shell.compositor.keybinds())
---   4. mode = "power"       (compact 380px session power menu filtered by shell.power.capabilities(), in-place confirm transition)
---   5. mode = "confirm"     (delegated to confirm.luau with optional virtual countdown timer and keyboard focus control)
---
--- Guarantees that doneFile is ALWAYS written and any active countdown timer is ALWAYS cancelled
--- on submit, Escape, outside-click, on_close, re-open, or destroy so callers never hang.
-
 local Confirm = require("./confirm")
 
 type ConfirmState = Confirm.ConfirmState
@@ -131,9 +120,7 @@ local CATEGORY_ALIASES: { [string]: string } = {
 	["system"] = "System & Overlays",
 }
 
---------------------------------------------------------------------------------
 -- Pure-Luau RFC 8259 JSON Codec (strict 4-hex \uXXXX + U+FFFD lone surrogates)
---------------------------------------------------------------------------------
 
 local function skip_ws(s: string, i: number): number
 	local n = #s
@@ -407,9 +394,7 @@ local function build_checked_map(options: { SelectOption }, raw_selected: any): 
 	return out
 end
 
---------------------------------------------------------------------------------
 -- Helpers
---------------------------------------------------------------------------------
 
 local function trim(s: string): string
 	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
@@ -505,9 +490,7 @@ local function fuzzy_score(haystack_lower: string, needle_lower: string): number
 	return 2
 end
 
---------------------------------------------------------------------------------
 -- Countdown Timer & Request Settlement (NEVER hang waiting scripts)
---------------------------------------------------------------------------------
 
 local function cancel_confirm_timer(state: DialogState)
 	state.confirm.timer_gen += 1
@@ -572,9 +555,7 @@ local function execute_confirm(state: DialogState)
 	pcall(shell.ui.close_modal, MODAL_ID, "apply")
 end
 
---------------------------------------------------------------------------------
 -- Option, Keybinding, & Power Menu Builders
---------------------------------------------------------------------------------
 
 local function parse_options(raw_options: { string | JsonObject }?): { SelectOption }
 	local out: { SelectOption } = {}
@@ -1329,9 +1310,7 @@ local function infer_mode(tbl: { [string]: any }): string
 	return "input"
 end
 
---------------------------------------------------------------------------------
 -- Lifecycle Hooks
---------------------------------------------------------------------------------
 
 function M.init(_ctx: any): DialogState
 	pcall(shell.ipc.register, "menu-dialog", nil)
@@ -1720,9 +1699,7 @@ function M.on_ipc(state: DialogState, action: string, args: any): any
 	return "error: unknown action '" .. action .. "'"
 end
 
---------------------------------------------------------------------------------
 -- Rendering
---------------------------------------------------------------------------------
 
 local function render_input_mode(state: DialogState, radius: number): ViewNode
 	local display_text: string

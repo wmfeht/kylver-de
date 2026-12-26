@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: MIT
 
-//! Pointer focus, buttons, and frame-batched scroll deltas.
-
 use rune::PointerButton;
 use wayland_client::protocol::wl_pointer;
 
 use super::{ObjectId, WaylandEvent, WaylandShellState};
 
-/// Linux `input-event-codes.h` mouse button codes.
 pub(super) const BTN_LEFT: u32 = 0x110;
 pub(super) const BTN_RIGHT: u32 = 0x111;
 pub(super) const BTN_MIDDLE: u32 = 0x112;
 pub(super) const BTN_SIDE: u32 = 0x113;
 pub(super) const BTN_EXTRA: u32 = 0x114;
 
-/// Translates a Linux `input-event-codes.h` button number into a Rune [`PointerButton`].
 #[must_use]
 pub const fn translate_linux_button(button: u32) -> PointerButton {
     match button {

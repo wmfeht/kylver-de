@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! End-to-end integration tests for desktop & gaming Wayland protocols:
-//! - `xdg_toplevel` `set_maximized` / `unset_maximized` round-trip, usable-area geometry & floating
-//!   geometry restoration
-//! - `xdg_dialog_v1` modal child creation, auto-float above parent, focus redirection on parent
-//!   click, and parent focus restoration on modal destroy
-//! - `xdg_system_bell_v1` background-window urgency and rapid-burst rate-limiting
-//! - `ext_foreign_toplevel_list_v1` live create, title/app_id rename, and close lifecycle
-//! - `wp_presentation_time`, `wp_tearing_control_v1` (including `tearing_control_exists`), and
-//!   `wp_content_type_v1` wire round-trips
-//! - XDG workspace placement, remapping, size hints, geometry and stale buffers
-
 mod common;
 
 #[path = "desktop_and_gaming_protocols/anchors.rs"]
@@ -68,9 +57,7 @@ use wayland_protocols::{
     },
 };
 
-// ---------------------------------------------------------------------------
 // Shared Desktop & Gaming Wayland client state
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, Clone)]
 struct PresentationRecord {
@@ -291,9 +278,7 @@ impl Dispatch<WpPresentationFeedback, usize> for DesktopClient {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 4. `ext_foreign_toplevel_list_v1` live create, rename & close lifecycle
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, Clone)]
 struct ObservedForeignHandle {
@@ -471,9 +456,6 @@ fn xdg_toplevel_unmapped_maximize_and_fullscreen_advertise_state_and_send_config
     remap::pre_remap_requests();
 }
 
-/// Regression test for issue #164: `xdg_surface.set_window_geometry` must be clamped to the
-/// surface-tree bounding box (root + mapped subsurfaces) before computing `window_geometry_offset`,
-/// `committed_size`, fixed-size floating frame bounds, and configures.
 #[test]
 fn xdg_window_geometry_clamps_to_surface_tree_bounds_preserving_csd_and_subsurfaces() {
     for float_before_commit in [true, false] {
@@ -482,10 +464,6 @@ fn xdg_window_geometry_clamps_to_surface_tree_bounds_preserving_csd_and_subsurfa
     geometry::preserve_shadows_and_subsurfaces();
 }
 
-/// Regression test for issue #138: floating Wayland windows (both in `kylver.floating` and
-/// toggled floating in `kylver.dwindle`) must re-frame when the client commits a new size on its
-/// own, while never fighting an active interactive grab, unacked compositor resize configure,
-/// fullscreen, or maximized state.
 #[test]
 fn floating_window_reframes_on_client_self_resize_without_fighting_grabs_or_pending_configures() {
     for layout_id in ["kylver.floating", "kylver.dwindle"] {
@@ -493,9 +471,6 @@ fn floating_window_reframes_on_client_self_resize_without_fighting_grabs_or_pend
     }
 }
 
-/// Regression test for issue #143: resizing a floating window from TOP_LEFT, TOP, or LEFT must
-/// anchor stale buffer content to the fixed opposite edge(s) during the grab AND after `EndGrab`
-/// until the client commits the new size, while BOTTOM_RIGHT stays top-left anchored.
 #[test]
 fn floating_top_and_left_resize_anchors_stale_content_to_fixed_edges_until_commit() {
     anchors::retain_until_commit();

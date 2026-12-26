@@ -516,7 +516,6 @@ fn check_requirements(values: &Fields, errors: &mut Vec<String>) {
     }
 }
 
-/// Validates an Arch Linux `.PKGINFO` `pkgver` string (`[epoch:]<ver>[-<pkgrel>]`).
 pub(super) fn is_valid_arch_pkginfo_pkgver(raw: &str) -> bool {
     if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
         return false;

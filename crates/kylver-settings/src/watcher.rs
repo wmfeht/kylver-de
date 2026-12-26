@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Live debounced filesystem watcher on `~/.config/kylver/` so external edits to
-//! `theme.toml`, `themes/*.toml`, `shell.toml`, `keybinds.toml`, `pins.toml`, or
-//! `wallpapers.toml` immediately rebuild [`kylver_kit::KylverLook`] and refresh UI controls.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -13,48 +9,28 @@ use std::time::{Duration, Instant};
 use calloop::channel;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-/// Debounce window coalescing rapid atomic saves / editor temp-file bursts.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
 
-/// Categorized configuration reload signal emitted by [`ConfigWatcher`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConfigChange {
-    /// `theme.toml`, `themes/*.toml`, or `wallpapers.toml` changed.
     Theme,
-    /// `shell.toml` changed.
     ShellConfig,
-    /// `keybinds.toml` changed.
     Keybinds,
-    /// `pins.toml` changed.
     Pins,
-    /// `input.toml` changed.
     Input,
-    /// `monitors.toml` or `night_light.toml` changed.
     Monitors,
-    /// `hdr.toml` changed.
     Hdr,
-    /// `$XDG_CONFIG_HOME/autostart/*.desktop` changed.
     Autostart,
-    /// `sync.toml` changed (config/status refresh only; no plugin recompilation needed).
     SyncConfig,
-    /// `~/.config/kylver/sync/` or files under it changed (requires plugin re-discovery).
     Sync,
 }
 
-/// Active `notify` watcher guarding live reload of Kylver configuration files.
 pub struct ConfigWatcher {
     stop_tx: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ConfigWatcher {
-    /// Starts watching `config_dir` (e.g. `~/.config/kylver`), its `themes/` and `sync/`
-    /// subdirectories (dynamically attaching a recursive watch if `sync/` is created after
-    /// startup), and the sibling XDG `autostart/` directory (`$XDG_CONFIG_HOME/autostart`),
-    /// forwarding debounced [`ConfigChange`] signals to a `calloop` channel.
-    ///
-    /// # Errors
-    /// Returns a [`notify::Error`] if initializing the OS file watcher fails.
     pub fn spawn(config_dir: PathBuf) -> notify::Result<(Self, channel::Channel<ConfigChange>)> {
         let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<Event>>();
         let mut watcher = notify::recommended_watcher(move |res| {
@@ -108,8 +84,6 @@ impl ConfigWatcher {
         ))
     }
 
-    /// Classifies a filesystem path relative to `config_dir` (and its sibling `autostart/`
-    /// directory) into a [`ConfigChange`] category, ignoring unrelated and temporary files.
     #[must_use]
     pub fn classify_path(config_dir: &Path, path: &Path) -> Option<ConfigChange> {
         classify_path(config_dir, path)
@@ -232,8 +206,6 @@ const fn is_relevant_event_kind(kind: EventKind) -> bool {
     )
 }
 
-/// Classifies a filesystem path under `config_dir` (or `$XDG_CONFIG_HOME/autostart`) into a
-/// [`ConfigChange`] category, ignoring unrelated files and atomic temp files.
 #[must_use]
 pub fn classify_path(config_dir: &Path, path: &Path) -> Option<ConfigChange> {
     let file_name = path.file_name().and_then(|n| n.to_str())?;

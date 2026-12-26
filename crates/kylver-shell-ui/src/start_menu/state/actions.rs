@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Dispatch launcher actions, preserving the ordering of dismissal and shell requests.
-
 use std::path::Path;
 
 use kylver_services::launcher::actions::parse_exec_argv;
@@ -242,12 +240,10 @@ impl StartMenuState {
 }
 
 impl StartMenuState {
-    /// Queues a [`ShellAction`] to be drained into [`ShellDispatcher`] after the current event.
     pub fn queue_action(&mut self, action: ShellAction) {
         self.pending_actions.push(action);
     }
 
-    /// Drains all queued [`ShellAction`]s directly into `dispatcher`.
     pub fn drain_actions(&mut self, dispatcher: &ShellDispatcher) {
         self.runtime_extras.async_dispatcher = Some(dispatcher.clone());
         let _ = self.poll_async_search();
@@ -256,7 +252,6 @@ impl StartMenuState {
         }
     }
 
-    /// Drains and returns all queued [`ShellAction`]s (useful in direct unit tests).
     pub fn take_actions(&mut self) -> Vec<ShellAction> {
         std::mem::take(&mut self.pending_actions)
     }
@@ -272,13 +267,11 @@ impl StartMenuState {
         });
     }
 
-    /// Emits [`ShellAction::ReloadTheme`] and updates the footer feedback hint.
     pub fn trigger_reload_theme(&mut self) {
         self.set_status_hint("Reloaded theme");
         self.queue_action(ShellAction::ReloadTheme);
     }
 
-    /// Emits [`ShellAction::OpenSettings`] (`None`) and dismisses the launcher.
     pub fn trigger_open_settings(&mut self, tx: Option<&mut Tx>) {
         self.queue_action(ShellAction::OpenSettings(None));
         self.dismiss(tx);

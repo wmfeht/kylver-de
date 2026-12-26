@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Live Vulkan fixtures shared by scanout readback and barrier tests.
 use super::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, ScanoutSlot, VulkanHostContext,
     encode_scanout_acquire, encode_scanout_release, encode_scanout_restore_color_target,

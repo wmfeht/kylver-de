@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Multi-output registry managing Smithay `wl_output` globals, global logical layout rects,
-//! cycle-free mirror validation, and gap-free multi-monitor pointer clamping.
-
 use std::{
     collections::{BTreeMap, HashSet},
     time::{Duration, Instant},
@@ -26,40 +23,25 @@ use crate::{
     state::KylverState,
 };
 
-/// Grace period between `disable_global` (`wl_registry.global_remove`) and `remove_global` so
-/// clients with an in-flight `wl_registry.bind` are never disconnected with a protocol error.
 const GLOBAL_REAP_GRACE: Duration = Duration::from_secs(5);
 
-/// Compositor-side state for a single registered Wayland/DRM display output.
 pub struct ManagedOutput {
-    /// Stable monotonic compositor-assigned identifier (`1..`, never reused within a session).
     pub id: OutputId,
-    /// Smithay `wl_output` / `xdg_output` handle.
     pub wl_output: Output,
-    /// Registered Wayland global handle (`None` while the output is disabled or mirroring another
-    /// output).
     pub global: Option<GlobalId>,
-    /// Rich output summary synchronized to snapshots, IPC, and protocol clients.
     pub info: OutputSummary,
-    /// Global logical bounding rectangle `(x, y, logical_w, logical_h)` in compositor space.
     pub logical_rect: Rect,
-    /// Target output identifier being mirrored when mirror mode is active.
     pub mirror_of: Option<OutputId>,
-    /// Whether this output is enabled and participating in the active desktop layout.
     pub enabled: bool,
-    /// Queued live reconfiguration awaiting hardware backend application (`drm` / `nested`).
     pub pending_change: Option<PendingOutputChange>,
 }
 
 impl ManagedOutput {
-    /// Returns `true` when this output is enabled and not mirroring another output, meaning it
-    /// owns an independent active workspace and participates in layout and pointer space.
     #[must_use]
     pub const fn is_independent(&self) -> bool {
         self.enabled && self.mirror_of.is_none()
     }
 
-    /// Returns the integer logical dimensions `(width, height)` of this output (clamped `>= 1`).
     #[must_use]
     pub fn logical_size(&self) -> Size {
         Size::new(
@@ -68,8 +50,6 @@ impl ManagedOutput {
         )
     }
 
-    /// Projects this managed output into a pure [`OutputCoreState`] for [`CoreState`] reducer
-    /// synchronization.
     #[must_use]
     pub fn to_core_state(
         &self,
@@ -92,7 +72,6 @@ impl ManagedOutput {
     }
 }
 
-/// Registry owning all connected Wayland/DRM outputs keyed by monotonic [`OutputId`].
 #[derive(Default)]
 pub struct OutputRegistry {
     next_id: u32,
@@ -101,8 +80,6 @@ pub struct OutputRegistry {
 }
 
 impl OutputRegistry {
-    /// Creates an empty [`OutputRegistry`] whose first allocated identifier will be
-    /// [`OutputId::DEFAULT`] (`OutputId(1)`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -112,8 +89,6 @@ impl OutputRegistry {
         }
     }
 
-    /// Registers a new output, publishes its `wl_output` global when enabled and independent
-    /// (not mirroring another output), and returns its stable [`OutputId`].
     pub fn register_output(&mut self, dh: &DisplayHandle, info: OutputSummary) -> OutputId {
         self.reap_retired_globals(dh, GLOBAL_REAP_GRACE);
         let id = self.allocate_id();
@@ -149,13 +124,6 @@ impl OutputRegistry {
         id
     }
 
-    /// Removes output `id`, disables its `wl_output` global (emitting `wl_registry.global_remove`
-    /// while safely tolerating in-flight client binds), and clears `mirror_of` on any remaining
-    /// outputs that mirrored `id` (publishing their `wl_output` globals when they become
-    /// independent).
-    ///
-    /// Returns the removed [`ManagedOutput`] alongside the list of [`OutputId`]s whose mirror
-    /// target was cleared.
     pub fn remove_output(
         &mut self,
         dh: &DisplayHandle,
@@ -223,16 +191,6 @@ impl OutputRegistry {
         })
     }
 
-    /// Validates a prospective [`Self::update_output`] call and reports whether applying it will
-    /// retire an active `wl_output` global (due to disabling, entering mirror mode, or renaming
-    /// the connector).
-    ///
-    /// Callers can use this to emit `wl_surface.leave` for surfaces on the old `wl_output`
-    /// strictly before [`Self::update_output`] disables the global and sends
-    /// `wl_registry.global_remove`.
-    ///
-    /// # Errors
-    /// Returns the same validation error as [`Self::update_output`] when `info` is invalid.
     pub fn will_retire_global_on_update(
         &self,
         id: OutputId,
@@ -242,16 +200,6 @@ impl OutputRegistry {
             .map(|validated| validated.will_retire_global)
     }
 
-    /// Validates and applies updated metadata/mode/scale/position/transform/mirroring/enabled
-    /// state to existing output `id`.
-    ///
-    /// Returns the updated [`ManagedOutput`] alongside any [`OutputId`]s whose `mirror_of` target
-    /// was cleared because `id` was disabled.
-    ///
-    /// # Errors
-    /// Returns a human-readable validation error if `id` is unknown, `mirror_of` targets an
-    /// unknown/disabled output or would form a cycle, or disabling/mirroring `id` would leave no
-    /// independent enabled outputs.
     pub fn update_output(
         &mut self,
         dh: &DisplayHandle,
@@ -338,7 +286,6 @@ impl OutputRegistry {
         Ok(())
     }
 
-    /// Destroys previously disabled `wl_output` globals that have aged past `grace_period`.
     pub fn reap_retired_globals(&mut self, dh: &DisplayHandle, grace_period: Duration) {
         let now = Instant::now();
         self.retired_globals.retain(|(retired_at, global)| {
@@ -351,7 +298,6 @@ impl OutputRegistry {
         });
     }
 
-    /// Returns the number of disabled `wl_output` globals awaiting grace-period reaping.
     #[must_use]
     pub fn retired_global_count(&self) -> usize {
         self.retired_globals.len()
@@ -362,11 +308,6 @@ impl OutputRegistry {
         self.retired_globals.push((Instant::now(), global));
     }
 
-    /// Validates that `source_id` may legally mirror connector `target_name` (target must exist,
-    /// be enabled, not be `source_id`, and not form a mirror cycle such as `A -> B -> A`).
-    ///
-    /// # Errors
-    /// Returns a descriptive error string when the target is missing, disabled, or cyclic.
     pub fn validate_mirror_target(
         &self,
         source_id: OutputId,
@@ -412,7 +353,6 @@ impl OutputRegistry {
         Ok(target.id)
     }
 
-    /// Returns the number of currently enabled, non-mirrored independent outputs.
     #[must_use]
     pub fn independent_output_count(&self) -> usize {
         self.outputs
@@ -421,7 +361,6 @@ impl OutputRegistry {
             .count()
     }
 
-    /// Returns `true` when at least one independent enabled output other than `excluding` exists.
     #[must_use]
     pub fn has_other_independent_output(&self, excluding: OutputId) -> bool {
         self.outputs
@@ -429,32 +368,27 @@ impl OutputRegistry {
             .any(|out| out.id != excluding && out.is_independent())
     }
 
-    /// Returns `true` when output `id` can be safely disabled without leaving zero active outputs.
     #[must_use]
     pub fn can_disable_output(&self, id: OutputId) -> bool {
         self.has_other_independent_output(id)
     }
 
-    /// Looks up a managed output by [`OutputId`].
     #[must_use]
     pub fn get(&self, id: OutputId) -> Option<&ManagedOutput> {
         self.outputs.get(&id)
     }
 
-    /// Looks up a mutable managed output by [`OutputId`].
     #[must_use]
     pub fn get_mut(&mut self, id: OutputId) -> Option<&mut ManagedOutput> {
         self.outputs.get_mut(&id)
     }
 
-    /// Looks up a managed output by Wayland connector name (e.g. `"DP-1"`, `"HDMI-A-1"`).
     #[must_use]
     pub fn output_by_name(&self, name: &str) -> Option<&ManagedOutput> {
         let trimmed = name.trim();
         self.outputs.values().find(|out| out.info.name == trimmed)
     }
 
-    /// Looks up a mutable managed output by Wayland connector name.
     #[must_use]
     pub fn output_by_name_mut(&mut self, name: &str) -> Option<&mut ManagedOutput> {
         let trimmed = name.trim();
@@ -463,8 +397,6 @@ impl OutputRegistry {
             .find(|out| out.info.name == trimmed)
     }
 
-    /// Looks up a managed output matching a Smithay [`Output`] handle by object identity so
-    /// stale `wl_output` resources from retired globals never alias a re-enabled output.
     #[must_use]
     pub fn output_by_wl_output(&self, wl_output: &Output) -> Option<&ManagedOutput> {
         self.outputs
@@ -472,15 +404,12 @@ impl OutputRegistry {
             .find(|out| out.wl_output == *wl_output)
     }
 
-    /// Looks up a managed output from a client `wl_output` protocol resource.
     #[must_use]
     pub fn output_by_resource(&self, resource: &WlOutput) -> Option<&ManagedOutput> {
         let wl_out = Output::from_resource(resource)?;
         self.output_by_wl_output(&wl_out)
     }
 
-    /// Returns the primary output (lowest [`OutputId`] that is enabled and non-mirrored, falling
-    /// back to any enabled output or the first registered output).
     #[must_use]
     pub fn primary_output(&self) -> Option<&ManagedOutput> {
         self.outputs
@@ -490,7 +419,6 @@ impl OutputRegistry {
             .or_else(|| self.outputs.values().next())
     }
 
-    /// Returns the independent enabled output whose global logical rectangle contains `pt`.
     #[must_use]
     pub fn output_at_point(&self, pt: Point<f64, Logical>) -> Option<&ManagedOutput> {
         self.outputs
@@ -498,9 +426,6 @@ impl OutputRegistry {
             .find(|out| out.is_independent() && rect_contains_point(out.logical_rect, pt))
     }
 
-    /// Clamps logical pointer position `pos` (moving from `prev_pos`) onto the union of
-    /// non-mirrored enabled output rectangles, sliding smoothly along edges instead of teleporting
-    /// across gaps between offset monitors.
     #[must_use]
     pub fn clamp_pointer_to_outputs(
         &self,
@@ -516,8 +441,6 @@ impl OutputRegistry {
         clamp_pointer_to_rects(&rects, pos, prev_pos)
     }
 
-    /// Returns the combined global logical bounding rectangle spanning all independent enabled
-    /// outputs, or `None` when no independent outputs are registered.
     #[must_use]
     pub fn independent_bounding_rect(&self) -> Option<Rect> {
         let mut iter = self
@@ -544,8 +467,6 @@ impl OutputRegistry {
         ))
     }
 
-    /// Computes a default `(x, y)` logical placement directly to the right of the rightmost
-    /// independent enabled output (or `(0, 0)` when no independent outputs exist).
     #[must_use]
     pub fn auto_place_origin(&self) -> (i32, i32) {
         let max_right = self
@@ -558,29 +479,24 @@ impl OutputRegistry {
         (max_right, 0)
     }
 
-    /// Returns an iterator over all registered outputs ordered by [`OutputId`].
     pub fn iter(&self) -> impl Iterator<Item = &ManagedOutput> {
         self.outputs.values()
     }
 
-    /// Returns a mutable iterator over all registered outputs ordered by [`OutputId`].
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut ManagedOutput> {
         self.outputs.values_mut()
     }
 
-    /// Returns the total number of registered outputs (enabled and disabled).
     #[must_use]
     pub fn len(&self) -> usize {
         self.outputs.len()
     }
 
-    /// Returns `true` when no outputs are registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.outputs.is_empty()
     }
 
-    /// Returns all connected connector names sorted deterministically by `(x, y, name)`.
     #[must_use]
     pub fn connected_names(&self) -> Vec<String> {
         let mut entries: Vec<(i32, i32, String)> = self
@@ -592,9 +508,6 @@ impl OutputRegistry {
         entries.into_iter().map(|(_, _, name)| name).collect()
     }
 
-    /// Builds [`OutputSummary`] entries for all registered outputs with live `focused`,
-    /// `active_workspace`, `active_layout`, and `workspaces` state from `core`, sorted
-    /// deterministically by `(x, y, name)`.
     #[must_use]
     pub fn ordered_summaries(&self, focused_id: OutputId, core: &CoreState) -> Vec<OutputSummary> {
         let mut summaries: Vec<OutputSummary> = self
@@ -632,7 +545,6 @@ impl OutputRegistry {
         summaries
     }
 
-    /// Consumes the first pending [`PendingOutputChange`] across all registered outputs.
     #[must_use]
     pub fn take_pending_change(&mut self) -> Option<PendingOutputChange> {
         for out in self.outputs.values_mut() {
@@ -643,7 +555,6 @@ impl OutputRegistry {
         None
     }
 
-    /// Consumes a queued [`PendingOutputChange`] for a specific output `id`.
     #[must_use]
     pub fn take_pending_change_for(&mut self, id: OutputId) -> Option<PendingOutputChange> {
         self.outputs.get_mut(&id)?.pending_change.take()
@@ -664,19 +575,6 @@ struct ValidatedOutputUpdate {
     will_retire_global: bool,
 }
 
-/// Pure multi-rectangle pointer clamping with smooth edge-sliding.
-///
-/// 1. Non-finite (`NaN` / `±Inf`) coordinates in `pos` and `prev_pos` are sanitized against the
-///    finite bounding box of `rects` so clamping always produces a finite coordinate on a valid
-///    output (replacing `NaN` with finite `prev_pos` or `rects[0]` origin, and clamping `±Inf`
-///    just outside the bounding box so ray-segment edge-sliding stays on `prev_pos`'s monitor).
-/// 2. If `pos` already lies inside any rectangle in `rects`, returns `pos` unchanged.
-/// 3. Otherwise (when `prev_pos` is finite), traces the movement segment `prev_pos -> pos` across
-///    all rectangles in `rects` and clamps `pos` onto the last rectangle visited along that
-///    segment. This lets fast motion cross shared edges cleanly while keeping cursor movement into
-///    dead-zones sliding smoothly along the active monitor's edge without teleporting across gaps.
-/// 4. If `prev_pos` is non-finite or outside every rectangle (e.g. after a monitor unplug), clamps
-///    `pos` to the nearest point across all rectangles in `rects`.
 #[must_use]
 pub fn clamp_pointer_to_rects(
     rects: &[Rect],
@@ -815,9 +713,6 @@ fn squared_distance(a: Point<f64, Logical>, b: Point<f64, Logical>) -> f64 {
     dx * dx + dy * dy
 }
 
-/// Computes the largest parameter `t_exit` in `[0.0, 1.0]` where segment `p0 -> p1` lies inside
-/// the half-open rectangle `rect` (`[x0, x1) × [y0, y1)`), returning `None` if the segment never
-/// enters `rect`.
 fn segment_last_t_in_rect(
     p0: Point<f64, Logical>,
     p1: Point<f64, Logical>,

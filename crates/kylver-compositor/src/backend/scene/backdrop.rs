@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Frosted-glass panel backdrop bounds, logical AABB intersection, and dirty-region fingerprinting.
-
 use std::collections::HashMap;
 
 use kylver_core::{Rect, WindowPose};
@@ -23,7 +21,6 @@ pub(super) struct PlannedPanelBackdrop {
     pub(super) cached_hit: Option<CachedBackdropQuad>,
 }
 
-/// Output geometry parameters needed to compute a panel backdrop's logical blur halo.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct BackdropOutputGeometry {
     pub(super) scene_phys_size: (u32, u32),
@@ -35,7 +32,6 @@ pub(super) struct BackdropOutputGeometry {
     pub(super) clear_color: [f32; 4],
 }
 
-/// Borrowed texture and revision caches consulted while hashing a panel backdrop's fingerprint.
 pub(super) struct BackdropFingerprintCaches<'a> {
     pub(super) dmabuf_cache: &'a DmabufImportCache,
     pub(super) shm_cache: &'a ShmTextureCache,
@@ -47,7 +43,6 @@ pub(super) struct BackdropFingerprintCaches<'a> {
     pub(super) deco_content_revs: &'a HashMap<u64, u64>,
 }
 
-/// Target region and prior draw history passed to [`compute_panel_backdrop_fingerprint`].
 pub(super) struct BackdropFingerprintTarget<'a> {
     pub(super) phys_region: &'a BackdropBlurRegion,
     pub(super) logical_halo_rect: Option<Rect>,

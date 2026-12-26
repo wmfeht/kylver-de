@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Native Linux-PAM authentication service and zeroizing [`SecretBuffer`] for
-//! Kylver's built-in session locker.
-//!
-//! Resolves an explicit PAM service override when configured and present, falling back to
-//! `"kylver-lock"` (`/etc/pam.d/kylver-lock`) and then `"login"` (`/etc/pam.d/login`).
-//! Password buffers are stored in [`SecretBuffer`], which uses [`zeroize::Zeroize`] to overwrite
-//! secret bytes on backspace, clear, manual reallocation, and [`Drop`] without requiring `unsafe`
-//! code. Native Linux-PAM C FFI and POSIX `getpwuid_r` lookups are strictly quarantined with
-//! single-operation `unsafe` blocks.
-
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,36 +10,24 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-/// Primary PAM service name shipped by Kylver for session unlock.
 pub const DEFAULT_PAM_SERVICE: &str = "kylver-lock";
 
-/// Fallback PAM service name used when `/etc/pam.d/kylver-lock` is absent.
 pub const FALLBACK_PAM_SERVICE: &str = "login";
 
-/// Default system directory holding PAM service policy files.
 pub const DEFAULT_PAM_DIR: &str = "/etc/pam.d";
 
-/// Default AccountsService system directory holding per-user avatar icons.
 pub const ACCOUNTS_SERVICE_ICONS_DIR: &str = "/var/lib/AccountsService/icons";
 
-/// Initial heap capacity pre-allocated for [`SecretBuffer`] so typical passwords avoid
-/// reallocation altogether.
 pub const INITIAL_SECRET_CAPACITY: usize = 64;
 
-/// Bounded capacity of the response queue between [`PamAuthWorker`] and its caller.
 const WORKER_RESPONSE_CHANNEL_BOUND: usize = 8;
 
-/// Dedicated OS thread name used by [`PamAuthWorker`].
 const PAM_WORKER_THREAD_NAME: &str = "kylver-pam-worker";
 
-/// Overwrites every byte in `bytes` with `0` using [`zeroize::Zeroize`] (volatile stores with a
-/// compiler barrier so dead-store elimination cannot elide secret erasure).
 pub fn zeroize_bytes(bytes: &mut [u8]) {
     bytes.zeroize();
 }
 
-/// Password/secret byte buffer that automatically zeroizes its contents on `clear`, `pop_char`,
-/// reallocation, and `Drop`, and never prints its contents or length in `Debug` output.
 pub struct SecretBuffer {
     bytes: Vec<u8>,
 }
@@ -61,7 +39,6 @@ impl Default for SecretBuffer {
 }
 
 impl SecretBuffer {
-    /// Creates an empty [`SecretBuffer`] with pre-allocated capacity to avoid early reallocations.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -69,13 +46,11 @@ impl SecretBuffer {
         }
     }
 
-    /// Creates a [`SecretBuffer`] initialized from a UTF-8 string slice.
     #[must_use]
     pub fn from_str_secret(secret: &str) -> Self {
         Self::from_bytes(secret.as_bytes())
     }
 
-    /// Creates a [`SecretBuffer`] initialized from raw bytes.
     #[must_use]
     pub fn from_bytes(secret: &[u8]) -> Self {
         let mut bytes = Vec::with_capacity(secret.len().max(INITIAL_SECRET_CAPACITY));
@@ -83,11 +58,6 @@ impl SecretBuffer {
         Self { bytes }
     }
 
-    /// Appends a single UTF-8 character to the secret buffer.
-    ///
-    /// When growth is required, allocates a fresh `2x` backing buffer, copies the bytes, and
-    /// zeroizes the old allocation before freeing it so plaintext never lingers in freed heap
-    /// memory. The stack-encoded UTF-8 scratch array is also zeroized immediately.
     pub fn push_char(&mut self, ch: char) {
         let mut encoded = [0u8; 4];
         let slice = ch.encode_utf8(&mut encoded);
@@ -110,8 +80,6 @@ impl SecretBuffer {
         encoded.zeroize();
     }
 
-    /// Removes the last UTF-8 character from the secret buffer, zeroizing its bytes before
-    /// shrinking the buffer length. Returns `true` if a character was removed.
     pub fn pop_char(&mut self) -> bool {
         if self.bytes.is_empty() {
             return false;
@@ -126,14 +94,11 @@ impl SecretBuffer {
         true
     }
 
-    /// Zeroizes all stored secret bytes and resets the logical length to `0`.
     pub fn clear(&mut self) {
         self.bytes.zeroize();
         self.bytes.clear();
     }
 
-    /// Moves the secret bytes out into a fresh [`SecretBuffer`], leaving `self` empty without
-    /// duplicating the secret in heap memory.
     #[must_use]
     pub fn take_secret(&mut self) -> Self {
         Self {
@@ -141,25 +106,21 @@ impl SecretBuffer {
         }
     }
 
-    /// Returns `true` if the buffer contains no bytes.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 
-    /// Returns the number of UTF-8 bytes stored.
     #[must_use]
     pub fn len_bytes(&self) -> usize {
         self.bytes.len()
     }
 
-    /// Returns the number of Unicode scalar values stored (used to display masked dots).
     #[must_use]
     pub fn char_count(&self) -> usize {
         std::str::from_utf8(&self.bytes).map_or_else(|_| self.bytes.len(), |s| s.chars().count())
     }
 
-    /// Borrows the raw secret bytes for immediate authentication.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
@@ -179,33 +140,20 @@ impl fmt::Debug for SecretBuffer {
     }
 }
 
-/// Outcome of a PAM authentication attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PamAuthResult {
-    /// Credentials and account checks succeeded.
     Authenticated,
-    /// Credentials were rejected (wrong password, expired account, or permission denied).
-    Denied {
-        /// Human-readable denial reason returned by PAM or a default failure message.
-        message: String,
-    },
-    /// Account is temporarily locked out (e.g. `pam_faillock` threshold reached).
-    LockedOut {
-        /// Human-readable lockout banner returned by PAM (such as `pam_faillock`).
-        message: String,
-    },
-    /// PAM infrastructure or system error prevented authentication from completing.
+    Denied { message: String },
+    LockedOut { message: String },
     Error(String),
 }
 
 impl PamAuthResult {
-    /// Returns `true` if authentication succeeded.
     #[must_use]
     pub const fn is_authenticated(&self) -> bool {
         matches!(self, Self::Authenticated)
     }
 
-    /// Returns a human-readable status message for non-authenticated outcomes.
     #[must_use]
     pub fn message(&self) -> Option<&str> {
         match self {
@@ -217,8 +165,6 @@ impl PamAuthResult {
     }
 }
 
-/// Validates that `name` is a single safe filename component (no path separators, NUL bytes, or
-/// `.` / `..` traversal).
 fn is_valid_single_filename(name: &str) -> bool {
     !name.is_empty()
         && !name.contains('/')
@@ -228,18 +174,11 @@ fn is_valid_single_filename(name: &str) -> bool {
         && name != ".."
 }
 
-/// Resolves the PAM service name to use on this host: prefers `override_name` when valid and
-/// present in `/etc/pam.d`, then `"kylver-lock"`, and finally falls back to `"login"`.
 #[must_use]
 pub fn resolve_pam_service(override_name: Option<&str>) -> String {
     resolve_pam_service_in(Path::new(DEFAULT_PAM_DIR), override_name)
 }
 
-/// Resolves the PAM service name against an explicit PAM configuration directory (deterministic
-/// for offline tests).
-///
-/// Prefers `override_name` if it is a valid single filename (rejecting `/`, `\`, `\0`, `.`, `..`)
-/// and exists as a file in `pam_dir`, then [`DEFAULT_PAM_SERVICE`], then [`FALLBACK_PAM_SERVICE`].
 #[must_use]
 pub fn resolve_pam_service_in(pam_dir: &Path, override_name: Option<&str>) -> String {
     if let Some(raw) = override_name {
@@ -255,14 +194,11 @@ pub fn resolve_pam_service_in(pam_dir: &Path, override_name: Option<&str>) -> St
     }
 }
 
-/// Returns `true` if `/etc/pam.d/<service>` exists as a regular file (or symlink to one).
 #[must_use]
 pub fn is_pam_service_configured(service: &str) -> bool {
     is_pam_service_configured_in(Path::new(DEFAULT_PAM_DIR), service)
 }
 
-/// Returns `true` if `<pam_dir>/<service>` exists as a regular file, rejecting empty names,
-/// NUL bytes, path separators, `.`, and `..`.
 #[must_use]
 pub fn is_pam_service_configured_in(pam_dir: &Path, service: &str) -> bool {
     if !is_valid_single_filename(service) {
@@ -277,21 +213,16 @@ pub use identity::{
     parse_gecos_display_name, resolve_username_with,
 };
 
-/// Abstract PAM authentication backend allowing deterministic offline testing.
 pub trait PamAuthenticator: Send + Sync {
-    /// Authenticates `username` with `password` bytes.
     fn authenticate(&self, username: &str, password: &[u8]) -> PamAuthResult;
 
-    /// Returns the configured PAM service name.
     fn service_name(&self) -> &str;
 
-    /// Returns `true` when the underlying PAM configuration is available.
     fn is_configured(&self) -> bool {
         true
     }
 }
 
-/// Production Linux-PAM authenticator linking `-lpam`.
 #[derive(Clone, Debug)]
 pub struct SystemPamAuthenticator {
     service: String,
@@ -299,7 +230,6 @@ pub struct SystemPamAuthenticator {
 }
 
 impl SystemPamAuthenticator {
-    /// Creates an authenticator pinned to a specific PAM service name (e.g. `"kylver-lock"`).
     #[must_use]
     pub fn new(service: impl Into<String>) -> Self {
         Self {
@@ -308,20 +238,16 @@ impl SystemPamAuthenticator {
         }
     }
 
-    /// Creates an authenticator using `"kylver-lock"` if configured, falling back to `"login"`.
     #[must_use]
     pub fn with_default_service() -> Self {
         Self::with_pam_dir(Path::new(DEFAULT_PAM_DIR), None)
     }
 
-    /// Creates an authenticator using `override_name` if valid and configured in `/etc/pam.d`,
-    /// otherwise `"kylver-lock"`, falling back to `"login"`.
     #[must_use]
     pub fn with_service_override(override_name: Option<&str>) -> Self {
         Self::with_pam_dir(Path::new(DEFAULT_PAM_DIR), override_name)
     }
 
-    /// Creates an authenticator resolving its service name inside `pam_dir`.
     #[must_use]
     pub fn with_pam_dir(pam_dir: &Path, override_name: Option<&str>) -> Self {
         Self {
@@ -353,7 +279,6 @@ impl PamAuthenticator for SystemPamAuthenticator {
     }
 }
 
-/// Deterministic mock [`PamAuthenticator`] for offline unit tests across crates.
 pub struct MockPamAuthenticator {
     service: String,
     configured: bool,
@@ -369,7 +294,6 @@ struct MockPamState {
 }
 
 impl MockPamAuthenticator {
-    /// Creates a mock authenticator that accepts `expected_password` and denies anything else.
     #[must_use]
     pub fn accepting(expected_password: &str) -> Self {
         Self {
@@ -385,15 +309,12 @@ impl MockPamAuthenticator {
         }
     }
 
-    /// Overrides the reported PAM service name.
     #[must_use]
     pub fn with_service_name(mut self, service: impl Into<String>) -> Self {
         self.service = service.into();
         self
     }
 
-    /// Configures the mock to return [`PamAuthResult::LockedOut`] after `limit` consecutive
-    /// failures.
     #[must_use]
     pub fn with_lockout_after(self, limit: u32) -> Self {
         {
@@ -406,14 +327,12 @@ impl MockPamAuthenticator {
         self
     }
 
-    /// Configures whether [`PamAuthenticator::is_configured`] returns `true`.
     #[must_use]
     pub const fn with_configured(mut self, configured: bool) -> Self {
         self.configured = configured;
         self
     }
 
-    /// Forces a fixed [`PamAuthResult`] for all subsequent calls.
     pub fn set_forced_result(&self, result: Option<PamAuthResult>) {
         let mut guard = self
             .state
@@ -422,7 +341,6 @@ impl MockPamAuthenticator {
         guard.forced_result = result;
     }
 
-    /// Returns how many times [`PamAuthenticator::authenticate`] has been called.
     #[must_use]
     pub fn call_count(&self) -> u32 {
         self.state
@@ -480,33 +398,23 @@ impl PamAuthenticator for MockPamAuthenticator {
     }
 }
 
-/// Authentication request dispatched to [`PamAuthWorker`].
 #[derive(Debug)]
 pub struct PamAuthRequest {
-    /// Caller-assigned monotonic identifier echoed back in [`PamAuthResponse`].
     pub request_id: u64,
-    /// Target login username.
     pub username: String,
-    /// Zeroizing password buffer moved into the worker thread.
     pub password: SecretBuffer,
 }
 
-/// Authentication outcome returned by [`PamAuthWorker`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PamAuthResponse {
-    /// Identifier matching the originating [`PamAuthRequest::request_id`].
     pub request_id: u64,
-    /// Outcome returned by the configured [`PamAuthenticator`].
     pub result: PamAuthResult,
 }
 
-/// Error returned when [`PamAuthWorker::submit`] cannot accept a new request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PamWorkerSubmitError {
-    /// Another authentication request is already executing on the worker thread.
     #[error("authentication request already in flight")]
     Busy,
-    /// The worker thread has exited and can no longer process requests.
     #[error("PAM worker thread is disconnected")]
     Disconnected,
 }
@@ -521,8 +429,6 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Single dedicated OS-thread PAM worker that keeps blocking PAM / `pam_faildelay` calls off
-/// the Wayland event loop and rejects concurrent in-flight submissions.
 pub struct PamAuthWorker {
     authenticator: Arc<dyn PamAuthenticator>,
     req_tx: Option<mpsc::SyncSender<PamAuthRequest>>,
@@ -532,22 +438,10 @@ pub struct PamAuthWorker {
 }
 
 impl PamAuthWorker {
-    /// Spawns a dedicated `"kylver-pam-worker"` OS thread backed by `authenticator`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`std::io::Error`] if the OS thread cannot be spawned.
     pub fn spawn(authenticator: Arc<dyn PamAuthenticator>) -> std::io::Result<Self> {
         Self::spawn_with_waker(authenticator, || {})
     }
 
-    /// Spawns a dedicated `"kylver-pam-worker"` OS thread backed by `authenticator`, invoking
-    /// `on_ready` immediately after each [`PamAuthResponse`] is enqueued (for waking a `calloop`
-    /// or `tokio` event loop without polling).
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`std::io::Error`] if the OS thread cannot be spawned.
     pub fn spawn_with_waker(
         authenticator: Arc<dyn PamAuthenticator>,
         on_ready: impl Fn() + Send + 'static,
@@ -601,15 +495,6 @@ impl PamAuthWorker {
         })
     }
 
-    /// Submits a single `(request_id, username, password)` authentication attempt to the worker.
-    ///
-    /// Rejects concurrent in-flight requests with [`PamWorkerSubmitError::Busy`] so `pam_faildelay`
-    /// cannot build a backlog, zeroizing `password` immediately on any error.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PamWorkerSubmitError::Busy`] if another authentication request is already in
-    /// flight, or [`PamWorkerSubmitError::Disconnected`] if the worker thread has exited.
     pub fn submit(
         &self,
         request_id: u64,
@@ -649,24 +534,16 @@ impl PamAuthWorker {
         }
     }
 
-    /// Returns `true` while an authentication attempt is currently in flight.
     #[must_use]
     pub fn is_busy(&self) -> bool {
         self.in_flight.load(Ordering::Acquire)
     }
 
-    /// Returns a reference to the underlying [`PamAuthenticator`].
     #[must_use]
     pub fn authenticator(&self) -> &Arc<dyn PamAuthenticator> {
         &self.authenticator
     }
 
-    /// Non-blockingly polls for a completed [`PamAuthResponse`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`mpsc::TryRecvError::Empty`] if no response is ready yet, or
-    /// [`mpsc::TryRecvError::Disconnected`] if the worker thread exited.
     pub fn try_recv(&self) -> Result<PamAuthResponse, mpsc::TryRecvError> {
         self.resp_rx
             .as_ref()
@@ -674,21 +551,10 @@ impl PamAuthWorker {
             .try_recv()
     }
 
-    /// Blocks until the next [`PamAuthResponse`] arrives or the worker thread exits.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`mpsc::RecvError`] if the worker thread exited before sending a response.
     pub fn recv(&self) -> Result<PamAuthResponse, mpsc::RecvError> {
         self.resp_rx.as_ref().ok_or(mpsc::RecvError)?.recv()
     }
 
-    /// Blocks up to `timeout` waiting for the next [`PamAuthResponse`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`mpsc::RecvTimeoutError::Timeout`] if `timeout` elapses, or
-    /// [`mpsc::RecvTimeoutError::Disconnected`] if the worker thread exited.
     pub fn recv_timeout(
         &self,
         timeout: Duration,
@@ -699,7 +565,6 @@ impl PamAuthWorker {
             .recv_timeout(timeout)
     }
 
-    /// Closes both worker channels and waits for the worker thread to exit cleanly.
     pub fn shutdown(mut self) {
         self.req_tx.take();
         self.resp_rx.take();

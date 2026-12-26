@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Hardware and service mutations on a single in-memory host.
-
 use kylver_protocol::ipc::{MonitorCommand, OutputSummary, VrrMode};
 use kylver_services::{AutostartEntry, AutostartSource, NewAutostartSpec, PipeWireSnapshot};
 

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Pure compositor state model (`CompositorState`, `WindowState`) and layout/stacking constants.
-
 pub mod grab;
 mod outputs;
 mod queries;
@@ -25,108 +23,57 @@ pub use grab::{ActiveGrab, CloseOverviewMode, ResizeEdges, StackDividerGrab, Sta
 pub(crate) use queries::TiledSlotQuery;
 pub(crate) use workspace::MasterRatioClamp;
 
-/// Default inner spacing in logical pixels between adjacent tiled windows.
 pub const DEFAULT_INNER_GAP: i32 = 10;
-/// Default outer spacing in logical pixels between tiled windows and screen edges.
 pub const DEFAULT_OUTER_GAP: i32 = 12;
-/// Maximum allowed inner or outer window spacing in logical pixels (`0..=64`).
 pub const MAX_WINDOW_GAP: i32 = 64;
-/// Minimum allowed master split ratio.
 pub const MIN_MASTER_RATIO: f32 = 0.20;
-/// Maximum allowed master split ratio.
 pub const MAX_MASTER_RATIO: f32 = 0.80;
-/// Default master layout plugin identifier.
 pub const DEFAULT_LAYOUT_ID: &str = "kylver.master";
-/// Bundled dwindle layout plugin identifier.
 pub const DWINDLE_LAYOUT_ID: &str = "kylver.dwindle";
-/// Bundled free-floating layout plugin identifier.
 pub const FLOATING_LAYOUT_ID: &str = "kylver.floating";
-/// Bundled horizontal scrolling layout plugin identifier.
 pub const SCROLL_LAYOUT_ID: &str = "kylver.scroll";
-/// Default master split ratio.
 pub const DEFAULT_MASTER_RATIO: f32 = 0.55;
-/// Minimum floating window width in logical pixels.
 pub const MIN_WINDOW_WIDTH: f32 = 160.0;
-/// Minimum floating window height in logical pixels.
 pub const MIN_WINDOW_HEIGHT: f32 = 100.0;
-/// Minimum horizontal pixels of a floating window kept inside the owning output's usable area
-/// after interactive moves or explicit rect updates so the window remains reachable.
 pub(crate) const MIN_FLOATING_VISIBLE_X: f32 = 48.0;
-/// Minimum vertical pixels (covering the titlebar strip) of a floating window kept inside the
-/// owning output's usable area so the window remains grabbable.
 pub(crate) const MIN_FLOATING_VISIBLE_Y: f32 = 32.0;
-/// Drag distance threshold (in logical pixels) before a lone tiled window detaches into floating.
 pub(crate) const DETACH_DRAG_THRESHOLD_PX: f32 = 8.0;
-/// Elevated `z_index` for maximized tiled windows (above regular tiled slots, below floating).
 pub(crate) const MAXIMIZED_TILED_Z: i32 = 50;
-/// Elevated `z_index` for floating windows.
 pub(crate) const FLOATING_BASE_Z: i32 = 100;
-/// Elevated `z_index` for background fullscreen windows behind the active fullscreen window.
 pub(crate) const FULLSCREEN_INACTIVE_Z: i32 = FULLSCREEN_Z - 1;
-/// Elevated `z_index` for fullscreen windows covering the entire output.
 pub(crate) const FULLSCREEN_Z: i32 = 500;
-/// Elevated `z_index` for the actively dragged window.
 pub(crate) const DRAG_ACTIVE_Z: i32 = 1000;
-/// Maximum modal parent chain depth traversed when checking modal ancestry (matches compositor).
 pub(crate) const MAX_MODAL_ANCESTOR_HOPS: usize = 16;
 
-/// Three-geometry state tracked per managed toplevel window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowState {
-    /// Unique identifier.
     pub id: WindowId,
-    /// Owning display output ID.
     pub output: OutputId,
-    /// 1-based workspace ID owning this window on `self.output`.
     pub workspace: u32,
-    /// Last logical size requested via `xdg_toplevel::configure`.
     pub configured_size: Size,
-    /// Last buffer size actually committed by the Wayland client.
     pub committed_size: Size,
-    /// Target visual pose computed by the active layout engine or interactive grab.
     pub desired_pose: WindowPose,
-    /// Last layout-computed tiled rect (used for drop-target hit testing during drags).
     pub tiled_rect: Rect,
-    /// Whether the window is currently floating rather than tiled.
     pub floating: bool,
-    /// Whether the window is currently fullscreen (covers the entire output including top bar).
     pub fullscreen: bool,
-    /// Whether the window is currently maximized (occupies the full usable workspace area).
     pub maximized: bool,
-    /// Explicit floating bounds when `floating == true`.
     pub floating_rect: Option<Rect>,
-    /// Saved floating bounds prior to maximizing, restored when unmaximizing a floating window.
     pub pre_maximize_floating_rect: Option<Rect>,
-    /// Relative layout weight (e.g. stack height weight, default `1.0`).
     pub weight: f32,
-    /// Whether the window is currently activated/focused.
     pub activated: bool,
-    /// Whether the last configure marked this window as tiled (`TiledLeft|Right|Top|Bottom`).
     pub configured_tiled: bool,
-    /// Whether the last configure marked this window as `Fullscreen`.
     pub configured_fullscreen: bool,
-    /// Whether the last configure marked this window as `Maximized`.
     pub configured_maximized: bool,
-    /// Whether the last configure marked this window as `Suspended` (`xdg-shell` v6+).
     pub configured_suspended: bool,
-    /// Whether the window currently resides in the hidden Window Stash (`Mod+S`).
     pub stashed: bool,
-    /// Workspace the window occupied immediately before entering the Window Stash.
     pub stash_origin_workspace: Option<u32>,
-    /// Output the window occupied immediately before entering the Window Stash.
     pub stash_origin_output: Option<OutputId>,
     pub stash_origin_output_name: Option<String>,
     pub stash_origin_output_missing: bool,
-    /// Effective suspension state mirrored from host compositor feedback.
     pub stash_suspend_state: StashSuspendState,
-    /// Whether the window currently demands attention (e.g. rejected activation or system bell).
     pub urgent: bool,
-    /// Wayland `app_id` or X11 `WM_CLASS` (empty when unset).
     pub app_id: String,
-    /// Window title (empty when unset).
     pub title: String,
-    /// Outer-frame size constraints derived from client `min_size` / `max_size` plus active SSD
-    /// chrome insets (`0` = unconstrained).
     pub size_hints: WindowSizeHints,
 }
 
@@ -137,15 +84,12 @@ impl WindowState {
     }
 }
 
-/// The tiled slot survives fullscreen and maximization. Its chrome can differ from both
-/// the current visual pose and the last configure sent to the client.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct WindowDecorations {
     pub(crate) tiled: Option<DecorationStyle>,
     pub(crate) configured: DecorationStyle,
 }
 
-/// Pure compositor model driven by [`crate::reduce`] / [`crate::reduce_with_layout`].
 #[derive(Debug, Clone)]
 pub struct CompositorState {
     pub(crate) outputs: BTreeMap<OutputId, OutputCoreState>,
@@ -194,8 +138,6 @@ pub struct CompositorState {
 }
 
 impl CompositorState {
-    /// Creates a new compositor state for a single default output ([`OutputId::DEFAULT`]) of
-    /// `output_size`.
     #[must_use]
     pub fn new(output_size: Size) -> Self {
         let primary = OutputCoreState::default_primary(output_size);
@@ -256,44 +198,31 @@ impl CompositorState {
         }
     }
 
-    /// Returns `true` when the session is in any locked phase (`Locking`, `Locked`, or
-    /// `LockedCrashed`).
     #[must_use]
     pub const fn is_locked(&self) -> bool {
         self.session_lock.is_locked()
     }
 
-    /// Returns the current [`SessionLockPhase`].
     #[must_use]
     pub const fn session_lock_phase(&self) -> SessionLockPhase {
         self.session_lock
     }
 
-    /// Returns `true` when display outputs are powered on (DPMS active).
     #[must_use]
     pub const fn is_dpms_on(&self) -> bool {
         self.dpms_on
     }
 
-    /// Returns the configured inner spacing in logical pixels between adjacent tiled windows
-    /// (`0..=MAX_WINDOW_GAP`).
     #[must_use]
     pub const fn inner_gap(&self) -> i32 {
         self.inner_gap
     }
 
-    /// Returns the configured outer spacing in logical pixels between tiled windows and screen
-    /// edges (`0..=MAX_WINDOW_GAP`).
     #[must_use]
     pub const fn outer_gap(&self) -> i32 {
         self.outer_gap
     }
 
-    /// Updates tiled window inner and outer spacing (clamped to `0..=MAX_WINDOW_GAP`).
-    ///
-    /// Returns `true` if either gap changed. Callers driving layouts live should dispatch
-    /// [`crate::Action::SetWindowGaps`] so active workspaces are immediately re-laid out and
-    /// clients receive updated `ConfigureWindow` effects.
     pub fn set_window_gaps(&mut self, inner_gap: i32, outer_gap: i32) -> bool {
         let clamped_inner = inner_gap.clamp(0, MAX_WINDOW_GAP);
         let clamped_outer = outer_gap.clamp(0, MAX_WINDOW_GAP);
@@ -305,36 +234,27 @@ impl CompositorState {
         true
     }
 
-    /// Allocates the next monotonic [`WindowId`].
     pub fn allocate_window_id(&mut self) -> WindowId {
         let id = WindowId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
         id
     }
 
-    /// Returns `true` when the active layout plugin requested 1:1 spring snapping for tiled
-    /// windows (e.g. during a live touchpad swipe or live interactive resize).
     #[must_use]
     pub const fn snap_tiled_springs(&self) -> bool {
         self.snap_tiled_springs
     }
 
-    /// Returns the optional drop-zone preview rectangle emitted by a stateful layout or
-    /// cross-output move drag.
     #[must_use]
     pub const fn drop_preview(&self) -> Option<Rect> {
         self.drop_preview
     }
 
-    /// Returns the current [`OverviewState`].
     #[must_use]
     pub const fn overview(&self) -> &OverviewState {
         &self.overview
     }
 
-    /// Updates `[overview]` configuration (`cell_size` clamped to
-    /// [`MIN_OVERVIEW_CELL_SIZE`]..=[`MAX_OVERVIEW_CELL_SIZE`], `max_ghost_cards` clamped to
-    /// `0..=MAX_GHOST_CARDS_HARD_CAP`) and recomputes overview layout immediately if active.
     pub fn set_overview_config(&mut self, cell_size: f32, max_ghost_cards: usize) {
         let clamped_cell = if cell_size.is_finite() {
             cell_size.clamp(MIN_OVERVIEW_CELL_SIZE, MAX_OVERVIEW_CELL_SIZE)
@@ -350,13 +270,11 @@ impl CompositorState {
         }
     }
 
-    /// Returns the synced Start Menu desktop application catalog used for ghost overview cards.
     #[must_use]
     pub fn app_catalog(&self) -> &[AppCatalogEntry] {
         &self.app_catalog
     }
 
-    /// Returns `true` when the global `Mod+O` overview mode is active.
     #[must_use]
     pub const fn is_overview_active(&self) -> bool {
         self.overview.active
@@ -423,22 +341,16 @@ impl CompositorState {
         self.overview.reveal_action = None;
     }
 
-    /// Returns the preserved pre-overview desktop [`WindowPose`] for `id` while overview mode is
-    /// active (used by non-focused outputs and isolated window captures so they keep rendering at
-    /// their normal desktop geometry instead of the focused output's overview grid coordinates).
     #[must_use]
     pub fn pre_overview_pose(&self, id: WindowId) -> Option<&WindowPose> {
         self.overview_saved_poses.get(&id)
     }
 
-    /// Decoration style paired with the last configured outer frame, before SSD negotiation.
     #[must_use]
     pub fn configured_decoration(&self, id: WindowId) -> Option<DecorationStyle> {
         self.window_decorations.get(&id).map(|d| d.configured)
     }
 
-    /// Records or clears the active modal parent for `child` so fullscreen focus rules keep
-    /// a fullscreen ancestor intact while one of its modal dialogs is focused above it.
     pub fn set_modal_parent(&mut self, child: WindowId, parent: Option<WindowId>) {
         match parent {
             Some(pid) if pid != child => {
@@ -450,7 +362,6 @@ impl CompositorState {
         }
     }
 
-    /// Clears all recorded modal parent links (used by the compositor before re-syncing).
     pub fn clear_modal_parents(&mut self) {
         self.modal_parents.clear();
     }
@@ -479,19 +390,16 @@ impl CompositorState {
         self.dialog_parents.keys().copied()
     }
 
-    /// Returns the currently focused window, if any.
     #[must_use]
     pub const fn focused_window(&self) -> Option<WindowId> {
         self.focused
     }
 
-    /// Returns the active interactive pointer grab, if any.
     #[must_use]
     pub const fn active_grab(&self) -> Option<&ActiveGrab> {
         self.active_grab.as_ref()
     }
 
-    /// Returns the currently grabbed window ID, if an interactive drag or resize is in progress.
     #[must_use]
     pub const fn grabbed_window(&self) -> Option<WindowId> {
         match &self.active_grab {
@@ -502,7 +410,6 @@ impl CompositorState {
         }
     }
 
-    /// Returns the hovered drop-target tiled window during a live tiled move drag, if any.
     #[must_use]
     pub const fn active_drop_target(&self) -> Option<WindowId> {
         match &self.active_grab {
@@ -511,13 +418,11 @@ impl CompositorState {
         }
     }
 
-    /// Returns the ordered list of managed non-stashed window IDs.
     #[must_use]
     pub fn window_order(&self) -> &[WindowId] {
         &self.order
     }
 
-    /// Returns live stashed window IDs in canonical insertion order.
     #[must_use]
     pub fn stashed_window_order(&self) -> Vec<WindowId> {
         self.stash_order
@@ -527,13 +432,11 @@ impl CompositorState {
             .collect()
     }
 
-    /// Returns `true` if window `id` exists and is currently in the hidden Window Stash.
     #[must_use]
     pub fn is_window_stashed(&self, id: WindowId) -> bool {
         self.windows.get(&id).is_some_and(|w| w.stashed)
     }
 
-    /// Returns the number of windows currently residing in the hidden Window Stash.
     #[must_use]
     pub fn stash_len(&self) -> usize {
         self.stash_order
@@ -542,14 +445,11 @@ impl CompositorState {
             .count()
     }
 
-    /// Returns the state of a specific window.
     #[must_use]
     pub fn window(&self, id: WindowId) -> Option<&WindowState> {
         self.windows.get(&id)
     }
 
-    /// Returns the last focused fullscreen window recorded for `workspace` on the focused output,
-    /// if any.
     #[must_use]
     pub fn last_fullscreen_focus(&self, workspace: u32) -> Option<WindowId> {
         self.last_fullscreen_focus
@@ -557,8 +457,6 @@ impl CompositorState {
             .copied()
     }
 
-    /// Returns the last focused maximized tiled window recorded for `workspace` on the focused
-    /// output, if any.
     #[must_use]
     pub fn last_maximized_focus(&self, workspace: u32) -> Option<WindowId> {
         self.last_maximized_focus
@@ -566,8 +464,6 @@ impl CompositorState {
             .copied()
     }
 
-    /// Reconcile the restore mode of a fullscreen window after initial placement changes.
-    /// Unlike `Action::SetMaximized`, this leaves fullscreen, its pose and focus intact.
     pub fn set_fullscreen_restore_maximized(&mut self, id: WindowId, maximized: bool) {
         let Some(win) = self.windows.get(&id).filter(|w| w.fullscreen && !w.stashed) else {
             return;
@@ -597,8 +493,6 @@ impl CompositorState {
         }
     }
 
-    /// Updates the outer-frame [`WindowSizeHints`] stored on `id`. Returns `true` if the
-    /// normalized hints changed.
     pub fn set_window_size_hints(&mut self, id: WindowId, hints: WindowSizeHints) -> bool {
         let normalized = hints.normalized();
         let Some(win) = self.windows.get_mut(&id) else {

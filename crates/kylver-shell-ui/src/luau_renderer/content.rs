@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Text, scrolling labels, icons and dot indicators.
-
 use kylver_kit::fonts::active_nerd_font_family;
 use kylver_kit::icons::{IconName, icon_el};
 use kylver_kit::look::KylverLook;
@@ -242,7 +240,6 @@ pub(super) const fn map_font_weight(weight: FontWeight) -> f32 {
     }
 }
 
-/// Slides a two-copy marquee by one label plus its gap (`distance_px`) per period.
 #[must_use]
 pub fn build_marquee_loop_spec(distance_px: f32, speed_px_per_sec: f32) -> LoopSpec {
     let dist = finite_non_neg(distance_px, 16.0).max(16.0);

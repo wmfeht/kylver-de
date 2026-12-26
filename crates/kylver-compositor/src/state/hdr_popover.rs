@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Transient multi-monitor pinning, A/B compare cleanup, v7 event flushing, and outside-dismiss
-//! coordination for the live `hdr-popover` overlay on [`KylverState`].
-
 use std::time::{Duration, Instant};
 
 use kylver_core::{OutputId, WindowId};
@@ -10,8 +7,6 @@ use smithay::reexports::wayland_server::{Resource, protocol::wl_surface::WlSurfa
 
 use super::KylverState;
 
-/// Grace period protecting an in-flight hidden transient output pin from premature
-/// `reanchor_panels` expiry before `kylver-shell` responds with `set_visible(true)`.
 pub(crate) const HDR_POPOVER_PIN_OPEN_DEADLINE: Duration = Duration::from_millis(500);
 
 impl KylverState {
@@ -19,7 +14,6 @@ impl KylverState {
         self.active_hdr_popover_target = None;
     }
 
-    /// Clears all active A/B compare bypasses and notifies every affected window lineage.
     pub(crate) fn clear_hdr_ab_compare_and_notify(&mut self) {
         let cleared = self.hdr_store.clear_all_ab_compare();
         for wid in cleared {
@@ -27,9 +21,6 @@ impl KylverState {
         }
     }
 
-    /// Queues an `hdr_revert_pending` error event unless the tail queued event already carries the
-    /// same `(output_name, 0, error_message)` (preventing duplicate validator error broadcasts,
-    /// including when `output_name` is empty or has surrounding whitespace).
     pub(crate) fn queue_hdr_revert_error_if_missing(
         &mut self,
         output_name: &str,
@@ -54,8 +45,6 @@ impl KylverState {
         }
     }
 
-    /// Unconditionally clears A/B bypass and any transient `hdr-popover` pin, emitting
-    /// `hdr_popover_command("close", 0, 0, "")` to live v7+ shell managers.
     pub(crate) fn close_hdr_popover(&mut self) {
         self.clear_hdr_ab_compare_and_notify();
         self.active_hdr_popover_target = None;
@@ -73,9 +62,6 @@ impl KylverState {
         self.shell.send_hdr_popover_command("close", None, "");
     }
 
-    /// Closes `hdr-popover` and emits `"close"` only if popover state, a transient pin, or an A/B
-    /// bypass is currently active (prevents duplicate `"close"` broadcasts between
-    /// `clear_lock_transient_input_state` and `sync_lock_state_broadcast`).
     pub(crate) fn close_hdr_popover_if_active(&mut self) {
         let has_unclosed_panel = self.shell.hdr_popover_panel().is_some_and(|panel| {
             (panel.visible && !self.hdr_popover_close_emitted)
@@ -92,8 +78,6 @@ impl KylverState {
         }
     }
 
-    /// Closes `hdr-popover` and clears its transient pin when it is currently targeting or pinned
-    /// to `output_id` (used on output unplug, disable, or mirror).
     pub(super) fn close_hdr_popover_if_pinned_to(&mut self, output_id: OutputId) {
         let pinned_here = self
             .shell
@@ -115,9 +99,6 @@ impl KylverState {
         self.shell.send_hdr_popover_command("close", None, "");
     }
 
-    /// Resolves and dispatches an `hdr_popover_command` (`"open"`, `"toggle"`, `"close"`),
-    /// enforcing compositor-side suppression, transient output pinning, and `configure` ordering
-    /// ahead of `hdr_popover_command`.
     pub(crate) fn dispatch_hdr_popover_command(
         &mut self,
         action: &str,
@@ -229,8 +210,6 @@ impl KylverState {
         }
     }
 
-    /// Flushes queued `hdr_revert_pending` events, `hdr_popover_command` events, and dirty
-    /// `hdr_state_snapshot(_fd)` updates to live v7+ shell managers.
     pub(super) fn flush_hdr_popover_runtime_events(&mut self) {
         for (output_name, remaining_secs, error_message) in self.drain_hdr_revert_events() {
             self.shell
@@ -253,9 +232,6 @@ impl KylverState {
         }
     }
 
-    /// Handles direct-contact outside-dismiss strictly when `hdr-popover` is the topmost
-    /// exclusive-keyboard shell panel. Returns `true` if `hdr-popover` was dismissed and the
-    /// triggering press/touch/tip/button must be consumed.
     pub(super) fn dismiss_topmost_hdr_popover_if_outside(
         &mut self,
         hit_surface: Option<&WlSurface>,

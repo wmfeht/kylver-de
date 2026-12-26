@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Sibling bar widgets for the Luau fault-isolation test.
-
 use std::fs;
 use std::path::Path;
 

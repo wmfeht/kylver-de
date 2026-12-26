@@ -1,26 +1,17 @@
 // SPDX-License-Identifier: MIT
 
-//! Local wall-clock snapshot formatting and aligned tick helpers for shell bars and panels.
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, TimeZone};
 
-/// Minimum tick delay guarding against tight zero-duration sleeps.
 const MIN_TICK_DELAY: Duration = Duration::from_millis(1);
 
-/// Formatted local clock values updated reactively by [`crate::ServiceHub`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClockSnapshot {
-    /// Compact 24-hour time (`HH:MM`).
     pub time_short: String,
-    /// Full 24-hour time with seconds (`HH:MM:SS`).
     pub time_seconds: String,
-    /// Compact weekday + date (`Thu Dec 3`).
     pub date_short: String,
-    /// ISO-8601 local calendar date (`YYYY-MM-DD`).
     pub date_iso: String,
-    /// Unix timestamp in whole seconds.
     pub unix_seconds: i64,
 }
 
@@ -31,13 +22,11 @@ impl Default for ClockSnapshot {
 }
 
 impl ClockSnapshot {
-    /// Captures the current local wall-clock time.
     #[must_use]
     pub fn now() -> Self {
         Self::from_datetime(&Local::now())
     }
 
-    /// Formats a deterministic [`ClockSnapshot`] from an explicit [`DateTime`].
     #[must_use]
     pub fn from_datetime<Tz: TimeZone>(dt: &DateTime<Tz>) -> Self
     where
@@ -53,13 +42,11 @@ impl ClockSnapshot {
     }
 }
 
-/// Returns the duration until the next whole-second wall-clock boundary.
 #[must_use]
 pub fn duration_until_next_second() -> Duration {
     duration_until_next_second_from(SystemTime::now())
 }
 
-/// Computes the duration from `now` until the next whole-second wall-clock boundary.
 #[must_use]
 pub fn duration_until_next_second_from(now: SystemTime) -> Duration {
     let elapsed = now.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
@@ -68,13 +55,11 @@ pub fn duration_until_next_second_from(now: SystemTime) -> Duration {
     Duration::from_nanos(u64::from(remaining_nanos)).max(MIN_TICK_DELAY)
 }
 
-/// Returns the duration until the next whole-minute wall-clock boundary.
 #[must_use]
 pub fn duration_until_next_minute() -> Duration {
     duration_until_next_minute_from(SystemTime::now())
 }
 
-/// Computes the duration from `now` until the next whole-minute wall-clock boundary.
 #[must_use]
 pub fn duration_until_next_minute_from(now: SystemTime) -> Duration {
     let elapsed = now.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);

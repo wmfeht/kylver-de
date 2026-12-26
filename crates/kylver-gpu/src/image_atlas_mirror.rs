@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Host-side mirror of a client panel's CPU-rasterized RGBA8 [`rune::image::pixels::ImageAtlas`].
-//!
-//! Receives per-slot [`ImageAtlasDelta`] records decoded from a v2 `memfd` [`ShmRingReader`],
-//! maintains exact page-index and texel-coordinate parity with the client's `ImageAtlas` (since
-//! Rune's `KIND_IMAGE` shader samples via integer `textureLoad(images, t, 0)`), and exposes a
-//! host-side [`ImageAtlas`] ready for [`rune::render::Renderer::upload_images`].
-
 use kylver_protocol::shm_ring::{
     FrameCommitMeta, ImageAtlasDelta, OwnedImagePageUpdate, ShmRingError, ShmRingReader,
 };
@@ -109,7 +102,6 @@ impl MirrorImagePage {
     }
 }
 
-/// Host-side mirror of an out-of-process panel's RGBA8 [`ImageAtlas`].
 pub struct MirrorImageAtlas {
     pages: Vec<MirrorImagePage>,
     placed_pixels: Vec<Option<Pixels>>,
@@ -138,7 +130,6 @@ impl Default for MirrorImageAtlas {
 }
 
 impl MirrorImageAtlas {
-    /// Creates an empty [`MirrorImageAtlas`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -151,33 +142,26 @@ impl MirrorImageAtlas {
         }
     }
 
-    /// Returns the number of tracked image atlas pages (including any inactive holes).
     #[must_use]
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
 
-    /// Returns the number of currently active image atlas pages.
     #[must_use]
     pub fn active_page_count(&self) -> usize {
         self.pages.iter().filter(|p| p.active).count()
     }
 
-    /// Returns the total CPU byte footprint of retained page RGBA8 buffers.
     #[must_use]
     pub fn cpu_bytes(&self) -> usize {
         self.pages.iter().map(|p| p.rgba.len()).sum()
     }
 
-    /// Marks every live page for full re-upload on the next [`Self::prepare_for_upload`] (for
-    /// example after `GPU_LOST` / `gpu_reset` or when checking out a recycled [`rune::render::Renderer`]).
     pub fn invalidate(&mut self) {
         self.needs_rebuild = true;
         self.needs_invalidate = true;
     }
 
-    /// Resets the mirror completely, discarding all cached RGBA8 page buffers (for example when a
-    /// panel's `memfd` ring is replaced).
     pub fn reset(&mut self) {
         self.pages.clear();
         self.placed_pixels.clear();
@@ -187,13 +171,6 @@ impl MirrorImageAtlas {
         self.needs_invalidate = false;
     }
 
-    /// Reads and applies any RGBA8 image atlas delta stored in `commit.slot_idx` of `reader`.
-    ///
-    /// Returns `Ok(true)` if the mirror's image state changed and requires GPU upload.
-    ///
-    /// # Errors
-    /// Returns [`GpuError::ShmRing`] if reading or validating the image delta fails or if the
-    /// resulting pages would exceed [`kylver_protocol::shm_ring::MAX_IMAGE_MIRROR_CPU_BYTES`].
     pub fn sync_from_ring(
         &mut self,
         reader: &ShmRingReader,
@@ -206,14 +183,6 @@ impl MirrorImageAtlas {
         self.apply_delta(delta)
     }
 
-    /// Validates and applies a decoded [`ImageAtlasDelta`] to the mirror's CPU shadow pages.
-    ///
-    /// Validates all page bounds and the projected cumulative CPU byte footprint before mutating
-    /// or allocating so malformed or oversized deltas leave existing state intact.
-    ///
-    /// # Errors
-    /// Returns [`GpuError::ShmRing`] if `page_count`, `updates.len()`, any page dimension, dirty
-    /// row range, or the cumulative CPU byte budget exceeds protocol bounds.
     pub fn apply_delta(&mut self, delta: ImageAtlasDelta) -> Result<bool, GpuError> {
         let target_len = self.validate_delta(&delta)?;
         let mut changed = false;
@@ -265,8 +234,6 @@ impl MirrorImageAtlas {
         Ok(dims_changed || copied)
     }
 
-    /// Synchronizes all dirty or invalidated mirror pages into the underlying Rune [`ImageAtlas`]
-    /// and returns a mutable reference ready for [`rune::render::Renderer::upload_images`].
     pub fn prepare_for_upload(&mut self) -> &mut ImageAtlas {
         if self.pages.is_empty() {
             self.clear_placements();

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! RGB-only `wp_color_representation_manager_v1` and `wp_color_representation_surface_v1`
-//! dispatch handlers.
-
 use smithay::{
     reexports::{
         wayland_protocols::wp::color_representation::v1::server::{
@@ -32,12 +29,9 @@ use super::{
     },
 };
 
-/// User data attached to each `wp_color_representation_surface_v1`.
 #[derive(Clone, Debug)]
 pub struct ColorReprSurfaceData {
-    /// Backing `wl_surface` object ID.
     pub surface_id: ObjectId,
-    /// Backing `wl_surface` handle for double-buffered cached state writes.
     pub surface: WlSurface,
 }
 

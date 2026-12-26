@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Notification service startup, scheduling, and persistence.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -14,8 +12,6 @@ use crate::ServiceError;
 const PERSIST_DEBOUNCE: Duration = Duration::from_secs(2);
 
 impl NotificationService {
-    /// Starts the session D-Bus `org.freedesktop.Notifications` host, the event-driven expiry
-    /// scheduler, and the debounced atomic persistence worker on `rt`.
     pub fn start(
         &self,
         rt: &tokio::runtime::Handle,
@@ -24,7 +20,6 @@ impl NotificationService {
         self.start_inner(rt, running, None)
     }
 
-    /// Starts the notification daemon on an explicit `zbus::Connection` (for isolated bus tests).
     pub fn start_on_connection(
         &self,
         conn: Connection,
@@ -92,7 +87,6 @@ impl NotificationService {
         }
     }
 
-    /// Stops background waiters and flushes any dirty state/history atomically to disk.
     pub fn stop(&self) {
         self.inner.timer_wakeup.notify_waiters();
         self.inner.persist_wakeup.notify_waiters();
@@ -102,10 +96,6 @@ impl NotificationService {
         }
     }
 
-    /// Serializes dirty state/history under the store lock and writes atomically (`0600`).
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] on serialization or I/O failure.
     pub fn flush_persistence(&self) -> Result<(), ServiceError> {
         let batch = self.store().take_dirty_persistence()?;
         if batch.is_empty() {
@@ -120,11 +110,6 @@ impl NotificationService {
         Ok(())
     }
 
-    /// Async counterpart to [`Self::flush_persistence`] that offloads atomic disk writes to
-    /// Tokio's blocking pool.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] on serialization or I/O failure.
     pub async fn flush_persistence_async(&self) -> Result<(), ServiceError> {
         let batch = self.store().take_dirty_persistence()?;
         if batch.is_empty() {

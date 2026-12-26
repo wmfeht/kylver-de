@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Real two-process end-to-end integration tests:
-//! `kylver-compositor` (`spawn_headless`) + spawned out-of-process GPU-free `kylver-shell`
-//! connected via `WAYLAND_SOCKET` (`spawn_trusted_shell`) + control IPC (`kylver-protocol::ipc`)
-//! + concurrent untrusted Wayland client crash-isolation and recovery verification.
-
 mod common;
 #[path = "lifecycle/dispatch.rs"]
 mod dispatch;
@@ -40,9 +35,6 @@ const POLL_STEP: Duration = Duration::from_millis(20);
 
 static SHELL_BIN_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-/// Resolves the freshly built `kylver-shell` executable, building it once via Cargo only if it
-/// does not already exist next to the test binary (during `cargo test --workspace`, Cargo has
-/// already compiled `target/<profile>/kylver-shell`).
 fn resolve_or_build_shell_binary() -> PathBuf {
     SHELL_BIN_PATH
         .get_or_init(|| {
@@ -80,8 +72,6 @@ fn resolve_or_build_shell_binary() -> PathBuf {
         .clone()
 }
 
-/// Ensures any spawned `kylver-shell` child process is cleanly terminated and reaped even if an
-/// assertion panics mid-test.
 struct ShellChildGuard {
     child: Option<Child>,
 }

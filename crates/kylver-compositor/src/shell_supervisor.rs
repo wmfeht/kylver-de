@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Shell ownership policy and crash-loop supervisor for out-of-process `kylver-shell`.
-//!
-//! Supports three explicit ownership modes ([`ShellOwnershipMode`]):
-//! - [`ShellOwnershipMode::CompositorOwned`]: the compositor spawns `kylver-shell` over a private
-//!   pre-authenticated `WAYLAND_SOCKET` pair and restarts unexpected exits with bounded exponential
-//!   backoff and a sliding-window crash-loop circuit breaker.
-//! - [`ShellOwnershipMode::ExternalSystemd`]: `systemd --user` owns `kylver-shell.service`; the
-//!   compositor never spawns a shell child and authenticates incoming connections on
-//!   `WAYLAND_DISPLAY` via `SO_PEERCRED` + `/proc/<pid>/exe`.
-//! - [`ShellOwnershipMode::Disabled`]: out-of-process `kylver-shell` is disabled (`--no-shell`).
-
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -24,30 +13,19 @@ use tracing::{debug, info, warn};
 
 use crate::shell_protocol::spawn_trusted_shell_with_args;
 
-/// Default grace period given to a running `kylver-shell` child on `force_restart` before
-/// escalating from `SIGTERM` to `SIGKILL`.
 const FORCE_RESTART_STOP_GRACE: Duration = Duration::from_secs(2);
 
-/// Polling interval while waiting for a `SIGTERM`'d `kylver-shell` child to exit.
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Ownership and trust policy for the out-of-process `kylver-shell` daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellOwnershipMode {
-    /// The compositor spawns `kylver-shell` over a pre-authenticated `WAYLAND_SOCKET` pair and
-    /// supervises crash recovery with bounded exponential backoff.
     #[default]
     CompositorOwned,
-    /// `systemd --user` owns `kylver-shell.service`; the compositor never spawns a shell child and
-    /// authenticates connecting clients on `WAYLAND_DISPLAY` via `SO_PEERCRED` + `/proc/<pid>/exe`.
     ExternalSystemd,
-    /// Out-of-process `kylver-shell` is disabled (`--no-shell`); the compositor neither spawns nor
-    /// trusts external shell connections.
     Disabled,
 }
 
 impl ShellOwnershipMode {
-    /// Returns the canonical wire string used in [`kylver_protocol::ipc::CompositorSnapshot`].
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -58,20 +36,12 @@ impl ShellOwnershipMode {
     }
 }
 
-/// Timing and crash-loop thresholds governing [`ShellSupervisor`] restart behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SupervisorPolicy {
-    /// Backoff delay before the first restart attempt (`250ms` by default).
     pub initial_backoff: Duration,
-    /// Upper bound on exponential restart backoff (`4s` by default).
     pub max_backoff: Duration,
-    /// Minimum continuous uptime after which the exponential backoff streak resets (`30s` by
-    /// default).
     pub healthy_reset_window: Duration,
-    /// Sliding window used to count recent crashes for circuit-breaker tripping (`60s` by default).
     pub crash_window: Duration,
-    /// Maximum crashes allowed within [`Self::crash_window`] before opening the circuit breaker
-    /// (`5` by default). Set to `0` to disable circuit-breaker tripping.
     pub max_crashes_in_window: usize,
 }
 
@@ -88,9 +58,6 @@ impl Default for SupervisorPolicy {
 }
 
 impl SupervisorPolicy {
-    /// Computes the bounded exponential backoff delay for 1-based restart `attempt`.
-    ///
-    /// With default settings this produces `250ms`, `500ms`, `1s`, `2s`, `4s`, `4s`, ...
     #[must_use]
     pub fn backoff_for_attempt(&self, attempt: u32) -> Duration {
         let shift = attempt.saturating_sub(1).min(30);
@@ -101,38 +68,17 @@ impl SupervisorPolicy {
     }
 }
 
-/// Live supervision state of the out-of-process `kylver-shell` daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupervisorStatus {
-    /// Shell supervision is disabled ([`ShellOwnershipMode::Disabled`]).
     Disabled,
-    /// Shell lifecycle is owned externally by `systemd --user`
-    /// ([`ShellOwnershipMode::ExternalSystemd`]).
     External,
-    /// Compositor-owned shell has not been started yet or has been shut down.
     Idle,
-    /// Compositor-owned `kylver-shell` child process is currently running.
-    Running {
-        /// OS process ID of the running `kylver-shell` child.
-        pid: u32,
-    },
-    /// Previous `kylver-shell` child exited; waiting until `restart_at` to spawn a replacement.
-    BackoffPending {
-        /// 1-based restart attempt counter for the current crash streak.
-        attempt: u32,
-        /// Monotonic timestamp when the next spawn attempt becomes due.
-        restart_at: Instant,
-    },
-    /// Crash-loop circuit breaker tripped; automatic respawns are paused until manual recovery
-    /// (`kylverctl shell restart`).
-    CircuitOpen {
-        /// Number of crashes recorded within the configured sliding crash window.
-        crashes_in_window: usize,
-    },
+    Running { pid: u32 },
+    BackoffPending { attempt: u32, restart_at: Instant },
+    CircuitOpen { crashes_in_window: usize },
 }
 
 impl SupervisorStatus {
-    /// Returns the canonical wire string used in [`kylver_protocol::ipc::CompositorSnapshot`].
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -146,34 +92,14 @@ impl SupervisorStatus {
     }
 }
 
-/// State transition reported by [`ShellSupervisor::poll`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupervisorPollOutcome {
-    /// No supervision state change occurred on this poll tick.
     Unchanged,
-    /// Running shell exited (or a respawn failed) and a backoff timer was scheduled.
-    ScheduledRestart {
-        /// 1-based restart attempt number for the current crash streak.
-        attempt: u32,
-        /// Backoff delay before spawning the replacement.
-        backoff: Duration,
-    },
-    /// Replacement `kylver-shell` child process was spawned successfully.
-    Respawned {
-        /// OS process ID of the newly spawned child.
-        pid: u32,
-        /// Cumulative number of compositor-initiated restarts in this session.
-        restart_count: u32,
-    },
-    /// Crash-loop circuit breaker tripped; automatic respawns are paused until
-    /// [`ShellSupervisor::force_restart`].
-    CircuitOpened {
-        /// Number of crashes recorded within the sliding crash window.
-        crashes_in_window: usize,
-    },
+    ScheduledRestart { attempt: u32, backoff: Duration },
+    Respawned { pid: u32, restart_count: u32 },
+    CircuitOpened { crashes_in_window: usize },
 }
 
-/// Pure clock-injected supervision state tracker backing [`ShellSupervisor`].
 #[derive(Debug, Clone)]
 struct SupervisorTracker {
     mode: ShellOwnershipMode,
@@ -305,8 +231,6 @@ const fn initial_status_for_mode(mode: ShellOwnershipMode) -> SupervisorStatus {
     }
 }
 
-/// Supervises the lifecycle of a compositor-owned `kylver-shell` child process with bounded
-/// exponential backoff, healthy-uptime reset, crash-loop circuit breaker, and graceful shutdown.
 pub struct ShellSupervisor {
     tracker: SupervisorTracker,
     binary_hint: Option<PathBuf>,
@@ -314,7 +238,6 @@ pub struct ShellSupervisor {
 }
 
 impl ShellSupervisor {
-    /// Creates a new supervisor for `mode`, optional explicit shell binary path, and `policy`.
     #[must_use]
     pub fn new(
         mode: ShellOwnershipMode,
@@ -328,42 +251,31 @@ impl ShellSupervisor {
         }
     }
 
-    /// Creates a new supervisor using [`SupervisorPolicy::default`].
     #[must_use]
     pub fn with_defaults(mode: ShellOwnershipMode, binary_hint: Option<PathBuf>) -> Self {
         Self::new(mode, binary_hint, SupervisorPolicy::default())
     }
 
-    /// Returns the configured [`ShellOwnershipMode`].
     #[must_use]
     pub const fn mode(&self) -> ShellOwnershipMode {
         self.tracker.mode
     }
 
-    /// Returns the configured [`SupervisorPolicy`].
     #[must_use]
     pub const fn policy(&self) -> SupervisorPolicy {
         self.tracker.policy
     }
 
-    /// Returns the live [`SupervisorStatus`].
     #[must_use]
     pub const fn status(&self) -> SupervisorStatus {
         self.tracker.status
     }
 
-    /// Returns the cumulative number of compositor-initiated `kylver-shell` restarts in this
-    /// session.
     #[must_use]
     pub const fn restart_count(&self) -> u32 {
         self.tracker.restart_count
     }
 
-    /// Performs the initial launch of `kylver-shell` in [`ShellOwnershipMode::CompositorOwned`]
-    /// mode.
-    ///
-    /// Does nothing in [`ShellOwnershipMode::ExternalSystemd`] or [`ShellOwnershipMode::Disabled`]
-    /// modes, when a child is already running, or after [`Self::shutdown`].
     pub fn start_initial(
         &mut self,
         display: &DisplayHandle,
@@ -400,8 +312,6 @@ impl ShellSupervisor {
         }
     }
 
-    /// Polls the supervised child process via non-blocking `try_wait()` and advances backoff timers
-    /// at monotonic time `now`.
     pub fn poll(
         &mut self,
         display: &DisplayHandle,
@@ -463,22 +373,11 @@ impl ShellSupervisor {
         }
     }
 
-    /// Returns the remaining duration until a pending backoff restart timer expires, if any.
-    ///
-    /// Event loops (`drm.rs`, `headless.rs`) fold this into their `calloop` poll timeout so
-    /// backoff timers fire promptly without busy-spinning.
     #[must_use]
     pub fn next_wakeup(&self, now: Instant) -> Option<Duration> {
         self.tracker.next_wakeup(now)
     }
 
-    /// Resets any open circuit breaker or backoff state, terminates any running child cleanly,
-    /// and immediately spawns a fresh `kylver-shell` process.
-    ///
-    /// # Errors
-    /// Returns an error if shell ownership is [`ShellOwnershipMode::ExternalSystemd`] or
-    /// [`ShellOwnershipMode::Disabled`], if the supervisor is shutting down, or if spawning the
-    /// replacement process fails.
     pub fn force_restart(
         &mut self,
         display: &DisplayHandle,
@@ -527,9 +426,6 @@ impl ShellSupervisor {
         }
     }
 
-    /// Gracefully stops any supervised `kylver-shell` child process (`SIGTERM` via safe
-    /// `rustix::process::kill_process`, polling `try_wait()` up to `grace`, then escalating to
-    /// `SIGKILL` + blocking `wait()`) and suppresses all future automatic restarts.
     pub fn shutdown(&mut self, grace: Duration) {
         self.tracker.mark_shutdown();
         if let Some(mut child) = self.child.take() {

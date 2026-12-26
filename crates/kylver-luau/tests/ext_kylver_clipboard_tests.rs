@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Headless integration tests for the bundled `kylver.clipboard` `--!strict` Luau
-//! 680px framed-card Clipboard History modal extension.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 

@@ -9,21 +9,15 @@ use crate::host::ConfigFileKind;
 use crate::pages;
 use crate::search::SearchQuery;
 
-/// Logical left-rail navigation section grouping related [`SettingsPage`]s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavSection {
-    /// Theme, app sync, bar, launcher, and notification personalization.
     Personalization,
-    /// Keyboard shortcuts and Luau extensions/scripts.
     Workspace,
-    /// Displays, input hardware, audio, network, and Bluetooth.
     Devices,
-    /// Power/lock, startup apps, and system diagnostics/maintenance.
     System,
 }
 
 impl NavSection {
-    /// Uppercase left-rail section heading label.
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
@@ -34,7 +28,6 @@ impl NavSection {
         }
     }
 
-    /// Stable lowercase key used for Rune element keys.
     #[must_use]
     pub const fn key(self) -> &'static str {
         match self {
@@ -46,47 +39,28 @@ impl NavSection {
     }
 }
 
-/// Active page inside the Kylver Settings window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingsPage {
-    /// Theme library, swatches, wallpaper, decoration pack, fonts, shape, scrollbars, glass,
-    /// effects & motion.
     #[default]
     Appearance,
-    /// External theme & settings sync, global ThemeTone, per-target overrides, diff preview &
-    /// Luau reducer customization.
     AppSync,
-    /// Bar edge, background, scale, floating margins, behavior toggles, and 5-zone builder.
     Bar,
-    /// Open windows, recents, top inset, providers, and `pins.toml` management.
     Launcher,
-    /// Live D-Bus notification daemon status, DND, test toast, anchor, decks, timeouts, muted apps.
     Notifications,
     Windows,
-    /// Declarative keybind chord rebinding (`keybinds.toml`) + `keybinds.luau` editor handoff.
     Keybinds,
-    /// Programmatic Luau scripts (layouts, decorations) + installed shell extensions & settings.
     Extensions,
-    /// Multi-monitor arrangement, mode/scale/rotation, backlight/DDC brightness, and Night Light.
     Displays,
-    /// Keyboard XKB layouts & repeat, mouse pointer profile, touchpad gestures, and cursor theme.
     Input,
-    /// PipeWire output/input selection, live mic level meter, per-app mixer, and system sounds.
     Audio,
-    /// Active Ethernet/Wi-Fi telemetry, available networks, saved profiles, and VPN toggles.
     Network,
-    /// BlueZ adapter controls, discovery scanning, paired devices, and nearby pairing.
     Bluetooth,
-    /// Power profiles, battery telemetry & charge limit, lid/button actions, idle & lock screen.
     PowerLock,
-    /// XDG autostart `.desktop` applications launched at session login.
     Startup,
-    /// Health summary, preferred editor, reload, configuration paths, environment details, and reset.
     System,
 }
 
 impl SettingsPage {
-    /// All sixteen settings pages in left-rail declaration order.
     pub const ALL: [Self; 16] = [
         Self::Appearance,
         Self::AppSync,
@@ -106,8 +80,6 @@ impl SettingsPage {
         Self::System,
     ];
 
-    /// Parses a case-insensitive page slug or alias (used by CLI, single-instance socket, and
-    /// `kylverctl settings [page]`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let slug = kylver_services::launcher::resolve_settings_page_slug(raw)?;
@@ -140,19 +112,14 @@ pub struct SettingRowLink {
     pub focus_key: &'static str,
 }
 
-/// Parsed cold- or hot-launch deep-link target supporting `page#section[:connector]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageTarget {
-    /// Target settings page.
     pub page: SettingsPage,
-    /// Optional intra-page section anchor (e.g. `"hdr"`).
     pub section: Option<String>,
-    /// Optional display connector hint (e.g. `"DP-1"`).
     pub connector: Option<String>,
 }
 
 impl PageTarget {
-    /// Creates a plain [`PageTarget`] targeting `page` with no section or connector anchor.
     #[must_use]
     pub const fn from_page(page: SettingsPage) -> Self {
         Self {
@@ -175,8 +142,6 @@ impl From<SettingsPage> for PageTarget {
     }
 }
 
-/// Parses `page`, `page#section`, or `page#section:connector` (mapping bare `"hdr"` to
-/// `(Displays, Some("hdr"), None)`).
 #[must_use]
 pub fn parse_page_target(raw: &str) -> Option<PageTarget> {
     let trimmed = raw.trim();
@@ -213,7 +178,6 @@ pub fn parse_page_target(raw: &str) -> Option<PageTarget> {
     })
 }
 
-/// Maps a deep-link section anchor name to its Rune scroll element key.
 #[must_use]
 pub(crate) fn scroll_key_for_section(section: &str) -> Option<String> {
     match section.trim().to_ascii_lowercase().as_str() {
@@ -227,7 +191,6 @@ pub(crate) fn scroll_key_for_section(section: &str) -> Option<String> {
 }
 
 impl SettingsPage {
-    /// Logical left-rail [`NavSection`] containing this page.
     #[must_use]
     pub const fn section(self) -> NavSection {
         match self {
@@ -242,7 +205,6 @@ impl SettingsPage {
         }
     }
 
-    /// Display title rendered in the main topbar.
     #[must_use]
     pub const fn title(self) -> &'static str {
         self.title_and_key().0
@@ -266,7 +228,6 @@ impl SettingsPage {
         }
     }
 
-    /// Stable canonical slug key used for UI element keys, navigation, and reset scopes.
     #[must_use]
     pub const fn key(self) -> &'static str {
         self.title_and_key().1
@@ -294,27 +255,18 @@ impl SettingsPage {
     }
 }
 
-/// Left-rail navigation item descriptor.
 #[derive(Clone, Copy, Debug)]
 pub struct NavEntry {
-    /// Target settings page.
     pub page: SettingsPage,
-    /// Primary rail label.
     pub label: &'static str,
-    /// Short muted subtitle underneath the label.
     pub subtitle: &'static str,
-    /// Lucide vector icon.
     pub icon: IconName,
 }
 
-/// Grouped section of left-rail navigation entries.
 #[derive(Clone, Copy, Debug)]
 pub struct NavGroup {
-    /// Logical section category.
     pub section: NavSection,
-    /// Uppercase section header title.
     pub title: &'static str,
-    /// Ordered navigation entries within this section.
     pub entries: &'static [NavEntry],
 }
 
@@ -426,7 +378,6 @@ const SYSTEM_ENTRIES: [NavEntry; 3] = [
     },
 ];
 
-/// Grouped left-rail navigation sections for all 16 Settings pages.
 pub const NAV_GROUPS: &[NavGroup] = &[
     NavGroup {
         section: NavSection::Personalization,
@@ -450,7 +401,6 @@ pub const NAV_GROUPS: &[NavGroup] = &[
     },
 ];
 
-/// Flat canonical left-rail navigation entries for all 16 pages.
 pub const NAV_ENTRIES: [NavEntry; 16] = [
     PERSONALIZATION_ENTRIES[0],
     PERSONALIZATION_ENTRIES[1],
@@ -471,7 +421,6 @@ pub const NAV_ENTRIES: [NavEntry; 16] = [
 ];
 
 impl SettingsState {
-    /// Returns `true` if `page` contains any setting matching [`Self::search_query`].
     #[must_use]
     pub fn page_matches_search(&self, page: SettingsPage) -> bool {
         let query = SearchQuery::parse(&self.search_query.text);
@@ -498,7 +447,6 @@ impl SettingsState {
         }
     }
 
-    /// Lists all [`SettingsPage`]s matching the current [`Self::search_query`].
     #[must_use]
     pub fn matching_pages(&self) -> Vec<SettingsPage> {
         SettingsPage::ALL

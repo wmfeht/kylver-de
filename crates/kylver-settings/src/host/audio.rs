@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! PipeWire device and stream controls shared by both host backends.
-
 use kylver_services::pipewire::clamp_volume;
 
 pub(super) enum DefaultDevice {

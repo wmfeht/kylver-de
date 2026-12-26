@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Live capture startup and the Wayland/PipeWire event pump.
-
 use super::{
     INITIAL_CONSTRAINTS_TIMEOUT, NODE_ID_ASSIGN_TIMEOUT, ResolvedCaptureSource, ScreenCastError,
     ScreenCastStreamInfo, StartedMediaStream,
@@ -37,8 +35,6 @@ pub(super) struct StreamRequest {
     pub(super) on_target_closed: Arc<dyn Fn() + Send + Sync>,
 }
 
-/// Live Wayland (`ext-image-copy-capture-v1`) + PipeWire (`PwStreamEngine`) media backend with
-/// lazy on-demand connection initialization.
 pub struct LiveScreenCastMediaBackend {
     wayland: Mutex<Option<Arc<WaylandCaptureClient>>>,
     pipewire: Mutex<Option<Arc<PwStreamEngine>>>,
@@ -52,7 +48,6 @@ impl Default for LiveScreenCastMediaBackend {
 }
 
 impl LiveScreenCastMediaBackend {
-    /// Creates a new lazily-connected [`LiveScreenCastMediaBackend`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -62,7 +57,6 @@ impl LiveScreenCastMediaBackend {
         }
     }
 
-    /// Creates a [`LiveScreenCastMediaBackend`] sharing a pre-existing [`WaylandCaptureClient`].
     #[must_use]
     pub fn with_wayland(wayland: Arc<WaylandCaptureClient>) -> Self {
         Self {
@@ -72,10 +66,6 @@ impl LiveScreenCastMediaBackend {
         }
     }
 
-    /// Returns or lazily connects the shared [`WaylandCaptureClient`].
-    ///
-    /// If a previously cached worker exited (for example after compositor disconnect/EOF), the
-    /// stale handle is discarded so a fresh connection can be established cleanly.
     pub fn ensure_wayland(&self) -> Result<Arc<WaylandCaptureClient>, ScreenCastError> {
         let mut guard = self
             .wayland
@@ -111,7 +101,6 @@ impl LiveScreenCastMediaBackend {
         Ok(engine)
     }
 
-    /// Gracefully shuts down any lazily started Wayland and PipeWire worker threads.
     pub fn shutdown(&self) {
         if let Some(pw) = self
             .pipewire

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Opaque fullscreen DMA-BUF candidate and matching output plane.
-
 use std::{fs::File, os::fd::AsFd};
 
 use kylver_core::Size;

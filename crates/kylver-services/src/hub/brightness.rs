@@ -11,18 +11,11 @@ use crate::{
 };
 
 impl ServiceHub {
-    /// Returns the cached [`DisplayBrightnessInfo`] for `connector`, if known.
     #[must_use]
     pub fn brightness_for_connector(&self, connector: &str) -> Option<DisplayBrightnessInfo> {
         self.inner.monitors.get_cached(connector)
     }
 
-    /// Sets brightness for `connector` (`1..=100`), updating the reactive snapshot optimistically
-    /// and coalescing external DDC/CI writes on the connector's I2C bus worker.
-    ///
-    /// # Errors
-    /// Returns an error message if `connector` has no available brightness backend or a sysfs
-    /// write fails.
     pub fn set_connector_brightness(
         &self,
         connector: &str,
@@ -31,11 +24,6 @@ impl ServiceHub {
         self.inner.monitors.set_brightness(connector, percent)
     }
 
-    /// Adjusts brightness for `connector` relatively by `delta_percent` (clamped to `1..=100`).
-    ///
-    /// # Errors
-    /// Returns an error message if `connector` has no available brightness backend or updating
-    /// brightness fails.
     pub fn adjust_connector_brightness(
         &self,
         connector: &str,
@@ -46,8 +34,6 @@ impl ServiceHub {
             .adjust_brightness(connector, delta_percent)
     }
 
-    /// Asynchronously refreshes brightness for `connector`, honoring the 1.5 s post-write holdoff
-    /// (and the 30 s cache TTL unless `force` is `true`).
     pub async fn refresh_connector_brightness(
         &self,
         connector: &str,
@@ -59,7 +45,6 @@ impl ServiceHub {
             .await
     }
 
-    /// Asynchronously refreshes brightness for all tracked display connectors.
     pub async fn refresh_all_monitor_brightness(
         &self,
         force: bool,
@@ -67,9 +52,6 @@ impl ServiceHub {
         self.inner.monitors.refresh_all(force).await
     }
 
-    /// Schedules a non-blocking background refresh of tracked monitors on the hub's Tokio
-    /// runtime (no-op in offline mode; when `force` is `false`, only refreshes connectors whose
-    /// cache is stale and not already refreshing).
     pub fn request_monitor_brightness_refresh(&self, force: bool) {
         if self.inner.monitors.is_offline() {
             return;
@@ -84,15 +66,11 @@ impl ServiceHub {
         }));
     }
 
-    /// Directly replaces the reactive [`MonitorSnapshot`] (useful for deterministic headless tests
-    /// and previews) and bumps [`ServiceSlice::Monitor`] when changed.
     pub fn set_monitor_snapshot(&self, monitor: MonitorSnapshot) {
         self.inner
             .set_slice(ServiceSlice::Monitor, |snap| &mut snap.monitor, monitor);
     }
 
-    /// Configures explicit sysfs roots for primary display backlight (`/sys/class/backlight`) and
-    /// keyboard LED backlight (`/sys/class/leds`) and immediately refreshes [`ShellSnapshot::monitor`].
     pub fn set_monitor_sysfs_roots(
         &self,
         backlight_root: Option<PathBuf>,
@@ -120,13 +98,6 @@ impl ServiceHub {
             .update_backlights(display_backlight, kbd_backlight);
     }
 
-    /// Adjusts display backlight brightness relatively by `delta_pct` (`1..=100`), updates
-    /// [`ShellSnapshot::monitor`], and bumps [`ServiceSlice::Monitor`] immediately so reactive
-    /// listeners (e.g. `kylver.osd`) receive `monitor.changed`.
-    ///
-    /// # Errors
-    /// Returns an error message if no sysfs backlight or DDC/CI display is available or updating
-    /// brightness fails.
     pub fn adjust_display_brightness(&self, delta_pct: i32) -> Result<BacklightStatus, String> {
         let backlight_root = self
             .inner
@@ -179,16 +150,6 @@ impl ServiceHub {
         result
     }
 
-    /// Asynchronously adjusts display brightness relatively by `delta_pct` (`1..=100`).
-    ///
-    /// When falling back to an external DDC/CI monitor (no sysfs backlight), lazily refreshes
-    /// that connector first if its cache is older than [`crate::DEFAULT_BRIGHTNESS_CACHE_TTL`] (and
-    /// outside the post-write holdoff window) so brightness keys stay accurate after external
-    /// monitor OSD changes without background polling.
-    ///
-    /// # Errors
-    /// Returns an error message if no sysfs backlight or DDC/CI display is available or updating
-    /// brightness fails.
     pub async fn adjust_display_brightness_async(
         &self,
         delta_pct: i32,
@@ -232,13 +193,6 @@ impl ServiceHub {
         self.adjust_display_brightness(delta_pct)
     }
 
-    /// Sets keyboard LED backlight brightness to an absolute `percent` (`0..=100`), updates
-    /// [`ShellSnapshot::monitor`], and bumps [`ServiceSlice::Monitor`] immediately so reactive
-    /// listeners (e.g. `kylver.osd`) receive `monitor.changed`.
-    ///
-    /// # Errors
-    /// Returns an error message if no keyboard backlight device is available or updating
-    /// brightness fails.
     pub fn set_kbd_brightness(&self, percent: u32) -> Result<KbdBacklightStatus, String> {
         let clamped = percent.min(100);
 
@@ -248,13 +202,6 @@ impl ServiceHub {
         )
     }
 
-    /// Adjusts keyboard LED backlight brightness relatively by `delta_pct` (`0..=100`), updates
-    /// [`ShellSnapshot::monitor`], and bumps [`ServiceSlice::Monitor`] immediately so reactive
-    /// listeners (e.g. `kylver.osd`) receive `monitor.changed`.
-    ///
-    /// # Errors
-    /// Returns an error message if no keyboard backlight device is available or updating
-    /// brightness fails.
     pub fn adjust_kbd_brightness(&self, delta_pct: i32) -> Result<KbdBacklightStatus, String> {
         self.update_keyboard(
             |root| adjust_kbd_backlight_percent_in(root, delta_pct),
@@ -303,9 +250,6 @@ impl ServiceHub {
         Ok(result)
     }
 
-    /// Updates Night Light enabled state and color temperature (`1700..=6500` K; passing `0` keeps
-    /// the current temperature) in [`ShellSnapshot::monitor`] and bumps [`ServiceSlice::Monitor`]
-    /// immediately.
     #[must_use]
     pub fn set_night_light(&self, enabled: bool, kelvin: u32) -> MonitorSnapshot {
         let mut updated = MonitorSnapshot::default();

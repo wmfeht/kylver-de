@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! Scene differencing before output clipping and buffer-age accumulation.
-
 use std::collections::{HashMap, HashSet};
 
 use kylver_gpu::PhysicalRect;
 
 use super::{OutputSceneSnapshot, TrackedDamageElement};
 
-/// Restacking shared elements invalidates the entire output (`None`).
 pub(super) fn changed_regions(
     prev: &OutputSceneSnapshot,
     current: &OutputSceneSnapshot,
