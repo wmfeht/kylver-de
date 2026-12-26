@@ -437,3 +437,62 @@ fn undo_stays_available_after_shelf_full_rejection_until_slot_is_freed() {
     assert!(menu.state().launcher.pins.is_pinned("apps.tool-1"));
     assert_eq!(menu.state().pinned_tiles.len(), 10);
 }
+
+#[test]
+fn whitespace_padded_pin_and_restore_respect_shelf_cap_and_trim_id() {
+    let mut menu = menu_with_launcher(many_pins_launcher(10));
+    let mut pinned = true;
+    menu.update(|state| pinned = state.pin_item(" apps.tool-11 "));
+    assert!(!pinned);
+    assert!(!menu.state().launcher.pins.is_pinned("apps.tool-11"));
+    assert_eq!(menu.state().pinned_tiles.len(), 10);
+    assert!(
+        menu.state()
+            .status_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Pin shelf is full (10/10)"))
+    );
+
+    menu.update(|state| {
+        state.last_removed_pin = Some(crate::start_menu::state::UndoablePin {
+            removed: kylver_services::RemovedPin {
+                id: " apps.tool-11 ".to_owned(),
+                label: None,
+                folder_id: None,
+                index: 0,
+            },
+            label: "Tool 11".to_owned(),
+        });
+    });
+    let mut restored = true;
+    menu.update(|state| restored = state.undo_last_unpin(None));
+    assert!(!restored);
+    assert!(!menu.state().launcher.pins.is_pinned("apps.tool-11"));
+    assert_eq!(menu.state().pinned_tiles.len(), 10);
+
+    menu.update(|state| {
+        assert!(state.unpin_item("apps.tool-1"));
+        let _ = state.take_actions();
+    });
+    menu.type_text("Tool 11");
+    menu.frame(FRAME);
+    let mut actions = Vec::new();
+    menu.update(|state| {
+        assert!(state.pin_item(" apps.tool-11 "));
+        actions = state.take_actions();
+    });
+    assert_eq!(
+        actions,
+        vec![kylver_shell_core::ShellAction::PinItem(
+            "apps.tool-11".to_owned()
+        )]
+    );
+    menu.press(Key::Escape);
+    menu.frame(FRAME);
+    let selected = menu
+        .state()
+        .pinned_tiles
+        .get(menu.state().pinned_selected)
+        .map(|t| t.item_id.as_str());
+    assert_eq!(selected, Some("apps.tool-11"));
+}

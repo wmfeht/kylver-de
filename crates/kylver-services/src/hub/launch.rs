@@ -172,25 +172,11 @@ impl ServiceHub {
     /// # Errors
     /// Returns [`ServiceError`] if saving `pins.toml` fails.
     pub fn pin_item(&self, item_id: &str) -> Result<bool, ServiceError> {
-        let mut shelf_full = false;
-        let changed = self.update_pins_checked(|pins, tree| {
-            if pins.is_pinned(item_id) {
-                return false;
-            }
-            if tree.get(item_id).is_some() && !pins.can_pin_on_shelf(tree) {
-                shelf_full = true;
-                return false;
-            }
-            pins.pin(item_id)
-        })?;
-        if shelf_full {
-            return Err(ServiceError::Config(format!(
-                "Pin shelf is full ({}/{}). Unpin an item to add another.",
-                crate::MAX_PIN_SHORTCUT_SLOTS,
-                crate::MAX_PIN_SHORTCUT_SLOTS
-            )));
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
         }
-        Ok(changed)
+        self.update_pin_respecting_shelf(trimmed, "add", |pins| pins.pin(trimmed))
     }
 
     /// Unpins `item_id`, persists `pins.toml` when a pins path is configured, and wakes
@@ -203,25 +189,11 @@ impl ServiceHub {
     }
 
     pub fn restore_pin(&self, removed: &RemovedPin) -> Result<bool, ServiceError> {
-        let mut shelf_full = false;
-        let changed = self.update_pins_checked(|pins, tree| {
-            if pins.is_pinned(&removed.id) {
-                return false;
-            }
-            if tree.get(&removed.id).is_some() && !pins.can_pin_on_shelf(tree) {
-                shelf_full = true;
-                return false;
-            }
-            pins.restore_item(removed)
-        })?;
-        if shelf_full {
-            return Err(ServiceError::Config(format!(
-                "Pin shelf is full ({}/{}). Unpin an item to restore another.",
-                crate::MAX_PIN_SHORTCUT_SLOTS,
-                crate::MAX_PIN_SHORTCUT_SLOTS
-            )));
+        let trimmed = removed.id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
         }
-        Ok(changed)
+        self.update_pin_respecting_shelf(trimmed, "restore", |pins| pins.restore_item(removed))
     }
 
     /// Moves `id` by `delta` within its container and persists atomically to `pins.toml`.
@@ -307,30 +279,41 @@ impl ServiceHub {
     ///
     /// # Errors
     /// Returns [`ServiceError`] if saving `pins.toml` fails.
+    fn update_pin_respecting_shelf(
+        &self,
+        trimmed_id: &str,
+        verb: &str,
+        update: impl FnOnce(&mut PinStore) -> bool,
+    ) -> Result<bool, ServiceError> {
+        let mut shelf_full = false;
+        let changed = self.update_pins_checked(|pins, tree| {
+            if is_shelf_blocked(pins, tree, trimmed_id) {
+                shelf_full = true;
+                return false;
+            }
+            update(pins)
+        })?;
+        if shelf_full {
+            return Err(ServiceError::Config(format!(
+                "Pin shelf is full ({}/{}). Unpin an item to {verb} another.",
+                crate::MAX_PIN_SHORTCUT_SLOTS,
+                crate::MAX_PIN_SHORTCUT_SLOTS
+            )));
+        }
+        Ok(changed)
+    }
+
     pub fn toggle_pin(&self, item_id: &str) -> Result<bool, ServiceError> {
         let trimmed = item_id.trim();
         if trimmed.is_empty() || trimmed == "root" {
             return Ok(false);
         }
         let mut now_pinned = false;
-        let mut shelf_full = false;
-
-        self.update_pins_checked(|pins, tree| {
-            if is_shelf_blocked(pins, tree, trimmed) {
-                shelf_full = true;
-                return false;
-            }
+        self.update_pin_respecting_shelf(trimmed, "add", |pins| {
             let before = pins.is_pinned(trimmed);
             now_pinned = pins.toggle(trimmed);
             now_pinned != before
         })?;
-        if shelf_full {
-            return Err(ServiceError::Config(format!(
-                "Pin shelf is full ({}/{}). Unpin an item to add another.",
-                crate::MAX_PIN_SHORTCUT_SLOTS,
-                crate::MAX_PIN_SHORTCUT_SLOTS
-            )));
-        }
         Ok(now_pinned)
     }
 

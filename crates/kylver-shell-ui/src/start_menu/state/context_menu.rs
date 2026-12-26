@@ -140,10 +140,11 @@ impl StartMenuState {
     }
 
     pub fn pin_item(&mut self, item_id: &str) -> bool {
-        if self.launcher.pins.is_pinned(item_id) {
+        let trimmed = item_id.trim();
+        if self.launcher.pins.is_pinned(trimmed) {
             return false;
         }
-        if self.launcher.menu_tree.get(item_id).is_some()
+        if self.launcher.menu_tree.get(trimmed).is_some()
             && !self
                 .launcher
                 .pins
@@ -157,16 +158,16 @@ impl StartMenuState {
             return false;
         }
         let prev = self.launcher.pins.clone();
-        let changed = self.launcher.pins.pin(item_id);
+        let changed = self.launcher.pins.pin(trimmed);
         if changed {
             self.record_pending_pin_mutation(prev);
             if self.is_searching() || !matches!(self.mode, ViewMode::Home) {
-                self.pending_reveal_pin = Some(item_id.to_owned());
+                self.pending_reveal_pin = Some(trimmed.to_owned());
             }
             self.clear_context_menu_raw();
             let saved = self.capture_selections();
             self.rebuild_and_restore(saved);
-            self.queue_action(ShellAction::PinItem(item_id.to_owned()));
+            self.queue_action(ShellAction::PinItem(trimmed.to_owned()));
         }
         changed
     }
@@ -320,8 +321,9 @@ impl StartMenuState {
     }
 
     fn restore_blocked_by_shelf_cap(&self, item_id: &str) -> bool {
-        !self.launcher.pins.is_pinned(item_id)
-            && self.launcher.menu_tree.get(item_id).is_some()
+        let trimmed = item_id.trim();
+        !self.launcher.pins.is_pinned(trimmed)
+            && self.launcher.menu_tree.get(trimmed).is_some()
             && !self
                 .launcher
                 .pins

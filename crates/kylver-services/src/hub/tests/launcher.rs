@@ -140,3 +140,73 @@ fn concurrent_pin_updates_do_not_lose_entries() {
     assert_eq!(mem_pins.entries().len(), 8);
     assert_eq!(disk_pins.entries().len(), 8);
 }
+
+#[test]
+fn pin_and_restore_reject_whitespace_padded_and_empty_ids_when_shelf_full() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let paths = ServicePaths::in_dir(tmp.path());
+    let app_dir = paths.app_dirs[0].clone();
+    let pins_path = paths.pins.clone().expect("pins path");
+    fs::create_dir_all(&app_dir).expect("mkdir apps");
+    fs::create_dir_all(pins_path.parent().expect("pins parent")).expect("mkdir pins parent");
+    fs::write(&pins_path, "version = 2\nentries = []\n").expect("write empty pins");
+    for n in 1..=11 {
+        fs::write(
+            app_dir.join(format!("app-{n}.desktop")),
+            format!("[Desktop Entry]\nType=Application\nName=App {n}\nExec=app-{n}\n"),
+        )
+        .expect("write desktop entry");
+    }
+
+    let hub = ServiceHub::with_paths(paths);
+    let report = hub.refresh_launcher_with_report();
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+
+    for n in 1..=10 {
+        assert!(
+            hub.pin_item(&format!("apps.app-{n}"))
+                .expect("pin within capacity")
+        );
+    }
+
+    assert!(
+        !hub.pin_item("   ")
+            .expect("whitespace-only pin_item is no-op")
+    );
+    let padded_err = hub
+        .pin_item(" apps.app-11 ")
+        .expect_err("whitespace-padded 11th pin must be rejected");
+    assert!(
+        matches!(padded_err, ServiceError::Config(ref msg) if msg.contains("Pin shelf is full (10/10)")),
+        "unexpected error: {padded_err:?}"
+    );
+
+    let empty_removed = RemovedPin {
+        id: "   ".to_owned(),
+        label: None,
+        folder_id: None,
+        index: 0,
+    };
+    assert!(
+        !hub.restore_pin(&empty_removed)
+            .expect("whitespace-only restore_pin is no-op")
+    );
+
+    let padded_removed = RemovedPin {
+        id: " apps.app-11 ".to_owned(),
+        label: None,
+        folder_id: None,
+        index: 0,
+    };
+    let restore_err = hub
+        .restore_pin(&padded_removed)
+        .expect_err("whitespace-padded 11th restore_pin must be rejected");
+    assert!(
+        matches!(restore_err, ServiceError::Config(ref msg) if msg.contains("Pin shelf is full (10/10)")),
+        "unexpected error: {restore_err:?}"
+    );
+
+    let persisted = PinStore::load(&pins_path).expect("load pins.toml");
+    assert!(!persisted.is_pinned("apps.app-11"));
+    assert_eq!(persisted.entries().len(), 10);
+}

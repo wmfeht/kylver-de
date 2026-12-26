@@ -146,9 +146,9 @@ pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
 
 /// Renders a read/dispatch Start Menu view suitable for [`kylver_shell_core::ShellComponent::view`].
 ///
-/// Mirrors the visual layout of [`view`] (search header, two-column Home with KYLVER menu tree +
-/// PINNED quick-launch grid and preview strip, Browse/Search lists, and Kylver footer with power
-/// controls) while binding interactive chrome to [`ComponentHost`] and [`ShellAction`].
+/// Mirrors the visual layout of [`view`] (search header, five-column Home pin shelf,
+/// Browse/Search lists, and Kylver footer with session controls) while binding interactive
+/// chrome to [`ComponentHost`] and [`ShellAction`].
 pub fn component_view(
     state: &StartMenuState,
     ctx: &SurfaceContext,
