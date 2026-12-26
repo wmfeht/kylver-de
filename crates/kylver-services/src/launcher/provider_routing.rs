@@ -80,11 +80,10 @@ pub(super) fn collect_active_claims(
 
 pub(super) fn compute_effective_disabled_ids(
     bundled_defaults: &[Arc<dyn SearchProvider>],
-    replacements: &[Arc<dyn SearchProvider>],
     disabled_ids: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut effective = disabled_ids.clone();
-    for rep in bundled_defaults.iter().chain(replacements.iter()) {
+    for rep in bundled_defaults {
         if disabled_ids.contains(rep.id()) {
             for target in rep.replaces() {
                 effective.insert(target);

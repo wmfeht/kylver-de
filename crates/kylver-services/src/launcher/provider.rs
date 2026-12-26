@@ -8,7 +8,7 @@ use kylver_luau::{NormalizedPredicate, PredicateKind};
 
 use crate::launcher::conflicts::{
     ConflictFallback, LauncherProviderDiagnostics, ProviderConflictDiagnostic,
-    longest_matching_prefix,
+    ProviderRuntimeDiagnostic, longest_matching_prefix,
 };
 use crate::launcher::model::DisplayRow;
 pub use crate::launcher::provider_context::{SearchContext, SearchFeatures};
@@ -117,6 +117,7 @@ pub struct ProviderRegistry {
     named_routes: BTreeMap<NormalizedPredicate, PredicateRoute>,
     disabled_ids: BTreeSet<String>,
     effective_disabled_ids: BTreeSet<String>,
+    load_errors: Vec<ProviderRuntimeDiagnostic>,
     diagnostics: LauncherProviderDiagnostics,
     generation: u64,
 }
@@ -150,6 +151,7 @@ impl ProviderRegistry {
             named_routes: BTreeMap::new(),
             disabled_ids: BTreeSet::new(),
             effective_disabled_ids: BTreeSet::new(),
+            load_errors: Vec::new(),
             diagnostics: LauncherProviderDiagnostics {
                 conflicts: Vec::new(),
                 errors: Vec::new(),
@@ -198,6 +200,11 @@ impl ProviderRegistry {
     #[must_use]
     pub const fn diagnostics(&self) -> &LauncherProviderDiagnostics {
         &self.diagnostics
+    }
+
+    pub(crate) fn record_load_error(&mut self, provider_id: &str, message: impl Into<String>) {
+        self.diagnostics.record_error(provider_id, message);
+        self.load_errors = self.diagnostics.errors.clone();
     }
 
     pub fn set_disabled_ids(&mut self, disabled_ids: BTreeSet<String>) {
@@ -250,6 +257,7 @@ impl ProviderRegistry {
         self.bundled_defaults = bundled;
         self.replacements = user;
         self.disabled_ids = disabled_ids;
+        self.load_errors.clear();
         self.resolve();
         self.generation = next_gen;
     }
@@ -330,12 +338,13 @@ impl ProviderRegistry {
         self.prefix_routes.clear();
         self.named_routes.clear();
         self.diagnostics = LauncherProviderDiagnostics::default();
+        for err in &self.load_errors {
+            self.diagnostics
+                .record_error(&err.provider_id, err.message.clone());
+        }
 
-        self.effective_disabled_ids = compute_effective_disabled_ids(
-            &self.bundled_defaults,
-            &self.replacements,
-            &self.disabled_ids,
-        );
+        self.effective_disabled_ids =
+            compute_effective_disabled_ids(&self.bundled_defaults, &self.disabled_ids);
         let active_replacements =
             filter_active_providers(&self.replacements, &self.effective_disabled_ids);
         let active_bundled = filter_active_bundled(

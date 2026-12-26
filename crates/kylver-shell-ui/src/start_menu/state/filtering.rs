@@ -200,6 +200,8 @@ impl StartMenuState {
         self.select_root();
         self.home_focus = HomeFocus::Pinned;
         self.search_selected = 0;
+        self.query_generation = self.query_generation.wrapping_add(1);
+        self.runtime_extras.search_rows_gen = None;
         self.guard_resting_pointer();
         self.active_route_key = Some(self.current_route_key());
         self.rebuild_all();
@@ -344,6 +346,8 @@ impl StartMenuState {
         {
             return false;
         }
+        let had_current_rows = self.runtime_extras.search_rows_gen
+            == Some((batch.registry_generation, batch.query_generation));
         let saved = self.capture_pane_selection(Pane::Search);
         let active_search = self.active_pane() == Pane::Search;
         let mut filtered = batch.rows;
@@ -355,7 +359,11 @@ impl StartMenuState {
             Some((batch.registry_generation, batch.query_generation));
         self.guard_resting_pointer();
         self.clamp_selections();
-        self.restore_pane_selection(Pane::Search, saved.as_ref(), active_search);
+        if had_current_rows {
+            self.restore_pane_selection(Pane::Search, saved.as_ref(), active_search);
+        } else {
+            self.restore_fresh_search_selection(saved.as_ref());
+        }
         true
     }
 

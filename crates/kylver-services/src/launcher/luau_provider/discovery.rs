@@ -121,18 +121,74 @@ pub fn build_provider_registry_from_dirs_with_settings(
         }
     }
     let defaults = ProviderRegistry::default_built_in().defaults().to_vec();
-    let registry = ProviderRegistry::from_layers(defaults, bundled, replacements, disabled_ids);
-    log_load_errors(&load_errors);
+    let mut registry = ProviderRegistry::from_layers(defaults, bundled, replacements, disabled_ids);
+    record_and_log_load_errors(&mut registry, &load_errors);
     registry
 }
 
-fn log_load_errors(load_errors: &[(PathBuf, kylver_luau::LuauError)]) {
+fn record_and_log_load_errors(
+    registry: &mut ProviderRegistry,
+    load_errors: &[(PathBuf, kylver_luau::LuauError)],
+) {
     for (dir, err) in load_errors {
-        let name = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown");
-        tracing::warn!(provider = name, error = %err, "failed to load search provider plugin");
+        let name = dir_basename(dir);
+        let key = load_error_key(dir, err, name);
+        let msg = sanitize_load_error_message(dir, name, err);
+        tracing::warn!(provider = key, error = %err, "failed to load search provider plugin");
+        registry.record_load_error(key, msg);
+    }
+}
+
+fn dir_basename(dir: &Path) -> &str {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("unknown")
+}
+
+fn load_error_key<'a>(dir: &Path, err: &'a kylver_luau::LuauError, fallback: &'a str) -> &'a str {
+    let dir_str = dir.to_string_lossy();
+    let candidate = match err {
+        kylver_luau::LuauError::InvalidManifest { id, .. } => Some(id.as_str()),
+        kylver_luau::LuauError::Runtime { plugin_id, .. }
+        | kylver_luau::LuauError::BudgetExceeded { plugin_id }
+        | kylver_luau::LuauError::InvalidOutput { plugin_id, .. }
+        | kylver_luau::LuauError::CapabilityDenied { plugin_id, .. } => Some(plugin_id.as_str()),
+        _ => None,
+    };
+    candidate
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != dir_str.as_ref() && !id.contains(['/', '\\']))
+        .unwrap_or(fallback)
+}
+
+fn sanitize_load_error_message(dir: &Path, name: &str, err: &kylver_luau::LuauError) -> String {
+    let raw = match err {
+        kylver_luau::LuauError::InvalidManifest { message, .. } => {
+            format!("invalid manifest: {message}")
+        }
+        kylver_luau::LuauError::ManifestParse { source, .. } => {
+            format!("invalid manifest.toml: {}", source.message())
+        }
+        kylver_luau::LuauError::Io { source, .. } => {
+            format!("failed to read plugin file: {}", source.kind())
+        }
+        kylver_luau::LuauError::BudgetExceeded { .. } => {
+            "plugin exceeded execution budget".to_owned()
+        }
+        kylver_luau::LuauError::InvalidOutput { message, .. } => {
+            format!("invalid plugin output: {message}")
+        }
+        kylver_luau::LuauError::CapabilityDenied { capability, .. } => {
+            format!("missing capability: {capability}")
+        }
+        _ => "failed to load search provider plugin".to_owned(),
+    };
+    let dir_str = dir.to_string_lossy();
+    if dir_str.is_empty() {
+        raw
+    } else {
+        raw.replace(dir_str.as_ref(), name)
     }
 }
 

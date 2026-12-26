@@ -895,3 +895,211 @@ fn apply_context_after_async_search_completion_does_not_redispatch() {
         "apply_context must not re-dispatch async search after completion"
     );
 }
+
+struct ScopeEchoAsyncProvider {
+    calls: Arc<AtomicUsize>,
+}
+
+impl SearchProvider for ScopeEchoAsyncProvider {
+    fn id(&self) -> &str {
+        "user.scope-echo"
+    }
+
+    fn is_async(&self) -> bool {
+        true
+    }
+
+    fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
+        ctx.trimmed_query.starts_with("scope:")
+    }
+
+    fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let mut row = mock_search_row(
+            self.id(),
+            &format!("echo.{}", ctx.active_menu),
+            &format!("scope={}", ctx.active_menu),
+            0,
+        );
+        row.action_kind = LauncherActionKind::LaunchApp {
+            app_id: format!("app-{}", ctx.active_menu),
+            exec: "echo".to_owned(),
+            terminal: false,
+        };
+        vec![row]
+    }
+}
+
+#[test]
+fn search_everywhere_bumps_generation_and_refreshes_async_provider() {
+    let snap = many_apps_snapshot(5, 8);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut reg = ProviderRegistry::default_built_in();
+    reg.register(Arc::new(ScopeEchoAsyncProvider {
+        calls: Arc::clone(&calls),
+    }));
+
+    let mut state = StartMenuState::from_snapshot(&snap).with_provider_registry(reg);
+    state.apply_context(&context(snap, true));
+    state.open_all_apps(None);
+    state.set_query("scope:item");
+    wait_for_async_search(&mut state);
+    assert_eq!(state.search_rows[0].row.item_id, "echo.apps");
+    let reg_gen = state.provider_registry.generation();
+    let scoped_gen = state.query_generation;
+
+    assert!(state.search_everywhere(None));
+    assert_ne!(
+        state.query_generation, scoped_gen,
+        "search_everywhere must bump query_generation"
+    );
+    state.activate_selected(None);
+    assert!(
+        state.take_actions().is_empty(),
+        "Enter must not activate stale scoped rows while root async search is pending"
+    );
+
+    let stale_row = mock_search_row("user.scope-echo", "echo.stale", "stale", 0);
+    assert!(
+        !state.apply_provider_results_for_registry(crate::start_menu::state::ProviderResultBatch {
+            registry_generation: reg_gen,
+            query_generation: scoped_gen,
+            query: "scope:item",
+            rows: vec![stale_row],
+        }),
+        "in-flight scoped response must be rejected after search_everywhere"
+    );
+
+    wait_for_async_search(&mut state);
+    assert_eq!(
+        state.search_rows[0].row.item_id, "echo.root",
+        "search_everywhere must dispatch and apply a fresh root async search"
+    );
+    state.activate_selected(None);
+    assert!(
+        !state.take_actions().is_empty(),
+        "fresh root result must be activatable"
+    );
+}
+
+fn start_async_invalidation_state() -> (ShellSnapshot, StartMenuState, u64, u64) {
+    let snap = many_apps_snapshot(5, 8);
+    let mut reg = ProviderRegistry::default_built_in();
+    reg.register(Arc::new(DummyAsyncProvider {
+        id: "user.async-inv",
+        prefix: "?",
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    let mut state = StartMenuState::from_snapshot(&snap).with_provider_registry(reg);
+    state.apply_context(&context(snap.clone(), true));
+    state.set_query("?hello");
+    let reg_gen = state.provider_registry.generation();
+    let query_gen = state.query_generation;
+    (snap, state, reg_gen, query_gen)
+}
+
+fn launchable_row(item_id: &str, label: &str) -> DisplayRow {
+    let mut row = mock_search_row("prov", item_id, label, 0);
+    row.action_kind = LauncherActionKind::LaunchApp {
+        app_id: item_id.to_owned(),
+        exec: item_id.to_owned(),
+        terminal: false,
+    };
+    row
+}
+
+fn assert_stale_batch_rejected(
+    state: &mut StartMenuState,
+    reg_gen: u64,
+    stale_gen: u64,
+    label: &str,
+) {
+    state.activate_selected(None);
+    assert!(
+        state.take_actions().is_empty(),
+        "Enter must not activate stale rows after {label}"
+    );
+    assert!(
+        !state.apply_provider_results_for_registry(crate::start_menu::state::ProviderResultBatch {
+            registry_generation: reg_gen,
+            query_generation: stale_gen,
+            query: "?hello",
+            rows: vec![launchable_row("stale", "stale")],
+        }),
+        "stale async batch must be rejected after {label}"
+    );
+}
+
+#[test]
+fn sync_config_invalidates_inflight_async_search() {
+    let (snap, mut state, reg_gen, old_gen) = start_async_invalidation_state();
+    let mut cfg_snap = snap;
+    cfg_snap.config.launcher.enable_calculator = false;
+    cfg_snap.slices.bump(kylver_services::ServiceSlice::Config);
+    state.apply_context(&context(cfg_snap, true));
+    assert_ne!(
+        state.query_generation, old_gen,
+        "search_config_changed must bump query_generation"
+    );
+    assert_stale_batch_rejected(&mut state, reg_gen, old_gen, "sync_config");
+}
+
+#[test]
+fn sync_launcher_invalidates_inflight_async_search() {
+    let (snap, mut state, reg_gen, old_gen) = start_async_invalidation_state();
+    assert!(state.apply_provider_results_for_registry(
+        crate::start_menu::state::ProviderResultBatch {
+            registry_generation: reg_gen,
+            query_generation: old_gen,
+            query: "?hello",
+            rows: vec![launchable_row("apps.item-01", "Item 01")],
+        }
+    ));
+    let mut launcher_snap = snap;
+    let mut launcher = (*launcher_snap.launcher).clone();
+    launcher.open_windows.push(OpenWindowEntry {
+        window_id: 123,
+        app_id: "foot".to_owned(),
+        title: "New Window".to_owned(),
+        workspace_id: 1,
+        focused: false,
+        floating: false,
+        fullscreen: false,
+    });
+    launcher_snap.launcher = Arc::new(launcher);
+    launcher_snap
+        .slices
+        .bump(kylver_services::ServiceSlice::Launcher);
+    state.apply_context(&context(launcher_snap, true));
+    assert_ne!(
+        state.query_generation, old_gen,
+        "sync_launcher must bump query_generation while searching"
+    );
+    assert_stale_batch_rejected(&mut state, reg_gen, old_gen, "sync_launcher");
+}
+
+#[test]
+fn apply_app_override_result_invalidates_inflight_async_search() {
+    let (_snap, mut state, reg_gen, old_gen) = start_async_invalidation_state();
+    assert!(state.apply_provider_results_for_registry(
+        crate::start_menu::state::ProviderResultBatch {
+            registry_generation: reg_gen,
+            query_generation: old_gen,
+            query: "?hello",
+            rows: vec![launchable_row("apps.item-01", "Item 01")],
+        }
+    ));
+    let payload = crate::start_menu::state::AppOverrideResultPayload {
+        ok: true,
+        desktop_id: "item-01".to_owned(),
+        generation: None,
+        error: None,
+        overrides: Some(kylver_services::launcher::AppOverrideStore::default()),
+    };
+    state.apply_app_override_result(&payload, None);
+    assert_ne!(
+        state.query_generation, old_gen,
+        "apply_app_override_result must bump query_generation while searching"
+    );
+    assert_stale_batch_rejected(&mut state, reg_gen, old_gen, "apply_app_override_result");
+}

@@ -150,6 +150,7 @@ impl StartMenuState {
         if self.config != next {
             changes.dismiss_menu |= self.layout_changed(&next);
             if search_config_changed(&self.config, &next) {
+                self.query_generation = self.query_generation.wrapping_add(1);
                 self.runtime_extras.search_rows_gen = None;
             }
             self.config = next;
@@ -190,6 +191,10 @@ impl StartMenuState {
             }
             self.launcher = next;
             self.runtime_extras.launcher_arc = None;
+            if self.is_searching() {
+                self.query_generation = self.query_generation.wrapping_add(1);
+                self.runtime_extras.search_rows_gen = None;
+            }
             self.last_history_rev = next_history_rev;
             self.sync_launcher_diagnostics();
             changes.redraw = true;

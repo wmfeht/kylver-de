@@ -271,6 +271,9 @@ impl SearchProvider for RecentFileProvider {
             if !indexed.is_empty() {
                 return indexed;
             }
+            if ctx.snapshot.recent_files_status == crate::launcher::RecentFilesStatus::Disabled {
+                return Vec::new();
+            }
             if trimmed.is_empty() {
                 return ctx
                     .snapshot
@@ -281,6 +284,9 @@ impl SearchProvider for RecentFileProvider {
                     .collect();
             }
             return search_recent_file_rows(&ctx.snapshot.recent_files, "recent", trimmed);
+        }
+        if ctx.snapshot.recent_files_status == crate::launcher::RecentFilesStatus::Disabled {
+            return Vec::new();
         }
         let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
         search_recent_file_rows(&ctx.snapshot.recent_files, active, ctx.trimmed_query)

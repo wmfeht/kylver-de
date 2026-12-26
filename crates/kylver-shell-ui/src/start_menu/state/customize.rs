@@ -209,6 +209,10 @@ impl StartMenuState {
         if let Some(overrides) = payload.overrides.clone() {
             self.launcher.app_overrides = overrides;
             self.runtime_extras.launcher_arc = None;
+            if self.is_searching() {
+                self.query_generation = self.query_generation.wrapping_add(1);
+                self.runtime_extras.search_rows_gen = None;
+            }
             self.launcher.apply_app_overrides();
             let saved = self.capture_selections();
             self.rebuild_and_restore(saved);

@@ -386,6 +386,13 @@ impl StartMenuState {
         }
     }
 
+    pub(super) fn restore_fresh_search_selection(&mut self, saved: Option<&SavedSelection>) {
+        self.clear_selection_missing(Pane::Search);
+        self.search_selected = saved
+            .and_then(|prev| self.find_pane_key(Pane::Search, &prev.key))
+            .unwrap_or(0);
+    }
+
     fn restore_selections(&mut self, saved: &SavedSelections) -> ReconcileOutcome {
         let active = saved.active_pane;
         let mut outcome = ReconcileOutcome::default();

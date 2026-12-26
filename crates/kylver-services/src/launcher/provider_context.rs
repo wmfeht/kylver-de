@@ -130,9 +130,6 @@ impl<'a> SearchContext<'a> {
             "kylver.open-windows" | "kylver.windows" => self.show_open_windows,
             "kylver.calculator" => self.enable_calculator,
             "kylver.command-runner" => self.enable_command_runner,
-            "kylver.recent-files" | "kylver.files" => {
-                self.snapshot.recent_files_status != crate::launcher::RecentFilesStatus::Disabled
-            }
             _ => true,
         }
     }
