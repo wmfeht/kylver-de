@@ -38,6 +38,8 @@ use smithay::{
 use crate::state::KylverState;
 use outputs::PanelOutput;
 
+#[cfg(test)]
+pub(crate) use panels::CommitFreshness;
 pub(crate) use panels::physical_panel_size;
 pub use panels::{
     HDR_POPOVER_PANEL_KEY, LUAU_PANEL_KEY, PanelBlurRect, PanelGeometry, ShellPanelRecord,

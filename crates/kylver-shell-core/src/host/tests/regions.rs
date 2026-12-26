@@ -435,6 +435,14 @@ fn assert_switch_hides_then_commits(
         Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), Some(Vec::new()))),
         "{context} must clear input region on switch"
     );
+    assert_eq!(
+        runtime.panels[LUAU_PANEL_SURFACE_ID].last_blur_rect, None,
+        "{context} must clear blur rect on switch"
+    );
+    assert!(
+        pre_commit.iter().any(|ev| ev == "blur:0"),
+        "{context} must emit clearing blur:0 on switch: {pre_commit:?}"
+    );
 
     runtime.commit_pending_frames();
     let events = luau_panel_events(records);
@@ -442,6 +450,12 @@ fn assert_switch_hides_then_commits(
         .iter()
         .find(|e| e.starts_with("commit:"))
         .expect("switched widget commit");
+    assert_event_before(
+        &events,
+        "blur:0",
+        commit,
+        &format!("{context}: blur clear must precede new commit"),
+    );
     assert_event_before(
         &events,
         "visible:false",
