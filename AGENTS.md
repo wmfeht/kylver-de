@@ -4,6 +4,7 @@
 
 ## Architecture & Conventions
 
+- **UI work**: Before designing, implementing, or reviewing a UI change, read the [Kylver UI style guide](docs/ui-style-guide/README.md). Apply the relevant examples and verify the change against its [review checklist](docs/ui-style-guide/README.md#review-checklist).
 - **Elm-style state**: prefer pure `(State, Action) -> (State, Vec<Effect>)` reducers (as in `kylver-core`) for managing state; keep business logic pure and testable, and execute side effects at the imperative host boundary.
 - **Quarantined `unsafe`**: keep `unsafe` Rust rare, minimal, and isolated to dedicated FFI/GPU/buffer boundaries with `#[expect(unsafe_code, reason = "...")]` and `// SAFETY:` comments.
 - **Quality gates**: run `mise run check` before finishing. Run tests via `mise run test` (not bare `cargo test`) so they stay headless and isolated from the host Wayland/D-Bus session.
