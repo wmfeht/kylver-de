@@ -199,6 +199,9 @@ pub(super) fn pinned_items() -> Vec<PinnedItemSummary> {
         PinnedItemSummary {
             id: "apps.foot".to_owned(),
             label: "Foot Terminal".to_owned(),
+            original_label: None,
+            icon_override: None,
+            color_override: None,
             folder_id: None,
             folder_name: None,
             available: true,
@@ -206,6 +209,9 @@ pub(super) fn pinned_items() -> Vec<PinnedItemSummary> {
         PinnedItemSummary {
             id: "apps.firefox".to_owned(),
             label: "Firefox".to_owned(),
+            original_label: None,
+            icon_override: None,
+            color_override: None,
             folder_id: None,
             folder_name: None,
             available: true,

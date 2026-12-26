@@ -385,7 +385,11 @@ impl StartMenuState {
 
     pub(super) fn rebuild_pinned_tiles(&mut self) {
         let mut tiles = Vec::new();
-        for resolved in self.launcher.pins.resolve_entries(&self.launcher.menu_tree) {
+        for resolved in self
+            .launcher
+            .pins
+            .resolve_entries_with_overrides(&self.launcher.menu_tree, &self.launcher.app_overrides)
+        {
             if !resolved.available {
                 continue;
             }
@@ -397,6 +401,9 @@ impl StartMenuState {
             tiles.push(PinnedTile {
                 item_id: entry.id.clone(),
                 label: resolved.label,
+                original_label: resolved.original_label.unwrap_or_default(),
+                icon_override: resolved.icon_override,
+                color_override: resolved.color_override,
                 kind: entry.kind,
                 badge: entry.badge,
                 icon: entry.icon.clone(),

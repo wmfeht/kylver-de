@@ -243,8 +243,19 @@ fn launcher_from_snapshot(snap: &ShellSnapshot) -> LauncherSnapshot {
             .map(OpenWindowEntry::from)
             .collect();
     }
+    if needs_override_sync(&next_launcher) {
+        next_launcher.apply_app_overrides();
+    }
     augment_menu_tree(&mut next_launcher.menu_tree);
     next_launcher
+}
+
+fn needs_override_sync(launcher: &LauncherSnapshot) -> bool {
+    !launcher.app_overrides.is_empty()
+        || launcher
+            .apps
+            .iter()
+            .any(|app| launcher.pins.label_for(&app.id).is_some())
 }
 
 /// Computes the automatic top inset for the launcher from a top-docked status bar (`0.0` when

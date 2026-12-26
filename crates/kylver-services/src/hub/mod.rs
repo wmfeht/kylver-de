@@ -139,6 +139,8 @@ struct ServiceHubInner {
     launcher_history: crate::LauncherHistoryStore,
     pins_write_lock: Mutex<()>,
     pins_write_rev: AtomicU64,
+    app_overrides_write_lock: Mutex<()>,
+    app_overrides_write_rev: AtomicU64,
     paths: ServicePaths,
     running: Arc<AtomicBool>,
     session_running: Arc<AtomicBool>,

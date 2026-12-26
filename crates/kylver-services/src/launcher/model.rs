@@ -276,6 +276,9 @@ impl DesktopApp {
             icon_path: self.icon_path.clone(),
             app_id: self.desktop_id.clone(),
             label: self.name.clone(),
+            original_label: self.name.clone(),
+            icon_override: None,
+            color_override: None,
             title: self.name.clone(),
             target: String::new(),
             description,
@@ -442,6 +445,9 @@ pub struct MenuItem {
     pub app_id: String,
     /// Primary display label.
     pub label: String,
+    pub original_label: String,
+    pub icon_override: Option<String>,
+    pub color_override: Option<String>,
     /// Optional submenu header title (defaults to `label` when empty).
     pub title: String,
     /// Target container ID when `kind == MenuKind::Link`.
@@ -539,6 +545,9 @@ pub struct DisplayRow {
     pub app_id: String,
     /// Primary display label.
     pub label: String,
+    pub original_label: String,
+    pub icon_override: Option<String>,
+    pub color_override: Option<String>,
     /// Target submenu ID when this row opens a container.
     pub target: String,
     /// Secondary metadata or breadcrumb detail.

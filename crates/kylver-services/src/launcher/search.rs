@@ -455,6 +455,18 @@ fn score_token(token: &str, trimmed: &str, query_norm: &str) -> Option<Secondary
     Some((m.score, Some((hay, ranges)), true))
 }
 
+fn score_original_label(entry: &MenuItem, trimmed: &str, query_norm: &str) -> Option<SecondaryHit> {
+    if entry.kind != MenuKind::App {
+        return None;
+    }
+    if entry.original_label.is_empty() || entry.original_label == entry.label {
+        return None;
+    }
+    let m = fzf_match_either(trimmed, query_norm, &entry.original_label)?;
+    let ranges = m.byte_ranges(&entry.original_label);
+    Some((m.score, Some((entry.original_label.clone(), ranges)), true))
+}
+
 fn rank_secondary_fields(
     entry: &MenuItem,
     trimmed: &str,
@@ -472,7 +484,8 @@ fn rank_secondary_fields(
         .chain(entry.search_terms.iter().map(String::as_str))
         .filter_map(|token| score_token(token, trimmed, query_norm))
         .max_by_key(|hit| hit.0);
-    let (score, detail_override, matched_alias) = [token_hit, alias_hit, desc_hit]
+    let orig_hit = score_original_label(entry, trimmed, query_norm);
+    let (score, detail_override, matched_alias) = [token_hit, alias_hit, desc_hit, orig_hit]
         .into_iter()
         .flatten()
         .max_by_key(|hit| hit.0)?;
@@ -720,6 +733,7 @@ fn browse_menu_rows(tree: &MenuTree, pins: &PinStore, active: &str) -> Vec<Displ
                 other => other,
             },
         );
+        disambiguate_duplicate_app_labels(&mut main_rows);
     }
 
     rows.extend(main_rows);
@@ -809,7 +823,49 @@ fn search_menu_tree_rows(params: &MenuTreeSearch<'_>) -> Vec<DisplayRow> {
         row.last_launched = last_launched;
         results.push(row);
     }
+    disambiguate_duplicate_app_labels(&mut results);
     results
+}
+
+fn disambiguate_duplicate_app_labels(rows: &mut [DisplayRow]) {
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    let mut label_orig_counts: HashMap<(String, String), usize> = HashMap::new();
+    for row in rows.iter().filter(|row| row.kind == MenuKind::App) {
+        let label_key = row.label.to_lowercase();
+        let orig_key = row.original_label.to_lowercase();
+        *label_counts.entry(label_key.clone()).or_insert(0) += 1;
+        *label_orig_counts.entry((label_key, orig_key)).or_insert(0) += 1;
+    }
+    for row in rows.iter_mut().filter(|row| row.kind == MenuKind::App) {
+        let label_key = row.label.to_lowercase();
+        if label_counts.get(&label_key).copied().unwrap_or(0) > 1 {
+            let orig_key = row.original_label.to_lowercase();
+            let orig_collides = label_orig_counts
+                .get(&(label_key, orig_key))
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            append_disambiguation_marker(row, orig_collides);
+        }
+    }
+}
+
+fn append_disambiguation_marker(row: &mut DisplayRow, orig_collides: bool) {
+    let use_original =
+        !orig_collides && !row.original_label.is_empty() && row.original_label != row.label;
+    let marker = if use_original {
+        row.original_label.as_str()
+    } else {
+        row.app_id.as_str()
+    };
+    if marker.is_empty() || row.detail.split(" · ").any(|seg| seg.trim() == marker) {
+        return;
+    }
+    if row.detail.is_empty() {
+        row.detail = marker.to_owned();
+    } else {
+        row.detail = format!("{} · {marker}", row.detail);
+    }
 }
 
 fn search_section(entry: &MenuItem, active: &str) -> RowSection {
@@ -969,6 +1025,9 @@ fn make_display_row(
         icon_path: entry.icon_path.clone(),
         app_id: entry.app_id.clone(),
         label: entry.label.clone(),
+        original_label: entry.original_label.clone(),
+        icon_override: entry.icon_override.clone(),
+        color_override: entry.color_override.clone(),
         target,
         detail,
         path: tree.path_for(&entry.id),
@@ -995,6 +1054,9 @@ fn window_to_row(win: &OpenWindowEntry, score: i64, disambiguate: bool) -> Displ
         icon_path: None,
         app_id: win.app_id.clone(),
         label: label.clone(),
+        original_label: String::new(),
+        icon_override: None,
+        color_override: None,
         target: String::new(),
         detail: win.detail_with_disambiguation(disambiguate),
         path: format!("Open Windows › {label}"),
@@ -1022,6 +1084,9 @@ fn recent_to_row(file: &RecentFile, score: i64) -> DisplayRow {
         icon_path: None,
         app_id: String::new(),
         label: file.name.clone(),
+        original_label: String::new(),
+        icon_override: None,
+        color_override: None,
         target: String::new(),
         detail: file.subtitle(),
         path: format!("Recent › {}", file.name),
@@ -1332,6 +1397,9 @@ mod tests {
                 icon_path: None,
                 app_id: String::new(),
                 label: "Firefox Bookmarks Note".to_owned(),
+                original_label: String::new(),
+                icon_override: None,
+                color_override: None,
                 target: String::new(),
                 detail: "Extension provider".to_owned(),
                 path: "Notes".to_owned(),

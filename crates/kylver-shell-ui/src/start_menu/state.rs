@@ -27,6 +27,7 @@ mod activation;
 mod commands;
 mod context_menu;
 mod context_sync;
+mod customize;
 mod filtering;
 mod guidance;
 mod history;
@@ -40,6 +41,19 @@ mod selection;
 mod shelf_drag;
 mod shortcuts;
 
+pub use commands::CommandCall;
+#[cfg(test)]
+pub(crate) use customize::AppOverrideResultPayload;
+pub use customize::{
+    CUSTOMIZE_CANCEL_BUTTON_KEY, CUSTOMIZE_CLEAR_BUTTON_KEY, CUSTOMIZE_COLOR_APPLY_KEY,
+    CUSTOMIZE_COLOR_CANCEL_KEY, CUSTOMIZE_COLOR_CUSTOM_KEY, CUSTOMIZE_COLOR_DEFAULT_KEY,
+    CUSTOMIZE_COLOR_RESET_KEY, CUSTOMIZE_DIALOG_KEY, CUSTOMIZE_DONE_BUTTON_KEY,
+    CUSTOMIZE_EMOJI_BUTTON_KEY, CUSTOMIZE_EMOJI_QUERY_KEY, CUSTOMIZE_HEX_FIELD_KEY,
+    CUSTOMIZE_ICON_CHOICES, CUSTOMIZE_ICON_DEFAULT_KEY, CUSTOMIZE_NAME_FIELD_KEY,
+    CUSTOMIZE_NAME_RESET_KEY, CustomizeDialogState, CustomizeInputField, CustomizeOrigin,
+    CustomizeSaveState, GLYPH_GRID_COLUMNS, customize_color_preset_key, customize_emoji_choice_key,
+    customize_icon_choice_key,
+};
 pub use shelf_drag::{ActiveShelfDrag, PinShelfDragState, SHELF_DRAG_ACTIVATE_THRESHOLD_PX};
 
 pub(crate) use actions::RowActionVerb;
@@ -289,6 +303,9 @@ pub struct PinnedTile {
     pub item_id: String,
     /// Primary tile label.
     pub label: String,
+    pub original_label: String,
+    pub icon_override: Option<String>,
+    pub color_override: Option<String>,
     /// Launcher item kind.
     pub kind: MenuKind,
     /// Optional runtime badge (`TUI` / `WEB`).
@@ -488,6 +505,8 @@ pub struct StartMenuState {
 
     /// Active right-click context menu, if any.
     pub context_menu: Option<ContextMenuState>,
+    pub customize: Option<CustomizeDialogState>,
+    customize_generation: u64,
     /// Transient footer feedback message (e.g. `"Pinned Foot"`, `"Applied theme tokyo-night"`).
     pub status_hint: Option<String>,
     pub copy_state: ClipboardCopyState,
@@ -536,12 +555,17 @@ impl Default for StartMenuState {
     }
 }
 
+fn initial_route_key() -> String {
+    ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root).canonical_route_key()
+}
+
 impl StartMenuState {
     /// Creates a new [`StartMenuState`] from explicit [`KylverLook`], [`LauncherSnapshot`], and
     /// [`LauncherConfig`] values.
     #[must_use]
     pub fn new(look: KylverLook, mut launcher: LauncherSnapshot, config: LauncherConfig) -> Self {
         let active_theme_name = look.name.clone();
+        launcher.apply_app_overrides();
         augment_menu_tree(&mut launcher.menu_tree);
         let last_history_rev = launcher.launcher_history.revision();
         let mut state = Self {
@@ -572,13 +596,13 @@ impl StartMenuState {
             search_rows: Vec::new(),
             search_selected: 0,
             context_menu: None,
+            customize: None,
+            customize_generation: 0,
             status_hint: None,
             copy_state: ClipboardCopyState::Idle,
             launch_state: LaunchRecoveryState::Idle,
             last_removed_pin: None,
-            active_route_key: Some(
-                ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root).canonical_route_key(),
-            ),
+            active_route_key: Some(initial_route_key()),
             menu_bar: ScrollBar::always(),
             pinned_bar: ScrollBar::always(),
             list_bar: ScrollBar::always(),
@@ -779,6 +803,7 @@ impl StartMenuState {
 
     fn reset_hidden_state(&mut self) {
         self.clear_context_menu_raw();
+        self.customize = None;
         self.edit_pins = false;
         self.shelf_drag.cancel();
         self.reset_pointer_tracking();

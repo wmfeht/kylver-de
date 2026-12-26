@@ -6,11 +6,44 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::{ServiceHub, ServiceHubInner, ServiceSlice};
-use crate::launcher::{LoadFromParams, remove_recent_file};
+use crate::launcher::{AppOverride, AppOverrideStore, LoadFromParams, remove_recent_file};
 use crate::{
     CommandHistoryStore, LauncherRefreshReport, LauncherSnapshot, OpenWindowEntry, PinStore,
     RecentFilesStatus, RemovedPin, ServiceError, ThemePaletteSummary, scan_path_executables_from,
 };
+
+struct StoreAccess<'a, S> {
+    lock: &'a std::sync::Mutex<()>,
+    write_rev: &'a std::sync::atomic::AtomicU64,
+    path: Option<&'a Path>,
+    extract: fn(&crate::ShellSnapshot) -> S,
+    save: fn(&S, &Path) -> Result<(), ServiceError>,
+    apply: fn(&mut LauncherSnapshot, S) -> bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RefreshRevs {
+    pub(super) pins: Option<u64>,
+    pub(super) overrides: Option<u64>,
+}
+
+fn load_store_checked<T: Default>(
+    path: Option<&Path>,
+    label: &str,
+    load: fn(&Path) -> Result<T, ServiceError>,
+    errors: &mut Vec<String>,
+) -> Option<T> {
+    let Some(path) = path else {
+        return Some(T::default());
+    };
+    match load(path) {
+        Ok(store) => Some(store),
+        Err(err) => {
+            errors.push(format!("could not read {label}: {err}"));
+            None
+        }
+    }
+}
 
 fn is_shelf_blocked(pins: &PinStore, tree: &crate::MenuTree, item_id: &str) -> bool {
     if pins.is_pinned(item_id) {
@@ -41,11 +74,27 @@ impl ServiceHubInner {
         let path_executables = scan_path_executables_from(&self.paths.path_dirs);
         let mut errors = self.collect_app_dir_errors();
         let pins_rev_before = self.pins_write_rev.load(Ordering::Acquire);
-        let loaded_pins = self.load_pins_checked(&mut errors);
-        let pins_rev = loaded_pins.is_some().then_some(pins_rev_before);
+        let loaded_pins = load_store_checked(
+            self.paths.pins.as_deref(),
+            "pins.toml",
+            PinStore::load,
+            &mut errors,
+        );
+        let overrides_rev_before = self.app_overrides_write_rev.load(Ordering::Acquire);
+        let loaded_overrides = load_store_checked(
+            self.paths.app_overrides.as_deref(),
+            "app-overrides.toml",
+            AppOverrideStore::load,
+            &mut errors,
+        );
+        let revs = RefreshRevs {
+            pins: loaded_pins.is_some().then_some(pins_rev_before),
+            overrides: loaded_overrides.is_some().then_some(overrides_rev_before),
+        };
         let mut next = LauncherSnapshot::load_from_with_loaded_pins(LoadFromParams {
             app_dirs: &self.paths.app_dirs,
             pins: loaded_pins,
+            app_overrides: loaded_overrides,
             recent_xbel_path: self.paths.recent_xbel.as_deref(),
             max_recent,
             windows: &[],
@@ -61,7 +110,7 @@ impl ServiceHubInner {
         if next.recent_files_status == RecentFilesStatus::Unavailable {
             errors.push("could not read recently-used.xbel".to_owned());
         }
-        self.apply_launcher_refresh(&mut next, disk_command_history.is_none(), pins_rev);
+        self.apply_launcher_refresh(&mut next, disk_command_history.is_none(), revs);
         LauncherRefreshReport {
             completed: true,
             apps: next.apps.len(),
@@ -76,7 +125,7 @@ impl ServiceHubInner {
         &self,
         next: &mut LauncherSnapshot,
         keep_command_history: bool,
-        pins_rev: Option<u64>,
+        revs: RefreshRevs,
     ) {
         self.mutate_slice(ServiceSlice::Launcher, |snap| {
             // Sync open_windows from the live compositor snapshot under the write lock so
@@ -90,8 +139,17 @@ impl ServiceHubInner {
             if keep_command_history {
                 next.command_history = snap.launcher.command_history.clone();
             }
-            if pins_rev != Some(self.pins_write_rev.load(Ordering::Acquire)) {
+            let mut reapply_overrides = false;
+            if revs.pins != Some(self.pins_write_rev.load(Ordering::Acquire)) {
                 next.pins = snap.launcher.pins.clone();
+                reapply_overrides = true;
+            }
+            if revs.overrides != Some(self.app_overrides_write_rev.load(Ordering::Acquire)) {
+                next.app_overrides = snap.launcher.app_overrides.clone();
+                reapply_overrides = true;
+            }
+            if reapply_overrides {
+                next.apply_app_overrides();
             }
             if *snap.launcher == *next {
                 false
@@ -112,19 +170,6 @@ impl ServiceHubInner {
                     .then(|| format!("could not read app directory {}: {err}", dir.display()))
             })
             .collect()
-    }
-
-    fn load_pins_checked(&self, errors: &mut Vec<String>) -> Option<PinStore> {
-        let Some(pins_path) = self.paths.pins.as_deref() else {
-            return Some(PinStore::default());
-        };
-        match PinStore::load(pins_path) {
-            Ok(store) => Some(store),
-            Err(err) => {
-                errors.push(format!("could not read pins.toml: {err}"));
-                None
-            }
-        }
     }
 }
 
@@ -241,6 +286,40 @@ impl ServiceHub {
         self.inner.mutate_slice(ServiceSlice::Launcher, |_| true);
     }
 
+    pub fn set_app_override(
+        &self,
+        desktop_id: &str,
+        value: AppOverride,
+    ) -> Result<bool, ServiceError> {
+        self.update_app_overrides(|store| store.set(desktop_id, value))
+    }
+
+    pub fn clear_app_override(&self, desktop_id: &str) -> Result<bool, ServiceError> {
+        self.update_app_overrides(|store| store.clear(desktop_id))
+    }
+
+    fn update_app_overrides(
+        &self,
+        update: impl FnOnce(&mut AppOverrideStore) -> bool,
+    ) -> Result<bool, ServiceError> {
+        let store = StoreAccess {
+            lock: &self.inner.app_overrides_write_lock,
+            write_rev: &self.inner.app_overrides_write_rev,
+            path: self.inner.paths.app_overrides.as_deref(),
+            extract: |snap| snap.launcher.app_overrides.clone(),
+            save: AppOverrideStore::save,
+            apply: |launcher, committed| {
+                if launcher.app_overrides == committed {
+                    return false;
+                }
+                launcher.app_overrides = committed;
+                launcher.apply_app_overrides();
+                true
+            },
+        };
+        self.commit_launcher_store(store, update)
+    }
+
     fn update_pins(
         &self,
         update: impl FnOnce(&mut PinStore) -> bool,
@@ -252,31 +331,51 @@ impl ServiceHub {
         &self,
         update: impl FnOnce(&mut PinStore, &crate::MenuTree) -> bool,
     ) -> Result<bool, ServiceError> {
+        let store = StoreAccess {
+            lock: &self.inner.pins_write_lock,
+            write_rev: &self.inner.pins_write_rev,
+            path: self.inner.paths.pins.as_deref(),
+            extract: |snap| snap.launcher.pins.clone(),
+            save: PinStore::save,
+            apply: |launcher, committed| {
+                if launcher.pins == committed {
+                    return false;
+                }
+                launcher.pins = committed;
+                launcher.apply_app_overrides();
+                true
+            },
+        };
+        self.commit_launcher_store(store, |candidate| {
+            let snap = self.snapshot();
+            update(candidate, &snap.launcher.menu_tree)
+        })
+    }
+
+    fn commit_launcher_store<S: Clone + PartialEq>(
+        &self,
+        store: StoreAccess<'_, S>,
+        update: impl FnOnce(&mut S) -> bool,
+    ) -> Result<bool, ServiceError> {
         let notification = {
-            let _guard = self
-                .inner
-                .pins_write_lock
+            let _guard = store
+                .lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut next_pins = {
-                let snap = self.snapshot();
-                let mut candidate = snap.launcher.pins.clone();
-                if !update(&mut candidate, &snap.launcher.menu_tree) {
-                    return Ok(false);
-                }
-                candidate
-            };
-            if let Some(path) = self.inner.paths.pins.as_deref() {
-                next_pins.save(path)?;
+            let mut candidate = (store.extract)(&self.snapshot());
+            if !update(&mut candidate) {
+                return Ok(false);
             }
-            let committed = std::mem::take(&mut next_pins);
+            if let Some(path) = store.path {
+                (store.save)(&candidate, path)?;
+            }
             self.inner.apply_slice_update(|snap| {
-                self.inner.pins_write_rev.fetch_add(1, Ordering::Release);
-                if snap.launcher.pins == committed {
-                    Vec::new()
-                } else {
-                    Arc::make_mut(&mut snap.launcher).pins = committed;
+                store.write_rev.fetch_add(1, Ordering::Release);
+                let launcher = Arc::make_mut(&mut snap.launcher);
+                if (store.apply)(launcher, candidate) {
                     vec![ServiceSlice::Launcher]
+                } else {
+                    Vec::new()
                 }
             })
         };

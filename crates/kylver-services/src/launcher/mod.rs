@@ -5,6 +5,7 @@
 //! and detached launching.
 
 pub mod actions;
+pub mod app_overrides;
 pub mod apps;
 pub mod calculator;
 pub mod command_runner;
@@ -32,6 +33,13 @@ pub use actions::{
     build_command_line_with_env, build_desktop_app_command, build_exec_command,
     build_open_file_command, detect_terminal_command, open_recent_file, parse_exec_argv,
     reap_exited_children, spawn_command_line_with_env, spawn_desktop_app, spawn_exec,
+};
+pub use app_overrides::{
+    APP_OVERRIDES_VERSION, AppColorPreset, AppColorValue, AppIconOverride, AppOverride,
+    AppOverrideStore, EMOJI_ICON_PREFIX, MAX_EMOJI_BYTES, ResolvedAppAppearance,
+    apply_app_overrides_to_menu_tree, custom_emoji_from_icon, default_app_overrides_path,
+    format_hex_rgb, normalize_display_name, normalize_hex_rgb, parse_hex_rgb_bytes,
+    resolve_app_appearance, valid_app_desktop_id, validate_display_name,
 };
 pub use apps::{
     classify_app_badge, load_desktop_apps, load_desktop_apps_from, parse_desktop_file, slugify,
@@ -118,6 +126,7 @@ pub struct LauncherSnapshot {
     pub recent_files_status: RecentFilesStatus,
     /// Persistent user pins (seeded with sensible defaults when `pins.toml` does not exist).
     pub pins: PinStore,
+    pub app_overrides: AppOverrideStore,
     /// Built-in Kylver menu tree populated with apps and bundled theme presets.
     pub menu_tree: MenuTree,
     /// Derived 15-color palette summaries keyed by theme slug (bundled dark/light presets,
@@ -141,6 +150,7 @@ pub struct SearchRequest<'a> {
 pub(crate) struct LoadFromParams<'a, S: AsRef<str>> {
     pub(crate) app_dirs: &'a [PathBuf],
     pub(crate) pins: Option<PinStore>,
+    pub(crate) app_overrides: Option<AppOverrideStore>,
     pub(crate) recent_xbel_path: Option<&'a Path>,
     pub(crate) max_recent: usize,
     pub(crate) windows: &'a [WindowSummary],
@@ -165,6 +175,7 @@ impl LauncherSnapshot {
             recent_files: Vec::new(),
             recent_files_status: RecentFilesStatus::Empty,
             pins: PinStore::default(),
+            app_overrides: AppOverrideStore::default(),
             menu_tree,
             theme_palettes: bundled_theme_palettes(),
             command_history: CommandHistoryStore::default(),
@@ -211,6 +222,7 @@ impl LauncherSnapshot {
         Self::load_from_with_loaded_pins(LoadFromParams {
             app_dirs,
             pins: Some(pins),
+            app_overrides: None,
             recent_xbel_path,
             max_recent,
             windows,
@@ -239,7 +251,9 @@ impl LauncherSnapshot {
             }
             None => PinStore::default(),
         };
-        let menu_tree = build_kylver_menu_tree(&apps, params.theme_names);
+        let app_overrides = params.app_overrides.unwrap_or_default();
+        let mut menu_tree = build_kylver_menu_tree(&apps, params.theme_names);
+        apply_app_overrides_to_menu_tree(&mut menu_tree, &apps, &pins, &app_overrides);
         let mut theme_palettes = BTreeMap::new();
         for name in params.theme_names {
             let slug = name.as_ref();
@@ -253,12 +267,29 @@ impl LauncherSnapshot {
             recent_files,
             recent_files_status,
             pins,
+            app_overrides,
             menu_tree,
             theme_palettes,
             command_history: CommandHistoryStore::default(),
             path_executables: Vec::new(),
             launcher_history: LauncherHistoryStore::in_memory(),
         }
+    }
+
+    #[must_use]
+    pub fn with_app_overrides(mut self, app_overrides: AppOverrideStore) -> Self {
+        self.app_overrides = app_overrides;
+        self.apply_app_overrides();
+        self
+    }
+
+    pub fn apply_app_overrides(&mut self) {
+        apply_app_overrides_to_menu_tree(
+            &mut self.menu_tree,
+            &self.apps,
+            &self.pins,
+            &self.app_overrides,
+        );
     }
 
     /// Attaches theme palette preview summaries (including custom user and system themes) to this

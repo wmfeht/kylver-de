@@ -31,6 +31,9 @@ fn chord(ev: &KeyEvent) -> Chord {
 impl StartMenuState {
     /// Primary keyboard handler invoked from the focused search `text_input`.
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.customize.is_some() {
+            return self.handle_customize_key(ev, tx);
+        }
         if self.query.is_composing() {
             return false;
         }
@@ -246,6 +249,9 @@ impl StartMenuState {
     /// Fallback Rune `on_key` handler invoked when a key arrives while [`QUERY_FIELD_KEY`] does not
     /// yet hold focus (for example, on the very first keypress after showing the panel).
     pub fn handle_fallback_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.customize.is_some() {
+            return self.handle_customize_key(ev, tx);
+        }
         if ev.key == Key::Tab && self.is_on_home_shelf() {
             return false;
         }

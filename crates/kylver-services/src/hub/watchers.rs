@@ -71,6 +71,9 @@ impl ServiceHub {
         if let Some(pins_path) = self.inner.paths.pins.clone() {
             launcher_targets.push(WatchTarget::file(pins_path));
         }
+        if let Some(overrides_path) = self.inner.paths.app_overrides.clone() {
+            launcher_targets.push(WatchTarget::file(overrides_path));
+        }
         if let Some(recent_path) = self.inner.paths.recent_xbel.clone() {
             launcher_targets.push(WatchTarget::file(recent_path));
         }

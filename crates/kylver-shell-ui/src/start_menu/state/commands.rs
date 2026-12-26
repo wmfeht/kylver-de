@@ -4,6 +4,7 @@
 
 use kylver_services::launcher::ResolvedRoute;
 use kylver_shell_core::{ShellAction, ShellDispatcher};
+use rune::Tx;
 use serde_json::{Value, json};
 
 use super::launch_recovery::{LaunchResultPayload, RemoveRecentPayload};
@@ -46,6 +47,12 @@ fn require_json_arg<'a>(action: &str, arg: Option<&'a str>) -> Result<&'a str, S
     arg.ok_or_else(|| format!("launcher `{action}` requires a JSON payload"))
 }
 
+pub struct CommandCall<'a> {
+    pub action: &'a str,
+    pub args: &'a [String],
+    pub dispatcher: &'a ShellDispatcher,
+}
+
 impl StartMenuState {
     /// Handles a relayed `launcher_command` (`toggle`, `show`, `summon`, `close`, `hide`,
     /// `refresh`, `pin`, `unpin`, `clipboard-result`, `status`).
@@ -58,8 +65,23 @@ impl StartMenuState {
         args: &[String],
         dispatcher: &ShellDispatcher,
     ) -> Result<serde_json::Value, String> {
-        let normalized = action.trim().to_ascii_lowercase();
-        let route_arg = args.first().map(String::as_str);
+        self.handle_command_with_tx(
+            CommandCall {
+                action,
+                args,
+                dispatcher,
+            },
+            None,
+        )
+    }
+
+    pub fn handle_command_with_tx(
+        &mut self,
+        call: CommandCall<'_>,
+        tx: Option<&mut Tx>,
+    ) -> Result<serde_json::Value, String> {
+        let normalized = call.action.trim().to_ascii_lowercase();
+        let route_arg = call.args.first().map(String::as_str);
 
         let result = match normalized.as_str() {
             "toggle" | "show" | "summon" => {
@@ -73,6 +95,8 @@ impl StartMenuState {
             // Invalid pin arguments return before draining already queued actions.
             "pin" | "unpin" => Ok(self.pin_command(&normalized, route_arg)?),
             "pin-result" => self.pin_result_command(route_arg),
+            "app-override-result" => self.app_override_result_command(route_arg, tx),
+            "customize" => self.customize_command(route_arg, tx),
             "clipboard-result" => self.clipboard_result_command(route_arg),
             "launch-result" => self.async_result_command("launch-result", route_arg),
             "remove-recent-result" => self.async_result_command("remove-recent-result", route_arg),
@@ -80,7 +104,7 @@ impl StartMenuState {
             other => Err(format!("unknown launcher command `{other}`")),
         };
 
-        self.drain_actions(dispatcher);
+        self.drain_actions(call.dispatcher);
         result
     }
 
@@ -206,6 +230,37 @@ impl StartMenuState {
             self.rollback_failed_pin_save_with(seq, authoritative_pins, err);
         }
         Ok(json!({ "panel_id": START_MENU_ID, "ok": ok }))
+    }
+
+    fn app_override_result_command(
+        &mut self,
+        arg: Option<&str>,
+        tx: Option<&mut Tx>,
+    ) -> Result<Value, String> {
+        let raw = require_json_arg("app-override-result", arg)?;
+        let payload = super::customize::AppOverrideResultPayload::parse(raw)?;
+        let applied = self.apply_app_override_result(&payload, tx);
+        Ok(json!({
+            "panel_id": START_MENU_ID,
+            "ok": payload.ok,
+            "applied": applied,
+        }))
+    }
+
+    fn customize_command(
+        &mut self,
+        arg: Option<&str>,
+        tx: Option<&mut Tx>,
+    ) -> Result<Value, String> {
+        let Some(item_id) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("launcher `customize` requires an item_id argument".to_owned());
+        };
+        let opened = self.open_customize_for_app(item_id, tx);
+        Ok(json!({
+            "panel_id": START_MENU_ID,
+            "item_id": item_id,
+            "opened": opened,
+        }))
     }
 
     fn clipboard_result_command(&mut self, arg: Option<&str>) -> Result<Value, String> {

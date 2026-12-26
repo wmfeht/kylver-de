@@ -16,8 +16,8 @@ use super::empty::{
 use super::{
     ItemIconQuery, PinActionButton, RenderMode, app_icon_tile, apply_row_selection,
     attach_pin_a11y_action, badge_pill, content_viewport, control_surface_fill, inline_pin_button,
-    muted_pill_fill, radius_px, recent_file_icon, resolve_menu_item_icon, scaled_font,
-    short_badge_label, startmenu_bar_look, theme_palette_swatch_el,
+    muted_pill_fill, radius_px, recent_file_icon, scaled_font, short_badge_label,
+    startmenu_bar_look, theme_palette_swatch_el,
 };
 use crate::readable_accent_ink;
 use crate::start_menu::state::{
@@ -766,16 +766,21 @@ impl ListRow<'_> {
             MenuKind::Command => IconName::Terminal,
             MenuKind::RecentFile => recent_file_icon(&item.label, item.icon == "folder"),
             _ => {
-                let icon = resolve_menu_item_icon(ItemIconQuery {
-                    kind: item.kind,
-                    icon_id: &item.icon,
-                    item_id: &item.item_id,
-                    app_id: &item.app_id,
-                    label: &item.label,
-                    is_container,
-                    badge: item.badge,
-                });
-                return app_icon_tile(look, icon, &item.label, active || active_theme);
+                return app_icon_tile(
+                    look,
+                    ItemIconQuery {
+                        kind: item.kind,
+                        icon_id: &item.icon,
+                        item_id: &item.item_id,
+                        app_id: &item.app_id,
+                        label: &item.label,
+                        is_container,
+                        badge: item.badge,
+                        icon_override: item.icon_override.as_deref(),
+                        color_override: item.color_override.as_deref(),
+                    },
+                    active || active_theme,
+                );
             }
         };
         let mut tile = row()

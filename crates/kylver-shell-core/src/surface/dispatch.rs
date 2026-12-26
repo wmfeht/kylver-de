@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, mpsc};
 
-use kylver_services::{RemovedPin, SessionPowerAction};
+use kylver_services::{AppOverride, RemovedPin, SessionPowerAction};
 
 use super::{DpmsMode, KeyboardMode, LogicalRect};
 
@@ -93,6 +93,15 @@ pub enum ShellAction {
         item_id: String,
         target_id: String,
         after: bool,
+    },
+    SetAppOverride {
+        desktop_id: String,
+        override_value: AppOverride,
+        generation: u64,
+    },
+    ClearAppOverride {
+        desktop_id: String,
+        generation: u64,
     },
     /// Apply a named bundled theme preset locally in `ServiceHub`.
     ApplyThemePreset(String),

@@ -4,8 +4,8 @@ use crate::host::config_health::ConfigFileKind;
 use crate::host::{HostResult, LauncherReloadStatus, LiveSettingsHost, PinnedItemSummary};
 use kylver_protocol::ipc::{BarAction, ControlRequest, ControlResponse, LauncherAction};
 use kylver_services::{
-    CommandHistoryStore, PinStore, ShellConfig, build_kylver_menu_tree, bundled_preset_names,
-    ensure_reload_theme_item,
+    AppOverrideStore, CommandHistoryStore, PinStore, ShellConfig, apply_app_overrides_to_menu_tree,
+    build_kylver_menu_tree, bundled_preset_names, ensure_reload_theme_item,
 };
 use kylver_tokens::ThemeTone;
 
@@ -58,15 +58,25 @@ pub(in crate::host) fn save_theme_variant(
 
 pub(in crate::host) fn pinned_items(host: &LiveSettingsHost) -> Vec<PinnedItemSummary> {
     let apps = super::autostart::list_installed_apps(host);
+    let overrides = host
+        .service_paths
+        .app_overrides
+        .as_deref()
+        .map(AppOverrideStore::load_or_default)
+        .unwrap_or_default();
+    let store = PinStore::load_effective(host.service_paths.pins.as_deref(), &apps);
     let mut tree = build_kylver_menu_tree(&apps, bundled_preset_names());
     ensure_reload_theme_item(&mut tree);
-    let store = PinStore::load_effective(host.service_paths.pins.as_deref(), &apps);
+    apply_app_overrides_to_menu_tree(&mut tree, &apps, &store, &overrides);
     store
-        .resolve_entries(&tree)
+        .resolve_entries_with_overrides(&tree, &overrides)
         .into_iter()
         .map(|pin| PinnedItemSummary {
             id: pin.id,
             label: pin.label,
+            original_label: pin.original_label,
+            icon_override: pin.icon_override,
+            color_override: pin.color_override,
             folder_id: pin.folder_id,
             folder_name: pin.folder_name,
             available: pin.available,

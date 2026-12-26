@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ServiceError;
 use crate::config::{kylver_config_dir, write_file_atomic};
+use crate::launcher::app_overrides::{AppOverrideStore, normalize_display_name};
 use crate::launcher::apps::slugify;
 use crate::launcher::model::{DesktopApp, MenuKind, MenuTree};
 
@@ -94,6 +95,9 @@ pub use super::pin_slots::{
 pub struct ResolvedPin {
     pub id: String,
     pub label: String,
+    pub original_label: Option<String>,
+    pub icon_override: Option<String>,
+    pub color_override: Option<String>,
     pub folder_id: Option<String>,
     pub folder_name: Option<String>,
     pub available: bool,
@@ -247,7 +251,37 @@ impl PinStore {
     }
 
     #[must_use]
+    pub fn label_for(&self, id: &str) -> Option<&str> {
+        for entry in &self.entries {
+            match entry {
+                PinEntry::Item {
+                    id: existing,
+                    label,
+                } if existing == id => {
+                    return label.as_deref();
+                }
+                PinEntry::Folder { items, .. } => {
+                    if let Some(child) = items.iter().find(|c| c.id == id) {
+                        return child.label.as_deref();
+                    }
+                }
+                PinEntry::Item { .. } => {}
+            }
+        }
+        None
+    }
+
+    #[must_use]
     pub fn resolve_entries(&self, tree: &MenuTree) -> Vec<ResolvedPin> {
+        self.resolve_entries_with_overrides(tree, &AppOverrideStore::default())
+    }
+
+    #[must_use]
+    pub fn resolve_entries_with_overrides(
+        &self,
+        tree: &MenuTree,
+        overrides: &AppOverrideStore,
+    ) -> Vec<ResolvedPin> {
         let mut next_slot = 1usize;
         let mut out = Vec::new();
         for entry in &self.entries {
@@ -255,6 +289,7 @@ impl PinStore {
                 PinEntry::Item { id, label } => {
                     out.push(resolve_pin_item(
                         tree,
+                        overrides,
                         PinRef {
                             id,
                             custom_label: label.as_deref(),
@@ -273,6 +308,7 @@ impl PinStore {
                     for child in items {
                         out.push(resolve_pin_item(
                             tree,
+                            overrides,
                             PinRef {
                                 id: &child.id,
                                 custom_label: child.label.as_deref(),
@@ -963,16 +999,39 @@ struct PinRef<'a> {
     folder: Option<(&'a str, &'a str)>,
 }
 
-fn resolve_pin_item(tree: &MenuTree, pin: PinRef<'_>, next_slot: &mut usize) -> ResolvedPin {
+fn resolve_pin_item(
+    tree: &MenuTree,
+    overrides: &AppOverrideStore,
+    pin: PinRef<'_>,
+    next_slot: &mut usize,
+) -> ResolvedPin {
     let menu_entry = tree.get(pin.id);
     let available = menu_entry.is_some();
-    let label = pin
-        .custom_label
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    let app_override = menu_entry
+        .filter(|entry| entry.kind == MenuKind::App)
+        .and_then(|entry| overrides.get(&entry.app_id));
+    let app_display_name =
+        app_override.and_then(|ov| normalize_display_name(ov.display_name.as_deref()));
+    let pin_label = normalize_display_name(pin.custom_label);
+    let label = app_display_name
+        .or(pin_label)
         .or_else(|| menu_entry.map(|entry| entry.label.clone()))
         .unwrap_or_else(|| format_unresolved_pin_label(pin.id));
+    let original_label = menu_entry
+        .filter(|entry| entry.kind == MenuKind::App)
+        .map(|entry| {
+            if entry.original_label.is_empty() {
+                entry.label.clone()
+            } else {
+                entry.original_label.clone()
+            }
+        });
+    let icon_override = app_override
+        .and_then(|ov| ov.icon.clone())
+        .or_else(|| menu_entry.and_then(|entry| entry.icon_override.clone()));
+    let color_override = app_override
+        .and_then(|ov| ov.color.clone())
+        .or_else(|| menu_entry.and_then(|entry| entry.color_override.clone()));
     let shortcut_slot = if available {
         let slot = (*next_slot <= MAX_PIN_SHORTCUT_SLOTS).then_some(*next_slot as u8);
         *next_slot += 1;
@@ -983,6 +1042,9 @@ fn resolve_pin_item(tree: &MenuTree, pin: PinRef<'_>, next_slot: &mut usize) -> 
     ResolvedPin {
         id: pin.id.to_owned(),
         label,
+        original_label,
+        icon_override,
+        color_override,
         folder_id: pin.folder.map(|(fid, _)| fid.to_owned()),
         folder_name: pin.folder.map(|(_, fname)| fname.to_owned()),
         available,
@@ -1199,6 +1261,9 @@ mod tests {
             ResolvedPin {
                 id: "apps.missing-app".to_owned(),
                 label: "Missing App".to_owned(),
+                original_label: None,
+                icon_override: None,
+                color_override: None,
                 folder_id: None,
                 folder_name: None,
                 available: false,
@@ -1207,6 +1272,9 @@ mod tests {
             ResolvedPin {
                 id: "apps.app-1".to_owned(),
                 label: "Custom One".to_owned(),
+                original_label: Some("App 1".to_owned()),
+                icon_override: None,
+                color_override: None,
                 folder_id: None,
                 folder_name: None,
                 available: true,
@@ -1215,6 +1283,9 @@ mod tests {
             ResolvedPin {
                 id: "apps.gone-in-folder".to_owned(),
                 label: "Old Tool".to_owned(),
+                original_label: None,
+                icon_override: None,
+                color_override: None,
                 folder_id: Some("folder.work".to_owned()),
                 folder_name: Some("Work".to_owned()),
                 available: false,
@@ -1223,6 +1294,9 @@ mod tests {
             ResolvedPin {
                 id: "apps.app-2".to_owned(),
                 label: "App 2".to_owned(),
+                original_label: Some("App 2".to_owned()),
+                icon_override: None,
+                color_override: None,
                 folder_id: Some("folder.work".to_owned()),
                 folder_name: Some("Work".to_owned()),
                 available: true,

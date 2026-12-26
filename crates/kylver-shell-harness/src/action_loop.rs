@@ -253,7 +253,9 @@ impl HarnessActionLoop {
             | UnpinItem(_)
             | RestorePin(_)
             | MovePin { .. }
-            | ReorderPin { .. }) => apply_pin_action(hub, pin),
+            | ReorderPin { .. }
+            | SetAppOverride { .. }
+            | ClearAppOverride { .. }) => apply_pin_action(hub, pin),
             other => self.apply_compositor_or_noop(other, hub),
         }
     }
@@ -367,9 +369,13 @@ fn action_to_json(action: &ShellAction) -> Value {
         launch @ (LaunchApp { .. } | OpenFile(_) | RemoveRecentFile(_) | AnnotateScreenshot(_)) => {
             file_action_json(launch)
         }
-        pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_) | MovePin { .. } | ReorderPin { .. }) => {
-            pin_action_json(pin)
-        }
+        pin @ (PinItem(_)
+        | UnpinItem(_)
+        | RestorePin(_)
+        | MovePin { .. }
+        | ReorderPin { .. }
+        | SetAppOverride { .. }
+        | ClearAppOverride { .. }) => pin_action_json(pin),
         SetNightLight { .. }
         | SetDpms { .. }
         | RequestLock
@@ -623,6 +629,16 @@ fn apply_pin_action(hub: &ServiceHub, action: ShellAction) {
         } => {
             let _ = hub.reorder_pin(&item_id, &target_id, after);
         }
+        ShellAction::SetAppOverride {
+            desktop_id,
+            override_value,
+            ..
+        } => {
+            let _ = hub.set_app_override(&desktop_id, override_value);
+        }
+        ShellAction::ClearAppOverride { desktop_id, .. } => {
+            let _ = hub.clear_app_override(&desktop_id);
+        }
         _ => unreachable!("only pin actions are routed here"),
     }
 }
@@ -652,6 +668,24 @@ fn pin_action_json(action: &ShellAction) -> Value {
             "id": item_id,
             "target_id": target_id,
             "after": after,
+        }),
+        ShellAction::SetAppOverride {
+            desktop_id,
+            override_value,
+            generation,
+        } => json!({
+            "kind": "SetAppOverride",
+            "desktop_id": desktop_id,
+            "override_value": override_value,
+            "generation": generation,
+        }),
+        ShellAction::ClearAppOverride {
+            desktop_id,
+            generation,
+        } => json!({
+            "kind": "ClearAppOverride",
+            "desktop_id": desktop_id,
+            "generation": generation,
         }),
         _ => unreachable!("only pin actions are routed here"),
     }

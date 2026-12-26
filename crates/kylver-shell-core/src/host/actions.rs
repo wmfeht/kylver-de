@@ -49,6 +49,9 @@ impl<T: HostTransport> HostRuntime<T> {
             | RestorePin(_)
             | MovePin { .. }
             | ReorderPin { .. }) => self.pin_action(pin),
+            override_action @ (SetAppOverride { .. } | ClearAppOverride { .. }) => {
+                self.app_override_action(override_action)
+            }
             ApplyThemePreset(preset) => self.apply_preset(&preset),
             OpenModal { modal_id, args } => self.open_modal(modal_id, args),
             OpenSettings(page) => self.open_settings(page),
@@ -195,6 +198,38 @@ impl<T: HostTransport> HostRuntime<T> {
             _ => unreachable!("only pin actions are routed here"),
         };
         self.report_pin_result(op, result);
+    }
+
+    fn app_override_action(&mut self, action: ShellAction) {
+        let outcome = match action {
+            ShellAction::SetAppOverride {
+                desktop_id,
+                override_value,
+                generation,
+            } => {
+                let result = self.hub.set_app_override(&desktop_id, override_value);
+                super::launcher::AppOverrideOutcome {
+                    op: "set",
+                    desktop_id,
+                    generation,
+                    result,
+                }
+            }
+            ShellAction::ClearAppOverride {
+                desktop_id,
+                generation,
+            } => {
+                let result = self.hub.clear_app_override(&desktop_id);
+                super::launcher::AppOverrideOutcome {
+                    op: "clear",
+                    desktop_id,
+                    generation,
+                    result,
+                }
+            }
+            _ => unreachable!("only app override actions are routed here"),
+        };
+        self.report_app_override_result(outcome);
     }
 
     fn toggle_panel(&mut self, id: &str) {
