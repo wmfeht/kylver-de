@@ -11,6 +11,16 @@ use crate::{
     RecentFilesStatus, RemovedPin, ServiceError, ThemePaletteSummary, scan_path_executables_from,
 };
 
+fn is_shelf_blocked(pins: &PinStore, tree: &crate::MenuTree, item_id: &str) -> bool {
+    if pins.is_pinned(item_id) {
+        return false;
+    }
+    if tree.get(item_id).is_none() {
+        return false;
+    }
+    !pins.can_pin_on_shelf(tree)
+}
+
 impl ServiceHubInner {
     pub(super) fn refresh_launcher(&self) {
         let _ = self.refresh_launcher_with_report();
@@ -293,12 +303,24 @@ impl ServiceHub {
             return Ok(false);
         }
         let mut now_pinned = false;
+        let mut shelf_full = false;
 
-        self.update_pins(|pins| {
+        self.update_pins_checked(|pins, tree| {
+            if is_shelf_blocked(pins, tree, trimmed) {
+                shelf_full = true;
+                return false;
+            }
             let before = pins.is_pinned(trimmed);
             now_pinned = pins.toggle(trimmed);
             now_pinned != before
         })?;
+        if shelf_full {
+            return Err(ServiceError::Config(format!(
+                "Pin shelf is full ({}/{}). Unpin an item to add another.",
+                crate::MAX_PIN_SHORTCUT_SLOTS,
+                crate::MAX_PIN_SHORTCUT_SLOTS
+            )));
+        }
         Ok(now_pinned)
     }
 

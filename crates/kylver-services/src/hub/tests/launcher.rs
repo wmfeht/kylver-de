@@ -42,3 +42,53 @@ fn refresh_launcher_with_malformed_pins_preserves_existing_pins() {
     );
     assert_eq!(hub.snapshot().launcher.pins, expected_pins);
 }
+
+#[test]
+fn toggle_pin_enforces_shelf_capacity_and_allows_unpinning_when_full() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let paths = ServicePaths::in_dir(tmp.path());
+    let app_dir = paths.app_dirs[0].clone();
+    let pins_path = paths.pins.clone().expect("pins path");
+    fs::create_dir_all(&app_dir).expect("mkdir apps");
+    fs::create_dir_all(pins_path.parent().expect("pins parent")).expect("mkdir pins parent");
+    fs::write(&pins_path, "version = 2\nentries = []\n").expect("write empty pins");
+    for n in 1..=11 {
+        fs::write(
+            app_dir.join(format!("app-{n}.desktop")),
+            format!("[Desktop Entry]\nType=Application\nName=App {n}\nExec=app-{n}\n"),
+        )
+        .expect("write desktop entry");
+    }
+
+    let hub = ServiceHub::with_paths(paths);
+    let report = hub.refresh_launcher_with_report();
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+
+    let item_ids: Vec<String> = (1..=11).map(|n| format!("apps.app-{n}")).collect();
+    for id in &item_ids[..10] {
+        assert!(hub.pin_item(id).expect("pin within capacity"));
+    }
+    let eleventh = &item_ids[10];
+    let err = hub
+        .toggle_pin(eleventh)
+        .expect_err("11th available pin must be rejected");
+    assert!(
+        matches!(err, ServiceError::Config(ref msg) if msg.contains("Pin shelf is full (10/10)")),
+        "unexpected error: {err:?}"
+    );
+    assert!(!hub.snapshot().launcher.pins.is_pinned(eleventh));
+    let persisted = PinStore::load(&pins_path).expect("load pins.toml");
+    assert!(!persisted.is_pinned(eleventh));
+    assert_eq!(persisted.entries().len(), 10);
+
+    assert!(
+        !hub.toggle_pin(&item_ids[9])
+            .expect("unpinning while full must succeed")
+    );
+    assert!(!hub.snapshot().launcher.pins.is_pinned(&item_ids[9]));
+    assert!(
+        hub.toggle_pin(eleventh)
+            .expect("pinning after freeing a slot must succeed")
+    );
+    assert!(hub.snapshot().launcher.pins.is_pinned(eleventh));
+}

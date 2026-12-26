@@ -388,6 +388,9 @@ fn selection_distinguishes_identical_item_ids_by_provider_id() {
     let mut menu = MenuPanel::visible(state);
     menu.panel.on_keyboard_enter();
     menu.type_text("dup");
+    assert_eq!(menu.state().search_rows.len(), 2);
+    assert_eq!(menu.state().search_rows[0].row.provider_id, "ext.alpha");
+    assert_eq!(menu.state().search_rows[1].row.provider_id, "ext.beta");
     menu.press(Key::Down);
     assert_eq!(
         menu.state()
@@ -395,17 +398,17 @@ fn selection_distinguishes_identical_item_ids_by_provider_id() {
             .expect("expected selected search row")
             .row
             .provider_id,
-        "ext.alpha"
+        "ext.beta"
     );
 
-    let mut only_beta = ProviderRegistry::new();
-    only_beta.register(Arc::new(DuplicateIdProvider {
-        id: "ext.beta",
-        window_id: 902,
-        label: "Beta",
-        score: 20,
+    let mut only_alpha = ProviderRegistry::new();
+    only_alpha.register(Arc::new(DuplicateIdProvider {
+        id: "ext.alpha",
+        window_id: 901,
+        label: "Alpha",
+        score: 10,
     }));
-    menu.update(|s| s.set_provider_registry(only_beta));
+    menu.update(|s| s.set_provider_registry(only_alpha));
     menu.frame(FRAME);
 
     assert!(menu.state().active_selection_invalidated());
@@ -414,7 +417,7 @@ fn selection_distinguishes_identical_item_ids_by_provider_id() {
         menu.state()
             .status_hint
             .as_deref()
-            .is_some_and(|h| h.contains("Alpha"))
+            .is_some_and(|h| h.contains("Beta"))
     );
     assert_no_selected_a11y(&mut menu);
     menu.press(Key::Enter);

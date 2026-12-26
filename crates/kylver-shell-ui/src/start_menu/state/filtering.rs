@@ -363,11 +363,19 @@ fn group_results(raw: Vec<DisplayRow>) -> Vec<SearchRow> {
     let mut calculator = Vec::new();
     let mut command = Vec::new();
     let mut regular = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_app_ids = std::collections::HashSet::new();
+    let mut seen_provider_ids = std::collections::HashSet::new();
 
     for row in raw {
-        if !row.item_id.is_empty() && !seen_ids.insert(row.item_id.clone()) {
-            continue;
+        if !row.item_id.is_empty() {
+            let is_new = if row.kind == MenuKind::App {
+                seen_app_ids.insert(row.item_id.clone())
+            } else {
+                seen_provider_ids.insert((row.provider_id.clone(), row.item_id.clone()))
+            };
+            if !is_new {
+                continue;
+            }
         }
         let section = SearchSection::for_row(&row);
         let entry = SearchRow { section, row };

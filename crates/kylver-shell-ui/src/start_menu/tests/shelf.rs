@@ -770,6 +770,35 @@ fn shelf_tiles_fit_unclipped_at_font_scale_1_5() {
 }
 
 #[test]
+fn search_panel_height_scales_row_height_with_font_scale() {
+    let look = KylverLook {
+        base_font_size: 18.0,
+        ..KylverLook::default()
+    };
+    let scale = look.font_scale();
+    assert!((scale - 1.5).abs() < 0.01);
+
+    let mut menu = visible_shelf(n_pins_launcher(0, 12), look);
+    menu.type_text("App");
+    menu.frame(FRAME);
+    assert!(menu.state().search_rows.len() >= SEARCH_MAX_VISIBLE_ROWS);
+
+    let row_h = (SEARCH_ROW_HEIGHT * scale).round();
+    let expected_rows_h = SEARCH_MAX_VISIBLE_ROWS as f32 * row_h
+        + (SEARCH_MAX_VISIBLE_ROWS - 1) as f32 * SEARCH_ROW_GAP
+        + 16.0;
+    let expected_h = 4.0
+        + (SHELF_HEADER_HEIGHT * scale).round()
+        + expected_rows_h
+        + (SHELF_FOOTER_HEIGHT * scale).round();
+    assert!(
+        (menu.state().desired_panel_height(1080.0) - expected_h).abs() < 0.5,
+        "expected scaled search height {expected_h}, got {}",
+        menu.state().desired_panel_height(1080.0)
+    );
+}
+
+#[test]
 fn rapid_pin_edits_rollback_in_order_and_ignore_stale_host_results() {
     let mut menu = visible_shelf(n_pins_launcher(4, 8), KylverLook::default());
     // Two consecutive edits: pin app-5, then reorder app-1 after app-2.

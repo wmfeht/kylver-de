@@ -669,7 +669,8 @@ impl StartMenuState {
             let rows_h = if self.search_rows.is_empty() {
                 shelf_tile_height_for_scale(scale) + 24.0
             } else {
-                visible_rows as f32 * SEARCH_ROW_HEIGHT
+                let row_h = (SEARCH_ROW_HEIGHT * scale).round();
+                visible_rows as f32 * row_h
                     + visible_rows.saturating_sub(1) as f32 * SEARCH_ROW_GAP
                     + 16.0
             };
