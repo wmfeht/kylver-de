@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -27,7 +26,6 @@ const HARNESS_KEYS: &[&str] = &["scenario", "fixture", "fault", "tick", "host"];
 pub struct Session {
     reserved: Option<String>,
     proof: Option<crate::sandbox::Proof>,
-    client: Option<UnixStream>,
     live: Option<LiveSession>,
     deadline: Instant,
     opened: bool,
@@ -42,7 +40,6 @@ impl Session {
         Self {
             reserved: None,
             proof: None,
-            client: None,
             live: None,
             deadline,
             opened: false,
@@ -51,10 +48,6 @@ impl Session {
             history: mutations::History::new(),
             images: images::ImageStore::new(),
         }
-    }
-
-    pub fn set_client(&mut self, client: Option<UnixStream>) {
-        self.client = client;
     }
 
     pub fn reserved(deadline: Instant, id: String, proof: Option<crate::sandbox::Proof>) -> Self {

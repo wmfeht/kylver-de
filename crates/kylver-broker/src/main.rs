@@ -183,10 +183,9 @@ fn handle_frame(
 fn serve_session(
     mut stream: &UnixStream,
     deadline: Instant,
-    mut session: Session,
+    session: Session,
     owner: Option<&UnixStream>,
 ) -> Result<()> {
-    session.set_client(stream.try_clone().ok());
     let mut ctx = SessionLoop { session, owner };
     let mut can_mint = owner.is_none();
     let mut reader = BufReader::new(Reader {
