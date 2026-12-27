@@ -6,22 +6,29 @@ use kylver_kit::{IconName, KylverLook};
 use kylver_protocol::ipc::{HdrSaveScope, WindowSummary};
 use kylver_services::DesktopApp;
 use kylver_tokens::hdr::WindowHdrRule;
-use rune::{Color, Cursor, El, col, el, row, text};
+use rune::{
+    Color, Cursor, El, Key, KeyEvent, TextEdit, TextStyle, Tx, col, el, row, text, text_input,
+};
 use rune_kit::headless::Disclosure;
 
 use super::hdr_window_drawers::{rule_override_drawer, session_window_drawer};
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, RowSpec, action_button, badge_pill, choice_menu,
-    danger_action_button, group_card, keyed_draft_text_field, option_row, row_desc_font,
-    row_title_font, search_field, switch_control, switch_row,
+    BadgeTone, ChoiceOption, ChoiceSpec, action_button, badge_pill, card_surface, choice_menu,
+    compact_font, control_border, danger_action_button, group_card, option_row, panel_border,
+    readable_body_ink, readable_danger_ink, row_desc_font, row_title_font, scaled_font,
+    search_field, small_medium_font, switch_control,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::state::{HDR_DRAFT_APP_ID_EDIT_KEY, HDR_DRAFT_APP_ID_FIELD_KEY, SettingsState};
+
+const HDR_DRAFT_TITLE_EDIT_KEY: &str = "hdr-draft-title";
+const HDR_DRAFT_LABEL_EDIT_KEY: &str = "hdr-draft-label";
+const HDR_DRAFT_SCOPE_KEY: &str = "hdr-draft-scope-output";
 
 const WINDOWS_TOOLBAR_META: SearchMeta = SearchMeta::new(
     "hdr-windows-toolbar",
     "Per-Window HDR Profiles",
-    "Filter window profiles. + Add Window Profile. Open hdr.toml in Editor. Live Popover: Mod+H.",
+    "Filter window profiles. Add Window Profile. Open hdr.toml in Editor. Live Popover: Mod+H.",
     "hdr per-window profiles rules overrides session app title editor mod+h",
 );
 const ADD_INSTALLED_APP_META: SearchMeta = SearchMeta::new(
@@ -32,9 +39,9 @@ const ADD_INSTALLED_APP_META: SearchMeta = SearchMeta::new(
 );
 const ADD_OUTPUT_SCOPED_META: SearchMeta = SearchMeta::new(
     "hdr-draft-scope-output",
-    "Output-scoped rule",
+    "Only on this display",
     "Scope this rule to the currently selected display.",
-    "hdr window profile app id glob optional title matcher optional display label create profile cancel quick-add open windows",
+    "hdr window profile app id glob required optional window title display label create profile cancel quick-add open windows only on this display",
 );
 
 fn add_profile_matches(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -122,6 +129,7 @@ fn append_matching_session_windows(
 pub(super) fn windows_section(
     state: &SettingsState,
     query: &SearchQuery,
+    compact: bool,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     if !matches_query(state, query) {
@@ -131,12 +139,7 @@ pub(super) fn windows_section(
     let window_filter = state.hdr_windows_query.text.trim().to_ascii_lowercase();
     let mut rows = vec![Some(toolbar_row(state, look))];
     if state.hdr_add_profile_open {
-        rows.push(Some(add_profile_panel(
-            state,
-            look,
-            &state.hdr_installed_apps,
-            menu_layer,
-        )));
+        rows.push(Some(add_profile_panel(state, look, compact, menu_layer)));
     }
     let matched_rules = append_matching_rules(state, look, &window_filter, &mut rows);
     let matched_windows = append_matching_session_windows(state, look, &window_filter, &mut rows);
@@ -159,12 +162,12 @@ fn toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
     let add_btn = action_button(
         look,
         "hdr-windows-add-btn".to_owned(),
-        "+ Add Window Profile",
+        "Add Window Profile",
         Some(IconName::Plus),
         true,
         false,
-        |s, _| {
-            s.toggle_hdr_add_profile();
+        |s, tx| {
+            s.toggle_hdr_add_profile_tx(tx);
         },
     );
     let edit_btn = action_button(
@@ -234,49 +237,323 @@ fn open_window_quick_add_row(state: &SettingsState, look: &KylverLook, win: &Win
         ))
 }
 
+struct DraftFieldSpec<'a> {
+    edit_key: &'static str,
+    label: &'a str,
+    requirement: &'a str,
+    placeholder: &'a str,
+    error: Option<&'static str>,
+    validate_on_blur: bool,
+}
+
+fn form_heading_font(look: &KylverLook) -> TextStyle {
+    scaled_font(
+        look,
+        TextStyle {
+            size: 14.0,
+            weight: 700.0,
+            ..look.ty.heading
+        },
+    )
+}
+
+fn input_well_fill(look: &KylverLook) -> Color {
+    look.kit.c.bg_base
+}
+
+fn scope_subtitle(state: &SettingsState) -> String {
+    let Some(connector) = state.selected_display_connector.as_deref() else {
+        return "No display selected".to_owned();
+    };
+    crate::display_identity::display_identity_for(&state.display_draft_outputs, connector)
+        .map_or_else(
+            || connector.to_owned(),
+            |id| format!("{} \u{00B7} {}", id.name, id.connector),
+        )
+}
+
 fn add_profile_scope_row(state: &SettingsState, look: &KylverLook) -> El {
-    let scope_desc = state.selected_display_connector.as_deref().map_or_else(
-        || "Scope this rule to the currently selected display.".to_owned(),
-        |name| {
-            let label =
-                crate::display_identity::format_display_label(&state.display_draft_outputs, name);
-            format!("Scope this rule strictly to {label}.")
+    let c = &look.kit.c;
+    let well_fill = input_well_fill(look);
+    let title_ink = readable_body_ink(look, well_fill, Color::TRANSPARENT, c.text_strong);
+    let sub_ink = readable_body_ink(look, well_fill, Color::TRANSPARENT, c.text_muted);
+    let subtitle = scope_subtitle(state);
+
+    row()
+        .key(format!("settings-row-{HDR_DRAFT_SCOPE_KEY}"))
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(12.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(well_fill)
+        .child(look.icon_el(IconName::Monitor, 16.0, sub_ink))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Only on this display")
+                        .font(row_title_font(look))
+                        .color(title_ink),
+                )
+                .child(
+                    text(subtitle)
+                        .font(row_desc_font(look))
+                        .color(sub_ink)
+                        .truncate(),
+                ),
+        )
+        .child(switch_control(
+            look,
+            format!("settings-switch-{HDR_DRAFT_SCOPE_KEY}"),
+            "Only on this display",
+            state.hdr_draft_output_scoped,
+            false,
+            |s, on, _| s.hdr_draft_output_scoped = on,
+        ))
+}
+
+fn field_label_row(look: &KylverLook, surface: Color, label: &str, requirement: &str) -> El {
+    let c = &look.kit.c;
+    let label_ink = readable_body_ink(look, surface, Color::TRANSPARENT, c.text_strong);
+    let req_ink = readable_body_ink(look, surface, Color::TRANSPARENT, c.text_muted);
+    row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            text(label.to_owned())
+                .font(row_title_font(look))
+                .color(label_ink),
+        )
+        .child(
+            text(requirement.to_owned())
+                .font(row_desc_font(look))
+                .color(req_ink),
+        )
+}
+
+fn draft_input_frame(look: &KylverLook, focused: bool, has_error: bool, input: El) -> El {
+    let c = &look.kit.c;
+    let border_color = if has_error {
+        c.danger.border
+    } else if focused {
+        c.border_focus
+    } else {
+        control_border(look)
+    };
+    let mut frame = row()
+        .w_full()
+        .min_w(0.0)
+        .h(36.0)
+        .px(12.0)
+        .items_center()
+        .radius(look.round(6.0))
+        .fill(input_well_fill(look))
+        .border(1.0, border_color)
+        .child(input);
+    if focused {
+        frame = frame.outline(2.0, 1.0, c.border_focus);
+    }
+    frame
+}
+
+fn inline_error_row(look: &KylverLook, surface: Color, err_msg: &'static str) -> El {
+    let err_ink = readable_danger_ink(look, surface, look.kit.c.danger.fg);
+    row()
+        .key("hdr-draft-app-id-error")
+        .role("alert")
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(look.icon_el(IconName::Warning, 13.0, err_ink))
+        .child(
+            text(err_msg)
+                .font(row_desc_font(look))
+                .color(err_ink)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+        )
+}
+
+fn build_draft_input(look: &KylverLook, edit: &TextEdit, spec: &DraftFieldSpec<'_>) -> El {
+    let edit_key = spec.edit_key;
+    let kit = &look.kit;
+    let c = &kit.c;
+    let placeholder_ink = readable_body_ink(
+        look,
+        input_well_fill(look),
+        Color::TRANSPARENT,
+        c.text_muted,
+    );
+    let mut input = text_input(edit, compact_font(look))
+        .single_line()
+        .key(format!("settings-text-{edit_key}"))
+        .label(spec.label.to_owned())
+        .placeholder(spec.placeholder.to_owned(), placeholder_ink)
+        .color(c.text_strong)
+        .caret(c.text_accent, kit.selection())
+        .spellcheck(false)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .on_edit(move |s: &mut SettingsState| {
+            s.draft_edits
+                .entry(edit_key.to_owned())
+                .or_insert_with(|| TextEdit::new(""))
+        })
+        .on_input_key(|s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Enter {
+                s.add_custom_hdr_profile_tx(tx);
+                return true;
+            }
+            false
+        });
+    if let Some(err_msg) = spec.error {
+        input = input.description(err_msg.to_owned());
+    }
+    if spec.validate_on_blur {
+        input = input
+            .on_input_change(|s: &mut SettingsState, _tx: &mut Tx| {
+                s.sync_hdr_draft_app_id_error();
+            })
+            .on_focus_change(|s: &mut SettingsState, now_focused: bool, _tx: &mut Tx| {
+                if !now_focused && s.hdr_add_profile_open {
+                    let _ = s.validate_hdr_draft_app_id();
+                }
+            });
+    }
+    input
+}
+
+fn draft_field_el(
+    state: &SettingsState,
+    look: &KylverLook,
+    surface: Color,
+    spec: DraftFieldSpec<'_>,
+) -> El {
+    let fallback = TextEdit::new("");
+    let edit = state.draft_edits.get(spec.edit_key).unwrap_or(&fallback);
+    let input = build_draft_input(look, edit, &spec);
+    let mut field = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(field_label_row(look, surface, spec.label, spec.requirement))
+        .child(draft_input_frame(
+            look,
+            edit.focused,
+            spec.error.is_some(),
+            input,
+        ));
+    if spec.edit_key == HDR_DRAFT_APP_ID_EDIT_KEY {
+        field = field.key(HDR_DRAFT_APP_ID_FIELD_KEY);
+    }
+    if let Some(err_msg) = spec.error {
+        field = field.child(inline_error_row(look, surface, err_msg));
+    }
+    field
+}
+
+fn optional_fields_group(
+    state: &SettingsState,
+    look: &KylverLook,
+    compact: bool,
+    surface: Color,
+) -> El {
+    let title_field = draft_field_el(
+        state,
+        look,
+        surface,
+        DraftFieldSpec {
+            edit_key: HDR_DRAFT_TITLE_EDIT_KEY,
+            label: "Window title",
+            requirement: "Optional",
+            placeholder: "Match part of a title",
+            error: None,
+            validate_on_blur: false,
         },
     );
-    switch_row(
+    let label_field = draft_field_el(
+        state,
         look,
-        RowSpec {
-            description: &scope_desc,
-            ..ADD_OUTPUT_SCOPED_META.row_spec()
+        surface,
+        DraftFieldSpec {
+            edit_key: HDR_DRAFT_LABEL_EDIT_KEY,
+            label: "Display label",
+            requirement: "Optional",
+            placeholder: "Name this profile",
+            error: None,
+            validate_on_blur: false,
         },
-        state.hdr_draft_output_scoped,
-        |s, on, _| s.hdr_draft_output_scoped = on,
-    )
+    );
+
+    if compact {
+        col()
+            .key("hdr-draft-optional-fields")
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .child(title_field)
+            .child(label_field)
+    } else {
+        row()
+            .key("hdr-draft-optional-fields")
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .items_start()
+            .child(el().grow(1.0).shrink().min_w(0.0).child(title_field))
+            .child(el().grow(1.0).shrink().min_w(0.0).child(label_field))
+    }
 }
 
 fn add_profile_panel(
     state: &SettingsState,
     look: &KylverLook,
-    installed_apps: &[DesktopApp],
+    compact: bool,
     menu_layer: &mut Vec<El>,
 ) -> El {
+    let installed_apps = &state.hdr_installed_apps;
+    let surface = card_surface(look);
+    let c = &look.kit.c;
+    let heading_ink = readable_body_ink(look, surface, Color::TRANSPARENT, c.text_strong);
     let mut panel = col()
         .key("hdr-add-profile-panel")
         .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(10.0)
-        .fill(look.kit.alpha(look.kit.c.bg_accent, 0.06));
+        .min_w(0.0)
+        .px(20.0)
+        .py(18.0)
+        .gap(16.0)
+        .child(
+            text("New HDR window profile")
+                .key("hdr-add-profile-heading")
+                .font(form_heading_font(look))
+                .color(heading_ink),
+        );
 
     if !state.hdr.open_windows.is_empty() {
-        panel = panel.child(
+        let mut quick_add = col().w_full().gap(8.0).child(
             text("Quick-add from open windows")
                 .font(row_desc_font(look))
-                .color(look.kit.c.text_muted),
+                .color(readable_body_ink(
+                    look,
+                    surface,
+                    Color::TRANSPARENT,
+                    c.text_muted,
+                )),
         );
         for win in &state.hdr.open_windows {
-            panel = panel.child(open_window_quick_add_row(state, look, win));
+            quick_add = quick_add.child(open_window_quick_add_row(state, look, win));
         }
+        panel = panel.child(quick_add);
     }
 
     if !installed_apps.is_empty() {
@@ -289,57 +566,111 @@ fn add_profile_panel(
     }
 
     panel
-        .child(keyed_draft_text_field(
+        .child(draft_field_el(
             state,
             look,
-            "hdr-draft-app-id".to_owned(),
-            "App ID or glob".to_owned(),
-            "App ID or glob (e.g. mpv, steam_app_*)".to_owned(),
-            280.0,
+            surface,
+            DraftFieldSpec {
+                edit_key: HDR_DRAFT_APP_ID_EDIT_KEY,
+                label: "App ID or glob",
+                requirement: "Required",
+                placeholder: "e.g. mpv or steam_app_*",
+                error: state.hdr_draft_app_id_error,
+                validate_on_blur: true,
+            },
         ))
-        .child(keyed_draft_text_field(
-            state,
-            look,
-            "hdr-draft-title".to_owned(),
-            "Optional title matcher".to_owned(),
-            "Optional title matcher".to_owned(),
-            280.0,
-        ))
-        .child(keyed_draft_text_field(
-            state,
-            look,
-            "hdr-draft-label".to_owned(),
-            "Optional display label".to_owned(),
-            "Optional display label".to_owned(),
-            280.0,
-        ))
+        .child(optional_fields_group(state, look, compact, surface))
         .child(add_profile_scope_row(state, look))
-        .child(add_profile_actions(look))
+        .child(el().w_full().h(1.0).fill(panel_border(look)).a11y_hidden())
+        .child(add_profile_actions(state, look, surface))
 }
 
-fn add_profile_actions(look: &KylverLook) -> El {
-    row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(action_button(
+fn create_profile_button(look: &KylverLook, surface: Color, ready: bool) -> El {
+    if ready {
+        return action_button(
             look,
             "hdr-draft-create".to_owned(),
             "Create Profile",
-            Some(IconName::Check),
+            Some(IconName::Plus),
             true,
             false,
-            |s, _| s.add_custom_hdr_profile(),
-        ))
-        .child(action_button(
-            look,
-            "hdr-draft-cancel".to_owned(),
-            "Cancel",
-            Some(IconName::Close),
-            false,
-            false,
-            |s, _| s.hdr_add_profile_open = false,
-        ))
+            |s, tx| s.add_custom_hdr_profile_tx(tx),
+        );
+    }
+    let c = &look.kit.c;
+    let fill = look.fill.muted;
+    let ink = readable_body_ink(look, surface, fill, c.text_base);
+    row()
+        .key("hdr-draft-create")
+        .role("button")
+        .label("Create Profile")
+        .min_h(30.0)
+        .px(11.0)
+        .py(5.0)
+        .gap(6.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(fill)
+        .border(1.0, control_border(look))
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .hover(c.hover)
+        .press(c.pressed)
+        .press_on_return()
+        .on_press(|s: &mut SettingsState, tx: &mut Tx| s.add_custom_hdr_profile_tx(tx))
+        .child(look.icon_el(IconName::Plus, 14.0, ink))
+        .child(
+            text("Create Profile")
+                .font(small_medium_font(look))
+                .color(ink)
+                .a11y_hidden(),
+        )
+}
+
+fn cancel_profile_button(look: &KylverLook, surface: Color) -> El {
+    let c = &look.kit.c;
+    let ink = readable_body_ink(look, surface, Color::TRANSPARENT, c.text_strong);
+    row()
+        .key("hdr-draft-cancel")
+        .role("button")
+        .label("Cancel")
+        .min_h(30.0)
+        .px(12.0)
+        .py(5.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(Color::TRANSPARENT)
+        .border(1.0, c.border_strong)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .hover(c.hover)
+        .press(c.pressed)
+        .press_on_return()
+        .on_press(|s: &mut SettingsState| s.cancel_hdr_add_profile())
+        .child(
+            text("Cancel")
+                .font(small_medium_font(look))
+                .color(ink)
+                .a11y_hidden(),
+        )
+}
+
+fn add_profile_actions(state: &SettingsState, look: &KylverLook, surface: Color) -> El {
+    let ready = !state
+        .draft_edits
+        .get(HDR_DRAFT_APP_ID_EDIT_KEY)
+        .map_or("", |e| e.text.trim())
+        .is_empty();
+    row()
+        .key("hdr-draft-actions")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(el().grow(1.0))
+        .child(cancel_profile_button(look, surface))
+        .child(create_profile_button(look, surface, ready))
 }
 
 fn installed_app_picker_row(
@@ -616,7 +947,7 @@ fn empty_profiles_row(look: &KylverLook, filtered: bool) -> El {
     let msg = if filtered {
         "No HDR window profiles match your filter."
     } else {
-        "No saved per-window HDR rules or active session overrides. Press Mod+H in any window or click + Add Window Profile."
+        "No saved per-window HDR rules or active session overrides. Press Mod+H in any window or click Add Window Profile."
     };
     row().w_full().px(18.0).py(16.0).child(
         text(msg)

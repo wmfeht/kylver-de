@@ -448,7 +448,9 @@ fn page_content(state: &SettingsState, chrome: ChromeMode, menu_layer: &mut Vec<
         SettingsPage::Windows => pages::windows::build(state, menu_layer),
         SettingsPage::Keybinds => pages::keybinds::build(state),
         SettingsPage::Extensions => pages::extensions::build(state, menu_layer),
-        SettingsPage::Displays => pages::displays::build(state, menu_layer),
+        SettingsPage::Displays => {
+            pages::displays::build_for_compact(state, chrome.compact, menu_layer)
+        }
         SettingsPage::Input => pages::input::build(state, menu_layer),
         SettingsPage::Audio => pages::audio::build(state, menu_layer),
         SettingsPage::Network => pages::network::build(state, menu_layer),

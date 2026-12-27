@@ -403,8 +403,9 @@ fn hdr_add_profile_scope_uses_shared_display_identity() {
         true
     });
     let _ = step_expect_frame(&mut rt, "HDR add profile open with DP-1 selected");
+    assert!(has_text_containing(&rt, "Only on this display"));
     assert!(has_text_containing(
         &rt,
-        "Scope this rule strictly to 2 \u{00B7} LG Electronics 27GN950 \u{00B7} DP-1."
+        "LG Electronics 27GN950 \u{00B7} DP-1"
     ));
 }

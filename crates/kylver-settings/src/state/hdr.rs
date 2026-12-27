@@ -12,6 +12,11 @@ use super::SettingsState;
 #[path = "hdr_calibration.rs"]
 mod calibration;
 
+pub const HDR_DRAFT_APP_ID_EDIT_KEY: &str = "hdr-draft-app-id";
+pub const HDR_DRAFT_APP_ID_INPUT_KEY: &str = "settings-text-hdr-draft-app-id";
+pub const HDR_DRAFT_APP_ID_FIELD_KEY: &str = "hdr-draft-app-id-field";
+pub const HDR_DRAFT_APP_ID_ERROR: &str = "Enter an app ID or glob to create this profile.";
+
 impl SettingsState {
     pub fn refresh_hdr(&mut self) {
         let wizard = self.hdr.calibration_wizard.clone();
@@ -269,80 +274,128 @@ impl SettingsState {
             session_gen: 0,
         };
         self.hdr_add_profile_open = false;
+        self.hdr_draft_app_id_error = None;
         self.selected_hdr_rule_id = Some(format!("rule:{id}"));
         self.upsert_hdr_rule(rule);
     }
 
     pub fn toggle_hdr_add_profile(&mut self) {
         self.hdr_add_profile_open = !self.hdr_add_profile_open;
+        self.hdr_draft_app_id_error = None;
         if self.hdr_add_profile_open {
             self.hdr_installed_apps = self.host.list_installed_apps();
         }
     }
 
-    pub fn add_custom_hdr_profile(&mut self) {
-        let raw_app = self
+    pub fn toggle_hdr_add_profile_tx(&mut self, tx: &mut rune::Tx) {
+        self.toggle_hdr_add_profile();
+        if self.hdr_add_profile_open {
+            tx.focus(HDR_DRAFT_APP_ID_INPUT_KEY, true);
+            tx.scroll_into_view_in("settings-page-scroll", HDR_DRAFT_APP_ID_FIELD_KEY);
+        }
+    }
+
+    pub fn cancel_hdr_add_profile(&mut self) {
+        self.hdr_add_profile_open = false;
+        self.hdr_draft_app_id_error = None;
+    }
+
+    pub fn validate_hdr_draft_app_id(&mut self) -> bool {
+        let empty = self
             .draft_edits
-            .get("hdr-draft-app-id")
+            .get(HDR_DRAFT_APP_ID_EDIT_KEY)
+            .map_or("", |e| e.text.trim())
+            .is_empty();
+        if empty {
+            self.hdr_draft_app_id_error = Some(HDR_DRAFT_APP_ID_ERROR);
+            false
+        } else {
+            self.hdr_draft_app_id_error = None;
+            true
+        }
+    }
+
+    pub fn sync_hdr_draft_app_id_error(&mut self) {
+        if self.hdr_draft_app_id_error.is_some()
+            && !self
+                .draft_edits
+                .get(HDR_DRAFT_APP_ID_EDIT_KEY)
+                .map_or("", |e| e.text.trim())
+                .is_empty()
+        {
+            self.hdr_draft_app_id_error = None;
+        }
+    }
+
+    pub fn add_custom_hdr_profile_tx(&mut self, tx: &mut rune::Tx) {
+        self.add_custom_hdr_profile();
+        if self.hdr_draft_app_id_error.is_some() {
+            tx.focus(HDR_DRAFT_APP_ID_INPUT_KEY, true);
+            tx.scroll_into_view_in("settings-page-scroll", HDR_DRAFT_APP_ID_FIELD_KEY);
+        }
+    }
+
+    fn draft_pattern(raw: &str) -> MatchPattern {
+        if raw.contains('*') || raw.contains('?') {
+            MatchPattern::Glob(raw.to_owned())
+        } else {
+            MatchPattern::Exact(raw.to_owned())
+        }
+    }
+
+    fn draft_text(&self, key: &str) -> String {
+        self.draft_edits
+            .get(key)
             .map_or("", |e| e.text.as_str())
             .trim()
-            .to_owned();
-        if raw_app.is_empty() {
-            self.save_error =
-                Some("Enter an app ID or glob pattern for the HDR profile".to_owned());
+            .to_owned()
+    }
+
+    fn resolve_draft_output_scope(&self) -> (Option<String>, Option<String>) {
+        if !self.hdr_draft_output_scoped {
+            return (None, None);
+        }
+        let conn = self.selected_display_connector.clone();
+        let serial = conn.as_deref().and_then(|name| {
+            self.displays
+                .outputs
+                .iter()
+                .find(|o| o.name == name)
+                .map(|o| o.serial.clone())
+                .filter(|s| !s.trim().is_empty())
+        });
+        (conn, serial)
+    }
+
+    fn clear_hdr_draft(&mut self) {
+        self.draft_edits.remove(HDR_DRAFT_APP_ID_EDIT_KEY);
+        self.draft_edits.remove("hdr-draft-title");
+        self.draft_edits.remove("hdr-draft-label");
+        self.hdr_draft_output_scoped = false;
+        self.hdr_draft_app_id_error = None;
+        self.hdr_add_profile_open = false;
+    }
+
+    pub fn add_custom_hdr_profile(&mut self) {
+        if !self.validate_hdr_draft_app_id() {
             return;
         }
-        let app_id = if raw_app.contains('*') || raw_app.contains('?') {
-            MatchPattern::Glob(raw_app.clone())
-        } else {
-            MatchPattern::Exact(raw_app.clone())
-        };
-        let raw_title = self
-            .draft_edits
-            .get("hdr-draft-title")
-            .map_or("", |e| e.text.as_str())
-            .trim()
-            .to_owned();
-        let raw_label = self
-            .draft_edits
-            .get("hdr-draft-label")
-            .map_or("", |e| e.text.as_str())
-            .trim()
-            .to_owned();
-        let title = (!raw_title.is_empty()).then(|| {
-            if raw_title.contains('*') || raw_title.contains('?') {
-                MatchPattern::Glob(raw_title.clone())
-            } else {
-                MatchPattern::Exact(raw_title.clone())
-            }
-        });
-        let label = if raw_label.is_empty() {
-            raw_app.clone()
-        } else {
-            raw_label
-        };
-        let (output_name, output_serial) = if self.hdr_draft_output_scoped {
-            let conn = self.selected_display_connector.clone();
-            let serial = conn.as_deref().and_then(|name| {
-                self.displays
-                    .outputs
-                    .iter()
-                    .find(|o| o.name == name)
-                    .map(|o| o.serial.clone())
-                    .filter(|s| !s.trim().is_empty())
-            });
-            (conn, serial)
-        } else {
-            (None, None)
-        };
+        let raw_app = self.draft_text(HDR_DRAFT_APP_ID_EDIT_KEY);
+        let raw_title = self.draft_text("hdr-draft-title");
+        let raw_label = self.draft_text("hdr-draft-label");
+        let (output_name, output_serial) = self.resolve_draft_output_scope();
         let id = unique_rule_id(&self.hdr.window_rules, &sanitize_rule_slug(&raw_app));
         let rule = WindowHdrRule {
             id: id.clone(),
-            label,
+            label: if raw_label.is_empty() {
+                raw_app.clone()
+            } else {
+                raw_label
+            },
             enabled: true,
             matcher: WindowHdrMatcher {
-                app_id,
-                title,
+                app_id: Self::draft_pattern(&raw_app),
+                title: (!raw_title.is_empty()).then(|| Self::draft_pattern(&raw_title)),
                 output_name,
                 output_serial,
             },
@@ -350,20 +403,20 @@ impl SettingsState {
             hdr: HdrContentPatch::default(),
             session_gen: 0,
         };
-        self.draft_edits.remove("hdr-draft-app-id");
-        self.draft_edits.remove("hdr-draft-title");
-        self.draft_edits.remove("hdr-draft-label");
-        self.hdr_draft_output_scoped = false;
-        self.hdr_add_profile_open = false;
+        self.clear_hdr_draft();
         self.selected_hdr_rule_id = Some(format!("rule:{id}"));
         self.upsert_hdr_rule(rule);
     }
 
     pub fn prefill_hdr_draft(&mut self, app_id: &str, label: &str) {
+        let trimmed_id = app_id.trim();
         self.draft_edits
-            .entry("hdr-draft-app-id".to_owned())
+            .entry(HDR_DRAFT_APP_ID_EDIT_KEY.to_owned())
             .or_insert_with(|| rune::TextEdit::new(""))
-            .replace_text(app_id.trim());
+            .replace_text(trimmed_id);
+        if !trimmed_id.is_empty() {
+            self.hdr_draft_app_id_error = None;
+        }
         self.draft_edits
             .entry("hdr-draft-label".to_owned())
             .or_insert_with(|| rune::TextEdit::new(""))

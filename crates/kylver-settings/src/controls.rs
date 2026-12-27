@@ -34,6 +34,7 @@ pub use fonts::{
     body_font, compact_font, mono_font, page_title_font, row_desc_font, row_title_font,
     scaled_font, section_heading_font, small_medium_font,
 };
+pub(crate) use indicators::readable_danger_ink;
 pub use indicators::{
     battery_pill, level_meter_bar, readable_accent_ink, readable_body_ink, signal_badge,
 };
@@ -660,7 +661,9 @@ pub fn monitor_arrangement_canvas(
 mod tests {
     use kylver_tokens::bundled_presets;
 
-    use super::indicators::{MIN_WCAG_CONTRAST, composite_srgb_over, linear_contrast_ratio};
+    use super::indicators::{
+        MIN_BODY_CONTRAST, MIN_WCAG_CONTRAST, composite_srgb_over, linear_contrast_ratio,
+    };
     use super::snapping::rects_overlap_i64;
     use super::*;
 
@@ -833,6 +836,23 @@ mod tests {
                     "expected >= 3.0:1 contrast, got {ratio:.2}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn readable_danger_ink_maintains_wcag_body_contrast_across_bundled_themes() {
+        for tokens in bundled_presets() {
+            let look = KylverLook::from_tokens_with_focus(&tokens, true);
+            let c = &look.kit.c;
+            let backdrop = card_surface(&look);
+            let surface = composite_srgb_over(backdrop, look.transparency.opaque(c.bg_base));
+            let ink = readable_danger_ink(&look, backdrop, c.danger.fg);
+            let effective_ink = composite_srgb_over(ink, surface);
+            let ratio = linear_contrast_ratio(effective_ink, surface);
+            assert!(
+                ratio >= MIN_BODY_CONTRAST,
+                "expected >= {MIN_BODY_CONTRAST:.1}:1 danger ink contrast, got {ratio:.2}"
+            );
         }
     }
 
