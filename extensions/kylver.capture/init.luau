@@ -575,7 +575,7 @@ local function render_next_recording_card(state: CaptureState, row_w: number, fo
 	local summary = string.format("%s · %d FPS", audio_label(state.quick_audio), state.quick_fps)
 	local toggle_hint = if state.next_settings_open
 		then "Hide next recording defaults"
-		else "Configure audio and frame rate for the next recording"
+		else "Configure next recording defaults"
 	local card_children: { ViewNode } = {
 		ui.row({
 			key = "capture_next_recording_toggle",
@@ -639,7 +639,7 @@ local function render_next_recording_card(state: CaptureState, row_w: number, fo
 				variant = "default",
 				width = if stack_opts then row_w - 24 else nil,
 				height = opt_h,
-				tooltip = "Toggle next recording FPS (60 / 30)",
+				tooltip = "Toggle next FPS (60 / 30)",
 				on_press = "toggle_quick_fps",
 			}),
 		}
@@ -863,7 +863,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 				key = "capture_btn_record_screen",
 				label = "Record screen",
 				icon = "video",
-				tooltip = "Start full-screen recording (Mod+Shift+R)",
+				tooltip = "Record full screen (Mod+Shift+R)",
 				on_press = "toggle_record_screen",
 			})
 		)
@@ -884,13 +884,13 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 			key = "capture_btn_overlay",
 			label = "Select area",
 			icon = "crop",
-			tooltip = "Open interactive region/window capture overlay (Print)",
+			tooltip = "Select region or window (Print)",
 			on_press = "open_overlay_screenshot",
 		}, {
 			key = "capture_btn_fullscreen",
 			label = "Full screen",
 			icon = "monitor",
-			tooltip = "Capture the entire screen immediately and copy PNG to clipboard",
+			tooltip = "Capture full screen to clipboard",
 			on_press = "screenshot_fullscreen",
 		})
 	)
