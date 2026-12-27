@@ -193,43 +193,8 @@ fn audio_page_aligns_columns_and_handles_rounded_square_and_compact_widths() {
         });
         step_expect_frame(&mut rt, label);
         let els = rt.runtime().elements();
-        let card = els
-            .iter()
-            .find(|e| e.key.as_deref() == Some("audio-card-output") && !e.exiting)
-            .expect("audio-card-output")
-            .rect;
-
-        let out_slider = find_rect(&els, "audio-output-volume-42-slider");
-        let in_slider = find_rect(&els, "audio-input-volume-52-slider");
-        let meter = find_rect(&els, "audio-mic-meter");
-        let stream_slider = find_rect(&els, "audio-stream-61-volume-slider");
-        for (name, rect) in [
-            ("output slider", out_slider),
-            ("input slider", in_slider),
-            ("mic meter", meter),
-            ("stream slider", stream_slider),
-        ] {
-            assert!(
-                rect[0] >= card[0] - 1.5 && rect[0] + rect[2] <= card[0] + card[2] + 1.5,
-                "{label}: {name} {rect:?} overflowed card {card:?}"
-            );
-        }
-        assert!(
-            (out_slider[0] - in_slider[0]).abs() <= 1.0
-                && (out_slider[0] - stream_slider[0]).abs() <= 1.0,
-            "{label}: expected aligned slider left edges, got out={}, in={}, stream={}",
-            out_slider[0],
-            in_slider[0],
-            stream_slider[0]
-        );
-        if width >= 760.0 {
-            assert!(
-                (out_slider[0] - meter[0]).abs() <= 1.0,
-                "{label}: expected aligned meter left edge, got out={}, meter={}",
-                out_slider[0],
-                meter[0]
-            );
-        }
+        let card = find_rect(&els, "audio-card-output");
+        assert_audio_viewport_alignment(label, width, card, &els);
     }
 
     let (_host, mut rt) = open_page_at_size(SettingsPage::Audio, (1440.0, 900.0));
@@ -243,6 +208,120 @@ fn audio_page_aligns_columns_and_handles_rounded_square_and_compact_widths() {
     });
     step_expect_frame(&mut rt, "audio square mode with FiraCode Nerd Font");
     assert_eq!(rt.inspect_state(|s| s.look.round(6.0)), 0.0);
+}
+
+fn assert_audio_viewport_alignment(
+    label: &str,
+    width: f32,
+    card: [f32; 4],
+    els: &[rune::ElementInfo],
+) {
+    let out_slider = find_rect(els, "audio-output-volume-42-slider");
+    let in_slider = find_rect(els, "audio-input-volume-52-slider");
+    let meter = find_rect(els, "audio-mic-meter");
+    let stream_slider = find_rect(els, "audio-stream-61-volume-slider");
+    let out_picker = find_rect(els, "settings-choice-audio-default-output-toggle");
+    let in_picker = find_rect(els, "settings-choice-audio-default-input-toggle");
+
+    for (name, rect) in [
+        ("output picker", out_picker),
+        ("input picker", in_picker),
+        ("output slider", out_slider),
+        ("input slider", in_slider),
+        ("mic meter", meter),
+        ("stream slider", stream_slider),
+    ] {
+        assert!(
+            rect[0] >= card[0] - 1.5 && rect[0] + rect[2] <= card[0] + card[2] + 1.5,
+            "{label}: {name} {rect:?} overflowed card {card:?}"
+        );
+    }
+    assert_aligned_x(label, "output vs input slider", in_slider[0], out_slider[0]);
+    assert_aligned_x(
+        label,
+        "output vs stream slider",
+        stream_slider[0],
+        out_slider[0],
+    );
+    if width >= 1440.0 {
+        assert_wide_column_alignment(label, els);
+    } else if width >= 760.0 {
+        assert_aligned_x(label, "mic meter vs slider", meter[0], out_slider[0]);
+    }
+    if width <= 760.0 {
+        assert_compact_left_alignment(label, width, card[0] + 18.0, els);
+    }
+}
+
+fn assert_wide_column_alignment(label: &str, els: &[rune::ElementInfo]) {
+    let out_slider = find_rect(els, "audio-output-volume-42-slider");
+    let in_slider = find_rect(els, "audio-input-volume-52-slider");
+    let meter = find_rect(els, "audio-mic-meter");
+    let out_picker = find_rect(els, "settings-choice-audio-default-output-toggle");
+    let in_picker = find_rect(els, "settings-choice-audio-default-input-toggle");
+    let test_btn = find_rect(els, "audio-test-sound-btn");
+    let out_mute = find_rect(els, "audio-output-mute-42");
+    let stream_61_mute = find_rect(els, "audio-stream-61-mute");
+    let stream_71_mute = find_rect(els, "audio-stream-71-mute");
+    let action_right = out_mute[0] + out_mute[2];
+
+    assert_aligned_x(
+        label,
+        "output picker vs slider",
+        out_picker[0],
+        out_slider[0],
+    );
+    assert_aligned_x(label, "input picker vs slider", in_picker[0], in_slider[0]);
+    assert_aligned_x(label, "mic meter vs slider", meter[0], out_slider[0]);
+    assert_aligned_x(
+        label,
+        "test sound vs unmute right edge",
+        test_btn[0] + test_btn[2],
+        action_right,
+    );
+    assert_aligned_x(
+        label,
+        "playback vs unmute right edge",
+        stream_61_mute[0] + stream_61_mute[2],
+        action_right,
+    );
+    assert_aligned_x(
+        label,
+        "recording vs unmute right edge",
+        stream_71_mute[0] + stream_71_mute[2],
+        action_right,
+    );
+}
+
+fn assert_compact_left_alignment(
+    label: &str,
+    width: f32,
+    row_left: f32,
+    els: &[rune::ElementInfo],
+) {
+    for (name, key) in [
+        ("test sound", "audio-test-sound-btn"),
+        ("output unmute", "audio-output-mute-42"),
+        ("input mute", "audio-input-mute-52"),
+        ("playback", "audio-stream-61-mute"),
+        ("recording", "audio-stream-71-mute"),
+    ] {
+        let rect = find_rect(els, key);
+        assert_aligned_x(label, &format!("{name} left edge"), rect[0], row_left);
+    }
+    if width <= 620.0 {
+        for (name, key) in [
+            ("mic meter", "audio-mic-meter"),
+            ("output slider", "audio-output-volume-42-slider"),
+            (
+                "output picker",
+                "settings-choice-audio-default-output-toggle",
+            ),
+        ] {
+            let rect = find_rect(els, key);
+            assert_aligned_x(label, &format!("{name} left edge"), rect[0], row_left);
+        }
+    }
 }
 
 fn toggle_muted_boosted_sink(rt: &mut Panel, host: &InMemorySettingsHost) {
@@ -316,6 +395,13 @@ fn find_rect(els: &[rune::ElementInfo], key: &str) -> [f32; 4] {
         .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
         .unwrap_or_else(|| panic!("missing element `{key}`"))
         .rect
+}
+
+fn assert_aligned_x(label: &str, check: &str, actual: f32, expected: f32) {
+    assert!(
+        (actual - expected).abs() <= 1.0,
+        "{label}: {check} misaligned: actual={actual}, expected={expected}"
+    );
 }
 
 fn visible_texts(rt: &Panel) -> Vec<String> {

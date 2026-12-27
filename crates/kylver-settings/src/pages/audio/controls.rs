@@ -14,10 +14,11 @@ pub(super) const AUDIO_SLIDER_WIDTH: f32 = 200.0;
 pub(super) const AUDIO_SLIDER_NARROW_WIDTH: f32 = 160.0;
 pub(super) const AUDIO_READOUT_WIDTH: f32 = 54.0;
 pub(super) const AUDIO_ACTION_SLOT_WIDTH: f32 = 104.0;
-pub(super) const AUDIO_PICKER_WIDTH: f32 = 240.0;
 pub(super) const AUDIO_CONTROL_GAP: f32 = 12.0;
 pub(super) const AUDIO_SLOT_GAP: f32 = 14.0;
 pub(super) const AUDIO_NARROW_BREAKPOINT: f32 = 460.0;
+pub(super) const AUDIO_ROW_PAD_X: f32 = 18.0;
+const AUDIO_ROW_GAP_X: f32 = 24.0;
 const AUDIO_ROW_MIN_COPY_WIDE: f32 = 190.0;
 const AUDIO_ROW_MIN_COPY_COMPACT: f32 = 160.0;
 
@@ -27,14 +28,16 @@ pub(super) struct AudioLayout {
     pub slider_width: f32,
     pub picker_width: f32,
     pub align_meter_slot: bool,
+    pub wrap_rows: bool,
 }
 
 impl AudioLayout {
     pub(super) fn for_viewport(compact: bool, content_width: f32) -> Self {
+        let default_col_w = AUDIO_SLIDER_WIDTH + AUDIO_CONTROL_GAP + AUDIO_READOUT_WIDTH;
         let safe_w = if content_width.is_finite() {
             content_width.max(240.0)
         } else {
-            AUDIO_PICKER_WIDTH * 3.0
+            default_col_w * 3.0
         };
         let align_meter_slot = safe_w >= AUDIO_NARROW_BREAKPOINT;
         let slider_width = if align_meter_slot {
@@ -42,16 +45,30 @@ impl AudioLayout {
         } else {
             AUDIO_SLIDER_NARROW_WIDTH
         };
-        let picker_width = if compact {
-            (safe_w - 36.0).clamp(160.0, AUDIO_PICKER_WIDTH)
+        let control_col_width = slider_width + AUDIO_CONTROL_GAP + AUDIO_READOUT_WIDTH;
+        let inner_w = (safe_w - AUDIO_ROW_PAD_X * 2.0).max(0.0);
+        let min_copy = if compact {
+            AUDIO_ROW_MIN_COPY_COMPACT
         } else {
-            AUDIO_PICKER_WIDTH
+            AUDIO_ROW_MIN_COPY_WIDE
+        };
+        let unwrapped_needed = min_copy
+            + AUDIO_ROW_GAP_X
+            + AUDIO_ACTION_SLOT_WIDTH
+            + AUDIO_SLOT_GAP
+            + control_col_width;
+        let wrap_rows = compact || !align_meter_slot || inner_w < unwrapped_needed;
+        let picker_width = if compact {
+            inner_w.clamp(160.0, control_col_width)
+        } else {
+            control_col_width
         };
         Self {
             compact,
             slider_width,
             picker_width,
             align_meter_slot,
+            wrap_rows,
         }
     }
 }
@@ -125,46 +142,73 @@ pub(super) fn audio_row(look: &KylverLook, spec: AudioRowSpec<'_>, control: El) 
         .key(format!("settings-row-{}", spec.key))
         .w_full()
         .min_w(0.0)
-        .px(18.0)
+        .px(AUDIO_ROW_PAD_X)
         .py(15.0)
         .flex_wrap()
-        .gaps(10.0, look.space.xl)
+        .gaps(10.0, AUDIO_ROW_GAP_X)
         .items_center()
         .child(copy)
         .child(control)
 }
 
-pub(super) fn action_slot(control: El) -> El {
-    row()
-        .w(AUDIO_ACTION_SLOT_WIDTH)
-        .justify_end()
-        .items_center()
-        .child(control)
+pub(super) fn control_pair(layout: AudioLayout, first: El, second: El) -> El {
+    if layout.align_meter_slot {
+        row()
+            .gap(AUDIO_SLOT_GAP)
+            .flex_wrap()
+            .max_w_full()
+            .items_center()
+            .child(first)
+            .child(second)
+    } else {
+        col()
+            .gap(10.0)
+            .max_w_full()
+            .items_start()
+            .child(first)
+            .child(second)
+    }
+}
+
+pub(super) fn action_slot(control: El, layout: AudioLayout) -> El {
+    let slot = row().items_center().child(control);
+    if !layout.align_meter_slot {
+        slot.justify_start()
+    } else if layout.wrap_rows {
+        slot.w(AUDIO_ACTION_SLOT_WIDTH).justify_start()
+    } else {
+        slot.w(AUDIO_ACTION_SLOT_WIDTH).justify_end()
+    }
 }
 
 pub(super) fn action_slot_spacer() -> El {
     el().w(AUDIO_ACTION_SLOT_WIDTH).h(1.0).a11y_hidden()
 }
 
+pub(super) struct DeviceMuteSpec<'a> {
+    pub device: &'a AudioDevice,
+    pub is_output: bool,
+    pub layout: AudioLayout,
+}
+
 pub(super) fn device_mute_slot(
     look: &KylverLook,
-    device: &AudioDevice,
-    is_output: bool,
+    spec: DeviceMuteSpec<'_>,
     on_toggle: impl Fn(&mut SettingsState, &mut Tx) + 'static,
 ) -> El {
-    let key = if is_output {
-        format!("audio-output-mute-{}", device.id)
+    let key = if spec.is_output {
+        format!("audio-output-mute-{}", spec.device.id)
     } else {
-        format!("audio-input-mute-{}", device.id)
+        format!("audio-input-mute-{}", spec.device.id)
     };
-    let btn = if device.muted {
-        let icon = if is_output {
+    let btn = if spec.device.muted {
+        let icon = if spec.is_output {
             IconName::Volume
         } else {
             IconName::Mic
         };
         action_button(look, key, "Unmute", Some(icon), true, false, on_toggle)
-    } else if is_output {
+    } else if spec.is_output {
         action_button(
             look,
             key,
@@ -184,7 +228,7 @@ pub(super) fn device_mute_slot(
             on_toggle,
         )
     };
-    action_slot(btn)
+    action_slot(btn, spec.layout)
 }
 
 pub(super) struct StreamRoleSpec {
@@ -197,6 +241,7 @@ pub(super) struct StreamRoleSpec {
 pub(super) fn stream_mute_slot(
     look: &KylverLook,
     spec: StreamRoleSpec,
+    layout: AudioLayout,
     on_toggle: impl Fn(&mut SettingsState, &mut Tx) + 'static,
 ) -> El {
     let key = format!("audio-stream-{}-mute", spec.stream_id);
@@ -206,7 +251,7 @@ pub(super) fn stream_mute_slot(
             AudioStreamDirection::Record => IconName::Mic,
         };
         let btn = action_button(look, key, "Unmute", Some(icon), true, false, on_toggle);
-        return action_slot(btn);
+        return action_slot(btn, layout);
     }
 
     let c = &look.kit.c;
@@ -239,7 +284,7 @@ pub(super) fn stream_mute_slot(
                 .color(ink)
                 .a11y_hidden(),
         );
-    action_slot(btn)
+    action_slot(btn, layout)
 }
 
 pub(super) fn meter_readout(look: &KylverLook, label: String, color: Color) -> El {

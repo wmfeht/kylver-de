@@ -6,7 +6,7 @@ use std::rc::Rc;
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::pipewire::{DBFS_SILENCE, VOLUME_MAX, clamp_volume, volume_to_percent};
 use kylver_services::{AudioDevice, AudioStream, MicPeakSnapshot, SystemBellMode};
-use rune::{El, row, text};
+use rune::{Color, El, row, text};
 
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, LevelMeterSpec, PickHandler, PlainSliderSpec, Range,
@@ -23,8 +23,8 @@ mod controls;
 
 use self::controls::{
     AUDIO_CONTROL_GAP, AUDIO_READOUT_WIDTH, AUDIO_SLOT_GAP, AudioLayout, AudioRowSpec,
-    StreamRoleSpec, audio_row, danger_ink, device_mute_slot, meter_readout, plain_status_label,
-    stream_mute_slot, warning_ink,
+    DeviceMuteSpec, StreamRoleSpec, audio_row, control_pair, danger_ink, device_mute_slot,
+    meter_readout, plain_status_label, stream_mute_slot, warning_ink,
 };
 
 pub const SEARCH_KEYWORDS: &str = "audio sound volume mute unmute speaker headphones output sink microphone mic input source gain meter level dbfs pipewire wireplumber mixer stream streams playback recording test chime notification notifications system bell visual both off";
@@ -95,6 +95,8 @@ const VOLUME_PERCENT_MIN: f64 = 0.0;
 const VOLUME_PERCENT_MAX: f64 = VOLUME_MAX * 100.0;
 const VOLUME_PERCENT_STEP: f64 = 1.0;
 const VOLUME_PERCENT_PAGE: f64 = 10.0;
+const MIC_CLIP_NORMALIZED: f32 = 0.99;
+const MIC_CLIP_DBFS: f64 = -1.0;
 #[cfg(test)]
 const VOLUME_LOW_THRESHOLD_PCT: u16 = 50;
 
@@ -409,11 +411,11 @@ impl DeviceKind {
         }
     }
 
-    fn default_control(self, state: &SettingsState, menu: El, disabled: bool) -> El {
+    fn default_control(self, ctx: &SectionCtx<'_>, menu: El, disabled: bool) -> El {
         match self {
             Self::Output => {
                 let test_btn = action_button(
-                    &state.look,
+                    &ctx.state.look,
                     "audio-test-sound-btn".to_owned(),
                     "Test sound",
                     Some(IconName::Play),
@@ -421,13 +423,7 @@ impl DeviceKind {
                     disabled,
                     |s, _| s.audio_test_sound(),
                 );
-                row()
-                    .gap(AUDIO_CONTROL_GAP)
-                    .flex_wrap()
-                    .max_w_full()
-                    .items_center()
-                    .child(test_btn)
-                    .child(menu)
+                control_pair(ctx.layout, test_btn, menu)
             }
             Self::Input => menu,
         }
@@ -475,11 +471,7 @@ impl DeviceKind {
             disabled,
             compact: ctx.layout.compact,
         };
-        audio_row(
-            &state.look,
-            spec,
-            self.default_control(state, menu, disabled),
-        )
+        audio_row(&state.look, spec, self.default_control(ctx, menu, disabled))
     }
 
     fn empty_volume_row(self, look: &KylverLook, id: &str, title: &str) -> El {
@@ -535,14 +527,22 @@ impl DeviceKind {
         let device_id = device.id;
         let pct = device_volume_percent(device);
         let muted = device.muted;
-        let mute_slot = device_mute_slot(look, device, is_output, move |s, _| {
-            let live_muted = self
-                .devices(s)
-                .iter()
-                .find(|d| d.id == device_id)
-                .map_or(muted, |d| d.muted);
-            s.audio_set_muted(device_id, !live_muted);
-        });
+        let mute_slot = device_mute_slot(
+            look,
+            DeviceMuteSpec {
+                device,
+                is_output,
+                layout,
+            },
+            move |s, _| {
+                let live_muted = self
+                    .devices(s)
+                    .iter()
+                    .find(|d| d.id == device_id)
+                    .map_or(muted, |d| d.muted);
+                s.audio_set_muted(device_id, !live_muted);
+            },
+        );
         let slider = keyed_plain_slider(
             state,
             look,
@@ -560,13 +560,7 @@ impl DeviceKind {
                 s.audio_set_volume(device_id, volume_linear_from_percent(val));
             },
         );
-        row()
-            .gap(AUDIO_SLOT_GAP)
-            .flex_wrap()
-            .max_w_full()
-            .items_center()
-            .child(mute_slot)
-            .child(slider)
+        control_pair(layout, mute_slot, slider)
     }
 
     const fn muted_cue(self) -> (IconName, &'static str) {
@@ -635,13 +629,7 @@ fn mic_meter_row(
     } else {
         "Idle".to_owned()
     };
-    let readout_color = if !active {
-        look.kit.c.text_muted
-    } else if normalized > 0.90 {
-        danger_ink(look)
-    } else {
-        look.kit.c.text_base
-    };
+    let readout_color = mic_readout_color(look, active, normalized, mic_peak.dbfs);
 
     let meter_pair = row()
         .gap(AUDIO_CONTROL_GAP)
@@ -755,6 +743,7 @@ fn stream_row_control(
             muted: stream.muted,
             accessible_label: mute_label,
         },
+        layout,
         move |s, _| {
             let live_muted = s
                 .audio
@@ -782,13 +771,7 @@ fn stream_row_control(
             s.audio_set_stream_volume(stream_id, volume_linear_from_percent(val));
         },
     );
-    row()
-        .gap(AUDIO_SLOT_GAP)
-        .flex_wrap()
-        .max_w_full()
-        .items_center()
-        .child(role_slot)
-        .child(slider)
+    control_pair(layout, role_slot, slider)
 }
 
 fn build_stream_row(
@@ -972,6 +955,20 @@ fn mic_meter_normalized(mic_peak: &MicPeakSnapshot) -> f32 {
         (mic_peak.normalized as f32).clamp(0.0, 1.0)
     } else {
         0.0
+    }
+}
+
+fn is_mic_clipping(normalized: f32, dbfs: f64) -> bool {
+    normalized >= MIC_CLIP_NORMALIZED || (dbfs.is_finite() && dbfs >= MIC_CLIP_DBFS)
+}
+
+fn mic_readout_color(look: &KylverLook, active: bool, normalized: f32, dbfs: f64) -> Color {
+    if !active {
+        look.kit.c.text_muted
+    } else if is_mic_clipping(normalized, dbfs) {
+        danger_ink(look)
+    } else {
+        look.kit.c.text_base
     }
 }
 
@@ -1727,5 +1724,28 @@ mod tests {
         assert!(no_sink.focus_key.is_empty());
         assert_eq!(no_sink.current_value, "No Output");
         assert!(no_sink.unavailable.is_some());
+    }
+
+    #[test]
+    fn mic_readout_color_reserves_danger_for_clipping() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let state = SettingsState::new(host, SettingsPage::Audio);
+        let look = &state.look;
+        let danger = danger_ink(look);
+
+        assert_eq!(
+            mic_readout_color(look, false, 0.99, 0.0),
+            look.kit.c.text_muted
+        );
+        assert_eq!(
+            mic_readout_color(look, true, 0.92, -16.0),
+            look.kit.c.text_base
+        );
+        assert_eq!(
+            mic_readout_color(look, true, 0.50, f64::NAN),
+            look.kit.c.text_base
+        );
+        assert_eq!(mic_readout_color(look, true, 0.99, -16.0), danger);
+        assert_eq!(mic_readout_color(look, true, 0.92, -1.0), danger);
     }
 }
