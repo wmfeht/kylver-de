@@ -14,8 +14,8 @@ use super::{
     make_view_filter, workflow_script,
 };
 use crate::controls::{
-    control_border, icon_button, mono_font, readable_body_ink, segmented_toggles_owned,
-    small_medium_font,
+    control_border, icon_button, mono_font, readable_body_ink, readable_body_ink_for_fills,
+    segmented_toggles_owned, small_medium_font,
 };
 use crate::search::SearchQuery;
 use crate::shortcut_conflicts::format_display_chord;
@@ -399,10 +399,17 @@ fn category_jump_row(look: &KylverLook, ctx: &ToolbarContext) -> El {
     jumps
 }
 
-fn jump_button(look: &KylverLook, item: &JumpItem, active: bool) -> El {
+struct JumpButtonPalette {
+    fill: Color,
+    border: Color,
+    hover_fill: Color,
+    ink: Color,
+}
+
+fn jump_button_palette(look: &KylverLook, active: bool) -> JumpButtonPalette {
     let kit = &look.kit;
     let c = &kit.c;
-    let (fill, border, hover, preferred_ink) = if active {
+    let (fill, border, hover_fill, preferred_ink) = if active {
         (
             kit.alpha(c.bg_accent, 0.18),
             look.border_accent,
@@ -417,7 +424,18 @@ fn jump_button(look: &KylverLook, item: &JumpItem, active: bool) -> El {
             c.text_muted,
         )
     };
-    let ink = readable_body_ink(look, c.bg_base, fill, preferred_ink);
+    let ink = readable_body_ink_for_fills(look, c.bg_base, &[fill, hover_fill], preferred_ink);
+    JumpButtonPalette {
+        fill,
+        border,
+        hover_fill,
+        ink,
+    }
+}
+
+fn jump_button(look: &KylverLook, item: &JumpItem, active: bool) -> El {
+    let c = &look.kit.c;
+    let palette = jump_button_palette(look, active);
     let jump_key = item.key;
     let scroll_key = item.scroll_key.clone();
     let scroll_offset = item.scroll_offset;
@@ -435,9 +453,9 @@ fn jump_button(look: &KylverLook, item: &JumpItem, active: bool) -> El {
         .gap(6.0)
         .items_center()
         .radius(look.round(6.0))
-        .fill(fill)
-        .border(1.0, border)
-        .hover(hover)
+        .fill(palette.fill)
+        .border(1.0, palette.border)
+        .hover_fill(palette.hover_fill)
         .press(c.pressed)
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
@@ -451,12 +469,77 @@ fn jump_button(look: &KylverLook, item: &JumpItem, active: bool) -> El {
             }
         });
     if active {
-        btn = btn.child(look.icon_el(IconName::Check, 13.0, ink));
+        btn = btn.child(
+            look.icon_el(IconName::Check, 13.0, palette.ink)
+                .key("check"),
+        );
     }
     btn.child(
         text(item.label.to_owned())
+            .key("label")
             .font(small_medium_font(look))
-            .color(ink)
+            .color(palette.ink)
             .a11y_hidden(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controls::{MIN_BODY_CONTRAST, composite_srgb_over, linear_contrast_ratio};
+    use kylver_tokens::bundled_presets;
+
+    fn contrast_over(fg: Color, bg: Color) -> f32 {
+        linear_contrast_ratio(composite_srgb_over(fg, bg), bg)
+    }
+
+    fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+        Color {
+            r: a.r + (b.r - a.r) * t,
+            g: a.g + (b.g - a.g) * t,
+            b: a.b + (b.b - a.b) * t,
+            a: a.a + (b.a - a.a) * t,
+        }
+    }
+
+    fn check_preset_jump_contrast(
+        preset: &kylver_tokens::SemanticTokens,
+        failures: &mut Vec<String>,
+    ) {
+        let look = KylverLook::from_tokens(preset);
+        let base = look.transparency.opaque(look.kit.c.bg_base);
+        for active in [false, true] {
+            let p = jump_button_palette(&look, active);
+            let rest_surface = composite_srgb_over(p.fill, base);
+            let hover_surface = composite_srgb_over(p.hover_fill, base);
+            let mid_surface = lerp_color(rest_surface, hover_surface, 0.5);
+            let phases = [
+                ("rest", rest_surface),
+                ("mid-hover", mid_surface),
+                ("hover", hover_surface),
+            ];
+            for (phase, surface) in phases {
+                let ratio = contrast_over(p.ink, surface);
+                if ratio < MIN_BODY_CONTRAST {
+                    failures.push(format!(
+                        "{} active={active} {phase}: {ratio:.2}:1 (ink={:?}, surface={:?})",
+                        preset.name, p.ink, surface
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jump_button_rest_and_hover_meet_wcag_aa_across_bundled_presets() {
+        let mut failures = Vec::new();
+        for preset in bundled_presets() {
+            check_preset_jump_contrast(&preset, &mut failures);
+        }
+        assert!(
+            failures.is_empty(),
+            "jump_button WCAG AA failures:\n{}",
+            failures.join("\n")
+        );
+    }
 }

@@ -687,6 +687,22 @@ fn assert_desktop_toolbar_alignment(rt: &Panel) {
     }
 }
 
+fn child_keys_of(rt: &Panel, parent_key: &str) -> Vec<(Option<String>, Option<String>)> {
+    let elements = rt.runtime().elements();
+    let parent_path = elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(parent_key))
+        .map(|e| e.path.clone())
+        .unwrap_or_else(|| panic!("missing element `{parent_key}`"));
+    let prefix = format!("{parent_path}/");
+    elements
+        .iter()
+        .filter(|e| !e.exiting && e.path.starts_with(&prefix))
+        .filter(|e| !e.path[prefix.len()..].contains('/'))
+        .map(|e| (e.key.clone(), e.text.clone()))
+        .collect()
+}
+
 #[test]
 fn keybinds_jumps_reveal_heading_and_first_action_across_widths() {
     for (label, size) in [("desktop", (1440.0, 900.0)), ("compact", (760.0, 520.0))] {
@@ -695,11 +711,26 @@ fn keybinds_jumps_reveal_heading_and_first_action_across_widths() {
         if label == "desktop" {
             assert_desktop_toolbar_alignment(&rt);
         }
+        let inactive_children = child_keys_of(&rt, "keybinds-jump-workflows");
+        assert_eq!(
+            inactive_children,
+            vec![(Some("label".to_owned()), Some("Workflows".to_owned()))],
+            "{label}: inactive jump button must key its label"
+        );
         let steps = all_bidirectional_jumps(&mut rt);
         for (idx, check) in steps.iter().enumerate() {
             let ctx = format!("{label} step {idx} {}", check.jump);
             click_and_check_jump(&mut rt, check, &ctx);
         }
+        let active_children = child_keys_of(&rt, "keybinds-jump-workflows");
+        assert_eq!(
+            active_children,
+            vec![
+                (Some("check".to_owned()), None),
+                (Some("label".to_owned()), Some("Workflows".to_owned())),
+            ],
+            "{label}: active jump button must keep stable keys for check icon and label"
+        );
         assert!(
             !find_checked(&mut rt, "keybinds-jump-shell-apps"),
             "{label}: previous jump button must clear checked state"
@@ -785,6 +816,17 @@ fn keybinds_empty_states_under_changed_and_conflicting_filters() {
     );
 }
 
+fn assert_jump_state_cleared(rt: &mut Panel, ctx: &str) {
+    assert!(
+        rt.inspect_state(|s| s.keybind_search_state().active_jump.is_none()),
+        "{ctx} must clear stale active_jump"
+    );
+    assert!(
+        rt.inspect_state(|s| s.revealed_row_key().is_none()),
+        "{ctx} must clear stale revealed_row_key"
+    );
+}
+
 #[test]
 fn keybinds_changed_filter_jumps_reveal_static_rows_and_clear_active_jump() {
     let (_host, mut rt) = open_page_sized(SettingsPage::Keybinds, (1440.0, 900.0));
@@ -827,14 +869,35 @@ fn keybinds_changed_filter_jumps_reveal_static_rows_and_clear_active_jump() {
     for (check, ctx) in &checks {
         click_and_check_jump(&mut rt, check, ctx);
     }
+    assert_eq!(
+        rt.inspect_state(|s| s.revealed_row_key().map(str::to_owned)),
+        Some("settings-row-keybinds-universal-copy-paste".to_owned()),
+        "jumping must reveal the target static row"
+    );
     let _ = rt.update_state(|s, _| {
         s.set_keybind_filter(kylver_settings::KeybindFilter::All);
         true
     });
-    assert!(
-        rt.inspect_state(|s| s.keybind_search_state().active_jump.is_none()),
-        "switching filters must clear stale active_jump"
-    );
+    assert_jump_state_cleared(&mut rt, "switching filters");
+
+    click_and_check_jump(&mut rt, &workflows_jump(), "workflows jump before chord");
+    let _ = rt.update_state(|s, _| {
+        s.set_keybind_search_chord(Some("Mod+Space".to_owned()));
+        true
+    });
+    assert_jump_state_cleared(&mut rt, "setting search chord");
+
+    let _ = rt.update_state(|s, _| {
+        s.set_keybind_search_chord(None);
+        true
+    });
+    settle_keybinds(&mut rt, "chord cleared before clear_keybind_filters");
+    click_and_check_jump(&mut rt, &workflows_jump(), "workflows jump before clear");
+    let _ = rt.update_state(|s, _| {
+        s.clear_keybind_filters();
+        true
+    });
+    assert_jump_state_cleared(&mut rt, "clearing filters");
 }
 
 #[test]

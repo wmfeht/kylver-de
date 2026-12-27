@@ -222,6 +222,7 @@ impl SettingsState {
     pub fn set_keybind_search_chord(&mut self, chord: Option<String>) {
         self.nav.keybind_search.recording = false;
         self.nav.keybind_search.active_jump = None;
+        self.nav.revealed_row_key = None;
         self.nav.keybind_search.chord = chord.and_then(|raw| {
             validate_chord(&raw)
                 .ok()
@@ -233,6 +234,7 @@ impl SettingsState {
         self.cancel_recording_keybind();
         self.nav.keybind_search.filter = filter;
         self.nav.keybind_search.active_jump = None;
+        self.nav.revealed_row_key = None;
     }
 
     pub fn clear_keybind_filters(&mut self) {
@@ -240,6 +242,7 @@ impl SettingsState {
         self.nav.keybind_search.filter = KeybindFilter::All;
         self.nav.keybind_search.chord = None;
         self.nav.keybind_search.active_jump = None;
+        self.nav.revealed_row_key = None;
     }
 
     pub fn mark_keybind_jump(&mut self, jump_key: &'static str, reveal_row_key: &str) {
