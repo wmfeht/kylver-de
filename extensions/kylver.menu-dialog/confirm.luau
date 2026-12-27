@@ -227,7 +227,8 @@ local function focus_ring_wrap(key: string, focused: boolean, ring_radius: numbe
 		key = key,
 		border_color = if focused then "border.focus" else "transparent",
 		border_width = 2,
-		padding = 2,
+		padding = 4,
+		margin = { top = -4, right = -4, bottom = -4, left = -4 },
 		radius = ring_radius,
 	}, { button })
 end
@@ -271,7 +272,7 @@ function Confirm.render(confirm: ConfirmState, modal_ctx: any, width_override: n
 
 	local base_width = if type(width_override) == "number" and width_override >= 240
 		then math.floor(width_override)
-		else 400
+		else 440
 	local card_width = resolve_width(base_width, modal_ctx)
 	local narrow = card_width < 340
 
@@ -347,7 +348,7 @@ function Confirm.render(confirm: ConfirmState, modal_ctx: any, width_override: n
 			variant = "default",
 			bg = "surface.base",
 			color = "text.strong",
-			border_color = "text.muted",
+			border_color = if confirm.focus == "cancel" then "text.base" else "text.muted",
 			border_width = 1,
 			radius = button_radius,
 			on_press = "confirm_cancel",
@@ -375,7 +376,7 @@ function Confirm.render(confirm: ConfirmState, modal_ctx: any, width_override: n
 
 	local actions = ui.row({
 		key = "menu-confirm-actions",
-		gap = 6,
+		gap = 12,
 		align = "center",
 	}, { cancel_btn, apply_btn })
 
@@ -385,7 +386,7 @@ function Confirm.render(confirm: ConfirmState, modal_ctx: any, width_override: n
 			children,
 			ui.col({
 				key = "menu-confirm-body",
-				gap = 8,
+				gap = 10,
 			}, body_children)
 		)
 	end
@@ -395,8 +396,8 @@ function Confirm.render(confirm: ConfirmState, modal_ctx: any, width_override: n
 			children,
 			ui.col({
 				key = "menu-confirm-footer",
-				gap = 8,
-				padding = { top = 2 },
+				gap = 12,
+				padding = { top = 8 },
 			}, {
 				ui.row({
 					key = "menu-confirm-actions-wrap",
@@ -414,7 +415,7 @@ function Confirm.render(confirm: ConfirmState, modal_ctx: any, width_override: n
 				align = "center",
 				justify = "space-between",
 				gap = 8,
-				padding = { top = 2 },
+				padding = { top = 8 },
 			}, {
 				render_keycap_hint(keycap_radius, confirm.cancel_label),
 				actions,
@@ -436,7 +437,7 @@ function Confirm.render(confirm: ConfirmState, modal_ctx: any, width_override: n
 		key = "menu-dialog-confirm",
 		width = card_width,
 		padding = 4,
-		gap = 16,
+		gap = 20,
 		radius = card_radius,
 		motion = motion_spec,
 		transition = transition_spec,

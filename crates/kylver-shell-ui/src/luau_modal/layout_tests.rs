@@ -517,10 +517,10 @@ fn frameless_pickers_dismiss_on_scrim_click_and_preserve_on_interior_click() {
 
 fn check_menu_widths(harness: &mut ModalLayoutHarness) {
     // `kylver.menu-dialog` omits manifest width/height and sizes itself per mode:
-    // power = 380px inner, confirm = 400px inner, keybindings = 740px inner (+30px card chrome).
+    // power = 440px inner, confirm = 440px inner, keybindings = 740px inner (+~28px card chrome).
     for (alias, min_expected_w, max_expected_w) in [
-        ("menu.power", 390.0_f32, 430.0_f32),
-        ("menu.confirm", 410.0, 450.0),
+        ("menu.power", 450.0_f32, 490.0_f32),
+        ("menu.confirm", 450.0, 490.0),
         ("menu.keybindings", 750.0, 790.0),
     ] {
         harness.open_modal(&[alias.to_owned(), "{}".to_owned()]);

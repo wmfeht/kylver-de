@@ -1382,9 +1382,9 @@ function M.on_open(state: DialogState, args: any, modal_ctx: any): any
 
 	local default_width = if mode == "keybindings"
 		then 740
-		elseif mode == "input" then 420
-		elseif mode == "power" then 380
-		elseif mode == "confirm" then 400
+		elseif mode == "input" then 440
+		elseif mode == "power" then 440
+		elseif mode == "confirm" then 440
 		else 460
 	state.width = if type(tbl.width) == "number" and tbl.width >= 240
 		then math.floor(tbl.width)
@@ -1723,13 +1723,14 @@ local function resolve_dialog_width(base_width: number, modal_ctx: any): number
 end
 
 local function render_keycap(key: string, label: string, keycap_radius: number): ViewNode
+	local pad_h = if label == "↑↓" then 9 else 7
 	return ui.box({
 		key = key,
 		bg = "surface.base",
 		border_color = "text.muted",
 		border_width = 1,
 		radius = keycap_radius,
-		padding = { v = 3, h = 7 },
+		padding = { v = 3, h = pad_h },
 		align = "center",
 		justify = "center",
 	}, {
@@ -1782,7 +1783,13 @@ local function render_header(key_prefix: string, icon_name: string, title: strin
 	}, children)
 end
 
-local function render_outlined_button(key: string, label: string, action_id: string, radius: number): ViewNode
+local function render_outlined_button(
+	key: string,
+	label: string,
+	action_id: string,
+	radius: number,
+	min_width: number?
+): ViewNode
 	return ui.button({
 		key = key,
 		label = label,
@@ -1792,11 +1799,18 @@ local function render_outlined_button(key: string, label: string, action_id: str
 		border_color = "text.muted",
 		border_width = 1,
 		radius = radius,
+		min_width = min_width,
 		on_press = action_id,
 	})
 end
 
-local function render_primary_button(key: string, label: string, action_id: string, radius: number): ViewNode
+local function render_primary_button(
+	key: string,
+	label: string,
+	action_id: string,
+	radius: number,
+	min_width: number?
+): ViewNode
 	return ui.button({
 		key = key,
 		label = label,
@@ -1804,6 +1818,7 @@ local function render_primary_button(key: string, label: string, action_id: stri
 		bg = "accent",
 		color = "text.inverse",
 		radius = radius,
+		min_width = min_width,
 		on_press = action_id,
 	})
 end
@@ -1843,7 +1858,7 @@ local function split_key_combo(keys: string): { string }
 	return out
 end
 
-local function render_key_combo(key: string, keys: string, keycap_radius: number): ViewNode
+local function render_key_combo(key: string, keys: string, keycap_radius: number, is_sel: boolean): ViewNode
 	local parts = split_key_combo(keys)
 	local children: { ViewNode } = {}
 	for i, part in ipairs(parts) do
@@ -1851,7 +1866,7 @@ local function render_key_combo(key: string, keys: string, keycap_radius: number
 			table.insert(
 				children,
 				ui.text("+", {
-					color = "text.muted",
+					color = if is_sel then "text.strong" else "text.muted",
 					font_size = 11,
 				})
 			)
@@ -1927,6 +1942,7 @@ local function render_input_mode(state: DialogState, modal_ctx: any, corner_radi
 				font_size = 13,
 				ellipsize = true,
 				flex = 1,
+				min_width = 0,
 			})
 		)
 	else
@@ -1937,6 +1953,7 @@ local function render_input_mode(state: DialogState, modal_ctx: any, corner_radi
 				color = "text.strong",
 				font_size = 13,
 				ellipsize = true,
+				min_width = 0,
 			})
 		)
 		table.insert(
@@ -1944,6 +1961,7 @@ local function render_input_mode(state: DialogState, modal_ctx: any, corner_radi
 			ui.box({
 				key = "menu-input-caret",
 				width = 1.5,
+				min_width = 1.5,
 				height = 16,
 				bg = "text.strong",
 			})
@@ -1955,8 +1973,8 @@ local function render_input_mode(state: DialogState, modal_ctx: any, corner_radi
 		gap = 8,
 		align = "center",
 	}, {
-		render_outlined_button("menu-input-cancel", "Cancel", "cancel", button_radius),
-		render_primary_button("menu-input-submit", "OK", "submit", button_radius),
+		render_outlined_button("menu-input-cancel", "Cancel", "cancel", button_radius, 64),
+		render_primary_button("menu-input-submit", "OK", "submit", button_radius, 64),
 	})
 
 	local footer: ViewNode
@@ -1997,7 +2015,7 @@ local function render_input_mode(state: DialogState, modal_ctx: any, corner_radi
 			key = "menu-input-field",
 			bg = "surface.base",
 			border_color = "border.focus",
-			border_width = 1.5,
+			border_width = 2,
 			radius = field_radius,
 			padding = { v = 10, h = 12 },
 			gap = 1,
@@ -2150,7 +2168,7 @@ local function render_select_mode(state: DialogState, modal_ctx: any, corner_rad
 					key = "menu-opt-row:" .. tostring(idx),
 					bg = if is_sel then "accent.bg" else "transparent",
 					border_color = if is_sel then "border.focus" else "transparent",
-					border_width = if is_sel then 1.5 else 0,
+					border_width = if is_sel then 2 else 0,
 					radius = row_radius,
 					padding = { v = 10, h = 12 },
 					gap = 10,
@@ -2380,7 +2398,7 @@ local function render_keybindings_mode(state: DialogState, modal_ctx: any, corne
 				)
 			end
 			if kb.keys ~= "" then
-				table.insert(badge_children, render_key_combo("menu-kb-keys:" .. tostring(idx), kb.keys, keycap_radius))
+				table.insert(badge_children, render_key_combo("menu-kb-keys:" .. tostring(idx), kb.keys, keycap_radius, is_sel))
 			end
 
 			local row_content: ViewNode
@@ -2453,7 +2471,7 @@ local function render_keybindings_mode(state: DialogState, modal_ctx: any, corne
 					key = "menu-kb-row:" .. tostring(idx),
 					bg = if is_sel then "accent.bg" else "transparent",
 					border_color = if is_sel then "border.focus" else "transparent",
-					border_width = if is_sel then 1.5 else 0,
+					border_width = if is_sel then 2 else 0,
 					radius = row_radius,
 					padding = { v = 10, h = 12 },
 					align = "center",
@@ -2516,7 +2534,7 @@ local function render_power_mode(state: DialogState, modal_ctx: any, corner_radi
 				row_nodes,
 				ui.box({
 					key = "menu-power-group-sep",
-					padding = { v = 4 },
+					padding = { v = 4, h = 12 },
 				}, {
 					ui.separator({ key = "menu-power-sep-line" }),
 				})
@@ -2596,9 +2614,9 @@ local function render_power_mode(state: DialogState, modal_ctx: any, corner_radi
 					then "border.focus"
 					elseif is_sel then "text.muted"
 					else "transparent",
-				border_width = if is_sel then 1.5 else 0,
+				border_width = if is_sel then 2 else 0,
 				radius = row_radius,
-				padding = { v = 10, h = 12 },
+				padding = { v = 12, h = 12 },
 				gap = 10,
 				align = "center",
 				opacity = if item.available then 1.0 else 0.45,

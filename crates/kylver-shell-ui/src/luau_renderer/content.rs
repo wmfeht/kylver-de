@@ -12,31 +12,47 @@ use super::{
     resolve_named_icon, resolve_rune_family,
 };
 
+fn text_wrapper(align: TextAlign, label: El, style: &NodeStyle, shrink_ellipsize: bool) -> El {
+    let wrapper = match align {
+        TextAlign::Left => el(),
+        TextAlign::Center => row().justify_center(),
+        TextAlign::Right => row().justify_end(),
+    }
+    .child(label);
+    if shrink_ellipsize {
+        wrapper.min_w(0.0).shrink()
+    } else if style.flex.is_some() {
+        wrapper.min_w(0.0)
+    } else {
+        wrapper
+    }
+}
+
+fn render_text<S: LuauHostTarget>(
+    render: NodeRenderCtx<'_>,
+    style: &NodeStyle,
+    text: &str,
+    align: TextAlign,
+) -> El {
+    // Shrinkable leaves must opt out of intrinsic sizing so Rune can wrap or ellipsize them.
+    let mut label = build_styled_text(text, style, render.ctx);
+    let shrink_ellipsize = style.ellipsize && style.min_width == Some(0.0);
+    if style.wrap && !style.ellipsize {
+        label = label.min_w(0.0).shrink().wrap_anywhere();
+    } else if shrink_ellipsize {
+        label = label.min_w(0.0).shrink();
+    }
+    render.apply::<S>(text_wrapper(align, label, style, shrink_ellipsize))
+}
+
 pub(super) fn render_content<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNode) -> El {
-    let ctx = render.ctx;
-    let look = ctx.look;
+    let look = render.ctx.look;
     match node {
         ViewNode::Text {
             props,
             text: s,
             align,
-        } => {
-            // Wrapped leaves must shrink to the wrapper before Rune can measure lines.
-            let mut label = build_styled_text(s, &props.style, ctx);
-            if props.style.wrap && !props.style.ellipsize {
-                label = label.min_w(0.0).shrink().wrap_anywhere();
-            }
-            let mut wrapper = match align {
-                TextAlign::Left => el(),
-                TextAlign::Center => row().justify_center(),
-                TextAlign::Right => row().justify_end(),
-            }
-            .child(label);
-            if props.style.flex.is_some() {
-                wrapper = wrapper.min_w(0.0);
-            }
-            render.apply::<S>(wrapper)
-        }
+        } => render_text::<S>(render, &props.style, s, *align),
         ViewNode::Icon {
             props,
             source,

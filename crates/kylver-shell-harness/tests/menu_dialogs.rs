@@ -15,6 +15,7 @@ struct LookSpec {
     theme_toml: &'static str,
     sans: &'static str,
     mono: &'static str,
+    embedded_fonts: bool,
 }
 
 const ROUNDED_INTER: LookSpec = LookSpec {
@@ -22,6 +23,7 @@ const ROUNDED_INTER: LookSpec = LookSpec {
     theme_toml: "preset = \"kylver\"\nroundness = 1.0\n",
     sans: "Inter",
     mono: "JetBrainsMono Nerd Font",
+    embedded_fonts: true,
 };
 
 const SQUARE_FIRACODE: LookSpec = LookSpec {
@@ -29,6 +31,7 @@ const SQUARE_FIRACODE: LookSpec = LookSpec {
     theme_toml: "preset = \"kylver\"\nroundness = 0.0\n",
     sans: "FiraCode Nerd Font Propo",
     mono: "FiraCode Nerd Font Propo",
+    embedded_fonts: false,
 };
 
 const LIGHT_ROUNDED: LookSpec = LookSpec {
@@ -36,6 +39,7 @@ const LIGHT_ROUNDED: LookSpec = LookSpec {
     theme_toml: "preset = \"kylver-light\"\nroundness = 1.0\n",
     sans: "Inter",
     mono: "JetBrainsMono Nerd Font",
+    embedded_fonts: true,
 };
 
 fn harness(size: (f32, f32), spec: LookSpec) -> HeadlessHarness {
@@ -43,7 +47,7 @@ fn harness(size: (f32, f32), spec: LookSpec) -> HeadlessHarness {
         viewport_size: size,
         bar_mode: BarMode::LuauStatusBar,
         extensions_dir: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions").into()),
-        embedded_fonts: false,
+        embedded_fonts: spec.embedded_fonts,
         ..HarnessConfig::default()
     })
     .expect("offline menu dialog harness");
@@ -346,5 +350,48 @@ fn select_keybindings_and_confirm_handle_overflow_narrow_and_scaled_text() {
         snap_if_requested(&n_img, &format!("{slug}.png"));
         narrow.press_key(Key::Escape);
         assert_no_power_actions(&narrow, slug);
+    }
+}
+
+#[test]
+fn input_long_typed_value_ellipsizes_inside_field_while_short_value_hugs_caret() {
+    for spec in [ROUNDED_INTER, SQUARE_FIRACODE] {
+        let mut short = harness((1440.0, 900.0), spec);
+        short.open_modal(
+            "menu.input",
+            json!({ "prompt": "Input", "initial": "Sample input" }),
+        );
+        let short_els = short.elements();
+        let short_field = find_key(&short_els, "input-field").rect;
+        let short_val = find_key(&short_els, "input-value").rect;
+        let short_caret = find_key(&short_els, "input-caret").rect;
+        assert_contained(short_field, short_val, "short input-value");
+        assert_contained(short_field, short_caret, "short input-caret");
+        assert!(
+            short_caret[0] - (short_val[0] + short_val[2]) <= 4.0,
+            "{}: caret must hug short text: val={short_val:?} caret={short_caret:?}",
+            spec.tag
+        );
+
+        let long_text = "A very long typed configuration value that exceeds the dialog input field width and must ellipsize cleanly before the caret";
+        let mut long = harness((1440.0, 900.0), spec);
+        long.open_modal(
+            "menu.input",
+            json!({ "prompt": "Input", "initial": long_text }),
+        );
+        let long_els = long.elements();
+        let long_field = find_key(&long_els, "input-field").rect;
+        let long_val = find_key(&long_els, "input-value").rect;
+        let long_caret = find_key(&long_els, "input-caret").rect;
+        assert_contained(long_field, long_val, "long input-value");
+        assert_contained(long_field, long_caret, "long input-caret");
+        assert!(
+            long_val[0] + long_val[2] <= long_caret[0] + 1.0,
+            "{}: long text must stop before caret: val={long_val:?} caret={long_caret:?}",
+            spec.tag
+        );
+        let img = render_image(&long);
+        assert_no_default_focus_ring(&img, &format!("{}-long-input", spec.tag));
+        snap_if_requested(&img, &format!("{}-long-input.png", spec.tag));
     }
 }
