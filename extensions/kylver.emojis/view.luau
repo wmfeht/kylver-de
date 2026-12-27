@@ -38,7 +38,7 @@ local View = {}
 local MAX_VISIBLE_ROWS = 5
 local GRID_GAP = 4
 local CARD_PADDING = 14
-local SECTION_GAP = 10
+local SECTION_GAP = 12
 local COMPACT_GAP = 4
 
 local BAR_EMOJI_GLYPH = "󰞅"
@@ -65,6 +65,7 @@ type Layout = {
 	short_hint: boolean,
 	compact_count: boolean,
 	compact: boolean,
+	copy_height: number,
 }
 
 function View.layout(config: EmojiConfig, modal_ctx: any): Layout
@@ -75,11 +76,12 @@ function View.layout(config: EmojiConfig, modal_ctx: any): Layout
 	local height = math.max(240, ctx.monitor_height or 1080) * 0.85 - 2 * CARD_PADDING
 	local cols = config.columns
 	local cell = math.min(54, math.floor((width - (cols - 1) * GRID_GAP) / cols))
-	local stack_footer = width < 400 * scale
+	local copy_height = math.max(30, math.ceil(26 * scale))
+	local stack_footer = width < 350 * scale
 	local search = 12 + math.max(26, math.ceil(18 * scale))
-	local tabs = math.max(30, math.ceil(20 * scale))
-	local footer_row = math.max(30, math.ceil(20 * scale))
-	local hint_extra = if stack_footer then 4 + math.ceil(22 * scale) else 0
+	local tabs = 6 + math.max(30, math.ceil(20 * scale))
+	local footer_row = copy_height
+	local hint_extra = if stack_footer then 6 + copy_height else 0
 	local body = height - search - tabs - 1 - footer_row - hint_extra
 	local available = body - math.max(38, math.ceil(40 * scale)) - 5 * SECTION_GAP
 	local compact = available < math.max(cell, math.ceil(56 * scale))
@@ -94,10 +96,11 @@ function View.layout(config: EmojiConfig, modal_ctx: any): Layout
 		glyph_size = math.min(24, math.floor(cell * 0.72) / scale),
 		rows = math.clamp(math.floor((available + GRID_GAP) / (cell + GRID_GAP)), 1, MAX_VISIBLE_ROWS),
 		empty_height = math.clamp(available, math.ceil(17 * scale), 220),
-		tab_count = if width >= 400 * scale then 3 else 1,
+		tab_count = if width >= 350 * scale then 3 else 1,
 		stack_footer = stack_footer,
 		short_hint = width < 260 * scale,
 		compact_count = width < 280 * scale,
+		copy_height = copy_height,
 	}
 end
 
@@ -155,6 +158,7 @@ local function category_tabs(state: EmojiState, width: number, tab_count: number
 	local count = math.min(tab_count, #state.categories)
 	local first = math.clamp(active - math.floor(count / 2), 1, #state.categories - count + 1)
 	local inner_tabs: { ViewNode } = {}
+	local inner_tab_radius = math.max(0, tab_radius - 3)
 	for i = first, first + count - 1 do
 		local cat = state.categories[i]
 		local selected = i == active
@@ -162,7 +166,7 @@ local function category_tabs(state: EmojiState, width: number, tab_count: number
 			key = "emoji-tab:" .. tostring(i) .. ":" .. cat,
 			flex = if count == 1 then 1 else category_tab_weight(cat),
 			min_width = 0,
-			radius = tab_radius,
+			radius = inner_tab_radius,
 			clip = true,
 			align = "stretch",
 			justify = "space-between",
@@ -206,6 +210,7 @@ local function category_tabs(state: EmojiState, width: number, tab_count: number
 			min_width = 0,
 			bg = "surface.deep",
 			radius = tab_radius,
+			padding = { v = 3, h = 3 },
 			clip = true,
 			gap = 0,
 			align = "stretch",
@@ -343,7 +348,7 @@ local function render_hint_group(key: string, cap: string, label: string, radius
 		align = "center",
 		gap = 5,
 	}, {
-		render_keycap(key .. ":cap", cap, radius, "border.base", "text.strong", "surface.deep"),
+		render_keycap(key .. ":cap", cap, radius, "text.muted", "text.strong", "surface.deep"),
 		ui.text(label, {
 			color = "text.base",
 			font_size = 11,
@@ -541,7 +546,7 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 			key = "emoji-footer-meta",
 			flex = 1,
 			min_width = 0,
-			gap = 2,
+			gap = 4,
 		}, {
 			ui.text(footer_name, {
 				key = "emoji-footer-name",
@@ -592,7 +597,7 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 				key = "emoji-footer-copy",
 				bg = "accent",
 				radius = btn_radius,
-				height = 30,
+				height = layout.copy_height,
 				padding = { v = 0, h = 10 },
 				gap = 7,
 				align = "center",

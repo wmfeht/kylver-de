@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness};
+use kylver_tokens::Rgba;
 use rune::{ElementInfo, Key};
 
 const CARD: &str = "luau-modal-card:kylver.emojis";
@@ -239,4 +240,136 @@ fn emoji_picker_zero_results_tab_and_escape_flow() {
         h.telemetry()["active_modal"].is_null(),
         "Escape on empty query must close the modal"
     );
+}
+
+fn pixel_rgba(img: &image::RgbaImage, x: f32, y: f32) -> Rgba {
+    let px = x.round().clamp(0.0, (img.width() - 1) as f32) as u32;
+    let py = y.round().clamp(0.0, (img.height() - 1) as f32) as u32;
+    let [r, g, b, a] = img.get_pixel(px, py).0;
+    Rgba::from_rgba8(r, g, b, a)
+}
+
+fn assert_keycap_border_contrast(h: &HeadlessHarness, png: &[u8], tag: &str) {
+    let img = image::load_from_memory(png)
+        .expect("decode emoji picker png")
+        .to_rgba8();
+    let cap = rect(h, "hint-tab:cap");
+    let mid_x = cap[0] + cap[2] * 0.5;
+    let border_px = pixel_rgba(&img, mid_x, cap[1] + 0.5);
+    let card_px = pixel_rgba(&img, mid_x, cap[1] - 3.0);
+    let fill_px = pixel_rgba(&img, mid_x, cap[1] + 2.5);
+    let vs_card = border_px.contrast_ratio(card_px);
+    let vs_fill = border_px.contrast_ratio(fill_px);
+    assert!(
+        vs_card >= 3.0,
+        "{tag}: keycap border vs card contrast {vs_card:.2} < 3.0 (border={border_px:?}, card={card_px:?})"
+    );
+    assert!(
+        vs_fill >= 3.0,
+        "{tag}: keycap border vs fill contrast {vs_fill:.2} < 3.0 (border={border_px:?}, fill={fill_px:?})"
+    );
+}
+
+fn visible_category_tabs(h: &HeadlessHarness) -> Vec<[f32; 4]> {
+    h.elements()
+        .into_iter()
+        .filter(|el| !el.exiting)
+        .filter(|el| {
+            el.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("luau:kylver.emojis:emoji-tab:"))
+        })
+        .map(|el| el.rect)
+        .collect()
+}
+
+fn assert_track_and_preview_spacing(h: &HeadlessHarness, tag: &str) {
+    let track = rect(h, "category-track");
+    let tabs = visible_category_tabs(h);
+    assert_eq!(tabs.len(), 3, "{tag}: expected 3 visible category tabs");
+    for tab in tabs {
+        assert!(
+            tab[1] - track[1] >= 2.5 && (track[1] + track[3]) - (tab[1] + tab[3]) >= 2.5,
+            "{tag}: category tab {tab:?} lacks vertical track padding inside {track:?}"
+        );
+    }
+    let name = rect(h, "footer-name");
+    let keywords = rect(h, "footer-keywords");
+    assert!(
+        keywords[1] - (name[1] + name[3]) >= 3.5,
+        "{tag}: preview title {name:?} and keywords {keywords:?} gap < 4 px"
+    );
+}
+
+#[test]
+fn emoji_picker_keycap_border_contrast_in_dark_and_light_themes() {
+    let cases = [
+        ThemeCase {
+            tag: "keycap-dark",
+            theme_toml: "roundness = 1.0\n[typography]\nsans = \"Inter\"\n[motion]\nanimations_enabled = false\n",
+            sans: "Inter",
+            mono: "ui-monospace",
+        },
+        ThemeCase {
+            tag: "keycap-light",
+            theme_toml: "preset = \"kylver-light\"\nroundness = 1.0\n[typography]\nsans = \"Inter\"\n[motion]\nanimations_enabled = false\n",
+            sans: "Inter",
+            mono: "ui-monospace",
+        },
+    ];
+    for case in &cases {
+        let mut h = emoji_picker(case, (1440.0, 900.0));
+        press_text(&mut h, "cat");
+        let png = save_snap(&h, case.tag);
+        assert_keycap_border_contrast(&h, &png, case.tag);
+        assert_track_and_preview_spacing(&h, case.tag);
+    }
+}
+
+#[test]
+fn emoji_picker_scaled_text_keeps_inline_footer_and_three_tabs() {
+    let cases = [
+        ThemeCase {
+            tag: "cat-base-size-15",
+            theme_toml: "roundness = 1.0\n[typography]\nsans = \"Inter\"\nbase_size = 15.0\n[motion]\nanimations_enabled = false\n",
+            sans: "Inter",
+            mono: "ui-monospace",
+        },
+        ThemeCase {
+            tag: "cat-base-size-15-firacode",
+            theme_toml: "roundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nbase_size = 15.0\n[motion]\nanimations_enabled = false\n",
+            sans: "FiraCode Nerd Font Propo",
+            mono: "FiraCode Nerd Font Propo",
+        },
+    ];
+    for case in &cases {
+        let mut h = emoji_picker(case, (1440.0, 900.0));
+        press_text(&mut h, "cat");
+        press_key(&mut h, Key::Right);
+        assert_no_footer_clipping(&h, case.tag);
+        assert_track_and_preview_spacing(&h, case.tag);
+
+        let hint = rect(&h, "footer-hint");
+        let copy = rect(&h, "footer-copy");
+        let hint_cy = hint[1] + hint[3] * 0.5;
+        let copy_cy = copy[1] + copy[3] * 0.5;
+        assert!(
+            (hint_cy - copy_cy).abs() <= 1.5,
+            "{}: footer must stay inline at base_size=15.0 (hint={hint:?}, copy={copy:?})",
+            case.tag
+        );
+        assert!(
+            copy[3] >= 33.0,
+            "{}: Copy button height {} must scale >= 33 px at base_size=15.0",
+            case.tag,
+            copy[3]
+        );
+        let cap = rect(&h, "footer-copy-cap");
+        assert!(
+            cap[1] - copy[1] >= 2.0 && (copy[1] + copy[3]) - (cap[1] + cap[3]) >= 2.0,
+            "{}: Copy keycap {cap:?} lacks vertical padding inside {copy:?}",
+            case.tag
+        );
+        save_snap(&h, case.tag);
+    }
 }
