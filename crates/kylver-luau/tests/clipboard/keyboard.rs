@@ -57,7 +57,7 @@ fn pinned_first_ordering_fuzzy_search_ranking_and_utf8_detail_capping() {
     );
     assert_eq!(
         text_at_key(&search_tree, "clipboard-match-count"),
-        Some("5 / 7")
+        Some("5 matches")
     );
 }
 
@@ -78,7 +78,7 @@ fn check_pinned_first(mgr: &mut ExtensionManager, ctx: &ModalCtx) {
         ],
         "empty query must preserve pinned-first ordering"
     );
-    assert_eq!(text_at_key(&tree, "clipboard-match-count"), Some("7 / 7"));
+    assert_eq!(text_at_key(&tree, "clipboard-match-count"), Some("7 items"));
     check_pin_badge(&tree, "clipboard-row-pin-badge:pinned_prefix");
     assert_eq!(
         text_at_key(&tree, "clipboard-row-preview:pinned_other"),
@@ -88,7 +88,16 @@ fn check_pinned_first(mgr: &mut ExtensionManager, ctx: &ModalCtx) {
 }
 
 fn check_pin_badge(tree: &ViewNode, key: &str) {
-    assert_eq!(text_at_key(tree, key), Some("󰐃"));
+    assert!(
+        matches!(
+            find_node_by_key(tree, key),
+            Some(ViewNode::Icon {
+                source: kylver_luau::IconSource::Named(name),
+                ..
+            }) if name == "pin"
+        ),
+        "expected named 'pin' icon at {key}"
+    );
 }
 
 #[test]
@@ -208,17 +217,20 @@ fn check_escape_sequence(mgr: &mut ExtensionManager, bridge: &ClipboardMockBridg
 }
 
 fn check_copy_on_enter(mgr: &mut ExtensionManager, bridge: &ClipboardMockBridge) {
-    // Re-open, select b2, press Enter -> copy_entry("b2") + close_modal("kylver.clipboard", "apply").
+    // Re-open, select b2, press Enter -> paste_entry("b2") + close_modal("kylver.clipboard", "apply").
     bridge.clear_logs();
     let _ctx2 = open_modal(mgr);
     press_key(mgr, "ArrowDown");
+    assert!(
+        bridge.pasted_entries().is_empty(),
+        "Arrow navigation must never paste"
+    );
     press_key(mgr, "Enter");
 
-    assert!(
-        bridge.service_calls().iter().any(|(d, m, p)| {
-            *d == ServiceDomain::Clipboard && m == "copy" && p == &json!("b2")
-        }),
-        "Enter must invoke shell.clipboard.copy_entry('b2'), calls={:?}",
+    assert_eq!(
+        bridge.pasted_entries(),
+        vec!["b2"],
+        "Enter must invoke shell.clipboard.paste_entry('b2') once, calls={:?}",
         bridge.service_calls()
     );
     assert!(
@@ -230,5 +242,96 @@ fn check_copy_on_enter(mgr: &mut ExtensionManager, bridge: &ClipboardMockBridge)
         )),
         "Enter must close modal with reason 'apply', cmds={:?}",
         bridge.ui_commands()
+    );
+}
+
+fn type_query(mgr: &mut ExtensionManager, query: &str) {
+    for ch in query.chars() {
+        assert!(mgr.on_modal_key(
+            "kylver.clipboard",
+            json!({ "key": ch.to_string(), "text": ch.to_string() })
+        ));
+    }
+}
+
+fn verify_non_pasting_actions(
+    mgr: &mut ExtensionManager,
+    bridge: &ClipboardMockBridge,
+    ctx: &ModalCtx,
+) {
+    bridge.clear_logs();
+    let _ctx2 = open_modal(mgr);
+    let _ = mgr.dispatch_action(
+        "kylver.clipboard",
+        "copy_selected",
+        json!({ "id": "e4", "index": 4 }),
+    );
+    assert_eq!(bridge.copied_entries(), vec!["e4"]);
+    assert!(bridge.pasted_entries().is_empty(), "Copy must never paste");
+    assert!(
+        bridge.ui_commands().is_empty(),
+        "Copy must keep modal open without closing"
+    );
+    let _ = mgr.dispatch_action("kylver.clipboard", "toggle_pin", json!({ "id": "e4" }));
+    let _ = mgr.dispatch_action("kylver.clipboard", "delete_entry", json!({ "id": "e10" }));
+    type_query(mgr, "http");
+    let _ = mgr.dispatch_action("kylver.clipboard", "clear_query", Value::Null);
+    assert_eq!(rendered_row_ids(&render_modal(mgr, ctx)).len(), 9);
+    assert!(
+        bridge.pasted_entries().is_empty(),
+        "Copy, Pin, Remove, and clearing search must never paste"
+    );
+}
+
+#[test]
+fn one_click_paste_copy_only_target_gone_and_non_pasting_actions() {
+    let entries: Vec<Value> = (1..=10)
+        .map(|i| {
+            let text = if i == 4 {
+                "https://kylver.dev/docs/extensions".to_owned()
+            } else if i == 7 {
+                "http://localhost:8080/health".to_owned()
+            } else {
+                format!("synthetic entry {i}")
+            };
+            text_entry(&format!("e{i}"), &text, i == 1)
+        })
+        .collect();
+    let bridge = Arc::new(ClipboardMockBridge::new(entries));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = open_modal(&mut mgr);
+    bridge.clear_logs();
+
+    type_query(&mut mgr, "http");
+    let filtered_tree = render_modal(&mut mgr, &ctx);
+    assert_eq!(rendered_row_ids(&filtered_tree), vec!["e4", "e7"]);
+    assert_eq!(
+        text_at_key(&filtered_tree, "clipboard-match-count"),
+        Some("2 matches")
+    );
+    assert!(bridge.pasted_entries().is_empty());
+
+    if let Err(err) = mgr.dispatch_action("kylver.clipboard", "select_entry", json!({ "index": 2 }))
+    {
+        panic!("select_entry failed: {err}");
+    }
+    assert_eq!(bridge.pasted_entries(), vec!["e7"]);
+    assert!(bridge.ui_commands().iter().any(|cmd| matches!(
+        cmd,
+        UiCommand::CloseModal { modal_id, reason }
+            if modal_id.as_deref() == Some("kylver.clipboard")
+                && reason.as_deref() == Some("apply")
+    )));
+    // Duplicate click while closing must never paste twice.
+    let _ = mgr.dispatch_action("kylver.clipboard", "select_entry", json!({ "index": 2 }));
+    assert_eq!(bridge.pasted_entries(), vec!["e7"]);
+
+    verify_non_pasting_actions(&mut mgr, &bridge, &ctx);
+
+    bridge.set_target_window_alive(false);
+    let _ = mgr.dispatch_action("kylver.clipboard", "select_entry", json!({ "index": 1 }));
+    assert!(
+        bridge.pasted_entries().is_empty(),
+        "paste must be cancelled cleanly when target window disappears"
     );
 }

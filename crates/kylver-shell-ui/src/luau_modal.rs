@@ -36,6 +36,7 @@ struct CachedModalContext {
     corner_radius: f32,
     reduce_motion: bool,
     is_light: bool,
+    focused_window_id: Option<u64>,
 }
 
 impl Default for CachedModalContext {
@@ -49,6 +50,7 @@ impl Default for CachedModalContext {
             corner_radius: 10.0,
             reduce_motion: false,
             is_light: false,
+            focused_window_id: None,
         }
     }
 }
@@ -145,6 +147,7 @@ impl LuauModalSurface {
         cached.corner_radius = panel_style.corner_radius;
         cached.reduce_motion = !look.animations;
         cached.is_light = ctx.snapshot.theme.tokens.is_light;
+        cached.focused_window_id = ctx.snapshot.compositor.raw().focused_window_id;
     }
 
     fn cached_context(&self) -> CachedModalContext {

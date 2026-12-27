@@ -171,13 +171,20 @@ impl HarnessActionLoop {
             open_generation: 1,
             args: json!({}),
         };
+        let target_window_id = self
+            .compositor_state
+            .as_ref()
+            .and_then(|comp| comp.focused_window_id);
         let _ = mgr.on_modal_open(&ext_id, json!({}), &modal_ctx);
-        active_modal.set(ActiveModal {
-            ext_id,
-            args: json!({}),
-            monitor: Some("DP-1".to_owned()),
-            spec,
-        });
+        active_modal.set_with_target(
+            ActiveModal {
+                ext_id,
+                args: json!({}),
+                monitor: Some("DP-1".to_owned()),
+                spec,
+            },
+            target_window_id,
+        );
         self.modal_visible = true;
         true
     }
@@ -250,6 +257,13 @@ impl HarnessActionLoop {
             | SetKeyboardLayoutIndex(_) => {
                 if let Some(comp) = &mut self.compositor_state {
                     compositor::apply(comp, action, hub);
+                }
+            }
+            PasteToWindow { window_id, .. } => {
+                if let Some(comp) = &mut self.compositor_state
+                    && comp.windows.iter().any(|w| w.id == window_id)
+                {
+                    compositor::apply(comp, FocusWindow(window_id), hub);
                 }
             }
             SetKeyboardMode { .. }
@@ -339,6 +353,12 @@ fn action_to_json(action: &ShellAction) -> Value {
         | RetryResumeWindow(_)
         | CloseWindow(_)
         | ToggleFloat(_) => workspace_action_json(action),
+        PasteToWindow {
+            window_id,
+            entry_id,
+        } => {
+            json!({ "kind": "PasteToWindow", "window_id": window_id, "entry_id": entry_id })
+        }
         launch @ (LaunchApp { .. } | OpenFile(_) | RemoveRecentFile(_) | AnnotateScreenshot(_)) => {
             file_action_json(launch)
         }

@@ -332,7 +332,7 @@ fn check_zero_pins() {
     let initial = render_modal(&mut mgr, &ctx);
     assert_eq!(
         button_label_at_key(&initial, "clipboard-clear-btn"),
-        Some("Clear All")
+        Some("Clear history")
     );
 
     dispatch_clear(&mut mgr, false);

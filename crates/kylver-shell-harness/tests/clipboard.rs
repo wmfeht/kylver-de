@@ -57,10 +57,17 @@ fn check_buttons(h: &HeadlessHarness, row: &str, buttons: &[(&str, &str)]) {
         right = outer[0] + outer[2];
         let text = label_in(h, outer);
         assert_eq!(text.text.as_deref(), Some(label));
-        for axis in 0..2 {
-            let center = |r: [f32; 4]| r[axis] + r[axis + 2] * 0.5;
-            assert!((center(outer) - center(text.rect)).abs() < 1.0, "{label}");
-        }
+        let center_y = |r: [f32; 4]| r[1] + r[3] * 0.5;
+        assert!(
+            (center_y(outer) - center_y(text.rect)).abs() < 1.0,
+            "{label} vertical center mismatch"
+        );
+        // For buttons with a leading icon, the icon + gap + text group is centered.
+        let center_x = |r: [f32; 4]| r[0] + r[2] * 0.5;
+        assert!(
+            (center_x(outer) - center_x(text.rect)).abs() < 14.0,
+            "{label} horizontal center drifted too far"
+        );
     }
 }
 
@@ -132,7 +139,7 @@ fn clear_confirmation_leaves_room_for_search_and_count() {
         assert!(h.click_key(&key("clear-cancel-btn")));
         assert!(h.element_rect(&key("clear-cancel-btn")).is_none());
         assert!(h.element_rect(&key("clear-all-btn")).is_none());
-        check_buttons(&h, "header", &[("clear-btn", "Clear")]);
+        check_buttons(&h, "header", &[("clear-btn", "Clear history")]);
         assert_eq!(h.hub().clipboard().list().len(), count);
         assert!(h.click_key(&key("preview-delete-btn")));
         assert_eq!(h.hub().clipboard().list().len(), count - 1);
@@ -368,4 +375,222 @@ fn unmatched_query_stays_in_the_search_field() {
             assert!(inside(rect(&h, name), bar), "{name} outside {bar:?}");
         }
     }
+}
+
+fn paste_actions(h: &HeadlessHarness) -> Vec<(u64, String)> {
+    h.telemetry()["dispatched_actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a.get("kind").and_then(serde_json::Value::as_str) == Some("PasteToWindow"))
+        .map(|a| {
+            let wid = a
+                .get("window_id")
+                .and_then(serde_json::Value::as_u64)
+                .expect("window_id");
+            let eid = a
+                .get("entry_id")
+                .and_then(serde_json::Value::as_str)
+                .expect("entry_id")
+                .to_owned();
+            (wid, eid)
+        })
+        .collect()
+}
+
+fn seed_ten_entries(h: &mut HeadlessHarness) -> Vec<(String, String)> {
+    let _ = h.hub().clipboard().clear_with_options(true);
+    let mut out = Vec::new();
+    for i in 1..=10 {
+        let text = match i {
+            3 => "https://kylver.dev/docs/extensions".to_owned(),
+            8 => "http://localhost:8080/status".to_owned(),
+            _ => format!("fixture entry {i:02}"),
+        };
+        let entry = h
+            .hub()
+            .clipboard()
+            .record_text(&text, &["text/plain"])
+            .expect("record")
+            .expect("entry");
+        out.push((entry.id, text));
+    }
+    h.trigger_event("clipboard.changed", serde_json::Value::Null);
+    out
+}
+
+fn second_http_row_and_text(h: &HeadlessHarness) -> (String, String) {
+    let rows_prefix = key("row:");
+    let mut row_keys: Vec<String> = h
+        .elements()
+        .into_iter()
+        .filter_map(|el| {
+            let k = el.key?;
+            (!el.exiting && k.starts_with(&rows_prefix)).then_some(k)
+        })
+        .collect();
+    row_keys.sort();
+    assert_eq!(row_keys.len(), 2);
+    let second_key = row_keys[1].clone();
+    let second_id = second_key
+        .split_once("clipboard-row:")
+        .and_then(|(_, rest)| rest.split_once(':'))
+        .map(|(_, id)| id.to_owned())
+        .expect("row id");
+    let expected_text = h
+        .hub()
+        .clipboard()
+        .list()
+        .into_iter()
+        .find(|e| e.id == second_id)
+        .and_then(|e| e.text)
+        .expect("second text");
+    (second_key, expected_text)
+}
+
+#[test]
+fn filtered_row_click_pastes_clicked_entry_once_and_clear_restores_ten() {
+    let mut h = clipboard(FixtureProfile::Rich, 1.0, (1440.0, 900.0));
+    let seeded = seed_ten_entries(&mut h);
+    let target_window = h
+        .hub()
+        .snapshot()
+        .compositor
+        .raw()
+        .focused_window_id
+        .expect("focused fixture window");
+    assert_eq!(
+        seeded
+            .iter()
+            .filter(|(_, text)| text.contains("http"))
+            .count(),
+        2
+    );
+
+    // Filter to the two http entries, highlight the second via arrow, then clear & restore all 10.
+    h.press_key(Key::Text("http".to_owned()));
+    assert_eq!(
+        label_in(&h, rect(&h, "match-count")).text.as_deref(),
+        Some("2 matches")
+    );
+    h.press_key(Key::Down);
+    assert!(paste_actions(&h).is_empty(), "arrow must not paste");
+    assert!(h.click_key(&key("search-clear")));
+    assert_eq!(
+        label_in(&h, rect(&h, "match-count")).text.as_deref(),
+        Some("10 items")
+    );
+
+    // Non-pasting actions: Copy, Pin, Remove, Clear arm+cancel.
+    assert!(h.click_key(&key("preview-copy-btn")));
+    assert!(h.element_rect(CARD).is_some(), "Copy keeps picker open");
+    assert!(h.click_key(&key("preview-pin-btn")));
+    assert!(h.click_key(&key("clear-btn")));
+    assert!(h.click_key(&key("clear-cancel-btn")));
+    assert!(
+        paste_actions(&h).is_empty(),
+        "Copy, Pin, and Clear cancel must never paste"
+    );
+
+    // Filter again, highlight first row, click DIFFERENT row (second) -> pastes clicked row once.
+    h.press_key(Key::Text("http".to_owned()));
+    let (second_key, expected_text) = second_http_row_and_text(&h);
+
+    let mut receiving_field: Vec<String> = Vec::new();
+    assert!(h.click_key(&second_key));
+    for (wid, eid) in paste_actions(&h) {
+        if wid == target_window {
+            let text = h
+                .hub()
+                .clipboard()
+                .list()
+                .into_iter()
+                .find(|e| e.id == eid)
+                .and_then(|e| e.text)
+                .expect("pasted entry text");
+            receiving_field.push(text);
+        }
+    }
+    assert_eq!(receiving_field, vec![expected_text]);
+    assert!(
+        h.element_rect(CARD).is_none(),
+        "clicking a result row closes picker"
+    );
+}
+
+#[test]
+fn disappeared_target_window_cancels_paste_cleanly() {
+    let mut h = clipboard(FixtureProfile::Rich, 1.0, (1440.0, 900.0));
+    let mut comp = h.hub().snapshot().compositor.raw().clone();
+    let original_id = comp.focused_window_id.expect("focused window");
+    comp.windows.retain(|w| w.id != original_id);
+    comp.focused_window_id = comp.windows.first().map(|w| w.id);
+    h.hub().update_compositor_snapshot(comp);
+
+    let first_row = h
+        .elements()
+        .into_iter()
+        .find_map(|el| {
+            let k = el.key?;
+            (!el.exiting && k.starts_with(&key("row:1:"))).then_some(k)
+        })
+        .expect("first row");
+    assert!(h.click_key(&first_row));
+    assert!(
+        paste_actions(&h).is_empty(),
+        "paste must be cancelled when original target window disappears"
+    );
+    assert!(h.element_rect(CARD).is_none());
+}
+
+#[test]
+fn rounded_inter_and_square_firacode_keep_controls_aligned_without_clipping() {
+    let mut h = clipboard(FixtureProfile::Rich, 1.0, (1440.0, 900.0));
+    h.press_key(Key::Text("http".to_owned()));
+    let card = h.element_rect(CARD).expect("card");
+    for name in [
+        "header",
+        "search-focus",
+        "search-bar",
+        "preview-pane",
+        "preview-actions",
+        "footer",
+    ] {
+        assert!(inside(rect(&h, name), card), "rounded: {name} outside card");
+    }
+    assert!(
+        element(&h, "search-bar").radius > 0.0,
+        "rounded theme should have positive corner radius"
+    );
+
+    // Switch to square corners and FiraCode Nerd Font Propo.
+    let _ = h.hub().apply_theme_toml(
+        "roundness = 0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nmono = \"FiraCode Nerd Font Propo\"\n",
+    );
+    h.set_font_families("FiraCode Nerd Font Propo", "FiraCode Nerd Font Propo");
+    h.advance(std::time::Duration::from_millis(50));
+    let card_sq = h.element_rect(CARD).expect("square card");
+    for name in [
+        "header",
+        "search-focus",
+        "search-bar",
+        "preview-pane",
+        "preview-actions",
+        "footer",
+    ] {
+        assert!(
+            inside(rect(&h, name), card_sq),
+            "square: {name} outside card"
+        );
+    }
+    assert_eq!(
+        element(&h, "search-bar").radius,
+        0.0,
+        "square mode must report 0 radius on search bar"
+    );
+    assert_eq!(
+        element(&h, "preview-copy-btn").radius,
+        0.0,
+        "square mode must report 0 radius on Copy button"
+    );
 }

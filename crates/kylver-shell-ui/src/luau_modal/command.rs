@@ -106,12 +106,15 @@ impl LuauModalSurface {
         parsed_args: serde_json::Value,
     ) {
         let cached = self.cached_context();
-        let previous = self.active_modal.set(ActiveModal {
-            ext_id: resolved_id.to_owned(),
-            args: parsed_args.clone(),
-            monitor: cached.has_context.then(|| cached.output_name.clone()),
-            spec,
-        });
+        let previous = self.active_modal.set_with_target(
+            ActiveModal {
+                ext_id: resolved_id.to_owned(),
+                args: parsed_args.clone(),
+                monitor: cached.has_context.then(|| cached.output_name.clone()),
+                spec,
+            },
+            cached.focused_window_id,
+        );
 
         if previous
             .as_ref()
