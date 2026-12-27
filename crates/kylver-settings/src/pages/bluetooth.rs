@@ -8,9 +8,8 @@ use rune::{Cursor, El, col, el, row, text};
 
 use crate::controls::{
     BadgeTone, DISABLED_OPACITY, action_button, badge_pill, card_surface, control_border,
-    group_card, icon_button, mono_font, panel_border, readable_accent_ink, readable_body_ink,
-    row_desc_font, row_title_font, section_heading, section_heading_font, small_medium_font,
-    switch_control,
+    group_card, icon_button, mono_font, panel_border, readable_body_ink, row_desc_font,
+    row_title_font, section_heading, section_heading_font, small_medium_font, switch_control,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
@@ -21,7 +20,7 @@ use crate::state::{
 mod nearby;
 mod remove_confirm;
 use nearby::{discovery_toggle_button, empty_row_with_action, nearby_heading, nearby_section};
-use remove_confirm::remove_confirm_row;
+use remove_confirm::{ConfirmRowLayout, remove_confirm_row};
 
 pub const SEARCH_KEYWORDS: &str = "bluetooth bt bluez adapter powered discoverable scan discovery paired nearby devices connect disconnect pair trust trusted remove headset headphones audio speaker keyboard mouse battery rssi signal";
 
@@ -784,9 +783,18 @@ fn paired_section(
         );
     }
 
+    let total = visible.len();
     let rows: Vec<Option<El>> = visible
         .into_iter()
-        .map(|dev| Some(paired_device_row(state, dev, look, compact)))
+        .enumerate()
+        .map(|(idx, dev)| {
+            let layout = ConfirmRowLayout {
+                compact,
+                is_first: idx == 0,
+                is_last: idx + 1 == total,
+            };
+            Some(paired_device_row(state, dev, look, layout))
+        })
         .collect();
     group_card(look, rows)
 }
@@ -795,14 +803,14 @@ fn paired_device_row(
     state: &SettingsState,
     dev: &BluetoothDevice,
     look: &KylverLook,
-    compact: bool,
+    layout: ConfirmRowLayout,
 ) -> El {
     let key_suffix = device_key_suffix(dev);
     let pending = state.bluetooth_pending_op(&dev.address);
     let confirming_remove = pending.is_none() && state.bluetooth_matches_remove_confirm(dev);
 
     if confirming_remove {
-        return remove_confirm_row(dev, look, &key_suffix, compact);
+        return remove_confirm_row(dev, look, &key_suffix, layout);
     }
 
     let icon_slot = paired_icon(dev, look, &key_suffix);
@@ -817,13 +825,13 @@ fn paired_device_row(
         .key(format!("bt-paired-identity-{key_suffix}"))
         .grow(1.0)
         .shrink()
-        .min_w(if compact { 0.0 } else { 180.0 })
+        .min_w(if layout.compact { 0.0 } else { 180.0 })
         .gap(14.0)
         .items_center()
         .child(icon_slot)
         .child(copy);
 
-    if compact {
+    if layout.compact {
         col()
             .key(format!("bt-paired-row-{key_suffix}"))
             .w_full()
@@ -971,6 +979,7 @@ fn paired_actions(dev: &BluetoothDevice, look: &KylverLook, key_suffix: &str) ->
 
     let trust_pill = trust_toggle_pill(look, key_suffix, dev);
 
+    let device_label = format!("{} ({})", dev.display_name(), dev.address);
     let conn_btn = if connected {
         action_button(
             look,
@@ -981,6 +990,7 @@ fn paired_actions(dev: &BluetoothDevice, look: &KylverLook, key_suffix: &str) ->
             false,
             move |s, _| s.bluetooth_disconnect(&addr_conn),
         )
+        .label(format!("Disconnect {device_label}"))
     } else {
         action_button(
             look,
@@ -991,6 +1001,7 @@ fn paired_actions(dev: &BluetoothDevice, look: &KylverLook, key_suffix: &str) ->
             false,
             move |s, _| s.bluetooth_connect(&addr_conn),
         )
+        .label(format!("Connect {device_label}"))
     };
 
     let remove_btn = icon_button(
@@ -1032,7 +1043,7 @@ fn trust_toggle_pill(look: &KylverLook, key_suffix: &str, dev: &BluetoothDevice)
             "Trust",
         )
     };
-    let ink = readable_accent_ink(look, card_surface(look), fill, preferred_ink);
+    let ink = readable_body_ink(look, card_surface(look), fill, preferred_ink);
     let addr = dev.address.clone();
 
     row()

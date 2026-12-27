@@ -68,6 +68,7 @@ fn repair_copy_and_palette_meet_wcag_aa_across_bundled_themes() {
         let row_bg = composite_srgb_over(pal.tint_fill, card_bg);
         let cancel_bg = composite_srgb_over(pal.cancel_fill, row_bg);
         let danger_bg = composite_srgb_over(pal.danger_fill, row_bg);
+        let danger_hover_bg = composite_srgb_over(pal.danger_hover, danger_bg);
 
         for (role, fg, bg, min_ratio) in [
             ("title", pal.title_ink, row_bg, MIN_BODY_CONTRAST),
@@ -75,6 +76,12 @@ fn repair_copy_and_palette_meet_wcag_aa_across_bundled_themes() {
             ("icon", pal.icon_ink, row_bg, 3.0),
             ("cancel", pal.cancel_ink, cancel_bg, MIN_BODY_CONTRAST),
             ("danger", pal.danger_ink, danger_bg, MIN_BODY_CONTRAST),
+            (
+                "danger_hover",
+                pal.danger_ink,
+                danger_hover_bg,
+                MIN_BODY_CONTRAST,
+            ),
         ] {
             let ratio = linear_contrast_ratio(composite_srgb_over(fg, bg), bg);
             assert!(
@@ -141,6 +148,8 @@ fn remove_confirm_tracks_device_id_across_reorder_disappearance_and_adapters() {
     state.arm_bluetooth_remove_device(&hci1_dev.path, &hci1_dev.address);
     assert!(!state.bluetooth_matches_remove_confirm(&hci0_dev));
     assert!(state.bluetooth_matches_remove_confirm(&hci1_dev));
+    assert!(!state.confirm_bluetooth_remove_matches("", &hci1_dev.address));
+    assert!(state.confirm_bluetooth_remove_matches(&hci1_dev.path, &hci1_dev.address));
 
     state.nav.pending_focus_target = None;
     state.cancel_bluetooth_remove();

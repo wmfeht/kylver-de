@@ -7,11 +7,13 @@ use rune::{Color, Cursor, El, col, el, row, text};
 use super::device_icon;
 use crate::controls::{
     card_surface, composite_srgb_over, control_border, mono_font, readable_accent_ink,
-    readable_body_ink, readable_danger_ink, row_desc_font, row_title_font, small_medium_font,
+    readable_body_ink, readable_danger_ink_for_fills, row_desc_font, scaled_font,
+    small_medium_font,
 };
 use crate::state::SettingsState;
 
 const CONFIRM_TINT_ALPHA: f32 = 0.16;
+const DANGER_HOVER_ALPHA: f32 = 0.22;
 const ACCENT_BAR_WIDTH: f32 = 3.0;
 const BUTTON_HEIGHT: f32 = 32.0;
 
@@ -25,6 +27,7 @@ pub(super) struct ConfirmationPalette {
     pub(super) cancel_border: Color,
     pub(super) cancel_ink: Color,
     pub(super) danger_fill: Color,
+    pub(super) danger_hover: Color,
     pub(super) danger_border: Color,
     pub(super) danger_ink: Color,
 }
@@ -42,8 +45,14 @@ pub(super) fn confirmation_palette(look: &KylverLook) -> ConfirmationPalette {
     let cancel_ink = readable_body_ink(look, cancel_bg, Color::TRANSPARENT, c.text_strong);
 
     let danger_fill = c.danger.bg;
+    let danger_hover = kit.alpha(c.danger.border, DANGER_HOVER_ALPHA);
     let danger_bg = composite_srgb_over(danger_fill, row_bg);
-    let danger_ink = readable_danger_ink(look, danger_bg, c.danger.fg);
+    let danger_ink = readable_danger_ink_for_fills(
+        look,
+        danger_bg,
+        &[Color::TRANSPARENT, danger_hover],
+        c.danger.fg,
+    );
 
     ConfirmationPalette {
         tint_fill,
@@ -55,9 +64,22 @@ pub(super) fn confirmation_palette(look: &KylverLook) -> ConfirmationPalette {
         cancel_border: control_border(look),
         cancel_ink,
         danger_fill,
+        danger_hover,
         danger_border: c.danger.border,
         danger_ink,
     }
+}
+
+fn confirm_title_font(look: &KylverLook) -> rune::TextStyle {
+    let base = look.kit.ty.ui;
+    scaled_font(
+        look,
+        rune::TextStyle {
+            size: base.size + 1.0,
+            weight: 700.0,
+            ..base
+        },
+    )
 }
 
 pub(super) fn repair_copy(icon: Option<&str>) -> &'static str {
@@ -81,24 +103,16 @@ fn device_status_label(dev: &BluetoothDevice) -> &'static str {
     }
 }
 
-pub(super) fn remove_confirm_row(
-    dev: &BluetoothDevice,
-    look: &KylverLook,
-    key_suffix: &str,
-    compact: bool,
-) -> El {
-    let pal = confirmation_palette(look);
-    let icon_slot = el()
-        .key(format!("bt-paired-icon-{key_suffix}"))
-        .size(24.0, 24.0)
-        .center()
-        .shrink()
-        .child(look.icon_el(device_icon(dev.icon.as_deref()), 18.0, pal.icon_ink));
+#[derive(Clone, Copy)]
+pub(super) struct ConfirmRowLayout {
+    pub(super) compact: bool,
+    pub(super) is_first: bool,
+    pub(super) is_last: bool,
+}
 
-    let copy = confirm_copy(dev, look, &pal, key_suffix);
-    let actions = confirm_actions(dev, look, &pal, key_suffix);
-
-    let inner = if compact {
+fn confirm_inner(key_suffix: &str, compact: bool, (icon_slot, copy, actions): (El, El, El)) -> El {
+    let key = format!("bt-remove-confirm-inner-{key_suffix}");
+    if compact {
         let content_row = row()
             .w_full()
             .min_w(0.0)
@@ -107,7 +121,7 @@ pub(super) fn remove_confirm_row(
             .child(icon_slot)
             .child(copy);
         col()
-            .key(format!("bt-remove-confirm-inner-{key_suffix}"))
+            .key(key)
             .w_full()
             .min_w(0.0)
             .gap(12.0)
@@ -115,7 +129,7 @@ pub(super) fn remove_confirm_row(
             .child(row().w_full().justify_end().child(actions))
     } else {
         row()
-            .key(format!("bt-remove-confirm-inner-{key_suffix}"))
+            .key(key)
             .w_full()
             .min_w(0.0)
             .flex_wrap()
@@ -127,11 +141,39 @@ pub(super) fn remove_confirm_row(
                     .shrink()
                     .min_w(220.0)
                     .gap(14.0)
-                    .items_center()
+                    .items_start()
                     .child(icon_slot)
                     .child(copy),
             )
             .child(actions)
+    }
+}
+
+pub(super) fn remove_confirm_row(
+    dev: &BluetoothDevice,
+    look: &KylverLook,
+    key_suffix: &str,
+    layout: ConfirmRowLayout,
+) -> El {
+    let pal = confirmation_palette(look);
+    let icon_slot = el()
+        .key(format!("bt-paired-icon-{key_suffix}"))
+        .size(24.0, 24.0)
+        .center()
+        .shrink()
+        .child(look.icon_el(device_icon(dev.icon.as_deref()), 18.0, pal.icon_ink));
+    let copy = confirm_copy(dev, look, &pal, key_suffix);
+    let actions = confirm_actions(dev, look, &pal, key_suffix);
+    let inner = confirm_inner(key_suffix, layout.compact, (icon_slot, copy, actions));
+    let top_r = if layout.is_first {
+        look.round(10.0)
+    } else {
+        0.0
+    };
+    let bot_r = if layout.is_last {
+        look.round(10.0)
+    } else {
+        0.0
     };
 
     el().key(format!("bt-paired-row-{key_suffix}"))
@@ -140,6 +182,7 @@ pub(super) fn remove_confirm_row(
         .pl(18.0)
         .pr(18.0)
         .py(14.0)
+        .corners([top_r, top_r, bot_r, bot_r])
         .fill(pal.tint_fill)
         .border_sides([0.0, 0.0, 0.0, ACCENT_BAR_WIDTH], pal.accent_bar)
         .child(inner)
@@ -186,17 +229,19 @@ fn confirm_copy(
         .child(
             text(format!("Remove {}?", dev.display_name()))
                 .key(format!("bt-remove-confirm-title-{key_suffix}"))
-                .font(row_title_font(look))
+                .font(confirm_title_font(look))
                 .color(pal.title_ink)
                 .wrap(),
         )
         .child(meta_line)
         .child(
-            text(repair_copy(dev.icon.as_deref()))
-                .key(format!("bt-remove-confirm-desc-{key_suffix}"))
-                .font(row_desc_font(look))
-                .color(pal.body_ink)
-                .wrap(),
+            el().pt(6.0).child(
+                text(repair_copy(dev.icon.as_deref()))
+                    .key(format!("bt-remove-confirm-desc-{key_suffix}"))
+                    .font(row_desc_font(look))
+                    .color(pal.body_ink)
+                    .wrap(),
+            ),
         )
 }
 
@@ -237,8 +282,7 @@ fn remove_button(
     pal: &ConfirmationPalette,
     key_suffix: &str,
 ) -> El {
-    let kit = &look.kit;
-    let c = &kit.c;
+    let c = &look.kit.c;
     let path_remove = dev.path.clone();
     let addr_remove = dev.address.clone();
     row()
@@ -253,7 +297,7 @@ fn remove_button(
         .radius(look.round(6.0))
         .fill(pal.danger_fill)
         .border(1.0, pal.danger_border)
-        .hover(kit.alpha(pal.danger_border, 0.35))
+        .hover(pal.danger_hover)
         .press(c.pressed)
         .cursor(Cursor::Pointer)
         .focusable(true)

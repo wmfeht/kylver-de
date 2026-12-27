@@ -327,8 +327,9 @@ impl SettingsState {
     pub(crate) fn confirm_bluetooth_remove_matches(&self, path: &str, address: &str) -> bool {
         if let Some(confirm_path) = self.hardware_ops.bluetooth.remove_confirm_path.as_deref() {
             let trimmed_confirm = confirm_path.trim();
-            if !trimmed_confirm.is_empty() && !path.trim().is_empty() {
-                return path.trim() == trimmed_confirm;
+            if !trimmed_confirm.is_empty() {
+                let trimmed_path = path.trim();
+                return !trimmed_path.is_empty() && trimmed_path == trimmed_confirm;
             }
         }
         self.bluetooth_remove_confirm_addr

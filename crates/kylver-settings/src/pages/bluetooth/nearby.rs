@@ -35,7 +35,7 @@ pub(super) fn discovery_toggle_button(
     let (label, icon) = if discovering {
         ("Stop Scan", IconName::Square)
     } else {
-        ("Start Scan", IconName::Search)
+        ("Start scan", IconName::Search)
     };
     action_button(
         look,
@@ -54,7 +54,7 @@ fn nearby_empty_scan_button(look: &KylverLook, disabled: bool) -> El {
     action_button(
         look,
         "bluetooth-nearby-empty-scan".to_owned(),
-        "Start Scan",
+        "Start scan",
         Some(IconName::Search),
         false,
         disabled,
@@ -301,15 +301,18 @@ fn nearby_device_actions(
         ));
     }
     let addr_pair = dev.address.clone();
-    controls.child(action_button(
-        look,
-        format!("bt-pair-{key_suffix}"),
-        "Pair",
-        Some(IconName::Bluetooth),
-        false,
-        false,
-        move |s, _| s.bluetooth_pair(&addr_pair),
-    ))
+    controls.child(
+        action_button(
+            look,
+            format!("bt-pair-{key_suffix}"),
+            "Pair",
+            Some(IconName::Bluetooth),
+            false,
+            false,
+            move |s, _| s.bluetooth_pair(&addr_pair),
+        )
+        .label(format!("Pair {} ({})", dev.display_name(), dev.address)),
+    )
 }
 
 fn rssi_label(look: &KylverLook, rssi_dbm: i16) -> El {
