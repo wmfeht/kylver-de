@@ -1,22 +1,22 @@
-# Power panel: separate charge controls, usage history and session actions
+# Power panel: show battery status, charging controls and power profiles
 
-[Issue #634 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/634) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
+[Original issue #634](https://github.com/wmfeht/kylver-de/issues/634) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
-Battery time, charge limits, history, power rate, profile and session commands share one panel. The review recommends making the current state and profile easier to find.
+The session buttons duplicate the [launcher’s system actions](./609-launcher-footer.md). Remove the entire Session section and use **Power** for both the widget and its [Settings page](./628-power-lock.md).
 
 ## Design comparison
 
-Charge, remaining time and profile stay visible above the charging controls. History and power readings expand on demand. Session actions have their own footer.
+The Power panel ends after the charging controls. Expand History & power readings for the graph and power rate. Lock, Suspend, Log Out, Reboot and Shut Down stay in the launcher.
 
-### Power profile, charging limits and separate session controls
+### Power profile, charge limit and one-time top-up
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Power profile, charging limits and separate session controls — rounded corners, Inter](./images/634-power-panel-rounded.webp)](./images/634-power-panel-rounded.webp) | [![Power profile, charging limits and separate session controls — square corners, FiraCode Nerd Font](./images/634-power-panel-square.webp)](./images/634-power-panel-square.webp) |
+| [![Power profile, charge limit and one-time top-up — rounded corners, Inter](./images/634-power-panel-rounded.webp)](./images/634-power-panel-rounded.webp) | [![Power profile, charge limit and one-time top-up — square corners, FiraCode Nerd Font](./images/634-power-panel-square.webp)](./images/634-power-panel-square.webp) |
 
 ## Walkthrough and verification
 
-The current panel stacks readings and a chart above charging, profile and session controls. Try a disclosure for the graph and power rate. Compare the same panel with no battery. Verify session-action visibility without invoking any session command.
+Expand and collapse history. Compare battery and AC power, then try a desktop with no battery. Confirm that the panel has no session buttons or hidden tab stops and that all five actions remain available in the launcher.
 
 Start with the offline scene in a built checkout, then exercise the state described above:
 

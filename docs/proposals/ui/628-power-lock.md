@@ -1,8 +1,8 @@
-# Power & Lock: show the idle sequence in execution order
+# Power: show the idle sequence in execution order
 
 [Issue #628 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/628) · [All UI proposals](./README.md) · [Information density](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#information-density)
 
-Profiles, battery, lid behavior, idle stages, lock appearance and permitted keys share a long page. Make the sequence of idle actions and their timings easy to compare.
+Use **Power** for the Settings page, sidebar entry and [bar widget](./634-power-panel.md). Keep lock screen appearance and permitted keys grouped below the idle actions. Make the sequence of idle actions and their timings easy to compare.
 
 ## Design comparison
 
