@@ -865,9 +865,11 @@ local function render_tab_item(
 	icon_name: string,
 	active: boolean,
 	tab_width: number,
-	corners: { tl: number?, tr: number?, br: number?, bl: number? }
+	inner_tab_radius: number
 ): ViewNode
 	local fg = if active then "text.accent" else "text.base"
+	local bar_width = math.max(0, tab_width - 2 * inner_tab_radius)
+	local bar_radius = if inner_tab_radius > 0 then 1 else 0
 	local tab_inner = ui.row({
 		key = "portal-source-tabs-inner-" .. kind,
 		width = tab_width,
@@ -894,9 +896,11 @@ local function render_tab_item(
 	return ui.col({
 		key = "portal-source-tabs-" .. kind,
 		width = tab_width,
+		align = "center",
 		bg = if active then "accent.bg" else "transparent",
 		hover_bg = "hover",
-		corners = corners,
+		radius = inner_tab_radius,
+		border_width = 0,
 		clip = true,
 		a11y_label = label,
 		on_press = ui.action("switch_tab", { value = kind }),
@@ -904,8 +908,9 @@ local function render_tab_item(
 		tab_inner,
 		ui.box({
 			key = "portal-source-tabs-bar-" .. kind,
-			width = tab_width,
+			width = bar_width,
 			height = 2,
+			radius = bar_radius,
 			bg = if active then "surface.accent" else "transparent",
 		}),
 	})
@@ -1234,16 +1239,16 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	if tabs then
 		local mon_count = count_by_kind(state.candidates, "monitor")
 		local win_count = count_by_kind(state.candidates, "window")
-		local tab_inner_w = math.max(80, content_width - 2)
+		local tab_inner_w = math.max(80, content_width - 6)
 		local mon_tab_w = math.floor(tab_inner_w / 2)
 		local win_tab_w = tab_inner_w - mon_tab_w
-		local inner_tab_radius = math.max(0, tab_radius - 1)
+		local inner_tab_radius = math.max(0, tab_radius - 3)
 		table.insert(
 			body_children,
 			ui.row({
 				key = "portal-source-tabs",
 				width = content_width,
-				padding = 1,
+				padding = 3,
 				bg = chrome_bg,
 				radius = tab_radius,
 				clip = true,
@@ -1256,7 +1261,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 					"monitor",
 					state.active_tab == "monitor",
 					mon_tab_w,
-					{ tl = inner_tab_radius, tr = 0, br = 0, bl = inner_tab_radius }
+					inner_tab_radius
 				),
 				render_tab_item(
 					"window",
@@ -1264,7 +1269,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 					"app-window",
 					state.active_tab == "window",
 					win_tab_w,
-					{ tl = 0, tr = inner_tab_radius, br = inner_tab_radius, bl = 0 }
+					inner_tab_radius
 				),
 			})
 		)

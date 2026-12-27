@@ -774,7 +774,7 @@ fn assert_bar_span_unclipped(
     accent: [u8; 3],
     case: &LongRequesterCase<'_>,
 ) {
-    let inset = if case.expect_square { 0 } else { 6 };
+    let inset = if case.expect_square { 0 } else { 1 };
     let y0 = bar_rect[1].round() as u32;
     let y1 = y0 + 1;
     let x_start = bar_rect[0].ceil() as u32 + inset;
@@ -793,6 +793,53 @@ fn assert_bar_span_unclipped(
     }
 }
 
+fn assert_tab_track_and_seam_corners(
+    image: &image::RgbImage,
+    tabs: [f32; 4],
+    active: [f32; 4],
+    case: &LongRequesterCase<'_>,
+) {
+    let top_inset = active[1] - tabs[1];
+    let bottom_inset = (tabs[1] + tabs[3]) - (active[1] + active[3]);
+    let outer_inset = if case.windows_tab {
+        (tabs[0] + tabs[2]) - (active[0] + active[2])
+    } else {
+        active[0] - tabs[0]
+    };
+    assert!(
+        (top_inset - 3.0).abs() <= 0.5
+            && (bottom_inset - 3.0).abs() <= 0.5
+            && (outer_inset - 3.0).abs() <= 0.5,
+        "{}: expected 3px tab track inset, got top={top_inset} bottom={bottom_inset} outer={outer_inset}",
+        case.tag
+    );
+
+    let seam_x = if case.windows_tab {
+        active[0].floor() as u32
+    } else {
+        (active[0] + active[2]).floor() as u32 - 1
+    };
+    let top_y = active[1].floor() as u32;
+    let fill_px = image
+        .get_pixel((active[0] + active[2] * 0.5) as u32, top_y + 4)
+        .0;
+    let track_px = image.get_pixel(seam_x, top_y.saturating_sub(1)).0;
+    let corner_px = image.get_pixel(seam_x, top_y).0;
+    if case.expect_square {
+        assert!(
+            color_dist(corner_px, fill_px) <= 8,
+            "{}: square active tab seam corner {corner_px:?} != fill {fill_px:?}",
+            case.tag
+        );
+    } else {
+        assert!(
+            color_dist(corner_px, track_px) <= 8,
+            "{}: rounded active tab seam corner {corner_px:?} != track {track_px:?}",
+            case.tag
+        );
+    }
+}
+
 fn assert_active_tab_accent_bar(
     image: &image::RgbImage,
     elements: &[ElementInfo],
@@ -803,8 +850,21 @@ fn assert_active_tab_accent_bar(
     } else {
         "monitor"
     };
+    let tabs = element(elements, "source-tabs");
+    let active = element(elements, &format!("source-tabs-{tab_kind}"));
     let bar = element(elements, &format!("source-tabs-bar-{tab_kind}"));
-    assert_inside(bar, element(elements, "source-tabs"));
+    assert_inside(active, tabs);
+    assert_inside(bar, active);
+    assert_tab_track_and_seam_corners(image, tabs.rect, active.rect, case);
+    let expected_bar_inset = if case.expect_square { 0.0 } else { 3.0 };
+    let left_inset = bar.rect[0] - active.rect[0];
+    let right_inset = (active.rect[0] + active.rect[2]) - (bar.rect[0] + bar.rect[2]);
+    assert!(
+        (left_inset - expected_bar_inset).abs() <= 0.5
+            && (right_inset - expected_bar_inset).abs() <= 0.5,
+        "{}: active tab bar inset mismatch left={left_inset} right={right_inset} expected={expected_bar_inset}",
+        case.tag
+    );
     assert!(
         (bar.rect[3] - 2.0).abs() <= 0.5,
         "{}: active tab bar height {:?} != 2.0",
