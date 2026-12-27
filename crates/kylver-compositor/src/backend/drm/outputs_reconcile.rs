@@ -1480,6 +1480,34 @@ fn finalize_reconciled_outputs(
     rt.state.push_shell_state_snapshot();
 }
 
+fn power_on_reconciled_slot(rt: &mut DrmRuntime, output_id: OutputId) {
+    let is_active = rt
+        .outputs
+        .get(&output_id)
+        .is_some_and(DrmOutputSlot::is_active);
+    if !is_active {
+        return;
+    }
+    let _ = rt.state.set_output_powered_for_lock(output_id, true);
+    let Some(slot) = rt.outputs.get(&output_id) else {
+        return;
+    };
+    let Some(gpu) = rt.gpu_active(slot.gpu_node) else {
+        return;
+    };
+    if let Err(err) = slot
+        .dpms_prop
+        .set_power(&gpu.drm, slot.connector, OutputPowerState::On)
+    {
+        debug!(
+            output_id = ?slot.output_id,
+            connector = %slot.name,
+            error = %err,
+            "best-effort DRM connector DPMS=On property update failed after reconciliation"
+        );
+    }
+}
+
 fn power_on_non_suppressed_reconciled_slots(
     rt: &mut DrmRuntime,
     activated_slot_ids: &[OutputId],
@@ -1501,27 +1529,7 @@ fn power_on_non_suppressed_reconciled_slots(
         return;
     }
     for &output_id in activated_slot_ids {
-        let is_active = rt
-            .outputs
-            .get(&output_id)
-            .is_some_and(DrmOutputSlot::is_active);
-        if !is_active {
-            continue;
-        }
-        let _ = rt.state.set_output_powered_for_lock(output_id, true);
-        if let Some(slot) = rt.outputs.get(&output_id)
-            && let Some(gpu) = rt.gpu_active(slot.gpu_node)
-            && let Err(err) =
-                slot.dpms_prop
-                    .set_power(&gpu.drm, slot.connector, OutputPowerState::On)
-        {
-            debug!(
-                output_id = ?slot.output_id,
-                connector = %slot.name,
-                error = %err,
-                "best-effort DRM connector DPMS=On property update failed after reconciliation"
-            );
-        }
+        power_on_reconciled_slot(rt, output_id);
     }
 }
 

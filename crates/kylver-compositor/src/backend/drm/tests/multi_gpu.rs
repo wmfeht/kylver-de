@@ -30,10 +30,13 @@ use super::{
     super::{
         buffers::ClientFramebufferCache,
         gpu_discovery::is_dumb_only_gpu,
-        gpu_state::{GpuEvictionBatch, drain_cache_pair_evictions},
+        gpu_lifecycle::{GpuEffect, GpuLifecyclePhase, GpuLifecyclePolicy},
+        gpu_state::{
+            DebounceExpiryInput, GpuEvictionBatch, drain_cache_pair_evictions, step_debounce_expiry,
+        },
         hdr::validator::{
-            DrmGpuValidatorEntry, DrmValidatorSnapshot, evict_gpu_from_validator_snapshot,
-            precheck_validator_changes,
+            DrmGpuValidatorEntry, DrmValidatorSnapshot, ValidatorOverflowConnector,
+            evict_gpu_from_validator_snapshot, precheck_validator_changes,
         },
         outputs_multi_gpu::clear_frames_and_discard,
     },
@@ -347,4 +350,161 @@ fn disambiguates_colliding_connector_names_across_gpus() {
         ("HDMI-A-1", "/dev/dri/card1"),
     ]);
     assert_eq!(names, vec!["eDP-1", "HDMI-A-1@card0", "HDMI-A-1@card1"]);
+}
+
+fn mock_overflow_connector(output_id: OutputId, name: &str) -> ValidatorOverflowConnector {
+    ValidatorOverflowConnector {
+        output_id,
+        name: name.to_owned(),
+        connector: test_connector(output_id.0),
+        possible_crtcs: Vec::new(),
+        available_modes: Vec::new(),
+        preferred_mode: None,
+        hdr_props: super::super::hdr::ProbedHdrProps::default(),
+        edid_is_hdr_capable: false,
+        output_bpc: kylver_tokens::hdr::OutputBpc::Auto,
+        hdr_metadata_bytes: [0; super::super::hdr::HDR_OUTPUT_METADATA_LEN],
+    }
+}
+
+struct DebounceTimerTestState {
+    empty_since: Option<Instant>,
+    token: Option<smithay::reexports::calloop::RegistrationToken>,
+    connected_outputs: usize,
+    effects: Vec<GpuEffect>,
+}
+
+#[test]
+fn debounce_timer_expiry_tears_down_when_armed_and_empty() {
+    let policy = GpuLifecyclePolicy {
+        is_primary: false,
+        allow_dormant_secondary: true,
+        dormant_teardown_delay: Duration::from_millis(10),
+    };
+    let mut event_loop: EventLoop<'static, DebounceTimerTestState> =
+        EventLoop::try_new().expect("create event loop");
+    let handle = event_loop.handle();
+    let token = handle
+        .insert_source(Timer::from_duration(Duration::ZERO), move |_, _, state| {
+            let input = DebounceExpiryInput {
+                policy,
+                connected_outputs: state.connected_outputs,
+                now: Instant::now(),
+            };
+            let (_, effects) =
+                step_debounce_expiry(input, &mut state.empty_since, &mut state.token);
+            state.effects = effects;
+            TimeoutAction::Drop
+        })
+        .expect("insert timer");
+
+    let empty_since = Instant::now() - Duration::from_millis(20);
+    let mut state = DebounceTimerTestState {
+        empty_since: Some(empty_since),
+        token: Some(token),
+        connected_outputs: 0,
+        effects: Vec::new(),
+    };
+    event_loop
+        .dispatch(Some(Duration::from_millis(20)), &mut state)
+        .expect("dispatch timer");
+    assert!(state.token.is_none());
+    assert!(matches!(
+        state.effects.as_slice(),
+        [GpuEffect::TeardownToDormant { .. }]
+    ));
+}
+
+#[test]
+fn debounce_timer_expiry_skips_teardown_when_reconnected_or_unarmed() {
+    let policy = GpuLifecyclePolicy {
+        is_primary: false,
+        allow_dormant_secondary: true,
+        dormant_teardown_delay: Duration::from_millis(10),
+    };
+    let empty_since = Instant::now() - Duration::from_millis(20);
+
+    let mut reconnected_token = Some(());
+    let mut reconnected_since = Some(empty_since);
+    let (reconnected_phase, reconnected_effects) = step_debounce_expiry(
+        DebounceExpiryInput {
+            policy,
+            connected_outputs: 1,
+            now: Instant::now(),
+        },
+        &mut reconnected_since,
+        &mut reconnected_token,
+    );
+    assert!(reconnected_token.is_none());
+    assert!(reconnected_since.is_none());
+    assert!(reconnected_effects.is_empty());
+    assert!(matches!(
+        reconnected_phase,
+        GpuLifecyclePhase::Active {
+            connected_outputs: 1,
+            empty_since: None,
+            debounce_armed: false,
+        }
+    ));
+
+    let mut unarmed_token: Option<()> = None;
+    let mut unarmed_since = Some(empty_since);
+    let (_, unarmed_effects) = step_debounce_expiry(
+        DebounceExpiryInput {
+            policy,
+            connected_outputs: 0,
+            now: Instant::now(),
+        },
+        &mut unarmed_since,
+        &mut unarmed_token,
+    );
+    assert!(unarmed_effects.is_empty());
+}
+
+#[test]
+fn validator_snapshot_resolves_disambiguated_colliding_overflow_names() {
+    let nodes = host_drm_nodes();
+    if nodes.len() < 2 {
+        return;
+    }
+    let card0 = nodes[0];
+    let card1 = nodes[1];
+    let snap = DrmValidatorSnapshot {
+        supports_dmabuf_export: true,
+        session_active: true,
+        vulkan_modifiers: Vec::new(),
+        primary_node: Some(card0),
+        gpus: HashMap::from([
+            (
+                card0,
+                DrmGpuValidatorEntry {
+                    is_atomic: true,
+                    drm_fd: test_drm_fd(),
+                    gbm: None,
+                    active_slots: Vec::new(),
+                    overflow_connectors: vec![mock_overflow_connector(
+                        OutputId(1),
+                        "HDMI-A-1@card0",
+                    )],
+                },
+            ),
+            (
+                card1,
+                DrmGpuValidatorEntry {
+                    is_atomic: true,
+                    drm_fd: test_drm_fd(),
+                    gbm: None,
+                    active_slots: Vec::new(),
+                    overflow_connectors: vec![mock_overflow_connector(
+                        OutputId(2),
+                        "HDMI-A-1@card1",
+                    )],
+                },
+            ),
+        ]),
+    };
+
+    assert_eq!(snap.find_gpu_for_output("HDMI-A-1@card0"), Some(card0));
+    assert_eq!(snap.find_gpu_for_output("HDMI-A-1@card1"), Some(card1));
+    assert_eq!(snap.find_gpu_for_output("HDMI-A-1"), None);
 }

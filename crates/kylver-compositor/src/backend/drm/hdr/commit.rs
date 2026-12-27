@@ -159,21 +159,25 @@ fn map_modeset_commit_error(err: std::io::Error) -> UnifiedModesetError {
     }
 }
 
+struct ModesetPlanesParams<'a> {
+    surface_plane: smithay::reexports::drm::control::plane::Handle,
+    commit: UnifiedModesetCommitParams,
+    attached_overlays: &'a [smithay::reexports::drm::control::plane::Handle],
+}
+
 fn attach_modeset_planes(
     drm: &impl ControlDevice,
     req: &mut AtomicModeReq,
     slot: &DrmOutputSlot,
-    surface_plane: smithay::reexports::drm::control::plane::Handle,
-    params: UnifiedModesetCommitParams,
-    attached_overlays: &[smithay::reexports::drm::control::plane::Handle],
+    planes: ModesetPlanesParams<'_>,
 ) {
-    PlaneAtomicProps::probe(drm, surface_plane).add_fullscreen_fb(
+    PlaneAtomicProps::probe(drm, planes.surface_plane).add_fullscreen_fb(
         req,
-        surface_plane,
+        planes.surface_plane,
         slot.crtc,
-        params.fb,
-        params.output_size,
-        params.primary_transform,
+        planes.commit.fb,
+        planes.commit.output_size,
+        planes.commit.primary_transform,
         Some(property::Value::Blob(0)),
         None,
     );
@@ -181,7 +185,7 @@ fn attach_modeset_planes(
     if let Some(cursor_plane) = slot.hw_cursor.cursor_plane() {
         PlaneAtomicProps::probe(drm, cursor_plane).add_detach(req, cursor_plane);
     }
-    for &overlay in attached_overlays {
+    for &overlay in planes.attached_overlays {
         PlaneAtomicProps::probe(drm, overlay).add_detach(req, overlay);
     }
 }
@@ -230,9 +234,11 @@ pub(in crate::backend::drm) fn submit_unified_modeset_commit(
         &gpu.drm,
         &mut req,
         slot,
-        surface_plane,
-        params,
-        &attached_overlays,
+        ModesetPlanesParams {
+            surface_plane,
+            commit: params,
+            attached_overlays: &attached_overlays,
+        },
     );
 
     let commit_res = gpu.drm.atomic_commit(

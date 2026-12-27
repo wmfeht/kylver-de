@@ -26,9 +26,13 @@ use super::{
         DiscoveredGpu, cached_connected_connector_count, discover_gpu_by_path, is_dumb_only_gpu,
     },
     gpu_lifecycle::{
-        GpuEffect, GpuEvent, GpuLifecyclePhase, GpuLifecyclePolicy, GpuLifecycleState, reduce,
+        DesktopConnectorProbe, GpuEffect, GpuEvent, GpuLifecyclePhase, GpuLifecyclePolicy,
+        GpuLifecycleState, reduce,
     },
-    gpu_state::{ActiveDrmGpu, DrmGpuLifecycle, DrmGpuMetadata, DrmGpuSlot},
+    gpu_state::{
+        ActiveDrmGpu, DebounceExpiryInput, DrmGpuLifecycle, DrmGpuMetadata, DrmGpuSlot,
+        step_debounce_expiry,
+    },
     hdr::validator::{evict_gpu_from_validator_snapshot, refresh_drm_validator_snapshot},
     outputs_multi_gpu::teardown_gpu_outputs_for_removal,
     outputs_reconcile::reconcile_drm_outputs_for_gpu,
@@ -47,11 +51,16 @@ pub(super) enum SecondaryOpenOutcome {
     },
 }
 
-fn dormant_gpu_slot(meta: DrmGpuMetadata, last_disconnected_at: Option<Instant>) -> DrmGpuSlot {
+fn dormant_gpu_slot(
+    meta: DrmGpuMetadata,
+    last_disconnected_at: Option<Instant>,
+    suppressed_non_desktop_count: Option<usize>,
+) -> DrmGpuSlot {
     DrmGpuSlot {
         meta,
         state: DrmGpuLifecycle::Dormant {
             last_disconnected_at,
+            suppressed_non_desktop_count,
         },
     }
 }
@@ -102,11 +111,12 @@ impl SecondaryOpenOptions {
     }
 }
 
-fn should_close_after_probe(
+fn probe_close_disposition(
     allow_dormant_secondary: bool,
     desktop_count: usize,
     non_desktop_only: bool,
-) -> bool {
+    sysfs_connected_count: usize,
+) -> Option<(Instant, Option<usize>)> {
     let policy = GpuLifecyclePolicy {
         is_primary: false,
         allow_dormant_secondary,
@@ -117,17 +127,23 @@ fn should_close_after_probe(
             policy,
             phase: GpuLifecyclePhase::Dormant {
                 last_disconnected_at: None,
+                suppressed_non_desktop_count: None,
             },
         },
-        GpuEvent::ProbeDesktopConnectors {
+        GpuEvent::ProbeDesktopConnectors(DesktopConnectorProbe {
             desktop_connector_count: desktop_count,
             non_desktop_only,
+            sysfs_connected_count,
             now: Instant::now(),
-        },
+        }),
     );
-    probe_effects
-        .iter()
-        .any(|e| matches!(e, GpuEffect::CloseBackToDormant { .. }))
+    probe_effects.into_iter().find_map(|effect| match effect {
+        GpuEffect::CloseBackToDormant {
+            disconnected_at,
+            suppressed_non_desktop_count,
+        } => Some((disconnected_at, suppressed_non_desktop_count)),
+        _ => None,
+    })
 }
 
 fn open_drm_pair(
@@ -168,28 +184,34 @@ pub(super) fn open_secondary_drm_device(
     opts: SecondaryOpenOptions,
 ) -> SecondaryOpenOutcome {
     if opts.skip_open() {
-        return SecondaryOpenOutcome::Dormant(dormant_gpu_slot(meta, None));
+        return SecondaryOpenOutcome::Dormant(dormant_gpu_slot(meta, None, None));
     }
     let Some((drm, notifier, drm_fd)) = open_drm_pair(session, &meta.card_path) else {
-        return SecondaryOpenOutcome::Dormant(dormant_gpu_slot(meta, None));
+        return SecondaryOpenOutcome::Dormant(dormant_gpu_slot(meta, None, None));
     };
     let (desktop_count, non_desktop_only) = probe_desktop_connectors_summary(&drm, true);
-    if should_close_after_probe(
+    if let Some((disconnected_at, suppressed_non_desktop_count)) = probe_close_disposition(
         opts.allow_dormant_secondary,
         desktop_count,
         non_desktop_only,
+        opts.sysfs_connected_count,
     ) {
         info!(
             gpu = %meta.card_path.display(),
             boot_vga = meta.boot_vga,
             non_desktop_only,
             desktop_count,
+            suppressed_non_desktop_count,
             "secondary DRM GPU has no desktop connectors; returning to Dormant"
         );
         drop(notifier);
         drop(drm);
         drop(drm_fd);
-        return SecondaryOpenOutcome::Dormant(dormant_gpu_slot(meta, Some(Instant::now())));
+        return SecondaryOpenOutcome::Dormant(dormant_gpu_slot(
+            meta,
+            Some(disconnected_at),
+            suppressed_non_desktop_count,
+        ));
     }
     let has_render_node = meta.render_node != meta.primary_node;
     let dumb_only = is_dumb_only_gpu(has_render_node.then_some(meta.render_node), &meta.driver);
@@ -264,21 +286,36 @@ pub(super) fn handle_udev_event(rt: &mut DrmRuntime, event: UdevEvent) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct GpuEffectContext {
+    sysfs_connected_count: usize,
+    reconcile_on_open: bool,
+}
+
 pub(super) fn handle_gpu_debounce_timeout(rt: &mut DrmRuntime, gpu_node: DrmNode) {
-    if let Some(active) = rt.gpu_active_mut(gpu_node) {
-        active.debounce_timer_token = None;
-    }
-    let Some(state) = gpu_lifecycle_state(rt, gpu_node) else {
+    let policy = rt.gpu_lifecycle_policy(gpu_node);
+    let connected_outputs = rt.connected_output_count_for_gpu(gpu_node);
+    let Some(active) = rt.gpu_active_mut(gpu_node) else {
         return;
     };
-    let (next, effects) = reduce(
-        state,
-        GpuEvent::DebounceExpired {
+    let (_, effects) = step_debounce_expiry(
+        DebounceExpiryInput {
+            policy,
+            connected_outputs,
             now: Instant::now(),
         },
+        &mut active.empty_since,
+        &mut active.debounce_timer_token,
     );
-    store_gpu_lifecycle_phase(rt, gpu_node, next.phase);
-    apply_gpu_effects(rt, gpu_node, effects);
+    apply_gpu_effects(
+        rt,
+        gpu_node,
+        effects,
+        GpuEffectContext {
+            sysfs_connected_count: 0,
+            reconcile_on_open: true,
+        },
+    );
 }
 
 pub(super) fn wake_dormant_gpus_on_activate(rt: &mut DrmRuntime) {
@@ -296,7 +333,17 @@ pub(super) fn wake_dormant_gpus_on_activate(rt: &mut DrmRuntime) {
             },
         );
         store_gpu_lifecycle_phase(rt, gpu_node, next.phase);
-        apply_gpu_effects(rt, gpu_node, effects);
+        // Defer output reconciliation to `reconcile_and_restore_outputs_on_resume` so
+        // `preserve_dpms_off` is honored and newly woken GPUs are probed only once.
+        apply_gpu_effects(
+            rt,
+            gpu_node,
+            effects,
+            GpuEffectContext {
+                sysfs_connected_count,
+                reconcile_on_open: false,
+            },
+        );
     }
 }
 
@@ -318,7 +365,7 @@ pub(super) fn notify_secondary_gpu_outputs_reconciled(rt: &mut DrmRuntime, gpu_n
             GpuEffect::ArmDebounceTimer { delay } => arm_gpu_debounce_timer(rt, gpu_node, delay),
             GpuEffect::CancelDebounceTimer => cancel_gpu_debounce_timer(rt, gpu_node),
             GpuEffect::TeardownToDormant { disconnected_at } => {
-                teardown_secondary_gpu_to_dormant(rt, gpu_node, disconnected_at);
+                teardown_secondary_gpu_to_dormant(rt, gpu_node, disconnected_at, None);
             }
             _ => {}
         }
@@ -344,24 +391,40 @@ fn store_gpu_lifecycle_phase(rt: &mut DrmRuntime, gpu_node: DrmNode, phase: GpuL
         (
             DrmGpuLifecycle::Dormant {
                 last_disconnected_at,
+                suppressed_non_desktop_count,
             },
             GpuLifecyclePhase::Dormant {
                 last_disconnected_at: next_at,
+                suppressed_non_desktop_count: next_suppressed,
             },
         ) => {
             *last_disconnected_at = next_at;
+            *suppressed_non_desktop_count = next_suppressed;
         }
         _ => {}
     }
 }
 
-fn apply_gpu_effects(rt: &mut DrmRuntime, gpu_node: DrmNode, effects: Vec<GpuEffect>) {
+fn apply_gpu_effects(
+    rt: &mut DrmRuntime,
+    gpu_node: DrmNode,
+    effects: Vec<GpuEffect>,
+    ctx: GpuEffectContext,
+) {
     for effect in effects {
         match effect {
-            GpuEffect::OpenAndProbe => open_and_probe_secondary_gpu(rt, gpu_node),
-            GpuEffect::CloseBackToDormant { disconnected_at }
-            | GpuEffect::TeardownToDormant { disconnected_at } => {
-                teardown_secondary_gpu_to_dormant(rt, gpu_node, disconnected_at);
+            GpuEffect::OpenAndProbe => open_and_probe_secondary_gpu(rt, gpu_node, ctx),
+            GpuEffect::CloseBackToDormant {
+                disconnected_at,
+                suppressed_non_desktop_count,
+            } => teardown_secondary_gpu_to_dormant(
+                rt,
+                gpu_node,
+                disconnected_at,
+                suppressed_non_desktop_count,
+            ),
+            GpuEffect::TeardownToDormant { disconnected_at } => {
+                teardown_secondary_gpu_to_dormant(rt, gpu_node, disconnected_at, None);
             }
             GpuEffect::ReconcileOutputs { force_probe } => {
                 reconcile_drm_outputs_for_gpu(rt, gpu_node, force_probe);
@@ -376,7 +439,65 @@ fn apply_gpu_effects(rt: &mut DrmRuntime, gpu_node: DrmNode, effects: Vec<GpuEff
     }
 }
 
-fn open_and_probe_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
+struct ActivatedSecondaryGpu {
+    slot: DrmGpuSlot,
+    notifier: DrmDeviceNotifier,
+    desktop_count: usize,
+    dumb_only: bool,
+}
+
+fn register_and_activate_secondary_gpu(
+    rt: &mut DrmRuntime,
+    gpu_node: DrmNode,
+    activated: ActivatedSecondaryGpu,
+    reconcile_on_open: bool,
+) {
+    let ActivatedSecondaryGpu {
+        mut slot,
+        notifier,
+        desktop_count,
+        dumb_only,
+    } = activated;
+    let notifier_token = match register_drm_notifier_source(&rt.loop_handle, gpu_node, notifier) {
+        Ok(token) => token,
+        Err(err) => {
+            warn!(
+                ?gpu_node,
+                path = %slot.meta.card_path.display(),
+                error = %err,
+                "failed to register secondary DRM notifier; keeping Dormant"
+            );
+            drop(slot);
+            if let Some(existing) = rt.gpus.get_mut(&gpu_node) {
+                existing.state = DrmGpuLifecycle::Dormant {
+                    last_disconnected_at: Some(Instant::now()),
+                    suppressed_non_desktop_count: None,
+                };
+            }
+            return;
+        }
+    };
+    if let Some(active) = slot.active_mut() {
+        active.notifier_token = Some(notifier_token);
+    }
+    info!(
+        ?gpu_node,
+        path = %slot.meta.card_path.display(),
+        driver = %slot.meta.driver,
+        boot_vga = slot.meta.boot_vga,
+        dumb_only,
+        desktop_count,
+        "woke secondary DRM GPU into Active state"
+    );
+    rt.gpus.insert(gpu_node, slot);
+    if reconcile_on_open {
+        reconcile_drm_outputs_for_gpu(rt, gpu_node, true);
+        notify_secondary_gpu_outputs_reconciled(rt, gpu_node);
+        refresh_drm_validator_snapshot(rt);
+    }
+}
+
+fn open_and_probe_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode, ctx: GpuEffectContext) {
     if rt.gpus.get(&gpu_node).is_none_or(DrmGpuSlot::is_active) {
         return;
     }
@@ -386,46 +507,30 @@ fn open_and_probe_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
     let opts = SecondaryOpenOptions {
         allow_dormant_secondary: rt.allow_dormant_secondary,
         skip_when_empty_sysfs: false,
-        sysfs_connected_count: 0,
+        sysfs_connected_count: ctx.sysfs_connected_count,
     };
-    let outcome = open_secondary_drm_device(&mut rt.session, meta, opts);
-    match outcome {
+    match open_secondary_drm_device(&mut rt.session, meta, opts) {
         SecondaryOpenOutcome::Dormant(slot) => {
             if let Some(existing) = rt.gpus.get_mut(&gpu_node) {
                 existing.state = slot.state;
             }
         }
         SecondaryOpenOutcome::Active {
-            mut slot,
+            slot,
             notifier,
             desktop_count,
             dumb_only,
-        } => {
-            let notifier_token =
-                match register_drm_notifier_source(&rt.loop_handle, gpu_node, notifier) {
-                    Ok(token) => Some(token),
-                    Err(err) => {
-                        warn!(?gpu_node, error = %err, "failed to register secondary DRM notifier");
-                        None
-                    }
-                };
-            if let Some(active) = slot.active_mut() {
-                active.notifier_token = notifier_token;
-            }
-            info!(
-                ?gpu_node,
-                path = %slot.meta.card_path.display(),
-                driver = %slot.meta.driver,
-                boot_vga = slot.meta.boot_vga,
-                dumb_only,
+        } => register_and_activate_secondary_gpu(
+            rt,
+            gpu_node,
+            ActivatedSecondaryGpu {
+                slot,
+                notifier,
                 desktop_count,
-                "woke secondary DRM GPU into Active state"
-            );
-            rt.gpus.insert(gpu_node, slot);
-            reconcile_drm_outputs_for_gpu(rt, gpu_node, true);
-            notify_secondary_gpu_outputs_reconciled(rt, gpu_node);
-            refresh_drm_validator_snapshot(rt);
-        }
+                dumb_only,
+            },
+            ctx.reconcile_on_open,
+        ),
     }
 }
 
@@ -433,6 +538,7 @@ fn teardown_secondary_gpu_to_dormant(
     rt: &mut DrmRuntime,
     gpu_node: DrmNode,
     disconnected_at: Instant,
+    suppressed_non_desktop_count: Option<usize>,
 ) {
     if gpu_node == rt.primary_node {
         return;
@@ -448,6 +554,7 @@ fn teardown_secondary_gpu_to_dormant(
         }
         slot.state = DrmGpuLifecycle::Dormant {
             last_disconnected_at: Some(disconnected_at),
+            suppressed_non_desktop_count,
         };
         info!(
             ?gpu_node,
@@ -512,7 +619,57 @@ fn handle_udev_changed(rt: &mut DrmRuntime, device_id: u64) {
         },
     );
     store_gpu_lifecycle_phase(rt, gpu_node, next.phase);
-    apply_gpu_effects(rt, gpu_node, effects);
+    apply_gpu_effects(
+        rt,
+        gpu_node,
+        effects,
+        GpuEffectContext {
+            sysfs_connected_count,
+            reconcile_on_open: true,
+        },
+    );
+}
+
+fn try_register_hotplugged_gpu(
+    rt: &mut DrmRuntime,
+    device_id: u64,
+    path: PathBuf,
+    discovered: DiscoveredGpu,
+) -> Option<(DrmNode, usize)> {
+    let primary_node = discovered.primary_node?;
+    if !rt.secondary_gpu_filter.accepts(&discovered.candidate) {
+        info!(
+            device_id,
+            ?primary_node,
+            driver = %discovered.candidate.driver,
+            pci_bus_id = ?discovered.candidate.pci_bus_id,
+            "ignoring hotplugged secondary DRM device excluded by stub or allowlist filter"
+        );
+        return None;
+    }
+    if discovered.candidate.class() != kylver_core::GpuClass::Stub {
+        rt.secondary_gpu_filter.has_non_stub_gpu = true;
+    }
+    let render_node = discovered.render_node.unwrap_or(primary_node);
+    let sysfs_connected_count = discovered.candidate.connected_connectors.len();
+    info!(
+        device_id,
+        ?primary_node,
+        path = %path.display(),
+        sysfs_connected_count,
+        "udev detected hotplugged secondary DRM device"
+    );
+    let meta = DrmGpuMetadata {
+        primary_node,
+        render_node,
+        card_path: path,
+        pci_bus_id: discovered.candidate.pci_bus_id,
+        driver: discovered.candidate.driver,
+        boot_vga: discovered.candidate.boot_vga,
+    };
+    rt.gpus
+        .insert(primary_node, dormant_gpu_slot(meta, None, None));
+    Some((primary_node, sysfs_connected_count))
 }
 
 fn handle_udev_added(rt: &mut DrmRuntime, device_id: u64, path: PathBuf) {
@@ -531,32 +688,11 @@ fn handle_udev_added(rt: &mut DrmRuntime, device_id: u64, path: PathBuf) {
         );
         return;
     };
-    let Some(primary_node) = discovered.primary_node else {
+    let Some((primary_node, sysfs_connected_count)) =
+        try_register_hotplugged_gpu(rt, device_id, path, discovered)
+    else {
         return;
     };
-    let render_node = discovered.render_node.unwrap_or(primary_node);
-    let sysfs_connected_count = discovered.candidate.connected_connectors.len();
-    info!(
-        device_id,
-        ?primary_node,
-        path = %path.display(),
-        sysfs_connected_count,
-        "udev detected hotplugged secondary DRM device"
-    );
-    rt.gpus.insert(
-        primary_node,
-        dormant_gpu_slot(
-            DrmGpuMetadata {
-                primary_node,
-                render_node,
-                card_path: path,
-                pci_bus_id: discovered.candidate.pci_bus_id,
-                driver: discovered.candidate.driver,
-                boot_vga: discovered.candidate.boot_vga,
-            },
-            None,
-        ),
-    );
     let Some(state) = gpu_lifecycle_state(rt, primary_node) else {
         return;
     };
@@ -564,10 +700,19 @@ fn handle_udev_added(rt: &mut DrmRuntime, device_id: u64, path: PathBuf) {
         state,
         GpuEvent::UdevAdded {
             sysfs_connected_count,
+            session_active: rt.session_active,
         },
     );
     store_gpu_lifecycle_phase(rt, primary_node, next.phase);
-    apply_gpu_effects(rt, primary_node, effects);
+    apply_gpu_effects(
+        rt,
+        primary_node,
+        effects,
+        GpuEffectContext {
+            sysfs_connected_count,
+            reconcile_on_open: true,
+        },
+    );
 }
 
 fn handle_udev_removed(rt: &mut DrmRuntime, device_id: u64) {
@@ -586,5 +731,13 @@ fn handle_udev_removed(rt: &mut DrmRuntime, device_id: u64) {
         return;
     };
     let (_, effects) = reduce(state, GpuEvent::UdevRemoved);
-    apply_gpu_effects(rt, gpu_node, effects);
+    apply_gpu_effects(
+        rt,
+        gpu_node,
+        effects,
+        GpuEffectContext {
+            sysfs_connected_count: 0,
+            reconcile_on_open: false,
+        },
+    );
 }

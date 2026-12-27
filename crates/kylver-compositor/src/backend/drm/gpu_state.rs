@@ -16,7 +16,9 @@ use smithay::{
 
 use super::{
     buffers::ClientFramebufferCache,
-    gpu_lifecycle::{GpuLifecyclePhase, GpuLifecyclePolicy, GpuLifecycleState},
+    gpu_lifecycle::{
+        GpuEffect, GpuEvent, GpuLifecyclePhase, GpuLifecyclePolicy, GpuLifecycleState, reduce,
+    },
     runtime::CachedOverlayFb,
 };
 use crate::presentation::DrmAsyncFlipCaps;
@@ -67,8 +69,10 @@ impl DrmGpuSlot {
         let phase = match &self.state {
             DrmGpuLifecycle::Dormant {
                 last_disconnected_at,
+                suppressed_non_desktop_count,
             } => GpuLifecyclePhase::Dormant {
                 last_disconnected_at: *last_disconnected_at,
+                suppressed_non_desktop_count: *suppressed_non_desktop_count,
             },
             DrmGpuLifecycle::Active(gpu) => GpuLifecyclePhase::Active {
                 connected_outputs,
@@ -83,6 +87,7 @@ impl DrmGpuSlot {
 pub(super) enum DrmGpuLifecycle {
     Dormant {
         last_disconnected_at: Option<Instant>,
+        suppressed_non_desktop_count: Option<usize>,
     },
     Active(Box<ActiveDrmGpu>),
 }
@@ -133,6 +138,39 @@ impl ActiveDrmGpu {
         self.unregister_notifier(loop_handle);
         self.clear_fb_caches();
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DebounceExpiryInput {
+    pub(super) policy: GpuLifecyclePolicy,
+    pub(super) connected_outputs: usize,
+    pub(super) now: Instant,
+}
+
+pub(super) fn step_debounce_expiry<T>(
+    input: DebounceExpiryInput,
+    empty_since: &mut Option<Instant>,
+    debounce_timer_token: &mut Option<T>,
+) -> (GpuLifecyclePhase, Vec<GpuEffect>) {
+    // Capture `debounce_armed` before clearing the fired one-shot token.
+    let state = GpuLifecycleState {
+        policy: input.policy,
+        phase: GpuLifecyclePhase::Active {
+            connected_outputs: input.connected_outputs,
+            empty_since: *empty_since,
+            debounce_armed: debounce_timer_token.is_some(),
+        },
+    };
+    *debounce_timer_token = None;
+    let (next, effects) = reduce(state, GpuEvent::DebounceExpired { now: input.now });
+    if let GpuLifecyclePhase::Active {
+        empty_since: next_empty_since,
+        ..
+    } = next.phase
+    {
+        *empty_since = next_empty_since;
+    }
+    (next.phase, effects)
 }
 
 #[derive(Clone, Copy)]

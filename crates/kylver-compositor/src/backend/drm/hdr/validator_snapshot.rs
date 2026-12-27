@@ -174,16 +174,21 @@ fn build_overflow_validator_connectors(
         .iter()
         .filter(|(_, (owner, _))| *owner == node)
         .map(|(&output_id, (_, disc))| {
+            let resolved_name = rt
+                .state
+                .outputs
+                .get(output_id)
+                .map_or(disc.name.as_str(), |m| m.info.name.as_str());
             let hdr_ctrl = DrmHdrController::probe(&active.drm, disc.connector);
             let (output_bpc, hdr_metadata_bytes) =
-                compute_slot_hdr_metadata_config(rt, output_id, &disc.name, &disc.edid_hdr_caps);
+                compute_slot_hdr_metadata_config(rt, output_id, resolved_name, &disc.edid_hdr_caps);
             ValidatorOverflowConnector {
                 output_id,
-                name: disc.name.clone(),
+                name: resolved_name.to_owned(),
                 connector: disc.connector,
                 possible_crtcs: disc.possible_crtcs.clone(),
                 available_modes: disc.available_modes.clone(),
-                preferred_mode: disc.preferred_mode,
+                preferred_mode: Some(disc.preferred_mode),
                 hdr_props: hdr_ctrl.props().clone(),
                 edid_is_hdr_capable: disc.edid_hdr_caps.is_hdr_capable(),
                 output_bpc,

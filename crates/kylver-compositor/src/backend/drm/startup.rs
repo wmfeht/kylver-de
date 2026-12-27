@@ -86,6 +86,7 @@ pub(super) struct OpenedDrmDevice {
     render_node: DrmNode,
     allow_dormant_secondary: bool,
     dormant_teardown_delay: Duration,
+    secondary_gpu_filter: super::gpu_discovery::SecondaryGpuFilter,
     presentation_clk_id: u32,
 }
 
@@ -260,6 +261,7 @@ fn open_drm_device_and_nodes(
             render_node,
             allow_dormant_secondary: seat_selection.allow_dormant_secondary,
             dormant_teardown_delay: seat_selection.dormant_teardown_delay,
+            secondary_gpu_filter: seat_selection.secondary_gpu_filter,
             presentation_clk_id,
         },
         DrmStartupNotifiers {
@@ -475,7 +477,19 @@ fn init_ipc_dmabuf_and_xwayland(
         .state
         .primary_output()
         .and_then(|o| initial_outputs.outputs.get(&o.id))
-        .or_else(|| initial_outputs.outputs.values().next())
+        .filter(|slot| slot.gpu_node == hw.dev.primary_node)
+        .or_else(|| {
+            initial_outputs
+                .outputs
+                .values()
+                .find(|slot| slot.gpu_node == hw.dev.primary_node && slot.enabled)
+        })
+        .or_else(|| {
+            initial_outputs
+                .outputs
+                .values()
+                .find(|slot| slot.gpu_node == hw.dev.primary_node)
+        })
         .map(|slot| slot.primary_plane_formats.clone())
         .unwrap_or_default();
     let dmabuf_advertised = display_ctx.state.init_dmabuf_from_vulkan(
@@ -736,6 +750,7 @@ fn build_and_prime_drm_runtime(
         render_node: inputs.hw.dev.render_node,
         allow_dormant_secondary: inputs.hw.dev.allow_dormant_secondary,
         dormant_teardown_delay: inputs.hw.dev.dormant_teardown_delay,
+        secondary_gpu_filter: inputs.hw.dev.secondary_gpu_filter,
         frame_scheduling_mode_override: inputs.config.frame_scheduling,
         render_margin_us_override: inputs.config.render_margin_us,
         late_latch_timer: LateLatchTimer::new(),
@@ -748,6 +763,7 @@ fn build_and_prime_drm_runtime(
         loop_readiness: DrmLoopReadiness::initial(),
         scene: inputs.hw.scene,
         panel_host: inputs.hw.panel_host,
+        validator_snapshot: None,
         gpus,
         ipc_server: inputs.ipc_server,
         dbus_bridge: inputs.dbus_bridge,
@@ -763,7 +779,6 @@ fn build_and_prime_drm_runtime(
         vt_switch_hdr_recovery_deadline: None,
         last_empty_output_reprobe: None,
         clamshell_disabled_outputs: HashSet::new(),
-        validator_snapshot: None,
     };
     disambiguate_all_connected_output_names(&mut rt);
     let validator_snapshot =
@@ -986,6 +1001,14 @@ pub(super) fn teardown_drm_session(mut bundle: DrmSessionBundle) {
     for slot in bundle.rt.outputs.values_mut() {
         reset_slot_for_teardown(slot, &bundle.rt.gpus, bundle.rt.session_active);
     }
+    // Clear validator snapshot and callbacks before dropping GPUs so no cloned DRM/GBM handles
+    // survive past `gpus` or `session`.
+    bundle.rt.state.output_management.set_validator(None);
+    bundle.rt.state.set_hdr_capability_resolver(None);
+    if let Some(ref shared) = bundle.rt.validator_snapshot {
+        shared.borrow_mut().gpus.clear();
+    }
+    bundle.rt.validator_snapshot = None;
     let loop_handle = bundle.rt.loop_handle.clone();
     for gpu_slot in bundle.rt.gpus.values_mut() {
         if let Some(active) = gpu_slot.active_mut() {

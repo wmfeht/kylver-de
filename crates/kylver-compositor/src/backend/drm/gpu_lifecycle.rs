@@ -19,6 +19,7 @@ impl GpuLifecyclePolicy {
 pub(super) enum GpuLifecyclePhase {
     Dormant {
         last_disconnected_at: Option<Instant>,
+        suppressed_non_desktop_count: Option<usize>,
     },
     Active {
         connected_outputs: usize,
@@ -40,6 +41,7 @@ impl GpuLifecycleState {
             policy,
             phase: GpuLifecyclePhase::Dormant {
                 last_disconnected_at: None,
+                suppressed_non_desktop_count: None,
             },
         }
     }
@@ -57,9 +59,18 @@ impl GpuLifecycleState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DesktopConnectorProbe {
+    pub(super) desktop_connector_count: usize,
+    pub(super) non_desktop_only: bool,
+    pub(super) sysfs_connected_count: usize,
+    pub(super) now: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum GpuEvent {
     UdevAdded {
         sysfs_connected_count: usize,
+        session_active: bool,
     },
     UdevChanged {
         sysfs_connected_count: usize,
@@ -68,11 +79,7 @@ pub(super) enum GpuEvent {
     SessionActivated {
         sysfs_connected_count: usize,
     },
-    ProbeDesktopConnectors {
-        desktop_connector_count: usize,
-        non_desktop_only: bool,
-        now: Instant,
-    },
+    ProbeDesktopConnectors(DesktopConnectorProbe),
     OutputsReconciled {
         connected_outputs: usize,
         now: Instant,
@@ -86,11 +93,20 @@ pub(super) enum GpuEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum GpuEffect {
     OpenAndProbe,
-    CloseBackToDormant { disconnected_at: Instant },
-    ReconcileOutputs { force_probe: bool },
-    ArmDebounceTimer { delay: Duration },
+    CloseBackToDormant {
+        disconnected_at: Instant,
+        suppressed_non_desktop_count: Option<usize>,
+    },
+    ReconcileOutputs {
+        force_probe: bool,
+    },
+    ArmDebounceTimer {
+        delay: Duration,
+    },
     CancelDebounceTimer,
-    TeardownToDormant { disconnected_at: Instant },
+    TeardownToDormant {
+        disconnected_at: Instant,
+    },
     RemoveGpu,
 }
 
@@ -101,7 +117,8 @@ pub(super) fn reduce(
     match event {
         GpuEvent::UdevAdded {
             sysfs_connected_count,
-        } => reduce_udev_added(state, sysfs_connected_count),
+            session_active,
+        } => reduce_udev_added(state, sysfs_connected_count, session_active),
         GpuEvent::UdevChanged {
             sysfs_connected_count,
             session_active,
@@ -109,11 +126,7 @@ pub(super) fn reduce(
         GpuEvent::SessionActivated {
             sysfs_connected_count,
         } => reduce_session_activated(state, sysfs_connected_count),
-        GpuEvent::ProbeDesktopConnectors {
-            desktop_connector_count,
-            non_desktop_only,
-            now,
-        } => reduce_probe_desktop_connectors(state, desktop_connector_count, non_desktop_only, now),
+        GpuEvent::ProbeDesktopConnectors(probe) => reduce_probe_desktop_connectors(state, probe),
         GpuEvent::OutputsReconciled {
             connected_outputs,
             now,
@@ -129,14 +142,24 @@ fn wake_or_reconcile(
     open_when_dormant_and_empty: bool,
 ) -> (GpuLifecycleState, Vec<GpuEffect>) {
     match state.phase {
-        GpuLifecyclePhase::Dormant { .. } => {
+        GpuLifecyclePhase::Dormant {
+            last_disconnected_at,
+            ..
+        } => {
+            let next = GpuLifecycleState {
+                phase: GpuLifecyclePhase::Dormant {
+                    last_disconnected_at,
+                    suppressed_non_desktop_count: None,
+                },
+                ..state
+            };
             let should_open = sysfs_connected_count > 0 || open_when_dormant_and_empty;
             let effects = if should_open {
                 vec![GpuEffect::OpenAndProbe]
             } else {
                 Vec::new()
             };
-            (state, effects)
+            (next, effects)
         }
         GpuLifecyclePhase::Active { .. } => (
             state,
@@ -148,7 +171,11 @@ fn wake_or_reconcile(
 fn reduce_udev_added(
     state: GpuLifecycleState,
     sysfs_connected_count: usize,
+    session_active: bool,
 ) -> (GpuLifecycleState, Vec<GpuEffect>) {
+    if !session_active {
+        return (state, Vec::new());
+    }
     wake_or_reconcile(
         state,
         sysfs_connected_count,
@@ -163,13 +190,36 @@ fn reduce_udev_changed(
 ) -> (GpuLifecycleState, Vec<GpuEffect>) {
     match state.phase {
         // Wake-loop guard: closing a secondary card can emit a trailing change uevent; never
-        // reopen `/dev/dri/cardX` when sysfs reports zero connected connectors.
-        GpuLifecyclePhase::Dormant { .. } => {
-            if sysfs_connected_count > 0 && session_active {
-                (state, vec![GpuEffect::OpenAndProbe])
-            } else {
-                (state, Vec::new())
+        // reopen `/dev/dri/cardX` when sysfs reports zero connected connectors or the exact
+        // same count already probed as non-desktop HMD-only.
+        GpuLifecyclePhase::Dormant {
+            last_disconnected_at,
+            suppressed_non_desktop_count,
+        } => {
+            if sysfs_connected_count == 0 {
+                let next = GpuLifecycleState {
+                    phase: GpuLifecyclePhase::Dormant {
+                        last_disconnected_at,
+                        suppressed_non_desktop_count: None,
+                    },
+                    ..state
+                };
+                return (next, Vec::new());
             }
+            if suppressed_non_desktop_count == Some(sysfs_connected_count) {
+                return (state, Vec::new());
+            }
+            if !session_active {
+                return (state, Vec::new());
+            }
+            let next = GpuLifecycleState {
+                phase: GpuLifecyclePhase::Dormant {
+                    last_disconnected_at,
+                    suppressed_non_desktop_count: None,
+                },
+                ..state
+            };
+            (next, vec![GpuEffect::OpenAndProbe])
         }
         GpuLifecyclePhase::Active { .. } => {
             if session_active {
@@ -201,28 +251,35 @@ const fn should_drop_back_to_dormant(
 
 fn reduce_probe_desktop_connectors(
     state: GpuLifecycleState,
-    desktop_connector_count: usize,
-    non_desktop_only: bool,
-    now: Instant,
+    probe: DesktopConnectorProbe,
 ) -> (GpuLifecycleState, Vec<GpuEffect>) {
-    if should_drop_back_to_dormant(state.policy, desktop_connector_count, non_desktop_only) {
+    if should_drop_back_to_dormant(
+        state.policy,
+        probe.desktop_connector_count,
+        probe.non_desktop_only,
+    ) {
+        let suppressed_non_desktop_count = (probe.non_desktop_only
+            && probe.sysfs_connected_count > 0)
+            .then_some(probe.sysfs_connected_count);
         let next = GpuLifecycleState {
             phase: GpuLifecyclePhase::Dormant {
-                last_disconnected_at: Some(now),
+                last_disconnected_at: Some(probe.now),
+                suppressed_non_desktop_count,
             },
             ..state
         };
         return (
             next,
             vec![GpuEffect::CloseBackToDormant {
-                disconnected_at: now,
+                disconnected_at: probe.now,
+                suppressed_non_desktop_count,
             }],
         );
     }
 
     let next = GpuLifecycleState {
         phase: GpuLifecyclePhase::Active {
-            connected_outputs: desktop_connector_count,
+            connected_outputs: probe.desktop_connector_count,
             empty_since: None,
             debounce_armed: false,
         },
@@ -358,6 +415,7 @@ fn reduce_debounce_expired(
     let next = GpuLifecycleState {
         phase: GpuLifecyclePhase::Dormant {
             last_disconnected_at: Some(now),
+            suppressed_non_desktop_count: None,
         },
         ..state
     };
@@ -404,11 +462,12 @@ mod tests {
         let now = Instant::now();
         let (state, effects) = reduce(
             state,
-            GpuEvent::ProbeDesktopConnectors {
+            GpuEvent::ProbeDesktopConnectors(DesktopConnectorProbe {
                 desktop_connector_count: 1,
                 non_desktop_only: false,
+                sysfs_connected_count: 1,
                 now,
-            },
+            }),
         );
         assert_eq!(
             effects,
@@ -441,6 +500,7 @@ mod tests {
             state,
             GpuEvent::UdevAdded {
                 sysfs_connected_count: 0,
+                session_active: true,
             },
         );
         assert_eq!(next_added, state);
@@ -448,28 +508,121 @@ mod tests {
     }
 
     #[test]
-    fn non_desktop_hmd_only_drops_back_to_dormant() {
+    fn udev_added_while_session_paused_defers_open() {
+        let dormant = GpuLifecycleState::dormant(secondary_policy(5000));
+        let (next, effects) = reduce(
+            dormant,
+            GpuEvent::UdevAdded {
+                sysfs_connected_count: 1,
+                session_active: false,
+            },
+        );
+        assert_eq!(next, dormant);
+        assert!(effects.is_empty());
+
+        let always_open_policy = GpuLifecyclePolicy {
+            is_primary: false,
+            allow_dormant_secondary: false,
+            dormant_teardown_delay: Duration::from_millis(5000),
+        };
+        let always_open_dormant = GpuLifecycleState::dormant(always_open_policy);
+        let (next_always_open, always_open_effects) = reduce(
+            always_open_dormant,
+            GpuEvent::UdevAdded {
+                sysfs_connected_count: 0,
+                session_active: false,
+            },
+        );
+        assert_eq!(next_always_open, always_open_dormant);
+        assert!(always_open_effects.is_empty());
+    }
+
+    fn hmd_suppressed_dormant_state(now: Instant) -> GpuLifecycleState {
         let state = GpuLifecycleState::dormant(secondary_policy(5000));
-        let now = Instant::now();
         let (next, effects) = reduce(
             state,
-            GpuEvent::ProbeDesktopConnectors {
+            GpuEvent::ProbeDesktopConnectors(DesktopConnectorProbe {
                 desktop_connector_count: 0,
                 non_desktop_only: true,
+                sysfs_connected_count: 1,
                 now,
-            },
+            }),
         );
         assert_eq!(
             effects,
             vec![GpuEffect::CloseBackToDormant {
-                disconnected_at: now
+                disconnected_at: now,
+                suppressed_non_desktop_count: Some(1),
             }]
         );
+        next
+    }
+
+    #[test]
+    fn non_desktop_hmd_only_drops_back_and_suppresses_trailing_change() {
+        let now = Instant::now();
+        let suppressed = hmd_suppressed_dormant_state(now);
         assert_eq!(
-            next.phase,
+            suppressed.phase,
             GpuLifecyclePhase::Dormant {
-                last_disconnected_at: Some(now)
+                last_disconnected_at: Some(now),
+                suppressed_non_desktop_count: Some(1),
             }
+        );
+
+        let (trailing, trailing_effects) = reduce(
+            suppressed,
+            GpuEvent::UdevChanged {
+                sysfs_connected_count: 1,
+                session_active: true,
+            },
+        );
+        assert_eq!(trailing, suppressed);
+        assert!(trailing_effects.is_empty());
+    }
+
+    #[test]
+    fn non_desktop_hmd_suppression_clears_on_count_change_or_activate() {
+        let now = Instant::now();
+        let suppressed = hmd_suppressed_dormant_state(now);
+        let cleared_phase = GpuLifecyclePhase::Dormant {
+            last_disconnected_at: Some(now),
+            suppressed_non_desktop_count: None,
+        };
+
+        let (added_monitor, added_effects) = reduce(
+            suppressed,
+            GpuEvent::UdevChanged {
+                sysfs_connected_count: 2,
+                session_active: true,
+            },
+        );
+        assert_eq!(
+            (added_monitor.phase, added_effects),
+            (cleared_phase, vec![GpuEffect::OpenAndProbe])
+        );
+
+        let (unplugged, unplugged_effects) = reduce(
+            suppressed,
+            GpuEvent::UdevChanged {
+                sysfs_connected_count: 0,
+                session_active: true,
+            },
+        );
+        assert_eq!(
+            (unplugged.phase, unplugged_effects),
+            (cleared_phase, vec![])
+        );
+
+        let (activated, activated_effects) = reduce(
+            suppressed,
+            GpuEvent::SessionActivated {
+                sysfs_connected_count: 1,
+            },
+        );
+        assert_eq!(
+            (activated.phase, activated_effects),
+            (cleared_phase, vec![GpuEffect::OpenAndProbe])
         );
     }
 
@@ -528,7 +681,8 @@ mod tests {
         assert_eq!(
             state.phase,
             GpuLifecyclePhase::Dormant {
-                last_disconnected_at: Some(t_due)
+                last_disconnected_at: Some(t_due),
+                suppressed_non_desktop_count: None,
             }
         );
     }

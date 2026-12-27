@@ -763,17 +763,18 @@ pub(super) struct DrmRuntime {
     pub(super) render_node: DrmNode,
     pub(super) allow_dormant_secondary: bool,
     pub(super) dormant_teardown_delay: Duration,
+    pub(super) secondary_gpu_filter: super::gpu_discovery::SecondaryGpuFilter,
     pub(super) frame_scheduling_mode_override: Option<FrameSchedulingMode>,
     pub(super) render_margin_us_override: Option<u32>,
     pub(super) late_latch_timer: LateLatchTimer,
     pub(super) crtc_to_output: HashMap<(DrmNode, crtc::Handle), OutputId>,
     pub(super) overflow_connectors: BTreeMap<OutputId, (DrmNode, DiscoveredConnector)>,
 
-    // Load-bearing drop order: `outputs`, `explicit_sync`, `scene`, and `panel_host` MUST all be
-    // declared BEFORE `gpus` so every per-output DrmSurface, Swapchain, PresentedBuffer,
-    // hw_cursor, and Vulkan resource drops before its owning ActiveDrmGpu (caches, exporter, gbm,
-    // drm, drm_fd). Always call `loop_handle.remove(notifier_token)` before dropping an
-    // ActiveDrmGpu.
+    // Load-bearing drop order: `outputs`, `explicit_sync`, `scene`, `panel_host`, and
+    // `validator_snapshot` MUST all be declared BEFORE `gpus` so every per-output DrmSurface,
+    // Swapchain, PresentedBuffer, hw_cursor, Vulkan resource, and cloned validator fd/gbm drops
+    // before its owning ActiveDrmGpu (caches, exporter, gbm, drm, drm_fd). Always call
+    // `loop_handle.remove(notifier_token)` before dropping an ActiveDrmGpu.
     pub(super) outputs: BTreeMap<OutputId, DrmOutputSlot>,
     pub(super) explicit_sync: ExplicitSyncPool,
     pub(super) pending_release_syncs: PendingReleaseSyncQueue,
@@ -781,6 +782,7 @@ pub(super) struct DrmRuntime {
     pub(super) loop_readiness: DrmLoopReadiness,
     pub(super) scene: StageBSceneHost,
     pub(super) panel_host: MemfdPanelHost,
+    pub(super) validator_snapshot: Option<SharedDrmValidatorSnapshot>,
     pub(super) gpus: HashMap<DrmNode, DrmGpuSlot>,
     pub(super) ipc_server: Option<IpcServer>,
     pub(super) dbus_bridge: DbusBridge,
@@ -796,7 +798,6 @@ pub(super) struct DrmRuntime {
     pub(super) vt_switch_hdr_recovery_deadline: Option<Instant>,
     pub(super) last_empty_output_reprobe: Option<Instant>,
     pub(super) clamshell_disabled_outputs: HashSet<String>,
-    pub(super) validator_snapshot: Option<SharedDrmValidatorSnapshot>,
 }
 
 impl DrmRuntime {
@@ -912,8 +913,17 @@ impl DrmRuntime {
         let primary_id = self.state.primary_output().map(|o| o.id);
         primary_id
             .and_then(|id| self.outputs.get(&id))
-            .or_else(|| self.outputs.values().find(|s| s.enabled))
-            .or_else(|| self.outputs.values().next())
+            .filter(|s| s.gpu_node == self.primary_node)
+            .or_else(|| {
+                self.outputs
+                    .values()
+                    .find(|s| s.gpu_node == self.primary_node && s.enabled)
+            })
+            .or_else(|| {
+                self.outputs
+                    .values()
+                    .find(|s| s.gpu_node == self.primary_node)
+            })
             .map(|slot| slot.primary_plane_formats.clone())
             .unwrap_or_default()
     }

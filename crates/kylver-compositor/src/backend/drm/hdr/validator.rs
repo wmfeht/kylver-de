@@ -65,7 +65,7 @@ pub(in crate::backend::drm) struct ValidatorOverflowConnector {
     pub(in crate::backend::drm) connector: connector::Handle,
     pub(in crate::backend::drm) possible_crtcs: Vec<crtc::Handle>,
     pub(in crate::backend::drm) available_modes: Vec<Mode>,
-    pub(in crate::backend::drm) preferred_mode: Mode,
+    pub(in crate::backend::drm) preferred_mode: Option<Mode>,
     pub(in crate::backend::drm) hdr_props: ProbedHdrProps,
     pub(in crate::backend::drm) edid_is_hdr_capable: bool,
     pub(in crate::backend::drm) output_bpc: OutputBpc,
@@ -298,34 +298,63 @@ fn validate_single_gpu_changes(
             GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
         )
     });
+    let mut ctx = EnableChangeContext {
+        drm_fd,
+        allocator: allocator.as_mut(),
+        snap,
+        active_by_name: &active_by_name,
+        overflow_by_name: &overflow_by_name,
+        occupied_crtcs: &mut occupied_crtcs,
+        req: &mut req,
+        resources: &mut resources,
+    };
     for change in enables {
-        if let Some(slot) = active_by_name.get(change.name.as_str()) {
-            add_enable_active_slot_to_req(
-                drm_fd,
-                allocator.as_mut(),
-                snap,
-                slot,
-                change,
-                &mut req,
-                &mut resources,
-            )?;
-            occupied_crtcs.insert(slot.crtc);
-        } else if let Some(overflow) = overflow_by_name.get(change.name.as_str()) {
-            let claimed_crtc = add_enable_overflow_to_req(
-                drm_fd,
-                allocator.as_mut(),
-                snap,
-                overflow,
-                change,
-                &occupied_crtcs,
-                &mut req,
-                &mut resources,
-            )?;
-            occupied_crtcs.insert(claimed_crtc);
-        }
+        apply_enable_change_to_req(&mut ctx, change)?;
     }
 
     commit_test_only_with_ebusy_retry(drm_fd, req)
+}
+
+struct EnableChangeContext<'a, 'b> {
+    drm_fd: &'a DrmDeviceFd,
+    allocator: Option<&'b mut GbmAllocator<DrmDeviceFd>>,
+    snap: &'b DrmValidatorSnapshot,
+    active_by_name: &'b HashMap<&'b str, &'b ValidatorActiveSlot>,
+    overflow_by_name: &'b HashMap<&'b str, &'b ValidatorOverflowConnector>,
+    occupied_crtcs: &'b mut HashSet<crtc::Handle>,
+    req: &'b mut AtomicModeReq,
+    resources: &'b mut TempValidationResources<'a>,
+}
+
+fn apply_enable_change_to_req(
+    ctx: &mut EnableChangeContext<'_, '_>,
+    change: &PendingOutputChange,
+) -> Result<(), String> {
+    if let Some(slot) = ctx.active_by_name.get(change.name.as_str()) {
+        add_enable_active_slot_to_req(
+            ctx.drm_fd,
+            ctx.allocator.as_deref_mut(),
+            ctx.snap,
+            slot,
+            change,
+            ctx.req,
+            ctx.resources,
+        )?;
+        ctx.occupied_crtcs.insert(slot.crtc);
+    } else if let Some(overflow) = ctx.overflow_by_name.get(change.name.as_str()) {
+        let claimed_crtc = add_enable_overflow_to_req(
+            ctx.drm_fd,
+            ctx.allocator.as_deref_mut(),
+            ctx.snap,
+            overflow,
+            change,
+            ctx.occupied_crtcs,
+            ctx.req,
+            ctx.resources,
+        )?;
+        ctx.occupied_crtcs.insert(claimed_crtc);
+    }
+    Ok(())
 }
 
 fn add_disable_slot_to_req(
@@ -439,8 +468,7 @@ fn add_enable_overflow_to_req<'a>(
         })?;
     let (primary_plane, primary_formats) = find_primary_plane_for_crtc(drm_fd, crtc)
         .ok_or_else(|| format!("no compatible primary plane found for CRTC {crtc:?}"))?;
-    let target_mode =
-        resolve_change_mode(&overflow.available_modes, overflow.preferred_mode, change);
+    let target_mode = resolve_overflow_target_mode(overflow, change)?;
     let selection = negotiate_scanout_format_for_hdr(
         &primary_formats,
         &snap.vulkan_modifiers,
@@ -603,6 +631,21 @@ fn allocate_validation_fb<'a>(
     let handle = dumb.fb();
     resources.dumb_fbs.push(dumb);
     Ok(handle)
+}
+
+fn resolve_overflow_target_mode(
+    overflow: &ValidatorOverflowConnector,
+    change: &PendingOutputChange,
+) -> Result<Mode, String> {
+    overflow
+        .preferred_mode
+        .map(|fallback| resolve_change_mode(&overflow.available_modes, fallback, change))
+        .ok_or_else(|| {
+            format!(
+                "no preferred mode recorded for overflow connector `{}`",
+                overflow.name
+            )
+        })
 }
 
 fn resolve_change_mode(modes: &[Mode], fallback: Mode, change: &PendingOutputChange) -> Mode {

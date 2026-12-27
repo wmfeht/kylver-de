@@ -84,9 +84,47 @@ pub(super) struct SelectedGpu {
     pub(super) discovered_gpus: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct SecondaryGpuFilter {
+    pub(super) devices: Vec<String>,
+    pub(super) has_non_stub_gpu: bool,
+    pub(super) enforce_allowlist: bool,
+}
+
+impl SecondaryGpuFilter {
+    pub(super) fn from_seat(candidates: &[GpuCandidate], devices: &[String]) -> Self {
+        let has_non_stub_gpu = candidates
+            .iter()
+            .any(|c| c.class() != kylver_core::GpuClass::Stub);
+        let enforce_allowlist =
+            !devices.is_empty() && any_candidate_matches_allowlist(candidates, devices);
+        Self {
+            devices: devices.to_vec(),
+            has_non_stub_gpu,
+            enforce_allowlist,
+        }
+    }
+
+    pub(super) fn accepts(&self, candidate: &GpuCandidate) -> bool {
+        if self.has_non_stub_gpu && candidate.class() == kylver_core::GpuClass::Stub {
+            return false;
+        }
+        if self.enforce_allowlist
+            && !self
+                .devices
+                .iter()
+                .any(|spec| candidate_matches_spec(candidate, spec))
+        {
+            return false;
+        }
+        true
+    }
+}
+
 pub(super) struct SeatGpuSelection {
     pub(super) primary: SelectedGpu,
     pub(super) secondaries: Vec<DiscoveredGpu>,
+    pub(super) secondary_gpu_filter: SecondaryGpuFilter,
     pub(super) allow_dormant_secondary: bool,
     pub(super) dormant_teardown_delay: std::time::Duration,
 }
@@ -174,11 +212,12 @@ pub(super) fn choose_seat_drm_gpus(
         },
         Ok,
     )?;
-    let secondaries =
+    let (secondaries, secondary_gpu_filter) =
         filter_secondary_gpus(seat_gpus, &primary.card_path.to_string_lossy(), &policy);
     Ok(SeatGpuSelection {
         primary,
         secondaries,
+        secondary_gpu_filter,
         allow_dormant_secondary: gpu_cfg.allow_dormant_secondary,
         dormant_teardown_delay: std::time::Duration::from_millis(gpu_cfg.dormant_teardown_delay_ms),
     })
@@ -188,26 +227,15 @@ fn filter_secondary_gpus(
     seat_gpus: Vec<DiscoveredGpu>,
     primary_card_path: &str,
     policy: &GpuSelectionPolicy,
-) -> Vec<DiscoveredGpu> {
+) -> (Vec<DiscoveredGpu>, SecondaryGpuFilter) {
     let candidates: Vec<GpuCandidate> = seat_gpus.iter().map(|g| g.candidate.clone()).collect();
-    let enforce_allowlist =
-        !policy.devices.is_empty() && any_candidate_matches_allowlist(&candidates, &policy.devices);
-    let has_non_stub = candidates
-        .iter()
-        .any(|c| c.class() != kylver_core::GpuClass::Stub);
-
-    seat_gpus
+    let filter = SecondaryGpuFilter::from_seat(&candidates, &policy.devices);
+    let secondaries = seat_gpus
         .into_iter()
         .filter(|gpu| gpu.candidate.card_path != primary_card_path)
-        .filter(|gpu| !has_non_stub || gpu.candidate.class() != kylver_core::GpuClass::Stub)
-        .filter(|gpu| {
-            !enforce_allowlist
-                || policy
-                    .devices
-                    .iter()
-                    .any(|spec| candidate_matches_spec(&gpu.candidate, spec))
-        })
-        .collect()
+        .filter(|gpu| filter.accepts(&gpu.candidate))
+        .collect();
+    (secondaries, filter)
 }
 
 fn build_gpu_selection_policy(
@@ -730,15 +758,33 @@ mod tests {
         let gpus = discover_seat_gpus_from_sysfs(&sys_drm, &dev_dri);
         let primary_path = dev_dri.join("card0").to_string_lossy().into_owned();
 
-        let filtered =
+        let (filtered, filter) =
             filter_secondary_gpus(gpus.clone(), &primary_path, &GpuSelectionPolicy::default());
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].candidate.driver, "nvidia-drm");
+        assert_eq!(
+            (
+                filtered.len(),
+                filtered[0].candidate.driver.as_str(),
+                filter.has_non_stub_gpu,
+                filter.enforce_allowlist,
+                filter.accepts(&gpus[2].candidate),
+            ),
+            (1, "nvidia-drm", true, false, false)
+        );
 
         let allow_only_primary = GpuSelectionPolicy {
             primary: None,
             devices: vec!["0000:00:02.0".to_owned()],
         };
-        assert!(filter_secondary_gpus(gpus, &primary_path, &allow_only_primary).is_empty());
+        let (empty, allow_filter) =
+            filter_secondary_gpus(gpus.clone(), &primary_path, &allow_only_primary);
+        assert_eq!(
+            (
+                empty.is_empty(),
+                allow_filter.enforce_allowlist,
+                allow_filter.accepts(&gpus[1].candidate),
+                allow_filter.accepts(&gpus[2].candidate),
+            ),
+            (true, true, false, false)
+        );
     }
 }
