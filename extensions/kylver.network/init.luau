@@ -4,6 +4,7 @@
 local Panel = require("panel")
 
 type NetworkState = Panel.NetworkState
+type NetStats = Panel.NetStats
 type AccessPoint = Panel.AccessPoint
 type VpnConnection = Panel.VpnConnection
 
@@ -23,6 +24,7 @@ local function compute_fingerprint(state: NetworkState): string
 		state.connectivity,
 		state.active_kind,
 		state.active_iface or "",
+		state.default_iface or "",
 		state.active_ssid or "",
 		tostring(math.floor(state.signal_strength)),
 		if state.ethernet_speed_mbps ~= nil then tostring(state.ethernet_speed_mbps) else "",
@@ -30,6 +32,24 @@ local function compute_fingerprint(state: NetworkState): string
 		state.gateway or "",
 		state.active_vpn or "",
 	}
+
+	table.insert(parts, "D:" .. tostring(#state.devices))
+	for _, dev in ipairs(state.devices) do
+		if type(dev) == "table" then
+			table.insert(
+				parts,
+				string.format(
+					"%s|%s|%s|%s|%s|%s",
+					tostring(dev.iface or ""),
+					tostring(dev.kind or ""),
+					if dev.connected == true then "1" else "0",
+					if dev.default_route == true then "1" else "0",
+					tostring(dev.speed_mbps or ""),
+					tostring(dev.ipv4_address or "")
+				)
+			)
+		end
+	end
 
 	table.insert(parts, "V:" .. tostring(#state.vpns))
 	for _, vpn in ipairs(state.vpns) do
@@ -65,16 +85,38 @@ local function compute_fingerprint(state: NetworkState): string
 		)
 	end
 
+	local stat_ifaces: { string } = {}
+	for iface, _ in pairs(state.stats_by_iface) do
+		table.insert(stat_ifaces, iface)
+	end
+	table.sort(stat_ifaces)
+	for _, iface in ipairs(stat_ifaces) do
+		local st = state.stats_by_iface[iface]
+		table.insert(
+			parts,
+			string.format(
+				"SI:%s|%d|%d|%.1f|%.1f|%s",
+				st.iface,
+				math.floor(st.rx_bytes),
+				math.floor(st.tx_bytes),
+				st.rx_bytes_per_sec,
+				st.tx_bytes_per_sec,
+				if st.packet_loss_pct ~= nil then string.format("%.2f", st.packet_loss_pct) else "none"
+			)
+		)
+	end
+
 	if state.stats ~= nil then
 		table.insert(
 			parts,
 			string.format(
-				"S:%s|%d|%d|%.1f|%.1f",
+				"S:%s|%d|%d|%.1f|%.1f|%s",
 				state.stats.iface,
 				math.floor(state.stats.rx_bytes),
 				math.floor(state.stats.tx_bytes),
 				state.stats.rx_bytes_per_sec,
-				state.stats.tx_bytes_per_sec
+				state.stats.tx_bytes_per_sec,
+				if state.stats.packet_loss_pct ~= nil then string.format("%.2f", state.stats.packet_loss_pct) else "none"
 			)
 		)
 	else
@@ -177,6 +219,56 @@ local function is_network_snapshot(snap: any): boolean
 		or type(snap.stats) == "table"
 end
 
+local function record_stats(state: NetworkState, raw: any, fallback_iface: string?)
+	if type(raw) ~= "table" then
+		return
+	end
+	local iface: string? = if type(raw.iface) == "string" and raw.iface ~= "" then raw.iface else fallback_iface
+	if iface == nil or iface == "" then
+		return
+	end
+	local loss: number? = if type(raw.packet_loss_pct) == "number" then raw.packet_loss_pct else nil
+	local entry: NetStats = {
+		iface = iface,
+		rx_bytes = if type(raw.rx_bytes) == "number" then raw.rx_bytes else 0,
+		tx_bytes = if type(raw.tx_bytes) == "number" then raw.tx_bytes else 0,
+		rx_bytes_per_sec = if type(raw.rx_bytes_per_sec) == "number" then raw.rx_bytes_per_sec else 0,
+		tx_bytes_per_sec = if type(raw.tx_bytes_per_sec) == "number" then raw.tx_bytes_per_sec else 0,
+		packet_loss_pct = loss,
+	}
+	state.stats_by_iface[iface] = entry
+	if state.active_iface == nil or iface == state.active_iface then
+		state.stats = entry
+	end
+end
+
+local function prune_disconnected_state(state: NetworkState)
+	local connected: { [string]: boolean } = {}
+	for _, dev in ipairs(state.devices) do
+		if type(dev) == "table" and dev.connected == true and type(dev.iface) == "string" and dev.iface ~= "" then
+			connected[dev.iface] = true
+		end
+	end
+	if next(connected) == nil then
+		if state.active_kind ~= "disconnected" and state.active_iface ~= nil and state.active_iface ~= "" then
+			connected[state.active_iface] = true
+		end
+	end
+	for iface, _ in pairs(state.stats_by_iface) do
+		if not connected[iface] then
+			state.stats_by_iface[iface] = nil
+		end
+	end
+	for iface, _ in pairs(state.expanded_connections) do
+		if not connected[iface] then
+			state.expanded_connections[iface] = nil
+		end
+	end
+	if state.stats ~= nil and not connected[state.stats.iface] then
+		state.stats = nil
+	end
+end
+
 local function apply_network_snapshot(state: NetworkState, snap: any): boolean
 	if not is_network_snapshot(snap) then
 		return false
@@ -194,10 +286,22 @@ local function apply_network_snapshot(state: NetworkState, snap: any): boolean
 		state.devices = snap.devices
 	end
 
+	local explicit_default_dev: any = nil
+	local snap_iface_dev: any = nil
+	local snap_kind_dev: any = nil
 	local eth_dev: any = nil
 	local wifi_dev: any = nil
 	for _, dev in ipairs(state.devices) do
 		if type(dev) == "table" and dev.connected == true then
+			if dev.default_route == true and explicit_default_dev == nil then
+				explicit_default_dev = dev
+			end
+			if type(snap.active_iface) == "string" and dev.iface == snap.active_iface then
+				snap_iface_dev = dev
+			end
+			if type(snap.active_kind) == "string" and dev.kind == string.lower(snap.active_kind) and snap_kind_dev == nil then
+				snap_kind_dev = dev
+			end
 			if dev.kind == "ethernet" and eth_dev == nil then
 				eth_dev = dev
 			elseif dev.kind == "wifi" and wifi_dev == nil then
@@ -206,38 +310,52 @@ local function apply_network_snapshot(state: NetworkState, snap: any): boolean
 		end
 	end
 
-	if eth_dev ~= nil then
-		state.active_kind = "ethernet"
-		state.active_iface = eth_dev.iface or snap.active_iface
-		state.ethernet_speed_mbps = eth_dev.speed_mbps or snap.ethernet_speed_mbps
-		state.ipv4_address = eth_dev.ipv4_address or snap.ipv4_address
-		state.gateway = eth_dev.gateway or snap.gateway
+	local primary_dev = explicit_default_dev or snap_iface_dev or snap_kind_dev or eth_dev or wifi_dev
+	if primary_dev ~= nil then
+		state.active_kind = string.lower(primary_dev.kind)
+		state.active_iface = primary_dev.iface or snap.active_iface
+		state.default_iface = state.active_iface
+		state.ethernet_speed_mbps = if state.active_kind == "ethernet"
+			then (primary_dev.speed_mbps or snap.ethernet_speed_mbps)
+			else (if eth_dev ~= nil then eth_dev.speed_mbps else nil)
+		state.ipv4_address = primary_dev.ipv4_address or snap.ipv4_address
+		state.gateway = primary_dev.gateway or snap.gateway
 	elseif type(snap.active_kind) == "string" then
 		state.active_kind = string.lower(snap.active_kind)
 		state.active_iface = snap.active_iface
+		state.default_iface = snap.active_iface
 		state.ethernet_speed_mbps = snap.ethernet_speed_mbps
 		state.ipv4_address = snap.ipv4_address
 		state.gateway = snap.gateway
-	elseif wifi_dev ~= nil then
-		state.active_kind = "wifi"
-		state.active_iface = wifi_dev.iface
-		state.ipv4_address = wifi_dev.ipv4_address
-		state.gateway = wifi_dev.gateway
 	end
 
 	if snap.active_ssid ~= nil then
 		state.active_ssid = snap.active_ssid
-	elseif state.active_kind ~= "wifi" then
+	elseif state.active_kind ~= "wifi" and wifi_dev == nil then
 		state.active_ssid = nil
 	end
 	if state.active_kind == "disconnected" then
 		state.stats = nil
+		state.default_iface = nil
 	end
 	if type(snap.signal_strength) == "number" then
 		state.signal_strength = snap.signal_strength
 	end
+	prune_disconnected_state(state)
+	if type(snap.stats_by_iface) == "table" then
+		for iface, dev_stats in pairs(snap.stats_by_iface) do
+			if type(iface) == "string" then
+				record_stats(state, dev_stats, iface)
+			end
+		end
+	end
+	for _, dev in ipairs(state.devices) do
+		if type(dev) == "table" and dev.connected == true and type(dev.stats) == "table" then
+			record_stats(state, dev.stats, dev.iface)
+		end
+	end
 	if state.active_kind ~= "disconnected" and type(snap.stats) == "table" then
-		state.stats = snap.stats
+		record_stats(state, snap.stats, state.active_iface)
 	end
 	if type(snap.access_points) == "table" then
 		apply_access_points(state, snap.access_points)
@@ -286,12 +404,19 @@ local function refresh_status(state: NetworkState): boolean
 end
 
 local function refresh_stats(state: NetworkState)
-	if state.active_iface == nil then
-		return
+	local conns = Panel.active_connections(state)
+	local updated = false
+	for _, conn in ipairs(conns) do
+		local ok, stats = pcall(shell.network.stats, conn.iface)
+		if ok and type(stats) == "table" then
+			local target_iface = if type(stats.iface) == "string" and stats.iface ~= ""
+				then stats.iface
+				else conn.iface
+			record_stats(state, stats, target_iface)
+			updated = true
+		end
 	end
-	local ok, stats = pcall(shell.network.stats, state.active_iface)
-	if ok and type(stats) == "table" then
-		state.stats = stats
+	if updated then
 		state.fingerprint = compute_fingerprint(state)
 	end
 end
@@ -323,6 +448,7 @@ end
 local function close_panel_state(state: NetworkState)
 	state.panel_open = false
 	state.panel_open_by_monitor = {}
+	state.keyboard_nav = false
 	state.status_message = nil
 	stop_stats_timer(state)
 end
@@ -360,14 +486,19 @@ local function toggle_panel_state(state: NetworkState, monitor: string?)
 	end
 end
 
+local function clear_prompt(state: NetworkState)
+	state.prompt_ssid = nil
+	state.prompt_bssid = nil
+	state.prompt_password = ""
+	state.prompt_identity = ""
+	state.show_password = false
+end
+
 local function flat_aps(state: NetworkState): { AccessPoint }
-	local known, other = Panel.ordered_access_points(state)
+	local visible = Panel.visible_access_points(state)
 	local out: { AccessPoint } = {}
-	for _, ap in ipairs(known) do
-		table.insert(out, ap)
-	end
-	for _, ap in ipairs(other) do
-		table.insert(out, ap)
+	for _, entry in ipairs(visible) do
+		table.insert(out, entry.ap)
 	end
 	return out
 end
@@ -520,6 +651,7 @@ function M.init(ctx: InitCtx): NetworkState
 		active_kind = "disconnected",
 		active_iface = nil,
 		active_ssid = nil,
+		default_iface = nil,
 		signal_strength = 0,
 		ethernet_speed_mbps = nil,
 		ipv4_address = nil,
@@ -530,6 +662,10 @@ function M.init(ctx: InitCtx): NetworkState
 		vpns = {},
 		active_vpn = nil,
 		stats = nil,
+		stats_by_iface = {},
+		expanded_connections = {},
+		vpn_expanded = false,
+		network_tab = "available",
 		selected_band = "auto",
 		meta_index = 0,
 		copied_field = nil,
@@ -537,6 +673,7 @@ function M.init(ctx: InitCtx): NetworkState
 		panel_open = false,
 		panel_open_by_monitor = {},
 		focused_ap_index = 1,
+		keyboard_nav = false,
 		prompt_generation = 0,
 		prompt_ssid = nil,
 		prompt_bssid = nil,
@@ -711,6 +848,20 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 	elseif action_id == "cycle_meta" then
 		state.meta_index += 1
 		state.status_message = nil
+	elseif action_id == "toggle_connection_details" then
+		local iface = if type(payload) == "table" then p.iface else payload
+		if type(iface) == "string" and iface ~= "" then
+			state.expanded_connections[iface] = not (state.expanded_connections[iface] == true)
+		end
+	elseif action_id == "toggle_vpn_section" then
+		state.vpn_expanded = not state.vpn_expanded
+	elseif action_id == "set_network_tab" then
+		local tab = if type(payload) == "table" then p.value else payload
+		if tab == "available" or tab == "known" then
+			state.network_tab = tab
+			state.focused_ap_index = 1
+			state.keyboard_nav = false
+		end
 	elseif action_id == "toggle_radio" then
 		local next_enabled = not state.wireless_enabled
 		if type(payload) == "boolean" then
@@ -734,7 +885,7 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 			end
 		end
 	elseif action_id == "set_band" then
-		local band = if type(payload) == "table" then p.band else payload
+		local band = if type(payload) == "table" then (p.band or p.value) else payload
 		if type(band) == "string" and band ~= "" then
 			state.selected_band = band
 		end
@@ -793,11 +944,7 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 	elseif action_id == "toggle_password_visibility" then
 		state.show_password = not state.show_password
 	elseif action_id == "password_cancel" then
-		state.prompt_ssid = nil
-		state.prompt_bssid = nil
-		state.prompt_password = ""
-		state.prompt_identity = ""
-		state.show_password = false
+		clear_prompt(state)
 	elseif action_id == "password_submit" then
 		if type(payload) == "string" then
 			state.prompt_password = payload
@@ -812,11 +959,13 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 		local aps = flat_aps(state)
 		if key == "j" or key == "Down" then
 			if #aps > 0 then
+				state.keyboard_nav = true
 				state.focused_ap_index = math.min(#aps, state.focused_ap_index + 1)
 			end
 		elseif key == "k" or key == "Up" then
 			if #aps > 0 then
-				state.focused_ap_index = math.max(1, state.focused_ap_index - 1)
+				state.keyboard_nav = true
+				state.focused_ap_index = math.max(1, math.min(#aps, state.focused_ap_index - 1))
 			end
 		elseif key == "h" or key == "Left" then
 			local idx = 1
@@ -844,9 +993,7 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 			refresh_status(state)
 		elseif key == "Escape" then
 			if state.prompt_ssid ~= nil then
-				state.prompt_ssid = nil
-				state.prompt_password = ""
-				state.show_password = false
+				clear_prompt(state)
 			else
 				close_panel_state(state)
 				pcall(shell.ui.close_panel, EXT_ID)

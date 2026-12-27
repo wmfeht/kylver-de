@@ -244,7 +244,7 @@ fn check_network(
         .expect("network panel with prompt");
     let prompt_texts = texts_in(&net_panel_prompt);
     assert!(
-        prompt_texts.contains(&"Connect to CoffeeShop-Guest"),
+        prompt_texts.contains(&"Password for ") && prompt_texts.contains(&"CoffeeShop-Guest"),
         "expected inline passphrase prompt, got {prompt_texts:?}"
     );
     mgr.dispatch_action(

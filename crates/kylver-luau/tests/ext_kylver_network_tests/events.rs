@@ -109,7 +109,7 @@ fn toggle_panel_syncs_visible_and_preserves_existing_wifi_flows() {
     );
     let mut prompt_texts = Vec::new();
     collect_texts(&panel_prompt, &mut prompt_texts);
-    assert!(prompt_texts.contains(&"Connect to CoffeeShop-Guest"));
+    assert!(prompt_texts.contains(&"Password for ") && prompt_texts.contains(&"CoffeeShop-Guest"));
 
     must_ok(
         mgr.dispatch_action(EXT_ID, "password_submit", json!({ "value": "secret-pass" })),
