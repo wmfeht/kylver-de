@@ -53,8 +53,8 @@ pub use pointer::{dispatch_pointer_button, reconcile_post_frame_recording};
 pub use schema_form::SchemaFormTarget;
 pub use state::{
     DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, KeybindFilter, NAV_ENTRIES, NAV_GROUPS,
-    NavEntry, NavGroup, NavSection, PageTarget, SettingsPage, SettingsState, ThemeFilter,
-    key_event_to_chord, parse_page_target,
+    NavEntry, NavGroup, NavSection, PageTarget, SettingsPage, SettingsState, StartupAddMode,
+    ThemeFilter, key_event_to_chord, parse_page_target,
 };
 pub use view::view;
 pub use watcher::{ConfigChange, ConfigWatcher, classify_path};

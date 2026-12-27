@@ -25,6 +25,7 @@ const POPOVER_WIDTH: f32 = 320.0;
 const LIST_MAX_HEIGHT: f32 = 320.0;
 const ROW_HEIGHT: f32 = 44.0;
 const PICKER_LABEL: &str = "Pick installed application";
+const PICKER_PLACEHOLDER: &str = "Choose an app\u{2026}";
 
 fn option_key(idx: usize) -> String {
     format!("startup-app-picker-opt-{idx}")
@@ -33,6 +34,7 @@ fn option_key(idx: usize) -> String {
 pub struct StartupAppPickerState {
     pub open: bool,
     pub apps: Vec<DesktopApp>,
+    pub selected_label: Option<String>,
     pub query: TextEdit,
     pub active: Option<usize>,
     revision: u64,
@@ -50,6 +52,7 @@ impl StartupAppPickerState {
         Self {
             open: false,
             apps: Vec::new(),
+            selected_label: None,
             query: TextEdit::new(""),
             active: None,
             revision: 0,
@@ -83,6 +86,7 @@ impl StartupAppPickerState {
 
     pub fn reset(&mut self) {
         self.close();
+        self.selected_label = None;
         self.query.replace_text("");
         self.active = None;
     }
@@ -239,29 +243,36 @@ fn handle_enter(state: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 #[must_use]
 pub fn build(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
     let is_open = state.startup_app_picker.open;
-    let toggle = toggle_button(look, is_open);
+    let current = state
+        .startup_app_picker
+        .selected_label
+        .as_deref()
+        .filter(|_| state.has_startup_draft())
+        .unwrap_or(PICKER_PLACEHOLDER);
+    let toggle = toggle_button(look, is_open, current);
     if is_open {
         menu_layer.push(build_popover(state, look));
     }
     toggle
 }
 
-fn toggle_button(look: &KylverLook, is_open: bool) -> El {
+fn toggle_button(look: &KylverLook, is_open: bool, current: &str) -> El {
     let c = &look.kit.c;
     let (fill, border, ink) = if is_open {
         (look.fill.highlight, c.border_active, c.text_accent)
     } else {
         (look.fill.muted, control_border(look), c.text_base)
     };
-    let current = "Pick Installed App\u{2026}";
+    let current_owned = current.to_owned();
 
     row()
         .key(TOGGLE_KEY)
         .role("button")
         .label(PICKER_LABEL)
-        .description(current)
+        .description(current_owned.clone())
         .checked(is_open)
         .min_w(180.0)
+        .max_w_full()
         .min_h(32.0)
         .px(12.0)
         .py(6.0)
@@ -286,9 +297,13 @@ fn toggle_button(look: &KylverLook, is_open: bool) -> El {
             false
         })
         .child(
-            el().grow(1.0)
-                .center()
-                .child(text(current).font(body_font(look)).color(ink).a11y_hidden()),
+            el().grow(1.0).shrink().min_w(0.0).child(
+                text(current_owned)
+                    .font(body_font(look))
+                    .color(ink)
+                    .truncate()
+                    .a11y_hidden(),
+            ),
         )
         .child(look.icon_el(IconName::ChevronDown, 14.0, ink))
 }

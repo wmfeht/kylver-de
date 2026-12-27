@@ -2,16 +2,17 @@
 
 use kylver_kit::{IconName, KylverLook, resolve_app_icon};
 use kylver_services::{AutostartEntry, AutostartSource, DesktopApp, NewAutostartSpec};
-use rune::{El, TextEdit, col, el, row, text};
+use rune::{Color, Cursor, El, TextEdit, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, RowSpec, action_button, badge_pill, body_font, card_surface, danger_action_button,
-    group_card, icon_button, keyed_draft_text_field_submit, middle_truncate, mono_font, option_row,
-    panel_border, readable_accent_ink, row_desc_font, row_title_font, section_heading,
-    small_medium_font, switch_control, switch_row,
+    BadgeTone, RowSpec, action_button, badge_pill, body_font, card_surface, composite_srgb_over,
+    control_border, danger_action_button, group_card, icon_button, keyed_draft_text_field_submit,
+    middle_truncate, mono_font, option_row, panel_border, readable_accent_ink, readable_body_ink,
+    readable_body_ink_for_fills, row_desc_font, row_title_font, section_heading, small_medium_font,
+    switch_control, switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::state::{SettingsState, StartupAddMode};
 
 mod picker;
 pub use picker::{StartupAppPickerState, app_matches_query};
@@ -29,19 +30,19 @@ const ADD_FORM_METAS: [SearchMeta; 5] = [
         "startup-pick-installed-app",
         "Installed application",
         "Prefill name, command, and description from an installed .desktop application.",
-        "startup autostart app picker desktop",
+        "startup autostart app picker desktop pick installed",
     ),
     SearchMeta::new(
         "startup-add-name",
         "Name",
         "Display name written to Name= in the autostart .desktop file.",
-        "startup autostart add application name",
+        "startup autostart add application name manual command",
     ),
     SearchMeta::new(
         "startup-add-exec",
         "Command",
         "Executable path and arguments written to Exec=.",
-        "startup autostart add launch command exec",
+        "startup autostart add launch command exec manual",
     ),
     SearchMeta::new(
         "startup-add-comment",
@@ -57,6 +58,7 @@ const ADD_FORM_METAS: [SearchMeta; 5] = [
     ),
 ];
 
+const ADD_STARTUP_LABEL: &str = "Add Startup App";
 const DRAFT_KEY_NAME: &str = "startup-name";
 const DRAFT_KEY_EXEC: &str = "startup-exec";
 const DRAFT_KEY_COMMENT: &str = "startup-comment";
@@ -76,7 +78,7 @@ fn toolbar_toggle_label(state: &SettingsState) -> &'static str {
     } else if state.has_startup_draft() {
         "Resume Draft"
     } else {
-        "+ Add Startup App"
+        ADD_STARTUP_LABEL
     }
 }
 
@@ -173,6 +175,7 @@ pub fn apply_installed_app_to_draft(state: &mut SettingsState, app: &DesktopApp)
     state.startup.draft_exec.clone_from(&exec);
     state.startup.draft_comment.clone_from(&comment);
     state.startup.draft_terminal = app.terminal;
+    state.startup_app_picker.selected_label = (!name.is_empty()).then(|| name.clone());
 
     state
         .draft_edits
@@ -281,37 +284,182 @@ fn header_toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
         .child(controls)
 }
 
+fn mode_segment_colors(look: &KylverLook, active: bool) -> (Color, Color, Color, Color) {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let base_bg = look.transparency.opaque(c.bg_base);
+    let card = composite_srgb_over(card_surface(look), base_bg);
+    let strip_bg = composite_srgb_over(look.fill.muted, card);
+    if active {
+        let fill = kit.alpha(c.bg_accent, 0.18);
+        let hover = kit.alpha(c.bg_accent, 0.24);
+        let ink = readable_body_ink_for_fills(look, strip_bg, &[fill, hover], c.text_accent);
+        (fill, look.border_accent, ink, hover)
+    } else {
+        let ink = readable_body_ink_for_fills(
+            look,
+            strip_bg,
+            &[Color::TRANSPARENT, c.hover],
+            c.text_muted,
+        );
+        (Color::TRANSPARENT, Color::TRANSPARENT, ink, c.hover)
+    }
+}
+
+struct ModeSegment {
+    key: &'static str,
+    label: &'static str,
+    icon: IconName,
+    target_mode: StartupAddMode,
+}
+
+fn mode_segment(look: &KylverLook, current_mode: StartupAddMode, spec: ModeSegment) -> El {
+    let active = current_mode == spec.target_mode;
+    let (fill, border, ink, hover) = mode_segment_colors(look, active);
+    let target_mode = spec.target_mode;
+    row()
+        .key(spec.key)
+        .role("button")
+        .label(spec.label)
+        .checked(active)
+        .min_h(28.0)
+        .px(10.0)
+        .py(5.0)
+        .gap(6.0)
+        .items_center()
+        .radius(look.round(6.0))
+        .fill(fill)
+        .border(1.0, border)
+        .hover(hover)
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, look.kit.c.border_focus)
+        .press_on_return()
+        .on_press(move |s: &mut SettingsState| s.set_startup_add_mode(target_mode))
+        .child(look.icon_el(spec.icon, 14.0, ink))
+        .child(
+            text(spec.label)
+                .font(small_medium_font(look))
+                .color(ink)
+                .a11y_hidden(),
+        )
+}
+
+fn add_mode_selector_row(state: &SettingsState, look: &KylverLook) -> El {
+    let mode = state.startup.add_mode;
+    let strip = row()
+        .key("startup-add-mode-selector")
+        .padding(2.0)
+        .gap(2.0)
+        .flex_wrap()
+        .max_w_full()
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(look.fill.muted)
+        .border(1.0, control_border(look))
+        .child(mode_segment(
+            look,
+            mode,
+            ModeSegment {
+                key: "startup-add-mode-pick",
+                label: "Pick Installed App",
+                icon: IconName::LayoutGrid,
+                target_mode: StartupAddMode::PickInstalledApp,
+            },
+        ))
+        .child(mode_segment(
+            look,
+            mode,
+            ModeSegment {
+                key: "startup-add-mode-manual",
+                label: "Manual Command",
+                icon: IconName::Terminal,
+                target_mode: StartupAddMode::ManualCommand,
+            },
+        ));
+
+    row()
+        .key("startup-add-mode-row")
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(12.0)
+        .items_center()
+        .child(strip)
+}
+
+fn show_startup_fields(state: &SettingsState) -> bool {
+    state.startup.add_mode == StartupAddMode::ManualCommand
+        || state.has_startup_draft()
+        || state.startup_app_picker.selected_label.is_some()
+        || state
+            .draft_edits
+            .iter()
+            .any(|(key, ed)| is_draft_key(key) && ed.focused)
+}
+
+fn picker_empty_row(look: &KylverLook) -> El {
+    let c = &look.kit.c;
+    let ink = readable_body_ink(look, card_surface(look), Color::TRANSPARENT, c.text_muted);
+    row()
+        .key("startup-picker-empty")
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(14.0)
+        .gap(10.0)
+        .items_center()
+        .child(look.icon_el(IconName::LayoutGrid, 16.0, ink))
+        .child(
+            text("No installed applications found. Switch to Manual Command to enter a command directly.")
+                .font(row_desc_font(look))
+                .color(ink)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
 fn add_startup_app_card(
     state: &SettingsState,
     look: &KylverLook,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows: Vec<Option<El>> = Vec::new();
+    rows.push(Some(add_mode_selector_row(state, look)));
 
-    if !state.startup_app_picker.apps.is_empty() {
-        rows.push(Some(option_row(
+    if state.startup.add_mode == StartupAddMode::PickInstalledApp {
+        if state.startup_app_picker.apps.is_empty() {
+            rows.push(Some(picker_empty_row(look)));
+        } else {
+            rows.push(Some(option_row(
+                look,
+                RowSpec::new(
+                    "startup-pick-installed-app",
+                    "Installed application",
+                    "Prefill name, command, and description from an installed .desktop application.",
+                ),
+                picker::build(state, look, menu_layer),
+            )));
+        }
+    }
+
+    if show_startup_fields(state) {
+        rows.extend(startup_fields(state, look).map(Some));
+        rows.push(Some(switch_row(
             look,
             RowSpec::new(
-                "startup-pick-installed-app",
-                "Installed application",
-                "Prefill name, command, and description from an installed .desktop application.",
+                "startup-add-terminal",
+                "Run in terminal",
+                "Set Terminal=true so the command launches inside your terminal emulator.",
             ),
-            picker::build(state, look, menu_layer),
+            state.startup.draft_terminal,
+            |s, on, _| {
+                s.startup.draft_terminal = on;
+            },
         )));
     }
-    rows.extend(startup_fields(state, look).map(Some));
-    rows.push(Some(switch_row(
-        look,
-        RowSpec::new(
-            "startup-add-terminal",
-            "Run in terminal",
-            "Set Terminal=true so the command launches inside your terminal emulator.",
-        ),
-        state.startup.draft_terminal,
-        |s, on, _| {
-            s.startup.draft_terminal = on;
-        },
-    )));
+
     rows.push(Some(startup_form_actions(state, look)));
     group_card(look, rows)
 }
@@ -369,14 +517,24 @@ fn startup_fields(state: &SettingsState, look: &KylverLook) -> [El; 3] {
     ]
 }
 
-fn startup_form_actions(state: &SettingsState, look: &KylverLook) -> El {
+fn required_fields_filled(state: &SettingsState) -> bool {
     let has_name = !draft_text(state, DRAFT_KEY_NAME, &state.startup.draft_name)
         .trim()
         .is_empty();
     let has_exec = !draft_text(state, DRAFT_KEY_EXEC, &state.startup.draft_exec)
         .trim()
         .is_empty();
-    let can_submit = has_name && has_exec;
+    has_name && has_exec
+}
+
+fn startup_form_actions(state: &SettingsState, look: &KylverLook) -> El {
+    let can_submit = required_fields_filled(state);
+    let hint_ink = readable_body_ink(
+        look,
+        card_surface(look),
+        Color::TRANSPARENT,
+        look.kit.c.text_muted,
+    );
 
     let cancel_btn = action_button(
         look,
@@ -390,8 +548,8 @@ fn startup_form_actions(state: &SettingsState, look: &KylverLook) -> El {
     let submit_btn = action_button(
         look,
         "startup-add-submit".to_owned(),
-        "Add",
-        Some(IconName::Check),
+        ADD_STARTUP_LABEL,
+        Some(IconName::Plus),
         true,
         !can_submit,
         |s, _| {
@@ -399,16 +557,46 @@ fn startup_form_actions(state: &SettingsState, look: &KylverLook) -> El {
         },
     );
 
-    row()
-        .key("startup-add-actions")
-        .w_full()
-        .px(18.0)
-        .py(12.0)
+    let buttons = row()
         .gap(8.0)
-        .justify_end()
+        .flex_wrap()
         .items_center()
         .child(cancel_btn)
-        .child(submit_btn)
+        .child(submit_btn);
+
+    let mut actions = row()
+        .key("startup-add-actions")
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(12.0)
+        .flex_wrap()
+        .gaps(8.0, 12.0)
+        .items_center();
+
+    if can_submit {
+        actions = actions.justify_end();
+    } else {
+        let hint = if state.startup.add_mode == StartupAddMode::PickInstalledApp
+            && state.startup_app_picker.apps.is_empty()
+        {
+            "No installed apps available. Use Manual Command."
+        } else {
+            "Name and command are required."
+        };
+        actions = actions.child(
+            text(hint)
+                .key("startup-add-required-hint")
+                .font(row_desc_font(look))
+                .color(hint_ink)
+                .wrap()
+                .grow(1.0)
+                .shrink()
+                .min_w(180.0),
+        );
+    }
+
+    actions.child(buttons)
 }
 
 fn autostart_entries_card(
@@ -431,7 +619,7 @@ fn autostart_entries_card(
             return None;
         }
         let empty_msg = if state.autostart_entries.is_empty() {
-            "No startup applications configured yet. Click \"+ Add Startup App\" to launch an app when you sign in."
+            "No startup applications configured yet. Click \"Add Startup App\" to launch an app when you sign in."
         } else {
             "No startup applications match your search."
         };
@@ -674,3 +862,5 @@ fn render_source_pill(look: &KylverLook, entry_id: &str, source: AutostartSource
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_add_mode;

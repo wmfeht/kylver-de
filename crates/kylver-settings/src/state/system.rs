@@ -7,7 +7,7 @@ use kylver_services::{
 };
 use rune::TextEdit;
 
-use super::SettingsState;
+use super::{SettingsState, StartupAddMode};
 use crate::host::{ConfigFileKind, ResetGroup, ResetSelection};
 
 impl SettingsState {
@@ -271,6 +271,18 @@ impl SettingsState {
             || self.startup.draft_terminal
     }
 
+    pub fn set_startup_add_mode(&mut self, mode: StartupAddMode) {
+        if self.startup.add_mode == mode {
+            return;
+        }
+        self.startup.add_mode = mode;
+        if mode == StartupAddMode::PickInstalledApp {
+            self.refresh_startup_installed_apps();
+        } else {
+            self.startup_app_picker.close();
+        }
+    }
+
     pub fn open_startup_add_form(&mut self) {
         self.startup.add_open = true;
         if !self.has_startup_draft() {
@@ -318,10 +330,12 @@ impl SettingsState {
     }
 
     pub(crate) fn clear_startup_draft_fallbacks(&mut self) {
+        self.startup.add_mode = StartupAddMode::ManualCommand;
         self.startup.draft_name.clear();
         self.startup.draft_exec.clear();
         self.startup.draft_comment.clear();
         self.startup.draft_terminal = false;
+        self.startup_app_picker.selected_label = None;
     }
 
     fn clear_startup_draft(&mut self) {
