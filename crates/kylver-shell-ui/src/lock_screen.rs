@@ -426,7 +426,7 @@ impl LockScreenView {
             ),
             (
                 LockPowerAction::Reboot,
-                IconName::Refresh,
+                IconName::RotateCw,
                 "lock-power-reboot",
             ),
             (

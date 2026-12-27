@@ -217,7 +217,6 @@ fn build_cue_row(state: &LockSurfaceState, style: &AuthCardStyle<'_>) -> El {
         .min_w(0.0)
         .radius(badge_radius)
         .fill(pal.xkb_bg)
-        .border(1.0, pal.xkb_border)
         .child(icon_el(IconName::Keyboard, 14.0, pal.xkb_icon_ink))
         .child(
             text(xkb_layout_label(&state.xkb_layout))
@@ -302,7 +301,6 @@ fn error_banner(state: &LockSurfaceState, err_msg: &str, style: &AuthCardStyle<'
         .py(10.0)
         .radius(inner_radius)
         .fill(pal.error_bg)
-        .border(1.0, pal.error_border)
         .child(icon_el(IconName::ShieldAlert, 18.0, pal.error_ink))
         .child(text_col)
 }
@@ -326,16 +324,20 @@ fn build_password_field(state: &LockSurfaceState, style: &AuthCardStyle<'_>) -> 
         .child(submit_button(state, style))
 }
 
-fn password_caret(look: &KylverLook) -> El {
+fn password_caret(pal: &LockScreenPalette, pstyle: PanelStyle) -> El {
     el().key("lock-password-caret")
         .w(PASSWORD_CARET_WIDTH_PX)
         .h(18.0)
-        .radius(if look.roundness <= 0.0 { 0.0 } else { 1.0 })
-        .fill(look.text_strong)
+        .radius(if pstyle.corner_radius <= 0.0 {
+            0.0
+        } else {
+            1.0
+        })
+        .fill(pal.field_ink)
 }
 
 fn password_content(state: &LockSurfaceState, style: &AuthCardStyle<'_>, dot_count: usize) -> El {
-    let (look, pal, pstyle) = (style.look, style.pal, style.pstyle);
+    let (pal, pstyle) = (style.pal, style.pstyle);
     let text_style = scale_text_style(
         TextStyle::new(14.0, 400.0).family(Family::Sans).lh(18.0),
         pstyle.font_scale,
@@ -363,7 +365,7 @@ fn password_content(state: &LockSurfaceState, style: &AuthCardStyle<'_>, dot_cou
             );
     }
     if dot_count == 0 {
-        return content.child(password_caret(look)).child(
+        return content.child(password_caret(pal, pstyle)).child(
             text("Enter password")
                 .font(text_style)
                 .color(pal.field_placeholder_ink),
@@ -378,7 +380,7 @@ fn password_content(state: &LockSurfaceState, style: &AuthCardStyle<'_>, dot_cou
                 .fill(pal.field_ink),
         );
     }
-    content.child(password_caret(look))
+    content.child(password_caret(pal, pstyle))
 }
 
 fn submit_button(state: &LockSurfaceState, style: &AuthCardStyle<'_>) -> El {

@@ -7,6 +7,8 @@ pub const MIN_LOCK_CONTRAST_RATIO: f32 = 3.0;
 
 pub(crate) const MIN_LOCK_TEXT_CONTRAST_RATIO: f32 = 4.5;
 
+const CONTRAST_QUANTIZATION_HEADROOM: f32 = 0.3;
+
 fn unit_channel(c: f32) -> f32 {
     if c.is_finite() {
         c.clamp(0.0, 1.0)
@@ -118,25 +120,27 @@ pub(crate) fn ensure_hue_contrast(
     surfaces: &[Color],
     min_ratio: f32,
 ) -> Color {
+    // Leave margin above the WCAG threshold so 8-bit sRGB quantization never drops below it.
+    let target_ratio = min_ratio + CONTRAST_QUANTIZATION_HEADROOM;
     let opaque_pref = Color {
         a: 1.0,
         ..preferred
     };
-    if min_contrast_over(opaque_pref, surfaces) >= min_ratio {
+    if min_contrast_over(opaque_pref, surfaces) >= target_ratio {
         return opaque_pref;
     }
 
-    let Some(anchor) = pick_contrast_anchor(look, surfaces, min_ratio) else {
+    let Some(anchor) = pick_contrast_anchor(look, surfaces, target_ratio) else {
         return opaque_pref;
     };
-    if min_contrast_over(anchor, surfaces) < min_ratio {
+    if min_contrast_over(anchor, surfaces) < target_ratio {
         return anchor;
     }
 
     let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
     for _ in 0..16 {
         let mid = (lo + hi) * 0.5;
-        if min_contrast_over(mix_srgb(opaque_pref, anchor, mid), surfaces) >= min_ratio {
+        if min_contrast_over(mix_srgb(opaque_pref, anchor, mid), surfaces) >= target_ratio {
             hi = mid;
         } else {
             lo = mid;
@@ -379,7 +383,14 @@ fn card_field_colors(look: &KylverLook, card_bg: Color) -> [Color; 6] {
 
 fn cue_colors(look: &KylverLook, card_bg: Color) -> [Color; 4] {
     let kit = &look.kit;
-    let xkb_bg = kit.alpha(look.fill.muted, if look.is_light { 0.90 } else { 0.88 });
+    let raw_xkb_bg = kit.alpha(look.fill.muted, if look.is_light { 0.90 } else { 0.88 });
+    let xkb_surface = composite_srgb_over(raw_xkb_bg, card_bg);
+    // Keep the borderless chip distinct when bg_elevated sits close to bg_overlay.
+    let xkb_bg = if linear_contrast_ratio(xkb_surface, card_bg) < 1.12 {
+        composite_srgb_over(kit.alpha(look.text_strong, 0.08), xkb_surface)
+    } else {
+        raw_xkb_bg
+    };
     let xkb_border = kit.alpha(look.border_base, if look.is_light { 0.72 } else { 0.52 });
     let xkb_ink = static_text_ink(look, look.text_strong, card_bg, xkb_bg);
     let xkb_icon_ink = static_icon_ink(look, look.text_base, card_bg, xkb_bg);

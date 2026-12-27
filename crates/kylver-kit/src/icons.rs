@@ -114,6 +114,7 @@ define_icons! {
     LogOut = "log-out" => lucide_svg!(r#"<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>"#),
     Refresh = "refresh" => lucide_svg!(r#"<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>"#),
     RotateCcw = "rotate-ccw" => lucide_svg!(r#"<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>"#),
+    RotateCw = "rotate-cw" => lucide_svg!(r#"<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>"#),
 
     // Audio
     Volume = "volume" => lucide_svg!(r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>"#),
@@ -618,6 +619,8 @@ mod tests {
         );
         assert_eq!(IconName::from_id("rotate-ccw"), Some(IconName::RotateCcw));
         assert_eq!(IconName::RotateCcw.id(), "rotate-ccw");
+        assert_eq!(IconName::from_id("rotate-cw"), Some(IconName::RotateCw));
+        assert_eq!(IconName::RotateCw.id(), "rotate-cw");
 
         let web = resolve_app_icon("apps.portal", "portal", "Custom Portal", false, false, true);
         assert_eq!(web.name, IconName::Globe);

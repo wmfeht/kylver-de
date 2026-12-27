@@ -21,7 +21,7 @@ use super::card::{
     DEFAULT_ERROR_HINT, PASSWORD_CARET_WIDTH_PX, PASSWORD_DOT_GAP_PX, PASSWORD_DOT_SIZE_PX,
     split_error_message,
 };
-use super::palette::{MIN_LOCK_TEXT_CONTRAST_RATIO, srgb_to_linear};
+use super::palette::{MIN_LOCK_TEXT_CONTRAST_RATIO, linear_to_srgb, srgb_to_linear};
 use super::{
     LockScreenPalette, MIN_LOCK_CONTRAST_RATIO, composite_srgb_over, linear_contrast_ratio,
     lock_screen_font_setup, lock_screen_view, truncate_label,
@@ -116,12 +116,27 @@ fn assert_no_default_rune_focus_ring(rt: &CpuPanelRuntime<LockSurfaceState>) {
     }
 }
 
+fn quantize_srgb_u8(c: Color) -> Color {
+    let q = |v: f32| srgb_to_linear((linear_to_srgb(v) * 255.0).round() / 255.0);
+    Color {
+        r: q(c.r),
+        g: q(c.g),
+        b: q(c.b),
+        a: 1.0,
+    }
+}
+
 fn assert_min_contrast(slug: &str, pairs: &[(&str, Color, Color, f32)]) {
     for &(label, ink, bg, min_ratio) in pairs {
         let ratio = linear_contrast_ratio(ink, bg);
         assert!(
             ratio >= min_ratio,
             "preset `{slug}` {label} contrast {ratio:.2}:1 < {min_ratio:.1}:1"
+        );
+        let q_ratio = linear_contrast_ratio(quantize_srgb_u8(ink), quantize_srgb_u8(bg));
+        assert!(
+            q_ratio >= min_ratio,
+            "preset `{slug}` {label} quantized 8-bit sRGB contrast {q_ratio:.3}:1 < {min_ratio:.1}:1"
         );
     }
 }
@@ -863,4 +878,129 @@ fn media_controls_dispatch_and_respect_capabilities() {
 
     update_media(&mut rt, |m| m.can_control = false);
     assert!(click_control(&mut rt, "lock-media-play-pause").is_empty());
+}
+
+fn render_lock_rgba(rt: &CpuPanelRuntime<LockSurfaceState>, bg: Color) -> image::RgbaImage {
+    let r = rt.runtime();
+    let (w, h) = (r.state.width, r.state.height);
+    let scene = rune::render::cpu_boot::Scene::new(
+        &r.instances,
+        &r.text.atlas,
+        &r.images,
+        (w, h),
+        [bg.r, bg.g, bg.b, 1.0],
+    )
+    .fade_stops(r.fade_stops())
+    .srgb_blend(r.srgb_blend())
+    .font_smoothing(r.font_smoothing())
+    .degraded(true);
+    let mut bgra = vec![0u8; w as usize * h as usize * 4];
+    let mut target = rune::render::cpu_boot::Target::new(&mut bgra, w, h);
+    let _ = rune::render::cpu_boot::paint(&scene, &mut target, 1).expect("cpu_boot paint");
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    image::RgbaImage::from_raw(w, h, bgra).expect("rgba image")
+}
+
+fn pixel_luminance(rgb: [u8; 3]) -> f32 {
+    let [r, g, b] = rgb.map(|v| srgb_to_linear(v as f32 / 255.0));
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+fn rect_fg_bg_contrast(img: &image::RgbaImage, rect: [f32; 4]) -> f32 {
+    let x0 = rect[0].floor().max(0.0) as u32;
+    let y0 = rect[1].floor().max(0.0) as u32;
+    let x1 = (rect[0] + rect[2]).ceil().min(img.width() as f32) as u32;
+    let y1 = (rect[1] + rect[3]).ceil().min(img.height() as f32) as u32;
+    let mut freq = std::collections::HashMap::<[u8; 3], usize>::new();
+    let (mut min_l, mut max_l) = (f32::INFINITY, f32::NEG_INFINITY);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img.get_pixel(x, y);
+            let rgb = [p[0], p[1], p[2]];
+            *freq.entry(rgb).or_default() += 1;
+            let l = pixel_luminance(rgb);
+            min_l = min_l.min(l);
+            max_l = max_l.max(l);
+        }
+    }
+    let bg_rgb = freq
+        .into_iter()
+        .max_by_key(|&(_, count)| count)
+        .expect("non-empty banner rect")
+        .0;
+    let bg_l = pixel_luminance(bg_rgb);
+    let contrast = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    contrast(bg_l, min_l).max(contrast(bg_l, max_l))
+}
+
+#[test]
+fn kylver_light_rendered_error_title_clears_aa_contrast() {
+    let tokens = preset_by_name("kylver-light").expect("kylver-light preset");
+    let look = KylverLook::from_tokens(&tokens);
+    let pal = LockScreenPalette::from_look(&look);
+    let mut state = clean_lock_state(tokens.clone(), true);
+    state.width = 480;
+    state.height = 640;
+    state.caps_lock = true;
+    state.error_message =
+        Some("Authentication failed. Check your keyboard layout and try again.".to_owned());
+
+    let mut rt = CpuPanelRuntime::new(
+        "test-light-error-aa",
+        state,
+        lock_screen_view,
+        (480.0, 640.0),
+        1.0,
+    )
+    .expect("create runtime");
+    lock_screen_font_setup()(rt.runtime_mut(), &tokens);
+    let _ = rt.step_frame(0.0, PanelGlassSpec::default()).expect("step");
+
+    let banner = element_rect(&rt, "lock-error-banner");
+    let title_band = [banner[0] + 40.0, banner[1] + 6.0, banner[2] - 52.0, 22.0];
+    let img = render_lock_rgba(&rt, pal.gradient_top);
+    let ratio = rect_fg_bg_contrast(&img, title_band);
+    assert!(
+        ratio >= MIN_LOCK_TEXT_CONTRAST_RATIO,
+        "kylver-light rendered error title contrast {ratio:.3}:1 < 4.5:1"
+    );
+}
+
+#[test]
+fn xkb_badge_and_error_banner_are_borderless_and_caret_uses_field_ink() {
+    for (roundness, expect_zero) in [(0.0_f32, true), (1.0_f32, false)] {
+        let mut tokens = SemanticTokens::dark_default();
+        tokens.roundness = roundness;
+        let pal = LockScreenPalette::from_look(&KylverLook::from_tokens(&tokens));
+        let mut state = clean_lock_state(tokens, true);
+        state.error_message =
+            Some("Authentication failed. Check your keyboard layout and try again.".to_owned());
+        let rt = render_lock_rt(&format!("test-borderless-{roundness}"), state);
+        for key in ["lock-xkb-badge", "lock-error-banner"] {
+            let inst = find_painted_instance(&rt, element_rect(&rt, key));
+            assert!(
+                inst.border[3] == 0.0,
+                "`{key}` should be borderless, got border {:?}",
+                inst.border
+            );
+        }
+        let caret = find_painted_instance(&rt, element_rect(&rt, "lock-password-caret"));
+        assert_eq!(caret.radii == [0.0; 4], expect_zero);
+        let expected = [
+            linear_to_srgb(pal.field_ink.r),
+            linear_to_srgb(pal.field_ink.g),
+            linear_to_srgb(pal.field_ink.b),
+        ];
+        let diff = (caret.fill[0] - expected[0]).abs()
+            + (caret.fill[1] - expected[1]).abs()
+            + (caret.fill[2] - expected[2]).abs();
+        assert!(
+            diff < 0.01,
+            "caret fill {:?} != expected sRGB {:?}",
+            caret.fill,
+            expected
+        );
+    }
 }
