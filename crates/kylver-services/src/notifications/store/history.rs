@@ -6,22 +6,21 @@ use super::NotificationStore;
 
 impl NotificationStore {
     pub fn clear_history(&mut self) -> bool {
-        if self.history.is_empty() && self.unread_count == 0 {
-            return false;
-        }
-        self.history.clear();
+        let before = self.history.len();
+        self.history
+            .retain(|r| r.app_muted(&self.config, &self.runtime_muted_apps));
+        let changed = self.history.len() != before || self.unread_count != 0;
         self.unread_count = 0;
-        self.history_dirty = true;
-        true
+        if changed {
+            self.history_dirty = true;
+        }
+        changed
     }
 
     pub fn remove_history(&mut self, id: u32) -> bool {
         if let Some(pos) = self.history.iter().position(|r| r.id == id) {
-            if let Some(removed) = self.history.remove(pos)
-                && !removed.read
-            {
-                self.unread_count = self.unread_count.saturating_sub(1);
-            }
+            self.history.remove(pos);
+            self.recompute_unread_count();
             self.history_dirty = true;
             true
         } else {
@@ -37,7 +36,7 @@ impl NotificationStore {
             return false;
         }
         rec.read = true;
-        self.unread_count = self.unread_count.saturating_sub(1);
+        self.recompute_unread_count();
         self.history_dirty = true;
         true
     }
@@ -55,21 +54,25 @@ impl NotificationStore {
             }
         }
         if marked > 0 {
-            self.unread_count = self.unread_count.saturating_sub(marked);
+            self.recompute_unread_count();
             self.history_dirty = true;
         }
         marked
     }
 
     pub fn mark_all_read(&mut self) -> bool {
-        if self.unread_count == 0 && self.history.iter().all(|r| r.read) {
+        let mut changed = false;
+        for rec in &mut self.history {
+            if !rec.read && !rec.app_muted(&self.config, &self.runtime_muted_apps) {
+                rec.read = true;
+                changed = true;
+            }
+        }
+        if !changed && self.unread_count == 0 {
             return false;
         }
-        for rec in &mut self.history {
-            rec.read = true;
-        }
         self.unread_count = 0;
-        self.history_dirty = true;
+        self.history_dirty |= changed;
         true
     }
 }

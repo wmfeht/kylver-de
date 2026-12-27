@@ -260,7 +260,7 @@ local function record_viewed_ids(state: NotificationsState)
 		return
 	end
 	for _, item in ipairs(state.history) do
-		if not item.read then
+		if not item.read and not Panel.is_item_muted(state, item) then
 			state.viewed_ids[item.id] = true
 		end
 	end
@@ -294,7 +294,9 @@ local function mark_all_items_read(state: NotificationsState): boolean
 		state.unread_count = 0
 		state.viewed_ids = {}
 		for _, item in ipairs(state.history) do
-			item.read = true
+			if not Panel.is_item_muted(state, item) then
+				item.read = true
+			end
 		end
 		update_fingerprint(state)
 	end
@@ -543,7 +545,13 @@ function M.on_action(state: NotificationsState, action_id: string, payload: Json
 	elseif action_id == "clear_history" then
 		local ok = pcall(shell.notifications.clear_history)
 		if ok then
-			state.history = {}
+			local kept: { NotificationEntry } = {}
+			for _, item in ipairs(state.history) do
+				if Panel.is_item_muted(state, item) then
+					table.insert(kept, item)
+				end
+			end
+			state.history = kept
 			state.unread_count = 0
 			state.viewed_ids = {}
 		end
@@ -601,8 +609,8 @@ function M.on_ipc(state: NotificationsState, action: string, args: { JsonValue }
 			owner_name = state.owner_name,
 			dnd = state.dnd,
 			active_count = state.active_count,
-			history_count = #state.history,
-			unread_count = state.unread_count,
+			history_count = #Panel.visible_history(state),
+			unread_count = Panel.visible_unread_count(state),
 			panel_open = state.panel_open,
 		}
 	elseif action == "toggle" then

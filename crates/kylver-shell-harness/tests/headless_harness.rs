@@ -438,6 +438,7 @@ fn notifications_panel_only_offers_mute_for_real_sender_identifiers() {
             .element_rect(&format!("luau:kylver.notifications:notif_card:{unnamed}"))
             .is_some()
     );
+    assert!(harness.click_key("luau:kylver.notifications:notif_view_filter-all"));
     let button = |id| format!("luau:kylver.notifications:notif_mute_app:{id}");
     assert!(harness.element_rect(&button(unnamed)).is_none());
     assert!(harness.element_rect(&button(named)).is_some());
@@ -446,22 +447,30 @@ fn notifications_panel_only_offers_mute_for_real_sender_identifiers() {
     assert_eq!(remaining, [unnamed, named]);
 }
 
+fn assert_muted_empty_state(harness: &HeadlessHarness, svc: &kylver_services::NotificationService) {
+    let snap = svc.snapshot();
+    assert_eq!((snap.history.is_empty(), snap.unread_count), (true, 0));
+    let unmute_el = harness.element_rect("luau:kylver.notifications:notif_unmute_app:kylver");
+    let empty_el = harness.element_rect("luau:kylver.notifications:notif_empty_state");
+    assert!(unmute_el.is_none() && empty_el.is_some());
+    assert_eq!(
+        harness.focused_key(),
+        Some("luau:kylver.notifications:notif_send_test_btn")
+    );
+}
+
 #[test]
-fn notifications_panel_can_unmute_after_the_last_history_row_is_removed() {
+fn notifications_panel_hides_muted_last_group_and_shows_empty_state() {
     let mut harness = HeadlessHarness::new(offline_config(FixtureProfile::Minimal))
         .expect("initialize notifications harness");
     let svc = harness.hub().notifications().clone();
     svc.send_test();
-    assert!(svc.set_app_muted("Kylver", true));
-    assert!(svc.snapshot().history.is_empty());
-
     assert!(harness.click_extension("kylver.notifications"));
-    let key = "luau:kylver.notifications:notif_unmute_app:kylver";
-    assert!(harness.click_key(key), "missing independent unmute button");
-    assert!(svc.snapshot().muted_apps.is_empty());
-    assert!(harness.element_rect(key).is_none());
-    svc.send_test();
+    assert!(harness.click_key("luau:kylver.notifications:notif_group_mute:kylver"));
+    assert_muted_empty_state(&harness, &svc);
+    assert!(svc.set_app_muted("Kylver", false));
     assert_eq!(svc.snapshot().unread_count, 1);
+    assert_eq!(svc.snapshot().history.len(), 1);
 }
 
 #[test]

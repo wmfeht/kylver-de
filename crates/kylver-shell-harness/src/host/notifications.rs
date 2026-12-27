@@ -80,28 +80,31 @@ fn large_type_standby_and_muted_apps_leave_history_scrollable() {
     assert_eq!(element(&shell, "harness-bar-layer").rect[3], 60.0);
     assert!(h >= 60.0, "history height: {h}");
     assert_footer(&shell);
-    let unmute = control(&shell, "unmute_app:mail");
-    assert_eq!(unmute.visible, unmute.rect);
+    assert!(
+        shell
+            .element_rect("luau:kylver.notifications:notif_unmute_app:mail")
+            .is_none()
+    );
     let banner = control(&shell, "standby_banner");
     assert!(banner.rect[1] >= y);
     shell.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, -5000.0);
     let action = control(&shell, "action:1:reply");
     assert_eq!(action.rect, action.visible);
     assert_footer(&shell);
-    shell.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, 5000.0);
-    assert!(shell.click_key("luau:kylver.notifications:notif_unmute_app:mail"));
-    assert!(shell.hub().notifications().snapshot().muted_apps.is_empty());
 }
 
 #[test]
-fn short_history_scrolls_to_actions_with_fixed_settings_and_unmute() {
+fn short_history_scrolls_to_actions_with_fixed_settings_and_hides_muted_group() {
     let mut shell = panel();
     assert_footer(&shell);
     let [x, y, w, h] = control(&shell, "panel_scroll").rect;
     assert!(h > 0.0 && y + h <= control(&shell, "settings_btn").rect[1]);
     let group = control(&shell, "group_dismiss:kylver capture");
     let remove = control(&shell, "remove:5");
-    assert_eq!(group.rect[0], remove.rect[0]);
+    assert_eq!(
+        group.rect[0] + group.rect[2],
+        remove.rect[0] + remove.rect[2]
+    );
     let [left, _, width, _] = control(&shell, "card_meta:5").rect;
     assert_eq!(left - x, x + w - left - width);
     shell.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, -1000.0);
@@ -109,12 +112,82 @@ fn short_history_scrolls_to_actions_with_fixed_settings_and_unmute() {
     assert_eq!(action.visible, action.rect);
     assert_footer(&shell);
     shell.scroll_point(x + w / 2.0, y + h / 2.0, 0.0, 1000.0);
-    assert!(shell.click_key("luau:kylver.notifications:notif_mute_app:5"));
-    let unmute = control(&shell, "unmute_app:kylver capture");
-    assert_eq!(unmute.visible, unmute.rect);
-    assert_footer(&shell);
-    assert!(shell.click_key("luau:kylver.notifications:notif_unmute_app:kylver capture"));
-    assert!(shell.hub().notifications().snapshot().muted_apps.is_empty());
+    let initial_unread = shell.hub().notifications().snapshot().unread_count;
+    assert!(shell.click_key("luau:kylver.notifications:notif_group_mute:kylver capture"));
+    assert!(
+        shell
+            .element_rect("luau:kylver.notifications:notif_group:kylver capture")
+            .is_none()
+    );
+    assert!(
+        shell
+            .element_rect("luau:kylver.notifications:notif_unmute_app:kylver capture")
+            .is_none()
+    );
+    assert_eq!(
+        shell.hub().notifications().snapshot().unread_count,
+        initial_unread - 2
+    );
+    let focused = shell.runtime.presented_focus_key();
+    assert!(
+        focused.is_some_and(|k| k.starts_with("luau:kylver.notifications:notif_group_header:")),
+        "expected focus on next visible group header, got {focused:?}"
+    );
+    assert!(
+        shell
+            .hub()
+            .notifications()
+            .set_app_muted("Kylver Capture", false)
+    );
+    shell.settle();
+    assert_eq!(
+        shell.hub().notifications().snapshot().unread_count,
+        initial_unread
+    );
+    assert!(
+        shell
+            .element_rect("luau:kylver.notifications:notif_group:kylver capture")
+            .is_some()
+    );
+}
+
+#[test]
+fn compact_320px_panel_keeps_header_clear_and_dnd_unclipped_and_dnd_preserves_mutes() {
+    let mut shell = shell(HarnessConfig {
+        viewport_size: (320.0, 540.0),
+        open_panel: Some("kylver.notifications".into()),
+        ..HarnessConfig::default()
+    });
+    let title = control(&shell, "hero_title");
+    let dnd = control(&shell, "dnd_toggle");
+    let clear = control(&shell, "clear_btn");
+    let scroll = control(&shell, "panel_scroll");
+    let standby = control(&shell, "standby_banner");
+    let settings = control(&shell, "settings_btn");
+
+    assert_eq!(title.visible, title.rect);
+    assert!(title.rect[2] >= 100.0, "title too narrow: {:?}", title.rect);
+    assert_eq!(dnd.visible, dnd.rect);
+    assert_eq!(clear.visible, clear.rect);
+    assert!(clear.rect[1] >= title.rect[1] + title.rect[3]);
+    assert!(clear.rect[1] + clear.rect[3] <= scroll.rect[1]);
+    assert!(standby.rect[1] >= scroll.rect[1] + scroll.rect[3]);
+    assert!(settings.rect[1] >= standby.rect[1] + standby.rect[3]);
+    assert_eq!(settings.visible, settings.rect);
+
+    assert!(shell.click_key("luau:kylver.notifications:notif_group_mute:kylver capture"));
+    assert!(shell.click_key("luau:kylver.notifications:notif_dnd_toggle"));
+    assert!(shell.click_key("luau:kylver.notifications:notif_dnd_toggle"));
+    assert!(!shell.hub().notifications().is_dnd());
+    assert!(
+        shell
+            .hub()
+            .notifications()
+            .snapshot()
+            .muted_apps
+            .iter()
+            .any(|app| app.eq_ignore_ascii_case("Kylver Capture"))
+    );
 }
 
 fn assert_choices(shell: &HeadlessHarness, selected: &str, dnd: Toggled) {
@@ -153,7 +226,7 @@ fn history_names_sender_actions_and_tracks_filter_and_dnd_changes() {
             "group_dismiss:kylver capture",
             "Dismiss Kylver Capture notifications",
         ),
-        ("mute_app:5", "Mute Kylver Capture"),
+        ("group_mute:kylver capture", "Mute Kylver Capture"),
         (
             "remove:5",
             "Remove notification from Kylver Capture: Recording Saved",

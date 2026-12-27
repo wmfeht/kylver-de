@@ -42,6 +42,7 @@ pub(super) fn lower_props(
         on_collapsed: lower_opt_action(lua, table, "on_collapsed", path)?.map(Box::new),
         on_drag: lower_opt_action(lua, table, "on_drag", path)?,
         on_key: lower_opt_action(lua, table, "on_key", path)?,
+        focus_after_press: field(table, "focus_after_press", path).opt_string()?,
     };
 
     Ok(NodeProps { style, events })

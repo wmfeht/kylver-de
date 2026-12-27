@@ -62,6 +62,8 @@ pub struct ActionBinding {
     pub on_drag: Option<ActionRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_key: Option<ActionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_after_press: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

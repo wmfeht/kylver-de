@@ -203,6 +203,7 @@ export type EventProps = {
 	on_collapsed: ActionRef?,
 	on_drag: ActionRef?,
 	on_key: ActionRef?,
+	focus_after_press: string?,
 	style: NodeStyle?,
 }
 

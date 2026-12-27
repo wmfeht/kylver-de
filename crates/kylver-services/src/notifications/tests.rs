@@ -239,12 +239,12 @@ fn history_item(app_name: &str, summary: &str) -> IncomingNotification {
 }
 
 #[test]
-fn app_mute_clears_existing_toasts_and_unread_history_until_unmuted() {
+fn app_mute_hides_history_and_toasts_without_deleting_until_unmuted() {
     let dir = tempfile::tempdir().expect("tempdir");
     let svc = NotificationService::offline(NotificationsConfig::default(), dir.path());
     svc.ingest(history_item("Chat", "Read"));
     svc.mark_all_read();
-    svc.ingest(history_item("Chat", "Unread"));
+    let unread = svc.ingest(history_item("Chat", "Unread"));
     svc.pause_timers();
     svc.flush_persistence().expect("save before mute");
 
@@ -257,15 +257,27 @@ fn app_mute_clears_existing_toasts_and_unread_history_until_unmuted() {
     assert!(svc.ingest(history_item("Chat", "Muted")).ignored);
     assert_eq!(svc.snapshot(), muted);
 
+    svc.set_dnd(true);
+    svc.set_dnd(false);
+    assert_eq!(svc.snapshot().muted_apps.len(), 1);
+    assert!(svc.snapshot().history.is_empty());
+
     svc.flush_persistence().expect("save after mute");
     let reloaded = NotificationService::offline(NotificationsConfig::default(), dir.path());
-    assert!(reloaded.snapshot().history.is_empty());
+    assert_eq!(reloaded.snapshot().history.len(), 2);
+    assert_eq!(reloaded.snapshot().unread_count, 1);
+
     assert!(svc.set_app_muted("Chat", false));
+    let restored = svc.snapshot();
+    assert_eq!(restored.unread_count, 1);
+    assert_eq!(restored.history.len(), 2);
+    assert_eq!(restored.history[0].id, unread.id);
+
     let allowed = svc.ingest(history_item("Chat", "Allowed"));
     assert!(allowed.shown_toast);
     let snap = svc.snapshot();
-    assert_eq!(snap.unread_count, 1);
-    assert_eq!(snap.history.len(), 1);
+    assert_eq!(snap.unread_count, 2);
+    assert_eq!(snap.history.len(), 3);
     assert_eq!(snap.history[0].id, allowed.id);
 }
 
@@ -329,7 +341,7 @@ fn app_mute_filters_persisted_history_before_counting_unread() {
     let svc = NotificationService::offline(NotificationsConfig::default(), dir.path());
     let mail = svc.ingest(history_item("Mail", "Keep"));
     svc.mark_all_read();
-    svc.ingest(history_item("Chat", "Drop"));
+    let chat = svc.ingest(history_item("Chat", "Hidden while muted"));
     svc.flush_persistence().expect("save history");
 
     let cfg = NotificationsConfig {
@@ -341,9 +353,11 @@ fn app_mute_filters_persisted_history_before_counting_unread() {
     assert_eq!(snap.unread_count, 0);
     assert_eq!(snap.history.len(), 1);
     assert_eq!(snap.history[0].id, mail.id);
-    reloaded.flush_persistence().expect("save filtered history");
+    reloaded.flush_persistence().expect("save while muted");
     let unmuted = NotificationService::offline(NotificationsConfig::default(), dir.path());
-    assert_eq!(unmuted.snapshot().history, snap.history);
+    assert_eq!(unmuted.snapshot().history.len(), 2);
+    assert_eq!(unmuted.snapshot().unread_count, 1);
+    assert_eq!(unmuted.snapshot().history[0].id, chat.id);
 }
 
 fn download(summary: &str) -> IncomingNotification {
