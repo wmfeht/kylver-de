@@ -476,6 +476,7 @@ export type ProgressProps = mergeProps<WidgetProps, {
 	fraction: number,
 	tick: number?,
 	pulsing: boolean?,
+	striped: boolean?,
 	height: number?,
 	color: string?,
 	track_color: string?,

@@ -681,6 +681,178 @@ fn osd_hud_renders_on_event_and_auto_dismisses_on_virtual_clock() {
 }
 
 #[test]
+fn osd_muted_labels_retained_level_separately_and_auto_dismisses() {
+    let mut harness = rich_harness();
+
+    harness.trigger_event(
+        "osd.volume",
+        json!({ "percent": 0, "muted": false, "label": "Volume" }),
+    );
+    let zero_texts = visible_texts(&harness);
+    assert!(zero_texts.iter().any(|t| t == "Volume"));
+    assert!(zero_texts.iter().any(|t| t == "0%"));
+    assert!(!zero_texts.iter().any(|t| t.contains("Saved:")));
+
+    harness.trigger_event(
+        "osd.volume",
+        json!({ "percent": 65, "muted": true, "label": "Volume" }),
+    );
+    let muted_texts = visible_texts(&harness);
+    assert!(
+        muted_texts.iter().any(|t| t == "Muted"),
+        "expected Muted label, found: {muted_texts:?}"
+    );
+    assert!(
+        muted_texts.iter().any(|t| t == "Saved: 65%"),
+        "expected Saved: 65%, found: {muted_texts:?}"
+    );
+    let muted_rect = osd_text_rect(&harness, "Muted");
+    let saved_rect = osd_text_rect(&harness, "Saved: 65%");
+    assert!(
+        muted_rect[0] + muted_rect[2] < saved_rect[0],
+        "Muted {muted_rect:?} overlaps Saved: 65% {saved_rect:?}"
+    );
+    let track = osd_rect(&harness, "progress");
+    assert!(muted_rect[1] + muted_rect[3] <= track[1]);
+
+    harness.advance(Duration::from_millis(2100));
+    let after = visible_texts(&harness);
+    assert!(
+        !after.iter().any(|t| t == "Muted" || t.contains("Saved:")),
+        "expected muted OSD HUD to auto-dismiss after timeout, found: {after:?}"
+    );
+}
+
+struct MutedOsdCase {
+    name: &'static str,
+    theme_toml: &'static str,
+    fonts: (&'static str, &'static str),
+    viewport: (f32, f32),
+    percent: u32,
+}
+
+fn check_muted_osd_case(case: &MutedOsdCase) -> f32 {
+    let mut cfg = offline_config(FixtureProfile::Rich);
+    cfg.viewport_size = case.viewport;
+    cfg.scale = 2.0;
+    let mut harness = HeadlessHarness::new(cfg).expect("variant OSD harness");
+    harness
+        .hub()
+        .apply_theme_toml(case.theme_toml)
+        .expect("apply variant theme");
+    harness.set_font_families(case.fonts.0, case.fonts.1);
+    harness.trigger_event(
+        "osd.volume",
+        json!({ "percent": case.percent, "muted": true, "label": "Volume" }),
+    );
+    harness.settle();
+
+    let saved = format!("Saved: {}%", case.percent);
+    let pill = osd_rect(&harness, "pill");
+    assert!(
+        pill[0] >= 16.0 && pill[0] + pill[2] <= case.viewport.0 - 16.0,
+        "{}: pill {pill:?} outside viewport {:?}",
+        case.name,
+        case.viewport
+    );
+    let muted_rect = osd_text_rect(&harness, "Muted");
+    let saved_rect = osd_text_rect(&harness, &saved);
+    assert!(
+        muted_rect[0] + muted_rect[2] < saved_rect[0],
+        "{}: Muted {muted_rect:?} overlaps {saved} {saved_rect:?}",
+        case.name
+    );
+    let track = osd_rect(&harness, "progress");
+    assert!(
+        muted_rect[1] + muted_rect[3] <= track[1],
+        "{}: header overlaps progress track",
+        case.name
+    );
+    assert!(
+        track[0] >= pill[0] && track[0] + track[2] <= pill[0] + pill[2],
+        "{}: track {track:?} outside pill {pill:?}",
+        case.name
+    );
+
+    if let Ok(dir) = std::env::var("KYLVER_SNAP_DIR") {
+        let png = harness.render_software_png().expect("render variant png");
+        let path = std::path::PathBuf::from(dir).join(format!("{}.png", case.name));
+        std::fs::write(path, png).expect("write variant png");
+    }
+
+    saved_rect[2]
+}
+
+#[test]
+fn osd_muted_variants_fit_without_overlap_across_shape_theme_and_scale() {
+    let inter = ("Inter", "JetBrainsMono Nerd Font");
+    let firacode = ("FiraCode Nerd Font Propo", "FiraCode Nerd Font Propo");
+    let cases = [
+        MutedOsdCase {
+            name: "muted-65-rounded",
+            theme_toml: "preset = \"kylver\"\nroundness = 1.0\n[typography]\nsans = \"Inter\"\nbase_size = 12.0\n",
+            fonts: inter,
+            viewport: (460.0, 180.0),
+            percent: 65,
+        },
+        MutedOsdCase {
+            name: "muted-65-square-firacode",
+            theme_toml: "preset = \"kylver\"\nroundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nmono = \"FiraCode Nerd Font Propo\"\nbase_size = 12.0\n",
+            fonts: firacode,
+            viewport: (460.0, 180.0),
+            percent: 65,
+        },
+        MutedOsdCase {
+            name: "muted-65-light-square",
+            theme_toml: "preset = \"kylver-light\"\nroundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nmono = \"FiraCode Nerd Font Propo\"\nbase_size = 12.0\n",
+            fonts: firacode,
+            viewport: (460.0, 180.0),
+            percent: 65,
+        },
+        MutedOsdCase {
+            name: "muted-65-light-rounded",
+            theme_toml: "preset = \"kylver-light\"\nroundness = 1.0\n[typography]\nsans = \"Inter\"\nbase_size = 12.0\n",
+            fonts: inter,
+            viewport: (460.0, 180.0),
+            percent: 65,
+        },
+        MutedOsdCase {
+            name: "muted-65-narrow-240",
+            theme_toml: "preset = \"kylver\"\nroundness = 1.0\n[typography]\nsans = \"Inter\"\nbase_size = 12.0\n",
+            fonts: inter,
+            viewport: (240.0, 180.0),
+            percent: 65,
+        },
+        MutedOsdCase {
+            name: "muted-100-scaled-narrow",
+            theme_toml: "preset = \"kylver\"\nroundness = 1.0\n[typography]\nsans = \"Inter\"\nbase_size = 15.0\n",
+            fonts: inter,
+            viewport: (320.0, 200.0),
+            percent: 100,
+        },
+    ];
+
+    let widths: Vec<(&str, f32)> = cases
+        .iter()
+        .map(|case| (case.name, check_muted_osd_case(case)))
+        .collect();
+    let inter_w = widths
+        .iter()
+        .find(|(name, _)| *name == "muted-65-rounded")
+        .expect("inter Saved: 65% width")
+        .1;
+    let firacode_w = widths
+        .iter()
+        .find(|(name, _)| *name == "muted-65-square-firacode")
+        .expect("firacode Saved: 65% width")
+        .1;
+    assert!(
+        (firacode_w - inter_w).abs() > 1.0,
+        "expected FiraCode Nerd Font Propo metrics to differ from Inter: inter={inter_w}, firacode={firacode_w}"
+    );
+}
+
+#[test]
 fn overlays_scenes_and_only_ext_filter_work_cleanly() {
     let mut harness = rich_harness();
 

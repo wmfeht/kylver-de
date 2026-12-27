@@ -151,6 +151,7 @@ fn hostile_tree() -> ViewNode {
                 fraction: f32::NAN,
                 tick: Some(f32::INFINITY),
                 pulsing: true,
+                striped: false,
                 height: Some(f32::NAN),
                 color: None,
                 track_color: None,
@@ -166,6 +167,16 @@ fn hostile_tree() -> ViewNode {
                 disabled: false,
                 on_change: None,
                 on_commit: None,
+            },
+            ViewNode::Progress {
+                props: NodeProps::default(),
+                fraction: 0.5,
+                tick: Some(f32::NAN),
+                pulsing: false,
+                striped: true,
+                height: Some(f32::INFINITY),
+                color: None,
+                track_color: None,
             },
             hostile_canvas(),
         ],
@@ -207,4 +218,20 @@ fn non_finite_floats_in_view_node_render_without_panicking() {
     let _ = rt
         .step_frame(1.0 / 60.0, Default::default())
         .expect("second frame must also step without panicking");
+}
+
+#[test]
+fn stripe_shape_returns_immediately_for_non_finite_dimensions() {
+    for (w, h) in [
+        (f32::INFINITY, 6.0),
+        (10.0, f32::INFINITY),
+        (f32::NAN, 6.0),
+        (10.0, f32::NAN),
+        (f32::NEG_INFINITY, 6.0),
+        (0.0, 6.0),
+        (10.0, 0.0),
+    ] {
+        let shape = super::super::progress::stripe_shape(w, h, rune::Color::WHITE);
+        let _ = shape;
+    }
 }

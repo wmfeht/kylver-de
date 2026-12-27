@@ -284,6 +284,7 @@ impl Leaf<'_> {
                 .clamp(0.0, 1.0),
             tick: self.field("tick").opt_f32()?,
             pulsing: self.field("pulsing").opt_bool()?.unwrap_or(false),
+            striped: self.field("striped").opt_bool()?.unwrap_or(false),
             height: self.field("height").opt_f32()?,
             color: self.field("color").opt_string()?,
             track_color: self.field("track_color").opt_string()?,

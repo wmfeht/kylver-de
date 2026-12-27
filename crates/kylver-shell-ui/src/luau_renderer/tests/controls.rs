@@ -282,6 +282,19 @@ fn volume_canvas() -> ViewNode {
     }
 }
 
+fn audio_progress() -> ViewNode {
+    ViewNode::Progress {
+        props: NodeProps::default(),
+        fraction: 0.65,
+        tick: Some(0.8),
+        pulsing: false,
+        striped: false,
+        height: Some(6.0),
+        color: Some("accent".to_owned()),
+        track_color: None,
+    }
+}
+
 fn audio_panel() -> ViewNode {
     ViewNode::Col {
         props: NodeProps {
@@ -332,15 +345,7 @@ fn audio_panel() -> ViewNode {
                 on_change: Some(ActionRef::new("set_volume")),
                 on_commit: None,
             },
-            ViewNode::Progress {
-                props: NodeProps::default(),
-                fraction: 0.65,
-                tick: Some(0.8),
-                pulsing: false,
-                height: Some(6.0),
-                color: Some("accent".to_owned()),
-                track_color: None,
-            },
+            audio_progress(),
             profile_selector(),
             ViewNode::Separator {
                 props: NodeProps::default(),
