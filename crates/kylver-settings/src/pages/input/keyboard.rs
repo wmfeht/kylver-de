@@ -4,6 +4,7 @@ use rune::{Color, Cursor, ScrollSpec, el};
 use rune_kit::{Placement, popover};
 
 use super::current_input::active_layout_slot_index;
+use super::muted_readable_ink;
 use super::*;
 use crate::controls::{
     card_surface, control_border, mono_font, panel_border, readable_body_ink, section_heading_font,
@@ -201,24 +202,33 @@ fn add_layout_options(slots: &[XkbLayoutSlot]) -> Vec<ChoiceOption> {
         .collect()
 }
 
+fn recessed_fill(look: &KylverLook) -> Color {
+    Color {
+        a: 1.0,
+        ..look.bg_bar
+    }
+}
+
 fn add_layout_trigger(look: &KylverLook, is_open: bool) -> El {
     let c = &look.kit.c;
     let (fill, border, ink) = if is_open {
         (look.fill.highlight, c.border_active, c.text_accent)
     } else {
-        (look.fill.muted, control_border(look), c.text_base)
+        let base_fill = recessed_fill(look);
+        let text_ink = readable_body_ink(look, look.bg_base, base_fill, c.text_strong);
+        (base_fill, control_border(look), text_ink)
     };
     row()
         .key(ADD_LAYOUT_TOGGLE_KEY)
         .role("button")
         .label("Add layout")
         .checked(is_open)
-        .min_h(30.0)
+        .min_h(32.0)
         .px(12.0)
-        .py(5.0)
+        .py(6.0)
         .gap(6.0)
         .items_center()
-        .radius(look.round(8.0))
+        .radius(look.round(6.0))
         .fill(fill)
         .border(1.0, border)
         .focus_ring(2.0, -2.0, c.border_focus)
@@ -444,15 +454,16 @@ fn layout_row(
 fn layout_row_label(look: &KylverLook, code: &str, name: &str, variant: &str) -> El {
     let c = &look.kit.c;
     let card_bg = card_surface(look);
-    let code_ink = readable_body_ink(look, card_bg, look.fill.muted, c.text_base);
+    let chip_fill = recessed_fill(look);
+    let code_ink = readable_body_ink(look, card_bg, chip_fill, c.text_base);
     let title_ink = readable_body_ink(look, card_bg, card_bg, c.text_strong);
     let code_chip = row()
         .min_w(32.0)
         .px(8.0)
-        .py(3.0)
+        .py(4.0)
         .center()
-        .radius(look.round(6.0))
-        .fill(look.fill.muted)
+        .radius(look.round(5.0))
+        .fill(chip_fill)
         .border(1.0, panel_border(look))
         .child(
             text(code.trim().to_ascii_lowercase())
@@ -499,7 +510,7 @@ fn layout_action_button(
     let ink = if spec.disabled {
         c.text_weak
     } else {
-        readable_body_ink(look, card_bg, card_bg, c.text_muted)
+        muted_readable_ink(look, card_bg, c.text_muted)
     };
     let btn = el()
         .key(spec.key)
@@ -733,7 +744,7 @@ fn layout_switch_conflict_line(
     let c = &look.kit.c;
     let card_bg = card_surface(look);
     let warn_ink = readable_body_ink(look, card_bg, card_bg, c.warning.fg);
-    let muted_ink = readable_body_ink(look, card_bg, card_bg, c.text_muted);
+    let muted_ink = muted_readable_ink(look, card_bg, c.text_muted);
     let mut line = row()
         .key("input-xkb-layout-switch-conflicts")
         .w_full()

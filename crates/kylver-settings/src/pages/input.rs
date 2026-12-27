@@ -8,13 +8,14 @@ use kylver_tokens::{
     AccelProfile, ClickMethod, DEFAULT_ACCEL_SPEED, DEFAULT_CURSOR_SIZE, DEFAULT_REPEAT_DELAY_MS,
     DEFAULT_REPEAT_RATE, InputConfig, KeyboardConfig, ScrollMethod,
 };
-use rune::{El, Tx, col, row, text};
+use rune::{Color, El, Tx, col, row, text};
 
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, Range, RowSpec,
     action_button, badge_pill, body_font, card_surface, choice_menu, focus_parent_if_collapsed,
-    group_card, keyed_slider_control, option_row, readable_body_ink, row_desc_font, row_title_font,
-    section_heading, segmented_toggles, segmented_toggles_owned, switch_control, switch_row,
+    group_card, keyed_slider_control, mix_srgb, option_row, readable_body_ink, row_desc_font,
+    row_title_font, section_heading, segmented_toggles, segmented_toggles_owned, switch_control,
+    switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
@@ -619,6 +620,64 @@ fn touchpad_speed_row(state: &SettingsState) -> El {
     )
 }
 
+const MUTED_TARGET_CONTRAST: f32 = 4.75;
+
+fn clamp_unit(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
+
+fn composite_srgb_over(fg: Color, bg: Color) -> Color {
+    let a = clamp_unit(fg.a, 1.0);
+    let blend = |f: f32, b: f32| {
+        let out_srgb = rune::color::srgb_encode(clamp_unit(f, 0.0)) * a
+            + rune::color::srgb_encode(clamp_unit(b, 0.0)) * (1.0 - a);
+        rune::color::srgb_decode(out_srgb)
+    };
+    Color {
+        r: blend(fg.r, bg.r),
+        g: blend(fg.g, bg.g),
+        b: blend(fg.b, bg.b),
+        a: 1.0,
+    }
+}
+
+fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
+    let lum = |c: Color| {
+        0.2126 * clamp_unit(c.r, 0.0)
+            + 0.7152 * clamp_unit(c.g, 0.0)
+            + 0.0722 * clamp_unit(c.b, 0.0)
+    };
+    let l1 = lum(a);
+    let l2 = lum(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub(super) fn muted_readable_ink(look: &KylverLook, card_bg: Color, preferred: Color) -> Color {
+    let c = &look.kit.c;
+    let base_surface = look.transparency.opaque(c.bg_base);
+    let surface = composite_srgb_over(card_bg, base_surface);
+    let contrast_of = |fg: Color| linear_contrast_ratio(composite_srgb_over(fg, surface), surface);
+
+    if contrast_of(preferred) >= MUTED_TARGET_CONTRAST {
+        return preferred;
+    }
+
+    for step in 1..=255u8 {
+        let t = f32::from(step) / 255.0;
+        let candidate = mix_srgb(preferred, c.text_strong, t);
+        if contrast_of(candidate) >= MUTED_TARGET_CONTRAST {
+            return candidate;
+        }
+    }
+
+    readable_body_ink(look, card_bg, card_bg, c.text_strong)
+}
+
 fn tap_drag(state: &SettingsState) -> El {
     let look = &state.look;
     let c = &look.kit.c;
@@ -630,8 +689,17 @@ fn tap_drag(state: &SettingsState) -> El {
     } else {
         "Double-tap and hold to drag windows, sliders, or selections."
     };
-    let title_ink = readable_body_ink(look, card_bg, card_bg, c.text_strong);
-    let desc_ink = readable_body_ink(look, card_bg, card_bg, c.text_muted);
+    let (title_ink, desc_ink) = if disabled {
+        (
+            muted_readable_ink(look, card_bg, mix_srgb(c.text_muted, c.text_base, 0.18)),
+            muted_readable_ink(look, card_bg, c.text_muted),
+        )
+    } else {
+        (
+            readable_body_ink(look, card_bg, card_bg, c.text_base),
+            muted_readable_ink(look, card_bg, c.text_muted),
+        )
+    };
 
     let copy = col()
         .grow(1.0)
@@ -1063,5 +1131,40 @@ mod tests {
             .expect("step Input page frame with open choice_menu")
             .expect("popover frame must emit FrameMeta");
         assert!(popover_meta.instance_count > meta.instance_count);
+    }
+
+    #[test]
+    fn muted_readable_ink_keeps_subtitle_and_disabled_hierarchy_on_arctic_dusk() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let state = SettingsState::new(host, SettingsPage::Input);
+        let look = &state.look;
+        let c = &look.kit.c;
+        let card_bg = card_surface(look);
+        let surface = composite_srgb_over(card_bg, look.transparency.opaque(c.bg_base));
+        let ratio = |fg: Color| linear_contrast_ratio(composite_srgb_over(fg, surface), surface);
+
+        let sub_ink = muted_readable_ink(look, card_bg, c.text_muted);
+        let sub_cr = ratio(sub_ink);
+        let title_cr = ratio(c.text_strong);
+        let enabled_row_title_cr = ratio(c.text_base);
+        let warn_cr = ratio(c.warning.fg);
+        assert!(
+            (4.5..=5.5).contains(&sub_cr),
+            "expected muted subtitle contrast in 4.5..=5.5, got {sub_cr:.2}"
+        );
+        assert!(sub_cr < warn_cr && warn_cr < title_cr);
+
+        let disabled_title_ink =
+            muted_readable_ink(look, card_bg, mix_srgb(c.text_muted, c.text_base, 0.18));
+        let disabled_title_cr = ratio(disabled_title_ink);
+        assert!(disabled_title_cr >= 4.5);
+        assert!(disabled_title_cr < enabled_row_title_cr);
+        assert!(sub_cr <= disabled_title_cr);
+
+        let low_muted = Color::srgb(0x737a84);
+        let adjusted = muted_readable_ink(look, card_bg, low_muted);
+        let adjusted_cr = ratio(adjusted);
+        assert!(adjusted_cr >= 4.75);
+        assert!(adjusted_cr < title_cr);
     }
 }

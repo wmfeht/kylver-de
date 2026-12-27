@@ -2,9 +2,10 @@
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::fcitx5::is_ime_name;
-use rune::{El, col, row, text};
+use rune::{El, col, el, row, text};
 
 use super::keyboard::{parse_xkb_layouts, xkb_layout_name};
+use super::muted_readable_ink;
 use crate::controls::{
     card_surface, panel_border, readable_body_ink, row_desc_font, row_title_font,
 };
@@ -58,8 +59,9 @@ pub(super) fn format_xkb_layout_summary(code: &str) -> String {
     }
     let lower = trimmed.to_ascii_lowercase();
     let name = xkb_layout_name(&lower);
-    if name.eq_ignore_ascii_case(&lower) {
-        lower
+    let paren_code = format!("({lower})");
+    if name.eq_ignore_ascii_case(&lower) || name.to_ascii_lowercase().contains(&paren_code) {
+        name.to_owned()
     } else {
         format!("{name} ({lower})")
     }
@@ -100,7 +102,7 @@ fn summary_block(look: &KylverLook, spec: SummarySpec<'_>) -> El {
     let c = &look.kit.c;
     let card_bg = card_surface(look);
     let title_ink = readable_body_ink(look, card_bg, card_bg, c.text_strong);
-    let sub_ink = readable_body_ink(look, card_bg, card_bg, c.text_muted);
+    let sub_ink = muted_readable_ink(look, card_bg, c.text_muted);
 
     row()
         .key(spec.key)
@@ -146,15 +148,25 @@ fn dual_summary_layout(im_block: El, xkb_block: El, border: rune::Color, compact
         row()
             .w_full()
             .min_w(0.0)
-            .items_center()
+            .items_stretch()
             .py(16.0)
-            .child(im_block.grow(1.0).shrink().px(18.0))
             .child(
                 col()
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
-                    .border_sides([0.0, 0.0, 0.0, 1.0], border)
+                    .flex_basis(0.0)
+                    .justify_center()
+                    .child(im_block.w_full().px(18.0)),
+            )
+            .child(el().w(1.0).fill(border).a11y_hidden())
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .flex_basis(0.0)
+                    .justify_center()
                     .child(xkb_block.w_full().px(18.0)),
             )
     }
@@ -208,4 +220,21 @@ pub(super) fn current_input_card(state: &SettingsState, compact: bool) -> El {
         },
     );
     card_base.child(dual_summary_layout(im_block, xkb_block, border, compact))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_xkb_layout_summary;
+
+    #[test]
+    fn xkb_layout_summary_omits_duplicate_parenthetical_code() {
+        assert_eq!(format_xkb_layout_summary("us"), "English (US)");
+        assert_eq!(format_xkb_layout_summary("US"), "English (US)");
+        assert_eq!(format_xkb_layout_summary("  us  "), "English (US)");
+        assert_eq!(format_xkb_layout_summary("de"), "German (de)");
+        assert_eq!(format_xkb_layout_summary("fr"), "French (fr)");
+        assert_eq!(format_xkb_layout_summary("gb"), "English (UK) (gb)");
+        assert_eq!(format_xkb_layout_summary(""), "us");
+        assert_eq!(format_xkb_layout_summary("XX"), "xx");
+    }
 }

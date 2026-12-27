@@ -243,6 +243,63 @@ fn has_text_matching(rt: &Panel, needle: &str) -> bool {
         .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(needle)))
 }
 
+fn assert_wide_dual_summary(rt: &Panel) {
+    assert_eq!(
+        (
+            has_exact_text(rt, "Mozc"),
+            has_exact_text(rt, "Active input method"),
+            has_exact_text(rt, "German (de)"),
+            has_exact_text(rt, "Underlying XKB layout"),
+        ),
+        (true, true, true, true),
+        "expected wide dual CURRENT INPUT copy"
+    );
+    let im_rect = find_el_rect(rt, "input-current-im");
+    let xkb_rect = find_el_rect(rt, "input-current-xkb");
+    assert!(
+        im_rect[0] < xkb_rect[0] && (im_rect[1] - xkb_rect[1]).abs() <= 4.0,
+        "expected side-by-side CURRENT INPUT at 1440x900: im={im_rect:?}, xkb={xkb_rect:?}"
+    );
+    assert!(
+        (im_rect[2] - xkb_rect[2]).abs() <= 1.0,
+        "expected equal 50/50 CURRENT INPUT widths at 1440x900: im={im_rect:?}, xkb={xkb_rect:?}"
+    );
+    assert!(has_exact_text(rt, "Active layout"));
+    assert!(rt.runtime().find("input-xkb-active-layout-badge").is_some());
+}
+
+fn assert_single_summary(rt: &Panel, expected_layout: &str) {
+    assert!(rt.runtime().find("input-current-single").is_some());
+    assert!(
+        rt.runtime().find("input-current-im").is_none()
+            && rt.runtime().find("input-current-xkb").is_none(),
+        "single summary must hide dual IM/XKB blocks"
+    );
+    assert!(
+        has_exact_text(rt, "Active keyboard layout") && has_exact_text(rt, expected_layout),
+        "expected single summary label for `{expected_layout}`"
+    );
+}
+
+fn assert_conflict_visible(rt: &Panel) {
+    assert!(
+        rt.runtime()
+            .find("input-xkb-layout-switch-conflicts")
+            .is_some()
+            && rt
+                .runtime()
+                .find("input-layout-switch-conflict-launcher_toggle")
+                .is_some(),
+        "expected layout switch conflict warning row and launcher conflict link"
+    );
+    assert!(
+        has_text_matching(rt, "Mod is Super")
+            && has_exact_text(rt, "Conflicts with")
+            && has_exact_text(rt, "Toggle Launcher"),
+        "expected complete conflict explanation copy"
+    );
+}
+
 #[test]
 fn input_current_card_reconciles_im_vs_xkb_wide_compact_and_single() {
     let (_host, mut wide) = open_page_at_size(SettingsPage::Input, (1440.0, 900.0));
@@ -252,23 +309,7 @@ fn input_current_card_reconciles_im_vs_xkb_wide_compact_and_single() {
         true
     });
     let _ = step_expect_frame(&mut wide, "input current wide with Mozc + de");
-
-    assert!(has_exact_text(&wide, "Mozc"));
-    assert!(has_exact_text(&wide, "Active input method"));
-    assert!(has_exact_text(&wide, "German (de)"));
-    assert!(has_exact_text(&wide, "Underlying XKB layout"));
-    let im_rect = find_el_rect(&wide, "input-current-im");
-    let xkb_rect = find_el_rect(&wide, "input-current-xkb");
-    assert!(
-        im_rect[0] < xkb_rect[0] && (im_rect[1] - xkb_rect[1]).abs() <= 4.0,
-        "expected side-by-side CURRENT INPUT at 1440x900: im={im_rect:?}, xkb={xkb_rect:?}"
-    );
-    assert!(has_exact_text(&wide, "Active layout"));
-    assert!(
-        wide.runtime()
-            .find("input-xkb-active-layout-badge")
-            .is_some()
-    );
+    assert_wide_dual_summary(&wide);
 
     let (_host_c, mut compact) = open_page_at_size(SettingsPage::Input, (760.0, 720.0));
     let _ = compact.update_state(|s, _| {
@@ -290,29 +331,23 @@ fn input_current_card_reconciles_im_vs_xkb_wide_compact_and_single() {
             true
         });
         let _ = step_expect_frame(&mut wide, "input current single summary");
-        assert!(wide.runtime().find("input-current-single").is_some());
-        assert!(wide.runtime().find("input-current-im").is_none());
-        assert!(wide.runtime().find("input-current-xkb").is_none());
-        assert!(has_exact_text(&wide, "Active keyboard layout"));
-        assert!(has_exact_text(&wide, "German (de)"));
+        assert_single_summary(&wide, "German (de)");
     }
+
+    let _ = wide.update_state(|s, _| {
+        s.input_config.active_layout_index = 0;
+        true
+    });
+    let _ = step_expect_frame(&mut wide, "input current single summary for us");
+    assert_single_summary(&wide, "English (US)");
+    assert!(!has_text_matching(&wide, "(us)"));
 }
 
 #[test]
 fn input_conflict_explanation_persists_across_layout_reorder() {
     let (_host, mut rt) = open_page_at_size(SettingsPage::Input, (1440.0, 900.0));
     let _ = step_expect_frame(&mut rt, "input initial conflict warning");
-    assert!(
-        rt.runtime()
-            .find("input-xkb-layout-switch-conflicts")
-            .is_some()
-    );
-    assert!(
-        rt.runtime()
-            .find("input-layout-switch-conflict-launcher_toggle")
-            .is_some()
-    );
-    assert!(has_text_matching(&rt, "Mod is Super"));
+    assert_conflict_visible(&rt);
 
     click_control(
         &mut rt,
@@ -324,19 +359,7 @@ fn input_conflict_explanation_persists_across_layout_reorder() {
         "de,us"
     );
     let _ = step_expect_frame(&mut rt, "input after reorder preserves conflict");
-    assert!(
-        rt.runtime()
-            .find("input-xkb-layout-switch-conflicts")
-            .is_some()
-    );
-    assert!(
-        rt.runtime()
-            .find("input-layout-switch-conflict-launcher_toggle")
-            .is_some()
-    );
-    assert!(has_text_matching(&rt, "Mod is Super"));
-    assert!(has_exact_text(&rt, "Conflicts with"));
-    assert!(has_exact_text(&rt, "Toggle Launcher"));
+    assert_conflict_visible(&rt);
 }
 
 #[test]
