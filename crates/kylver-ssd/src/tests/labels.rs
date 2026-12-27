@@ -18,6 +18,7 @@ fn window_label_compiles_populates_atlas_buckets_width_and_invalidates_cache_key
         height: DEFAULT_LABEL_HEIGHT,
         selected: false,
         hovered: false,
+        protected: false,
     };
 
     let first = engine.compile_window_label(&base_spec, &tokens, 1);
@@ -96,6 +97,7 @@ fn window_label_handles_empty_fallbacks_long_title_truncation_and_cache_eviction
             height: DEFAULT_LABEL_HEIGHT,
             selected: false,
             hovered: false,
+            protected: false,
         },
         &tokens,
         1,
@@ -120,6 +122,7 @@ fn window_label_handles_empty_fallbacks_long_title_truncation_and_cache_eviction
                 height: DEFAULT_LABEL_HEIGHT,
                 selected: true,
                 hovered: false,
+                protected: false,
             },
             &tokens,
             1,
@@ -147,6 +150,7 @@ fn assert_subtitles(engine: &mut SsdEngine, tokens: &SemanticTokens) {
                 height: DEFAULT_LABEL_HEIGHT,
                 selected: false,
                 hovered: false,
+                protected: false,
             },
             tokens,
             1,
@@ -184,6 +188,7 @@ fn assert_eviction(engine: &mut SsdEngine, tokens: &SemanticTokens) {
                 height: DEFAULT_LABEL_HEIGHT,
                 selected: false,
                 hovered: false,
+                protected: false,
             },
             tokens,
             1,
@@ -210,6 +215,7 @@ fn assert_eviction(engine: &mut SsdEngine, tokens: &SemanticTokens) {
             height: DEFAULT_LABEL_HEIGHT,
             selected: false,
             hovered: false,
+            protected: false,
         },
         tokens,
         1,

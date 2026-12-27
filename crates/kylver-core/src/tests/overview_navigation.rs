@@ -58,6 +58,36 @@ fn sections_keep_empty_active_workspace_and_put_stash_last() {
     let origin = &ov.sections[1];
     assert_eq!(origin.badge.as_deref(), Some("ACTIVE"));
     assert!(origin.is_empty_placeholder);
+    assert_eq!(ov.sections[4].badge.as_deref(), Some("2 windows"));
+}
+
+#[test]
+fn overview_activation_and_return_distinguish_similar_terminal_titles() {
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let term_de = add(&mut state, 1, "~/kylver-de");
+    let term_shell = add(&mut state, 1, "~/kylver-shell");
+
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(term_shell));
+    let _ = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    assert_eq!(state.focused_window(), Some(term_shell));
+
+    let _ = reduce(&mut state, Action::OpenOverview);
+    assert_eq!(state.overview().selected, Some(term_shell));
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(term_de));
+    let _ = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    assert_eq!(state.focused_window(), Some(term_de));
+    assert_ne!(term_de, term_shell);
 }
 
 #[test]

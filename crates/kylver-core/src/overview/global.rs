@@ -111,6 +111,15 @@ fn origin_badge_for_window(win: &GlobalOverviewWindow, output_count: usize) -> S
     }
 }
 
+#[must_use]
+pub fn format_stash_window_count(count: usize) -> String {
+    if count == 1 {
+        "1 window".to_owned()
+    } else {
+        format!("{count} windows")
+    }
+}
+
 fn workspace_section_badge(is_origin: bool, is_preview: bool, has_preview: bool) -> Option<String> {
     if is_preview {
         Some("PREVIEW".to_owned())
@@ -302,7 +311,12 @@ impl<'a> Grid<'a> {
                 let bdg = workspace_section_badge(is_origin, is_preview, active_preview.is_some());
                 (lbl, bdg, is_origin, is_preview)
             }
-            OverviewSectionKind::Stash => ("STASH".to_owned(), None, false, false),
+            OverviewSectionKind::Stash => (
+                "STASH".to_owned(),
+                (!sec.windows.is_empty()).then(|| format_stash_window_count(sec.windows.len())),
+                false,
+                false,
+            ),
         };
 
         let is_empty = sec.windows.is_empty();

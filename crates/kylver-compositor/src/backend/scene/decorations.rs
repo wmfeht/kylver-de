@@ -662,6 +662,7 @@ impl StageBSceneHost {
             height: DEFAULT_LABEL_HEIGHT,
             selected: !entry.outgoing && build.overview_selected == Some(entry.id),
             hovered: !entry.outgoing && build.overview_hovered == Some(entry.id),
+            protected: false,
         };
         let compiled_label = ssd_engine.compile_window_label(&spec, build.tokens, build.theme_rev);
         self.sync_window_label_pass(build.ctx, (entry.id, &compiled_label, ssd_engine), updated)

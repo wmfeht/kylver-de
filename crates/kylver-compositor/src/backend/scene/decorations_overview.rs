@@ -319,6 +319,7 @@ impl StageBSceneHost {
                 .max(DEFAULT_LABEL_HEIGHT as f32) as u32,
             selected: card.selected,
             hovered: card.hovered,
+            protected: false,
         };
         let compiled = ssd_engine.compile_window_label(&label_spec, ov.tokens, ov.theme_rev);
         let label_surface_key = compiled.cache_key ^ GHOST_LABEL_KEY_SALT;
