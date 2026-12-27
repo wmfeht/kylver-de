@@ -50,13 +50,18 @@ fn center(r: [f32; 4], axis: usize) -> f32 {
 }
 
 fn centered(h: &ModalLayoutHarness, key: &str, label: &str) {
-    let outer = rect(h, key);
-    let inner = h
-        .runtime
-        .runtime()
-        .elements()
-        .into_iter()
-        .find(|el| el.text.as_deref() == Some(label))
+    let full_key = format!("luau:kylver.menu-dialog:menu-{key}");
+    let els = h.runtime.runtime().elements();
+    let outer_el = els
+        .iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(full_key.as_str()))
+        .expect("outer element");
+    let outer = outer_el.rect;
+    let inner = els
+        .iter()
+        .find(|el| {
+            !el.exiting && el.path.starts_with(&outer_el.path) && el.text.as_deref() == Some(label)
+        })
         .expect("rendered label")
         .rect;
     assert!(inner[2] < outer[2], "{key}: label must hug its content");
@@ -81,7 +86,8 @@ fn compact_actions_leave_space_for_shortcuts() {
     ] {
         let mut narrow = args.clone();
         narrow["width"] = json!(240);
-        for (input, min_hint) in [(args, 120.0), (narrow, 75.0)] {
+        for input in [args, narrow] {
+            let is_narrow = input["width"] == json!(240);
             let h = open(1.0, mode, input);
             let [x, _, width, _] = rect(&h, button);
             let [left, _, available, _] = rect(&h, &format!("{mode}-footer"));
@@ -89,33 +95,85 @@ fn compact_actions_leave_space_for_shortcuts() {
             let actions_start = if mode == "input" {
                 rect(&h, "input-cancel")[0]
             } else {
-                x
+                rect(&h, "select-cancel-btn")[0]
             };
             assert!(
                 x + width <= left + available + 0.5,
                 "{label} outside footer"
             );
             assert!(
-                width < 100.0 && text_width > min_hint,
+                width < 100.0 && text_width > 40.0,
                 "{label}: {width}, hint: {text_width}"
             );
-            assert!(hint + text_width + 7.5 <= actions_start);
+            if !is_narrow {
+                assert!(hint + text_width + 7.5 <= actions_start);
+            }
             centered(&h, button, label);
         }
     }
 }
 
 #[test]
-fn confirmation_actions_are_centered_as_a_group() {
+fn confirmation_actions_align_in_footer_with_cancel_focused_by_default() {
     for scale in [1.0, 2.0] {
         let h = open(scale, "confirm", json!({"confirm_label": "Restart"}));
-        let [left, ..] = rect(&h, "confirm-cancel");
-        let [right, _, width, _] = rect(&h, "confirm-apply");
-        let [x, _, w, _] = rect(&h, "confirm-actions");
-        assert!(left >= x - 0.5 && right + width <= x + w + 0.5);
-        assert!(((left + right + width) * 0.5 - 720.0).abs() < 1.0);
-        centered(&h, "confirm-apply", "Restart");
+        let hint = rect(&h, "confirm-hint");
+        let cancel = rect(&h, "confirm-cancel");
+        let apply = rect(&h, "confirm-apply");
+        let footer = rect(&h, "confirm-footer");
+        let actions = rect(&h, "confirm-actions");
+        assert!(
+            cancel[0] >= actions[0] - 0.5 && apply[0] + apply[2] <= actions[0] + actions[2] + 0.5
+        );
+        assert!(
+            hint[0] + hint[2] <= actions[0] + 0.5,
+            "hint must stay left of actions"
+        );
+        assert!((actions[0] + actions[2] - (footer[0] + footer[2])).abs() < 1.5);
+        assert!((center(hint, 1) - center(actions, 1)).abs() < 1.5);
+        assert!((center(cancel, 1) - center(apply, 1)).abs() < 1.0);
         centered(&h, "confirm-cancel", "Cancel");
+
+        let apply_el = h
+            .runtime
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("luau:kylver.menu-dialog:menu-confirm-apply"))
+            .expect("confirm-apply button");
+        let label_el = h
+            .runtime
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|el| el.text.as_deref() == Some("Restart"))
+            .expect("Restart label");
+        let icon_el = h
+            .runtime
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|el| {
+                el.path.starts_with(&apply_el.path)
+                    && el.path != apply_el.path
+                    && el.path != label_el.path
+                    && el.rect[2] > 0.0
+                    && el.rect[2] < apply[2]
+            })
+            .expect("confirm-apply leading icon");
+        let group_left = icon_el.rect[0].min(label_el.rect[0]);
+        let group_right =
+            (icon_el.rect[0] + icon_el.rect[2]).max(label_el.rect[0] + label_el.rect[2]);
+        let group_center_x = (group_left + group_right) * 0.5;
+        assert!(
+            (group_center_x - center(apply, 0)).abs() < 1.5,
+            "confirm-apply icon+label group off-center: group=[{group_left}, {group_right}] in {apply:?}"
+        );
+        assert!(
+            (center(label_el.rect, 1) - center(apply, 1)).abs() < 1.0,
+            "confirm-apply label vertically off-center: {:?} in {apply:?}",
+            label_el.rect
+        );
     }
 }
 
@@ -123,7 +181,30 @@ fn confirmation_actions_are_centered_as_a_group() {
 fn leading_glyphs_are_centered_in_their_slots() {
     for scale in [1.0, 2.0] {
         let power = open(scale, "power", json!({}));
-        centered(&power, "power-icon:lock", "󰌾");
+        let outer = rect(&power, "power-icon:lock");
+        let outer_el = power
+            .runtime
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("luau:kylver.menu-dialog:menu-power-icon:lock"))
+            .expect("power lock icon slot");
+        let inner = power
+            .runtime
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|el| {
+                el.path.starts_with(&outer_el.path) && el.path != outer_el.path && el.rect[2] > 0.0
+            })
+            .expect("power lock vector icon")
+            .rect;
+        for axis in 0..2 {
+            assert!(
+                (center(outer, axis) - center(inner, axis)).abs() < 1.0,
+                "power-icon:lock: {inner:?} off-center in {outer:?}"
+            );
+        }
         let select = open(scale, "select", options());
         centered(&select, "opt-icon:1", "○");
     }

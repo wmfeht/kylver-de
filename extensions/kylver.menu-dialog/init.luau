@@ -24,6 +24,7 @@ export type SelectOption = {
 export type KeybindingRow = {
 	index: number,
 	id: string,
+	icon: string,
 	keys: string,
 	label: string,
 	description: string,
@@ -774,6 +775,7 @@ local function parse_keybinding_line(line: string, index: number): KeybindingRow
 		return {
 			index = index,
 			id = "",
+			icon = "",
 			keys = keys,
 			label = label,
 			description = "",
@@ -792,6 +794,7 @@ local function parse_keybinding_line(line: string, index: number): KeybindingRow
 		return {
 			index = index,
 			id = "",
+			icon = "",
 			keys = keys,
 			label = label,
 			description = "",
@@ -805,6 +808,7 @@ local function parse_keybinding_line(line: string, index: number): KeybindingRow
 	return {
 		index = index,
 		id = "",
+		icon = "",
 		keys = "",
 		label = cleaned,
 		description = "",
@@ -823,6 +827,7 @@ local function parse_structured_keybindings(items: { string | JsonObject }?): { 
 	for i, item in ipairs(items) do
 		if type(item) == "table" then
 			local id = if type(item.id) == "string" then trim(item.id) else ""
+			local icon = if type(item.icon) == "string" then trim(item.icon) else ""
 			local keys = if type(item.chord) == "string"
 				then trim(item.chord)
 				elseif type(item.keys) == "string" then trim(item.keys)
@@ -845,6 +850,7 @@ local function parse_structured_keybindings(items: { string | JsonObject }?): { 
 				table.insert(out, {
 					index = i,
 					id = id,
+					icon = icon,
 					keys = keys,
 					label = label,
 					description = desc,
@@ -942,41 +948,41 @@ local function load_power_items(): { PowerOption }
 	return {
 		{
 			id = "lock",
-			icon = "󰌾",
+			icon = "lock",
 			label = "Lock",
-			subtext = "Lock the current session",
+			subtext = "",
 			available = true,
 			destructive = false,
 		},
 		{
 			id = "suspend",
-			icon = "󰤄",
+			icon = "moon",
 			label = "Suspend",
-			subtext = if can_suspend then "Put the system to sleep" else "Unavailable on this system",
+			subtext = if can_suspend then "" else "Unavailable on this system",
 			available = can_suspend,
 			destructive = true,
 		},
 		{
 			id = "logout",
-			icon = "󰍃",
-			label = "Log Out",
-			subtext = "End your Wayland session",
+			icon = "log-out",
+			label = "Log Out...",
+			subtext = "",
 			available = true,
 			destructive = true,
 		},
 		{
 			id = "reboot",
-			icon = "󰜉",
-			label = "Reboot",
-			subtext = if can_reboot then "Restart the system" else "Unavailable (requires logind privilege)",
+			icon = "refresh",
+			label = "Reboot...",
+			subtext = if can_reboot then "" else "Unavailable (requires logind privilege)",
 			available = can_reboot,
 			destructive = true,
 		},
 		{
 			id = "shutdown",
-			icon = "󰐥",
-			label = "Shut Down",
-			subtext = if can_poweroff then "Power off the system" else "Unavailable (requires logind privilege)",
+			icon = "power",
+			label = "Shut Down...",
+			subtext = if can_poweroff then "" else "Unavailable (requires logind privilege)",
 			available = can_poweroff,
 			destructive = true,
 		},
@@ -1701,7 +1707,196 @@ end
 
 -- Rendering
 
-local function render_input_mode(state: DialogState, radius: number): ViewNode
+local function resolve_radius(corner_radius: number, max_radius: number): number
+	if corner_radius <= 0 then
+		return 0
+	end
+	return math.min(corner_radius, max_radius)
+end
+
+local function resolve_dialog_width(base_width: number, modal_ctx: any): number
+	if type(modal_ctx) == "table" and type(modal_ctx.monitor_width) == "number" and modal_ctx.monitor_width > 0 then
+		local usable = math.max(240, math.floor(modal_ctx.monitor_width * 0.90) - 30)
+		return math.min(base_width, usable)
+	end
+	return base_width
+end
+
+local function render_keycap(key: string, label: string, keycap_radius: number): ViewNode
+	return ui.box({
+		key = key,
+		bg = "surface.base",
+		border_color = "text.muted",
+		border_width = 1,
+		radius = keycap_radius,
+		padding = { v = 3, h = 7 },
+		align = "center",
+		justify = "center",
+	}, {
+		ui.text(label, {
+			color = "text.strong",
+			font_size = 11,
+			font_weight = "medium",
+		}),
+	})
+end
+
+local function render_keycap_hint(key: string, key_label: string, desc: string, keycap_radius: number): ViewNode
+	return ui.row({
+		key = key,
+		align = "center",
+		gap = 6,
+	}, {
+		render_keycap(key .. "-keycap", key_label, keycap_radius),
+		ui.text(desc, {
+			color = "text.muted",
+			font_size = 11,
+		}),
+	})
+end
+
+local function render_header(key_prefix: string, icon_name: string, title: string, trailing: ViewNode?): ViewNode
+	local children: { ViewNode } = {
+		ui.icon({
+			key = key_prefix .. "-icon",
+			name = icon_name,
+			size = 16,
+			color = "text.strong",
+		}),
+		ui.text(title, {
+			key = key_prefix .. "-title",
+			color = "text.strong",
+			font_size = 15,
+			font_weight = "semibold",
+			ellipsize = true,
+			flex = 1,
+		}),
+	}
+	if trailing ~= nil then
+		table.insert(children, trailing)
+	end
+	return ui.row({
+		key = key_prefix .. "-header",
+		align = "center",
+		gap = 8,
+	}, children)
+end
+
+local function render_outlined_button(key: string, label: string, action_id: string, radius: number): ViewNode
+	return ui.button({
+		key = key,
+		label = label,
+		variant = "default",
+		bg = "surface.base",
+		color = "text.strong",
+		border_color = "text.muted",
+		border_width = 1,
+		radius = radius,
+		on_press = action_id,
+	})
+end
+
+local function render_primary_button(key: string, label: string, action_id: string, radius: number): ViewNode
+	return ui.button({
+		key = key,
+		label = label,
+		variant = "primary",
+		bg = "accent",
+		color = "text.inverse",
+		radius = radius,
+		on_press = action_id,
+	})
+end
+
+local function render_option_icon(key: string, icon: string, size: number, color: string): ViewNode
+	if string.match(icon, "^[a-z][a-z0-9_%-]*$") ~= nil then
+		return ui.row({
+			key = key,
+			width = size + 6,
+			align = "center",
+			justify = "center",
+		}, {
+			ui.icon({ name = icon, size = size, color = color }),
+		})
+	end
+	return ui.row({
+		key = key,
+		width = size + 8,
+		align = "center",
+		justify = "center",
+	}, {
+		ui.text(icon, { color = color, font_size = size }),
+	})
+end
+
+local function split_key_combo(keys: string): { string }
+	local out: { string } = {}
+	for part in string.gmatch(keys, "[^+]+") do
+		local cleaned = trim(part)
+		if cleaned ~= "" then
+			table.insert(out, cleaned)
+		end
+	end
+	if #out == 0 and trim(keys) ~= "" then
+		table.insert(out, trim(keys))
+	end
+	return out
+end
+
+local function render_key_combo(key: string, keys: string, keycap_radius: number): ViewNode
+	local parts = split_key_combo(keys)
+	local children: { ViewNode } = {}
+	for i, part in ipairs(parts) do
+		if i > 1 then
+			table.insert(
+				children,
+				ui.text("+", {
+					color = "text.muted",
+					font_size = 11,
+				})
+			)
+		end
+		table.insert(children, render_keycap(key .. ":" .. tostring(i), part, keycap_radius))
+	end
+	return ui.row({
+		key = key,
+		align = "center",
+		gap = 5,
+	}, children)
+end
+
+local function resolve_kb_icon(kb: KeybindingRow): string
+	if kb.icon ~= "" then
+		return kb.icon
+	end
+	local hay = string.lower(kb.id .. " " .. kb.label)
+	if string.find(hay, "launcher", 1, true) then
+		return "launcher"
+	elseif string.find(hay, "terminal", 1, true) then
+		return "terminal"
+	elseif string.find(hay, "power", 1, true) or string.find(hay, "shutdown", 1, true) then
+		return "power"
+	elseif string.find(hay, "lock", 1, true) then
+		return "lock"
+	elseif string.find(hay, "display", 1, true) or string.find(hay, "monitor", 1, true) then
+		return "monitor"
+	elseif string.find(hay, "volume", 1, true) or string.find(hay, "audio", 1, true) or string.find(hay, "mute", 1, true) then
+		return "volume"
+	elseif string.find(hay, "window", 1, true) then
+		return "app-window"
+	elseif string.find(hay, "workspace", 1, true) then
+		return "layout-grid"
+	end
+	return "keyboard"
+end
+
+local function render_input_mode(state: DialogState, modal_ctx: any, corner_radius: number): ViewNode
+	local width = resolve_dialog_width(state.width, modal_ctx)
+	local narrow = width < 340
+	local field_radius = resolve_radius(corner_radius, 8)
+	local button_radius = resolve_radius(corner_radius, 6)
+	local keycap_radius = resolve_radius(corner_radius, 4)
+
 	local display_text: string
 	local is_placeholder = false
 	if state.input_text == "" then
@@ -1713,139 +1908,168 @@ local function render_input_mode(state: DialogState, radius: number): ViewNode
 		display_text = state.input_text
 	end
 
-	return ui.col({
-		key = "menu-dialog-input",
-		width = state.width,
-		padding = 16,
-		gap = 12,
-	}, {
-		ui.text(state.prompt, {
-			key = "menu-input-prompt",
-			color = "text.strong",
-			font_size = 15,
-			font_weight = "semibold",
-		}),
-		ui.box({
-			key = "menu-input-field",
-			bg = "surface.raised",
-			border_color = "accent",
-			border_width = 1,
-			radius = radius,
-			padding = { v = 10, h = 12 },
-		}, {
+	local field_children: { ViewNode } = {}
+	if is_placeholder then
+		table.insert(
+			field_children,
+			ui.box({
+				key = "menu-input-caret",
+				width = 1.5,
+				height = 16,
+				bg = "border.focus",
+			})
+		)
+		table.insert(
+			field_children,
 			ui.text(display_text, {
 				key = "menu-input-value",
-				color = if is_placeholder then "text.muted" else "text.strong",
-				font_size = 14,
+				color = "text.muted",
+				font_size = 13,
 				ellipsize = true,
-			}),
-		}),
-		ui.row({
+				flex = 1,
+			})
+		)
+	else
+		table.insert(
+			field_children,
+			ui.text(display_text, {
+				key = "menu-input-value",
+				color = "text.strong",
+				font_size = 13,
+				ellipsize = true,
+			})
+		)
+		table.insert(
+			field_children,
+			ui.box({
+				key = "menu-input-caret",
+				width = 1.5,
+				height = 16,
+				bg = "text.strong",
+			})
+		)
+	end
+
+	local buttons = ui.row({
+		key = "menu-input-buttons",
+		gap = 8,
+		align = "center",
+	}, {
+		render_outlined_button("menu-input-cancel", "Cancel", "cancel", button_radius),
+		render_primary_button("menu-input-submit", "OK", "submit", button_radius),
+	})
+
+	local footer: ViewNode
+	if narrow then
+		footer = ui.col({
+			key = "menu-input-footer",
+			gap = 8,
+			padding = { top = 2 },
+		}, {
+			ui.row({
+				key = "menu-input-buttons-wrap",
+				justify = "end",
+				align = "center",
+			}, { buttons }),
+			render_keycap_hint("menu-input-hint", "Enter", "Confirm", keycap_radius),
+		})
+	else
+		footer = ui.row({
 			key = "menu-input-footer",
 			align = "center",
 			justify = "space-between",
 			gap = 8,
 			padding = { top = 2 },
 		}, {
-			ui.text("Enter confirm · Esc cancel", {
-				key = "menu-input-hint",
-				color = "text.muted",
-				font_size = 11,
-				flex = 1,
-				wrap = true,
-			}),
-			ui.row({
-				key = "menu-input-buttons",
-				gap = 8,
-				align = "center",
-			}, {
-				ui.button({
-					key = "menu-input-cancel",
-					label = "Cancel",
-					variant = "ghost",
-					on_press = "cancel",
-				}),
-				ui.button({
-					key = "menu-input-submit",
-					label = "OK",
-					variant = "primary",
-					on_press = "submit",
-				}),
-			}),
-		}),
-	})
-end
+			render_keycap_hint("menu-input-hint", "Enter", "Confirm", keycap_radius),
+			buttons,
+		})
+	end
 
--- Center the intrinsic text node inside the slot, not the text's children.
-local function leading_icon(key: string, glyph: string, size: number, color: string): ViewNode
-	return ui.row({
-		key = key,
-		width = size + 8,
-		align = "center",
-		justify = "center",
+	return ui.col({
+		key = "menu-dialog-input",
+		width = width,
+		padding = 4,
+		gap = 14,
 	}, {
-		ui.text(glyph, { color = color, font_size = size }),
+		render_header("menu-input", "pencil", state.prompt, nil),
+		ui.row({
+			key = "menu-input-field",
+			bg = "surface.base",
+			border_color = "border.focus",
+			border_width = 1.5,
+			radius = field_radius,
+			padding = { v = 10, h = 12 },
+			gap = 1,
+			align = "center",
+		}, field_children),
+		footer,
 	})
 end
 
-local function render_select_mode(state: DialogState, radius: number): ViewNode
+local function render_select_mode(state: DialogState, modal_ctx: any, corner_radius: number): ViewNode
+	local width = resolve_dialog_width(state.width, modal_ctx)
+	local narrow = width < 360
+	local row_radius = resolve_radius(corner_radius, 8)
+	local button_radius = resolve_radius(corner_radius, 6)
+	local keycap_radius = resolve_radius(corner_radius, 4)
+
 	local has_query = state.query ~= ""
 	local total = #state.filtered_options
 	local checked_count = #collect_multiple_selections(state)
+	local show_search = has_query or #state.options > 4
 
-	local header = ui.row({
-		key = "menu-select-header",
-		align = "center",
-		justify = "space-between",
-		gap = 8,
-	}, {
-		ui.text(state.prompt, {
-			key = "menu-select-prompt",
-			color = "text.strong",
-			font_size = 15,
-			font_weight = "semibold",
-			ellipsize = true,
-			flex = 1,
-		}),
-		ui.text(
+	local count_node: ViewNode? = nil
+	if state.multiple or has_query or #state.options > 4 then
+		count_node = ui.text(
 			if state.multiple then string.format("%d selected", checked_count) else tostring(total),
 			{
 				key = "menu-select-count",
 				color = "text.muted",
 				font_size = 11,
 			}
-		),
-	})
+		)
+	end
 
-	local search_bar = ui.row({
-		key = "menu-select-search",
-		bg = "surface.raised",
-		border_color = "border",
-		border_width = 1,
-		radius = radius,
-		padding = { v = 8, h = 12 },
-		gap = 8,
-		align = "center",
-	}, {
-		ui.text("", {
-			key = "menu-select-search-icon",
-			color = if has_query then "accent" else "text.muted",
-			font_size = 13,
-		}),
-		ui.text(if has_query then state.query else "Filter options...", {
-			key = "menu-select-search-text",
-			flex = 1,
-			color = if has_query then "text.strong" else "text.muted",
-			font_size = 13,
-			ellipsize = true,
-		}),
-	})
+	local children: { ViewNode } = {
+		render_header("menu-select", "list", state.prompt, count_node),
+	}
+
+	if show_search then
+		table.insert(
+			children,
+			ui.row({
+				key = "menu-select-search",
+				bg = "surface.base",
+				border_color = if has_query then "border.focus" else "text.muted",
+				border_width = 1,
+				radius = row_radius,
+				padding = { v = 8, h = 12 },
+				gap = 8,
+				align = "center",
+			}, {
+				ui.icon({
+					key = "menu-select-search-icon",
+					name = "search",
+					color = if has_query then "text.accent" else "text.muted",
+					size = 13,
+				}),
+				ui.text(if has_query then state.query else "Filter options...", {
+					key = "menu-select-search-text",
+					flex = 1,
+					color = if has_query then "text.strong" else "text.muted",
+					font_size = 13,
+					ellipsize = true,
+				}),
+			})
+		)
+	end
 
 	local list_node: ViewNode
 	if total == 0 then
 		list_node = ui.box({
 			key = "menu-select-empty",
-			height = 120,
+			height = 100,
 			align = "center",
 			justify = "center",
 		}, {
@@ -1869,7 +2093,7 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 			local label_nodes: { ViewNode } = {
 				ui.text(opt.label, {
 					key = "menu-opt-label:" .. tostring(idx),
-					color = if is_sel then "text.strong" else "text",
+					color = if is_sel then "text.accent" else "text.base",
 					font_size = 13,
 					font_weight = label_weight,
 					ellipsize = true,
@@ -1880,7 +2104,7 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 					label_nodes,
 					ui.text(opt.subtext, {
 						key = "menu-opt-subtext:" .. tostring(idx),
-						color = "text.muted",
+						color = if is_sel then "text.base" else "text.muted",
 						font_size = 11,
 						ellipsize = true,
 					})
@@ -1891,11 +2115,11 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 			if lead_icon ~= "" then
 				table.insert(
 					row_children,
-					leading_icon(
+					render_option_icon(
 						"menu-opt-icon:" .. tostring(idx),
 						lead_icon,
-						14,
-						if is_checked or is_sel then "accent" else "text.muted"
+						15,
+						if is_checked or is_sel then "text.accent" else "text.base"
 					)
 				)
 			end
@@ -1904,19 +2128,31 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 				ui.col({
 					key = "menu-opt-text:" .. tostring(idx),
 					flex = 1,
+					min_width = 0,
 					gap = 2,
 				}, label_nodes)
 			)
+			if not state.multiple and is_sel then
+				table.insert(
+					row_children,
+					ui.icon({
+						key = "menu-opt-check:" .. tostring(idx),
+						name = "check",
+						size = 14,
+						color = "text.accent",
+					})
+				)
+			end
 
 			table.insert(
 				row_nodes,
 				ui.row({
 					key = "menu-opt-row:" .. tostring(idx),
-					bg = if is_sel then "surface.raised" else "transparent",
-					border_color = if is_sel then "accent" else "transparent",
-					border_width = if is_sel then 1 else 0,
-					radius = math.min(radius, 8),
-					padding = { v = 8, h = 10 },
+					bg = if is_sel then "accent.bg" else "transparent",
+					border_color = if is_sel then "border.focus" else "transparent",
+					border_width = if is_sel then 1.5 else 0,
+					radius = row_radius,
+					padding = { v = 10, h = 12 },
 					gap = 10,
 					align = "center",
 					on_press = ui.action("select_row", { index = idx }),
@@ -1928,6 +2164,7 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 			key = "menu-select-scroll:" .. tostring(state.open_generation),
 			axis = "vertical",
 			max_height = state.max_height,
+			padding = if total > 4 then { right = 12 } else nil,
 			on_wheel = wheel,
 		}, {
 			ui.col({
@@ -1936,14 +2173,12 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 			}, row_nodes),
 		})
 	end
+	table.insert(children, list_node)
 
 	local has_on_change = state.multiple and #state.on_change_cmd > 0
-	local footer_children: { ViewNode } = {
-		ui.text(
-			if has_on_change
-				then "Space/Enter toggle · Esc close"
-				elseif state.multiple then "Space/Tab toggle · Enter apply · Esc cancel"
-				else "↑/↓ move · Enter select · Esc cancel",
+	local hint_row: ViewNode = if state.multiple
+		then ui.text(
+			if has_on_change then "Space/Enter toggle · Esc close" else "Space/Tab toggle · Enter apply",
 			{
 				key = "menu-select-hint",
 				color = "text.muted",
@@ -1951,91 +2186,123 @@ local function render_select_mode(state: DialogState, radius: number): ViewNode
 				flex = 1,
 				wrap = true,
 			}
-		),
+		)
+		else ui.row({
+			key = "menu-select-hint",
+			align = "center",
+			gap = 12,
+		}, {
+			render_keycap_hint("menu-select-hint-move", "↑↓", "Move", keycap_radius),
+			render_keycap_hint("menu-select-hint-enter", "Enter", "Select", keycap_radius),
+		})
+
+	local btn_children: { ViewNode } = {
+		render_outlined_button("menu-select-cancel-btn", "Cancel", "cancel", button_radius),
 	}
 	if state.multiple and not has_on_change then
+		table.insert(btn_children, render_primary_button("menu-select-apply-btn", "Apply", "submit", button_radius))
+	end
+	local action_row = ui.row({
+		key = "menu-select-buttons",
+		gap = 8,
+		align = "center",
+	}, btn_children)
+
+	if narrow then
 		table.insert(
-			footer_children,
-			ui.button({
-				key = "menu-select-apply-btn",
-				label = "Apply",
-				variant = "primary",
-				on_press = "submit",
+			children,
+			ui.col({
+				key = "menu-select-footer",
+				gap = 8,
+				padding = { top = 2 },
+			}, {
+				ui.row({
+					key = "menu-select-buttons-wrap",
+					justify = "end",
+					align = "center",
+				}, { action_row }),
+				hint_row,
 			})
+		)
+	else
+		table.insert(
+			children,
+			ui.row({
+				key = "menu-select-footer",
+				align = "center",
+				justify = "space-between",
+				gap = 8,
+				padding = { top = 2 },
+			}, { hint_row, action_row })
 		)
 	end
 
 	return ui.col({
 		key = "menu-dialog-select",
-		width = state.width,
-		padding = 14,
-		gap = 10,
-	}, {
-		header,
-		search_bar,
-		list_node,
-		ui.separator({ key = "menu-select-sep" }),
-		ui.row({
-			key = "menu-select-footer",
-			align = "center",
-			justify = "space-between",
-			gap = 8,
-		}, footer_children),
-	})
+		width = width,
+		padding = 4,
+		gap = 12,
+	}, children)
 end
 
-local function render_keybindings_mode(state: DialogState, radius: number): ViewNode
+local function render_keybindings_mode(state: DialogState, modal_ctx: any, corner_radius: number): ViewNode
+	local width = resolve_dialog_width(state.width, modal_ctx)
+	local narrow = width < 420
+	local row_radius = resolve_radius(corner_radius, 8)
+	local button_radius = resolve_radius(corner_radius, 6)
+	local keycap_radius = resolve_radius(corner_radius, 4)
+
 	local has_query = state.query ~= ""
 	local total = #state.filtered_keybindings
+	local show_full_chrome = has_query or #state.keybindings > 4
 
-	local header = ui.row({
-		key = "menu-kb-header",
-		align = "center",
-		justify = "space-between",
-		gap = 8,
-	}, {
-		ui.text(state.prompt, {
-			key = "menu-kb-title",
-			color = "text.strong",
-			font_size = 15,
-			font_weight = "semibold",
-		}),
-		ui.text(string.format("%d bindings", total), {
+	local count_node: ViewNode? = if show_full_chrome
+		then ui.text(string.format("%d bindings", total), {
 			key = "menu-kb-count",
 			color = "text.muted",
 			font_size = 11,
-		}),
-	})
+		})
+		else nil
 
-	local search_bar = ui.row({
-		key = "menu-kb-search",
-		bg = "surface.raised",
-		border_color = "border",
-		border_width = 1,
-		radius = radius,
-		padding = { v = 8, h = 12 },
-		gap = 8,
-		align = "center",
-	}, {
-		ui.text("", {
-			key = "menu-kb-search-icon",
-			color = if has_query then "accent" else "text.muted",
-			font_size = 13,
-		}),
-		ui.text(if has_query then state.query else "Search keys, actions, or descriptions...", {
-			key = "menu-kb-search-text",
-			flex = 1,
-			color = if has_query then "text.strong" else "text.muted",
-			font_size = 13,
-			ellipsize = true,
-		}),
-	})
+	local children: { ViewNode } = {
+		render_header("menu-kb", "keyboard", state.prompt, count_node),
+	}
+
+	if show_full_chrome then
+		table.insert(
+			children,
+			ui.row({
+				key = "menu-kb-search",
+				bg = "surface.base",
+				border_color = if has_query then "border.focus" else "text.muted",
+				border_width = 1,
+				radius = row_radius,
+				padding = { v = 8, h = 12 },
+				gap = 8,
+				align = "center",
+			}, {
+				ui.icon({
+					key = "menu-kb-search-icon",
+					name = "search",
+					color = if has_query then "text.accent" else "text.muted",
+					size = 13,
+				}),
+				ui.text(if has_query then state.query else "Search keys, actions, or descriptions...", {
+					key = "menu-kb-search-text",
+					flex = 1,
+					color = if has_query then "text.strong" else "text.muted",
+					font_size = 13,
+					ellipsize = true,
+				}),
+			})
+		)
+	end
 
 	local table_node: ViewNode
 	if total == 0 then
 		table_node = ui.box({
 			key = "menu-kb-empty",
-			height = 140,
+			height = 120,
 			align = "center",
 			justify = "center",
 		}, {
@@ -2052,13 +2319,13 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 		local first, last, wheel = list_window(state, total)
 		for idx = first, last do
 			local kb = state.filtered_keybindings[idx]
-			if kb.category ~= last_cat then
+			if show_full_chrome and kb.category ~= last_cat then
 				last_cat = kb.category
 				table.insert(
 					rows,
 					ui.text(kb.category, {
 						key = "menu-kb-group:" .. kb.category .. ":" .. tostring(idx),
-						color = "accent",
+						color = "text.accent",
 						font_size = 11,
 						font_weight = "semibold",
 						padding = { top = if idx == first then 2 else 8, bottom = 2, left = 4 },
@@ -2071,86 +2338,127 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 			local text_col_children: { ViewNode } = {
 				ui.text(kb.label, {
 					key = "menu-kb-label:" .. tostring(idx),
-					color = if is_sel then "text.strong" else "text",
+					color = if is_sel then "text.strong" else "text.base",
 					font_size = 13,
 					font_weight = kb_weight,
 					ellipsize = true,
 				}),
 			}
-			if kb.description ~= "" then
+			if show_full_chrome and kb.description ~= "" then
 				table.insert(
 					text_col_children,
 					ui.text(kb.description, {
 						key = "menu-kb-desc:" .. tostring(idx),
-						color = "text.muted",
+						color = if is_sel then "text.base" else "text.muted",
 						font_size = 11,
 						ellipsize = true,
 					})
 				)
 			end
 
-			local row_children: { ViewNode } = {
-				ui.box({
-					key = "menu-kb-keys-badge:" .. tostring(idx),
-					bg = "surface.raised",
-					border_color = if kb.overridden then "accent" else "border",
-					border_width = 1,
-					radius = 6,
-					padding = { v = 3, h = 8 },
-					width = 196,
-				}, {
-					ui.text(kb.keys, {
-						key = "menu-kb-keys:" .. tostring(idx),
-						color = if is_sel or kb.overridden then "accent" else "text.strong",
-						font_size = 12,
-						font_weight = "semibold",
-						ellipsize = true,
-					}),
-				}),
-				ui.col({
-					key = "menu-kb-text:" .. tostring(idx),
-					flex = 1,
-					gap = 1,
-				}, text_col_children),
-			}
-
+			local badge_children: { ViewNode } = {}
 			if kb.layout ~= "" then
 				table.insert(
-					row_children,
+					badge_children,
 					ui.text(format_layout_badge(kb.layout), {
 						key = "menu-kb-layout:" .. tostring(idx),
-						color = "text.muted",
+						color = if is_sel then "text.base" else "text.muted",
 						font_size = 10,
 						font_weight = "semibold",
 					})
 				)
 			end
-
 			if kb.overridden then
 				table.insert(
-					row_children,
+					badge_children,
 					ui.text("Custom", {
 						key = "menu-kb-custom:" .. tostring(idx),
-						color = "accent",
+						color = "text.accent",
 						font_size = 10,
 						font_weight = "semibold",
 					})
 				)
+			end
+			if kb.keys ~= "" then
+				table.insert(badge_children, render_key_combo("menu-kb-keys:" .. tostring(idx), kb.keys, keycap_radius))
+			end
+
+			local row_content: ViewNode
+			if narrow then
+				row_content = ui.col({
+					key = "menu-kb-inner:" .. tostring(idx),
+					flex = 1,
+					min_width = 0,
+					gap = 6,
+				}, {
+					ui.row({
+						align = "center",
+						gap = 10,
+					}, {
+						ui.icon({
+							key = "menu-kb-icon:" .. tostring(idx),
+							name = resolve_kb_icon(kb),
+							size = 15,
+							color = if is_sel then "text.strong" else "text.base",
+						}),
+						ui.col({
+							key = "menu-kb-text:" .. tostring(idx),
+							flex = 1,
+							min_width = 0,
+							gap = 1,
+						}, text_col_children),
+					}),
+					ui.row({
+						align = "center",
+						gap = 8,
+						padding = { left = 25 },
+					}, badge_children),
+				})
+			else
+				local row_children: { ViewNode } = {
+					ui.icon({
+						key = "menu-kb-icon:" .. tostring(idx),
+						name = resolve_kb_icon(kb),
+						size = 15,
+						color = if is_sel then "text.strong" else "text.base",
+					}),
+					ui.col({
+						key = "menu-kb-text:" .. tostring(idx),
+						flex = 1,
+						min_width = 0,
+						gap = 1,
+					}, text_col_children),
+				}
+				if #badge_children > 0 then
+					table.insert(
+						row_children,
+						ui.row({
+							key = "menu-kb-badges:" .. tostring(idx),
+							align = "center",
+							gap = 8,
+						}, badge_children)
+					)
+				end
+				row_content = ui.row({
+					key = "menu-kb-inner:" .. tostring(idx),
+					flex = 1,
+					align = "center",
+					gap = 10,
+				}, row_children)
 			end
 
 			table.insert(
 				rows,
 				ui.row({
 					key = "menu-kb-row:" .. tostring(idx),
-					bg = if is_sel then "surface.raised" else "transparent",
-					border_color = if is_sel then "accent" else "transparent",
-					border_width = if is_sel then 1 else 0,
-					radius = math.min(radius, 8),
-					padding = { v = 7, h = 10 },
-					gap = 12,
+					bg = if is_sel then "accent.bg" else "transparent",
+					border_color = if is_sel then "border.focus" else "transparent",
+					border_width = if is_sel then 1.5 else 0,
+					radius = row_radius,
+					padding = { v = 10, h = 12 },
 					align = "center",
 					on_press = ui.action("select_row", { index = idx }),
-				}, row_children)
+				}, { row_content })
 			)
 		end
 
@@ -2158,6 +2466,7 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 			key = "menu-kb-scroll:" .. tostring(state.open_generation),
 			axis = "vertical",
 			max_height = state.max_height,
+			padding = if total > 4 then { right = 12 } else nil,
 			on_wheel = wheel,
 		}, {
 			ui.col({
@@ -2166,146 +2475,184 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 			}, rows),
 		})
 	end
+	table.insert(children, table_node)
 
-	return ui.col({
-		key = "menu-dialog-keybindings",
-		width = state.width,
-		padding = 14,
-		gap = 10,
-	}, {
-		header,
-		search_bar,
-		table_node,
-		ui.separator({ key = "menu-kb-sep" }),
+	table.insert(
+		children,
 		ui.row({
 			key = "menu-kb-footer",
 			align = "center",
 			justify = "space-between",
 			gap = 8,
+			padding = { top = 2 },
 		}, {
-			ui.text("Type to filter · ↑/↓ PgUp/PgDn navigate · Esc close", {
-				key = "menu-kb-hint",
-				color = "text.muted",
-				font_size = 11,
-				flex = 1,
-				wrap = true,
-			}),
-			ui.button({
-				key = "menu-kb-close-btn",
-				label = "Close",
-				variant = "ghost",
-				on_press = "cancel",
-			}),
-		}),
-	})
+			render_keycap_hint("menu-kb-hint", "Esc", "Close", keycap_radius),
+			render_outlined_button("menu-kb-close-btn", "Close", "cancel", button_radius),
+		})
+	)
+
+	return ui.col({
+		key = "menu-dialog-keybindings",
+		width = width,
+		padding = 4,
+		gap = 12,
+	}, children)
 end
 
-local function render_power_mode(state: DialogState, radius: number): ViewNode
+local function render_power_mode(state: DialogState, modal_ctx: any, corner_radius: number): ViewNode
+	local width = resolve_dialog_width(state.width, modal_ctx)
+	local narrow = width < 340
+	local row_radius = resolve_radius(corner_radius, 8)
+	local button_radius = resolve_radius(corner_radius, 6)
+	local keycap_radius = resolve_radius(corner_radius, 4)
+
 	local total = #state.power_items
 	local sel = if total > 0 then math.clamp(state.selected_index, 1, total) else 0
 	local row_nodes: { ViewNode } = {}
 
 	for idx, item in ipairs(state.power_items) do
+		if item.id == "reboot" and idx > 1 then
+			table.insert(
+				row_nodes,
+				ui.box({
+					key = "menu-power-group-sep",
+					padding = { v = 4 },
+				}, {
+					ui.separator({ key = "menu-power-sep-line" }),
+				})
+			)
+		end
+
 		local is_sel = idx == sel
 		local icon_color = if not item.available
 			then "text.muted"
-			elseif item.destructive and is_sel then "danger"
-			elseif is_sel then "accent"
-			else "text.strong"
+			elseif is_sel then "text.strong"
+			else "text.base"
 		local item_weight: FontWeight = if is_sel then "semibold" else "normal"
 		local press_action: ActionRef? = if item.available then ui.action("select_row", { index = idx }) else nil
+
+		local text_children: { ViewNode } = {
+			ui.text(item.label, {
+				key = "menu-power-label:" .. item.id,
+				color = if not item.available
+					then "text.muted"
+					elseif is_sel then "text.strong"
+					else "text.base",
+				font_size = 13,
+				font_weight = item_weight,
+				ellipsize = true,
+			}),
+		}
+		if item.subtext ~= "" then
+			table.insert(
+				text_children,
+				ui.text(item.subtext, {
+					key = "menu-power-subtext:" .. item.id,
+					color = if is_sel then "text.base" else "text.muted",
+					font_size = 11,
+					ellipsize = true,
+				})
+			)
+		end
+
+		local row_children: { ViewNode } = {
+			ui.row({
+				key = "menu-power-icon:" .. item.id,
+				width = 20,
+				align = "center",
+				justify = "center",
+			}, {
+				ui.icon({
+					name = item.icon,
+					size = 16,
+					color = icon_color,
+				}),
+			}),
+			ui.col({
+				key = "menu-power-text:" .. item.id,
+				flex = 1,
+				min_width = 0,
+				gap = 2,
+			}, text_children),
+		}
+		if is_sel and item.available then
+			table.insert(
+				row_children,
+				ui.icon({
+					key = "menu-power-enter:" .. item.id,
+					name = "corner-down-left",
+					size = 14,
+					color = "text.strong",
+				})
+			)
+		end
 
 		table.insert(
 			row_nodes,
 			ui.row({
 				key = "menu-power-row:" .. item.id,
-				bg = if is_sel then "surface.raised" else "transparent",
+				bg = if is_sel then "accent.bg" else "transparent",
 				border_color = if is_sel and item.available
-					then (if item.destructive then "danger" else "accent")
-					elseif is_sel then "border"
+					then "border.focus"
+					elseif is_sel then "text.muted"
 					else "transparent",
-				border_width = if is_sel then 1 else 0,
-				radius = math.min(radius, 8),
-				padding = { v = 9, h = 12 },
-				gap = 12,
+				border_width = if is_sel then 1.5 else 0,
+				radius = row_radius,
+				padding = { v = 10, h = 12 },
+				gap = 10,
 				align = "center",
 				opacity = if item.available then 1.0 else 0.45,
 				on_press = press_action,
-			}, {
-				leading_icon("menu-power-icon:" .. item.id, item.icon, 16, icon_color),
-				ui.col({
-					key = "menu-power-text:" .. item.id,
-					flex = 1,
-					gap = 2,
-				}, {
-					ui.text(item.label, {
-						key = "menu-power-label:" .. item.id,
-						color = if not item.available
-							then "text.muted"
-							elseif is_sel then "text.strong"
-							else "text",
-						font_size = 13,
-						font_weight = item_weight,
-					}),
-					ui.text(item.subtext, {
-						key = "menu-power-subtext:" .. item.id,
-						color = "text.muted",
-						font_size = 11,
-						ellipsize = true,
-					}),
-				}),
-			})
+			}, row_children)
 		)
 	end
 
-	return ui.col({
-		key = "menu-dialog-power",
-		width = state.width,
-		padding = 16,
-		gap = 10,
+	local hint_row = ui.row({
+		key = "menu-power-hint",
+		align = "center",
+		gap = 12,
 	}, {
-		ui.row({
-			key = "menu-power-header",
-			align = "center",
-			justify = "space-between",
+		render_keycap_hint("menu-power-hint-move", "↑↓", "Move", keycap_radius),
+		render_keycap_hint("menu-power-hint-enter", "Enter", "Continue", keycap_radius),
+	})
+	local cancel_btn = render_outlined_button("menu-power-cancel-btn", "Cancel", "cancel", button_radius)
+
+	local footer: ViewNode
+	if narrow then
+		footer = ui.col({
+			key = "menu-power-footer",
+			gap = 8,
+			padding = { top = 2 },
 		}, {
-			ui.text(state.prompt, {
-				key = "menu-power-title",
-				color = "text.strong",
-				font_size = 15,
-				font_weight = "semibold",
-			}),
-			ui.text("Session", {
-				key = "menu-power-subtitle",
-				color = "text.muted",
-				font_size = 11,
-			}),
-		}),
-		ui.col({
-			key = "menu-power-list",
-			gap = 4,
-		}, row_nodes),
-		ui.separator({ key = "menu-power-sep" }),
-		ui.row({
+			ui.row({
+				key = "menu-power-cancel-wrap",
+				justify = "end",
+				align = "center",
+			}, { cancel_btn }),
+			hint_row,
+		})
+	else
+		footer = ui.row({
 			key = "menu-power-footer",
 			align = "center",
 			justify = "space-between",
 			gap = 8,
-		}, {
-			ui.text("↑/↓ select · Enter continue · Esc cancel", {
-				key = "menu-power-hint",
-				color = "text.muted",
-				font_size = 11,
-				flex = 1,
-				wrap = true,
-			}),
-			ui.button({
-				key = "menu-power-cancel-btn",
-				label = "Cancel",
-				variant = "ghost",
-				on_press = "cancel",
-			}),
-		}),
+			padding = { top = 2 },
+		}, { hint_row, cancel_btn })
+	end
+
+	return ui.col({
+		key = "menu-dialog-power",
+		width = width,
+		padding = 4,
+		gap = 12,
+	}, {
+		render_header("menu-power", "power", state.prompt, nil),
+		ui.col({
+			key = "menu-power-list",
+			gap = 4,
+		}, row_nodes),
+		footer,
 	})
 end
 
@@ -2313,18 +2660,17 @@ function M.render_modal(state: DialogState, modal_ctx: any): ViewNode
 	local corner_radius: number = if type(modal_ctx) == "table" and type(modal_ctx.corner_radius) == "number"
 		then modal_ctx.corner_radius
 		else 12
-	local radius = math.min(math.max(0, corner_radius), 10)
 
 	if state.mode == "confirm" then
 		return Confirm.render(state.confirm, modal_ctx, state.width)
 	elseif state.mode == "power" then
-		return render_power_mode(state, radius)
+		return render_power_mode(state, modal_ctx, corner_radius)
 	elseif state.mode == "input" then
-		return render_input_mode(state, radius)
+		return render_input_mode(state, modal_ctx, corner_radius)
 	elseif state.mode == "keybindings" then
-		return render_keybindings_mode(state, radius)
+		return render_keybindings_mode(state, modal_ctx, corner_radius)
 	end
-	return render_select_mode(state, radius)
+	return render_select_mode(state, modal_ctx, corner_radius)
 end
 
 return M
