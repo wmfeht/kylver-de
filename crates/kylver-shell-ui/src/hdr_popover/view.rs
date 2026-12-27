@@ -34,18 +34,24 @@ fn scroll_body(content: El, body_max_h: f32) -> El {
         .child(content)
 }
 
-fn estimate_pinned_height(state: &HdrPopoverState, has_footer: bool) -> f32 {
-    let mut pinned = 28.0 + 34.0 + 68.0 + 42.0; // padding + header + summary + tabs
+fn estimate_pinned_height(state: &HdrPopoverState, has_footer: bool, font_scale: f32) -> f32 {
+    let scale = font_scale.max(1.0);
+    let mut pinned = 28.0 + 34.0 + 68.0 + 42.0;
     if state.snapshot.inherited_from_window_title.is_some() {
-        pinned += 22.0;
+        pinned += 22.0 * scale;
     }
     if state.snapshot.revert_pending.is_some() {
-        pinned += 76.0;
+        pinned += 76.0 * scale;
     }
     if has_footer {
-        pinned += 52.0;
+        pinned += 21.0 + 28.0 * scale + 6.0;
         if state.save_menu_open {
-            pinned += 156.0;
+            pinned += 27.0 + 146.0 * scale;
+            let all_enabled =
+                state.enabled_save_scopes().len() == super::state::HdrSaveScope::ALL.len();
+            if !all_enabled {
+                pinned += 30.0 * scale;
+            }
         }
         if matches!(
             state
@@ -56,7 +62,7 @@ fn estimate_pinned_height(state: &HdrPopoverState, has_footer: bool) -> f32 {
                 .as_str(),
             "wine" | "steam" | "electron"
         ) {
-            pinned += 22.0;
+            pinned += 22.0 * scale;
         }
     }
     pinned
@@ -110,7 +116,8 @@ pub(super) fn render_popover(state: &HdrPopoverState, _cx: &mut Cx<HdrPopoverSta
     let max_h = (state.viewport.1 - HDR_POPOVER_TOP_OFFSET_PX - HDR_POPOVER_MARGIN_PX).max(160.0);
     let has_footer = state.active_tab == HdrPopoverTab::Window
         && (state.snapshot.target_content_is_hdr || state.snapshot.output_hdr_enabled);
-    let body_max_h = (max_h - estimate_pinned_height(state, has_footer)).max(120.0);
+    let body_max_h =
+        (max_h - estimate_pinned_height(state, has_footer, style.font_scale)).max(120.0);
 
     let mut children = vec![
         header_bar(state, look, style),

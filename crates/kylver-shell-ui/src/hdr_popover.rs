@@ -5,11 +5,14 @@ mod controls;
 mod footer;
 mod hdr_view;
 mod output_view;
+mod save_colors;
 mod sdr_view;
 mod state;
 mod stepping;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_save_menu;
 mod view;
 
 use std::os::fd::BorrowedFd;
@@ -27,6 +30,7 @@ use rune::{Key, KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase};
 pub use self::state::{
     HDR_POPOVER_BASE_RADIUS_PX, HDR_POPOVER_CARD_WIDTH, HDR_POPOVER_MARGIN_PX,
     HDR_POPOVER_TOP_OFFSET_PX, HdrControlRow, HdrDockSide, HdrPopoverState, HdrPopoverTab,
+    HdrSaveScope,
 };
 
 pub const HDR_POPOVER_SLICES: &[ServiceSlice] = &[ServiceSlice::Theme, ServiceSlice::Compositor];
@@ -35,6 +39,12 @@ pub struct HdrPopoverSurface {
     inner: RunePanelComponent<HdrPopoverState>,
     dispatcher: ShellDispatcher,
     ab_space_held: bool,
+}
+
+#[derive(Clone, Copy)]
+struct KeyPress {
+    pressed: bool,
+    repeat: bool,
 }
 
 impl HdrPopoverSurface {
@@ -67,6 +77,39 @@ impl HdrPopoverSurface {
     #[must_use]
     pub const fn panel_id() -> &'static str {
         HDR_POPOVER_SURFACE_ID
+    }
+
+    fn handle_space_key(&mut self, key: KeyPress) -> bool {
+        if !self.ab_space_held && self.inner.ime_state().enabled {
+            return false;
+        }
+        if key.pressed && !key.repeat {
+            self.ab_space_held = true;
+            self.set_ab_compare(true);
+        } else if !key.pressed {
+            self.ab_space_held = false;
+            self.set_ab_compare(false);
+        }
+        true
+    }
+
+    fn handle_tab_key(
+        &mut self,
+        event: &KeyEvent,
+        key: KeyPress,
+        dispatcher: &ShellDispatcher,
+    ) -> bool {
+        if self.inner.ime_state().enabled {
+            return false;
+        }
+        if key.pressed {
+            let _ = self.inner.cpu_runtime_mut().update_state(|state, tx| {
+                let handled = state.handle_key(event, tx);
+                state.drain_actions(dispatcher);
+                handled
+            });
+        }
+        true
     }
 
     fn set_ab_compare(&mut self, bypass: bool) {
@@ -170,19 +213,11 @@ impl PanelDriver for HdrPopoverSurface {
         repeat: bool,
         dispatcher: &ShellDispatcher,
     ) -> bool {
-        // Intercept all Space events outside text inputs so holding Space engages live A/B
-        // comparison without triggering 25 Hz XKB repeat clicks on focused controls.
-        if matches!(&event.key, Key::Text(s) if s == " ") {
-            if !self.ab_space_held && self.inner.ime_state().enabled {
-                return self.inner.on_key(event, pressed, repeat, dispatcher);
-            }
-            if pressed && !repeat {
-                self.ab_space_held = true;
-                self.set_ab_compare(true);
-            } else if !pressed {
-                self.ab_space_held = false;
-                self.set_ab_compare(false);
-            }
+        let key = KeyPress { pressed, repeat };
+        if matches!(&event.key, Key::Text(s) if s == " ") && self.handle_space_key(key) {
+            return true;
+        }
+        if event.key == Key::Tab && self.handle_tab_key(&event, key, dispatcher) {
             return true;
         }
         self.inner.on_key(event, pressed, repeat, dispatcher)

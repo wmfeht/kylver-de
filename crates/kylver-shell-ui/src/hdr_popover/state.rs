@@ -16,8 +16,71 @@ pub const HDR_POPOVER_MARGIN_PX: f32 = 16.0;
 pub const HDR_POPOVER_TOP_OFFSET_PX: f32 = 44.0;
 pub const HDR_POPOVER_BASE_RADIUS_PX: f32 = 14.0;
 pub(super) const HDR_BODY_SCROLL_KEY: &str = "hdr-popover-body-scroll";
+pub(super) const SAVE_TOGGLE_KEY: &str = "hdr-btn-save-toggle";
+pub(super) const SAVE_MENU_KEY: &str = "hdr-save-menu";
 const SLIDER_TRACK_HORIZONTAL_INSET_PX: f32 = 2.0 * (14.0 + 1.0 + 4.0 + 1.0);
 const MIN_SLIDER_TRACK_WIDTH: f32 = 60.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdrSaveScope {
+    AppGlobal,
+    AppOutput,
+    WindowGlobal,
+    WindowOutput,
+}
+
+impl HdrSaveScope {
+    pub const ALL: [Self; 4] = [
+        Self::AppGlobal,
+        Self::AppOutput,
+        Self::WindowGlobal,
+        Self::WindowOutput,
+    ];
+
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::AppGlobal => "hdr-save-app-global",
+            Self::AppOutput => "hdr-save-app-output",
+            Self::WindowGlobal => "hdr-save-win-global",
+            Self::WindowOutput => "hdr-save-win-output",
+        }
+    }
+
+    #[must_use]
+    pub const fn scope_arg(self) -> &'static str {
+        match self {
+            Self::AppGlobal | Self::AppOutput => "app",
+            Self::WindowGlobal | Self::WindowOutput => "window",
+        }
+    }
+
+    #[must_use]
+    pub const fn output_scoped(self) -> bool {
+        matches!(self, Self::AppOutput | Self::WindowOutput)
+    }
+
+    #[must_use]
+    pub const fn target_label(self) -> &'static str {
+        match self {
+            Self::AppGlobal | Self::AppOutput => "App",
+            Self::WindowGlobal | Self::WindowOutput => "Window",
+        }
+    }
+
+    #[must_use]
+    pub const fn monitor_label(self) -> &'static str {
+        match self {
+            Self::AppGlobal | Self::WindowGlobal => "All Monitors",
+            Self::AppOutput | Self::WindowOutput => "This Monitor",
+        }
+    }
+
+    #[must_use]
+    pub fn a11y_label(self) -> String {
+        format!("{} — {}", self.target_label(), self.monitor_label())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HdrPopoverTab {
@@ -84,6 +147,8 @@ pub struct HdrPopoverState {
     pub dock_side: HdrDockSide,
     pub advanced_expanded: bool,
     pub save_menu_open: bool,
+    pub save_menu_focused_scope: Option<HdrSaveScope>,
+    pub save_button_focused: bool,
     pub window_closed_notice: bool,
     pub focused_row: Option<HdrControlRow>,
     pub measured_card_rect: Option<[f32; 4]>,
@@ -101,6 +166,8 @@ impl Default for HdrPopoverState {
             dock_side: HdrDockSide::Right,
             advanced_expanded: false,
             save_menu_open: false,
+            save_menu_focused_scope: None,
+            save_button_focused: false,
             window_closed_notice: false,
             focused_row: None,
             measured_card_rect: None,
@@ -201,7 +268,7 @@ impl HdrPopoverState {
 
     pub(super) fn apply_open_command(&mut self, target_window_id: Option<u64>, output_name: &str) {
         self.window_closed_notice = false;
-        self.save_menu_open = false;
+        self.clear_save_menu_state();
         self.measured_card_rect = None;
         self.snapshot.target_window_id = target_window_id;
         if !output_name.is_empty() {
@@ -222,13 +289,13 @@ impl HdrPopoverState {
         if target_closed {
             self.active_tab = HdrPopoverTab::Output;
             self.window_closed_notice = true;
-            self.save_menu_open = false;
+            self.clear_save_menu_state();
         } else if next.target_window_id.is_some() && target_changed {
             self.window_closed_notice = false;
         }
         if next.target_window_id.is_none() {
             self.active_tab = HdrPopoverTab::Output;
-            self.save_menu_open = false;
+            self.clear_save_menu_state();
         }
         let layout_changed = self.layout_differs(&next);
         self.snapshot = next;
@@ -236,6 +303,7 @@ impl HdrPopoverState {
             self.measured_card_rect = None;
         }
         self.sync_focused_row();
+        self.sync_save_menu_focus();
     }
 
     fn layout_differs(&self, next: &HdrPopoverStateSnapshot) -> bool {
@@ -290,7 +358,7 @@ impl HdrPopoverState {
         }
         if self.active_tab != tab {
             self.active_tab = tab;
-            self.save_menu_open = false;
+            self.clear_save_menu_state();
             self.measured_card_rect = None;
             self.focused_row = self.visible_rows().first().copied();
         }
@@ -328,13 +396,66 @@ impl HdrPopoverState {
         self.sync_focused_row();
     }
 
-    pub(super) fn toggle_save_menu(&mut self) {
-        self.save_menu_open = !self.save_menu_open;
+    pub(super) fn enabled_save_scopes(&self) -> Vec<HdrSaveScope> {
+        HdrSaveScope::ALL
+            .into_iter()
+            .filter(|scope| self.can_save_scope(scope.scope_arg(), scope.output_scoped()))
+            .collect()
+    }
+
+    pub(super) fn open_save_menu(&mut self, tx: &mut Tx) {
+        if self.snapshot.target_window_id.is_none() {
+            return;
+        }
+        self.save_menu_open = true;
+        self.save_button_focused = false;
+        self.save_menu_focused_scope = self.enabled_save_scopes().first().copied();
         self.measured_card_rect = None;
+        if let Some(scope) = self.save_menu_focused_scope {
+            tx.focus(scope.key(), true);
+        }
+    }
+
+    pub(super) fn close_save_menu_to_trigger(&mut self, tx: &mut Tx) {
+        self.save_menu_open = false;
+        self.save_menu_focused_scope = None;
+        self.save_button_focused = true;
+        self.measured_card_rect = None;
+        tx.focus(SAVE_TOGGLE_KEY, true);
+    }
+
+    pub(super) fn toggle_save_menu_with_tx(&mut self, tx: &mut Tx) {
+        if self.save_menu_open {
+            self.close_save_menu_to_trigger(tx);
+        } else {
+            self.open_save_menu(tx);
+        }
+    }
+
+    pub(super) fn clear_save_menu_state(&mut self) {
+        self.save_menu_open = false;
+        self.save_menu_focused_scope = None;
+        self.save_button_focused = false;
+    }
+
+    pub(super) fn sync_save_menu_focus(&mut self) {
+        if !self.save_menu_open {
+            self.save_menu_focused_scope = None;
+            return;
+        }
+        let enabled = self.enabled_save_scopes();
+        if enabled.is_empty() {
+            self.save_menu_focused_scope = None;
+        } else if self
+            .save_menu_focused_scope
+            .is_none_or(|scope| !enabled.contains(&scope))
+        {
+            self.save_menu_focused_scope = enabled.first().copied();
+        }
     }
 
     pub(super) fn request_close(&mut self) {
-        self.save_menu_open = false;
+        self.clear_save_menu_state();
         let _ = self.set_ab_bypass(false);
         self.push_action(ShellAction::HidePanel(HDR_POPOVER_SURFACE_ID.to_owned()));
     }
@@ -365,6 +486,12 @@ impl HdrPopoverState {
     }
 
     pub(super) fn handle_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.save_menu_open {
+            return self.handle_save_menu_key(&event.key, event.mods, tx);
+        }
+        if self.save_button_focused && self.handle_save_button_key(&event.key, event.mods, tx) {
+            return true;
+        }
         if self.handle_navigation_key(&event.key, event.mods, tx) {
             return true;
         }
@@ -379,6 +506,81 @@ impl HdrPopoverState {
             Key::Text(s) => self.handle_text_shortcut(s, event.mods),
             _ => false,
         }
+    }
+
+    fn handle_save_menu_key(&mut self, key: &Key, mods: rune::Mods, tx: &mut Tx) -> bool {
+        match key {
+            Key::Escape => {
+                self.close_save_menu_to_trigger(tx);
+                true
+            }
+            Key::Up => {
+                self.move_save_menu_focus(-1, tx);
+                true
+            }
+            Key::Down => {
+                self.move_save_menu_focus(1, tx);
+                true
+            }
+            Key::Tab => {
+                let delta = if mods.shift { -1 } else { 1 };
+                self.move_save_menu_focus(delta, tx);
+                true
+            }
+            Key::Enter => {
+                if let Some(scope) = self.save_menu_focused_scope {
+                    let _ = self.save_window_hdr(scope.scope_arg(), scope.output_scoped());
+                }
+                true
+            }
+            Key::Left | Key::Right | Key::Backspace | Key::Delete => true,
+            _ => false,
+        }
+    }
+
+    fn handle_save_button_key(&mut self, key: &Key, mods: rune::Mods, tx: &mut Tx) -> bool {
+        match key {
+            Key::Enter => {
+                self.open_save_menu(tx);
+                true
+            }
+            Key::Up => {
+                self.save_button_focused = false;
+                self.move_focus_and_reveal(-1, tx)
+            }
+            Key::Down => {
+                self.save_button_focused = false;
+                self.move_focus_and_reveal(1, tx)
+            }
+            Key::Tab => {
+                self.save_button_focused = false;
+                self.toggle_tab_and_reveal(tx)
+            }
+            Key::Escape => {
+                self.request_close();
+                true
+            }
+            Key::Command(ch) => self.handle_command_shortcut(*ch),
+            Key::Text(s) => self.handle_text_shortcut(s, mods),
+            _ => false,
+        }
+    }
+
+    fn move_save_menu_focus(&mut self, delta: isize, tx: &mut Tx) {
+        let enabled = self.enabled_save_scopes();
+        if enabled.is_empty() {
+            self.save_menu_focused_scope = None;
+            return;
+        }
+        let current = self
+            .save_menu_focused_scope
+            .and_then(|s| enabled.iter().position(|&item| item == s))
+            .unwrap_or(0);
+        let len = enabled.len() as isize;
+        let next = (current as isize + delta).rem_euclid(len) as usize;
+        let target = enabled[next];
+        self.save_menu_focused_scope = Some(target);
+        tx.focus(target.key(), true);
     }
 
     fn handle_navigation_key(&mut self, key: &Key, mods: rune::Mods, tx: &mut Tx) -> bool {
@@ -574,7 +776,7 @@ impl HdrPopoverState {
             }
         };
         if self.save_menu_open {
-            h += 140.0;
+            h += 184.0;
         }
         h
     }

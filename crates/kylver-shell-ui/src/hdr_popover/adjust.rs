@@ -231,7 +231,7 @@ impl HdrPopoverState {
         if delete_saved && !self.snapshot.can_delete_saved_rule {
             return false;
         }
-        self.save_menu_open = false;
+        self.clear_save_menu_state();
         self.push_action(ShellAction::ResetWindowHdr {
             window_id,
             delete_saved,
@@ -269,7 +269,8 @@ impl HdrPopoverState {
             }
             _ => self.snapshot.target_app_id.clone(),
         };
-        self.save_menu_open = false;
+        self.clear_save_menu_state();
+        self.measured_card_rect = None;
         self.push_action(ShellAction::SaveWindowHdr {
             window_id,
             scope: scope.to_owned(),
