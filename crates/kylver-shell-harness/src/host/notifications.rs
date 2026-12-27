@@ -59,7 +59,23 @@ fn large_type_standby_and_muted_apps_leave_history_scrollable() {
         .expect("large type");
     assert!(shell.hub().notifications().set_app_muted("Mail", true));
     shell.settle();
-    assert!(shell.click_extension("kylver.notifications"));
+    if !shell.click_extension("kylver.notifications") {
+        assert!(shell.click_key("bar-overflow-btn"));
+        shell.settle();
+        let [sx, sy, sw, sh] = element(&shell, "luau-panel-scroll:kylver.bar-overflow").rect;
+        for _ in 0..20 {
+            let item = element(&shell, "bar-overflow-item:kylver.notifications").rect;
+            let mid_y = item[1] + item[3] * 0.5;
+            if mid_y >= sy && mid_y <= sy + sh {
+                break;
+            }
+            let dy = if mid_y > sy + sh { -80.0 } else { 80.0 };
+            shell.scroll_point(sx + sw / 2.0, sy + sh / 2.0, 0.0, dy);
+            shell.settle();
+        }
+        assert!(shell.click_key("bar-overflow-item:kylver.notifications"));
+        shell.settle();
+    }
     let [x, y, w, h] = control(&shell, "panel_scroll").rect;
     assert_eq!(element(&shell, "harness-bar-layer").rect[3], 60.0);
     assert!(h >= 60.0, "history height: {h}");

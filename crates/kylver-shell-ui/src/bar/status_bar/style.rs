@@ -51,7 +51,9 @@ impl BarRenderCtx<'_> {
     fn is_narrow(&self, bar_width: f32, font_scale: f32, workspace_count: usize) -> bool {
         let has_ext =
             self.params.right_indicators.is_some() || self.params.zone_indicators.is_some();
-        has_ext && bar_width < 1120.0 * font_scale && self.needs_indicator_space(workspace_count)
+        has_ext
+            && (bar_width < 960.0 * font_scale
+                || (bar_width < 1120.0 * font_scale && self.needs_indicator_space(workspace_count)))
     }
 
     fn bar_width(&self) -> f32 {
@@ -73,10 +75,24 @@ impl BarRenderCtx<'_> {
         workspace_count > 5 || ctx.snapshot.capture.status.recording || focused_floating
     }
 
+    pub(super) fn notch_width(&self) -> f32 {
+        let bar_cfg = &self.ctx.snapshot.config.bar;
+        self.params
+            .notch
+            .filter(|_| bar_cfg.display_cutouts_enabled)
+            .filter(|n| {
+                self.params.edge == kylver_shell_core::BarEdge::Top
+                    && n.edge == kylver_shell_core::BarEdge::Top
+                    && n.effective_floor() > 0.0
+            })
+            .map_or(0.0, |n| n.width.max(0.0))
+    }
+
     pub(super) fn options(&self) -> FiveZoneBarOptions<'_> {
         let (ctx, look, params) = (self.ctx, self.look, self.params);
         let floating = ctx.snapshot.config.bar.floating;
         let bar_cfg = &ctx.snapshot.config.bar;
+        let active_notch = params.notch.filter(|_| bar_cfg.display_cutouts_enabled);
         let bar_fx = look.effects.for_bar();
         let shadow_bleed = look.bar_shadow_bleed_px(
             floating,
@@ -101,6 +117,7 @@ impl BarRenderCtx<'_> {
             floating,
             center_beside_right: false,
             notch_floor: None,
+            notch_width: self.notch_width(),
             item_gap: 4.0 * params.metrics.font_scale,
             effects: Some(bar_fx),
             shadow_bleed: bleed_insets.inward,
@@ -108,6 +125,6 @@ impl BarRenderCtx<'_> {
             shadow_bleed_side: bleed_insets.side,
             show_border: bar_fx.bar_border,
         }
-        .with_notch(params.notch)
+        .with_notch(active_notch)
     }
 }

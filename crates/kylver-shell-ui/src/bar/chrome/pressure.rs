@@ -23,6 +23,7 @@ pub struct PressureBudget {
     pub recording_active: bool,
     pub reserved: f32,
     pub active_window_width: f32,
+    pub notch_width: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -66,7 +67,7 @@ pub fn estimate_widget_width(id: &str, recording_active: bool, font_scale: f32) 
 
 #[must_use]
 pub fn compute_pressure_plan(budget: &PressureBudget, items: &[PressureItem]) -> PressurePlan {
-    if !positive_finite(budget.available) || !needs_recording_protection(budget, items) {
+    if !positive_finite(budget.available) {
         return PressurePlan::default();
     }
 
@@ -83,10 +84,6 @@ pub fn compute_pressure_plan(budget: &PressureBudget, items: &[PressureItem]) ->
     state.plan
 }
 
-fn needs_recording_protection(budget: &PressureBudget, items: &[PressureItem]) -> bool {
-    budget.recording_active && items.iter().any(|item| item.id == "kylver.capture")
-}
-
 struct Planner<'a> {
     budget: &'a PressureBudget,
     items: &'a [PressureItem],
@@ -96,24 +93,51 @@ struct Planner<'a> {
     compact_cap: f32,
 }
 
+#[derive(Clone, Copy)]
+enum LayoutPass {
+    Base,
+    WithOverflow,
+}
+
+impl LayoutPass {
+    const fn has_overflow(self) -> bool {
+        matches!(self, Self::WithOverflow)
+    }
+}
+
 impl Planner<'_> {
     fn solve(&mut self) {
-        if self.fits(false) {
+        if self.fits(LayoutPass::Base) {
             return;
         }
         self.hide_active_window();
-        if self.fits(false) || self.try_fit_media(false) {
+        if self.fits(LayoutPass::Base) || self.try_fit_media(LayoutPass::Base) {
             return;
         }
         self.try_compact_capture();
-        if self.fits(false) || self.try_fit_media(false) {
+        if self.fits(LayoutPass::Base) || self.try_fit_media(LayoutPass::Base) {
             return;
         }
         self.displace_until_fit();
     }
 
-    fn fits(&self, include_overflow: bool) -> bool {
-        self.total(include_overflow) <= self.budget.available
+    fn effective_available(&self) -> f32 {
+        (self.budget.available - finite_non_neg(self.budget.notch_width)).max(0.0)
+    }
+
+    fn fits(&self, pass: LayoutPass) -> bool {
+        self.excess(pass) <= 0.0
+    }
+
+    fn excess(&self, pass: LayoutPass) -> f32 {
+        let total_excess = self.total(pass) - self.effective_available();
+        if positive_finite(self.budget.notch_width) {
+            let right_lane = (self.effective_available() * 0.5).max(0.0);
+            let right_excess = self.right_zone_total(pass) - right_lane;
+            total_excess.max(right_excess)
+        } else {
+            total_excess
+        }
     }
 
     fn hide_active_window(&mut self) {
@@ -135,14 +159,14 @@ impl Planner<'_> {
         }
     }
 
-    fn try_fit_media(&mut self, with_overflow: bool) -> bool {
+    fn try_fit_media(&mut self, pass: LayoutPass) -> bool {
         let Some(media_w) = self.visible_right_media_width() else {
             return false;
         };
         let min_w = self.min_media.min(media_w);
         let prev = self.plan.media_max_width;
         self.plan.media_max_width = None;
-        let excess = self.total(with_overflow) - self.budget.available;
+        let excess = self.excess(pass);
         if excess <= 0.0 {
             return true;
         }
@@ -169,7 +193,7 @@ impl Planner<'_> {
 
         for (_, _, item) in candidates {
             self.hide_item(&item.id);
-            if self.fits(true) || self.try_fit_media(true) {
+            if self.fits(LayoutPass::WithOverflow) || self.try_fit_media(LayoutPass::WithOverflow) {
                 return;
             }
         }
@@ -193,7 +217,7 @@ impl Planner<'_> {
             .map(|item| item.width)
     }
 
-    fn total(&self, include_overflow: bool) -> f32 {
+    fn total(&self, pass: LayoutPass) -> f32 {
         let mut zone_counts = [0usize; 5];
         let mut sum = self.base_width();
         for item in self.items {
@@ -203,11 +227,28 @@ impl Planner<'_> {
             zone_counts[zone_index(item.zone)] += 1;
             sum += self.effective_width(item);
         }
-        if include_overflow {
+        if pass.has_overflow() {
             zone_counts[zone_index(BarZone::Right)] += 1;
             sum += finite_non_neg(self.budget.overflow_slot);
         }
-        sum + gap_overhead(zone_counts, finite_non_neg(self.budget.gap))
+        sum + gap_overhead(zone_counts, finite_non_neg(self.budget.gap), pass)
+    }
+
+    fn right_zone_total(&self, pass: LayoutPass) -> f32 {
+        let mut count = 0usize;
+        let mut sum = 0.0;
+        for item in self.items {
+            if item.zone != BarZone::Right || self.hidden.contains(&item.id) {
+                continue;
+            }
+            count += 1;
+            sum += self.effective_width(item);
+        }
+        if pass.has_overflow() {
+            count += 1;
+            sum += finite_non_neg(self.budget.overflow_slot);
+        }
+        sum + count.saturating_sub(1) as f32 * finite_non_neg(self.budget.gap)
     }
 
     fn base_width(&self) -> f32 {
@@ -235,11 +276,18 @@ fn is_right_media(item: &PressureItem) -> bool {
     item.id == "kylver.media" && item.zone == BarZone::Right
 }
 
-fn gap_overhead(zone_counts: [usize; 5], gap: f32) -> f32 {
-    zone_counts
+fn gap_overhead(zone_counts: [usize; 5], gap: f32, pass: LayoutPass) -> f32 {
+    let intra: usize = zone_counts
         .into_iter()
-        .map(|count| count.saturating_sub(1) as f32 * gap)
-        .sum()
+        .map(|count| count.saturating_sub(1))
+        .sum();
+    let inter = if pass.has_overflow() {
+        let non_empty = zone_counts.into_iter().filter(|&count| count > 0).count();
+        non_empty.saturating_sub(1) as f32 * gap * 1.5
+    } else {
+        0.0
+    };
+    intra as f32 * gap + inter
 }
 
 fn overflow_rank(item: &PressureItem, recording_active: bool) -> Option<u8> {
@@ -329,6 +377,7 @@ mod tests {
             recording_active: true,
             reserved: 0.0,
             active_window_width: 0.0,
+            notch_width: 0.0,
         }
     }
 
@@ -401,25 +450,81 @@ mod tests {
     }
 
     #[test]
-    fn layout_without_active_recording_control_leaves_existing_flex_layout_alone() {
-        let items = vec![
-            item("kylver.workspaces", BarZone::Left, 264.0),
-            item("kylver.media", BarZone::CenterBegin, 204.0),
-            item("kylver.clock", BarZone::Center, 118.0),
-            item("kylver.indicators", BarZone::CenterEnd, 94.0),
-            item("kylver.power", BarZone::Right, 52.0),
-        ];
-        assert_eq!(
-            compute_pressure_plan(&budget(664.0), &items),
-            PressurePlan::default()
-        );
-
-        let mut idle = budget(800.0);
+    fn idle_bar_under_pressure_still_protects_essential_widgets() {
+        let mut idle = budget(784.0);
         idle.recording_active = false;
-        assert_eq!(
-            compute_pressure_plan(&idle, &stress_items()),
-            PressurePlan::default()
+        let plan = compute_pressure_plan(&idle, &stress_items());
+        assert!(!plan.compact_capture);
+        assert_visible(&plan, &["kylver.workspaces", "kylver.clock"]);
+        assert_hidden(&plan, &["kylver.perf", "kylver.media"]);
+    }
+
+    #[test]
+    fn narrow_640_bar_protects_essentials_and_overflows_secondary_items() {
+        let mut items = stress_items();
+        if let Some(ws) = items.iter_mut().find(|it| it.id == "kylver.workspaces") {
+            ws.width = 154.0;
+        }
+        let plan = compute_pressure_plan(&budget(624.0), &items);
+        assert!(plan.compact_capture);
+        assert_visible(
+            &plan,
+            &[
+                "kylver.workspaces",
+                "kylver.clock",
+                "kylver.capture",
+                "kylver.audio",
+                "kylver.network",
+                "kylver.power",
+            ],
         );
+        assert_hidden(
+            &plan,
+            &[
+                "kylver.perf",
+                "kylver.media",
+                "kylver.indicators",
+                "kylver.stay-awake",
+                "kylver.tray",
+                "kylver.keyboard-layout",
+                "kylver.bluetooth",
+                "kylver.monitor",
+            ],
+        );
+    }
+
+    #[test]
+    fn notch_exclusion_routes_overflow_around_cutout() {
+        let mut b = budget(1424.0);
+        b.notch_width = 220.0;
+        let plan = compute_pressure_plan(&b, &stress_items());
+        assert_visible(
+            &plan,
+            &["kylver.workspaces", "kylver.clock", "kylver.capture"],
+        );
+        assert!(
+            plan.media_max_width.is_some() || !plan.hidden.is_empty(),
+            "notch exclusion should constrain media or overflow items: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn scaled_text_increases_pressure_and_keeps_clock_visible() {
+        let mut b = budget(1008.0);
+        b.font_scale = 1.25;
+        let items: Vec<PressureItem> = stress_items()
+            .into_iter()
+            .map(|it| PressureItem {
+                width: it.width * 1.25,
+                ..it
+            })
+            .collect();
+        let plan = compute_pressure_plan(&b, &items);
+        assert_visible(
+            &plan,
+            &["kylver.workspaces", "kylver.clock", "kylver.capture"],
+        );
+        assert_hidden(&plan, &["kylver.perf", "kylver.media", "kylver.indicators"]);
     }
 
     #[test]

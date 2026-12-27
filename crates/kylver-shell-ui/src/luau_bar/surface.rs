@@ -44,6 +44,13 @@ impl ShellComponent for LuauStatusBar {
         let look = crate::look_from_snapshot(&ctx.snapshot);
         let bar_cfg = &ctx.snapshot.config.bar;
         let edge = bar_cfg.position;
+        let active_notch = self
+            .notch
+            .as_ref()
+            .filter(|_| bar_cfg.display_cutouts_enabled);
+        let notch_width = active_notch
+            .filter(|n| edge == BarEdge::Top && n.edge == BarEdge::Top && n.effective_floor() > 0.0)
+            .map_or(0.0, |n| n.width.max(0.0));
         let metrics = BarMetrics::from_look(&look).with_height_scale(bar_cfg.bar_height_scale);
         let zones = self
             .composer
@@ -54,6 +61,7 @@ impl ShellComponent for LuauStatusBar {
                 metrics,
                 has_builtin_launcher: false,
                 active_window_width: 0.0,
+                notch_width,
             })
             .slots;
 
@@ -88,7 +96,8 @@ impl ShellComponent for LuauStatusBar {
                 shadow_bleed_side: bleed_insets.side,
                 show_border: bar_fx.bar_border,
                 ..FiveZoneBarOptions::default()
-            },
+            }
+            .with_notch(active_notch),
             zones,
             &look,
         )

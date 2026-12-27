@@ -56,7 +56,7 @@ pub struct ZoneIndicatorsBatch {
 }
 
 pub type ZoneIndicatorsHook = Arc<
-    dyn Fn(&SurfaceContext, &KylverLook, BarEdge, BarMetrics, f32) -> ZoneIndicatorsBatch
+    dyn Fn(&SurfaceContext, &KylverLook, BarEdge, BarMetrics, f32, f32) -> ZoneIndicatorsBatch
         + Send
         + Sync,
 >;

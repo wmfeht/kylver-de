@@ -33,11 +33,14 @@ pub struct OverflowButtonCtx<'a> {
     pub look: &'a KylverLook,
     pub anchors: Arc<BarAnchorRegistry>,
     pub popups: Option<Arc<Mutex<PopupCoordinator>>>,
+    pub overflow: Option<super::BarOverflowRegistry>,
     pub dispatcher: ShellDispatcher,
 }
 
 pub fn render_overflow_button<S: LuauHostTarget>(ctx: OverflowButtonCtx<'_>) -> El {
     let label = format!("Show {} more bar items", ctx.count);
+    let mut metrics = ctx.metrics;
+    metrics.corner_radius = ctx.look.round(4.0).min(8.0);
     let spec = BarIconButtonSpec {
         key: BAR_OVERFLOW_BUTTON_KEY,
         a11y_label: &label,
@@ -47,7 +50,7 @@ pub fn render_overflow_button<S: LuauHostTarget>(ctx: OverflowButtonCtx<'_>) -> 
         active: ctx.active,
         icon_color: None,
         accent_color: None,
-        metrics: ctx.metrics,
+        metrics,
     };
     let target = OverflowTarget {
         monitor_name: ctx.monitor_name,
@@ -56,12 +59,22 @@ pub fn render_overflow_button<S: LuauHostTarget>(ctx: OverflowButtonCtx<'_>) -> 
         bar_edge: ctx.edge,
         bar_thickness: ctx.bar_thickness,
     };
-    let button = bar_icon_button_el(spec, ctx.look);
+    let button = bar_icon_button_el(spec, ctx.look).focusable(true);
+    let button = if ctx.active {
+        button.no_focus_ring()
+    } else {
+        button.focus_ring(2.0, -2.0, ctx.look.kit.c.border_focus)
+    };
     let button = attach_toggle_handler::<S>(
         button,
         &target,
         ctx.floating_margins,
-        (ctx.anchors.clone(), ctx.popups, ctx.dispatcher),
+        ToggleWiring {
+            anchors: ctx.anchors.clone(),
+            popups: ctx.popups,
+            overflow: ctx.overflow,
+            dispatcher: ctx.dispatcher,
+        },
     );
     attach_overflow_anchor::<S>(
         button,
@@ -71,19 +84,30 @@ pub fn render_overflow_button<S: LuauHostTarget>(ctx: OverflowButtonCtx<'_>) -> 
     )
 }
 
+struct ToggleWiring {
+    anchors: Arc<BarAnchorRegistry>,
+    popups: Option<Arc<Mutex<PopupCoordinator>>>,
+    overflow: Option<super::BarOverflowRegistry>,
+    dispatcher: ShellDispatcher,
+}
+
 fn attach_toggle_handler<S: LuauHostTarget>(
     button: El,
     target: &OverflowTarget,
     floating_margins: Option<(f32, f32)>,
-    wiring: (
-        Arc<BarAnchorRegistry>,
-        Option<Arc<Mutex<PopupCoordinator>>>,
-        ShellDispatcher,
-    ),
+    wiring: ToggleWiring,
 ) -> El {
-    let (anchors, popups, dispatcher) = wiring;
+    let ToggleWiring {
+        anchors,
+        popups,
+        overflow,
+        dispatcher,
+    } = wiring;
     let target = target.clone();
     button.on_press(move |_state: &mut S| {
+        if let Some(reg) = overflow.as_ref() {
+            reg.reset_menu_focus(&target.monitor_name);
+        }
         if let Some(popups) = popups.as_ref() {
             toggle_overflow_popup(&target, floating_margins, &anchors, popups);
             dispatcher.dispatch(popout_action(popups));
@@ -143,7 +167,7 @@ fn toggle_overflow_popup(
     let spec = target.card_spec(
         BAR_OVERFLOW_OWNER_ID,
         (
-            (280.0, 260.0),
+            (320.0, 380.0),
             clearance_from_edge(target.bar_edge, target.bar_thickness, floating_margins),
         ),
         anchors,

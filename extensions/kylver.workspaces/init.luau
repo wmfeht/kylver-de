@@ -549,6 +549,52 @@ local function render_slot(slot: DisplaySlot, width: number, height: number, mon
 	})
 end
 
+local COMPACT_BAR_WIDTH = 720
+local COMPACT_VISIBLE_SLOTS = 5
+
+local function compact_slots_for_bar(
+	slots: { DisplaySlot },
+	ctx: MonitorCtx
+): ({ DisplaySlot }, DisplaySlot?)
+	local font_scale = if type(ctx.font_scale) == "number" and ctx.font_scale > 0
+		then ctx.font_scale
+		else 1.0
+	if ctx.vertical == true or #slots <= COMPACT_VISIBLE_SLOTS then
+		return slots, nil
+	end
+	if type(ctx.width) ~= "number" or ctx.width <= 0 or ctx.width > COMPACT_BAR_WIDTH * font_scale then
+		return slots, nil
+	end
+	local visible: { DisplaySlot } = {}
+	local active_slot: DisplaySlot? = nil
+	local active_visible = false
+	for idx, slot in ipairs(slots) do
+		if idx <= COMPACT_VISIBLE_SLOTS then
+			table.insert(visible, slot)
+			if slot.active then
+				active_visible = true
+			end
+		elseif slot.active then
+			active_slot = slot
+		end
+	end
+	if not active_visible and active_slot ~= nil then
+		visible[COMPACT_VISIBLE_SLOTS] = active_slot
+	end
+	local shown_ids: { [number]: boolean } = {}
+	for _, slot in ipairs(visible) do
+		shown_ids[slot.id] = true
+	end
+	local first_hidden: DisplaySlot? = nil
+	for _, slot in ipairs(slots) do
+		if not shown_ids[slot.id] then
+			first_hidden = slot
+			break
+		end
+	end
+	return visible, first_hidden
+end
+
 function M.render_bar(state: WorkspacesState, monitor_ctx: MonitorCtx): ViewNode
 	local monitor_name = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
 		then monitor_ctx.monitor_name
@@ -558,8 +604,12 @@ function M.render_bar(state: WorkspacesState, monitor_ctx: MonitorCtx): ViewNode
 		then monitor_ctx.bar_thickness
 		else 28
 
-	local slots = compute_display_slots(state, monitor_name)
-	local extent, labeled = slot_metrics(monitor_ctx, #slots, state.config.show_layout_badge)
+	local all_slots = compute_display_slots(state, monitor_name)
+	local slots, first_hidden = compact_slots_for_bar(all_slots, monitor_ctx)
+	local hidden_count = #all_slots - #slots
+	local compact_badge = hidden_count > 0
+	local show_layout_badge = state.config.show_layout_badge and not compact_badge
+	local extent, labeled = slot_metrics(monitor_ctx, #slots, show_layout_badge or compact_badge)
 	local width = if vertical then bar_thickness else extent
 	local height = if vertical then extent else bar_thickness
 	local children: { ViewNode } = {}
@@ -568,7 +618,25 @@ function M.render_bar(state: WorkspacesState, monitor_ctx: MonitorCtx): ViewNode
 		table.insert(children, render_slot(slot, width, height, monitor_name))
 	end
 
-	if state.config.show_layout_badge then
+	if compact_badge and first_hidden ~= nil then
+		table.insert(
+			children,
+			ui.bar_icon_button({
+				key = "ws-overflow-badge",
+				label = "+" .. tostring(hidden_count),
+				slot = "status",
+				active = false,
+				opacity = 0.9,
+				padding = { v = 0, h = 4 },
+				radius = 4,
+				height = height,
+				tooltip = tostring(hidden_count) .. " more workspaces (click to switch to " .. first_hidden.label .. ")",
+				on_press = ui.action("switch_workspace", { id = first_hidden.id, monitor = monitor_name }),
+			})
+		)
+	end
+
+	if show_layout_badge then
 		local active_layout = monitor_layout(state, monitor_name)
 		table.insert(
 			children,

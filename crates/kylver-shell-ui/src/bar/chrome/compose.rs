@@ -23,6 +23,7 @@ pub fn compose_five_zone_bar(
         gap,
         margin,
         slot: options.metrics.status_slot,
+        notch_width: finite_non_neg(options.notch_width),
     };
     let bar = tracks.layout(zones, thickness, options.center_beside_right);
     // Land bar layout shifts (clock ticks, window title changes, workspace badges, output
@@ -47,6 +48,55 @@ struct Tracks<'a> {
     gap: f32,
     margin: f32,
     slot: f32,
+    notch_width: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NotchLane {
+    RightOfNotch,
+    LeftOfNotch { leading_pad: f32, cb_cap: f32 },
+}
+
+struct NotchLaneQuery {
+    bar_span: f32,
+    margin: f32,
+    left_w: f32,
+    right_w: f32,
+    gap: f32,
+    notch_width: f32,
+    cluster: [f32; 3],
+}
+
+fn resolve_notch_lane(q: NotchLaneQuery) -> Option<NotchLane> {
+    if q.bar_span <= 0.0 || q.notch_width <= 0.0 {
+        return None;
+    }
+    let [cb_w, center_w, ce_w] = q.cluster;
+    let notch_start = ((q.bar_span - q.notch_width) * 0.5).max(0.0);
+    let notch_end = (notch_start + q.notch_width).min(q.bar_span);
+    let right_start = (q.bar_span - q.margin - q.right_w).max(0.0);
+    let trailing_gaps = 2.0 * q.gap;
+    let cluster_w = cb_w + center_w + ce_w + trailing_gaps;
+    let right_lane = (right_start - notch_end - q.gap).max(0.0);
+    if cluster_w <= right_lane {
+        return Some(NotchLane::RightOfNotch);
+    }
+    let left_start = q.margin + q.left_w;
+    let left_lane = (notch_start - left_start - q.gap).max(0.0);
+    if center_w + ce_w + trailing_gaps <= left_lane {
+        let usable = (left_lane - trailing_gaps).max(0.0);
+        let cb_cap = (usable - center_w - ce_w).max(0.0);
+        let extra_gap = if cb_cap > 0.0 { q.gap } else { 0.0 };
+        let inner_usable = (usable - extra_gap).max(0.0);
+        let inner_cb_cap = (inner_usable - center_w - ce_w).max(0.0);
+        let placed_w = cb_w.min(inner_cb_cap) + center_w + ce_w;
+        let leading_pad = (inner_usable - placed_w).max(0.0);
+        return Some(NotchLane::LeftOfNotch {
+            leading_pad,
+            cb_cap: inner_cb_cap,
+        });
+    }
+    Some(NotchLane::RightOfNotch)
 }
 
 impl Tracks<'_> {
@@ -111,22 +161,58 @@ impl Tracks<'_> {
             container.w(thickness).h_full().py(self.margin)
         }
         .items_center();
+        let right_zone = self.flexible(self.bounded(self.zone("right", right).justify_end()));
+        let left_zone = self.bounded(self.zone("left", left));
         container
-            .child(self.flexible(self.compact_zone("left", left)))
+            .child(left_zone)
             .child(self.middle(cluster, beside_right))
-            .child(self.bounded(self.zone("right", right).justify_end()))
+            .child(right_zone)
     }
 
     fn middle(&self, [begin, center, end]: [Vec<El>; 3], beside_right: bool) -> El {
         let begin = self.compact_zone("center-begin", begin);
-        let center = self.bounded(self.compact_zone("center", center));
+        let center = self.zone("center", center);
         let end = self.flexible(self.compact_zone("center-end", end));
         let track = self.track(format!("{}-middle", self.key));
-        let track = self
-            .flexible(track.grow(1.0))
-            .items_center()
-            .clip_rounded(0.0);
+        let track = if self.horizontal {
+            // `zone-center` is uncompacted so its measured width reflects the intrinsic clock size;
+            // pinning `middle` to at least that width forces `right` to yield before clipping the clock.
+            track.grow(1.0).shrink().min_w(self.span("zone-center"))
+        } else {
+            self.flexible(track.grow(1.0))
+        }
+        .items_center()
+        .clip_rounded(0.0);
         if beside_right {
+            if self.horizontal && self.notch_width > 0.0 {
+                let lane = resolve_notch_lane(NotchLaneQuery {
+                    bar_span: self.root_span(),
+                    margin: self.margin,
+                    left_w: self.span("zone-left"),
+                    right_w: self.span("zone-right"),
+                    gap: self.gap,
+                    notch_width: self.notch_width,
+                    cluster: [
+                        self.span("zone-center-begin"),
+                        self.span("zone-center"),
+                        self.span("zone-center-end"),
+                    ],
+                });
+                if let Some(NotchLane::LeftOfNotch {
+                    leading_pad,
+                    cb_cap,
+                }) = lane
+                {
+                    let mut children = Vec::with_capacity(4);
+                    children.push(self.capped(spacer(), leading_pad));
+                    if cb_cap > 0.0 {
+                        children.push(self.capped(self.flexible(begin), cb_cap));
+                    }
+                    children.push(center);
+                    children.push(end);
+                    return track.justify_start().gap(self.gap).children(children);
+                }
+            }
             let cluster = track.justify_end().gap(self.gap);
             let cluster = if self.horizontal {
                 cluster.pr(self.margin)
@@ -173,6 +259,11 @@ impl Tracks<'_> {
     fn span(&self, name: &str) -> f32 {
         let size = rune::memo::layout_size(&format!("{}-{name}", self.key)).unwrap_or_default();
         if self.horizontal { size[0] } else { size[1] }
+    }
+
+    fn root_span(&self) -> f32 {
+        let root = rune::memo::layout_size(self.key).unwrap_or_default();
+        if self.horizontal { root[0] } else { root[1] }
     }
 }
 
@@ -297,5 +388,145 @@ fn wrap_bleed(bar: El, options: &FiveZoneBarOptions<'_>, thickness: f32) -> El {
             .pl(start)
             .pr(end)
             .child(bar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use kylver_shell_core::NotchSpec;
+    use rune::{Cx, Env, FontSmoothing, Runtime, el};
+
+    use super::*;
+    use crate::bar::chrome::{
+        FiveZoneSizes, compute_five_zone_geometry_with_notch, notch_exclusion_span,
+    };
+
+    struct NarrowState {
+        rects: HashMap<String, [f32; 4]>,
+    }
+
+    fn narrow_view(_state: &NarrowState, _cx: &mut Cx<NarrowState>) -> El {
+        let look = KylverLook::default();
+        let opts = FiveZoneBarOptions {
+            key: "narrow-bar",
+            edge: BarEdge::Top,
+            ..FiveZoneBarOptions::default()
+        };
+        let slots =
+            FiveZoneSlots {
+                left: vec![el().key("left").w(200.0).h(20.0).on_layout(
+                    |s: &mut NarrowState, r| {
+                        s.rects.insert("left".to_owned(), r);
+                    },
+                )],
+                center_begin: vec![
+                    el().key("cb")
+                        .w(240.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .h(20.0)
+                        .on_layout(|s: &mut NarrowState, r| {
+                            s.rects.insert("cb".to_owned(), r);
+                        }),
+                ],
+                center: vec![el().key("center").w(140.0).h(20.0).on_layout(
+                    |s: &mut NarrowState, r| {
+                        s.rects.insert("center".to_owned(), r);
+                    },
+                )],
+                center_end: Vec::new(),
+                right: vec![el().key("right").w(600.0).h(20.0)],
+            };
+        compose_five_zone_bar(opts, slots, &look)
+    }
+
+    #[test]
+    fn notch_geometry_routes_center_to_left_lane_when_right_encroaches_on_cutout() {
+        let notch = NotchSpec {
+            connector: "DP-1".to_owned(),
+            height: 32.0,
+            width: 220.0,
+            edge: BarEdge::Top,
+            notch_floor: None,
+        };
+        let cutout = notch_exclusion_span(1440.0, BarEdge::Top, Some(&notch)).expect("notch span");
+        assert_eq!(cutout.start, 610.0);
+        assert_eq!(cutout.end(), 830.0);
+
+        let sizes = FiveZoneSizes {
+            left: 160.0,
+            center_begin: 0.0,
+            center: 140.0,
+            center_end: 0.0,
+            right: 590.0,
+        };
+        let geom = compute_five_zone_geometry_with_notch(
+            1440.0,
+            BarEdge::Top,
+            30.0,
+            8.0,
+            4.0,
+            Some(&notch),
+            sizes,
+        );
+        assert!(!geom.center_cluster_span().overlaps(cutout));
+        assert!(geom.center.end() <= cutout.start + 0.5);
+    }
+
+    #[test]
+    fn resolve_notch_lane_accounts_for_trailing_gaps_and_center_end() {
+        // Right lane has 146 px, cluster has 140 px + 8 px trailing gaps (148 px) -> must route left.
+        let lane = resolve_notch_lane(NotchLaneQuery {
+            bar_span: 1440.0,
+            margin: 8.0,
+            left_w: 160.0,
+            right_w: 456.0,
+            gap: 4.0,
+            notch_width: 220.0,
+            cluster: [0.0, 100.0, 40.0],
+        });
+        assert!(matches!(lane, Some(NotchLane::LeftOfNotch { .. })));
+
+        // Left lane has 146 px, center + center_end + 8 px trailing gaps = 148 px -> does not fit left.
+        let tight_left = resolve_notch_lane(NotchLaneQuery {
+            bar_span: 1440.0,
+            margin: 8.0,
+            left_w: 456.0,
+            right_w: 456.0,
+            gap: 4.0,
+            notch_width: 220.0,
+            cluster: [0.0, 100.0, 40.0],
+        });
+        assert_eq!(tight_left, Some(NotchLane::RightOfNotch));
+    }
+
+    #[test]
+    fn compose_five_zone_bar_protects_left_and_clock_at_640_and_800() {
+        for width in [800.0_f32, 640.0_f32] {
+            let mut rt = Runtime::new(
+                NarrowState {
+                    rects: HashMap::new(),
+                },
+                narrow_view,
+                (width, 30.0),
+                Env::new(true, 1.0),
+            );
+            rt.set_font_smoothing(FontSmoothing::Off);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+
+            let left = *rt.state.rects.get("left").expect("left laid out");
+            let center = *rt.state.rects.get("center").expect("center laid out");
+            let zone_right = rt
+                .elements()
+                .into_iter()
+                .find(|el| el.key.as_deref() == Some("narrow-bar-zone-right"))
+                .expect("zone-right element");
+            assert!((left[2] - 200.0).abs() <= 0.5);
+            assert!((center[2] - 140.0).abs() <= 0.5);
+            assert!(center[0] + center[2] <= zone_right.rect[0] + 0.5);
+        }
     }
 }

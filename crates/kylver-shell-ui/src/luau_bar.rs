@@ -21,7 +21,7 @@ use kylver_luau::{
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{BarLayoutConfig, BarZone, ServiceSlice};
 use kylver_shell_core::{
-    BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, LogicalRect, OutputInfo,
+    BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, LogicalRect, NotchSpec, OutputInfo,
     PopupCoordinator, ShellComponent, ShellDispatcher, SurfaceContext,
     translate_bar_rect_to_monitor_with_bleed,
 };
@@ -250,20 +250,27 @@ impl LuauBarExtensions {
 
     #[must_use]
     pub fn zone_indicators_hook(&self) -> ZoneIndicatorsHook {
+        self.zone_indicators_hook_for::<StatusBarState>()
+    }
+
+    #[must_use]
+    pub fn zone_indicators_hook_for<S: LuauHostTarget>(&self) -> ZoneIndicatorsHook {
         let composer = self.clone();
         Arc::new(
             move |ctx: &SurfaceContext,
                   look: &KylverLook,
                   edge: BarEdge,
                   metrics: BarMetrics,
-                  active_window_width: f32| {
-                composer.render_all_zones_for::<StatusBarState>(ZoneBatchParams {
+                  active_window_width: f32,
+                  notch_width: f32| {
+                composer.render_all_zones_for::<S>(ZoneBatchParams {
                     ctx,
                     look,
                     edge,
                     metrics,
                     has_builtin_launcher: true,
                     active_window_width,
+                    notch_width,
                 })
             },
         )
@@ -518,6 +525,7 @@ pub struct LuauStatusBar {
     panel_id: String,
     composer: LuauBarExtensions,
     fallback: StatusBar,
+    notch: Option<NotchSpec>,
 }
 
 impl std::fmt::Debug for LuauStatusBar {
@@ -525,6 +533,7 @@ impl std::fmt::Debug for LuauStatusBar {
         f.debug_struct("LuauStatusBar")
             .field("panel_id", &self.panel_id)
             .field("has_bar_extensions", &self.composer.has_bar_extensions())
+            .field("notch", &self.notch)
             .finish_non_exhaustive()
     }
 }
@@ -547,7 +556,15 @@ impl LuauStatusBar {
             panel_id: id,
             composer,
             fallback,
+            notch: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_notch(mut self, notch: Option<NotchSpec>) -> Self {
+        self.fallback = self.fallback.with_notch(notch.clone());
+        self.notch = notch;
+        self
     }
 }
 

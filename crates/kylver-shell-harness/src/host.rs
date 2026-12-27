@@ -188,7 +188,7 @@ impl HostSetup {
         .with_popups(Arc::clone(popups));
         let overflow = composer.overflow_registry();
         let right_indicators = Some(composer.right_indicators_hook_for::<ComponentHost>());
-        let status_bar = Some(LuauStatusBar::new("bar:DP-1", composer));
+        let status_bar = Some(self.build_luau_status_bar(composer));
         let panel = Some(
             LuauPanelSurface::new(
                 Arc::clone(&ext_mgr),
@@ -219,6 +219,20 @@ impl HostSetup {
             modal,
             hud,
         }
+    }
+
+    fn build_luau_status_bar(&self, composer: LuauBarExtensions) -> LuauStatusBar {
+        let bar = LuauStatusBar::new("bar:DP-1", composer);
+        let Some((width, height)) = self.config.notch else {
+            return bar;
+        };
+        bar.with_notch(Some(NotchSpec {
+            connector: "DP-1".to_owned(),
+            width,
+            height,
+            edge: BarEdge::Top,
+            notch_floor: None,
+        }))
     }
 
     fn discover_extensions(
