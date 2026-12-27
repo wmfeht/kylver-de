@@ -16,10 +16,12 @@ use crate::state::{NAV_GROUPS, NavEntry, SettingsPage, SettingsState};
 
 const RAIL_WIDTH: f32 = 250.0;
 const COMPACT_WINDOW_BREAKPOINT: f32 = 880.0;
+const WIDE_JUMPS_BREAKPOINT: f32 = 1040.0;
 
 #[derive(Clone, Copy)]
 struct ChromeMode {
     compact: bool,
+    wide_jumps: bool,
     searching: bool,
     show_rail: bool,
     window_width: f32,
@@ -33,6 +35,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     let query = SearchQuery::parse(&state.search_query.text);
     let searching = !query.is_empty();
     let compact = window_width < COMPACT_WINDOW_BREAKPOINT;
+    let wide_jumps = window_width >= WIDE_JUMPS_BREAKPOINT;
     let show_rail = if compact && searching {
         false
     } else {
@@ -40,6 +43,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     };
     let chrome = ChromeMode {
         compact,
+        wide_jumps,
         searching,
         show_rail,
         window_width,
@@ -702,12 +706,13 @@ fn empty_search_state(state: &SettingsState, look: &KylverLook) -> El {
         ))
 }
 
-fn page_top_strip(state: &SettingsState) -> Option<El> {
+fn page_top_strip(state: &SettingsState, chrome: ChromeMode) -> Option<El> {
     if state.page == SettingsPage::Displays {
         return pages::displays::target_bar(state);
     }
     if state.page == SettingsPage::Keybinds {
-        return pages::keybinds::toolbar_bar(state);
+        let compact_pad = chrome.compact && chrome.show_rail;
+        return pages::keybinds::toolbar_bar_for(state, compact_pad, chrome.wide_jumps);
     }
     None
 }
@@ -782,7 +787,7 @@ fn main_column_top_strip(state: &SettingsState, chrome: ChromeMode) -> Option<El
                 .child(global_search_field(state, &state.look))
         })
     } else {
-        page_top_strip(state)
+        page_top_strip(state, chrome)
     };
     strip.map(|el| col().key("settings-main-top-strip").w_full().child(el))
 }

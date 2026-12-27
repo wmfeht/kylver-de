@@ -472,3 +472,426 @@ fn enabled_alias_collision_links_and_clears_after_override_reload() {
         assert!(keybind(s, "workspace_up").conflict_with.is_empty());
     });
 }
+
+struct JumpCheck {
+    jump: &'static str,
+    heading: &'static str,
+    row: String,
+    focus: String,
+}
+
+impl JumpCheck {
+    fn static_target(
+        jump: &'static str,
+        heading: &'static str,
+        row: &'static str,
+        focus: &'static str,
+    ) -> Self {
+        Self {
+            jump,
+            heading,
+            row: row.to_owned(),
+            focus: focus.to_owned(),
+        }
+    }
+
+    fn category_first(
+        rt: &mut Panel,
+        jump: &'static str,
+        heading: &'static str,
+        category: kylver_luau::KeybindCategory,
+    ) -> Self {
+        let id = first_entry_for_category(rt, category);
+        Self {
+            jump,
+            heading,
+            row: format!("settings-row-{id}"),
+            focus: format!("keybind-capture-{id}"),
+        }
+    }
+}
+
+fn find_rect_in(rt: &Panel, key: &str, ctx: &str) -> [f32; 4] {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .map(|el| el.rect)
+        .unwrap_or_else(|| panic!("{ctx}: missing element `{key}`"))
+}
+
+fn find_radius(rt: &Panel, key: &str, ctx: &str) -> f32 {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .map(|el| el.radius)
+        .unwrap_or_else(|| panic!("{ctx}: missing element `{key}`"))
+}
+
+fn find_checked(rt: &mut Panel, key: &str) -> bool {
+    rt.inspect_state(|s| s.keybind_search_state().active_jump == Some(key))
+}
+
+fn focused_el_key(rt: &Panel) -> Option<String> {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.focused)
+        .and_then(|el| el.key)
+}
+
+fn row_texts(rt: &Panel, id: &str) -> Vec<String> {
+    let elements = rt.runtime().elements();
+    let row_key = format!("settings-row-{id}");
+    let row_path = elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(row_key.as_str()))
+        .map(|e| e.path.clone())
+        .unwrap_or_else(|| panic!("missing rendered row {row_key}"));
+    let prefix = format!("{row_path}/");
+    elements
+        .iter()
+        .filter(|e| !e.exiting && e.path.starts_with(&prefix))
+        .filter_map(|e| e.text.clone())
+        .collect()
+}
+
+fn settle_keybinds(rt: &mut Panel, ctx: &str) {
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(rt, ctx);
+}
+
+fn first_entry_for_category(rt: &mut Panel, category: kylver_luau::KeybindCategory) -> String {
+    rt.inspect_state(|s| {
+        s.keybinds
+            .iter()
+            .find(|kb| kb.category == category)
+            .map(|kb| kb.id.clone())
+            .unwrap_or_else(|| panic!("missing keybind in category {category:?}"))
+    })
+}
+
+fn assert_jump_reveals(rt: &mut Panel, check: &JumpCheck, ctx: &str) {
+    let toolbar = find_rect_in(rt, "keybinds-toolbar-bar", ctx);
+    let viewport = find_rect_in(rt, "settings-page-scroll", ctx);
+    assert!(
+        viewport[1] >= toolbar[1] + toolbar[3] - 2.0,
+        "{ctx}: viewport {viewport:?} must start clear of pinned toolbar {toolbar:?}"
+    );
+    assert_visible_in_page_scroll(rt, check.heading, &format!("{ctx} heading"));
+    assert_visible_in_page_scroll(rt, &check.row, &format!("{ctx} first row"));
+    assert_visible_in_page_scroll(rt, &check.focus, &format!("{ctx} focus target"));
+    assert!(
+        find_checked(rt, check.jump),
+        "{ctx}: active jump `{}` must be marked active",
+        check.jump
+    );
+    assert_eq!(
+        focused_el_key(rt).as_deref(),
+        Some(check.focus.as_str()),
+        "{ctx}: focus must land on `{}`",
+        check.focus
+    );
+}
+
+fn click_and_check_jump(rt: &mut Panel, check: &JumpCheck, ctx: &str) {
+    click_control(rt, check.jump, ctx);
+    settle_keybinds(rt, ctx);
+    assert_jump_reveals(rt, check, ctx);
+}
+
+fn workflows_jump() -> JumpCheck {
+    JumpCheck::static_target(
+        "keybinds-jump-workflows",
+        "keybinds-section-workflows",
+        "settings-row-keybinds-workflow-script",
+        "keybinds-open-luau",
+    )
+}
+
+fn all_bidirectional_jumps(rt: &mut Panel) -> Vec<JumpCheck> {
+    use kylver_luau::KeybindCategory;
+
+    vec![
+        workflows_jump(),
+        JumpCheck::category_first(
+            rt,
+            "keybinds-jump-hardware-media",
+            "keybinds-section-hardware-media",
+            KeybindCategory::HardwareMedia,
+        ),
+        JumpCheck::category_first(
+            rt,
+            "keybinds-jump-workspaces-session",
+            "keybinds-section-workspaces-session",
+            KeybindCategory::WorkspacesSession,
+        ),
+        JumpCheck::category_first(
+            rt,
+            "keybinds-jump-system-overlays",
+            "keybinds-section-system-overlays",
+            KeybindCategory::SystemOverlays,
+        ),
+        JumpCheck::static_target(
+            "keybinds-jump-lockscreen-keys",
+            "settings-row-keybinds-lockscreen-hardware-keys",
+            "settings-row-keybinds-lockscreen-hardware-keys",
+            "keybinds-open-power-lock",
+        ),
+        JumpCheck::category_first(
+            rt,
+            "keybinds-jump-shell-apps",
+            "keybinds-section-shell-apps",
+            KeybindCategory::ShellApps,
+        ),
+        workflows_jump(),
+    ]
+}
+
+fn assert_desktop_toolbar_alignment(rt: &Panel) {
+    let ctx = "desktop toolbar alignment";
+    let filter_strip = find_rect_in(rt, "keybinds-filter-0", ctx);
+    let find_btn = find_rect_in(rt, "keybinds-search-capture", ctx);
+    let card = find_rect_in(rt, "keybinds-card-shell-apps", ctx);
+    let shell_jump = find_rect_in(rt, "keybinds-jump-shell-apps", ctx);
+    let win_jump = find_rect_in(rt, "keybinds-jump-windows-layout", ctx);
+    let ws_jump = find_rect_in(rt, "keybinds-jump-workspaces-session", ctx);
+    let sys_jump = find_rect_in(rt, "keybinds-jump-system-overlays", ctx);
+    let lock_jump = find_rect_in(rt, "keybinds-jump-lockscreen-keys", ctx);
+    let wf_jump = find_rect_in(rt, "keybinds-jump-workflows", ctx);
+    let card_right = card[0] + card[2];
+    let find_right = find_btn[0] + find_btn[2];
+    assert!(
+        (card_right - find_right).abs() <= 2.0,
+        "{ctx}: Find by shortcut right {find_right} must align with card right {card_right}"
+    );
+    assert!(
+        (shell_jump[0] - (filter_strip[0] - 3.0)).abs() <= 4.0,
+        "{ctx}: Shell & Apps left {shell_jump:?} must align with filter strip {filter_strip:?}"
+    );
+    for (name, upper, lower) in [
+        ("col0", shell_jump, sys_jump),
+        ("col1", win_jump, lock_jump),
+        ("col2", ws_jump, wf_jump),
+    ] {
+        assert!(
+            (upper[0] - lower[0]).abs() <= 1.0,
+            "{ctx}: {name} column mismatch: upper={upper:?} lower={lower:?}"
+        );
+        assert!(
+            lower[1] > upper[1] + upper[3],
+            "{ctx}: {name} second row must sit below first row: upper={upper:?} lower={lower:?}"
+        );
+    }
+}
+
+#[test]
+fn keybinds_jumps_reveal_heading_and_first_action_across_widths() {
+    for (label, size) in [("desktop", (1440.0, 900.0)), ("compact", (760.0, 520.0))] {
+        let (_host, mut rt) = open_page_sized(SettingsPage::Keybinds, size);
+        settle_keybinds(&mut rt, &format!("{label} initial"));
+        if label == "desktop" {
+            assert_desktop_toolbar_alignment(&rt);
+        }
+        let steps = all_bidirectional_jumps(&mut rt);
+        for (idx, check) in steps.iter().enumerate() {
+            let ctx = format!("{label} step {idx} {}", check.jump);
+            click_and_check_jump(&mut rt, check, &ctx);
+        }
+        assert!(
+            !find_checked(&mut rt, "keybinds-jump-shell-apps"),
+            "{label}: previous jump button must clear checked state"
+        );
+    }
+}
+
+fn press_focused_enter(rt: &mut Panel, key: &str, ctx: &str) {
+    let target = key.to_owned();
+    let _ = rt.update_state(|_, tx| {
+        tx.focus(target, true);
+        true
+    });
+    settle_keybinds(rt, &format!("{ctx} focus"));
+    rt.runtime_mut().key(KeyEvent::from(Key::Enter));
+    settle_keybinds(rt, ctx);
+}
+
+#[test]
+fn keybinds_keyboard_jump_and_bidirectional_navigation_preserve_focus() {
+    use kylver_luau::KeybindCategory;
+
+    let (_host, mut rt) = open_page_sized(SettingsPage::Keybinds, (1440.0, 900.0));
+    settle_keybinds(&mut rt, "keyboard jumps initial");
+    let steps = [
+        workflows_jump(),
+        JumpCheck::category_first(
+            &mut rt,
+            "keybinds-jump-shell-apps",
+            "keybinds-section-shell-apps",
+            KeybindCategory::ShellApps,
+        ),
+        JumpCheck::category_first(
+            &mut rt,
+            "keybinds-jump-hardware-media",
+            "keybinds-section-hardware-media",
+            KeybindCategory::HardwareMedia,
+        ),
+        workflows_jump(),
+    ];
+    for (idx, check) in steps.iter().enumerate() {
+        let ctx = format!("kbd step {idx} {}", check.jump);
+        press_focused_enter(&mut rt, check.jump, &ctx);
+        assert_jump_reveals(&mut rt, check, &ctx);
+    }
+}
+
+#[test]
+fn keybinds_empty_states_under_changed_and_conflicting_filters() {
+    let (_host, mut rt) = open_page_sized(SettingsPage::Keybinds, (1440.0, 900.0));
+    settle_keybinds(&mut rt, "filters initial");
+
+    click_control(&mut rt, "keybinds-filter-1", "open empty Changed filter");
+    settle_keybinds(&mut rt, "empty Changed filter");
+    assert!(rt.runtime().find("keybinds-category-jumps").is_none());
+    assert!(
+        row_texts(&rt, "keybinds-empty-filters")
+            .iter()
+            .any(|t| t.contains("No changed shortcuts"))
+    );
+
+    click_control(&mut rt, "keybinds-filter-2", "open Conflicting filter");
+    settle_keybinds(&mut rt, "Conflicting filter with layout switch");
+    assert!(rt.runtime().find("keybinds-jump-workflows").is_none());
+    let conflict_check = JumpCheck::static_target(
+        "keybinds-jump-shell-apps",
+        "keybinds-section-shell-apps",
+        "settings-row-launcher_toggle",
+        "keybind-capture-launcher_toggle",
+    );
+    click_and_check_jump(&mut rt, &conflict_check, "conflicting shell jump");
+
+    let _ = rt.update_state(|s, _| {
+        s.set_keybind("launcher_toggle", "Mod+D");
+        true
+    });
+    settle_keybinds(&mut rt, "empty Conflicting filter after resolve");
+    assert!(rt.runtime().find("keybinds-category-jumps").is_none());
+    assert!(
+        row_texts(&rt, "keybinds-empty-filters")
+            .iter()
+            .any(|t| t.contains("No conflicting shortcuts"))
+    );
+}
+
+#[test]
+fn keybinds_changed_filter_jumps_reveal_static_rows_and_clear_active_jump() {
+    let (_host, mut rt) = open_page_sized(SettingsPage::Keybinds, (1440.0, 900.0));
+    let _ = rt.update_state(|s, _| {
+        s.set_resize_step_px(48);
+        s.set_lockscreen_audio_keys_allowed(false);
+        s.set_universal_copy_paste_enabled(true);
+        if let Some(wf) = s
+            .luau_configs
+            .iter_mut()
+            .find(|cfg| cfg.id == "kylver.keybinds")
+        {
+            wf.is_user_override = true;
+        }
+        s.set_keybind_filter(kylver_settings::KeybindFilter::Changed);
+        true
+    });
+    settle_keybinds(&mut rt, "populated Changed filter");
+    let checks = [
+        (workflows_jump(), "changed workflows jump"),
+        (
+            JumpCheck::static_target(
+                "keybinds-jump-hardware-media",
+                "keybinds-section-hardware-media",
+                "settings-row-keybinds-lockscreen-hardware-keys",
+                "keybinds-open-power-lock",
+            ),
+            "changed media static jump",
+        ),
+        (
+            JumpCheck::static_target(
+                "keybinds-jump-system-overlays",
+                "keybinds-section-system-overlays",
+                "settings-row-keybinds-universal-copy-paste",
+                "settings-switch-keybinds-universal-copy-paste",
+            ),
+            "changed system static jump",
+        ),
+    ];
+    for (check, ctx) in &checks {
+        click_and_check_jump(&mut rt, check, ctx);
+    }
+    let _ = rt.update_state(|s, _| {
+        s.set_keybind_filter(kylver_settings::KeybindFilter::All);
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| s.keybind_search_state().active_jump.is_none()),
+        "switching filters must clear stale active_jump"
+    );
+}
+
+#[test]
+fn keybinds_square_and_rounded_modes_respect_look_radii() {
+    for (mode, roundness, sans, mono) in [
+        ("rounded-inter", 1.0_f32, "Inter", "JetBrainsMono Nerd Font"),
+        (
+            "square-firacode",
+            0.0_f32,
+            "FiraCode Nerd Font",
+            "FiraCode Nerd Font",
+        ),
+    ] {
+        let (_host, mut rt) = open_page_sized(SettingsPage::Keybinds, (1440.0, 900.0));
+        let _ = rt.update_state(|state, _| {
+            state.patch_theme(ThemeOverride {
+                roundness: Some(roundness),
+                typography: Some(kylver_tokens::TypeOverride {
+                    sans: Some(sans.to_owned()),
+                    mono: Some(mono.to_owned()),
+                    base_size: None,
+                }),
+                ..ThemeOverride::default()
+            });
+            true
+        });
+        settle_keybinds(&mut rt, mode);
+        let (r6, r8, r10) =
+            rt.inspect_state(|s| (s.look.round(6.0), s.look.round(8.0), s.look.round(10.0)));
+        if roundness == 0.0 {
+            assert_eq!((r6, r8, r10), (0.0, 0.0, 0.0), "{mode}: radii must be 0.0");
+        } else {
+            assert!(
+                r6 > 0.0 && r8 > 0.0 && r10 > 0.0,
+                "{mode}: radii must be > 0"
+            );
+        }
+        click_and_check_jump(
+            &mut rt,
+            &workflows_jump(),
+            &format!("{mode} workflows jump"),
+        );
+        for key in [
+            "keybinds-jump-workflows",
+            "keybinds-search-capture",
+            "keybinds-open-luau",
+            "keybinds-card-workflows",
+        ] {
+            let radius = find_radius(&rt, key, mode);
+            if roundness == 0.0 {
+                assert_eq!(radius, 0.0, "{mode}: `{key}` must render square (radius 0)");
+            } else {
+                assert!(
+                    radius > 0.0,
+                    "{mode}: `{key}` must render rounded (radius > 0)"
+                );
+            }
+        }
+    }
+}

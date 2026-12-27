@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{
-    DISABLED_OPACITY, card_surface, panel_border, row_desc_font, row_title_font,
+    DISABLED_OPACITY, card_surface, panel_border, readable_body_ink, row_desc_font, row_title_font,
     section_heading_font, switch_control,
 };
 use crate::state::SettingsState;
@@ -60,6 +60,7 @@ pub struct RowSpec<'a> {
     pub indented: bool,
     pub disabled: bool,
     pub overridden: bool,
+    pub revealed: bool,
 }
 
 impl<'a> RowSpec<'a> {
@@ -72,6 +73,7 @@ impl<'a> RowSpec<'a> {
             indented: false,
             disabled: false,
             overridden: false,
+            revealed: false,
         }
     }
 
@@ -92,11 +94,36 @@ impl<'a> RowSpec<'a> {
         self.overridden = overridden;
         self
     }
+
+    #[must_use]
+    pub const fn revealed(mut self, revealed: bool) -> Self {
+        self.revealed = revealed;
+        self
+    }
+}
+
+fn row_colors(
+    look: &KylverLook,
+    spec: RowSpec<'_>,
+) -> (Option<rune::Color>, rune::Color, rune::Color) {
+    let c = &look.kit.c;
+    if spec.revealed {
+        let fill = look.kit.alpha(c.bg_accent, 0.14);
+        let backdrop = card_surface(look);
+        (
+            Some(fill),
+            readable_body_ink(look, backdrop, fill, c.text_strong),
+            readable_body_ink(look, backdrop, fill, c.text_base),
+        )
+    } else {
+        (None, c.text_base, c.text_muted)
+    }
 }
 
 #[must_use]
 pub fn option_row(look: &KylverLook, spec: RowSpec<'_>, control: El) -> El {
     let c = &look.kit.c;
+    let (row_fill, title_ink, desc_ink) = row_colors(look, spec);
     let mut title_line = row().w_full().min_w(0.0).gap(look.space.xs).items_center();
     if spec.indented {
         title_line = title_line.child(look.icon_el(
@@ -109,7 +136,7 @@ pub fn option_row(look: &KylverLook, spec: RowSpec<'_>, control: El) -> El {
         text(spec.title.to_owned())
             .key(format!("settings-row-title-{}", spec.key))
             .font(row_title_font(look))
-            .color(c.text_base)
+            .color(title_ink)
             .shrink()
             .min_w(0.0)
             .truncate(),
@@ -134,7 +161,7 @@ pub fn option_row(look: &KylverLook, spec: RowSpec<'_>, control: El) -> El {
         copy = copy.child(
             text(spec.description.to_owned())
                 .font(row_desc_font(look))
-                .color(c.text_muted)
+                .color(desc_ink)
                 .wrap(),
         );
     }
@@ -142,7 +169,7 @@ pub fn option_row(look: &KylverLook, spec: RowSpec<'_>, control: El) -> El {
         copy = copy.layer_opacity(DISABLED_OPACITY);
     }
 
-    row()
+    let mut container = row()
         .key(format!("settings-row-{}", spec.key))
         .w_full()
         .min_w(0.0)
@@ -153,7 +180,11 @@ pub fn option_row(look: &KylverLook, spec: RowSpec<'_>, control: El) -> El {
         .gaps(10.0, look.space.xl)
         .items_center()
         .child(copy)
-        .child(control)
+        .child(control);
+    if let Some(fill) = row_fill {
+        container = container.fill(fill);
+    }
+    container
 }
 
 pub(super) struct Switch<'a> {
