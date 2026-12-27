@@ -120,9 +120,18 @@ pub(super) fn select_ninety_percent(mgr: &mut ExtensionManager, bridge: &PowerMo
     assert!(
         matches!(
             saver_90,
-            ViewNode::Toggle { label, checked: true, .. } if label == "Battery Saver (90% limit)"
+            ViewNode::Toggle { label, checked: true, .. } if label == "Battery Saver"
         ),
-        "expected Battery Saver (90% limit) label after preset update, got {saver_90:?}"
+        "expected Battery Saver label while preset picker shows 90%, got {saver_90:?}"
+    );
+    let presets_90 = find_node_by_key(&panel_90, "charge_limit_presets")
+        .expect("charge_limit_presets must be present");
+    assert!(
+        matches!(
+            presets_90,
+            ViewNode::Segmented { selected: Some(val), .. } if val == "90"
+        ),
+        "expected 90% preset selected after update, got {presets_90:?}"
     );
 }
 

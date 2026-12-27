@@ -99,12 +99,6 @@ fn assert_thumb_moves_to_bottom(case: &PanelCase) {
 fn overflowing_quick_panels_show_resting_thumb_that_reaches_bottom_at_600px() {
     for case in [
         PanelCase {
-            ext_id: "kylver.power",
-            scroll_key: "luau-panel-scroll:kylver.power",
-            end_key: "luau:kylver.power:power_session_strip",
-            viewport_size: (1024.0, 600.0),
-        },
-        PanelCase {
             ext_id: "kylver.monitor",
             scroll_key: "luau-panel-scroll:kylver.monitor",
             end_key: "luau:kylver.monitor:monitor_layout_canvas",
@@ -125,6 +119,31 @@ fn overflowing_quick_panels_show_resting_thumb_that_reaches_bottom_at_600px() {
     ] {
         assert_thumb_moves_to_bottom(&case);
     }
+
+    let mut power = popup("kylver.power", FixtureProfile::Stress, (1024.0, 600.0));
+    let (bar_collapsed, _) =
+        find_scrollbar_parts(&power.elements(), "luau-panel-scroll:kylver.power");
+    assert!(
+        bar_collapsed.opacity < 0.01,
+        "collapsed power panel should fit at 600px"
+    );
+    assert!(power.click_key("luau:kylver.power:power_history_toggle"));
+    let top_elements = power.elements();
+    let (bar_top, thumb_top) =
+        find_scrollbar_parts(&top_elements, "luau-panel-scroll:kylver.power");
+    assert!(
+        bar_top.opacity > 0.9,
+        "expanded power panel must show overflow bar at 600px"
+    );
+    scroll_to_end(&mut power, "luau-panel-scroll:kylver.power");
+    let bot_elements = power.elements();
+    let (_, thumb_bot) = find_scrollbar_parts(&bot_elements, "luau-panel-scroll:kylver.power");
+    assert!(thumb_bot.rect[1] > thumb_top.rect[1]);
+    let end_el = find_el(&bot_elements, "luau:kylver.power:charging_card");
+    assert_eq!(
+        end_el.visible, end_el.rect,
+        "charging_card clipped at bottom"
+    );
 }
 
 #[test]

@@ -23,7 +23,7 @@ pub(super) fn assert_horizontal_icon(mgr: &mut ExtensionManager) {
                 ..
             } if props.events.key.as_deref() == Some("power_bar_btn")
                 && glyph == "󰐥"
-                && props.events.tooltip.as_deref() == Some("Power & Session")
+                && props.events.tooltip.as_deref() == Some("Power")
                 && props
                     .events
                     .on_press
@@ -56,7 +56,7 @@ pub(super) fn assert_vertical_icon(mgr: &mut ExtensionManager) {
                 ..
             } if props.events.key.as_deref() == Some("power_bar_btn")
                 && glyph == "󰐥"
-                && props.events.tooltip.as_deref() == Some("Power & Session")
+                && props.events.tooltip.as_deref() == Some("Power")
                 && props.style.width == Some(34.0)
                 && props
                     .events

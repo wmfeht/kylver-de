@@ -23,12 +23,6 @@ export type HourlyBucket = {
 	sample_count: number,
 }
 
-export type SessionCapabilities = {
-	can_suspend: boolean,
-	can_reboot: boolean,
-	can_poweroff: boolean,
-}
-
 export type PowerState = {
 	config: { [string]: any },
 	show_percentage: boolean,
@@ -49,7 +43,7 @@ export type PowerState = {
 	status_message: string?,
 	usage_24h: { HourlyBucket },
 	hovered_bucket_idx: number?,
-	capabilities: SessionCapabilities,
+	history_expanded: boolean,
 	panel_open: boolean,
 	panel_open_by_monitor: { [string]: boolean },
 }
@@ -60,38 +54,13 @@ local DISCHARGING_GLYPHS = { "󰂎", "󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "�
 local CHARGING_GLYPHS = { "󰢟", "󰢜", "󰂆", "󰂇", "󰂈", "󰢝", "󰂉", "󰢞", "󰂊", "󰂋", "󰂅" }
 local CHARGE_LIMIT_PRESETS = { 60, 80, 90 }
 local CHARGE_LIMIT_READONLY_HINT = "Hardware supports charge limit; configure udev permissions to edit"
+local HISTORY_LABEL = "History & power readings"
 
 local PROFILE_META: { [string]: { label: string, icon: string } } = {
 	["power-saver"] = { label = "Power Saver", icon = "󰌪" },
 	["balanced"] = { label = "Balanced", icon = "󰊚" },
 	["performance"] = { label = "Performance", icon = "󰓅" },
 }
-
-type SessionActionSpec = {
-	action: SessionPowerAction,
-	glyph: string,
-	label: string,
-	danger: boolean,
-}
-
-local SESSION_ACTIONS: { SessionActionSpec } = {
-	{ action = "lock", glyph = "󰌾", label = "Lock", danger = false },
-	{ action = "suspend", glyph = "󰤄", label = "Suspend", danger = false },
-	{ action = "logout", glyph = "󰍃", label = "Log Out", danger = false },
-	{ action = "reboot", glyph = "󰜉", label = "Reboot", danger = false },
-	{ action = "shutdown", glyph = "󰐥", label = "Shut Down", danger = true },
-}
-
-local function is_session_action_enabled(caps: SessionCapabilities, action: SessionPowerAction): boolean
-	if action == "suspend" then
-		return caps.can_suspend == true
-	elseif action == "reboot" then
-		return caps.can_reboot == true
-	elseif action == "shutdown" then
-		return caps.can_poweroff == true
-	end
-	return true
-end
 
 function Panel.is_charging(batt_state: string): boolean
 	return batt_state == "charging" or batt_state == "pending-charge"
@@ -110,6 +79,19 @@ function Panel.battery_glyph(batt: BatteryInfo): string
 		return CHARGING_GLYPHS[idx]
 	end
 	return DISCHARGING_GLYPHS[idx]
+end
+
+local function header_icon_name(state: PowerState): string
+	if not state.battery.is_present then
+		return "power"
+	end
+	local pct = math.clamp(state.battery.percentage or 0, 0, 100)
+	if Panel.is_charging(state.battery.state) then
+		return "battery-charging"
+	elseif state.battery.state == "discharging" and pct <= 10 then
+		return "battery-low"
+	end
+	return "battery"
 end
 
 function Panel.profile_glyph(profile: string): string
@@ -166,7 +148,7 @@ function Panel.bar_tooltip(state: PowerState): string
 		if state.profiles_available and #state.profiles > 0 then
 			return "Power profile: " .. Panel.status_phrase(state)
 		end
-		return "Power & Session"
+		return "Power"
 	end
 	local pct = math.floor(math.clamp(state.battery.percentage or 0, 0, 100) + 0.5)
 	local phrase = Panel.status_phrase(state)
@@ -198,8 +180,8 @@ local function stat_tile(label: string, value: string, color: string?, tile_w: n
 		border_width = 1,
 		radius = 6,
 	}, {
-		ui.text(label, { font_size = 10, color = "text.muted" }),
-		ui.text(value, { font_size = 13, font_weight = "semibold", color = color or "text.strong" }),
+		ui.text(label, { font_size = 10, color = "text.muted", wrap = true }),
+		ui.text(value, { font_size = 13, font_weight = "semibold", color = color or "text.strong", wrap = true }),
 	})
 end
 
@@ -366,47 +348,6 @@ function Panel.build_usage_chart(state: PowerState, width: number, height: numbe
 	})
 end
 
-function Panel.build_session_footer(state: PowerState, panel_width: number): ViewNode
-	local btn_count = #SESSION_ACTIONS
-	-- Tighten gaps before shrinking the square icon targets on narrow outputs.
-	local btn_gap = math.clamp(math.floor((panel_width - btn_count * 32) / (btn_count - 1)), 0, 6)
-	local btn_w = math.floor((panel_width - btn_gap * (btn_count - 1)) / btn_count)
-	local buttons: { ViewNode } = {}
-
-	for _, item in ipairs(SESSION_ACTIONS) do
-		local enabled = is_session_action_enabled(state.capabilities, item.action)
-		local tip = if enabled then item.label else (item.label .. " unavailable")
-		local variant: ButtonVariant = if item.danger and enabled then "danger" else "default"
-		local action_payload: JsonObject = { action = item.action }
-		local on_press: ActionRef? = if enabled then ui.action("session_action", action_payload) else nil
-
-		table.insert(
-			buttons,
-			ui.button({
-				key = "power_session_" .. item.action,
-				a11y_label = item.label,
-				label = "",
-				icon = item.glyph,
-				variant = variant,
-				disabled = not enabled,
-				width = btn_w,
-				height = 32,
-				justify = "center",
-				tooltip = tip,
-				on_press = on_press,
-			})
-		)
-	end
-
-	return ui.row({
-		key = "power_session_strip",
-		width = panel_width,
-		gap = btn_gap,
-		align = "center",
-		justify = "space-between",
-	}, buttons)
-end
-
 local function build_charge_limit_preset_options(min_pct: number, max_pct: number): { ChoiceOption }
 	local lo = math.clamp(math.floor(min_pct + 0.5), 1, 100)
 	local hi = math.clamp(math.floor(max_pct + 0.5), lo, 100)
@@ -425,9 +366,239 @@ local function build_charge_limit_preset_options(min_pct: number, max_pct: numbe
 	return options
 end
 
+local function build_panel_header(state: PowerState, panel_width: number, low: boolean): ViewNode
+	return ui.row({
+		key = "power_panel_header",
+		width = panel_width,
+		gap = 8,
+		align = "center",
+	}, {
+		ui.icon({
+			name = header_icon_name(state),
+			size = 18,
+			color = if low then "urgent" else "accent.fg",
+		}),
+		ui.text("Power", {
+			key = "power_panel_title",
+			font_size = 15,
+			font_weight = "bold",
+			color = "text.strong",
+		}),
+	})
+end
+
+local function build_history_disclosure(state: PowerState, panel_width: number, font_scale: number): ViewNode
+	local expanded = state.history_expanded == true
+	local scale = math.clamp(if font_scale > 0 then font_scale else 1.0, 0.5, 2.5)
+	-- Reserve space for wrapped disclosure text on narrow panels or scaled fonts.
+	local avail_text_w = math.max(40, panel_width - 70)
+	local chars_per_line = math.max(8, math.floor(avail_text_w / (6.3 * scale)))
+	local lines = math.max(1, math.ceil(#HISTORY_LABEL / chars_per_line))
+	local row_h = math.max(math.floor(38 * scale + 0.5), math.floor(lines * 18 * scale + 16))
+	local chevron = if expanded then "chevron-down" else "chevron-right"
+
+	return ui.stack({
+		key = "power_history_disclosure",
+		width = panel_width,
+		height = row_h,
+	}, {
+		ui.button({
+			key = "power_history_toggle",
+			a11y_label = HISTORY_LABEL,
+			label = "",
+			width = panel_width,
+			height = row_h,
+			variant = "default",
+			bg = "surface.raised",
+			border_color = "border.muted",
+			border_width = 1,
+			radius = 6,
+			press_scale = 1.0,
+			tooltip = if expanded then "Hide history & power readings" else "Show history & power readings",
+			on_press = "toggle_history",
+		}),
+		ui.row({
+			x = 0,
+			y = 0,
+			width = panel_width,
+			height = row_h,
+			padding = { v = 6, h = 12 },
+			gap = 8,
+			align = "center",
+		}, {
+			ui.icon({
+				name = "activity",
+				size = 15,
+				color = "text.muted",
+			}),
+			ui.text(HISTORY_LABEL, {
+				flex = 1,
+				min_width = 0,
+				font_size = 12.5,
+				font_weight = "medium",
+				color = "text.strong",
+				wrap = true,
+			}),
+			ui.icon({
+				name = chevron,
+				size = 14,
+				color = "text.muted",
+			}),
+		}),
+	})
+end
+
+local function build_battery_hero(state: PowerState, panel_width: number): (ViewNode, ViewNode)
+	local b = state.battery
+	local pct = math.clamp(b.percentage or 0, 0, 100)
+	local rounded_pct = math.floor(pct + 0.5)
+	local charging = Panel.is_charging(b.state)
+	local low = (b.state == "discharging" and pct <= 10)
+	local time_secs = if charging then b.time_to_full else b.time_to_empty
+	local time_value = Panel.format_duration(time_secs)
+	local has_eta = time_value ~= "--"
+	local phrase = Panel.status_phrase(state)
+
+	local primary_text = if has_eta
+		then (time_value .. (if charging then " to full" else " remaining"))
+		else phrase
+	local secondary_text: string? = if has_eta
+		then phrase
+		elseif not state.on_battery and b.state == "fully-charged" then "AC power"
+		else nil
+
+	local meta_children: { ViewNode } = {
+		ui.text(primary_text, {
+			key = "power_hero_status",
+			font_size = 13.5,
+			font_weight = "semibold",
+			color = "text.strong",
+			wrap = true,
+		}),
+	}
+	if secondary_text ~= nil then
+		table.insert(
+			meta_children,
+			ui.text(secondary_text, {
+				key = "power_hero_subtitle",
+				font_size = 12,
+				color = "text.muted",
+				wrap = true,
+			})
+		)
+	end
+
+	local hero = ui.row({
+		key = "power_hero",
+		width = panel_width,
+		gap = 12,
+		align = "center",
+	}, {
+		ui.text(string.format("%d%%", rounded_pct), {
+			key = "power_hero_pct",
+			font_size = 28,
+			font_weight = "bold",
+			color = if low then "urgent" else "accent.fg",
+		}),
+		ui.col({
+			flex = 1,
+			min_width = 0,
+			gap = 2,
+		}, meta_children),
+	})
+
+	local progress = ui.progress({
+		key = "battery_progress",
+		fraction = pct / 100,
+		pulsing = charging,
+		height = 6,
+		color = if low then "urgent" else "accent",
+	})
+
+	return hero, progress
+end
+
+local function build_charging_card(state: PowerState, panel_width: number): ViewNode
+	local writable = state.charge_limit_writable == true
+	local saver_desc = if writable then nil else CHARGE_LIMIT_READONLY_HINT
+	local can_toggle_top_up = writable and (state.charge_limit_enabled or state.top_up_once)
+	-- Align toggle text and switches (8px inner inset) with sibling controls at 12px from the card edge.
+	local inner_w = math.max(0, panel_width - 8)
+	local content_w = math.max(0, panel_width - 24)
+	local saver_label = if state.charge_limit_enabled
+		then "Battery Saver"
+		else string.format("Battery Saver (%d%% limit)", state.charge_limit_percent)
+
+	local card_children: { ViewNode } = {
+		ui.toggle({
+			key = "charge_limit_toggle",
+			label = saver_label,
+			description = saver_desc,
+			checked = state.charge_limit_enabled,
+			disabled = not writable,
+			on_change = if writable then "toggle_charge_limit" else nil,
+		}),
+	}
+
+	if state.charge_limit_enabled then
+		local preset_options =
+			build_charge_limit_preset_options(state.charge_limit_min_percent, state.charge_limit_max_percent)
+		table.insert(
+			card_children,
+			ui.col({
+				width = inner_w,
+				padding = { h = 8 },
+			}, {
+				ui.segmented({
+					key = "charge_limit_presets",
+					width = content_w,
+					selected = tostring(math.floor(state.charge_limit_percent + 0.5)),
+					options = preset_options,
+					disabled = not writable,
+					on_change = if writable then "set_charge_limit_percent" else nil,
+				}),
+			})
+		)
+	end
+
+	table.insert(
+		card_children,
+		ui.col({
+			width = inner_w,
+			padding = { h = 8 },
+		}, {
+			ui.separator({ key = "charge_limit_separator", width = content_w }),
+		})
+	)
+
+	table.insert(
+		card_children,
+		ui.toggle({
+			key = "top_up_once_toggle",
+			label = "Top up to 100% once",
+			checked = state.top_up_once,
+			disabled = not can_toggle_top_up,
+			on_change = if can_toggle_top_up then "top_up_once" else nil,
+		})
+	)
+
+	return ui.col({
+		key = "charging_card",
+		width = panel_width,
+		padding = { v = 8, h = 4 },
+		gap = 8,
+		bg = "surface.raised",
+		border_color = "border.muted",
+		border_width = 1,
+		radius = 8,
+	}, card_children)
+end
+
 function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 	local panel_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 330
-	local chart_width = panel_width
+	local font_scale = if type(panel_ctx.font_scale) == "number" and panel_ctx.font_scale > 0
+		then panel_ctx.font_scale
+		else 1.0
 	local stat_gap = 8
 	local stat_cols = if panel_width >= 260 then 3 else 2
 	local stat_w = math.max(0, math.floor((panel_width - stat_gap * (stat_cols - 1)) / stat_cols))
@@ -448,126 +619,96 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 		end
 	end
 
-	local children: { ViewNode } = {}
+	local low = state.battery.is_present
+		and state.battery.state == "discharging"
+		and math.clamp(state.battery.percentage or 0, 0, 100) <= 10
+
+	local children: { ViewNode } = {
+		build_panel_header(state, panel_width, low),
+		ui.separator({ key = "power_header_separator", width = panel_width }),
+	}
 
 	if state.battery.is_present then
 		local b = state.battery
-		local pct = math.clamp(b.percentage or 0, 0, 100)
-		local rounded_pct = math.floor(pct + 0.5)
-		local charging = Panel.is_charging(b.state)
-		local low = (b.state == "discharging" and pct <= 10)
-		local glyph = Panel.battery_glyph(b)
-		local time_secs = if charging then b.time_to_full else b.time_to_empty
-		local time_value = Panel.format_duration(time_secs)
-		local charge_limit_fraction: number? = if state.charge_limit_supported and state.charge_limit_enabled
-			then math.clamp(state.charge_limit_percent / 100, 0, 1)
-			else nil
+		local hero, progress = build_battery_hero(state, panel_width)
+		table.insert(children, hero)
+		table.insert(children, progress)
+		table.insert(children, build_history_disclosure(state, panel_width, font_scale))
 
-		table.insert(
-			children,
-			ui.panel_hero({
-				key = "power_hero",
-				icon = glyph,
-				icon_size = 24,
-				title = Panel.status_phrase(state),
-				subtitle = if time_value ~= "--"
-					then (time_value .. (if charging then " to full" else " remaining"))
-					else nil,
-				color = if low then "urgent" else nil,
-				trailing = ui.text(string.format("%d%%", rounded_pct), {
-					key = "power_hero_pct",
-					font_size = 26,
-					font_weight = "bold",
-					color = if low then "urgent" else nil,
-				}),
-			})
-		)
-		table.insert(
-			children,
-			ui.progress({
-				key = "battery_progress",
-				fraction = pct / 100,
-				tick = charge_limit_fraction,
-				pulsing = charging,
-				height = 8,
-				color = if low then "urgent" else "accent",
-			})
-		)
-		table.insert(
-			children,
-			ui.grid({
-				key = "power_stats_grid",
-				width = panel_width,
-				columns = stat_cols,
-				col_gap = stat_gap,
-				row_gap = 8,
-			}, {
-				stat_tile("Capacity", string.format("%.1f Wh", b.energy_full or 0), nil, stat_w),
-				stat_tile("Health", string.format("%d%%", math.floor(battery_health_pct(b) + 0.5)), nil, stat_w),
-				stat_tile("Power Rate", string.format("%.1f W", b.energy_rate or 0), nil, stat_w),
-			})
-		)
-		table.insert(children, ui.section_header({ width = panel_width, title = "Last 24 Hours" }))
-		table.insert(children, Panel.build_usage_chart(state, chart_width, 106))
+		if state.history_expanded then
+			table.insert(
+				children,
+				ui.grid({
+					key = "power_stats_grid",
+					width = panel_width,
+					columns = stat_cols,
+					col_gap = stat_gap,
+					row_gap = 8,
+				}, {
+					stat_tile("Capacity", string.format("%.1f Wh", b.energy_full or 0), nil, stat_w),
+					stat_tile("Health", string.format("%d%%", math.floor(battery_health_pct(b) + 0.5)), nil, stat_w),
+					stat_tile("Power Rate", string.format("%.1f W", b.energy_rate or 0), nil, stat_w),
+				})
+			)
+			table.insert(children, Panel.build_usage_chart(state, panel_width, 106))
+		end
 	else
 		table.insert(
 			children,
-			ui.panel_hero({
+			ui.col({
 				key = "power_hero",
-				icon = if has_profiles then Panel.profile_glyph(state.active_profile) else "󰐥",
-				icon_size = 24,
-				title = if has_profiles then "Power Profile" else "Power & Session",
-				subtitle = "Desktop / AC Power",
+				width = panel_width,
+				gap = 2,
+			}, {
+				ui.text("Desktop / AC Power", {
+					key = "power_hero_status",
+					font_size = 13.5,
+					font_weight = "semibold",
+					color = "text.strong",
+					wrap = true,
+				}),
+				ui.text("No battery detected", {
+					key = "power_hero_subtitle",
+					font_size = 12,
+					color = "text.muted",
+					wrap = true,
+				}),
+			})
+		)
+	end
+
+	if has_profiles then
+		table.insert(
+			children,
+			ui.col({
+				key = "power_profile_section",
+				width = panel_width,
+				padding = { top = 8 },
+				gap = 6,
+			}, {
+				ui.section_header({ key = "power_profile_header", width = panel_width, title = "Power Profile" }),
+				ui.segmented({
+					key = "power_profile_picker",
+					width = panel_width,
+					selected = state.active_profile,
+					options = profile_options,
+					on_change = "set_power_profile",
+				}),
 			})
 		)
 	end
 
 	if state.charge_limit_supported then
-		local writable = state.charge_limit_writable == true
-		local saver_desc = if writable
-			then "Cap charging threshold to preserve battery health"
-			else CHARGE_LIMIT_READONLY_HINT
-		local top_up_desc = if writable
-			then "Temporarily charge to 100% for the current cycle"
-			else nil
-		local can_toggle_top_up = writable and (state.charge_limit_enabled or state.top_up_once)
-
-		table.insert(children, ui.separator({ key = "charge_limit_separator", width = panel_width }))
 		table.insert(
 			children,
-			ui.toggle({
-				key = "charge_limit_toggle",
-				label = string.format("Battery Saver (%d%% limit)", state.charge_limit_percent),
-				description = saver_desc,
-				checked = state.charge_limit_enabled,
-				disabled = not writable,
-				on_change = if writable then "toggle_charge_limit" else nil,
-			})
-		)
-		if state.charge_limit_enabled then
-			local preset_options =
-				build_charge_limit_preset_options(state.charge_limit_min_percent, state.charge_limit_max_percent)
-			table.insert(
-				children,
-				ui.segmented({
-					key = "charge_limit_presets",
-					width = panel_width,
-					selected = tostring(math.floor(state.charge_limit_percent + 0.5)),
-					options = preset_options,
-					disabled = not writable,
-					on_change = if writable then "set_charge_limit_percent" else nil,
-				})
-			)
-		end
-		table.insert(
-			children,
-			ui.toggle({
-				key = "top_up_once_toggle",
-				label = "Top up to 100% once",
-				description = top_up_desc,
-				checked = state.top_up_once,
-				disabled = not can_toggle_top_up,
-				on_change = if can_toggle_top_up then "top_up_once" else nil,
+			ui.col({
+				key = "charging_section",
+				width = panel_width,
+				padding = { top = 8 },
+				gap = 6,
+			}, {
+				ui.section_header({ key = "charging_header", width = panel_width, title = "Charging" }),
+				build_charging_card(state, panel_width),
 			})
 		)
 	end
@@ -587,7 +728,7 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 				border_width = 1,
 				radius = 6,
 			}, {
-				ui.icon({ glyph = "󰀦", size = 13, color = "urgent" }),
+				ui.icon({ name = "warning", size = 13, color = "urgent" }),
 				ui.text(status_msg, {
 					key = "power_status_message",
 					flex = 1,
@@ -600,31 +741,10 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 		)
 	end
 
-	if has_profiles then
-		table.insert(
-			children,
-			ui.section_header({ key = "power_profile_header", width = panel_width, title = "Power Profile" })
-		)
-		table.insert(
-			children,
-			ui.segmented({
-				key = "power_profile_picker",
-				width = panel_width,
-				selected = state.active_profile,
-				options = profile_options,
-				on_change = "set_power_profile",
-			})
-		)
-	end
-
-	table.insert(children, ui.separator({ width = panel_width }))
-	table.insert(children, ui.section_header({ key = "power_session_header", width = panel_width, title = "Session" }))
-	table.insert(children, Panel.build_session_footer(state, panel_width))
-
 	return ui.col({
 		key = "power_panel_root",
 		width = panel_width,
-		gap = 10,
+		gap = 8,
 		on_key = "panel_key",
 	}, children)
 end
