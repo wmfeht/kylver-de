@@ -1032,7 +1032,7 @@ local function build_muted_icon(state: OsdState, icon_size: number, font_scale: 
 		key = "osd-icon",
 		color = "text.strong",
 		font_size = 18,
-		width = 20 * font_scale,
+		width = math.min(20 * font_scale, icon_size),
 		align = "center",
 		ellipsize = true,
 	})
@@ -1050,7 +1050,7 @@ local function render_muted_osd(
 		then state.progress_text
 		else string.format("Saved: %d%%", state.percent)
 	local icon_size = math.min(MUTED_ICON_SIZE * font_scale, inner)
-	local header_gap = math.min(10 * font_scale, inner)
+	local header_gap = math.min(6 * font_scale, inner)
 	local label_text = if state.label ~= "" then state.label else "Muted"
 	local max_text_space = math.max(0, inner - icon_size - header_gap - PILL_GAP)
 
@@ -1112,9 +1112,9 @@ local function render_muted_osd(
 		bg = "popup.bg",
 		border_color = "text.muted",
 		border_width = 1,
-		radius = 12,
-		padding = { v = 14, h = PILL_PADDING },
-		gap = 12,
+		radius = 14,
+		padding = { v = 15, h = PILL_PADDING },
+		gap = 10,
 		align = "stretch",
 		surface_effects = "panel",
 		motion = if reduce_motion then "none" else "snap",

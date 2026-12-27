@@ -99,10 +99,10 @@ fn is_drawable_extent(v: f32) -> bool {
 }
 
 pub(super) fn stripe_shape(w: f32, h: f32, fill: Color) -> Shape {
-    let mut shape = Shape::new().view_box(w.max(1.0), h.max(1.0));
     if !is_drawable_extent(w) || !is_drawable_extent(h) {
-        return shape;
+        return Shape::new();
     }
+    let mut shape = Shape::new().view_box(w.max(1.0), h.max(1.0));
     let slant = h * 0.5;
     let mut x = -h;
     while x < w + h {
