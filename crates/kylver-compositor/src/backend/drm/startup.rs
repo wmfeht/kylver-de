@@ -811,13 +811,25 @@ fn build_and_prime_drm_runtime(
         vt_switch_hdr_recovery_deadline: None,
         last_empty_output_reprobe: None,
         clamshell_disabled_outputs: HashSet::new(),
+        surface_feedback_cache: HashMap::new(),
     };
-    disambiguate_all_connected_output_names(&mut rt);
-    super::cross_gpu::probe_all_active_secondary_gpu_tiers(&mut rt);
+    prime_drm_runtime(&mut rt, inputs.signal_watcher);
+
+    (
+        rt,
+        inputs.display_ctx.display,
+        inputs.display_ctx.listener,
+        inputs.display_ctx.socket_name,
+    )
+}
+
+fn prime_drm_runtime(rt: &mut DrmRuntime, signal_watcher: Arc<ShutdownSignalWatcher>) {
+    disambiguate_all_connected_output_names(rt);
+    super::cross_gpu::probe_all_active_secondary_gpu_tiers(rt);
     let validator_snapshot =
         std::rc::Rc::new(std::cell::RefCell::new(DrmValidatorSnapshot::default()));
     rt.validator_snapshot = Some(std::rc::Rc::clone(&validator_snapshot));
-    refresh_drm_validator_snapshot(&rt);
+    refresh_drm_validator_snapshot(rt);
     rt.state
         .output_management
         .set_validator(Some(build_drm_output_validator(std::rc::Rc::clone(
@@ -827,26 +839,19 @@ fn build_and_prime_drm_runtime(
         .set_hdr_capability_resolver(Some(build_drm_hdr_capability_resolver(std::rc::Rc::clone(
             &validator_snapshot,
         ))));
-    drain_pending_libinput_events(&mut rt);
-    let _ = poll_drm_logind(&mut rt, false, Instant::now());
-    flush_pending_drm_keyboard_leds(&mut rt);
-    sync_all_hw_cursors(&mut rt);
-    sync_drm_gamma_and_night_light(&mut rt);
+    drain_pending_libinput_events(rt);
+    let _ = poll_drm_logind(rt, false, Instant::now());
+    flush_pending_drm_keyboard_leds(rt);
+    sync_all_hw_cursors(rt);
+    sync_drm_gamma_and_night_light(rt);
 
-    if let Some(sig) = inputs.signal_watcher.drain_signal() {
+    if let Some(sig) = signal_watcher.drain_signal() {
         info!(
             signal = %sig,
             "received shutdown signal during startup; stopping DRM compositor"
         );
         rt.state.should_quit = true;
     }
-
-    (
-        rt,
-        inputs.display_ctx.display,
-        inputs.display_ctx.listener,
-        inputs.display_ctx.socket_name,
-    )
 }
 
 struct EventLoopInitOutcome {

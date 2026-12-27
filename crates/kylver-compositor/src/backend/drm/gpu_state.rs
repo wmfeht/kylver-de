@@ -183,6 +183,7 @@ pub(super) fn step_debounce_expiry<T>(
 pub(super) struct GpuEvictionBatch<'a> {
     pub(super) evicted_client_buffers: &'a [ClientBufferId],
     pub(super) removed_panel_ids: &'a [PanelId],
+    pub(super) evicted_foreign_copy_windows: &'a [u64],
 }
 
 pub(super) fn drain_cache_pair_evictions<T, O>(
@@ -209,13 +210,36 @@ pub(super) fn drain_cache_pair_evictions<T, O>(
     (evicted_any, dead_ids)
 }
 
+fn evict_transfer_ctx_entries(
+    transfer_ctx: Option<&mut kylver_gpu::VulkanTransferContext>,
+    client_keys: &[u64],
+    foreign_copy_windows: &[u64],
+    staging_keys_out: &mut Vec<u64>,
+) -> bool {
+    let Some(tctx) = transfer_ctx else {
+        return false;
+    };
+    let mut evicted_any =
+        !client_keys.is_empty() && tctx.evict_foreign_client_images(client_keys) > 0;
+    for &pool_key in foreign_copy_windows {
+        let keys = tctx.evict_foreign_copy_surface(pool_key);
+        if !keys.is_empty() {
+            evicted_any = true;
+            staging_keys_out.extend(keys);
+        }
+    }
+    evicted_any
+}
+
 pub(super) fn drain_gpu_evictions(
     gpus: &mut HashMap<DrmNode, DrmGpuSlot>,
     batch: GpuEvictionBatch<'_>,
     mut is_panel_live: impl FnMut(PanelId) -> bool,
-) -> (bool, Vec<ClientBufferId>) {
+) -> (bool, Vec<ClientBufferId>, Vec<u64>) {
     let mut evicted_any = false;
     let mut all_dead_ids = Vec::new();
+    let mut evicted_foreign_staging_keys = Vec::new();
+    let client_keys: Vec<u64> = batch.evicted_client_buffers.iter().map(|id| id.0).collect();
     for slot in gpus.values_mut() {
         let Some(active) = slot.active_mut() else {
             continue;
@@ -226,8 +250,14 @@ pub(super) fn drain_gpu_evictions(
             batch,
             &mut is_panel_live,
         );
-        evicted_any |= gpu_evicted;
+        evicted_any |= gpu_evicted
+            || evict_transfer_ctx_entries(
+                active.transfer_ctx.as_mut(),
+                &client_keys,
+                batch.evicted_foreign_copy_windows,
+                &mut evicted_foreign_staging_keys,
+            );
         all_dead_ids.extend(dead_ids);
     }
-    (evicted_any, all_dead_ids)
+    (evicted_any, all_dead_ids, evicted_foreign_staging_keys)
 }

@@ -20,6 +20,7 @@ mod dmabuf_feedback_sync;
 mod dpms_lid;
 mod event_loop;
 mod explicit_sync;
+mod foreign_surface_sync;
 mod formats;
 mod frame_callbacks;
 mod gamma;

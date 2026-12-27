@@ -152,6 +152,7 @@ fn drain_cache_pair_evictions_clears_all_active_gpus() {
     let batch = GpuEvictionBatch {
         evicted_client_buffers: &evicted_bufs,
         removed_panel_ids: &removed_panels,
+        evicted_foreign_copy_windows: &[],
     };
 
     let (evicted_primary, _) =

@@ -7,6 +7,7 @@ mod context_images;
 mod context_init;
 mod damage;
 mod foreign_copy;
+mod image_caches;
 mod probe;
 mod staging;
 mod staging_alloc;
@@ -39,5 +40,7 @@ pub use staging::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_foreign_copy;
 #[cfg(test)]
 mod tests_hw;

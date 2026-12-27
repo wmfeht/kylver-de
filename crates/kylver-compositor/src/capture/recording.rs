@@ -35,36 +35,137 @@ pub(super) struct CaptureEnvironment<'a> {
     pub(super) headless: bool,
 }
 
+struct RecordingGeometry {
+    region: [i32; 4],
+    only_window: Option<kylver_core::WindowId>,
+    width: u32,
+    height: u32,
+    resolved_output_id: Option<kylver_core::OutputId>,
+}
+
 fn resolve_recording_geometry(
     target: CaptureTarget,
     window_recording: Option<ResolvedWindowRecording>,
     env: &CaptureEnvironment<'_>,
-) -> Result<
-    (
-        [i32; 4],
-        Option<kylver_core::WindowId>,
-        u32,
-        u32,
-        Option<kylver_core::OutputId>,
-    ),
-    String,
-> {
+) -> Result<RecordingGeometry, String> {
     if let Some(win_rec) = window_recording {
-        return Ok((
-            win_rec.logical_region,
-            Some(win_rec.window_id),
-            win_rec.physical_crop.width.max(2),
-            win_rec.physical_crop.height.max(2),
-            Some(win_rec.output_id),
-        ));
+        return Ok(RecordingGeometry {
+            region: win_rec.logical_region,
+            only_window: Some(win_rec.window_id),
+            width: win_rec.physical_crop.width.max(2),
+            height: win_rec.physical_crop.height.max(2),
+            resolved_output_id: Some(win_rec.output_id),
+        });
     }
     let (region, only_window) = resolve_target_region(target, env.output_size, env.windows, true)?;
     let width = u32::try_from(region[2].max(2)).unwrap_or(2);
     let height = u32::try_from(region[3].max(2)).unwrap_or(2);
-    Ok((region, only_window, width, height, None))
+    Ok(RecordingGeometry {
+        region,
+        only_window,
+        width,
+        height,
+        resolved_output_id: None,
+    })
+}
+
+struct ActiveRecordingSpec<'a> {
+    session_id: u64,
+    target_output_id: kylver_core::OutputId,
+    geometry: RecordingGeometry,
+    request: &'a RecordingRequest,
+    media: (bool, String, std::path::PathBuf, (f32, f32, f32)),
+}
+
+fn build_active_recording(
+    spec: ActiveRecordingSpec<'_>,
+) -> (ActiveRecording, mpsc::Receiver<Vec<u8>>) {
+    let RecordingGeometry {
+        region,
+        only_window,
+        width,
+        height,
+        ..
+    } = spec.geometry;
+    let (is_hdr10, encoder, output_path, (display_peak_nits, display_min_nits, max_fall_nits)) =
+        spec.media;
+    let fps = spec.request.fps.clamp(10, 120);
+    let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+    let started_at = Instant::now();
+    let recording = ActiveRecording {
+        session_id: spec.session_id,
+        target_output_id: spec.target_output_id,
+        target: spec.request.target,
+        only_window,
+        region,
+        width,
+        height,
+        audio: spec.request.audio,
+        fps,
+        include_cursor: spec.request.include_cursor,
+        is_hdr10,
+        display_peak_nits,
+        display_min_nits,
+        max_fall_nits,
+        output_path,
+        encoder,
+        started_at,
+        started_at_unix_ms: now_unix_ms(),
+        next_frame_at: started_at,
+        frame_interval: Duration::from_secs_f64(1.0 / f64::from(fps)),
+        frames_written: Arc::new(AtomicU64::new(0)),
+        alive: Arc::new(AtomicBool::new(true)),
+        frame_tx: Some(frame_tx),
+        worker: None,
+    };
+    (recording, frame_rx)
+}
+
+fn apply_hdr_fallback_notice(
+    tx: &mpsc::Sender<AsyncCaptureCompletion>,
+    outcome: &mut CaptureActionOutcome,
+    note: Option<String>,
+) {
+    let Some(note) = note else {
+        return;
+    };
+    let _ = tx.send(AsyncCaptureCompletion::Error { message: note });
+    if let CaptureActionOutcome::Ok { message, .. } = outcome {
+        message.push_str(" [SDR H.264 fallback: no 10-bit HDR encoder found]");
+    }
 }
 
 impl CaptureManager {
+    fn want_hdr10_recording(&self) -> bool {
+        matches!(
+            (self.recording_color_mode, self.recording_output_is_hdr),
+            (
+                kylver_tokens::hdr::RecordingColorMode::Hdr10
+                    | kylver_tokens::hdr::RecordingColorMode::Auto,
+                true
+            )
+        )
+    }
+
+    fn resolve_recording_encoder(&mut self, headless: bool) -> (bool, String, Option<String>) {
+        let want_hdr10 = self.want_hdr10_recording();
+        if headless {
+            return (want_hdr10, "headless-mock".to_owned(), None);
+        }
+        if !want_hdr10 {
+            return (false, self.detect_sdr_encoder(), None);
+        }
+        if let Some(enc) = self.detect_hdr10_encoder() {
+            return (true, enc, None);
+        }
+        let sdr_enc = self.detect_sdr_encoder();
+        let msg = format!(
+            "No 10-bit HDR ffmpeg encoder available; falling back to SDR H.264 ({sdr_enc})"
+        );
+        tracing::warn!("{msg}");
+        (false, sdr_enc, Some(msg))
+    }
+
     pub(super) fn start_recording(
         &mut self,
         request: RecordingRequest,
@@ -73,90 +174,32 @@ impl CaptureManager {
         if self.active_recording.is_some() {
             return Err("a screen recording is already active".to_owned());
         }
-        let (region, only_window, width, height, resolved_output_id) =
-            resolve_recording_geometry(request.target, request.window_recording, &env)?;
-        let fps = request.fps.clamp(10, 120);
-
-        let path = recording_path(request.save_path)?;
-        let want_hdr10 = matches!(
-            (self.recording_color_mode, self.recording_output_is_hdr),
-            (
-                kylver_tokens::hdr::RecordingColorMode::Hdr10
-                    | kylver_tokens::hdr::RecordingColorMode::Auto,
-                true
-            )
-        );
-        let (is_hdr10, encoder, fallback_notice) = if env.headless {
-            (want_hdr10, "headless-mock".to_owned(), None)
-        } else if want_hdr10 {
-            if let Some(enc) = self.detect_hdr10_encoder() {
-                (true, enc, None)
-            } else {
-                let sdr_enc = self.detect_sdr_encoder();
-                let msg = format!(
-                    "No 10-bit HDR ffmpeg encoder available; falling back to SDR H.264 ({sdr_enc})"
-                );
-                tracing::warn!("{msg}");
-                (false, sdr_enc, Some(msg))
-            }
-        } else {
-            (false, self.detect_sdr_encoder(), None)
-        };
-        let target_output_id = resolved_output_id
+        let geometry = resolve_recording_geometry(request.target, request.window_recording, &env)?;
+        let path = recording_path(request.save_path.clone())?;
+        let (is_hdr10, encoder, fallback_notice) = self.resolve_recording_encoder(env.headless);
+        let target_output_id = geometry
+            .resolved_output_id
             .or(self.recording_target_output_id)
             .unwrap_or(kylver_core::OutputId(1));
-        let (display_peak_nits, display_min_nits, max_fall_nits) = self.recording_mastering_nits;
 
-        let frames_written = Arc::new(AtomicU64::new(0));
-        let alive = Arc::new(AtomicBool::new(true));
-        let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(2);
-        let started_at = Instant::now();
-        let started_at_unix_ms = now_unix_ms();
-
-        let mut recording = ActiveRecording {
+        let (mut recording, frame_rx) = build_active_recording(ActiveRecordingSpec {
             session_id: self.next_recording_session_id,
             target_output_id,
-            target: request.target,
-            only_window,
-            region,
-            width,
-            height,
-            audio: request.audio,
-            fps,
-            include_cursor: request.include_cursor,
-            is_hdr10,
-            display_peak_nits,
-            display_min_nits,
-            max_fall_nits,
-            output_path: path,
-            encoder,
-            started_at,
-            started_at_unix_ms,
-            next_frame_at: started_at,
-            frame_interval: Duration::from_secs_f64(1.0 / f64::from(fps)),
-            frames_written,
-            alive,
-            frame_tx: Some(frame_tx),
-            worker: None,
-        };
-        recording.launch(
+            geometry,
+            request: &request,
+            media: (is_hdr10, encoder, path, self.recording_mastering_nits),
+        });
+        let vaapi_spawn_failed = recording.launch(
             env.headless,
             frame_rx,
             (&self.async_tx, &self.recording_gpu),
         )?;
+        if vaapi_spawn_failed {
+            self.mark_vaapi_failed(is_hdr10);
+        }
         self.next_recording_session_id = self.next_recording_session_id.wrapping_add(1).max(1);
         let mut outcome = self.active_recording.insert(recording).started_event();
-        if let Some(note) = fallback_notice {
-            let _ = self
-                .async_tx
-                .send(AsyncCaptureCompletion::Error { message: note });
-            if let CaptureActionOutcome::Ok {
-                ref mut message, ..
-            } = outcome
-            {
-                message.push_str(" [SDR H.264 fallback: no 10-bit HDR encoder found]");
-            }
-        }
+        apply_hdr_fallback_notice(&self.async_tx, &mut outcome, fallback_notice);
         Ok(outcome)
     }
 
@@ -214,32 +257,69 @@ impl CaptureManager {
         }
     }
 
-    fn detect_sdr_encoder(&mut self) -> String {
+    fn select_cached_encoder(
+        gpu: &ffmpeg::RecordingGpuContext,
+        is_hdr10: bool,
+        vaapi_failed: bool,
+    ) -> (Option<String>, bool) {
+        let fallback = if is_hdr10 { "libx265" } else { "libx264" };
+        if vaapi_failed && !gpu.should_probe_nvenc() {
+            return (Some(fallback.to_owned()), false);
+        }
+        let mut effective = gpu.clone();
+        if vaapi_failed {
+            effective.render_node_path = None;
+        }
+        let chosen = if is_hdr10 {
+            ffmpeg::probe_ffmpeg_hdr10_encoder(&effective)
+        } else {
+            Some(ffmpeg::probe_ffmpeg_encoder(&effective))
+        };
+        if let Some(ref enc) = chosen {
+            info!(
+                encoder = %enc,
+                is_hdr10,
+                "selected ffmpeg hardware/software encoder"
+            );
+        }
+        // Never permanently cache VAAPI encoders so a runtime failure can fall back to software.
+        let should_cache = !chosen.as_deref().is_some_and(ffmpeg::is_vaapi_encoder);
+        (chosen, should_cache)
+    }
+
+    pub(super) fn detect_sdr_encoder(&mut self) -> String {
         if let Some(ref enc) = self.detected_sdr_encoder {
             return enc.clone();
         }
-        let chosen = ffmpeg::probe_ffmpeg_encoder(&self.recording_gpu);
-        info!(encoder = %chosen, "selected ffmpeg hardware/software H.264 encoder");
-        // Never permanently cache VAAPI encoders so a runtime failure can fall back to libx264.
-        if !ffmpeg::is_vaapi_encoder(&chosen) {
-            self.detected_sdr_encoder = Some(chosen.clone());
+        let (chosen, cacheable) =
+            Self::select_cached_encoder(&self.recording_gpu, false, self.vaapi_sdr_failed);
+        let encoder = chosen.unwrap_or_else(|| "libx264".to_owned());
+        if cacheable {
+            self.detected_sdr_encoder = Some(encoder.clone());
+        }
+        encoder
+    }
+
+    pub(super) fn detect_hdr10_encoder(&mut self) -> Option<String> {
+        if let Some(ref cached) = self.detected_hdr10_encoder {
+            return cached.clone();
+        }
+        let (chosen, cacheable) =
+            Self::select_cached_encoder(&self.recording_gpu, true, self.vaapi_hdr10_failed);
+        if cacheable {
+            self.detected_hdr10_encoder = Some(chosen.clone());
         }
         chosen
     }
 
-    fn detect_hdr10_encoder(&mut self) -> Option<String> {
-        if let Some(ref cached) = self.detected_hdr10_encoder {
-            return cached.clone();
+    fn mark_vaapi_failed(&mut self, is_hdr10: bool) {
+        if is_hdr10 {
+            self.vaapi_hdr10_failed = true;
+            self.detected_hdr10_encoder = None;
+        } else {
+            self.vaapi_sdr_failed = true;
+            self.detected_sdr_encoder = None;
         }
-        let chosen = ffmpeg::probe_ffmpeg_hdr10_encoder(&self.recording_gpu);
-        if let Some(ref enc) = chosen {
-            info!(encoder = %enc, "selected ffmpeg hardware/software 10-bit HDR10 encoder");
-        }
-        // Never permanently cache VAAPI encoders so a runtime failure can fall back to libx265.
-        if !chosen.as_deref().is_some_and(ffmpeg::is_vaapi_encoder) {
-            self.detected_hdr10_encoder = Some(chosen.clone());
-        }
-        chosen
     }
 
     pub(crate) fn clear_failed_vaapi_encoder_cache(&mut self, encoder: &str, is_hdr10: bool) {
@@ -247,6 +327,7 @@ impl CaptureManager {
             return;
         }
         if is_hdr10 {
+            self.vaapi_hdr10_failed = true;
             if self
                 .detected_hdr10_encoder
                 .as_ref()
@@ -254,8 +335,11 @@ impl CaptureManager {
             {
                 self.detected_hdr10_encoder = None;
             }
-        } else if self.detected_sdr_encoder.as_deref() == Some(encoder) {
-            self.detected_sdr_encoder = None;
+        } else {
+            self.vaapi_sdr_failed = true;
+            if self.detected_sdr_encoder.as_deref() == Some(encoder) {
+                self.detected_sdr_encoder = None;
+            }
         }
     }
 }
@@ -269,13 +353,15 @@ impl ActiveRecording {
             &mpsc::Sender<AsyncCaptureCompletion>,
             &ffmpeg::RecordingGpuContext,
         ),
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        let mut vaapi_spawn_failed = false;
         let child = if headless {
             None
         } else {
             match ffmpeg::spawn_ffmpeg_recorder(self, gpu) {
                 Ok(child) => Some(child),
                 Err(err) if ffmpeg::is_vaapi_encoder(&self.encoder) => {
+                    vaapi_spawn_failed = true;
                     let fallback = ffmpeg::software_fallback_for_encoder(self.is_hdr10);
                     tracing::warn!(
                         failed_encoder = %self.encoder,
@@ -301,7 +387,7 @@ impl ActiveRecording {
             tx_done: tx.clone(),
         };
         self.worker = Some(worker.spawn(child, frames)?);
-        Ok(())
+        Ok(vaapi_spawn_failed)
     }
 
     fn started_event(&self) -> CaptureActionOutcome {

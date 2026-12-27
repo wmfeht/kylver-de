@@ -168,6 +168,8 @@ pub struct CaptureManager {
     async_rx: mpsc::Receiver<AsyncCaptureCompletion>,
     detected_sdr_encoder: Option<String>,
     detected_hdr10_encoder: Option<Option<String>>,
+    vaapi_sdr_failed: bool,
+    vaapi_hdr10_failed: bool,
     last_screenshot_path: Option<String>,
     last_recording_path: Option<String>,
     frozen_phase: FrozenCapturePhase,
@@ -203,6 +205,8 @@ impl CaptureManager {
             async_rx,
             detected_sdr_encoder: None,
             detected_hdr10_encoder: None,
+            vaapi_sdr_failed: false,
+            vaapi_hdr10_failed: false,
             last_screenshot_path: None,
             last_recording_path: None,
             frozen_phase: FrozenCapturePhase::Inactive,
@@ -221,6 +225,8 @@ impl CaptureManager {
         if self.recording_gpu != gpu {
             self.detected_sdr_encoder = None;
             self.detected_hdr10_encoder = None;
+            self.vaapi_sdr_failed = false;
+            self.vaapi_hdr10_failed = false;
             self.recording_gpu = gpu;
         }
     }

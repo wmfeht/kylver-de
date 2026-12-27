@@ -20,6 +20,7 @@ use crate::error::GpuError;
 use crate::format_table::fourcc_to_client_format;
 
 const FOREIGN_COPY_WAIT_TIMEOUT_MS: u32 = 500;
+pub(super) const FOREIGN_COPY_RING_SLOTS: usize = 3;
 
 pub(super) struct ForeignCopyStagingEntry {
     pub(super) id: u64,
@@ -40,6 +41,81 @@ impl ForeignCopyStagingEntry {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ForeignCopySurfacePool {
+    slots: Vec<ForeignCopyStagingEntry>,
+    next_slot: usize,
+}
+
+impl ForeignCopySurfacePool {
+    pub(super) fn slot_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.slots.iter().map(|entry| entry.id)
+    }
+
+    pub(super) fn drain_entries(&mut self) -> Vec<ForeignCopyStagingEntry> {
+        self.next_slot = 0;
+        std::mem::take(&mut self.slots)
+    }
+
+    pub(super) fn entry(&self, slot_index: usize) -> Option<&ForeignCopyStagingEntry> {
+        self.slots.get(slot_index)
+    }
+
+    pub(super) fn entry_mut(&mut self, slot_index: usize) -> Option<&mut ForeignCopyStagingEntry> {
+        self.slots.get_mut(slot_index)
+    }
+
+    fn advance_after(&mut self, slot_index: usize) {
+        self.next_slot = (slot_index + 1) % FOREIGN_COPY_RING_SLOTS;
+    }
+
+    fn replace_slot(
+        &mut self,
+        slot_index: usize,
+        entry: ForeignCopyStagingEntry,
+    ) -> Option<ForeignCopyStagingEntry> {
+        if slot_index < self.slots.len() {
+            Some(std::mem::replace(&mut self.slots[slot_index], entry))
+        } else {
+            self.slots.push(entry);
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RingSlotChoice {
+    Reuse(usize),
+    AppendNew(usize),
+    ReplaceWait(usize),
+}
+
+pub(super) fn select_foreign_ring_slot_action(
+    slot_states: &[(bool, bool)],
+    next_slot: usize,
+    max_slots: usize,
+) -> RingSlotChoice {
+    let len = slot_states.len();
+    if len > 0 {
+        for offset in 0..len {
+            let idx = (next_slot + offset) % len;
+            let (matches_spec, ready_now) = slot_states[idx];
+            if matches_spec && ready_now {
+                return RingSlotChoice::Reuse(idx);
+            }
+        }
+    }
+    if len < max_slots {
+        return RingSlotChoice::AppendNew(len);
+    }
+    let idx = next_slot % len;
+    if slot_states[idx].0 {
+        RingSlotChoice::Reuse(idx)
+    } else {
+        RingSlotChoice::ReplaceWait(idx)
+    }
+}
+
 pub struct ForeignCopyRequest<'a> {
     pub pool_key: u64,
     pub client_key: u64,
@@ -49,6 +125,7 @@ pub struct ForeignCopyRequest<'a> {
 
 pub struct ForeignCopyResult {
     pub pool_key: u64,
+    pub slot_index: usize,
     pub staging_id: u64,
     pub dmabuf_fd: OwnedFd,
     pub width: u32,
@@ -79,8 +156,8 @@ impl VulkanTransferContext {
         let desc = req.client_desc;
         let row_pitch = validate_foreign_copy_spec(desc)?;
 
-        let src_image = self.import_or_get_staging_image(req.client_key, desc)?;
-        let dst_image = self.ensure_foreign_copy_staging(
+        let src_image = self.import_or_get_foreign_client_image(req.client_key, desc)?;
+        let (slot_index, dst_image) = self.ensure_foreign_copy_staging(
             req.pool_key,
             LinearImageSpec {
                 width: desc.width,
@@ -106,31 +183,38 @@ impl VulkanTransferContext {
             width: desc.width,
             height: desc.height,
         }];
-        self.record_copy_commands(&RecordedCopySpec {
-            src_image,
-            dst_image,
-            copy_mode: TransferCopyMode::CopyImage,
-            rects: &full_rect,
-            barriers,
-        })?;
+        self.record_copy_or_cleanup(
+            &RecordedCopySpec {
+                src_image,
+                dst_image,
+                copy_mode: TransferCopyMode::CopyImage,
+                rects: &full_rect,
+                barriers,
+            },
+            wait_sem,
+            export_fence,
+        )?;
         let d_copy_done_sync_fd = self.finish_foreign_copy_submit(wait_sem, export_fence)?;
-        self.build_foreign_copy_result(req.pool_key, d_copy_done_sync_fd)
+        self.build_foreign_copy_result(req.pool_key, slot_index, d_copy_done_sync_fd)
     }
 
     fn build_foreign_copy_result(
         &self,
         pool_key: u64,
+        slot_index: usize,
         d_copy_done_sync_fd: Option<OwnedFd>,
     ) -> Result<ForeignCopyResult, GpuError> {
         let client_release_sync_fd = dup_optional_fd(d_copy_done_sync_fd.as_ref())?;
         let entry = self
-            .foreign_copy_entry(pool_key)
-            .expect("foreign copy staging entry just ensured");
+            .foreign_copy_surface(pool_key)
+            .and_then(|pool| pool.entry(slot_index))
+            .expect("foreign copy staging slot just ensured");
         let dmabuf_fd = rustix::io::fcntl_dupfd_cloexec(entry.fd.as_fd(), 0).map_err(|err| {
             GpuError::DmabufExport(format!("failed to dup foreign copy linear fd: {err}"))
         })?;
         Ok(ForeignCopyResult {
             pool_key,
+            slot_index,
             staging_id: entry.id,
             dmabuf_fd,
             width: entry.width,
@@ -147,25 +231,33 @@ impl VulkanTransferContext {
     pub fn store_foreign_copy_r_done_sync_fd(
         &mut self,
         pool_key: u64,
+        slot_index: usize,
         r_done_sync_fd: Option<OwnedFd>,
     ) {
-        if let Some(entry) = self.foreign_copy_entry_mut(pool_key) {
+        if let Some(entry) = self
+            .foreign_copy_surface_mut(pool_key)
+            .entry_mut(slot_index)
+        {
             entry.r_done_sync_fd = r_done_sync_fd;
         }
     }
 
-    pub fn evict_foreign_copy_surface(&mut self, pool_key: u64) -> bool {
-        let Some(entry) = self.remove_foreign_copy_entry(pool_key) else {
-            return false;
+    pub fn evict_foreign_copy_surface(&mut self, pool_key: u64) -> Vec<u64> {
+        let Some(mut pool) = self.remove_foreign_copy_surface(pool_key) else {
+            return Vec::new();
         };
         self.wait_queue_idle_unless_lost();
-        destroy_image_and_memories(self.device(), entry.image, [entry.memory]);
-        true
+        let mut evicted_ids = Vec::new();
+        for entry in pool.drain_entries() {
+            evicted_ids.push(entry.id);
+            destroy_image_and_memories(self.device(), entry.image, [entry.memory]);
+        }
+        evicted_ids
     }
 
-    pub fn clear_foreign_copy_pool(&mut self) {
+    pub fn clear_foreign_copy_pool(&mut self) -> Vec<u64> {
         self.wait_queue_idle_unless_lost();
-        self.drain_foreign_copy_pool();
+        self.drain_foreign_copy_pool()
     }
 
     #[must_use]
@@ -196,19 +288,17 @@ impl VulkanTransferContext {
         Ok(d_done)
     }
 
-    fn try_reuse_foreign_copy_staging(
-        &mut self,
-        pool_key: u64,
-        spec: LinearImageSpec,
-    ) -> Option<vk::Image> {
-        let matches = self
-            .foreign_copy_entry(pool_key)
-            .is_some_and(|e| e.matches_spec(spec.width, spec.height, spec.fourcc));
-        if !matches {
-            return None;
-        }
+    fn slot_ready_without_wait(entry: &ForeignCopyStagingEntry) -> bool {
+        let Some(fd) = entry.r_done_sync_fd.as_ref() else {
+            return true;
+        };
+        matches!(wait_sync_fd_blocking(fd.as_fd(), Some(0)), Ok(true))
+    }
+
+    fn try_reuse_slot(&mut self, pool_key: u64, slot_index: usize) -> Option<vk::Image> {
         let pending_fd = self
-            .foreign_copy_entry_mut(pool_key)
+            .foreign_copy_surface_mut(pool_key)
+            .entry_mut(slot_index)
             .and_then(|e| e.r_done_sync_fd.take());
         if let Some(fd) = pending_fd
             && !matches!(
@@ -219,41 +309,78 @@ impl VulkanTransferContext {
             self.wait_queue_idle_unless_lost();
             return None;
         }
-        self.foreign_copy_entry(pool_key).map(|entry| entry.image)
+        let pool = self.foreign_copy_surface_mut(pool_key);
+        pool.advance_after(slot_index);
+        pool.entry(slot_index).map(|entry| entry.image)
     }
 
     fn ensure_foreign_copy_staging(
         &mut self,
         pool_key: u64,
         spec: LinearImageSpec,
-    ) -> Result<vk::Image, GpuError> {
-        if let Some(image) = self.try_reuse_foreign_copy_staging(pool_key, spec) {
-            return Ok(image);
-        }
-        if let Some(old) = self.remove_foreign_copy_entry(pool_key) {
-            self.wait_queue_idle_unless_lost();
-            destroy_image_and_memories(self.device(), old.image, [old.memory]);
-        }
-        let id = self.next_linear_id();
+    ) -> Result<(usize, vk::Image), GpuError> {
+        let (slot_states, next_slot) = {
+            let pool = self.foreign_copy_surface_mut(pool_key);
+            let states: Vec<(bool, bool)> = pool
+                .slots
+                .iter()
+                .map(|entry| {
+                    let matches = entry.matches_spec(spec.width, spec.height, spec.fourcc);
+                    let ready = matches && Self::slot_ready_without_wait(entry);
+                    (matches, ready)
+                })
+                .collect();
+            (states, pool.next_slot)
+        };
+        let choice =
+            select_foreign_ring_slot_action(&slot_states, next_slot, FOREIGN_COPY_RING_SLOTS);
+        let slot_index = match choice {
+            RingSlotChoice::Reuse(idx) => {
+                if let Some(image) = self.try_reuse_slot(pool_key, idx) {
+                    return Ok((idx, image));
+                }
+                idx
+            }
+            RingSlotChoice::AppendNew(idx) | RingSlotChoice::ReplaceWait(idx) => idx,
+        };
+        self.allocate_and_store_slot(pool_key, slot_index, spec)
+    }
+
+    fn allocate_and_store_slot(
+        &mut self,
+        pool_key: u64,
+        slot_index: usize,
+        spec: LinearImageSpec,
+    ) -> Result<(usize, vk::Image), GpuError> {
+        let id = self.next_foreign_copy_gen();
         let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
         let (exported, image, memory) =
             allocate_exported_linear_image_with_usage(self, spec, id, usage)?;
-        self.insert_foreign_copy_entry(
-            pool_key,
-            ForeignCopyStagingEntry {
-                id: exported.id,
-                image,
-                memory,
-                fd: exported.fd,
-                width: exported.width,
-                height: exported.height,
-                fourcc: exported.fourcc,
-                row_pitch: exported.row_pitch,
-                offset: exported.offset,
-                r_done_sync_fd: None,
-            },
-        );
-        Ok(image)
+        let entry = ForeignCopyStagingEntry {
+            id: exported.id,
+            image,
+            memory,
+            fd: exported.fd,
+            width: exported.width,
+            height: exported.height,
+            fourcc: exported.fourcc,
+            row_pitch: exported.row_pitch,
+            offset: exported.offset,
+            r_done_sync_fd: None,
+        };
+        let old = self
+            .foreign_copy_surface_mut(pool_key)
+            .replace_slot(slot_index, entry);
+        self.foreign_copy_surface_mut(pool_key)
+            .advance_after(slot_index);
+        if let Some(old_entry) = old {
+            if let Some(fd) = old_entry.r_done_sync_fd.as_ref() {
+                let _ = wait_sync_fd_blocking(fd.as_fd(), Some(FOREIGN_COPY_WAIT_TIMEOUT_MS));
+            }
+            self.wait_queue_idle_unless_lost();
+            destroy_image_and_memories(self.device(), old_entry.image, [old_entry.memory]);
+        }
+        Ok((slot_index, image))
     }
 }
 

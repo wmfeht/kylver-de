@@ -12,7 +12,8 @@ use super::context_images::{
     dmabuf_plane_ids, import_dmabuf_image,
 };
 use super::context_init::init_transfer_handles;
-use super::foreign_copy::ForeignCopyStagingEntry;
+use super::foreign_copy::ForeignCopySurfacePool;
+use super::image_caches::{CachedImageKind, ImportedImageCaches};
 use crate::client_import::{DmabufPlaneDesc, MAX_DMABUF_PLANES};
 use crate::device::modifiers::{TransferFormatFeatures, query_transfer_format_features};
 use crate::device::{DrmNodeId, with_vulkan_init_lock};
@@ -110,11 +111,11 @@ pub struct VulkanTransferContext {
     command_buffer: vk::CommandBuffer,
     idle_export_fences: Vec<vk::Fence>,
     idle_semaphores: Vec<vk::Semaphore>,
-    imported_scanout_images: HashMap<u64, ImportedScanoutImage>,
-    imported_staging_images: HashMap<u64, ImportedScanoutImage>,
+    imported_images: ImportedImageCaches<ImportedScanoutImage>,
     owned_linear_images: HashMap<u64, (vk::Image, vk::DeviceMemory)>,
-    foreign_copy_pool: HashMap<u64, ForeignCopyStagingEntry>,
+    foreign_copy_pool: HashMap<u64, ForeignCopySurfacePool>,
     next_owned_linear_id: u64,
+    next_foreign_copy_gen: u64,
     device_lost: AtomicBool,
 }
 
@@ -126,8 +127,18 @@ impl std::fmt::Debug for VulkanTransferContext {
             .field("supports_graphics", &self.supports_graphics)
             .field("supports_drm_modifier", &self.supports_drm_modifier)
             .field("device_lost", &self.is_device_lost())
-            .field("cached_scanout_count", &self.imported_scanout_images.len())
-            .field("cached_staging_count", &self.imported_staging_images.len())
+            .field(
+                "cached_scanout_count",
+                &self.imported_images.len(CachedImageKind::Scanout),
+            )
+            .field(
+                "cached_staging_count",
+                &self.imported_images.len(CachedImageKind::Staging),
+            )
+            .field(
+                "cached_foreign_client_count",
+                &self.imported_images.len(CachedImageKind::ForeignClient),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -170,11 +181,11 @@ impl VulkanTransferContext {
                 command_buffer: h.command_buffer,
                 idle_export_fences: Vec::new(),
                 idle_semaphores: Vec::new(),
-                imported_scanout_images: HashMap::new(),
-                imported_staging_images: HashMap::new(),
+                imported_images: ImportedImageCaches::new(),
                 owned_linear_images: HashMap::new(),
                 foreign_copy_pool: HashMap::new(),
                 next_owned_linear_id: 1,
+                next_foreign_copy_gen: 1,
                 device_lost: AtomicBool::new(false),
             })
         })
@@ -216,7 +227,10 @@ impl VulkanTransferContext {
     }
 
     pub(super) fn mark_scanout_initialized(&mut self, slot_key: u64) {
-        if let Some(dst) = self.imported_scanout_images.get_mut(&slot_key) {
+        if let Some(dst) = self
+            .imported_images
+            .get_mut(CachedImageKind::Scanout, slot_key)
+        {
             dst.initialized = true;
         }
     }
@@ -242,8 +256,8 @@ impl VulkanTransferContext {
 
     #[must_use]
     pub fn is_scanout_initialized(&self, slot_key: u64) -> bool {
-        self.imported_scanout_images
-            .get(&slot_key)
+        self.imported_images
+            .get(CachedImageKind::Scanout, slot_key)
             .is_some_and(|img| img.initialized)
     }
 
@@ -298,42 +312,35 @@ impl VulkanTransferContext {
             })
     }
 
-    pub fn clear_imported_caches(&mut self) {
+    pub fn clear_imported_caches(&mut self) -> Vec<u64> {
         self.wait_queue_idle_unless_lost();
-        self.drain_image_map(true);
-        self.drain_image_map(false);
-        self.drain_foreign_copy_pool();
+        self.drain_image_map(CachedImageKind::Scanout);
+        self.drain_image_map(CachedImageKind::Staging);
+        self.drain_image_map(CachedImageKind::ForeignClient);
+        self.drain_foreign_copy_pool()
     }
 
-    pub(super) fn next_linear_id(&mut self) -> u64 {
-        let id = self.next_owned_linear_id;
-        self.next_owned_linear_id = self.next_owned_linear_id.saturating_add(1);
+    pub(super) fn next_foreign_copy_gen(&mut self) -> u64 {
+        let id = self.next_foreign_copy_gen;
+        self.next_foreign_copy_gen = self.next_foreign_copy_gen.saturating_add(1).max(1);
         id
     }
 
-    pub(super) fn foreign_copy_entry(&self, pool_key: u64) -> Option<&ForeignCopyStagingEntry> {
+    pub(super) fn foreign_copy_surface(&self, pool_key: u64) -> Option<&ForeignCopySurfacePool> {
         self.foreign_copy_pool.get(&pool_key)
     }
 
-    pub(super) fn foreign_copy_entry_mut(
+    pub(super) fn foreign_copy_surface_mut(
         &mut self,
         pool_key: u64,
-    ) -> Option<&mut ForeignCopyStagingEntry> {
-        self.foreign_copy_pool.get_mut(&pool_key)
+    ) -> &mut ForeignCopySurfacePool {
+        self.foreign_copy_pool.entry(pool_key).or_default()
     }
 
-    pub(super) fn insert_foreign_copy_entry(
+    pub(super) fn remove_foreign_copy_surface(
         &mut self,
         pool_key: u64,
-        entry: ForeignCopyStagingEntry,
-    ) {
-        self.foreign_copy_pool.insert(pool_key, entry);
-    }
-
-    pub(super) fn remove_foreign_copy_entry(
-        &mut self,
-        pool_key: u64,
-    ) -> Option<ForeignCopyStagingEntry> {
+    ) -> Option<ForeignCopySurfacePool> {
         self.foreign_copy_pool.remove(&pool_key)
     }
 
@@ -341,24 +348,57 @@ impl VulkanTransferContext {
         self.foreign_copy_pool.len()
     }
 
-    pub(super) fn drain_foreign_copy_pool(&mut self) {
+    pub(super) fn drain_foreign_copy_pool(&mut self) -> Vec<u64> {
+        let mut evicted_ids = Vec::new();
         let Some(device) = self.device.as_ref() else {
+            for pool in self.foreign_copy_pool.values() {
+                evicted_ids.extend(pool.slot_ids());
+            }
             self.foreign_copy_pool.clear();
-            return;
+            return evicted_ids;
         };
-        for (_, entry) in self.foreign_copy_pool.drain() {
-            destroy_image_and_memories(device, entry.image, [entry.memory]);
+        for (_, mut pool) in self.foreign_copy_pool.drain() {
+            for entry in pool.drain_entries() {
+                evicted_ids.push(entry.id);
+                destroy_image_and_memories(device, entry.image, [entry.memory]);
+            }
         }
+        evicted_ids
     }
 
     pub fn evict_staging_images(&mut self) {
         self.wait_queue_idle_unless_lost();
-        self.drain_image_map(false);
+        self.drain_image_map(CachedImageKind::Staging);
     }
 
     pub fn clear_imported_scanout_images(&mut self) {
         self.wait_queue_idle_unless_lost();
-        self.drain_image_map(true);
+        self.drain_image_map(CachedImageKind::Scanout);
+    }
+
+    pub fn clear_imported_foreign_client_images(&mut self) {
+        self.wait_queue_idle_unless_lost();
+        self.drain_image_map(CachedImageKind::ForeignClient);
+    }
+
+    pub fn evict_foreign_client_images(&mut self, client_keys: &[u64]) -> usize {
+        if client_keys.is_empty() {
+            return 0;
+        }
+        let removed = self
+            .imported_images
+            .remove_keys(CachedImageKind::ForeignClient, client_keys);
+        if removed.is_empty() {
+            return 0;
+        }
+        self.wait_queue_idle_unless_lost();
+        if let Some(device) = self.device.as_ref() {
+            for entry in removed {
+                destroy_image_and_memories(device, entry.image, entry.memories);
+            }
+            return client_keys.len();
+        }
+        0
     }
 
     #[expect(
@@ -378,16 +418,11 @@ impl VulkanTransferContext {
         }
     }
 
-    fn drain_image_map(&mut self, scanout: bool) {
+    fn drain_image_map(&mut self, kind: CachedImageKind) {
         let Some(device) = self.device.as_ref() else {
             return;
         };
-        let map = if scanout {
-            &mut self.imported_scanout_images
-        } else {
-            &mut self.imported_staging_images
-        };
-        for (_, entry) in map.drain() {
+        for entry in self.imported_images.drain(kind) {
             destroy_image_and_memories(device, entry.image, entry.memories);
         }
     }
@@ -402,7 +437,7 @@ impl VulkanTransferContext {
             usage: vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
             label: "scanout",
         };
-        self.import_or_get_cached_image(true, slot_key, params)
+        self.import_or_get_cached_image(CachedImageKind::Scanout, slot_key, params)
     }
 
     pub fn import_or_get_staging_image(
@@ -415,51 +450,49 @@ impl VulkanTransferContext {
             usage: vk::ImageUsageFlags::TRANSFER_SRC,
             label: "staging",
         };
-        self.import_or_get_cached_image(false, staging_key, params)
+        self.import_or_get_cached_image(CachedImageKind::Staging, staging_key, params)
+            .map(|e| e.raw_image())
+    }
+
+    pub fn import_or_get_foreign_client_image(
+        &mut self,
+        client_key: u64,
+        desc: &TransferDmabufDesc<'_>,
+    ) -> Result<vk::Image, GpuError> {
+        let params = DmabufImportParams {
+            desc,
+            usage: vk::ImageUsageFlags::TRANSFER_SRC,
+            label: "foreign-client",
+        };
+        self.import_or_get_cached_image(CachedImageKind::ForeignClient, client_key, params)
             .map(|e| e.raw_image())
     }
 
     fn import_or_get_cached_image(
         &mut self,
-        scanout: bool,
+        kind: CachedImageKind,
         key: u64,
         params: DmabufImportParams<'_>,
     ) -> Result<&mut ImportedScanoutImage, GpuError> {
         let plane_count = params.desc.planes.len();
         let plane_ids = dmabuf_plane_ids(params.desc.planes);
-        let matches = plane_count <= MAX_DMABUF_PLANES && {
-            let map = if scanout {
-                &self.imported_scanout_images
-            } else {
-                &self.imported_staging_images
-            };
-            map.get(&key)
-                .is_some_and(|e| e.matches(params.desc, &plane_ids[..plane_count]))
-        };
+        let matches = plane_count <= MAX_DMABUF_PLANES
+            && self
+                .imported_images
+                .get(kind, key)
+                .is_some_and(|e| e.matches(params.desc, &plane_ids[..plane_count]));
         if !matches {
-            let removed = if scanout {
-                self.imported_scanout_images.remove(&key)
-            } else {
-                self.imported_staging_images.remove(&key)
-            };
-            if let Some(old) = removed {
+            if let Some(old) = self.imported_images.remove(kind, key) {
                 self.wait_queue_idle_unless_lost();
                 destroy_image_and_memories(self.device(), old.image, old.memories);
             }
             let imported = import_dmabuf_image(self, params, plane_ids)?;
-            let map = if scanout {
-                &mut self.imported_scanout_images
-            } else {
-                &mut self.imported_staging_images
-            };
-            map.insert(key, imported);
+            self.imported_images.insert(kind, key, imported);
         }
-        let map = if scanout {
-            &mut self.imported_scanout_images
-        } else {
-            &mut self.imported_staging_images
-        };
-        Ok(map.get_mut(&key).expect("cached image inserted"))
+        Ok(self
+            .imported_images
+            .get_mut(kind, key)
+            .expect("cached image inserted"))
     }
 
     pub fn allocate_host_visible_linear_image(
@@ -564,9 +597,10 @@ impl VulkanTransferContext {
     )]
     fn destroy_inner(&mut self) {
         self.wait_queue_idle_unless_lost();
-        self.drain_image_map(true);
-        self.drain_image_map(false);
-        self.drain_foreign_copy_pool();
+        self.drain_image_map(CachedImageKind::Scanout);
+        self.drain_image_map(CachedImageKind::Staging);
+        self.drain_image_map(CachedImageKind::ForeignClient);
+        let _ = self.drain_foreign_copy_pool();
         if let Some(device) = self.device.take() {
             for (_, (image, memory)) in self.owned_linear_images.drain() {
                 destroy_image_and_memories(&device, image, [memory]);

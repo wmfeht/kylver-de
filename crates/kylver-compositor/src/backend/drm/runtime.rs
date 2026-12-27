@@ -834,6 +834,10 @@ pub(super) struct DrmRuntime {
     pub(super) vt_switch_hdr_recovery_deadline: Option<Instant>,
     pub(super) last_empty_output_reprobe: Option<Instant>,
     pub(super) clamshell_disabled_outputs: HashSet<String>,
+    pub(super) surface_feedback_cache: HashMap<
+        smithay::reexports::wayland_server::backend::ObjectId,
+        super::dmabuf_feedback_sync::SurfaceFeedbackCacheKey,
+    >,
 }
 
 impl DrmRuntime {

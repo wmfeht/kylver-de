@@ -111,10 +111,19 @@ fn failed_vaapi_encoder_is_never_permanently_cached_and_falls_back_to_software()
     assert_eq!(software_fallback_for_encoder(true), "libx265");
 
     let mut mgr = CaptureManager::new();
+    mgr.set_recording_gpu_context(gpu_ctx(Some("/dev/dri/renderD129"), false, false));
     mgr.detected_sdr_encoder = Some("h264_vaapi".to_owned());
     mgr.detected_hdr10_encoder = Some(Some("hevc_vaapi".to_owned()));
     mgr.clear_failed_vaapi_encoder_cache("h264_vaapi", false);
     mgr.clear_failed_vaapi_encoder_cache("hevc_vaapi", true);
     assert!(mgr.detected_sdr_encoder.is_none());
     assert!(mgr.detected_hdr10_encoder.is_none());
+    assert!(mgr.vaapi_sdr_failed);
+    assert!(mgr.vaapi_hdr10_failed);
+    assert_eq!(mgr.detect_sdr_encoder(), "libx264");
+    assert_eq!(mgr.detect_hdr10_encoder().as_deref(), Some("libx265"));
+
+    mgr.set_recording_gpu_context(gpu_ctx(Some("/dev/dri/renderD130"), false, false));
+    assert!(!mgr.vaapi_sdr_failed);
+    assert!(!mgr.vaapi_hdr10_failed);
 }

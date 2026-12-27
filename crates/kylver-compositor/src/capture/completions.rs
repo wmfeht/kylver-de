@@ -98,7 +98,7 @@ impl CaptureManager {
                 failed_encoder = %encoder,
                 fallback,
                 error = %err,
-                "VAAPI screen recording failed at runtime; cleared cache so next recording falls back to software encoder"
+                "VAAPI screen recording failed at runtime; disabled VAAPI for this GPU so next recording falls back to software encoder"
             );
             format!("{err} (will fall back to {fallback} on next recording)")
         } else {

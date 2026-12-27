@@ -248,6 +248,7 @@ impl KylverState {
         self.default_dmabuf_fourccs = default_feedback_fourccs(&formats);
         self.render_sampleable_formats = dmabuf_formats_to_pairs(&formats);
         self.default_dmabuf_feedback = feedback.clone();
+        self.dmabuf_formats_gen = self.dmabuf_formats_gen.wrapping_add(1).max(1);
         self.capture_dmabuf_dev_t = main_device_rdev;
         info!(
             format_count = formats.len(),
@@ -280,8 +281,16 @@ impl KylverState {
         &self.allowed_secondary_scanout_formats
     }
 
+    #[must_use]
+    pub const fn dmabuf_formats_gen(&self) -> u64 {
+        self.dmabuf_formats_gen
+    }
+
     pub fn set_allowed_secondary_scanout_formats(&mut self, formats: Vec<ScanoutFormatModifier>) {
-        self.allowed_secondary_scanout_formats = formats;
+        if self.allowed_secondary_scanout_formats != formats {
+            self.allowed_secondary_scanout_formats = formats;
+            self.dmabuf_formats_gen = self.dmabuf_formats_gen.wrapping_add(1).max(1);
+        }
     }
 
     pub fn set_dmabuf_validation_sets(
@@ -291,6 +300,7 @@ impl KylverState {
     ) {
         self.render_sampleable_formats = render_sampleable;
         self.allowed_secondary_scanout_formats = secondary_scanout;
+        self.dmabuf_formats_gen = self.dmabuf_formats_gen.wrapping_add(1).max(1);
     }
 
     #[must_use]
@@ -378,6 +388,10 @@ impl KylverState {
 
     pub fn take_evicted_client_buffers(&mut self) -> Vec<ClientBufferId> {
         std::mem::take(&mut self.evicted_client_buffers)
+    }
+
+    pub fn take_evicted_foreign_copy_windows(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.evicted_foreign_copy_windows)
     }
 
     #[must_use]

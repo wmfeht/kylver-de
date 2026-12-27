@@ -11,30 +11,39 @@ use smithay::{
 use std::{os::fd::AsFd, sync::Mutex};
 use tracing::warn;
 
-#[derive(Debug, Default)]
-pub struct DirectScanoutRelease(Option<DrmSyncPoint>);
+trait ReleasePoint {
+    fn signal_point(&self) -> Result<(), String>;
+}
 
-impl DirectScanoutRelease {
-    #[must_use]
-    pub const fn new(point: Option<DrmSyncPoint>) -> Self {
+impl ReleasePoint for DrmSyncPoint {
+    fn signal_point(&self) -> Result<(), String> {
+        self.signal().map_err(|err| err.to_string())
+    }
+}
+
+#[derive(Debug)]
+struct OnceReleaseGuard<P: ReleasePoint>(Option<P>);
+
+impl<P: ReleasePoint> Default for OnceReleaseGuard<P> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<P: ReleasePoint> OnceReleaseGuard<P> {
+    const fn new(point: Option<P>) -> Self {
         Self(point)
     }
 
-    #[must_use]
-    pub const fn none() -> Self {
-        Self(None)
-    }
-
-    #[must_use]
-    pub const fn is_armed(&self) -> bool {
+    const fn is_armed(&self) -> bool {
         self.0.is_some()
     }
 
-    pub fn signal_now(&mut self) -> bool {
+    fn signal_now(&mut self) -> bool {
         let Some(point) = self.0.take() else {
             return false;
         };
-        if let Err(err) = point.signal() {
+        if let Err(err) = point.signal_point() {
             warn!(
                 error = %err,
                 "failed to signal direct-scanout explicit-sync release point"
@@ -44,9 +53,33 @@ impl DirectScanoutRelease {
     }
 }
 
-impl Drop for DirectScanoutRelease {
+impl<P: ReleasePoint> Drop for OnceReleaseGuard<P> {
     fn drop(&mut self) {
         let _ = self.signal_now();
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct DirectScanoutRelease(OnceReleaseGuard<DrmSyncPoint>);
+
+impl DirectScanoutRelease {
+    #[must_use]
+    pub const fn new(point: Option<DrmSyncPoint>) -> Self {
+        Self(OnceReleaseGuard::new(point))
+    }
+
+    #[must_use]
+    pub const fn none() -> Self {
+        Self(OnceReleaseGuard::new(None))
+    }
+
+    #[must_use]
+    pub const fn is_armed(&self) -> bool {
+        self.0.is_armed()
+    }
+
+    pub fn signal_now(&mut self) -> bool {
+        self.0.signal_now()
     }
 }
 
@@ -353,5 +386,40 @@ mod tests {
         let mut guard = DirectScanoutRelease::new(None);
         assert!(!guard.is_armed());
         assert!(!guard.signal_now());
+    }
+
+    #[derive(Debug, Clone)]
+    struct CountingPoint(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl ReleasePoint for CountingPoint {
+        fn signal_point(&self) -> Result<(), String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn armed_release_guard_signals_exactly_once_across_drain_and_drop() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let explicit_count = Arc::new(AtomicUsize::new(0));
+        let mut armed = OnceReleaseGuard::new(Some(CountingPoint(Arc::clone(&explicit_count))));
+        assert!(armed.is_armed());
+        assert!(armed.signal_now());
+        assert!(!armed.is_armed());
+        assert!(!armed.signal_now());
+        drop(armed);
+        assert_eq!(explicit_count.load(Ordering::SeqCst), 1);
+
+        let drop_count = Arc::new(AtomicUsize::new(0));
+        {
+            let vblank_retired =
+                OnceReleaseGuard::new(Some(CountingPoint(Arc::clone(&drop_count))));
+            assert!(vblank_retired.is_armed());
+        }
+        assert_eq!(drop_count.load(Ordering::SeqCst), 1);
     }
 }

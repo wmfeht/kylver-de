@@ -126,10 +126,39 @@ pub(super) fn render_composited_dmabuf_frame_for_slot(
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
 ) -> Result<(), CompositedFrameError> {
-    if slot.gpu_node != rt.primary_node {
-        return super::cross_gpu::render_composited_cross_gpu_frame_for_slot(rt, slot, ctx);
+    let res = if slot.gpu_node != rt.primary_node {
+        super::cross_gpu::render_composited_cross_gpu_frame_for_slot(rt, slot, ctx)
+    } else {
+        render_primary_dmabuf_frame_for_slot(rt, slot, ctx)
+    };
+    if res.is_err() {
+        super::cross_gpu::cancel_pending_foreign_acquire_waits(
+            &mut rt.explicit_sync,
+            &mut slot.cross_gpu.pending_foreign_acquire_waits,
+        );
     }
-    render_primary_dmabuf_frame_for_slot(rt, slot, ctx)
+    res
+}
+
+fn prepare_primary_dmabuf_sync_handles(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    client_syncs: &[SurfaceSyncPoints],
+    (need_release_sync, had_capture_work): (bool, bool),
+) -> Result<(Vec<AcquireSyncHandle>, Option<ReleaseSyncHandle>), CompositedFrameError> {
+    let (mut acquire_waits, release_signal) =
+        match prepare_dmabuf_sync_handles(rt, client_syncs, need_release_sync, had_capture_work) {
+            Ok(handles) => handles,
+            Err(err) => {
+                super::cross_gpu::cancel_pending_foreign_acquire_waits(
+                    &mut rt.explicit_sync,
+                    &mut slot.cross_gpu.pending_foreign_acquire_waits,
+                );
+                return Err(err);
+            }
+        };
+    acquire_waits.append(&mut slot.cross_gpu.pending_foreign_acquire_waits);
+    Ok((acquire_waits, release_signal))
 }
 
 fn render_primary_dmabuf_frame_for_slot(
@@ -151,10 +180,12 @@ fn render_primary_dmabuf_frame_for_slot(
     let need_release_sync = rt.explicit_sync.is_explicit()
         && (slot.supports_in_fence || client_syncs.iter().any(|pts| pts.release_point.is_some()));
 
-    let (mut acquire_waits, release_signal) =
-        prepare_dmabuf_sync_handles(rt, &client_syncs, need_release_sync, had_capture_work)?;
-    acquire_waits.append(&mut slot.cross_gpu.pending_foreign_acquire_waits);
-
+    let (acquire_waits, release_signal) = prepare_primary_dmabuf_sync_handles(
+        rt,
+        slot,
+        &client_syncs,
+        (need_release_sync, had_capture_work),
+    )?;
     let include_cursor = !rt
         .state
         .hdr_store
@@ -175,7 +206,6 @@ fn render_primary_dmabuf_frame_for_slot(
             release_signal,
         },
     )?;
-
     if had_capture_work {
         sync_outcome = run_post_capture_dmabuf_release(
             rt,
@@ -190,20 +220,16 @@ fn render_primary_dmabuf_frame_for_slot(
             },
         )?;
     }
-
     let in_fence = resolve_dmabuf_in_fence(rt, slot, sync_outcome, client_syncs);
-    submit_and_finalize_dmabuf_slot(
-        rt,
-        slot,
-        ctx,
-        DmabufCommitArgs {
-            gbm_slot,
-            fb_handle,
-            output_u32,
-            in_fence,
-            damage_plan,
-        },
-    )
+    super::foreign_surface_sync::flush_pending_foreign_r_done(rt, slot, in_fence.as_ref());
+    let commit = DmabufCommitArgs {
+        gbm_slot,
+        fb_handle,
+        output_u32,
+        in_fence,
+        damage_plan,
+    };
+    submit_and_finalize_dmabuf_slot(rt, slot, ctx, commit)
 }
 
 pub(super) fn acquire_gbm_slot_and_fb(

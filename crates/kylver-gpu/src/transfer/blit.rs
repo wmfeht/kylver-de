@@ -112,6 +112,19 @@ pub(super) struct RecordedCopySpec<'a> {
     pub(super) barriers: SlotCopyBarrierPlan,
 }
 
+pub(super) fn handle_unsubmitted_copy_cleanup<S, F>(
+    wait_sem: Option<S>,
+    export_fence: F,
+    destroy_sem: impl FnOnce(S),
+    return_fence: impl FnOnce(F),
+) {
+    // TEMPORARY SYNC_FD wait semaphore must be destroyed, never returned to the idle pool.
+    if let Some(sem) = wait_sem {
+        destroy_sem(sem);
+    }
+    return_fence(export_fence);
+}
+
 impl VulkanTransferContext {
     pub fn execute_copy(
         &mut self,
@@ -138,14 +151,52 @@ impl VulkanTransferContext {
             external_qf,
             self.queue_family_index(),
         );
-        self.record_copy_commands(&RecordedCopySpec {
-            src_image,
-            dst_image,
-            copy_mode,
-            rects: req.damage_rects,
-            barriers,
-        })?;
+        self.record_copy_or_cleanup(
+            &RecordedCopySpec {
+                src_image,
+                dst_image,
+                copy_mode,
+                rects: req.damage_rects,
+                barriers,
+            },
+            wait_sem,
+            export_fence,
+        )?;
         self.finish_copy_submit(&req, wait_sem, export_fence)
+    }
+
+    pub(super) fn record_copy_or_cleanup(
+        &mut self,
+        spec: &RecordedCopySpec<'_>,
+        wait_sem: Option<vk::Semaphore>,
+        export_fence: vk::Fence,
+    ) -> Result<(), GpuError> {
+        if let Err(err) = self.record_copy_commands(spec) {
+            self.cleanup_unsubmitted_copy_sync(wait_sem, export_fence);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) fn cleanup_unsubmitted_copy_sync(
+        &mut self,
+        wait_sem: Option<vk::Semaphore>,
+        export_fence: vk::Fence,
+    ) {
+        let mut destroyed = None;
+        let mut returned = None;
+        handle_unsubmitted_copy_cleanup(
+            wait_sem,
+            export_fence,
+            |sem| destroyed = Some(sem),
+            |fence| returned = Some(fence),
+        );
+        if let Some(sem) = destroyed {
+            self.destroy_semaphore(sem);
+        }
+        if let Some(fence) = returned {
+            self.return_exportable_fence(fence);
+        }
     }
 
     pub(super) fn external_queue_family(&self) -> u32 {
