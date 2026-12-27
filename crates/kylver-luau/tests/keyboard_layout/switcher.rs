@@ -233,3 +233,51 @@ fn check_german_still_selected(rows: &[MenuRowSnapshot]) {
     );
     assert!(!rows[2].checked);
 }
+
+#[test]
+fn close_panel_clears_return_label_for_subsequent_direct_open() {
+    let bridge = Arc::new(KeyboardMockBridge::new(
+        KeyboardMockState::multi_layout_us_de_fr(),
+    ));
+    let mut mgr = load_manager(bridge);
+    let handle = mgr.extension_handle(EXT_ID).expect("extension handle");
+    let escape = || {
+        handle
+            .try_dispatch_key_with_reveal(json!({ "key": "Escape" }))
+            .expect("dispatch Escape")
+            .0
+    };
+
+    let _ = render_panel_some(&mut mgr);
+    dispatch_action_ok(
+        &mut mgr,
+        "opened_from",
+        json!({ "id": "kylver.bar-overflow", "label": "More Bar Items" }),
+    );
+    assert!(
+        !escape(),
+        "Escape must yield to overflow return while return_label is set"
+    );
+
+    dispatch_action_ok(&mut mgr, "close_panel", Value::Null);
+    let _ = render_panel_some(&mut mgr);
+    assert!(
+        escape(),
+        "close_panel must clear stale return_label so subsequent direct open handles Escape"
+    );
+
+    dispatch_action_ok(
+        &mut mgr,
+        "opened_from",
+        json!({ "id": "kylver.bar-overflow", "label": "More Bar Items" }),
+    );
+    let _ = render_bar_some(&mut mgr, &monitor_ctx("DP-1", false, true));
+    let _ = render_bar_some(&mut mgr, &monitor_ctx("DP-1", false, false));
+    let _ = render_panel_some(&mut mgr);
+    assert!(
+        escape(),
+        "external dismiss must clear stale return_label so subsequent direct open handles Escape"
+    );
+
+    assert_zero_runtime_errors(&mgr);
+}

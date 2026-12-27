@@ -114,7 +114,9 @@ struct DetailedRow<'a> {
 }
 
 const MIN_TEXT_CONTRAST: f32 = 4.5;
+const MIN_ICON_CONTRAST: f32 = 3.0;
 const SELECTED_ROW_FILL_ALPHA: f32 = 0.14;
+const TRAILING_CHECK_GAP: f32 = 12.0;
 
 fn linear_to_srgb(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
@@ -161,8 +163,8 @@ fn contrast_ratio(a: Color, b: Color) -> f32 {
 
 fn readable_checked_foreground(look: &KylverLook, row_bg: Color) -> Color {
     for candidate in [
-        look.text_accent,
         look.text_strong,
+        look.text_accent,
         look.kit.c.text_inverse,
         Color::WHITE,
         Color::BLACK,
@@ -172,6 +174,14 @@ fn readable_checked_foreground(look: &KylverLook, row_bg: Color) -> Color {
         }
     }
     look.text_strong
+}
+
+fn readable_checked_accent(look: &KylverLook, row_bg: Color, fallback: Color) -> Color {
+    if contrast_ratio(look.text_accent, row_bg) >= MIN_ICON_CONTRAST {
+        look.text_accent
+    } else {
+        fallback
+    }
 }
 
 impl DetailedRow<'_> {
@@ -196,15 +206,18 @@ impl DetailedRow<'_> {
         self.checked && !self.danger && !self.disabled
     }
 
+    fn checked_row_bg(&self, look: &KylverLook) -> Color {
+        let panel_bg = composite_srgb_over(look.bg_overlay, look.bg_base);
+        composite_srgb_over(self.checked_fill(look), panel_bg)
+    }
+
     fn foreground(&self, look: &KylverLook) -> Color {
         if self.disabled {
             look.kit.c.text_faint
         } else if self.danger {
             look.text_danger
         } else if self.checked {
-            let panel_bg = composite_srgb_over(look.bg_overlay, look.bg_base);
-            let row_bg = composite_srgb_over(self.checked_fill(look), panel_bg);
-            readable_checked_foreground(look, row_bg)
+            readable_checked_foreground(look, self.checked_row_bg(look))
         } else {
             look.text_base
         }
@@ -230,19 +243,42 @@ impl DetailedRow<'_> {
         Some(render_inline_glyph(icon, 15.0, icon_fg))
     }
 
-    fn trailing_el(&self, ctx: &RenderViewCtx<'_>, label: &str) -> El {
-        let look = ctx.look;
-        let tr_fg = if self.is_highlighted() {
-            look.text_strong
+    fn check_color(&self, look: &KylverLook, fg: Color) -> Color {
+        if self.is_highlighted() {
+            readable_checked_accent(look, self.checked_row_bg(look), fg)
         } else {
-            look.text_muted
+            fg
+        }
+    }
+
+    fn trailing_slot(
+        &self,
+        ctx: &RenderViewCtx<'_>,
+        (key, trailing): (&str, Option<&str>),
+        fg: Color,
+    ) -> Option<El> {
+        let look = ctx.look;
+        let check_fg = self.check_color(look, fg);
+        let Some(tr) = trailing else {
+            return self.check_column.then(|| self.check_slot(key, check_fg));
         };
-        text(label)
+        let tr_el = text(tr)
             .font(scale_text_style(
                 look.kit.ty.small,
                 ctx.panel_style.font_scale,
             ))
-            .color(tr_fg)
+            .color(self.trailing_color(look, fg));
+        if self.check_column {
+            Some(
+                row()
+                    .gap(TRAILING_CHECK_GAP)
+                    .items_center()
+                    .child(tr_el)
+                    .child(self.check_slot(key, check_fg)),
+            )
+        } else {
+            Some(tr_el)
+        }
     }
 
     fn content(&self, ctx: &RenderViewCtx<'_>, key: &str, trailing: Option<&str>) -> El {
@@ -260,11 +296,8 @@ impl DetailedRow<'_> {
             content = content.child(icon);
         }
         content = content.child(self.texts(ctx, fg));
-        if let Some(tr) = trailing {
-            content = content.child(self.trailing_el(ctx, tr));
-        }
-        if self.check_column {
-            content = content.child(self.check_slot(key, fg));
+        if let Some(slot) = self.trailing_slot(ctx, (key, trailing), fg) {
+            content = content.child(slot);
         }
         content
     }
@@ -317,15 +350,15 @@ impl DetailedRow<'_> {
         } else {
             look.text_muted
         };
-        let mut texts = col().grow(1.0).min_w(0.0).gap(1.0).child(
-            text(self.label)
-                .font(scale_text_style(
-                    look.kit.ty.ui_compact,
-                    ctx.panel_style.font_scale,
-                ))
-                .color(fg)
-                .truncate(),
-        );
+        let mut label_style = scale_text_style(look.kit.ty.ui_compact, ctx.panel_style.font_scale);
+        if self.checked && !self.disabled {
+            label_style.weight = label_style.weight.max(600.0);
+        }
+        let mut texts = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(1.0)
+            .child(text(self.label).font(label_style).color(fg).truncate());
         if let Some(sub) = self.subtitle.filter(|s| !s.is_empty()) {
             texts = texts.child(
                 text(sub)
@@ -358,6 +391,13 @@ mod tests {
             assert!(
                 ratio >= MIN_TEXT_CONTRAST,
                 "preset `{}` checked row contrast {ratio:.2}:1 below {MIN_TEXT_CONTRAST}:1",
+                preset.name
+            );
+            let check = readable_checked_accent(&look, row_bg, fg);
+            let check_ratio = contrast_ratio(check, row_bg);
+            assert!(
+                check_ratio >= MIN_ICON_CONTRAST,
+                "preset `{}` checked row check contrast {check_ratio:.2}:1 below {MIN_ICON_CONTRAST}:1",
                 preset.name
             );
         }

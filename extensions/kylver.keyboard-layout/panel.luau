@@ -408,20 +408,6 @@ function Panel.render(state: KeyboardLayoutState, panel_ctx: PanelCtx): ViewNode
 
 	-- Section 1: Input Methods (Fcitx5) — shown first when available with configured IMs.
 	if state.fcitx5.available and #state.fcitx5.input_methods > 0 then
-		table.insert(
-			body_children,
-			ui.section_header({
-				key = "kbd-fcitx5-header",
-				title = "Input Methods",
-				padding = { v = 2, h = 10 },
-				trailing = ui.text("Fcitx5", {
-					key = "kbd-fcitx5-source",
-					font_size = 10.5,
-					color = "text.muted",
-				}),
-			})
-		)
-
 		local im_rows: { ViewNode } = {}
 		for _, im in ipairs(state.fcitx5.input_methods) do
 			local display_name = Panel.im_display_name(im.name, im.layout)
@@ -443,27 +429,29 @@ function Panel.render(state: KeyboardLayoutState, panel_ctx: PanelCtx): ViewNode
 		table.insert(
 			body_children,
 			ui.col({
-				key = "kbd-fcitx5-group",
-				gap = 2,
-			}, im_rows)
+				key = "kbd-fcitx5-section",
+				gap = 4,
+			}, {
+				ui.section_header({
+					key = "kbd-fcitx5-header",
+					title = "Input Methods",
+					color = "text.base",
+					padding = { v = 2, h = 10 },
+					trailing = ui.text("Fcitx5", {
+						key = "kbd-fcitx5-source",
+						font_size = 10.5,
+						color = "text.base",
+					}),
+				}),
+				ui.col({
+					key = "kbd-fcitx5-group",
+					gap = 3,
+				}, im_rows),
+			})
 		)
 	end
 
 	-- Section 2: Keyboard Layouts (XKB)
-	table.insert(
-		body_children,
-		ui.section_header({
-			key = "kbd-xkb-header",
-			title = "Keyboard Layouts",
-			padding = { v = 2, h = 10 },
-			trailing = ui.text("XKB", {
-				key = "kbd-xkb-source",
-				font_size = 10.5,
-				color = "text.muted",
-			}),
-		})
-	)
-
 	local xkb_rows: { ViewNode } = {}
 	if #state.xkb.layouts > 0 then
 		for _, entry in ipairs(state.xkb.layouts) do
@@ -527,9 +515,25 @@ function Panel.render(state: KeyboardLayoutState, panel_ctx: PanelCtx): ViewNode
 	table.insert(
 		body_children,
 		ui.col({
-			key = "kbd-xkb-group",
-			gap = 2,
-		}, xkb_rows)
+			key = "kbd-xkb-section",
+			gap = 4,
+		}, {
+			ui.section_header({
+				key = "kbd-xkb-header",
+				title = "Keyboard Layouts",
+				color = "text.base",
+				padding = { v = 2, h = 10 },
+				trailing = ui.text("XKB", {
+					key = "kbd-xkb-source",
+					font_size = 10.5,
+					color = "text.base",
+				}),
+			}),
+			ui.col({
+				key = "kbd-xkb-group",
+				gap = 3,
+			}, xkb_rows),
+		})
 	)
 
 	-- Let the popup viewport measure the complete list and scroll only on overflow.
@@ -561,7 +565,7 @@ function Panel.render(state: KeyboardLayoutState, panel_ctx: PanelCtx): ViewNode
 		ui.separator({ key = "kbd-header-sep" }),
 		ui.col({
 			key = EXT_ID .. ".sources",
-			gap = 8,
+			gap = 12,
 		}, body_children),
 	})
 end
