@@ -104,6 +104,7 @@ pub struct LayoutPluginSummary {
     pub focus_policy: FocusPolicy,
     pub is_bundled: bool,
     pub is_override: bool,
+    pub enabled: bool,
     pub entry_file: String,
     pub manifest_target: EditorTarget,
     pub script_target: EditorTarget,

@@ -66,6 +66,55 @@ fn switch_workspace_does_not_cycle_layout_and_cycle_action_is_per_workspace() {
 }
 
 #[test]
+fn disabled_layouts_stay_active_until_switched_and_are_skipped_by_cycle() {
+    let mut state = CompositorState::new(Size::new(1000, 600));
+    let _ = reduce(
+        &mut state,
+        Action::SetAvailableLayouts {
+            layouts: vec![
+                "kylver.master".to_owned(),
+                "kylver.dwindle".to_owned(),
+                "kylver.scroll".to_owned(),
+                "kylver.floating".to_owned(),
+            ],
+            default_layout: "kylver.master".to_owned(),
+        },
+    );
+    let _ = reduce(
+        &mut state,
+        Action::SetWorkspaceLayout("kylver.scroll".to_owned()),
+    );
+    assert_eq!(state.active_layout_id(), "kylver.scroll");
+
+    let mut disabled = std::collections::BTreeSet::new();
+    disabled.insert("kylver.scroll".to_owned());
+    let _ = reduce(&mut state, Action::SetDisabledLayouts(disabled));
+    assert_eq!(state.active_layout_id(), "kylver.scroll");
+    assert_eq!(
+        state.enabled_layouts(),
+        vec!["kylver.master", "kylver.dwindle", "kylver.floating"]
+    );
+
+    let _ = reduce(&mut state, Action::CycleWorkspaceLayout);
+    assert_eq!(state.active_layout_id(), "kylver.floating");
+    let _ = reduce(&mut state, Action::CycleWorkspaceLayout);
+    assert_eq!(state.active_layout_id(), "kylver.master");
+    let _ = reduce(&mut state, Action::CycleWorkspaceLayout);
+    assert_eq!(state.active_layout_id(), "kylver.dwindle");
+    let _ = reduce(&mut state, Action::CycleWorkspaceLayout);
+    assert_eq!(state.active_layout_id(), "kylver.floating");
+
+    let mut only_floating = std::collections::BTreeSet::new();
+    only_floating.insert("kylver.master".to_owned());
+    only_floating.insert("kylver.dwindle".to_owned());
+    only_floating.insert("kylver.scroll".to_owned());
+    let _ = reduce(&mut state, Action::SetDisabledLayouts(only_floating));
+    assert_eq!(state.active_layout_id(), "kylver.floating");
+    let _ = reduce(&mut state, Action::CycleWorkspaceLayout);
+    assert_eq!(state.active_layout_id(), "kylver.floating");
+}
+
+#[test]
 fn moving_floating_window_to_workspace_dispatches_layout_events_for_stateful_z_order() {
     let mut state = CompositorState::new(Size::new(1280, 720));
     let mut engine = MockStatefulLayout::default();

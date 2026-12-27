@@ -88,23 +88,15 @@ impl SettingsState {
             self.focus_revealed_row(row_key, focus_key, tx);
         } else {
             self.focus_revealed_row(
-                "layouts-reload-row".to_owned(),
+                "layouts-reload-button".to_owned(),
                 "layouts-reload-button".to_owned(),
                 tx,
             );
         }
     }
 
-    pub fn set_workspace_layout_assignment(&mut self, workspace: u32, layout_id: Option<&str>) {
-        let banner = match layout_id {
-            Some(id) => format!("Assigned workspace {workspace} to {id}"),
-            None => format!("Cleared layout override for workspace {workspace}"),
-        };
-        self.record_host_result(
-            self.host
-                .set_workspace_layout_assignment(workspace, layout_id),
-            Some(banner),
-        );
+    pub fn set_layout_enabled(&mut self, id: &str, enabled: bool) {
+        self.record_host_result(self.host.set_layout_enabled(id, enabled), None);
         self.refresh_from_host();
     }
 

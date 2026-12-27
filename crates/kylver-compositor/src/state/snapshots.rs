@@ -127,7 +127,7 @@ impl KylverState {
             max_outcome_strength: self.max_outcome_strength,
             wayland_display: self.socket_name.clone(),
             xwayland_display: self.xwayland_display.clone(),
-            available_layouts: self.core.available_layouts().to_vec(),
+            available_layouts: self.core.enabled_layouts(),
             focused_window_id: self.core.focused_window().map(|id| id.0),
             shell_connected: self.shell.is_connected(),
             theme_name: theme.tokens.name.clone(),

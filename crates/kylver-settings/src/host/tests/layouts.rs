@@ -131,6 +131,30 @@ fn live_host_discovers_bundled_and_user_layouts_updates_defaults_and_persists_wo
         Some("user.custom")
     );
     assert!(!loaded.workspaces.contains_key(&3));
+
+    host.set_layout_enabled("user.custom", false)
+        .expect("disable custom layout");
+    let reloaded = host.workspace_layouts();
+    assert!(reloaded.is_disabled("user.custom"));
+    assert_eq!(
+        reloaded.workspaces.get(&2).map(String::as_str),
+        Some("user.custom")
+    );
+    let sock_unused = tmp.path().join("unused-after-disable.sock");
+    let reopened = isolated_host_with_xdg(&tmp, sock_unused);
+    let reopened_layouts = reopened.list_layouts();
+    let custom = reopened_layouts
+        .iter()
+        .find(|l| l.id == "user.custom")
+        .expect("disabled layout remains listed after reopen");
+    assert!(!custom.enabled);
+    assert!(
+        reopened_layouts
+            .iter()
+            .find(|l| l.id == "kylver.master")
+            .expect("master listed")
+            .enabled
+    );
 }
 
 #[test]

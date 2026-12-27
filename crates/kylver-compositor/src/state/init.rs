@@ -581,6 +581,9 @@ fn load_persisted_workspace_layouts(
     };
     match WorkspaceLayoutConfig::load_from_path(path) {
         Ok(cfg) => {
+            if !cfg.disabled.is_empty() {
+                let _ = kylver_core::reduce(core, Action::SetDisabledLayouts(cfg.disabled.clone()));
+            }
             let mut restored = cfg.resolve_against(core.available_layouts());
             if active_layout.is_some() {
                 restored.remove(&1);

@@ -420,47 +420,214 @@ fn remove_last_world_clock(last: &str) {
     });
 }
 
-#[test]
-fn layout_management_cards_reload_defaults_and_workspace_assignments() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Extensions, (SETTINGS_WIDTH, 1600.0));
-    step_expect_frame(&mut rt, "extensions layouts initial");
+fn layout_element(rt: &Panel, key: &str) -> rune::ElementInfo {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element `{key}`"))
+}
 
+fn layout_switch_toggled(rt: &Panel, label: &str) -> Option<rune::rune_a11y::Toggled> {
+    let tree = rt.runtime().accessibility_tree();
+    tree.nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| node.role() == rune::rune_a11y::Role::Switch && node.label() == Some(label))
+        .unwrap_or_else(|| panic!("missing switch a11y node `{label}`"))
+        .toggled()
+}
+
+fn assert_no_legacy_layout_controls(rt: &Panel) {
     let els = rt.runtime().elements();
     assert!(els.iter().any(|e| e.key.as_deref() == Some("layouts-card")));
     assert!(
         els.iter()
+            .any(|e| e.key.as_deref() == Some("layouts-reload-button"))
+    );
+    assert!(
+        !els.iter()
             .any(|e| e.key.as_deref() == Some("workspace-layouts-card"))
+    );
+    assert!(
+        !els.iter()
+            .any(|e| e.key.as_deref() == Some("workspace-layouts-heading"))
+    );
+    assert!(!els.iter().any(|e| {
+        e.key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("layouts-use-"))
+    }));
+    assert!(!els.iter().any(|e| {
+        e.key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("settings-choice-workspace-layout-"))
+    }));
+}
+
+fn assert_scroll_stays_disabled_after_reopen(host: &Arc<InMemorySettingsHost>) {
+    let host_dyn: Arc<dyn KylverSettingsHost> = host.clone();
+    let reopened = SettingsState::new(host_dyn, SettingsPage::Extensions);
+    assert!(
+        reopened
+            .layouts
+            .iter()
+            .find(|l| l.id == "kylver.scroll")
+            .is_some_and(|l| !l.enabled)
+    );
+    let mut reopened_rt = CpuPanelRuntime::new(
+        "org.kylver.Settings.test",
+        reopened,
+        view,
+        (1440.0, 900.0),
+        1.0,
+    )
+    .expect("reopen settings");
+    step_expect_frame(&mut reopened_rt, "reopened extensions layouts");
+    let scroll_after = layout_element(&reopened_rt, "layouts-toggle-kylver.scroll");
+    assert_eq!(scroll_after.label.as_deref(), Some("Enable Scroll"));
+    assert_eq!(
+        layout_switch_toggled(&reopened_rt, "Enable Scroll"),
+        Some(rune::rune_a11y::Toggled::False)
+    );
+    assert_eq!(
+        layout_element(&reopened_rt, "layouts-enabled-count")
+            .text
+            .as_deref(),
+        Some("3 of 4 enabled")
+    );
+    assert!(reopened_rt.inspect_state(|s| {
+        s.layouts
+            .iter()
+            .find(|l| l.id == "kylver.scroll")
+            .is_some_and(|l| !l.defaults.is_empty())
+    }));
+}
+
+#[test]
+fn layout_cards_replace_use_buttons_and_workspace_list_with_enable_switches() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Extensions, (1440.0, 900.0));
+    step_expect_frame(&mut rt, "extensions layouts initial");
+
+    assert_no_legacy_layout_controls(&rt);
+    assert_eq!(
+        layout_element(&rt, "layouts-enabled-count").text.as_deref(),
+        Some("4 of 4 enabled")
+    );
+    let scroll_switch = layout_element(&rt, "layouts-toggle-kylver.scroll");
+    assert_eq!(scroll_switch.role, "switch");
+    assert_eq!(scroll_switch.label.as_deref(), Some("Enable Scroll"));
+    assert_eq!(
+        layout_switch_toggled(&rt, "Enable Scroll"),
+        Some(rune::rune_a11y::Toggled::True)
     );
 
     click_control(
         &mut rt,
-        "layouts-reload-button",
-        "reload layouts card button",
+        "layouts-toggle-kylver.scroll",
+        "disable Scroll layout",
     );
+    click_control(&mut rt, "layouts-reload-button", "reload layouts");
     assert_eq!(host.layout_reloads(), 1);
+    assert!(host.workspace_layouts().is_disabled("kylver.scroll"));
 
-    let _ = rt.update_state(|s, _| {
-        s.select_layout_plugin("kylver.master");
-        s.update_layout_default("kylver.master", "min_master_ratio", json!(0.3));
-        s.set_workspace_layout_assignment(2, Some("kylver.scroll"));
+    assert_scroll_stays_disabled_after_reopen(&host);
+}
+
+#[test]
+fn layout_keyboard_expand_is_independent_of_switch_and_orders_options_above_files() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Extensions, (1440.0, 900.0));
+    step_expect_frame(&mut rt, "extensions keyboard initial");
+
+    let _ = rt.update_state(|_, tx| {
+        tx.focus("layouts-select-kylver.master", true);
         true
     });
-    step_expect_frame(&mut rt, "extensions layouts expanded");
+    step_expect_frame(&mut rt, "focus master trigger");
+    let _ = rt.key_event(KeyEvent::from(Key::Enter), true, false);
+    settle_drawer(&mut rt);
 
-    rt.inspect_state(|s| {
-        let master = s
-            .layouts
-            .iter()
-            .find(|l| l.id == "kylver.master")
-            .expect("master layout");
-        assert!(master.is_override);
-        assert_eq!(master.default_json("min_master_ratio"), Some(json!(0.3)));
-        assert_eq!(
-            s.workspace_layouts.workspaces.get(&2).map(String::as_str),
-            Some("kylver.scroll")
-        );
+    assert_eq!(
+        layout_element(&rt, "layouts-select-kylver.master").expanded,
+        Some(true)
+    );
+    assert_eq!(
+        layout_switch_toggled(&rt, "Enable Master Stack"),
+        Some(rune::rune_a11y::Toggled::True)
+    );
+    let options_y = layout_element(&rt, "layouts-options-kylver.master").rect[1];
+    let files_y = layout_element(&rt, "layouts-files-kylver.master").rect[1];
+    assert!(
+        options_y < files_y,
+        "layout options ({options_y}) must appear above Layout files ({files_y})"
+    );
+    assert!(
+        rt.runtime()
+            .find("layouts-drawer-edit-script-kylver.master")
+            .is_some()
+    );
+    assert!(
+        rt.runtime()
+            .find("layouts-drawer-edit-manifest-kylver.master")
+            .is_some()
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.select_layout_plugin("kylver.dwindle");
+        true
     });
-    assert_eq!(host.layout_reloads(), 2);
+    settle_drawer(&mut rt);
+    assert!(
+        rt.runtime()
+            .find("layouts-options-kylver.dwindle")
+            .is_none()
+    );
+    assert!(rt.runtime().find("layouts-files-kylver.dwindle").is_some());
+}
+
+#[test]
+fn layout_cards_fit_desktop_and_compact_widths_in_rounded_and_square_modes() {
+    for (w, h, roundness, ctx) in [
+        (1440.0, 900.0, 1.0, "layouts 1440x900 rounded"),
+        (1440.0, 900.0, 0.0, "layouts 1440x900 square"),
+        (760.0, 640.0, 1.0, "layouts 760x640 compact"),
+        (620.0, 560.0, 0.0, "layouts 620x560 narrow square"),
+    ] {
+        let (_host, mut rt) = open_page_at_size(SettingsPage::Extensions, (w, h));
+        let _ = rt.update_state(|s, _| {
+            s.select_layout_plugin("kylver.master");
+            s.set_layout_enabled("kylver.scroll", false);
+            s.look.roundness = roundness;
+            true
+        });
+        settle_drawer(&mut rt);
+        step_expect_frame(&mut rt, ctx);
+
+        let card = layout_element(&rt, "layouts-row-kylver.master").rect;
+        let toggle = layout_element(&rt, "layouts-toggle-kylver.master").rect;
+        let scroll_toggle = layout_element(&rt, "layouts-toggle-kylver.scroll").rect;
+        let files = layout_element(&rt, "layouts-files-kylver.master").rect;
+        assert!(
+            toggle[0] + toggle[2] <= card[0] + card[2] + 0.5,
+            "{ctx}: toggle ({toggle:?}) overflows card ({card:?})"
+        );
+        assert!(
+            files[0] + files[2] <= card[0] + card[2] + 0.5,
+            "{ctx}: files ({files:?}) overflows card ({card:?})"
+        );
+        if roundness == 0.0 {
+            assert_eq!(layout_element(&rt, "layouts-row-kylver.master").radius, 0.0);
+            assert_eq!(
+                layout_element(&rt, "layouts-toggle-kylver.master").radius,
+                0.0
+            );
+        } else {
+            assert!(layout_element(&rt, "layouts-row-kylver.master").radius > 0.0);
+            assert!(layout_element(&rt, "layouts-toggle-kylver.master").radius > 0.0);
+        }
+        assert_eq!(scroll_toggle.len(), 4);
+        assert!(rt.runtime().find("layouts-reload-button").is_some());
+    }
 }
 
 #[test]

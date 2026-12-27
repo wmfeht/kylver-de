@@ -143,6 +143,9 @@ fn try_dispatch_workspace_layout_and_move(
             layouts,
             default_layout,
         } => workspace::handle_set_available_layouts(ctx, layouts, default_layout),
+        Action::SetDisabledLayouts(disabled) => {
+            workspace::handle_set_disabled_layouts(ctx, disabled);
+        }
         Action::CycleWorkspaceLayout => workspace::handle_cycle_workspace_layout(ctx),
         Action::CycleWorkspaceLayoutOnOutput { output } => {
             workspace::handle_cycle_workspace_layout_on_output(ctx, output);

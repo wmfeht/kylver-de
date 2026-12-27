@@ -84,3 +84,90 @@ fn layout_reload_discovers_newly_created_user_layout_and_returns_metadata() {
         "expected plugin dir in entry metadata"
     );
 }
+
+fn init_layout_ipc_state(
+    display: &Display<KylverState>,
+    socket_name: &str,
+    layouts_dir: &Path,
+    layouts_toml: &Path,
+) -> KylverState {
+    let mut state = KylverState::new(
+        display.handle(),
+        socket_name.to_owned(),
+        Size::new(1280, 720),
+        false,
+        Some(layouts_dir),
+        None,
+        None,
+    )
+    .expect("init KylverState");
+    state.workspace_layouts_path = Some(layouts_toml.to_path_buf());
+    state
+}
+
+#[test]
+fn disabled_layout_disappears_from_switching_but_keeps_active_workspace_and_entry() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let layouts_toml = tmp.path().join("layouts.toml");
+    let display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = init_layout_ipc_state(
+        &display,
+        "kylver-ipc-layout-disable-test",
+        &tmp.path().join("layouts"),
+        &layouts_toml,
+    );
+
+    let set_scroll = ControlRequest::LayoutSet {
+        id: "kylver.scroll".to_owned(),
+        output: None,
+    };
+    assert!(matches!(
+        handle_request(&mut state, set_scroll.clone()),
+        DispatchOutcome::Immediate(ControlResponse::Ok { .. })
+    ));
+    assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+
+    let mut cfg = kylver_luau::WorkspaceLayoutConfig::load_from_path(&layouts_toml)
+        .expect("load layouts.toml");
+    cfg.set_enabled("kylver.scroll", false);
+    cfg.save_atomic(&layouts_toml).expect("save layouts.toml");
+    state.reload_workspace_layouts();
+    assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+    assert!(
+        !state
+            .compositor_snapshot()
+            .available_layouts
+            .contains(&"kylver.scroll".to_owned())
+    );
+
+    let DispatchOutcome::Immediate(ControlResponse::Ok { data, .. }) =
+        handle_request(&mut state, ControlRequest::LayoutReload)
+    else {
+        panic!("expected LayoutReload ok");
+    };
+    let payload = data.expect("payload");
+    let layouts: Vec<String> =
+        serde_json::from_value(payload["layouts"].clone()).expect("layouts array");
+    assert!(!layouts.contains(&"kylver.scroll".to_owned()));
+    let scroll_entry = payload["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["id"] == "kylver.scroll")
+        .expect("disabled layout must remain in entries");
+    assert_eq!(scroll_entry["enabled"], false);
+    assert_eq!(state.core.active_layout_id(), "kylver.scroll");
+
+    assert!(matches!(
+        handle_request(&mut state, ControlRequest::LayoutCycle { output: None }),
+        DispatchOutcome::Immediate(ControlResponse::Ok { .. })
+    ));
+    assert_ne!(state.core.active_layout_id(), "kylver.scroll");
+
+    let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+        handle_request(&mut state, set_scroll)
+    else {
+        panic!("expected setting disabled layout to fail");
+    };
+    assert!(message.contains("disabled"), "unexpected error: {message}");
+}

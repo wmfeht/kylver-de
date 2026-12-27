@@ -239,9 +239,10 @@ fn apply_effect_focus(state: &mut CompositorState, focus_id: Option<WindowId>) {
     }
 }
 
-pub(crate) fn cycle_output_workspace_layout(state: &mut CompositorState, output: OutputId) {
-    if state.available_layouts.len() <= 1 {
-        return;
+pub(crate) fn cycle_output_workspace_layout(state: &mut CompositorState, output: OutputId) -> bool {
+    let total = state.available_layouts.len();
+    if total == 0 {
+        return false;
     }
     let active_ws = state
         .outputs
@@ -250,13 +251,19 @@ pub(crate) fn cycle_output_workspace_layout(state: &mut CompositorState, output:
         .max(1);
     let key = WorkspaceKey::new(output, active_ws);
     let current = state.workspace_layout_id_for_key(key).to_owned();
-    let next_idx = state
+    let start_idx = state
         .available_layouts
         .iter()
         .position(|id| id == &current)
-        .map_or(0, |idx| (idx + 1) % state.available_layouts.len());
-    let next_id = state.available_layouts[next_idx].clone();
-    state.workspace_layouts.insert(key, next_id);
+        .unwrap_or(0);
+    for offset in 1..=total {
+        let candidate = &state.available_layouts[(start_idx + offset) % total];
+        if !state.is_layout_disabled(candidate) && candidate != &current {
+            state.workspace_layouts.insert(key, candidate.clone());
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy)]

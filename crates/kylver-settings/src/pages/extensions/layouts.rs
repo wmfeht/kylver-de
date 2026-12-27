@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: MIT
 
-use std::borrow::Cow;
+mod thumbnail;
+
 use std::collections::BTreeMap;
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_luau::{DefaultValue, FocusPolicy, SettingFieldSchema};
+use kylver_luau::{FocusPolicy, SettingFieldSchema};
 use kylver_services::EditorTarget;
-use rune::{El, col, row, text};
+use rune::{Color, Cursor, El, col, row, text};
+use rune_kit::headless::Disclosure;
 use serde_json::Value;
 
+use self::thumbnail::layout_thumbnail;
+
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, RowSpec, action_button, badge_pill, choice_menu,
-    group_card, icon_button, mono_font, option_row, row_desc_font, row_title_font,
+    action_button, card_surface, icon_button, panel_border, readable_body_ink, row_desc_font,
+    row_title_font, small_medium_font, switch_control,
 };
 use crate::host::LayoutPluginSummary;
-use crate::pages::plugin_drawer::{PluginRow, expanded_id};
+use crate::pages::plugin_drawer::expanded_id;
 use crate::schema_form::{
     SchemaFormTarget, build_schema_rows, field_matches_query, schema_matches_query,
 };
@@ -23,16 +27,9 @@ use crate::state::SettingsState;
 
 pub(super) const LAYOUTS_LIST_META: SearchMeta = SearchMeta::new(
     "extensions-layouts-list",
-    "Installed Layouts",
-    "Browse bundled and user-installed compositor layout plugins, focus policy, and defaults.",
-    "layouts installed layout plugins master dwindle scroll floating bundled user override focus policy hover click manifest.toml layout.luau reload defaults schema",
-);
-
-pub(super) const WORKSPACE_LAYOUTS_META: SearchMeta = SearchMeta::new(
-    "extensions-workspace-layouts",
-    "Per-Workspace Layouts",
-    "Persist default layout plugin assignments per workspace in layouts.toml.",
-    "per workspace layouts.toml assignment default workspace 1 2 3 4 5 override",
+    "Window layouts",
+    "Turn off a layout to hide it from the layout switcher.",
+    "window layouts installed layout plugins master dwindle scroll floating bundled user override enable disable reload manifest.toml layout.luau",
 );
 
 pub(super) fn any_layout_matches(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -41,7 +38,12 @@ pub(super) fn any_layout_matches(state: &SettingsState, query: &SearchQuery) -> 
 
 fn layout_entry_matches(layout: &LayoutPluginSummary, query: &SearchQuery) -> bool {
     let focus_label = focus_policy_label(layout.focus_policy);
-    let source_label = source_badge(layout).0;
+    let source_label = source_label(layout);
+    let state_label = if layout.enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
     query.matches_fields(&[
         &layout.id,
         &layout.name,
@@ -49,7 +51,89 @@ fn layout_entry_matches(layout: &LayoutPluginSummary, query: &SearchQuery) -> bo
         layout.icon.as_deref().unwrap_or(""),
         focus_label,
         source_label,
+        state_label,
     ]) || schema_matches_query(&layout.settings_schema, query)
+}
+
+pub(super) fn header_actions(state: &SettingsState, look: &KylverLook, compact: bool) -> El {
+    let folder_target = EditorTarget::Directory(state.diagnostics.layouts_dir.clone());
+    let reload_btn = if compact {
+        icon_button(
+            look,
+            "layouts-reload-button".to_owned(),
+            "Reload layouts",
+            IconName::Refresh,
+            false,
+            |s, _| s.reload_layouts(),
+        )
+    } else {
+        action_button(
+            look,
+            "layouts-reload-button".to_owned(),
+            "Reload layouts",
+            Some(IconName::Refresh),
+            false,
+            false,
+            |s, _| s.reload_layouts(),
+        )
+    };
+    let folder_btn = icon_button(
+        look,
+        "layouts-open-folder-button".to_owned(),
+        "Open layouts folder",
+        IconName::FolderOpen,
+        false,
+        move |s, _| s.open_in_editor(&folder_target),
+    );
+    row()
+        .gap(look.space.xs)
+        .items_center()
+        .child(reload_btn)
+        .child(folder_btn)
+}
+
+pub(super) fn section_header(state: &SettingsState, look: &KylverLook, first: bool) -> El {
+    let c = &look.kit.c;
+    let backdrop = look.transparency.opaque(c.bg_base);
+    let muted_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_muted);
+    let total = state.layouts.len();
+    let enabled = state.layouts.iter().filter(|l| l.enabled).count();
+    let copy = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(180.0)
+        .gap(2.0)
+        .child(
+            text("Window layouts")
+                .font(row_title_font(look))
+                .color(c.text_strong),
+        )
+        .child(
+            text("Turn off a layout to hide it from the layout switcher.")
+                .font(row_desc_font(look))
+                .color(muted_ink)
+                .wrap(),
+        );
+    let mut header = row()
+        .key("layouts-heading")
+        .w_full()
+        .min_w(0.0)
+        .px(4.0)
+        .pt(if first { 0.0 } else { 24.0 })
+        .pb(12.0)
+        .flex_wrap()
+        .gaps(6.0, look.space.md)
+        .items_start()
+        .child(copy);
+    if total > 0 {
+        header = header.child(
+            text(format!("{enabled} of {total} enabled"))
+                .key("layouts-enabled-count")
+                .font(small_medium_font(look))
+                .color(muted_ink),
+        );
+    }
+    header
 }
 
 pub(super) fn layouts_list_section(
@@ -68,25 +152,24 @@ pub(super) fn layouts_list_section(
         return None;
     }
     if visible.is_empty() {
-        return group_card(
-            look,
-            vec![
-                Some(reload_layouts_row(state)),
-                Some(
-                    row()
-                        .key("layouts-empty-state")
-                        .w_full()
-                        .px(18.0)
-                        .py(18.0)
-                        .child(
-                            text("No layout plugins found. Place custom layouts in ~/.config/kylver/layouts/ and click Reload Layouts.")
-                                .font(row_desc_font(look))
-                                .color(look.kit.c.text_muted)
-                                .wrap(),
-                        ),
-                ),
-            ],
-        );
+        let backdrop = card_surface(look);
+        let desc_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, look.kit.c.text_muted);
+        let empty = row()
+            .key("layouts-empty-state")
+            .w_full()
+            .min_w(0.0)
+            .px(18.0)
+            .py(18.0)
+            .radius(look.round(10.0))
+            .fill(backdrop)
+            .border(1.0, panel_border(look))
+            .child(
+                text("No layout plugins found. Place custom layouts in ~/.config/kylver/layouts/ and click Reload layouts.")
+                    .font(row_desc_font(look))
+                    .color(desc_ink)
+                    .wrap(),
+            );
+        return Some(col().w_full().min_w(0.0).child(empty));
     }
 
     let expanded = expanded_id(
@@ -97,261 +180,244 @@ pub(super) fn layouts_list_section(
     );
     let empty_query = SearchQuery::default();
     let filter = if list_matches { &empty_query } else { query };
-    let mut rows = vec![Some(reload_layouts_row(state))];
-    rows.extend(visible.into_iter().map(|layout| {
-        let open = expanded == Some(layout.id.as_str());
-        Some(layout_plugin_row(state, layout, open, || {
-            layout_drawer_card(state, layout, filter, menu_layer)
-        }))
-    }));
-
-    group_card(look, rows)
-}
-
-fn reload_layouts_row(state: &SettingsState) -> El {
-    let look = &state.look;
-    let folder_target = EditorTarget::Directory(state.diagnostics.layouts_dir.clone());
-    let reload_btn = action_button(
-        look,
-        "layouts-reload-button".to_owned(),
-        "Reload Layouts",
-        Some(IconName::Refresh),
-        false,
-        false,
-        |s, _| s.reload_layouts(),
-    );
-    let folder_btn = icon_button(
-        look,
-        "layouts-open-folder-button".to_owned(),
-        "Open Layouts Folder",
-        IconName::FolderOpen,
-        false,
-        move |s, _| s.open_in_editor(&folder_target),
-    );
-    let controls = row()
-        .gaps(6.0, 8.0)
-        .flex_wrap()
-        .min_w(0.0)
-        .max_w_full()
-        .items_center()
-        .child(reload_btn)
-        .child(folder_btn);
-    option_row(
-        look,
-        RowSpec::new(
-            "layouts-reload-row",
-            "Reload Layouts",
-            "Rescan ~/.config/kylver/layouts/ and reload active plugins with state preserved.",
-        ),
-        controls,
-    )
-}
-
-pub(super) fn workspace_layouts_section(
-    state: &SettingsState,
-    query: &SearchQuery,
-    menu_layer: &mut Vec<El>,
-) -> Option<El> {
-    if !WORKSPACE_LAYOUTS_META.matches(query) {
-        return None;
+    let mut stack = col().w_full().min_w(0.0).gap(look.space.md);
+    for layout in visible {
+        let spec = LayoutCardSpec {
+            layout,
+            open: expanded == Some(layout.id.as_str()),
+            query: filter,
+        };
+        stack = stack.child(layout_card(state, spec, menu_layer));
     }
-    let look = &state.look;
-    let max_assigned = state
-        .workspace_layouts
-        .workspaces
-        .keys()
-        .copied()
-        .max()
-        .unwrap_or(0);
-    let count = state
-        .shell_config
-        .workspace_count
-        .max(max_assigned)
-        .clamp(1, 10);
-
-    let rows: Vec<Option<El>> = (1..=count)
-        .map(|ws| Some(workspace_layout_row(state, look, ws, menu_layer)))
-        .collect();
-    group_card(look, rows)
+    Some(stack)
 }
 
-fn workspace_layout_row(
-    state: &SettingsState,
-    look: &KylverLook,
-    workspace: u32,
-    menu_layer: &mut Vec<El>,
-) -> El {
-    let assigned = state.workspace_layouts.workspaces.get(&workspace).cloned();
-    let current_label = assigned
-        .as_deref()
-        .map_or_else(|| "Default".to_owned(), |id| layout_display_name(state, id));
-
-    let mut options = vec![ChoiceOption::new(
-        "Default",
-        assigned.is_none(),
-        move |s, _| s.set_workspace_layout_assignment(workspace, None),
-    )];
-    for layout in &state.layouts {
-        let id = layout.id.clone();
-        let selected = assigned.as_deref() == Some(id.as_str());
-        options.push(ChoiceOption::new(
-            layout.name.clone(),
-            selected,
-            move |s, _| {
-                s.set_workspace_layout_assignment(workspace, Some(&id));
-            },
-        ));
-    }
-
-    let picker = choice_menu(
-        state,
-        look,
-        ChoiceSpec {
-            id: Cow::Owned(format!("workspace-layout-{workspace}")),
-            title: Cow::Owned(format!("Workspace {workspace} layout")),
-            current: current_label,
-            disabled: false,
-            options,
-        },
-        menu_layer,
-    );
-
-    let key = format!("extensions-workspace-layout-{workspace}");
-    let title = format!("Workspace {workspace}");
-    let desc = assigned.as_deref().map_or_else(
-        || "Uses compositor default layout.".to_owned(),
-        |id| format!("Assigned to {id}."),
-    );
-    option_row(look, RowSpec::new(&key, &title, &desc), picker)
-}
-
-fn layout_plugin_row(
-    state: &SettingsState,
-    layout: &LayoutPluginSummary,
+struct LayoutCardSpec<'a> {
+    layout: &'a LayoutPluginSummary,
     open: bool,
-    drawer_content: impl FnOnce() -> Option<El>,
-) -> El {
-    let look = &state.look;
-    let is_active = state.diagnostics.active_layout == layout.id;
-    let (trigger, drawer) = PluginRow {
-        target: SchemaFormTarget::Layout(layout.id.clone()),
-        name: &layout.name,
-        description: &layout.description,
-        expanded: open,
-    }
-    .parts(
-        look,
-        layout_header(look, layout, is_active, open),
-        drawer_content,
-    );
+    query: &'a SearchQuery,
+}
 
-    let main_row = row()
+fn layout_card(state: &SettingsState, spec: LayoutCardSpec<'_>, menu_layer: &mut Vec<El>) -> El {
+    let LayoutCardSpec {
+        layout,
+        open,
+        query,
+    } = spec;
+    let look = &state.look;
+    let id = layout.id.clone();
+    let select_key = format!("layouts-select-{}", layout.id);
+    let drawer_key = format!("layouts-drawer-{}", layout.id);
+    let trigger = layout_trigger(look, layout, open);
+    let (trigger_el, drawer_el) = Disclosure::new(&select_key, open)
+        .trigger_key(select_key.clone())
+        .content_key(&drawer_key)
+        .label(format!("{} details", layout.name))
+        .trigger(trigger)
+        .content_with(|| layout_drawer_body(state, layout, query, menu_layer))
+        .on_toggle_tx(move |s: &mut SettingsState, tx| {
+            s.open_choice = None;
+            if open {
+                s.selected_layout_id = None;
+                s.collapsed_layout_search = Some(s.search_query.content_revision());
+            } else {
+                s.select_layout_plugin(&id);
+                tx.scroll_into_view_in("settings-page-scroll", &drawer_key);
+                tx.scroll_into_view_in("settings-page-scroll", &select_key);
+            }
+            tx.focus(&select_key, tx.by_keys() || tx.focus_visible());
+        })
+        .build_parts();
+
+    let header_row = row()
         .w_full()
         .min_w(0.0)
         .flex_wrap()
         .gaps(0.0, 0.0)
         .items_center()
-        .child(trigger.grow(1.0).shrink().min_w(210.0))
-        .child(layout_controls(state, layout, is_active));
+        .child(trigger_el.grow(1.0).shrink().min_w(210.0))
+        .child(layout_enable_control(look, layout));
 
-    PluginRow::container(look, open)
+    col()
         .key(format!("layouts-row-{}", layout.id))
-        .child(main_row)
-        .children(drawer)
+        .w_full()
+        .min_w(0.0)
+        .clip_rounded(look.round(10.0))
+        .radius(look.round(10.0))
+        .fill(card_surface(look))
+        .border(1.0, panel_border(look))
+        .child(header_row)
+        .children(drawer_el)
 }
 
-fn layout_header(
-    look: &KylverLook,
-    layout: &LayoutPluginSummary,
-    is_active: bool,
-    is_selected: bool,
-) -> El {
+fn layout_trigger(look: &KylverLook, layout: &LayoutPluginSummary, open: bool) -> El {
     let c = &look.kit.c;
-    let (source_label, source_tone) = source_badge(layout);
+    let backdrop = card_surface(look);
+    let chevron_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_muted);
+    let title_ink = if layout.enabled {
+        readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_strong)
+    } else {
+        readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_base)
+    };
+    let desc_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_muted);
+    let chevron = if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
 
-    let mut header = row().gap(6.0).flex_wrap().items_center().child(
+    let mut copy = col().grow(1.0).shrink().min_w(140.0).gap(3.0).child(
         text(layout.name.clone())
             .truncate()
             .font(row_title_font(look))
-            .color(if is_selected {
-                c.text_accent
-            } else {
-                c.text_base
-            }),
+            .color(title_ink),
     );
+    if !layout.description.trim().is_empty() {
+        copy = copy.child(
+            text(layout.description.clone())
+                .font(row_desc_font(look))
+                .color(desc_ink)
+                .wrap(),
+        );
+    }
 
-    header = header.child(badge_pill(look, layout.id.clone(), BadgeTone::Muted));
-    if !layout.version.trim().is_empty() {
-        header = header.child(badge_pill(
-            look,
-            format!("v{}", layout.version.trim()),
-            BadgeTone::Muted,
-        ));
-    }
-    header = header.child(badge_pill(look, source_label, source_tone));
-    header = header.child(badge_pill(
-        look,
-        focus_policy_label(layout.focus_policy),
-        BadgeTone::Muted,
-    ));
-    if let Some(icon) = layout.icon.as_deref().filter(|s| !s.trim().is_empty()) {
-        header = header.child(badge_pill(look, icon, BadgeTone::Muted));
-    }
-    if is_active {
-        header = header.child(badge_pill(look, "Active", BadgeTone::Accent));
-    }
-    header
+    row()
+        .min_w(0.0)
+        .pl(14.0)
+        .pr(12.0)
+        .py(16.0)
+        .gap(14.0)
+        .items_center()
+        .hover(look.kit.alpha(c.bg_accent, 0.08))
+        .press(c.pressed)
+        .cursor(Cursor::Pointer)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .child(look.icon_el(chevron, 16.0, chevron_ink))
+        .child(layout_thumbnail(look, &layout.id, layout.enabled))
+        .child(copy)
 }
 
-fn layout_controls(state: &SettingsState, layout: &LayoutPluginSummary, is_active: bool) -> El {
-    let look = &state.look;
+fn layout_enable_control(look: &KylverLook, layout: &LayoutPluginSummary) -> El {
+    let backdrop = card_surface(look);
+    let status_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, look.kit.c.text_muted);
+    let status_text = if layout.enabled {
+        "Enabled"
+    } else {
+        "Disabled"
+    };
     let id = layout.id.clone();
-    let use_btn = action_button(
+    let toggle = switch_control(
         look,
-        format!("layouts-use-{}", layout.id),
-        if is_active { "Active" } else { "Use" },
-        None,
-        is_active,
-        is_active,
-        move |s, _| s.set_layout(&id),
-    );
-
-    let script_target = layout.script_target.clone();
-    let edit_btn = icon_button(
-        look,
-        format!("layouts-edit-script-{}", layout.id),
-        format!("Edit {} {}", layout.name, layout.entry_file),
-        IconName::Code,
+        format!("layouts-toggle-{}", layout.id),
+        &format!("Enable {}", layout.name),
+        layout.enabled,
         false,
-        move |s, _| s.open_in_editor(&script_target),
+        move |s, on, _| s.set_layout_enabled(&id, on),
     );
 
     row()
-        .gap(8.0)
-        .pl(18.0)
+        .gap(10.0)
+        .pl(12.0)
         .pr(18.0)
-        .py(10.0)
-        .flex_wrap()
-        .min_w(0.0)
-        .max_w_full()
+        .py(14.0)
         .items_center()
-        .child(use_btn)
-        .child(edit_btn)
+        .child(
+            text(status_text)
+                .font(small_medium_font(look))
+                .color(status_ink)
+                .a11y_hidden(),
+        )
+        .child(toggle)
 }
 
-fn layout_drawer_card(
+fn layout_drawer_body(
     state: &SettingsState,
     layout: &LayoutPluginSummary,
     query: &SearchQuery,
     menu_layer: &mut Vec<El>,
-) -> Option<El> {
+) -> El {
     let look = &state.look;
-    let mut rows: Vec<Option<El>> = vec![Some(layout_file_actions_row(look, layout))];
-    rows.extend(layout_detail_rows(state, layout, query, menu_layer));
-    group_card(look, rows)
+    let border = panel_border(look);
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], border);
+
+    let option_rows = layout_option_rows(state, layout, query, menu_layer);
+    if !option_rows.is_empty() {
+        let mut options_block = col()
+            .key(format!("layouts-options-{}", layout.id))
+            .w_full()
+            .min_w(0.0);
+        for (idx, item) in option_rows.into_iter().enumerate() {
+            let entry = if idx > 0 {
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], border)
+                    .child(item)
+            } else {
+                item
+            };
+            options_block = options_block.child(entry);
+        }
+        body = body.child(options_block).child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], border)
+                .child(layout_file_actions_row(look, layout)),
+        );
+    } else {
+        body = body.child(layout_file_actions_row(look, layout));
+    }
+    body
+}
+
+fn layout_option_rows(
+    state: &SettingsState,
+    layout: &LayoutPluginSummary,
+    query: &SearchQuery,
+    menu_layer: &mut Vec<El>,
+) -> Vec<El> {
+    if layout.settings_schema.is_empty() {
+        return Vec::new();
+    }
+    let layout_matches =
+        query.is_empty() || query.matches_fields(&[&layout.name, &layout.id, &layout.description]);
+    let visible_fields: Vec<&SettingFieldSchema> = layout
+        .settings_schema
+        .iter()
+        .filter(|field| layout_matches || field_matches_query(field, query))
+        .collect();
+    if visible_fields.is_empty() {
+        return Vec::new();
+    }
+    let values: BTreeMap<String, Value> = layout
+        .defaults
+        .keys()
+        .filter_map(|k| layout.default_json(k).map(|v| (k.clone(), v)))
+        .collect();
+    let target = SchemaFormTarget::Layout(layout.id.clone());
+    build_schema_rows(
+        state,
+        &state.look,
+        &target,
+        &visible_fields,
+        &|key| values.get(key),
+        Some(layout.script_target.clone()),
+        menu_layer,
+    )
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn layout_file_actions_row(look: &KylverLook, layout: &LayoutPluginSummary) -> El {
+    let c = &look.kit.c;
+    let backdrop = card_surface(look);
+    let title_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_strong);
+    let meta_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_muted);
     let manifest_target = layout.manifest_target.clone();
     let script_target = layout.script_target.clone();
     let edit_script = action_button(
@@ -367,7 +433,7 @@ fn layout_file_actions_row(look: &KylverLook, layout: &LayoutPluginSummary) -> E
         look,
         format!("layouts-drawer-edit-manifest-{}", layout.id),
         "Edit manifest.toml",
-        Some(IconName::ExternalLink),
+        Some(IconName::FileText),
         false,
         false,
         move |s, _| s.open_in_editor(&manifest_target),
@@ -380,107 +446,57 @@ fn layout_file_actions_row(look: &KylverLook, layout: &LayoutPluginSummary) -> E
         .items_center()
         .child(edit_script)
         .child(edit_manifest);
-    let files_key = format!("layouts-files-{}", layout.id);
-    let has_copy_on_edit = matches!(layout.manifest_target, EditorTarget::BundledPlugin { .. })
-        || matches!(layout.script_target, EditorTarget::BundledPlugin { .. });
-    let desc = if has_copy_on_edit {
-        "Bundled layout files are copied into ~/.config/kylver/layouts/ on edit."
-    } else {
-        "Opens layout plugin files directly in your configured editor."
-    };
-    option_row(
-        look,
-        RowSpec::new(&files_key, "Plugin Files", desc),
-        file_actions,
-    )
-}
 
-fn layout_detail_rows(
-    state: &SettingsState,
-    layout: &LayoutPluginSummary,
-    query: &SearchQuery,
-    menu_layer: &mut Vec<El>,
-) -> Vec<Option<El>> {
-    let look = &state.look;
-    if !layout.settings_schema.is_empty() {
-        let layout_matches = query.is_empty()
-            || query.matches_fields(&[&layout.name, &layout.id, &layout.description]);
-        let visible_fields: Vec<&SettingFieldSchema> = layout
-            .settings_schema
-            .iter()
-            .filter(|field| layout_matches || field_matches_query(field, query))
-            .collect();
-        let values: BTreeMap<String, Value> = layout
-            .defaults
-            .keys()
-            .filter_map(|k| layout.default_json(k).map(|v| (k.clone(), v)))
-            .collect();
-        let target = SchemaFormTarget::Layout(layout.id.clone());
-        return build_schema_rows(
-            state,
-            look,
-            &target,
-            &visible_fields,
-            &|key| values.get(key),
-            Some(layout.script_target.clone()),
-            menu_layer,
-        );
-    }
-    if !layout.defaults.is_empty() {
-        return vec![Some(defaults_summary_row(look, layout))];
-    }
-    let no_schema_key = format!("layouts-no-schema-{}", layout.id);
-    vec![Some(option_row(
-        look,
-        RowSpec::new(
-            &no_schema_key,
-            "No declarative settings",
-            "This layout exposes no settings_schema fields. Customize its behavior in manifest.toml or Luau.",
-        ),
-        row(),
-    ))]
-}
-
-fn defaults_summary_row(look: &KylverLook, layout: &LayoutPluginSummary) -> El {
-    let mut list = col().w_full().min_w(0.0).gap(4.0).px(18.0).py(12.0);
-    list = list.child(
-        text("Manifest [defaults] (edit manifest.toml to customize)")
-            .font(row_desc_font(look))
-            .color(look.kit.c.text_muted),
-    );
-    for (key, value) in &layout.defaults {
-        list = list.child(
-            text(format!("{key} = {}", format_default_value(value)))
-                .font(mono_font(look))
-                .color(look.kit.c.text_base)
+    let copy = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(180.0)
+        .gap(3.0)
+        .child(
+            text("Layout files")
+                .font(row_title_font(look))
+                .color(title_ink),
+        )
+        .child(
+            text(metadata_line(layout))
+                .font(row_desc_font(look))
+                .color(meta_ink)
                 .wrap(),
         );
+
+    row()
+        .key(format!("layouts-files-{}", layout.id))
+        .w_full()
+        .min_w(0.0)
+        .pl(44.0)
+        .pr(18.0)
+        .py(15.0)
+        .flex_wrap()
+        .gaps(10.0, look.space.lg)
+        .items_center()
+        .child(copy)
+        .child(file_actions)
+}
+
+fn metadata_line(layout: &LayoutPluginSummary) -> String {
+    let mut parts = vec![layout.id.as_str()];
+    let version = if layout.version.trim().is_empty() {
+        None
+    } else {
+        Some(format!("v{}", layout.version.trim()))
+    };
+    if let Some(ref v) = version {
+        parts.push(v.as_str());
     }
-    list
+    parts.push(source_label(layout));
+    parts.join(" \u{00B7} ")
 }
 
-fn format_default_value(value: &DefaultValue) -> String {
-    match value {
-        DefaultValue::Bool(b) => b.to_string(),
-        DefaultValue::Int(i) => i.to_string(),
-        DefaultValue::Float(f) => format!("{f}"),
-        DefaultValue::String(s) => format!("{s:?}"),
-    }
-}
-
-fn layout_display_name(state: &SettingsState, id: &str) -> String {
-    state
-        .layouts
-        .iter()
-        .find(|l| l.id == id)
-        .map_or_else(|| id.to_owned(), |l| l.name.clone())
-}
-
-const fn source_badge(layout: &LayoutPluginSummary) -> (&'static str, BadgeTone) {
+const fn source_label(layout: &LayoutPluginSummary) -> &'static str {
     match (layout.is_bundled, layout.is_override) {
-        (true, true) => ("Override", BadgeTone::Warning),
-        (true, false) => ("Bundled", BadgeTone::Muted),
-        (false, _) => ("User", BadgeTone::Accent),
+        (true, true) => "Override",
+        (true, false) => "Bundled",
+        (false, _) => "User",
     }
 }
 

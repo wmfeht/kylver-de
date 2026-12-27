@@ -81,6 +81,7 @@ fn layout_entries(state: &KylverState) -> Vec<serde_json::Value> {
                 "entry": manifest.map_or("layout.luau", |m| m.entry.as_str()),
                 "dir": dir,
                 "is_user_dir": is_user_dir,
+                "enabled": !state.core.is_layout_disabled(id),
                 "defaults": manifest.map(|m| &m.defaults),
                 "settings_schema": manifest.map(|m| &m.settings_schema),
             })
@@ -89,13 +90,15 @@ fn layout_entries(state: &KylverState) -> Vec<serde_json::Value> {
 }
 
 fn layout_list_response(state: &KylverState, message: String) -> ControlResponse {
-    let layouts = state.core.available_layouts().to_vec();
+    let layouts = state.core.enabled_layouts();
+    let disabled: Vec<String> = state.core.disabled_layouts().iter().cloned().collect();
     let active = state.core.active_layout_id().to_owned();
     let entries = layout_entries(state);
     ControlResponse::ok_data(
         message,
         json!({
             "layouts": layouts,
+            "disabled": disabled,
             "active": active,
             "entries": entries,
         }),

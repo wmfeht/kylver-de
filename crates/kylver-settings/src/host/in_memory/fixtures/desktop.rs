@@ -320,6 +320,7 @@ fn bundled_layout(
         focus_policy,
         is_bundled: true,
         is_override: false,
+        enabled: true,
         entry_file: "layout.luau".to_owned(),
         manifest_target: EditorTarget::BundledPlugin {
             bundled_dir: bundled_dir.clone(),

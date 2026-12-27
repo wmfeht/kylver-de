@@ -393,6 +393,12 @@ fn page_header(state: &SettingsState, look: &KylverLook, chrome: ChromeMode) -> 
             look,
             chrome.compact,
         ));
+    } else if state.page == SettingsPage::Extensions {
+        header = header.child(pages::extensions::header_actions(
+            state,
+            look,
+            chrome.compact,
+        ));
     }
     header.child(close_button(look))
 }

@@ -32,6 +32,7 @@ struct DiscoveredLayout {
 
 pub(in crate::host) fn list_layouts(host: &LiveSettingsHost) -> Vec<LayoutPluginSummary> {
     let user_root = host.config_root().join("layouts");
+    let cfg = workspace_layouts(host);
     let mut map: BTreeMap<String, DiscoveredLayout> = BTreeMap::new();
 
     for root in bundled_layout_roots(host, &user_root) {
@@ -42,12 +43,13 @@ pub(in crate::host) fn list_layouts(host: &LiveSettingsHost) -> Vec<LayoutPlugin
     let mut summaries: BTreeMap<String, LayoutPluginSummary> = map
         .into_iter()
         .map(|(id, disc)| {
-            let summary = build_summary(&id, disc, &user_root);
+            let mut summary = build_summary(&id, disc, &user_root);
+            summary.enabled = !cfg.is_disabled(&summary.id);
             (id, summary)
         })
         .collect();
 
-    merge_ipc_layouts(host, &mut summaries, &user_root);
+    merge_ipc_layouts(host, &cfg, &mut summaries, &user_root);
     sort_summaries(summaries.into_values().collect())
 }
 
@@ -56,6 +58,22 @@ pub(in crate::host) fn reload_layouts(host: &LiveSettingsHost) -> HostResult {
         ControlResponse::Ok { .. } => Ok(()),
         ControlResponse::Err { message } => Err(message),
     }
+}
+
+pub(in crate::host) fn set_layout_enabled(
+    host: &LiveSettingsHost,
+    id: &str,
+    enabled: bool,
+) -> HostResult {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("Layout id must not be empty".to_owned());
+    }
+    let path = layouts_config_path(host);
+    let mut cfg = WorkspaceLayoutConfig::load_from_path(&path).unwrap_or_default();
+    cfg.set_enabled(trimmed, enabled);
+    cfg.save_atomic(&path)
+        .map_err(|err| format!("Failed to save layouts.toml: {err}"))
 }
 
 pub(in crate::host) fn workspace_layouts(host: &LiveSettingsHost) -> WorkspaceLayoutConfig {
@@ -206,6 +224,7 @@ fn build_summary(id: &str, disc: DiscoveredLayout, user_root: &Path) -> LayoutPl
         focus_policy: manifest.focus_policy,
         is_bundled,
         is_override,
+        enabled: true,
         entry_file,
         manifest_target,
         script_target,
@@ -232,6 +251,7 @@ fn editor_target_for_file(
 
 fn merge_ipc_layouts(
     host: &LiveSettingsHost,
+    cfg: &WorkspaceLayoutConfig,
     summaries: &mut BTreeMap<String, LayoutPluginSummary>,
     user_root: &Path,
 ) {
@@ -241,12 +261,13 @@ fn merge_ipc_layouts(
     else {
         return;
     };
-    merge_ipc_entries(&val, summaries, user_root);
-    merge_ipc_ids(&val, summaries, user_root);
+    merge_ipc_entries(&val, cfg, summaries, user_root);
+    merge_ipc_ids(&val, cfg, summaries, user_root);
 }
 
 fn merge_ipc_entries(
     val: &Value,
+    cfg: &WorkspaceLayoutConfig,
     summaries: &mut BTreeMap<String, LayoutPluginSummary>,
     user_root: &Path,
 ) {
@@ -257,14 +278,22 @@ fn merge_ipc_entries(
         let Some(id) = item.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if !summaries.contains_key(id) {
-            summaries.insert(id.to_owned(), summary_from_ipc_entry(id, item, user_root));
+        let ipc_enabled = item.get("enabled").and_then(Value::as_bool);
+        if let Some(existing) = summaries.get_mut(id) {
+            if let Some(flag) = ipc_enabled {
+                existing.enabled = existing.enabled && flag;
+            }
+        } else {
+            let mut summary = summary_from_ipc_entry(id, item, user_root);
+            summary.enabled = !cfg.is_disabled(&summary.id) && ipc_enabled.unwrap_or(true);
+            summaries.insert(id.to_owned(), summary);
         }
     }
 }
 
 fn merge_ipc_ids(
     val: &Value,
+    cfg: &WorkspaceLayoutConfig,
     summaries: &mut BTreeMap<String, LayoutPluginSummary>,
     user_root: &Path,
 ) {
@@ -272,20 +301,21 @@ fn merge_ipc_ids(
         return;
     };
     for id in ids.iter().filter_map(Value::as_str) {
-        summaries
-            .entry(id.to_owned())
-            .or_insert_with(|| fallback_summary(id, user_root));
+        summaries.entry(id.to_owned()).or_insert_with(|| {
+            let mut summary = fallback_summary(id, user_root);
+            summary.enabled = !cfg.is_disabled(&summary.id);
+            summary
+        });
     }
 }
 
-fn summary_from_ipc_entry(id: &str, item: &Value, user_root: &Path) -> LayoutPluginSummary {
+fn ipc_editor_targets(
+    id: &str,
+    item: &Value,
+    entry_file: &str,
+    user_root: &Path,
+) -> (bool, EditorTarget, EditorTarget) {
     let slug = id.strip_prefix("kylver.").unwrap_or(id);
-    let entry_file = item
-        .get("entry")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("layout.luau")
-        .to_owned();
     let is_user_dir = item
         .get("is_user_dir")
         .and_then(Value::as_bool)
@@ -303,7 +333,20 @@ fn summary_from_ipc_entry(id: &str, item: &Value, user_root: &Path) -> LayoutPlu
     };
     let manifest_target =
         editor_target_for_file(bundled_dir.as_deref(), &user_dir, "manifest.toml");
-    let script_target = editor_target_for_file(bundled_dir.as_deref(), &user_dir, &entry_file);
+    let script_target = editor_target_for_file(bundled_dir.as_deref(), &user_dir, entry_file);
+    (bundled_dir.is_some(), manifest_target, script_target)
+}
+
+fn summary_from_ipc_entry(id: &str, item: &Value, user_root: &Path) -> LayoutPluginSummary {
+    let slug = id.strip_prefix("kylver.").unwrap_or(id);
+    let entry_file = item
+        .get("entry")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("layout.luau")
+        .to_owned();
+    let (is_bundled, manifest_target, script_target) =
+        ipc_editor_targets(id, item, &entry_file, user_root);
     let focus_policy = item
         .get("focus_policy")
         .and_then(|v| serde_json::from_value::<FocusPolicy>(v.clone()).ok())
@@ -338,8 +381,9 @@ fn summary_from_ipc_entry(id: &str, item: &Value, user_root: &Path) -> LayoutPlu
             .to_owned(),
         icon: item.get("icon").and_then(Value::as_str).map(str::to_owned),
         focus_policy,
-        is_bundled: bundled_dir.is_some(),
+        is_bundled,
         is_override: false,
+        enabled: true,
         manifest_target,
         script_target,
         entry_file,
@@ -364,6 +408,7 @@ fn fallback_summary(id: &str, user_root: &Path) -> LayoutPluginSummary {
         },
         is_bundled: false,
         is_override: false,
+        enabled: true,
         entry_file: "layout.luau".to_owned(),
         manifest_target: EditorTarget::File(user_dir.join("manifest.toml")),
         script_target: EditorTarget::File(user_dir.join("layout.luau")),

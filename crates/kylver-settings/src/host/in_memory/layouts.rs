@@ -15,6 +15,20 @@ pub(in crate::host) fn reload_layouts(host: &InMemorySettingsHost) -> HostResult
     Ok(())
 }
 
+pub(in crate::host) fn set_layout_enabled(
+    host: &InMemorySettingsHost,
+    id: &str,
+    enabled: bool,
+) -> HostResult {
+    let mut g = host.lock();
+    let Some(layout) = g.layouts.iter_mut().find(|l| l.id == id) else {
+        return Err(format!("Layout plugin `{id}` not found"));
+    };
+    layout.enabled = enabled;
+    g.workspace_layouts.set_enabled(id, enabled);
+    Ok(())
+}
+
 pub(in crate::host) fn workspace_layouts(host: &InMemorySettingsHost) -> WorkspaceLayoutConfig {
     host.lock().workspace_layouts.clone()
 }
