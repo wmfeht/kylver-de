@@ -4,7 +4,9 @@ use kylver_kit::look::KylverLook;
 use rune::Color;
 
 pub(super) const MIN_TEXT_CONTRAST: f32 = 4.5;
+pub(super) const MIN_SECONDARY_TEXT_CONTRAST: f32 = 5.0;
 pub(super) const MIN_NON_TEXT_CONTRAST: f32 = 3.0;
+const MIN_DIVIDER_CONTRAST: f32 = 1.55;
 
 pub(super) struct SaveMenuColors {
     pub(super) card_bg: Color,
@@ -108,7 +110,7 @@ fn save_button_colors(look: &KylverLook, card_bg: Color) -> (Color, Color, Color
         c.text_accent,
         &[c.text_strong, c.text_base],
         &[bg, hover_bg],
-        MIN_TEXT_CONTRAST,
+        MIN_SECONDARY_TEXT_CONTRAST,
     );
     (fill, hover, border, text, focus_border)
 }
@@ -126,16 +128,34 @@ fn keycap_colors(look: &KylverLook, menu_bg: Color) -> (Color, Color, Color) {
     (fill, border, text)
 }
 
+fn muted_text(look: &KylverLook, bg: Color) -> Color {
+    let c = &look.kit.c;
+    ensure_contrast(
+        c.text_muted,
+        &[c.text_base, c.text_strong],
+        &[bg],
+        MIN_SECONDARY_TEXT_CONTRAST,
+    )
+}
+
 pub(super) fn save_menu_colors(look: &KylverLook) -> SaveMenuColors {
     let kit = &look.kit;
     let c = &kit.c;
-    let card_bg = opaque(look.transparency.panel_fill(look.bg_overlay));
+    let card_bg = crate::composite_srgb_over(
+        look.transparency.panel_fill(look.bg_overlay),
+        opaque(look.bg_base),
+    );
     let menu_bg = crate::composite_srgb_over(look.fill.muted, card_bg);
     let row_focus_fill = kit.alpha(c.bg_accent, 0.16);
     let row_focus_bg = crate::composite_srgb_over(row_focus_fill, menu_bg);
-    let ink_fb = [c.text_base, c.text_strong];
     let border_fb = [c.text_accent, c.text_strong, c.text_base];
     let hairline = kit.alpha(c.std_border, c.std_border.a * 0.55);
+    let divider = ensure_contrast(
+        kit.alpha(c.std_border, 1.0),
+        &[c.text_muted, c.text_base],
+        &[menu_bg],
+        MIN_DIVIDER_CONTRAST,
+    );
     let (keycap_fill, keycap_border, keycap_text) = keycap_colors(look, menu_bg);
     let (save_btn_fill, save_btn_hover_fill, save_btn_border, save_btn_text, save_btn_focus_border) =
         save_button_colors(look, card_bg);
@@ -160,14 +180,14 @@ pub(super) fn save_menu_colors(look: &KylverLook) -> SaveMenuColors {
             &[row_focus_bg],
             MIN_TEXT_CONTRAST,
         ),
-        row_meta: ensure_contrast(c.text_muted, &ink_fb, &[menu_bg], MIN_TEXT_CONTRAST),
-        row_meta_focus: ensure_contrast(c.text_muted, &ink_fb, &[row_focus_bg], MIN_TEXT_CONTRAST),
+        row_meta: muted_text(look, menu_bg),
+        row_meta_focus: muted_text(look, row_focus_bg),
         row_text_disabled: c.text_muted,
-        divider: hairline,
+        divider,
         keycap_fill,
         keycap_border,
         keycap_text,
-        hint_text: ensure_contrast(c.text_muted, &ink_fb, &[menu_bg], MIN_TEXT_CONTRAST),
+        hint_text: muted_text(look, menu_bg),
         save_btn_fill,
         save_btn_hover_fill,
         save_btn_border,

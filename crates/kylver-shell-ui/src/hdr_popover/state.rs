@@ -356,6 +356,7 @@ impl HdrPopoverState {
         if tab == HdrPopoverTab::Window && self.snapshot.target_window_id.is_none() {
             return;
         }
+        self.save_button_focused = false;
         if self.active_tab != tab {
             self.active_tab = tab;
             self.clear_save_menu_state();
@@ -391,9 +392,14 @@ impl HdrPopoverState {
     }
 
     pub(super) fn toggle_advanced(&mut self) {
+        self.save_button_focused = false;
         self.advanced_expanded = !self.advanced_expanded;
         self.measured_card_rect = None;
         self.sync_focused_row();
+    }
+
+    pub(super) fn row_is_focused(&self, row: HdrControlRow) -> bool {
+        !self.save_menu_open && !self.save_button_focused && self.focused_row == Some(row)
     }
 
     pub(super) fn enabled_save_scopes(&self) -> Vec<HdrSaveScope> {
@@ -556,6 +562,7 @@ impl HdrPopoverState {
                 self.save_button_focused = false;
                 self.toggle_tab_and_reveal(tx)
             }
+            Key::Left | Key::Right | Key::Backspace | Key::Delete => true,
             Key::Escape => {
                 self.request_close();
                 true

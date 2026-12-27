@@ -46,7 +46,7 @@ fn estimate_pinned_height(state: &HdrPopoverState, has_footer: bool, font_scale:
     if has_footer {
         pinned += 21.0 + 28.0 * scale + 6.0;
         if state.save_menu_open {
-            pinned += 27.0 + 146.0 * scale;
+            pinned += 20.0 + 124.0 * scale;
             let all_enabled =
                 state.enabled_save_scopes().len() == super::state::HdrSaveScope::ALL.len();
             if !all_enabled {

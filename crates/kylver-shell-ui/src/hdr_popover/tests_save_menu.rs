@@ -80,6 +80,11 @@ fn save_submenu_two_step_escape_via_pointer_and_keyboard() {
 
     p.click_key("hdr-btn-save-toggle");
     assert_submenu_open_focused_first(&p);
+    assert!(
+        find_element(&p, "sdr-white-nits-row")
+            .border_color
+            .is_none()
+    );
     let texts = p.element_texts();
     for label in [
         "Save",
@@ -101,6 +106,11 @@ fn save_submenu_two_step_escape_via_pointer_and_keyboard() {
 
     p.press_key(Key::Escape, Mods::default());
     assert_submenu_closed_to_save(&p);
+    assert!(
+        find_element(&p, "sdr-white-nits-row")
+            .border_color
+            .is_none()
+    );
 
     p.press_key(Key::Enter, Mods::default());
     assert_submenu_open_focused_first(&p);
@@ -202,6 +212,63 @@ fn save_submenu_skips_shadowed_scopes_and_returns_tab_focus() {
     assert!(!p.state().save_button_focused);
 }
 
+#[test]
+fn save_button_consumes_adjust_keys_and_clears_focus_on_other_control() {
+    let mut p = TestPopover::new();
+    p.send_snapshot(&sdr_snapshot(true));
+    let initial_white = p.state().snapshot.resolved_window.sdr.sdr_white_nits;
+    p.take_actions();
+
+    p.click_key("hdr-btn-save-toggle");
+    p.press_key(Key::Escape, Mods::default());
+    assert_submenu_closed_to_save(&p);
+    assert!(
+        find_element(&p, "sdr-white-nits-row")
+            .border_color
+            .is_none()
+    );
+
+    for key in [Key::Left, Key::Right, Key::Backspace, Key::Delete] {
+        p.press_key(key, Mods::default());
+    }
+    assert!(p.state().save_button_focused);
+    assert_eq!(
+        p.state().snapshot.resolved_window.sdr.sdr_white_nits,
+        initial_white
+    );
+    assert!(p.take_actions().is_empty());
+
+    p.click_key("hdr-preset-cinema");
+    assert!(!p.state().save_button_focused);
+    assert!(
+        find_element(&p, "sdr-white-nits-row")
+            .border_color
+            .is_some()
+    );
+    assert!(!p.take_actions().is_empty());
+}
+
+#[test]
+fn save_submenu_light_card_bg_composites_over_bg_base() {
+    let tokens = kylver_tokens::bundled_presets()
+        .into_iter()
+        .find(|t| t.name == "kylver-light")
+        .expect("kylver-light preset");
+    let look = kylver_kit::look::KylverLook::from_tokens(&tokens);
+    let expected = crate::composite_srgb_over(
+        look.transparency.panel_fill(look.bg_overlay),
+        crate::composite_srgb_over(look.bg_base, rune::Color::BLACK),
+    );
+    let col = save_colors::save_menu_colors(&look);
+    for (got, want) in [
+        (col.card_bg.r, expected.r),
+        (col.card_bg.g, expected.g),
+        (col.card_bg.b, expected.b),
+    ] {
+        assert!((got - want).abs() < 0.002, "card_bg {got} != {want}");
+    }
+}
+
 fn check_contrast_pairs(name: &str, col: &save_colors::SaveMenuColors) {
     let card = crate::composite_srgb_over(col.card_bg, rune::Color::BLACK);
     let menu = crate::composite_srgb_over(col.menu_bg, rune::Color::BLACK);
@@ -213,8 +280,8 @@ fn check_contrast_pairs(name: &str, col: &save_colors::SaveMenuColors) {
     let pairs = [
         ("row_text/menu", col.row_text, menu, 4.5),
         ("row_text_focus/focus_bg", col.row_text_focus, focus_bg, 4.5),
-        ("row_meta/menu", col.row_meta, menu, 4.5),
-        ("row_meta_focus/focus_bg", col.row_meta_focus, focus_bg, 4.5),
+        ("row_meta/menu", col.row_meta, menu, 5.0),
+        ("row_meta_focus/focus_bg", col.row_meta_focus, focus_bg, 5.0),
         ("row_focus_border/menu", col.row_focus_border, menu, 3.0),
         (
             "row_focus_border/focus_bg",
@@ -222,16 +289,17 @@ fn check_contrast_pairs(name: &str, col: &save_colors::SaveMenuColors) {
             focus_bg,
             3.0,
         ),
+        ("divider/menu", col.divider, menu, 1.55),
         ("keycap_border/menu", col.keycap_border, menu, 3.0),
         ("keycap_border/cap_bg", col.keycap_border, cap_bg, 3.0),
         ("keycap_text/cap_bg", col.keycap_text, cap_bg, 4.5),
-        ("hint_text/menu", col.hint_text, menu, 4.5),
-        ("save_btn_text/save_bg", col.save_btn_text, save_bg, 4.5),
+        ("hint_text/menu", col.hint_text, menu, 5.0),
+        ("save_btn_text/save_bg", col.save_btn_text, save_bg, 5.0),
         (
             "save_btn_text/save_hover_bg",
             col.save_btn_text,
             save_hover_bg,
-            4.5,
+            5.0,
         ),
         ("save_btn_border/card", col.save_btn_border, card, 3.0),
         ("save_btn_border/save_bg", col.save_btn_border, save_bg, 3.0),
