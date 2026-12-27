@@ -774,6 +774,49 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
         .child(spacer())
 }
 
+const TAB_CONTENT_GAP_PX: f32 = 4.0;
+const TAB_ICON_PX: f32 = 14.0;
+const TAB_LABEL_GAP_PX: f32 = 6.0;
+const TAB_ICON_MIN_WIDTH_PX: f32 = 28.0;
+const TAB_TEXT_MIN_WIDTH_PX: f32 = 16.0;
+
+struct TabContentLayout {
+    pad_l: f32,
+    pad_r: f32,
+    available_label_w: f32,
+}
+
+impl TabContentLayout {
+    fn for_slot(slot: &TabSlotLayout, has_explicit_tabs: bool) -> Self {
+        let close_w = if has_explicit_tabs {
+            slot.close_button.map_or(0.0, |rect| rect.width)
+        } else {
+            0.0
+        };
+        let pad_l = if slot.rect.width >= 32.0 {
+            8.0
+        } else {
+            (slot.rect.width * 0.25).min(2.0)
+        };
+        let pad_r = if close_w > 0.0 {
+            DEFAULT_TAB_CLOSE_PAD_PX
+        } else {
+            pad_l
+        };
+        let close_reserve = if close_w > 0.0 {
+            TAB_CONTENT_GAP_PX + close_w
+        } else {
+            0.0
+        };
+        let available_label_w = (slot.rect.width - pad_l - pad_r - close_reserve).max(0.0);
+        Self {
+            pad_l,
+            pad_r,
+            available_label_w,
+        }
+    }
+}
+
 struct TabFonts {
     active: TextStyle,
     inactive: TextStyle,
@@ -809,11 +852,16 @@ impl TabFonts {
         let tab_label = resolve_window_title(&tab.title, &tab.app_id);
         let tab_icon = resolve_app_icon("", &tab.app_id, tab_label, false, false, false);
 
-        let mut label_group = row().grow(1.0).min_w(0.0).gap(6.0).items_center();
-        if style.width >= 28.0 {
+        let mut label_group = row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(TAB_LABEL_GAP_PX)
+            .items_center();
+        let show_icon = style.width >= TAB_ICON_MIN_WIDTH_PX;
+        if show_icon {
             label_group = label_group.child(icon_el(
                 tab_icon.name,
-                14.0,
+                TAB_ICON_PX,
                 if tab.active {
                     look.text_strong
                 } else {
@@ -821,7 +869,12 @@ impl TabFonts {
                 },
             ));
         }
-        if style.width >= 16.0 {
+        let text_w = if show_icon {
+            style.width - TAB_ICON_PX - TAB_LABEL_GAP_PX
+        } else {
+            style.width
+        };
+        if text_w >= TAB_TEXT_MIN_WIDTH_PX {
             label_group = label_group.child(
                 text(tab_label)
                     .font(self.for_tab(tab))
@@ -854,11 +907,12 @@ fn build_tab_pill(
         (inactive_tab_fill(look), look.text_base)
     };
     let indicator_color = tab_indicator(state, tab);
+    let content_layout = TabContentLayout::for_slot(slot, has_explicit_tabs);
     let label_group = fonts.label_group(
         look,
         tab,
         TabLabelStyle {
-            width: slot.rect.width,
+            width: content_layout.available_label_w,
             color: label_color,
         },
     );
@@ -891,24 +945,14 @@ fn tab_content(
 ) -> El {
     let look = &state.look;
     let metrics = &state.metrics;
-    let has_close = !state.tabs.is_empty() && slot.close_button.is_some();
-    let pad_l = if slot.rect.width >= 32.0 {
-        8.0
-    } else {
-        (slot.rect.width * 0.25).min(2.0)
-    };
-    let pad_r = if has_close {
-        DEFAULT_TAB_CLOSE_PAD_PX
-    } else {
-        pad_l
-    };
+    let content_layout = TabContentLayout::for_slot(slot, !state.tabs.is_empty());
     let mut pill_content = row()
         .w_full()
         .grow(1.0)
         .min_w(0.0)
-        .pl(pad_l)
-        .pr(pad_r)
-        .gap(4.0)
+        .pl(content_layout.pad_l)
+        .pr(content_layout.pad_r)
+        .gap(TAB_CONTENT_GAP_PX)
         .items_center()
         .child(label_group);
 
@@ -1869,6 +1913,98 @@ mod tests {
             assert!(contrast_ratio(look.text_strong, rest_btn_bg) >= 3.0);
             assert!(contrast_ratio(look.kit.c.danger.icon, close_hover_bg) >= 3.0);
             assert!(contrast_ratio(look.text_strong, tab_close_hover_bg) >= 3.0);
+        }
+    }
+
+    fn glyph_instances_in_slot(
+        instances: &[Instance],
+        slot_rect: Rect,
+        scale: f32,
+    ) -> Vec<&Instance> {
+        let sx0 = slot_rect.x * scale;
+        let sy0 = slot_rect.y * scale;
+        let sx1 = (slot_rect.x + slot_rect.width) * scale;
+        let sy1 = (slot_rect.y + slot_rect.height) * scale;
+        instances
+            .iter()
+            .filter(|inst| {
+                inst.params[1] != rune::render::KIND_RECT
+                    && inst.rect[2] > 0.0
+                    && inst.rect[3] > 0.0
+                    && inst.rect[0] + inst.rect[2] > sx0 + 0.1
+                    && inst.rect[0] < sx1 - 0.1
+                    && inst.rect[1] + inst.rect[3] > sy0 + 0.1
+                    && inst.rect[1] < sy1 - 0.1
+            })
+            .collect()
+    }
+
+    fn glyph_clip_right(inst: &Instance) -> f32 {
+        let raw_right = inst.rect[0] + inst.rect[2];
+        if inst.clip[2] < 1e8 {
+            raw_right.min(inst.clip[2])
+        } else {
+            raw_right
+        }
+    }
+
+    fn assert_slot_labels_clear_of_close(
+        instances: &[Instance],
+        slot: &TabSlotLayout,
+        scale: f32,
+        width: f32,
+    ) {
+        let close = slot.close_button.expect("close button visible");
+        let close_left = close.x * scale;
+        let content_layout = TabContentLayout::for_slot(slot, true);
+        let label_glyphs: Vec<_> = glyph_instances_in_slot(instances, slot.rect, scale)
+            .into_iter()
+            .filter(|inst| inst.rect[0] < close_left - 0.1)
+            .collect();
+
+        if content_layout.available_label_w < TAB_TEXT_MIN_WIDTH_PX {
+            assert!(
+                label_glyphs.is_empty(),
+                "width={width} scale={scale} tab={} avail={} should suppress label/icon glyphs, got {:?}",
+                slot.index,
+                content_layout.available_label_w,
+                label_glyphs.iter().map(|i| i.rect).collect::<Vec<_>>()
+            );
+            return;
+        }
+
+        for inst in label_glyphs {
+            let clip_right = glyph_clip_right(inst);
+            assert!(
+                clip_right <= close_left + 0.5,
+                "width={width} scale={scale} tab={} avail={} glyph {:?} (clip {:?}) overlapped TabClose left edge {close_left}",
+                slot.index,
+                content_layout.available_label_w,
+                inst.rect,
+                inst.clip
+            );
+        }
+    }
+
+    fn assert_tab_strip_width_clear(width: f32, scale: f32, win_id: u64) {
+        let tokens = SemanticTokens::dark_default();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let mut builder = SsdSceneBuilder::with_scale(scale);
+        let spec = tab_strip_spec(win_id, width, 3);
+        let slots = compute_tab_strip_layout(width, spec.state, 3, &metrics);
+        let instances = builder.sync_window(&spec, &tokens, 1);
+        for slot in &slots {
+            assert_slot_labels_clear_of_close(instances, slot, scale, width);
+        }
+    }
+
+    #[test]
+    fn narrow_tab_labels_and_icons_never_overlap_close_button() {
+        let widths = [184.0_f32, 196.0, 240.0, 256.0, 264.0, 300.0];
+        for scale in [1.0_f32, 2.0] {
+            for (idx, width) in widths.into_iter().enumerate() {
+                assert_tab_strip_width_clear(width, scale, 950 + idx as u64);
+            }
         }
     }
 }

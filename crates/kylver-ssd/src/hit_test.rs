@@ -193,7 +193,7 @@ pub fn compute_tab_strip_layout(
         0.0
     };
     let pad_x = metrics.header_padding_x;
-    let pad_y = 2.0_f32.min((metrics.tab_strip_height * 0.2).max(0.0));
+    let pad_y = tab_strip_pad_y(metrics);
     let strip_inner_h = (metrics.tab_strip_height - 1.0).max(1.0);
     let origin_x = (bw + pad_x).min(safe_w);
     let max_right = (safe_w - bw - pad_x).clamp(origin_x, safe_w);
@@ -457,15 +457,24 @@ struct ResizeBands {
     corner_span: f32,
 }
 
+fn tab_strip_pad_y(metrics: &SsdMetrics) -> f32 {
+    2.0_f32.min((metrics.tab_strip_height * 0.2).max(0.0))
+}
+
 impl ResizeBands {
     fn for_window(geom: &SsdHitGeometry, metrics: &SsdMetrics) -> Self {
         let bw = metrics.border_width(geom.state);
         if geom.is_floating {
             let side = metrics.resize_handle_thickness.max(bw);
+            let top = if geom.style == DecorationStyle::TabStrip {
+                bw + tab_strip_pad_y(metrics)
+            } else {
+                bw.max(4.0)
+            };
             Self {
                 side,
                 // Keep the top grab band strictly above titlebar buttons & tab pills.
-                top: bw.max(4.0),
+                top,
                 corner_span: (side * 2.0).max(12.0),
             }
         } else {
@@ -1418,6 +1427,35 @@ mod tests {
         let bounds = Rect::new(0.0, 0.0, 520.0, 320.0);
         assert_floating_shared_edges(&metrics, bounds);
         assert_tab_strip_shared_edges(&metrics, bounds);
+
+        let mut unfocused_tabs = sample_spec(
+            DecorationStyle::TabStrip,
+            WindowPose {
+                rect: bounds,
+                ..WindowPose::default()
+            },
+        );
+        unfocused_tabs.state = SsdWindowState::Normal;
+        unfocused_tabs.is_floating = true;
+        unfocused_tabs.tabs = sample_tabs();
+        let slots = compute_tab_strip_layout(
+            bounds.width,
+            unfocused_tabs.state,
+            unfocused_tabs.tabs.len(),
+            &metrics,
+        );
+        let t0 = slots[0].rect;
+        assert_hit_probes(
+            &unfocused_tabs,
+            &metrics,
+            &[
+                (
+                    (t0.x + 10.0, t0.y - 0.01),
+                    SsdHitZone::BorderResize(ResizeEdge::Top),
+                ),
+                ((t0.x + 10.0, t0.y), SsdHitZone::TabSelect(0)),
+            ],
+        );
     }
 
     #[test]
