@@ -37,21 +37,23 @@ pub(super) fn widget_icon(widget_id: &str) -> IconName {
 }
 
 fn overflow_priority(widget_id: &str) -> u8 {
+    // Match `kylver-shell-ui`'s `pressure.rs::overflow_rank` (idle capture at 14, third-party at 6).
     match widget_id {
         "kylver.perf" => 1,
-        "kylver.media" => 2,
-        "kylver.capture" => 3,
-        "kylver.indicators" => 4,
-        "kylver.stay-awake" => 5,
-        "kylver.tray" => 6,
+        "kylver.stay-awake" => 2,
+        "kylver.indicators" => 3,
+        "kylver.media" => 4,
+        "kylver.tray" => 5,
         "kylver.keyboard-layout" => 7,
-        "kylver.bluetooth" => 8,
-        "kylver.audio" => 9,
-        "kylver.network" => 10,
-        "kylver.notifications" => 11,
-        "kylver.power" => 12,
-        "kylver.monitor" => 13,
-        _ => 20,
+        "kylver.monitor" => 8,
+        "kylver.bluetooth" => 9,
+        "kylver.notifications" => 10,
+        "kylver.network" => 11,
+        "kylver.audio" => 12,
+        "kylver.power" => 13,
+        "kylver.capture" => 14,
+        "kylver.clock" => u8::MAX,
+        _ => 6,
     }
 }
 
@@ -91,7 +93,7 @@ impl PreviewMetrics {
     fn estimated_widget_width(self, widget_id: &str) -> f32 {
         match widget_id {
             "kylver.workspaces" => self.estimated_workspaces_width(),
-            "kylver.clock" => 108.0 * self.text_scale,
+            "kylver.clock" => 92.0 * self.text_scale,
             "kylver.keyboard-layout" => 22.0 * self.text_scale + 12.0,
             _ => 26.0,
         }
@@ -106,8 +108,8 @@ impl PreviewMetrics {
         } else {
             0.0
         };
-        // Leading launcher icon (14) + gap (4) + chip padding/border (12).
-        18.0 + pills + extra_w + 12.0
+        // Leading launcher icon (14) + gap (4) + chip padding (10).
+        18.0 + pills + extra_w + 10.0
     }
 }
 

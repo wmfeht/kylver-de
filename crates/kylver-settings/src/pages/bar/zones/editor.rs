@@ -7,7 +7,7 @@ use kylver_services::BarZone;
 use rune::{Cursor, El, Tx, col, el, row, text};
 
 use crate::controls::{
-    ChoiceOption, ChoiceSpec, DISABLED_OPACITY, card_surface, choice_menu, control_border,
+    ChoiceOption, ChoiceSpec, DISABLED_OPACITY, card_surface, choice_menu_start, control_border,
     panel_border, row_desc_font, row_title_font, small_medium_font,
 };
 use crate::state::SettingsState;
@@ -155,7 +155,7 @@ fn editor_move_zone_block(
         .collect();
 
     let picker = col().w_full().min_w(0.0).child(
-        choice_menu(
+        choice_menu_start(
             state,
             look,
             ChoiceSpec {

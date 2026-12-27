@@ -49,6 +49,7 @@ struct Menu<'a> {
     id: String,
     title: String,
     toggle_key: String,
+    placement: Placement,
 }
 
 impl Menu<'_> {
@@ -167,6 +168,7 @@ impl Menu<'_> {
             id: id_str,
             title: title_str,
             toggle_key,
+            placement,
         } = self;
         let kit = &look.kit;
         let c = &kit.c;
@@ -207,23 +209,16 @@ impl Menu<'_> {
         };
         surface = surface.fill(opaque_fill).border(1.0, border);
 
-        popover::anchored(
-            kit,
-            surface,
-            &toggle_key,
-            Placement::BottomEnd,
-            look.space.xs,
-        )
+        popover::anchored(kit, surface, &toggle_key, placement, look.space.xs)
     }
 }
 
-#[must_use]
-pub fn choice_menu(
+fn build_menu(
     state: &SettingsState,
     look: &KylverLook,
     spec: ChoiceSpec,
-    menu_layer: &mut Vec<El>,
-) -> El {
+    placement: Placement,
+) -> (El, Option<El>) {
     let ChoiceSpec {
         id,
         title,
@@ -241,12 +236,34 @@ pub fn choice_menu(
         id: id_str,
         title: title_str,
         toggle_key,
+        placement,
     };
     let toggle = menu.toggle(current, disabled, is_open);
-    if is_open {
-        menu_layer.push(menu.popover(options));
-    }
+    let popover = is_open.then(|| menu.popover(options));
+    (toggle, popover)
+}
 
+#[must_use]
+pub fn choice_menu(
+    state: &SettingsState,
+    look: &KylverLook,
+    spec: ChoiceSpec,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let (toggle, popover) = build_menu(state, look, spec, Placement::BottomEnd);
+    menu_layer.extend(popover);
+    toggle
+}
+
+#[must_use]
+pub fn choice_menu_start(
+    state: &SettingsState,
+    look: &KylverLook,
+    spec: ChoiceSpec,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let (toggle, popover) = build_menu(state, look, spec, Placement::BottomStart);
+    menu_layer.extend(popover);
     toggle
 }
 

@@ -115,7 +115,7 @@ fn build_wide_editor(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mu
     };
     let zones_col = col()
         .key("bar-zones-column")
-        .min_w(118.0)
+        .min_w(150.0)
         .max_w(200.0)
         .grow(0.8)
         .gap(8.0)
@@ -124,7 +124,7 @@ fn build_wide_editor(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mu
 
     let list_col = col()
         .key("bar-widgets-column")
-        .min_w(206.0)
+        .min_w(200.0)
         .grow(1.8)
         .gap(8.0)
         .child(active_zone_header(ctx, look, menu_layer))
@@ -132,7 +132,7 @@ fn build_wide_editor(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mu
 
     let editor_col = col()
         .key("bar-selected-column")
-        .min_w(198.0)
+        .min_w(196.0)
         .max_w(350.0)
         .grow(1.25)
         .gap(8.0)

@@ -229,24 +229,91 @@ fn bar_preview_overflow_order_leading_edge_and_centered_clock() {
         &mut default_rt,
         &[
             "bar-preview-widget-kylver.perf",
+            "bar-preview-widget-kylver.stay-awake",
+            "bar-preview-widget-kylver.indicators",
             "bar-preview-widget-kylver.media",
+            "bar-preview-widget-kylver.tray",
         ],
     );
     assert_present(
         &mut default_rt,
         &[
-            "bar-preview-widget-kylver.monitor",
+            "bar-preview-widget-kylver.capture",
+            "bar-preview-widget-kylver.bluetooth",
+            "bar-preview-widget-kylver.audio",
+            "bar-preview-widget-kylver.network",
+            "bar-preview-widget-kylver.notifications",
             "bar-preview-widget-kylver.power",
+            "bar-preview-widget-kylver.monitor",
         ],
     );
     let overflow = element_rect(&default_rt, "bar-layout-preview-overflow");
-    let monitor = element_rect(&default_rt, "bar-preview-widget-kylver.monitor");
+    let capture = element_rect(&default_rt, "bar-preview-widget-kylver.capture");
     assert!(
-        overflow[0] < monitor[0],
-        "overflow button must sit at the leading edge of Right: overflow={overflow:?}, monitor={monitor:?}"
+        overflow[0] < capture[0],
+        "overflow button must sit at the leading edge of Right: overflow={overflow:?}, capture={capture:?}"
     );
 
+    assert_eviction_order_at_880();
+    assert_clock_centered_at_760();
     check_workspace_count_and_font_scale_preview();
+}
+
+fn assert_eviction_order_at_880() {
+    let (_host, state) = page_state(SettingsPage::Bar);
+    let mut rt = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (880.0, 900.0), 1.0)
+        .expect("create 880x900 bar panel");
+    step_expect_frame(&mut rt, "880x900 overflow order");
+    assert_absent(
+        &mut rt,
+        &[
+            "bar-preview-widget-kylver.perf",
+            "bar-preview-widget-kylver.stay-awake",
+            "bar-preview-widget-kylver.indicators",
+            "bar-preview-widget-kylver.media",
+            "bar-preview-widget-kylver.tray",
+            "bar-preview-widget-kylver.keyboard-layout",
+            "bar-preview-widget-kylver.monitor",
+        ],
+    );
+    assert_present(
+        &mut rt,
+        &[
+            "bar-preview-widget-kylver.capture",
+            "bar-preview-widget-kylver.bluetooth",
+            "bar-preview-widget-kylver.notifications",
+            "bar-preview-widget-kylver.network",
+            "bar-preview-widget-kylver.audio",
+            "bar-preview-widget-kylver.power",
+        ],
+    );
+}
+
+fn assert_clock_centered_at_760() {
+    for (font_name, sans) in [("Inter", "Inter"), ("FiraCode", "FiraCode Nerd Font")] {
+        let mut rt = bar_panel_with_font((760.0, 900.0), sans);
+        step_expect_frame(&mut rt, &format!("760x900 preview {font_name}"));
+        let strip = element_rect(&rt, "bar-layout-preview");
+        let clock = element_rect(&rt, "bar-preview-widget-kylver.clock");
+        let strip_cx = strip[0] + strip[2] * 0.5;
+        let clock_cx = clock[0] + clock[2] * 0.5;
+        assert!(
+            (clock_cx - strip_cx).abs() <= 1.5,
+            "clock must center in bar strip at 760px ({font_name}): clock_cx={clock_cx}, strip_cx={strip_cx}"
+        );
+    }
+}
+
+fn bar_panel_with_font(size: (f32, f32), sans: &str) -> Panel {
+    let (_host, mut state) = page_state(SettingsPage::Bar);
+    state.theme_snapshot.tokens.typography.sans = sans.to_owned();
+    state.theme_snapshot.tokens.typography.mono = "FiraCode Nerd Font".to_owned();
+    state.rebuild_look();
+    let families = state.look.families.clone();
+    let mut rt = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, size, 1.0)
+        .expect("create bar panel");
+    let _ = kylver_kit::register_shell_fonts_on_runtime(rt.runtime_mut(), Some(&families));
+    rt
 }
 
 fn assert_preview_chip_a11y(rt: &mut Panel) {
@@ -321,30 +388,16 @@ fn check_workspace_count_and_font_scale_preview() {
 
 #[test]
 fn bar_editor_no_truncation_header_align_and_compact_zones() {
-    for (w, h) in [(880.0, 900.0), (960.0, 720.0), (1440.0, 900.0)] {
-        let (_host, state) = page_state(SettingsPage::Bar);
-        let mut rt = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (w, h), 1.0)
-            .expect("create wide bar panel");
-        step_expect_frame(&mut rt, &format!("bar layout {w}x{h}"));
-        let up = element_rect(&rt, "bar-selected-move-up");
-        let down = element_rect(&rt, "bar-selected-move-down");
-        assert!(
-            up[2] >= 110.0 && down[2] >= 110.0,
-            "at {w}x{h}, Move up/down must fit without truncation: up={up:?}, down={down:?}"
-        );
-        let header = element_rect(&rt, "bar-zone-header-right");
-        assert!(
-            header[3] <= 34.0,
-            "at {w}x{h}, active zone header must stay on one line: header={header:?}"
-        );
-        let zones_y = element_rect(&rt, "bar-zones-list")[1];
-        let list_y = element_rect(&rt, "bar-zone-active-list")[1];
-        let editor_y = element_rect(&rt, "bar-selected-widget-editor")[1];
-        assert!(
-            (zones_y - list_y).abs() <= 1.0 && (list_y - editor_y).abs() <= 1.0,
-            "at {w}x{h}, column cards must align vertically: zones={zones_y}, list={list_y}, editor={editor_y}"
-        );
+    for (font_name, sans) in [("Inter", "Inter"), ("FiraCode", "FiraCode Nerd Font")] {
+        for (w, h) in [(880.0, 900.0), (960.0, 720.0), (1440.0, 900.0)] {
+            let mut rt = bar_panel_with_font((w, h), sans);
+            step_expect_frame(&mut rt, &format!("bar layout {font_name} {w}x{h}"));
+            assert_wide_editor_fit(&rt, font_name, w, h);
+        }
     }
+
+    assert_zone_header_with_add_widget_at_880();
+    assert_move_zone_popover_left_aligned();
 
     let (_host, state) = page_state(SettingsPage::Bar);
     let mut compact =
@@ -363,6 +416,98 @@ fn bar_editor_no_truncation_header_align_and_compact_zones() {
     assert!(
         same_row >= 2,
         "at 760px, Right zone must not be orphaned alone on row 2: ys={zone_ys:?}"
+    );
+}
+
+fn assert_wide_editor_fit(rt: &Panel, font_name: &str, w: f32, h: f32) {
+    let up = element_rect(rt, "bar-selected-move-up");
+    let down = element_rect(rt, "bar-selected-move-down");
+    assert!(
+        up[2] >= 110.0 && down[2] >= 110.0,
+        "at {font_name} {w}x{h}, Move up/down must fit without truncation: up={up:?}, down={down:?}"
+    );
+    let header = element_rect(rt, "bar-zone-header-right");
+    assert!(
+        header[3] <= 34.0,
+        "at {font_name} {w}x{h}, active zone header must stay on one line: header={header:?}"
+    );
+    let zones_y = element_rect(rt, "bar-zones-list")[1];
+    let list_y = element_rect(rt, "bar-zone-active-list")[1];
+    let editor_y = element_rect(rt, "bar-selected-widget-editor")[1];
+    assert!(
+        (zones_y - list_y).abs() <= 1.0 && (list_y - editor_y).abs() <= 1.0,
+        "at {font_name} {w}x{h}, column cards must align vertically: zones={zones_y}, list={list_y}, editor={editor_y}"
+    );
+    assert_zone_labels_untruncated(rt, font_name, w, h);
+    for label in ["Move up", "Move down"] {
+        assert_text_untruncated(rt, label, &format!("{font_name} {w}x{h}"));
+    }
+}
+
+fn assert_zone_labels_untruncated(rt: &Panel, font_name: &str, w: f32, h: f32) {
+    let elements = rt.runtime().elements();
+    for zone in BarZone::ALL {
+        let card_key = format!("bar-zone-card-{}", zone.key());
+        let card_idx = elements
+            .iter()
+            .position(|e| e.key.as_deref() == Some(card_key.as_str()))
+            .unwrap_or_else(|| panic!("missing `{card_key}` at {font_name} {w}x{h}"));
+        let label_el = elements
+            .iter()
+            .find(|e| e.parent == Some(card_idx) && e.text.as_deref() == Some(zone.label()))
+            .unwrap_or_else(|| panic!("missing label for `{card_key}` at {font_name} {w}x{h}"));
+        assert!(
+            !label_el.text_cut,
+            "at {font_name} {w}x{h}, zone label `{}` truncated: rect={:?}, text_size={:?}",
+            zone.label(),
+            label_el.rect,
+            label_el.text_size
+        );
+    }
+}
+
+fn assert_text_untruncated(rt: &Panel, needle: &str, context: &str) {
+    let found = rt
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(needle))
+        .unwrap_or_else(|| panic!("missing text `{needle}` at {context}"));
+    assert!(
+        !found.text_cut,
+        "at {context}, text `{needle}` truncated: rect={:?}, text_size={:?}",
+        found.rect, found.text_size
+    );
+}
+
+fn assert_zone_header_with_add_widget_at_880() {
+    for (font_name, sans) in [("Inter", "Inter"), ("FiraCode", "FiraCode Nerd Font")] {
+        let mut rt = bar_panel_with_font((880.0, 900.0), sans);
+        let _ = rt.update_state(|s, _| s.remove_widget_from_zone(BarZone::Right, "kylver.perf"));
+        step_expect_frame(&mut rt, &format!("880x900 add widget header {font_name}"));
+        let header = element_rect(&rt, "bar-zone-header-right");
+        assert!(
+            header[3] <= 34.0,
+            "at {font_name} 880x900, active zone header with + Add widget must stay on one line: header={header:?}"
+        );
+    }
+}
+
+fn assert_move_zone_popover_left_aligned() {
+    let (_host, state) = page_state(SettingsPage::Bar);
+    let mut rt = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (1440.0, 900.0), 1.0)
+        .expect("create 1440x900 bar panel");
+    step_expect_frame(&mut rt, "before opening move zone popover");
+    let _ = rt.update_state(|s, _| {
+        s.open_choice = Some("bar-selected-move-zone".to_owned());
+        true
+    });
+    step_expect_frame(&mut rt, "open Move to zone popover");
+    let toggle = element_rect(&rt, "settings-choice-bar-selected-move-zone-toggle");
+    let menu = element_rect(&rt, "settings-choice-bar-selected-move-zone-menu");
+    assert!(
+        (menu[0] - toggle[0]).abs() <= 2.0,
+        "Move to zone popover must left-align with trigger: menu={menu:?}, toggle={toggle:?}"
     );
 }
 
