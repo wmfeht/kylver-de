@@ -528,3 +528,62 @@ fn check_passphrase_frame(rt: &mut CpuPanelRuntime<SettingsState>) {
     );
     rt.on_frame_done(commit.slot_idx, commit.frame_seq);
 }
+
+#[test]
+fn network_expanded_passphrase_and_accent_button_meet_body_contrast() {
+    use crate::controls::{
+        MIN_BODY_CONTRAST, card_surface, composite_srgb_over, linear_contrast_ratio,
+        readable_body_ink,
+    };
+
+    let (_host, mut state) = make_state();
+    for preset in ["kylver-dark", "kylver-light"] {
+        state.theme_snapshot = kylver_tokens::ThemeSnapshot {
+            tokens: kylver_tokens::bundled_presets()
+                .into_iter()
+                .find(|p| p.name == preset)
+                .expect("preset exists"),
+            ..state.theme_snapshot.clone()
+        };
+        state.rebuild_look();
+        let look = &state.look;
+        let c = &look.kit.c;
+        let base_bg = look.transparency.opaque(c.bg_base);
+        let backdrop = composite_srgb_over(card_surface(look), base_bg);
+        let group_fill = composite_srgb_over(look.kit.alpha(c.bg_accent, 0.14), backdrop);
+
+        for (label, fg) in [
+            (
+                "expanded SSID title",
+                readable_body_ink(look, backdrop, group_fill, c.text_accent),
+            ),
+            (
+                "expanded subtitle and Passphrase label",
+                readable_body_ink(look, backdrop, group_fill, c.text_base),
+            ),
+        ] {
+            let ratio = linear_contrast_ratio(composite_srgb_over(fg, group_fill), group_fill);
+            assert!(
+                ratio >= MIN_BODY_CONTRAST,
+                "{preset} {label}: contrast {ratio:.2}:1 < {MIN_BODY_CONTRAST}:1"
+            );
+        }
+
+        let rest_alpha = look.kit.alpha(c.bg_accent, 0.18);
+        let hover_alpha = look.kit.alpha(c.bg_accent, 0.26);
+        let btn_ink = crate::controls::readable_body_ink_for_fills(
+            look,
+            group_fill,
+            &[rest_alpha, hover_alpha],
+            c.text_accent,
+        );
+        for (state_label, alpha_fill) in [("rest", rest_alpha), ("hover", hover_alpha)] {
+            let btn_fill = composite_srgb_over(alpha_fill, group_fill);
+            let btn_ratio = linear_contrast_ratio(composite_srgb_over(btn_ink, btn_fill), btn_fill);
+            assert!(
+                btn_ratio >= MIN_BODY_CONTRAST,
+                "{preset} enabled Join accent button ({state_label}): contrast {btn_ratio:.2}:1 < {MIN_BODY_CONTRAST}:1"
+            );
+        }
+    }
+}

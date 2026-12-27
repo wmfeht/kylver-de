@@ -118,11 +118,27 @@ impl SettingsState {
         self.draft_edits.remove(&format!("wifi-passphrase-{ssid}"));
     }
 
+    pub fn open_wifi_passphrase_with_focus(&mut self, ssid: &str, tx: &mut rune::Tx) {
+        self.open_wifi_passphrase(ssid);
+        tx.focus(format!("settings-text-wifi-passphrase-{ssid}"), true);
+    }
+
     pub fn cancel_wifi_passphrase(&mut self) {
         self.wifi_passphrase_target_ssid = None;
         self.wifi_passphrase_draft.clear();
         self.draft_edits
             .retain(|key, _| !key.starts_with("wifi-passphrase-"));
+    }
+
+    pub fn cancel_wifi_passphrase_with_focus(&mut self, tx: &mut rune::Tx) {
+        let Some(ssid) = self.wifi_passphrase_target_ssid.clone() else {
+            return;
+        };
+        self.cancel_wifi_passphrase();
+        tx.focus(
+            format!("network-wifi-connect-{ssid}"),
+            tx.by_keys() || tx.focus_visible(),
+        );
     }
 
     pub fn network_set_wifi(&mut self, enabled: bool) {

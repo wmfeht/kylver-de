@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use super::{DISABLED_OPACITY, control_border, mono_font, panel_border, small_medium_font};
+use super::{
+    card_surface, composite_srgb_over, control_border, mono_font, panel_border,
+    readable_body_ink_for_fills, small_medium_font,
+};
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
 use rune::{Color, Cursor, El, KeyEvent, Tx, row, text};
@@ -14,31 +17,105 @@ pub(super) enum ActionTone {
 pub(super) struct Action {
     pub(super) key: String,
     pub(super) label: String,
+    pub(super) a11y_label: Option<String>,
     pub(super) icon: Option<IconName>,
+    pub(super) trailing_icon: Option<IconName>,
     pub(super) disabled: bool,
     pub(super) tone: ActionTone,
+    pub(super) backdrop: Option<Color>,
+}
+
+pub struct ActionButton(Action);
+
+impl ActionButton {
+    #[must_use]
+    pub fn new(key: String, label: impl Into<String>) -> Self {
+        Self(Action {
+            key,
+            label: label.into(),
+            a11y_label: None,
+            icon: None,
+            trailing_icon: None,
+            disabled: false,
+            tone: ActionTone::Default,
+            backdrop: None,
+        })
+    }
+
+    #[must_use]
+    pub fn a11y_label(mut self, label: impl Into<String>) -> Self {
+        self.0.a11y_label = Some(label.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn icon(mut self, icon: IconName) -> Self {
+        self.0.icon = Some(icon);
+        self
+    }
+
+    #[must_use]
+    pub const fn trailing_icon(mut self, icon: IconName) -> Self {
+        self.0.trailing_icon = Some(icon);
+        self
+    }
+
+    #[must_use]
+    pub const fn accent(mut self) -> Self {
+        self.0.tone = ActionTone::Accent;
+        self
+    }
+
+    #[must_use]
+    pub const fn disabled(mut self, disabled: bool) -> Self {
+        self.0.disabled = disabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn backdrop(mut self, backdrop: Color) -> Self {
+        self.0.backdrop = Some(backdrop);
+        self
+    }
+
+    #[must_use]
+    pub fn build(
+        self,
+        look: &KylverLook,
+        on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
+    ) -> El {
+        self.0.button(look, on_press)
+    }
 }
 
 impl Action {
+    fn effective_surface(&self, look: &KylverLook) -> Color {
+        let base_bg = look.transparency.opaque(look.kit.c.bg_base);
+        let card = composite_srgb_over(card_surface(look), base_bg);
+        self.backdrop
+            .map_or(card, |tint| composite_srgb_over(tint, card))
+    }
+
     fn colors(&self, look: &KylverLook) -> (Color, Color, Color, Color) {
         let kit = &look.kit;
         let c = &kit.c;
         if self.disabled {
             return (
                 c.surface_disabled,
-                c.border_disabled,
+                kit.alpha(c.text_muted, 0.35),
                 c.text_muted,
                 c.surface_disabled,
             );
         }
         match self.tone {
             ActionTone::Default => (look.fill.muted, control_border(look), c.text_base, c.hover),
-            ActionTone::Accent => (
-                kit.alpha(c.bg_accent, 0.18),
-                kit.alpha(c.bg_accent, 0.55),
-                c.text_accent,
-                kit.alpha(c.bg_accent, 0.26),
-            ),
+            ActionTone::Accent => {
+                let fill = kit.alpha(c.bg_accent, 0.18);
+                let hover = kit.alpha(c.bg_accent, 0.26);
+                let surface = self.effective_surface(look);
+                let ink = readable_body_ink_for_fills(look, surface, &[fill, hover], c.text_accent);
+                (fill, kit.alpha(c.bg_accent, 0.55), ink, hover)
+            }
             ActionTone::Danger => (
                 c.danger.bg,
                 c.danger.border,
@@ -58,14 +135,17 @@ impl Action {
         let Self {
             key,
             label: label_str,
+            a11y_label,
             icon,
+            trailing_icon,
             disabled,
             ..
         } = self;
+        let accessible_name = a11y_label.unwrap_or_else(|| label_str.clone());
         let mut btn = row()
             .key(key)
             .role("button")
-            .label(label_str.clone())
+            .label(accessible_name)
             .min_h(30.0)
             .px(11.0)
             .py(5.0)
@@ -87,9 +167,12 @@ impl Action {
                 .color(ink)
                 .a11y_hidden(),
         );
+        if let Some(icon_name) = trailing_icon {
+            btn = btn.child(look.icon_el(icon_name, 14.0, ink));
+        }
 
         if disabled {
-            btn.layer_opacity(DISABLED_OPACITY)
+            btn
         } else {
             btn.cursor(Cursor::Pointer)
                 .hover(hover)
@@ -296,4 +379,81 @@ pub fn conflict_link_pill(
                 .a11y_hidden(),
         )
         .child(look.icon_el(IconName::ArrowRight, 11.0, c.danger.fg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::linear_contrast_ratio;
+    use super::*;
+    use kylver_tokens::bundled_presets;
+
+    fn sample_action(disabled: bool, backdrop: Option<Color>) -> Action {
+        Action {
+            key: "join".to_owned(),
+            label: "Join Studio-Guest".to_owned(),
+            a11y_label: None,
+            icon: None,
+            trailing_icon: None,
+            disabled,
+            tone: ActionTone::Accent,
+            backdrop,
+        }
+    }
+
+    #[test]
+    fn disabled_action_button_contrast_and_border_on_passphrase_tint() {
+        for tokens in bundled_presets() {
+            let look = KylverLook::from_tokens_with_focus(&tokens, true);
+            let tint = look.kit.alpha(look.kit.c.bg_accent, 0.14);
+            let disabled = sample_action(true, Some(tint));
+            let enabled = sample_action(false, Some(tint));
+            let surface = disabled.effective_surface(&look);
+
+            let (d_fill, d_border, d_ink, d_hover) = disabled.colors(&look);
+            let (e_fill, _, e_ink, _) = enabled.colors(&look);
+            assert_eq!(d_hover, d_fill);
+
+            let d_bg = composite_srgb_over(d_fill, surface);
+            let d_fg = composite_srgb_over(d_ink, d_bg);
+            let d_bd = composite_srgb_over(d_border, surface);
+            let ink_ratio = linear_contrast_ratio(d_fg, d_bg);
+            let border_vs_surface = linear_contrast_ratio(d_bd, surface);
+            let border_vs_fill = linear_contrast_ratio(d_bd, d_bg);
+
+            let e_bg = composite_srgb_over(e_fill, surface);
+            let e_fg = composite_srgb_over(e_ink, e_bg);
+            let enabled_ratio = linear_contrast_ratio(e_fg, e_bg);
+
+            assert!(
+                ink_ratio >= 3.0,
+                "{}: disabled ink contrast {ink_ratio:.2} < 3.0",
+                tokens.name
+            );
+            assert!(
+                ink_ratio < enabled_ratio,
+                "{}: disabled ink {ink_ratio:.2} should stay subdued vs enabled {enabled_ratio:.2}",
+                tokens.name
+            );
+            assert!(
+                border_vs_surface >= 1.4 && border_vs_fill >= 1.4,
+                "{}: disabled border contrast {border_vs_surface:.2}/{border_vs_fill:.2} too faint",
+                tokens.name
+            );
+        }
+    }
+
+    #[test]
+    fn effective_surface_composites_translucent_card_over_opaque_base_before_tint() {
+        let mut tokens = bundled_presets()[0].clone();
+        tokens.transparency.enabled = Some(true);
+        tokens.transparency.raised_opacity = 0.6;
+        let look = KylverLook::from_tokens_with_focus(&tokens, true);
+        let tint = look.kit.alpha(look.kit.c.bg_accent, 0.14);
+        let action = sample_action(false, Some(tint));
+
+        let opaque_base = look.transparency.opaque(look.kit.c.bg_base);
+        let expected_card = composite_srgb_over(card_surface(&look), opaque_base);
+        let expected = composite_srgb_over(tint, expected_card);
+        assert_eq!(action.effective_surface(&look), expected);
+    }
 }

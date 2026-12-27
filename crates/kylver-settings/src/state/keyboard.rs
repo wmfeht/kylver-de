@@ -154,7 +154,7 @@ impl SettingsState {
 
     fn dismiss_inline_form_or_close(&mut self, tx: &mut Tx) {
         if self.wifi_passphrase_target_ssid.is_some() {
-            self.cancel_wifi_passphrase();
+            self.cancel_wifi_passphrase_with_focus(tx);
             return;
         }
         if self.dismiss_pending_confirm() {

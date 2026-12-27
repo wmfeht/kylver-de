@@ -2,7 +2,7 @@
 
 use super::{keyed_group_card, mono_pill};
 use crate::controls::{
-    BadgeTone, action_button, badge_pill, danger_action_button, icon_button, mono_font,
+    ActionButton, BadgeTone, action_button, badge_pill, danger_action_button, mono_font,
     row_desc_font, row_title_font, small_medium_font, switch_control,
 };
 use crate::host::SavedNetworkProfile;
@@ -164,7 +164,7 @@ fn saved_row(
     let mut info = col()
         .grow(1.0)
         .shrink()
-        .min_w(0.0)
+        .min_w(180.0)
         .gap(2.0)
         .child(title_line)
         .child(
@@ -193,7 +193,8 @@ fn saved_row(
         .min_w(0.0)
         .px(18.0)
         .py(12.0)
-        .gap(12.0)
+        .flex_wrap()
+        .gaps(8.0, 12.0)
         .items_center()
         .child(info)
         .child(controls)
@@ -203,7 +204,10 @@ fn forget_confirmation(look: &KylverLook, idx: usize, profile: &SavedNetworkProf
     let uuid_forget = profile.uuid.clone();
     row()
         .key(format!("network-saved-forget-bar-{idx}-{}", profile.uuid))
-        .gap(8.0)
+        .gaps(6.0, 8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(action_button(
             look,
@@ -254,7 +258,10 @@ fn saved_controls(
         format!("Forget {}", profile.name)
     };
     row()
-        .gap(10.0)
+        .gaps(6.0, 10.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(
             row()
@@ -274,14 +281,15 @@ fn saved_controls(
                     move |s, enabled, _| s.network_set_autoconnect(&uuid_toggle, enabled),
                 )),
         )
-        .child(icon_button(
-            look,
-            format!("network-saved-forget-{idx}-{}", profile.uuid),
-            forget_label,
-            IconName::Trash,
-            false,
-            move |s, _| s.arm_network_forget(&uuid_arm),
-        ))
+        .child(
+            ActionButton::new(
+                format!("network-saved-forget-{idx}-{}", profile.uuid),
+                "Forget",
+            )
+            .a11y_label(forget_label)
+            .icon(IconName::Trash)
+            .build(look, move |s, _| s.arm_network_forget(&uuid_arm)),
+        )
 }
 
 pub(super) fn vpn_section(
@@ -356,12 +364,10 @@ fn vpn_row(look: &KylverLook, idx: usize, vpn: &VpnConnection, snap: &NetworkSna
 
     let title_line = profile_title(look, &vpn.name, &protocol);
     let controls = vpn_controls(look, idx, vpn, active_ip);
-    row()
-        .key(format!("network-vpn-row-{idx}-{}", vpn.uuid))
-        .w_full()
-        .min_w(0.0)
-        .px(18.0)
-        .py(12.0)
+    let header = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(180.0)
         .gap(12.0)
         .items_center()
         .child(look.icon_el(
@@ -386,8 +392,43 @@ fn vpn_row(look: &KylverLook, idx: usize, vpn: &VpnConnection, snap: &NetworkSna
                         .color(c.text_muted)
                         .truncate(),
                 ),
-        )
+        );
+    row()
+        .key(format!("network-vpn-row-{idx}-{}", vpn.uuid))
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(12.0)
+        .flex_wrap()
+        .gaps(8.0, 12.0)
+        .items_center()
+        .child(header)
         .child(controls)
+}
+
+fn vpn_action_button(look: &KylverLook, idx: usize, vpn: &VpnConnection) -> El {
+    let key = format!("network-vpn-toggle-{idx}-{}", vpn.uuid);
+    if vpn.state == NM_ACTIVE_CONNECTION_STATE_DEACTIVATING {
+        return action_button(
+            look,
+            key,
+            format!("Disconnecting {}\u{2026}", vpn.name),
+            None,
+            false,
+            true,
+            |_, _| {},
+        );
+    }
+    let uuid_toggle = vpn.uuid.clone();
+    let (label, target_active) = if vpn.active || vpn.state == NM_ACTIVE_CONNECTION_STATE_ACTIVATING
+    {
+        (format!("Disconnect {}", vpn.name), false)
+    } else {
+        (format!("Connect to {}", vpn.name), true)
+    };
+    action_button(look, key, label, None, false, false, move |s, _| {
+        s.network_vpn_toggle(&uuid_toggle, target_active);
+    })
 }
 
 fn vpn_controls(
@@ -396,11 +437,12 @@ fn vpn_controls(
     vpn: &VpnConnection,
     active_ip: Option<String>,
 ) -> El {
-    let uuid_toggle = vpn.uuid.clone();
-    let checked = vpn.active || vpn.state == NM_ACTIVE_CONNECTION_STATE_ACTIVATING;
     let mut controls = row()
         .key(format!("network-vpn-controls-{idx}-{}", vpn.uuid))
-        .gap(8.0)
+        .gaps(6.0, 8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center();
 
     if vpn.active {
@@ -428,14 +470,7 @@ fn vpn_controls(
         );
     }
 
-    controls.child(switch_control(
-        look,
-        format!("network-vpn-toggle-{idx}-{}", vpn.uuid),
-        &format!("Toggle VPN {}", vpn.name),
-        checked,
-        false,
-        move |s, enabled, _| s.network_vpn_toggle(&uuid_toggle, enabled),
-    ))
+    controls.child(vpn_action_button(look, idx, vpn))
 }
 
 fn format_profile_kind(kind: &str) -> &'static str {
