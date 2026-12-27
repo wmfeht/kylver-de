@@ -14,7 +14,7 @@ Use the darkest background color from the active theme at full opacity. Light th
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Muted speakers with the saved level and microphone meter still visible — rounded corners, Inter](https://github.com/wmfeht/kylver-de/raw/636c61902304362f420450af42501c5a7459ec73/docs/proposals/ui/images/625-audio-settings-rounded.webp)](./images/625-audio-settings-rounded.webp) | [![Muted speakers with the saved level and microphone meter still visible — square corners, FiraCode Nerd Font](https://github.com/wmfeht/kylver-de/raw/636c61902304362f420450af42501c5a7459ec73/docs/proposals/ui/images/625-audio-settings-square.webp)](./images/625-audio-settings-square.webp) |
+| [![Muted speakers with the saved level and microphone meter still visible — rounded corners, Inter](https://github.com/wmfeht/kylver-de/raw/a1a49bad35ebb7a9c70a987d3679ccc725c8e05c/docs/proposals/ui/images/625-audio-settings-rounded.webp)](./images/625-audio-settings-rounded.webp) | [![Muted speakers with the saved level and microphone meter still visible — square corners, FiraCode Nerd Font](https://github.com/wmfeht/kylver-de/raw/a1a49bad35ebb7a9c70a987d3679ccc725c8e05c/docs/proposals/ui/images/625-audio-settings-square.webp)](./images/625-audio-settings-square.webp) |
 
 ## Walkthrough and verification
 
