@@ -585,6 +585,44 @@ fn layout_keyboard_expand_is_independent_of_switch_and_orders_options_above_file
     assert!(rt.runtime().find("layouts-files-kylver.dwindle").is_some());
 }
 
+fn assert_layout_card_alignment(rt: &CpuPanelRuntime<SettingsState>, card: [f32; 4], ctx: &str) {
+    let divider = layout_element(rt, "layouts-drawer-divider-kylver.master").rect;
+    let heading_title = layout_element(rt, "layouts-heading-title").rect;
+    let enabled_count = layout_element(rt, "layouts-enabled-count").rect;
+    let option_title = layout_element(
+        rt,
+        "settings-row-title-layout-kylver.master-min_master_ratio",
+    )
+    .rect;
+    let enable_row = layout_element(rt, "layouts-enable-kylver.master").rect;
+    let trigger = layout_element(rt, "layouts-select-kylver.master").rect;
+    let thumb_left = card[0] + 1.0 + 44.0;
+    assert!(
+        (divider[0] - thumb_left).abs() <= 1.0,
+        "{ctx}: drawer divider x ({}) should align with thumbnail left edge ({thumb_left})",
+        divider[0]
+    );
+    assert!(
+        (option_title[0] - thumb_left).abs() <= 1.0,
+        "{ctx}: schema option title x ({}) should align with Layout files ({thumb_left})",
+        option_title[0]
+    );
+    let title_center_y = heading_title[1] + heading_title[3] * 0.5;
+    let count_center_y = enabled_count[1] + enabled_count[3] * 0.5;
+    assert!(
+        (title_center_y - count_center_y).abs() <= 1.5,
+        "{ctx}: count center y ({count_center_y}) should align with heading center y ({title_center_y})"
+    );
+    if enable_row[1] >= trigger[1] + trigger[3] - 1.0 {
+        let status = layout_element(rt, "layouts-status-kylver.master").rect;
+        assert!(
+            (status[0] - thumb_left).abs() <= 1.0,
+            "{ctx}: wrapped status label x ({}) should align with thumbnail left edge ({thumb_left})",
+            status[0]
+        );
+    }
+}
+
 #[test]
 fn layout_cards_fit_desktop_and_compact_widths_in_rounded_and_square_modes() {
     for (w, h, roundness, ctx) in [
@@ -615,6 +653,7 @@ fn layout_cards_fit_desktop_and_compact_widths_in_rounded_and_square_modes() {
             files[0] + files[2] <= card[0] + card[2] + 0.5,
             "{ctx}: files ({files:?}) overflows card ({card:?})"
         );
+        assert_layout_card_alignment(&rt, card, ctx);
         if roundness == 0.0 {
             assert_eq!(layout_element(&rt, "layouts-row-kylver.master").radius, 0.0);
             assert_eq!(

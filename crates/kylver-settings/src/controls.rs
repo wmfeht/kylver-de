@@ -38,15 +38,15 @@ pub use fonts::{
     scaled_font, section_heading_font, small_medium_font,
 };
 pub(crate) use indicators::{
-    LevelMeterSpec, composite_srgb_over, level_meter_bar_sized, readable_body_ink_for_fills,
-    readable_danger_ink, readable_status_ink,
+    LevelMeterSpec, composite_srgb_over, level_meter_bar_sized, linear_contrast_ratio,
+    readable_body_ink_for_fills, readable_danger_ink, readable_status_ink,
 };
 pub use indicators::{
     MIC_METER_SEGMENTS, battery_pill, level_meter_bar, readable_accent_ink, readable_body_ink,
     signal_badge,
 };
 #[cfg(test)]
-pub(crate) use indicators::{MIN_BODY_CONTRAST, linear_contrast_ratio};
+pub(crate) use indicators::MIN_BODY_CONTRAST;
 pub use numeric::{NumberFieldState, SliderFieldState, SliderState};
 pub(crate) use reflow::reflow_outputs_after_resize;
 pub use rows::{RowSpec, group_card, option_row, section_heading, switch_row};

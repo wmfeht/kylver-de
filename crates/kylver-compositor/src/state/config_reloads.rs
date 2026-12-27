@@ -156,6 +156,7 @@ impl KylverState {
             layouts: available_layouts,
             default_layout,
         });
+        self.reload_workspace_layouts();
         self.dispatch(Action::Relayout);
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
         self.needs_redraw = true;

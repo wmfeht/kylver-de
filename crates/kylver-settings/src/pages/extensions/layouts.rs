@@ -7,11 +7,18 @@ use std::collections::BTreeMap;
 use kylver_kit::{IconName, KylverLook};
 use kylver_luau::{FocusPolicy, SettingFieldSchema};
 use kylver_services::EditorTarget;
-use rune::{Color, Cursor, El, col, row, text};
+use rune::{Color, Cursor, El, col, el, row, text};
 use rune_kit::headless::Disclosure;
 use serde_json::Value;
 
 use self::thumbnail::layout_thumbnail;
+
+const CARD_LEFT_INSET: f32 = 14.0;
+const CHEVRON_SIZE: f32 = 16.0;
+const TRIGGER_GAP: f32 = 14.0;
+const THUMB_LEFT_INSET: f32 = CARD_LEFT_INSET + CHEVRON_SIZE + TRIGGER_GAP;
+const CARD_RIGHT_INSET: f32 = 18.0;
+const SCHEMA_ROW_LEFT_INSET: f32 = 18.0;
 
 use crate::controls::{
     action_button, card_surface, icon_button, panel_border, readable_body_ink, row_desc_font,
@@ -98,42 +105,45 @@ pub(super) fn section_header(state: &SettingsState, look: &KylverLook, first: bo
     let muted_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_muted);
     let total = state.layouts.len();
     let enabled = state.layouts.iter().filter(|l| l.enabled).count();
-    let copy = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(180.0)
-        .gap(2.0)
-        .child(
-            text("Window layouts")
-                .font(row_title_font(look))
-                .color(c.text_strong),
-        )
-        .child(
-            text("Turn off a layout to hide it from the layout switcher.")
-                .font(row_desc_font(look))
-                .color(muted_ink)
-                .wrap(),
-        );
-    let mut header = row()
-        .key("layouts-heading")
+    let mut title_row = row()
+        .key("layouts-heading-row")
         .w_full()
         .min_w(0.0)
-        .px(4.0)
-        .pt(if first { 0.0 } else { 24.0 })
-        .pb(12.0)
         .flex_wrap()
-        .gaps(6.0, look.space.md)
-        .items_start()
-        .child(copy);
+        .gaps(4.0, look.space.md)
+        .items_center()
+        .child(
+            text("Window layouts")
+                .key("layouts-heading-title")
+                .font(row_title_font(look))
+                .color(c.text_strong)
+                .grow(1.0)
+                .shrink()
+                .min_w(160.0),
+        );
     if total > 0 {
-        header = header.child(
+        title_row = title_row.child(
             text(format!("{enabled} of {total} enabled"))
                 .key("layouts-enabled-count")
                 .font(small_medium_font(look))
                 .color(muted_ink),
         );
     }
-    header
+    col()
+        .key("layouts-heading")
+        .w_full()
+        .min_w(0.0)
+        .px(4.0)
+        .pt(if first { 0.0 } else { 24.0 })
+        .pb(12.0)
+        .gap(2.0)
+        .child(title_row)
+        .child(
+            text("Turn off a layout to hide it from the layout switcher.")
+                .font(row_desc_font(look))
+                .color(muted_ink)
+                .wrap(),
+        )
 }
 
 pub(super) fn layouts_list_section(
@@ -283,16 +293,16 @@ fn layout_trigger(look: &KylverLook, layout: &LayoutPluginSummary, open: bool) -
 
     row()
         .min_w(0.0)
-        .pl(14.0)
+        .pl(CARD_LEFT_INSET)
         .pr(12.0)
         .py(16.0)
-        .gap(14.0)
+        .gap(TRIGGER_GAP)
         .items_center()
         .hover(look.kit.alpha(c.bg_accent, 0.08))
         .press(c.pressed)
         .cursor(Cursor::Pointer)
         .focus_ring(2.0, -2.0, c.border_focus)
-        .child(look.icon_el(chevron, 16.0, chevron_ink))
+        .child(look.icon_el(chevron, CHEVRON_SIZE, chevron_ink))
         .child(layout_thumbnail(look, &layout.id, layout.enabled))
         .child(copy)
 }
@@ -316,18 +326,33 @@ fn layout_enable_control(look: &KylverLook, layout: &LayoutPluginSummary) -> El 
     );
 
     row()
+        .key(format!("layouts-enable-{}", layout.id))
         .gap(10.0)
-        .pl(12.0)
-        .pr(18.0)
+        .pl(THUMB_LEFT_INSET)
+        .pr(CARD_RIGHT_INSET)
         .py(14.0)
         .items_center()
         .child(
             text(status_text)
+                .key(format!("layouts-status-{}", layout.id))
                 .font(small_medium_font(look))
                 .color(status_ink)
                 .a11y_hidden(),
         )
         .child(toggle)
+}
+
+fn inset_divider(look: &KylverLook, key: Option<String>) -> El {
+    let mut rule = el().w_full().h(1.0).fill(panel_border(look));
+    if let Some(k) = key {
+        rule = rule.key(k);
+    }
+    col()
+        .w_full()
+        .min_w(0.0)
+        .pl(THUMB_LEFT_INSET)
+        .pr(CARD_RIGHT_INSET)
+        .child(rule)
 }
 
 fn layout_drawer_body(
@@ -337,11 +362,10 @@ fn layout_drawer_body(
     menu_layer: &mut Vec<El>,
 ) -> El {
     let look = &state.look;
-    let border = panel_border(look);
-    let mut body = col()
-        .w_full()
-        .min_w(0.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], border);
+    let mut body = col().w_full().min_w(0.0).child(inset_divider(
+        look,
+        Some(format!("layouts-drawer-divider-{}", layout.id)),
+    ));
 
     let option_rows = layout_option_rows(state, layout, query, menu_layer);
     if !option_rows.is_empty() {
@@ -350,24 +374,20 @@ fn layout_drawer_body(
             .w_full()
             .min_w(0.0);
         for (idx, item) in option_rows.into_iter().enumerate() {
-            let entry = if idx > 0 {
-                col()
-                    .w_full()
-                    .min_w(0.0)
-                    .border_sides([1.0, 0.0, 0.0, 0.0], border)
-                    .child(item)
-            } else {
-                item
-            };
-            options_block = options_block.child(entry);
-        }
-        body = body.child(options_block).child(
-            col()
+            if idx > 0 {
+                options_block = options_block.child(inset_divider(look, None));
+            }
+            let aligned = col()
                 .w_full()
                 .min_w(0.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], border)
-                .child(layout_file_actions_row(look, layout)),
-        );
+                .pl(THUMB_LEFT_INSET - SCHEMA_ROW_LEFT_INSET)
+                .child(item);
+            options_block = options_block.child(aligned);
+        }
+        body = body
+            .child(options_block)
+            .child(inset_divider(look, None))
+            .child(layout_file_actions_row(look, layout));
     } else {
         body = body.child(layout_file_actions_row(look, layout));
     }
@@ -468,8 +488,8 @@ fn layout_file_actions_row(look: &KylverLook, layout: &LayoutPluginSummary) -> E
         .key(format!("layouts-files-{}", layout.id))
         .w_full()
         .min_w(0.0)
-        .pl(44.0)
-        .pr(18.0)
+        .pl(THUMB_LEFT_INSET)
+        .pr(CARD_RIGHT_INSET)
         .py(15.0)
         .flex_wrap()
         .gaps(10.0, look.space.lg)

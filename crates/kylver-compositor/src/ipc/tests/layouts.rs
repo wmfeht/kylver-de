@@ -171,3 +171,60 @@ fn disabled_layout_disappears_from_switching_but_keeps_active_workspace_and_entr
     };
     assert!(message.contains("disabled"), "unexpected error: {message}");
 }
+
+#[test]
+fn layout_reload_syncs_disabled_state_from_layouts_toml() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let layouts_toml = tmp.path().join("layouts.toml");
+    let display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = init_layout_ipc_state(
+        &display,
+        "kylver-ipc-layout-reload-sync-test",
+        &tmp.path().join("layouts"),
+        &layouts_toml,
+    );
+
+    let mut cfg = kylver_luau::WorkspaceLayoutConfig::load_from_path(&layouts_toml)
+        .expect("load layouts.toml");
+    cfg.set_enabled("kylver.scroll", false);
+    cfg.save_atomic(&layouts_toml).expect("save disabled");
+
+    let DispatchOutcome::Immediate(ControlResponse::Ok { data, .. }) =
+        handle_request(&mut state, ControlRequest::LayoutReload)
+    else {
+        panic!("expected LayoutReload ok on disable");
+    };
+    let payload = data.expect("disable payload");
+    let layouts: Vec<String> =
+        serde_json::from_value(payload["layouts"].clone()).expect("layouts array");
+    assert!(!layouts.contains(&"kylver.scroll".to_owned()));
+    let entry = payload["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|e| e["id"] == "kylver.scroll")
+        .expect("scroll entry");
+    assert_eq!(entry["enabled"], false);
+    assert!(state.core.is_layout_disabled("kylver.scroll"));
+
+    cfg.set_enabled("kylver.scroll", true);
+    cfg.save_atomic(&layouts_toml).expect("save re-enabled");
+
+    let DispatchOutcome::Immediate(ControlResponse::Ok { data, .. }) =
+        handle_request(&mut state, ControlRequest::LayoutReload)
+    else {
+        panic!("expected LayoutReload ok on re-enable");
+    };
+    let payload = data.expect("re-enable payload");
+    let layouts: Vec<String> =
+        serde_json::from_value(payload["layouts"].clone()).expect("layouts array");
+    assert!(layouts.contains(&"kylver.scroll".to_owned()));
+    let entry = payload["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|e| e["id"] == "kylver.scroll")
+        .expect("scroll entry");
+    assert_eq!(entry["enabled"], true);
+    assert!(!state.core.is_layout_disabled("kylver.scroll"));
+}

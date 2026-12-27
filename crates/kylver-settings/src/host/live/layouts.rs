@@ -73,7 +73,9 @@ pub(in crate::host) fn set_layout_enabled(
     let mut cfg = WorkspaceLayoutConfig::load_from_path(&path).unwrap_or_default();
     cfg.set_enabled(trimmed, enabled);
     cfg.save_atomic(&path)
-        .map_err(|err| format!("Failed to save layouts.toml: {err}"))
+        .map_err(|err| format!("Failed to save layouts.toml: {err}"))?;
+    let _ = reload_layouts(host);
+    Ok(())
 }
 
 pub(in crate::host) fn workspace_layouts(host: &LiveSettingsHost) -> WorkspaceLayoutConfig {
@@ -102,7 +104,9 @@ pub(in crate::host) fn set_workspace_layout_assignment(
         }
     }
     cfg.save_atomic(&path)
-        .map_err(|err| format!("Failed to save layouts.toml: {err}"))
+        .map_err(|err| format!("Failed to save layouts.toml: {err}"))?;
+    let _ = reload_layouts(host);
+    Ok(())
 }
 
 pub(in crate::host) fn update_layout_default(
@@ -278,16 +282,12 @@ fn merge_ipc_entries(
         let Some(id) = item.get("id").and_then(Value::as_str) else {
             continue;
         };
-        let ipc_enabled = item.get("enabled").and_then(Value::as_bool);
-        if let Some(existing) = summaries.get_mut(id) {
-            if let Some(flag) = ipc_enabled {
-                existing.enabled = existing.enabled && flag;
-            }
-        } else {
-            let mut summary = summary_from_ipc_entry(id, item, user_root);
-            summary.enabled = !cfg.is_disabled(&summary.id) && ipc_enabled.unwrap_or(true);
-            summaries.insert(id.to_owned(), summary);
+        if summaries.contains_key(id) {
+            continue;
         }
+        let mut summary = summary_from_ipc_entry(id, item, user_root);
+        summary.enabled = !cfg.is_disabled(&summary.id);
+        summaries.insert(id.to_owned(), summary);
     }
 }
 
