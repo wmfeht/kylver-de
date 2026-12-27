@@ -119,6 +119,8 @@ local function compute_fingerprint(state: BluetoothState): string
 	table.insert(parts, "M:" .. (state.status_message or ""))
 	table.insert(parts, "E:" .. (state.expanded_address or ""))
 	table.insert(parts, "F:" .. (state.confirm_forget_address or ""))
+	table.insert(parts, "PE:" .. (if state.paired_expanded then "1" else "0"))
+	table.insert(parts, "AE:" .. (if state.available_expanded then "1" else "0"))
 
 	table.insert(parts, "V:" .. tostring(#available))
 	for _, d in ipairs(available) do
@@ -296,6 +298,8 @@ end
 local function handle_panel_closed(state: BluetoothState)
 	state.panel_open = false
 	state.panel_open_by_monitor = {}
+	state.paired_expanded = false
+	state.available_expanded = false
 	state.expanded_address = nil
 	state.confirm_forget_address = nil
 	state.status_message = nil
@@ -393,6 +397,8 @@ function M.init(ctx: InitCtx): BluetoothState
 		panel_open_by_monitor = {},
 		owns_discovery = false,
 		discovery_confirmed = false,
+		paired_expanded = false,
+		available_expanded = false,
 		expanded_address = nil,
 		confirm_forget_address = nil,
 		status_message = nil,
@@ -534,6 +540,23 @@ function M.on_action(state: BluetoothState, action_id: string, payload: JsonValu
 			end
 			refresh_status(state)
 		end
+	elseif action_id == "toggle_paired_section" then
+		state.paired_expanded = not state.paired_expanded
+		if not state.paired_expanded and state.expanded_address ~= nil then
+			local dev = find_device(state, state.expanded_address)
+			if dev ~= nil and not dev.connected then
+				state.expanded_address = nil
+				if state.confirm_forget_address == dev.address then
+					state.confirm_forget_address = nil
+				end
+			end
+		end
+		state.fingerprint = compute_fingerprint(state)
+	elseif action_id == "toggle_available_section" then
+		state.available_expanded = not state.available_expanded
+		state.fingerprint = compute_fingerprint(state)
+	elseif action_id == "open_settings" then
+		pcall(shell.ui.open_settings, "bluetooth")
 	elseif action_id == "toggle_device_expand" then
 		local address = extract_address(raw)
 		if address ~= nil then
@@ -830,6 +853,8 @@ function M.destroy(state: BluetoothState)
 	stop_owned_discovery(state)
 	state.destroyed = true
 	state.panel_open = false
+	state.paired_expanded = false
+	state.available_expanded = false
 	state.expanded_address = nil
 	state.confirm_forget_address = nil
 end

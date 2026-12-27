@@ -626,6 +626,11 @@ impl HeadlessHarness {
         }
     }
 
+    pub fn set_font_families(&mut self, sans: &str, mono: &str) {
+        self.runtime.set_font_families(sans, mono);
+        self.settle();
+    }
+
     pub fn click_point(&mut self, x: f32, y: f32) {
         self.runtime.pointer_move(x, y);
         self.step(0.016);

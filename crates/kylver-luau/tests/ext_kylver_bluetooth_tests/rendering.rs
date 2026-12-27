@@ -189,11 +189,14 @@ fn panel_rendering_covers_states_device_categories_ble_filtering_and_reduce_moti
     let mut off_texts = Vec::new();
     collect_texts(&off_panel, &mut off_texts);
     assert!(
-        off_texts.contains(&"kylver-laptop")
-            && off_texts.contains(&"Off")
+        off_texts.contains(&"Bluetooth")
             && off_texts.contains(&"Bluetooth is off")
             && off_texts.contains(&"Turn On"),
         "unexpected off panel texts: {off_texts:?}"
+    );
+    assert_eq!(
+        node_tooltip(&off_panel, "bt_hero_identity"),
+        Some("kylver-laptop")
     );
     assert!(find_node_by_key(&off_panel, "bt_power_toggle").is_some());
     assert!(find_node_by_key(&off_panel, "bt_discovery_bar").is_none());
@@ -205,7 +208,7 @@ fn panel_rendering_covers_states_device_categories_ble_filtering_and_reduce_moti
     let mut idle_texts = Vec::new();
     collect_texts(&idle_panel, &mut idle_texts);
     assert!(
-        idle_texts.contains(&"Ready") && idle_texts.contains(&"Scan"),
+        idle_texts.contains(&"Discovery idle") && idle_texts.contains(&"Scan"),
         "unexpected idle panel texts: {idle_texts:?}"
     );
     let idle_indicator = assert_some(
@@ -213,12 +216,29 @@ fn panel_rendering_covers_states_device_categories_ble_filtering_and_reduce_moti
         "idle scan indicator",
     );
     match idle_indicator {
-        ViewNode::Icon { props, .. } => assert!(props.style.loop_rotate.is_none()),
+        ViewNode::Icon { props, .. } => assert!(props.style.loop_opacity.is_none()),
         other => panic!("expected Icon for bt_scan_indicator, got {other:?}"),
     }
 
     populate_scan(&bridge);
     let _ = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    let collapsed_panel = assert_some(mgr.render_panel(EXT_ID, &panel_ctx), "collapsed panel");
+    let mut collapsed_texts = Vec::new();
+    collect_texts(&collapsed_panel, &mut collapsed_texts);
+    assert!(
+        collapsed_texts.contains(&"CONNECTED · 1")
+            && collapsed_texts.contains(&"MX Master 3S")
+            && collapsed_texts.contains(&"2 nearby"),
+        "expected disclosure summaries while collapsed, got {collapsed_texts:?}"
+    );
+    assert_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_paired_section", Value::Null),
+        "expand paired section",
+    );
+    assert_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_available_section", Value::Null),
+        "expand available section",
+    );
     let scan_panel = assert_some(mgr.render_panel(EXT_ID, &panel_ctx), "scanning panel");
     assert_scan_categories(&scan_panel);
     assert_beacon_filtering(&scan_panel);
@@ -283,15 +303,16 @@ fn assert_scan_categories(scan_panel: &ViewNode) {
 
     // Categories & human devices present
     for expected in [
-        "Connected",
+        "CONNECTED · 1",
         "WH-1000XM5",
-        "󰁹 74%",
+        "74%",
         "Paired",
         "MX Master 3S",
         "Available",
         "8BitDo Pro 2",
         "Living Room Speaker",
         "Stop",
+        "Bluetooth settings",
     ] {
         assert!(
             scan_texts.iter().any(|t| t.contains(expected)),
@@ -324,7 +345,7 @@ fn assert_device_icons(scan_panel: &ViewNode) {
         ViewNode::Icon {
             source: IconSource::Glyph(glyph),
             ..
-        } => assert_eq!(glyph.as_str(), "󰋋"),
+        } => assert_eq!(glyph.as_str(), "headphones"),
         other => panic!("expected Glyph Icon, got {other:?}"),
     }
     match assert_some(
@@ -334,7 +355,7 @@ fn assert_device_icons(scan_panel: &ViewNode) {
         ViewNode::Icon {
             source: IconSource::Glyph(glyph),
             ..
-        } => assert_eq!(glyph.as_str(), "󰍽"),
+        } => assert_eq!(glyph.as_str(), "mouse"),
         other => panic!("expected Glyph Icon, got {other:?}"),
     }
     match assert_some(
@@ -354,18 +375,10 @@ fn check_scan_motion(mgr: &mut ExtensionManager, scan_panel: &ViewNode, panel_ct
         find_node_by_key(scan_panel, "bt_scan_indicator"),
         "scan indicator",
     ) {
-        ViewNode::Icon { props, .. } => assert!(props.style.loop_rotate.is_some()),
+        ViewNode::Icon { props, .. } => assert!(props.style.loop_opacity.is_some()),
         other => panic!("expected Icon, got {other:?}"),
     }
-    match assert_some(
-        find_node_by_key(scan_panel, "bt_scan_progress"),
-        "scan progress",
-    ) {
-        ViewNode::Progress { pulsing, .. } => assert!(*pulsing),
-        other => panic!("expected Progress, got {other:?}"),
-    }
 
-    // reduce_motion == true disables loop_rotate and pulsing
     let reduced_ctx = PanelCtx {
         reduce_motion: true,
         ..panel_ctx
@@ -378,14 +391,7 @@ fn check_scan_motion(mgr: &mut ExtensionManager, scan_panel: &ViewNode, panel_ct
         find_node_by_key(&reduced_panel, "bt_scan_indicator"),
         "reduced scan indicator",
     ) {
-        ViewNode::Icon { props, .. } => assert!(props.style.loop_rotate.is_none()),
+        ViewNode::Icon { props, .. } => assert!(props.style.loop_opacity.is_none()),
         other => panic!("expected Icon, got {other:?}"),
-    }
-    match assert_some(
-        find_node_by_key(&reduced_panel, "bt_scan_progress"),
-        "reduced scan progress",
-    ) {
-        ViewNode::Progress { pulsing, .. } => assert!(!*pulsing),
-        other => panic!("expected Progress, got {other:?}"),
     }
 }

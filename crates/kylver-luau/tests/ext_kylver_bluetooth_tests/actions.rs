@@ -111,6 +111,10 @@ fn check_pairing(mgr: &mut ExtensionManager, bridge: &BluetoothMockBridge) {
 
 fn check_trust(mgr: &mut ExtensionManager, bridge: &BluetoothMockBridge, panel_ctx: &PanelCtx) {
     assert_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_paired_section", Value::Null),
+        "expand paired section",
+    );
+    assert_ok(
         mgr.dispatch_action(
             EXT_ID,
             "toggle_device_expand",
