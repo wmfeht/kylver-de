@@ -119,6 +119,34 @@ pub const CLIENT_FORMAT_TABLE: &[ClientFormatInfo] = &[
 ];
 
 #[must_use]
+pub const fn fourcc_is_10bit(fourcc: u32) -> bool {
+    match fourcc_to_client_format(fourcc) {
+        Some(info) => matches!(info.wgpu_format, wgpu::TextureFormat::Rgb10a2Unorm),
+        None => false,
+    }
+}
+
+#[must_use]
+pub const fn fourcc_is_opaque(fourcc: u32) -> bool {
+    match fourcc_to_client_format(fourcc) {
+        Some(info) => info.is_opaque,
+        None => false,
+    }
+}
+
+#[must_use]
+pub const fn opaque_companion_fourcc(fourcc: u32) -> u32 {
+    match fourcc {
+        DRM_FORMAT_ARGB8888 => DRM_FORMAT_XRGB8888,
+        DRM_FORMAT_ABGR8888 => DRM_FORMAT_XBGR8888,
+        DRM_FORMAT_ARGB2101010 => DRM_FORMAT_XRGB2101010,
+        DRM_FORMAT_ABGR2101010 => DRM_FORMAT_XBGR2101010,
+        DRM_FORMAT_ABGR16161616F => DRM_FORMAT_XBGR16161616F,
+        other => other,
+    }
+}
+
+#[must_use]
 pub const fn fourcc_to_client_format(fourcc: u32) -> Option<ClientFormatInfo> {
     let mut i = 0;
     while i < CLIENT_FORMAT_TABLE.len() {

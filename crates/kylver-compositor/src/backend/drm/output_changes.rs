@@ -645,6 +645,7 @@ pub(super) fn reset_slot_buffers_after_modeset(
     if let Some(swapchain) = slot.gbm_swapchain.as_mut() {
         swapchain.resize(actual_w, actual_h);
         swapchain.reset_buffers();
+        slot.cross_gpu.mark_scanout_swapchain_reset();
     }
     slot.scanout_swapchain.clear();
     slot.cpu_dumb_ring.clear();

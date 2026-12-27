@@ -107,7 +107,7 @@ impl VulkanHostContext {
             query_drm_format_modifiers(&interop, &capabilities, has_vk_1_1_props2);
         Ok(Self {
             interop: Some(interop),
-            gpu,
+            gpu: Some(gpu),
             capabilities,
             drm_format_modifiers,
             preferred_drm_node: target_node,

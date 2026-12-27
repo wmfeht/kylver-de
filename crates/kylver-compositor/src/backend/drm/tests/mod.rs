@@ -125,6 +125,7 @@ use crate::{
 };
 
 mod connectors_and_modes;
+mod cross_gpu;
 mod cursor_motion;
 mod cursor_policy;
 mod explicit_sync;

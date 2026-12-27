@@ -451,6 +451,7 @@ fn assemble_drm_output_slot(
         scanout_config: c.scanout_config,
         gbm_swapchain: c.gbm_swapchain,
         scanout_swapchain: ScanoutSwapchain::new(),
+        cross_gpu: super::cross_gpu::CrossGpuOutputState::new(),
         cpu_dumb_ring: CpuDumbRing::new(),
         cpu_fallback: ScanoutCpuFallback::new(),
         backdrop_blur: BackdropBlurPipeline::new(),

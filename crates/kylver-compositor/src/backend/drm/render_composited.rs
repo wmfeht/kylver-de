@@ -94,7 +94,7 @@ pub(super) fn build_slot_render_target_spec(
     build_slot_render_target_spec_with_swap_rb(slot, logical_rect, physical_size, false)
 }
 
-fn build_slot_render_target_spec_with_swap_rb(
+pub(super) fn build_slot_render_target_spec_with_swap_rb(
     slot: &DrmOutputSlot,
     logical_rect: Rect,
     physical_size: (u32, u32),
@@ -122,6 +122,17 @@ fn build_slot_render_target_spec_with_swap_rb(
 }
 
 pub(super) fn render_composited_dmabuf_frame_for_slot(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    ctx: CompositedRenderContext,
+) -> Result<(), CompositedFrameError> {
+    if slot.gpu_node != rt.primary_node {
+        return super::cross_gpu::render_composited_cross_gpu_frame_for_slot(rt, slot, ctx);
+    }
+    render_primary_dmabuf_frame_for_slot(rt, slot, ctx)
+}
+
+fn render_primary_dmabuf_frame_for_slot(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
@@ -194,7 +205,7 @@ pub(super) fn render_composited_dmabuf_frame_for_slot(
     )
 }
 
-fn acquire_gbm_slot_and_fb(
+pub(super) fn acquire_gbm_slot_and_fb(
     rt: &DrmRuntime,
     slot: &mut DrmOutputSlot,
 ) -> Result<(Slot<GbmBuffer>, framebuffer::Handle, u64), CompositedFrameError> {
@@ -765,16 +776,16 @@ fn submit_and_finalize_dmabuf_slot(
     Ok(())
 }
 
-struct DmabufQueueInputs<'a> {
-    desired_vrr: bool,
-    output_u32: (u32, u32),
-    fb_handle: framebuffer::Handle,
-    primary_transform: smithay::utils::Transform,
-    in_fence: Option<&'a OwnedFd>,
-    damage_clips_blob: Option<&'a PlaneDamageClips>,
+pub(super) struct DmabufQueueInputs<'a> {
+    pub(super) desired_vrr: bool,
+    pub(super) output_u32: (u32, u32),
+    pub(super) fb_handle: framebuffer::Handle,
+    pub(super) primary_transform: smithay::utils::Transform,
+    pub(super) in_fence: Option<&'a OwnedFd>,
+    pub(super) damage_clips_blob: Option<&'a PlaneDamageClips>,
 }
 
-fn queue_dmabuf_slot_planes(
+pub(super) fn queue_dmabuf_slot_planes(
     drm: &smithay::backend::drm::DrmDevice,
     slot: &mut DrmOutputSlot,
     session_active: bool,
@@ -840,7 +851,7 @@ fn map_hdr_plane_commit_error(
     }
 }
 
-fn build_dmabuf_damage_clips_blob(
+pub(super) fn build_dmabuf_damage_clips_blob(
     drm_fd: &smithay::backend::drm::DrmDeviceFd,
     slot: &DrmOutputSlot,
     params: (bool, (u32, u32)),
@@ -869,15 +880,15 @@ fn build_dmabuf_damage_clips_blob(
     )
 }
 
-struct SubmittedDmabufFrame {
-    gbm_slot: Slot<GbmBuffer>,
-    feedbacks: PendingPresentationFeedbacks,
-    damage_clips_blob: Option<PlaneDamageClips>,
-    damage_plan: Option<OutputFrameDamagePlan>,
-    cursor_failed: bool,
+pub(super) struct SubmittedDmabufFrame {
+    pub(super) gbm_slot: Slot<GbmBuffer>,
+    pub(super) feedbacks: PendingPresentationFeedbacks,
+    pub(super) damage_clips_blob: Option<PlaneDamageClips>,
+    pub(super) damage_plan: Option<OutputFrameDamagePlan>,
+    pub(super) cursor_failed: bool,
 }
 
-fn record_composited_dmabuf_submitted(
+pub(super) fn record_composited_dmabuf_submitted(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,

@@ -289,6 +289,7 @@ pub(super) fn invalidate_slot_scanout_and_caches(
     slot.scanout_swapchain.clear();
     if let Some(swapchain) = slot.gbm_swapchain.as_mut() {
         swapchain.reset_buffers();
+        slot.cross_gpu.mark_scanout_swapchain_reset();
     }
     slot.cpu_dumb_ring.clear();
     slot.backdrop_blur.invalidate();

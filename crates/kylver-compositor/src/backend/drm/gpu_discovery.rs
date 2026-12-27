@@ -127,6 +127,7 @@ pub(super) struct SeatGpuSelection {
     pub(super) secondary_gpu_filter: SecondaryGpuFilter,
     pub(super) allow_dormant_secondary: bool,
     pub(super) dormant_teardown_delay: std::time::Duration,
+    pub(super) secondary_copy_mode: kylver_tokens::SecondaryCopyMode,
 }
 
 pub(super) fn is_dumb_only_gpu(render_node: Option<DrmNode>, driver: &str) -> bool {
@@ -220,6 +221,7 @@ pub(super) fn choose_seat_drm_gpus(
         secondary_gpu_filter,
         allow_dormant_secondary: gpu_cfg.allow_dormant_secondary,
         dormant_teardown_delay: std::time::Duration::from_millis(gpu_cfg.dormant_teardown_delay_ms),
+        secondary_copy_mode: gpu_cfg.secondary_copy_mode,
     })
 }
 
