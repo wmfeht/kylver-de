@@ -615,9 +615,28 @@ fn carousel_navigation_depth_cascade_dot_rail_wheel_and_drag() {
     open_theme_picker(&mut mgr, &ctx);
     let tree = render_theme_modal(&mut mgr, &ctx);
 
-    // Diffuse backdrop halo, stage clip_fade, and matched dot rail
+    // Diffuse backdrop halo, always-visible search field, stage clip_fade, and matched dot rail
     assert!(find_node_by_key(&tree, "theme-carousel-diffuse-backdrop").is_some());
-    assert!(find_node_by_key(&tree, "theme-filter-pill").is_none());
+    assert!(find_node_by_key(&tree, "theme-filter-pill").is_some());
+    assert!(find_node_by_key(&tree, "theme-filter-placeholder").is_some());
+    assert!(find_node_by_key(&tree, "theme-filter-clear").is_none());
+    assert!(find_node_by_key(&tree, "theme-nav-prev").is_some());
+    assert!(find_node_by_key(&tree, "theme-nav-next").is_some());
+
+    let mut initial_texts = Vec::new();
+    collect_texts(&tree, &mut initial_texts);
+    for expected in [
+        "Type to search themes",
+        "1 of 5",
+        "Browse",
+        "Apply",
+        "Cancel",
+    ] {
+        assert!(
+            initial_texts.contains(&expected),
+            "missing discoverable text {expected:?}: {initial_texts:?}"
+        );
+    }
 
     match find_node_by_key(&tree, "theme-carousel-stage") {
         Some(ViewNode::Stack { props, .. }) => {
@@ -730,10 +749,7 @@ fn type_to_filter_utf8_backspace_and_floating_pill_visibility() {
     assert_eq!(st["selected_slug"], json!("cafe-nord"));
 
     let filtered_tree = render_theme_modal(&mut mgr, &ctx);
-    assert!(
-        find_node_by_key(&filtered_tree, "theme-filter-pill").is_some(),
-        "floating filter pill must appear when filter is non-empty"
-    );
+    assert_search_field_state(&filtered_tree, true, "1 of 1");
 
     // UTF-8-safe Backspace must pop the entire multi-byte 'é' cleanly leaving valid "caf"
     press(&mut mgr, "Backspace");
@@ -775,10 +791,113 @@ fn type_to_filter_utf8_backspace_and_floating_pill_visibility() {
     assert_filter_clear_effects(&bridge);
 
     let cleared_tree = render_theme_modal(&mut mgr, &ctx);
-    assert!(
-        find_node_by_key(&cleared_tree, "theme-filter-pill").is_none(),
-        "floating filter pill must hide again once filter is cleared"
+    assert_search_field_state(&cleared_tree, false, "1 of 5");
+}
+
+fn assert_search_field_state(tree: &ViewNode, has_query: bool, expected_count: &str) {
+    assert!(find_node_by_key(tree, "theme-filter-pill").is_some());
+    assert_eq!(
+        find_node_by_key(tree, "theme-filter-placeholder").is_none(),
+        has_query
     );
+    assert_eq!(
+        find_node_by_key(tree, "theme-filter-clear").is_some(),
+        has_query
+    );
+    let mut texts = Vec::new();
+    collect_texts(tree, &mut texts);
+    assert!(texts.contains(&expected_count));
+    let expected_esc = if has_query { "Clear search" } else { "Cancel" };
+    let forbidden_esc = if has_query { "Cancel" } else { "Clear search" };
+    assert!(texts.contains(&expected_esc));
+    assert!(!texts.contains(&forbidden_esc));
+}
+
+fn assert_nav_enabled(tree: &ViewNode, prev_enabled: bool, next_enabled: bool) {
+    assert!(matches!(
+        find_node_by_key(tree, "theme-nav-prev"),
+        Some(ViewNode::Box { props, .. }) if props.events.on_press.is_some() == prev_enabled
+    ));
+    assert!(matches!(
+        find_node_by_key(tree, "theme-nav-next"),
+        Some(ViewNode::Box { props, .. }) if props.events.on_press.is_some() == next_enabled
+    ));
+}
+
+fn assert_zero_match_and_escape_flow(
+    mgr: &mut ExtensionManager,
+    bridge: &ThemeMockBridge,
+    ctx: &ModalCtx,
+) {
+    type_filter(mgr, &["z", "z", "z"]);
+    let zero_tree = render_theme_modal(mgr, ctx);
+    assert!(find_node_by_key(&zero_tree, "theme-empty-clear").is_some());
+    assert_nav_enabled(&zero_tree, false, false);
+    let mut zero_texts = Vec::new();
+    collect_texts(&zero_tree, &mut zero_texts);
+    assert!(zero_texts.contains(&"0 of 0"));
+    assert!(zero_texts.contains(&"No matching themes"));
+    assert!(zero_texts.contains(&"Clear search"));
+    press(mgr, "Enter");
+    assert!(bridge.ui_commands().is_empty());
+    assert!(bridge.theme_calls("apply").is_empty());
+
+    bridge.clear_records();
+    press(mgr, "Escape");
+    assert_eq!(ipc_status(mgr, "theme-picker")["filter"], json!(""));
+    assert_eq!(ipc_status(mgr, "theme-picker")["filtered"], json!(5));
+    assert!(bridge.ui_commands().is_empty());
+
+    press(mgr, "Escape");
+    assert_closed(bridge, "escape");
+}
+
+#[test]
+fn nav_buttons_clear_actions_and_confirm_isolation_stay_distinct() {
+    let bridge = Arc::new(ThemeMockBridge::new(default_themes()));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+
+    open_theme_picker(&mut mgr, &ctx);
+    bridge.clear_records();
+    assert_nav_enabled(&render_theme_modal(&mut mgr, &ctx), false, true);
+
+    for _ in 0..3 {
+        mgr.dispatch_action("kylver.theme-picker", "next_card", Value::Null)
+            .expect("next_card");
+    }
+    assert_selected(&mut mgr, "cafe-nord");
+
+    type_filter(&mut mgr, &["c", "a", "f"]);
+    assert_eq!(ipc_status(&mut mgr, "theme-picker")["filter"], json!("caf"));
+    press(&mut mgr, "Delete");
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["confirm_delete_slug"],
+        json!("cafe-nord")
+    );
+    for ignored in ["clear_filter", "prev_card"] {
+        mgr.dispatch_action("kylver.theme-picker", ignored, Value::Null)
+            .expect("ignored action");
+    }
+    assert_eq!(ipc_status(&mut mgr, "theme-picker")["filter"], json!("caf"));
+    assert_selected(&mut mgr, "cafe-nord");
+
+    press(&mut mgr, "Escape");
+    assert!(ipc_status(&mut mgr, "theme-picker")["confirm_delete_slug"].is_null());
+    assert_eq!(ipc_status(&mut mgr, "theme-picker")["filter"], json!("caf"));
+    assert!(bridge.ui_commands().is_empty());
+
+    mgr.dispatch_action("kylver.theme-picker", "clear_filter", Value::Null)
+        .expect("clear_filter after confirm closed");
+    assert_eq!(ipc_status(&mut mgr, "theme-picker")["filter"], json!(""));
+    assert_selected(&mut mgr, "cafe-nord");
+    assert!(bridge.ui_commands().is_empty());
+
+    mgr.dispatch_action("kylver.theme-picker", "prev_card", Value::Null)
+        .expect("prev_card");
+    assert_selected(&mut mgr, "catppuccin-mocha");
+
+    assert_zero_match_and_escape_flow(&mut mgr, &bridge, &ctx);
 }
 
 fn type_filter(mgr: &mut ExtensionManager, chars: &[&str]) {

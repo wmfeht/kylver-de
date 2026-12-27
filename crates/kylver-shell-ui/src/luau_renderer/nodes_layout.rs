@@ -12,6 +12,10 @@ use super::{
 
 // Custom controls such as picker cards have no text label field. Use their
 // tooltip just like bar icon buttons, including passive marks in a dot rail.
+const fn is_dot_only(children: &[ViewNode]) -> bool {
+    matches!(children, [] | [ViewNode::Dot { .. }])
+}
+
 fn label_container(node: El, render: NodeRenderCtx<'_>, children: &[ViewNode]) -> El {
     let events = &render.props.events;
     let Some(label) = events.tooltip.as_deref().filter(|s| !s.trim().is_empty()) else {
@@ -19,7 +23,7 @@ fn label_container(node: El, render: NodeRenderCtx<'_>, children: &[ViewNode]) -
     };
     if events.on_press.is_some() {
         node.label(label)
-    } else if children.is_empty() {
+    } else if is_dot_only(children) {
         node.role("img").label(label)
     } else {
         node

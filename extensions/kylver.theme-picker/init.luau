@@ -506,6 +506,21 @@ function M.render_modal(state: ThemePickerState, modal_ctx: any): ViewNode
 	return Carousel.render(state, modal_ctx)
 end
 
+local function clear_filter(state: ThemePickerState)
+	if state.filter == "" then
+		return
+	end
+	local prev = current_entry(state)
+	local prev_slug = if prev ~= nil then prev.slug else nil
+	state.filter = ""
+	rebuild_filtered(state, prev_slug, prev == nil)
+	prefetch_window(state)
+	local next_cur = current_entry(state)
+	if next_cur ~= nil and next_cur.slug ~= prev_slug then
+		sync_live_preview_on_navigate(state)
+	end
+end
+
 function M.on_key(state: ThemePickerState, ev: any): boolean
 	if type(ev) ~= "table" then
 		return false
@@ -549,15 +564,7 @@ function M.on_key(state: ThemePickerState, ev: any): boolean
 
 	if key == "Escape" or key == "Esc" then
 		if state.filter ~= "" then
-			local prev = current_entry(state)
-			local prev_slug = if prev ~= nil then prev.slug else nil
-			state.filter = ""
-			rebuild_filtered(state, prev_slug, prev == nil)
-			prefetch_window(state)
-			local next_cur = current_entry(state)
-			if next_cur ~= nil and next_cur.slug ~= prev_slug then
-				sync_live_preview_on_navigate(state)
-			end
+			clear_filter(state)
 			return true
 		end
 		revert_preview(state)
@@ -671,7 +678,13 @@ function M.on_action(state: ThemePickerState, action_id: string, payload: any)
 		return
 	end
 
-	if action_id == "select_card" then
+	if action_id == "prev_card" then
+		step_selection(state, -1)
+	elseif action_id == "next_card" then
+		step_selection(state, 1)
+	elseif action_id == "clear_filter" then
+		clear_filter(state)
+	elseif action_id == "select_card" then
 		if type(payload) ~= "table" or type(payload.index) ~= "number" then
 			return
 		end

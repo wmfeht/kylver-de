@@ -153,16 +153,20 @@ fn assert_centered_in_viewport(label: &str, rect: [f32; 4], viewport: (f32, f32)
 }
 
 fn check_picker_layout(harness: &mut ModalLayoutHarness, tag: &str, size: (f32, f32)) {
-    for (modal_id, frame_key, stage_key) in [
+    for (modal_id, frame_key, stage_key, expected_fade, hugs_stage) in [
         (
             "kylver.wallpaper-picker",
             "luau-modal-frameless:kylver.wallpaper-picker",
             "luau:kylver.wallpaper-picker:wp-carousel-stage",
+            96.0_f32,
+            true,
         ),
         (
             "kylver.theme-picker",
             "luau-modal-frameless:kylver.theme-picker",
             "luau:kylver.theme-picker:theme-carousel-stage",
+            40.0_f32,
+            false,
         ),
     ] {
         harness.open_modal(&[modal_id.to_owned()]);
@@ -184,7 +188,8 @@ fn check_picker_layout(harness: &mut ModalLayoutHarness, tag: &str, size: (f32, 
             let instances = &harness.runtime.runtime().instances;
             assert!(
                 instances.iter().any(|instance| {
-                    rune::render::unpack_fade(instance.fade).0 == [96.0, 0.0, 96.0, 0.0]
+                    rune::render::unpack_fade(instance.fade).0
+                        == [expected_fade, 0.0, expected_fade, 0.0]
                 }),
                 "{modal_id} must paint both horizontal fades"
             );
@@ -199,9 +204,14 @@ fn check_picker_layout(harness: &mut ModalLayoutHarness, tag: &str, size: (f32, 
             stage_rect[0] >= -1.0 && stage_rect[0] + stage_rect[2] <= size.0 + 1.0,
             "{modal_id} stage ({tag}) overflowed viewport horizontally: stage={stage_rect:?} viewport={size:?}"
         );
-        // Frame width must match the carousel stage width (not the legacy 560px fallback).
+        // Frame width must hug the carousel stage (or stage + flanked nav gutters for theme-picker).
+        let width_matches = if hugs_stage {
+            (frame_rect[2] - stage_rect[2]).abs() <= 2.0
+        } else {
+            frame_rect[2] >= stage_rect[2]
+        };
         assert!(
-            (frame_rect[2] - stage_rect[2]).abs() <= 2.0 && frame_rect[2] > 1000.0,
+            width_matches && frame_rect[2] > 1000.0,
             "{modal_id} frame ({tag}) width should hug carousel stage: frame={frame_rect:?} stage={stage_rect:?}"
         );
     }

@@ -15,8 +15,8 @@ use kylver_shell_core::{
 use rune::{Color, Cx, El, Key, KeyEvent, Tx, el};
 
 use crate::luau_renderer::{
-    ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, WheelState,
-    default_image_cache, key_event_to_json, render_view_node,
+    ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, TooltipAnchorCache,
+    WheelState, default_image_cache, key_event_to_json, render_view_node,
 };
 
 pub const LUAU_MODAL_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
@@ -57,6 +57,7 @@ pub struct LuauModalSurface {
     extensions: Arc<Mutex<ExtensionManager>>,
     active_modal: ActiveModalState,
     image_pool: Arc<ScaledImagePool>,
+    tooltip_anchors: Arc<TooltipAnchorCache>,
     wheel_state: WheelState,
     last_active_ext: Arc<Mutex<Option<String>>>,
     dispatcher: ShellDispatcher,
@@ -85,6 +86,7 @@ impl LuauModalSurface {
             extensions,
             active_modal,
             image_pool: default_image_cache(),
+            tooltip_anchors: Arc::new(TooltipAnchorCache::for_panel(dispatcher.clone())),
             wheel_state: WheelState::default(),
             last_active_ext: Arc::new(Mutex::new(None)),
             dispatcher,
@@ -106,6 +108,7 @@ impl LuauModalSurface {
         };
         if next_ext.is_none() || switching {
             self.image_pool.clear();
+            self.tooltip_anchors.clear();
             self.wheel_state.clear();
         }
         *last = next_ext.map(str::to_owned);
@@ -208,6 +211,7 @@ impl LuauModalSurface {
             let modal_state = self.active_modal.clone();
             let exts = Arc::clone(&self.extensions);
             let pool = Arc::clone(&self.image_pool);
+            let tooltips = Arc::clone(&self.tooltip_anchors);
             let last_ext = Arc::clone(&self.last_active_ext);
             backdrop = backdrop.label("Dismiss dialog");
             backdrop = backdrop.on_press(move |host: &mut ComponentHost| {
@@ -218,6 +222,7 @@ impl LuauModalSurface {
                         h.try_on_modal_close("outside_click");
                     }
                     pool.clear();
+                    tooltips.clear();
                     *last_ext
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -383,6 +388,7 @@ impl ShellComponent for LuauModalSurface {
         ));
         let mut render_ctx = RenderViewCtx::panel(&look, modal.ext_id.clone(), action_sink)
             .with_image_pool(Arc::clone(&self.image_pool))
+            .with_tooltip_anchors(Arc::clone(&self.tooltip_anchors))
             .with_panel_style(panel_style);
         render_ctx.wheel_state = Some(&self.wheel_state);
 

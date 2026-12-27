@@ -88,7 +88,7 @@ impl LuauPanelSurface {
             popups,
             bar_anchors,
             overflow: None,
-            tooltip_anchors: Arc::new(TooltipAnchorCache::default()),
+            tooltip_anchors: Arc::new(TooltipAnchorCache::for_panel(dispatcher.clone())),
             image_pool: default_image_cache(),
             dispatcher,
             rendered_popout: Mutex::new(None),

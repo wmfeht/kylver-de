@@ -563,37 +563,11 @@ function Card.render(
 		)
 	end
 
-	-- Active theme checkmark pill in top-right corner
-	if entry.is_active == true then
-		table.insert(
-			media_children,
-			ui.box({
-				key = "theme-active-badge:" .. entry.slug,
-				x = hero_w - 38,
-				y = 12,
-				width = 26,
-				height = 26,
-				radius = badge_radius,
-				bg = "surface.accent",
-				align = "center",
-				justify = "center",
-			}, {
-				ui.text("✓", {
-					font_size = 13,
-					font_weight = "bold",
-					color = "text.inverse",
-					align = "center",
-				}),
-			})
-		)
-	end
-
-	-- Full palette swatch strip in the footer: background, surface, foreground, accent, and
-	-- semantic colors, framed with subtle contrast borders so every swatch stays legible on both
-	-- dark and light themes.
+	-- Active theme checkmark icon in footer (right-aligned beside the name)
 	local entry_light = entry.is_light == true
 	local footer_bg = Card.palette_color(entry.palette, "background", entry_light)
 	local footer_fg = Card.palette_color(entry.palette, "foreground", entry_light)
+	local active_check_color = Card.palette_color(entry.palette, "accent", entry_light)
 	local swatch_border = if entry_light then "#00000028" else "#ffffff28"
 	local swatches: { ViewNode } = {}
 	for i, key in ipairs(FOOTER_SWATCH_ORDER) do
@@ -608,6 +582,34 @@ function Card.render(
 				bg = hex,
 				border_width = 1,
 				border_color = swatch_border,
+			})
+		)
+	end
+
+	local name_row_children: { ViewNode } = {
+		ui.text(entry.name, {
+			key = "theme-name:" .. entry.slug,
+			flex = 1,
+			min_width = 0,
+			font_size = name_size,
+			font_weight = "semibold",
+			color = footer_fg,
+			ellipsize = true,
+		}),
+	}
+	if entry.is_active == true then
+		table.insert(
+			name_row_children,
+			ui.box({
+				key = "theme-active-badge:" .. entry.slug,
+				align = "center",
+				justify = "center",
+			}, {
+				ui.icon({
+					name = "check",
+					size = 16,
+					color = active_check_color,
+				}),
 			})
 		)
 	end
@@ -660,13 +662,13 @@ function Card.render(
 			justify = "center",
 			bg = footer_bg,
 		}, {
-			ui.text(entry.name, {
-				key = "theme-name:" .. entry.slug,
-				font_size = name_size,
-				font_weight = "semibold",
-				color = footer_fg,
-				ellipsize = true,
-			}),
+			ui.row({
+				key = "theme-name-row:" .. entry.slug,
+				width = hero_w - 36,
+				gap = 8,
+				align = "center",
+				justify = "space-between",
+			}, name_row_children),
 			ui.row({
 				key = "theme-swatches:" .. entry.slug,
 				gap = 6,
@@ -685,6 +687,18 @@ function Card.render(
 		bg = "#000000",
 		opacity = scrim_opacity,
 		motion = card_motion,
+	})
+
+	local card_border = ui.box({
+		key = "theme-card-border:" .. entry.slug,
+		x = 0,
+		y = 0,
+		width = hero_w,
+		height = hero_h,
+		radius = card_radius,
+		border_width = if transform.is_active then 2 else 1,
+		border_color = if transform.is_active then "border.focus" else "border.base",
+		z_index = 20,
 	})
 
 	local surface_role: SurfaceEffectsRole = if transform.is_active then "card" else "none"
@@ -712,7 +726,7 @@ function Card.render(
 		shadow = card_shadow,
 		surface_effects = surface_role,
 		on_press = ui.action("select_card", { index = index, slug = entry.slug }),
-	}, { card_body, card_scrim })
+	}, { card_body, card_scrim, card_border })
 end
 
 return Card
