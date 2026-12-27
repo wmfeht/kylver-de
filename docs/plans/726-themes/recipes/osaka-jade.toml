@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: MIT
+# Osaka Jade · proposed window decoration defaults for #725
+# 6 px preview radius at 100% roundness. Apply the same focused style to shell surfaces.
+
+[window_styles_defaults.at_rest]
+use_at_rest = false
+
+[window_styles_defaults.at_rest.border]
+enabled = true
+placement = "outside"
+thickness = 1.0
+opacity = 1.0
+color = "#708779"
+
+[window_styles_defaults.at_rest.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.at_rest.shadow]
+enabled = true
+
+[[window_styles_defaults.at_rest.shadow.layers]]
+color = "#090F0D"
+opacity = 0.32
+blur = 12.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 4.0
+
+[window_styles_defaults.focused]
+use_at_rest = false
+
+[window_styles_defaults.focused.border]
+enabled = true
+placement = "outside"
+thickness = 1.0
+opacity = 1.0
+color = { token = "border.accent" }
+
+[window_styles_defaults.focused.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.focused.shadow]
+enabled = true
+
+[[window_styles_defaults.focused.shadow.layers]]
+color = "#090F0D"
+opacity = 0.4
+blur = 16.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 5.0
+
+[[window_styles_defaults.focused.shadow.layers]]
+color = "#090F0D"
+opacity = 0.24
+blur = 4.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 1.0
+
+[window_styles_defaults.dragging]
+use_at_rest = false
+
+[window_styles_defaults.dragging.border]
+enabled = true
+placement = "outside"
+thickness = 1.0
+opacity = 1.0
+color = "#8CD3CB"
+
+[window_styles_defaults.dragging.glow]
+enabled = true
+
+[[window_styles_defaults.dragging.glow.layers]]
+color = { token = "surface.accent" }
+opacity = 0.18
+blur = 8.0
+spread = 0.0
+placement = "outer"
+
+[window_styles_defaults.dragging.shadow]
+enabled = true
+
+[[window_styles_defaults.dragging.shadow.layers]]
+color = "#090F0D"
+opacity = 0.48
+blur = 26.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 10.0
+
+[[window_styles_defaults.dragging.shadow.layers]]
+color = "#090F0D"
+opacity = 0.28
+blur = 6.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 2.0
+
+[window_styles_defaults.moving]
+use_at_rest = false
+
+[window_styles_defaults.moving.border]
+enabled = true
+placement = "outside"
+thickness = 1.0
+opacity = 1.0
+color = "#2DD5B7"
+
+[window_styles_defaults.moving.glow]
+enabled = true
+
+[[window_styles_defaults.moving.glow.layers]]
+color = { token = "surface.accent" }
+opacity = 0.22
+blur = 10.0
+spread = 0.0
+placement = "outer"
+
+[window_styles_defaults.moving.shadow]
+enabled = true
+
+[[window_styles_defaults.moving.shadow.layers]]
+color = "#090F0D"
+opacity = 0.44
+blur = 20.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 7.0
+
+[[window_styles_defaults.moving.shadow.layers]]
+color = "#090F0D"
+opacity = 0.24
+blur = 5.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 2.0

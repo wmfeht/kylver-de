@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+# Palette for the Everforest study. Square window geometry is a decoration setting.
+name = "everforest"
+is_light = false
+
+[surface]
+base = "#2d353b"
+raised = "#343f44"
+bar = "#21272cf8"
+elevated = "#3d484d"
+overlay = "#2d353bf2"
+accent = "#7fbbb3"
+scrim = "#181d205c"
+
+[border]
+subtle = "#3d484d"
+base = "#475258"
+accent = "#7fbbb3"
+danger = "#e67e80"
+
+[text]
+strong = "#e0d5bc"
+base = "#d3c6aa"
+muted = "#9da9a0"
+accent = "#7fbbb3"
+danger = "#e67e80"
+warning = "#dbbc7f"
+success = "#a7c080"

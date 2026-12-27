@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: MIT
+# Gruvbox Dark · proposed window decoration defaults for #725
+# 0 px preview radius at 100% roundness. Apply the same focused style to shell surfaces.
+
+[window_styles_defaults.at_rest]
+use_at_rest = false
+
+[window_styles_defaults.at_rest.border]
+enabled = true
+placement = "outside"
+thickness = 1.0
+opacity = 1.0
+color = "#928374"
+
+[window_styles_defaults.at_rest.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.at_rest.shadow]
+enabled = true
+
+[[window_styles_defaults.at_rest.shadow.layers]]
+color = "#141617"
+opacity = 0.85
+blur = 0.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 3.0
+
+[window_styles_defaults.focused]
+use_at_rest = false
+
+[window_styles_defaults.focused.border]
+enabled = true
+placement = "outside"
+thickness = 2.0
+opacity = 1.0
+color = { token = "border.accent" }
+
+[window_styles_defaults.focused.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.focused.shadow]
+enabled = true
+
+[[window_styles_defaults.focused.shadow.layers]]
+color = "#1D2021"
+opacity = 1.0
+blur = 0.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 3.0
+
+[window_styles_defaults.dragging]
+use_at_rest = false
+
+[window_styles_defaults.dragging.border]
+enabled = true
+placement = "outside"
+thickness = 2.0
+opacity = 1.0
+color = { token = "text.warning" }
+
+[window_styles_defaults.dragging.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.dragging.shadow]
+enabled = true
+
+[[window_styles_defaults.dragging.shadow.layers]]
+color = { token = "surface.accent" }
+opacity = 0.8
+blur = 0.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 3.0
+
+[[window_styles_defaults.dragging.shadow.layers]]
+color = "#141617"
+opacity = 0.9
+blur = 0.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 8.0
+
+[window_styles_defaults.moving]
+use_at_rest = false
+
+[window_styles_defaults.moving.border]
+enabled = true
+placement = "outside"
+thickness = 2.0
+opacity = 1.0
+color = { token = "surface.accent" }
+
+[window_styles_defaults.moving.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.moving.shadow]
+enabled = true
+
+[[window_styles_defaults.moving.shadow.layers]]
+color = { token = "border.base" }
+opacity = 1.0
+blur = 0.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 2.0
+
+[[window_styles_defaults.moving.shadow.layers]]
+color = "#141617"
+opacity = 0.9
+blur = 0.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 6.0

@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: MIT
+# Kylver Dark · proposed window decoration defaults for #725
+# 14 px preview radius at 100% roundness. Apply the same focused style to shell surfaces.
+
+[window_styles_defaults.at_rest]
+use_at_rest = false
+
+[window_styles_defaults.at_rest.border]
+enabled = true
+placement = "outside"
+thickness = 1.0
+opacity = 1.0
+color = "#5A657D"
+
+[window_styles_defaults.at_rest.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.at_rest.shadow]
+enabled = true
+
+[[window_styles_defaults.at_rest.shadow.layers]]
+color = "#080A0E"
+opacity = 0.45
+blur = 20.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 6.0
+
+[window_styles_defaults.focused]
+use_at_rest = false
+
+[window_styles_defaults.focused.border]
+enabled = true
+placement = "outside"
+thickness = 2.0
+opacity = 1.0
+color = { token = "border.accent" }
+
+[window_styles_defaults.focused.glow]
+enabled = true
+
+[[window_styles_defaults.focused.glow.layers]]
+color = { token = "border.accent" }
+opacity = 0.45
+blur = 7.0
+spread = 1.0
+placement = "outer"
+
+[window_styles_defaults.focused.shadow]
+enabled = true
+
+[[window_styles_defaults.focused.shadow.layers]]
+color = "#080A0E"
+opacity = 0.55
+blur = 20.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 6.0
+
+[window_styles_defaults.dragging]
+use_at_rest = false
+
+[window_styles_defaults.dragging.border]
+enabled = true
+placement = "outside"
+thickness = 2.0
+opacity = 1.0
+color = "#7EB4FF"
+
+[window_styles_defaults.dragging.glow]
+enabled = true
+
+[[window_styles_defaults.dragging.glow.layers]]
+color = { token = "border.accent" }
+opacity = 0.66
+blur = 9.0
+spread = 1.0
+placement = "outer"
+
+[window_styles_defaults.dragging.shadow]
+enabled = true
+
+[[window_styles_defaults.dragging.shadow.layers]]
+color = "#080A0E"
+opacity = 0.62
+blur = 26.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 10.0
+
+[window_styles_defaults.moving]
+use_at_rest = false
+
+[window_styles_defaults.moving.border]
+enabled = true
+placement = "outside"
+thickness = 2.0
+opacity = 1.0
+color = "#67D4F1"
+
+[window_styles_defaults.moving.glow]
+enabled = true
+
+[[window_styles_defaults.moving.glow.layers]]
+color = "#67D4F1"
+opacity = 0.23
+blur = 7.0
+spread = 0.0
+placement = "outer"
+
+[window_styles_defaults.moving.shadow]
+enabled = true
+
+[[window_styles_defaults.moving.shadow.layers]]
+color = "#080A0E"
+opacity = 0.58
+blur = 24.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 8.0

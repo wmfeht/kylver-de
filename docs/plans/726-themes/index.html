@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Kylver · Nine themes</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; color-scheme: dark; background: #101419; color: #eff4f8; font: 16px/1.5 system-ui, sans-serif }
+    main { max-width: 1620px; padding: 28px clamp(16px,3vw,48px); margin: auto }
+    h1, h2, p, figure { margin: 0 }
+    h1 { font-size: clamp(26px,4vw,40px); letter-spacing: -.03em }
+    h2 { color: var(--accent); font-size: 25px }
+    p, figcaption a, footer { color: #bfd0db }
+    a { color: #96daf9; text-decoration: none; text-underline-offset: 4px }
+    a:hover { text-decoration: underline }
+    :focus-visible { outline: 3px solid #96daf9; outline-offset: 3px }
+    nav, .tools, .links, figcaption, .controls, label {
+      display: flex; gap: 8px 20px; flex-wrap: wrap; align-items: center;
+    }
+    nav { padding: 18px 0 }
+    .tools, figcaption, .controls { justify-content: space-between }
+    .tools { background: #101419fa; position: sticky; top: 0; z-index: 1; padding: 10px 0; border-block: 1px solid #334152 }
+    label { gap: 6px; cursor: pointer; min-height: 36px }
+    input { accent-color: #96daf9; width: 18px; height: 18px; margin: 0 }
+    label:has(:disabled) { color: #a6b0ba; cursor: default }
+    section { scroll-margin-top: 84px; margin: 32px 0 }
+    section .links { padding: 8px 0 16px }
+    .grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 24px }
+    .photo { position: relative; display: block; cursor: zoom-in }
+    .photo img { display: block; width: 100%; height: auto }
+    .photo::after, .screen::after {
+      content: ""; position: absolute; inset: 0; background: var(--overlay) center / contain no-repeat;
+      pointer-events: none;
+    }
+    body.bare :is(.photo,.screen)::after { display: none }
+    body.bar :is(#everfjord,.screen[data-theme="everfjord"]) { --overlay: url("previews/everfjord-top-bar.webp") !important }
+    strong { display: block; font-size: 16px }
+    figcaption { font-size: 14px; padding-top: 8px }
+    footer { padding: 16px 0; border-top: 1px solid #334152 }
+    dialog { padding: 0; border: none; background: #0b0e12; color: inherit; width: 100vw; height: 100dvh; max-width: none; max-height: none }
+    dialog[open] { display: flex; flex-direction: column }
+    body:has(dialog[open]) { overflow: hidden }
+    .screen { flex: 1; min-height: 0; position: relative }
+    .screen img { position: absolute; width: 100%; height: 100%; object-fit: contain }
+    .controls { padding: 12px 16px }
+    button { font: inherit; border-radius: 6px; padding: 7px 12px; background: #1b2632; color: inherit; border: 1px solid #455566; cursor: pointer }
+    button:hover { background: #2e4255 }
+    [hidden] { display: none }
+    @media (max-width: 800px) {
+      .grid { grid-template-columns: 1fr }
+      .tools > a { display: none }
+      .tools label, .controls label { font-size: 14px }
+      .tools, .links { gap: 6px 12px }
+      .controls { gap: 6px; font-size: 14px }
+      .controls strong { width: 100% }
+      section { scroll-margin-top: 115px }
+    }
+  </style>
+</head>
+<body>
+  <main id="top">
+    <h1>Kylver · Nine themes</h1>
+    <p>36 wallpapers. Select a desktop to enlarge it, use ← → to compare, then Esc to close.</p>
+    <nav aria-label="Themes">
+      <a href="#everfjord">Everfjord</a>
+      <a href="#everforest">Everforest</a>
+      <a href="#tokyo-night">Tokyo Night</a>
+      <a href="#kylver-dark">Kylver Dark</a>
+      <a href="#catppuccin-mocha">Catppuccin Mocha</a>
+      <a href="#nord">Nord</a>
+      <a href="#gruvbox-dark">Gruvbox Dark</a>
+      <a href="#kylver-light">Kylver Light</a>
+      <a href="#osaka-jade">Osaka Jade</a>
+    </nav>
+    <div class="tools">
+      <div class="links">
+        <label><input type="checkbox" value="bare">Wallpaper only</label>
+        <label><input type="checkbox" value="bar">Everfjord top bar</label>
+      </div>
+      <a href="all-36.webp">Compare all 36</a>
+      <a href="#top">Themes ↑</a>
+    </div>
+    <section id="everfjord" style="--accent:#73BADE;--overlay:url('previews/everfjord.webp')">
+      <h2>Everfjord</h2>
+      <p>Shadow only, sharp corners. Amber marks a drag.</p>
+      <div class="links">
+        <a href="studies/everfjord.webp">Window states</a>
+        <a href="tiled/everfjord.webp">Tiled</a>
+        <a href="recipes/everfjord.toml">Style recipe</a>
+        <a href="previews/everfjord-sheet.webp">Contact sheet</a>
+        <a href="studies/everfjord-top-bar.webp">Top bar · states</a>
+        <a href="tiled/everfjord-top-bar.webp">Top bar · tiled</a>
+      </div>
+      <div class="grid">
+        <figure>
+          <a class="photo" href="wallpapers/everfjord/01-fjord-in-fog-c4sHywSrPes.webp" aria-label="Preview Fjord in Fog">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/everfjord/01-fjord-in-fog-c4sHywSrPes.webp" alt="white and gray boat in the middle of calm body of water near mountain under white sky">
+          </a>
+          <figcaption>
+            <div><strong>Fjord in Fog</strong><a href="https://unsplash.com/photos/white-and-gray-boat-in-the-middle-of-calm-body-of-water-near-mountain-under-white-sky-c4sHywSrPes">Wes Grant · Unsplash ↗</a></div>
+            <a href="wallpapers/everfjord/01-fjord-in-fog-c4sHywSrPes.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/everfjord/02-midnight-spires-DgyHhWKaY3s.webp" aria-label="Preview Midnight Spires">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/everfjord/02-midnight-spires-DgyHhWKaY3s.webp" alt="A group of icebergs floating on top of a body of water">
+          </a>
+          <figcaption>
+            <div><strong>Midnight Spires</strong><a href="https://unsplash.com/photos/a-group-of-icebergs-floating-on-top-of-a-body-of-water-DgyHhWKaY3s">Tilak Baloni · Unsplash ↗</a></div>
+            <a href="wallpapers/everfjord/02-midnight-spires-DgyHhWKaY3s.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/everfjord/03-glacial-mirror-ur1CldF6mNw.webp" aria-label="Preview Glacial Mirror">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/everfjord/03-glacial-mirror-ur1CldF6mNw.webp" alt="a large body of water surrounded by mountains">
+          </a>
+          <figcaption>
+            <div><strong>Glacial Mirror</strong><a href="https://unsplash.com/photos/a-large-body-of-water-surrounded-by-mountains-ur1CldF6mNw">Finge Holden · Unsplash ↗</a></div>
+            <a href="wallpapers/everfjord/03-glacial-mirror-ur1CldF6mNw.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/everfjord/04-drifting-north-UKTjn8li2Zo.webp" aria-label="Preview Drifting North">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/everfjord/04-drifting-north-UKTjn8li2Zo.webp" alt="a large iceberg floating on top of a body of water">
+          </a>
+          <figcaption>
+            <div><strong>Drifting North</strong><a href="https://unsplash.com/photos/a-large-iceberg-floating-on-top-of-a-body-of-water-UKTjn8li2Zo">Antonio Morillas · Unsplash ↗</a></div>
+            <a href="wallpapers/everfjord/04-drifting-north-UKTjn8li2Zo.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="everforest" style="--accent:#A7C080;--overlay:url('previews/everforest.webp')">
+      <h2>Everforest</h2>
+      <p>Sage edge with two soft shadows. Square windows.</p>
+      <div class="links">
+        <a href="studies/everforest.webp">Window states</a>
+        <a href="tiled/everforest.webp">Tiled</a>
+        <a href="recipes/everforest.toml">Style recipe</a>
+        <a href="previews/everforest-sheet.webp">Contact sheet</a>
+      </div>
+      <div class="grid">
+        <figure>
+          <a class="photo" href="wallpapers/everforest/01-sage-mist-ALFL1XaTxqE.webp" aria-label="Preview Sage Mist">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/everforest/01-sage-mist-ALFL1XaTxqE.webp" alt="A group of trees that are in the grass">
+          </a>
+          <figcaption>
+            <div><strong>Sage Mist</strong><a href="https://unsplash.com/photos/a-group-of-trees-that-are-in-the-grass-ALFL1XaTxqE">Doga Dogan · Unsplash ↗</a></div>
+            <a href="wallpapers/everforest/01-sage-mist-ALFL1XaTxqE.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/everforest/02-ember-moss-NI437pgc5VE.webp" aria-label="Preview Ember Moss">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/everforest/02-ember-moss-NI437pgc5VE.webp" alt="a lush green forest filled with lots of trees">
+          </a>
+          <figcaption>
+            <div><strong>Ember Moss</strong><a href="https://unsplash.com/photos/a-lush-green-forest-filled-with-lots-of-trees-NI437pgc5VE">Simona D'Auria · Unsplash ↗</a></div>
+            <a href="wallpapers/everforest/02-ember-moss-NI437pgc5VE.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/everforest/03-quiet-timberline-SvhIF0Q8gO4.webp" aria-label="Preview Quiet Timberline">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/everforest/03-quiet-timberline-SvhIF0Q8gO4.webp" alt="a forest filled with lots of trees covered in fog">
+          </a>
+          <figcaption>
+            <div><strong>Quiet Timberline</strong><a href="https://unsplash.com/photos/a-forest-filled-with-lots-of-trees-covered-in-fog-SvhIF0Q8gO4">Fredrik Solli Wandem · Unsplash ↗</a></div>
+            <a href="wallpapers/everforest/03-quiet-timberline-SvhIF0Q8gO4.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/everforest/04-velvet-forest-9FNLpBJ7inw.webp" aria-label="Preview Velvet Forest">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/everforest/04-velvet-forest-9FNLpBJ7inw.webp" alt="a moss covered rock in the middle of a forest">
+          </a>
+          <figcaption>
+            <div><strong>Velvet Forest</strong><a href="https://unsplash.com/photos/a-moss-covered-rock-in-the-middle-of-a-forest-9FNLpBJ7inw">Brice Cooper · Unsplash ↗</a></div>
+            <a href="wallpapers/everforest/04-velvet-forest-9FNLpBJ7inw.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="tokyo-night" style="--accent:#7DCFFF;--overlay:url('previews/tokyo-night.webp')">
+      <h2>Tokyo Night</h2>
+      <p>Cyan edge and blue glow. Violet marks a drag.</p>
+      <div class="links">
+        <a href="studies/tokyo-night.webp">Window states</a>
+        <a href="tiled/tokyo-night.webp">Tiled</a>
+        <a href="recipes/tokyo-night.toml">Style recipe</a>
+        <a href="previews/tokyo-night-sheet.webp">Contact sheet</a>
+      </div>
+      <div class="grid">
+        <figure>
+          <a class="photo" href="wallpapers/tokyo-night/01-indigo-metropolis-64ajtpEzlYc.webp" aria-label="Preview Indigo Metropolis">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/tokyo-night/01-indigo-metropolis-64ajtpEzlYc.webp" alt="aerial view of city buildings during night time">
+          </a>
+          <figcaption>
+            <div><strong>Indigo Metropolis</strong><a href="https://unsplash.com/photos/aerial-view-of-city-buildings-during-night-time-64ajtpEzlYc">Takashi Miyazaki · Unsplash ↗</a></div>
+            <a href="wallpapers/tokyo-night/01-indigo-metropolis-64ajtpEzlYc.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/tokyo-night/02-electric-alley-5-GNa303REg.webp" aria-label="Preview Electric Alley">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/tokyo-night/02-electric-alley-5-GNa303REg.webp" alt="lighted Chinese lantern">
+          </a>
+          <figcaption>
+            <div><strong>Electric Alley</strong><a href="https://unsplash.com/photos/lighted-chinese-lantern-5-GNa303REg">Alex Knight · Unsplash ↗</a></div>
+            <a href="wallpapers/tokyo-night/02-electric-alley-5-GNa303REg.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/tokyo-night/03-violet-stillwater-iA9-ZBGgEwo.webp" aria-label="Preview Violet Stillwater">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/tokyo-night/03-violet-stillwater-iA9-ZBGgEwo.webp" alt="violet and black landscape photo of a sunset at a lake">
+          </a>
+          <figcaption>
+            <div><strong>Violet Stillwater</strong><a href="https://unsplash.com/photos/violet-and-black-landscape-photo-of-a-sunset-at-a-lake-iA9-ZBGgEwo">Jack B · Unsplash ↗</a></div>
+            <a href="wallpapers/tokyo-night/03-violet-stillwater-iA9-ZBGgEwo.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/tokyo-night/04-lavender-summit-iu2SsNekXWE.webp" aria-label="Preview Lavender Summit">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/tokyo-night/04-lavender-summit-iu2SsNekXWE.webp" alt="snow covered mountain under purple sky">
+          </a>
+          <figcaption>
+            <div><strong>Lavender Summit</strong><a href="https://unsplash.com/photos/snow-covered-mountain-under-purple-sky-iu2SsNekXWE">Mark Fairhurst · Unsplash ↗</a></div>
+            <a href="wallpapers/tokyo-night/04-lavender-summit-iu2SsNekXWE.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="kylver-dark" style="--accent:#5E9CFF;--overlay:url('previews/kylver-dark.webp')">
+      <h2>Kylver Dark</h2>
+      <p>Blue edge with a tight halo on ink black.</p>
+      <div class="links">
+        <a href="studies/kylver-dark.webp">Window states</a>
+        <a href="tiled/kylver-dark.webp">Tiled</a>
+        <a href="recipes/kylver-dark.toml">Style recipe</a>
+        <a href="previews/kylver-dark-sheet.webp">Contact sheet</a>
+      </div>
+      <div class="grid">
+        <figure>
+          <a class="photo" href="wallpapers/kylver-dark/01-ink-tide-wfh8dDlNFOk.webp" aria-label="Preview Ink Tide">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/kylver-dark/01-ink-tide-wfh8dDlNFOk.webp" alt="body of water photo">
+          </a>
+          <figcaption>
+            <div><strong>Ink Tide</strong><a href="https://unsplash.com/photos/body-of-water-photo-wfh8dDlNFOk">Mike Iukhtenko · Unsplash ↗</a></div>
+            <a href="wallpapers/kylver-dark/01-ink-tide-wfh8dDlNFOk.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/kylver-dark/02-midnight-passage-8Gl7Ew-q6D8.webp" aria-label="Preview Midnight Passage">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/kylver-dark/02-midnight-passage-8Gl7Ew-q6D8.webp" alt="body of water under full moon">
+          </a>
+          <figcaption>
+            <div><strong>Midnight Passage</strong><a href="https://unsplash.com/photos/body-of-water-under-full-moon-8Gl7Ew-q6D8">Kyle Johnson · Unsplash ↗</a></div>
+            <a href="wallpapers/kylver-dark/02-midnight-passage-8Gl7Ew-q6D8.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/kylver-dark/03-obsidian-facets-xyuYk9oLA8I.webp" aria-label="Preview Obsidian Facets">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/kylver-dark/03-obsidian-facets-xyuYk9oLA8I.webp" alt="a black and white photo of a building">
+          </a>
+          <figcaption>
+            <div><strong>Obsidian Facets</strong><a href="https://unsplash.com/photos/a-black-and-white-photo-of-a-building-xyuYk9oLA8I">Samuel Scalzo · Unsplash ↗</a></div>
+            <a href="wallpapers/kylver-dark/03-obsidian-facets-xyuYk9oLA8I.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/kylver-dark/04-silent-arc-IkiQcIEFObg.webp" aria-label="Preview Silent Arc">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/kylver-dark/04-silent-arc-IkiQcIEFObg.webp" alt="white concrete pillar stand building under night sky">
+          </a>
+          <figcaption>
+            <div><strong>Silent Arc</strong><a href="https://unsplash.com/photos/white-concrete-pillar-stand-building-under-night-sky-IkiQcIEFObg">Asya · Unsplash ↗</a></div>
+            <a href="wallpapers/kylver-dark/04-silent-arc-IkiQcIEFObg.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="catppuccin-mocha" style="--accent:#CBA6F7;--overlay:url('previews/catppuccin-mocha.webp')">
+      <h2>Catppuccin Mocha</h2>
+      <p>Mauve focus with a wider pink glow on drag.</p>
+      <div class="links">
+        <a href="studies/catppuccin-mocha.webp">Window states</a>
+        <a href="tiled/catppuccin-mocha.webp">Tiled</a>
+        <a href="recipes/catppuccin-mocha.toml">Style recipe</a>
+        <a href="previews/catppuccin-mocha-sheet.webp">Contact sheet</a>
+      </div>
+      <div class="grid">
+        <figure>
+          <a class="photo" href="wallpapers/catppuccin-mocha/01-lavender-afterglow-vRLz5so6Zok.webp" aria-label="Preview Lavender Afterglow">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/catppuccin-mocha/01-lavender-afterglow-vRLz5so6Zok.webp" alt="A beautiful lavender field at sunset with distant mountains">
+          </a>
+          <figcaption>
+            <div><strong>Lavender Afterglow</strong><a href="https://unsplash.com/photos/a-beautiful-lavender-field-at-sunset-with-distant-mountains-vRLz5so6Zok">Héctor J. Rivas · Unsplash ↗</a></div>
+            <a href="wallpapers/catppuccin-mocha/01-lavender-afterglow-vRLz5so6Zok.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/catppuccin-mocha/02-blue-veil--_OuVFhN5BU.webp" aria-label="Preview Blue Veil">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/catppuccin-mocha/02-blue-veil--_OuVFhN5BU.webp" alt="Layered blue mountain ranges fade into the sky">
+          </a>
+          <figcaption>
+            <div><strong>Blue Veil</strong><a href="https://unsplash.com/photos/layered-blue-mountain-ranges-fade-into-the-sky--_OuVFhN5BU">Marek Piwnicki · Unsplash ↗</a></div>
+            <a href="wallpapers/catppuccin-mocha/02-blue-veil--_OuVFhN5BU.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/catppuccin-mocha/03-mauve-twilight-xUFQ8iKcY-o.webp" aria-label="Preview Mauve Twilight">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/catppuccin-mocha/03-mauve-twilight-xUFQ8iKcY-o.webp" alt="Layered mountain silhouettes at dusk with purple sky">
+          </a>
+          <figcaption>
+            <div><strong>Mauve Twilight</strong><a href="https://unsplash.com/photos/layered-mountain-silhouettes-at-dusk-with-purple-sky-xUFQ8iKcY-o">JOHN TOWNER · Unsplash ↗</a></div>
+            <a href="wallpapers/catppuccin-mocha/03-mauve-twilight-xUFQ8iKcY-o.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/catppuccin-mocha/04-lilac-cloudsea-OAXYG6NbUuc.webp" aria-label="Preview Lilac Cloudsea">
+            <img loading="lazy" width="3824" height="2151" src="wallpapers/catppuccin-mocha/04-lilac-cloudsea-OAXYG6NbUuc.webp" alt="sea of clouds">
+          </a>
+          <figcaption>
+            <div><strong>Lilac Cloudsea</strong><a href="https://unsplash.com/photos/sea-of-clouds-OAXYG6NbUuc">Kai Oberhäuser · Unsplash ↗</a></div>
+            <a href="wallpapers/catppuccin-mocha/04-lilac-cloudsea-OAXYG6NbUuc.webp" download>Save 3824 × 2151</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="nord" style="--accent:#88C0D0;--overlay:url('previews/nord.webp')">
+      <h2>Nord</h2>
+      <p>Frost edge. A deeper shadow lifts the dragged window.</p>
+      <div class="links">
+        <a href="studies/nord.webp">Window states</a>
+        <a href="tiled/nord.webp">Tiled</a>
+        <a href="recipes/nord.toml">Style recipe</a>
+        <a href="previews/nord-sheet.webp">Contact sheet</a>
+      </div>
+      <div class="grid">
+        <figure>
+          <a class="photo" href="wallpapers/nord/01-mistbound-ridge-r0J9sGBWFOc.webp" aria-label="Preview Mistbound Ridge">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/nord/01-mistbound-ridge-r0J9sGBWFOc.webp" alt="mountain with fogs">
+          </a>
+          <figcaption>
+            <div><strong>Mistbound Ridge</strong><a href="https://unsplash.com/photos/mountain-with-fogs-r0J9sGBWFOc">Paul Pastourmatzis · Unsplash ↗</a></div>
+            <a href="wallpapers/nord/01-mistbound-ridge-r0J9sGBWFOc.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/nord/02-rosewinter-CqCvgf-_dFE.webp" aria-label="Preview Rosewinter">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/nord/02-rosewinter-CqCvgf-_dFE.webp" alt="Snow-covered mountains bathed in soft pink sunrise light">
+          </a>
+          <figcaption>
+            <div><strong>Rosewinter</strong><a href="https://unsplash.com/photos/snow-covered-mountains-bathed-in-soft-pink-sunrise-light-CqCvgf-_dFE">Marek Piwnicki · Unsplash ↗</a></div>
+            <a href="wallpapers/nord/02-rosewinter-CqCvgf-_dFE.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/nord/03-polar-stillness-UZOpP-YHe9Q.webp" aria-label="Preview Polar Stillness">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/nord/03-polar-stillness-UZOpP-YHe9Q.webp" alt="Aurora Borealis">
+          </a>
+          <figcaption>
+            <div><strong>Polar Stillness</strong><a href="https://unsplash.com/photos/aurora-borealis-UZOpP-YHe9Q">Sami Matias Breilin · Unsplash ↗</a></div>
+            <a href="wallpapers/nord/03-polar-stillness-UZOpP-YHe9Q.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/nord/04-midnight-sound-IK07OmXSnmU.webp" aria-label="Preview Midnight Sound">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/nord/04-midnight-sound-IK07OmXSnmU.webp" alt="aurora borealis photography of body of water and mountain">
+          </a>
+          <figcaption>
+            <div><strong>Midnight Sound</strong><a href="https://unsplash.com/photos/aurora-borealis-photography-of-body-of-water-and-mountain-IK07OmXSnmU">Jonatan Pie · Unsplash ↗</a></div>
+            <a href="wallpapers/nord/04-midnight-sound-IK07OmXSnmU.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="gruvbox-dark" style="--accent:#FABD2F;--overlay:url('previews/gruvbox-dark.webp')">
+      <h2>Gruvbox Dark</h2>
+      <p>Amber edge and short offset shadow. Square windows.</p>
+      <div class="links">
+        <a href="studies/gruvbox-dark.webp">Window states</a>
+        <a href="tiled/gruvbox-dark.webp">Tiled</a>
+        <a href="recipes/gruvbox-dark.toml">Style recipe</a>
+        <a href="previews/gruvbox-dark-sheet.webp">Contact sheet</a>
+      </div>
+      <div class="grid">
+        <figure>
+          <a class="photo" href="wallpapers/gruvbox-dark/01-amber-canyon--RlktmDy3Ec.webp" aria-label="Preview Amber Canyon">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/gruvbox-dark/01-amber-canyon--RlktmDy3Ec.webp" alt="the sun is setting over a mountain range">
+          </a>
+          <figcaption>
+            <div><strong>Amber Canyon</strong><a href="https://unsplash.com/photos/the-sun-is-setting-over-a-mountain-range--RlktmDy3Ec">NEOM · Unsplash ↗</a></div>
+            <a href="wallpapers/gruvbox-dark/01-amber-canyon--RlktmDy3Ec.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/gruvbox-dark/02-golden-conifers-A-fubu9QJxE.webp" aria-label="Preview Golden Conifers">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/gruvbox-dark/02-golden-conifers-A-fubu9QJxE.webp" alt="aerial view photography of forest">
+          </a>
+          <figcaption>
+            <div><strong>Golden Conifers</strong><a href="https://unsplash.com/photos/aerial-view-photography-of-forest-A-fubu9QJxE">Luca Bravo · Unsplash ↗</a></div>
+            <a href="wallpapers/gruvbox-dark/02-golden-conifers-A-fubu9QJxE.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/gruvbox-dark/03-copper-dunes-7EkyXZYeYsw.webp" aria-label="Preview Copper Dunes">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/gruvbox-dark/03-copper-dunes-7EkyXZYeYsw.webp" alt="people walking on desert during daytime">
+          </a>
+          <figcaption>
+            <div><strong>Copper Dunes</strong><a href="https://unsplash.com/photos/people-walking-on-desert-during-daytime-7EkyXZYeYsw">Damir Babacic · Unsplash ↗</a></div>
+            <a href="wallpapers/gruvbox-dark/03-copper-dunes-7EkyXZYeYsw.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/gruvbox-dark/04-autumn-valley-hNfXTL2V1I8.webp" aria-label="Preview Autumn Valley">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/gruvbox-dark/04-autumn-valley-hNfXTL2V1I8.webp" alt="a forest of trees">
+          </a>
+          <figcaption>
+            <div><strong>Autumn Valley</strong><a href="https://unsplash.com/photos/a-forest-of-trees-hNfXTL2V1I8">Daniil Silantev · Unsplash ↗</a></div>
+            <a href="wallpapers/gruvbox-dark/04-autumn-valley-hNfXTL2V1I8.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="kylver-light" style="--accent:#95b9ff;--overlay:url('previews/kylver-light.webp')">
+      <h2>Kylver Light</h2>
+      <p>Cobalt edge and gray shadow on white surfaces.</p>
+      <div class="links">
+        <a href="studies/kylver-light.webp">Window states</a>
+        <a href="tiled/kylver-light.webp">Tiled</a>
+        <a href="recipes/kylver-light.toml">Style recipe</a>
+        <a href="previews/kylver-light-sheet.webp">Contact sheet</a>
+      </div>
+      <div class="grid">
+        <figure>
+          <a class="photo" href="wallpapers/kylver-light/01-soft-aperture-SSXHF6LNkvc.webp" aria-label="Preview Soft Aperture">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/kylver-light/01-soft-aperture-SSXHF6LNkvc.webp" alt="Abstract white architecture with curved lines and opening">
+          </a>
+          <figcaption>
+            <div><strong>Soft Aperture</strong><a href="https://unsplash.com/photos/abstract-white-architecture-with-curved-lines-and-opening-SSXHF6LNkvc">björn maser · Unsplash ↗</a></div>
+            <a href="wallpapers/kylver-light/01-soft-aperture-SSXHF6LNkvc.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/kylver-light/02-porcelain-ridge-mU-wz7JlJMc.webp" aria-label="Preview Porcelain Ridge">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/kylver-light/02-porcelain-ridge-mU-wz7JlJMc.webp" alt="a white sand dune under a blue sky">
+          </a>
+          <figcaption>
+            <div><strong>Porcelain Ridge</strong><a href="https://unsplash.com/photos/a-white-sand-dune-under-a-blue-sky-mU-wz7JlJMc">David Whipple · Unsplash ↗</a></div>
+            <a href="wallpapers/kylver-light/02-porcelain-ridge-mU-wz7JlJMc.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/kylver-light/03-silver-drift-N2JhRssRm94.webp" aria-label="Preview Silver Drift">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/kylver-light/03-silver-drift-N2JhRssRm94.webp" alt="a close up of clouds in the sky">
+          </a>
+          <figcaption>
+            <div><strong>Silver Drift</strong><a href="https://unsplash.com/photos/a-close-up-of-clouds-in-the-sky-N2JhRssRm94">Intricate Explorer · Unsplash ↗</a></div>
+            <a href="wallpapers/kylver-light/03-silver-drift-N2JhRssRm94.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/kylver-light/04-open-sky-JSfGnItLmt8.webp" aria-label="Preview Open Sky">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/kylver-light/04-open-sky-JSfGnItLmt8.webp" alt="a tall white building with a clock on it's side">
+          </a>
+          <figcaption>
+            <div><strong>Open Sky</strong><a href="https://unsplash.com/photos/a-tall-white-building-with-a-clock-on-its-side-JSfGnItLmt8">Mahdi Naserinejad · Unsplash ↗</a></div>
+            <a href="wallpapers/kylver-light/04-open-sky-JSfGnItLmt8.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="osaka-jade" style="--accent:#71CEAD;--overlay:url('previews/osaka-jade.webp')">
+      <h2>Osaka Jade</h2>
+      <p>Mint hairline and layered green shadows. Glow only during movement.</p>
+      <div class="links">
+        <a href="studies/osaka-jade.webp">Window states</a>
+        <a href="tiled/osaka-jade.webp">Tiled</a>
+        <a href="recipes/osaka-jade.toml">Style recipe</a>
+        <a href="previews/osaka-jade-sheet.webp">Contact sheet</a>
+      </div>
+      <div class="grid">
+        <figure>
+          <a class="photo" href="wallpapers/osaka-jade/01-mossbound-steps-A5GmtHW3O9k.webp" aria-label="Preview Mossbound Steps">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/osaka-jade/01-mossbound-steps-A5GmtHW3O9k.webp" alt="Stone stairs leading to a torii gate in a mossy forest in Japan">
+          </a>
+          <figcaption>
+            <div><strong>Mossbound Steps</strong><a href="https://unsplash.com/photos/torii-gate-and-stairs-in-japan-A5GmtHW3O9k">Samuel Berner · Unsplash ↗</a></div>
+            <a href="wallpapers/osaka-jade/01-mossbound-steps-A5GmtHW3O9k.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/osaka-jade/02-lantern-hour-mGs7oMPLB-c.webp" aria-label="Preview Lantern Hour">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/osaka-jade/02-lantern-hour-mGs7oMPLB-c.webp" alt="A narrow alleyway in Japan illuminated by glowing red and white neon signs">
+          </a>
+          <figcaption>
+            <div><strong>Lantern Hour</strong><a href="https://unsplash.com/photos/neon-alleyway-in-japan-mGs7oMPLB-c">masahiro miyagi · Unsplash ↗</a></div>
+            <a href="wallpapers/osaka-jade/02-lantern-hour-mGs7oMPLB-c.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/osaka-jade/03-garden-veranda-skPGTOe4RzA.webp" aria-label="Preview Garden Veranda">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/osaka-jade/03-garden-veranda-skPGTOe4RzA.webp" alt="A japanese wooden corridor overlooks a lush garden">
+          </a>
+          <figcaption>
+            <div><strong>Garden Veranda</strong><a href="https://unsplash.com/photos/a-japanese-wooden-corridor-overlooks-a-lush-garden-skPGTOe4RzA">Akira · Unsplash ↗</a></div>
+            <a href="wallpapers/osaka-jade/03-garden-veranda-skPGTOe4RzA.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+        <figure>
+          <a class="photo" href="wallpapers/osaka-jade/04-still-water-T9W3Oy8lBEU.webp" aria-label="Preview Still Water">
+            <img loading="lazy" width="3840" height="2160" src="wallpapers/osaka-jade/04-still-water-T9W3Oy8lBEU.webp" alt="green trees beside body of water during daytime">
+          </a>
+          <figcaption>
+            <div><strong>Still Water</strong><a href="https://unsplash.com/photos/green-trees-beside-body-of-water-during-daytime-T9W3Oy8lBEU">Syuhei Inoue · Unsplash ↗</a></div>
+            <a href="wallpapers/osaka-jade/04-still-water-T9W3Oy8lBEU.webp" download>Save 3840 × 2160</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <footer>
+      Photographs under the <a href="https://unsplash.com/license">Unsplash License</a>.
+      <a href="CREDITS.md">Photo credits</a> · <a href="sources.json">Source records</a> · <a href="#top">Themes ↑</a>
+    </footer>
+  </main>
+  <dialog aria-label="Desktop comparison">
+    <div class="screen"><img alt=""></div>
+    <div class="controls">
+      <strong aria-live="polite"></strong>
+      <div class="links">
+        <button id="prev" aria-label="Previous wallpaper">←</button>
+        <button id="next" aria-label="Next wallpaper">→</button>
+      </div>
+      <label><input type="checkbox" value="bare">Wallpaper only</label>
+      <label><input type="checkbox" value="bar">Everfjord top bar</label>
+      <button id="close">Close</button>
+    </div>
+  </dialog>
+  <script>
+    const photos = [...document.querySelectorAll('.photo')];
+    const dialog = document.querySelector('dialog');
+    const screenBox = dialog.querySelector('.screen');
+    const preview = screenBox.querySelector('img');
+    const toggles = document.querySelectorAll('input');
+    let active = 0;
+
+    function show(index) {
+      active = (index + photos.length) % photos.length;
+      const photo = photos[active];
+      const section = photo.closest('section');
+      const title = photo.closest('figure').querySelector('strong').textContent;
+      screenBox.dataset.theme = section.id;
+      screenBox.style.setProperty('--overlay', section.style.getPropertyValue('--overlay'));
+      preview.src = photo.href;
+      preview.alt = photo.querySelector('img').alt;
+      dialog.querySelector('strong').textContent =
+        (active + 1) + ' / ' + photos.length + ' · ' + section.querySelector('h2').textContent + ' · ' + title;
+      dialog.querySelector('input[value="bar"]').parentElement.hidden = section.id !== 'everfjord';
+    }
+
+    photos.forEach((photo, index) => photo.addEventListener('click', event => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      show(index);
+      dialog.showModal();
+    }));
+    toggles.forEach(toggle => toggle.addEventListener('change', () => {
+      document.body.classList.toggle(toggle.value, toggle.checked);
+      for (const input of toggles) {
+        input.checked = document.body.classList.contains(input.value);
+        input.disabled = input.value === 'bar' && document.body.classList.contains('bare');
+      }
+    }));
+    document.querySelector('#prev').onclick = () => show(active - 1);
+    document.querySelector('#next').onclick = () => show(active + 1);
+    document.querySelector('#close').onclick = () => dialog.close();
+    dialog.addEventListener('keydown', event => {
+      if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+        event.preventDefault();
+        show(active + (event.key === 'ArrowRight' ? 1 : -1));
+      }
+    });
+  </script>
+</body>
+</html>
