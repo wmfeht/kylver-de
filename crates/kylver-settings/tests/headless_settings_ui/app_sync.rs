@@ -516,26 +516,14 @@ fn app_sync_revert_conflict_prompt_supports_cancel_escape_keep_and_force() {
             .is_some_and(|c| c.target_id == "kylver.ghostty")
     }));
     step_expect_frame(&mut rt, "app-sync revert conflict prompt");
-    assert!(
-        rt.runtime()
-            .find("app-sync-revert-conflict-kylver.ghostty")
-            .is_some()
-    );
-    assert!(
-        rt.runtime()
-            .find("app-sync-revert-force-kylver.ghostty")
-            .is_some()
-    );
-    assert!(
-        rt.runtime()
-            .find("app-sync-revert-keep-kylver.ghostty")
-            .is_some()
-    );
-    assert!(
-        rt.runtime()
-            .find("app-sync-revert-cancel-kylver.ghostty")
-            .is_some()
-    );
+    for key in [
+        "app-sync-revert-conflict-kylver.ghostty",
+        "app-sync-revert-force-kylver.ghostty",
+        "app-sync-revert-keep-kylver.ghostty",
+        "app-sync-revert-cancel-kylver.ghostty",
+    ] {
+        assert!(rt.runtime().find(key).is_some(), "missing {key}");
+    }
 
     let _ = rt.update_state(|state, tx| {
         assert!(state.handle_key(&KeyEvent::from(Key::Escape), tx));
@@ -691,17 +679,23 @@ fn has_rendered_text(rt: &Panel, expected: &str) -> bool {
 }
 
 fn assert_diff_collapsed_labels(rt: &Panel) {
-    assert!(has_rendered_text(rt, "22 more lines omitted"));
-    assert!(has_rendered_text(rt, "Show full diff"));
-    assert!(!has_rendered_text(rt, "-old_final_setting = 0"));
-    assert!(!has_rendered_text(rt, "+new_final_setting = 1"));
+    for expected in ["22 more lines omitted", "Show full diff"] {
+        assert!(has_rendered_text(rt, expected), "missing `{expected}`");
+    }
+    for hidden in ["-old_final_setting = 0", "+new_final_setting = 1"] {
+        assert!(!has_rendered_text(rt, hidden), "unexpected `{hidden}`");
+    }
 }
 
 fn assert_diff_expanded_labels(rt: &Panel) {
-    assert!(has_rendered_text(rt, "Showing all 142 lines"));
-    assert!(has_rendered_text(rt, "Collapse diff"));
-    assert!(has_rendered_text(rt, "-old_final_setting = 0"));
-    assert!(has_rendered_text(rt, "+new_final_setting = 1"));
+    for expected in [
+        "Showing all 142 lines",
+        "Collapse diff",
+        "-old_final_setting = 0",
+        "+new_final_setting = 1",
+    ] {
+        assert!(has_rendered_text(rt, expected), "missing `{expected}`");
+    }
 }
 
 fn scroll_and_click_diff_toggle(rt: &mut Panel, toggle_key: &str, context: &str) {
@@ -845,4 +839,251 @@ fn app_sync_preview_toggle_targets_nonzero_file_index() {
     scroll_and_click_diff_toggle(&mut rt, toggle, "collapse second file diff");
     assert!(!rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 1)));
     assert_diff_collapsed_labels(&rt);
+}
+
+fn find_el_rect(rt: &Panel, key: &str) -> [f32; 4] {
+    rt.runtime()
+        .elements()
+        .iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element `{key}`"))
+        .rect
+}
+
+fn customize_button_count(rt: &Panel) -> usize {
+    rt.runtime()
+        .elements()
+        .iter()
+        .filter(|el| !el.exiting && el.label.as_deref() == Some("Customize Reducer"))
+        .count()
+}
+
+fn assert_within_x_bounds(inner: [f32; 4], outer: [f32; 4], ctx: &str) {
+    let eps = 1.5;
+    assert!(
+        inner[0] >= outer[0] - eps && inner[0] + inner[2] <= outer[0] + outer[2] + eps,
+        "{ctx}: {inner:?} overflows horizontally outside {outer:?}"
+    );
+}
+
+fn assert_rects_disjoint(a: [f32; 4], b: [f32; 4], ctx: &str) {
+    let eps = 0.5;
+    let overlaps = a[0] < b[0] + b[2] - eps
+        && b[0] < a[0] + a[2] - eps
+        && a[1] < b[1] + b[3] - eps
+        && b[1] < a[1] + a[3] - eps;
+    assert!(!overlaps, "{ctx}: unexpected overlap {a:?} vs {b:?}");
+}
+
+fn assert_btop_copy_and_banner(rt: &Panel) {
+    assert_eq!(customize_button_count(rt), 1);
+    for (key, expected) in [
+        ("app-sync-customize-kylver.btop", true),
+        ("app-sync-empty-schema-edit-kylver.btop", false),
+        ("app-sync-reset-kylver.btop", false),
+    ] {
+        assert_eq!(rt.runtime().find(key).is_some(), expected, "key {key}");
+    }
+    for copy in [
+        "Last sync failed",
+        "Apply btop settings during sync.",
+        "Global tone: Default",
+        "Edit the Luau script that generates the btop configuration.",
+    ] {
+        assert!(has_rendered_text(rt, copy), "missing `{copy}`");
+    }
+    let error_banner = find_el_rect(rt, "app-sync-error-banner-kylver.btop");
+    let mode_row = find_el_rect(rt, "settings-row-app-sync-target-mode-kylver.btop");
+    assert!(
+        error_banner[1] + error_banner[3] <= mode_row[1],
+        "error banner {error_banner:?} must sit separated above form row {mode_row:?}"
+    );
+}
+
+fn assert_btop_footer_order(rt: &Panel) {
+    let footer = find_el_rect(rt, "app-sync-actions-kylver.btop");
+    let revert = find_el_rect(rt, "app-sync-revert-kylver.btop");
+    let preview = find_el_rect(rt, "app-sync-preview-kylver.btop");
+    let sync = find_el_rect(rt, "app-sync-run-kylver.btop");
+    assert!(
+        revert[0] + revert[2] < preview[0] && preview[0] + preview[2] < sync[0],
+        "expected Revert ({revert:?}) < Preview Diff ({preview:?}) < Sync Now ({sync:?})"
+    );
+    for (name, rect) in [("revert", revert), ("preview", preview), ("sync", sync)] {
+        assert_within_x_bounds(rect, footer, name);
+    }
+}
+
+fn pick_btop_darker_tone(rt: &mut Panel) {
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_center_in_instant(
+            "settings-page-scroll",
+            "settings-choice-app-sync-tone-kylver.btop-toggle",
+        );
+        true
+    });
+    step_expect_frame(rt, "scroll btop tone dropdown");
+    click_control(
+        rt,
+        "settings-choice-app-sync-tone-kylver.btop-toggle",
+        "open btop tone dropdown",
+    );
+    assert!(
+        rt.runtime()
+            .find("settings-choice-app-sync-tone-kylver.btop-menu")
+            .is_some()
+    );
+    let toggle_rect = find_el_rect(rt, "settings-choice-app-sync-tone-kylver.btop-toggle");
+    let menu_rect = find_el_rect(rt, "settings-choice-app-sync-tone-kylver.btop-menu");
+    assert!(
+        menu_rect[0] + menu_rect[2] <= toggle_rect[0] + toggle_rect[2] + 1.5,
+        "tone menu {menu_rect:?} overhangs right of toggle {toggle_rect:?}"
+    );
+    click_control(
+        rt,
+        "settings-choice-app-sync-tone-kylver.btop-opt-2",
+        "pick Darker tone",
+    );
+    let tone = rt.inspect_state(|s| {
+        s.sync_targets
+            .iter()
+            .find(|t| t.id == "kylver.btop")
+            .and_then(|t| t.tone_override)
+    });
+    assert_eq!(tone, Some(ThemeTone::Darker));
+    assert!(has_rendered_text(rt, "Overriding global tone: Darker"));
+}
+
+#[test]
+fn app_sync_btop_shows_single_customize_separated_error_and_ordered_footer() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::AppSync, (1440.0, 900.0));
+    let _ = rt.update_state(|state, _| {
+        state.select_sync_target("kylver.btop");
+        true
+    });
+    settle_drawer(&mut rt);
+
+    assert_btop_copy_and_banner(&rt);
+    assert_btop_footer_order(&rt);
+    pick_btop_darker_tone(&mut rt);
+}
+
+#[test]
+fn app_sync_schema_target_keeps_fields_single_customize_and_hides_clean_reset() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::AppSync, (1440.0, 900.0));
+    let _ = rt.update_state(|state, _| {
+        state.select_sync_target("kylver.kitty");
+        true
+    });
+    settle_drawer(&mut rt);
+
+    assert_eq!(customize_button_count(&rt), 1);
+    for (key, expected) in [
+        ("settings-switch-sync-kylver.kitty-sync_font", true),
+        ("app-sync-customize-kylver.kitty", true),
+        ("app-sync-reset-kylver.kitty", false),
+    ] {
+        assert_eq!(rt.runtime().find(key).is_some(), expected, "key {key}");
+    }
+
+    let _ = rt.update_state(|state, _| {
+        state.update_sync_target_setting("kylver.kitty", "sync_font", json!(false));
+        true
+    });
+    settle_drawer(&mut rt);
+    assert!(rt.runtime().find("app-sync-reset-kylver.kitty").is_some());
+
+    let _ = rt.update_state(|state, _| {
+        state.reset_sync_target_settings("kylver.kitty");
+        true
+    });
+    settle_drawer(&mut rt);
+    assert!(rt.runtime().find("app-sync-reset-kylver.kitty").is_none());
+}
+
+fn assert_preview_wrap_and_badges(rt: &Panel, ctx: &str) {
+    let panel = find_el_rect(rt, "app-sync-preview-panel");
+    let close = find_el_rect(rt, "app-sync-preview-close");
+    let toggle = find_el_rect(rt, "app-sync-diff-toggle-kylver.kitty-0");
+    assert_within_x_bounds(close, panel, &format!("{ctx} preview close"));
+    assert_within_x_bounds(toggle, panel, &format!("{ctx} preview diff toggle"));
+
+    let diff_box = find_el_rect(rt, "app-sync-diff-kylver.kitty-0");
+    let diff_path = find_el_rect(rt, "app-sync-diff-path-kylver.kitty-0");
+    let diff_op = find_el_rect(rt, "app-sync-diff-op-kylver.kitty-0");
+    let diff_status = find_el_rect(rt, "app-sync-diff-status-kylver.kitty-0");
+    for (name, rect) in [
+        ("path", diff_path),
+        ("op badge", diff_op),
+        ("status badge", diff_status),
+    ] {
+        assert_within_x_bounds(rect, diff_box, &format!("{ctx} diff {name}"));
+    }
+    assert_rects_disjoint(diff_path, diff_op, &format!("{ctx} path/op"));
+    assert_rects_disjoint(diff_path, diff_status, &format!("{ctx} path/status"));
+    assert_rects_disjoint(diff_op, diff_status, &format!("{ctx} op/status"));
+}
+
+#[test]
+fn app_sync_btop_and_preview_wrap_cleanly_at_narrow_width_and_both_roundness_modes() {
+    for (size_label, size) in [("wide", (1440.0, 900.0)), ("narrow", (760.0, 900.0))] {
+        for (mode_label, roundness, mono) in [
+            ("rounded-inter", 1.0_f32, "Inter"),
+            ("square-firacode", 0.0_f32, "FiraCode Nerd Font"),
+        ] {
+            let ctx = format!("{size_label}/{mode_label}");
+            let (_host, mut rt) = open_page_at_size(SettingsPage::AppSync, size);
+            let _ = rt.update_state(|state, _| {
+                state.patch_theme(ThemeOverride {
+                    roundness: Some(roundness),
+                    typography: Some(kylver_tokens::TypeOverride {
+                        sans: Some(mono.to_owned()),
+                        mono: Some("FiraCode Nerd Font".to_owned()),
+                        base_size: None,
+                    }),
+                    ..ThemeOverride::default()
+                });
+                state.select_sync_target("kylver.btop");
+                true
+            });
+            settle_drawer(&mut rt);
+
+            let rounded_8 = rt.inspect_state(|s| s.look.round(8.0));
+            if roundness == 0.0 {
+                assert_eq!(rounded_8, 0.0, "{ctx}: square mode must resolve radii to 0");
+            } else {
+                assert!(
+                    rounded_8 > 0.0,
+                    "{ctx}: rounded mode must resolve radii > 0"
+                );
+            }
+
+            let footer = find_el_rect(&rt, "app-sync-actions-kylver.btop");
+            let revert = find_el_rect(&rt, "app-sync-revert-kylver.btop");
+            let preview = find_el_rect(&rt, "app-sync-preview-kylver.btop");
+            let sync = find_el_rect(&rt, "app-sync-run-kylver.btop");
+            for (name, rect) in [("revert", revert), ("preview", preview), ("sync", sync)] {
+                assert_within_x_bounds(rect, footer, &format!("{ctx} {name}"));
+            }
+            assert_rects_disjoint(revert, preview, &format!("{ctx} revert/preview"));
+            assert_rects_disjoint(preview, sync, &format!("{ctx} preview/sync"));
+
+            let long_path = "/home/user/.config/very/deeply/nested/application/themes/kylver-generated-palette.conf";
+            let mut report = preview_report(
+                "kylver.kitty",
+                vec![SyncFileDiff {
+                    path: long_path.to_owned(),
+                    op_kind: "write".to_owned(),
+                    changed: true,
+                    conflict: true,
+                    unified_diff: long_unified_diff(),
+                }],
+            );
+            report.global_tone = ThemeTone::Contrast;
+            open_preview_report(&mut rt, report);
+            settle_drawer(&mut rt);
+
+            assert_preview_wrap_and_badges(&rt, &ctx);
+        }
+    }
 }

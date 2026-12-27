@@ -15,24 +15,26 @@ const DIFF_PREVIEW_LINE_LIMIT: usize = 120;
 fn panel_header(look: &KylverLook, report: &SyncPreviewReport, sync_enabled: bool) -> El {
     let c = &look.kit.c;
 
-    let mut header = row()
-        .w_full()
-        .px(18.0)
-        .py(12.0)
+    let heading = row()
         .gap(10.0)
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], panel_border(look))
+        .grow(1.0)
+        .min_w(160.0)
         .child(look.icon_el(IconName::FileText, 16.0, c.icon_accent))
         .child(
             text("Dry-Run Diff Preview")
                 .font(row_title_font(look))
                 .color(c.text_base)
-                .grow(1.0),
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
         );
+
+    let mut trailing = row().min_w(0.0).flex_wrap().gap(8.0).items_center();
     if !sync_enabled {
-        header = header.child(badge_pill(look, "Global sync paused", BadgeTone::Warning));
+        trailing = trailing.child(badge_pill(look, "Global sync paused", BadgeTone::Warning));
     }
-    header
+    trailing = trailing
         .child(badge_pill(
             look,
             format!("Global tone: {}", tone_label(report.global_tone)),
@@ -46,7 +48,19 @@ fn panel_header(look: &KylverLook, report: &SyncPreviewReport, sync_enabled: boo
             false,
             false,
             |s, _| s.close_sync_preview(),
-        ))
+        ));
+
+    row()
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(12.0)
+        .flex_wrap()
+        .gaps(8.0, 10.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], panel_border(look))
+        .child(heading)
+        .child(trailing)
 }
 
 pub(super) fn panel(state: &SettingsState, look: &KylverLook, report: &SyncPreviewReport) -> El {
@@ -125,7 +139,9 @@ fn target_header(
     let (status_label, status_tone) = preview_target_status(preview, target_mode, sync_enabled);
     row()
         .w_full()
-        .gap(8.0)
+        .min_w(0.0)
+        .flex_wrap()
+        .gaps(6.0, 8.0)
         .items_center()
         .child(
             text(preview.target_id.clone())
@@ -263,27 +279,42 @@ fn planned_operations(
 
 fn preview_file_diff_block(look: &KylverLook, slot: DiffSlot<'_>, file: &SyncFileDiff) -> El {
     let c = &look.kit.c;
-    let mut header = row()
-        .w_full()
-        .gap(6.0)
-        .wrap()
+    let (status_label, status_tone) = if file.conflict {
+        ("Conflict", BadgeTone::Danger)
+    } else if file.changed {
+        ("Changed", BadgeTone::Accent)
+    } else {
+        ("Unchanged", BadgeTone::Muted)
+    };
+
+    let badges = row()
+        .key(slot.key("app-sync-diff-badges"))
+        .min_w(0.0)
+        .flex_wrap()
+        .gaps(4.0, 6.0)
         .items_center()
         .child(
-            text(file.path.clone())
-                .font(mono_font(look))
-                .color(c.text_base)
-                .grow(1.0)
-                .wrap(),
+            badge_pill(look, file.op_kind.clone(), BadgeTone::Muted)
+                .key(slot.key("app-sync-diff-op")),
         )
-        .child(badge_pill(look, file.op_kind.clone(), BadgeTone::Muted));
+        .child(badge_pill(look, status_label, status_tone).key(slot.key("app-sync-diff-status")));
 
-    if file.conflict {
-        header = header.child(badge_pill(look, "Conflict", BadgeTone::Danger));
-    } else if file.changed {
-        header = header.child(badge_pill(look, "Changed", BadgeTone::Accent));
-    } else {
-        header = header.child(badge_pill(look, "Unchanged", BadgeTone::Muted));
-    }
+    let path_row = text(file.path.clone())
+        .key(slot.key("app-sync-diff-path"))
+        .font(mono_font(look))
+        .color(c.text_base)
+        .w_full()
+        .min_w(0.0)
+        .wrap();
+
+    // Stack badges above the path so long unbreakable paths can never overlap pills when wrapping.
+    let header = col()
+        .key(slot.key("app-sync-diff-header"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(badges)
+        .child(path_row);
 
     let mut box_col = col()
         .key(slot.key("app-sync-diff"))
@@ -399,17 +430,21 @@ fn diff_toggle_footer(
     row()
         .key(slot.key("app-sync-diff-footer"))
         .w_full()
+        .min_w(0.0)
         .mt(4.0)
         .pt(6.0)
-        .gap(8.0)
         .flex_wrap()
+        .gaps(6.0, 8.0)
         .items_center()
         .border_sides([1.0, 0.0, 0.0, 0.0], panel_border(look))
         .child(
             text(label)
                 .font(row_desc_font(look))
                 .color(look.kit.c.text_muted)
-                .grow(1.0),
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
         )
         .child(action_button(
             look,
