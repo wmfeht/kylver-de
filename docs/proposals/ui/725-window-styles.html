@@ -1,0 +1,451 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Kylver #725 · Window styles</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      max-width: 1640px;
+      margin: auto;
+      background: #19232c;
+      color: #edf4f7;
+      font:
+        15px/1.55 Inter,
+        system-ui,
+        sans-serif;
+      padding: 3vw;
+    }
+    nav {
+      display: flex;
+      gap: 24px;
+      flex-wrap: wrap;
+    }
+    a {
+      color: #83cef2;
+      text-underline-offset: 4px;
+    }
+    h1 {
+      font-size: 30px;
+      margin: 16px 0 8px;
+    }
+    section {
+      margin: 40px 0;
+    }
+    p,
+    figcaption {
+      color: #bbc9d2;
+      max-width: 90ch;
+    }
+    figure {
+      margin: 0;
+      min-width: 0;
+    }
+    figcaption {
+      margin: 0 0 12px;
+    }
+    img {
+      display: block;
+      max-width: 100%;
+      height: auto;
+    }
+    figure > a {
+      display: block;
+      width: fit-content;
+    }
+    h2 {
+      font-size: 20px;
+      margin: 0 0 12px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 24px;
+    }
+    .wide {
+      grid-template-columns: 1fr;
+    }
+    .wide figure {
+      max-width: 1440px;
+    }
+    .colors {
+      grid-template-columns: 308px 386px;
+    }
+    a:focus-visible {
+      outline: 2px solid #83cef2;
+      outline-offset: 4px;
+    }
+    @media (max-width: 840px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    figure {
+      scroll-margin-top: 1.5rem;
+    }
+    figure:target {
+      outline: 2px solid #83cef2;
+      outline-offset: 6px;
+    }
+    figure nav {
+      margin-top: 0.65rem;
+      gap: 0.4rem 1rem;
+      font-size: 0.9rem;
+    }
+  </style>
+  <body>
+    <nav>
+      <a href="./725-window-styles.md">Proposal</a><a href="#after">Window styles</a
+      ><a href="#stock">Appearance</a
+      ><a href="https://github.com/wmfeht/kylver-de/issues/725">Issue #725</a>
+    </nav>
+    <h1>Window styles</h1>
+    <p>
+      Both before images are 1440 × 900 offline Settings captures. The remaining images are Doop
+      studies. The proposed screens keep the same layout, gaps and workspace count. Open any image at
+      full size or follow the links beneath it to walk through the design. The examples do not change
+      your settings.
+    </p>
+    <section>
+      <h2>Settings · Windows &amp; Workspaces</h2>
+      <div class="grid">
+        <figure id="before">
+          <figcaption>Before · Offline capture</figcaption>
+          <a href="./images/review/725-before.webp"
+            ><img alt="Before · Offline capture" src="./images/review/725-before.webp"
+          /></a>
+        </figure>
+        <figure id="after">
+          <figcaption>After · Select a window to edit its style</figcaption>
+          <a href="./images/725-after.webp"
+            ><img alt="After · Select a window to edit its style" src="./images/725-after.webp"
+          /></a>
+          <nav aria-label="Proposed Window styles shortcuts below Workspaces">
+            <a href="#dragging">Dragging</a>
+            <a href="#at-rest">At rest</a>
+            <a href="#focused">Focused</a>
+            <a href="#moving">Moving</a>
+          </nav>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Window effects · Before and after</h2>
+      <div class="grid">
+        <figure id="comparison">
+          <figcaption>Rounded · Inter</figcaption>
+          <a href="./images/725-comparison.webp"
+            ><img alt="Rounded · Inter" src="./images/725-comparison.webp"
+          /></a>
+        </figure>
+        <figure id="comparison-square">
+          <figcaption>Square · FiraCode Nerd Font</figcaption>
+          <a href="./images/725-comparison-square.webp"
+            ><img alt="Square · FiraCode Nerd Font" src="./images/725-comparison-square.webp"
+          /></a>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Edit a state</h2>
+      <div class="grid wide">
+        <figure id="dragging">
+          <figcaption>Dragging · Edit the border, glow and shadow independently.</figcaption>
+          <a href="./images/725-dragging.webp"
+            ><img
+              alt="Dragging · Edit the border, glow and shadow independently."
+              src="./images/725-dragging.webp"
+          /></a>
+          <nav aria-label="Dragging with a three-pixel amber border, outer glow and deeper shadow">
+            <a href="#after">Overview</a>
+            <a href="#at-rest">At rest</a>
+            <a href="#focused">Focused</a>
+            <a href="#moving">Moving</a>
+            <a href="#dragging-linked">Use At rest style</a>
+            <a href="#theme-colors">Border color</a>
+          </nav>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Follow the base style</h2>
+      <div class="grid">
+        <figure id="moving">
+          <figcaption>Moving · Theme defaults</figcaption>
+          <a href="./images/725-moving.webp"
+            ><img alt="Moving · Theme defaults" src="./images/725-moving.webp"
+          /></a>
+          <nav aria-label="Moving with a thinner border and shorter shadow">
+            <a href="#after">Overview</a>
+            <a href="#at-rest">At rest</a>
+            <a href="#focused">Focused</a>
+            <a href="#dragging">Dragging</a>
+            <a href="#moving-linked">Use At rest style</a>
+          </nav>
+        </figure>
+        <figure id="moving-linked">
+          <figcaption>Moving · Use At rest style</figcaption>
+          <a href="./images/725-moving-linked.webp"
+            ><img alt="Moving · Use At rest style" src="./images/725-moving-linked.webp"
+          /></a>
+          <nav aria-label="Moving using At rest with read-only values">
+            <a href="#after">Overview</a>
+            <a href="#at-rest">At rest</a>
+            <a href="#focused">Focused</a>
+            <a href="#dragging">Dragging</a>
+            <a href="#moving">Restore Moving</a>
+          </nav>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Compare the defaults</h2>
+      <p>
+        Bar widgets, panels, menus, the launcher, dialogs, notifications and HUDs use the resolved
+        Focused border, glow and shadow. If Focused follows At rest, they follow it too. Dragging a
+        window never changes their style.
+      </p>
+      <div class="grid">
+        <figure id="at-rest">
+          <figcaption>At rest · Baseline</figcaption>
+          <a href="./images/725-at-rest.webp"
+            ><img alt="At rest · Baseline" src="./images/725-at-rest.webp"
+          /></a>
+          <nav aria-label="At rest with a subtle border and no glow">
+            <a href="#after">Overview</a>
+            <a href="#focused">Focused</a>
+            <a href="#dragging">Dragging</a>
+            <a href="#moving">Moving</a>
+          </nav>
+        </figure>
+        <figure id="focused">
+          <figcaption>Focused · Outer and inner glow</figcaption>
+          <a href="./images/725-focused.webp"
+            ><img alt="Focused · Outer and inner glow" src="./images/725-focused.webp"
+          /></a>
+          <nav aria-label="Focused style shared by the active window and shell surfaces">
+            <a href="#after">Overview</a>
+            <a href="#at-rest">At rest</a>
+            <a href="#dragging">Dragging</a>
+            <a href="#moving">Moving</a>
+            <a href="#focused-linked">Use At rest style</a>
+          </nav>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Other linked states</h2>
+      <div class="grid">
+        <figure id="focused-linked">
+          <figcaption>Focused · Use At rest style</figcaption>
+          <a href="./images/725-focused-linked.webp"
+            ><img alt="Focused · Use At rest style" src="./images/725-focused-linked.webp"
+          /></a>
+          <nav aria-label="Focused and shell surfaces using At rest">
+            <a href="#after">Overview</a>
+            <a href="#at-rest">At rest</a>
+            <a href="#focused">Restore Focused</a>
+            <a href="#dragging">Dragging</a>
+            <a href="#moving">Moving</a>
+          </nav>
+        </figure>
+        <figure id="dragging-linked">
+          <figcaption>Dragging · Use At rest style</figcaption>
+          <a href="./images/725-dragging-linked.webp"
+            ><img alt="Dragging · Use At rest style" src="./images/725-dragging-linked.webp"
+          /></a>
+          <nav aria-label="Dragging using At rest">
+            <a href="#after">Overview</a>
+            <a href="#at-rest">At rest</a>
+            <a href="#focused">Focused</a>
+            <a href="#dragging">Restore Dragging</a>
+            <a href="#moving">Moving</a>
+          </nav>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Choose a color</h2>
+      <div class="grid colors">
+        <figure id="theme-colors">
+          <figcaption>Theme · Choose a named color</figcaption>
+          <a href="./images/725-theme-colors.webp"
+            ><img alt="Theme · Choose a named color" src="./images/725-theme-colors.webp"
+          /></a>
+          <nav aria-label="Theme color menu with swatches and hex values">
+            <a href="#theme-override">Border · Accent</a>
+            <a href="#dragging">Cancel</a>
+            <a href="#custom-color">Custom color</a>
+          </nav>
+        </figure>
+        <figure id="custom-color">
+          <figcaption>Custom · Choose a fixed RGB value</figcaption>
+          <a href="./images/725-custom-color.webp"
+            ><img alt="Custom · Choose a fixed RGB value" src="./images/725-custom-color.webp"
+          /></a>
+          <nav aria-label="Custom color picker with old and new colors">
+            <a href="#dragging">Cancel</a> <a href="#custom-override">Use color</a>
+          </nav>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Change only the border</h2>
+      <div class="grid">
+        <figure id="theme-override">
+          <figcaption>Border · Accent follows the theme</figcaption>
+          <a href="./images/725-theme-override.webp"
+            ><img alt="Border · Accent follows the theme" src="./images/725-theme-override.webp"
+          /></a>
+          <nav aria-label="Theme accent border with the theme glow unchanged">
+            <a href="#after">Overview</a>
+            <a href="#at-rest">At rest</a>
+            <a href="#focused">Focused</a>
+            <a href="#dragging">Reset Dragging to theme</a>
+            <a href="#moving">Moving</a>
+            <a href="#dragging-linked">Use At rest style</a>
+          </nav>
+        </figure>
+        <figure id="custom-override">
+          <figcaption>Custom · #C5A3FF stays fixed</figcaption>
+          <a href="./images/725-custom-override.webp"
+            ><img alt="Custom · #C5A3FF stays fixed" src="./images/725-custom-override.webp"
+          /></a>
+          <nav aria-label="Custom lavender border with the theme glow unchanged">
+            <a href="#after">Overview</a>
+            <a href="#at-rest">At rest</a>
+            <a href="#focused">Focused</a>
+            <a href="#dragging">Reset Dragging to theme</a>
+            <a href="#moving">Moving</a>
+            <a href="#dragging-linked">Use At rest style</a>
+          </nav>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Appearance · Stock and modified themes</h2>
+      <div class="grid">
+        <figure id="appearance-before">
+          <figcaption>Before · Offline capture</figcaption>
+          <a href="./images/review/725-appearance-before.webp"
+            ><img alt="Before · Offline capture" src="./images/review/725-appearance-before.webp"
+          /></a>
+        </figure>
+        <figure id="stock">
+          <figcaption>After · Edit or clone a stock theme</figcaption>
+          <a href="./images/725-stock.webp"
+            ><img alt="After · Edit or clone a stock theme" src="./images/725-stock.webp"
+          /></a>
+          <nav aria-label="Stock theme with Clone theme available">
+            <a href="#clone">Clone stock theme</a> <a href="#modified">Save first edit</a>
+          </nav>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>First edit and reset</h2>
+      <div class="grid">
+        <figure id="modified">
+          <figcaption>Modified · Uses your complete personal copy</figcaption>
+          <a href="./images/725-modified.webp"
+            ><img alt="Modified · Uses your complete personal copy" src="./images/725-modified.webp"
+          /></a>
+          <nav aria-label="Modified theme with Reset to stock and Clone theme">
+            <a href="#reset">Reset to stock</a> <a href="#clone-modified">Clone modified theme</a>
+          </nav>
+        </figure>
+        <figure id="reset">
+          <figcaption>Reset to stock · Confirm permanent deletion</figcaption>
+          <a href="./images/725-reset.webp"
+            ><img alt="Reset to stock · Confirm permanent deletion" src="./images/725-reset.webp"
+          /></a>
+          <nav aria-label="Confirmation naming the configuration to be permanently deleted">
+            <a href="#modified">Cancel</a> <a href="#stock">Delete changes and reset</a>
+          </nav>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Clone a stock theme</h2>
+      <div class="grid">
+        <figure id="clone">
+          <figcaption>Choose a new name</figcaption>
+          <a href="./images/725-clone.webp"
+            ><img alt="Choose a new name" src="./images/725-clone.webp"
+          /></a>
+          <nav aria-label="Name a clone of the stock theme">
+            <a href="#stock">Cancel</a> <a href="#custom">Clone and use</a>
+          </nav>
+        </figure>
+        <figure id="custom">
+          <figcaption>The clone has its own library entry</figcaption>
+          <a href="./images/725-custom.webp"
+            ><img alt="The clone has its own library entry" src="./images/725-custom.webp"
+          /></a>
+          <nav aria-label="Independent clone and its stock source in the library">
+            <a href="#stock">Return to stock theme</a>
+          </nav>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Clone a modified theme</h2>
+      <div class="grid">
+        <figure id="clone-modified">
+          <figcaption>Include saved changes and bundled wallpapers</figcaption>
+          <a href="./images/725-clone-modified.webp"
+            ><img
+              alt="Include saved changes and bundled wallpapers"
+              src="./images/725-clone-modified.webp"
+          /></a>
+          <nav aria-label="Clone the modified theme with its edits">
+            <a href="#modified">Cancel</a> <a href="#custom-from-modified">Clone and use</a>
+          </nav>
+        </figure>
+        <figure id="custom-from-modified">
+          <figcaption>The clone keeps the source’s decoration settings</figcaption>
+          <a href="./images/725-custom-from-modified.webp"
+            ><img
+              alt="The clone keeps the source’s decoration settings"
+              src="./images/725-custom-from-modified.webp"
+          /></a>
+          <nav aria-label="Custom copy with the modified source still available">
+            <a href="#modified">Return to modified theme</a>
+          </nav>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Theme storage</h2>
+      <div class="grid wide">
+        <figure id="theme-guidance">
+          <figcaption>Alias, reset and wallpaper rules</figcaption>
+          <a href="./images/725-theme-guidance.webp"
+            ><img alt="Alias, reset and wallpaper rules" src="./images/725-theme-guidance.webp"
+          /></a>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Implementation notes</h2>
+      <div class="grid wide">
+        <figure id="behavior">
+          <figcaption>Proposed rules for themes, Settings and the compositor</figcaption>
+          <a href="./images/725-behavior.webp"
+            ><img
+              alt="Proposed rules for themes, Settings and the compositor"
+              src="./images/725-behavior.webp"
+          /></a>
+        </figure>
+      </div>
+    </section>
+    <p>
+      Window design reference: master at ac8fdf84, data/themes/default.toml and
+      decorations/default/decoration.luau. The terminal comparisons illustrate those rules. In Doop,
+      choose Dragging → Border → Color, then Border → Accent or Custom color. Numeric controls and
+      swatch edits are illustrative.
+    </p>
+  </body>
+</html>

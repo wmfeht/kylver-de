@@ -48,5 +48,6 @@ Read in order from workspace boundaries down through the runtime stack:
 
 Unimplemented proposals (`docs/proposals/`) and remaining follow-up plans (`docs/plans/`):
 
+- **[Window styles and personal themes](../proposals/ui/725-window-styles.md)** — Four window states, Focused styling for shell surfaces, and how Appearance saves, clones and resets themes ([#725](https://github.com/wmfeht/kylver-de/issues/725)).
 - **[Service Restart Resilience & Session Recovery](../proposals/service-restart-and-session-recovery.md)** — Systemd socket activation (`LISTEN_FDS`), restart-aware `kylver --session` supervision, fail-closed crash-lock & stash-thaw recovery, `kylver-settings`/service reconnect, and `xdg-session-management-v1` restoration.
 - **[HDR Settings Calibration Wizard Follow-Up](../plans/hdr-color-accuracy-and-calibration.md)** — Live background `ArgyllTransport` worker wiring in `kylver-settings`, real-hardware wizard UX ergonomics, and WOLED `.ccss` / tetrahedral re-verification.
