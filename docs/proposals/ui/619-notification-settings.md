@@ -6,17 +6,19 @@ The fixture distinguishes a queued test from one suppressed by Do Not Disturb. P
 
 ## Design comparison
 
-The delivery result explains why the test appeared only in history. The preview stays available while Do Not Disturb is on, next to the position and timeout settings.
+The test result explains why the notification appeared only in history. Muted apps lists Element with an explicit Unmute Element button. This is the only place to restore notifications for a muted app.
 
-### Test notification suppressed by Do Not Disturb, with a separate preview
+Mute Element in the [Notifications panel](./635-notification-panel.md). Its group disappears from the widget, while Element stays in Muted apps here. Unmute Element without changing Do Not Disturb.
+
+### Do Not Disturb feedback and Unmute Element in Settings
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Test notification suppressed by Do Not Disturb, with a separate preview — rounded corners, Inter](./images/619-notification-settings-rounded.webp)](./images/619-notification-settings-rounded.webp) | [![Test notification suppressed by Do Not Disturb, with a separate preview — square corners, FiraCode Nerd Font](./images/619-notification-settings-square.webp)](./images/619-notification-settings-square.webp) |
+| [![Do Not Disturb feedback and Unmute Element in Settings — rounded corners, Inter](./images/619-notification-settings-rounded.webp)](./images/619-notification-settings-rounded.webp) | [![Do Not Disturb feedback and Unmute Element in Settings — square corners, FiraCode Nerd Font](./images/619-notification-settings-square.webp)](./images/619-notification-settings-square.webp) |
 
 ## Walkthrough and verification
 
-Start with Send Test Notification and DND on, then repeat with it off. Keep the preview independent of delivery. Compare the history limit while persistence is off and on; try navigating to muted-app controls from an empty list. The last review capture shows the corresponding shell panel ([#635](./635-notification-panel.md)).
+Start with Send Test Notification and DND on, then repeat with it off. Keep the preview independent of delivery. Compare the history limit while persistence is off and on; unmute the final app and check the empty state. The last review capture shows the corresponding shell panel ([#635](./635-notification-panel.md)).
 
 Settings walkthrough with disposable data. Verify at 1440×900 and below the 880 px compact breakpoint.
 

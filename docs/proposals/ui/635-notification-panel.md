@@ -6,17 +6,19 @@ The compact header clips Notifications beside Clear and DND. In the fixture the 
 
 ## Design comparison
 
-Clear moves beside History so the full title and Do Not Disturb control fit at 320 px. Each group shows how many items Dismiss affects.
+The widget shows only notifications from unmuted apps. Muting Element removes the entire group from All, Unread and Grouped, and its notifications no longer count toward the unread total.
 
-### Notification history with independent DND and Clear controls
+Keep Mute on visible groups. After muting, move focus to the next visible group or the history controls. Hide the muted group without deleting its history. Only [Settings → Notifications → Muted apps](./619-notification-settings.md) lists muted apps and offers Unmute. Turning off Do Not Disturb does not unmute apps.
+
+### Notification history after muting Element
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Notification history with independent DND and Clear controls — rounded corners, Inter](./images/635-notification-panel-rounded.webp)](./images/635-notification-panel-rounded.webp) | [![Notification history with independent DND and Clear controls — square corners, FiraCode Nerd Font](./images/635-notification-panel-square.webp)](./images/635-notification-panel-square.webp) |
+| [![Notification history after muting Element — rounded corners, Inter](./images/635-notification-panel-rounded.webp)](./images/635-notification-panel-rounded.webp) | [![Notification history after muting Element — square corners, FiraCode Nerd Font](./images/635-notification-panel-square.webp)](./images/635-notification-panel-square.webp) |
 
 ## Walkthrough and verification
 
-The compact title competes with Clear and DND. Keep Clear with the notifications it affects, preserve unread and grouped filters and make any daemon ownership warning actionable. The warning in the image is an offline fixture state. Toast target sizes are covered by [#649](./649-notification-toasts.md).
+Mute the last visible group and show the empty state. Check the unread count and the bar indicator. Keep Clear with the notifications it affects, preserve unread and grouped filters and make any daemon ownership warning actionable. The warning in the image is an offline fixture state. Toast target sizes are covered by [#649](./649-notification-toasts.md).
 
 Start with the offline scene in a built checkout, then exercise the state described above:
 
