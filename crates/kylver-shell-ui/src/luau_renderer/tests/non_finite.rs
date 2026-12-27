@@ -141,6 +141,7 @@ fn hostile_tree() -> ViewNode {
                 value: f64::NAN,
                 unit: Some("%".to_owned()),
                 ticks: Vec::new(),
+                muted: false,
                 disabled: false,
                 on_change: None,
                 on_commit: None,

@@ -483,6 +483,7 @@ pub(super) fn slider_row(
             step: spec.step,
             ticks: &[],
             track_width: state.slider_track_width(),
+            muted: false,
         },
         look,
         style,

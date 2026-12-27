@@ -216,6 +216,7 @@ impl Leaf<'_> {
             value,
             unit: self.field("unit").opt_string()?,
             ticks,
+            muted: self.field("muted").opt_bool()?.unwrap_or(false),
             disabled: self.disabled()?,
             on_change: self.on_change()?,
             on_commit: lower_opt_action(self.lua, self.table, "on_commit", self.node_path)?,

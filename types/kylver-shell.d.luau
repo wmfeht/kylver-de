@@ -418,6 +418,7 @@ export type SliderProps = mergeProps<WidgetProps, {
 	value: number?,
 	unit: string?,
 	ticks: { SliderTick }?,
+	muted: boolean?,
 	disabled: boolean?,
 	on_change: ActionRef?,
 	on_commit: ActionRef?,

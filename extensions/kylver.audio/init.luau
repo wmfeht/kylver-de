@@ -445,6 +445,8 @@ function M.on_action(state: AudioState, action_id: string, payload: JsonValue)
 		toggle_output_mute(state)
 	elseif action_id == "toggle_input_mute" then
 		toggle_input_mute(state)
+	elseif action_id == "open_settings" then
+		pcall(shell.ui.open_settings, "audio")
 	elseif action_id == "wheel_volume" then
 		local steps = parse_wheel_steps(payload)
 		if steps ~= 0 then
