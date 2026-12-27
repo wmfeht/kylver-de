@@ -433,6 +433,7 @@ local function open_panel(state: KeyboardLayoutState, monitor: string?): boolean
 	else
 		state.panel_open = false
 		state.panel_open_by_monitor = {}
+		state.return_label = nil
 	end
 	return true
 end
@@ -444,6 +445,7 @@ local function close_panel(state: KeyboardLayoutState): boolean
 	end
 	state.panel_open = false
 	state.panel_open_by_monitor = {}
+	state.return_label = nil
 	return true
 end
 
@@ -468,6 +470,7 @@ local function sync_toggle_panel(state: KeyboardLayoutState, monitor: string?): 
 	else
 		state.panel_open = false
 		state.panel_open_by_monitor = {}
+		state.return_label = nil
 	end
 	return true
 end
@@ -617,6 +620,7 @@ function M.init(ctx: InitCtx): KeyboardLayoutState
 		},
 		panel_open = false,
 		panel_open_by_monitor = {},
+		return_label = nil,
 		xkb_fingerprint = "",
 		fcitx5_fingerprint = "",
 		destroyed = false,
@@ -667,6 +671,7 @@ function M.render_bar(state: KeyboardLayoutState, monitor_ctx: MonitorCtx): View
 		state.panel_open = true
 	elseif was_any_open and not any_open then
 		state.panel_open = false
+		state.return_label = nil
 	end
 
 	return Panel.render_bar(state, monitor_ctx)
@@ -693,19 +698,24 @@ function M.on_key(state: KeyboardLayoutState, key_event: ModalKeyEvent): boolean
 	local raw: any = key_event
 	local key: string? = if type(raw) == "table" and type(raw.key) == "string" then raw.key else nil
 	if key == "Escape" or key == "Esc" then
+		if state.return_label ~= nil then
+			return false
+		end
 		close_panel(state)
 		return true
 	end
 	return false
 end
 
-function M.on_action(state: KeyboardLayoutState, action_id: string, payload: JsonValue)
+function M.on_action(state: KeyboardLayoutState, action_id: string, payload: JsonValue): boolean?
 	if state.destroyed then
-		return
+		return false
 	end
 	local raw: any = payload
 
-	if action_id == "cycle" or action_id == "cycle_primary" then
+	if action_id == "key" then
+		return M.on_key(state, raw)
+	elseif action_id == "cycle" or action_id == "cycle_primary" then
 		cycle_primary(state)
 	elseif action_id == "cycle_xkb" then
 		cycle_xkb(state)
@@ -727,6 +737,10 @@ function M.on_action(state: KeyboardLayoutState, action_id: string, payload: Jso
 		else
 			sync_toggle_panel(state, extract_monitor(raw))
 		end
+	elseif action_id == "opened_from" then
+		state.return_label = if type(raw) == "table" and type(raw.label) == "string" and raw.label ~= ""
+			then raw.label
+			else nil
 	elseif action_id == "select_xkb_layout" or action_id == "set_layout" then
 		local idx = parse_non_negative_int(raw)
 		if idx ~= nil then
@@ -738,6 +752,7 @@ function M.on_action(state: KeyboardLayoutState, action_id: string, payload: Jso
 			select_fcitx5_im(state, name)
 		end
 	end
+	return false
 end
 
 function M.on_event(state: KeyboardLayoutState, topic: string, payload: JsonValue): boolean?

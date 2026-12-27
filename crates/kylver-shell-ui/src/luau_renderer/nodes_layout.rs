@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_kit::panel_ui::{
-    PanelGlyph, panel_hero_styled, panel_section_header_styled, panel_separator,
-};
+use kylver_kit::panel_ui::{PanelGlyph, panel_hero_styled, panel_separator, scale_text_style};
 use kylver_luau::{ScrollAxis, ViewNode};
 use rune::el::ScrollSpec;
-use rune::{El, col, el, row};
+use rune::{El, TextStyle, col, el, row, spacer, text};
 
 use super::{
     LuauHostTarget, NodeRenderCtx, finite_non_neg, finite_or, node_props, render_node_inner,
-    resolve_named_icon,
+    resolve_color, resolve_named_icon,
 };
 
 // Custom controls such as picker cards have no text label field. Use their
@@ -158,6 +156,29 @@ pub(super) fn grid<S: LuauHostTarget>(
     render.apply::<S>(grid_col)
 }
 
+fn section_header_el(
+    (key, title): (&str, &str),
+    color: rune::Color,
+    trailing: Option<El>,
+    font_scale: f32,
+) -> El {
+    let header = row()
+        .key(key)
+        .w_full()
+        .py(2.0)
+        .items_center()
+        .child(
+            text(title.to_ascii_uppercase())
+                .font(scale_text_style(
+                    TextStyle::new(10.5, 600.0).tracking(0.6),
+                    font_scale,
+                ))
+                .color(color),
+        )
+        .child(spacer());
+    trailing.into_iter().fold(header, El::child)
+}
+
 pub(super) fn heading<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNode) -> El {
     let NodeRenderCtx { ctx, path, .. } = render;
     let look = ctx.look;
@@ -190,7 +211,7 @@ pub(super) fn heading<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewN
             render.apply::<S>(hero)
         }
         ViewNode::SectionHeader {
-            props: _,
+            props,
             title,
             trailing,
         } => {
@@ -198,8 +219,17 @@ pub(super) fn heading<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewN
             let trailing_el = trailing
                 .as_deref()
                 .map(|t| render_node_inner::<S>(t, ctx, &format!("{path}.trailing")));
-            let header =
-                panel_section_header_styled(&key, title, trailing_el, look, ctx.panel_style);
+            let color = props
+                .style
+                .color
+                .as_deref()
+                .map_or(look.kit.c.text_muted, |tok| resolve_color(tok, look));
+            let header = section_header_el(
+                (&key, title),
+                color,
+                trailing_el,
+                ctx.panel_style.font_scale,
+            );
             render.apply::<S>(header)
         }
         ViewNode::Separator { props: _, vertical } => {

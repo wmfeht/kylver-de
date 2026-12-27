@@ -280,7 +280,8 @@ fn summarize_widget(ext_id: &str, node: &ViewNode, snapshot: &ShellSnapshot) -> 
         }
         "kylver.bluetooth" => summarize_bluetooth(snapshot),
         "kylver.monitor" => summarize_monitor(snapshot),
-        "kylver.keyboard-layout" => format_effective_input_method(snapshot),
+        "kylver.keyboard-layout" => format_effective_input_method(snapshot)
+            .or_else(|| first_text(node).filter(|s| !s.trim().is_empty())),
         _ => first_text(node).filter(|s| !s.trim().is_empty()),
     }
 }
@@ -318,9 +319,15 @@ fn summarize_monitor(snapshot: &ShellSnapshot) -> Option<String> {
 fn format_effective_input_method(snapshot: &ShellSnapshot) -> Option<String> {
     let fcitx = &snapshot.fcitx5;
     if fcitx.available && fcitx.is_ime_active {
-        let display = ime_display_name(fcitx.active_im.trim());
+        let active = fcitx.active_im.trim();
+        let display = ime_display_name(active);
         let short = fcitx.short_label.trim();
-        let label = format_ime_label(&display, short);
+        let fallback_glyph = if short.is_empty() {
+            ime_short_glyph(active)
+        } else {
+            short
+        };
+        let label = format_ime_label(&display, fallback_glyph);
         if label.is_some() {
             return label;
         }
@@ -335,6 +342,17 @@ fn format_effective_input_method(snapshot: &ShellSnapshot) -> Option<String> {
     (!code.is_empty()).then(|| code.to_owned())
 }
 
+fn ime_short_glyph(im_name: &str) -> &'static str {
+    match im_name.trim().to_ascii_lowercase().as_str() {
+        "mozc" | "anthy" | "kkc" | "skk" => "あ",
+        "hangul" => "한",
+        "pinyin" | "libpinyin" | "rime" | "shuangpin" | "wubi" | "wbx" => "拼",
+        "chewing" | "bopomofo" => "注",
+        "cangjie5" | "cangjie" | "cangjie3" | "quick5" | "quick3" => "倉",
+        _ => "",
+    }
+}
+
 fn format_ime_label(display: &str, short: &str) -> Option<String> {
     match (display, short) {
         ("", "") => None,
@@ -346,25 +364,31 @@ fn format_ime_label(display: &str, short: &str) -> Option<String> {
 }
 
 fn ime_display_name(im_name: &str) -> String {
-    let lower = im_name.trim().to_ascii_lowercase();
+    let trimmed = im_name.trim();
+    let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        "mozc" => "Mozc",
-        "anthy" => "Anthy",
-        "kkc" => "KKC",
-        "skk" => "SKK",
-        "hangul" => "Hangul",
-        "pinyin" | "libpinyin" => "Pinyin",
-        "rime" => "Rime",
-        "shuangpin" => "Shuangpin",
-        "wubi" | "wbx" => "Wubi",
-        "chewing" => "Chewing",
-        "bopomofo" => "Bopomofo",
-        "cangjie5" | "cangjie" | "cangjie3" => "Cangjie",
-        "quick5" | "quick3" => "Quick",
-        "" => "",
-        other => other,
+        "mozc" => "Mozc".to_owned(),
+        "anthy" => "Anthy".to_owned(),
+        "kkc" => "KKC".to_owned(),
+        "skk" => "SKK".to_owned(),
+        "hangul" => "Hangul".to_owned(),
+        "pinyin" | "libpinyin" => "Pinyin".to_owned(),
+        "rime" => "Rime".to_owned(),
+        "shuangpin" => "Shuangpin".to_owned(),
+        "wubi" | "wbx" => "Wubi".to_owned(),
+        "chewing" => "Chewing".to_owned(),
+        "bopomofo" => "Bopomofo".to_owned(),
+        "cangjie5" | "cangjie" | "cangjie3" => "Cangjie".to_owned(),
+        "quick5" | "quick3" => "Quick".to_owned(),
+        "" => String::new(),
+        _ => {
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
     }
-    .to_owned()
 }
 
 fn summarize_media(snapshot: &ShellSnapshot) -> Option<String> {
@@ -468,6 +492,31 @@ mod tests {
 
         snap.fcitx5.is_ime_active = false;
         assert_eq!(format_effective_input_method(&snap).as_deref(), Some("DE"));
+
+        snap.fcitx5.is_ime_active = true;
+        snap.fcitx5.short_label.clear();
+        assert_eq!(
+            format_effective_input_method(&snap).as_deref(),
+            Some("Mozc あ")
+        );
+
+        snap.fcitx5.active_im = "hangul".to_owned();
+        assert_eq!(
+            format_effective_input_method(&snap).as_deref(),
+            Some("Hangul 한")
+        );
+
+        snap.fcitx5.active_im = "chewing".to_owned();
+        assert_eq!(
+            format_effective_input_method(&snap).as_deref(),
+            Some("Chewing 注")
+        );
+
+        snap.fcitx5.active_im = "customim".to_owned();
+        assert_eq!(
+            format_effective_input_method(&snap).as_deref(),
+            Some("Customim")
+        );
     }
 
     #[test]

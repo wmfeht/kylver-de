@@ -51,6 +51,7 @@ export type KeyboardLayoutState = {
 	fcitx5: Fcitx5StateData,
 	panel_open: boolean,
 	panel_open_by_monitor: { [string]: boolean },
+	return_label: string?,
 	xkb_fingerprint: string,
 	fcitx5_fingerprint: string,
 	destroyed: boolean,
@@ -403,37 +404,55 @@ end
 
 function Panel.render(state: KeyboardLayoutState, panel_ctx: PanelCtx): ViewNode
 	local width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 260
-	local resolved = Panel.resolve_indicator(state)
-	local hero_trailing: ViewNode? = nil
-	if resolved.label ~= "" then
-		hero_trailing = ui.box({
-			key = "kbd-hero-badge",
-			padding = { v = 3, h = 8 },
-			radius = 6,
-			bg = if resolved.ime_active then "accent.bg" else "surface.elevated",
-			align = "center",
-			justify = "center",
-		}, {
-			ui.text(resolved.label, {
-				key = "kbd-hero-badge-text",
-				font_size = 11,
-				font_weight = "semibold",
-				color = if resolved.ime_active then "accent" else "text.primary",
-			}),
-		})
-	end
-
 	local body_children: { ViewNode } = {}
 
-	-- Section 1: Keyboard Layouts (XKB)
-	table.insert(
-		body_children,
-		ui.section_header({
-			key = "kbd-xkb-header",
-			title = "Keyboard Layouts",
-		})
-	)
+	-- Section 1: Input Methods (Fcitx5) — shown first when available with configured IMs.
+	if state.fcitx5.available and #state.fcitx5.input_methods > 0 then
+		local im_rows: { ViewNode } = {}
+		for _, im in ipairs(state.fcitx5.input_methods) do
+			local display_name = Panel.im_display_name(im.name, im.layout)
+			local short_badge = Panel.ime_short_label(im.name, im.short_label)
+			local is_active = (im.name == state.fcitx5.active_im)
 
+			table.insert(
+				im_rows,
+				ui.menu_row({
+					key = "kbd-fcitx5-row:" .. im.name,
+					label = display_name,
+					trailing_text = if short_badge ~= "" then short_badge else nil,
+					checked = is_active,
+					color = if is_active and not im.is_keyboard then "accent" else nil,
+					on_press = ui.action("select_fcitx5_im", { name = im.name }),
+				})
+			)
+		end
+		table.insert(
+			body_children,
+			ui.col({
+				key = "kbd-fcitx5-section",
+				gap = 4,
+			}, {
+				ui.section_header({
+					key = "kbd-fcitx5-header",
+					title = "Input Methods",
+					color = "text.base",
+					padding = { v = 2, h = 10 },
+					trailing = ui.text("Fcitx5", {
+						key = "kbd-fcitx5-source",
+						font_size = 10.5,
+						color = "text.base",
+					}),
+				}),
+				ui.col({
+					key = "kbd-fcitx5-group",
+					gap = 3,
+				}, im_rows),
+			})
+		)
+	end
+
+	-- Section 2: Keyboard Layouts (XKB)
+	local xkb_rows: { ViewNode } = {}
 	if #state.xkb.layouts > 0 then
 		for _, entry in ipairs(state.xkb.layouts) do
 			local label = if entry.name ~= ""
@@ -451,13 +470,11 @@ function Panel.render(state: KeyboardLayoutState, panel_ctx: PanelCtx): ViewNode
 				subtitle = if entry.code ~= ""
 					then string.format("%s (%s)", entry.code, entry.variant)
 					else entry.variant
-			elseif entry.code ~= "" and string.lower(entry.code) ~= string.lower(label) then
-				subtitle = entry.code
 			end
 			local is_active = (entry.index == state.xkb.active_index)
 
 			table.insert(
-				body_children,
+				xkb_rows,
 				ui.menu_row({
 					key = "kbd-xkb-row:" .. tostring(entry.index),
 					label = label,
@@ -476,7 +493,7 @@ function Panel.render(state: KeyboardLayoutState, panel_ctx: PanelCtx): ViewNode
 			then Panel.trim(state.xkb.active_short_code)
 			else Panel.short_code_for_xkb(state.xkb.active_name, nil)
 		table.insert(
-			body_children,
+			xkb_rows,
 			ui.menu_row({
 				key = "kbd-xkb-row:active",
 				label = active_label,
@@ -487,7 +504,7 @@ function Panel.render(state: KeyboardLayoutState, panel_ctx: PanelCtx): ViewNode
 		)
 	else
 		table.insert(
-			body_children,
+			xkb_rows,
 			ui.text("No keyboard layouts configured", {
 				key = "kbd-xkb-empty",
 				font_size = 12,
@@ -495,58 +512,60 @@ function Panel.render(state: KeyboardLayoutState, panel_ctx: PanelCtx): ViewNode
 			})
 		)
 	end
-
-	-- Section 2: Input Methods (Fcitx5) — shown only when available with configured IMs.
-	if state.fcitx5.available and #state.fcitx5.input_methods > 0 then
-		table.insert(body_children, ui.separator({ key = "kbd-fcitx5-sep" }))
-		table.insert(
-			body_children,
+	table.insert(
+		body_children,
+		ui.col({
+			key = "kbd-xkb-section",
+			gap = 4,
+		}, {
 			ui.section_header({
-				key = "kbd-fcitx5-header",
-				title = "Input Methods (Fcitx5)",
-			})
-		)
-
-		for _, im in ipairs(state.fcitx5.input_methods) do
-			local display_name = Panel.im_display_name(im.name, im.layout)
-			local short_badge = Panel.ime_short_label(im.name, im.short_label)
-			local is_active = (im.name == state.fcitx5.active_im)
-			local subtitle: string? = if im.name ~= "" and string.lower(im.name) ~= string.lower(display_name)
-				then im.name
-				else nil
-
-			table.insert(
-				body_children,
-				ui.menu_row({
-					key = "kbd-fcitx5-row:" .. im.name,
-					label = display_name,
-					subtitle = subtitle,
-					trailing_text = if short_badge ~= "" then short_badge else nil,
-					checked = is_active,
-					color = if is_active and not im.is_keyboard then "accent" else nil,
-					on_press = ui.action("select_fcitx5_im", { name = im.name }),
-				})
-			)
-		end
-	end
+				key = "kbd-xkb-header",
+				title = "Keyboard Layouts",
+				color = "text.base",
+				padding = { v = 2, h = 10 },
+				trailing = ui.text("XKB", {
+					key = "kbd-xkb-source",
+					font_size = 10.5,
+					color = "text.base",
+				}),
+			}),
+			ui.col({
+				key = "kbd-xkb-group",
+				gap = 3,
+			}, xkb_rows),
+		})
+	)
 
 	-- Let the popup viewport measure the complete list and scroll only on overflow.
 	return ui.col({
 		key = EXT_ID .. ".panel",
 		width = width,
-		padding = 12,
-		gap = 8,
+		padding = { bottom = 2 },
+		gap = 10,
 	}, {
-		ui.panel_hero({
-			key = EXT_ID .. ".hero",
-			icon = "󰌌",
-			title = "Keyboard Layout",
-			subtitle = if resolved.name ~= "" then resolved.name else "No layout configured",
-			trailing = hero_trailing,
+		ui.row({
+			key = EXT_ID .. ".header",
+			align = "center",
+			gap = 8,
+			padding = { v = 2, h = 10 },
+		}, {
+			ui.icon({
+				key = "kbd-header-icon",
+				name = "keyboard",
+				size = 16,
+				color = "accent",
+			}),
+			ui.text("Keyboard layout", {
+				key = "kbd-header-title",
+				font_size = 13.5,
+				font_weight = "bold",
+				color = "text.strong",
+			}),
 		}),
+		ui.separator({ key = "kbd-header-sep" }),
 		ui.col({
 			key = EXT_ID .. ".sources",
-			gap = 6,
+			gap = 12,
 		}, body_children),
 	})
 end
