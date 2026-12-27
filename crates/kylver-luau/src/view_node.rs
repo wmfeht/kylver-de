@@ -826,6 +826,8 @@ pub enum ViewNode {
         tick: Option<f32>,
         #[serde(default)]
         pulsing: bool,
+        #[serde(default)]
+        striped: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height: Option<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

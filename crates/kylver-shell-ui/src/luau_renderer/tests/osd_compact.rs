@@ -117,3 +117,35 @@ fn osd_bounds_custom_glyph_and_progress_text() {
         assert!(left >= x && left + width <= x + w);
     }
 }
+
+#[test]
+fn osd_muted_fits_narrow_and_scaled_without_overlap() {
+    let event = json!({
+        "icon": "volume",
+        "label": "Volume",
+        "percent": 100,
+        "muted": true,
+    });
+    let wide = render_osd(1440, 1.0, event.clone());
+    let wide_label = readout_rect(&wide, "Muted");
+    let wide_saved = readout_rect(&wide, "Saved: 100%");
+    assert!(
+        wide_label[0] + wide_label[2] < wide_saved[0],
+        "wide label {wide_label:?} overlaps saved {wide_saved:?}"
+    );
+    assert_contained(&wide, 1440.0, "Saved: 100%");
+
+    let narrow = render_osd(240, 1.25, event);
+    let [px, py, pw, ph] = part(&narrow, "pill");
+    assert!(px >= 16.0 && px + pw <= 224.0, "pill: {px}..{}", px + pw);
+    let label = part(&narrow, "label");
+    let saved = part(&narrow, "percent");
+    assert!(
+        label[0] + label[2] <= saved[0] + 0.1,
+        "narrow label {label:?} overlaps saved {saved:?}"
+    );
+    let progress = part(&narrow, "progress");
+    assert!(progress[0] >= px && progress[0] + progress[2] <= px + pw);
+    assert!(progress[1] >= py && progress[1] + progress[3] <= py + ph);
+    assert!(label[1] + label[3] <= progress[1]);
+}

@@ -151,6 +151,7 @@ fn hostile_tree() -> ViewNode {
                 fraction: f32::NAN,
                 tick: Some(f32::INFINITY),
                 pulsing: true,
+                striped: false,
                 height: Some(f32::NAN),
                 color: None,
                 track_color: None,

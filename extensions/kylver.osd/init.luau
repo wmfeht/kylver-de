@@ -15,6 +15,8 @@ local PILL_PADDING = 18
 local PILL_GAP = 12
 local TRACK_MIN = 28
 local TRACK_WIDTH = 148
+local MUTED_CARD_WIDTH = 356
+local MUTED_ICON_SIZE = 18
 
 type OsdConfig = {
 	timeout_ms: number,
@@ -52,6 +54,7 @@ type OsdState = {
 	visible: boolean,
 	icon_key: string,
 	glyph: string,
+	explicit_glyph: boolean,
 	label: string,
 	has_progress: boolean,
 	percent: number,
@@ -127,6 +130,21 @@ local function update_domain(tracker: DomainTracker, available: boolean, fingerp
 	return true
 end
 
+local function is_volume_icon_key(key: string): boolean
+	return key == "volume"
+		or key == "volume-low"
+		or key == "volume-medium"
+		or key == "volume-high"
+		or key == "volume-muted"
+		or key == "volume-mute"
+		or key == "muted"
+		or key == "mute"
+end
+
+local function is_mic_icon_key(key: string): boolean
+	return key == "mic" or key == "microphone" or key == "mic-muted" or key == "mic-off"
+end
+
 local function is_muted_icon_key(key: string): boolean
 	return key == "volume-muted"
 		or key == "volume-mute"
@@ -148,7 +166,7 @@ local function resolve_glyph(
 	end
 	local lower = string.lower(icon_name)
 	if lower == "volume" then
-		if muted or (has_progress and percent <= 0) then
+		if muted then
 			return "󰖁"
 		elseif has_progress and percent <= 33 then
 			return "󰕿"
@@ -175,7 +193,7 @@ local function resolve_glyph(
 	if icon_name ~= "" then
 		return icon_name
 	end
-	if muted or (has_progress and percent <= 0) then
+	if muted then
 		return "󰖁"
 	elseif has_progress and percent <= 33 then
 		return "󰕿"
@@ -303,6 +321,14 @@ local function show_osd(state: OsdState, raw_payload: any, default_icon: string?
 
 	local icon_key = string.lower(icon_name)
 	local muted = if type(payload.muted) == "boolean" then payload.muted else is_muted_icon_key(icon_key)
+	if muted then
+		local lower_label = string.lower(label)
+		if is_volume_icon_key(icon_key) and (lower_label == "" or lower_label == "volume") then
+			label = "Muted"
+		elseif is_mic_icon_key(icon_key) and (lower_label == "" or lower_label == "microphone") then
+			label = "Mic Muted"
+		end
+	end
 	local glyph = resolve_glyph(icon_name, explicit_glyph, has_progress, percent, muted)
 
 	local timeout_raw = parse_number(payload.timeout_ms)
@@ -318,6 +344,7 @@ local function show_osd(state: OsdState, raw_payload: any, default_icon: string?
 	local was_visible = state.visible
 	state.icon_key = icon_key
 	state.glyph = glyph
+	state.explicit_glyph = explicit_glyph ~= ""
 	state.label = label
 	state.has_progress = has_progress
 	state.percent = percent
@@ -827,6 +854,7 @@ function M.init(ctx: InitCtx): OsdState
 		visible = false,
 		icon_key = "",
 		glyph = "󰕾",
+		explicit_glyph = false,
 		label = "",
 		has_progress = false,
 		percent = 0,
@@ -982,6 +1010,129 @@ function M.destroy(state: OsdState)
 	cancel_dismiss_timer(state)
 end
 
+local function build_muted_icon(state: OsdState, font_scale: number): ViewNode
+	local size = MUTED_ICON_SIZE * font_scale
+	if not state.explicit_glyph then
+		if is_volume_icon_key(state.icon_key) or state.icon_key == "" then
+			return ui.icon({
+				key = "osd-icon",
+				name = "volume-x",
+				size = size,
+				color = "text.strong",
+			})
+		elseif is_mic_icon_key(state.icon_key) then
+			return ui.icon({
+				key = "osd-icon",
+				name = "mic-off",
+				size = size,
+				color = "text.strong",
+			})
+		end
+	end
+	return ui.text(state.glyph, {
+		key = "osd-icon",
+		color = "text.strong",
+		font_size = 18,
+		width = 20 * font_scale,
+		align = "center",
+		ellipsize = true,
+	})
+end
+
+local function render_muted_osd(
+	state: OsdState,
+	available: number,
+	font_scale: number,
+	reduce_motion: boolean
+): ViewNode
+	local card_width = math.min(available, MUTED_CARD_WIDTH * font_scale)
+	local inner = math.max(0, card_width - 2 * PILL_PADDING)
+	local saved_text = if state.progress_text ~= ""
+		then state.progress_text
+		else string.format("Saved: %d%%", state.percent)
+	local icon_size = math.min(MUTED_ICON_SIZE * font_scale, inner)
+	local header_gap = math.min(10 * font_scale, inner)
+	local label_text = if state.label ~= "" then state.label else "Muted"
+	local max_text_space = math.max(0, inner - icon_size - header_gap - PILL_GAP)
+
+	local header_row = ui.row({
+		width = inner,
+		gap = PILL_GAP,
+		align = "center",
+	}, {
+		ui.row({
+			flex = 1,
+			min_width = 0,
+			gap = header_gap,
+			align = "center",
+		}, {
+			build_muted_icon(state, font_scale),
+			ui.text(label_text, {
+				key = "osd-label",
+				color = "text.strong",
+				font_size = 14,
+				font_weight = "semibold",
+				flex = 1,
+				min_width = 0,
+				max_width = max_text_space,
+				ellipsize = true,
+			}),
+		}),
+		ui.text(saved_text, {
+			key = "osd-percent",
+			color = "text.base",
+			font_size = 13,
+			font_weight = "normal",
+			max_width = max_text_space,
+			align = "right",
+			ellipsize = true,
+		}),
+	})
+
+	local track_row = ui.row({
+		width = inner,
+		align = "center",
+	}, {
+		ui.progress({
+			key = "osd-progress",
+			fraction = math.clamp(state.percent / 100, 0, 1),
+			striped = true,
+			flex = 1,
+			min_width = 0,
+			height = 6,
+			color = "text.base",
+			track_color = "border.base",
+			radius = 3,
+		}),
+	})
+
+	return ui.col({
+		key = "osd-pill",
+		width = card_width,
+		max_width = available,
+		bg = "popup.bg",
+		border_color = "border.base",
+		border_width = 1,
+		radius = 12,
+		padding = { v = 14, h = PILL_PADDING },
+		gap = 12,
+		align = "stretch",
+		surface_effects = "panel",
+		motion = if reduce_motion then "none" else "snap",
+		transition = if not reduce_motion
+			then {
+				opacity = 0.0,
+				offset_y = 12,
+				enter_spring = "snap",
+				exit_spring = "snap",
+			}
+			else nil,
+	}, {
+		header_row,
+		track_row,
+	})
+end
+
 function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 	if not state.visible then
 		return nil
@@ -996,6 +1147,25 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 	local reduce_motion: boolean = overlay_ctx.reduce_motion == true
 	local font_scale = math.clamp(overlay_ctx.font_scale, 0.5, 2.5)
 	local available = math.max(0, screen_w - 2 * SCREEN_MARGIN)
+
+	if state.has_progress and state.muted then
+		return ui.col({
+			key = "osd-overlay-root",
+			width = screen_w,
+			height = screen_h,
+			align = "center",
+			justify = "end",
+			padding = {
+				bottom = state.config.bottom_margin,
+				left = SCREEN_MARGIN,
+				right = SCREEN_MARGIN,
+			},
+		}, {
+			ui.spacer(),
+			render_muted_osd(state, available, font_scale, reduce_motion),
+		})
+	end
+
 	local inner = math.max(0, available - 2 * PILL_PADDING)
 	local icon_width = math.min(24 * font_scale, inner)
 	local readout_width = math.min(

@@ -7,9 +7,13 @@ use std::time::{Duration, Instant};
 use kylver_core::night_light::{MAX_NIGHT_LIGHT_TEMP_K as MAX_K, MIN_NIGHT_LIGHT_TEMP_K as MIN_K};
 use kylver_luau::{
     ExtensionCapability, ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge, HostResult,
-    OverlayCtx, ServiceDomain, UiCommand, ViewNode,
+    IconSource, OverlayCtx, ServiceDomain, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
+
+#[path = "ext_kylver_osd_tests/muted.rs"]
+mod muted;
+use muted::assert_muted_card;
 
 enum Startup {
     Offline,
@@ -297,10 +301,15 @@ fn assert_pill_parts(
 fn assert_meter(tree: &ViewNode, expected_label: &str, meter: Option<(&str, &str)>) {
     match meter {
         Some((readout, want_bar_color)) => {
-            let Some(ViewNode::Progress { color, .. }) = find_node_by_key(tree, "osd-progress")
+            let Some(ViewNode::Progress { color, striped, .. }) =
+                find_node_by_key(tree, "osd-progress")
             else {
                 panic!("expected Progress bar for `{expected_label}`");
             };
+            assert!(
+                !*striped,
+                "audible progress bar must stay solid for `{expected_label}`"
+            );
             assert_eq!(
                 color.as_deref(),
                 Some(want_bar_color),
@@ -565,12 +574,7 @@ fn check_speaker(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
     let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected muted volume pill");
     };
-    assert_pill_parts(
-        &tree,
-        ("󰖁", "Muted"),
-        "popup.border",
-        Some(("125%", "muted")),
-    );
+    assert_muted_card(&tree, ("volume-x", "Muted"), "Saved: 125%", 1.0);
     assert_auto_dismisses(mgr, ctx);
 }
 
@@ -584,12 +588,7 @@ fn check_microphone(mgr: &mut ExtensionManager, ctx: &OverlayCtx) {
     let Some(tree) = mgr.render_hud("kylver.osd", ctx) else {
         panic!("expected mic muted pill");
     };
-    assert_pill_parts(
-        &tree,
-        ("󰍭", "Mic Muted"),
-        "popup.border",
-        Some(("75%", "muted")),
-    );
+    assert_muted_card(&tree, ("mic-off", "Mic Muted"), "Saved: 75%", 0.75);
     assert_auto_dismisses(mgr, ctx);
 
     assert_updates(
