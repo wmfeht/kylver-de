@@ -37,6 +37,7 @@ pub(super) fn button<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
             key: &key,
             label,
             icon: icon.as_deref(),
+            icon_size: render.props.style.font_size,
             variant: *variant,
             disabled: *disabled,
             active: *active,
@@ -54,9 +55,20 @@ struct ButtonSpec<'a> {
     key: &'a str,
     label: &'a str,
     icon: Option<&'a str>,
+    icon_size: Option<f32>,
     variant: ButtonVariant,
     disabled: bool,
     active: bool,
+}
+
+fn button_icon_size(requested: Option<f32>, icon_only: bool, default: f32) -> f32 {
+    if !icon_only {
+        return default;
+    }
+    match requested {
+        Some(size) if size.is_finite() && size > 0.0 => size.clamp(8.0, 48.0),
+        _ => default,
+    }
 }
 
 fn custom_action_colors(
@@ -89,6 +101,7 @@ fn build_button(
                 key: spec.key,
                 label: spec.label,
                 icon: spec.icon,
+                icon_size: spec.icon_size,
                 disabled: spec.disabled,
                 active: spec.active,
             };
@@ -170,7 +183,8 @@ fn styled_action_button(
         .press_fill(mix_rgb(bg, look.bg_base, 0.18))
         .press_scale(0.98);
     if let Some(g) = spec.icon {
-        btn = btn.child(render_inline_glyph(g, 15.0, fg));
+        let size = button_icon_size(spec.icon_size, icon_only, 15.0);
+        btn = btn.child(render_inline_glyph(g, size, fg));
     }
     if !icon_only {
         btn = btn.child(
@@ -200,6 +214,7 @@ struct CompactButton<'a> {
     key: &'a str,
     label: &'a str,
     icon: Option<&'a str>,
+    icon_size: Option<f32>,
     disabled: bool,
     active: bool,
 }
@@ -266,7 +281,9 @@ impl CompactButton<'_> {
             el = el.fill(look.fill.highlight);
         }
         if let Some(g) = self.icon {
-            el = el.child(render_inline_glyph(g, icon_size, fg));
+            let icon_only = self.label.is_empty();
+            let size = button_icon_size(self.icon_size, icon_only, icon_size);
+            el = el.child(render_inline_glyph(g, size, fg));
         }
         if !self.label.is_empty() {
             el = el.child(

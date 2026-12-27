@@ -273,6 +273,28 @@ fn panel_aligns_inline_seek_row_and_source_rows_and_falls_back_when_narrow() {
     let scaled_total = element(&scaled, "luau:kylver.media:media-seek-total");
     assert!(scaled_elapsed.rect[0] + scaled_elapsed.rect[2] <= scaled_slider.rect[0]);
     assert!(scaled_slider.rect[0] + scaled_slider.rect[2] <= scaled_total.rect[0]);
+
+    let mut narrow = media(FixtureProfile::Rich, BarEdge::Top, (200.0, 720.0));
+    let mut config = narrow.hub().snapshot().config;
+    config.bar.layout = Some(BarLayoutConfig {
+        left: Vec::new(),
+        center_begin: Vec::new(),
+        center: vec!["kylver.media".to_owned()],
+        center_end: Vec::new(),
+        right: Vec::new(),
+    });
+    narrow.hub().set_config(config);
+    narrow.settle();
+    assert!(narrow.click_key(BUTTON));
+    narrow.settle();
+    let stacked = narrow.elements();
+    let stacked_slider = element(&stacked, "luau:kylver.media:media-seek-slider");
+    let stacked_elapsed = element(&stacked, "luau:kylver.media:media-seek-elapsed");
+    let stacked_total = element(&stacked, "luau:kylver.media:media-seek-total");
+    let _timestamps = element(&stacked, "luau:kylver.media:media-seek-timestamps");
+    assert!(stacked_slider.rect[1] + stacked_slider.rect[3] <= stacked_elapsed.rect[1]);
+    assert!((v_center(stacked_elapsed) - v_center(stacked_total)).abs() <= 0.5);
+    assert!(stacked_elapsed.rect[0] + stacked_elapsed.rect[2] <= stacked_total.rect[0]);
 }
 
 #[test]

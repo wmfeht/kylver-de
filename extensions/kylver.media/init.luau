@@ -167,7 +167,7 @@ local function format_bar_label(player: MediaPlayer): string
 	local title = Panel.trim(player.title)
 	local artist = Panel.trim(player.artist)
 	if title ~= "" and artist ~= "" then
-		return title .. "  ·  " .. artist
+		return title .. " · " .. artist
 	elseif title ~= "" then
 		return title
 	else
@@ -735,6 +735,11 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 		else 30
 	local fg_color = if mon_open then "text.accent" else "bar.fg"
 
+	local bar_pos = if type(raw_ctx) == "table" and type(raw_ctx.bar_position) == "string"
+		then raw_ctx.bar_position
+		else "top"
+	local indicator_y = if bar_pos == "bottom" then 2 else -2
+
 	-- Put spacing on the children so even a collapsed anchor can shrink the hit region to zero.
 	local props: ContainerProps = {
 		flex = 1,
@@ -744,6 +749,9 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 		gap = 6,
 		radius = 4,
 		bg = if mon_open then "fill.highlight" elseif state.hovered then "hover" else nil,
+		shadow = if mon_open
+			then { x = 0, y = indicator_y, blur = 0, spread = 0, color = "border.accent", inset = true }
+			else nil,
 	}
 	set_bar_props(props, player, mon)
 	return ui.row(props, {

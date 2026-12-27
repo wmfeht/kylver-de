@@ -123,6 +123,10 @@ impl DetailedRow<'_> {
         }
     }
 
+    fn shows_accent_bar(&self) -> bool {
+        self.checked && self.subtitle.is_some_and(|s| !s.is_empty())
+    }
+
     const fn is_highlighted(&self) -> bool {
         self.checked && !self.danger && !self.disabled
     }
@@ -166,11 +170,7 @@ impl DetailedRow<'_> {
 
     fn content(&self, ctx: &RenderViewCtx<'_>, key: &str, trailing: Option<&str>) -> El {
         let fg = self.foreground(ctx.look);
-        let accent_w = if self.checked && self.subtitle.is_some() {
-            3.0
-        } else {
-            0.0
-        };
+        let accent_w = if self.shows_accent_bar() { 3.0 } else { 0.0 };
         let mut content = row()
             .grow(1.0)
             .min_w(0.0)
@@ -195,7 +195,7 @@ impl DetailedRow<'_> {
     fn element(&self, ctx: &RenderViewCtx<'_>, key: &str, trailing_owned: Option<String>) -> El {
         let look = ctx.look;
         let row_radius = resolve_panel_radius(look.round(6.0), ctx.panel_style.corner_radius);
-        let show_accent_bar = self.checked && self.subtitle.is_some();
+        let show_accent_bar = self.shows_accent_bar();
         let hover = if self.danger {
             look.kit.c.danger.bg
         } else {
