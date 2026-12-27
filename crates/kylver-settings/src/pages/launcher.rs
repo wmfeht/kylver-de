@@ -1,23 +1,33 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_services::{MAX_RECENT_LIMIT, assign_pin_shortcut_slots, pin_slot_shortcut};
-use rune::{Color, Cursor, Drag, El, Phase, Tx, col, el, row, text};
+use kylver_services::MAX_RECENT_LIMIT;
+use rune::{Color, El, col, row, text};
 
 use crate::controls::{
-    BadgeTone, Range, action_button, badge_pill, body_font, focus_parent_if_collapsed, group_card,
-    icon_button, keyed_number_stepper, option_row, row_desc_font, section_heading, slider_field_el,
-    switch_row,
+    BadgeTone, action_button, badge_pill, body_font, group_card, option_row, row_desc_font,
+    section_heading, switch_row,
 };
-use crate::host::PinnedItemSummary;
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, ParentDependency, SearchResult, stepper_focus_key};
 use crate::state::{SettingsPage, SettingsState};
 
 mod drag;
+mod layout;
+mod pins;
+mod stepper;
 
 pub use drag::{
     ActivePinnedItemDrag, PIN_DRAG_ACTIVATE_THRESHOLD_PX, PinDropTarget, PinnedItemDragState,
+};
+pub use layout::apply_menu_backdrop_dim;
+use layout::{layout_section, search_results_section};
+pub use pins::{
+    PIN_FILTER_EDIT_KEY, pin_move_down_key, pin_move_up_key, pin_shortcut_slots, pinned_move_bounds,
+};
+use pins::{
+    PINNED_ITEMS_META, pinned_item_matches, pinned_items_footer, pinned_items_heading,
+    pinned_items_section,
 };
 
 pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels backdrop dim dimming scrim darken calculator math run program direct arguments command runner prefix confirm power safety history clear command-history.json pins.toml pin unpin reorder move drag reload providers apps desktop";
@@ -25,32 +35,32 @@ pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top in
 const OPEN_WINDOWS_META: SearchMeta = SearchMeta::new(
     "launcher-show-open-windows",
     "Show open windows",
-    "Include live compositor windows in launcher search results for fast window switching.",
-    "launcher show open windows search switch",
+    "",
+    "launcher show open windows search results switch include live compositor",
 );
 const RECENT_FILES_META: SearchMeta = SearchMeta::new(
     "launcher-max-recent",
     "Max recent files",
-    "Maximum recently used files indexed from recently-used.xbel (0\u{2013}50).",
-    "launcher max recent files history count",
+    "Index up to 50 recently used files.",
+    "launcher max recent files search results history count recently-used.xbel 0-50",
 );
 const AUTO_INSET_META: SearchMeta = SearchMeta::new(
     "launcher-top-inset-auto",
     "Automatic top inset from bar",
-    "Compute launcher top clearance automatically from the active status bar height.",
-    "launcher automatic top inset bar height",
+    "Use the bar height. Turn this off to edit your saved inset.",
+    "launcher automatic top inset bar height clearance",
 );
 const CUSTOM_INSET_META: SearchMeta = SearchMeta::new(
     "launcher-top-inset-custom",
     "Custom top inset",
-    "Manual vertical clearance below the top monitor edge when Auto inset is off (0\u{2013}120 px).",
-    "launcher custom top inset pixels offset margin",
+    "Distance from the top of the screen (0\u{2013}120 px).",
+    "launcher custom top inset pixels offset margin vertical clearance 120 px",
 );
 const MENU_DIM_META: SearchMeta = SearchMeta::new(
     "menu-backdrop-dim",
     "Menu backdrop dimming",
-    "Dimming scrim intensity behind the launcher overlay (0\u{2013}100%).",
-    "launcher menu backdrop dimming scrim darken overlay",
+    "",
+    "launcher menu backdrop dimming scrim darken overlay intensity 0-100",
 );
 const CALCULATOR_META: SearchMeta = SearchMeta::new(
     "launcher-enable-calculator",
@@ -75,12 +85,6 @@ const CLEAR_HISTORY_META: SearchMeta = SearchMeta::new(
     "Saved run history",
     "Stores up to 100 recently run program lines (arguments, terminal mode, run count, and last-run time) in command-history.json. Clearing removes all entries immediately.",
     "launcher clear saved run command runner history reset command-history.json",
-);
-const PINNED_ITEMS_META: SearchMeta = SearchMeta::new(
-    "launcher-pinned-items",
-    "Pinned items",
-    "Manage pinned items in pins.toml: pin, unpin, reorder, move, drag shortcuts and apps.",
-    "pinned items pins.toml pin unpin reorder move drag shortcuts apps launcher",
 );
 const RELOAD_PROVIDERS_META: SearchMeta = SearchMeta::new(
     "launcher-reload",
@@ -119,21 +123,6 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
         .any(|item| pinned_item_matches(item, query))
 }
 
-fn pinned_item_matches(item: &PinnedItemSummary, query: &SearchQuery) -> bool {
-    let status = if item.available {
-        ""
-    } else {
-        "unavailable unresolved"
-    };
-    let original = item.original_label.as_deref().unwrap_or("");
-    query.matches_fields(&[&item.id, &item.label, original, status])
-}
-
-#[must_use]
-pub fn pin_shortcut_slots(items: &[PinnedItemSummary]) -> Vec<Option<u8>> {
-    assign_pin_shortcut_slots(items.iter().map(|item| item.available))
-}
-
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
@@ -142,14 +131,23 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let mut out = Vec::new();
     let mut first = true;
 
-    if let Some(card) = layout_section(state, look, &query) {
-        out.push(section_heading(
-            look,
-            "LAUNCHER LAYOUT & POSITIONING",
-            first,
-        ));
+    if let Some(card) = search_results_section(state, look, &query) {
+        out.push(section_heading(look, "SEARCH RESULTS", first));
         first = false;
         out.push(card);
+    }
+
+    if let Some(card) = layout_section(state, look, &query) {
+        out.push(section_heading(look, "LAYOUT & APPEARANCE", first));
+        first = false;
+        out.push(card);
+    }
+
+    if let Some(card) = pinned_items_section(state, look, &query, menu_layer) {
+        out.push(pinned_items_heading(state, look, first));
+        first = false;
+        out.push(card);
+        out.push(pinned_items_footer(look));
     }
 
     if let Some(card) = providers_safety_section(state, look, &query) {
@@ -160,12 +158,6 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
 
     if let Some(card) = provider_diagnostics_section(state, look) {
         out.push(section_heading(look, "PROVIDER DIAGNOSTICS", first));
-        first = false;
-        out.push(card);
-    }
-
-    if let Some(card) = pinned_items_section(state, look, &query, menu_layer) {
-        out.push(section_heading(look, "PINNED ITEMS (pins.toml)", first));
         first = false;
         out.push(card);
     }
@@ -208,7 +200,7 @@ fn push_layout_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<S
     if OPEN_WINDOWS_META.matches(query) {
         hits.push(launcher_hit(
             OPEN_WINDOWS_META,
-            "Launcher \u{00B7} Layout",
+            "Launcher \u{00B7} Search Results",
             on_off(cfg.show_open_windows).to_owned(),
             "settings-switch-launcher-show-open-windows",
         ));
@@ -216,7 +208,7 @@ fn push_layout_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<S
     if RECENT_FILES_META.matches(query) {
         hits.push(launcher_hit(
             RECENT_FILES_META,
-            "Launcher \u{00B7} Layout",
+            "Launcher \u{00B7} Search Results",
             cfg.max_recent.to_string(),
             &stepper_focus_key(
                 "launcher-max-recent",
@@ -308,124 +300,6 @@ fn push_provider_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec
     }
 }
 
-fn layout_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
-    let mut rows = Vec::new();
-    let cfg = &state.shell_config.launcher;
-
-    if OPEN_WINDOWS_META.matches(query) {
-        rows.push(Some(open_windows_row(look, cfg.show_open_windows)));
-    }
-    if RECENT_FILES_META.matches(query) {
-        rows.push(Some(recent_files_row(look, cfg.max_recent)));
-    }
-    if AUTO_INSET_META.matches(query) || CUSTOM_INSET_META.matches(query) {
-        rows.push(Some(auto_inset_row(look, cfg.top_inset_auto)));
-    }
-    if !cfg.top_inset_auto && CUSTOM_INSET_META.matches(query) {
-        rows.push(Some(custom_inset_row(state)));
-    }
-    if MENU_DIM_META.matches(query) {
-        rows.push(Some(menu_dimming_row(state)));
-    }
-    group_card(look, rows)
-}
-
-pub fn apply_menu_backdrop_dim(state: &mut SettingsState, percent: f64, _tx: &mut Tx) {
-    let dim = (percent.round().clamp(0.0, 100.0)) as u8;
-    state.update_shell_config(|cfg| cfg.launcher.backdrop_dim = dim);
-}
-
-fn menu_dimming_row(state: &SettingsState) -> El {
-    let look = &state.look;
-    let slider = slider_field_el(
-        state,
-        look,
-        "launcher-menu-backdrop-dim",
-        MENU_DIM_META.label,
-        |s| &s.menu_backdrop_dim,
-        |s| &mut s.menu_backdrop_dim,
-        &[],
-        false,
-        apply_menu_backdrop_dim,
-    );
-    option_row(look, MENU_DIM_META.row_spec(), slider)
-}
-
-fn open_windows_row(look: &KylverLook, show_open_windows: bool) -> El {
-    switch_row(
-        look,
-        OPEN_WINDOWS_META.row_spec(),
-        show_open_windows,
-        |s, on, _| {
-            s.update_shell_config(|shell| shell.launcher.show_open_windows = on);
-        },
-    )
-}
-
-fn recent_files_row(look: &KylverLook, max_recent: usize) -> El {
-    let ctrl = keyed_number_stepper(
-        look,
-        "launcher-max-recent".to_owned(),
-        "Max recent files".to_owned(),
-        max_recent as f64,
-        Range::new(0.0, MAX_RECENT_LIMIT as f64, 1.0),
-        "",
-        false,
-        |s, v, _| {
-            let count = (v.round().max(0.0) as usize).min(MAX_RECENT_LIMIT);
-            s.update_shell_config(|shell| shell.launcher.max_recent = count);
-        },
-    );
-    option_row(look, RECENT_FILES_META.row_spec(), ctrl)
-}
-
-fn auto_inset_row(look: &KylverLook, top_inset_auto: bool) -> El {
-    switch_row(
-        look,
-        AUTO_INSET_META.row_spec(),
-        top_inset_auto,
-        |s, auto, tx| {
-            s.update_shell_config(|shell| shell.launcher.top_inset_auto = auto);
-            if auto {
-                let _ = focus_parent_if_collapsed(
-                    tx,
-                    "settings-switch-launcher-top-inset-auto",
-                    &["launcher-top-inset-px"],
-                );
-            }
-        },
-    )
-}
-
-fn custom_inset_row(state: &SettingsState) -> El {
-    let look = &state.look;
-    let cfg = &state.shell_config.launcher;
-    let disabled = cfg.top_inset_auto;
-    let control = keyed_number_stepper(
-        look,
-        "launcher-top-inset-px".to_owned(),
-        "Custom top inset".to_owned(),
-        f64::from(cfg.top_inset_px),
-        Range::new(0.0, CUSTOM_INSET_MAX_PX, 1.0),
-        "px",
-        disabled,
-        |s, v, _| {
-            s.update_shell_config(|shell| {
-                shell.launcher.top_inset_auto = false;
-                shell.launcher.top_inset_px = v.clamp(0.0, CUSTOM_INSET_MAX_PX) as f32;
-            });
-        },
-    );
-    let description = if disabled {
-        "Requires Automatic top inset from bar to be turned off (0\u{2013}120 px)."
-    } else {
-        CUSTOM_INSET_META.description
-    };
-    let mut spec = CUSTOM_INSET_META.row_spec().indented().disabled(disabled);
-    spec.description = description;
-    option_row(look, spec, control)
-}
-
 struct DiagnosticRowSpec {
     key: String,
     icon: IconName,
@@ -507,409 +381,6 @@ fn provider_diagnostics_section(state: &SettingsState, look: &KylverLook) -> Opt
         )));
     }
     group_card(look, rows)
-}
-
-fn pinned_items_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    query: &SearchQuery,
-    menu_layer: &mut Vec<El>,
-) -> Option<El> {
-    let generic_match = PINNED_ITEMS_META.matches(query);
-    let slots = pin_shortcut_slots(&state.pinned_items);
-    let matching: Vec<(usize, &PinnedItemSummary, Option<u8>)> = state
-        .pinned_items
-        .iter()
-        .zip(slots)
-        .enumerate()
-        .filter(|(_, (item, _))| generic_match || pinned_item_matches(item, query))
-        .map(|(idx, (item, slot))| (idx, item, slot))
-        .collect();
-
-    if !generic_match && matching.is_empty() {
-        return None;
-    }
-
-    let rows = if matching.is_empty() {
-        vec![Some(empty_pins_row(look))]
-    } else {
-        pinned_item_rows(state, look, &matching, generic_match)
-    };
-
-    if let Some(active) = state.pinned_item_drag.active.as_ref()
-        && active.dragging
-    {
-        menu_layer.push(drag::drag_ghost_overlay(look, active));
-    }
-
-    group_card(look, rows)
-}
-
-fn empty_pins_row(look: &KylverLook) -> El {
-    row().w_full().px(18.0).py(14.0).child(
-        text("No pinned items yet. Use Pin, right-click, or Menu / Shift+F10 in Start Menu to pin an app.")
-            .font(row_desc_font(look))
-            .color(look.kit.c.text_muted),
-    )
-}
-
-fn pinned_item_rows(
-    state: &SettingsState,
-    look: &KylverLook,
-    matching: &[(usize, &PinnedItemSummary, Option<u8>)],
-    drag_enabled: bool,
-) -> Vec<Option<El>> {
-    let active_drag = state.pinned_item_drag.active.as_ref();
-    let is_any_dragging = active_drag.is_some_and(|a| a.dragging);
-    let effective_target =
-        active_drag.and_then(|a| a.is_effective_drop().then_some(a.drop_target.as_ref()?));
-
-    matching
-        .iter()
-        .map(|&(idx, item, shortcut_slot)| {
-            let (can_up, can_down) = pinned_move_bounds(&state.pinned_items, idx);
-            let is_this_dragging =
-                is_any_dragging && active_drag.is_some_and(|a| a.item_id == item.id);
-            let drop_after =
-                effective_target.and_then(|t| (t.target_id == item.id).then_some(t.after));
-            Some(pinned_item_row(
-                look,
-                PinRowSpec {
-                    item,
-                    shortcut_slot,
-                    can_up,
-                    can_down,
-                    drag_enabled,
-                    is_this_dragging,
-                    is_any_dragging,
-                    drop_after,
-                },
-            ))
-        })
-        .collect()
-}
-
-#[must_use]
-pub fn pinned_move_bounds(items: &[PinnedItemSummary], idx: usize) -> (bool, bool) {
-    let Some(item) = items.get(idx) else {
-        return (false, false);
-    };
-    match item.folder_id.as_deref() {
-        Some(fid) => {
-            let can_up = idx > 0 && items[idx - 1].folder_id.as_deref() == Some(fid);
-            let can_down =
-                idx + 1 < items.len() && items[idx + 1].folder_id.as_deref() == Some(fid);
-            (can_up, can_down)
-        }
-        None => (idx > 0, idx + 1 < items.len()),
-    }
-}
-
-pub fn pin_move_up_key(id: &str) -> String {
-    format!("launcher-pin-move-up-{id}")
-}
-
-pub fn pin_move_down_key(id: &str) -> String {
-    format!("launcher-pin-move-down-{id}")
-}
-
-struct PinRowSpec<'a> {
-    item: &'a PinnedItemSummary,
-    shortcut_slot: Option<u8>,
-    can_up: bool,
-    can_down: bool,
-    drag_enabled: bool,
-    is_this_dragging: bool,
-    is_any_dragging: bool,
-    drop_after: Option<bool>,
-}
-
-fn pinned_item_row(look: &KylverLook, spec: PinRowSpec<'_>) -> El {
-    let kit = &look.kit;
-    let c = &kit.c;
-    let id = spec.item.id.clone();
-
-    let mut item_row = row()
-        .key(format!("launcher-pin-{id}"))
-        .w_full()
-        .pl(12.0)
-        .pr(18.0)
-        .py(4.0)
-        .gap(8.0)
-        .items_center()
-        .fill(if spec.is_this_dragging {
-            kit.alpha(c.bg_accent, 0.08)
-        } else {
-            Color::TRANSPARENT
-        });
-
-    if spec.drag_enabled {
-        item_row =
-            item_row.on_layout_tx(move |s: &mut SettingsState, rect: [f32; 4], tx: &mut Tx| {
-                if !s.record_pinned_item_row_rect(&id, rect) {
-                    tx.live_only();
-                }
-            });
-    }
-
-    item_row = item_row.child(pin_drag_handle(look, &spec));
-    item_row = append_pin_badges(item_row, look, &spec);
-    item_row = append_pin_actions(item_row, look, &spec);
-
-    if spec.is_this_dragging {
-        item_row = item_row.layer_opacity(0.45);
-    }
-    if let Some(after) = spec.drop_after {
-        item_row = item_row.child(drag::drop_insertion_indicator(look, !after));
-    }
-    item_row
-}
-
-fn append_pin_badges(mut item_row: El, look: &KylverLook, spec: &PinRowSpec<'_>) -> El {
-    if let Some(folder_name) = &spec.item.folder_name {
-        item_row = item_row.child(badge_pill(look, folder_name.clone(), BadgeTone::Muted));
-    }
-    if !spec.item.available {
-        item_row = item_row.child(badge_pill(look, "Unavailable", BadgeTone::Warning));
-    } else if let Some(shortcut) = spec.shortcut_slot.and_then(pin_slot_shortcut) {
-        item_row = item_row.child(badge_pill(look, shortcut, BadgeTone::Muted));
-    } else {
-        item_row = item_row.child(badge_pill(look, "Off-shelf", BadgeTone::Warning));
-    }
-    item_row
-}
-
-fn append_pin_actions(item_row: El, look: &KylverLook, spec: &PinRowSpec<'_>) -> El {
-    let label = &spec.item.label;
-    let id_up = spec.item.id.clone();
-    let id_down = spec.item.id.clone();
-    let id_unpin = spec.item.id.clone();
-    item_row
-        .child(icon_button(
-            look,
-            pin_move_up_key(&id_up),
-            format!("Move {label} up"),
-            IconName::ChevronUp,
-            !spec.can_up,
-            move |s, tx| s.move_pinned_item(&id_up, -1, Some(tx)),
-        ))
-        .child(icon_button(
-            look,
-            pin_move_down_key(&id_down),
-            format!("Move {label} down"),
-            IconName::ChevronDown,
-            !spec.can_down,
-            move |s, tx| s.move_pinned_item(&id_down, 1, Some(tx)),
-        ))
-        .child(icon_button(
-            look,
-            format!("launcher-unpin-{id_unpin}"),
-            format!("Unpin {label}"),
-            IconName::Close,
-            false,
-            move |s, _| s.unpin_launcher_item(&id_unpin),
-        ))
-}
-
-struct PinDragSource {
-    id: String,
-    label: String,
-    folder_id: Option<String>,
-}
-
-impl PinDragSource {
-    fn handle(&self, s: &mut SettingsState, d: &mut Drag, tx: &mut Tx) {
-        match d.phase {
-            Phase::Down => {
-                let grab_offset = [d.start_x.clamp(12.0, 120.0), d.start_y.clamp(8.0, 28.0)];
-                let ghost_width = s
-                    .pinned_item_drag
-                    .row_rect(&self.id)
-                    .map_or(d.w + 48.0, |r| r[2] * 0.65);
-                let start_window = d.window_point();
-                s.begin_pinned_item_drag(ActivePinnedItemDrag {
-                    item_id: self.id.clone(),
-                    label: self.label.clone(),
-                    folder_id: self.folder_id.clone(),
-                    start_window,
-                    pointer_window: start_window,
-                    grab_offset,
-                    ghost_width,
-                    dragging: false,
-                    drop_target: None,
-                });
-            }
-            Phase::Move => {
-                if s.pinned_item_drag.active_item_id() != Some(&self.id) {
-                    tx.live_only();
-                    return;
-                }
-                if !s.update_pinned_item_drag(d.window_point()) {
-                    tx.live_only();
-                }
-            }
-            Phase::Up => {
-                if s.pinned_item_drag.active_item_id() != Some(&self.id) {
-                    tx.live_only();
-                    return;
-                }
-                let _ = s.finish_pinned_item_drag(d.window_point(), d.cancelled());
-            }
-        }
-    }
-}
-
-enum PinGlyphTarget {
-    Emoji(String),
-    Icon(kylver_kit::icons::AppIconSpec),
-}
-
-fn pin_glyph_target(item: &PinnedItemSummary) -> PinGlyphTarget {
-    let override_icon = item
-        .icon_override
-        .as_deref()
-        .and_then(kylver_services::AppIconOverride::parse);
-    if let Some(kylver_services::AppIconOverride::Emoji(emoji)) = override_icon {
-        return PinGlyphTarget::Emoji(emoji);
-    }
-    if let Some(kylver_services::AppIconOverride::Glyph(id)) = override_icon
-        && let Some(name) = IconName::from_id(&id)
-    {
-        return PinGlyphTarget::Icon(kylver_kit::icons::AppIconSpec::new(name));
-    }
-    let app_id = item.id.strip_prefix("apps.").unwrap_or(&item.id);
-    let label = item.original_label.as_deref().unwrap_or(&item.label);
-    PinGlyphTarget::Icon(kylver_kit::icons::resolve_app_icon(
-        &item.id, app_id, label, false, false, false,
-    ))
-}
-
-fn resolved_pin_glyph(look: &KylverLook, item: &PinnedItemSummary, tint: Color) -> El {
-    match pin_glyph_target(item) {
-        PinGlyphTarget::Emoji(emoji) => text(emoji).font(body_font(look)),
-        PinGlyphTarget::Icon(spec) => kylver_kit::icons::render_icon(spec.art, 14.0, tint),
-    }
-}
-
-fn pin_handle_icon(look: &KylverLook, item: &PinnedItemSummary) -> Option<El> {
-    let override_icon = item
-        .icon_override
-        .as_deref()
-        .and_then(kylver_services::AppIconOverride::parse);
-    let override_color = item
-        .color_override
-        .as_deref()
-        .and_then(kylver_services::AppColorValue::parse)
-        .map(|value| {
-            let [r, g, b] = value.to_rgb();
-            kylver_kit::to_rune_color(kylver_tokens::Rgba::from_rgb8(r, g, b))
-        });
-    if override_icon.is_none() && override_color.is_none() {
-        return None;
-    }
-    let kit = &look.kit;
-    let tint = override_color.unwrap_or(kit.c.icon_accent);
-    let bg = kit.alpha(tint, 0.18);
-    let glyph = resolved_pin_glyph(look, item, tint);
-    Some(
-        el().size(24.0, 24.0)
-            .center()
-            .radius(look.round(5.0))
-            .fill(bg)
-            .a11y_hidden()
-            .child(glyph),
-    )
-}
-
-fn pin_drag_handle(look: &KylverLook, spec: &PinRowSpec<'_>) -> El {
-    let c = &look.kit.c;
-    let item = spec.item;
-    let icon = if spec.drag_enabled {
-        IconName::GripVertical
-    } else {
-        IconName::Pin
-    };
-    let icon_color = if spec.is_this_dragging {
-        c.icon_accent
-    } else {
-        c.text_muted
-    };
-    let mut handle = row()
-        .key(format!("launcher-pin-drag-{}", item.id))
-        .grow(1.0)
-        .min_w(0.0)
-        .px(6.0)
-        .py(8.0)
-        .gap(10.0)
-        .items_center()
-        .radius(look.round(6.0))
-        .child(
-            el().size(18.0, 22.0)
-                .center()
-                .a11y_hidden()
-                .child(look.icon_el(icon, 15.0, icon_color)),
-        );
-    if let Some(badge) = pin_handle_icon(look, item) {
-        handle = handle.child(badge);
-    }
-    handle = handle.child(pin_handle_caption(look, item));
-
-    if spec.drag_enabled {
-        let source = PinDragSource {
-            id: item.id.clone(),
-            label: item.label.clone(),
-            folder_id: item.folder_id.clone(),
-        };
-        handle = handle
-            .role("button")
-            .label(format!("Drag {} to reorder pinned items", item.label))
-            .cursor(if spec.is_this_dragging {
-                Cursor::Grabbing
-            } else {
-                Cursor::Grab
-            })
-            .hover(if spec.is_any_dragging {
-                Color::TRANSPARENT
-            } else {
-                c.hover
-            })
-            .on_drag(move |s: &mut SettingsState, d: &mut Drag, tx: &mut Tx| {
-                source.handle(s, d, tx);
-            });
-    }
-    handle
-}
-
-fn pin_handle_caption(look: &KylverLook, item: &PinnedItemSummary) -> El {
-    let c = &look.kit.c;
-    let label_color = if item.available {
-        c.text_base
-    } else {
-        c.text_muted
-    };
-    let subtitle = match (item.available, item.original_label.as_deref()) {
-        (true, Some(orig)) if !orig.is_empty() && orig != item.label => {
-            format!("{orig} · {}", item.id)
-        }
-        (true, _) => item.id.clone(),
-        (false, _) => format!("{} · Unavailable", item.id),
-    };
-    col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(
-            text(item.label.clone())
-                .font(body_font(look))
-                .color(label_color)
-                .truncate(),
-        )
-        .child(
-            text(subtitle)
-                .font(row_desc_font(look))
-                .color(c.text_muted)
-                .truncate(),
-        )
 }
 
 fn providers_safety_section(
@@ -1029,8 +500,9 @@ mod tests {
     use kylver_shell_core::CpuPanelRuntime;
     use rune::FontSmoothing;
 
+    use super::pins::{PinGlyphTarget, pin_glyph_target};
     use super::*;
-    use crate::host::{InMemorySettingsHost, KylverSettingsHost};
+    use crate::host::{InMemorySettingsHost, KylverSettingsHost, PinnedItemSummary};
     use crate::state::{SettingsPage, SettingsState};
     use crate::{APP_ID, SETTINGS_HEIGHT, SETTINGS_WIDTH, view};
 
