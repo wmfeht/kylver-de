@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use kylver_kit::panel_ui::{PanelStyle, panel_card_frame_with_effects};
+use kylver_kit::panel_ui::PanelStyle;
 use kylver_luau::{ExtensionManager, PanelCtx};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::ServiceSlice;
@@ -16,10 +16,14 @@ use rune::{Cx, El, Key, KeyEvent, Tx, el};
 
 mod hud;
 mod layout;
+mod overflow_return;
 pub use hud::LuauHudSurface;
 use layout::PanelLayout;
 #[cfg(test)]
 use layout::compute_panel_vertical_bounds;
+use overflow_return::{
+    ReturnLink, mount_panel_card, pop_overflow_return, render_overflow_return_link,
+};
 
 use crate::bar::overflow::{
     BAR_OVERFLOW_OWNER_ID, BarOverflowRegistry, OverflowKeyCtx, OverflowPanelCtx,
@@ -147,6 +151,69 @@ impl LuauPanelSurface {
 }
 
 impl LuauPanelSurface {
+    fn pop_return_popout(&self, dispatcher: &ShellDispatcher) -> bool {
+        pop_overflow_return(&self.extensions, &self.popups, dispatcher)
+    }
+
+    fn return_overflow_label(&self) -> Option<&'static str> {
+        let popups = self
+            .popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (popups.return_popout_owner() == Some(BAR_OVERFLOW_OWNER_ID)).then_some("More Bar Items")
+    }
+
+    fn dispatch_panel_key(&self, key: &KeyEvent) -> Option<(String, (bool, Option<String>))> {
+        let owner = self
+            .popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_popout_owner()
+            .map(str::to_owned)?;
+        let handle = crate::luau_renderer::try_extension_handle(&self.extensions, &owner)
+            .ok()
+            .flatten()?;
+        let res = handle
+            .try_dispatch_key_with_reveal(key_event_to_json(key))
+            .ok()?;
+        Some((owner, res))
+    }
+
+    fn handle_fallback_key(&self, key: &KeyEvent, dispatcher: &ShellDispatcher) -> bool {
+        if key.key == Key::Escape {
+            if !self.pop_return_popout(dispatcher) {
+                dispatcher.dispatch(ShellAction::DismissPopout);
+            }
+            return true;
+        }
+        key.key == Key::Left && self.pop_return_popout(dispatcher)
+    }
+
+    fn card_children(
+        &self,
+        (card_key, return_label): (&str, Option<&str>),
+        (body, layout): (El, &PanelLayout),
+        (look, panel_style): (&kylver_kit::look::KylverLook, PanelStyle),
+    ) -> Vec<El> {
+        let viewport = layout.viewport(card_key, body, look);
+        match return_label {
+            Some(label) => vec![
+                render_overflow_return_link(
+                    Arc::clone(&self.extensions),
+                    Arc::clone(&self.popups),
+                    self.dispatcher.clone(),
+                    ReturnLink {
+                        label,
+                        look,
+                        panel_style,
+                    },
+                ),
+                viewport,
+            ],
+            None => vec![viewport],
+        }
+    }
+
     fn cycle_panel(&self, forward: bool) -> bool {
         let mut popups = self
             .popups
@@ -365,23 +432,22 @@ impl ShellComponent for LuauPanelSurface {
         if owner.as_deref() == Some(BAR_OVERFLOW_OWNER_ID) {
             return self.handle_overflow_key(ctx, key, (tx, dispatcher));
         }
-        if key.key == Key::Escape {
-            dispatcher.dispatch(ShellAction::DismissPopout);
-            return true;
-        }
         if key.key == Key::Tab && self.cycle_panel(!key.mods.shift) {
             dispatcher.dispatch(ShellAction::RequestRedraw);
             return true;
         }
-
-        if let Some(ext_id) = owner
-            && let Ok(Some(h)) =
-                crate::luau_renderer::try_extension_handle(&self.extensions, &ext_id)
-            && matches!(
-                h.try_dispatch_action("key", key_event_to_json(key)),
-                Ok(true)
-            )
-        {
+        let dispatch = self.dispatch_panel_key(key);
+        if let Some((ext_id, (true, reveal))) = dispatch {
+            if let Some(target) = reveal {
+                tx.scroll_into_view(format!("luau:{ext_id}:{target}"));
+            }
+            dispatcher.dispatch(ShellAction::RequestRedraw);
+            return true;
+        }
+        if self.handle_fallback_key(key, dispatcher) {
+            return true;
+        }
+        if dispatch.is_some() {
             dispatcher.dispatch(ShellAction::RequestRedraw);
             return true;
         }
@@ -389,11 +455,16 @@ impl ShellComponent for LuauPanelSurface {
     }
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
-        let Some((owner_id, content_panel_id, layout)) = self.active_panel(ctx) else {
+        let Some((owner_id, content_panel_id, mut layout)) = self.active_panel(ctx) else {
             return self.empty_panel(ctx);
         };
         let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
+        let return_label = self.return_overflow_label();
+        if return_label.is_some() {
+            layout.inner_max_height =
+                (layout.inner_max_height - (28.0 * panel_style.font_scale + 6.0)).max(0.0);
+        }
         let Some(body) =
             self.render_body(ctx, &look, (&owner_id, content_panel_id.clone(), &layout))
         else {
@@ -402,50 +473,17 @@ impl ShellComponent for LuauPanelSurface {
         let popout_key = PopoutKey::new(owner_id.clone(), content_panel_id);
         let card_key = popout_key.card_key();
         self.set_rendered_popout(Some(popout_key));
-        let (pad_v, pad_l, pad_r) = layout.card_padding();
-        let card = panel_card_frame_with_effects(
-            &format!("luau-panel-card:{card_key}"),
-            &owner_id,
-            layout.outer_width,
-            panel_style.corner_radius,
-            1.0,
-            &look,
-            Some(&look.effects),
-            [layout.viewport(&card_key, body, &look)],
+        let card_children = self.card_children(
+            (&card_key, return_label),
+            (body, &layout),
+            (&look, panel_style),
+        );
+        mount_panel_card(
+            (&card_key, &owner_id),
+            &layout,
+            (&look, panel_style),
+            card_children,
         )
-        .pt(pad_v)
-        .pr(pad_r)
-        .pb(pad_v)
-        .pl(pad_l)
-        .motion(rune::Spring::NONE)
-        .max_h(layout.available_outer_height)
-        .on_background_press(|_host: &mut ComponentHost| {});
-
-        let backdrop = el()
-            .key("luau-panel-backdrop")
-            .label("Dismiss panel")
-            .w_full()
-            .h_full()
-            .on_press(|host: &mut ComponentHost| {
-                host.dispatch(ShellAction::DismissPopout);
-            });
-
-        let position = rune::col()
-            .key(format!("luau-panel-pos:{card_key}"))
-            .motion(rune::Spring::NONE)
-            .absolute(layout.card_x, layout.card_y)
-            .w(layout.outer_width);
-        // Short content must still end one gap above the bottom bar.
-        let position = if layout.bottom_aligned {
-            position.h(layout.available_outer_height).justify_end()
-        } else {
-            position
-        };
-        el().key("luau-panel-root")
-            .w_full()
-            .h_full()
-            .child(backdrop)
-            .child(position.child(card))
     }
 
     fn has_custom_input_region(&self) -> bool {

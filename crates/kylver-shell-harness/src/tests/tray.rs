@@ -221,3 +221,224 @@ fn sparse_short_bar_keeps_pins_and_all_drawer_items_at_larger_scales() {
         assert_names(&harness, &["Discord", "OBS Studio", "Dropbox"]);
     }
 }
+
+fn find_text_present(harness: &HeadlessHarness, needle: &str) -> bool {
+    harness
+        .elements()
+        .into_iter()
+        .filter(|el| !el.exiting)
+        .any(|el| el.text.as_deref() == Some(needle))
+}
+
+fn open_dropbox_pause_one_hour(harness: &mut HeadlessHarness) {
+    let expands = keys(harness, "tray-manage-expand:");
+    let dropbox = expands
+        .iter()
+        .find(|k| k.ends_with("/dropbox"))
+        .expect("dropbox expand button")
+        .clone();
+    assert!(harness.click_key(&dropbox));
+    harness.advance(Duration::from_millis(200));
+    harness.press_key(Key::Down);
+    harness.press_key(Key::Right);
+    harness.press_key(Key::Down);
+    harness.advance(Duration::from_millis(200));
+}
+
+#[test]
+fn nested_submenu_focus_return_and_footer_hints() {
+    let mut harness = bar(BarEdge::Top, 720.0);
+    assert!(harness.click_key(CHEVRON));
+    harness.advance(Duration::from_millis(300));
+    open_dropbox_pause_one_hour(&mut harness);
+
+    assert!(find_text_present(&harness, "Open Dropbox folder"));
+    assert!(find_text_present(&harness, "Pause syncing"));
+    assert!(find_text_present(&harness, "30 minutes"));
+    assert!(find_text_present(&harness, "1 hour"));
+    assert!(find_text_present(&harness, "Until tomorrow"));
+    assert!(find_text_present(&harness, "Esc"));
+    assert!(find_text_present(&harness, "Dropbox"));
+
+    // Esc returns one level from the duration submenu to Dropbox menu.
+    harness.press_key(Key::Escape);
+    harness.advance(Duration::from_millis(200));
+    assert!(!find_text_present(&harness, "1 hour"));
+    assert!(find_text_present(&harness, "Pause syncing"));
+    assert!(find_text_present(&harness, "System Tray"));
+    assert_eq!(harness.telemetry()["active_popout"], "kylver.tray");
+
+    // Right re-enters submenu; Left returns one level cleanly.
+    harness.press_key(Key::Right);
+    harness.advance(Duration::from_millis(200));
+    assert!(find_text_present(&harness, "1 hour"));
+    harness.press_key(Key::Left);
+    harness.advance(Duration::from_millis(200));
+    assert!(!find_text_present(&harness, "1 hour"));
+    assert!(find_text_present(&harness, "Pause syncing"));
+
+    // Second Left collapses Dropbox back to System Tray root.
+    harness.press_key(Key::Left);
+    harness.advance(Duration::from_millis(200));
+    assert!(!find_text_present(&harness, "Pause syncing"));
+    assert!(find_text_present(&harness, "Close"));
+    assert_eq!(harness.telemetry()["active_popout"], "kylver.tray");
+
+    // Esc at root dismisses popout.
+    harness.press_key(Key::Escape);
+    harness.advance(Duration::from_millis(200));
+    assert!(harness.telemetry()["active_popout"].is_null());
+}
+
+#[test]
+fn overflow_tray_nested_menu_returns_to_more_bar_items_and_dismisses() {
+    let mut cfg = config(BarEdge::Top, 720.0);
+    cfg.viewport_size = (800.0, 720.0);
+    let mut harness = HeadlessHarness::new(cfg).expect("overflow tray bar");
+    harness.settle();
+    assert!(harness.click_key("bar-overflow-btn"));
+    harness.settle();
+    assert_eq!(harness.telemetry()["active_popout"], "kylver.bar-overflow");
+
+    assert!(harness.click_key("bar-overflow-item:kylver.tray"));
+    harness.settle();
+    assert_eq!(harness.telemetry()["active_popout"], "kylver.tray");
+    assert!(
+        harness
+            .elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("luau-panel-return-overflow"))
+    );
+    assert!(find_text_present(&harness, "More Bar Items"));
+
+    open_dropbox_pause_one_hour(&mut harness);
+    assert!(find_text_present(&harness, "1 hour"));
+
+    harness.press_key(Key::Escape);
+    harness.advance(Duration::from_millis(200));
+    assert!(!find_text_present(&harness, "1 hour"));
+    assert!(find_text_present(&harness, "Pause syncing"));
+
+    harness.press_key(Key::Left);
+    harness.advance(Duration::from_millis(200));
+    assert!(!find_text_present(&harness, "Pause syncing"));
+    assert_eq!(harness.telemetry()["active_popout"], "kylver.tray");
+    assert!(find_text_present(&harness, "More Bar Items"));
+
+    // Escape at root returns to More Bar Items, then Escape again closes.
+    harness.press_key(Key::Escape);
+    harness.settle();
+    assert_eq!(harness.telemetry()["active_popout"], "kylver.bar-overflow");
+
+    harness.press_key(Key::Escape);
+    harness.settle();
+    assert!(harness.telemetry()["active_popout"].is_null());
+}
+
+#[test]
+fn short_output_keeps_footer_visible_and_scaled_text_fits() {
+    for (height, font_size) in [(360.0, 12.0), (420.0, 15.0)] {
+        let mut harness = bar(BarEdge::Top, height);
+        harness.hub().set_text_size(font_size).expect("text size");
+        harness.settle();
+        assert!(harness.click_key(CHEVRON));
+        harness.advance(Duration::from_millis(300));
+        open_dropbox_pause_one_hour(&mut harness);
+
+        let footer_key = keys(&harness, "tray-manage-footer")
+            .into_iter()
+            .find(|k| k.ends_with("tray-manage-footer"))
+            .expect("footer row");
+        let [_, fy, _, fh] = harness.element_rect(&footer_key).expect("footer rect");
+        assert!(
+            fy + fh <= height,
+            "height={height} font={font_size}: footer bottom {} exceeds {height}",
+            fy + fh
+        );
+    }
+}
+
+fn measure_max_contrast(png: &[u8], rect: [f32; 4]) -> f32 {
+    let image = image::load_from_memory(png).expect("decode PNG").to_rgb8();
+    let (x, y, w, h) = (
+        rect[0].max(0.0).ceil() as u32,
+        rect[1].max(0.0).ceil() as u32,
+        rect[2].max(1.0) as u32,
+        rect[3].max(1.0) as u32,
+    );
+    let x1 = (x + w).min(image.width().saturating_sub(1));
+    let y1 = (y + h).min(image.height().saturating_sub(1));
+    let pixel = |px, py| {
+        let [r, g, b] = image.get_pixel(px, py).0;
+        kylver_tokens::Rgba::from_rgb8(r, g, b)
+    };
+    let bg = pixel(x.min(x1), y.min(y1));
+    let mut best = 0.0_f32;
+    for row in y..=y1 {
+        for col in x..=x1 {
+            best = best.max(pixel(col, row).contrast_ratio(bg));
+        }
+    }
+    best
+}
+
+fn render_overflow_submenu(theme_toml: &str) -> (Vec<u8>, HeadlessHarness) {
+    let mut cfg = config(BarEdge::Top, 720.0);
+    cfg.viewport_size = (800.0, 720.0);
+    let mut harness = HeadlessHarness::new(cfg).expect("overflow tray bar");
+    harness
+        .hub()
+        .apply_theme_toml(theme_toml)
+        .expect("apply theme");
+    harness.settle();
+    assert!(harness.click_key("bar-overflow-btn"));
+    harness.settle();
+    assert!(harness.click_key("bar-overflow-item:kylver.tray"));
+    harness.settle();
+    open_dropbox_pause_one_hour(&mut harness);
+    harness.settle();
+    let png = harness.render_software_png().expect("render submenu png");
+    (png, harness)
+}
+
+#[test]
+fn nested_submenu_renders_rounded_and_square_styles_with_aa_contrast() {
+    let snap_dir = std::env::var_os("KYLVER_SNAP_DIR").map(PathBuf::from);
+    let rounded_toml =
+        "roundness = 1.0\n[typography]\nsans = \"Inter\"\nmono = \"JetBrainsMono Nerd Font\"\n";
+    let square_toml = "roundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nmono = \"FiraCode Nerd Font Propo\"\n";
+
+    let (rounded_png, rounded_h) = render_overflow_submenu(rounded_toml);
+    let (square_png, square_h) = render_overflow_submenu(square_toml);
+
+    assert_ne!(rounded_png, square_png, "rounded and square must differ");
+    for (label, png, h) in [
+        ("rounded", &rounded_png, &rounded_h),
+        ("square", &square_png, &square_h),
+    ] {
+        let item_key = keys(h, "tray-inline-menu-item:22")
+            .into_iter()
+            .find(|k| k.ends_with("tray-inline-menu-item:22"))
+            .expect("focused 1 hour item");
+        let item_rect = h.element_rect(&item_key).expect("focused item rect");
+        let contrast = measure_max_contrast(png, item_rect);
+        assert!(
+            contrast >= 4.5,
+            "{label}: focused submenu item contrast {contrast:.2}:1 < 4.5:1"
+        );
+        let footer_key = keys(h, "tray-manage-footer")
+            .into_iter()
+            .find(|k| k.ends_with("tray-manage-footer"))
+            .expect("footer row");
+        let footer_rect = h.element_rect(&footer_key).expect("footer rect");
+        let f_contrast = measure_max_contrast(png, footer_rect);
+        assert!(
+            f_contrast >= 4.5,
+            "{label}: footer hint contrast {f_contrast:.2}:1 < 4.5:1"
+        );
+        if let Some(dir) = &snap_dir {
+            let _ = std::fs::create_dir_all(dir);
+            std::fs::write(dir.join(format!("submenu-{label}.png")), png).expect("write png");
+        }
+    }
+}

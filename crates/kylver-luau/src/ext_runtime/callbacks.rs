@@ -117,6 +117,46 @@ pub(super) fn apply_update_to_instance(
     finish_callback(ext, ext_id, budget, wall_budget, call_res)
 }
 
+pub(super) fn apply_key_action_to_instance(
+    ext: &mut ExtensionInstance,
+    ext_id: &str,
+    payload: serde_json::Value,
+    (budget, wall_budget): (Duration, Duration),
+) -> Result<(bool, Option<String>), LuauError> {
+    if !matches!(ext.status, ExtensionStatus::Active) {
+        return Ok((false, None));
+    }
+    let Some(lua) = ext.lua.as_ref() else {
+        return Ok((false, None));
+    };
+    let call_res = (|| {
+        let module: Table = lua
+            .named_registry_value(MODULE_KEY)
+            .map_err(|e| split_lua_error(&e, false))?;
+        let state: Value = lua
+            .named_registry_value(STATE_KEY)
+            .map_err(|e| split_lua_error(&e, false))?;
+        let Some(function) = module
+            .get::<Option<Function>>("on_action")
+            .map_err(|e| split_lua_error(&e, false))?
+        else {
+            return Ok((false, None));
+        };
+        let value = to_lua_value(lua, &payload).map_err(|e| split_lua_error(&e, false))?;
+        let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget, wall_budget);
+        let (ret, target) = function
+            .call::<(Value, Value)>((state, "key", value))
+            .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+        guard.check_timeout()?;
+        let reveal = match target {
+            Value::String(key) => key.to_str().ok().map(|s| s.to_owned()),
+            _ => None,
+        };
+        Ok((matches!(ret, Value::Boolean(true)), reveal))
+    })();
+    finish_callback(ext, ext_id, budget, wall_budget, call_res)
+}
+
 pub(super) struct IpcRequest<'a> {
     pub(super) target: &'a str,
     pub(super) action: &'a str,
