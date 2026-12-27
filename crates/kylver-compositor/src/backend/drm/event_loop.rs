@@ -89,7 +89,8 @@ fn slot_has_scheduled_work(
 
 struct SlotScheduleScanCtx<'a> {
     state: &'a crate::state::KylverState,
-    async_flip_caps: crate::presentation::DrmAsyncFlipCaps,
+    gpus:
+        &'a std::collections::HashMap<smithay::backend::drm::DrmNode, super::gpu_state::DrmGpuSlot>,
     sched_cfg: FrameSchedulingConfig,
     loop_now: Instant,
     flags: RenderPassFlags,
@@ -114,7 +115,14 @@ fn plan_single_slot_schedule(
         return SlotScheduleOutcome::BusyRetry(retry_at.saturating_duration_since(ctx.loop_now));
     }
     let frame_interval = slot_frame_interval(slot);
-    let bypass = slot_bypass_late_latch(ctx.state, slot, ctx.async_flip_caps);
+    let async_flip_caps = ctx
+        .gpus
+        .get(&slot.gpu_node)
+        .and_then(super::gpu_state::DrmGpuSlot::active)
+        .map_or_else(crate::presentation::DrmAsyncFlipCaps::default, |g| {
+            g.async_flip_caps
+        });
+    let bypass = slot_bypass_late_latch(ctx.state, slot, async_flip_caps);
     SlotScheduleOutcome::Planned(slot.scheduler.plan_render_tracked(
         ctx.loop_now,
         frame_interval,
@@ -130,7 +138,7 @@ fn collect_output_schedule_summary(
 ) -> OutputScheduleSummary {
     let ctx = SlotScheduleScanCtx {
         state: &rt.state,
-        async_flip_caps: rt.async_flip_caps,
+        gpus: &rt.gpus,
         sched_cfg: rt.effective_frame_scheduling_config(),
         loop_now,
         flags: RenderPassFlags {
@@ -315,7 +323,7 @@ fn idle_pacing_for_slot(
         direct_scanout_tearing_active: slot_direct_scanout_tearing_active(
             &rt.state,
             slot,
-            rt.async_flip_caps,
+            rt.slot_async_flip_caps(slot),
         ),
         async_flip_post_flip_ready: slot.async_flip_idle_cb.is_ready(),
     };
@@ -667,7 +675,7 @@ fn slot_is_ready_to_render(
         return false;
     }
     let frame_interval = slot_frame_interval(slot);
-    let bypass = slot_bypass_late_latch(&rt.state, slot, rt.async_flip_caps);
+    let bypass = slot_bypass_late_latch(&rt.state, slot, rt.slot_async_flip_caps(slot));
     matches!(
         slot.scheduler
             .plan_render(render_now, frame_interval, sched_cfg, bypass),
@@ -831,6 +839,45 @@ fn flush_paused_or_headless_outputs(rt: &mut DrmRuntime) {
     rt.state.ack_headless_shell_frames();
     rt.state.shell.flush_frame_dones();
     rt.state.rune_surfaces.flush_frame_dones();
+}
+
+pub(super) fn arm_gpu_debounce_timer(
+    rt: &mut DrmRuntime,
+    gpu_node: smithay::backend::drm::DrmNode,
+    delay: Duration,
+) {
+    cancel_gpu_debounce_timer(rt, gpu_node);
+    let loop_handle = rt.loop_handle.clone();
+    match loop_handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(delay),
+        move |_, _, rt| {
+            super::gpu_hotplug::handle_gpu_debounce_timeout(rt, gpu_node);
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        },
+    ) {
+        Ok(token) => {
+            if let Some(active) = rt.gpu_active_mut(gpu_node) {
+                active.debounce_timer_token = Some(token);
+            }
+        }
+        Err(err) => {
+            warn!(
+                ?gpu_node,
+                error = %err,
+                "failed to arm dormant secondary GPU teardown timer"
+            );
+        }
+    }
+}
+
+pub(super) fn cancel_gpu_debounce_timer(
+    rt: &mut DrmRuntime,
+    gpu_node: smithay::backend::drm::DrmNode,
+) {
+    let loop_handle = rt.loop_handle.clone();
+    if let Some(active) = rt.gpu_active_mut(gpu_node) {
+        active.disarm_debounce_timer(&loop_handle);
+    }
 }
 
 pub(super) fn run_drm_event_loop(bundle: &mut DrmSessionBundle) -> anyhow::Result<()> {

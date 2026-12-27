@@ -223,7 +223,7 @@ fn prepare_primary_scanout(
         return Err(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
     }
 
-    let fb = export_or_get_client_fb(rt, req, wl_buffer)?;
+    let fb = export_or_get_client_fb(rt, slot.gpu_node, req, wl_buffer)?;
     let acquire_fence = export_direct_scanout_acquire_fence(slot, &wl_surface, req.window_id)?;
 
     Ok(PreparedPrimaryScanout {
@@ -235,22 +235,25 @@ fn prepare_primary_scanout(
     })
 }
 
-fn export_or_get_client_fb(
-    rt: &mut DrmRuntime,
+fn export_client_fb_on_gpu(
+    gpu: &mut super::gpu_state::ActiveDrmGpu,
     req: &DirectScanoutRequest<'_>,
     wl_buffer: WlBuffer,
 ) -> Result<Arc<GbmFramebuffer>, DirectScanoutFallbackReason> {
-    if let Some(cached) = rt.client_fb_cache.get(req.buffer_id) {
+    if let Some(cached) = gpu.client_fb_cache.get(req.buffer_id) {
         return Ok(Arc::clone(cached));
     }
-    let exported = rt
+    let exporter = gpu
         .exporter
-        .add_framebuffer(&rt.drm_fd, ExportBuffer::Wayland(&wl_buffer), false)
+        .as_ref()
+        .ok_or(DirectScanoutFallbackReason::UnsupportedFormatOrModifier)?;
+    let exported = exporter
+        .add_framebuffer(&gpu.drm_fd, ExportBuffer::Wayland(&wl_buffer), false)
         .ok()
         .flatten()
         .or_else(|| {
-            rt.exporter
-                .add_framebuffer(&rt.drm_fd, ExportBuffer::Wayland(&wl_buffer), true)
+            exporter
+                .add_framebuffer(&gpu.drm_fd, ExportBuffer::Wayland(&wl_buffer), true)
                 .ok()
                 .flatten()
         });
@@ -265,9 +268,21 @@ fn export_or_get_client_fb(
         return Err(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
     };
     let fb_arc = Arc::new(gbm_fb);
-    rt.client_fb_cache
+    gpu.client_fb_cache
         .insert(req.buffer_id, Some(wl_buffer), Arc::clone(&fb_arc));
     Ok(fb_arc)
+}
+
+fn export_or_get_client_fb(
+    rt: &mut DrmRuntime,
+    gpu_node: smithay::backend::drm::DrmNode,
+    req: &DirectScanoutRequest<'_>,
+    wl_buffer: WlBuffer,
+) -> Result<Arc<GbmFramebuffer>, DirectScanoutFallbackReason> {
+    let gpu = rt
+        .gpu_active_mut(gpu_node)
+        .ok_or(DirectScanoutFallbackReason::UnsupportedFormatOrModifier)?;
+    export_client_fb_on_gpu(gpu, req, wl_buffer)
 }
 
 fn export_direct_scanout_acquire_fence(
@@ -338,16 +353,32 @@ fn prepare_single_overlay_plane(
         .ok_or(overlay_err)?;
     let kms_transform = resolve_overlay_kms_transform(slot, assignment.plane_index)?;
 
-    sync_promoted_overlay_panel(rt, panel_id, &mut prepared.queued_overlay_dones)?;
+    sync_promoted_overlay_panel(
+        rt,
+        slot.gpu_node,
+        panel_id,
+        &mut prepared.queued_overlay_dones,
+    )?;
 
+    let render_node = rt.render_node;
+    let Some(gpu) = rt
+        .gpus
+        .get_mut(&slot.gpu_node)
+        .and_then(super::gpu_state::DrmGpuSlot::active_mut)
+    else {
+        return Err(overlay_err);
+    };
+    let Some(gbm) = gpu.gbm.as_ref() else {
+        return Err(overlay_err);
+    };
     let (overlay_fb, src_w, src_h) = ensure_panel_overlay_framebuffer(
         PanelOverlayFbDevices {
-            drm_fd: &rt.drm_fd,
-            gbm: &rt.gbm,
-            render_node: rt.render_node,
+            drm_fd: &gpu.drm_fd,
+            gbm,
+            render_node,
         },
         &rt.panel_host,
-        &mut rt.overlay_fb_cache,
+        &mut gpu.overlay_fb_cache,
         panel_id,
     )
     .ok_or_else(|| {
@@ -402,6 +433,7 @@ fn resolve_overlay_kms_transform(
 
 fn sync_promoted_overlay_panel(
     rt: &mut DrmRuntime,
+    gpu_node: smithay::backend::drm::DrmNode,
     panel_id: PanelId,
     queued_overlay_dones: &mut Vec<(PanelId, u32, u32)>,
 ) -> Result<(), DirectScanoutFallbackReason> {
@@ -423,9 +455,12 @@ fn sync_promoted_overlay_panel(
         return Err(overlay_err);
     };
 
-    if let Err(err) =
-        ensure_overlay_panel_registered_and_sized(rt, panel_id, (panel_key, width, height))
-    {
+    if let Err(err) = ensure_overlay_panel_registered_and_sized(
+        rt,
+        gpu_node,
+        panel_id,
+        (panel_key, width, height),
+    ) {
         if let Some(ring) = pending_ring
             && let Some(rec) = rt.state.shell.panel_mut(panel_id)
         {
@@ -451,6 +486,7 @@ fn sync_promoted_overlay_panel(
 
 fn ensure_overlay_panel_registered_and_sized(
     rt: &mut DrmRuntime,
+    gpu_node: smithay::backend::drm::DrmNode,
     panel_id: PanelId,
     meta: (String, u32, u32),
 ) -> Result<(), DirectScanoutFallbackReason> {
@@ -484,7 +520,9 @@ fn ensure_overlay_panel_registered_and_sized(
             );
             return Err(overlay_err);
         }
-        rt.overlay_fb_cache.remove(&panel_id);
+        if let Some(gpu) = rt.gpu_active_mut(gpu_node) {
+            gpu.overlay_fb_cache.remove(&panel_id);
+        }
     }
     Ok(())
 }
@@ -618,6 +656,7 @@ fn submit_direct_scanout_commit(
     req: &DirectScanoutRequest<'_>,
     inputs: CommitInputs<'_>,
 ) -> Result<bool, (bool, String)> {
+    let async_flip_caps = rt.slot_async_flip_caps(slot);
     let can_attempt_async_flip = can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
         allow_async_flip: req.allow_async_flip,
         first_frame: slot.first_frame,
@@ -629,14 +668,17 @@ fn submit_direct_scanout_commit(
         has_active_overlays: !slot.active_overlay_planes.is_empty(),
         cursor_has_pending_atomic_update: slot.hw_cursor.has_pending_atomic_update(),
         primary_plane_has_damage_clips: slot.primary_plane_has_damage_clips,
-        driver_supports_async_flip: slot.async_flip_capable(rt.async_flip_caps),
+        driver_supports_async_flip: slot.async_flip_capable(async_flip_caps),
         last_frame_direct_scanout: slot.last_frame_direct_scanout,
         last_direct_scanout_format: slot.last_direct_scanout_format,
         current_format: req.format,
         format_rejected_for_async_flip: slot.rejected_async_flip_formats.contains(&req.format),
     });
 
-    if can_attempt_async_flip && try_submit_async_flip(&rt.drm, slot, req, &inputs) {
+    let Some(gpu) = rt.gpu_active(slot.gpu_node) else {
+        return Err((false, DrmError::DeviceInactive.to_string()));
+    };
+    if can_attempt_async_flip && try_submit_async_flip(&gpu.drm, slot, req, &inputs) {
         return Ok(true);
     }
 
@@ -659,14 +701,13 @@ fn submit_direct_scanout_commit(
         first_frame: slot.first_frame,
     };
     if slot.hdr_enabled {
-        queue_hdr_direct_scanout_planes(&rt.drm, slot.crtc, surface, &mut slot.vrr, spec).map_err(
-            |err| {
+        queue_hdr_direct_scanout_planes(&gpu.drm, slot.crtc, surface, &mut slot.vrr, spec)
+            .map_err(|err| {
                 (
                     matches!(err, super::hdr::commit::HdrPlaneCommitError::Busy),
                     err.to_string(),
                 )
-            },
-        )?;
+            })?;
     } else {
         queue_direct_scanout_planes(surface, &mut slot.vrr, spec)
             .map_err(|err| (is_drm_error_busy(&err), err.to_string()))?;

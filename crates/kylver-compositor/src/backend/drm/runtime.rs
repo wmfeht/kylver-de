@@ -17,12 +17,9 @@ use smithay::{
     backend::{
         allocator::{
             Slot, Swapchain,
-            gbm::{GbmAllocator, GbmBuffer, GbmDevice},
+            gbm::{GbmAllocator, GbmBuffer},
         },
-        drm::{
-            DrmDevice, DrmDeviceFd, DrmNode, DrmSurface, PlaneDamageClips,
-            exporter::gbm::GbmFramebufferExporter, gbm::GbmFramebuffer,
-        },
+        drm::{DrmDeviceFd, DrmNode, DrmSurface, PlaneDamageClips, gbm::GbmFramebuffer},
         renderer::utils::Buffer as RendererBuffer,
         session::libseat::LibSeatSession,
     },
@@ -39,11 +36,13 @@ use smithay::{
 use tracing::warn;
 
 use super::{
-    buffers::{ClientFramebufferCache, CpuDumbRing, CpuDumbSlot},
+    buffers::{CpuDumbRing, CpuDumbSlot},
     connectors::DiscoveredConnector,
     cursor_hw::DrmHardwareCursor,
     formats::ScanoutFormatSelection,
     gamma::DrmGammaController,
+    gpu_lifecycle::GpuLifecyclePolicy,
+    gpu_state::{ActiveDrmGpu, DrmGpuMetadata, DrmGpuSlot},
     hdr::{DrmHdrController, HDR_MODESET_RETRY_BACKOFF, validator::SharedDrmValidatorSnapshot},
     input::KeyboardLedTracker,
     modes::mode_refresh_mhz,
@@ -265,7 +264,9 @@ pub(super) fn escalate_modeset_flags_after_kms_error(
 }
 
 pub(super) struct DrmOutputSlot {
+    pub(super) gpu_node: DrmNode,
     pub(super) output_id: OutputId,
+    pub(super) raw_connector_name: String,
     pub(super) name: String,
     pub(super) connector: connector::Handle,
     pub(super) crtc: crtc::Handle,
@@ -295,7 +296,7 @@ pub(super) struct DrmOutputSlot {
     pub(super) supports_in_fence: bool,
     pub(super) tearing_policy: TearingPolicy,
     pub(super) scanout_config: ScanoutFormatSelection,
-    pub(super) gbm_swapchain: Swapchain<GbmAllocator<DrmDeviceFd>>,
+    pub(super) gbm_swapchain: Option<Swapchain<GbmAllocator<DrmDeviceFd>>>,
     pub(super) scanout_swapchain: ScanoutSwapchain,
     pub(super) cpu_dumb_ring: CpuDumbRing,
     pub(super) cpu_fallback: ScanoutCpuFallback,
@@ -760,18 +761,20 @@ pub(super) struct DrmRuntime {
     pub(super) keyboard_leds: KeyboardLedTracker<LibinputDevice>,
     pub(super) primary_node: DrmNode,
     pub(super) render_node: DrmNode,
-    pub(super) gpu_pci_slot: Option<String>,
-    pub(super) async_flip_caps: DrmAsyncFlipCaps,
+    pub(super) allow_dormant_secondary: bool,
+    pub(super) dormant_teardown_delay: Duration,
+    pub(super) secondary_gpu_filter: super::gpu_discovery::SecondaryGpuFilter,
     pub(super) frame_scheduling_mode_override: Option<FrameSchedulingMode>,
     pub(super) render_margin_us_override: Option<u32>,
     pub(super) late_latch_timer: LateLatchTimer,
-    pub(super) crtc_to_output: HashMap<crtc::Handle, OutputId>,
-    pub(super) overflow_connectors: BTreeMap<OutputId, DiscoveredConnector>,
+    pub(super) crtc_to_output: HashMap<(DrmNode, crtc::Handle), OutputId>,
+    pub(super) overflow_connectors: BTreeMap<OutputId, (DrmNode, DiscoveredConnector)>,
 
-    // Load-bearing drop order: `outputs` (each owning `scanout_swapchain`, `cpu_fallback`,
-    // `backdrop_blur`, `drm_surface`, `gbm_swapchain`, `cpu_dumb_ring`, and `hw_cursor`),
-    // `explicit_sync`, and `scene` hold Vulkan/`wgpu` and DRM/GBM resources, so they MUST be
-    // declared BEFORE `panel_host`, `exporter`, `gbm`, `drm`, and `drm_fd`.
+    // Load-bearing drop order: `outputs`, `explicit_sync`, `scene`, `panel_host`, and
+    // `validator_snapshot` MUST all be declared BEFORE `gpus` so every per-output DrmSurface,
+    // Swapchain, PresentedBuffer, hw_cursor, Vulkan resource, and cloned validator fd/gbm drops
+    // before its owning ActiveDrmGpu (caches, exporter, gbm, drm, drm_fd). Always call
+    // `loop_handle.remove(notifier_token)` before dropping an ActiveDrmGpu.
     pub(super) outputs: BTreeMap<OutputId, DrmOutputSlot>,
     pub(super) explicit_sync: ExplicitSyncPool,
     pub(super) pending_release_syncs: PendingReleaseSyncQueue,
@@ -779,12 +782,8 @@ pub(super) struct DrmRuntime {
     pub(super) loop_readiness: DrmLoopReadiness,
     pub(super) scene: StageBSceneHost,
     pub(super) panel_host: MemfdPanelHost,
-    pub(super) exporter: GbmFramebufferExporter<DrmDeviceFd>,
-    pub(super) client_fb_cache: ClientFramebufferCache<Arc<GbmFramebuffer>>,
-    pub(super) overlay_fb_cache: HashMap<PanelId, CachedOverlayFb>,
-    pub(super) gbm: GbmDevice<DrmDeviceFd>,
-    pub(super) drm: DrmDevice,
-    pub(super) drm_fd: DrmDeviceFd,
+    pub(super) validator_snapshot: Option<SharedDrmValidatorSnapshot>,
+    pub(super) gpus: HashMap<DrmNode, DrmGpuSlot>,
     pub(super) ipc_server: Option<IpcServer>,
     pub(super) dbus_bridge: DbusBridge,
     pub(super) logind: LogindBridge,
@@ -799,10 +798,102 @@ pub(super) struct DrmRuntime {
     pub(super) vt_switch_hdr_recovery_deadline: Option<Instant>,
     pub(super) last_empty_output_reprobe: Option<Instant>,
     pub(super) clamshell_disabled_outputs: HashSet<String>,
-    pub(super) validator_snapshot: Option<SharedDrmValidatorSnapshot>,
 }
 
 impl DrmRuntime {
+    pub(super) fn primary_gpu(&self) -> &ActiveDrmGpu {
+        self.gpu_active(self.primary_node)
+            .expect("primary DRM GPU must remain active")
+    }
+
+    pub(super) fn gpu_active(&self, node: DrmNode) -> Option<&ActiveDrmGpu> {
+        self.gpus.get(&node).and_then(DrmGpuSlot::active)
+    }
+
+    pub(super) fn gpu_active_mut(&mut self, node: DrmNode) -> Option<&mut ActiveDrmGpu> {
+        self.gpus.get_mut(&node).and_then(DrmGpuSlot::active_mut)
+    }
+
+    pub(super) fn gpu_meta(&self, node: DrmNode) -> Option<&DrmGpuMetadata> {
+        self.gpus.get(&node).map(|slot| &slot.meta)
+    }
+
+    pub(super) fn gpu_node_for_dev_id(&self, dev_id: u64) -> Option<DrmNode> {
+        self.gpus
+            .keys()
+            .copied()
+            .find(|node| node.dev_id() == dev_id)
+    }
+
+    pub(super) fn gpu_lifecycle_policy(&self, node: DrmNode) -> GpuLifecyclePolicy {
+        GpuLifecyclePolicy {
+            is_primary: node == self.primary_node,
+            allow_dormant_secondary: self.allow_dormant_secondary,
+            dormant_teardown_delay: self.dormant_teardown_delay,
+        }
+    }
+
+    pub(super) fn slot_async_flip_caps(&self, slot: &DrmOutputSlot) -> DrmAsyncFlipCaps {
+        self.gpu_active(slot.gpu_node)
+            .map_or_else(DrmAsyncFlipCaps::default, |gpu| gpu.async_flip_caps)
+    }
+
+    pub(super) fn slot_uses_cpu_fallback(&self, slot: &DrmOutputSlot) -> bool {
+        slot.gpu_node != self.primary_node
+            || slot.gbm_swapchain.is_none()
+            || !self.panel_host.context().supports_dmabuf_export()
+    }
+
+    pub(super) fn connected_output_count_for_gpu(&self, node: DrmNode) -> usize {
+        self.outputs
+            .values()
+            .filter(|slot| slot.gpu_node == node)
+            .count()
+            + self
+                .overflow_connectors
+                .values()
+                .filter(|(owner, _)| *owner == node)
+                .count()
+    }
+
+    pub(super) fn active_gpu_nodes(&self) -> Vec<DrmNode> {
+        let mut nodes: Vec<DrmNode> = self
+            .gpus
+            .iter()
+            .filter(|(_, slot)| slot.is_active())
+            .map(|(&node, _)| node)
+            .collect();
+        nodes.sort_by_key(DrmNode::dev_id);
+        nodes
+    }
+
+    pub(super) fn dormant_gpu_nodes(&self) -> Vec<DrmNode> {
+        let mut nodes: Vec<DrmNode> = self
+            .gpus
+            .iter()
+            .filter(|(_, slot)| slot.is_dormant())
+            .map(|(&node, _)| node)
+            .collect();
+        nodes.sort_by_key(DrmNode::dev_id);
+        nodes
+    }
+
+    pub(super) fn clear_all_gpu_fb_caches(&mut self) {
+        for slot in self.gpus.values_mut() {
+            if let Some(active) = slot.active_mut() {
+                active.clear_fb_caches();
+            }
+        }
+    }
+
+    pub(super) fn clear_all_gpu_overlay_fb_caches(&mut self) {
+        for slot in self.gpus.values_mut() {
+            if let Some(active) = slot.active_mut() {
+                active.overlay_fb_cache.clear();
+            }
+        }
+    }
+
     pub(super) fn effective_frame_scheduling_config(&self) -> FrameSchedulingConfig {
         self.state.frame_scheduling_config().with_overrides(
             self.frame_scheduling_mode_override,
@@ -822,8 +913,17 @@ impl DrmRuntime {
         let primary_id = self.state.primary_output().map(|o| o.id);
         primary_id
             .and_then(|id| self.outputs.get(&id))
-            .or_else(|| self.outputs.values().find(|s| s.enabled))
-            .or_else(|| self.outputs.values().next())
+            .filter(|s| s.gpu_node == self.primary_node)
+            .or_else(|| {
+                self.outputs
+                    .values()
+                    .find(|s| s.gpu_node == self.primary_node && s.enabled)
+            })
+            .or_else(|| {
+                self.outputs
+                    .values()
+                    .find(|s| s.gpu_node == self.primary_node)
+            })
             .map(|slot| slot.primary_plane_formats.clone())
             .unwrap_or_default()
     }

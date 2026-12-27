@@ -18,7 +18,7 @@ use smithay::{
             Swapchain,
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
-        drm::{DrmDevice, DrmDeviceFd, DrmSurface, VrrSupport},
+        drm::{DrmDevice, DrmDeviceFd, DrmNode, DrmSurface, VrrSupport},
     },
     reexports::drm::control::{Mode, connector, crtc, plane, property},
 };
@@ -54,10 +54,12 @@ use super::{
         validator::{overflow_connector_is_hdr_capable, refresh_drm_validator_snapshot},
     },
     modes::{
-        OutputSummarySpec, build_output_summary_for_connector, edid_hdr_luminance_summary,
-        mode_refresh_mhz, non_empty_str, resolve_connector_mode_and_scale,
+        edid_hdr_luminance_summary, mode_refresh_mhz, non_empty_str,
+        resolve_connector_mode_and_scale,
     },
     output_changes::reset_slot_buffers_after_modeset,
+    outputs_attach::{initialize_new_connectors, promote_overflow_connectors},
+    outputs_multi_gpu::disambiguate_all_connected_output_names,
     planes::probe_plane_fb_damage_clips_prop,
     runtime::{DrmAsyncFlipIdleCbState, DrmOutputSlot, DrmRuntime, KmsErrorEscalationState},
     vrr::{DrmVrrController, VrrProbeSpec},
@@ -75,11 +77,13 @@ use crate::{
 pub(super) struct OutputSlotDevices<'a> {
     pub(super) drm: &'a mut DrmDevice,
     pub(super) drm_fd: &'a DrmDeviceFd,
-    pub(super) gbm: &'a GbmDevice<DrmDeviceFd>,
+    pub(super) gbm: Option<&'a GbmDevice<DrmDeviceFd>>,
     pub(super) vulkan_ctx: &'a VulkanHostContext,
 }
 
 pub(super) struct OutputSlotBuildSpec<'a> {
+    pub(super) gpu_node: DrmNode,
+    pub(super) is_primary_gpu: bool,
     pub(super) output_id: OutputId,
     pub(super) disc: &'a DiscoveredConnector,
     pub(super) crtc_handle: crtc::Handle,
@@ -287,7 +291,7 @@ struct ProbedSlotControllers {
     hdr: DrmHdrController,
     hdr_enabled: bool,
     scanout_config: super::formats::ScanoutFormatSelection,
-    gbm_swapchain: Swapchain<GbmAllocator<DrmDeviceFd>>,
+    gbm_swapchain: Option<Swapchain<GbmAllocator<DrmDeviceFd>>>,
 }
 
 fn probe_slot_controllers(
@@ -314,15 +318,17 @@ fn probe_slot_controllers(
         },
     );
     let mut hdr = DrmHdrController::probe(devices.drm, spec.disc.connector);
-    let can_hdr = raw_hdr_capable(
-        devices.drm.is_atomic(),
-        devices.vulkan_ctx.supports_dmabuf_export(),
-        &hdr,
-        &planes.primary_plane_formats,
-        devices.vulkan_ctx.drm_format_modifiers(),
-        &spec.disc.edid_hdr_caps,
-        spec.force_hdr_capable,
-    );
+    let can_hdr = spec.is_primary_gpu
+        && devices.gbm.is_some()
+        && raw_hdr_capable(
+            devices.drm.is_atomic(),
+            devices.vulkan_ctx.supports_dmabuf_export(),
+            &hdr,
+            &planes.primary_plane_formats,
+            devices.vulkan_ctx.drm_format_modifiers(),
+            &spec.disc.edid_hdr_caps,
+            spec.force_hdr_capable,
+        );
     let want_hdr = spec.hdr_enabled && can_hdr;
     let scanout_config = negotiate_scanout_format_for_hdr(
         &planes.primary_plane_formats,
@@ -345,17 +351,19 @@ fn probe_slot_controllers(
     {
         hdr.reset(devices.drm, spec.disc.connector);
     }
-    let allocator = GbmAllocator::new(
-        devices.gbm.clone(),
-        GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
-    );
-    let gbm_swapchain = Swapchain::new(
-        allocator,
-        u32::from(mode_w),
-        u32::from(mode_h),
-        scanout_config.fourcc,
-        scanout_config.modifiers.clone(),
-    );
+    let gbm_swapchain = devices.gbm.map(|gbm| {
+        let allocator = GbmAllocator::new(
+            gbm.clone(),
+            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+        );
+        Swapchain::new(
+            allocator,
+            u32::from(mode_w),
+            u32::from(mode_h),
+            scanout_config.fourcc,
+            scanout_config.modifiers.clone(),
+        )
+    });
     ProbedSlotControllers {
         planes,
         hw_cursor,
@@ -409,7 +417,9 @@ fn assemble_drm_output_slot(
 ) -> DrmOutputSlot {
     let (mode_w, mode_h) = spec.mode.size();
     DrmOutputSlot {
+        gpu_node: spec.gpu_node,
         output_id: spec.output_id,
+        raw_connector_name: spec.disc.name.clone(),
         name: spec.disc.name.clone(),
         connector: spec.disc.connector,
         crtc: spec.crtc_handle,
@@ -509,44 +519,82 @@ pub(super) fn classify_disabled_slot_reconcile_action(
 }
 
 pub(super) fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
-    reconcile_drm_outputs_inner(rt, force_probe, false);
+    let nodes = rt.active_gpu_nodes();
+    for gpu_node in nodes {
+        reconcile_drm_outputs_inner(rt, gpu_node, force_probe, false);
+    }
+}
+
+pub(super) fn reconcile_drm_outputs_for_gpu(
+    rt: &mut DrmRuntime,
+    gpu_node: DrmNode,
+    force_probe: bool,
+) {
+    reconcile_drm_outputs_inner(rt, gpu_node, force_probe, false);
 }
 
 pub(super) fn reconcile_drm_outputs_for_resume(rt: &mut DrmRuntime, preserve_dpms_off: bool) {
-    reconcile_drm_outputs_inner(rt, true, preserve_dpms_off);
+    let nodes = rt.active_gpu_nodes();
+    for gpu_node in nodes {
+        reconcile_drm_outputs_inner(rt, gpu_node, true, preserve_dpms_off);
+    }
 }
 
-fn reconcile_drm_outputs_inner(rt: &mut DrmRuntime, force_probe: bool, preserve_dpms_off: bool) {
-    let discovered =
-        match discover_connected_outputs(&rt.drm, force_probe, rt.gpu_pci_slot.as_deref()) {
+fn reconcile_drm_outputs_inner(
+    rt: &mut DrmRuntime,
+    gpu_node: DrmNode,
+    force_probe: bool,
+    preserve_dpms_off: bool,
+) {
+    let pci_slot = rt.gpu_meta(gpu_node).and_then(|m| m.pci_bus_id.clone());
+    let discovered = {
+        let Some(gpu) = rt.gpu_active(gpu_node) else {
+            return;
+        };
+        match discover_connected_outputs(&gpu.drm, force_probe, pci_slot.as_deref()) {
             Ok(list) => list,
             Err(err) => {
-                warn!(error = %err, "failed to probe DRM connectors during reconciliation");
+                warn!(
+                    ?gpu_node,
+                    error = %err,
+                    "failed to probe DRM connectors during reconciliation"
+                );
                 return;
             }
-        };
+        }
+    };
 
     let connected_by_handle: HashMap<connector::Handle, &DiscoveredConnector> = discovered
         .iter()
         .map(|disc| (disc.connector, disc))
         .collect();
-    let allocated_map = compute_reconcile_crtc_allocations(rt, &discovered, &connected_by_handle);
+    let allocated_map =
+        compute_reconcile_crtc_allocations(rt, gpu_node, &discovered, &connected_by_handle);
 
-    teardown_disconnected_outputs(rt, &connected_by_handle);
-    refresh_existing_connected_slots(rt, &connected_by_handle);
-    refresh_existing_overflow_connectors(rt, &connected_by_handle);
-    let mut activated_slot_ids = reconcile_disabled_slots(rt, &connected_by_handle, &allocated_map);
+    teardown_disconnected_outputs(rt, gpu_node, &connected_by_handle);
+    refresh_existing_connected_slots(rt, gpu_node, &connected_by_handle);
+    refresh_existing_overflow_connectors(rt, gpu_node, &connected_by_handle);
+    let mut activated_slot_ids =
+        reconcile_disabled_slots(rt, gpu_node, &connected_by_handle, &allocated_map);
     activated_slot_ids.extend(promote_overflow_connectors(
         rt,
+        gpu_node,
         &connected_by_handle,
         &allocated_map,
     ));
-    activated_slot_ids.extend(initialize_new_connectors(rt, &discovered, &allocated_map));
+    activated_slot_ids.extend(initialize_new_connectors(
+        rt,
+        gpu_node,
+        &discovered,
+        &allocated_map,
+    ));
+    disambiguate_all_connected_output_names(rt);
     finalize_reconciled_outputs(rt, &activated_slot_ids, preserve_dpms_off);
 }
 
 fn compute_reconcile_crtc_allocations(
     rt: &DrmRuntime,
+    gpu_node: DrmNode,
     discovered: &[DiscoveredConnector],
     connected_by_handle: &HashMap<connector::Handle, &DiscoveredConnector>,
 ) -> HashMap<connector::Handle, crtc::Handle> {
@@ -554,21 +602,31 @@ fn compute_reconcile_crtc_allocations(
     let existing_bindings: Vec<(connector::Handle, crtc::Handle)> = rt
         .outputs
         .values()
-        .filter(|slot| slot.enabled && connected_by_handle.contains_key(&slot.connector))
+        .filter(|slot| {
+            slot.gpu_node == gpu_node
+                && slot.enabled
+                && connected_by_handle.contains_key(&slot.connector)
+        })
         .map(|slot| (slot.connector, slot.crtc))
         .collect();
     let disabled_connectors: HashSet<connector::Handle> = rt
         .outputs
         .values()
-        .filter(|slot| !slot.enabled && connected_by_handle.contains_key(&slot.connector))
+        .filter(|slot| {
+            slot.gpu_node == gpu_node
+                && !slot.enabled
+                && connected_by_handle.contains_key(&slot.connector)
+        })
         .map(|slot| slot.connector)
         .collect();
     // Preserve live-enabled overflow connectors (e.g. unconfirmed HDR / deferred monitors.toml).
     let live_enabled_connectors: HashSet<connector::Handle> = rt
         .overflow_connectors
         .iter()
-        .filter(|(id, _)| rt.state.outputs.get(**id).is_some_and(|m| m.info.enabled))
-        .map(|(_, disc)| disc.connector)
+        .filter(|(id, (owner, _))| {
+            *owner == gpu_node && rt.state.outputs.get(**id).is_some_and(|m| m.info.enabled)
+        })
+        .map(|(_, (_, disc))| disc.connector)
         .collect();
     let candidates = select_crtc_candidates(
         discovered,
@@ -583,12 +641,15 @@ fn compute_reconcile_crtc_allocations(
 
 fn teardown_disconnected_outputs(
     rt: &mut DrmRuntime,
+    gpu_node: DrmNode,
     connected_by_handle: &HashMap<connector::Handle, &DiscoveredConnector>,
 ) {
     let disconnected_slot_ids: Vec<OutputId> = rt
         .outputs
         .iter()
-        .filter(|(_, slot)| !connected_by_handle.contains_key(&slot.connector))
+        .filter(|(_, slot)| {
+            slot.gpu_node == gpu_node && !connected_by_handle.contains_key(&slot.connector)
+        })
         .map(|(&id, _)| id)
         .collect();
     for output_id in disconnected_slot_ids {
@@ -598,13 +659,16 @@ fn teardown_disconnected_outputs(
     let disconnected_overflow_ids: Vec<OutputId> = rt
         .overflow_connectors
         .iter()
-        .filter(|(_, disc)| !connected_by_handle.contains_key(&disc.connector))
+        .filter(|(_, (owner, disc))| {
+            *owner == gpu_node && !connected_by_handle.contains_key(&disc.connector)
+        })
         .map(|(&id, _)| id)
         .collect();
     for output_id in disconnected_overflow_ids {
-        if let Some(disc) = rt.overflow_connectors.remove(&output_id) {
+        if let Some((_, disc)) = rt.overflow_connectors.remove(&output_id) {
             info!(
                 ?output_id,
+                ?gpu_node,
                 connector = %disc.name,
                 "disconnected disabled/overflow DRM connector removed"
             );
@@ -627,6 +691,7 @@ pub(super) fn teardown_detached_slot_after_escape_failure(
 ) {
     info!(
         ?output_id,
+        gpu_node = ?slot.gpu_node,
         connector = %slot.name,
         crtc = ?slot.crtc,
         "DRM output disconnected or detached; tearing down slot and migrating windows"
@@ -634,16 +699,18 @@ pub(super) fn teardown_detached_slot_after_escape_failure(
     let overlay_dones = std::mem::take(&mut slot.pending_overlay_frame_dones);
     slot.discard_pending_feedbacks();
     slot.hw_cursor.release();
-    slot.ctm.reset(&rt.drm, slot.crtc);
-    slot.gamma.reset(&rt.drm, slot.crtc);
-    slot.content_type.reset(&rt.drm, slot.connector);
-    if rt.session_active {
-        clear_slot_crtc_atomic(&rt.drm, &mut slot, true);
-    } else {
-        slot.hdr.destroy_active_blob(&rt.drm);
+    if let Some(gpu) = rt.gpu_active(slot.gpu_node) {
+        slot.ctm.reset(&gpu.drm, slot.crtc);
+        slot.gamma.reset(&gpu.drm, slot.crtc);
+        slot.content_type.reset(&gpu.drm, slot.connector);
+        if rt.session_active {
+            clear_slot_crtc_atomic(&gpu.drm, &mut slot, true);
+        } else {
+            slot.hdr.destroy_active_blob(&gpu.drm);
+        }
     }
     rt.dpms.unregister_output(&slot.name);
-    rt.crtc_to_output.remove(&slot.crtc);
+    rt.crtc_to_output.remove(&(slot.gpu_node, slot.crtc));
     let _ = rt
         .scene
         .compositor
@@ -654,7 +721,7 @@ pub(super) fn teardown_detached_slot_after_escape_failure(
     let _ = rt.state.remove_output(output_id);
 }
 
-fn reload_slot_calibration(rt: &mut DrmRuntime, output_id: OutputId) {
+pub(super) fn reload_slot_calibration(rt: &mut DrmRuntime, output_id: OutputId) {
     if let Some(info) = rt.state.outputs.get(output_id).map(|m| m.info.clone()) {
         let _ = rt
             .state
@@ -714,11 +781,17 @@ fn overflow_connector_changed(old_disc: &DiscoveredConnector, disc: &DiscoveredC
 
 fn refresh_existing_overflow_connectors(
     rt: &mut DrmRuntime,
+    gpu_node: DrmNode,
     connected_by_handle: &HashMap<connector::Handle, &DiscoveredConnector>,
 ) {
-    let overflow_ids: Vec<OutputId> = rt.overflow_connectors.keys().copied().collect();
+    let overflow_ids: Vec<OutputId> = rt
+        .overflow_connectors
+        .iter()
+        .filter(|(_, (owner, _))| *owner == gpu_node)
+        .map(|(&id, _)| id)
+        .collect();
     for output_id in overflow_ids {
-        let Some(old_disc) = rt.overflow_connectors.get(&output_id).cloned() else {
+        let Some((_, old_disc)) = rt.overflow_connectors.get(&output_id).cloned() else {
             continue;
         };
         let Some(&disc) = connected_by_handle.get(&old_disc.connector) else {
@@ -727,13 +800,14 @@ fn refresh_existing_overflow_connectors(
         if !overflow_connector_changed(&old_disc, disc) {
             continue;
         }
-        rt.overflow_connectors.insert(output_id, disc.clone());
+        rt.overflow_connectors
+            .insert(output_id, (gpu_node, disc.clone()));
         let force_hdr_capable = rt
             .state
             .hdr_store
             .output_config_for(&disc.name, non_empty_str(&disc.serial))
             .is_some_and(|c| c.force_hdr_capable);
-        let hdr_capable = overflow_connector_is_hdr_capable(rt, disc, force_hdr_capable);
+        let hdr_capable = overflow_connector_is_hdr_capable(rt, gpu_node, disc, force_hdr_capable);
         let edid_changed = old_disc.edid_hdr_caps != disc.edid_hdr_caps;
         let dropped_hdr_to_sdr =
             update_overflow_connector_summary(rt, output_id, disc, hdr_capable);
@@ -749,9 +823,15 @@ fn refresh_existing_overflow_connectors(
 
 fn refresh_existing_connected_slots(
     rt: &mut DrmRuntime,
+    gpu_node: DrmNode,
     connected_by_handle: &HashMap<connector::Handle, &DiscoveredConnector>,
 ) {
-    let existing_slot_ids: Vec<OutputId> = rt.outputs.keys().copied().collect();
+    let existing_slot_ids: Vec<OutputId> = rt
+        .outputs
+        .iter()
+        .filter(|(_, slot)| slot.gpu_node == gpu_node)
+        .map(|(&id, _)| id)
+        .collect();
     for output_id in existing_slot_ids {
         let Some(connector_handle) = rt.outputs.get(&output_id).map(|s| s.connector) else {
             continue;
@@ -844,7 +924,7 @@ fn refresh_single_existing_slot(
         });
     let needs_mode_refresh = rt.outputs.get(&output_id).is_some_and(|slot| {
         slot.available_modes != disc.available_modes
-            || slot.name != disc.name
+            || slot.raw_connector_name != disc.name
             || slot.vrr.connector_capable() != effective_capable
     });
     if !needs_mode_refresh && !slot_metadata_changed(rt, output_id, disc) {
@@ -886,7 +966,7 @@ fn apply_slot_mode_and_vrr_refresh(
         .is_some_and(|c| c.force_hdr_capable);
     let vulkan_modifiers = rt.panel_host.context().drm_format_modifiers().to_vec();
     let supports_dmabuf_export = rt.panel_host.context().supports_dmabuf_export();
-    let is_atomic = rt.drm.is_atomic();
+    let primary_node = rt.primary_node;
     let mut overlay_dones = Vec::new();
     let mut dropped_hdr_to_sdr = false;
     let mut refresh_metadata_live = false;
@@ -905,82 +985,69 @@ fn apply_slot_mode_and_vrr_refresh(
         rt.state.reload_workspace_layouts();
     }
 
-    let Some(slot) = rt.outputs.get_mut(&output_id) else {
-        return SlotRefreshOutcome {
-            switched_mode: None,
-            overlay_dones,
-            updated_vrr_state: None,
-            hdr_capable: None,
-            hdr_enabled: None,
-            dropped_hdr_to_sdr: false,
-            notify_cm_changed: false,
+    let (can_hdr, next_hdr, switched_mode, mode_dones) = {
+        let Some(slot) = rt.outputs.get_mut(&output_id) else {
+            return empty_slot_refresh_outcome();
         };
-    };
-
-    let edid_hdr_changed = slot.edid_hdr_caps != disc.edid_hdr_caps;
-    let was_hdr = slot.hdr_enabled;
-    slot.available_modes = disc.available_modes.clone();
-    slot.edid_hdr_caps = disc.edid_hdr_caps.clone();
-    let can_hdr = slot_is_hdr_capable(
-        slot,
-        is_atomic,
-        supports_dmabuf_export,
-        &vulkan_modifiers,
-        force_hdr_capable,
-    );
-    let next_hdr = was_hdr && can_hdr;
-    slot.hdr_enabled = next_hdr;
-
-    let was_capable = slot.vrr.is_capable();
-    slot.vrr.refresh_connector_capable(vrr_cap.0, vrr_cap.1);
-    if slot.vrr.is_capable() != was_capable && slot.is_active() {
-        slot.needs_redraw = true;
-    }
-
-    let (switched_mode, mode_dones) = refresh_slot_mode_if_invalidated(
-        slot,
-        disc,
-        saved.as_ref(),
-        &mut rt.scene.compositor,
-        (was_hdr, next_hdr),
-    );
-    overlay_dones.extend(mode_dones);
-
-    if was_hdr && !next_hdr {
-        dropped_hdr_to_sdr = true;
-        notify_cm_changed = true;
-        // Same-resolution EDID HDR -> SDR swaps return early from `refresh_slot_mode_if_invalidated`;
-        // unconditionally apply the HDR -> SDR bypass + live-FB-preserving buffer reset here.
-        if let Some(surface) = slot.drm_surface.as_ref() {
-            let _ = surface.use_vrr(false);
-        }
-        slot.deferred_hdr_mode_sync = None;
-        slot.sync_sdr_pending_mode = Some(slot.current_mode);
-        slot.hdr_scene_target = None;
-        slot.hdr_needs_modeset_commit = true;
-        let _ = rebuild_slot_swapchain_for_polarity(
-            slot,
-            &rt.gbm,
-            &vulkan_modifiers,
-            supports_dmabuf_export,
-            false,
-        );
-        if switched_mode.is_none() {
-            reset_slot_buffers_after_modeset(
+        let Some(gpu) = rt
+            .gpus
+            .get(&slot.gpu_node)
+            .and_then(super::gpu_state::DrmGpuSlot::active)
+        else {
+            return empty_slot_refresh_outcome();
+        };
+        let edid_hdr_changed = slot.edid_hdr_caps != disc.edid_hdr_caps;
+        let was_hdr = slot.hdr_enabled;
+        slot.raw_connector_name.clone_from(&disc.name);
+        slot.available_modes = disc.available_modes.clone();
+        slot.edid_hdr_caps = disc.edid_hdr_caps.clone();
+        let can_hdr = slot.gpu_node == primary_node
+            && gpu.gbm.is_some()
+            && slot_is_hdr_capable(
                 slot,
-                slot.physical_size,
-                &mut rt.scene.compositor,
-                &mut overlay_dones,
-                true,
+                gpu.drm.is_atomic(),
+                supports_dmabuf_export,
+                &vulkan_modifiers,
+                force_hdr_capable,
             );
+        let next_hdr = was_hdr && can_hdr;
+        slot.hdr_enabled = next_hdr;
+        let was_capable = slot.vrr.is_capable();
+        slot.vrr.refresh_connector_capable(vrr_cap.0, vrr_cap.1);
+        if slot.vrr.is_capable() != was_capable && slot.is_active() {
+            slot.needs_redraw = true;
         }
-        slot.needs_redraw = slot.is_active();
-    } else if was_hdr && next_hdr && edid_hdr_changed {
-        refresh_metadata_live = true;
-        notify_cm_changed = true;
-    }
-
-    let updated_vrr_state = Some((slot.vrr.is_capable(), slot.vrr.is_active()));
+        let (switched_mode, mode_dones) = refresh_slot_mode_if_invalidated(
+            slot,
+            disc,
+            saved.as_ref(),
+            &mut rt.scene.compositor,
+            (was_hdr, next_hdr),
+        );
+        if was_hdr && !next_hdr {
+            dropped_hdr_to_sdr = true;
+            notify_cm_changed = true;
+            let mut drop_dones = Vec::new();
+            downgrade_slot_hdr_to_sdr(
+                slot,
+                gpu.gbm.as_ref(),
+                (&vulkan_modifiers, supports_dmabuf_export),
+                &mut rt.scene.compositor,
+                switched_mode.is_none(),
+                &mut drop_dones,
+            );
+            overlay_dones.extend(drop_dones);
+        } else if was_hdr && next_hdr && edid_hdr_changed {
+            refresh_metadata_live = true;
+            notify_cm_changed = true;
+        }
+        (can_hdr, next_hdr, switched_mode, mode_dones)
+    };
+    overlay_dones.extend(mode_dones);
+    let updated_vrr_state = rt
+        .outputs
+        .get(&output_id)
+        .map(|slot| (slot.vrr.is_capable(), slot.vrr.is_active()));
     if refresh_metadata_live {
         let mut slot_removed = rt.outputs.remove(&output_id);
         if let Some(ref mut s) = slot_removed {
@@ -990,7 +1057,6 @@ fn apply_slot_mode_and_vrr_refresh(
             rt.outputs.insert(output_id, s);
         }
     }
-
     SlotRefreshOutcome {
         switched_mode,
         overlay_dones,
@@ -1000,6 +1066,47 @@ fn apply_slot_mode_and_vrr_refresh(
         dropped_hdr_to_sdr,
         notify_cm_changed,
     }
+}
+
+fn empty_slot_refresh_outcome() -> SlotRefreshOutcome {
+    SlotRefreshOutcome {
+        switched_mode: None,
+        overlay_dones: Vec::new(),
+        updated_vrr_state: None,
+        hdr_capable: None,
+        hdr_enabled: None,
+        dropped_hdr_to_sdr: false,
+        notify_cm_changed: false,
+    }
+}
+
+fn downgrade_slot_hdr_to_sdr(
+    slot: &mut DrmOutputSlot,
+    gbm: Option<&GbmDevice<DrmDeviceFd>>,
+    vulkan: (&[kylver_gpu::DrmFormatModifier], bool),
+    compositor: &mut kylver_gpu::SceneCompositor,
+    needs_buffer_reset: bool,
+    overlay_dones: &mut Vec<(PanelId, u32, u32)>,
+) {
+    let (vulkan_modifiers, supports_dmabuf_export) = vulkan;
+    if let Some(surface) = slot.drm_surface.as_ref() {
+        let _ = surface.use_vrr(false);
+    }
+    slot.deferred_hdr_mode_sync = None;
+    slot.sync_sdr_pending_mode = Some(slot.current_mode);
+    slot.hdr_scene_target = None;
+    slot.hdr_needs_modeset_commit = true;
+    let _ = rebuild_slot_swapchain_for_polarity(
+        slot,
+        gbm,
+        vulkan_modifiers,
+        supports_dmabuf_export,
+        false,
+    );
+    if needs_buffer_reset {
+        reset_slot_buffers_after_modeset(slot, slot.physical_size, compositor, overlay_dones, true);
+    }
+    slot.needs_redraw = slot.is_active();
 }
 
 fn refresh_slot_mode_if_invalidated(
@@ -1151,10 +1258,12 @@ fn update_registry_after_slot_refresh(
 
 fn reconcile_disabled_slots(
     rt: &mut DrmRuntime,
+    gpu_node: DrmNode,
     connected_by_handle: &HashMap<connector::Handle, &DiscoveredConnector>,
     allocated_map: &HashMap<connector::Handle, crtc::Handle>,
 ) -> Vec<OutputId> {
-    let (demote, rescue) = classify_all_disabled_slots(rt, connected_by_handle, allocated_map);
+    let (demote, rescue) =
+        classify_all_disabled_slots(rt, gpu_node, connected_by_handle, allocated_map);
     for (slot_id, disc) in demote {
         demote_disabled_slot_to_overflow(rt, slot_id, disc);
     }
@@ -1166,12 +1275,17 @@ fn reconcile_disabled_slots(
 
 fn classify_all_disabled_slots(
     rt: &DrmRuntime,
+    gpu_node: DrmNode,
     connected_by_handle: &HashMap<connector::Handle, &DiscoveredConnector>,
     allocated_map: &HashMap<connector::Handle, crtc::Handle>,
 ) -> (Vec<(OutputId, DiscoveredConnector)>, Vec<OutputId>) {
     let mut demote = Vec::new();
     let mut rescue = Vec::new();
-    for (&slot_id, slot) in rt.outputs.iter().filter(|(_, slot)| !slot.enabled) {
+    for (&slot_id, slot) in rt
+        .outputs
+        .iter()
+        .filter(|(_, slot)| slot.gpu_node == gpu_node && !slot.enabled)
+    {
         match classify_disabled_slot_reconcile_action(slot.connector, slot.crtc, allocated_map) {
             DisabledSlotReconcileAction::DemoteToOverflow => {
                 if let Some(&disc) = connected_by_handle.get(&slot.connector) {
@@ -1193,22 +1307,25 @@ fn demote_disabled_slot_to_overflow(
     let Some(mut slot) = rt.outputs.remove(&slot_id) else {
         return;
     };
+    let gpu_node = slot.gpu_node;
     let overlay_dones = std::mem::take(&mut slot.pending_overlay_frame_dones);
     slot.hw_cursor.release();
-    slot.ctm.reset(&rt.drm, slot.crtc);
-    slot.gamma.reset(&rt.drm, slot.crtc);
-    if rt.session_active {
-        clear_slot_crtc_atomic(&rt.drm, &mut slot, true);
-    } else {
-        slot.hdr.destroy_active_blob(&rt.drm);
+    if let Some(gpu) = rt.gpu_active(gpu_node) {
+        slot.ctm.reset(&gpu.drm, slot.crtc);
+        slot.gamma.reset(&gpu.drm, slot.crtc);
+        if rt.session_active {
+            clear_slot_crtc_atomic(&gpu.drm, &mut slot, true);
+        } else {
+            slot.hdr.destroy_active_blob(&gpu.drm);
+        }
     }
     rt.dpms.unregister_output(&slot.name);
-    rt.crtc_to_output.remove(&slot.crtc);
+    rt.crtc_to_output.remove(&(gpu_node, slot.crtc));
     drop(slot);
     flush_overlay_frame_dones(&rt.state, overlay_dones);
     rt.state.set_output_gamma_size(slot_id, 0);
     rt.state.set_output_hdr_active(slot_id, false);
-    rt.overflow_connectors.insert(slot_id, disc);
+    rt.overflow_connectors.insert(slot_id, (gpu_node, disc));
 }
 
 fn rescue_disabled_slot_in_place(rt: &mut DrmRuntime, slot_id: OutputId) {
@@ -1235,26 +1352,35 @@ fn rescue_disabled_slot_in_place(rt: &mut DrmRuntime, slot_id: OutputId) {
         .is_some_and(|c| c.force_hdr_capable);
     let vulkan_modifiers = rt.panel_host.context().drm_format_modifiers().to_vec();
     let supports_dmabuf_export = rt.panel_host.context().supports_dmabuf_export();
-    let is_atomic = rt.drm.is_atomic();
+    let primary_node = rt.primary_node;
     let mut rescued_hdr = false;
     let mut rescued_can_hdr = false;
 
-    if let Some(slot) = rt.outputs.get_mut(&slot_id) {
+    if let Some(slot) = rt.outputs.get_mut(&slot_id)
+        && let Some(gpu) = rt
+            .gpus
+            .get(&slot.gpu_node)
+            .and_then(super::gpu_state::DrmGpuSlot::active)
+    {
+        let is_atomic = gpu.drm.is_atomic();
+        let is_primary_gpu = slot.gpu_node == primary_node;
         slot.enabled = true;
         slot.dpms_off = false;
         slot.session_lock_frame_pending = false;
-        rescued_can_hdr = slot_is_hdr_capable(
-            slot,
-            is_atomic,
-            supports_dmabuf_export,
-            &vulkan_modifiers,
-            force_hdr_capable,
-        );
+        rescued_can_hdr = is_primary_gpu
+            && gpu.gbm.is_some()
+            && slot_is_hdr_capable(
+                slot,
+                is_atomic,
+                supports_dmabuf_export,
+                &vulkan_modifiers,
+                force_hdr_capable,
+            );
         let mut next_hdr = managed_hdr_req && rescued_can_hdr;
-        if !scanout_polarity_matches(slot.scanout_config.fourcc, next_hdr) {
+        if gpu.gbm.is_some() && !scanout_polarity_matches(slot.scanout_config.fourcc, next_hdr) {
             next_hdr = rebuild_slot_swapchain_with_sdr_fallback(
                 slot,
-                &rt.gbm,
+                gpu.gbm.as_ref(),
                 &vulkan_modifiers,
                 supports_dmabuf_export,
                 next_hdr,
@@ -1326,403 +1452,6 @@ fn finalize_rescued_slot_registry(
     reload_slot_calibration(rt, slot_id);
 }
 
-struct ResolvedConnectorDefaults {
-    mode: Mode,
-    scale_120: u32,
-    transform: u8,
-    x: i32,
-    y: i32,
-    mirror_name: Option<String>,
-    tearing_policy: TearingPolicy,
-    vrr_mode: VrrMode,
-    hdr_enabled: bool,
-    force_hdr_capable: bool,
-    explicitly_disabled: bool,
-    driver_async_capable: bool,
-}
-
-fn resolve_connector_defaults(
-    rt: &DrmRuntime,
-    disc: &DiscoveredConnector,
-) -> ResolvedConnectorDefaults {
-    let serial = non_empty_str(&disc.serial);
-    let saved_cfg = rt
-        .state
-        .monitor_store
-        .get_for_output(&disc.name, serial)
-        .cloned();
-    let force_hdr_capable = rt
-        .state
-        .hdr_store
-        .output_config_for(&disc.name, serial)
-        .is_some_and(|c| c.force_hdr_capable);
-    let (mode, scale_120, transform) = resolve_connector_mode_and_scale(disc, saved_cfg.as_ref());
-    let (x, y) = saved_cfg
-        .as_ref()
-        .and_then(|c| c.x.zip(c.y))
-        .unwrap_or_else(|| rt.state.outputs.auto_place_origin());
-    ResolvedConnectorDefaults {
-        mode,
-        scale_120,
-        transform,
-        x,
-        y,
-        mirror_name: saved_cfg.as_ref().and_then(|c| c.mirror_of.clone()),
-        tearing_policy: saved_cfg.as_ref().map_or(TearingPolicy::Off, |c| c.tearing),
-        vrr_mode: saved_cfg.as_ref().map_or(VrrMode::Off, |c| c.vrr),
-        hdr_enabled: saved_cfg.as_ref().is_some_and(|c| c.hdr),
-        force_hdr_capable,
-        explicitly_disabled: saved_cfg.as_ref().and_then(|c| c.enabled) == Some(false),
-        driver_async_capable: rt.async_flip_caps.supports_for_surface(!rt.drm.is_atomic()),
-    }
-}
-
-fn summary_spec_from_defaults(
-    defs: &ResolvedConnectorDefaults,
-    enabled: bool,
-    focused: bool,
-) -> OutputSummarySpec {
-    OutputSummarySpec {
-        mode: defs.mode,
-        scale_120: defs.scale_120,
-        transform: defs.transform,
-        x: defs.x,
-        y: defs.y,
-        enabled,
-        focused,
-        mirror_of: defs.mirror_name.clone(),
-        vrr: defs.vrr_mode,
-        tearing: defs.tearing_policy,
-        async_flip_capable: defs.driver_async_capable,
-    }
-}
-
-fn promote_overflow_connectors(
-    rt: &mut DrmRuntime,
-    connected_by_handle: &HashMap<connector::Handle, &DiscoveredConnector>,
-    allocated_map: &HashMap<connector::Handle, crtc::Handle>,
-) -> Vec<OutputId> {
-    let promotable: Vec<(OutputId, crtc::Handle, DiscoveredConnector)> = rt
-        .overflow_connectors
-        .iter()
-        .filter_map(|(&output_id, old_disc)| {
-            let disc = connected_by_handle.get(&old_disc.connector).copied()?;
-            let crtc_handle = allocated_map.get(&disc.connector).copied()?;
-            Some((output_id, crtc_handle, disc.clone()))
-        })
-        .collect();
-    let mut promoted_ids = Vec::new();
-    for (output_id, crtc_handle, disc) in promotable {
-        if promote_single_overflow_connector(rt, output_id, crtc_handle, &disc) {
-            promoted_ids.push(output_id);
-        }
-    }
-    promoted_ids
-}
-
-fn apply_live_registry_defaults(
-    rt: &DrmRuntime,
-    output_id: OutputId,
-    disc: &DiscoveredConnector,
-    defs: &mut ResolvedConnectorDefaults,
-) {
-    let Some(live) = rt.state.outputs.get(output_id).map(|m| &m.info) else {
-        return;
-    };
-    if let Some(mode) = super::modes::find_matching_drm_mode(
-        &disc.available_modes,
-        super::modes::ModeMatchQuery {
-            width: live.width,
-            height: live.height,
-            refresh_mhz: Some(live.refresh_mhz),
-        },
-    ) {
-        defs.mode = mode;
-    }
-    defs.scale_120 = live.scale_120;
-    defs.transform = live.transform;
-    defs.x = live.x;
-    defs.y = live.y;
-    defs.mirror_name = live.mirror_of.clone();
-    defs.tearing_policy = live.tearing;
-    defs.vrr_mode = live.vrr;
-    defs.hdr_enabled = live.hdr_enabled;
-}
-
-fn promote_single_overflow_connector(
-    rt: &mut DrmRuntime,
-    output_id: OutputId,
-    crtc_handle: crtc::Handle,
-    disc: &DiscoveredConnector,
-) -> bool {
-    let mut defs = resolve_connector_defaults(rt, disc);
-    apply_live_registry_defaults(rt, output_id, disc, &mut defs);
-    let mut summary =
-        build_output_summary_for_connector(disc, summary_spec_from_defaults(&defs, true, false));
-    let slot_res = create_drm_output_slot(
-        OutputSlotDevices {
-            drm: &mut rt.drm,
-            drm_fd: &rt.drm_fd,
-            gbm: &rt.gbm,
-            vulkan_ctx: rt.panel_host.context(),
-        },
-        OutputSlotBuildSpec {
-            output_id,
-            disc,
-            crtc_handle,
-            mode: defs.mode,
-            scale_120: defs.scale_120,
-            transform: defs.transform,
-            mirror_of: None,
-            tearing_policy: defs.tearing_policy,
-            vrr_mode: defs.vrr_mode,
-            hdr_enabled: defs.hdr_enabled,
-            force_hdr_capable: defs.force_hdr_capable,
-        },
-        false,
-    );
-    match slot_res {
-        Ok(mut slot) => {
-            rt.overflow_connectors.remove(&output_id);
-            let can_hdr = slot_is_hdr_capable(
-                &slot,
-                rt.drm.is_atomic(),
-                rt.panel_host.context().supports_dmabuf_export(),
-                rt.panel_host.context().drm_format_modifiers(),
-                defs.force_hdr_capable,
-            );
-            summary.async_flip_capable = slot.async_flip_capable(rt.async_flip_caps);
-            summary.hdr_capable = can_hdr;
-            summary.hdr_enabled = slot.hdr_enabled;
-            if let Err(err) = rt.state.reconfigure_output(output_id, summary) {
-                warn!(
-                    ?output_id,
-                    connector = %disc.name,
-                    error = %err,
-                    "failed to enable promoted DRM output in OutputRegistry"
-                );
-            }
-            slot.mirror_of = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
-            rt.state
-                .set_output_gamma_size(output_id, slot.gamma.gamma_size());
-            rt.state.set_output_hdr_active(output_id, slot.hdr_enabled);
-            let _ = rt.state.set_output_vrr_state(
-                output_id,
-                slot.vrr.is_capable(),
-                slot.vrr.is_active(),
-            );
-            rt.crtc_to_output.insert(crtc_handle, output_id);
-            rt.outputs.insert(output_id, slot);
-            reload_slot_calibration(rt, output_id);
-            info!(
-                ?output_id,
-                connector = %disc.name,
-                ?crtc_handle,
-                "promoted previously CRTC-starved DRM display onto newly available CRTC"
-            );
-            true
-        }
-        Err(err) => {
-            warn!(
-                ?output_id,
-                connector = %disc.name,
-                ?crtc_handle,
-                error = %err,
-                "failed to promote overflow DRM connector onto free CRTC"
-            );
-            false
-        }
-    }
-}
-
-fn initialize_new_connectors(
-    rt: &mut DrmRuntime,
-    discovered: &[DiscoveredConnector],
-    allocated_map: &HashMap<connector::Handle, crtc::Handle>,
-) -> Vec<OutputId> {
-    let known_connectors: HashSet<connector::Handle> = rt
-        .outputs
-        .values()
-        .map(|s| s.connector)
-        .chain(rt.overflow_connectors.values().map(|d| d.connector))
-        .collect();
-
-    let mut attached_ids = Vec::new();
-    for disc in discovered {
-        if known_connectors.contains(&disc.connector) {
-            continue;
-        }
-        let defs = resolve_connector_defaults(rt, disc);
-        if let Some(&crtc_handle) = allocated_map.get(&disc.connector) {
-            if let Some(output_id) = attach_new_active_connector(rt, disc, crtc_handle, &defs) {
-                attached_ids.push(output_id);
-            }
-        } else {
-            register_new_overflow_connector(
-                rt,
-                disc,
-                &defs,
-                (discovered.len(), allocated_map.len()),
-            );
-        }
-    }
-    attached_ids
-}
-
-fn attach_new_active_connector(
-    rt: &mut DrmRuntime,
-    disc: &DiscoveredConnector,
-    crtc_handle: crtc::Handle,
-    defs: &ResolvedConnectorDefaults,
-) -> Option<OutputId> {
-    let summary = build_output_summary_for_connector(
-        disc,
-        summary_spec_from_defaults(defs, true, rt.outputs.is_empty()),
-    );
-    let output_id = rt
-        .state
-        .add_output_with_identity(summary, disc.monitor_identity.clone());
-    rt.state
-        .color_management
-        .set_output_edid_primaries(output_id, disc.edid_hdr_caps.chromaticity);
-    rt.state.reload_workspace_layouts();
-    let mirror_of = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
-    let slot_res = create_drm_output_slot(
-        OutputSlotDevices {
-            drm: &mut rt.drm,
-            drm_fd: &rt.drm_fd,
-            gbm: &rt.gbm,
-            vulkan_ctx: rt.panel_host.context(),
-        },
-        OutputSlotBuildSpec {
-            output_id,
-            disc,
-            crtc_handle,
-            mode: defs.mode,
-            scale_120: defs.scale_120,
-            transform: defs.transform,
-            mirror_of,
-            tearing_policy: defs.tearing_policy,
-            vrr_mode: defs.vrr_mode,
-            hdr_enabled: defs.hdr_enabled,
-            force_hdr_capable: defs.force_hdr_capable,
-        },
-        false,
-    );
-    match slot_res {
-        Ok(slot) => {
-            finish_hotplugged_slot(rt, (defs.x, defs.y), defs.force_hdr_capable, slot);
-            Some(output_id)
-        }
-        Err(err) => {
-            warn!(
-                ?output_id,
-                connector = %disc.name,
-                ?crtc_handle,
-                error = %err,
-                "failed to initialize hotplugged DRM output; leaving disabled"
-            );
-            disable_failed_hotplug_output(rt, output_id, disc);
-            None
-        }
-    }
-}
-
-fn finish_hotplugged_slot(
-    rt: &mut DrmRuntime,
-    pos: (i32, i32),
-    force_hdr_capable: bool,
-    slot: DrmOutputSlot,
-) {
-    let output_id = slot.output_id;
-    let crtc_handle = slot.crtc;
-    let slot_async_capable = slot.async_flip_capable(rt.async_flip_caps);
-    let can_hdr = slot_is_hdr_capable(
-        &slot,
-        rt.drm.is_atomic(),
-        rt.panel_host.context().supports_dmabuf_export(),
-        rt.panel_host.context().drm_format_modifiers(),
-        force_hdr_capable,
-    );
-    if let Some(managed) = rt.state.outputs.get_mut(output_id) {
-        managed.info.async_flip_capable = slot_async_capable;
-        managed.info.hdr_capable = can_hdr;
-        managed.info.hdr_enabled = slot.hdr_enabled;
-    }
-    rt.state
-        .set_output_gamma_size(output_id, slot.gamma.gamma_size());
-    rt.state.set_output_hdr_active(output_id, slot.hdr_enabled);
-    let _ = rt
-        .state
-        .set_output_vrr_state(output_id, slot.vrr.is_capable(), slot.vrr.is_active());
-    info!(
-        ?output_id,
-        connector = %slot.name,
-        ?crtc_handle,
-        width = slot.physical_size.width,
-        height = slot.physical_size.height,
-        x = pos.0,
-        y = pos.1,
-        scale = f64::from(slot.scale_120) / 120.0,
-        vrr_mode = ?slot.vrr.mode(),
-        vrr_capable = slot.vrr.is_capable(),
-        hdr_capable = can_hdr,
-        hdr_enabled = slot.hdr_enabled,
-        async_flip_capable = slot_async_capable,
-        tearing = ?slot.tearing_policy,
-        gamma_size = slot.gamma.gamma_size(),
-        "hotplugged new DRM output slot"
-    );
-    rt.crtc_to_output.insert(crtc_handle, output_id);
-    rt.outputs.insert(output_id, slot);
-    reload_slot_calibration(rt, output_id);
-}
-
-fn disable_failed_hotplug_output(
-    rt: &mut DrmRuntime,
-    output_id: OutputId,
-    disc: &DiscoveredConnector,
-) {
-    if let Some(mut info) = rt.state.outputs.get(output_id).map(|m| m.info.clone()) {
-        info.enabled = false;
-        info.vrr_active = false;
-        info.hdr_enabled = false;
-        info.hdr_active = false;
-        let _ = rt.state.reconfigure_output(output_id, info);
-    }
-    rt.state.set_output_gamma_size(output_id, 0);
-    rt.state.set_output_hdr_active(output_id, false);
-    rt.overflow_connectors.insert(output_id, disc.clone());
-}
-
-fn register_new_overflow_connector(
-    rt: &mut DrmRuntime,
-    disc: &DiscoveredConnector,
-    defs: &ResolvedConnectorDefaults,
-    counts: (usize, usize),
-) {
-    if !defs.explicitly_disabled {
-        warn!(
-            connector = %disc.name,
-            connected_outputs = counts.0,
-            allocated_crtcs = counts.1,
-            "DRM CRTC starvation on hotplug: leaving overflow display disabled in OutputRegistry"
-        );
-    }
-    let mut summary =
-        build_output_summary_for_connector(disc, summary_spec_from_defaults(defs, false, false));
-    summary.hdr_capable = overflow_connector_is_hdr_capable(rt, disc, defs.force_hdr_capable);
-    let output_id = rt
-        .state
-        .add_output_with_identity(summary, disc.monitor_identity.clone());
-    rt.state
-        .color_management
-        .set_output_edid_primaries(output_id, disc.edid_hdr_caps.chromaticity);
-    rt.state.set_output_gamma_size(output_id, 0);
-    rt.state.set_output_hdr_active(output_id, false);
-    rt.overflow_connectors.insert(output_id, disc.clone());
-}
-
 fn finalize_reconciled_outputs(
     rt: &mut DrmRuntime,
     activated_slot_ids: &[OutputId],
@@ -1751,6 +1480,34 @@ fn finalize_reconciled_outputs(
     rt.state.push_shell_state_snapshot();
 }
 
+fn power_on_reconciled_slot(rt: &mut DrmRuntime, output_id: OutputId) {
+    let is_active = rt
+        .outputs
+        .get(&output_id)
+        .is_some_and(DrmOutputSlot::is_active);
+    if !is_active {
+        return;
+    }
+    let _ = rt.state.set_output_powered_for_lock(output_id, true);
+    let Some(slot) = rt.outputs.get(&output_id) else {
+        return;
+    };
+    let Some(gpu) = rt.gpu_active(slot.gpu_node) else {
+        return;
+    };
+    if let Err(err) = slot
+        .dpms_prop
+        .set_power(&gpu.drm, slot.connector, OutputPowerState::On)
+    {
+        debug!(
+            output_id = ?slot.output_id,
+            connector = %slot.name,
+            error = %err,
+            "best-effort DRM connector DPMS=On property update failed after reconciliation"
+        );
+    }
+}
+
 fn power_on_non_suppressed_reconciled_slots(
     rt: &mut DrmRuntime,
     activated_slot_ids: &[OutputId],
@@ -1772,26 +1529,7 @@ fn power_on_non_suppressed_reconciled_slots(
         return;
     }
     for &output_id in activated_slot_ids {
-        let is_active = rt
-            .outputs
-            .get(&output_id)
-            .is_some_and(DrmOutputSlot::is_active);
-        if !is_active {
-            continue;
-        }
-        let _ = rt.state.set_output_powered_for_lock(output_id, true);
-        if let Some(slot) = rt.outputs.get(&output_id)
-            && let Err(err) =
-                slot.dpms_prop
-                    .set_power(&rt.drm, slot.connector, OutputPowerState::On)
-        {
-            debug!(
-                output_id = ?slot.output_id,
-                connector = %slot.name,
-                error = %err,
-                "best-effort DRM connector DPMS=On property update failed after reconciliation"
-            );
-        }
+        power_on_reconciled_slot(rt, output_id);
     }
 }
 

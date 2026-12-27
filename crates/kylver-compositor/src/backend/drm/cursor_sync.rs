@@ -477,8 +477,15 @@ pub(super) fn apply_cursor_plane_only_pointer_motion(
     }
 
     for (&output_id, slot) in &mut rt.outputs {
+        let Some(gpu) = rt
+            .gpus
+            .get(&slot.gpu_node)
+            .and_then(super::gpu_state::DrmGpuSlot::active)
+        else {
+            continue;
+        };
         let snap = build_output_cursor_motion_snapshot(output_id, slot, transition);
-        apply_slot_cursor_motion_plan(&rt.drm, output_id, slot, snap);
+        apply_slot_cursor_motion_plan(&gpu.drm, output_id, slot, snap);
     }
 }
 

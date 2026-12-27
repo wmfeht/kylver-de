@@ -6,13 +6,16 @@ use anyhow::Context;
 use kylver_core::{Action, DpmsMode, OutputId};
 use smithay::{
     backend::{
-        drm::{DrmDeviceNotifier, DrmEvent, DrmEventMetadata},
+        drm::{DrmDeviceNotifier, DrmEvent, DrmEventMetadata, DrmNode},
         libinput::LibinputInputBackend,
         session::{Event as SessionEvent, libseat::LibSeatSessionNotifier},
-        udev::{UdevBackend, UdevEvent},
+        udev::UdevBackend,
     },
     reexports::{
-        calloop::{Interest, LoopHandle, Mode as TriggerMode, PostAction, generic::Generic, ping},
+        calloop::{
+            Interest, LoopHandle, Mode as TriggerMode, PostAction, RegistrationToken,
+            generic::Generic, ping,
+        },
         drm::control::crtc,
         wayland_server::{Display, ListeningSocket},
     },
@@ -28,11 +31,15 @@ use super::{
     },
     frame_callbacks::{flush_overlay_frame_dones, send_visible_frame_callbacks_for_output},
     gamma::sync_drm_gamma_and_night_light,
+    gpu_hotplug::{
+        handle_udev_event, notify_secondary_gpu_outputs_reconciled, wake_dormant_gpus_on_activate,
+    },
+    gpu_state::DrmGpuSlot,
     input::{
         drain_pending_libinput_events, handle_drm_input, reapply_drm_keyboard_leds_on_resume,
         sync_drm_device_registry,
     },
-    outputs_reconcile::{reconcile_drm_outputs, reconcile_drm_outputs_for_resume},
+    outputs_reconcile::reconcile_drm_outputs_for_resume,
     runtime::{DrmOutputSlot, DrmRuntime, slot_frame_interval},
 };
 use crate::{
@@ -54,7 +61,7 @@ use crate::{
 pub(super) struct DrmCalloopSources<'a> {
     pub(super) seat_name: &'a str,
     pub(super) session_notifier: LibSeatSessionNotifier,
-    pub(super) drm_notifier: DrmDeviceNotifier,
+    pub(super) drm_notifiers: Vec<(DrmNode, DrmDeviceNotifier)>,
     pub(super) libinput_backend: LibinputInputBackend,
     pub(super) listener: &'a ListeningSocket,
     pub(super) display: &'a mut Display<KylverState>,
@@ -64,13 +71,23 @@ pub(super) struct DrmCalloopSources<'a> {
     pub(super) state: &'a KylverState,
 }
 
+pub(super) struct RegisteredCalloopBridges {
+    pub(super) dbus_bridge: DbusBridge,
+    pub(super) logind: LogindBridge,
+    pub(super) drm_notifier_tokens: Vec<(DrmNode, RegistrationToken)>,
+}
+
 pub(super) fn register_all_calloop_sources(
     handle: &LoopHandle<'static, DrmRuntime>,
     sources: DrmCalloopSources<'_>,
-) -> anyhow::Result<(DbusBridge, LogindBridge)> {
+) -> anyhow::Result<RegisteredCalloopBridges> {
     register_udev_source(handle, sources.seat_name);
     register_session_source(handle, sources.session_notifier)?;
-    register_drm_notifier_source(handle, sources.drm_notifier)?;
+    let mut drm_notifier_tokens = Vec::with_capacity(sources.drm_notifiers.len());
+    for (gpu_node, notifier) in sources.drm_notifiers {
+        let token = register_drm_notifier_source(handle, gpu_node, notifier)?;
+        drm_notifier_tokens.push((gpu_node, token));
+    }
     register_poll_sources(
         handle,
         DrmPollSources {
@@ -82,7 +99,12 @@ pub(super) fn register_all_calloop_sources(
             signal_watcher: sources.signal_watcher,
         },
     )?;
-    register_bridge_pings(handle, sources.state)
+    let (dbus_bridge, logind) = register_bridge_pings(handle, sources.state)?;
+    Ok(RegisteredCalloopBridges {
+        dbus_bridge,
+        logind,
+        drm_notifier_tokens,
+    })
 }
 
 struct DrmPollSources<'a> {
@@ -106,42 +128,6 @@ fn register_udev_source(handle: &LoopHandle<'static, DrmRuntime>, seat_name: &st
         handle_udev_event(rt, event);
     }) {
         warn!(error = %err, "failed to insert UdevBackend into calloop; runtime hotplug disabled");
-    }
-}
-
-fn handle_udev_event(rt: &mut DrmRuntime, event: UdevEvent) {
-    match event {
-        UdevEvent::Changed { device_id } if device_id == rt.primary_node.dev_id() => {
-            info!(
-                device_id,
-                "udev DRM change event on primary GPU; reconciling outputs"
-            );
-            if rt.session_active {
-                reconcile_drm_outputs(rt, true);
-            } else {
-                debug!("deferring udev output reconciliation until session activates");
-            }
-        }
-        UdevEvent::Changed { device_id } => {
-            debug!(device_id, "ignoring udev change on non-primary DRM node");
-        }
-        UdevEvent::Added { device_id, path } => {
-            info!(
-                device_id,
-                path = %path.display(),
-                "udev detected secondary DRM device"
-            );
-        }
-        UdevEvent::Removed { device_id } => {
-            if device_id == rt.primary_node.dev_id() {
-                warn!(
-                    device_id,
-                    "udev reported removal of primary DRM device; ignoring to avoid crash"
-                );
-            } else {
-                info!(device_id, "udev reported removal of secondary DRM device");
-            }
-        }
     }
 }
 
@@ -196,6 +182,29 @@ fn pause_output_slot(
     pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
 }
 
+fn pause_active_gpus(rt: &mut DrmRuntime) {
+    for gpu_slot in rt.gpus.values_mut() {
+        if let Some(active) = gpu_slot.active_mut() {
+            active.clear_fb_caches();
+            active.drm.pause();
+        }
+    }
+}
+
+fn pause_all_output_slots(
+    rt: &mut DrmRuntime,
+    pending_overlay_dones: &mut Vec<(kylver_gpu::PanelId, u32, u32)>,
+) -> Vec<(OutputId, bool)> {
+    let mut paused_vrr_ids = Vec::new();
+    for (&output_id, slot) in &mut rt.outputs {
+        if let Some(gpu) = rt.gpus.get(&slot.gpu_node).and_then(DrmGpuSlot::active) {
+            pause_output_slot(&gpu.drm, slot, pending_overlay_dones);
+        }
+        paused_vrr_ids.push((output_id, slot.vrr.is_capable()));
+    }
+    paused_vrr_ids
+}
+
 fn handle_session_pause(rt: &mut DrmRuntime) {
     info!(
         outputs = rt.outputs.len(),
@@ -210,11 +219,7 @@ fn handle_session_pause(rt: &mut DrmRuntime) {
     rt.state.reset_input_state_for_session_pause();
     rt.locked_frame_submitted = false;
     let mut pending_overlay_dones = Vec::new();
-    let mut paused_vrr_ids: Vec<(OutputId, bool)> = Vec::new();
-    for (&output_id, slot) in &mut rt.outputs {
-        pause_output_slot(&rt.drm, slot, &mut pending_overlay_dones);
-        paused_vrr_ids.push((output_id, slot.vrr.is_capable()));
-    }
+    let paused_vrr_ids = pause_all_output_slots(rt, &mut pending_overlay_dones);
     for (output_id, capable) in paused_vrr_ids {
         let _ = rt.state.set_output_vrr_state(output_id, capable, false);
         rt.state.clear_output_vblank(output_id);
@@ -223,20 +228,23 @@ fn handle_session_pause(rt: &mut DrmRuntime) {
     flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
     let _ = rt.state.night_light.set_hardware_ctm_active(false);
     rt.libinput_context.suspend();
-    rt.drm.pause();
+    pause_active_gpus(rt);
     rt.session_active = false;
     super::hdr::validator::refresh_drm_validator_snapshot(rt);
     let _ = rt.state.set_session_lock_presentation_paused(true);
     rt.dpms.clear_wake_key_swallow();
     rt.consumed_ssd_buttons.clear();
-    rt.overlay_fb_cache.clear();
     rt.state.shell.flush_frame_dones();
     rt.state.rune_surfaces.flush_frame_dones();
 }
 
 fn reapply_input_and_lock_on_activate(rt: &mut DrmRuntime) {
-    if let Err(err) = rt.drm.activate(true) {
-        warn!(error = %err, "failed to reactivate DRM device");
+    for (&node, gpu_slot) in &mut rt.gpus {
+        if let Some(active) = gpu_slot.active_mut()
+            && let Err(err) = active.drm.activate(true)
+        {
+            warn!(?node, error = %err, "failed to reactivate DRM device");
+        }
     }
     rt.session_active = true;
     let _ = rt.state.set_session_lock_presentation_paused(false);
@@ -279,7 +287,9 @@ pub(super) fn invalidate_slot_scanout_and_caches(
     slot: &mut DrmOutputSlot,
 ) {
     slot.scanout_swapchain.clear();
-    slot.gbm_swapchain.reset_buffers();
+    if let Some(swapchain) = slot.gbm_swapchain.as_mut() {
+        swapchain.reset_buffers();
+    }
     slot.cpu_dumb_ring.clear();
     slot.backdrop_blur.invalidate();
     let _ = scene
@@ -374,11 +384,12 @@ fn restore_resumed_slot_power(
         ctx.keep_internal_clamshell_off,
         &slot.name,
     );
+    let gpu = rt.gpus.get(&slot.gpu_node).and_then(DrmGpuSlot::active)?;
     if keep_off {
-        super::hdr::clear_slot_crtc_atomic(&rt.drm, slot, false);
+        super::hdr::clear_slot_crtc_atomic(&gpu.drm, slot, false);
         let _ = slot
             .dpms_prop
-            .set_power(&rt.drm, slot.connector, OutputPowerState::Off);
+            .set_power(&gpu.drm, slot.connector, OutputPowerState::Off);
         slot.dpms_off = true;
         slot.needs_redraw = false;
         rt.dpms
@@ -387,28 +398,38 @@ fn restore_resumed_slot_power(
     }
     let _ = slot
         .dpms_prop
-        .set_power(&rt.drm, slot.connector, OutputPowerState::On);
+        .set_power(&gpu.drm, slot.connector, OutputPowerState::On);
     slot.dpms_off = false;
     slot.hw_cursor.reinitialize();
     if slot.hdr_enabled {
         if slot.drm_surface.as_ref().is_some_and(|s| s.vrr_enabled()) {
-            slot.hdr.reset(&rt.drm, slot.connector);
+            slot.hdr.reset(&gpu.drm, slot.connector);
             if let Some(surface) = slot.drm_surface.as_ref() {
                 let _ = surface.use_vrr(false);
             }
         }
-        slot.gamma.reset(&rt.drm, slot.crtc);
+        slot.gamma.reset(&gpu.drm, slot.crtc);
         slot.hdr.invalidate_cache();
         slot.hdr_needs_modeset_commit = true;
     } else {
         slot.gamma
-            .reapply_or_reset(&rt.drm, slot.crtc, active_lut.as_ref());
+            .reapply_or_reset(&gpu.drm, slot.crtc, active_lut.as_ref());
     }
     slot.needs_redraw = true;
     slot.first_frame = true;
     rt.dpms
         .mark_output_state(&slot.name, OutputPowerState::On, ctx.now);
     Some(true)
+}
+
+fn reset_all_slots_for_resume(rt: &mut DrmRuntime) -> Vec<(kylver_gpu::PanelId, u32, u32)> {
+    let mut pending_overlay_dones = Vec::new();
+    for slot in rt.outputs.values_mut() {
+        if let Some(gpu) = rt.gpus.get(&slot.gpu_node).and_then(DrmGpuSlot::active) {
+            reset_slot_for_resume(&gpu.drm, &mut rt.scene, slot, &mut pending_overlay_dones);
+        }
+    }
+    pending_overlay_dones
 }
 
 fn restore_session_outputs_on_activate(rt: &mut DrmRuntime, preserve_dpms_off: bool) {
@@ -431,13 +452,9 @@ fn restore_session_outputs_on_activate(rt: &mut DrmRuntime, preserve_dpms_off: b
     };
 
     rt.consumed_ssd_buttons.clear();
-    rt.client_fb_cache.clear();
-    rt.overlay_fb_cache.clear();
+    rt.clear_all_gpu_fb_caches();
 
-    let mut pending_overlay_dones = Vec::new();
-    for slot in rt.outputs.values_mut() {
-        reset_slot_for_resume(&rt.drm, &mut rt.scene, slot, &mut pending_overlay_dones);
-    }
+    let pending_overlay_dones = reset_all_slots_for_resume(rt);
 
     let output_ids: Vec<OutputId> = rt.outputs.keys().copied().collect();
     let mut resumed_output_power: Vec<(OutputId, bool)> = Vec::new();
@@ -492,29 +509,45 @@ fn handle_session_activate(rt: &mut DrmRuntime) {
         slot.session_lock_frame_pending = false;
     }
     reapply_input_and_lock_on_activate(rt);
+    // Re-scan sysfs status on Dormant secondary GPUs in case a display was attached while away.
+    wake_dormant_gpus_on_activate(rt);
     // Preserve DPMS-off when a drained `Switch::Lid` close policy (`LockOnly` / `LockAndSuspend`)
     // just turned `core.is_dpms_on()` off during this activation turn.
     let preserve_dpms_off = !rt.state.core.is_dpms_on();
     reconcile_and_restore_outputs_on_resume(rt, preserve_dpms_off);
-    let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
+    // Feed already-Active secondary GPUs through lifecycle reducer so unplugs during S3 start
+    // the dormant teardown debounce immediately.
+    for gpu_node in rt.active_gpu_nodes() {
+        if gpu_node != rt.primary_node {
+            notify_secondary_gpu_outputs_reconciled(rt, gpu_node);
+        }
+    }
+    let _ = rt
+        .state
+        .update_drm_syncobj_device(rt.primary_gpu().drm_fd.clone());
 }
 
-fn register_drm_notifier_source(
+pub(super) fn register_drm_notifier_source(
     handle: &LoopHandle<'static, DrmRuntime>,
+    gpu_node: DrmNode,
     drm_notifier: DrmDeviceNotifier,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<RegistrationToken> {
     handle
-        .insert_source(drm_notifier, |event, meta, rt| {
-            handle_drm_event(rt, event, *meta);
+        .insert_source(drm_notifier, move |event, meta, rt| {
+            handle_drm_event(rt, gpu_node, event, *meta);
         })
-        .map_err(|err| anyhow::anyhow!("failed to register DRM notifier: {err}"))?;
-    Ok(())
+        .map_err(|err| anyhow::anyhow!("failed to register DRM notifier for {gpu_node:?}: {err}"))
 }
 
-fn handle_drm_event(rt: &mut DrmRuntime, event: DrmEvent, meta: Option<DrmEventMetadata>) {
+fn handle_drm_event(
+    rt: &mut DrmRuntime,
+    gpu_node: DrmNode,
+    event: DrmEvent,
+    meta: Option<DrmEventMetadata>,
+) {
     match event {
-        DrmEvent::VBlank(crtc) => handle_drm_vblank(rt, crtc, meta),
-        DrmEvent::Error(err) => warn!(error = %err, "DRM device error event"),
+        DrmEvent::VBlank(crtc) => handle_drm_vblank(rt, gpu_node, crtc, meta),
+        DrmEvent::Error(err) => warn!(?gpu_node, error = %err, "DRM device error event"),
     }
 }
 
@@ -697,16 +730,25 @@ fn record_vblank_contents(rt: &mut DrmRuntime, result: &mut VBlankPromotionResul
     }
 }
 
-fn handle_drm_vblank(rt: &mut DrmRuntime, crtc: crtc::Handle, meta: Option<DrmEventMetadata>) {
+fn handle_drm_vblank(
+    rt: &mut DrmRuntime,
+    gpu_node: DrmNode,
+    crtc: crtc::Handle,
+    meta: Option<DrmEventMetadata>,
+) {
     let mut session_lock_presented_output: Option<OutputId> = None;
     let clk_id = rt.state.presentation_clock_id();
+    let effective_meta = rt
+        .gpu_active(gpu_node)
+        .filter(|gpu| gpu.presentation_clk_id == clk_id)
+        .and(meta);
     let sched_cfg = rt.effective_frame_scheduling_config();
     let promotion = rt
         .crtc_to_output
-        .get(&crtc)
+        .get(&(gpu_node, crtc))
         .copied()
         .and_then(|output_id| rt.outputs.get_mut(&output_id))
-        .map(|slot| promote_vblank_slot_frame(slot, meta, clk_id, sched_cfg));
+        .map(|slot| promote_vblank_slot_frame(slot, effective_meta, clk_id, sched_cfg));
 
     if let Some(mut result) = promotion {
         let output_id = result.output_id;

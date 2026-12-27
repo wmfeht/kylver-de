@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use std::collections::{HashMap, HashSet};
 
 use kylver_core::OutputId;
 use kylver_gpu::{DrmFormatModifier, ScanoutFormatModifier};
@@ -13,10 +9,10 @@ use smithay::{
     backend::{
         allocator::{
             Allocator, Fourcc,
-            gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice},
+            gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags},
         },
         drm::{
-            DrmDeviceFd,
+            DrmDeviceFd, DrmNode,
             gbm::{GbmFramebuffer, framebuffer_from_bo},
         },
     },
@@ -27,18 +23,15 @@ use smithay::{
     utils::Transform,
 };
 
-use crate::{
-    color_management::edid_calibration_from_summary, monitors::PendingOutputChange,
-    output_management::OutputConfigValidator,
-};
+use crate::{monitors::PendingOutputChange, output_management::OutputConfigValidator};
 
 use super::super::{
     connectors::DiscoveredConnector,
     formats::{ScanoutFormatSelection, negotiate_scanout_format_for_hdr},
     hdr::{
         CrtcAtomicProps, DrmHdrController, HDR_OUTPUT_METADATA_LEN, HdrCapabilityInputs,
-        HdrOutputMetadataInput, PlaneAtomicProps, ProbedHdrProps, ScopedPropertyBlob,
-        is_io_error_busy, overlay_planes_attached_to_crtc, pack_hdr_output_metadata,
+        PlaneAtomicProps, ProbedHdrProps, ScopedPropertyBlob, is_io_error_busy,
+        overlay_planes_attached_to_crtc,
     },
     modes::{ModeMatchQuery, find_matching_drm_mode},
     runtime::DrmRuntime,
@@ -72,24 +65,18 @@ pub(in crate::backend::drm) struct ValidatorOverflowConnector {
     pub(in crate::backend::drm) connector: connector::Handle,
     pub(in crate::backend::drm) possible_crtcs: Vec<crtc::Handle>,
     pub(in crate::backend::drm) available_modes: Vec<Mode>,
-    pub(in crate::backend::drm) preferred_mode: Mode,
+    pub(in crate::backend::drm) preferred_mode: Option<Mode>,
     pub(in crate::backend::drm) hdr_props: ProbedHdrProps,
     pub(in crate::backend::drm) edid_is_hdr_capable: bool,
     pub(in crate::backend::drm) output_bpc: OutputBpc,
     pub(in crate::backend::drm) hdr_metadata_bytes: [u8; HDR_OUTPUT_METADATA_LEN],
 }
 
-#[derive(Debug, Clone, Default)]
-pub(in crate::backend::drm) struct DrmValidatorSnapshot {
-    pub(in crate::backend::drm) is_atomic: bool,
-    pub(in crate::backend::drm) supports_dmabuf_export: bool,
-    pub(in crate::backend::drm) session_active: bool,
-    pub(in crate::backend::drm) vulkan_modifiers: Vec<DrmFormatModifier>,
-    pub(in crate::backend::drm) active_slots: Vec<ValidatorActiveSlot>,
-    pub(in crate::backend::drm) overflow_connectors: Vec<ValidatorOverflowConnector>,
-}
-
-pub(in crate::backend::drm) type SharedDrmValidatorSnapshot = Rc<RefCell<DrmValidatorSnapshot>>;
+pub(in crate::backend::drm) use super::validator_snapshot::{
+    DrmGpuValidatorEntry, DrmValidatorSnapshot, SharedDrmValidatorSnapshot,
+    build_drm_hdr_capability_resolver, compute_slot_hdr_metadata_config,
+    evict_gpu_from_validator_snapshot, refresh_drm_validator_snapshot,
+};
 
 struct ScopedDumbBuffer<'a> {
     drm_fd: &'a DrmDeviceFd,
@@ -144,11 +131,36 @@ impl<'a> TempValidationResources<'a> {
     }
 }
 
+fn precheck_hdr_change_allowed(
+    snap: &DrmValidatorSnapshot,
+    is_secondary_or_dumb: bool,
+    change: &PendingOutputChange,
+) -> Result<(), String> {
+    if !change.enabled || !change.hdr {
+        return Ok(());
+    }
+    if is_secondary_or_dumb {
+        return Err(format!(
+            "cannot enable HDR on `{}`: secondary or dumb-only GPU uses SDR CPU fallback",
+            change.name
+        ));
+    }
+    if !snap.supports_dmabuf_export {
+        return Err(format!(
+            "cannot enable HDR on `{}`: Vulkan DMA-BUF export is unavailable",
+            change.name
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::backend::drm) fn precheck_validator_changes(
     snap: &DrmValidatorSnapshot,
+    is_atomic: bool,
+    is_secondary_or_dumb: bool,
     changes: &[PendingOutputChange],
 ) -> Result<bool, String> {
-    if !snap.is_atomic {
+    if !is_atomic {
         if let Some(hdr_head) = changes.iter().find(|c| c.hdr) {
             return Err(format!(
                 "cannot enable HDR on `{}`: atomic KMS is required",
@@ -157,14 +169,8 @@ pub(in crate::backend::drm) fn precheck_validator_changes(
         }
         return Ok(false);
     }
-    if let Some(bad) = changes
-        .iter()
-        .find(|c| c.enabled && c.hdr && !snap.supports_dmabuf_export)
-    {
-        return Err(format!(
-            "cannot enable HDR on `{}`: Vulkan DMA-BUF export is unavailable",
-            bad.name
-        ));
+    for change in changes {
+        precheck_hdr_change_allowed(snap, is_secondary_or_dumb, change)?;
     }
     if !snap.session_active {
         return Err(
@@ -222,39 +228,59 @@ pub(in crate::backend::drm) fn seed_occupied_crtcs(
 }
 
 pub(in crate::backend::drm) fn build_drm_output_validator(
-    drm_fd: DrmDeviceFd,
-    gbm: GbmDevice<DrmDeviceFd>,
     snapshot: SharedDrmValidatorSnapshot,
 ) -> OutputConfigValidator {
     Box::new(move |changes| {
         let snap = snapshot.borrow();
-        validate_changes_with_snapshot(&drm_fd, &gbm, &snap, changes)
+        validate_changes_with_snapshot(&snap, changes)
     })
 }
 
 fn validate_changes_with_snapshot(
-    drm_fd: &DrmDeviceFd,
-    gbm: &GbmDevice<DrmDeviceFd>,
     snap: &DrmValidatorSnapshot,
     changes: &[PendingOutputChange],
 ) -> Result<(), String> {
-    if !precheck_validator_changes(snap, changes)? {
-        return Ok(());
-    }
     if changes.is_empty() {
         return Ok(());
     }
 
+    let mut grouped: HashMap<DrmNode, Vec<PendingOutputChange>> = HashMap::new();
+    for change in changes {
+        if let Some(node) = snap.find_gpu_for_output(&change.name) {
+            grouped.entry(node).or_default().push(change.clone());
+        }
+    }
+
+    for (node, gpu_changes) in &grouped {
+        let Some(entry) = snap.gpus.get(node) else {
+            continue;
+        };
+        let is_secondary_or_dumb = !snap.is_primary_gpu(*node) || entry.gbm.is_none();
+        validate_single_gpu_changes(snap, entry, is_secondary_or_dumb, gpu_changes)?;
+    }
+    Ok(())
+}
+
+fn validate_single_gpu_changes(
+    snap: &DrmValidatorSnapshot,
+    entry: &DrmGpuValidatorEntry,
+    is_secondary_or_dumb: bool,
+    changes: &[PendingOutputChange],
+) -> Result<(), String> {
+    if !precheck_validator_changes(snap, entry.is_atomic, is_secondary_or_dumb, changes)? {
+        return Ok(());
+    }
+    let drm_fd = &entry.drm_fd;
     let (disables, enables) = order_validation_changes(changes);
     let mut req = AtomicModeReq::new();
     let mut resources = TempValidationResources::new();
-    let mut occupied_crtcs = seed_occupied_crtcs(&snap.active_slots, &disables, &enables);
-    let active_by_name: HashMap<&str, &ValidatorActiveSlot> = snap
+    let mut occupied_crtcs = seed_occupied_crtcs(&entry.active_slots, &disables, &enables);
+    let active_by_name: HashMap<&str, &ValidatorActiveSlot> = entry
         .active_slots
         .iter()
         .map(|s| (s.name.as_str(), s))
         .collect();
-    let overflow_by_name: HashMap<&str, &ValidatorOverflowConnector> = snap
+    let overflow_by_name: HashMap<&str, &ValidatorOverflowConnector> = entry
         .overflow_connectors
         .iter()
         .map(|o| (o.name.as_str(), o))
@@ -266,38 +292,69 @@ fn validate_changes_with_snapshot(
         }
     }
 
-    let mut allocator = GbmAllocator::new(
-        gbm.clone(),
-        GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
-    );
+    let mut allocator = entry.gbm.as_ref().map(|gbm| {
+        GbmAllocator::new(
+            gbm.clone(),
+            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+        )
+    });
+    let mut ctx = EnableChangeContext {
+        drm_fd,
+        allocator: allocator.as_mut(),
+        snap,
+        active_by_name: &active_by_name,
+        overflow_by_name: &overflow_by_name,
+        occupied_crtcs: &mut occupied_crtcs,
+        req: &mut req,
+        resources: &mut resources,
+    };
     for change in enables {
-        if let Some(slot) = active_by_name.get(change.name.as_str()) {
-            add_enable_active_slot_to_req(
-                drm_fd,
-                &mut allocator,
-                snap,
-                slot,
-                change,
-                &mut req,
-                &mut resources,
-            )?;
-            occupied_crtcs.insert(slot.crtc);
-        } else if let Some(overflow) = overflow_by_name.get(change.name.as_str()) {
-            let claimed_crtc = add_enable_overflow_to_req(
-                drm_fd,
-                &mut allocator,
-                snap,
-                overflow,
-                change,
-                &occupied_crtcs,
-                &mut req,
-                &mut resources,
-            )?;
-            occupied_crtcs.insert(claimed_crtc);
-        }
+        apply_enable_change_to_req(&mut ctx, change)?;
     }
 
     commit_test_only_with_ebusy_retry(drm_fd, req)
+}
+
+struct EnableChangeContext<'a, 'b> {
+    drm_fd: &'a DrmDeviceFd,
+    allocator: Option<&'b mut GbmAllocator<DrmDeviceFd>>,
+    snap: &'b DrmValidatorSnapshot,
+    active_by_name: &'b HashMap<&'b str, &'b ValidatorActiveSlot>,
+    overflow_by_name: &'b HashMap<&'b str, &'b ValidatorOverflowConnector>,
+    occupied_crtcs: &'b mut HashSet<crtc::Handle>,
+    req: &'b mut AtomicModeReq,
+    resources: &'b mut TempValidationResources<'a>,
+}
+
+fn apply_enable_change_to_req(
+    ctx: &mut EnableChangeContext<'_, '_>,
+    change: &PendingOutputChange,
+) -> Result<(), String> {
+    if let Some(slot) = ctx.active_by_name.get(change.name.as_str()) {
+        add_enable_active_slot_to_req(
+            ctx.drm_fd,
+            ctx.allocator.as_deref_mut(),
+            ctx.snap,
+            slot,
+            change,
+            ctx.req,
+            ctx.resources,
+        )?;
+        ctx.occupied_crtcs.insert(slot.crtc);
+    } else if let Some(overflow) = ctx.overflow_by_name.get(change.name.as_str()) {
+        let claimed_crtc = add_enable_overflow_to_req(
+            ctx.drm_fd,
+            ctx.allocator.as_deref_mut(),
+            ctx.snap,
+            overflow,
+            change,
+            ctx.occupied_crtcs,
+            ctx.req,
+            ctx.resources,
+        )?;
+        ctx.occupied_crtcs.insert(claimed_crtc);
+    }
+    Ok(())
 }
 
 fn add_disable_slot_to_req(
@@ -321,7 +378,7 @@ fn add_disable_slot_to_req(
 
 fn add_enable_active_slot_to_req<'a>(
     drm_fd: &'a DrmDeviceFd,
-    allocator: &mut GbmAllocator<DrmDeviceFd>,
+    allocator: Option<&mut GbmAllocator<DrmDeviceFd>>,
     snap: &DrmValidatorSnapshot,
     slot: &ValidatorActiveSlot,
     change: &PendingOutputChange,
@@ -384,7 +441,7 @@ fn add_enable_active_slot_to_req<'a>(
 )]
 fn add_enable_overflow_to_req<'a>(
     drm_fd: &'a DrmDeviceFd,
-    allocator: &mut GbmAllocator<DrmDeviceFd>,
+    allocator: Option<&mut GbmAllocator<DrmDeviceFd>>,
     snap: &DrmValidatorSnapshot,
     overflow: &ValidatorOverflowConnector,
     change: &PendingOutputChange,
@@ -411,8 +468,7 @@ fn add_enable_overflow_to_req<'a>(
         })?;
     let (primary_plane, primary_formats) = find_primary_plane_for_crtc(drm_fd, crtc)
         .ok_or_else(|| format!("no compatible primary plane found for CRTC {crtc:?}"))?;
-    let target_mode =
-        resolve_change_mode(&overflow.available_modes, overflow.preferred_mode, change);
+    let target_mode = resolve_overflow_target_mode(overflow, change)?;
     let selection = negotiate_scanout_format_for_hdr(
         &primary_formats,
         &snap.vulkan_modifiers,
@@ -541,14 +597,14 @@ fn attach_validation_head<'a>(
 
 fn allocate_validation_fb<'a>(
     drm_fd: &'a DrmDeviceFd,
-    allocator: &mut GbmAllocator<DrmDeviceFd>,
+    allocator: Option<&mut GbmAllocator<DrmDeviceFd>>,
     size: (u32, u32),
     selection: &ScanoutFormatSelection,
     hdr_enabled: bool,
     supports_dmabuf_export: bool,
     resources: &mut TempValidationResources<'a>,
 ) -> Result<framebuffer::Handle, String> {
-    if supports_dmabuf_export {
+    if supports_dmabuf_export && let Some(allocator) = allocator {
         let gbm_res = allocator
             .create_buffer(size.0, size.1, selection.fourcc, &selection.modifiers)
             .map_err(|err| format!("GBM validation buffer allocation failed: {err}"))
@@ -568,13 +624,28 @@ fn allocate_validation_fb<'a>(
             Err(_) => {}
         }
     } else if hdr_enabled {
-        return Err("HDR requires Vulkan DMA-BUF export for validation".to_owned());
+        return Err("HDR requires Vulkan DMA-BUF export and GBM for validation".to_owned());
     }
 
     let dumb = ScopedDumbBuffer::create(drm_fd, size)?;
     let handle = dumb.fb();
     resources.dumb_fbs.push(dumb);
     Ok(handle)
+}
+
+fn resolve_overflow_target_mode(
+    overflow: &ValidatorOverflowConnector,
+    change: &PendingOutputChange,
+) -> Result<Mode, String> {
+    overflow
+        .preferred_mode
+        .map(|fallback| resolve_change_mode(&overflow.available_modes, fallback, change))
+        .ok_or_else(|| {
+            format!(
+                "no preferred mode recorded for overflow connector `{}`",
+                overflow.name
+            )
+        })
 }
 
 fn resolve_change_mode(modes: &[Mode], fallback: Mode, change: &PendingOutputChange) -> Mode {
@@ -775,14 +846,24 @@ pub(in crate::backend::drm) fn connector_is_hdr_capable_crtc_free(
 
 pub(in crate::backend::drm) fn overflow_connector_is_hdr_capable(
     rt: &DrmRuntime,
+    gpu_node: DrmNode,
     disc: &DiscoveredConnector,
     force_hdr_capable: bool,
 ) -> bool {
-    let hdr_ctrl = DrmHdrController::probe(&rt.drm, disc.connector);
+    if gpu_node != rt.primary_node {
+        return false;
+    }
+    let Some(gpu) = rt.gpu_active(gpu_node) else {
+        return false;
+    };
+    if gpu.is_dumb_only() {
+        return false;
+    }
+    let hdr_ctrl = DrmHdrController::probe(&gpu.drm, disc.connector);
     connector_is_hdr_capable_crtc_free(
-        &rt.drm,
+        &gpu.drm,
         CrtcFreeHdrProbe {
-            is_atomic: rt.drm.is_atomic(),
+            is_atomic: gpu.drm.is_atomic(),
             supports_dmabuf_export: rt.panel_host.context().supports_dmabuf_export(),
             hdr_props_supported: hdr_ctrl.is_supported(),
             edid_is_hdr_capable: disc.edid_hdr_caps.is_hdr_capable(),
@@ -791,86 +872,4 @@ pub(in crate::backend::drm) fn overflow_connector_is_hdr_capable(
             vulkan_modifiers: rt.panel_host.context().drm_format_modifiers(),
         },
     )
-}
-
-pub(in crate::backend::drm) fn refresh_drm_validator_snapshot(rt: &DrmRuntime) {
-    let Some(ref shared) = rt.validator_snapshot else {
-        return;
-    };
-    let mut snap = shared.borrow_mut();
-    snap.is_atomic = rt.drm.is_atomic();
-    snap.supports_dmabuf_export = rt.panel_host.context().supports_dmabuf_export();
-    snap.session_active = rt.session_active;
-    snap.vulkan_modifiers = rt.panel_host.context().drm_format_modifiers().to_vec();
-    snap.active_slots = rt
-        .outputs
-        .iter()
-        .filter_map(|(&output_id, slot)| {
-            let surface = slot.drm_surface.as_ref()?;
-            let (output_bpc, hdr_metadata_bytes) =
-                compute_slot_hdr_metadata_config(rt, output_id, &slot.name, &slot.edid_hdr_caps);
-            Some(ValidatorActiveSlot {
-                output_id,
-                name: slot.name.clone(),
-                connector: slot.connector,
-                crtc: slot.crtc,
-                primary_plane: surface.plane(),
-                cursor_plane: slot.hw_cursor.cursor_plane(),
-                overlay_planes: slot.overlay_plane_handles.clone(),
-                primary_plane_formats: slot.primary_plane_formats.clone(),
-                available_modes: slot.available_modes.clone(),
-                current_mode: slot.current_mode,
-                hdr_props: slot.hdr.props().clone(),
-                edid_is_hdr_capable: slot.edid_hdr_caps.is_hdr_capable(),
-                output_bpc,
-                hdr_metadata_bytes,
-                enabled: slot.enabled,
-            })
-        })
-        .collect();
-    snap.overflow_connectors = rt
-        .overflow_connectors
-        .iter()
-        .map(|(&output_id, disc)| {
-            let hdr_ctrl = DrmHdrController::probe(&rt.drm, disc.connector);
-            let (output_bpc, hdr_metadata_bytes) =
-                compute_slot_hdr_metadata_config(rt, output_id, &disc.name, &disc.edid_hdr_caps);
-            ValidatorOverflowConnector {
-                output_id,
-                name: disc.name.clone(),
-                connector: disc.connector,
-                possible_crtcs: disc.possible_crtcs.clone(),
-                available_modes: disc.available_modes.clone(),
-                preferred_mode: disc.preferred_mode,
-                hdr_props: hdr_ctrl.props().clone(),
-                edid_is_hdr_capable: disc.edid_hdr_caps.is_hdr_capable(),
-                output_bpc,
-                hdr_metadata_bytes,
-            }
-        })
-        .collect();
-}
-
-pub(super) fn compute_slot_hdr_metadata_config(
-    rt: &DrmRuntime,
-    output_id: OutputId,
-    name: &str,
-    edid_hdr_caps: &crate::edid::EdidHdrCapabilities,
-) -> (OutputBpc, [u8; HDR_OUTPUT_METADATA_LEN]) {
-    let (serial, edid_cal) = rt
-        .state
-        .outputs
-        .get(output_id)
-        .map(|m| {
-            let s = (!m.info.serial.trim().is_empty()).then(|| m.info.serial.clone());
-            (s, edid_calibration_from_summary(&m.info))
-        })
-        .unwrap_or_default();
-    let cal = rt
-        .state
-        .hdr_store
-        .effective_calibration(name, serial.as_deref(), edid_cal);
-    let bytes =
-        pack_hdr_output_metadata(HdrOutputMetadataInput::from_calibration(cal, edid_hdr_caps));
-    (cal.output_bpc, bytes)
 }

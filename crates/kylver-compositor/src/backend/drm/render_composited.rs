@@ -198,8 +198,18 @@ fn acquire_gbm_slot_and_fb(
     rt: &DrmRuntime,
     slot: &mut DrmOutputSlot,
 ) -> Result<(Slot<GbmBuffer>, framebuffer::Handle, u64), CompositedFrameError> {
+    let gpu = rt.gpu_active(slot.gpu_node).ok_or_else(|| {
+        CompositedFrameError::FallbackToCpu("owning DRM GPU is not active".to_owned())
+    })?;
+    let exporter = gpu.exporter.as_ref().ok_or_else(|| {
+        CompositedFrameError::FallbackToCpu("DRM device has no GBM framebuffer exporter".to_owned())
+    })?;
     let gbm_slot = slot
         .gbm_swapchain
+        .as_mut()
+        .ok_or_else(|| {
+            CompositedFrameError::FallbackToCpu("output has no GBM scanout swapchain".to_owned())
+        })?
         .acquire()
         .map_err(|err| {
             CompositedFrameError::FallbackToCpu(format!("GBM swapchain acquire failed: {err}"))
@@ -209,8 +219,8 @@ fn acquire_gbm_slot_and_fb(
         })?;
     let fb_handle = ensure_slot_framebuffer(
         &gbm_slot,
-        &rt.exporter,
-        &rt.drm_fd,
+        exporter,
+        &gpu.drm_fd,
         slot.scanout_config.use_opaque,
     )
     .map_err(|err| {
@@ -717,68 +727,28 @@ fn submit_and_finalize_dmabuf_slot(
         return Ok(());
     }
 
+    let Some(gpu) = rt.gpu_active(slot.gpu_node) else {
+        return Err(CompositedFrameError::Inactive);
+    };
     let damage_clips_blob = build_dmabuf_damage_clips_blob(
-        &rt.drm_fd,
+        &gpu.drm_fd,
         slot,
         (ctx.desired_vrr, args.output_u32),
         args.damage_plan.as_ref(),
     );
-    let Some(surface) = slot.drm_surface.as_ref() else {
-        return Err(CompositedFrameError::RetryLater(
-            "DrmSurface detached before steady-state GBM submit".to_owned(),
-        ));
-    };
-    let spec = CompositedPlanesSpec {
-        connector_name: &slot.name,
-        desired_vrr: ctx.desired_vrr,
-        output_size: args.output_u32,
-        primary_fb: args.fb_handle,
-        primary_transform: primary_plan.kms_transform,
-        primary_fence: args.in_fence.as_ref().map(AsFd::as_fd),
-        primary_damage_clips: damage_clips_blob.as_ref().map(PlaneDamageClips::blob),
-        previously_active_overlays: &slot.active_overlay_planes,
-        first_frame: slot.first_frame,
-    };
-    let queue_res = if slot.hdr_enabled {
-        queue_hdr_composited_planes(
-            &rt.drm,
-            slot.crtc,
-            surface,
-            &mut slot.vrr,
-            &mut slot.hw_cursor,
-            spec,
-        )
-        .map_err(|err| {
-            slot.damage_tracker.invalidate_full();
-            match err {
-                super::hdr::commit::HdrPlaneCommitError::Busy => CompositedFrameError::Busy,
-                super::hdr::commit::HdrPlaneCommitError::Inactive => CompositedFrameError::Inactive,
-                super::hdr::commit::HdrPlaneCommitError::Failed(msg) => {
-                    slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
-                    CompositedFrameError::RetryLater(format!(
-                        "DRM HDR commit failed for composited GBM frame: {msg}"
-                    ))
-                }
-            }
-        })
-    } else {
-        queue_composited_planes(surface, &mut slot.vrr, &mut slot.hw_cursor, spec).map_err(|err| {
-            // Conservatively reset damage history on failed/EBUSY commits so the rendered
-            // swapchain slot cannot desynchronize buffer ages or scanout state on retry.
-            slot.damage_tracker.invalidate_full();
-            if is_drm_error_busy(&err) {
-                CompositedFrameError::Busy
-            } else if is_drm_error_inactive(&err) {
-                CompositedFrameError::Inactive
-            } else {
-                slot.escalate_modeset_after_kms_error(rt.session_active, false, Instant::now());
-                CompositedFrameError::RetryLater(format!(
-                    "DRM commit/page_flip failed for composited GBM frame: {err}"
-                ))
-            }
-        })
-    };
-    let cursor_failed = queue_res?;
+    let cursor_failed = queue_dmabuf_slot_planes(
+        &gpu.drm,
+        slot,
+        rt.session_active,
+        DmabufQueueInputs {
+            desired_vrr: ctx.desired_vrr,
+            output_u32: args.output_u32,
+            fb_handle: args.fb_handle,
+            primary_transform: primary_plan.kms_transform,
+            in_fence: args.in_fence.as_ref(),
+            damage_clips_blob: damage_clips_blob.as_ref(),
+        },
+    )?;
 
     record_composited_dmabuf_submitted(
         rt,
@@ -793,6 +763,81 @@ fn submit_and_finalize_dmabuf_slot(
         },
     );
     Ok(())
+}
+
+struct DmabufQueueInputs<'a> {
+    desired_vrr: bool,
+    output_u32: (u32, u32),
+    fb_handle: framebuffer::Handle,
+    primary_transform: smithay::utils::Transform,
+    in_fence: Option<&'a OwnedFd>,
+    damage_clips_blob: Option<&'a PlaneDamageClips>,
+}
+
+fn queue_dmabuf_slot_planes(
+    drm: &smithay::backend::drm::DrmDevice,
+    slot: &mut DrmOutputSlot,
+    session_active: bool,
+    inputs: DmabufQueueInputs<'_>,
+) -> Result<bool, CompositedFrameError> {
+    let Some(surface) = slot.drm_surface.as_ref() else {
+        return Err(CompositedFrameError::RetryLater(
+            "DrmSurface detached before steady-state GBM submit".to_owned(),
+        ));
+    };
+    let spec = CompositedPlanesSpec {
+        connector_name: &slot.name,
+        desired_vrr: inputs.desired_vrr,
+        output_size: inputs.output_u32,
+        primary_fb: inputs.fb_handle,
+        primary_transform: inputs.primary_transform,
+        primary_fence: inputs.in_fence.map(AsFd::as_fd),
+        primary_damage_clips: inputs.damage_clips_blob.map(PlaneDamageClips::blob),
+        previously_active_overlays: &slot.active_overlay_planes,
+        first_frame: slot.first_frame,
+    };
+    if slot.hdr_enabled {
+        return queue_hdr_composited_planes(
+            drm,
+            slot.crtc,
+            surface,
+            &mut slot.vrr,
+            &mut slot.hw_cursor,
+            spec,
+        )
+        .map_err(|err| map_hdr_plane_commit_error(slot, session_active, err));
+    }
+    queue_composited_planes(surface, &mut slot.vrr, &mut slot.hw_cursor, spec).map_err(|err| {
+        slot.damage_tracker.invalidate_full();
+        if is_drm_error_busy(&err) {
+            CompositedFrameError::Busy
+        } else if is_drm_error_inactive(&err) {
+            CompositedFrameError::Inactive
+        } else {
+            slot.escalate_modeset_after_kms_error(session_active, false, Instant::now());
+            CompositedFrameError::RetryLater(format!(
+                "DRM commit/page_flip failed for composited GBM frame: {err}"
+            ))
+        }
+    })
+}
+
+fn map_hdr_plane_commit_error(
+    slot: &mut DrmOutputSlot,
+    session_active: bool,
+    err: super::hdr::commit::HdrPlaneCommitError,
+) -> CompositedFrameError {
+    slot.damage_tracker.invalidate_full();
+    match err {
+        super::hdr::commit::HdrPlaneCommitError::Busy => CompositedFrameError::Busy,
+        super::hdr::commit::HdrPlaneCommitError::Inactive => CompositedFrameError::Inactive,
+        super::hdr::commit::HdrPlaneCommitError::Failed(msg) => {
+            slot.escalate_modeset_after_kms_error(session_active, false, Instant::now());
+            CompositedFrameError::RetryLater(format!(
+                "DRM HDR commit failed for composited GBM frame: {msg}"
+            ))
+        }
+    }
 }
 
 fn build_dmabuf_damage_clips_blob(
@@ -845,7 +890,9 @@ fn record_composited_dmabuf_submitted(
         slot.damage_tracker.invalidate_full();
     }
     slot.active_overlay_planes.clear();
-    slot.gbm_swapchain.submitted(&frame.gbm_slot);
+    if let Some(swapchain) = slot.gbm_swapchain.as_mut() {
+        swapchain.submitted(&frame.gbm_slot);
+    }
     let receipts = slot.take_receipts(rt);
     slot.pending_frame = Some(PresentedFrame::composited(
         PresentedBuffer::CompositedGbm {

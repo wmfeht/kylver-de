@@ -79,7 +79,92 @@ pub(super) struct SelectedGpu {
     pub(super) primary_node: Option<DrmNode>,
     pub(super) render_node: Option<DrmNode>,
     pub(super) pci_bus_id: Option<String>,
+    pub(super) driver: String,
+    pub(super) boot_vga: bool,
     pub(super) discovered_gpus: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct SecondaryGpuFilter {
+    pub(super) devices: Vec<String>,
+    pub(super) has_non_stub_gpu: bool,
+    pub(super) enforce_allowlist: bool,
+}
+
+impl SecondaryGpuFilter {
+    pub(super) fn from_seat(candidates: &[GpuCandidate], devices: &[String]) -> Self {
+        let has_non_stub_gpu = candidates
+            .iter()
+            .any(|c| c.class() != kylver_core::GpuClass::Stub);
+        let enforce_allowlist =
+            !devices.is_empty() && any_candidate_matches_allowlist(candidates, devices);
+        Self {
+            devices: devices.to_vec(),
+            has_non_stub_gpu,
+            enforce_allowlist,
+        }
+    }
+
+    pub(super) fn accepts(&self, candidate: &GpuCandidate) -> bool {
+        if self.has_non_stub_gpu && candidate.class() == kylver_core::GpuClass::Stub {
+            return false;
+        }
+        if self.enforce_allowlist
+            && !self
+                .devices
+                .iter()
+                .any(|spec| candidate_matches_spec(candidate, spec))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+pub(super) struct SeatGpuSelection {
+    pub(super) primary: SelectedGpu,
+    pub(super) secondaries: Vec<DiscoveredGpu>,
+    pub(super) secondary_gpu_filter: SecondaryGpuFilter,
+    pub(super) allow_dormant_secondary: bool,
+    pub(super) dormant_teardown_delay: std::time::Duration,
+}
+
+pub(super) fn is_dumb_only_gpu(render_node: Option<DrmNode>, driver: &str) -> bool {
+    render_node.is_none()
+        || ["evdi", "udl", "vkms", "simpledrm"]
+            .iter()
+            .any(|name| driver.trim().eq_ignore_ascii_case(name))
+}
+
+pub(super) fn discover_gpu_by_path(card_path: &Path) -> Option<DiscoveredGpu> {
+    discover_gpu_by_path_from_sysfs(Path::new(SYS_CLASS_DRM), Path::new(DEV_DRI), card_path)
+}
+
+pub(super) fn discover_gpu_by_path_from_sysfs(
+    sys_drm_dir: &Path,
+    dev_dri_dir: &Path,
+    card_path: &Path,
+) -> Option<DiscoveredGpu> {
+    let card_name = card_path.file_name()?.to_str()?;
+    let _ = parse_card_index(card_name)?;
+    let card_sys_dir = sys_drm_dir.join(card_name);
+    if !card_sys_dir.exists() {
+        return None;
+    }
+    Some(inspect_sysfs_card(
+        sys_drm_dir,
+        dev_dri_dir,
+        card_name,
+        &card_sys_dir,
+    ))
+}
+
+// Reads `/sys/class/drm/cardX-*/status`, which is kernel-cached and safe for D3cold GPUs.
+pub(super) fn cached_connected_connector_count(card_path: &Path) -> usize {
+    let Some(card_name) = card_path.file_name().and_then(|n| n.to_str()) else {
+        return 0;
+    };
+    read_cached_connected_connectors(Path::new(SYS_CLASS_DRM), card_name).len()
 }
 
 impl SelectedGpu {
@@ -105,23 +190,52 @@ impl SelectedGpu {
     }
 }
 
-pub(super) fn choose_primary_drm_gpu(
+pub(super) fn choose_seat_drm_gpus(
     seat_name: &str,
     config: &crate::CompositorConfig,
     saved_monitors: &crate::monitors::MonitorConfigStore,
-) -> anyhow::Result<SelectedGpu> {
+) -> anyhow::Result<SeatGpuSelection> {
     let policy = build_gpu_selection_policy(config, saved_monitors);
+    let gpu_cfg = saved_monitors.gpu_config();
     let seat_gpus = discover_seat_gpus(seat_name);
-    if let Some(selected) = select_primary_gpu_from_discovered(&seat_gpus, &policy) {
-        return Ok(selected);
-    }
-    Ok(SelectedGpu {
-        card_path: super::connectors::discover_primary_gpu(seat_name)?,
-        primary_node: None,
-        render_node: None,
-        pci_bus_id: None,
-        discovered_gpus: seat_gpus.len(),
+    let primary = select_primary_gpu_from_discovered(&seat_gpus, &policy).map_or_else(
+        || {
+            super::connectors::discover_primary_gpu(seat_name).map(|card_path| SelectedGpu {
+                card_path,
+                primary_node: None,
+                render_node: None,
+                pci_bus_id: None,
+                driver: String::new(),
+                boot_vga: false,
+                discovered_gpus: seat_gpus.len(),
+            })
+        },
+        Ok,
+    )?;
+    let (secondaries, secondary_gpu_filter) =
+        filter_secondary_gpus(seat_gpus, &primary.card_path.to_string_lossy(), &policy);
+    Ok(SeatGpuSelection {
+        primary,
+        secondaries,
+        secondary_gpu_filter,
+        allow_dormant_secondary: gpu_cfg.allow_dormant_secondary,
+        dormant_teardown_delay: std::time::Duration::from_millis(gpu_cfg.dormant_teardown_delay_ms),
     })
+}
+
+fn filter_secondary_gpus(
+    seat_gpus: Vec<DiscoveredGpu>,
+    primary_card_path: &str,
+    policy: &GpuSelectionPolicy,
+) -> (Vec<DiscoveredGpu>, SecondaryGpuFilter) {
+    let candidates: Vec<GpuCandidate> = seat_gpus.iter().map(|g| g.candidate.clone()).collect();
+    let filter = SecondaryGpuFilter::from_seat(&candidates, &policy.devices);
+    let secondaries = seat_gpus
+        .into_iter()
+        .filter(|gpu| gpu.candidate.card_path != primary_card_path)
+        .filter(|gpu| filter.accepts(&gpu.candidate))
+        .collect();
+    (secondaries, filter)
 }
 
 fn build_gpu_selection_policy(
@@ -152,6 +266,8 @@ pub(super) fn select_primary_gpu_from_discovered(
         primary_node: chosen.primary_node,
         render_node: chosen.render_node,
         pci_bus_id: chosen.candidate.pci_bus_id.clone(),
+        driver: chosen.candidate.driver.clone(),
+        boot_vga: chosen.candidate.boot_vga,
         discovered_gpus: gpus.len(),
     })
 }
@@ -589,5 +705,86 @@ mod tests {
         );
         assert_eq!(gpus[2].candidate.by_path, None);
         assert_eq!(gpus[2].candidate.driver, "");
+    }
+
+    fn install_optimus_and_stub_fixture(sys_drm: &Path, dev_dri: &Path, pci_root: &Path) {
+        fs::create_dir_all(sys_drm).expect("sys_drm");
+        fs::create_dir_all(dev_dri).expect("dev_dri");
+        let specs = [
+            MockCardSpec {
+                card: "card0",
+                render: Some("renderD128"),
+                pci_bus: "0000:00:02.0",
+                vendor: "0x8086",
+                pci_class: "0x030000",
+                driver: "i915",
+                boot_vga: true,
+                connectors: &[("eDP-1", "connected")],
+            },
+            MockCardSpec {
+                card: "card1",
+                render: Some("renderD129"),
+                pci_bus: "0000:01:00.0",
+                vendor: "0x10de",
+                pci_class: "0x030000",
+                driver: "nvidia-drm",
+                boot_vga: false,
+                connectors: &[],
+            },
+            MockCardSpec {
+                card: "card2",
+                render: None,
+                pci_bus: "0000:02:00.0",
+                vendor: "0x1234",
+                pci_class: "0x030000",
+                driver: "simpledrm",
+                boot_vga: false,
+                connectors: &[],
+            },
+        ];
+        for spec in specs {
+            install_mock_card(sys_drm, dev_dri, pci_root, spec);
+        }
+    }
+
+    #[test]
+    fn filter_secondary_gpus_excludes_primary_stubs_and_honors_allowlist() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sys_drm = tmp.path().join("sys/class/drm");
+        let dev_dri = tmp.path().join("dev/dri");
+        let pci_root = tmp.path().join("pci");
+        install_optimus_and_stub_fixture(&sys_drm, &dev_dri, &pci_root);
+
+        let gpus = discover_seat_gpus_from_sysfs(&sys_drm, &dev_dri);
+        let primary_path = dev_dri.join("card0").to_string_lossy().into_owned();
+
+        let (filtered, filter) =
+            filter_secondary_gpus(gpus.clone(), &primary_path, &GpuSelectionPolicy::default());
+        assert_eq!(
+            (
+                filtered.len(),
+                filtered[0].candidate.driver.as_str(),
+                filter.has_non_stub_gpu,
+                filter.enforce_allowlist,
+                filter.accepts(&gpus[2].candidate),
+            ),
+            (1, "nvidia-drm", true, false, false)
+        );
+
+        let allow_only_primary = GpuSelectionPolicy {
+            primary: None,
+            devices: vec!["0000:00:02.0".to_owned()],
+        };
+        let (empty, allow_filter) =
+            filter_secondary_gpus(gpus.clone(), &primary_path, &allow_only_primary);
+        assert_eq!(
+            (
+                empty.is_empty(),
+                allow_filter.enforce_allowlist,
+                allow_filter.accepts(&gpus[1].candidate),
+                allow_filter.accepts(&gpus[2].candidate),
+            ),
+            (true, true, false, false)
+        );
     }
 }

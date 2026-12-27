@@ -733,6 +733,30 @@ fn read_current_active_vt() -> Option<i32> {
         .and_then(|s| s.trim().parse::<i32>().ok())
 }
 
+fn reset_hdr_slots_for_vt_switch(rt: &mut DrmRuntime) -> bool {
+    if !rt.session_active {
+        return false;
+    }
+    let mut reset_any_hdr = false;
+    for slot in rt.outputs.values_mut() {
+        if !slot.is_active() || !slot.hdr_enabled {
+            continue;
+        }
+        if let Some(gpu) = rt
+            .gpus
+            .get(&slot.gpu_node)
+            .and_then(super::gpu_state::DrmGpuSlot::active)
+        {
+            slot.hdr.reset(&gpu.drm, slot.connector);
+        }
+        if let Some(surface) = slot.drm_surface.as_ref() {
+            let _ = surface.use_vrr(false);
+        }
+        reset_any_hdr = true;
+    }
+    reset_any_hdr
+}
+
 fn apply_pending_vt_switch(rt: &mut DrmRuntime) -> bool {
     let Some(vt) = rt.state.take_pending_vt_switch() else {
         return false;
@@ -742,19 +766,7 @@ fn apply_pending_vt_switch(rt: &mut DrmRuntime) -> bool {
         return false;
     }
 
-    let mut reset_any_hdr = false;
-    if rt.session_active {
-        for slot in rt.outputs.values_mut() {
-            if !slot.is_active() || !slot.hdr_enabled {
-                continue;
-            }
-            slot.hdr.reset(&rt.drm, slot.connector);
-            if let Some(surface) = slot.drm_surface.as_ref() {
-                let _ = surface.use_vrr(false);
-            }
-            reset_any_hdr = true;
-        }
-    }
+    let reset_any_hdr = reset_hdr_slots_for_vt_switch(rt);
 
     info!(vt, "switching virtual terminal via libseat");
     if let Err(err) = rt.session.change_vt(vt) {

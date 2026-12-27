@@ -132,6 +132,7 @@ mod formats_and_buffers;
 mod frame_callbacks;
 mod hdr;
 mod input_and_dpms;
+mod multi_gpu;
 mod outputs_and_gamma;
 mod overlay_commit;
 mod runtime_and_scheduling;

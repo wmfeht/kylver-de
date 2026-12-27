@@ -230,6 +230,20 @@ fn promote_overflow_for_change(
     })
 }
 
+fn reset_slot_hardware_for_disable(
+    drm: &smithay::backend::drm::DrmDevice,
+    slot: &mut DrmOutputSlot,
+    vrr_mode: kylver_protocol::ipc::VrrMode,
+) {
+    slot.hw_cursor.release();
+    slot.ctm.reset(drm, slot.crtc);
+    slot.gamma.reset(drm, slot.crtc);
+    slot.content_type.reset(drm, slot.connector);
+    clear_slot_crtc_atomic(drm, slot, true);
+    slot.vrr.set_mode(vrr_mode);
+    slot.vrr.reset_committed_state();
+}
+
 fn apply_slot_disable(
     rt: &mut DrmRuntime,
     change: &PendingOutputChange,
@@ -239,14 +253,14 @@ fn apply_slot_disable(
     let Some(slot) = rt.outputs.get_mut(&update.target_id) else {
         return outcome;
     };
-
-    slot.hw_cursor.release();
-    slot.ctm.reset(&rt.drm, slot.crtc);
-    slot.gamma.reset(&rt.drm, slot.crtc);
-    slot.content_type.reset(&rt.drm, slot.connector);
-    clear_slot_crtc_atomic(&rt.drm, slot, true);
-    slot.vrr.set_mode(change.vrr);
-    slot.vrr.reset_committed_state();
+    let Some(gpu) = rt
+        .gpus
+        .get(&slot.gpu_node)
+        .and_then(super::gpu_state::DrmGpuSlot::active)
+    else {
+        return outcome;
+    };
+    reset_slot_hardware_for_disable(&gpu.drm, slot, change.vrr);
     outcome.disabled_vrr_capable = Some(slot.vrr.is_capable());
     outcome.hdr_active = Some(false);
     slot.hdr_enabled = change.hdr;
@@ -276,7 +290,7 @@ fn apply_slot_disable(
         .evict_cached_backdrops_for_output(slot.output_id.0);
     let _ = slot
         .dpms_prop
-        .set_power(&rt.drm, slot.connector, OutputPowerState::Off);
+        .set_power(&gpu.drm, slot.connector, OutputPowerState::Off);
     slot.enabled = false;
     slot.dpms_off = false;
     slot.session_lock_frame_pending = false;
@@ -297,76 +311,98 @@ fn apply_slot_disable(
     outcome
 }
 
+fn resolve_slot_hdr_flags(
+    slot: &DrmOutputSlot,
+    gpu: &super::gpu_state::ActiveDrmGpu,
+    vulkan: (&[kylver_gpu::DrmFormatModifier], bool),
+    req: (bool, bool, bool),
+) -> (bool, bool, bool) {
+    let (vulkan_modifiers, supports_dmabuf_export) = vulkan;
+    let (is_primary_gpu, requested_hdr, force_hdr_capable) = req;
+    let can_hdr = is_primary_gpu
+        && gpu.gbm.is_some()
+        && slot_is_hdr_capable(
+            slot,
+            gpu.drm.is_atomic(),
+            supports_dmabuf_export,
+            vulkan_modifiers,
+            force_hdr_capable,
+        );
+    let next_hdr = requested_hdr && can_hdr;
+    let polarity_mismatch =
+        gpu.gbm.is_some() && !scanout_polarity_matches(slot.scanout_config.fourcc, next_hdr);
+    (next_hdr, slot.hdr_enabled != next_hdr, polarity_mismatch)
+}
+
+fn slot_force_hdr_capable(rt: &DrmRuntime, target_id: OutputId, name: &str) -> bool {
+    let serial = rt
+        .state
+        .outputs
+        .get(target_id)
+        .and_then(|m| (!m.info.serial.trim().is_empty()).then_some(m.info.serial.as_str()));
+    rt.state
+        .hdr_store
+        .output_config_for(name, serial)
+        .is_some_and(|c| c.force_hdr_capable)
+}
+
+fn slot_actual_mode_info(slot: &DrmOutputSlot, fallback_refresh_mhz: u32) -> (u32, u32, u32) {
+    let (phys_w, phys_h) = slot.current_mode.size();
+    let actual_refresh = u32::try_from(mode_refresh_mhz(&slot.current_mode).max(1_000))
+        .unwrap_or(fallback_refresh_mhz);
+    (u32::from(phys_w), u32::from(phys_h), actual_refresh)
+}
+
 fn apply_slot_enable_or_update(
     rt: &mut DrmRuntime,
     change: &PendingOutputChange,
     update: &ResolvedSlotUpdate,
 ) -> SlotChangeOutcome {
     let mut outcome = SlotChangeOutcome::default();
-    let serial = rt
-        .state
-        .outputs
-        .get(update.target_id)
-        .and_then(|m| (!m.info.serial.trim().is_empty()).then_some(m.info.serial.as_str()));
-    let force_hdr_capable = rt
-        .state
-        .hdr_store
-        .output_config_for(&change.name, serial)
-        .is_some_and(|c| c.force_hdr_capable);
+    let force_hdr_capable = slot_force_hdr_capable(rt, update.target_id, &change.name);
     let vulkan_modifiers = rt.panel_host.context().drm_format_modifiers().to_vec();
     let supports_dmabuf_export = rt.panel_host.context().supports_dmabuf_export();
-    let is_atomic = rt.drm.is_atomic();
+    let primary_node = rt.primary_node;
     let Some(slot) = rt.outputs.get_mut(&update.target_id) else {
         return outcome;
     };
-
+    let Some(gpu) = rt
+        .gpus
+        .get(&slot.gpu_node)
+        .and_then(super::gpu_state::DrmGpuSlot::active)
+    else {
+        return outcome;
+    };
     if update.enable_crtc {
-        enable_slot_for_change(&rt.drm, &mut rt.dpms, slot);
+        enable_slot_for_change(&gpu.drm, &mut rt.dpms, slot);
     }
     let prev_hdr = slot.hdr_enabled;
-    let can_hdr = slot_is_hdr_capable(
+    let (next_hdr, hdr_toggled, polarity_mismatch) = resolve_slot_hdr_flags(
         slot,
-        is_atomic,
-        supports_dmabuf_export,
-        &vulkan_modifiers,
-        force_hdr_capable,
+        gpu,
+        (&vulkan_modifiers, supports_dmabuf_export),
+        (slot.gpu_node == primary_node, change.hdr, force_hdr_capable),
     );
-    let next_hdr = change.hdr && can_hdr;
-    let hdr_toggled = prev_hdr != next_hdr;
-    let format_polarity_mismatch = !scanout_polarity_matches(slot.scanout_config.fourcc, next_hdr);
-
     outcome.mode_switched =
         switch_slot_mode_for_change(slot, update.target_id, change, (prev_hdr, next_hdr));
     let effective_hdr = update_slot_hdr_polarity(
         slot,
-        &rt.gbm,
+        gpu.gbm.as_ref(),
         (&vulkan_modifiers, supports_dmabuf_export),
-        (
-            prev_hdr,
-            next_hdr,
-            format_polarity_mismatch,
-            update.enable_crtc,
-        ),
+        (prev_hdr, next_hdr, polarity_mismatch, update.enable_crtc),
     );
     outcome.hdr_active = Some(effective_hdr);
     outcome.hdr_polarity_changed = prev_hdr != effective_hdr;
-
-    let (phys_w, phys_h) = slot.current_mode.size();
-    let actual_w = u32::from(phys_w);
-    let actual_h = u32::from(phys_h);
-    let actual_refresh = u32::try_from(mode_refresh_mhz(&slot.current_mode).max(1_000))
-        .unwrap_or(change.refresh_mhz);
-    outcome.actual_mode_info = Some((actual_w, actual_h, actual_refresh));
-
-    let new_phys_size = Size::new(i32::from(phys_w), i32::from(phys_h));
+    let actual_mode = slot_actual_mode_info(slot, change.refresh_mhz);
+    outcome.actual_mode_info = Some(actual_mode);
+    let new_phys_size = Size::new(actual_mode.0 as i32, actual_mode.1 as i32);
     let needs_modeset_reset = outcome.mode_switched
         || slot.physical_size != new_phys_size
         || update.enable_crtc
         || hdr_toggled
-        || format_polarity_mismatch;
+        || polarity_mismatch;
     let scale_or_transform_changed =
         slot.scale_120 != update.scale_120 || slot.transform != update.transform;
-
     apply_slot_metadata_update(slot, change, update);
     outcome.clear_overlay_cache = refresh_slot_buffers_for_change(
         slot,
@@ -388,7 +424,7 @@ fn apply_slot_enable_or_update(
 
 fn update_slot_hdr_polarity(
     slot: &mut DrmOutputSlot,
-    gbm: &smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>,
+    gbm: Option<&smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>>,
     vulkan: (&[kylver_gpu::DrmFormatModifier], bool),
     flags: (bool, bool, bool, bool),
 ) -> bool {
@@ -606,8 +642,10 @@ pub(super) fn reset_slot_buffers_after_modeset(
     let actual_w = u32::try_from(new_phys_size.width.max(1)).unwrap_or(1);
     let actual_h = u32::try_from(new_phys_size.height.max(1)).unwrap_or(1);
     slot.physical_size = new_phys_size;
-    slot.gbm_swapchain.resize(actual_w, actual_h);
-    slot.gbm_swapchain.reset_buffers();
+    if let Some(swapchain) = slot.gbm_swapchain.as_mut() {
+        swapchain.resize(actual_w, actual_h);
+        swapchain.reset_buffers();
+    }
     slot.scanout_swapchain.clear();
     slot.cpu_dumb_ring.clear();
     slot.backdrop_blur.invalidate();
@@ -635,6 +673,15 @@ pub(super) fn reset_slot_buffers_after_modeset(
     slot.rejected_async_flip_formats.clear();
 }
 
+fn clear_output_gpu_overlay_cache(rt: &mut DrmRuntime, target_id: OutputId) {
+    let Some(gpu_node) = rt.outputs.get(&target_id).map(|s| s.gpu_node) else {
+        return;
+    };
+    if let Some(gpu) = rt.gpu_active_mut(gpu_node) {
+        gpu.overlay_fb_cache.clear();
+    }
+}
+
 fn finalize_output_change(
     rt: &mut DrmRuntime,
     change: &PendingOutputChange,
@@ -655,7 +702,7 @@ fn finalize_output_change(
         let _ = rt.state.set_output_powered_for_lock(update.target_id, true);
     }
     if outcome.clear_overlay_cache {
-        rt.overlay_fb_cache.clear();
+        clear_output_gpu_overlay_cache(rt, update.target_id);
     }
     if let Some(actual_mode) = outcome.actual_mode_info {
         reconcile_actual_mode_in_registry(rt, update.target_id, &change.name, actual_mode);

@@ -4,6 +4,7 @@ pub(super) mod commit;
 pub(super) mod metadata;
 pub(super) mod props;
 pub(super) mod validator;
+pub(super) mod validator_snapshot;
 
 use std::time::Duration;
 
