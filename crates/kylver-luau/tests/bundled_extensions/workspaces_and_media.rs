@@ -429,7 +429,7 @@ fn assert_capture_panel(mgr: &mut ExtensionManager) {
         .expect("capture panel render");
     let panel_texts = texts_in(&panel);
     assert!(
-        panel_texts.contains(&"Screen & Video Capture"),
+        panel_texts.contains(&"Capture"),
         "expected panel header, got {panel_texts:?}; node={panel:?}"
     );
 }
