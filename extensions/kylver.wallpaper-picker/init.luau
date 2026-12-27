@@ -542,6 +542,9 @@ function M.on_key(state: WallpaperPickerState, ev: any): boolean
 		step_selection(state, 1)
 		return true
 	elseif key == "Tab" then
+		if #state.wallpapers == 0 then
+			return false
+		end
 		step_selection(state, if shift then -1 else 1)
 		return true
 	elseif key == "Home" then
@@ -557,6 +560,9 @@ function M.on_key(state: WallpaperPickerState, ev: any): boolean
 		end
 		return true
 	elseif key == "Enter" or key == "Return" then
+		if #state.wallpapers == 0 then
+			return false
+		end
 		apply_selected(state, shift)
 		return true
 	end
