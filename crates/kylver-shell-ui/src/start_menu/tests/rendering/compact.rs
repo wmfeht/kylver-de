@@ -367,3 +367,55 @@ fn narrow_640_footer_with_long_app_name_keeps_keycaps_and_six_actions_clear() {
         }
     }
 }
+
+#[test]
+fn narrow_640_command_mode_scaled_monospace_drops_secondary_hints_without_collision() {
+    for (font_scale, roundness, font) in [
+        (1.0_f32, 1.0_f32, "Inter"),
+        (1.25_f32, 1.0_f32, "FiraCode Nerd Font"),
+        (1.5_f32, 0.0_f32, "FiraCode Nerd Font"),
+        (1.5_f32, 1.0_f32, "FiraCode Nerd Font"),
+    ] {
+        let mut snap = snapshot_with_font_scale(font_scale);
+        snap.theme.tokens.roundness = roundness;
+        snap.theme.tokens.typography.sans = font.to_owned();
+        snap.theme.tokens.typography.mono = font.to_owned();
+        let launcher = (*snap.launcher).clone().with_command_runner_data(
+            kylver_services::launcher::CommandHistoryStore::default(),
+            vec!["edit".to_owned(), "editor".to_owned()],
+        );
+        snap.launcher = Arc::new(launcher);
+
+        let label = format!("cmd-640 scale={font_scale} roundness={roundness} font={font}");
+        let mut menu = interactive_panel(&snap, (640.0, 480.0));
+        menu.type_text("> ed");
+        settle(&mut menu);
+
+        let rt = menu.panel.cpu_runtime();
+        assert_shell_bounds(rt, (640.0, 480.0), &label);
+
+        let actions = presented(rt, "startmenu-footer-actions");
+        if let Some((hint, _)) = rt.runtime().presented("startmenu-footer-hint") {
+            assert!(
+                hint[0] + hint[2] <= actions[0] - 4.0,
+                "{label}: hint cluster {hint:?} crowds actions {actions:?}"
+            );
+            if let Some((title, _)) = rt.runtime().presented("startmenu-footer-title") {
+                assert!(
+                    title[0] + title[2] <= hint[0] + 0.5,
+                    "{label}: title {title:?} overlaps hint cluster {hint:?}"
+                );
+            }
+        }
+
+        let els = rt.runtime().elements();
+        let hint_label = els
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some("startmenu-footer-hint"))
+            .and_then(|el| el.label.as_deref());
+        assert!(
+            hint_label != Some("↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear"),
+            "{label}: expected narrow command mode to drop secondary hints, got {hint_label:?}"
+        );
+    }
+}

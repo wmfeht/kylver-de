@@ -9,17 +9,20 @@ use rune_kit::TableStyle;
 
 use super::{
     PANEL_RADIUS_BASE, control_surface_fill, count_status_pill, omacast_footer_fill, radius_px,
-    scaled_font,
+    scaled_font, surface_fill,
 };
 use crate::start_menu::state::{
     COPY_RETRY_BUTTON_KEY, ClipboardCopyState, FOOTER_POWER_ACTIONS, FooterPowerAction,
     LAUNCH_EDIT_BUTTON_KEY, LAUNCH_REMOVE_RECENT_BUTTON_KEY, LAUNCH_RETRY_BUTTON_KEY,
-    LaunchRecoveryState, SETTINGS_BUTTON_KEY, SHELF_FOOTER_HEIGHT, StartMenuState,
+    LaunchRecoveryState, SETTINGS_BUTTON_KEY, SHELF_FOOTER_HEIGHT, SHELF_WIDTH, StartMenuState,
     UNPIN_UNDO_BUTTON_KEY, session_power_action_for,
 };
 
 const OMACAST_FOOTER_HEIGHT: f32 = SHELF_FOOTER_HEIGHT;
 const OMACAST_FOOTER_ACTION_SIZE: f32 = 28.0;
+const KEYCAP_RADIUS_BASE: f32 = 3.0;
+const FOOTER_ACTION_GAP: f32 = 4.0;
+const FOOTER_HINT_GAP: f32 = 12.0;
 
 #[derive(Clone, Copy)]
 enum KeycapKind {
@@ -42,14 +45,42 @@ impl KeycapKind {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HintPriority {
+    Primary,
+    Secondary,
+    Tertiary,
+}
+
 struct FooterHint {
     keycap: KeycapKind,
     label: &'static str,
+    priority: HintPriority,
 }
 
 impl FooterHint {
     const fn new(keycap: KeycapKind, label: &'static str) -> Self {
-        Self { keycap, label }
+        Self {
+            keycap,
+            label,
+            priority: HintPriority::Primary,
+        }
+    }
+
+    const fn secondary(keycap: KeycapKind, label: &'static str) -> Self {
+        Self {
+            keycap,
+            label,
+            priority: HintPriority::Secondary,
+        }
+    }
+
+    const fn tertiary(keycap: KeycapKind, label: &'static str) -> Self {
+        Self {
+            keycap,
+            label,
+            priority: HintPriority::Tertiary,
+        }
     }
 }
 
@@ -96,10 +127,10 @@ fn command_footer_content(state: &StartMenuState) -> FooterContent {
         entry.row.action_kind,
         LauncherActionKind::RunCommand { terminal: true, .. }
     ) {
-        hints.push(FooterHint::new(KeycapKind::ShiftReturn, "Terminal"));
+        hints.push(FooterHint::tertiary(KeycapKind::ShiftReturn, "Terminal"));
     }
     if state.command_completion_target().is_some() {
-        hints.push(FooterHint::new(KeycapKind::Key("Tab"), "Complete"));
+        hints.push(FooterHint::secondary(KeycapKind::Key("Tab"), "Complete"));
     }
     hints.push(FooterHint::new(KeycapKind::Key("Esc"), "Clear"));
     FooterContent::Hints {
@@ -171,7 +202,7 @@ fn scoped_search_footer_content(state: &StartMenuState, scope: &str) -> FooterCo
     if let Some(verb) = state.selected_footer_short_verb() {
         hints.push(FooterHint::new(KeycapKind::Return, verb));
     }
-    hints.push(FooterHint::new(KeycapKind::CtrlReturn, "Search all"));
+    hints.push(FooterHint::secondary(KeycapKind::CtrlReturn, "Search all"));
     hints.push(FooterHint::new(KeycapKind::Key("Esc"), "Clear"));
     FooterContent::Hints {
         title: state.selected_footer_title(),
@@ -281,6 +312,32 @@ fn keycap_text(label: &'static str, look: &KylverLook) -> El {
         .a11y_hidden()
 }
 
+pub(crate) fn keycap_fill(look: &KylverLook) -> Color {
+    surface_fill(look, look.bg_elevated, look.bg_elevated, 0.72)
+}
+
+pub(crate) fn keycap_border(look: &KylverLook) -> Color {
+    let footer_bg = crate::composite_srgb_over(omacast_footer_fill(look), look.bg_overlay);
+    let base = Color {
+        a: 1.0,
+        ..look.border_base
+    };
+    let blended = crate::composite_srgb_over(look.kit.alpha(look.text_muted, 0.45), base);
+    if crate::linear_contrast_ratio(blended, footer_bg) >= 3.0 {
+        return blended;
+    }
+    let mut best = blended;
+    for step in 1..=10 {
+        let candidate =
+            crate::composite_srgb_over(look.kit.alpha(look.text_base, step as f32 * 0.1), base);
+        best = candidate;
+        if crate::linear_contrast_ratio(candidate, footer_bg) >= 3.0 {
+            break;
+        }
+    }
+    best
+}
+
 fn render_keycap(kind: KeycapKind, look: &KylverLook) -> El {
     let kit = &look.kit;
     let scale = look.font_scale().max(1.0);
@@ -291,9 +348,9 @@ fn render_keycap(kind: KeycapKind, look: &KylverLook) -> El {
         .px(6.0)
         .gap(3.0)
         .center()
-        .radius(radius_px(look, 4.0))
-        .fill(control_surface_fill(look))
-        .border(1.0, kit.c.border_base)
+        .radius(radius_px(look, KEYCAP_RADIUS_BASE))
+        .fill(keycap_fill(look))
+        .border(1.0, keycap_border(look))
         .a11y_hidden();
     match kind {
         KeycapKind::Return => {
@@ -307,20 +364,20 @@ fn render_keycap(kind: KeycapKind, look: &KylverLook) -> El {
             cap = cap
                 .px(7.0)
                 .child(keycap_text("Alt +", look))
-                .child(look.icon_el(IconName::ArrowLeft, icon_sz - 1.0, kit.c.text_strong))
-                .child(look.icon_el(IconName::ArrowRight, icon_sz - 1.0, kit.c.text_strong));
+                .child(look.icon_el(IconName::ArrowLeft, icon_sz, kit.c.text_strong))
+                .child(look.icon_el(IconName::ArrowRight, icon_sz, kit.c.text_strong));
         }
         KeycapKind::ShiftReturn => {
             cap = cap.child(keycap_text("Shift +", look)).child(look.icon_el(
                 IconName::CornerDownLeft,
-                icon_sz - 1.0,
+                icon_sz,
                 kit.c.text_strong,
             ));
         }
         KeycapKind::CtrlReturn => {
             cap = cap.child(keycap_text("Ctrl +", look)).child(look.icon_el(
                 IconName::CornerDownLeft,
-                icon_sz - 1.0,
+                icon_sz,
                 kit.c.text_strong,
             ));
         }
@@ -352,7 +409,7 @@ fn footer_title_el(title: String, look: &KylverLook) -> El {
         .font(scaled_font(
             look,
             TextStyle {
-                size: 12.0,
+                size: 13.0,
                 weight: 600.0,
                 ..kit.ty.small_medium
             },
@@ -411,7 +468,7 @@ fn footer_hints_cluster(status: Option<String>, hints: Vec<FooterHint>, look: &K
         .key("startmenu-footer-hint")
         .role("status")
         .label(a11y_label)
-        .gap(12.0)
+        .gap(FOOTER_HINT_GAP)
         .items_center();
     if let Some(st) = status {
         cluster = cluster.child(
@@ -695,6 +752,7 @@ struct FooterLayout {
     actions_row: El,
     interactive: bool,
     compact: bool,
+    panel_w: f32,
 }
 
 struct FooterHintsData {
@@ -703,52 +761,196 @@ struct FooterHintsData {
     hints: Vec<FooterHint>,
 }
 
-fn search_count_pill_el(state: &StartMenuState, has_status: bool, look: &KylverLook) -> Option<El> {
-    if !state.is_searching() || has_status {
+fn footer_spacing(compact: bool) -> (f32, f32) {
+    if compact { (12.0, 8.0) } else { (16.0, 12.0) }
+}
+
+fn footer_title_hints_gap(compact: bool) -> f32 {
+    if compact { 12.0 } else { 20.0 }
+}
+
+fn hint_char_advance(look: &KylverLook, font_size: f32) -> f32 {
+    let sans = look.families.sans.to_ascii_lowercase();
+    let is_mono = sans.contains("mono")
+        || sans.contains("fira")
+        || sans.contains("jetbrains")
+        || sans.contains("hack")
+        || sans.contains("consolas")
+        || sans.contains("inconsolata")
+        || sans.contains("nerd");
+    font_size * if is_mono { 0.66 } else { 0.56 }
+}
+
+fn estimate_keycap_width(kind: KeycapKind, scale: f32, icon_sz: f32, char_w: f32) -> f32 {
+    let pad = 12.0;
+    let gap = 3.0;
+    match kind {
+        KeycapKind::Return => (26.0 * scale).round().max(pad + icon_sz),
+        KeycapKind::AltArrows => 14.0 + 5.0 * char_w + gap + icon_sz + gap + icon_sz,
+        KeycapKind::ShiftReturn => pad + 7.0 * char_w + gap + icon_sz,
+        KeycapKind::CtrlReturn => pad + 6.0 * char_w + gap + icon_sz,
+        KeycapKind::Key(label) => pad + label.chars().count() as f32 * char_w,
+    }
+}
+
+fn estimate_hints_cluster_width(
+    hints: &[FooterHint],
+    status: Option<&str>,
+    look: &KylverLook,
+) -> f32 {
+    let scale = look.font_scale().max(1.0);
+    let font_size = scaled_font(look, look.kit.ty.small_medium).size;
+    let char_w = hint_char_advance(look, font_size);
+    let icon_sz = (12.0 * scale).round();
+    let mut item_count = 0usize;
+    let mut total = 0.0_f32;
+    if let Some(st) = status {
+        total += st.chars().count() as f32 * char_w;
+        item_count += 1;
+    }
+    for hint in hints {
+        let cap_w = estimate_keycap_width(hint.keycap, scale, icon_sz, char_w);
+        let label_w = hint.label.chars().count() as f32 * char_w;
+        total += cap_w + 6.0 + label_w;
+        item_count += 1;
+    }
+    total + item_count.saturating_sub(1) as f32 * FOOTER_HINT_GAP
+}
+
+fn drop_lowest_priority_hint(hints: &mut Vec<FooterHint>) -> bool {
+    let Some(max_prio) = hints.iter().map(|h| h.priority).max() else {
+        return false;
+    };
+    let Some(pos) = hints.iter().rposition(|h| h.priority == max_prio) else {
+        return false;
+    };
+    hints.remove(pos);
+    true
+}
+
+struct FooterCtx<'a> {
+    state: &'a StartMenuState,
+    look: &'a KylverLook,
+    layout: &'a FooterLayout,
+}
+
+struct FooterLead<'a> {
+    has_title: bool,
+    status: Option<&'a str>,
+    count_pill_text: Option<&'a str>,
+}
+
+fn count_pill_width(pill_text: Option<&str>, has_title: bool, look: &KylverLook) -> f32 {
+    let Some(text) = pill_text else {
+        return 0.0;
+    };
+    let pill_font_size = scaled_font(
+        look,
+        TextStyle {
+            size: 9.5,
+            weight: 600.0,
+            ..look.kit.ty.small_medium
+        },
+    )
+    .size;
+    let pill_w = 14.0 + text.chars().count() as f32 * hint_char_advance(look, pill_font_size);
+    let pill_gap = if has_title { 8.0 } else { 0.0 };
+    pill_w + pill_gap
+}
+
+fn min_title_width(panel_w: f32, scale: f32) -> f32 {
+    let base = if panel_w < SHELF_WIDTH { 48.0 } else { 44.0 };
+    base * scale
+}
+
+fn footer_hint_budget(lead: &FooterLead<'_>, look: &KylverLook, layout: &FooterLayout) -> f32 {
+    let scale = look.font_scale().max(1.0);
+    let (pad_x, bar_gap) = footer_spacing(layout.compact);
+    let actions_w = (FOOTER_POWER_ACTIONS.len() + 1) as f32 * OMACAST_FOOTER_ACTION_SIZE
+        + FOOTER_POWER_ACTIONS.len() as f32 * FOOTER_ACTION_GAP;
+    let available = (layout.panel_w - 2.0 * pad_x - bar_gap - actions_w).max(0.0);
+    let has_lead = lead.has_title || lead.count_pill_text.is_some();
+    let lead_gap = if has_lead {
+        footer_title_hints_gap(layout.compact)
+    } else {
+        0.0
+    };
+    let pill_w = count_pill_width(lead.count_pill_text, lead.has_title, look);
+    let title_w = if lead.has_title {
+        min_title_width(layout.panel_w, scale)
+    } else {
+        0.0
+    };
+    (available - lead_gap - pill_w - title_w).max(0.0)
+}
+
+fn fit_footer_hints(hints: &mut Vec<FooterHint>, lead: &FooterLead<'_>, ctx: &FooterCtx<'_>) {
+    if hints.is_empty() {
+        return;
+    }
+    let budget = footer_hint_budget(lead, ctx.look, ctx.layout);
+    while !hints.is_empty() && estimate_hints_cluster_width(hints, lead.status, ctx.look) > budget {
+        if !drop_lowest_priority_hint(hints) {
+            break;
+        }
+    }
+}
+
+fn search_count_pill_text(state: &StartMenuState, has_status: bool) -> Option<String> {
+    if !state.is_searching() {
+        return None;
+    }
+    if has_status {
         return None;
     }
     if state.has_valid_context_menu() {
         return None;
     }
     let count = state.current_item_count();
-    let count_text = if count == 1 {
-        "1 match".to_owned()
+    if count == 1 {
+        Some("1 match".to_owned())
     } else {
-        format!("{count} matches")
-    };
-    Some(count_status_pill(&count_text, look))
+        Some(format!("{count} matches"))
+    }
 }
 
-fn append_footer_hints(
-    mut bar: El,
-    state: &StartMenuState,
-    data: FooterHintsData,
-    look: &KylverLook,
-) -> El {
+fn append_footer_hints(bar: El, mut data: FooterHintsData, ctx: &FooterCtx<'_>) -> El {
+    let count_pill_text = search_count_pill_text(ctx.state, data.status.is_some());
+    let has_title = data.title.is_some();
+    let lead_spec = FooterLead {
+        has_title,
+        status: data.status.as_deref(),
+        count_pill_text: count_pill_text.as_deref(),
+    };
+    fit_footer_hints(&mut data.hints, &lead_spec, ctx);
     let has_hints = data.status.is_some() || !data.hints.is_empty();
-    let count_pill = search_count_pill_el(state, data.status.is_some(), look);
-    if let Some(title_text) = data.title {
-        bar = bar.child(footer_title_el(title_text, look));
-    }
-    if let Some(pill) = count_pill {
-        bar = bar.child(pill);
+    let has_lead = has_title || count_pill_text.is_some();
+    let mut left_group = row()
+        .gap(footer_title_hints_gap(ctx.layout.compact))
+        .items_center()
+        .shrink()
+        .min_w(0.0);
+
+    if has_lead {
+        let mut lead = row().gap(8.0).items_center().shrink().min_w(0.0);
+        if let Some(title_text) = data.title {
+            lead = lead.child(footer_title_el(title_text, ctx.look));
+        }
+        if let Some(pill_text) = count_pill_text {
+            lead = lead.child(count_status_pill(&pill_text, ctx.look));
+        }
+        left_group = left_group.child(lead);
     }
     if has_hints {
-        bar = bar
-            .child(spacer())
-            .child(footer_hints_cluster(data.status, data.hints, look));
+        left_group = left_group.child(footer_hints_cluster(data.status, data.hints, ctx.look));
     }
-    bar.child(spacer())
+    bar.child(left_group).child(spacer())
 }
 
 fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, layout: FooterLayout) -> El {
     let footer_h = (OMACAST_FOOTER_HEIGHT * look.font_scale().max(1.0)).round();
     let r = radius_px(look, PANEL_RADIUS_BASE);
-    let (pad_x, gap) = if layout.compact {
-        (12.0, 8.0)
-    } else {
-        (16.0, 12.0)
-    };
+    let (pad_x, gap) = footer_spacing(layout.compact);
 
     let bar = row()
         .key("startmenu-footer")
@@ -769,16 +971,22 @@ fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, layout: FooterLay
             title,
             status,
             hints,
-        } => append_footer_hints(
-            bar,
-            state,
-            FooterHintsData {
-                title,
-                status,
-                hints,
-            },
-            look,
-        ),
+        } => {
+            let ctx = FooterCtx {
+                state,
+                look,
+                layout: &layout,
+            };
+            append_footer_hints(
+                bar,
+                FooterHintsData {
+                    title,
+                    status,
+                    hints,
+                },
+                &ctx,
+            )
+        }
     };
 
     bar.child(layout.actions_row)
@@ -788,12 +996,17 @@ fn footer_actions_row(settings_btn: El) -> El {
     row()
         .key("startmenu-footer-actions")
         .h(OMACAST_FOOTER_ACTION_SIZE)
-        .gap(4.0)
+        .gap(FOOTER_ACTION_GAP)
         .items_center()
         .child(settings_btn)
 }
 
-pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook, compact: bool) -> El {
+pub(super) fn footer_bar(
+    state: &StartMenuState,
+    look: &KylverLook,
+    compact: bool,
+    panel_w: f32,
+) -> El {
     let settings_btn =
         FooterButton::settings()
             .render(look)
@@ -820,11 +1033,17 @@ pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook, compact: boo
             actions_row,
             interactive: true,
             compact,
+            panel_w,
         },
     )
 }
 
-pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook, compact: bool) -> El {
+pub(super) fn component_footer_bar(
+    state: &StartMenuState,
+    look: &KylverLook,
+    compact: bool,
+    panel_w: f32,
+) -> El {
     let settings_btn =
         FooterButton::settings()
             .render(look)
@@ -859,6 +1078,7 @@ pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook, co
             actions_row,
             interactive: false,
             compact,
+            panel_w,
         },
     )
 }

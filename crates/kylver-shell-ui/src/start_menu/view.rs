@@ -31,7 +31,8 @@ use context::attach_context_menu;
 pub(crate) use customize::swatch_check_ink;
 #[cfg(test)]
 pub(crate) use footer::{
-    FOOTER_SETTINGS_ICON, FooterButtonStyle, footer_button_style, footer_power_icon,
+    FOOTER_SETTINGS_ICON, FooterButtonStyle, footer_button_style, footer_power_icon, keycap_border,
+    keycap_fill,
 };
 use footer::{component_footer_bar, footer_bar};
 use header::header_bar;
@@ -146,7 +147,7 @@ pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     let panel = panel
         .child(body)
         .child(hairline(look.border_subtle))
-        .child(footer_bar(state, look, compact));
+        .child(footer_bar(state, look, compact, panel_w));
 
     let panel = frame
         .finish(panel, look)
@@ -185,7 +186,7 @@ pub fn component_view(
     let frame = PanelFrame::new(state, look, (viewport_w, viewport_h));
     let header = header_bar(state, look, RenderMode::Component, compact);
     let body = menu_body(state, look, RenderMode::Component, panel_w);
-    let footer = component_footer_bar(state, look, compact);
+    let footer = component_footer_bar(state, look, compact, panel_w);
     let mut panel = frame
         .panel()
         .child(header)
