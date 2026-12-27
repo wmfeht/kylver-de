@@ -35,16 +35,16 @@ pub use fonts::{
     body_font, compact_font, mono_font, page_title_font, row_desc_font, row_title_font,
     scaled_font, section_heading_font, small_medium_font,
 };
-#[cfg(test)]
-pub(crate) use indicators::{MIN_BODY_CONTRAST, composite_srgb_over, linear_contrast_ratio};
-pub use indicators::{
-    MIC_METER_SEGMENTS, battery_pill, level_meter_bar, readable_accent_ink, readable_body_ink,
-    signal_badge,
-};
 pub(crate) use indicators::{
     LevelMeterSpec, level_meter_bar_sized, readable_body_ink_for_fills, readable_danger_ink,
     readable_status_ink,
 };
+pub use indicators::{
+    MIC_METER_SEGMENTS, battery_pill, level_meter_bar, readable_accent_ink, readable_body_ink,
+    signal_badge,
+};
+#[cfg(test)]
+pub(crate) use indicators::{MIN_BODY_CONTRAST, composite_srgb_over, linear_contrast_ratio};
 pub use numeric::{NumberFieldState, SliderFieldState, SliderState};
 pub(crate) use reflow::reflow_outputs_after_resize;
 pub use rows::{RowSpec, group_card, option_row, section_heading, switch_row};

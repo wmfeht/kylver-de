@@ -23,6 +23,8 @@ mod appearance;
 mod appearance_effects;
 #[path = "headless_settings_ui/appearance_wallpaper.rs"]
 mod appearance_wallpaper;
+#[path = "headless_settings_ui/audio_settings.rs"]
+mod audio_settings;
 #[path = "headless_settings_ui/bar.rs"]
 mod bar;
 #[path = "headless_settings_ui/bar_editor.rs"]
