@@ -577,3 +577,172 @@ fn assert_displays_and_input_hidden(rt: &mut Panel) {
     ));
     assert!(rt.inspect_state(|s| s.input_config.config.touchpad.tap_and_drag));
 }
+
+fn find_a11y_switch(tree: &rune::rune_a11y::TreeUpdate, name: &str) -> rune::rune_a11y::Node {
+    tree.nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|n| n.role() == rune::rune_a11y::Role::Switch && n.label() == Some(name))
+        .cloned()
+        .unwrap_or_else(|| panic!("missing a11y switch `{name}`"))
+}
+
+fn assert_bar_effect_switch_state(rt: &Panel, key: &str, expected_disabled: bool, label: &str) {
+    let el = rt
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{label}: missing `{key}`"));
+    assert_eq!(el.disabled, expected_disabled, "{label}: `{key}` disabled");
+    assert_eq!(
+        el.focusable, !expected_disabled,
+        "{label}: `{key}` focusable"
+    );
+}
+
+fn assert_locked_a11y(rt: &Panel) {
+    let tree = rt.runtime().accessibility_tree();
+    let glow = find_a11y_switch(&tree, "Apply glow to bar");
+    let shadow = find_a11y_switch(&tree, "Apply shadow to bar");
+    assert_eq!(glow.toggled(), Some(rune::rune_a11y::Toggled::False));
+    assert_eq!(shadow.toggled(), Some(rune::rune_a11y::Toggled::True));
+    assert!(glow.is_disabled() && shadow.is_disabled());
+    let glow_desc = glow.description().unwrap_or("");
+    let shadow_desc = shadow.description().unwrap_or("");
+    assert!(
+        glow_desc.contains("Inherited from Default: Off")
+            && glow_desc.contains("Saved override: On"),
+        "unexpected glow a11y description: {glow_desc:?}"
+    );
+    assert!(
+        shadow_desc.contains("Inherited from Default: On")
+            && shadow_desc.contains("Saved override: Off"),
+        "unexpected shadow a11y description: {shadow_desc:?}"
+    );
+}
+
+fn assert_locked_clicks_noop(rt: &mut Panel) {
+    let (gx, gy) = rt.runtime().find("settings-switch-bar-glow").expect("glow");
+    let (sx, sy) = rt
+        .runtime()
+        .find("settings-switch-bar-shadow")
+        .expect("shadow");
+    for (x, y) in [(gx, gy), (sx, sy)] {
+        dispatch_pointer_button(rt, x, y, PointerButton::Primary, true);
+        dispatch_pointer_button(rt, x, y, PointerButton::Primary, false);
+    }
+    let _ = step_expect_frame(rt, "clicking locked switches does not mutate");
+    rt.inspect_state(|s| {
+        let fx = &s.theme_snapshot.tokens.effects;
+        assert!(fx.bar_glow && !fx.bar_shadow);
+    });
+}
+
+fn assert_bar_shadow_search_hit(rt: &mut Panel) {
+    let hits = rt.inspect_state(|s| collect_search_results(s, &SearchQuery::parse("bar shadow")));
+    let bar_hit = hits
+        .iter()
+        .find(|h| h.page == SettingsPage::Bar && h.id == "bar-shadow")
+        .expect("missing Bar search hit for bar shadow");
+    assert_eq!(bar_hit.destination, "Bar \u{00B7} Shadow & Glow");
+    assert_eq!(bar_hit.focus_key, "settings-switch-bar-decoration-effects");
+    assert_eq!(bar_hit.current_value, "Overridden by decoration");
+}
+
+fn assert_floating_shell_inherit_locks_both(rt: &mut Panel) {
+    let _ = rt.update_state(|s, _| {
+        s.update_shell_config(|cfg| cfg.bar.floating = true);
+        s.patch_effects(SurfaceEffectsOverride {
+            bar_decoration_effects: Some(false),
+            shell_inherit_decorations: Some(true),
+            glow_enabled: Some(true),
+            shadow_enabled: Some(true),
+            ..SurfaceEffectsOverride::default()
+        });
+        true
+    });
+    let _ = step_expect_frame(rt, "floating shell inherit locks both effects");
+    assert_bar_effect_switch_state(rt, "settings-switch-bar-glow", true, "shell-inherit");
+    assert_bar_effect_switch_state(rt, "settings-switch-bar-shadow", true, "shell-inherit");
+    let floating_tree = rt.runtime().accessibility_tree();
+    let f_glow = find_a11y_switch(&floating_tree, "Apply glow to bar");
+    assert!(
+        f_glow
+            .description()
+            .unwrap_or("")
+            .contains("Inherited from Default \u{00B7} Floating"),
+        "expected floating source in a11y description: {:?}",
+        f_glow.description()
+    );
+}
+
+#[test]
+fn bar_glow_and_shadow_both_lock_when_inherited_preserve_overrides_and_report_effective_a11y() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Bar, (1440.0, 1200.0));
+    let _ = rt.update_state(|s, _| {
+        s.patch_effects(SurfaceEffectsOverride {
+            bar_decoration_effects: Some(false),
+            glow_enabled: Some(true),
+            shadow_enabled: Some(true),
+            bar_glow: Some(true),
+            bar_shadow: Some(false),
+            ..SurfaceEffectsOverride::default()
+        });
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "bar effects editable without inheritance");
+    assert_bar_effect_switch_state(&rt, "settings-switch-bar-glow", false, "not inherited");
+    assert_bar_effect_switch_state(&rt, "settings-switch-bar-shadow", false, "not inherited");
+    click_control(
+        &mut rt,
+        "settings-switch-bar-shadow",
+        "flip saved shadow on",
+    );
+    click_control(
+        &mut rt,
+        "settings-switch-bar-shadow",
+        "flip saved shadow off",
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.patch_effects(SurfaceEffectsOverride {
+            bar_decoration_effects: Some(true),
+            glow_enabled: Some(false),
+            shadow_enabled: Some(true),
+            ..SurfaceEffectsOverride::default()
+        });
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "bar effects locked when inherited");
+    assert_bar_effect_switch_state(&rt, "settings-switch-bar-glow", true, "inherited");
+    assert_bar_effect_switch_state(&rt, "settings-switch-bar-shadow", true, "inherited");
+    assert_locked_a11y(&rt);
+    assert_locked_clicks_noop(&mut rt);
+
+    click_control(
+        &mut rt,
+        "settings-switch-bar-decoration-effects",
+        "inherit off",
+    );
+    let _ = rt.update_state(|s, _| {
+        s.patch_effects(SurfaceEffectsOverride {
+            glow_enabled: Some(true),
+            shadow_enabled: Some(true),
+            ..SurfaceEffectsOverride::default()
+        });
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "both editable again with saved overrides");
+    assert_bar_effect_switch_state(&rt, "settings-switch-bar-glow", false, "re-enabled");
+    assert_bar_effect_switch_state(&rt, "settings-switch-bar-shadow", false, "re-enabled");
+    click_control(
+        &mut rt,
+        "settings-switch-bar-decoration-effects",
+        "inherit on",
+    );
+    assert_bar_effect_switch_state(&rt, "settings-switch-bar-glow", true, "re-inherited");
+    assert_bar_effect_switch_state(&rt, "settings-switch-bar-shadow", true, "re-inherited");
+    assert_bar_shadow_search_hit(&mut rt);
+    assert_floating_shell_inherit_locks_both(&mut rt);
+}

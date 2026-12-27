@@ -123,7 +123,7 @@ impl BarShadowGlowSummary {
     }
 }
 
-fn on_off_label(on: bool) -> &'static str {
+pub(super) const fn on_off_label(on: bool) -> &'static str {
     if on { "On" } else { "Off" }
 }
 
