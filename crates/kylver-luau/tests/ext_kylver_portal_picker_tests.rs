@@ -550,7 +550,7 @@ fn portal_picker_distinguishes_focus_and_selection_card_styles() {
     assert_card_style(
         &selected_tree,
         "portal-card:mon:DP-1",
-        ("accent.bg", "border.strong", 2.0),
+        ("accent.bg", "accent", 2.0),
     );
 
     press_key(&mut mgr, "ArrowRight");
@@ -558,12 +558,12 @@ fn portal_picker_distinguishes_focus_and_selection_card_styles() {
     assert_card_style(
         &moved_tree,
         "portal-card:mon:DP-1",
-        ("accent.bg", "accent", 2.0),
+        ("accent.bg", "accent", 1.0),
     );
     assert_card_style(
         &moved_tree,
         "portal-card:mon:HDMI-A-1",
-        ("surface.raised", "border.strong", 2.0),
+        ("surface.raised", "text.strong", 2.0),
     );
 }
 
@@ -591,7 +591,7 @@ fn portal_picker_summary_remove_and_clear_honor_request_id() {
         "Kylver Architecture Docs"
     );
     assert_eq!(
-        text_value(&mixed, "portal-subtitle"),
+        text_value(&mixed, "portal-footer-summary-text"),
         "Selected: 1 display, 1 window"
     );
 
@@ -616,8 +616,12 @@ fn portal_picker_summary_remove_and_clear_honor_request_id() {
     assert!(find_node_by_key(&after_remove, "portal-selection-item:mon:DP-1").is_none());
     assert!(find_node_by_key(&after_remove, "portal-selection-item:win:101").is_some());
     assert_eq!(
-        text_value(&after_remove, "portal-subtitle"),
-        "Selected window: Kylver Architecture Docs"
+        text_value(&after_remove, "portal-footer-summary-prefix"),
+        "Window: "
+    );
+    assert_eq!(
+        text_value(&after_remove, "portal-footer-summary-value"),
+        "Kylver Architecture Docs"
     );
 
     mgr.on_action(id, "clear_selection", json!({ "request_id": "req-1" }))
@@ -628,4 +632,98 @@ fn portal_picker_summary_remove_and_clear_honor_request_id() {
         find_node_by_key(&cleared, "portal-share-btn"),
         Some(ViewNode::Button { disabled: true, .. })
     ));
+}
+
+fn assert_text_props(tree: &ViewNode, key: &str, expected: &str, (wrap, ellipsize): (bool, bool)) {
+    let Some(ViewNode::Text { text, props, .. }) = find_node_by_key(tree, key) else {
+        panic!("missing text {key}");
+    };
+    assert_eq!(text, expected);
+    assert_eq!(props.style.wrap, wrap);
+    assert_eq!(props.style.ellipsize, ellipsize);
+}
+
+fn assert_footer_action_styles(tree: &ViewNode) {
+    let Some(ViewNode::Button {
+        props: cancel_props,
+        ..
+    }) = find_node_by_key(tree, "portal-cancel-btn")
+    else {
+        panic!("missing cancel button");
+    };
+    assert_eq!(cancel_props.style.border_width, Some(1.0));
+    assert_eq!(
+        cancel_props.style.border_color.as_deref(),
+        Some("text.muted")
+    );
+    assert_eq!(cancel_props.style.color.as_deref(), Some("text.strong"));
+
+    let Some(ViewNode::Button {
+        disabled,
+        props: share_props,
+        ..
+    }) = find_node_by_key(tree, "portal-share-btn")
+    else {
+        panic!("missing share button");
+    };
+    assert!(!disabled);
+    assert_eq!(share_props.style.bg.as_deref(), Some("surface.accent"));
+    assert_eq!(share_props.style.color.as_deref(), Some("text.inverse"));
+}
+
+#[test]
+fn portal_picker_separates_heading_from_full_wrapped_requester_id() {
+    let long_id = "org.example.VideoConference.ExtendedDesktopSharingPreview";
+    let bridge = Arc::new(PortalMockBridge::default());
+    bridge.push_request(json!({
+        "request_id": "req-658",
+        "app_id": long_id,
+        "allow_monitors": true,
+        "allow_windows": true,
+        "multiple": false,
+        "allow_persist": true,
+        "cursor_mode": 1,
+        "candidates": [
+            { "id": "desktop", "kind": "monitor", "title": "Desktop" },
+            { "id": "side", "kind": "monitor", "title": "Side display" },
+            { "id": "win1", "kind": "window", "title": "Notes", "app_id": "org.example.Notes" }
+        ]
+    }));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let id = "kylver.portal-picker";
+    assert_eq!(mgr.modal_spec(id).expect("spec").card_padding, Some(0.0));
+
+    let _ = mgr.on_modal_open(id, json!({}), &ctx).expect("open");
+    press_key(&mut mgr, "Space");
+    let tree = mgr.render_modal(id, &ctx).expect("render monitors");
+    assert_text_props(&tree, "portal-title", "Share your screen", (true, false));
+    assert_text_props(
+        &tree,
+        "portal-requester-label",
+        "Requested by",
+        (false, false),
+    );
+    assert_text_props(&tree, "portal-requester-id", long_id, (true, false));
+    assert!(find_node_by_key(&tree, "portal-card-check:desktop").is_some());
+    assert!(find_node_by_key(&tree, "portal-card-check:side").is_none());
+    assert_eq!(
+        text_value(&tree, "portal-footer-summary-prefix"),
+        "Entire screen: "
+    );
+    assert_eq!(text_value(&tree, "portal-footer-summary-value"), "Desktop");
+    assert_footer_action_styles(&tree);
+
+    press_key(&mut mgr, "Tab");
+    press_key(&mut mgr, "Space");
+    let win_tree = mgr.render_modal(id, &ctx).expect("render windows");
+    assert_eq!(text_value(&win_tree, "portal-requester-id"), long_id);
+    assert_eq!(
+        text_value(&win_tree, "portal-footer-summary-prefix"),
+        "Window: "
+    );
+    assert_eq!(
+        text_value(&win_tree, "portal-footer-summary-value"),
+        "Notes"
+    );
 }

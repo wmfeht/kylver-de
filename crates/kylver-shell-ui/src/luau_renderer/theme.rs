@@ -136,6 +136,7 @@ pub fn resolve_named_icon(name: &str) -> Option<IconName> {
         "dnd" | "do-not-disturb" => Some(IconName::BellOff),
         "close" | "x" | "dismiss" => Some(IconName::Close),
         "check" | "done" => Some(IconName::Check),
+        "circle-check" | "check-circle" => Some(IconName::Success),
         "plus" | "add" => Some(IconName::Plus),
         "trash" | "delete" => Some(IconName::Trash),
         "play" => Some(IconName::Play),

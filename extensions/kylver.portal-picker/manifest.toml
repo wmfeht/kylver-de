@@ -16,5 +16,6 @@ backdrop_dim = true
 dismiss_on_outside_click = true
 dismiss_on_escape = false
 chrome = "card"
+card_padding = 0.0
 preload_on_start = false
 commands = ["portal-picker"]

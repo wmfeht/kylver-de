@@ -60,7 +60,14 @@ fn assert_inside(child: &ElementInfo, parent: &ElementInfo) {
     assert!(w > 0.0 && h > 0.0);
     // Rune snaps the clip boundary to the nearest pixel.
     for (actual, visible) in child.rect.into_iter().zip(child.visible) {
-        assert!((actual - visible).abs() <= 0.5, "clipped {:?}", child.key);
+        assert!(
+            (actual - visible).abs() <= 0.5,
+            "clipped {:?}: rect={:?} visible={:?} parent={:?}",
+            child.key,
+            child.rect,
+            child.visible,
+            parent.rect
+        );
     }
     assert!(
         x >= left && y >= top && x + w <= left + width && y + h <= top + height,
@@ -88,6 +95,7 @@ fn assert_narrow_layout(h: &mut HeadlessHarness, share: &str) {
     assert!(frame.rect[2] <= 432.0);
     for name in [
         "header",
+        "requester",
         "source-tabs",
         "candidate-scroll",
         "persist-toggle",
@@ -166,19 +174,16 @@ fn arrows_reveal_each_row_and_share_the_checked_window() {
     h.press_key(Key::Text(" ".into()));
     h.advance(SETTLE);
     let elements = h.elements();
-    let check = elements
-        .iter()
-        .find(|el| el.text.as_deref() == Some("✓"))
-        .expect("selection checkmark");
+    let check = element(&elements, "card-check:win7");
     assert_inside(check, element(&elements, "card:win7"));
-    assert_contrast(&render(&h), check);
+    assert_icon_contrast(&render(&h), check);
     for _ in 0..3 {
         h.press_key(Key::Up);
     }
     assert_card_visible(&mut h, 1);
-    assert!(h.elements().iter().any(|el| {
-        el.text.as_deref() == Some("Selected window: Terminal 7") && el.visible[3] > 0.0
-    }));
+    let after = h.elements();
+    assert_visible_text(&after, "Window: ");
+    assert_visible_text(&after, "Terminal 7");
     assert!(h.click_key(&key("share-btn")));
     let result = reply.try_recv().expect("reply").expect("confirmed");
     assert_eq!(result, (true, r#"["win7"]"#.into(), false));
@@ -206,28 +211,53 @@ fn wheel_browsing_and_arrow_navigation_preserve_deliberate_multi_selection() {
     assert_eq!(result, (true, r#"["desktop","win8"]"#.into(), false));
 }
 
-fn assert_contrast(image: &image::RgbImage, label: &ElementInfo) {
-    let [x, y, w, h] = label.rect;
+fn assert_contrast_min(image: &image::RgbImage, el: &ElementInfo, min_ratio: f32) {
+    let [x, y, w, h] = el.rect;
     let pixel = |x, y| {
         let [r, g, b] = image.get_pixel(x, y).0;
         Rgba::from_rgb8(r, g, b)
     };
-    let background = pixel((x - 2.0) as u32, (y + h / 2.0) as u32);
+    let bg_x = (x - 2.0).max(0.0) as u32;
+    let bg_y = (y + h / 2.0).min(image.height().saturating_sub(1) as f32) as u32;
+    let background = pixel(bg_x, bg_y);
     let mut contrast = 0.0_f32;
-    for row in y.ceil() as u32..(y + h) as u32 {
-        for col in x.ceil() as u32..(x + w) as u32 {
+    let y_end = ((y + h) as u32).min(image.height());
+    let x_end = ((x + w) as u32).min(image.width());
+    for row in y.ceil().max(0.0) as u32..y_end {
+        for col in x.ceil().max(0.0) as u32..x_end {
             contrast = contrast.max(pixel(col, row).contrast_ratio(background));
         }
     }
-    let name = label.text.as_ref().or(label.key.as_ref());
-    assert!(contrast >= 4.5, "{name:?}: {contrast}:1");
+    let name = el.text.as_ref().or(el.key.as_ref());
+    assert!(
+        contrast >= min_ratio,
+        "{name:?}: {contrast:.2}:1 < {min_ratio:.1}:1"
+    );
+}
+
+fn assert_contrast(image: &image::RgbImage, label: &ElementInfo) {
+    assert_contrast_min(image, label, 4.5);
+}
+
+fn assert_icon_contrast(image: &image::RgbImage, icon: &ElementInfo) {
+    assert_contrast_min(image, icon, 3.0);
 }
 
 fn assert_picker_labels(h: &HeadlessHarness, share: &str) {
     let elements = h.elements();
     let image = render(h);
-    for name in ["title", "subtitle", "footer-hint"] {
+    for name in ["title", "requester-label", "requester-id"] {
         assert_contrast(&image, element(&elements, name));
+    }
+    let summary_text_key = key("footer-summary-text");
+    if let Some(summary_text) = elements
+        .iter()
+        .find(|el| el.key.as_ref() == Some(&summary_text_key) && !el.exiting)
+    {
+        assert_contrast(&image, summary_text);
+    } else {
+        assert_contrast(&image, element(&elements, "footer-summary-prefix"));
+        assert_contrast(&image, element(&elements, "footer-summary-value"));
     }
     for caption in ["Monitors (2)", "Windows (8)", "Remember this selection"] {
         let label = elements
@@ -444,7 +474,8 @@ fn mixed_selection_summary_stays_visible_and_removes_offscreen_display() {
             .any(|el| { el.key.as_deref() == Some(&key("selection-item:desktop")) && !el.exiting })
     );
     assert_inside(element(&updated, "selection-name:win8"), updated_summary);
-    assert_visible_text(&updated, "Selected window: Terminal 8");
+    assert_visible_text(&updated, "Window: ");
+    assert_visible_text(&updated, "Terminal 8");
     check_actions(&updated, "Share");
 
     assert!(h.click_key(&key("share-btn")));
@@ -559,5 +590,286 @@ fn narrow_summary_budgets_wrapped_display_names_above_footer() {
             .expect("built-in theme");
         h.advance(SETTLE);
         assert_summary_contrast(&h, &["mon_a", "mon_b"]);
+    }
+}
+
+fn synthetic_long_requester_request() -> PortalPickerRequest {
+    serde_json::from_value(json!({
+        "request_id": "synthetic-658",
+        "app_id": "org.example.VideoConference.ExtendedDesktopSharingPreview",
+        "multiple": false,
+        "allow_monitors": true,
+        "allow_windows": true,
+        "allow_persist": true,
+        "cursor_mode": 1,
+        "candidates": [
+            {"id": "desktop", "kind": "monitor", "title": "Desktop"},
+            {"id": "side", "kind": "monitor", "title": "Side display"},
+            {"id": "win1", "kind": "window", "title": "Project Notes", "app_id": "org.example.Notes"}
+        ]
+    }))
+    .expect("synthetic long requester request")
+}
+
+fn is_rune_default_focus_blue([r, g, b]: [u8; 3]) -> bool {
+    r.abs_diff(0x15) <= 2 && g.abs_diff(0x57) <= 2 && b.abs_diff(0x9a) <= 2
+}
+
+fn assert_no_rune_default_focus_blue(image: &image::RgbImage, tag: &str) {
+    let hits = image
+        .pixels()
+        .filter(|px| is_rune_default_focus_blue(px.0))
+        .count();
+    assert_eq!(
+        hits, 0,
+        "{tag}: found {hits} stray #15579a focus-ring pixels"
+    );
+}
+
+fn maybe_save_capture(image: &image::RgbImage, frame: &ElementInfo, tag: &str) {
+    let Ok(dir) = std::env::var("KYLVER_CAPTURE_658") else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).expect("create capture dir");
+    let pad = 16_u32;
+    let x0 = (frame.rect[0].floor().max(0.0) as u32).saturating_sub(pad);
+    let y0 = (frame.rect[1].floor().max(0.0) as u32).saturating_sub(pad);
+    let x1 = ((frame.rect[0] + frame.rect[2]).ceil().max(0.0) as u32 + pad).min(image.width());
+    let y1 = ((frame.rect[1] + frame.rect[3]).ceil().max(0.0) as u32 + pad).min(image.height());
+    let crop = image::imageops::crop_imm(image, x0, y0, x1 - x0, y1 - y0).to_image();
+    crop.save(std::path::Path::new(&dir).join(format!("{tag}.png")))
+        .expect("save capture png");
+}
+
+fn assert_border_contrast(
+    image: &image::RgbImage,
+    card: &ElementInfo,
+    backdrop_px: (u32, u32),
+    tag: &str,
+) {
+    let pixel = |x: u32, y: u32| {
+        let [r, g, b] = image.get_pixel(x, y).0;
+        Rgba::from_rgb8(r, g, b)
+    };
+    let bg = pixel(backdrop_px.0, backdrop_px.1);
+    let bx = (card.rect[0] + card.rect[2] * 0.5) as u32;
+    let by_top = card.rect[1].floor() as u32;
+    let mut best = 0.0_f32;
+    for dy in 0..3 {
+        let y = (by_top + dy).min(image.height().saturating_sub(1));
+        best = best.max(pixel(bx, y).contrast_ratio(bg));
+    }
+    assert!(best >= 3.0, "{tag}: border contrast {best:.2}:1 < 3.0:1");
+}
+
+struct LongRequesterCase<'a> {
+    tag: &'a str,
+    viewport: (f32, f32),
+    theme_toml: &'a str,
+    font_family: &'a str,
+    expect_square: bool,
+    windows_tab: bool,
+    expect_wrap: bool,
+}
+
+const LONG_REQUESTER_ID: &str = "org.example.VideoConference.ExtendedDesktopSharingPreview";
+
+const LONG_REQUESTER_CASES: &[LongRequesterCase<'static>] = &[
+    LongRequesterCase {
+        tag: "rounded-inter",
+        viewport: (1440.0, 900.0),
+        theme_toml: "preset = \"kylver\"\nroundness = 1.0\n[typography]\nsans = \"Inter\"\nmono = \"Inter\"\nbase_size = 12.0\n[motion]\nanimations_enabled = false\n",
+        font_family: "Inter",
+        expect_square: false,
+        windows_tab: false,
+        expect_wrap: false,
+    },
+    LongRequesterCase {
+        tag: "square-firacode",
+        viewport: (1440.0, 900.0),
+        theme_toml: "preset = \"kylver\"\nroundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nmono = \"FiraCode Nerd Font Propo\"\nbase_size = 12.0\n[motion]\nanimations_enabled = false\n",
+        font_family: "FiraCode Nerd Font Propo",
+        expect_square: true,
+        windows_tab: false,
+        expect_wrap: false,
+    },
+    LongRequesterCase {
+        tag: "windows-tab",
+        viewport: (1440.0, 900.0),
+        theme_toml: "preset = \"kylver\"\nroundness = 1.0\n[typography]\nsans = \"Inter\"\nmono = \"Inter\"\nbase_size = 12.0\n[motion]\nanimations_enabled = false\n",
+        font_family: "Inter",
+        expect_square: false,
+        windows_tab: true,
+        expect_wrap: false,
+    },
+    LongRequesterCase {
+        tag: "light-rounded",
+        viewport: (1440.0, 900.0),
+        theme_toml: "preset = \"kylver-light\"\nroundness = 1.0\n[typography]\nsans = \"Inter\"\nmono = \"Inter\"\nbase_size = 12.0\n[motion]\nanimations_enabled = false\n",
+        font_family: "Inter",
+        expect_square: false,
+        windows_tab: false,
+        expect_wrap: false,
+    },
+    LongRequesterCase {
+        tag: "narrow-scaled-wrapped",
+        viewport: (360.0, 640.0),
+        theme_toml: "preset = \"kylver\"\nroundness = 1.0\n[typography]\nsans = \"Inter\"\nmono = \"Inter\"\nbase_size = 15.0\n[motion]\nanimations_enabled = false\n",
+        font_family: "Inter",
+        expect_square: false,
+        windows_tab: false,
+        expect_wrap: true,
+    },
+];
+
+fn assert_case_layout_and_copy(
+    elements: &[ElementInfo],
+    frame: &ElementInfo,
+    case: &LongRequesterCase<'_>,
+) {
+    for name in [
+        "header",
+        "title",
+        "requester",
+        "requester-label",
+        "requester-id",
+        "source-tabs",
+        "candidate-scroll",
+        "persist-toggle",
+        "footer",
+        "footer-summary",
+    ] {
+        assert_inside(element(elements, name), frame);
+    }
+    let title = element(elements, "title");
+    let requester_id = element(elements, "requester-id");
+    assert_visible_text(elements, "Share your screen");
+    assert_visible_text(elements, "Requested by");
+    assert_visible_text(elements, LONG_REQUESTER_ID);
+    assert!(
+        title.rect[1] + title.rect[3] <= requester_id.rect[1],
+        "{}: title overlaps requester id",
+        case.tag
+    );
+    if case.expect_wrap {
+        assert!(
+            requester_id.rect[3] >= 30.0,
+            "{}: expected wrapped multi-line requester id, got height {}",
+            case.tag,
+            requester_id.rect[3]
+        );
+    }
+}
+
+fn assert_case_contrast_and_shape(
+    image: &image::RgbImage,
+    elements: &[ElementInfo],
+    (frame, check): (&ElementInfo, &ElementInfo),
+    case: &LongRequesterCase<'_>,
+) {
+    assert_no_rune_default_focus_blue(image, case.tag);
+    for name in [
+        "title",
+        "requester-label",
+        "requester-id",
+        "footer-summary-prefix",
+        "footer-summary-value",
+        "source-tabs-label-monitor",
+        "source-tabs-label-window",
+    ] {
+        assert_contrast(image, element(elements, name));
+    }
+    assert_icon_contrast(image, element(elements, "header-icon"));
+    assert_icon_contrast(image, check);
+    for label in check_actions(elements, "Share") {
+        assert_contrast(image, label);
+    }
+    let body_el = element(elements, "body");
+    let bg_px = (
+        (body_el.rect[0] + 6.0) as u32,
+        (body_el.rect[1] + 6.0) as u32,
+    );
+    assert_border_contrast(
+        image,
+        element(elements, "cancel-btn"),
+        bg_px,
+        &format!("{} cancel", case.tag),
+    );
+    if !case.windows_tab {
+        assert_border_contrast(
+            image,
+            element(elements, "card:side"),
+            bg_px,
+            &format!("{} unselected card", case.tag),
+        );
+    }
+    if case.expect_square {
+        assert_square_modal_corner(image, frame, case.tag);
+    }
+}
+
+fn assert_square_modal_corner(image: &image::RgbImage, frame: &ElementInfo, tag: &str) {
+    let outer_x = (frame.rect[0].floor() as u32).saturating_sub(2);
+    let outer_y = (frame.rect[1].floor() as u32).saturating_sub(2);
+    let corner_x = frame.rect[0].ceil() as u32 + 1;
+    let corner_y = frame.rect[1].ceil() as u32 + 1;
+    assert_ne!(
+        image.get_pixel(corner_x, corner_y).0,
+        image.get_pixel(outer_x, outer_y).0,
+        "{tag}: square modal top-left corner pixel must be filled (r = 0.0)"
+    );
+}
+
+fn verify_long_requester_case(case: &LongRequesterCase<'_>) {
+    let mut h = HeadlessHarness::new(HarnessConfig {
+        viewport_size: case.viewport,
+        scale: 1.0,
+        extensions_dir: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions").into()),
+        embedded_fonts: case.font_family == "Inter",
+        open_modal: Some("kylver.portal-picker".into()),
+        ..HarnessConfig::default()
+    })
+    .expect("offline picker");
+    h.hub()
+        .apply_theme_toml(case.theme_toml)
+        .expect("apply theme toml");
+    h.set_font_families(case.font_family, case.font_family);
+    h.trigger_event("portal.changed", json!(synthetic_long_requester_request()));
+    h.advance(SETTLE);
+
+    if case.windows_tab {
+        h.press_key(Key::Tab);
+        h.advance(SETTLE);
+        assert!(h.click_key(&key("card:win1")));
+    } else {
+        h.press_key(Key::Text(" ".into()));
+    }
+    h.advance(SETTLE);
+
+    let elements = h.elements();
+    let frame = elements
+        .iter()
+        .find(|el| el.key.as_deref() == Some("luau-modal-card:kylver.portal-picker"))
+        .expect("modal frame");
+    let image = render(&h);
+    maybe_save_capture(&image, frame, case.tag);
+    assert_case_layout_and_copy(&elements, frame, case);
+
+    let (selected_id, expected_prefix, expected_value) = if case.windows_tab {
+        ("win1", "Window: ", "Project Notes")
+    } else {
+        ("desktop", "Entire screen: ", "Desktop")
+    };
+    let check = element(&elements, &format!("card-check:{selected_id}"));
+    assert_inside(check, element(&elements, &format!("card:{selected_id}")));
+    assert_visible_text(&elements, expected_prefix);
+    assert_visible_text(&elements, expected_value);
+    assert_case_contrast_and_shape(&image, &elements, (frame, check), case);
+}
+
+#[test]
+fn long_requester_id_stays_separate_wraps_and_passes_shape_and_contrast() {
+    for case in LONG_REQUESTER_CASES {
+        verify_long_requester_case(case);
     }
 }
