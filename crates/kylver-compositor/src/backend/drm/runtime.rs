@@ -298,6 +298,7 @@ pub(super) struct DrmOutputSlot {
     pub(super) scanout_config: ScanoutFormatSelection,
     pub(super) gbm_swapchain: Option<Swapchain<GbmAllocator<DrmDeviceFd>>>,
     pub(super) scanout_swapchain: ScanoutSwapchain,
+    pub(super) cross_gpu: super::cross_gpu::CrossGpuOutputState,
     pub(super) cpu_dumb_ring: CpuDumbRing,
     pub(super) cpu_fallback: ScanoutCpuFallback,
     pub(super) backdrop_blur: BackdropBlurPipeline,
@@ -763,6 +764,7 @@ pub(super) struct DrmRuntime {
     pub(super) render_node: DrmNode,
     pub(super) allow_dormant_secondary: bool,
     pub(super) dormant_teardown_delay: Duration,
+    pub(super) secondary_copy_mode: kylver_tokens::SecondaryCopyMode,
     pub(super) secondary_gpu_filter: super::gpu_discovery::SecondaryGpuFilter,
     pub(super) frame_scheduling_mode_override: Option<FrameSchedulingMode>,
     pub(super) render_margin_us_override: Option<u32>,
@@ -839,9 +841,14 @@ impl DrmRuntime {
     }
 
     pub(super) fn slot_uses_cpu_fallback(&self, slot: &DrmOutputSlot) -> bool {
-        slot.gpu_node != self.primary_node
-            || slot.gbm_swapchain.is_none()
-            || !self.panel_host.context().supports_dmabuf_export()
+        if slot.gbm_swapchain.is_none() || !self.panel_host.context().supports_dmabuf_export() {
+            return true;
+        }
+        if slot.gpu_node == self.primary_node {
+            return false;
+        }
+        self.gpu_active(slot.gpu_node)
+            .is_none_or(|gpu| gpu.presentation_tier.is_cpu_fallback())
     }
 
     pub(super) fn connected_output_count_for_gpu(&self, node: DrmNode) -> usize {

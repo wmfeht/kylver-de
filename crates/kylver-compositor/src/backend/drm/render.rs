@@ -414,6 +414,9 @@ pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     rt.pending_release_syncs.signal_all_and_clear();
     rt.explicit_sync.reset_for_gpu_lost();
     rt.state.image_capture.fail_pending_async_shm_for_gpu_lost();
+    // Drain D's in-flight transfers and evict D's imported staging VkImages strictly BEFORE
+    // `rt.scene.reset_for_gpu_lost` destroys R's old VkDevice.
+    super::cross_gpu::evict_secondary_staging_for_primary_gpu_lost(rt);
     rt.clear_all_gpu_fb_caches();
     reset_all_slots_for_gpu_lost(rt);
 
@@ -424,6 +427,7 @@ pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
 
     rt.explicit_sync = ExplicitSyncPool::new(rt.panel_host.context());
     rt.wgpu_maintenance.reset();
+    super::cross_gpu::probe_all_active_secondary_gpu_tiers(rt);
     let primary_formats = rt.primary_plane_formats_for_dmabuf();
     let _ = rt.state.init_dmabuf_from_vulkan(
         rt.panel_host.context().drm_format_modifiers(),
@@ -447,6 +451,7 @@ fn reset_all_slots_for_gpu_lost(rt: &mut DrmRuntime) {
         // Drop per-slot linear HDR scene target strictly BEFORE `rt.scene.reset_for_gpu_lost`
         // destroys the old `VkDevice`.
         slot.hdr_scene_target = None;
+        slot.cross_gpu.clear();
         slot.scanout_swapchain.clear();
         slot.cpu_fallback.clear();
         slot.backdrop_blur.invalidate();

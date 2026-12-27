@@ -173,6 +173,106 @@ fn linear_drm_format_modifiers_from_features(
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TransferFormatFeatures {
+    pub transfer_src: bool,
+    pub transfer_dst: bool,
+    pub blit_src: bool,
+    pub blit_dst: bool,
+}
+
+impl TransferFormatFeatures {
+    #[must_use]
+    pub const fn from_vk_features(features: vk::FormatFeatureFlags) -> Self {
+        Self {
+            transfer_src: features.contains(vk::FormatFeatureFlags::TRANSFER_SRC),
+            transfer_dst: features.contains(vk::FormatFeatureFlags::TRANSFER_DST),
+            blit_src: features.contains(vk::FormatFeatureFlags::BLIT_SRC),
+            blit_dst: features.contains(vk::FormatFeatureFlags::BLIT_DST),
+        }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "querying Vulkan DRM format modifier properties requires unsafe vkGetPhysicalDeviceFormatProperties2"
+)]
+pub(crate) fn query_drm_modifier_properties(
+    ash_instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    vk_format: vk::Format,
+) -> Vec<vk::DrmFormatModifierPropertiesEXT> {
+    let count = {
+        let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default();
+        let mut format_props = vk::FormatProperties2::default().push_next(&mut mod_list);
+        // SAFETY: Both Vulkan instance and physical device are >= 1.1,
+        // `VK_EXT_image_drm_format_modifier` is enabled, and `mod_list` outlives `format_props`.
+        unsafe {
+            ash_instance.get_physical_device_format_properties2(
+                physical_device,
+                vk_format,
+                &mut format_props,
+            );
+        }
+        usize::try_from(mod_list.drm_format_modifier_count).unwrap_or(0)
+    };
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut raw_props = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
+    let actual_count = {
+        let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default()
+            .drm_format_modifier_properties(&mut raw_props);
+        let mut format_props = vk::FormatProperties2::default().push_next(&mut mod_list);
+        // SAFETY: `raw_props` has initialized length `count` and stays live and unmoved while
+        // mutably borrowed by `mod_list` across the call; `mod_list` outlives `format_props`.
+        unsafe {
+            ash_instance.get_physical_device_format_properties2(
+                physical_device,
+                vk_format,
+                &mut format_props,
+            );
+        }
+        usize::try_from(mod_list.drm_format_modifier_count)
+            .unwrap_or(0)
+            .min(raw_props.len())
+    };
+    raw_props.truncate(actual_count);
+    raw_props
+}
+
+#[expect(
+    unsafe_code,
+    reason = "querying transfer/blit format features requires unsafe vkGetPhysicalDeviceFormatProperties2 / vkGetPhysicalDeviceFormatProperties"
+)]
+pub(crate) fn query_transfer_format_features(
+    ash_instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    format_and_modifier: (vk::Format, u64),
+    has_drm_modifier_ext: bool,
+) -> TransferFormatFeatures {
+    let (vk_format, modifier) = format_and_modifier;
+    if has_drm_modifier_ext && modifier != DRM_FORMAT_MOD_INVALID {
+        let props = query_drm_modifier_properties(ash_instance, physical_device, vk_format);
+        return props
+            .into_iter()
+            .find(|p| p.drm_format_modifier == modifier)
+            .map(|p| {
+                TransferFormatFeatures::from_vk_features(p.drm_format_modifier_tiling_features)
+            })
+            .unwrap_or_default();
+    }
+    // SAFETY: `ash_instance` and `physical_device` are valid Vulkan handles.
+    let props =
+        unsafe { ash_instance.get_physical_device_format_properties(physical_device, vk_format) };
+    let features = if modifier == DRM_FORMAT_MOD_LINEAR {
+        props.linear_tiling_features
+    } else {
+        props.optimal_tiling_features
+    };
+    TransferFormatFeatures::from_vk_features(features)
+}
+
 #[expect(
     unsafe_code,
     reason = "querying Vulkan DRM format modifier properties requires unsafe vkGetPhysicalDeviceFormatProperties2 / vkGetPhysicalDeviceFormatProperties"
@@ -191,51 +291,8 @@ pub(super) fn query_drm_format_modifiers(
     let mut modifiers = Vec::new();
     if capabilities.supports_drm_format_modifier && has_vk_1_1_props2 {
         for &(vk_format, fourccs) in PROBED_DRM_FORMATS {
-            let count = {
-                let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default();
-                let mut format_props = vk::FormatProperties2::default().push_next(&mut mod_list);
-                // SAFETY: Both Vulkan instance and physical device are >= 1.1,
-                // `VK_EXT_image_drm_format_modifier` is enabled, and `mod_list` outlives
-                // `format_props`.
-                unsafe {
-                    ash_instance.get_physical_device_format_properties2(
-                        physical_device,
-                        vk_format,
-                        &mut format_props,
-                    );
-                }
-                usize::try_from(mod_list.drm_format_modifier_count).unwrap_or(0)
-            };
-
-            if count == 0 {
-                continue;
-            }
-
-            let mut raw_props = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
-            let actual_count = {
-                let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default()
-                    .drm_format_modifier_properties(&mut raw_props);
-                let mut format_props = vk::FormatProperties2::default().push_next(&mut mod_list);
-                // SAFETY: `raw_props` is a `Vec` with initialized length `count` whose heap
-                // backing buffer remains live and unmoved while mutably borrowed by `mod_list`
-                // across the `vkGetPhysicalDeviceFormatProperties2` call, and `mod_list` outlives
-                // `format_props`.
-                unsafe {
-                    ash_instance.get_physical_device_format_properties2(
-                        physical_device,
-                        vk_format,
-                        &mut format_props,
-                    );
-                }
-                usize::try_from(mod_list.drm_format_modifier_count)
-                    .unwrap_or(0)
-                    .min(raw_props.len())
-            };
-
-            modifiers.extend(drm_format_modifiers_from_vk_props(
-                fourccs,
-                &raw_props[..actual_count],
-            ));
+            let raw_props = query_drm_modifier_properties(ash_instance, physical_device, vk_format);
+            modifiers.extend(drm_format_modifiers_from_vk_props(fourccs, &raw_props));
         }
     } else {
         for &(vk_format, fourccs) in PROBED_DRM_FORMATS {

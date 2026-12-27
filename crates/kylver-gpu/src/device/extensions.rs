@@ -3,17 +3,15 @@
 use ash::vk;
 use std::ffi::CStr;
 
-struct Extensions<'a> {
-    adapter: &'a wgpu_hal::vulkan::Adapter,
+struct Extensions<F> {
+    supports_fn: F,
     vk_1_1: bool,
     names: Vec<&'static CStr>,
 }
 
-impl Extensions<'_> {
+impl<F: Fn(&'static CStr) -> bool> Extensions<F> {
     fn supports(&self, name: &'static CStr) -> bool {
-        self.adapter
-            .physical_device_capabilities()
-            .supports_extension(name)
+        (self.supports_fn)(name)
     }
 
     fn push(&mut self, name: &'static CStr) {
@@ -53,14 +51,13 @@ impl Extensions<'_> {
     }
 }
 
-pub(super) fn collect_supported_interop_extensions(
-    hal_adapter: &wgpu_hal::vulkan::Adapter,
+pub(crate) fn collect_supported_interop_extension_names(
+    api_version: u32,
+    supports: impl Fn(&'static CStr) -> bool,
 ) -> Vec<&'static CStr> {
-    let caps = hal_adapter.physical_device_capabilities();
-    let api_version = caps.properties().api_version;
     let is_vk_1_1 = api_version >= vk::API_VERSION_1_1;
     let mut exts = Extensions {
-        adapter: hal_adapter,
+        supports_fn: supports,
         vk_1_1: is_vk_1_1,
         names: Vec::new(),
     };
@@ -85,4 +82,12 @@ pub(super) fn collect_supported_interop_extensions(
         ash::khr::external_fence_fd::NAME,
     );
     exts.names
+}
+
+pub(super) fn collect_supported_interop_extensions(
+    hal_adapter: &wgpu_hal::vulkan::Adapter,
+) -> Vec<&'static CStr> {
+    let caps = hal_adapter.physical_device_capabilities();
+    let api_version = caps.properties().api_version;
+    collect_supported_interop_extension_names(api_version, |name| caps.supports_extension(name))
 }

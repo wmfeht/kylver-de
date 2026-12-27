@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 mod adapter;
-mod extensions;
+pub(crate) mod extensions;
 mod init;
-mod modifiers;
+pub(crate) mod modifiers;
 
 pub use adapter::VulkanAdapterPolicy;
 pub use modifiers::{
-    AmdModifierInfo, DRM_FORMAT_MOD_VENDOR_AMD, decode_amd_modifier, describe_drm_modifier,
+    AmdModifierInfo, DRM_FORMAT_MOD_VENDOR_AMD, TransferFormatFeatures, decode_amd_modifier,
+    describe_drm_modifier,
 };
 
 use std::ffi::CStr;
@@ -33,6 +34,16 @@ thread_local! {
         static GPU_TEST: Mutex<()> = Mutex::new(());
         GPU_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     };
+}
+
+// Non-reentrant: never drop a VulkanHostContext or VulkanTransferContext inside `f`.
+pub(crate) fn with_vulkan_init_lock<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(test)]
+    GPU_TEST_GUARD.with(|_| ());
+    let _serial = VULKAN_INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -157,11 +168,25 @@ pub struct VulkanHostContext {
     // Field order is load-bearing: `interop` holds non-owning `ash` handles into `gpu`'s
     // `VkInstance`/`VkDevice`, so `interop` MUST be declared before `gpu` to drop first.
     interop: Option<VulkanInteropHandles>,
-    gpu: Gpu,
+    gpu: Option<Gpu>,
     capabilities: VulkanHostCapabilities,
     drm_format_modifiers: Vec<DrmFormatModifier>,
     preferred_drm_node: Option<DrmNodeId>,
     forced_lost: AtomicBool,
+}
+
+impl Drop for VulkanHostContext {
+    fn drop(&mut self) {
+        if self.interop.is_none() && self.gpu.is_none() {
+            return;
+        }
+        let interop = self.interop.take();
+        let gpu = self.gpu.take();
+        with_vulkan_init_lock(|| {
+            drop(interop);
+            drop(gpu);
+        });
+    }
 }
 
 impl std::fmt::Debug for VulkanHostContext {
@@ -185,13 +210,7 @@ impl VulkanHostContext {
     }
 
     pub fn new_for_drm_node(node: Option<DrmNodeId>) -> Result<Self, GpuError> {
-        #[cfg(test)]
-        GPU_TEST_GUARD.with(|_| ());
-        let _serial = VULKAN_INIT_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        match Self::try_init_vulkan_interop(node) {
+        with_vulkan_init_lock(|| match Self::try_init_vulkan_interop(node) {
             Ok(ctx) => {
                 info!(
                     adapter = %ctx.capabilities.adapter_name,
@@ -212,41 +231,36 @@ impl VulkanHostContext {
                 );
                 Self::try_init_headless_fallback_locked(node)
             }
-        }
+        })
     }
 
     pub fn new_headless_fallback() -> Result<Self, GpuError> {
-        #[cfg(test)]
-        GPU_TEST_GUARD.with(|_| ());
-        let _serial = VULKAN_INIT_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::try_init_headless_fallback_locked(None)
+        with_vulkan_init_lock(|| Self::try_init_headless_fallback_locked(None))
     }
 
     #[must_use]
     pub const fn gpu(&self) -> &Gpu {
-        &self.gpu
+        self.gpu.as_ref().expect("live VulkanHostContext")
     }
 
     #[must_use]
     pub const fn wgpu_instance(&self) -> &wgpu::Instance {
-        &self.gpu.instance
+        &self.gpu().instance
     }
 
     #[must_use]
     pub const fn device(&self) -> &wgpu::Device {
-        &self.gpu.device
+        &self.gpu().device
     }
 
     #[must_use]
     pub const fn queue(&self) -> &wgpu::Queue {
-        &self.gpu.queue
+        &self.gpu().queue
     }
 
     #[must_use]
     pub const fn adapter(&self) -> &wgpu::Adapter {
-        &self.gpu.adapter
+        &self.gpu().adapter
     }
 
     #[must_use]
@@ -257,6 +271,22 @@ impl VulkanHostContext {
     #[must_use]
     pub fn drm_format_modifiers(&self) -> &[DrmFormatModifier] {
         &self.drm_format_modifiers
+    }
+
+    #[must_use]
+    pub fn query_transfer_features(&self, fourcc: u32, modifier: u64) -> TransferFormatFeatures {
+        let Some(interop) = self.interop() else {
+            return TransferFormatFeatures::default();
+        };
+        let Some(info) = crate::format_table::fourcc_to_client_format(fourcc) else {
+            return TransferFormatFeatures::default();
+        };
+        modifiers::query_transfer_format_features(
+            interop.instance(),
+            interop.physical_device(),
+            (info.vk_format, modifier),
+            self.capabilities.supports_drm_format_modifier,
+        )
     }
 
     #[must_use]
@@ -299,7 +329,7 @@ impl VulkanHostContext {
 
     #[must_use]
     pub fn gpu_lost(&self) -> bool {
-        self.forced_lost.load(Ordering::Acquire) || self.gpu.is_lost()
+        self.forced_lost.load(Ordering::Acquire) || self.gpu().is_lost()
     }
 
     pub fn mark_lost(&self) {
@@ -308,7 +338,10 @@ impl VulkanHostContext {
 
     pub fn recreate(&mut self) -> Result<(), GpuError> {
         let replacement = Self::new_for_drm_node(self.preferred_drm_node)?;
-        *self = replacement;
+        // Drop the old context outside `new_for_drm_node`'s lock so `Drop` acquires
+        // `with_vulkan_init_lock` exactly once without re-entry.
+        let old = std::mem::replace(self, replacement);
+        drop(old);
         Ok(())
     }
 
@@ -328,7 +361,7 @@ impl VulkanHostContext {
         };
         Ok(Self {
             interop: None,
-            gpu,
+            gpu: Some(gpu),
             capabilities,
             drm_format_modifiers: Vec::new(),
             preferred_drm_node: target_node,

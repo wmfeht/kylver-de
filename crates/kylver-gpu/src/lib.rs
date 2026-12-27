@@ -16,6 +16,7 @@ pub mod gradient_ring;
 pub mod image_atlas_mirror;
 pub mod panel_host;
 pub mod scanout_target;
+pub mod transfer;
 
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
 pub use backdrop_blur::{
@@ -71,9 +72,9 @@ pub use decoration_host::{
     DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId, OverviewTextSurface,
 };
 pub use device::{
-    AmdModifierInfo, DRM_FORMAT_MOD_VENDOR_AMD, DrmFormatModifier, DrmNodeId, VulkanAdapterPolicy,
-    VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles, decode_amd_modifier,
-    describe_drm_modifier,
+    AmdModifierInfo, DRM_FORMAT_MOD_VENDOR_AMD, DrmFormatModifier, DrmNodeId,
+    TransferFormatFeatures, VulkanAdapterPolicy, VulkanHostCapabilities, VulkanHostContext,
+    VulkanInteropHandles, decode_amd_modifier, describe_drm_modifier,
 };
 pub use direct_scanout::{
     DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
@@ -98,8 +99,9 @@ pub use format_table::{
     CLIENT_FORMAT_TABLE, ClientFormatInfo, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR16161616F,
     DRM_FORMAT_ARGB2101010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR16161616F,
     DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010, ShmPixelFormat, WL_SHM_FORMAT_ARGB8888,
-    WL_SHM_FORMAT_XRGB8888, fourcc_to_client_format, vk_format_to_client_format,
-    wgpu_format_to_client_format, wgpu_format_to_fourcc,
+    WL_SHM_FORMAT_XRGB8888, fourcc_is_10bit, fourcc_is_opaque, fourcc_to_client_format,
+    opaque_companion_fourcc, vk_format_to_client_format, wgpu_format_to_client_format,
+    wgpu_format_to_fourcc,
 };
 pub use gradient_ring::GradientRingDraw;
 pub use image_atlas_mirror::MirrorImageAtlas;
@@ -115,6 +117,19 @@ pub use scanout_target::{
     record_composited_release_barriers, record_scanout_acquire, record_scanout_release,
     scanout_acquire_barrier, scanout_release_barrier, transition_texture_to_color_target,
     validate_scanout_modifier_props,
+};
+pub use transfer::{
+    CopyBarrierTargets, CopyExecutionRequest, CrossGpuPresentationTier, CrossGpuProbeCaps,
+    CrossGpuStagingRing, CrossGpuStagingSlot, DamageAgeTracker, ExportedLinearImage,
+    ImportedScanoutImage, LinearImageSpec, STAGING_ROW_PITCH_ALIGN, SlotCopyBarrierPlan,
+    StagingAcquireSpec, StagingAllocationSide, StagingFormatChoice, StagingFormatRequest,
+    StagingReuseAction, StagingSlotLease, SyncFdPollStatus, TemporarySemaphoreOutcome,
+    TransferCopyMode, TransferDmabufDesc, TransferRect, VulkanTransferContext, ZeroCopyVariant,
+    align_linear_row_pitch, build_linear_staging_plane_layout, choose_cross_gpu_tier,
+    choose_staging_allocation_side, encode_staging_acquire_on_render,
+    encode_staging_release_on_render, evaluate_staging_reuse, handle_temporary_sync_fd_submit,
+    poll_sync_fd_status, select_staging_fourcc, select_transfer_copy_mode,
+    staging_acquire_barrier_on_render, staging_release_barrier_on_render, wait_sync_fd_blocking,
 };
 
 #[cfg(test)]

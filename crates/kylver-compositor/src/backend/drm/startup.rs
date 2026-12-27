@@ -86,6 +86,7 @@ pub(super) struct OpenedDrmDevice {
     render_node: DrmNode,
     allow_dormant_secondary: bool,
     dormant_teardown_delay: Duration,
+    secondary_copy_mode: kylver_tokens::SecondaryCopyMode,
     secondary_gpu_filter: super::gpu_discovery::SecondaryGpuFilter,
     presentation_clk_id: u32,
 }
@@ -261,6 +262,7 @@ fn open_drm_device_and_nodes(
             render_node,
             allow_dormant_secondary: seat_selection.allow_dormant_secondary,
             dormant_teardown_delay: seat_selection.dormant_teardown_delay,
+            secondary_copy_mode: seat_selection.secondary_copy_mode,
             secondary_gpu_filter: seat_selection.secondary_gpu_filter,
             presentation_clk_id,
         },
@@ -723,6 +725,17 @@ struct RuntimeBuildInputs {
     signal_watcher: Arc<ShutdownSignalWatcher>,
 }
 
+fn attach_drm_notifier_tokens(
+    gpus: &mut HashMap<DrmNode, DrmGpuSlot>,
+    tokens: Vec<(DrmNode, smithay::reexports::calloop::RegistrationToken)>,
+) {
+    for (node, token) in tokens {
+        if let Some(active) = gpus.get_mut(&node).and_then(DrmGpuSlot::active_mut) {
+            active.notifier_token = Some(token);
+        }
+    }
+}
+
 fn build_and_prime_drm_runtime(
     inputs: RuntimeBuildInputs,
 ) -> (DrmRuntime, Display<KylverState>, ListeningSocket, String) {
@@ -730,13 +743,8 @@ fn build_and_prime_drm_runtime(
     let power_button_action = load_power_button_action_default();
     let dpms = init_dpms_controller(&lock_policy, &inputs.initial_outputs.outputs);
     let last_core_dpms_on = inputs.display_ctx.state.core.is_dpms_on();
-
     let mut gpus = inputs.hw.dev.gpus;
-    for (node, token) in inputs.drm_notifier_tokens {
-        if let Some(active) = gpus.get_mut(&node).and_then(DrmGpuSlot::active_mut) {
-            active.notifier_token = Some(token);
-        }
-    }
+    attach_drm_notifier_tokens(&mut gpus, inputs.drm_notifier_tokens);
 
     let mut rt = DrmRuntime {
         state: inputs.display_ctx.state,
@@ -750,6 +758,7 @@ fn build_and_prime_drm_runtime(
         render_node: inputs.hw.dev.render_node,
         allow_dormant_secondary: inputs.hw.dev.allow_dormant_secondary,
         dormant_teardown_delay: inputs.hw.dev.dormant_teardown_delay,
+        secondary_copy_mode: inputs.hw.dev.secondary_copy_mode,
         secondary_gpu_filter: inputs.hw.dev.secondary_gpu_filter,
         frame_scheduling_mode_override: inputs.config.frame_scheduling,
         render_margin_us_override: inputs.config.render_margin_us,
@@ -781,6 +790,7 @@ fn build_and_prime_drm_runtime(
         clamshell_disabled_outputs: HashSet::new(),
     };
     disambiguate_all_connected_output_names(&mut rt);
+    super::cross_gpu::probe_all_active_secondary_gpu_tiers(&mut rt);
     let validator_snapshot =
         std::rc::Rc::new(std::cell::RefCell::new(DrmValidatorSnapshot::default()));
     rt.validator_snapshot = Some(std::rc::Rc::clone(&validator_snapshot));

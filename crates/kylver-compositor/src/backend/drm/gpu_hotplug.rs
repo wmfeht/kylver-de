@@ -82,6 +82,8 @@ pub(super) fn build_active_drm_gpu(
     let async_flip_caps = DrmAsyncFlipCaps::probe(&drm);
     let presentation_clk_id = probe_drm_presentation_clock_id(&drm);
     ActiveDrmGpu {
+        transfer_ctx: None,
+        presentation_tier: kylver_gpu::CrossGpuPresentationTier::CpuFallback,
         client_fb_cache: ClientFramebufferCache::new(MAX_CLIENT_FB_CACHE_ENTRIES),
         overlay_fb_cache: HashMap::new(),
         exporter,
@@ -490,6 +492,7 @@ fn register_and_activate_secondary_gpu(
         "woke secondary DRM GPU into Active state"
     );
     rt.gpus.insert(gpu_node, slot);
+    super::cross_gpu::probe_and_attach_secondary_gpu_tier(rt, gpu_node);
     if reconcile_on_open {
         reconcile_drm_outputs_for_gpu(rt, gpu_node, true);
         notify_secondary_gpu_outputs_reconciled(rt, gpu_node);

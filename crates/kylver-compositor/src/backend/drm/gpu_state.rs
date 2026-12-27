@@ -93,7 +93,9 @@ pub(super) enum DrmGpuLifecycle {
 }
 
 pub(super) struct ActiveDrmGpu {
-    // Drop order is load-bearing: FB caches drop before exporter, gbm, drm, and drm_fd.
+    // Drop order is load-bearing: transfer_ctx & FB caches drop before exporter, gbm, drm, and drm_fd.
+    pub(super) transfer_ctx: Option<kylver_gpu::VulkanTransferContext>,
+    pub(super) presentation_tier: kylver_gpu::CrossGpuPresentationTier,
     pub(super) client_fb_cache: ClientFramebufferCache<Arc<GbmFramebuffer>>,
     pub(super) overlay_fb_cache: HashMap<PanelId, CachedOverlayFb>,
     pub(super) exporter: Option<GbmFramebufferExporter<DrmDeviceFd>>,
@@ -136,6 +138,10 @@ impl ActiveDrmGpu {
     pub(super) fn prepare_for_drop<D: 'static>(&mut self, loop_handle: &LoopHandle<'static, D>) {
         self.disarm_debounce_timer(loop_handle);
         self.unregister_notifier(loop_handle);
+        if let Some(tctx) = self.transfer_ctx.as_mut() {
+            tctx.clear_imported_caches();
+        }
+        self.transfer_ctx = None;
         self.clear_fb_caches();
     }
 }

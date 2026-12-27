@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::HashMap;
+use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ash::vk;
+use tracing::info;
+
+use super::context_images::{
+    DmabufImportParams, allocate_exported_linear_image, destroy_image_and_memories,
+    import_dmabuf_image,
+};
+use super::context_init::init_transfer_handles;
+use crate::client_import::DmabufPlaneDesc;
+use crate::device::modifiers::{TransferFormatFeatures, query_transfer_format_features};
+use crate::device::{DrmNodeId, with_vulkan_init_lock};
+use crate::error::GpuError;
+use crate::format_table::fourcc_to_client_format;
+
+pub struct TransferDmabufDesc<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub planes: &'a [DmabufPlaneDesc<'a>],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinearImageSpec {
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub row_pitch: u64,
+}
+
+pub struct ExportedLinearImage {
+    pub fd: OwnedFd,
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub row_pitch: u64,
+    pub offset: u64,
+}
+
+pub struct ImportedScanoutImage {
+    pub(super) image: vk::Image,
+    pub(super) memories: Vec<vk::DeviceMemory>,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) fourcc: u32,
+    pub(super) modifier: u64,
+    pub initialized: bool,
+}
+
+impl ImportedScanoutImage {
+    #[must_use]
+    pub const fn raw_image(&self) -> vk::Image {
+        self.image
+    }
+
+    #[must_use]
+    pub const fn matches(&self, desc: &TransferDmabufDesc<'_>) -> bool {
+        self.width == desc.width
+            && self.height == desc.height
+            && self.fourcc == desc.fourcc
+            && self.modifier == desc.modifier
+    }
+}
+
+pub struct VulkanTransferContext {
+    target_node: DrmNodeId,
+    _entry: ash::Entry,
+    instance: Option<ash::Instance>,
+    physical_device: vk::PhysicalDevice,
+    device: Option<ash::Device>,
+    queue_family_index: u32,
+    queue: vk::Queue,
+    supports_graphics: bool,
+    supports_drm_modifier: bool,
+    supports_queue_family_foreign: bool,
+    supports_sync_fd_semaphore: bool,
+    supports_sync_fd_fence: bool,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    ext_mem_fd: ash::khr::external_memory_fd::Device,
+    ext_sem_fd: ash::khr::external_semaphore_fd::Device,
+    ext_fence_fd: ash::khr::external_fence_fd::Device,
+    command_pool: vk::CommandPool,
+    command_buffer: vk::CommandBuffer,
+    idle_export_fences: Vec<vk::Fence>,
+    idle_semaphores: Vec<vk::Semaphore>,
+    imported_scanout_images: HashMap<u64, ImportedScanoutImage>,
+    imported_staging_images: HashMap<u64, ImportedScanoutImage>,
+    owned_linear_images: Vec<(vk::Image, vk::DeviceMemory)>,
+    device_lost: AtomicBool,
+}
+
+impl std::fmt::Debug for VulkanTransferContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VulkanTransferContext")
+            .field("target_node", &self.target_node)
+            .field("queue_family_index", &self.queue_family_index)
+            .field("supports_graphics", &self.supports_graphics)
+            .field("supports_drm_modifier", &self.supports_drm_modifier)
+            .field("device_lost", &self.is_device_lost())
+            .field("cached_scanout_count", &self.imported_scanout_images.len())
+            .field("cached_staging_count", &self.imported_staging_images.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VulkanTransferContext {
+    pub fn new_for_drm_node(target_node: DrmNodeId) -> Result<Self, GpuError> {
+        with_vulkan_init_lock(|| {
+            let h = init_transfer_handles(target_node)?;
+            let ext_mem_fd = ash::khr::external_memory_fd::Device::new(&h.instance, &h.device);
+            let ext_sem_fd = ash::khr::external_semaphore_fd::Device::new(&h.instance, &h.device);
+            let ext_fence_fd = ash::khr::external_fence_fd::Device::new(&h.instance, &h.device);
+            info!(
+                major = target_node.major,
+                minor = target_node.minor,
+                queue_family_index = h.queue_family_index,
+                supports_graphics = h.supports_graphics,
+                supports_drm_modifier = h.supports_drm_modifier,
+                supports_queue_family_foreign = h.supports_queue_family_foreign,
+                "initialized dedicated ash VulkanTransferContext"
+            );
+            Ok(Self {
+                target_node,
+                _entry: h.entry,
+                instance: Some(h.instance),
+                physical_device: h.physical_device,
+                device: Some(h.device),
+                queue_family_index: h.queue_family_index,
+                queue: h.queue,
+                supports_graphics: h.supports_graphics,
+                supports_drm_modifier: h.supports_drm_modifier,
+                supports_queue_family_foreign: h.supports_queue_family_foreign,
+                supports_sync_fd_semaphore: h.supports_sync_fd_semaphore,
+                supports_sync_fd_fence: h.supports_sync_fd_fence,
+                memory_properties: h.memory_properties,
+                ext_mem_fd,
+                ext_sem_fd,
+                ext_fence_fd,
+                command_pool: h.command_pool,
+                command_buffer: h.command_buffer,
+                idle_export_fences: Vec::new(),
+                idle_semaphores: Vec::new(),
+                imported_scanout_images: HashMap::new(),
+                imported_staging_images: HashMap::new(),
+                owned_linear_images: Vec::new(),
+                device_lost: AtomicBool::new(false),
+            })
+        })
+    }
+
+    #[must_use]
+    pub const fn target_node(&self) -> DrmNodeId {
+        self.target_node
+    }
+
+    #[must_use]
+    pub const fn supports_graphics_blit(&self) -> bool {
+        self.supports_graphics
+    }
+
+    #[must_use]
+    pub const fn supports_drm_modifier(&self) -> bool {
+        self.supports_drm_modifier
+    }
+
+    #[must_use]
+    pub const fn supports_queue_family_foreign(&self) -> bool {
+        self.supports_queue_family_foreign
+    }
+
+    #[must_use]
+    pub const fn supports_sync_fd_semaphore(&self) -> bool {
+        self.supports_sync_fd_semaphore
+    }
+
+    #[must_use]
+    pub const fn supports_sync_fd_fence(&self) -> bool {
+        self.supports_sync_fd_fence
+    }
+
+    #[must_use]
+    pub const fn queue_family_index(&self) -> u32 {
+        self.queue_family_index
+    }
+
+    #[must_use]
+    pub const fn raw_queue(&self) -> vk::Queue {
+        self.queue
+    }
+
+    #[must_use]
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    pub fn mark_device_lost(&self) {
+        self.device_lost.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_scanout_initialized(&self, slot_key: u64) -> bool {
+        self.imported_scanout_images
+            .get(&slot_key)
+            .is_some_and(|img| img.initialized)
+    }
+
+    pub fn query_transfer_features(&self, fourcc: u32, modifier: u64) -> TransferFormatFeatures {
+        let (Some(instance), Some(info)) =
+            (self.instance.as_ref(), fourcc_to_client_format(fourcc))
+        else {
+            return TransferFormatFeatures::default();
+        };
+        query_transfer_format_features(
+            instance,
+            self.physical_device,
+            (info.vk_format, modifier),
+            self.supports_drm_modifier,
+        )
+    }
+
+    pub(super) fn device(&self) -> &ash::Device {
+        self.device.as_ref().expect("live VulkanTransferContext")
+    }
+
+    pub(super) const fn ext_mem_fd(&self) -> &ash::khr::external_memory_fd::Device {
+        &self.ext_mem_fd
+    }
+
+    pub(super) const fn ext_sem_fd(&self) -> &ash::khr::external_semaphore_fd::Device {
+        &self.ext_sem_fd
+    }
+
+    pub(super) const fn ext_fence_fd(&self) -> &ash::khr::external_fence_fd::Device {
+        &self.ext_fence_fd
+    }
+
+    pub(super) const fn command_buffer(&self) -> vk::CommandBuffer {
+        self.command_buffer
+    }
+
+    pub(super) fn find_memory_type_index(
+        &self,
+        type_bits: u32,
+        flags: vk::MemoryPropertyFlags,
+    ) -> Option<u32> {
+        self.memory_properties
+            .memory_types_as_slice()
+            .iter()
+            .enumerate()
+            .find_map(|(idx, mem_type)| {
+                let bit = 1_u32.checked_shl(u32::try_from(idx).ok()?)?;
+                ((type_bits & bit) != 0 && mem_type.property_flags.contains(flags))
+                    .then(|| u32::try_from(idx).ok())
+                    .flatten()
+            })
+    }
+
+    pub fn clear_imported_caches(&mut self) {
+        self.wait_queue_idle_unless_lost();
+        self.drain_image_map(true);
+        self.drain_image_map(false);
+    }
+
+    pub fn evict_staging_images(&mut self) {
+        self.wait_queue_idle_unless_lost();
+        self.drain_image_map(false);
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "draining a Vulkan queue requires unsafe ash::Device::queue_wait_idle"
+    )]
+    pub(super) fn wait_queue_idle_unless_lost(&self) {
+        if self.is_device_lost() {
+            return;
+        }
+        let Some(device) = self.device.as_ref() else {
+            return;
+        };
+        // SAFETY: `device` and `queue` are valid live handles and device is not lost.
+        if unsafe { device.queue_wait_idle(self.queue) } == Err(vk::Result::ERROR_DEVICE_LOST) {
+            self.mark_device_lost();
+        }
+    }
+
+    fn drain_image_map(&mut self, scanout: bool) {
+        let Some(device) = self.device.as_ref() else {
+            return;
+        };
+        let map = if scanout {
+            &mut self.imported_scanout_images
+        } else {
+            &mut self.imported_staging_images
+        };
+        for (_, entry) in map.drain() {
+            destroy_image_and_memories(device, entry.image, entry.memories);
+        }
+    }
+
+    pub fn import_or_get_scanout_image(
+        &mut self,
+        slot_key: u64,
+        desc: &TransferDmabufDesc<'_>,
+    ) -> Result<&mut ImportedScanoutImage, GpuError> {
+        let params = DmabufImportParams {
+            desc,
+            usage: vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+            label: "scanout",
+        };
+        self.import_or_get_cached_image(true, slot_key, params)
+    }
+
+    pub fn import_or_get_staging_image(
+        &mut self,
+        staging_key: u64,
+        desc: &TransferDmabufDesc<'_>,
+    ) -> Result<vk::Image, GpuError> {
+        let params = DmabufImportParams {
+            desc,
+            usage: vk::ImageUsageFlags::TRANSFER_SRC,
+            label: "staging",
+        };
+        self.import_or_get_cached_image(false, staging_key, params)
+            .map(|e| e.raw_image())
+    }
+
+    fn import_or_get_cached_image(
+        &mut self,
+        scanout: bool,
+        key: u64,
+        params: DmabufImportParams<'_>,
+    ) -> Result<&mut ImportedScanoutImage, GpuError> {
+        let matches = {
+            let map = if scanout {
+                &self.imported_scanout_images
+            } else {
+                &self.imported_staging_images
+            };
+            map.get(&key).is_some_and(|e| e.matches(params.desc))
+        };
+        if !matches {
+            let removed = if scanout {
+                self.imported_scanout_images.remove(&key)
+            } else {
+                self.imported_staging_images.remove(&key)
+            };
+            if let Some(old) = removed {
+                self.wait_queue_idle_unless_lost();
+                destroy_image_and_memories(self.device(), old.image, old.memories);
+            }
+            let imported = import_dmabuf_image(self, params)?;
+            let map = if scanout {
+                &mut self.imported_scanout_images
+            } else {
+                &mut self.imported_staging_images
+            };
+            map.insert(key, imported);
+        }
+        let map = if scanout {
+            &mut self.imported_scanout_images
+        } else {
+            &mut self.imported_staging_images
+        };
+        Ok(map.get_mut(&key).expect("cached image inserted"))
+    }
+
+    pub fn allocate_host_visible_linear_image(
+        &mut self,
+        spec: LinearImageSpec,
+    ) -> Result<ExportedLinearImage, GpuError> {
+        if self.is_device_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        let (exported, image, memory) = allocate_exported_linear_image(self, spec)?;
+        self.owned_linear_images.push((image, memory));
+        Ok(exported)
+    }
+
+    pub(super) fn acquire_idle_semaphore(&mut self) -> Result<vk::Semaphore, GpuError> {
+        if let Some(sem) = self.idle_semaphores.pop() {
+            return Ok(sem);
+        }
+        self.create_sync_fd_semaphore()
+    }
+
+    pub(super) fn return_idle_semaphore(&mut self, sem: vk::Semaphore) {
+        self.idle_semaphores.push(sem);
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "destroying a Vulkan semaphore requires unsafe ash::Device::destroy_semaphore"
+    )]
+    pub(super) fn destroy_semaphore(&self, sem: vk::Semaphore) {
+        // SAFETY: `sem` belongs to `self.device()` and is not referenced by a pending submission.
+        unsafe { self.device().destroy_semaphore(sem, None) };
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "creating a SYNC_FD external VkSemaphore requires unsafe ash::Device::create_semaphore"
+    )]
+    fn create_sync_fd_semaphore(&self) -> Result<vk::Semaphore, GpuError> {
+        let mut export_info = vk::ExportSemaphoreCreateInfo::default()
+            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        let create_info = vk::SemaphoreCreateInfo::default().push_next(&mut export_info);
+        // SAFETY: `VK_KHR_external_semaphore_fd` is enabled and `export_info` lives on the stack.
+        unsafe { self.device().create_semaphore(&create_info, None) }
+            .map_err(|err| self.map_vk_err("vkCreateSemaphore (transfer SYNC_FD)", err))
+    }
+
+    pub(super) fn acquire_exportable_fence(&mut self) -> Result<vk::Fence, GpuError> {
+        if let Some(fence) = self.idle_export_fences.pop() {
+            return Ok(fence);
+        }
+        self.create_exportable_fence()
+    }
+
+    pub(super) fn return_exportable_fence(&mut self, fence: vk::Fence) {
+        self.idle_export_fences.push(fence);
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "creating an exportable VkFence requires unsafe ash::Device::create_fence"
+    )]
+    fn create_exportable_fence(&self) -> Result<vk::Fence, GpuError> {
+        let mut export_info = vk::ExportFenceCreateInfo::default()
+            .handle_types(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
+        let create_info = vk::FenceCreateInfo::default().push_next(&mut export_info);
+        // SAFETY: `create_info` and `export_info` live on the stack across the call.
+        unsafe { self.device().create_fence(&create_info, None) }
+            .map_err(|err| self.map_vk_err("vkCreateFence (transfer)", err))
+    }
+
+    pub(super) fn map_vk_err(&self, op: &str, err: vk::Result) -> GpuError {
+        if err == vk::Result::ERROR_DEVICE_LOST {
+            self.mark_device_lost();
+            GpuError::DeviceLost
+        } else {
+            GpuError::ScanoutTarget(format!("{op} failed: {err}"))
+        }
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "destroying VulkanTransferContext handles requires unsafe ash calls"
+    )]
+    fn destroy_inner(&mut self) {
+        self.wait_queue_idle_unless_lost();
+        self.drain_image_map(true);
+        self.drain_image_map(false);
+        if let Some(device) = self.device.take() {
+            for (image, memory) in self.owned_linear_images.drain(..) {
+                destroy_image_and_memories(&device, image, [memory]);
+            }
+            for sem in self.idle_semaphores.drain(..) {
+                // SAFETY: Device is idle (or lost); no submission references `sem`.
+                unsafe { device.destroy_semaphore(sem, None) };
+            }
+            for fence in self.idle_export_fences.drain(..) {
+                // SAFETY: Device is idle (or lost); no submission references `fence`.
+                unsafe { device.destroy_fence(fence, None) };
+            }
+            // SAFETY: Device is idle (or lost); command pool destroys its allocated command buffer.
+            unsafe { device.destroy_command_pool(self.command_pool, None) };
+            // SAFETY: All child handles created on `device` are destroyed above.
+            unsafe { device.destroy_device(None) };
+        }
+        if let Some(instance) = self.instance.take() {
+            // SAFETY: `device` is already destroyed above.
+            unsafe { instance.destroy_instance(None) };
+        }
+    }
+}
+
+impl Drop for VulkanTransferContext {
+    fn drop(&mut self) {
+        if self.device.is_none() && self.instance.is_none() {
+            return;
+        }
+        with_vulkan_init_lock(|| {
+            self.destroy_inner();
+        });
+    }
+}
