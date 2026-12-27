@@ -1,22 +1,24 @@
-# Extensions: include the layout name in each Use action
+# Extensions: enable or disable window layouts
 
-[Issue #622 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/622) · [All UI proposals](./README.md) · [Settings](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#settings)
+[Original issue #622](https://github.com/wmfeht/kylver-de/issues/622) · [All UI proposals](./README.md) · [Settings](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#settings)
 
-The accessibility tree exposes several buttons simply named Use. Users navigating by button cannot tell which layout each selects.
+Remove the workspace picker, the per-workspace assignment list and the “Use” buttons from Settings. Give each loaded layout one switch that controls its availability across the desktop.
 
 ## Design comparison
 
-Each Use button names its layout. With both drawers open, the focus ring marks “Use Master Stack” while a check and “Active on Workspace 1” identify Dwindle as the current layout.
+Scroll is disabled and stays in the list so it can be enabled again. Expand a layout independently of its switch. Master Stack shows its file actions, with room above them for future layout-specific options.
 
-### Named layout actions and the active workspace assignment
+### Master Stack expanded and Scroll disabled
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Named layout actions and the active workspace assignment — rounded corners, Inter](./images/622-extensions-rounded.webp)](./images/622-extensions-rounded.webp) | [![Named layout actions and the active workspace assignment — square corners, FiraCode Nerd Font](./images/622-extensions-square.webp)](./images/622-extensions-square.webp) |
+| [![Master Stack expanded and Scroll disabled — rounded corners, Inter](./images/622-extensions-rounded.webp)](./images/622-extensions-rounded.webp) | [![Master Stack expanded and Scroll disabled — square corners, FiraCode Nerd Font](./images/622-extensions-square.webp)](./images/622-extensions-square.webp) |
 
 ## Walkthrough and verification
 
-Inspect the semantic tree as well as the rendered layout. Compare the activation controls for two different layouts, including the one assigned to the current workspace. Prefer names such as “Use Master Stack” and keep the current state available without requiring visual inspection.
+Turn off Scroll, reload layouts and reopen Settings. Scroll should stay off and disappear from layout switching. Keep its files and saved options. A workspace already using Scroll should keep its arrangement until the user switches away.
+
+Use the keyboard to expand Master Stack without changing its switch. Give each switch a stable name such as “Enable Scroll” and expose its on/off state. When a layout supplies options, show them inside its expanded panel above Layout files. Omit empty sections.
 
 Settings walkthrough with disposable data. Verify at 1440×900 and below the 880 px compact breakpoint.
 

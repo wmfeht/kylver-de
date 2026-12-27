@@ -1,22 +1,22 @@
-# Windows & Workspaces: preserve context when opening layout settings
+# Windows & Workspaces: open the current layout in Extensions
 
-[Issue #620 and acceptance criteria](https://github.com/wmfeht/kylver-de/issues/620) · [All UI proposals](./README.md) · [Settings](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#settings)
+[Original issue #620](https://github.com/wmfeht/kylver-de/issues/620) · [All UI proposals](./README.md) · [Settings](https://github.com/wmfeht/kylver-de/blob/1cf15dd0c725bb6f28bd2e0cbf142493492ece7f/docs/ui-style-guide/README.md#settings)
 
-The layout selector and Extensions drawer participate in one task. Verify the navigation path with multiple layouts and workspace counts. This is a review of the handoff described in [#408](https://github.com/wmfeht/kylver-de/issues/408).
+Show the current window layout as a read-only preview. Keep workspace count, monitor linking and window spacing here. The link to Extensions follows the layout shown in the preview, as discussed in [#408](https://github.com/wmfeht/kylver-de/issues/408).
 
 ## Design comparison
 
-The preview follows the workspace and layout selectors. Open Extensions sits next to Master Stack and Workspace 1 so you can see which layout you’ll edit.
+Open in Extensions goes directly to the expanded Master Stack panel. The preview has no workspace selector or layout assignment control.
 
-### Workspace layout and its matching extension controls
+### Current layout preview with a direct link to Extensions
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Workspace layout and its matching extension controls — rounded corners, Inter](./images/620-workspaces-rounded.webp)](./images/620-workspaces-rounded.webp) | [![Workspace layout and its matching extension controls — square corners, FiraCode Nerd Font](./images/620-workspaces-square.webp)](./images/620-workspaces-square.webp) |
+| [![Current layout preview with a direct link to Extensions — rounded corners, Inter](./images/620-workspaces-rounded.webp)](./images/620-workspaces-rounded.webp) | [![Current layout preview with a direct link to Extensions — square corners, FiraCode Nerd Font](./images/620-workspaces-square.webp)](./images/620-workspaces-square.webp) |
 
 ## Walkthrough and verification
 
-Pick a layout and a workspace, follow the Extensions link, inspect its drawer and return. Check that the selection still describes the same workspace after the count changes. The matching layout activation controls are tracked in [#622](./622-extensions.md).
+With Master Stack active, follow Open in Extensions to its [layout panel](./622-extensions.md). Return and check that focus lands on the same link. Repeat after switching layouts outside Settings. Opening the panel should leave the current arrangement and enabled layouts unchanged.
 
 Settings walkthrough with disposable data. Verify at 1440×900 and below the 880 px compact breakpoint.
 

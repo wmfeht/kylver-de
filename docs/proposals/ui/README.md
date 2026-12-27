@@ -17,9 +17,9 @@ The 51 comparisons are static studies. Each page describes the proposed change a
 | [#617](https://github.com/wmfeht/kylver-de/issues/617) | [Bar settings: explain or disable the shadow override when inheritance is active](./617-bar-effects.md) |
 | [#618](https://github.com/wmfeht/kylver-de/issues/618) | [Launcher settings: explain automatic inset and preserve pin order in compact views](./618-launcher-settings.md) |
 | [#619](https://github.com/wmfeht/kylver-de/issues/619) | [Notifications settings: clarify test delivery, history limits and muted apps](./619-notification-settings.md) |
-| [#620](https://github.com/wmfeht/kylver-de/issues/620) | [Windows & Workspaces: preserve context when opening layout settings](./620-workspaces.md) |
+| [#620](https://github.com/wmfeht/kylver-de/issues/620) | [Windows & Workspaces: open the current layout in Extensions](./620-workspaces.md) |
 | [#621](https://github.com/wmfeht/kylver-de/issues/621) | [Keybinds: reveal the first shortcut when jumping to a category](./621-keybinds.md) |
-| [#622](https://github.com/wmfeht/kylver-de/issues/622) | [Extensions: include the layout name in each Use action](./622-extensions.md) |
+| [#622](https://github.com/wmfeht/kylver-de/issues/622) | [Extensions: enable or disable window layouts](./622-extensions.md) |
 | [#623](https://github.com/wmfeht/kylver-de/issues/623) | [Displays & Color: keep HDR profile validation beside the required app ID](./623-hdr-profiles.md) |
 | [#624](https://github.com/wmfeht/kylver-de/issues/624) | [Input settings: reconcile effective keyboard layout and touchpad prerequisites](./624-input.md) |
 | [#625](https://github.com/wmfeht/kylver-de/issues/625) | [Audio settings: distinguish mute from saved level across device changes](./625-audio-settings.md) |
