@@ -2,8 +2,8 @@
 
 use super::{device_matches, format_band_label, keyed_group_card, mono_pill};
 use crate::controls::{
-    action_button, card_surface, mono_font, panel_border, readable_accent_ink, row_desc_font,
-    row_title_font, small_medium_font,
+    ActionButton, action_button, card_surface, mono_font, panel_border, readable_accent_ink,
+    row_desc_font, row_title_font, small_medium_font,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::state::{NetworkDeviceFailure, NetworkDevicePendingOp, SettingsState};
@@ -703,10 +703,6 @@ fn ethernet_controls(look: &KylverLook, view: &EthernetRowView<'_>) -> El {
             view.spec.badge_tone,
         ));
 
-    if let Some(btn) = ethernet_action_button(look, idx, &dev.iface, view.spec.action) {
-        controls = controls.child(btn);
-    }
-
     let disc_owned = view.disclosure_id.to_owned();
     let expanded = view.expanded;
     let chevron = if expanded {
@@ -714,15 +710,20 @@ fn ethernet_controls(look: &KylverLook, view: &EthernetRowView<'_>) -> El {
     } else {
         IconName::ChevronRight
     };
-    controls.child(action_button(
-        look,
-        format!("network-eth-details-toggle-{idx}-{}", dev.iface),
-        "Details",
-        Some(chevron),
-        false,
-        false,
-        move |s, _| s.toggle_disclosure(&disc_owned, expanded),
-    ))
+    controls = controls.child(
+        ActionButton::new(
+            format!("network-eth-details-toggle-{idx}-{}", dev.iface),
+            "Details",
+        )
+        .a11y_label(format!("Details for {}", dev.iface))
+        .icon(chevron)
+        .build(look, move |s, _| s.toggle_disclosure(&disc_owned, expanded)),
+    );
+
+    if let Some(btn) = ethernet_action_button(look, idx, &dev.iface, view.spec.action) {
+        controls = controls.child(btn);
+    }
+    controls
 }
 
 fn ethernet_action_button(
@@ -737,7 +738,7 @@ fn ethernet_action_button(
         EthernetAction::Disconnect => Some(action_button(
             look,
             format!("network-eth-disconnect-{idx}-{iface}"),
-            "Disconnect",
+            format!("Disconnect {iface}"),
             None,
             false,
             false,
@@ -746,7 +747,7 @@ fn ethernet_action_button(
         EthernetAction::Connect => Some(action_button(
             look,
             format!("network-eth-connect-{idx}-{iface}"),
-            "Connect",
+            format!("Connect to {iface}"),
             None,
             true,
             false,
@@ -755,7 +756,7 @@ fn ethernet_action_button(
         EthernetAction::RetryConnect => Some(action_button(
             look,
             format!("network-eth-retry-{idx}-{iface}"),
-            "Retry",
+            format!("Retry connecting to {iface}"),
             Some(IconName::Refresh),
             false,
             false,
@@ -764,21 +765,30 @@ fn ethernet_action_button(
         EthernetAction::RetryDisconnect => Some(action_button(
             look,
             format!("network-eth-retry-{idx}-{iface}"),
-            "Retry",
+            format!("Retry disconnecting {iface}"),
             Some(IconName::Refresh),
             false,
             false,
             move |s, _| s.network_disconnect(Some(&target)),
         )),
-        EthernetAction::Pending(label) => Some(action_button(
-            look,
-            format!("network-eth-pending-{idx}-{iface}"),
-            label,
-            None,
-            false,
-            true,
-            |_, _| {},
-        )),
+        EthernetAction::Pending(label) => {
+            let qualified = if label.starts_with("Connecting") {
+                format!("Connecting to {iface}\u{2026}")
+            } else if label.starts_with("Disconnecting") {
+                format!("Disconnecting {iface}\u{2026}")
+            } else {
+                label.to_owned()
+            };
+            Some(action_button(
+                look,
+                format!("network-eth-pending-{idx}-{iface}"),
+                qualified,
+                None,
+                false,
+                true,
+                |_, _| {},
+            ))
+        }
     }
 }
 

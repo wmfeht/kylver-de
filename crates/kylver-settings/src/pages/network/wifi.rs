@@ -2,8 +2,8 @@
 
 use super::{access_point_matches, device_matches, format_band_label, keyed_group_card};
 use crate::controls::{
-    BadgeTone, RowSpec, action_button, badge_pill, compact_font, control_border, icon_button,
-    option_row, row_desc_font, row_title_font, signal_badge, small_medium_font, switch_row,
+    ActionButton, BadgeTone, RowSpec, action_button, badge_pill, card_surface, compact_font,
+    control_border, option_row, readable_body_ink, row_desc_font, row_title_font, switch_row,
 };
 use crate::host::SavedNetworkProfile;
 use crate::search::{SearchMeta, SearchQuery};
@@ -11,7 +11,7 @@ use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::NetworkKind;
 use kylver_services::{NetworkSnapshot, WifiAccessPoint};
-use rune::{El, Key, KeyEvent, TextEdit, Tx, col, row, text, text_input};
+use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text, text_input};
 use std::collections::HashMap;
 
 const WIFI_META: SearchMeta = SearchMeta::new(
@@ -108,7 +108,6 @@ fn radio_row(look: &KylverLook, snap: &NetworkSnapshot) -> El {
 }
 
 fn scan_row(look: &KylverLook, snap: &NetworkSnapshot, sorted_aps: &[WifiAccessPoint]) -> El {
-    let c = &look.kit.c;
     let count_desc = if !snap.wireless_enabled {
         "Radio is turned off".to_owned()
     } else if sorted_aps.is_empty() {
@@ -122,26 +121,15 @@ fn scan_row(look: &KylverLook, snap: &NetworkSnapshot, sorted_aps: &[WifiAccessP
     option_row(
         look,
         RowSpec::new("network-wifi-scan-row", "Available networks", &count_desc),
-        row()
-            .gap(8.0)
-            .items_center()
-            .child(
-                text("Scan")
-                    .font(small_medium_font(look))
-                    .color(if snap.wireless_enabled {
-                        c.text_muted
-                    } else {
-                        c.text_weak
-                    }),
-            )
-            .child(icon_button(
-                look,
-                "network-wifi-scan-btn".to_owned(),
-                "Scan for Wi-Fi networks",
-                IconName::Refresh,
-                !snap.wireless_enabled,
-                |s, _| s.network_scan(),
-            )),
+        action_button(
+            look,
+            "network-wifi-scan-btn".to_owned(),
+            "Scan",
+            Some(IconName::Refresh),
+            false,
+            !snap.wireless_enabled,
+            |s, _| s.network_scan(),
+        ),
     )
 }
 
@@ -188,34 +176,48 @@ fn empty_wifi_row(look: &KylverLook, enabled: bool) -> (String, El) {
     )
 }
 
-fn append_access_point(state: &SettingsState, ap: &WifiAccessPoint, rows: &mut Vec<(String, El)>) {
-    let look = &state.look;
-    let net = &state.network;
+fn format_ap_subtitle(ap: &WifiAccessPoint, band: Option<&str>, saved: bool) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if let Some(band_label) = band {
+        parts.push(band_label.to_owned());
+    }
+    parts.push(format!("{}%", ap.strength.min(100)));
+    parts.push(if ap.secured { "Secured" } else { "Open" }.to_owned());
+    if saved && !ap.active {
+        parts.push("Saved".to_owned());
+    }
+    parts.join(" \u{00B7} ")
+}
+
+fn access_point_header(
+    look: &KylverLook,
+    ap: &WifiAccessPoint,
+    subtitle: String,
+    row_fill: Option<Color>,
+) -> El {
+    let passphrase_open = row_fill.is_some();
     let c = &look.kit.c;
-    let saved = is_saved_ssid(&net.saved_profiles, &ap.ssid);
-    let band = format_band_label(ap.frequency_mhz, &ap.band);
-    let passphrase_open = state.wifi_passphrase_target_ssid.as_deref() == Some(ap.ssid.as_str());
-
-    let title_line = access_point_title(look, ap, band, saved);
-    let subtitle = if ap.active {
-        "Connected wireless network"
-    } else if !ap.secured {
-        "Open network"
-    } else if saved {
-        "Secured network (saved credentials)"
-    } else {
-        "Secured network"
+    let backdrop = card_surface(look);
+    let (subtitle_ink, icon_ink, icon_name) = match row_fill {
+        Some(fill) => (
+            readable_body_ink(look, backdrop, fill, c.text_base),
+            readable_body_ink(look, backdrop, fill, c.text_accent),
+            IconName::Lock,
+        ),
+        None => (c.text_muted, c.text_muted, IconName::Wifi),
     };
-
-    let controls = access_point_controls(look, ap, passphrase_open);
-    let ap_row = row()
-        .key(format!("network-wifi-ap-{}", ap.ssid))
-        .w_full()
-        .min_w(0.0)
-        .px(18.0)
-        .py(12.0)
+    let title_line = access_point_title(look, ap, passphrase_open, row_fill);
+    row()
+        .grow(1.0)
+        .shrink()
+        .min_w(180.0)
         .gap(12.0)
         .items_center()
+        .child(
+            el().size(18.0, 18.0)
+                .center()
+                .child(look.icon_el(icon_name, 16.0, icon_ink)),
+        )
         .child(
             col()
                 .grow(1.0)
@@ -226,27 +228,63 @@ fn append_access_point(state: &SettingsState, ap: &WifiAccessPoint, rows: &mut V
                 .child(
                     text(subtitle)
                         .font(row_desc_font(look))
-                        .color(c.text_muted)
+                        .color(subtitle_ink)
                         .truncate(),
                 ),
         )
-        .child(controls);
+}
 
-    rows.push((format!("ap-{}", ap.ssid), ap_row));
+fn append_access_point(state: &SettingsState, ap: &WifiAccessPoint, rows: &mut Vec<(String, El)>) {
+    let look = &state.look;
+    let saved = is_saved_ssid(&state.network.saved_profiles, &ap.ssid);
+    let band = format_band_label(ap.frequency_mhz, &ap.band);
+    let passphrase_open = state.wifi_passphrase_target_ssid.as_deref() == Some(ap.ssid.as_str());
+    let row_fill = passphrase_open.then(|| look.kit.alpha(look.kit.c.bg_accent, 0.14));
+    let subtitle = format_ap_subtitle(ap, band, saved);
+    let header = access_point_header(look, ap, subtitle, row_fill);
 
-    if passphrase_open {
-        let pass_row = passphrase_row(state, ap);
-        rows.push((format!("passphrase-{}", ap.ssid), pass_row));
+    let mut ap_row = row()
+        .key(format!("network-wifi-ap-{}", ap.ssid))
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(12.0)
+        .flex_wrap()
+        .gaps(8.0, 12.0)
+        .items_center()
+        .child(header);
+    if let Some(controls) = access_point_controls(look, ap, passphrase_open) {
+        ap_row = ap_row.child(controls);
+    }
+
+    if let Some(fill) = row_fill {
+        let group = col()
+            .key(format!("network-wifi-ap-group-{}", ap.ssid))
+            .w_full()
+            .min_w(0.0)
+            .fill(fill)
+            .border_sides([0.0, 0.0, 0.0, 3.0], look.border_accent)
+            .child(ap_row)
+            .child(passphrase_row(state, ap, fill));
+        rows.push((format!("ap-{}", ap.ssid), group));
+    } else {
+        rows.push((format!("ap-{}", ap.ssid), ap_row));
     }
 }
 
 fn access_point_title(
     look: &KylverLook,
     ap: &WifiAccessPoint,
-    band: Option<&str>,
-    saved: bool,
+    passphrase_open: bool,
+    row_fill: Option<Color>,
 ) -> El {
     let c = &look.kit.c;
+    let title_ink = if passphrase_open {
+        let fill = row_fill.unwrap_or(Color::TRANSPARENT);
+        readable_body_ink(look, card_surface(look), fill, c.text_accent)
+    } else {
+        c.text_base
+    };
     let mut title_line = row()
         .key(format!("network-wifi-title-{}", ap.ssid))
         .gap(8.0)
@@ -256,103 +294,108 @@ fn access_point_title(
             text(ap.ssid.clone())
                 .key(format!("network-wifi-ssid-{}", ap.ssid))
                 .font(row_title_font(look))
-                .color(c.text_base)
+                .color(title_ink)
                 .truncate(),
         );
-    if let Some(band_label) = band {
+    if ap.active {
         title_line = title_line.child(
-            badge_pill(look, band_label, BadgeTone::Muted)
-                .key(format!("network-wifi-band-{}", ap.ssid)),
-        );
-    }
-    if saved && !ap.active {
-        title_line = title_line.child(
-            badge_pill(look, "Saved", BadgeTone::Muted)
-                .key(format!("network-wifi-saved-{}", ap.ssid)),
+            badge_pill(look, "Connected", BadgeTone::Success)
+                .key(format!("network-wifi-connected-{}", ap.ssid)),
         );
     }
     title_line
 }
 
-fn access_point_controls(look: &KylverLook, ap: &WifiAccessPoint, passphrase_open: bool) -> El {
-    let mut controls = row()
-        .key(format!("network-wifi-controls-{}", ap.ssid))
-        .gap(8.0)
-        .items_center()
-        .child(
-            signal_badge(look, ap.strength, ap.secured)
-                .key(format!("network-wifi-signal-{}", ap.ssid)),
-        );
-
-    if ap.active {
-        controls = controls
-            .child(
-                badge_pill(look, "Connected", BadgeTone::Accent)
-                    .key(format!("network-wifi-connected-{}", ap.ssid)),
-            )
-            .child(action_button(
-                look,
-                format!("network-wifi-disconnect-{}", ap.ssid),
-                "Disconnect",
-                None,
-                false,
-                false,
-                |s, _| disconnect_wifi_network(s),
-            ));
+fn access_point_controls(
+    look: &KylverLook,
+    ap: &WifiAccessPoint,
+    passphrase_open: bool,
+) -> Option<El> {
+    if !ap.active && passphrase_open {
+        return None;
+    }
+    let button = if ap.active {
+        action_button(
+            look,
+            format!("network-wifi-disconnect-{}", ap.ssid),
+            format!("Disconnect {}", ap.ssid),
+            None,
+            false,
+            false,
+            |s, _| disconnect_wifi_network(s),
+        )
     } else {
         let ssid_connect = ap.ssid.clone();
-        controls = controls.child(action_button(
+        action_button(
             look,
             format!("network-wifi-connect-{}", ap.ssid),
-            "Connect",
+            format!("Connect to {}", ap.ssid),
             None,
-            passphrase_open,
             false,
-            move |s, _| connect_wifi_network(s, &ssid_connect),
-        ));
-    }
-    controls
+            false,
+            move |s, tx| connect_wifi_network_tx(s, &ssid_connect, tx),
+        )
+    };
+    Some(
+        row()
+            .key(format!("network-wifi-controls-{}", ap.ssid))
+            .gap(8.0)
+            .flex_wrap()
+            .min_w(0.0)
+            .max_w_full()
+            .items_center()
+            .child(button),
+    )
 }
 
-fn passphrase_row(state: &SettingsState, ap: &WifiAccessPoint) -> El {
+fn passphrase_row(state: &SettingsState, ap: &WifiAccessPoint, row_fill: Color) -> El {
     let look = &state.look;
     let c = &look.kit.c;
     let ssid_submit = ap.ssid.clone();
     let passphrase_empty = extract_wifi_passphrase(state, &ap.ssid).is_empty();
+    let label_ink = readable_body_ink(look, card_surface(look), row_fill, c.text_base);
     row()
         .key(format!("network-wifi-passphrase-row-{}", ap.ssid))
         .w_full()
         .min_w(0.0)
-        .pl(28.0)
+        .pl(48.0)
         .pr(18.0)
-        .py(10.0)
-        .gap(10.0)
+        .pt(2.0)
+        .pb(12.0)
+        .flex_wrap()
+        .gaps(8.0, 10.0)
         .items_center()
-        .child(look.icon_el(
-            IconName::CornerDownRight,
-            12.0,
-            look.kit.alpha(c.icon_accent, 0.65),
-        ))
-        .child(look.icon_el(IconName::Lock, 14.0, c.text_muted))
+        .child(
+            text("Passphrase")
+                .font(row_desc_font(look))
+                .color(label_ink),
+        )
         .child(wifi_passphrase_field(state, look, &ap.ssid))
-        .child(action_button(
-            look,
-            format!("network-wifi-passphrase-connect-{}", ap.ssid),
-            "Connect",
-            None,
-            true,
-            passphrase_empty,
-            move |s, _| submit_wifi_passphrase(s, &ssid_submit),
-        ))
-        .child(action_button(
-            look,
-            format!("network-wifi-passphrase-cancel-{}", ap.ssid),
-            "Cancel",
-            None,
-            false,
-            false,
-            |s, _| s.cancel_wifi_passphrase(),
-        ))
+        .child(
+            row()
+                .gap(8.0)
+                .flex_wrap()
+                .items_center()
+                .child(action_button(
+                    look,
+                    format!("network-wifi-passphrase-cancel-{}", ap.ssid),
+                    "Cancel",
+                    None,
+                    false,
+                    false,
+                    |s, tx| s.cancel_wifi_passphrase_with_focus(tx),
+                ))
+                .child(
+                    ActionButton::new(
+                        format!("network-wifi-passphrase-connect-{}", ap.ssid),
+                        format!("Join {}", ap.ssid),
+                    )
+                    .accent()
+                    .backdrop(row_fill)
+                    .disabled(passphrase_empty)
+                    .build(look, move |s, _| submit_wifi_passphrase(s, &ssid_submit)),
+                ),
+        )
 }
 
 fn wifi_passphrase_field(state: &SettingsState, look: &KylverLook, ssid: &str) -> El {
@@ -383,13 +426,13 @@ fn wifi_passphrase_field(state: &SettingsState, look: &KylverLook, ssid: &str) -
                 .or_insert_with(|| TextEdit::new("").secure())
         })
         .on_input_key(
-            move |s: &mut SettingsState, ev: &KeyEvent, _tx: &mut Tx| match ev.key {
+            move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| match ev.key {
                 Key::Enter => {
                     submit_wifi_passphrase(s, &ssid_submit);
                     true
                 }
                 Key::Escape => {
-                    s.cancel_wifi_passphrase();
+                    s.cancel_wifi_passphrase_with_focus(tx);
                     true
                 }
                 _ => false,
@@ -400,14 +443,14 @@ fn wifi_passphrase_field(state: &SettingsState, look: &KylverLook, ssid: &str) -
         .key(format!("network-wifi-passphrase-box-{ssid}"))
         .grow(1.0)
         .shrink()
-        .min_w(160.0)
+        .min_w(180.0)
         .h(32.0)
         .px(10.0)
         .items_center()
         .radius(look.round(8.0))
         .fill(look.fill.muted)
         .border(
-            1.0,
+            if focused { 1.5 } else { 1.0 },
             if focused {
                 c.border_focus
             } else {
@@ -576,6 +619,17 @@ fn connect_saved_wifi(state: &mut SettingsState, ssid: &str, uuid: &str, secured
             .is_some_and(is_wifi_credentials_error);
     if prompt_needed {
         state.open_wifi_passphrase(ssid);
+    }
+}
+
+fn connect_wifi_network_tx(state: &mut SettingsState, ssid: &str, tx: &mut Tx) {
+    let was_open = state.wifi_passphrase_target_ssid.as_deref() == Some(ssid);
+    connect_wifi_network(state, ssid);
+    if !was_open && state.wifi_passphrase_target_ssid.as_deref() == Some(ssid) {
+        tx.focus(
+            format!("settings-text-{}", wifi_passphrase_draft_key(ssid)),
+            true,
+        );
     }
 }
 

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use super::{DISABLED_OPACITY, control_border, mono_font, panel_border, small_medium_font};
+use super::{
+    DISABLED_OPACITY, card_surface, composite_srgb_over, control_border, mono_font, panel_border,
+    readable_body_ink_for_fills, small_medium_font,
+};
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
 use rune::{Color, Cursor, El, KeyEvent, Tx, row, text};
@@ -14,9 +17,67 @@ pub(super) enum ActionTone {
 pub(super) struct Action {
     pub(super) key: String,
     pub(super) label: String,
+    pub(super) a11y_label: Option<String>,
     pub(super) icon: Option<IconName>,
     pub(super) disabled: bool,
     pub(super) tone: ActionTone,
+    pub(super) backdrop: Option<Color>,
+}
+
+pub struct ActionButton(Action);
+
+impl ActionButton {
+    #[must_use]
+    pub fn new(key: String, label: impl Into<String>) -> Self {
+        Self(Action {
+            key,
+            label: label.into(),
+            a11y_label: None,
+            icon: None,
+            disabled: false,
+            tone: ActionTone::Default,
+            backdrop: None,
+        })
+    }
+
+    #[must_use]
+    pub fn a11y_label(mut self, label: impl Into<String>) -> Self {
+        self.0.a11y_label = Some(label.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn icon(mut self, icon: IconName) -> Self {
+        self.0.icon = Some(icon);
+        self
+    }
+
+    #[must_use]
+    pub const fn accent(mut self) -> Self {
+        self.0.tone = ActionTone::Accent;
+        self
+    }
+
+    #[must_use]
+    pub const fn disabled(mut self, disabled: bool) -> Self {
+        self.0.disabled = disabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn backdrop(mut self, backdrop: Color) -> Self {
+        self.0.backdrop = Some(backdrop);
+        self
+    }
+
+    #[must_use]
+    pub fn build(
+        self,
+        look: &KylverLook,
+        on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
+    ) -> El {
+        self.0.button(look, on_press)
+    }
 }
 
 impl Action {
@@ -33,12 +94,16 @@ impl Action {
         }
         match self.tone {
             ActionTone::Default => (look.fill.muted, control_border(look), c.text_base, c.hover),
-            ActionTone::Accent => (
-                kit.alpha(c.bg_accent, 0.18),
-                kit.alpha(c.bg_accent, 0.55),
-                c.text_accent,
-                kit.alpha(c.bg_accent, 0.26),
-            ),
+            ActionTone::Accent => {
+                let fill = kit.alpha(c.bg_accent, 0.18);
+                let hover = kit.alpha(c.bg_accent, 0.26);
+                let base = card_surface(look);
+                let surface = self
+                    .backdrop
+                    .map_or(base, |tint| composite_srgb_over(tint, base));
+                let ink = readable_body_ink_for_fills(look, surface, &[fill, hover], c.text_accent);
+                (fill, kit.alpha(c.bg_accent, 0.55), ink, hover)
+            }
             ActionTone::Danger => (
                 c.danger.bg,
                 c.danger.border,
@@ -58,14 +123,16 @@ impl Action {
         let Self {
             key,
             label: label_str,
+            a11y_label,
             icon,
             disabled,
             ..
         } = self;
+        let accessible_name = a11y_label.unwrap_or_else(|| label_str.clone());
         let mut btn = row()
             .key(key)
             .role("button")
-            .label(label_str.clone())
+            .label(accessible_name)
             .min_h(30.0)
             .px(11.0)
             .py(5.0)
