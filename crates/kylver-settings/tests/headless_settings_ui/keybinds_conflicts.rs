@@ -495,12 +495,8 @@ impl JumpCheck {
         }
     }
 
-    fn category_first(
-        rt: &mut Panel,
-        jump: &'static str,
-        heading: &'static str,
-        category: kylver_luau::KeybindCategory,
-    ) -> Self {
+    fn category_first(rt: &mut Panel, category: kylver_luau::KeybindCategory) -> Self {
+        let (jump, heading) = category_keys(category);
         let id = first_entry_for_category(rt, category);
         Self {
             jump,
@@ -511,22 +507,42 @@ impl JumpCheck {
     }
 }
 
-fn find_rect_in(rt: &Panel, key: &str, ctx: &str) -> [f32; 4] {
-    rt.runtime()
-        .elements()
-        .into_iter()
-        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
-        .map(|el| el.rect)
-        .unwrap_or_else(|| panic!("{ctx}: missing element `{key}`"))
+fn category_keys(c: kylver_luau::KeybindCategory) -> (&'static str, &'static str) {
+    use kylver_luau::KeybindCategory as K;
+    match c {
+        K::ShellApps => ("keybinds-jump-shell-apps", "keybinds-section-shell-apps"),
+        K::WindowsLayout => (
+            "keybinds-jump-windows-layout",
+            "keybinds-section-windows-layout",
+        ),
+        K::WorkspacesSession => (
+            "keybinds-jump-workspaces-session",
+            "keybinds-section-workspaces-session",
+        ),
+        K::HardwareMedia => (
+            "keybinds-jump-hardware-media",
+            "keybinds-section-hardware-media",
+        ),
+        K::SystemOverlays => (
+            "keybinds-jump-system-overlays",
+            "keybinds-section-system-overlays",
+        ),
+    }
 }
 
-fn find_radius(rt: &Panel, key: &str, ctx: &str) -> f32 {
-    rt.runtime()
-        .elements()
-        .into_iter()
+fn find_el<'a>(elements: &'a [rune::ElementInfo], key: &str) -> &'a rune::ElementInfo {
+    elements
+        .iter()
         .find(|el| !el.exiting && el.key.as_deref() == Some(key))
-        .map(|el| el.radius)
-        .unwrap_or_else(|| panic!("{ctx}: missing element `{key}`"))
+        .unwrap_or_else(|| panic!("missing element `{key}`"))
+}
+
+fn find_rect_in(rt: &Panel, key: &str) -> [f32; 4] {
+    find_el(&rt.runtime().elements(), key).rect
+}
+
+fn find_radius(rt: &Panel, key: &str) -> f32 {
+    find_el(&rt.runtime().elements(), key).radius
 }
 
 fn find_checked(rt: &mut Panel, key: &str) -> bool {
@@ -574,8 +590,8 @@ fn first_entry_for_category(rt: &mut Panel, category: kylver_luau::KeybindCatego
 }
 
 fn assert_jump_reveals(rt: &mut Panel, check: &JumpCheck, ctx: &str) {
-    let toolbar = find_rect_in(rt, "keybinds-toolbar-bar", ctx);
-    let viewport = find_rect_in(rt, "settings-page-scroll", ctx);
+    let toolbar = find_rect_in(rt, "keybinds-toolbar-bar");
+    let viewport = find_rect_in(rt, "settings-page-scroll");
     assert!(
         viewport[1] >= toolbar[1] + toolbar[3] - 2.0,
         "{ctx}: viewport {viewport:?} must start clear of pinned toolbar {toolbar:?}"
@@ -612,78 +628,73 @@ fn workflows_jump() -> JumpCheck {
 }
 
 fn all_bidirectional_jumps(rt: &mut Panel) -> Vec<JumpCheck> {
-    use kylver_luau::KeybindCategory;
-
+    use kylver_luau::KeybindCategory as K;
+    let lock = JumpCheck::static_target(
+        "keybinds-jump-lockscreen-keys",
+        "settings-row-keybinds-lockscreen-hardware-keys",
+        "settings-row-keybinds-lockscreen-hardware-keys",
+        "keybinds-open-power-lock",
+    );
     vec![
         workflows_jump(),
-        JumpCheck::category_first(
-            rt,
-            "keybinds-jump-hardware-media",
-            "keybinds-section-hardware-media",
-            KeybindCategory::HardwareMedia,
-        ),
-        JumpCheck::category_first(
-            rt,
-            "keybinds-jump-workspaces-session",
-            "keybinds-section-workspaces-session",
-            KeybindCategory::WorkspacesSession,
-        ),
-        JumpCheck::category_first(
-            rt,
-            "keybinds-jump-system-overlays",
-            "keybinds-section-system-overlays",
-            KeybindCategory::SystemOverlays,
-        ),
-        JumpCheck::static_target(
-            "keybinds-jump-lockscreen-keys",
-            "settings-row-keybinds-lockscreen-hardware-keys",
-            "settings-row-keybinds-lockscreen-hardware-keys",
-            "keybinds-open-power-lock",
-        ),
-        JumpCheck::category_first(
-            rt,
-            "keybinds-jump-shell-apps",
-            "keybinds-section-shell-apps",
-            KeybindCategory::ShellApps,
-        ),
+        JumpCheck::category_first(rt, K::HardwareMedia),
+        JumpCheck::category_first(rt, K::WorkspacesSession),
+        JumpCheck::category_first(rt, K::SystemOverlays),
+        lock,
+        JumpCheck::category_first(rt, K::ShellApps),
         workflows_jump(),
     ]
 }
 
 fn assert_desktop_toolbar_alignment(rt: &Panel) {
-    let ctx = "desktop toolbar alignment";
-    let filter_strip = find_rect_in(rt, "keybinds-filter-0", ctx);
-    let find_btn = find_rect_in(rt, "keybinds-search-capture", ctx);
-    let card = find_rect_in(rt, "keybinds-card-shell-apps", ctx);
-    let shell_jump = find_rect_in(rt, "keybinds-jump-shell-apps", ctx);
-    let win_jump = find_rect_in(rt, "keybinds-jump-windows-layout", ctx);
-    let ws_jump = find_rect_in(rt, "keybinds-jump-workspaces-session", ctx);
-    let sys_jump = find_rect_in(rt, "keybinds-jump-system-overlays", ctx);
-    let lock_jump = find_rect_in(rt, "keybinds-jump-lockscreen-keys", ctx);
-    let wf_jump = find_rect_in(rt, "keybinds-jump-workflows", ctx);
-    let card_right = card[0] + card[2];
+    let elements = rt.runtime().elements();
+    let filter_btn = find_el(&elements, "keybinds-filter-0");
+    let all_label = elements
+        .iter()
+        .find(|e| {
+            !e.exiting
+                && e.path.starts_with(&format!("{}/", filter_btn.path))
+                && e.text.as_deref() == Some("All")
+        })
+        .expect("missing All label");
+    let card = find_el(&elements, "keybinds-card-shell-apps");
+    let card_title = elements
+        .iter()
+        .find(|e| !e.exiting && e.path.starts_with(&format!("{}/", card.path)) && e.text.is_some())
+        .expect("missing Shell & Apps row title");
+    let find_btn = find_el(&elements, "keybinds-search-capture").rect;
+    let shell = JumpView::read(&elements, JumpBtn::ShellApps);
+    shell.assert_inactive();
+    let [win, ws, sys, lock, wf] = [
+        "keybinds-jump-windows-layout",
+        "keybinds-jump-workspaces-session",
+        "keybinds-jump-system-overlays",
+        "keybinds-jump-lockscreen-keys",
+        "keybinds-jump-workflows",
+    ]
+    .map(|k| find_el(&elements, k).rect);
+    let card_right = card.rect[0] + card.rect[2];
     let find_right = find_btn[0] + find_btn[2];
     assert!(
         (card_right - find_right).abs() <= 2.0,
-        "{ctx}: Find by shortcut right {find_right} must align with card right {card_right}"
+        "Find by shortcut right {find_right} != card right {card_right}"
     );
     assert!(
-        (shell_jump[0] - (filter_strip[0] - 3.0)).abs() <= 4.0,
-        "{ctx}: Shell & Apps left {shell_jump:?} must align with filter strip {filter_strip:?}"
+        (shell.btn.rect[0] - (filter_btn.rect[0] - 3.0)).abs() <= 4.0,
+        "Shell & Apps left {:?} != filter strip {:?}",
+        shell.btn.rect,
+        filter_btn.rect
     );
-    for (name, upper, lower) in [
-        ("col0", shell_jump, sys_jump),
-        ("col1", win_jump, lock_jump),
-        ("col2", ws_jump, wf_jump),
-    ] {
-        assert!(
-            (upper[0] - lower[0]).abs() <= 1.0,
-            "{ctx}: {name} column mismatch: upper={upper:?} lower={lower:?}"
-        );
-        assert!(
-            lower[1] > upper[1] + upper[3],
-            "{ctx}: {name} second row must sit below first row: upper={upper:?} lower={lower:?}"
-        );
+    assert!(
+        (shell.label.rect[0] - all_label.rect[0]).abs() <= 5.0
+            && (shell.label.rect[0] - card_title.rect[0]).abs() <= 8.0,
+        "Shell & Apps label x {} misaligned with All {} / card title {}",
+        shell.label.rect[0],
+        all_label.rect[0],
+        card_title.rect[0]
+    );
+    for (upper, lower) in [(shell.btn.rect, sys), (win, lock), (ws, wf)] {
+        assert!((upper[0] - lower[0]).abs() <= 1.0 && lower[1] > upper[1] + upper[3]);
     }
 }
 
@@ -703,42 +714,91 @@ fn child_keys_of(rt: &Panel, parent_key: &str) -> Vec<(Option<String>, Option<St
         .collect()
 }
 
-const WORKFLOWS_JUMP_KEY: &str = "keybinds-jump-workflows";
+const JUMP_PAD_X: f32 = 10.0;
+const JUMP_CHECK_GAP: f32 = 6.0;
 
 #[derive(Clone, Copy)]
-enum JumpPart {
-    Slot,
-    Check,
-    Label,
+enum JumpBtn {
+    Workflows,
+    ShellApps,
 }
 
-impl JumpPart {
+impl JumpBtn {
     fn key(self) -> &'static str {
         match self {
-            Self::Slot => "check-slot",
-            Self::Check => "check",
-            Self::Label => "label",
+            Self::Workflows => "keybinds-jump-workflows",
+            Self::ShellApps => "keybinds-jump-shell-apps",
         }
     }
 }
 
-fn find_part<'a>(
-    elements: &'a [rune::ElementInfo],
-    parent_path: &str,
-    part: JumpPart,
-) -> &'a rune::ElementInfo {
-    let prefix = format!("{parent_path}/");
-    elements
-        .iter()
-        .find(|e| !e.exiting && e.path.starts_with(&prefix) && e.key.as_deref() == Some(part.key()))
-        .unwrap_or_else(|| panic!("missing `{}` under `{parent_path}`", part.key()))
+struct JumpView<'a> {
+    btn: &'a rune::ElementInfo,
+    label: &'a rune::ElementInfo,
+    check: Option<&'a rune::ElementInfo>,
 }
 
-fn find_live<'a>(elements: &'a [rune::ElementInfo], key: &str) -> &'a rune::ElementInfo {
-    elements
-        .iter()
-        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
-        .unwrap_or_else(|| panic!("missing element `{key}`"))
+impl<'a> JumpView<'a> {
+    fn read(elements: &'a [rune::ElementInfo], target: JumpBtn) -> Self {
+        let btn = find_el(elements, target.key());
+        let prefix = format!("{}/", btn.path);
+        let child = |key| {
+            elements
+                .iter()
+                .find(|e| e.path.starts_with(&prefix) && e.key.as_deref() == Some(key))
+        };
+        let label = child("label")
+            .filter(|e| !e.exiting)
+            .unwrap_or_else(|| panic!("missing label under `{}`", target.key()));
+        Self {
+            btn,
+            label,
+            check: child("check"),
+        }
+    }
+
+    fn assert_inactive(&self) {
+        assert!(self.check.is_none(), "inactive jump button must omit check");
+        let expected_x = self.btn.rect[0] + JUMP_PAD_X;
+        assert!(
+            (self.label.rect[0] - expected_x).abs() <= 0.5,
+            "inactive label x {} != btn.x + {JUMP_PAD_X} ({expected_x})",
+            self.label.rect[0]
+        );
+    }
+
+    fn assert_active(&self, size: [f32; 2], colors: (rune::Color, rune::Color), frame: usize) {
+        let check = self
+            .check
+            .filter(|e| !e.exiting)
+            .unwrap_or_else(|| panic!("frame {frame}: active jump button missing check"));
+        let check_right = check.rect[0] + check.rect[2];
+        assert!(
+            (self.btn.rect[2] - size[0]).abs() <= 0.01
+                && (self.btn.rect[3] - size[1]).abs() <= 0.01,
+            "frame {frame}: size {:?} -> {:?}",
+            size,
+            self.btn.rect
+        );
+        assert!(
+            check_right <= self.label.rect[0]
+                && check_right + JUMP_CHECK_GAP <= self.label.rect[0] + 0.5
+                && check.opacity >= 0.99,
+            "frame {frame}: check {check_right} (opacity {}) vs label {}",
+            check.opacity,
+            self.label.rect[0]
+        );
+        assert!(
+            colors_close(self.btn.fill, colors.0)
+                && self
+                    .btn
+                    .border_color
+                    .is_some_and(|c| colors_close(c, colors.1)),
+            "frame {frame}: fill {:?} / border {:?} did not snap",
+            self.btn.fill,
+            self.btn.border_color
+        );
+    }
 }
 
 fn step_animation_frame(rt: &mut Panel) {
@@ -755,89 +815,28 @@ fn colors_close(a: rune::Color, b: rune::Color) -> bool {
         && (a.a - b.a).abs() <= 0.01
 }
 
-struct JumpSnapBaseline {
-    btn: [f32; 4],
-    slot: [f32; 4],
-    label: [f32; 4],
-    fill: rune::Color,
-    border: rune::Color,
-}
-
-impl JumpSnapBaseline {
-    fn capture(rt: &mut Panel) -> Self {
-        let (fill, border) = rt.inspect_state(|s| {
-            (
-                s.look.kit.alpha(s.look.kit.c.bg_accent, 0.18),
-                s.look.border_accent,
-            )
-        });
-        let elements = rt.runtime().elements();
-        let btn = find_live(&elements, WORKFLOWS_JUMP_KEY);
-        let slot = find_part(&elements, &btn.path, JumpPart::Slot);
-        let lbl = find_part(&elements, &btn.path, JumpPart::Label);
-        let prefix = format!("{}/", slot.path);
-        assert!(
-            elements
-                .iter()
-                .all(|e| !(e.path.starts_with(&prefix) && e.key.as_deref() == Some("check"))),
-            "inactive check-slot must not contain a check icon"
-        );
-        Self {
-            btn: btn.rect,
-            slot: slot.rect,
-            label: lbl.rect,
-            fill,
-            border,
+fn verify_active_snap(rt: &mut Panel, active: JumpBtn, prev: Option<JumpBtn>) {
+    let colors = rt.inspect_state(|s| {
+        (
+            s.look.kit.alpha(s.look.kit.c.bg_accent, 0.18),
+            s.look.border_accent,
+        )
+    });
+    let initial = rt.runtime().elements();
+    let r = JumpView::read(&initial, active).btn.rect;
+    let size = [r[2], r[3]];
+    for frame in 1..=8 {
+        if frame > 1 {
+            step_animation_frame(rt);
         }
-    }
-
-    fn assert_snapped(&self, rt: &Panel, frame: usize) {
+        if !matches!(frame, 1 | 2 | 4 | 6 | 8) {
+            continue;
+        }
         let elements = rt.runtime().elements();
-        let btn = find_live(&elements, WORKFLOWS_JUMP_KEY);
-        let slot = find_part(&elements, &btn.path, JumpPart::Slot);
-        let check = find_part(&elements, &slot.path, JumpPart::Check);
-        let label = find_part(&elements, &btn.path, JumpPart::Label);
-        let check_right = check.rect[0] + check.rect[2];
-        let eps = 0.01;
-        assert!(
-            (btn.rect[2] - self.btn[2]).abs() <= eps,
-            "frame {frame}: width {} -> {}",
-            self.btn[2],
-            btn.rect[2]
-        );
-        assert!(
-            (slot.rect[0] - self.slot[0]).abs() <= eps
-                && (slot.rect[2] - 13.0).abs() <= eps
-                && (slot.rect[3] - 13.0).abs() <= eps,
-            "frame {frame}: check-slot {:?} -> {:?}",
-            self.slot,
-            slot.rect
-        );
-        assert!(
-            (label.rect[0] - self.label[0]).abs() <= eps,
-            "frame {frame}: label x {} -> {}",
-            self.label[0],
-            label.rect[0]
-        );
-        assert!(
-            check_right <= label.rect[0] + eps,
-            "frame {frame}: check right {check_right} > label left {}",
-            label.rect[0]
-        );
-        assert!(
-            check.opacity >= 0.99,
-            "frame {frame}: check opacity {} < 0.99",
-            check.opacity
-        );
-        assert!(
-            colors_close(btn.fill, self.fill)
-                && btn
-                    .border_color
-                    .is_some_and(|c| colors_close(c, self.border)),
-            "frame {frame}: fill {:?} / border {:?} did not snap",
-            btn.fill,
-            btn.border_color
-        );
+        JumpView::read(&elements, active).assert_active(size, colors, frame);
+        if let Some(p) = prev {
+            JumpView::read(&elements, p).assert_inactive();
+        }
     }
 }
 
@@ -846,16 +845,26 @@ fn keybinds_jump_active_state_snaps_without_overlap_or_shift() {
     for (label, size) in [("desktop", (1440.0, 900.0)), ("compact", (760.0, 520.0))] {
         let (_host, mut rt) = open_page_sized(SettingsPage::Keybinds, size);
         settle_keybinds(&mut rt, &format!("{label} initial"));
-        let baseline = JumpSnapBaseline::capture(&mut rt);
-        click_control(&mut rt, WORKFLOWS_JUMP_KEY, label);
-        for frame in 1..=8 {
-            if frame > 1 {
-                step_animation_frame(&mut rt);
-            }
-            if matches!(frame, 1 | 2 | 4 | 6 | 8) {
-                baseline.assert_snapped(&rt, frame);
-            }
-        }
+        let elements = rt.runtime().elements();
+        let wf = JumpView::read(&elements, JumpBtn::Workflows);
+        wf.assert_inactive();
+        let (wf_w, wf_lx) = (wf.btn.rect[2], wf.label.rect[0]);
+        JumpView::read(&elements, JumpBtn::ShellApps).assert_inactive();
+
+        click_control(&mut rt, JumpBtn::Workflows.key(), label);
+        verify_active_snap(&mut rt, JumpBtn::Workflows, None);
+
+        click_control(&mut rt, JumpBtn::ShellApps.key(), label);
+        verify_active_snap(&mut rt, JumpBtn::ShellApps, Some(JumpBtn::Workflows));
+
+        let after = rt.runtime().elements();
+        let wf_after = JumpView::read(&after, JumpBtn::Workflows);
+        wf_after.assert_inactive();
+        assert!(
+            (wf_after.btn.rect[2] - wf_w).abs() <= 0.01
+                && (wf_after.label.rect[0] - wf_lx).abs() <= 0.01,
+            "{label}: previous jump button did not snap back"
+        );
     }
 }
 
@@ -867,31 +876,34 @@ fn keybinds_jumps_reveal_heading_and_first_action_across_widths() {
         if label == "desktop" {
             assert_desktop_toolbar_alignment(&rt);
         }
-        let expected_children = vec![
-            (Some("check-slot".to_owned()), None),
-            (Some("label".to_owned()), Some("Workflows".to_owned())),
-        ];
         assert_eq!(
-            child_keys_of(&rt, WORKFLOWS_JUMP_KEY),
-            expected_children,
-            "{label}: inactive jump button must reserve check-slot and key its label"
+            child_keys_of(&rt, JumpBtn::Workflows.key()),
+            vec![(Some("label".to_owned()), Some("Workflows".to_owned()))],
+            "{label}: inactive jump button must omit check and key its label"
         );
         let steps = all_bidirectional_jumps(&mut rt);
         for (idx, check) in steps.iter().enumerate() {
-            let ctx = format!("{label} step {idx} {}", check.jump);
-            click_and_check_jump(&mut rt, check, &ctx);
+            click_and_check_jump(
+                &mut rt,
+                check,
+                &format!("{label} step {idx} {}", check.jump),
+            );
         }
         assert_eq!(
-            child_keys_of(&rt, WORKFLOWS_JUMP_KEY),
-            expected_children,
-            "{label}: active jump button must keep stable check-slot and label keys"
+            child_keys_of(&rt, JumpBtn::Workflows.key()),
+            vec![
+                (Some("check".to_owned()), None),
+                (Some("label".to_owned()), Some("Workflows".to_owned())),
+            ],
+            "{label}: active jump button must mount check before label"
         );
-        let elements = rt.runtime().elements();
-        let btn = find_live(&elements, WORKFLOWS_JUMP_KEY);
-        let slot = find_part(&elements, &btn.path, JumpPart::Slot);
-        let _ = find_part(&elements, &slot.path, JumpPart::Check);
+        assert_eq!(
+            child_keys_of(&rt, JumpBtn::ShellApps.key()),
+            vec![(Some("label".to_owned()), Some("Shell & Apps".to_owned()))],
+            "{label}: previous jump button must drop check when inactive"
+        );
         assert!(
-            !find_checked(&mut rt, "keybinds-jump-shell-apps"),
+            !find_checked(&mut rt, JumpBtn::ShellApps.key()),
             "{label}: previous jump button must clear checked state"
         );
     }
@@ -916,18 +928,8 @@ fn keybinds_keyboard_jump_and_bidirectional_navigation_preserve_focus() {
     settle_keybinds(&mut rt, "keyboard jumps initial");
     let steps = [
         workflows_jump(),
-        JumpCheck::category_first(
-            &mut rt,
-            "keybinds-jump-shell-apps",
-            "keybinds-section-shell-apps",
-            KeybindCategory::ShellApps,
-        ),
-        JumpCheck::category_first(
-            &mut rt,
-            "keybinds-jump-hardware-media",
-            "keybinds-section-hardware-media",
-            KeybindCategory::HardwareMedia,
-        ),
+        JumpCheck::category_first(&mut rt, KeybindCategory::ShellApps),
+        JumpCheck::category_first(&mut rt, KeybindCategory::HardwareMedia),
         workflows_jump(),
     ];
     for (idx, check) in steps.iter().enumerate() {
@@ -1105,7 +1107,7 @@ fn keybinds_square_and_rounded_modes_respect_look_radii() {
             "keybinds-open-luau",
             "keybinds-card-workflows",
         ] {
-            let radius = find_radius(&rt, key, mode);
+            let radius = find_radius(&rt, key);
             if roundness == 0.0 {
                 assert_eq!(radius, 0.0, "{mode}: `{key}` must render square (radius 0)");
             } else {

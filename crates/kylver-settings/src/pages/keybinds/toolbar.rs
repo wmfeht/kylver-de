@@ -392,7 +392,8 @@ fn category_jump_row(look: &KylverLook, ctx: &ToolbarContext) -> El {
         .min_w(0.0)
         .flex_wrap()
         .gaps(6.0, 8.0)
-        .items_center();
+        .items_center()
+        .motion(Spring::NONE);
     for item in &ctx.jumps {
         let active = ctx.active_jump == Some(item.key);
         jumps = jumps.child(jump_button(look, item, active));
@@ -443,7 +444,7 @@ fn jump_button(look: &KylverLook, item: &JumpItem, active: bool) -> El {
     let reveal_row_key = item.reveal_row_key.clone();
     let focus_key = item.focus_key.clone();
 
-    let btn = row()
+    let mut btn = row()
         .key(jump_key)
         .role("button")
         .label(format!("Jump to {}", item.label))
@@ -461,6 +462,7 @@ fn jump_button(look: &KylverLook, item: &JumpItem, active: bool) -> El {
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
         .motion(Spring::NONE)
+        .instant_changes()
         .cursor(Cursor::Pointer)
         .press_on_return()
         .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
@@ -470,26 +472,20 @@ fn jump_button(look: &KylverLook, item: &JumpItem, active: bool) -> El {
                 tx.focus(focus, true);
             }
         });
-    let mut check_slot = row()
-        .key("check-slot")
-        .w(JUMP_CHECK_SLOT)
-        .h(JUMP_CHECK_SLOT)
-        .items_center()
-        .justify_center()
-        .motion(Spring::NONE)
-        .instant_changes();
     if active {
-        check_slot = check_slot.child(
+        btn = btn.child(
             look.icon_el(IconName::Check, JUMP_CHECK_SLOT, palette.ink)
                 .key("check")
+                .motion(Spring::NONE)
                 .transition(Transition::none()),
         );
     }
-    btn.child(check_slot).child(
+    btn.child(
         text(item.label.to_owned())
             .key("label")
             .font(small_medium_font(look))
             .color(palette.ink)
+            .motion(Spring::NONE)
             .a11y_hidden(),
     )
 }
