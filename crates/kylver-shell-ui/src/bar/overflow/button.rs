@@ -39,6 +39,8 @@ pub struct OverflowButtonCtx<'a> {
 
 pub fn render_overflow_button<S: LuauHostTarget>(ctx: OverflowButtonCtx<'_>) -> El {
     let label = format!("Show {} more bar items", ctx.count);
+    let mut metrics = ctx.metrics;
+    metrics.corner_radius = ctx.look.round(4.0).min(8.0);
     let spec = BarIconButtonSpec {
         key: BAR_OVERFLOW_BUTTON_KEY,
         a11y_label: &label,
@@ -48,7 +50,7 @@ pub fn render_overflow_button<S: LuauHostTarget>(ctx: OverflowButtonCtx<'_>) -> 
         active: ctx.active,
         icon_color: None,
         accent_color: None,
-        metrics: ctx.metrics,
+        metrics,
     };
     let target = OverflowTarget {
         monitor_name: ctx.monitor_name,
@@ -57,9 +59,10 @@ pub fn render_overflow_button<S: LuauHostTarget>(ctx: OverflowButtonCtx<'_>) -> 
         bar_edge: ctx.edge,
         bar_thickness: ctx.bar_thickness,
     };
-    let button = bar_icon_button_el(spec, ctx.look)
-        .focusable(true)
-        .focus_ring(2.0, 0.0, ctx.look.kit.c.border_focus);
+    let mut button = bar_icon_button_el(spec, ctx.look).focusable(true);
+    if !ctx.active {
+        button = button.focus_ring(2.0, -2.0, ctx.look.kit.c.border_focus);
+    }
     let button = attach_toggle_handler::<S>(
         button,
         &target,

@@ -79,9 +79,9 @@ pub fn render_overflow_panel<S: LuauHostTarget>(ctx: OverflowPanelCtx<'_>) -> El
     let mut list = col()
         .w_full()
         .px(8.0 * scale)
-        .pt(6.0 * scale)
-        .pb(8.0 * scale)
-        .gap(2.0 * scale);
+        .pt(8.0 * scale)
+        .pb(10.0 * scale)
+        .gap(3.0 * scale);
     for (idx, item) in ctx.items.iter().enumerate() {
         let focused = ctx.focused_index == Some(idx);
         let mut content = overflow_row_content(item, focused, look, &style);
@@ -102,19 +102,20 @@ fn overflow_header(look: &KylverLook, style: &PanelStyle) -> El {
     row()
         .key("bar-overflow-header")
         .w_full()
+        .min_h(52.0 * scale)
         .px(14.0 * scale)
-        .pt(12.0 * scale)
-        .pb(10.0 * scale)
+        .pt(14.0 * scale)
+        .pb(14.0 * scale)
         .items_center()
         .child(
             text("More Bar Items")
-                .font(TextStyle::new(13.0 * scale, 600.0))
+                .font(TextStyle::new(13.5 * scale, 700.0))
                 .color(look.text_strong),
         )
         .child(spacer())
         .child(
             el().key("bar-overflow-esc-hint")
-                .min_h(22.0 * scale)
+                .min_h(24.0 * scale)
                 .px(8.0 * scale)
                 .py(3.0 * scale)
                 .radius(badge_radius)
@@ -167,9 +168,9 @@ fn overflow_row_content(
     let mut content = row()
         .key(format!("bar-overflow-item:{}", item.id))
         .w_full()
-        .min_h(30.0 * scale)
+        .min_h(36.0 * scale)
         .px(8.0 * scale)
-        .py(5.0 * scale)
+        .py(6.0 * scale)
         .gap(8.0 * scale)
         .items_center()
         .radius(row_radius)
@@ -220,7 +221,7 @@ fn overflow_row_content(
                 .font(TextStyle::new(11.0 * scale, 600.0))
                 .color(look.text_strong),
         ),
-        OverflowActionKind::ReadOnly => content,
+        OverflowActionKind::ReadOnly => content.child(el().w(13.0 * scale)),
         OverflowActionKind::OpenPanel | OverflowActionKind::ToggleStayAwake => content.child(
             icon_el(IconName::ChevronRight, 13.0 * scale, look.text_base),
         ),

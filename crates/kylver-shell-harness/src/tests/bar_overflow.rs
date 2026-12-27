@@ -435,6 +435,7 @@ fn bar_luau_full_stress_640_shows_compact_bar_and_all_eight_overflow_items() {
         "expected overflow popover right-aligned with 8px clearance at x=632, got {:?}",
         card.rect
     );
+    assert_overflow_rhythm_and_alignment(&menu_elements, card);
 
     let perf_row = find_el(&menu_elements, "bar-overflow-item:kylver.perf");
     assert_eq!(perf_row.role, "menuitem");
@@ -452,6 +453,55 @@ fn bar_luau_full_stress_640_shows_compact_bar_and_all_eight_overflow_items() {
         Some(OVERFLOW_BTN),
         "Escape must restore focus to bar-overflow-btn"
     );
+}
+
+fn assert_overflow_rhythm_and_alignment(
+    menu_elements: &[rune::ElementInfo],
+    card: &rune::ElementInfo,
+) {
+    assert!(
+        (372.0..=390.0).contains(&card.rect[3]) && card.rect[1] + card.rect[3] <= 472.0,
+        "expected ~380px overflow popover fitting inside 640x480 without scrolling, got {:?}",
+        card.rect
+    );
+    let header = find_el(menu_elements, "bar-overflow-header");
+    assert!(
+        (50.0..=54.0).contains(&header.rect[3]),
+        "expected 50-54px overflow header, got {:?}",
+        header.rect
+    );
+    let mut right_edge: Option<f32> = None;
+    for id in [
+        "kylver.keyboard-layout",
+        "kylver.bluetooth",
+        "kylver.monitor",
+        "kylver.media",
+        "kylver.perf",
+        "kylver.stay-awake",
+        "kylver.tray",
+        "kylver.indicators",
+    ] {
+        let key = format!("bar-overflow-item:{id}");
+        let row = find_el(menu_elements, &key);
+        assert!(
+            (36.0..=38.0).contains(&row.rect[3]),
+            "expected ~36px row height for `{key}`, got {:?}",
+            row.rect
+        );
+        let detail = menu_elements
+            .iter()
+            .rfind(|el| el.path.contains(&key) && el.text.is_some())
+            .unwrap_or_else(|| panic!("missing detail text for `{key}`"));
+        let edge = detail.rect[0] + detail.rect[2];
+        match right_edge {
+            None => right_edge = Some(edge),
+            Some(expected) => assert!(
+                (edge - expected).abs() <= 0.5,
+                "`{key}` detail right edge {edge} drifted from {expected} (text={:?})",
+                detail.text
+            ),
+        }
+    }
 }
 
 #[test]
