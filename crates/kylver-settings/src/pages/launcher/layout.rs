@@ -10,8 +10,8 @@ use super::{
     RECENT_FILES_META,
 };
 use crate::controls::{
-    DISABLED_OPACITY, Range, focus_parent_if_collapsed, group_card, option_row, row_desc_font,
-    row_title_font, slider_field_el, switch_row,
+    Range, focus_parent_if_collapsed, group_card, option_row, row_desc_font, row_title_font,
+    slider_field_el, switch_row,
 };
 use crate::search::SearchQuery;
 use crate::state::SettingsState;
@@ -139,7 +139,6 @@ fn custom_inset_row(state: &SettingsState) -> El {
     let look = &state.look;
     let c = &look.kit.c;
     let cfg = &state.shell_config.launcher;
-    let disabled = cfg.top_inset_auto;
     let control = joined_stepper(
         look,
         StepperSpec {
@@ -148,7 +147,7 @@ fn custom_inset_row(state: &SettingsState) -> El {
             value: f64::from(cfg.top_inset_px),
             range: Range::new(0.0, CUSTOM_INSET_MAX_PX, 1.0),
             unit: "px",
-            disabled,
+            disabled: false,
         },
         |s, v, _| {
             s.update_shell_config(|shell| {
@@ -157,7 +156,7 @@ fn custom_inset_row(state: &SettingsState) -> El {
             });
         },
     );
-    let mut copy = col()
+    let copy = col()
         .grow(1.0)
         .shrink()
         .min_w(220.0)
@@ -177,15 +176,12 @@ fn custom_inset_row(state: &SettingsState) -> El {
                 .color(c.text_muted)
                 .wrap(),
         );
-    if disabled {
-        copy = copy.layer_opacity(DISABLED_OPACITY);
-    }
 
     row()
         .key(format!("settings-row-{}", CUSTOM_INSET_META.id))
         .w_full()
         .min_w(0.0)
-        .pl(34.0)
+        .pl(38.0)
         .pr(18.0)
         .py(15.0)
         .flex_wrap()

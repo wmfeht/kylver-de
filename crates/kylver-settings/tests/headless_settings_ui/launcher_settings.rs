@@ -135,9 +135,63 @@ fn assert_custom_inset_indented(rt: &Panel) {
         .expect("custom inset title")
         .rect;
     assert!(
-        custom_title[0] > auto_title[0] + 10.0,
-        "custom inset ({custom_title:?}) must be indented below auto inset ({auto_title:?})"
+        (custom_title[0] - auto_title[0] - 20.0).abs() <= 1.5,
+        "custom inset ({custom_title:?}) must be indented 20 px below auto inset ({auto_title:?})"
     );
+}
+
+fn find_el<'a>(els: &'a [rune::ElementInfo], key: &str, ctx: &str) -> &'a rune::ElementInfo {
+    els.iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{ctx}: missing `{key}`"))
+}
+
+fn assert_control_inside_row(els: &[rune::ElementInfo], row_key: &str, ctrl_key: &str, ctx: &str) {
+    let row_rect = find_el(els, row_key, ctx).rect;
+    let ctrl_rect = find_el(els, ctrl_key, ctx).rect;
+    let eps = 1.5;
+    assert!(
+        ctrl_rect[0] >= row_rect[0] - eps
+            && ctrl_rect[0] + ctrl_rect[2] <= row_rect[0] + row_rect[2] + eps
+            && ctrl_rect[1] >= row_rect[1] - eps
+            && ctrl_rect[1] + ctrl_rect[3] <= row_rect[1] + row_rect[3] + eps,
+        "{ctx}: `{ctrl_key}` ({ctrl_rect:?}) spills outside `{row_key}` ({row_rect:?})"
+    );
+}
+
+fn assert_stepper_and_keycap_geometry(rt: &Panel, ctx: &str) {
+    let els = rt.runtime().elements();
+    let recent_stepper = find_el(&els, "launcher-max-recent-stepper", ctx);
+    let inset_stepper = find_el(&els, "launcher-top-inset-px-stepper", ctx);
+    assert!(
+        (recent_stepper.rect[2] - inset_stepper.rect[2]).abs() <= 1.0,
+        "{ctx}: stepper widths differ: recent={} inset={}",
+        recent_stepper.rect[2],
+        inset_stepper.rect[2]
+    );
+    let recent_dec = find_el(&els, "launcher-max-recent-dec", ctx);
+    let inset_dec = find_el(&els, "launcher-top-inset-px-dec", ctx);
+    let recent_inc = find_el(&els, "launcher-max-recent-inc", ctx);
+    let inset_inc = find_el(&els, "launcher-top-inset-px-inc", ctx);
+    assert!((recent_dec.rect[0] - inset_dec.rect[0]).abs() <= 1.0);
+    assert!((recent_inc.rect[0] - inset_inc.rect[0]).abs() <= 1.0);
+    for key in [
+        "launcher-max-recent-stepper",
+        "launcher-top-inset-px-stepper",
+    ] {
+        let prefix = key.strip_suffix("-stepper").unwrap_or(key);
+        let parent = find_el(&els, key, ctx).rect;
+        for btn_key in [format!("{prefix}-dec"), format!("{prefix}-inc")] {
+            let b = find_el(&els, &btn_key, ctx).rect;
+            assert!(
+                b[0] >= parent[0] + 0.5
+                    && b[0] + b[2] <= parent[0] + parent[2] - 0.5
+                    && b[1] >= parent[1] + 0.5
+                    && b[1] + b[3] <= parent[1] + parent[3] - 0.5,
+                "{ctx}: `{btn_key}` ({b:?}) is not inset inside `{key}` border ({parent:?})"
+            );
+        }
+    }
 }
 
 fn assert_inset_preserved_across_auto_toggle(rt: &mut Panel) {
@@ -183,6 +237,8 @@ fn set_roundness_and_step(rt: &mut Panel, roundness: f32) {
         true
     });
     let _ = step_expect_frame(rt, "launcher roundness update");
+    rt.runtime_mut().settle_all();
+    let _ = step_expect_frame(rt, "launcher roundness settled");
 }
 
 #[test]
@@ -201,11 +257,23 @@ fn launcher_settings_sections_copy_inset_preservation_and_roundness() {
 
     assert_launcher_mockup_copy(&rt);
     assert_custom_inset_indented(&rt);
+    assert_stepper_and_keycap_geometry(&rt, "1440x900");
+    let els = rt.runtime().elements();
+    let keycap = find_el(&els, "launcher-pin-keycap-apps.foot", "roundness=1.0");
+    assert!(
+        (keycap.radius - 3.0).abs() < 1e-3,
+        "keycap radius={}",
+        keycap.radius
+    );
+
     assert_inset_preserved_across_auto_toggle(&mut rt);
 
     set_roundness_and_step(&mut rt, 0.0);
     assert_eq!(rt.inspect_state(|s| s.look.round(8.0)), 0.0);
-    assert_eq!(rt.inspect_state(|s| s.look.round(4.0)), 0.0);
+    assert_eq!(rt.inspect_state(|s| s.look.round(3.0)), 0.0);
+    let els = rt.runtime().elements();
+    let keycap = find_el(&els, "launcher-pin-keycap-apps.foot", "roundness=0.0");
+    assert_eq!(keycap.radius, 0.0);
     set_roundness_and_step(&mut rt, 1.0);
     assert!((rt.inspect_state(|s| s.look.round(8.0)) - 8.0).abs() < 1e-4);
 }
@@ -284,6 +352,82 @@ fn launcher_pin_filter_preserves_full_shortcuts_keyboard_reorder_and_empty_state
 }
 
 #[test]
+fn launcher_unpin_under_active_filter_shows_filter_empty_and_clear_restores_slot() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Launcher, (1440.0, 900.0));
+    let _ = step_expect_frame(&mut rt, "launcher pins initial");
+    set_pin_filter(&mut rt, "firefox");
+
+    let els = rt.runtime().elements();
+    let clear_btn = find_el(&els, "launcher-pin-filter-clear", "inline clear button");
+    assert!((clear_btn.rect[2] - 24.0).abs() < 1e-3);
+    assert!((clear_btn.rect[3] - 24.0).abs() < 1e-3);
+    assert!((clear_btn.radius - 5.0).abs() < 1e-3);
+    assert!(clear_btn.focusable);
+
+    UiStep::new("launcher-unpin-apps.firefox", "unpin filtered pin").click(&mut rt);
+    assert!(rt.runtime().find("launcher-pins-filter-empty").is_some());
+    assert!(rt.runtime().find("launcher-pin-apps.foot").is_none());
+
+    UiStep::new("launcher-pin-filter-empty-clear", "clear pin filter").click(&mut rt);
+    assert!(row_contains_text(&rt, "launcher-pin-apps.foot", "Ctrl+1"));
+}
+
+const LAYOUT_ROW_CONTROL_PAIRS: [(&str, &str); 5] = [
+    (
+        "settings-row-launcher-show-open-windows",
+        "settings-switch-launcher-show-open-windows",
+    ),
+    (
+        "settings-row-launcher-max-recent",
+        "launcher-max-recent-stepper",
+    ),
+    (
+        "settings-row-launcher-top-inset-auto",
+        "settings-switch-launcher-top-inset-auto",
+    ),
+    (
+        "settings-row-launcher-top-inset-custom",
+        "launcher-top-inset-px-stepper",
+    ),
+    (
+        "settings-row-menu-backdrop-dim",
+        "launcher-menu-backdrop-dim",
+    ),
+];
+
+fn assert_layout_case_bounds(case: &ViewportCase) {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Launcher, case.size);
+    let _ = rt.update_state(|s, _| {
+        s.update_shell_config(|cfg| {
+            cfg.launcher.top_inset_auto = false;
+            cfg.launcher.top_inset_px = 36.0;
+        });
+        true
+    });
+    let _ = step_expect_frame(&mut rt, case.label);
+    let els = rt.runtime().elements();
+    let header = find_el(&els, "launcher-pins-header", case.label).rect;
+    let filter = find_el(&els, "launcher-pin-filter-box", case.label).rect;
+    assert!(
+        filter[0] >= header[0] - 1.5 && filter[0] + filter[2] <= header[0] + header[2] + 1.5,
+        "{}: filter box ({filter:?}) spills outside header ({header:?})",
+        case.label
+    );
+    for (row_key, ctrl_key) in LAYOUT_ROW_CONTROL_PAIRS {
+        assert_control_inside_row(&els, row_key, ctrl_key, case.label);
+    }
+    assert_stepper_and_keycap_geometry(&rt, case.label);
+    pin_rects_disjoint_and_bounded(&rt, "apps.foot", case);
+    pin_rects_disjoint_and_bounded(&rt, "apps.firefox", case);
+    assert!(
+        rt.runtime().live_only_warnings().is_empty(),
+        "{}: unexpected live_only warnings: {:?}",
+        case.label,
+        rt.runtime().live_only_warnings()
+    );
+}
+
+#[test]
 fn launcher_settings_compact_and_wide_layouts_keep_controls_bounded() {
     let cases = [
         ViewportCase {
@@ -300,38 +444,6 @@ fn launcher_settings_compact_and_wide_layouts_keep_controls_bounded() {
         },
     ];
     for case in &cases {
-        let (_host, mut rt) = open_page_at_size(SettingsPage::Launcher, case.size);
-        let _ = rt.update_state(|s, _| {
-            s.update_shell_config(|cfg| {
-                cfg.launcher.top_inset_auto = false;
-                cfg.launcher.top_inset_px = 36.0;
-            });
-            true
-        });
-        let _ = step_expect_frame(&mut rt, case.label);
-        let els = rt.runtime().elements();
-        let header = els
-            .iter()
-            .find(|e| e.key.as_deref() == Some("launcher-pins-header"))
-            .unwrap_or_else(|| panic!("{}: missing launcher-pins-header", case.label))
-            .rect;
-        let filter = els
-            .iter()
-            .find(|e| e.key.as_deref() == Some("launcher-pin-filter-box"))
-            .unwrap_or_else(|| panic!("{}: missing launcher-pin-filter-box", case.label))
-            .rect;
-        assert!(
-            filter[0] >= header[0] - 1.5 && filter[0] + filter[2] <= header[0] + header[2] + 1.5,
-            "{}: filter box ({filter:?}) spills outside header ({header:?})",
-            case.label
-        );
-        pin_rects_disjoint_and_bounded(&rt, "apps.foot", case);
-        pin_rects_disjoint_and_bounded(&rt, "apps.firefox", case);
-        assert!(
-            rt.runtime().live_only_warnings().is_empty(),
-            "{}: unexpected live_only warnings: {:?}",
-            case.label,
-            rt.runtime().live_only_warnings()
-        );
+        assert_layout_case_bounds(case);
     }
 }

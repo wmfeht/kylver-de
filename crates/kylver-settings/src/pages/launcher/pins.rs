@@ -84,12 +84,15 @@ fn pin_filter_clear_button(look: &KylverLook) -> El {
         .key("launcher-pin-filter-clear")
         .role("button")
         .label("Clear pin filter")
-        .size(20.0, 20.0)
+        .size(24.0, 24.0)
         .center()
-        .radius(look.round(4.0))
+        .radius(look.round(5.0))
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
         .hover(c.hover)
         .press(c.pressed)
         .cursor(Cursor::Pointer)
+        .press_on_return()
         .on_press(clear_pin_filter)
         .child(look.icon_el(IconName::Close, 12.0, c.icon_muted))
 }
@@ -106,7 +109,7 @@ fn pin_filter_field(state: &SettingsState, look: &KylverLook) -> El {
         .single_line()
         .key(PIN_FILTER_EDIT_KEY)
         .label("Filter pins")
-        .placeholder("Filter pins", c.text_weak)
+        .placeholder("Filter pins", c.text_base)
         .color(c.text_base)
         .caret(c.text_accent, kit.selection())
         .spellcheck(false)
@@ -143,7 +146,7 @@ fn pin_filter_field(state: &SettingsState, look: &KylverLook) -> El {
                 control_border(look)
             },
         )
-        .child(look.icon_el(IconName::Search, 14.0, c.icon_muted))
+        .child(look.icon_el(IconName::ListFilter, 14.0, c.icon_muted))
         .child(input);
     if !edit.text.is_empty() {
         box_el = box_el.child(pin_filter_clear_button(look));
@@ -410,14 +413,15 @@ fn pinned_item_row(look: &KylverLook, spec: PinRowSpec<'_>) -> El {
     item_row
 }
 
-fn pin_shortcut_keycap(look: &KylverLook, shortcut: &str) -> El {
+fn pin_shortcut_keycap(look: &KylverLook, item_id: &str, shortcut: &str) -> El {
     let c = &look.kit.c;
     row()
+        .key(format!("launcher-pin-keycap-{item_id}"))
         .px(7.0)
         .py(2.0)
         .mr(4.0)
         .items_center()
-        .radius(look.round(4.0))
+        .radius(look.round(3.0))
         .fill(look.fill.muted)
         .border(1.0, control_border(look))
         .child(
@@ -477,7 +481,7 @@ fn append_pin_badges(mut item_row: El, look: &KylverLook, spec: &PinRowSpec<'_>)
     if !spec.item.available {
         item_row = item_row.child(badge_pill(look, "Unavailable", BadgeTone::Warning));
     } else if let Some(shortcut) = spec.shortcut_slot.and_then(pin_slot_shortcut) {
-        item_row = item_row.child(pin_shortcut_keycap(look, &shortcut));
+        item_row = item_row.child(pin_shortcut_keycap(look, &spec.item.id, &shortcut));
     } else {
         item_row = item_row.child(badge_pill(look, "Off-shelf", BadgeTone::Warning));
     }

@@ -17,11 +17,14 @@ pub(super) struct StepperSpec<'a> {
     pub(super) disabled: bool,
 }
 
+const STEPPER_READOUT_MIN_W: f32 = 68.0;
+
 struct StepButtonSpec {
     key: String,
     label: String,
     icon: IconName,
     sides: [f32; 4],
+    corners: [f32; 4],
     disabled: bool,
 }
 
@@ -47,6 +50,7 @@ fn joined_step_button(
         .label(spec.label)
         .w(32.0)
         .h(30.0)
+        .corners(spec.corners)
         .border_sides(spec.sides, divider)
         .center()
         .focusable(!spec.disabled)
@@ -97,11 +101,13 @@ pub(super) fn joined_stepper(
         spec.range.stepped(clamped, 1),
     );
     let (fill, border, ink) = stepper_frame_colors(look, spec.disabled);
+    let inner_r = look.concentric_round(8.0, 1.0);
     let dec_spec = StepButtonSpec {
         key: format!("{}-dec", spec.key),
         label: format!("Decrease {}", spec.label),
         icon: IconName::Minus,
         sides: [0.0, 1.0, 0.0, 0.0],
+        corners: [inner_r, 0.0, 0.0, inner_r],
         disabled: !can_dec,
     };
     let inc_spec = StepButtonSpec {
@@ -109,10 +115,11 @@ pub(super) fn joined_stepper(
         label: format!("Increase {}", spec.label),
         icon: IconName::Plus,
         sides: [0.0, 0.0, 0.0, 1.0],
+        corners: [0.0, inner_r, inner_r, 0.0],
         disabled: !can_inc,
     };
     let readout = row()
-        .min_w(if spec.unit.is_empty() { 54.0 } else { 68.0 })
+        .min_w(STEPPER_READOUT_MIN_W)
         .h(30.0)
         .px(10.0)
         .center()
@@ -129,6 +136,7 @@ pub(super) fn joined_stepper(
         .radius(look.round(8.0))
         .fill(fill)
         .border(1.0, border)
+        .border_layout()
         .child(joined_step_button(look, dec_spec, move |s, tx| {
             on_dec(s, dec_val, tx);
         }))
