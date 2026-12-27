@@ -29,7 +29,7 @@ fn element_field(
 }
 
 fn footer_text(menu: &MenuPanel, key: &str) -> Option<String> {
-    element_field(menu, key, |el| el.text)
+    element_field(menu, key, |el| el.text.or(el.label))
 }
 
 fn row_a11y_label_at(menu: &MenuPanel, idx: usize) -> Option<String> {
@@ -82,12 +82,12 @@ fn run_versus_complete_with_edit_and_editor_matches_preview_and_actions() {
     );
     assert_eq!(row_a11y_label_at(&menu, 0).as_deref(), Some("Run `ed`"));
     assert_eq!(
-        footer_text(&menu, "startmenu-footer-description").as_deref(),
-        Some("Direct launch: ed · No shell")
+        footer_text(&menu, "startmenu-footer-title").as_deref(),
+        Some("Run `ed`")
     );
     assert_eq!(
         footer_text(&menu, "startmenu-footer-hint").as_deref(),
-        Some("↵ Run `ed` · Shift+↵ Terminal · Tab Complete `edit` · Esc Clear")
+        Some("↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear")
     );
 
     menu.press(Key::Tab);
@@ -96,7 +96,7 @@ fn run_versus_complete_with_edit_and_editor_matches_preview_and_actions() {
     assert_eq!(menu.state().query.text, "> edit ");
     assert_eq!(
         footer_text(&menu, "startmenu-footer-hint").as_deref(),
-        Some("↵ Run `edit` · Shift+↵ Terminal · Tab Complete `editor` · Esc Clear")
+        Some("↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear")
     );
 
     menu.press(Key::Down);
@@ -104,7 +104,7 @@ fn run_versus_complete_with_edit_and_editor_matches_preview_and_actions() {
     assert_eq!(menu.state().search_rows[1].row.item_id, "cmd.path.edit");
     assert_eq!(
         footer_text(&menu, "startmenu-footer-hint").as_deref(),
-        Some("↵ Run `edit` · Shift+↵ Terminal · Esc Clear")
+        Some("↵ Run · Shift+↵ Terminal · Esc Clear")
     );
 
     menu.press(Key::Escape);
@@ -132,12 +132,12 @@ fn quoted_arguments_no_completions_and_history_preview_match_dispatched_actions(
     menu.type_text("> notify-send 'hi world' --urgency=low");
     menu.frame(0.0);
     assert_eq!(
-        footer_text(&menu, "startmenu-footer-description").as_deref(),
-        Some(r#"Direct launch: notify-send · args: ["hi world", "--urgency=low"] · No shell"#)
+        footer_text(&menu, "startmenu-footer-title").as_deref(),
+        Some("Run `notify-send 'hi world' --urgency=low`")
     );
     assert_eq!(
         footer_text(&menu, "startmenu-footer-hint").as_deref(),
-        Some("↵ Run `notify-send 'hi world' --urgency=low` · Shift+↵ Terminal · Esc Clear")
+        Some("↵ Run · Shift+↵ Terminal · Esc Clear")
     );
     menu.press(Key::Tab);
     assert_eq!(
@@ -158,7 +158,7 @@ fn quoted_arguments_no_completions_and_history_preview_match_dispatched_actions(
     menu.frame(0.0);
     assert_eq!(
         footer_text(&menu, "startmenu-footer-hint").as_deref(),
-        Some("↵ Run `zzznonexistent` · Shift+↵ Terminal · Esc Clear")
+        Some("↵ Run · Shift+↵ Terminal · Esc Clear")
     );
     menu.press(Key::Tab);
     assert_eq!(menu.state().query.text, "> zzznonexistent");
@@ -178,7 +178,7 @@ fn quoted_arguments_no_completions_and_history_preview_match_dispatched_actions(
     assert!(!texts.iter().any(|t| t == "COMPLETIONS"));
     assert_eq!(
         footer_text(&menu, "startmenu-footer-hint").as_deref(),
-        Some("↵ Run `htop` in terminal · Tab Complete `htop` · Esc Clear")
+        Some("↵ Run · Tab Complete · Esc Clear")
     );
     menu.press(Key::Tab);
     assert!(menu.actions().is_empty());

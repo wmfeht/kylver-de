@@ -3,9 +3,7 @@
 use std::path::Path;
 
 use kylver_services::launcher::actions::parse_exec_argv;
-use kylver_services::launcher::{
-    DisplayRow, LauncherActionKind, MenuKind, OpenWindowEntry, PowerActionKind,
-};
+use kylver_services::launcher::{DisplayRow, LauncherActionKind, OpenWindowEntry, PowerActionKind};
 use kylver_shell_core::{ShellAction, ShellDispatcher};
 use rune::Tx;
 
@@ -58,6 +56,56 @@ impl StartMenuState {
         }
     }
 
+    pub(crate) fn selected_footer_title(&self) -> Option<String> {
+        let label = match self.active_pane() {
+            Pane::Search => self.selected_search_row()?.row.label.as_str(),
+            Pane::Browse => {
+                let idx = self.pane_selection(Pane::Browse)?;
+                self.browse_rows.get(idx)?.label.as_str()
+            }
+            Pane::Menu => {
+                let idx = self.pane_selection(Pane::Menu)?;
+                self.tree_rows.get(idx)?.label.as_str()
+            }
+            Pane::Pinned => {
+                let idx = self.pane_selection(Pane::Pinned)?;
+                self.pinned_tiles.get(idx)?.label.as_str()
+            }
+        };
+        let trimmed = label.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    pub(crate) fn selected_footer_short_verb(&self) -> Option<&'static str> {
+        let verb = match self.active_pane() {
+            Pane::Search => short_action_verb(&self.selected_search_row()?.row.action_kind),
+            Pane::Browse => {
+                let idx = self.pane_selection(Pane::Browse)?;
+                short_action_verb(&self.browse_rows.get(idx)?.action_kind)
+            }
+            Pane::Menu => {
+                let idx = self.pane_selection(Pane::Menu)?;
+                let row = self.tree_rows.get(idx)?;
+                if row.is_folder {
+                    "Open"
+                } else {
+                    short_action_verb(&row.action_kind)
+                }
+            }
+            Pane::Pinned => {
+                let idx = self.pane_selection(Pane::Pinned)?;
+                let tile = self.pinned_tiles.get(idx)?;
+                if tile.item_id == RELOAD_THEME_ITEM_ID {
+                    "Reload"
+                } else {
+                    short_action_verb(&tile.action_kind)
+                }
+            }
+        };
+        (!verb.is_empty()).then_some(verb)
+    }
+
+    #[cfg(test)]
     pub(crate) fn selected_footer_verb(&self) -> Option<String> {
         let label = match self.active_pane() {
             Pane::Search => {
@@ -86,6 +134,7 @@ impl StartMenuState {
         (!label.is_empty()).then_some(label)
     }
 
+    #[cfg(test)]
     fn menu_row_footer_verb(&self, row: &super::TreeRow) -> String {
         if row.is_folder {
             return "Open".to_owned();
@@ -100,32 +149,6 @@ impl StartMenuState {
             };
         }
         self.action_verb_for(&row.action_kind, &row.label)
-    }
-
-    pub(crate) fn selected_footer_description(&self) -> Option<String> {
-        let description = match self.active_pane() {
-            Pane::Search => {
-                let entry = self.selected_search_row()?;
-                if entry.row.kind == MenuKind::Calculator {
-                    return None;
-                }
-                entry.row.detail.as_str()
-            }
-            Pane::Browse => {
-                let idx = self.pane_selection(Pane::Browse)?;
-                self.browse_rows.get(idx)?.detail.as_str()
-            }
-            Pane::Menu => {
-                let idx = self.pane_selection(Pane::Menu)?;
-                self.tree_rows.get(idx)?.description.as_str()
-            }
-            Pane::Pinned => {
-                let idx = self.pane_selection(Pane::Pinned)?;
-                self.pinned_tiles.get(idx)?.detail.as_str()
-            }
-        };
-        let trimmed = description.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
     fn action_verb_for(&self, action: &LauncherActionKind, label: &str) -> String {
@@ -407,6 +430,23 @@ impl StartMenuState {
         self.set_status_hint(format!("Applied theme {preset}"));
         self.rebuild_tree_rows();
         self.queue_action(ShellAction::ApplyThemePreset(preset));
+    }
+}
+
+const fn short_action_verb(action: &LauncherActionKind) -> &'static str {
+    match action {
+        LauncherActionKind::LaunchApp { .. }
+        | LauncherActionKind::OpenFile { .. }
+        | LauncherActionKind::OpenModal { .. }
+        | LauncherActionKind::OpenSettings { .. }
+        | LauncherActionKind::Submenu { .. }
+        | LauncherActionKind::BuiltInRoute { .. } => "Open",
+        LauncherActionKind::FocusWindow { .. } => "Switch",
+        LauncherActionKind::SwitchTheme { .. } => "Apply",
+        LauncherActionKind::PowerAction { .. } => "Run",
+        LauncherActionKind::CopyText { .. } => "Copy",
+        LauncherActionKind::RunCommand { .. } => "Run",
+        LauncherActionKind::None => "",
     }
 }
 

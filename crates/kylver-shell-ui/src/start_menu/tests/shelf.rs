@@ -876,3 +876,132 @@ fn unpinning_last_pin_keeps_empty_shelf_a11y_description() {
     });
     assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
 }
+
+#[test]
+fn adding_sixth_pin_grows_downward_without_shifting_first_row() {
+    let mut menu = visible_shelf(n_pins_launcher(5, 6), KylverLook::default());
+    let panel_before = element_rect(&menu, "startmenu-panel");
+    assert!((panel_before[2] - SHELF_WIDTH).abs() < 0.5);
+    assert!((panel_before[3] - SHELF_ONE_ROW_HEIGHT).abs() < 0.5);
+    let first_row_before: Vec<[f32; 4]> = (1..=5)
+        .map(|n| element_rect(&menu, &pinned_tile_key(&format!("apps.app-{n}"))))
+        .collect();
+
+    menu.update(|s| assert!(s.pin_item("apps.app-6")));
+    menu.panel.cpu_runtime_mut().runtime_mut().settle_all();
+    menu.frame(FRAME);
+
+    let panel_after = element_rect(&menu, "startmenu-panel");
+    assert!((panel_after[1] - panel_before[1]).abs() < 0.5);
+    assert!((panel_after[3] - SHELF_TWO_ROW_HEIGHT).abs() < 0.5);
+    for n in 1..=5 {
+        let after = element_rect(&menu, &pinned_tile_key(&format!("apps.app-{n}")));
+        let before = first_row_before[n - 1];
+        assert!(
+            (after[0] - before[0]).abs() < 0.5 && (after[1] - before[1]).abs() < 0.5,
+            "tile {n} shifted from {before:?} to {after:?}"
+        );
+    }
+    let sixth = element_rect(&menu, &pinned_tile_key("apps.app-6"));
+    assert!(sixth[1] > first_row_before[0][1] + first_row_before[0][3]);
+    assert!((sixth[0] - first_row_before[0][0]).abs() < 0.5);
+}
+
+#[test]
+fn active_drag_lifts_tile_opens_dashed_gap_slides_rows_and_updates_footer() {
+    let mut tokens = kylver_tokens::SemanticTokens::dark_default();
+    tokens.motion.animations_enabled = false;
+    let look = KylverLook::from_tokens(&tokens);
+    let mut menu = visible_shelf(n_pins_launcher(6, 6), look);
+    let orig_slot_rects: Vec<[f32; 4]> = (1..=6)
+        .map(|n| element_rect(&menu, &pinned_tile_key(&format!("apps.app-{n}"))))
+        .collect();
+
+    let grip = element_rect(&menu, &pin_grip_key("apps.app-6"));
+    let start = (grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5);
+    let target_tile = orig_slot_rects[2];
+    let over = (
+        target_tile[0] + target_tile[2] * 0.25,
+        target_tile[1] + target_tile[3] * 0.5,
+    );
+
+    menu.panel.on_pointer_move(start.0, start.1);
+    menu.frame(FRAME);
+    menu.panel
+        .on_pointer_button(start.0, start.1, PointerButton::Primary, true);
+    menu.frame(FRAME);
+    menu.panel.on_pointer_move(over.0, over.1);
+    menu.frame(FRAME);
+
+    let els = menu.panel.cpu_runtime().runtime().elements();
+    assert_drag_visuals(
+        &els,
+        &orig_slot_rects,
+        over,
+        (
+            start.0 - orig_slot_rects[5][0],
+            start.1 - orig_slot_rects[5][1],
+        ),
+    );
+    assert_drag_footer(
+        &els,
+        "App 6",
+        "Position 3 of 6",
+        "Position 3 of 6 · Esc Cancel",
+    );
+
+    menu.panel
+        .on_pointer_button(over.0, over.1, PointerButton::Primary, false);
+    menu.frame(FRAME);
+    assert_eq!(menu.state().pinned_tiles[2].item_id, "apps.app-6");
+    assert_eq!(menu.state().pinned_selected, 2);
+}
+
+fn assert_drag_visuals(
+    els: &[rune::ElementInfo],
+    orig_slot_rects: &[[f32; 4]],
+    over: (f32, f32),
+    grab: (f32, f32),
+) {
+    let find_el = |key: &str| {
+        els.iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+    };
+    let ghost = find_el("startmenu-shelf-drag-ghost").expect("floating drag ghost");
+    assert_eq!(
+        (
+            (ghost.rect[0] - (over.0 - grab.0)).abs() <= 1.0,
+            (ghost.rect[1] - (over.1 - grab.1)).abs() <= 1.0,
+        ),
+        (true, true)
+    );
+    let gap = find_el("startmenu-shelf-drop-gap").expect("dashed drop gap");
+    let app3 = find_el(&pinned_tile_key("apps.app-3")).expect("app-3");
+    let app5 = find_el(&pinned_tile_key("apps.app-5")).expect("app-5");
+    assert_eq!(
+        (
+            (gap.rect[0] - orig_slot_rects[2][0]).abs() <= 1.0,
+            (gap.rect[1] - orig_slot_rects[2][1]).abs() <= 1.0,
+            find_el("startmenu-shelf-drop-marker").is_some(),
+            (app3.rect[0] - orig_slot_rects[3][0]).abs() <= 1.0,
+            (app5.rect[0] - orig_slot_rects[5][0]).abs() <= 1.0,
+            (app5.rect[1] - orig_slot_rects[5][1]).abs() <= 1.0,
+        ),
+        (true, true, true, true, true, true)
+    );
+}
+
+fn assert_drag_footer(els: &[rune::ElementInfo], title: &str, status: &str, hint: &str) {
+    let find_el = |key: &str| {
+        els.iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+    };
+    assert_eq!(
+        (
+            find_el("startmenu-footer-title").and_then(|e| e.text.as_deref()),
+            find_el("startmenu-footer-status").and_then(|e| e.text.as_deref()),
+            find_el("startmenu-footer-hint").and_then(|e| e.label.as_deref()),
+        ),
+        (Some(title), Some(status), Some(hint))
+    );
+}

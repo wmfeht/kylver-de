@@ -43,34 +43,6 @@ fn assert_footer_icon_aligned<S>(
     inst
 }
 
-fn is_small_logo_box(inst: &Instance, logo: [f32; 4], scale: f32) -> bool {
-    let [x, y, w, h] = inst.rect.map(|v| v / scale);
-    inst.params[1] == 0.0
-        && inst.fill[3] > 0.01
-        && x <= logo[0] + 1.0
-        && y <= logo[1] + 1.0
-        && x + w >= logo[0] + logo[2] - 1.0
-        && y + h >= logo[1] + logo[3] - 1.0
-        && w < 40.0
-        && h < 40.0
-}
-
-fn assert_footer_logo_unboxed<S>(rt: &CpuPanelRuntime<S>, scale: f32) {
-    let logo = presented(rt, "startmenu-footer-logo");
-    assert!(
-        logo[2] >= 22.0 && logo[3] >= 22.0,
-        "footer logo must be larger than old 15px badge mark: {logo:?}"
-    );
-    let logo_bg = rt
-        .instances()
-        .iter()
-        .find(|inst| is_small_logo_box(inst, logo, scale));
-    assert!(
-        logo_bg.is_none(),
-        "footer logo must not sit inside a square background box: {logo_bg:?}"
-    );
-}
-
 fn assert_footer_controls<S>(rt: &CpuPanelRuntime<S>, scale: f32) {
     assert!(rt.runtime().find("startmenu-reload-theme-btn").is_none());
     let footer = presented(rt, "startmenu-footer");
@@ -91,7 +63,10 @@ fn assert_footer_controls<S>(rt: &CpuPanelRuntime<S>, scale: f32) {
     for action in FOOTER_POWER_ACTIONS {
         let _ = assert_footer_icon_aligned(rt, action.key, footer, scale);
     }
-    assert_footer_logo_unboxed(rt, scale);
+    assert!(
+        rt.runtime().find("startmenu-footer-logo").is_none(),
+        "compact footer must omit stacked brand mark"
+    );
     assert!(
         rt.runtime().find("startmenu-result-count").is_none(),
         "footer must omit redundant item count badge on Home"
@@ -461,4 +436,122 @@ fn check_hover_and_press(menu: &mut MenuPanel, key: &str, style: FooterButtonSty
         .on_pointer_button(0.0, 0.0, PointerButton::Primary, false);
     menu.panel.cpu_runtime_mut().runtime_mut().settle_all();
     menu.frame(0.25);
+}
+
+fn find_keycap_rects_inside(
+    rt: &CpuPanelRuntime<StartMenuState>,
+    hint_rect: [f32; 4],
+) -> Vec<Instance> {
+    rt.instances()
+        .iter()
+        .copied()
+        .filter(|inst| {
+            inst.params[1] == 0.0
+                && inst.rect[0] >= hint_rect[0] - 0.5
+                && inst.rect[1] >= hint_rect[1] - 0.5
+                && inst.rect[0] + inst.rect[2] <= hint_rect[0] + hint_rect[2] + 0.5
+                && inst.rect[1] + inst.rect[3] <= hint_rect[1] + hint_rect[3] + 0.5
+                && inst.rect[2] >= 20.0
+                && inst.rect[3] >= 18.0
+                && inst.params[0] >= 1.0
+        })
+        .collect()
+}
+
+fn assert_keycap_contrast_and_geometry(tokens: &SemanticTokens, roundness: f32) {
+    let mut themed = tokens.clone();
+    themed.roundness = roundness;
+    let look = KylverLook::from_tokens(&themed);
+    let footer_bg = crate::composite_srgb_over(view::omacast_footer_fill(&look), look.bg_overlay);
+    let border_ratio = crate::linear_contrast_ratio(view::keycap_border(&look), footer_bg);
+    assert!(
+        border_ratio >= 3.0,
+        "{} keycap border contrast {border_ratio:.2} < 3.0 against footer",
+        look.name
+    );
+    assert_ne!(
+        view::keycap_fill(&look),
+        view::omacast_footer_fill(&look),
+        "{} keycap fill must stay distinct from footer fill",
+        look.name
+    );
+
+    let mut state = fixture_state();
+    state.look = look.clone();
+    let menu = MenuPanel::visible(state);
+    let rt = menu.panel.cpu_runtime();
+    assert_footer_controls(rt, 1.0);
+    let title = presented(rt, "startmenu-footer-title");
+    let hint = presented(rt, "startmenu-footer-hint");
+    let actions = presented(rt, "startmenu-footer-actions");
+
+    let lead_gap = hint[0] - (title[0] + title[2]);
+    let trailing_gap = actions[0] - (hint[0] + hint[2]);
+    assert!(
+        (16.0..=24.0).contains(&lead_gap),
+        "{} roundness={roundness}: keycaps must anchor left beside title (gap={lead_gap:.1})",
+        look.name
+    );
+    assert!(
+        trailing_gap > lead_gap * 2.0,
+        "{} roundness={roundness}: expected generous breathing room before actions (lead={lead_gap:.1}, trailing={trailing_gap:.1})",
+        look.name
+    );
+    assert_keycap_radii_and_arrows(rt, hint, &look, roundness);
+}
+
+fn assert_keycap_radii_and_arrows(
+    rt: &CpuPanelRuntime<StartMenuState>,
+    hint: [f32; 4],
+    look: &KylverLook,
+    roundness: f32,
+) {
+    let caps = find_keycap_rects_inside(rt, hint);
+    assert_eq!(caps.len(), 2, "expected Return and Alt+Arrows keycaps");
+    let expected_radius = view::radius_px(look, 3.0);
+    for cap in &caps {
+        assert!(
+            (cap.radii[0] - expected_radius).abs() <= 0.05,
+            "{} roundness={roundness}: keycap radius {} != expected xs {expected_radius}",
+            look.name,
+            cap.radii[0]
+        );
+    }
+
+    let return_icons: Vec<&Instance> = rt
+        .instances()
+        .iter()
+        .filter(|inst| is_icon_inside(inst, caps[0].rect))
+        .collect();
+    let arrow_icons: Vec<&Instance> = rt
+        .instances()
+        .iter()
+        .filter(|inst| is_icon_inside(inst, caps[1].rect))
+        .collect();
+    assert!(
+        return_icons
+            .iter()
+            .any(|inst| (inst.rect[3] - 12.0).abs() <= 0.5),
+        "expected full 12px Return icon inside keycap"
+    );
+    let full_arrows = arrow_icons
+        .iter()
+        .filter(|inst| (inst.rect[3] - 12.0).abs() <= 0.5)
+        .count();
+    assert_eq!(
+        full_arrows, 2,
+        "expected both Alt+←→ arrow icons at full 12px, got {arrow_icons:?}"
+    );
+}
+
+#[test]
+fn footer_keycaps_anchor_left_use_xs_radius_full_arrows_and_high_contrast_border() {
+    for tokens in [
+        SemanticTokens::dark_default(),
+        kylver_tokens::presets::kylver_light(),
+    ] {
+        for roundness in [1.0_f32, 0.6_f32, 0.0_f32] {
+            assert_keycap_contrast_and_geometry(&tokens, roundness);
+        }
+    }
 }

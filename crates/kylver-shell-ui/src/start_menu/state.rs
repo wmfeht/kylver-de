@@ -72,8 +72,8 @@ pub use launch_recovery::{LaunchAttempt, LaunchRecoveryState, LaunchTarget};
 #[cfg(test)]
 pub(crate) use paging::{ListMetrics, PageDirection, PageQuery, PageRequest, visible_page_step};
 pub(crate) use shortcuts::{
-    PIN_SHORTCUT_MODIFIER, PinShortcutRange, default_launcher_shortcut, format_pin_shortcut,
-    pin_shortcut_range, resolve_launcher_shortcut,
+    PIN_SHORTCUT_MODIFIER, default_launcher_shortcut, format_pin_shortcut,
+    resolve_launcher_shortcut,
 };
 pub use shortcuts::{digit_to_pin_index, physical_digit_to_pin_index};
 
@@ -863,10 +863,6 @@ impl StartMenuState {
         self.visible = false;
         self.reset_hidden_state();
         self.queue_action(ShellAction::HideLauncher);
-    }
-
-    pub(crate) fn pinned_shortcut_range(&self) -> Option<PinShortcutRange> {
-        pin_shortcut_range(&self.pinned_tiles)
     }
 
     pub fn rebuild_all(&mut self) {

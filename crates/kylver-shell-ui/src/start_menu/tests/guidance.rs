@@ -22,6 +22,16 @@ fn footer_hint(menu: &MenuPanel) -> Option<String> {
         .elements()
         .into_iter()
         .find(|el| !el.exiting && el.key.as_deref() == Some("startmenu-footer-hint"))
+        .and_then(|el| el.text.or(el.label))
+}
+
+fn footer_title(menu: &MenuPanel) -> Option<String> {
+    menu.panel
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some("startmenu-footer-title"))
         .and_then(|el| el.text)
 }
 
@@ -275,8 +285,12 @@ fn scoped_recent_distinguishes_empty_and_unavailable_history() {
             .any(|t| t.contains("not all files on disk"))
     );
     assert_eq!(
+        footer_title(&empty).as_deref(),
+        Some("No matches in Recent Files")
+    );
+    assert_eq!(
         footer_hint(&empty).as_deref(),
-        Some("No matches in Recent Files · ↵ Search everywhere · Esc Clear")
+        Some("↵ Search all · Esc Clear")
     );
 
     let mut unavailable = menu_with(
@@ -292,8 +306,12 @@ fn scoped_recent_distinguishes_empty_and_unavailable_history() {
             .any(|t| t == "Recent Files history is unavailable")
     );
     assert_eq!(
+        footer_title(&unavailable).as_deref(),
+        Some("Recent Files history is unavailable")
+    );
+    assert_eq!(
         footer_hint(&unavailable).as_deref(),
-        Some("Recent Files history is unavailable · ↵ Search everywhere · Esc Clear")
+        Some("↵ Search all · Esc Clear")
     );
     assert!(
         unavailable
@@ -340,8 +358,11 @@ fn disabled_scoped_search_footer_matches_notice_and_enter_searches_everywhere() 
         menu.frame(FRAME);
         menu.type_text("report");
 
-        let expected = format!("{heading} · ↵ Search everywhere · Esc Clear");
-        assert_eq!(footer_hint(&menu).as_deref(), Some(expected.as_str()));
+        assert_eq!(footer_title(&menu).as_deref(), Some(heading));
+        assert_eq!(
+            footer_hint(&menu).as_deref(),
+            Some("↵ Search all · Esc Clear")
+        );
 
         let rt = menu.panel.cpu_runtime().runtime();
         let search_btn = rt
@@ -395,9 +416,10 @@ fn disabled_command_runner_offers_settings_route() {
             .any(|t| t.contains("directly launch a program with arguments"))
     );
     assert_eq!(
-        footer_hint(&cmd).as_deref(),
-        Some("Run a program is disabled · ↵ Open Launcher Settings · Esc Clear")
+        footer_title(&cmd).as_deref(),
+        Some("Run a program is disabled")
     );
+    assert_eq!(footer_hint(&cmd).as_deref(), Some("↵ Settings · Esc Clear"));
     cmd.click("startmenu-open-settings-btn", FRAME);
     assert_eq!(
         cmd.actions(),

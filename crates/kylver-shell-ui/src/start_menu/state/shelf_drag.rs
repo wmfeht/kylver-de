@@ -74,7 +74,24 @@ impl PinShelfDragState {
         self.tile_rects.get(id).copied()
     }
 
-    fn pointer_in_bounds(&self, pointer: [f32; 2]) -> bool {
+    #[must_use]
+    pub const fn shelf_rect(&self) -> Option<[f32; 4]> {
+        self.shelf_rect
+    }
+
+    #[must_use]
+    pub fn grab_offset(&self, active: &ActiveShelfDrag) -> [f32; 2] {
+        let Some(rect) = self.tile_rects.get(&active.item_id) else {
+            return [0.0, 0.0];
+        };
+        [
+            active.start_window[0] - rect[0],
+            active.start_window[1] - rect[1],
+        ]
+    }
+
+    #[must_use]
+    pub fn pointer_in_bounds(&self, pointer: [f32; 2]) -> bool {
         if !pointer[0].is_finite() || !pointer[1].is_finite() {
             return false;
         }

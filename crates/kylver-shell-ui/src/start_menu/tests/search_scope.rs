@@ -209,10 +209,19 @@ fn paired_status_query_pointer_search_everywhere_retains_query_and_updates_scope
         ),
         (Some("windows"), Some(0))
     );
+    let texts = visible_texts(&menu);
+    assert!(texts.iter().any(|t| t == "No matches in Open Windows"));
     assert!(
-        visible_texts(&menu)
+        menu.panel
+            .cpu_runtime()
+            .runtime()
+            .elements()
             .iter()
-            .any(|t| t == "No matches in Open Windows · ↵ Search everywhere · Esc Clear")
+            .any(|el| {
+                !el.exiting
+                    && el.key.as_deref() == Some("startmenu-footer-hint")
+                    && el.label.as_deref() == Some("↵ Search all · Esc Clear")
+            })
     );
 
     menu.click("startmenu-search-everywhere-btn", FRAME);

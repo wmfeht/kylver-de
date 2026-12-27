@@ -85,7 +85,7 @@ fn footer_hint(menu: &MenuPanel) -> Option<String> {
         .elements()
         .into_iter()
         .find(|el| el.key.as_deref() == Some("startmenu-footer-hint"))
-        .and_then(|el| el.text)
+        .and_then(|el| el.text.or(el.label))
 }
 
 fn row_texts(menu: &MenuPanel, idx: usize) -> Vec<String> {
@@ -194,7 +194,7 @@ fn expected_launch_row() -> ExpectedRow {
         item_id: "apps.spotify",
         detail: "Launch Spotify",
         a11y: "Launch Spotify",
-        footer: "↵ Launch Spotify · Esc Clear",
+        footer: "↵ Open · Esc Clear",
         action: launch_spotify(),
     }
 }
@@ -204,7 +204,7 @@ fn expected_switch_ws1_row() -> ExpectedRow {
         item_id: "window.103",
         detail: "Switch to Spotify · Workspace 1",
         a11y: "Switch to Spotify · Workspace 1",
-        footer: "↵ Switch to Spotify · Workspace 1 · Esc Clear",
+        footer: "↵ Switch · Esc Clear",
         action: focus_window(103),
     }
 }
@@ -247,28 +247,28 @@ fn three_windows_with_duplicate_titles_and_focus_show_distinct_matching_choices(
                 item_id: "apps.spotify",
                 detail: "Launch · Music player",
                 a11y: "Launch Spotify",
-                footer: "↵ Launch Spotify · Esc Clear",
+                footer: "↵ Open · Esc Clear",
                 action: launch_spotify(),
             },
             ExpectedRow {
                 item_id: "window.103",
                 detail: "Switch to Spotify · Workspace 1 · Focused · Window #103",
                 a11y: "Switch to Spotify · Workspace 1 · Focused · Window #103",
-                footer: "↵ Switch to Spotify · Workspace 1 · Focused · Window #103 · Esc Clear",
+                footer: "↵ Switch · Esc Clear",
                 action: focus_window(103),
             },
             ExpectedRow {
                 item_id: "window.104",
                 detail: "Switch to Spotify · Workspace 1 · Window #104",
                 a11y: "Switch to Spotify · Workspace 1 · Window #104",
-                footer: "↵ Switch to Spotify · Workspace 1 · Window #104 · Esc Clear",
+                footer: "↵ Switch · Esc Clear",
                 action: focus_window(104),
             },
             ExpectedRow {
                 item_id: "window.105",
                 detail: "Switch to Spotify · Workspace 2",
                 a11y: "Switch to Liked Songs · Spotify · Workspace 2",
-                footer: "↵ Switch to Liked Songs · Spotify · Workspace 2 · Esc Clear",
+                footer: "↵ Switch · Esc Clear",
                 action: focus_window(105),
             },
         ],
@@ -329,7 +329,7 @@ fn scoped_windows_search_footer_shows_switch_verb() {
 
     assert_eq!(
         footer_hint(&menu).as_deref(),
-        Some("↵ Switch to Spotify · Workspace 1 · Ctrl+↵ Search everywhere · Esc Clear")
+        Some("↵ Switch · Ctrl+↵ Search all · Esc Clear")
     );
     menu.press(Key::Enter);
     assert_eq!(menu.actions(), focus_window(103));
