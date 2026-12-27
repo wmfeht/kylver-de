@@ -14,7 +14,10 @@ use rune::{Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, col, el, row, 
 use crate::hit_test::{
     SsdHitZone, TabSlotLayout, TitlebarLayout, compute_tab_strip_layout, compute_titlebar_layout,
 };
-use crate::policy::{SsdMetrics, SsdTabItem, SsdWindowSpec, SsdWindowState};
+use crate::policy::{
+    DEFAULT_CONTROL_ICON_PX, DEFAULT_TAB_CLOSE_PAD_PX, DEFAULT_TAB_INDICATOR_PX, SsdMetrics,
+    SsdTabItem, SsdWindowSpec, SsdWindowState,
+};
 
 #[derive(Clone, Copy)]
 pub struct SsdFrameOutput<'a> {
@@ -473,18 +476,15 @@ fn build_floating_titlebar_view(state: &SsdViewState) -> El {
     };
     let caption = TitleCaption::new(state);
     let header_row_h = (metrics.titlebar_height - 1.0).max(1.0);
-    let left_bound = (bw + metrics.header_padding_x).min(state.width);
+    let eff_pad_x = (layout.title_rect.x - bw).max(0.0);
+    let left_bound = layout.title_rect.x;
     let first_btn_x = layout
         .float_button
         .or(layout.maximize_button)
         .or(layout.close_button)
         .map(|r| r.x);
 
-    let mut header_row = row()
-        .w_full()
-        .h(header_row_h)
-        .px(metrics.header_padding_x)
-        .items_center();
+    let mut header_row = row().w_full().h(header_row_h).px(eff_pad_x).items_center();
 
     let title_w = layout.title_rect.width;
     if title_w > 0.0 {
@@ -667,6 +667,20 @@ fn titlebar_buttons(state: &SsdViewState, layout: &TitlebarLayout) -> Option<El>
     has_buttons.then_some(buttons)
 }
 
+fn control_icon_size(button_size: f32) -> f32 {
+    (button_size * 0.5).clamp(10.0, DEFAULT_CONTROL_ICON_PX)
+}
+
+fn button_rest_fill(look: &KylverLook) -> Color {
+    look.kit
+        .alpha(look.text_strong, if look.kit.dark { 0.07 } else { 0.05 })
+}
+
+fn inactive_tab_fill(look: &KylverLook) -> Color {
+    look.kit
+        .alpha(look.text_strong, if look.kit.dark { 0.05 } else { 0.04 })
+}
+
 fn build_titlebar_button(
     state: &SsdViewState,
     size: f32,
@@ -676,34 +690,26 @@ fn build_titlebar_button(
     let look = &state.look;
     let hovered = state.hovered_zone == Some(zone);
     let danger = zone == SsdHitZone::ButtonClose;
-    let (bg, icon_color, border) = if hovered {
+    let (bg, icon_color) = if hovered {
         if danger {
-            (
-                look.kit.alpha(look.border_danger, 0.25),
-                look.text_danger,
-                Some(look.border_danger),
-            )
+            (look.kit.c.danger.bg, look.kit.c.danger.icon)
         } else {
-            (look.kit.c.hover, look.text_strong, None)
+            (look.kit.c.hover, look.text_strong)
         }
     } else {
-        (Color::TRANSPARENT, look.text_muted, None)
+        let icon = if state.state.is_active() {
+            look.text_strong
+        } else {
+            look.text_base
+        };
+        (button_rest_fill(look), icon)
     };
 
-    let mut btn = el()
-        .size(size, size)
+    el().size(size, size)
         .center()
         .radius(state.metrics.button_radius)
         .fill(bg)
-        .child(icon_el(
-            icon_name,
-            (size * 0.55).clamp(10.0, 14.0),
-            icon_color,
-        ));
-    if let Some(border_color) = border {
-        btn = btn.border(1.0, border_color);
-    }
-    btn
+        .child(icon_el(icon_name, control_icon_size(size), icon_color))
 }
 
 fn build_tab_strip_view(state: &SsdViewState) -> El {
@@ -752,7 +758,7 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
     let strip_block = col()
         .w_full()
         .h(metrics.tab_strip_height)
-        .fill(look.bg_raised)
+        .fill(look.bg_bar)
         .child(tabs_row)
         .child(el().w_full().h(1.0).fill(look.border_subtle));
 
@@ -778,11 +784,11 @@ impl TabFonts {
         let font = |weight| {
             scale_text_style(
                 TextStyle {
-                    size: 11.5,
+                    size: 12.0,
                     weight,
                     ..look.kit.ty.ui
                 }
-                .lh(15.0),
+                .lh(16.0),
                 look.font_scale(),
             )
         };
@@ -803,15 +809,15 @@ impl TabFonts {
         let tab_label = resolve_window_title(&tab.title, &tab.app_id);
         let tab_icon = resolve_app_icon("", &tab.app_id, tab_label, false, false, false);
 
-        let mut label_group = row().grow(1.0).min_w(0.0).gap(5.0).items_center();
+        let mut label_group = row().grow(1.0).min_w(0.0).gap(6.0).items_center();
         if style.width >= 28.0 {
             label_group = label_group.child(icon_el(
                 tab_icon.name,
-                12.0,
+                14.0,
                 if tab.active {
-                    look.text_accent
+                    look.text_strong
                 } else {
-                    look.text_muted
+                    look.text_base
                 },
             ));
         }
@@ -842,12 +848,10 @@ fn build_tab_pill(
     let hovered_close =
         has_explicit_tabs && state.hovered_zone == Some(SsdHitZone::TabClose(slot.index));
 
-    let (pill_bg, label_color) = if tab.active {
-        (look.bg_elevated, look.text_strong)
-    } else if hovered_tab {
-        (look.kit.c.hover, look.text_base)
+    let (pill_bg, label_color) = if tab.active || hovered_tab {
+        (look.kit.c.hover, look.text_strong)
     } else {
-        (Color::TRANSPARENT, look.text_muted)
+        (inactive_tab_fill(look), look.text_base)
     };
     let indicator_color = tab_indicator(state, tab);
     let label_group = fonts.label_group(
@@ -865,11 +869,15 @@ fn build_tab_pill(
         .radius(metrics.button_radius)
         .clip_rounded(metrics.button_radius)
         .fill(pill_bg)
-        .child(el().w_full().h(2.0).fill(indicator_color))
-        .child(pill_content);
+        .child(pill_content)
+        .child(
+            el().w_full()
+                .h(DEFAULT_TAB_INDICATOR_PX)
+                .fill(indicator_color),
+        );
 
     if tab.active {
-        pill = pill.border(1.0, look.border_subtle);
+        pill = pill.border(1.0, look.kit.alpha(look.accent, 0.42));
     }
 
     pill
@@ -883,11 +891,23 @@ fn tab_content(
 ) -> El {
     let look = &state.look;
     let metrics = &state.metrics;
+    let has_close = !state.tabs.is_empty() && slot.close_button.is_some();
+    let pad_l = if slot.rect.width >= 32.0 {
+        8.0
+    } else {
+        (slot.rect.width * 0.25).min(2.0)
+    };
+    let pad_r = if has_close {
+        DEFAULT_TAB_CLOSE_PAD_PX
+    } else {
+        pad_l
+    };
     let mut pill_content = row()
         .w_full()
         .grow(1.0)
         .min_w(0.0)
-        .px(4.0)
+        .pl(pad_l)
+        .pr(pad_r)
         .gap(4.0)
         .items_center()
         .child(label_group);
@@ -898,16 +918,17 @@ fn tab_content(
         && let Some(close_rect) = slot.close_button
     {
         let (close_bg, close_fg) = if hovered_close {
-            (look.kit.alpha(look.border_danger, 0.25), look.text_danger)
+            (look.kit.alpha(look.text_strong, 0.14), look.text_strong)
         } else {
-            (Color::TRANSPARENT, look.text_muted)
+            (Color::TRANSPARENT, look.text_base)
         };
+        let icon_sz = control_icon_size(close_rect.width.min(close_rect.height));
         pill_content = pill_content.child(
             el().size(close_rect.width, close_rect.height)
                 .center()
                 .radius(metrics.button_radius)
                 .fill(close_bg)
-                .child(icon_el(IconName::Close, 10.0, close_fg)),
+                .child(icon_el(IconName::Close, icon_sz, close_fg)),
         );
     }
 
@@ -1155,18 +1176,37 @@ mod tests {
         let _ = builder.sync_window(&spec, &tokens, 1);
         assert_eq!(builder.cache_misses(), 2);
 
-        // Hover zone change triggers rebuild (e.g. close button danger hover highlight adds
-        // hover fill + danger border instances).
-        let unhovered_count = builder
+        // Hover zone change triggers rebuild (e.g. close button danger hover emits a borderless
+        // danger fill without altering geometry).
+        let unhovered = builder
             .cached_instances(WindowId(50))
             .expect("cached before hover")
-            .len();
+            .to_vec();
         spec.hovered_zone = Some(SsdHitZone::ButtonClose);
-        let hovered_count = builder.sync_window(&spec, &tokens, 1).len();
+        let hovered = builder.sync_window(&spec, &tokens, 1).to_vec();
         assert_eq!(builder.cache_misses(), 3);
-        assert!(
-            hovered_count > unhovered_count,
-            "hovering close button should emit hover background/border instances ({hovered_count} vs {unhovered_count})"
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let close_rect = compute_titlebar_layout(spec.pose.rect.width, spec.state, &metrics)
+            .close_button
+            .expect("close button fits");
+        let look = KylverLook::from_tokens_with_focus(&tokens, spec.state.is_active());
+        let expected_fill = look.kit.c.danger.bg.premul_srgb(1.0);
+        let hovered_btn = hovered
+            .iter()
+            .find(|inst| {
+                matches_button(inst, close_rect, 1.0)
+                    && (inst.fill[0] - expected_fill[0]).abs() < 1e-3
+                    && (inst.fill[1] - expected_fill[1]).abs() < 1e-3
+                    && (inst.fill[2] - expected_fill[2]).abs() < 1e-3
+            })
+            .expect("hovering close button should emit borderless danger hover fill");
+        assert_eq!(
+            hovered_btn.params[0], 0.0,
+            "hovered close button must not draw a border"
+        );
+        assert_ne!(
+            hovered.iter().map(|i| i.fill).collect::<Vec<_>>(),
+            unhovered.iter().map(|i| i.fill).collect::<Vec<_>>(),
         );
 
         // Window state change triggers rebuild.
@@ -1647,6 +1687,188 @@ mod tests {
                 false,
             );
             assert_eq!(tab_icon.name, expected_icon);
+        }
+    }
+
+    fn theme_pair() -> [SemanticTokens; 2] {
+        let light = kylver_tokens::presets::preset_by_name("kylver-light").expect("kylver-light");
+        [SemanticTokens::dark_default(), light]
+    }
+
+    fn color_close(a: [f32; 4], b: [f32; 4]) -> bool {
+        (0..4).all(|i| (a[i] - b[i]).abs() < 1e-3)
+    }
+
+    fn assert_close_hover_radii(radii: [f32; 4], square: bool, label: &str) {
+        if square {
+            assert!(
+                radii.iter().all(|&r| r == 0.0),
+                "{label} must use exact r = 0.0 in square mode, got {radii:?}"
+            );
+        } else {
+            assert!(
+                radii.iter().all(|&r| r > 0.0),
+                "{label} must use rounded corners in rounded mode, got {radii:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn close_hover_is_borderless_and_preserves_active_tab_underline() {
+        assert_eq!(control_icon_size(32.0), DEFAULT_CONTROL_ICON_PX);
+        let mut builder = SsdSceneBuilder::new();
+        for (t_idx, base_tokens) in theme_pair().into_iter().enumerate() {
+            for (r_idx, percent) in [0u16, 100u16].into_iter().enumerate() {
+                let mut tokens = base_tokens.clone();
+                tokens.roundness = SemanticTokens::roundness_from_percent(percent);
+                let square = percent == 0;
+                let rev = (t_idx * 10 + r_idx + 1) as u64;
+                let metrics = SsdMetrics::from_tokens(&tokens);
+                let look = KylverLook::from_tokens_with_focus(&tokens, true);
+
+                let mut fspec = floating_spec(700 + rev, "Fjord.png");
+                fspec.pose.rect = Rect::new(0.0, 0.0, 520.0, 200.0);
+                fspec.hovered_zone = Some(SsdHitZone::ButtonClose);
+                let close_rect = compute_titlebar_layout(520.0, fspec.state, &metrics)
+                    .close_button
+                    .expect("close");
+                let f_inst = builder.sync_window(&fspec, &tokens, rev);
+                let f_close_fill = look.kit.c.danger.bg.premul_srgb(1.0);
+                let f_btn = f_inst
+                    .iter()
+                    .find(|i| {
+                        matches_button(i, close_rect, 1.0) && color_close(i.fill, f_close_fill)
+                    })
+                    .expect("window close hover fill");
+                assert_eq!(f_btn.params[0], 0.0);
+                assert_eq!(f_btn.border, [0.0; 4]);
+                assert_close_hover_radii(f_btn.radii, square, "window close");
+
+                let mut tspec = tab_strip_spec(800 + rev, 520.0, 3);
+                tspec.hovered_zone = Some(SsdHitZone::TabClose(0));
+                let slot0 = compute_tab_strip_layout(520.0, tspec.state, 3, &metrics)[0];
+                let tc_rect = slot0.close_button.expect("tab 0 close");
+                let t_inst = builder.sync_window(&tspec, &tokens, rev);
+                let tc_fill = look.kit.alpha(look.text_strong, 0.14).premul_srgb(1.0);
+                let tc_btn = t_inst
+                    .iter()
+                    .find(|i| matches_button(i, tc_rect, 1.0) && color_close(i.fill, tc_fill))
+                    .expect("tab close hover fill");
+                assert_eq!(tc_btn.params[0], 0.0);
+                assert_eq!(tc_btn.border, [0.0; 4]);
+                assert_close_hover_radii(tc_btn.radii, square, "tab close");
+
+                let accent_fill = look.accent.premul_srgb(1.0);
+                let underline = t_inst
+                    .iter()
+                    .find(|i| {
+                        color_close(i.fill, accent_fill)
+                            && (i.rect[2] - slot0.rect.width).abs() <= 1.0
+                            && (i.rect[3] - DEFAULT_TAB_INDICATOR_PX).abs() <= 0.5
+                    })
+                    .expect("active tab bottom underline must remain visible");
+                let expected_y = slot0.rect.y + slot0.rect.height - DEFAULT_TAB_INDICATOR_PX;
+                assert!((underline.rect[1] - expected_y).abs() <= 0.5);
+                assert!(tc_btn.rect[1] + tc_btn.rect[3] <= underline.rect[1] + 0.05);
+            }
+        }
+    }
+
+    #[test]
+    fn painted_controls_align_with_layout_at_fractional_scales() {
+        let tokens = SemanticTokens::dark_default();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let mut builder = SsdSceneBuilder::with_scale(scale);
+            let scale_rect =
+                |r: Rect| Rect::new(r.x * scale, r.y * scale, r.width * scale, r.height * scale);
+            let tol = 1.0_f32;
+
+            let mut fspec = floating_spec(900, "Scaled");
+            fspec.pose.rect = Rect::new(0.0, 0.0, 520.0, 200.0);
+            let tb = compute_titlebar_layout(520.0, fspec.state, &metrics);
+            for (zone, expected) in [
+                (SsdHitZone::ButtonClose, tb.close_button.expect("close")),
+                (
+                    SsdHitZone::ButtonMaximize,
+                    tb.maximize_button.expect("maximize"),
+                ),
+                (SsdHitZone::ButtonFloat, tb.float_button.expect("float")),
+            ] {
+                fspec.hovered_zone = Some(zone);
+                let expected_phys = scale_rect(expected);
+                let instances = builder.sync_window(&fspec, &tokens, 1);
+                assert!(
+                    instances
+                        .iter()
+                        .any(|i| matches_button(i, expected_phys, tol)),
+                    "scale={scale} {zone:?} painted rect drifted from {expected_phys:?}; emitted: {:?}",
+                    instances.iter().map(|i| i.rect).collect::<Vec<_>>()
+                );
+            }
+
+            let mut tspec = tab_strip_spec(901, 520.0, 3);
+            let slots = compute_tab_strip_layout(520.0, tspec.state, 3, &metrics);
+            for slot in slots {
+                let expected_phys = scale_rect(slot.close_button.expect("tab close"));
+                tspec.hovered_zone = Some(SsdHitZone::TabClose(slot.index));
+                let instances = builder.sync_window(&tspec, &tokens, 1);
+                assert!(
+                    instances
+                        .iter()
+                        .any(|i| matches_button(i, expected_phys, tol)),
+                    "scale={scale} TabClose({}) painted rect drifted from {expected_phys:?}; emitted: {:?}",
+                    slot.index,
+                    instances.iter().map(|i| i.rect).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    fn srgb_luminance(c: Color) -> f32 {
+        let lin = |ch: f32| {
+            let v = ch.clamp(0.0, 1.0);
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn blend_over(bg: Color, fg: Color) -> Color {
+        let a = fg.a.clamp(0.0, 1.0);
+        Color {
+            r: bg.r * (1.0 - a) + fg.r * a,
+            g: bg.g * (1.0 - a) + fg.g * a,
+            b: bg.b * (1.0 - a) + fg.b * a,
+            a: 1.0,
+        }
+    }
+
+    fn contrast_ratio(fg: Color, bg: Color) -> f32 {
+        let l1 = srgb_luminance(fg);
+        let l2 = srgb_luminance(bg);
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    #[test]
+    fn dark_and_light_chrome_colors_meet_contrast_thresholds() {
+        for tokens in theme_pair() {
+            let look = KylverLook::from_tokens_with_focus(&tokens, true);
+            let active_bg = blend_over(look.bg_bar, look.kit.c.hover);
+            let inactive_bg = blend_over(look.bg_bar, inactive_tab_fill(&look));
+            let rest_btn_bg = blend_over(look.bg_bar, button_rest_fill(&look));
+            let close_hover_bg = blend_over(look.bg_bar, look.kit.c.danger.bg);
+            let tab_close_hover_bg = blend_over(active_bg, look.kit.alpha(look.text_strong, 0.14));
+
+            assert!(contrast_ratio(look.text_strong, active_bg) >= 4.5);
+            assert!(contrast_ratio(look.text_base, inactive_bg) >= 4.5);
+            assert!(contrast_ratio(look.accent, active_bg) >= 3.0);
+            assert!(contrast_ratio(look.text_strong, rest_btn_bg) >= 3.0);
+            assert!(contrast_ratio(look.kit.c.danger.icon, close_hover_bg) >= 3.0);
+            assert!(contrast_ratio(look.text_strong, tab_close_hover_bg) >= 3.0);
         }
     }
 }
