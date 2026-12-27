@@ -435,19 +435,16 @@ impl ShellComponent for LuauPanelSurface {
         if owner.as_deref() == Some(BAR_OVERFLOW_OWNER_ID) {
             return self.handle_overflow_key(ctx, key, (tx, dispatcher));
         }
+        if key.key == Key::Tab && self.cycle_panel(!key.mods.shift) {
+            dispatcher.dispatch(ShellAction::RequestRedraw);
+            return true;
+        }
         if key.key == Key::Tab {
-            let cycled = self.cycle_panel(!key.mods.shift);
-            if cycled {
-                dispatcher.dispatch(ShellAction::RequestRedraw);
-            }
-            return cycled;
+            return false;
         }
         let dispatch = self.dispatch_panel_key(key);
         if let Some((ext_id, (true, reveal))) = dispatch {
-            if let Some(target) = reveal {
-                tx.scroll_into_view(format!("luau:{ext_id}:{target}"));
-            }
-            dispatcher.dispatch(ShellAction::RequestRedraw);
+            finish_handled_key((&ext_id, reveal), tx, dispatcher);
             return true;
         }
         if self.handle_fallback_key(key, dispatcher) {
@@ -542,6 +539,17 @@ impl Drop for LuauPanelSurface {
     fn drop(&mut self) {
         self.image_pool.clear();
     }
+}
+
+fn finish_handled_key(
+    (ext_id, reveal): (&str, Option<String>),
+    tx: &mut Tx,
+    dispatcher: &ShellDispatcher,
+) {
+    if let Some(target) = reveal {
+        tx.scroll_into_view(format!("luau:{ext_id}:{target}"));
+    }
+    dispatcher.dispatch(ShellAction::RequestRedraw);
 }
 
 #[cfg(test)]

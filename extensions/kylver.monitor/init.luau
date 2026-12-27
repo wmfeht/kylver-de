@@ -806,6 +806,7 @@ end
 
 local function reset_panel_transient_state(state: MonitorState)
 	state.panel_open = false
+	state.panel_open_by_monitor = {}
 	state.details_expanded = false
 	state.rotate_menu_open = false
 	state.drag_session = nil

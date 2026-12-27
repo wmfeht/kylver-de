@@ -332,14 +332,8 @@ impl ExtensionHandle {
         action_id: &str,
         payload: serde_json::Value,
     ) -> Result<bool, LuauError> {
-        self.try_run_update(
-            &format!("action '{action_id}' timed out"),
-            false,
-            |ext, b, wb| {
-                apply_update_to_instance(ext, &self.id, Update::Action(action_id, payload), b, wb)
-                    .map(|_| true)
-            },
-        )
+        self.try_dispatch_action_result(action_id, payload)
+            .map(|res| res.is_some())
     }
 
     pub fn try_dispatch_action_handled(
@@ -347,11 +341,21 @@ impl ExtensionHandle {
         action_id: &str,
         payload: serde_json::Value,
     ) -> Result<bool, LuauError> {
+        self.try_dispatch_action_result(action_id, payload)
+            .map(|res| res.unwrap_or(false))
+    }
+
+    fn try_dispatch_action_result(
+        &self,
+        action_id: &str,
+        payload: serde_json::Value,
+    ) -> Result<Option<bool>, LuauError> {
         self.try_run_update(
             &format!("action '{action_id}' timed out"),
-            false,
+            None,
             |ext, b, wb| {
                 apply_update_to_instance(ext, &self.id, Update::Action(action_id, payload), b, wb)
+                    .map(Some)
             },
         )
     }
