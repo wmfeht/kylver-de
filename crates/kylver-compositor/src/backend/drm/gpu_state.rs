@@ -31,6 +31,7 @@ pub(super) struct DrmGpuMetadata {
     pub(super) pci_bus_id: Option<String>,
     pub(super) driver: String,
     pub(super) boot_vga: bool,
+    pub(super) gpu_class: Option<kylver_core::GpuClass>,
 }
 
 pub(super) struct DrmGpuSlot {

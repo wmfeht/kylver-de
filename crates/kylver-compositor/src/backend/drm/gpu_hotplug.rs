@@ -238,6 +238,7 @@ pub(super) fn open_secondary_startup_gpu(
     let render_node = gpu.render_node.unwrap_or(primary_node);
     let card_path = PathBuf::from(&gpu.candidate.card_path);
     let sysfs_count = gpu.candidate.connected_connectors.len();
+    let gpu_class = Some(kylver_core::classify_gpu_candidate(&gpu.candidate));
     let meta = DrmGpuMetadata {
         primary_node,
         render_node,
@@ -245,6 +246,7 @@ pub(super) fn open_secondary_startup_gpu(
         pci_bus_id: gpu.candidate.pci_bus_id,
         driver: gpu.candidate.driver,
         boot_vga: gpu.candidate.boot_vga,
+        gpu_class,
     };
     let opts = SecondaryOpenOptions {
         allow_dormant_secondary,
@@ -498,7 +500,7 @@ fn register_and_activate_secondary_gpu(
         notify_secondary_gpu_outputs_reconciled(rt, gpu_node);
         refresh_drm_validator_snapshot(rt);
     }
-    super::gpu_telemetry::sync_gpu_telemetry(rt);
+    super::gpu_telemetry::sync_gpu_telemetry_and_notify(rt);
 }
 
 fn open_and_probe_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode, ctx: GpuEffectContext) {
@@ -518,7 +520,7 @@ fn open_and_probe_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode, ctx: Gpu
             if let Some(existing) = rt.gpus.get_mut(&gpu_node) {
                 existing.state = slot.state;
             }
-            super::gpu_telemetry::sync_gpu_telemetry(rt);
+            super::gpu_telemetry::sync_gpu_telemetry_and_notify(rt);
         }
         SecondaryOpenOutcome::Active {
             slot,
@@ -577,7 +579,7 @@ fn teardown_secondary_gpu_to_dormant(
     }
     refresh_drm_validator_snapshot(rt);
     super::dmabuf_feedback_sync::sync_allowed_secondary_scanout_formats(rt);
-    super::gpu_telemetry::sync_gpu_telemetry(rt);
+    super::gpu_telemetry::sync_gpu_telemetry_and_notify(rt);
 }
 
 fn remove_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
@@ -610,7 +612,7 @@ fn remove_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
     }
     refresh_drm_validator_snapshot(rt);
     super::dmabuf_feedback_sync::sync_allowed_secondary_scanout_formats(rt);
-    super::gpu_telemetry::sync_gpu_telemetry(rt);
+    super::gpu_telemetry::sync_gpu_telemetry_and_notify(rt);
 }
 
 fn handle_udev_changed(rt: &mut DrmRuntime, device_id: u64) {
@@ -684,6 +686,7 @@ fn try_register_hotplugged_gpu(
         sysfs_connected_count,
         "udev detected hotplugged secondary DRM device"
     );
+    let gpu_class = Some(kylver_core::classify_gpu_candidate(&discovered.candidate));
     let meta = DrmGpuMetadata {
         primary_node,
         render_node,
@@ -691,6 +694,7 @@ fn try_register_hotplugged_gpu(
         pci_bus_id: discovered.candidate.pci_bus_id,
         driver: discovered.candidate.driver,
         boot_vga: discovered.candidate.boot_vga,
+        gpu_class,
     };
     rt.gpus
         .insert(primary_node, dormant_gpu_slot(meta, None, None));

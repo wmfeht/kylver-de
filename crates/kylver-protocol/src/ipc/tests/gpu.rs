@@ -3,50 +3,80 @@
 use super::*;
 use kylver_tokens::{GpuConfig, SecondaryCopyMode};
 
-fn igpu() -> GpuSummary {
-    GpuSummary {
-        card_path: "/dev/dri/card0".to_owned(),
-        render_path: Some("/dev/dri/renderD128".to_owned()),
-        pci_bus_id: Some("0000:00:02.0".to_owned()),
-        driver: "i915".to_owned(),
-        adapter_name: Some("Intel(R) Iris(R) Xe Graphics".to_owned()),
-        role: GpuRole::PrimaryRender,
-        presentation_tier: Some("local".to_owned()),
-        explicit_sync: true,
-        connected_outputs: vec!["eDP-1".to_owned()],
-    }
+#[derive(Clone, Copy)]
+enum SampleGpu {
+    Igpu,
+    NvidiaDormant,
+    NvidiaSecondary,
+    AmdDgpu,
 }
 
-fn nvidia_dgpu(role: GpuRole) -> GpuSummary {
-    GpuSummary {
-        card_path: "/dev/dri/card1".to_owned(),
-        render_path: Some("/dev/dri/renderD129".to_owned()),
-        pci_bus_id: Some("0000:01:00.0".to_owned()),
-        driver: "nvidia-drm".to_owned(),
-        adapter_name: Some("NVIDIA GeForce RTX 4060".to_owned()),
-        role,
-        presentation_tier: (role == GpuRole::SecondaryDisplay).then(|| "gpu-blit".to_owned()),
-        explicit_sync: true,
-        connected_outputs: if role == GpuRole::SecondaryDisplay {
-            vec!["HDMI-A-1".to_owned()]
-        } else {
-            Vec::new()
+fn sample_gpu(kind: SampleGpu) -> GpuSummary {
+    match kind {
+        SampleGpu::Igpu => GpuSummary {
+            card_path: "/dev/dri/card0".to_owned(),
+            render_path: Some("/dev/dri/renderD128".to_owned()),
+            pci_bus_id: Some("0000:00:02.0".to_owned()),
+            driver: "i915".to_owned(),
+            adapter_name: Some("Intel(R) Iris(R) Xe Graphics".to_owned()),
+            role: GpuRole::PrimaryRender,
+            device_class: GpuDeviceClass::Integrated,
+            presentation_tier: Some("local".to_owned()),
+            explicit_sync: true,
+            connected_outputs: vec!["eDP-1".to_owned()],
+        },
+        SampleGpu::NvidiaDormant | SampleGpu::NvidiaSecondary => {
+            let active = matches!(kind, SampleGpu::NvidiaSecondary);
+            GpuSummary {
+                card_path: "/dev/dri/card1".to_owned(),
+                render_path: Some("/dev/dri/renderD129".to_owned()),
+                pci_bus_id: Some("0000:01:00.0".to_owned()),
+                driver: "nvidia-drm".to_owned(),
+                adapter_name: Some("NVIDIA GeForce RTX 4060".to_owned()),
+                role: if active {
+                    GpuRole::SecondaryDisplay
+                } else {
+                    GpuRole::Dormant
+                },
+                device_class: GpuDeviceClass::Discrete,
+                presentation_tier: active.then(|| "gpu-blit".to_owned()),
+                explicit_sync: true,
+                connected_outputs: if active {
+                    vec!["HDMI-A-1".to_owned()]
+                } else {
+                    Vec::new()
+                },
+            }
+        }
+        SampleGpu::AmdDgpu => GpuSummary {
+            card_path: "/dev/dri/card1".to_owned(),
+            render_path: Some("/dev/dri/renderD129".to_owned()),
+            pci_bus_id: Some("0000:03:00.0".to_owned()),
+            driver: "amdgpu".to_owned(),
+            adapter_name: Some("AMD Radeon RX 7700S".to_owned()),
+            role: GpuRole::SecondaryDisplay,
+            device_class: GpuDeviceClass::Discrete,
+            presentation_tier: Some("zero-copy".to_owned()),
+            explicit_sync: true,
+            connected_outputs: vec!["DP-1".to_owned()],
         },
     }
 }
 
-fn amd_dgpu() -> GpuSummary {
-    GpuSummary {
-        card_path: "/dev/dri/card1".to_owned(),
-        render_path: Some("/dev/dri/renderD129".to_owned()),
-        pci_bus_id: Some("0000:03:00.0".to_owned()),
-        driver: "amdgpu".to_owned(),
-        adapter_name: Some("AMD Radeon RX 7700S".to_owned()),
-        role: GpuRole::SecondaryDisplay,
-        presentation_tier: Some("zero-copy".to_owned()),
-        explicit_sync: true,
-        connected_outputs: vec!["DP-1".to_owned()],
+fn igpu() -> GpuSummary {
+    sample_gpu(SampleGpu::Igpu)
+}
+
+fn nvidia_dgpu(role: GpuRole) -> GpuSummary {
+    if role == GpuRole::SecondaryDisplay {
+        sample_gpu(SampleGpu::NvidiaSecondary)
+    } else {
+        sample_gpu(SampleGpu::NvidiaDormant)
     }
+}
+
+fn amd_dgpu() -> GpuSummary {
+    sample_gpu(SampleGpu::AmdDgpu)
 }
 
 #[test]
@@ -54,6 +84,12 @@ fn gpu_role_and_summary_round_trip() {
     assert_wire_string(GpuRole::PrimaryRender, "primary-render");
     assert_wire_string(GpuRole::SecondaryDisplay, "secondary-display");
     assert_wire_string(GpuRole::Dormant, "dormant");
+
+    let legacy_gpu: GpuSummary = serde_json::from_str(
+        r#"{"card_path":"/dev/dri/card0","driver":"i915","role":"primary-render"}"#,
+    )
+    .expect("legacy gpu summary deserializes");
+    assert_eq!(legacy_gpu.device_class, GpuDeviceClass::Unknown);
 
     assert_round_trip(&igpu());
     assert_round_trip(&nvidia_dgpu(GpuRole::Dormant));
@@ -133,9 +169,55 @@ fn offload_env_handles_nvidia_mesa_and_single_gpu() {
         driver: "evdi".to_owned(),
         adapter_name: None,
         role: GpuRole::SecondaryDisplay,
+        device_class: GpuDeviceClass::DumbOnly,
         presentation_tier: Some("cpu-fallback".to_owned()),
         explicit_sync: false,
         connected_outputs: Vec::new(),
     };
     assert!(select_secondary_gpu(&[igpu(), dumb_only]).is_none());
+}
+
+#[test]
+fn select_secondary_gpu_skips_integrated_and_virtual_when_dgpu_is_primary() {
+    let primary_dgpu = GpuSummary {
+        role: GpuRole::PrimaryRender,
+        presentation_tier: Some("local".to_owned()),
+        ..amd_dgpu()
+    };
+    let dormant_igpu = GpuSummary {
+        role: GpuRole::Dormant,
+        presentation_tier: None,
+        connected_outputs: Vec::new(),
+        ..igpu()
+    };
+    let secondary_virtual = GpuSummary {
+        card_path: "/dev/dri/card2".to_owned(),
+        render_path: Some("/dev/dri/renderD130".to_owned()),
+        pci_bus_id: Some("0000:05:00.0".to_owned()),
+        driver: "virtio_gpu".to_owned(),
+        adapter_name: None,
+        role: GpuRole::SecondaryDisplay,
+        device_class: GpuDeviceClass::Virtual,
+        presentation_tier: Some("zero-copy".to_owned()),
+        explicit_sync: true,
+        connected_outputs: vec!["Virtual-1".to_owned()],
+    };
+    assert!(select_secondary_gpu(&[primary_dgpu.clone(), dormant_igpu.clone()]).is_none());
+    assert!(select_secondary_gpu(&[primary_dgpu, dormant_igpu, secondary_virtual]).is_none());
+
+    let unknown_legacy = GpuSummary {
+        card_path: "/dev/dri/card3".to_owned(),
+        render_path: Some("/dev/dri/renderD131".to_owned()),
+        pci_bus_id: Some("0000:06:00.0".to_owned()),
+        driver: "amdgpu".to_owned(),
+        adapter_name: None,
+        role: GpuRole::SecondaryDisplay,
+        device_class: GpuDeviceClass::Unknown,
+        presentation_tier: Some("zero-copy".to_owned()),
+        explicit_sync: true,
+        connected_outputs: vec!["DP-2".to_owned()],
+    };
+    let gpus = [igpu(), unknown_legacy, nvidia_dgpu(GpuRole::Dormant)];
+    let chosen = select_secondary_gpu(&gpus).expect("discrete should be selected");
+    assert_eq!(chosen.device_class, GpuDeviceClass::Discrete);
 }

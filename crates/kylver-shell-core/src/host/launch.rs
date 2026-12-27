@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kylver_services::ShellSnapshot;
 use kylver_services::launcher::actions::{detect_terminal_command, parse_exec_argv};
-use kylver_services::launcher::{LauncherActionKind, MenuKind};
+use kylver_services::launcher::{LauncherActionKind, MenuItem, MenuKind};
 
 use super::transport::HostTransport;
 use super::{DesktopAppLaunchResult, Displays, HostRuntime, LaunchOutcome};
@@ -273,18 +273,29 @@ pub(super) fn resolve_app_offload_env(
     desktop_id: Option<&str>,
     discrete_gpu: bool,
 ) -> Vec<(String, String)> {
-    let prefers = discrete_gpu
-        || desktop_id.is_some_and(|id| {
-            snapshot.launcher.apps.iter().any(|app| {
-                app.prefers_non_default_gpu
-                    && (app.id == id || app.desktop_id.eq_ignore_ascii_case(id))
-            })
-        });
+    let prefers =
+        discrete_gpu || desktop_id.is_some_and(|id| app_prefers_non_default_gpu(snapshot, id));
     if prefers {
         offload_env_for_snapshot(snapshot)
     } else {
         Vec::new()
     }
+}
+
+fn app_prefers_non_default_gpu(snapshot: &ShellSnapshot, id: &str) -> bool {
+    let needle = id.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    if let Some(app) = snapshot
+        .launcher
+        .apps
+        .iter()
+        .find(|app| app.id == needle || app.desktop_id.eq_ignore_ascii_case(needle))
+    {
+        return app.prefers_non_default_gpu;
+    }
+    find_menu_app(snapshot, needle).is_some_and(|(item, _)| item.prefers_non_default_gpu)
 }
 
 pub(super) fn offload_env_for_snapshot(snapshot: &ShellSnapshot) -> Vec<(String, String)> {
@@ -332,7 +343,7 @@ fn resolve_desktop_app_launch_with_gpu(
     resolve_menu_app(snapshot, needle)
 }
 
-fn resolve_menu_app(snapshot: &ShellSnapshot, needle: &str) -> Option<ResolvedDesktopApp> {
+fn find_menu_app<'a>(snapshot: &'a ShellSnapshot, needle: &str) -> Option<(&'a MenuItem, &'a str)> {
     for item_id in &snapshot.launcher.menu_tree.order {
         let Some(item) = snapshot.launcher.menu_tree.items.get(item_id) else {
             continue;
@@ -341,18 +352,22 @@ fn resolve_menu_app(snapshot: &ShellSnapshot, needle: &str) -> Option<ResolvedDe
             continue;
         }
         let item_desktop_id = super::catalog::menu_desktop_id(&item.app_id, &item.id);
-        let matches = item.id == needle || item_desktop_id.eq_ignore_ascii_case(needle);
-        if matches && let LauncherActionKind::LaunchApp { exec, terminal, .. } = &item.action_kind {
-            return launch_args(item_desktop_id, exec, *terminal).map(|resolved| {
-                ResolvedDesktopApp {
-                    resolved,
-                    prefers_dgpu: item.prefers_non_default_gpu,
-                }
-            });
+        if item.id == needle || item_desktop_id.eq_ignore_ascii_case(needle) {
+            return Some((item, item_desktop_id));
         }
     }
-
     None
+}
+
+fn resolve_menu_app(snapshot: &ShellSnapshot, needle: &str) -> Option<ResolvedDesktopApp> {
+    let (item, item_desktop_id) = find_menu_app(snapshot, needle)?;
+    let LauncherActionKind::LaunchApp { exec, terminal, .. } = &item.action_kind else {
+        return None;
+    };
+    launch_args(item_desktop_id, exec, *terminal).map(|resolved| ResolvedDesktopApp {
+        resolved,
+        prefers_dgpu: item.prefers_non_default_gpu,
+    })
 }
 
 fn launch_args(

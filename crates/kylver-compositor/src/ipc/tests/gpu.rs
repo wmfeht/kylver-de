@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_core::Size;
-use kylver_protocol::ipc::{CompositorSnapshot, GpuRole, GpuSummary};
+use kylver_protocol::ipc::{CompositorSnapshot, GpuDeviceClass, GpuRole, GpuSummary};
 use kylver_tokens::{GpuConfig, SecondaryCopyMode};
 use smithay::reexports::wayland_server::Display;
 
@@ -17,6 +17,7 @@ fn sample_gpus() -> Vec<GpuSummary> {
             driver: "i915".to_owned(),
             adapter_name: Some("Intel Iris Xe".to_owned()),
             role: GpuRole::PrimaryRender,
+            device_class: GpuDeviceClass::Integrated,
             presentation_tier: Some("local".to_owned()),
             explicit_sync: true,
             connected_outputs: vec!["eDP-1".to_owned()],
@@ -28,6 +29,7 @@ fn sample_gpus() -> Vec<GpuSummary> {
             driver: "nvidia-drm".to_owned(),
             adapter_name: None,
             role: GpuRole::Dormant,
+            device_class: GpuDeviceClass::Discrete,
             presentation_tier: None,
             explicit_sync: false,
             connected_outputs: Vec::new(),

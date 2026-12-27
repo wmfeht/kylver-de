@@ -1479,6 +1479,7 @@ fn finalize_reconciled_outputs(
     rt.state.sync_xwayland_scale();
     sync_all_hw_cursors(rt);
     sync_drm_gamma_and_night_light(rt);
+    let _ = super::gpu_telemetry::sync_gpu_telemetry(rt);
     rt.state.push_shell_state_snapshot();
 }
 

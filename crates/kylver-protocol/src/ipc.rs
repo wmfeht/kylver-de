@@ -23,7 +23,7 @@ mod listener;
 mod rules;
 
 pub use self::gpu::{
-    GpuRole, GpuSummary, build_gpu_offload_env, pci_bus_id_to_dri_prime,
+    GpuDeviceClass, GpuRole, GpuSummary, build_gpu_offload_env, pci_bus_id_to_dri_prime,
     resolve_discrete_gpu_offload_env, select_secondary_gpu,
 };
 

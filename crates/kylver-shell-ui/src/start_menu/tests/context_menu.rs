@@ -586,7 +586,7 @@ fn add_recent_note(
 
 #[test]
 fn context_menu_gates_discrete_gpu_launch_on_multi_gpu() {
-    use kylver_protocol::ipc::{GpuRole, GpuSummary};
+    use kylver_protocol::ipc::{GpuDeviceClass, GpuRole, GpuSummary};
 
     let igpu = GpuSummary {
         card_path: "/dev/dri/card0".to_owned(),
@@ -595,6 +595,7 @@ fn context_menu_gates_discrete_gpu_launch_on_multi_gpu() {
         driver: "i915".to_owned(),
         adapter_name: Some("Intel Iris Xe".to_owned()),
         role: GpuRole::PrimaryRender,
+        device_class: GpuDeviceClass::Integrated,
         presentation_tier: Some("local".to_owned()),
         explicit_sync: true,
         connected_outputs: vec!["eDP-1".to_owned()],
@@ -606,6 +607,7 @@ fn context_menu_gates_discrete_gpu_launch_on_multi_gpu() {
         driver: "nvidia-drm".to_owned(),
         adapter_name: Some("NVIDIA GeForce RTX 4060".to_owned()),
         role: GpuRole::Dormant,
+        device_class: GpuDeviceClass::Discrete,
         presentation_tier: None,
         explicit_sync: false,
         connected_outputs: Vec::new(),

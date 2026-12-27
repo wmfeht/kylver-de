@@ -191,6 +191,7 @@ fn open_primary_gpu_slot(
         pci_bus_id: selected.pci_bus_id,
         driver: selected.driver,
         boot_vga: selected.boot_vga,
+        gpu_class: selected.gpu_class,
     };
     let active = build_active_drm_gpu(&meta, drm, drm_fd, dumb_only);
     if !dumb_only && active.gbm.is_none() {

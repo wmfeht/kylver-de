@@ -176,11 +176,13 @@ impl KylverState {
         snapshot
     }
 
-    pub fn sync_gpu_summaries(&mut self, summaries: Vec<kylver_protocol::ipc::GpuSummary>) {
+    pub fn sync_gpu_summaries(&mut self, summaries: Vec<kylver_protocol::ipc::GpuSummary>) -> bool {
         if self.gpu_summaries != summaries {
             self.gpu_summaries = summaries;
             self.state_revision = self.state_revision.wrapping_add(1);
+            return true;
         }
+        false
     }
 
     pub fn set_output_gpu_telemetry(
@@ -188,11 +190,16 @@ impl KylverState {
         output_id: kylver_core::OutputId,
         gpu_pci_slot: Option<String>,
         direct_scanout_hits: u64,
-    ) {
+    ) -> bool {
         if let Some(managed) = self.outputs.get_mut(output_id) {
-            managed.info.gpu_pci_slot = gpu_pci_slot;
+            let slot_changed = managed.info.gpu_pci_slot != gpu_pci_slot;
+            if slot_changed {
+                managed.info.gpu_pci_slot = gpu_pci_slot;
+            }
             managed.info.direct_scanout_hits = direct_scanout_hits;
+            return slot_changed;
         }
+        false
     }
 
     pub fn sync_shell_supervisor_telemetry(

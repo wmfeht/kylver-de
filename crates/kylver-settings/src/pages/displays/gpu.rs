@@ -4,15 +4,15 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_protocol::ipc::{GpuRole, GpuSummary};
+use kylver_protocol::ipc::{GpuDeviceClass, GpuRole, GpuSummary};
 use kylver_tokens::{DEFAULT_PRIMARY_GPU, GpuConfig, SecondaryCopyMode};
-use rune::{El, Tx, col, row, text};
+use rune::{Color, El, Tx, col, row, text};
 
 use super::SectionContext;
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, badge_pill, choice_menu,
-    group_card, option_row, readable_accent_ink, row_desc_font, row_title_font,
-    segmented_toggles_owned, switch_row,
+    BadgeTone, ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, badge_pill, card_surface,
+    choice_menu, group_card, option_row, readable_accent_ink, readable_body_ink, row_desc_font,
+    row_title_font, segmented_toggles_owned, switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, SearchResult};
@@ -56,12 +56,7 @@ pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool 
     if !is_visible(state) || query.is_empty() {
         return false;
     }
-    let gpu_text: Vec<String> = state
-        .displays
-        .gpus
-        .iter()
-        .map(gpu_search_haystack)
-        .collect();
+    let gpu_text = gpu_search_haystacks(&state.displays.gpus);
     let gpu_refs: Vec<&str> = gpu_text.iter().map(String::as_str).collect();
     PRIMARY_GPU_META.matches_with(query, &gpu_refs)
         || SECONDARY_MODE_META.matches(query)
@@ -69,51 +64,84 @@ pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool 
         || GPU_STATUS_META.matches_with(query, &gpu_refs)
 }
 
+fn gpu_search_hit(meta: SearchMeta, focus_key: String, current_value: String) -> SearchResult {
+    SearchResult::from_spec(HitSpec {
+        id: meta.id.to_owned(),
+        page: SettingsPage::Displays,
+        destination: "Displays".into(),
+        title: meta.label.to_owned(),
+        current_value,
+        scroll_key: "settings-page-body-displays".to_owned(),
+        focus_key,
+    })
+}
+
+fn status_search_hit(
+    gpus: &[GpuSummary],
+    gpu_text: &[String],
+    gpu_refs: &[&str],
+    query: &SearchQuery,
+) -> Option<SearchResult> {
+    if !GPU_STATUS_META.matches_with(query, gpu_refs) {
+        return None;
+    }
+    let matched_gpu = gpus
+        .iter()
+        .zip(gpu_text)
+        .find(|(_, text)| query.matches_text(text))
+        .map(|(gpu, _)| gpu)
+        .or_else(|| gpus.first())?;
+    Some(gpu_search_hit(
+        GPU_STATUS_META,
+        format!("displays-gpu-row-{}", matched_gpu.config_identifier()),
+        matched_gpu.display_label(),
+    ))
+}
+
 #[must_use]
 pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
     if !is_visible(state) || query.is_empty() {
         return Vec::new();
     }
+    let gpus = &state.displays.gpus;
+    let config = &state.displays.gpu_config;
+    let gpu_text = gpu_search_haystacks(gpus);
+    let gpu_refs: Vec<&str> = gpu_text.iter().map(String::as_str).collect();
     let mut hits = Vec::new();
-    for (meta, focus_key, current_value) in [
-        (
+    if PRIMARY_GPU_META.matches_with(query, &gpu_refs) {
+        hits.push(gpu_search_hit(
             PRIMARY_GPU_META,
-            "settings-choice-displays-gpu-primary-toggle",
-            primary_current_label(&state.displays.gpu_config, &state.displays.gpus),
-        ),
-        (
+            "settings-choice-displays-gpu-primary-toggle".to_owned(),
+            primary_current_label(config, gpus),
+        ));
+    }
+    if SECONDARY_MODE_META.matches(query) {
+        hits.push(gpu_search_hit(
             SECONDARY_MODE_META,
-            "displays-gpu-secondary-mode-0",
-            state
-                .displays
-                .gpu_config
-                .secondary_copy_mode
-                .as_str()
-                .to_owned(),
-        ),
-        (
+            "displays-gpu-secondary-mode-0".to_owned(),
+            config.secondary_copy_mode.as_str().to_owned(),
+        ));
+    }
+    if ALLOW_DORMANT_META.matches(query) {
+        let value = if config.allow_dormant_secondary {
+            "On"
+        } else {
+            "Off"
+        };
+        hits.push(gpu_search_hit(
             ALLOW_DORMANT_META,
-            "settings-switch-displays-gpu-allow-dormant",
-            if state.displays.gpu_config.allow_dormant_secondary {
-                "On".to_owned()
-            } else {
-                "Off".to_owned()
-            },
-        ),
-    ] {
-        if meta.matches(query) {
-            hits.push(SearchResult::from_spec(HitSpec {
-                id: meta.id.to_owned(),
-                page: SettingsPage::Displays,
-                destination: "Displays".into(),
-                title: meta.label.to_owned(),
-                current_value,
-                scroll_key: "settings-page-body-displays".to_owned(),
-                focus_key: focus_key.to_owned(),
-            }));
-        }
+            "settings-switch-displays-gpu-allow-dormant".to_owned(),
+            value.to_owned(),
+        ));
+    }
+    if let Some(status_hit) = status_search_hit(gpus, &gpu_text, &gpu_refs, query) {
+        hits.push(status_hit);
     }
     hits
+}
+
+fn gpu_search_haystacks(gpus: &[GpuSummary]) -> Vec<String> {
+    gpus.iter().map(gpu_search_haystack).collect()
 }
 
 fn gpu_search_haystack(gpu: &GpuSummary) -> String {
@@ -132,18 +160,25 @@ fn is_auto_selector(selector: &str) -> bool {
     trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_PRIMARY_GPU)
 }
 
+fn is_legacy_integrated_driver(gpu: &GpuSummary) -> bool {
+    !gpu.is_nvidia()
+        && (gpu.driver.eq_ignore_ascii_case("i915")
+            || gpu.driver.eq_ignore_ascii_case("xe")
+            || gpu.driver.eq_ignore_ascii_case("amdgpu"))
+}
+
 fn matches_role_alias(gpu: &GpuSummary, selector: &str) -> Option<bool> {
-    if selector.eq_ignore_ascii_case("igpu") {
-        return Some(
-            gpu.driver.eq_ignore_ascii_case("i915")
-                || gpu.driver.eq_ignore_ascii_case("xe")
-                || gpu.driver.eq_ignore_ascii_case("amdgpu"),
-        );
+    let want_igpu = selector.eq_ignore_ascii_case("igpu");
+    let want_dgpu = selector.eq_ignore_ascii_case("dgpu");
+    if !want_igpu && !want_dgpu {
+        return None;
     }
-    if selector.eq_ignore_ascii_case("dgpu") {
-        return Some(gpu.is_nvidia());
-    }
-    None
+    Some(match (want_igpu, gpu.device_class) {
+        (true, GpuDeviceClass::Integrated) | (false, GpuDeviceClass::Discrete) => true,
+        (true, GpuDeviceClass::Unknown) => is_legacy_integrated_driver(gpu),
+        (false, GpuDeviceClass::Unknown) => gpu.is_nvidia(),
+        _ => false,
+    })
 }
 
 fn matches_pci_or_card(gpu: &GpuSummary, selector: &str) -> bool {
@@ -201,6 +236,12 @@ fn primary_current_label(config: &GpuConfig, gpus: &[GpuSummary]) -> String {
         .map_or_else(|| selector.to_owned(), matched_primary_label)
 }
 
+#[derive(Clone, Copy)]
+struct GpuRowFilter<'a> {
+    show_all: bool,
+    gpu_refs: &'a [&'a str],
+}
+
 pub(super) fn section(ctx: &SectionContext<'_>, menu_layer: &mut Vec<El>) -> Option<El> {
     if !is_visible(ctx.state) {
         return None;
@@ -208,14 +249,19 @@ pub(super) fn section(ctx: &SectionContext<'_>, menu_layer: &mut Vec<El>) -> Opt
     let look = &ctx.state.look;
     let config = &ctx.state.displays.gpu_config;
     let gpus = &ctx.state.displays.gpus;
-    let show_all = ctx.query.is_empty() || ctx.output_hit;
+    let gpu_text = gpu_search_haystacks(gpus);
+    let gpu_refs: Vec<&str> = gpu_text.iter().map(String::as_str).collect();
+    let filter = GpuRowFilter {
+        show_all: ctx.query.is_empty() || ctx.output_hit,
+        gpu_refs: &gpu_refs,
+    };
     let mut rows: Vec<Option<El>> = Vec::new();
 
     if primary_change_requires_restart(config, gpus) {
         rows.push(Some(restart_notice_row(look)));
     }
-    push_control_rows(ctx, show_all, menu_layer, &mut rows);
-    push_status_rows(ctx, show_all, &mut rows);
+    push_control_rows(ctx, filter, menu_layer, &mut rows);
+    push_status_rows(ctx, filter, &mut rows);
 
     let card = group_card(look, rows)?;
     Some(card.key("displays-gpu-section"))
@@ -223,7 +269,7 @@ pub(super) fn section(ctx: &SectionContext<'_>, menu_layer: &mut Vec<El>) -> Opt
 
 fn push_control_rows(
     ctx: &SectionContext<'_>,
-    show_all: bool,
+    filter: GpuRowFilter<'_>,
     menu_layer: &mut Vec<El>,
     rows: &mut Vec<Option<El>>,
 ) {
@@ -231,31 +277,35 @@ fn push_control_rows(
     let config = &ctx.state.displays.gpu_config;
     ctx.push_if(
         rows,
-        show_all || PRIMARY_GPU_META.matches(ctx.query),
+        filter.show_all || PRIMARY_GPU_META.matches_with(ctx.query, filter.gpu_refs),
         || primary_gpu_row(ctx, menu_layer),
     );
     ctx.push_if(
         rows,
-        show_all || SECONDARY_MODE_META.matches(ctx.query),
+        filter.show_all || SECONDARY_MODE_META.matches(ctx.query),
         || secondary_mode_row(look, config),
     );
     ctx.push_if(
         rows,
-        show_all || ALLOW_DORMANT_META.matches(ctx.query),
+        filter.show_all || ALLOW_DORMANT_META.matches(ctx.query),
         || allow_dormant_row(look, config),
     );
 }
 
-fn push_status_rows(ctx: &SectionContext<'_>, show_all: bool, rows: &mut Vec<Option<El>>) {
-    let gpus = &ctx.state.displays.gpus;
-    let gpu_text: Vec<String> = gpus.iter().map(gpu_search_haystack).collect();
-    let gpu_refs: Vec<&str> = gpu_text.iter().map(String::as_str).collect();
-    let show_status = show_all || GPU_STATUS_META.matches_with(ctx.query, &gpu_refs);
+fn push_status_rows(
+    ctx: &SectionContext<'_>,
+    filter: GpuRowFilter<'_>,
+    rows: &mut Vec<Option<El>>,
+) {
+    let show_status = filter.show_all || GPU_STATUS_META.matches_with(ctx.query, filter.gpu_refs);
     if !show_status {
         return;
     }
     rows.extend(
-        gpus.iter()
+        ctx.state
+            .displays
+            .gpus
+            .iter()
             .map(|gpu| Some(gpu_status_row(&ctx.state.look, gpu))),
     );
 }
@@ -383,7 +433,11 @@ fn allow_dormant_row(look: &KylverLook, config: &GpuConfig) -> El {
 }
 
 fn gpu_status_row(look: &KylverLook, gpu: &GpuSummary) -> El {
-    let mut details = vec![gpu.driver.clone()];
+    let mut details = Vec::new();
+    let driver = gpu.driver.trim();
+    if !driver.is_empty() {
+        details.push(driver.to_owned());
+    }
     if let Some(tier) = gpu
         .presentation_tier
         .as_deref()
@@ -403,6 +457,12 @@ fn gpu_status_row(look: &KylverLook, gpu: &GpuSummary) -> El {
         GpuRole::PrimaryRender => BadgeTone::Accent,
         GpuRole::SecondaryDisplay | GpuRole::Dormant => BadgeTone::Muted,
     };
+    let desc_ink = readable_body_ink(
+        look,
+        card_surface(look),
+        Color::TRANSPARENT,
+        look.kit.c.text_base,
+    );
     let title = gpu.display_label();
     let summary = details.join(" \u{00B7} ");
     row()
@@ -425,11 +485,7 @@ fn gpu_status_row(look: &KylverLook, gpu: &GpuSummary) -> El {
                         .font(row_title_font(look))
                         .color(look.kit.c.text_strong),
                 )
-                .child(
-                    text(summary)
-                        .font(row_desc_font(look))
-                        .color(look.kit.c.text_muted),
-                ),
+                .child(text(summary).font(row_desc_font(look)).color(desc_ink)),
         )
         .child(badge_pill(look, gpu.role.label(), tone))
 }

@@ -30,6 +30,17 @@ impl GpuRole {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuDeviceClass {
+    #[default]
+    Unknown,
+    Integrated,
+    Discrete,
+    Virtual,
+    DumbOnly,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuSummary {
     pub card_path: String,
@@ -41,6 +52,8 @@ pub struct GpuSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_name: Option<String>,
     pub role: GpuRole,
+    #[serde(default)]
+    pub device_class: GpuDeviceClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation_tier: Option<String>,
     #[serde(default)]
@@ -108,9 +121,7 @@ pub fn select_secondary_gpu(gpus: &[GpuSummary]) -> Option<&GpuSummary> {
     if gpus.len() <= 1 {
         return None;
     }
-    let candidates = gpus
-        .iter()
-        .filter(|gpu| gpu.role != GpuRole::PrimaryRender && gpu.has_render_node());
+    let candidates = gpus.iter().filter(|gpu| is_discrete_offload_candidate(gpu));
     let mut best: Option<&GpuSummary> = None;
     for gpu in candidates {
         let replace = match best {
@@ -124,14 +135,29 @@ pub fn select_secondary_gpu(gpus: &[GpuSummary]) -> Option<&GpuSummary> {
     best
 }
 
-fn gpu_offload_priority(gpu: &GpuSummary) -> (u8, u8) {
+fn is_discrete_offload_candidate(gpu: &GpuSummary) -> bool {
+    if gpu.role == GpuRole::PrimaryRender || !gpu.has_render_node() {
+        return false;
+    }
+    !matches!(
+        gpu.device_class,
+        GpuDeviceClass::Integrated | GpuDeviceClass::Virtual | GpuDeviceClass::DumbOnly
+    )
+}
+
+fn gpu_offload_priority(gpu: &GpuSummary) -> (u8, u8, u8) {
+    let class_rank = match gpu.device_class {
+        GpuDeviceClass::Discrete => 0,
+        GpuDeviceClass::Unknown => 1,
+        GpuDeviceClass::Integrated | GpuDeviceClass::Virtual | GpuDeviceClass::DumbOnly => 2,
+    };
     let role_rank = match gpu.role {
         GpuRole::SecondaryDisplay => 0,
         GpuRole::Dormant => 1,
         GpuRole::PrimaryRender => 2,
     };
     let vendor_rank = if gpu.is_nvidia() { 0 } else { 1 };
-    (role_rank, vendor_rank)
+    (class_rank, role_rank, vendor_rank)
 }
 
 #[must_use]
