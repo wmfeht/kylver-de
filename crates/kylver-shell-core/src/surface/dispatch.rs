@@ -122,6 +122,10 @@ pub enum ShellAction {
         text: String,
         feedback: String,
     },
+    PasteToWindow {
+        window_id: u64,
+        entry_id: String,
+    },
     RunCommand {
         command: String,
         terminal: bool,

@@ -49,8 +49,14 @@ impl ActiveModal {
 }
 
 #[derive(Clone, Debug, Default)]
+struct ActiveModalInner {
+    modal: Option<ActiveModal>,
+    target_window_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct ActiveModalState {
-    inner: Arc<Mutex<Option<ActiveModal>>>,
+    inner: Arc<Mutex<ActiveModalInner>>,
 }
 
 impl ActiveModalState {
@@ -63,6 +69,7 @@ impl ActiveModalState {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .modal
             .as_ref()
             .is_some_and(ActiveModal::is_protected)
     }
@@ -72,21 +79,42 @@ impl ActiveModalState {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .modal
             .clone()
     }
 
-    pub fn set(&self, modal: ActiveModal) -> Option<ActiveModal> {
+    #[must_use]
+    pub fn target_window_id(&self) -> Option<u64> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(modal)
+            .target_window_id
+    }
+
+    pub fn set(&self, modal: ActiveModal) -> Option<ActiveModal> {
+        self.set_with_target(modal, None)
+    }
+
+    pub fn set_with_target(
+        &self,
+        modal: ActiveModal,
+        target_window_id: Option<u64>,
+    ) -> Option<ActiveModal> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.target_window_id = target_window_id;
+        guard.modal.replace(modal)
     }
 
     pub fn clear(&self) -> Option<ActiveModal> {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.target_window_id = None;
+        guard.modal.take()
     }
 
     pub fn clear_if_ext(&self, ext_id: &str) -> bool {
@@ -94,8 +122,9 @@ impl ActiveModalState {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.as_ref().is_some_and(|m| m.ext_id == ext_id) {
-            *guard = None;
+        if guard.modal.as_ref().is_some_and(|m| m.ext_id == ext_id) {
+            guard.modal = None;
+            guard.target_window_id = None;
             true
         } else {
             false
@@ -107,6 +136,7 @@ impl ActiveModalState {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .modal
             .is_some()
     }
 
@@ -115,6 +145,7 @@ impl ActiveModalState {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .modal
             .as_ref()
             .is_some_and(|m| m.ext_id == ext_id)
     }
@@ -132,6 +163,13 @@ struct ModalRequest {
     args: Value,
     monitor: Option<String>,
     toggle: bool,
+}
+
+struct ModalOpenNotice {
+    resolved_id: String,
+    prev_id: Option<String>,
+    args: Value,
+    monitor: Option<String>,
 }
 
 impl RealHostBridge {
@@ -349,60 +387,26 @@ impl RealHostBridge {
             return self.close_modal_cmd(Some(&resolved_id), Some("toggle"));
         }
 
-        let previous = self.active_modal.set(ActiveModal {
-            ext_id: resolved_id.clone(),
-            args: args.clone(),
-            monitor: monitor.clone(),
-            spec,
+        let target_window_id = self.hub.snapshot().compositor.raw().focused_window_id;
+        let previous = self.active_modal.set_with_target(
+            ActiveModal {
+                ext_id: resolved_id.clone(),
+                args: args.clone(),
+                monitor: monitor.clone(),
+                spec,
+            },
+            target_window_id,
+        );
+
+        let prev_id = previous
+            .map(|p| p.ext_id)
+            .filter(|prev| prev != &resolved_id);
+        self.notify_modal_opened(ModalOpenNotice {
+            resolved_id: resolved_id.clone(),
+            prev_id,
+            args,
+            monitor,
         });
-
-        if let Some(mgr_arc) = self.upgrade_extensions() {
-            let snap = self.hub.snapshot();
-            let modal_ctx = overlay_modal_ctx(
-                monitor.unwrap_or_default(),
-                snap.theme.tokens.base_radius,
-                snap.theme.tokens.is_light,
-                args.clone(),
-            );
-            let prev_id = previous
-                .map(|p| p.ext_id)
-                .filter(|prev| prev != &resolved_id);
-
-            if let Ok(mgr) = mgr_arc.try_lock() {
-                let prev_handle = prev_id.as_deref().and_then(|id| mgr.extension_handle(id));
-                let target_handle = mgr.extension_handle(&resolved_id);
-                drop(mgr);
-                if let Some(prev) = prev_handle {
-                    prev.try_on_modal_close("replaced");
-                }
-                if let Some(target) = target_handle {
-                    let _ = target.on_modal_open(args, &modal_ctx);
-                }
-            } else {
-                // Re-entrant call from inside a Luau extension turn: defer lifecycle hooks until
-                // the outer `ExtensionManager` lock releases to avoid self-deadlock.
-                let deferred_id = resolved_id.clone();
-                let dispatcher = self.dispatcher.clone();
-                drop(self.hub.spawn_blocking(move || {
-                    let (prev_handle, target_handle) = {
-                        let mgr = mgr_arc
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        (
-                            prev_id.as_deref().and_then(|id| mgr.extension_handle(id)),
-                            mgr.extension_handle(&deferred_id),
-                        )
-                    };
-                    if let Some(prev) = prev_handle {
-                        prev.try_on_modal_close("replaced");
-                    }
-                    if let Some(target) = target_handle {
-                        let _ = target.on_modal_open(args, &modal_ctx);
-                    }
-                    dispatcher.dispatch(ShellAction::RequestRedraw);
-                }));
-            }
-        }
 
         self.dispatcher
             .dispatch(ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned()));
@@ -412,6 +416,48 @@ impl RealHostBridge {
             "modal_id": resolved_id,
             "visible": true,
         }))
+    }
+
+    fn notify_modal_opened(&self, notice: ModalOpenNotice) {
+        let Some(mgr_arc) = self.upgrade_extensions() else {
+            return;
+        };
+        let ModalOpenNotice {
+            resolved_id,
+            prev_id,
+            args,
+            monitor,
+        } = notice;
+        let snap = self.hub.snapshot();
+        let modal_ctx = overlay_modal_ctx(
+            monitor.unwrap_or_default(),
+            snap.theme.tokens.base_radius,
+            snap.theme.tokens.is_light,
+            args.clone(),
+        );
+        if let Ok(mgr) = mgr_arc.try_lock() {
+            let prev_handle = prev_id.as_deref().and_then(|id| mgr.extension_handle(id));
+            let target_handle = mgr.extension_handle(&resolved_id);
+            drop(mgr);
+            run_modal_transition(prev_handle, target_handle, args, &modal_ctx);
+            return;
+        }
+        // Re-entrant call from inside a Luau extension turn: defer lifecycle hooks until
+        // the outer `ExtensionManager` lock releases to avoid self-deadlock.
+        let dispatcher = self.dispatcher.clone();
+        drop(self.hub.spawn_blocking(move || {
+            let (prev_handle, target_handle) = {
+                let mgr = mgr_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    prev_id.as_deref().and_then(|id| mgr.extension_handle(id)),
+                    mgr.extension_handle(&resolved_id),
+                )
+            };
+            run_modal_transition(prev_handle, target_handle, args, &modal_ctx);
+            dispatcher.dispatch(ShellAction::RequestRedraw);
+        }));
     }
 
     fn close_modal_cmd(&self, modal_id: Option<&str>, reason: Option<&str>) -> HostResult<Value> {
@@ -536,6 +582,20 @@ impl RealHostBridge {
             UiCommand::HideTooltip => self.hide_tooltip(ext_id),
             UiCommand::Custom { name, payload } => self.custom_command(ext_id, &name, payload),
         }
+    }
+}
+
+fn run_modal_transition(
+    prev_handle: Option<kylver_luau::ExtensionHandle>,
+    target_handle: Option<kylver_luau::ExtensionHandle>,
+    args: Value,
+    modal_ctx: &ModalCtx,
+) {
+    if let Some(prev) = prev_handle {
+        prev.try_on_modal_close("replaced");
+    }
+    if let Some(target) = target_handle {
+        let _ = target.on_modal_open(args, modal_ctx);
     }
 }
 

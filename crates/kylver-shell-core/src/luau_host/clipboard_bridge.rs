@@ -35,6 +35,7 @@ impl RealHostBridge {
                     ))
                 }
             }
+            "paste" => self.paste_clipboard_entry(&params),
             "delete" => {
                 let id = extract_str(&params, &["id", "entry_id"]).ok_or_else(|| {
                     HostError::InvalidArgument("clipboard.delete requires id".to_owned())
@@ -76,6 +77,55 @@ impl RealHostBridge {
             }
             other => Err(HostError::Unsupported(format!("service.clipboard.{other}"))),
         }
+    }
+
+    fn paste_clipboard_entry(&self, params: &Value) -> HostResult<Value> {
+        let id = extract_str(params, &["id", "entry_id"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                HostError::InvalidArgument("clipboard.paste requires `id`".to_owned())
+            })?;
+        let exists = self.hub.clipboard().list().iter().any(|e| e.id == id);
+        if !exists {
+            return Ok(json!({ "ok": false, "pasted": false, "reason": "entry_not_found" }));
+        }
+        let Some(target_id) = self.active_modal.target_window_id() else {
+            return Ok(json!({ "ok": false, "pasted": false, "reason": "no_target" }));
+        };
+        let target_alive = self
+            .hub
+            .snapshot()
+            .compositor
+            .raw()
+            .windows
+            .iter()
+            .any(|w| w.id == target_id);
+        if !target_alive {
+            return Ok(json!({
+                "ok": false,
+                "pasted": false,
+                "reason": "target_gone",
+                "target_window_id": target_id,
+            }));
+        }
+        if !self.offline_io_sandbox {
+            self.hub
+                .clipboard()
+                .copy_entry(id)
+                .map_err(service_err_to_host)?;
+        }
+        self.dispatcher
+            .dispatch(crate::surface::ShellAction::PasteToWindow {
+                window_id: target_id,
+                entry_id: id.to_owned(),
+            });
+        Ok(json!({
+            "ok": true,
+            "pasted": true,
+            "id": id,
+            "target_window_id": target_id,
+        }))
     }
 
     fn set_pin(&self, params: &Value, method: &str) -> HostResult<Value> {

@@ -87,6 +87,19 @@ impl<T: HostTransport> HostRuntime<T> {
             SimulateUserActivity => self.simulate_activity(),
             RequestRedraw => self.refresh_visible_panels(),
             CopyToClipboard { text, feedback } => self.copy_text(text, feedback),
+            PasteToWindow { window_id, .. } => {
+                let alive = self
+                    .hub
+                    .snapshot()
+                    .compositor
+                    .raw()
+                    .windows
+                    .iter()
+                    .any(|w| w.id == window_id);
+                if alive {
+                    self.wayland.focus_window(window_id);
+                }
+            }
             RunCommand { command, terminal } => self.run_command(&command, terminal),
             Quit => self.should_quit = true,
             QuitSession => self.quit_session(),

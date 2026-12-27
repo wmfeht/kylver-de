@@ -267,6 +267,8 @@ pub struct ModalSpec {
     pub dismiss_on_outside_click: bool,
     pub dismiss_on_escape: bool,
     pub chrome: ModalChrome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_padding: Option<f32>,
     pub preload_on_start: bool,
     pub commands: Vec<String>,
 }
@@ -284,6 +286,7 @@ impl Default for ModalSpec {
             dismiss_on_outside_click: true,
             dismiss_on_escape: true,
             chrome: ModalChrome::Frameless,
+            card_padding: None,
             preload_on_start: false,
             commands: Vec::new(),
         }

@@ -130,6 +130,33 @@ pub(super) fn dock_bounds(
     )
 }
 
+fn apply_card_padding(mut card: El, spec: &ModalSpec, ctx: &RenderViewCtx<'_>) -> El {
+    let Some(pad) = spec.card_padding.filter(|p| p.is_finite() && *p >= 0.0) else {
+        return card;
+    };
+    card = card.padding(pad).gap(0.0);
+    if pad == 0.0 {
+        let radius = ctx.look.panel_corner_radius(ctx.panel_style.corner_radius);
+        card = card.clip_rounded(radius);
+    }
+    card
+}
+
+fn build_modal_card(modal: &ActiveModal, width: f32, ctx: &RenderViewCtx<'_>, body: El) -> El {
+    let card = panel_card_frame_with_effects(
+        &format!("luau-modal-card:{}", modal.ext_id),
+        &modal.ext_id,
+        width,
+        ctx.panel_style.corner_radius,
+        1.0,
+        ctx.look,
+        Some(&ctx.look.effects),
+        [body],
+    )
+    .on_background_press(|_host: &mut ComponentHost| {});
+    apply_card_padding(card, &modal.spec, ctx)
+}
+
 pub(super) fn frame_modal(
     modal: &ActiveModal,
     constraints: ModalConstraints,
@@ -137,19 +164,11 @@ pub(super) fn frame_modal(
     body: El,
 ) -> El {
     match (modal.spec.placement, modal.spec.chrome) {
-        (ModalPlacement::Fullscreen, ModalChrome::Card) => panel_card_frame_with_effects(
-            &format!("luau-modal-card:{}", modal.ext_id),
-            &modal.ext_id,
-            constraints.mon_width,
-            ctx.panel_style.corner_radius,
-            1.0,
-            ctx.look,
-            Some(&ctx.look.effects),
-            [body],
-        )
-        .w_full()
-        .h_full()
-        .on_background_press(|_host: &mut ComponentHost| {}),
+        (ModalPlacement::Fullscreen, ModalChrome::Card) => {
+            build_modal_card(modal, constraints.mon_width, ctx, body)
+                .w_full()
+                .h_full()
+        }
         (ModalPlacement::Fullscreen, ModalChrome::Frameless) => col()
             .key(format!("luau-modal-frameless:{}", modal.ext_id))
             .w_full()
@@ -157,19 +176,10 @@ pub(super) fn frame_modal(
             .on_background_press(|_host: &mut ComponentHost| {})
             .child(body),
         (_, ModalChrome::Card) => {
-            let mut card = panel_card_frame_with_effects(
-                &format!("luau-modal-card:{}", modal.ext_id),
-                &modal.ext_id,
-                constraints.explicit_width.unwrap_or(constraints.max_width),
-                ctx.panel_style.corner_radius,
-                1.0,
-                ctx.look,
-                Some(&ctx.look.effects),
-                [body],
-            )
-            .max_w(constraints.max_width)
-            .max_h(constraints.max_height)
-            .on_background_press(|_host: &mut ComponentHost| {});
+            let width = constraints.explicit_width.unwrap_or(constraints.max_width);
+            let mut card = build_modal_card(modal, width, ctx, body)
+                .max_w(constraints.max_width)
+                .max_h(constraints.max_height);
             if constraints.explicit_width.is_none() {
                 card = card.w_fit().min_w(240.0_f32.min(constraints.max_width));
             }

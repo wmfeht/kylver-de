@@ -120,6 +120,24 @@ fn register_copy_methods(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result
     {
         let c = ctx.clone();
         t.set(
+            "paste_entry",
+            lua.create_function(move |lua, raw: Value| {
+                c.require_cap(
+                    ExtensionCapability::Clipboard,
+                    "shell.clipboard.paste_entry",
+                )?;
+                let id = parse_clipboard_entry_id(raw, "shell.clipboard.paste_entry")?;
+                c.service(ServiceDomain::Clipboard).invoke(
+                    lua,
+                    "paste",
+                    serde_json::json!({ "id": id }),
+                )
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
             "copy",
             lua.create_function(move |lua, arg: Value| {
                 c.require_cap(ExtensionCapability::Clipboard, "shell.clipboard.copy")?;

@@ -588,7 +588,7 @@ fn card_modals_with_intrinsic_and_explicit_sizes_are_centered_vertically_and_hor
         ("kylver.polkit", 420.0_f32),
         ("kylver.emojis", 480.0),
         ("kylver.portal-picker", 560.0),
-        ("kylver.clipboard", 680.0),
+        ("kylver.clipboard", 760.0),
     ] {
         harness.open_modal(&[modal_id.to_owned()]);
         harness.step(1.0 / 60.0);

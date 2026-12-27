@@ -28,6 +28,9 @@ struct ClipboardMockState {
     scheduled_timers: Vec<(String, TimerSpec)>,
     cancelled_timers: Vec<String>,
     next_timer_seq: u64,
+    target_window_alive: bool,
+    pasted_entries: Vec<String>,
+    copied_entries: Vec<String>,
     fail_delete: bool,
     fail_clear: bool,
 }
@@ -41,6 +44,7 @@ impl ClipboardMockBridge {
         Self {
             state: Mutex::new(ClipboardMockState {
                 entries,
+                target_window_alive: true,
                 ..ClipboardMockState::default()
             }),
         }
@@ -69,6 +73,20 @@ impl ClipboardMockBridge {
         let mut s = self.lock_state();
         s.service_calls.clear();
         s.ui_commands.clear();
+        s.pasted_entries.clear();
+        s.copied_entries.clear();
+    }
+
+    fn set_target_window_alive(&self, alive: bool) {
+        self.lock_state().target_window_alive = alive;
+    }
+
+    fn pasted_entries(&self) -> Vec<String> {
+        self.lock_state().pasted_entries.clone()
+    }
+
+    fn copied_entries(&self) -> Vec<String> {
+        self.lock_state().copied_entries.clone()
     }
 
     fn scheduled_timers(&self) -> Vec<(String, TimerSpec)> {
@@ -142,7 +160,27 @@ impl HostBridge for ClipboardMockBridge {
                     .entries
                     .iter()
                     .any(|e| e.get("id").and_then(Value::as_str) == Some(id.as_str()));
+                if exists {
+                    s.copied_entries.push(id.clone());
+                }
                 Ok(json!({ "ok": exists, "id": id }))
+            }
+            "paste" => {
+                let id = extract_id(&params).unwrap_or_default();
+                let exists = s
+                    .entries
+                    .iter()
+                    .any(|e| e.get("id").and_then(Value::as_str) == Some(id.as_str()));
+                if !exists {
+                    return Ok(
+                        json!({ "ok": false, "pasted": false, "reason": "entry_not_found" }),
+                    );
+                }
+                if !s.target_window_alive {
+                    return Ok(json!({ "ok": false, "pasted": false, "reason": "target_gone" }));
+                }
+                s.pasted_entries.push(id.clone());
+                Ok(json!({ "ok": true, "pasted": true, "id": id }))
             }
             "delete" => s.delete(&params),
             "pin" => Ok(s.update_pin(&params, Some(true))),
@@ -262,6 +300,7 @@ fn node_key(node: &ViewNode) -> Option<&str> {
         | ViewNode::Grid { props, .. }
         | ViewNode::Box { props, .. }
         | ViewNode::Text { props, .. }
+        | ViewNode::Icon { props, .. }
         | ViewNode::Image { props, .. }
         | ViewNode::Button { props, .. }
         | ViewNode::BarIconButton { props, .. } => props.events.key.as_deref(),
@@ -441,7 +480,7 @@ fn check_modal_policy(manifest: &kylver_luau::ExtensionManifest) {
     let Some(modal) = &manifest.modal else {
         panic!("kylver.clipboard must define [modal] spec");
     };
-    assert_eq!(modal.width, Some(680.0));
+    assert_eq!(modal.width, Some(760.0));
     assert!((modal.max_width_fraction - 0.90).abs() < 1e-6);
     assert!((modal.max_height_fraction - 0.85).abs() < 1e-6);
     assert_eq!(modal.keys, ModalKeyPolicy::Exclusive);
@@ -449,6 +488,7 @@ fn check_modal_policy(manifest: &kylver_luau::ExtensionManifest) {
     assert!(modal.dismiss_on_outside_click);
     assert!(!modal.dismiss_on_escape);
     assert_eq!(modal.chrome, ModalChrome::Card);
+    assert_eq!(modal.card_padding, Some(0.0));
     assert!(!modal.preload_on_start);
 }
 

@@ -543,8 +543,23 @@ local function refresh_entries(state: ClipboardState, keep_id: string?)
 	rebuild_filtered(state, keep_id)
 end
 
-local function activate_entry(state: ClipboardState, index: number)
-	if index < 1 or index > #state.filtered then
+local function paste_and_close(state: ClipboardState, index: number)
+	if not state.opened or index < 1 or index > #state.filtered then
+		return
+	end
+	local entry = state.filtered[index]
+	if entry == nil then
+		return
+	end
+
+	disarm_clear(state)
+	state.opened = false
+	pcall(shell.clipboard.paste_entry, entry.id)
+	pcall(shell.ui.close_modal, MODAL_ID, "apply")
+end
+
+local function copy_only(state: ClipboardState, index: number)
+	if not state.opened or index < 1 or index > #state.filtered then
 		return
 	end
 	local entry = state.filtered[index]
@@ -554,8 +569,6 @@ local function activate_entry(state: ClipboardState, index: number)
 
 	disarm_clear(state)
 	pcall(shell.clipboard.copy_entry, entry.id)
-	state.opened = false
-	pcall(shell.ui.close_modal, MODAL_ID, "apply")
 end
 
 local function set_local_pin_state(state: ClipboardState, id: string, pinned: boolean)
@@ -857,7 +870,7 @@ local function handle_key(state: ClipboardState, ev: any): boolean
 		if state.clear_confirm then
 			confirm_clear(state, state.clear_include_pinned)
 		elseif count > 0 and state.selected >= 1 and state.selected <= count then
-			activate_entry(state, state.selected)
+			paste_and_close(state, state.selected)
 		end
 		return true
 	elseif
@@ -910,24 +923,40 @@ function M.on_key(state: ClipboardState, ev: any): (boolean, string?)
 	return handled, nil
 end
 
-function M.on_action(state: ClipboardState, action_id: string, payload: any)
-	if action_id == "select_entry" or action_id == "copy_selected" or action_id == "copy_entry" then
-		if type(payload) == "table" and type(payload.index) == "number" then
-			local idx = math.floor(payload.index)
-			if idx >= 1 and idx <= #state.filtered then
-				state.selected = idx
-				activate_entry(state, idx)
-			end
-		elseif type(payload) == "table" and type(payload.id) == "string" and payload.id ~= "" then
+local function resolve_action_index(state: ClipboardState, payload: any): number?
+	if type(payload) == "table" then
+		if type(payload.id) == "string" and payload.id ~= "" then
 			for idx, entry in ipairs(state.filtered) do
 				if entry.id == payload.id then
-					state.selected = idx
-					activate_entry(state, idx)
-					break
+					return idx
 				end
 			end
-		elseif state.selected >= 1 and state.selected <= #state.filtered then
-			activate_entry(state, state.selected)
+			return nil
+		elseif type(payload.index) == "number" then
+			local idx = math.floor(payload.index)
+			if idx >= 1 and idx <= #state.filtered then
+				return idx
+			end
+			return nil
+		end
+	elseif state.selected >= 1 and state.selected <= #state.filtered then
+		return state.selected
+	end
+	return nil
+end
+
+function M.on_action(state: ClipboardState, action_id: string, payload: any)
+	if action_id == "select_entry" or action_id == "paste_entry" then
+		local idx = resolve_action_index(state, payload)
+		if idx ~= nil then
+			state.selected = idx
+			paste_and_close(state, idx)
+		end
+	elseif action_id == "copy_selected" or action_id == "copy_entry" then
+		local idx = resolve_action_index(state, payload)
+		if idx ~= nil then
+			state.selected = idx
+			copy_only(state, idx)
 		end
 	elseif action_id == "focus_entry" then
 		disarm_clear(state)

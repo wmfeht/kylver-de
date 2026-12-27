@@ -283,9 +283,9 @@ fn edit_clipboard_and_copy(mgr: &mut ExtensionManager, bridge: &RealisticMockHos
             .service_calls
             .iter()
             .any(|(ext, dom, m, _)| {
-                ext == "kylver.clipboard" && *dom == ServiceDomain::Clipboard && m == "copy"
+                ext == "kylver.clipboard" && *dom == ServiceDomain::Clipboard && m == "paste"
             }),
-        "Enter in clipboard modal must copy selected entry"
+        "Enter in clipboard modal must paste selected entry"
     );
 }
 

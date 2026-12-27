@@ -179,6 +179,7 @@ impl Leaf<'_> {
             props,
             label: self.field("label").req_string()?,
             icon: self.field("icon").opt_string()?,
+            icon_color: self.field("icon_color").opt_string()?,
             variant,
             disabled: self.disabled()?,
             active: self.field("active").opt_bool()?.unwrap_or(false),

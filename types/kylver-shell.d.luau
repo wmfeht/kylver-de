@@ -406,6 +406,7 @@ export type DotProps = mergeProps<WidgetProps, {
 export type ButtonProps = mergeProps<WidgetProps, {
 	label: string,
 	icon: string?,
+	icon_color: string?,
 	variant: ButtonVariant?,
 	disabled: boolean?,
 	active: boolean?,
@@ -929,6 +930,7 @@ export type ShellClipboardModule = {
 	list: () -> { ClipboardEntry },
 	copy: (textOrSpec: string | { id: string }) -> JsonValue,
 	copy_entry: (id: string) -> JsonValue,
+	paste_entry: (id: string) -> JsonValue,
 	read: () -> JsonValue,
 	pin: (id: string) -> JsonValue,
 	unpin: (id: string) -> JsonValue,
