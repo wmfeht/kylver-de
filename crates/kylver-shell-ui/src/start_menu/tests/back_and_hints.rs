@@ -199,10 +199,7 @@ fn open_windows_clear_query_back_enter_reopens_and_escape_twice_dismisses() {
     assert_nested_chrome(&menu);
 
     menu.type_text("status");
-    assert_eq!(
-        footer_title(&menu).as_deref(),
-        Some("No matches in Open Windows")
-    );
+    assert_eq!(footer_title(&menu).as_deref(), Some("Open Windows · 0"));
     assert_eq!(
         footer_hint(&menu).as_deref(),
         Some("↵ Search all · Esc Clear")

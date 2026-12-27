@@ -76,7 +76,7 @@ impl Lists<'_> {
         let kit = &look.kit;
         let count_el = text(format!("{} items", state.browse_rows.len()))
             .font(scaled_font(look, kit.ty.small))
-            .color(kit.c.text_weak);
+            .color(kit.c.text_base);
         let route_header = self.browse_header(breadcrumbs, count_el);
 
         if self.mode == RenderMode::Interactive && state.browse_rows.is_empty() {
@@ -102,6 +102,7 @@ impl Lists<'_> {
             .grow(1.0)
             .shrink()
             .min_h(0.0)
+            .pb(6.0)
             .child(route_header)
             .child(self.viewport("Browse items".to_owned(), list_col))
     }
@@ -331,7 +332,7 @@ pub(super) fn search_everywhere_button(
     let (fill, border, fg) = if primary {
         (
             kit.alpha(look.accent, 0.16),
-            kit.alpha(look.border_accent, 0.45),
+            look.border_accent,
             kit.c.text_accent,
         )
     } else {
@@ -806,11 +807,21 @@ impl ListRow<'_> {
         tile
     }
 
+    fn row_text_colors(&self) -> (rune::Color, rune::Color) {
+        let c = &self.look.kit.c;
+        if self.active {
+            (c.text_strong, c.text_strong)
+        } else {
+            (c.text_base, c.text_weak)
+        }
+    }
+
     fn detail_el(&self) -> El {
         let Self {
             item, verb, look, ..
         } = *self;
         let kit = &look.kit;
+        let (_, detail_color) = self.row_text_colors();
         let detail_ranges = super::highlights::map_detail_match_ranges(
             &verb.row_detail,
             &item.detail,
@@ -821,7 +832,7 @@ impl ListRow<'_> {
             &detail_ranges,
             HighlightStyle {
                 font: scaled_font(look, kit.ty.small),
-                base_color: kit.c.text_weak,
+                base_color: detail_color,
                 highlight_color: kit.c.text_accent,
             },
         )
@@ -836,6 +847,7 @@ impl ListRow<'_> {
             ..
         } = *self;
         let kit = &look.kit;
+        let (label_color, _) = self.row_text_colors();
         let label_font = scaled_font(
             look,
             TextStyle {
@@ -852,7 +864,7 @@ impl ListRow<'_> {
             &item.match_ranges,
             HighlightStyle {
                 font: label_font,
-                base_color: kit.c.text_base,
+                base_color: label_color,
                 highlight_color: kit.c.text_accent,
             },
         );

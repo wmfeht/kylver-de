@@ -443,7 +443,7 @@ fn pill_text(label: &str, look: &KylverLook, accent: bool) -> El {
     let fg = if accent {
         look.text_accent
     } else {
-        look.text_muted
+        kit.c.text_base
     };
     text(label.to_owned())
         .font(scaled_font(

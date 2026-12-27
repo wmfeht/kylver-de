@@ -447,19 +447,27 @@ fn footer_attr(menu: &MenuPanel, key: &str) -> Option<String> {
         .and_then(|el| el.text.or(el.label))
 }
 
+struct PrefixEmptyExpect<'a> {
+    heading: &'a str,
+    footer: &'a str,
+    detail: &'a str,
+    hint: &'a str,
+}
+
 #[track_caller]
-fn assert_prefix_empty(menu: &MenuPanel, heading: &str, detail: &str, hint: &str) {
+fn assert_prefix_empty(menu: &MenuPanel, expect: PrefixEmptyExpect<'_>) {
     let texts = visible_texts(menu);
-    assert!(texts.iter().any(|t| t == heading), "{texts:?}");
-    assert!(texts.iter().any(|t| t == detail), "{texts:?}");
+    assert!(texts.iter().any(|t| t == expect.heading), "{texts:?}");
+    assert!(texts.iter().any(|t| t == expect.detail), "{texts:?}");
     assert_eq!(
         footer_attr(menu, "startmenu-footer-title").as_deref(),
-        Some(heading)
+        Some(expect.footer)
     );
     assert_eq!(
         footer_attr(menu, "startmenu-footer-hint").as_deref(),
-        Some(hint)
+        Some(expect.hint)
     );
+    assert!(footer_attr(menu, "startmenu-result-count").is_none());
 }
 
 #[test]
@@ -469,9 +477,12 @@ fn at_prefix_miss_explains_windows_scope_and_enter_searches_everywhere() {
     assert!(menu.state().search_rows.is_empty());
     assert_prefix_empty(
         &menu,
-        "No matches in Open Windows",
-        "Only open windows were searched for @ queries.",
-        "↵ Search all · Esc Clear",
+        PrefixEmptyExpect {
+            heading: "No matches in Open Windows",
+            footer: "Open Windows · 0",
+            detail: "Only open windows were searched for @ queries.",
+            hint: "↵ Search all · Esc Clear",
+        },
     );
     assert!(has_key(
         &visible_elements(&menu),
@@ -509,9 +520,12 @@ fn slash_prefix_miss_explains_recent_scope_and_broadens_on_enter() {
     assert!(recent_only.state().search_rows.is_empty());
     assert_prefix_empty(
         &recent_only,
-        "No matches in Recent Files",
-        "Only recently used local files were searched for / queries.",
-        "↵ Search all · Esc Clear",
+        PrefixEmptyExpect {
+            heading: "No matches in Recent Files",
+            footer: "Recent Files · 0",
+            detail: "Only recently used local files were searched for / queries.",
+            hint: "↵ Search all · Esc Clear",
+        },
     );
     recent_only.press(Key::Enter);
     assert_eq!(recent_only.state().query.text, "firefox");
@@ -556,9 +570,12 @@ fn slash_prefix_disabled_recent_and_bare_at_prefix_handle_empty_scope() {
     bare.type_text("@");
     assert_prefix_empty(
         &bare,
-        "No matches in Open Windows",
-        "Only open windows were searched for @ queries.",
-        "Esc Clear",
+        PrefixEmptyExpect {
+            heading: "No matches in Open Windows",
+            footer: "Open Windows · 0",
+            detail: "Only open windows were searched for @ queries.",
+            hint: "Esc Clear",
+        },
     );
     assert!(!has_key(
         &visible_elements(&bare),
