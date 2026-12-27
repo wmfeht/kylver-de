@@ -15,7 +15,7 @@
 3. **Unscoped DRM handles & colliding connector names:** `DrmRuntime` (`crates/kylver-compositor/src/backend/drm/runtime.rs`) keys `crtc_to_output` by raw `crtc::Handle`, shares one `GbmFramebufferExporter` and `ClientFramebufferCache`, and assumes connector names (`HDMI-A-1`, `DP-1`) are globally unique. DRM handles and connector names are only unique per DRM device.
 4. **No cross-GPU presentation path:** `kylver-gpu` compositing renders directly into a `GbmBuffer` swapchain imported into `VulkanHostContext`. Secondary GPUs—especially `nvidia-drm`—often cannot directly scan out tiled or foreign-device buffers from an Intel/AMD render GPU, and require explicit cross-GPU staging, synchronization, and fallback handling.
 5. **Default-only `zwp_linux_dmabuf_feedback_v1`:** `crates/kylver-compositor/src/syncobj/dmabuf.rs` advertises a single default feedback table targeting the primary GPU. Fullscreen offloaded dGPU applications (`prime-run` / `__NV_PRIME_RENDER_OFFLOAD=1` / `DRI_PRIME=1`) running on a dGPU-attached monitor cannot negotiate native VRAM buffers for zero-copy Direct Scanout, and `DmabufHandler::dmabuf_imported` (`crates/kylver-compositor/src/state/wayland_compositor.rs`) accepts buffers without checking cross-GPU compatibility.
-6. **Optimus power hygiene (RTD3 `D3cold`):** Keeping a `VkDevice`, `GbmDevice`, or active DRM master open on an idle NVIDIA dGPU—or blindly probing `/dev/nvidia0` (e.g., `crates/kylver-compositor/src/capture/recording/ffmpeg.rs`)—prevents PCIe runtime power management from entering `D3cold` and drains laptop batteries.
+6. **Optimus power hygiene (RTD3 `D3cold`):** Keeping a `VkDevice`, `GbmDevice`, or active DRM master open on an idle NVIDIA dGPU—or blindly probing `/dev/nvidia0` or hardcoded `/dev/dri/renderD128` (e.g., `crates/kylver-compositor/src/capture/recording/ffmpeg.rs`)—prevents PCIe runtime power management from entering `D3cold` (or picks the wrong VAAPI device) and drains laptop batteries.
 
 This document specifies a clean, Vulkan-native multi-GPU architecture tailored to `kylver-de`'s single-pass `VulkanHostContext` and pure-core layering.
 
@@ -70,8 +70,8 @@ Replace the single-GPU fields on `DrmRuntime` (`crates/kylver-compositor/src/bac
 ```rust
 pub(super) struct DrmRuntime {
     // Primary compositing GPU (owns VulkanHostContext, SceneCompositor, MemfdPanelHost, ExplicitSyncPool).
-    pub(super) primary_gpu: DrmNode,
-    pub(super) primary_render_node: DrmNode,
+    pub(super) primary_node: DrmNode,
+    pub(super) render_node: DrmNode,
 
     // All discovered DRM cards on the seat (active or dormant).
     pub(super) gpus: BTreeMap<DrmNode, DrmGpuSlot>,
@@ -114,12 +114,12 @@ pub(super) struct ActiveDrmGpu {
     pub(super) drm_fd: DrmDeviceFd,
     pub(super) notifier_token: Option<RegistrationToken>,
     pub(super) async_flip_caps: DrmAsyncFlipCaps,
-    pub(super) presentation_clk_id: u32,
+    pub(super) presentation_clk_id: u32, // net-new per-GPU clock ID (currently only stored via state.set_presentation_clock_id)
     pub(super) empty_since: Option<Instant>,
 }
 ```
 
-Every `DrmOutputSlot` adds `pub(super) gpu_node: DrmNode` and its per-output cross-GPU presentation backing (when `slot.gpu_node != rt.primary_gpu`). Existing per-output controllers (`hw_cursor`, `ctm`, `gamma`, `content_type`, `dpms_prop`, `vrr`, `hdr`, `gbm_swapchain`, `cpu_dumb_ring`) already live on `DrmOutputSlot` and simply resolve their owning `ActiveDrmGpu` via `rt.gpu_active(slot.gpu_node)`.
+Every `DrmOutputSlot` adds `pub(super) gpu_node: DrmNode` and its per-output cross-GPU presentation backing (when `slot.gpu_node != rt.primary_node`), and changes `gbm_swapchain` to `Option<Swapchain<GbmAllocator<DrmDeviceFd>>>` (matching `OutputSlotDevices.gbm: Option<&GbmDevice<DrmDeviceFd>>` in `outputs_reconcile.rs` so dumb-only devices skip `GbmAllocator::new`). Existing per-output controllers (`hw_cursor`, `ctm`, `gamma`, `content_type`, `dpms_prop`, `vrr`, `hdr`, `gbm_swapchain`, `cpu_dumb_ring`) already live on `DrmOutputSlot` and simply resolve their owning `ActiveDrmGpu` via `rt.gpu_active(slot.gpu_node)`.
 
 ### 2.2 Per-GPU Scoping Invariants
 
@@ -127,14 +127,14 @@ Every `DrmOutputSlot` adds `pub(super) gpu_node: DrmNode` and its per-output cro
   - `crtc_to_output` is keyed by `(DrmNode, crtc::Handle)`.
   - `handle_drm_vblank(rt, gpu_node, crtc, meta)` binds the `DrmNode` into each `DrmDeviceNotifier`'s calloop closure so VBlank events from `card0` and `card1` never collide.
   - `client_fb_cache` and `overlay_fb_cache` live per `ActiveDrmGpu` because KMS framebuffer handles belong to a single DRM FD.
-- **Atomic `TEST_ONLY` validation (`backend/drm/hdr/validator.rs`):** Group pending output changes by `gpu_node` and validate each GPU's atomic commit independently against that GPU's `DrmDeviceFd` and `GbmDevice` (Linux KMS atomic commits cannot span multiple DRM devices).
+- **Atomic `TEST_ONLY` validation (`backend/drm/hdr/validator.rs`, `startup.rs`):** Key `DrmValidatorSnapshot` per `DrmNode` (holding per-GPU `is_atomic`, `DrmDeviceFd`, and `Option<GbmDevice<DrmDeviceFd>>` rather than capturing a single `rt.drm_fd`/`rt.gbm` by value in `build_drm_output_validator` and `set_hdr_capability_resolver`). Group pending output changes by `gpu_node` and validate each GPU's atomic commit independently against that GPU's `DrmDeviceFd` and `Option<GbmDevice<DrmDeviceFd>>` (Linux KMS atomic commits cannot span multiple DRM devices).
 - **Presentation clock ID:** `wp_presentation` exposes one `clk_id` per display. Use the primary GPU's clock (almost universally `CLOCK_MONOTONIC` on Linux DRM); if a secondary GPU reports a different clock, convert or fall back to monotonic `Instant` timestamps for that output's `DrmVBlankSample`.
 
 ### 2.3 Connector Name Collisions & `MonitorIdentity`
 
 Two GPUs frequently expose identical DRM connector names (e.g., `HDMI-A-1` on both `card0` and `card1`).
 
-- **Layer-0 `MonitorIdentity` (`crates/kylver-tokens/src/monitor.rs`):** Add optional `gpu_pci_slot: Option<String>` (e.g., `"0000:01:00.0"`) alongside `connector_name`.
+- **Layer-0 `MonitorIdentity` (`crates/kylver-tokens/src/monitor.rs`):** Add optional `gpu_pci_slot: Option<String>` (e.g., `"0000:01:00.0"`) alongside `connector_name`, updating existing `MonitorIdentity` struct literals that omit `..Default::default()` (e.g., `connectors.rs`). Update `kylver-core::monitor_identity::{select_unique_key, guard_empty_edid}` so Tier 4 differentiates connectors across GPUs using `gpu_pci_slot` (encoding the qualified connector name in `MonitorKey::ConnectorName` when two GPUs share a connector name).
 - **Canonical output name rule:**
   - When a connector name is unique across all connected outputs on all GPUs, keep the familiar short name (`HDMI-A-1`, `eDP-1`) for zero churn on single-GPU and non-colliding Optimus setups.
   - When two GPUs expose the same connector name simultaneously, qualify the secondary GPU's output name deterministically using its card/PCI suffix (e.g., `HDMI-A-1@card1` or `HDMI-A-1 (pci-0000:01:00.0)` in `OutputSummary.description`, with a unique `OutputSummary.name` key) and feed `gpu_pci_slot` into Tier 4 of the [Multi-Monitor Identity Cascade](./multi-monitor-identity-and-topology.md#21-four-tier-uniqueness-gated-cascade) so identical serial-less displays on different GPUs never alias.
@@ -162,7 +162,7 @@ Replace `discover_primary_gpu` (`crates/kylver-compositor/src/backend/drm/connec
 
 ### 3.2 Pure Primary Render GPU Selection Cascade
 
-Classify each `GpuCandidate` from sysfs alone into `GpuClass` (`Integrated`, `Discrete`, `Virtual`, `DumbOnly`, `Stub`) using `(driver, vendor_id, pci_class, boot_vga, render_node.is_some())`, then run `select_primary_render_gpu(candidates: &[GpuCandidate], policy: &GpuSelectionPolicy) -> Option<DrmNode>` as a pure function in Layer 0 (`kylver-core`) or a pure module in `kylver-compositor`:
+Classify each `GpuCandidate` from sysfs alone into `GpuClass` (`Integrated`, `Discrete`, `Virtual`, `DumbOnly`, `Stub`) using `(driver, vendor_id, pci_class, boot_vga, render_node.is_some())`, then run `select_primary_render_gpu(candidates: &[GpuCandidate], policy: &GpuSelectionPolicy) -> Option<usize>` as a pure function in Layer 0 (`kylver-core`, zero Smithay dependencies per `deny.toml` and `docs/architecture/workspace.md`). It returns the chosen index into `candidates`, and `kylver-compositor` resolves that candidate to its `DrmNode`:
 
 1. **Filter stub devices:** Exclude `simpledrm` (and `vesafb`/`efifb`) whenever at least one real hardware KMS card exists.
 2. **Explicit user override:** Match `primary` from CLI `--primary-gpu` > env `KYLVER_PRIMARY_GPU` / first entry of `KYLVER_DRM_DEVICES` > `[gpu]` in `~/.config/kylver/monitors.toml` (accepting PCI bus ID `0000:00:02.0`, `/dev/dri/by-path/...`, `/dev/dri/cardX`, or role aliases `igpu` / `dgpu`). Log a warning and fall through only if the requested GPU is absent or cannot initialize.
@@ -178,12 +178,12 @@ Update `crates/kylver-gpu/src/device/adapter.rs`:
 - Add `VulkanAdapterPolicy`:
   - `ExactDrmNode(DrmNodeId)` — required when opening a secondary `VulkanTransferContext` (never silently fall back to a different GPU!).
   - `PreferDrmNode { target: DrmNodeId, prefer_integrated_fallback: bool }` — used by primary `VulkanHostContext::new_for_drm_node`, logging a warning if `VK_EXT_physical_device_drm` fails to match.
-- Change default tie-breaking priority in `adapter_device_type_priority` when unpinned (e.g., nested mode or unmatched fallback): prefer `IntegratedGpu` before `DiscreteGpu` so unpinned compositor runs do not needlessly wake a sleeping NVIDIA dGPU.
+- Change default tie-breaking priority in `adapter_device_type_priority` when unpinned (e.g., nested mode or unmatched fallback): prefer `IntegratedGpu` before `DiscreteGpu` so unpinned compositor runs do not needlessly wake a sleeping NVIDIA dGPU. Update the existing `adapter.rs` unit tests that currently assert `DiscreteGpu` wins unpinned/fallback selection.
 - Keep Vulkan initialization strictly scoped to the selected primary GPU at startup (never enumerating or opening secondary GPUs during `discover_seat_gpus`).
 
 ### 3.4 User Configuration Schema (`[gpu]` in `~/.config/kylver/monitors.toml`)
 
-Embed a Layer-0 `GpuConfig` struct (`crates/kylver-tokens/src/gpu.rs`) as an optional `[gpu]` section inside `~/.config/kylver/monitors.toml` (omitted when default via `#[serde(default, skip_serializing_if = "GpuConfig::is_default")]`), optionally overridden by CLI flags (`--primary-gpu`, `--drm-devices`) and environment variables (`KYLVER_PRIMARY_GPU`, `KYLVER_DRM_DEVICES`):
+Embed a Layer-0 `GpuConfig` struct (`crates/kylver-tokens/src/gpu.rs`) as an optional `[gpu]` section inside `~/.config/kylver/monitors.toml` via `MonitorsFile` (`crates/kylver-compositor/src/monitors.rs`, adding `#[serde(default, skip_serializing_if = "GpuConfig::is_default")] pub gpu: GpuConfig` so saving display layouts preserves `[gpu]` and omits it when default), optionally overridden by CLI flags (`--primary-gpu`, `--drm-devices`) and environment variables (`KYLVER_PRIMARY_GPU`, `KYLVER_DRM_DEVICES`):
 
 ```toml
 [gpu]
@@ -206,15 +206,15 @@ allow_dormant_secondary = true
 dormant_teardown_delay_ms = 5000
 ```
 
-**Single-GPU UI invisibility rule:** In `kylver-settings` (Displays page), render the dedicated **Graphics / Multi-GPU** section (primary GPU selector, secondary presentation mode, dormant secondary toggle, and per-GPU status) **only when `CompositorSnapshot.gpus.len() > 1`**. On single-GPU systems the section stays completely hidden so there is zero UI clutter.
+**Single-GPU UI invisibility rule:** Extend `DisplaysSnapshot` (`crates/kylver-settings/src/host/snapshots.rs`, populated in `host/live/displays.rs` and `InMemorySettingsHost`) with `gpus: Vec<GpuSummary>` and `gpu_config: GpuConfig`, and add a `ControlRequest::SetGpuConfig` (or atomic `monitors.toml` update via the live host) persistence path. In `kylver-settings` (`pages/displays.rs`, wired through `append_core_sections` and `search_hits`), render the dedicated **Graphics / Multi-GPU** section (primary GPU selector, secondary presentation mode, dormant secondary toggle, and per-GPU status) **only when `DisplaysSnapshot.gpus.len() > 1`**. On single-GPU systems the section stays completely hidden so there is zero UI clutter.
 
 ---
 
 ## 4. Cross-GPU Presentation Pipeline (Optimus & Secondary GPUs)
 
-When `slot.gpu_node == rt.primary_gpu`, rendering uses the existing zero-copy local path (`gbm_swapchain` -> `ScanoutSwapchain` -> `SceneCompositor` -> KMS flip) with zero overhead.
+When `slot.gpu_node == rt.primary_node`, rendering uses the existing zero-copy local path (`gbm_swapchain` -> `ScanoutSwapchain` -> `SceneCompositor` -> KMS flip) with zero overhead.
 
-When `slot.gpu_node != rt.primary_gpu` (e.g., Intel iGPU `R` compositing for a monitor attached to NVIDIA dGPU `D`), `ActiveDrmGpu` selects one of three presentation tiers via a one-time probe per `(R, D)` pair (cached on `ActiveDrmGpu` and re-probed only on `GPU_LOST` or format-polarity change):
+When `slot.gpu_node != rt.primary_node` (e.g., Intel iGPU `R` compositing for a monitor attached to NVIDIA dGPU `D`), `ActiveDrmGpu` selects one of three presentation tiers via a one-time probe per `(R, D)` pair (cached on `ActiveDrmGpu` and re-probed only on `GPU_LOST` or format-polarity change):
 
 ```mermaid
 flowchart TD
@@ -247,12 +247,12 @@ This is the workhorse path for **Intel/AMD iGPU + NVIDIA dGPU Optimus** setups w
 Instead of opening a second `wgpu::Device` or Rune instance—or sharing Rune's `VkInstance`—`kylver-gpu` exposes a tiny, `ash`-only **`VulkanTransferContext`** bound strictly to `D`'s `DrmNodeId`:
 
 - **Dedicated lazy `VkInstance` (eGPU hotplug & RTD3 isolation):** `VulkanTransferContext` creates its **own** `ash::Entry` + `ash::Instance` lazily when a secondary GPU wakes into `Active` (and selects `Tier 2: GpuBlit`), and destroys both `ash::Device` and `ash::Instance` when `D` returns to `Dormant` or is removed. Because Vulkan caches physical devices at `VkInstance` creation time, a dedicated instance guarantees hotplugged Thunderbolt eGPUs appear immediately in `vkEnumeratePhysicalDevices` and unplug/replug cycles never leave stale PCI state inside Rune's shared `VkInstance`. All instance/device creation and teardown still acquire `VULKAN_INIT_LOCK` (guarding against the NVIDIA `vkDestroyDevice` / pipeline creation race documented in `crates/kylver-gpu/src/device.rs`).
-- **Zero `wgpu` / zero Rune overhead:** Opens a minimal `ash::Device` matched via `VK_EXT_physical_device_drm` (`VulkanAdapterPolicy::ExactDrmNode`) with a single queue supporting `TRANSFER` (preferring `GRAPHICS | TRANSFER` so `vkCmdBlitImage` is available as a format-conversion fallback) and only the Linux interop extensions (`VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`, `VK_EXT_queue_family_foreign`, `VK_KHR_external_semaphore_fd`, `VK_KHR_external_fence_fd`).
+- **Zero `wgpu` / zero Rune overhead:** Opens a minimal `ash::Device` matched via `VK_EXT_physical_device_drm` (`VulkanAdapterPolicy::ExactDrmNode`) with a single queue supporting `TRANSFER` (preferring `GRAPHICS | TRANSFER` so `vkCmdBlitImage` is available as a format-conversion fallback) and the Linux interop extensions (reusing `collect_supported_interop_extensions` logic in `crates/kylver-gpu/src/device/extensions.rs`): `VK_EXT_physical_device_drm`, `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`, `VK_KHR_image_format_list` (required alongside `VK_EXT_image_drm_format_modifier` on VK 1.1), `VK_KHR_queue_family_foreign`, `VK_KHR_external_semaphore_fd`, `VK_KHR_external_fence_fd` (plus `VK_KHR_external_{memory,semaphore,fence}` on pre-1.1).
 - **Two cached buffer sets per secondary output slot:**
-  1. **Render-side staging ring (`CrossGpuStagingRing`, 2–3 slots on `R`):** `R`-allocated `DRM_FORMAT_MOD_LINEAR` exportable DMA-BUF images wrapped as `wgpu::Texture` (`COLOR_ATTACHMENT | TRANSFER_SRC`, extending `DmabufPanelTarget` in `crates/kylver-gpu/src/dmabuf_bridge/panel.rs` to support SDR `BGRA8`/`RGBA8` and HDR10 `XR30`/`AB30`). Allocated in host/GTT-accessible memory with **256-byte-aligned explicit row pitch** (or `D`'s queried linear alignment) so `D` (especially NVIDIA, which rejects Intel ANV's default 64-byte pitch) can import and DMA-read over PCIe. If `R`-allocated linear import still fails during the Tier 2 probe, flip staging allocation to `D`'s host-visible/sysmem heap (exported to `R` as `DRM_FORMAT_MOD_LINEAR`) before falling back to Tier 3 `CpuFallback`.
+  1. **Render-side staging ring (`CrossGpuStagingRing`, 2–3 slots on `R`):** Dedicated `CrossGpuStagingSlot` allocator in `crates/kylver-gpu/src/transfer/` (leaving `DmabufPanelTarget` focused on `MemfdPanelHost`'s `DEVICE_LOCAL` `Rgba8Unorm` path). Reuses `format_table.rs` and `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` view handling from `scanout_target/import.rs` so both SDR `BGRA8`/`RGBA8` and HDR10 `XR30`/`AB30` (`A2B10G10R10`/`A2R10G10B10` with RB-swap handling) work cleanly. Allocated as `R`-owned `DRM_FORMAT_MOD_LINEAR` exportable DMA-BUF images wrapped as `wgpu::Texture` (`COLOR_ATTACHMENT | TRANSFER_SRC`) in host/GTT-accessible memory with **256-byte-aligned explicit row pitch** via `VK_EXT_image_drm_format_modifier` (or `D`'s queried linear alignment) so `D` (especially NVIDIA, which rejects Intel ANV's default 64-byte pitch) can import and DMA-read over PCIe. If `R`-allocated linear import still fails during the Tier 2 probe, flip staging allocation to `D`'s host-visible/sysmem heap (exported to `R` as `DRM_FORMAT_MOD_LINEAR`) before falling back to Tier 3 `CpuFallback`.
   2. **Display-side scanout swapchain (`D`'s `gbm_swapchain`):** Allocated on `D`'s `GbmDevice` with `GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT` using `D`'s **native tiled modifiers** (e.g., `Modifier::Nvidia_16bx2_block_four_gob`) for optimal scanout bandwidth, VRR, and HDR10 support. Each GBM slot's exported DMA-BUF is imported once and cached by `slot_key` (`fb_handle`) inside `VulkanTransferContext` as a `VkImage` (`TRANSFER_DST`), tracking an explicit `initialized: bool` flag and **per-slot damage age** across the swapchain ring.
 - **Per-frame pipelined execution (zero CPU stalls & strict Vulkan safety invariants):**
-  1. **Staging reuse guard (preventing PCIe read/write races):** Before `R` renders frame `N+1` into staging slot `S_i`, `R` MUST confirm `S_i`'s previous `d_done_sync_fd` has already signaled (`poll(0)` ready) **or** import `d_done_sync_fd` into `R`'s `ExplicitSyncPool` as a Vulkan wait semaphore for that frame's `vkQueueSubmit`. Never overwrite `S_i` while a slow PCIe transfer on `D` is still reading it.
+  1. **Staging reuse guard (preventing PCIe read/write races):** Before `R` renders frame `N+1` into staging slot `S_i`, `R` MUST confirm `S_i`'s previous `d_done_sync_fd` has already signaled (`poll(0)` ready — requires adding `rustix = { workspace = true, features = ["event"] }` to `crates/kylver-gpu/Cargo.toml`) **or** import `d_done_sync_fd` into `R`'s `ExplicitSyncPool` as a Vulkan wait semaphore for that frame's `vkQueueSubmit`. Never overwrite `S_i` while a slow PCIe transfer on `D` is still reading it.
   2. `R` runs `SceneCompositor` into `S_i` (with damage tracking preserved on `R`) and exports `r_done_sync_fd` from `R`'s `ExplicitSyncPool`. Client release points (`wp_linux_drm_syncobj_v1`) attach to `r_done_sync_fd` immediately—clients on `R` never wait for `D`'s copy or VBlank.
   3. `D`'s `VulkanTransferContext` submits one pooled command buffer:
      - Wait semaphore: import `r_done_sync_fd` (`VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT`, temporary import).
@@ -293,7 +293,7 @@ In `crates/kylver-compositor/src/syncobj/dmabuf.rs`:
 
 ### 5.2 Per-Surface `zwp_linux_dmabuf_feedback_v1`
 
-Add a pure feedback planner (`plan_surface_dmabuf_feedback`) and per-surface feedback updates in `kylver-compositor` (using Smithay's `DmabufState::surface_feedback` / `SurfaceDmabufFeedback`):
+Add a pure feedback planner (`plan_surface_dmabuf_feedback`) and per-surface feedback updates in `kylver-compositor` (using Smithay 0.7's `SurfaceDmabufFeedbackState::from_states` and `SurfaceDmabufFeedbackState::set_feedback`, which cleanly no-op when a client has not bound `get_surface_feedback`):
 
 | Surface Situation | `main_device` | Preferred Tranches | Effect |
 | --- | --- | --- | --- |
@@ -322,9 +322,9 @@ Some clients either ignore `linux-dmabuf-feedback`, submit legacy implicit-modif
 
 ### 5.4 Capture, ScreenCast & Recording Interplay
 
-- **Zero cross-GPU capture penalty on composited frames:** Because `SceneCompositor` always renders every output's scene on `R`, `kylver-portal` continues allocating capture DMA-BUFs on `R`'s `capture_dmabuf_dev_t` (`crates/kylver-portal/src/dmabuf_pool/descriptor.rs`). Capturing a monitor wired to the NVIDIA dGPU works identically to capturing an iGPU monitor.
+- **Zero cross-GPU capture penalty on composited frames:** Because `SceneCompositor` always renders every output's scene on `R`, `kylver-portal` continues allocating capture DMA-BUFs on `R`'s `capture_dmabuf_dev_t` (advertised from `crates/kylver-compositor/src/state/gpu_resources.rs` and `image_capture/buffer.rs`; `crates/kylver-portal/src/dmabuf_pool/descriptor.rs` resolves the advertised `dev_t` via `resolve_render_node_for_dev_t`). Capturing a monitor wired to the NVIDIA dGPU works identically to capturing an iGPU monitor.
 - **Direct Scanout + Capture:** When `ext-image-copy-capture-v1`, `zwlr_screencopy_v1`, or recording is active on an output owned by `D`, suppress `D`'s per-surface `Scanout` feedback tranche so fullscreen dGPU clients immediately deliver `R`-sampleable buffers to the capture pipeline.
-- **Recording encoder selection (`crates/kylver-compositor/src/capture/recording/ffmpeg.rs`):** Stop probing `/dev/nvidia0` unconditionally when choosing FFmpeg hardware encoders. Prefer VAAPI on `R`'s render node (when `R` is Intel/AMD) and only select `*_nvenc` when `R` is NVIDIA or the user explicitly configures hardware encoder preference—preventing screen recording on battery from waking a sleeping NVIDIA dGPU.
+- **Recording encoder selection (`crates/kylver-compositor/src/capture/recording/ffmpeg.rs`):** Stop probing `/dev/nvidia0` unconditionally and replace all five hardcoded `"/dev/dri/renderD128"` references (VAAPI probing and `-vaapi_device`) with `R`'s actual render node path. Prefer VAAPI on `R`'s render node (when `R` is Intel/AMD) and only select `*_nvenc` when `R` is NVIDIA or the user explicitly configures hardware encoder preference—preventing screen recording on battery from waking a sleeping NVIDIA dGPU.
 
 ---
 
@@ -365,7 +365,7 @@ On an Optimus laptop with nothing plugged into the NVIDIA HDMI/USB-C ports:
 
 Outside the compositor GPU core (in `kylver-shell-core` / `kylver-shell-ui` / `kylver-services` / `kylverctl`), expose discrete-GPU offload launching when multiple render-capable GPUs are present (`gpus.len() > 1`):
 
-- Parse the Freedesktop Desktop Entry key `PrefersNonDefaultGPU=true` in the app catalog and show a "Launch on Discrete GPU" action in the launcher context menu (hidden on single-GPU systems) alongside `kylverctl launch --gpu dgpu`.
+- Parse the Freedesktop Desktop Entry key `PrefersNonDefaultGPU=true` (net-new `prefers_non_default_gpu` field on `DesktopEntry` / `DesktopApp` in `crates/kylver-services/src/launcher/apps.rs`) and show a "Launch on Discrete GPU" action in the launcher context menu (hidden on single-GPU systems) alongside a net-new `kylverctl launch --gpu dgpu` subcommand (`Command::Launch` in `crates/kylverctl/src/cli.rs`).
 - Inject vendor-appropriate offload environment variables for the detected non-primary GPU:
   - NVIDIA dGPU: `__NV_PRIME_RENDER_OFFLOAD=1`, `__GLX_VENDOR_LIBRARY_NAME=nvidia`, `__VK_LAYER_NV_optimus=NVIDIA_only`, `__NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0`.
   - Mesa dGPU (AMD/Intel): `DRI_PRIME=pci-0000_01_00_0` (using the exact PCI bus ID of the secondary GPU rather than ambiguous `DRI_PRIME=1`).
@@ -376,7 +376,7 @@ Outside the compositor GPU core (in `kylver-shell-core` / `kylver-shell-ui` / `k
 
 ### 7.1 `kylver-protocol` & `kylverctl status`
 
-Extend `CompositorSnapshot` (`crates/kylver-protocol/src/ipc.rs`) with a `gpus: Vec<GpuSummary>` field and add `gpu_pci_slot: Option<String>` to `OutputSummary`:
+Extend `CompositorSnapshot` (`crates/kylver-protocol/src/ipc.rs`) with a `gpus: Vec<GpuSummary>` field and add `gpu_pci_slot: Option<String>` and `direct_scanout_hits: u64` (cumulative count for telemetry and Direct Scanout verification) to `OutputSummary`:
 
 ```rust
 pub struct GpuSummary {
@@ -394,7 +394,7 @@ pub struct GpuSummary {
 
 ### 7.2 `kylverctl doctor` Multi-GPU & NVIDIA Checks
 
-Extend `crates/kylverctl/src/doctor/hardware_seat.rs` with actionable, hermetic (sysfs-injectable) checks:
+Extend `crates/kylverctl/src/doctor/hardware_seat.rs` with actionable, hermetic (sysfs-injectable) checks by adding `pub sys_dir: PathBuf` (defaulting to `/sys`) to `DoctorContext` in `crates/kylverctl/src/doctor.rs` (updating test fixtures in `doctor/tests.rs` and `tests/mod.rs`):
 
 1. **`hardware_seat.nvidia_modeset`:** When `nvidia-drm` is loaded (`/sys/module/nvidia_drm` exists), verify `/sys/module/nvidia_drm/parameters/modeset` reads `Y` (or `1`). On `N`/`0`, emit `CheckStatus::Fail` with remediation (`nvidia-drm.modeset=1` kernel parameter / modprobe config).
 2. **`hardware_seat.multi_gpu_topology`:** Report every detected DRM card (`cardX` -> `renderDY`, PCI bus ID, driver, `boot_vga`, PCIe `power/runtime_status` such as `suspended` vs `active`, and `/sys/class/drm/cardX/device/power_state` showing `D0` vs `D3cold` directly), and flag missing Vulkan ICDs for any present hardware vendor (e.g., Intel card present without `vulkan-intel`, or NVIDIA card present without `nvidia-utils`).
@@ -409,11 +409,11 @@ Each deliverable below can land, compile, and pass `mise run check` independentl
 
 | Order | Deliverable | Primary Crates / Files |
 | --- | --- | --- |
-| 1 | **Layer-0 GPU Policy, Identity & Adapter Selection** — `GpuConfig` (`[gpu]` section in `monitors.toml`, omitted when default), CLI/env overrides (`--primary-gpu`, `--drm-devices`, `KYLVER_PRIMARY_GPU`, `KYLVER_DRM_DEVICES`), `MonitorIdentity.gpu_pci_slot`, zero-Vulkan sysfs `discover_seat_gpus` + pure `select_primary_render_gpu` cascade, `VulkanAdapterPolicy`, and `kylverctl doctor` multi-GPU / `nvidia-drm.modeset=1` / `power_state` / `fbdev` checks. | `crates/kylver-tokens/`, `crates/kylver-core/`, `crates/kylver-gpu/src/device/`, `crates/kylver/`, `crates/kylverctl/src/doctor/` |
-| 2 | **Multi-DRM-Device `DrmRuntime` & Hotplug Lifecycle** — Refactor `DrmRuntime` to `gpus: BTreeMap<DrmNode, DrmGpuSlot>`, scope `crtc_to_output` by `(DrmNode, crtc::Handle)`, per-GPU `client_fb_cache` / `overlay_fb_cache` / `exporter`, per-GPU `TEST_ONLY` validation in `hdr/validator.rs`, full `UdevEvent::{Added,Changed,Removed}` support, `Dormant` RTD3 lifecycle + `non-desktop` HMD guard + debounce teardown, VT pause/activate with forced KMS reprobe on active secondary GPUs, and `CpuFallback` presentation on secondary GPUs (immediately making secondary-GPU monitors & DisplayLink work end-to-end). | `crates/kylver-compositor/src/backend/drm/{runtime,startup,connectors,session_events,outputs_reconcile,output_changes,render,direct_scanout,dpms_lid,gamma,cursor_sync,hdr/validator}.rs` |
-| 3 | **Cross-GPU Zero-Copy & `VulkanTransferContext` (`GpuBlit`)** — Add `CrossGpuStagingRing` (256-byte linear pitch alignment + `D`-heap fallback) and quarantined `ash`-only `VulkanTransferContext` with its own lazy dedicated `VkInstance` (serialized under `VULKAN_INIT_LOCK`) in `kylver-gpu`, per-`(R, D)` tier probing (`ZeroCopy` -> `GpuBlit` -> `CpuFallback`), `GENERAL` layout + per-slot buffer age damage tracking, exact 10-bit fourcc matching (`XR30`/`AB30`) with `vkCmdBlitImage` fallback, `d_done_sync_fd` wait guard before `S_i` reuse, explicit `sync_file` chaining into `D`'s `IN_FENCE_FD`, and isolated secondary-GPU `DEVICE_LOST` recovery. | `crates/kylver-gpu/src/{transfer/,dmabuf_bridge/,device.rs}`, `crates/kylver-compositor/src/backend/drm/{render_composited,buffers,formats,render}.rs` |
-| 4 | **Per-Surface `zwp_linux_dmabuf_feedback_v1` & Direct Scanout on Secondary GPUs** — Dynamic per-surface scanout tranches targeting `D.render_node` for fullscreen surfaces on secondary GPUs (with overlay promotion + Tranche-0 preservation during transient OSDs and capture suppression), `PresentedBuffer::DirectScanout` release-sync lifetime & teardown drain fix, `DRM_FORMAT_MOD_INVALID`-preserving validation + synced `copy_foreign_client_to_linear` fallback in `DmabufHandler`, and power-aware FFmpeg encoder selection. | `crates/kylver-compositor/src/{syncobj/dmabuf.rs,state/gpu_resources.rs,state/wayland_compositor.rs,backend/drm/direct_scanout.rs,capture/recording/ffmpeg.rs}` |
-| 5 | **Telemetry, Settings Section & Discrete-GPU App Offload UX** — Add `GpuSummary` to `CompositorSnapshot`, surface GPU topology in `kylverctl status`, add the `[gpu]` section on the `kylver-settings` Displays page (hidden unless `gpus.len() > 1`), and support `PrefersNonDefaultGPU=true` / "Launch on Discrete GPU" offload env injection (also gated on multi-GPU detection). | `crates/kylver-protocol/`, `crates/kylverctl/`, `crates/kylver-shell-core/`, `crates/kylver-shell-ui/`, `crates/kylver-settings/` |
+| 1 | **Layer-0 GPU Policy, Identity & Adapter Selection** — `GpuConfig` (`[gpu]` section in `monitors.toml` via `MonitorsFile`, omitted when default), CLI/env overrides (`--primary-gpu`, `--drm-devices`, `KYLVER_PRIMARY_GPU`, `KYLVER_DRM_DEVICES`), `MonitorIdentity.gpu_pci_slot` (plus `select_unique_key` / `guard_empty_edid` updates), zero-Vulkan sysfs `discover_seat_gpus` + pure `select_primary_render_gpu -> Option<usize>` cascade, `VulkanAdapterPolicy` (plus `adapter.rs` test updates), and `kylverctl doctor` multi-GPU / `nvidia-drm.modeset=1` / `power_state` / `fbdev` checks (with injectable `DoctorContext.sys_dir`). | `crates/kylver-tokens/`, `crates/kylver-core/`, `crates/kylver-gpu/src/device/`, `crates/kylver-compositor/src/monitors.rs`, `crates/kylver/`, `crates/kylverctl/src/doctor/` |
+| 2 | **Multi-DRM-Device `DrmRuntime` & Hotplug Lifecycle** — Refactor `DrmRuntime` to `gpus: BTreeMap<DrmNode, DrmGpuSlot>`, make `DrmOutputSlot.gbm_swapchain` and `OutputSlotDevices.gbm` optional, scope `crtc_to_output` by `(DrmNode, crtc::Handle)`, per-GPU `client_fb_cache` / `overlay_fb_cache` / `exporter`, per-`DrmNode` `DrmValidatorSnapshot` and `set_hdr_capability_resolver`, full `UdevEvent::{Added,Changed,Removed}` support, `Dormant` RTD3 lifecycle + `non-desktop` HMD guard + debounce teardown, VT pause/activate with forced KMS reprobe on active secondary GPUs, and `CpuFallback` presentation on secondary GPUs (immediately making secondary-GPU monitors & DisplayLink work end-to-end). | `crates/kylver-compositor/src/backend/drm/{runtime,startup,connectors,session_events,outputs_reconcile,output_changes,render,render_cpu,direct_scanout,dpms_lid,gamma,cursor_sync,input,hdr/validator,hdr/commit}.rs` |
+| 3 | **Cross-GPU Zero-Copy & `VulkanTransferContext` (`GpuBlit`)** — Add `CrossGpuStagingRing` (dedicated `CrossGpuStagingSlot` allocator in `transfer/` with 256-byte linear pitch alignment, `MUTABLE_FORMAT` HDR10 `XR30`/`AB30` views, and `D`-heap fallback) and quarantined `ash`-only `VulkanTransferContext` with its own lazy dedicated `VkInstance` (serialized under `VULKAN_INIT_LOCK`, `rustix` `"event"` feature in `kylver-gpu/Cargo.toml`, `VK_EXT_physical_device_drm` + conditional `VK_KHR_image_format_list`) in `kylver-gpu`, per-`(R, D)` tier probing (`ZeroCopy` -> `GpuBlit` -> `CpuFallback`), `GENERAL` layout + per-slot buffer age damage tracking, exact 10-bit fourcc matching (`XR30`/`AB30`) with `vkCmdBlitImage` fallback, `d_done_sync_fd` wait guard before `S_i` reuse, explicit `sync_file` chaining into `D`'s `IN_FENCE_FD`, and isolated secondary-GPU `DEVICE_LOST` recovery. | `crates/kylver-gpu/{Cargo.toml,src/transfer/,src/dmabuf_bridge/,src/device.rs}`, `crates/kylver-compositor/src/backend/drm/{render_composited,buffers,formats,render}.rs` |
+| 4 | **Per-Surface `zwp_linux_dmabuf_feedback_v1` & Direct Scanout on Secondary GPUs** — Dynamic per-surface scanout tranches targeting `D.render_node` via `SurfaceDmabufFeedbackState::from_states` / `set_feedback` for fullscreen surfaces on secondary GPUs (with overlay promotion + Tranche-0 preservation during transient OSDs and capture suppression), `PresentedBuffer::DirectScanout` release-sync lifetime & teardown drain fix, `DRM_FORMAT_MOD_INVALID`-preserving validation + synced `copy_foreign_client_to_linear` fallback in `DmabufHandler`, and power-aware FFmpeg encoder selection (replacing `/dev/nvidia0` probing and hardcoded `/dev/dri/renderD128`). | `crates/kylver-compositor/src/{syncobj/dmabuf.rs,state/gpu_resources.rs,state/wayland_compositor.rs,backend/drm/direct_scanout.rs,capture/recording/ffmpeg.rs}` |
+| 5 | **Telemetry, Settings Section & Discrete-GPU App Offload UX** — Add `GpuSummary` to `CompositorSnapshot` / `DisplaysSnapshot` and `gpu_pci_slot` + `direct_scanout_hits` to `OutputSummary`, surface GPU topology in `kylverctl status`, add the `[gpu]` section on the `kylver-settings` Displays page (`append_core_sections` + `search_hits`, hidden unless `DisplaysSnapshot.gpus.len() > 1`, persisted via `ControlRequest::SetGpuConfig` or atomic `monitors.toml` write), and support `PrefersNonDefaultGPU=true` / `kylverctl launch --gpu dgpu` offload env injection (also gated on multi-GPU detection). | `crates/kylver-protocol/`, `crates/kylverctl/`, `crates/kylver-services/src/launcher/`, `crates/kylver-shell-core/`, `crates/kylver-shell-ui/`, `crates/kylver-settings/` |
 
 ### Layering & `unsafe` Invariants
 
@@ -447,7 +447,7 @@ Each deliverable below can land, compile, and pass `mise run check` independentl
    - Per-surface `DmabufFeedback` planner & import tests: fullscreen on `D` emits `D.render_node` `Scanout` tranche + `R.render_node` linear fallback; transient OSD tries hardware overlay promotion first or keeps Tranche 0 alive via synced `copy_foreign_client_to_linear`; activating capture or leaving fullscreen revokes `D`'s tranche; `DmabufHandler::dmabuf_imported` continues accepting `DRM_FORMAT_MOD_INVALID`.
 4. **`kylverctl doctor` & `kylver-settings` UI visibility tests (`crates/kylverctl/src/doctor/`, `crates/kylver-settings/tests/`):**
    - Mocked sysfs trees covering `nvidia-drm.modeset=N` (Fail + remediation), `nvidia-drm.modeset=Y` (Pass), NVIDIA driver `< 555` (Warn), Optimus `i915` + `nvidia-drm` topology reporting (`power/runtime_status` + `power_state` `D0`/`D3cold`), secondary card `fbdev`/`fbcon` (`hardware_seat.secondary_fbdev`) warnings, and missing vendor Vulkan ICD detection.
-   - Headless settings UI tests verifying the Graphics / Multi-GPU section is completely hidden when `snapshot.gpus.len() <= 1` and rendered with `[gpu]` controls when `snapshot.gpus.len() > 1`, and that `monitors.toml` omits `[gpu]` when all fields are default.
+   - Headless settings UI tests verifying the Graphics / Multi-GPU section is completely hidden when `DisplaysSnapshot.gpus.len() <= 1` and rendered with `[gpu]` controls when `DisplaysSnapshot.gpus.len() > 1`, and that `monitors.toml` omits `[gpu]` when all fields are default.
 
 ### Bare-Metal Optimus Hardware Validation Checklist
 
