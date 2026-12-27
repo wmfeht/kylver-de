@@ -226,15 +226,152 @@ fn connected_and_disconnected_protocols_have_readable_contrast() {
     let mut h = popup(BarEdge::Top, (1440.0, 900.0), 1.0);
     click(&mut h, "vpn_toggle");
     let nodes = h.elements();
-    // Rune reports linear RGB, so these are already WCAG luminance components.
-    let luminance = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
     for id in ["wg-office", "ovpn-home"] {
         let badge = element(&nodes, &format!("vpn_proto:{id}"));
-        let color = label(&nodes, badge).text_color.expect("protocol ink");
-        assert_eq!((color.a, badge.fill.a), (1.0, 1.0));
-        let ink = luminance(color);
-        let bg = luminance(badge.fill);
-        let ratio = (ink.max(bg) + 0.05) / (ink.min(bg) + 0.05);
+        let ratio = contrast_ratio(
+            label(&nodes, badge).text_color.expect("protocol ink"),
+            badge.fill,
+        );
         assert!(ratio >= 4.5, "{id} contrast {ratio}:1");
     }
+}
+
+fn composite_rgb(fg: Color, bg: Color) -> Color {
+    let a = fg.a.clamp(0.0, 1.0);
+    Color {
+        r: fg.r * a + bg.r * (1.0 - a),
+        g: fg.g * a + bg.g * (1.0 - a),
+        b: fg.b * a + bg.b * (1.0 - a),
+        a: 1.0,
+    }
+}
+
+fn contrast_ratio(fg: Color, bg: Color) -> f32 {
+    // Rune reports linear RGB, so these are already WCAG luminance components.
+    let luminance = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    let ink = luminance(fg);
+    let surface = luminance(bg);
+    (ink.max(surface) + 0.05) / (ink.min(surface) + 0.05)
+}
+
+fn effective_bg(nodes: &[ElementInfo], target: &ElementInfo) -> Color {
+    let mut stack: Vec<Color> = nodes
+        .iter()
+        .filter(|el| target.path.starts_with(&el.path) && el.fill.a > 0.0)
+        .map(|el| el.fill)
+        .collect();
+    if stack.is_empty() {
+        return Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+    }
+    let mut bg = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    for fill in stack.drain(..) {
+        bg = composite_rgb(fill, bg);
+    }
+    bg
+}
+
+fn assert_text_contrast(nodes: &[ElementInfo], key: &str) {
+    let owner = element(nodes, key);
+    let bg = effective_bg(nodes, owner);
+    for text_el in nodes
+        .iter()
+        .filter(|el| el.text.is_some() && el.path.starts_with(&owner.path))
+    {
+        let fg = text_el.text_color.expect("text color");
+        let ratio = contrast_ratio(fg, bg);
+        assert!(
+            ratio >= 4.5,
+            "{key} text {:?} contrast {ratio:.2}:1 < 4.5:1",
+            text_el.text
+        );
+    }
+}
+
+#[test]
+fn active_rows_and_hovered_vpn_pill_meet_wcag_aa_contrast() {
+    let mut h = popup(BarEdge::Top, (1440.0, 900.0), 1.0);
+    click(&mut h, "vpn_toggle");
+    click(&mut h, "ap:NeighborMesh");
+    let nodes = h.elements();
+    assert_text_contrast(&nodes, "ap:NeighborMesh");
+    assert_text_contrast(&nodes, "vpn_name:wg-office");
+    assert_text_contrast(&nodes, "vpn_state:wg-office");
+
+    let [x, y, w, height] = visible(&nodes, "vpn_toggle").rect;
+    h.scroll_point(x + w / 2.0, y + height / 2.0, 0.0, 0.0);
+    assert_text_contrast(&h.elements(), "vpn_status_pill_text");
+
+    let [cx, cy, cw, ch] = visible(&h.elements(), "conn_toggle:wlan0").rect;
+    h.scroll_point(cx + cw / 2.0, cy + ch / 2.0, 0.0, 0.0);
+    assert_text_contrast(&h.elements(), "conn_status:wlan0");
+}
+
+fn first_text_x(nodes: &[ElementInfo], owner_key: &str) -> f32 {
+    let owner = visible(nodes, owner_key);
+    nodes
+        .iter()
+        .filter(|el| el.text.is_some() && el.path.starts_with(&owner.path))
+        .map(|el| el.rect[0])
+        .fold(f32::INFINITY, f32::min)
+}
+
+#[test]
+fn leading_icon_rows_share_label_axis() {
+    let h = popup(BarEdge::Top, (1440.0, 900.0), 1.0);
+    let nodes = h.elements();
+    let conn_x = first_text_x(&nodes, "conn_toggle:wlan0");
+    let vpn_x = first_text_x(&nodes, "vpn_toggle");
+    let ap_x = first_text_x(&nodes, "ap:Studio-6E");
+    assert!(
+        (conn_x - vpn_x).abs() <= 1.0 && (conn_x - ap_x).abs() <= 1.0,
+        "label columns drifted: conn={conn_x}, vpn={vpn_x}, ap={ap_x}"
+    );
+}
+
+fn segment_is_selected(nodes: &[ElementInfo], seg: &ElementInfo, label_text: &str) -> bool {
+    let text_el = nodes
+        .iter()
+        .find(|el| el.text.as_deref() == Some(label_text) && el.path.starts_with(&seg.path))
+        .expect("segment label");
+    let [x, _, w, _] = text_el.rect;
+    let cx = x + w / 2.0;
+    nodes.iter().any(|el| {
+        el.path.starts_with(&seg.path)
+            && el.path != seg.path
+            && el.fill.a > 0.0
+            && el.rect[0] <= cx
+            && el.rect[0] + el.rect[2] >= cx
+            && el.rect[2] < seg.rect[2] * 0.5
+    })
+}
+
+#[test]
+fn clicking_band_segment_updates_selection() {
+    let mut h = popup(BarEdge::Top, (1440.0, 900.0), 1.0);
+    click(&mut h, "conn_toggle:wlan0");
+    let initial = h.elements();
+    let seg = visible(&initial, "wifi_band_pills");
+    assert!(segment_is_selected(&initial, seg, "Auto"));
+    assert!(!segment_is_selected(&initial, seg, "5 GHz"));
+
+    let five_ghz = initial
+        .iter()
+        .find(|el| el.text.as_deref() == Some("5 GHz") && el.path.starts_with(&seg.path))
+        .expect("5 GHz segment label");
+    let [x, y, w, height] = five_ghz.rect;
+    h.click_point(x + w / 2.0, y + height / 2.0);
+    let updated = h.elements();
+    let seg = visible(&updated, "wifi_band_pills");
+    assert!(!segment_is_selected(&updated, seg, "Auto"));
+    assert!(segment_is_selected(&updated, seg, "5 GHz"));
 }

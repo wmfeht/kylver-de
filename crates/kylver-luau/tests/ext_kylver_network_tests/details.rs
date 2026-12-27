@@ -320,3 +320,193 @@ fn target_qualified_a11y_labels_match_626_across_prompt_and_vpn() {
     }
     bridge.assert_zero_subprocesses();
 }
+
+fn segmented_selected<'a>(panel: &'a ViewNode, key: &str) -> Option<&'a str> {
+    match must_some(find_by_key(panel, key), key) {
+        ViewNode::Segmented { selected, .. } => selected.as_deref(),
+        other => panic!("expected Segmented for {key}, got {other:?}"),
+    }
+}
+
+fn ap_border_color<'a>(panel: &'a ViewNode, key: &str) -> Option<&'a str> {
+    match must_some(find_by_key(panel, key), key) {
+        ViewNode::Row { props, .. } => props.style.border_color.as_deref(),
+        other => panic!("expected Row for {key}, got {other:?}"),
+    }
+}
+
+fn send_key(mgr: &mut ExtensionManager, key: &str) {
+    must_ok(
+        mgr.dispatch_action(EXT_ID, "panel_key", json!({ "key": key })),
+        key,
+    );
+}
+
+fn tab_nav_snapshot() -> Value {
+    json!({
+        "available": true,
+        "wireless_enabled": true,
+        "connectivity": "full",
+        "active_kind": "wifi",
+        "active_iface": "wlan0",
+        "active_ssid": "Known-A",
+        "signal_strength": 82,
+        "devices": [wifi_device(true, true, wifi_stats_sample())],
+        "access_points": [
+            { "ssid": "Known-A", "bssid": "AA:00:00:00:00:01", "strength": 82, "frequency_mhz": 5180, "band": "5ghz", "secured": true, "active": true, "known": true },
+            { "ssid": "Known-B", "bssid": "AA:00:00:00:00:02", "strength": 70, "frequency_mhz": 5240, "band": "5ghz", "secured": true, "active": false, "known": true },
+            { "ssid": "Other-1", "bssid": "AA:00:00:00:00:03", "strength": 55, "frequency_mhz": 2412, "band": "2.4ghz", "secured": true, "active": false, "known": false }
+        ]
+    })
+}
+
+#[test]
+fn band_preference_accepts_segmented_value_and_band_payloads() {
+    let bridge = Arc::new(NetworkMockBridge::default());
+    let mut mgr = load_manager(bridge.clone());
+    let ctx = panel_ctx();
+
+    must_ok(
+        mgr.dispatch_action(
+            EXT_ID,
+            "toggle_connection_details",
+            json!({ "iface": "wlan0" }),
+        ),
+        "expand details",
+    );
+    must_ok(
+        mgr.dispatch_action(EXT_ID, "set_band", json!({ "value": "5ghz", "index": 2 })),
+        "set_band via segmented value",
+    );
+    let panel = must_some(mgr.render_panel(EXT_ID, &ctx), "panel after 5ghz");
+    assert_eq!(segmented_selected(&panel, "wifi_band_pills"), Some("5ghz"));
+
+    must_ok(
+        mgr.dispatch_action(EXT_ID, "set_band", json!({ "band": "6ghz" })),
+        "set_band via band key",
+    );
+    let panel = must_some(mgr.render_panel(EXT_ID, &ctx), "panel after 6ghz");
+    assert_eq!(segmented_selected(&panel, "wifi_band_pills"), Some("6ghz"));
+
+    bridge.clear_records();
+    must_ok(
+        mgr.dispatch_action(
+            EXT_ID,
+            "select_ap",
+            json!({ "ssid": "OpenGuest", "bssid": "AA:BB:CC:00:00:99", "secured": false, "known": false }),
+        ),
+        "connect with selected band",
+    );
+    let connect = must_some(
+        bridge
+            .network_calls()
+            .into_iter()
+            .find(|(method, _)| method == "connect"),
+        "connect call",
+    );
+    assert_eq!(connect.1["band"], json!("6ghz"));
+    bridge.assert_zero_subprocesses();
+}
+
+#[test]
+fn keyboard_ap_navigation_stays_within_active_tab() {
+    let bridge = Arc::new(NetworkMockBridge::default());
+    let mut mgr = load_manager(bridge.clone());
+    let ctx = panel_ctx();
+    let _ = mgr.deliver_event("network.changed", tab_nav_snapshot());
+
+    send_key(&mut mgr, "j");
+    send_key(&mut mgr, "Down");
+    let available = must_some(mgr.render_panel(EXT_ID, &ctx), "available tab");
+    assert_eq!(ap_border_color(&available, "ap:Other-1"), Some("accent"));
+
+    must_ok(
+        mgr.dispatch_action(
+            EXT_ID,
+            "set_network_tab",
+            json!({ "value": "known", "index": 1 }),
+        ),
+        "switch to known tab",
+    );
+    send_key(&mut mgr, "j");
+    send_key(&mut mgr, "j");
+    let known = must_some(mgr.render_panel(EXT_ID, &ctx), "known tab at end");
+    assert_eq!(ap_border_color(&known, "ap:Known-A"), None);
+    assert_eq!(ap_border_color(&known, "ap:Known-B"), Some("accent"));
+
+    send_key(&mut mgr, "k");
+    let back = must_some(mgr.render_panel(EXT_ID, &ctx), "known tab back at start");
+    assert_eq!(ap_border_color(&back, "ap:Known-A"), Some("accent"));
+    assert_eq!(ap_border_color(&back, "ap:Known-B"), None);
+    bridge.assert_zero_subprocesses();
+}
+
+fn assert_eye_button_text(panel: &ViewNode, expected: &str) {
+    match must_some(find_by_key(panel, "toggle_password_eye"), "eye button") {
+        ViewNode::Button { label, icon, .. } => {
+            assert_eq!(label, expected);
+            assert!(icon.is_none(), "eye button must not use PUA icon glyph");
+        }
+        other => panic!("expected Button for toggle_password_eye, got {other:?}"),
+    }
+}
+
+#[test]
+fn escape_clears_prompt_bssid_and_identity_and_eye_button_uses_text() {
+    let bridge = Arc::new(NetworkMockBridge::default());
+    let mut mgr = load_manager(bridge.clone());
+    let ctx = panel_ctx();
+
+    must_ok(
+        mgr.dispatch_action(
+            EXT_ID,
+            "select_ap",
+            json!({ "ssid": "Corp", "bssid": "AA:BB:CC:DD:EE:01", "secured": true, "known": false, "eap": true }),
+        ),
+        "open EAP prompt",
+    );
+    let prompt = must_some(mgr.render_panel(EXT_ID, &ctx), "initial prompt");
+    assert_eye_button_text(&prompt, "Show");
+    must_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_password_visibility", json!({})),
+        "reveal password",
+    );
+    let revealed = must_some(mgr.render_panel(EXT_ID, &ctx), "revealed prompt");
+    assert_eye_button_text(&revealed, "Hide");
+    must_ok(
+        mgr.dispatch_action(
+            EXT_ID,
+            "identity_change",
+            json!({ "value": "alice@example.com" }),
+        ),
+        "enter identity",
+    );
+
+    send_key(&mut mgr, "Escape");
+    let after_escape = must_some(mgr.render_panel(EXT_ID, &ctx), "after escape");
+    assert!(find_by_key(&after_escape, "passphrase_prompt").is_none());
+
+    must_ok(
+        mgr.dispatch_action(
+            EXT_ID,
+            "select_ap",
+            json!({ "ssid": "Cafe", "secured": true, "known": false, "eap": true }),
+        ),
+        "reopen EAP prompt without bssid",
+    );
+    bridge.clear_records();
+    must_ok(
+        mgr.dispatch_action(EXT_ID, "password_submit", json!({ "value": "pw" })),
+        "submit reopened prompt",
+    );
+    let connect = must_some(
+        bridge
+            .network_calls()
+            .into_iter()
+            .find(|(method, _)| method == "connect"),
+        "connect call after reopen",
+    );
+    assert!(connect.1.get("bssid").is_none());
+    assert!(connect.1.get("identity").is_none());
+    bridge.assert_zero_subprocesses();
+}

@@ -486,14 +486,19 @@ local function toggle_panel_state(state: NetworkState, monitor: string?)
 	end
 end
 
+local function clear_prompt(state: NetworkState)
+	state.prompt_ssid = nil
+	state.prompt_bssid = nil
+	state.prompt_password = ""
+	state.prompt_identity = ""
+	state.show_password = false
+end
+
 local function flat_aps(state: NetworkState): { AccessPoint }
-	local known, other = Panel.ordered_access_points(state)
+	local visible = Panel.visible_access_points(state)
 	local out: { AccessPoint } = {}
-	for _, ap in ipairs(known) do
-		table.insert(out, ap)
-	end
-	for _, ap in ipairs(other) do
-		table.insert(out, ap)
+	for _, entry in ipairs(visible) do
+		table.insert(out, entry.ap)
 	end
 	return out
 end
@@ -880,7 +885,7 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 			end
 		end
 	elseif action_id == "set_band" then
-		local band = if type(payload) == "table" then p.band else payload
+		local band = if type(payload) == "table" then (p.band or p.value) else payload
 		if type(band) == "string" and band ~= "" then
 			state.selected_band = band
 		end
@@ -939,11 +944,7 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 	elseif action_id == "toggle_password_visibility" then
 		state.show_password = not state.show_password
 	elseif action_id == "password_cancel" then
-		state.prompt_ssid = nil
-		state.prompt_bssid = nil
-		state.prompt_password = ""
-		state.prompt_identity = ""
-		state.show_password = false
+		clear_prompt(state)
 	elseif action_id == "password_submit" then
 		if type(payload) == "string" then
 			state.prompt_password = payload
@@ -964,7 +965,7 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 		elseif key == "k" or key == "Up" then
 			if #aps > 0 then
 				state.keyboard_nav = true
-				state.focused_ap_index = math.max(1, state.focused_ap_index - 1)
+				state.focused_ap_index = math.max(1, math.min(#aps, state.focused_ap_index - 1))
 			end
 		elseif key == "h" or key == "Left" then
 			local idx = 1
@@ -992,9 +993,7 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 			refresh_status(state)
 		elseif key == "Escape" then
 			if state.prompt_ssid ~= nil then
-				state.prompt_ssid = nil
-				state.prompt_password = ""
-				state.show_password = false
+				clear_prompt(state)
 			else
 				close_panel_state(state)
 				pcall(shell.ui.close_panel, EXT_ID)

@@ -93,6 +93,20 @@ export type NetworkState = {
 local Panel = {}
 
 local EM_DASH = "—"
+local ROW_PAD_H = 10
+local LEADING_ICON_SLOT = 18
+local LEADING_ICON_GAP = 10
+
+local function leading_icon_slot(name: string, size: number, color: string): ViewNode
+	return ui.box({
+		width = LEADING_ICON_SLOT,
+		height = LEADING_ICON_SLOT,
+		align = "center",
+		justify = "center",
+	}, {
+		ui.icon({ name = name, size = size, color = color }),
+	})
+end
 
 local BAND_OPTIONS: { ChoiceOption } = {
 	{ value = "auto", label = "Auto" },
@@ -323,6 +337,21 @@ function Panel.ordered_access_points(state: NetworkState): ({ AccessPoint }, { A
 		end
 	end
 	return known, other
+end
+
+function Panel.visible_access_points(state: NetworkState): { { ap: AccessPoint, known: boolean } }
+	local known, other = Panel.ordered_access_points(state)
+	local out: { { ap: AccessPoint, known: boolean } } = {}
+	if state.network_tab == "known" then
+		for _, ap in ipairs(known) do
+			table.insert(out, { ap = ap, known = true })
+		end
+	else
+		for _, ap in ipairs(other) do
+			table.insert(out, { ap = ap, known = false })
+		end
+	end
+	return out
 end
 
 local function find_active_ap(state: NetworkState): AccessPoint?
@@ -671,7 +700,6 @@ local function build_connection_card(
 	end
 
 	local status_word = if conn.is_default then "Default route" else "Connected"
-	local status_color = if restricted then "warning" else "success"
 	local meta_parts: { string } = {}
 	if conn.kind == "ethernet" then
 		table.insert(meta_parts, conn.iface)
@@ -703,7 +731,7 @@ local function build_connection_card(
 				key = "conn_status:" .. conn.iface,
 				font_size = 11,
 				font_weight = "medium",
-				color = status_color,
+				color = "text.strong",
 			}),
 		}
 		if suffix ~= "" then
@@ -738,12 +766,12 @@ local function build_connection_card(
 			width = card_inner_w,
 			height = 54,
 			align = "center",
-			gap = 10,
-			padding = { h = 10 },
+			gap = LEADING_ICON_GAP,
+			padding = { h = ROW_PAD_H },
 			hover_bg = "hover",
 			on_press = ui.action("toggle_connection_details", { iface = conn.iface }),
 		}, {
-			ui.icon({ name = icon_name, size = 18, color = icon_color }),
+			leading_icon_slot(icon_name, 18, icon_color),
 			ui.col({ flex = 1, min_width = 0, clip = true, gap = 2 }, {
 				ui.text(conn.title, {
 					key = "conn_title:" .. conn.iface,
@@ -766,7 +794,7 @@ local function build_connection_card(
 			width = card_inner_w,
 			height = 48,
 			align = "center",
-			padding = { h = 4 },
+			padding = { h = 6 },
 			bg = "surface.base",
 		}, {
 			metric_cell(conn.iface .. ":rx", "Download", rx_rate),
@@ -804,14 +832,14 @@ local function build_disconnected_card(state: NetworkState, inner_w: number): Vi
 		key = "conn_card:disconnected",
 		width = inner_w,
 		align = "center",
-		gap = 10,
-		padding = { v = 10, h = 10 },
+		gap = LEADING_ICON_GAP,
+		padding = { v = 10, h = ROW_PAD_H + 1 },
 		bg = "surface.raised",
 		border_color = "border.muted",
 		border_width = 1,
 		radius = 6,
 	}, {
-		ui.icon({ name = "wifi-off", size = 18, color = "text.base" }),
+		leading_icon_slot("wifi-off", 18, "text.base"),
 		ui.col({ flex = 1, min_width = 0, gap = 2 }, {
 			ui.text("Disconnected", {
 				key = "network_hero_title",
@@ -868,21 +896,17 @@ local function build_vpn_row(vpn: VpnConnection, row_w: number): ViewNode
 		width = row_w,
 		clip = true,
 		align = "center",
-		gap = 8,
-		padding = { v = 8, h = 10 },
+		gap = LEADING_ICON_GAP,
+		padding = { v = 8, h = ROW_PAD_H },
 		bg = if is_connected then "accent.bg" else "surface.raised",
 	}, {
-		ui.icon({
-			name = "shield",
-			size = 14,
-			color = if is_connected then "accent.fg" else "text.base",
-		}),
+		leading_icon_slot("shield", 14, if is_connected then "accent.fg" else "text.base"),
 		ui.col({ flex = 1, min_width = 0, clip = true, gap = 2 }, {
 			ui.text(vpn.name, {
 				key = "vpn_name:" .. vpn.uuid,
 				font_size = 12,
 				font_weight = if is_connected then "semibold" else "normal",
-				color = if is_connected then "accent.fg" else "text.strong",
+				color = "text.strong",
 				ellipsize = true,
 			}),
 			ui.row({ align = "center", gap = 6 }, {
@@ -903,7 +927,7 @@ local function build_vpn_row(vpn: VpnConnection, row_w: number): ViewNode
 				ui.text(state_label, {
 					key = "vpn_state:" .. vpn.uuid,
 					font_size = 10,
-					color = if is_connected then "success" else "text.base",
+					color = if is_connected then "text.strong" else "text.base",
 					ellipsize = true,
 				}),
 			}),
@@ -954,16 +978,12 @@ local function build_vpn_section(state: NetworkState, inner_w: number): ViewNode
 			width = card_inner_w,
 			height = 36,
 			align = "center",
-			gap = 8,
-			padding = { h = 10 },
+			gap = LEADING_ICON_GAP,
+			padding = { h = ROW_PAD_H },
 			hover_bg = "hover",
 			on_press = "toggle_vpn_section",
 		}, {
-			ui.icon({
-				name = "shield",
-				size = 15,
-				color = if status_active then "text.strong" else "text.base",
-			}),
+			leading_icon_slot("shield", 15, if status_active then "success" else "text.base"),
 			ui.text("VPN", {
 				font_size = 13,
 				font_weight = "semibold",
@@ -973,8 +993,8 @@ local function build_vpn_section(state: NetworkState, inner_w: number): ViewNode
 			ui.text(status_text, {
 				key = "vpn_status_pill_text",
 				font_size = 12,
-				font_weight = if status_active then "medium" else "normal",
-				color = if status_active then "success" else "text.base",
+				font_weight = if status_active then "semibold" else "normal",
+				color = "text.strong",
 			}),
 			ui.icon({
 				name = if state.vpn_expanded then "chevron-down" else "chevron-right",
@@ -1076,15 +1096,13 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): Vi
 			}),
 			ui.button({
 				key = "toggle_password_eye",
-				label = "",
-				icon = if state.show_password then "󰈉" else "󰈈",
+				label = if state.show_password then "Hide" else "Show",
 				variant = "ghost",
-				width = 30,
 				height = 30,
+				min_width = 48,
 				align = "center",
 				justify = "center",
-				padding = 0,
-				gap = 0,
+				padding = { h = 8 },
 				a11y_label = if state.show_password then "Hide password for " .. ssid else "Show password for " .. ssid,
 				tooltip = if state.show_password then "Hide password for " .. ssid else "Show password for " .. ssid,
 				on_press = "toggle_password_visibility",
@@ -1145,9 +1163,7 @@ local function build_ap_row(
 		action_label = "Connect to " .. ap.ssid
 	end
 
-	local leading_icon = if ap.secured
-		then ui.icon({ name = "lock", size = 15, color = icon_color })
-		else ui.icon({ name = "wifi", size = 15, color = icon_color })
+	local leading_icon = leading_icon_slot(if ap.secured then "lock" else "wifi", 15, icon_color)
 
 	local row_children: { ViewNode } = {
 		leading_icon,
@@ -1156,12 +1172,12 @@ local function build_ap_row(
 			min_width = 0,
 			font_size = 12,
 			font_weight = if prompt_open or ap.active then "semibold" else "normal",
-			color = if prompt_open or ap.active then "accent.fg" else "text.strong",
+			color = "text.strong",
 			ellipsize = true,
 		}),
 		ui.text(pct_text, {
 			font_size = 12,
-			color = if prompt_open or ap.active then "accent.fg" else "text.base",
+			color = if prompt_open or ap.active then "text.strong" else "text.base",
 		}),
 	}
 
@@ -1202,8 +1218,8 @@ local function build_ap_row(
 		height = 36,
 		clip = true,
 		align = "center",
-		gap = 8,
-		padding = { h = 10 },
+		gap = LEADING_ICON_GAP,
+		padding = { h = ROW_PAD_H },
 		bg = if prompt_open or ap.active then "accent.bg" else "surface.raised",
 		border_color = if focused then "accent" else nil,
 		border_width = if focused then 1 else nil,
@@ -1357,17 +1373,7 @@ function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 			})
 		)
 
-		local known, other = Panel.ordered_access_points(state)
-		local visible_aps: { { ap: AccessPoint, known: boolean } } = {}
-		if state.network_tab == "known" then
-			for _, ap in ipairs(known) do
-				table.insert(visible_aps, { ap = ap, known = true })
-			end
-		else
-			for _, ap in ipairs(other) do
-				table.insert(visible_aps, { ap = ap, known = false })
-			end
-		end
+		local visible_aps = Panel.visible_access_points(state)
 
 		local list_inner_w = math.max(0, inner_width - 2)
 		local list_children: { ViewNode } = {}
