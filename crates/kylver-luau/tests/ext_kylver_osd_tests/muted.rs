@@ -15,7 +15,7 @@ pub(super) fn assert_muted_card(
     let ViewNode::Col { props, .. } = pill else {
         panic!("expected Col for muted osd-pill, got {pill:?}");
     };
-    assert_eq!(props.style.border_color.as_deref(), Some("border.base"));
+    assert_eq!(props.style.border_color.as_deref(), Some("text.muted"));
     assert_eq!(props.style.border_width, Some(1.0));
 
     let Some(ViewNode::Icon { source, color, .. }) = find_node_by_key(tree, "osd-icon") else {

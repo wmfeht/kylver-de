@@ -94,9 +94,13 @@ fn striped_bar(clamped: f32, h: f32, fill: Color, track: Color) -> El {
         .fill(stripe_base)
 }
 
-fn stripe_shape(w: f32, h: f32, fill: Color) -> Shape {
+fn is_drawable_extent(v: f32) -> bool {
+    v.is_finite() && v > 0.0
+}
+
+pub(super) fn stripe_shape(w: f32, h: f32, fill: Color) -> Shape {
     let mut shape = Shape::new().view_box(w.max(1.0), h.max(1.0));
-    if w <= 0.0 || h <= 0.0 {
+    if !is_drawable_extent(w) || !is_drawable_extent(h) {
         return shape;
     }
     let slant = h * 0.5;

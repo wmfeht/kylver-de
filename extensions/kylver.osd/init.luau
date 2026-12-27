@@ -15,8 +15,8 @@ local PILL_PADDING = 18
 local PILL_GAP = 12
 local TRACK_MIN = 28
 local TRACK_WIDTH = 148
-local MUTED_CARD_WIDTH = 356
-local MUTED_ICON_SIZE = 18
+local MUTED_CARD_WIDTH = 354
+local MUTED_ICON_SIZE = 22
 
 type OsdConfig = {
 	timeout_ms: number,
@@ -1010,21 +1010,20 @@ function M.destroy(state: OsdState)
 	cancel_dismiss_timer(state)
 end
 
-local function build_muted_icon(state: OsdState, font_scale: number): ViewNode
-	local size = MUTED_ICON_SIZE * font_scale
+local function build_muted_icon(state: OsdState, icon_size: number, font_scale: number): ViewNode
 	if not state.explicit_glyph then
 		if is_volume_icon_key(state.icon_key) or state.icon_key == "" then
 			return ui.icon({
 				key = "osd-icon",
 				name = "volume-x",
-				size = size,
+				size = icon_size,
 				color = "text.strong",
 			})
 		elseif is_mic_icon_key(state.icon_key) then
 			return ui.icon({
 				key = "osd-icon",
 				name = "mic-off",
-				size = size,
+				size = icon_size,
 				color = "text.strong",
 			})
 		end
@@ -1066,11 +1065,11 @@ local function render_muted_osd(
 			gap = header_gap,
 			align = "center",
 		}, {
-			build_muted_icon(state, font_scale),
+			build_muted_icon(state, icon_size, font_scale),
 			ui.text(label_text, {
 				key = "osd-label",
 				color = "text.strong",
-				font_size = 14,
+				font_size = 15,
 				font_weight = "semibold",
 				flex = 1,
 				min_width = 0,
@@ -1111,7 +1110,7 @@ local function render_muted_osd(
 		width = card_width,
 		max_width = available,
 		bg = "popup.bg",
-		border_color = "border.base",
+		border_color = "text.muted",
 		border_width = 1,
 		radius = 12,
 		padding = { v = 14, h = PILL_PADDING },
