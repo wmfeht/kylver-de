@@ -87,7 +87,7 @@ fn system_idle_and_lock_setters_clamp_persist_and_round_trip_shell_toml() {
     ] {
         assert!(
             pages::power_lock::matches_search(&state, power_needle),
-            "Power & Lock page search must match `{power_needle}`"
+            "Power page search must match `{power_needle}`"
         );
     }
 }

@@ -54,7 +54,7 @@ const NUMBERED_WORKSPACES_META: SearchMeta = SearchMeta::new(
 const LOCKSCREEN_KEYS_META: SearchMeta = SearchMeta::new(
     "keybinds-lockscreen-hardware-keys",
     "Lock-screen key permissions",
-    "Manage Volume & mute, Playback, and Brightness keys while locked in Power & Lock. Reset all keybinds restores all three to allowed.",
+    "Manage Volume & mute, Playback, and Brightness keys while locked in Power. Reset all keybinds restores all three to allowed.",
     "hardware media audio volume mute mic brightness keyboard backlight lock screen lockscreen allow keys keybinds.toml power",
 );
 const UNIVERSAL_COPY_PASTE_META: SearchMeta = SearchMeta::new(
@@ -617,7 +617,7 @@ fn lockscreen_keys_row(state: &SettingsState) -> El {
         .child(action_button(
             look,
             "keybinds-open-power-lock".to_owned(),
-            "Power & Lock",
+            "Power",
             Some(IconName::ArrowRight),
             false,
             false,

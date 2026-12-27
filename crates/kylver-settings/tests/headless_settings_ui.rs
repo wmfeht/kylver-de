@@ -65,6 +65,8 @@ mod notifications;
 mod observation;
 #[path = "headless_settings_ui/page_scroll.rs"]
 mod page_scroll;
+#[path = "headless_settings_ui/power_settings.rs"]
+mod power_settings;
 #[path = "headless_settings_ui/search_actions.rs"]
 mod search_actions;
 #[path = "headless_settings_ui/search_banners.rs"]

@@ -37,12 +37,10 @@ pub use fonts::{
     body_font, compact_font, mono_font, page_title_font, row_desc_font, row_title_font,
     scaled_font, section_heading_font, small_medium_font,
 };
-#[cfg(test)]
-pub(crate) use indicators::MIN_BODY_CONTRAST;
 pub(crate) use indicators::{
-    LevelMeterSpec, composite_srgb_over, level_meter_bar_sized, linear_contrast_ratio,
-    readable_body_ink_for_fills, readable_danger_ink, readable_danger_ink_for_fills,
-    readable_status_ink,
+    LevelMeterSpec, MIN_BODY_CONTRAST, composite_srgb_over, level_meter_bar_sized,
+    linear_contrast_ratio, linear_luminance, readable_body_ink_for_fills, readable_danger_ink,
+    readable_danger_ink_for_fills, readable_status_ink,
 };
 pub use indicators::{
     MIC_METER_SEGMENTS, battery_pill, level_meter_bar, readable_accent_ink, readable_body_ink,

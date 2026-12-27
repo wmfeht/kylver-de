@@ -34,6 +34,9 @@ impl SettingsState {
 
     pub fn refresh_power_lock(&mut self) {
         self.power_lock = self.host.load_power_lock();
+        self.hardware_ops
+            .saved_idle_delays
+            .sync_from_idle_config(&self.shell_config.idle);
         self.diagnostics.stay_awake = self.power_lock.stay_awake;
     }
 
@@ -348,7 +351,7 @@ impl SettingsState {
         );
     }
 
-    // ── Power & Lock Page Mutations ───────────────────────────────────────────
+    // ── Power Page Mutations ──────────────────────────────────────────────────
 
     pub fn power_set_profile(&mut self, profile: &str) {
         self.record_host_result(self.host.power_set_profile(profile), None);
