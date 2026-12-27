@@ -75,22 +75,25 @@ fn resolve_notch_lane(q: NotchLaneQuery) -> Option<NotchLane> {
     let notch_start = ((q.bar_span - q.notch_width) * 0.5).max(0.0);
     let notch_end = (notch_start + q.notch_width).min(q.bar_span);
     let right_start = (q.bar_span - q.margin - q.right_w).max(0.0);
-    let cluster_w = cb_w + center_w + ce_w;
+    let trailing_gaps = 2.0 * q.gap;
+    let cluster_w = cb_w + center_w + ce_w + trailing_gaps;
     let right_lane = (right_start - notch_end - q.gap).max(0.0);
-    if cluster_w <= right_lane + 0.5 {
+    if cluster_w <= right_lane {
         return Some(NotchLane::RightOfNotch);
     }
     let left_start = q.margin + q.left_w;
     let left_lane = (notch_start - left_start - q.gap).max(0.0);
-    if center_w <= left_lane + 0.5 {
-        let trailing_gaps = 2.0 * q.gap;
+    if center_w + ce_w + trailing_gaps <= left_lane {
         let usable = (left_lane - trailing_gaps).max(0.0);
         let cb_cap = (usable - center_w - ce_w).max(0.0);
-        let placed_w = cb_w.min(cb_cap) + center_w + ce_w;
-        let leading_pad = (usable - placed_w).max(0.0);
+        let extra_gap = if cb_cap > 0.0 { q.gap } else { 0.0 };
+        let inner_usable = (usable - extra_gap).max(0.0);
+        let inner_cb_cap = (inner_usable - center_w - ce_w).max(0.0);
+        let placed_w = cb_w.min(inner_cb_cap) + center_w + ce_w;
+        let leading_pad = (inner_usable - placed_w).max(0.0);
         return Some(NotchLane::LeftOfNotch {
             leading_pad,
-            cb_cap,
+            cb_cap: inner_cb_cap,
         });
     }
     Some(NotchLane::RightOfNotch)
@@ -470,6 +473,33 @@ mod tests {
         );
         assert!(!geom.center_cluster_span().overlaps(cutout));
         assert!(geom.center.end() <= cutout.start + 0.5);
+    }
+
+    #[test]
+    fn resolve_notch_lane_accounts_for_trailing_gaps_and_center_end() {
+        // Right lane has 146 px, cluster has 140 px + 8 px trailing gaps (148 px) -> must route left.
+        let lane = resolve_notch_lane(NotchLaneQuery {
+            bar_span: 1440.0,
+            margin: 8.0,
+            left_w: 160.0,
+            right_w: 456.0,
+            gap: 4.0,
+            notch_width: 220.0,
+            cluster: [0.0, 100.0, 40.0],
+        });
+        assert!(matches!(lane, Some(NotchLane::LeftOfNotch { .. })));
+
+        // Left lane has 146 px, center + center_end + 8 px trailing gaps = 148 px -> does not fit left.
+        let tight_left = resolve_notch_lane(NotchLaneQuery {
+            bar_span: 1440.0,
+            margin: 8.0,
+            left_w: 456.0,
+            right_w: 456.0,
+            gap: 4.0,
+            notch_width: 220.0,
+            cluster: [0.0, 100.0, 40.0],
+        });
+        assert_eq!(tight_left, Some(NotchLane::RightOfNotch));
     }
 
     #[test]

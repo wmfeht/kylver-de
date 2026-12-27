@@ -63,8 +63,16 @@ fn large_type_standby_and_muted_apps_leave_history_scrollable() {
         assert!(shell.click_key("bar-overflow-btn"));
         shell.settle();
         let [sx, sy, sw, sh] = element(&shell, "luau-panel-scroll:kylver.bar-overflow").rect;
-        shell.scroll_point(sx + sw / 2.0, sy + sh / 2.0, 0.0, -5000.0);
-        shell.settle();
+        for _ in 0..20 {
+            let item = element(&shell, "bar-overflow-item:kylver.notifications").rect;
+            let mid_y = item[1] + item[3] * 0.5;
+            if mid_y >= sy && mid_y <= sy + sh {
+                break;
+            }
+            let dy = if mid_y > sy + sh { -80.0 } else { 80.0 };
+            shell.scroll_point(sx + sw / 2.0, sy + sh / 2.0, 0.0, dy);
+            shell.settle();
+        }
         assert!(shell.click_key("bar-overflow-item:kylver.notifications"));
         shell.settle();
     }

@@ -171,18 +171,6 @@ impl BarOverflowRegistry {
             .insert(monitor.to_owned(), state);
     }
 
-    pub fn set_focused_index(&self, monitor: &str, index: Option<usize>) {
-        let mut states = self
-            .menu_states
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = states.entry(monitor.to_owned()).or_default();
-        entry.focused_index = index;
-        if index.is_some() {
-            entry.return_focus_to_trigger = false;
-        }
-    }
-
     #[must_use]
     pub fn take_focus_return(&self, monitor: &str) -> bool {
         let mut states = self

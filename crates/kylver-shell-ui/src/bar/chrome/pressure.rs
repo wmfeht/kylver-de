@@ -93,17 +93,29 @@ struct Planner<'a> {
     compact_cap: f32,
 }
 
+#[derive(Clone, Copy)]
+enum LayoutPass {
+    Base,
+    WithOverflow,
+}
+
+impl LayoutPass {
+    const fn has_overflow(self) -> bool {
+        matches!(self, Self::WithOverflow)
+    }
+}
+
 impl Planner<'_> {
     fn solve(&mut self) {
-        if self.fits(false) {
+        if self.fits(LayoutPass::Base) {
             return;
         }
         self.hide_active_window();
-        if self.fits(false) || self.try_fit_media(false) {
+        if self.fits(LayoutPass::Base) || self.try_fit_media(LayoutPass::Base) {
             return;
         }
         self.try_compact_capture();
-        if self.fits(false) || self.try_fit_media(false) {
+        if self.fits(LayoutPass::Base) || self.try_fit_media(LayoutPass::Base) {
             return;
         }
         self.displace_until_fit();
@@ -113,8 +125,19 @@ impl Planner<'_> {
         (self.budget.available - finite_non_neg(self.budget.notch_width)).max(0.0)
     }
 
-    fn fits(&self, include_overflow: bool) -> bool {
-        self.total(include_overflow) <= self.effective_available()
+    fn fits(&self, pass: LayoutPass) -> bool {
+        self.excess(pass) <= 0.0
+    }
+
+    fn excess(&self, pass: LayoutPass) -> f32 {
+        let total_excess = self.total(pass) - self.effective_available();
+        if positive_finite(self.budget.notch_width) {
+            let right_lane = (self.effective_available() * 0.5).max(0.0);
+            let right_excess = self.right_zone_total(pass) - right_lane;
+            total_excess.max(right_excess)
+        } else {
+            total_excess
+        }
     }
 
     fn hide_active_window(&mut self) {
@@ -136,14 +159,14 @@ impl Planner<'_> {
         }
     }
 
-    fn try_fit_media(&mut self, with_overflow: bool) -> bool {
+    fn try_fit_media(&mut self, pass: LayoutPass) -> bool {
         let Some(media_w) = self.visible_right_media_width() else {
             return false;
         };
         let min_w = self.min_media.min(media_w);
         let prev = self.plan.media_max_width;
         self.plan.media_max_width = None;
-        let excess = self.total(with_overflow) - self.effective_available();
+        let excess = self.excess(pass);
         if excess <= 0.0 {
             return true;
         }
@@ -170,7 +193,7 @@ impl Planner<'_> {
 
         for (_, _, item) in candidates {
             self.hide_item(&item.id);
-            if self.fits(true) || self.try_fit_media(true) {
+            if self.fits(LayoutPass::WithOverflow) || self.try_fit_media(LayoutPass::WithOverflow) {
                 return;
             }
         }
@@ -194,7 +217,7 @@ impl Planner<'_> {
             .map(|item| item.width)
     }
 
-    fn total(&self, include_overflow: bool) -> f32 {
+    fn total(&self, pass: LayoutPass) -> f32 {
         let mut zone_counts = [0usize; 5];
         let mut sum = self.base_width();
         for item in self.items {
@@ -204,11 +227,28 @@ impl Planner<'_> {
             zone_counts[zone_index(item.zone)] += 1;
             sum += self.effective_width(item);
         }
-        if include_overflow {
+        if pass.has_overflow() {
             zone_counts[zone_index(BarZone::Right)] += 1;
             sum += finite_non_neg(self.budget.overflow_slot);
         }
-        sum + gap_overhead(zone_counts, finite_non_neg(self.budget.gap))
+        sum + gap_overhead(zone_counts, finite_non_neg(self.budget.gap), pass)
+    }
+
+    fn right_zone_total(&self, pass: LayoutPass) -> f32 {
+        let mut count = 0usize;
+        let mut sum = 0.0;
+        for item in self.items {
+            if item.zone != BarZone::Right || self.hidden.contains(&item.id) {
+                continue;
+            }
+            count += 1;
+            sum += self.effective_width(item);
+        }
+        if pass.has_overflow() {
+            count += 1;
+            sum += finite_non_neg(self.budget.overflow_slot);
+        }
+        sum + count.saturating_sub(1) as f32 * finite_non_neg(self.budget.gap)
     }
 
     fn base_width(&self) -> f32 {
@@ -236,11 +276,18 @@ fn is_right_media(item: &PressureItem) -> bool {
     item.id == "kylver.media" && item.zone == BarZone::Right
 }
 
-fn gap_overhead(zone_counts: [usize; 5], gap: f32) -> f32 {
-    zone_counts
+fn gap_overhead(zone_counts: [usize; 5], gap: f32, pass: LayoutPass) -> f32 {
+    let intra: usize = zone_counts
         .into_iter()
-        .map(|count| count.saturating_sub(1) as f32 * gap)
-        .sum()
+        .map(|count| count.saturating_sub(1))
+        .sum();
+    let inter = if pass.has_overflow() {
+        let non_empty = zone_counts.into_iter().filter(|&count| count > 0).count();
+        non_empty.saturating_sub(1) as f32 * gap * 1.5
+    } else {
+        0.0
+    };
+    intra as f32 * gap + inter
 }
 
 fn overflow_rank(item: &PressureItem, recording_active: bool) -> Option<u8> {
@@ -414,7 +461,11 @@ mod tests {
 
     #[test]
     fn narrow_640_bar_protects_essentials_and_overflows_secondary_items() {
-        let plan = compute_pressure_plan(&budget(624.0), &stress_items());
+        let mut items = stress_items();
+        if let Some(ws) = items.iter_mut().find(|it| it.id == "kylver.workspaces") {
+            ws.width = 154.0;
+        }
+        let plan = compute_pressure_plan(&budget(624.0), &items);
         assert!(plan.compact_capture);
         assert_visible(
             &plan,

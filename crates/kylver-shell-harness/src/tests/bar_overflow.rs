@@ -51,7 +51,7 @@ fn assert_unclipped_inside_bar(elements: &[rune::ElementInfo], key: &str, bar_wi
     );
     for (actual, expected) in el.visible.into_iter().zip(el.rect) {
         assert!(
-            (actual - expected).abs() <= 1.0,
+            (actual - expected).abs() <= 0.5,
             "{key} clipped: visible={:?} rect={:?}",
             el.visible,
             el.rect
@@ -342,6 +342,7 @@ fn assert_stress_widgets_accessible(
 ) {
     for id in [
         "kylver.keyboard-layout",
+        "kylver.bluetooth",
         "kylver.monitor",
         "kylver.media",
         "kylver.perf",
@@ -424,8 +425,21 @@ fn bar_luau_full_stress_640_shows_compact_bar_and_all_eight_overflow_items() {
     assert!(has_text("More Bar Items"));
     assert!(has_text("Esc"));
     assert!(has_text("Mozc あ"));
+    assert!(has_text("2 connected"));
     assert!(has_text("DP-1"));
     assert!(has_text("Caps · Night · DND"));
+
+    let card = find_el(&menu_elements, "luau-panel-card:kylver.bar-overflow");
+    assert!(
+        (card.rect[0] + card.rect[2] - 632.0).abs() <= 0.5,
+        "expected overflow popover right-aligned with 8px clearance at x=632, got {:?}",
+        card.rect
+    );
+
+    let perf_row = find_el(&menu_elements, "bar-overflow-item:kylver.perf");
+    assert_eq!(perf_row.role, "menuitem");
+    let indicators_row = find_el(&menu_elements, "bar-overflow-item:kylver.indicators");
+    assert_eq!(indicators_row.role, "menuitem");
 
     harness.press_key(rune::Key::Down);
     harness.press_key(rune::Key::End);
@@ -433,6 +447,11 @@ fn bar_luau_full_stress_640_shows_compact_bar_and_all_eight_overflow_items() {
     harness.press_key(rune::Key::Escape);
     harness.settle();
     assert!(harness.telemetry()["active_popout"].is_null());
+    assert_eq!(
+        harness.runtime.presented_focus_key(),
+        Some(OVERFLOW_BTN),
+        "Escape must restore focus to bar-overflow-btn"
+    );
 }
 
 #[test]
@@ -484,14 +503,19 @@ fn production_status_bar_640_shows_launcher_clock_stop_and_all_overflow_items() 
 
 #[test]
 fn bar_overflow_menu_renders_rounded_inter_and_square_nerd_font() {
-    for (tag, theme_toml) in [
+    let mut rendered = Vec::new();
+    for (tag, theme_toml, sans_family, mono_family) in [
         (
             "rounded-inter",
             "roundness = 1.0\n[typography]\nsans = \"Inter\"\n",
+            "Inter",
+            "ui-monospace",
         ),
         (
             "square-firacode",
             "roundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\n",
+            "FiraCode Nerd Font Propo",
+            "FiraCode Nerd Font Propo",
         ),
     ] {
         let mut harness = HeadlessHarness::new(HarnessConfig {
@@ -499,7 +523,7 @@ fn bar_overflow_menu_renders_rounded_inter_and_square_nerd_font() {
             bar_mode: BarMode::LuauStatusBar,
             viewport_size: (640.0, 480.0),
             edge: Some(BarEdge::Top),
-            embedded_fonts: true,
+            embedded_fonts: false,
             extensions_dir: Some(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions"),
             ),
@@ -510,6 +534,7 @@ fn bar_overflow_menu_renders_rounded_inter_and_square_nerd_font() {
             .hub()
             .apply_theme_toml(theme_toml)
             .expect("apply theme override");
+        harness.runtime.set_font_families(sans_family, mono_family);
         harness.settle();
         assert!(harness.click_key(OVERFLOW_BTN));
         harness.settle();
@@ -519,9 +544,14 @@ fn bar_overflow_menu_renders_rounded_inter_and_square_nerd_font() {
         assert!(!png.is_empty(), "{tag}: empty png");
         if let Ok(dir) = std::env::var("KYLVER_SNAP_DIR") {
             let path = PathBuf::from(dir).join(format!("overflow-{tag}.png"));
-            std::fs::write(path, png).expect("write snapshot");
+            std::fs::write(path, &png).expect("write snapshot");
         }
+        rendered.push(png);
     }
+    assert_ne!(
+        rendered[0], rendered[1],
+        "rounded Inter and square FiraCode Nerd Font renders must differ"
+    );
 }
 
 #[test]
@@ -540,16 +570,18 @@ fn bar_notch_1440_keeps_clock_clear_of_center_cutout() {
     harness.settle();
 
     let elements = harness.elements();
-    let clock = find_el(&elements, "bar-clock");
-    let clock_start = clock.rect[0];
-    let clock_end = clock.rect[0] + clock.rect[2];
-    let overlaps_cutout = clock_start < 830.0 && clock_end > 610.0;
-    assert!(
-        !overlaps_cutout,
-        "clock {:?} overlapped top notch [610, 830]",
-        clock.rect
-    );
-    assert_unclipped_inside_bar(&elements, "bar-clock", 1440.0);
+    for key in ["bar-clock", "luau-bar-anchor:kylver.perf"] {
+        let el = find_el(&elements, key);
+        let start = el.rect[0];
+        let end = el.rect[0] + el.rect[2];
+        let overlaps_cutout = start < 830.0 && end > 610.0;
+        assert!(
+            !overlaps_cutout,
+            "{key} {:?} overlapped top notch [610, 830]",
+            el.rect
+        );
+        assert_unclipped_inside_bar(&elements, key, 1440.0);
+    }
 }
 
 #[test]

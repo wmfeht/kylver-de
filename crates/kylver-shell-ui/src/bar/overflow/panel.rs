@@ -44,17 +44,19 @@ pub struct OverflowPanelCtx<'a> {
 
 pub fn render_overflow_panel<S: LuauHostTarget>(ctx: OverflowPanelCtx<'_>) -> El {
     let style = PanelStyle::from_look(ctx.look);
+    let scale = style.font_scale;
     let root = col()
         .key("bar-overflow-panel-root")
         .w(ctx.width)
-        .gap(8.0 * style.font_scale)
         .child(overflow_header(ctx.look, &style))
         .child(panel_separator(ctx.look));
 
     if ctx.items.is_empty() {
         return root.child(
             text("All items fit on the bar.")
-                .font(TextStyle::new(11.5 * style.font_scale, 400.0))
+                .px(14.0 * scale)
+                .py(12.0 * scale)
+                .font(TextStyle::new(11.5 * scale, 400.0))
                 .color(ctx.look.text_base),
         );
     }
@@ -74,18 +76,21 @@ pub fn render_overflow_panel<S: LuauHostTarget>(ctx: OverflowPanelCtx<'_>) -> El
     };
     let look = ctx.look;
     let kit = &look.kit;
-    let mut list = col().w_full().gap(2.0 * style.font_scale);
+    let mut list = col()
+        .w_full()
+        .px(8.0 * scale)
+        .pt(6.0 * scale)
+        .pb(8.0 * scale)
+        .gap(2.0 * scale);
     for (idx, item) in ctx.items.iter().enumerate() {
         let focused = ctx.focused_index == Some(idx);
-        let content = overflow_row_content(item, focused, look, &style);
-        let row_el = bind_overflow_action::<S>(
-            content
+        let mut content = overflow_row_content(item, focused, look, &style);
+        if item.action != OverflowActionKind::ReadOnly {
+            content = content
                 .hover_fill(kit.alpha(look.accent, 0.14))
-                .press_fill(kit.alpha(look.accent, 0.22)),
-            item,
-            &target,
-            &host,
-        );
+                .press_fill(kit.alpha(look.accent, 0.22));
+        }
+        let row_el = bind_overflow_action::<S>(content, item, &target, &host);
         list = list.child(row_el);
     }
     root.child(list)
@@ -93,10 +98,13 @@ pub fn render_overflow_panel<S: LuauHostTarget>(ctx: OverflowPanelCtx<'_>) -> El
 
 fn overflow_header(look: &KylverLook, style: &PanelStyle) -> El {
     let scale = style.font_scale;
-    let badge_radius = look.round(4.0);
+    let badge_radius = look.round(3.0);
     row()
         .key("bar-overflow-header")
         .w_full()
+        .px(14.0 * scale)
+        .pt(12.0 * scale)
+        .pb(10.0 * scale)
         .items_center()
         .child(
             text("More Bar Items")
@@ -106,11 +114,12 @@ fn overflow_header(look: &KylverLook, style: &PanelStyle) -> El {
         .child(spacer())
         .child(
             el().key("bar-overflow-esc-hint")
-                .px(6.0 * scale)
-                .py(2.0 * scale)
+                .min_h(22.0 * scale)
+                .px(8.0 * scale)
+                .py(3.0 * scale)
                 .radius(badge_radius)
-                .border(1.0, look.border_base)
-                .fill(look.kit.alpha(look.text_strong, 0.06))
+                .border(1.0, look.kit.alpha(look.text_base, 0.45))
+                .fill(look.kit.alpha(look.text_strong, 0.08))
                 .center()
                 .child(
                     text("Esc")
@@ -164,6 +173,7 @@ fn overflow_row_content(
         .gap(8.0 * scale)
         .items_center()
         .radius(row_radius)
+        .focusable(true)
         .tab_index(0)
         .focus_ring(2.0, 0.0, look.kit.c.border_focus)
         .child(el().size(icon_slot, icon_slot).center().child(icon_el(
@@ -185,14 +195,21 @@ fn overflow_row_content(
 
     content = match &item.detail {
         Some(detail) => content.child(
-            row().grow(1.0).shrink().min_w(0.0).justify_end().child(
-                text(detail)
-                    .font(TextStyle::new(11.5 * scale, 400.0))
-                    .color(overflow_detail_color(item, look))
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            ),
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .pl(16.0 * scale)
+                .justify_end()
+                .child(
+                    text(detail)
+                        .font(TextStyle::new(11.5 * scale, 400.0))
+                        .color(overflow_detail_color(item, look))
+                        .shrink()
+                        .min_w(0.0)
+                        .max_w(168.0 * scale)
+                        .truncate(),
+                ),
         ),
         None => content.child(spacer()),
     };
@@ -203,11 +220,10 @@ fn overflow_row_content(
                 .font(TextStyle::new(11.0 * scale, 600.0))
                 .color(look.text_strong),
         ),
-        _ => content.child(icon_el(
-            IconName::ChevronRight,
-            13.0 * scale,
-            look.text_base,
-        )),
+        OverflowActionKind::ReadOnly => content,
+        OverflowActionKind::OpenPanel | OverflowActionKind::ToggleStayAwake => content.child(
+            icon_el(IconName::ChevronRight, 13.0 * scale, look.text_base),
+        ),
     }
 }
 
@@ -217,30 +233,27 @@ fn bind_overflow_action<S: LuauHostTarget>(
     target: &OverflowTarget,
     host: &OverflowHost,
 ) -> El {
-    let ext_id = item.id.clone();
-    let action = item.action;
-    let target = target.clone();
-    let host = host.clone();
-    let role = if item.action == OverflowActionKind::ReadOnly {
-        "menuitem"
-    } else {
-        "button"
-    };
+    let read_only = item.action == OverflowActionKind::ReadOnly;
+    let role = if read_only { "menuitem" } else { "button" };
     let a11y_label = match &item.detail {
         Some(detail) => format!("{}: {detail}", item.label),
         None => item.label.clone(),
     };
-    content
-        .role(role)
-        .label(a11y_label)
-        .cursor(if item.action == OverflowActionKind::ReadOnly {
-            Cursor::Default
-        } else {
-            Cursor::Pointer
-        })
-        .on_press(move |_state: &mut S| {
-            activate_overflow_item(&ext_id, action, &target, &host);
-        })
+    let bound = content.role(role).label(a11y_label).cursor(if read_only {
+        Cursor::Default
+    } else {
+        Cursor::Pointer
+    });
+    if read_only {
+        return bound;
+    }
+    let ext_id = item.id.clone();
+    let action = item.action;
+    let target = target.clone();
+    let host = host.clone();
+    bound.on_press(move |_state: &mut S| {
+        activate_overflow_item(&ext_id, action, &target, &host);
+    })
 }
 
 pub struct OverflowActivateCtx {
@@ -278,6 +291,7 @@ pub struct OverflowKeyCtx<'a> {
     pub output_size: (f32, f32),
     pub bar_edge: BarEdge,
     pub registry: Option<&'a super::BarOverflowRegistry>,
+    pub tx: Option<&'a mut rune::Tx>,
     pub extensions: Arc<Mutex<ExtensionManager>>,
     pub popups: Arc<Mutex<PopupCoordinator>>,
     pub anchors: Arc<BarAnchorRegistry>,
@@ -306,16 +320,36 @@ pub fn handle_overflow_panel_key(key: &rune::KeyEvent, ctx: OverflowKeyCtx<'_>) 
         return false;
     };
     let Some(reg) = ctx.registry else {
-        if key.key == rune::Key::Escape {
-            ctx.dispatcher.dispatch(ShellAction::DismissPopout);
-            return true;
-        }
-        return false;
+        return handle_unregistered_overflow_key(key, ctx.tx, &ctx.dispatcher);
     };
     let items = reg.items(&ctx.monitor_name);
     let prev = reg.menu_state(&ctx.monitor_name);
     let (next, effect) = super::reduce_overflow_menu(prev, items.len(), input);
     reg.set_menu_state(&ctx.monitor_name, next);
+    apply_overflow_effect(effect, &items, reg, ctx)
+}
+
+fn handle_unregistered_overflow_key(
+    key: &rune::KeyEvent,
+    tx: Option<&mut rune::Tx>,
+    dispatcher: &ShellDispatcher,
+) -> bool {
+    if key.key != rune::Key::Escape {
+        return false;
+    }
+    if let Some(tx) = tx {
+        tx.focus(super::BAR_OVERFLOW_BUTTON_KEY, true);
+    }
+    dispatcher.dispatch(ShellAction::DismissPopout);
+    true
+}
+
+fn apply_overflow_effect(
+    effect: super::OverflowMenuEffect,
+    items: &[OverflowItem],
+    reg: &super::BarOverflowRegistry,
+    ctx: OverflowKeyCtx<'_>,
+) -> bool {
     match effect {
         super::OverflowMenuEffect::None => false,
         super::OverflowMenuEffect::Changed => {
@@ -323,36 +357,45 @@ pub fn handle_overflow_panel_key(key: &rune::KeyEvent, ctx: OverflowKeyCtx<'_>) 
             true
         }
         super::OverflowMenuEffect::DismissAndReturnFocus => {
+            if let Some(tx) = ctx.tx
+                && reg.take_focus_return(&ctx.monitor_name)
+            {
+                tx.focus(super::BAR_OVERFLOW_BUTTON_KEY, true);
+            }
             ctx.dispatcher.dispatch(ShellAction::DismissPopout);
             true
         }
         super::OverflowMenuEffect::Activate(idx) => {
-            if let Some(item) = items.get(idx) {
-                let bar_thickness = ctx
-                    .popups
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .active()
-                    .map_or(30.0, |a| a.kind.bar_geometry().1);
-                activate_overflow_menu_item(
-                    item,
-                    OverflowActivateCtx {
-                        monitor_name: ctx.monitor_name,
-                        monitor_gid: ctx.monitor_gid,
-                        output_size: ctx.output_size,
-                        bar_edge: ctx.bar_edge,
-                        bar_thickness,
-                        extensions: ctx.extensions,
-                        popups: ctx.popups,
-                        anchors: ctx.anchors,
-                        dispatcher: ctx.dispatcher.clone(),
-                    },
-                );
-            }
-            ctx.dispatcher.dispatch(ShellAction::RequestRedraw);
+            activate_indexed_item(items.get(idx), ctx);
             true
         }
     }
+}
+
+fn activate_indexed_item(item: Option<&OverflowItem>, ctx: OverflowKeyCtx<'_>) {
+    if let Some(item) = item {
+        let bar_thickness = ctx
+            .popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active()
+            .map_or(30.0, |a| a.kind.bar_geometry().1);
+        activate_overflow_menu_item(
+            item,
+            OverflowActivateCtx {
+                monitor_name: ctx.monitor_name,
+                monitor_gid: ctx.monitor_gid,
+                output_size: ctx.output_size,
+                bar_edge: ctx.bar_edge,
+                bar_thickness,
+                extensions: ctx.extensions,
+                popups: ctx.popups,
+                anchors: ctx.anchors,
+                dispatcher: ctx.dispatcher.clone(),
+            },
+        );
+    }
+    ctx.dispatcher.dispatch(ShellAction::RequestRedraw);
 }
 
 fn activate_overflow_item(

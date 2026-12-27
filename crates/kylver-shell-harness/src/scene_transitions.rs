@@ -69,6 +69,12 @@ impl ShellHarnessComponent {
             _ => BarEdge::Top,
         };
         cfg.bar.floating = name == "bar-floating";
+        if name == "bar-notch" {
+            cfg.bar.layout = Some(kylver_services::BarLayoutConfig {
+                right: kylver_services::BarLayoutConfig::default_bundled().right,
+                ..kylver_services::BarLayoutConfig::default()
+            });
+        }
         self.hub.set_config(cfg);
         match name {
             "bar-notch" => self.install_notched_bar(),
@@ -94,7 +100,7 @@ impl ShellHarnessComponent {
                 ShellDispatcher::noop(),
             )
             .with_output_local_layout();
-            bar = bar.with_right_indicators(composer.right_indicators_hook_for::<ComponentHost>());
+            bar = bar.with_zone_indicators(composer.zone_indicators_hook_for::<ComponentHost>());
         }
         self.status_bar = bar;
     }

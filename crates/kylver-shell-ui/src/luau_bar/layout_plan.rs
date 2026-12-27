@@ -524,6 +524,7 @@ impl LuauBarExtensions {
             look: base.look,
             anchors: Arc::clone(&self.bar_anchors),
             popups,
+            overflow: Some(self.overflow.clone()),
             dispatcher: self.dispatcher.clone(),
         })
     }

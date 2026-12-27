@@ -70,6 +70,7 @@ impl BarRenderCtx<'_> {
             self.params.edge,
             self.params.metrics,
             active_window_width,
+            self.notch_width(),
         )
     }
 

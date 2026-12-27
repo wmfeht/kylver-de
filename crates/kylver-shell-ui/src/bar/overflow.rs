@@ -53,7 +53,7 @@ impl OverflowTarget {
             max_height: None,
             bar_edge: self.bar_edge,
             bar_thickness: clearance,
-            gaps_out: 6.0,
+            gaps_out: 8.0,
             monitor_size: self.output_size,
             monitor_global_id: self.monitor_gid,
             outside_click_dismiss: true,
