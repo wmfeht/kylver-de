@@ -224,6 +224,31 @@ fn bar_owns_bar_effects_reports_floating_inheritance_and_suppresses_transparent_
     assert_transparent_bar_suppressed(&mut rt);
 }
 
+fn assert_bar_effect_row_locked(
+    rt: &Panel,
+    row_key: &str,
+    switch_key: &str,
+    expected: (&str, &str),
+) {
+    let (saved_text, inherited_text) = expected;
+    let texts = el_texts_inside(rt, row_key);
+    assert!(
+        texts.iter().any(|t| t == saved_text),
+        "expected `{saved_text}` in `{row_key}`, got {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == inherited_text),
+        "expected `{inherited_text}` in `{row_key}`, got {texts:?}"
+    );
+    assert!(
+        rt.runtime()
+            .elements()
+            .iter()
+            .any(|el| !el.exiting && el.key.as_deref() == Some(switch_key) && el.disabled),
+        "expected `{switch_key}` disabled while overridden"
+    );
+}
+
 #[test]
 fn bar_effect_override_precedence_matches_linked_summary_when_parent_effect_is_off() {
     let (_host, mut rt) = open_page_at_size(SettingsPage::Bar, (SETTINGS_WIDTH, 1800.0));
@@ -237,14 +262,18 @@ fn bar_effect_override_precedence_matches_linked_summary_when_parent_effect_is_o
         true
     });
     step_expect_frame(&mut rt, "bar overridden while parent glow and shadow off");
-    let expected_desc = "Overridden while decoration shadow & glow are active on the bar.";
-    for row_key in ["settings-row-bar-glow", "settings-row-bar-shadow"] {
-        let texts = el_texts_inside(&rt, row_key);
-        assert!(
-            texts.iter().any(|t| t == expected_desc),
-            "expected override description in `{row_key}`, got {texts:?}"
-        );
-    }
+    assert_bar_effect_row_locked(
+        &rt,
+        "settings-row-bar-glow",
+        "settings-switch-bar-glow",
+        ("Saved override: Off", "Inherited from Default: Off"),
+    );
+    assert_bar_effect_row_locked(
+        &rt,
+        "settings-row-bar-shadow",
+        "settings-switch-bar-shadow",
+        ("Saved override: Off", "Inherited from Default: Off"),
+    );
     for (query, id) in [("bar glow", "bar-glow"), ("bar shadow", "bar-shadow")] {
         let hits = rt.inspect_state(|s| pages::bar::search_hits(s, &SearchQuery::parse(query)));
         let hit = hits

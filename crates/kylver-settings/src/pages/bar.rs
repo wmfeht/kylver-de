@@ -11,6 +11,7 @@ use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::SearchResult;
 use crate::state::SettingsState;
 
+mod effects;
 mod options;
 mod preview;
 mod zones;
@@ -370,6 +371,12 @@ pub fn build_for_width(
 
     if let Some(card) = options::placement_section(state, look, &query) {
         out.push(section_heading(look, "PLACEMENT & CHROME", first));
+        first = false;
+        out.push(card);
+    }
+
+    if let Some((heading, card)) = effects::shadow_glow_section(state, look, &query, first) {
+        out.push(heading);
         first = false;
         out.push(card);
     }

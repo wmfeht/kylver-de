@@ -60,19 +60,19 @@ const BAR_BORDER_META: SearchMeta = SearchMeta::new(
     "Draw a 1px border along the bar's inner edge when docked, or all sides when floating.",
     "bar border chrome edge outline",
 );
-const BAR_DECO_EFFECTS_META: SearchMeta = SearchMeta::new(
+pub(super) const BAR_DECO_EFFECTS_META: SearchMeta = SearchMeta::new(
     "bar-decoration-effects",
     "Inherit decoration shadow & glow",
     "Apply drop shadow and glow effects from the active window decoration pack to docked and floating bars.",
     "bar decoration drop shadow glow effects inherit window pack chrome",
 );
-const BAR_GLOW_META: SearchMeta = SearchMeta::new(
+pub(super) const BAR_GLOW_META: SearchMeta = SearchMeta::new(
     "bar-glow",
     "Apply glow to bar",
     "Extend accent glow to the docked or floating status bar when decoration effects are not inherited.",
     "bar glow effects apply accent aura chrome",
 );
-const BAR_SHADOW_META: SearchMeta = SearchMeta::new(
+pub(super) const BAR_SHADOW_META: SearchMeta = SearchMeta::new(
     "bar-shadow",
     "Apply shadow to bar",
     "Cast a soft drop shadow beneath the status bar when decoration effects are not inherited.",
@@ -236,34 +236,48 @@ fn transparent_parent_dep() -> ParentDependency {
 
 fn push_chrome_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
     let transparent = linked::bar_is_transparent(state);
+    let overridden = !transparent && linked::bar_decoration_override_active(state);
     let fx = &state.look.effects;
     let items = [
         (
             BAR_BORDER_META,
+            "Bar \u{00B7} Placement",
             linked::bar_border_effective(state).0.to_owned(),
             "settings-switch-bar-border",
+            false,
         ),
         (
             BAR_DECO_EFFECTS_META,
+            "Bar \u{00B7} Shadow & Glow",
             linked::bar_deco_effective(state).0.to_owned(),
             "settings-switch-bar-decoration-effects",
+            false,
         ),
         (
             BAR_GLOW_META,
+            "Bar \u{00B7} Shadow & Glow",
             linked::bar_effect_effective(state, fx.glow_on, "Element glow", fx.bar_glow).0,
             "settings-switch-bar-glow",
+            overridden,
         ),
         (
             BAR_SHADOW_META,
+            "Bar \u{00B7} Shadow & Glow",
             linked::bar_effect_effective(state, fx.shadow_on, "Drop shadow", fx.bar_shadow).0,
             "settings-switch-bar-shadow",
+            overridden,
         ),
     ];
-    for (meta, value, focus) in items {
+    for (meta, dest, value, focus, focus_parent) in items {
         if !meta.matches(query) {
             continue;
         }
-        let mut hit = bar_hit(meta, "Bar \u{00B7} Placement", value, focus);
+        let target_focus = if focus_parent {
+            "settings-switch-bar-decoration-effects"
+        } else {
+            focus
+        };
+        let mut hit = bar_hit(meta, dest, value, target_focus);
         if transparent {
             hit.scroll_key = "settings-row-bar-background".to_owned();
             hit = hit.with_parent(transparent_parent_dep());
@@ -564,8 +578,6 @@ fn decoration_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Op
         rows.push(Some(shell_inherit_notice(&state.look)));
     }
     push_bar_border_row(state, query, inherits, rows);
-    push_bar_deco_row(state, query, inherits, rows);
-    bar_theme_effect_rows(state, query, rows);
 }
 
 fn transparent_bar_notice(look: &KylverLook) -> El {
@@ -625,104 +637,6 @@ fn push_bar_border_row(
             });
         },
     )));
-}
-
-fn push_bar_deco_row(
-    state: &SettingsState,
-    query: &SearchQuery,
-    inherits: bool,
-    rows: &mut Vec<Option<El>>,
-) {
-    if !BAR_DECO_EFFECTS_META.matches(query) {
-        return;
-    }
-    let mut spec = BAR_DECO_EFFECTS_META.row_spec();
-    if inherits {
-        spec.description = "Effective state: On (inherited from Appearance while floating). Turning this off affects only docked bars.";
-    }
-    rows.push(Some(switch_row(
-        &state.look,
-        spec,
-        state.theme_snapshot.tokens.effects.bar_decoration_effects,
-        |s, on, _| {
-            s.patch_effects(SurfaceEffectsOverride {
-                bar_decoration_effects: Some(on),
-                ..SurfaceEffectsOverride::default()
-            });
-        },
-    )));
-}
-
-struct BarThemeEffectRow {
-    meta: SearchMeta,
-    parent_on: bool,
-    checked: bool,
-    parent_off_desc: &'static str,
-    overridden: bool,
-    patch: fn(bool) -> SurfaceEffectsOverride,
-}
-
-fn push_theme_effect_row(
-    look: &KylverLook,
-    query: &SearchQuery,
-    row_spec: BarThemeEffectRow,
-    rows: &mut Vec<Option<El>>,
-) {
-    if !row_spec.meta.matches(query) {
-        return;
-    }
-    let mut spec = row_spec.meta.row_spec().disabled(!row_spec.parent_on);
-    if row_spec.overridden {
-        spec.description = "Overridden while decoration shadow & glow are active on the bar.";
-    } else if !row_spec.parent_on {
-        spec.description = row_spec.parent_off_desc;
-    }
-    let patch = row_spec.patch;
-    rows.push(Some(switch_row(
-        look,
-        spec,
-        row_spec.checked,
-        move |s, on, _| s.patch_effects(patch(on)),
-    )));
-}
-
-fn bar_theme_effect_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
-    let look = &state.look;
-    let fx = &look.effects;
-    let overridden = linked::bar_decoration_override_active(state);
-
-    push_theme_effect_row(
-        look,
-        query,
-        BarThemeEffectRow {
-            meta: BAR_GLOW_META,
-            parent_on: fx.glow_on,
-            checked: fx.bar_glow,
-            parent_off_desc: "Turn on Element glow in Appearance to apply glow to the bar.",
-            overridden,
-            patch: |on| SurfaceEffectsOverride {
-                bar_glow: Some(on),
-                ..SurfaceEffectsOverride::default()
-            },
-        },
-        rows,
-    );
-    push_theme_effect_row(
-        look,
-        query,
-        BarThemeEffectRow {
-            meta: BAR_SHADOW_META,
-            parent_on: fx.shadow_on,
-            checked: fx.bar_shadow,
-            parent_off_desc: "Turn on Drop shadow in Appearance to apply shadow to the bar.",
-            overridden,
-            patch: |on| SurfaceEffectsOverride {
-                bar_shadow: Some(on),
-                ..SurfaceEffectsOverride::default()
-            },
-        },
-        rows,
-    );
 }
 
 fn display_mode_row(state: &SettingsState, mode: BarDisplayMode) -> El {
