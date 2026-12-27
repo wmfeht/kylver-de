@@ -510,3 +510,357 @@ fn displays_keep_changes_modal_accept_and_timeout() {
     );
     render_without_revert_banner(&mut rt, "after timeout");
 }
+
+fn open_hdr_profile_form(rt: &mut Panel, context: &str) {
+    let _ = rt.update_state(|state, tx| {
+        state.select_display("DP-1");
+        tx.scroll_into_view_in("settings-page-scroll", "hdr-windows-add-btn");
+        true
+    });
+    step_expect_frame(rt, &format!("{context}: scrolled to add button"));
+    rt.runtime_mut().settle_all();
+    step_expect_frame(rt, &format!("{context}: settled scroll"));
+    click_control(rt, "hdr-windows-add-btn", &format!("{context}: open form"));
+    rt.runtime_mut().settle_all();
+    step_expect_frame(rt, &format!("{context}: form open"));
+}
+
+fn presented_rect(rt: &Panel, key: &str) -> [f32; 4] {
+    rt.runtime()
+        .presented(key)
+        .unwrap_or_else(|| panic!("missing presented rect for {key}"))
+        .0
+}
+
+fn element_text_snapshot(rt: &Panel, key: &str) -> String {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(key))
+        .and_then(|el| el.label)
+        .unwrap_or_default()
+}
+
+fn tree_has_text(rt: &Panel, needle: &str) -> bool {
+    rt.runtime().elements().into_iter().any(|el| {
+        !el.exiting
+            && (el.text.as_deref().is_some_and(|t| t.contains(needle))
+                || el.label.as_deref().is_some_and(|l| l.contains(needle)))
+    })
+}
+
+fn scroll_to_key(rt: &mut Panel, key: &str, context: &str) {
+    let key_owned = key.to_owned();
+    let _ = rt.update_state(move |_state, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", key_owned);
+        true
+    });
+    step_expect_frame(rt, &format!("{context}: scroll {key}"));
+    rt.runtime_mut().settle_all();
+    step_expect_frame(rt, &format!("{context}: settled {key}"));
+}
+
+fn assert_hdr_form_copy_and_single_plus(rt: &Panel) {
+    let expected_copy = [
+        "New HDR window profile",
+        "App ID or glob",
+        "Required",
+        "Window title",
+        "Display label",
+        "Optional",
+        "Only on this display",
+        "LG Electronics 27GN950 \u{00B7} DP-1",
+    ];
+    for needle in expected_copy {
+        assert!(tree_has_text(rt, needle), "missing expected copy: {needle}");
+    }
+    let create_label = element_text_snapshot(rt, "hdr-draft-create");
+    assert_eq!(create_label, "Create Profile");
+    assert!(
+        !create_label.contains('+'),
+        "Create Profile label must not duplicate the Plus icon: {create_label:?}"
+    );
+}
+
+fn fill_hdr_draft(rt: &mut Panel, title: &str, label: &str, scoped: bool) {
+    let title = title.to_owned();
+    let label = label.to_owned();
+    let _ = rt.update_state(move |state, _| {
+        state
+            .draft_edits
+            .entry("hdr-draft-title".to_owned())
+            .or_insert_with(|| rune::TextEdit::new(""))
+            .replace_text(title);
+        state
+            .draft_edits
+            .entry("hdr-draft-label".to_owned())
+            .or_insert_with(|| rune::TextEdit::new(""))
+            .replace_text(label);
+        state.hdr_draft_output_scoped = scoped;
+        true
+    });
+}
+
+fn assert_inline_error_positioned_below_app_id(rt: &Panel) {
+    let alert = rt
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some("hdr-draft-app-id-error"))
+        .expect("inline alert element");
+    assert_eq!(alert.role, "alert");
+    assert!(tree_has_text(
+        rt,
+        kylver_settings::state::HDR_DRAFT_APP_ID_ERROR
+    ));
+
+    let app_rect = presented_rect(rt, "settings-text-hdr-draft-app-id");
+    let err_rect = presented_rect(rt, "hdr-draft-app-id-error");
+    let title_rect = presented_rect(rt, "settings-text-hdr-draft-title");
+    assert!(
+        err_rect[1] >= app_rect[1] + app_rect[3],
+        "inline error {err_rect:?} must sit directly below App ID input {app_rect:?}"
+    );
+    assert!(
+        err_rect[1] + err_rect[3] <= title_rect[1],
+        "inline error {err_rect:?} must appear above Window title input {title_rect:?}"
+    );
+}
+
+fn assert_blank_submit_rejected_inline(rt: &mut Panel) {
+    let (save_err, app_err, rule_count) = rt.inspect_state(|s| {
+        (
+            s.save_error.clone(),
+            s.hdr_draft_app_id_error,
+            s.hdr.window_rules.len(),
+        )
+    });
+    assert!(
+        save_err.is_none(),
+        "blank HDR submit must NOT set save_error"
+    );
+    assert!(rt.runtime().find("settings-error-banner").is_none());
+    assert_eq!(
+        app_err,
+        Some(kylver_settings::state::HDR_DRAFT_APP_ID_ERROR)
+    );
+    assert_eq!(rule_count, 0, "blank submit must not create an HDR rule");
+    assert_eq!(
+        focused_element_key(rt).as_deref(),
+        Some("settings-text-hdr-draft-app-id"),
+        "invalid submit must move focus back to App ID or glob"
+    );
+    assert_inline_error_positioned_below_app_id(rt);
+}
+
+#[test]
+fn hdr_profile_validation_is_inline_accessible_and_preserves_draft() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Displays, (1440.0, 900.0));
+    step_expect_frame(&mut rt, "hdr form: initial");
+
+    let add_label = element_text_snapshot(&rt, "hdr-windows-add-btn");
+    assert_eq!(add_label, "Add Window Profile");
+    assert!(!add_label.contains('+'));
+    assert!(!tree_has_text(&rt, "+ Add Window Profile"));
+
+    open_hdr_profile_form(&mut rt, "hdr form");
+    assert_hdr_form_copy_and_single_plus(&rt);
+    assert_eq!(
+        focused_element_key(&rt).as_deref(),
+        Some("settings-text-hdr-draft-app-id")
+    );
+
+    fill_hdr_draft(&mut rt, "Grand Theft", "Gaming", true);
+    scroll_to_key(&mut rt, "hdr-draft-create", "hdr form");
+    click_control(&mut rt, "hdr-draft-create", "hdr form: blank submit");
+    rt.runtime_mut().settle_all();
+    step_expect_frame(&mut rt, "hdr form: after blank submit");
+
+    assert_blank_submit_rejected_inline(&mut rt);
+    let draft = rt.inspect_state(|s| {
+        (
+            s.draft_edits
+                .get("hdr-draft-title")
+                .map(|e| e.text.clone())
+                .unwrap_or_default(),
+            s.draft_edits
+                .get("hdr-draft-label")
+                .map(|e| e.text.clone())
+                .unwrap_or_default(),
+            s.hdr_draft_output_scoped,
+        )
+    });
+    assert_eq!(draft, ("Grand Theft".to_owned(), "Gaming".to_owned(), true));
+
+    let _ = rt.update_state(|state, _| {
+        state
+            .draft_edits
+            .entry("hdr-draft-app-id".to_owned())
+            .or_insert_with(|| rune::TextEdit::new(""))
+            .replace_text("mpv");
+        state.sync_hdr_draft_app_id_error();
+        true
+    });
+    step_expect_frame(&mut rt, "hdr form: error cleared on valid input");
+    assert!(rt.inspect_state(|s| s.hdr_draft_app_id_error.is_none()));
+    assert!(rt.runtime().find("hdr-draft-app-id-error").is_none());
+
+    scroll_to_key(&mut rt, "hdr-draft-create", "hdr form: valid submit");
+    click_control(&mut rt, "hdr-draft-create", "hdr form: create exact");
+    assert!(rt.inspect_state(|s| !s.hdr_add_profile_open));
+    assert!(rt.inspect_state(|s| s.hdr.window_rules.iter().any(|r| {
+        r.matcher.app_id == kylver_tokens::hdr::MatchPattern::Exact("mpv".to_owned())
+            && r.matcher.title
+                == Some(kylver_tokens::hdr::MatchPattern::Exact(
+                    "Grand Theft".to_owned(),
+                ))
+            && r.label == "Gaming"
+            && r.matcher.output_name.as_deref() == Some("DP-1")
+    })));
+}
+
+#[test]
+fn hdr_profile_validates_on_blur_supports_glob_and_cancel_retry() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Displays, (1440.0, 900.0));
+    step_expect_frame(&mut rt, "hdr blur: initial");
+
+    open_hdr_profile_form(&mut rt, "hdr blur");
+    assert_eq!(
+        focused_element_key(&rt).as_deref(),
+        Some("settings-text-hdr-draft-app-id")
+    );
+    assert!(rt.inspect_state(|s| s.hdr_draft_app_id_error.is_none()));
+
+    send_key(&mut rt, KeyEvent::from(Key::Tab), "hdr blur: tab out");
+    assert_eq!(
+        focused_element_key(&rt).as_deref(),
+        Some("settings-text-hdr-draft-title"),
+        "blur validation must not trap focus away from Window title"
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.hdr_draft_app_id_error),
+        Some(kylver_settings::state::HDR_DRAFT_APP_ID_ERROR)
+    );
+    assert!(rt.runtime().find("hdr-draft-app-id-error").is_some());
+
+    scroll_to_key(&mut rt, "hdr-draft-cancel", "hdr blur: cancel");
+    click_control(&mut rt, "hdr-draft-cancel", "hdr blur: cancel click");
+    assert!(rt.inspect_state(|s| !s.hdr_add_profile_open));
+    assert!(rt.inspect_state(|s| s.hdr_draft_app_id_error.is_none()));
+
+    open_hdr_profile_form(&mut rt, "hdr blur: reopen");
+    assert!(rt.inspect_state(|s| s.hdr_draft_app_id_error.is_none()));
+    assert!(rt.runtime().find("hdr-draft-app-id-error").is_none());
+
+    let _ = rt.update_state(|state, _| {
+        state
+            .draft_edits
+            .entry("hdr-draft-app-id".to_owned())
+            .or_insert_with(|| rune::TextEdit::new(""))
+            .replace_text("steam_app_*");
+        state.sync_hdr_draft_app_id_error();
+        true
+    });
+    scroll_to_key(&mut rt, "hdr-draft-create", "hdr glob: submit");
+    click_control(&mut rt, "hdr-draft-create", "hdr glob: create");
+    assert!(rt.inspect_state(|s| s.hdr.window_rules.iter().any(|r| {
+        r.matcher.app_id == kylver_tokens::hdr::MatchPattern::Glob("steam_app_*".to_owned())
+    })));
+}
+
+#[test]
+fn hdr_profile_validation_is_independent_of_display_draft_and_recovery() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Displays, (1440.0, 900.0));
+    step_expect_frame(&mut rt, "hdr indep: initial");
+
+    let _ = rt.update_state(|state, _| {
+        state.select_display("DP-1");
+        state.update_display_draft("DP-1", |out| out.transform = 1);
+        assert!(state.display_draft_has_changes());
+        state.hdr_add_profile_open = true;
+        state.add_custom_hdr_profile();
+        true
+    });
+    let state_after_invalid = rt.inspect_state(|s| {
+        (
+            s.display_draft_has_changes(),
+            s.save_error.is_none(),
+            s.hdr_draft_app_id_error,
+        )
+    });
+    assert_eq!(
+        state_after_invalid,
+        (
+            true,
+            true,
+            Some(kylver_settings::state::HDR_DRAFT_APP_ID_ERROR)
+        )
+    );
+    assert_eq!(persisted_dp(&host, "before apply").transform, 0);
+
+    let _ = rt.update_state(|state, _| {
+        state.apply_display_draft();
+        true
+    });
+    let pending_before =
+        rt.inspect_state(|s| s.display_revert_pending.as_ref().map(|p| p.remaining_secs));
+    assert_eq!(pending_before, Some(DISPLAY_REVERT_TIMEOUT_SECS));
+
+    let _ = rt.update_state(|state, _| {
+        state.add_custom_hdr_profile();
+        true
+    });
+    let after_second_invalid = rt.inspect_state(|s| {
+        (
+            s.display_revert_pending.as_ref().map(|p| p.remaining_secs),
+            s.save_error.is_none(),
+        )
+    });
+    assert_eq!(
+        after_second_invalid,
+        (Some(DISPLAY_REVERT_TIMEOUT_SECS), true)
+    );
+    assert_eq!(persisted_dp(&host, "after invalid hdr submit").transform, 1);
+}
+
+#[test]
+fn hdr_profile_layout_responsive_and_square_mode() {
+    let (_host, mut wide) = open_page_at_size(SettingsPage::Displays, (1440.0, 900.0));
+    open_hdr_profile_form(&mut wide, "hdr wide");
+    scroll_to_key(&mut wide, "hdr-draft-create", "hdr wide");
+    click_control(&mut wide, "hdr-draft-create", "hdr wide: blank submit");
+    let wide_title = presented_rect(&wide, "settings-text-hdr-draft-title");
+    let wide_label = presented_rect(&wide, "settings-text-hdr-draft-label");
+    assert!(
+        (wide_title[1] - wide_label[1]).abs() <= 1.5 && wide_label[0] > wide_title[0],
+        "at 1440x900 Window title ({wide_title:?}) and Display label ({wide_label:?}) must sit side-by-side"
+    );
+
+    let (_host, mut narrow) = open_page_at_size(SettingsPage::Displays, (820.0, 720.0));
+    let _ = narrow.update_state(|state, _| {
+        state.patch_theme(ThemeOverride {
+            roundness: Some(0.0),
+            ..ThemeOverride::default()
+        });
+        state.select_display("DP-1");
+        state.hdr_add_profile_open = true;
+        state.add_custom_hdr_profile();
+        true
+    });
+    step_expect_frame(&mut narrow, "hdr compact square: initial");
+    scroll_to_key(&mut narrow, "hdr-draft-app-id-field", "hdr compact square");
+    let narrow_title = presented_rect(&narrow, "settings-text-hdr-draft-title");
+    let narrow_label = presented_rect(&narrow, "settings-text-hdr-draft-label");
+    assert!(
+        narrow_label[1] > narrow_title[1] + narrow_title[3]
+            && (narrow_label[0] - narrow_title[0]).abs() <= 1.5,
+        "below 880px Window title ({narrow_title:?}) and Display label ({narrow_label:?}) must stack cleanly"
+    );
+    let square_radius = narrow.inspect_state(|s| s.look.round(8.0));
+    assert_eq!(square_radius, 0.0);
+    assert!(narrow.runtime().find("hdr-draft-app-id-error").is_some());
+    assert!(tree_has_text(
+        &narrow,
+        "LG Electronics 27GN950 \u{00B7} DP-1"
+    ));
+}

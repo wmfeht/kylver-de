@@ -104,6 +104,15 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
 
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
+    build_for_compact(state, state.nav.rail.compact, menu_layer)
+}
+
+#[must_use]
+pub fn build_for_compact(
+    state: &SettingsState,
+    compact: bool,
+    menu_layer: &mut Vec<El>,
+) -> Vec<El> {
     let query = SearchQuery::parse(&state.search_query.text);
     let mut out = Vec::new();
 
@@ -111,7 +120,18 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         return out;
     }
 
-    append_sections(state, menu_layer, &query, &mut out);
+    let selected = selected_display(state);
+    append_sections(
+        &SectionContext {
+            state,
+            selected,
+            query: &query,
+            output_hit: search::selected_matches_output(state, selected, &query),
+            compact,
+        },
+        menu_layer,
+        &mut out,
+    );
     out
 }
 
@@ -120,6 +140,7 @@ pub(super) struct SectionContext<'a> {
     pub(super) selected: Option<&'a OutputSummary>,
     pub(super) query: &'a SearchQuery,
     pub(super) output_hit: bool,
+    pub(super) compact: bool,
 }
 
 impl SectionContext<'_> {
@@ -143,26 +164,14 @@ impl SectionContext<'_> {
     }
 }
 
-fn append_sections(
-    state: &SettingsState,
-    menu_layer: &mut Vec<El>,
-    query: &SearchQuery,
-    out: &mut Vec<El>,
-) {
-    let selected = selected_display(state);
-    let ctx = SectionContext {
-        state,
-        selected,
-        query,
-        output_hit: search::selected_matches_output(state, selected, query),
-    };
+fn append_sections(ctx: &SectionContext<'_>, menu_layer: &mut Vec<El>, out: &mut Vec<El>) {
     let mut sections = DisplaySections {
         out,
-        look: &state.look,
+        look: &ctx.state.look,
         first: true,
     };
-    append_core_sections(&ctx, menu_layer, &mut sections);
-    append_hdr_sections(&ctx, menu_layer, &mut sections);
+    append_core_sections(ctx, menu_layer, &mut sections);
+    append_hdr_sections(ctx, menu_layer, &mut sections);
 }
 
 fn append_core_sections(
@@ -227,7 +236,7 @@ fn append_hdr_sections(
     );
     sections.append(
         "PER-WINDOW HDR PROFILES",
-        hdr_windows::windows_section(ctx.state, ctx.query, menu_layer),
+        hdr_windows::windows_section(ctx.state, ctx.query, ctx.compact, menu_layer),
     );
 }
 

@@ -52,6 +52,10 @@ mod system;
 pub use bluetooth::{
     BluetoothAdapterPendingOp, BluetoothDevicePendingOp, BluetoothDiscoveryFailure,
 };
+pub use hdr::{
+    HDR_DRAFT_APP_ID_EDIT_KEY, HDR_DRAFT_APP_ID_ERROR, HDR_DRAFT_APP_ID_FIELD_KEY,
+    HDR_DRAFT_APP_ID_INPUT_KEY,
+};
 pub use network::{NetworkDeviceFailure, NetworkDevicePendingOp};
 pub use rules::TransparencyRuleDraft;
 
@@ -198,6 +202,7 @@ pub struct SettingsState {
     pub hdr_add_profile_open: bool,
     pub hdr_installed_apps: Vec<DesktopApp>,
     pub hdr_draft_output_scoped: bool,
+    pub hdr_draft_app_id_error: Option<&'static str>,
     pub window_rules: Vec<WindowRuleSummary>,
     pub transparency_add_open: bool,
     pub transparency_draft: TransparencyRuleDraft,
@@ -300,7 +305,7 @@ impl SettingsState {
         let (theme_snapshot, shell_config) = (host.theme_snapshot(), host.shell_config());
         let t = &theme_snapshot.tokens;
 
-        let mut state = Self {
+        Self {
             look: build_look(&theme_snapshot, &shell_config, true),
             window_inner_gap: fields::window_gap(f64::from(t.space.inner_gap)),
             window_outer_gap: fields::window_gap(f64::from(t.space.outer_gap)),
@@ -342,6 +347,7 @@ impl SettingsState {
             hdr_add_profile_open: false,
             hdr_installed_apps: Vec::new(),
             hdr_draft_output_scoped: false,
+            hdr_draft_app_id_error: None,
             window_rules: host.load_window_rules(),
             transparency_add_open: false,
             transparency_draft: TransparencyRuleDraft::default(),
@@ -415,9 +421,13 @@ impl SettingsState {
             theme_snapshot,
             shell_config,
             host,
-        };
-        state.finalize_init(&initial_target.into());
-        state
+        }
+        .finalized(&initial_target.into())
+    }
+
+    fn finalized(mut self, initial_target: &PageTarget) -> Self {
+        self.finalize_init(initial_target);
+        self
     }
 
     fn refresh_keybinds(&mut self) {
