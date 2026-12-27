@@ -97,22 +97,37 @@ fn assert_thumb_moves_to_bottom(case: &PanelCase) {
 
 #[test]
 fn overflowing_quick_panels_show_resting_thumb_that_reaches_bottom_at_600px() {
-    for case in [
-        PanelCase {
-            ext_id: "kylver.monitor",
-            scroll_key: "luau-panel-scroll:kylver.monitor",
-            end_key: "luau:kylver.monitor:monitor_layout_canvas",
-            viewport_size: (1024.0, 600.0),
-        },
-        PanelCase {
-            ext_id: "kylver.network",
-            scroll_key: "luau-panel-scroll:kylver.network",
-            end_key: "luau:kylver.network:wifi_list_scroll",
-            viewport_size: (1024.0, 600.0),
-        },
-    ] {
-        assert_thumb_moves_to_bottom(&case);
-    }
+    assert_thumb_moves_to_bottom(&PanelCase {
+        ext_id: "kylver.network",
+        scroll_key: "luau-panel-scroll:kylver.network",
+        end_key: "luau:kylver.network:wifi_list_scroll",
+        viewport_size: (1024.0, 600.0),
+    });
+
+    let mut monitor = popup("kylver.monitor", FixtureProfile::Stress, (1024.0, 600.0));
+    let (bar_collapsed, _) =
+        find_scrollbar_parts(&monitor.elements(), "luau-panel-scroll:kylver.monitor");
+    assert!(
+        bar_collapsed.opacity < 0.01,
+        "collapsed monitor panel should fit at 600px"
+    );
+    assert!(monitor.click_key("luau:kylver.monitor:display_details_toggle"));
+    let top_elements = monitor.elements();
+    let (bar_top, thumb_top) =
+        find_scrollbar_parts(&top_elements, "luau-panel-scroll:kylver.monitor");
+    assert!(
+        bar_top.opacity > 0.9,
+        "expanded monitor panel must show overflow bar at 600px"
+    );
+    scroll_to_end(&mut monitor, "luau-panel-scroll:kylver.monitor");
+    let bot_elements = monitor.elements();
+    let (_, thumb_bot) = find_scrollbar_parts(&bot_elements, "luau-panel-scroll:kylver.monitor");
+    assert!(thumb_bot.rect[1] > thumb_top.rect[1]);
+    let end_el = find_el(&bot_elements, "luau:kylver.monitor:monitor_layout_canvas");
+    assert_eq!(
+        end_el.visible, end_el.rect,
+        "monitor_layout_canvas clipped at bottom"
+    );
 
     let mut power = popup("kylver.power", FixtureProfile::Stress, (1024.0, 600.0));
     let (bar_collapsed, _) =
@@ -170,7 +185,7 @@ fn notifications_scrollbar_stops_above_fixed_settings_action_at_600px() {
 }
 
 #[test]
-fn rich_768px_hides_scrollbar_when_fit_and_shows_it_for_monitor() {
+fn rich_768px_hides_scrollbar_when_fit_and_shows_it_when_monitor_expands() {
     for (ext_id, scroll_key, should_overflow) in [
         ("kylver.power", "luau-panel-scroll:kylver.power", false),
         ("kylver.network", "luau-panel-scroll:kylver.network", false),
@@ -179,9 +194,9 @@ fn rich_768px_hides_scrollbar_when_fit_and_shows_it_for_monitor() {
             "luau:kylver.audio:audio_panel_scroll",
             false,
         ),
-        ("kylver.monitor", "luau-panel-scroll:kylver.monitor", true),
+        ("kylver.monitor", "luau-panel-scroll:kylver.monitor", false),
     ] {
-        let harness = popup(ext_id, FixtureProfile::Rich, (1366.0, 768.0));
+        let mut harness = popup(ext_id, FixtureProfile::Rich, (1366.0, 768.0));
         let elements = harness.elements();
         let (bar, _) = find_scrollbar_parts(&elements, scroll_key);
         if should_overflow {
@@ -193,6 +208,14 @@ fn rich_768px_hides_scrollbar_when_fit_and_shows_it_for_monitor() {
             assert!(
                 bar.opacity < 0.01,
                 "{ext_id} should hide overflow cue when content fits"
+            );
+        }
+        if ext_id == "kylver.monitor" {
+            assert!(harness.click_key("luau:kylver.monitor:display_details_toggle"));
+            let (expanded_bar, _) = find_scrollbar_parts(&harness.elements(), scroll_key);
+            assert!(
+                expanded_bar.opacity > 0.9,
+                "expanded monitor panel should show overflow cue at 768px"
             );
         }
     }

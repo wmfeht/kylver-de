@@ -32,11 +32,11 @@ fn monitor_changed_and_toggle_panel_sync_state() {
         panic!("expected eDP-1 brightness slider after monitor.changed");
     };
     assert_eq!(edp_slider.value, 44.0);
-    let Some(dp_multi) = find_slider(&panel, "multi_brightness_slider:DP-1") else {
-        panic!("expected DP-1 multi-monitor slider after monitor.changed");
+    let Some(dp_slider) = find_slider(&panel, "brightness_slider:DP-1") else {
+        panic!("expected DP-1 brightness slider after monitor.changed");
     };
     assert_eq!(
-        dp_multi.value, 55.0,
+        dp_slider.value, 55.0,
         "display_backlight update must not overwrite external DDC/CI brightness"
     );
     let Some(nl_slider) = find_slider(&panel, "night_light_temp_slider") else {
@@ -210,15 +210,39 @@ fn existing_resolution_refresh_scale_rotation_and_layout_map_regression_free() {
             .any(|cmd| matches!(cmd, UiCommand::ClosePanel { .. })),
         "Escape when rotation menu is closed must close the monitor panel"
     );
+    drop(s);
+
+    let reopened = render_panel_or_panic(&mut mgr, "eDP-1");
+    assert!(
+        !has_key(&reopened, "monitor_layout_canvas"),
+        "reopening after Escape close must collapse Display details"
+    );
+    assert!(!has_key(&reopened, "rotation_menu"));
 }
 
 fn check_display_sections(mgr: &mut ExtensionManager) {
-    // Verify all existing C03 panel sections remain rendered cleanly.
+    let collapsed = render_panel_or_panic(mgr, "eDP-1");
+    let collapsed_texts = collect_texts(&collapsed);
+    for expected in [
+        "Displays",
+        "Brightness",
+        "Built-in Laptop",
+        "All Displays",
+        "Night Light",
+        "Text size",
+        "Display details",
+    ] {
+        assert!(
+            collapsed_texts.iter().any(|t| t == expected),
+            "expected '{expected}' in collapsed panel, got {collapsed_texts:?}"
+        );
+    }
+    assert!(!has_key(&collapsed, "monitor_layout_canvas"));
+
+    dispatch_or_panic(mgr, "toggle_details", json!({}));
     let panel = render_panel_or_panic(mgr, "eDP-1");
     let texts = collect_texts(&panel);
     for expected in [
-        "Built-in Laptop",
-        "Text Size",
         "Scale",
         "Resolution",
         "Refresh Rate",
@@ -229,7 +253,7 @@ fn check_display_sections(mgr: &mut ExtensionManager) {
     ] {
         assert!(
             texts.iter().any(|t| t == expected),
-            "expected C03 section '{expected}' in panel, got {texts:?}"
+            "expected '{expected}' in expanded details, got {texts:?}"
         );
     }
     assert!(has_key(&panel, "monitor_layout_canvas"));

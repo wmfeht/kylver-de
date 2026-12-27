@@ -202,17 +202,28 @@ pub(super) fn apply_events<S: LuauHostTarget>(
         });
     }
 
-    if let Some(action) = events.on_key.clone() {
-        let sink = Arc::clone(&ctx.action_sink);
-        let ext_id = ctx.ext_id.clone();
-        node_el = node_el.on_key(move |_s: &mut S, ev: &KeyEvent, _tx: &mut Tx| {
-            let payload = merge_event_payload(action.payload.as_ref(), key_event_to_json(ev));
-            sink.dispatch_action(&ext_id, &action.handler, payload);
-            true
-        });
-    }
+    attach_key_handler::<S>(node_el, events, ctx)
+}
 
-    node_el
+fn attach_key_handler<S: LuauHostTarget>(
+    node_el: El,
+    events: &ActionBinding,
+    ctx: &RenderViewCtx<'_>,
+) -> El {
+    let Some(action) = events.on_key.clone() else {
+        return node_el;
+    };
+    let sink = Arc::clone(&ctx.action_sink);
+    let ext_id = ctx.ext_id.clone();
+    node_el.on_key(move |_s: &mut S, ev: &KeyEvent, _tx: &mut Tx| {
+        // Keep Tab on Rune's focus traversal chain instead of consuming it in panel containers.
+        if ev.key == rune::Key::Tab {
+            return false;
+        }
+        let payload = merge_event_payload(action.payload.as_ref(), key_event_to_json(ev));
+        sink.dispatch_action(&ext_id, &action.handler, payload);
+        true
+    })
 }
 
 pub(super) fn attach_collapsed<S: LuauHostTarget>(

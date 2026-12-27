@@ -439,12 +439,12 @@ impl ShellComponent for LuauPanelSurface {
             dispatcher.dispatch(ShellAction::RequestRedraw);
             return true;
         }
+        if key.key == Key::Tab {
+            return false;
+        }
         let dispatch = self.dispatch_panel_key(key);
         if let Some((ext_id, (true, reveal))) = dispatch {
-            if let Some(target) = reveal {
-                tx.scroll_into_view(format!("luau:{ext_id}:{target}"));
-            }
-            dispatcher.dispatch(ShellAction::RequestRedraw);
+            finish_handled_key((&ext_id, reveal), tx, dispatcher);
             return true;
         }
         if self.handle_fallback_key(key, dispatcher) {
@@ -539,6 +539,17 @@ impl Drop for LuauPanelSurface {
     fn drop(&mut self) {
         self.image_pool.clear();
     }
+}
+
+fn finish_handled_key(
+    (ext_id, reveal): (&str, Option<String>),
+    tx: &mut Tx,
+    dispatcher: &ShellDispatcher,
+) {
+    if let Some(target) = reveal {
+        tx.scroll_into_view(format!("luau:{ext_id}:{target}"));
+    }
+    dispatcher.dispatch(ShellAction::RequestRedraw);
 }
 
 #[cfg(test)]

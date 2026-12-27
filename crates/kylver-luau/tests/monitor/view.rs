@@ -144,8 +144,7 @@ pub(super) fn find_slider(node: &ViewNode, target_key: &str) -> Option<SliderSna
 
 #[derive(Debug)]
 pub(super) struct ToggleSnapshot {
-    pub(super) label: String,
-    pub(super) description: Option<String>,
+    pub(super) a11y_label: Option<String>,
     pub(super) checked: bool,
     pub(super) on_change: Option<ActionRef>,
 }
@@ -155,8 +154,6 @@ pub(super) fn find_toggle(node: &ViewNode, target_key: &str) -> Option<ToggleSna
     walk_nodes(node, &mut |n| {
         if let ViewNode::Toggle {
             props,
-            label,
-            description,
             checked,
             on_change,
             ..
@@ -164,31 +161,10 @@ pub(super) fn find_toggle(node: &ViewNode, target_key: &str) -> Option<ToggleSna
             && props.events.key.as_deref() == Some(target_key)
         {
             result = Some(ToggleSnapshot {
-                label: label.clone(),
-                description: description.clone(),
+                a11y_label: props.events.a11y_label.clone(),
                 checked: *checked,
                 on_change: on_change.clone(),
             });
-        }
-    });
-    result
-}
-
-pub(super) fn find_button_on_press(
-    node: &ViewNode,
-    target_key: &str,
-) -> Option<(String, bool, Option<ActionRef>)> {
-    let mut result = None;
-    walk_nodes(node, &mut |n| {
-        if let ViewNode::Button {
-            props,
-            label,
-            active,
-            ..
-        } = n
-            && props.events.key.as_deref() == Some(target_key)
-        {
-            result = Some((label.clone(), *active, props.events.on_press.clone()));
         }
     });
     result

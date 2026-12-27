@@ -2,6 +2,22 @@
 
 use super::*;
 
+fn assert_selected_output(panel: &ViewNode, expected: &str, others: &[&str]) {
+    assert!(has_key(panel, &format!("selected_check:{expected}")));
+    for other in others {
+        assert!(!has_key(panel, &format!("selected_check:{other}")));
+    }
+}
+
+fn assert_display_labels(texts: &[String], expected: &[&str]) {
+    for label in expected {
+        assert!(
+            texts.iter().any(|t| t == label),
+            "expected '{label}' in panel texts, got {texts:?}"
+        );
+    }
+}
+
 #[test]
 fn per_monitor_brightness_mixed_sysfs_ddc_and_multi_monitor_list() {
     let bridge = Arc::new(MonitorMockBridge::new(
@@ -9,7 +25,6 @@ fn per_monitor_brightness_mixed_sysfs_ddc_and_multi_monitor_list() {
     ));
     let mut mgr = load_monitor_extension(Arc::clone(&bridge));
 
-    // Verify brightness_list() was queried during init.
     {
         let s = bridge.lock_state();
         assert!(
@@ -21,77 +36,67 @@ fn per_monitor_brightness_mixed_sysfs_ddc_and_multi_monitor_list() {
     }
 
     check_internal_display_and_list(&mut mgr);
-
     check_brightness_commits(&mut mgr, &bridge);
 
-    // 3. Select DP-1 (external DDC/CI) -> shows 'Brightness · DDC/CI' slider.
     dispatch_or_panic(&mut mgr, "select_monitor", json!({ "index": 2 }));
     let panel_dp = render_panel_or_panic(&mut mgr, "DP-1");
-    let dp_texts = collect_texts(&panel_dp);
-    assert!(
-        dp_texts.iter().any(|t| t == "Brightness · DDC/CI"),
-        "expected 'Brightness · DDC/CI' header for external DDC/CI display, got {dp_texts:?}"
-    );
+    assert_display_labels(&collect_texts(&panel_dp), &["2 · DP-1 · DDC/CI"]);
+    assert_selected_output(&panel_dp, "DP-1", &["eDP-1", "HDMI-A-1"]);
     assert!(has_key(&panel_dp, "brightness_slider:DP-1"));
 
-    // 4. Select HDMI-A-1 (unavailable) -> selected monitor brightness slider is hidden cleanly.
     dispatch_or_panic(&mut mgr, "select_monitor", json!({ "index": 3 }));
     let panel_hdmi = render_panel_or_panic(&mut mgr, "HDMI-A-1");
+    assert_selected_output(&panel_hdmi, "HDMI-A-1", &["eDP-1", "DP-1"]);
     assert!(
         !has_key(&panel_hdmi, "brightness_slider:HDMI-A-1"),
-        "unavailable monitor must hide its selected brightness slider"
+        "unavailable monitor must hide its brightness slider"
     );
-    let hdmi_texts = collect_texts(&panel_hdmi);
     assert!(
-        !hdmi_texts.iter().any(|t| t.starts_with("Brightness")),
-        "unavailable monitor must not display a Brightness header, got {hdmi_texts:?}"
+        has_key(&panel_hdmi, "brightness_slider:eDP-1")
+            && has_key(&panel_hdmi, "brightness_slider:DP-1")
     );
 }
 
 fn check_internal_display_and_list(mgr: &mut ExtensionManager) {
-    // 1. eDP-1 (internal sysfs) selected: shows selected slider + Internal tag + multi-monitor list.
     let panel_edp = render_panel_or_panic(mgr, "eDP-1");
-    let edp_texts = collect_texts(&panel_edp);
-    assert!(
-        edp_texts.iter().any(|t| t == "Brightness"),
-        "expected 'Brightness' header for eDP-1, got {edp_texts:?}"
+    assert_display_labels(
+        &collect_texts(&panel_edp),
+        &[
+            "Brightness",
+            "1 · eDP-1",
+            "2 · DP-1 · DDC/CI",
+            "3 · HDMI-A-1",
+        ],
     );
-    assert!(
-        edp_texts.iter().any(|t| t == "Internal"),
-        "expected 'Internal' backend tag for sysfs monitor, got {edp_texts:?}"
-    );
+    assert!(has_key(&panel_edp, "brightness_group"));
+    assert_selected_output(&panel_edp, "eDP-1", &["DP-1", "HDMI-A-1"]);
+
     let Some(edp_slider) = find_slider(&panel_edp, "brightness_slider:eDP-1") else {
         panic!("expected brightness_slider:eDP-1");
     };
-    assert_eq!(edp_slider.min, 1.0);
-    assert_eq!(edp_slider.max, 100.0);
-    assert_eq!(edp_slider.value, 80.0);
-
-    // Compact multi-monitor brightness list appears since 2 outputs (eDP-1, DP-1) are available.
-    assert!(
-        has_key(&panel_edp, "multi_monitor_brightness_section"),
-        "expected compact multi-monitor brightness list when >= 2 outputs are available"
-    );
-    assert!(
-        !has_key(&panel_edp, "multi_brightness_slider:eDP-1"),
-        "selected monitor must not repeat in the other-displays brightness list"
-    );
-    assert!(has_key(&panel_edp, "multi_brightness_slider:DP-1"));
-    assert!(
-        !has_key(&panel_edp, "multi_brightness_slider:HDMI-A-1"),
-        "unavailable HDMI-A-1 must not appear in multi-monitor brightness list"
-    );
-    let Some(multi_dp) = find_slider(&panel_edp, "multi_brightness_slider:DP-1") else {
-        panic!("expected multi_brightness_slider:DP-1");
-    };
-    assert_eq!(multi_dp.min, 0.0);
-    assert_eq!(multi_dp.value, 55.0);
     assert_eq!(
-        multi_dp.on_commit.as_ref().map(|a| a.handler.as_str()),
+        (edp_slider.min, edp_slider.max, edp_slider.value),
+        (1.0, 100.0, 80.0)
+    );
+
+    assert!(
+        !has_key(&panel_edp, "multi_monitor_brightness_section"),
+        "unified brightness card replaces separate other-displays section"
+    );
+    assert!(
+        !has_key(&panel_edp, "brightness_slider:HDMI-A-1"),
+        "unavailable HDMI-A-1 must not show a brightness slider"
+    );
+    let Some(dp_slider) = find_slider(&panel_edp, "brightness_slider:DP-1") else {
+        panic!("expected brightness_slider:DP-1");
+    };
+    assert_eq!((dp_slider.min, dp_slider.value), (0.0, 55.0));
+    assert_eq!(
+        dp_slider.on_commit.as_ref().map(|a| a.handler.as_str()),
         Some("output_brightness_commit")
     );
     assert_eq!(
-        multi_dp
+        dp_slider
             .on_commit
             .as_ref()
             .and_then(|a| a.payload.as_ref())
@@ -364,8 +369,8 @@ fn brightness_set_failure_rolls_back_optimistic_ui_and_clears_hold() {
     );
     let panel_edp = render_panel_or_panic(&mut mgr, "eDP-1");
     assert_eq!(
-        find_slider(&panel_edp, "multi_brightness_slider:DP-1")
-            .expect("DP-1 multi slider")
+        find_slider(&panel_edp, "brightness_slider:DP-1")
+            .expect("DP-1 slider")
             .value,
         55.0,
         "failed output_brightness_change must revert optimistic UI state"
@@ -397,8 +402,8 @@ fn brightness_set_failure_rolls_back_optimistic_ui_and_clears_hold() {
     );
     let panel_live = render_panel_or_panic(&mut mgr, "eDP-1");
     assert_eq!(
-        find_slider(&panel_live, "multi_brightness_slider:DP-1")
-            .expect("DP-1 multi slider")
+        find_slider(&panel_live, "brightness_slider:DP-1")
+            .expect("DP-1 slider")
             .value,
         62.0
     );
@@ -621,8 +626,8 @@ fn new_drag_after_expired_hold_does_not_inherit_stale_or_emitted_values() {
         "expired hold emitted_values must not leak into a new drag"
     );
     assert_eq!(
-        find_slider(&panel_dp, "multi_brightness_slider:eDP-1")
-            .expect("eDP-1 multi slider")
+        find_slider(&panel_dp, "brightness_slider:eDP-1")
+            .expect("eDP-1 slider")
             .value,
         80.0,
         "expired hold stale_percent must not leak into a new drag"

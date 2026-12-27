@@ -77,9 +77,9 @@ pub(super) fn apply_update_to_instance(
     update: Update<'_>,
     budget: Duration,
     wall_budget: Duration,
-) -> Result<(), LuauError> {
+) -> Result<bool, LuauError> {
     if !matches!(ext.status, ExtensionStatus::Active) {
-        return Ok(());
+        return Ok(false);
     }
     let (hook, action, payload) = match update {
         Update::Action(id, payload) => ("on_action", Some(id), payload),
@@ -90,7 +90,7 @@ pub(super) fn apply_update_to_instance(
         ),
     };
     let Some(lua) = ext.lua.as_ref() else {
-        return Ok(());
+        return Ok(false);
     };
     let call_res = (|| {
         let module: Table = lua
@@ -103,16 +103,17 @@ pub(super) fn apply_update_to_instance(
             .get::<Option<Function>>(hook)
             .map_err(|e| split_lua_error(&e, false))?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let value = to_lua_value(lua, &payload).map_err(|e| split_lua_error(&e, false))?;
         let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget, wall_budget);
-        match action {
-            Some(id) => function.call::<()>((state, id, value)),
-            None => function.call::<()>((state, value)),
+        let ret = match action {
+            Some(id) => function.call::<Value>((state, id, value)),
+            None => function.call::<Value>((state, value)),
         }
         .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
-        guard.check_timeout()
+        guard.check_timeout()?;
+        Ok(matches!(ret, Value::Boolean(true)))
     })();
     finish_callback(ext, ext_id, budget, wall_budget, call_res)
 }

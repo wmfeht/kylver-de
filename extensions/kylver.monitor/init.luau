@@ -804,14 +804,22 @@ local function apply_layout_positions(state: MonitorState)
 	end
 end
 
+local function reset_panel_transient_state(state: MonitorState)
+	state.panel_open = false
+	state.panel_open_by_monitor = {}
+	state.details_expanded = false
+	state.rotate_menu_open = false
+	state.drag_session = nil
+end
+
 local function sync_toggle_panel(state: MonitorState, monitor: string?): boolean
 	local ok_t, res: any = pcall(shell.ui.toggle_panel, EXT_ID, monitor)
 	local next_open = not state.panel_open
 	if ok_t and type(res) == "table" and type(res.visible) == "boolean" then
 		next_open = res.visible
 	end
-	state.panel_open = next_open
 	if next_open then
+		state.panel_open = true
 		local ok_out, outputs = pcall(shell.compositor.outputs)
 		if ok_out and type(outputs) == "table" then
 			apply_outputs(state, outputs)
@@ -820,8 +828,7 @@ local function sync_toggle_panel(state: MonitorState, monitor: string?): boolean
 		refresh_night_light(state)
 		refresh_text_size(state)
 	else
-		state.rotate_menu_open = false
-		state.drag_session = nil
+		reset_panel_transient_state(state)
 	end
 	return next_open
 end
@@ -851,8 +858,10 @@ function M.init(): MonitorState
 			yielded_outputs = {},
 		},
 		mirror = false,
+		details_expanded = false,
 		rotate_menu_open = false,
 		panel_open = false,
+		panel_open_by_monitor = {},
 		canvas_width = 336,
 		canvas_height = 136,
 		drag_session = nil,
@@ -935,6 +944,29 @@ function M.render_bar(state: MonitorState, ctx: any): any
 			and ctx.monitor_name ~= ""
 		then ctx.monitor_name
 		else nil
+	if type(ctx) == "table" and type(ctx.panel_open) == "boolean" then
+		local mon_key = bar_monitor or "primary"
+		local was_any_open = false
+		for _, open in pairs(state.panel_open_by_monitor) do
+			if open then
+				was_any_open = true
+				break
+			end
+		end
+		state.panel_open_by_monitor[mon_key] = ctx.panel_open
+		local any_open = false
+		for _, open in pairs(state.panel_open_by_monitor) do
+			if open then
+				any_open = true
+				break
+			end
+		end
+		if any_open then
+			state.panel_open = true
+		elseif was_any_open then
+			reset_panel_transient_state(state)
+		end
+	end
 	local mon = find_monitor_by_name(state, bar_monitor) or selected_monitor(state)
 	local glyph = if mon and mon.internal then "󰌢" else "󰍹"
 	local tooltip = if mon
@@ -984,7 +1016,7 @@ function M.render_panel(state: MonitorState, panel_ctx: any): any
 	return Panel.render(state, panel_ctx)
 end
 
-function M.on_action(state: MonitorState, action_id: string, payload: any)
+function M.on_action(state: MonitorState, action_id: string, payload: any): boolean?
 	if action_id == "toggle_panel" then
 		local monitor: string? = nil
 		if type(payload) == "table" then
@@ -995,7 +1027,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 			end
 		end
 		sync_toggle_panel(state, monitor)
-		return
+		return nil
 	end
 
 	if action_id == "bar_wheel" then
@@ -1020,7 +1052,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 			elseif mon ~= nil then (mon.brightness_available == true)
 			else state.brightness_available
 		if not avail then
-			return
+			return nil
 		end
 
 		local step = if type(state.config.brightness_step) == "number"
@@ -1081,12 +1113,28 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				sync_selected_brightness(state)
 			end
 		end
-		return
+		return nil
+	end
+
+	if action_id == "open_settings" then
+		pcall(shell.ui.open_settings, "displays")
+		return nil
+	end
+
+	if action_id == "toggle_details" then
+		state.details_expanded = not state.details_expanded
+		if not state.details_expanded then
+			state.rotate_menu_open = false
+		end
+		return nil
 	end
 
 	if action_id == "select_monitor" and type(payload) == "table" and type(payload.index) == "number" then
 		local index = math.clamp(math.floor(payload.index), 1, math.max(1, #state.monitors))
 		state.rotate_menu_open = payload.rotate == true and (index ~= state.selected_index or not state.rotate_menu_open)
+		if state.rotate_menu_open then
+			state.details_expanded = true
+		end
 		state.selected_index = index
 		local mon = selected_monitor(state)
 		if mon ~= nil then
@@ -1096,12 +1144,12 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 			end
 			sync_selected_brightness(state)
 		end
-		return
+		return nil
 	end
 
 	if action_id == "toggle_rotate_menu" then
 		state.rotate_menu_open = not state.rotate_menu_open
-		return
+		return nil
 	end
 
 	if action_id == "set_rotation" and type(payload) == "table" then
@@ -1115,7 +1163,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				transform = t,
 			})
 		end
-		return
+		return nil
 	end
 
 	if action_id == "set_scale" and type(payload) == "table" then
@@ -1129,7 +1177,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				scale_120 = s120,
 			})
 		end
-		return
+		return nil
 	end
 
 	if action_id == "set_resolution" and type(payload) == "table" then
@@ -1145,7 +1193,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				height = h,
 			})
 		end
-		return
+		return nil
 	end
 
 	if action_id == "set_refresh" and type(payload) == "table" then
@@ -1164,7 +1212,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				refresh_mhz = mhz,
 			})
 		end
-		return
+		return nil
 	end
 
 	if
@@ -1233,7 +1281,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				end
 			end
 		end
-		return
+		return nil
 	end
 
 	if action_id == "toggle_night_light" or action_id == "night_light_toggle" then
@@ -1293,7 +1341,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				shell.log.warn("set_night_light failed: " .. tostring(err))
 			end
 		end
-		return
+		return nil
 	end
 
 	if action_id == "night_light_temp_change" or action_id == "night_light_temp_commit" then
@@ -1320,7 +1368,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				end
 			end
 		end
-		return
+		return nil
 	end
 
 	if action_id == "set_night_light_preset" then
@@ -1351,7 +1399,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				shell.log.warn("set_night_light failed: " .. tostring(err))
 			end
 		end
-		return
+		return nil
 	end
 
 	if action_id == "text_size_change" or action_id == "text_size_commit" then
@@ -1366,13 +1414,13 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				pcall(shell.theme.set_text_size, { size = px })
 			end
 		end
-		return
+		return nil
 	end
 
 	if action_id == "set_monitor_enabled" then
 		local mon = selected_monitor(state)
 		if mon == nil then
-			return
+			return nil
 		end
 		local next_enabled = if type(payload) == "table" and type(payload.checked) == "boolean"
 			then payload.checked
@@ -1386,7 +1434,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				end
 			end
 			if mon.enabled ~= false and (mon.mirror_of == nil or mon.mirror_of == "") and enabled_independent <= 1 then
-				return
+				return nil
 			end
 		end
 		mon.enabled = next_enabled
@@ -1394,7 +1442,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 			name = mon.name,
 			enabled = next_enabled,
 		})
-		return
+		return nil
 	end
 
 	if action_id == "set_mirror_mode" then
@@ -1433,7 +1481,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				apply_outputs(state, outputs)
 			end
 		end
-		return
+		return nil
 	end
 
 	if action_id == "layout_drag" and type(payload) == "table" then
@@ -1453,7 +1501,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				sync_selected_brightness(state)
 			end
 		elseif session == nil then
-			return
+			return nil
 		elseif payload.cancelled == true or phase == "cancel" then
 			LayoutMap.cancel_drag(state.monitors, session)
 			state.drag_session = nil
@@ -1469,39 +1517,52 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				end
 			end
 		end
-		return
+		return nil
 	end
 
-	if action_id == "panel_key" and type(payload) == "table" then
+	if (action_id == "panel_key" or action_id == "key") and type(payload) == "table" then
 		local key = if type(payload.key) == "string" then string.lower(payload.key) else ""
 		local ctrl = payload.ctrl == true
 		if key == "escape" then
 			if state.rotate_menu_open then
 				state.rotate_menu_open = false
+				return true
 			else
-				state.panel_open = false
+				reset_panel_transient_state(state)
 				pcall(shell.ui.close_panel, EXT_ID)
+				return true
 			end
 		elseif key == "r" then
-			state.rotate_menu_open = not state.rotate_menu_open
+			if not state.details_expanded then
+				state.details_expanded = true
+				state.rotate_menu_open = true
+			else
+				state.rotate_menu_open = not state.rotate_menu_open
+			end
+			return true
 		elseif ctrl and (key == "h" or key == "left") then
 			if LayoutMap.snap_direction(state.monitors, state.selected_index, "left") then
 				apply_layout_positions(state)
 			end
+			return true
 		elseif ctrl and (key == "l" or key == "right") then
 			if LayoutMap.snap_direction(state.monitors, state.selected_index, "right") then
 				apply_layout_positions(state)
 			end
+			return true
 		elseif ctrl and (key == "k" or key == "up") then
 			if LayoutMap.snap_direction(state.monitors, state.selected_index, "up") then
 				apply_layout_positions(state)
 			end
+			return true
 		elseif ctrl and (key == "j" or key == "down") then
 			if LayoutMap.snap_direction(state.monitors, state.selected_index, "down") then
 				apply_layout_positions(state)
 			end
+			return true
 		end
 	end
+	return nil
 end
 
 return M
