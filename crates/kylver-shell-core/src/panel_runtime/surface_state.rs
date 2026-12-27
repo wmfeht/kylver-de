@@ -81,6 +81,7 @@ impl<S: 'static> CpuPanelRuntime<S> {
         }
         self.viewport = next;
         self.runtime.set_viewport(next.logical_size, next.scale);
+        self.force_commit = true;
         self.dirty = true;
     }
 }

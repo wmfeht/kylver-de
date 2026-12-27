@@ -612,7 +612,6 @@ local function render_empty_state(state: WallpaperPickerState, modal_ctx: any, m
 		bg = "surface.base",
 		border_width = 1,
 		border_color = "text.muted",
-		backdrop_blur = 14,
 		radius = card_r,
 		surface_effects = "panel",
 	}, {

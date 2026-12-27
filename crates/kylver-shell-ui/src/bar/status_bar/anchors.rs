@@ -184,9 +184,16 @@ impl BarRenderCtx<'_> {
             transform: self.transform.clone(),
         };
         let hover = tooltip.map(|text| (anchor.clone(), text));
-        let node = node.on_layout(move |sink: &mut S, rect| anchor.on_layout(sink, rect));
+        let has_surface_layout = self.transform.surface_layout.is_some();
+        let node = node.on_layout_tx(move |sink: &mut S, rect, tx: &mut Tx| {
+            if has_surface_layout {
+                tx.live_only();
+            }
+            anchor.on_layout(sink, rect);
+        });
         if let Some((anchor, text)) = hover {
-            node.on_hover_change(move |sink: &mut S, hovered, _tx: &mut Tx| {
+            node.on_hover_change(move |sink: &mut S, hovered, tx: &mut Tx| {
+                tx.live_only();
                 anchor.on_hover(sink, hovered, &text);
             })
         } else {

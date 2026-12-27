@@ -68,11 +68,12 @@ fn open_settings(paths: &ServicePaths, root: &Path) -> SettingsPanel {
 
 fn step_settings(rt: &mut SettingsPanel) {
     rt.runtime_mut().settle_all();
-    let commit = rt
+    if let Some(commit) = rt
         .step_frame(0.0, PanelGlassSpec::default())
         .expect("step settings")
-        .expect("settings commit");
-    rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    {
+        rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    }
 }
 
 fn set_search(rt: &mut SettingsPanel, query: &str) {

@@ -390,9 +390,22 @@ pub struct OutputSceneSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct DamageHistoryEntry {
+    damage: FrameDamage,
+    blur_halo_hit: bool,
+}
+
+impl DamageHistoryEntry {
+    fn forces_full(&self) -> bool {
+        self.damage.is_full() || self.blur_halo_hit
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDamageCommit {
     slot_key: u64,
     current_frame_damage: FrameDamage,
+    blur_halo_hit: bool,
     snapshot: OutputSceneSnapshot,
 }
 
@@ -409,7 +422,7 @@ pub struct OutputFrameDamagePlan {
 pub struct OutputDamageTracker {
     max_history: usize,
     max_clips: usize,
-    history: VecDeque<FrameDamage>,
+    history: VecDeque<DamageHistoryEntry>,
     slot_ages: HashMap<u64, u32>,
     prev_snapshot: Option<OutputSceneSnapshot>,
     scanout_synced: bool,
@@ -486,7 +499,7 @@ impl OutputDamageTracker {
         snapshot: OutputSceneSnapshot,
     ) -> OutputFrameDamagePlan {
         let size = snapshot.global.physical_size;
-        let current_frame_damage = self.diff_current_frame(&snapshot);
+        let current = self.diff_current_frame(&snapshot);
 
         // Scanout KMS `FB_DAMAGE_CLIPS`: current frame's damage relative to the frame currently
         // scanning out on screen. When unsynced, full-frame, or empty, pass `None` so KMS resets
@@ -494,7 +507,7 @@ impl OutputDamageTracker {
         let scanout_damage_clips = if !self.scanout_synced {
             None
         } else {
-            match &current_frame_damage {
+            match &current.damage {
                 FrameDamage::Full => None,
                 FrameDamage::Rects(rects) if rects.is_empty() => None,
                 FrameDamage::Rects(rects) => Some(rects.clone()),
@@ -504,21 +517,7 @@ impl OutputDamageTracker {
         // Render GPU damage: union of the last `buffer_age` frames (`age - 1` past frames plus
         // current frame) so every pixel stale in `slot_key` is re-rendered cleanly.
         let buffer_age = self.buffer_age(slot_key);
-        let mut render_damage = self.compute_render_damage(buffer_age, &current_frame_damage, size);
-
-        // Conservative frosted-glass guard: if render damage intersects any visible panel's blur
-        // or shadow halo, fall back to a full-frame GPU pass so `BackdropBlurPipeline` never
-        // samples stale pixels or produces edge halos (while `scanout_damage_clips` still carries
-        // the exact bounded panel-expanded clips to KMS `FB_DAMAGE_CLIPS`!).
-        if let FrameDamage::Rects(ref rects) = render_damage {
-            let hits_blur_halo = snapshot.elements.iter().any(|elem| {
-                elem.blur_halo_bounds
-                    .is_some_and(|halo| rects.iter().any(|r| r.intersects(halo)))
-            });
-            if hits_blur_halo {
-                render_damage = FrameDamage::Full;
-            }
-        }
+        let render_damage = self.compute_render_damage(buffer_age, &current, size);
 
         let render_damage_rects = match render_damage {
             FrameDamage::Full => None,
@@ -527,12 +526,13 @@ impl OutputDamageTracker {
 
         OutputFrameDamagePlan {
             buffer_age,
-            current_frame_damage: current_frame_damage.clone(),
+            current_frame_damage: current.damage.clone(),
             scanout_damage_clips,
             render_damage_rects,
             pending_commit: PendingDamageCommit {
                 slot_key,
-                current_frame_damage,
+                current_frame_damage: current.damage,
+                blur_halo_hit: current.blur_halo_hit,
                 snapshot,
             },
         }
@@ -542,7 +542,10 @@ impl OutputDamageTracker {
         if self.history.len() == self.max_history {
             let _ = self.history.pop_front();
         }
-        self.history.push_back(pending.current_frame_damage);
+        self.history.push_back(DamageHistoryEntry {
+            damage: pending.current_frame_damage,
+            blur_halo_hit: pending.blur_halo_hit,
+        });
 
         for (&key, age) in &mut self.slot_ages {
             if key != pending.slot_key {
@@ -554,48 +557,57 @@ impl OutputDamageTracker {
         self.scanout_synced = true;
     }
 
-    fn diff_current_frame(&self, current: &OutputSceneSnapshot) -> FrameDamage {
+    fn diff_current_frame(&self, current: &OutputSceneSnapshot) -> DamageHistoryEntry {
+        let full = DamageHistoryEntry {
+            damage: FrameDamage::Full,
+            blur_halo_hit: true,
+        };
         let size = current.global.physical_size;
         if empty_size(size) || current.global.force_full_frame {
-            return FrameDamage::Full;
+            return full;
         }
         let Some(prev) = self.prev_snapshot.as_ref() else {
-            return FrameDamage::Full;
+            return full;
         };
         if prev.global != current.global {
-            return FrameDamage::Full;
+            return full;
         }
 
-        let Some(rects) = scene::changed_regions(prev, current) else {
-            return FrameDamage::Full;
+        let Some(changed) = scene::changed_regions(prev, current) else {
+            return full;
         };
-        if rects.is_empty() {
-            return FrameDamage::Rects(Vec::new());
+        let damage = if changed.rects.is_empty() {
+            FrameDamage::Rects(Vec::new())
+        } else {
+            coalesce_damage_rects(&changed.rects, size.0, size.1, self.max_clips)
+        };
+        DamageHistoryEntry {
+            damage,
+            blur_halo_hit: changed.blur_halo_hit,
         }
-        coalesce_damage_rects(&rects, size.0, size.1, self.max_clips)
     }
 
     fn compute_render_damage(
         &self,
         buffer_age: u32,
-        current_frame_damage: &FrameDamage,
+        current: &DamageHistoryEntry,
         size: (u32, u32),
     ) -> FrameDamage {
-        if buffer_age == 0 || current_frame_damage.is_full() {
+        if buffer_age == 0 || current.forces_full() {
             return FrameDamage::Full;
         }
         if usize::try_from(buffer_age).unwrap_or(usize::MAX) > self.max_history {
             return FrameDamage::Full;
         }
         if buffer_age == 1 {
-            return current_frame_damage.clone();
+            return current.damage.clone();
         }
         let needed_past = usize::try_from(buffer_age - 1).unwrap_or(usize::MAX);
         if needed_past > self.history.len() {
             return FrameDamage::Full;
         }
 
-        self.union_history(current_frame_damage, needed_past, size)
+        self.union_history(&current.damage, needed_past, size)
     }
 
     fn union_history(
@@ -609,7 +621,10 @@ impl OutputDamageTracker {
             combined.extend_from_slice(cur_rects);
         }
         for past in self.history.iter().rev().take(needed_past) {
-            match past {
+            if past.blur_halo_hit {
+                return FrameDamage::Full;
+            }
+            match &past.damage {
                 FrameDamage::Full => return FrameDamage::Full,
                 FrameDamage::Rects(past_rects) => combined.extend_from_slice(past_rects),
             }
@@ -1137,5 +1152,110 @@ mod tests {
         let p_restack = tracker.plan_frame(1, snap_ba);
         assert_eq!(p_restack.scanout_damage_clips, None);
         assert_eq!(p_restack.render_damage_rects, None);
+    }
+
+    #[test]
+    fn frosted_panel_own_foreground_commit_keeps_partial_gpu_and_scanout_damage() {
+        let mut tracker = OutputDamageTracker::new();
+        let global = base_global(1920, 1080);
+        let full = PhysicalRect::new(0, 0, 1920, 1080);
+        let card_halo = PhysicalRect::new(1500, 32, 400, 420);
+        let btn_a = PhysicalRect::new(1540, 80, 96, 32);
+        let btn_b = PhysicalRect::new(1540, 130, 96, 32);
+
+        let make_snap =
+            |panel_commit: u64, panel_dmg: Option<Vec<PhysicalRect>>| OutputSceneSnapshot {
+                global: global.clone(),
+                elements: vec![
+                    window_elem(1, full, 1, None),
+                    TrackedDamageElement {
+                        key: DamageElementKey::ShellPanel(42),
+                        visual_bounds: full,
+                        content_bounds: Some(full),
+                        blur_halo_bounds: Some(card_halo),
+                        state_hash: 77,
+                        surface_commit: Some(panel_commit),
+                        committed_damage: panel_dmg,
+                    },
+                ],
+            };
+
+        // Warm up two swapchain slots (double buffered).
+        let p1 = tracker.plan_frame(1, make_snap(1, None));
+        tracker.commit(p1.pending_commit);
+        let p2 = tracker.plan_frame(2, make_snap(1, None));
+        tracker.commit(p2.pending_commit);
+
+        // Hover btn_a inside the frosted panel card: nothing behind the panel changed, so
+        // both KMS scanout clips and GPU render damage stay tightly scoped to btn_a.
+        let p3 = tracker.plan_frame(1, make_snap(2, Some(vec![btn_a])));
+        assert_eq!(p3.scanout_damage_clips, Some(vec![btn_a]));
+        assert_eq!(p3.render_damage_rects, Some(vec![btn_a]));
+        tracker.commit(p3.pending_commit);
+
+        // Next frame on slot 2 (age 2) hovers btn_b: scanout sees btn_b, GPU sees btn_a U btn_b.
+        let p4 = tracker.plan_frame(2, make_snap(3, Some(vec![btn_b])));
+        assert_eq!(p4.scanout_damage_clips, Some(vec![btn_b]));
+        let render4 = p4
+            .render_damage_rects
+            .as_ref()
+            .expect("double-buffered panel foreground hover must stay partial");
+        assert!(render4.iter().any(|r| r.contains(btn_a)));
+        assert!(render4.iter().any(|r| r.contains(btn_b)));
+        assert!(!render4.iter().any(|r| r.contains(full)));
+    }
+
+    #[test]
+    fn lower_panel_commit_invalidates_upper_panel_halo_across_double_buffer_slots() {
+        let mut tracker = OutputDamageTracker::new();
+        let global = base_global(1920, 1080);
+        let bar_rect = PhysicalRect::new(0, 0, 1920, 36);
+        let popup_rect = PhysicalRect::new(1500, 20, 400, 300);
+        let popup_halo = PhysicalRect::new(1480, 0, 440, 340);
+        let bar_hit = PhysicalRect::new(1600, 4, 48, 28);
+        let popup_btn = PhysicalRect::new(1540, 80, 80, 28);
+
+        let snap = |bar_seq, bar_dmg, pop_seq, pop_dmg| OutputSceneSnapshot {
+            global: global.clone(),
+            elements: vec![
+                TrackedDamageElement {
+                    key: DamageElementKey::ShellPanel(1),
+                    visual_bounds: bar_rect,
+                    content_bounds: Some(bar_rect),
+                    blur_halo_bounds: Some(bar_rect),
+                    state_hash: 1,
+                    surface_commit: Some(bar_seq),
+                    committed_damage: bar_dmg,
+                },
+                TrackedDamageElement {
+                    key: DamageElementKey::ShellPanel(2),
+                    visual_bounds: popup_rect,
+                    content_bounds: Some(popup_rect),
+                    blur_halo_bounds: Some(popup_halo),
+                    state_hash: 2,
+                    surface_commit: Some(pop_seq),
+                    committed_damage: pop_dmg,
+                },
+            ],
+        };
+
+        let p1 = tracker.plan_frame(1, snap(1, None, 1, None));
+        tracker.commit(p1.pending_commit);
+        let p2 = tracker.plan_frame(2, snap(1, None, 1, None));
+        tracker.commit(p2.pending_commit);
+
+        // Lower panel (bar) updates inside upper panel's (popup) halo -> full GPU fallback on slot 1.
+        let p3 = tracker.plan_frame(1, snap(2, Some(vec![bar_hit]), 1, None));
+        assert_eq!(p3.render_damage_rects, None);
+        tracker.commit(p3.pending_commit);
+
+        // Next frame on slot 2 (age 2) sees p3's blur_halo_hit in history -> also full GPU fallback.
+        let p4 = tracker.plan_frame(2, snap(2, None, 2, Some(vec![popup_btn])));
+        assert_eq!(p4.render_damage_rects, None);
+        tracker.commit(p4.pending_commit);
+
+        // Once both slots pass the halo hit, upper panel foreground hover returns to partial.
+        let p5 = tracker.plan_frame(1, snap(2, None, 3, Some(vec![popup_btn])));
+        assert_eq!(p5.render_damage_rects, Some(vec![popup_btn]));
     }
 }

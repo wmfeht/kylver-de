@@ -88,6 +88,9 @@ impl PanelDriver for BlurRectMockPanel {
     fn needs_frame(&self) -> bool {
         self.inner.needs_frame()
     }
+    fn require_next_commit(&mut self) {
+        self.inner.require_next_commit();
+    }
     fn step_frame(
         &mut self,
         dt: f64,

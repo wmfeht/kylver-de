@@ -493,7 +493,10 @@ impl SectionRender<'_> {
         let output_local = self.composer.output_local_layout;
 
         el().key(format!("luau-bar-anchor:{ext_id}"))
-            .on_layout(move |_state: &mut S, rect: [f32; 4]| {
+            .on_layout_tx(move |_state: &mut S, rect: [f32; 4], tx: &mut rune::Tx| {
+                if !output_local {
+                    tx.live_only();
+                }
                 let local = LogicalRect::from_array(rect);
                 let translated = if output_local {
                     local

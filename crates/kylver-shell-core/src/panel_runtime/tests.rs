@@ -600,3 +600,125 @@ fn cpu_panel_runtime_starts_compact_and_compacts_grown_ring_on_hide() {
     assert_eq!(meta_after.atlas_dirty_y_end, grown_max_row);
     assert!(meta_after.instance_count > 0);
 }
+
+fn passive_and_button_view(_state: &TestState, _cx: &mut Cx<TestState>) -> El {
+    row()
+        .key("panel")
+        .w_full()
+        .h_full()
+        .child(el().key("passive-a").w(50.0).h(40.0).fill(Color::BLACK))
+        .child(el().key("passive-b").w(50.0).h(40.0).fill(Color::BLACK))
+        .child(
+            el().key("interactive-btn")
+                .w(50.0)
+                .h(40.0)
+                .fill(Color::TRANSPARENT)
+                .hover_fill(Color::WHITE.alpha(0.2))
+                .on_press(|s: &mut TestState| s.clicks += 1),
+        )
+}
+
+#[test]
+fn pointer_move_across_passive_elements_does_not_mark_dirty_and_noop_step_elides_commit() {
+    let glass = PanelGlassSpec::default();
+    let mut rt = CpuPanelRuntime::new(
+        "passive-noop-test",
+        TestState::default(),
+        passive_and_button_view,
+        (160.0, 40.0),
+        1.0,
+    )
+    .expect("create runtime");
+    let first = rt
+        .step_frame(0.0, glass)
+        .expect("initial frame")
+        .expect("initial commit");
+    let mut settle = 0;
+    while rt.needs_frame() && settle < 32 {
+        let _ = rt.step_frame(1.0 / 60.0, glass).expect("settle");
+        settle += 1;
+    }
+    let settled_seq = rt.frame_seq();
+    assert!(settled_seq >= first.frame_seq);
+
+    let (ax, ay) = rt.runtime().find("passive-a").expect("passive-a");
+    let (bx, by) = rt.runtime().find("passive-b").expect("passive-b");
+    rt.pointer_move(ax, ay);
+    assert!(
+        rt.step_frame(1.0 / 60.0, glass)
+            .expect("passive-a step")
+            .is_none(),
+        "hovering a passive element must elide memfd commit"
+    );
+    rt.pointer_move(bx, by);
+    assert!(
+        rt.step_frame(1.0 / 60.0, glass)
+            .expect("passive-b step")
+            .is_none(),
+        "crossing between passive elements must elide memfd commit"
+    );
+    assert_eq!(rt.frame_seq(), settled_seq);
+
+    rt.mark_dirty();
+    assert!(
+        rt.step_frame(1.0 / 60.0, glass)
+            .expect("noop dirty step")
+            .is_none(),
+        "unchanged instances, atlases, and glass must elide memfd commit"
+    );
+    assert_eq!(rt.frame_seq(), settled_seq);
+
+    let (btn_x, btn_y) = rt
+        .runtime()
+        .find("interactive-btn")
+        .expect("interactive-btn");
+    rt.pointer_move(btn_x, btn_y);
+    assert!(rt.needs_frame(), "entering interactive button marks dirty");
+    let hovered = rt
+        .step_frame(1.0 / 60.0, glass)
+        .expect("hover step")
+        .expect("hover fill change commits");
+    assert!(hovered.frame_seq > settled_seq);
+}
+
+fn help_only_view(_state: &TestState, _cx: &mut Cx<TestState>) -> El {
+    row()
+        .key("panel")
+        .w_full()
+        .h_full()
+        .child(el().key("empty").w(60.0).h(40.0).fill(Color::BLACK))
+        .child(
+            el().key("help-target")
+                .w(60.0)
+                .h(40.0)
+                .fill(Color::BLACK)
+                .help("Truncated identity"),
+        )
+}
+
+#[test]
+fn force_resync_clears_image_flag_on_image_free_panel_and_help_hover_marks_dirty() {
+    let glass = PanelGlassSpec::default();
+    let mut rt = CpuPanelRuntime::new(
+        "resync-and-help-test",
+        TestState::default(),
+        help_only_view,
+        (160.0, 40.0),
+        1.0,
+    )
+    .expect("create runtime");
+    let _ = rt.step_frame(0.0, glass).expect("initial");
+    rt.force_full_atlas_resync();
+    assert!(rt.step_frame(0.0, glass).expect("resync").is_some());
+    assert!(
+        !rt.needs_frame(),
+        "image-free panel must settle to !needs_frame() after force_full_atlas_resync"
+    );
+
+    let (hx, hy) = rt.runtime().find("help-target").expect("help-target");
+    rt.pointer_move(hx, hy);
+    assert!(
+        rt.needs_frame(),
+        "entering a non-interactive .help(...) region must mark dirty"
+    );
+}

@@ -19,9 +19,11 @@ use crate::error::GpuError;
 use crate::image_atlas_mirror::MirrorImageAtlas;
 
 mod backing;
+mod damage;
 mod surface;
 
 use backing::PanelBackingTarget;
+use damage::PanelDamageHistory;
 
 // Compile-time ABI guard: the `memfd` ring wire format packs 128-byte `rune::render::Instance`
 // records directly with zero per-field marshaling.
@@ -70,6 +72,10 @@ pub struct MemfdPanelSurface {
     target: PanelBackingTarget,
     target_generation: u64,
     instances: Vec<Instance>,
+    prev_instances: Vec<Instance>,
+    has_rendered_instances: bool,
+    pending_full_damage: bool,
+    damage_history: PanelDamageHistory,
     last_frame_seq: Option<u32>,
     last_glass: PanelGlassSpec,
     last_wants_next_frame: bool,
@@ -295,6 +301,10 @@ impl MemfdPanelHost {
             target,
             target_generation: next_generation,
             instances: Vec::new(),
+            prev_instances: Vec::new(),
+            has_rendered_instances: false,
+            pending_full_damage: false,
+            damage_history: PanelDamageHistory::default(),
             last_frame_seq: None,
             last_glass: PanelGlassSpec::default(),
             last_wants_next_frame: false,
@@ -344,6 +354,7 @@ impl MemfdPanelHost {
         panel.ring = Some(reader);
         panel.atlas.reset();
         panel.image_atlas.reset();
+        panel.reset_damage_tracking();
         panel.last_frame_seq = None;
         panel.pending_commit = None;
         panel.needs_rerender = true;
@@ -370,6 +381,7 @@ impl MemfdPanelHost {
         panel.target_generation = panel.target_generation.wrapping_add(1).max(1);
         panel.width = width;
         panel.height = height;
+        panel.reset_damage_tracking();
         panel.last_output = None;
         panel.needs_rerender = true;
         Ok(())
@@ -380,7 +392,10 @@ impl MemfdPanelHost {
             .panels
             .get_mut(&id)
             .ok_or(GpuError::PanelNotFound(id))?;
-        panel.clear_color = clear_color;
+        if panel.clear_color != clear_color {
+            panel.clear_color = clear_color;
+            panel.reset_damage_tracking();
+        }
         Ok(())
     }
 
@@ -520,6 +535,7 @@ impl MemfdPanelHost {
                 panel.target_generation = panel.target_generation.wrapping_add(1).max(1);
                 panel.atlas.invalidate();
                 panel.image_atlas.invalidate();
+                panel.reset_damage_tracking();
                 panel.last_frame_seq = None;
                 panel.last_output = None;
                 panel.pending_commit = None;
@@ -546,12 +562,7 @@ fn sync_superseded_pending_commit(panel: &mut MemfdPanelSurface) -> Result<(), G
     let Some(prev) = panel.pending_commit.take() else {
         return Ok(());
     };
-    if let Some(ring) = panel.ring.as_ref() {
-        ring.layout().validate_commit(&prev)?;
-        let _dirty = panel.atlas.sync_from_ring(ring, &prev)?;
-        let _img_dirty = panel.image_atlas.sync_from_ring(ring, &prev)?;
-    }
-    Ok(())
+    panel.sync_commit_atlases(&prev)
 }
 
 struct PanelFrame<'a> {
@@ -578,45 +589,22 @@ impl PanelFrame<'_> {
             return Ok(false);
         }
 
+        self.ensure_panel_renderer(panel)?;
         let ring = panel
             .ring
             .as_ref()
             .ok_or(GpuError::RingNotAttached(panel.id))?;
 
-        read_instances(ring, commit, &mut panel.instances)?;
-
-        if panel.renderer.is_none() {
-            let renderer = self.checkout_renderer()?;
-            // A recycled or freshly created Renderer does not hold this panel's cached R8 glyph atlas
-            // rows or RGBA8 image atlas pages. Invalidating both mirrors before sync forces a full
-            // re-upload into the checked-out Renderer even when `commit` carries zero incremental diffs.
-            panel.atlas.invalidate();
-            panel.image_atlas.invalidate();
-            panel.renderer = Some(renderer);
+        std::mem::swap(&mut panel.prev_instances, &mut panel.instances);
+        if let Err(err) = read_instances(ring, commit, &mut panel.instances) {
+            std::mem::swap(&mut panel.prev_instances, &mut panel.instances);
+            return Err(err);
         }
 
-        let _atlas_dirty = panel.atlas.sync_from_ring(ring, commit)?;
-        let _images_dirty = panel.image_atlas.sync_from_ring(ring, commit)?;
+        panel.sync_commit_atlases(commit)?;
+        panel.record_commit_damage(commit.frame_seq);
 
-        let Some(renderer) = panel.renderer.as_mut() else {
-            return Err(GpuError::RendererInit(
-                "panel renderer unexpectedly absent after checkout".to_owned(),
-            ));
-        };
-
-        let device = self.ctx.device();
-        let queue = self.ctx.queue();
-        let viewport = (panel.width, panel.height);
-        let _ranges = renderer.prepare_lists(
-            device,
-            queue,
-            panel.atlas.atlas_mut(),
-            &[panel.instances.as_slice()],
-            viewport,
-        );
-        renderer.upload_images(device, queue, panel.image_atlas.prepare_for_upload());
-
-        renderer.draw(encoder, panel.target.render_view(), panel.clear_color);
+        self.encode_panel_draw(panel, encoder)?;
 
         panel.last_frame_seq = Some(commit.frame_seq);
         panel.last_glass = commit.glass;
@@ -637,6 +625,47 @@ impl PanelFrame<'_> {
         );
 
         Ok(true)
+    }
+
+    fn ensure_panel_renderer(&mut self, panel: &mut MemfdPanelSurface) -> Result<(), GpuError> {
+        if panel.renderer.is_some() {
+            return Ok(());
+        }
+        let renderer = self.checkout_renderer()?;
+        // A recycled or freshly created Renderer does not hold this panel's cached R8 glyph atlas
+        // rows or RGBA8 image atlas pages. Invalidating both mirrors before sync forces a full
+        // re-upload into the checked-out Renderer even when `commit` carries zero incremental diffs.
+        panel.atlas.invalidate();
+        panel.image_atlas.invalidate();
+        panel.renderer = Some(renderer);
+        Ok(())
+    }
+
+    fn encode_panel_draw(
+        &self,
+        panel: &mut MemfdPanelSurface,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<(), GpuError> {
+        let device = self.ctx.device();
+        let queue = self.ctx.queue();
+        let viewport = (panel.width, panel.height);
+        let clear_color = panel.clear_color;
+        let Some(renderer) = panel.renderer.as_mut() else {
+            return Err(GpuError::RendererInit(
+                "panel renderer unexpectedly absent after checkout".to_owned(),
+            ));
+        };
+        let _ranges = renderer.prepare_lists(
+            device,
+            queue,
+            panel.atlas.atlas_mut(),
+            &[panel.instances.as_slice()],
+            viewport,
+        );
+        renderer.upload_images(device, queue, panel.image_atlas.prepare_for_upload());
+        renderer.draw(encoder, panel.target.render_view(), clear_color);
+        panel.has_rendered_instances = true;
+        Ok(())
     }
 }
 

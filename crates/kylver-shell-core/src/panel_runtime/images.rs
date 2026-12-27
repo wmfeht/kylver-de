@@ -19,6 +19,7 @@ pub(super) struct SentImagePageState {
 pub(super) struct ImageBytes {
     pub delta: usize,
     full: usize,
+    pub has_updates: bool,
 }
 
 impl ImageBytes {
@@ -50,13 +51,19 @@ impl<S: 'static> CpuPanelRuntime<S> {
             || !self.last_image_pages.is_empty()
             || self.ring.layout().image_region_bytes() > 0;
         if !has_image_activity {
-            return Ok(ImageBytes { delta: 0, full: 0 });
+            return Ok(ImageBytes {
+                delta: 0,
+                full: 0,
+                has_updates: false,
+            });
         }
 
         // A new ring must hold the full upload even if only a small delta triggered growth.
         let pages = &self.runtime.images.pages;
         let prev = &self.last_image_pages;
         let updates = collect_image_updates(pages, prev, self.force_full_image_resync)?;
+        let has_updates =
+            self.force_full_image_resync || !updates.is_empty() || pages.len() != prev.len();
         let delta = encoded_image_delta_size(&updates)?;
         let full = if self.force_full_image_resync {
             delta
@@ -64,11 +71,16 @@ impl<S: 'static> CpuPanelRuntime<S> {
             let full_updates = collect_image_updates(pages, prev, true)?;
             encoded_image_delta_size(&full_updates)?
         };
-        Ok(ImageBytes { delta, full })
+        Ok(ImageBytes {
+            delta,
+            full,
+            has_updates,
+        })
     }
 
     pub(super) fn write_image_delta(&mut self, slot: usize) -> Result<(), PanelRuntimeError> {
         if self.ring.layout().image_region_bytes() == 0 {
+            self.force_full_image_resync = false;
             return Ok(());
         }
         let full_resync = self.force_full_image_resync;

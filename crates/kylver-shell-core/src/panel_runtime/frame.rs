@@ -37,6 +37,20 @@ pub(crate) fn trim_process_heap() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn trim_process_heap() {}
 
+#[derive(Clone, Copy)]
+struct FrameCandidate {
+    glyph_dirty: bool,
+    images_dirty: bool,
+    glass: PanelGlassSpec,
+    animating: bool,
+}
+
+impl FrameCandidate {
+    const fn has_atlas_updates(self) -> bool {
+        self.glyph_dirty || self.images_dirty
+    }
+}
+
 pub(super) fn create_ring(
     panel_id: &str,
     layout: RingLayout,
@@ -100,6 +114,10 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.force_full_image_resync = true;
         self.last_image_pages.clear();
         self.last_image_pages.shrink_to_fit();
+        self.last_committed_instances.clear();
+        self.last_committed_instances.shrink_to_fit();
+        self.last_committed_glass = None;
+        self.force_commit = true;
         self.next_slot = 0;
         self.in_flight_seq = None;
         self.dirty = true;
@@ -158,19 +176,38 @@ impl<S: 'static> CpuPanelRuntime<S> {
         })?;
 
         let image_bytes = self.image_bytes()?;
-        self.ensure_ring_capacity(instance_count, atlas_height, image_bytes)?;
+        self.ensure_ring_capacity(instance_count, atlas_height, &image_bytes)?;
 
         let (atlas_dirty_y_start, atlas_dirty_y_end) = self.take_glyph_rows(atlas_height);
+        let candidate = FrameCandidate {
+            glyph_dirty: atlas_dirty_y_end != atlas_dirty_y_start,
+            images_dirty: image_bytes.has_updates,
+            glass,
+            animating,
+        };
+        if self.can_elide_commit(candidate) {
+            self.dirty = false;
+            self.wants_next_frame = animating;
+            return Ok(None);
+        }
+
         let slot = self.next_slot;
         self.next_slot = (self.next_slot + 1) % RING_SLOTS;
         self.frame_seq = self.frame_seq.wrapping_add(1).max(1);
 
-        let instance_bytes: &[u8] = bytemuck::cast_slice(&self.runtime.instances);
-        let written_instances = self.ring.write_slot_instances(slot, instance_bytes)?;
+        let written_instances = self
+            .ring
+            .write_slot_instances(slot, bytemuck::cast_slice(&self.runtime.instances))?;
 
         self.write_glyph_rows(slot, atlas_dirty_y_start, atlas_dirty_y_end)?;
         self.write_image_delta(slot)?;
 
+        self.last_committed_instances.clear();
+        self.last_committed_instances
+            .extend_from_slice(bytemuck::cast_slice(&self.runtime.instances));
+        self.last_committed_glass = Some(glass);
+        self.last_committed_wants_next_frame = animating;
+        self.force_commit = false;
         self.dirty = false;
         self.wants_next_frame = animating;
         self.in_flight_seq = Some(self.frame_seq);
@@ -186,6 +223,22 @@ impl<S: 'static> CpuPanelRuntime<S> {
             glass,
             wants_next_frame: animating,
         }))
+    }
+
+    fn can_elide_commit(&self, candidate: FrameCandidate) -> bool {
+        if self.force_commit || self.frame_seq == 0 {
+            return false;
+        }
+        if candidate.has_atlas_updates() {
+            return false;
+        }
+        let meta_matches = self.last_committed_glass == Some(candidate.glass)
+            && self.last_committed_wants_next_frame == candidate.animating;
+        if !meta_matches {
+            return false;
+        }
+        let instance_bytes: &[u8] = bytemuck::cast_slice(&self.runtime.instances);
+        self.last_committed_instances.as_slice() == instance_bytes
     }
 
     fn take_glyph_rows(&mut self, atlas_height: u32) -> (u32, u32) {
@@ -238,7 +291,7 @@ impl<S: 'static> CpuPanelRuntime<S> {
         &mut self,
         needed_instances: usize,
         needed_atlas_height: u32,
-        image_bytes: ImageBytes,
+        image_bytes: &ImageBytes,
     ) -> Result<(), PanelRuntimeError> {
         let cur = *self.ring.layout();
         let needs_instances_growth = needed_instances > cur.max_instances() as usize;
@@ -284,6 +337,7 @@ impl<S: 'static> CpuPanelRuntime<S> {
         )?;
         self.ring = create_ring(self.panel_id(), next_layout)?;
         self.ring_needs_reattach = true;
+        self.force_commit = true;
         self.force_full_atlas_resync = true;
         if next_image_region_bytes > 0 {
             self.force_full_image_resync = true;

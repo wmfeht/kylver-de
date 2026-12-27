@@ -208,7 +208,7 @@ fn pressured_widgets_render_once_per_frame_without_cache_thrashing() {
     assert_eq!(cap_renders, 1);
     assert_eq!(media_renders, 1);
 
-    bar.cpu_runtime_mut().mark_dirty();
+    let _ = bar.cpu_runtime_mut().update_state(|_, _| true);
     let _ = bar.step_frame(1.0 / 60.0, &disp).expect("frame 1");
     assert_eq!(bar_diag(&mgr, "kylver.capture"), (1, cap_hits + 1));
     assert_eq!(bar_diag(&mgr, "kylver.media"), (1, media_hits + 1));

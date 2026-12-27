@@ -291,6 +291,8 @@ pub trait PanelDriver: 'static {
 
     fn needs_frame(&self) -> bool;
 
+    fn require_next_commit(&mut self);
+
     fn step_frame(
         &mut self,
         dt: f64,

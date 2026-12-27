@@ -335,7 +335,8 @@ impl TooltipAnchor {
         let cell_for_layout = Arc::clone(&cell);
         let cache_for_layout = Arc::clone(&cache);
         let cache_key_for_layout = cache_key.clone();
-        node_el = node_el.on_layout(move |_s: &mut S, rect: [f32; 4]| {
+        node_el = node_el.on_layout_tx(move |_s: &mut S, rect: [f32; 4], tx: &mut Tx| {
+            tx.live_only();
             if let Some(local) = sanitize_local_rect(rect) {
                 *cell_for_layout
                     .lock()
@@ -424,7 +425,10 @@ pub(super) fn attach_hover_and_tooltip<S: LuauHostTarget>(
     let sink = hover_action.as_ref().map(|_| Arc::clone(&ctx.action_sink));
     let ext_id = ctx.ext_id.clone();
 
-    node_el.on_hover_change(move |s: &mut S, hovered: bool, _tx: &mut Tx| {
+    node_el.on_hover_change(move |s: &mut S, hovered: bool, tx: &mut Tx| {
+        if hover_action.is_none() {
+            tx.live_only();
+        }
         if let Some((tip, anchor)) = &tooltip {
             anchor
                 .cache

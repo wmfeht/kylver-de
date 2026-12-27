@@ -518,7 +518,8 @@ function Card.render(
 				padding = { v = 3, h = 8 },
 				radius = badge_radius,
 				bg = "surface.overlay",
-				backdrop_blur = 8,
+				border_width = 1,
+				border_color = "border.base",
 				align = "center",
 				justify = "center",
 			}, {
@@ -538,7 +539,8 @@ function Card.render(
 				padding = { v = 3, h = 8 },
 				radius = badge_radius,
 				bg = "surface.overlay",
-				backdrop_blur = 8,
+				border_width = 1,
+				border_color = "border.base",
 				align = "center",
 				justify = "center",
 			}, {
