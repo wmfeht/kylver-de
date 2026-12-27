@@ -86,12 +86,20 @@ fn assert_shell_bounds<S>(rt: &CpuPanelRuntime<S>, (vw, vh): (f32, f32), label: 
     assert_inside(footer, panel, &format!("{label} footer"));
     let actions = presented(rt, "startmenu-footer-actions");
     assert_inside(actions, footer, &format!("{label} footer actions"));
-    let hint = presented(rt, "startmenu-footer-hint");
-    assert_inside(hint, footer, &format!("{label} footer hint"));
-    assert!(
-        hint[0] + hint[2] <= actions[0] + 1.0,
-        "{label}: footer hint {hint:?} overlaps actions {actions:?}"
-    );
+    if let Some((hint, _)) = rt.runtime().presented("startmenu-footer-hint") {
+        assert_inside(hint, footer, &format!("{label} footer hint"));
+        assert!(
+            hint[0] + hint[2] <= actions[0] + 1.0,
+            "{label}: footer hint {hint:?} overlaps actions {actions:?}"
+        );
+    }
+    if let Some((title, _)) = rt.runtime().presented("startmenu-footer-title") {
+        assert_inside(title, footer, &format!("{label} footer title"));
+        assert!(
+            title[0] + title[2] <= actions[0] + 1.0,
+            "{label}: footer title {title:?} overlaps actions {actions:?}"
+        );
+    }
 
     let all_keys = [
         SETTINGS_BUTTON_KEY,
@@ -300,4 +308,62 @@ fn empty_pins_prompt_and_resize_keep_query_and_shelf_stable() {
     menu.panel.set_viewport((960.0, 600.0), 1.0);
     settle(&mut menu);
     assert_shell_bounds(menu.panel.cpu_runtime(), (960.0, 600.0), "resized 960");
+}
+
+#[test]
+fn narrow_640_footer_with_long_app_name_keeps_keycaps_and_six_actions_clear() {
+    for (roundness, mono) in [(1.0_f32, "Inter"), (0.0_f32, "FiraCode Nerd Font")] {
+        let mut snap = snapshot_with_font_scale(1.0);
+        snap.theme.tokens.roundness = roundness;
+        snap.theme.tokens.typography.sans = mono.to_owned();
+        snap.theme.tokens.typography.mono = mono.to_owned();
+        if let Some(first) = Arc::make_mut(&mut snap.launcher).apps.first_mut() {
+            first.name = "Visual Studio Code - Insiders Edition (Wayland Nightly)".to_owned();
+        }
+        Arc::make_mut(&mut snap.launcher).menu_tree =
+            build_kylver_menu_tree(&snap.launcher.apps, kylver_services::bundled_preset_names());
+        let label = format!("narrow-640 roundness={roundness} font={mono}");
+        let menu = interactive_panel(&snap, (640.0, 480.0));
+        let rt = menu.panel.cpu_runtime();
+        assert_shell_bounds(rt, (640.0, 480.0), &label);
+
+        let title = presented(rt, "startmenu-footer-title");
+        let hint = presented(rt, "startmenu-footer-hint");
+        let actions = presented(rt, "startmenu-footer-actions");
+        assert!(
+            title[0] + title[2] <= hint[0] + 0.5,
+            "{label}: truncated title {title:?} overlaps keycaps {hint:?}"
+        );
+        assert!(
+            hint[0] + hint[2] <= actions[0] - 4.0,
+            "{label}: keycaps {hint:?} collide with system actions {actions:?}"
+        );
+
+        let els = rt.runtime().elements();
+        let hint_el = els
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some("startmenu-footer-hint"))
+            .expect("footer hint cluster");
+        assert_eq!(hint_el.label.as_deref(), Some("↵ Open · Alt+←→ Move"));
+
+        let panel_el = els
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some("startmenu-panel"))
+            .expect("panel");
+        let tile_el = els
+            .iter()
+            .find(|el| {
+                !el.exiting
+                    && el.key.as_deref()
+                        == Some(
+                            pinned_tile_key(&rt.runtime().state.pinned_tiles[0].item_id).as_str(),
+                        )
+            })
+            .expect("first tile");
+        if roundness == 0.0 {
+            assert_eq!((panel_el.radius, tile_el.radius), (0.0, 0.0));
+        } else {
+            assert!(panel_el.radius > 0.0 && tile_el.radius > 0.0);
+        }
+    }
 }

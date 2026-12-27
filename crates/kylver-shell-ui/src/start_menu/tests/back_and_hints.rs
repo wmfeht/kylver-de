@@ -10,6 +10,16 @@ fn footer_hint(menu: &MenuPanel) -> Option<String> {
         .elements()
         .into_iter()
         .find(|el| !el.exiting && el.key.as_deref() == Some("startmenu-footer-hint"))
+        .and_then(|el| el.text.or(el.label))
+}
+
+fn footer_title(menu: &MenuPanel) -> Option<String> {
+    menu.panel
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some("startmenu-footer-title"))
         .and_then(|el| el.text)
 }
 
@@ -162,11 +172,6 @@ fn assert_nested_chrome(menu: &MenuPanel) {
     );
     let hint = footer_hint(menu).expect("nested footer hint");
     assert!(hint.contains("Bksp Back"), "expected Bksp Back in {hint}");
-    assert!(
-        hint.contains("Alt+Home Home"),
-        "expected Alt+Home Home in {hint}"
-    );
-    assert!(hint.contains("Esc Close"), "expected Esc Close in {hint}");
 }
 
 #[test]
@@ -192,8 +197,12 @@ fn open_windows_clear_query_back_enter_reopens_and_escape_twice_dismisses() {
 
     menu.type_text("status");
     assert_eq!(
+        footer_title(&menu).as_deref(),
+        Some("No matches in Open Windows")
+    );
+    assert_eq!(
         footer_hint(&menu).as_deref(),
-        Some("No matches in Open Windows · ↵ Search everywhere · Esc Clear")
+        Some("↵ Search all · Esc Clear")
     );
     menu.press(Key::Left);
     assert!(matches!(
@@ -438,10 +447,7 @@ fn context_menu_escape_hint_and_closing_restores_menu_item_and_scroll() {
         s.browse_selected = 0;
     });
     menu.frame(FRAME);
-    assert_eq!(
-        footer_hint(&menu).as_deref(),
-        Some("↑↓ Navigate · ↵ Select · Esc Close menu")
-    );
+    assert_eq!(footer_hint(&menu).as_deref(), Some("↵ Select · Esc Close"));
     menu.press(Key::Escape);
     settle_scroll(&mut menu);
     assert!(menu.state().context_menu.is_none());
@@ -466,10 +472,7 @@ fn context_menu_closing_restores_pinned_tile_and_browse_row() {
         s.pinned_selected = 0;
     });
     menu.frame(FRAME);
-    assert_eq!(
-        footer_hint(&menu).as_deref(),
-        Some("↑↓ Navigate · ↵ Select · Esc Close menu")
-    );
+    assert_eq!(footer_hint(&menu).as_deref(), Some("↵ Select · Esc Close"));
     menu.update(|s| s.close_context_menu());
     menu.frame(FRAME);
     assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
@@ -525,10 +528,7 @@ fn whitespace_query_and_no_verb_search_row_show_esc_clear_and_keep_caret_keys() 
     menu.type_text("Extra 00");
     assert!(menu.state().is_searching());
     assert_eq!(menu.state().selected_footer_verb(), None);
-    assert_eq!(
-        footer_hint(&menu).as_deref(),
-        Some("↑↓ Navigate · Esc Clear")
-    );
+    assert_eq!(footer_hint(&menu).as_deref(), Some("Esc Clear"));
     menu.press(Key::Home);
     assert_eq!(menu.state().query.focus, 0);
     assert_eq!(menu.state().query.text, "Extra 00");
@@ -538,7 +538,7 @@ fn whitespace_query_and_no_verb_search_row_show_esc_clear_and_keep_caret_keys() 
     menu.press(Key::Escape);
     assert!(menu.state().query.text.is_empty());
     assert!(
-        footer_hint(&menu).is_some_and(|h| h.contains("Esc Close") && !h.contains("Bksp Back"))
+        footer_hint(&menu).is_some_and(|h| !h.contains("Bksp Back") && !h.contains("Esc Close"))
     );
 }
 
@@ -801,10 +801,7 @@ fn context_menu_footer_takes_precedence_over_status_hint() {
         });
     });
     menu.frame(FRAME);
-    assert_eq!(
-        footer_hint(&menu).as_deref(),
-        Some("↑↓ Navigate · ↵ Select · Esc Close menu")
-    );
+    assert_eq!(footer_hint(&menu).as_deref(), Some("↵ Select · Esc Close"));
 
     menu.press(Key::Escape);
     assert!(menu.state().context_menu.is_none());

@@ -2,7 +2,7 @@
 
 use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
-use kylver_services::launcher::MenuKind;
+use kylver_services::launcher::{MenuKind, pin_slot_label};
 use rune::{
     Color, Cursor, Drag, El, Phase, PointerEvent, PointerPress, TextStyle, Tx, col, el, row,
     spacer, text,
@@ -20,12 +20,18 @@ use crate::start_menu::state::{
     pin_move_later_key, pin_remove_key, pinned_tile_key, shelf_tile_height_for_scale,
 };
 
-pub(super) fn shelf_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
+pub(super) fn shelf_body(
+    state: &StartMenuState,
+    look: &KylverLook,
+    mode: RenderMode,
+    panel_w: f32,
+) -> El {
     let interactive = mode == RenderMode::Interactive;
+    let container_w = (panel_w - SHELF_INSET_X * 2.0).max(0.0);
     let body_content = if state.pinned_tiles.is_empty() {
         empty_shelf(look, interactive)
     } else {
-        shelf_grid(state, look, interactive)
+        shelf_grid(state, look, interactive, container_w)
     };
     col()
         .key("startmenu-home-body")
@@ -93,99 +99,165 @@ fn empty_shelf(look: &KylverLook, interactive: bool) -> El {
         .child(browse_btn)
 }
 
-struct GridCtx<'a> {
-    state: &'a StartMenuState,
-    order: &'a [usize],
-    interactive: bool,
-    look: &'a KylverLook,
+fn shelf_tile_geometry(container_w: f32, tile_h: f32, slot_idx: usize) -> [f32; 4] {
+    let col_idx = (slot_idx % SHELF_COLUMNS) as f32;
+    let row_idx = (slot_idx / SHELF_COLUMNS) as f32;
+    let tile_w =
+        ((container_w - SHELF_GAP * (SHELF_COLUMNS - 1) as f32) / SHELF_COLUMNS as f32).max(0.0);
+    let x = col_idx * (tile_w + SHELF_GAP);
+    let y = row_idx * (tile_h + SHELF_GAP);
+    [x, y, tile_w, tile_h]
 }
 
-fn shelf_slot_el(ctx: &GridCtx<'_>, slot_idx: usize) -> El {
-    let tile_h = shelf_tile_height_for_scale(ctx.look.font_scale());
-    let Some(&tile_idx) = ctx.order.get(slot_idx) else {
-        return empty_slot(tile_h);
+fn live_slot_shortcut(slot_idx: usize) -> Option<&'static str> {
+    u8::try_from(slot_idx + 1).ok().and_then(pin_slot_label)
+}
+
+fn lifted_tile_fill(look: &KylverLook) -> Color {
+    let base = look.bg_raised;
+    let tint = look.accent;
+    let t = if look.kit.dark { 0.22 } else { 0.14 };
+    Color {
+        r: base.r + (tint.r - base.r) * t,
+        g: base.g + (tint.g - base.g) * t,
+        b: base.b + (tint.b - base.b) * t,
+        a: 1.0,
+    }
+}
+
+struct ShelfGridCtx<'a> {
+    state: &'a StartMenuState,
+    look: &'a KylverLook,
+    interactive: bool,
+    container_w: f32,
+    tile_h: f32,
+    drag: Option<&'a ActiveShelfDrag>,
+}
+
+fn slot_indices_for_order(order: &[usize], total: usize) -> Vec<usize> {
+    let mut slot_of = vec![0usize; total];
+    for (slot_idx, &tile_idx) in order.iter().enumerate() {
+        if let Some(slot) = slot_of.get_mut(tile_idx) {
+            *slot = slot_idx;
+        }
+    }
+    slot_of
+}
+
+fn shelf_gap_layer(ctx: &ShelfGridCtx<'_>, slot_of: &[usize]) -> El {
+    let Some(active) = ctx.drag else {
+        return el()
+            .key("startmenu-shelf-drop-gap-slot")
+            .w(0.0)
+            .h(0.0)
+            .a11y_hidden();
     };
+    let gap_slot = slot_of.get(active.source_index).copied().unwrap_or(0);
+    let rel = shelf_tile_geometry(ctx.container_w, ctx.tile_h, gap_slot);
+    let pointer_in_shelf = ctx
+        .state
+        .shelf_drag
+        .pointer_in_bounds(active.pointer_window);
+    drag_gap_overlay(rel, pointer_in_shelf, ctx.look)
+}
+
+fn shelf_tile_item(ctx: &ShelfGridCtx<'_>, tile_idx: usize, slot_of: &[usize]) -> El {
     let tiles = &ctx.state.pinned_tiles;
     let total = tiles.len();
     let tile = &tiles[tile_idx];
-    let drag = ctx.state.shelf_drag.active.as_ref().filter(|d| d.dragging);
-    let is_dragging = drag.is_some_and(|d| d.item_id == tile.item_id);
-    let is_drop_slot = drag.is_some_and(|d| d.target_index == Some(slot_idx));
-    let can_earlier = tile_idx > 0 && ctx.state.can_move_shelf_tile(tile_idx, -1);
-    let can_later = tile_idx + 1 < total && ctx.state.can_move_shelf_tile(tile_idx, 1);
-    let card = shelf_tile(
-        tile,
-        TileSpec {
-            tile_idx,
-            total,
-            selected: ctx.state.is_pinned_tile_selected(tile_idx),
-            editing: ctx.state.edit_pins,
-            interactive: ctx.interactive,
-            is_dragging,
-            is_drop_slot,
-            can_earlier,
-            can_later,
+    let is_dragging = ctx.drag.is_some_and(|d| d.item_id == tile.item_id);
+    let slot_idx = if is_dragging {
+        tile_idx
+    } else {
+        slot_of[tile_idx]
+    };
+    let rel = shelf_tile_geometry(ctx.container_w, ctx.tile_h, slot_idx);
+    let shortcut = if ctx.drag.is_some() {
+        live_slot_shortcut(slot_idx)
+    } else {
+        tile.shortcut
+    };
+    let spec = TileSpec {
+        tile_idx,
+        total,
+        selected: ctx.drag.is_none() && ctx.state.is_pinned_tile_selected(tile_idx),
+        editing: ctx.state.edit_pins,
+        interactive: ctx.interactive,
+        is_dragging,
+        can_earlier: tile_idx > 0 && ctx.state.can_move_shelf_tile(tile_idx, -1),
+        can_later: tile_idx + 1 < total && ctx.state.can_move_shelf_tile(tile_idx, 1),
+        shortcut,
+    };
+    let motion = if is_dragging {
+        rune::Spring::NONE
+    } else {
+        super::view_motion(ctx.look)
+    };
+    shelf_tile(tile, spec, ctx.look)
+        .motion(motion)
+        .pin(Some(rel[0]), Some(rel[1]), None, None)
+        .w(rel[2])
+        .h(rel[3])
+}
+
+fn shelf_drag_ghost_layer(ctx: &ShelfGridCtx<'_>) -> Option<El> {
+    let active = ctx.drag?;
+    let dragged_tile = ctx.state.pinned_tiles.get(active.source_index)?;
+    let origin = ctx
+        .state
+        .shelf_drag
+        .shelf_rect()
+        .map_or([0.0, 0.0], |r| [r[0], r[1]]);
+    let tile_rect = shelf_tile_geometry(ctx.container_w, ctx.tile_h, active.source_index);
+    Some(floating_drag_tile(
+        FloatingDragSpec {
+            tile: dragged_tile,
+            drag: active,
+            tile_rect,
+            shelf_origin: origin,
+            drag_state: &ctx.state.shelf_drag,
         },
         ctx.look,
-    );
-    slot_frame(card, tile_h, is_drop_slot, ctx.look)
+    ))
 }
 
-fn slot_frame(card: El, tile_h: f32, is_drop_slot: bool, look: &KylverLook) -> El {
-    let kit = &look.kit;
-    let mut frame = col()
-        .motion(super::view_motion(look))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h(tile_h)
-        .radius(radius_px(look, 6.0));
-    if is_drop_slot {
-        frame = frame
-            .fill(kit.alpha(look.accent, 0.10))
-            .border(2.0, kit.c.border_focus);
-    }
-    frame = frame.child(card.w_full().h_full());
-    if is_drop_slot {
-        frame = frame.child(
-            el().key("startmenu-shelf-drop-marker")
-                .pin(Some(3.0), Some(6.0), None, Some(6.0))
-                .w(3.0)
-                .radius(radius_px(look, 2.0))
-                .fill(kit.c.border_focus)
-                .a11y_hidden(),
-        );
-    }
-    frame
-}
-
-fn shelf_row_el(ctx: &GridCtx<'_>, row_idx: usize) -> El {
-    let base = row_idx * SHELF_COLUMNS;
-    let tile_h = shelf_tile_height_for_scale(ctx.look.font_scale());
-    (0..SHELF_COLUMNS).fold(
-        row().w_full().h(tile_h).gap(SHELF_GAP),
-        |grid_row, col_idx| grid_row.child(shelf_slot_el(ctx, base + col_idx)),
-    )
-}
-
-fn shelf_grid(state: &StartMenuState, look: &KylverLook, interactive: bool) -> El {
-    let rows_needed = usize::from(state.pinned_tiles.len() > SHELF_COLUMNS) + 1;
-    let order = state.shelf_drag.visual_order(state.pinned_tiles.len());
-    let ctx = GridCtx {
+fn shelf_grid(
+    state: &StartMenuState,
+    look: &KylverLook,
+    interactive: bool,
+    container_w: f32,
+) -> El {
+    let total = state.pinned_tiles.len();
+    let rows_needed = usize::from(total > SHELF_COLUMNS) + 1;
+    let tile_h = shelf_tile_height_for_scale(look.font_scale());
+    let grid_h = rows_needed as f32 * tile_h + rows_needed.saturating_sub(1) as f32 * SHELF_GAP;
+    let order = state.shelf_drag.visual_order(total);
+    let slot_of = slot_indices_for_order(&order, total);
+    let drag = interactive
+        .then(|| state.shelf_drag.active.as_ref().filter(|d| d.dragging))
+        .flatten();
+    let ctx = ShelfGridCtx {
         state,
-        order: &order,
-        interactive,
         look,
+        interactive,
+        container_w,
+        tile_h,
+        drag,
     };
-    let mut container = (0..rows_needed).fold(
+
+    let mut container = (0..total).fold(
         col()
             .key(SHELF_CONTAINER_KEY)
             .role("listbox")
             .label("Pinned applications shelf")
             .w_full()
-            .gap(SHELF_GAP),
-        |c, row_idx| c.child(shelf_row_el(&ctx, row_idx)),
+            .h(grid_h)
+            .child(shelf_gap_layer(&ctx, &slot_of)),
+        |c, tile_idx| c.child(shelf_tile_item(&ctx, tile_idx, &slot_of)),
     );
+    if let Some(ghost) = shelf_drag_ghost_layer(&ctx) {
+        container = container.child(ghost);
+    }
     if interactive {
         container =
             container.on_layout_tx(|s: &mut StartMenuState, rect: [f32; 4], tx: &mut Tx| {
@@ -197,8 +269,80 @@ fn shelf_grid(state: &StartMenuState, look: &KylverLook, interactive: bool) -> E
     container
 }
 
-fn empty_slot(tile_h: f32) -> El {
-    el().grow(1.0).shrink().min_w(0.0).h(tile_h).a11y_hidden()
+fn drag_gap_overlay(rel: [f32; 4], pointer_in_shelf: bool, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let (border_w, border_color) = if pointer_in_shelf {
+        (1.5, kit.c.border_focus)
+    } else {
+        (1.0, kit.c.border_muted)
+    };
+    let mut gap = col()
+        .key("startmenu-shelf-drop-gap")
+        .motion(super::view_motion(look))
+        .pin(Some(rel[0]), Some(rel[1]), None, None)
+        .w(rel[2])
+        .h(rel[3])
+        .radius(radius_px(look, 6.0))
+        .fill(kit.alpha(look.bg_base, 0.72))
+        .border(border_w, border_color)
+        .border_dash(4.0, 3.0)
+        .inert()
+        .a11y_hidden();
+    if pointer_in_shelf {
+        gap = gap.child(
+            el().key("startmenu-shelf-drop-marker")
+                .pin(Some(-5.5), Some(4.0), None, Some(4.0))
+                .w(3.0)
+                .radius(radius_px(look, 2.0))
+                .fill(kit.c.border_focus)
+                .a11y_hidden(),
+        );
+    }
+    gap
+}
+
+struct FloatingDragSpec<'a> {
+    tile: &'a PinnedTile,
+    drag: &'a ActiveShelfDrag,
+    tile_rect: [f32; 4],
+    shelf_origin: [f32; 2],
+    drag_state: &'a crate::start_menu::state::PinShelfDragState,
+}
+
+fn floating_drag_tile(spec: FloatingDragSpec<'_>, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let tile = spec.tile;
+    let drag = spec.drag;
+    let grab = spec.drag_state.grab_offset(drag);
+    let rel_x = (drag.pointer_window[0] - grab[0]) - spec.shelf_origin[0];
+    let rel_y = (drag.pointer_window[1] - grab[1]) - spec.shelf_origin[1];
+    let is_container = matches!(tile.kind, MenuKind::Menu | MenuKind::Link);
+    let target_slot = drag.target_index.unwrap_or(drag.source_index);
+    let shortcut = live_slot_shortcut(target_slot);
+    let shadow_color = kit.alpha(Color::BLACK, if kit.dark { 0.50 } else { 0.25 });
+    let top_h = (16.0 * look.font_scale().max(1.0)).round();
+    let mut top = row().w_full().h(top_h).items_center().child(spacer());
+    if let Some(sc) = shortcut {
+        top = top.child(shortcut_badge_text(sc, true, look));
+    }
+    col()
+        .key("startmenu-shelf-drag-ghost")
+        .motion(rune::Spring::NONE)
+        .pin(Some(rel_x), Some(rel_y), None, None)
+        .w(spec.tile_rect[2])
+        .h(spec.tile_rect[3])
+        .px(8.0)
+        .py(6.0)
+        .gap(4.0)
+        .radius(radius_px(look, 6.0))
+        .fill(lifted_tile_fill(look))
+        .border(1.5, kit.c.border_focus)
+        .shadow(8.0, 20.0, shadow_color)
+        .inert()
+        .a11y_hidden()
+        .child(top)
+        .child(tile_icon_center(tile, is_container, true, look))
+        .child(tile_label_el(&tile.label, true, look))
 }
 
 struct TileSpec {
@@ -208,27 +352,27 @@ struct TileSpec {
     editing: bool,
     interactive: bool,
     is_dragging: bool,
-    is_drop_slot: bool,
     can_earlier: bool,
     can_later: bool,
+    shortcut: Option<&'static str>,
 }
 
 fn tile_card_colors(spec: &TileSpec, look: &KylverLook) -> (Color, Color, f32) {
     let kit = &look.kit;
+    if spec.is_dragging {
+        return (Color::TRANSPARENT, Color::TRANSPARENT, 0.0);
+    }
     let fill = if spec.selected {
         TableStyle::from_kit(kit).selected
-    } else if spec.is_drop_slot {
-        kit.alpha(look.accent, 0.14)
     } else {
         control_surface_fill(look)
     };
-    let highlighted = spec.selected || spec.is_drop_slot;
-    let border = if highlighted {
+    let border = if spec.selected {
         kit.c.border_focus
     } else {
         kit.c.border_muted
     };
-    (fill, border, if highlighted { 1.5 } else { 1.0 })
+    (fill, border, if spec.selected { 1.5 } else { 1.0 })
 }
 
 fn attach_tile_handlers(card: El, tile: &PinnedTile, spec: &TileSpec, look: &KylverLook) -> El {
@@ -277,7 +421,7 @@ fn attach_tile_handlers(card: El, tile: &PinnedTile, spec: &TileSpec, look: &Kyl
 
 fn shelf_tile(tile: &PinnedTile, spec: TileSpec, look: &KylverLook) -> El {
     let is_container = matches!(tile.kind, MenuKind::Menu | MenuKind::Link);
-    let shortcut_label = tile.shortcut.map(format_pin_shortcut);
+    let shortcut_label = spec.shortcut.map(format_pin_shortcut);
     let a11y_label = match &shortcut_label {
         Some(sc) => format!("{} ({sc})", tile.label),
         None => tile.label.clone(),
@@ -296,10 +440,6 @@ fn shelf_tile(tile: &PinnedTile, spec: TileSpec, look: &KylverLook) -> El {
         .help(a11y_label)
         .a11y_selected(spec.selected)
         .position_in_set(spec.tile_idx + 1, spec.total)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h(shelf_tile_height_for_scale(look.font_scale()))
         .px(8.0)
         .py(6.0)
         .gap(4.0)
@@ -310,7 +450,7 @@ fn shelf_tile(tile: &PinnedTile, spec: TileSpec, look: &KylverLook) -> El {
         .child(tile_icon_center(tile, is_container, spec.selected, look))
         .child(bottom);
     if spec.is_dragging {
-        card = card.layer_opacity(0.45);
+        card = card.layer_opacity(0.0);
     }
     if spec.interactive {
         attach_tile_handlers(card, tile, &spec, look)
@@ -319,13 +459,16 @@ fn shelf_tile(tile: &PinnedTile, spec: TileSpec, look: &KylverLook) -> El {
     }
 }
 
-fn tile_top_row(
-    tile: &PinnedTile,
-    spec: &TileSpec,
-    shortcut_label: Option<&str>,
-    look: &KylverLook,
-) -> El {
+struct GripSpec<'a> {
+    tile: &'a PinnedTile,
+    source_index: usize,
+    interactive: bool,
+    is_dragging: bool,
+}
+
+fn drag_grip_handle(spec: GripSpec<'_>, look: &KylverLook) -> El {
     let kit = &look.kit;
+    let tile = spec.tile;
     let mut grip = row()
         .key(pin_grip_key(&tile.item_id))
         .w(16.0)
@@ -337,7 +480,7 @@ fn tile_top_row(
     if spec.interactive {
         let id = tile.item_id.clone();
         let label = tile.label.clone();
-        let source_index = spec.tile_idx;
+        let source_index = spec.source_index;
         grip = grip
             .role("button")
             .label(format!("Reorder {}", tile.label))
@@ -361,7 +504,43 @@ fn tile_top_row(
     } else {
         grip = grip.a11y_hidden();
     }
+    grip
+}
 
+fn shortcut_badge_text(sc: &str, selected: bool, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    text(sc.to_owned())
+        .font(scaled_font(
+            look,
+            TextStyle {
+                size: 9.5,
+                weight: 600.0,
+                ..kit.ty.small_medium
+            },
+        ))
+        .color(if selected {
+            kit.c.text_accent
+        } else {
+            kit.c.text_weak
+        })
+        .a11y_hidden()
+}
+
+fn tile_top_row(
+    tile: &PinnedTile,
+    spec: &TileSpec,
+    shortcut_label: Option<&str>,
+    look: &KylverLook,
+) -> El {
+    let grip = drag_grip_handle(
+        GripSpec {
+            tile,
+            source_index: spec.tile_idx,
+            interactive: spec.interactive,
+            is_dragging: spec.is_dragging,
+        },
+        look,
+    );
     let top_h = (16.0 * look.font_scale().max(1.0)).round();
     let mut top = row()
         .w_full()
@@ -370,23 +549,7 @@ fn tile_top_row(
         .child(grip)
         .child(spacer());
     if let Some(sc) = shortcut_label {
-        top = top.child(
-            text(sc.to_owned())
-                .font(scaled_font(
-                    look,
-                    TextStyle {
-                        size: 9.5,
-                        weight: 600.0,
-                        ..kit.ty.small_medium
-                    },
-                ))
-                .color(if spec.selected {
-                    kit.c.text_accent
-                } else {
-                    kit.c.text_weak
-                })
-                .a11y_hidden(),
-        );
+        top = top.child(shortcut_badge_text(sc, spec.selected, look));
     }
     top
 }

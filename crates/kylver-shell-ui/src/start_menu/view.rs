@@ -125,8 +125,9 @@ pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     let viewport_w = state.viewport_width();
     let viewport_h = state.viewport_height();
     let compact = is_compact_width(viewport_w);
+    let panel_w = effective_panel_width(viewport_w);
     cx.help_look(startmenu_help_look(look));
-    let body = menu_body(state, look, RenderMode::Interactive, compact);
+    let body = menu_body(state, look, RenderMode::Interactive, panel_w);
 
     let frame = PanelFrame::new(state, look, (viewport_w, viewport_h));
     let mut panel = frame
@@ -180,9 +181,10 @@ pub fn component_view(
     cx.help_look(startmenu_help_look(look));
     let (viewport_w, viewport_h) = ctx.logical_size;
     let compact = is_compact_width(viewport_w);
+    let panel_w = effective_panel_width(viewport_w);
     let frame = PanelFrame::new(state, look, (viewport_w, viewport_h));
     let header = header_bar(state, look, RenderMode::Component, compact);
-    let body = menu_body(state, look, RenderMode::Component, compact);
+    let body = menu_body(state, look, RenderMode::Component, panel_w);
     let footer = component_footer_bar(state, look, compact);
     let mut panel = frame
         .panel()
@@ -348,7 +350,7 @@ fn content_viewport(key: &'static str, content: El) -> El {
         .child(content)
 }
 
-fn menu_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode, _compact: bool) -> El {
+fn menu_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode, panel_w: f32) -> El {
     let lists = Lists { state, look, mode };
     let motion = view_motion(look);
     if state.is_searching() {
@@ -356,7 +358,7 @@ fn menu_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode, _compa
     }
     match &state.mode {
         ViewMode::Browse { breadcrumbs, .. } => lists.browse(breadcrumbs).motion(motion),
-        ViewMode::Home => shelf_body(state, look, mode).motion(motion),
+        ViewMode::Home => shelf_body(state, look, mode, panel_w).motion(motion),
     }
 }
 

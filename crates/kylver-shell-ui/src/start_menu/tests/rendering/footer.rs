@@ -43,34 +43,6 @@ fn assert_footer_icon_aligned<S>(
     inst
 }
 
-fn is_small_logo_box(inst: &Instance, logo: [f32; 4], scale: f32) -> bool {
-    let [x, y, w, h] = inst.rect.map(|v| v / scale);
-    inst.params[1] == 0.0
-        && inst.fill[3] > 0.01
-        && x <= logo[0] + 1.0
-        && y <= logo[1] + 1.0
-        && x + w >= logo[0] + logo[2] - 1.0
-        && y + h >= logo[1] + logo[3] - 1.0
-        && w < 40.0
-        && h < 40.0
-}
-
-fn assert_footer_logo_unboxed<S>(rt: &CpuPanelRuntime<S>, scale: f32) {
-    let logo = presented(rt, "startmenu-footer-logo");
-    assert!(
-        logo[2] >= 22.0 && logo[3] >= 22.0,
-        "footer logo must be larger than old 15px badge mark: {logo:?}"
-    );
-    let logo_bg = rt
-        .instances()
-        .iter()
-        .find(|inst| is_small_logo_box(inst, logo, scale));
-    assert!(
-        logo_bg.is_none(),
-        "footer logo must not sit inside a square background box: {logo_bg:?}"
-    );
-}
-
 fn assert_footer_controls<S>(rt: &CpuPanelRuntime<S>, scale: f32) {
     assert!(rt.runtime().find("startmenu-reload-theme-btn").is_none());
     let footer = presented(rt, "startmenu-footer");
@@ -91,7 +63,10 @@ fn assert_footer_controls<S>(rt: &CpuPanelRuntime<S>, scale: f32) {
     for action in FOOTER_POWER_ACTIONS {
         let _ = assert_footer_icon_aligned(rt, action.key, footer, scale);
     }
-    assert_footer_logo_unboxed(rt, scale);
+    assert!(
+        rt.runtime().find("startmenu-footer-logo").is_none(),
+        "compact footer must omit stacked brand mark"
+    );
     assert!(
         rt.runtime().find("startmenu-result-count").is_none(),
         "footer must omit redundant item count badge on Home"

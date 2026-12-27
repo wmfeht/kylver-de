@@ -7,42 +7,14 @@ use kylver_services::launcher::{LauncherActionKind, MenuKind};
 use kylver_shell_core::ShellAction;
 use rune::{Key, KeyEvent, PhysicalKeyCode, Tx};
 
-use super::{ClipboardCopyState, PinnedTile, QUERY_FIELD_KEY, StartMenuState};
+use super::{ClipboardCopyState, QUERY_FIELD_KEY, StartMenuState};
 
 pub const PIN_SHORTCUT_MODIFIER: &str = "Ctrl";
 pub const LAUNCHER_TOGGLE_KEYBIND_ID: &str = "launcher_toggle";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PinShortcutRange {
-    pub(crate) label: String,
-    pub(crate) count: usize,
-}
-
 #[must_use]
 pub(crate) fn format_pin_shortcut(digit: &str) -> String {
     format!("{PIN_SHORTCUT_MODIFIER}+{digit}")
-}
-
-#[must_use]
-pub(crate) fn pin_shortcut_range(tiles: &[PinnedTile]) -> Option<PinShortcutRange> {
-    let mut first = None;
-    let mut last = None;
-    let mut count = 0usize;
-    for digit in tiles.iter().filter_map(|tile| tile.shortcut) {
-        if first.is_none() {
-            first = Some(digit);
-        }
-        last = Some(digit);
-        count += 1;
-    }
-    let first = first?;
-    let last = last?;
-    let label = if first == last {
-        format_pin_shortcut(first)
-    } else {
-        format!("{PIN_SHORTCUT_MODIFIER}+{first}–{last}")
-    };
-    Some(PinShortcutRange { label, count })
 }
 
 #[must_use]

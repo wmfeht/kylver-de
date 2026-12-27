@@ -138,9 +138,14 @@ fn cpu_panel_runtime_renders_calculator_error_card_without_copy_pill() {
         "calculator error card must not show Enter-to-copy pill"
     );
     let elements = layout.elements();
+    let footer_title = elements
+        .iter()
+        .find(|el| el.key.as_deref() == Some("startmenu-footer-title"))
+        .and_then(|el| el.text.as_deref());
     let footer_hint = elements
         .iter()
         .find(|el| el.key.as_deref() == Some("startmenu-footer-hint"))
-        .and_then(|el| el.text.as_deref());
-    assert_eq!(footer_hint, Some("Edit expression · Esc Clear"));
+        .and_then(|el| el.text.as_deref().or(el.label.as_deref()));
+    assert_eq!(footer_title, Some("Edit expression"));
+    assert_eq!(footer_hint, Some("Esc Clear"));
 }

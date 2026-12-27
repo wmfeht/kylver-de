@@ -5,7 +5,7 @@ use kylver_protocol::ipc::KeybindSummary;
 
 struct PinHintCase {
     pin_count: usize,
-    expected_footer: &'static str,
+    expected_footer: Option<&'static str>,
 }
 
 fn launcher_keybind(chord: &str) -> KeybindSummary {
@@ -64,10 +64,10 @@ fn elements(menu: &MenuPanel) -> Vec<rune::ElementInfo> {
         .collect()
 }
 
-fn element_text(els: &[rune::ElementInfo], key: &str) -> Option<String> {
+fn element_label_or_text(els: &[rune::ElementInfo], key: &str) -> Option<String> {
     els.iter()
         .find(|el| el.key.as_deref() == Some(key))
-        .and_then(|el| el.text.clone())
+        .and_then(|el| el.text.clone().or_else(|| el.label.clone()))
 }
 
 fn texts_inside(els: &[rune::ElementInfo], key: &str) -> Option<Vec<String>> {
@@ -96,20 +96,20 @@ fn assert_pin_count_hints(case: &PinHintCase) {
     let a11y_json = menu.panel.cpu_runtime().runtime().a11y_json();
 
     assert_eq!(
-        element_text(&els, "startmenu-pinned-meta"),
+        element_label_or_text(&els, "startmenu-pinned-meta"),
         None,
         "pin_count={} must omit redundant PINNED count meta",
         case.pin_count
     );
     assert_eq!(
-        element_text(&els, "startmenu-result-count"),
+        element_label_or_text(&els, "startmenu-result-count"),
         None,
         "pin_count={} must omit redundant footer item count badge",
         case.pin_count
     );
     assert_eq!(
-        element_text(&els, "startmenu-footer-hint").as_deref(),
-        Some(case.expected_footer),
+        element_label_or_text(&els, "startmenu-footer-hint").as_deref(),
+        case.expected_footer,
         "pin_count={}",
         case.pin_count
     );
@@ -161,19 +161,19 @@ fn pin_shortcut_hints_match_occupied_slots_for_list_and_tiles() {
     let cases = [
         PinHintCase {
             pin_count: 0,
-            expected_footer: "←↑↓→ Navigate · Esc Close",
+            expected_footer: None,
         },
         PinHintCase {
             pin_count: 1,
-            expected_footer: "←↑↓→ Navigate · ↵ Launch App 1 · Alt+Arrows Move · Ctrl+1 Pin · Esc Close",
+            expected_footer: Some("↵ Open · Alt+←→ Move"),
         },
         PinHintCase {
             pin_count: 6,
-            expected_footer: "←↑↓→ Navigate · ↵ Launch App 1 · Alt+Arrows Move · Ctrl+1–6 Pins · Esc Close",
+            expected_footer: Some("↵ Open · Alt+←→ Move"),
         },
         PinHintCase {
             pin_count: 10,
-            expected_footer: "←↑↓→ Navigate · ↵ Launch App 1 · Alt+Arrows Move · Ctrl+1–0 Pins · Esc Close",
+            expected_footer: Some("↵ Open · Alt+←→ Move"),
         },
     ];
     for case in &cases {

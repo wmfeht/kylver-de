@@ -183,6 +183,7 @@ define_icons! {
     ChevronDown = "chevron-down" => lucide_svg!(r#"<path d="m6 9 6 6 6-6"/>"#),
     ArrowLeft = "arrow-left" => lucide_svg!(r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#),
     ArrowRight = "arrow-right" => lucide_svg!(r#"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"#),
+    CornerDownLeft = "corner-down-left" => lucide_svg!(r#"<polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>"#),
     CornerDownRight = "corner-down-right" => lucide_svg!(r#"<polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/>"#),
     MoreHorizontal = "more-horizontal" => lucide_svg!(r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#),
     GripVertical = "grip-vertical" => lucide_svg!(r#"<circle cx="9" cy="12" r="1"/><circle cx="9" cy="5" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="19" r="1"/>"#),
@@ -741,6 +742,7 @@ mod tests {
     #[test]
     fn settings_icons_round_trip_through_id() {
         let expected = [
+            (IconName::CornerDownLeft, "corner-down-left"),
             (IconName::CornerDownRight, "corner-down-right"),
             (IconName::ExternalLink, "external-link"),
             (IconName::Keyboard, "keyboard"),

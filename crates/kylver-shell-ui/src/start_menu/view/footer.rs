@@ -4,7 +4,7 @@ use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
 use kylver_services::launcher::{LauncherActionKind, MenuKind, PowerActionKind};
 use kylver_shell_core::{ComponentHost, ShellAction};
-use rune::{Color, Cursor, El, Tx, col, el, row, spacer, text};
+use rune::{Color, Cursor, El, TextStyle, Tx, row, spacer, text};
 use rune_kit::TableStyle;
 
 use super::{
@@ -20,33 +20,352 @@ use crate::start_menu::state::{
 
 const OMACAST_FOOTER_HEIGHT: f32 = SHELF_FOOTER_HEIGHT;
 const OMACAST_FOOTER_ACTION_SIZE: f32 = 28.0;
-const OMACAST_FOOTER_LOGO_SIZE: f32 = 24.0;
 
-fn default_footer_legend(state: &StartMenuState) -> String {
-    if state.edit_pins {
-        return "Edit pins · Move or unpin · Esc Done".to_owned();
-    }
-    let mut parts = vec!["←↑↓→ Navigate".to_owned()];
-    if let Some(verb) = state.selected_footer_verb() {
-        parts.push(format!("↵ {verb}"));
-    }
-    if state.is_nested_view() {
-        parts.push("Bksp Back".to_owned());
-        parts.push("Alt+Home Home".to_owned());
-    } else if !state.pinned_tiles.is_empty() {
-        parts.push("Alt+Arrows Move".to_owned());
-        if let Some(range) = state.pinned_shortcut_range() {
-            let noun = if range.count == 1 { "Pin" } else { "Pins" };
-            parts.push(format!("{} {noun}", range.label));
+#[derive(Clone, Copy)]
+enum KeycapKind {
+    Return,
+    AltArrows,
+    ShiftReturn,
+    CtrlReturn,
+    Key(&'static str),
+}
+
+impl KeycapKind {
+    const fn a11y_name(self) -> &'static str {
+        match self {
+            Self::Return => "↵",
+            Self::AltArrows => "Alt+←→",
+            Self::ShiftReturn => "Shift+↵",
+            Self::CtrlReturn => "Ctrl+↵",
+            Self::Key(label) => label,
         }
     }
-    parts.push("Esc Close".to_owned());
+}
+
+struct FooterHint {
+    keycap: KeycapKind,
+    label: &'static str,
+}
+
+impl FooterHint {
+    const fn new(keycap: KeycapKind, label: &'static str) -> Self {
+        Self { keycap, label }
+    }
+}
+
+enum FooterContent {
+    Hints {
+        title: Option<String>,
+        status: Option<String>,
+        hints: Vec<FooterHint>,
+    },
+    Status {
+        message: String,
+    },
+}
+
+fn drag_footer_content(state: &StartMenuState) -> Option<FooterContent> {
+    let drag = state.shelf_drag.active.as_ref().filter(|d| d.dragging)?;
+    let total = state.pinned_tiles.len().max(1);
+    let pos = drag
+        .target_index
+        .unwrap_or(drag.source_index)
+        .min(total - 1)
+        + 1;
+    Some(FooterContent::Hints {
+        title: Some(drag.label.clone()),
+        status: Some(format!("Position {pos} of {total}")),
+        hints: vec![FooterHint::new(KeycapKind::Key("Esc"), "Cancel")],
+    })
+}
+
+fn command_footer_content(state: &StartMenuState) -> FooterContent {
+    let title = state.selected_footer_title();
+    let Some(entry) = state.selected_search_row() else {
+        return FooterContent::Hints {
+            title,
+            status: None,
+            hints: vec![FooterHint::new(KeycapKind::Key("Esc"), "Clear")],
+        };
+    };
+    let mut hints = Vec::new();
+    if let Some(verb) = state.selected_footer_short_verb() {
+        hints.push(FooterHint::new(KeycapKind::Return, verb));
+    }
+    if !matches!(
+        entry.row.action_kind,
+        LauncherActionKind::RunCommand { terminal: true, .. }
+    ) {
+        hints.push(FooterHint::new(KeycapKind::ShiftReturn, "Terminal"));
+    }
+    if state.command_completion_target().is_some() {
+        hints.push(FooterHint::new(KeycapKind::Key("Tab"), "Complete"));
+    }
+    hints.push(FooterHint::new(KeycapKind::Key("Esc"), "Clear"));
+    FooterContent::Hints {
+        title,
+        status: None,
+        hints,
+    }
+}
+
+fn search_footer_content(state: &StartMenuState) -> FooterContent {
+    if let Some(provider) = state.disabled_provider_notice() {
+        let mut hints = Vec::new();
+        if state.search_rows.is_empty() {
+            hints.push(FooterHint::new(KeycapKind::Return, "Settings"));
+        } else if let Some(verb) = state.selected_footer_short_verb() {
+            hints.push(FooterHint::new(KeycapKind::Return, verb));
+        }
+        hints.push(FooterHint::new(KeycapKind::Key("Esc"), "Clear"));
+        return FooterContent::Hints {
+            title: Some(provider.heading().to_owned()),
+            status: None,
+            hints,
+        };
+    }
+    if let Some(scope) = state.search_scope_label() {
+        return scoped_search_footer_content(state, &scope);
+    }
+    if let Some(entry) = state
+        .selected_search_row()
+        .filter(|entry| entry.row.kind == MenuKind::Calculator)
+    {
+        return calculator_footer_content(state, &entry.row.action_kind);
+    }
+    if state.search_rows.is_empty() {
+        return FooterContent::Hints {
+            title: Some("No matches".to_owned()),
+            status: None,
+            hints: vec![FooterHint::new(KeycapKind::Key("Esc"), "Clear")],
+        };
+    }
+    let mut hints = Vec::new();
+    if let Some(verb) = state.selected_footer_short_verb() {
+        hints.push(FooterHint::new(KeycapKind::Return, verb));
+    }
+    hints.push(FooterHint::new(KeycapKind::Key("Esc"), "Clear"));
+    FooterContent::Hints {
+        title: state.selected_footer_title(),
+        status: None,
+        hints,
+    }
+}
+
+fn scoped_search_footer_content(state: &StartMenuState, scope: &str) -> FooterContent {
+    if state.search_rows.is_empty() {
+        let title = state.scoped_source_notice().map_or_else(
+            || format!("No matches in {scope}"),
+            |notice| notice.heading.to_owned(),
+        );
+        return FooterContent::Hints {
+            title: Some(title),
+            status: None,
+            hints: vec![
+                FooterHint::new(KeycapKind::Return, "Search all"),
+                FooterHint::new(KeycapKind::Key("Esc"), "Clear"),
+            ],
+        };
+    }
+    let mut hints = Vec::new();
+    if let Some(verb) = state.selected_footer_short_verb() {
+        hints.push(FooterHint::new(KeycapKind::Return, verb));
+    }
+    hints.push(FooterHint::new(KeycapKind::CtrlReturn, "Search all"));
+    hints.push(FooterHint::new(KeycapKind::Key("Esc"), "Clear"));
+    FooterContent::Hints {
+        title: state.selected_footer_title(),
+        status: None,
+        hints,
+    }
+}
+
+fn calculator_footer_content(
+    state: &StartMenuState,
+    action_kind: &LauncherActionKind,
+) -> FooterContent {
+    if matches!(action_kind, LauncherActionKind::CopyText { .. }) {
+        FooterContent::Hints {
+            title: state.selected_footer_title(),
+            status: None,
+            hints: vec![
+                FooterHint::new(KeycapKind::Return, "Copy"),
+                FooterHint::new(KeycapKind::Key("Esc"), "Clear"),
+            ],
+        }
+    } else {
+        FooterContent::Hints {
+            title: Some("Edit expression".to_owned()),
+            status: None,
+            hints: vec![FooterHint::new(KeycapKind::Key("Esc"), "Clear")],
+        }
+    }
+}
+
+fn default_footer_content(state: &StartMenuState) -> FooterContent {
+    if state.edit_pins {
+        return FooterContent::Hints {
+            title: Some("Edit pins".to_owned()),
+            status: None,
+            hints: vec![FooterHint::new(KeycapKind::Key("Esc"), "Done")],
+        };
+    }
+    let mut hints = Vec::new();
+    if let Some(verb) = state.selected_footer_short_verb() {
+        hints.push(FooterHint::new(KeycapKind::Return, verb));
+    }
+    if state.is_nested_view() {
+        hints.push(FooterHint::new(KeycapKind::Key("Bksp"), "Back"));
+    } else if !state.pinned_tiles.is_empty() {
+        hints.push(FooterHint::new(KeycapKind::AltArrows, "Move"));
+    }
+    FooterContent::Hints {
+        title: state.selected_footer_title(),
+        status: None,
+        hints,
+    }
+}
+
+fn footer_content(state: &StartMenuState) -> FooterContent {
+    if state.has_valid_context_menu() {
+        let title = state.context_menu.as_ref().map(|ctx| ctx.label.clone());
+        return FooterContent::Hints {
+            title,
+            status: None,
+            hints: vec![
+                FooterHint::new(KeycapKind::Return, "Select"),
+                FooterHint::new(KeycapKind::Key("Esc"), "Close"),
+            ],
+        };
+    }
+    if let Some(drag_content) = drag_footer_content(state) {
+        return drag_content;
+    }
+    if let Some(hint) = &state.status_hint {
+        return FooterContent::Status {
+            message: hint.clone(),
+        };
+    }
+    if state.is_command_mode() {
+        return command_footer_content(state);
+    }
+    if state.is_searching() {
+        return search_footer_content(state);
+    }
+    if !state.query.text.is_empty() {
+        return FooterContent::Hints {
+            title: None,
+            status: None,
+            hints: vec![FooterHint::new(KeycapKind::Key("Esc"), "Clear")],
+        };
+    }
+    default_footer_content(state)
+}
+
+fn hints_a11y_label(status: Option<&str>, hints: &[FooterHint]) -> String {
+    let mut parts = Vec::new();
+    if let Some(st) = status {
+        parts.push(st.to_owned());
+    }
+    for hint in hints {
+        parts.push(format!("{} {}", hint.keycap.a11y_name(), hint.label));
+    }
     parts.join(" · ")
 }
 
-fn footer_hint_row(
+fn keycap_text(label: &'static str, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    text(label)
+        .font(scaled_font(look, kit.ty.small_medium))
+        .color(kit.c.text_strong)
+        .a11y_hidden()
+}
+
+fn render_keycap(kind: KeycapKind, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let scale = look.font_scale().max(1.0);
+    let min_h = (21.0 * scale).round();
+    let icon_sz = (12.0 * scale).round();
+    let mut cap = row()
+        .min_h(min_h)
+        .px(6.0)
+        .gap(3.0)
+        .center()
+        .radius(radius_px(look, 4.0))
+        .fill(control_surface_fill(look))
+        .border(1.0, kit.c.border_base)
+        .a11y_hidden();
+    match kind {
+        KeycapKind::Return => {
+            cap = cap.min_w((26.0 * scale).round()).child(look.icon_el(
+                IconName::CornerDownLeft,
+                icon_sz,
+                kit.c.text_strong,
+            ));
+        }
+        KeycapKind::AltArrows => {
+            cap = cap
+                .px(7.0)
+                .child(keycap_text("Alt +", look))
+                .child(look.icon_el(IconName::ArrowLeft, icon_sz - 1.0, kit.c.text_strong))
+                .child(look.icon_el(IconName::ArrowRight, icon_sz - 1.0, kit.c.text_strong));
+        }
+        KeycapKind::ShiftReturn => {
+            cap = cap.child(keycap_text("Shift +", look)).child(look.icon_el(
+                IconName::CornerDownLeft,
+                icon_sz - 1.0,
+                kit.c.text_strong,
+            ));
+        }
+        KeycapKind::CtrlReturn => {
+            cap = cap.child(keycap_text("Ctrl +", look)).child(look.icon_el(
+                IconName::CornerDownLeft,
+                icon_sz - 1.0,
+                kit.c.text_strong,
+            ));
+        }
+        KeycapKind::Key(label) => {
+            cap = cap.child(keycap_text(label, look));
+        }
+    }
+    cap
+}
+
+fn render_hint_item(hint: &FooterHint, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    row()
+        .gap(6.0)
+        .items_center()
+        .child(render_keycap(hint.keycap, look))
+        .child(
+            text(hint.label)
+                .font(scaled_font(look, kit.ty.small_medium))
+                .color(kit.c.text_base)
+                .a11y_hidden(),
+        )
+}
+
+fn footer_title_el(title: String, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    text(title)
+        .key("startmenu-footer-title")
+        .font(scaled_font(
+            look,
+            TextStyle {
+                size: 12.0,
+                weight: 600.0,
+                ..kit.ty.small_medium
+            },
+        ))
+        .color(kit.c.text_strong)
+        .truncate()
+        .shrink()
+        .min_w(0.0)
+}
+
+fn footer_status_row(
     state: &StartMenuState,
-    legend: String,
+    message: String,
     look: &KylverLook,
     interactive: bool,
 ) -> El {
@@ -56,12 +375,12 @@ fn footer_hint_row(
     let hint_color = if copy_failed || launch_failed {
         kit.c.danger.fg
     } else {
-        kit.c.text_weak
+        kit.c.text_base
     };
-    let hint_el = text(legend)
+    let hint_el = text(message)
         .key("startmenu-footer-hint")
         .role("status")
-        .font(scaled_font(look, kit.ty.small))
+        .font(scaled_font(look, kit.ty.small_medium))
         .color(hint_color)
         .truncate()
         .shrink()
@@ -85,181 +404,27 @@ fn footer_hint_row(
     hint_row
 }
 
-fn scoped_search_legend(scope: &str, empty: bool, verb: Option<&str>) -> String {
-    if empty {
-        return format!("No matches in {scope} · ↵ Search everywhere · Esc Clear");
-    }
-    match verb {
-        Some(action) => format!("↵ {action} · Ctrl+↵ Search everywhere · Esc Clear"),
-        None => format!("Searching {scope} · Ctrl+↵ Search everywhere · Esc Clear"),
-    }
-}
-
-fn search_legend(state: &StartMenuState) -> String {
-    if state.search_rows.is_empty() {
-        return "Esc Clear".to_owned();
-    }
-    match state.selected_footer_verb() {
-        Some(verb) => format!("↵ {verb} · Esc Clear"),
-        None => "↑↓ Navigate · Esc Clear".to_owned(),
-    }
-}
-
-fn calculator_legend(action_kind: &LauncherActionKind) -> String {
-    if matches!(action_kind, LauncherActionKind::CopyText { .. }) {
-        "↵ Copy & Close · Ctrl+C Copy · Esc Clear".to_owned()
-    } else {
-        "Edit expression · Esc Clear".to_owned()
-    }
-}
-
-fn disabled_provider_legend(
-    state: &StartMenuState,
-    provider: crate::start_menu::state::DisabledProvider,
-) -> String {
-    if state.search_rows.is_empty() {
-        return format!(
-            "{} · ↵ Open Launcher Settings · Esc Clear",
-            provider.heading()
-        );
-    }
-    match state.selected_footer_verb() {
-        Some(verb) => format!("{} · ↵ {verb} · Esc Clear", provider.heading()),
-        None => format!("{} · ↑↓ Navigate · Esc Clear", provider.heading()),
-    }
-}
-
-fn scoped_legend(state: &StartMenuState, scope: &str) -> String {
-    let empty = state.search_rows.is_empty();
-    if empty && let Some(notice) = state.scoped_source_notice() {
-        return format!("{} · ↵ Search everywhere · Esc Clear", notice.heading);
-    }
-    let verb = state.selected_footer_verb();
-    scoped_search_legend(scope, empty, verb.as_deref())
-}
-
-fn active_search_legend(state: &StartMenuState) -> String {
-    if let Some(provider) = state.disabled_provider_notice() {
-        return disabled_provider_legend(state, provider);
-    }
-    if let Some(scope) = state.search_scope_label() {
-        return scoped_legend(state, &scope);
-    }
-    if let Some(entry) = state
-        .selected_search_row()
-        .filter(|entry| entry.row.kind == MenuKind::Calculator)
-    {
-        return calculator_legend(&entry.row.action_kind);
-    }
-    search_legend(state)
-}
-
-fn command_mode_legend(state: &StartMenuState) -> String {
-    let Some(entry) = state.selected_search_row() else {
-        return "Esc Clear".to_owned();
-    };
-    let mut parts = Vec::new();
-    if let Some(verb) = state.selected_footer_verb() {
-        parts.push(format!("↵ {verb}"));
-    }
-    if !matches!(
-        entry.row.action_kind,
-        LauncherActionKind::RunCommand { terminal: true, .. }
-    ) {
-        parts.push("Shift+↵ Terminal".to_owned());
-    }
-    if let Some(candidate) = state.command_completion_target() {
-        parts.push(format!("Tab Complete `{candidate}`"));
-    }
-    parts.push("Esc Clear".to_owned());
-    parts.join(" · ")
-}
-
-fn footer_legend(state: &StartMenuState) -> String {
-    if state.has_valid_context_menu() {
-        return "↑↓ Navigate · ↵ Select · Esc Close menu".to_owned();
-    }
-    if let Some(hint) = &state.status_hint {
-        return hint.clone();
-    }
-    if state.is_command_mode() {
-        return command_mode_legend(state);
-    }
-    if state.is_searching() {
-        return active_search_legend(state);
-    }
-    if !state.query.text.is_empty() {
-        return "Esc Clear".to_owned();
-    }
-    default_footer_legend(state)
-}
-
-fn footer_description(state: &StartMenuState) -> Option<String> {
-    if state.has_valid_context_menu() || state.status_hint.is_some() {
-        return None;
-    }
-    if state.is_searching() && state.search_rows.is_empty() {
-        return None;
-    }
-    state.selected_footer_description()
-}
-
-fn footer_meta_row(state: &StartMenuState, look: &KylverLook) -> El {
+fn footer_hints_cluster(status: Option<String>, hints: Vec<FooterHint>, look: &KylverLook) -> El {
     let kit = &look.kit;
-    let mut meta_row = row().gap(6.0).items_center().shrink().min_w(0.0).child(
-        text("Kylver")
-            .font(scaled_font(look, kit.ty.small_medium))
-            .color(kit.c.text_strong),
-    );
-    if state.is_searching() {
-        let count = state.current_item_count();
-        let count_text = if count == 1 {
-            "1 match".to_owned()
-        } else {
-            format!("{count} matches")
-        };
-        meta_row = meta_row.child(count_status_pill(&count_text, look));
-    }
-    if let Some(description) = footer_description(state) {
-        meta_row = meta_row.child(
-            text(description)
-                .key("startmenu-footer-description")
-                .font(scaled_font(look, kit.ty.small))
-                .color(kit.c.text_muted)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
+    let a11y_label = hints_a11y_label(status.as_deref(), &hints);
+    let mut cluster = row()
+        .key("startmenu-footer-hint")
+        .role("status")
+        .label(a11y_label)
+        .gap(12.0)
+        .items_center();
+    if let Some(st) = status {
+        cluster = cluster.child(
+            text(st)
+                .key("startmenu-footer-status")
+                .font(scaled_font(look, kit.ty.small_medium))
+                .color(kit.c.text_accent)
+                .a11y_hidden(),
         );
     }
-    meta_row
-}
-
-fn footer_left_block(state: &StartMenuState, look: &KylverLook, interactive: bool) -> El {
-    let brand_mark = look
-        .icon_el(
-            IconName::KylverLogo,
-            OMACAST_FOOTER_LOGO_SIZE,
-            look.kit.c.icon_accent,
-        )
-        .key("startmenu-footer-logo")
-        .a11y_hidden();
-
-    let legend = footer_legend(state);
-
-    row()
-        .gap(10.0)
-        .items_center()
-        .shrink()
-        .min_w(0.0)
-        .child(brand_mark)
-        .child(
-            col()
-                .gap(1.0)
-                .shrink()
-                .min_w(0.0)
-                .child(footer_meta_row(state, look))
-                .child(footer_hint_row(state, legend, look, interactive)),
-        )
+    hints
+        .iter()
+        .fold(cluster, |c, hint| c.child(render_hint_item(hint, look)))
 }
 
 struct InlineButtonSpec {
@@ -532,6 +697,50 @@ struct FooterLayout {
     compact: bool,
 }
 
+struct FooterHintsData {
+    title: Option<String>,
+    status: Option<String>,
+    hints: Vec<FooterHint>,
+}
+
+fn search_count_pill_el(state: &StartMenuState, has_status: bool, look: &KylverLook) -> Option<El> {
+    if !state.is_searching() || has_status {
+        return None;
+    }
+    if state.has_valid_context_menu() {
+        return None;
+    }
+    let count = state.current_item_count();
+    let count_text = if count == 1 {
+        "1 match".to_owned()
+    } else {
+        format!("{count} matches")
+    };
+    Some(count_status_pill(&count_text, look))
+}
+
+fn append_footer_hints(
+    mut bar: El,
+    state: &StartMenuState,
+    data: FooterHintsData,
+    look: &KylverLook,
+) -> El {
+    let has_hints = data.status.is_some() || !data.hints.is_empty();
+    let count_pill = search_count_pill_el(state, data.status.is_some(), look);
+    if let Some(title_text) = data.title {
+        bar = bar.child(footer_title_el(title_text, look));
+    }
+    if let Some(pill) = count_pill {
+        bar = bar.child(pill);
+    }
+    if has_hints {
+        bar = bar
+            .child(spacer())
+            .child(footer_hints_cluster(data.status, data.hints, look));
+    }
+    bar.child(spacer())
+}
+
 fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, layout: FooterLayout) -> El {
     let footer_h = (OMACAST_FOOTER_HEIGHT * look.font_scale().max(1.0)).round();
     let r = radius_px(look, PANEL_RADIUS_BASE);
@@ -541,7 +750,7 @@ fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, layout: FooterLay
         (16.0, 12.0)
     };
 
-    row()
+    let bar = row()
         .key("startmenu-footer")
         .w_full()
         .min_w(0.0)
@@ -550,20 +759,38 @@ fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, layout: FooterLay
         .gap(gap)
         .items_center()
         .fill(omacast_footer_fill(look))
-        .corners([0.0, 0.0, r, r])
-        .child(footer_left_block(state, look, layout.interactive))
-        .child(spacer())
-        .child(layout.actions_row)
+        .corners([0.0, 0.0, r, r]);
+
+    let bar = match footer_content(state) {
+        FooterContent::Status { message } => bar
+            .child(footer_status_row(state, message, look, layout.interactive))
+            .child(spacer()),
+        FooterContent::Hints {
+            title,
+            status,
+            hints,
+        } => append_footer_hints(
+            bar,
+            state,
+            FooterHintsData {
+                title,
+                status,
+                hints,
+            },
+            look,
+        ),
+    };
+
+    bar.child(layout.actions_row)
 }
 
-fn footer_actions_row(settings_btn: El, look: &KylverLook) -> El {
+fn footer_actions_row(settings_btn: El) -> El {
     row()
         .key("startmenu-footer-actions")
         .h(OMACAST_FOOTER_ACTION_SIZE)
         .gap(4.0)
         .items_center()
         .child(settings_btn)
-        .child(el().w(1.0).h(16.0).mx(4.0).fill(look.border_subtle))
 }
 
 pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook, compact: bool) -> El {
@@ -574,17 +801,17 @@ pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook, compact: boo
                 s.trigger_open_settings(Some(tx));
             });
 
-    let actions_row = FOOTER_POWER_ACTIONS.iter().fold(
-        footer_actions_row(settings_btn, look),
-        |actions, action| {
-            let kind = action.kind;
-            actions.child(FooterButton::power(action).render(look).on_press(
-                move |s: &mut StartMenuState, tx: &mut Tx| {
-                    s.trigger_power_action(kind, Some(tx));
-                },
-            ))
-        },
-    );
+    let actions_row =
+        FOOTER_POWER_ACTIONS
+            .iter()
+            .fold(footer_actions_row(settings_btn), |actions, action| {
+                let kind = action.kind;
+                actions.child(FooterButton::power(action).render(look).on_press(
+                    move |s: &mut StartMenuState, tx: &mut Tx| {
+                        s.trigger_power_action(kind, Some(tx));
+                    },
+                ))
+            });
 
     footer_bar_shell(
         state,
@@ -606,24 +833,24 @@ pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook, co
                 host.dispatch(ShellAction::HideLauncher);
             });
 
-    let actions_row = FOOTER_POWER_ACTIONS.iter().fold(
-        footer_actions_row(settings_btn, look),
-        |actions, action| {
-            let kind = action.kind;
-            let session_action = session_power_action_for(kind);
-            actions.child(FooterButton::power(action).render(look).on_press(
-                move |host: &mut ComponentHost| {
-                    let skip_confirm = matches!(kind, PowerActionKind::Lock)
-                        || !host.ctx.snapshot.config.power_confirm_policy().enabled;
-                    host.dispatch(ShellAction::HideLauncher);
-                    host.dispatch(ShellAction::RequestSessionAction {
-                        action: session_action,
-                        skip_confirm,
-                    });
-                },
-            ))
-        },
-    );
+    let actions_row =
+        FOOTER_POWER_ACTIONS
+            .iter()
+            .fold(footer_actions_row(settings_btn), |actions, action| {
+                let kind = action.kind;
+                let session_action = session_power_action_for(kind);
+                actions.child(FooterButton::power(action).render(look).on_press(
+                    move |host: &mut ComponentHost| {
+                        let skip_confirm = matches!(kind, PowerActionKind::Lock)
+                            || !host.ctx.snapshot.config.power_confirm_policy().enabled;
+                        host.dispatch(ShellAction::HideLauncher);
+                        host.dispatch(ShellAction::RequestSessionAction {
+                            action: session_action,
+                            skip_confirm,
+                        });
+                    },
+                ))
+            });
 
     footer_bar_shell(
         state,
