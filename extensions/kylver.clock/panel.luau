@@ -366,10 +366,13 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 		)
 	end
 
-	local hero_children: { ViewNode } = {
+	local hero_heading = ui.col({
+		key = "clock-panel-hero-heading",
+		gap = 6,
+	}, {
 		ui.text(hero_title, {
 			key = "clock-panel-hero-title",
-			font_size = 17,
+			font_size = 16,
 			font_weight = "bold",
 			color = "text.strong",
 			wrap = true,
@@ -380,7 +383,9 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 			align = "center",
 			gap = 8,
 		}, subtitle_children),
-	}
+	})
+
+	local hero_children: { ViewNode } = { hero_heading }
 	if state.config.show_year_progress then
 		table.insert(
 			hero_children,
@@ -395,7 +400,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 
 	local hero = ui.col({
 		key = "clock-panel-hero",
-		gap = 6,
+		gap = 16,
 		tooltip = "Click to jump back to today (t)",
 		on_press = "jump_today",
 	}, hero_children)
@@ -621,7 +626,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 
 	return ui.col({
 		key = "kylver.clock.panel",
-		gap = 10,
+		gap = 12,
 		padding = { v = 2, h = 2 },
 		on_key = "panel_key",
 		on_wheel = "panel_wheel",

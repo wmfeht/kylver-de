@@ -489,7 +489,7 @@ function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 	})
 	local balance_line = ui.box({ height = 2 })
 	local text_box = ui.box({
-		padding = { v = 0, h = 8 },
+		padding = { v = 0, h = 10 },
 		align = "center",
 		justify = "center",
 	}, lines)
