@@ -97,6 +97,7 @@ fn dispatch_unlocked(state: &mut KylverState, request: ControlRequest) -> Dispat
         Sync { command } => return shell::sync(state, command),
         Hdr { command } => monitors::hdr(state, command),
         Rules { command } => rules::handle(state, command),
+        SetGpuConfig(config) => monitors::set_gpu_config(state, config),
         Quit => {
             state.dispatch(Action::Quit);
             ControlResponse::ok("Compositor shutdown requested")

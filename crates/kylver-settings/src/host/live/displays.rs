@@ -21,7 +21,11 @@ use std::time::Instant;
 use crate::host::display::MAX_NIGHT_LIGHT_TRANSITION_MINS;
 
 pub(in crate::host) fn load_displays(host: &LiveSettingsHost) -> DisplaysSnapshot {
-    let outputs = load_outputs(host);
+    let status = host.query_compositor_status();
+    let outputs = load_outputs_with_fallback(host, status.as_ref());
+    let (gpus, gpu_config) = status
+        .map(|snap| (snap.gpus, snap.gpu_config))
+        .unwrap_or_default();
     let night_light = load_night_light(host);
     let (backlight, ddc_brightness) = brightness(host);
     DisplaysSnapshot {
@@ -29,6 +33,8 @@ pub(in crate::host) fn load_displays(host: &LiveSettingsHost) -> DisplaysSnapsho
         night_light,
         backlight,
         ddc_brightness,
+        gpus,
+        gpu_config,
     }
 }
 
@@ -255,6 +261,22 @@ pub(in crate::host) fn set_night_light(
     Ok(out)
 }
 
+pub(in crate::host) fn set_gpu_config(
+    host: &LiveSettingsHost,
+    config: kylver_tokens::GpuConfig,
+) -> HostResult<kylver_tokens::GpuConfig> {
+    match host.send_ipc(&ControlRequest::SetGpuConfig(config))? {
+        ControlResponse::Ok {
+            data: Some(val), ..
+        } => serde_json::from_value::<kylver_tokens::GpuConfig>(val)
+            .map_err(|err| format!("Invalid GPU config payload: {err}")),
+        ControlResponse::Ok { data: None, .. } => {
+            Err("Compositor returned no GPU config payload".to_owned())
+        }
+        ControlResponse::Err { message } => Err(message),
+    }
+}
+
 fn load_outputs_checked(host: &LiveSettingsHost) -> HostResult<Vec<OutputSummary>> {
     let list_err = match host.send_ipc(&ControlRequest::Monitor {
         command: MonitorCommand::List,
@@ -281,8 +303,19 @@ fn load_outputs_checked(host: &LiveSettingsHost) -> HostResult<Vec<OutputSummary
         })
 }
 
-fn load_outputs(host: &LiveSettingsHost) -> Vec<OutputSummary> {
-    load_outputs_checked(host).unwrap_or_default()
+fn load_outputs_with_fallback(
+    host: &LiveSettingsHost,
+    status: Option<&kylver_protocol::ipc::CompositorSnapshot>,
+) -> Vec<OutputSummary> {
+    if let Ok(ControlResponse::Ok {
+        data: Some(val), ..
+    }) = host.send_ipc(&ControlRequest::Monitor {
+        command: MonitorCommand::List,
+    }) && let Ok(list) = serde_json::from_value::<Vec<OutputSummary>>(val)
+    {
+        return list;
+    }
+    status.map(|snap| snap.outputs.clone()).unwrap_or_default()
 }
 
 fn load_night_light(host: &LiveSettingsHost) -> NightLightSettings {

@@ -255,7 +255,7 @@ state_parts! {
         cursor_status: CursorImageStatus,
     }
     defaults {
-        max_outcome_strength, metadata_revision, overview_shortcuts_cache, input_store_explicit, device_summaries, pending_device_reconfig,
+        max_outcome_strength, metadata_revision, overview_shortcuts_cache, input_store_explicit, device_summaries, gpu_summaries, pending_device_reconfig,
         cursor_generation, device_scroll_factors, device_mapped_outputs,
         shell_restart_count, xwayland_restart_count, pending_shell_restart, shell_restart_phase,
         last_night_light_snapshot_push, headless_mode, suppress_activation_env, default_top_inset,

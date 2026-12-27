@@ -94,6 +94,7 @@ pub fn parse_desktop_file(
         keywords: entry.keywords,
         categories: entry.categories,
         terminal: entry.terminal,
+        prefers_non_default_gpu: entry.prefers_non_default_gpu,
         startup_wm_class: entry.startup_wm_class.map(str::to_owned),
         badge,
         desktop_file: path.to_path_buf(),
@@ -114,6 +115,7 @@ struct DesktopEntry<'a> {
     hidden: bool,
     no_display: bool,
     terminal: bool,
+    prefers_non_default_gpu: bool,
 }
 
 impl<'a> DesktopEntry<'a> {
@@ -147,6 +149,9 @@ impl<'a> DesktopEntry<'a> {
             "Hidden" => self.hidden = value.eq_ignore_ascii_case("true"),
             "NoDisplay" => self.no_display = value.eq_ignore_ascii_case("true"),
             "Terminal" => self.terminal = value.eq_ignore_ascii_case("true"),
+            "PrefersNonDefaultGPU" => {
+                self.prefers_non_default_gpu = value.eq_ignore_ascii_case("true");
+            }
             _ => {}
         }
     }
@@ -437,5 +442,34 @@ mod tests {
             crate::launcher::actions::parse_exec_argv(&cleaned),
             vec!["editor", "--name", "Two  Spaces"]
         );
+    }
+
+    #[test]
+    fn parses_prefers_non_default_gpu_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("blender.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Blender\nExec=blender\nPrefersNonDefaultGPU=true\n",
+        )
+        .expect("write blender");
+        fs::write(
+            dir.path().join("notes.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Notes\nExec=notes\n",
+        )
+        .expect("write notes");
+        fs::write(
+            dir.path().join("explicit-false.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Explicit False\nExec=app\nPrefersNonDefaultGPU=false\n",
+        )
+        .expect("write false");
+
+        let apps = load_desktop_apps_from(&[dir.path().to_path_buf()], None);
+        let by_id: HashMap<_, _> = apps
+            .iter()
+            .map(|a| (a.desktop_id.as_str(), a.prefers_non_default_gpu))
+            .collect();
+        assert_eq!(by_id.get("blender"), Some(&true));
+        assert_eq!(by_id.get("notes"), Some(&false));
+        assert_eq!(by_id.get("explicit-false"), Some(&false));
     }
 }

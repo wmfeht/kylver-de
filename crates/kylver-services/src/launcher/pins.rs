@@ -1136,6 +1136,7 @@ mod tests {
             keywords: Vec::new(),
             categories: Vec::new(),
             terminal: false,
+            prefers_non_default_gpu: false,
             startup_wm_class: None,
             badge: crate::launcher::AppBadge::None,
             desktop_file: PathBuf::new(),

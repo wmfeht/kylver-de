@@ -22,6 +22,7 @@ fn seed_missing_exec_catalog_entry(host: &mut TestHost, desktop_id: &str, missin
         keywords: Vec::new(),
         categories: Vec::new(),
         terminal: false,
+        prefers_non_default_gpu: false,
         startup_wm_class: None,
         badge: AppBadge::None,
         desktop_file: PathBuf::from(format!("/usr/share/applications/{desktop_id}.desktop")),

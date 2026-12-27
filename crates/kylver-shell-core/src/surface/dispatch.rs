@@ -45,6 +45,12 @@ pub enum ShellAction {
         terminal: bool,
         desktop_id: Option<String>,
     },
+    LaunchAppOnDiscreteGpu {
+        program: String,
+        args: Vec<String>,
+        terminal: bool,
+        desktop_id: Option<String>,
+    },
     OpenFile(String),
     RemoveRecentFile(String),
     PinItem(String),

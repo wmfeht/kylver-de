@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use kylver_protocol::ipc::{
-    CompositorSnapshot, OutputSummary, OverviewSnapshot, PanelSummary, WindowSummary,
+    CompositorSnapshot, GpuSummary, OutputSummary, OverviewSnapshot, PanelSummary, WindowSummary,
     WorkspaceSnapshot,
 };
 use serde_json::Value;
@@ -36,6 +36,9 @@ pub(super) fn format_status(message: Option<&str>, data: Option<&Value>) -> Stri
     }
     append_shell(&mut out, &snapshot);
     append_session(&mut out, &snapshot);
+    if !snapshot.gpus.is_empty() {
+        append_section(&mut out, "GPUs:", &snapshot.gpus, render_gpus_table);
+    }
     append_section(
         &mut out,
         "Outputs:",
@@ -214,7 +217,61 @@ fn format_focused_window(focused_id: Option<u64>, windows: &[WindowSummary]) -> 
     id.to_string()
 }
 
+fn render_gpus_table(gpus: &[GpuSummary]) -> String {
+    let rows: Vec<Vec<String>> = gpus
+        .iter()
+        .map(|g| {
+            let render = g
+                .render_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("-");
+            let pci = g
+                .pci_bus_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("-");
+            let adapter = g
+                .adapter_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("-");
+            let tier = g
+                .presentation_tier
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("-");
+            let sync = if g.explicit_sync { "yes" } else { "no" };
+            let outputs = if g.connected_outputs.is_empty() {
+                "-".to_owned()
+            } else {
+                g.connected_outputs.join(",")
+            };
+            vec![
+                g.card_path.clone(),
+                render.to_owned(),
+                pci.to_owned(),
+                non_empty_or(&g.driver, "-").to_owned(),
+                adapter.to_owned(),
+                g.role.as_str().to_owned(),
+                tier.to_owned(),
+                sync.to_owned(),
+                outputs,
+            ]
+        })
+        .collect();
+    format_table(
+        &[
+            "CARD", "RENDER", "PCI", "DRIVER", "ADAPTER", "ROLE", "TIER", "SYNC", "OUTPUTS",
+        ],
+        &rows,
+    )
+}
+
 fn render_outputs_table(outputs: &[OutputSummary]) -> String {
+    let show_gpu_telemetry = outputs
+        .iter()
+        .any(|o| o.gpu_pci_slot.is_some() || o.direct_scanout_hits > 0);
     let rows: Vec<Vec<String>> = outputs
         .iter()
         .map(|o| {
@@ -230,10 +287,30 @@ fn render_outputs_table(outputs: &[OutputSummary]) -> String {
             };
             let scale = format!("{:.2}x", f64::from(o.scale_120) / 120.0);
             let focus = if o.focused { "*" } else { "-" };
-            vec![o.name.clone(), mode, scale, focus.to_owned()]
+            if show_gpu_telemetry {
+                let gpu = o
+                    .gpu_pci_slot
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("-");
+                vec![
+                    o.name.clone(),
+                    mode,
+                    scale,
+                    focus.to_owned(),
+                    gpu.to_owned(),
+                    o.direct_scanout_hits.to_string(),
+                ]
+            } else {
+                vec![o.name.clone(), mode, scale, focus.to_owned()]
+            }
         })
         .collect();
-    format_table(&["NAME", "MODE", "SCALE", "FOCUS"], &rows)
+    if show_gpu_telemetry {
+        format_table(&["NAME", "MODE", "SCALE", "FOCUS", "GPU", "SCANOUT"], &rows)
+    } else {
+        format_table(&["NAME", "MODE", "SCALE", "FOCUS"], &rows)
+    }
 }
 
 fn render_workspaces_table(workspaces: &[WorkspaceSnapshot]) -> String {
@@ -328,4 +405,82 @@ fn render_panels_table(panels: &[PanelSummary]) -> String {
         })
         .collect();
     format_table(&["ID", "ROLE", "LAYER", "OUTPUT", "VISIBLE", "SIZE"], &rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use kylver_protocol::ipc::GpuRole;
+
+    use super::*;
+
+    #[test]
+    fn format_status_renders_gpus_and_direct_scanout_hits() {
+        let snap = CompositorSnapshot {
+            wayland_display: "wayland-1".to_owned(),
+            outputs: vec![OutputSummary {
+                name: "HDMI-A-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 144_000,
+                scale_120: 120,
+                focused: true,
+                gpu_pci_slot: Some("0000:01:00.0".to_owned()),
+                direct_scanout_hits: 17,
+                ..OutputSummary::default()
+            }],
+            gpus: vec![
+                GpuSummary {
+                    card_path: "/dev/dri/card0".to_owned(),
+                    render_path: Some("/dev/dri/renderD128".to_owned()),
+                    pci_bus_id: Some("0000:00:02.0".to_owned()),
+                    driver: "i915".to_owned(),
+                    adapter_name: Some("Intel Iris Xe".to_owned()),
+                    role: GpuRole::PrimaryRender,
+                    device_class: kylver_protocol::ipc::GpuDeviceClass::Integrated,
+                    presentation_tier: Some("local".to_owned()),
+                    explicit_sync: true,
+                    connected_outputs: vec!["eDP-1".to_owned()],
+                },
+                GpuSummary {
+                    card_path: "/dev/dri/card1".to_owned(),
+                    render_path: Some("/dev/dri/renderD129".to_owned()),
+                    pci_bus_id: Some("0000:01:00.0".to_owned()),
+                    driver: "nvidia-drm".to_owned(),
+                    adapter_name: Some("NVIDIA GeForce RTX 4060".to_owned()),
+                    role: GpuRole::SecondaryDisplay,
+                    device_class: kylver_protocol::ipc::GpuDeviceClass::Discrete,
+                    presentation_tier: Some("gpu-blit".to_owned()),
+                    explicit_sync: true,
+                    connected_outputs: vec!["HDMI-A-1".to_owned()],
+                },
+            ],
+            ..CompositorSnapshot::default()
+        };
+        let data = serde_json::to_value(&snap).expect("encode snapshot");
+        let rendered = format_status(Some("status"), Some(&data));
+        for expected in [
+            "GPUs:",
+            "/dev/dri/card0",
+            "/dev/dri/renderD128",
+            "0000:00:02.0",
+            "i915",
+            "Intel Iris Xe",
+            "primary-render",
+            "local",
+            "/dev/dri/card1",
+            "/dev/dri/renderD129",
+            "0000:01:00.0",
+            "nvidia-drm",
+            "secondary-display",
+            "gpu-blit",
+            "HDMI-A-1",
+            "SCANOUT",
+            "17",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing `{expected}` in:\n{rendered}"
+            );
+        }
+    }
 }

@@ -234,6 +234,7 @@ pub struct KylverState {
     frame_scheduling: FrameSchedulingConfig,
     pub xkb_runtime: XkbRuntimeState,
     pub device_summaries: Vec<InputDeviceSummary>,
+    pub gpu_summaries: Vec<kylver_protocol::ipc::GpuSummary>,
     pub pending_device_reconfig: bool,
     pub cursor_generation: u64,
     last_applied_cursor: (String, u32),

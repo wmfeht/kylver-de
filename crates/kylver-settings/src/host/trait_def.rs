@@ -255,6 +255,8 @@ settings_host! {
 
         fn set_night_light(&self, settings: &NightLightSettings) -> Result<NightLightSettings, String>;
 
+        fn set_gpu_config(&self, config: kylver_tokens::GpuConfig) -> Result<kylver_tokens::GpuConfig, String>;
+
         fn confirm_monitor(&self, name: &str) -> Result<OutputSummary, String>;
 
         fn revert_monitor(&self, name: &str) -> Result<OutputSummary, String>;

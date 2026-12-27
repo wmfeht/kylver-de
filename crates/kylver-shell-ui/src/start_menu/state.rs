@@ -377,6 +377,7 @@ pub enum ClipboardCopyState {
 pub struct StartMenuState {
     pub look: KylverLook,
     pub active_theme_name: String,
+    pub gpus: Vec<kylver_protocol::ipc::GpuSummary>,
     pub launcher: LauncherSnapshot,
     pub provider_registry: ProviderRegistry,
     pub config: LauncherConfig,
@@ -483,24 +484,16 @@ impl StartMenuState {
         state
     }
 
-    fn default_scrollbars() -> (ScrollBar, ScrollBar, ScrollBar) {
-        (
-            ScrollBar::always(),
-            ScrollBar::always(),
-            ScrollBar::always(),
-        )
-    }
-
     fn empty_with(
         look: KylverLook,
         active_theme_name: String,
         launcher: LauncherSnapshot,
         config: LauncherConfig,
     ) -> Self {
-        let (menu_bar, pinned_bar, list_bar) = Self::default_scrollbars();
         Self {
             look,
             active_theme_name,
+            gpus: Vec::new(),
             launcher,
             provider_registry: ProviderRegistry::default_built_in(),
             config,
@@ -534,9 +527,9 @@ impl StartMenuState {
             launch_state: LaunchRecoveryState::Idle,
             last_removed_pin: None,
             active_route_key: Some(initial_route_key()),
-            menu_bar,
-            pinned_bar,
-            list_bar,
+            menu_bar: ScrollBar::always(),
+            pinned_bar: ScrollBar::always(),
+            list_bar: ScrollBar::always(),
             pinned_metrics: Default::default(),
             edit_pins: false,
             shelf_drag: Default::default(),

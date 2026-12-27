@@ -583,3 +583,74 @@ fn add_recent_note(
     snap.slices.bump(ServiceSlice::Launcher);
     assert!(state.apply_context(&context(snap.clone(), true)));
 }
+
+#[test]
+fn context_menu_gates_discrete_gpu_launch_on_multi_gpu() {
+    use kylver_protocol::ipc::{GpuDeviceClass, GpuRole, GpuSummary};
+
+    let igpu = GpuSummary {
+        card_path: "/dev/dri/card0".to_owned(),
+        render_path: Some("/dev/dri/renderD128".to_owned()),
+        pci_bus_id: Some("0000:00:02.0".to_owned()),
+        driver: "i915".to_owned(),
+        adapter_name: Some("Intel Iris Xe".to_owned()),
+        role: GpuRole::PrimaryRender,
+        device_class: GpuDeviceClass::Integrated,
+        presentation_tier: Some("local".to_owned()),
+        explicit_sync: true,
+        connected_outputs: vec!["eDP-1".to_owned()],
+    };
+    let dgpu = GpuSummary {
+        card_path: "/dev/dri/card1".to_owned(),
+        render_path: Some("/dev/dri/renderD129".to_owned()),
+        pci_bus_id: Some("0000:01:00.0".to_owned()),
+        driver: "nvidia-drm".to_owned(),
+        adapter_name: Some("NVIDIA GeForce RTX 4060".to_owned()),
+        role: GpuRole::Dormant,
+        device_class: GpuDeviceClass::Discrete,
+        presentation_tier: None,
+        explicit_sync: false,
+        connected_outputs: Vec::new(),
+    };
+
+    let mut single = MenuPanel::default_visible();
+    single.frame(FRAME);
+    single.update(open_pinned_foot);
+    single.frame(FRAME);
+    assert!(!single.state().has_discrete_gpu());
+    assert!(
+        single
+            .panel
+            .cpu_runtime()
+            .runtime()
+            .find("ctx-launch-dgpu")
+            .is_none()
+    );
+
+    let mut multi = MenuPanel::default_visible();
+    multi.update(|s| s.gpus = vec![igpu, dgpu]);
+    multi.frame(FRAME);
+    multi.update(open_pinned_foot);
+    multi.frame(FRAME);
+    assert!(multi.state().has_discrete_gpu());
+    assert!(
+        multi
+            .panel
+            .cpu_runtime()
+            .runtime()
+            .find("ctx-launch-dgpu")
+            .is_some()
+    );
+
+    let mut actions = Vec::new();
+    multi.update(|state| {
+        let _ = state.take_actions();
+        state.launch_item_on_discrete_gpu("apps.foot", None);
+        actions = state.take_actions();
+    });
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ShellAction::LaunchAppOnDiscreteGpu { desktop_id: Some(id), .. } if id == "foot"
+    )));
+    assert!(actions.contains(&ShellAction::HideLauncher));
+}

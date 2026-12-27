@@ -152,6 +152,8 @@ impl KylverState {
             input: self.build_input_snapshot(),
             keyboard_locks: self.keyboard_locks,
             wayland_inhibitors: self.wayland_inhibitors(),
+            gpus: self.gpu_summaries.clone(),
+            gpu_config: self.monitor_store.gpu_config().clone(),
         }
     }
 
@@ -172,6 +174,32 @@ impl KylverState {
             snapshot.locked = true;
         }
         snapshot
+    }
+
+    pub fn sync_gpu_summaries(&mut self, summaries: Vec<kylver_protocol::ipc::GpuSummary>) -> bool {
+        if self.gpu_summaries != summaries {
+            self.gpu_summaries = summaries;
+            self.state_revision = self.state_revision.wrapping_add(1);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_output_gpu_telemetry(
+        &mut self,
+        output_id: kylver_core::OutputId,
+        gpu_pci_slot: Option<String>,
+        direct_scanout_hits: u64,
+    ) -> bool {
+        if let Some(managed) = self.outputs.get_mut(output_id) {
+            let slot_changed = managed.info.gpu_pci_slot != gpu_pci_slot;
+            if slot_changed {
+                managed.info.gpu_pci_slot = gpu_pci_slot;
+            }
+            managed.info.direct_scanout_hits = direct_scanout_hits;
+            return slot_changed;
+        }
+        false
     }
 
     pub fn sync_shell_supervisor_telemetry(

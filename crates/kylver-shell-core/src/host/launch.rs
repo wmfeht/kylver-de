@@ -8,12 +8,70 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kylver_services::ShellSnapshot;
 use kylver_services::launcher::actions::{detect_terminal_command, parse_exec_argv};
-use kylver_services::launcher::{LauncherActionKind, MenuKind};
+use kylver_services::launcher::{LauncherActionKind, MenuItem, MenuKind};
 
 use super::transport::HostTransport;
 use super::{DesktopAppLaunchResult, Displays, HostRuntime, LaunchOutcome};
 
 impl<T: HostTransport> HostRuntime<T> {
+    pub(super) fn launch_app_with_gpu(
+        &mut self,
+        req: super::launcher::LaunchAppRequest,
+        discrete_gpu: bool,
+    ) {
+        let super::launcher::LaunchAppRequest {
+            program,
+            args,
+            terminal,
+            desktop_id,
+        } = req;
+        let env_overrides =
+            resolve_app_offload_env(&self.latest_snapshot, desktop_id.as_deref(), discrete_gpu);
+        self.launch_seq = self.launch_seq.wrapping_add(1);
+        let seq = self.launch_seq;
+        let reply_tx = self.launch_reply_tx.clone();
+        let hub = self.hub.clone();
+        #[cfg(test)]
+        let launch_override = self.launch_override.clone();
+        let displays = self.displays();
+        drop(self.hub.spawn_blocking(move || {
+            let app = AppCommand {
+                program: &program,
+                args: &args,
+                terminal,
+            };
+            #[cfg(test)]
+            let result = match launch_override {
+                Some(ref f) => f("app", &program, terminal),
+                None => spawn_detached_app_with_env(app, &displays, &env_overrides),
+            };
+            #[cfg(not(test))]
+            let result = spawn_detached_app_with_env(app, &displays, &env_overrides);
+            let error = match result {
+                Ok(()) => {
+                    if let Some(id) = desktop_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let _ = hub.record_launcher_activation(id);
+                    }
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(target: super::LOG_TARGET, program = %program, error = %err, "failed to launch app");
+                    Some(err)
+                }
+            };
+            if let Some(tx) = reply_tx {
+                let _ = tx.send(LaunchOutcome::Launch(super::LaunchResult {
+                    seq,
+                    kind: "app",
+                    target: program,
+                    terminal,
+                    error,
+                    missing_file: false,
+                }));
+            }
+        }));
+    }
+
     pub(super) fn displays(&self) -> Displays {
         let comp = self.latest_snapshot.compositor.raw();
         let wayland_display =
@@ -29,9 +87,14 @@ impl<T: HostTransport> HostRuntime<T> {
         &self,
         request_id: Option<u64>,
         target_workspace: u32,
-        resolved: (String, String, Vec<String>, bool),
+        entry: ResolvedDesktopApp,
     ) {
-        let (resolved_id, program, args, terminal) = resolved;
+        let (resolved_id, program, args, terminal) = entry.resolved;
+        let env_overrides = if entry.prefers_dgpu {
+            offload_env_for_snapshot(&self.latest_snapshot)
+        } else {
+            Vec::new()
+        };
         let displays = self.displays();
         let reply_tx = self.launch_reply_tx.clone();
         tracing::info!(
@@ -48,7 +111,12 @@ impl<T: HostTransport> HostRuntime<T> {
                 args: &args,
                 terminal,
             };
-            let error = match spawn_desktop_app_scoped(&resolved_id, app, &displays) {
+            let error = match spawn_desktop_app_scoped_with_env(
+                &resolved_id,
+                app,
+                &displays,
+                &env_overrides,
+            ) {
                 Ok(()) => None,
                 Err(err) => {
                     tracing::warn!(
@@ -70,32 +138,42 @@ impl<T: HostTransport> HostRuntime<T> {
         });
     }
 
+    fn report_missing_desktop_app(
+        &mut self,
+        request_id: Option<u64>,
+        desktop_id: &str,
+        target_workspace: u32,
+    ) {
+        tracing::warn!(
+            target: super::LOG_TARGET,
+            %desktop_id,
+            target_workspace,
+            "cannot launch desktop app requested by compositor: no matching entry in launcher catalog"
+        );
+        if let Some(req_id) = request_id {
+            let _ = self.wayland.launch_desktop_app_result(
+                req_id,
+                false,
+                &format!("No matching launcher entry for `{desktop_id}`"),
+            );
+        }
+    }
+
     pub(super) fn handle_launch_desktop_app(
         &mut self,
         request_id: Option<u64>,
         desktop_id: &str,
         target_workspace: u32,
     ) {
-        let Some(resolved) = resolve_desktop_app_launch(&self.latest_snapshot, desktop_id) else {
-            tracing::warn!(
-                target: super::LOG_TARGET,
-                %desktop_id,
-                target_workspace,
-                "cannot launch desktop app requested by compositor: no matching entry in launcher catalog"
-            );
-            if let Some(req_id) = request_id {
-                let _ = self.wayland.launch_desktop_app_result(
-                    req_id,
-                    false,
-                    &format!("No matching launcher entry for `{desktop_id}`"),
-                );
-            }
+        let Some(entry) = resolve_desktop_app_launch_with_gpu(&self.latest_snapshot, desktop_id)
+        else {
+            self.report_missing_desktop_app(request_id, desktop_id, target_workspace);
             return;
         };
 
         #[cfg(test)]
         if let Some(ref recorder) = self.launched_desktop_apps {
-            let (resolved_id, program, args, terminal) = resolved;
+            let (resolved_id, program, args, terminal) = entry.resolved;
             recorder.lock().expect("launched_desktop_apps lock").push((
                 resolved_id,
                 target_workspace,
@@ -109,7 +187,7 @@ impl<T: HostTransport> HostRuntime<T> {
             return;
         }
 
-        self.spawn_desktop_app_async(request_id, target_workspace, resolved);
+        self.spawn_desktop_app_async(request_id, target_workspace, entry);
     }
 }
 
@@ -190,10 +268,59 @@ fn configure_command(mut cmd: Command, displays: &Displays) -> Command {
 }
 
 static SCOPE_LAUNCH_COUNTER: AtomicU64 = AtomicU64::new(1);
-fn resolve_desktop_app_launch(
+pub(super) fn resolve_app_offload_env(
+    snapshot: &ShellSnapshot,
+    desktop_id: Option<&str>,
+    discrete_gpu: bool,
+) -> Vec<(String, String)> {
+    let prefers =
+        discrete_gpu || desktop_id.is_some_and(|id| app_prefers_non_default_gpu(snapshot, id));
+    if prefers {
+        offload_env_for_snapshot(snapshot)
+    } else {
+        Vec::new()
+    }
+}
+
+fn app_prefers_non_default_gpu(snapshot: &ShellSnapshot, id: &str) -> bool {
+    let needle = id.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    if let Some(app) = snapshot
+        .launcher
+        .apps
+        .iter()
+        .find(|app| app.id == needle || app.desktop_id.eq_ignore_ascii_case(needle))
+    {
+        return app.prefers_non_default_gpu;
+    }
+    find_menu_app(snapshot, needle).is_some_and(|(item, _)| item.prefers_non_default_gpu)
+}
+
+pub(super) fn offload_env_for_snapshot(snapshot: &ShellSnapshot) -> Vec<(String, String)> {
+    match kylver_protocol::ipc::resolve_discrete_gpu_offload_env(&snapshot.compositor.raw().gpus) {
+        Ok(vars) => vars.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        Err(err) => {
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                error = %err,
+                "skipping discrete GPU offload env injection"
+            );
+            Vec::new()
+        }
+    }
+}
+
+struct ResolvedDesktopApp {
+    resolved: (String, String, Vec<String>, bool),
+    prefers_dgpu: bool,
+}
+
+fn resolve_desktop_app_launch_with_gpu(
     snapshot: &ShellSnapshot,
     desktop_id: &str,
-) -> Option<(String, String, Vec<String>, bool)> {
+) -> Option<ResolvedDesktopApp> {
     let needle = desktop_id.trim();
     if needle.is_empty() {
         return None;
@@ -205,16 +332,18 @@ fn resolve_desktop_app_launch(
         .iter()
         .find(|app| app.id == needle || app.desktop_id.eq_ignore_ascii_case(needle))
     {
-        return launch_args(&app.desktop_id, &app.exec, app.terminal);
+        return launch_args(&app.desktop_id, &app.exec, app.terminal).map(|resolved| {
+            ResolvedDesktopApp {
+                resolved,
+                prefers_dgpu: app.prefers_non_default_gpu,
+            }
+        });
     }
 
     resolve_menu_app(snapshot, needle)
 }
 
-fn resolve_menu_app(
-    snapshot: &ShellSnapshot,
-    needle: &str,
-) -> Option<(String, String, Vec<String>, bool)> {
+fn find_menu_app<'a>(snapshot: &'a ShellSnapshot, needle: &str) -> Option<(&'a MenuItem, &'a str)> {
     for item_id in &snapshot.launcher.menu_tree.order {
         let Some(item) = snapshot.launcher.menu_tree.items.get(item_id) else {
             continue;
@@ -223,13 +352,22 @@ fn resolve_menu_app(
             continue;
         }
         let item_desktop_id = super::catalog::menu_desktop_id(&item.app_id, &item.id);
-        let matches = item.id == needle || item_desktop_id.eq_ignore_ascii_case(needle);
-        if matches && let LauncherActionKind::LaunchApp { exec, terminal, .. } = &item.action_kind {
-            return launch_args(item_desktop_id, exec, *terminal);
+        if item.id == needle || item_desktop_id.eq_ignore_ascii_case(needle) {
+            return Some((item, item_desktop_id));
         }
     }
-
     None
+}
+
+fn resolve_menu_app(snapshot: &ShellSnapshot, needle: &str) -> Option<ResolvedDesktopApp> {
+    let (item, item_desktop_id) = find_menu_app(snapshot, needle)?;
+    let LauncherActionKind::LaunchApp { exec, terminal, .. } = &item.action_kind else {
+        return None;
+    };
+    launch_args(item_desktop_id, exec, *terminal).map(|resolved| ResolvedDesktopApp {
+        resolved,
+        prefers_dgpu: item.prefers_non_default_gpu,
+    })
 }
 
 fn launch_args(
@@ -318,10 +456,20 @@ pub(super) fn build_scoped_desktop_app_command(
     Ok(configure_command(cmd, displays))
 }
 
+#[cfg(test)]
 pub(super) fn spawn_desktop_app_scoped(
     desktop_id: &str,
     app: AppCommand<'_>,
     displays: &Displays,
+) -> Result<(), String> {
+    spawn_desktop_app_scoped_with_env(desktop_id, app, displays, &[])
+}
+
+pub(super) fn spawn_desktop_app_scoped_with_env(
+    desktop_id: &str,
+    app: AppCommand<'_>,
+    displays: &Displays,
+    env_overrides: &[(String, String)],
 ) -> Result<(), String> {
     let AppCommand {
         program,
@@ -334,6 +482,9 @@ pub(super) fn spawn_desktop_app_scoped(
         && let Ok(mut scoped_cmd) =
             build_scoped_desktop_app_command(desktop_id, app, displays, true)
     {
+        for (key, value) in env_overrides {
+            scoped_cmd.env(key, value);
+        }
         match scoped_cmd.spawn() {
             Ok(child) => {
                 track_child(child);
@@ -350,7 +501,15 @@ pub(super) fn spawn_desktop_app_scoped(
             }
         }
     }
-    spawn_detached_app(program, args, terminal, displays)
+    spawn_detached_app_with_env(
+        AppCommand {
+            program,
+            args,
+            terminal,
+        },
+        displays,
+        env_overrides,
+    )
 }
 
 pub(super) fn spawn_detached_app(
@@ -359,10 +518,29 @@ pub(super) fn spawn_detached_app(
     terminal: bool,
     displays: &Displays,
 ) -> Result<(), String> {
-    let mut cmd = build_detached_app_command(program, args, terminal, displays)?;
+    spawn_detached_app_with_env(
+        AppCommand {
+            program,
+            args,
+            terminal,
+        },
+        displays,
+        &[],
+    )
+}
+
+pub(super) fn spawn_detached_app_with_env(
+    app: AppCommand<'_>,
+    displays: &Displays,
+    env_overrides: &[(String, String)],
+) -> Result<(), String> {
+    let mut cmd = build_detached_app_command(app.program, app.args, app.terminal, displays)?;
+    for (key, value) in env_overrides {
+        cmd.env(key, value);
+    }
     let child = cmd
         .spawn()
-        .map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
+        .map_err(|err| format!("failed to spawn `{}`: {err}", app.program))?;
 
     track_child(child);
     Ok(())

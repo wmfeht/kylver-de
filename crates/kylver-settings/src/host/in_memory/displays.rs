@@ -144,6 +144,15 @@ pub(in crate::host) fn set_night_light(
     Ok(next)
 }
 
+pub(in crate::host) fn set_gpu_config(
+    host: &InMemorySettingsHost,
+    config: kylver_tokens::GpuConfig,
+) -> HostResult<kylver_tokens::GpuConfig> {
+    let normalized = config.normalized();
+    host.lock().displays.gpu_config = normalized.clone();
+    Ok(normalized)
+}
+
 fn entry_from_set(command: MonitorCommand) -> Option<MonitorLayoutEntry> {
     let MonitorCommand::Set {
         name,

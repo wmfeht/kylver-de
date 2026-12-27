@@ -166,6 +166,7 @@ fn fixture_app(spec: AppSpec) -> DesktopApp {
         keywords: vec![id.to_owned(), name.to_ascii_lowercase()],
         categories: vec!["Utility".to_owned()],
         terminal,
+        prefers_non_default_gpu: false,
         startup_wm_class: None,
         badge,
         desktop_file: PathBuf::from(format!("/usr/share/applications/{id}.desktop")),

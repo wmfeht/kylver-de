@@ -4,6 +4,7 @@ use serde::de::DeserializeOwned;
 
 use super::*;
 
+mod gpu;
 mod hdr;
 mod requests;
 mod rules;

@@ -8,7 +8,7 @@ use kylver_services::{annotated_output_path, build_annotate_command};
 
 use crate::surface::PanelRole;
 
-use super::launch::{spawn_annotator, spawn_detached_app};
+use super::launch::spawn_annotator;
 use super::panels::guard_panel_call;
 use super::transport::HostTransport;
 use super::{
@@ -202,53 +202,6 @@ impl<T: HostTransport> HostRuntime<T> {
         }
         .to_string();
         self.send_launcher_command(LauncherCommand::Other("app-override-result"), &[payload]);
-    }
-
-    pub(super) fn launch_app(&mut self, req: LaunchAppRequest) {
-        let LaunchAppRequest {
-            program,
-            args,
-            terminal,
-            desktop_id,
-        } = req;
-        self.launch_seq = self.launch_seq.wrapping_add(1);
-        let seq = self.launch_seq;
-        let reply_tx = self.launch_reply_tx.clone();
-        let hub = self.hub.clone();
-        #[cfg(test)]
-        let launch_override = self.launch_override.clone();
-        let displays = self.displays();
-        drop(self.hub.spawn_blocking(move || {
-            #[cfg(test)]
-            let result = match launch_override {
-                Some(ref f) => f("app", &program, terminal),
-                None => spawn_detached_app(&program, &args, terminal, &displays),
-            };
-            #[cfg(not(test))]
-            let result = spawn_detached_app(&program, &args, terminal, &displays);
-            let error = match result {
-                Ok(()) => {
-                    if let Some(id) = desktop_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                        let _ = hub.record_launcher_activation(id);
-                    }
-                    None
-                }
-                Err(err) => {
-                    tracing::warn!(target: super::LOG_TARGET, program = %program, error = %err, "failed to launch app");
-                    Some(err)
-                }
-            };
-            if let Some(tx) = reply_tx {
-                let _ = tx.send(LaunchOutcome::Launch(LaunchResult {
-                    seq,
-                    kind: "app",
-                    target: program,
-                    terminal,
-                    error,
-                    missing_file: false,
-                }));
-            }
-        }));
     }
 
     pub(super) fn open_file(&mut self, path: String) {

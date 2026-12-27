@@ -141,7 +141,19 @@ pub fn spawn_exec(
     terminal: bool,
     activation_token: Option<&str>,
 ) -> Result<(), ServiceError> {
+    spawn_exec_with_env(exec, terminal, activation_token, &[])
+}
+
+pub fn spawn_exec_with_env(
+    exec: &str,
+    terminal: bool,
+    activation_token: Option<&str>,
+    env_overrides: &[(&str, &str)],
+) -> Result<(), ServiceError> {
     let mut cmd = build_exec_command(exec, terminal, activation_token, None)?;
+    for &(key, value) in env_overrides {
+        cmd.env(key, value);
+    }
     let child = cmd.spawn().map_err(|source| ServiceError::Spawn {
         command: exec.trim().to_owned(),
         source,
@@ -154,7 +166,15 @@ pub fn spawn_desktop_app(
     app: &DesktopApp,
     activation_token: Option<&str>,
 ) -> Result<(), ServiceError> {
-    spawn_exec(&app.exec, app.terminal, activation_token)
+    spawn_desktop_app_with_env(app, activation_token, &[])
+}
+
+pub fn spawn_desktop_app_with_env(
+    app: &DesktopApp,
+    activation_token: Option<&str>,
+    env_overrides: &[(&str, &str)],
+) -> Result<(), ServiceError> {
+    spawn_exec_with_env(&app.exec, app.terminal, activation_token, env_overrides)
 }
 
 pub fn open_recent_file(path: &Path, activation_token: Option<&str>) -> Result<(), ServiceError> {
@@ -284,6 +304,7 @@ mod tests {
             keywords: Vec::new(),
             categories: Vec::new(),
             terminal: false,
+            prefers_non_default_gpu: false,
             startup_wm_class: None,
             badge: AppBadge::None,
             desktop_file: PathBuf::from("/usr/share/applications/firefox.desktop"),

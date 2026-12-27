@@ -24,6 +24,7 @@ fn spotify_app(description: &str) -> DesktopApp {
         keywords: vec!["spotify".to_owned(), "music".to_owned()],
         categories: vec!["Audio".to_owned()],
         terminal: false,
+        prefers_non_default_gpu: false,
         startup_wm_class: Some("Spotify".to_owned()),
         badge: AppBadge::None,
         desktop_file: PathBuf::from("/usr/share/applications/spotify.desktop"),

@@ -28,6 +28,7 @@ mod gpu_discovery;
 mod gpu_hotplug;
 mod gpu_lifecycle;
 mod gpu_state;
+mod gpu_telemetry;
 mod hdr;
 mod input;
 mod modes;

@@ -475,6 +475,7 @@ fn assemble_drm_output_slot(
         last_direct_scanout_format: None,
         rejected_async_flip_formats: HashSet::new(),
         scanout_stats: DirectScanoutStats::new(),
+        direct_scanout_hits: 0,
         shader_ctm: None,
         has_ctm_color_override: false,
         last_night_light_sync: None,
@@ -1478,6 +1479,7 @@ fn finalize_reconciled_outputs(
     rt.state.sync_xwayland_scale();
     sync_all_hw_cursors(rt);
     sync_drm_gamma_and_night_light(rt);
+    let _ = super::gpu_telemetry::sync_gpu_telemetry(rt);
     rt.state.push_shell_state_snapshot();
 }
 

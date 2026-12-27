@@ -81,6 +81,7 @@ pub(super) struct SelectedGpu {
     pub(super) pci_bus_id: Option<String>,
     pub(super) driver: String,
     pub(super) boot_vga: bool,
+    pub(super) gpu_class: Option<kylver_core::GpuClass>,
     pub(super) discovered_gpus: usize,
 }
 
@@ -208,6 +209,7 @@ pub(super) fn choose_seat_drm_gpus(
                 pci_bus_id: None,
                 driver: String::new(),
                 boot_vga: false,
+                gpu_class: None,
                 discovered_gpus: seat_gpus.len(),
             })
         },
@@ -270,6 +272,7 @@ pub(super) fn select_primary_gpu_from_discovered(
         pci_bus_id: chosen.candidate.pci_bus_id.clone(),
         driver: chosen.candidate.driver.clone(),
         boot_vga: chosen.candidate.boot_vga,
+        gpu_class: Some(kylver_core::classify_gpu_candidate(&chosen.candidate)),
         discovered_gpus: gpus.len(),
     })
 }

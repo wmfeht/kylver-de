@@ -599,6 +599,7 @@ mod commands;
 mod devices;
 mod event_loop;
 mod geometry;
+mod gpu_offload;
 mod idle;
 mod input;
 mod launcher_diagnostics;

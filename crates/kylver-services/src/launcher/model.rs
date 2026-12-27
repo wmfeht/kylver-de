@@ -155,6 +155,7 @@ pub struct DesktopApp {
     pub keywords: Vec<String>,
     pub categories: Vec<String>,
     pub terminal: bool,
+    pub prefers_non_default_gpu: bool,
     pub startup_wm_class: Option<String>,
     pub badge: AppBadge,
     pub desktop_file: PathBuf,
@@ -210,6 +211,7 @@ impl DesktopApp {
             },
             aliases,
             search_terms: self.categories.clone(),
+            prefers_non_default_gpu: self.prefers_non_default_gpu,
             order,
         }
     }
@@ -345,6 +347,7 @@ pub struct MenuItem {
     pub action_kind: LauncherActionKind,
     pub aliases: Vec<String>,
     pub search_terms: Vec<String>,
+    pub prefers_non_default_gpu: bool,
     pub order: usize,
 }
 

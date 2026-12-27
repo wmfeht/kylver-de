@@ -22,6 +22,7 @@ use crate::search_results::SearchResult;
 use crate::state::{DisplayRevertPending, SettingsState};
 
 mod arrangement;
+mod gpu;
 mod hdr;
 pub(crate) mod hdr_calibration;
 mod hdr_calibration_view;
@@ -91,6 +92,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
         hits.extend(hdr::no_display_search_hits(query));
     }
     hits.extend(lighting::search_hits(state, selected, query));
+    hits.extend(gpu::search_hits(state, query));
     hits
 }
 
@@ -191,6 +193,7 @@ fn append_core_sections(
         "NIGHT LIGHT & COLOR TEMPERATURE",
         night_light_section(ctx.state, &ctx.state.look, ctx.query),
     );
+    sections.append("GRAPHICS & MULTI-GPU", gpu::section(ctx, menu_layer));
 }
 
 fn append_selected_section(

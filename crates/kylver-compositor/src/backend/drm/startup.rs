@@ -191,6 +191,7 @@ fn open_primary_gpu_slot(
         pci_bus_id: selected.pci_bus_id,
         driver: selected.driver,
         boot_vga: selected.boot_vga,
+        gpu_class: selected.gpu_class,
     };
     let active = build_active_drm_gpu(&meta, drm, drm_fd, dumb_only);
     if !dumb_only && active.gbm.is_none() {
@@ -844,6 +845,7 @@ fn prime_drm_runtime(rt: &mut DrmRuntime, signal_watcher: Arc<ShutdownSignalWatc
     flush_pending_drm_keyboard_leds(rt);
     sync_all_hw_cursors(rt);
     sync_drm_gamma_and_night_light(rt);
+    super::gpu_telemetry::sync_gpu_telemetry(rt);
 
     if let Some(sig) = signal_watcher.drain_signal() {
         info!(

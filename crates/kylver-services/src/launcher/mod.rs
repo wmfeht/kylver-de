@@ -34,7 +34,8 @@ use crate::theme::{ThemePaletteSummary, bundled_preset_names, bundled_presets, p
 pub use actions::{
     build_command_line_with_env, build_desktop_app_command, build_exec_command,
     build_open_file_command, detect_terminal_command, open_recent_file, parse_exec_argv,
-    reap_exited_children, spawn_command_line_with_env, spawn_desktop_app, spawn_exec,
+    reap_exited_children, spawn_command_line_with_env, spawn_desktop_app,
+    spawn_desktop_app_with_env, spawn_exec, spawn_exec_with_env,
 };
 pub use app_overrides::{
     APP_OVERRIDES_VERSION, AppColorPreset, AppColorValue, AppIconOverride, AppOverride,

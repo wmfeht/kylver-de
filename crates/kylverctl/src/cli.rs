@@ -181,6 +181,9 @@ pub enum Command {
         command: SyncSubcommand,
     },
 
+    #[command(about = "Launch a command on the primary or discrete GPU")]
+    Launch(crate::launch::LaunchOptions),
+
     Quit,
 
     #[command(about = "Drive a broker or private test driver through the automation protocol")]
@@ -232,7 +235,7 @@ impl Command {
             Self::Input { command } => command.to_request(),
             Self::Sync { command } => command.to_request(),
             Self::Quit => ControlRequest::Quit,
-            Self::Doctor { .. } | Self::Drive(_) => return None,
+            Self::Launch(_) | Self::Doctor { .. } | Self::Drive(_) => return None,
         })
     }
 }

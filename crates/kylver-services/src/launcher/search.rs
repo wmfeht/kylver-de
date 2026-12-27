@@ -1006,6 +1006,7 @@ mod tests {
             keywords: keywords.iter().map(|s| (*s).to_owned()).collect(),
             categories: Vec::new(),
             terminal: false,
+            prefers_non_default_gpu: false,
             startup_wm_class: None,
             badge: AppBadge::None,
             desktop_file: PathBuf::from(format!("/usr/share/applications/{desktop_id}.desktop")),

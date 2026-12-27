@@ -31,6 +31,19 @@ pub(super) fn handle(state: &mut KylverState, command: MonitorCommand) -> Contro
     }
 }
 
+pub(super) fn set_gpu_config(
+    state: &mut KylverState,
+    config: kylver_tokens::GpuConfig,
+) -> ControlResponse {
+    match state.monitor_store.set_gpu_config_and_save(config) {
+        Ok(saved) => {
+            state.state_revision = state.state_revision.wrapping_add(1);
+            serialize_ok("GPU configuration saved", &saved)
+        }
+        Err(err) => ControlResponse::err(format!("Failed to save GPU configuration: {err}")),
+    }
+}
+
 fn handle_set(state: &mut KylverState, command: MonitorCommand) -> ControlResponse {
     let MonitorCommand::Set {
         name,
