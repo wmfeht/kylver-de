@@ -733,7 +733,7 @@ fn assert_suspend_confirmation(dialog: &mut MenuDialog) {
     assert_eq!(st_confirm["mode"], json!("confirm"));
     assert_eq!(st_confirm["opened"], json!(true));
     assert_eq!(st_confirm["confirm_action"], json!("suspend"));
-    assert_eq!(st_confirm["confirm_focus"], json!("confirm"));
+    assert_eq!(st_confirm["confirm_focus"], json!("cancel"));
     assert!(
         !dialog.bridge.lock_state().has_close_command(),
         "power -> confirm transition must not flicker/close modal"
@@ -762,6 +762,7 @@ fn menu_dialog_power_mode_filters_capabilities_executes_lock_and_transitions_to_
     dialog.press("Enter");
     assert_suspend_confirmation(&mut dialog);
 
+    dialog.press("Tab");
     dialog.press("Enter");
     let state = dialog.bridge.lock_state();
     state.assert_session_action(
@@ -884,4 +885,45 @@ fn menu_dialog_confirm_focus_navigation_virtual_countdown_and_escape_cancellatio
     assert!(dialog.bridge.lock_state().service_calls.is_empty());
 
     check_reboot_countdown(&mut dialog);
+}
+
+#[test]
+fn menu_dialog_shutdown_confirm_defaults_to_cancel_and_renders_risk_copy() {
+    let mut dialog = MenuDialog::load(MenuMockBridge::default());
+    dialog.bridge.clear_records();
+    dialog.open(
+        json!({
+            "_command": "menu.confirm",
+            "action": "shutdown",
+            "doneFile": "/tmp/done-shutdown-default"
+        }),
+        "open shutdown confirm without explicit default_focus",
+    );
+
+    let st = dialog.state("shutdown confirm state");
+    assert_eq!(st["mode"], json!("confirm"));
+    assert_eq!(st["confirm_action"], json!("shutdown"));
+    assert_eq!(st["confirm_focus"], json!("cancel"));
+
+    let texts = dialog.rendered_texts("render shutdown confirm");
+    for expected in [
+        "Shut Down System?",
+        "All open applications will close and the system will power off.",
+        "Unsaved changes may be lost.",
+        "Cancel",
+        "Shut Down",
+    ] {
+        assert!(
+            texts.iter().any(|t| t == expected),
+            "missing `{expected}` in {texts:?}"
+        );
+    }
+
+    dialog.press("Enter");
+    assert_cancelled(
+        &mut dialog,
+        "shutdown cancel default",
+        "/tmp/done-shutdown-default",
+    );
+    assert!(dialog.bridge.lock_state().service_calls.is_empty());
 }

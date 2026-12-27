@@ -46,6 +46,47 @@ pub struct HarnessActionLoop {
     compositor_state: Option<CompositorSnapshot>,
 }
 
+fn resolve_modal_request(
+    mgr: &ExtensionManager,
+    modal_id_or_alias: &str,
+) -> Option<(String, kylver_luau::ModalSpec, Option<String>)> {
+    let norm = modal_id_or_alias.trim().to_ascii_lowercase();
+    mgr.list_extensions().into_iter().find_map(|ext| {
+        let spec = ext.manifest.effective_modal_spec()?;
+        if ext.id.eq_ignore_ascii_case(&norm) {
+            return Some((ext.id, spec, None));
+        }
+        let alias = spec
+            .commands
+            .iter()
+            .find(|alias| alias.trim().eq_ignore_ascii_case(&norm))
+            .map(|alias| alias.trim().to_owned())?;
+        Some((ext.id, spec, Some(alias)))
+    })
+}
+
+fn normalize_modal_args(mut args: Value, matched_alias: Option<String>) -> Value {
+    let Some(alias) = matched_alias else {
+        return if args.is_object() { args } else { json!({}) };
+    };
+    match args.as_object_mut() {
+        Some(obj) => {
+            obj.entry("_command".to_owned())
+                .or_insert_with(|| Value::String(alias));
+            args
+        }
+        None => json!({ "_command": alias }),
+    }
+}
+
+pub(crate) struct ModalOpenArgs<'a> {
+    pub modal_id_or_alias: &'a str,
+    pub args: Value,
+    pub extensions: Option<&'a Arc<Mutex<ExtensionManager>>>,
+    pub active_modal: &'a ActiveModalState,
+    pub popups: &'a Arc<Mutex<PopupCoordinator>>,
+}
+
 impl HarnessActionLoop {
     #[must_use]
     pub const fn new(
@@ -131,32 +172,31 @@ impl HarnessActionLoop {
         active_modal: &ActiveModalState,
         popups: &Arc<Mutex<PopupCoordinator>>,
     ) -> bool {
-        let Some(ext_mgr) = extensions else {
+        self.open_extension_modal_with_args(ModalOpenArgs {
+            modal_id_or_alias,
+            args: json!({}),
+            extensions,
+            active_modal,
+            popups,
+        })
+    }
+
+    pub(crate) fn open_extension_modal_with_args(&mut self, request: ModalOpenArgs<'_>) -> bool {
+        let Some(ext_mgr) = request.extensions else {
             return false;
         };
         let mut mgr = ext_mgr
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let norm = modal_id_or_alias.trim().to_ascii_lowercase();
-        let resolved = mgr.list_extensions().into_iter().find_map(|ext| {
-            let spec = ext.manifest.effective_modal_spec()?;
-            if ext.id.eq_ignore_ascii_case(&norm)
-                || spec
-                    .commands
-                    .iter()
-                    .any(|alias| alias.trim().eq_ignore_ascii_case(&norm))
-            {
-                Some((ext.id, spec))
-            } else {
-                None
-            }
-        });
-        let Some((ext_id, spec)) = resolved else {
+        let Some((ext_id, spec, matched_alias)) =
+            resolve_modal_request(&mgr, request.modal_id_or_alias)
+        else {
             return false;
         };
+        let args = normalize_modal_args(request.args, matched_alias);
 
         // Dismiss any active popup card before raising a modal.
-        self.dismiss_popout(popups);
+        self.dismiss_popout(request.popups);
 
         let modal_ctx = ModalCtx {
             monitor_name: "DP-1".to_owned(),
@@ -169,17 +209,17 @@ impl HarnessActionLoop {
             is_light: false,
             emoji_font: kylver_kit::fonts::has_emoji_font(),
             open_generation: 1,
-            args: json!({}),
+            args: args.clone(),
         };
         let target_window_id = self
             .compositor_state
             .as_ref()
             .and_then(|comp| comp.focused_window_id);
-        let _ = mgr.on_modal_open(&ext_id, json!({}), &modal_ctx);
-        active_modal.set_with_target(
+        let _ = mgr.on_modal_open(&ext_id, args.clone(), &modal_ctx);
+        request.active_modal.set_with_target(
             ActiveModal {
                 ext_id,
-                args: json!({}),
+                args,
                 monitor: Some("DP-1".to_owned()),
                 spec,
             },

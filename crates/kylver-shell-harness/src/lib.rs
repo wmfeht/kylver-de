@@ -311,6 +311,27 @@ impl ShellHarnessComponent {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = payload;
     }
+
+    fn open_modal_command(&mut self, args: &[String]) -> Result<Value, String> {
+        let id = args
+            .first()
+            .ok_or_else(|| "open_modal requires a modal id or alias".to_owned())?;
+        let payload = args
+            .get(1)
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or_else(|| json!({}));
+        let ok = self
+            .action_loop
+            .open_extension_modal_with_args(action_loop::ModalOpenArgs {
+                modal_id_or_alias: id,
+                args: payload,
+                extensions: self.extensions.as_ref(),
+                active_modal: &self.active_modal,
+                popups: &self.popups,
+            });
+        self.refresh_telemetry();
+        Ok(json!({ "opened": ok }))
+    }
 }
 
 impl ShellComponent for ShellHarnessComponent {
@@ -387,19 +408,7 @@ impl ShellComponent for ShellHarnessComponent {
                 self.queue_open_panel(ext_id);
                 Ok(json!({ "panel": ext_id }))
             }
-            "open_modal" => {
-                let id = args
-                    .first()
-                    .ok_or_else(|| "open_modal requires a modal id or alias".to_owned())?;
-                let ok = self.action_loop.open_extension_modal(
-                    id,
-                    self.extensions.as_ref(),
-                    &self.active_modal,
-                    &self.popups,
-                );
-                self.refresh_telemetry();
-                Ok(json!({ "opened": ok }))
-            }
+            "open_modal" => self.open_modal_command(args),
             "trigger_event" => {
                 let topic = args
                     .first()
@@ -575,6 +584,18 @@ impl HeadlessHarness {
             let _ = host
                 .component
                 .on_command("scene", &[name], &host.dispatcher);
+            true
+        });
+        self.settle();
+    }
+
+    pub fn open_modal(&mut self, modal_id_or_alias: &str, args: Value) {
+        let id = modal_id_or_alias.to_owned();
+        let payload = args.to_string();
+        let _ = self.runtime.update_if(|host, _| {
+            let _ = host
+                .component
+                .on_command("open_modal", &[id, payload], &host.dispatcher);
             true
         });
         self.settle();
