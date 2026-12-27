@@ -6,7 +6,9 @@ The walkthrough covered output switching, mute, microphone level and the app mix
 
 ## Design comparison
 
-Built-in Speakers shows Unmute alongside the saved 65% level. The microphone peak uses a segmented meter and a decibel reading so it looks different from an editable slider.
+Built-in Speakers keeps its saved 65% volume while muted. The live microphone meter lights up from green through yellow to red against the theme’s darkest background. The peak reading stays visible beside it.
+
+Use the darkest background color from the active theme at full opacity. Light the segments from left to right, keeping the lower bands lit as the peak rises. Leave unlit segments neutral. The input volume slider controls gain; the meter reports the live signal.
 
 ### Muted speakers with the saved level and microphone meter still visible
 
