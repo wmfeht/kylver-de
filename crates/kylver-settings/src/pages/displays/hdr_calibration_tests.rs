@@ -717,19 +717,42 @@ fn hdr_runtime() -> CpuPanelRuntime<SettingsState> {
         .expect("runtime")
 }
 
+fn displays_page_view(state: &SettingsState, _cx: &mut rune::Cx<SettingsState>) -> rune::El {
+    let mut menu_layer = Vec::new();
+    let content = crate::pages::displays::build(state, &mut menu_layer);
+    rune::col()
+        .w_full()
+        .h_full()
+        .children(content)
+        .children(menu_layer)
+}
+
 #[test]
 fn wizard_ui_smoke_preflight_and_adjust_ignore_search() {
-    let mut rt = hdr_runtime();
-    let _ = rt.update_state(|s, _| {
-        s.hdr.calibration_wizard = CalibrationWizardState {
-            output: Some("DP-1".to_owned()),
-            session_id: 1,
-            output_hdr_enabled: true,
-            phase: CalibrationPhase::PreflightCheck { report: None },
-        };
-        s.search_query.replace_text("zzzznonmatchingfilter");
-        true
+    let (host, mut state) = new_host_and_state();
+    host.mutate_displays(|d| {
+        if let Some(dp) = d.outputs.iter_mut().find(|o| o.name == "DP-1") {
+            dp.hdr_capable = true;
+            dp.hdr_enabled = true;
+        }
     });
+    state.refresh_displays();
+    state.select_display("DP-1");
+    state.hdr.calibration_wizard = CalibrationWizardState {
+        output: Some("DP-1".to_owned()),
+        session_id: 1,
+        output_hdr_enabled: true,
+        phase: CalibrationPhase::PreflightCheck { report: None },
+    };
+    state.search_query.replace_text("zzzznonmatchingfilter");
+    let mut rt = CpuPanelRuntime::new(
+        APP_ID,
+        state,
+        displays_page_view,
+        (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+        1.0,
+    )
+    .expect("displays page runtime");
     let _ = rt
         .step_frame(0.0, PanelGlassSpec::default())
         .expect("preflight frame");

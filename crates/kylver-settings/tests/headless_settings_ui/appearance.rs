@@ -14,6 +14,10 @@ fn shell_theme_variant_is_live_per_preset_and_independent_of_app_sync() {
     });
     let original = host.theme_snapshot();
     assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Appearance)));
+    let _ = rt.update_state(|s, _| {
+        s.search_query.clear();
+        true
+    });
     step_expect_frame(&mut rt, "filtered variants");
     for (idx, tone) in ThemeTone::ALL.into_iter().enumerate().skip(1) {
         click_control(
@@ -337,7 +341,7 @@ fn assert_gap_sliders(rt: &mut Panel, inner: i32, outer: i32) {
 fn search_window_gaps(rt: &mut Panel) {
     for query in ["gap", "spacing", "gapless"] {
         let _ = rt.update_state(|state, _| {
-            state.search_query.text = query.to_owned();
+            state.search_query.replace_text(query);
             true
         });
         assert!(
@@ -346,14 +350,21 @@ fn search_window_gaps(rt: &mut Panel) {
         );
         step_expect_frame(rt, &format!("search `{query}`"));
         assert!(
-            rt.runtime().find("windows-window-inner-gap").is_some(),
-            "search `{query}` must render windows-window-inner-gap"
+            rt.runtime().find("settings-search-results").is_some(),
+            "search `{query}` must render search results view"
         );
         assert!(
-            rt.runtime().find("windows-window-outer-gap").is_some(),
-            "search `{query}` must render windows-window-outer-gap"
+            rt.runtime().find("windows-window-inner-gap").is_none(),
+            "search `{query}` must not render page body underneath search results"
         );
     }
+    let _ = rt.update_state(|state, _| {
+        state.search_query.clear();
+        true
+    });
+    step_expect_frame(rt, "cleared gap search");
+    assert!(rt.runtime().find("windows-window-inner-gap").is_some());
+    assert!(rt.runtime().find("windows-window-outer-gap").is_some());
 }
 
 fn round_trip_gaps_on_disk() {
@@ -381,6 +392,11 @@ fn appearance_wallpaper_mode_and_target_selector_switch_modes() {
     let (_host, mut rt) = open_page(SettingsPage::Appearance);
     let _ = rt.update_state(|s, _| {
         s.search_query.replace_text("wallpaper");
+        true
+    });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Appearance)));
+    let _ = rt.update_state(|s, _| {
+        s.search_query.clear();
         true
     });
     step_expect_frame(&mut rt, "wallpaper controls");

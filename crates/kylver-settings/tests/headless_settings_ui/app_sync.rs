@@ -484,9 +484,19 @@ fn sync_drawer_keeps_actions_and_fields_under_their_target() {
         s.search_query.replace_text("sync monospace font");
         true
     });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::AppSync)));
     step_expect_frame(&mut rt, "search sync schema");
+    assert!(rt.runtime().find("settings-search-results").is_some());
+    assert!(rt.runtime().find(font).is_none());
+    let _ = rt.update_state(|s, _| {
+        s.search_query.clear();
+        s.select_sync_target("kylver.kitty");
+        true
+    });
+    step_expect_frame(&mut rt, "reopen sync target");
+    settle_drawer(&mut rt);
     assert!(rt.runtime().find(font).is_some());
-    click_control(&mut rt, kitty, "close filtered sync target");
+    click_control(&mut rt, kitty, "close sync target again");
     assert!(rt.runtime().find(font).is_none());
 }
 

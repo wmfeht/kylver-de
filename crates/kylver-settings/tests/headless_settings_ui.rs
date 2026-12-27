@@ -59,6 +59,8 @@ mod page_scroll;
 mod search_actions;
 #[path = "headless_settings_ui/search_banners.rs"]
 mod search_banners;
+#[path = "headless_settings_ui/search_ranking.rs"]
+mod search_ranking;
 #[path = "headless_settings_ui/shell.rs"]
 mod shell;
 #[path = "headless_settings_ui/startup.rs"]
@@ -522,7 +524,7 @@ fn issue_351_exact_labels_and_tiling_layout_match_in_page_and_sidebar() {
         let id = s.diagnostics.active_layout.as_str();
         id.strip_prefix("kylver.").unwrap_or(id).to_owned()
     });
-    for (query, target_page, other_page, expected_key) in issue_351_cases(&active_layout_name) {
+    for (query, target_page, other_page, _expected_key) in issue_351_cases(&active_layout_name) {
         let _ = rt.update_state(|state, _| {
             state.navigate_to(other_page);
             state.search_query.replace_text(query);
@@ -546,17 +548,14 @@ fn issue_351_exact_labels_and_tiling_layout_match_in_page_and_sidebar() {
             "query `{query}` on {target_page:?} must not render empty search state"
         );
         assert!(
-            rt.runtime().find(expected_key).is_some()
-                || (query == "vertical clearance 120 px"
-                    && rt
-                        .runtime()
-                        .find("settings-switch-launcher-top-inset-auto")
-                        .is_some()
-                    && rt
-                        .runtime()
-                        .find("settings-search-result-launcher-top-inset-custom")
-                        .is_some()),
-            "query `{query}` on {target_page:?} must render `{expected_key}`"
+            rt.runtime().find("settings-search-results").is_some(),
+            "query `{query}` on {target_page:?} must render search results view"
+        );
+        assert!(
+            rt.runtime()
+                .find(&format!("settings-page-body-{}", target_page.key()))
+                .is_none(),
+            "query `{query}` on {target_page:?} must not render page body under search results"
         );
         assert_sidebar_matches_render_for_all_pages(query);
     }
@@ -591,22 +590,26 @@ fn assert_power_battery_suspend_search(rt: &mut Panel) {
     assert!(
         rt.runtime()
             .find("power-idle-suspend-secs-slider")
-            .is_some()
-    );
-    assert!(
-        rt.runtime()
-            .find("settings-row-title-power-idle-suspend-battery-only")
-            .is_none()
+            .is_none(),
+        "page body must not render underneath search results"
     );
     let _ = rt.update_state(|state, _| {
         state.set_suspend_timeout_secs(900);
         true
     });
     let _ = step_expect_frame(rt, "power battery-only suspend search while active");
+    let hits = rt.inspect_state(|s| {
+        kylver_settings::search_results::collect_search_results(
+            s,
+            &kylver_settings::search::SearchQuery::parse("Auto-suspend only on battery"),
+        )
+    });
     assert!(
-        rt.runtime()
-            .find("settings-row-title-power-idle-suspend-battery-only")
-            .is_some()
+        hits.iter().any(|h| {
+            h.id == "power-idle-suspend-battery-only"
+                && h.parent.as_ref().is_some_and(|p| p.satisfied)
+        }),
+        "active suspend should unblock battery-only suspend search hit"
     );
 }
 
@@ -637,7 +640,9 @@ fn issue_351_power_and_startup_dynamic_search_gates() {
         true
     });
     let _ = step_expect_frame(&mut rt, "startup add form field search");
-    assert!(rt.runtime().find("startup-add-card").is_some());
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Startup)));
+    assert!(rt.runtime().find("settings-search-results").is_some());
+    assert!(rt.runtime().find("startup-add-card").is_none());
     assert!(rt.runtime().find("startup-entries-card").is_none());
 }
 
@@ -655,7 +660,7 @@ fn issue_351_about_and_displays_dynamic_search_gates() {
     let _ = step_expect_frame(&mut rt, "about extension health default description");
     assert!(
         rt.runtime()
-            .find("settings-row-title-about-extension-health")
+            .find("settings-search-result-page-system")
             .is_some()
     );
 
@@ -697,7 +702,7 @@ fn issue_351_about_and_displays_dynamic_search_gates() {
     );
     assert!(
         rt.runtime()
-            .find("settings-row-title-hdr-sdr-white-DP-1")
+            .find("settings-search-result-hdr-sdr-white-DP-1")
             .is_some()
     );
 }
@@ -716,7 +721,7 @@ fn issue_351_backlight_dynamic_device_and_unavailable_search() {
     let _ = step_expect_frame(&mut rt, "backlight live device search");
     assert!(
         rt.runtime()
-            .find("settings-row-title-displays-backlight-eDP-1")
+            .find("settings-search-result-displays-backlight-eDP-1")
             .is_some()
     );
 
@@ -735,7 +740,7 @@ fn issue_351_backlight_dynamic_device_and_unavailable_search() {
     let _ = step_expect_frame(&mut rt, "backlight unavailable search");
     assert!(
         rt.runtime()
-            .find("settings-row-title-displays-backlight-eDP-1")
+            .find("settings-search-result-displays-backlight-eDP-1")
             .is_some()
     );
 

@@ -239,14 +239,34 @@ fn extension_drawer_toggles_in_place_and_leaves_row_actions_independent() {
     assert!(rt.runtime().find(seconds).is_none());
 }
 
+fn extensions_page_view(state: &SettingsState, _cx: &mut rune::Cx<SettingsState>) -> rune::El {
+    let mut menu_layer = Vec::new();
+    let content = pages::extensions::build(state, &mut menu_layer);
+    rune::col()
+        .w_full()
+        .h_full()
+        .children(content)
+        .children(menu_layer)
+}
+
 #[test]
 fn extension_drawer_respects_search_collapse_until_the_query_changes() {
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Extensions, (MIN_WIDTH, MIN_HEIGHT));
-    let _ = rt.update_state(|s, _| {
-        s.select_extension("kylver.workspaces");
-        s.search_query.replace_text("world clocks");
-        true
+    let (_host, mut state_rt) =
+        open_page_at_size(SettingsPage::Extensions, (MIN_WIDTH, MIN_HEIGHT));
+    let state = state_rt.inspect_state(|s| {
+        let mut copy = SettingsState::new(Arc::clone(&s.host), SettingsPage::Extensions);
+        copy.select_extension("kylver.workspaces");
+        copy.search_query.replace_text("world clocks");
+        copy
     });
+    let mut rt = CpuPanelRuntime::new(
+        kylver_settings::APP_ID,
+        state,
+        extensions_page_view,
+        (MIN_WIDTH, MIN_HEIGHT),
+        1.0,
+    )
+    .expect("create extensions page runtime");
     step_expect_frame(&mut rt, "field-only search");
     let field = "settings-row-ext-kylver.clock-world_clocks";
     assert!(rt.runtime().find(field).is_some());
@@ -292,7 +312,17 @@ fn bar_gear_opens_and_focuses_the_widget_drawer() {
         s.search_query.replace_text("kylver.media");
         true
     });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Bar)));
+    let _ = rt.update_state(|s, _| {
+        s.search_query.clear();
+        true
+    });
     step_expect_frame(&mut rt, "filtered bar");
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", "bar-zone-right-1-settings");
+        true
+    });
+    step_expect_frame(&mut rt, "scroll bar gear into view");
     click_control(&mut rt, "bar-zone-right-1-settings", "Bar gear jump");
     settle_drawer(&mut rt);
     assert!(
@@ -365,7 +395,7 @@ fn compact_drawer_keeps_the_last_world_clock_removable() {
 fn remove_last_world_clock(last: &str) {
     let (_host, mut rt) = open_page_at_size(SettingsPage::Extensions, (MIN_WIDTH, MIN_HEIGHT));
     let _ = rt.update_state(|s, _| {
-        s.search_query.replace_text("world clocks");
+        s.select_extension("kylver.clock");
         s.update_extension_setting(
             "kylver.clock",
             "world_clocks",
@@ -375,6 +405,11 @@ fn remove_last_world_clock(last: &str) {
     });
     step_expect_frame(&mut rt, "compact world clocks");
     let remove = "settings-strlist-ext-kylver.clock-world_clocks-rm-3";
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", remove);
+        true
+    });
+    step_expect_frame(&mut rt, "scroll world clock remove into view");
     click_control(&mut rt, remove, "remove final world clock");
     rt.inspect_state(|s| {
         assert_eq!(
@@ -455,11 +490,20 @@ fn layout_empty_state_keeps_reload_button_visible() {
 
 #[test]
 fn extension_error_search_excludes_healthy_entries_and_filters_configured() {
-    let (_host, mut rt) = open_page(SettingsPage::Extensions);
-    let _ = rt.update_state(|s, _| {
-        s.search_query.replace_text("error");
-        true
+    let (_host, mut state_rt) = open_page(SettingsPage::Extensions);
+    let state = state_rt.inspect_state(|s| {
+        let mut copy = SettingsState::new(Arc::clone(&s.host), SettingsPage::Extensions);
+        copy.search_query.replace_text("error");
+        copy
     });
+    let mut rt = CpuPanelRuntime::new(
+        kylver_settings::APP_ID,
+        state,
+        extensions_page_view,
+        (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+        1.0,
+    )
+    .expect("create extensions page runtime");
     step_expect_frame(&mut rt, "extensions filtered by error");
 
     assert!(rt.runtime().find("extensions-row-kylver.broken").is_some());

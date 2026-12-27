@@ -60,6 +60,7 @@ impl SearchBox<'_> {
             .child(field);
 
         if !self.edit.text.is_empty() {
+            let is_global_search = self.spec.key == "settings-search";
             box_el = box_el.child(
                 row()
                     .key(format!("{}-clear", self.spec.key))
@@ -70,7 +71,12 @@ impl SearchBox<'_> {
                     .radius(self.look.round(4.0))
                     .hover(c.hover)
                     .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut SettingsState| get_mut(s).clear())
+                    .on_press(move |s: &mut SettingsState| {
+                        get_mut(s).clear();
+                        if is_global_search {
+                            s.reset_search_selection();
+                        }
+                    })
                     .child(self.look.icon_el(IconName::Close, 12.0, c.icon_muted)),
             );
         }
@@ -96,12 +102,30 @@ pub fn global_search_field(state: &SettingsState, look: &KylverLook) -> El {
         spec,
         get_mut: |s| &mut s.search_query,
     };
-    let field = search_box.input().on_input_key(
-        move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
+    let field = search_box
+        .input()
+        .on_input_change(|s: &mut SettingsState, _tx: &mut Tx| {
+            s.sync_search_selection();
+        })
+        .on_input_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
             handle_global_search_key(s, key, ev, tx)
-        },
-    );
+        });
     search_box.wrap(field)
+}
+
+fn has_no_modifiers(ev: &KeyEvent) -> bool {
+    !ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo
+}
+
+fn activate_selected_search_result(s: &mut SettingsState, tx: &mut Tx) -> bool {
+    let query = crate::search::SearchQuery::parse(&s.search_query.text);
+    if query.is_empty() {
+        return false;
+    }
+    if let Some(target) = crate::search_results::selected_result_target(s, &query) {
+        s.open_search_result(target, tx);
+    }
+    true
 }
 
 fn handle_global_search_key(
@@ -111,25 +135,28 @@ fn handle_global_search_key(
     tx: &mut Tx,
 ) -> bool {
     match ev.key {
-        Key::Enter => {
-            let query = crate::search::SearchQuery::parse(&s.search_query.text);
-            if let Some(target) = crate::search_results::first_result_target(s, &query) {
-                s.open_search_result(target, tx);
-                return true;
-            }
-            false
-        }
-        Key::Escape => {
-            if !s.search_query.text.is_empty() {
-                s.search_query.clear();
-                tx.focus(key, true);
-                return true;
-            }
-            // Rune's TextEdit consumes Escape to blur before App::on_key runs.
-            s.handle_key(ev, tx)
-        }
+        Key::Down if has_no_modifiers(ev) => s.move_search_selection(1, tx),
+        Key::Up if has_no_modifiers(ev) => s.move_search_selection(-1, tx),
+        Key::Enter => activate_selected_search_result(s, tx),
+        Key::Escape => handle_global_search_escape(s, key, ev, tx),
         _ => false,
     }
+}
+
+fn handle_global_search_escape(
+    s: &mut SettingsState,
+    key: &'static str,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    if !s.search_query.text.is_empty() {
+        s.search_query.clear();
+        s.reset_search_selection();
+        tx.focus(key, true);
+        return true;
+    }
+    // Rune's TextEdit consumes Escape to blur before App::on_key runs.
+    s.handle_key(ev, tx)
 }
 
 pub(super) fn search(

@@ -93,46 +93,28 @@ fn empty_search_explains_zero_matches_with_success_and_error_banners() {
 }
 
 #[test]
-fn empty_search_renders_clickable_links_for_other_page_matches_with_banners() {
+fn other_page_match_renders_direct_search_result_without_page_body() {
     let (_host, mut rt) = open_page(SettingsPage::Appearance);
     let _ = rt.update_state(|state, _| {
         state.search_query.replace_text("Test Sound");
-        state.status_banner = Some("Startup entry added.".to_owned());
-        state.save_error = Some("Save failed.".to_owned());
         true
     });
-    let _ = step_expect_frame(&mut rt, "other page match with banners");
+    let _ = step_expect_frame(&mut rt, "other page match renders direct result");
 
-    assert!(has_key(&rt, "settings-status-banner"));
-    assert!(has_key(&rt, "settings-error-banner"));
-    assert!(has_key(&rt, "settings-empty-search"));
-    assert!(has_key(&rt, "settings-empty-search-links"));
-    assert!(
-        visible_texts(&rt)
-            .iter()
-            .any(|t| t == "No matches on this page. Matching sections found in:")
-    );
+    assert!(!has_key(&rt, "settings-empty-search"));
+    assert!(!has_key(&rt, "settings-page-body-appearance"));
+    let result_key = "settings-search-result-audio-test-sound";
+    assert!(has_key(&rt, result_key));
 
-    let link_key = "settings-empty-search-link-audio";
-    assert!(
-        rt.runtime()
-            .elements()
-            .iter()
-            .any(|el| !el.exiting && el.key.as_deref() == Some(link_key) && el.role == "link")
-    );
-
-    let (x, y) = rt.runtime().find(link_key).expect("audio match link");
+    let (x, y) = rt.runtime().find(result_key).expect("audio search result");
     rt.pointer_move(x, y);
     rt.pointer_button(x, y, PointerButton::Primary, true);
     rt.pointer_button(x, y, PointerButton::Primary, false);
-    let _ = step_expect_frame(&mut rt, "after clicking other page match link");
+    let _ = step_expect_frame(&mut rt, "after clicking audio search result");
 
     assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Audio);
-    assert_eq!(
-        rt.inspect_state(|s| s.search_query.text.clone()),
-        "Test Sound"
-    );
-    assert!(!has_key(&rt, "settings-empty-search"));
+    assert!(rt.inspect_state(|s| s.search_query.text.is_empty()));
+    assert!(has_key(&rt, "settings-search-back"));
     assert!(has_key(&rt, "audio-test-sound-btn"));
 }
 

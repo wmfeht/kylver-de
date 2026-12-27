@@ -416,6 +416,8 @@ fn hdr_toggle_hit(
         if selected.enabled && !locked {
             item = item.with_parent(edid_override_parent_dep(selected));
         }
+    } else if !selected.enabled {
+        item = item.with_unavailable("Enable this display to toggle High Dynamic Range (HDR).");
     }
     Some(item)
 }

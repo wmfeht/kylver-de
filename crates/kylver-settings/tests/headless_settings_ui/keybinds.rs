@@ -811,10 +811,20 @@ fn lockscreen_key_permissions_preserve_mixed_policy_via_power_lock_link() {
         state.search_query.replace_text("lock-screen".to_owned());
         true
     });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Keybinds)));
+    let _ = rt.update_state(|state, _| {
+        state.search_query.clear();
+        true
+    });
     step_expect_frame(&mut rt, "keybinds lockscreen filtered");
     rt.runtime_mut().settle_all();
     rt.mark_dirty();
     step_expect_frame(&mut rt, "keybinds lockscreen filtered settled");
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", "keybinds-open-power-lock");
+        true
+    });
+    step_expect_frame(&mut rt, "scroll power lock link into view");
     click_control(
         &mut rt,
         "keybinds-open-power-lock",
@@ -823,29 +833,36 @@ fn lockscreen_key_permissions_preserve_mixed_policy_via_power_lock_link() {
     assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::PowerLock);
     assert!(rt.inspect_state(|s| s.search_query.text.is_empty()));
     assert_lock_keys_scrolled_into_view(&mut rt, "deep link");
+    verify_audio_toggle_and_reset(&mut rt, &host, audio_only);
+}
 
+fn verify_audio_toggle_and_reset(
+    rt: &mut Panel,
+    host: &InMemorySettingsHost,
+    audio_only: kylver_luau::LockscreenKeybindPolicy,
+) {
     click_control(
-        &mut rt,
+        rt,
         "settings-switch-power-lock-allow-audio-keys",
         "disable Volume & mute",
     );
     assert_eq!(
         host.lockscreen_keybind_policy(),
-        LockscreenKeybindPolicy {
+        kylver_luau::LockscreenKeybindPolicy {
             allow_audio_keys: false,
             allow_media_keys: false,
             allow_brightness_keys: false,
         }
     );
     click_control(
-        &mut rt,
+        rt,
         "settings-switch-power-lock-allow-audio-keys",
         "re-enable Volume & mute",
     );
     assert_eq!(host.lockscreen_keybind_policy(), audio_only);
 
-    verify_media_widget_independence(&mut rt, &host, audio_only);
-    verify_reset_restores_all_three(&mut rt, &host, audio_only);
+    verify_media_widget_independence(rt, host, audio_only);
+    verify_reset_restores_all_three(rt, host, audio_only);
 }
 
 #[test]
@@ -971,6 +988,11 @@ fn verify_reset_restores_all_three(
         state.set_lockscreen_keybind_policy(audio_only);
         state.navigate_to(SettingsPage::Keybinds);
         state.search_query.replace_text("reset".to_owned());
+        true
+    });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Keybinds)));
+    let _ = rt.update_state(|state, _| {
+        state.search_query.clear();
         true
     });
     step_expect_frame(rt, "keybinds reset filtered");

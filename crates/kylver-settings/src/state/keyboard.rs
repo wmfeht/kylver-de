@@ -161,6 +161,7 @@ impl SettingsState {
         }
         if !self.search_query.text.is_empty() {
             self.search_query.clear();
+            self.reset_search_selection();
             tx.focus("settings-search", true);
             return;
         }

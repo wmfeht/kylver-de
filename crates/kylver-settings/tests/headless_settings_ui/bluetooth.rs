@@ -88,9 +88,28 @@ fn clear_all_devices(rt: &mut Panel, host: &InMemorySettingsHost) {
     });
 }
 
+fn bt_page_view(state: &SettingsState, _cx: &mut rune::Cx<SettingsState>) -> rune::El {
+    let mut menu_layer = Vec::new();
+    let content = pages::bluetooth::build(state, &mut menu_layer);
+    rune::col()
+        .w_full()
+        .h_full()
+        .children(content)
+        .children(menu_layer)
+}
+
+fn open_bt_page_at_size(size: (f32, f32)) -> (Arc<InMemorySettingsHost>, Panel) {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let trait_host: Arc<dyn KylverSettingsHost> = Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
+    let state = SettingsState::new(trait_host, SettingsPage::Bluetooth);
+    let rt = CpuPanelRuntime::new(kylver_settings::APP_ID, state, bt_page_view, size, 1.0)
+        .expect("create bluetooth page runtime");
+    (host, rt)
+}
+
 #[test]
 fn bluetooth_search_pair_keeps_scan_and_retry_controls_at_compact_size() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Bluetooth, (760.0, 520.0));
+    let (host, mut rt) = open_bt_page_at_size((760.0, 520.0));
     step_expect_frame(&mut rt, "bt initial 760x520");
 
     let _ = rt.update_state(|state, _| {
@@ -159,15 +178,17 @@ fn bluetooth_search_pair_keeps_scan_and_retry_controls_at_compact_size() {
 #[test]
 fn bluetooth_search_pair_preserves_focus_when_device_moves_to_paired() {
     let (host, mut rt) = open_page_at_size(SettingsPage::Bluetooth, (760.0, 520.0));
-    let _ = rt.update_state(|state, _| {
-        state.search_query.replace_text("pair");
-        true
-    });
-    step_expect_frame(&mut rt, "bt search pair before pairing");
+    step_expect_frame(&mut rt, "bt before pairing");
     settle_frames(&mut rt);
 
     let pair_key = format!("bt-pair-{KEYCHRON_SUFFIX}");
     let connect_key = format!("bt-connect-{KEYCHRON_SUFFIX}");
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", pair_key.clone());
+        true
+    });
+    step_expect_frame(&mut rt, "bt scroll pair into view");
+    settle_frames(&mut rt);
     assert!(has_key(&rt, &pair_key));
 
     click_key(&mut rt, &pair_key);
@@ -186,7 +207,7 @@ fn bluetooth_search_pair_preserves_focus_when_device_moves_to_paired() {
 
 #[test]
 fn bluetooth_search_pair_powered_off_keeps_radio_switch_and_inline_enable() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Bluetooth, (760.0, 520.0));
+    let (host, mut rt) = open_bt_page_at_size((760.0, 520.0));
     let _ = rt.update_state(|state, _| {
         state.bluetooth_set_powered(false);
         state.search_query.replace_text("pair");
@@ -206,7 +227,7 @@ fn bluetooth_search_pair_powered_off_keeps_radio_switch_and_inline_enable() {
 
 #[test]
 fn bluetooth_search_for_nearby_device_shows_heading_discovery_controls_and_error() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Bluetooth, (760.0, 520.0));
+    let (host, mut rt) = open_bt_page_at_size((760.0, 520.0));
     host.set_bluetooth_discovery_error(Some("controller busy".to_owned()));
     let _ = rt.update_state(|state, _| {
         state.search_query.replace_text("keychron");
@@ -236,7 +257,7 @@ fn bluetooth_discovery_search_hit_targets_nearby_heading() {
 
 #[test]
 fn bluetooth_nearby_empty_scan_transfers_focus_to_heading_toggle() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Bluetooth, (760.0, 520.0));
+    let (host, mut rt) = open_bt_page_at_size((760.0, 520.0));
     let _ = rt.update_state(|state, _| {
         state.search_query.replace_text("pair");
         true

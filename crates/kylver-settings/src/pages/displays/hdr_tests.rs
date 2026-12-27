@@ -929,8 +929,7 @@ fn phase3_revert_includes_pre_hdr_local_revert_outputs_after_phase2() {
     assert!(!final_dp.hdr_enabled);
 }
 
-#[test]
-fn pointer_clicking_reset_dots_clears_rule_and_session_override_fields() {
+fn seed_reset_dot_state() -> (Arc<InMemorySettingsHost>, SettingsState) {
     let (host, mut state) = new_host_and_state();
     host.set_hdr_open_windows(vec![WindowSummary {
         id: 77,
@@ -966,28 +965,42 @@ fn pointer_clicking_reset_dots_clears_rule_and_session_override_fields() {
             ..HdrContentPatch::default()
         }),
     );
-    fn step_and_ack(rt: &mut CpuPanelRuntime<SettingsState>) {
-        for dt in [0.0, 0.5, 0.5] {
-            if let Some(meta) = rt.step_frame(dt, PanelGlassSpec::default()).expect("frame") {
-                rt.on_frame_done(meta.slot_idx, meta.frame_seq);
-            }
+    (host, state)
+}
+
+fn step_and_ack_reset(rt: &mut CpuPanelRuntime<SettingsState>) {
+    for dt in [0.0, 0.5, 0.5] {
+        if let Some(meta) = rt.step_frame(dt, PanelGlassSpec::default()).expect("frame") {
+            rt.on_frame_done(meta.slot_idx, meta.frame_seq);
         }
     }
+}
 
-    state.search_query.replace_text("per-window");
+fn scroll_and_find_dot(rt: &mut CpuPanelRuntime<SettingsState>, key: &str) -> (f32, f32) {
+    let key_owned = key.to_owned();
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", key_owned);
+        true
+    });
+    step_and_ack_reset(rt);
+    rt.runtime()
+        .find(key)
+        .unwrap_or_else(|| panic!("missing `{key}`"))
+}
+
+#[test]
+fn pointer_clicking_reset_dots_clears_rule_and_session_override_fields() {
+    let (host, mut state) = seed_reset_dot_state();
     state.toggle_hdr_accordion_row("rule:mpv-rule");
     let mut rt = CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
         .expect("runtime");
-    step_and_ack(&mut rt);
-    let (x, y) = rt
-        .runtime()
-        .find("hdr-rule-mpv-rule-reset-sdr-white")
-        .expect("rule reset dot");
+    step_and_ack_reset(&mut rt);
+    let (x, y) = scroll_and_find_dot(&mut rt, "hdr-rule-mpv-rule-reset-sdr-white");
     rt.pointer_move(x, y);
     rt.pointer_button(x, y, rune::PointerButton::Primary, true);
-    step_and_ack(&mut rt);
+    step_and_ack_reset(&mut rt);
     rt.pointer_button(x, y, rune::PointerButton::Primary, false);
-    step_and_ack(&mut rt);
+    step_and_ack_reset(&mut rt);
     assert!(
         rt.inspect_state(|s| {
             s.hdr
@@ -1003,16 +1016,13 @@ fn pointer_clicking_reset_dots_clears_rule_and_session_override_fields() {
         s.toggle_hdr_accordion_row("win:77");
         true
     });
-    step_and_ack(&mut rt);
-    let (wx, wy) = rt
-        .runtime()
-        .find("hdr-win-77-reset-exposure-ev")
-        .expect("session reset dot");
+    step_and_ack_reset(&mut rt);
+    let (wx, wy) = scroll_and_find_dot(&mut rt, "hdr-win-77-reset-exposure-ev");
     rt.pointer_move(wx, wy);
     rt.pointer_button(wx, wy, rune::PointerButton::Primary, true);
-    step_and_ack(&mut rt);
+    step_and_ack_reset(&mut rt);
     rt.pointer_button(wx, wy, rune::PointerButton::Primary, false);
-    step_and_ack(&mut rt);
+    step_and_ack_reset(&mut rt);
     assert!(
         host.recorded_hdr_commands().iter().any(|c| matches!(
             c,

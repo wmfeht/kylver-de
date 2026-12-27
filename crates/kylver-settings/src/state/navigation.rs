@@ -29,6 +29,16 @@ impl NavSection {
     }
 
     #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Personalization => "Personalization",
+            Self::Workspace => "Desktop",
+            Self::Devices => "Devices & connectivity",
+            Self::System => "System",
+        }
+    }
+
+    #[must_use]
     pub const fn key(self) -> &'static str {
         match self {
             Self::Personalization => "personalization",
@@ -512,6 +522,60 @@ impl SettingsState {
         self.nav.search_return = None;
     }
 
+    #[must_use]
+    pub fn active_search_index(&self, result_count: usize) -> Option<usize> {
+        if result_count == 0 {
+            return None;
+        }
+        if self.nav.search_ui.last_query != self.search_query.text {
+            return Some(0);
+        }
+        Some(self.nav.search_ui.selected_index.min(result_count - 1))
+    }
+
+    pub fn reset_search_selection(&mut self) {
+        self.nav.search_ui.selected_index = 0;
+        self.nav.search_ui.last_query.clear();
+    }
+
+    pub fn sync_search_selection(&mut self) {
+        if self.nav.search_ui.last_query != self.search_query.text {
+            self.nav.search_ui.selected_index = 0;
+            self.nav
+                .search_ui
+                .last_query
+                .clone_from(&self.search_query.text);
+        }
+    }
+
+    pub fn move_search_selection(&mut self, delta: isize, tx: &mut Tx) -> bool {
+        let query = SearchQuery::parse(&self.search_query.text);
+        if query.is_empty() {
+            return false;
+        }
+        let results = crate::search_results::collect_search_results(self, &query);
+        let Some(current) = self.active_search_index(results.len()) else {
+            return false;
+        };
+        let next = current.saturating_add_signed(delta).min(results.len() - 1);
+        self.nav.search_ui.selected_index = next;
+        self.nav
+            .search_ui
+            .last_query
+            .clone_from(&self.search_query.text);
+        tx.scroll_into_view_in(
+            "settings-page-scroll",
+            format!("settings-search-result-{}", results[next].id),
+        );
+        true
+    }
+
+    pub fn exit_compact_search(&mut self) {
+        self.search_query.clear();
+        self.reset_search_selection();
+        self.nav.rail.collapsed = true;
+    }
+
     pub fn is_disclosure_open(&self, id: &str, query_matches_child: bool) -> bool {
         if self.nav.expanded_disclosures.contains(id) {
             return true;
@@ -562,15 +626,25 @@ impl SettingsState {
         tx: &mut Tx,
     ) {
         let query = self.search_query.text.clone();
+        let parsed = SearchQuery::parse(&query);
+        let selected_index = crate::search_results::collect_search_results(self, &parsed)
+            .iter()
+            .position(|r| r.id == target.id)
+            .or_else(|| self.active_search_index(usize::MAX))
+            .unwrap_or(0);
+        let scroll_offset = self.page_bar.pos().offset[1].max(0.0);
         let origin_page = self.page;
         let return_focus = Some(format!("settings-search-result-{}", target.id));
         self.nav.search_return =
             (!query.trim().is_empty()).then_some(crate::search_results::SearchReturnState {
                 page: origin_page,
                 query,
+                selected_index,
                 focus_key: return_focus,
+                scroll_offset,
             });
         self.search_query.clear();
+        self.reset_search_selection();
         self.navigate_to(target.page);
         self.nav.rail.pending_scroll = true;
         self.nav.page_scroll.pending_offset = None;
@@ -664,13 +738,19 @@ impl SettingsState {
         let Some(ret) = self.nav.search_return.take() else {
             return false;
         };
-        self.search_query.replace_text(ret.query);
+        self.search_query.replace_text(ret.query.clone());
+        self.nav.search_ui.last_query = ret.query;
+        self.nav.search_ui.selected_index = ret.selected_index;
         self.navigate_to(ret.page);
+        let scroll_offset = ret.scroll_offset.max(0.0);
+        self.nav.page_scroll.pending_offset = Some(scroll_offset);
+        self.nav.page_scroll.mark_awaiting_sync();
         self.nav.rail.pending_scroll = true;
         let focus = ret
             .focus_key
             .unwrap_or_else(|| "settings-search".to_owned());
         self.nav.pending_focus_target = Some(focus);
+        self.flush_pending_page_scroll(tx);
         self.flush_pending_rail_scroll(tx);
         self.flush_pending_focus(tx);
         true
