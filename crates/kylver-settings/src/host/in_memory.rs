@@ -474,6 +474,10 @@ impl InMemorySettingsHost {
     pub fn set_bluetooth_discovery_error(&self, message: Option<String>) {
         self.lock().fail_bluetooth_discovery = message;
     }
+
+    pub fn set_bluetooth_devices(&self, devices: Vec<kylver_services::BluetoothDevice>) {
+        self.lock().bluetooth.devices = devices;
+    }
 }
 
 impl InMemoryInner {

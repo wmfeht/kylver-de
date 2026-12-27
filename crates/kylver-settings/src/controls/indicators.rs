@@ -75,23 +75,45 @@ pub(crate) fn readable_danger_ink(look: &KylverLook, backdrop: Color, preferred:
 }
 
 pub(crate) fn readable_status_ink(look: &KylverLook, backdrop: Color, preferred: Color) -> Color {
+    readable_danger_ink_for_fills(look, backdrop, &[Color::TRANSPARENT], preferred)
+}
+
+pub(crate) fn readable_danger_ink_for_fills(
+    look: &KylverLook,
+    backdrop: Color,
+    fills: &[Color],
+    preferred: Color,
+) -> Color {
     let base_bg = look.transparency.opaque(look.kit.c.bg_base);
-    let bg = composite_srgb_over(backdrop, base_bg);
-    if linear_contrast_ratio(composite_srgb_over(preferred, bg), bg) >= MIN_BODY_CONTRAST {
+    let opaque_backdrop = composite_srgb_over(backdrop, base_bg);
+    let surfaces: Vec<Color> = fills
+        .iter()
+        .map(|&fill| composite_srgb_over(fill, opaque_backdrop))
+        .collect();
+    if surfaces.is_empty() {
         return preferred;
     }
-    let toward = if linear_luminance(bg) < 0.5 {
+    let min_ratio = |fg: Color| {
+        surfaces
+            .iter()
+            .map(|&bg| linear_contrast_ratio(composite_srgb_over(fg, bg), bg))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if min_ratio(preferred) >= MIN_BODY_CONTRAST {
+        return preferred;
+    }
+    let toward = if linear_luminance(opaque_backdrop) < 0.5 {
         Color::WHITE
     } else {
         Color::BLACK
     };
     for step in 1..=20 {
         let candidate = mix_srgb(preferred, toward, (step as f32) * 0.05);
-        if linear_contrast_ratio(composite_srgb_over(candidate, bg), bg) >= MIN_BODY_CONTRAST {
+        if min_ratio(candidate) >= MIN_BODY_CONTRAST {
             return candidate;
         }
     }
-    readable_body_ink(look, backdrop, Color::TRANSPARENT, preferred)
+    readable_body_ink_for_fills(look, backdrop, fills, preferred)
 }
 
 pub(crate) fn readable_body_ink_for_fills(

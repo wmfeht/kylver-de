@@ -573,7 +573,7 @@ impl SettingsState {
         self.sync_revert_conflict = None;
         self.sync_write_confirm = None;
         self.cancel_wifi_passphrase();
-        self.bluetooth_remove_confirm_addr = None;
+        self.clear_bluetooth_remove_confirm();
         self.network_forget_confirm_uuid = None;
         self.display_canvas_state.dragging_name = None;
         self.display_canvas_state.drag_preview_logical = None;

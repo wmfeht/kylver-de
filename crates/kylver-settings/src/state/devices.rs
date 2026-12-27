@@ -25,6 +25,7 @@ impl SettingsState {
         self.hardware_ops
             .bluetooth
             .clear_resolved_discovery_failure(&self.bluetooth);
+        self.reconcile_bluetooth_remove_confirm();
     }
 
     pub fn refresh_audio(&mut self) {
@@ -40,7 +41,13 @@ impl SettingsState {
         match self.page {
             SettingsPage::Audio => replace_changed(&mut self.audio, self.host.load_audio()),
             SettingsPage::Bluetooth => {
-                replace_changed(&mut self.bluetooth, self.host.load_bluetooth())
+                let changed = replace_changed(&mut self.bluetooth, self.host.load_bluetooth());
+                if changed {
+                    self.hardware_ops
+                        .bluetooth
+                        .clear_resolved_discovery_failure(&self.bluetooth);
+                }
+                changed | self.reconcile_bluetooth_remove_confirm()
             }
             SettingsPage::Network => {
                 let changed = replace_changed(&mut self.network, self.host.load_network());
@@ -223,11 +230,15 @@ impl SettingsState {
     // ── Bluetooth Page Mutations ──────────────────────────────────────────────
 
     pub fn arm_bluetooth_remove(&mut self, addr: &str) {
-        self.bluetooth_remove_confirm_addr = Some(addr.to_owned());
+        self.arm_bluetooth_remove_for("", addr);
+    }
+
+    pub fn arm_bluetooth_remove_device(&mut self, path: &str, addr: &str) {
+        self.arm_bluetooth_remove_for(path, addr);
     }
 
     pub fn cancel_bluetooth_remove(&mut self) {
-        self.bluetooth_remove_confirm_addr = None;
+        self.cancel_bluetooth_remove_for();
     }
 
     pub fn bluetooth_set_powered(&mut self, powered: bool) {
@@ -281,7 +292,18 @@ impl SettingsState {
     }
 
     pub fn bluetooth_remove(&mut self, address: &str) {
-        self.bluetooth_remove_confirm_addr = None;
+        if self.confirm_bluetooth_remove_matches("", address) {
+            self.clear_bluetooth_remove_confirm();
+        }
+        self.run_bluetooth_device_op(address, BluetoothDevicePendingOp::Removing, |host, addr| {
+            host.bluetooth_remove(addr)
+        });
+    }
+
+    pub fn bluetooth_remove_device(&mut self, path: &str, address: &str) {
+        if self.confirm_bluetooth_remove_matches(path, address) {
+            self.clear_bluetooth_remove_confirm();
+        }
         self.run_bluetooth_device_op(address, BluetoothDevicePendingOp::Removing, |host, addr| {
             host.bluetooth_remove(addr)
         });
