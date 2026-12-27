@@ -326,3 +326,52 @@ fn compositor_snapshot_domain_json_includes_keyboard_locks() {
     );
     hub.stop();
 }
+
+#[test]
+fn resolve_modal_xkb_layout_falls_back_through_layouts_then_us() {
+    use kylver_protocol::ipc::{KeyboardLayoutSnapshot, XkbLayoutEntry};
+
+    let layout = |index, short_code: &str| XkbLayoutEntry {
+        index,
+        name: format!("Layout {short_code}"),
+        code: short_code.to_ascii_lowercase(),
+        variant: String::new(),
+        short_code: short_code.to_owned(),
+    };
+
+    let explicit = KeyboardLayoutSnapshot {
+        active_index: 1,
+        active_name: "German".to_owned(),
+        active_short_code: " FR ".to_owned(),
+        layouts: vec![layout(0, "US"), layout(1, "DE")],
+        ..KeyboardLayoutSnapshot::default()
+    };
+    assert_eq!(crate::resolve_modal_xkb_layout(&explicit), "FR");
+
+    let by_index = KeyboardLayoutSnapshot {
+        active_index: 1,
+        active_name: "German".to_owned(),
+        active_short_code: "   ".to_owned(),
+        layouts: vec![layout(0, "US"), layout(1, "DE")],
+        ..KeyboardLayoutSnapshot::default()
+    };
+    assert_eq!(crate::resolve_modal_xkb_layout(&by_index), "DE");
+
+    let by_pos = KeyboardLayoutSnapshot {
+        active_index: 1,
+        active_name: "German".to_owned(),
+        active_short_code: String::new(),
+        layouts: vec![layout(10, "US"), layout(20, "DE")],
+        ..KeyboardLayoutSnapshot::default()
+    };
+    assert_eq!(crate::resolve_modal_xkb_layout(&by_pos), "DE");
+
+    let empty = KeyboardLayoutSnapshot {
+        active_index: 0,
+        active_name: String::new(),
+        active_short_code: String::new(),
+        layouts: vec![layout(0, "  ")],
+        ..KeyboardLayoutSnapshot::default()
+    };
+    assert_eq!(crate::resolve_modal_xkb_layout(&empty), "US");
+}

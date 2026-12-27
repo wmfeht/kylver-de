@@ -90,7 +90,7 @@ fn build_auto_modal_ctx(hub: &ServiceHub, args: serde_json::Value) -> ModalCtx {
         reduce_motion: false,
         is_light: snap.theme.tokens.is_light,
         caps_lock: comp.keyboard_locks.caps_lock,
-        xkb_layout: comp.input.keyboard.active_short_code.clone(),
+        xkb_layout: crate::resolve_modal_xkb_layout(&comp.input.keyboard),
         args,
         open_generation: 1,
         ..ModalCtx::default()

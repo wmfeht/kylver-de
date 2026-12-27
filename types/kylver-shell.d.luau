@@ -437,6 +437,7 @@ export type SliderProps = mergeProps<WidgetProps, {
 export type DropdownProps = mergeProps<WidgetProps, {
 	label: string?,
 	icon: string?,
+	icon_color: string?,
 	selected: string?,
 	options: { ChoiceOption },
 	placeholder: string?,

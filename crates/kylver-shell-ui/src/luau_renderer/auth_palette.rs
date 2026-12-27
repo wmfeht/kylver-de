@@ -11,6 +11,7 @@ struct AuthSurfaces {
     card: Color,
     band: Color,
     field: Color,
+    dropdown: Color,
     submit: Color,
 }
 
@@ -49,6 +50,22 @@ impl AuthSurfaces {
                 card,
             )
         };
+        let dropdown = if look.is_light {
+            Color {
+                a: 1.0,
+                ..look.bg_raised
+            }
+        } else {
+            composite_srgb_over(
+                Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.04,
+                },
+                card,
+            )
+        };
         let submit = composite_srgb_over(
             look.kit
                 .alpha(look.accent, if look.is_light { 0.12 } else { 0.22 }),
@@ -58,6 +75,7 @@ impl AuthSurfaces {
             card,
             band,
             field,
+            dropdown,
             submit,
         }
     }
@@ -77,19 +95,19 @@ pub(super) fn resolve_auth_color(key: &str, look: &KylverLook) -> Option<Color> 
         "auth.muted" => ensure_hue_contrast(
             look,
             look.text_muted,
-            &[s.card, s.band, s.field],
+            &[s.card, s.band, s.field, s.dropdown],
             MIN_LOCK_TEXT_CONTRAST_RATIO,
         ),
         "auth.strong" => ensure_hue_contrast(
             look,
             look.text_strong,
-            &[s.card, s.band, s.field],
+            &[s.card, s.band, s.field, s.dropdown],
             MIN_LOCK_TEXT_CONTRAST_RATIO,
         ),
         "auth.border" => ensure_hue_contrast(
             look,
             look.border_base,
-            &[s.card, s.band, s.field],
+            &[s.card, s.band, s.field, s.dropdown],
             MIN_LOCK_CONTRAST_RATIO,
         ),
         "auth.warning" => ensure_hue_contrast(
@@ -105,6 +123,7 @@ pub(super) fn resolve_auth_color(key: &str, look: &KylverLook) -> Option<Color> 
             MIN_LOCK_TEXT_CONTRAST_RATIO,
         ),
         "auth.field.bg" => s.field,
+        "auth.dropdown.bg" => s.dropdown,
         "auth.field.focus" => ensure_hue_contrast(
             look,
             look.kit.c.border_focus,

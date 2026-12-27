@@ -936,8 +936,7 @@ local function build_details_toggle(state: PolkitState, keycap_radius: number): 
 		}, {
 			ui.text("Ctrl+D", {
 				key = "polkit-details-shortcut-text",
-				color = "text.strong",
-				font_family = "mono",
+				color = "auth.strong",
 				font_size = 10.5,
 				font_weight = "medium",
 			}),
@@ -964,7 +963,7 @@ local function build_header_band(
 	local title_children: { any } = {
 		ui.text(header_title, {
 			key = "polkit-title",
-			color = "text.strong",
+			color = "auth.strong",
 			font_size = 15,
 			font_weight = "semibold",
 			wrap = true,
@@ -976,7 +975,6 @@ local function build_header_band(
 			ui.text(header_subtitle, {
 				key = "polkit-subtitle",
 				color = "auth.muted",
-				font_family = "mono",
 				font_size = 11.5,
 				wrap = true,
 			})
@@ -1037,8 +1035,10 @@ end
 local function build_details_panel(
 	detail_entries: { DetailEntry },
 	inner_width: number,
-	field_radius: number
+	field_radius: number,
+	font_scale: number
 ): any
+	local key_min_width = math.ceil(58 * font_scale)
 	local detail_rows: { any } = {}
 	for idx, entry in ipairs(detail_entries) do
 		table.insert(
@@ -1051,13 +1051,14 @@ local function build_details_panel(
 			}, {
 				ui.text(entry.label .. ":", {
 					key = "polkit-detail-key:" .. tostring(idx),
+					min_width = key_min_width,
 					color = "auth.muted",
 					font_size = 11,
 					font_weight = "medium",
 				}),
 				ui.text(entry.value, {
 					key = "polkit-detail-val:" .. tostring(idx),
-					color = "text.strong",
+					color = "auth.strong",
 					font_family = "mono",
 					font_size = 11,
 					flex = 1,
@@ -1094,7 +1095,7 @@ local function build_identity_section(
 			gap = 8,
 			padding = { h = 12 },
 			radius = field_radius,
-			bg = "auth.field.bg",
+			bg = "auth.dropdown.bg",
 			border_color = "auth.border",
 			border_width = 1,
 		}, {
@@ -1106,7 +1107,7 @@ local function build_identity_section(
 			}),
 			ui.text(state.selected_identity, {
 				key = "polkit-user-name",
-				color = "text.strong",
+				color = "auth.strong",
 				font_size = 12.5,
 				font_weight = "medium",
 				flex = 1,
@@ -1124,11 +1125,12 @@ local function build_identity_section(
 			width = inner_width,
 			height = 38,
 			icon = "user",
-			bg = "auth.field.bg",
+			icon_color = "auth.muted",
+			bg = "auth.dropdown.bg",
 			border_color = "auth.border",
 			border_width = 1,
 			radius = field_radius,
-			color = "text.strong",
+			color = "auth.strong",
 			selected = state.selected_identity,
 			options = options,
 			disabled = state.authenticating,
@@ -1143,7 +1145,7 @@ local function build_identity_section(
 	}, {
 		ui.text("Account", {
 			key = "polkit-identity-label",
-			color = "text.strong",
+			color = "auth.strong",
 			font_size = 12.5,
 			font_weight = "bold",
 		}),
@@ -1160,7 +1162,7 @@ local function build_cue_row(
 ): any
 	local pw_label = ui.text(if is_drive then "Passphrase" else "Password", {
 		key = "polkit-password-label",
-		color = "text.strong",
+		color = "auth.strong",
 		font_size = 12.5,
 		font_weight = "bold",
 	})
@@ -1254,7 +1256,7 @@ local function build_password_field(
 		width = 2,
 		height = 18,
 		radius = caret_radius,
-		bg = "text.strong",
+		bg = "auth.field.focus",
 	})
 
 	local content_children: { any } = {}
@@ -1276,7 +1278,7 @@ local function build_password_field(
 			ui.text(masked, {
 				key = "polkit-password-display",
 				min_width = 0,
-				color = "text.strong",
+				color = "auth.strong",
 				font_size = 16,
 				ellipsize = true,
 			})
@@ -1318,7 +1320,7 @@ local function build_password_field(
 			key = "polkit-password-icon",
 			name = "key",
 			size = 16,
-			color = "text.strong",
+			color = "auth.strong",
 		}),
 		ui.row({
 			key = "polkit-password-content",
@@ -1353,7 +1355,7 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 
 	local body_children: { any } = {}
 	if has_details and state.details_expanded then
-		table.insert(body_children, build_details_panel(detail_entries, inner_width, field_radius))
+		table.insert(body_children, build_details_panel(detail_entries, inner_width, field_radius, font_scale))
 	end
 	if not is_drive and #state.identities > 0 then
 		table.insert(body_children, build_identity_section(state, inner_width, field_radius))
@@ -1448,7 +1450,7 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 				label = "Cancel",
 				variant = "default",
 				bg = "auth.band",
-				color = "text.strong",
+				color = "auth.strong",
 				border_color = "auth.border",
 				border_width = 1,
 				radius = field_radius,

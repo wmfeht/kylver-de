@@ -223,9 +223,24 @@ fn assert_contrast_in_scene(img: &image::RgbaImage, els: &[ElementInfo], tag: &s
         (submit[0] + 4.0).round() as u32,
         (submit[1] + submit[3] * 0.5).round() as u32,
     );
+    let dropdown = find_key(els, "identity-dropdown").rect;
+    let dropdown_bg = *img.get_pixel(
+        (dropdown[0] + dropdown[2] * 0.5).round() as u32,
+        (dropdown[1] + 6.0).round() as u32,
+    );
+    let pw_field = find_key(els, "password-field").rect;
+    let pw_bg = *img.get_pixel(
+        (pw_field[0] + pw_field[2] - 6.0).round() as u32,
+        (pw_field[1] + pw_field[3] * 0.5).round() as u32,
+    );
+    assert!(
+        rel_luminance(dropdown_bg) > rel_luminance(pw_bg),
+        "{tag}: dropdown fill {dropdown_bg:?} should be lighter than recessed password field {pw_bg:?}"
+    );
 
     let checks = [
         ("subtitle", band_bg, 4.5_f32),
+        ("identity-dropdown", dropdown_bg, 4.5),
         ("xkb-label", body_bg, 4.5),
         ("caps-lock-label", body_bg, 4.5),
         ("error-text", body_bg, 4.5),
@@ -306,6 +321,16 @@ fn authorization_supports_details_toggle_identity_switch_narrow_and_escape() {
     assert_inside_card(&expanded, "details-expanded");
     let detail_text = text_under(&expanded, "details-panel");
     assert!(detail_text.contains("/usr/bin/gparted"), "{detail_text}");
+    let val_xs: Vec<f32> = ["detail-val:1", "detail-val:2", "detail-val:3"]
+        .iter()
+        .map(|k| find_key(&expanded, k).rect[0])
+        .collect();
+    for x in &val_xs {
+        assert!(
+            (x - val_xs[0]).abs() <= 0.5,
+            "detail values misaligned horizontally: {val_xs:?}"
+        );
+    }
     snap_if_requested(&render_image(&h), "657-details.png");
 
     let els = h.elements();
@@ -327,6 +352,8 @@ fn authorization_supports_details_toggle_identity_switch_narrow_and_escape() {
         &mut narrow,
         mock_prompt(Some("Authentication failed. Try again.")),
     );
+    assert!(narrow.click_key(&format!("{PREFIX}details-toggle")));
+    narrow.settle();
     let narrow_els = narrow.elements();
     assert_inside_card(&narrow_els, "narrow");
     let narrow_img = render_image(&narrow);

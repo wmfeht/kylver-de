@@ -215,8 +215,8 @@ impl HarnessActionLoop {
             xkb_layout: self
                 .compositor_state
                 .as_ref()
-                .map(|c| c.input.keyboard.active_short_code.clone())
-                .unwrap_or_default(),
+                .map(|c| kylver_shell_core::resolve_modal_xkb_layout(&c.input.keyboard))
+                .unwrap_or_else(|| "US".to_owned()),
             open_generation: 1,
             args: args.clone(),
         };

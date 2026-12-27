@@ -10,7 +10,7 @@ use kylver_services::ServiceSlice;
 use kylver_shell_core::{
     ActiveModalState, ComponentHost, KeyboardMode, LUAU_MODAL_SURFACE_ID, LogicalRect,
     PanelBlurRect, PanelRole, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext,
-    SurfaceLayer, SurfacePlacement, SurfaceSpec,
+    SurfaceLayer, SurfacePlacement, SurfaceSpec, resolve_modal_xkb_layout,
 };
 use rune::{Color, Cx, El, Key, KeyEvent, Tx, el};
 
@@ -60,23 +60,7 @@ impl Default for CachedModalContext {
 }
 
 fn modal_xkb_layout(snap: &kylver_services::ShellSnapshot) -> String {
-    let kb = &snap.compositor.raw().input.keyboard;
-    let short = kb.active_short_code.trim();
-    if !short.is_empty() {
-        return short.to_owned();
-    }
-    if let Some(entry) = kb
-        .layouts
-        .iter()
-        .find(|item| item.index == kb.active_index)
-        .or_else(|| kb.layouts.get(kb.active_index as usize))
-    {
-        let entry_short = entry.short_code.trim();
-        if !entry_short.is_empty() {
-            return entry_short.to_owned();
-        }
-    }
-    "US".to_owned()
+    resolve_modal_xkb_layout(&snap.compositor.raw().input.keyboard)
 }
 
 pub struct LuauModalSurface {
