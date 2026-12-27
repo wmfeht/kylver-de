@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_kit::KylverLook;
-use rune::{El, col, el, row};
+use rune::{Color, El, col, el, row};
 
-use crate::controls::{control_border, panel_border};
+use crate::controls::{control_border, mix_srgb};
 
-const PREVIEW_WIDTH: f32 = 168.0;
+pub(super) const PREVIEW_WIDTH: f32 = 168.0;
 const PREVIEW_HEIGHT: f32 = 98.0;
-const MAX_SCALED_GAP: f32 = 14.0;
+const GAP_SCALE: f32 = 0.60;
+const MAX_SCALED_GAP: f32 = 16.0;
 const MIN_VISIBLE_GAP: f32 = 1.5;
 
 pub(super) struct LayoutPreviewSpec<'a> {
@@ -48,9 +49,18 @@ pub(super) fn layout_example(look: &KylverLook, spec: LayoutPreviewSpec<'_>) -> 
         .px(outer_pad)
         .py(outer_pad)
         .radius(look.round(6.0))
-        .fill(look.kit.alpha(look.kit.c.bg_base, 0.9))
-        .border(1.0, panel_border(look))
+        .fill(preview_well_fill(look))
+        .border(1.0, control_border(look))
         .child(body.a11y_hidden())
+}
+
+fn preview_well_fill(look: &KylverLook) -> Color {
+    let bar = look.transparency.opaque(look.bg_bar);
+    if look.is_light {
+        mix_srgb(bar, look.border_base, 0.35)
+    } else {
+        mix_srgb(bar, Color::BLACK, 0.18)
+    }
 }
 
 fn clean_gap(gap_px: f32) -> f32 {
@@ -66,7 +76,7 @@ fn scaled_gap(gap_px: f32) -> f32 {
     if clean <= 0.0 {
         0.0
     } else {
-        (clean * 0.25).clamp(MIN_VISIBLE_GAP, MAX_SCALED_GAP)
+        (clean * GAP_SCALE).clamp(MIN_VISIBLE_GAP, MAX_SCALED_GAP)
     }
 }
 
@@ -88,7 +98,7 @@ fn peek_pane(look: &KylverLook) -> El {
     let kit = &look.kit;
     el().radius(look.round(3.0))
         .fill(kit.alpha(kit.c.surface_raised, 0.55))
-        .border(1.0, kit.alpha(panel_border(look), 0.75))
+        .border(1.0, kit.alpha(control_border(look), 0.70))
 }
 
 fn master_panes(look: &KylverLook, inner: f32) -> El {

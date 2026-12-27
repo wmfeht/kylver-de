@@ -116,33 +116,16 @@ fn check_windows(rt: &mut Panel, _compact: bool, ctx: &str) {
     step_expect_frame(rt, ctx);
     let els = rt.runtime().elements();
     let card = find_el(&els, "windows-layout-section").rect;
+    let preview = find_el(&els, "windows-layout-preview").rect;
+    let title = find_el(&els, "settings-row-title-windows-window-layout").rect;
+    let open_btn = find_el(&els, "windows-open-extensions").rect;
 
-    for (title_key, control_key, min_w) in [
-        (
-            "settings-row-title-windows-window-layout",
-            "settings-choice-windows-active-layout-toggle",
-            90.0,
-        ),
-        (
-            "settings-row-title-windows-layout-example",
-            "windows-layout-preview",
-            90.0,
-        ),
-    ] {
-        let title = find_el(&els, title_key).rect;
-        let control = find_el(&els, control_key).rect;
-        assert!(
-            title[2] >= min_w,
-            "{ctx}: `{title_key}` too narrow ({}px < {min_w}px)",
-            title[2]
-        );
-        assert_no_overlap(title, control, &format!("{ctx} {title_key}"));
-        assert_within_x(control, card, &format!("{ctx} {control_key}"));
-        assert!(
-            control[0] >= title[0] + title[2] - 0.5,
-            "{ctx}: expected `{control_key}` inline to the right of `{title_key}`"
-        );
-    }
+    assert_within_x(preview, card, &format!("{ctx} windows-layout-preview"));
+    assert_within_x(title, card, &format!("{ctx} windows-layout-title"));
+    assert_within_x(open_btn, card, &format!("{ctx} windows-open-extensions"));
+    assert_no_overlap(preview, title, &format!("{ctx} preview vs layout title"));
+    assert_no_overlap(preview, open_btn, &format!("{ctx} preview vs open btn"));
+    assert_no_overlap(title, open_btn, &format!("{ctx} layout title vs open btn"));
 }
 
 fn check_network(rt: &mut Panel, compact: bool, ctx: &str) {

@@ -219,10 +219,7 @@ fn tiling_query_surfaces_windows_layout_picker_with_current_value() {
         has_key(&rt, "settings-row-windows-window-layout")
             && has_key(&rt, "windows-layout-preview")
     );
-    assert_eq!(
-        focused_key(&rt).as_deref(),
-        Some("settings-choice-windows-active-layout-toggle")
-    );
+    assert_eq!(focused_key(&rt).as_deref(), Some("windows-open-extensions"));
 }
 
 struct PeakOpenCase {
@@ -406,10 +403,7 @@ fn enter_escape_and_back_preserve_predictable_focus() {
     let _ = step_expect_frame(&mut rt, "after Enter in search");
     assert!(has_key(&rt, "settings-search-back"));
     assert!(rt.inspect_state(|s| s.search_query.text.is_empty()));
-    assert_eq!(
-        focused_key(&rt).as_deref(),
-        Some("settings-choice-windows-active-layout-toggle")
-    );
+    assert_eq!(focused_key(&rt).as_deref(), Some("windows-open-extensions"));
 
     click_key(&mut rt, "settings-search-back");
     assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "tiling");

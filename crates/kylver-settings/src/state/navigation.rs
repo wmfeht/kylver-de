@@ -122,10 +122,11 @@ pub struct SettingRowLink {
     pub focus_key: &'static str,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LinkReturnState {
     pub(crate) origin: SettingRowLink,
     pub(crate) query: Option<String>,
+    pub(crate) scroll_offset: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -698,7 +699,11 @@ impl SettingsState {
             self.search_query.clear();
         }
         self.navigate_to(link.page);
-        self.nav.link_return = Some(LinkReturnState { origin, query });
+        self.nav.link_return = Some(LinkReturnState {
+            origin,
+            query,
+            scroll_offset: None,
+        });
         self.focus_revealed_row(link.scroll_key.to_owned(), link.focus_key.to_owned(), tx);
     }
 
@@ -712,15 +717,33 @@ impl SettingsState {
             self.search_query.clear();
         }
         self.navigate_to(ret.origin.page);
-        self.focus_revealed_row(
-            ret.origin.scroll_key.to_owned(),
-            ret.origin.focus_key.to_owned(),
-            tx,
-        );
+        if let Some(offset) = ret.scroll_offset {
+            self.pending_scroll_target = None;
+            self.nav.page_scroll.pending_offset = Some(offset.max(0.0));
+            self.nav.page_scroll.mark_awaiting_sync();
+            self.nav.rail.pending_scroll = true;
+            self.nav.revealed_row_key = Some(ret.origin.scroll_key.to_owned());
+            self.nav.pending_focus_target =
+                (!ret.origin.focus_key.is_empty()).then(|| ret.origin.focus_key.to_owned());
+            self.flush_pending_page_scroll(tx);
+            self.flush_pending_rail_scroll(tx);
+            self.flush_pending_focus(tx);
+        } else {
+            self.focus_revealed_row(
+                ret.origin.scroll_key.to_owned(),
+                ret.origin.focus_key.to_owned(),
+                tx,
+            );
+        }
         true
     }
 
-    fn focus_revealed_row(&mut self, scroll_key: String, focus_key: String, tx: &mut Tx) {
+    pub(crate) fn focus_revealed_row(
+        &mut self,
+        scroll_key: String,
+        focus_key: String,
+        tx: &mut Tx,
+    ) {
         self.nav.rail.pending_scroll = true;
         self.nav.page_scroll.pending_offset = None;
         self.nav.page_scroll.mark_awaiting_sync();
