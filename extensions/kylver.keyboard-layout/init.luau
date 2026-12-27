@@ -617,6 +617,7 @@ function M.init(ctx: InitCtx): KeyboardLayoutState
 		},
 		panel_open = false,
 		panel_open_by_monitor = {},
+		return_label = nil,
 		xkb_fingerprint = "",
 		fcitx5_fingerprint = "",
 		destroyed = false,
@@ -693,6 +694,9 @@ function M.on_key(state: KeyboardLayoutState, key_event: ModalKeyEvent): boolean
 	local raw: any = key_event
 	local key: string? = if type(raw) == "table" and type(raw.key) == "string" then raw.key else nil
 	if key == "Escape" or key == "Esc" then
+		if state.return_label ~= nil then
+			return false
+		end
 		close_panel(state)
 		return true
 	end
@@ -727,6 +731,10 @@ function M.on_action(state: KeyboardLayoutState, action_id: string, payload: Jso
 		else
 			sync_toggle_panel(state, extract_monitor(raw))
 		end
+	elseif action_id == "opened_from" then
+		state.return_label = if type(raw) == "table" and type(raw.label) == "string" and raw.label ~= ""
+			then raw.label
+			else nil
 	elseif action_id == "select_xkb_layout" or action_id == "set_layout" then
 		local idx = parse_non_negative_int(raw)
 		if idx ~= nil then

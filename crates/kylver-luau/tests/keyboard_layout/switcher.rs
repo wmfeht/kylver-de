@@ -129,7 +129,7 @@ fn check_initial_layout_rows(rows: &[MenuRowSnapshot]) {
 }
 
 fn enable_and_select_mozc(mgr: &mut ExtensionManager, bridge: &KeyboardMockBridge) {
-    // 2. Enable Fcitx5 with configured IMs -> `Input Methods (Fcitx5)` section appears.
+    // 2. Enable Fcitx5 with configured IMs -> `Input Methods` section appears before `Keyboard Layouts`.
     bridge.with_state(|s| {
         s.fcitx5_available = true;
         s.fcitx5_ims = vec![
@@ -147,10 +147,7 @@ fn enable_and_select_mozc(mgr: &mut ExtensionManager, bridge: &KeyboardMockBridg
     collect_section_titles(&panel_both, &mut sections_both);
     assert_eq!(
         sections_both,
-        vec![
-            "Keyboard Layouts".to_owned(),
-            "Input Methods (Fcitx5)".to_owned(),
-        ]
+        vec!["Input Methods".to_owned(), "Keyboard Layouts".to_owned(),]
     );
 
     let mut rows_both = Vec::new();
