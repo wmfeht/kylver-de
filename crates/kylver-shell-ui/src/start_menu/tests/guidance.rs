@@ -284,10 +284,7 @@ fn scoped_recent_distinguishes_empty_and_unavailable_history() {
             .iter()
             .any(|t| t.contains("not all files on disk"))
     );
-    assert_eq!(
-        footer_title(&empty).as_deref(),
-        Some("No matches in Recent Files")
-    );
+    assert_eq!(footer_title(&empty).as_deref(), Some("Recent Files · 0"));
     assert_eq!(
         footer_hint(&empty).as_deref(),
         Some("↵ Search all · Esc Clear")

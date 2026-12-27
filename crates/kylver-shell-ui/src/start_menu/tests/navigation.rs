@@ -296,3 +296,238 @@ fn keyboard_search_ignores_jitter_until_pointer_motion_accumulates() {
     assert!(state.hover_search_row(0, PointerPress { x: 42., ..origin }));
     assert_eq!(state.search_selected, 0);
 }
+
+fn footer_text(menu: &MenuPanel, key: &str) -> Option<String> {
+    menu.panel
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .and_then(|el| el.text.or(el.label))
+}
+
+fn apps_overflow_launcher() -> LauncherSnapshot {
+    let apps = [
+        (
+            "btop",
+            "Btop Monitor",
+            "Interactive system resource monitor",
+        ),
+        ("files", "Files", "Browse local files"),
+        ("firefox", "Firefox", "Web browser"),
+        ("foot", "Foot Terminal", "Terminal emulator"),
+        (
+            "docs",
+            "Kylver Docs",
+            "Desktop architecture and Lua extension guide",
+        ),
+        (
+            "settings",
+            "Kylver Settings",
+            "Desktop appearance and inputs",
+        ),
+        ("nvim", "Neovim", "Hyperextensible Vim-based text editor"),
+        ("spotify", "Spotify", "Music streaming"),
+    ]
+    .into_iter()
+    .map(|(id, name, desc)| {
+        let mut app = sample_app(id, name, id, &[id]);
+        app.comment = desc.to_owned();
+        app.generic_name = desc.to_owned();
+        app
+    })
+    .collect::<Vec<_>>();
+    let menu_tree = build_kylver_menu_tree(&apps, kylver_services::bundled_preset_names());
+    let pins = PinStore::from_ids(
+        ["foot", "firefox", "nvim", "spotify", "files", "settings"]
+            .into_iter()
+            .map(|id| format!("apps.{id}")),
+    );
+    LauncherSnapshot {
+        apps,
+        pins,
+        menu_tree,
+        ..LauncherSnapshot::default()
+    }
+}
+
+fn assert_row_fully_visible(menu: &MenuPanel, row_idx: usize, context: &str) {
+    let rt = menu.panel.cpu_runtime().runtime();
+    let viewport = rt
+        .presented(LIST_VIEWPORT_KEY)
+        .expect("list viewport presented")
+        .0;
+    let footer = rt
+        .presented("startmenu-footer")
+        .expect("footer presented")
+        .0;
+    let row = rt
+        .presented(&row_element_key(row_idx))
+        .unwrap_or_else(|| panic!("{context}: row {row_idx} must be presented"))
+        .0;
+    let visible_bottom = (viewport[1] + viewport[3]).min(footer[1]);
+    assert!(
+        row[1] >= viewport[1] - 0.5 && row[1] + row[3] <= visible_bottom + 0.5,
+        "{context}: row {row_idx} {row:?} clipped outside viewport {viewport:?} / footer {footer:?}"
+    );
+}
+
+fn open_all_apps_menu(roundness: f32, mono_sans: bool) -> MenuPanel {
+    let mut tokens = kylver_tokens::SemanticTokens::dark_default();
+    tokens.roundness = roundness;
+    if mono_sans {
+        tokens.typography.sans = "FiraCode Nerd Font Propo".to_owned();
+        tokens.typography.mono = "FiraCode Nerd Font Propo".to_owned();
+    }
+    let mut state = StartMenuState::new(
+        KylverLook::from_tokens(&tokens),
+        apps_overflow_launcher(),
+        default_test_config(),
+    );
+    state.set_viewport((640.0, 900.0));
+    let mut menu = MenuPanel::visible(state);
+    if mono_sans {
+        menu.panel
+            .cpu_runtime_mut()
+            .runtime_mut()
+            .set_font_families("FiraCode Nerd Font Propo", "FiraCode Nerd Font Propo");
+    }
+    menu.panel.set_viewport((640.0, 900.0), 1.0);
+    menu.panel.on_keyboard_enter();
+    menu.type_text("apps");
+    menu.press(Key::Enter);
+    menu.panel.cpu_runtime_mut().runtime_mut().settle_all();
+    menu.frame(FRAME);
+    menu
+}
+
+#[derive(Clone, Copy)]
+struct FooterExpect<'a> {
+    title: &'a str,
+    hint: &'a str,
+}
+
+fn assert_footer_matches(menu: &MenuPanel, expected: FooterExpect<'_>) {
+    assert_eq!(
+        footer_text(menu, "startmenu-footer-title").as_deref(),
+        Some(expected.title)
+    );
+    assert_eq!(
+        footer_text(menu, "startmenu-footer-hint").as_deref(),
+        Some(expected.hint)
+    );
+}
+
+fn assert_apps_end_home_and_activation(roundness: f32, mono_sans: bool) {
+    let mut menu = open_all_apps_menu(roundness, mono_sans);
+    assert_eq!(menu.state().browse_selected, 0);
+    assert_footer_matches(
+        &menu,
+        FooterExpect {
+            title: "Btop Monitor",
+            hint: "↵ Open · Backspace Back",
+        },
+    );
+
+    menu.press(Key::End);
+    menu.panel.cpu_runtime_mut().runtime_mut().settle_all();
+    menu.frame(FRAME);
+    let last = menu.state().browse_rows.len() - 1;
+    assert_eq!(menu.state().browse_selected, last);
+    assert_footer_matches(
+        &menu,
+        FooterExpect {
+            title: "Spotify",
+            hint: "↵ Open · Backspace Back",
+        },
+    );
+    assert_row_fully_visible(&menu, last, "All apps after End");
+
+    menu.press(Key::Home);
+    menu.panel.cpu_runtime_mut().runtime_mut().settle_all();
+    menu.frame(FRAME);
+    assert_eq!(menu.state().browse_selected, 0);
+    assert_footer_matches(
+        &menu,
+        FooterExpect {
+            title: "Btop Monitor",
+            hint: "↵ Open · Backspace Back",
+        },
+    );
+    assert_row_fully_visible(&menu, 0, "All apps after Home");
+
+    for _ in 0..last {
+        menu.press(Key::Down);
+    }
+    menu.panel.cpu_runtime_mut().runtime_mut().settle_all();
+    menu.frame(FRAME);
+    assert_eq!(menu.state().browse_selected, last);
+    assert_footer_matches(
+        &menu,
+        FooterExpect {
+            title: "Spotify",
+            hint: "↵ Open · Backspace Back",
+        },
+    );
+    assert_row_fully_visible(&menu, last, "All apps after repeated Down");
+
+    menu.press(Key::Enter);
+    assert!(matches!(
+        menu.actions().first(),
+        Some(ShellAction::LaunchApp { program, .. }) if program == "spotify"
+    ));
+}
+
+#[test]
+fn all_apps_end_home_down_footer_scroll_and_activation_stay_synchronized() {
+    for (roundness, mono_sans) in [(1.0, false), (0.0, true)] {
+        assert_apps_end_home_and_activation(roundness, mono_sans);
+    }
+}
+
+#[test]
+fn pinned_shelf_end_home_footer_and_activation_stay_synchronized() {
+    let mut state = StartMenuState::new(
+        KylverLook::default(),
+        apps_overflow_launcher(),
+        default_test_config(),
+    );
+    state.set_viewport((744.0, 900.0));
+    let mut menu = MenuPanel::visible(state);
+    menu.panel.set_viewport((744.0, 900.0), 1.0);
+    menu.panel.on_keyboard_enter();
+
+    assert_eq!(menu.state().pinned_selected, 0);
+    assert_eq!(
+        footer_text(&menu, "startmenu-footer-title").as_deref(),
+        Some("Foot Terminal")
+    );
+    assert_eq!(
+        footer_text(&menu, "startmenu-footer-hint").as_deref(),
+        Some("↵ Open · Alt+←→ Move")
+    );
+
+    menu.press(Key::End);
+    menu.frame(FRAME);
+    let last = menu.state().pinned_tiles.len() - 1;
+    assert_eq!(menu.state().pinned_selected, last);
+    assert_eq!(
+        footer_text(&menu, "startmenu-footer-title").as_deref(),
+        Some("Kylver Settings")
+    );
+
+    menu.press(Key::Home);
+    menu.frame(FRAME);
+    assert_eq!(menu.state().pinned_selected, 0);
+    assert_eq!(
+        footer_text(&menu, "startmenu-footer-title").as_deref(),
+        Some("Foot Terminal")
+    );
+
+    menu.press(Key::Enter);
+    assert!(matches!(
+        menu.actions().first(),
+        Some(ShellAction::LaunchApp { program, .. }) if program == "foot"
+    ));
+}

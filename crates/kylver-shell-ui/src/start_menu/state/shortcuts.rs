@@ -82,7 +82,8 @@ impl StartMenuState {
     }
 
     fn handle_ctrl_enter(&mut self, tx: &mut Tx) -> bool {
-        if !self.is_searching() || self.search_scope_route().is_none() {
+        let has_scope = self.search_scope_route().is_some() || self.prefix_query_body().is_some();
+        if !self.is_searching() || !has_scope {
             return false;
         }
         if !tx.key_repeat() {

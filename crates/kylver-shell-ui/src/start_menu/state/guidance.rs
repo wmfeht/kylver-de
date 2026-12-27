@@ -30,6 +30,70 @@ impl DisabledProvider {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefixScope {
+    Windows,
+    Files,
+}
+
+impl PrefixScope {
+    pub(crate) const fn prefix(self) -> char {
+        match self {
+            Self::Windows => '@',
+            Self::Files => '/',
+        }
+    }
+}
+
+pub(crate) fn prefix_scope_for_query(query: &str, config: &LauncherConfig) -> Option<PrefixScope> {
+    let trimmed = query.trim();
+    if trimmed.starts_with('/') {
+        return Some(PrefixScope::Files);
+    }
+    if config.show_open_windows && trimmed.starts_with('@') {
+        return Some(PrefixScope::Windows);
+    }
+    None
+}
+
+pub(crate) fn prefix_empty_copy(
+    scope: PrefixScope,
+    has_file_index: bool,
+    recent_status: RecentFilesStatus,
+) -> NoticeCopy {
+    match scope {
+        PrefixScope::Windows => NoticeCopy {
+            heading: "No matches in Open Windows",
+            detail: "Only open windows were searched for @ queries.",
+            opens_settings: false,
+        },
+        PrefixScope::Files if has_file_index => NoticeCopy {
+            heading: "No matches in Files",
+            detail: if recent_status == RecentFilesStatus::Loaded {
+                "Only indexed and recent files were searched for / queries."
+            } else {
+                "Only indexed files were searched for / queries."
+            },
+            opens_settings: false,
+        },
+        PrefixScope::Files => match recent_status {
+            RecentFilesStatus::Disabled | RecentFilesStatus::Unavailable => {
+                recent_notice_copy(recent_status)
+            }
+            RecentFilesStatus::Empty => NoticeCopy {
+                heading: "No matches in Recent Files",
+                detail: "No recently used local files are indexed yet. Only recent history was searched for / queries, not all files on disk.",
+                opens_settings: false,
+            },
+            RecentFilesStatus::Loaded => NoticeCopy {
+                heading: "No matches in Recent Files",
+                detail: "Only recently used local files were searched for / queries.",
+                opens_settings: false,
+            },
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NoticeCopy {
     pub(crate) heading: &'static str,
     pub(crate) detail: &'static str,

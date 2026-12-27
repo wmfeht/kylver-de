@@ -8,8 +8,8 @@ use rune::{Cursor, El, LiveRegion, Tx, col, row, text};
 use super::lists::search_everywhere_button;
 use super::{RenderMode, control_surface_fill, muted_pill_fill, radius_px, scaled_font};
 use crate::start_menu::state::{
-    DisabledProvider, NoticeCopy, StartMenuState, recent_notice_copy, recent_scoped_empty_copy,
-    windows_disabled_copy,
+    DisabledProvider, NoticeCopy, PrefixScope, StartMenuState, recent_notice_copy,
+    recent_scoped_empty_copy, windows_disabled_copy,
 };
 
 fn open_settings_button(look: &KylverLook, mode: RenderMode, primary: bool) -> El {
@@ -263,7 +263,7 @@ fn empty_state_shell(key: &'static str, copy: EmptyStateCopy, look: &KylverLook)
                 .role("status")
                 .live_region(LiveRegion::Polite)
                 .font(scaled_font(look, kit.ty.ui))
-                .color(kit.c.text_weak),
+                .color(kit.c.text_base),
         );
     if let Some(detail) = copy.detail {
         empty = empty.child(
@@ -335,43 +335,82 @@ fn scoped_empty_copy(state: &StartMenuState, route: &str, scope: &str) -> EmptyS
     }
 }
 
+fn prefix_empty_copy_for_state(state: &StartMenuState) -> Option<EmptyStateCopy> {
+    let scope = state.prefix_search_scope()?;
+    let notice = state.prefix_empty_notice()?;
+    let icon = match scope {
+        PrefixScope::Windows => IconName::AppWindow,
+        PrefixScope::Files
+            if state.launcher.file_index.is_empty()
+                && state.effective_recent_status() == RecentFilesStatus::Unavailable =>
+        {
+            IconName::Warning
+        }
+        PrefixScope::Files => IconName::Search,
+    };
+    Some(EmptyStateCopy::from_notice(icon, notice))
+}
+
+fn empty_state_actions(
+    show_search_everywhere: bool,
+    opens_settings: bool,
+    look: &KylverLook,
+    mode: RenderMode,
+) -> Option<El> {
+    if !show_search_everywhere && !opens_settings {
+        return None;
+    }
+    let mut actions = row().pt(6.0).gap(8.0).items_center();
+    if show_search_everywhere {
+        actions = actions.child(search_everywhere_button(look, mode, "↵", true));
+    }
+    if opens_settings {
+        actions = actions.child(open_settings_button(look, mode, !show_search_everywhere));
+    }
+    Some(actions)
+}
+
+fn command_empty_copy() -> EmptyStateCopy {
+    EmptyStateCopy {
+        icon: IconName::Terminal,
+        heading: "Type a program and arguments · No shell (no automatic pipes or redirection)"
+            .to_owned(),
+        detail: Some(
+            "Enter runs directly · Shift+Enter runs in terminal · Tab inserts a $PATH or history completion".to_owned(),
+        ),
+        opens_settings: false,
+    }
+}
+
+fn search_empty_copy(state: &StartMenuState, scope: Option<(&str, &str)>) -> EmptyStateCopy {
+    if state.is_command_mode() {
+        return command_empty_copy();
+    }
+    if let Some((route, scope_label)) = scope {
+        return scoped_empty_copy(state, route, scope_label);
+    }
+    if let Some(prefix_copy) = prefix_empty_copy_for_state(state) {
+        return prefix_copy;
+    }
+    EmptyStateCopy {
+        icon: IconName::Search,
+        heading: state.no_match_message(),
+        detail: None,
+        opens_settings: false,
+    }
+}
+
 pub(super) fn search_empty_state(
     state: &StartMenuState,
     scope: Option<(&str, &str)>,
     look: &KylverLook,
     mode: RenderMode,
 ) -> El {
-    let copy = if state.is_command_mode() {
-        EmptyStateCopy {
-            icon: IconName::Terminal,
-            heading: "Type a program and arguments · No shell (no automatic pipes or redirection)"
-                .to_owned(),
-            detail: Some(
-                "Enter runs directly · Shift+Enter runs in terminal · Tab inserts a $PATH or history completion".to_owned(),
-            ),
-            opens_settings: false,
-        }
-    } else if let Some((route, scope_label)) = scope {
-        scoped_empty_copy(state, route, scope_label)
-    } else {
-        EmptyStateCopy {
-            icon: IconName::Search,
-            heading: state.no_match_message(),
-            detail: None,
-            opens_settings: false,
-        }
-    };
+    let show_search_everywhere = scope.is_some() || state.prefix_query_body().is_some();
+    let copy = search_empty_copy(state, scope);
     let opens_settings = copy.opens_settings;
     let mut empty = empty_state_shell("startmenu-search-empty", copy, look);
-    if scope.is_some() {
-        let mut actions = row()
-            .pt(6.0)
-            .gap(8.0)
-            .items_center()
-            .child(search_everywhere_button(look, mode, "↵", true));
-        if opens_settings {
-            actions = actions.child(open_settings_button(look, mode, false));
-        }
+    if let Some(actions) = empty_state_actions(show_search_everywhere, opens_settings, look, mode) {
         empty = empty.child(actions);
     }
     empty

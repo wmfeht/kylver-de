@@ -138,6 +138,8 @@ impl StartMenuState {
             Key::Left => self.move_shelf_focus_linear(-1),
             Key::Down => self.move_shelf_focus_row(1),
             Key::Up => self.move_shelf_focus_row(-1),
+            Key::Home => self.jump_selection(false, Some(tx)),
+            Key::End => self.jump_selection(true, Some(tx)),
             Key::Tab => return false,
             Key::Enter => self.activate_focused_shelf_tile(ev.mods.shift, tx),
             Key::ContextMenu => return self.handle_context_menu_key(tx),
@@ -232,6 +234,14 @@ impl StartMenuState {
         match key {
             Key::Right => self.handle_right_nav(tx),
             Key::Left => self.handle_left_nav(tx),
+            Key::Home => {
+                self.jump_selection(false, Some(tx));
+                true
+            }
+            Key::End => {
+                self.jump_selection(true, Some(tx));
+                true
+            }
             Key::Backspace => {
                 if !tx.key_repeat() {
                     self.navigate_back(Some(tx));

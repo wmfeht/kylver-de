@@ -2,7 +2,7 @@
 
 use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
-use kylver_services::launcher::{LauncherActionKind, MenuKind, PowerActionKind};
+use kylver_services::launcher::{LauncherActionKind, MenuKind, PowerActionKind, RecentFilesStatus};
 use kylver_shell_core::{ComponentHost, ShellAction};
 use rune::{Color, Cursor, El, TextStyle, Tx, row, spacer, text};
 use rune_kit::TableStyle;
@@ -14,8 +14,8 @@ use super::{
 use crate::start_menu::state::{
     COPY_RETRY_BUTTON_KEY, ClipboardCopyState, FOOTER_POWER_ACTIONS, FooterPowerAction,
     LAUNCH_EDIT_BUTTON_KEY, LAUNCH_REMOVE_RECENT_BUTTON_KEY, LAUNCH_RETRY_BUTTON_KEY,
-    LaunchRecoveryState, SETTINGS_BUTTON_KEY, SHELF_FOOTER_HEIGHT, SHELF_WIDTH, StartMenuState,
-    UNPIN_UNDO_BUTTON_KEY, session_power_action_for,
+    LaunchRecoveryState, PrefixScope, SETTINGS_BUTTON_KEY, SHELF_FOOTER_HEIGHT, SHELF_WIDTH,
+    StartMenuState, UNPIN_UNDO_BUTTON_KEY, session_power_action_for,
 };
 
 const OMACAST_FOOTER_HEIGHT: f32 = SHELF_FOOTER_HEIGHT;
@@ -140,6 +140,46 @@ fn command_footer_content(state: &StartMenuState) -> FooterContent {
     }
 }
 
+fn prefix_empty_footer_title(state: &StartMenuState, heading: &str) -> String {
+    match state.prefix_search_scope() {
+        Some(PrefixScope::Windows) => "Open Windows · 0".to_owned(),
+        Some(PrefixScope::Files) if !state.launcher.file_index.is_empty() => "Files · 0".to_owned(),
+        Some(PrefixScope::Files)
+            if matches!(
+                state.effective_recent_status(),
+                RecentFilesStatus::Empty | RecentFilesStatus::Loaded
+            ) =>
+        {
+            "Recent Files · 0".to_owned()
+        }
+        _ => heading.to_owned(),
+    }
+}
+
+fn prefix_empty_footer_content(state: &StartMenuState, heading: &str) -> FooterContent {
+    let mut hints = Vec::new();
+    if state.prefix_query_body().is_some() {
+        hints.push(FooterHint::new(KeycapKind::Return, "Search all"));
+    }
+    hints.push(FooterHint::new(KeycapKind::Key("Esc"), "Clear"));
+    FooterContent::Hints {
+        title: Some(prefix_empty_footer_title(state, heading)),
+        status: None,
+        hints,
+    }
+}
+
+fn empty_search_footer_content(state: &StartMenuState) -> FooterContent {
+    if let Some(notice) = state.prefix_empty_notice() {
+        return prefix_empty_footer_content(state, notice.heading);
+    }
+    FooterContent::Hints {
+        title: Some("No matches".to_owned()),
+        status: None,
+        hints: vec![FooterHint::new(KeycapKind::Key("Esc"), "Clear")],
+    }
+}
+
 fn search_footer_content(state: &StartMenuState) -> FooterContent {
     if let Some(provider) = state.disabled_provider_notice() {
         let mut hints = Vec::new();
@@ -165,11 +205,7 @@ fn search_footer_content(state: &StartMenuState) -> FooterContent {
         return calculator_footer_content(state, &entry.row.action_kind);
     }
     if state.search_rows.is_empty() {
-        return FooterContent::Hints {
-            title: Some("No matches".to_owned()),
-            status: None,
-            hints: vec![FooterHint::new(KeycapKind::Key("Esc"), "Clear")],
-        };
+        return empty_search_footer_content(state);
     }
     let mut hints = Vec::new();
     if let Some(verb) = state.selected_footer_short_verb() {
@@ -186,7 +222,7 @@ fn search_footer_content(state: &StartMenuState) -> FooterContent {
 fn scoped_search_footer_content(state: &StartMenuState, scope: &str) -> FooterContent {
     if state.search_rows.is_empty() {
         let title = state.scoped_source_notice().map_or_else(
-            || format!("No matches in {scope}"),
+            || format!("{scope} · 0"),
             |notice| notice.heading.to_owned(),
         );
         return FooterContent::Hints {
@@ -246,9 +282,9 @@ fn default_footer_content(state: &StartMenuState) -> FooterContent {
         hints.push(FooterHint::new(KeycapKind::Return, verb));
     }
     if state.is_nested_view() {
-        hints.push(FooterHint::new(KeycapKind::Key("Bksp"), "Back"));
+        hints.push(FooterHint::secondary(KeycapKind::Key("Backspace"), "Back"));
     } else if !state.pinned_tiles.is_empty() {
-        hints.push(FooterHint::new(KeycapKind::AltArrows, "Move"));
+        hints.push(FooterHint::secondary(KeycapKind::AltArrows, "Move"));
     }
     FooterContent::Hints {
         title: state.selected_footer_title(),
@@ -896,6 +932,11 @@ fn fit_footer_hints(hints: &mut Vec<FooterHint>, lead: &FooterLead<'_>, ctx: &Fo
     }
 }
 
+fn is_empty_scoped_or_prefix_search(state: &StartMenuState) -> bool {
+    state.current_item_count() == 0
+        && (state.search_scope_label().is_some() || state.prefix_search_scope().is_some())
+}
+
 fn search_count_pill_text(state: &StartMenuState, has_status: bool) -> Option<String> {
     if !state.is_searching() {
         return None;
@@ -904,6 +945,9 @@ fn search_count_pill_text(state: &StartMenuState, has_status: bool) -> Option<St
         return None;
     }
     if state.has_valid_context_menu() {
+        return None;
+    }
+    if is_empty_scoped_or_prefix_search(state) {
         return None;
     }
     let count = state.current_item_count();
